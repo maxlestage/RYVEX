@@ -591,7 +591,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             }
         }
     }
-    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen));
+    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen), &|_| false);
     for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
         *fused |= again;
     }

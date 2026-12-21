@@ -222,6 +222,12 @@ pub fn result_locs(types: &[Type]) -> Option<Vec<Vec<ResLoc>>> {
     Some(out)
 }
 
+/// Whether a slot is aligned beyond the 16 bytes of the frame: its address
+/// is rounded when the program runs (see [`ryvex_codegen::overalign`]).
+fn rounded(size: u32, align: u32) -> bool {
+    ryvex_codegen::overalign::place(size, align, 16).round != 0
+}
+
 /// The bytes of a value on the stack: 8 for `i64` and `f64`, 4 for the
 /// others.
 fn word_bytes(t: Type) -> u32 {
@@ -243,38 +249,55 @@ pub fn arg_offsets(types: &[Type]) -> (Vec<u32>, u32) {
 }
 
 /// What [`Lower::reads_again`] knows of the function: the block of each
-/// instruction, the registers of integers the allocator has, and, made
-/// when first wanted, the blocks where more integers are live at once
-/// ([`integers_at_most`]).
+/// instruction, the registers of integers and of floats the allocator
+/// has, and, made when first wanted, the blocks where more integers are
+/// live at once, and floats no more ([`at_most`]).
 struct Seen {
     block: Vec<Option<Block>>,
     integers: usize,
+    floats: usize,
     crowded: std::cell::OnceCell<Vec<bool>>,
 }
 
 impl Seen {
     /// Whether more integers are live at once in `b` than the allocator
-    /// has registers for.
+    /// has registers for, while the floats fit in theirs.
     fn crowded(&self, p: &Prepared, b: Block) -> bool {
         self.crowded.get_or_init(|| {
-            let live = ryvex_ir::analysis::live_in(&p.func, &p.cfg);
-            (0..p.func.blocks.len() as u32)
-                .map(|i| integers_at_most(&p.func, &p.cfg, &live, Block(i)) > self.integers)
+            let (f, cfg) = (&p.func, &p.cfg);
+            let live = ryvex_ir::analysis::live_in(f, cfg);
+            // One register of integers for an integer or a pointer, two for
+            // an `i64`, none for a constant or the address of a symbol or of
+            // a slot, which the allocator makes again where it is read (see
+            // `MachInst::remat`), if a memory operand does not read it
+            // without a register.
+            let integers = |v: Value| match (f.inst(v), f.ty(v)) {
+                (I::Iconst(_) | I::Addr(_), _) | (_, Some(Type::F32 | Type::F64) | None) => 0,
+                (&I::Slot { size, align }, _) if !rounded(size, align) => 0,
+                (_, Some(Type::I64)) => 2,
+                _ => 1,
+            };
+            let floats = |v: Value| matches!(f.ty(v), Some(Type::F32 | Type::F64)) as usize;
+            (0..f.blocks.len() as u32)
+                .map(|i| {
+                    at_most(f, cfg, &live, Block(i), &integers) > self.integers
+                        && at_most(f, cfg, &live, Block(i), &floats) <= self.floats
+                })
                 .collect()
         })[b.index()]
     }
 }
 
-/// The registers of integers that the values live at once in the block
-/// `b` take at their most, `live` the values live on entry of each block:
-/// one for an integer or a pointer, two for an `i64`, none for a constant,
-/// which the allocator makes again where it is read.
-fn integers_at_most(f: &ryvex_ir::Function, cfg: &ryvex_ir::analysis::Cfg, live: &[Vec<Value>], b: Block) -> usize {
-    let words = |v: Value| match (f.inst(v), f.ty(v)) {
-        (I::Iconst(_), _) | (_, Some(Type::F32 | Type::F64) | None) => 0,
-        (_, Some(Type::I64)) => 2,
-        _ => 1,
-    };
+/// The registers that the values live at once in the block `b` take at
+/// their most, `live` the values live on entry of each block, `words` those
+/// each value takes.
+fn at_most(
+    f: &ryvex_ir::Function,
+    cfg: &ryvex_ir::analysis::Cfg,
+    live: &[Vec<Value>],
+    b: Block,
+    words: &dyn Fn(Value) -> usize,
+) -> usize {
     // The values live, and the registers they take.
     let mut now = (std::collections::HashSet::new(), 0);
     let add = |now: &mut (std::collections::HashSet<Value>, usize), x: Value| {
@@ -331,12 +354,18 @@ struct Lower<'a> {
     /// again from memory (see [`ryvex_codegen::reread`]): not made where
     /// they are.
     reread: Vec<bool>,
+    /// Whether the address of a symbol is read from the global offset
+    /// table.
+    through_got: &'a dyn Fn(&str) -> bool,
 }
 
-/// `integers`: the registers of integers the allocator has.
-pub fn lower(p: &Prepared, integers: usize) -> Lowered {
+/// `integers` and `floats`: the registers of each the allocator has;
+/// `through_got`: whether the address of a symbol is read from the global
+/// offset table ([`Inst::LoadGot`]).
+pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn Fn(&str) -> bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
+        through_got,
         p,
         code: VCode { blocks: vec![], classes: vec![] },
         lo: vec![None; f.insts.len()],
@@ -351,13 +380,13 @@ pub fn lower(p: &Prepared, integers: usize) -> Lowered {
     // A load of a float of another block, read only by operations of
     // floats and comparisons that may read its bytes again (see
     // [`Lower::reads_again`]), in blocks with few integers live.
-    let mut seen = Seen { block: vec![None; f.insts.len()], integers, crowded: std::cell::OnceCell::new() };
+    let mut seen = Seen { block: vec![None; f.insts.len()], integers, floats, crowded: std::cell::OnceCell::new() };
     for &b in &p.order {
         for &v in &f.block(b).insts {
             seen.block[v.index()] = Some(b);
         }
     }
-    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen));
+    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen), &|a| l.known_address(a));
     for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
         *fused |= again;
     }
@@ -524,8 +553,14 @@ impl Lower<'_> {
     /// other one no load of another block, which could be read again too.
     ///
     /// The address must stay in its register: a block where more integers
-    /// are live at once than the allocator has registers for reads nothing
-    /// again (the address spilled, each operation would load it first).
+    /// are live at once than the allocator has registers for, and the
+    /// floats fit in theirs, reads nothing again (the address spilled, each
+    /// operation would load it first, where the float stays in its
+    /// register), but through an address that the memory operand reads
+    /// without a register ([`Lower::known_address`]). Where the floats do
+    /// not fit either, a float read again is not one spilled and loaded
+    /// again (`movsd xmm6, [esp + 8]`), as in the inner loop of an n-body
+    /// simulation.
     fn reads_again(&self, u: Value, x: Value, seen: &Seen) -> bool {
         let f = &self.p.func;
         let t = f.ty(x);
@@ -546,7 +581,20 @@ impl Lower<'_> {
             }
             _ => false,
         };
-        reads && !seen.crowded(self.p, home)
+        let I::Load(at, _) = *f.inst(x) else { return false };
+        reads && (self.known_address(at) || !seen.crowded(self.p, home))
+    }
+
+    /// Whether the memory operands reading at the address `a` need no
+    /// register for it (see [`crate::inst::known_operands`]): that of a
+    /// symbol not read from the global offset table, or of a slot not
+    /// rounded when the program runs.
+    fn known_address(&self, a: Value) -> bool {
+        match self.p.func.inst(a) {
+            I::Addr(sym) => !(self.through_got)(sym),
+            &I::Slot { size, align } => !rounded(size, align),
+            _ => false,
+        }
     }
 
     fn e(&mut self, i: Inst) {
@@ -1181,7 +1229,12 @@ impl Lower<'_> {
                 self.slots.push((size, align));
                 self.slot_values.push((self.slots.len() as u32 - 1, v));
                 let d = self.reg(v);
-                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
+                let slot = self.slots.len() as u32 - 1;
+                if rounded(size, align) {
+                    self.e(Inst::LeaRounded { dst: d, slot })
+                } else {
+                    self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(slot) })
+                }
             }
             I::Addr(sym) => {
                 let d = self.reg(v);
@@ -1218,8 +1271,11 @@ impl Lower<'_> {
             // getrandom, without flags.
             SysOp::Random => (355, &[EBX, ECX], &[(EDX, 0)], false),
         };
+        // ebx last: in position-independent code, it holds the address of
+        // the global offset table, which the address of a symbol computed
+        // again for another argument reads (see `MachInst::remat`).
         let mut used = vec![];
-        for (&r, &p) in regs.iter().zip(dests) {
+        for (&r, &p) in regs.iter().zip(dests).rev() {
             self.mov(Reg::phys(p), r);
             used.push(Reg::phys(p));
         }

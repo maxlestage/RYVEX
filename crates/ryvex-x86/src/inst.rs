@@ -14,7 +14,7 @@
 //! conversions of `i64`) pass through a temporary area of the frame.
 
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
@@ -27,6 +27,9 @@ pub const EBP: u8 = 5;
 pub const ESI: u8 = 6;
 pub const EDI: u8 = 7;
 pub const XMM0: u8 = 8;
+/// Not a register: the base of the memory operand of an instruction in
+/// [`Inst::At`], whose address is known without one.
+pub const KNOWN: u8 = 64;
 
 /// What a function gives back as it found it: ebx, ebp, esi, edi.
 pub const CALLEE_SAVED: [u8; 4] = [EBX, EBP, ESI, EDI];
@@ -168,6 +171,17 @@ pub enum FrameRef {
     Tmp(u32),
 }
 
+/// An address known without a register ([`Inst::At`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Known {
+    /// That of a symbol: `[sym + off]`, or `[ebx + sym@GOTOFF + off]` in
+    /// position-independent code.
+    Sym(String),
+    /// A place of the frame, from the register the frame is addressed from:
+    /// `[esp + place + off]`.
+    Frame(FrameRef),
+}
+
 /// A machine instruction; `Reg` operands are 32-bit general registers or
 /// XMM registers, as their names say.
 #[derive(Clone, Debug, PartialEq)]
@@ -286,9 +300,17 @@ pub enum Inst {
         base: Reg,
         off: i32,
     },
+    /// The address of a place of the frame (a slot aligned no more than
+    /// the frame is: see [`Inst::LeaRounded`]).
     LeaFrame {
         dst: Reg,
         at: FrameRef,
+    },
+    /// The address of a slot aligned beyond the frame: `lea`, then `and`
+    /// rounds it in what the frame keeps for it (which writes the flags).
+    LeaRounded {
+        dst: Reg,
+        slot: u32,
     },
     LoadFrame {
         kind: Kind,
@@ -336,6 +358,17 @@ pub enum Inst {
     LoadGot {
         dst: Reg,
         sym: String,
+    },
+    /// A load, a store or an operation that reads memory whose address is
+    /// known without a register, that of a symbol or of a place of the
+    /// frame, plus its offset and, for an element of an array, a register:
+    /// its base is [`KNOWN`] or that register, and its memory operand
+    /// `[sym + off]`, `[reg + sym + off]`, `[esp + reg + place + off]`, as
+    /// clang reaches them, rather than the address first in a register (see
+    /// [`known_operands`]).
+    At {
+        at: Known,
+        inst: Box<Inst>,
     },
     /// `pop`: the bytes of arguments the callee takes off the stack (the
     /// address of the result of a function that has one), which the caller
@@ -550,11 +583,17 @@ impl MachInst for Inst {
             Inst::MovImm { dst, .. }
             | Inst::Setcc { dst, .. }
             | Inst::LeaFrame { dst, .. }
+            | Inst::LeaRounded { dst, .. }
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. }
             | Inst::LoadFrame { dst, .. }
             | Inst::FMask { dst, .. }
             | Inst::FromCall { dst, .. } => f(dst, Def),
+            Inst::At { inst, .. } => inst.regs(&mut |r, a| {
+                if *r != Reg::phys(KNOWN) {
+                    f(r, a)
+                }
+            }),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::StackAlloc { size, dst, .. } => {
                 f(size, UseDef);
@@ -688,11 +727,22 @@ impl MachInst for Inst {
         }
     }
 
-    /// A constant: emitted again where it is read rather than kept in a
-    /// register or spilled (`mov r32, imm32`, and the masks of the XMM
-    /// registers, which leave the flags).
+    /// A constant, the address of a symbol or of a place of the frame:
+    /// emitted again where it is read rather than kept in a register or
+    /// spilled (`mov r32, imm32`, `lea`, the load of an entry of the global
+    /// offset table, which does not change, and the masks of the XMM
+    /// registers, which leave the flags), as clang computes them again.
+    /// Not the address of a slot rounded by an `and`.
     fn remat(&self) -> Option<Inst> {
-        matches!(self, Inst::MovImm { .. } | Inst::FMask { .. }).then(|| self.clone())
+        matches!(
+            self,
+            Inst::MovImm { .. }
+                | Inst::FMask { .. }
+                | Inst::LeaSym { .. }
+                | Inst::LoadGot { .. }
+                | Inst::LeaFrame { .. }
+        )
+        .then(|| self.clone())
     }
 
     /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` (the flags
@@ -715,6 +765,192 @@ impl MachInst for Inst {
             _ => 0,
         }
     }
+}
+
+impl Inst {
+    /// The base of the memory operand of a load, a store or an operation
+    /// that reads memory.
+    fn base(&mut self) -> Option<&mut Reg> {
+        match self {
+            Inst::Load { base, .. }
+            | Inst::Store { base, .. }
+            | Inst::LoadF { base, .. }
+            | Inst::StoreF { base, .. }
+            | Inst::FAluMem { base, .. }
+            | Inst::UcomiMem { base, .. } => Some(base),
+            _ => None,
+        }
+    }
+}
+
+/// Before allocation: the loads, stores and operations on memory whose base
+/// is the address of a symbol or of a place of the frame, which an
+/// instruction alone wrote (`mov r, imm32`, `lea r, [ebx + sym@GOTOFF]`,
+/// `lea r, [esp + place]`), reach it without a register ([`Inst::At`]), as
+/// clang does: `mov eax, [counter]`, `addsd xmm0, [ebx + x@GOTOFF + 8]`,
+/// `movsd xmm0, [esp + 24]`. Such an address is computed again where a
+/// register is still wanted for it and none is free (see
+/// [`MachInst::remat`]): it is never spilled, and none of the five
+/// registers of integers the allocator has needs to hold it. The address
+/// of a symbol read from the global offset table ([`Inst::LoadGot`]) and
+/// that of a slot rounded when the program runs ([`Inst::LeaRounded`])
+/// stay in registers.
+///
+/// Such an address plus a register (`mov d, a; add d, x`), read by memory
+/// operands alone, is that register in them, the addition gone, as clang
+/// reaches an element of a global array: `movsd xmm0, [eax + bodies + 48]`,
+/// `[ebx + eax + a@GOTOFF]`, `[esp + eax + 16]`. The register must hold
+/// the same value wherever the sum is read: written once, or only before
+/// the sum in its block.
+pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
+    use std::collections::{HashMap, HashSet};
+    // Where each register is written, and how many times it is read, as the
+    // base of a memory operand and otherwise.
+    let mut writes: HashMap<Reg, Vec<(usize, usize)>> = HashMap::new();
+    let mut reads: HashMap<Reg, (u32, u32)> = HashMap::new();
+    let mut known: HashMap<Reg, Known> = HashMap::new();
+    for (bi, b) in blocks.iter_mut().enumerate() {
+        for (i, inst) in b.insts.iter_mut().enumerate() {
+            match inst {
+                Inst::LeaSym { dst, sym } if dst.is_virt() => {
+                    known.insert(*dst, Known::Sym(sym.clone()));
+                }
+                Inst::LeaFrame { dst, at } if dst.is_virt() => {
+                    known.insert(*dst, Known::Frame(*at));
+                }
+                _ => {}
+            }
+            if let Some(base) = inst.base() {
+                reads.entry(*base).or_default().0 += 1;
+            }
+            inst.regs(&mut |r, a| {
+                if !r.is_virt() {
+                    return;
+                }
+                if a != Access::Use {
+                    writes.entry(*r).or_default().push((bi, i));
+                }
+                if a != Access::Def {
+                    reads.entry(*r).or_default().1 += 1;
+                }
+            });
+        }
+    }
+    let written_once = |r: &Reg| writes.get(r).is_some_and(|w| w.len() == 1);
+    known.retain(|r, _| written_once(r));
+    if known.is_empty() {
+        return;
+    }
+    // And their copies, each written once.
+    loop {
+        let before = known.len();
+        for inst in blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Mov { dst, src } = inst
+                && dst.is_virt()
+                && written_once(dst)
+                && !known.contains_key(dst)
+                && let Some(at) = known.get(src)
+            {
+                known.insert(*dst, at.clone());
+            }
+        }
+        if known.len() == before {
+            break;
+        }
+    }
+    // The sums of such an address and a register, read by memory operands
+    // alone: the register of each, and the copy and the addition that go.
+    let mut sums: HashMap<Reg, (Known, Reg)> = HashMap::new();
+    let mut gone: HashSet<(usize, usize)> = HashSet::new();
+    for (bi, b) in blocks.iter().enumerate() {
+        for i in 1..b.insts.len() {
+            let Inst::Mov { dst: d, src: a } = b.insts[i - 1] else { continue };
+            let Inst::Alu { op: Alu::Add, dst, src: c } = b.insts[i] else { continue };
+            // Written by these two, read by the addition and as a base.
+            let only_based = reads.get(&d).is_some_and(|&(based, all)| all == based + 1);
+            if dst != d || !d.is_virt() || writes.get(&d).map(Vec::len) != Some(2) || !only_based {
+                continue;
+            }
+            let (at, x) = match (known.get(&a), known.get(&c)) {
+                (Some(at), None) => (at, c),
+                (None, Some(at)) => (at, a),
+                _ => continue,
+            };
+            let steady = x.is_virt()
+                && x != d
+                && writes.get(&x).is_some_and(|w| w.len() == 1 || w.iter().all(|&(wb, wi)| wb == bi && wi + 1 < i));
+            if steady {
+                sums.insert(d, (at.clone(), x));
+                gone.insert((bi, i - 1));
+                gone.insert((bi, i));
+            }
+        }
+    }
+    // The memory operands.
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let Some(base) = inst.base() else { continue };
+        let (at, reg) = match (sums.get(base), known.get(base)) {
+            (Some((at, x)), _) => (at.clone(), *x),
+            (None, Some(at)) => (at.clone(), Reg::phys(KNOWN)),
+            (None, None) => continue,
+        };
+        *base = reg;
+        let inner = std::mem::replace(inst, Inst::Ud2);
+        *inst = Inst::At { at, inst: Box::new(inner) };
+    }
+    for (bi, b) in blocks.iter_mut().enumerate() {
+        remove(b, |i, _| gone.contains(&(bi, i)));
+    }
+    // The copies that nothing reads any more, and those that only such
+    // copies read; the allocator takes out the `lea`s nobody reads.
+    let copy = |i: &Inst| match i {
+        Inst::Mov { dst, .. } if known.contains_key(dst) => Some(*dst),
+        _ => None,
+    };
+    let mut unread: HashSet<Reg> = HashSet::new();
+    loop {
+        let mut reads: HashSet<Reg> = HashSet::new();
+        for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if copy(inst).is_some_and(|d| unread.contains(&d)) {
+                continue;
+            }
+            inst.regs(&mut |r, a| {
+                if a != Access::Def && known.contains_key(r) {
+                    reads.insert(*r);
+                }
+            });
+        }
+        let before = unread.len();
+        unread.extend(known.keys().filter(|r| !reads.contains(r)));
+        if unread.len() == before {
+            break;
+        }
+    }
+    for b in blocks {
+        remove(b, |_, i| copy(i).is_some_and(|d| unread.contains(&d)));
+    }
+}
+
+/// Takes out of a block the instructions `dead(index, inst)` says, the
+/// marks of the instructions of the IR following theirs.
+fn remove(b: &mut VBlock<Inst>, dead: impl Fn(usize, &Inst) -> bool) {
+    if !b.insts.iter().enumerate().any(|(i, inst)| dead(i, inst)) {
+        return;
+    }
+    let mut kept = Vec::with_capacity(b.insts.len());
+    let mut place = vec![0u32; b.insts.len() + 1];
+    for (k, inst) in std::mem::take(&mut b.insts).into_iter().enumerate() {
+        place[k] = kept.len() as u32;
+        if !dead(k, &inst) {
+            kept.push(inst);
+        }
+    }
+    let end = place.len() - 1;
+    place[end] = kept.len() as u32;
+    for (at, _) in &mut b.marks {
+        *at = place[*at as usize];
+    }
+    b.insts = kept;
 }
 
 /// The frame, known once registers are allocated: from esp up, the
@@ -801,6 +1037,31 @@ pub struct Asm {
     /// of the prologue (esi with the stack realigned, ebp being the frame
     /// pointer then).
     pub base: u8,
+    /// The memory operand of the instruction being written, in an
+    /// [`Inst::At`], less the offset of the instruction: [`Asm::rm`] writes
+    /// it in place of `[base + off]`.
+    at: Option<Mem>,
+}
+
+/// A memory operand: `[base + index + disp]`, the displacement an offset,
+/// or the address of a symbol plus the offset (`reloc`).
+#[derive(Clone)]
+struct Mem {
+    base: Option<u8>,
+    index: Option<u8>,
+    off: i32,
+    reloc: Option<(RelocKind, String)>,
+}
+
+impl Mem {
+    fn at(base: u8, off: i32) -> Mem {
+        Mem { base: Some(base), index: None, off, reloc: None }
+    }
+
+    /// Whether the address is read from the register `r`.
+    fn reads(&self, r: u8) -> bool {
+        self.base == Some(r) || self.index == Some(r)
+    }
 }
 
 /// The number of a register in DWARF: eax to edi are 0 to 7, as in the
@@ -838,6 +1099,7 @@ impl Asm {
             cfi: vec![],
             calls: vec![],
             base: ESP,
+            at: None,
         }
     }
 
@@ -871,25 +1133,66 @@ impl Asm {
         self.b(0xc0 | ((reg & 7) << 3) | (rm & 7));
     }
 
-    /// Opcode bytes, then the ModRM of `[base + off]`.
+    /// The memory operand `[base + off]`; in an [`Inst::At`], its own plus
+    /// `off`.
+    fn mem(&mut self, base: u8, off: i32) -> Mem {
+        match self.at.take() {
+            None => Mem::at(base, off),
+            Some(m) => Mem { off: m.off.wrapping_add(off), ..m },
+        }
+    }
+
+    /// Opcode bytes, then the ModRM of `[base + off]` (see [`Asm::mem`]).
     fn rm(&mut self, op: &[u8], reg: u8, base: u8, off: i32) {
+        let m = self.mem(base, off);
         self.code.extend_from_slice(op);
-        let md = if off == 0 && base != EBP {
-            0x00
-        } else if (-128..128).contains(&off) {
-            0x40
-        } else {
-            0x80
+        self.modrm_mem(reg, m)
+    }
+
+    /// The ModRM of a memory operand, its SIB and its displacement.
+    fn modrm_mem(&mut self, reg: u8, m: Mem) {
+        let reg = (reg & 7) << 3;
+        let Some(base) = m.base.map(|b| b & 7) else {
+            // [disp32]
+            debug_assert!(m.index.is_none() && m.reloc.is_some(), "an address without a register");
+            self.b(reg | 5);
+            return self.disp32(m);
         };
-        self.b(md | ((reg & 7) << 3) | (base & 7));
-        if base == ESP {
-            self.b(0x24); // SIB: base only
+        let md = if m.reloc.is_some() || !(-128..128).contains(&m.off) {
+            0x80
+        } else if m.off == 0 && base != EBP {
+            0x00
+        } else {
+            0x40
+        };
+        match m.index {
+            None if base == ESP => {
+                self.b(md | reg | 4);
+                self.b(0x24); // SIB: base only
+            }
+            None => self.b(md | reg | base),
+            Some(x) => {
+                debug_assert_ne!(x, ESP, "esp is never an index");
+                self.b(md | reg | 4);
+                self.b(((x & 7) << 3) | base); // SIB: base + index * 1
+            }
         }
         match md {
-            0x40 => self.b(off as i8 as u8),
-            0x80 => self.d(off as u32),
+            0x40 => self.b(m.off as i8 as u8),
+            0x80 => self.disp32(m),
             _ => {}
         }
+    }
+
+    /// The displacement of 4 bytes of a memory operand: its offset, or the
+    /// address of its symbol plus it.
+    fn disp32(&mut self, m: Mem) {
+        if let Some((kind, symbol)) = m.reloc {
+            let offset = self.code.len() as u32;
+            self.relocs.push(CodeReloc { offset, kind, symbol, addend: m.off as i64 });
+            return self.d(0);
+        }
+        self.d(m.off as u32)
     }
 
     pub fn mov_rr(&mut self, dst: u8, src: u8) {
@@ -985,17 +1288,43 @@ impl Asm {
     /// `mov [base + off], r8` from any register: through one of eax, ecx,
     /// edx and ebx (exchanged with it, then back) for the others.
     fn store_byte(&mut self, src: u8, base: u8, off: i32) {
+        let mut m = self.mem(base, off);
         if has_byte(src) {
-            return self.rm(&[0x88], src, base, off);
+            self.b(0x88);
+            return self.modrm_mem(src, m);
         }
-        let t = (0..4).find(|&r| r != base).expect("a byte register");
+        let t = (0..4).find(|&r| !m.reads(r)).expect("a byte register");
         self.rr(&[0x87], src, t); // xchg t, src
-        let base = if base == src { t } else { base };
-        self.rm(&[0x88], t, base, off);
+        for r in [&mut m.base, &mut m.index].into_iter().flatten() {
+            if *r == src {
+                *r = t;
+            }
+        }
+        self.b(0x88);
+        self.modrm_mem(t, m);
         self.rr(&[0x87], src, t);
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
+        if let Inst::At { at, inst } = inst {
+            // The register added to the address, if any.
+            let index = inst.clone().base().map(|r| r.num()).filter(|&r| r != KNOWN);
+            self.at = Some(match at {
+                Known::Sym(sym) if frame.pic => {
+                    Mem { base: Some(EBX), index, off: 0, reloc: Some((RelocKind::I386GotOff, sym.clone())) }
+                }
+                Known::Sym(sym) => {
+                    Mem { base: index, index: None, off: 0, reloc: Some((RelocKind::Abs32, sym.clone())) }
+                }
+                Known::Frame(at) => {
+                    let (base, off) = self.place(frame, *at);
+                    Mem { base: Some(base), index, off, reloc: None }
+                }
+            });
+            self.emit(inst, frame, next_block);
+            debug_assert!(self.at.is_none(), "{inst:?} has no memory operand of one register");
+            return;
+        }
         let fr = |at| frame.offset(at);
         match inst {
             Inst::Mov { dst, src } => self.mov_rr(n(*dst), n(*src)),
@@ -1095,13 +1424,17 @@ impl Asm {
             Inst::StoreF { double, src, base, off } => {
                 self.sse_mem(Some(Asm::fp(*double)), 0x11, xmm(*src), n(*base), *off)
             }
-            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+            Inst::LeaRounded { dst, slot } => {
                 // Rounded in what the frame keeps for it.
-                let Place { round, bias, .. } = frame.slot_places[*i as usize];
-                self.rm(&[0x8d], n(*dst), self.base, fr(FrameRef::Slot(*i)) + bias as i32);
+                let Place { round, bias, .. } = frame.slot_places[*slot as usize];
+                self.rm(&[0x8d], n(*dst), self.base, fr(FrameRef::Slot(*slot)) + bias as i32);
                 self.alu_imm(Alu::And, n(*dst), -(round as i32))
             }
             Inst::LeaFrame { dst, at } => {
+                debug_assert!(
+                    !matches!(at, FrameRef::Slot(i) if frame.slot_places[*i as usize].round != 0),
+                    "a slot to round"
+                );
                 let (base, off) = self.place(frame, *at);
                 self.rm(&[0x8d], n(*dst), base, off)
             }
@@ -1152,6 +1485,7 @@ impl Asm {
                 self.d(0);
             }
             Inst::LoadGot { dst, sym } => self.got_relative(0x8b, n(*dst), RelocKind::I386Got32X, sym),
+            Inst::At { .. } => unreachable!("written by its own"),
             Inst::CallSym { sym, pop, x87, .. } => {
                 let at = self.code.len() as u32;
                 self.b(0xe8);

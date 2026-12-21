@@ -91,6 +91,17 @@
 //! calls go through the PLT (`R_386_PLT32`), whose entries in such a
 //! module find the table in ebx.
 //!
+//! # Addresses
+//!
+//! The address of a symbol and that of a slot are computed again where
+//! they are read rather than kept in a register or spilled, and the loads,
+//! stores and operations on memory reach them without one, plus a register
+//! for an element of an array, as clang does: `[counter]`, `[eax + table +
+//! 8]`, `[ebx + table@GOTOFF + 8]`, `[esp + eax + 16]`
+//! ([`inst::known_operands`]). None of the five registers of integers
+//! (four with the global offset table or a frame pointer) needs to hold
+//! such an address.
+//!
 //! # Thread-local variables
 //!
 //! Those of ELF (Android from API level 29) are reached through the
@@ -216,8 +227,9 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The registers of integers the allocator has, at the fewest: ebx
     // holds the address of the global offset table in position-independent
     // code that reaches a symbol.
-    let integers = Regs { frame_pointer: dynamic || realign, got: pic, base: false }.allocatable(Class::Int).len();
-    let mut lowered = lower::lower(&prepared, integers);
+    let fewest = Regs { frame_pointer: dynamic || realign, got: pic, base: false };
+    let registers = (fewest.allocatable(Class::Int).len(), fewest.allocatable(Class::Float).len());
+    let mut lowered = lower::lower(&prepared, registers, &|sym| pic && got(sym));
     let mut reads_got = false;
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         match inst {
@@ -230,6 +242,9 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
             _ => {}
         }
     }
+    // The addresses of symbols and of the frame in the memory operands
+    // that read them, without a register.
+    known_operands(&mut lowered.code.blocks);
     let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     let saved: Vec<u8> = CALLEE_SAVED
@@ -769,5 +784,74 @@ b4:
                 .iter()
                 .all(|r| r.kind == RelocKind::Abs32 || r.kind == RelocKind::Call32)
         );
+    }
+
+    /// The address of a symbol, and that address plus a register, are the
+    /// memory operands of the loads and the stores that read them, as clang
+    /// writes them: `[table + 8]`, `[eax + table + 4]`, `[ebx + table@GOTOFF
+    /// + 8]`, `[ebx + eax + table@GOTOFF + 4]`, with no register for the
+    /// address alone; those of the frame too, `[esp + eax + slot]`.
+    #[test]
+    fn known_addresses_in_the_memory_operands() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i64) -> i32 {\nb0:\n  v0:i64 = param 0\n  v1:ptr = addr @table\n  v2:i32 = load v1+8\n  \
+             v3:i64 = iconst 4\n  v4:i64 = mul v0, v3\n  v5:ptr = bitcast v4\n  v6:ptr = add v1, v5\n  \
+             v7:i32 = load v6+4\n  v8:i32 = add v2, v7\n  store v8, v1\n  v9:ptr = slot 64, 4\n  \
+             v10:ptr = add v9, v5\n  store v8, v10\n  v11:i32 = load v9\n  ret v11\n}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        for pic in [false, true] {
+            let (compiled, _) = compile(&f, pic, &|_| false).unwrap();
+            let kind = if pic { RelocKind::I386GotOff } else { RelocKind::Abs32 };
+            let kinds: Vec<(RelocKind, &str, i64)> =
+                compiled.relocs.iter().map(|r| (r.kind, r.symbol.as_str(), r.addend)).collect();
+            let mut want = vec![(kind, "table", 8), (kind, "table", 4), (kind, "table", 0)];
+            if pic {
+                want.insert(0, (RelocKind::I386GotPc, GOT_SYMBOL, 3));
+            }
+            assert_eq!(kinds, want, "{pic}");
+            let code = &compiled.code;
+            let modrm = |r: &ryvex_codegen::CodeReloc| code[r.offset as usize - if pic { 2 } else { 1 }];
+            let indexed = compiled.relocs.iter().filter(|r| r.kind == kind && r.addend == 4).map(modrm).next();
+            if pic {
+                // mov r, [ebx + index + disp32]: a SIB of base ebx.
+                let sib = code[compiled.relocs[2].offset as usize - 1];
+                assert_eq!((indexed.map(|m| m & 0xc7), sib & 7), (Some(0x84), EBX), "{code:02x?}");
+            } else {
+                // mov r, [index + disp32].
+                assert_eq!(indexed.map(|m| m & 0xc0), Some(0x80), "{code:02x?}");
+            }
+            // No `lea r, [ebx + disp32]` of the address (nor `mov r, imm32`:
+            // three relocations alone).
+            assert!(!code.windows(2).any(|w| w[0] == 0x8d && w[1] & 0xc7 == 0x83), "{code:02x?}");
+            // The store to the slot plus a register: [esp + index + disp].
+            assert!(code.windows(3).any(|w| w[0] == 0x89 && w[1] & 0xc7 == 0x44 && w[2] & 0xc7 == 0x04), "{code:02x?}");
+        }
+    }
+
+    /// A system call whose argument is the address of a symbol, in
+    /// position-independent code: the address is computed from ebx before
+    /// ebx takes the first argument.
+    #[test]
+    fn the_arguments_of_a_system_call_before_ebx() {
+        let f = ryvex_ir::parse::function(
+            "fn @w(i32, i32, i32, i32, i32) -> i32 {\nb0:\n  v0:ptr = addr @buf\n  v1:i32 = iconst 1\n  \
+             v2:i64 = iconst 5\n  v4:i32 = param 0\n  v5:i32 = param 1\n  v6:i32 = param 2\n  v7:i32 = param 3\n  \
+             v8:i32 = param 4\n  call @g()\n  v3:i64 = sys write(v1, v0, v2)\n  v9:i32 = add v4, v5\n  v10:i32 = add v9, v6\n  \
+             v11:i32 = add v10, v7\n  v12:i32 = add v11, v8\n  ret v12\n}",
+        )
+        .unwrap();
+        let (compiled, _) = compile(&f, true, &|_| false).unwrap();
+        let code = &compiled.code;
+        // After the address of the table in ebx: the `lea` of the buffer,
+        // then ebx written (`mov ebx, r` or `mov ebx, imm32`), `int 0x80`.
+        let got = code.windows(3).position(|w| w == [0x58 + EBX, 0x81, 0xc3]).expect("pop ebx; add ebx") + 7;
+        let lea = code.windows(2).position(|w| w[0] == 0x8d && w[1] & 0xc7 == 0x83).expect("lea r, [ebx + buf@GOTOFF]");
+        let int = code.windows(2).position(|w| w == [0xcd, 0x80]).expect("int 0x80");
+        let fd = (got..int)
+            .find(|&i| code[i] == 0x89 && code[i + 1] & 0xc7 == 0xc0 | EBX || code[i] == 0xb8 + EBX)
+            .unwrap_or_else(|| panic!("ebx written: {code:02x?}"));
+        assert!(lea < fd, "{code:02x?}");
     }
 }

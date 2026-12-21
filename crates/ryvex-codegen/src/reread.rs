@@ -26,7 +26,8 @@
 //!   there is no call, system call or instruction of the stack;
 //! - its address is read in the block of each of its reads, by another
 //!   instruction than a phi: its register is live there, no register more
-//!   is taken.
+//!   is taken; or the backend reads it without a register (the address of
+//!   a symbol or of a slot, in the memory operand of i686: `[sym + off]`).
 //!
 //! Each read is in another block than the load (the backend folds a load
 //! of its own block already), and none is a mark for a debugger, which
@@ -38,12 +39,14 @@ use std::collections::HashMap;
 
 /// The loads of `f` that the instructions reading them read again from
 /// memory, by index. `free(u, x)`: whether the instruction `u` reads the
-/// load `x` from memory with no more code than from a register.
+/// load `x` from memory with no more code than from a register;
+/// `known(a)`: whether a memory operand reads the address `a` without a
+/// register, wherever it is.
 ///
 /// The ways from each load to its reads are walked, in the order of the
 /// blocks, until the blocks and instructions looked at reach 64 times the
 /// size of the function (`BUDGET`): the loads after stay where they are.
-pub fn loads(f: &Function, cfg: &Cfg, free: &dyn Fn(Value, Value) -> bool) -> Vec<bool> {
+pub fn loads(f: &Function, cfg: &Cfg, free: &dyn Fn(Value, Value) -> bool, known: &dyn Fn(Value) -> bool) -> Vec<bool> {
     let mut out = vec![false; f.insts.len()];
     let reachable = |b: Block| cfg.order[b.index()] != usize::MAX;
     let blocks = || (0..f.blocks.len() as u32).map(Block).filter(|&b| reachable(b));
@@ -114,7 +117,7 @@ pub fn loads(f: &Function, cfg: &Cfg, free: &dyn Fn(Value, Value) -> bool) -> Ve
             }
             true
         });
-        if !cheap || !reads.iter().all(|&(b, _)| address_read(b)) {
+        if !cheap || !(known(at) || reads.iter().all(|&(b, _)| address_read(b))) {
             continue;
         }
         if work > budget {
@@ -206,6 +209,12 @@ mod tests {
     /// The loads that operations of floats read again, all of whose reads
     /// are such operations.
     fn again(text: &str) -> Vec<u32> {
+        again_known(text, &|_| false)
+    }
+
+    /// The same, where the backend reads the addresses `known` says
+    /// without a register.
+    fn again_known(text: &str, known: &dyn Fn(Value) -> bool) -> Vec<u32> {
         let m = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         verify::module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
         let f = &m.functions[0];
@@ -213,7 +222,7 @@ mod tests {
         let free = |u: Value, _: Value| {
             matches!(f.inst(u), Inst::Bin(BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv, ..))
         };
-        let out = loads(f, &cfg, &free);
+        let out = loads(f, &cfg, &free, known);
         (0..out.len() as u32).filter(|&i| out[i as usize]).collect()
     }
 
@@ -290,6 +299,18 @@ b4:
             .replace("v10:f64 = load v8+8 typed f64 in 1 at 8 to 16", "v10:f64 = load v14+8 typed f64 in 1 at 8 to 16")
             .replace("store v22, v8+8 typed f64 in 1 at 8 to 16", "store v22, v14+8 typed f64 in 1 at 8 to 16");
         assert_eq!(again(&dead), Vec::<u32>::new());
+    }
+
+    /// An address the loop does not read, which the backend reads without a
+    /// register (that of a symbol on i686, `[sym + off]`): the loads are
+    /// read again.
+    #[test]
+    fn addresses_read_without_a_register_need_not_be_live() {
+        let dead = NBODY
+            .replace("v10:f64 = load v8+8 typed f64 in 1 at 8 to 16", "v10:f64 = load v14+8 typed f64 in 1 at 8 to 16")
+            .replace("store v22, v8+8 typed f64 in 1 at 8 to 16", "store v22, v14+8 typed f64 in 1 at 8 to 16");
+        assert_eq!(again_known(&dead, &|a| a == Value(8)), vec![9, 20]);
+        assert_eq!(again_known(&dead, &|a| a == Value(14)), Vec::<u32>::new());
     }
 
     /// A store to the same bytes at the same address in the inner loop.
