@@ -628,6 +628,23 @@ impl<'a> V<'a> {
     pub fn store(self, offset: i32, value: V<'a>) {
         self.f.push(Inst::Store(value.v, self.v, offset), None);
     }
+
+    /// A load from `self + offset` that only hints that this address is
+    /// aligned on the size of `ty` ([`ryvex_ir::Function::hint`]): the
+    /// words of copies of memory at any address, most of them aligned.
+    pub fn load_hinted(self, ty: Type, offset: i32) -> V<'a> {
+        let v = self.load(ty, offset);
+        self.f.func.borrow_mut().set_hint(v.v, ty.bytes());
+        v
+    }
+
+    /// A store to `self + offset` that hints its alignment, as
+    /// [`V::load_hinted`].
+    pub fn store_hinted(self, offset: i32, value: V<'a>) {
+        let bytes = self.f.ty(value.v).bytes();
+        let s = self.f.push(Inst::Store(value.v, self.v, offset), None);
+        self.f.func.borrow_mut().set_hint(s, bytes);
+    }
 }
 
 macro_rules! operator {

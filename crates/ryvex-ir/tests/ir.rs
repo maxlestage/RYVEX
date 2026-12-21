@@ -1154,3 +1154,44 @@ b0:
     let bad = parse::module(&text.replace("align 4", "align 3")).unwrap();
     assert!(verify::module(&bad).is_err());
 }
+
+/// The alignment a load or a store hints without promising it (the
+/// `memarg` of WebAssembly): the text and the binary form keep it, after
+/// the alignment and before the tag, the fingerprint reads it; the
+/// verifier wants a power of two and no alignment beside it; the
+/// interpreter goes on at an address that is not a multiple of it.
+#[test]
+fn hints_of_alignment_of_loads_and_stores() {
+    let text = "export data mut @bytes align 8 = \"\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\t\\n\\x0b\"
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @bytes
+  v1:i32 = load v0+1 hint 4 typed i32
+  v2:i64 = load v0+3 hint 8
+  store v1, v0+5 hint 4
+  v3:i32 = load v0+5 hint 4
+  v4:i32 = sub v3, v1
+  ret v4
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    let f = &m.functions[0];
+    assert_eq!(&binary::read(&binary::function(f)).unwrap(), f);
+    let hint = |n: u32| f.hint(Value(n));
+    assert_eq!((hint(1), hint(2), hint(0)), (Some(4), Some(8), None));
+    assert_eq!(
+        (f.align(Value(1)), f.trusted_aligned(Value(1), 4), f.trusted_aligned(Value(0), 8)),
+        (None, false, true)
+    );
+    let plain = parse::module(&text.replace(" hint 8", "")).unwrap();
+    assert_ne!(fingerprint::canonical(f), fingerprint::canonical(&plain.functions[0]));
+    // Misaligned addresses all, which run.
+    assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 0);
+    for bad in ["hint 3", "align 1 hint 4"] {
+        let wrong = parse::module(&text.replace("hint 8", bad)).unwrap();
+        assert!(verify::module(&wrong).is_err(), "{bad}");
+    }
+}

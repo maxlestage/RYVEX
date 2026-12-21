@@ -265,6 +265,12 @@ fn part_align(f: &Function, v: Value, bytes: u32) -> u32 {
     f.align(v).filter(|&a| a < bytes).unwrap_or(0)
 }
 
+/// The hint of the parts of `bytes` bytes of a load or a store of a vector
+/// that hints its alignment ([`Function::hint`]): no more than `bytes`.
+fn part_hint(f: &Function, v: Value, bytes: u32) -> u32 {
+    f.hint(v).map_or(0, |h| h.min(bytes))
+}
+
 /// Rewrites a function without vectors: each vector value becomes its
 /// lanes, each operation on vectors the operation on each lane (see the
 /// module). Refused, with the reason, for a function that takes, gives or
@@ -356,11 +362,12 @@ pub fn scalarize(f: &Function) -> Result<Function> {
                 Inst::Load(a, off) => {
                     let t = vt.expect("a vector");
                     let l = t.lane().expect("a vector");
-                    let align = part_align(f, v, l.bytes());
+                    let (align, hint) = (part_align(f, v, l.bytes()), part_hint(f, v, l.bytes()));
                     (0..t.lanes())
                         .map(|i| {
                             let x = add(&mut g, &mut out, Inst::Load(a, off + (i * l.bytes()) as i32), Some(l.ty()));
                             g.set_align(x, align);
+                            g.set_hint(x, hint);
                             x
                         })
                         .collect()
@@ -368,10 +375,11 @@ pub fn scalarize(f: &Function) -> Result<Function> {
                 Inst::Store(x, a, off) => {
                     let l = vector_of(x).lane().expect("a vector");
                     let xs = get_lanes(&mut g, &lanes, x, &mut entry_consts);
-                    let align = part_align(f, v, l.bytes());
+                    let (align, hint) = (part_align(f, v, l.bytes()), part_hint(f, v, l.bytes()));
                     for (i, &y) in xs.iter().enumerate() {
                         let s = add(&mut g, &mut out, Inst::Store(y, a, off + (i as u32 * l.bytes()) as i32), None);
                         g.set_align(s, align);
+                        g.set_hint(s, hint);
                     }
                     *g.inst_mut(v) = Inst::Nop;
                     continue;
@@ -829,7 +837,10 @@ pub fn split(f: &Function, target: &str) -> Result<Function> {
                 }
                 Inst::Load(a, off) => {
                     let halves = two(&mut g, &mut out, Inst::Load(a, off), Inst::Load(a, off + 16), h);
-                    halves.iter().for_each(|&x| g.set_align(x, part_align(f, v, 16)));
+                    for &x in &halves {
+                        g.set_align(x, part_align(f, v, 16));
+                        g.set_hint(x, part_hint(f, v, 16));
+                    }
                     halves
                 }
                 Inst::Store(x, a, off) => {
@@ -837,6 +848,7 @@ pub fn split(f: &Function, target: &str) -> Result<Function> {
                     for (k, x) in xs.into_iter().enumerate() {
                         let s = add(&mut g, &mut out, Inst::Store(x, a, off + 16 * k as i32), None);
                         g.set_align(s, part_align(f, v, 16));
+                        g.set_hint(s, part_hint(f, v, 16));
                     }
                     *g.inst_mut(v) = Inst::Nop;
                     continue;

@@ -605,7 +605,7 @@ pub fn has_long_double(t: &Type, types: &Types) -> bool {
         Type::Double(true) => true,
         Type::Array(e, _) => has_long_double(e, types),
         Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
-        Type::Volatile(t) => has_long_double(t, types),
+        Type::Volatile(t) | Type::Aligned(t, _) => has_long_double(t, types),
         _ => false,
     }
 }
@@ -1047,7 +1047,7 @@ pub fn even_pair(t: &Type, conv: Conv, types: &Types) -> bool {
 pub fn natural_align(t: &Type, types: &Types) -> u64 {
     match t {
         Type::Record(id) => types.record(*id).natural_align,
-        Type::Array(e, _) | Type::Volatile(e) => natural_align(e, types),
+        Type::Array(e, _) | Type::Volatile(e) | Type::Aligned(e, _) => natural_align(e, types),
         t => types.align(t),
     }
 }
@@ -1069,7 +1069,7 @@ pub fn stack_even(t: &Type, conv: Conv, types: &Types) -> bool {
 pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     fn count(t: &Type, types: &Types) -> Option<u64> {
         match t {
-            Type::Volatile(t) => count(t, types),
+            Type::Volatile(t) | Type::Aligned(t, _) => count(t, types),
             Type::Record(id) => {
                 let r = types.record(*id);
                 let mut n = 0;
@@ -1534,7 +1534,7 @@ fn bit_field_eightbytes(t: &Type, off: u64, types: &Types, out: &mut [bool]) {
 /// the largest, the first of equals) and integers for the bytes after it.
 fn sparc_parts(t: &Type, off: u64, types: &Types, out: &mut Vec<(u64, u64, bool)>) {
     match t {
-        Type::Volatile(t) => sparc_parts(t, off, types, out),
+        Type::Volatile(t) | Type::Aligned(t, _) => sparc_parts(t, off, types, out),
         Type::Record(id) => {
             let r = types.record(*id);
             if r.union {
@@ -1925,7 +1925,7 @@ pub fn has_vector(t: &Type, types: &Types) -> bool {
     match t {
         Type::Vector(..) => true,
         Type::Record(id) => types.record(*id).fields.iter().any(|f| has_vector(&f.ty, types)),
-        Type::Array(e, _) | Type::Volatile(e) => has_vector(e, types),
+        Type::Array(e, _) | Type::Volatile(e) | Type::Aligned(e, _) => has_vector(e, types),
         _ => false,
     }
 }
@@ -2115,7 +2115,7 @@ pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
 fn v9_clang_places(t: &Type, types: &Types) -> usize {
     let size = types.size(t) as usize;
     match t {
-        Type::Volatile(t) => v9_clang_places(t, types),
+        Type::Volatile(t) | Type::Aligned(t, _) => v9_clang_places(t, types),
         Type::Record(_) | Type::Array(..) if size > 16 => 1,
         Type::Record(_) | Type::Array(..) => size.div_ceil(8).max(1),
         t if t.is_integer() && size < 8 => 1,

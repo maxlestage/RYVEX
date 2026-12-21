@@ -13,15 +13,17 @@
 //! Every branch and jump is followed by a `nop` in its delay slot.
 //!
 //! The processor refuses a misaligned load or store (a Linux kernel then
-//! emulates it, slowly; `qemu` stops the program): those of 2, 4 and 8
-//! bytes are written for any address, with `lwl`/`lwr`, `ldl`/`ldr`, their
-//! stores or byte by byte, unless the selection knows the address is
-//! aligned (a slot of the frame, a data object of the module). Those the IR
-//! knows to be misaligned ([`ryvex_ir::Function::align`]) are among them,
-//! as clang writes them. Which end of the value each of the two
-//! instructions takes is all that the byte order of the target changes
-//! here, with the order of the bytes of an instruction word ([`Asm::new`]
-//! takes the order).
+//! emulates it, slowly; `qemu` stops the program). An access is taken to
+//! be aligned on its size, as clang takes it, unless the IR says less of
+//! its address ([`ryvex_ir::Function::align`]) or only hints it
+//! ([`ryvex_ir::Function::hint`], the `memarg` of WebAssembly): those of
+//! 2, 4 and 8 bytes are then written for any address, as clang writes
+//! them, with `lwl`/`lwr`, `ldl`/`ldr`, their stores or byte by byte,
+//! unless the selection knows the address is aligned all the same (a slot
+//! of the frame, a data object of the module). Which end of the value each
+//! of the two instructions takes is all that the byte order of the target
+//! changes here, with the order of the bytes of an instruction word
+//! ([`Asm::new`] takes the order).
 
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};

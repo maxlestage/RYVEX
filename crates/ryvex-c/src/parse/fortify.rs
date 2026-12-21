@@ -364,6 +364,7 @@ impl Parser {
                 sub(format!("P{below}"), seen)
             }
             (None, Type::Volatile(to)) => sub(format!("V{}", self.mangled_type(to, constant, seen)), seen),
+            (None, Type::Aligned(to, _)) => self.mangled_type(to, constant, seen),
             (None, Type::Record(id)) => match &self.types.record(*id).tag {
                 Some(tag) => sub(format!("{}{tag}", tag.len()), seen),
                 None => "v".into(),

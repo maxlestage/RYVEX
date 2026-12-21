@@ -465,6 +465,8 @@ fn memarg_alignment() {
         },
         // A hint is not a promise: 4 for an address that is odd.
         Code::new().i32(33).mem_aligned(0x29, 2, 0).bytes(),
+        // Nor one of the size of the access.
+        Code::new().i32(33).mem_aligned(0x29, 3, 0).bytes(),
     ]
     .into_iter()
     .map(Code)
@@ -474,10 +476,14 @@ fn memarg_alignment() {
     let m = import(&wasm, &Options::default()).unwrap();
     let text = m.to_string();
     // The loads and stores of main whose hints are below their sizes say
-    // 1, and only those; the words of memory.copy and memory.fill too.
+    // 1 (15 in the pieces, the 13 that keep their results); those whose
+    // hints are their sizes hint them; the words of memory.copy and
+    // memory.fill say 1.
     let main = text.split("\nfn @").find(|f| f.split('(').next().is_some_and(|n| n.ends_with("_main"))).expect("main");
     let said = |a: u32| main.matches(&format!(" align {a}\n")).count();
-    assert_eq!((said(1), said(2), said(4)), (27, 0, 0), "{main}");
+    let hinted = |h: u32| main.matches(&format!(" hint {h}\n")).count();
+    assert_eq!((said(1), said(2), said(4)), (28, 0, 0), "{main}");
+    assert_eq!((hinted(1), hinted(2), hinted(4), hinted(8)), (0, 0, 1, 2), "{main}");
     for helper in ["__wasm_memmove", "__wasm_memset"] {
         let f = text.split("\nfn @").find(|f| f.starts_with(helper)).expect(helper);
         assert!(f.contains(" align 1\n"), "{f}");
@@ -487,7 +493,7 @@ fn memarg_alignment() {
     assert_eq!(&r[..2], &[0x9988_7766_5544_3322, 0xaa99_8877_6655_4433]);
     assert_eq!(&r[5..8], &[0x0102_0304_0506_0708, 0x0a0b_0c0d, 0x4049_0fdb]);
     assert_eq!(&r[8..10], &[0x8877_6655_4433_2211, 0x8877_6655]);
-    assert_eq!(r[11], 0x9988_7766_5544_3322);
+    assert_eq!(r[11..13], [0x9988_7766_5544_3322; 2]);
 }
 
 #[test]

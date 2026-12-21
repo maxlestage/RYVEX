@@ -782,14 +782,16 @@ fn throw_cast(f: &Fb) {
 }
 
 /// `(to, from, bytes)`: copies memory that does not overlap, or towards
-/// lower addresses.
+/// lower addresses. Its words are at any multiple of the size of an
+/// element (the chars of a string from its middle): they hint their
+/// alignment, which SPARC64 tests and MIPS64 reads with `lwl`/`lwr`.
 fn copy(f: &Fb) {
     let (to, from, n) = (f.param(0), f.param(1), f.param(2));
     let i = f.var(I64);
     f.while_(
         || (i.get() + 8).sle(n),
         || {
-            to.offset(i.get()).store(0, from.offset(i.get()).load(I64, 0));
+            to.offset(i.get()).store_hinted(0, from.offset(i.get()).load_hinted(I64, 0));
             i.add(8);
         },
     );
@@ -815,7 +817,7 @@ fn move_bytes(f: &Fb) {
         || i.get().sge(8),
         || {
             i.add(-8);
-            to.offset(i.get()).store(0, from.offset(i.get()).load(I64, 0));
+            to.offset(i.get()).store_hinted(0, from.offset(i.get()).load_hinted(I64, 0));
         },
     );
     f.while_(

@@ -191,10 +191,11 @@ pub(crate) fn has_void_call_ind(f: &Function) -> bool {
 
 /// The alignment (its logarithm) a load or a store tells the engine: that of
 /// its size, or less where the IR says its address is less aligned
-/// ([`Function::align`]), as clang writes `p2align`. Any address works; the
-/// engine may be slower where it was told more than the truth.
+/// ([`Function::align`]) or hints it ([`Function::hint`]), as clang writes
+/// `p2align`. Any address works; the engine may be slower where it was told
+/// more than the truth.
 fn hint(f: &Function, v: Value, natural: u32) -> u32 {
-    f.align(v).map_or(natural, |a| natural.min(a.trailing_zeros()))
+    f.align(v).or(f.hint(v)).map_or(natural, |a| natural.min(a.trailing_zeros()))
 }
 
 fn narrow(t: Type) -> bool {

@@ -424,6 +424,10 @@ impl Checker<'_> {
         if let Some(align) = f.align(v).or(f.call_align(v)) {
             want(align.is_power_of_two(), "bad alignment of an access: a power of two")?;
         }
+        if let Some(hint) = f.hint(v) {
+            want(hint.is_power_of_two(), "bad hint of alignment of an access: a power of two")?;
+            want(f.align(v).is_none(), "an access says an alignment or a hint, not both")?;
+        }
         match f.inst(v) {
             Inst::Param(i) => want(f.params.get(*i as usize).copied() == ty, "the param does not match the signature"),
             Inst::Iconst(x) => {

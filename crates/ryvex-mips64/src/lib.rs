@@ -136,7 +136,7 @@ impl RegInfo for Regs {
 
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee, and nothing is known of the
-/// alignment of the data it reaches.
+/// alignment of the data it reaches (but what its accesses say).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     compile_function_in(ByteOrder::Little, f)
 }

@@ -211,7 +211,8 @@ impl<'m> Interpreter<'m> {
 
     /// The address of the load or the store `v`, a multiple of the
     /// alignment its producer says it has ([`Function::align`]): what the
-    /// backends of the processors that refuse a misaligned access trust.
+    /// backends of the processors that refuse a misaligned access trust. A
+    /// hint ([`Function::hint`]) is no promise: any address goes.
     fn access(&self, f: &Function, v: Value, base: u64, off: i32) -> Run<u64> {
         let at = self.address(base, off);
         match f.align(v) {

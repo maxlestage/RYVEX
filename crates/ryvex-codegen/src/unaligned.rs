@@ -10,9 +10,12 @@
 //! a `ptr` through the integer of its bits. A value of 8 bytes on a target
 //! of 32-bit registers is two words, each put together alone.
 //!
-//! The pieces say their alignment, that of their size: a backend that
-//! tests the address of an access it cannot prove aligned (SPARC64) knows
-//! they are ([`InstData::align`]).
+//! The pieces say their alignment, that of their size
+//! ([`InstData::align`]).
+//!
+//! An access that only hints its alignment ([`Function::hint`]: the
+//! `memarg` of WebAssembly) is split where the target says so
+//! ([`Target::hints`]), as one at any address.
 
 use ryvex_ir::{BinOp, ByteOrder, CastOp, DebugValue, Function, Inst, InstData, Type, TypeTag, Value};
 use std::borrow::Cow;
@@ -30,6 +33,12 @@ pub struct Target {
     pub int_most: u32,
     /// The same of an access of a float (`fld` of RISC-V 32 wants 8).
     pub float_most: u32,
+    /// Whether an access that only hints its alignment
+    /// ([`Function::hint`]) is split too, as one at any address: where a
+    /// misaligned access gives a wrong value (ARM before ARMv7). The others
+    /// take it whole: their system emulates a misaligned one (RISC-V), or
+    /// their backend tests its address (SPARC64).
+    pub hints: bool,
 }
 
 impl Target {
@@ -59,6 +68,7 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
         };
         match (ty, f.align(v)) {
             (Some(t), Some(a)) => target.splits(t, a),
+            (Some(t), None) if target.hints && f.hint(v).is_some() => target.splits(t, 1),
             _ => false,
         }
     };
@@ -74,7 +84,8 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
                 out.push(v);
                 continue;
             }
-            let align = g.align(v).expect("an alignment");
+            // An access that only hints its alignment is at any address.
+            let align = g.align(v).unwrap_or(1);
             let inst = g.inst(v).clone();
             let mut e = Emit { g: &mut g, out: &mut out, target };
             match inst {
@@ -103,7 +114,7 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
 }
 
 fn nop() -> InstData {
-    InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0 }
+    InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0 }
 }
 
 /// Adds instructions at the end of a block being made.
@@ -359,7 +370,7 @@ b0:
             (ByteOrder::Little, 4, 4, 8),
         ];
         for (order, ptr, int_most, float_most) in targets {
-            let target = Target { order, ptr, int_most, float_most };
+            let target = Target { order, ptr, int_most, float_most, hints: false };
             let layout = DataLayout::new(order, ptr);
             let want = interp::run_in(layout, &m, "main", &[], 1000).unwrap();
             let mut split = m.clone();
@@ -384,8 +395,24 @@ b0:
         // Nothing to split: the function itself.
         let aligned = parse::module(&PROGRAM.replace(" align 1", "").replace(" align 2", "").replace(" align 4", ""));
         let f = &aligned.unwrap().functions[0];
-        let target = Target { order: ByteOrder::Big, ptr: 8, int_most: 8, float_most: 8 };
+        let target = Target { order: ByteOrder::Big, ptr: 8, int_most: 8, float_most: 8, hints: false };
         assert!(matches!(expand(f, target), Cow::Borrowed(_)));
+        // Accesses that only hint their alignment: taken whole where the
+        // target takes them, split as at any address where it does not.
+        let hinted = PROGRAM.replace(" align 1\n", " hint 8\n").replace(" align 2\n", " hint 8\n");
+        let hinted = parse::module(&hinted.replace(" align 4\n", " hint 8\n")).unwrap();
+        verify::module(&hinted).unwrap();
+        let f = &hinted.functions[0];
+        assert!(matches!(expand(f, target), Cow::Borrowed(_)));
+        let older_arm = Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4, hints: true };
+        let layout = DataLayout::new(ByteOrder::Little, 4);
+        let want = interp::run_in(layout, &hinted, "main", &[], 1000).unwrap();
+        let mut split = hinted.clone();
+        split.functions[0] = expand(f, older_arm).into_owned();
+        verify::module(&split).unwrap();
+        let g = &split.functions[0];
+        assert!(g.blocks[0].insts.iter().all(|&v| g.hint(v).is_none()), "{g}");
+        assert_eq!(interp::run_in(layout, &split, "main", &[], 1000).unwrap().code, want.code);
     }
 
     #[test]

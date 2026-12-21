@@ -1605,15 +1605,17 @@ pub const MEMORY_FUNCTIONS: [&str; 3] = ["memcpy", "memmove", "memset"];
 /// An instruction and the type of its result, with the [`TypeTag`] of a
 /// load or a store (`TypeTag::NONE` for the others) and the alignment of
 /// its address (0: none said; see [`Function::align`], and
-/// [`Function::call_align`] for the calls of `memcpy`...). The tag and the
-/// alignment of another instruction are not read: a pass that makes a load
-/// something else leaves them.
+/// [`Function::call_align`] for the calls of `memcpy`...), or the one
+/// expected of it without a promise (0: none; see [`Function::hint`]). The
+/// tag, the alignment and the hint of another instruction are not read: a
+/// pass that makes a load something else leaves them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstData {
     pub inst: Inst,
     pub ty: Option<Type>,
     pub tag: TypeTag,
     pub align: u32,
+    pub hint: u32,
 }
 
 /// How a block ends.
@@ -1834,13 +1836,16 @@ impl Function {
     /// producer of the IR says it: a power of two, the address `addr +
     /// offset` a multiple of it. The front-ends say it of the accesses
     /// they know to be less aligned than their size (a `ptr` counting 8
-    /// bytes): the members of packed structures, the `align 1` of LLVM;
-    /// an access that says nothing may be taken as aligned on its size
-    /// (the backends of SPARC64 and MIPS64 still test or split those they
-    /// cannot prove aligned). The backends of the processors that refuse a
-    /// misaligned access split one that says less into accesses they take,
-    /// as clang does (`ryvex_codegen::unaligned`). `None` for an access
-    /// that says nothing, and for any other instruction.
+    /// bytes): the members of packed structures, the `align 1` of LLVM,
+    /// the accesses of the memory of WebAssembly whose `memarg` hints less
+    /// than their size (one that hints its size says a hint instead,
+    /// [`Function::hint`]). An access that says nothing is taken to be
+    /// aligned on its size, as clang takes an access of LLVM with the
+    /// alignment of its type: the backends of the processors that refuse a misaligned
+    /// access read and write it with one instruction, and split one that
+    /// says less into accesses they take, as clang does
+    /// (`ryvex_codegen::unaligned`; MIPS64 with `lwl`/`lwr`). `None` for an
+    /// access that says nothing, and for any other instruction.
     pub fn align(&self, v: Value) -> Option<u32> {
         let data = &self.insts[v.index()];
         let access = matches!(data.inst, Inst::Load(..) | Inst::Store(..));
@@ -1868,12 +1873,49 @@ impl Function {
         self.insts[v.index()].align = align;
     }
 
-    /// Gives `v` the tag and the alignment of the instruction `src` (of
-    /// this function or another): a copy of a load or a store, as the
-    /// inliner, the unrolling of loops and their rotation make.
+    /// The alignment the producer of the IR expects of the address of a
+    /// load or a store without promising it (`load v0 hint 8`): the hint of
+    /// the `memarg` of WebAssembly, which an access at any address may give.
+    /// A power of two; an access says either an alignment
+    /// ([`Function::align`]) or a hint, not both. Nothing stops at an
+    /// address that is not a multiple of it (the interpreter neither): the
+    /// backends of the processors that take a misaligned access read it as
+    /// any other, SPARC64 tests the address when the program runs (one
+    /// instruction when it is aligned, bytes otherwise), MIPS64 reads it
+    /// with `lwl`/`lwr`, RISC-V in one instruction (Linux takes a
+    /// misaligned one, slowly, as Cranelift has it), ARM before ARMv7 in
+    /// bytes. `None` for an access that says none, and for any other
+    /// instruction.
+    pub fn hint(&self, v: Value) -> Option<u32> {
+        let data = &self.insts[v.index()];
+        let access = matches!(data.inst, Inst::Load(..) | Inst::Store(..));
+        (access && data.hint != 0).then_some(data.hint)
+    }
+
+    /// Says the alignment expected of the address of a load or a store
+    /// (see [`Function::hint`]); 0 says nothing.
+    pub fn set_hint(&mut self, v: Value, hint: u32) {
+        self.insts[v.index()].hint = hint;
+    }
+
+    /// Whether the address of the load or the store `v` of `bytes` bytes is
+    /// promised to be a multiple of `bytes`: it says nothing (taken to be
+    /// aligned on its size), or an alignment of `bytes` at least. An access
+    /// that only hints its alignment is not.
+    pub fn trusted_aligned(&self, v: Value, bytes: u32) -> bool {
+        match (self.align(v), self.hint(v)) {
+            (Some(a), _) => a >= bytes,
+            (None, Some(_)) => false,
+            (None, None) => true,
+        }
+    }
+
+    /// Gives `v` the tag, the alignment and the hint of the instruction
+    /// `src` (of this function or another): a copy of a load or a store, as
+    /// the inliner, the unrolling of loops and their rotation make.
     pub fn copy_marks(&mut self, v: Value, src: &InstData) {
         let data = &mut self.insts[v.index()];
-        (data.tag, data.align) = (src.tag, src.align);
+        (data.tag, data.align, data.hint) = (src.tag, src.align, src.hint);
     }
 
     /// The type of a value that has one.
@@ -1899,7 +1941,7 @@ impl Function {
 
     /// Adds an instruction to the arena, in no block.
     pub fn add_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE, align: 0 });
+        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE, align: 0, hint: 0 });
         Value(self.insts.len() as u32 - 1)
     }
 

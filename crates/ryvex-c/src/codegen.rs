@@ -1154,6 +1154,51 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// The alignment of `base + off`: `base` is aligned as the slot of the
+    /// frame it is says, else to `align` (that of the type of the object
+    /// there), or less where [`FnGen::mem`] noted it.
+    fn align_at(&self, base: Value, off: i64, align: u64) -> u64 {
+        let align = match *self.func.inst(base) {
+            Inst::Slot { align, .. } => u64::from(align),
+            _ => align,
+        };
+        let align = align.min(self.base_align(base, 0)).max(1);
+        if off == 0 { align } else { align.min(1 << off.trailing_zeros()) }
+    }
+
+    /// A load of a piece of an aggregate that a convention passes in
+    /// registers, at `base + off` ([`FnGen::align_at`]): it says its
+    /// alignment where that is below its size (a member of a packed
+    /// structure). A slot of the frame is aligned for its pieces first, as
+    /// clang aligns the temporary it passes or receives them through.
+    fn load_piece(&mut self, t: T, base: Value, off: i64, align: u64) -> Value {
+        self.align_slot_for(base, t);
+        let at = self.align_at(base, off, align);
+        let v = self.load(t, base, off);
+        self.misaligned(v, t, at);
+        v
+    }
+
+    /// The store of a piece, as [`FnGen::load_piece`].
+    fn store_piece(&mut self, v: Value, base: Value, off: i64, align: u64) {
+        let t = self.ty(v);
+        self.align_slot_for(base, t);
+        let at = self.align_at(base, off, align);
+        let s = self.store(v, base, off);
+        self.misaligned(s, t, at);
+    }
+
+    /// Raises the alignment of `base`, when it is a slot of the frame, to
+    /// that of the pieces of type `t` (8 bytes at most).
+    fn align_slot_for(&mut self, base: Value, t: T) {
+        let want = t.bytes().min(8);
+        if let Inst::Slot { size, align } = *self.func.inst(base)
+            && align < want
+        {
+            *self.func.inst_mut(base) = Inst::Slot { size, align: want };
+        }
+    }
+
     /// Fills `size` bytes with zeros.
     fn zero(&mut self, dst: Value, off: i64, size: u64, align: u64) {
         if size > 128 {
@@ -2023,25 +2068,25 @@ impl<'a> FnGen<'a> {
                     }
                     Class::Pieces(ps) => {
                         for (_, off) in ps {
-                            self.store(incoming[k], slot, *off as i64);
+                            self.store_piece(incoming[k], slot, *off as i64, 0);
                             k += 1;
                         }
                     }
                     // Its bytes, 8 by 8, into a slot of whole words.
                     Class::Stack(words) => {
                         for w in 0..*words {
-                            self.store(incoming[k], slot, 8 * w as i64);
+                            self.store_piece(incoming[k], slot, 8 * w as i64, 0);
                             k += 1;
                         }
                     }
                     Class::Narrow(t) => {
                         let v = self.cast_ir(CastOp::Trunc, incoming[k], *t);
-                        self.store(v, slot, 0);
+                        self.store_piece(v, slot, 0, 0);
                         k += 1;
                     }
                     Class::Right(n) => {
                         let v = self.right_to_memory(incoming[k], *n);
-                        self.store(v, slot, 0);
+                        self.store_piece(v, slot, 0, 0);
                         k += 1;
                     }
                     Class::Indirect => {
@@ -2155,7 +2200,7 @@ impl<'a> FnGen<'a> {
                     for (k, halves) in slots.quads(n).into_iter().enumerate() {
                         for (h, s) in halves.into_iter().enumerate() {
                             let v = self.received(incoming, s, T::F64, def.loc)?;
-                            self.store(v, slot, ps[2 * k + h].1 as i64);
+                            self.store_piece(v, slot, ps[2 * k + h].1 as i64, 0);
                         }
                     }
                 }
@@ -2181,7 +2226,7 @@ impl<'a> FnGen<'a> {
                     if let Some(places) = places {
                         for (&(t, off), s) in ps.iter().zip(places) {
                             let v = self.received(incoming, s, t, def.loc)?;
-                            self.store(v, slot, off as i64);
+                            self.store_piece(v, slot, off as i64, 0);
                         }
                     } else {
                         self.locals[local] = self.received_whole(incoming, &mut slots, &lty, def.loc)?;
@@ -2197,7 +2242,7 @@ impl<'a> FnGen<'a> {
                     let s = slots.scalar(T::I64);
                     let v = self.received(incoming, s, T::I64, def.loc)?;
                     let v = self.cast_ir(CastOp::Trunc, v, *t);
-                    self.store(v, slot, 0);
+                    self.store_piece(v, slot, 0, 0);
                 }
                 Class::Right(_) | Class::X87 => return err(def.loc, "internal error: a parameter of the wrong kind"),
                 Class::Indirect => {
@@ -2605,7 +2650,7 @@ impl<'a> FnGen<'a> {
                 let size = self.size(&e.ty);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
                 self.copy_typed(tmp, src, &e.ty);
-                let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load(t, tmp, off as i64)).collect();
+                let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load_piece(t, tmp, off as i64, 0)).collect();
                 for (i, &v) in vals.iter().enumerate().skip(1) {
                     self.push(Inst::RetExtra(i as u32, v), None);
                 }
@@ -2691,12 +2736,28 @@ impl<'a> FnGen<'a> {
     }
 
     /// Initializes an object: zeros where the initializer says nothing.
+    /// `base` is aligned as the type of the object; a member of a packed
+    /// structure at an offset that is not a multiple of its size is
+    /// written as an access that says so ([`FnGen::misaligned`]).
     fn init_object(&mut self, base: Value, ty: &Type, init: &Init) -> Result<()> {
         if self.init_vector(base, ty, init)? {
             return Ok(());
         }
         let size = self.size(ty);
-        let align = self.types.align(ty);
+        let mut align = self.types.align(ty);
+        // Constant bytes are written 8, 4 or 2 at a time: a slot of the
+        // frame is aligned for that, as LLVM aligns an object of the stack
+        // it copies a constant to, so that the writes need not be split
+        // where the processor refuses a misaligned access.
+        if init.items.iter().any(|i| matches!(i.kind, InitKind::Bytes(_)))
+            && let Inst::Slot { size: bytes, align: had } = *self.func.inst(base)
+        {
+            let want = [8, 4, 2].into_iter().find(|&c| bytes >= c).unwrap_or(1);
+            if had < want {
+                *self.func.inst_mut(base) = Inst::Slot { size: bytes, align: want };
+            }
+            align = align.max(want as u64);
+        }
         let whole = init.items.len() == 1
             && init.items[0].offset == 0
             && match &init.items[0].kind {
@@ -2708,25 +2769,24 @@ impl<'a> FnGen<'a> {
         if !whole {
             self.zero(base, 0, size, align);
         }
+        // The alignment of `base + off`.
+        let at = |off: i64| if off == 0 { align } else { align.min(1 << off.trailing_zeros()) };
         for item in &init.items {
             let off = item.offset as i64;
+            let place = LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE, align: at(off) };
             match &item.kind {
                 InitKind::Scalar(e, _) if self.types.is_pair(&e.ty) => {
                     let p = self.wide(e)?;
-                    self.store_wide(p, LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
+                    self.store_wide(p, place);
                 }
                 InitKind::Scalar(e, bits) => {
                     let v = self.rval(e)?;
-                    self.store_lv(
-                        LV { base, off, bits: *bits, volatile: false, tag: TypeTag::NONE, align: 0 },
-                        v,
-                        &e.ty,
-                    );
+                    self.store_lv(LV { bits: *bits, ..place }, v, &e.ty);
                 }
                 InitKind::Copy(e) => {
                     let src = self.mem(e)?;
                     let n = self.size(&e.ty);
-                    let a = self.types.align(&e.ty);
+                    let a = self.types.align(&e.ty).min(at(off));
                     self.copy(base, off, src, 0, n, a);
                 }
                 InitKind::Bytes(b) => {
@@ -2755,7 +2815,8 @@ impl<'a> FnGen<'a> {
                                 _ => T::I8,
                             };
                             let k = self.iconst(t, int_of_bytes(&b[o..o + n], self.types.big_endian) as i64);
-                            self.store(k, base, off + o as i64);
+                            let s = self.store(k, base, off + o as i64);
+                            self.misaligned(s, t, at(off + o as i64));
                             o += n;
                         }
                     }
@@ -2906,11 +2967,19 @@ impl<'a> FnGen<'a> {
             RV::Wide(p) => self.spill(p),
             _ => return err(e.loc, "internal error: expected a structure"),
         };
+        self.note_alignment(e, v);
+        Ok(v)
+    }
+
+    /// Keeps the alignment of the address `v` of the value of `e` (a
+    /// structure, a vector) when it is below that of its type: a member of
+    /// a packed structure ([`FnGen::base_align`]).
+    fn note_alignment(&mut self, e: &Expr, v: Value) {
         let align = self.lv_align(e);
         if align < self.types.align(&e.ty) {
-            self.misaligned_bases.insert(v, align);
+            let known = self.misaligned_bases.get(&v).copied().unwrap_or(u64::MAX);
+            self.misaligned_bases.insert(v, align.min(known));
         }
-        Ok(v)
     }
 
     /// The alignment of `base + off`: below that of its type when
@@ -2937,13 +3006,17 @@ impl<'a> FnGen<'a> {
     /// as the structure is and as its offset in it allows, so that the
     /// members of a packed structure may be aligned below their types, and
     /// an element of an array no more than the array (its elements are at
-    /// multiples of their size, which their alignment divides).
+    /// multiples of their size, which their alignment divides), and what a
+    /// pointer to a type named with a lower alignment points to no more
+    /// than that ([`Type::Aligned`]).
     fn lv_align(&self, e: &Expr) -> u64 {
         match &e.kind {
             ExprKind::Member(b, f) => match f.offset {
                 0 => self.lv_align(b),
                 off => self.lv_align(b).min(1 << off.trailing_zeros()),
             },
+            // Through a pointer to a type named with a lower alignment.
+            ExprKind::Deref(p) if let Some(a) = p.ty.pointee_align() => self.types.align(&e.ty).min(a as u64),
             ExprKind::Deref(p) => match &p.kind {
                 ExprKind::PtrAdd(a, _, _) if let ExprKind::Decay(array) = &a.kind => {
                     self.lv_align(array).min(self.types.align(&e.ty))
@@ -3807,7 +3880,12 @@ impl<'a> FnGen<'a> {
                     let lv = self.lvalue(l)?;
                     let n = self.size(ty);
                     let a = self.types.align(ty);
-                    let from = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
+                    // A member of a packed structure is read as it is aligned.
+                    let align = match self.base_align(src, 0) {
+                        u64::MAX => 0,
+                        a => a,
+                    };
+                    let from = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align };
                     if !self.copy_vector(lv, from, ty) {
                         self.copy_lv(lv, from, n, a);
                     }
@@ -3911,6 +3989,11 @@ impl<'a> FnGen<'a> {
                 }
                 self.switch_to(end);
                 let v = self.load(t, tmp, 0);
+                if record {
+                    // Either address, as aligned as the less aligned.
+                    self.note_alignment(a, v);
+                    self.note_alignment(b, v);
+                }
                 if record { RV::Mem(v) } else { RV::Val(v) }
             }
             ExprKind::Comma(a, b) => {
@@ -4327,6 +4410,11 @@ impl<'a> FnGen<'a> {
         let mut vals: Vec<(RV, Type, bool)> = vec![];
         for (i, a) in args.iter().enumerate() {
             let v = self.expr(a)?;
+            // A structure or a vector of a packed structure is copied from
+            // where it is as its alignment allows.
+            if let RV::Mem(m) = v {
+                self.note_alignment(a, m);
+            }
             match fty.params.get(i).filter(|_| fty.prototyped) {
                 Some(p) => {
                     let v = if &a.ty != p && p.is_scalar() && a.ty.is_scalar() {
@@ -4725,7 +4813,7 @@ impl<'a> FnGen<'a> {
                     RV::Wide(_) | RV::None => return err(loc, "internal error: a structure argument"),
                 }
                 for &(pt, off) in ps {
-                    let mut x = self.load(pt, tmp, off as i64);
+                    let mut x = self.load_piece(pt, tmp, off as i64, 0);
                     if float_as_int && pt.is_float() {
                         x = self.cast_ir(CastOp::Bitcast, x, if pt == T::F32 { T::I32 } else { T::I64 });
                     }
@@ -4744,7 +4832,7 @@ impl<'a> FnGen<'a> {
             }
             Class::Narrow(nt) => {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
-                let x = self.load(*nt, *src, 0);
+                let x = self.load_piece(*nt, *src, 0, self.types.align(t));
                 ir_args.push(self.cast_ir(CastOp::Zext, x, T::I64));
             }
             Class::Right(n) => {
@@ -4985,7 +5073,7 @@ impl<'a> FnGen<'a> {
                 let size = self.size(ret_ty);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
                 for (&(_, off), v) in ps.iter().zip(results) {
-                    self.store(v, tmp, off as i64);
+                    self.store_piece(v, tmp, off as i64, 0);
                 }
                 RV::Mem(tmp)
             }
@@ -5044,7 +5132,7 @@ impl<'a> FnGen<'a> {
                     let n = abi::quad_members(t, self.conv, self.types);
                     for (k, halves) in slots.quads(n).into_iter().enumerate() {
                         for (h, s) in halves.into_iter().enumerate() {
-                            let x = self.load(T::F64, *src, ps[2 * k + h].1 as i64);
+                            let x = self.load_piece(T::F64, *src, ps[2 * k + h].1 as i64, self.types.align(t));
                             placed.push((x, s));
                         }
                     }
@@ -5060,7 +5148,7 @@ impl<'a> FnGen<'a> {
                 }
                 (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() || abi::even_pair(t, self.conv, self.types) => {
                     for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
-                        let x = self.load(pt, *src, off as i64);
+                        let x = self.load_piece(pt, *src, off as i64, self.types.align(t));
                         placed.push((x, s));
                     }
                 }
@@ -5078,7 +5166,7 @@ impl<'a> FnGen<'a> {
                     let places = if let [t] = kinds[..] { Some(vec![slots.scalar(t)]) } else { slots.pieces(&kinds) };
                     if let Some(places) = places {
                         for ((pt, off), s) in ps.into_iter().zip(places) {
-                            let x = self.load(pt, tmp, off as i64);
+                            let x = self.load_piece(pt, tmp, off as i64, 0);
                             placed.push((x, s));
                         }
                     } else {
@@ -5094,7 +5182,7 @@ impl<'a> FnGen<'a> {
                     self.place_whole(&mut placed, &mut slots, tmp, size, even);
                 }
                 (Class::Narrow(nt), RV::Mem(src)) => {
-                    let x = self.load(nt, *src, 0);
+                    let x = self.load_piece(nt, *src, 0, self.types.align(t));
                     let x = self.cast_ir(CastOp::Zext, x, T::I64);
                     placed.push((x, slots.scalar(T::I64)));
                 }

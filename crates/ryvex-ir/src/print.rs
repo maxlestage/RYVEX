@@ -188,6 +188,9 @@ pub fn inst_line(f: &Function, v: Value) -> String {
         if let Some(a) = f.align(v) {
             text.push_str(&format!(" align {a}"));
         }
+        if let Some(h) = f.hint(v) {
+            text.push_str(&format!(" hint {h}"));
+        }
         text.push_str(&tag_text(data.tag));
     }
     if let Some(a) = f.call_align(v) {

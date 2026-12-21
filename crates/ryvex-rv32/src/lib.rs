@@ -199,7 +199,13 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     // an `i64` is two words, a `double` loaded by `fld` wants 8.
     let f = &*ryvex_codegen::unaligned::expand(
         f,
-        ryvex_codegen::unaligned::Target { order: ryvex_ir::ByteOrder::Little, ptr: 4, int_most: 4, float_most: 8 },
+        ryvex_codegen::unaligned::Target {
+            order: ryvex_ir::ByteOrder::Little,
+            ptr: 4,
+            int_most: 4,
+            float_most: 8,
+            hints: false,
+        },
     );
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);

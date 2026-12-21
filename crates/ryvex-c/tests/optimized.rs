@@ -501,6 +501,54 @@ int read_volatile(volatile struct odd *o) { return o->i; }
     }
 }
 
+/// What a pointer to a name of a type aligned below its type points to
+/// says that alignment, as GCC and clang lower it (zstd reads memory so);
+/// an object of such a name keeps the layout of its type. The constant
+/// bytes and the members an initializer writes at an odd place of a local
+/// say theirs too, as do the pieces of a packed structure returned in
+/// registers.
+#[test]
+fn names_of_types_aligned_below_their_types_say_it() {
+    let src = r#"
+typedef unsigned u32a __attribute__((aligned(1)));
+typedef __attribute__((aligned(1))) unsigned long long u64a;
+typedef u64a u64b;
+typedef unsigned short u16a __attribute__((aligned(2)));
+unsigned read32(const void *p) { return *(const u32a *)p; }
+unsigned long long read64(const void *p, int k) { return ((const u64b *)p)[k]; }
+void write64(void *p, unsigned long long v) { *(u64a *)p = v; }
+unsigned read16(const u16a *p) { return *p; }
+unsigned plain(const unsigned *p) { return *p; }
+int layout(void) { u32a x = 3; return (int)sizeof(u32a) + (int)_Alignof(struct { char c; u32a x; }) + (int)x; }
+struct __attribute__((packed)) one { char c; int i; };
+struct named { char c; char name[12]; };
+int init(void) { struct one o = {1, 2}; struct named n = {3, "abcdefghijk"}; return o.i + n.name[4]; }
+struct __attribute__((packed)) pf { float a; double b; };
+struct pf give(double x) { struct pf v = {1, x}; return v; }
+"#;
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O0);
+        let said = |name: &str| alignments(&m, name).into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        let n = arch.name();
+        let s = |t: &str, x: u32| (t.to_string(), x);
+        assert_eq!(said("read32"), [s("i32", 1)], "{n}");
+        assert_eq!(said("read64"), [s("i64", 1)], "{n}");
+        assert_eq!(said("write64"), [s("i64", 1)], "{n}");
+        assert!(said("read16").is_empty(), "{n}: {:?}", said("read16"));
+        assert!(said("plain").is_empty(), "{n}: {:?}", said("plain"));
+        assert!(said("layout").is_empty(), "{n}: {:?}", said("layout"));
+        // The member at 1, and the bytes of the name from 1 on.
+        assert!(said("init").contains(&s("i32", 1)), "{n}: {:?}", alignments(&m, "init"));
+        assert!(said("init").contains(&s("i64", 1)), "{n}: {:?}", alignments(&m, "init"));
+    }
+    // The double at 4 of a structure MIPS64 returns in float registers.
+    for arch in [Arch::Mips64el, Arch::Mips64] {
+        let m = compile(src, arch, Level::O0);
+        let said = alignments(&m, "give").into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        assert!(said.contains(&("f64".to_string(), 4)), "{}: {said:?}", arch.name());
+    }
+}
+
 #[test]
 fn copies_of_memory_say_the_alignment_of_their_pointers() {
     let src = r#"

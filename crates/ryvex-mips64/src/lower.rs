@@ -208,15 +208,22 @@ impl Lower<'_> {
         self.konst(v).filter(|x| (0..65536).contains(x)).map(|x| x as i32)
     }
 
-    /// Whether `bytes` bytes at `a + off` are known to be aligned on their
-    /// size: in a slot of the frame or a data object of the module.
-    fn aligned(&self, a: Value, off: i32, bytes: u32) -> bool {
+    /// Whether the `bytes` bytes at `a + off` that the access `v` reads or
+    /// writes are aligned on their size: when the access says nothing of
+    /// its address, as clang takes an access of LLVM with the alignment of
+    /// its type, or says enough, but not when it only hints its alignment
+    /// (see [`ryvex_ir::Function::trusted_aligned`]); or in a slot of the
+    /// frame or a data object of the module.
+    fn aligned(&self, v: Value, a: Value, off: i32, bytes: u32) -> bool {
+        if bytes == 1 || self.p.func.trusted_aligned(v, bytes) {
+            return true;
+        }
         let align = match self.p.func.inst(a) {
             I::Slot { size, align } => slot_align(*size, *align),
             I::Addr(sym) => self.known.data_align.get(sym.as_str()).copied().unwrap_or(1),
             _ => 1,
         };
-        bytes == 1 || (align >= bytes && off % bytes as i32 == 0)
+        align >= bytes && off % bytes as i32 == 0
     }
 
     /// The register of a value; `$zero` for the constant 0.
@@ -503,7 +510,7 @@ impl Lower<'_> {
             }
             I::Load(a, off) => {
                 let t = t.expect("typed");
-                let aligned = self.aligned(a, off, t.bytes());
+                let aligned = self.aligned(v, a, off, t.bytes());
                 let (base, d) = (self.reg(a), self.reg(v));
                 let op = match t {
                     Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
@@ -520,7 +527,7 @@ impl Lower<'_> {
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
                 let src = if tx.is_float() { self.reg(x) } else { self.reg_or_zero(x) };
-                let aligned = self.aligned(a, off, tx.bytes());
+                let aligned = self.aligned(v, a, off, tx.bytes());
                 let base = self.reg(a);
                 let op = match tx {
                     Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),

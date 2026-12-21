@@ -22,9 +22,17 @@ pub struct Rv64;
 /// memory, t3 and t4 for pseudo-instructions and far addresses.
 struct Regs;
 
-/// What RISC-V wants of its accesses: each aligned on its size.
-const UNALIGNED: ryvex_codegen::unaligned::Target =
-    ryvex_codegen::unaligned::Target { order: ryvex_ir::ByteOrder::Little, ptr: 8, int_most: 8, float_most: 8 };
+/// What RISC-V wants of its accesses: each aligned on its size. One that
+/// only hints its alignment (the `memarg` of WebAssembly) is taken whole:
+/// Linux takes a misaligned access, slowly, and an aligned one is the
+/// rule, as Cranelift has it.
+const UNALIGNED: ryvex_codegen::unaligned::Target = ryvex_codegen::unaligned::Target {
+    order: ryvex_ir::ByteOrder::Little,
+    ptr: 8,
+    int_most: 8,
+    float_most: 8,
+    hints: false,
+};
 
 const INT_REGS: [u8; 22] = [
     T0,

@@ -1134,9 +1134,9 @@ b0:
 
 /// Values of every type read and written at addresses that are not
 /// multiples of their size, which the processor refuses in one
-/// instruction: through a pointer, near and far from it, with the
-/// destination of a load its own base; and at aligned places of a slot and
-/// of data, in one instruction.
+/// instruction, the accesses saying so (`align 1`): through a pointer,
+/// near and far from it, with the destination of a load its own base; and
+/// at aligned places of a slot and of data, in one instruction.
 #[test]
 fn misaligned_loads_and_stores() {
     let mut text = String::from(PRINT);
@@ -1158,12 +1158,12 @@ fn misaligned_loads_and_stores() {
                 _ => g.val(ty, &format!("trunc {x}")),
             };
             let at = off + 100 * j;
-            g.line(&format!("store {v}, {p}+{at}"));
+            g.line(&format!("store {v}, {p}+{at} align 1"));
             loaded.push((ty, at));
         }
     }
     for (ty, at) in loaded {
-        let v = g.val(ty, &format!("load {p}+{at}"));
+        let v = g.val(ty, &format!("load {p}+{at} align 1"));
         let shown = match ty {
             "f32" => g.val("i32", &format!("bitcast {v}")),
             "f64" => g.val("i64", &format!("bitcast {v}")),
@@ -1182,9 +1182,9 @@ fn misaligned_loads_and_stores() {
     }
     // A pointer read through itself, at an odd address.
     let q = g.val("i64", &format!("bitcast {p}"));
-    g.line(&format!("store {q}, {p}+1"));
-    let back = g.val("ptr", &format!("load {p}+1"));
-    let back = g.val("ptr", &format!("load {back}+1"));
+    g.line(&format!("store {q}, {p}+1 align 1"));
+    let back = g.val("ptr", &format!("load {p}+1 align 1"));
+    let back = g.val("ptr", &format!("load {back}+1 align 1"));
     let same = g.val("i8", &format!("icmp eq {back}, {p}"));
     g.print("i8", &same);
     g.line("ret");
@@ -1210,18 +1210,21 @@ fn misaligned_loads_and_stores() {
         }
         // And at odd offsets of them.
         let k = g.val("i64", "iconst 81985529216486895");
-        g.line(&format!("store {k}, {base}+17"));
-        let v = g.val("i32", &format!("load {base}+19"));
+        g.line(&format!("store {k}, {base}+17 align 1"));
+        let v = g.val("i32", &format!("load {base}+19 align 1"));
         g.print("i32", &v);
-        let v = g.val("i16", &format!("load {base}+23"));
+        let v = g.val("i16", &format!("load {base}+23 align 1"));
         g.print("i16", &v);
     }
     let ret = g.val("i32", "iconst 0");
     g.line(&format!("ret {ret}"));
     writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
     check("misaligned", &text);
-    // One instruction where the address is known to be aligned, two where
-    // it is not.
+    // The same accesses hinting an alignment they do not have.
+    check("misaligned-hint", &text.replace(" align 1\n", " hint 8\n"));
+    // One instruction where the address is known to be aligned or the
+    // access says nothing of it (taken to be aligned, as clang takes it),
+    // two where it says less than the size or only hints it.
     let m = parse::module(
         "data @d align 8 = zeroes 16
 fn @f(ptr) -> i64 {
@@ -1229,9 +1232,13 @@ b0:
   v0:ptr = param 0
   v1:ptr = addr @d
   v2:i64 = load v1+8
-  v3:i64 = load v0+8
+  v3:i64 = load v0+8 align 1
   v4:i64 = add v2, v3
-  ret v4
+  v5:i64 = load v0+16
+  v6:i64 = add v4, v5
+  v7:i64 = load v0+24 hint 8
+  v8:i64 = add v6, v7
+  ret v8
 }
 ",
     )
@@ -1240,7 +1247,7 @@ b0:
         let c = ryvex_mips64::compile_function_of_in(t.order(), &m, m.function("f").unwrap()).unwrap();
         let code = words(t, &c.code);
         let count = |op: u32| code.iter().filter(|&&w| w >> 26 == op).count();
-        assert_eq!((count(0x37), count(0x1b), count(0x1a)), (3, 1, 1), "ld (with those of the epilogue), ldr, ldl");
+        assert_eq!((count(0x37), count(0x1b), count(0x1a)), (4, 2, 2), "ld (with those of the epilogue), ldr, ldl");
     }
 }
 
@@ -2025,7 +2032,7 @@ fn @ry_table(i64) -> i64 {
 b0:
   v0:i64 = param 0
   v1:ptr = addr @table
-  v2:i16 = load v1+1
+  v2:i16 = load v1+1 align 1
   v3:i32 = load v1+4
   v4:i64 = load v1+8
   v5:i16 = load v1+16
@@ -2035,7 +2042,7 @@ b0:
   v30:i64 = bitcast v1
   v31:i64 = add v30, v8
   v9:ptr = bitcast v31
-  v10:i16 = load v9
+  v10:i16 = load v9 align 1
   v11:i64 = iconst 0
   v12:i64 = zext v2
   v13:i64 = call @mix(v11, v12)

@@ -218,16 +218,19 @@ impl Lower<'_> {
     }
 
     /// Whether the `bytes` bytes at `a + off` that the access `v` reads or
-    /// writes are known to be aligned on their size: in a slot of the
-    /// frame or a data object of the module, or as the access says (the
-    /// pieces of [`ryvex_codegen::unaligned`]).
+    /// writes are aligned on their size: unless it only hints its
+    /// alignment ([`ryvex_ir::Function::trusted_aligned`]), or in a slot of
+    /// the frame or a data object of the module where it is.
     fn aligned(&self, v: Value, a: Value, off: i32, bytes: u32) -> bool {
+        if bytes == 1 || self.p.func.trusted_aligned(v, bytes) {
+            return true;
+        }
         let align = match self.p.func.inst(a) {
             I::Slot { size, align } => slot_align(*size, *align),
             I::Addr(sym) => self.known.data_align.get(sym.as_str()).copied().unwrap_or(1),
             _ => 1,
         };
-        bytes == 1 || (align >= bytes && off % bytes as i32 == 0) || self.p.func.align(v).is_some_and(|a| a >= bytes)
+        align >= bytes && off % bytes as i32 == 0
     }
 
     /// The registers of results of the types given; when one is beyond

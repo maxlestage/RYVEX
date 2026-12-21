@@ -26,12 +26,15 @@
 //! The processor refuses a misaligned load or store (the system then stops
 //! the program). Those the IR knows to be misaligned are split before
 //! ([`ryvex_codegen::unaligned`]), into pieces that say they are aligned;
-//! the others of 2, 4 and 8 bytes look at their address first, and go byte
-//! by byte when it is not a multiple of their size, unless the selection
-//! knows it is one (a slot of the frame, a data object of the module, a
-//! piece). The instruction for the aligned address is the one after the
-//! branch that skips the bytes, and runs only when the branch is taken: the
-//! one use made here of that place.
+//! those that say nothing are taken to be aligned on their size, as clang
+//! takes them: one instruction each. Those of 2, 4 and 8 bytes that only
+//! hint their alignment ([`ryvex_ir::Function::hint`], the `memarg` of
+//! WebAssembly) look at their address first, and go byte by byte when it
+//! is not a multiple of their size, unless the selection knows it is one (a
+//! slot of the frame, a data object of the module). The instruction for
+//! the aligned address is the one after the branch that skips the bytes,
+//! and runs only when the branch is taken: the one use made here of that
+//! place.
 
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};

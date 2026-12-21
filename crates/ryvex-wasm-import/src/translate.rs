@@ -654,19 +654,50 @@ fn swap_bytes(b: &mut Builder, v: Value) -> Value {
     x
 }
 
-/// A load of a value of the linear memory or of a structure of WASI in it:
-/// they are little-endian whatever the target, so on a big-endian one the
-/// bytes are read as an integer and reversed.
-pub(crate) fn load_le(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32) -> Value {
-    load_le_aligned(b, order, t, p, off, 0)
+/// What an access of the linear memory says of its address. WebAssembly
+/// runs a misaligned access as any other, and the alignment its `memarg`
+/// hints is no promise (Cranelift never takes it for one, and reads every
+/// access of the memory whole on RISC-V; wasm2c copies each value with
+/// `memcpy`). An access whose hint is below its size says an alignment of
+/// 1; one whose hint is its size hints it ([`ryvex_ir::Function::hint`]):
+/// the processors that take a misaligned access read it whole, SPARC64
+/// tests its address, MIPS64 reads it with `lwl`/`lwr`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Place {
+    /// At any address.
+    Any,
+    /// Expected at a multiple of these bytes.
+    Hinted(u32),
 }
 
-/// [`load_le`] with the alignment hint of a `memarg`, in bytes (see
-/// [`say_hint`]); 0 for none.
-pub(crate) fn load_le_aligned(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32, hint: u32) -> Value {
+impl Place {
+    /// The place of an access of `bytes` bytes whose `memarg` hints
+    /// `hint` bytes.
+    pub(crate) fn of_hint(hint: u32, bytes: u32) -> Place {
+        if hint >= bytes { Place::Hinted(hint) } else { Place::Any }
+    }
+
+    /// Says it of the access `v` of type `t`, when it takes more than a
+    /// byte.
+    fn say(self, b: &mut Builder, v: Value, t: Type) {
+        if t == Type::I8 {
+            return;
+        }
+        match self {
+            Place::Any => b.func.set_align(v, 1),
+            Place::Hinted(h) => b.func.set_hint(v, h),
+        }
+    }
+}
+
+/// A load of a value of the linear memory or of a structure of WASI in it:
+/// they are little-endian whatever the target, so on a big-endian one the
+/// bytes are read as an integer and reversed. The access says what `place`
+/// says.
+pub(crate) fn load_le(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32, place: Place) -> Value {
     if order == ByteOrder::Little || t == Type::I8 {
         let v = b.load(t, p, off);
-        say_hint(b, v, t, hint);
+        place.say(b, v, t);
         return v;
     }
     let int = match t {
@@ -675,18 +706,13 @@ pub(crate) fn load_le_aligned(b: &mut Builder, order: ByteOrder, t: Type, p: Val
         t => t,
     };
     let raw = b.load(int, p, off);
-    say_hint(b, raw, int, hint);
+    place.say(b, raw, int);
     let x = swap_bytes(b, raw);
     if int == t { x } else { b.cast(CastOp::Bitcast, x, t) }
 }
 
 /// The store that [`load_le`] reads.
-pub(crate) fn store_le(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32) {
-    store_le_aligned(b, order, v, p, off, 0)
-}
-
-/// The store that [`load_le_aligned`] reads.
-pub(crate) fn store_le_aligned(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32, hint: u32) {
+pub(crate) fn store_le(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32, place: Place) {
     let t = b.func.value_type(v);
     let x = if order == ByteOrder::Little || t == Type::I8 {
         v
@@ -699,21 +725,7 @@ pub(crate) fn store_le_aligned(b: &mut Builder, order: ByteOrder, v: Value, p: V
         swap_bytes(b, x)
     };
     let s = b.push(Inst::Store(x, p, off), None);
-    say_hint(b, s, t, hint);
-}
-
-/// What the access `v` of type `t` says of its address, from the alignment
-/// hint of its `memarg` (`2^align` bytes): an alignment of 1 when the hint
-/// is below the bytes of the access. The hint is not a promise (WebAssembly
-/// runs a misaligned access all the same), so no more than 1 is said: an
-/// address said to be aligned to 4 that is not would stop the interpreter,
-/// and SPARC64 on the words it is split into. A hint of the size of the
-/// access leaves it as before (SPARC64 still tests its address, MIPS64
-/// still reads it in pieces).
-fn say_hint(b: &mut Builder, v: Value, t: Type, hint: u32) {
-    if hint != 0 && hint < t.bytes() {
-        b.func.set_align(v, 1);
-    }
+    place.say(b, s, t);
 }
 
 fn data(name: impl Into<String>, writable: bool, align: u32, bytes: Vec<u8>, relocs: Vec<Reloc>) -> Data {

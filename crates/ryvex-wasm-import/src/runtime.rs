@@ -39,7 +39,7 @@
 //! Errors on the arguments (a pointer out of memory) give `EFAULT`.
 
 use crate::decode::{FuncType, Import, ValType};
-use crate::translate::{Ctx, MEMORY, MEMORY_BYTES, Needs, PAGE, ir_type, load_le, store_le, word_bytes};
+use crate::translate::{Ctx, MEMORY, MEMORY_BYTES, Needs, PAGE, Place, ir_type, load_le, store_le, word_bytes};
 use crate::{Error, ImportPolicy, Options};
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Data, Function, ICond, Inst, Linkage, Module, SysOp, Term, Type, Value};
 
@@ -269,14 +269,18 @@ impl Fb<'_> {
     }
 
     /// A load from the memory of the program, where values are
-    /// little-endian whatever the target.
+    /// little-endian whatever the target. The structures of WASI are
+    /// aligned as their members, which its ABI asks of the program: their
+    /// accesses hint it ([`Place::Hinted`]); a program that breaks the rule
+    /// still runs.
     fn load_le(&mut self, cx: &Ctx, t: Type, p: Value, off: i32) -> Value {
-        load_le(&mut self.b(), cx.opts.byte_order, t, p, off)
+        load_le(&mut self.b(), cx.opts.byte_order, t, p, off, Place::Hinted(t.bytes()))
     }
 
-    /// A store in the memory of the program.
+    /// A store in the memory of the program, as [`Fb::load_le`].
     fn store_le(&mut self, cx: &Ctx, v: Value, p: Value, off: i32) {
-        store_le(&mut self.b(), cx.opts.byte_order, v, p, off)
+        let t = self.f.value_type(v);
+        store_le(&mut self.b(), cx.opts.byte_order, v, p, off, Place::Hinted(t.bytes()))
     }
 
     /// Returns `errno` (an `i32`) from the function if `bad` is not zero;
@@ -711,9 +715,12 @@ fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
     fb.goto(fire);
     let eoff = fb.bin(BinOp::Mul, count, c32);
     let event = fb.ptr_add(events, eoff);
-    // The user's data is copied as it lies.
+    // The user's data is copied as it lies, at the start of a structure
+    // aligned to 8, as the values of `load_le`.
     let user = fb.b().load(Type::I64, sub, 0);
-    fb.b().store(user, event, 0);
+    let s = fb.b().push(Inst::Store(user, event, 0), None);
+    fb.f.set_hint(user, 8);
+    fb.f.set_hint(s, 8);
     // No error, the kind, nothing known of the descriptor.
     let kind64 = fb.cast(CastOp::Zext, kind, Type::I64);
     let c16 = fb.iconst(Type::I64, 16);

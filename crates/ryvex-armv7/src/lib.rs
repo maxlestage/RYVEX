@@ -270,12 +270,16 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     }
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // Before ARMv7, no word or halfword at a misaligned address (clang's
-    // `+strict-align` on Linux): those the IR knows of are split. ARMv7
-    // takes them in the core registers, which the floats go through.
+    // `+strict-align` on Linux): those the IR knows of, and those whose
+    // alignment is only hinted, are split. ARMv7 takes them in the core
+    // registers, which the floats go through.
     let f = &*if profile.level.has_v7() {
         std::borrow::Cow::Borrowed(f)
     } else {
-        unaligned::expand(f, unaligned::Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4 })
+        unaligned::expand(
+            f,
+            unaligned::Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4, hints: true },
+        )
     };
     // The roundings of floats the processor has no instruction for (none in VFPv3).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);

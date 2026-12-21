@@ -21,8 +21,8 @@
 
 use crate::decode::{BlockType, Body, FuncType, MemArg, Op, ValType};
 use crate::translate::{
-    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, descriptor, emit_call, emit_ret, ir_signature, ir_type, load_le_aligned,
-    store_le_aligned,
+    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, Place, descriptor, emit_call, emit_ret, ir_signature, ir_type, load_le,
+    store_le,
 };
 use crate::{Error, runtime::Helper};
 use ryvex_ir::{BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Term, Type, Value};
@@ -1126,8 +1126,8 @@ impl Tx<'_, '_> {
         Ok(())
     }
 
-    /// A load, which says an alignment of 1 when the hint of its `memarg`
-    /// is below its size.
+    /// A load, which hints the alignment its `memarg` hints when that is
+    /// its size, and says an alignment of 1 when it is less ([`Place`]).
     fn load(&mut self, code: u8, arg: MemArg) -> Res<()> {
         let (mem, size, result, ext) = match code {
             0x28 => (Type::I32, 4, ValType::I32, None),
@@ -1149,7 +1149,7 @@ impl Tx<'_, '_> {
         let addr = self.pop(ValType::I32)?;
         let (p, off) = self.mem_addr(addr, arg.offset, size)?;
         let order = self.cx.opts.byte_order;
-        let mut v = load_le_aligned(&mut self.b(), order, mem, p, off, hint(arg));
+        let mut v = load_le(&mut self.b(), order, mem, p, off, Place::of_hint(1 << arg.align, size));
         if let Some(op) = ext {
             v = self.cast(op, v, ir_type(result));
         }
@@ -1178,15 +1178,9 @@ impl Tx<'_, '_> {
             v = self.cast(CastOp::Trunc, v, t);
         }
         let order = self.cx.opts.byte_order;
-        store_le_aligned(&mut self.b(), order, v, p, off, hint(arg));
+        store_le(&mut self.b(), order, v, p, off, Place::of_hint(1 << arg.align, size));
         Ok(())
     }
-}
-
-/// The alignment hint of the `memarg` of an access, for its effective
-/// address (offset included), in bytes: `2^align`.
-fn hint(arg: MemArg) -> u32 {
-    1 << arg.align
 }
 
 /// Replaces the phis whose incoming values are one value (or the phi itself)

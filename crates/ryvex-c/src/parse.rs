@@ -141,6 +141,10 @@ struct Quals {
     below: Qualifiers,
     /// The name of a type the declaration was written with.
     name: Option<TypeName>,
+    /// The alignment a name of a type gives the object below that of its
+    /// type (`typedef int u32a __attribute__((aligned(1)))`), 0 for none:
+    /// a pointer to the object says it ([`Type::Aligned`]).
+    align: u32,
 }
 
 impl Quals {
@@ -162,6 +166,10 @@ impl Quals {
             restrict: self.restrict || o.restrict,
             below: self.below.or(o.below),
             name: self.name.or(o.name),
+            align: match (self.align, o.align) {
+                (0, a) | (a, 0) => a,
+                (a, b) => a.min(b),
+            },
         }
     }
 }
@@ -575,6 +583,22 @@ impl Parser {
     }
 
     /// Declares the name of a type, kept for a debugger.
+    /// The qualifiers of a name of a type: those of its declaration, with
+    /// the alignment its attribute `aligned` gives a scalar type when it is
+    /// below that of the type (see [`Quals::align`]), as GCC and clang lower
+    /// it. A larger one, and one of another type, change nothing here.
+    fn typedef_quals(&self, ty: &Type, quals: Quals, align: u64) -> Quals {
+        let scalar = matches!(ty, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_));
+        if !scalar || align == 0 || align >= self.types.align(ty) {
+            return quals;
+        }
+        let align = match quals.align {
+            0 => align as u32,
+            a => a.min(align as u32),
+        };
+        Quals { align, ..quals }
+    }
+
     fn declare_typedef(&mut self, name: Rc<str>, (ty, quals): (Type, Quals), loc: Loc) {
         let id = self.types.typedefs.len() as u32;
         self.types.typedefs.push(Typedef {
@@ -730,7 +754,8 @@ impl Parser {
                 return err(self.loc(), "expected the name of a declaration");
             };
             if storage == Storage::Typedef {
-                self.declare_typedef(name, (d.ty, d.quals), loc);
+                let quals = self.typedef_quals(&d.ty, d.quals, attrs.align);
+                self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty
                 && self.is_overload(&attrs, &d.params, &extra)
             {
@@ -1203,6 +1228,8 @@ impl Parser {
         Ok(match ty {
             Type::Ptr(t) => Type::Ptr(Rc::new(self.vector_type((*t).clone(), vector)?)),
             Type::Volatile(t) => Type::Volatile(Rc::new(self.vector_type((*t).clone(), vector)?)),
+            // A vector of the type inside, aligned as a vector.
+            Type::Aligned(t, _) => self.vector_type((*t).clone(), vector)?,
             Type::Array(t, len) => Type::Array(Rc::new(self.vector_type((*t).clone(), vector)?), len),
             Type::Func(f) => {
                 let ret = self.vector_type(f.ret.clone(), vector)?;
@@ -1578,7 +1605,7 @@ impl Parser {
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
         while self.eat("*") {
-            ty = Type::ptr_to(ty, quals.volatile);
+            ty = Type::ptr_to_aligned(ty, quals.volatile, quals.align);
             let below = quals.chain();
             quals = Quals { below, ..self.qualifiers()? };
         }
@@ -2155,7 +2182,8 @@ impl Parser {
                 return err(loc, format!("'{name}' has a variable length and static storage"));
             }
             if storage == Storage::Typedef {
-                self.declare_typedef(name, (d.ty, d.quals), loc);
+                let quals = self.typedef_quals(&d.ty, d.quals, align);
+                self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;

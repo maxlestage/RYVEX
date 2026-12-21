@@ -34,7 +34,9 @@
 //! ([`Type::Volatile`]); the parser keeps it for variables. The three are
 //! kept apart for a debugger, on each variable and member, by the level of
 //! pointer they apply to ([`Qualifiers`]). Enumerations are their
-//! underlying integer type.
+//! underlying integer type. The alignment a name of a type (`typedef`) may
+//! give below that of its type is kept on what a pointer points to
+//! ([`Type::Aligned`]).
 
 use std::rc::Rc;
 
@@ -86,6 +88,15 @@ pub enum Type {
     /// expression has this type: reading through the pointer gives an
     /// lvalue of the type inside, marked volatile.
     Volatile(Rc<Type>),
+    /// A scalar type named by a `typedef` that gives it an alignment below
+    /// its own (`typedef int u32a __attribute__((aligned(1)))`, as GCC and
+    /// clang lower it), as what a pointer points to and nowhere else:
+    /// `Ptr(Aligned(int, 1))` is `u32a *`, and `Ptr(Volatile(Aligned(int,
+    /// 1)))` is `volatile u32a *`. Reading or writing through the pointer
+    /// gives an lvalue of the type inside, whose accesses say that
+    /// alignment. An object declared with such a name keeps the layout of
+    /// the type inside.
+    Aligned(Rc<Type>, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,6 +273,13 @@ impl Type {
         Type::ptr(if volatile { Type::Volatile(Rc::new(to)) } else { to })
     }
 
+    /// A pointer to `to`, volatile or not, aligned to `align` bytes when
+    /// that is not 0 ([`Type::Aligned`]).
+    pub fn ptr_to_aligned(to: Type, volatile: bool, align: u32) -> Type {
+        let to = if align == 0 { to } else { Type::Aligned(Rc::new(to), align) };
+        Type::ptr_to(to, volatile)
+    }
+
     /// The levels of pointers, arrays and functions (what they return) the
     /// type is made of, around a type that has none: the depth of the name
     /// of a type in a declaration ([`Qualifiers::name`]).
@@ -269,16 +287,29 @@ impl Type {
         match self {
             Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => 1 + t.depth(),
             Type::Func(f) => 1 + f.ret.depth(),
-            Type::Volatile(t) => t.depth(),
+            Type::Volatile(t) | Type::Aligned(t, _) => t.depth(),
             _ => 0,
         }
     }
 
-    /// The type without the mark of [`Type::Volatile`].
+    /// The type without the marks of [`Type::Volatile`] and
+    /// [`Type::Aligned`].
     pub fn unqualified(&self) -> &Type {
         match self {
-            Type::Volatile(t) => t,
+            Type::Volatile(t) => t.unqualified(),
+            Type::Aligned(t, _) => t,
             t => t,
+        }
+    }
+
+    /// The alignment a pointer says of what it points to, when a name of a
+    /// type gave it one below that of the type ([`Type::Aligned`]).
+    pub fn pointee_align(&self) -> Option<u32> {
+        let Type::Ptr(t) = self else { return None };
+        let t = if let Type::Volatile(t) = &**t { t } else { t };
+        match **t {
+            Type::Aligned(_, a) => Some(a),
+            _ => None,
         }
     }
 
@@ -326,7 +357,7 @@ impl Type {
     pub fn is_variably_modified(&self) -> bool {
         match self {
             Type::Vla(..) => true,
-            Type::Ptr(t) | Type::Array(t, _) | Type::Volatile(t) => t.is_variably_modified(),
+            Type::Ptr(t) | Type::Array(t, _) | Type::Volatile(t) | Type::Aligned(t, _) => t.is_variably_modified(),
             _ => false,
         }
     }
@@ -521,7 +552,7 @@ impl Types {
             Type::Vla(..) => 0,
             Type::Record(id) => self.record(*id).size,
             Type::Vector(e, n, _) => self.size(e) * *n as u64,
-            Type::Volatile(t) => self.size(t),
+            Type::Volatile(t) | Type::Aligned(t, _) => self.size(t),
         }
     }
 
@@ -543,6 +574,7 @@ impl Types {
             Type::Record(id) => self.record(*id).align,
             Type::Vector(_, _, a) => *a as u64,
             Type::Volatile(t) => self.align(t),
+            Type::Aligned(t, a) => self.align(t).min(*a as u64),
             t => match self.size(t).max(1) {
                 n if self.align_cap > 0 => n.min(self.align_cap),
                 n => n,
@@ -557,7 +589,7 @@ impl Types {
             Type::Array(e, n) => n.is_some() && self.is_complete(e),
             Type::Vla(e, _) => self.is_complete(e),
             Type::Record(id) => self.record(*id).complete,
-            Type::Volatile(t) => self.is_complete(t),
+            Type::Volatile(t) | Type::Aligned(t, _) => self.is_complete(t),
             _ => true,
         }
     }
@@ -805,6 +837,7 @@ impl Types {
                 }
             }
             Type::Volatile(t) => format!("volatile {}", self.name(t)),
+            Type::Aligned(t, a) => format!("{} __attribute__((aligned({a})))", self.name(t)),
             Type::Vector(e, n, _) => {
                 format!("{} __attribute__((vector_size({})))", self.name(e), self.size(e) * *n as u64)
             }

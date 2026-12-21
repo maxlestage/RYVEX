@@ -1137,6 +1137,43 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
     assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &opt, "main", &[], 10_000).unwrap().code, out.code);
 }
 
+/// The lanes of the loads and stores under a mask say the alignment the
+/// call gives when it is below the size of an element: as an `i32`
+/// argument, or as the `align` of the pointer in newer versions of LLVM.
+#[test]
+fn lanes_under_a_mask_say_their_alignment() {
+    let text = r#"
+target triple = "riscv64-unknown-linux-gnu"
+
+@bytes = global [64 x i8] zeroinitializer, align 8
+
+declare <4 x i32> @llvm.masked.load.v4i32.p0(ptr, i32, <4 x i1>, <4 x i32>)
+declare void @llvm.masked.store.v4i32.p0(<4 x i32>, ptr, i32, <4 x i1>)
+
+define i32 @main() {
+  %p = getelementptr inbounds i8, ptr @bytes, i64 1
+  %q = getelementptr inbounds i8, ptr @bytes, i64 32
+  %a = call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %p, i32 1, <4 x i1> <i1 true, i1 false, i1 true, i1 true>, <4 x i32> zeroinitializer)
+  call void @llvm.masked.store.v4i32.p0(<4 x i32> %a, ptr align 1 %p, <4 x i1> <i1 true, i1 true, i1 false, i1 true>)
+  %b = call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %q, i32 4, <4 x i1> <i1 true, i1 true, i1 true, i1 true>, <4 x i32> zeroinitializer)
+  %x = extractelement <4 x i32> %b, i64 3
+  ret i32 %x
+}
+"#;
+    let m = ryvex_llvm::import(text, Arch::Riscv64).unwrap_or_else(|e| panic!("import: {e}"));
+    verify::module(&m).unwrap();
+    let f = m.function("main").unwrap();
+    let mut said = vec![];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if matches!(f.inst(v), ryvex_ir::Inst::Load(..) | ryvex_ir::Inst::Store(..)) {
+            said.push(f.align(v).unwrap_or(0));
+        }
+    }
+    // Three lanes read at 1, three written at 1, four read at 4.
+    assert_eq!(said, [1, 1, 1, 1, 1, 1, 0, 0, 0, 0], "{f}");
+    assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &m, "main", &[], 10_000).unwrap().code, 0);
+}
+
 /// A call of memcpy, memmove or memset by name says the least `align` of
 /// its pointers, nothing when one has none; the copies the optimizer makes
 /// of it heed that alignment.

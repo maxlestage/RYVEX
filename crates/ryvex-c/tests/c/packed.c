@@ -2,9 +2,11 @@
    16, 32 and 64 bits, floats, doubles and pointers read and written at odd
    places, in globals, in locals, through pointers, in arrays of such
    structures, in a structure aligned to 2, through `#pragma pack`, in
-   bit-fields, volatile, by compound assignments and by copies. A processor that
-   refuses a misaligned access (SPARC64, MIPS64, ARM before ARMv7) stops
-   the program where the compiler does not split it. Needs no C library. */
+   bit-fields, volatile, by compound assignments and by copies; and through
+   pointers to names of types aligned below their types, as zstd reads
+   memory. A processor that refuses a misaligned access (SPARC64, MIPS64,
+   ARM before ARMv7) stops the program where the compiler does not split
+   it. Needs no C library. */
 #include "free.h"
 
 typedef unsigned long long u64;
@@ -199,6 +201,34 @@ __attribute__((noinline)) static int sum_tail(const struct holder *h, int n) {
     return s;
 }
 
+/* Names of types aligned below their types, as zstd reads and writes
+   memory: what their pointers point to is at any address. */
+typedef unsigned short u16_any __attribute__((aligned(1)));
+typedef __attribute__((aligned(1))) unsigned u32_any;
+typedef u64 u64_any __attribute__((aligned(1)));
+typedef double double_any __attribute__((aligned(1)));
+
+__attribute__((noinline)) static u64 read_any(const void *p) {
+    const unsigned char *b = p;
+    u64 x = *(const u16_any *)(b + 1) + ((u64)*(const u32_any *)(b + 3) << 16);
+    return x ^ *(const u64_any *)(b + 7) ^ double_bits(*(const double_any *)(b + 17));
+}
+
+__attribute__((noinline)) static void write_any(void *p, int k) {
+    unsigned char *b = p;
+    *(u16_any *)(b + 1) = (unsigned short)(0xa1b2 + k);
+    *(u32_any *)(b + 3) = 0xc3d4e5f6u + (unsigned)k;
+    *(u64_any *)(b + 7) = 0x0123456789abcdefULL * (u64)(k + 1);
+    *(double_any *)(b + 17) = 1.25 * k;
+}
+
+__attribute__((noinline)) static u64 sum_any(const u32_any *p, int n) {
+    u64 s = 0;
+    for (int k = 0; k < n; k++)
+        s += p[k];
+    return s;
+}
+
 /* Bytes whose first ones put the structures at every misalignment. */
 static union {
     u64 align;
@@ -277,6 +307,18 @@ int main(void) {
     *hp = h;
     hp->tail[2] = 77;
     show("holder shifted", (u64)take_point(hp).y + (u64)sum_tail(hp, 3));
+
+    for (int shift = 0; shift < 4; shift++) {
+        write_any(raw.bytes + shift, shift);
+        show("any", read_any(raw.bytes + shift));
+    }
+    u32_any *up = (u32_any *)(raw.bytes + 1);
+    for (int k = 0; k < 5; k++)
+        up[k] = 0x10203040u * (unsigned)(k + 1);
+    show("any sum", sum_any(up, 5));
+    volatile u32_any *vp = (volatile u32_any *)(raw.bytes + 2);
+    *vp = 0x01020304;
+    show("any volatile", *vp);
 
     flush();
     return 0;

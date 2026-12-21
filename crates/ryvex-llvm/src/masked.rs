@@ -11,7 +11,9 @@
 //! (a `select` of the two addresses, no branch); the value read is the
 //! element when the bit is set, the lane given to pass through otherwise.
 //! The lanes are written in order, as LLVM writes them, the last one
-//! winning when two addresses of a scatter are the same.
+//! winning when two addresses of a scatter are the same. Each says the
+//! alignment the call gives when it is below the size of an element (see
+//! [`ryvex_ir::Function::align`]).
 
 use crate::Error;
 use crate::layout::show;
@@ -27,8 +29,12 @@ impl Fx<'_, '_> {
     /// A call to an intrinsic `llvm.masked.*`: `op` is the word after
     /// `masked`.
     pub fn masked(&mut self, name: &str, op: &str, ret: &Ty, args: &[Arg]) -> Result<Vec<Value>, Error> {
-        // The alignment (an `i32` constant, which newer versions of LLVM
-        // give as an attribute of the pointer instead) changes nothing.
+        // The alignment of the elements: an `i32` constant, which newer
+        // versions of LLVM give as an attribute of the pointer instead.
+        let given = args.iter().find_map(|a| match (&a.value, self.lay().resolve(&a.ty)) {
+            (Operand::Const(Const::Int(n)), Ok(Ty::Int(_))) => u64::try_from(*n).ok(),
+            _ => None,
+        });
         let args: Vec<&Arg> = args.iter().filter(|a| !matches!(self.lay().resolve(&a.ty), Ok(Ty::Int(_)))).collect();
         let [x, y, z] = args[..] else {
             return err(format!("@{name}: unexpected arguments"));
@@ -64,6 +70,12 @@ impl Fx<'_, '_> {
         // any case.
         let undefined = !store && matches!(value.value, Operand::Const(Const::Undef | Const::Poison));
         let packed = matches!(op, "expandload" | "compressstore");
+        let scratch = match bits.iter().any(|&b| self.known(b).is_none()) {
+            true => Some(self.masked_scratch()?),
+            false => None,
+        };
+        // The loads and stores of the lanes say it (see [`Fx::load`]).
+        self.access_align = given.unwrap_or(at.attrs.align);
         let mut next = addrs[0];
         let mut out = Vec::with_capacity(n);
         for (i, &v) in vals.iter().enumerate() {
@@ -89,8 +101,7 @@ impl Fx<'_, '_> {
                     }
                 }
                 None => {
-                    let scratch = self.masked_scratch()?;
-                    let p = self.select(bit, lane, scratch);
+                    let p = self.select(bit, lane, scratch.expect("a slot"));
                     if store {
                         self.store(v, p, 0);
                     } else {
@@ -107,6 +118,7 @@ impl Fx<'_, '_> {
                 }
             }
         }
+        self.access_align = 0;
         Ok(out)
     }
 

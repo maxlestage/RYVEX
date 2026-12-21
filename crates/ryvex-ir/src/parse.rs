@@ -467,7 +467,7 @@ impl Parser {
         self.expect('{')?;
         let mut defined_blocks = vec![];
         let mut current: Option<Block> = None;
-        let mut body: Vec<(Block, Option<Value>, Inst, TypeTag, u32)> = vec![];
+        let mut body: Vec<(Block, Option<Value>, Inst, TypeTag, u32, u32)> = vec![];
         while !self.eat_punct('}') {
             // A label: `bN:`.
             if matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('b'))
@@ -527,26 +527,28 @@ impl Parser {
             let access = matches!(inst, Inst::Load(..) | Inst::Store(..));
             let memory = matches!(&inst, Inst::Call(name, ..) if MEMORY_FUNCTIONS.contains(&name.as_str()));
             let align = if (access || memory) && self.eat_word("align") { self.u32()? } else { 0 };
+            let hint = if access && self.eat_word("hint") { self.u32()? } else { 0 };
             let tag = if access { self.type_tag()? } else { TypeTag::NONE };
             if let Some(v) = v {
                 while f.insts.len() <= v.index() {
-                    f.insts.push(InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0 });
+                    f.insts.push(InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0 });
                 }
                 if f.insts[v.index()].ty.is_some() {
                     return self.err(format!("{v} is defined twice"));
                 }
-                f.insts[v.index()] = InstData { inst: inst.clone(), ty, tag, align };
+                f.insts[v.index()] = InstData { inst: inst.clone(), ty, tag, align, hint };
             }
-            body.push((b, v, inst, tag, align));
+            body.push((b, v, inst, tag, align, hint));
         }
         // Instructions without a value are numbered after the others.
-        for (b, v, inst, tag, align) in body {
+        for (b, v, inst, tag, align, hint) in body {
             let v = match v {
                 Some(v) => v,
                 None => f.add_inst(inst, None),
             };
             f.set_tag(v, tag);
             f.set_align(v, align);
+            f.set_hint(v, hint);
             f.block_mut(b).insts.push(v);
         }
         if current.is_some() {
