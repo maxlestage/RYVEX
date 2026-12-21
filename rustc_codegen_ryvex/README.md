@@ -244,6 +244,20 @@ panic there read other constants; the lowering of the MIR is done again for
 every item of a crate that changed (it is the module the fingerprints are
 taken of); `-g` writes no debug information either way.
 
+## The processor of x86-64
+
+The code is for the baseline of x86-64 (SSE2) unless `-C target-cpu` or
+`-C target-feature` say otherwise, as `ryvex cc` reads `-march=` then
+`-mfma`, `-mavx2`...: the extensions RYVEX uses of the processor named
+(`haswell`, `x86-64-v3`, `native`...), then those `-C target-feature` adds or
+removes in its order (`+fma`, `-avx2`). With FMA, `mul_add` is one
+`vfmadd231sd` (`mul_add_relaxed` too) instead of a call to `fma`; with AVX
+the code is in the encodings of VEX. `cfg!(target_feature = "fma")` and the
+others say the same. The other targets keep their baseline.
+`tests/programs/fma_feature.rs` and `fma_cpu.rs` are built on an x86-64 host
+with `-C target-feature=+fma` and `-C target-cpu=haswell` (the line `//@
+x86_64:` of each).
+
 ## Tests
 
 `tests/run.sh` builds the 23 programs of `tests/programs` with RYVEX and with

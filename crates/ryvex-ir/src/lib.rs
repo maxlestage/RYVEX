@@ -628,13 +628,26 @@ named_enum! {
     /// operations elsewhere (`vfmul` and `vfadd` on vectors). The
     /// interpreter computes it in two operations, and the folding of
     /// constants folds it where both give the same.
+    ///
+    /// Of NaN operands, the result is the first, quieted, in the order `a`,
+    /// `b`, `c`: what x86's `vfmadd` gives where the first factor is `a`
+    /// (`vfmadd231sd`, `vfmadd132sd` with `a` in the destination), the
+    /// backend of x86-64 chooses it so, and what clang folds.
     FmaOp { Fused = "fma", MulAdd = "fmuladd" }
 }
 
 impl FmaOp {
     /// What the operation gives of floats of type `ty` (`f32` or `f64`,
-    /// their values given as `f64`s): `fmuladd` in two operations.
+    /// their values given as `f64`s): `fmuladd` in two operations. A NaN
+    /// among the operands gives the first of them, quieted (not what
+    /// the `fma` of the C library of this machine gives, which differs
+    /// from one to the other: glibc's of x86-64 gives `b` before `a`).
     pub fn eval(self, ty: Type, a: f64, b: f64, c: f64) -> f64 {
+        if let Some(&x) = [a, b, c].iter().find(|x| x.is_nan()) {
+            // Quiet: the highest bit of the significand set (in an `f64`
+            // that holds an `f32`, the bit the conversion keeps).
+            return f64::from_bits(x.to_bits() | 1 << 51);
+        }
         match (self, ty == Type::F32) {
             (FmaOp::Fused, true) => (a as f32).mul_add(b as f32, c as f32) as f64,
             (FmaOp::Fused, false) => a.mul_add(b, c),

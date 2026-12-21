@@ -676,6 +676,175 @@ b0:
     }
 }
 
+/// Of several NaN operands, `fma` gives the first, quieted, in the order
+/// `a`, `b`, `c`, as the interpreter (and clang's folding) has it: the
+/// processor gives the first NaN of the formula of the instruction, so each
+/// form RYVEX chooses has `a` as its first factor: `vfmadd231sd` (the
+/// destination the addend), `vfmadd132sd` (`a`), `vfmadd213sd` (`b`), with
+/// an operand in memory too (`b` or `c`, never `a` alone).
+#[test]
+fn fma_gives_the_first_nan() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::cpu::{self, Features};
+    let fma_text = include_str!("../../ryvex-ir/tests/fma.ry-ir");
+    let hex = &fma_text[fma_text.find("fn @hex").unwrap()..fma_text.find("fn @show64").unwrap()];
+    // The operands of each case: n1 and n2 quiet NaNs of both signs, n3 a
+    // signalling one, 1.0.
+    let (n1, n2, n3, one) = (0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0002, 0x7ff0_0000_0000_0003, 1f64.to_bits());
+    let cases = [[n1, n2, n3], [n1, n2, one], [one, n2, n3], [n1, one, n3], [n3, n2, n1], [one, one, n3]];
+    let mut text = String::new();
+    for (k, case) in cases.iter().enumerate() {
+        let bytes: String = case.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("\\x{b:02x}")).collect();
+        text += &format!("data @case{k} align 8 = \"{bytes}\"\n");
+    }
+    text += hex;
+    text += "
+fn @keep(f64, f64) {
+b0:
+  ret
+}
+
+fn @reg231(f64, f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = fma v0, v1, v2
+  ret v3
+}
+
+fn @reg132(f64, f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = fma v0, v1, v2
+  call @keep(v1, v2)
+  ret v3
+}
+
+fn @reg213(f64, f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = fma v0, v1, v2
+  call @keep(v0, v2)
+  ret v3
+}
+
+fn @mem_c(ptr) -> f64 {
+b0:
+  v0:ptr = param 0
+  v1:f64 = load v0+0
+  v2:f64 = load v0+8
+  v3:f64 = load v0+16
+  v4:f64 = fma v1, v2, v3
+  ret v4
+}
+
+fn @mem_b(f64, ptr, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:ptr = param 1
+  v2:f64 = param 2
+  v3:f64 = load v1+8
+  v4:f64 = fma v0, v3, v2
+  ret v4
+}
+
+fn @mem_b132(f64, ptr, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:ptr = param 1
+  v2:f64 = param 2
+  v3:f64 = load v1+8
+  v4:f64 = fma v0, v3, v2
+  call @keep(v2, v2)
+  ret v4
+}
+
+fn @mem_a(ptr, f64, f64) -> f64 {
+b0:
+  v0:ptr = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = load v0+0
+  v4:f64 = fma v3, v1, v2
+  ret v4
+}
+
+fn @single(f64, f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f32 = fptrunc v0
+  v4:f32 = fptrunc v1
+  v5:f32 = fptrunc v2
+  v6:f32 = fma v3, v4, v5
+  v7:f64 = fpext v6
+  ret v7
+}
+
+export fn @main() -> i32 {
+b0:
+";
+    let mut n = 0;
+    for k in 0..cases.len() {
+        let (p, a, b, c) = (n, n + 1, n + 2, n + 3);
+        text += &format!(
+            "  v{p}:ptr = addr @case{k}\n  v{a}:f64 = load v{p}+0\n  v{b}:f64 = load v{p}+8\n  v{c}:f64 = load v{p}+16\n"
+        );
+        n += 4;
+        for call in [
+            format!("reg231(v{a}, v{b}, v{c})"),
+            format!("reg132(v{a}, v{b}, v{c})"),
+            format!("reg213(v{a}, v{b}, v{c})"),
+            format!("mem_c(v{p})"),
+            format!("mem_b(v{a}, v{p}, v{c})"),
+            format!("mem_b132(v{a}, v{p}, v{c})"),
+            format!("mem_a(v{p}, v{b}, v{c})"),
+            format!("single(v{a}, v{b}, v{c})"),
+        ] {
+            text += &format!("  v{n}:f64 = call @{call}\n  v{}:i64 = bitcast v{n}\n  call @hex(v{})\n", n + 1, n + 1);
+            n += 2;
+        }
+    }
+    text += &format!("  v{n}:i32 = iconst 0\n  ret v{n}\n}}\n");
+    let m = parse::module(&text).unwrap();
+    // What the interpreter gives: the first NaN of each case, quieted.
+    let want = interp::run(&m, "main", &[], 10_000_000).unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&want.stdout).unwrap().lines().collect();
+    let first = |case: &[u64; 3]| {
+        let x = case.iter().find(|&&x| f64::from_bits(x).is_nan()).unwrap();
+        format!("{:016x}", x | 1 << 51)
+    };
+    for (k, case) in cases.iter().enumerate() {
+        assert_eq!(lines[k * 8], first(case), "case {k}");
+    }
+    // Each form, and each operand in memory, but `a`.
+    let obj = cpu::with(Features::BASELINE.with(Features::FMA), || ryvex_x64::X64.compile(&m)).unwrap();
+    let code = |name: &str| obj.functions.iter().find(|f| f.name == name).unwrap().code.clone();
+    let op = |code: &[u8], op: u8, mem: bool| {
+        code.windows(5).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == op && (w[4] >> 6 != 3) == mem)
+    };
+    for (name, form, mem) in [
+        ("reg231", 0xb9, false),
+        ("reg132", 0x99, false),
+        ("reg213", 0xa9, false),
+        ("mem_c", 0xa9, true),
+        ("mem_b", 0xb9, true),
+        ("mem_b132", 0x99, true),
+        ("mem_a", 0xb9, false),
+    ] {
+        assert!(op(&code(name), form, mem), "{name}: {:02x?}", code(name));
+    }
+    if Features::native().is_some_and(|n| n.has(Features::FMA)) {
+        check_for("fma-nans", &text, Features::BASELINE.with(Features::FMA));
+    }
+}
+
 /// The multiplication-additions of vectors of floats, lane by lane: with
 /// FMA, `vfmadd231pd` and its family on xmm registers and, with AVX, on ymm
 /// registers, a load read once their operand in memory, a negated factor

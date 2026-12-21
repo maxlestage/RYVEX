@@ -22,6 +22,11 @@
 # the programs are linked statically by rust-lld, with the C library and
 # the unwinder the target comes with.
 #
+# A program with a line `//@ x86_64: FLAGS` (fma_feature.rs: `-C
+# target-feature=+fma`, fma_cpu.rs: `-C target-cpu=haswell`) is built with
+# FLAGS by both backends when it is built for this host and the host is an
+# x86-64, and skipped there when the processor has no FMA to run it.
+#
 # A program with a C file of the same name (variadic_structs.c) is linked
 # with that file, compiled by clang for the target: the first of clang,
 # clang-21 ... clang-17 that compiles it. Without one it is skipped.
@@ -139,6 +144,15 @@ for src in $programs; do
     how=$flags
     if grep -q '^#!\[no_std\]' "$src"; then
         how=$(echo "$flags" | sed 's/panic=unwind/panic=abort/')
+    fi
+    x86_flags=$(sed -n 's|^//@ x86_64: ||p' "$src")
+    if [ -n "$x86_flags" ] && [ -z "$target" ] && [ "$(uname -m)" = x86_64 ]; then
+        if ! grep -qw fma /proc/cpuinfo 2>/dev/null; then
+            table="$table$(printf '%-16s %-5s %s' "$name" "SKIP" "this processor has no FMA")
+"
+            continue
+        fi
+        how="$how $x86_flags"
     fi
     if [ -f "${src%.rs}.c" ]; then
         if ! c_object "${src%.rs}.c" "$dir/c.o"; then

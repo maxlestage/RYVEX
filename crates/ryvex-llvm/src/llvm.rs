@@ -147,6 +147,9 @@ pub enum InstKind {
         ty: Ty,
         a: Operand,
         b: Operand,
+        /// The flag `contract` (or `fast`): an `fmul` and the `fadd` or
+        /// `fsub` that reads it may be fused ([`crate::contract`]).
+        contract: bool,
     },
     FNeg {
         ty: Ty,

@@ -24,6 +24,10 @@ use crate::function::lower_instance;
 use crate::shims;
 
 pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
+    // The extensions of x86-64 of `-C target-cpu` and `-C target-feature`
+    // for the code of the crate, as `ryvex cc -march= -mfma` has them: the
+    // backend reads them, and so do the keys of the code kept.
+    let _cpu = ryvex_codegen::cpu::scoped(crate::x86_features(tcx.sess));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
 

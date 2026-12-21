@@ -93,6 +93,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputFilenames;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_target::spec::Arch;
+use ryvex_codegen::cpu::Features;
 
 /// The backend object rustc talks to.
 pub struct RyvexBackend;
@@ -117,7 +118,12 @@ impl CodegenBackend for RyvexBackend {
                 // AltiVec is part of the convention of the target, though
                 // RYVEX passes no vector.
                 Arch::PowerPC64 => matches!(f, "hard-float" | "altivec"),
-                _ => matches!(f, "x87" | "fxsr" | "sse" | "sse2"),
+                // On x86-64, with what the processor of `-C target-cpu`
+                // adds (rustc then applies `-C target-feature`).
+                _ => {
+                    matches!(f, "x87" | "fxsr" | "sse" | "sse2")
+                        || Features::named(f).is_some_and(|x| x86_cpu(sess).has(x))
+                }
             },
         );
         // A backend that would write no unwinding tables.
@@ -142,6 +148,11 @@ impl CodegenBackend for RyvexBackend {
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
+        if sess.target.arch == Arch::X86_64
+            && let Some(cpu) = &sess.opts.cg.target_cpu
+        {
+            return cpu.clone();
+        }
         match sess.target.arch {
             Arch::AArch64 => "generic",
             Arch::RiscV64 => "generic-rv64",
@@ -182,6 +193,35 @@ impl CodegenBackend for RyvexBackend {
     }
 
     fn post_codegen_metrics(&self, _sess: &Session, _outputs: &OutputFilenames) {}
+}
+
+/// The processor of `-C target-cpu` on x86-64 (that of the target unless
+/// given, `x86-64` for the targets of Linux; `native` is the one of this
+/// machine), with the extensions of the target's own features: what RYVEX
+/// uses of it, the baseline for a processor it does not know.
+fn x86_cpu(sess: &EarlySession) -> Features {
+    if sess.target.arch != Arch::X86_64 {
+        return Features::BASELINE;
+    }
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let base = match cpu {
+        "native" => Features::native(),
+        _ => Features::of_cpu(cpu),
+    };
+    base.unwrap_or(Features::BASELINE).apply_llvm(&sess.target.features)
+}
+
+/// The extensions of x86-64 the code of the crate may use, as `ryvex cc`
+/// reads `-march=` then `-mfma`, `-mavx2`...: those of the processor
+/// ([`x86_cpu`]), then `-C target-feature` in its order (`+fma,-avx2`; the
+/// names RYVEX does not use are passed over). With FMA, `mul_add` is a
+/// `vfmadd231sd`; with AVX, the code is in the encodings of VEX. The
+/// baseline (SSE2) without these options, and on the other architectures.
+pub(crate) fn x86_features(sess: &EarlySession) -> Features {
+    if sess.target.arch != Arch::X86_64 {
+        return Features::BASELINE;
+    }
+    x86_cpu(sess).apply_llvm(&sess.opts.cg.target_feature)
 }
 
 /// The entry point rustc looks for in a codegen backend library.

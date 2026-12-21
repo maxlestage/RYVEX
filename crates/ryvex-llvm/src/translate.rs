@@ -776,6 +776,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// of its loads or its stores (`load i32, ptr %p, align 1`), 0 for
     /// none: [`Fx::load`] and [`Fx::store`] say it of those below it.
     pub access_align: u64,
+    /// The values of the `fmul`, `fadd` and `fsub` marked `contract`
+    /// ([`crate::contract`]).
+    pub contract: Vec<Value>,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -799,6 +802,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         unwind: None,
         scratch: None,
         access_align: 0,
+        contract: vec![],
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -814,6 +818,8 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         Error::new(at, format!("in @{}: {}", lf.name, e.message))
     })?;
     fx.drop_unread_lanes();
+    let marked = std::mem::take(&mut fx.contract);
+    crate::contract::contract(&mut fx.f, &marked);
     Ok(fx.f)
 }
 
@@ -1880,13 +1886,24 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     fn inst(&mut self, k: &'m InstKind) -> Result<Vec<Value>, Error> {
         Ok(match k {
-            InstKind::Bin { op, ty, a, b } => {
+            InstKind::Bin { op, ty, a, b, contract } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
-                match self.vector_bin(op, ty, &x, &y) {
+                let r = match self.vector_bin(op, ty, &x, &y) {
                     Some(r) => r,
                     None => self.binop(op, ty, x, y)?,
+                };
+                // What may be fused: each element, or the vector they are
+                // the lanes of.
+                if *contract && matches!(op.as_str(), "fmul" | "fadd" | "fsub") {
+                    for &v in &r {
+                        self.contract.push(v);
+                        if let Inst::VExtract(whole, _) = *self.f.inst(v) {
+                            self.contract.push(whole);
+                        }
+                    }
                 }
+                r
             }
             InstKind::FNeg { ty, a } => {
                 let x = self.operand(ty, a)?;

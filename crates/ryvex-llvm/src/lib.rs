@@ -98,6 +98,7 @@ pub mod translate;
 mod abi;
 mod abi32;
 mod consts;
+mod contract;
 mod intrinsics;
 mod lexer;
 mod masked;

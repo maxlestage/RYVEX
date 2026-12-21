@@ -101,7 +101,9 @@ const BIN_OPS: &[&str] = &[
     "fmul", "fdiv", "frem",
 ];
 
-/// Flags of instructions, which change nothing here.
+/// Flags of instructions, which change nothing here but `contract` (and
+/// `fast`, which has it) on `fmul`, `fadd` and `fsub` (see
+/// [`crate::contract`]).
 const FLAGS: &[&str] = &[
     "nuw", "nsw", "exact", "disjoint", "nneg", "samesign", "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn",
     "reassoc", "inbounds", "nusw", "tail", "musttail", "notail",
@@ -1054,20 +1056,29 @@ impl Parser {
     }
 
     fn skip_flags(&mut self) {
-        while self.ident().is_some_and(|w| FLAGS.contains(&w)) {
+        self.flags();
+    }
+
+    /// Skips the flags of an instruction: whether `contract` (or `fast`)
+    /// was among them.
+    fn flags(&mut self) -> bool {
+        let mut contract = false;
+        while let Some(w) = self.ident().filter(|w| FLAGS.contains(w)) {
+            contract |= matches!(w, "contract" | "fast");
             self.pos += 1;
         }
+        contract
     }
 
     fn inst(&mut self, op: &str) -> Result<InstKind, Error> {
         Ok(match op {
             op if BIN_OPS.contains(&op) => {
-                self.skip_flags();
+                let contract = self.flags();
                 let ty = self.ty()?;
                 let a = self.operand(&ty)?;
                 self.expect_punct(',')?;
                 let b = self.operand(&ty)?;
-                InstKind::Bin { op: op.to_string(), ty, a, b }
+                InstKind::Bin { op: op.to_string(), ty, a, b, contract }
             }
             "fneg" => {
                 self.skip_flags();

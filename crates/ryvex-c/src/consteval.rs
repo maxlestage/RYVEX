@@ -60,6 +60,30 @@ pub fn int128(e: &Expr, types: &Types) -> Option<i128> {
     }
 }
 
+/// An operation of arithmetic (`+`, `-`, `*`, `/`) on two constants of type
+/// `double`, or of type `float` with `single` (rounded to a `float`
+/// first), as clang folds it: a NaN operand gives the first NaN, quieted,
+/// and an invalid operation (`0.0 / 0.0`, `inf - inf`, `0.0 * inf`) the NaN
+/// of positive sign, whatever the machine running the compiler gives (x86
+/// gives the negative one). glibc's `NAN`, without `__GNUC__`, is
+/// `(0.0f / 0.0f)`: positive, as with clang and GCC.
+pub fn arith_float(op: BinOp, x: f64, y: f64, single: bool) -> Option<f64> {
+    let (x, y) = if single { (x as f32 as f64, y as f32 as f64) } else { (x, y) };
+    let r = if let Some(&nan) = [x, y].iter().find(|v| v.is_nan()) {
+        f64::from_bits(nan.to_bits() | 1 << 51)
+    } else {
+        let r = match op {
+            BinOp::Add => x + y,
+            BinOp::Sub => x - y,
+            BinOp::Mul => x * y,
+            BinOp::Div => x / y,
+            _ => return None,
+        };
+        if r.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { r }
+    };
+    Some(if single { r as f32 as f64 } else { r })
+}
+
 pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
     let ld = types.ld_format();
@@ -90,20 +114,16 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             match (x, y) {
                 (Const::Int(x), Const::Int(y)) => int(binary_int(*op, x, y, &a.ty, types)?),
                 (Const::Float(x), Const::Float(y)) => {
-                    let r = match op {
-                        BinOp::Add => x + y,
-                        BinOp::Sub => x - y,
-                        BinOp::Mul => x * y,
-                        BinOp::Div => x / y,
+                    match op {
                         BinOp::Eq => return int((x == y) as u128),
                         BinOp::Ne => return int((x != y) as u128),
                         BinOp::Lt => return int((x < y) as u128),
                         BinOp::Le => return int((x <= y) as u128),
                         BinOp::Gt => return int((x > y) as u128),
                         BinOp::Ge => return int((x >= y) as u128),
-                        _ => return None,
-                    };
-                    Some(Const::Float(if e.ty == Type::Float { r as f32 as f64 } else { r }))
+                        _ => {}
+                    }
+                    Some(Const::Float(arith_float(*op, x, y, e.ty == Type::Float)?))
                 }
                 (Const::Quad(x), Const::Quad(y)) => {
                     let op = match op {
@@ -334,5 +354,41 @@ mod tests {
         assert_eq!(int(&bin(BinOp::Div, i(1), i(0), INT), &t), None);
         let c = Expr::new(ExprKind::Cast(Box::new(i(300))), Type::char_type(true), Loc::default());
         assert_eq!(int(&c, &t), Some(44));
+    }
+
+    /// The NaNs of operations on constants, as clang folds them: an
+    /// invalid operation gives the positive NaN (x86 computes the negative
+    /// one), a NaN operand the first, quieted. glibc's `NAN` without
+    /// `__GNUC__`, `(0.0f / 0.0f)`, in an initializer and in a function,
+    /// and its negation.
+    #[test]
+    fn nans_of_constants() {
+        let bits = |x: Option<f64>| x.unwrap().to_bits();
+        assert_eq!(bits(arith_float(BinOp::Div, 0.0, 0.0, false)), 0x7ff8_0000_0000_0000);
+        assert_eq!(bits(arith_float(BinOp::Sub, f64::INFINITY, f64::INFINITY, false)), 0x7ff8_0000_0000_0000);
+        assert_eq!(bits(arith_float(BinOp::Mul, 0.0, f64::INFINITY, true)), 0x7ff8_0000_0000_0000);
+        let (n1, n2) = (f64::from_bits(0x7ff8_0000_0000_0001), f64::from_bits(0xfff0_0000_0000_0002));
+        assert_eq!(bits(arith_float(BinOp::Sub, 1.0, n2, false)), 0xfff8_0000_0000_0002);
+        assert_eq!(bits(arith_float(BinOp::Add, n1, n2, false)), 0x7ff8_0000_0000_0001);
+        assert_eq!(arith_float(BinOp::Div, 1.0, 3.0, true), Some((1f32 / 3.0) as f64));
+        let source = "float g = (0.0f / 0.0f);\n\
+                      float f(void) { return (0.0f / 0.0f); }\n\
+                      double d(void) { return -(0.0 / 0.0) + 0.0 * __builtin_inf(); }\n";
+        let m = crate::compile_str("nan.c", source, &crate::Options::default()).unwrap();
+        let g = m.data.iter().find(|d| d.name == "g").unwrap();
+        assert_eq!(g.bytes, 0x7fc0_0000u32.to_le_bytes());
+        // The NaNs each function computes with.
+        let consts = |name: &str| -> Vec<u64> {
+            let f = m.functions.iter().find(|f| f.name == name).unwrap();
+            let insts = f.blocks.iter().flat_map(|b| &b.insts).map(|&v| f.inst(v));
+            let nan = |i: &ryvex_ir::Inst| match i {
+                ryvex_ir::Inst::Fconst(x) if x.is_nan() => Some(x.to_bits()),
+                _ => None,
+            };
+            insts.filter_map(nan).collect()
+        };
+        assert_eq!(consts("f"), [0x7ff8_0000_0000_0000]);
+        // `-NaN + NaN`: the first, negative.
+        assert_eq!(consts("d"), [0xfff8_0000_0000_0000]);
     }
 }

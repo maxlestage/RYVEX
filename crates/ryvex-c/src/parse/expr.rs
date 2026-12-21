@@ -174,6 +174,15 @@ impl Parser {
             };
             return Expr::int(v, to.clone(), e.loc);
         }
+        // A constant `float` made a `double`, or one rounded to a `float`,
+        // as clang folds them (a NaN keeps its sign).
+        if let ExprKind::Float(f) = e.kind
+            && matches!(e.ty, Type::Float | DOUBLE)
+            && matches!(*to, Type::Float | DOUBLE)
+        {
+            let f = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { f as f32 as f64 };
+            return mk(ExprKind::Float(f), to.clone(), e.loc);
+        }
         let loc = e.loc;
         mk(ExprKind::Cast(bx(e)), to.clone(), loc)
     }
@@ -565,7 +574,11 @@ impl Parser {
         Ok(self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), rty, loc)))
     }
 
-    /// Folds an operation on integer constants into a constant.
+    /// Folds an operation on integer constants into a constant; and one of
+    /// arithmetic on constants of type `float` or `double`, as clang folds
+    /// them wherever they are ([`consteval::arith_float`]): `NAN`, which
+    /// is `(0.0f / 0.0f)` without `__GNUC__`, is then the positive NaN of
+    /// clang, not the negative one x86 computes.
     fn fold(&self, e: Expr) -> Expr {
         if e.ty.is_integer()
             && let ExprKind::Binary(_, a, b) | ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) = &e.kind
@@ -574,6 +587,15 @@ impl Parser {
             && let Some(consteval::Const::Int(v)) = consteval::eval(&e, &self.types)
         {
             return Expr::int(v, e.ty.clone(), e.loc);
+        }
+        if matches!(e.ty, Type::Float | DOUBLE)
+            && let ExprKind::Binary(op, a, b) = &e.kind
+            && let (ExprKind::Float(x), ExprKind::Float(y)) = (&a.kind, &b.kind)
+            && a.ty == e.ty
+            && b.ty == e.ty
+            && let Some(r) = consteval::arith_float(*op, *x, *y, e.ty == Type::Float)
+        {
+            return mk(ExprKind::Float(r), e.ty.clone(), e.loc);
         }
         e
     }
@@ -1462,10 +1484,12 @@ impl Parser {
                     }
                 }
                 self.expect(")")?;
-                let ty = match name.as_bytes().last() {
-                    Some(b'f') => Type::Float,
-                    Some(b'l') => Type::Double(true),
-                    _ => DOUBLE,
+                // `__builtin_inf` and `__builtin_huge_val` are of `double`,
+                // as `__builtin_nan`; their names end in `f` and `l` too.
+                let ty = match name {
+                    "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => DOUBLE,
+                    _ if name.ends_with('f') => Type::Float,
+                    _ => Type::Double(true),
                 };
                 if !name.contains("nan") {
                     return Ok(mk(ExprKind::Float(f64::INFINITY), ty, loc));

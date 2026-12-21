@@ -775,15 +775,21 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             // A load read once, by a multiplication-addition of the block
             // after it, nothing between that touches memory, is its memory
             // operand rather than its destination: the addend
-            // (`vfmadd213sd`), else a factor (`vfmadd231sd`, `vfmadd132sd`);
-            // so is a load of another block read again here (see
-            // [`Lower::reads_again`]: no other operand is a load it could
-            // read from memory instead).
+            // (`vfmadd213sd`), else the second factor (`vfmadd231sd`,
+            // `vfmadd132sd`); so is a load of another block read again here
+            // (see [`Lower::reads_again`]: no other operand is a load it
+            // could read from memory instead). Not the first factor, unless
+            // it is the second too: in memory, it would come second in the
+            // formula of every form, and of two NaN factors, the processor
+            // would give the second (see [`Lower::fma`]).
             for (k, &v) in data.insts.iter().enumerate() {
                 let I::Fma(_, ra, rb, rc) = *f.inst(v) else { continue };
                 let ([a, b, c], ..) = ryvex_codegen::fma::operands(f, v, &l.fused);
                 let foldable = |x: Value, raw: Value| {
-                    x == raw && f.ty(x) == f.ty(v) && (l.reread[x.index()] || l.load_before(x, &data.insts[..k]))
+                    x == raw
+                        && (x != a || a == b)
+                        && f.ty(x) == f.ty(v)
+                        && (l.reread[x.index()] || l.load_before(x, &data.insts[..k]))
                 };
                 let folded = [(c, rc), (a, ra), (b, rb)].into_iter().find(|&(x, raw)| foldable(x, raw)).map(|p| p.0);
                 let last = |x: Value| {
@@ -961,10 +967,14 @@ impl Lower<'_> {
 
     /// A multiplication-addition of floats, fused (FMA, the others are
     /// computed before): `vfmadd231sd d, a, b` after `d = c`, the
-    /// destination the addend, or `vfmadd213sd d, b, c` after `d = a` (or
-    /// `b`, the product commutes) when a factor, not the addend, is read
-    /// last there ([`Lower::fma_dst`]), or else read nowhere else: the
-    /// register allocator then needs no copy. A negated operand read
+    /// destination the addend, or `vfmadd132sd d, c, b` after `d = a`,
+    /// `vfmadd213sd d, a, c` after `d = b`, when a factor, not the addend,
+    /// is read last there ([`Lower::fma_dst`]), or else read nowhere else:
+    /// the register allocator then needs no copy. Each form has `a` as its
+    /// first factor (`SRC2 * SRC3 + DEST`, `DEST * SRC3 + SRC2`, `SRC2 *
+    /// DEST + SRC3`): of several NaN operands the processor gives the first
+    /// of that formula, quieted, which is then `a`, then `b`, then `c`, as
+    /// the interpreter and clang's folding have it ([`ryvex_ir::FmaOp`]). A negated operand read
     /// only here is the negation of the instruction (`vfnmadd`: the
     /// product, `vfmsub`: the addend, `vfnmsub`: both), and a load read
     /// only here its operand in memory ([`Lower::fma_mem`]). On vectors,
@@ -980,12 +990,12 @@ impl Lower<'_> {
         let vector = t.is_vector().then(|| t.is_wide());
         let copy = |dst, src| if t.is_wide() { Inst::MovY { dst, src } } else { Inst::MovF { dst, src } };
         if let Some(m) = self.fma_mem.get(&v).copied() {
-            // `vfmadd213sd d, y, [c]` after `d = x`; `vfmadd132sd d, c,
+            // `vfmadd213sd d, a, [c]` after `d = b`; `vfmadd132sd d, c,
             // [x]` after `d = y` where `y` is read last here, else
-            // `vfmadd231sd d, y, [x]` after `d = c`.
+            // `vfmadd231sd d, y, [x]` after `d = c` (`x` is `b`, or `a`
+            // when it is `b` too: see `fma_mem`).
             let (op, first, other) = if m == c {
-                let (x, y) = if last == Some(b) || (last.is_none() && once(b) && !once(a)) { (b, a) } else { (a, b) };
-                (0xa9, x, y)
+                (0xa9, b, a)
             } else {
                 let y = if m == a { b } else { a };
                 if last == Some(y) { (0x99, y, c) } else { (0xb9, c, y) }
@@ -999,7 +1009,7 @@ impl Lower<'_> {
         let (op, first, a, src) = if last == Some(c) || (last.is_none() && (once(c) || !(once(a) || once(b)))) {
             (0xb9, c, a, b)
         } else if last == Some(a) || (last.is_none() && once(a)) {
-            (0xa9, a, b, c)
+            (0x99, a, c, b)
         } else {
             (0xa9, b, a, c)
         };

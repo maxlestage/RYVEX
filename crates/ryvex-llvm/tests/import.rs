@@ -1081,6 +1081,111 @@ define i32 @main() {
     assert!(printed.contains(":f64x2 = fmuladd v") && printed.contains(":f64x2 = fma v"), "{printed}");
 }
 
+/// The fast-math flag `contract`: an `fmul contract` read once, by an
+/// `fadd contract` or `fsub contract` of its block, is one `fmuladd` with it
+/// (`a * b - c` with `c` negated, `c - a * b` with `a` negated), of scalars
+/// and of vectors, as LLVM's selection of instructions fuses them; not
+/// without the flag on both, not a product read twice, nor one of another
+/// block. The results are those of the interpreter, which computes
+/// `fmuladd` as two operations, on products that are exact.
+#[test]
+fn contract_flags_fuse() {
+    let text = r#"
+define double @madd(double %a, double %b, double %c) {
+  %t = fmul contract double %a, %b
+  %r = fadd contract double %t, %c
+  ret double %r
+}
+
+define double @msub(double %a, double %b, double %c) {
+  %t = fmul fast double %a, %b
+  %r = fsub fast double %t, %c
+  ret double %r
+}
+
+define float @nmadd(float %a, float %b, float %c) {
+  %t = fmul contract float %a, %b
+  %r = fsub contract float %c, %t
+  ret float %r
+}
+
+define <2 x double> @vmadd(<2 x double> %a, <2 x double> %b, <2 x double> %c) {
+  %t = fmul contract <2 x double> %a, %b
+  %r = fadd contract <2 x double> %c, %t
+  ret <2 x double> %r
+}
+
+define <2 x double> @vmsub(<2 x double> %a, <2 x double> %b, <2 x double> %c) {
+  %t = fmul contract <2 x double> %a, %b
+  %r = fsub contract <2 x double> %t, %c
+  ret <2 x double> %r
+}
+
+define double @unflagged(double %a, double %b, double %c) {
+  %t = fmul contract double %a, %b
+  %r = fadd double %t, %c
+  ret double %r
+}
+
+define double @twice(double %a, double %b, double %c) {
+  %t = fmul contract double %a, %b
+  %s = fadd contract double %t, %c
+  %r = fmul contract double %s, %t
+  ret double %r
+}
+
+define double @apart(double %a, double %b, double %c) {
+  %t = fmul contract double %a, %b
+  br label %next
+next:
+  %r = fadd contract double %t, %c
+  ret double %r
+}
+
+define i32 @main() {
+  %m = call double @madd(double 2.0, double 3.0, double 1.0)
+  %ok1 = fcmp oeq double %m, 7.0
+  %s = call double @msub(double 2.0, double 3.0, double 1.0)
+  %ok2 = fcmp oeq double %s, 5.0
+  %n = call float @nmadd(float 2.0, float 3.0, float 1.0)
+  %ok3 = fcmp oeq float %n, -5.0
+  %v = call <2 x double> @vmadd(<2 x double> <double 2.0, double 4.0>, <2 x double> <double 3.0, double 0.5>, <2 x double> <double 1.0, double -1.0>)
+  %v1 = extractelement <2 x double> %v, i64 1
+  %ok4 = fcmp oeq double %v1, 1.0
+  %w = call <2 x double> @vmsub(<2 x double> <double 2.0, double 4.0>, <2 x double> <double 3.0, double 0.5>, <2 x double> <double 1.0, double -1.0>)
+  %w0 = extractelement <2 x double> %w, i64 0
+  %ok5 = fcmp oeq double %w0, 5.0
+  %t = call double @twice(double 2.0, double 3.0, double 1.0)
+  %ok6 = fcmp oeq double %t, 42.0
+  %a1 = and i1 %ok1, %ok2
+  %a2 = and i1 %a1, %ok3
+  %a3 = and i1 %a2, %ok4
+  %a4 = and i1 %a3, %ok5
+  %a5 = and i1 %a4, %ok6
+  %r = zext i1 %a5 to i32
+  ret i32 %r
+}
+"#;
+    assert_eq!(run(text).1, 1);
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let body = |name: &str| m.functions.iter().find(|f| f.name == name).unwrap().to_string();
+    for (name, fused) in [
+        ("madd", ":f64 = fmuladd v"),
+        ("msub", ":f64 = fmuladd v"),
+        ("nmadd", ":f32 = fmuladd v"),
+        ("vmadd", ":f64x2 = fmuladd v"),
+        ("vmsub", ":f64x2 = fmuladd v"),
+    ] {
+        let f = body(name);
+        assert!(f.contains(fused) && !f.contains("fmul v") && !f.contains("vfmul"), "{name}: {f}");
+    }
+    assert!(body("msub").contains("fneg") && body("nmadd").contains("fneg"));
+    for name in ["unflagged", "twice", "apart"] {
+        let f = body(name);
+        assert!(!f.contains("fmuladd") && f.contains("fmul v"), "{name}: {f}");
+    }
+}
+
 /// What a load or a store says of the alignment of its address: kept for
 /// the accesses it makes that are less aligned than their size (the pieces
 /// of a structure, at their offsets), as are the `align` of the pointers of
