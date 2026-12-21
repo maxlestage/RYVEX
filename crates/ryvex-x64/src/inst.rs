@@ -757,6 +757,15 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// [`Inst::Ucomi`] whose `b` is in memory, at `[base + index * scale +
+    /// off]`: `ucomisd a, [mem]` (a scalar, which wants no alignment).
+    UcomiMem {
+        double: bool,
+        a: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
     /// Flips the sign bit: `xorps dst, [mask]`, the mask a constant of 16
     /// bytes after the code of the function ([`Asm::pool`]), as clang
     /// xors with one of its pool of constants. With `src`, the form of VEX
@@ -1368,6 +1377,13 @@ impl MachInst for Inst {
                 }
                 f(dst, UseDef)
             }
+            Inst::UcomiMem { a, base, index, .. } => {
+                f(a, Use);
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
             Inst::Vex { op, dst, a, src, .. } => {
                 f(src, Use);
                 match a {
@@ -1461,6 +1477,7 @@ impl Inst {
             | Inst::FmaMem { base, index: None, .. }
             | Inst::VexMem { base, index: None, .. }
             | Inst::FAluMem { base, index: None, .. }
+            | Inst::UcomiMem { base, index: None, .. }
             | Inst::AluMem { base, index: None, .. }
             | Inst::ImulMem { base, index: None, .. }
             | Inst::AluToMem { base, index: None, .. }
@@ -2252,6 +2269,10 @@ impl Asm {
             Inst::Ucomi { double, a, b } => {
                 self.vex_op(Sse::of(if *double { 0x66 } else { 0 }, 0x2e), xmm(*a), None, xmm(*b))
             }
+            Inst::UcomiMem { double, a, base, index, off } => {
+                let op = Sse::of(if *double { 0x66 } else { 0 }, 0x2e);
+                self.vex_mem(op, false, xmm(*a), *base, *index, *off)
+            }
             // vxorps dst, src, [rip + mask]
             Inst::FNeg { double, dst, src } => {
                 let d = xmm(*dst);
@@ -2775,6 +2796,9 @@ impl Asm {
                 self.rex(false, xmm(*a), xmm(*b), false);
                 self.code.extend_from_slice(&[0x0f, 0x2e]);
                 self.modrm_rr(xmm(*a), xmm(*b));
+            }
+            Inst::UcomiMem { double, a, base, index, off } => {
+                self.rmx(double.then_some(0x66), false, &[0x0f, 0x2e], xmm(*a), *base, *index, *off, false)
             }
             Inst::FNeg { double, dst, src } => {
                 debug_assert!(src.is_none_or(|s| s == *dst), "xorps has two operands");
@@ -3760,6 +3784,11 @@ mod tests {
         // vucomisd xmm1, xmm9 / vucomiss xmm10, xmm2
         assert_eq!(vex(Inst::Ucomi { double: true, a: x(1), b: x(9) }), [0xc4, 0xc1, 0x79, 0x2e, 0xc9]);
         assert_eq!(vex(Inst::Ucomi { double: false, a: x(10), b: x(2) }), [0xc5, 0x78, 0x2e, 0xd2]);
+        // vucomisd xmm9, [rax + rcx*8 + 16] / vucomiss xmm1, [r12 + 8]
+        let inst = Inst::UcomiMem { double: true, a: x(9), base: r(RAX), index: Some((r(RCX), 8)), off: 16 };
+        assert_eq!(vex(inst), [0xc5, 0x79, 0x2e, 0x4c, 0xc8, 0x10]);
+        let inst = Inst::UcomiMem { double: false, a: x(1), base: r(R12), index: None, off: 8 };
+        assert_eq!(vex(inst), [0xc4, 0xc1, 0x78, 0x2e, 0x4c, 0x24, 0x08]);
         // vxorps xmm1, xmm1, xmm1; vcvtsi2sd xmm1, xmm1, rax /
         // vxorps xmm9, xmm9, xmm9; vcvtsi2ss xmm9, xmm9, r10d
         assert_eq!(
@@ -4050,6 +4079,14 @@ mod tests {
         asm.push(false, R12);
         asm.push(true, RBX);
         assert_eq!(asm.code, [0xf2, 0x0f, 0x59, 0x4c, 0xc8, 0x10, 0x41, 0x54, 0x5b]);
+        // ucomisd xmm9, [rax + rcx*8 + 16] / ucomiss xmm1, [r12 + 8]
+        let mut asm = Asm::new(0);
+        let cmp = Inst::UcomiMem { double: true, a: x(9), base: r(RAX), index: Some((r(RCX), 8)), off: 16 };
+        asm.emit(&cmp, &frame, None);
+        asm.emit(&Inst::UcomiMem { double: false, a: x(1), base: r(R12), index: None, off: 8 }, &frame, None);
+        assert_eq!(asm.code, [0x66, 0x44, 0x0f, 0x2e, 0x4c, 0xc8, 0x10, 0x41, 0x0f, 0x2e, 0x4c, 0x24, 0x08]);
+        let cmp = Inst::UcomiMem { double: true, a: x(2), base: rip, index: None, off: 8 };
+        assert_eq!(one(false, "z", cmp), (vec![0x66, 0x0f, 0x2e, 0x15, 0, 0, 0, 0], 4, 4));
     }
 
     /// The loads and stores whose base is the address of a symbol, or a

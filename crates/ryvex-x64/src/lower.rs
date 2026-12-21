@@ -538,6 +538,14 @@ pub fn lower_in(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees)
     lower_with(p, defined, callees, Conv::SysV)
 }
 
+/// What [`Lower::reads_again`] knows of the function: the block of each
+/// instruction, and the comparisons of floats that a choice computes in
+/// registers ([`Lower::float_select`]).
+struct Seen {
+    block: Vec<Option<Block>>,
+    chosen: Vec<bool>,
+}
+
 /// Lowers a function that follows a calling convention, as do its calls.
 /// With the Windows convention, the calls for which the System V one sets
 /// `al` copy each float argument held in a register to the integer register
@@ -568,8 +576,22 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         wide: false,
     };
     // A load of a float of another block, read only by operations of
-    // floats that may read its bytes again (see [`Lower::reads_again`]).
-    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x));
+    // floats, multiplication-additions and comparisons that may read its
+    // bytes again (see [`Lower::reads_again`]). The block of each
+    // instruction, and the comparisons that a choice of floats computes in
+    // registers.
+    let mut seen = Seen { block: vec![None; f.insts.len()], chosen: vec![false; f.insts.len()] };
+    for &b in &p.order {
+        for &v in &f.block(b).insts {
+            seen.block[v.index()] = Some(b);
+            if let I::Select(c, ..) = *f.inst(v)
+                && l.float_select(v).is_some()
+            {
+                seen.chosen[c.index()] = true;
+            }
+        }
+    }
+    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen));
     for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
         *fused |= again;
     }
@@ -747,12 +769,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             // A load read once, by a multiplication-addition of the block
             // after it, nothing between that touches memory, is its memory
             // operand rather than its destination: the addend
-            // (`vfmadd213sd`), else a factor (`vfmadd231sd`, `vfmadd132sd`).
+            // (`vfmadd213sd`), else a factor (`vfmadd231sd`, `vfmadd132sd`);
+            // so is a load of another block read again here (see
+            // [`Lower::reads_again`]: no other operand is a load it could
+            // read from memory instead).
             for (k, &v) in data.insts.iter().enumerate() {
                 let I::Fma(_, ra, rb, rc) = *f.inst(v) else { continue };
                 let ([a, b, c], ..) = ryvex_codegen::fma::operands(f, v, &l.fused);
-                let foldable =
-                    |x: Value, raw: Value| x == raw && f.ty(x) == f.ty(v) && l.load_before(x, &data.insts[..k]);
+                let foldable = |x: Value, raw: Value| {
+                    x == raw && f.ty(x) == f.ty(v) && (l.reread[x.index()] || l.load_before(x, &data.insts[..k]))
+                };
                 let folded = [(c, rc), (a, ra), (b, rb)].into_iter().find(|&(x, raw)| foldable(x, raw)).map(|p| p.0);
                 let last = |x: Value| {
                     Some(x) != folded
@@ -1017,20 +1043,50 @@ impl Lower<'_> {
     /// operand alone (or the first of an operation whose operands commute),
     /// and the other one is no load, which the operation could want to
     /// read from memory too.
-    fn reads_again(&self, u: Value, x: Value) -> bool {
+    ///
+    /// A multiplication-addition reads one operand from memory (`vfmadd231sd
+    /// d, a, [mem]` after the copy of the addend, `vfmadd213sd d, b, [mem]`
+    /// after that of a factor): `x` read once there, and no other operand a
+    /// load it could read from memory instead, one of another block or one
+    /// of its block read there alone. A comparison (`ucomisd a, [mem]`)
+    /// reads its second operand from memory: `b` of `gt` and `ge`, `a` of
+    /// `lt` and `le`, which compare the other way, either of `eq` and `ne`;
+    /// the other one no load of another block, and the comparison read by
+    /// no choice of floats that computes it in registers (see
+    /// [`Lower::float_select`]).
+    fn reads_again(&self, u: Value, x: Value, seen: &Seen) -> bool {
         let f = &self.p.func;
         let t = f.ty(x);
-        let I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) = *f.inst(u) else {
-            return false;
-        };
-        if !matches!(t, Some(Type::F32 | Type::F64)) || f.ty(u) != t {
+        if !matches!(t, Some(Type::F32 | Type::F64)) {
             return false;
         }
-        if !self.has(Features::AVX) {
-            return true;
+        let load = |y: Value| matches!(f.inst(y), I::Load(..));
+        let elsewhere = |y: Value| load(y) && seen.block[y.index()] != seen.block[u.index()];
+        match *f.inst(u) {
+            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) if f.ty(u) == t => {
+                if !self.has(Features::AVX) {
+                    return true;
+                }
+                let other = if b == x { a } else { b };
+                a != b && (b == x || op.is_commutative()) && !load(other)
+            }
+            I::Fma(_, a, b, c) if f.ty(u) == t => {
+                let operands = [a, b, c];
+                let alone = |y: Value| self.p.uses[y.index()] == 1;
+                operands.iter().filter(|&&y| y == x).count() == 1
+                    && operands.iter().all(|&y| y == x || !(elsewhere(y) || load(y) && alone(y)))
+            }
+            I::Fcmp(cond, a, b) if a != b && !seen.chosen[u.index()] => {
+                let (memory, other) = if b == x { (b, a) } else { (a, b) };
+                let second = match cond {
+                    FCond::Gt | FCond::Ge => b,
+                    FCond::Lt | FCond::Le => a,
+                    FCond::Eq | FCond::Ne => memory,
+                };
+                memory == second && !elsewhere(other)
+            }
+            _ => false,
         }
-        let other = if b == x { a } else { b };
-        a != b && (b == x || op.is_commutative()) && !matches!(f.inst(other), I::Load(..))
     }
 
     /// Whether an instruction neither touches memory nor stops the
@@ -1629,7 +1685,7 @@ impl Lower<'_> {
             }
             I::Fcmp(c, a, b) => {
                 let double = self.ty(a) == Type::F64;
-                let (ra, rb) = (self.reg(a), self.reg(b));
+                let [ra, rb] = self.fcmp_regs(a, b);
                 let d = self.reg(v);
                 match c {
                     FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le => {
@@ -1638,7 +1694,10 @@ impl Lower<'_> {
                     }
                     FCond::Eq | FCond::Ne => {
                         let t2 = self.tmp(Class::Int);
-                        self.e(Inst::Ucomi { double, a: ra, b: rb });
+                        // Either operand second: the one read from memory,
+                        // if one is.
+                        let (ra, b, rb) = if ra.is_none() { (rb, a, ra) } else { (ra, b, rb) };
+                        self.ucomi(double, ra, b, rb);
                         let (c1, c2, op) =
                             if c == FCond::Eq { (Cc::E, Cc::Np, Alu::And) } else { (Cc::Ne, Cc::P, Alu::Or) };
                         self.e(Inst::Setcc { cc: c1, dst: d });
@@ -1877,10 +1936,29 @@ impl Lower<'_> {
     /// `b` above `a` for `lt` and `le`; never for a NaN).
     fn fcompare(&mut self, c: FCond, a: Value, b: Value) -> Cc {
         let double = self.ty(a) == Type::F64;
-        let (ra, rb) = (self.reg(a), self.reg(b));
-        let (x, y) = if matches!(c, FCond::Gt | FCond::Ge) { (ra, rb) } else { (rb, ra) };
-        self.e(Inst::Ucomi { double, a: x, b: y });
+        let [ra, rb] = self.fcmp_regs(a, b);
+        let (x, y, ry) = if matches!(c, FCond::Gt | FCond::Ge) { (ra, b, rb) } else { (rb, a, ra) };
+        self.ucomi(double, x, y, ry);
         if matches!(c, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae }
+    }
+
+    /// The registers of the operands of a comparison of floats, in their
+    /// order, but for a load of another block read again from memory
+    /// ([`Lower::reads_again`]).
+    fn fcmp_regs(&mut self, a: Value, b: Value) -> [Option<Reg>; 2] {
+        [a, b].map(|x| (!self.reread[x.index()]).then(|| self.reg(x)))
+    }
+
+    /// `ucomisd a, b` of the register `a` and the value `b`, in its register
+    /// `rb`, or else read again from memory: `ucomisd a, [mem]`.
+    fn ucomi(&mut self, double: bool, a: Option<Reg>, b: Value, rb: Option<Reg>) {
+        let a = a.expect("the first operand in a register");
+        if let Some(b) = rb {
+            return self.e(Inst::Ucomi { double, a, b });
+        }
+        let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!("a load") };
+        let (base, index) = self.address(at);
+        self.e(Inst::UcomiMem { double, a, base, index, off })
     }
 
     /// `cmp a, b` at the size of their type; a load folded into the

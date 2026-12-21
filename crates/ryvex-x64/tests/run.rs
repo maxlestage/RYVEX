@@ -767,3 +767,112 @@ b4:
     let copies = code.windows(3).filter(|w| w[0] == 0x0f && w[1] == 0x28 && w[2] >> 6 == 3).count();
     assert_eq!(copies, 0, "{code:02x?}");
 }
+
+/// Loads out of a loop that comparisons and multiplication-additions of
+/// the loop read again from memory: `s->hi` of `x > hi` (`ucomisd x,
+/// [hi]`), `s->lo` of `lo < x` and of `lo == x`, which compare `x` with
+/// it, and `s->k` of `x * k + acc` (`vfmadd231sd acc, x, [k]` with FMA, a
+/// product then a sum without). The loop counts in `s->n`, whose tag does
+/// not alias the floats; the loop after it writes `s->lo`, loaded again
+/// before the next one.
+#[test]
+fn loads_read_again_by_comparisons_and_multiplication_additions() {
+    let text = r#"
+data mut @a align 8 = zeroes 64
+data mut @s align 8 = zeroes 32
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @a
+  v1:ptr = addr @s
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 8
+  v5:i64 = iconst 3
+  v6:f64 = fconst 2.5
+  v7:i64 = iconst 4
+  v8:f64 = fconst 0
+  v9:f64 = fconst 0.75
+  v50:f64 = fconst 6
+  v51:f64 = fconst 1.25
+  store v6, v1 typed f64 in 1 at 0 to 8
+  store v50, v1+8 typed f64 in 1 at 8 to 16
+  store v9, v1+16 typed f64 in 1 at 16 to 24
+  jump b1
+b1:
+  v10:i64 = phi [b0: v2], [b3: v30]
+  v11:f64 = phi [b0: v8], [b3: v24]
+  v12:f64 = load v1 typed f64 in 1 at 0 to 8
+  v13:f64 = load v1+8 typed f64 in 1 at 8 to 16
+  v14:f64 = load v1+16 typed f64 in 1 at 16 to 24
+  jump b2
+b2:
+  v15:i64 = phi [b1: v2], [b2: v21]
+  v16:f64 = phi [b1: v11], [b2: v24]
+  v17:i64 = shl v15, v5
+  v18:ptr = bitcast v17
+  v19:ptr = add v0, v18
+  v20:f64 = load v19 typed f64
+  v40:i8 = fcmp ogt v20, v13
+  v41:i8 = fcmp olt v12, v20
+  v42:i8 = fcmp oeq v12, v20
+  v43:f64 = fmuladd v20, v14, v16
+  v44:f64 = select v40, v43, v16
+  v45:f64 = fadd v44, v20
+  v24:f64 = select v41, v45, v44
+  v46:i64 = zext v40
+  v47:i64 = zext v42
+  v48:i64 = add v46, v47
+  v22:i64 = load v1+24 typed i64 in 1 at 24 to 32
+  v23:i64 = add v22, v48
+  store v23, v1+24 typed i64 in 1 at 24 to 32
+  v21:i64 = add v15, v3
+  v25:i8 = icmp ult v21, v4
+  br v25, b2, b3
+b3:
+  v26:f64 = fadd v12, v51
+  store v26, v1 typed f64 in 1 at 0 to 8
+  v27:i64 = shl v10, v5
+  v28:ptr = bitcast v27
+  v29:ptr = add v0, v28
+  v52:f64 = fmul v26, v6
+  store v52, v29 typed f64
+  v30:i64 = add v10, v3
+  v31:i8 = icmp ult v30, v7
+  br v31, b1, b4
+b4:
+  v32:i64 = fptosi v24
+  v33:i64 = load v1+24 typed i64 in 1 at 24 to 32
+  v34:i64 = mul v33, v4
+  v35:i64 = add v32, v34
+  v36:i32 = trunc v35
+  ret v36
+}
+"#;
+    use ryvex_codegen::cpu::{self, Features};
+    check_for("reread-cmp", text, Features::BASELINE);
+    let m = parse::module(text).unwrap();
+    if Features::native().is_some_and(|f| f.has(Features::AVX2)) {
+        check_for("reread-cmp-avx", text, Features::X86_64_V3);
+    }
+    let code = |features| {
+        let obj = cpu::with(features, || ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m)).unwrap();
+        obj.functions.iter().find(|f| f.name == "main").expect("main").code.clone()
+    };
+    // ucomisd xmm, [mem]: 66, a REX prefix or none, 0F 2E, a memory operand.
+    let sse = code(Features::BASELINE);
+    let ucomisd = |w: &[u8]| w[0] == 0x66 && (w[1] == 0x0f || w[1] >> 4 == 4 && w[2] == 0x0f);
+    let memory = |w: &[u8]| {
+        let (op, modrm) = if w[1] == 0x0f { (w[2], w[3]) } else { (w[3], w[4]) };
+        op == 0x2e && modrm >> 6 != 3
+    };
+    assert_eq!(sse.windows(5).filter(|w| ucomisd(w) && memory(w)).count(), 3, "{sse:02x?}");
+    // vfmadd231sd xmm, xmm, [mem] (C4, map 0F38, B9, a memory operand) and
+    // vucomisd xmm, [mem] (C5 with pp 01, 2E, a memory operand) of `hi`
+    // alone: with AVX, the choice by `lo < x` is a blend (`vcmpsd`,
+    // `vblendvpd`), which reads `lo` in a register.
+    let avx = code(Features::X86_64_V3);
+    let fma = avx.windows(5).filter(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0xb9 && w[4] >> 6 != 3).count();
+    assert_eq!(fma, 1, "{avx:02x?}");
+    let vucomisd = avx.windows(4).filter(|w| w[0] == 0xc5 && w[1] & 3 == 1 && w[2] == 0x2e && w[3] >> 6 != 3).count();
+    assert_eq!(vucomisd, 1, "{avx:02x?}");
+}

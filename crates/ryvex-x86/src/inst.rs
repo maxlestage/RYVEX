@@ -372,10 +372,26 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// [`Inst::FAlu`] whose source is at `[base + off]`: `addsd dst, [mem]`
+    /// (the scalar operations of SSE do not want their operand aligned).
+    FAluMem {
+        op: FOp,
+        double: bool,
+        dst: Reg,
+        base: Reg,
+        off: i32,
+    },
     Ucomi {
         double: bool,
         a: Reg,
         b: Reg,
+    },
+    /// [`Inst::Ucomi`] whose `b` is at `[base + off]`: `ucomisd a, [mem]`.
+    UcomiMem {
+        double: bool,
+        a: Reg,
+        base: Reg,
+        off: i32,
     },
     /// Flips the sign bit, with a mask built in `tmp` (XMM) through `gp`.
     FNeg {
@@ -491,6 +507,14 @@ impl MachInst for Inst {
             Inst::Test { a, b } | Inst::Ucomi { a, b, .. } => {
                 f(a, Use);
                 f(b, Use)
+            }
+            Inst::FAluMem { dst, base, .. } => {
+                f(base, Use);
+                f(dst, UseDef)
+            }
+            Inst::UcomiMem { a, base, .. } => {
+                f(a, Use);
+                f(base, Use)
             }
             Inst::Mul { src, .. } => {
                 f(src, Use);
@@ -1139,6 +1163,12 @@ impl Asm {
             }
             Inst::FAlu { op, double, dst, src } => self.sse(Some(Asm::fp(*double)), *op as u8, xmm(*dst), xmm(*src)),
             Inst::Ucomi { double, a, b } => self.sse(double.then_some(0x66), 0x2e, xmm(*a), xmm(*b)),
+            Inst::FAluMem { op, double, dst, base, off } => {
+                self.sse_mem(Some(Asm::fp(*double)), *op as u8, xmm(*dst), n(*base), *off)
+            }
+            Inst::UcomiMem { double, a, base, off } => {
+                self.sse_mem(double.then_some(0x66), 0x2e, xmm(*a), n(*base), *off)
+            }
             Inst::FNeg { double, dst, tmp, gp } => {
                 self.mov_imm(n(*gp), 0x8000_0000);
                 self.sse(Some(0x66), 0x6e, xmm(*tmp), n(*gp)); // movd tmp, gp

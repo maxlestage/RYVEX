@@ -204,7 +204,15 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared);
+    let dynamic = f.uses_dynamic_stack();
+    // -mstackrealign: ebp is the frame pointer, pushed first; esi the base
+    // of the frame of a function that moves esp.
+    let realign = ryvex_codegen::realign::current();
+    // The registers of integers the allocator has, at the fewest: ebx
+    // holds the address of the global offset table in position-independent
+    // code that reaches a symbol.
+    let integers = Regs { frame_pointer: dynamic || realign, got: pic, base: false }.allocatable(Class::Int).len();
+    let mut lowered = lower::lower(&prepared, integers);
     let mut reads_got = false;
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         match inst {
@@ -217,10 +225,6 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
             _ => {}
         }
     }
-    let dynamic = f.uses_dynamic_stack();
-    // -mstackrealign: ebp is the frame pointer, pushed first; esi the base
-    // of the frame of a function that moves esp.
-    let realign = ryvex_codegen::realign::current();
     let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     let saved: Vec<u8> = CALLEE_SAVED

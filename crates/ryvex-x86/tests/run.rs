@@ -1491,3 +1491,98 @@ fn multiplication_additions_call_the_c_library() {
     let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
     check("fmuladd", &fmuladd);
 }
+
+/// The operations of floats read their operands from memory: a load read
+/// once by the addition after it in its block (`addsd d, [s + 8i + 40]`),
+/// and the loads out of the loop that the loop reads again
+/// (`ryvex_codegen::reread`): `s->hi` of `x > hi` (`ucomisd x, [hi]`),
+/// `s->lo` of `lo < x`, of `lo == x`, of `x - lo` (`subsd d, [lo]`) and
+/// of `lo + 1.25` after the loop (`addsd d, [lo]`), `s->k` of `k * t`
+/// (`mulsd d, [k]`); few integers are live in the loop, whose memory
+/// operands find `s` in its register. The loop after it writes `s->lo`,
+/// loaded again before the next one.
+#[test]
+fn operands_of_floats_in_memory() {
+    let text = format!(
+        "{PRINT}{}",
+        r#"
+data mut @s align 8 = zeroes 104
+export fn @main() -> i32 {
+b0:
+  v1:ptr = addr @s
+  v2:ptr = iconst 0
+  v3:ptr = iconst 1
+  v4:ptr = iconst 8
+  v5:ptr = iconst 3
+  v6:f64 = fconst 2.5
+  v7:ptr = iconst 4
+  v8:f64 = fconst 0
+  v9:f64 = fconst 0.75
+  v50:f64 = fconst 6
+  v51:f64 = fconst 1.25
+  store v6, v1 typed f64 in 1 at 0 to 8
+  store v50, v1+8 typed f64 in 1 at 8 to 16
+  store v9, v1+16 typed f64 in 1 at 16 to 24
+  jump b1
+b1:
+  v10:ptr = phi [b0: v2], [b3: v30]
+  v11:f64 = phi [b0: v8], [b3: v24]
+  v12:f64 = load v1 typed f64 in 1 at 0 to 8
+  v13:f64 = load v1+8 typed f64 in 1 at 8 to 16
+  v14:f64 = load v1+16 typed f64 in 1 at 16 to 24
+  jump b2
+b2:
+  v15:ptr = phi [b1: v2], [b2: v21]
+  v16:f64 = phi [b1: v11], [b2: v24]
+  v17:ptr = shl v15, v5
+  v19:ptr = add v1, v17
+  v20:f64 = load v19+32 typed f64
+  v53:f64 = load v19+40 typed f64
+  v43:f64 = fsub v20, v12
+  v44:f64 = fmul v14, v43
+  v45:f64 = fadd v44, v53
+  v40:i8 = fcmp ogt v20, v13
+  v46:f64 = select v40, v45, v51
+  v41:i8 = fcmp olt v12, v20
+  v47:f64 = select v41, v46, v9
+  v42:i8 = fcmp oeq v12, v20
+  v48:f64 = select v42, v6, v47
+  v24:f64 = fadd v16, v48
+  v21:ptr = add v15, v3
+  v25:i8 = icmp ult v21, v4
+  br v25, b2, b3
+b3:
+  v26:f64 = fadd v12, v51
+  store v26, v1 typed f64 in 1 at 0 to 8
+  v27:ptr = shl v10, v5
+  v29:ptr = add v1, v27
+  v52:f64 = fmul v26, v6
+  store v52, v29+32 typed f64
+  v30:ptr = add v10, v3
+  v31:i8 = icmp ult v30, v7
+  br v31, b1, b4
+b4:
+  v54:f64 = fmul v24, v51
+  v32:i64 = fptosi v54
+  call @print(v32)
+  v33:i32 = trunc v32
+  ret v33
+}
+"#
+    );
+    check("float-memory", &text);
+    let m = parse::module(&text).unwrap();
+    let obj = ryvex_codegen::Backend::compile(&ryvex_x86::I686, &m).unwrap();
+    let code = &obj.functions.iter().find(|f| f.name == "main").expect("main").code;
+    // An instruction of SSE on a memory operand: the prefix, 0F, the
+    // opcode, a ModRM byte whose mode is not 3 and whose base is not esp
+    // (the conversion of the result compares with a constant of the
+    // frame).
+    let count = |prefix: u8, op: u8| {
+        code.windows(4).filter(|w| w[..3] == [prefix, 0x0f, op] && w[3] >> 6 != 3 && w[3] & 7 != 4).count()
+    };
+    assert_eq!(count(0x66, 0x2e), 3, "ucomisd {code:02x?}");
+    assert_eq!(count(0xf2, 0x5c), 1, "subsd {code:02x?}");
+    assert_eq!(count(0xf2, 0x59), 1, "mulsd {code:02x?}");
+    assert_eq!(count(0xf2, 0x58), 2, "addsd {code:02x?}");
+}

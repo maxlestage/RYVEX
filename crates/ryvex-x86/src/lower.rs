@@ -12,7 +12,11 @@
 //!   halves then a subtraction with borrow of the high ones. Its divisions
 //!   call functions of [`crate::helpers`]; its conversions to and from
 //!   floats go through the x87 unit, which reads and writes 64-bit integers;
-//! - `f32` and `f64` are in XMM registers (SSE2).
+//! - `f32` and `f64` are in XMM registers (SSE2). A load of a float read
+//!   once, by an operation of floats after it in its block, is the memory
+//!   operand of that operation (`addsd xmm0, [eax + 8]`), as is one of
+//!   another block that the operations and comparisons reading it read
+//!   again from memory ([`ryvex_codegen::reread`]).
 //!
 //! The i386 convention passes every argument on the stack, in 4-byte words
 //! (8 bytes for `i64` and `f64`, low half first), and gives results back in
@@ -164,6 +168,79 @@ pub fn arg_offsets(types: &[Type]) -> (Vec<u32>, u32) {
     (offsets, off)
 }
 
+/// What [`Lower::reads_again`] knows of the function: the block of each
+/// instruction, the registers of integers the allocator has, and, made
+/// when first wanted, the blocks where more integers are live at once
+/// ([`integers_at_most`]).
+struct Seen {
+    block: Vec<Option<Block>>,
+    integers: usize,
+    crowded: std::cell::OnceCell<Vec<bool>>,
+}
+
+impl Seen {
+    /// Whether more integers are live at once in `b` than the allocator
+    /// has registers for.
+    fn crowded(&self, p: &Prepared, b: Block) -> bool {
+        self.crowded.get_or_init(|| {
+            let live = ryvex_ir::analysis::live_in(&p.func, &p.cfg);
+            (0..p.func.blocks.len() as u32)
+                .map(|i| integers_at_most(&p.func, &p.cfg, &live, Block(i)) > self.integers)
+                .collect()
+        })[b.index()]
+    }
+}
+
+/// The registers of integers that the values live at once in the block
+/// `b` take at their most, `live` the values live on entry of each block:
+/// one for an integer or a pointer, two for an `i64`, none for a constant,
+/// which the allocator makes again where it is read.
+fn integers_at_most(f: &ryvex_ir::Function, cfg: &ryvex_ir::analysis::Cfg, live: &[Vec<Value>], b: Block) -> usize {
+    let words = |v: Value| match (f.inst(v), f.ty(v)) {
+        (I::Iconst(_), _) | (_, Some(Type::F32 | Type::F64) | None) => 0,
+        (_, Some(Type::I64)) => 2,
+        _ => 1,
+    };
+    // The values live, and the registers they take.
+    let mut now = (std::collections::HashSet::new(), 0);
+    let add = |now: &mut (std::collections::HashSet<Value>, usize), x: Value| {
+        if now.0.insert(x) {
+            now.1 += words(x);
+        }
+        now.1
+    };
+    // Live at the end: what the successors read, their phis along this
+    // edge included, and the operand of the terminator.
+    let mut most = 0;
+    for &s in &cfg.succs[b.index()] {
+        for &x in &live[s.index()] {
+            most = add(&mut now, x);
+        }
+        for &v in &f.block(s).insts {
+            if let I::Phi(incoming) = f.inst(v) {
+                for &(_, x) in incoming.iter().filter(|&&(p, _)| p == b) {
+                    most = add(&mut now, x);
+                }
+            }
+        }
+    }
+    if let Some(x) = f.block(b).term.arg() {
+        most = add(&mut now, x);
+    }
+    // Each instruction, from the last: its value and what is live after
+    // it, then its operands in place of its value.
+    for &v in f.block(b).insts.iter().rev() {
+        most = most.max(add(&mut now, v));
+        if now.0.remove(&v) {
+            now.1 -= words(v);
+        }
+        if !matches!(f.inst(v), I::Phi(_)) {
+            f.inst(v).for_each_arg(|x| most = most.max(add(&mut now, x)));
+        }
+    }
+    most
+}
+
 struct Lower<'a> {
     p: &'a Prepared,
     code: VCode<Inst>,
@@ -173,11 +250,17 @@ struct Lower<'a> {
     slot_values: Vec<(u32, Value)>,
     out: Vec<Inst>,
     outgoing: u32,
-    /// Comparisons folded into the branch that reads them.
+    /// Comparisons folded into the branch that reads them, and loads into
+    /// the operations of floats that read them from memory.
     fused: Vec<bool>,
+    /// The loads of another block that the operations reading them read
+    /// again from memory (see [`ryvex_codegen::reread`]): not made where
+    /// they are.
+    reread: Vec<bool>,
 }
 
-pub fn lower(p: &Prepared) -> Lowered {
+/// `integers`: the registers of integers the allocator has.
+pub fn lower(p: &Prepared, integers: usize) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
@@ -189,7 +272,21 @@ pub fn lower(p: &Prepared) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        reread: vec![],
     };
+    // A load of a float of another block, read only by operations of
+    // floats and comparisons that may read its bytes again (see
+    // [`Lower::reads_again`]), in blocks with few integers live.
+    let mut seen = Seen { block: vec![None; f.insts.len()], integers, crowded: std::cell::OnceCell::new() };
+    for &b in &p.order {
+        for &v in &f.block(b).insts {
+            seen.block[v.index()] = Some(b);
+        }
+    }
+    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen));
+    for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
+        *fused |= again;
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
         if bi == 0 {
@@ -202,6 +299,16 @@ pub fn lower(p: &Prepared) -> Lowered {
             && data.insts.contains(&c)
         {
             l.fused[c.index()] = true;
+        }
+        // A load of a float read once, by an operation of floats of the
+        // block after it, is the memory operand of that operation (`addsd
+        // d, [mem]` after the copy of the first operand: the scalar
+        // operations of SSE do not want their operand aligned), when
+        // nothing between them touches memory.
+        for (k, &v) in data.insts.iter().enumerate() {
+            if let Some(x) = l.foldable_load(v, &data.insts[..k]) {
+                l.fused[x.index()] = true;
+            }
         }
         for &v in &data.insts {
             if !l.fused[v.index()] {
@@ -246,6 +353,93 @@ impl Lower<'_> {
 
     fn tmp(&mut self, c: Class) -> Reg {
         self.code.new_reg(c)
+    }
+
+    /// For an operation of floats `v` (add, sub, mul, div), the load among
+    /// its operands that it can read from memory: of its type, read there
+    /// alone, among the instructions `before` it in its block with none
+    /// after it that touches memory (a store, a call, another load, which
+    /// may be volatile). The second operand, or the first of an operation
+    /// whose operands commute, which [`Lower::bin_float`] then swaps.
+    fn foldable_load(&self, v: Value, before: &[Value]) -> Option<Value> {
+        let f = &self.p.func;
+        let t = f.ty(v)?;
+        let I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) = *f.inst(v) else {
+            return None;
+        };
+        if !t.is_float() {
+            return None;
+        }
+        let foldable = |x: Value| {
+            matches!(f.inst(x), I::Load(..))
+                && f.ty(x) == Some(t)
+                && self.p.uses[x.index()] == 1
+                && before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(|&y| self.pure(y)))
+        };
+        if foldable(b) {
+            Some(b)
+        } else if op.is_commutative() && foldable(a) {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    /// Whether an instruction neither touches memory nor stops the
+    /// program: a load may move past it. A load is none (it may be
+    /// volatile).
+    fn pure(&self, x: Value) -> bool {
+        matches!(
+            self.p.func.inst(x),
+            I::Iconst(_)
+                | I::Fconst(_)
+                | I::Bin(..)
+                | I::Unary(..)
+                | I::Icmp(..)
+                | I::Fcmp(..)
+                | I::Cast(..)
+                | I::Select(..)
+                | I::Copy(_)
+                | I::Addr(_)
+                | I::Nop
+                | I::Debug(..)
+        )
+    }
+
+    /// Whether the operation of floats or the comparison `u` reads the
+    /// load `x` of another block from memory with no more code than from
+    /// its register. The first operand of an operation is copied to the
+    /// destination first: a load in its place (`movsd d, [mem]`), or the
+    /// second operand read from memory (`subsd d, [mem]`), after a load or
+    /// a copy of the first. A comparison (`ucomisd a, [mem]`) reads its
+    /// second operand from memory: `b` of `gt` and `ge`, `a` of `lt` and
+    /// `le`, which compare the other way, either of `eq` and `ne`; the
+    /// other one no load of another block, which could be read again too.
+    ///
+    /// The address must stay in its register: a block where more integers
+    /// are live at once than the allocator has registers for reads nothing
+    /// again (the address spilled, each operation would load it first).
+    fn reads_again(&self, u: Value, x: Value, seen: &Seen) -> bool {
+        let f = &self.p.func;
+        let t = f.ty(x);
+        let Some(home) = seen.block[u.index()] else { return false };
+        if !matches!(t, Some(Type::F32 | Type::F64)) {
+            return false;
+        }
+        let reads = match *f.inst(u) {
+            I::Bin(BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv, ..) => f.ty(u) == t,
+            I::Fcmp(cond, a, b) if a != b => {
+                let (memory, other) = if b == x { (b, a) } else { (a, b) };
+                let second = match cond {
+                    FCond::Gt | FCond::Ge => b,
+                    FCond::Lt | FCond::Le => a,
+                    FCond::Eq | FCond::Ne => memory,
+                };
+                memory == second && !(matches!(f.inst(other), I::Load(..)) && seen.block[other.index()] != Some(home))
+            }
+            _ => false,
+        };
+        reads && !seen.crowded(self.p, home)
     }
 
     fn e(&mut self, i: Inst) {
@@ -542,20 +736,24 @@ impl Lower<'_> {
             }
             I::Fcmp(c, a, b) => {
                 let double = self.ty(a) == Type::F64;
-                let (ra, rb) = (self.reg(a), self.reg(b));
+                // No register for a load of another block read again.
+                let [ra, rb] = [a, b].map(|x| (!self.reread[x.index()]).then(|| self.reg(x)));
                 let d = self.reg(v);
                 match c {
                     FCond::Gt | FCond::Ge => {
-                        self.e(Inst::Ucomi { double, a: ra, b: rb });
+                        self.ucomi(double, ra, b, rb);
                         self.e(Inst::Setcc { cc: if c == FCond::Gt { Cc::A } else { Cc::Ae }, dst: d })
                     }
                     FCond::Lt | FCond::Le => {
-                        self.e(Inst::Ucomi { double, a: rb, b: ra });
+                        self.ucomi(double, rb, a, ra);
                         self.e(Inst::Setcc { cc: if c == FCond::Lt { Cc::A } else { Cc::Ae }, dst: d })
                     }
                     FCond::Eq | FCond::Ne => {
                         let t2 = self.tmp(Class::Int);
-                        self.e(Inst::Ucomi { double, a: ra, b: rb });
+                        // Either operand second: the one read from memory,
+                        // if one is.
+                        let (ra, b, rb) = if ra.is_none() { (rb, a, ra) } else { (ra, b, rb) };
+                        self.ucomi(double, ra, b, rb);
                         let (c1, c2, op) =
                             if c == FCond::Eq { (Cc::E, Cc::Np, Alu::And) } else { (Cc::Ne, Cc::P, Alu::Or) };
                         self.e(Inst::Setcc { cc: c1, dst: d });
@@ -833,6 +1031,62 @@ impl Lower<'_> {
         self.bin_int(v, t, op, a, b)
     }
 
+    /// An operation of floats into `d`: `d` = `a`, then `addsd d, b`. A
+    /// load folded into the operation ([`Lower::foldable_load`]) is its
+    /// second operand; one of another block read again here
+    /// ([`Lower::reads_again`]) too, unless it is the first operand of an
+    /// operation whose operands do not commute: loaded into `d` in place of
+    /// the copy (`movsd d, [mem]`).
+    fn bin_float(&mut self, d: Reg, t: Type, op: BinOp, a: Value, b: Value) {
+        let f = &self.p.func;
+        let loaded = |x: Value| self.fused[x.index()] && matches!(f.inst(x), I::Load(..));
+        let (a, b) = match (loaded(a), loaded(b)) {
+            (true, false) if !self.reread[a.index()] || op.is_commutative() => (b, a),
+            _ => (a, b),
+        };
+        let (a_loaded, b_loaded) = (loaded(a), loaded(b));
+        let ra = (!a_loaded).then(|| self.reg(a));
+        let rb = (!b_loaded).then(|| self.reg(b));
+        let double = t == Type::F64;
+        let op = match op {
+            BinOp::FAdd => FOp::Add,
+            BinOp::FSub => FOp::Sub,
+            BinOp::FMul => FOp::Mul,
+            _ => FOp::Div,
+        };
+        match ra {
+            Some(ra) => self.e(Inst::MovF { dst: d, src: ra }),
+            None => {
+                let (base, off) = self.memory(a);
+                self.e(Inst::LoadF { double, dst: d, base, off })
+            }
+        }
+        match rb {
+            Some(rb) => self.e(Inst::FAlu { op, double, dst: d, src: rb }),
+            None => {
+                let (base, off) = self.memory(b);
+                self.e(Inst::FAluMem { op, double, dst: d, base, off })
+            }
+        }
+    }
+
+    /// The register of the address of the load `x`, and its offset.
+    fn memory(&mut self, x: Value) -> (Reg, i32) {
+        let I::Load(at, off) = *self.p.func.inst(x) else { unreachable!("a load") };
+        (self.reg(at), off)
+    }
+
+    /// `ucomisd a, b` of the register `a` and the value `b`, in its register
+    /// `rb`, or else read again from memory: `ucomisd a, [mem]`.
+    fn ucomi(&mut self, double: bool, a: Option<Reg>, b: Value, rb: Option<Reg>) {
+        let a = a.expect("the first operand in a register");
+        if let Some(b) = rb {
+            return self.e(Inst::Ucomi { double, a, b });
+        }
+        let (base, off) = self.memory(b);
+        self.e(Inst::UcomiMem { double, a, base, off })
+    }
+
     /// The operations on integers of 32 bits or less, and on floats.
     fn bin_int(&mut self, v: Value, t: Type, op: BinOp, a: Value, b: Value) {
         // The constant second, as an immediate, for the operations that do
@@ -846,19 +1100,10 @@ impl Lower<'_> {
             _ => (a, b),
         };
         let d = self.reg(v);
-        let ra = self.reg(a);
         if t.is_float() {
-            let rb = self.reg(b);
-            let fop = match op {
-                BinOp::FAdd => FOp::Add,
-                BinOp::FSub => FOp::Sub,
-                BinOp::FMul => FOp::Mul,
-                _ => FOp::Div,
-            };
-            self.e(Inst::MovF { dst: d, src: ra });
-            self.e(Inst::FAlu { op: fop, double: t == Type::F64, dst: d, src: rb });
-            return;
+            return self.bin_float(d, t, op, a, b);
         }
+        let ra = self.reg(a);
         let alu = match op {
             BinOp::Add => Some(Alu::Add),
             BinOp::Sub => Some(Alu::Sub),
