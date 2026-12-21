@@ -2513,3 +2513,399 @@ b0:
     ];
     assert_eq!(said, want, "{f}");
 }
+
+// --- lsr ---
+
+/// Runs `lsr` on each function of `text` as it runs for a target of
+/// `layout`, checks the result and that `main` returns the same as before
+/// (in the interpreter of that layout); gives the module after.
+fn lsr_in(text: &str, layout: DataLayout) -> Module {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify::module(&before).unwrap_or_else(|e| panic!("the test is broken: {e}\n{before}"));
+    let (_, pass) = function_passes_for(layout).into_iter().find(|p| p.0 == "lsr").unwrap();
+    let mut after = before.clone();
+    for f in &mut after.functions {
+        pass(f);
+    }
+    verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    let a = interp::run_in(layout, &before, "main", &[], FUEL).expect("the original runs");
+    let b = interp::run_in(layout, &after, "main", &[], FUEL).unwrap_or_else(|e| panic!("{e}\n{after}"));
+    assert_eq!((a.code, a.stdout), (b.code, b.stdout), "different behavior\n{after}");
+    after
+}
+
+/// The phis of the block of a loop, and whether it multiplies or shifts.
+fn loop_shape(f: &Function, b: u32) -> (usize, bool) {
+    let insts = &f.block(Block(b)).insts;
+    let phis = insts.iter().filter(|&&v| matches!(f.inst(v), Inst::Phi(_))).count();
+    let scaled = insts.iter().any(|&v| matches!(f.inst(v), Inst::Bin(BinOp::Mul | BinOp::Shl, ..)));
+    (phis, scaled)
+}
+
+/// `sum` adds the field at 8 of `n` records of 24 bytes, its counter an
+/// `i32` extended to 64 bits (C's `a[i].x`, `int i`, the counter and the
+/// address of the record shown to a debugger), behind the guard of a
+/// rotated loop; `@main` calls it with 3, 0 and -5 records, and `sum5`
+/// with 5.
+const RECORDS: &str = "fn @sum(ptr, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i64 = iconst 0
+  v5:i64 = iconst 24
+  v6:i64 = bitcast v0
+  v7:i8 = icmp slt v2, v1
+  br v7, b1, b3
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v2], [b2: v15]
+  v9:i64 = phi [b1: v4], [b2: v14]
+  debug 0, v8
+  v10:i64 = sext v8
+  v11:i64 = mul v10, v5
+  v12:i64 = add v6, v11
+  v13:ptr = bitcast v12
+  debug 1, v13
+  v16:i64 = load v13+8
+  v14:i64 = add v9, v16
+  v15:i32 = add v8, v3
+  v17:i8 = icmp slt v15, v1
+  br v17, b2, b3
+b3:
+  v18:i64 = phi [b0: v4], [b2: v14]
+  ret v18
+}
+
+fn @sum5(ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = iconst 5
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i64 = iconst 0
+  v5:i64 = iconst 24
+  v6:i64 = bitcast v0
+  jump b1
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v2], [b2: v15]
+  v9:i64 = phi [b1: v4], [b2: v14]
+  v10:i64 = sext v8
+  v11:i64 = mul v10, v5
+  v12:i64 = add v6, v11
+  v13:ptr = bitcast v12
+  v16:i64 = load v13+8
+  v14:i64 = add v9, v16
+  v15:i32 = add v8, v3
+  v17:i8 = icmp slt v15, v1
+  br v17, b2, b3
+b3:
+  ret v14
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 240, 8
+  v1:i64 = iconst 3
+  store v1, v0+8
+  v2:i64 = iconst 50
+  store v2, v0+32
+  v3:i64 = iconst 700
+  store v3, v0+56
+  v12:i64 = iconst 9000
+  store v12, v0+104
+  v4:i32 = iconst 3
+  v5:i64 = call @sum(v0, v4)
+  v6:i32 = iconst 0
+  v7:i64 = call @sum(v0, v6)
+  v8:i32 = iconst 4294967291
+  v9:i64 = call @sum(v0, v8)
+  v13:i64 = call @sum5(v0)
+  v10:i64 = add v5, v7
+  v11:i64 = add v10, v9
+  v14:i64 = add v11, v13
+  ret v14
+}
+";
+
+#[test]
+fn lsr_walks_records_with_a_pointer_and_tests_it() {
+    // 64-bit pointers: the counter of 32 bits, extended, cannot wrap (the
+    // guard says 0 < n, the latch i + 1 < n); the address becomes a phi
+    // that grows by 24, and the test compares it with its end, a + 24 * n.
+    let m = lsr_in(RECORDS, DataLayout::LP64);
+    for name in ["sum", "sum5"] {
+        let f = m.function(name).unwrap();
+        assert_eq!(loop_shape(f, 2), (2, false), "the sum and the pointer, nothing scaled\n{f}");
+        let Term::Br(c, ..) = f.block(Block(2)).term else { panic!("{f}") };
+        assert!(matches!(f.inst(c), Inst::Icmp(ICond::Ne, ..)), "{f}");
+    }
+    // The counter is gone: a debugger says so; the address is the new phi.
+    let f = m.function("sum").unwrap();
+    let marks: Vec<String> =
+        f.block(Block(2)).insts.iter().map(|&v| print::inst_line(f, v)).filter(|l| l.contains("debug")).collect();
+    let phi = f.block(Block(2)).insts.iter().copied().find(|&v| f.ty(v) == Some(Type::Ptr)).unwrap();
+    assert_eq!(marks, ["debug 0, unknown".to_string(), format!("debug 1, {phi}")], "{f}");
+}
+
+#[test]
+fn lsr_on_32_bit_pointers_keeps_the_test_unless_the_turns_are_bounded() {
+    // A `ptr` of 32 bits: the pointer grows by 24 modulo 2^32, as the
+    // address did. Two pointers 2^29 turns apart are equal (24 is 8 times
+    // an odd number): with `n` unknown the test stays on the counter; with
+    // 5 turns at most it moves to the pointer.
+    let m = lsr_in(RECORDS, DataLayout::ILP32);
+    let sum = m.function("sum").unwrap();
+    assert_eq!(loop_shape(sum, 2), (3, false), "the counter stays for the test\n{sum}");
+    let sum5 = m.function("sum5").unwrap();
+    assert_eq!(loop_shape(sum5, 2), (2, false), "{sum5}");
+}
+
+#[test]
+fn lsr_leaves_a_counter_that_may_wrap() {
+    // Without a guard, the start may be the largest `i32`: `i + 1` then
+    // wraps, and `sext i` is not a step of one more: nothing changes.
+    let text = "fn @from(ptr, i32, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:i32 = iconst 1
+  v4:i64 = iconst 0
+  v5:i64 = iconst 8
+  v6:i64 = bitcast v0
+  jump b1
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v1], [b2: v15]
+  v9:i64 = phi [b1: v4], [b2: v14]
+  v10:i64 = sext v8
+  v11:i64 = mul v10, v5
+  v12:i64 = add v6, v11
+  v13:ptr = bitcast v12
+  v16:i64 = load v13
+  v14:i64 = add v9, v16
+  v15:i32 = add v8, v3
+  v17:i8 = icmp slt v15, v2
+  br v17, b2, b3
+b3:
+  ret v14
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 21
+  store v1, v0+8
+  v2:i64 = iconst 300
+  store v2, v0+16
+  v3:i32 = iconst 1
+  v4:i32 = iconst 3
+  v5:i64 = call @from(v0, v3, v4)
+  ret v5
+}
+";
+    let m = lsr_in(text, DataLayout::LP64);
+    assert_eq!(m.to_string(), parse::module(text).unwrap().to_string());
+}
+
+#[test]
+fn lsr_folds_neighbors_into_offsets_and_keeps_a_counter_read_after() {
+    // `for (i = n - 1; i > 0; i--) s += a[i] - a[i - 1]; return s + i;`:
+    // one pointer for both addresses (the second at -8), going down; the
+    // counter is read after the loop, so the test stays on it.
+    let text = "fn @down(ptr, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 1
+  v3:i32 = iconst 0
+  v4:i64 = iconst 0
+  v5:i64 = iconst 3
+  v6:i32 = sub v1, v2
+  v7:i8 = icmp sgt v6, v3
+  br v7, b1, b3
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v6], [b2: v20]
+  v9:i64 = phi [b1: v4], [b2: v19]
+  v10:i64 = sext v8
+  v11:i64 = shl v10, v5
+  v12:ptr = bitcast v11
+  v13:ptr = add v0, v12
+  v14:i64 = load v13
+  v15:i32 = sub v8, v2
+  v16:i64 = sext v15
+  v17:i64 = shl v16, v5
+  v21:ptr = bitcast v17
+  v22:ptr = add v0, v21
+  v18:i64 = load v22
+  v23:i64 = sub v14, v18
+  v19:i64 = add v9, v23
+  v20:i32 = sub v8, v2
+  v24:i8 = icmp sgt v20, v3
+  br v24, b2, b3
+b3:
+  v25:i32 = phi [b0: v6], [b2: v20]
+  v26:i64 = phi [b0: v4], [b2: v19]
+  v27:i64 = sext v25
+  v28:i64 = add v26, v27
+  ret v28
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 1
+  store v1, v0
+  v2:i64 = iconst 10
+  store v2, v0+8
+  v3:i64 = iconst 300
+  store v3, v0+16
+  v4:i64 = iconst 7000
+  store v4, v0+24
+  v5:i32 = iconst 4
+  v6:i64 = call @down(v0, v5)
+  v7:i32 = iconst 1
+  v8:i64 = call @down(v0, v7)
+  v9:i64 = add v6, v8
+  ret v9
+}
+";
+    let m = lsr_in(text, DataLayout::LP64);
+    let f = m.function("down").unwrap();
+    assert_eq!(loop_shape(f, 2), (3, false), "{f}");
+    let offsets: Vec<i32> = f
+        .block(Block(2))
+        .insts
+        .iter()
+        .filter_map(|&v| match *f.inst(v) {
+            Inst::Load(_, o) => Some(o),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offsets, [0, -8], "{f}");
+}
+
+#[test]
+fn lsr_moves_the_test_of_a_counter_of_the_width_of_pointers() {
+    // Bytes `p[i]`, `i` an `i64`: the pointer goes up by 1, which tells
+    // apart all 2^64 turns; the test becomes `p + i + 1 != p + n`. The
+    // guard branches into the loop: a preheader is made on that edge.
+    let text = "fn @bytes(ptr, i64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i8 = icmp ult v2, v1
+  br v4, b2, b3
+b1:
+  trap
+b2:
+  v5:i64 = phi [b0: v2], [b2: v11]
+  v6:i64 = phi [b0: v2], [b2: v10]
+  v7:ptr = bitcast v5
+  v8:ptr = add v0, v7
+  v9:i8 = load v8
+  v12:i64 = zext v9
+  v10:i64 = add v6, v12
+  v11:i64 = add v5, v3
+  v13:i8 = icmp ult v11, v1
+  br v13, b2, b3
+b3:
+  v14:i64 = phi [b0: v2], [b2: v10]
+  ret v14
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 506097522914230528
+  store v1, v0
+  v2:i64 = iconst 7
+  v3:i64 = call @bytes(v0, v2)
+  v4:i64 = iconst 0
+  v5:i64 = call @bytes(v0, v4)
+  v6:i64 = add v3, v5
+  ret v6
+}
+";
+    let m = lsr_in(text, DataLayout::LP64);
+    let f = m.function("bytes").unwrap();
+    assert_eq!(loop_shape(f, 2), (2, false), "{f}");
+    assert_eq!((f.blocks.len(), f.block(Block(0)).term.successors()), (5, vec![Block(4), Block(3)]), "{f}");
+    assert!(!f.block(Block(2)).insts.iter().any(|&v| matches!(f.inst(v), Inst::Cast(CastOp::Bitcast, _))), "{f}");
+}
+
+#[test]
+fn lsr_keeps_a_value_rewritten_in_place_that_another_reads() {
+    // Rows of 32 bytes: `r = m + 32 * c + 32` (stored, so rewritten in
+    // place as the phi of `m + 32 * c` plus 32) is read by `r + 8 * c`, of
+    // another group: it stays.
+    let text = "fn @rows(ptr, ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i32 = iconst 4
+  v5:i64 = iconst 0
+  v6:ptr = iconst 32
+  v7:i32 = iconst 5
+  v8:i32 = iconst 3
+  jump b1
+b1:
+  jump b2
+b2:
+  v10:i32 = phi [b1: v2], [b2: v21]
+  v11:i64 = phi [b1: v5], [b2: v20]
+  v12:i32 = shl v10, v7
+  v13:ptr = sext v12
+  v14:ptr = add v0, v13
+  v15:i64 = load v14
+  v16:ptr = add v14, v6
+  store v16, v1
+  v17:i32 = shl v10, v8
+  v18:ptr = sext v17
+  v19:ptr = add v16, v18
+  v22:i64 = load v19
+  v23:i64 = add v15, v22
+  v20:i64 = add v11, v23
+  v21:i32 = add v10, v3
+  v24:i8 = icmp slt v21, v4
+  br v24, b2, b3
+b3:
+  ret v20
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 256, 8
+  v1:ptr = slot 8, 8
+  v2:i64 = iconst 1
+  store v2, v0
+  v3:i64 = iconst 20
+  store v3, v0+72
+  v4:i64 = iconst 300
+  store v4, v0+32
+  v5:i64 = call @rows(v0, v1)
+  ret v5
+}
+";
+    let m = lsr_in(text, DataLayout::ILP32);
+    let f = m.function("rows").unwrap();
+    // The value stored is the phi of its group plus 32, in the loop.
+    let stored = f.block(Block(2)).insts.iter().find_map(|&v| match *f.inst(v) {
+        Inst::Store(x, ..) => Some(x),
+        _ => None,
+    });
+    let Some(Inst::Bin(BinOp::Add, p, _)) = stored.map(|x| f.inst(x)) else { panic!("{f}") };
+    assert!(matches!(f.inst(*p), Inst::Phi(_)), "{f}");
+}

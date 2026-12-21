@@ -39,12 +39,15 @@ fn levels_as_pipelines_give_the_same_modules() {
     }
 }
 
-/// A random pipeline: passes of every kind, repeated, in any order.
+/// A random pipeline: passes of every kind, repeated, in any order, and up
+/// to two function passes at the end.
 fn random_pipeline(rng: &mut Rng) -> Pipeline {
     let names = pipeline::pass_names();
     let len = rng.below(12) as usize;
     let passes = (0..len).map(|_| names[rng.below(names.len() as u64) as usize]).collect();
-    Pipeline { passes, rounds: 1 + rng.below(4) as usize, module_rounds: 1 + rng.below(3) as usize }
+    let functions: Vec<&str> = names.iter().copied().filter(|n| !pipeline::is_module_pass(n)).collect();
+    let finally = (0..rng.below(3)).map(|_| functions[rng.below(functions.len() as u64) as usize]).collect();
+    Pipeline { passes, rounds: 1 + rng.below(4) as usize, module_rounds: 1 + rng.below(3) as usize, finally }
 }
 
 #[test]

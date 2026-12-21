@@ -170,8 +170,9 @@ Options of build:
                    give --target ppc64 for ELFv2
   -o PATH          output file (default: the file name without extension)
   --passes FILE    optimize by the pipelines of FILE instead of -O1/-O2 (as ryvex ir
-                   tune writes it: `rounds N`, `module-rounds N`, `passes NAME...` for
-                   the module, then `function NAME` and its own `rounds` and `passes`)
+                   tune writes it: `rounds N`, `module-rounds N`, `passes NAME...` and
+                   `finally NAME...`, the passes run once on each function at the end,
+                   for the module, then `function NAME` and its own `rounds` and `passes`)
   --object         write a relocatable object for a system linker
   --mingw ROOT     Windows: link with the toolchain of MinGW-w64 under ROOT (above)
   -march=CPU, -msse4.1, -msse4.2, -mavx, -mavx2, -mno-...

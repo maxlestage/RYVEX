@@ -5,12 +5,14 @@
 //! [`crate::optimize_pipeline`].
 //!
 //! A pipeline is a sequence of passes, a number of `rounds` and a number of
-//! `module-rounds`. Each stretch of function passes in the sequence runs on
-//! each function, again and again until nothing changes, at most `rounds`
-//! times; a module pass ([`MODULE_PASSES`]) runs once on the module where it
-//! stands. The whole sequence runs again until nothing changes, at most
-//! `module-rounds` times, and every function is compacted at the end. `-O1`
-//! is one module round, `-O2` six of them:
+//! `module-rounds`, and the function passes it ends with. Each stretch of
+//! function passes in the sequence runs on each function, again and again
+//! until nothing changes, at most `rounds` times; a module pass
+//! ([`MODULE_PASSES`]) runs once on the module where it stands. The whole
+//! sequence runs again until nothing changes, at most `module-rounds` times;
+//! then the passes of the end (`finally`) run once each on every function,
+//! and every function is compacted. `-O1` is one module round, `-O2` six of
+//! them, and [`crate::lsr`] at the end, once the loops have settled:
 //!
 //! ```text
 //! rounds 4
@@ -18,11 +20,13 @@
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce simplify_cfg rotate inline
 //! passes globaldce
+//! finally lsr
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
-//! names separated by spaces or commas), and `rounds` and `module-rounds`
-//! take a number from 1 to [`MAX_ROUNDS`] (4 and 1 when absent).
+//! names separated by spaces or commas), `finally` lines to the passes of the
+//! end (function passes only), and `rounds` and `module-rounds` take a number
+//! from 1 to [`MAX_ROUNDS`] (4 and 1 when absent).
 //!
 //! A [`Plan`] adds pipelines of their own for some functions, by name: a
 //! `function NAME` line starts the pipeline of that function (`rounds` and
@@ -43,18 +47,19 @@
 //! passes simplify_cfg sroa mem2reg sccp unroll fold gvn licm licm dce
 //! ```
 //!
-//! The module passes, and the module rounds, stay those of the module: a
-//! function's pipeline names neither. Where the pipeline of the module runs
-//! a stretch of function passes, a function of its own pipeline runs that
-//! pipeline instead (at each stretch, in each module round; at the end of
-//! each module round when the pipeline of the module has no function pass).
+//! The module passes, the module rounds and the passes of the end stay those
+//! of the module: a function's pipeline names none of them. Where the
+//! pipeline of the module runs a stretch of function passes, a function of
+//! its own pipeline runs that pipeline instead (at each stretch, in each
+//! module round; at the end of each module round when the pipeline of the
+//! module has no function pass).
 //! So a function's pipeline sees the code inlined into it, and the code of
 //! a function inlined into others is what its own pipeline made of it, then
 //! that of the function it went into. A name that no function of the module
 //! has is ignored ([`Plan::missing`] tells which). The module that comes out
 //! does not depend on the threads of the optimizer, as for a pipeline.
 
-use crate::{FUNCTION_PASSES, FUNCTION_ROUNDS, Level, MODULE_ROUNDS, O1_PASSES, O2_PASSES};
+use crate::{FUNCTION_PASSES, FUNCTION_ROUNDS, Level, MODULE_ROUNDS, O1_PASSES, O2_FINALLY, O2_PASSES};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -91,6 +96,8 @@ pub struct Pipeline {
     pub rounds: usize,
     /// Rounds of the whole sequence, at most.
     pub module_rounds: usize,
+    /// The function passes run once each on every function at the end.
+    pub finally: Vec<&'static str>,
 }
 
 impl Pipeline {
@@ -98,7 +105,7 @@ impl Pipeline {
     /// the optimizer, run in one round of each kind.
     pub fn new<S: AsRef<str>>(names: &[S]) -> Result<Pipeline, String> {
         let passes = names.iter().map(|n| lookup(n.as_ref())).collect::<Result<_, _>>()?;
-        Ok(Pipeline { passes, rounds: 1, module_rounds: 1 })
+        Ok(Pipeline { passes, rounds: 1, module_rounds: 1, finally: vec![] })
     }
 
     /// What a level runs, as a pipeline: [`crate::optimize_pipeline`] with it
@@ -106,17 +113,17 @@ impl Pipeline {
     pub fn level(level: Level) -> Pipeline {
         let names = |passes: &[crate::Pass]| passes.iter().map(|p| p.0).collect::<Vec<_>>();
         match level {
-            Level::O0 => Pipeline { passes: vec![], rounds: 1, module_rounds: 1 },
+            Level::O0 => Pipeline { passes: vec![], rounds: 1, module_rounds: 1, finally: vec![] },
             Level::O1 => {
                 let mut passes = vec!["inline-always", "constload"];
                 passes.extend(names(O1_PASSES));
-                Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: 1 }
+                Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: 1, finally: vec![] }
             }
             Level::O2 => {
                 let mut passes = vec!["constload"];
                 passes.extend(names(O2_PASSES));
                 passes.extend(["inline", "globaldce"]);
-                Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: MODULE_ROUNDS }
+                Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: MODULE_ROUNDS, finally: names(O2_FINALLY) }
             }
         }
     }
@@ -127,17 +134,18 @@ impl Pipeline {
     }
 
     /// The function passes of a level, as the pipeline of one function in a
-    /// [`Plan`]: what the level runs on each function, without the module
-    /// passes.
+    /// [`Plan`]: what the level runs on each function in its rounds, without
+    /// the module passes (nor those of the end, which stay the module's).
     pub fn function_level(level: Level) -> Pipeline {
         let mut p = Pipeline::level(level);
         p.passes.retain(|n| !is_module_pass(n));
         p.module_rounds = 1;
+        p.finally.clear();
         p
     }
 
     /// Whether the pipeline can be that of one function: function passes
-    /// only, one module round.
+    /// only, one module round, no passes of the end.
     pub fn check_function(&self) -> Result<(), String> {
         if let Some(name) = self.passes.iter().find(|n| is_module_pass(n)) {
             return Err(format!("{name} works on the whole module: not in the pipeline of a function"));
@@ -145,12 +153,20 @@ impl Pipeline {
         if self.module_rounds != 1 {
             return Err("module-rounds is for the whole module: not in the pipeline of a function".into());
         }
+        if !self.finally.is_empty() {
+            return Err("finally is for the whole module: not in the pipeline of a function".into());
+        }
         Ok(())
     }
 
-    /// The pipeline on one line, as a table shows it: `4x6: a b c`.
+    /// The pipeline on one line, as a table shows it: `4x6: a b c`, and
+    /// `; finally d` when it has passes of the end.
     pub fn summary(&self) -> String {
-        format!("{}x{}: {}", self.rounds, self.module_rounds, self.passes.join(" "))
+        let mut s = format!("{}x{}: {}", self.rounds, self.module_rounds, self.passes.join(" "));
+        if !self.finally.is_empty() {
+            s.push_str(&format!("; finally {}", self.finally.join(" ")));
+        }
+        s
     }
 
     /// The text of the pipeline as that of a function: `rounds`, then the
@@ -174,7 +190,7 @@ fn parse_lines<'a>(
     rounds_default: usize,
     module: bool,
 ) -> Result<Pipeline, String> {
-    let mut p = Pipeline { passes: vec![], rounds: rounds_default, module_rounds: 1 };
+    let mut p = Pipeline { passes: vec![], rounds: rounds_default, module_rounds: 1, finally: vec![] };
     let mut any = false;
     for (n, line) in lines {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -191,12 +207,21 @@ fn parse_lines<'a>(
                 }
                 any = true;
             }
+            "finally" if module => {
+                for name in rest.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+                    let name = lookup(name).map_err(at)?;
+                    if is_module_pass(name) {
+                        return Err(at(format!("{name} works on the whole module: not a pass of the end")));
+                    }
+                    p.finally.push(name);
+                }
+            }
             "rounds" => p.rounds = rounds(word, rest).map_err(at)?,
             "module-rounds" if module => p.module_rounds = rounds(word, rest).map_err(at)?,
-            "module-rounds" => {
-                return Err(at("module-rounds is for the whole module: not in the pipeline of a function".into()));
+            "module-rounds" | "finally" => {
+                return Err(at(format!("{word} is for the whole module: not in the pipeline of a function")));
             }
-            _ => return Err(at(format!("expected passes, rounds, module-rounds or function, not {word:?}"))),
+            _ => return Err(at(format!("expected passes, rounds, module-rounds, finally or function, not {word:?}"))),
         }
     }
     if !any {
@@ -233,13 +258,14 @@ impl Plan {
         plan
     }
 
-    /// The pipeline the function `name` follows: its own, or the function
-    /// passes of the module's.
+    /// The pipeline the function `name` follows in the rounds: its own, or
+    /// the function passes of the module's.
     pub fn function(&self, name: &str) -> Pipeline {
         self.functions.get(name).cloned().unwrap_or_else(|| {
             let mut p = self.module.clone();
             p.passes.retain(|n| !is_module_pass(n));
             p.module_rounds = 1;
+            p.finally.clear();
             p
         })
     }
@@ -319,12 +345,16 @@ fn rounds(word: &str, text: &str) -> Result<usize, String> {
 }
 
 /// The text [`Pipeline::parse`] reads: the rounds, then the passes, eight
-/// to a line.
+/// to a line, then those of the end.
 impl fmt::Display for Pipeline {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "rounds {}", self.rounds)?;
         writeln!(f, "module-rounds {}", self.module_rounds)?;
-        self.write_passes(f)
+        self.write_passes(f)?;
+        if !self.finally.is_empty() {
+            writeln!(f, "finally {}", self.finally.join(" "))?;
+        }
+        Ok(())
     }
 }
 
@@ -342,7 +372,30 @@ mod tests {
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
         assert_eq!(o2.passes.first(), Some(&"constload"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
+        assert_eq!(o2.finally, ["lsr"]);
+        assert!(o2.to_string().ends_with("\nfinally lsr\n"), "{o2}");
         assert_eq!(Pipeline::level(Level::O1).module_rounds, 1);
+        assert!(Pipeline::level(Level::O1).finally.is_empty());
+    }
+
+    #[test]
+    fn passes_of_the_end_are_function_passes_of_the_module() {
+        let p = Pipeline::parse("passes fold\nfinally lsr, dce\nfinally fold\n").unwrap();
+        assert_eq!((p.passes.as_slice(), p.finally.as_slice()), (&["fold"][..], &["lsr", "dce", "fold"][..]));
+        assert_eq!(Pipeline::parse(&p.to_string()), Ok(p.clone()));
+        assert_eq!(p.summary(), "4x1: fold; finally lsr dce fold");
+        let e = Pipeline::parse("passes fold\nfinally inline\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("inline works on the whole module"), "{e}");
+        let e = Plan::parse("passes fold\nfunction f\npasses fold\nfinally lsr\n").unwrap_err();
+        assert!(e.contains("line 4") && e.contains("finally is for the whole module"), "{e}");
+        // A function follows the passes of the end of the module, not as
+        // its own.
+        let plan = Plan::from(Pipeline::level(Level::O2));
+        assert!(plan.function("any").finally.is_empty());
+        assert!(Pipeline::function_level(Level::O2).check_function().is_ok());
+        let mut own = Pipeline::function_level(Level::O2);
+        own.finally.push("lsr");
+        assert!(own.check_function().is_err());
     }
 
     #[test]

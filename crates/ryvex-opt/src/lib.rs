@@ -16,7 +16,9 @@
 //! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
 //!   checks among them, that the way into a block already decides), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
-//!   changes (or a bound on the rounds is reached).
+//!   changes (or a bound on the rounds is reached); then [`lsr`] runs once on each
+//!   function, the loops settled (the addresses of a loop computed from its counter
+//!   become pointers that advance).
 //!
 //! Two passes read bytes inside wider values, which depends on the byte order
 //! of the target: [`constload`] (the bytes of a constant) and [`gvn`] (a
@@ -49,7 +51,8 @@
 //! [`optimize_plan`] runs: the module passes stay those of the module, and
 //! a function's pipeline runs where the module's runs its function passes.
 //!
-//! Both end with [`compact`], which renumbers the values. In debug builds the
+//! Both end with the passes of the end of the pipeline ([`lsr`] at `O2`), then
+//! [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
 //!
@@ -83,6 +86,7 @@ pub mod globaldce;
 pub mod gvn;
 pub mod inline;
 pub mod licm;
+pub mod lsr;
 pub mod mem2reg;
 pub mod memops;
 pub mod narrow;
@@ -131,6 +135,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("bounds", bounds::run),
     ("unroll", unroll::run),
     ("rotate", rotate::run),
+    ("lsr", lsr::run),
     ("compact", compact::run),
 ];
 
@@ -163,6 +168,10 @@ const O2_PASSES: &[Pass] = &[
     ("simplify_cfg", simplify_cfg::run),
     ("rotate", rotate::run),
 ];
+
+/// What `O2` runs once on each function at the end, after the rounds:
+/// [`lsr`], which other passes would read the loops less well after.
+const O2_FINALLY: &[Pass] = &[("lsr", lsr::run)];
 
 /// Rounds of the function pipeline, at most, for one function.
 const FUNCTION_ROUNDS: usize = 4;
@@ -216,6 +225,7 @@ fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
         "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),
+        "lsr" => narrow!(lsr::run),
         "compact" => narrow!(compact::run),
         _ => return None,
     })
@@ -285,27 +295,37 @@ pub fn optimize_function(f: &mut Function, level: Level) {
 /// [`DataLayout`]) given.
 pub fn optimize_function_for(f: &mut Function, level: Level, layout: impl Into<DataLayout>) {
     let layout = layout.into();
-    let passes = match level {
+    let (passes, finally) = match level {
         Level::O0 => return,
-        Level::O1 => O1_PASSES,
-        Level::O2 => O2_PASSES,
+        Level::O1 => (O1_PASSES, &[][..]),
+        Level::O2 => (O2_PASSES, O2_FINALLY),
     };
     if f.blocks.is_empty() || calls_returns_twice(f) {
         return;
     }
     let what = if level == Level::O1 { "function O1" } else { "function O2" };
-    kept(f, what, layout, |f| function_work(f, passes, layout));
+    kept(f, what, layout, |f| function_work(f, passes, finally, layout));
 }
 
 /// The work of [`optimize_function_for`] on a function, once it is known to
-/// be done: the passes to a fixed point, then [`compact`].
-fn function_work(f: &mut Function, passes: &[Pass], layout: DataLayout) -> (bool, bool) {
+/// be done: the passes to a fixed point, those of the end once, then
+/// [`compact`].
+fn function_work(f: &mut Function, passes: &[Pass], finally: &[Pass], layout: DataLayout) -> (bool, bool) {
     let check = checking(f);
     util::with_pointer_bits(layout.pointer_bits(), || {
         run_passes(f, passes, FUNCTION_ROUNDS, layout);
-        run_pass(f, ("compact", compact::run), check);
+        finish(f, finally, layout, check);
     });
     (true, true)
+}
+
+/// The end of the work on a function: the passes `finally` once each, then
+/// [`compact`].
+fn finish(f: &mut Function, finally: &[Pass], layout: DataLayout, check: bool) {
+    for &p in finally {
+        run_pass(f, pass_for(p, layout), check);
+    }
+    run_pass(f, ("compact", compact::run), check);
 }
 
 /// Does `work` on a function, or takes what an earlier build kept of the
@@ -484,13 +504,15 @@ fn settle_round<K: std::hash::Hash + Eq>(
     changed
 }
 
-/// [`compact`] on every function that has a body, the last step of the
-/// optimizer.
-fn compact_all(functions: &mut [Function], jobs: usize) {
+/// The last step of the optimizer on every function that has a body: the
+/// passes `finally` once each (not on a function that calls `setjmp`),
+/// then [`compact`].
+fn finish_all(functions: &mut [Function], finally: &[Pass], layout: DataLayout, jobs: usize) {
     let chosen: Vec<usize> = (0..functions.len()).filter(|&i| !functions[i].blocks.is_empty()).collect();
     each_function(functions, &chosen, jobs, |f| {
         let check = checking(f);
-        run_pass(f, ("compact", compact::run), check);
+        let finally = if calls_returns_twice(f) { &[][..] } else { finally };
+        finish(f, finally, layout, check);
     });
 }
 
@@ -560,7 +582,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             let fs = &mut m.functions;
             let chosen: Vec<usize> =
                 (0..fs.len()).filter(|&i| !fs[i].blocks.is_empty() && !calls_returns_twice(&fs[i])).collect();
-            kept_all(fs, &chosen, "function O1", layout, jobs, |f| function_work(f, O1_PASSES, layout));
+            kept_all(fs, &chosen, "function O1", layout, jobs, |f| function_work(f, O1_PASSES, &[], layout));
         }
         Level::O2 => {
             let check = cfg!(debug_assertions) && verify::module(m).is_ok();
@@ -591,7 +613,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                     break;
                 }
             }
-            compact_all(&mut m.functions, jobs);
+            finish_all(&mut m.functions, O2_FINALLY, layout, jobs);
         }
     }
 }
@@ -610,7 +632,8 @@ pub fn optimize_with<S: AsRef<str>>(m: &mut Module, passes: &[S], layout: impl I
 /// the byte order) given: each stretch of function passes on each function
 /// until nothing changes, at most `rounds` times, each module pass where it
 /// stands, the whole again until nothing changes, at most `module_rounds`
-/// times; then every function is compacted. [`Pipeline::level`] gives what
+/// times; then the passes of the end (`finally`) run once on each function,
+/// and every function is compacted. [`Pipeline::level`] gives what
 /// [`optimize_for`] runs at a level, and the same module comes out.
 pub fn optimize_pipeline(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>) {
     optimize_pipeline_jobs(m, pipeline, layout, parallel::jobs())
@@ -764,5 +787,6 @@ fn run_plan(
             break;
         }
     }
-    compact_all(&mut m.functions, jobs);
+    let finally = function_passes(&pipeline.finally);
+    finish_all(&mut m.functions, &finally, layout, jobs);
 }
