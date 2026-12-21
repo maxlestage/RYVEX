@@ -247,6 +247,7 @@ en = {
       "The rustc backend takes -C target-cpu and -C target-feature on x86-64: a dot product of mul_add from 1,803 to 902 million instructions with +fma."
       "From LLVM IR, fmul and fadd marked contract fused as LLVM fuses them; the signs of NaN constants as clang gives them."
       "Aligned typedefs of structures and unions laid out as GCC and clang lay them out, Windows included."
+      "On ARMv7, the floats in memory are vldr and vstr, and a product read once is accumulated by vmla or vmls: a step of an n-body from 1152 to 540 instructions, clang 548."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -671,6 +672,7 @@ fr = {
       "Le backend rustc prend -C target-cpu et -C target-feature sur x86-64 : un produit scalaire de mul_add de 1 803 à 902 millions d'instructions avec +fma."
       "Depuis LLVM IR, fmul et fadd marqués contract fusionnés comme LLVM les fusionne ; le signe des NaN constants comme clang le donne."
       "Les typedef alignés de structures et d'unions disposés comme GCC et clang les disposent, Windows compris."
+      "Sur ARMv7, les flottants en mémoire passent par vldr et vstr, et un produit lu une fois est accumulé par vmla ou vmls : un pas d'un n-body de 1152 à 540 instructions, clang 548."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1095,6 +1097,7 @@ es = {
       "El backend de rustc acepta -C target-cpu y -C target-feature en x86-64: un producto escalar de mul_add de 1.803 a 902 millones de instrucciones con +fma."
       "Desde LLVM IR, fmul y fadd marcados contract se fusionan como los fusiona LLVM; el signo de los NaN constantes como lo da clang."
       "Los typedef alineados de estructuras y uniones dispuestos como los disponen GCC y clang, Windows incluido."
+      "En ARMv7, los flotantes en memoria pasan por vldr y vstr, y un producto leído una vez se acumula con vmla o vmls: un paso de un n-body de 1152 a 540 instrucciones, clang 548."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
