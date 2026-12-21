@@ -243,6 +243,10 @@ en = {
       "Each access of the IR says its alignment; SPARC64 and MIPS64 trust the natural alignment, as clang does: 24 to 26 % less code on SPARC64."
       "Loop strength reduction at the end of -O2: the addresses of a loop advance as pointers, and its test compares the end pointer."
       "One step of an n-body, in instructions under QEMU: 665 to 630 on x86-64 (clang 594), 751 to 716 on i686 (clang 615), 567 to 539 on AArch64 (clang 430), 559 to 520 on RISC-V 64 (clang 521), 1176 to 1152 on ARMv7 (clang 548); matrix products 2 to 18 % fewer."
+      "On i686, constants and addresses of symbols in the immediates, and imul, test and lea of three operands: an n-body from 150.4 to 143.6 million instructions (clang 123.8), 3.8 % less code."
+      "The rustc backend takes -C target-cpu and -C target-feature on x86-64: a dot product of mul_add from 1,803 to 902 million instructions with +fma."
+      "From LLVM IR, fmul and fadd marked contract fused as LLVM fuses them; the signs of NaN constants as clang gives them."
+      "Aligned typedefs of structures and unions laid out as GCC and clang lay them out, Windows included."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -663,6 +667,10 @@ fr = {
       "Chaque accès de l'IR dit son alignement ; SPARC64 et MIPS64 font confiance à l'alignement naturel, comme clang : 24 à 26 % de code en moins sur SPARC64."
       "La réduction de force des boucles à la fin de -O2 : les adresses d'une boucle avancent comme des pointeurs, et son test compare le pointeur de fin."
       "Un pas d'un n-body, en instructions sous QEMU : de 665 à 630 sur x86-64 (clang 594), de 751 à 716 sur i686 (clang 615), de 567 à 539 sur AArch64 (clang 430), de 559 à 520 sur RISC-V 64 (clang 521), de 1176 à 1152 sur ARMv7 (clang 548) ; les produits de matrices, 2 à 18 % d'instructions en moins."
+      "Sur i686, les constantes et les adresses de symboles dans les immédiats, et imul, test et lea à trois opérandes : un n-body de 150,4 à 143,6 millions d'instructions (clang 123,8), 3,8 % de code en moins."
+      "Le backend rustc prend -C target-cpu et -C target-feature sur x86-64 : un produit scalaire de mul_add de 1 803 à 902 millions d'instructions avec +fma."
+      "Depuis LLVM IR, fmul et fadd marqués contract fusionnés comme LLVM les fusionne ; le signe des NaN constants comme clang le donne."
+      "Les typedef alignés de structures et d'unions disposés comme GCC et clang les disposent, Windows compris."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1083,6 +1091,10 @@ es = {
       "Cada acceso de la IR dice su alineación; SPARC64 y MIPS64 confían en la alineación natural, como clang: entre un 24 y un 26 % menos de código en SPARC64."
       "La reducción de fuerza de bucles al final de -O2: las direcciones de un bucle avanzan como punteros, y su test compara el puntero final."
       "Un paso de un n-body, en instrucciones bajo QEMU: de 665 a 630 en x86-64 (clang 594), de 751 a 716 en i686 (clang 615), de 567 a 539 en AArch64 (clang 430), de 559 a 520 en RISC-V 64 (clang 521), de 1176 a 1152 en ARMv7 (clang 548); los productos de matrices, entre un 2 y un 18 % menos de instrucciones."
+      "En i686, las constantes y las direcciones de símbolos en los inmediatos, e imul, test y lea de tres operandos: un n-body de 150,4 a 143,6 millones de instrucciones (clang 123,8), un 3,8 % menos de código."
+      "El backend de rustc acepta -C target-cpu y -C target-feature en x86-64: un producto escalar de mul_add de 1.803 a 902 millones de instrucciones con +fma."
+      "Desde LLVM IR, fmul y fadd marcados contract se fusionan como los fusiona LLVM; el signo de los NaN constantes como lo da clang."
+      "Los typedef alineados de estructuras y uniones dispuestos como los disponen GCC y clang, Windows incluido."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
