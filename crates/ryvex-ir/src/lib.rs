@@ -616,14 +616,16 @@ named_enum! {
 
 named_enum! {
     /// The multiplication-additions of floats: `a * b + c` of three values
-    /// of one float type (`f32` or `f64`), giving that type
+    /// of one float type (`f32` or `f64`), or of one type of vectors of
+    /// floats (`f64x2`, `f32x8`...), lane by lane, giving that type
     /// ([`Inst::Fma`]). `fma` is fused: the exact `a * b + c` rounded once,
     /// as C's `fma` computes it, with no `errno`; a backend whose target has
     /// no such instruction calls `fma` (`fmaf`) of the C library
-    /// (`ryvex_codegen::fma`). `fmuladd` is either that or the product
-    /// rounded, then the sum rounded, whichever the target computes faster
-    /// (LLVM's `llvm.fmuladd`, what C contracts, `-ffp-contract=on`): fused
-    /// where the target has the instruction, two operations elsewhere. The
+    /// (`ryvex_codegen::fma`), once per lane. `fmuladd` is either that or
+    /// the product rounded, then the sum rounded, whichever the target
+    /// computes faster (LLVM's `llvm.fmuladd`, what C contracts,
+    /// `-ffp-contract=on`): fused where the target has the instruction, two
+    /// operations elsewhere (`vfmul` and `vfadd` on vectors). The
     /// interpreter computes it in two operations, and the folding of
     /// constants folds it where both give the same.
     FmaOp { Fused = "fma", MulAdd = "fmuladd" }
@@ -1011,8 +1013,9 @@ pub enum Inst {
     Cast(CastOp, Value),
     /// `cond != 0 ? a : b`.
     Select(Value, Value, Value),
-    /// `a * b + c` of floats of the instruction's type, a scalar, fused or
-    /// not as the operation says ([`FmaOp`]): (op, a, b, c).
+    /// `a * b + c` of floats of the instruction's type, a float or a
+    /// vector of floats (lane by lane), fused or not as the operation says
+    /// ([`FmaOp`]): (op, a, b, c).
     Fma(FmaOp, Value, Value, Value),
     /// A vector constant ([`Type::Vector`], [`Type::Wide`]): its 16 or 32
     /// bytes, lane `i` in bytes `i * w` to `(i + 1) * w` (`w` the bytes of

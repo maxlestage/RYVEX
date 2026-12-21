@@ -355,8 +355,12 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
             }
         }
         // A negation of a float read once, by a multiplication-addition of
-        // the block: `fmsub`, `fnmsub` or `fnmadd` negate it.
+        // the block: `fmsub`, `fnmsub` or `fnmadd` negate it; `fmls` that of
+        // a factor of vectors (its sign bits flipped).
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
+            l.fused[x.index()] = true;
+        }
+        for x in ryvex_codegen::fma::vector_negations(f, &data.insts, &p.uses, false) {
             l.fused[x.index()] = true;
         }
         // An addition read only as the address of a load or a store of the
@@ -671,7 +675,7 @@ impl Lower<'_> {
             | I::VInsert(..)
             | I::VShuffle(..) => self.vector(v),
             I::VHalf(..) | I::VConcat(..) => unreachable!("vectors of 32 bytes are split before"),
-            I::Cast(..) | I::Select(..) | I::Unary(..) if vector(v) => self.vector(v),
+            I::Cast(..) | I::Select(..) | I::Unary(..) | I::Fma(..) if vector(v) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves x0, and the selector x1 when it is read.

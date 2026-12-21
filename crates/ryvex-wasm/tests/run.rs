@@ -1396,4 +1396,6 @@ fn multiplication_additions_in_the_module() {
     check("fma", text);
     let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
     check("fmuladd", &fmuladd);
+    // Of vectors, lane by lane.
+    check("fma-vectors", include_str!("../../ryvex-ir/tests/fma_vectors.ry-ir"));
 }

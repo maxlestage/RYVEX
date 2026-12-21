@@ -14,7 +14,7 @@ use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
-use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, Lane, SysOp, Term, Type, UnOp, Value};
 use std::collections::HashMap;
 
 pub use simd::native;
@@ -27,7 +27,9 @@ pub fn native_rounding(op: UnOp, _: Type) -> bool {
 }
 
 /// Whether the processor fuses the multiplication-additions of floats
-/// (FMA): the others are computed before ([`ryvex_codegen::fma`]).
+/// (FMA), and of vectors of floats: the others are computed before
+/// ([`ryvex_codegen::fma`]), those of vectors that round once lane by lane
+/// ([`native`]).
 pub fn native_fma(_: Type) -> bool {
     ryvex_codegen::cpu::current().has(Features::FMA)
 }
@@ -750,8 +752,12 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             }
         }
         // A negation of a float read once, by a multiplication-addition of
-        // the block: `vfnmadd`, `vfmsub` or `vfnmsub` negate it.
+        // the block: `vfnmadd`, `vfmsub` or `vfnmsub` negate it; so is one
+        // of a vector of floats (its sign bits flipped).
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
+            l.fused[x.index()] = true;
+        }
+        for x in ryvex_codegen::fma::vector_negations(f, &data.insts, &p.uses, true) {
             l.fused[x.index()] = true;
         }
         // An operand of a multiplication-addition computed in the block and
@@ -961,13 +967,18 @@ impl Lower<'_> {
     /// register allocator then needs no copy. A negated operand read
     /// only here is the negation of the instruction (`vfnmadd`: the
     /// product, `vfmsub`: the addend, `vfnmsub`: both), and a load read
-    /// only here its operand in memory ([`Lower::fma_mem`]).
+    /// only here its operand in memory ([`Lower::fma_mem`]). On vectors,
+    /// the same of every lane (`vfmadd231pd`, `vfmadd213ps`...), of 16
+    /// bytes or of 32 in ymm registers.
     fn fma(&mut self, v: Value) {
         let ([a, b, c], neg_product, neg_addend) = ryvex_codegen::fma::operands(&self.p.func, v, &self.fused);
         let kind = (neg_addend as u8) * 2 + (neg_product as u8) * 4;
         let once = |x: Value| self.p.uses[x.index()] == 1 && [a, b, c].iter().filter(|&&y| y == x).count() == 1;
         let last = self.fma_dst.get(&v).copied();
-        let double = self.ty(v) == Type::F64;
+        let t = self.ty(v);
+        let double = t.lane().map_or(t, Lane::ty) == Type::F64;
+        let vector = t.is_vector().then(|| t.is_wide());
+        let copy = |dst, src| if t.is_wide() { Inst::MovY { dst, src } } else { Inst::MovF { dst, src } };
         if let Some(m) = self.fma_mem.get(&v).copied() {
             // `vfmadd213sd d, y, [c]` after `d = x`; `vfmadd132sd d, c,
             // [x]` after `d = y` where `y` is read last here, else
@@ -982,8 +993,8 @@ impl Lower<'_> {
             let I::Load(at, off) = *self.p.func.inst(m) else { unreachable!("a load") };
             let (base, index) = self.address(at);
             let (d, first, other) = (self.reg(v), self.reg(first), self.reg(other));
-            self.e(Inst::MovF { dst: d, src: first });
-            return self.e(Inst::FmaMem { op: op + kind, double, dst: d, a: other, base, index, off });
+            self.e(copy(d, first));
+            return self.e(Inst::FmaMem { op: op + kind, double, vector, dst: d, a: other, base, index, off });
         }
         let (op, first, a, src) = if last == Some(c) || (last.is_none() && (once(c) || !(once(a) || once(b)))) {
             (0xb9, c, a, b)
@@ -993,8 +1004,8 @@ impl Lower<'_> {
             (0xa9, b, a, c)
         };
         let (d, first, a, src) = (self.reg(v), self.reg(first), self.reg(a), self.reg(src));
-        self.e(Inst::MovF { dst: d, src: first });
-        self.e(Inst::Fma { op: op + kind, double, dst: d, a, src })
+        self.e(copy(d, first));
+        self.e(Inst::Fma { op: op + kind, double, vector, dst: d, a, src })
     }
 
     /// For an operation of floats `v` (add, sub, mul, div), or with AVX one

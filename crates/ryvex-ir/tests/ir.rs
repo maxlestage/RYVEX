@@ -1046,13 +1046,109 @@ fn multiplication_additions_of_floats() {
     let bad = [
         "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = fma v0, v0, v0\n  ret v1\n}",
         "fn @f(f64, f32) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f32 = param 1\n  v2:f64 = fmuladd v0, v0, v1\n  ret v2\n}",
-        "fn @f(f64x2) -> f64x2 {\nb0:\n  v0:f64x2 = param 0\n  v1:f64x2 = fma v0, v0, v0\n  ret v1\n}",
+        "fn @f(i32x4) -> i32x4 {\nb0:\n  v0:i32x4 = param 0\n  v1:i32x4 = fma v0, v0, v0\n  ret v1\n}",
+        "fn @f(f64x2, f64) -> f64x2 {\nb0:\n  v0:f64x2 = param 0\n  v1:f64 = param 1\n  v2:f64x2 = fma v0, v0, v1\n  ret v2\n}",
+        "fn @f(f32x8) -> f32x4 {\nb0:\n  v0:f32x8 = param 0\n  v1:f32x4 = fmuladd v0, v0, v0\n  ret v1\n}",
     ];
     for text in bad {
         let f = parse::function(text).unwrap();
         let err = verify::function(&f).unwrap_err().message;
         assert!(err.contains("three floats of its type"), "{err:?}");
     }
+}
+
+/// The multiplication-additions of vectors of floats: `tests/fma_vectors.ry-ir`
+/// prints, by the interpreter, each lane as Rust's `mul_add` gives it
+/// (rounded once) for `fma`, of negated operands too, and for `fmuladd`
+/// the product then the sum (its products are exact). The text and the binary form keep them, and
+/// the program computes the same lane by lane ([`vector::scalarize`],
+/// [`vector::expand`]) and by halves ([`vector::split`]).
+#[test]
+fn multiplication_additions_of_vectors() {
+    let text = include_str!("fma_vectors.ry-ir");
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let printed = m.to_string();
+    assert_eq!(parse::module(&printed).unwrap().to_string(), printed);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap().to_string(), printed);
+    for t in ["f64x2", "f32x4", "f64x4", "f32x8"] {
+        assert!(printed.contains(&format!(":{t} = fma v")) && printed.contains(&format!(":{t} = fmuladd v")), "{t}");
+    }
+    let run = |m: &Module| interp::run(m, "main", &[], 10_000_000).unwrap().stdout;
+    let out = run(&m);
+    let lines: Vec<String> = String::from_utf8(out.clone()).unwrap().lines().map(str::to_string).collect();
+    // What each lane gives, in the order of the program (see the file).
+    let data = |name: &str| m.data.iter().find(|d| d.name == name).unwrap().bytes.clone();
+    let show = |bits: u64, nan: bool| if nan { "nan".to_string() } else { format!("{bits:016x}") };
+    let f64s =
+        |name: &str| -> Vec<f64> { data(name).chunks(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect() };
+    let f32s =
+        |name: &str| -> Vec<f32> { data(name).chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
+    let (da, db, dc, ea, eb, ec) = (f64s("da"), f64s("db"), f64s("dc"), f64s("dea"), f64s("deb"), f64s("dec"));
+    let (sa, sb, sc, ta, tb, tc) = (f32s("sa"), f32s("sb"), f32s("sc"), f32s("sea"), f32s("seb"), f32s("sec"));
+    let mut want = vec![];
+    for (double, n) in [(true, 2), (false, 4), (true, 4), (false, 8)] {
+        // The lanes `k` of `a * b + c`, fused or not.
+        let mut lanes = |a: &dyn Fn(usize) -> f64, b: &dyn Fn(usize) -> f64, c: &dyn Fn(usize) -> f64, fused| {
+            let r: Vec<f64> = (0..n)
+                .map(|k| match (double, fused) {
+                    (true, true) => a(k).mul_add(b(k), c(k)),
+                    (true, false) => a(k) * b(k) + c(k),
+                    (false, true) => (a(k) as f32).mul_add(b(k) as f32, c(k) as f32) as f64,
+                    (false, false) => (a(k) as f32 * b(k) as f32 + c(k) as f32) as f64,
+                })
+                .collect();
+            for &x in &r {
+                let bits = if double { x.to_bits() } else { (x as f32).to_bits() as u64 };
+                want.push(show(bits, x.is_nan()));
+            }
+            r
+        };
+        let lane = |v: &[f64], w: &[f32], i: usize| if double { v[i] } else { w[i] as f64 };
+        for at in (0..16 / (n * if double { 2 } else { 1 })).map(|i| i * n) {
+            lanes(&|k| lane(&da, &sa, at + k), &|k| lane(&db, &sb, at + k), &|k| lane(&dc, &sc, at + k), true);
+            lanes(&|k| lane(&ea, &ta, at + k), &|k| lane(&eb, &tb, at + k), &|k| lane(&ec, &tc, at + k), false);
+        }
+        let a = |k| lane(&da, &sa, k);
+        let (b, c) = (|k| lane(&db, &sb, k), |k| lane(&dc, &sc, k));
+        let r = lanes(&a, &a, &c, true);
+        lanes(&|k| r[k], &b, &a, true);
+        lanes(&|_| 3.0, &b, &c, true);
+        lanes(&|k| -a(k), &b, &c, true);
+        lanes(&a, &b, &|k| -c(k), true);
+        lanes(&|k| -a(k), &b, &|k| -c(k), true);
+        lanes(&|k| -a(k), &|k| -a(k), &c, true);
+    }
+    // The loop: three products added to the phi.
+    let mut acc: Vec<f64> = ec[..4].to_vec();
+    let mut acs: Vec<f32> = tc[..8].to_vec();
+    for _ in 0..3 {
+        acc = (0..4).map(|k| ea[k].mul_add(eb[k], acc[k])).collect();
+        acs = (0..8).map(|k| ta[k].mul_add(ta[k], acs[k])).collect();
+    }
+    want.extend(acc.iter().map(|x| show(x.to_bits(), x.is_nan())));
+    want.extend(acs.iter().map(|x| show(x.to_bits() as u64, x.is_nan())));
+    assert_eq!(lines, want);
+    // (1 + 2^-52)(1 - 2^-52) - 1 rounded once is -2^-104, not 0.
+    assert_eq!(lines[0], format!("{:016x}", (-(2f64.powi(-104))).to_bits()));
+    let mut expanded = m.clone();
+    for f in &mut expanded.functions {
+        vector::expand(f, &|_, _, _| false);
+    }
+    verify::module(&expanded).unwrap();
+    assert!(!expanded.to_string().contains("x2 = fma"), "{expanded}");
+    assert_eq!(run(&expanded), out);
+    let vectors = m.functions.iter().position(|f| f.name == "vectors").unwrap();
+    let mut halves = m.clone();
+    halves.functions[vectors] = vector::split(&m.functions[vectors], "a test").unwrap();
+    verify::module(&halves).unwrap();
+    assert!(!vector::has_wide(&halves.functions[vectors]));
+    assert_eq!(run(&halves), out);
+    let mut scalar = m.clone();
+    scalar.functions[vectors] = vector::scalarize(&m.functions[vectors]).unwrap();
+    verify::module(&scalar).unwrap();
+    assert!(!vector::has_vectors(&scalar.functions[vectors]));
+    assert_eq!(run(&scalar), out);
 }
 
 /// The type tags of loads and stores: the text and the binary form keep

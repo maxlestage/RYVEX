@@ -16,7 +16,7 @@ use super::simd::{Plan, imm4, plan, widen};
 use super::*;
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_ir::vector::Bits;
-use ryvex_ir::{Function, Lane};
+use ryvex_ir::{FmaOp, Function, Lane};
 
 /// Whether an operation whose result is a vector of 32 bytes is lowered as
 /// it is.
@@ -36,6 +36,7 @@ pub fn native(f: &Function, inst: &I, lane: Lane) -> bool {
         I::VIcmp(..) => avx2,
         I::VFcmp(..) => true,
         I::Unary(op, _) => round_imm(op).is_some(),
+        I::Fma(op, ..) => op == FmaOp::MulAdd || cpu.has(Features::FMA),
         I::VShuffle(_, _, picks) => plan_wide(lane, &picks, cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),

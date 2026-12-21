@@ -1,10 +1,11 @@
 //! The multiplication-additions of floats ([`Inst::Fma`]) for a backend
 //! whose target has no fused instruction for them: `fma` becomes a call to
 //! `fma` (`fmaf`) of the C library, which rounds once as the instruction
-//! would, and `fmuladd` a multiplication then an addition, as clang computes
-//! `llvm.fmuladd` there (see [`expand`]).
+//! would, one per lane of a vector, and `fmuladd` a multiplication then an
+//! addition, of vectors too, as clang computes `llvm.fmuladd` there (see
+//! [`expand`]).
 
-use ryvex_ir::{BinOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value};
 
 /// The function with each multiplication-addition whose type `native` says
 /// the target does not fuse replaced by what computes it: `fma` by a call
@@ -15,8 +16,13 @@ use ryvex_ir::{BinOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value};
 /// b` and `a * b - c`, as clang computes `llvm.fmuladd` of such operands
 /// without the instruction. Those `native` keeps stay, for the backend's
 /// instruction (`vfmadd231sd`, `fmadd`, `madbr`...), whatever their
-/// operation. A function without such an instruction is given back as it
-/// is.
+/// operation. On vectors (of a backend with vector registers, which
+/// computes them whole), `fmuladd` is `vfmul` then `vfadd`, and `fma` a
+/// call per lane, its operands' lanes extracted and the result built back
+/// ([`Inst::VExtract`], [`Inst::VInsert`]), as clang does; the backends
+/// rather have them made lane by lane before, by halves of 16 bytes for
+/// those of 32 ([`ryvex_ir::vector::expand`]). A function without such an
+/// instruction is given back as it is.
 pub fn expand<'a>(f: &'a Function, native: &dyn Fn(Type) -> bool) -> std::borrow::Cow<'a, Function> {
     let todo = |f: &Function, v| matches!(f.inst(v), Inst::Fma(..)) && !native(f.value_type(v));
     if !f.blocks.iter().flat_map(|b| &b.insts).any(|&v| todo(f, v)) {
@@ -67,24 +73,31 @@ pub fn expand<'a>(f: &'a Function, native: &dyn Fn(Type) -> bool) -> std::borrow
                 // the block (after the phis and the parameters, which come
                 // first), as a multiplication of the source would be: a load
                 // between them may still be its operand in memory (`mulsd`).
-                // Not before a call, across which it would have to be kept.
+                // Not before a call, across which it would have to be kept,
+                // nor between a call and its results, which are taken with
+                // it.
+                let bin = |op, a, x| if t.is_vector() { Inst::VBin(op, a, x) } else { Inst::Bin(op, a, x) };
                 let mut product = |g: &mut Function, a: Value, x: Value| {
-                    let m = g.add_inst(Inst::Bin(BinOp::FMul, a, x), Some(t));
+                    let m = g.add_inst(bin(BinOp::FMul, a, x), Some(t));
                     let phis = out.iter().take_while(|&&y| matches!(g.inst(y), Inst::Phi(_) | Inst::Param(_))).count();
                     let after = |k: Option<usize>| k.map_or(0, |k| k + 1);
                     let factor = out.iter().rposition(|&y| y == a || y == x);
                     let call = out.iter().rposition(|&y| g.inst(y).is_call());
-                    let at = if factor.is_some() { after(factor).max(after(call)).max(phis) } else { out.len() };
+                    let mut at = if factor.is_some() { after(factor).max(after(call)).max(phis) } else { out.len() };
+                    while out.get(at).is_some_and(|&y| matches!(g.inst(y), Inst::Result(..))) {
+                        at += 1;
+                    }
                     out.insert(at, m);
                     m
                 };
                 *g.inst_mut(v) = match (op, plans.get(&v)) {
+                    (FmaOp::Fused, _) if t.is_vector() => by_lanes(&mut g, &mut out, t, [a, x, c]),
                     (FmaOp::Fused, _) => {
                         Inst::Call(if t == Type::F32 { "fmaf" } else { "fma" }.into(), vec![a, x, c], false)
                     }
-                    (_, Some(&Plan::Minus(a, x, c))) => Inst::Bin(BinOp::FSub, c, product(&mut g, a, x)),
-                    (_, Some(&Plan::Less(a, x, z))) => Inst::Bin(BinOp::FSub, product(&mut g, a, x), z),
-                    _ => Inst::Bin(BinOp::FAdd, product(&mut g, a, x), c),
+                    (_, Some(&Plan::Minus(a, x, c))) => bin(BinOp::FSub, c, product(&mut g, a, x)),
+                    (_, Some(&Plan::Less(a, x, z))) => bin(BinOp::FSub, product(&mut g, a, x), z),
+                    _ => bin(BinOp::FAdd, product(&mut g, a, x), c),
                 };
             }
             out.push(v);
@@ -92,6 +105,31 @@ pub fn expand<'a>(f: &'a Function, native: &dyn Fn(Type) -> bool) -> std::borrow
         g.blocks[b].insts = out;
     }
     std::borrow::Cow::Owned(g)
+}
+
+/// `fma` of the vectors `operands` of type `t` without the instruction:
+/// `fma` (`fmaf`) of the C library on each lane, the instructions appended
+/// to `out`; the last insertion of a lane, which gives the vector, is
+/// returned to take the place of the multiplication-addition.
+fn by_lanes(g: &mut Function, out: &mut Vec<Value>, t: Type, operands: [Value; 3]) -> Inst {
+    let lane = t.lane().expect("a vector").ty();
+    let name = if lane == Type::F32 { "fmaf" } else { "fma" };
+    let mut add = |g: &mut Function, inst: Inst, ty: Type| {
+        let x = g.add_inst(inst, Some(ty));
+        out.push(x);
+        x
+    };
+    let mut acc = add(g, Inst::VConst([0; 32]), t);
+    let n = t.lanes() as u8;
+    for k in 0..n {
+        let args = operands.map(|x| add(g, Inst::VExtract(x, k), lane)).to_vec();
+        let r = add(g, Inst::Call(name.into(), args, false), lane);
+        if k + 1 == n {
+            return Inst::VInsert(acc, r, k);
+        }
+        acc = add(g, Inst::VInsert(acc, r, k), t);
+    }
+    unreachable!("a vector has lanes")
 }
 
 /// How an `fmuladd` is computed without the instruction.
@@ -131,14 +169,85 @@ pub fn negations(f: &Function, insts: &[Value], uses: &[u32], product: bool) -> 
     out
 }
 
+/// The negations of vectors of floats among the operands of the
+/// multiplication-additions of vectors of a block (`insts`) that the fused
+/// instruction can make itself (`vfnmadd231pd`, `fmls`; with `addend`,
+/// `vfmsub231pd` too): each read once, there, and computed in the block
+/// ([`vector_negation`]), with the instructions that compute it and that
+/// nothing else reads (the operations on its bits, the constant of the
+/// sign bits). `uses` counts the reads of each value.
+pub fn vector_negations(f: &Function, insts: &[Value], uses: &[u32], addend: bool) -> Vec<Value> {
+    let mut out = vec![];
+    if !insts.iter().any(|&v| matches!(f.inst(v), Inst::Fma(..)) && f.value_type(v).is_vector()) {
+        return out;
+    }
+    let here: std::collections::HashSet<Value> = insts.iter().copied().collect();
+    // The reads of each constant of sign bits by the negations taken.
+    let mut masks: std::collections::HashMap<Value, u32> = std::collections::HashMap::new();
+    for &v in insts {
+        let Inst::Fma(_, a, b, c) = *f.inst(v) else { continue };
+        if !f.value_type(v).is_vector() {
+            continue;
+        }
+        let operands = if addend { &[a, b, c][..] } else { &[a, b][..] };
+        for &x in operands {
+            let Some((_, [w, z, k])) = vector_negation(f, x) else { continue };
+            if uses[x.index()] != 1 || uses[w.index()] != 1 || ![x, w].iter().all(|y| here.contains(y)) {
+                continue;
+            }
+            out.extend([x, w]);
+            if uses[z.index()] == 1 && here.contains(&z) {
+                out.push(z);
+            }
+            *masks.entry(k).or_default() += 1;
+        }
+    }
+    out.extend(masks.into_iter().filter(|&(k, n)| n == uses[k.index()] && here.contains(&k)).map(|(k, _)| k));
+    out
+}
+
+/// The vector of floats that `x` negates, as the importers write the
+/// negation of a vector (the IR has none, but of scalars): its sign bits
+/// flipped, `bitcast (vxor (bitcast y), k)`, `k` a constant of the sign
+/// bit of every lane. With it, the instructions between: the `vxor`, the
+/// inner `bitcast` and the constant.
+pub fn vector_negation(f: &Function, x: Value) -> Option<(Value, [Value; 3])> {
+    let t = f.ty(x)?;
+    let lane = t.lane().filter(|l| l.is_float())?;
+    let Inst::Cast(CastOp::Bitcast, w) = *f.inst(x) else { return None };
+    let Inst::VBin(BinOp::Xor, p, q) = *f.inst(w) else { return None };
+    let signs = |k: Value| match f.inst(k) {
+        Inst::VConst(bytes) => {
+            let bits = ryvex_ir::vector::from_bytes(bytes);
+            let sign = 1u64 << (lane.bits() - 1);
+            f.value_type(k).bytes() == t.bytes()
+                && (0..t.lanes()).all(|i| ryvex_ir::vector::lane(bits, lane.int(), i) == sign)
+        }
+        _ => false,
+    };
+    let (z, k) = if signs(q) {
+        (p, q)
+    } else if signs(p) {
+        (q, p)
+    } else {
+        return None;
+    };
+    let Inst::Cast(CastOp::Bitcast, y) = *f.inst(z) else { return None };
+    (f.ty(y) == Some(t)).then_some((y, [w, z, k]))
+}
+
 /// The operands `(a, b, c)` of the multiplication-addition `a * b + c`
 /// that `v` is, with the negations the instruction makes (`taken`, see
-/// [`negations`]) taken off, and whether the product, then the addend, is
-/// negated.
+/// [`negations`] and [`vector_negations`]) taken off, and whether the
+/// product, then the addend, is negated.
 pub fn operands(f: &Function, v: Value, taken: &[bool]) -> ([Value; 3], bool, bool) {
     let Inst::Fma(_, a, b, c) = *f.inst(v) else { panic!("{v} is not a multiplication-addition") };
     let negated = |x: Value| match *f.inst(x) {
         Inst::Unary(UnOp::FNeg, y) if taken[x.index()] => (y, true),
+        Inst::Cast(CastOp::Bitcast, _) if taken[x.index()] => match vector_negation(f, x) {
+            Some((y, _)) => (y, true),
+            None => (x, false),
+        },
         _ => (x, false),
     };
     let ((a, na), (b, nb), (c, nc)) = (negated(a), negated(b), negated(c));
@@ -582,6 +691,60 @@ b0:
         }
         let run = |m: &ryvex_ir::Module| interp::run(m, "f", &args, 1000).unwrap().code;
         assert_eq!(run(&both), run(&m));
+    }
+
+    /// Of vectors without the instruction: `fmuladd` is `vfmul` then
+    /// `vfadd`, the product never between a call and its results, which
+    /// are taken with it; `fma` a call per lane, the result built back
+    /// lane by lane. The same values as the interpreter computes.
+    #[test]
+    fn vectors_expanded_without_the_instruction() {
+        let text = "fn @two() -> (f64x2, f64x2) {
+b0:
+  v0:f64x2 = vconst [1.5, -2.0]
+  v1:f64x2 = vconst [3.0, 0.25]
+  retx 1, v1
+  ret v0
+}
+
+fn @fma(f64, f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = fma v0, v1, v2
+  ret v3
+}
+
+export fn @f() -> i64 {
+b0:
+  v0:f64x2 = call @two()
+  v1:f64x2 = result v0, 1
+  v2:f64x2 = fmuladd v0, v0, v1
+  v3:f64x2 = fma v2, v0, v1
+  v4:f64 = vextract v3, 0
+  v5:f64 = vextract v3, 1
+  v6:f64 = fmul v4, v5
+  v7:i64 = fptosi v6
+  ret v7
+}
+";
+        let m = parse::module(text).unwrap();
+        verify::module(&m).unwrap();
+        let mut g = m.clone();
+        let f = g.functions.iter_mut().find(|f| f.name == "f").unwrap();
+        *f = expand(f, &|_| false).into_owned();
+        verify::module(&g).unwrap();
+        let f = g.function("f").unwrap();
+        let insts: Vec<&Inst> = f.blocks[0].insts.iter().map(|&v| f.inst(v)).collect();
+        // The call, its result, then the product.
+        assert!(matches!(insts[1], Inst::Result(..)) && matches!(insts[2], Inst::VBin(BinOp::FMul, ..)), "{f}");
+        assert!(insts.iter().any(|i| matches!(i, Inst::VBin(BinOp::FAdd, ..))), "{f}");
+        let calls = insts.iter().filter(|i| matches!(i, Inst::Call(name, ..) if name == "fma")).count();
+        assert_eq!(calls, 2, "{f}");
+        assert!(!insts.iter().any(|i| matches!(i, Inst::Fma(..))), "{f}");
+        let run = |m: &ryvex_ir::Module| interp::run(m, "f", &[], 1000).unwrap().code;
+        assert_eq!(run(&g), run(&m));
     }
 
     /// The `fma` and `fmaf` of the runtime, run in the interpreter, give

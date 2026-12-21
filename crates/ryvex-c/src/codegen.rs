@@ -3637,6 +3637,72 @@ impl<'a> FnGen<'a> {
         out
     }
 
+    /// The vector of the IR `v` of floats with the sign of each lane
+    /// flipped (-0.0 for 0.0): the IR has no negation of vectors.
+    fn vector_fneg(&mut self, v: Value) -> Value {
+        let vty = self.ty(v);
+        let lane = vty.lane().expect("a vector");
+        let ity = vty.with_lane(lane.int());
+        let sign = 1u64 << (lane.bits() - 1);
+        let mask = self.push(ryvex_ir::vector::constant(lane.int(), (0..vty.lanes()).map(|_| sign)), Some(ity));
+        let bits = self.push(Inst::Cast(CastOp::Bitcast, v), Some(ity));
+        let flipped = self.push(Inst::VBin(IrBin::Xor, bits, mask), Some(ity));
+        self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vty))
+    }
+
+    /// `x * y + c` of the vectors of floats at the addresses `[x, y, c]`,
+    /// of type `ty`, `x` negated with `neg_x` and `c` with `neg_c`, into a
+    /// new slot: one `fmuladd` of the vectors of the IR, or of each
+    /// element where the type has none.
+    fn vector_fmuladd(&mut self, [x, y, c]: [Value; 3], neg_x: bool, neg_c: bool, ty: &Type) -> Value {
+        let out = self.vector_slot(ty);
+        if let Some(vty) = self.ir_vector(ty) {
+            let a = self.load_vector(vty, ty, x, 0);
+            let b = self.load_vector(vty, ty, y, 0);
+            let z = self.load_vector(vty, ty, c, 0);
+            let a = if neg_x { self.vector_fneg(a) } else { a };
+            let z = if neg_c { self.vector_fneg(z) } else { z };
+            let r = self.push(Inst::Fma(FmaOp::MulAdd, a, b, z), Some(vty));
+            self.store_vector(r, ty, out, 0);
+            return out;
+        }
+        let (elem, n) = ty.vector().expect("a vector");
+        let (t, size) = (vt(elem), self.size(elem) as i64);
+        for i in 0..n as i64 {
+            let a = self.load(t, x, i * size);
+            let b = self.load(t, y, i * size);
+            let z = self.load(t, c, i * size);
+            let a = if neg_x { self.push(Inst::Unary(IrUn::FNeg, a), Some(t)) } else { a };
+            let z = if neg_c { self.push(Inst::Unary(IrUn::FNeg, z), Some(t)) } else { z };
+            let r = self.push(Inst::Fma(FmaOp::MulAdd, a, b, z), Some(t));
+            self.store(r, out, i * size);
+        }
+        out
+    }
+
+    /// [`FnGen::contracted`] of vectors of floats (GCC's `vector_size`), as
+    /// clang contracts them: `x * y + c`, `c - x * y`, `-(x * y) + c`...,
+    /// a scalar operand made a vector of it, into a new slot of their type
+    /// ([`FnGen::vector_fmuladd`]). `None` for the other operations.
+    fn vector_contracted(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Option<Value>> {
+        if !matches!(op, ast::BinOp::Add | ast::BinOp::Sub) {
+            return Ok(None);
+        }
+        let ty = &a.ty;
+        let sub = op == ast::BinOp::Sub;
+        let (operands, neg_x, neg_c) = if let Some((x, y, neg)) = self.vector_product(a, ty) {
+            let (x, y) = (self.mem(x)?, self.mem(y)?);
+            ([x, y, self.mem(b)?], neg, sub)
+        } else if let Some((x, y, neg)) = self.vector_product(b, ty) {
+            let c = self.mem(a)?;
+            let (x, y) = (self.mem(x)?, self.mem(y)?);
+            ([x, y, c], sub != neg, false)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(self.vector_fmuladd(operands, neg_x, neg_c, ty)))
+    }
+
     /// The operations whose result is a vector, and those on vectors;
     /// `None` for the others.
     fn expr_vector(&mut self, e: &Expr) -> Result<Option<RV>> {
@@ -3644,6 +3710,9 @@ impl<'a> FnGen<'a> {
         Ok(Some(match &e.kind {
             ExprKind::Binary(op, a, b) if a.ty.is_vector() => {
                 if let Some(out) = self.vector_shift(*op, a, b)? {
+                    return Ok(Some(RV::Mem(out)));
+                }
+                if let Some(out) = self.vector_contracted(*op, a, b)? {
                     return Ok(Some(RV::Mem(out)));
                 }
                 let x = self.mem(a)?;
@@ -3656,14 +3725,7 @@ impl<'a> FnGen<'a> {
                 let x = self.mem(a)?;
                 let v = self.load_vector(vty, ty, x, 0);
                 let r = if lane.is_float() {
-                    // The sign of each element flipped (-0.0 for 0.0).
-                    let ity = vty.with_lane(lane.int());
-                    let sign = 1u64 << (lane.bits() - 1);
-                    let mask =
-                        self.push(ryvex_ir::vector::constant(lane.int(), (0..vty.lanes()).map(|_| sign)), Some(ity));
-                    let bits = self.push(Inst::Cast(CastOp::Bitcast, v), Some(ity));
-                    let flipped = self.push(Inst::VBin(IrBin::Xor, bits, mask), Some(ity));
-                    self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vty))
+                    self.vector_fneg(v)
                 } else if *op == UnOp::Neg {
                     let zero = self.push(Inst::VConst([0; 32]), Some(vty));
                     self.push(Inst::VBin(IrBin::Sub, zero, v), Some(vty))
@@ -3813,6 +3875,26 @@ impl<'a> FnGen<'a> {
                 } else {
                     RV::Val(self.load(vt(ty), src, 0))
                 }
+            }
+            // `s += x * y`, `s -= x * y`: one `fmuladd`, as clang contracts
+            // them (see [`FnGen::vector_contracted`]).
+            ExprKind::CompoundAssign(op @ (ast::BinOp::Add | ast::BinOp::Sub), l, r, _, _)
+                if self.vector_product(r, ty).is_some() =>
+            {
+                let (x, y, neg) = self.vector_product(r, ty).expect("checked");
+                let (x, y) = (self.mem(x)?, self.mem(y)?);
+                let lv = self.lvalue(l)?;
+                let (size, align) = (self.size(ty), self.types.align(ty));
+                let old = self.vector_slot(ty);
+                let plain = |base| LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
+                if !self.copy_vector(plain(old), lv, ty) {
+                    self.copy_lv(plain(old), lv, size, align);
+                }
+                let new = self.vector_fmuladd([x, y, old], (*op == ast::BinOp::Sub) != neg, false, ty);
+                if !self.copy_vector(lv, plain(new), ty) {
+                    self.copy_lv(lv, plain(new), size, align);
+                }
+                RV::Mem(new)
             }
             ExprKind::CompoundAssign(op, l, r, _, _) if ty.is_vector() => {
                 let y = self.mem(r)?;
@@ -4390,12 +4472,31 @@ impl<'a> FnGen<'a> {
     /// (`-ffp-contract=on`, the default, as with clang; see
     /// [`FnGen::contracted`]).
     fn product<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr, bool)> {
+        if !matches!(ty, Type::Float | Type::Double(false)) {
+            return None;
+        }
+        self.factors(e, ty)
+    }
+
+    /// [`FnGen::product`] of vectors of `float` or `double` (GCC's
+    /// `vector_size`), which clang contracts the same way.
+    fn vector_product<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr, bool)> {
+        if !ty.vector().is_some_and(|(elem, _)| matches!(elem, Type::Float | Type::Double(false))) {
+            return None;
+        }
+        self.factors(e, ty)
+    }
+
+    /// The factors of `e`, of type `ty`, when it is a product or the
+    /// negation of one (then `true`) that the contraction in force
+    /// contracts within the expression.
+    fn factors<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr, bool)> {
         // Under `fast`, the products are left to [`crate::contract`], but
         // in a function of `fast-honor-pragmas` that a pragma makes
         // otherwise somewhere, contracted as `on`.
         let later = fast(self.contract) && (self.whole_fast || self.unit.fp_contract == FpContract::Fast);
         let off = self.contract == FpContract::Off || later;
-        if off || !matches!(ty, Type::Float | Type::Double(false)) || e.ty != *ty {
+        if off || e.ty != *ty {
             return None;
         }
         let (p, neg) = match &e.kind {

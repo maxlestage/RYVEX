@@ -2203,8 +2203,9 @@ fn roundings_of_floats() {
 
 /// The multiplication-additions of floats on edge values, rounded once
 /// (fmadd and fmsub, the negated product a `fneg` of its own), and `fmuladd` where its product is exact: what the
-/// interpreter prints.
+/// interpreter prints; and those of vectors, computed lane by lane.
 #[test]
 fn fused_multiplication_additions() {
     check("fma", include_str!("../../ryvex-ir/tests/fma.ry-ir"));
+    check("fma-vectors", include_str!("../../ryvex-ir/tests/fma_vectors.ry-ir"));
 }

@@ -676,6 +676,64 @@ b0:
     }
 }
 
+/// The multiplication-additions of vectors of floats, lane by lane: with
+/// FMA, `vfmadd231pd` and its family on xmm registers and, with AVX, on ymm
+/// registers, a load read once their operand in memory, a negated factor
+/// or addend taken in (`vfnmadd231pd`, `vfmsub231pd`); without, `fma` a
+/// call per lane and `fmuladd` `mulpd` then `addpd` (`vmulpd`, `vaddpd`
+/// with AVX), as clang computes `llvm.fma.v4f64` and `llvm.fmuladd.v4f64`
+/// there. Each runs as the interpreter computes it.
+#[test]
+fn fused_multiplication_additions_of_vectors() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::cpu::{self, Features};
+    let text = include_str!("../../ryvex-ir/tests/fma_vectors.ry-ir");
+    let m = parse::module(text).unwrap();
+    let fma = Features::X86_64_V3;
+    let code = |features| {
+        let obj = cpu::with(features, || ryvex_x64::X64.compile(&m)).unwrap();
+        let f = obj.functions.iter().find(|f| f.name == "vectors").unwrap().clone();
+        let called = f.relocs.iter().filter(|r| r.symbol == "fma" || r.symbol == "fmaf").count();
+        (f.code, called)
+    };
+    // C4 E2 W.vvvv.L.01 op modrm: vfmadd231pd (B8), vfmadd213ps (A8)...,
+    // of 32 bytes (L), one with a memory operand (mod below 3).
+    let packed = |code: &[u8], op: u8, wide: bool, memory: bool| {
+        code.windows(5).any(|w| {
+            w[0] == 0xc4
+                && w[1] & 0x1f == 2
+                && w[2] & 4 == (wide as u8) << 2
+                && w[3] == op
+                && (w[4] >> 6 != 3) == memory
+        })
+    };
+    let (fused, called) = code(fma);
+    assert_eq!(called, 0);
+    for wide in [false, true] {
+        assert!(packed(&fused, 0xb8, wide, false) && packed(&fused, 0xa8, wide, true), "{fused:02x?}");
+        // vfnmadd, vfmsub, vfnmsub (231, 213 or 132).
+        for op in [0xbc, 0xba, 0xbe] {
+            let any = [op, op - 0x10, op - 0x20].into_iter().any(|op| packed(&fused, op, wide, false));
+            assert!(any, "{op:02x}: {fused:02x?}");
+        }
+    }
+    // Without FMA: a call per lane of each `fma` (2 + 4 lanes of the four
+    // f64x2 and f32x4, 4 + 8 of the two f64x4 and f32x8, then the seven of
+    // each type that are not of the loop, and its two).
+    let lanes = 4 * (2 + 4) + 2 * (4 + 8) + 7 * (2 + 4 + 4 + 8) + 4 + 8;
+    for features in [Features::BASELINE, Features::X86_64_V3.without(Features::FMA)] {
+        let (code, called) = code(features);
+        assert_eq!(called, lanes);
+        assert!(!packed(&code, 0xb8, false, false) && !packed(&code, 0xa8, false, true), "{code:02x?}");
+    }
+    check_for("fma-vectors-sse2", text, Features::BASELINE);
+    check_for("fma-vectors-avx2", text, Features::X86_64_V3.without(Features::FMA));
+    if Features::native().is_some_and(|n| n.has(fma)) {
+        check_for("fma-vectors", text, fma);
+        check_for("fma-vectors-128", text, Features::BASELINE.with(Features::FMA));
+    }
+}
+
 /// Loads out of a loop that the operations of the loop read again from
 /// memory (`ryvex_codegen::reread`): `s->x`, which the inner loop
 /// subtracts from, and `t->a + t->b`, of tags no store of that loop may

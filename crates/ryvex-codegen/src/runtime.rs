@@ -4,7 +4,9 @@
 //! program ([`add_startup`]).
 
 use crate::elf::StartupArray;
-use ryvex_ir::{Builder, CastOp, Data, Function, ICond, Inst, Linkage, Module, Reloc, RelocForm, SysOp, Type, parse};
+use ryvex_ir::{
+    Builder, CastOp, Data, Function, ICond, Inst, Lane, Linkage, Module, Reloc, RelocForm, SysOp, Type, parse,
+};
 
 const RUNTIME: &str = r#"
 fn @memcpy(ptr, ptr, i64) -> ptr {
@@ -233,7 +235,14 @@ fn link_from(m: &mut Module, rt: &Module) -> crate::Result<()> {
                         ryvex_ir::Inst::Call(name, ..)
                         | ryvex_ir::Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..)
                         | ryvex_ir::Inst::Addr(name) => name.as_str(),
-                        ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) if f.value_type(v) == Type::F32 => "fmaf",
+                        ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..)
+                            if matches!(
+                                f.value_type(v),
+                                Type::F32 | Type::Vector(Lane::F32) | Type::Wide(Lane::F32)
+                            ) =>
+                        {
+                            "fmaf"
+                        }
                         ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) => "fma",
                         _ => continue,
                     };

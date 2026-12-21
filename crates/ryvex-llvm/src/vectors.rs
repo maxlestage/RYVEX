@@ -17,7 +17,7 @@ use crate::Error;
 use crate::abi::Neon;
 use crate::llvm::Ty;
 use crate::translate::Fx;
-use ryvex_ir::{BinOp, CastOp, Inst, Lane, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FmaOp, Inst, Lane, Type, UnOp, Value};
 
 impl Fx<'_, '_> {
     /// The vector of the IR that holds a vector type of LLVM, and the
@@ -230,6 +230,17 @@ impl Fx<'_, '_> {
             let y = self.pack(vt, b);
             self.push(Inst::VBin(ir, x, y), Some(vt))
         };
+        Some(self.unpack_n(r, n))
+    }
+
+    /// `llvm.fma` and `llvm.fmuladd` of vectors of floats, lane by lane.
+    pub fn vector_fma(&mut self, op: FmaOp, ty: &Ty, a: &[Value], b: &[Value], c: &[Value]) -> Option<Vec<Value>> {
+        let (vt, n) = self.vector_lanes(ty)?;
+        if !vt.lane()?.is_float() {
+            return None;
+        }
+        let [x, y, z] = [a, b, c].map(|e| self.pack(vt, e));
+        let r = self.push(Inst::Fma(op, x, y, z), Some(vt));
         Some(self.unpack_n(r, n))
     }
 

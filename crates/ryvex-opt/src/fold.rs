@@ -248,6 +248,7 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
             _ => None,
         },
         Inst::Unary(op, a) if op.is_rounding() => simplify_rounding(f, op, a, ty),
+        Inst::Fma(op, a, b, c) if ty.is_vector() => simplify_vector_fma(f, op, [a, b, c], ty),
         Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b),
         Inst::Select(c, a, b) => {
             if a == b {
@@ -352,6 +353,26 @@ fn simplify_rounding(f: &Function, op: UnOp, a: Value, ty: Type) -> Option<Simpl
     }
 }
 
+/// A multiplication-addition of vector constants: the constant of its
+/// lanes, when none of them is a NaN, and for `fmuladd` when each lane is
+/// the same fused or not (see [`FmaOp`]).
+fn simplify_vector_fma(f: &Function, op: FmaOp, operands: [Value; 3], ty: Type) -> Option<Simple> {
+    let lane = ty.lane()?;
+    let mut bits = [[0u128; 2]; 3];
+    for (x, &v) in bits.iter_mut().zip(&operands) {
+        let Inst::VConst(bytes) = f.inst(v) else { return None };
+        *x = ryvex_ir::vector::from_bytes(bytes);
+    }
+    let [a, b, c] = bits;
+    let r = ryvex_ir::vector::fma(op, ty, a, b, c);
+    let nan = |x| (0..ty.lanes()).any(|i| float_of(lane.ty(), ryvex_ir::vector::lane(x, lane, i)).is_nan());
+    if [a, b, c, r].into_iter().any(nan) || op == FmaOp::MulAdd && ryvex_ir::vector::fma(FmaOp::Fused, ty, a, b, c) != r
+    {
+        return None;
+    }
+    Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(r))))
+}
+
 /// A lane of a vector known where it is made: the value put there, that
 /// of a constant, of a splat.
 fn simplify_extract(f: &Function, a: Value, k: u8, ty: Type) -> Option<Simple> {
@@ -397,6 +418,7 @@ pub(crate) fn halves_equal(f: &Function, v: Value, phis: &mut Vec<Value>, budget
         Inst::VIcmp(_, a, b) | Inst::VFcmp(_, a, b) => {
             halves_equal(f, *a, phis, budget) && halves_equal(f, *b, phis, budget)
         }
+        Inst::Fma(_, a, b, c) => [a, b, c].into_iter().all(|&x| halves_equal(f, x, phis, budget)),
         // Lane by lane, or the same bytes.
         Inst::Cast(_, a) => halves_equal(f, *a, phis, budget),
         Inst::Select(_, a, b) => halves_equal(f, *a, phis, budget) && halves_equal(f, *b, phis, budget),

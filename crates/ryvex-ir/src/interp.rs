@@ -544,6 +544,7 @@ impl<'m> Interpreter<'m> {
             Inst::VConst(bytes) => vector::from_bytes(bytes),
             Inst::VBin(op, a, b) => vector::bin(*op, ty, w(a), w(b)),
             Inst::Unary(op, a) => vector::unary(*op, ty, w(a)),
+            Inst::Fma(op, a, b, c) => vector::fma(*op, ty, w(a), w(b), w(c)),
             Inst::VIcmp(c, a, b) => vector::icmp(*c, ty, w(a), w(b)),
             Inst::VFcmp(c, a, b) => vector::fcmp(*c, f.value_type(*a), w(a), w(b)),
             Inst::VSplat(x) => vector::from_lanes(l, (0..ty.lanes()).map(|_| scalar(x))),

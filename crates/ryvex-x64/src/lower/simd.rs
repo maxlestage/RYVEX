@@ -14,14 +14,15 @@
 //! each made whole; with SSE4.2, `pcmpgtq` for the comparisons of `i64`;
 //! with AVX, the encodings of VEX, whose three operands spare a copy before
 //! most operations (those of the floats too, see [`crate::inst::Asm::vex`]),
-//! and with AVX2 the broadcasts of bytes and words.
+//! and with AVX2 the broadcasts of bytes and words; with FMA, the fused
+//! multiplication-additions of vectors (`vfmadd231pd`, see [`Lower::fma`]).
 //!
 //! The vectors of 32 bytes are in ymm registers ([`super::avx`]): the same
 //! instructions, in the encoding of VEX of 32 bytes.
 
 use super::*;
 use ryvex_codegen::cpu::{self, Features};
-use ryvex_ir::{Function, Lane};
+use ryvex_ir::{FmaOp, Function, Lane};
 
 /// Whether an operation on vectors is lowered as it is.
 pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
@@ -43,6 +44,9 @@ pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
         I::VFcmp(..) => true,
         // `roundps`, `roundpd`; `fround` lane by lane.
         I::Unary(op, _) => cpu.has(Features::SSE4_1) && round_imm(op).is_some(),
+        // `vfmadd231pd` (FMA); else `fmuladd` is `mulpd` then `addpd`
+        // (`ryvex_codegen::fma`), `fma` a call per lane.
+        I::Fma(op, ..) => op == FmaOp::MulAdd || cpu.has(Features::FMA),
         I::VShuffle(_, _, picks) => plan(lane, &low16(&picks), cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),

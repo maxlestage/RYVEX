@@ -31,7 +31,7 @@
 //!   inlined heeds.
 
 use ryvex_c::{Arch, FpContract, Level, Options};
-use ryvex_ir::{Function, Inst, Module};
+use ryvex_ir::{FmaOp, Function, Inst, Module, Value};
 
 const ARCHS: [Arch; 8] = [
     Arch::X86_64,
@@ -465,6 +465,68 @@ double twice_negated(double a, double b, double c) { return -(-(a * b)) + c; }
         Level::O0,
     );
     assert_eq!(ryvex_ir::interp::run(&m, "main", &[], 1_000_000).unwrap().code, 1);
+}
+
+/// The vectors of GCC (`vector_size`) of floats are contracted as clang
+/// contracts them (`llvm.fmuladd.v2f64`...): `a * b + c`, `c - a * b`,
+/// `-(a * b) + c`, a scalar addend made a vector, `s += a * b` and `s -= a
+/// * b`, one `fmuladd` of the vectors of the IR, or of each element where
+/// the target has no such vector (those of 32 bytes but on x86-64); not a
+/// product kept in a variable, nor with `-ffp-contract=off`.
+#[test]
+fn contraction_of_vectors() {
+    let src = r#"
+typedef double d2 __attribute__((vector_size(16)));
+typedef float f4 __attribute__((vector_size(16)));
+typedef double d4 __attribute__((vector_size(32)));
+typedef float f2 __attribute__((vector_size(8)));
+d2 sum(d2 a, d2 b, d2 c) { return a * b + c; }
+f4 difference(f4 a, f4 b, f4 c) { return c - a * b; }
+d2 negated(d2 a, d2 b, d2 c) { return -(a * b) + c; }
+d2 scalar(d2 a, d2 b, double c) { return a * b + c; }
+void accumulate(d2 *s, d2 a, d2 b) { *s += a * b; }
+void subtract(f4 *s, f4 a, f4 b) { *s -= a * b; }
+void wide(d4 *s, const d4 *a, const d4 *b) { *s = *a * *b + *s; }
+void small(f2 *s, f2 a, f2 b) { *s = a * b - *s; }
+d2 kept(d2 a, d2 b, d2 c) { d2 t = a * b; return t + c; }
+"#;
+    let vector_fmas = |m: &Module, name: &str| {
+        let f = function(m, name);
+        let fmas =
+            f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Fma(FmaOp::MulAdd, ..)));
+        let (vectors, scalars): (Vec<Value>, Vec<Value>) = fmas.partition(|&&v| f.value_type(v).is_vector());
+        (vectors.len(), scalars.len())
+    };
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O2] {
+            let m = compile(src, arch, level);
+            for name in ["sum", "difference", "negated", "scalar", "accumulate", "subtract"] {
+                assert_eq!(vector_fmas(&m, name), (1, 0), "{name} on {}", arch.name());
+            }
+            let wide = if arch == Arch::X86_64 { (1, 0) } else { (0, 4) };
+            assert_eq!(vector_fmas(&m, "wide"), wide, "wide on {}", arch.name());
+            let small = if matches!(arch, Arch::X86_64 | Arch::Aarch64) { (1, 0) } else { (0, 2) };
+            assert_eq!(vector_fmas(&m, "small"), small, "small on {}", arch.name());
+            assert_eq!(vector_fmas(&m, "kept"), (0, 0), "kept on {}", arch.name());
+        }
+    }
+    let m = compile_contract(src, Arch::X86_64, Level::O2, FpContract::Off).unwrap();
+    assert_eq!(vector_fmas(&m, "sum"), (0, 0));
+    // `c - a * b` of vectors: -a * b + c, rounded as the interpreter
+    // computes `fmuladd` (in two operations), the sign of a zero that of the
+    // difference.
+    let m = compile(
+        "typedef double d2 __attribute__((vector_size(16)));
+int main(void) {
+    volatile double x = 2, y = 3, z = 6;
+    d2 a = {x, 1.5}, b = {y, 2}, c = {z, 0.25};
+    d2 r = c - a * b;
+    return (1 / r[0] > 0) + 2 * (r[1] == -2.75);
+}",
+        Arch::X86_64,
+        Level::O0,
+    );
+    assert_eq!(ryvex_ir::interp::run(&m, "main", &[], 1_000_000).unwrap().code, 3);
 }
 
 fn compile_contract(src: &str, arch: Arch, level: Level, contract: FpContract) -> Result<Module, String> {

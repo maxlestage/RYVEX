@@ -1008,11 +1008,11 @@ fn roundings_minimum_and_modf() {
     assert_eq!(vectors, 2, "{main}");
 }
 
-/// `llvm.fma` is the `fma` of the IR, rounded once, of scalars and lane by
-/// lane of vectors; `llvm.fmuladd` its `fmuladd` (on a vector of the IR, a
-/// multiplication then an addition of the vectors). Neither calls the C
-/// library in the module: the backend whose target has no instruction
-/// does.
+/// `llvm.fma` is the `fma` of the IR, rounded once, of scalars and of
+/// vectors whole, lane by lane; `llvm.fmuladd` its `fmuladd`, of vectors
+/// whole too (`llvm.fmuladd.v4f64`, as clang vectorizes `a * b + c`).
+/// Neither calls the C library in the module: the backend whose target has
+/// no instruction does.
 #[test]
 fn fused_multiplication_additions() {
     let text = r#"
@@ -1021,6 +1021,8 @@ declare float @llvm.fma.f32(float, float, float)
 declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
 declare double @llvm.fmuladd.f64(double, double, double)
 declare <2 x double> @llvm.fmuladd.v2f64(<2 x double>, <2 x double>, <2 x double>)
+declare <4 x double> @llvm.fmuladd.v4f64(<4 x double>, <4 x double>, <4 x double>)
+declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>)
 
 define double @f(double %a, double %b, double %c) {
   %r = call double @llvm.fma.f64(double %a, double %b, double %c)
@@ -1044,12 +1046,24 @@ define i32 @main() {
   %w = call <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 2.0, double 3.0>, <2 x double> <double 3.0, double 3.0>, <2 x double> <double 1.0, double 1.0>)
   %w1 = extractelement <2 x double> %w, i64 1
   %ok6 = fcmp oeq double %w1, 10.0
+  %z = call <4 x double> @llvm.fmuladd.v4f64(<4 x double> <double 2.0, double 3.0, double 4.0, double 5.0>, <4 x double> <double 3.0, double 3.0, double 3.0, double 3.0>, <4 x double> <double 1.0, double 1.0, double 1.0, double 1.0>)
+  %z3 = extractelement <4 x double> %z, i64 3
+  %ok7 = fcmp oeq double %z3, 16.0
+  %s = call <8 x float> @llvm.fma.v8f32(<8 x float> <float 0x3FF0000020000000, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 2.0>, <8 x float> <float 0x3FEFFFFFC0000000, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 3.0>, <8 x float> <float -1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 1.0>)
+  %s0 = extractelement <8 x float> %s, i64 0
+  %bs = bitcast float %s0 to i32
+  %ok8 = icmp eq i32 %bs, -1468006400
+  %s7 = extractelement <8 x float> %s, i64 7
+  %ok9 = fcmp oeq float %s7, 7.0
   %a1 = and i1 %ok1, %ok2
   %a2 = and i1 %a1, %ok3
   %a3 = and i1 %a2, %ok4
   %a4 = and i1 %a3, %ok5
   %a5 = and i1 %a4, %ok6
-  %r = zext i1 %a5 to i32
+  %a6 = and i1 %a5, %ok7
+  %a7 = and i1 %a6, %ok8
+  %a8 = and i1 %a7, %ok9
+  %r = zext i1 %a8 to i32
   ret i32 %r
 }
 "#;
@@ -1058,7 +1072,13 @@ define i32 @main() {
     let printed = m.to_string();
     assert!(printed.contains(":f64 = fma v") && printed.contains(":f32 = fma v"), "{printed}");
     assert!(printed.contains(":f64 = fmuladd v"), "{printed}");
-    assert!(!printed.contains("call @fma"), "{printed}");
+    for vector in [":f64x2 = fma v", ":f64x2 = fmuladd v", ":f64x4 = fmuladd v", ":f32x8 = fma v"] {
+        assert!(printed.contains(vector), "{vector}: {printed}");
+    }
+    assert!(!printed.contains("call @fma") && !printed.contains("vfmul"), "{printed}");
+    // On AArch64, those of 16 bytes (NEON).
+    let printed = ryvex_llvm::import(text, Arch::Aarch64).unwrap().to_string();
+    assert!(printed.contains(":f64x2 = fmuladd v") && printed.contains(":f64x2 = fma v"), "{printed}");
 }
 
 /// What a load or a store says of the alignment of its address: kept for

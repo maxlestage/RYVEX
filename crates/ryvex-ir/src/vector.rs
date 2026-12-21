@@ -145,6 +145,14 @@ pub fn unary(op: UnOp, t: Type, a: Bits) -> Bits {
     from_lanes(l, (0..t.lanes()).map(|i| bits_of(l, op.round(l.ty(), float_of(l, lane(a, l, i))))))
 }
 
+/// What a multiplication-addition ([`Inst::Fma`]) gives on vectors of
+/// floats of type `t`: `op` on each lane, `fma` rounded once.
+pub fn fma(op: FmaOp, t: Type, a: Bits, b: Bits, c: Bits) -> Bits {
+    let l = t.lane().expect("a vector");
+    let at = |x: Bits, i| float_of(l, lane(x, l, i));
+    from_lanes(l, (0..t.lanes()).map(|i| bits_of(l, op.eval(l.ty(), at(a, i), at(b, i), at(c, i)))))
+}
+
 /// What [`Inst::VIcmp`] gives on vectors of type `t`.
 pub fn icmp(c: ICond, t: Type, a: Bits, b: Bits) -> Bits {
     let l = t.lane().expect("a vector");
@@ -423,6 +431,13 @@ pub fn scalarize(f: &Function) -> Result<Function> {
                     let xa = get_lanes(&mut g, &lanes, a, &mut entry_consts);
                     xa.iter().map(|&y| add(&mut g, &mut out, Inst::Unary(op, y), Some(l.ty()))).collect()
                 }
+                Inst::Fma(op, a, x, c) => {
+                    let l = vt.expect("a vector").lane().expect("a vector");
+                    let [xa, xx, xc] = [a, x, c].map(|y| get_lanes(&mut g, &lanes, y, &mut entry_consts));
+                    (0..xa.len())
+                        .map(|i| add(&mut g, &mut out, Inst::Fma(op, xa[i], xx[i], xc[i]), Some(l.ty())))
+                        .collect()
+                }
                 Inst::VSplat(x) => vec![x; vt.expect("a vector").lanes() as usize],
                 Inst::VExtract(a, k) => {
                     let x = get_lanes(&mut g, &lanes, a, &mut entry_consts)[k as usize];
@@ -524,9 +539,9 @@ pub fn scalarize(f: &Function) -> Result<Function> {
 /// half, which is asked of `native` in its turn ([`halves_of`]). `native`
 /// is asked of the operations ([`Inst::VBin`], [`Inst::VIcmp`],
 /// [`Inst::VFcmp`], [`Inst::VShuffle`], the roundings of vectors
-/// ([`Inst::Unary`]), the conversions of vectors but `bitcast`, and
-/// [`Inst::VSplat`] of a vector of 32 bytes), with the type of their
-/// result.
+/// ([`Inst::Unary`]), their multiplication-additions ([`Inst::Fma`]), the
+/// conversions of vectors but `bitcast`, and [`Inst::VSplat`] of a vector
+/// of 32 bytes), with the type of their result.
 pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool) -> bool {
     let mut changed = false;
     for b in 0..f.blocks.len() {
@@ -540,7 +555,7 @@ pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool)
             };
             let candidate = match inst {
                 Inst::VBin(..) | Inst::VIcmp(..) | Inst::VFcmp(..) | Inst::VShuffle(..) => true,
-                Inst::Unary(..) => ty.is_vector(),
+                Inst::Unary(..) | Inst::Fma(..) => ty.is_vector(),
                 Inst::Cast(op, a) => op != CastOp::Bitcast && ty.is_vector() && f.ty(a).is_some_and(Type::is_vector),
                 Inst::VSplat(_) => ty.is_wide(),
                 _ => false,
@@ -588,6 +603,16 @@ pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool)
                     xa.iter()
                         .map(|&y| {
                             let r = f.add_inst(Inst::Unary(op, y), Some(l.ty()));
+                            out.push(r);
+                            r
+                        })
+                        .collect()
+                }
+                Inst::Fma(op, a, x, c) => {
+                    let [xa, xx, xc] = [a, x, c].map(|y| extract(f, &mut out, y));
+                    (0..xa.len())
+                        .map(|i| {
+                            let r = f.add_inst(Inst::Fma(op, xa[i], xx[i], xc[i]), Some(l.ty()));
                             out.push(r);
                             r
                         })
@@ -709,6 +734,10 @@ fn by_halves(
         Inst::Unary(op, a) => {
             let xa = both(a);
             [Inst::Unary(op, xa[0]), Inst::Unary(op, xa[1])]
+        }
+        Inst::Fma(op, a, x, c) => {
+            let [xa, xx, xc] = [both(a), both(x), both(c)];
+            [Inst::Fma(op, xa[0], xx[0], xc[0]), Inst::Fma(op, xa[1], xx[1], xc[1])]
         }
         Inst::VSplat(x) => [Inst::VSplat(x), Inst::VSplat(x)],
         Inst::VShuffle(a, c, picks) => {
@@ -869,6 +898,7 @@ pub fn split(f: &Function, target: &str) -> Result<Function> {
                 | Inst::VSplat(_)
                 | Inst::VShuffle(..)
                 | Inst::Unary(..)
+                | Inst::Fma(..)
                 | Inst::Cast(..) => {
                     let mut operands = vec![];
                     inst.for_each_arg(|a| operands.push(a));

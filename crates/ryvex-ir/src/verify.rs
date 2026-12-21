@@ -550,7 +550,11 @@ impl Checker<'_> {
             }
             Inst::Fma(op, a, b, c) => {
                 let (ta, tb, tc, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(*c)?, self.ty(v)?);
-                want(ta == t && tb == t && tc == t && t.is_float(), &format!("bad {op}: three floats of its type"))
+                let float = t.is_float() || t.lane().is_some_and(Lane::is_float);
+                want(
+                    ta == t && tb == t && tc == t && float,
+                    &format!("bad {op}: three floats of its type, or vectors of floats"),
+                )
             }
             Inst::Load(a, _) => {
                 self.ty(v)?;

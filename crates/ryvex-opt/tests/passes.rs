@@ -2362,6 +2362,71 @@ b0:
     assert!(text.contains("vconst [-0.0, 2.0, 2.0, -2.0]") && text.contains("vconst [-1.0, 2.0, 3.0, -3.0]"), "{f}");
 }
 
+/// The multiplication-additions of vector constants are the constant of
+/// their lanes: `fma` rounded once, `fmuladd` where each lane is the same
+/// fused or not; one whose lanes differ so stays, as does one of a NaN. Two
+/// of the same operands are one (GVN).
+#[test]
+fn fold_computes_multiplication_additions_of_vectors() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:f64x2 = vconst [0.1, 2.0]
+  v1:f64x2 = vconst [10.0, 3.0]
+  v2:f64x2 = vconst [-1.0, 1.0]
+  v3:f64x2 = fma v0, v1, v2
+  v4:f64x2 = fmuladd v0, v1, v2
+  v5:f64x2 = vconst [2.0, 3.0]
+  v6:f64x2 = fmuladd v5, v1, v2
+  v7:i64 = iconst 2143289344
+  v8:i32 = trunc v7
+  v9:f32 = bitcast v8
+  v10:f32x4 = vsplat v9
+  v11:f32x4 = vconst [1.0, 2.0, 3.0, 4.0]
+  v12:f32x4 = fmuladd v11, v11, v10
+  v13:f64x2 = vfsub v3, v4
+  v14:f64x2 = vfadd v13, v6
+  v15:f64 = vextract v14, 0
+  v16:f64 = vextract v14, 1
+  v17:f64 = fadd v15, v16
+  v18:i64 = fptosi v17
+  v19:f32 = vextract v12, 1
+  v20:i8 = fcmp une v19, v19
+  v21:i64 = zext v20
+  v22:i64 = add v18, v21
+  ret v22
+}
+",
+        fold::run,
+    );
+    // (5.55e-17 - 0 + 19) + (7 - 7 + 10), then 1 for the NaN: 30.
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 30);
+    let f = main_of(&m);
+    // `fmuladd` of 0.1 * 10 - 1 (0 in two operations) and that of the NaN
+    // are left.
+    assert_eq!(count(f, |i| matches!(i, Inst::Fma(FmaOp::Fused, ..))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Fma(FmaOp::MulAdd, ..))), 2, "{f}");
+    let text = f.to_string();
+    assert!(text.contains("vconst [5.551115123125783e-17, 7.0]") && text.contains("vconst [19.0, 10.0]"), "{f}");
+    let m = apply(
+        "export fn @f(f64x2, f64x2) -> f64x2 {
+b0:
+  v0:f64x2 = param 0
+  v1:f64x2 = param 1
+  v2:f64x2 = fma v0, v1, v1
+  v3:f64x2 = fma v0, v1, v1
+  v4:f64x2 = fmuladd v0, v1, v1
+  v5:f64x2 = vfadd v2, v3
+  v6:f64x2 = vfadd v5, v4
+  ret v6
+}
+",
+        gvn::run,
+    );
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Fma(..))), 2, "{f}");
+}
+
 /// `frint` rounds in the mode of the processor when the program runs: of a
 /// constant with a fraction it stays, of an integer constant (or of
 /// another rounding) it is the value.

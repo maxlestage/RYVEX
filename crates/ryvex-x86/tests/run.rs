@@ -1490,6 +1490,12 @@ fn multiplication_additions_call_the_c_library() {
     // `fmuladd` alone: the products of the file are exact there.
     let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
     check("fmuladd", &fmuladd);
+    // Of vectors, lane by lane: a call per lane of `fma`.
+    let text = include_str!("../../ryvex-ir/tests/fma_vectors.ry-ir");
+    let obj = ryvex_x86::I686.compile(&parse::module(text).unwrap()).unwrap();
+    let called = obj.functions.iter().flat_map(|f| &f.relocs).filter(|r| r.symbol == "fma" || r.symbol == "fmaf");
+    assert_eq!(called.count(), 4 * (2 + 4) + 2 * (4 + 8) + 7 * (2 + 4 + 4 + 8) + 4 + 8);
+    check("fma-vectors", text);
 }
 
 /// The operations of floats read their operands from memory: a load read

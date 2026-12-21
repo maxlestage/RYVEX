@@ -467,7 +467,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 11\0");
+        out.extend_from_slice(b"ryvex-c front-end 12\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -835,7 +835,8 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
                     ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) => add(name),
                     // Called where the target has no fused instruction.
                     ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) => {
-                        add(if f.value_type(v) == ryvex_ir::Type::F32 { "fmaf" } else { "fma" })
+                        let t = f.value_type(v);
+                        add(if t.lane().map_or(t, ryvex_ir::Lane::ty) == ryvex_ir::Type::F32 { "fmaf" } else { "fma" })
                     }
                     _ => {}
                 }

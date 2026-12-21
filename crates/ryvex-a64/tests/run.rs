@@ -473,3 +473,25 @@ fn roundings_of_floats() {
 fn fused_multiplication_additions() {
     check("fma", include_str!("../../ryvex-ir/tests/fma.ry-ir"));
 }
+
+/// The multiplication-additions of vectors of floats, lane by lane: `fmla
+/// v.2d` and `fmla v.4s` (those of 32 bytes by halves), rounded once, with
+/// no call, `fmls` of a negated factor; what the interpreter prints.
+#[test]
+fn fused_multiplication_additions_of_vectors() {
+    use ryvex_codegen::Backend;
+    let text = include_str!("../../ryvex-ir/tests/fma_vectors.ry-ir");
+    let obj = ryvex_a64::A64.compile(&parse::module(text).unwrap()).unwrap();
+    let f = obj.functions.iter().find(|f| f.name == "vectors").unwrap();
+    assert!(!f.relocs.iter().any(|r| r.symbol == "fma" || r.symbol == "fmaf"));
+    let words: Vec<u32> = f.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let count = |word: u32| words.iter().filter(|&&w| w & 0xffe0_fc00 == word).count();
+    // Of each lane: 8 of 16 bytes and 4 of 32 bytes (8 halves) of the
+    // loads, 7 more of 16 bytes and 7 of 32 bytes (14 halves), 2 halves in
+    // the loop; of them, 2 of 16 bytes and 2 of 32 bytes with a negated
+    // factor (`fmls`).
+    for (fmla, fmls) in [(0x4e60_cc00, 0x4ee0_cc00), (0x4e20_cc00, 0x4ea0_cc00)] {
+        assert_eq!((count(fmla), count(fmls)), (8 + 8 + 7 + 14 + 2 - 6, 2 + 4), "{fmla:08x}");
+    }
+    check("fma-vectors", text);
+}

@@ -1,6 +1,7 @@
 //! Vectors of 16 bytes in the registers of Advanced SIMD (NEON), which
-//! every AArch64 has. Only the product of `i64` lanes is made lane by lane
-//! before ([`native`], [`ryvex_ir::vector::expand`]).
+//! every AArch64 has, their multiplication-additions fused (`fmla`). Only
+//! the product of `i64` lanes is made lane by lane before ([`native`],
+//! [`ryvex_ir::vector::expand`]).
 
 use super::*;
 use ryvex_ir::{Function, Lane};
@@ -45,6 +46,10 @@ const FADD: u32 = 0x4e20_d400;
 const FSUB: u32 = 0x4ea0_d400;
 const FMUL: u32 = 0x6e20_dc00;
 const FDIV: u32 = 0x6e20_fc00;
+/// `fmla vd.4s, vn.4s, vm.4s`: `vd += vn * vm`, rounded once; `fmls`:
+/// `vd -= vn * vm`.
+const FMLA: u32 = 0x4e20_cc00;
+const FMLS: u32 = 0x4ea0_cc00;
 const FCMEQ: u32 = 0x4e20_e400;
 const FCMGE: u32 = 0x6e20_e400;
 const FCMGT: u32 = 0x6ea0_e400;
@@ -262,6 +267,17 @@ impl Lower<'_> {
                         }
                     }
                 }
+            }
+            // `fmla`, into a copy of the addend: both operations, fused
+            // where the target has the instruction, which every AArch64
+            // has; `fmls` of a negated factor.
+            I::Fma(..) => {
+                let ([a, b, c], neg_product, _) = ryvex_codegen::fma::operands(f, v, &self.fused);
+                let (ra, rb, rc, d) = (self.reg(a), self.reg(b), self.reg(c), self.reg(v));
+                let lane = t.and_then(Type::lane).expect("a vector");
+                let word = if neg_product { FMLS } else { FMLA };
+                self.e(Inst::MovV { dst: d, src: rc });
+                self.e(Inst::NeonTied { word: word | size(lane), dst: d, src: ra, b: Some(rb) })
             }
             // `frintm v.4s`...: every rounding has its instruction.
             I::Unary(op, a) => {

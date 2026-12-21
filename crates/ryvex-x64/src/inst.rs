@@ -688,9 +688,12 @@ pub enum Inst {
     /// src + dst`; `vfmadd213sd`: A9, `dst = a * dst + src`; then `+ 2` for
     /// `vfmsub`, the sum less the addend, `+ 4` for `vfnmadd`, the product
     /// negated, `+ 6` for `vfnmsub`, both), rounded once. `dst` is read.
+    /// `vector`: on every lane of a vector, of 16 bytes or (`Some(true)`)
+    /// of 32 (`vfmadd231pd`, the opcode less one), else on the low float.
     Fma {
         op: u8,
         double: bool,
+        vector: Option<bool>,
         dst: Reg,
         a: Reg,
         src: Reg,
@@ -702,6 +705,7 @@ pub enum Inst {
     FmaMem {
         op: u8,
         double: bool,
+        vector: Option<bool>,
         dst: Reg,
         a: Reg,
         base: Reg,
@@ -1039,6 +1043,8 @@ impl Inst {
             self,
             Inst::Vex { wide: true, .. }
                 | Inst::VexMem { wide: true, .. }
+                | Inst::Fma { vector: Some(true), .. }
+                | Inst::FmaMem { vector: Some(true), .. }
                 | Inst::VexShift { wide: true, .. }
                 | Inst::VOnes { wide: true, .. }
                 | Inst::MovY { .. }
@@ -2765,13 +2771,16 @@ impl Asm {
             Inst::VFAlu { op, double, dst, a, src } => {
                 self.vex_op(Sse::of(Asm::fp(*double), *op as u8), xmm(*dst), Some(xmm(*a)), xmm(*src))
             }
-            Inst::Fma { op, double, dst, a, src } => {
-                let op = Sse { w: *double, ..Sse::m38(*op) };
-                self.vex_op(op, xmm(*dst), Some(xmm(*a)), xmm(*src))
+            Inst::Fma { op, double, vector, dst, a, src } => {
+                let op = Sse { w: *double, ..Sse::m38(*op - vector.is_some() as u8) };
+                let (reg, rm) = (xmm(*dst), xmm(*src));
+                self.vex(op, *vector == Some(true), reg, Some(xmm(*a)), rm);
+                self.b(op.op);
+                self.modrm_rr(reg, rm)
             }
-            Inst::FmaMem { op, double, dst, a, base, index, off } => {
-                let op = Sse { w: *double, ..Sse::m38(*op) };
-                self.vex_mem_v(op, false, xmm(*dst), Some(xmm(*a)), *base, *index, *off)
+            Inst::FmaMem { op, double, vector, dst, a, base, index, off } => {
+                let op = Sse { w: *double, ..Sse::m38(*op - vector.is_some() as u8) };
+                self.vex_mem_v(op, *vector == Some(true), xmm(*dst), Some(xmm(*a)), *base, *index, *off)
             }
             Inst::VCmpF { double, dst, a, b, pred } => {
                 self.vex_op(Sse::of(Asm::fp(*double), 0xc2), xmm(*dst), Some(xmm(*a)), xmm(*b));
@@ -3975,22 +3984,39 @@ mod tests {
         assert_eq!(falu(FOp::Min, false, x(9), x(2), x(10)), [0xc4, 0x41, 0x6a, 0x5d, 0xca]);
         // vfmadd231sd xmm0, xmm1, xmm2 / vfmadd213ss xmm9, xmm2, xmm10 / vfnmadd231sd xmm3, xmm12, xmm1 /
         // vfmsub213sd xmm1, xmm1, xmm15
-        let fma = |op, double, dst, a, src| code(true, Inst::Fma { op, double, dst, a, src });
+        let fma = |op, double, dst, a, src| code(true, Inst::Fma { op, double, vector: None, dst, a, src });
         assert_eq!(fma(0xb9, true, x(0), x(1), x(2)), [0xc4, 0xe2, 0xf1, 0xb9, 0xc2]);
         assert_eq!(fma(0xa9, false, x(9), x(2), x(10)), [0xc4, 0x42, 0x69, 0xa9, 0xca]);
         assert_eq!(fma(0xbd, true, x(3), x(12), x(1)), [0xc4, 0xe2, 0x99, 0xbd, 0xd9]);
         assert_eq!(fma(0xab, true, x(1), x(1), x(15)), [0xc4, 0xc2, 0xf1, 0xab, 0xcf]);
+        // On vectors: vfmadd231pd ymm0, ymm1, ymm2 / vfmadd213ps xmm9, xmm2, xmm10 /
+        // vfnmadd231pd xmm3, xmm12, xmm1
+        let packed =
+            |op, double, wide, dst, a, src| code(true, Inst::Fma { op, double, vector: Some(wide), dst, a, src });
+        assert_eq!(packed(0xb9, true, true, x(0), x(1), x(2)), [0xc4, 0xe2, 0xf5, 0xb8, 0xc2]);
+        assert_eq!(packed(0xa9, false, false, x(9), x(2), x(10)), [0xc4, 0x42, 0x69, 0xa8, 0xca]);
+        assert_eq!(packed(0xbd, true, false, x(3), x(12), x(1)), [0xc4, 0xe2, 0x99, 0xbc, 0xd9]);
         // vfmadd213sd xmm1, xmm2, [rax + rcx*8 + 16] / vfnmadd231ss xmm9, xmm3, [r12 + 4] /
         // vfmadd132sd xmm0, xmm11, [rsp + 8]
         let r = Reg::phys;
-        let mem =
-            |op, double, dst, a, base, index, off| code(true, Inst::FmaMem { op, double, dst, a, base, index, off });
+        let mem = |op, double, dst, a, base, index, off| {
+            code(true, Inst::FmaMem { op, double, vector: None, dst, a, base, index, off })
+        };
         assert_eq!(
             mem(0xa9, true, x(1), x(2), r(RAX), Some((r(RCX), 8)), 16),
             [0xc4, 0xe2, 0xe9, 0xa9, 0x4c, 0xc8, 0x10]
         );
         assert_eq!(mem(0xbd, false, x(9), x(3), r(R12), None, 4), [0xc4, 0x42, 0x61, 0xbd, 0x4c, 0x24, 0x04]);
         assert_eq!(mem(0x99, true, x(0), x(11), r(RSP), None, 8), [0xc4, 0xe2, 0xa1, 0x99, 0x44, 0x24, 0x08]);
+        // vfmadd213pd ymm1, ymm2, [rax + rcx*8 + 16] / vfmadd132ps ymm0, ymm11, [rsp + 8]
+        let vmem = |op, double, dst, a, base, index, off| {
+            code(true, Inst::FmaMem { op, double, vector: Some(true), dst, a, base, index, off })
+        };
+        assert_eq!(
+            vmem(0xa9, true, x(1), x(2), r(RAX), Some((r(RCX), 8)), 16),
+            [0xc4, 0xe2, 0xed, 0xa8, 0x4c, 0xc8, 0x10]
+        );
+        assert_eq!(vmem(0x99, false, x(0), x(11), r(RSP), None, 8), [0xc4, 0xe2, 0x25, 0x98, 0x44, 0x24, 0x08]);
         // vcmpltsd xmm0, xmm0, xmm1 / vcmplesd xmm3, xmm12, xmm9 / vcmpeqss xmm11, xmm10, xmm2 /
         // vcmpneqsd xmm1, xmm1, xmm2
         let cmp = |double, dst, a, b, pred| code(true, Inst::VCmpF { double, dst, a, b, pred });
