@@ -417,7 +417,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 7\0");
+        out.extend_from_slice(b"ryvex-c front-end 8\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -670,8 +670,8 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 /// The last step of [`compile_unit`]: the roundings of the C library in
 /// place ([`rounding`]), the optimizer, at the level of the options, for
 /// their target, the sizes of objects and the checks of `_FORTIFY_SOURCE`
-/// ([`fortify`]), the square roots of the C library in place on x86-64
-/// ([`sqrt`]), then the stack protector the options ask
+/// ([`fortify`]), the square roots of the C library in place where the
+/// processor has the instruction ([`sqrt`]), then the stack protector the options ask
 /// for (checked to be one of the target by [`preprocess_unit`]). Each
 /// function asks for it before the optimizer, with what its frame holds,
 /// so that a function that gets arrays by inlining is protected, as clang
@@ -698,8 +698,8 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     // The sizes of the objects `_FORTIFY_SOURCE` checks, and the checks
     // that cannot fail left out, as LLVM does once it has optimized.
     fortify::resolve(&mut c.module, &mut c.variadic, options.opt, options.arch.data_layout(), options.builtins);
-    // The square roots in place, on x86-64 from -O1 on, as clang does.
-    if options.arch == Arch::X86_64 && options.opt != Level::O0 && options.builtins {
+    // The square roots in place from -O1 on, as clang does.
+    if sqrt::in_place(options.arch) && options.opt != Level::O0 && options.builtins {
         let (level, layout) = (options.opt, options.arch.data_layout());
         sqrt::expand(&mut c.module, options.math_errno(), |f| ryvex_opt::optimize_function_for(f, level, layout));
     }

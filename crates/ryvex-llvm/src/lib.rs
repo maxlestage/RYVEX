@@ -147,8 +147,8 @@ pub struct Imported {
     /// (the convention puts the variable ones on the stack). Empty for the
     /// other targets. Sorted by name.
     pub variadic: Vec<(String, usize)>,
-    /// For x86-64: the extensions of the processor every function the
-    /// module defines may use ([`cpu_features`]); the baseline for the
+    /// For x86-64 and i686: the extensions of the processor every function
+    /// the module defines may use ([`cpu_features`]); the baseline for the
     /// other targets.
     pub cpu: ryvex_codegen::cpu::Features,
     /// Whether a function the module defines asks for the stack to be
@@ -177,7 +177,11 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 /// The extensions of the module ([`cpu_features`]) tell how its vectors of
 /// 32 bytes cross calls: in ymm registers with AVX.
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
-    let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
+    let cpu = if matches!(target.arch, Arch::X86_64 | Arch::I686) {
+        cpu_features(module)
+    } else {
+        ryvex_codegen::cpu::Features::BASELINE
+    };
     let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
     let thumb = target.arch == Arch::Armv7 && thumb_mode(module);
     Ok(Imported {

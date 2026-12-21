@@ -486,12 +486,12 @@ fn wasm_program_options(object: bool, arch: ryvex_codegen::Arch, os: ryvex_codeg
 
 /// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
 /// for, in their order (see [`ryvex_codegen::cpu::Features::option`]):
-/// for x86-64 only.
+/// for x86-64 and i686 only.
 fn cpu_of(options: &[String], arch: ryvex_codegen::Arch) -> Result<ryvex_codegen::cpu::Features, String> {
     let mut cpu = ryvex_codegen::cpu::Features::BASELINE;
     for a in options {
-        if arch != ryvex_codegen::Arch::X86_64 {
-            return Err(format!("{a}: the processors of x86-64, not of {}", arch.name()));
+        if !matches!(arch, ryvex_codegen::Arch::X86_64 | ryvex_codegen::Arch::I686) {
+            return Err(format!("{a}: the processors of x86, not of {}", arch.name()));
         }
         cpu = cpu.option(a).expect("an option about the processor")?;
     }

@@ -17,6 +17,11 @@
 //! multiplication-additions of floats are `vfmadd231sd` and its family
 //! rather than calls to `fma` ([`crate::fma`]).
 //!
+//! The same options name the processor of i686 code (whose baseline is
+//! SSE2 too, clang's `pentium4`): its backend computes the roundings of
+//! floats by `roundsd` with SSE4.1 and the multiplication-additions by
+//! `vfmadd231sd` with FMA; its vectors are computed lane by lane.
+//!
 //! What a processor has is per thread ([`with`], [`scoped`]), as the layout
 //! of the code ([`crate::layout`]) and its position ([`crate::pic`]) are;
 //! [`Features::key`] is part of the key of the code kept by an incremental

@@ -1,4 +1,6 @@
-//! 32-bit x86 machine instructions (P6 with SSE2), and their encoding.
+//! 32-bit x86 machine instructions (P6 with SSE2), and their encoding;
+//! with SSE4.1 (`roundsd`) and FMA (`vfmadd231sd`, in the encoding of VEX)
+//! where the processor of the build has them ([`ryvex_codegen::cpu`]).
 //!
 //! Registers are numbered 0 to 7 for the general ones, in the order of the
 //! encoding (eax, ecx, edx, ebx, esp, ebp, esi, edi), and 8 to 15 for xmm0
@@ -105,6 +107,35 @@ pub enum FOp {
     Div = 0x5e,
     /// The square root of the source.
     Sqrt = 0x51,
+    /// `dst < src ? dst : src`: the source when either is a NaN or both
+    /// are zeros.
+    Min = 0x5d,
+    /// `dst > src ? dst : src`, the same way.
+    Max = 0x5f,
+}
+
+/// The operations on the bits of XMM registers (`andps`...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FLogic {
+    And = 0x54,
+    /// `dst = !dst & src`.
+    AndNot = 0x55,
+    Or = 0x56,
+    Xor = 0x57,
+}
+
+/// A constant of the XMM registers made without memory nor a general
+/// register: all its bits clear (`xorps`), or set (`pcmpeqd`) then
+/// shifted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FMask {
+    /// Zero: `+0.0`.
+    Zero,
+    /// Every bit but the sign bit of a double (`psrlq 1`), of a float
+    /// (`psrld 1`): `andps` with it is the absolute value.
+    Magnitude { double: bool },
+    /// The sign bit alone (`psllq 63`, `pslld 31`): `-0.0`.
+    Sign { double: bool },
 }
 
 /// The size of an access to memory.
@@ -393,12 +424,51 @@ pub enum Inst {
         base: Reg,
         off: i32,
     },
-    /// Flips the sign bit, with a mask built in `tmp` (XMM) through `gp`.
-    FNeg {
-        double: bool,
+    /// A constant made from nothing ([`FMask`]).
+    FMask {
+        mask: FMask,
         dst: Reg,
-        tmp: Reg,
-        gp: Reg,
+    },
+    /// `andps`, `andnps`, `orps`, `xorps`.
+    FLogic {
+        op: FLogic,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `cmpsd` / `cmpss` with predicate `pred` (0 `eq`, 1 `lt`, 2 `le`, 4
+    /// `neq`, which holds for a NaN): `dst` all ones where `dst pred src`,
+    /// else zeros.
+    FCmp {
+        double: bool,
+        pred: u8,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `psllq dst, 32`: the bits of a double whose low half is zero, from
+    /// that half moved in (`movd`).
+    ShiftUp32 {
+        dst: Reg,
+    },
+    /// SSE4.1: `roundsd` / `roundss` of `src` to an integer in `mode` (8
+    /// to the nearest, the even one between two, 9 down, 10 up, 11 toward
+    /// zero, 12 in the mode of the processor), without the exception of an
+    /// inexact result.
+    Round {
+        double: bool,
+        mode: u8,
+        dst: Reg,
+        src: Reg,
+    },
+    /// FMA: `vfmadd231sd dst, a, b` (`vfmadd231ss`): `dst = a * b + dst`,
+    /// rounded once; the product negated (`neg`: `vfnmadd231sd`), the
+    /// addend (`sub`: `vfmsub231sd`), or both (`vfnmsub231sd`).
+    Fma {
+        double: bool,
+        neg: bool,
+        sub: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
     },
     /// `cvtsi2sd` / `cvtsi2ss` from a signed 32-bit integer.
     CvtIF {
@@ -469,6 +539,7 @@ impl MachInst for Inst {
             Inst::Mov { dst, src }
             | Inst::Ext { dst, src, .. }
             | Inst::MovF { dst, src }
+            | Inst::Round { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
             | Inst::MovIF { dst, src }
@@ -482,6 +553,7 @@ impl MachInst for Inst {
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. }
             | Inst::LoadFrame { dst, .. }
+            | Inst::FMask { dst, .. }
             | Inst::FromCall { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::StackAlloc { size, dst, .. } => {
@@ -499,6 +571,8 @@ impl MachInst for Inst {
             | Inst::Cmov { dst, src, .. }
             | Inst::CmovF { dst, src, .. }
             | Inst::FAlu { dst, src, .. }
+            | Inst::FLogic { dst, src, .. }
+            | Inst::FCmp { dst, src, .. }
             | Inst::ShldImm { dst, src, .. } => {
                 f(src, Use);
                 f(dst, UseDef)
@@ -530,7 +604,9 @@ impl MachInst for Inst {
                 f(lo, UseDef);
                 f(hi, UseDef)
             }
-            Inst::ShiftImm { dst, .. } | Inst::Neg { dst } | Inst::Not { dst } => f(dst, UseDef),
+            Inst::ShiftImm { dst, .. } | Inst::Neg { dst } | Inst::Not { dst } | Inst::ShiftUp32 { dst } => {
+                f(dst, UseDef)
+            }
             Inst::Cdq => {
                 f(&mut Reg::phys(EAX), Use);
                 f(&mut Reg::phys(EDX), Def)
@@ -572,10 +648,10 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(EAX), Def);
                 f(&mut Reg::phys(EDX), Def)
             }
-            Inst::FNeg { dst, tmp, gp, .. } => {
-                f(dst, UseDef);
-                f(tmp, Def);
-                f(gp, Def)
+            Inst::Fma { dst, a, b, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(dst, UseDef)
             }
             Inst::PackF64 { dst, lo, hi, tmp } => {
                 f(lo, Use);
@@ -613,9 +689,10 @@ impl MachInst for Inst {
     }
 
     /// A constant: emitted again where it is read rather than kept in a
-    /// register or spilled (`mov r32, imm32`, which leaves the flags).
+    /// register or spilled (`mov r32, imm32`, and the masks of the XMM
+    /// registers, which leave the flags).
     fn remat(&self) -> Option<Inst> {
-        matches!(self, Inst::MovImm { .. }).then(|| self.clone())
+        matches!(self, Inst::MovImm { .. } | Inst::FMask { .. }).then(|| self.clone())
     }
 
     /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` (the flags
@@ -624,6 +701,7 @@ impl MachInst for Inst {
     fn commutes(&self) -> bool {
         match self {
             Inst::FAlu { op, .. } => matches!(op, FOp::Add | FOp::Mul),
+            Inst::FLogic { op, .. } => *op != FLogic::AndNot,
             Inst::Alu { op, .. } => matches!(op, Alu::Add | Alu::And | Alu::Or | Alu::Xor),
             Inst::Imul { .. } => true,
             _ => false,
@@ -1169,14 +1247,46 @@ impl Asm {
             Inst::UcomiMem { double, a, base, off } => {
                 self.sse_mem(double.then_some(0x66), 0x2e, xmm(*a), n(*base), *off)
             }
-            Inst::FNeg { double, dst, tmp, gp } => {
-                self.mov_imm(n(*gp), 0x8000_0000);
-                self.sse(Some(0x66), 0x6e, xmm(*tmp), n(*gp)); // movd tmp, gp
-                if *double {
-                    self.sse(Some(0x66), 0x73, 6, xmm(*tmp)); // psllq tmp, 32
-                    self.b(32);
+            Inst::FMask { mask, dst } => {
+                let d = xmm(*dst);
+                // psrlq / psrld d, 1; psllq d, 63 / pslld d, 31.
+                let shift = match *mask {
+                    FMask::Zero => None,
+                    FMask::Magnitude { double } => Some((if double { 0x73 } else { 0x72 }, 2, 1)),
+                    FMask::Sign { double: true } => Some((0x73, 6, 63)),
+                    FMask::Sign { double: false } => Some((0x72, 6, 31)),
+                };
+                match shift {
+                    None => self.sse(None, 0x57, d, d), // xorps
+                    Some((op, ext, bits)) => {
+                        self.sse(Some(0x66), 0x76, d, d); // pcmpeqd
+                        self.sse(Some(0x66), op, ext, d);
+                        self.b(bits);
+                    }
                 }
-                self.sse(None, 0x57, xmm(*dst), xmm(*tmp)); // xorps
+            }
+            Inst::FLogic { op, dst, src } => self.sse(None, *op as u8, xmm(*dst), xmm(*src)),
+            Inst::FCmp { double, pred, dst, src } => {
+                self.sse(Some(Asm::fp(*double)), 0xc2, xmm(*dst), xmm(*src));
+                self.b(*pred);
+            }
+            Inst::ShiftUp32 { dst } => {
+                self.sse(Some(0x66), 0x73, 6, xmm(*dst)); // psllq dst, 32
+                self.b(32);
+            }
+            Inst::Round { double, mode, dst, src } => {
+                self.b(0x66);
+                self.rr(&[0x0f, 0x3a, if *double { 0x0b } else { 0x0a }], xmm(*dst), xmm(*src));
+                self.b(*mode);
+            }
+            Inst::Fma { double, neg, sub, dst, a, b } => {
+                // VEX of three bytes: R, X, B clear (inverted), the map
+                // 0F 38; W for the double, vvvv the first factor
+                // (inverted), 128 bits, the prefix 66.
+                self.b(0xc4);
+                self.b(0xe2);
+                self.b(((*double as u8) << 7) | ((!xmm(*a) & 15) << 3) | 1);
+                self.rr(&[0xb9 | (*neg as u8) << 2 | (*sub as u8) << 1], xmm(*dst), xmm(*b));
             }
             Inst::CvtIF { double, dst, src } => {
                 self.sse(None, 0x57, xmm(*dst), xmm(*dst)); // xorps: no dependency

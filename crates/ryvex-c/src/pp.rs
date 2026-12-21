@@ -275,8 +275,8 @@ const QUAD_MACROS: [(&str, &str); 13] = [
     ("__DECIMAL_DIG__", "36"),
 ];
 
-/// The macros defined before any file, for a target, and on x86-64 for
-/// the processor of the thread ([`ryvex_codegen::cpu`]).
+/// The macros defined before any file, for a target, and on x86-64 and
+/// i686 for the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
     let (arch, os) = (target.arch, target.os);
     // The Microsoft compiler only defines `__STDC__` when it refuses its
@@ -913,9 +913,11 @@ pub fn predefined(target: Target) -> String {
                 s.push_str("#define _M_ARM64 1\n");
             }
         }
-        // The P6 generation with SSE2, which the backend computes floats with.
-        Arch::I686 => s.push_str(
-            "#define __i386__ 1
+        // The P6 generation with SSE2, which the backend computes floats
+        // with, and the extensions the code is for, as on x86-64.
+        Arch::I686 => {
+            s.push_str(
+                "#define __i386__ 1
 #define __i386 1
 #define __i686__ 1
 #define __i686 1
@@ -924,7 +926,11 @@ pub fn predefined(target: Target) -> String {
 #define __SSE_MATH__ 1
 #define __SSE2_MATH__ 1
 ",
-        ),
+            );
+            for m in ryvex_codegen::cpu::current().macros() {
+                s.push_str(&format!("#define {m} 1\n"));
+            }
+        }
         Arch::Riscv32 => s.push_str(
             "#define __riscv 1
 #define __riscv_xlen 32

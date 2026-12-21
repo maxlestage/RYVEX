@@ -1,7 +1,8 @@
 //! The square roots of the C library computed in place, as clang computes
-//! them on x86-64 from -O1 on: a call to `sqrt` or `sqrtf` (or to
-//! `__builtin_sqrt`, `__builtin_sqrtf`) becomes the instruction of the
-//! processor (`sqrtsd`, `vsqrtsd` with AVX).
+//! them from -O1 on where the processor has the instruction ([`in_place`]):
+//! a call to `sqrt` or `sqrtf` (or to `__builtin_sqrt`, `__builtin_sqrtf`)
+//! becomes the instruction of the processor (`sqrtsd` on x86-64 and i686,
+//! `fsqrt` on AArch64, `fsqrt.d` on RISC-V, `vsqrt.f64` on ARMv7...).
 //!
 //! With `errno` set by the functions of mathematics (`-fmath-errno`, the
 //! default on Linux and Windows, as with clang), `sqrt` of a negative
@@ -18,7 +19,21 @@
 //! are optimized again, without the call that the optimizer had to take
 //! for a write to memory.
 
+use ryvex_codegen::Arch;
 use ryvex_ir::{BinOp, CastOp, FCond, Function, Inst, Module, Term, Type, UnOp, Value};
+
+/// Whether the square roots of an architecture are computed in place:
+/// where its processor has the instruction, as clang 21 does, not on
+/// WebAssembly (whose C library is not that of a system) nor on 32-bit
+/// ARM without VFP ([`ryvex_codegen::arm`]), whose floats the functions of
+/// the run-time ABI compute.
+pub fn in_place(arch: Arch) -> bool {
+    match arch {
+        Arch::Wasm32 => false,
+        Arch::Armv7 => ryvex_codegen::arm::current().vfp,
+        _ => true,
+    }
+}
 
 /// The calls to the square roots of the C library in the module, when it
 /// does not define them itself: those whose operand cannot be below zero
@@ -215,5 +230,18 @@ b0:
         expand(&mut m, false, |_| {});
         assert!(insts(&m.functions[0]).iter().any(|i| i.contains("Call(\"sqrt\"")));
         assert!(!insts(&m.functions[1]).iter().any(|i| i.contains("Call")));
+    }
+
+    /// Where the processor has the instruction, as clang 21: not on
+    /// WebAssembly, nor on 32-bit ARM without VFP.
+    #[test]
+    fn the_architectures_that_compute_them_in_place() {
+        use ryvex_codegen::arm::{Level, Profile};
+        for arch in [Arch::X86_64, Arch::I686, Arch::Aarch64, Arch::Riscv64, Arch::Riscv32, Arch::S390x, Arch::Armv7] {
+            assert!(in_place(arch), "{arch:?}");
+        }
+        assert!(!in_place(Arch::Wasm32));
+        let soft = Profile { level: Level::V5te, vfp: false, hard_float: false };
+        assert!(!ryvex_codegen::arm::with(soft, || in_place(Arch::Armv7)));
     }
 }

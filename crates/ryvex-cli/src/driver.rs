@@ -1111,19 +1111,19 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     Ok(line)
 }
 
-/// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
-/// for, in their order; ryvex-c predefines the macros clang defines for
-/// them (`__SSE4_1__`, `__AVX__`...) for the processor of the thread
-/// ([`ryvex_c::pp::predefined`]), before the `-D` and `-U`. For i686 they
-/// are accepted with no effect (its backend computes the vectors lane by
-/// lane), for the other architectures `-march=` too (32-bit ARM reads it
-/// for its version, [`arm_profile`]), and the extensions of x86-64 refused.
+/// The extensions of x86-64 and i686 that `-march=`, `-msse4.1`,
+/// `-mno-avx`... ask for, in their order; ryvex-c predefines the macros
+/// clang defines for them (`__SSE4_1__`, `__AVX__`...) for the processor of
+/// the thread ([`ryvex_c::pp::predefined`]), before the `-D` and `-U`. The
+/// backend of i686 uses SSE4.1 and FMA for its floats (it computes the
+/// vectors lane by lane). For the other architectures `-march=` is
+/// accepted (32-bit ARM reads it for its version, [`arm_profile`]), and the
+/// extensions of x86 refused.
 fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, String> {
     let mut cpu = Features::BASELINE;
     for a in options {
         match o.arch {
-            Arch::X86_64 => cpu = cpu.option(a).expect("an option about the processor")?,
-            Arch::I686 => {}
+            Arch::X86_64 | Arch::I686 => cpu = cpu.option(a).expect("an option about the processor")?,
             _ if a.starts_with("-march=") => {}
             arch => return Err(format!("{a}: an extension of x86-64, which {} does not have", arch.name())),
         }
@@ -1516,7 +1516,14 @@ mod tests {
         let arm = ["--target=aarch64-linux-gnu", "-c", "a.c"];
         assert_eq!(parse(args(&[&arm[..], &["-march=armv8.2-a"]].concat())).unwrap().cpu, Features::BASELINE);
         assert!(parse(args(&[&arm[..], &["-mavx"]].concat())).unwrap_err().contains("x86-64"));
+        // i686 as x86-64: SSE4.1 and FMA for its floats, the macros of clang.
         let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();
+        assert_eq!(i686.cpu, Features::BASELINE.with(Features::SSE4_2));
+        assert!(predefined(&i686).contains("#define __SSE4_1__ 1"));
+        let i686 = parse(args(&["--target=i686-linux-gnu", "-march=haswell", "-c", "a.c"])).unwrap();
+        assert_eq!(i686.cpu, Features::X86_64_V3);
+        assert!(predefined(&i686).contains("#define __FMA__ 1"));
+        let i686 = parse(args(&["--target=i686-linux-gnu", "-march=pentium4", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
     }

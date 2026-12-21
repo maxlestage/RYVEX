@@ -16,7 +16,12 @@
 //!   once, by an operation of floats after it in its block, is the memory
 //!   operand of that operation (`addsd xmm0, [eax + 8]`), as is one of
 //!   another block that the operations and comparisons reading it read
-//!   again from memory ([`ryvex_codegen::reread`]).
+//!   again from memory ([`ryvex_codegen::reread`]). Their signs (`fneg`,
+//!   and `fabs` and `copysign` as the bits of floats with masks) and their
+//!   choices by a comparison of floats stay in the XMM registers: masks
+//!   made by `pcmpeqd` and a shift, `andps`, `andnps`, `orps`, the mask of
+//!   the comparison (`cmpltsd`), or `minsd` and `maxsd`, as clang computes
+//!   them, rather than general registers and jumps.
 //!
 //! The i386 convention passes every argument on the stack, in 4-byte words
 //! (8 bytes for `i64` and `f64`, low half first), and gives results back in
@@ -26,6 +31,7 @@
 //! an address (`sret`) takes it off the stack itself (`ret 4`).
 
 use crate::inst::*;
+use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
@@ -55,6 +61,74 @@ pub struct Lowered {
 /// not 0.
 pub const UDIVMOD: &str = "__ryvex_i686_udivmod";
 pub const SDIVMOD: &str = "__ryvex_i686_sdivmod";
+
+/// The roundings the processor computes: with SSE4.1, `roundsd` and
+/// `roundss`, which have no mode for `fround`; none in SSE2 alone.
+pub fn native_rounding(op: UnOp, _: Type) -> bool {
+    ryvex_codegen::cpu::current().has(Features::SSE4_1) && round_mode(op).is_some()
+}
+
+/// Whether the multiplication-additions are instructions: `vfmadd231sd`
+/// with FMA.
+pub fn native_fma(_: Type) -> bool {
+    ryvex_codegen::cpu::current().has(Features::FMA)
+}
+
+/// The mode of `roundsd` for a rounding, the exception of an inexact
+/// result left out (`frint` in the mode of the processor, as clang
+/// computes `nearbyint`).
+fn round_mode(op: UnOp) -> Option<u8> {
+    Some(match op {
+        UnOp::FNearest => 8,
+        UnOp::FFloor => 9,
+        UnOp::FCeil => 10,
+        UnOp::FTrunc => 11,
+        UnOp::FRint => 12,
+        _ => return None,
+    })
+}
+
+/// A choice of floats without a jump ([`Lower::float_select`]): an
+/// operation of the two (`minsd x, y`: `x < y ? x : y`), or `t` where the
+/// condition holds, `f` where not, by its mask (`cmpltsd`), `andps`,
+/// `andnps` and `orps`.
+enum FloatSelect {
+    Op(FOp, Value, Value),
+    Mask { cond: Cond, t: Value, f: Value },
+}
+
+/// A condition on floats computed as a mask, in place of the value `at`:
+/// a comparison (`cmpsd` with its predicate, of `x` and `y`), or two
+/// conditions, both holding (`and`) or either (`or`).
+enum Cond {
+    Cmp { at: Value, pred: u8, x: Value, y: Value },
+    Both { at: Value, op: FLogic, a: Box<Cond>, b: Box<Cond> },
+}
+
+/// What a float made of the bits of others is ([`Lower::float_bits`]): an
+/// and of the bits of a float with every bit but its sign or with the sign
+/// alone, or a constant; or two of those or'ed.
+#[derive(Clone, Copy)]
+enum BitsPart {
+    Masked(Value, FMask),
+    Const(u64),
+}
+
+/// The values whose instructions a pattern stands for, each with the one of
+/// them that reads it (`None` for the one the pattern reads).
+type Made = Vec<(Value, Option<Value>)>;
+
+impl Cond {
+    /// The comparisons, and the `and` and `or` of them, that the mask is
+    /// computed in place of, each with the one of them that reads it
+    /// (`None` for the condition of the choice).
+    fn values(&self, reader: Option<Value>) -> Made {
+        match self {
+            Cond::Cmp { at, .. } => vec![(*at, reader)],
+            Cond::Both { at, a, b, .. } => [vec![(*at, reader)], a.values(Some(*at)), b.values(Some(*at))].concat(),
+        }
+    }
+}
 
 fn class(t: Type) -> Class {
     if t.is_float() { Class::Float } else { Class::Int }
@@ -310,6 +384,39 @@ pub fn lower(p: &Prepared, integers: usize) -> Lowered {
                 l.fused[x.index()] = true;
             }
         }
+        // The integers between the floats and a float made of their bits
+        // ([`Lower::float_bits`]), the comparisons of a choice of floats
+        // computed as a mask ([`Lower::float_select`]) and the negations
+        // the multiplication-additions take ([`Lower::negation`]), left
+        // out where nothing else reads them, nor what reads them is made.
+        let mut reads: std::collections::HashMap<Value, Vec<Option<Value>>> = std::collections::HashMap::new();
+        for &v in &data.insts {
+            let made = match (l.float_bits(v), l.float_select(v), f.inst(v)) {
+                (Some((_, made)), ..) => made,
+                (_, Some(FloatSelect::Mask { cond, .. }), _) => cond.values(None),
+                (_, Some(FloatSelect::Op(..)), &I::Select(c, ..)) => vec![(c, None)],
+                (.., &I::Fma(_, a, b, c)) => {
+                    let negated = |x: &Value| matches!(f.inst(*x), I::Unary(UnOp::FNeg, _));
+                    [a, b, c].into_iter().filter(negated).map(|x| (x, None)).collect()
+                }
+                _ => continue,
+            };
+            for (m, reader) in made {
+                reads.entry(m).or_default().push(reader);
+            }
+        }
+        reads.retain(|m, readers| data.insts.contains(m) && p.uses[m.index()] as usize == readers.len());
+        loop {
+            let made: std::collections::HashSet<Value> = reads.keys().copied().collect();
+            let before = made.len();
+            reads.retain(|_, readers| readers.iter().all(|r| r.is_none_or(|r| made.contains(&r))));
+            if reads.len() == before {
+                break;
+            }
+        }
+        for m in reads.keys() {
+            l.fused[m.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -460,6 +567,238 @@ impl Lower<'_> {
     /// The constant of a value of 32 bits or less, as an immediate.
     fn imm(&self, v: Value) -> Option<i32> {
         self.konst(v).map(|x| x as u32 as i32)
+    }
+
+    /// For an operand `x` of a multiplication-addition, the float `x` is
+    /// the negation of, when the multiplication-additions of its block
+    /// alone read it: the instruction negates it ([`Inst::Fma`]).
+    fn negation(&self, x: Value) -> Option<Value> {
+        match *self.p.func.inst(x) {
+            I::Unary(UnOp::FNeg, y) if self.fused[x.index()] => Some(y),
+            _ => None,
+        }
+    }
+
+    /// A float constant of `bits` in `d`: made from nothing when it is a
+    /// mask ([`FMask`]: `+0.0`, `-0.0`), with a `movd` of its high half
+    /// shifted when its low half is zero (`1.0`, `0.5`, `2^52`...),
+    /// otherwise of its two halves.
+    fn fconst(&mut self, double: bool, d: Reg, bits: u64) {
+        let sign = if double { 1 << 63 } else { 1 << 31 };
+        let mask = match bits {
+            0 => Some(FMask::Zero),
+            _ if bits == sign => Some(FMask::Sign { double }),
+            _ => None,
+        };
+        if let Some(mask) = mask {
+            return self.e(Inst::FMask { mask, dst: d });
+        }
+        let g = self.tmp(Class::Int);
+        if !double || bits as u32 == 0 {
+            self.e(Inst::MovImm { dst: g, imm: if double { (bits >> 32) as u32 } else { bits as u32 } });
+            self.e(Inst::MovIF { dst: d, src: g });
+            if double {
+                self.e(Inst::ShiftUp32 { dst: d });
+            }
+            return;
+        }
+        let hi = self.tmp(Class::Int);
+        self.e(Inst::MovImm { dst: g, imm: bits as u32 });
+        self.e(Inst::MovImm { dst: hi, imm: (bits >> 32) as u32 });
+        let tmp = self.tmp(Class::Float);
+        self.e(Inst::PackF64 { dst: d, lo: g, hi, tmp });
+    }
+
+    /// For `v = bitcast w` of a float whose bits `w` are an `and` of the
+    /// bits of a float of its type with every bit but the sign (`fabs` as
+    /// the front-ends write it) or with the sign alone, or an `or` of two
+    /// such (`copysign`), or of one and a constant: the parts, which the
+    /// XMM registers put together with masks ([`Lower::bits_of_floats`]),
+    /// and the integer instructions between them and `v`, each with the
+    /// one of them that reads it (`None` for `w`, which `v` reads).
+    fn float_bits(&self, v: Value) -> Option<(Vec<BitsPart>, Made)> {
+        let f = &self.p.func;
+        let t = f.ty(v)?;
+        let I::Cast(CastOp::Bitcast, w) = *f.inst(v) else { return None };
+        let it = f.ty(w)?;
+        if !matches!(t, Type::F32 | Type::F64) || it.bits() != t.bits() || !it.is_int() {
+            return None;
+        }
+        let double = t == Type::F64;
+        let sign = 1u64 << (it.bits() - 1);
+        let mut made = vec![];
+        let part = |x: Value, reader: Option<Value>, made: &mut Made| -> Option<BitsPart> {
+            match *f.inst(x) {
+                I::Iconst(k) => Some(BitsPart::Const(k & it.mask())),
+                I::Bin(BinOp::And, a, b) => {
+                    let (y, m) = match (f.inst(a), f.inst(b)) {
+                        (_, I::Iconst(m)) => (a, *m & it.mask()),
+                        (I::Iconst(m), _) => (b, *m & it.mask()),
+                        _ => return None,
+                    };
+                    let I::Cast(CastOp::Bitcast, y0) = *f.inst(y) else { return None };
+                    let mask = match m {
+                        _ if m == sign => FMask::Sign { double },
+                        _ if m == !sign & it.mask() => FMask::Magnitude { double },
+                        _ => return None,
+                    };
+                    if f.ty(y0) != Some(t) {
+                        return None;
+                    }
+                    made.extend([(x, reader), (y, Some(x))]);
+                    Some(BitsPart::Masked(y0, mask))
+                }
+                _ => None,
+            }
+        };
+        let parts = match *f.inst(w) {
+            I::Bin(BinOp::Or, p, q) => {
+                made.push((w, None));
+                let parts = vec![part(p, Some(w), &mut made)?, part(q, Some(w), &mut made)?];
+                if parts.iter().all(|x| matches!(x, BitsPart::Const(_))) {
+                    return None;
+                }
+                parts
+            }
+            I::Bin(BinOp::And, ..) => vec![part(w, None, &mut made)?],
+            _ => return None,
+        };
+        Some((parts, made))
+    }
+
+    /// The float `v` of [`Lower::float_bits`]: each part `andps` with its
+    /// mask, then `orps`; the magnitude of one and the sign of the other
+    /// (`copysign`) with one mask, `andps` and `andnps`.
+    fn bits_of_floats(&mut self, v: Value, parts: Vec<BitsPart>) {
+        let double = self.ty(v) == Type::F64;
+        let d = self.reg(v);
+        let mut regs = vec![];
+        let mut magnitude = None;
+        for part in &parts {
+            let r = self.tmp(Class::Float);
+            match *part {
+                BitsPart::Const(bits) => self.fconst(double, r, bits),
+                // The sign of a float after its magnitude: the mask of
+                // the magnitude, `andnps`.
+                BitsPart::Masked(x, FMask::Sign { .. }) if let Some(m) = magnitude => {
+                    let rx = self.reg(x);
+                    self.e(Inst::MovF { dst: r, src: m });
+                    self.e(Inst::FLogic { op: FLogic::AndNot, dst: r, src: rx });
+                }
+                BitsPart::Masked(x, mask) => {
+                    let (rx, m) = (self.reg(x), self.tmp(Class::Float));
+                    self.e(Inst::FMask { mask, dst: m });
+                    self.e(Inst::MovF { dst: r, src: rx });
+                    self.e(Inst::FLogic { op: FLogic::And, dst: r, src: m });
+                    if matches!(mask, FMask::Magnitude { .. }) {
+                        magnitude = Some(m);
+                    }
+                }
+            }
+            regs.push(r);
+        }
+        self.e(Inst::MovF { dst: d, src: regs[0] });
+        if let Some(&r) = regs.get(1) {
+            self.e(Inst::FLogic { op: FLogic::Or, dst: d, src: r });
+        }
+    }
+
+    /// How a choice of floats `v` is computed without a jump: by `minsd`
+    /// or `maxsd` where it chooses the smaller or the greater of the two
+    /// operands of its comparison (`x < y ? x : y`), else by the mask of
+    /// its condition, when that is a comparison of floats of its type, or
+    /// the `and` or the `or` of two. Not when the condition reads a load of
+    /// another block that it would read again from memory
+    /// ([`ryvex_codegen::reread`]).
+    fn float_select(&self, v: Value) -> Option<FloatSelect> {
+        let f = &self.p.func;
+        let I::Select(c, a, b) = *f.inst(v) else { return None };
+        let t = f.ty(v)?;
+        if !matches!(t, Type::F32 | Type::F64) {
+            return None;
+        }
+        if let I::Fcmp(cond, x, y) = *f.inst(c)
+            && f.ty(x) == Some(t)
+            && !self.reread[x.index()]
+            && !self.reread[y.index()]
+        {
+            let op = match cond {
+                FCond::Gt if (a, b) == (x, y) => Some(FloatSelect::Op(FOp::Max, x, y)),
+                FCond::Gt if (a, b) == (y, x) => Some(FloatSelect::Op(FOp::Min, y, x)),
+                FCond::Lt if (a, b) == (x, y) => Some(FloatSelect::Op(FOp::Min, x, y)),
+                FCond::Lt if (a, b) == (y, x) => Some(FloatSelect::Op(FOp::Max, y, x)),
+                _ => None,
+            };
+            if op.is_some() {
+                return op;
+            }
+        }
+        let cond = self.mask_of(c, t, 2)?;
+        Some(FloatSelect::Mask { cond, t: a, f: b })
+    }
+
+    /// The condition `c` as a mask of floats of type `t`, as far as `depth`
+    /// `and` and `or` show it.
+    fn mask_of(&self, c: Value, t: Type, depth: u32) -> Option<Cond> {
+        let f = &self.p.func;
+        match *f.inst(c) {
+            I::Fcmp(cond, x, y) if f.ty(x) == Some(t) && !self.reread[x.index()] && !self.reread[y.index()] => {
+                // `gt` and `ge` as `lt` and `le` of the operands swapped.
+                let (pred, x, y) = match cond {
+                    FCond::Eq => (0, x, y),
+                    FCond::Lt => (1, x, y),
+                    FCond::Le => (2, x, y),
+                    FCond::Ne => (4, x, y),
+                    FCond::Gt => (1, y, x),
+                    FCond::Ge => (2, y, x),
+                };
+                Some(Cond::Cmp { at: c, pred, x, y })
+            }
+            I::Bin(op @ (BinOp::And | BinOp::Or), a, b) if depth > 0 && f.ty(c) == Some(Type::I8) => {
+                let op = if op == BinOp::And { FLogic::And } else { FLogic::Or };
+                let (a, b) = (self.mask_of(a, t, depth - 1)?, self.mask_of(b, t, depth - 1)?);
+                Some(Cond::Both { at: c, op, a: Box::new(a), b: Box::new(b) })
+            }
+            _ => None,
+        }
+    }
+
+    /// The mask of a condition, in a new register.
+    fn mask(&mut self, cond: &Cond, double: bool) -> Reg {
+        match *cond {
+            Cond::Cmp { pred, x, y, .. } => {
+                let (rx, ry, m) = (self.reg(x), self.reg(y), self.tmp(Class::Float));
+                self.e(Inst::MovF { dst: m, src: rx });
+                self.e(Inst::FCmp { double, pred, dst: m, src: ry });
+                m
+            }
+            Cond::Both { op, ref a, ref b, .. } => {
+                let (ma, mb) = (self.mask(a, double), self.mask(b, double));
+                self.e(Inst::FLogic { op, dst: ma, src: mb });
+                ma
+            }
+        }
+    }
+
+    /// A choice of floats of [`Lower::float_select`]: `d = x; minsd d, y`,
+    /// or `d = (m & t) | (!m & f)` of the mask `m` of the condition.
+    fn choose_float(&mut self, v: Value, choice: FloatSelect) {
+        let double = self.ty(v) == Type::F64;
+        match choice {
+            FloatSelect::Op(op, x, y) => {
+                let (rx, ry, d) = (self.reg(x), self.reg(y), self.reg(v));
+                self.e(Inst::MovF { dst: d, src: rx });
+                self.e(Inst::FAlu { op, double, dst: d, src: ry })
+            }
+            FloatSelect::Mask { cond, t, f } => {
+                let m = self.mask(&cond, double);
+                let (rt, rf, d) = (self.reg(t), self.reg(f), self.reg(v));
+                self.e(Inst::MovF { dst: d, src: rt });
+                self.e(Inst::FLogic { op: FLogic::And, dst: d, src: m });
+                self.e(Inst::FLogic { op: FLogic::AndNot, dst: m, src: rf });
+                self.e(Inst::FLogic { op: FLogic::Or, dst: d, src: m })
+            }
+        }
     }
 
     /// A register that is not 0 when the integer `v` is not: `v`, or the
@@ -702,18 +1041,9 @@ impl Lower<'_> {
             }
             I::Fconst(x) => {
                 let d = self.reg(v);
-                if t == Some(Type::F64) {
-                    let bits = x.to_bits();
-                    let (lo, hi) = (self.tmp(Class::Int), self.tmp(Class::Int));
-                    self.e(Inst::MovImm { dst: lo, imm: bits as u32 });
-                    self.e(Inst::MovImm { dst: hi, imm: (bits >> 32) as u32 });
-                    let tmp = self.tmp(Class::Float);
-                    self.e(Inst::PackF64 { dst: d, lo, hi, tmp });
-                } else {
-                    let g = self.tmp(Class::Int);
-                    self.e(Inst::MovImm { dst: g, imm: (x as f32).to_bits() });
-                    self.e(Inst::MovIF { dst: d, src: g });
-                }
+                let double = t == Some(Type::F64);
+                let bits = if double { x.to_bits() } else { (x as f32).to_bits() as u64 };
+                self.fconst(double, d, bits)
             }
             I::Copy(a) => {
                 let t = t.expect("typed");
@@ -727,7 +1057,20 @@ impl Lower<'_> {
                 }
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
-            I::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
+            // FMA: `vfmadd231sd d, a, b` on a copy of the addend, a negated
+            // factor or addend read there alone taken by `vfnmadd231sd`,
+            // `vfmsub231sd`; without FMA, a call or two operations
+            // (`ryvex_codegen::fma`).
+            I::Fma(_, a, b, c) => {
+                let [(a, na), (b, nb), (c, sub)] = [a, b, c].map(|x| match self.negation(x) {
+                    Some(y) => (y, true),
+                    None => (x, false),
+                });
+                let (ra, rb, rc) = (self.reg(a), self.reg(b), self.reg(c));
+                let d = self.reg(v);
+                self.e(Inst::MovF { dst: d, src: rc });
+                self.e(Inst::Fma { double: t == Some(Type::F64), neg: na != nb, sub, dst: d, a: ra, b: rb })
+            }
             I::Unary(op, a) => self.unary(v, op, a),
             I::Icmp(c, a, b) => {
                 let cc = self.compare(c, a, b);
@@ -763,6 +1106,7 @@ impl Lower<'_> {
                 }
             }
             I::Cast(op, a) => self.cast(v, op, a),
+            I::Select(..) if let Some(choice) = self.float_select(v) => self.choose_float(v, choice),
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
                 let rc = self.truth(c);
@@ -1007,16 +1351,22 @@ impl Lower<'_> {
                 self.e(if op == UnOp::Neg { Inst::Neg { dst: d } } else { Inst::Not { dst: d } });
                 self.narrow(d, t)
             }
+            // `xorps` with the sign bit, made from nothing.
             UnOp::FNeg => {
                 self.e(Inst::MovF { dst: d, src: ra });
-                let (tmp, gp) = (self.tmp(Class::Float), self.tmp(Class::Int));
-                self.e(Inst::FNeg { double: t == Type::F64, dst: d, tmp, gp })
+                let m = self.tmp(Class::Float);
+                self.e(Inst::FMask { mask: FMask::Sign { double: t == Type::F64 }, dst: m });
+                self.e(Inst::FLogic { op: FLogic::Xor, dst: d, src: m })
             }
             UnOp::FSqrt => {
                 self.e(Inst::MovF { dst: d, src: ra });
                 self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, src: d })
             }
-            _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),
+            _ => {
+                let mode = round_mode(op).filter(|_| native_rounding(op, t));
+                let mode = mode.expect("the roundings of floats are computed before (`ryvex_codegen::rounding`)");
+                self.e(Inst::Round { double: t == Type::F64, mode, dst: d, src: ra })
+            }
         }
     }
 
@@ -1409,6 +1759,7 @@ impl Lower<'_> {
                     _ => self.mov(d, ra),
                 }
             }
+            CastOp::Bitcast if let Some((parts, _)) = self.float_bits(v) => self.bits_of_floats(v, parts),
             CastOp::Bitcast => match (from, to) {
                 (Type::I64, Type::F64) | (Type::Ptr, Type::F64) => {
                     let (lo, hi) = if from == Type::I64 {

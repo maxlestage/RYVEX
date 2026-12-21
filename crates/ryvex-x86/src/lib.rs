@@ -20,7 +20,10 @@
 //! half and its high half, which the instruction selection ([`lower`])
 //! computes with `adc`, `sbb`, `shld`, `mul`...; its division calls functions
 //! written in the IR ([`helpers`]), added to the module that needs them.
-//! Floats are computed with SSE2, in the XMM registers.
+//! Floats are computed with SSE2, in the XMM registers; with SSE4.1 and FMA
+//! where the build names a processor that has them (`-msse4.1`,
+//! `-march=haswell`: [`ryvex_codegen::cpu`]), the roundings are `roundsd`
+//! and the multiplication-additions `vfmadd231sd`, as clang writes them.
 //!
 //! # The convention
 //!
@@ -194,10 +197,12 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
-    // The roundings of floats the processor has no instruction for (none in SSE2).
-    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
-    // No fused multiplication-addition on i686: `fma` is called.
-    let f = &*ryvex_codegen::fma::expand(f, &|_| false);
+    // The roundings of floats the processor has no instruction for: all
+    // in SSE2, `fround` with SSE4.1 (`roundsd` has no mode for it).
+    let f = &*ryvex_codegen::rounding::expand(f, &lower::native_rounding);
+    // The fused multiplication-additions: `vfmadd231sd` with FMA, else a
+    // call to `fma`.
+    let f = &*ryvex_codegen::fma::expand(f, &lower::native_fma);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
@@ -640,6 +645,94 @@ b4:
             // The frame address stays ebp + 8 in the body.
             assert!(!u.cfi.iter().any(|c| matches!(c.1, Cfi::DefCfaOffset(o) if o > 8)), "{:?}", u.cfi);
         }
+    }
+
+    /// Whether `code` holds `bytes`.
+    fn has(code: &[u8], bytes: &[u8]) -> bool {
+        code.windows(bytes.len()).any(|w| w == bytes)
+    }
+
+    /// The code of a function of the IR, for the processor `cpu`; no call.
+    fn code_for(text: &str, cpu: ryvex_codegen::cpu::Features) -> Vec<u8> {
+        let f = ryvex_ir::parse::function(text).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let compiled = ryvex_codegen::cpu::with(cpu, || compile(&f, false, &|_| false)).unwrap().0;
+        assert!(compiled.relocs.is_empty(), "{:?}", compiled.relocs);
+        compiled.code
+    }
+
+    /// The roundings: `roundsd` with SSE4.1 (`roundsd xmm, xmm, 9` for
+    /// `ffloor`), `fround` added to its half below and truncated; without,
+    /// the sequence of `ryvex_codegen::rounding`, with no call. The
+    /// multiplication-additions: `vfmadd231sd` with FMA (VEX `c4 e2`, W
+    /// set, opcode `b9`) and its family for the negations, a call to `fma`
+    /// without.
+    #[test]
+    fn roundings_and_fma_as_the_processor_has_them() {
+        use ryvex_codegen::cpu::Features;
+        let rounding =
+            |op: &str| format!("fn @r(f64) -> f64 {{\nb0:\n  v0:f64 = param 0\n  v1:f64 = {op} v0\n  ret v1\n}}");
+        let sse41 = Features::BASELINE.with(Features::SSE4_1);
+        let floor = code_for(&rounding("ffloor"), sse41);
+        assert!(floor.windows(6).any(|w| w[..4] == [0x66, 0x0f, 0x3a, 0x0b] && w[4] & 0xc0 == 0xc0 && w[5] == 9));
+        let round = code_for(&rounding("fround"), sse41);
+        assert!(has(&round, &[0x66, 0x0f, 0x3a, 0x0b]) && has(&round, &[0x0f, 0x56]), "orps of the half");
+        for op in ["ffloor", "fceil", "ftrunc", "fnearest", "fround", "frint"] {
+            let code = code_for(&rounding(op), Features::BASELINE);
+            assert!(!has(&code, &[0x0f, 0x3a]), "{op}");
+        }
+        let fma = "fn @m(f64, f64, f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = param 1\n  \
+                   v2:f64 = param 2\n  v3:f64 = fma v0, v1, v2\n  ret v3\n}";
+        let fused = code_for(fma, Features::X86_64_V3);
+        assert!(fused.windows(4).any(|w| w[..2] == [0xc4, 0xe2] && w[2] & 0x87 == 0x81 && w[3] == 0xb9));
+        let called = compile(&ryvex_ir::parse::function(fma).unwrap(), false, &|_| false).unwrap().0;
+        assert!(called.relocs.iter().any(|r| r.symbol == "fma"));
+        // A negated factor read there alone: `vfnmadd231sd` (`bd`), no
+        // `xorps`; a negated addend: `vfmsub231sd` (`bb`).
+        let negated = fma.replace("v3:f64 = fma v0, v1, v2", "v4:f64 = fneg v0\n  v3:f64 = fma v4, v1, v2");
+        let code = code_for(&negated, Features::X86_64_V3);
+        assert!(code.windows(4).any(|w| w[..2] == [0xc4, 0xe2] && w[3] == 0xbd) && !has(&code, &[0x0f, 0x57]));
+        let negated = fma.replace("v3:f64 = fma v0, v1, v2", "v4:f64 = fneg v2\n  v3:f64 = fma v0, v1, v4");
+        let code = code_for(&negated, Features::X86_64_V3);
+        assert!(code.windows(4).any(|w| w[..2] == [0xc4, 0xe2] && w[3] == 0xbb) && !has(&code, &[0x0f, 0x57]));
+    }
+
+    /// `fabs` and `copysign` as the front-ends write them (the bits of the
+    /// floats and masks), the negation, and `fmin` (a choice by `lt`, then
+    /// by `x != x`): in the XMM registers, as clang computes them, with the
+    /// masks made by `pcmpeqd` and a shift: no `movd` to a general register
+    /// nor a jump.
+    #[test]
+    fn signs_and_choices_of_floats_stay_in_the_xmm_registers() {
+        use ryvex_codegen::cpu::Features;
+        let copysign = "fn @c(f64, f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = param 1\n  \
+                        v2:i64 = bitcast v0\n  v3:i64 = iconst 9223372036854775807\n  v4:i64 = and v2, v3\n  \
+                        v5:i64 = bitcast v1\n  v6:i64 = iconst 9223372036854775808\n  v7:i64 = and v5, v6\n  \
+                        v8:i64 = or v4, v7\n  v9:f64 = bitcast v8\n  ret v9\n}";
+        let code = code_for(copysign, Features::BASELINE);
+        // pcmpeqd, psrlq 1, andps, andnps, orps.
+        assert!(has(&code, &[0x66, 0x0f, 0x76]) && has(&code, &[0x66, 0x0f, 0x73]));
+        assert!(has(&code, &[0x0f, 0x54]) && has(&code, &[0x0f, 0x55]) && has(&code, &[0x0f, 0x56]));
+        assert!(!has(&code, &[0x66, 0x0f, 0x7e]), "movd");
+        let fabs = "fn @a(f32) -> f32 {\nb0:\n  v0:f32 = param 0\n  v1:i32 = bitcast v0\n  \
+                    v2:i32 = iconst 2147483647\n  v3:i32 = and v1, v2\n  v4:f32 = bitcast v3\n  ret v4\n}";
+        let code = code_for(fabs, Features::BASELINE);
+        // psrld, andps.
+        assert!(has(&code, &[0x66, 0x0f, 0x72]) && has(&code, &[0x0f, 0x54]));
+        assert!(!has(&code, &[0x66, 0x0f, 0x7e]), "movd");
+        let fmin = "fn @m(f64, f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = param 1\n  \
+                    v2:i8 = fcmp olt v1, v0\n  v3:f64 = select v2, v1, v0\n  v4:i8 = fcmp une v0, v0\n  \
+                    v5:f64 = select v4, v1, v3\n  ret v5\n}";
+        let code = code_for(fmin, Features::BASELINE);
+        // minsd, cmpneqsd (`cmpsd` with the predicate 4), andnps.
+        assert!(has(&code, &[0xf2, 0x0f, 0x5d]) && has(&code, &[0x0f, 0x55]));
+        assert!(code.windows(5).any(|w| w[..3] == [0xf2, 0x0f, 0xc2] && w[4] == 4));
+        let setcc = |code: &[u8]| code.windows(2).any(|w| w[0] == 0x0f && (0x90..0xa0).contains(&w[1]));
+        assert!(!setcc(&code), "a choice by the flags");
+        let neg = "fn @n(f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = fneg v0\n  ret v1\n}";
+        let code = code_for(neg, Features::BASELINE);
+        assert!(has(&code, &[0x66, 0x0f, 0x76]) && has(&code, &[0x0f, 0x57]));
+        assert!(!has(&code, &[0x66, 0x0f, 0x6e]), "movd");
     }
 
     /// Position-independent code: ebx is saved, then set to the address of
