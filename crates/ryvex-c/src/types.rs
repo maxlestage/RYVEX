@@ -36,7 +36,8 @@
 //! pointer they apply to ([`Qualifiers`]). Enumerations are their
 //! underlying integer type. The alignment a name of a type (`typedef`) may
 //! give below that of its type is kept on what a pointer points to
-//! ([`Type::Aligned`]).
+//! ([`Type::Aligned`]); the objects and the members declared with such a
+//! name are aligned as it says ([`Types::named_align`]).
 
 use std::rc::Rc;
 
@@ -94,8 +95,9 @@ pub enum Type {
     /// `Ptr(Aligned(int, 1))` is `u32a *`, and `Ptr(Volatile(Aligned(int,
     /// 1)))` is `volatile u32a *`. Reading or writing through the pointer
     /// gives an lvalue of the type inside, whose accesses say that
-    /// alignment. An object declared with such a name keeps the layout of
-    /// the type inside.
+    /// alignment. An object or a member declared with such a name has the
+    /// type inside, and the alignment of the name beside it
+    /// ([`Member::named_align`], [`Types::named_align`]).
     Aligned(Rc<Type>, u32),
 }
 
@@ -203,6 +205,8 @@ pub struct Field {
     pub volatile: bool,
     /// Its qualifiers, for a debugger.
     pub quals: Qualifiers,
+    /// The alignment the name of its type gives it ([`Member::named_align`]).
+    pub named_align: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,11 +240,25 @@ pub struct Member {
     pub volatile: bool,
     /// Its qualifiers, for a debugger ([`Field::quals`]).
     pub quals: Qualifiers,
+    /// The alignment the name of a type it was declared with gives it in
+    /// place of that of its type, below or above it, 0 for none
+    /// (`typedef unsigned u32a __attribute__((aligned(1)))`: 1, for a
+    /// `u32a` and an array of them): see [`Types::named_align`].
+    pub named_align: u64,
 }
 
 impl Member {
     pub fn new(name: Option<Rc<str>>, ty: Type) -> Member {
-        Member { name, ty, width: None, align: 1, packed: false, volatile: false, quals: Qualifiers::default() }
+        Member {
+            name,
+            ty,
+            width: None,
+            align: 1,
+            packed: false,
+            volatile: false,
+            quals: Qualifiers::default(),
+            named_align: 0,
+        }
     }
 }
 
@@ -620,11 +638,46 @@ impl Types {
     /// not below what the member asks.
     fn member_align(&self, m: &Member, packing: Packing) -> u64 {
         let asked = m.align.max(1);
+        let natural = self.member_type_align(m);
         if self.ms_layout && packing.pack > 0 && !(packing.packed || m.packed) {
-            return self.align(&m.ty).min(packing.pack).max(asked);
+            return natural.min(packing.pack).max(asked);
         }
-        let a = if packing.packed || m.packed { asked } else { self.align(&m.ty).max(asked) };
+        let a = if packing.packed || m.packed { asked } else { natural.max(asked) };
         if packing.pack > 0 { a.min(packing.pack) } else { a }
+    }
+
+    /// The alignment of the type of a member, as the name of its type says
+    /// ([`Types::named_align`]). In the Microsoft layout, as clang lays it
+    /// out, a name only raises the alignment of a scalar member (the
+    /// layout reads the type behind the name, then what the name asks
+    /// above it), while an array of them takes the alignment of the name.
+    fn member_type_align(&self, m: &Member) -> u64 {
+        match m.named_align {
+            0 => self.align(&m.ty),
+            named if self.ms_layout && !m.ty.is_array() => self.align(&m.ty).max(named),
+            named => named,
+        }
+    }
+
+    /// The alignment of an object or a member of type `t` declared with
+    /// the name of a type that gives it `named` (0 for none) in place of
+    /// that of `t`, below or above it: `typedef unsigned u32a
+    /// __attribute__((aligned(1)))` makes a `u32a` and an array of them
+    /// aligned to 1, a member of that type too (structures that hold one
+    /// are laid out so, as GCC and clang lay them out), and its accesses
+    /// say it.
+    pub fn named_align(&self, t: &Type, named: u64) -> u64 {
+        if named == 0 { self.align(t) } else { named }
+    }
+
+    /// The alignment a pointer to an object of type `t` (an element of an
+    /// array declared so) declared with a name of a type that gives it
+    /// `named` ([`Types::named_align`]) says of what it points to
+    /// ([`Type::Aligned`]): `named` when it is below the alignment of `t`,
+    /// a scalar type, else 0.
+    pub fn named_below(&self, t: &Type, named: u64) -> u32 {
+        let scalar = matches!(t, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_));
+        if named != 0 && scalar && named < self.align(t) { named as u32 } else { 0 }
     }
 
     /// Lays out a structure or a union and completes the record `id`.
@@ -666,8 +719,9 @@ impl Types {
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
-            let capped = self.align(&m.ty) < tsize && packing.pack == 0;
-            let Member { name, ty, width, volatile, quals, .. } = m;
+            let type_align = self.member_type_align(&m);
+            let capped = type_align < tsize && packing.pack == 0;
+            let Member { name, ty, width, volatile, quals, named_align, .. } = m;
             if union {
                 bit = 0;
             }
@@ -679,7 +733,7 @@ impl Types {
                     // type, or of `#pragma pack` when that is closer.
                     let step = match packing.pack {
                         _ if tight => 8,
-                        0 if capped => self.align(&ty) * 8,
+                        0 if capped => type_align * 8,
                         0 => unit,
                         pack => unit.min(pack * 8),
                     };
@@ -700,7 +754,15 @@ impl Types {
                     let first = (bit - offset * 8) as u32;
                     readable &= (first + w) as u64 <= unit;
                     let low = if self.big_endian { (unit as u32).saturating_sub(first + w) } else { first };
-                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)), volatile, quals });
+                    fields.push(Field {
+                        name: name.clone(),
+                        ty,
+                        offset,
+                        bits: Some((low, w)),
+                        volatile,
+                        quals,
+                        named_align,
+                    });
                     bit += w as u64;
                     if name.is_some() {
                         align = align.max(talign);
@@ -709,7 +771,7 @@ impl Types {
                 }
                 None => {
                     bit = bit.next_multiple_of(talign * 8);
-                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile, quals });
+                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile, quals, named_align });
                     bit += tsize * 8;
                     align = align.max(talign);
                     natural = natural.max(talign);
@@ -744,7 +806,7 @@ impl Types {
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
-            let Member { name, ty, width, volatile, quals, .. } = m;
+            let Member { name, ty, width, volatile, quals, named_align, .. } = m;
             match width {
                 Some(0) => {
                     if unit.take().is_some() {
@@ -764,17 +826,33 @@ impl Types {
                     {
                         let bit = (tsize * 8 - left) as u32;
                         let bits = Some((bit, w as u32));
-                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile, quals });
+                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile, quals, named_align });
                         unit = Some((usize, left - w));
                         continue;
                     }
                     unit = Some((tsize, tsize * 8 - w));
                     if union {
-                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)), volatile, quals });
+                        fields.push(Field {
+                            name,
+                            ty,
+                            offset: 0,
+                            bits: Some((0, w as u32)),
+                            volatile,
+                            quals,
+                            named_align,
+                        });
                         size = size.max(tsize);
                     } else {
                         let offset = size.next_multiple_of(talign);
-                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)), volatile, quals });
+                        fields.push(Field {
+                            name,
+                            ty,
+                            offset,
+                            bits: Some((0, w as u32)),
+                            volatile,
+                            quals,
+                            named_align,
+                        });
                         size = offset + tsize;
                         align = align.max(talign);
                     }
@@ -782,7 +860,7 @@ impl Types {
                 None => {
                     unit = None;
                     let offset = if union { 0 } else { size.next_multiple_of(talign) };
-                    fields.push(Field { name, ty, offset, bits: None, volatile, quals });
+                    fields.push(Field { name, ty, offset, bits: None, volatile, quals, named_align });
                     size = size.max(offset + tsize);
                     align = align.max(talign);
                 }

@@ -51,6 +51,15 @@ struct pack1_aligned { char a; _Alignas(8) int b; };
 _Pragma("pack(push, 2)") struct pack_operator { char a; long b; }; _Pragma("pack(pop)")
 struct packed_members { char a; int b __attribute__((packed)); char c; long d __attribute__((packed, aligned(2))); };
 struct __attribute__((packed)) packed_bits { char a; int b : 30; char c; };
+
+typedef unsigned u32_1 __attribute__((aligned(1)));
+typedef unsigned short u16_1 __attribute__((aligned(1)));
+typedef long long i64_2 __attribute__((aligned(2)));
+typedef u32_1 u32_1b;
+typedef u32_1 u32_2 __attribute__((aligned(2)));
+typedef unsigned u32_8 __attribute__((aligned(8)));
+typedef double f64_1 __attribute__((aligned(1)));
+typedef void *ptr_1 __attribute__((aligned(1)));
 "#;
 
 /// Structures and unions: (name, members, a member whose offset is probed).
@@ -123,6 +132,20 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ("union", "int a : 3; char b;", "b"),
     ("union", "long long a : 3; char b;", "b"),
     ("union", "char a : 3; short b : 9; char c;", "c"),
+    // Members of names of types aligned below or above their types: so
+    // aligned, but in the Microsoft layout, where a name only raises the
+    // alignment of a scalar; an attribute of a member only raises it.
+    ("struct", "char a; u32_1 b; char c;", "c"),
+    ("struct", "char a; i64_2 b; char c;", "c"),
+    ("struct", "char a; u32_8 b; char c;", "c"),
+    ("struct", "char a; u32_1b b; u32_2 c; char d;", "d"),
+    ("struct", "char a; u32_1 b[3]; char c;", "c"),
+    ("struct", "char a; f64_1 b; ptr_1 c; char d;", "d"),
+    ("struct", "long a; u32_1 b; char c;", "c"),
+    ("struct", "char a; unsigned b __attribute__((aligned(1))); char c;", "c"),
+    ("struct", "char a; u32_1 b : 20; u32_1 c : 30; char d;", "d"),
+    ("struct", "char a[3]; u16_1 b : 12; char c;", "c"),
+    ("union", "char a; u32_1 b;", "b"),
 ];
 
 /// The other probes.
@@ -229,6 +252,17 @@ const PROBES: &[&str] = &[
     "_Alignof(v4sf_32)",
     "sizeof((v4sf){1} == (v4sf){2})",
     "sizeof(v4sf[3])",
+    // Names of scalar types aligned below or above their types.
+    "_Alignof(u32_1)",
+    "_Alignof(u32_1[3])",
+    "sizeof(u32_1[3])",
+    "_Alignof(u16_1)",
+    "_Alignof(i64_2)",
+    "_Alignof(u32_1b)",
+    "_Alignof(u32_2)",
+    "_Alignof(u32_8)",
+    "_Alignof(f64_1)",
+    "_Alignof(ptr_1)",
     // Signs.
     "(char)-1 < 0",
     "(wchar_t)-1 < 0",

@@ -2,9 +2,11 @@
    16, 32 and 64 bits, floats, doubles and pointers read and written at odd
    places, in globals, in locals, through pointers, in arrays of such
    structures, in a structure aligned to 2, through `#pragma pack`, in
-   bit-fields, volatile, by compound assignments and by copies; and through
+   bit-fields, volatile, by compound assignments and by copies; through
    pointers to names of types aligned below their types, as zstd reads
-   memory. A processor that refuses a misaligned access (SPARC64, MIPS64,
+   memory, and in the objects and the members declared with such names,
+   which are aligned as the names say (structures that hold them are laid
+   out so). A processor that refuses a misaligned access (SPARC64, MIPS64,
    ARM before ARMv7) stops the program where the compiler does not split
    it. Needs no C library. */
 #include "free.h"
@@ -229,6 +231,62 @@ __attribute__((noinline)) static u64 sum_any(const u32_any *p, int n) {
     return s;
 }
 
+/* Members of those names, aligned as the names say: the structure is
+   aligned to 1, its members are at 1, 5, 7, 15... and its arrays of them at
+   any place too. A name may raise the alignment as well. */
+struct named_members {
+    char c;
+    u32_any u;
+    u16_any h;
+    u64_any l;
+    double_any d;
+    char t;
+    u32_any a[3];
+};
+
+typedef unsigned u32_wide __attribute__((aligned(8)));
+struct wide_member { char c; u32_wide w; };
+
+/* Bit-fields of such a name start at any byte. */
+struct named_bits { char a; u32_any b : 20; u32_any c : 30; char d; };
+
+/* Variables of those names: aligned to 1 between bytes, as is a variable
+   an attribute aligns below its type. */
+static char named_pad1 = 1;
+static u32_any named_g = 0x11223344u;
+static char named_pad2 = 2;
+static u64_any named_g64 = 0x0102030405060708ULL;
+static char named_pad3 = 3;
+static u32_any named_garr[5] = {10, 20, 30, 40, 50};
+static char named_pad4 = 4;
+static unsigned named_attr __attribute__((aligned(1))) = 77;
+static struct named_members named_gm = {1, 0x01020304u, 0x0506, 0x0708090a0b0c0d0eULL, 2.5, 3, {7, 8, 9}};
+static struct named_members named_gms[3];
+
+__attribute__((noinline)) static u64 read_named(const struct named_members *m) {
+    u64 x = m->u + ((u64)m->h << 32);
+    x ^= m->l ^ double_bits(m->d) ^ (u64)(unsigned char)m->c ^ ((u64)(unsigned char)m->t << 56);
+    return x + ((u64)(m->a[0] + m->a[1] * 3 + m->a[2] * 5) << 8);
+}
+
+__attribute__((noinline)) static void write_named(struct named_members *m, int k) {
+    m->c = (char)k;
+    m->u = 0x89abcdefu + (unsigned)k;
+    m->h = (unsigned short)(0x1357 * (k + 1));
+    m->l = 0x1122334455667788ULL ^ (u64)k;
+    m->d = 0.5 * k - 3;
+    m->t = (char)(k + 1);
+    for (int i = 0; i < 3; i++)
+        m->a[i] = (unsigned)(k * 100 + i);
+}
+
+__attribute__((noinline)) static u64 named_bits_of(struct named_bits *b, int k) {
+    b->b = 0xabcde + (unsigned)k;
+    b->c = 0x2bcdef01u + (unsigned)k;
+    b->d = (char)k;
+    return b->b + ((u64)b->c << 20) + ((u64)(unsigned char)b->d << 56);
+}
+
 /* Bytes whose first ones put the structures at every misalignment. */
 static union {
     u64 align;
@@ -319,6 +377,70 @@ int main(void) {
     volatile u32_any *vp = (volatile u32_any *)(raw.bytes + 2);
     *vp = 0x01020304;
     show("any volatile", *vp);
+
+    show("named layout", sizeof(struct named_members) * 100 + _Alignof(struct named_members));
+    show("named offsets",
+         __builtin_offsetof(struct named_members, u) * 1000000 + __builtin_offsetof(struct named_members, h) * 10000
+             + __builtin_offsetof(struct named_members, l) * 100 + __builtin_offsetof(struct named_members, a));
+    show("named sizes", sizeof(struct wide_member) * 10000 + _Alignof(struct wide_member) * 1000
+                            + __builtin_offsetof(struct wide_member, w) * 100 + sizeof(struct named_bits) * 10
+                            + _Alignof(struct named_bits));
+    show("named types", _Alignof(u32_any) * 1000 + _Alignof(u32_any[3]) * 100 + _Alignof(u64_any) * 10
+                            + _Alignof(u32_wide));
+    show("named global", read_named(&named_gm));
+    write_named(&named_gm, 4);
+    named_gm.u += 3;
+    named_gm.a[1] *= 7;
+    show("named global changed", read_named(&named_gm));
+    for (int k = 0; k < 3; k++) {
+        write_named(&named_gms[k], k + 5);
+        named_gms[k].l <<= 3;
+        show("named array", read_named(&named_gms[k]));
+    }
+    for (int shift = 0; shift < 4; shift++) {
+        struct named_members *m = (struct named_members *)(raw.bytes + shift);
+        *m = named_gms[shift % 3];
+        m->h ^= 0xffff;
+        show("named shifted", read_named(m) + sum_any(m->a, 3));
+    }
+    named_g += (unsigned)named_pad1;
+    named_g64 ^= (u64)named_pad2 << 60;
+    named_garr[3] = named_garr[1] + (unsigned)named_pad3;
+    named_attr *= (unsigned)named_pad4;
+    show("named variables", named_g + named_g64 + sum_any(named_garr, 5) + named_attr);
+    __typeof__(&named_gm.u) pu = &named_gm.u;
+    *pu ^= 0xff00ff00u;
+    __typeof__(&named_g) pg = &named_g;
+    *pg -= 1;
+    show("named addresses", *pu + (u64)*pg * 3 + sum_any(named_gm.a, 3));
+
+    char lpad = 5;
+    u32_any lnamed = 0xdeadbeefu;
+    u64_any lnamed64 = 0x1122334455667788ULL;
+    u32_any larr[4] = {1, 2, 3, 4};
+    unsigned lattr __attribute__((aligned(1))) = 9;
+    struct named_members lm;
+    write_named(&lm, 9);
+    lnamed += (unsigned)lpad;
+    lnamed64 >>= lpad;
+    larr[2] += lnamed;
+    lattr <<= 2;
+    lm.u = lnamed;
+    show("named locals", lnamed + lnamed64 + larr[2] + lattr + read_named(&lm));
+    show("named local array", sum_any(larr, 4));
+    show("named alignments",
+         _Alignof(lnamed) * 10000 + _Alignof(larr) * 1000 + _Alignof(named_attr) * 100 + _Alignof(lattr) * 10
+             + _Alignof(named_gm.u));
+
+    struct named_bits nb;
+    for (unsigned k = 0; k < sizeof nb; k++)
+        ((unsigned char *)&nb)[k] = 0;
+    show("named bits", named_bits_of(&nb, 3));
+    struct named_bits *nbp = (struct named_bits *)(raw.bytes + 3);
+    show("named bits shifted", named_bits_of(nbp, 4));
+    struct wide_member wm = {1, 0x55u};
+    wm.w += (unsigned)wm.c;
+    show("named wide", wm.w);
 
     flush();
     return 0;

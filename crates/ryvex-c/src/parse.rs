@@ -141,9 +141,11 @@ struct Quals {
     below: Qualifiers,
     /// The name of a type the declaration was written with.
     name: Option<TypeName>,
-    /// The alignment a name of a type gives the object below that of its
-    /// type (`typedef int u32a __attribute__((aligned(1)))`), 0 for none:
-    /// a pointer to the object says it ([`Type::Aligned`]).
+    /// The alignment a name of a type gives the object in place of that of
+    /// its type (`typedef int u32a __attribute__((aligned(1)))`), below or
+    /// above it, 0 for none: the object or the member is so aligned
+    /// ([`Types::named_align`]), and a pointer to it says it when it is
+    /// below ([`Type::Aligned`]).
     align: u32,
 }
 
@@ -582,23 +584,63 @@ impl Parser {
         self.scopes.last_mut().expect("a scope").syms.insert(name, sym);
     }
 
-    /// Declares the name of a type, kept for a debugger.
     /// The qualifiers of a name of a type: those of its declaration, with
-    /// the alignment its attribute `aligned` gives a scalar type when it is
-    /// below that of the type (see [`Quals::align`]), as GCC and clang lower
-    /// it. A larger one, and one of another type, change nothing here.
+    /// the alignment its attribute `aligned` gives a scalar type in place
+    /// of that of the type, below or above it (see [`Quals::align`]), as
+    /// GCC and clang take it: it replaces what the name it is written with
+    /// gave (`typedef u32a u32b __attribute__((aligned(2)))` is aligned to
+    /// 2). The names of other types keep the layout of their types.
     fn typedef_quals(&self, ty: &Type, quals: Quals, align: u64) -> Quals {
         let scalar = matches!(ty, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_));
-        if !scalar || align == 0 || align >= self.types.align(ty) {
+        if !scalar || align == 0 {
             return quals;
         }
-        let align = match quals.align {
-            0 => align as u32,
-            a => a.min(align as u32),
-        };
+        let align = if align == self.types.align(ty) { 0 } else { align as u32 };
         Quals { align, ..quals }
     }
 
+    /// The alignment a variable of type `ty` declared with these qualifiers
+    /// and an attribute `aligned` (or `_Alignas`) of `attr` bytes (0 for
+    /// none) has in place of that of its type, 0 for none: that of the
+    /// attribute, below the alignment of the type too, as GCC and clang
+    /// take it on a variable (not on a member, which it only raises), else
+    /// that of the name of its type ([`Quals::align`]). A variable of
+    /// another type than a scalar or an array of them is aligned as its
+    /// type, or above.
+    fn variable_named_align(&self, ty: &Type, quals: Quals, attr: u64) -> u64 {
+        let mut elem = ty;
+        while let Type::Array(e, _) = elem {
+            elem = e;
+        }
+        let scalar = matches!(elem, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_));
+        match attr {
+            0 => quals.align.into(),
+            a if scalar && a < self.types.align(elem) => a,
+            _ => 0,
+        }
+    }
+
+    /// The alignment the name of a type gives the object `e` designates in
+    /// place of that of its type, 0 for none ([`Types::named_align`]): a
+    /// variable or a member declared with such a name, or what a pointer to
+    /// one points to ([`Type::Aligned`]).
+    pub(super) fn named_align_of(&self, e: &Expr) -> u64 {
+        match &e.kind {
+            ExprKind::Local(id) => self.fctx.as_ref().map_or(0, |c| c.locals[*id as usize].named_align),
+            ExprKind::Global(sym) => self.unit.named_aligns.get(sym).copied().unwrap_or(0),
+            ExprKind::Member(_, f) => f.named_align,
+            ExprKind::Deref(p) => p.ty.pointee_align().map_or(0, u64::from),
+            _ => 0,
+        }
+    }
+
+    /// The alignment `_Alignof` gives an expression: that of the object it
+    /// designates, as the name of its type may say, else that of its type.
+    pub(super) fn align_of_expr(&self, e: &Expr) -> u64 {
+        self.types.named_align(&e.ty, self.named_align_of(e))
+    }
+
+    /// Declares the name of a type, kept for a debugger.
     fn declare_typedef(&mut self, name: Rc<str>, (ty, quals): (Type, Quals), loc: Loc) {
         let id = self.types.typedefs.len() as u32;
         self.types.typedefs.push(Typedef {
@@ -1098,8 +1140,8 @@ impl Parser {
                     self.pos += 1;
                     self.expect("(")?;
                     let a = if self.is_type_start() {
-                        let ty = self.type_name()?;
-                        self.types.align(&ty)
+                        let (ty, named) = self.named_type_name()?;
+                        self.types.named_align(&ty, named)
                     } else {
                         let e = self.cond_expr()?;
                         match consteval::int(&e, &self.types) {
@@ -1474,6 +1516,7 @@ impl Parser {
                     packed: mattrs.packed || more.packed,
                     volatile: quals.volatile,
                     quals: quals.chain(),
+                    named_align: quals.align.into(),
                 });
                 if !self.eat(",") {
                     break;
@@ -1605,7 +1648,8 @@ impl Parser {
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
         while self.eat("*") {
-            ty = Type::ptr_to_aligned(ty, quals.volatile, quals.align);
+            let below = self.types.named_below(&ty, quals.align.into());
+            ty = Type::ptr_to_aligned(ty, quals.volatile, below);
             let below = quals.chain();
             quals = Quals { below, ..self.qualifiers()? };
         }
@@ -1844,6 +1888,12 @@ impl Parser {
 
     /// A type name, as in casts and `sizeof`.
     fn type_name(&mut self) -> Result<Type> {
+        Ok(self.named_type_name()?.0)
+    }
+
+    /// A type name, with the alignment the name of a type gives it in place
+    /// of that of the type (0 for none: [`Quals::align`]), for `_Alignof`.
+    pub(super) fn named_type_name(&mut self) -> Result<(Type, u64)> {
         let (base, storage, attrs) = self.declspec()?;
         if storage != Storage::None {
             return err(self.loc(), "a storage class in a type name");
@@ -1852,7 +1902,7 @@ impl Parser {
         if let Some((n, loc)) = d.name {
             return err(loc, format!("unexpected name '{n}' in a type name"));
         }
-        Ok(d.ty)
+        Ok((d.ty, d.quals.align.into()))
     }
 
     // --- Global variables ---
@@ -1910,6 +1960,10 @@ impl Parser {
         }
         if attrs.thread_local {
             self.unit.thread_locals.insert(sym.clone());
+        }
+        let named = self.variable_named_align(&ty, quals, attrs.align);
+        if named != 0 {
+            self.unit.named_aligns.insert(sym.clone(), named);
         }
         let g = &mut self.unit.globals[index];
         g.align = g.align.max(attrs.align);
@@ -2096,7 +2150,7 @@ impl Parser {
     fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
         let quals = Qualifiers::default();
-        ctx.locals.push(Local { name, ty, align, volatile, loc, quals });
+        ctx.locals.push(Local { name, ty, align, volatile, loc, quals, named_align: 0 });
         ctx.locals.len() as u32 - 1
     }
 
@@ -2212,6 +2266,10 @@ impl Parser {
                 });
                 let index = self.unit.globals.len() - 1;
                 self.globals.insert(sym.clone(), GlobalState { index, defined: true });
+                let named = self.variable_named_align(&d.ty, d.quals, align);
+                if named != 0 {
+                    self.unit.named_aligns.insert(sym.clone(), named);
+                }
                 if attrs.thread_local {
                     self.unit.thread_locals.insert(sym.clone());
                 }
@@ -2231,6 +2289,7 @@ impl Parser {
                 }
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.fctx().locals[id as usize].quals = d.quals.chain();
+                self.fctx().locals[id as usize].named_align = self.variable_named_align(&d.ty, d.quals, align);
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
                 if d.ty.is_vla() && self.is("=") {
                     return err(self.loc(), "an array of variable length cannot be initialized");

@@ -492,8 +492,14 @@ int read_volatile(volatile struct odd *o) { return o->i; }
             assert!(said("write_odd").contains(&s(t, 1)), "{n} {t}: {:?}", a("write_odd"));
         }
         assert_eq!(said("read_even"), [s("i32", 2), s("i64", 2)], "{n}");
-        // The members of `point` copied one byte at a time.
-        assert!(a("copy_point").iter().all(|(t, _)| t == "i8" || t == "ptr"), "{n}: {:?}", a("copy_point"));
+        // The members of `point` copied in one word that says its
+        // alignment where the processor takes it so, as clang copies them,
+        // one byte at a time on RISC-V.
+        if arch == Arch::Riscv64 {
+            assert!(a("copy_point").iter().all(|(t, _)| t == "i8" || t == "ptr"), "{n}: {:?}", a("copy_point"));
+        } else {
+            assert_eq!(said("copy_point"), [s("i64", 1), s("i64", 1)], "{n}: {:?}", a("copy_point"));
+        }
         assert_eq!(said("tail"), [s("i32", 1)], "{n}");
         assert!(said("read_plain").is_empty(), "{n}: {:?}", a("read_plain"));
         // A volatile one in a function of its own, which says it too.
@@ -503,10 +509,12 @@ int read_volatile(volatile struct odd *o) { return o->i; }
 
 /// What a pointer to a name of a type aligned below its type points to
 /// says that alignment, as GCC and clang lower it (zstd reads memory so);
-/// an object of such a name keeps the layout of its type. The constant
-/// bytes and the members an initializer writes at an odd place of a local
-/// say theirs too, as do the pieces of a packed structure returned in
-/// registers.
+/// an object or a member of such a name is aligned as it says, and its
+/// accesses say it, as do those of a variable an attribute aligns below its
+/// type; its address, and that of an array of them, is a pointer to the
+/// name, which a call of memcpy heeds. The constant bytes and the members
+/// an initializer writes at an odd place of a local say theirs too, as do
+/// the pieces of a packed structure returned in registers.
 #[test]
 fn names_of_types_aligned_below_their_types_say_it() {
     let src = r#"
@@ -519,7 +527,16 @@ unsigned long long read64(const void *p, int k) { return ((const u64b *)p)[k]; }
 void write64(void *p, unsigned long long v) { *(u64a *)p = v; }
 unsigned read16(const u16a *p) { return *p; }
 unsigned plain(const unsigned *p) { return *p; }
-int layout(void) { u32a x = 3; return (int)sizeof(u32a) + (int)_Alignof(struct { char c; u32a x; }) + (int)x; }
+int layout(void) { return (int)sizeof(u32a) * 100 + (int)_Alignof(struct { char c; u32a x; }) * 10 + (int)_Alignof(u32a[2]); }
+int local(void) { u32a x = 3; x += 2; return (int)x; }
+u32a g = 5;
+u64b ga[4];
+unsigned attr __attribute__((aligned(2)));
+struct members { char c; u32a x; u16a h; u32a arr[2]; } gm;
+unsigned global(int k) { ga[k] = g; return g + (unsigned)ga[k] + attr; }
+unsigned member(struct members *m) { m->x += m->arr[1]; return m->h; }
+void *memcpy(void *, const void *, unsigned long);
+void copy_in(const void *p) { memcpy(&g, p, 4); memcpy(gm.arr, p, 8); memcpy(&gm.h, p, 2); }
 struct __attribute__((packed)) one { char c; int i; };
 struct named { char c; char name[12]; };
 int init(void) { struct one o = {1, 2}; struct named n = {3, "abcdefghijk"}; return o.i + n.name[4]; }
@@ -537,6 +554,21 @@ struct pf give(double x) { struct pf v = {1, x}; return v; }
         assert!(said("read16").is_empty(), "{n}: {:?}", said("read16"));
         assert!(said("plain").is_empty(), "{n}: {:?}", said("plain"));
         assert!(said("layout").is_empty(), "{n}: {:?}", said("layout"));
+        let f = function(&m, "layout");
+        let constants = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match f.inst(v) {
+            Inst::Iconst(k) => Some(*k),
+            _ => None,
+        });
+        assert!(constants.collect::<Vec<_>>().contains(&411), "{n}: {f}");
+        assert_eq!(said("local"), vec![s("i32", 1); 4], "{n}");
+        // g and ga, and attr (2).
+        assert_eq!(said("global"), [s("i32", 1), s("i32", 1), s("i32", 2), s("i64", 1), s("i64", 1)], "{n}");
+        // m->x at 1 (read and written) and an element of m->arr; m->h,
+        // at 6 of a structure aligned to 2, says nothing.
+        assert_eq!(said("member"), vec![s("i32", 1); 3], "{n}");
+        let f = function(&m, "copy_in");
+        let copies: Vec<u32> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| f.call_align(v)).collect();
+        assert_eq!(copies, [1, 1, 1], "{n}");
         // The member at 1, and the bytes of the name from 1 on.
         assert!(said("init").contains(&s("i32", 1)), "{n}: {:?}", alignments(&m, "init"));
         assert!(said("init").contains(&s("i64", 1)), "{n}: {:?}", alignments(&m, "init"));
@@ -589,6 +621,8 @@ void put(struct pv *p, v4si x) { p->v = x * x; }
 v4hi half(struct pv *p) { v4hi h = p->h; return h + h; }
 void put_half(struct pv *p, v4hi x) { p->h = x; }
 v4si plain(struct aligned_v *p, v4si x) { p->v = x; p->h = p->h + p->h; return p->v + p->v; }
+v4si take(v4si x) { return x; }
+v4si pass(struct pv *p) { return take(p->v); }
 "#;
     for arch in ARCHS {
         let n = arch.name();
@@ -605,5 +639,15 @@ v4si plain(struct aligned_v *p, v4si x) { p->v = x; p->h = p->h + p->h; return p
             assert_eq!(said("put_half"), [s("f64", 1)], "{n}: {}", function(&m, "put_half"));
         }
         assert!(said("plain").is_empty(), "{n}: {}", function(&m, "plain"));
+        // The copy of a vector given as an argument: in two words where
+        // the processor takes them misaligned, in bytes on RISC-V.
+        let pass = alignments(&m, "pass");
+        let bytes = pass.iter().filter(|(t, _)| t == "i8").count();
+        if arch == Arch::Riscv64 {
+            assert_eq!(bytes, 32, "{n}: {}", function(&m, "pass"));
+        } else {
+            assert_eq!(bytes, 0, "{n}: {}", function(&m, "pass"));
+            assert!(pass.contains(&s("i64", 1)), "{n}: {}", function(&m, "pass"));
+        }
     }
 }

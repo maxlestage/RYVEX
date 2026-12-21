@@ -124,6 +124,25 @@ impl<'f> Builder<'f> {
         self.func.set_align(s, align);
     }
 
+    /// A load from `addr + offset`, which hints that this address is
+    /// probably aligned to `hint` bytes, a power of two, without promising
+    /// it (see [`Function::hint`]): the access runs at any address, SPARC64
+    /// tests the address when the program runs, MIPS64 reads it with
+    /// `lwl`/`lwr`, the others whole. 0 hints nothing, as [`Builder::load`].
+    /// An access says an alignment or a hint, not both.
+    pub fn load_hinted(&mut self, ty: Type, addr: Value, offset: i32, hint: u32) -> Value {
+        let v = self.load(ty, addr, offset);
+        self.func.set_hint(v, hint);
+        v
+    }
+
+    /// A store to `addr + offset` that hints the alignment of its address,
+    /// as [`Builder::load_hinted`] says.
+    pub fn store_hinted(&mut self, value: Value, addr: Value, offset: i32, hint: u32) {
+        let s = self.push(Inst::Store(value, addr, offset), None);
+        self.func.set_hint(s, hint);
+    }
+
     pub fn slot(&mut self, size: u32, align: u32) -> Value {
         self.push(Inst::Slot { size, align }, Some(Type::Ptr))
     }

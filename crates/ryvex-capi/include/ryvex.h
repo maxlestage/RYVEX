@@ -522,6 +522,22 @@ ryvex_status_t ryvex_build_load_aligned(ryvex_builder_t *b, ryvex_type_t ty, ryv
 ryvex_status_t ryvex_build_store_aligned(ryvex_builder_t *b, ryvex_value_t value, ryvex_value_t addr, int32_t offset,
                                          uint32_t align);
 
+/* ryvex_build_load and ryvex_build_store at an address `addr + offset` that
+ * is probably aligned to `hint` bytes, without a promise: 0 (hints nothing,
+ * as ryvex_build_load) or a power of two, else RYVEX_ERR_INVALID. For a
+ * buffer most often aligned that may not be (the memarg of WebAssembly, the
+ * words of a copy of memory): the access runs at any address, in the
+ * interpreter too. x86-64, i686, AArch64, LoongArch64, PowerPC64, s390x,
+ * ARMv7 and RISC-V read it whole, SPARC64 tests its address when the program
+ * runs (one instruction when it is aligned, bytes otherwise), MIPS64 reads it
+ * with lwl/lwr, ARM before ARMv7 in bytes. An access hints an alignment or
+ * says one (ryvex_build_load_aligned), not both. The text of the IR writes it
+ * `load v0+3 hint 8`. */
+ryvex_status_t ryvex_build_load_hinted(ryvex_builder_t *b, ryvex_type_t ty, ryvex_value_t addr, int32_t offset,
+                                       uint32_t hint, ryvex_value_t *out);
+ryvex_status_t ryvex_build_store_hinted(ryvex_builder_t *b, ryvex_value_t value, ryvex_value_t addr, int32_t offset,
+                                        uint32_t hint);
+
 /* The address (a ptr) of `size` bytes in the frame of the function, aligned
  * to `align` (a power of two). */
 ryvex_status_t ryvex_build_slot(ryvex_builder_t *b, uint32_t size, uint32_t align, ryvex_value_t *out);

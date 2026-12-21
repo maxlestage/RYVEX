@@ -141,9 +141,12 @@ impl Parser {
             return self.cast(e, &INT);
         }
         match &e.ty {
-            // The elements of a volatile array are volatile.
-            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile => {
-                let ty = Type::ptr_to((**elem).clone(), true);
+            // The elements of a volatile array are volatile; those of an
+            // array declared with the name of a type aligned below its type
+            // are pointed to as that name ([`Type::Aligned`]).
+            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile || self.named_align_of(&e) != 0 => {
+                let below = self.types.named_below(elem, self.named_align_of(&e));
+                let ty = Type::ptr_to_aligned((**elem).clone(), e.volatile, below);
                 let loc = e.loc;
                 mk(ExprKind::Decay(bx(e)), ty, loc)
             }
@@ -779,15 +782,16 @@ impl Parser {
                 }
                 "_Alignof" => {
                     self.pos += 1;
-                    let ty = if self.is("(") && self.type_start_at(1) {
+                    let align = if self.is("(") && self.type_start_at(1) {
                         self.pos += 1;
-                        let ty = self.type_name()?;
+                        let (ty, named) = self.named_type_name()?;
                         self.expect(")")?;
-                        ty
+                        self.types.named_align(&ty, named)
                     } else {
-                        self.unary()?.ty
+                        let e = self.unary()?;
+                        self.align_of_expr(&e)
                     };
-                    return Ok(Expr::int(self.types.align(&ty) as u128, self.size_type(), loc));
+                    return Ok(Expr::int(align as u128, self.size_type(), loc));
                 }
                 _ => {}
             }
@@ -805,7 +809,10 @@ impl Parser {
         if !Self::is_lvalue(&e) && !e.ty.is_func() {
             return err(loc, "cannot take the address of an rvalue");
         }
-        let ty = Type::ptr_to(e.ty.clone(), e.volatile);
+        // The address of an object declared with the name of a type aligned
+        // below its type is a pointer to that name ([`Type::Aligned`]).
+        let below = self.types.named_below(&e.ty, self.named_align_of(&e));
+        let ty = Type::ptr_to_aligned(e.ty.clone(), e.volatile, below);
         // `&*p` is `p`.
         if let ExprKind::Deref(p) = e.kind {
             return Ok(self.cast(*p, &ty));

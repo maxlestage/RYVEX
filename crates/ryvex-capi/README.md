@@ -109,8 +109,10 @@ int main(void) {
 
 More: [`tests/c/test_ryvex.c`](tests/c/test_ryvex.c) (loops with phis, data
 objects, the JIT with a callback into C, executables for three
-architectures), and [`examples/python/ryvex_demo.py`](examples/python/ryvex_demo.py)
-(the same API from Python, through ctypes):
+architectures, loads and stores that say or hint the alignment of their
+address), and [`examples/python/ryvex_demo.py`](examples/python/ryvex_demo.py)
+(the same API from Python, through ctypes, with a buffer read at an odd
+offset by `ryvex_build_load_aligned` and `ryvex_build_load_hinted`):
 
 ```sh
 python3 crates/ryvex-capi/examples/python/ryvex_demo.py target/release/libryvex_capi.so

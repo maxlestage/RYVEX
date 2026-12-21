@@ -508,6 +508,18 @@ impl Conv {
         )
     }
 
+    /// Whether the processor reads and writes an integer at an address that
+    /// is not a multiple of its size in one access (x86-64, i686, AArch64,
+    /// LoongArch64, PowerPC64, s390x) or two (MIPS64: `lwl`/`lwr`,
+    /// `ldl`/`ldr`), as clang has it: the copies of bytes that are not
+    /// aligned are made of its widest integers there
+    /// ([`crate::codegen`]). SPARC64, RISC-V and 32-bit ARM (ARM before
+    /// ARMv7 among them) split such an access in bytes
+    /// (`ryvex_codegen::unaligned`), which a copy makes itself.
+    pub fn takes_misaligned(self) -> bool {
+        !matches!(self, Conv::V9 | Conv::Lp64d | Conv::Ilp32d | Conv::AapcsVfp)
+    }
+
     /// Whether the variable arguments are in 4-byte words, with the
     /// pointers of 4 bytes: i686, RISC-V 32 and ARMv7.
     pub fn words32(self) -> bool {

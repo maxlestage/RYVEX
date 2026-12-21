@@ -314,6 +314,7 @@ fn run_executable(arch: u32, name: &str, bytes: &[u8]) -> Option<(i32, Vec<u8>)>
         RYVEX_ARCH_AARCH64 => Some("qemu-aarch64"),
         RYVEX_ARCH_RISCV64 => Some("qemu-riscv64"),
         RYVEX_ARCH_SPARC64 => Some("qemu-sparc64"),
+        RYVEX_ARCH_MIPS64 => Some("qemu-mips64"),
         _ => return None,
     };
     if let Some(r) = runner
@@ -480,6 +481,105 @@ fn accesses_say_their_alignment() {
         assert_eq!(ryvex_build_store_aligned(b.0, p, p, 0, 6), RYVEX_ERR_INVALID);
     }
     assert_eq!(out, u32::MAX);
+}
+
+/// `export fn @main() -> i64`: the accesses of [`misaligned`] at the same
+/// odd offsets, each hinting an alignment on its size that its address does
+/// not have (`hint 8` at an offset of 1...), and one hinting the alignment
+/// its address has; gives what [`misaligned`] gives.
+fn hinted(m: &Module) {
+    m.data("buffer", true, &(1..=32).collect::<Vec<u8>>());
+    let f = m.function("main", &[], &[RYVEX_TYPE_I64]);
+    let b = m.builder();
+    b.at(f, 0);
+    let p = b.addr("buffer");
+    let x = b.load_hinted(RYVEX_TYPE_I64, p, 1, 8);
+    let y = b.load_hinted(RYVEX_TYPE_I32, p, 6, 4);
+    let z = b.load_hinted(RYVEX_TYPE_I16, p, 11, 2);
+    b.store_hinted(x, p, 17, 8);
+    let w = b.load_hinted(RYVEX_TYPE_I64, p, 17, 8);
+    let g = b.load_hinted(RYVEX_TYPE_F64, p, 3, 8);
+    b.store_hinted(g, p, 21, 8);
+    let h = b.load_hinted(RYVEX_TYPE_I64, p, 21, 8);
+    let natural = b.load_hinted(RYVEX_TYPE_I64, p, 8, 8);
+    let y = b.cast(RYVEX_CAST_ZEXT, y, RYVEX_TYPE_I64);
+    let z = b.cast(RYVEX_CAST_ZEXT, z, RYVEX_TYPE_I64);
+    let mut s = b.bin(RYVEX_BINOP_XOR, x, y);
+    for v in [z, w, h, natural] {
+        let k = b.iconst(RYVEX_TYPE_I64, 31);
+        s = b.bin(RYVEX_BINOP_MUL, s, k);
+        s = b.bin(RYVEX_BINOP_XOR, s, v);
+    }
+    let k = b.iconst(RYVEX_TYPE_I64, 7);
+    let r = b.bin(RYVEX_BINOP_LSHR, s, k);
+    let mask = b.iconst(RYVEX_TYPE_I64, 0x7f);
+    let r = b.bin(RYVEX_BINOP_AND, r, mask);
+    b.ret(r);
+}
+
+#[test]
+fn accesses_hint_their_alignment() {
+    let m = Module::new();
+    hinted(&m);
+    m.verify();
+    let text = m.text();
+    assert!(text.contains("+1 hint 8\n") && text.contains("+6 hint 4\n") && text.contains("+8 hint 8\n"), "{text}");
+    assert!(text.lines().filter(|l| l.contains(" = load ") || l.contains("store ")).all(|l| !l.contains(" align ")));
+    assert_eq!(Module::parse(&text).text(), text);
+    // A hint is no promise: the interpreter runs the accesses at odd
+    // addresses, before and after the optimizer.
+    let want = misaligned_expected(false);
+    assert_eq!(m.run("main", &[]).0 as i64, want);
+    let o = m.clone_module();
+    o.optimize(RYVEX_O2);
+    o.verify();
+    assert_eq!(o.run("main", &[]).0 as i64, want);
+    // The executables run them too: whole on x86-64, AArch64 and RISC-V
+    // (whose Linux takes a misaligned access), after a test of the address
+    // on SPARC64 (which QEMU stops on a misaligned access), with lwl/lwr on
+    // MIPS64.
+    for (arch, name) in [
+        (RYVEX_ARCH_X86_64, "x86_64"),
+        (RYVEX_ARCH_AARCH64, "aarch64"),
+        (RYVEX_ARCH_RISCV64, "riscv64"),
+        (RYVEX_ARCH_SPARC64, "sparc64"),
+        (RYVEX_ARCH_MIPS64, "mips64"),
+    ] {
+        for level in [RYVEX_O0, RYVEX_O2] {
+            let exe = m.compile(arch, RYVEX_OUTPUT_EXECUTABLE, level);
+            if let Some((code, _)) = run_executable(arch, &format!("capi-hinted-{name}-O{level}"), &exe) {
+                let big = matches!(arch, RYVEX_ARCH_SPARC64 | RYVEX_ARCH_MIPS64);
+                assert_eq!(code as i64, misaligned_expected(big), "{name} at O{level}");
+            }
+        }
+    }
+
+    // A hint that is not a power of two is refused.
+    let f = m.function("other", &[RYVEX_TYPE_PTR], &[]);
+    let b = m.builder();
+    b.at(f, 0);
+    let p = m.param(f, 0);
+    let mut out = u32::MAX;
+    // SAFETY: a live builder and a valid output.
+    unsafe {
+        assert_eq!(ryvex_build_load_hinted(b.0, RYVEX_TYPE_I32, p, 0, 3, &mut out), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_build_store_hinted(b.0, p, p, 0, 12), RYVEX_ERR_INVALID);
+    }
+    assert_eq!(out, u32::MAX);
+    assert!(last_error().contains("not 0 or a power of two"), "{}", last_error());
+    // 0 hints nothing, as ryvex_build_load.
+    let v = b.load_hinted(RYVEX_TYPE_I32, p, 4, 0);
+    b.store_hinted(v, p, 8, 0);
+    b.ret_void();
+    m.verify();
+    assert!(m.text().contains(" = load v0+4\n") && m.text().contains(", v0+8\n"), "{}", m.text());
+
+    // An access says an alignment or a hint, not both.
+    let text = "fn @f(ptr) -> i32 {\nb0:\n  v0:ptr = param 0\n  v1:i32 = load v0+1 align 1 hint 4\n  ret v1\n}\n";
+    let both = Module::parse(text);
+    // SAFETY: a live module.
+    assert_eq!(unsafe { ryvex_module_verify(both.0) }, RYVEX_ERR_VERIFY, "{}", last_error());
+    assert!(last_error().contains("not both"), "{}", last_error());
 }
 
 /// The flags of an ELF64 header of big-endian PowerPC64: 1 for ELFv1, 2 for

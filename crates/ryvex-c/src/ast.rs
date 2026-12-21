@@ -246,6 +246,11 @@ pub struct Local {
     pub loc: Loc,
     /// Its qualifiers, for a debugger.
     pub quals: Qualifiers,
+    /// The alignment the name of its type gives it in place of that of its
+    /// type, 0 for none ([`crate::types::Types::named_align`]); none for a
+    /// parameter, which the function stores to a slot of its own aligned
+    /// as its type.
+    pub named_align: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +326,11 @@ pub struct Unit {
     pub fp_contract: bool,
     /// The variables declared `_Thread_local`, by symbol.
     pub thread_locals: HashSet<Rc<str>>,
+    /// The variables declared with the name of a type that gives them an
+    /// alignment in place of that of their types (defined in the unit or
+    /// not), by symbol: that alignment
+    /// ([`crate::types::Types::named_align`]).
+    pub named_aligns: HashMap<Rc<str>, u64>,
     /// The target emulates thread-local variables (Android below API level
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable

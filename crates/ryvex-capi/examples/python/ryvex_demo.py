@@ -3,7 +3,10 @@
 Builds `fn @collatz(i64) -> i64` (the number of steps of the Collatz sequence
 from n down to 1: a loop with phis and a select), verifies and prints it, runs
 it in the interpreter, optimizes it, calls it through the JIT (x86-64 hosts
-and AArch64 Linux), and compiles it to WebAssembly.
+and AArch64 Linux), and compiles it to WebAssembly. Then reads a buffer at an
+odd offset, once with a load that says the alignment of its address
+(ryvex_build_load_aligned) and once with one that only hints an alignment it
+does not promise (ryvex_build_load_hinted).
 
     python3 ryvex_demo.py [path/to/libryvex_capi.so]
 
@@ -18,12 +21,13 @@ from ctypes import POINTER, byref, c_char_p, c_double, c_int64, c_size_t, c_uint
 
 # The values of include/ryvex.h.
 RYVEX_OK = 0
+RYVEX_ERR_INVALID = 2
 RYVEX_ERR_UNSUPPORTED = 9
-RYVEX_TYPE_I8, RYVEX_TYPE_I64 = 1, 4
+RYVEX_TYPE_I8, RYVEX_TYPE_I32, RYVEX_TYPE_I64 = 1, 3, 4
 RYVEX_BINOP_ADD, RYVEX_BINOP_MUL, RYVEX_BINOP_UDIV, RYVEX_BINOP_AND = 0, 2, 4, 7
 RYVEX_ICMP_EQ, RYVEX_ICMP_UGT = 0, 8
 RYVEX_CAST_ZEXT = 0
-RYVEX_LINKAGE_EXPORT = 0
+RYVEX_LINKAGE_EXPORT, RYVEX_LINKAGE_LOCAL = 0, 1
 RYVEX_ARCH_WASM32 = 3
 RYVEX_O0, RYVEX_O2 = 0, 2
 RYVEX_OUTPUT_EXECUTABLE = 0
@@ -54,6 +58,10 @@ def load(path):
         "ryvex_module_print": (status, [handle, POINTER(c_void_p)]),
         "ryvex_module_verify": (status, [handle]),
         "ryvex_module_optimize": (status, [handle, c_uint32]),
+        "ryvex_module_add_data": (
+            status,
+            [handle, c_char_p, c_uint32, ctypes.c_int, c_uint32, POINTER(ctypes.c_uint8), c_size_t, POINTER(c_uint32)],
+        ),
         "ryvex_module_add_function": (
             status,
             [handle, c_char_p, c_uint32, ids, c_size_t, ids, c_size_t, POINTER(c_uint32)],
@@ -74,6 +82,11 @@ def load(path):
         "ryvex_build_jump": (status, [handle, c_uint32]),
         "ryvex_build_br": (status, [handle, c_uint32, c_uint32, c_uint32]),
         "ryvex_build_ret": (status, [handle, c_uint32]),
+        "ryvex_build_addr": (status, [handle, c_char_p, POINTER(c_uint32)]),
+        "ryvex_build_load_aligned": (status, [handle, c_uint32, c_uint32, ctypes.c_int32, c_uint32, POINTER(c_uint32)]),
+        "ryvex_build_store_aligned": (status, [handle, c_uint32, c_uint32, ctypes.c_int32, c_uint32]),
+        "ryvex_build_load_hinted": (status, [handle, c_uint32, c_uint32, ctypes.c_int32, c_uint32, POINTER(c_uint32)]),
+        "ryvex_build_store_hinted": (status, [handle, c_uint32, c_uint32, ctypes.c_int32, c_uint32]),
         "ryvex_interpret": (
             status,
             [handle, c_char_p, POINTER(c_uint64), c_size_t, POINTER(c_uint64), POINTER(Buffer)],
@@ -166,6 +179,39 @@ def build_collatz(r):
     return m
 
 
+def build_unaligned(r):
+    """fn @unaligned() -> i64: a u32 of a buffer read at offset 1 by a load
+    that says its address is aligned to 1 byte only, written at offset 5 by
+    a store that says the same, read there again by a load that hints an
+    alignment of 4 without promising it. Gives that u32."""
+    m = c_void_p()
+    r.module_create(byref(m))
+    data = (ctypes.c_uint8 * 12)(*range(1, 13))
+    r.module_add_data(m, b"buffer", RYVEX_LINKAGE_LOCAL, 1, 8, data, len(data), None)
+    i64 = (c_uint32 * 1)(RYVEX_TYPE_I64)
+    f = c_uint32()
+    r.module_add_function(m, b"unaligned", RYVEX_LINKAGE_EXPORT, None, 0, i64, 1, byref(f))
+    b = c_void_p()
+    r.builder_create(m, byref(b))
+    r.builder_position(b, f, 0)
+    p = r.value("addr", b, b"buffer")
+    # The address of a member of a packed structure: SPARC64, RISC-V and
+    # ARM before ARMv7 read it in pieces, as clang does.
+    x = r.value("load_aligned", b, RYVEX_TYPE_I32, p, 1, 1)
+    r.build_store_aligned(b, x, p, 5, 1)
+    # Most often aligned, not always: SPARC64 tests the address when the
+    # program runs, the others read it whole.
+    y = r.value("load_hinted", b, RYVEX_TYPE_I32, p, 5, 4)
+    w = r.value("cast", b, RYVEX_CAST_ZEXT, y, RYVEX_TYPE_I64)
+    r.build_ret(b, w)
+    # An alignment or a hint is 0 or a power of two.
+    v = c_uint32()
+    assert r.lib.ryvex_build_load_hinted(b, RYVEX_TYPE_I32, p, 0, 3, byref(v)) == RYVEX_ERR_INVALID
+    assert r.lib.ryvex_build_load_aligned(b, RYVEX_TYPE_I32, p, 0, 6, byref(v)) == RYVEX_ERR_INVALID
+    r.builder_free(b)
+    return m
+
+
 def collatz(n):
     steps = 0
     while n > 1:
@@ -218,6 +264,19 @@ def main():
     assert head == b"\0asm", head
     print(f"wasm: {wasm.len} bytes")
     lib.ryvex_buffer_free(byref(wasm))
+
+    u = build_unaligned(r)
+    r.module_verify(u)
+    r.module_print(u, byref(text))
+    for line in ctypes.string_at(text).decode().splitlines():
+        if " align 1" in line or " hint " in line:
+            print("ir:", line.strip())
+    lib.ryvex_string_free(text)
+    r.interpret(u, b"unaligned", None, 0, byref(ret), None)
+    want = int.from_bytes(bytes(range(2, 6)), "little")
+    assert ret.value == want, hex(ret.value)
+    print(f"interpret: unaligned() = {ret.value:#x}")
+    lib.ryvex_module_free(u)
 
     # Errors come back as statuses, with a message.
     bad = c_void_p()

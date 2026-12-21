@@ -407,7 +407,8 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     }
     // An array of 16 bytes or more, aligned as the ABI of x86-64 has it,
     // unless the declaration says its alignment (clang does the same).
-    let mut align = types.align(&g.ty).max(g.align).max(1);
+    let named = unit.named_aligns.get(&g.name).copied().unwrap_or(0);
+    let mut align = types.named_align(&g.ty, named).max(g.align).max(1);
     if g.ty.unqualified().is_array() && size >= 16 && g.align <= 1 {
         align = align.max(types.large_array_align);
     }
@@ -1111,9 +1112,14 @@ impl<'a> FnGen<'a> {
 
     /// Copies `size` bytes, `dst + doff` and `src + soff` aligned to
     /// `align`, or less where [`FnGen::mem`] gave either base the address
-    /// of an object less aligned than its type.
+    /// of an object less aligned than its type. Where the processor takes a
+    /// misaligned integer ([`Conv::takes_misaligned`]), the bytes go by its
+    /// widest integers whatever their alignment, each access saying it, as
+    /// clang copies them (a vector of a packed structure in two words on
+    /// x86-64); elsewhere by pieces of the alignment.
     fn copy(&mut self, dst: Value, doff: i64, src: Value, soff: i64, size: u64, align: u64) {
-        let align = align.min(self.base_align(dst, doff)).min(self.base_align(src, soff));
+        let align = align.min(self.base_align(dst, doff)).min(self.base_align(src, soff)).max(1);
+        let widest = if self.conv.takes_misaligned() { self.types.pointer_size() } else { align };
         if size > 128 {
             let d = self.ptr_add_const(dst, doff);
             let s = self.ptr_add_const(src, soff);
@@ -1123,15 +1129,19 @@ impl<'a> FnGen<'a> {
         }
         let mut o = 0;
         while o < size {
-            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= align.max(1)).unwrap_or(1);
+            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= widest).unwrap_or(1);
             let t = match chunk {
                 8 => T::I64,
                 4 => T::I32,
                 2 => T::I16,
                 _ => T::I8,
             };
+            // The alignment of both addresses there.
+            let at = if o == 0 { align } else { align.min(1 << o.trailing_zeros()) };
             let v = self.load(t, src, soff + o as i64);
-            self.store(v, dst, doff + o as i64);
+            self.misaligned(v, t, at);
+            let s = self.store(v, dst, doff + o as i64);
+            self.misaligned(s, t, at);
             o += chunk;
         }
     }
@@ -2027,7 +2037,7 @@ impl<'a> FnGen<'a> {
             if order.is_empty() { received.clone() } else { order.iter().map(|&i| received[i]).collect() };
         for (i, l) in def.locals.iter().enumerate() {
             let size = slots[i].expect("set");
-            let align = if l.ty.is_vla() { 8 } else { self.types.align(&l.ty).max(l.align) };
+            let align = if l.ty.is_vla() { 8 } else { self.types.named_align(&l.ty, l.named_align).max(l.align) };
             let s = self.slot(size, align);
             self.locals.push(s);
         }
@@ -2745,6 +2755,11 @@ impl<'a> FnGen<'a> {
         }
         let size = self.size(ty);
         let mut align = self.types.align(ty);
+        // A local declared with the name of a type aligned below its type
+        // has a slot aligned so ([`Types::named_align`]).
+        if let Inst::Slot { align: had, .. } = *self.func.inst(base) {
+            align = align.min(u64::from(had).max(1));
+        }
         // Constant bytes are written 8, 4 or 2 at a time: a slot of the
         // frame is aligned for that, as LLVM aligns an object of the stack
         // it copies a constant to, so that the writes need not be split
@@ -3008,9 +3023,14 @@ impl<'a> FnGen<'a> {
     /// an element of an array no more than the array (its elements are at
     /// multiples of their size, which their alignment divides), and what a
     /// pointer to a type named with a lower alignment points to no more
-    /// than that ([`Type::Aligned`]).
+    /// than that ([`Type::Aligned`]), nor a variable declared with such a
+    /// name ([`Types::named_align`]).
     fn lv_align(&self, e: &Expr) -> u64 {
         match &e.kind {
+            ExprKind::Local(id) => self.types.named_align(&e.ty, self.def.locals[*id as usize].named_align),
+            ExprKind::Global(sym) => {
+                self.types.named_align(&e.ty, self.unit.named_aligns.get(sym).copied().unwrap_or(0))
+            }
             ExprKind::Member(b, f) => match f.offset {
                 0 => self.lv_align(b),
                 off => self.lv_align(b).min(1 << off.trailing_zeros()),

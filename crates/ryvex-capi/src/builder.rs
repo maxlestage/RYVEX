@@ -251,6 +251,14 @@ fn access_align(align: u32) -> Res<u32> {
     Ok(align)
 }
 
+/// The alignment an access hints: 0 (none hinted) or a power of two.
+fn access_hint(hint: u32) -> Res<u32> {
+    if hint != 0 && !hint.is_power_of_two() {
+        return invalid(format!("the hint of alignment {hint} is not 0 or a power of two"));
+    }
+    Ok(hint)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ryvex_build_load_aligned(
     b: *mut BuilderHandle,
@@ -283,6 +291,43 @@ pub unsafe extern "C" fn ryvex_build_store_aligned(
             let (x, addr, align) = (typed(bld.func, x)?, typed(bld.func, addr)?, access_align(align)?);
             let s = bld.push(Inst::Store(x, addr, offset), None);
             bld.func.set_align(s, align);
+            Ok(s)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_build_load_hinted(
+    b: *mut BuilderHandle,
+    ty: u32,
+    addr: u32,
+    offset: i32,
+    hint: u32,
+    out: *mut u32,
+) -> Status {
+    // SAFETY: the caller's guarantees, passed on.
+    unsafe {
+        build(b, out, |bld| {
+            let (ty, addr, hint) = (value_type(ty)?, typed(bld.func, addr)?, access_hint(hint)?);
+            Ok(bld.load_hinted(ty, addr, offset, hint))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_build_store_hinted(
+    b: *mut BuilderHandle,
+    x: u32,
+    addr: u32,
+    offset: i32,
+    hint: u32,
+) -> Status {
+    // SAFETY: the caller's guarantees, passed on; there is no output.
+    unsafe {
+        build(b, std::ptr::null_mut(), |bld| {
+            let (x, addr, hint) = (typed(bld.func, x)?, typed(bld.func, addr)?, access_hint(hint)?);
+            let s = bld.push(Inst::Store(x, addr, offset), None);
+            bld.func.set_hint(s, hint);
             Ok(s)
         })
     }
