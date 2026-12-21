@@ -248,6 +248,7 @@ en = {
       "From LLVM IR, fmul and fadd marked contract fused as LLVM fuses them; the signs of NaN constants as clang gives them."
       "Aligned typedefs of structures and unions laid out as GCC and clang lay them out, Windows included."
       "On ARMv7, the floats in memory are vldr and vstr, and a product read once is accumulated by vmla or vmls: a step of an n-body from 1152 to 540 instructions, clang 548."
+      "The IR says when arithmetic does not wrap (nsw, nuw), from C, LLVM IR and rustc; 32-bit loop counters become 64-bit ones: sorting.c 10 to 11 % fewer instructions on x86-64, AArch64 and RISC-V 64."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -673,6 +674,7 @@ fr = {
       "Depuis LLVM IR, fmul et fadd marqués contract fusionnés comme LLVM les fusionne ; le signe des NaN constants comme clang le donne."
       "Les typedef alignés de structures et d'unions disposés comme GCC et clang les disposent, Windows compris."
       "Sur ARMv7, les flottants en mémoire passent par vldr et vstr, et un produit lu une fois est accumulé par vmla ou vmls : un pas d'un n-body de 1152 à 540 instructions, clang 548."
+      "L'IR dit quand l'arithmétique ne déborde pas (nsw, nuw), depuis le C, LLVM IR et rustc ; les compteurs de boucle de 32 bits deviennent des compteurs de 64 bits : sorting.c, 10 à 11 % d'instructions en moins sur x86-64, AArch64 et RISC-V 64."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1098,6 +1100,7 @@ es = {
       "Desde LLVM IR, fmul y fadd marcados contract se fusionan como los fusiona LLVM; el signo de los NaN constantes como lo da clang."
       "Los typedef alineados de estructuras y uniones dispuestos como los disponen GCC y clang, Windows incluido."
       "En ARMv7, los flotantes en memoria pasan por vldr y vstr, y un producto leído una vez se acumula con vmla o vmls: un paso de un n-body de 1152 a 540 instrucciones, clang 548."
+      "El IR dice cuándo la aritmética no desborda (nsw, nuw), desde C, LLVM IR y rustc; los contadores de bucle de 32 bits pasan a 64 bits: sorting.c, entre un 10 y un 11 % menos de instrucciones en x86-64, AArch64 y RISC-V 64."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
