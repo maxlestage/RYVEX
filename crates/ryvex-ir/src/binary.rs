@@ -264,11 +264,16 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             // The bits: every NaN is kept as it is.
             w.bytes.extend_from_slice(&x.to_bits().to_le_bytes());
         }
-        Inst::Bin(op, a, b) => {
-            w.u8(3);
+        Inst::Bin(op, a, b, wrap) => {
+            // Without flags as before them; with them, another code and
+            // their bits after the operands.
+            w.u8(if wrap.is_none() { 3 } else { 40 });
             w.u8(index_of(BinOp::ALL, op));
             w.value(*a);
             w.value(*b);
+            if !wrap.is_none() {
+                w.u8(wrap.bits());
+            }
         }
         Inst::Unary(op, a) => {
             w.u8(4);
@@ -505,7 +510,14 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
             }
             Inst::Fconst(f64::from_bits(u64::from_le_bytes(b)))
         }
-        3 => Inst::Bin(r.named(BinOp::ALL)?, r.value()?, r.value()?),
+        3 => Inst::Bin(r.named(BinOp::ALL)?, r.value()?, r.value()?, Wrap::NONE),
+        40 => {
+            let (op, a, b) = (r.named(BinOp::ALL)?, r.value()?, r.value()?);
+            match Wrap::from_bits(r.u8()?) {
+                Some(w) if !w.is_none() => Inst::Bin(op, a, b, w),
+                _ => return Err(bad()),
+            }
+        }
         4 => Inst::Unary(r.named(UnOp::ALL)?, r.value()?),
         5 => Inst::Icmp(r.named(ICond::ALL)?, r.value()?, r.value()?),
         6 => Inst::Fcmp(r.named(FCond::ALL)?, r.value()?, r.value()?),

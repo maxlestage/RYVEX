@@ -23,7 +23,7 @@
 
 use crate::util::{ConstPool, Replacements, pointer_mask, remove_marked};
 use ryvex_ir::analysis::Cfg;
-use ryvex_ir::{BinOp, CastOp, Function, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, Function, Inst, Type, UnOp, Value, Wrap};
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
@@ -133,7 +133,7 @@ fn is_candidate(f: &Function, v: Value) -> bool {
     }
     match *f.inst(v) {
         Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, ..) => true,
-        Inst::Bin(BinOp::Shl, _, k) => matches!(*f.inst(k), Inst::Iconst(k) if k < 32),
+        Inst::Bin(BinOp::Shl, _, k, _) => matches!(*f.inst(k), Inst::Iconst(k) if k < 32),
         Inst::Unary(UnOp::Neg | UnOp::Not, _) => true,
         _ => false,
     }
@@ -145,7 +145,7 @@ fn reads_low(f: &Function, u: Value, v: Value, ptr32: bool, low: &[bool]) -> boo
         Inst::Cast(CastOp::Trunc, _) => f.ty(u).is_some_and(|t| t.bits() <= 32),
         Inst::Cast(CastOp::Bitcast, _) => ptr32 && f.ty(u) == Some(Type::Ptr),
         // The value shifted, not the count.
-        Inst::Bin(BinOp::Shl, a, k) => low[u.index()] && a == v && k != v,
+        Inst::Bin(BinOp::Shl, a, k, _) => low[u.index()] && a == v && k != v,
         _ => low[u.index()],
     }
 }
@@ -182,10 +182,10 @@ fn narrow(
     new: &mut Vec<Value>,
 ) -> Value {
     let inst = match f.inst(v).clone() {
-        Inst::Bin(op, a, b) => {
+        Inst::Bin(op, a, b, _) => {
             let a = operand(f, a, ptr32, narrowed, consts, new);
             let b = operand(f, b, ptr32, narrowed, consts, new);
-            Inst::Bin(op, a, b)
+            Inst::Bin(op, a, b, Wrap::NONE)
         }
         Inst::Unary(op, a) => Inst::Unary(op, operand(f, a, ptr32, narrowed, consts, new)),
         other => unreachable!("not a candidate: {other:?}"),

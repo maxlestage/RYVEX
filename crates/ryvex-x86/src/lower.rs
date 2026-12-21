@@ -503,7 +503,7 @@ impl Lower<'_> {
     fn foldable_load(&self, v: Value, before: &[Value]) -> Option<Value> {
         let f = &self.p.func;
         let t = f.ty(v)?;
-        let I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) = *f.inst(v) else {
+        let I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b, _) = *f.inst(v) else {
             return None;
         };
         if !t.is_float() {
@@ -619,7 +619,7 @@ impl Lower<'_> {
     /// which `test x, k` reads.
     fn tested(&self, c: Value) -> Option<(Value, u32)> {
         match *self.p.func.inst(c) {
-            I::Bin(BinOp::And, x, k) if self.ty(c) != Type::I64 => Some((x, self.konst(k)? as u32)),
+            I::Bin(BinOp::And, x, k, _) if self.ty(c) != Type::I64 => Some((x, self.konst(k)? as u32)),
             _ => None,
         }
     }
@@ -690,7 +690,7 @@ impl Lower<'_> {
         let part = |x: Value, reader: Option<Value>, made: &mut Made| -> Option<BitsPart> {
             match *f.inst(x) {
                 I::Iconst(k) => Some(BitsPart::Const(k & it.mask())),
-                I::Bin(BinOp::And, a, b) => {
+                I::Bin(BinOp::And, a, b, _) => {
                     let (y, m) = match (f.inst(a), f.inst(b)) {
                         (_, I::Iconst(m)) => (a, *m & it.mask()),
                         (I::Iconst(m), _) => (b, *m & it.mask()),
@@ -712,7 +712,7 @@ impl Lower<'_> {
             }
         };
         let parts = match *f.inst(w) {
-            I::Bin(BinOp::Or, p, q) => {
+            I::Bin(BinOp::Or, p, q, _) => {
                 made.push((w, None));
                 let parts = vec![part(p, Some(w), &mut made)?, part(q, Some(w), &mut made)?];
                 if parts.iter().all(|x| matches!(x, BitsPart::Const(_))) {
@@ -814,7 +814,7 @@ impl Lower<'_> {
                 };
                 Some(Cond::Cmp { at: c, pred, x, y })
             }
-            I::Bin(op @ (BinOp::And | BinOp::Or), a, b) if depth > 0 && f.ty(c) == Some(Type::I8) => {
+            I::Bin(op @ (BinOp::And | BinOp::Or), a, b, _) if depth > 0 && f.ty(c) == Some(Type::I8) => {
                 let op = if op == BinOp::And { FLogic::And } else { FLogic::Or };
                 let (a, b) = (self.mask_of(a, t, depth - 1)?, self.mask_of(b, t, depth - 1)?);
                 Some(Cond::Both { at: c, op, a: Box::new(a), b: Box::new(b) })
@@ -1116,7 +1116,7 @@ impl Lower<'_> {
                     self.mov_t(t, d, a)
                 }
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             // FMA: `vfmadd231sd d, a, b` on a copy of the addend, a negated
             // factor or addend read there alone taken by `vfnmadd231sd`,
             // `vfmsub231sd`; without FMA, a call or two operations

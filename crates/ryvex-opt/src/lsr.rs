@@ -22,16 +22,20 @@
 //! and left shifts by constants, and their truncations: all of these are
 //! exact modulo the width of the type, as the IR computes. An extension
 //! (`sext`, `zext`) to a type of more bits is not: `sext (i + 1)` is not
-//! `sext i + 1` when `i + 1` wraps, and the IR does not say that it may
-//! not (C does for `int`; the IR has no `nsw`). An extension is read as a
+//! `sext i + 1` when `i + 1` wraps. An extension is read as a
 //! form only when the value extended is the counter times a constant plus
-//! a constant, and that value is shown never to wrap on any turn: the
+//! a constant, and that value is shown never to wrap on any turn: its
+//! operations promise it (`nsw` for `sext`, `nuw` for `zext`, as C's `int`
+//! arithmetic does, the increment of the counter among them), or the
 //! counter grows by `c` and the test of the latch, which every turn after
 //! the first passed to begin, bounds it (`i + c < n` lets `i` reach `n -
 //! 1` at most), as does what is known of its start and of `n` (constants,
 //! the tests that lead to the preheader, the counters of the loops around).
 //! An extension to as many bits as the value has, or fewer (`sext` of an
 //! `i32` to a `ptr` of 32 bits), changes no bit that counts, and is exact.
+//! On a 64-bit target, a counter whose increment promises not to wrap has
+//! become a counter of 64 bits before: [`crate::widen`] runs first, as
+//! LLVM's `indvars` does, and no extension of it is left.
 //!
 //! The values read as forms that something else in the loop uses (a load,
 //! a store, a call) are rewritten when all their uses are in the loop (but
@@ -76,7 +80,14 @@
 //! turn). An instruction is counted as the backends of x86, AArch64 and
 //! ARM compute an address: the scaling of an index by 1, 2, 4 or 8 and an
 //! addition read only as an address cost nothing, being operands of the
-//! access, nor does a cast that keeps the bits. When all the groups of a
+//! access, nor does a cast that keeps the bits. What the rewriting
+//! computes before the loop (the starts of the new phis, the end of the
+//! test) runs each time the loop is entered, unless it goes before a loop
+//! around it: the instructions it saves in [`TURNS`] turns, and the
+//! registers it frees but for the values that live after the loop all the
+//! same, must make up for it. The copies at the end of a merge sort, a
+//! turn or two at each call, beside an index of their own that stays, so
+//! no longer advance as pointers. When all the groups of a
 //! loop do not pay, the group without which the balance is best is left
 //! out, until they pay.
 //! The instructions computed once go to the outermost preheader whose
@@ -85,7 +96,7 @@
 
 use crate::util::{Replacements, int_const, mask, phi_count, phis, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
-use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -97,6 +108,9 @@ const RANGE_DEPTH: u32 = 6;
 const MAX_GROUPS: usize = 12;
 /// The dominators whose entering edge gives a fact, at most.
 const MAX_FACT_BLOCKS: usize = 32;
+/// The turns a loop is taken to run each time it is entered, to weigh what
+/// a rewriting computes before it against what it saves at each turn.
+const TURNS: usize = 4;
 
 /// The bits of a value of type `ty` on the target (a `ptr` has those of
 /// its pointers).
@@ -432,9 +446,9 @@ impl<'a> Analysis<'a> {
             }
             let k = |x: Value| int_const(f, x).map(|k| k & mask(ty));
             let step = match *f.inst(next) {
-                Inst::Bin(BinOp::Add, a, b) if a == phi => k(b),
-                Inst::Bin(BinOp::Add, a, b) if b == phi => k(a),
-                Inst::Bin(BinOp::Sub, a, b) if a == phi => k(b).map(|k| k.wrapping_neg() & mask(ty)),
+                Inst::Bin(BinOp::Add, a, b, _) if a == phi => k(b),
+                Inst::Bin(BinOp::Add, a, b, _) if b == phi => k(a),
+                Inst::Bin(BinOp::Sub, a, b, _) if a == phi => k(b).map(|k| k.wrapping_neg() & mask(ty)),
                 _ => None,
             };
             if let Some(step) = step.filter(|&s| s != 0) {
@@ -532,7 +546,7 @@ impl<'a> Analysis<'a> {
                     meet(&mut r, o);
                 }
             }
-            Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) if int_const(f, b).is_some() => {
+            Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) if int_const(f, b).is_some() => {
                 let k = signed(w, int_const(f, b).unwrap_or(0));
                 let k = if op == BinOp::Sub { -k } else { k };
                 let o = self.range(a, is_signed, at, depth + 1);
@@ -674,9 +688,9 @@ impl<'a> Analysis<'a> {
                 Some(Form { terms: vec![(Atom::Start(v), 1)], konst: 0, step: k.step })
             }
             Inst::Copy(a) => sub(a),
-            Inst::Bin(BinOp::Add, a, b) => Some(sub(a)?.add(&sub(b)?, m)),
-            Inst::Bin(BinOp::Sub, a, b) => Some(sub(a)?.add(&sub(b)?.scale(m, m), m)),
-            Inst::Bin(BinOp::Mul, a, b) => {
+            Inst::Bin(BinOp::Add, a, b, _) => Some(sub(a)?.add(&sub(b)?, m)),
+            Inst::Bin(BinOp::Sub, a, b, _) => Some(sub(a)?.add(&sub(b)?.scale(m, m), m)),
+            Inst::Bin(BinOp::Mul, a, b, _) => {
                 let (x, y) = (sub(a)?, sub(b)?);
                 match (x.as_const(), y.as_const()) {
                     (_, Some(k)) => Some(x.scale(k, m)),
@@ -684,7 +698,7 @@ impl<'a> Analysis<'a> {
                     _ => None,
                 }
             }
-            Inst::Bin(BinOp::Shl, a, b) => {
+            Inst::Bin(BinOp::Shl, a, b, _) => {
                 let k = int_const(f, b).filter(|&k| k < bits(ty) as u64)?;
                 Some(sub(a)?.scale(1 << k, m))
             }
@@ -759,13 +773,20 @@ impl<'a> Analysis<'a> {
         if depth > 8 || !self.inside(l, inner, v) {
             return None;
         }
+        // An operation that promises not to wrap (`nsw` for `sext`, `nuw`
+        // for `zext`) stays within the numbers of its width by itself, as
+        // does a counter whose increment promises it.
+        let keeps = |w: Wrap| if is_signed { w.nsw() } else { w.nuw() };
+        let mut promised = false;
         let r = match *f.inst(v) {
             Inst::Phi(_) => {
-                shape.counters.iter().find(|k| k.phi == v)?;
+                let k = shape.counters.iter().find(|k| k.phi == v)?;
+                promised = matches!(*f.inst(k.next), Inst::Bin(_, _, _, wrap) if keeps(wrap));
                 (Some(v), 1, 0)
             }
             Inst::Copy(a) => self.affine(l, inner, shape, a, is_signed, depth + 1)?,
-            Inst::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl), a, b) => {
+            Inst::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl), a, b, wrap) => {
+                promised = keeps(wrap);
                 let x = self.affine(l, inner, shape, a, is_signed, depth + 1)?;
                 let y = if op == BinOp::Shl {
                     let k = int_const(f, b).filter(|&k| k < w as u64)?;
@@ -787,6 +808,9 @@ impl<'a> Analysis<'a> {
             }
             _ => return None,
         };
+        if promised {
+            return Some(r);
+        }
         // Every turn keeps the value within the numbers of its width.
         let (a, b) = match r.0 {
             None => (r.2, r.2),
@@ -953,13 +977,13 @@ impl<'a> Analysis<'a> {
         let f = self.f;
         let groups: Vec<Group> = chosen.iter().map(|&i| groups[i].clone()).collect();
         let mut exit = self.exit(shape, &groups);
-        let (mut dead, mut freed, mut removed) = self.effect(l, inner, shape, &groups, exit.as_ref());
+        let (mut dead, mut freed, mut removed, mut live_after) = self.effect(l, inner, shape, &groups, exit.as_ref());
         // A test rewritten while its counter stays saves nothing.
         if let Some(e) = &exit
             && !dead.contains(&e.test.counter)
         {
             exit = None;
-            (dead, freed, removed) = self.effect(l, inner, shape, &groups, None);
+            (dead, freed, removed, live_after) = self.effect(l, inner, shape, &groups, None);
         }
         let in_place =
             groups.iter().flat_map(|g| &g.members).filter(|m| m.1 != 0 && !folds(f, self.users, m.0, m.1)).count();
@@ -970,9 +994,66 @@ impl<'a> Analysis<'a> {
         let new = groups.len() + end as usize;
         let added = groups.len() + exit.is_some() as usize * (1 + !end as usize) + in_place;
         // Fewer instructions at each turn, or as many and fewer registers.
-        let pays = new <= freed && (removed > added || (removed == added && new < freed));
+        let mut pays = new <= freed && (removed > added || (removed == added && new < freed));
+        // What is computed before the loop each time it is entered (the
+        // starts of the new phis, the end of the test) is paid for by the
+        // turns: a loop of a few turns (the copies at the end of a merge)
+        // saves less than it costs. Computed once before a loop around, it
+        // costs nothing that counts.
+        let setup = self.setup(l, shape, &groups, exit.as_ref());
+        let registers = (freed - live_after).saturating_sub(new);
+        if setup > 0 && removed.saturating_sub(added) * TURNS + registers < setup {
+            pays = false;
+        }
         let exit = exit.map(|e| Exit { group: chosen[e.group], ..e });
         (pays, (freed as i64 - new as i64, removed as i64 - added as i64), exit, dead)
+    }
+
+    /// The instructions computed before the loop each time it is entered
+    /// for the groups and the test (as [`Emit::form`] computes their
+    /// values): none when all of them go before a loop around it, whose
+    /// turns pay for them.
+    fn setup(&self, l: &Loop, shape: &Shape, groups: &[Group], exit: Option<&Exit>) -> usize {
+        let f = self.f;
+        let start = |p: Value| shape.counters.iter().find(|k| k.phi == p).map_or(p, |k| k.start);
+        // The loop around it, if any: what it defines is new at each entry.
+        let around = self.all.iter().filter(|m| m.header != l.header && m.contains(l.header)).max_by_key(|m| m.depth);
+        let mut each_entry = around.is_none();
+        let mut cost = |form: &Form, bound: Option<(Value, Value)>| {
+            let mut n = 0;
+            let mut acc = false;
+            for &(atom, coef) in &form.terms {
+                let v = match atom {
+                    Atom::Inv(v) | Atom::CastInv(_, v) => v,
+                    Atom::Start(p) | Atom::CastStart(_, p) => match bound {
+                        Some((counter, n)) if counter == p => n,
+                        _ => start(p),
+                    },
+                };
+                let konst = int_const(f, v).is_some();
+                if around.is_some_and(|m| self.block(v).is_some_and(|b| m.contains(b))) {
+                    each_entry = true;
+                }
+                if konst {
+                    continue;
+                }
+                n += matches!(atom, Atom::CastInv(op, _) | Atom::CastStart(op, _) if op != CastOp::Bitcast) as usize;
+                n += (coef != 1) as usize;
+                n += acc as usize;
+                acc = true;
+            }
+            n + (acc && form.konst != 0) as usize
+        };
+        let mut total: usize = groups.iter().map(|g| cost(&g.form, None)).sum();
+        if let Some(e) = exit {
+            let bound = match e.bound {
+                Bound::Value(n) => n,
+                // A constant: the end is computed from it as from a value.
+                Bound::Const(_) => e.test.bound,
+            };
+            total += cost(&groups[e.group].form, Some((e.test.counter, bound)));
+        }
+        if each_entry { total } else { 0 }
     }
 
     /// What an instruction costs at each turn, as the backends compute an
@@ -1000,8 +1081,8 @@ impl<'a> Analysis<'a> {
         match *f.inst(v) {
             Inst::Phi(_) | Inst::Copy(_) | Inst::Cast(CastOp::Bitcast, _) => 0,
             Inst::Cast(_, a) if bits(f.value_type(v)) <= bits(f.value_type(a)) => 0,
-            Inst::Bin(BinOp::Shl, _, b) if k(b).is_some_and(|k| k <= 3) => 0,
-            Inst::Bin(BinOp::Mul, _, b) if k(b).is_some_and(|k| matches!(k, 1 | 2 | 4 | 8)) => 0,
+            Inst::Bin(BinOp::Shl, _, b, _) if k(b).is_some_and(|k| k <= 3) => 0,
+            Inst::Bin(BinOp::Mul, _, b, _) if k(b).is_some_and(|k| matches!(k, 1 | 2 | 4 | 8)) => 0,
             Inst::Bin(BinOp::Add, ..) if only_addresses(v) => 0,
             _ => 1,
         }
@@ -1106,7 +1187,7 @@ impl<'a> Analysis<'a> {
         shape: &Shape,
         groups: &[Group],
         exit: Option<&Exit>,
-    ) -> (Vec<Value>, usize, usize) {
+    ) -> (Vec<Value>, usize, usize, usize) {
         let f = self.f;
         let member: HashSet<Value> = groups.iter().flat_map(|g| &g.members).map(|m| m.0).collect();
         // The values that may go: what the members are computed from in
@@ -1179,6 +1260,7 @@ impl<'a> Analysis<'a> {
         // The values the loop needs throughout: its counters, the values
         // from outside it reads (constants aside).
         let mut freed = 0;
+        let mut live_after = 0;
         let mut seen: Vec<Value> = vec![];
         let mut candidates: Vec<Value> = vec![];
         for &v in &gone {
@@ -1208,6 +1290,15 @@ impl<'a> Analysis<'a> {
             }) || self.users.terms(a).iter().any(|&b| l.contains(b));
             if !in_loop_read {
                 freed += 1;
+                // Read after the loop, it keeps its register through it all
+                // the same (a block after the loop comes after its header
+                // in the order of the graph; one before it too, at worst).
+                let after = |b: Block| !l.contains(b) && self.cfg.order[b.index()] > self.cfg.order[l.header.index()];
+                if self.users.insts(a).iter().any(|&u| self.block(u).is_some_and(after))
+                    || self.users.terms(a).iter().any(|&b| after(b))
+                {
+                    live_after += 1;
+                }
             }
         }
         // A group read in a loop inside lives through it already: its new
@@ -1227,7 +1318,7 @@ impl<'a> Analysis<'a> {
                 freed += 1;
             }
         }
-        (gone, freed, removed)
+        (gone, freed, removed, live_after)
     }
 }
 
@@ -1250,7 +1341,7 @@ fn free(f: &Function, v: Value) -> bool {
     match *f.inst(v) {
         Inst::Iconst(_) | Inst::Addr(_) | Inst::Slot { .. } => true,
         Inst::Cast(CastOp::Bitcast, a) => free(f, a),
-        Inst::Bin(BinOp::Add, a, b) => {
+        Inst::Bin(BinOp::Add, a, b, _) => {
             (free(f, a) && int_const(f, b).is_some()) || (free(f, b) && int_const(f, a).is_some())
         }
         _ => false,
@@ -1356,7 +1447,7 @@ impl Emit<'_> {
             }
             _ => {
                 let (a, b) = (self.value(f, a, ty), self.value(f, b, ty));
-                Opd::V(self.push(f, Inst::Bin(op, a, b), ty, &[a, b]))
+                Opd::V(self.push(f, Inst::Bin(op, a, b, Wrap::NONE), ty, &[a, b]))
             }
         }
     }
@@ -1420,7 +1511,7 @@ fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Opt
         let phi = f.add_inst(Inst::Phi(vec![(shape.pre, start)]), Some(g.ty));
         let at = phi_count(f, shape.header);
         f.block_mut(shape.header).insts.insert(at, phi);
-        let next = f.add_inst(Inst::Bin(BinOp::Add, phi, step), Some(g.ty));
+        let next = f.add_inst(Inst::Bin(BinOp::Add, phi, step, Wrap::NONE), Some(g.ty));
         f.block_mut(shape.latch).insts.push(next);
         if let Inst::Phi(incoming) = f.inst_mut(phi) {
             incoming.push((shape.latch, next));
@@ -1442,7 +1533,7 @@ fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Opt
                 }
             } else {
                 let k = emit.value(f, Opd::K(d), g.ty);
-                *f.inst_mut(v) = Inst::Bin(BinOp::Add, phi, k);
+                *f.inst_mut(v) = Inst::Bin(BinOp::Add, phi, k, Wrap::NONE);
             }
         }
     }
@@ -1465,6 +1556,8 @@ fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Opt
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    // The counters that promise not to wrap, of 64 bits first.
+    let widened = crate::widen::run(f);
     // The graph and its loops, made again when a preheader is added.
     let mut graph: Option<(Cfg, DomTree, Vec<Loop>)> = None;
     let mut done: HashSet<Block> = HashSet::new();
@@ -1512,5 +1605,5 @@ pub fn run(f: &mut Function) -> bool {
             graph = None;
         }
     }
-    changed > 0
+    widened || changed > 0
 }

@@ -14,7 +14,7 @@
 //! caller if there is one; [`Fb::throw`] returns one.
 
 use crate::world::World;
-use ryvex_ir::{BinOp, Block, CastOp, FCond, FmaOp, Function, ICond, Inst, Linkage, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, FmaOp, Function, ICond, Inst, Linkage, Term, Type, UnOp, Value, Wrap};
 use std::cell::{Cell, RefCell};
 
 pub(crate) struct Fb<'w> {
@@ -137,7 +137,7 @@ impl<'w> Fb<'w> {
 
     pub fn bin(&self, op: BinOp, a: Value, b: Value) -> Value {
         let ty = self.ty(a);
-        self.push(Inst::Bin(op, a, b), Some(ty))
+        self.push(Inst::Bin(op, a, b, Wrap::NONE), Some(ty))
     }
 
     pub fn cast(&self, op: CastOp, a: Value, ty: Type) -> Value {

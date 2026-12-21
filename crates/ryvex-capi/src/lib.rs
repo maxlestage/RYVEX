@@ -67,6 +67,9 @@ pub mod consts {
     pub const RYVEX_BINOP_FSUB: u32 = 14;
     pub const RYVEX_BINOP_FMUL: u32 = 15;
     pub const RYVEX_BINOP_FDIV: u32 = 16;
+    // the flags of ryvex_build_bin_wrap
+    pub const RYVEX_WRAP_NSW: u32 = 1;
+    pub const RYVEX_WRAP_NUW: u32 = 2;
     // ryvex_unop_t
     pub const RYVEX_UNOP_NEG: u32 = 0;
     pub const RYVEX_UNOP_NOT: u32 = 1;

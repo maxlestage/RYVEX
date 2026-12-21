@@ -594,7 +594,7 @@ fn helpers_of(f: &Function, needed: &mut Vec<Helper>) {
     for d in &f.insts {
         let ty = d.ty.map(scalar);
         let h = match &d.inst {
-            I::Bin(BinOp::UDiv | BinOp::SDiv | BinOp::URem, _, b) if by_shifts(b) => continue,
+            I::Bin(BinOp::UDiv | BinOp::SDiv | BinOp::URem, _, b, _) if by_shifts(b) => continue,
             I::Bin(BinOp::SDiv | BinOp::SRem, ..) | I::VBin(BinOp::SDiv | BinOp::SRem, ..) if ty == Some(Type::I64) => {
                 Helper::SDivMod
             }
@@ -646,7 +646,7 @@ fn divides_32(f: &Function) -> bool {
     let scalar = |t: Type| t.lane().map_or(t, |l| l.ty());
     f.insts.iter().any(|d| {
         let (op, b) = match &d.inst {
-            I::Bin(op, _, b) | I::VBin(op, _, b) => (*op, *b),
+            I::Bin(op, _, b, _) | I::VBin(op, _, b) => (*op, *b),
             _ => return false,
         };
         let signed = matches!(op, BinOp::SDiv | BinOp::SRem);

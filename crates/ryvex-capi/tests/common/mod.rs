@@ -214,6 +214,9 @@ impl Builder {
     pub fn bin(&self, op: u32, a: u32, b: u32) -> u32 {
         value!(ryvex_build_bin(self.0, op, a, b))
     }
+    pub fn bin_wrap(&self, op: u32, a: u32, b: u32, flags: u32) -> u32 {
+        value!(ryvex_build_bin_wrap(self.0, op, a, b, flags))
+    }
     pub fn unary(&self, op: u32, a: u32) -> u32 {
         value!(ryvex_build_unary(self.0, op, a))
     }

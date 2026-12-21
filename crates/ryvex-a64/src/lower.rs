@@ -437,14 +437,14 @@ impl Lower<'_> {
     /// the shift read only there: the other operand and the shift.
     fn shifted_operand(&self, v: Value) -> Option<(Value, Value)> {
         let f = &self.p.func;
-        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) = *f.inst(v) else { return None };
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) = *f.inst(v) else { return None };
         let t = f.ty(v)?;
         if !matches!(t, Type::I32 | Type::I64 | Type::Ptr) {
             return None;
         }
         let is_shl = |x: Value| {
             self.p.uses[x.index()] == 1
-                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k)
+                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k, _)
                     if matches!(f.inst(*k), I::Iconst(k) if (1..t.bits() as u64).contains(k)))
         };
         if is_shl(b) {
@@ -465,7 +465,7 @@ impl Lower<'_> {
     fn indexed(&self, a: Value, t: Type) -> Option<(Value, Value, u8, Vec<Value>)> {
         let f = &self.p.func;
         let once = |x: Value| self.p.uses[x.index()] == 1;
-        let I::Bin(BinOp::Add, p, q) = *f.inst(a) else { return None };
+        let I::Bin(BinOp::Add, p, q, _) = *f.inst(a) else { return None };
         if f.ty(a) != Some(Type::Ptr) || !once(a) {
             return None;
         }
@@ -480,7 +480,7 @@ impl Lower<'_> {
                 made.push(i);
                 i = y;
             }
-            if let I::Bin(BinOp::Shl, y, k) = *f.inst(i)
+            if let I::Bin(BinOp::Shl, y, k, _) = *f.inst(i)
                 && once(i)
                 && let I::Iconst(k) = *f.inst(k)
             {
@@ -710,7 +710,7 @@ impl Lower<'_> {
                 let (d, a) = (self.reg(v), self.reg(a));
                 self.mov(t.expect("typed"), d, a)
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             // `fmadd`, or with negations `fmsub`, `fnmsub`, `fnmadd`.
             I::Fma(..) => {
                 let ([a, b, c], neg_product, neg_addend) = ryvex_codegen::fma::operands(f, v, &self.fused);
@@ -921,7 +921,7 @@ impl Lower<'_> {
                 if let Some((other, shl)) = self.shifted_operand(v)
                     && self.fused[shl.index()] =>
             {
-                let I::Bin(_, x, k) = *self.p.func.inst(shl) else { unreachable!() };
+                let I::Bin(_, x, k, _) = *self.p.func.inst(shl) else { unreachable!() };
                 let Some(k) = self.constant(k) else { unreachable!() };
                 let (a, b) = (self.reg(other), self.reg(x));
                 self.e(Inst::AluShift { sub: op == BinOp::Sub, wide: w, dst: d, a, b, shift: k as u8 });

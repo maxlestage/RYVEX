@@ -2304,8 +2304,8 @@ b0:
     let param = |k: &Value| matches!(f.inst(*k), Inst::Param(1));
     // The shifts of 64 bits by `and 63` and `and 255` read the amount; the
     // one masked by 31 keeps its `and`.
-    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl | BinOp::LShr, _, k) if param(k))), 2, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, _, k) if !param(k))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl | BinOp::LShr, _, k, _) if param(k))), 2, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, _, k, _) if !param(k))), 1, "{f}");
 }
 
 /// The roundings of constants are computed (but of a NaN), those of
@@ -2906,6 +2906,272 @@ b0:
         Inst::Store(x, ..) => Some(x),
         _ => None,
     });
-    let Some(Inst::Bin(BinOp::Add, p, _)) = stored.map(|x| f.inst(x)) else { panic!("{f}") };
+    let Some(Inst::Bin(BinOp::Add, p, _, _)) = stored.map(|x| f.inst(x)) else { panic!("{f}") };
     assert!(matches!(f.inst(*p), Inst::Phi(_)), "{f}");
+}
+
+// --- nsw and nuw ---
+
+/// The function `f` of a module whose `main` calls it on `args`: `f` takes
+/// `x` (an `i32`) and computes `body`, its result `r`.
+fn wrapped(body: &str) -> Module {
+    let text = format!(
+        "fn @f(i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n{body}\n}}\n\nexport fn @main() -> i32 {{\nb0:\n  \
+         v0:i32 = iconst 5\n  v1:i32 = call @f(v0)\n  ret v1\n}}\n"
+    );
+    apply(&text, fold::run)
+}
+
+#[test]
+fn fold_decides_comparisons_of_sums_that_do_not_wrap() {
+    // `x + 1 > x` of an `add nsw` is true; of an `add` that may wrap, it
+    // is not known.
+    let m = wrapped(
+        "  v1:i32 = iconst 1\n  v2:i32 = add nsw v0, v1\n  v3:i8 = icmp sgt v2, v0\n  v4:i32 = zext v3\n  ret v4",
+    );
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Icmp(..))), 0, "{f}");
+    let m =
+        wrapped("  v1:i32 = iconst 1\n  v2:i32 = add v0, v1\n  v3:i8 = icmp sgt v2, v0\n  v4:i32 = zext v3\n  ret v4");
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Icmp(..))), 1, "{f}");
+    // `x + 3 < 10` is `x < 7` when nothing else reads the sum; an unsigned
+    // comparison needs `nuw`.
+    let m = wrapped(
+        "  v1:i32 = iconst 3\n  v2:i32 = add nsw v0, v1\n  v5:i32 = iconst 10\n  v3:i8 = icmp slt v2, v5\n  v4:i32 = zext v3\n  ret v4",
+    );
+    let f = m.function("f").unwrap();
+    assert!(f.to_string().contains("icmp slt v0, "), "{f}");
+    let m = wrapped(
+        "  v1:i32 = iconst 3\n  v2:i32 = add nsw v0, v1\n  v5:i32 = iconst 10\n  v3:i8 = icmp ult v2, v5\n  v4:i32 = zext v3\n  ret v4",
+    );
+    assert!(m.function("f").unwrap().to_string().contains("icmp ult v2, "), "{m}");
+    // The test of a loop on its increment stays one: the sum is read again.
+    let m = wrapped(
+        "  v1:i32 = iconst 3\n  v2:i32 = add nsw v0, v1\n  v5:i32 = iconst 10\n  v3:i8 = icmp slt v2, v5\n  v4:i32 = zext v3\n  v6:i32 = add v4, v2\n  ret v6",
+    );
+    assert!(m.function("f").unwrap().to_string().contains("icmp slt v2, "), "{m}");
+}
+
+#[test]
+fn fold_keeps_the_promises_its_rewrites_keep() {
+    // Constants that meet: both `nsw`, 1 + 2 a number, the sum `nsw`.
+    let m = wrapped(
+        "  v1:i32 = iconst 1\n  v2:i32 = add nsw v0, v1\n  v3:i32 = iconst 2\n  v4:i32 = add nsw v2, v3\n  ret v4",
+    );
+    let f = m.function("f").unwrap();
+    assert!(f.to_string().contains("add nsw v0, "), "{f}");
+    // One of them may wrap: the sum may.
+    let m =
+        wrapped("  v1:i32 = iconst 1\n  v2:i32 = add v0, v1\n  v3:i32 = iconst 2\n  v4:i32 = add nsw v2, v3\n  ret v4");
+    let f = m.function("f").unwrap();
+    assert!(f.to_string().contains("= add v0, ") && !f.to_string().contains("nsw"), "{f}");
+    // `x * 8` is `x << 3`, `nsw` and `nuw` kept; `x * 2^31` keeps `nuw` alone.
+    let m = wrapped("  v1:i32 = iconst 8\n  v2:i32 = mul nuw nsw v0, v1\n  ret v2");
+    assert!(m.function("f").unwrap().to_string().contains("shl nuw nsw v0, "), "{m}");
+    let m = wrapped("  v1:i32 = iconst 2147483648\n  v2:i32 = mul nuw nsw v0, v1\n  ret v2");
+    assert!(m.function("f").unwrap().to_string().contains("shl nuw v0, "), "{m}");
+    // `x - 4` is `x + -4`, signed; constants to the right keep the flags.
+    let m = wrapped("  v1:i32 = iconst 1\n  v2:i32 = add nsw v1, v0\n  ret v2");
+    assert!(m.function("f").unwrap().to_string().contains("add nsw v0, v1"), "{m}");
+}
+
+#[test]
+fn gvn_keeps_what_both_computations_promise() {
+    let text = "fn @f(i32, i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = add nsw v0, v1
+  v3:i32 = add v1, v0
+  v4:i32 = mul v2, v3
+  ret v4
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 2147483647
+  v1:i32 = iconst 3
+  v2:i32 = call @f(v1, v1)
+  ret v2
+}
+";
+    let m = apply(text, gvn::run);
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Add, ..))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Add, .., w) if w.nsw())), 0, "{f}");
+}
+
+/// `sum` of RECORDS with an increment that promises not to wrap (`add
+/// nsw`, as C's `i++` of an `int`), its guard left out.
+fn records_nsw() -> String {
+    RECORDS.replace("  v15:i32 = add v8, v3\n", "  v15:i32 = add nsw v8, v3\n")
+}
+
+#[test]
+fn widen_makes_a_counter_of_64_bits_of_an_increment_that_does_not_wrap() {
+    let m = lsr_in(&records_nsw(), DataLayout::LP64);
+    for name in ["sum", "sum5"] {
+        let f = m.function(name).unwrap();
+        // No extension at each turn, no counter of 32 bits.
+        let insts = &f.block(Block(2)).insts;
+        assert!(!insts.iter().any(|&v| matches!(f.inst(v), Inst::Cast(CastOp::Sext, _))), "{f}");
+        assert!(!insts.iter().any(|&v| f.ty(v) == Some(Type::I32)), "{f}");
+    }
+    // Widened alone, the counter is an `i64` compared with the extension of
+    // its bound, made before the loop.
+    let mut f = parse::module(&records_nsw()).unwrap().function("sum").unwrap().clone();
+    assert!(widen::run(&mut f));
+    verify::function(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    let text = f.to_string();
+    assert!(text.contains(":i64 = add nsw ") && text.contains(":i64 = phi [b1: "), "{text}");
+    // On 32-bit pointers, nothing is widened.
+    let m = lsr_in(&records_nsw(), DataLayout::ILP32);
+    let f = m.function("sum").unwrap();
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|&v| f.ty(v) == Some(Type::I32) && matches!(f.inst(v), Inst::Phi(_))),
+        "{f}"
+    );
+}
+
+#[test]
+fn widen_leaves_a_counter_that_may_wrap() {
+    let mut f = parse::module(RECORDS).unwrap().function("sum").unwrap().clone();
+    assert!(!widen::run(&mut f), "{f}");
+}
+
+#[test]
+fn widen_extends_by_zext_what_promises_nuw() {
+    // An unsigned counter, `for (unsigned i = 0; i != n; i++) s += a[i]`,
+    // its increment `nuw`, read through `zext`, and its value after the
+    // loop read narrow.
+    let text = "fn @sum(ptr, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i64 = iconst 0
+  v5:i64 = iconst 3
+  v6:i64 = bitcast v0
+  v7:i8 = icmp ne v2, v1
+  br v7, b1, b3
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v2], [b2: v15]
+  v9:i64 = phi [b1: v4], [b2: v14]
+  v10:i64 = zext v8
+  v11:i64 = shl v10, v5
+  v12:i64 = add v6, v11
+  v13:ptr = bitcast v12
+  v16:i64 = load v13
+  v14:i64 = add v9, v16
+  v15:i32 = add nuw v8, v3
+  v17:i8 = icmp ne v15, v1
+  br v17, b2, b3
+b3:
+  v18:i64 = phi [b0: v4], [b2: v14]
+  v19:i32 = phi [b0: v2], [b2: v15]
+  v20:i64 = zext v19
+  v21:i64 = add v18, v20
+  ret v21
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 21
+  store v1, v0
+  v2:i64 = iconst 300
+  store v2, v0+8
+  v3:i64 = iconst 4000
+  store v3, v0+16
+  v4:i32 = iconst 3
+  v5:i64 = call @sum(v0, v4)
+  ret v5
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("sum").unwrap();
+    let insts = &f.block(Block(2)).insts;
+    assert!(!insts.iter().any(|&v| matches!(f.inst(v), Inst::Cast(CastOp::Zext, _))), "{f}");
+    assert!(f.to_string().contains(":i64 = add nuw ") && f.to_string().contains("icmp ne v"), "{f}");
+}
+
+#[test]
+fn lsr_leaves_short_copies_beside_an_index_that_stays() {
+    // The copy at the end of a merge, `while (i < h) tmp[k++] = a[i++];`,
+    // outside any loop: a turn or two at each call. A pointer for `a + i`
+    // saves an extension at each turn but costs its start and its end at
+    // each entry, `k` stays beside it and `a` is read after the loop:
+    // nothing changes.
+    let text = "fn @copy(ptr, ptr, i32, i32, i32) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i32 = param 2
+  v3:i32 = param 3
+  v4:i32 = param 4
+  v5:i32 = iconst 1
+  v6:i64 = iconst 2
+  v7:i64 = bitcast v0
+  v8:i64 = bitcast v1
+  v9:i8 = icmp slt v2, v3
+  br v9, b1, b3
+b1:
+  jump b2
+b2:
+  v10:i32 = phi [b1: v2], [b2: v20]
+  v11:i32 = phi [b1: v4], [b2: v21]
+  v12:i64 = sext v10
+  v13:i64 = shl v12, v6
+  v14:i64 = add v7, v13
+  v15:ptr = bitcast v14
+  v16:i32 = load v15
+  v17:i64 = sext v11
+  v18:i64 = shl v17, v6
+  v19:i64 = add v8, v18
+  v22:ptr = bitcast v19
+  store v16, v22
+  v20:i32 = add v10, v5
+  v21:i32 = add v11, v5
+  v23:i8 = icmp slt v20, v3
+  br v23, b2, b3
+b3:
+  v24:i32 = phi [b0: v4], [b2: v21]
+  v26:ptr = bitcast v7
+  v27:i32 = load v26
+  v28:i32 = add v24, v27
+  ret v28
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:ptr = slot 64, 8
+  v2:i32 = iconst 7
+  store v2, v0+4
+  v3:i32 = iconst 9
+  store v3, v0+8
+  v4:i32 = iconst 1
+  v5:i32 = iconst 3
+  v6:i32 = iconst 2
+  v7:i32 = call @copy(v0, v1, v4, v5, v6)
+  v8:i32 = load v1+8
+  v9:i32 = load v1+12
+  v10:i32 = add v7, v8
+  v11:i32 = add v10, v9
+  ret v11
+}
+";
+    let m = lsr_in(text, DataLayout::LP64);
+    let f = m.function("copy").unwrap();
+    assert!(
+        !f.block(Block(2)).insts.iter().any(|&v| f.ty(v) == Some(Type::Ptr) && matches!(f.inst(v), Inst::Phi(_))),
+        "{f}"
+    );
 }

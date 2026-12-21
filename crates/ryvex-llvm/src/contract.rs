@@ -46,7 +46,7 @@ pub fn contract(f: &mut Function, marked: &[Value]) -> bool {
         let mut out = Vec::with_capacity(insts.len());
         for v in insts {
             let (sub, l, r) = match *f.inst(v) {
-                Inst::Bin(op @ (BinOp::FAdd | BinOp::FSub), l, r)
+                Inst::Bin(op @ (BinOp::FAdd | BinOp::FSub), l, r, _)
                 | Inst::VBin(op @ (BinOp::FAdd | BinOp::FSub), l, r)
                     if may[v.index()] && float(f.value_type(v)) =>
                 {
@@ -60,7 +60,7 @@ pub fn contract(f: &mut Function, marked: &[Value]) -> bool {
             // The factors of `x`, a product with the flag of this block
             // read only here.
             let product = |f: &Function, x: Value| match *f.inst(x) {
-                Inst::Bin(BinOp::FMul, p, q) | Inst::VBin(BinOp::FMul, p, q)
+                Inst::Bin(BinOp::FMul, p, q, _) | Inst::VBin(BinOp::FMul, p, q)
                     if may[x.index()]
                         && block_of[x.index()] == b as u32
                         && uses[x.index()] == 1

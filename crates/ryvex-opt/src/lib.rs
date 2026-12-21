@@ -99,6 +99,7 @@ pub mod sroa;
 mod timing;
 pub mod unroll;
 mod util;
+pub mod widen;
 
 pub use parallel::{jobs, set_jobs};
 pub use pipeline::{Pipeline, Plan};

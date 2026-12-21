@@ -143,8 +143,8 @@ fn never_below_zero(f: &Function, x: Value, depth: u32) -> bool {
         Inst::Fconst(c) => c >= 0.0 || c.is_nan(),
         // A square, a product or a sum of such values; not a quotient,
         // as `1.0 / -0.0` is minus infinity.
-        Inst::Bin(BinOp::FMul, a, b) if a == b => true,
-        Inst::Bin(BinOp::FMul | BinOp::FAdd, a, b) => above(a) && above(b),
+        Inst::Bin(BinOp::FMul, a, b, _) if a == b => true,
+        Inst::Bin(BinOp::FMul | BinOp::FAdd, a, b, _) => above(a) && above(b),
         // `a * b + c`, fused or not: a square or a product of such values,
         // plus such a value (`dx * dx + dy * dy` contracted).
         Inst::Fma(_, a, b, c) => (a == b || above(a) && above(b)) && above(c),
@@ -155,7 +155,7 @@ fn never_below_zero(f: &Function, x: Value, depth: u32) -> bool {
         Inst::Call(ref name, _, false) if matches!(name.as_str(), "sqrt" | "sqrtf" | "fabs" | "fabsf") => true,
         // An absolute value: the sign bit cleared.
         Inst::Cast(CastOp::Bitcast, i) => match *f.inst(i) {
-            Inst::Bin(BinOp::And, a, m) | Inst::Bin(BinOp::And, m, a) if f.ty(a) == f.ty(i) => {
+            Inst::Bin(BinOp::And, a, m, _) | Inst::Bin(BinOp::And, m, a, _) if f.ty(a) == f.ty(i) => {
                 let bits = f.ty(i).map_or(0, |t| t.bits());
                 matches!(*f.inst(m), Inst::Iconst(k) if bits > 0 && k >> (bits - 1) & 1 == 0)
             }

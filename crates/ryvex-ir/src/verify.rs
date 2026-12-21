@@ -438,11 +438,15 @@ impl Checker<'_> {
                 let t = self.ty(v)?;
                 want(t.is_float() && (t == Type::F64 || (*x as f32 as f64 == *x || x.is_nan())), "bad float constant")
             }
-            Inst::Bin(op, a, b) => {
+            Inst::Bin(op, a, b, wrap) => {
                 let (ta, tb, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(v)?);
                 want(ta == tb && ta == t, "operands and result of different types")?;
                 want(!t.is_vector(), "an operation of scalars on vectors")?;
-                want(op.is_float() == t.is_float(), "integer operation on floats, or the reverse")
+                want(op.is_float() == t.is_float(), "integer operation on floats, or the reverse")?;
+                want(
+                    wrap.is_none() || (Wrap::allowed(*op) && t.is_int() && t != Type::Ptr),
+                    &format!("{op}{wrap}: nuw and nsw are of add, sub, mul and shl of integers, not pointers"),
+                )
             }
             Inst::Unary(op, a) => {
                 let (ta, t) = (self.ty(*a)?, self.ty(v)?);

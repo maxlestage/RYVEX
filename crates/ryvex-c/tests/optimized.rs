@@ -28,7 +28,11 @@
 //!   is a member of a packed one are of bytes; the other accesses say
 //!   nothing, on every target. A call of `memcpy`, `memmove` or `memset`
 //!   says the alignment of the types of its pointers, which its copy
-//!   inlined heeds.
+//!   inlined heeds;
+//! - the sums, differences and products of signed integers (of `int` and
+//!   wider) promise not to wrap (`nsw`, as clang marks them), not those of
+//!   unsigned ones, of narrower types or of vectors; a loop indexed by an
+//!   `int` then extends no index at each turn on a 64-bit target.
 
 use ryvex_c::{Arch, FpContract, Level, Options};
 use ryvex_ir::{FmaOp, Function, Inst, Module, Value};
@@ -906,6 +910,47 @@ v4si pass(struct pv *p) { return take(p->v); }
         } else {
             assert_eq!(bytes, 0, "{n}: {}", function(&m, "pass"));
             assert!(pass.contains(&s("i64", 1)), "{n}: {}", function(&m, "pass"));
+        }
+    }
+}
+
+/// The flags of C arithmetic at -O0, as the front-end writes them, and a
+/// loop over an array indexed by an `int` at -O2: its counter is one of 64
+/// bits, no `sext` of it at each turn (that of the `int` read stays).
+#[test]
+fn signed_arithmetic_does_not_wrap() {
+    let src = "int f(int a, int b) { return a * b + 1; }
+unsigned g(unsigned a, unsigned b) { return a * b + 1; }
+long h(long a) { a++; return a - 3; }
+short k(short s) { s++; return s; }
+typedef int v4 __attribute__((vector_size(16)));
+v4 vec(v4 x, v4 y) { return x + y; }
+long sum(const int *p, int n) { long s = 0; for (int i = 0; i < n; i++) s += p[i]; return s; }
+long diff(const int *p, int n) { long s = 0; for (int i = 0; i + 1 < n; i++) s += p[i + 1] - (long)p[i]; return s; }
+";
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O0);
+        let text = |name: &str| function(&m, name).to_string();
+        assert!(text("f").contains(" = mul nsw ") && text("f").contains(" = add nsw "), "{}", text("f"));
+        assert!(!text("g").contains("nsw") && !text("g").contains("nuw"), "{}", text("g"));
+        assert!(text("h").contains(":i64 = add nsw ") && text("h").contains(":i64 = sub nsw "), "{}", text("h"));
+        // `s++` of a `short` is a sum of `int`s: it does not wrap there.
+        assert!(text("k").contains(":i32 = add nsw "), "{}", text("k"));
+        assert!(!text("vec").contains("nsw"), "{}", text("vec"));
+        let m = compile(src, arch, Level::O2);
+        for f in [function(&m, "sum"), function(&m, "diff")] {
+            let loops = ryvex_ir::analysis::loops(
+                &ryvex_ir::analysis::Cfg::new(f),
+                &ryvex_ir::analysis::DomTree::new(&ryvex_ir::analysis::Cfg::new(f)),
+            );
+            let sext_in_loops = loops
+            .iter()
+            .flat_map(|l| &l.blocks)
+            .flat_map(|&b| &f.block(b).insts)
+            .filter(|&&v| matches!(*f.inst(v), Inst::Cast(ryvex_ir::CastOp::Sext, x) if !matches!(f.inst(x), Inst::Load(..))))
+            .count();
+            assert!(!loops.is_empty(), "{}: {f}", arch.name());
+            assert_eq!(sext_in_loops, 0, "{}: {f}", arch.name());
         }
     }
 }

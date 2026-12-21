@@ -17,7 +17,7 @@
 //! `memarg` of WebAssembly) is split where the target says so
 //! ([`Target::hints`]), as one at any address.
 
-use ryvex_ir::{BinOp, ByteOrder, CastOp, DebugValue, Function, Inst, InstData, Type, TypeTag, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, DebugValue, Function, Inst, InstData, Type, TypeTag, Value, Wrap};
 use std::borrow::Cow;
 
 /// What a target wants of its accesses.
@@ -136,7 +136,7 @@ impl Emit<'_> {
     }
 
     fn bin(&mut self, op: BinOp, a: Value, b: Value, t: Type) -> Value {
-        self.push(Inst::Bin(op, a, b), Some(t))
+        self.push(Inst::Bin(op, a, b, Wrap::NONE), Some(t))
     }
 
     fn cast(&mut self, op: CastOp, a: Value, t: Type) -> Value {

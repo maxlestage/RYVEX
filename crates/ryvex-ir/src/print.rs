@@ -210,7 +210,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
             format!("iconst {}", ty.sext(*x))
         }
         Inst::Fconst(x) => format!("fconst {x:?}"),
-        Inst::Bin(op, a, b) => format!("{op} {a}, {b}"),
+        Inst::Bin(op, a, b, wrap) => format!("{op}{wrap} {a}, {b}"),
         Inst::Unary(op, a) => format!("{op} {a}"),
         Inst::Icmp(c, a, b) => format!("icmp {c} {a}, {b}"),
         Inst::Fcmp(c, a, b) => format!("fcmp {c} {a}, {b}"),

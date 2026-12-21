@@ -481,6 +481,22 @@ ryvex_status_t ryvex_build_fconst(ryvex_builder_t *b, ryvex_type_t ty, double x,
 ryvex_status_t ryvex_build_bin(ryvex_builder_t *b, ryvex_binop_t op, ryvex_value_t a, ryvex_value_t c,
                                ryvex_value_t *out);
 
+/* What an ADD, a SUB, a MUL or a SHL of integers (not of a PTR) may promise
+ * of its result, as LLVM's flags: NSW, that it does not leave the signed
+ * numbers of its type; NUW, the unsigned ones. The optimizer may assume the
+ * promise holds (a 32-bit index that grows by 1 then becomes one of 64 bits
+ * in a loop); a result that breaks it is undefined. */
+enum {
+    RYVEX_WRAP_NSW = 1,
+    RYVEX_WRAP_NUW = 2
+};
+
+/* ryvex_build_bin with the flags `flags` (0, RYVEX_WRAP_NSW, RYVEX_WRAP_NUW,
+ * or both): RYVEX_ERR_INVALID for flags on another operation or type. The
+ * text of the IR writes them `add nuw nsw v0, v1`. */
+ryvex_status_t ryvex_build_bin_wrap(ryvex_builder_t *b, ryvex_binop_t op, ryvex_value_t a, ryvex_value_t c,
+                                    uint32_t flags, ryvex_value_t *out);
+
 /* `op a`, of the type of `a`. */
 ryvex_status_t ryvex_build_unary(ryvex_builder_t *b, ryvex_unop_t op, ryvex_value_t a, ryvex_value_t *out);
 

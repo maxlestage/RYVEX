@@ -29,7 +29,7 @@
 //! least the length copied (or the length of a constant string with its
 //! terminator); the `printf` family only with a flag of 0.
 
-use ryvex_ir::{BinOp, CastOp, DataLayout, Function, ICond, Inst, Module, Type, Value};
+use ryvex_ir::{BinOp, CastOp, DataLayout, Function, ICond, Inst, Module, Type, Value, Wrap};
 use ryvex_opt::Level;
 use std::collections::HashMap;
 
@@ -129,7 +129,7 @@ impl Tracer<'_> {
                 Some(Within { size, offset: 0, values: vec![] })
             }
             Inst::Copy(x) | Inst::Cast(CastOp::Bitcast, x) => self.trace(f, *x, depth + 1),
-            Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
+            Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) => {
                 let (base, other) = match self.trace(f, *a, depth + 1) {
                     Some(w) => (w, *b),
                     None if *op == BinOp::Add => (self.trace(f, *b, depth + 1)?, *a),
@@ -216,7 +216,7 @@ fn string_length(f: &Function, v: Value, strings: &HashMap<String, Vec<u8>>, poi
     let (sym, offset) = match f.inst(v) {
         Inst::Addr(sym) => (sym, 0),
         Inst::Copy(x) | Inst::Cast(CastOp::Bitcast, x) => return string_length(f, *x, strings, pointer_bits),
-        Inst::Bin(BinOp::Add, a, b) => match (f.inst(*a), constant(f, *b, pointer_bits)) {
+        Inst::Bin(BinOp::Add, a, b, _) => match (f.inst(*a), constant(f, *b, pointer_bits)) {
             (Inst::Addr(sym), Some(k)) if k >= 0 => (sym, k as usize),
             _ => return None,
         },
@@ -338,10 +338,10 @@ fn dynamic_left(f: &mut Function, w: &Within, ty: Type, out: &mut Vec<Value>) ->
     };
     let mut offset = push(f, Inst::Iconst(w.offset as u64 & mask(ty.bits())), out);
     for (x, sub) in values {
-        offset = push(f, Inst::Bin(if sub { BinOp::Sub } else { BinOp::Add }, offset, x), out);
+        offset = push(f, Inst::Bin(if sub { BinOp::Sub } else { BinOp::Add }, offset, x, Wrap::NONE), out);
     }
     let past = push(f, Inst::Icmp(ICond::Ugt, offset, size), out);
-    let left = push(f, Inst::Bin(BinOp::Sub, size, offset), out);
+    let left = push(f, Inst::Bin(BinOp::Sub, size, offset, Wrap::NONE), out);
     let zero = push(f, Inst::Iconst(0), out);
     Some(push(f, Inst::Select(past, zero, left), out))
 }

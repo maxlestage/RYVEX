@@ -102,7 +102,7 @@ pub fn contract(f: &mut Function, aggressive: bool) -> bool {
                         return None;
                     }
                     match *f.inst(x) {
-                        Inst::Bin(BinOp::FMul, p, q) if aggressive || uses[x.index()] == 1 => {
+                        Inst::Bin(BinOp::FMul, p, q, _) if aggressive || uses[x.index()] == 1 => {
                             return Some((p, q, neg, negations, x));
                         }
                         Inst::Unary(UnOp::FNeg, m) if uses[x.index()] == 1 => {
@@ -113,7 +113,7 @@ pub fn contract(f: &mut Function, aggressive: bool) -> bool {
                     }
                 }
             };
-            let Inst::Bin(op @ (BinOp::FAdd | BinOp::FSub), l, r) = *f.inst(v) else {
+            let Inst::Bin(op @ (BinOp::FAdd | BinOp::FSub), l, r, _) = *f.inst(v) else {
                 out.push(v);
                 continue;
             };

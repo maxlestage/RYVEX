@@ -248,9 +248,9 @@ fn lane_op(f: &mut Function, out: &mut Vec<Value>, op: &Inst, l: Lane, x: Value,
                 std::cmp::Ordering::Equal => y,
                 std::cmp::Ordering::Greater => push(f, Inst::Cast(CastOp::Zext, y), t),
             };
-            push(f, Inst::Bin(op, x, count), t)
+            push(f, Inst::Bin(op, x, count, Wrap::NONE), t)
         }
-        Inst::VBin(op, ..) => push(f, Inst::Bin(op, x, y), t),
+        Inst::VBin(op, ..) => push(f, Inst::Bin(op, x, y, Wrap::NONE), t),
         Inst::VIcmp(..) | Inst::VFcmp(..) => {
             let c = match *op {
                 Inst::VIcmp(c, ..) => push(f, Inst::Icmp(c, x, y), Type::I8),

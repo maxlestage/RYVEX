@@ -413,7 +413,7 @@ impl Lower<'_> {
                 let (d, a) = (self.reg(v), self.reg(a));
                 self.mov(t.expect("typed"), d, a)
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             // `fmadd`, or `fmsub` for a negated addend; `fnmadd` and
             // `fnmsub` negate the result, not the product.
             I::Fma(..) => {

@@ -338,8 +338,10 @@ impl<'m> Interpreter<'m> {
                     }
                     Inst::Iconst(x) => *x,
                     Inst::Fconst(x) => unfloat(t, *x),
-                    Inst::Bin(op, a, b) if op.is_float() => unfloat(t, op.eval_float(float(t, g(*a)), float(t, g(*b)))),
-                    Inst::Bin(op, a, b) => match op.eval_int(t, g(*a), g(*b)) {
+                    Inst::Bin(op, a, b, _) if op.is_float() => {
+                        unfloat(t, op.eval_float(float(t, g(*a)), float(t, g(*b))))
+                    }
+                    Inst::Bin(op, a, b, _) => match op.eval_int(t, g(*a), g(*b)) {
                         Some(r) => r,
                         None => return fail(format!("@{}: {v}: {op} by zero, or overflow", f.name)),
                     },

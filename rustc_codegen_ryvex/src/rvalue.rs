@@ -4,7 +4,7 @@ use rustc_middle::mir::{self, AggregateKind, BinOp as MirBin, CastKind, Rvalue, 
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Instance, Ty};
-use ryvex_ir::{BinOp, CastOp, FCond, ICond, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, ICond, Type, UnOp, Value, Wrap};
 
 use crate::abi::{Repr, repr};
 use crate::function::{FnCx, align_at};
@@ -559,7 +559,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     _ => unreachable!("handled above"),
                 };
                 let y = if self.ty(y) != t { self.convert_scalar(y, t) } else { y };
-                self.bin(bop, x, y)
+                // `unchecked_add` and the like (the steps of a range among
+                // them) promise not to wrap, as rustc tells LLVM: `nsw` of
+                // a signed type, `nuw` of an unsigned one.
+                let unchecked = matches!(op, MirBin::AddUnchecked | MirBin::SubUnchecked | MirBin::MulUnchecked);
+                let wrap = match () {
+                    _ if !unchecked || t == Type::Ptr => Wrap::NONE,
+                    _ if signed => Wrap::NSW,
+                    _ => Wrap::NUW,
+                };
+                self.bx().bin_wrap(bop, x, y, wrap)
             }
         };
         OpRef { val: OpVal::Imm(r), layout: to }

@@ -297,7 +297,7 @@ pub(crate) fn unique_succs(f: &Function, b: Block) -> Vec<Block> {
 pub(crate) fn division_may_trap(f: &Function, inst: &Inst) -> bool {
     use ryvex_ir::BinOp::*;
     match inst {
-        Inst::Bin(op @ (SDiv | UDiv | SRem | URem), _, d) => {
+        Inst::Bin(op @ (SDiv | UDiv | SRem | URem), _, d, _) => {
             let Some(ty) = f.ty(*d) else { return true };
             match int_const(f, *d) {
                 None | Some(0) => true,

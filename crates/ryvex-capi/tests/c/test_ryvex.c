@@ -79,7 +79,8 @@ static void build_fact(ryvex_module_t *m, ryvex_builder_t *b) {
 
     CHECK(ryvex_builder_position(b, f, body));
     CHECK(ryvex_build_bin(b, RYVEX_BINOP_MUL, acc, i, &acc2));
-    CHECK(ryvex_build_bin(b, RYVEX_BINOP_ADD, i, one, &i2));
+    /* The counter does not wrap: an add nsw. */
+    CHECK(ryvex_build_bin_wrap(b, RYVEX_BINOP_ADD, i, one, RYVEX_WRAP_NSW, &i2));
     CHECK(ryvex_build_jump(b, head));
 
     CHECK(ryvex_builder_position(b, f, exit_block));

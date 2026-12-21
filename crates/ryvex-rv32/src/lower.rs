@@ -697,7 +697,7 @@ impl Lower<'_> {
                     self.mov_t(t, d, a)
                 }
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             // `fmadd`, or with negations `fmsub`, `fnmsub`, `fnmadd`.
             I::Fma(..) => {
                 let ([a, b, c], neg_product, neg_addend) = ryvex_codegen::fma::operands(f, v, &self.fused);

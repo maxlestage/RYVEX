@@ -14,11 +14,20 @@
 //! value that is 0 or 1) goes away, and a mask that keeps none of them is 0.
 //! The sign bit of a negated comparison, `lshr (zext (neg c)), w - 1`, is the
 //! comparison itself: front-ends make that from vector masks.
+//!
+//! The promises of `nsw` and `nuw` ([`ryvex_ir::Wrap`]) are kept where the
+//! rewrite keeps them (operands exchanged; `x * 2^k` as `x << k`; `x - c`
+//! as `x + -c`; constants that meet, when both operations promised and the
+//! constants meet without wrapping), dropped elsewhere. They decide
+//! comparisons that need no wrap: `x + 1 > x` of an `add nsw` is true,
+//! `x + c1 < y + c1` is `x < y`, `x + c1 < c2` is `x < c2 - c1` (for the
+//! signed conditions with `nsw`, the unsigned ones with `nuw`; the last two
+//! of sums read by the comparison alone).
 
 use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remove_marked};
 use ryvex_ir::analysis::Cfg;
 use ryvex_ir::interp::cast;
-use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
 
 /// Computes an instruction whose operands are known, giving the canonical bits
 /// of its result. `get` gives the bits of an operand, if known. `None`: an
@@ -29,11 +38,13 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
     let r = match inst {
         Inst::Iconst(x) => *x,
         Inst::Fconst(x) if !x.is_nan() => crate::util::bits_of_float(t, *x),
-        Inst::Bin(op, a, b) if op.is_float() => {
+        Inst::Bin(op, a, b, _) if op.is_float() => {
             let (x, y) = (float_of(t, get(*a)?), float_of(t, get(*b)?));
             crate::util::bits_of_float(t, op.eval_float(x, y))
         }
-        Inst::Bin(op, a, b) => op.eval_int(t, get(*a)?, get(*b)?)?,
+        // A promise broken gives no defined result: the bits it wraps to
+        // are as good as any.
+        Inst::Bin(op, a, b, _) => op.eval_int(t, get(*a)?, get(*b)?)?,
         Inst::Unary(UnOp::Neg, a) => get(*a)?.wrapping_neg(),
         Inst::Unary(UnOp::Not, a) => !get(*a)?,
         Inst::Unary(UnOp::FNeg, a) => crate::util::bits_of_float(t, -float_of(t, get(*a)?)),
@@ -97,6 +108,17 @@ pub fn run(f: &mut Function) -> bool {
     let mut repl = Replacements::new(f);
     let mut dead = vec![false; f.insts.len()];
     let mut changed = false;
+    // How many times each value is read, as the pass starts (see
+    // `icmp_offsets`).
+    let mut uses = vec![0u32; f.insts.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            f.inst(v).for_each_arg(|a| uses[a.index()] += 1);
+        }
+        if let Some(a) = b.term.arg() {
+            uses[a.index()] += 1;
+        }
+    }
     for &b in &cfg.rpo {
         for i in 0..f.block(b).insts.len() {
             let v = f.block(b).insts[i];
@@ -107,7 +129,7 @@ pub fn run(f: &mut Function) -> bool {
             pool.anchor = Some((b, v));
             // A rewrite can enable another: a few rounds per instruction.
             for _ in 0..8 {
-                let Some(s) = simplify(f, v, &mut pool) else { break };
+                let Some(s) = simplify(f, v, &mut pool, &uses) else { break };
                 changed = true;
                 match s {
                     Simple::Const(bits) => {
@@ -232,7 +254,7 @@ fn is_pow2(x: u64) -> Option<u64> {
 }
 
 /// Tries to simplify the instruction `v`.
-fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> {
+fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> Option<Simple> {
     let ty = f.ty(v)?;
     let inst = f.inst(v).clone();
     if !matches!(inst, Inst::Iconst(_) | Inst::Fconst(_))
@@ -242,14 +264,14 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
     }
     match inst {
         Inst::Copy(a) => Some(Simple::Value(a)),
-        Inst::Bin(op, a, b) if !op.is_float() => simplify_int_bin(f, op, a, b, ty, pool),
+        Inst::Bin(op, a, b, wrap) if !op.is_float() => simplify_int_bin(f, op, a, b, wrap, ty, pool),
         Inst::Unary(op @ (UnOp::Neg | UnOp::Not), a) => match *f.inst(a) {
             Inst::Unary(inner, x) if inner == op => Some(Simple::Value(x)),
             _ => None,
         },
         Inst::Unary(op, a) if op.is_rounding() => simplify_rounding(f, op, a, ty),
         Inst::Fma(op, a, b, c) if ty.is_vector() => simplify_vector_fma(f, op, [a, b, c], ty),
-        Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b),
+        Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b, pool, uses),
         Inst::Select(c, a, b) => {
             if a == b {
                 return Some(Simple::Value(a));
@@ -518,13 +540,13 @@ fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
         Inst::Icmp(..) | Inst::Fcmp(..) => 1,
         Inst::Cast(CastOp::Zext, x) => p(x) & f.ty(x).map_or(all, Type::mask),
         Inst::Cast(CastOp::Trunc, x) => p(x),
-        Inst::Bin(BinOp::And, a, b) => p(a) & p(b),
-        Inst::Bin(BinOp::Or | BinOp::Xor, a, b) => p(a) | p(b),
-        Inst::Bin(BinOp::LShr, a, k) => match int_const(f, k) {
+        Inst::Bin(BinOp::And, a, b, _) => p(a) & p(b),
+        Inst::Bin(BinOp::Or | BinOp::Xor, a, b, _) => p(a) | p(b),
+        Inst::Bin(BinOp::LShr, a, k, _) => match int_const(f, k) {
             Some(k) if k < ty.bits() as u64 => p(a) >> k,
             _ => all,
         },
-        Inst::Bin(BinOp::Shl, a, k) => match int_const(f, k) {
+        Inst::Bin(BinOp::Shl, a, k, _) => match int_const(f, k) {
             Some(k) if k < ty.bits() as u64 => p(a) << k,
             _ => all,
         },
@@ -539,14 +561,23 @@ fn is_bool(f: &Function, v: Value) -> bool {
     possible_bits(f, v, 6) & !1 == 0
 }
 
-fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, pool: &mut ConstPool) -> Option<Simple> {
+fn simplify_int_bin(
+    f: &mut Function,
+    op: BinOp,
+    a: Value,
+    b: Value,
+    wrap: Wrap,
+    ty: Type,
+    pool: &mut ConstPool,
+) -> Option<Simple> {
     use BinOp::*;
     let ca = int_const(f, a);
     let cb = int_const(f, b);
     let mask = ty.mask();
-    // Constants to the right.
+    let smin = 1u64 << (ty.bits() - 1);
+    // Constants to the right: the same operation, its promises with it.
     if op.is_commutative() && ca.is_some() && cb.is_none() {
-        return Some(Simple::Inst(Inst::Bin(op, b, a)));
+        return Some(Simple::Inst(Inst::Bin(op, b, a, wrap)));
     }
     if a == b {
         match op {
@@ -588,10 +619,10 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
         // modulo the width.
         let low = ty.bits() as u64 - 1;
         if ty.bits().is_power_of_two()
-            && let Inst::Bin(And, k, m) = *f.inst(b)
+            && let Inst::Bin(And, k, m, _) = *f.inst(b)
             && int_const(f, m).is_some_and(|m| m & low == low)
         {
-            return Some(Simple::Inst(Inst::Bin(op, a, k)));
+            return Some(Simple::Inst(Inst::Bin(op, a, k, wrap)));
         }
         return None;
     }
@@ -605,41 +636,52 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
             (And, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & m == 0 => return Some(Simple::Const(0)),
             (Or, m) if m == mask => return Some(Simple::Const(mask)),
-            // Only when it lets the constants meet: (x +- c1) - c2.
-            (Sub, c) if matches!(*f.inst(a), Inst::Bin(Add | Sub, _, c1) if int_const(f, c1).is_some()) => {
+            // Only when it lets the constants meet: (x +- c1) - c2. `x - c`
+            // is `x + -c` without wrapping when `-c` is a number (`c` not
+            // the smallest); never so of the unsigned numbers.
+            (Sub, c) if matches!(*f.inst(a), Inst::Bin(Add | Sub, _, c1, _) if int_const(f, c1).is_some()) => {
                 let neg = pool.int(f, ty, c.wrapping_neg() & mask);
-                return Some(Simple::Inst(Inst::Bin(Add, a, neg)));
+                let w = if c != smin { wrap.meet(Wrap::NSW) } else { Wrap::NONE };
+                return Some(Simple::Inst(Inst::Bin(Add, a, neg, w)));
             }
+            // `x * 2^k` is `x << k`: as exact unsigned, and signed but for
+            // `2^(w-1)`, a negative number.
             (Mul, c) if let Some(k) = is_pow2(c) => {
+                let w = if k + 1 < ty.bits() as u64 { wrap } else { wrap.meet(Wrap::NUW) };
                 let k = pool.int(f, ty, k);
-                return Some(Simple::Inst(Inst::Bin(Shl, a, k)));
+                return Some(Simple::Inst(Inst::Bin(Shl, a, k, w)));
             }
             (UDiv, c) if let Some(k) = is_pow2(c) => {
                 let k = pool.int(f, ty, k);
-                return Some(Simple::Inst(Inst::Bin(LShr, a, k)));
+                return Some(Simple::Inst(Inst::Bin(LShr, a, k, Wrap::NONE)));
             }
             (URem, c) if is_pow2(c).is_some() => {
                 let m = pool.int(f, ty, c - 1);
-                return Some(Simple::Inst(Inst::Bin(And, a, m)));
+                return Some(Simple::Inst(Inst::Bin(And, a, m, Wrap::NONE)));
             }
             _ => {}
         }
-        // Reassociation: (x op c1) op c2 is x op (c1 op c2).
+        // Reassociation: (x op c1) op c2 is x op (c1 op c2). A promise of
+        // both operations holds of the new one when the constants meet
+        // without breaking it: the exact result is the same.
         if op == Add
-            && let Inst::Bin(Sub, x, c1) = *f.inst(a)
+            && let Inst::Bin(Sub, x, c1, inner) = *f.inst(a)
             && let Some(c1) = int_const(f, c1)
         {
-            let k = pool.int(f, ty, c.wrapping_sub(c1) & mask);
-            return Some(Simple::Inst(Inst::Bin(Add, x, k)));
+            let k = c.wrapping_sub(c1) & mask;
+            let w = wrap.meet(inner).meet(Wrap::of_consts(Sub, ty, c, c1));
+            let k = pool.int(f, ty, k);
+            return Some(Simple::Inst(Inst::Bin(Add, x, k, w)));
         }
         if matches!(op, Add | Mul | And | Or | Xor)
-            && let Inst::Bin(inner, x, c1) = *f.inst(a)
+            && let Inst::Bin(inner, x, c1, inner_wrap) = *f.inst(a)
             && inner == op
             && let Some(c1) = int_const(f, c1)
         {
             let k = op.eval_int(ty, c1, c)?;
+            let w = wrap.meet(inner_wrap).meet(Wrap::of_consts(op, ty, c1, c));
             let k = pool.int(f, ty, k);
-            return Some(Simple::Inst(Inst::Bin(op, x, k)));
+            return Some(Simple::Inst(Inst::Bin(op, x, k, w)));
         }
     }
     if op == Sub && ca == Some(0) {
@@ -648,7 +690,96 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
     None
 }
 
-fn simplify_icmp(f: &Function, c: ICond, a: Value, b: Value) -> Option<Simple> {
+/// `v` as a value plus a constant that does not wrap, for the comparisons
+/// of `signed` numbers (or unsigned): the operand and the constant of an
+/// `add nsw` (`nuw`) of a constant, of a `sub nsw` of one; else `v` and 0.
+fn offset(f: &Function, v: Value, signed: bool, ty: Type) -> (Value, i128) {
+    let num = |k: u64| if signed { ty.sext(k) as i128 } else { k as i128 };
+    let keeps = |w: Wrap| if signed { w.nsw() } else { w.nuw() };
+    match *f.inst(v) {
+        Inst::Bin(BinOp::Add, x, k, w)
+            if keeps(w)
+                && let Some(k) = int_const(f, k) =>
+        {
+            (x, num(k))
+        }
+        Inst::Bin(BinOp::Sub, x, k, w)
+            if signed
+                && keeps(w)
+                && let Some(k) = int_const(f, k) =>
+        {
+            (x, -num(k))
+        }
+        _ => (v, 0),
+    }
+}
+
+/// A comparison of two values that differ by constants that do not wrap
+/// ([`offset`]): `x + c1 < x + c2` is `c1 < c2`, `x + c < y + c` is `x <
+/// y`, `x + c1 < c2` is `x < c2 - c1` when that is a number of the type.
+/// But for the first, only of sums that nothing else reads (`uses`), as
+/// LLVM does: the test of a loop on its increment stays one, and the
+/// counter is not kept beside its increment for it.
+fn icmp_offsets(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut ConstPool, uses: &[u32]) -> Option<Simple> {
+    let ty = f.ty(a)?;
+    if !ty.is_int() || ty == Type::Ptr {
+        return None;
+    }
+    let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+    let unsigned = matches!(c, ICond::Ult | ICond::Ule | ICond::Ugt | ICond::Uge);
+    if !signed && !unsigned {
+        return None;
+    }
+    let (x, c1) = offset(f, a, signed, ty);
+    let (y, c2) = offset(f, b, signed, ty);
+    if c1 == 0 && c2 == 0 {
+        return None;
+    }
+    let holds = |p: i128, q: i128| match c {
+        ICond::Slt | ICond::Ult => p < q,
+        ICond::Sle | ICond::Ule => p <= q,
+        ICond::Sgt | ICond::Ugt => p > q,
+        _ => p >= q,
+    };
+    if x == y {
+        return Some(Simple::Const(holds(c1, c2) as u64));
+    }
+    let alone = |v: Value, k: i128| k == 0 || uses.get(v.index()) == Some(&1);
+    if !alone(a, c1) || !alone(b, c2) {
+        return None;
+    }
+    if c1 == c2 {
+        return Some(Simple::Inst(Inst::Icmp(c, x, y)));
+    }
+    let (lo, hi) = if signed {
+        (-(1i128 << (ty.bits() - 1)), (1i128 << (ty.bits() - 1)) - 1)
+    } else {
+        (0, (1i128 << ty.bits()) - 1)
+    };
+    // A constant on one side: it takes the other's constant.
+    let num = |k: u64| if signed { ty.sext(k) as i128 } else { k as i128 };
+    if c2 == 0
+        && let Some(k) = int_const(f, y)
+    {
+        let k = num(k) - c1;
+        if (lo..=hi).contains(&k) {
+            let k = pool.int(f, ty, k as u64 & ty.mask());
+            return Some(Simple::Inst(Inst::Icmp(c, x, k)));
+        }
+    }
+    if c1 == 0
+        && let Some(k) = int_const(f, x)
+    {
+        let k = num(k) - c2;
+        if (lo..=hi).contains(&k) {
+            let k = pool.int(f, ty, k as u64 & ty.mask());
+            return Some(Simple::Inst(Inst::Icmp(c, k, y)));
+        }
+    }
+    None
+}
+
+fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut ConstPool, uses: &[u32]) -> Option<Simple> {
     if a == b {
         let r = matches!(c, ICond::Eq | ICond::Sle | ICond::Sge | ICond::Ule | ICond::Uge);
         return Some(Simple::Const(r as u64));
@@ -676,7 +807,7 @@ fn simplify_icmp(f: &Function, c: ICond, a: Value, b: Value) -> Option<Simple> {
             _ => {}
         }
     }
-    None
+    icmp_offsets(f, c, a, b, pool, uses)
 }
 
 fn simplify_cast(f: &Function, op: CastOp, a: Value, ty: Type) -> Option<Simple> {

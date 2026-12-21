@@ -783,7 +783,7 @@ impl Emitter<'_, '_> {
                     self.code.extend_from_slice(&x.to_bits().to_le_bytes());
                 }
             }
-            Inst::Bin(o, a, b) if o.is_float() => {
+            Inst::Bin(o, a, b, _) if o.is_float() => {
                 self.get(*a);
                 self.get(*b);
                 let base = if t == Type::F32 { op::F32_ADD } else { op::F64_ADD };
@@ -795,7 +795,7 @@ impl Emitter<'_, '_> {
                 };
                 self.op(base + k);
             }
-            Inst::Bin(o, a, b) => self.int_binary(*o, t, *a, *b),
+            Inst::Bin(o, a, b, _) => self.int_binary(*o, t, *a, *b),
             Inst::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
             Inst::Unary(UnOp::FNeg, a) => {
                 self.get(*a);

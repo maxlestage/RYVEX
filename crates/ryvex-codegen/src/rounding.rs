@@ -4,7 +4,7 @@
 //! comparisons and choices of floats that every backend has, exactly (see
 //! [`expand`]).
 
-use ryvex_ir::{BinOp, CastOp, FCond, Function, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, Function, Inst, Type, UnOp, Value, Wrap};
 
 /// The largest float below 0.5, of type `t`.
 fn below_half(t: Type) -> f64 {
@@ -91,7 +91,7 @@ impl Emit<'_> {
     }
 
     fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
-        self.add(Inst::Bin(op, a, b), self.t)
+        self.add(Inst::Bin(op, a, b, Wrap::NONE), self.t)
     }
 
     fn cmp(&mut self, c: FCond, a: Value, b: Value) -> Value {
@@ -118,15 +118,15 @@ impl Emit<'_> {
             let r = self.bin(BinOp::FSub, sum, s);
             let rb = self.add(Inst::Cast(CastOp::Bitcast, r), it);
             let magnitude_mask = self.add(Inst::Iconst(!sign & it.mask()), it);
-            let magnitude = self.add(Inst::Bin(BinOp::And, rb, magnitude_mask), it);
+            let magnitude = self.add(Inst::Bin(BinOp::And, rb, magnitude_mask, Wrap::NONE), it);
             let xb = self.add(Inst::Cast(CastOp::Bitcast, x), it);
             let sign_mask = self.add(Inst::Iconst(sign), it);
-            let xs = self.add(Inst::Bin(BinOp::And, xb, sign_mask), it);
-            let both = self.add(Inst::Bin(BinOp::Or, magnitude, xs), it);
+            let xs = self.add(Inst::Bin(BinOp::And, xb, sign_mask, Wrap::NONE), it);
+            let both = self.add(Inst::Bin(BinOp::Or, magnitude, xs, Wrap::NONE), it);
             let signed = self.add(Inst::Cast(CastOp::Bitcast, both), t);
             let below = self.cmp(FCond::Lt, x, big);
             let above = self.cmp(FCond::Gt, x, minus);
-            let ok = self.add(Inst::Bin(BinOp::And, below, above), Type::I8);
+            let ok = self.add(Inst::Bin(BinOp::And, below, above, Wrap::NONE), Type::I8);
             return Inst::Select(ok, signed, x);
         }
         if op == UnOp::FRound && native(UnOp::FTrunc, t) {
@@ -134,9 +134,9 @@ impl Emit<'_> {
             let p = if t == Type::F32 { (p as f32).to_bits() as u64 } else { p.to_bits() };
             let bits = self.add(Inst::Cast(CastOp::Bitcast, x), it);
             let mask = self.add(Inst::Iconst(sign), it);
-            let s = self.add(Inst::Bin(BinOp::And, bits, mask), it);
+            let s = self.add(Inst::Bin(BinOp::And, bits, mask, Wrap::NONE), it);
             let pk = self.add(Inst::Iconst(p), it);
-            let sp = self.add(Inst::Bin(BinOp::Or, s, pk), it);
+            let sp = self.add(Inst::Bin(BinOp::Or, s, pk, Wrap::NONE), it);
             let sp = self.add(Inst::Cast(CastOp::Bitcast, sp), t);
             let y = self.bin(BinOp::FAdd, x, sp);
             return Inst::Unary(UnOp::FTrunc, y);
@@ -180,7 +180,7 @@ impl Emit<'_> {
         }
         let small = self.cmp(FCond::Lt, a, big);
         let nonzero = self.cmp(FCond::Ne, x, zero);
-        let ok = self.add(Inst::Bin(BinOp::And, small, nonzero), Type::I8);
+        let ok = self.add(Inst::Bin(BinOp::And, small, nonzero, Wrap::NONE), Type::I8);
         Inst::Select(ok, s, x)
     }
 }

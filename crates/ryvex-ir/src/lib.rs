@@ -712,6 +712,117 @@ impl SysOp {
     }
 }
 
+/// What an integer `add`, `sub`, `mul` or `shl` promises of its result
+/// ([`Inst::Bin`]): `nsw`, that it does not leave the signed numbers of
+/// its type, the operands read as signed (for `shl`, that the bits
+/// shifted out and the sign bit of the result are all copies of the sign
+/// bit of the operand); `nuw`, the same of the unsigned numbers (for
+/// `shl`, that no bit set is shifted out). The C of `int` arithmetic is
+/// `nsw`, as clang writes it.
+///
+/// An instruction whose operands break its promise has no defined result
+/// (the poison of LLVM): the passes may assume that it never happens,
+/// and that the result is the exact sum, difference, product or shift.
+/// The interpreter and the backends compute it modulo the width of the
+/// type, as without the flags. A pass that rewrites such an instruction
+/// keeps a flag only where the new computation keeps the promise for every
+/// operand that kept the old one; it drops the flags otherwise
+/// ([`Wrap::NONE`]), which is always right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Wrap(u8);
+
+impl Wrap {
+    /// No promise: the result wraps.
+    pub const NONE: Wrap = Wrap(0);
+    pub const NSW: Wrap = Wrap(1);
+    pub const NUW: Wrap = Wrap(2);
+    pub const BOTH: Wrap = Wrap(3);
+
+    /// The flags as bits: 1 for `nsw`, 2 for `nuw` (the encodings of the IR).
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The flags of bits (see [`Wrap::bits`]); `None` for another bit.
+    pub fn from_bits(b: u8) -> Option<Wrap> {
+        (b <= 3).then_some(Wrap(b))
+    }
+
+    pub fn nsw(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    pub fn nuw(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    pub fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The promises of both: what an instruction that stands for two
+    /// others (one value numbering kept) may still promise.
+    pub fn meet(self, o: Wrap) -> Wrap {
+        Wrap(self.0 & o.0)
+    }
+
+    /// The promises of either.
+    pub fn join(self, o: Wrap) -> Wrap {
+        Wrap(self.0 | o.0)
+    }
+
+    /// Whether the operation may carry flags: `add`, `sub`, `mul` and `shl`
+    /// of integers (`i8` to `i64`; not of a `ptr`, whose width is the
+    /// target's).
+    pub fn allowed(op: BinOp) -> bool {
+        matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl)
+    }
+
+    /// The flags `op` of type `ty` may carry on these operands, known
+    /// constants (as [`BinOp::eval_int`] reads them): those whose promise
+    /// the exact result keeps.
+    pub fn of_consts(op: BinOp, ty: Type, a: u64, b: u64) -> Wrap {
+        let bits = ty.bits();
+        if !Wrap::allowed(op) || !ty.is_int() || ty == Type::Ptr || bits > 64 {
+            return Wrap::NONE;
+        }
+        let (sa, sb) = (ty.sext(a) as i128, ty.sext(b) as i128);
+        let (ua, ub) = (a as i128, b as i128);
+        let smin = -(1i128 << (bits - 1));
+        let smax = (1i128 << (bits - 1)) - 1;
+        let umax = (1i128 << bits) - 1;
+        let (s, u) = match op {
+            BinOp::Add => (sa.checked_add(sb), ua.checked_add(ub)),
+            BinOp::Sub => (sa.checked_sub(sb), ua.checked_sub(ub)),
+            BinOp::Mul => (sa.checked_mul(sb), ua.checked_mul(ub)),
+            BinOp::Shl if ub < bits as i128 => (Some(sa << ub), Some(ua << ub)),
+            _ => (None, None),
+        };
+        let mut w = Wrap::NONE;
+        if s.is_some_and(|s| (smin..=smax).contains(&s)) {
+            w = w.join(Wrap::NSW);
+        }
+        if u.is_some_and(|u| (0..=umax).contains(&u)) {
+            w = w.join(Wrap::NUW);
+        }
+        w
+    }
+}
+
+impl fmt::Display for Wrap {
+    /// The flags as the text format writes them after the operation, each
+    /// with a space before: ` nuw nsw`.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.nuw() {
+            f.write_str(" nuw")?;
+        }
+        if self.nsw() {
+            f.write_str(" nsw")?;
+        }
+        Ok(())
+    }
+}
+
 impl BinOp {
     pub fn is_float(self) -> bool {
         matches!(self, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
@@ -1019,7 +1130,10 @@ pub enum Inst {
     Iconst(u64),
     /// A float constant; for `f32`, a value an `f32` holds exactly.
     Fconst(f64),
-    Bin(BinOp, Value, Value),
+    /// An operation on two integers or two floats of the instruction's
+    /// type; an integer `add`, `sub`, `mul` and `shl` may promise not to
+    /// wrap ([`Wrap`]), the others carry [`Wrap::NONE`].
+    Bin(BinOp, Value, Value, Wrap),
     Unary(UnOp, Value),
     Icmp(ICond, Value, Value),
     Fcmp(FCond, Value, Value),
@@ -1281,7 +1395,7 @@ impl Inst {
             | Inst::TypeId(_)
             | Inst::Nop
             | Inst::Debug(..) => {}
-            Inst::Bin(_, a, b)
+            Inst::Bin(_, a, b, _)
             | Inst::Icmp(_, a, b)
             | Inst::Fcmp(_, a, b)
             | Inst::Store(a, b, _)
@@ -1343,7 +1457,7 @@ impl Inst {
                 | DebugValue::Line(..),
             ) => {}
             Inst::Debug(_, DebugValue::Addr(a) | DebugValue::Value(a)) => f(a),
-            Inst::Bin(_, a, b)
+            Inst::Bin(_, a, b, _)
             | Inst::Icmp(_, a, b)
             | Inst::Fcmp(_, a, b)
             | Inst::Store(a, b, _)

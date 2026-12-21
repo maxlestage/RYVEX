@@ -28,7 +28,7 @@
 //!   giving 0, as Rust's `as` (C leaves the values out of range undefined).
 
 use ryvex_ir::builder::Builder;
-use ryvex_ir::{BinOp, CastOp, FCond, Function, ICond, Inst, Linkage, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, Function, ICond, Inst, Linkage, Type, UnOp, Value, Wrap};
 
 /// What emits instructions into the current block of a function.
 pub trait Emit {
@@ -65,7 +65,7 @@ fn konst(e: &mut impl Emit, ty: Type, x: u64) -> Value {
 
 fn bin(e: &mut impl Emit, op: BinOp, a: Value, b: Value) -> Value {
     let t = e.type_of(a);
-    e.emit(Inst::Bin(op, a, b), Some(t))
+    e.emit(Inst::Bin(op, a, b, Wrap::NONE), Some(t))
 }
 
 /// `a op k` for a constant `k` of the type of `a`.

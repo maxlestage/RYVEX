@@ -40,7 +40,7 @@ use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{
-    BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, FmaOp, Function, ICond, Inst, Type, TypeTag, UnOp, Value,
+    BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, FmaOp, Function, ICond, Inst, Type, TypeTag, UnOp, Value, Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -72,6 +72,8 @@ enum Key {
 }
 
 /// The key of a pure instruction, or of a phi; `None` for other instructions.
+/// The flags of an `add`, a `sub`, a `mul` and a `shl` are not in it: the
+/// one kept takes the promises of both (see [`Wrap::meet`]).
 fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
     let ty = f.ty(v)?;
     let inst = f.inst(v);
@@ -81,7 +83,7 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
     Some(match inst {
         Inst::Iconst(x) => Key::Int(ty, *x),
         Inst::Fconst(x) => Key::Float(ty, x.to_bits()),
-        Inst::Bin(op, a, c) => {
+        Inst::Bin(op, a, c, _) => {
             let (a, c) = if op.is_commutative() && !op.is_float() && c < a { (*c, *a) } else { (*a, *c) };
             Key::Bin(*op, a, c, ty)
         }
@@ -347,7 +349,7 @@ fn part_of(
     let mut v = x;
     if below > 0 {
         let k = f.add_inst(Inst::Iconst(8 * below as u64), Some(xt));
-        let shifted = f.add_inst(Inst::Bin(BinOp::LShr, x, k), Some(xt));
+        let shifted = f.add_inst(Inst::Bin(BinOp::LShr, x, k, Wrap::NONE), Some(xt));
         f.block_mut(b).insts.splice(at..at, [k, shifted]);
         at += 2;
         v = shifted;
@@ -496,6 +498,13 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
             let Some(k) = key(f, b, v) else { continue };
             match table.get(&k) {
                 Some(&x) => {
+                    // The key leaves out the promises of `nsw` and `nuw`:
+                    // what stands for both promises what both did.
+                    if let Inst::Bin(.., w) = *f.inst(v)
+                        && let Inst::Bin(.., kept) = f.inst_mut(x)
+                    {
+                        *kept = kept.meet(w);
+                    }
                     repl.set(v, x);
                     dead[v.index()] = true;
                 }

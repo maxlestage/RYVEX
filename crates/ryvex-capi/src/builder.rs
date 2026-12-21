@@ -3,7 +3,7 @@
 use crate::convert::{BINOPS, CASTS, FCONDS, FMAS, ICONDS, SYSOPS, UNOPS, maybe_type, pick, value_type};
 use crate::module::{ModuleHandle, block, function, typed, value};
 use crate::status::*;
-use ryvex_sdk::ir::{Block, Builder, Inst, Term, Value};
+use ryvex_sdk::ir::{BinOp, Block, Builder, Inst, Term, Type, Value, Wrap};
 use std::ffi::c_char;
 
 /// `ryvex_builder_t`: a position in a module, which it does not own.
@@ -133,6 +133,38 @@ pub unsafe extern "C" fn ryvex_build_bin(b: *mut BuilderHandle, op: u32, x: u32,
             let op = pick(&BINOPS, op, "ryvex_binop_t")?;
             let (x, y) = (typed(bld.func, x)?, typed(bld.func, y)?);
             Ok(bld.bin(op, x, y))
+        })
+    }
+}
+
+/// The flags of `ryvex_build_bin_wrap` (`RYVEX_WRAP_NSW`, `RYVEX_WRAP_NUW`):
+/// of an `add`, a `sub`, a `mul` or a `shl` of integers (not of a `ptr`).
+fn wrap_flags(op: BinOp, ty: Type, flags: u32) -> Res<Wrap> {
+    let Some(w) = u8::try_from(flags).ok().and_then(Wrap::from_bits) else {
+        return invalid(format!("the flags {flags} are not a set of RYVEX_WRAP_NSW and RYVEX_WRAP_NUW"));
+    };
+    if !w.is_none() && (!Wrap::allowed(op) || !ty.is_int() || ty == Type::Ptr) {
+        return invalid(format!("{op}{w} of {ty}: nsw and nuw are of add, sub, mul and shl of integers"));
+    }
+    Ok(w)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_build_bin_wrap(
+    b: *mut BuilderHandle,
+    op: u32,
+    x: u32,
+    y: u32,
+    flags: u32,
+    out: *mut u32,
+) -> Status {
+    // SAFETY: the caller's guarantees, passed on.
+    unsafe {
+        build(b, out, |bld| {
+            let op = pick(&BINOPS, op, "ryvex_binop_t")?;
+            let (x, y) = (typed(bld.func, x)?, typed(bld.func, y)?);
+            let w = wrap_flags(op, bld.func.value_type(x), flags)?;
+            Ok(bld.bin_wrap(op, x, y, w))
         })
     }
 }

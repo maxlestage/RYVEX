@@ -79,7 +79,7 @@ impl Solver<'_> {
                     return Lat::Top;
                 }
                 // A product or a mask with zero is zero, whatever the other side.
-                if let Inst::Bin(BinOp::Mul | BinOp::And, x, y) = inst
+                if let Inst::Bin(BinOp::Mul | BinOp::And, x, y, _) = inst
                     && (self.get(*x) == Lat::Const(0) || self.get(*y) == Lat::Const(0))
                 {
                     return Lat::Const(0);

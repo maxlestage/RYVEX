@@ -71,7 +71,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod ir {
     pub use ryvex_ir::{
         BinOp, Block, BlockData, Builder, CastOp, Data, Error, FCond, FmaOp, Function, ICond, Inst, InstData, Linkage,
-        Module, Reloc, RelocForm, Result, SysOp, Term, Type, UnOp, Value,
+        Module, Reloc, RelocForm, Result, SysOp, Term, Type, UnOp, Value, Wrap,
     };
     pub use ryvex_ir::{analysis, builder, interp, parse, print, verify};
 }
@@ -187,7 +187,9 @@ pub mod jit {
 /// What most programs use, in one `use ryvex_sdk::prelude::*`.
 pub mod prelude {
     pub use crate::codegen::Arch;
-    pub use crate::ir::{BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Module, Term, Type, UnOp, Value};
+    pub use crate::ir::{
+        BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Module, Term, Type, UnOp, Value, Wrap,
+    };
     pub use crate::opt::Level;
     pub use crate::plugin::{FnPass, Pass, Plugin, Registry};
     pub use crate::{Compiler, Error, Output};

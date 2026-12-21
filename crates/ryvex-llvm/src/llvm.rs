@@ -150,6 +150,10 @@ pub enum InstKind {
         /// The flag `contract` (or `fast`): an `fmul` and the `fadd` or
         /// `fsub` that reads it may be fused ([`crate::contract`]).
         contract: bool,
+        /// The flags `nsw` and `nuw` of an `add`, a `sub`, a `mul` or a
+        /// `shl`: the result does not wrap, signed or unsigned.
+        nsw: bool,
+        nuw: bool,
     },
     FNeg {
         ty: Ty,

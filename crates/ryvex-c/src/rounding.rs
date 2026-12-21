@@ -20,7 +20,7 @@
 //! which then sees operations without effects in place of calls, which it
 //! had to keep in their order with the accesses to memory.
 
-use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, Inst, Module, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, Inst, Module, Type, UnOp, Value, Wrap};
 
 /// What a function of the C library becomes.
 #[derive(Clone, Copy)]
@@ -101,7 +101,7 @@ fn expand_call(f: &mut Function, v: Value, op: Op, args: &[Value], out: &mut Vec
     let mut masked = |f: &mut Function, x: Value, mask: u64| {
         let bits = push(f, Inst::Cast(CastOp::Bitcast, x), it);
         let k = push(f, Inst::Iconst(mask), it);
-        push(f, Inst::Bin(BinOp::And, bits, k), it)
+        push(f, Inst::Bin(BinOp::And, bits, k, Wrap::NONE), it)
     };
     *f.inst_mut(v) = match op {
         Op::Round(u) => Inst::Unary(u, args[0]),
@@ -110,7 +110,7 @@ fn expand_call(f: &mut Function, v: Value, op: Op, args: &[Value], out: &mut Vec
         Op::Copysign => {
             let magnitude = masked(f, args[0], !sign & it.mask());
             let s = masked(f, args[1], sign);
-            let or = f.add_inst(Inst::Bin(BinOp::Or, magnitude, s), Some(it));
+            let or = f.add_inst(Inst::Bin(BinOp::Or, magnitude, s, Wrap::NONE), Some(it));
             out.push(or);
             Inst::Cast(CastOp::Bitcast, or)
         }

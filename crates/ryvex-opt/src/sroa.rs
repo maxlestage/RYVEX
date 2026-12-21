@@ -73,7 +73,7 @@ fn constant_add(f: &Function, v: Value) -> Option<(Value, i64)> {
     if f.ty(v) != Some(Type::Ptr) {
         return None;
     }
-    let Inst::Bin(BinOp::Add, a, b) = f.inst(v) else { return None };
+    let Inst::Bin(BinOp::Add, a, b, _) = f.inst(v) else { return None };
     let konst = |x: Value| match f.inst(x) {
         Inst::Iconst(k) => Some(*k as i64),
         _ => None,

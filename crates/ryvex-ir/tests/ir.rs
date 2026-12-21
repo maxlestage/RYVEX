@@ -942,8 +942,8 @@ fn roundings_of_floats_and_vectors() {
     let three = add(&mut f, Inst::Iconst(3), Some(Type::I64));
     for k in 0..off / 8 {
         let x = add(&mut f, Inst::Load(slot, k * 8), Some(Type::I64));
-        let m = add(&mut f, Inst::Bin(BinOp::Mul, h, three), Some(Type::I64));
-        h = add(&mut f, Inst::Bin(BinOp::Add, m, x), Some(Type::I64));
+        let m = add(&mut f, Inst::Bin(BinOp::Mul, h, three, Wrap::NONE), Some(Type::I64));
+        h = add(&mut f, Inst::Bin(BinOp::Add, m, x, Wrap::NONE), Some(Type::I64));
     }
     f.block_mut(b).insts = insts;
     f.block_mut(b).term = Term::Ret(Some(h));
@@ -1290,4 +1290,69 @@ b0:
         let wrong = parse::module(&text.replace("hint 8", bad)).unwrap();
         assert!(verify::module(&wrong).is_err(), "{bad}");
     }
+}
+
+/// `nsw` and `nuw`: the text, the binary form and the fingerprints keep
+/// them, the verifier wants them on integer `add`, `sub`, `mul` and `shl`
+/// only, the interpreter wraps as without them.
+#[test]
+fn flags_of_wrapping() {
+    let text = "fn @f(i32, i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = add nsw v0, v1
+  v3:i32 = sub nuw v2, v1
+  v4:i32 = mul nuw nsw v3, v0
+  v5:i32 = shl nsw v4, v1
+  v6:i32 = add v5, v0
+  ret v6
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    // Either order reads the same; the text writes nuw first.
+    let swapped = parse::module(&text.replace("mul nuw nsw", "mul nsw nuw")).unwrap();
+    assert_eq!(swapped, m);
+    let f = &m.functions[0];
+    assert!(matches!(f.inst(Value(4)), Inst::Bin(BinOp::Mul, _, _, w) if *w == Wrap::BOTH));
+    assert!(matches!(f.inst(Value(6)), Inst::Bin(BinOp::Add, _, _, Wrap::NONE)));
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    // The flags are in the fingerprint.
+    let plain = parse::module(&text.replace(" nsw", "").replace(" nuw", "")).unwrap();
+    assert_ne!(fingerprint::canonical(&plain.functions[0]), fingerprint::canonical(&m.functions[0]));
+    // A promise broken: the interpreter wraps all the same.
+    let run = "export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 2147483647
+  v1:i32 = iconst 1
+  v2:i32 = add nsw v0, v1
+  v3:i32 = iconst 2147483648
+  v4:i8 = icmp eq v2, v3
+  v5:i32 = zext v4
+  ret v5
+}
+";
+    assert_eq!(interp::run(&parse::module(run).unwrap(), "main", &[], 100).unwrap().code, 1);
+    for (bad, why) in [("v2:i32 = udiv nsw v0, v1", "nuw and nsw"), ("v2:i32 = and nuw v0, v1", "nuw and nsw")] {
+        let t =
+            format!("fn @g(i32, i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  {bad}\n  ret v2\n}}");
+        let f = parse::function(&t).unwrap();
+        assert!(verify::function(&f).unwrap_err().message.contains(why), "{t}");
+    }
+    for bad in [
+        "fn @g(f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = fadd nsw v0, v0\n  ret v1\n}",
+        "fn @g(ptr) -> ptr {\nb0:\n  v0:ptr = param 0\n  v1:ptr = add nuw v0, v0\n  ret v1\n}",
+    ] {
+        let f = parse::function(bad).unwrap();
+        assert!(verify::function(&f).is_err(), "{bad}");
+    }
+    // The flags a constant operation may carry.
+    assert_eq!(Wrap::of_consts(BinOp::Add, Type::I8, 100, 27), Wrap::BOTH);
+    assert_eq!(Wrap::of_consts(BinOp::Add, Type::I8, 100, 28), Wrap::NUW);
+    assert_eq!(Wrap::of_consts(BinOp::Add, Type::I8, 0xff, 1), Wrap::NSW);
+    assert_eq!(Wrap::of_consts(BinOp::Shl, Type::I8, 0x40, 1), Wrap::NUW);
+    assert_eq!(Wrap::of_consts(BinOp::Sub, Type::I8, 3, 5), Wrap::NSW);
+    assert_eq!(Wrap::of_consts(BinOp::And, Type::I8, 3, 5), Wrap::NONE);
 }

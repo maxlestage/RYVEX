@@ -609,8 +609,19 @@ impl Parser {
             Ok((a, p.value()?))
         };
         if let Some(b) = BinOp::from_name(&op) {
+            // The flags, `nuw` and `nsw`, in either order.
+            let mut wrap = Wrap::NONE;
+            loop {
+                if self.eat_word("nuw") {
+                    wrap = wrap.join(Wrap::NUW);
+                } else if self.eat_word("nsw") {
+                    wrap = wrap.join(Wrap::NSW);
+                } else {
+                    break;
+                }
+            }
             let (x, y) = two(self)?;
-            return Ok(Inst::Bin(b, x, y));
+            return Ok(Inst::Bin(b, x, y, wrap));
         }
         if let Some(m) = FmaOp::from_name(&op) {
             let (a, b) = two(self)?;

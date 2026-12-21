@@ -715,7 +715,7 @@ impl Lower<'_> {
         let mut sums: Vec<Option<(Value, i32)>> = vec![None; n];
         for &b in &self.p.order {
             for &v in &f.block(b).insts {
-                let I::Bin(BinOp::Add, a, c) = *f.inst(v) else { continue };
+                let I::Bin(BinOp::Add, a, c, _) = *f.inst(v) else { continue };
                 if self.ty(v) != Type::Ptr {
                     continue;
                 }
@@ -1148,7 +1148,7 @@ impl Lower<'_> {
                     self.mov_t(t, d, a)
                 }
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             I::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
             I::Unary(op, a) => self.unary(v, op, a),
             I::Icmp(c, a, b) => {
@@ -1545,7 +1545,7 @@ impl Lower<'_> {
                     before.insert(v);
                     continue;
                 }
-                I::Bin(op @ (BinOp::FAdd | BinOp::FSub), a, b) if a != b && f.ty(v).is_some_and(Type::is_float) => {
+                I::Bin(op @ (BinOp::FAdd | BinOp::FSub), a, b, _) if a != b && f.ty(v).is_some_and(Type::is_float) => {
                     (op, a, b)
                 }
                 _ => continue,
@@ -1572,7 +1572,7 @@ impl Lower<'_> {
             return self.bin64(v, op, a, b);
         }
         if let Some((m, acc, c)) = self.products[v.index()] {
-            let I::Bin(BinOp::FMul, x, y) = *self.p.func.inst(m) else { unreachable!("a product") };
+            let I::Bin(BinOp::FMul, x, y, _) = *self.p.func.inst(m) else { unreachable!("a product") };
             let (d, rc, rx, ry) = (self.reg(v), self.reg(c), self.reg(x), self.reg(y));
             self.e(Inst::FMov { dst: d, src: rc });
             return self.e(Inst::FMulAcc { op: acc, double: t == Type::F64, dst: d, a: rx, b: ry });

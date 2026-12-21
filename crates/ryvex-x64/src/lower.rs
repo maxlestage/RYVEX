@@ -740,7 +740,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 let reads: usize = data.insts[k + 1..]
                     .iter()
                     .map(|&u| match *f.inst(u) {
-                        I::Bin(op, x, y) if op.is_float() && f.ty(u).is_some_and(Type::is_float) => {
+                        I::Bin(op, x, y, _) if op.is_float() && f.ty(u).is_some_and(Type::is_float) => {
                             (x == v) as usize + (y == v) as usize
                         }
                         _ => 0,
@@ -883,7 +883,7 @@ impl Lower<'_> {
     /// it).
     fn scaled_add(&self, v: Value) -> Option<(Value, Value, Option<Value>)> {
         let f = &self.p.func;
-        let I::Bin(BinOp::Add, a, b) = *f.inst(v) else { return None };
+        let I::Bin(BinOp::Add, a, b, _) = *f.inst(v) else { return None };
         if !matches!(f.ty(v), Some(Type::I32 | Type::I64 | Type::Ptr)) {
             return None;
         }
@@ -894,7 +894,7 @@ impl Lower<'_> {
                 _ => (x, None),
             };
             let is_shl =
-                once(x) && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k) if matches!(f.inst(*k), I::Iconst(1..=3)));
+                once(x) && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k, _) if matches!(f.inst(*k), I::Iconst(1..=3)));
             is_shl.then_some((x, cast))
         };
         if let Some((s, cast)) = shl(b) {
@@ -934,7 +934,7 @@ impl Lower<'_> {
             }
             _ => return None,
         };
-        let I::Bin(BinOp::Add, p, q) = *f.inst(sum) else { return None };
+        let I::Bin(BinOp::Add, p, q, _) = *f.inst(sum) else { return None };
         // An operand as an index: the value, its scale, what made it.
         let split = |x: Value| {
             let (mut i, mut made) = (x, first.clone());
@@ -945,7 +945,7 @@ impl Lower<'_> {
                 made.push(i);
                 i = y;
             }
-            if let I::Bin(BinOp::Shl, y, k) = *f.inst(i)
+            if let I::Bin(BinOp::Shl, y, k, _) = *f.inst(i)
                 && once(i)
                 && let I::Iconst(k @ 1..=3) = *f.inst(k)
             {
@@ -1030,7 +1030,7 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v)?;
         let (op, a, b) = match *f.inst(v) {
-            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b)
+            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b, _)
                 if matches!(t, Type::F32 | Type::F64) =>
             {
                 (op, a, b)
@@ -1084,7 +1084,7 @@ impl Lower<'_> {
         let load = |y: Value| matches!(f.inst(y), I::Load(..));
         let elsewhere = |y: Value| load(y) && seen.block[y.index()] != seen.block[u.index()];
         match *f.inst(u) {
-            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) if f.ty(u) == t => {
+            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b, _) if f.ty(u) == t => {
                 if !self.has(Features::AVX) {
                     return true;
                 }
@@ -1164,7 +1164,7 @@ impl Lower<'_> {
         let f = &self.p.func;
         let int = |x: Value| matches!(f.ty(x), Some(Type::I32 | Type::I64 | Type::Ptr));
         match *f.inst(v) {
-            I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul), a, b)
+            I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul), a, b, _)
                 if int(v) && !self.fused[v.index()] && !self.lea_of_scaled_index(v) =>
             {
                 // The operands of the same width (a `ptr` and an `i64`).
@@ -1218,7 +1218,7 @@ impl Lower<'_> {
         if !(t.is_int() || t == Type::Ptr) || x == a || self.p.uses[x.index()] != 1 || !before.contains(&x) {
             return None;
         }
-        let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), p, q) = *f.inst(x) else {
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), p, q, _) = *f.inst(x) else {
             return None;
         };
         if self.lea_of_scaled_index(x) {
@@ -1242,7 +1242,7 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v)?;
         let I::Cast(CastOp::Bitcast, i) = *f.inst(v) else { return None };
-        let I::Bin(BinOp::And, p, q) = *f.inst(i) else { return None };
+        let I::Bin(BinOp::And, p, q, _) = *f.inst(i) else { return None };
         let it = f.ty(i)?;
         if !matches!(t, Type::F32 | Type::F64) || it.bits() != t.bits() {
             return None;
@@ -1272,7 +1272,7 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v)?;
         let I::Cast(CastOp::Bitcast, o) = *f.inst(v) else { return None };
-        let I::Bin(BinOp::Or, p, q) = *f.inst(o) else { return None };
+        let I::Bin(BinOp::Or, p, q, _) = *f.inst(o) else { return None };
         let it = f.ty(o)?;
         if !matches!(t, Type::F32 | Type::F64) || it.bits() != t.bits() {
             return None;
@@ -1281,7 +1281,7 @@ impl Lower<'_> {
         let mut part = |w: Value| -> Option<BitsPart> {
             match *f.inst(w) {
                 I::Iconst(k) => Some(BitsPart::Const(k & it.mask())),
-                I::Bin(BinOp::And, a, b) => {
+                I::Bin(BinOp::And, a, b, _) => {
                     let (x, m) = match (f.inst(a), f.inst(b)) {
                         (_, I::Iconst(m)) => (a, *m),
                         (I::Iconst(m), _) => (b, *m),
@@ -1652,7 +1652,7 @@ impl Lower<'_> {
                 let (d, a) = (self.reg(v), self.reg(a));
                 self.mov(t.expect("typed"), d, a)
             }
-            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Bin(op, a, b, _) => self.bin(v, op, a, b),
             I::Fma(..) => self.fma(v),
             I::Unary(UnOp::FSqrt, a) if self.has(Features::AVX) => {
                 // vsqrtsd d, a, a: no copy.
@@ -1837,7 +1837,7 @@ impl Lower<'_> {
                 // A store of an operation on a load of its bytes
                 // ([`Lower::read_modify_write`]): `add [mem], y`.
                 if self.rmw[v.index()]
-                    && let I::Bin(op, p, q) = *f.inst(x)
+                    && let I::Bin(op, p, q, _) = *f.inst(x)
                 {
                     let y = if matches!(*f.inst(p), I::Load(..)) && self.fused[p.index()] { q } else { p };
                     let op = match op {
@@ -2090,7 +2090,7 @@ impl Lower<'_> {
             && let Some((base, shl, _)) = self.scaled_add(v)
             && self.fused[shl.index()]
         {
-            let I::Bin(_, x, k) = *self.p.func.inst(shl) else { unreachable!() };
+            let I::Bin(_, x, k, _) = *self.p.func.inst(shl) else { unreachable!() };
             let I::Iconst(k) = *self.p.func.inst(k) else { unreachable!() };
             let (base, index) = (self.reg(base), self.reg(x));
             self.e(Inst::Lea { s, dst: d, base, index: Some((index, 1 << k)), disp: 0 });

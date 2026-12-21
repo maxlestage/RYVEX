@@ -44,7 +44,7 @@
 
 use crate::GcFault;
 use ryvex_ir::analysis::Cfg;
-use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::rc::Rc;
 
 /// The cell that holds the end of the roots in use.
@@ -191,7 +191,7 @@ fn analyse(f: &Function, cfg: &Cfg) -> Analysis {
                 };
                 let derived = match f.inst(v) {
                     Inst::Cast(CastOp::Bitcast, a) | Inst::Copy(a) => origins[a.index()].clone(),
-                    Inst::Bin(BinOp::Add | BinOp::Sub, a, b) => merged(&[*a, *b]),
+                    Inst::Bin(BinOp::Add | BinOp::Sub, a, b, _) => merged(&[*a, *b]),
                     Inst::Select(_, a, b) => merged(&[*a, *b]),
                     _ => empty.clone(),
                 };
@@ -251,7 +251,7 @@ fn check_buffers(f: &Function, a: &Analysis) -> Result<(), String> {
         match f.inst(v) {
             Inst::Slot { .. } => return Some(v),
             Inst::Cast(CastOp::Bitcast, x) => v = *x,
-            Inst::Bin(BinOp::Add | BinOp::Sub, x, _) => v = *x,
+            Inst::Bin(BinOp::Add | BinOp::Sub, x, _, _) => v = *x,
             _ => return None,
         }
     };
@@ -459,7 +459,7 @@ pub(crate) fn insert(f: &mut Function, config: &Config) -> Result<u32, String> {
         let tp = add(f, &mut head, Inst::Call("__ryvex_thread_self".into(), vec![], false), Some(Type::Ptr));
         let tp_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, tp), Some(Type::I64));
         let offset = add(f, &mut head, Inst::Iconst(crate::threads::TOP as u64), Some(Type::I64));
-        let cell = add(f, &mut head, Inst::Bin(BinOp::Add, tp_int, offset), Some(Type::I64));
+        let cell = add(f, &mut head, Inst::Bin(BinOp::Add, tp_int, offset, Wrap::NONE), Some(Type::I64));
         let top = add(f, &mut head, Inst::Cast(CastOp::Bitcast, cell), Some(Type::Ptr));
         let base = add(f, &mut head, Inst::Load(top, 0), Some(Type::Ptr));
         let roots = add(f, &mut head, Inst::Load(tp, crate::threads::ROOTS), Some(Type::Ptr));
@@ -471,7 +471,7 @@ pub(crate) fn insert(f: &mut Function, config: &Config) -> Result<u32, String> {
     };
     let base_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, base), Some(Type::I64));
     let roots_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, roots), Some(Type::I64));
-    let used = add(f, &mut head, Inst::Bin(BinOp::Sub, base_int, roots_int), Some(Type::I64));
+    let used = add(f, &mut head, Inst::Bin(BinOp::Sub, base_int, roots_int, Wrap::NONE), Some(Type::I64));
     let limit = add(f, &mut head, Inst::Iconst(config.limit), Some(Type::I64));
     let full = add(f, &mut head, Inst::Icmp(ICond::Ugt, used, limit), Some(Type::I8));
     // The top after a frame of each size, computed once.
@@ -481,7 +481,7 @@ pub(crate) fn insert(f: &mut Function, config: &Config) -> Result<u32, String> {
         let k = list.len();
         if tops[k].is_none() {
             let bytes = add(f, &mut head, Inst::Iconst(8 * k as u64), Some(Type::I64));
-            let sum = add(f, &mut head, Inst::Bin(BinOp::Add, base_int, bytes), Some(Type::I64));
+            let sum = add(f, &mut head, Inst::Bin(BinOp::Add, base_int, bytes, Wrap::NONE), Some(Type::I64));
             tops[k] = Some(add(f, &mut head, Inst::Cast(CastOp::Bitcast, sum), Some(Type::Ptr)));
         }
     }

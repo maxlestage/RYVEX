@@ -21,11 +21,12 @@
 //! ranges of values: the values a value is compared with, and what an
 //! instruction can give (`zext`, `sext`, `trunc`, `and`, `urem`, `udiv` and
 //! `lshr` by a constant, `add`, `sub` and `mul` of ranges, `select`).
-//! Integers of the IR wrap and it carries no flag that says an operation
-//! does not: a range of an addition or a subtraction is only kept when no
-//! sum of the operands' ranges wraps, or all of them wrap once the same
-//! way, one of a product when none wraps, and `i < n` never says anything
-//! of `i + 1`. Signed and unsigned ranges are kept apart, one giving the
+//! Integers of the IR wrap: a range of an addition or a subtraction is
+//! only kept when no sum of the operands' ranges wraps, or all of them wrap
+//! once the same way, one of a product when none wraps, unless the
+//! operation promises not to wrap (`nsw` for the signed range, `nuw` for
+//! the unsigned one): its result is then the exact one, within the
+//! numbers of its type. `i < n` never says anything of `i + 1`. Signed and unsigned ranges are kept apart, one giving the
 //! other only when it does not cross the place where the two orders
 //! differ; two values both in the lower half of both orders compare the
 //! same way in each.
@@ -318,16 +319,16 @@ impl<'f> Pass<'f> {
                 out.push(Fact { a: self.side(a), rel, b: self.side(b), ty: f.value_type(a) });
             }
             // Non-zero: so is each side. Zero: so is each side.
-            Inst::Bin(BinOp::And, x, y) if truth => {
+            Inst::Bin(BinOp::And, x, y, _) if truth => {
                 self.cond_facts(x, true, out, depth + 1);
                 self.cond_facts(y, true, out, depth + 1);
             }
-            Inst::Bin(BinOp::Or, x, y) if !truth => {
+            Inst::Bin(BinOp::Or, x, y, _) if !truth => {
                 self.cond_facts(x, false, out, depth + 1);
                 self.cond_facts(y, false, out, depth + 1);
             }
             // The negation of a comparison, which is 0 or 1.
-            Inst::Bin(BinOp::Xor, x, one) | Inst::Bin(BinOp::Xor, one, x)
+            Inst::Bin(BinOp::Xor, x, one, _) | Inst::Bin(BinOp::Xor, one, x, _)
                 if matches!(f.inst(one), Inst::Iconst(1)) && matches!(f.inst(x), Inst::Icmp(..)) =>
             {
                 self.cond_facts(x, !truth, out, depth + 1)
@@ -477,28 +478,55 @@ impl<'f> Pass<'f> {
             Inst::Cast(CastOp::Bitcast, x) if f.value_type(x).is_int() && bits(f.value_type(x)) == bits(ty) => {
                 r = self.range(x, facts, depth);
             }
-            Inst::Bin(BinOp::And, x, y) => {
+            Inst::Bin(BinOp::And, x, y, _) => {
                 let (rx, ry) = (self.range(x, facts, depth), self.range(y, facts, depth));
                 r.unsigned(0, rx.uhi.min(ry.uhi));
             }
-            Inst::Bin(BinOp::URem, x, y) if konst(y).is_some_and(|k| k != 0) => {
+            Inst::Bin(BinOp::URem, x, y, _) if konst(y).is_some_and(|k| k != 0) => {
                 let rx = self.range(x, facts, depth);
                 r.unsigned(0, rx.uhi.min(konst(y).unwrap_or(1) - 1));
             }
-            Inst::Bin(BinOp::UDiv, x, y) if konst(y).is_some_and(|k| k != 0) => {
+            Inst::Bin(BinOp::UDiv, x, y, _) if konst(y).is_some_and(|k| k != 0) => {
                 let k = konst(y).unwrap_or(1);
                 let rx = self.range(x, facts, depth);
                 r.unsigned(rx.ulo / k, rx.uhi / k);
             }
-            Inst::Bin(BinOp::LShr, x, y) if konst(y).is_some_and(|k| k < bits(ty) as u64) => {
+            Inst::Bin(BinOp::LShr, x, y, _) if konst(y).is_some_and(|k| k < bits(ty) as u64) => {
                 let k = konst(y).unwrap_or(0);
                 let rx = self.range(x, facts, depth);
                 r.unsigned(rx.ulo >> k, rx.uhi >> k);
             }
-            Inst::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), x, y) => {
+            Inst::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), x, y, wrap) => {
                 let (a, b) = (self.range(x, facts, depth), self.range(y, facts, depth));
                 if a.is_empty() || b.is_empty() {
                     return a;
+                }
+                // An operation that promises not to wrap gives the exact
+                // result: within the bounds of the operands' ranges, and
+                // within the numbers of its type.
+                let exact = |lo: (i128, i128), hi: (i128, i128), signed: bool| {
+                    let corners = match op {
+                        BinOp::Add => [lo.0 + lo.1, hi.0 + hi.1, lo.0 + lo.1, hi.0 + hi.1],
+                        BinOp::Sub => [lo.0 - hi.1, hi.0 - lo.1, lo.0 - hi.1, hi.0 - lo.1],
+                        _ => [
+                            lo.0.saturating_mul(lo.1),
+                            lo.0.saturating_mul(hi.1),
+                            hi.0.saturating_mul(lo.1),
+                            hi.0.saturating_mul(hi.1),
+                        ],
+                    };
+                    let (min, max) = if signed { (smin(ty) as i128, smax(ty) as i128) } else { (0, mask(ty) as i128) };
+                    let l = corners.iter().copied().min().unwrap_or(min).max(min);
+                    let h = corners.iter().copied().max().unwrap_or(max).min(max);
+                    (l, h)
+                };
+                if wrap.nsw() {
+                    let (l, h) = exact((a.slo as i128, b.slo as i128), (a.shi as i128, b.shi as i128), true);
+                    r.signed(l as i64, h as i64);
+                }
+                if wrap.nuw() {
+                    let (l, h) = exact((a.ulo as i128, b.ulo as i128), (a.uhi as i128, b.uhi as i128), false);
+                    r.unsigned(l as u64, h as u64);
                 }
                 let (ul, uh, sl, sh) = match op {
                     BinOp::Add => (

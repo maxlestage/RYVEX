@@ -15,7 +15,7 @@
 //! feature `foreign-abi`, the plugin claims to be built by another compiler.
 //! Both serve the tests of the loader.
 
-use ryvex_sdk::ir::{BinOp, Function, Inst, Value};
+use ryvex_sdk::ir::{BinOp, Function, Inst, Value, Wrap};
 use ryvex_sdk::plugin::{Pass, Plugin};
 
 /// The exponent `k` if `v` is the constant `2^k`, `k >= 1`.
@@ -38,13 +38,13 @@ fn rewrite_bins(
         let mut i = 0;
         while i < f.blocks[b].insts.len() {
             let v = f.blocks[b].insts[i];
-            if let Inst::Bin(op, x, y) = *f.inst(v)
+            if let Inst::Bin(op, x, y, _) = *f.inst(v)
                 && let Some((new_op, operand, constant)) = rewrite(f, op, x, y)
             {
                 let ty = f.value_type(v);
                 let c = f.add_inst(Inst::Iconst(constant & ty.mask()), Some(ty));
                 f.blocks[b].insts.insert(i, c);
-                *f.inst_mut(v) = Inst::Bin(new_op, operand, c);
+                *f.inst_mut(v) = Inst::Bin(new_op, operand, c, Wrap::NONE);
                 changed = true;
                 i += 1;
             }

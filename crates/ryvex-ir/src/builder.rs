@@ -67,8 +67,14 @@ impl<'f> Builder<'f> {
     }
 
     pub fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        self.bin_wrap(op, a, b, Wrap::NONE)
+    }
+
+    /// An `add`, `sub`, `mul` or `shl` of integers that promises not to
+    /// wrap as `wrap` says ([`Wrap`]).
+    pub fn bin_wrap(&mut self, op: BinOp, a: Value, b: Value, wrap: Wrap) -> Value {
         let ty = self.ty(a);
-        self.push(Inst::Bin(op, a, b), Some(ty))
+        self.push(Inst::Bin(op, a, b, wrap), Some(ty))
     }
 
     pub fn unary(&mut self, op: UnOp, a: Value) -> Value {

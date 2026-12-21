@@ -67,7 +67,7 @@ fn small(f: &Function, s: Value, ty: Type) -> bool {
         return k < bits;
     }
     match f.inst(s) {
-        Inst::Bin(BinOp::And, a, b) => {
+        Inst::Bin(BinOp::And, a, b, _) => {
             iconst(f, *a).is_some_and(|k| k < bits) || iconst(f, *b).is_some_and(|k| k < bits)
         }
         _ => false,
@@ -77,19 +77,21 @@ fn small(f: &Function, s: Value, ty: Type) -> bool {
 /// The address of a pointer plus `(x & 3) << 3` (or a constant multiple of
 /// 8 below 32), as integers.
 fn inner_pointer(f: &Function, a: Value) -> bool {
-    let Inst::Bin(BinOp::Add, p, off) = f.inst(a) else { return false };
+    let Inst::Bin(BinOp::Add, p, off, _) = f.inst(a) else { return false };
     if !matches!(f.inst(*p), Inst::Cast(CastOp::Bitcast, q) if f.ty(*q) == Some(Type::Ptr)) {
         return false;
     }
     if let Some(k) = iconst(f, *off) {
         return k % 8 == 0 && k < 32;
     }
-    let Inst::Bin(BinOp::Shl, x, s) = f.inst(*off) else { return false };
+    let Inst::Bin(BinOp::Shl, x, s, _) = f.inst(*off) else { return false };
     if iconst(f, *s) != Some(3) {
         return false;
     }
     match f.inst(*x) {
-        Inst::Bin(BinOp::And, a, b) => iconst(f, *a).is_some_and(|k| k <= 3) || iconst(f, *b).is_some_and(|k| k <= 3),
+        Inst::Bin(BinOp::And, a, b, _) => {
+            iconst(f, *a).is_some_and(|k| k <= 3) || iconst(f, *b).is_some_and(|k| k <= 3)
+        }
         Inst::Iconst(k) => *k <= 3,
         _ => false,
     }
@@ -162,7 +164,7 @@ fn forward(f: &mut Function, v: Value, n: usize) -> bool {
     // Not pointers: one may point to less than the other.
     let Some(ty) = f.ty(v).filter(|&t| t != Type::Ptr) else { return false };
     let operand = match f.inst(v) {
-        Inst::Bin(_, a, b) => [Some(*a), Some(*b)][n.min(1)],
+        Inst::Bin(_, a, b, _) => [Some(*a), Some(*b)][n.min(1)],
         Inst::Unary(_, a) | Inst::Copy(a) if n == 0 => Some(*a),
         Inst::Select(_, a, b) => [Some(*a), Some(*b)][n.min(1)],
         _ => None,

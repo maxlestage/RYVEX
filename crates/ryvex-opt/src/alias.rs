@@ -592,12 +592,12 @@ impl Analysis {
                 Inst::Addr(name) => return (Root::Symbol(name.clone()), offset),
                 Inst::Copy(a) => Some((*a, 0)),
                 &Inst::Cast(CastOp::Bitcast, a) if address_cast(f, a, v) => Some((a, 0)),
-                &Inst::Bin(BinOp::Add, a, b) => match (offset_const(f, b), offset_const(f, a)) {
+                &Inst::Bin(BinOp::Add, a, b, _) => match (offset_const(f, b), offset_const(f, a)) {
                     (Some(k), _) => Some((a, k)),
                     (None, Some(k)) => Some((b, k)),
                     _ => None,
                 },
-                &Inst::Bin(BinOp::Sub, a, b) => offset_const(f, b).map(|k| (a, -k)),
+                &Inst::Bin(BinOp::Sub, a, b, _) => offset_const(f, b).map(|k| (a, -k)),
                 _ => None,
             };
             let Some((next, k)) = step else { break };

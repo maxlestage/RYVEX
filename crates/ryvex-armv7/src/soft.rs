@@ -19,7 +19,7 @@
 //! the module ([`div32_functions`]): bit by bit, 32 steps.
 
 use ryvex_codegen::{Error, Result};
-use ryvex_ir::{BinOp, CastOp, FCond, Function, ICond, Inst as I, InstData, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, Function, ICond, Inst as I, InstData, Type, UnOp, Value, Wrap};
 
 /// `(a: i32, b: i32, rem: i32) -> i32`: the quotient of `a` by `b`, or the
 /// remainder when `rem` is not 0, unsigned; `b` is not 0 (the caller traps
@@ -112,14 +112,14 @@ pub fn soften(f: &Function) -> Result<std::borrow::Cow<'_, Function>> {
                     Some(Type::I32) => I::Iconst(u64::from((x as f32).to_bits())),
                     _ => I::Iconst(x.to_bits()),
                 },
-                I::Bin(op, a, b) if op.is_float() => {
+                I::Bin(op, a, b, _) if op.is_float() => {
                     I::Call(arith(op, f.value_type(v) == Type::F64).into(), vec![a, b], false)
                 }
                 I::Unary(UnOp::FNeg, a) => {
                     let t = ty.expect("typed");
                     let sign = push(&mut g, I::Iconst(1 << (t.bits() - 1)), t);
                     out.push(sign);
-                    I::Bin(BinOp::Xor, a, sign)
+                    I::Bin(BinOp::Xor, a, sign, Wrap::NONE)
                 }
                 I::Unary(op, a) if op.is_float() => {
                     I::Call(libm(op, f.value_type(v) == Type::F64).into(), vec![a], false)

@@ -5,7 +5,7 @@
 //! addition, of vectors too, as clang computes `llvm.fmuladd` there (see
 //! [`expand`]).
 
-use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value, Wrap};
 
 /// The function with each multiplication-addition whose type `native` says
 /// the target does not fuse replaced by what computes it: `fma` by a call
@@ -76,7 +76,7 @@ pub fn expand<'a>(f: &'a Function, native: &dyn Fn(Type) -> bool) -> std::borrow
                 // Not before a call, across which it would have to be kept,
                 // nor between a call and its results, which are taken with
                 // it.
-                let bin = |op, a, x| if t.is_vector() { Inst::VBin(op, a, x) } else { Inst::Bin(op, a, x) };
+                let bin = |op, a, x| if t.is_vector() { Inst::VBin(op, a, x) } else { Inst::Bin(op, a, x, Wrap::NONE) };
                 let mut product = |g: &mut Function, a: Value, x: Value| {
                     let m = g.add_inst(bin(BinOp::FMul, a, x), Some(t));
                     let phis = out.iter().take_while(|&&y| matches!(g.inst(y), Inst::Phi(_) | Inst::Param(_))).count();

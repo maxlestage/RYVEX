@@ -1349,3 +1349,37 @@ declare ptr @memset(ptr, i32, i64)
     ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
     assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &opt, "main", &[], 10_000).unwrap().code, out.code);
 }
+
+/// `nsw` and `nuw` of `add`, `sub`, `mul` and `shl` come through, on the
+/// integers of a type of the IR of their width; an `i1` or an `i24`,
+/// computed in a wider type, wraps there, and drops them.
+#[test]
+fn flags_of_wrapping_come_through() {
+    let text = "define i32 @f(i32 %x, i32 %y, i24 %z) {
+entry:
+  %a = add nsw i32 %x, %y
+  %b = sub nuw nsw i32 %a, 1
+  %c = mul nuw i32 %b, 3
+  %d = shl nsw i32 %c, 2
+  %e = add i32 %d, %x
+  %w = add nsw i24 %z, 1
+  %wz = zext i24 %w to i32
+  %r = add nsw i32 %e, %wz
+  ret i32 %r
+}
+
+define i32 @main() {
+entry:
+  %r = call i32 @f(i32 5, i32 7, i24 9)
+  ret i32 %r
+}
+";
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let f = m.function("f").unwrap().to_string();
+    for op in ["= add nsw ", "= sub nuw nsw ", "= mul nuw ", "= shl nsw "] {
+        assert!(f.contains(op), "{op} in\n{f}");
+    }
+    assert_eq!(f.matches(" nsw ").count() + f.matches(" nuw ").count(), 6, "{f}");
+    // ((5 + 7 - 1) * 3 << 2) + 5 + 10
+    assert_eq!(run(text).1, 147);
+}

@@ -103,11 +103,20 @@ const BIN_OPS: &[&str] = &[
 
 /// Flags of instructions, which change nothing here but `contract` (and
 /// `fast`, which has it) on `fmul`, `fadd` and `fsub` (see
-/// [`crate::contract`]).
+/// [`crate::contract`]), and `nsw` and `nuw` on `add`, `sub`, `mul` and
+/// `shl` (see [`ryvex_ir::Wrap`]).
 const FLAGS: &[&str] = &[
     "nuw", "nsw", "exact", "disjoint", "nneg", "samesign", "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn",
     "reassoc", "inbounds", "nusw", "tail", "musttail", "notail",
 ];
+
+/// The flags of an instruction that count ([`FLAGS`]).
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    contract: bool,
+    nsw: bool,
+    nuw: bool,
+}
 
 fn is_int_type(s: &str) -> Option<u32> {
     s.strip_prefix('i').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse().ok())
@@ -1059,26 +1068,28 @@ impl Parser {
         self.flags();
     }
 
-    /// Skips the flags of an instruction: whether `contract` (or `fast`)
-    /// was among them.
-    fn flags(&mut self) -> bool {
-        let mut contract = false;
+    /// Skips the flags of an instruction: whether `contract` (or `fast`),
+    /// `nsw` and `nuw` were among them.
+    fn flags(&mut self) -> Flags {
+        let mut out = Flags::default();
         while let Some(w) = self.ident().filter(|w| FLAGS.contains(w)) {
-            contract |= matches!(w, "contract" | "fast");
+            out.contract |= matches!(w, "contract" | "fast");
+            out.nsw |= w == "nsw";
+            out.nuw |= w == "nuw";
             self.pos += 1;
         }
-        contract
+        out
     }
 
     fn inst(&mut self, op: &str) -> Result<InstKind, Error> {
         Ok(match op {
             op if BIN_OPS.contains(&op) => {
-                let contract = self.flags();
+                let Flags { contract, nsw, nuw } = self.flags();
                 let ty = self.ty()?;
                 let a = self.operand(&ty)?;
                 self.expect_punct(',')?;
                 let b = self.operand(&ty)?;
-                InstKind::Bin { op: op.to_string(), ty, a, b, contract }
+                InstKind::Bin { op: op.to_string(), ty, a, b, contract, nsw, nuw }
             }
             "fneg" => {
                 self.skip_flags();

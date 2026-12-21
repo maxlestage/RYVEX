@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 11;
+pub const PROTOCOL: u16 = 12;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -1131,7 +1131,7 @@ b0:
             assert!(read_frame(&mut &good[..cut], MAX_FRAME).is_err(), "cut at {cut}");
         }
         // Another magic, another version, an unknown kind, a flag.
-        for (at, value) in [(0, b'X'), (8, 12), (9, 1), (10, 0), (10, 77), (11, 1)] {
+        for (at, value) in [(0, b'X'), (8, 13), (9, 1), (10, 0), (10, 77), (11, 1)] {
             let mut bad = good.clone();
             bad[at] = value;
             assert!(read_frame(&mut &bad[..], MAX_FRAME).is_err(), "byte {at} = {value}");

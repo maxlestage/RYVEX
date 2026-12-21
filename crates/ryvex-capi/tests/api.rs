@@ -582,6 +582,70 @@ fn accesses_hint_their_alignment() {
     assert!(last_error().contains("not both"), "{}", last_error());
 }
 
+/// `add`, `sub`, `mul` and `shl` that promise not to wrap: the text of the
+/// IR says so, the interpreter and the backends compute them, the
+/// optimizer keeps a loop of them right; flags on another operation or on
+/// a `ptr` are refused.
+#[test]
+fn arithmetic_promises_not_to_wrap() {
+    let m = Module::new();
+    // fn @sum(i32 n) -> i64: the sum of i * 3 for i from 0 below n, the
+    // index an i32 that grows by `add nsw` and is widened in the loop.
+    let f = m.function("sum", &[RYVEX_TYPE_I32], &[RYVEX_TYPE_I64]);
+    let (head, body, done) = (m.block(f), m.block(f), m.block(f));
+    let b = m.builder();
+    b.at(f, 0);
+    let n = m.param(f, 0);
+    let zero = b.iconst(RYVEX_TYPE_I32, 0);
+    let zero64 = b.iconst(RYVEX_TYPE_I64, 0);
+    b.jump(head);
+    b.at(f, head);
+    let i = b.phi(RYVEX_TYPE_I32);
+    let acc = b.phi(RYVEX_TYPE_I64);
+    m.incoming(f, i, 0, zero);
+    m.incoming(f, acc, 0, zero64);
+    let more = b.icmp(RYVEX_ICMP_SLT, i, n);
+    b.br(more, body, done);
+    b.at(f, body);
+    let three = b.iconst(RYVEX_TYPE_I32, 3);
+    let t = b.bin_wrap(RYVEX_BINOP_MUL, i, three, RYVEX_WRAP_NSW);
+    let wide = b.cast(RYVEX_CAST_SEXT, t, RYVEX_TYPE_I64);
+    let next_acc = b.bin_wrap(RYVEX_BINOP_ADD, acc, wide, RYVEX_WRAP_NSW | RYVEX_WRAP_NUW);
+    let one = b.iconst(RYVEX_TYPE_I32, 1);
+    let next = b.bin_wrap(RYVEX_BINOP_ADD, i, one, RYVEX_WRAP_NSW);
+    b.jump(head);
+    m.incoming(f, i, body, next);
+    m.incoming(f, acc, body, next_acc);
+    b.at(f, done);
+    b.ret(acc);
+    m.verify();
+    let text = m.text();
+    assert!(text.contains("= mul nsw ") && text.contains("= add nuw nsw ") && text.contains("= add nsw "), "{text}");
+    assert_eq!(m.run("sum", &[100]).0, 14850);
+    // Read back from its text, the same.
+    let again = Module::parse(&text);
+    assert_eq!(again.text(), text);
+
+    // Flags on a division, on floats or on a pointer are refused.
+    let g = m.function("other", &[RYVEX_TYPE_PTR, RYVEX_TYPE_F64, RYVEX_TYPE_I32], &[]);
+    b.at(g, 0);
+    let (p, x, k) = (m.param(g, 0), m.param(g, 1), m.param(g, 2));
+    let mut out = u32::MAX;
+    // SAFETY: a live builder and a valid output.
+    unsafe {
+        let nsw = RYVEX_WRAP_NSW;
+        assert_eq!(ryvex_build_bin_wrap(b.0, RYVEX_BINOP_SDIV, k, k, nsw, &mut out), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_build_bin_wrap(b.0, RYVEX_BINOP_FADD, x, x, nsw, &mut out), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_build_bin_wrap(b.0, RYVEX_BINOP_ADD, p, p, nsw, &mut out), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_build_bin_wrap(b.0, RYVEX_BINOP_ADD, k, k, 4, &mut out), RYVEX_ERR_INVALID);
+    }
+    assert_eq!(out, u32::MAX);
+    // No flags is ryvex_build_bin.
+    b.bin_wrap(RYVEX_BINOP_SDIV, k, k, 0);
+    b.ret_void();
+    m.verify();
+}
+
 /// The flags of an ELF64 header of big-endian PowerPC64: 1 for ELFv1, 2 for
 /// ELFv2.
 fn ppc64_flags(elf: &[u8]) -> u32 {

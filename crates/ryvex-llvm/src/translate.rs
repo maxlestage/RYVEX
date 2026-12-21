@@ -20,7 +20,7 @@ use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp,
-    Value,
+    Value, Wrap,
 };
 use std::collections::HashMap;
 
@@ -779,6 +779,10 @@ pub(crate) struct Fx<'a, 'm> {
     /// The values of the `fmul`, `fadd` and `fsub` marked `contract`
     /// ([`crate::contract`]).
     pub contract: Vec<Value>,
+    /// The flags `nsw` and `nuw` of the `add`, `sub`, `mul` or `shl` being
+    /// translated: [`Fx::bin1`] gives them to the operation of the IR when
+    /// its type is that of LLVM (not an `i1` or an `i24` in a wider type).
+    pub wrap: Wrap,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -803,6 +807,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         scratch: None,
         access_align: 0,
         contract: vec![],
+        wrap: Wrap::NONE,
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -915,7 +920,7 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     pub fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
         let t = self.ty(a);
-        self.push(Inst::Bin(op, a, b), Some(t))
+        self.push(Inst::Bin(op, a, b, Wrap::NONE), Some(t))
     }
 
     /// `a op k` for a constant `k`.
@@ -1886,12 +1891,18 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     fn inst(&mut self, k: &'m InstKind) -> Result<Vec<Value>, Error> {
         Ok(match k {
-            InstKind::Bin { op, ty, a, b, contract } => {
+            InstKind::Bin { op, ty, a, b, contract, nsw, nuw } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
                 let r = match self.vector_bin(op, ty, &x, &y) {
                     Some(r) => r,
-                    None => self.binop(op, ty, x, y)?,
+                    None => {
+                        let nsw = if *nsw { Wrap::NSW } else { Wrap::NONE };
+                        self.wrap = nsw.join(if *nuw { Wrap::NUW } else { Wrap::NONE });
+                        let r = self.binop(op, ty, x, y);
+                        self.wrap = Wrap::NONE;
+                        r?
+                    }
                 };
                 // What may be fused: each element, or the vector they are
                 // the lanes of.
@@ -2454,11 +2465,18 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     pub fn bin1(&mut self, op: &str, sc: Sc, x: Value, y: Value) -> Result<Value, Error> {
         if let Sc::Int(bits) = sc {
+            // The flags of LLVM, of a type of the IR of its width.
+            let t = self.ty(x);
+            let wrap = if t != Type::Ptr && t.bits() == bits { self.wrap } else { Wrap::NONE };
+            let wrapping = |this: &mut Self, op: BinOp| {
+                let t = this.ty(x);
+                this.push(Inst::Bin(op, x, y, wrap), Some(t))
+            };
             let r = match op {
-                "add" => self.bin(BinOp::Add, x, y),
-                "sub" => self.bin(BinOp::Sub, x, y),
-                "mul" => self.bin(BinOp::Mul, x, y),
-                "shl" => self.bin(BinOp::Shl, x, y),
+                "add" => wrapping(self, BinOp::Add),
+                "sub" => wrapping(self, BinOp::Sub),
+                "mul" => wrapping(self, BinOp::Mul),
+                "shl" => wrapping(self, BinOp::Shl),
                 "and" => return Ok(self.bin(BinOp::And, x, y)),
                 "or" => return Ok(self.bin(BinOp::Or, x, y)),
                 "xor" => return Ok(self.bin(BinOp::Xor, x, y)),

@@ -66,7 +66,7 @@ use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc, Scalar,
-    SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Value,
+    SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Value, Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -873,7 +873,7 @@ impl<'a> FnGen<'a> {
 
     fn bin(&mut self, op: IrBin, a: Value, b: Value) -> Value {
         let t = self.ty(a);
-        self.push(Inst::Bin(op, a, b), Some(t))
+        self.push(Inst::Bin(op, a, b, Wrap::NONE), Some(t))
     }
 
     fn icmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
@@ -2029,7 +2029,7 @@ impl<'a> FnGen<'a> {
             return Ok(RV::Wide(self.arith_wide(op, a, b, ty.is_signed())));
         }
         match (x, y) {
-            (RV::Val(a), RV::Val(b)) => Ok(RV::Val(self.arith(op, a, b, ty))),
+            (RV::Val(a), RV::Val(b)) => Ok(RV::Val(self.arith_c(op, a, b, ty))),
             _ => err(loc, "internal error: expected a scalar value"),
         }
     }
@@ -4020,7 +4020,7 @@ impl<'a> FnGen<'a> {
                 }
                 let x = self.rval(a)?;
                 let y = self.rval(b)?;
-                RV::Val(self.arith(*op, x, y, &a.ty))
+                RV::Val(self.arith_c(*op, x, y, &a.ty))
             }
             ExprKind::PtrAdd(p, i, scale) => {
                 let pv = self.rval(p)?;
@@ -4116,7 +4116,7 @@ impl<'a> FnGen<'a> {
                     self.ptr_add(old, off)
                 } else {
                     let o = self.conv(old, ty, comp);
-                    let res = self.arith(*op, o, rv, comp);
+                    let res = self.arith_c(*op, o, rv, comp);
                     self.conv(res, comp, ty)
                 };
                 self.store_lv(lv, new, ty);
@@ -4135,7 +4135,8 @@ impl<'a> FnGen<'a> {
                     let p = promote(ty);
                     let o = self.conv(old, ty, &p);
                     let one = self.iconst(vt(&p), 1);
-                    let r = self.bin(if *inc { IrBin::Add } else { IrBin::Sub }, o, one);
+                    let op = if *inc { ast::BinOp::Add } else { ast::BinOp::Sub };
+                    let r = self.arith_c(op, o, one, &p);
                     self.conv(r, &p, ty)
                 };
                 self.store_lv(lv, new, ty);
@@ -4553,8 +4554,20 @@ impl<'a> FnGen<'a> {
         Ok(Some(self.push(Inst::Fma(FmaOp::MulAdd, x, y, c), Some(t))))
     }
 
-    /// An arithmetic operation on operands of the C type `ty`.
+    /// An arithmetic operation on operands of the C type `ty`, which wraps
+    /// (the lanes of a vector).
     fn arith(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type) -> Value {
+        self.arith_op(op, x, y, ty, false)
+    }
+
+    /// An arithmetic operation of C on scalars of type `ty`: a sum, a
+    /// difference or a product of a signed type does not overflow (C says
+    /// it may not), `nsw` as clang marks it.
+    fn arith_c(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type) -> Value {
+        self.arith_op(op, x, y, ty, true)
+    }
+
+    fn arith_op(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type, promise: bool) -> Value {
         let float = ty.is_float();
         let signed = ty.is_signed();
         let irop = match op {
@@ -4608,7 +4621,20 @@ impl<'a> FnGen<'a> {
             ast::BinOp::Xor => IrBin::Xor,
             _ => unreachable!("comparisons are handled apart"),
         };
-        self.bin(irop, x, y)
+        let t = self.ty(x);
+        let wrap = if promise
+            && signed
+            && ty.is_integer()
+            && promote(ty) == *ty
+            && matches!(irop, IrBin::Add | IrBin::Sub | IrBin::Mul)
+            && t != T::Ptr
+            && t.bits() == vt(ty).bits()
+        {
+            Wrap::NSW
+        } else {
+            Wrap::NONE
+        };
+        self.push(Inst::Bin(irop, x, y, wrap), Some(t))
     }
 
     // --- Calls ---
