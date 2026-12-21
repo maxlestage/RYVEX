@@ -107,7 +107,40 @@ public class MathTest {
         }
     }
 
+    // Math.fma and StrictMath.fma: the exact product plus the third, rounded
+    // once; a product rounded then added gives otherwise for these.
+    static void fma() {
+        double e = 0x1p-30, t = 0x1p-27;
+        double[][] ds = {{1 + e, 1 - e, -1}, {1 + t, 1 + t, -(1 + 2 * t)}, {0.1, 10, -1}, {1e308, 10, -1e308},
+            {-1e308, 10, Double.POSITIVE_INFINITY}, {Double.MIN_VALUE, 0.5, 0}, {0x1p-1000, 0x1p-60, Double.MIN_VALUE},
+            {3, 0x1.5555555555555p-2, -1}, {0.0, -1, -0.0}, {-0.0, 1, 0.0}, {Double.NaN, 0, 1}, {Double.POSITIVE_INFINITY, 0, 1},
+            {Double.MAX_VALUE, 2, -Double.MAX_VALUE}, {0x1.fffffffffffffp-1, 0x1.0000000000001p0, -1}};
+        for (double[] d : ds) {
+            double f = Math.fma(d[0], d[1], d[2]);
+            System.out.println(f + " " + Double.doubleToLongBits(f) + " " + (StrictMath.fma(d[0], d[1], d[2]) == f || f != f)
+                + " " + (d[0] * d[1] + d[2]));
+        }
+        float fe = 0x1p-13f, ft = 0x1p-12f;
+        float[][] fs = {{1 + fe, 1 - fe, -1}, {1 + ft, 1 + ft, -(1 + 2 * ft)}, {0.1f, 10, -1}, {3e38f, 10, -3e38f},
+            {Float.MIN_VALUE, 0.5f, 0}, {0x1p-100f, 0x1p-40f, Float.MIN_VALUE}, {0x1.fffffep-1f, 0x1.000002p0f, -1},
+            {1 + fe, 1 + fe, 0x1p-27f}, {0.0f, -1, -0.0f}, {Float.NaN, 1, 1}};
+        for (float[] d : fs) {
+            float f = Math.fma(d[0], d[1], d[2]);
+            System.out.println(f + " " + Float.floatToIntBits(f) + " " + (StrictMath.fma(d[0], d[1], d[2]) == f || f != f)
+                + " " + (d[0] * d[1] + d[2]));
+        }
+        // A sum of products, each rounded once.
+        double s = 0;
+        float sf = 0;
+        for (int i = 1; i <= 1000; i++) {
+            s = Math.fma(1.0 / i, 1.0 / (i + 1), s);
+            sf = Math.fma(1.0f / i, 1.0f / (i + 3), sf);
+        }
+        System.out.println(Double.doubleToLongBits(s) + " " + Float.floatToIntBits(sf));
+    }
+
     public static void main(String[] args) {
+        fma();
         part0();
         roots();
         many();

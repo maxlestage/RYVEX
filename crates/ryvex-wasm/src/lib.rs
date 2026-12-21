@@ -330,9 +330,10 @@ pub fn compile_functions(m: &Module) -> Result<Vec<CompiledFunction>> {
     bodies(&module)
 }
 
-/// The module with the memory functions it calls, verified, its vectors
-/// computed lane by lane (WebAssembly has vectors of its own, which RYVEX
-/// does not use).
+/// The module with the memory functions it calls (and `fma` and `fmaf`
+/// of the runtime where it has a fused multiplication-addition), verified,
+/// its vectors computed lane by lane (WebAssembly has vectors of its own,
+/// which RYVEX does not use).
 fn prepare(m: &Module) -> Result<Module> {
     let mut module = m.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
@@ -348,7 +349,7 @@ fn prepare(m: &Module) -> Result<Module> {
             *f = g;
         }
         // WebAssembly has no fused multiplication-addition: `fma` is
-        // called.
+        // called, that of RYVEX's runtime, in the module.
         if let std::borrow::Cow::Owned(g) = ryvex_codegen::fma::expand(f, &|_| false) {
             *f = g;
         }

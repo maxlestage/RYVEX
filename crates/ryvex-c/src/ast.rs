@@ -1,6 +1,7 @@
 //! The typed tree the parser builds: every expression has its C type, and
 //! the conversions C implies are explicit casts.
 
+use crate::FpContract;
 use crate::diag::Loc;
 use crate::types::{Field, FuncType, Qualifiers, Type, Types};
 use ryvex_codegen::Os;
@@ -233,6 +234,10 @@ pub enum Stmt {
     Break,
     Continue,
     Return(Option<Expr>, Loc),
+    /// `#pragma STDC FP_CONTRACT` at the start of a compound statement:
+    /// the contraction of products for the rest of it (`None`: that of the
+    /// command line, `DEFAULT`).
+    Contract(Option<FpContract>),
 }
 
 /// A local variable or parameter of a function.
@@ -267,6 +272,9 @@ pub struct FuncDef {
     pub loc: Loc,
     /// The qualifiers of what it returns, for a debugger.
     pub ret_quals: Qualifiers,
+    /// The contraction of products a pragma at file scope set before it
+    /// (`None`: that of the command line).
+    pub contract: Option<FpContract>,
 }
 
 /// A variable with static storage defined in the unit.
@@ -319,11 +327,11 @@ pub struct Unit {
     /// The system of the target, whose C library runs the constructors and
     /// destructors from its own sections.
     pub os: Os,
-    /// Whether a product of floats that is an operand of a sum or a
-    /// difference is computed with it as one multiplication-addition,
-    /// fused where the target has the instruction (`-ffp-contract=on`, the
-    /// default; see [`crate::Options::fp_contract`]).
-    pub fp_contract: bool,
+    /// Which products of floats are computed with the sum or the
+    /// difference they are an operand of as one multiplication-addition,
+    /// fused where the target has the instruction (`-ffp-contract=`; see
+    /// [`crate::Options::fp_contract`]), where no pragma says otherwise.
+    pub fp_contract: FpContract,
     /// The variables declared `_Thread_local`, by symbol.
     pub thread_locals: HashSet<Rc<str>>,
     /// The variables declared with the name of a type that gives them an

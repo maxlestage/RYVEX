@@ -4,7 +4,7 @@
 //! would, and `fmuladd` a multiplication then an addition, as clang computes
 //! `llvm.fmuladd` there (see [`expand`]).
 
-use ryvex_ir::{BinOp, FmaOp, Function, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, FCond, FmaOp, Function, ICond, Inst, Type, UnOp, Value};
 
 /// The function with each multiplication-addition whose type `native` says
 /// the target does not fuse replaced by what computes it: `fma` by a call
@@ -145,6 +145,381 @@ pub fn operands(f: &Function, v: Value, taken: &[bool]) -> ([Value; 3], bool, bo
     ([a, b, c], na != nb, nc)
 }
 
+/// `fma` and `fmaf` of the C library, written in the IR, for the
+/// executables RYVEX links alone ([`crate::runtime`]) on a target without
+/// the instruction: `a * b + c` rounded once to nearest, as the
+/// instruction and C's `fma` give it, with no branch.
+///
+/// `fma` works on the integers of the significands: the product of 106
+/// bits, and the addend, each with its most significant bit at bit 126 of
+/// 128, the one of the smaller exponent shifted right to the other (the
+/// bits shifted out kept in its lowest bit, which is far below the
+/// rounding), added or subtracted, then normalized and rounded to the 53
+/// bits of a double, or to fewer for a subnormal result. A NaN, an
+/// infinity or a zero among the operands is a product then a sum, exact
+/// there.
+///
+/// `fmaf` computes in doubles: the product of two floats is exact, and the
+/// sum rounded to odd (the sum rounded to nearest and its error, the last
+/// bit set where it is not exact) then rounded to a float is rounded once.
+pub fn runtime() -> [Function; 2] {
+    [soft_fma(), soft_fmaf()]
+}
+
+/// The operations of [`soft_fma`] on `i64`s, by name.
+struct Ops<'f>(ryvex_ir::Builder<'f>);
+
+impl Ops<'_> {
+    fn k(&mut self, x: i64) -> Value {
+        self.0.iconst(Type::I64, x)
+    }
+    fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        self.0.bin(op, a, b)
+    }
+    fn add(&mut self, a: Value, b: Value) -> Value {
+        self.bin(BinOp::Add, a, b)
+    }
+    fn sub(&mut self, a: Value, b: Value) -> Value {
+        self.bin(BinOp::Sub, a, b)
+    }
+    fn and(&mut self, a: Value, b: Value) -> Value {
+        self.bin(BinOp::And, a, b)
+    }
+    fn or(&mut self, a: Value, b: Value) -> Value {
+        self.bin(BinOp::Or, a, b)
+    }
+    fn shl(&mut self, a: Value, n: Value) -> Value {
+        self.bin(BinOp::Shl, a, n)
+    }
+    fn shr(&mut self, a: Value, n: Value) -> Value {
+        self.bin(BinOp::LShr, a, n)
+    }
+    fn shl_k(&mut self, a: Value, n: i64) -> Value {
+        let n = self.k(n);
+        self.shl(a, n)
+    }
+    fn shr_k(&mut self, a: Value, n: i64) -> Value {
+        let n = self.k(n);
+        self.shr(a, n)
+    }
+    fn and_k(&mut self, a: Value, m: i64) -> Value {
+        let m = self.k(m);
+        self.and(a, m)
+    }
+    fn cmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
+        self.0.icmp(c, a, b)
+    }
+    fn cmp_k(&mut self, c: ICond, a: Value, x: i64) -> Value {
+        let x = self.k(x);
+        self.cmp(c, a, x)
+    }
+    fn sel(&mut self, c: Value, a: Value, b: Value) -> Value {
+        self.0.select(c, a, b)
+    }
+    fn sel_k(&mut self, c: Value, a: i64, b: Value) -> Value {
+        let a = self.k(a);
+        self.sel(c, a, b)
+    }
+    fn not(&mut self, a: Value) -> Value {
+        let ones = self.k(-1);
+        self.bin(BinOp::Xor, a, ones)
+    }
+    /// 1 where `x` is not zero, else 0, of its bits alone (no comparison,
+    /// whose flags some backends would read in place of the value).
+    fn nonzero(&mut self, x: Value) -> Value {
+        let zero = self.k(0);
+        let neg = self.sub(zero, x);
+        let any = self.or(x, neg);
+        self.shr_k(any, 63)
+    }
+    /// The carry out of the sum `s` of `a` and `b`: 1 or 0.
+    fn carry(&mut self, a: Value, b: Value, s: Value) -> Value {
+        let both = self.and(a, b);
+        let either = self.or(a, b);
+        let not_s = self.not(s);
+        let lost = self.and(either, not_s);
+        let c = self.or(both, lost);
+        self.shr_k(c, 63)
+    }
+    /// The borrow of the difference `d` of `a` and `b`: 1 or 0.
+    fn borrow(&mut self, a: Value, b: Value, d: Value) -> Value {
+        let not_a = self.not(a);
+        let below = self.and(not_a, b);
+        let differ = self.bin(BinOp::Xor, a, b);
+        let same = self.not(differ);
+        let through = self.and(same, d);
+        let c = self.or(below, through);
+        self.shr_k(c, 63)
+    }
+
+    /// `(hi, lo)` shifted left until bit 127 is set, and by how much (for
+    /// a number that is not zero).
+    fn normalize(&mut self, mut hi: Value, mut lo: Value) -> (Value, Value, Value) {
+        let zero = self.k(0);
+        let c = self.cmp(ICond::Eq, hi, zero);
+        hi = self.sel(c, lo, hi);
+        lo = self.sel(c, zero, lo);
+        let mut z = self.sel_k(c, 64, zero);
+        for s in [32, 16, 8, 4, 2, 1] {
+            let top = self.shr_k(hi, 64 - s);
+            let c = self.cmp(ICond::Eq, top, zero);
+            let up = self.shl_k(hi, s);
+            let from_lo = self.shr_k(lo, 64 - s);
+            let moved = self.or(up, from_lo);
+            hi = self.sel(c, moved, hi);
+            let lo_up = self.shl_k(lo, s);
+            lo = self.sel(c, lo_up, lo);
+            let by = self.sel_k(c, s, zero);
+            z = self.add(z, by);
+        }
+        (hi, lo, z)
+    }
+
+    /// `(hi, lo)` shifted right by `d` (0 or more), the lowest bit set
+    /// when a bit set is shifted out.
+    fn shr_sticky(&mut self, hi: Value, lo: Value, d: Value) -> (Value, Value) {
+        let zero = self.k(0);
+        let far = self.cmp_k(ICond::Ugt, d, 128);
+        let d = self.sel_k(far, 128, d);
+        let d1 = self.and_k(d, 63);
+        let some = self.cmp(ICond::Ne, d1, zero);
+        let sixty_four = self.k(64);
+        let inv = self.sub(sixty_four, d1);
+        let hi_out = self.shl(hi, inv);
+        let hi_spill = self.sel(some, hi_out, zero);
+        let lo_out = self.shl(lo, inv);
+        let lo_spill = self.sel(some, lo_out, zero);
+        // Below 64.
+        let near_hi = self.shr(hi, d1);
+        let lo_down = self.shr(lo, d1);
+        let near_lo = self.or(lo_down, hi_spill);
+        // From 64 to 127, then 128.
+        let mid_lo = self.shr(hi, d1);
+        let mid_lost = self.or(lo, hi_spill);
+        let all = self.or(lo, hi);
+        let wide = self.cmp_k(ICond::Ugt, d, 63);
+        let whole = self.cmp_k(ICond::Eq, d, 128);
+        let out_hi = self.sel(wide, zero, near_hi);
+        let wide_lo = self.sel(whole, zero, mid_lo);
+        let out_lo = self.sel(wide, wide_lo, near_lo);
+        let wide_lost = self.sel(whole, all, mid_lost);
+        let lost = self.sel(wide, wide_lost, lo_spill);
+        let sticky = self.nonzero(lost);
+        let out_lo = self.or(out_lo, sticky);
+        (out_hi, out_lo)
+    }
+
+    /// The significand of a double of bits `x`, the hidden bit included,
+    /// and its exponent field (1 for a subnormal): `m * 2^(e - 1075)`.
+    fn unpack(&mut self, x: Value) -> (Value, Value) {
+        let zero = self.k(0);
+        let exp = self.shr_k(x, 52);
+        let exp = self.and_k(exp, 0x7ff);
+        let frac = self.and_k(x, (1 << 52) - 1);
+        let normal = self.cmp(ICond::Ne, exp, zero);
+        let hidden = self.k(1 << 52);
+        let hidden = self.sel(normal, hidden, zero);
+        let m = self.or(frac, hidden);
+        let one = self.k(1);
+        let e = self.sel(normal, exp, one);
+        (m, e)
+    }
+}
+
+/// `fma`: see [`runtime`].
+fn soft_fma() -> Function {
+    use ryvex_ir::CastOp::Bitcast;
+    let mut f = Function::new("fma", vec![Type::F64; 3], Some(Type::F64));
+    let mut o = Ops(ryvex_ir::Builder::new(&mut f));
+    let p = o.0.params();
+    let (a, b, c) = (p[0], p[1], p[2]);
+    let bits = |o: &mut Ops, x| o.0.cast(Bitcast, x, Type::I64);
+    let (xa, xb, xc) = (bits(&mut o, a), bits(&mut o, b), bits(&mut o, c));
+    let zero = o.k(0);
+    let (ma, ea) = o.unpack(xa);
+    let (mb, eb) = o.unpack(xb);
+    let (mc, ec) = o.unpack(xc);
+    let ab = o.bin(BinOp::Xor, xa, xb);
+    let sp = o.shr_k(ab, 63);
+    let sc = o.shr_k(xc, 63);
+    // The product of the significands, in four products of 32 bits.
+    let (a1, a0) = (o.shr_k(ma, 32), o.and_k(ma, 0xffff_ffff));
+    let (b1, b0) = (o.shr_k(mb, 32), o.and_k(mb, 0xffff_ffff));
+    let t00 = o.bin(BinOp::Mul, a0, b0);
+    let t01 = o.bin(BinOp::Mul, a0, b1);
+    let t10 = o.bin(BinOp::Mul, a1, b0);
+    let t11 = o.bin(BinOp::Mul, a1, b1);
+    let mid = o.add(t01, t10);
+    let mid_lo = o.shl_k(mid, 32);
+    let pl = o.add(t00, mid_lo);
+    let carry = o.carry(t00, mid_lo, pl);
+    let mid_hi = o.shr_k(mid, 32);
+    let ph = o.add(t11, mid_hi);
+    let ph = o.add(ph, carry);
+    // Both with their highest bit at bit 126, and the exponent of their
+    // bit 0.
+    let half = |o: &mut Ops, hi: Value, lo: Value| {
+        let h = o.shr_k(hi, 1);
+        let l = o.shr_k(lo, 1);
+        let from_hi = o.shl_k(hi, 63);
+        (h, o.or(l, from_hi))
+    };
+    let (nh, nl, zp) = o.normalize(ph, pl);
+    let (product_hi, product_lo) = half(&mut o, nh, nl);
+    let e_ab = o.add(ea, eb);
+    let e_p = o.sub(e_ab, zp);
+    let k = o.k(2150 - 1);
+    let e_p = o.sub(e_p, k);
+    let (nh, nl, zc) = o.normalize(mc, zero);
+    let (addend_hi, addend_lo) = half(&mut o, nh, nl);
+    let e_c = o.sub(ec, zc);
+    let k = o.k(1075 + 64 - 1);
+    let e_c = o.sub(e_c, k);
+    // The one of the larger exponent, and the other shifted to it.
+    let d = o.sub(e_p, e_c);
+    let x_is_p = o.cmp(ICond::Sge, d, zero);
+    let neg_d = o.sub(zero, d);
+    let d = o.sel(x_is_p, d, neg_d);
+    let xh = o.sel(x_is_p, product_hi, addend_hi);
+    let xl = o.sel(x_is_p, product_lo, addend_lo);
+    let yh = o.sel(x_is_p, addend_hi, product_hi);
+    let yl = o.sel(x_is_p, addend_lo, product_lo);
+    let e = o.sel(x_is_p, e_p, e_c);
+    let (yh, yl) = o.shr_sticky(yh, yl, d);
+    // The larger first.
+    let below_hi = o.cmp(ICond::Ult, xh, yh);
+    let same_hi = o.cmp(ICond::Eq, xh, yh);
+    let below_lo = o.cmp(ICond::Ult, xl, yl);
+    let below_lo = o.0.bin(BinOp::And, same_hi, below_lo);
+    let swap = o.0.bin(BinOp::Or, below_hi, below_lo);
+    let (big_hi, big_lo) = (o.sel(swap, yh, xh), o.sel(swap, yl, xl));
+    let (small_hi, small_lo) = (o.sel(swap, xh, yh), o.sel(swap, xl, yl));
+    let big_is_p = o.0.bin(BinOp::Xor, x_is_p, swap);
+    let subtract = o.cmp(ICond::Ne, sp, sc);
+    // The sum or the difference.
+    let sum_lo = o.add(big_lo, small_lo);
+    let carry = o.carry(big_lo, small_lo, sum_lo);
+    let sum_hi = o.add(big_hi, small_hi);
+    let sum_hi = o.add(sum_hi, carry);
+    let diff_lo = o.sub(big_lo, small_lo);
+    let borrow = o.borrow(big_lo, small_lo, diff_lo);
+    let diff_hi = o.sub(big_hi, small_hi);
+    let diff_hi = o.sub(diff_hi, borrow);
+    let rh = o.sel(subtract, diff_hi, sum_hi);
+    let rl = o.sel(subtract, diff_lo, sum_lo);
+    let sign_of_big = o.sel(big_is_p, sp, sc);
+    let sign = o.sel(subtract, sign_of_big, sp);
+    let r_any = o.or(rh, rl);
+    let exact_zero = o.cmp(ICond::Eq, r_any, zero);
+    // Rounded to 53 bits, or to those of a subnormal.
+    let (nh, nl, z) = o.normalize(rh, rl);
+    let be = o.sub(e, z);
+    let k = o.k(127 + 1023);
+    let be = o.add(be, k);
+    let one = o.k(1);
+    let t = o.sub(one, be);
+    let below = o.cmp(ICond::Sgt, t, zero);
+    let t = o.sel(below, t, zero);
+    let k = o.k(75);
+    let shift = o.add(t, k);
+    let far = o.cmp_k(ICond::Ugt, shift, 129);
+    let shift = o.sel_k(far, 129, shift);
+    let k = o.k(64);
+    let s_mant = o.sub(shift, k);
+    let none = o.cmp_k(ICond::Ugt, s_mant, 63);
+    let mant = o.shr(nh, s_mant);
+    let mant = o.sel(none, zero, mant);
+    let k = o.k(65);
+    let s_round = o.sub(shift, k);
+    let none = o.cmp_k(ICond::Ugt, s_round, 63);
+    let round = o.shr(nh, s_round);
+    let round = o.and_k(round, 1);
+    let round = o.sel(none, zero, round);
+    let bit = o.shl(one, s_round);
+    let mask = o.sub(bit, one);
+    let mask = o.sel_k(none, -1, mask);
+    let low = o.and(nh, mask);
+    let low = o.or(low, nl);
+    let sticky = o.nonzero(low);
+    let odd = o.and(mant, one);
+    let up = o.or(sticky, odd);
+    let up = o.and(round, up);
+    let mant = o.add(mant, up);
+    // The exponent field: 0 for a subnormal; the hidden bit of a normal
+    // one, or the carry of the rounding, adds one.
+    let normal = o.cmp(ICond::Sgt, be, zero);
+    let field = o.sub(be, one);
+    let field = o.shl_k(field, 52);
+    let field = o.sel(normal, field, zero);
+    let r = o.add(field, mant);
+    let over = o.cmp_k(ICond::Sgt, be, 2046);
+    let r = o.sel_k(over, 0x7ff0_0000_0000_0000, r);
+    let sign = o.shl_k(sign, 63);
+    let r = o.or(r, sign);
+    let r = o.sel(exact_zero, zero, r);
+    let general = o.0.cast(Bitcast, r, Type::F64);
+    // A NaN, an infinity or a zero.
+    let inf = 0x7ff0_0000_0000_0000;
+    let non_finite = |o: &mut Ops, x| {
+        let e = o.and_k(x, inf);
+        o.cmp_k(ICond::Eq, e, inf)
+    };
+    let is_zero = |o: &mut Ops, x| {
+        let m = o.shl_k(x, 1);
+        o.cmp_k(ICond::Eq, m, 0)
+    };
+    let (na, nb, nc) = (non_finite(&mut o, xa), non_finite(&mut o, xb), non_finite(&mut o, xc));
+    let (za, zb, zc) = (is_zero(&mut o, xa), is_zero(&mut o, xb), is_zero(&mut o, xc));
+    let special = o.0.bin(BinOp::Or, na, nb);
+    let special = o.0.bin(BinOp::Or, special, za);
+    let special = o.0.bin(BinOp::Or, special, zb);
+    let product = o.bin(BinOp::FMul, a, b);
+    let plain = o.bin(BinOp::FAdd, product, c);
+    let c_itself = o.bin(BinOp::FAdd, c, c);
+    let r = o.sel(zc, product, general);
+    let r = o.sel(nc, c_itself, r);
+    let r = o.sel(special, plain, r);
+    o.0.ret(Some(r));
+    f
+}
+
+/// `fmaf`: see [`runtime`].
+fn soft_fmaf() -> Function {
+    use ryvex_ir::CastOp::{Bitcast, FExt, FTrunc};
+    let mut f = Function::new("fmaf", vec![Type::F32; 3], Some(Type::F32));
+    let mut b = ryvex_ir::Builder::new(&mut f);
+    let p = b.params();
+    let (x, y, z) = (b.cast(FExt, p[0], Type::F64), b.cast(FExt, p[1], Type::F64), b.cast(FExt, p[2], Type::F64));
+    let product = b.bin(BinOp::FMul, x, y);
+    let s = b.bin(BinOp::FAdd, product, z);
+    // The error of the sum (Knuth's two-sum).
+    let back = b.bin(BinOp::FSub, s, product);
+    let rest = b.bin(BinOp::FSub, s, back);
+    let p_err = b.bin(BinOp::FSub, product, rest);
+    let z_err = b.bin(BinOp::FSub, z, back);
+    let err = b.bin(BinOp::FAdd, p_err, z_err);
+    // Rounded to odd: toward zero, the last bit set, where inexact.
+    let sb = b.cast(Bitcast, s, Type::I64);
+    let eb = b.cast(Bitcast, err, Type::I64);
+    let signs = b.bin(BinOp::Xor, sb, eb);
+    let k63 = b.iconst(Type::I64, 63);
+    let toward = b.bin(BinOp::LShr, signs, k63);
+    let truncated = b.bin(BinOp::Sub, sb, toward);
+    let one = b.iconst(Type::I64, 1);
+    let odd = b.bin(BinOp::Or, truncated, one);
+    let zero = b.fconst(Type::F64, 0.0);
+    let inexact = b.fcmp(FCond::Ne, err, zero);
+    let inf = b.iconst(Type::I64, 0x7ff0_0000_0000_0000);
+    let exp = b.bin(BinOp::And, sb, inf);
+    let finite = b.icmp(ICond::Ne, exp, inf);
+    let adjust = b.bin(BinOp::And, inexact, finite);
+    let rb = b.select(adjust, odd, sb);
+    let r = b.cast(Bitcast, rb, Type::F64);
+    let r = b.cast(FTrunc, r, Type::F32);
+    b.ret(Some(r));
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +582,116 @@ b0:
         }
         let run = |m: &ryvex_ir::Module| interp::run(m, "f", &args, 1000).unwrap().code;
         assert_eq!(run(&both), run(&m));
+    }
+
+    /// The `fma` and `fmaf` of the runtime, run in the interpreter, give
+    /// what the processor gives (Rust's `mul_add`): on edge values (zeros,
+    /// subnormals, the largest numbers, halfway cases, cancellations,
+    /// infinities and NaNs) and on numbers of random bits and of random
+    /// exponents close together.
+    #[test]
+    fn runtime_rounds_once() {
+        let [fma, fmaf] = runtime();
+        verify::function(&fma).unwrap();
+        verify::function(&fmaf).unwrap();
+        let mut m = ryvex_ir::Module::default();
+        m.functions.push(fma);
+        m.functions.push(fmaf);
+        m.functions.push(
+            parse::function(
+                "export fn @d(i64, i64, i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  v2:i64 = param 2\n  \
+                 v3:f64 = bitcast v0\n  v4:f64 = bitcast v1\n  v5:f64 = bitcast v2\n  v6:f64 = call @fma(v3, v4, v5)\n  \
+                 v7:i64 = bitcast v6\n  ret v7\n}",
+            )
+            .unwrap(),
+        );
+        m.functions.push(
+            parse::function(
+                "export fn @s(i32, i32, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  v2:i32 = param 2\n  \
+                 v3:f32 = bitcast v0\n  v4:f32 = bitcast v1\n  v5:f32 = bitcast v2\n  v6:f32 = call @fmaf(v3, v4, v5)\n  \
+                 v7:i32 = bitcast v6\n  ret v7\n}",
+            )
+            .unwrap(),
+        );
+        let double = |a: f64, b: f64, c: f64| {
+            let got = interp::run(&m, "d", &[a.to_bits(), b.to_bits(), c.to_bits()], 10_000).unwrap().code as u64;
+            let want = a.mul_add(b, c);
+            let same = got == want.to_bits() || (want.is_nan() && f64::from_bits(got).is_nan());
+            assert!(same, "fma({a:e}, {b:e}, {c:e}) = {want:e}, not {:e}", f64::from_bits(got));
+        };
+        let float = |a: f32, b: f32, c: f32| {
+            let args = [a.to_bits() as u64, b.to_bits() as u64, c.to_bits() as u64];
+            let got = interp::run(&m, "s", &args, 10_000).unwrap().code as u32;
+            let want = a.mul_add(b, c);
+            let same = got == want.to_bits() || (want.is_nan() && f32::from_bits(got).is_nan());
+            assert!(same, "fmaf({a:e}, {b:e}, {c:e}) = {want:e}, not {:e}", f32::from_bits(got));
+        };
+        let edges = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0 + f64::EPSILON,
+            1.0 - f64::EPSILON / 2.0,
+            0.1,
+            -0.3,
+            3.0,
+            1e308,
+            -1e308,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 3.0,
+            5e-324,
+            -5e-324,
+            1e-160,
+            1e-170,
+            2f64.powi(-537),
+            1.5 * 2f64.powi(-1022),
+            1.0 + 2f64.powi(-28),
+            4.0 - 2f64.powi(-51),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                for &c in &edges {
+                    double(a, b, c);
+                    float(a as f32, b as f32, c as f32);
+                }
+            }
+        }
+        // Halfway cases and cancellations: (1 + 2^-k)(1 - 2^-k) - 1...
+        for k in [26, 27, 30, 52, 53] {
+            let e = 2f64.powi(-k);
+            double(1.0 + e, 1.0 - e, -1.0);
+            double(1.0 + e, 1.0 + e, -(1.0 + 2.0 * e));
+            double(1.0 + e, 1.0 + e, 2f64.powi(-105));
+            double(1.0 + e, 1.0 + e, -2f64.powi(-105));
+        }
+        // Random bits, and exponents close together.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..3_000 {
+            let (x, y, z) = (next(), next(), next());
+            if i % 2 == 0 {
+                double(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+                float(f32::from_bits(x as u32), f32::from_bits(y as u32), f32::from_bits(z as u32));
+            } else {
+                // Exponents within 64 of 1023 and of each other: the
+                // addend meets the product.
+                let near = |r: u64, e: u64| f64::from_bits((r & 0x800f_ffff_ffff_ffff) | ((e + (r >> 52) % 64) << 52));
+                let (a, b) = (near(x, 990), near(y, 990));
+                let c = near(z, 990 + 990 - 1023 + 32);
+                double(a, b, c);
+                double(a, b, -c);
+                float(a as f32 * 1e-30, b as f32 * 1e-30, -(c as f32) * 1e-30);
+            }
+        }
     }
 }

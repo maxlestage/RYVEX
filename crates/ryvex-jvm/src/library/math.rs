@@ -1,7 +1,9 @@
 //! `Math` and `StrictMath`, and the float operations the IR lacks.
 //!
 //! Every function here gives the result of Java bit for bit: they are the
-//! ones IEEE 754 or the Java specification defines exactly. `sqrt` is
+//! ones IEEE 754 or the Java specification defines exactly. `fma` is the
+//! fused multiplication-addition of the IR (`vfmadd231sd`, `fmadd`...,
+//! the `fma` of RYVEX's runtime on a target without it). `sqrt` is
 //! computed one bit at a time on integers and rounded to nearest; the
 //! remainder (`%` on floats, JLS 15.17.3) by shifting and subtracting the
 //! significands, which is exact. The functions Java defines only within
@@ -48,7 +50,12 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             f.ret(v.int())
         })
         .static_method("floorDiv", "(JI)J", |f| floor_div(f, f.param(0), f.param(1).long(), false))
-        .static_method("floorMod", "(JI)I", |f| floor_div(f, f.param(0), f.param(1).long(), true));
+        .static_method("floorMod", "(JI)I", |f| floor_div(f, f.param(0), f.param(1).long(), true))
+        // The exact product plus the third, rounded once: the fused
+        // multiplication-addition of the IR, as `java` computes it with
+        // the instruction of the machine (and the JDK with `BigDecimal`).
+        .static_method("fma", "(DDD)D", fma)
+        .static_method("fma", "(FFF)F", fma);
     for p in ["I", "J", "F", "D"] {
         let (unary, binary) = (format!("({p}){p}"), format!("({p}{p}){p}"));
         spec = spec
@@ -114,6 +121,10 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             });
     }
     Some(spec)
+}
+
+fn fma(f: &Fb) {
+    f.ret(f.fma(f.param(0), f.param(1), f.param(2)));
 }
 
 /// Throws the `ArithmeticException` of an exact operation.

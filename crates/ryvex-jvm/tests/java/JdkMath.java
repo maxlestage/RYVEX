@@ -2,7 +2,8 @@
 // hyperbolic ones...), whose results Java defines bit for bit, and those
 // of Math that java computes as StrictMath does: their code is that of
 // the JDK the test finds. (Math.sin, cos, tan, exp, log, log10 and pow,
-// and cbrt and tanh with JDK 25, are code of the machine in java.)
+// and cbrt and tanh with JDK 25, are code of the machine in java.) Math.fma
+// and StrictMath.fma are rounded once, as java computes them.
 public class JdkMath {
     static final double[] VALUES = {0.0, -0.0, 1e-310, 1e-300, 1e-20, 1e-8, 0.001, 0.1, 0.25, 0.5, 0.7, 1.0, 1.5, 2.0,
         Math.E, 3.0, Math.PI, 5.5, 10.0, 22.0, 100.0, 709.0, 710.0, 1e10, 1e100, 1e300, -0.1, -0.5, -1.0, -2.5, -10.0,
@@ -87,6 +88,14 @@ public class JdkMath {
         }
         System.out.println(Math.fma(0.1, 0.2, 0.3) + " " + Math.fma(1e308, 10, -1e308) + " " + Math.fma(2.0f, 3.0f, 1.0f) + " "
             + Math.fma(0.1f, 0.7f, -0.07f));
+        // The error of a product rounded, which only a multiplication-addition
+        // rounded once gives (a product rounded then added gives 0).
+        for (double x : VALUES) {
+            double y = x / 3 + 0.1;
+            float fx = (float) x, fy = (float) y;
+            System.out.println(bits(Math.fma(x, y, -(x * y))) + " " + bits(StrictMath.fma(x, 1 / 3.0, x))
+                + " " + Float.toHexString(Math.fma(fx, fy, -(fx * fy))) + " " + Float.toHexString(StrictMath.fma(fx, fy, fx)));
+        }
     }
 
     static void integers() {

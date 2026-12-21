@@ -164,6 +164,7 @@ pub mod abi;
 pub mod ast;
 pub mod codegen;
 pub mod consteval;
+pub mod contract;
 pub mod debug;
 pub mod diag;
 pub mod fortify;
@@ -241,16 +242,56 @@ pub struct Options {
     /// the tags out of the module before the optimizer, for code that reads
     /// an object through another type than a character type or a union.
     pub strict_aliasing: bool,
-    /// Whether a product of `float` or `double` that is an operand of a
-    /// sum or a difference (`a * b + c`, `c - a * b`, `s += a * b`) is
-    /// computed with it as one multiplication-addition of the IR
-    /// (`fmuladd`), rounded once where the target has the fused instruction
-    /// (AArch64, RISC-V, POWER, s390x, LoongArch, x86-64 with FMA), as
-    /// clang contracts them within an expression (`-ffp-contract=on`, the
-    /// default; `-ffp-contract=fast` contracts no more here, `off` none).
-    /// A product kept in a variable is not contracted, nor one converted
-    /// before the sum; `#pragma STDC FP_CONTRACT` is not read.
-    pub fp_contract: bool,
+    /// Which products of `float` and `double` are computed with the sum or
+    /// the difference they are an operand of as one multiplication-addition
+    /// of the IR (`fmuladd`), rounded once where the target has the fused
+    /// instruction (AArch64, RISC-V, POWER, s390x, LoongArch, x86-64 with
+    /// FMA): see [`FpContract`]. `#pragma STDC FP_CONTRACT ON`, `OFF` and
+    /// `DEFAULT` (and `#pragma clang fp contract(on|off|fast)`) change it
+    /// for the rest of the compound statement they begin, or of the unit at
+    /// file scope, as with clang, but under [`FpContract::Fast`].
+    pub fp_contract: FpContract,
+}
+
+/// What `-ffp-contract=` says of the products of floats
+/// ([`Options::fp_contract`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FpContract {
+    /// `off`: every product is rounded before the sum.
+    Off,
+    /// `on`, the default, as with clang: a product that is an operand of a
+    /// sum or a difference in the same expression (`a * b + c`, `c - a *
+    /// b`, `-(a * b) + c`, `s += a * b`) is one `fmuladd` with it. A
+    /// product kept in a variable is not contracted, nor one converted
+    /// before the sum.
+    #[default]
+    On,
+    /// `fast` (and `-ffast-math`): from -O1 on, once optimized, every
+    /// product whose only use is a sum or a difference of the same block,
+    /// through variables too, whatever the pragmas say (those that say `on`
+    /// are contracted as `on` too), as LLVM fuses them on x86-64 and
+    /// AArch64; none at -O0, as there. RISC-V, LoongArch and s390x contract
+    /// within expressions at -O0, and RISC-V and POWER fuse a product used
+    /// twice with both sums, as LLVM does there ([`contract`]).
+    Fast,
+    /// `fast-honor-pragmas`: `fast` where no pragma says otherwise. A
+    /// function all of whose code is `fast` is contracted as with `fast`
+    /// (before the optimizer, within its expressions, if it calls or names
+    /// a function of the unit that is not); in the others, the code under
+    /// `fast` is contracted as `on`.
+    FastHonorPragmas,
+}
+
+impl FpContract {
+    /// What `-ffp-contract=` calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            FpContract::Off => "off",
+            FpContract::On => "on",
+            FpContract::Fast => "fast",
+            FpContract::FastHonorPragmas => "fast-honor-pragmas",
+        }
+    }
 }
 
 impl Default for Options {
@@ -272,7 +313,7 @@ impl Default for Options {
             math_errno: None,
             builtins: true,
             strict_aliasing: true,
-            fp_contract: true,
+            fp_contract: FpContract::On,
         }
     }
 }
@@ -328,6 +369,11 @@ pub struct Compiled {
     /// protects, with what it is ([`Holds`]; the others hold nothing).
     /// Sorted by name.
     pub frames: Vec<(String, Holds)>,
+    /// The functions whose products are contracted with the sums of
+    /// other statements (`-ffp-contract=fast`), each with whether once
+    /// optimized, else before the optimizer ([`contract::fast_functions`]).
+    /// Sorted by name.
+    pub fast_contract: Vec<(String, bool)>,
 }
 
 impl Compiled {
@@ -405,19 +451,23 @@ pub struct Preprocessed {
     target: Target,
     conv: abi::Conv,
     /// [`Options::fp_contract`].
-    fp_contract: bool,
+    fp_contract: FpContract,
+    /// What `#pragma STDC FP_CONTRACT` says, by the index of the token it
+    /// is before, with where it is: `None` for `DEFAULT`.
+    contracts: Vec<(usize, Option<FpContract>, diag::Loc)>,
 }
 
 impl Preprocessed {
     /// Everything the parser and the lowering read of the unit: the target,
     /// the version of 32-bit ARM and the convention of its floats
     /// (`ryvex_codegen::arm`, nothing for the default), the kind and text of
-    /// each token, and the packing of structures. The
+    /// each token, the packing of structures, and the contraction of
+    /// products (`-ffp-contract=` and its pragmas). The
     /// places of the tokens (lines, files) reach only diagnostics, and are
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 10\0");
+        out.extend_from_slice(b"ryvex-c front-end 11\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -426,8 +476,8 @@ impl Preprocessed {
             out.extend_from_slice(&arm);
             out.push(0);
         }
-        if !self.fp_contract {
-            out.extend_from_slice(b"-ffp-contract=off\0");
+        if self.fp_contract != FpContract::On {
+            out.extend_from_slice(format!("-ffp-contract={}\0", self.fp_contract.name()).as_bytes());
         }
         for t in &self.tokens {
             let kind = match t.kind {
@@ -447,6 +497,14 @@ impl Preprocessed {
         for (at, pack) in &self.packs {
             out.extend_from_slice(&(*at as u64).to_le_bytes());
             out.extend_from_slice(&pack.to_le_bytes());
+        }
+        // The pragmas of contraction (a misplaced one is an error, never
+        // kept).
+        out.extend_from_slice(&(self.contracts.len() as u64).to_le_bytes());
+        for (at, mode, _) in &self.contracts {
+            out.extend_from_slice(&(*at as u64).to_le_bytes());
+            out.extend_from_slice(mode.map_or("default", |m| m.name()).as_bytes());
+            out.push(0);
         }
         out
     }
@@ -598,7 +656,8 @@ fn preprocess_source(
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
     let packs = std::mem::take(&mut pp.packs);
-    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv, fp_contract: options.fp_contract })
+    let contracts = std::mem::take(&mut pp.contracts);
+    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv, fp_contract: options.fp_contract, contracts })
 }
 
 /// The tree of a unit, the convention of its target, and the map of its
@@ -613,7 +672,7 @@ fn parse_source(
 }
 
 fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    match parse::parse_packed(p.tokens, p.target, p.packs) {
+    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }
@@ -661,15 +720,19 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
         .map(|(f, l)| (f.name.to_string(), l.holds))
         .collect();
     frames.sort();
+    let unit_fast: Vec<(String, bool)> =
+        unit.functions.iter().zip(&lines).map(|(f, l)| (f.name.to_string(), l.fast_contract)).collect();
+    let fast_contract = contract::fast_functions(&module, &unit_fast);
     let info = debug::of_unit(&unit, &map, &module, lines);
     let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
     visibility.sort();
-    Ok((Compiled { module, variadic, visibility, frames }, info))
+    Ok((Compiled { module, variadic, visibility, frames, fast_contract }, info))
 }
 
 /// The last step of [`compile_unit`]: the roundings of the C library in
 /// place ([`rounding`]), the optimizer, at the level of the options, for
-/// their target, the sizes of objects and the checks of `_FORTIFY_SOURCE`
+/// their target, the products of `-ffp-contract=fast` contracted
+/// ([`contract`]), the sizes of objects and the checks of `_FORTIFY_SOURCE`
 /// ([`fortify`]), the square roots of the C library in place where the
 /// processor has the instruction ([`sqrt`]), then the stack protector the options ask
 /// for (checked to be one of the target by [`preprocess_unit`]). Each
@@ -694,7 +757,28 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     if options.builtins {
         rounding::expand(&mut c.module);
     }
+    // `-ffp-contract=fast`: the products and the sums of other statements
+    // too, once optimized, as LLVM fuses them (before the optimizer, within
+    // their expressions, in a function the inliner could bring code a
+    // pragma keeps apart).
+    let fast = options.opt != Level::O0 || contract::at_o0(options.arch);
+    let contract_where = |c: &mut Compiled, optimized: bool| {
+        let aggressive = contract::aggressive(options.arch);
+        for f in &mut c.module.functions {
+            if let Ok(i) = c.fast_contract.binary_search_by(|(n, _)| n.as_str().cmp(&f.name))
+                && c.fast_contract[i].1 == optimized
+            {
+                contract::contract(f, aggressive);
+            }
+        }
+    };
+    if fast {
+        contract_where(c, false);
+    }
     ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    if fast {
+        contract_where(c, true);
+    }
     // The sizes of the objects `_FORTIFY_SOURCE` checks, and the checks
     // that cannot fail left out, as LLVM does once it has optimized.
     fortify::resolve(&mut c.module, &mut c.variadic, options.opt, options.arch.data_layout(), options.builtins);

@@ -14,7 +14,7 @@
 //! caller if there is one; [`Fb::throw`] returns one.
 
 use crate::world::World;
-use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst, Linkage, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, FmaOp, Function, ICond, Inst, Linkage, Term, Type, UnOp, Value};
 use std::cell::{Cell, RefCell};
 
 pub(crate) struct Fb<'w> {
@@ -146,6 +146,13 @@ impl<'w> Fb<'w> {
 
     pub fn select<'a>(&'a self, c: V<'a>, a: V<'a>, b: V<'a>) -> V<'a> {
         self.v(self.push(Inst::Select(c.v, a.v, b.v), Some(a.ty())))
+    }
+
+    /// `a * b + c` of floats rounded once ([`FmaOp::Fused`]): the
+    /// instruction where the target has one, `fma` (`fmaf`) of the runtime
+    /// elsewhere.
+    pub fn fma<'a>(&'a self, a: V<'a>, b: V<'a>, c: V<'a>) -> V<'a> {
+        self.v(self.push(Inst::Fma(FmaOp::Fused, a.v, b.v, c.v), Some(a.ty())))
     }
 
     /// After a call of a Java function: returns its exception to the caller

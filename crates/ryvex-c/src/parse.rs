@@ -19,6 +19,7 @@
 mod expr;
 mod fortify;
 
+use crate::FpContract;
 use crate::ast::*;
 use crate::consteval;
 use crate::diag::{Error, Loc, Result};
@@ -340,6 +341,13 @@ pub struct Parser {
     /// Where `#pragma pack` changes the packing: the index of the first
     /// token it applies to, and the new value (0 for none), in order.
     packs: Vec<(usize, u64)>,
+    /// Where `#pragma STDC FP_CONTRACT` is: the index of the first token
+    /// after it, what it says (`None` for `DEFAULT`) and its place, in
+    /// order; and the first not yet met.
+    contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    next_contract: usize,
+    /// What the last of them at file scope said (`None`: the command line).
+    contract: Option<FpContract>,
     /// What `peek` gives at the end.
     eof: Token,
     /// The sizes of the arrays of variable length of the types parsed and
@@ -409,7 +417,7 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![])
+    parse_packed(tokens, target, vec![], vec![])
 }
 
 /// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
@@ -419,9 +427,11 @@ pub fn parse_packed(
     tokens: Vec<Token>,
     target: Target,
     packs: Vec<(usize, u64)>,
+    contracts: Vec<(usize, Option<FpContract>, Loc)>,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
+    p.contracts = contracts;
     match p.unit() {
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
@@ -475,6 +485,9 @@ impl Parser {
             external_decls: HashSet::new(),
             hints: HashMap::new(),
             packs: vec![],
+            contracts: vec![],
+            next_contract: 0,
+            contract: None,
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
@@ -721,7 +734,13 @@ impl Parser {
     // --- Translation unit ---
 
     fn unit(&mut self) -> Result<()> {
-        while !self.at_end() {
+        loop {
+            if let Some(mode) = self.contract_pragmas()? {
+                self.contract = mode;
+            }
+            if self.at_end() {
+                break;
+            }
             if self.eat(";") {
                 continue;
             }
@@ -755,6 +774,28 @@ impl Parser {
             keep[i - 1]
         });
         Ok(())
+    }
+
+    /// The pragmas of contraction just before the token at `self.pos`: what
+    /// the last one says (`Some(None)` for `DEFAULT`), `None` without one.
+    /// One left behind, neither at file scope nor at the start of a
+    /// compound statement, is an error, as with clang.
+    fn contract_pragmas(&mut self) -> Result<Option<Option<FpContract>>> {
+        let mut said = None;
+        while let Some(&(at, mode, loc)) = self.contracts.get(self.next_contract) {
+            if at > self.pos {
+                break;
+            }
+            if at < self.pos {
+                return err(
+                    loc,
+                    "'#pragma STDC FP_CONTRACT' can only appear at file scope or at the start of a compound statement",
+                );
+            }
+            said = Some(mode);
+            self.next_contract += 1;
+        }
+        Ok(said)
     }
 
     fn static_assert(&mut self) -> Result<()> {
@@ -2143,6 +2184,7 @@ impl Parser {
             body,
             loc,
             ret_quals,
+            contract: self.contract,
         });
         Ok(())
     }
@@ -2164,6 +2206,9 @@ impl Parser {
         self.expect("{")?;
         self.scopes.push(Scope::default());
         let mut stmts = vec![];
+        if let Some(mode) = self.contract_pragmas()? {
+            stmts.push(Stmt::Contract(mode));
+        }
         while !self.eat("}") {
             if self.at_end() {
                 self.scopes.pop();

@@ -138,9 +138,11 @@ b0:
 }
 "#;
 
-/// The runtime as a module of the IR.
+/// The runtime as a module of the IR: the memory functions, and `fma` and
+/// `fmaf` ([`crate::fma::runtime`]).
 pub fn module() -> Module {
     let mut m = parse::module(RUNTIME).expect("the runtime parses");
+    m.functions.extend(crate::fma::runtime());
     for f in &mut m.functions {
         f.linkage = Linkage::Local;
     }
@@ -158,6 +160,7 @@ pub fn module_32() -> Module {
     text = text.replace("v2:i64 = param 2", "v99:i32 = param 2\n  v2:i64 = zext v99");
     text = text.replace("(v0, v1, v2)", "(v0, v1, v99)");
     let mut m = parse::module(&text).expect("the runtime of 32 bits parses");
+    m.functions.extend(crate::fma::runtime());
     for f in &mut m.functions {
         f.linkage = Linkage::Local;
     }
@@ -204,7 +207,9 @@ pub fn narrow_sizes(m: &Module) -> Option<Module> {
 }
 
 /// Adds to a module the functions of the runtime it calls without defining
-/// them (and those they call in turn).
+/// them (and those they call in turn), and `fma` (`fmaf`) where it has a
+/// fused multiplication-addition of doubles (of floats), which the backend
+/// of a target without the instruction calls ([`crate::fma::expand`]).
 pub fn link_into(m: &mut Module) -> crate::Result<()> {
     link_from(m, &module())
 }
@@ -224,14 +229,16 @@ fn link_from(m: &mut Module, rt: &Module) -> crate::Result<()> {
         for f in &m.functions {
             for b in &f.blocks {
                 for &v in &b.insts {
-                    if let ryvex_ir::Inst::Call(name, ..)
-                    | ryvex_ir::Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..)
-                    | ryvex_ir::Inst::Addr(name) = f.inst(v)
-                        && !m.defines(name)
-                        && rt.function(name).is_some()
-                        && !wanted.contains(name)
-                    {
-                        wanted.push(name.clone());
+                    let name = match f.inst(v) {
+                        ryvex_ir::Inst::Call(name, ..)
+                        | ryvex_ir::Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..)
+                        | ryvex_ir::Inst::Addr(name) => name.as_str(),
+                        ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) if f.value_type(v) == Type::F32 => "fmaf",
+                        ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) => "fma",
+                        _ => continue,
+                    };
+                    if !m.defines(name) && rt.function(name).is_some() && !wanted.iter().any(|w| w == name) {
+                        wanted.push(name.to_string());
                     }
                 }
             }

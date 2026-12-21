@@ -53,6 +53,7 @@
 //! knows nothing of what a call reads and writes, so it neither removes one,
 //! nor merges two, nor keeps the object anywhere but in memory.
 
+use crate::FpContract;
 use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
@@ -112,6 +113,10 @@ pub struct Lines {
     /// What the frame of the function keeps that the stack protector
     /// protects ([`frame_holds`]).
     pub holds: Holds,
+    /// Whether all the code of the function is under `-ffp-contract=fast`
+    /// ([`whole_fast`]): once optimized, its products may be contracted
+    /// with the sums of other statements ([`crate::contract`]).
+    pub fast_contract: bool,
 }
 
 /// What a local of type `ty` keeps in the frame that the stack protector
@@ -227,6 +232,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         let f = &fg.func;
         l.slots = fg.locals.iter().map(|&v| matches!(f.inst(v), Inst::Slot { .. }).then_some(v)).collect();
         l.holds = fg.holds;
+        l.fast_contract = fg.fast_kept;
         lines.push(l);
         module.functions.push(fg.func);
     }
@@ -608,6 +614,16 @@ struct FnGen<'a> {
     call_at: Option<Loc>,
     /// What its frame keeps that the stack protector protects.
     holds: Holds,
+    /// The contraction of products where the code being lowered is
+    /// (`-ffp-contract=` and the pragmas around it: `Fast` or
+    /// `FastHonorPragmas` for code under `fast`).
+    contract: FpContract,
+    /// Whether all the code of the function is under `fast`
+    /// ([`whole_fast`]): its products are left to [`crate::contract`].
+    whole_fast: bool,
+    /// [`FnGen::whole_fast`], and no pragma met that says otherwise
+    /// ([`Lines::fast_contract`]).
+    fast_kept: bool,
 }
 
 impl Emit for FnGen<'_> {
@@ -644,6 +660,47 @@ fn fcond(op: ast::BinOp) -> FCond {
         ast::BinOp::Gt => FCond::Gt,
         _ => FCond::Ge,
     }
+}
+
+/// Whether code under this contraction is under `fast`.
+fn fast(c: FpContract) -> bool {
+    matches!(c, FpContract::Fast | FpContract::FastHonorPragmas)
+}
+
+/// Whether all the code of a definition is under `-ffp-contract=fast`:
+/// with `fast`, whatever the pragmas say (those that say `on` still have
+/// their products contracted within expressions, as clang does), or with
+/// `fast-honor-pragmas` (or a pragma that makes it `fast`, at file scope or
+/// at the start of its body) and no pragma of its statements that says
+/// otherwise. The front-end then leaves its products under `fast` to
+/// [`crate::contract`], from -O1 on, as clang leaves them to LLVM.
+fn whole_fast(unit: &Unit, def: &FuncDef) -> bool {
+    let fast = |m: &Option<FpContract>| fast(m.unwrap_or(unit.fp_contract));
+    if unit.fp_contract == FpContract::Fast {
+        return true;
+    }
+    let body = match &def.body {
+        Stmt::Block(v) => &v[..],
+        s => std::slice::from_ref(s),
+    };
+    let (start, rest) = match body.split_first() {
+        Some((Stmt::Contract(m), rest)) => (fast(m), rest),
+        _ => (fast(&def.contract), body),
+    };
+    fn others(s: &Stmt, fast: &dyn Fn(&Option<FpContract>) -> bool) -> bool {
+        match s {
+            Stmt::Contract(m) => !fast(m),
+            Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|s| others(s, fast)),
+            Stmt::If(_, a, b) => others(a, fast) || b.as_ref().is_some_and(|b| others(b, fast)),
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => others(b, fast),
+            Stmt::Case(_, b) | Stmt::Default(b) | Stmt::Label(_, b, _) => others(b, fast),
+            Stmt::For(i, _, _, b) => i.as_ref().is_some_and(|i| others(i, fast)) || others(b, fast),
+            _ => false,
+        }
+    }
+    // Those of statement expressions are met as the code is lowered
+    // ([`FnGen::fast_kept`]).
+    start && !rest.iter().any(|s| others(s, &fast))
 }
 
 /// Whether a statement holds a label a `goto` can reach, or with `cases`,
@@ -696,6 +753,9 @@ impl<'a> FnGen<'a> {
             marks: false,
             call_at: None,
             holds: def.locals.iter().map(|l| frame_holds(&unit.types, &l.ty)).max().unwrap_or(Holds::Nothing),
+            contract: def.contract.unwrap_or(unit.fp_contract),
+            whole_fast: whole_fast(unit, def),
+            fast_kept: whole_fast(unit, def),
         }
     }
 
@@ -2379,6 +2439,12 @@ impl<'a> FnGen<'a> {
         }
         match s {
             Stmt::Empty => {}
+            Stmt::Contract(mode) => {
+                self.contract = mode.unwrap_or(self.unit.fp_contract);
+                // `-ffp-contract=fast` contracts every function whatever
+                // its pragmas, as LLVM does with clang's.
+                self.fast_kept &= self.unit.fp_contract == FpContract::Fast || fast(self.contract);
+            }
             Stmt::Expr(e) => {
                 self.expr(e)?;
             }
@@ -2578,6 +2644,8 @@ impl<'a> FnGen<'a> {
         // memory at its end.
         let first = stmts.iter().position(|s| self.declares_vla(s, false));
         let mut saved = None;
+        // A pragma of contraction holds to the end of the block.
+        let contract = self.contract;
         for (i, s) in stmts.iter().enumerate() {
             if Some(i) == first && !stmts[i..].iter().any(|s| has_label(s, true)) {
                 saved = Some(self.push(Inst::StackSave, Some(T::Ptr)));
@@ -2587,6 +2655,7 @@ impl<'a> FnGen<'a> {
         if let Some(sp) = saved {
             self.push(Inst::StackRestore(sp), None);
         }
+        self.contract = contract;
         Ok(())
     }
 
@@ -3918,17 +3987,17 @@ impl<'a> FnGen<'a> {
                 self.store_lv(lv, v, ty);
                 RV::Val(self.assigned(lv, v, ty))
             }
-            // `s += x * y`, `s -= x * y`: one `fmuladd`, as clang contracts
-            // them (see [`FnGen::contracted`]).
+            // `s += x * y`, `s -= x * y`, `s += -(x * y)`: one `fmuladd`, as
+            // clang contracts them (see [`FnGen::contracted`]).
             ExprKind::CompoundAssign(op @ (ast::BinOp::Add | ast::BinOp::Sub), l, r, comp, _)
                 if self.product(r, comp).is_some() =>
             {
-                let (x, y) = self.product(r, comp).expect("checked");
+                let (x, y, neg) = self.product(r, comp).expect("checked");
                 let (mut x, y) = (self.rval(x)?, self.rval(y)?);
                 let lv = self.lvalue(l)?;
                 let old = self.load_lv(lv, ty);
                 let o = self.conv(old, ty, comp);
-                if *op == ast::BinOp::Sub {
+                if (*op == ast::BinOp::Sub) != neg {
                     x = self.push(Inst::Unary(IrUn::FNeg, x), Some(vt(comp)));
                 }
                 let res = self.push(Inst::Fma(FmaOp::MulAdd, x, y, o), Some(vt(comp)));
@@ -4053,16 +4122,19 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
+                let contract = self.contract;
                 for s in rest {
                     self.stmt(s)?;
                 }
-                match last {
+                let v = match last {
                     Stmt::Expr(x) => self.expr(x)?,
                     s => {
                         self.stmt(s)?;
                         RV::None
                     }
-                }
+                };
+                self.contract = contract;
+                v
             }
             ExprKind::SysWrite(args) => {
                 let vals = args.iter().map(|a| self.rval(a)).collect::<Result<Vec<_>>>()?;
@@ -4313,34 +4385,51 @@ impl<'a> FnGen<'a> {
     }
 
     /// The factors of `e` when it is a product of `float` or `double` of
-    /// the C type `ty` that the unit may contract with a sum or a
-    /// difference it is an operand of (`-ffp-contract=on`, the default, as
-    /// with clang; see [`FnGen::contracted`]).
-    fn product<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr)> {
-        let ExprKind::Binary(ast::BinOp::Mul, x, y) = &e.kind else { return None };
-        (self.unit.fp_contract && matches!(ty, Type::Float | Type::Double(false)) && e.ty == *ty).then_some((x, y))
+    /// the C type `ty`, or the negation of one (then `true`), that the code
+    /// may contract with a sum or a difference it is an operand of
+    /// (`-ffp-contract=on`, the default, as with clang; see
+    /// [`FnGen::contracted`]).
+    fn product<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr, bool)> {
+        // Under `fast`, the products are left to [`crate::contract`], but
+        // in a function of `fast-honor-pragmas` that a pragma makes
+        // otherwise somewhere, contracted as `on`.
+        let later = fast(self.contract) && (self.whole_fast || self.unit.fp_contract == FpContract::Fast);
+        let off = self.contract == FpContract::Off || later;
+        if off || !matches!(ty, Type::Float | Type::Double(false)) || e.ty != *ty {
+            return None;
+        }
+        let (p, neg) = match &e.kind {
+            ExprKind::Unary(UnOp::Neg, p) => (&**p, true),
+            _ => (e, false),
+        };
+        let ExprKind::Binary(ast::BinOp::Mul, x, y) = &p.kind else { return None };
+        (p.ty == *ty).then_some((x, y, neg))
     }
 
     /// `x * y + c`, `c + x * y`, `x * y - c` and `c - x * y` of floats, a
-    /// product being an operand of the sum or the difference itself: one
-    /// `fmuladd` of the IR ([`FmaOp::MulAdd`], fused where the target has
-    /// the instruction), its addend or a factor negated for a difference,
-    /// as clang contracts them within an expression. The operands are
-    /// computed in their order. `None` for the other operations.
+    /// product or its negation (`-(x * y) + c`, `c + -(x * y)`...) being an
+    /// operand of the sum or the difference itself: one `fmuladd` of the IR
+    /// ([`FmaOp::MulAdd`], fused where the target has the instruction), its
+    /// addend or a factor negated for a difference or a negation, as clang
+    /// contracts them within an expression: the left operand first, through
+    /// one negation, not two. The operands are computed in their order.
+    /// `None` for the other operations.
     fn contracted(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Option<Value>> {
         if !matches!(op, ast::BinOp::Add | ast::BinOp::Sub) {
             return Ok(None);
         }
         let t = vt(&a.ty);
-        let neg = |g: &mut Self, v: Value| g.push(Inst::Unary(IrUn::FNeg, v), Some(t));
-        let (x, y, c) = if let Some((x, y)) = self.product(a, &a.ty) {
+        let sub = op == ast::BinOp::Sub;
+        let negate = |g: &mut Self, v: Value| g.push(Inst::Unary(IrUn::FNeg, v), Some(t));
+        let (x, y, c) = if let Some((x, y, neg)) = self.product(a, &a.ty) {
             let (x, y) = (self.rval(x)?, self.rval(y)?);
             let c = self.rval(b)?;
-            (x, y, if op == ast::BinOp::Sub { neg(self, c) } else { c })
-        } else if let Some((x, y)) = self.product(b, &a.ty) {
+            let x = if neg { negate(self, x) } else { x };
+            (x, y, if sub { negate(self, c) } else { c })
+        } else if let Some((x, y, neg)) = self.product(b, &a.ty) {
             let c = self.rval(a)?;
             let (x, y) = (self.rval(x)?, self.rval(y)?);
-            (if op == ast::BinOp::Sub { neg(self, x) } else { x }, y, c)
+            (if sub != neg { negate(self, x) } else { x }, y, c)
         } else {
             return Ok(None);
         };

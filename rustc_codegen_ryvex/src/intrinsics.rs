@@ -269,6 +269,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let r = self.bx().unary(ryvex_ir::UnOp::FSqrt, x);
                 result(self, r);
             }
+            // `mul_add`, rounded once: the fused multiplication-addition of
+            // the IR (`vfmadd231sd` with FMA, `fmadd`..., a call of `fma`
+            // elsewhere); `mul_add_relaxed`, fused where the target has the
+            // instruction, as LLVM computes `llvm.fmuladd`.
+            "fma" | "fmuladd" if matches!(repr(dest.layout), Repr::Scalar(Type::F32 | Type::F64)) => {
+                let op = if name == "fma" { ryvex_ir::FmaOp::Fused } else { ryvex_ir::FmaOp::MulAdd };
+                let (a, b, c) = (self.imm(ops[0]), self.imm(ops[1]), self.imm(ops[2]));
+                let r = self.bx().fma(op, a, b, c);
+                result(self, r);
+            }
             "sqrt" | "floor" | "ceil" | "trunc" | "round" | "round_ties_even" | "sin" | "cos" | "exp" | "exp2"
             | "log" | "log10" | "log2" | "powf" | "fma" | "powi" => {
                 let f32_ = dest.layout.ty == tcx.types.f32;

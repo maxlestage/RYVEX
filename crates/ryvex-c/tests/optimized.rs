@@ -16,9 +16,12 @@
 //!   them, and those headers with `_FILE_OFFSET_BITS=64`, whose functions
 //!   are then renamed by labels of asm;
 //! - `fma` and `fmaf` are the `fma` of the IR (a call with `-fno-builtin`),
-//!   and a product of floats that is an operand of a sum or a difference is
-//!   one `fmuladd` with it (`-ffp-contract=on`), not one kept in a variable
-//!   or converted first, none with `-ffp-contract=off`;
+//!   and a product of floats (or its negation) that is an operand of a sum
+//!   or a difference is one `fmuladd` with it (`-ffp-contract=on`), not one
+//!   kept in a variable or converted first, none with `-ffp-contract=off`;
+//!   `#pragma STDC FP_CONTRACT` changes it to the end of its block, and
+//!   `-ffp-contract=fast` contracts a product kept in a variable too, from
+//!   -O1 on;
 //! - the members of packed structures say the alignment they have
 //!   ([`ryvex_ir::Function::align`]), through pointers, in arrays and in
 //!   structures aligned to 2, and the copies of an aligned structure that
@@ -27,7 +30,7 @@
 //!   says the alignment of the types of its pointers, which its copy
 //!   inlined heeds.
 
-use ryvex_c::{Arch, Level, Options};
+use ryvex_c::{Arch, FpContract, Level, Options};
 use ryvex_ir::{Function, Inst, Module};
 
 const ARCHS: [Arch; 8] = [
@@ -414,6 +417,12 @@ double accumulate(const double *x, const double *y, int n) {
 double kept(double a, double b, double c) { double t = a * b; return t + c; }
 double converted(float a, float b, double c) { return a * b + c; }
 double quotient(double a, double b, double c) { return a / b + c; }
+double negated_sum(double a, double b, double c) { return -(a * b) + c; }
+float negated_difference(float a, float b, float c) { return -(a * b) - c; }
+double plus_negated(double a, double b, double c) { return c + -(a * b); }
+double minus_negated(double a, double b, double c) { return c - -(a * b); }
+float accumulate_negated(float s, float a, float b) { s -= -(a * b); return s; }
+double twice_negated(double a, double b, double c) { return -(-(a * b)) + c; }
 "#;
     for arch in ARCHS {
         for level in [Level::O0, Level::O2] {
@@ -421,10 +430,21 @@ double quotient(double a, double b, double c) { return a / b + c; }
             let at = |name| multiplication_additions(&m, name);
             assert_eq!(at("explicit"), (2, 0, 0), "{}", arch.name());
             assert_eq!(at("explicit_float"), (1, 0, 0), "{}", arch.name());
-            for name in ["sum", "difference", "product_minus", "accumulate"] {
+            for name in [
+                "sum",
+                "difference",
+                "product_minus",
+                "accumulate",
+                "negated_sum",
+                "negated_difference",
+                "plus_negated",
+                "minus_negated",
+                "accumulate_negated",
+            ] {
                 assert_eq!(at(name), (0, 1, 0), "{name} on {}", arch.name());
             }
-            for name in ["kept", "converted", "quotient"] {
+            // Through one negation only, as clang.
+            for name in ["kept", "converted", "quotient", "twice_negated"] {
                 assert_eq!(at(name), (0, 0, 0), "{name} on {}", arch.name());
             }
         }
@@ -432,7 +452,7 @@ double quotient(double a, double b, double c) { return a / b + c; }
     // -ffp-contract=off, -fno-builtin.
     let mut options = Options::new(Arch::Aarch64, Level::O2);
     options.system_include_dirs = Some(vec![]);
-    options.fp_contract = false;
+    options.fp_contract = FpContract::Off;
     options.builtins = false;
     let m = ryvex_c::compile_str("test.c", src, &options).unwrap();
     assert_eq!(multiplication_additions(&m, "sum"), (0, 0, 0));
@@ -445,6 +465,115 @@ double quotient(double a, double b, double c) { return a / b + c; }
         Level::O0,
     );
     assert_eq!(ryvex_ir::interp::run(&m, "main", &[], 1_000_000).unwrap().code, 1);
+}
+
+fn compile_contract(src: &str, arch: Arch, level: Level, contract: FpContract) -> Result<Module, String> {
+    let mut options = Options::new(arch, level);
+    options.system_include_dirs = Some(vec![]);
+    options.fp_contract = contract;
+    ryvex_c::compile_str("test.c", src, &options).map_err(|e| e.to_string())
+}
+
+/// `#pragma STDC FP_CONTRACT` and `#pragma clang fp contract`, at file
+/// scope and at the start of a compound statement, as clang reads them:
+/// to the end of the block, or of the unit; `DEFAULT` is the command line.
+/// `-ffp-contract=fast` contracts, from -O1 on, a product kept in a
+/// variable too, whatever the pragmas say; `fast-honor-pragmas` where they
+/// say nothing else; none at -O0 on x86-64, within expressions on RISC-V.
+#[test]
+fn pragmas_and_fast_contraction() {
+    let src = r#"
+double off_in_body(double a, double b, double c) {
+#pragma STDC FP_CONTRACT OFF
+    return a * b + c;
+}
+double inner_block(double a, double b, double c) {
+#pragma STDC FP_CONTRACT OFF
+    double x = a * b + c;
+    {
+#pragma STDC FP_CONTRACT ON
+        x += a * b;
+    }
+    return x + a * b;
+}
+#pragma STDC FP_CONTRACT OFF
+double off_at_file_scope(double a, double b, double c) { return a * b + c; }
+double back_to_default(double a, double b, double c) {
+#pragma STDC FP_CONTRACT DEFAULT
+    return a * b + c;
+}
+#pragma clang fp contract(on)
+double on_again(double a, double b, double c) { return a * b + c; }
+double statement_expression(double a, double b, double c) {
+    double r = ({
+#pragma clang fp contract(off)
+        a * b + c;
+    });
+    return r + a * b;
+}
+#pragma STDC FP_CONTRACT DEFAULT
+double kept(double a, double b, double c) { double t = a * b; return t + c; }
+"#;
+    let at = |m: &Module, name| multiplication_additions(m, name).1;
+    for contract in [FpContract::On, FpContract::Off] {
+        let m = compile_contract(src, Arch::X86_64, Level::O2, contract).unwrap();
+        let on = usize::from(contract == FpContract::On);
+        let want = [
+            ("off_in_body", 0),
+            ("inner_block", 1),
+            ("off_at_file_scope", 0),
+            ("back_to_default", on),
+            ("on_again", 1),
+            ("statement_expression", 1),
+            ("kept", 0),
+        ];
+        for (name, n) in want {
+            assert_eq!(at(&m, name), n, "{name} with {}", contract.name());
+        }
+    }
+    // `fast`: every function from -O1 on, none at -O0 but those a pragma
+    // makes `on`, within expressions.
+    let m = compile_contract(src, Arch::X86_64, Level::O2, FpContract::Fast).unwrap();
+    for name in ["off_in_body", "off_at_file_scope", "back_to_default", "on_again", "kept"] {
+        assert_eq!(at(&m, name), 1, "{name} with fast");
+    }
+    // The products of `a * b` of the code `off` are one, used twice.
+    assert_eq!(at(&m, "inner_block"), 1);
+    let m = compile_contract(src, Arch::X86_64, Level::O0, FpContract::Fast).unwrap();
+    let want = [("off_in_body", 0), ("inner_block", 1), ("on_again", 1), ("statement_expression", 1), ("kept", 0)];
+    for (name, n) in want {
+        assert_eq!(at(&m, name), n, "{name} with fast at -O0");
+    }
+    // RISC-V contracts within expressions at -O0.
+    let m = compile_contract(src, Arch::Riscv64, Level::O0, FpContract::Fast).unwrap();
+    let want = [("off_in_body", 1), ("inner_block", 3), ("statement_expression", 2), ("kept", 0)];
+    for (name, n) in want {
+        assert_eq!(at(&m, name), n, "{name} with fast at -O0 on RISC-V");
+    }
+    // `fast-honor-pragmas`: those the pragmas leave `fast`.
+    let m = compile_contract(src, Arch::X86_64, Level::O2, FpContract::FastHonorPragmas).unwrap();
+    let want = [("off_in_body", 0), ("off_at_file_scope", 0), ("back_to_default", 1), ("kept", 1)];
+    for (name, n) in want {
+        assert_eq!(at(&m, name), n, "{name} with fast-honor-pragmas");
+    }
+    // A function all `fast` that calls one a pragma keeps apart: its own
+    // products contracted, not those the inliner brings it.
+    let calls = r#"
+#pragma STDC FP_CONTRACT OFF
+static double apart(double a, double b) { return a * b + 1.0; }
+#pragma STDC FP_CONTRACT DEFAULT
+double caller(double a, double b, double c) {
+#pragma clang fp contract(fast)
+    double t = apart(a, b) + c * c;
+    return t + c;
+}
+"#;
+    let m = compile_contract(calls, Arch::X86_64, Level::O2, FpContract::On).unwrap();
+    assert_eq!(at(&m, "caller"), 1, "{m}");
+    // Elsewhere, an error, as with clang.
+    let misplaced = "double f(double a) {\n  double x = a;\n#pragma STDC FP_CONTRACT OFF\n  return x * a + a;\n}\n";
+    let e = compile_contract(misplaced, Arch::X86_64, Level::O0, FpContract::On).unwrap_err();
+    assert!(e.contains("at the start of a compound statement") && e.contains(":3:"), "{e}");
 }
 
 /// The alignment each load and store of a function says, by type: `(type,

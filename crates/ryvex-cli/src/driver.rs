@@ -34,6 +34,7 @@
 //! `pass_object_size`...), and those of RYVEX for macOS turn them on by
 //! default (see `ryvex_c::fortify`).
 
+use ryvex_c::FpContract;
 use ryvex_codegen::arm::Profile;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::pic::Model;
@@ -101,10 +102,17 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    fma is otherwise the fused instruction where the target has one
                    (x86-64 with -mfma or -march=haswell, AArch64, RISC-V, POWER,
                    s390x, LoongArch), a call elsewhere
-  -ffp-contract=on (the default, as with clang), off   a product of floats that is
-                   an operand of a sum or a difference (a * b + c, s += a * b) is
-                   one multiplication-addition, fused where the target has the
-                   instruction (as above); fast and fast-honor-pragmas are on here
+  -ffp-contract=on (the default, as with clang), off   a product of floats (or
+                   its negation) that is an operand of a sum or a difference (a * b
+                   + c, c - a * b, -(a * b) + c, s += a * b) is one multiplication-
+                   addition, fused where the target has the instruction (as above);
+                   #pragma STDC FP_CONTRACT ON|OFF|DEFAULT at file scope or at the
+                   start of a compound statement changes it there, as with clang
+  -ffp-contract=fast, -ffast-math   from -O1 on, every product whose only use is
+                   a sum or a difference of the same block, through variables too
+                   (double t = a * b; return t + c;), whatever the pragmas say;
+                   none at -O0, as with clang on x86-64 and AArch64;
+                   fast-honor-pragmas: the same where no pragma says otherwise
   -fno-strict-aliasing   the optimizer takes any load and store for one that may
                    reach any object; -fstrict-aliasing (the default, as with clang):
                    from -O1 on, an access of a type changes no object of another
@@ -982,15 +990,25 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.builtins = false;
             }
             "-fmath-errno" => o.math_errno = Some(true),
-            "-ffp-contract=on" | "-ffp-contract=fast" | "-ffp-contract=fast-honor-pragmas" => o.fp_contract = true,
-            "-ffp-contract=off" => o.fp_contract = false,
+            "-ffp-contract=on" => o.fp_contract = FpContract::On,
+            "-ffp-contract=fast" => o.fp_contract = FpContract::Fast,
+            "-ffp-contract=fast-honor-pragmas" => o.fp_contract = FpContract::FastHonorPragmas,
+            "-ffp-contract=off" => o.fp_contract = FpContract::Off,
             _ if a.starts_with("-ffp-contract=") => {
                 return Err(format!("{a}: the contraction is on, off, fast or fast-honor-pragmas"));
             }
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
-            "-fno-math-errno" | "-ffast-math" => o.math_errno = Some(false),
-            "-fno-fast-math" => o.math_errno = None,
+            "-fno-math-errno" => o.math_errno = Some(false),
+            // As with clang, -ffast-math contracts as -ffp-contract=fast.
+            "-ffast-math" => {
+                o.math_errno = Some(false);
+                o.fp_contract = FpContract::Fast;
+            }
+            "-fno-fast-math" => {
+                o.math_errno = None;
+                o.fp_contract = FpContract::On;
+            }
             "-fbuiltin" => o.builtins = true,
             "-fno-builtin" => o.builtins = false,
             // The functions RYVEX computes in place: none of them is then.
@@ -1474,9 +1492,14 @@ mod tests {
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
         // The contraction of products: on by default, as with clang.
-        assert!(parse(args(&["a.c"])).unwrap().opts.fp_contract);
-        assert!(!parse(args(&["-ffp-contract=off", "a.c"])).unwrap().opts.fp_contract);
-        assert!(parse(args(&["-ffp-contract=off", "-ffp-contract=fast", "a.c"])).unwrap().opts.fp_contract);
+        let contract = |a: &[&str]| parse(args(a)).unwrap().opts.fp_contract;
+        assert_eq!(contract(&["a.c"]), FpContract::On);
+        assert_eq!(contract(&["-ffp-contract=off", "a.c"]), FpContract::Off);
+        assert_eq!(contract(&["-ffp-contract=off", "-ffp-contract=fast", "a.c"]), FpContract::Fast);
+        assert_eq!(contract(&["-ffp-contract=fast-honor-pragmas", "a.c"]), FpContract::FastHonorPragmas);
+        assert_eq!(contract(&["-ffast-math", "a.c"]), FpContract::Fast);
+        assert_eq!(contract(&["-ffast-math", "-ffp-contract=on", "a.c"]), FpContract::On);
+        assert_eq!(contract(&["-ffast-math", "-fno-fast-math", "a.c"]), FpContract::On);
         assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
     }

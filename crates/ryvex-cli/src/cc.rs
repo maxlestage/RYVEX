@@ -741,6 +741,11 @@ fn encode_unit(c: &ryvex_c::Compiled) -> Vec<u8> {
         w.str(name);
         w.bool(*holds == ryvex_c::Holds::Buffers);
     }
+    w.uint(c.fast_contract.len() as u64);
+    for (name, optimized) in &c.fast_contract {
+        w.str(name);
+        w.bool(*optimized);
+    }
     w.bytes
 }
 
@@ -763,7 +768,12 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
         let name = r.str().ok()?;
         frames.push((name, if r.bool().ok()? { ryvex_c::Holds::Buffers } else { ryvex_c::Holds::Arrays }));
     }
-    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames })
+    let n = r.count().ok()?;
+    let mut fast_contract = Vec::with_capacity(n);
+    for _ in 0..n {
+        fast_contract.push((r.str().ok()?, r.bool().ok()?));
+    }
+    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames, fast_contract })
 }
 
 /// The options of the preprocessor and the files it read for a unit, by

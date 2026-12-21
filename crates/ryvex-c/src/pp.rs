@@ -9,9 +9,9 @@
 //! The end of each file is marked by a token of kind [`Kind::Eof`], so that
 //! the conditionals of a file must close in it.
 
-use crate::Options;
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Token, tokenize};
+use crate::{FpContract, Options};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -212,6 +212,10 @@ pub struct Preprocessor {
     /// Where `#pragma pack` changes the packing: the index of the first
     /// token given to the parser after the pragma, and the new packing.
     pub packs: Vec<(usize, u64)>,
+    /// Where `#pragma STDC FP_CONTRACT` (or `#pragma clang fp contract`)
+    /// is: the index of the first token given to the parser after it, what
+    /// it says (`None` for `DEFAULT`) and the place of the pragma.
+    pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
 }
 
 /// The directories of the C library's headers for a Linux target: those of a
@@ -1223,6 +1227,7 @@ impl Preprocessor {
             pack_stack: vec![],
             emitted: 0,
             packs: vec![],
+            contracts: vec![],
         };
         for (name, m) in [
             ("__FILE__", Macro::File),
@@ -1371,7 +1376,7 @@ impl Preprocessor {
                     self.input.pop();
                     let inner = text.text.trim_start_matches('L').trim_matches('"');
                     let inner = String::from_utf8_lossy(&unescape(inner.as_bytes())).into_owned();
-                    self.pragma(&tokenize(&inner, tok.loc.file));
+                    self.pragma(&tokenize(&inner, tok.loc.file), tok.loc);
                     continue;
                 }
                 if self.expand(&tok)? {
@@ -1479,16 +1484,16 @@ impl Preprocessor {
             "error" => err(loc, format!("#error {}", spell(&line[1..]))),
             "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
             "pragma" => {
-                self.pragma(&line[1..]);
+                self.pragma(&line[1..], loc);
                 Ok(())
             }
             _ => err(loc, format!("invalid preprocessing directive #{}", name.text)),
         }
     }
 
-    /// A pragma, by its tokens: `once` and `pack` are followed, the others
-    /// left.
-    fn pragma(&mut self, line: &[Token]) {
+    /// A pragma, by its tokens, at `loc`: `once`, `pack`, `STDC
+    /// FP_CONTRACT` and `clang fp contract` are followed, the others left.
+    fn pragma(&mut self, line: &[Token], loc: Loc) {
         let Some(name) = line.first() else { return };
         if name.is("once") {
             if let Some(p) = &self.map.files[self.current_file() as usize].path {
@@ -1496,6 +1501,8 @@ impl Preprocessor {
             }
         } else if name.is("pack") {
             self.pragma_pack(&line[1..]);
+        } else if let Some(mode) = contract_pragma(line) {
+            self.contracts.push((self.emitted, mode, loc));
         }
     }
 
@@ -2041,6 +2048,31 @@ impl Preprocessor {
             i += 1;
         }
         Ok(out)
+    }
+}
+
+/// What a pragma of the contraction of products says: `STDC FP_CONTRACT
+/// ON`, `OFF` or `DEFAULT` (`None`), or `clang fp contract(on|off|fast)`
+/// (`fast` being `fast-honor-pragmas`, which a pragma may change) among
+/// the other clauses of `clang fp`.
+/// `None` for another pragma, or a value clang ignores.
+fn contract_pragma(line: &[Token]) -> Option<Option<FpContract>> {
+    let words: Vec<&str> = line.iter().map(|t| &*t.text).collect();
+    match words.as_slice() {
+        ["STDC", "FP_CONTRACT", "ON"] => Some(Some(FpContract::On)),
+        ["STDC", "FP_CONTRACT", "OFF"] => Some(Some(FpContract::Off)),
+        ["STDC", "FP_CONTRACT", "DEFAULT"] => Some(None),
+        ["clang", "fp", clauses @ ..] => {
+            let at = clauses.windows(2).position(|w| w == ["contract", "("])? + 2;
+            let end = at + clauses[at..].iter().position(|w| *w == ")")?;
+            match clauses[at..end].concat().as_str() {
+                "on" => Some(Some(FpContract::On)),
+                "off" => Some(Some(FpContract::Off)),
+                "fast" | "fast-honor-pragmas" => Some(Some(FpContract::FastHonorPragmas)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
