@@ -102,6 +102,14 @@
 //! (four with the global offset table or a frame pointer) needs to hold
 //! such an address.
 //!
+//! Constants, and the addresses of symbols in code of fixed address, are
+//! the immediates of the instructions that read them, as clang -m32 writes
+//! them ([`inst::immediates`]): `mov dword [esp + 4], offset str`, `mov
+//! byte [eax + 3], 45`, `cmp eax, offset end`, `imul eax, ecx, 56`, and
+//! a branch on bits of a value is `test eax, 4096`; position-independent
+//! code computes such an address from ebx where it is read (`lea eax, [ebx
+//! + str@GOTOFF]`), as clang does.
+//!
 //! # Thread-local variables
 //!
 //! Those of ELF (Android from API level 29) are reached through the
@@ -243,8 +251,10 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         }
     }
     // The addresses of symbols and of the frame in the memory operands
-    // that read them, without a register.
+    // that read them, without a register; then the constants and the
+    // addresses of symbols in the immediates of the instructions.
     known_operands(&mut lowered.code.blocks);
+    immediates(&mut lowered.code.blocks, pic);
     let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     let saved: Vec<u8> = CALLEE_SAVED
@@ -828,6 +838,61 @@ b4:
             // The store to the slot plus a register: [esp + index + disp].
             assert!(code.windows(3).any(|w| w[0] == 0x89 && w[1] & 0xc7 == 0x44 && w[2] & 0xc7 == 0x04), "{code:02x?}");
         }
+    }
+
+    /// Constants and addresses of symbols in the immediates, as clang -m32
+    /// writes them: an argument (`mov dword [esp], offset str`), a store
+    /// (`mov dword [r], offset str`, `mov byte [r + 4], 45`), a comparison
+    /// (`cmp r, offset end`), a product (`imul r, r, 56`), a branch on
+    /// bits (`test r, 4096`); the address of a symbol plus a register that
+    /// is stored, `lea r, [r + end]`. In position-independent code, the
+    /// addresses are computed from ebx: `lea r, [ebx + str@GOTOFF]`, `lea
+    /// r, [ebx + r + end@GOTOFF]`.
+    #[test]
+    fn constants_and_addresses_in_the_immediates() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i32, ptr) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  v2:ptr = addr @str\n  \
+             v3:ptr = addr @end\n  store v2, v1\n  v4:i8 = iconst 45\n  store v4, v1+4\n  call @g(v2, v0)\n  \
+             v5:i32 = iconst 56\n  v6:i32 = mul v0, v5\n  v7:ptr = add v3, v1\n  store v7, v1+8\n  \
+             v8:i8 = icmp eq v1, v3\n  br v8, b1, b2\nb1:\n  v9:i32 = iconst 4096\n  v10:i32 = and v0, v9\n  \
+             br v10, b2, b3\nb2:\n  ret v0\nb3:\n  ret v6\n}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, _) = compile(&f, false, &|_| false).unwrap();
+        let code = &compiled.code;
+        let at = |sym: &str| -> Vec<usize> {
+            compiled.relocs.iter().filter(|r| r.symbol == sym).map(|r| r.offset as usize).collect()
+        };
+        // No `mov r, imm32` of an address.
+        assert!(at("str").iter().chain(&at("end")).all(|&o| !(0xb8..0xc0).contains(&code[o - 1])), "{code:02x?}");
+        // mov dword [r], offset str; mov dword [esp], offset str.
+        let str_at = at("str");
+        assert_eq!(str_at.len(), 2, "{code:02x?}");
+        assert!(str_at.iter().all(|&o| code[o - 2] == 0xc7 || code[o - 3] == 0xc7), "{code:02x?}");
+        assert!(has(code, &[0xc7, 0x04, 0x24]), "mov dword [esp], imm32: {code:02x?}");
+        // lea r, [r + end]; cmp r, offset end.
+        let end_at = at("end");
+        assert_eq!(end_at.len(), 2, "{code:02x?}");
+        assert!(end_at.iter().any(|&o| code[o - 2] == 0x8d && code[o - 1] & 0xc0 == 0x80), "{code:02x?}");
+        assert!(end_at.iter().any(|&o| code[o - 2] == 0x81 && code[o - 1] & 0xf8 == 0xf8), "{code:02x?}");
+        // mov byte [r + 4], 45; imul r, r, 56.
+        assert!(code.windows(4).any(|w| w[0] == 0xc6 && w[1] & 0xf8 == 0x40 && w[2..] == [4, 45]), "{code:02x?}");
+        assert!(code.windows(3).any(|w| w[0] == 0x6b && w[1] & 0xc0 == 0xc0 && w[2] == 56), "{code:02x?}");
+        assert!(!code.windows(2).any(|w| w == [0x0f, 0xaf]), "imul r, r: {code:02x?}");
+        // test r, 4096; no `and`.
+        assert!(code.windows(6).any(|w| w[0] == 0xf7 && w[1] & 0xf8 == 0xc0 && w[2..] == [0, 0x10, 0, 0]));
+        assert!(!code.windows(2).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xe0), "and r, imm32: {code:02x?}");
+        // Position-independent: relative to the global offset table.
+        let (compiled, _) = compile(&f, true, &|_| false).unwrap();
+        assert!(compiled.relocs.iter().all(|r| r.kind != RelocKind::Abs32), "{:?}", compiled.relocs);
+        let code = &compiled.code;
+        let lea_end = compiled.relocs.iter().filter(|r| r.symbol == "end").map(|r| r.offset as usize);
+        // lea r, [ebx + index + end@GOTOFF]: a SIB of base ebx.
+        assert!(
+            lea_end.clone().any(|o| code[o - 3] == 0x8d && code[o - 2] & 0xc7 == 0x84 && code[o - 1] & 7 == EBX),
+            "{code:02x?}"
+        );
     }
 
     /// A system call whose argument is the address of a symbol, in

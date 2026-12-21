@@ -182,6 +182,15 @@ pub enum Known {
     Frame(FrameRef),
 }
 
+/// An immediate operand: a constant, or the address of a symbol, which code
+/// of fixed address writes in the instruction (`R_386_32`), as clang does:
+/// `mov dword [esp], offset str`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Imm {
+    K(u32),
+    Sym(String),
+}
+
 /// A machine instruction; `Reg` operands are 32-bit general registers or
 /// XMM registers, as their names say.
 #[derive(Clone, Debug, PartialEq)]
@@ -209,9 +218,29 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// `test a, imm`: the flags of `a & imm` (`test al, imm8` when the
+    /// immediate fits a byte and `a` has one).
+    TestImm {
+        a: Reg,
+        imm: u32,
+    },
     Imul {
         dst: Reg,
         src: Reg,
+    },
+    /// `imul dst, src, imm`: the product by a constant, without a copy
+    /// first.
+    ImulImm {
+        dst: Reg,
+        src: Reg,
+        imm: i32,
+    },
+    /// [`Inst::AluImm`] whose immediate is the address of a symbol (code of
+    /// fixed address): `cmp eax, offset end`, `add eax, offset table`.
+    AluSym {
+        op: Alu,
+        dst: Reg,
+        sym: String,
     },
     /// `mul` / `imul` of one operand: edx:eax = eax * src, unsigned or
     /// signed.
@@ -327,6 +356,27 @@ pub enum Inst {
         kind: Kind,
         src: Reg,
         off: u32,
+    },
+    /// An outgoing argument known without a register: `mov dword [esp +
+    /// off], imm`.
+    StoreArgImm {
+        imm: Imm,
+        off: u32,
+    },
+    /// `mov [base + off], imm` of 1, 2 or 4 bytes (the address of a symbol:
+    /// 4).
+    StoreImm {
+        s: Size,
+        imm: Imm,
+        base: Reg,
+        off: i32,
+    },
+    /// `lea dst, [base]`, in an [`Inst::At`] alone: the address of a
+    /// symbol or of a place of the frame plus a register, `lea eax, [ecx +
+    /// table]`, `lea eax, [esp + ecx + 16]`.
+    Lea {
+        dst: Reg,
+        base: Reg,
     },
     /// Memory of the stack of `size` bytes (a register the instruction
     /// overwrites), aligned to `align`: esp goes down by the size rounded to
@@ -595,6 +645,13 @@ impl MachInst for Inst {
                 }
             }),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StoreArgImm { .. } => {}
+            Inst::TestImm { a, .. } => f(a, Use),
+            Inst::StoreImm { base, .. } => f(base, Use),
+            Inst::Lea { dst, base } | Inst::ImulImm { dst, src: base, .. } => {
+                f(base, Use);
+                f(dst, Def)
+            }
             Inst::StackAlloc { size, dst, .. } => {
                 f(size, UseDef);
                 f(dst, Def)
@@ -616,7 +673,9 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(dst, UseDef)
             }
-            Inst::AluImm { op, dst, .. } => f(dst, if *op == Alu::Cmp { Use } else { UseDef }),
+            Inst::AluImm { op, dst, .. } | Inst::AluSym { op, dst, .. } => {
+                f(dst, if *op == Alu::Cmp { Use } else { UseDef })
+            }
             Inst::Test { a, b } | Inst::Ucomi { a, b, .. } => {
                 f(a, Use);
                 f(b, Use)
@@ -768,12 +827,29 @@ impl MachInst for Inst {
 }
 
 impl Inst {
+    /// Whether the instruction reads the flags an instruction before it
+    /// wrote.
+    fn reads_flags(&self) -> bool {
+        matches!(
+            self,
+            Inst::Alu { op: Alu::Adc | Alu::Sbb, .. }
+                | Inst::AluImm { op: Alu::Adc | Alu::Sbb, .. }
+                | Inst::Setcc { .. }
+                | Inst::Cmov { .. }
+                | Inst::CmovF { .. }
+                | Inst::Jcc { .. }
+                | Inst::TrapIf { .. }
+        )
+    }
+
     /// The base of the memory operand of a load, a store or an operation
     /// that reads memory.
     fn base(&mut self) -> Option<&mut Reg> {
         match self {
             Inst::Load { base, .. }
             | Inst::Store { base, .. }
+            | Inst::StoreImm { base, .. }
+            | Inst::Lea { base, .. }
             | Inst::LoadF { base, .. }
             | Inst::StoreF { base, .. }
             | Inst::FAluMem { base, .. }
@@ -801,7 +877,9 @@ impl Inst {
 /// reaches an element of a global array: `movsd xmm0, [eax + bodies + 48]`,
 /// `[ebx + eax + a@GOTOFF]`, `[esp + eax + 16]`. The register must hold
 /// the same value wherever the sum is read: written once, or only before
-/// the sum in its block.
+/// the sum in its block. A sum read otherwise (stored, passed, compared) is
+/// one `lea` of the two, as clang computes it: `lea eax, [ecx + bodies]`,
+/// `lea eax, [ebx + ecx + a@GOTOFF]`, `lea eax, [esp + ecx + 16]`.
 pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
     use std::collections::{HashMap, HashSet};
     // Where each register is written, and how many times it is read, as the
@@ -860,29 +938,34 @@ pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
     }
     // The sums of such an address and a register, read by memory operands
     // alone: the register of each, and the copy and the addition that go.
+    // The others are computed by a `lea` of the two, in place of the copy
+    // and the addition (whose flags nothing reads).
     let mut sums: HashMap<Reg, (Known, Reg)> = HashMap::new();
     let mut gone: HashSet<(usize, usize)> = HashSet::new();
+    let mut leas: HashMap<(usize, usize), Inst> = HashMap::new();
     for (bi, b) in blocks.iter().enumerate() {
         for i in 1..b.insts.len() {
             let Inst::Mov { dst: d, src: a } = b.insts[i - 1] else { continue };
             let Inst::Alu { op: Alu::Add, dst, src: c } = b.insts[i] else { continue };
-            // Written by these two, read by the addition and as a base.
-            let only_based = reads.get(&d).is_some_and(|&(based, all)| all == based + 1);
-            if dst != d || !d.is_virt() || writes.get(&d).map(Vec::len) != Some(2) || !only_based {
-                continue;
-            }
             let (at, x) = match (known.get(&a), known.get(&c)) {
                 (Some(at), None) => (at, c),
                 (None, Some(at)) => (at, a),
                 _ => continue,
             };
-            let steady = x.is_virt()
-                && x != d
-                && writes.get(&x).is_some_and(|w| w.len() == 1 || w.iter().all(|&(wb, wi)| wb == bi && wi + 1 < i));
-            if steady {
+            if dst != d || !d.is_virt() || !x.is_virt() || x == d {
+                continue;
+            }
+            // Written by these two, read by the addition and as a base.
+            let only_based = reads.get(&d).is_some_and(|&(based, all)| all == based + 1);
+            let steady =
+                writes.get(&x).is_some_and(|w| w.len() == 1 || w.iter().all(|&(wb, wi)| wb == bi && wi + 1 < i));
+            if writes.get(&d).map(Vec::len) == Some(2) && only_based && steady {
                 sums.insert(d, (at.clone(), x));
                 gone.insert((bi, i - 1));
                 gone.insert((bi, i));
+            } else if !b.insts.get(i + 1).is_some_and(Inst::reads_flags) {
+                leas.insert((bi, i), Inst::At { at: at.clone(), inst: Box::new(Inst::Lea { dst: d, base: x }) });
+                gone.insert((bi, i - 1));
             }
         }
     }
@@ -897,6 +980,9 @@ pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
         *base = reg;
         let inner = std::mem::replace(inst, Inst::Ud2);
         *inst = Inst::At { at, inst: Box::new(inner) };
+    }
+    for ((bi, i), lea) in leas {
+        blocks[bi].insts[i] = lea;
     }
     for (bi, b) in blocks.iter_mut().enumerate() {
         remove(b, |i, _| gone.contains(&(bi, i)));
@@ -928,6 +1014,145 @@ pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
     }
     for b in blocks {
         remove(b, |_, i| copy(i).is_some_and(|d| unread.contains(&d)));
+    }
+}
+
+/// What a register written once by an instruction alone holds.
+#[derive(Clone)]
+enum Held {
+    K(u32),
+    Sym(String),
+    Frame(FrameRef),
+}
+
+/// Before allocation, after [`known_operands`]: the constants, and in code
+/// of fixed address the addresses of symbols, that an instruction alone
+/// wrote (`mov r, imm32`), are the immediates of the instructions that read
+/// them, as clang writes them: `mov dword [esp + 4], offset str`, `mov byte
+/// [x], 45`, `cmp eax, offset end`, `imul eax, ecx, 56`. A copy of such a
+/// value, or of the address of a place of the frame, to a register the
+/// convention names is written as the value itself (`mov ebx, 1` for
+/// `int 0x80`, not `mov eax, 1; mov ebx, eax`), and an extension of a
+/// constant is the constant extended. Position-independent code computes
+/// the address of a symbol from ebx where it is read (`lea r, [ebx +
+/// sym@GOTOFF]`), as clang does.
+pub fn immediates(blocks: &mut [VBlock<Inst>], pic: bool) {
+    use std::collections::HashMap;
+    let mut writes: HashMap<Reg, u32> = HashMap::new();
+    let mut held: HashMap<Reg, Held> = HashMap::new();
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        match inst {
+            Inst::MovImm { dst, imm } => {
+                held.insert(*dst, Held::K(*imm));
+            }
+            Inst::LeaSym { dst, sym } => {
+                held.insert(*dst, Held::Sym(sym.clone()));
+            }
+            Inst::LeaFrame { dst, at } => {
+                held.insert(*dst, Held::Frame(*at));
+            }
+            _ => {}
+        }
+        inst.regs(&mut |r, a| {
+            if a != Access::Use {
+                *writes.entry(*r).or_default() += 1;
+            }
+        });
+    }
+    let once = |r: &Reg| r.is_virt() && writes.get(r) == Some(&1);
+    held.retain(|r, _| once(r));
+    if held.is_empty() {
+        return;
+    }
+    // And their copies, each written once.
+    loop {
+        let before = held.len();
+        for inst in blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Mov { dst, src } = inst
+                && once(dst)
+                && !held.contains_key(dst)
+                && let Some(h) = held.get(src)
+            {
+                held.insert(*dst, h.clone());
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+    let imm = |r: &Reg| match held.get(r) {
+        Some(Held::K(k)) => Some(Imm::K(*k)),
+        Some(Held::Sym(sym)) if !pic => Some(Imm::Sym(sym.clone())),
+        _ => None,
+    };
+    for b in blocks.iter_mut() {
+        // The copies before a product, which reads their source instead.
+        let mut copies = vec![];
+        for i in 0..b.insts.len() {
+            let inst = match &b.insts[i] {
+                Inst::At { inst, .. } => &**inst,
+                inst => inst,
+            };
+            let new = match inst {
+                // A copy to a register of the convention (an argument of
+                // `int 0x80`, a result, the count of a shift): the value
+                // itself. Those to virtual registers stay copies, which the
+                // allocator joins.
+                Inst::Mov { dst, src } if !dst.is_virt() => match held.get(src) {
+                    Some(Held::K(k)) => Inst::MovImm { dst: *dst, imm: *k },
+                    Some(Held::Sym(sym)) if !pic => Inst::LeaSym { dst: *dst, sym: sym.clone() },
+                    Some(Held::Frame(at)) => Inst::LeaFrame { dst: *dst, at: *at },
+                    _ => continue,
+                },
+                Inst::StoreArg { kind: Kind::Int, src, off } => match imm(src) {
+                    Some(imm) => Inst::StoreArgImm { imm, off: *off },
+                    None => continue,
+                },
+                Inst::Store { s, src, base, off } => match imm(src) {
+                    Some(Imm::Sym(_)) if *s != Size::D => continue,
+                    Some(imm) => Inst::StoreImm { s: *s, imm, base: *base, off: *off },
+                    None => continue,
+                },
+                Inst::Alu { op, dst, src } => match imm(src) {
+                    Some(Imm::K(k)) => Inst::AluImm { op: *op, dst: *dst, imm: k as i32 },
+                    Some(Imm::Sym(sym)) => Inst::AluSym { op: *op, dst: *dst, sym },
+                    None => continue,
+                },
+                Inst::Imul { dst, src } => match held.get(src) {
+                    Some(Held::K(k)) => {
+                        let from = match i.checked_sub(1).map(|p| &b.insts[p]) {
+                            Some(Inst::Mov { dst: d, src: a }) if d == dst && a != dst => {
+                                copies.push(i - 1);
+                                *a
+                            }
+                            _ => *dst,
+                        };
+                        Inst::ImulImm { dst: *dst, src: from, imm: *k as i32 }
+                    }
+                    _ => continue,
+                },
+                Inst::Ext { signed, from, dst, src } => match held.get(src) {
+                    Some(Held::K(k)) => {
+                        let k = match (signed, from) {
+                            (_, Size::D) => *k,
+                            (false, Size::W) => *k & 0xffff,
+                            (false, Size::B) => *k & 0xff,
+                            (true, Size::W) => *k as u16 as i16 as u32,
+                            (true, Size::B) => *k as u8 as i8 as u32,
+                        };
+                        Inst::MovImm { dst: *dst, imm: k }
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let slot = match &mut b.insts[i] {
+                Inst::At { inst, .. } => &mut **inst,
+                inst => inst,
+            };
+            *slot = new;
+        }
+        remove(b, |i, _| copies.contains(&i));
     }
 }
 
@@ -1206,6 +1431,19 @@ impl Asm {
         self.d(imm)
     }
 
+    /// The immediate of 4 bytes of an instruction: a constant, or the
+    /// address of a symbol.
+    fn imm32(&mut self, imm: &Imm) {
+        match imm {
+            Imm::K(k) => self.d(*k),
+            Imm::Sym(symbol) => {
+                let offset = self.code.len() as u32;
+                self.relocs.push(CodeReloc { offset, kind: RelocKind::Abs32, symbol: symbol.clone(), addend: 0 });
+                self.d(0)
+            }
+        }
+    }
+
     /// `mov dword [esp + off], imm`.
     fn store_imm(&mut self, off: i32, imm: u32) {
         self.rm(&[0xc7], 0, self.base, off);
@@ -1332,7 +1570,29 @@ impl Asm {
             Inst::Alu { op, dst, src } => self.rr(&[(*op as u8) * 8 + 1], n(*src), n(*dst)),
             Inst::AluImm { op, dst, imm } => self.alu_imm(*op, n(*dst), *imm),
             Inst::Test { a, b } => self.rr(&[0x85], n(*b), n(*a)),
+            Inst::TestImm { a, imm } => {
+                if *imm <= 0xff && has_byte(n(*a)) {
+                    self.rr(&[0xf6], 0, n(*a));
+                    self.b(*imm as u8)
+                } else {
+                    self.rr(&[0xf7], 0, n(*a));
+                    self.d(*imm)
+                }
+            }
             Inst::Imul { dst, src } => self.rr(&[0x0f, 0xaf], n(*dst), n(*src)),
+            Inst::ImulImm { dst, src, imm } => {
+                if (-128..128).contains(imm) {
+                    self.rr(&[0x6b], n(*dst), n(*src));
+                    self.b(*imm as i8 as u8);
+                } else {
+                    self.rr(&[0x69], n(*dst), n(*src));
+                    self.d(*imm as u32);
+                }
+            }
+            Inst::AluSym { op, dst, sym } => {
+                self.rr(&[0x81], *op as u8, n(*dst));
+                self.imm32(&Imm::Sym(sym.clone()))
+            }
             Inst::Mul { signed, src } => self.rr(&[0xf7], if *signed { 5 } else { 4 }, n(*src)),
             Inst::Setcc { cc, dst } => {
                 let d = n(*dst);
@@ -1459,6 +1719,27 @@ impl Asm {
                     self.sse_mem(Some(op), 0x11, xmm(*src), ESP, *off as i32)
                 }
             },
+            Inst::StoreArgImm { imm, off } => {
+                self.rm(&[0xc7], 0, ESP, *off as i32);
+                self.imm32(imm)
+            }
+            Inst::StoreImm { s, imm, base, off } => match (s, imm) {
+                (Size::D, _) => {
+                    self.rm(&[0xc7], 0, n(*base), *off);
+                    self.imm32(imm)
+                }
+                (Size::W, Imm::K(k)) => {
+                    self.b(0x66);
+                    self.rm(&[0xc7], 0, n(*base), *off);
+                    self.code.extend_from_slice(&(*k as u16).to_le_bytes())
+                }
+                (Size::B, Imm::K(k)) => {
+                    self.rm(&[0xc6], 0, n(*base), *off);
+                    self.b(*k as u8)
+                }
+                (_, Imm::Sym(_)) => unreachable!("an address of 4 bytes"),
+            },
+            Inst::Lea { dst, base } => self.rm(&[0x8d], n(*dst), n(*base), 0),
             Inst::StackAlloc { size, align, dst } => {
                 // The size rounded to 16, with room to align above 16.
                 let extra = (*align).max(16) as i32 - 16;
@@ -1920,4 +2201,74 @@ impl Asm {
 /// `esp`, for the code that names it.
 pub const fn esp() -> Reg {
     ESP_REG
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes of one instruction, in a frame whose temporary area is at
+    /// `esp + 16`, with its relocations (offset, symbol, addend).
+    fn one(inst: Inst) -> (Vec<u8>, Vec<(u32, String, i64)>) {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            tmp: 16,
+            spill_base: 32,
+            size: 32,
+            saved: vec![],
+            dynamic: false,
+            realign: false,
+            pic: false,
+            got: false,
+        };
+        let mut asm = Asm::new(1);
+        asm.emit(&inst, &frame, None);
+        assert!(asm.relocs.iter().all(|r| r.kind == RelocKind::Abs32));
+        (asm.code, asm.relocs.into_iter().map(|r| (r.offset, r.symbol, r.addend)).collect())
+    }
+
+    fn r(n: u8) -> Reg {
+        Reg::phys(n)
+    }
+
+    /// The immediates, as llvm-mc encodes them (`--triple=i686`): `imul`
+    /// of three operands, `test`, the stores of a constant or of the address of a
+    /// symbol, `cmp` with the address of a symbol, and the `lea` of a known
+    /// address plus a register.
+    #[test]
+    fn encodings_of_the_immediates() {
+        let bytes = |inst| one(inst).0;
+        // imul eax, ecx, 7 / imul esi, edi, -1000
+        assert_eq!(bytes(Inst::ImulImm { dst: r(EAX), src: r(ECX), imm: 7 }), [0x6b, 0xc1, 0x07]);
+        assert_eq!(bytes(Inst::ImulImm { dst: r(ESI), src: r(EDI), imm: -1000 }), [0x69, 0xf7, 0x18, 0xfc, 0xff, 0xff]);
+        // test cl, 1 / test esi, 1 / test edx, 0x1000
+        assert_eq!(bytes(Inst::TestImm { a: r(ECX), imm: 1 }), [0xf6, 0xc1, 0x01]);
+        assert_eq!(bytes(Inst::TestImm { a: r(ESI), imm: 1 }), [0xf7, 0xc6, 0x01, 0, 0, 0]);
+        assert_eq!(bytes(Inst::TestImm { a: r(EDX), imm: 0x1000 }), [0xf7, 0xc2, 0, 0x10, 0, 0]);
+        // mov dword [esp + 8], 5
+        let arg = Inst::StoreArgImm { imm: Imm::K(5), off: 8 };
+        assert_eq!(bytes(arg), [0xc7, 0x44, 0x24, 0x08, 0x05, 0, 0, 0]);
+        // mov byte [eax + 3], 45 / mov word [ecx - 2], 0x1234 / mov dword [ebx], 7
+        let store = |s, imm, base, off| Inst::StoreImm { s, imm: Imm::K(imm), base: r(base), off };
+        assert_eq!(bytes(store(Size::B, 45, EAX, 3)), [0xc6, 0x40, 0x03, 0x2d]);
+        assert_eq!(bytes(store(Size::W, 0x1234, ECX, -2)), [0x66, 0xc7, 0x41, 0xfe, 0x34, 0x12]);
+        assert_eq!(bytes(store(Size::D, 7, EBX, 0)), [0xc7, 0x03, 0x07, 0, 0, 0]);
+        // cmp eax, offset end
+        let (code, relocs) = one(Inst::AluSym { op: Alu::Cmp, dst: r(EAX), sym: "end".into() });
+        assert_eq!((code, relocs), (vec![0x81, 0xf8, 0, 0, 0, 0], vec![(2, "end".into(), 0)]));
+        // mov dword [x + 4], offset y
+        let inst = Inst::StoreImm { s: Size::D, imm: Imm::Sym("y".into()), base: r(KNOWN), off: 4 };
+        let (code, relocs) = one(Inst::At { at: Known::Sym("x".into()), inst: Box::new(inst) });
+        assert_eq!(code, [0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(relocs, [(2, "x".into(), 4), (6, "y".into(), 0)]);
+        // lea eax, [ecx + table] / lea edx, [esp + ecx + 16]
+        let lea = |dst, base| Box::new(Inst::Lea { dst: r(dst), base: r(base) });
+        let (code, relocs) = one(Inst::At { at: Known::Sym("table".into()), inst: lea(EAX, ECX) });
+        assert_eq!((code, relocs), (vec![0x8d, 0x81, 0, 0, 0, 0], vec![(2, "table".into(), 0)]));
+        assert_eq!(
+            bytes(Inst::At { at: Known::Frame(FrameRef::Tmp(0)), inst: lea(EDX, ECX) }),
+            [0x8d, 0x54, 0x0c, 0x10]
+        );
+    }
 }

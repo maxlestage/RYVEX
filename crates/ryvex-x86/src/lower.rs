@@ -396,8 +396,11 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
             l.params();
         }
         let data = f.block(b);
+        // A comparison read by the branch of its block alone sets the
+        // flags of the branch; so does a mask of bits by a constant (`test
+        // x, imm`, as clang writes it).
         if let Term::Br(c, ..) = data.term
-            && let I::Icmp(..) = f.inst(c)
+            && (matches!(f.inst(c), I::Icmp(..)) || l.tested(c).is_some())
             && p.uses[c.index()] == 1
             && data.insts.contains(&c)
         {
@@ -608,6 +611,15 @@ impl Lower<'_> {
     fn konst(&self, v: Value) -> Option<u64> {
         match self.p.func.inst(v) {
             I::Iconst(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// For `c = and x, k` of 32 bits or less, `k` a constant: `x` and `k`,
+    /// which `test x, k` reads.
+    fn tested(&self, c: Value) -> Option<(Value, u32)> {
+        match *self.p.func.inst(c) {
+            I::Bin(BinOp::And, x, k) if self.ty(c) != Type::I64 => Some((x, self.konst(k)? as u32)),
             _ => None,
         }
     }
@@ -1302,6 +1314,10 @@ impl Lower<'_> {
         if t == Type::I64 {
             return self.compare64(c, a, b);
         }
+        // The constant second, as an immediate.
+        if self.konst(a).is_some() && self.konst(b).is_none() {
+            return self.compare(c.swap(), b, a);
+        }
         // A `ptr` is an integer of 64 bits whose upper half is clear: never
         // negative.
         let c = if t == Type::Ptr { unsigned(c) } else { c };
@@ -1535,9 +1551,15 @@ impl Lower<'_> {
         let bits = t.bits().min(32);
         match op {
             BinOp::Mul => {
-                let rb = self.reg(b);
-                self.mov(d, ra);
-                self.e(Inst::Imul { dst: d, src: rb });
+                match self.imm(b) {
+                    // imul d, a, imm: no copy.
+                    Some(imm) => self.e(Inst::ImulImm { dst: d, src: ra, imm }),
+                    None => {
+                        let rb = self.reg(b);
+                        self.mov(d, ra);
+                        self.e(Inst::Imul { dst: d, src: rb })
+                    }
+                }
                 self.narrow(d, t)
             }
             BinOp::Shl | BinOp::LShr | BinOp::AShr => {
@@ -2011,7 +2033,13 @@ impl Lower<'_> {
                 self.e(Inst::Jmp { target })
             }
             Term::Br(c, then, other) => {
-                let cc = if self.fused[c.index()] {
+                let cc = if self.fused[c.index()]
+                    && let Some((x, k)) = self.tested(c)
+                {
+                    let r = self.reg(x);
+                    self.e(Inst::TestImm { a: r, imm: k });
+                    Cc::Ne
+                } else if self.fused[c.index()] {
                     let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
                     self.compare(cond, a, b)
                 } else {
