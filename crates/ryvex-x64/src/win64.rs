@@ -329,6 +329,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     let pointer = ryvex_codegen::frame_pointer::current();
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
+    zeros_by_xor(&mut lowered.code.blocks);
     // The frame, below rbp (or where it would be): saved registers, slots,
     // spills; at the bottom, the arguments of the calls, and the 32 bytes
     // each call leaves its callee. The general registers come first.

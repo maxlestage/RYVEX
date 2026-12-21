@@ -707,6 +707,13 @@ impl MachInst for Inst {
         matches!(self, Inst::LoadImm { .. }).then(|| self.clone())
     }
 
+    /// `mov` or `sethi` alone.
+    fn remat_single(&self) -> bool {
+        let Inst::LoadImm { imm, .. } = *self else { return false };
+        let x = imm as i64;
+        fits13(x) || x >> 32 == 0 && x & 0x3ff == 0
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } => CALLER_SAVED,

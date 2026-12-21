@@ -804,6 +804,12 @@ impl MachInst for Inst {
         .then(|| self.clone())
     }
 
+    /// All of them but the masks that shift all ones (`pcmpeqd`, then
+    /// `psrlq` or `psllq`).
+    fn remat_single(&self) -> bool {
+        !matches!(self, Inst::FMask { mask: FMask::Magnitude { .. } | FMask::Sign { .. }, .. })
+    }
+
     /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` (the flags
     /// do not depend on the order either): the copy before one reads the
     /// operand that dies there.
@@ -1015,6 +1021,99 @@ pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
     for b in blocks {
         remove(b, |_, i| copy(i).is_some_and(|d| unread.contains(&d)));
     }
+}
+
+/// After allocation: `mov r, 0` is `xor r, r` where the flags are read by
+/// nothing after it: the next instruction that touches them, in its block
+/// or in those that follow, writes them, or the function returns (2 bytes
+/// instead of 5, as clang writes it). The zeros the allocator computes
+/// where they are read, or writes in place of a copy
+/// ([`MachInst::remat`]), are such instructions too.
+pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
+    let mut zeros = vec![];
+    for (bi, b) in blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            if matches!(inst, Inst::MovImm { imm: 0, .. }) && flags_dead(blocks, bi, i + 1, 2) {
+                zeros.push((bi, i));
+            }
+        }
+    }
+    for (bi, i) in zeros {
+        if let Inst::MovImm { dst, imm: 0 } = blocks[bi].insts[i] {
+            blocks[bi].insts[i] = Inst::Alu { op: Alu::Xor, dst, src: dst };
+        }
+    }
+}
+
+/// Whether the flags are dead before instruction `from` of block `b`: the
+/// first instruction after it that touches them writes them without
+/// reading them, or the function returns, through the blocks that follow
+/// (`depth` of them at most). Those known not to read them are passed
+/// over, whether they write them or not (a shift by `cl`, an extension of
+/// a register without a byte by `and`); any other may read them.
+fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> bool {
+    for inst in &blocks[b].insts[from.min(blocks[b].insts.len())..] {
+        let inst = match inst {
+            Inst::At { inst, .. } => &**inst,
+            inst => inst,
+        };
+        match inst {
+            Inst::Alu { op: Alu::Adc | Alu::Sbb, .. }
+            | Inst::AluImm { op: Alu::Adc | Alu::Sbb, .. }
+            | Inst::AluSym { op: Alu::Adc | Alu::Sbb, .. } => return false,
+            Inst::Alu { .. }
+            | Inst::AluImm { .. }
+            | Inst::AluSym { .. }
+            | Inst::Test { .. }
+            | Inst::TestImm { .. }
+            | Inst::Imul { .. }
+            | Inst::ImulImm { .. }
+            | Inst::Neg { .. }
+            | Inst::Mul { .. }
+            | Inst::Div { .. }
+            | Inst::ShiftImm { imm: 1.., .. }
+            | Inst::Ucomi { .. }
+            | Inst::UcomiMem { .. }
+            | Inst::CallSym { .. }
+            | Inst::CallReg { .. }
+            | Inst::Ret { .. } => return true,
+            Inst::Jmp { .. } => break,
+            Inst::Mov { .. }
+            | Inst::MovImm { .. }
+            | Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::StoreImm { .. }
+            | Inst::LoadF { .. }
+            | Inst::StoreF { .. }
+            | Inst::LeaFrame { .. }
+            | Inst::LoadFrame { .. }
+            | Inst::StoreFrame { .. }
+            | Inst::StoreArg { .. }
+            | Inst::StoreArgImm { .. }
+            | Inst::Lea { .. }
+            | Inst::LeaSym { .. }
+            | Inst::LoadGot { .. }
+            | Inst::MovF { .. }
+            | Inst::MovIF { .. }
+            | Inst::MovFI { .. }
+            | Inst::FAlu { .. }
+            | Inst::FAluMem { .. }
+            | Inst::FMask { .. }
+            | Inst::FLogic { .. }
+            | Inst::FCmp { .. }
+            | Inst::Fma { .. }
+            | Inst::CvtIF { .. }
+            | Inst::CvtFF { .. }
+            | Inst::Ext { .. }
+            | Inst::Shift { .. }
+            | Inst::ShiftImm { .. }
+            | Inst::ShldImm { .. }
+            | Inst::Not { .. } => {}
+            _ => return false,
+        }
+    }
+    let succs = &blocks[b].succs;
+    depth > 0 && !succs.is_empty() && succs.iter().all(|&s| flags_dead(blocks, s, 0, depth - 1))
 }
 
 /// What a register written once by an instruction alone holds.

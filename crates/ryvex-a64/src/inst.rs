@@ -669,6 +669,24 @@ impl MachInst for Inst {
         }
     }
 
+    /// `movz` or `movn` alone (see [`Asm::mov_imm`]), and `movi`. Not an
+    /// address: that of the frame may take more than one `add`, and that of
+    /// a symbol is `adrp` and `add`.
+    fn remat_single(&self) -> bool {
+        match *self {
+            Inst::MovImm { imm, .. } => {
+                let n = if imm >> 32 != 0 { 4 } else { 2 };
+                let chunks = (0..n).map(|i| (imm >> (16 * i)) & 0xffff);
+                let zeros = chunks.clone().filter(|&c| c == 0).count();
+                let ones = chunks.clone().filter(|&c| c == 0xffff).count();
+                let fill = if ones > zeros { 0xffff } else { 0 };
+                chunks.filter(|&c| c != fill).count() <= 1
+            }
+            Inst::VSplatBit { .. } => true,
+            _ => false,
+        }
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

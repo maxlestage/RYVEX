@@ -396,7 +396,9 @@ fn executable_with_lines() {
     let line = elf::sections(&exe).unwrap().into_iter().find(|s| s.name == ".debug_line").unwrap();
     let rows = decode_lines(elf::section_data(&exe, &line).unwrap()).unwrap();
     // Each function starts at its `fn` line; its first block at its first
-    // instruction that is not an argument.
+    // instruction that is not an argument, or at a later one when the
+    // constants before it are computed where they are read (as the
+    // arguments of a call or of a system call).
     for f in &m.functions {
         let (name, fl) = (&f.name, map.function(&f.name).unwrap());
         // Its first row (a function without prologue has the next at the
@@ -404,9 +406,25 @@ fn executable_with_lines() {
         let start = rows.iter().position(|r| !r.2 && r.0 == sym(name).value).unwrap();
         assert_eq!(rows[start].1, fl.line, "@{name}");
         let after = &rows[start + 1];
-        let first = f.blocks[0].insts.iter().find(|&&v| !matches!(f.inst(v), ryvex_ir::Inst::Param(_)));
-        let first = first.map_or(fl.term_line(ryvex_ir::Block(0)), |&v| fl.value_line(v));
-        assert_eq!(Some(after.1), first, "@{name}");
+        use ryvex_ir::Inst as I;
+        let constant = |v| matches!(f.inst(v), I::Iconst(_) | I::Fconst(_) | I::Addr(_));
+        let mut code = f.blocks[0].insts.iter().copied().filter(|&v| !matches!(f.inst(v), I::Param(_)));
+        let mut lines = vec![];
+        loop {
+            match code.next() {
+                Some(v) => {
+                    lines.push(fl.value_line(v));
+                    if !constant(v) {
+                        break;
+                    }
+                }
+                None => {
+                    lines.push(fl.term_line(ryvex_ir::Block(0)));
+                    break;
+                }
+            }
+        }
+        assert!(lines.contains(&Some(after.1)), "@{name}: line {} not among {lines:?}", after.1);
     }
     // The return address of the call of @fact in @main is on the line of the call.
     let main = map.function("main").unwrap();

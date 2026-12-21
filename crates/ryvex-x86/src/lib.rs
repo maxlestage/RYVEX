@@ -194,6 +194,18 @@ impl RegInfo for Regs {
         let kind = if class == Class::Float { Kind::F64 } else { Kind::Int };
         Inst::LoadFrame { kind, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
+
+    /// A constant, or the address of a symbol in code of fixed address:
+    /// `mov dword [esp + slot], imm`.
+    fn spill_remat(&self, inst: &Inst, _class: Class, slot: u32) -> Option<Inst> {
+        let imm = match inst {
+            Inst::MovImm { imm, .. } => Imm::K(*imm),
+            Inst::LeaSym { sym, .. } if !self.got => Imm::Sym(sym.clone()),
+            _ => return None,
+        };
+        let store = Inst::StoreImm { s: Size::D, imm, base: regalloc::Reg::phys(KNOWN), off: 0 };
+        Some(Inst::At { at: Known::Frame(FrameRef::Spill(slot)), inst: Box::new(store) })
+    }
 }
 
 /// Compiles one function. A division of `i64` calls a function of
@@ -257,6 +269,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     immediates(&mut lowered.code.blocks, pic);
     let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
+    zeros_by_xor(&mut lowered.code.blocks);
     let saved: Vec<u8> = CALLEE_SAVED
         .iter()
         .copied()

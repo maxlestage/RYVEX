@@ -151,6 +151,7 @@ fn compile_function_unwind(
     let pointer = os == Os::Macos || ryvex_codegen::frame_pointer::current() || f.uses_dynamic_stack();
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
+    zeros_by_xor(&mut lowered.code.blocks);
     let wide = lowered.code.classes.contains(&Class::Wide);
     if wide || f.params.iter().any(|t| t.is_wide()) {
         vzeroupper(&mut lowered.code.blocks, f.params.iter().any(|t| t.is_wide()));

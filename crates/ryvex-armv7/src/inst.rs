@@ -687,6 +687,11 @@ impl MachInst for Inst {
         (matches!(self, Inst::LoadImm { .. }) || frame).then(|| self.clone())
     }
 
+    /// `mov` or `mvn` of 8 bits, alone in A32 and in Thumb-2.
+    fn remat_single(&self) -> bool {
+        matches!(*self, Inst::LoadImm { imm, .. } if imm < 256 || !imm < 256)
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

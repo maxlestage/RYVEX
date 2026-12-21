@@ -628,6 +628,13 @@ impl MachInst for Inst {
         matches!(self, Inst::LoadImm { .. }).then(|| self.clone())
     }
 
+    /// `daddiu`, `ori` or `lui` alone.
+    fn remat_single(&self) -> bool {
+        let Inst::LoadImm { imm, .. } = *self else { return false };
+        let x = imm as i64;
+        fits16(x) || (0..65536).contains(&x) || x == x as i32 as i64 && x & 0xffff == 0
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallGot { .. } | Inst::CallReg { .. } => CALLER_SAVED,

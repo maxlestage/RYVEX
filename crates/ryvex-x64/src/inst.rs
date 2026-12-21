@@ -1445,6 +1445,11 @@ impl MachInst for Inst {
         }
     }
 
+    /// Each of them: `mov`, `lea`, `xorps` or `pcmpeqd`.
+    fn remat_single(&self) -> bool {
+        self.remat().is_some()
+    }
+
     /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` of 32 or 64
     /// bits (the flags do not depend on the order either): the copy before
     /// one reads the operand that dies there.
@@ -1644,6 +1649,124 @@ pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
             b.insts[i] = Inst::Mov { s: Size::Q, dst, src: dst };
         }
     }
+}
+
+/// After allocation: a zero the allocator computes where it is read, or
+/// writes in place of a copy ([`MachInst::remat`]), is `xor r32, r32`
+/// rather than `mov r32, 0` where the flags are read by nothing after it:
+/// the next instruction that touches them, in its block or in those that
+/// follow, writes them, or the function returns (2 or 3 bytes instead of 5
+/// or 6, as clang writes it).
+pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
+    let mut zeros = vec![];
+    for (bi, b) in blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            if matches!(inst, Inst::MovImmKeepFlags { imm: 0, .. }) && flags_dead(blocks, bi, i + 1, 2) {
+                zeros.push((bi, i));
+            }
+        }
+    }
+    for (bi, i) in zeros {
+        if let Inst::MovImmKeepFlags { dst, imm: 0 } = blocks[bi].insts[i] {
+            blocks[bi].insts[i] = Inst::MovImm { dst, imm: 0 };
+        }
+    }
+}
+
+/// Whether the flags are dead before instruction `from` of block `b`: the
+/// first instruction after it that touches them writes them without
+/// reading them, or the function returns, through the blocks that follow
+/// (`depth` of them at most). Those known not to read them are passed
+/// over, whether they write them or not (a shift by `cl`); any other may
+/// read them.
+fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> bool {
+    for inst in &blocks[b].insts[from.min(blocks[b].insts.len())..] {
+        let inst = match inst {
+            Inst::Rip { inst, .. } => &**inst,
+            inst => inst,
+        };
+        match inst {
+            Inst::Alu { .. }
+            | Inst::AluImm { .. }
+            | Inst::AluMem { .. }
+            | Inst::AluToMem { .. }
+            | Inst::AluImmToMem { .. }
+            | Inst::Cmp { .. }
+            | Inst::CmpImm { .. }
+            | Inst::Test { .. }
+            | Inst::Imul { .. }
+            | Inst::ImulImm { .. }
+            | Inst::ImulMem { .. }
+            | Inst::Neg { .. }
+            | Inst::MulWide { .. }
+            | Inst::Div { .. }
+            | Inst::ShiftImm { imm: 1.., .. }
+            | Inst::Ucomi { .. }
+            | Inst::UcomiMem { .. }
+            | Inst::MovImm { imm: 0, .. }
+            | Inst::CallSym { .. }
+            | Inst::CallReg { .. }
+            | Inst::Ret { .. } => return true,
+            Inst::Jmp { .. } => break,
+            Inst::Mov { .. }
+            | Inst::MovImm { .. }
+            | Inst::MovImmKeepFlags { .. }
+            | Inst::Lea { .. }
+            | Inst::Ext { .. }
+            | Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::StoreImm { .. }
+            | Inst::LoadF { .. }
+            | Inst::StoreF { .. }
+            | Inst::LeaFrame { .. }
+            | Inst::LoadFrame { .. }
+            | Inst::StoreFrame { .. }
+            | Inst::StoreArg { .. }
+            | Inst::LeaSym { .. }
+            | Inst::LoadGot { .. }
+            | Inst::MovF { .. }
+            | Inst::MovIF { .. }
+            | Inst::MovFI { .. }
+            | Inst::LoadV { .. }
+            | Inst::StoreV { .. }
+            | Inst::LoadFrameV { .. }
+            | Inst::StoreFrameV { .. }
+            | Inst::MovY { .. }
+            | Inst::LoadY { .. }
+            | Inst::StoreY { .. }
+            | Inst::LoadFrameY { .. }
+            | Inst::StoreFrameY { .. }
+            | Inst::FAlu { .. }
+            | Inst::FAluMem { .. }
+            | Inst::VFAlu { .. }
+            | Inst::VFAluMem { .. }
+            | Inst::Fma { .. }
+            | Inst::FmaMem { .. }
+            | Inst::FNeg { .. }
+            | Inst::FAbs { .. }
+            | Inst::FPool { .. }
+            | Inst::CvtIF { .. }
+            | Inst::CvtFI { .. }
+            | Inst::CvtFF { .. }
+            | Inst::Sse { .. }
+            | Inst::SseShift { .. }
+            | Inst::Vex { .. }
+            | Inst::VexMem { .. }
+            | Inst::VexShift { .. }
+            | Inst::VZero { .. }
+            | Inst::VOnes { .. }
+            | Inst::Shift { .. }
+            | Inst::ShiftImm { .. }
+            | Inst::Not { .. }
+            | Inst::SignRax { .. }
+            | Inst::MovHigh { .. }
+            | Inst::MovToHigh { .. }
+            | Inst::StoreArgV { .. } => {}
+            _ => return false,
+        }
+    }
+    let succs = &blocks[b].succs;
+    depth > 0 && !succs.is_empty() && succs.iter().all(|&s| flags_dead(blocks, s, 0, depth - 1))
 }
 
 /// The frame, known once registers are allocated.

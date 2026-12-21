@@ -643,6 +643,11 @@ impl MachInst for Inst {
         }
     }
 
+    /// `lghi`, `lgfi`, `llilf` or `llihf` alone.
+    fn remat_single(&self) -> bool {
+        matches!(*self, Inst::LoadImm { imm, .. } if imm as i64 == imm as i32 as i64 || imm >> 32 == 0 || imm as u32 == 0)
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

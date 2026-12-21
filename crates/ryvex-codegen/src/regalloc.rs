@@ -21,7 +21,9 @@
 //!    read at each turn stays in a register);
 //! 5. rewrites the code: registers in place of virtual ones, and for those in
 //!    memory, a reload into a scratch register before the instruction and a
-//!    spill after it.
+//!    spill after it; a copy of a constant is the constant itself, computed
+//!    in the place of the copy, where it is then computed nowhere else (see
+//!    `fold_constants`).
 //!
 //! A backend keeps two scratch registers per class out of allocation (an
 //! instruction reads all of its operands before it writes its results). An
@@ -137,6 +139,15 @@ pub trait MachInst: Clone + Debug {
     fn remat(&self) -> Option<Self> {
         None
     }
+    /// Whether the instruction [`MachInst::remat`] gives is one machine
+    /// instruction, no more than a copy: a copy of its value is then that
+    /// instruction itself, writing the destination of the copy (`mov ecx,
+    /// 0` rather than `mov edx, 0; mov ecx, edx` for the phi of a loop
+    /// that starts at zero), and the register of the value is free. False
+    /// by default.
+    fn remat_single(&self) -> bool {
+        false
+    }
     /// Whether the instruction is an operation of two addresses whose
     /// operands may be swapped: it reads and writes one register
     /// ([`Access::UseDef`]), reads one other ([`Access::Use`]), and
@@ -176,6 +187,13 @@ pub trait RegInfo {
     /// ones (the low registers of Thumb-2). None by default.
     fn reload_regs(&self, _class: Class) -> &[u8] {
         &[]
+    }
+    /// Writes the value an instruction of [`MachInst::remat`] computes to a
+    /// spill slot without a register (`mov dword [esp + 16], 0`), where the
+    /// backend can: the phi of a loop kept in memory that starts at a
+    /// constant. None by default: the value goes through a scratch register.
+    fn spill_remat(&self, _inst: &Self::Inst, _class: Class, _slot: u32) -> Option<Self::Inst> {
+        None
     }
 }
 
@@ -393,7 +411,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
     }
     let swaps = commute(code, &block_start, &live_out);
-    let depth = loop_depth(&code.blocks);
+    let loops = loop_heads(&code.blocks);
+    let depth: Vec<u32> = loops.iter().map(|l| l.len() as u32).collect();
     // How much each virtual register is read and written, by loop depth.
     let mut weight = vec![0f64; nv];
     for (bi, b) in code.blocks.iter_mut().enumerate() {
@@ -616,10 +635,13 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         replace(&mut op[0], b, a);
     }
 
+    let folds = fold_constants(info, code, &home, &loops);
     let mut homes = crate::srcmap::active().then(|| Homes {
         places: home
             .iter()
-            .map(|h| match *h {
+            .enumerate()
+            .map(|(v, h)| match *h {
+                _ if folds.dropped[v] => None,
                 Home::Reg(p) => Some(Location::Reg(p)),
                 Home::Slot(k) => Some(Location::Slot(k)),
                 Home::Unset | Home::Remat => None,
@@ -675,8 +697,34 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         for (i, mut inst) in old.into_iter().enumerate() {
             let gpos = block_start[bi] + i as u32;
             starts.push(out.len() as u32);
+            // A copy of a constant: the constant itself, or nothing (see
+            // [`fold_constants`]).
+            match &folds.acts[bi][i] {
+                Fold::Keep => {}
+                Fold::Drop => continue,
+                Fold::Write(again) => {
+                    let mut again = again.clone();
+                    again.regs(&mut |r, a| {
+                        if a != Access::Use {
+                            written |= 1u128 << r.num();
+                        }
+                    });
+                    out.push(again);
+                    continue;
+                }
+            }
             // A constant computed where it is read is not computed here.
             if inst.remat().is_some() && only_def(&inst).is_some_and(|v| matches!(home[v], Home::Remat)) {
+                continue;
+            }
+            // A constant whose register is in memory (a phi): stored there
+            // without a register, where the backend can.
+            if inst.remat().is_some()
+                && let Some(v) = only_def(&inst)
+                && let Home::Slot(k) = home[v]
+                && let Some(store) = info.spill_remat(&inst, code.classes[v], k)
+            {
+                out.push(store);
                 continue;
             }
             // A copy from or to memory is the reload or the spill itself,
@@ -709,6 +757,14 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         }
                         (Err(v), Ok(q)) if let Some(k) = slot(v) => {
                             out.push(info.spill(q, class, k));
+                            continue;
+                        }
+                        (Err(v), Err(j))
+                            if let Some(k) = slot(v)
+                                && let Some(again) = remat[j].as_ref().filter(|_| matches!(home[j], Home::Remat))
+                                && let Some(store) = info.spill_remat(again, class, k) =>
+                        {
+                            out.push(store);
                             continue;
                         }
                         (Err(v), Err(j)) if let Some(k) = slot(v) => {
@@ -887,6 +943,212 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
     }
     Allocation { written, spill_slots: slots, spilled, homes }
+}
+
+/// What becomes of an instruction once registers are given (see
+/// [`fold_constants`]).
+enum Fold<I> {
+    Keep,
+    /// Taken out: the definition of a constant nobody reads any more.
+    Drop,
+    /// A copy of a constant written as the constant itself, on registers.
+    Write(I),
+}
+
+struct Folds<I> {
+    /// For each instruction of each block.
+    acts: Vec<Vec<Fold<I>>>,
+    /// The virtual registers whose definition is taken out.
+    dropped: Vec<bool>,
+}
+
+/// Once registers are given: the copies of constants are the constants
+/// themselves, where the constant is then computed nowhere else. A value
+/// written once, by an instruction of [`MachInst::remat`] of one machine
+/// instruction ([`MachInst::remat_single`]) or by a copy of such a value
+/// (the temporary through which the copies of a phi go, `t = k; phi =
+/// t`), whose every read is a copy:
+///
+/// - to a value of the kind taken out as well;
+/// - to another place (a register, or a spill slot the backend writes a
+///   constant to, [`RegInfo::spill_remat`]): the copy computes the
+///   constant there (`mov ecx, 0` rather than `mov edx, 0; mov ecx, edx`;
+///   `mov dword [esp + 16], 0` rather than a register stored), as clang
+///   writes it;
+/// - at most once, to the same register when the code names it (a
+///   result, an argument), in no loop the definition is not in (it runs
+///   no more often): the constant is computed there, not before (the
+///   result of a function on the path that returns it);
+///
+/// is not computed where it is written. Each copy stays one instruction,
+/// and the definitions go: the code never has more instructions, nor runs
+/// more, and the registers given do not change.
+fn fold_constants<R: RegInfo>(info: &R, code: &VCode<R::Inst>, home: &[Home], loops: &[Vec<usize>]) -> Folds<R::Inst> {
+    let nv = code.classes.len();
+    // Where each virtual register is written, and where it is read: (block,
+    // index), in order.
+    let mut defs: Vec<Vec<(usize, usize)>> = vec![vec![]; nv];
+    let mut reads: Vec<Vec<(usize, usize)>> = vec![vec![]; nv];
+    for (bi, b) in code.blocks.iter().enumerate() {
+        for (i, inst) in b.insts.iter().enumerate() {
+            inst.clone().regs(&mut |r, a| {
+                if r.is_virt() {
+                    if a != Access::Use {
+                        defs[r.vindex()].push((bi, i));
+                    }
+                    if a != Access::Def {
+                        reads[r.vindex()].push((bi, i));
+                    }
+                }
+            });
+        }
+    }
+    // The constant each value written once holds: the instruction that
+    // computes it.
+    let mut konst: Vec<Option<R::Inst>> = vec![None; nv];
+    loop {
+        let mut changed = false;
+        for v in 0..nv {
+            if konst[v].is_some() || defs[v].len() != 1 {
+                continue;
+            }
+            let (bi, i) = defs[v][0];
+            let def = &code.blocks[bi].insts[i];
+            konst[v] = match def.as_move() {
+                Some((_, s)) if s.is_virt() => konst[s.vindex()].clone(),
+                Some(_) => None,
+                None => def.remat().filter(|_| only_def(def) == Some(v)),
+            };
+            changed |= konst[v].is_some();
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut f = Folder {
+        info,
+        code,
+        home,
+        loops,
+        konst,
+        defs,
+        reads,
+        acts: code.blocks.iter().map(|b| b.insts.iter().map(|_| Fold::Keep).collect()).collect(),
+        known: vec![None; nv],
+    };
+    for v in 0..nv {
+        if f.konst[v].is_some() {
+            f.fold(v);
+        }
+    }
+    let dropped = f.known.iter().map(|k| *k == Some(true)).collect();
+    Folds { acts: f.acts, dropped }
+}
+
+/// What becomes of the reads of a constant whose definition goes: for each
+/// (block, index), the constant computed in the place of the copy, or
+/// nothing for a copy that goes as well.
+type Plan<I> = Vec<(usize, usize, Option<I>)>;
+
+/// The state of [`fold_constants`].
+struct Folder<'a, R: RegInfo> {
+    info: &'a R,
+    code: &'a VCode<R::Inst>,
+    home: &'a [Home],
+    loops: &'a [Vec<usize>],
+    konst: Vec<Option<R::Inst>>,
+    defs: Vec<Vec<(usize, usize)>>,
+    reads: Vec<Vec<(usize, usize)>>,
+    acts: Vec<Vec<Fold<R::Inst>>>,
+    /// Whether the definition of each value goes, once known.
+    known: Vec<Option<bool>>,
+}
+
+impl<R: RegInfo> Folder<'_, R> {
+    /// The register or the spill slot of a register.
+    fn place(&self, r: Reg) -> Option<Result<u8, u32>> {
+        if !r.is_virt() {
+            return Some(Ok(r.num()));
+        }
+        match self.home[r.vindex()] {
+            Home::Reg(p) => Some(Ok(p)),
+            Home::Slot(k) => Some(Err(k)),
+            Home::Remat | Home::Unset => None,
+        }
+    }
+
+    /// Whether the definition of the constant `v` goes, and then what
+    /// becomes of its reads. A value is copied from one written before it:
+    /// the copies of constants make no cycle.
+    fn fold(&mut self, v: usize) -> bool {
+        if let Some(known) = self.known[v] {
+            return known;
+        }
+        self.known[v] = Some(false);
+        let Some(plan) = self.plan(v) else { return false };
+        for (bi, i, write) in plan {
+            if let Some(w) = write {
+                self.acts[bi][i] = Fold::Write(w);
+            }
+        }
+        let (bi, i) = self.defs[v][0];
+        self.acts[bi][i] = Fold::Drop;
+        self.known[v] = Some(true);
+        true
+    }
+
+    /// For each read of the constant `v`, a copy: the instruction that
+    /// computes the constant in its place, or none for the definition of a
+    /// constant that goes as well. None if a read needs `v` itself.
+    fn plan(&mut self, v: usize) -> Option<Plan<R::Inst>> {
+        let k = self.konst[v].clone()?;
+        // A value computed again where it is read is already.
+        if matches!(self.home[v], Home::Remat) {
+            return None;
+        }
+        let def = self.defs[v][0];
+        let root = self.code.blocks[def.0].insts[def.1].as_move().is_none();
+        let mut plan = vec![];
+        let mut same = false;
+        for at in self.reads[v].clone() {
+            let (d, s) = self.code.blocks[at.0].insts[at.1].as_move()?;
+            if s != Reg::virt(v as u32) || d == s || plan.last().is_some_and(|p: &(usize, usize, _)| (p.0, p.1) == at) {
+                return None;
+            }
+            if d.is_virt() && self.konst[d.vindex()].is_some() && self.fold(d.vindex()) {
+                plan.push((at.0, at.1, None));
+                continue;
+            }
+            if !k.remat_single() {
+                return None;
+            }
+            let (to, from) = (self.place(d)?, self.place(s));
+            let write = match to {
+                Ok(p) => {
+                    if Some(to) == from {
+                        // The same register, one the code names (a result,
+                        // an argument): computed there rather than where it
+                        // is written, if it runs no more often.
+                        let inner = &self.loops[at.0];
+                        if same || !root || d.is_virt() || !inner.iter().all(|h| self.loops[def.0].contains(h)) {
+                            return None;
+                        }
+                        same = true;
+                    }
+                    let mut again = k.clone();
+                    again.regs(&mut |x, _| *x = Reg::phys(p));
+                    again
+                }
+                Err(_) if Some(to) == from => return None,
+                Err(slot) => {
+                    let class = self.code.classes[if d.is_virt() { d.vindex() } else { v }];
+                    self.info.spill_remat(&k, class, slot)?
+                }
+            };
+            plan.push((at.0, at.1, Some(write)));
+        }
+        Some(plan)
+    }
 }
 
 /// An operation of two addresses whose operands may be swapped
@@ -1102,10 +1364,17 @@ fn live_ranges<I: MachInst>(code: &mut VCode<I>, block_start: &[u32], live_out: 
     ranges
 }
 
-/// The number of loops each block is in. A loop is a header and the blocks
-/// that reach one of its back edges (found by a depth-first search) without
-/// going through the header; the back edges of one header make one loop.
+/// The number of loops each block is in (see [`loop_heads`]).
+#[cfg(test)]
 fn loop_depth<I>(blocks: &[VBlock<I>]) -> Vec<u32> {
+    loop_heads(blocks).iter().map(|l| l.len() as u32).collect()
+}
+
+/// The headers of the loops each block is in. A loop is a header and the
+/// blocks that reach one of its back edges (found by a depth-first search)
+/// without going through the header; the back edges of one header make one
+/// loop.
+fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
     let n = blocks.len();
     let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
     for (b, block) in blocks.iter().enumerate() {
@@ -1137,25 +1406,25 @@ fn loop_depth<I>(blocks: &[VBlock<I>]) -> Vec<u32> {
             }
         }
     }
-    let mut depth = vec![0u32; n];
+    let mut heads: Vec<Vec<usize>> = vec![vec![]; n];
     let mut in_loop = vec![usize::MAX; n];
     for (h, ls) in latches.iter().enumerate() {
         if ls.is_empty() {
             continue;
         }
         in_loop[h] = h;
-        depth[h] += 1;
+        heads[h].push(h);
         let mut work: Vec<usize> = ls.clone();
         while let Some(b) = work.pop() {
             if in_loop[b] == h {
                 continue;
             }
             in_loop[b] = h;
-            depth[b] += 1;
+            heads[b].push(h);
             work.extend(preds[b].iter().copied().filter(|&p| state[p] != 0));
         }
     }
-    depth
+    heads
 }
 
 #[cfg(test)]
@@ -1179,6 +1448,8 @@ mod tests {
         Reload(u8, u32),
         /// A constant: computed again where it is read.
         Const(Reg, u64),
+        /// A constant written to a spill slot: `SpillConst(slot, k)`.
+        SpillConst(u32, u64),
     }
 
     impl MachInst for T {
@@ -1222,6 +1493,9 @@ mod tests {
         }
         fn remat(&self) -> Option<T> {
             matches!(self, T::Const(..)).then(|| self.clone())
+        }
+        fn remat_single(&self) -> bool {
+            matches!(self, T::Const(..))
         }
     }
 
@@ -1438,6 +1712,9 @@ mod tests {
                     T::Reload(r, k) => {
                         regs.insert((false, r as u32), *slots.get(&k).unwrap_or(&0));
                     }
+                    T::SpillConst(k, x) => {
+                        slots.insert(k, x);
+                    }
                 }
             }
         }
@@ -1605,5 +1882,88 @@ mod tests {
         allocate(&Toy, &mut c);
         let T::Def(r) = c.blocks[0].insts[0] else { panic!() };
         assert_ne!(r, p(0));
+    }
+    /// The toy machine, which writes constants to spill slots.
+    struct Imm;
+    impl RegInfo for Imm {
+        type Inst = T;
+        fn allocatable(&self, _: Class) -> &[u8] {
+            &[0, 1, 2, 3]
+        }
+        fn scratch(&self, _: Class) -> [u8; 2] {
+            [8, 9]
+        }
+        fn spill(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Spill(reg, slot)
+        }
+        fn reload(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Reload(reg, slot)
+        }
+        fn spill_remat(&self, inst: &T, _: Class, slot: u32) -> Option<T> {
+            let T::Const(_, k) = *inst else { return None };
+            Some(T::SpillConst(slot, k))
+        }
+    }
+
+    #[test]
+    fn a_constant_copied_through_a_temporary_is_written_where_it_goes() {
+        // `t = k; r2 = t`, r2 taken while k lives: k and t in another
+        // register, then the constant itself in r2, and nothing before.
+        let (v, p) = (Reg::virt, Reg::phys);
+        let insts =
+            vec![T::Const(v(0), 9), T::Def(p(2)), T::Use(p(2)), T::Mov(v(1), v(0)), T::Mov(p(2), v(1)), T::Use(p(2))];
+        let mut c = code(insts, 2);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want);
+        assert_eq!(c.blocks[0].insts, [T::Def(p(2)), T::Use(p(2)), T::Const(p(2), 9), T::Use(p(2))]);
+    }
+
+    #[test]
+    fn a_constant_returned_is_computed_on_the_path_that_returns_it() {
+        // The constant goes to r2 at the end: in r2 from the start, it is
+        // written there at the end instead.
+        let (v, p) = (Reg::virt, Reg::phys);
+        let mut c = code(vec![T::Const(v(0), 9), T::Def(v(1)), T::Use(v(1)), T::Mov(p(2), v(0)), T::Use(p(2))], 2);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want);
+        assert!(
+            matches!(c.blocks[0].insts[..], [T::Def(_), T::Use(_), T::Const(r, 9), T::Use(_)] if r == p(2)),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn a_constant_read_otherwise_is_kept() {
+        let (v, p) = (Reg::virt, Reg::phys);
+        let insts = vec![T::Const(v(0), 9), T::Def(p(2)), T::Use(p(2)), T::Mov(p(2), v(0)), T::Use(p(2)), T::Use(v(0))];
+        let mut c = code(insts, 1);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want);
+        let [T::Const(k, 9), T::Def(_), T::Use(_), T::Mov(_, s), T::Use(_), T::Use(u)] = c.blocks[0].insts[..] else {
+            panic!("{c:?}")
+        };
+        assert!(k == s && k == u, "{c:?}");
+    }
+
+    #[test]
+    fn a_phi_in_memory_takes_a_constant_without_a_register() {
+        // Four values read in a loop take the registers; the phi, read
+        // once, goes to memory, and its constant is written there.
+        let v = Reg::virt;
+        let mut b = blocks(&[&[1], &[1, 2], &[]]);
+        b[0].insts = (0..4).map(|i| T::Def(v(i))).collect();
+        b[0].insts.extend([T::Const(v(4), 7), T::Mov(v(5), v(4)), T::Mov(v(6), v(5))]);
+        b[1].insts = (0..64).map(|i| T::Use(v(i % 4))).collect();
+        b[1].insts.extend([T::Op(v(7), v(6), v(0)), T::Mov(v(8), v(7)), T::Mov(v(6), v(8))]);
+        b[2].insts = vec![T::Use(v(6))];
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 9] };
+        let want = run(&c, &[0, 1, 1, 2], true);
+        allocate(&Imm, &mut c);
+        assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
+        assert!(matches!(c.blocks[0].insts.last(), Some(T::SpillConst(_, 7))), "{c:?}");
+        assert!(!c.blocks[0].insts.iter().any(|i| matches!(i, T::Const(..))), "{c:?}");
     }
 }
