@@ -41,6 +41,7 @@ fetch() {
 
 for lang in en fr es; do
   fetch "/$lang/" "$lang/index.html"
+  fetch "/$lang/roadmap" "$lang/roadmap.html"
   fetch "/$lang/legal" "$lang/legal.html"
   fetch "/$lang/privacy" "$lang/privacy.html"
   fetch "/$lang/offline" "$lang/offline.html"

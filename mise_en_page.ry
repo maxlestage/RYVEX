@@ -4,9 +4,8 @@
 use textes
 use icones
 
-depot = textes.depot
-
-## The links of the main navigation: [anchor of the home page, field of the texts].
+## The links of the main navigation: [anchor of the home page, or path of a
+## page when it starts with "/", field of the texts].
 _ancres = [
   ["vision" "nav_vision"]
   ["architecture" "nav_architecture"]
@@ -14,13 +13,16 @@ _ancres = [
   ["fonctions" "nav_fonctions"]
   ["cli" "nav_cli"]
   ["ecosysteme" "nav_ecosysteme"]
-  ["feuille" "nav_feuille"]
+  ["/roadmap" "nav_feuille"]
 ]
 
 fn _champ(t nom) = unwrap_or(get(t nom) nom)
 
 ## The address of a section of the home page, from any page.
 fn ancre(lang id) = textes.lien(lang "/") + "#" + id
+
+## The address of an entry of the navigation: a page, or a section of the home page.
+fn _cible(lang id) = if starts_with(id "/") then textes.lien(lang id) else ancre(lang id)
 
 fn marque(lang id) = a({class: "brand" href: textes.lien(lang "/") "aria-label": "RYVEX"} icones.wordmark(id))
 
@@ -31,14 +33,13 @@ fn _langues(lang chemin classe) = div({class: classe role: "group" "aria-label":
 
 fn entete(lang chemin) = do
   t = textes.textes(lang)
-  liens = _ancres.map { |[id champ]| a({href: ancre(lang id)} _champ(t champ)) }
+  liens = _ancres.map { |[id champ]| a({href: _cible(lang id)} _champ(t champ)) }
   header({class: "site-header"} [
     div({class: "wrap header-row"} [
       marque(lang "h")
       nav({class: "nav-desktop" "aria-label": "Navigation"} liens)
       div({class: "header-actions"} [
         _langues(lang chemin "lang-switch")
-        a({class: "icon-link gh" href: depot rel: "noopener" "aria-label": "GitHub"} icones.github)
         button({class: "menu-button" type: "button" popovertarget: "menu-mobile" "aria-label": t.menu} [icones.menu span({class: "sr-only"} t.menu)])
       ])
     ])
@@ -54,12 +55,11 @@ fn menu_mobile(lang chemin) = do
       button({class: "menu-button" type: "button" popovertarget: "menu-mobile" popovertargetaction: "hide" "aria-label": t.fermer} icones.fermer)
     ])
     nav({class: "sheet-nav" "aria-label": "Navigation"} enumerate(_ancres).map { |[i [id champ]]|
-      a({href: ancre(lang id) style: "--i: {i}"} [span({class: "sheet-num"} "0{i + 1}") _champ(t champ)])
+      a({href: _cible(lang id) style: "--i: {i}"} [span({class: "sheet-num"} "0{i + 1}") _champ(t champ)])
     })
     div({class: "sheet-foot"} [
       p({class: "sheet-label"} t.langue)
       _langues(lang chemin "lang-switch big")
-      a({class: "btn btn-ghost" href: depot rel: "noopener"} [icones.github "GitHub"])
     ])
   ])
 end
@@ -82,8 +82,8 @@ fn pied(lang chemin) = do
           p({class: "muted"} t.pied_texte)
         ])
         div({class: "footer-cta-actions"} [
-          a({class: "btn btn-primary" href: depot rel: "noopener"} [icones.github t.cta_github])
-          a({class: "btn btn-ghost" href: ac("installer")} [icones.telecharger t.installer])
+          a({class: "btn btn-primary" href: ac("installer")} [icones.telecharger t.installer])
+          a({class: "btn btn-ghost" href: l("/roadmap")} [t.feuille_bouton icones.fleche])
         ])
       ])
       div({class: "footer-grid"} [
@@ -93,9 +93,6 @@ fn pied(lang chemin) = do
           p({class: "status-pill"} [span({class: "dot"}) t.pied_statut])
           ul({class: "guarantees"} t.pied_garanties.map { |g| li([icones.coche g]) })
           div({class: "socials"} [
-            a({href: depot "aria-label": "GitHub" rel: "noopener"} icones.github)
-            a({href: depot + "/commits/master.atom" "aria-label": t.pied_flux rel: "noopener"} icones.rss)
-            a({href: depot + "/issues" "aria-label": t.pied_signaler rel: "noopener"} icones.bug)
             a({href: "/sitemap.xml" "aria-label": t.pied_plan} icones.livre)
           ])
         ])
@@ -105,25 +102,21 @@ fn pied(lang chemin) = do
           [t.nav_optimiseur ac("optimiseur")]
           [t.nav_fonctions ac("fonctions")]
           [t.nav_cli ac("cli")]
-          [t.nav_feuille ac("feuille")]
+          [t.nav_feuille l("/roadmap")]
           [t.pied_principes ac("principes")]
           [t.pied_mesure ac("mesure")]
         ])
         _colonne(t.pied_ecosysteme t.eco.map { |e| [e.t ac("ecosysteme")] })
         _colonne(t.pied_cibles t.cibles.map { |c| [c.t ac("cibles")] })
-        _colonne(t.pied_famille t.famille.map { |f| [f.t f.u] } + [[t.pied_rust "https://www.rust-lang.org"]])
+        _colonne(t.pied_famille t.famille.map { |f| [f.t ac("famille")] } + [[t.pied_rust "https://www.rust-lang.org"]])
         _colonne(t.pied_ressources [
-          ["GitHub" depot]
-          [t.pied_source depot]
-          [t.pied_signaler depot + "/issues"]
-          [t.pied_flux depot + "/commits/master.atom"]
           [t.installer ac("installer")]
           [t.pied_plan "/sitemap.xml"]
         ])
         _colonne(t.pied_legal [
           [t.pied_mentions l("/legal")]
           [t.pied_confidentialite l("/privacy")]
-          [t.pied_licence "{depot}/blob/master/LICENSE"]
+          [t.pied_licence l("/legal") + "#licence"]
         ])
       ])
       div({class: "footer-langs"} [
@@ -135,6 +128,7 @@ fn pied(lang chemin) = do
       div({class: "footer-giant" "aria-hidden": "true"} icones.wordmark("g"))
       div({class: "footer-bottom"} [
         p(t.pied_droits)
+        p({class: "footer-credit"} t.pied_credit)
         p({class: "footer-made"} t.pied_fait)
         a({class: "top-link" href: "#haut"} [t.haut icones.fleche_haut])
       ])
@@ -177,7 +171,6 @@ fn document(lang chemin r contenu) = do
       "@type": "SoftwareSourceCode"
       name: "RYVEX"
       description: t.description
-      codeRepository: depot
       programmingLanguage: "Rust"
       inLanguage: lang
       author: {"@type": "Person" name: "Maxime Nathan Lestage"}

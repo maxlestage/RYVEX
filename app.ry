@@ -24,7 +24,7 @@ fn introuvable(req) = do
   pages.introuvable(if textes.connue?(premier) then premier else "en") |> status(404)
 end
 
-chemins = ["/" "/legal" "/privacy"]
+chemins = ["/" "/roadmap" "/legal" "/privacy"]
 
 fn robots(req) = "User-agent: *\nAllow: /\nDisallow: /en/offline\nDisallow: /fr/offline\nDisallow: /es/offline\nSitemap: {textes.site_url}/sitemap.xml\n"
 
@@ -45,6 +45,7 @@ app("RYVEX")
   |> on_get("/sitemap.xml" sitemap)
   |> on_get("/health" sante)
   |> on_get("/:lang/" _localisee(accueil.page_accueil))
+  |> on_get("/:lang/roadmap" _localisee(pages.feuille_de_route))
   |> on_get("/:lang/legal" _localisee(pages.mentions))
   |> on_get("/:lang/privacy" _localisee(pages.vie_privee))
   |> on_get("/:lang/offline" _localisee(pages.hors_ligne))

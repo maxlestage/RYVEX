@@ -7,17 +7,31 @@ langues = ["en" "fr" "es"]
 ## The address of the site, for canonical URLs, social cards and the sitemap.
 site_url = unwrap_or(env("SITE_URL") "https://maxlestage.github.io/RYVEX")
 
-depot = "https://github.com/maxlestage/RYVEX"
+## The address of the publisher, for the legal notice and privacy.
+courriel = "maxlestage@icloud.com"
 
 ## The phase under way (1 to 6); the ones before it are done.
 phase_courante = 6
+
+## The state of the phase of index i (from 0): "done", "now" or "next".
+fn etat_phase(i) = if i + 1 < phase_courante then "done" else if i + 1 == phase_courante then "now" else "next"
+
+## The name of a state of a phase, in the texts of a language.
+fn nom_etat(t etat) = match etat
+  "done" -> t.fait
+  "now" -> t.en_cours
+  _ -> t.a_venir
+end
+
+## The day the roadmap was last brought up to date (its text is feuille_maj).
+feuille_date = "2026-12-21"
 
 en = {
   lang: "en"
   locale: "en_US"
   nom_langue: "English"
   titre: "RYVEX — The next-generation compiler infrastructure"
-  description: "RYVEX is a native Rust compiler infrastructure built to become a serious alternative to LLVM: a proprietary IR, an adaptive optimizer, modular backends for nine architectures, from x86-64 and ARM64 to WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX is a native Rust compiler infrastructure built to become a serious alternative to LLVM: a proprietary IR, an adaptive optimizer, modular backends for twelve architectures, from x86-64 and ARM64 to WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Skip to content"
   menu: "Menu"
   fermer: "Close"
@@ -35,11 +49,10 @@ en = {
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "A complete compilation infrastructure, written entirely in Rust, that compiles many languages to many processors, with advanced optimizations, fast builds and a modular architecture."
   cta_architecture: "Explore the architecture"
-  cta_github: "Follow on GitHub"
   defiler: "Scroll"
   chiffres: [
     {n: 6 t: "fundamental objectives"}
-    {n: 9 t: "architectures with a backend today"}
+    {n: 12 t: "architectures with a backend today"}
     {n: 10 t: "ecosystem tools"}
     {n: 0 t: "lines of C or C++ in the core"}
   ]
@@ -66,7 +79,7 @@ en = {
   archi_titre: "Independent components, one pipeline."
   archi_lead: "Source code goes through four engines, each replaceable, before it becomes machine code for the target of your choice."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Go · Swift · Java · Kotlin · Zig · WebAssembly · custom languages"
+  couche_frontends_d: "Rust · C · LLVM IR (C++, Swift) · Java · Kotlin · WebAssembly (Go) · custom languages through the SDK"
   couche_ir: "RYVEX IR"
   couche_ir_d: "A proprietary intermediate representation"
   couche_opt: "Optimization engine"
@@ -97,18 +110,18 @@ en = {
   cibles_titre: "Target architectures"
   cibles_colonnes: ["Architecture" "Systems today"]
   cibles: [
-    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "prevu"}
-    {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "s390x" s: "Linux" k: "prevu"}
-    {t: "SPARC64" s: "Linux" k: "prevu"}
-    {t: "x86 32-bit (i686)" s: "Linux · Android" k: "prevu"}
-    {t: "RISC-V 32-bit" s: "Linux" k: "prevu"}
-    {t: "ARM 32-bit (ARMv7)" s: "Linux · Android" k: "prevu"}
-    {t: "WebAssembly" s: ".wasm modules" k: "prevu"}
+    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "active"}
+    {t: "LoongArch64" s: "Linux" k: "active"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "active"}
+    {t: "MIPS64 LE · BE" s: "Linux" k: "active"}
+    {t: "s390x" s: "Linux" k: "active"}
+    {t: "SPARC64" s: "Linux" k: "active"}
+    {t: "x86 32-bit (i686)" s: "Linux · Android" k: "active"}
+    {t: "RISC-V 32-bit" s: "Linux" k: "active"}
+    {t: "ARM 32-bit (ARMv4T to ARMv7)" s: "Linux · Android" k: "active"}
+    {t: "WebAssembly" s: ".wasm modules" k: "active"}
     {t: "Other architectures" s: "Plugins" k: "plugin"}
   ]
   passes_eyebrow: "The optimizer at work"
@@ -180,32 +193,182 @@ en = {
   ]
   feuille_eyebrow: "Roadmap"
   feuille_titre: "Six phases, from the foundation to the alternative."
-  feuille_lead: "The development is organized in six phases. The first five are done; the sixth is under way, and RYVEX 2.0 comes next."
+  feuille_lead: "Five phases are done; the sixth, the alternative to LLVM, is under way. The ten axes of RYVEX 2.0 exist in a first form; none is finished."
+  phase_mot: "Phase"
   en_cours: "In progress"
   a_venir: "Next"
   fait: "Done"
   phases: [
-    {t: "Foundation" d: "Rust architecture, system of crates, proprietary IR, CLI and test system."}
-    {t: "First compiler" d: "A minimal frontend, x86-64 code generation and the first native executables."}
-    {t: "Optimizer" d: "Passes on the SSA form: constants, dead code, value numbering, alias analysis, loop-invariant code, bounds checks a loop already makes, unrolling and inlining."}
-    {t: "Multi-platform" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 and WebAssembly; Linux, Android, FreeBSD, macOS and Windows; extensible backends. Android on ARM64, x86-64 and RISC-V 64 with its NDK: C, and LLVM IR on ARM64, x86-64, ARMv7 and i686, linked against bionic, run against the objects of the NDK's clang, long double of 128 bits and thread-local variables as clang has them (emulated below API level 29, those of ELF from it on); ARMv7 (armeabi-v7a, floats passed in the integer registers as softfp has them) and i686 as well, thread-local variables included, emulated below API level 29 and those of ELF from it on. 32-bit ARM before ARMv7 as clang reads its triples, on Linux and Android: arm-linux-gnueabi and arm-linux-androideabi are ARMv4T without VFP, whose floats the run-time ABI of ARM computes, armv5te ARMv5TE, armv6 and arm-linux-gnueabihf ARMv6 and ARMv6KZ with VFPv2, the build attributes of clang's objects, run under qemu on a processor of each version. A stack protector as clang's (-fstack-protector, -strong, -all) on Linux and Android for x86-64, i686, ARM64, RISC-V 64 and ARMv7, for C and for the ssp, sspstrong and sspreq of clang's LLVM IR: the same functions protected, after inlining too, the canary read where the C library keeps it. _FORTIFY_SOURCE as clang has it, with the headers of bionic, of glibc and of macOS: the sizes of objects, the checking functions of the C library, clang's overloads with pass_object_size, enable_if and diagnose_if; the same programs, the same overflows stopped and the same calls refused as the NDK's clang's and clang's with glibc. FreeBSD 15 on x86-64 and ARM64 with its base system: C and LLVM IR linked by ld.lld against its C library, with its header, interpreter and notes, compared with clang's executables but not run here; the calling conventions run on Linux against clang's objects for FreeBSD. On macOS, C++ exceptions get the unwinding tables clang writes (compact unwind, eh_frame, gcc_except_tab), compared with clang and linked by ld64.lld, not yet run on a Mac."}
-    {t: "Ecosystem" d: "JIT, SDK, plugins, linker, debugger and IDE integration."}
-    {t: "Alternative to LLVM" d: "Done: the rustc backend on five architectures, with panics that unwind; C, LLVM IR, Java (its threads, executors, ForkJoinPool, CompletableFuture, parallel streams, ArrayBlockingQueue and weak references on ten Linux targets: x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and BE, s390x, MIPS64 in both byte orders and SPARC64, all but x86-64 tested under QEMU only; its programs without threads, those of the classes of the JDK, of the collector and in Kotlin on x86-64 and the big-endian s390x, PowerPC64 BE and SPARC64, ten of them on all ten), Kotlin and wasm front-ends; benchmarks against LLVM; differential testing; three 32-bit targets, i686, RISC-V 32 and ARMv7 (programs of the RYVEX IR, C and LLVM IR). Remaining: the speed of the generated code (begun: division by a constant, lea, immediates stored straight into memory, constants computed again rather than spilled; decimal conversions on x86-64 now take 1.4 times clang -O2's time, not 4.4; division by a constant on the other Linux backends too; loops and jumps aligned on x86-64, the sieve of the rustc benchmarks from 1.39 to 1.27 times LLVM's time; then jumps of one byte where they reach and cold blocks out of the loops, the sieve from 1.31 to 1.22 times LLVM's time and code 6.5 % smaller; then the same layout on AArch64 and loop rotation, the sieve running a third fewer instructions on AArch64, 1.03 times LLVM's count instead of 1.52 under QEMU, and 29 % fewer on x86-64, where its time does not change; then an alias analysis, the sieve that read its vector again at each turn running a fifth fewer instructions on x86-64 and AArch64; then the bounds checks a loop already makes and loads and stores at a base plus an index, the sieve at LLVM's count on x86-64, 36.3 million instructions against 36.5, and 39 % below it on AArch64; then loads across the joins of the graph, the sieve run three times at LLVM's count on x86-64, 110.9 million instructions against 111.0, and 39 % below it on AArch64; then the jumps left where they fall by default, not padded off the boundaries of 32 bytes, as in LLVM, the sieve run once below LLVM's count on x86-64, 34.4 million instructions against 36.5, and its time from 1.12 to 1.06 times LLVM's), real Windows and macOS machines."}
+    {t: "Foundation" d: "Rust crates, the RYVEX IR, the CLI and the tests." p: [
+      "A workspace of Rust crates, with no external dependency."
+      "The RYVEX IR: SSA form, a text format, a verifier and a reference interpreter."
+      "The ryvex command and the test system."
+    ]}
+    {t: "First compiler" d: "x86-64 code generation and the first native executables." p: [
+      "A first front-end and x86-64 code generation."
+      "The first native executables."
+      "Since then, every backend is tested against the interpreter."
+    ]}
+    {t: "Optimizer" d: "Passes on the SSA form, at -O1 and -O2." p: [
+      "-O1: CFG simplification, mem2reg, constant folding, 32-bit narrowing and dead code."
+      "-O2 adds SCCP, value numbering, loop-invariant code, bounds checks a loop already makes, unrolling, loop rotation, inlining and dead globals; at the end, loop strength reduction."
+      "An alias analysis, and the type rules of C, on by default as with clang."
+    ]}
+    {t: "Multi-platform" d: "Eight more architectures; Linux, Android, FreeBSD, macOS and Windows." p: [
+      "Backends for AArch64, RISC-V 64, LoongArch64, PowerPC64 and MIPS64 in both byte orders, s390x, SPARC64 and WebAssembly."
+      "Linux, Android, FreeBSD, macOS and Windows."
+      "Android with its NDK: linked against bionic, run against the objects of the NDK's clang."
+      "32-bit ARM before ARMv7 (ARMv4T, ARMv5TE, ARMv6) on Linux and Android, run under QEMU."
+      "A stack protector and _FORTIFY_SOURCE as clang has them."
+      "FreeBSD 15 and macOS: compared with clang's output, not run here."
+    ]}
+    {t: "Ecosystem" d: "JIT, linker, language server, SDK, plugins and debugger." p: [
+      "A JIT that compiles in memory and runs at once."
+      "A linker for the static executables RYVEX builds."
+      "A language server."
+      "The SDK, a C API and plugins of passes loaded at run time."
+      "A debugger on the interpreter, and DWARF for gdb and LLDB."
+    ]}
+    {t: "Alternative to LLVM" d: "Rust, C, LLVM IR, Java, Kotlin and wasm compiled by RYVEX; the speed of the code is the work under way." p: [
+      "The rustc backend on x86-64, AArch64, RISC-V, LoongArch64 and PowerPC64 LE, with panics that unwind."
+      "The C, LLVM IR, Java, Kotlin and wasm front-ends."
+      "Benchmarks against LLVM, differential testing and releases."
+      "Three 32-bit targets, i686, RISC-V 32 and ARMv7."
+    ] e: [
+      "The speed of the generated code against LLVM."
+      "On x86-64, the sieve of the rustc benchmarks runs 34.4 million instructions, LLVM 36.5, and takes 1.06 times LLVM's time."
+      "Decimal conversions in C: from 4.4 to 1.4 times clang -O2's time."
+      "Fused multiplication-additions, vectors included: an n-body from 11.56 to 9.36 million instructions with -march=haswell (clang 7.81)."
+      "On i686, the floats in the XMM registers: an n-body from 277.3 to 150.5 million instructions (clang 123.3)."
+      "Each access of the IR says its alignment; SPARC64 and MIPS64 trust the natural alignment, as clang does: 24 to 26 % less code on SPARC64."
+      "Loop strength reduction at the end of -O2: the addresses of a loop advance as pointers, and its test compares the end pointer."
+      "One step of an n-body, in instructions under QEMU: 665 to 630 on x86-64 (clang 594), 751 to 716 on i686 (clang 615), 567 to 539 on AArch64 (clang 430), 559 to 520 on RISC-V 64 (clang 521), 1176 to 1152 on ARMv7 (clang 548); matrix products 2 to 18 % fewer."
+      "Runs on real Windows and macOS machines."
+    ]}
   ]
+  feuille_chiffres: [
+    {v: "34.4 M" t: "instructions for the sieve on x86-64, below LLVM's 36.5 M"}
+    {v: "1.06×" t: "LLVM's time on the sieve of the rustc benchmarks"}
+    {v: "10 / 10" t: "axes of RYVEX 2.0 in a first form, none finished"}
+  ]
+  feuille_bouton: "See the full roadmap"
   suite_titre: "RYVEX 2.0: after phase 6"
-  suite_lead: "The foundations are not rebuilt: RYVEX 2.0 starts from what exists. It strengthens the alternative to LLVM (stability, speed of the generated code, compatibility with toolchains) and adds tools that a representation of its own makes possible. The ten axes are delivered in a first form, Build Predictor, Cache Intelligence, ABI Inspector, Auto-Tuning, Differential Testing, Binary Optimizer, Hot Reload, Distributed Compilation, Universal Debugger and Universal Toolchain; none is finished. Each card says where it starts from in the repository."
-  suite_depart: "Starting point"
+  suite_lead: "RYVEX 2.0 starts from what exists: it strengthens the alternative to LLVM and adds tools that a representation of its own makes possible."
   suite: [
-    {t: "RYVEX Cache Intelligence" b: "ryvex-cache: the content-addressed store, targets that destroy themselves" d: "Done for ryvex ir build, ryvex cc and the rustc backend: the work of the optimizer and the machine code of each function are kept, keyed by exactly what they read, and shared by the projects of one session; for C, also the module of each translation unit, before and after the optimizer, keyed by its preprocessed tokens. Ephemeral by default; a session cache ends with the terminal, a ttl cache lives 7 days at most, within a budget, swept once a minute at most by the builds; ryvex clean destroys it; a damaged entry is a miss. The rustc backend shares the same store under the same RYVEX_CACHE, crate by crate: a project built again after cargo clean reuses every function, 9.8 s of CPU instead of 12.9 s at -O2 on 4 crates of RYVEX, and the object is the same, byte for byte. Remaining: the backend still lowers every item of a crate that changed; sharing between machines; C files are still preprocessed on every build."}
-    {t: "RYVEX Binary Optimizer" b: "Done for the static executables RYVEX links, on every Linux architecture: --link-opt leaves out the functions and data the entry does not reach, folds identical functions but those whose address is taken, and orders the functions by the call graph or a profile; ryvex link-opt does it after the link, from the code and relocations --emit-relocs keeps; thousands of random programs run the same, natively or under QEMU" d: "Random C programs: 8 % smaller as written, 25 to 30 % with their functions exported; the C tests, Java and Go programs: nothing to remove. Next: clang objects in the static link, programs linked with libc, Windows and macOS."}
-    {t: "RYVEX Universal Debugger" b: "Lines, values and call frames for the Linux executables of the 13 ELF targets: ryvex ir build -g writes DWARF in the class and byte order of each executable, every instruction of the IR at its own address, each value where its backend put it, the frame of each function as its prologue makes it; checked with llvm-dwarfdump, llvm-addr2line and readelf, run under QEMU, debugged with gdb on x86 and with LLDB through QEMU on AArch64, RISC-V 64, POWER, s390x, i686, RISC-V 32 and ARMv7, and its values printed by gdb-multiarch through QEMU on LoongArch64, MIPS64 and SPARC64; ryvex cc -g writes the DWARF of C in the objects of the same 13 targets (lines, functions, variables in their lexical blocks and their C types with const, volatile, restrict and the names of typedefs, the calls the optimizer inlined as inlined subroutines with the lines of the callee, .debug_frame where the objects have no .eh_frame), and gdb shows on each, under QEMU or natively, what it shows for the same program built by clang -g" d: "The debuggers print the values of the IR by their names (print v7) and show each caller in the backtrace; with ryvex cc -g, the variables of C in their blocks, the inner one of two of the same name, and with the optimizer the parameters and the variables, through marks in the IR that change no code, in location lists: their value or optimized out, never another; the frames of the inlined calls in the backtrace, with their parameters and variables, as for clang -O2; the variables aligned beyond the frame (_Alignas(64)) at the address the code rounds when the program runs. Next: steps and backtraces of ryvex ir build -g in a debugger on LoongArch64, MIPS64 and SPARC64, the floats some targets do not describe, the values of optimized code the backend does not keep (its lines are approximate), the values at the entry of a call, Windows, macOS and WebAssembly."}
-    {t: "RYVEX Distributed Compilation" b: "Done in a first form for ryvex ir build on every target (the ELF ones of 64 and 32 bits, macOS, Windows, WebAssembly), tried on 127.0.0.1 only: ryvex worker --listen ADDR compiles the machine code of the functions for ryvex ir build --workers (or --jobs N), in batches balanced by size, each self-contained and checked by a fingerprint of the version, the executable, the target and the level; the module is read, verified and optimized where the build runs, in threads (--jobs N or the cores; the module passes such as inlining stay on one thread), what the cache holds is not sent, what a worker does not return is compiled locally, a worker keeps what it compiled in memory and in a directory that is bounded, swept and destroyed with an ephemeral worker (ryvex worker --cache DIR; a damaged entry is compiled again), and the output is the same, byte for byte, as a local build with one thread (x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7, wasm32, -O0, -O1 and -O2; macOS and Windows compared, not run)" d: "1 337 functions on a shared, loaded 4-core machine, x86-64: -O0 1.80 s before, 1.65 s with 4 threads, 1.55 s with 2 workers more, 0.99 s when the workers answer from their cache; -O2 2.61 s before, 2.00 s with 4 threads, no more with workers, 1.78 s from their cache. The threads cost no processor time but give far less than four times on this machine. Next: separate machines, the inlining and the link in parallel, authentication."}
-    {t: "RYVEX Build Predictor" b: "ryvex-ir: a fingerprint per function; ryvex ir predict" d: "Done for ryvex ir build, ryvex cc and the rustc backend: only the functions a change touches are compiled again, with the reason given by ryvex ir predict or --explain (for C, also the headers and -D options that changed), and the output is the same, byte for byte, as a clean build, on every backend: the ELF ones of 64 and 32 bits (i686, RISC-V 32, ARMv7), macOS, Windows and WebAssembly, whose functions are compiled apart from the indices of the module (43 C programs checked on x86-64, AArch64 and RISC-V 64, at -O0 and -O2). 1 337 functions of the IR: 2.4 s, then 1.2 s after one edit; on i686, RISC-V 32, ARMv7, Windows and macOS, which compiled the whole module again, 1.1 to 1.3 s instead of 1.6 to 2.7 s after one edit; when nothing changed, what the last build used is read in one piece (770 system calls instead of 37 000), within 0.01 to 0.03 s of the reused whole module; 13 C files of 1 813 functions at -O2: 0.63 s of CPU, then 0.12 s; in the rustc backend, RYVEX_EXPLAIN=1 says why for each crate, and an edit of one function of a Cargo workspace of 27 000 lines costs 4.8 s instead of 6.1 s at -O2 (3.3 s with -C incremental). Remaining: in the rustc backend, generic instances that rustc moves between codegen units are compiled again; the functions are still hashed when nothing changed; unchanged text is still read again."}
-    {t: "RYVEX Auto-Tuning" b: "Done for the Linux targets: ryvex ir tune tries pipelines of passes on the program itself, for the whole module or one per hot function (--functions), checks each run against the interpreter (natively or under QEMU), writes a reduced reproduction when one differs, measures by the time or a counter of perf_event_open (--measure), and keeps the fastest only beyond the noise; ryvex ir build --passes reuses it" d: "Measured on x86-64: 0 % on bench/loop.ry-ir and on a program of hot and cold functions, 9.6 % on a sieve (by not inlining it), 3.1 % per function on a matrix product. Next: inlining chosen per function, programs with input or libc, Windows, macOS and WebAssembly."}
-    {t: "RYVEX ABI Inspector" b: "Done: ryvex abi explains where each argument and the result go on 17 targets (14 of 64 bits, i686, RISC-V 32 and ARMv7), and --check runs RYVEX and clang code together on Linux (natively or under QEMU) and Windows x86-64 (Wine); macOS and Windows on ARM64 compared and linked only; the two AArch64 differences it found are fixed; __int128 is placed as clang does on the 64-bit targets; on x86-64, packed structures and those larger than 16 bytes go on the stack as clang puts them; the binary128 long double is placed as clang does on RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux (whole in the q registers, its homogeneous aggregates too, a union of one and a long in an even pair of x registers), RISC-V 32 and s390x (by reference), and the 80-bit long double of x87 on x86-64 and i686 Linux (on the stack, returned in st0); the vectors of GCC and clang (vector_size) are placed as clang does on x86-64 (xmm registers, and ymm for those of 32 bytes with AVX), AArch64 Linux (q and d registers), Windows x86-64 (by reference, returned in xmm0), RISC-V, LoongArch64, MIPS64, s390x, PowerPC64 (up to 8 bytes) and RISC-V 32, and refused with a reason where clang needs vector units RYVEX does not target" d: "Next: real macOS and Windows on ARM64 machines."}
-    {t: "RYVEX Differential Testing" b: "Done against LLVM on Linux, in CI: ryvex fuzz --against llvm builds random C programs, defined by construction, with clang -O0 and -O2 and with RYVEX -O0 and -O2 (ryvex cc, and clang's LLVM IR imported), runs them natively or under QEMU (the import of LLVM IR on i686, RISC-V 32 and ARMv7 too: 3 000 seeds each, no difference), and reduces any difference; it found a bit-field bug in ryvex-c, fixed" d: "Next: the random IR programs as LLVM IR for llc; more of C (unions, variable arguments, structures by value); every 64-bit QEMU target in CI (i686, RISC-V 32, ARMv7 and RISC-V 64 are); Windows, macOS and WebAssembly."}
-    {t: "RYVEX Hot Reload" b: "Done on x86-64 and AArch64 Linux: ryvex ir jit --watch runs a program of the IR, C or LLVM IR in the JIT and, when its file changes, compiles only the functions whose fingerprint changed and swaps them in while it runs, through a table of addresses: a function changes at its next call, globals and the heap keep their values, a global whose layout changed is refused (or reinitialized with --reinit), a new signature gets a new slot; ryvex_jit::HotJit for embedders" d: "Each function optimized alone, without inlining. AArch64 tried under qemu. Next: the other architectures, the data of the C library, the headers of a C file, programs of several threads, a frame changed while it runs."}
-    {t: "RYVEX Universal Toolchain" b: "Done in a first form for C on Linux: ryvex cc reads the command line of GCC and clang, as make CC='ryvex cc' or a link named cc passes it: -c, -E, -I, -isystem, -include, -D, -std=, -O0 to -O3, the rules of make (-MMD -MP), @file, the standard input, the triples of --target; -g writes DWARF on every ELF target of Linux, which gdb and lldb read (lines, variables in their blocks, qualified types, backtrace; with the optimizer, the parameters and the variables in location lists); -fPIC, -fPIE, -shared, -pie and -fvisibility=hidden make shared libraries and executables of position on the Linux of every ELF target: x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, and BE in ELFv2 and ELFv1), s390x, i686, ARMv7, RISC-V 32, MIPS64 (LE and BE) and SPARC64 (global offset table, PLT, no relocation of the text), used by programs of gcc or clang and by dlopen, and the other way round (all but x86-64 and AArch64 under QEMU; RISC-V 32 and PowerPC64 BE ELFv2, which have no C library there, checked by their relocations, ld.lld and a static program); variable length arrays and alloca run on the 13 ELF targets of Linux, and the unwinder walks through their frames; locals aligned beyond the stack (_Alignas up to 4096 bytes) are aligned on all 13, in those frames too, and gdb prints them with -g; the warnings and the options that change nothing are accepted; objects, archives, -l and -Wl go to the system compiler, which links, and for another architecture to ld.lld or GNU ld with the C library of the target under RYVEX_CROSS_ROOT; -S and unknown options are refused by name. The vectors of GCC and clang (vector_size, and the vector modes of glibc's link.h) have the layout, operators, subscripts, shuffles and conversions of clang and GCC; those of 16 bytes are vectors of the IR, computed in the registers of SSE2 on x86-64 and of NEON on AArch64 (a saxpy over v4sf at -O2 goes from 184.8 to 49.6 million instructions on x86-64, clang 20.8), the others element by element. With -msse4.1, -mavx, -mavx2 or -march=x86-64-v3, off by default as with clang, the x86-64 backend also uses SSE4.1 (pmulld, pextrd, pinsrd, pblendw, the minimums and maximums of every width), pshufb, pcmpgtq and the three operands of VEX on 16 bytes: bench/simd_ints.c from 47.4 to 33.1 million instructions at -O2. Those of 32 bytes (vector_size(32), __m256) are vectors of the IR too, in the ymm registers with -mavx (floats) and -mavx2 (integers), passed in ymm0 to ymm7 as clang and GCC do then, with vzeroupper before calls and returns, and by halves of 16 bytes without AVX; clang's IR of simd_ints.c with -mavx2 runs 34.1 million instructions instead of 38.2. zlib 1.4 (its shared library too), Lua 5.4.9, GNU sed 4.9 (configure of autoconf, make check) and SQLite 3.55 build with it and pass their own tests, as with gcc, and minigzip writes the same bytes; CMake configures and builds a project, Meson 1.12 builds pixman 0.46, whose 35 tests pass. __GNUC__ is not defined, by decision" d: "Next: position-independent code on macOS, Windows and WebAssembly, variable length arrays on Windows and WebAssembly, -S, -g on macOS, Windows and WebAssembly, C23, the compile features of CMake, macOS and Windows as hosts, the language server in editors, a simple installation."}
+    {t: "RYVEX Build Predictor" r: "Only the functions a change touches are compiled again." f: [
+      "Done for ryvex ir build, ryvex cc and the rustc backend."
+      "ryvex ir predict and --explain say why a function is compiled again."
+      "The output is the same, byte for byte, as a clean build, on every backend."
+      "1 337 functions of the IR: 2.4 s, then 1.2 s after one edit."
+      "One edit in a Cargo workspace of 27 000 lines: 4.8 s instead of 6.1 s at -O2."
+    ] x: [
+      "In the rustc backend, the generic instances rustc moves between codegen units are compiled again."
+      "The functions are still hashed when nothing changed, and unchanged text is read again."
+    ]}
+    {t: "RYVEX Cache Intelligence" r: "The work of each function, kept and shared, in caches that destroy themselves." f: [
+      "Done for ryvex ir build, ryvex cc and the rustc backend: each function is keyed by exactly what it reads."
+      "Ephemeral by default: a session cache ends with the terminal, a ttl cache lives 7 days at most."
+      "After cargo clean: 9.8 s of CPU instead of 12.9 s at -O2, and the same object, byte for byte."
+    ] x: [
+      "The rustc backend still lowers every item of a crate that changed."
+      "Sharing between machines."
+      "C files are still preprocessed on every build."
+    ]}
+    {t: "RYVEX ABI Inspector" r: "Where each argument goes, checked against clang." f: [
+      "ryvex abi explains where each argument and the result go, on 17 targets."
+      "--check runs RYVEX and clang code together on Linux and on Windows x86-64 under Wine."
+      "The two AArch64 differences it found are fixed."
+      "__int128, the long double of 128 or 80 bits and the vectors of GCC and clang are placed as clang places them, target by target."
+    ] x: [
+      "Real macOS and Windows on ARM64 machines."
+      "The double-double long double of PowerPC64."
+      "Vectors on i686, ARMv7 and SPARC64."
+    ]}
+    {t: "RYVEX Auto-Tuning" r: "Pipelines of passes tried on the program itself." f: [
+      "ryvex ir tune tries pipelines for the whole module or for each hot function, on the Linux targets."
+      "Each run is checked against the interpreter; a difference gives a reduced reproduction."
+      "The fastest is kept only beyond the noise, and ryvex ir build --passes reuses it."
+      "On x86-64: 9.6 % on a sieve, 3.1 % per function on a matrix product."
+    ] x: [
+      "Inlining chosen per function."
+      "Programs with input or libc."
+      "Windows, macOS and WebAssembly."
+    ]}
+    {t: "RYVEX Differential Testing" r: "Random C programs, built by clang and by RYVEX, must print the same." f: [
+      "ryvex fuzz --against llvm builds random C programs with clang and with RYVEX, at -O0 and -O2, in CI."
+      "The import of LLVM IR on i686, RISC-V 32 and ARMv7 too: 3 000 seeds each, no difference."
+      "It found a bit-field bug in ryvex-c, fixed."
+    ] x: [
+      "The random IR programs as LLVM IR for llc."
+      "More of C: unions, variable arguments, structures by value."
+      "Every 64-bit QEMU target in CI; Windows, macOS and WebAssembly."
+    ]}
+    {t: "RYVEX Binary Optimizer" r: "Static executables trimmed, folded and ordered." f: [
+      "--link-opt, for the static executables RYVEX links on every Linux architecture."
+      "It leaves out what the entry does not reach, folds identical functions and orders them by the call graph or a profile."
+      "ryvex link-opt does it after the link; thousands of random programs run the same."
+      "Random C programs: 8 % smaller as written, 25 to 30 % with their functions exported."
+    ] x: [
+      "clang objects in the static link."
+      "Programs linked with libc."
+      "Windows and macOS."
+    ]}
+    {t: "RYVEX Hot Reload" r: "A running program takes the functions that changed." f: [
+      "On x86-64 and AArch64 Linux: ryvex ir jit --watch runs a program of the IR, C or LLVM IR."
+      "When its file changes, only the functions that changed are compiled and swapped in while it runs."
+      "Globals and the heap keep their values; ryvex_jit::HotJit for embedders."
+    ] x: [
+      "The other architectures."
+      "The data of the C library, the headers of a C file."
+      "Programs of several threads, a frame changed while it runs."
+    ]}
+    {t: "RYVEX Distributed Compilation" r: "Workers compile the functions; the output does not change." f: [
+      "ryvex worker compiles the machine code of the functions for ryvex ir build --workers, on every target."
+      "The output is the same, byte for byte, as a local build with one thread."
+      "1 337 functions at -O0, on a loaded 4-core machine: 1.80 s, 1.65 s with 4 threads, 1.55 s with 2 workers more, 0.99 s from their cache."
+    ] x: [
+      "Separate machines: only 127.0.0.1 has been tried."
+      "Inlining and the link in parallel."
+      "Authentication and encryption between machines."
+    ]}
+    {t: "RYVEX Universal Debugger" r: "Lines, values and frames for gdb and LLDB, on 13 targets." f: [
+      "ryvex ir build -g: lines, values and call frames for the Linux executables of the 13 ELF targets."
+      "ryvex cc -g: the variables of C in their blocks, their types and the inlined calls; with the optimizer, location lists."
+      "gdb shows what it shows for the same program built by clang -g."
+    ] x: [
+      "Steps and backtraces on LoongArch64, MIPS64 and SPARC64."
+      "The values of optimized code the backend does not keep, and those at the entry of a call."
+      "Windows, macOS and WebAssembly."
+    ]}
+    {t: "RYVEX Universal Toolchain" r: "ryvex cc takes the place of gcc and clang in a build." f: [
+      "ryvex cc reads the command line of GCC and clang: make CC='ryvex cc' builds a project."
+      "Shared libraries and position-independent executables on the 13 ELF targets of Linux."
+      "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
+      "zlib, Lua, GNU sed, SQLite and pixman build and pass their own tests; CMake and Meson work with it."
+    ] x: [
+      "-S and C23."
+      "Position-independent code and -g on macOS, Windows and WebAssembly."
+      "macOS and Windows as hosts, the language server in editors, a simple installation."
+    ]}
+  ]
+  feuille_page_titre: "Roadmap"
+  feuille_page_lead: "Where RYVEX stands: the six phases, the ten axes of RYVEX 2.0, and the next steps. Every figure comes from the measures of the project."
+  feuille_maj: "Updated on 21 December 2026"
+  feuille_sommaire: "On this page"
+  feuille_phases_titre: "The six phases"
+  feuille_suite_lead: "Each axis is delivered in a first form. Here is what it does today, and what remains."
+  feuille_fait: "Done"
+  feuille_reste: "Remaining"
+  etapes_titre: "Next steps"
+  etapes_lead: "What remains to do, as the project states it."
+  etapes: [
+    {t: "The speed of the generated code" d: "The gap left on one step of an n-body, in instructions under QEMU: 630 against clang's 594 on x86-64, 716 against 615 on i686, 539 against 430 on AArch64 and 1152 against 548 on ARMv7; RISC-V 64 is level, 520 against 521."}
+    {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
+    {t: "Compilation between machines" d: "Only 127.0.0.1 has been tried: separate machines, authentication and encryption."}
+    {t: "ryvex cc" d: "-S, C23, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
+    {t: "Debugging" d: "Steps and backtraces on LoongArch64, MIPS64 and SPARC64; Windows, macOS and WebAssembly."}
+    {t: "Incremental builds" d: "A cache shared between machines, C files no longer preprocessed on every build, and no hashing when nothing changed."}
+    {t: "Tests against LLVM" d: "The random programs of the IR through llc, more of C, and every 64-bit QEMU target in CI."}
   ]
   principes_eyebrow: "Locked from day one"
   principes_titre: "Technological principles."
@@ -232,14 +395,14 @@ en = {
   mesure_citation: "LLVM has a considerable ecosystem: RYVEX will measure itself against it honestly, with independent benchmarks."
   famille_eyebrow: "Made in the family"
   famille_titre: "This site practices what it preaches."
-  famille_lead: "Written in Rythme, served by Facile, published on GitHub Pages: no JavaScript written by hand."
+  famille_lead: "Written in Rythme and served by Facile: no JavaScript written by hand."
   famille: [
-    {t: "Rythme" d: "The language every page of this site is written in." u: "https://github.com/maxlestage/Rythme"}
-    {t: "Facile" d: "The web framework that serves it, from the server to the WebAssembly islands." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "The buildpack of the family, for Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "Rythme" d: "The language every page of this site is written in."}
+    {t: "Facile" d: "The web framework that serves it, from the server to the WebAssembly islands."}
+    {t: "RYFORGE" d: "The buildpack of the family, for Heroku."}
   ]
   fin_titre: "The next generation of compiler technology."
-  fin_lead: "RYVEX is being built in the open. Follow the project, and install this site as an app to keep it at hand."
+  fin_lead: "RYVEX moves forward commit by commit, measured against LLVM. Install this site as an app to keep it at hand."
   installer: "Install the app"
   installer_aide: "On iPhone: Share → Add to Home Screen. On Android: menu → Install app."
   pied_texte: "Native Rust Compiler Infrastructure. A new generation of compiler technology."
@@ -251,32 +414,30 @@ en = {
   pied_legal: "Legal"
   pied_principes: "Principles"
   pied_mesure: "Measuring"
-  pied_source: "Source of this site"
-  pied_signaler: "Report an issue"
   pied_plan: "Sitemap"
-  pied_flux: "Commits feed"
   pied_rust: "The Rust language"
   pied_mentions: "Legal notice"
   pied_confidentialite: "Privacy"
   pied_licence: "License: proprietary"
   pied_statut: "Phase 6 · Alternative to LLVM"
-  pied_fait: "Written in Rythme · served by Facile · published on GitHub Pages"
+  pied_fait: "Written in Rythme · served by Facile"
   pied_garanties: ["No cookie" "No tracker" "No ads" "Works offline"]
   pied_droits: "© 2026 Maxime Nathan Lestage. All rights reserved."
+  pied_credit: "Designed and developed by Maxime Nathan Lestage"
   haut: "Back to top"
   mentions_titre: "Legal notice"
   mentions: [
-    {h: "Publisher" p: "This site presents RYVEX, a compiler infrastructure project developed by Maxime Nathan Lestage. Its source code, the site's included, is on GitHub: github.com/maxlestage/RYVEX."}
+    {h: "Publisher" p: "This site presents RYVEX, a compiler infrastructure project developed by Maxime Nathan Lestage, who publishes it. Email:" courriel: true}
     {h: "Hosting" p: "The site is published on GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, United States)."}
-    {h: "Intellectual property" p: "RYVEX, its source code, its texts, its logo and its name belong to their author and are covered by a proprietary license: all rights reserved. Using, copying, modifying or distributing them requires the written permission of the author. The names and trademarks quoted (Rust, LLVM, Clang, GCC, GitHub...) belong to their owners."}
-    {h: "Contact" p: "For any question, open an issue on the repository of the project."}
+    {h: "Intellectual property" id: "licence" p: "RYVEX, its source code, its texts, its logo and its name belong to their author and are covered by a proprietary license: all rights reserved. Using, copying, modifying or distributing them requires the written permission of the author. The names and trademarks quoted (Rust, LLVM, Clang, GCC...) belong to their owners."}
+    {h: "Contact" p: "For any question, write to the publisher, Maxime Nathan Lestage:" courriel: true}
   ]
   vie_privee_titre: "Privacy"
   vie_privee: [
     {h: "What this site does not do" p: "No advertising, no tracker, no audience measurement, no cookie. The styles, the scripts and the fonts all come from this site: your browser contacts no other domain to show it."}
     {h: "Server logs" p: "Like any web server, this one may write the address, the path and the time of requests in its technical logs, for security (rate limits, firewall). They serve that purpose only."}
     {h: "Browser storage" p: "To work offline, the installed app keeps the pages and the files of the site in your browser's cache. They stay on your device, and you can delete them from the settings of your browser."}
-    {h: "Your rights" p: "You may ask for access to, correction or deletion of the data about you, in accordance with the GDPR, by opening an issue on the repository."}
+    {h: "Your rights" p: "You may ask for access to, correction or deletion of the data about you, in accordance with the GDPR, by writing to the publisher, Maxime Nathan Lestage:" courriel: true}
   ]
   introuvable_titre: "This page does not compile."
   introuvable_texte: "error[E404]: no page at this address. The optimizer must have eliminated it as dead code."
@@ -290,7 +451,7 @@ fr = {
   locale: "fr_FR"
   nom_langue: "Français"
   titre: "RYVEX — L'infrastructure de compilation nouvelle génération"
-  description: "RYVEX est une infrastructure de compilation native en Rust, conçue pour devenir une alternative sérieuse à LLVM : une IR propriétaire, un optimiseur adaptatif, des backends modulaires pour neuf architectures, de x86-64 et ARM64 à WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX est une infrastructure de compilation native en Rust, conçue pour devenir une alternative sérieuse à LLVM : une IR propriétaire, un optimiseur adaptatif, des backends modulaires pour douze architectures, de x86-64 et ARM64 à WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Aller au contenu"
   menu: "Menu"
   fermer: "Fermer"
@@ -308,11 +469,10 @@ fr = {
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "Une infrastructure de compilation complète, écrite entièrement en Rust, qui compile de nombreux langages vers de nombreux processeurs, avec des optimisations avancées, une compilation rapide et une architecture modulaire."
   cta_architecture: "Explorer l'architecture"
-  cta_github: "Suivre sur GitHub"
   defiler: "Défiler"
   chiffres: [
     {n: 6 t: "objectifs fondamentaux"}
-    {n: 9 t: "architectures avec un backend aujourd'hui"}
+    {n: 12 t: "architectures avec un backend aujourd'hui"}
     {n: 10 t: "outils dans l'écosystème"}
     {n: 0 t: "ligne de C ou de C++ dans le cœur"}
   ]
@@ -339,7 +499,7 @@ fr = {
   archi_titre: "Des composants indépendants, un seul pipeline."
   archi_lead: "Le code source traverse quatre moteurs, chacun remplaçable, avant de devenir du code machine pour la cible de votre choix."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Go · Swift · Java · Kotlin · Zig · WebAssembly · langages personnalisés"
+  couche_frontends_d: "Rust · C · LLVM IR (C++, Swift) · Java · Kotlin · WebAssembly (Go) · langages personnalisés par le SDK"
   couche_ir: "RYVEX IR"
   couche_ir_d: "Une représentation intermédiaire propriétaire"
   couche_opt: "Moteur d'optimisation"
@@ -370,18 +530,18 @@ fr = {
   cibles_titre: "Architectures cibles"
   cibles_colonnes: ["Architecture" "Systèmes aujourd'hui"]
   cibles: [
-    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "prevu"}
-    {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "s390x" s: "Linux" k: "prevu"}
-    {t: "SPARC64" s: "Linux" k: "prevu"}
-    {t: "x86 32 bits (i686)" s: "Linux · Android" k: "prevu"}
-    {t: "RISC-V 32 bits" s: "Linux" k: "prevu"}
-    {t: "ARM 32 bits (ARMv7)" s: "Linux · Android" k: "prevu"}
-    {t: "WebAssembly" s: "Modules .wasm" k: "prevu"}
+    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "active"}
+    {t: "LoongArch64" s: "Linux" k: "active"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "active"}
+    {t: "MIPS64 LE · BE" s: "Linux" k: "active"}
+    {t: "s390x" s: "Linux" k: "active"}
+    {t: "SPARC64" s: "Linux" k: "active"}
+    {t: "x86 32 bits (i686)" s: "Linux · Android" k: "active"}
+    {t: "RISC-V 32 bits" s: "Linux" k: "active"}
+    {t: "ARM 32 bits (ARMv4T à ARMv7)" s: "Linux · Android" k: "active"}
+    {t: "WebAssembly" s: "Modules .wasm" k: "active"}
     {t: "Autres architectures" s: "Plugins" k: "plugin"}
   ]
   passes_eyebrow: "L'optimiseur au travail"
@@ -453,32 +613,182 @@ fr = {
   ]
   feuille_eyebrow: "Feuille de route"
   feuille_titre: "Six phases, de la fondation à l'alternative."
-  feuille_lead: "Le développement s'organise en six phases. Les cinq premières sont faites ; la sixième est en cours, et RYVEX 2.0 suivra."
+  feuille_lead: "Cinq phases sont faites ; la sixième, l'alternative à LLVM, est en cours. Les dix axes de RYVEX 2.0 existent sous une première forme ; aucun n'est terminé."
+  phase_mot: "Phase"
   en_cours: "En cours"
   a_venir: "À venir"
   fait: "Faite"
   phases: [
-    {t: "Fondation" d: "Architecture Rust, système de crates, IR propriétaire, CLI et système de tests."}
-    {t: "Premier compilateur" d: "Frontend minimal, génération de code x86-64 et premiers exécutables natifs."}
-    {t: "Optimiseur" d: "Passes sur la forme SSA : constantes, code mort, numérotation des valeurs, analyse d'alias, code invariant des boucles, vérifications de bornes qu'une boucle fait déjà, déroulage et inlining."}
-    {t: "Multiplateforme" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 et WebAssembly ; Linux, Android, FreeBSD, macOS et Windows ; des backends extensibles. Android sur ARM64, x86-64 et RISC-V 64 avec son NDK : du C, et de l'IR LLVM sur ARM64, x86-64, ARMv7 et i686, liés contre bionic, exécutés face aux objets du clang du NDK, long double de 128 bits et variables locales aux threads comme clang les a (émulées sous le niveau d'API 29, celles d'ELF à partir de lui) ; ARMv7 (armeabi-v7a, les flottants passés dans les registres entiers comme le veut softfp) et i686 aussi, variables locales aux threads comprises, émulées sous le niveau d'API 29 et celles d'ELF à partir de lui. L'ARM 32 bits d'avant ARMv7 comme clang lit ses triplets, sur Linux et Android : arm-linux-gnueabi et arm-linux-androideabi sont ARMv4T sans VFP, dont l'ABI d'exécution d'ARM calcule les flottants, armv5te ARMv5TE, armv6 et arm-linux-gnueabihf ARMv6 et ARMv6KZ avec VFPv2, les attributs de construction des objets de clang, exécutés sous qemu sur un processeur de chaque version. Un protecteur de pile comme celui de clang (-fstack-protector, -strong, -all) sur Linux et Android pour x86-64, i686, ARM64, RISC-V 64 et ARMv7, pour le C et pour les ssp, sspstrong et sspreq de l'IR LLVM de clang : les mêmes fonctions protégées, après inlining aussi, le canari lu là où la bibliothèque C le garde. _FORTIFY_SOURCE comme clang l'a, avec les en-têtes de bionic, de glibc et de macOS : les tailles des objets, les fonctions de vérification de la bibliothèque C, les surcharges de clang avec pass_object_size, enable_if et diagnose_if ; les mêmes programmes, les mêmes débordements arrêtés et les mêmes appels refusés que ceux du clang du NDK et de clang avec glibc. FreeBSD 15 sur x86-64 et ARM64 avec son système de base : du C et de l'IR LLVM liés par ld.lld contre sa bibliothèque C, avec son en-tête, son interpréteur et ses notes, comparés aux exécutables de clang mais pas exécutés ici ; les conventions d'appel s'exécutent sur Linux face aux objets de clang pour FreeBSD. Sur macOS, les exceptions C++ reçoivent les tables de déroulement qu'écrit clang (compact unwind, eh_frame, gcc_except_tab), comparées à celles de clang et liées par ld64.lld, pas encore exécutées sur un Mac."}
-    {t: "Écosystème" d: "JIT, SDK, plugins, linker, débogueur et intégration aux IDE."}
-    {t: "Alternative à LLVM" d: "Faits : le backend rustc sur cinq architectures, avec des paniques qui déroulent la pile ; les front-ends C, LLVM IR, Java (ses threads, ses exécuteurs, ForkJoinPool, CompletableFuture, les streams parallèles, ArrayBlockingQueue et les références faibles sur dix cibles Linux : x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE et BE, s390x, MIPS64 dans les deux ordres d'octets et SPARC64, toutes sauf x86-64 testées sous QEMU seulement ; ses programmes sans threads, ceux des classes du JDK, du ramasse-miettes et en Kotlin sur x86-64 et les gros-boutistes s390x, PowerPC64 BE et SPARC64, dix d'entre eux sur les dix), Kotlin et wasm ; les benchmarks contre LLVM ; le test différentiel ; trois cibles 32 bits, i686, RISC-V 32 et ARMv7 (programmes de l'IR RYVEX, C et IR LLVM). Restent : la vitesse du code généré (commencée : division par une constante, lea, immédiats rangés directement en mémoire, constantes recalculées plutôt que rangées en mémoire ; des conversions décimales sur x86-64 prennent maintenant 1,4 fois le temps de clang -O2, non plus 4,4 ; la division par une constante sur les autres backends Linux aussi ; boucles et sauts alignés sur x86-64, le crible des benchmarks de rustc passe de 1,39 à 1,27 fois le temps de LLVM ; puis des sauts d'un octet là où ils atteignent et les blocs froids hors des boucles, le crible de 1,31 à 1,22 fois le temps de LLVM et un code 6,5 % plus petit ; puis la même disposition sur AArch64 et la rotation des boucles, le crible exécutant un tiers d'instructions en moins sur AArch64, 1,03 fois le compte de LLVM au lieu de 1,52 sous QEMU, et 29 % de moins sur x86-64, où son temps ne change pas ; puis une analyse d'alias, le crible qui relisait son vecteur à chaque tour exécutant un cinquième d'instructions en moins sur x86-64 et AArch64 ; puis les vérifications de bornes qu'une boucle fait déjà et les lectures et écritures à une base plus un index, le crible au compte de LLVM sur x86-64, 36,3 millions d'instructions contre 36,5, et 39 % en dessous sur AArch64 ; puis les lectures à travers les jonctions du graphe, le crible exécuté trois fois au compte de LLVM sur x86-64, 110,9 millions d'instructions contre 111,0, et 39 % en dessous sur AArch64 ; puis les sauts laissés où ils tombent par défaut, sans décalage loin des frontières de 32 octets, comme dans LLVM, le crible exécuté une fois sous le compte de LLVM sur x86-64, 34,4 millions d'instructions contre 36,5, et son temps de 1,12 à 1,06 fois celui de LLVM), de vraies machines Windows et macOS."}
+    {t: "Fondation" d: "Des crates Rust, l'IR de RYVEX, la CLI et les tests." p: [
+      "Un workspace de crates Rust, sans aucune dépendance externe."
+      "L'IR de RYVEX : forme SSA, un format texte, un vérificateur et un interpréteur de référence."
+      "La commande ryvex et le système de tests."
+    ]}
+    {t: "Premier compilateur" d: "La génération de code x86-64 et les premiers exécutables natifs." p: [
+      "Un premier front-end et la génération de code x86-64."
+      "Les premiers exécutables natifs."
+      "Depuis, chaque backend est testé contre l'interpréteur."
+    ]}
+    {t: "Optimiseur" d: "Des passes sur la forme SSA, en -O1 et -O2." p: [
+      "-O1 : simplification du graphe, mem2reg, repliement des constantes, rétrécissement en 32 bits et code mort."
+      "-O2 ajoute SCCP, la numérotation des valeurs, le code invariant des boucles, les vérifications de bornes qu'une boucle fait déjà, le déroulage, la rotation des boucles, l'inlining et les globales mortes ; à la fin, la réduction de force des boucles."
+      "Une analyse d'alias, et les règles de types du C, actives par défaut comme avec clang."
+    ]}
+    {t: "Multiplateforme" d: "Huit architectures de plus ; Linux, Android, FreeBSD, macOS et Windows." p: [
+      "Des backends pour AArch64, RISC-V 64, LoongArch64, PowerPC64 et MIPS64 dans les deux boutismes, s390x, SPARC64 et WebAssembly."
+      "Linux, Android, FreeBSD, macOS et Windows."
+      "Android avec son NDK : lié à bionic, exécuté avec les objets du clang du NDK."
+      "L'ARM 32 bits d'avant ARMv7 (ARMv4T, ARMv5TE, ARMv6) sur Linux et Android, exécuté sous QEMU."
+      "Un protecteur de pile et _FORTIFY_SOURCE comme clang les a."
+      "FreeBSD 15 et macOS : comparés à ce que produit clang, pas exécutés ici."
+    ]}
+    {t: "Écosystème" d: "JIT, linker, serveur de langage, SDK, plugins et débogueur." p: [
+      "Un JIT qui compile en mémoire et exécute aussitôt."
+      "Un linker pour les exécutables statiques que RYVEX produit."
+      "Un serveur de langage."
+      "Le SDK, une API C et des plugins de passes chargés à l'exécution."
+      "Un débogueur sur l'interpréteur, et du DWARF pour gdb et LLDB."
+    ]}
+    {t: "Alternative à LLVM" d: "Rust, C, LLVM IR, Java, Kotlin et wasm compilés par RYVEX ; la vitesse du code est le chantier en cours." p: [
+      "Le backend rustc sur x86-64, AArch64, RISC-V, LoongArch64 et PowerPC64 LE, avec des paniques qui déroulent la pile."
+      "Les front-ends C, LLVM IR, Java, Kotlin et wasm."
+      "Les benchmarks face à LLVM, les tests différentiels et les releases."
+      "Trois cibles 32 bits, i686, RISC-V 32 et ARMv7."
+    ] e: [
+      "La vitesse du code généré face à LLVM."
+      "Sur x86-64, le crible des benchmarks de rustc exécute 34,4 millions d'instructions, LLVM 36,5, et prend 1,06 fois le temps de LLVM."
+      "Les conversions décimales en C : de 4,4 à 1,4 fois le temps de clang -O2."
+      "Les multiplications-additions fusionnées, vectorielles comprises : un n-body de 11,56 à 9,36 millions d'instructions avec -march=haswell (clang 7,81)."
+      "Sur i686, les flottants dans les registres XMM : un n-body de 277,3 à 150,5 millions d'instructions (clang 123,3)."
+      "Chaque accès de l'IR dit son alignement ; SPARC64 et MIPS64 font confiance à l'alignement naturel, comme clang : 24 à 26 % de code en moins sur SPARC64."
+      "La réduction de force des boucles à la fin de -O2 : les adresses d'une boucle avancent comme des pointeurs, et son test compare le pointeur de fin."
+      "Un pas d'un n-body, en instructions sous QEMU : de 665 à 630 sur x86-64 (clang 594), de 751 à 716 sur i686 (clang 615), de 567 à 539 sur AArch64 (clang 430), de 559 à 520 sur RISC-V 64 (clang 521), de 1176 à 1152 sur ARMv7 (clang 548) ; les produits de matrices, 2 à 18 % d'instructions en moins."
+      "L'exécution sur de vraies machines Windows et macOS."
+    ]}
   ]
+  feuille_chiffres: [
+    {v: "34,4 M" t: "instructions pour le crible sur x86-64, sous les 36,5 M de LLVM"}
+    {v: "1,06×" t: "le temps de LLVM sur le crible des benchmarks de rustc"}
+    {v: "10 / 10" t: "axes de RYVEX 2.0 sous une première forme, aucun terminé"}
+  ]
+  feuille_bouton: "Voir la feuille de route complète"
   suite_titre: "RYVEX 2.0 : après la phase 6"
-  suite_lead: "On ne reconstruit pas les fondations : RYVEX 2.0 part de ce qui existe. Il renforce l'alternative à LLVM (stabilité, vitesse du code généré, compatibilité avec les toolchains) et ajoute des outils que rend possibles une représentation propre à RYVEX. Les dix axes sont livrés dans une première forme, Build Predictor, Cache Intelligence, ABI Inspector, Auto-Tuning, Differential Testing, Binary Optimizer, Hot Reload, Distributed Compilation, Universal Debugger et Universal Toolchain ; aucun n'est achevé. Chaque carte dit d'où elle part dans le dépôt."
-  suite_depart: "Point de départ"
+  suite_lead: "RYVEX 2.0 part de ce qui existe : il renforce l'alternative à LLVM et ajoute des outils que rend possibles une représentation propre."
   suite: [
-    {t: "RYVEX Cache Intelligence" b: "ryvex-cache : le magasin adressé par le contenu, des targets qui s'autodétruisent" d: "Fait pour ryvex ir build, ryvex cc et le backend rustc : le travail de l'optimiseur et le code machine de chaque fonction sont gardés, sous une clé faite exactement de ce qu'ils lisent, et partagés par les projets d'une même session ; pour le C, aussi le module de chaque unité de traduction, avant et après l'optimiseur, sous la clé de ses tokens préprocessés. Éphémère par défaut ; un cache de session finit avec le terminal, un cache ttl vit 7 jours au plus, dans un budget, balayé au plus une fois par minute par les builds ; ryvex clean le détruit ; une entrée abîmée est un échec de recherche. Le backend rustc partage le même magasin sous le même RYVEX_CACHE, crate par crate : un projet reconstruit après cargo clean réutilise toutes les fonctions, 9,8 s de CPU au lieu de 12,9 s à -O2 sur 4 crates de RYVEX, et l'objet est identique, octet pour octet. Reste à faire : le backend abaisse encore chaque élément d'une crate modifiée ; le partage entre machines ; les fichiers C sont encore préprocessés à chaque build."}
-    {t: "RYVEX Binary Optimizer" b: "Fait pour les exécutables statiques que lie RYVEX, sur chaque architecture Linux : --link-opt laisse de côté les fonctions et données que le point d'entrée n'atteint pas, fusionne les fonctions identiques sauf celles dont l'adresse est prise, et ordonne les fonctions selon le graphe d'appels ou un profil ; ryvex link-opt le fait après l'édition de liens, depuis le code et les relocations que garde --emit-relocs ; des milliers de programmes aléatoires s'exécutent à l'identique, en natif ou sous QEMU" d: "Programmes C aléatoires : 8 % plus petits tels qu'écrits, 25 à 30 % avec leurs fonctions exportées ; les tests C, les programmes Java et Go : rien à retirer. Ensuite : les objets de clang dans l'édition de liens statique, les programmes liés à la libc, Windows et macOS."}
-    {t: "RYVEX Universal Debugger" b: "Lignes, valeurs et cadres d'appel pour les exécutables Linux des 13 cibles ELF : ryvex ir build -g écrit du DWARF dans la classe et l'ordre des octets de chaque exécutable, chaque instruction de l'IR à sa propre adresse, chaque valeur là où son backend l'a mise, le cadre de chaque fonction tel que son prologue le fait ; vérifié avec llvm-dwarfdump, llvm-addr2line et readelf, exécuté sous QEMU, débogué avec gdb sur x86 et avec LLDB par QEMU sur AArch64, RISC-V 64, POWER, s390x, i686, RISC-V 32 et ARMv7, et ses valeurs affichées par gdb-multiarch par QEMU sur LoongArch64, MIPS64 et SPARC64 ; ryvex cc -g écrit le DWARF du C dans les objets des mêmes 13 cibles (lignes, fonctions, variables dans leurs blocs lexicaux et leurs types C avec const, volatile, restrict et les noms des typedefs, les appels que l'optimiseur a incorporés comme sous-programmes incorporés avec les lignes de l'appelée, .debug_frame là où les objets n'ont pas de .eh_frame), et gdb montre sur chacune, sous QEMU ou nativement, ce qu'il montre pour le même programme compilé par clang -g" d: "Les débogueurs affichent les valeurs de l'IR par leur nom (print v7) et montrent chaque appelant dans la pile d'appels ; avec ryvex cc -g, les variables du C dans leurs blocs, la plus intérieure de deux du même nom, et avec l'optimiseur les paramètres et les variables, par des marques dans l'IR qui ne changent pas le code, dans des listes d'emplacements : leur valeur ou optimisées, jamais une autre ; les cadres des appels incorporés dans la pile d'appels, avec leurs paramètres et leurs variables, comme pour clang -O2 ; les variables alignées au-delà du cadre (_Alignas(64)) à l'adresse que le code arrondit quand le programme tourne. Ensuite : le pas à pas et la pile d'appels de ryvex ir build -g dans un débogueur sur LoongArch64, MIPS64 et SPARC64, les flottants que certaines cibles ne décrivent pas, les valeurs du code optimisé que le backend ne garde pas (ses lignes sont approchées), les valeurs à l'entrée d'un appel, Windows, macOS et WebAssembly."}
-    {t: "RYVEX Distributed Compilation" b: "Fait dans une première forme pour ryvex ir build sur toutes les cibles (les ELF de 64 et de 32 bits, macOS, Windows, WebAssembly), essayé sur 127.0.0.1 seulement : ryvex worker --listen ADRESSE compile le code machine des fonctions pour ryvex ir build --workers (ou --jobs N), par lots équilibrés par taille, chacun autonome et vérifié par une empreinte de la version, de l'exécutable, de la cible et du niveau ; le module est lu, vérifié et optimisé là où tourne le build, dans des threads (--jobs N ou les cœurs ; les passes de module comme l'inlining restent sur un seul thread), ce que le cache contient n'est pas envoyé, ce qu'un worker ne rend pas est compilé localement, un worker garde ce qu'il a compilé en mémoire et dans un répertoire borné, balayé et détruit avec un worker éphémère (ryvex worker --cache RÉPERTOIRE ; une entrée abîmée est recompilée), et la sortie est la même, octet pour octet, qu'un build local avec un seul thread (x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7, wasm32, -O0, -O1 et -O2 ; macOS et Windows comparés, pas exécutés)" d: "1 337 fonctions sur une machine partagée et chargée de 4 cœurs, x86-64 : -O0 1,80 s avant, 1,65 s avec 4 threads, 1,55 s avec 2 workers de plus, 0,99 s quand les workers répondent depuis leur cache ; -O2 2,61 s avant, 2,00 s avec 4 threads, rien de plus avec des workers, 1,78 s depuis leur cache. Les threads ne coûtent pas de temps processeur mais donnent bien moins que quatre fois sur cette machine. Ensuite : des machines séparées, l'inlining et l'édition de liens en parallèle, l'authentification."}
-    {t: "RYVEX Build Predictor" b: "ryvex-ir : une empreinte par fonction ; ryvex ir predict" d: "Fait pour ryvex ir build, ryvex cc et le backend rustc : seules les fonctions qu'un changement touche sont recompilées, avec la raison donnée par ryvex ir predict ou --explain (pour le C, aussi les en-têtes et les options -D qui ont changé), et la sortie est identique, octet pour octet, à celle d'un build propre, sur tous les backends : les ELF de 64 et de 32 bits (i686, RISC-V 32, ARMv7), macOS, Windows et WebAssembly, dont les fonctions sont compilées à part des indices du module (43 programmes C vérifiés sur x86-64, AArch64 et RISC-V 64, à -O0 et -O2). 1 337 fonctions de l'IR : 2,4 s, puis 1,2 s après une modification ; sur i686, RISC-V 32, ARMv7, Windows et macOS, qui recompilaient tout le module, 1,1 à 1,3 s au lieu de 1,6 à 2,7 s après une modification ; quand rien ne change, ce que le dernier build a utilisé est lu d'un bloc (770 appels système au lieu de 37 000), à 0,01 à 0,03 s du module entier réutilisé ; 13 fichiers C de 1 813 fonctions à -O2 : 0,63 s de CPU, puis 0,12 s ; dans le backend rustc, RYVEX_EXPLAIN=1 dit pourquoi pour chaque crate, et une modification d'une fonction d'un workspace Cargo de 27 000 lignes coûte 4,8 s au lieu de 6,1 s à -O2 (3,3 s avec -C incremental). Reste à faire : dans le backend rustc, les instances génériques que rustc déplace entre unités de code sont recompilées ; les fonctions sont encore hachées quand rien ne change ; le texte inchangé est encore relu."}
-    {t: "RYVEX Auto-Tuning" b: "Fait pour les cibles Linux : ryvex ir tune essaie des suites de passes sur le programme lui-même, pour tout le module ou une par fonction chaude (--functions), compare chaque exécution à l'interpréteur (en natif ou sous QEMU), écrit une reproduction réduite quand l'une diffère, mesure par le temps ou un compteur de perf_event_open (--measure), et ne garde la plus rapide qu'au-delà du bruit ; ryvex ir build --passes la reprend" d: "Mesuré en x86-64 : 0 % sur bench/loop.ry-ir et sur un programme de fonctions chaudes et froides, 9,6 % sur un crible (en ne l'inlinant pas), 3,1 % par fonction sur un produit de matrices. Ensuite : l'inlining choisi par fonction, les programmes avec entrée ou libc, Windows, macOS et WebAssembly."}
-    {t: "RYVEX ABI Inspector" b: "Fait : ryvex abi explique où vont chaque argument et le résultat sur 17 cibles (14 de 64 bits, i686, RISC-V 32 et ARMv7), et --check exécute ensemble du code de RYVEX et de clang sur Linux (en natif ou sous QEMU) et Windows x86-64 (Wine) ; macOS et Windows sur ARM64 seulement comparés et liés ; les deux écarts trouvés sur AArch64 sont corrigés ; __int128 est placé comme le fait clang sur les cibles de 64 bits ; sur x86-64, les structures packées et celles de plus de 16 octets vont sur la pile là où clang les met ; le long double binary128 est placé comme le fait clang sur RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux (entier dans les registres q, ses agrégats homogènes aussi, une union de lui et d'un long dans une paire paire de registres x), RISC-V 32 et s390x (par référence), et le long double de 80 bits de x87 sur x86-64 et i686 Linux (sur la pile, rendu dans st0) ; les vecteurs de GCC et de clang (vector_size) sont placés comme clang le fait sur x86-64 (registres xmm, et ymm pour ceux de 32 octets avec AVX), AArch64 Linux (registres q et d), Windows x86-64 (par référence, rendus dans xmm0), RISC-V, LoongArch64, MIPS64, s390x, PowerPC64 (jusqu'à 8 octets) et RISC-V 32, et refusés avec une raison là où clang a besoin d'unités vectorielles que RYVEX ne cible pas" d: "Ensuite : de vraies machines macOS et Windows sur ARM64."}
-    {t: "RYVEX Differential Testing" b: "Fait face à LLVM sur Linux, dans la CI : ryvex fuzz --against llvm construit des programmes C aléatoires, définis par construction, avec clang -O0 et -O2 et avec RYVEX -O0 et -O2 (ryvex cc, et l'IR LLVM de clang importé), les exécute en natif ou sous QEMU (l'import de l'IR LLVM sur i686, RISC-V 32 et ARMv7 aussi : 3 000 graines chacune, sans différence), et réduit toute différence ; il a trouvé un bug de champs de bits dans ryvex-c, corrigé" d: "Ensuite : les programmes aléatoires de l'IR en IR LLVM pour llc ; davantage de C (unions, arguments variables, structures par valeur) ; toutes les cibles QEMU de 64 bits dans la CI (i686, RISC-V 32, ARMv7 et RISC-V 64 y sont) ; Windows, macOS et WebAssembly."}
-    {t: "RYVEX Hot Reload" b: "Fait sur x86-64 et AArch64 Linux : ryvex ir jit --watch exécute un programme de l'IR, en C ou en IR LLVM dans le JIT et, quand son fichier change, ne compile que les fonctions dont l'empreinte a changé et les remplace pendant qu'il tourne, par une table d'adresses : une fonction change à son prochain appel, les globales et le tas gardent leurs valeurs, une globale dont la disposition change est refusée (ou réinitialisée avec --reinit), une nouvelle signature reçoit une nouvelle entrée ; ryvex_jit::HotJit pour les intégrateurs" d: "Chaque fonction optimisée seule, sans inlining. AArch64 essayé sous qemu. Ensuite : les autres architectures, les données de la bibliothèque C, les en-têtes d'un fichier C, les programmes à plusieurs threads, un cadre modifié pendant qu'il tourne."}
-    {t: "RYVEX Universal Toolchain" b: "Fait dans une première forme pour le C sur Linux : ryvex cc lit la ligne de commande de GCC et de clang, comme make CC='ryvex cc' ou un lien nommé cc la lui passe : -c, -E, -I, -isystem, -include, -D, -std=, -O0 à -O3, les règles de make (-MMD -MP), @fichier, l'entrée standard, les triplets de --target ; -g écrit du DWARF sur chaque cible ELF de Linux, que gdb et lldb lisent (lignes, variables dans leurs blocs, types qualifiés, pile d'appels ; avec l'optimiseur, les paramètres et les variables dans des listes d'emplacements) ; -fPIC, -fPIE, -shared, -pie et -fvisibility=hidden font des bibliothèques partagées et des exécutables de position sur le Linux de toutes les cibles ELF : x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, et BE en ELFv2 et en ELFv1), s390x, i686, ARMv7, RISC-V 32, MIPS64 (LE et BE) et SPARC64 (table globale des décalages, PLT, aucune relocation du texte), utilisés par des programmes de gcc ou de clang et par dlopen, et inversement (tous sauf x86-64 et AArch64 sous QEMU ; RISC-V 32 et PowerPC64 BE ELFv2, qui n'y ont pas de bibliothèque C, vérifiés par leurs relocations, ld.lld et un programme statique) ; les tableaux de longueur variable et alloca tournent sur les 13 cibles ELF de Linux, et le dérouleur traverse leurs cadres ; les variables locales alignées au-delà de la pile (_Alignas jusqu'à 4096 octets) sont alignées sur les 13, dans ces cadres aussi, et gdb les affiche avec -g ; les avertissements et les options qui ne changent rien sont acceptés ; objets, archives, -l et -Wl vont au compilateur du système, qui lie, et pour une autre architecture à ld.lld ou GNU ld avec la bibliothèque C de la cible sous RYVEX_CROSS_ROOT ; -S et les options inconnues sont refusées par leur nom. Les vecteurs de GCC et de clang (vector_size, et les modes vectoriels du link.h de glibc) ont la disposition, les opérateurs, les indices, les mélanges et les conversions de clang et de GCC ; ceux de 16 octets sont des vecteurs de l'IR, calculés dans les registres de SSE2 sur x86-64 et de NEON sur AArch64 (un saxpy sur v4sf à -O2 passe de 184,8 à 49,6 millions d'instructions sur x86-64, clang 20,8), les autres élément par élément. Avec -msse4.1, -mavx, -mavx2 ou -march=x86-64-v3, désactivés par défaut comme avec clang, le backend x86-64 utilise aussi SSE4.1 (pmulld, pextrd, pinsrd, pblendw, les minimums et maximums de chaque largeur), pshufb, pcmpgtq et les trois opérandes de VEX sur 16 octets : bench/simd_ints.c de 47,4 à 33,1 millions d'instructions à -O2. Ceux de 32 octets (vector_size(32), __m256) sont aussi des vecteurs de l'IR, dans les registres ymm avec -mavx (flottants) et -mavx2 (entiers), passés dans ymm0 à ymm7 comme clang et GCC le font alors, avec vzeroupper avant les appels et les retours, et par moitiés de 16 octets sans AVX ; l'IR de clang de simd_ints.c avec -mavx2 exécute 34,1 millions d'instructions au lieu de 38,2. zlib 1.4 (sa bibliothèque partagée aussi), Lua 5.4.9, GNU sed 4.9 (configure d'autoconf, make check) et SQLite 3.55 se construisent avec et passent leurs propres tests, comme avec gcc, et minigzip écrit les mêmes octets ; CMake configure et construit un projet, Meson 1.12 construit pixman 0.46, dont les 35 tests passent. __GNUC__ n'est pas défini, par choix" d: "Ensuite : le code indépendant de la position sur macOS, Windows et WebAssembly, les tableaux de longueur variable sur Windows et WebAssembly, -S, -g sur macOS, Windows et WebAssembly, C23, les fonctionnalités de compilation de CMake, macOS et Windows comme hôtes, le serveur de langage dans les éditeurs, une installation simple."}
+    {t: "RYVEX Build Predictor" r: "Seules les fonctions qu'un changement touche sont recompilées." f: [
+      "Fait pour ryvex ir build, ryvex cc et le backend rustc."
+      "ryvex ir predict et --explain disent pourquoi une fonction est recompilée."
+      "Le résultat est identique, octet pour octet, à une compilation propre, sur chaque backend."
+      "1 337 fonctions de l'IR : 2,4 s, puis 1,2 s après une modification."
+      "Une modification dans un workspace Cargo de 27 000 lignes : 4,8 s au lieu de 6,1 s en -O2."
+    ] x: [
+      "Dans le backend rustc, les instances génériques que rustc déplace entre unités de code sont recompilées."
+      "Les fonctions sont encore hachées quand rien n'a changé, et le texte inchangé est relu."
+    ]}
+    {t: "RYVEX Cache Intelligence" r: "Le travail de chaque fonction, gardé et partagé, dans des caches qui s'autodétruisent." f: [
+      "Fait pour ryvex ir build, ryvex cc et le backend rustc : chaque fonction a pour clé exactement ce qu'elle lit."
+      "Éphémère par défaut : un cache de session finit avec le terminal, un cache ttl vit 7 jours au plus."
+      "Après cargo clean : 9,8 s de CPU au lieu de 12,9 s en -O2, et le même objet, octet pour octet."
+    ] x: [
+      "Le backend rustc abaisse encore chaque élément d'une crate qui a changé."
+      "Le partage entre machines."
+      "Les fichiers C sont encore prétraités à chaque compilation."
+    ]}
+    {t: "RYVEX ABI Inspector" r: "Où va chaque argument, vérifié face à clang." f: [
+      "ryvex abi explique où vont chaque argument et le résultat, sur 17 cibles."
+      "--check exécute ensemble du code de RYVEX et de clang sur Linux et sur Windows x86-64 sous Wine."
+      "Les deux différences AArch64 qu'il a trouvées sont corrigées."
+      "__int128, le long double de 128 ou 80 bits et les vecteurs de GCC et clang sont placés comme clang les place, cible par cible."
+    ] x: [
+      "De vraies machines macOS et Windows sur ARM64."
+      "Le long double double-double de PowerPC64."
+      "Les vecteurs sur i686, ARMv7 et SPARC64."
+    ]}
+    {t: "RYVEX Auto-Tuning" r: "Des pipelines de passes essayés sur le programme lui-même." f: [
+      "ryvex ir tune essaie des pipelines pour tout le module ou pour chaque fonction chaude, sur les cibles Linux."
+      "Chaque exécution est vérifiée contre l'interpréteur ; une différence donne une reproduction réduite."
+      "Le plus rapide n'est gardé qu'au-delà du bruit, et ryvex ir build --passes le réutilise."
+      "Sur x86-64 : 9,6 % sur un crible, 3,1 % par fonction sur un produit de matrices."
+    ] x: [
+      "L'inlining choisi par fonction."
+      "Les programmes avec entrée ou libc."
+      "Windows, macOS et WebAssembly."
+    ]}
+    {t: "RYVEX Differential Testing" r: "Des programmes C aléatoires, compilés par clang et par RYVEX, doivent afficher la même chose." f: [
+      "ryvex fuzz --against llvm compile des programmes C aléatoires avec clang et avec RYVEX, en -O0 et -O2, en CI."
+      "L'import de LLVM IR sur i686, RISC-V 32 et ARMv7 aussi : 3 000 graines chacun, aucune différence."
+      "Il a trouvé un bug de champs de bits dans ryvex-c, corrigé."
+    ] x: [
+      "Les programmes aléatoires de l'IR en LLVM IR pour llc."
+      "Plus de C : unions, arguments variables, structures par valeur."
+      "Toutes les cibles QEMU 64 bits en CI ; Windows, macOS et WebAssembly."
+    ]}
+    {t: "RYVEX Binary Optimizer" r: "Des exécutables statiques élagués, repliés et ordonnés." f: [
+      "--link-opt, pour les exécutables statiques que RYVEX lie sur chaque architecture Linux."
+      "Il laisse de côté ce que l'entrée n'atteint pas, replie les fonctions identiques et les ordonne par le graphe d'appels ou un profil."
+      "ryvex link-opt le fait après l'édition de liens ; des milliers de programmes aléatoires s'exécutent de même."
+      "Programmes C aléatoires : 8 % plus petits tels quels, 25 à 30 % avec leurs fonctions exportées."
+    ] x: [
+      "Les objets de clang dans l'édition de liens statique."
+      "Les programmes liés à la libc."
+      "Windows et macOS."
+    ]}
+    {t: "RYVEX Hot Reload" r: "Un programme en cours d'exécution prend les fonctions qui ont changé." f: [
+      "Sur Linux x86-64 et AArch64 : ryvex ir jit --watch exécute un programme de l'IR, en C ou en LLVM IR."
+      "Quand son fichier change, seules les fonctions modifiées sont compilées et remplacées pendant qu'il tourne."
+      "Les globales et le tas gardent leurs valeurs ; ryvex_jit::HotJit pour qui l'embarque."
+    ] x: [
+      "Les autres architectures."
+      "Les données de la bibliothèque C, les en-têtes d'un fichier C."
+      "Les programmes à plusieurs threads, un cadre modifié pendant qu'il s'exécute."
+    ]}
+    {t: "RYVEX Distributed Compilation" r: "Des workers compilent les fonctions ; le résultat ne change pas." f: [
+      "ryvex worker compile le code machine des fonctions pour ryvex ir build --workers, sur chaque cible."
+      "Le résultat est identique, octet pour octet, à une compilation locale sur un seul thread."
+      "1 337 fonctions en -O0, sur une machine chargée à 4 cœurs : 1,80 s, 1,65 s avec 4 threads, 1,55 s avec 2 workers de plus, 0,99 s depuis leur cache."
+    ] x: [
+      "Des machines séparées : seul 127.0.0.1 a été essayé."
+      "L'inlining et l'édition de liens en parallèle."
+      "L'authentification et le chiffrement entre machines."
+    ]}
+    {t: "RYVEX Universal Debugger" r: "Lignes, valeurs et cadres pour gdb et LLDB, sur 13 cibles." f: [
+      "ryvex ir build -g : lignes, valeurs et cadres d'appel pour les exécutables Linux des 13 cibles ELF."
+      "ryvex cc -g : les variables du C dans leurs blocs, leurs types et les appels inlinés ; avec l'optimiseur, des listes de localisations."
+      "gdb montre ce qu'il montre pour le même programme compilé par clang -g."
+    ] x: [
+      "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64."
+      "Les valeurs du code optimisé que le backend ne garde pas, et celles à l'entrée d'un appel."
+      "Windows, macOS et WebAssembly."
+    ]}
+    {t: "RYVEX Universal Toolchain" r: "ryvex cc prend la place de gcc et de clang dans une compilation." f: [
+      "ryvex cc lit la ligne de commande de GCC et de clang : make CC='ryvex cc' compile un projet."
+      "Des bibliothèques partagées et des exécutables indépendants de la position sur les 13 cibles ELF de Linux."
+      "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
+      "zlib, Lua, GNU sed, SQLite et pixman se compilent et passent leurs propres tests ; CMake et Meson fonctionnent avec lui."
+    ] x: [
+      "-S et C23."
+      "Le code indépendant de la position et -g sur macOS, Windows et WebAssembly."
+      "macOS et Windows comme hôtes, le serveur de langage dans les éditeurs, une installation simple."
+    ]}
+  ]
+  feuille_page_titre: "Feuille de route"
+  feuille_page_lead: "Où en est RYVEX : les six phases, les dix axes de RYVEX 2.0 et les prochaines étapes. Chaque chiffre vient des mesures du projet."
+  feuille_maj: "Mise à jour le 21 décembre 2026"
+  feuille_sommaire: "Sur cette page"
+  feuille_phases_titre: "Les six phases"
+  feuille_suite_lead: "Chaque axe est livré sous une première forme. Voici ce qu'il fait aujourd'hui, et ce qui reste."
+  feuille_fait: "Fait"
+  feuille_reste: "Reste"
+  etapes_titre: "Prochaines étapes"
+  etapes_lead: "Ce qui reste à faire, tel que le projet l'énonce."
+  etapes: [
+    {t: "La vitesse du code généré" d: "L'écart qui reste sur un pas d'un n-body, en instructions sous QEMU : 630 contre 594 pour clang sur x86-64, 716 contre 615 sur i686, 539 contre 430 sur AArch64 et 1152 contre 548 sur ARMv7 ; RISC-V 64 est à égalité, 520 contre 521."}
+    {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
+    {t: "La compilation entre machines" d: "Seul 127.0.0.1 a été essayé : des machines séparées, l'authentification et le chiffrement."}
+    {t: "ryvex cc" d: "-S, C23, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
+    {t: "Le débogage" d: "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64 ; Windows, macOS et WebAssembly."}
+    {t: "Les compilations incrémentales" d: "Un cache partagé entre machines, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
+    {t: "Les tests face à LLVM" d: "Les programmes aléatoires de l'IR passés par llc, plus de C, et toutes les cibles QEMU 64 bits en CI."}
   ]
   principes_eyebrow: "Verrouillés dès le départ"
   principes_titre: "Principes technologiques."
@@ -505,14 +815,14 @@ fr = {
   mesure_citation: "LLVM possède un écosystème considérable : RYVEX se mesurera à lui honnêtement, avec des benchmarks indépendants."
   famille_eyebrow: "Fait dans la famille"
   famille_titre: "Ce site applique ce qu'il annonce."
-  famille_lead: "Écrit en Rythme, servi par Facile, publié sur GitHub Pages : aucune ligne de JavaScript écrite à la main."
+  famille_lead: "Écrit en Rythme et servi par Facile : aucune ligne de JavaScript écrite à la main."
   famille: [
-    {t: "Rythme" d: "Le langage dans lequel chaque page de ce site est écrite." u: "https://github.com/maxlestage/Rythme"}
-    {t: "Facile" d: "Le framework web qui le sert, du serveur aux îlots WebAssembly." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "Le buildpack de la famille, pour Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "Rythme" d: "Le langage dans lequel chaque page de ce site est écrite."}
+    {t: "Facile" d: "Le framework web qui le sert, du serveur aux îlots WebAssembly."}
+    {t: "RYFORGE" d: "Le buildpack de la famille, pour Heroku."}
   ]
   fin_titre: "La nouvelle génération de technologie de compilation."
-  fin_lead: "RYVEX se construit au grand jour. Suivez le projet, et installez ce site comme une application pour le garder sous la main."
+  fin_lead: "RYVEX avance commit après commit, mesuré face à LLVM. Installez ce site comme une application pour le garder sous la main."
   installer: "Installer l'application"
   installer_aide: "Sur iPhone : Partager → Sur l'écran d'accueil. Sur Android : menu → Installer l'application."
   pied_texte: "Infrastructure de compilation native en Rust. Une nouvelle génération de technologie de compilation."
@@ -524,32 +834,30 @@ fr = {
   pied_legal: "Légal"
   pied_principes: "Principes"
   pied_mesure: "Mesurer"
-  pied_source: "Code source de ce site"
-  pied_signaler: "Signaler un problème"
   pied_plan: "Plan du site"
-  pied_flux: "Flux des commits"
   pied_rust: "Le langage Rust"
   pied_mentions: "Mentions légales"
   pied_confidentialite: "Confidentialité"
   pied_licence: "Licence : propriétaire"
   pied_statut: "Phase 6 · Alternative à LLVM"
-  pied_fait: "Écrit en Rythme · servi par Facile · publié sur GitHub Pages"
+  pied_fait: "Écrit en Rythme · servi par Facile"
   pied_garanties: ["Aucun cookie" "Aucun traceur" "Aucune publicité" "Fonctionne hors ligne"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Tous droits réservés."
+  pied_credit: "Conçu et développé par Maxime Nathan Lestage"
   haut: "Haut de page"
   mentions_titre: "Mentions légales"
   mentions: [
-    {h: "Éditeur" p: "Ce site présente RYVEX, un projet d'infrastructure de compilation développé par Maxime Nathan Lestage. Son code source, celui du site compris, est sur GitHub : github.com/maxlestage/RYVEX."}
+    {h: "Éditeur" p: "Ce site présente RYVEX, un projet d'infrastructure de compilation développé par Maxime Nathan Lestage, qui le publie. Courriel :" courriel: true}
     {h: "Hébergement" p: "Le site est publié sur GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, États-Unis)."}
-    {h: "Propriété intellectuelle" p: "RYVEX, son code source, ses textes, son logo et son nom appartiennent à leur auteur et sont couverts par une licence propriétaire : tous droits réservés. Les utiliser, les copier, les modifier ou les distribuer demande l'autorisation écrite de l'auteur. Les noms et marques cités (Rust, LLVM, Clang, GCC, GitHub...) appartiennent à leurs propriétaires."}
-    {h: "Contact" p: "Pour toute question, ouvrez une demande sur le dépôt du projet."}
+    {h: "Propriété intellectuelle" id: "licence" p: "RYVEX, son code source, ses textes, son logo et son nom appartiennent à leur auteur et sont couverts par une licence propriétaire : tous droits réservés. Les utiliser, les copier, les modifier ou les distribuer demande l'autorisation écrite de l'auteur. Les noms et marques cités (Rust, LLVM, Clang, GCC...) appartiennent à leurs propriétaires."}
+    {h: "Contact" p: "Pour toute question, écrivez à l'éditeur, Maxime Nathan Lestage :" courriel: true}
   ]
   vie_privee_titre: "Confidentialité"
   vie_privee: [
     {h: "Ce que ce site ne fait pas" p: "Pas de publicité, pas de traceur, pas de mesure d'audience, pas de cookie. Les styles, les scripts et les polices viennent tous de ce site : votre navigateur ne contacte aucun autre domaine pour l'afficher."}
     {h: "Les journaux du serveur" p: "Comme tout serveur web, celui-ci peut écrire dans ses journaux techniques l'adresse, le chemin et l'heure des requêtes, pour la sécurité (limite de débit, pare-feu). Ils ne servent qu'à cela."}
     {h: "Le stockage du navigateur" p: "Pour fonctionner hors ligne, l'application installée garde les pages et les fichiers du site dans le cache de votre navigateur. Ils restent sur votre appareil, et vous pouvez les supprimer depuis les réglages de votre navigateur."}
-    {h: "Vos droits" p: "Vous pouvez demander l'accès, la rectification ou la suppression des données qui vous concernent, conformément au RGPD, en ouvrant une demande sur le dépôt."}
+    {h: "Vos droits" p: "Vous pouvez demander l'accès, la rectification ou la suppression des données qui vous concernent, conformément au RGPD, en écrivant à l'éditeur, Maxime Nathan Lestage :" courriel: true}
   ]
   introuvable_titre: "Cette page ne compile pas."
   introuvable_texte: "error[E404] : aucune page à cette adresse. L'optimiseur a dû l'éliminer comme code mort."
@@ -563,7 +871,7 @@ es = {
   locale: "es_ES"
   nom_langue: "Español"
   titre: "RYVEX — La infraestructura de compilación de nueva generación"
-  description: "RYVEX es una infraestructura de compilación nativa en Rust, diseñada para convertirse en una alternativa seria a LLVM: una IR propia, un optimizador adaptativo y backends modulares para nueve arquitecturas, de x86-64 y ARM64 a WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX es una infraestructura de compilación nativa en Rust, diseñada para convertirse en una alternativa seria a LLVM: una IR propia, un optimizador adaptativo y backends modulares para doce arquitecturas, de x86-64 y ARM64 a WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Ir al contenido"
   menu: "Menú"
   fermer: "Cerrar"
@@ -581,11 +889,10 @@ es = {
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "Una infraestructura de compilación completa, escrita íntegramente en Rust, que compila muchos lenguajes para muchos procesadores, con optimizaciones avanzadas, una compilación rápida y una arquitectura modular."
   cta_architecture: "Explorar la arquitectura"
-  cta_github: "Seguir en GitHub"
   defiler: "Desplazar"
   chiffres: [
     {n: 6 t: "objetivos fundamentales"}
-    {n: 9 t: "arquitecturas con un backend hoy"}
+    {n: 12 t: "arquitecturas con un backend hoy"}
     {n: 10 t: "herramientas del ecosistema"}
     {n: 0 t: "líneas de C o C++ en el núcleo"}
   ]
@@ -612,7 +919,7 @@ es = {
   archi_titre: "Componentes independientes, un solo pipeline."
   archi_lead: "El código fuente atraviesa cuatro motores, cada uno sustituible, antes de convertirse en código máquina para el destino que elijas."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Go · Swift · Java · Kotlin · Zig · WebAssembly · lenguajes personalizados"
+  couche_frontends_d: "Rust · C · LLVM IR (C++, Swift) · Java · Kotlin · WebAssembly (Go) · lenguajes personalizados mediante el SDK"
   couche_ir: "RYVEX IR"
   couche_ir_d: "Una representación intermedia propia"
   couche_opt: "Motor de optimización"
@@ -643,18 +950,18 @@ es = {
   cibles_titre: "Arquitecturas de destino"
   cibles_colonnes: ["Arquitectura" "Sistemas hoy"]
   cibles: [
-    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "prio"}
-    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "prevu"}
-    {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
-    {t: "s390x" s: "Linux" k: "prevu"}
-    {t: "SPARC64" s: "Linux" k: "prevu"}
-    {t: "x86 de 32 bits (i686)" s: "Linux · Android" k: "prevu"}
-    {t: "RISC-V de 32 bits" s: "Linux" k: "prevu"}
-    {t: "ARM de 32 bits (ARMv7)" s: "Linux · Android" k: "prevu"}
-    {t: "WebAssembly" s: "Módulos .wasm" k: "prevu"}
+    {t: "x86-64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "ARM64" s: "Linux · Android · FreeBSD · macOS · Windows" k: "majeure"}
+    {t: "RISC-V 64" s: "Linux · Android · FreeBSD" k: "active"}
+    {t: "LoongArch64" s: "Linux" k: "active"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "active"}
+    {t: "MIPS64 LE · BE" s: "Linux" k: "active"}
+    {t: "s390x" s: "Linux" k: "active"}
+    {t: "SPARC64" s: "Linux" k: "active"}
+    {t: "x86 de 32 bits (i686)" s: "Linux · Android" k: "active"}
+    {t: "RISC-V de 32 bits" s: "Linux" k: "active"}
+    {t: "ARM de 32 bits (ARMv4T a ARMv7)" s: "Linux · Android" k: "active"}
+    {t: "WebAssembly" s: "Módulos .wasm" k: "active"}
     {t: "Otras arquitecturas" s: "Plugins" k: "plugin"}
   ]
   passes_eyebrow: "El optimizador trabajando"
@@ -726,32 +1033,182 @@ es = {
   ]
   feuille_eyebrow: "Hoja de ruta"
   feuille_titre: "Seis fases, de la fundación a la alternativa."
-  feuille_lead: "El desarrollo se organiza en seis fases. Las cinco primeras están hechas; la sexta está en curso, y después vendrá RYVEX 2.0."
+  feuille_lead: "Cinco fases están hechas; la sexta, la alternativa a LLVM, está en curso. Los diez ejes de RYVEX 2.0 existen en una primera forma; ninguno está terminado."
+  phase_mot: "Fase"
   en_cours: "En curso"
   a_venir: "Próximamente"
   fait: "Hecha"
   phases: [
-    {t: "Fundación" d: "Arquitectura Rust, sistema de crates, IR propia, CLI y sistema de pruebas."}
-    {t: "Primer compilador" d: "Frontend mínimo, generación de código x86-64 y primeros ejecutables nativos."}
-    {t: "Optimizador" d: "Pasadas sobre la forma SSA: constantes, código muerto, numeración de valores, análisis de alias, código invariante de bucles, comprobaciones de límites que un bucle ya hace, desenrollado e inlining."}
-    {t: "Multiplataforma" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 y WebAssembly; Linux, Android, FreeBSD, macOS y Windows; backends ampliables. Android en ARM64, x86-64 y RISC-V 64 con su NDK: C, e IR de LLVM en ARM64, x86-64, ARMv7 e i686, enlazados contra bionic, ejecutados frente a los objetos del clang del NDK, long double de 128 bits y variables locales de hilo como las tiene clang (emuladas por debajo del nivel de API 29, las de ELF desde él); ARMv7 (armeabi-v7a, los flotantes pasados en los registros enteros como lo quiere softfp) e i686 también, variables locales de hilo incluidas, emuladas por debajo del nivel de API 29 y las de ELF desde él. El ARM de 32 bits anterior a ARMv7 como clang lee sus tripletes, en Linux y Android: arm-linux-gnueabi y arm-linux-androideabi son ARMv4T sin VFP, cuyos flotantes calcula el ABI de ejecución de ARM, armv5te ARMv5TE, armv6 y arm-linux-gnueabihf ARMv6 y ARMv6KZ con VFPv2, los atributos de construcción de los objetos de clang, ejecutados bajo qemu en un procesador de cada versión. Un protector de pila como el de clang (-fstack-protector, -strong, -all) en Linux y Android para x86-64, i686, ARM64, RISC-V 64 y ARMv7, para C y para los ssp, sspstrong y sspreq del IR de LLVM de clang: las mismas funciones protegidas, también tras el inlining, el canario leído donde lo guarda la biblioteca C. _FORTIFY_SOURCE como lo tiene clang, con las cabeceras de bionic, de glibc y de macOS: los tamaños de los objetos, las funciones de comprobación de la biblioteca C, las sobrecargas de clang con pass_object_size, enable_if y diagnose_if; los mismos programas, los mismos desbordamientos detenidos y las mismas llamadas rechazadas que los del clang del NDK y de clang con glibc. FreeBSD 15 en x86-64 y ARM64 con su sistema base: C e IR de LLVM enlazados por ld.lld contra su biblioteca C, con su cabecera, su intérprete y sus notas, comparados con los ejecutables de clang pero no ejecutados aquí; las convenciones de llamada se ejecutan en Linux frente a los objetos de clang para FreeBSD. En macOS, las excepciones de C++ reciben las tablas de desenrollado que escribe clang (compact unwind, eh_frame, gcc_except_tab), comparadas con las de clang y enlazadas por ld64.lld, aún no ejecutadas en un Mac."}
-    {t: "Ecosistema" d: "JIT, SDK, plugins, enlazador, depurador e integración con los IDE."}
-    {t: "Alternativa a LLVM" d: "Hechos: el backend de rustc en cinco arquitecturas, con pánicos que desenrollan la pila; los front-ends de C, LLVM IR, Java (sus hilos, ejecutores, ForkJoinPool, CompletableFuture, streams paralelos, ArrayBlockingQueue y referencias débiles en diez objetivos Linux: x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE y BE, s390x, MIPS64 en los dos órdenes de bytes y SPARC64, todos salvo x86-64 probados solo bajo QEMU; sus programas sin hilos, los de las clases del JDK, del recolector y en Kotlin en x86-64 y los big-endian s390x, PowerPC64 BE y SPARC64, diez de ellos en los diez), Kotlin y wasm; los benchmarks contra LLVM; las pruebas diferenciales; tres objetivos de 32 bits, i686, RISC-V 32 y ARMv7 (programas de la IR de RYVEX, C e IR LLVM). Quedan: la velocidad del código generado (empezada: división por una constante, lea, inmediatos guardados directamente en memoria, constantes recalculadas en lugar de guardadas en memoria; unas conversiones decimales en x86-64 tardan ahora 1,4 veces el tiempo de clang -O2, ya no 4,4; la división por una constante también en los otros backends Linux; bucles y saltos alineados en x86-64, la criba de los benchmarks de rustc pasa de 1,39 a 1,27 veces el tiempo de LLVM; después saltos de un byte donde alcanzan y los bloques fríos fuera de los bucles, la criba de 1,31 a 1,22 veces el tiempo de LLVM y un código un 6,5 % más pequeño; después la misma disposición en AArch64 y la rotación de bucles, la criba ejecutando un tercio menos de instrucciones en AArch64, 1,03 veces la cuenta de LLVM en lugar de 1,52 bajo QEMU, y un 29 % menos en x86-64, donde su tiempo no cambia; después un análisis de alias, la criba que releía su vector en cada vuelta ejecutando una quinta parte menos de instrucciones en x86-64 y AArch64; después las comprobaciones de límites que un bucle ya hace y las lecturas y escrituras en una base más un índice, la criba en la cuenta de LLVM en x86-64, 36,3 millones de instrucciones frente a 36,5, y un 39 % por debajo en AArch64; después las lecturas a través de las uniones del grafo, la criba ejecutada tres veces en la cuenta de LLVM en x86-64, 110,9 millones de instrucciones frente a 111,0, y un 39 % por debajo en AArch64; después los saltos dejados donde caen por defecto, sin relleno lejos de las fronteras de 32 bytes, como en LLVM, la criba ejecutada una vez por debajo de la cuenta de LLVM en x86-64, 34,4 millones de instrucciones frente a 36,5, y su tiempo de 1,12 a 1,06 veces el de LLVM), máquinas Windows y macOS reales."}
+    {t: "Fundación" d: "Crates de Rust, la IR de RYVEX, la CLI y las pruebas." p: [
+      "Un workspace de crates de Rust, sin ninguna dependencia externa."
+      "La IR de RYVEX: forma SSA, un formato de texto, un verificador y un intérprete de referencia."
+      "El comando ryvex y el sistema de pruebas."
+    ]}
+    {t: "Primer compilador" d: "La generación de código x86-64 y los primeros ejecutables nativos." p: [
+      "Un primer front-end y la generación de código x86-64."
+      "Los primeros ejecutables nativos."
+      "Desde entonces, cada backend se prueba contra el intérprete."
+    ]}
+    {t: "Optimizador" d: "Pasadas sobre la forma SSA, en -O1 y -O2." p: [
+      "-O1: simplificación del grafo, mem2reg, plegado de constantes, estrechamiento a 32 bits y código muerto."
+      "-O2 añade SCCP, la numeración de valores, el código invariante de bucles, las comprobaciones de límites que un bucle ya hace, el desenrollado, la rotación de bucles, el inlining y las globales muertas; al final, la reducción de fuerza de bucles."
+      "Un análisis de alias, y las reglas de tipos de C, activas por defecto como con clang."
+    ]}
+    {t: "Multiplataforma" d: "Ocho arquitecturas más; Linux, Android, FreeBSD, macOS y Windows." p: [
+      "Backends para AArch64, RISC-V 64, LoongArch64, PowerPC64 y MIPS64 en ambos órdenes de bytes, s390x, SPARC64 y WebAssembly."
+      "Linux, Android, FreeBSD, macOS y Windows."
+      "Android con su NDK: enlazado con bionic, ejecutado con los objetos del clang del NDK."
+      "El ARM de 32 bits anterior a ARMv7 (ARMv4T, ARMv5TE, ARMv6) en Linux y Android, ejecutado bajo QEMU."
+      "Un protector de pila y _FORTIFY_SOURCE como los tiene clang."
+      "FreeBSD 15 y macOS: comparados con lo que produce clang, no ejecutados aquí."
+    ]}
+    {t: "Ecosistema" d: "JIT, enlazador, servidor de lenguaje, SDK, plugins y depurador." p: [
+      "Un JIT que compila en memoria y ejecuta enseguida."
+      "Un enlazador para los ejecutables estáticos que produce RYVEX."
+      "Un servidor de lenguaje."
+      "El SDK, una API de C y plugins de pasadas cargados en ejecución."
+      "Un depurador sobre el intérprete, y DWARF para gdb y LLDB."
+    ]}
+    {t: "Alternativa a LLVM" d: "Rust, C, LLVM IR, Java, Kotlin y wasm compilados por RYVEX; la velocidad del código es el trabajo en curso." p: [
+      "El backend de rustc en x86-64, AArch64, RISC-V, LoongArch64 y PowerPC64 LE, con pánicos que desenrollan la pila."
+      "Los front-ends de C, LLVM IR, Java, Kotlin y wasm."
+      "Los benchmarks frente a LLVM, las pruebas diferenciales y las releases."
+      "Tres destinos de 32 bits, i686, RISC-V 32 y ARMv7."
+    ] e: [
+      "La velocidad del código generado frente a LLVM."
+      "En x86-64, la criba de los benchmarks de rustc ejecuta 34,4 millones de instrucciones, LLVM 36,5, y tarda 1,06 veces el tiempo de LLVM."
+      "Las conversiones decimales en C: de 4,4 a 1,4 veces el tiempo de clang -O2."
+      "Las multiplicaciones-sumas fusionadas, vectoriales incluidas: un n-body de 11,56 a 9,36 millones de instrucciones con -march=haswell (clang 7,81)."
+      "En i686, los flotantes en los registros XMM: un n-body de 277,3 a 150,5 millones de instrucciones (clang 123,3)."
+      "Cada acceso de la IR dice su alineación; SPARC64 y MIPS64 confían en la alineación natural, como clang: entre un 24 y un 26 % menos de código en SPARC64."
+      "La reducción de fuerza de bucles al final de -O2: las direcciones de un bucle avanzan como punteros, y su test compara el puntero final."
+      "Un paso de un n-body, en instrucciones bajo QEMU: de 665 a 630 en x86-64 (clang 594), de 751 a 716 en i686 (clang 615), de 567 a 539 en AArch64 (clang 430), de 559 a 520 en RISC-V 64 (clang 521), de 1176 a 1152 en ARMv7 (clang 548); los productos de matrices, entre un 2 y un 18 % menos de instrucciones."
+      "La ejecución en máquinas Windows y macOS reales."
+    ]}
   ]
+  feuille_chiffres: [
+    {v: "34,4 M" t: "instrucciones para la criba en x86-64, por debajo de los 36,5 M de LLVM"}
+    {v: "1,06×" t: "el tiempo de LLVM en la criba de los benchmarks de rustc"}
+    {v: "10 / 10" t: "ejes de RYVEX 2.0 en una primera forma, ninguno terminado"}
+  ]
+  feuille_bouton: "Ver la hoja de ruta completa"
   suite_titre: "RYVEX 2.0: después de la fase 6"
-  suite_lead: "No se reconstruyen los cimientos: RYVEX 2.0 parte de lo que existe. Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado, compatibilidad con las toolchains) y añade herramientas que hace posibles una representación propia. Los diez ejes están entregados en una primera forma, Build Predictor, Cache Intelligence, ABI Inspector, Auto-Tuning, Differential Testing, Binary Optimizer, Hot Reload, Distributed Compilation, Universal Debugger y Universal Toolchain; ninguno está acabado. Cada tarjeta dice de dónde parte en el repositorio."
-  suite_depart: "Punto de partida"
+  suite_lead: "RYVEX 2.0 parte de lo que existe: refuerza la alternativa a LLVM y añade herramientas que hace posibles una representación propia."
   suite: [
-    {t: "RYVEX Cache Intelligence" b: "ryvex-cache: el almacén direccionado por contenido, targets que se autodestruyen" d: "Hecho para ryvex ir build, ryvex cc y el backend de rustc: el trabajo del optimizador y el código máquina de cada función se guardan, con una clave hecha exactamente de lo que leen, y se comparten entre los proyectos de una misma sesión; para C, también el módulo de cada unidad de traducción, antes y después del optimizador, con la clave de sus tokens preprocesados. Efímero por defecto; una caché de sesión termina con el terminal, una caché ttl vive 7 días como máximo, dentro de un presupuesto, barrida como mucho una vez por minuto por los builds; ryvex clean la destruye; una entrada dañada es un fallo de búsqueda. El backend de rustc comparte el mismo almacén con el mismo RYVEX_CACHE, crate por crate: un proyecto reconstruido tras cargo clean reutiliza todas las funciones, 9,8 s de CPU en lugar de 12,9 s en -O2 en 4 crates de RYVEX, y el objeto es idéntico, byte a byte. Queda por hacer: el backend aún vuelve a bajar cada elemento de una crate modificada; compartir entre máquinas; los archivos C se siguen preprocesando en cada build."}
-    {t: "RYVEX Binary Optimizer" b: "Hecho para los ejecutables estáticos que enlaza RYVEX, en cada arquitectura Linux: --link-opt deja fuera las funciones y los datos que el punto de entrada no alcanza, fusiona las funciones idénticas salvo aquellas cuya dirección se toma, y ordena las funciones según el grafo de llamadas o un perfil; ryvex link-opt lo hace después del enlazado, desde el código y las reubicaciones que guarda --emit-relocs; miles de programas aleatorios se ejecutan igual, de forma nativa o bajo QEMU" d: "Programas C aleatorios: un 8 % más pequeños tal como están escritos, del 25 al 30 % con sus funciones exportadas; los tests C, los programas Java y Go: nada que quitar. Después: los objetos de clang en el enlazado estático, los programas enlazados con la libc, Windows y macOS."}
-    {t: "RYVEX Universal Debugger" b: "Líneas, valores y marcos de llamada para los ejecutables Linux de los 13 objetivos ELF: ryvex ir build -g escribe DWARF en la clase y el orden de bytes de cada ejecutable, cada instrucción de la IR en su propia dirección, cada valor donde su backend lo puso, el marco de cada función tal como lo hace su prólogo; comprobado con llvm-dwarfdump, llvm-addr2line y readelf, ejecutado bajo QEMU, depurado con gdb en x86 y con LLDB a través de QEMU en AArch64, RISC-V 64, POWER, s390x, i686, RISC-V 32 y ARMv7, y sus valores mostrados por gdb-multiarch a través de QEMU en LoongArch64, MIPS64 y SPARC64; ryvex cc -g escribe el DWARF de C en los objetos de los mismos 13 objetivos (líneas, funciones, variables en sus bloques léxicos y sus tipos C con const, volatile, restrict y los nombres de los typedefs, las llamadas que el optimizador incorporó como subprogramas incorporados con las líneas de la función llamada, .debug_frame donde los objetos no tienen .eh_frame), y gdb muestra en cada uno, bajo QEMU o de forma nativa, lo que muestra para el mismo programa compilado por clang -g" d: "Los depuradores muestran los valores de la IR por su nombre (print v7) y cada llamador en la pila de llamadas; con ryvex cc -g, las variables de C en sus bloques, la más interior de dos del mismo nombre, y con el optimizador los parámetros y las variables, mediante marcas en la IR que no cambian el código, en listas de ubicaciones: su valor u optimizadas, nunca otro; los marcos de las llamadas incorporadas en la pila de llamadas, con sus parámetros y variables, como para clang -O2; las variables alineadas más allá del marco (_Alignas(64)) en la dirección que el código redondea cuando el programa se ejecuta. Después: el paso a paso y la pila de llamadas de ryvex ir build -g en un depurador en LoongArch64, MIPS64 y SPARC64, los flotantes que algunos objetivos no describen, los valores del código optimizado que el backend no guarda (sus líneas son aproximadas), los valores a la entrada de una llamada, Windows, macOS y WebAssembly."}
-    {t: "RYVEX Distributed Compilation" b: "Hecho en una primera forma para ryvex ir build en todos los objetivos (los ELF de 64 y de 32 bits, macOS, Windows, WebAssembly), probado solo en 127.0.0.1: ryvex worker --listen DIRECCIÓN compila el código máquina de las funciones para ryvex ir build --workers (o --jobs N), en lotes equilibrados por tamaño, cada uno autónomo y comprobado por una huella de la versión, del ejecutable, del objetivo y del nivel; el módulo se lee, se verifica y se optimiza donde corre el build, en hilos (--jobs N o los núcleos; las pasadas de módulo como el inlining se quedan en un solo hilo), lo que la caché guarda no se envía, lo que un worker no devuelve se compila localmente, un worker guarda lo que compiló en memoria y en un directorio acotado, barrido y destruido con un worker efímero (ryvex worker --cache DIRECTORIO; una entrada dañada se compila de nuevo), y la salida es la misma, byte a byte, que un build local con un solo hilo (x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7, wasm32, -O0, -O1 y -O2; macOS y Windows comparados, no ejecutados)" d: "1 337 funciones en una máquina compartida y cargada de 4 núcleos, x86-64: -O0 1,80 s antes, 1,65 s con 4 hilos, 1,55 s con 2 workers más, 0,99 s cuando los workers responden desde su caché; -O2 2,61 s antes, 2,00 s con 4 hilos, nada más con workers, 1,78 s desde su caché. Los hilos no cuestan tiempo de procesador pero dan mucho menos que cuatro veces en esta máquina. Después: máquinas separadas, el inlining y el enlazado en paralelo, la autenticación."}
-    {t: "RYVEX Build Predictor" b: "ryvex-ir: una huella por función; ryvex ir predict" d: "Hecho para ryvex ir build, ryvex cc y el backend de rustc: solo se recompilan las funciones que toca un cambio, con la razón dada por ryvex ir predict o --explain (para C, también las cabeceras y las opciones -D que cambiaron), y la salida es idéntica, byte a byte, a la de un build limpio, en todos los backends: los ELF de 64 y de 32 bits (i686, RISC-V 32, ARMv7), macOS, Windows y WebAssembly, cuyas funciones se compilan aparte de los índices del módulo (43 programas C comprobados en x86-64, AArch64 y RISC-V 64, en -O0 y -O2). 1 337 funciones del IR: 2,4 s, luego 1,2 s tras una modificación; en i686, RISC-V 32, ARMv7, Windows y macOS, que recompilaban todo el módulo, de 1,1 a 1,3 s en lugar de 1,6 a 2,7 s tras una modificación; cuando nada cambia, lo que usó el último build se lee de una vez (770 llamadas al sistema en lugar de 37 000), a 0,01 a 0,03 s del módulo entero reutilizado; 13 archivos C de 1 813 funciones en -O2: 0,63 s de CPU, luego 0,12 s; en el backend de rustc, RYVEX_EXPLAIN=1 dice por qué para cada crate, y una modificación de una función de un workspace de Cargo de 27 000 líneas cuesta 4,8 s en lugar de 6,1 s en -O2 (3,3 s con -C incremental). Queda por hacer: en el backend de rustc, las instancias genéricas que rustc mueve entre unidades de código se recompilan; aún se calcula el hash de las funciones cuando nada cambia; el texto sin cambios se vuelve a leer."}
-    {t: "RYVEX Auto-Tuning" b: "Hecho para los objetivos Linux: ryvex ir tune prueba secuencias de pasadas en el propio programa, para todo el módulo o una por función caliente (--functions), compara cada ejecución con el intérprete (en nativo o bajo QEMU), escribe una reproducción reducida cuando una difiere, mide por el tiempo o un contador de perf_event_open (--measure), y solo conserva la más rápida más allá del ruido; ryvex ir build --passes la reutiliza" d: "Medido en x86-64: 0 % en bench/loop.ry-ir y en un programa de funciones calientes y frías, 9,6 % en una criba (al no inlinearla), 3,1 % por función en un producto de matrices. Después: el inlining elegido por función, los programas con entrada o libc, Windows, macOS y WebAssembly."}
-    {t: "RYVEX ABI Inspector" b: "Hecho: ryvex abi explica adónde van cada argumento y el resultado en 17 objetivos (14 de 64 bits, i686, RISC-V 32 y ARMv7), y --check ejecuta juntos código de RYVEX y de clang en Linux (de forma nativa o bajo QEMU) y Windows x86-64 (Wine); macOS y Windows en ARM64 solo comparados y enlazados; las dos diferencias encontradas en AArch64 están corregidas; __int128 se coloca como lo hace clang en los objetivos de 64 bits; en x86-64, las estructuras empaquetadas y las de más de 16 bytes van en la pila donde clang las pone; el long double binary128 se coloca como lo hace clang en RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux (entero en los registros q, sus agregados homogéneos también, una unión de él y un long en un par par de registros x), RISC-V 32 y s390x (por referencia), y el long double de 80 bits de x87 en x86-64 e i686 Linux (en la pila, devuelto en st0); los vectores de GCC y de clang (vector_size) se colocan como lo hace clang en x86-64 (registros xmm, y ymm para los de 32 bytes con AVX), AArch64 Linux (registros q y d), Windows x86-64 (por referencia, devueltos en xmm0), RISC-V, LoongArch64, MIPS64, s390x, PowerPC64 (hasta 8 bytes) y RISC-V 32, y se rechazan con una razón donde clang necesita unidades vectoriales a las que RYVEX no apunta" d: "Después: máquinas reales macOS y Windows en ARM64."}
-    {t: "RYVEX Differential Testing" b: "Hecho frente a LLVM en Linux, en la CI: ryvex fuzz --against llvm construye programas C aleatorios, definidos por construcción, con clang -O0 y -O2 y con RYVEX -O0 y -O2 (ryvex cc, y el IR LLVM de clang importado), los ejecuta de forma nativa o bajo QEMU (la importación del IR LLVM en i686, RISC-V 32 y ARMv7 también: 3 000 semillas cada uno, sin diferencias), y reduce toda diferencia; encontró un bug de campos de bits en ryvex-c, corregido" d: "Después: los programas aleatorios del IR como IR LLVM para llc; más C (uniones, argumentos variables, estructuras por valor); todos los objetivos QEMU de 64 bits en la CI (i686, RISC-V 32, ARMv7 y RISC-V 64 ya están); Windows, macOS y WebAssembly."}
-    {t: "RYVEX Hot Reload" b: "Hecho en x86-64 y AArch64 Linux: ryvex ir jit --watch ejecuta un programa del IR, en C o en IR de LLVM en el JIT y, cuando su archivo cambia, solo compila las funciones cuya huella cambió y las sustituye mientras se ejecuta, mediante una tabla de direcciones: una función cambia en su siguiente llamada, las globales y el montón conservan sus valores, una global cuya disposición cambia se rechaza (o se reinicializa con --reinit), una firma nueva recibe una entrada nueva; ryvex_jit::HotJit para quien lo integra" d: "Cada función optimizada sola, sin inlining. AArch64 probado bajo qemu. Después: las demás arquitecturas, los datos de la biblioteca C, las cabeceras de un archivo C, los programas de varios hilos, un marco cambiado mientras se ejecuta."}
-    {t: "RYVEX Universal Toolchain" b: "Hecho en una primera forma para C en Linux: ryvex cc lee la línea de comandos de GCC y de clang, como se la pasan make CC='ryvex cc' o un enlace llamado cc: -c, -E, -I, -isystem, -include, -D, -std=, -O0 a -O3, las reglas de make (-MMD -MP), @archivo, la entrada estándar, los tripletes de --target; -g escribe DWARF en cada objetivo ELF de Linux, que leen gdb y lldb (líneas, variables en sus bloques, tipos calificados, pila de llamadas; con el optimizador, los parámetros y las variables en listas de ubicaciones); -fPIC, -fPIE, -shared, -pie y -fvisibility=hidden hacen bibliotecas compartidas y ejecutables de posición en el Linux de todos los objetivos ELF: x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, y BE en ELFv2 y en ELFv1), s390x, i686, ARMv7, RISC-V 32, MIPS64 (LE y BE) y SPARC64 (tabla global de desplazamientos, PLT, ninguna relocación del texto), usados por programas de gcc o de clang y por dlopen, y al revés (todos salvo x86-64 y AArch64 bajo QEMU; RISC-V 32 y PowerPC64 BE ELFv2, que no tienen biblioteca C allí, comprobados por sus relocaciones, ld.lld y un programa estático); los arrays de longitud variable y alloca funcionan en los 13 objetivos ELF de Linux, y el desenrollador recorre sus marcos; las variables locales alineadas más allá de la pila (_Alignas hasta 4096 bytes) se alinean en los 13, también en esos marcos, y gdb las muestra con -g; los avisos y las opciones que no cambian nada se aceptan; objetos, archivos .a, -l y -Wl van al compilador del sistema, que enlaza, y para otra arquitectura a ld.lld o GNU ld con la biblioteca C del objetivo bajo RYVEX_CROSS_ROOT; -S y las opciones desconocidas se rechazan por su nombre. Los vectores de GCC y de clang (vector_size, y los modos vectoriales del link.h de glibc) tienen la disposición, los operadores, los subíndices, las mezclas y las conversiones de clang y de GCC; los de 16 bytes son vectores de la IR, calculados en los registros de SSE2 en x86-64 y de NEON en AArch64 (un saxpy sobre v4sf a -O2 pasa de 184,8 a 49,6 millones de instrucciones en x86-64, clang 20,8), los demás elemento a elemento. Con -msse4.1, -mavx, -mavx2 o -march=x86-64-v3, desactivados por defecto como con clang, el backend x86-64 usa también SSE4.1 (pmulld, pextrd, pinsrd, pblendw, los mínimos y máximos de cada anchura), pshufb, pcmpgtq y los tres operandos de VEX en 16 bytes: bench/simd_ints.c de 47,4 a 33,1 millones de instrucciones a -O2. Los de 32 bytes (vector_size(32), __m256) son también vectores del IR, en los registros ymm con -mavx (flotantes) y -mavx2 (enteros), pasados en ymm0 a ymm7 como clang y GCC lo hacen entonces, con vzeroupper antes de las llamadas y los retornos, y por mitades de 16 bytes sin AVX; el IR de clang de simd_ints.c con -mavx2 ejecuta 34,1 millones de instrucciones en lugar de 38,2. zlib 1.4 (también su biblioteca compartida), Lua 5.4.9, GNU sed 4.9 (configure de autoconf, make check) y SQLite 3.55 se construyen con él y pasan sus propias pruebas, como con gcc, y minigzip escribe los mismos bytes; CMake configura y construye un proyecto, Meson 1.12 construye pixman 0.46, cuyas 35 pruebas pasan. __GNUC__ no se define, por decisión" d: "Después: el código independiente de la posición en macOS, Windows y WebAssembly, los arrays de longitud variable en Windows y WebAssembly, -S, -g en macOS, Windows y WebAssembly, C23, las características de compilación de CMake, macOS y Windows como anfitriones, el servidor de lenguaje en los editores, una instalación sencilla."}
+    {t: "RYVEX Build Predictor" r: "Solo se recompilan las funciones que toca un cambio." f: [
+      "Hecho para ryvex ir build, ryvex cc y el backend de rustc."
+      "ryvex ir predict y --explain dicen por qué se recompila una función."
+      "El resultado es idéntico, byte a byte, a una compilación limpia, en cada backend."
+      "1 337 funciones de la IR: 2,4 s, y luego 1,2 s tras una modificación."
+      "Una modificación en un workspace de Cargo de 27 000 líneas: 4,8 s en lugar de 6,1 s en -O2."
+    ] x: [
+      "En el backend de rustc, las instancias genéricas que rustc mueve entre unidades de código se recompilan."
+      "Las funciones se siguen hasheando cuando nada cambió, y el texto sin cambios se vuelve a leer."
+    ]}
+    {t: "RYVEX Cache Intelligence" r: "El trabajo de cada función, guardado y compartido, en cachés que se autodestruyen." f: [
+      "Hecho para ryvex ir build, ryvex cc y el backend de rustc: cada función tiene por clave exactamente lo que lee."
+      "Efímero por defecto: una caché de sesión termina con el terminal, una caché ttl vive 7 días como máximo."
+      "Tras cargo clean: 9,8 s de CPU en lugar de 12,9 s en -O2, y el mismo objeto, byte a byte."
+    ] x: [
+      "El backend de rustc sigue bajando cada elemento de una crate que cambió."
+      "El reparto entre máquinas."
+      "Los archivos C se siguen preprocesando en cada compilación."
+    ]}
+    {t: "RYVEX ABI Inspector" r: "Dónde va cada argumento, comprobado frente a clang." f: [
+      "ryvex abi explica dónde van cada argumento y el resultado, en 17 destinos."
+      "--check ejecuta juntos código de RYVEX y de clang en Linux y en Windows x86-64 bajo Wine."
+      "Las dos diferencias de AArch64 que encontró están corregidas."
+      "__int128, el long double de 128 u 80 bits y los vectores de GCC y clang se colocan como los coloca clang, destino por destino."
+    ] x: [
+      "Máquinas macOS y Windows en ARM64 reales."
+      "El long double double-double de PowerPC64."
+      "Los vectores en i686, ARMv7 y SPARC64."
+    ]}
+    {t: "RYVEX Auto-Tuning" r: "Pipelines de pasadas probados sobre el propio programa." f: [
+      "ryvex ir tune prueba pipelines para todo el módulo o para cada función caliente, en los destinos Linux."
+      "Cada ejecución se comprueba contra el intérprete; una diferencia da una reproducción reducida."
+      "El más rápido solo se conserva más allá del ruido, y ryvex ir build --passes lo reutiliza."
+      "En x86-64: un 9,6 % en una criba, un 3,1 % por función en un producto de matrices."
+    ] x: [
+      "El inlining elegido por función."
+      "Los programas con entrada o libc."
+      "Windows, macOS y WebAssembly."
+    ]}
+    {t: "RYVEX Differential Testing" r: "Programas C aleatorios, compilados por clang y por RYVEX, deben imprimir lo mismo." f: [
+      "ryvex fuzz --against llvm compila programas C aleatorios con clang y con RYVEX, en -O0 y -O2, en CI."
+      "La importación de LLVM IR en i686, RISC-V 32 y ARMv7 también: 3 000 semillas cada uno, ninguna diferencia."
+      "Encontró un error de campos de bits en ryvex-c, corregido."
+    ] x: [
+      "Los programas aleatorios de la IR como LLVM IR para llc."
+      "Más de C: uniones, argumentos variables, estructuras por valor."
+      "Todos los destinos QEMU de 64 bits en CI; Windows, macOS y WebAssembly."
+    ]}
+    {t: "RYVEX Binary Optimizer" r: "Ejecutables estáticos podados, plegados y ordenados." f: [
+      "--link-opt, para los ejecutables estáticos que enlaza RYVEX en cada arquitectura Linux."
+      "Deja fuera lo que la entrada no alcanza, pliega las funciones idénticas y las ordena por el grafo de llamadas o un perfil."
+      "ryvex link-opt lo hace tras el enlace; miles de programas aleatorios se ejecutan igual."
+      "Programas C aleatorios: un 8 % más pequeños tal cual, entre un 25 y un 30 % con sus funciones exportadas."
+    ] x: [
+      "Los objetos de clang en el enlace estático."
+      "Los programas enlazados con libc."
+      "Windows y macOS."
+    ]}
+    {t: "RYVEX Hot Reload" r: "Un programa en ejecución toma las funciones que cambiaron." f: [
+      "En Linux x86-64 y AArch64: ryvex ir jit --watch ejecuta un programa de la IR, en C o en LLVM IR."
+      "Cuando cambia su archivo, solo se compilan y sustituyen las funciones modificadas mientras se ejecuta."
+      "Las globales y el montón conservan sus valores; ryvex_jit::HotJit para quien lo integra."
+    ] x: [
+      "Las demás arquitecturas."
+      "Los datos de la biblioteca de C, las cabeceras de un archivo C."
+      "Los programas de varios hilos, un marco cambiado mientras se ejecuta."
+    ]}
+    {t: "RYVEX Distributed Compilation" r: "Unos workers compilan las funciones; el resultado no cambia." f: [
+      "ryvex worker compila el código máquina de las funciones para ryvex ir build --workers, en cada destino."
+      "El resultado es idéntico, byte a byte, a una compilación local con un solo hilo."
+      "1 337 funciones en -O0, en una máquina cargada de 4 núcleos: 1,80 s, 1,65 s con 4 hilos, 1,55 s con 2 workers más, 0,99 s desde su caché."
+    ] x: [
+      "Máquinas separadas: solo se ha probado 127.0.0.1."
+      "El inlining y el enlace en paralelo."
+      "La autenticación y el cifrado entre máquinas."
+    ]}
+    {t: "RYVEX Universal Debugger" r: "Líneas, valores y marcos para gdb y LLDB, en 13 destinos." f: [
+      "ryvex ir build -g: líneas, valores y marcos de llamada para los ejecutables Linux de los 13 destinos ELF."
+      "ryvex cc -g: las variables de C en sus bloques, sus tipos y las llamadas integradas; con el optimizador, listas de ubicaciones."
+      "gdb muestra lo que muestra para el mismo programa compilado por clang -g."
+    ] x: [
+      "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64."
+      "Los valores del código optimizado que el backend no conserva, y los de la entrada de una llamada."
+      "Windows, macOS y WebAssembly."
+    ]}
+    {t: "RYVEX Universal Toolchain" r: "ryvex cc ocupa el lugar de gcc y clang en una compilación." f: [
+      "ryvex cc lee la línea de comandos de GCC y clang: make CC='ryvex cc' compila un proyecto."
+      "Bibliotecas compartidas y ejecutables independientes de la posición en los 13 destinos ELF de Linux."
+      "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
+      "zlib, Lua, GNU sed, SQLite y pixman se compilan y pasan sus propias pruebas; CMake y Meson funcionan con él."
+    ] x: [
+      "-S y C23."
+      "El código independiente de la posición y -g en macOS, Windows y WebAssembly."
+      "macOS y Windows como anfitriones, el servidor de lenguaje en los editores, una instalación sencilla."
+    ]}
+  ]
+  feuille_page_titre: "Hoja de ruta"
+  feuille_page_lead: "Dónde está RYVEX: las seis fases, los diez ejes de RYVEX 2.0 y los próximos pasos. Cada cifra viene de las mediciones del proyecto."
+  feuille_maj: "Actualizada el 21 de diciembre de 2026"
+  feuille_sommaire: "En esta página"
+  feuille_phases_titre: "Las seis fases"
+  feuille_suite_lead: "Cada eje se entrega en una primera forma. Esto es lo que hace hoy, y lo que queda."
+  feuille_fait: "Hecho"
+  feuille_reste: "Queda"
+  etapes_titre: "Próximos pasos"
+  etapes_lead: "Lo que queda por hacer, tal como lo dice el proyecto."
+  etapes: [
+    {t: "La velocidad del código generado" d: "La distancia que queda en un paso de un n-body, en instrucciones bajo QEMU: 630 frente a 594 de clang en x86-64, 716 frente a 615 en i686, 539 frente a 430 en AArch64 y 1152 frente a 548 en ARMv7; RISC-V 64 está a la par, 520 frente a 521."}
+    {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
+    {t: "La compilación entre máquinas" d: "Solo se ha probado 127.0.0.1: máquinas separadas, autenticación y cifrado."}
+    {t: "ryvex cc" d: "-S, C23, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
+    {t: "La depuración" d: "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64; Windows, macOS y WebAssembly."}
+    {t: "Las compilaciones incrementales" d: "Una caché compartida entre máquinas, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}
+    {t: "Las pruebas frente a LLVM" d: "Los programas aleatorios de la IR pasados por llc, más de C, y todos los destinos QEMU de 64 bits en CI."}
   ]
   principes_eyebrow: "Fijados desde el principio"
   principes_titre: "Principios tecnológicos."
@@ -778,14 +1235,14 @@ es = {
   mesure_citation: "LLVM tiene un ecosistema considerable: RYVEX se medirá con él honestamente, con benchmarks independientes."
   famille_eyebrow: "Hecho en la familia"
   famille_titre: "Este sitio aplica lo que anuncia."
-  famille_lead: "Escrito en Rythme, servido por Facile, publicado en GitHub Pages: ni una línea de JavaScript escrita a mano."
+  famille_lead: "Escrito en Rythme y servido por Facile: ni una línea de JavaScript escrita a mano."
   famille: [
-    {t: "Rythme" d: "El lenguaje en el que está escrita cada página de este sitio." u: "https://github.com/maxlestage/Rythme"}
-    {t: "Facile" d: "El framework web que lo sirve, del servidor a las islas WebAssembly." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "El buildpack de la familia, para Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "Rythme" d: "El lenguaje en el que está escrita cada página de este sitio."}
+    {t: "Facile" d: "El framework web que lo sirve, del servidor a las islas WebAssembly."}
+    {t: "RYFORGE" d: "El buildpack de la familia, para Heroku."}
   ]
   fin_titre: "La nueva generación de tecnología de compilación."
-  fin_lead: "RYVEX se construye a la vista de todos. Sigue el proyecto e instala este sitio como una aplicación para tenerlo a mano."
+  fin_lead: "RYVEX avanza commit a commit, medido frente a LLVM. Instala este sitio como una aplicación para tenerlo a mano."
   installer: "Instalar la aplicación"
   installer_aide: "En iPhone: Compartir → Añadir a pantalla de inicio. En Android: menú → Instalar aplicación."
   pied_texte: "Infraestructura de compilación nativa en Rust. Una nueva generación de tecnología de compilación."
@@ -797,32 +1254,30 @@ es = {
   pied_legal: "Legal"
   pied_principes: "Principios"
   pied_mesure: "Medir"
-  pied_source: "Código fuente de este sitio"
-  pied_signaler: "Informar de un problema"
   pied_plan: "Mapa del sitio"
-  pied_flux: "Feed de commits"
   pied_rust: "El lenguaje Rust"
   pied_mentions: "Aviso legal"
   pied_confidentialite: "Privacidad"
   pied_licence: "Licencia: propietaria"
   pied_statut: "Fase 6 · Alternativa a LLVM"
-  pied_fait: "Escrito en Rythme · servido por Facile · publicado en GitHub Pages"
+  pied_fait: "Escrito en Rythme · servido por Facile"
   pied_garanties: ["Sin cookies" "Sin rastreadores" "Sin publicidad" "Funciona sin conexión"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Todos los derechos reservados."
+  pied_credit: "Diseñado y desarrollado por Maxime Nathan Lestage"
   haut: "Volver arriba"
   mentions_titre: "Aviso legal"
   mentions: [
-    {h: "Editor" p: "Este sitio presenta RYVEX, un proyecto de infraestructura de compilación desarrollado por Maxime Nathan Lestage. Su código fuente, incluido el del sitio, está en GitHub: github.com/maxlestage/RYVEX."}
+    {h: "Editor" p: "Este sitio presenta RYVEX, un proyecto de infraestructura de compilación desarrollado por Maxime Nathan Lestage, que lo publica. Correo electrónico:" courriel: true}
     {h: "Alojamiento" p: "El sitio está publicado en GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, Estados Unidos)."}
-    {h: "Propiedad intelectual" p: "RYVEX, su código fuente, sus textos, su logotipo y su nombre pertenecen a su autor y están cubiertos por una licencia propietaria: todos los derechos reservados. Usarlos, copiarlos, modificarlos o distribuirlos requiere la autorización escrita del autor. Los nombres y marcas citados (Rust, LLVM, Clang, GCC, GitHub...) pertenecen a sus propietarios."}
-    {h: "Contacto" p: "Para cualquier pregunta, abre una incidencia en el repositorio del proyecto."}
+    {h: "Propiedad intelectual" id: "licence" p: "RYVEX, su código fuente, sus textos, su logotipo y su nombre pertenecen a su autor y están cubiertos por una licencia propietaria: todos los derechos reservados. Usarlos, copiarlos, modificarlos o distribuirlos requiere la autorización escrita del autor. Los nombres y marcas citados (Rust, LLVM, Clang, GCC...) pertenecen a sus propietarios."}
+    {h: "Contacto" p: "Para cualquier pregunta, escribe al editor, Maxime Nathan Lestage:" courriel: true}
   ]
   vie_privee_titre: "Privacidad"
   vie_privee: [
     {h: "Lo que este sitio no hace" p: "Sin publicidad, sin rastreadores, sin medición de audiencia, sin cookies. Los estilos, los scripts y las fuentes vienen todos de este sitio: tu navegador no contacta con ningún otro dominio para mostrarlo."}
     {h: "Registros del servidor" p: "Como cualquier servidor web, este puede escribir en sus registros técnicos la dirección, la ruta y la hora de las peticiones, por seguridad (límite de peticiones, cortafuegos). Solo sirven para eso."}
     {h: "Almacenamiento del navegador" p: "Para funcionar sin conexión, la aplicación instalada guarda las páginas y los archivos del sitio en la caché de tu navegador. Se quedan en tu dispositivo, y puedes borrarlos desde los ajustes del navegador."}
-    {h: "Tus derechos" p: "Puedes pedir el acceso, la rectificación o la supresión de los datos que te conciernen, conforme al RGPD, abriendo una incidencia en el repositorio."}
+    {h: "Tus derechos" p: "Puedes pedir el acceso, la rectificación o la supresión de los datos que te conciernen, conforme al RGPD, escribiendo al editor, Maxime Nathan Lestage:" courriel: true}
   ]
   introuvable_titre: "Esta página no compila."
   introuvable_texte: "error[E404]: no hay ninguna página en esta dirección. El optimizador debió de eliminarla como código muerto."

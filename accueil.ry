@@ -46,7 +46,7 @@ fn heros(t lang) = section({class: "hero" "aria-labelledby": "titre-heros"}, [
     ]),
     div({class: "hero-cta"}, [
       a({class: "btn btn-primary" href: "#architecture"}, [t.cta_architecture icones.fleche]),
-      a({class: "btn btn-ghost" href: textes.depot rel: "noopener"}, [icones.github t.cta_github]),
+      a({class: "btn btn-ghost" href: textes.lien(lang "/roadmap")}, [t.feuille_bouton icones.fleche]),
     ]),
     div({class: "strip" "aria-hidden": "true"}, enumerate(_bande).map { |[i c]| _colonne(i c) }),
     ul({class: "stats"}, enumerate(t.chiffres).map { |[i c]|
@@ -56,7 +56,7 @@ fn heros(t lang) = section({class: "hero" "aria-labelledby": "titre-heros"}, [
 ])
 
 fn bandeau() = do
-  mots = ["Rust", "C", "C++", "Rythme", "SSA", "LTO", "PGO", "x86-64", "ARM64", "RISC-V", "WebAssembly", "JIT", "SIMD", "Inlining"]
+  mots = ["Rust", "C", "C++", "Java", "Kotlin", "SSA", "LTO", "PGO", "x86-64", "ARM64", "RISC-V", "WebAssembly", "JIT", "SIMD", "Inlining"]
   rangee = fn(liste, classe) = div({class: "marquee-track {classe}"}, (liste + liste).map { |m| span({class: "marquee-item"}, [m, span({class: "marquee-sep", "aria-hidden": "true"}, "/")]) })
   div({class: "marquee", "aria-hidden": "true"}, [rangee(mots, ""), rangee(mots.reverse, "reverse")])
 end
@@ -101,7 +101,7 @@ fn architecture(t) = section({class: "section", id: "architecture"}, [
     _intro(t.archi_eyebrow, t.archi_titre, t.archi_lead),
     div({class: "pipeline"}, [
       _couche("l-front", icones.langues, t.couche_frontends, t.couche_frontends_d,
-        div({class: "chips"}, ["Rust", "C", "C++", "Rythme", t.langage_perso].map { |c| span({class: "chip"}, c) })),
+        div({class: "chips"}, enumerate(["Rust", "C", "C++", "Java", "Kotlin", "Go", "WebAssembly", t.langage_perso]).map { |[i c]| span({class: "chip", style: "--i: {i}"}, c) })),
       _flux(""),
       _couche("l-ir", icones.couches, t.couche_ir, t.couche_ir_d,
         div({class: "ir-ribbon", "aria-hidden": "true"}, ["SSA", "CFG", "Types", "Safe IR"].map { |c| span(c) })),
@@ -207,23 +207,24 @@ fn ecosysteme(t) = section({class: "section", id: "ecosysteme"}, [
 
 # ----- roadmap, principles, measures -------------------------------------
 
-fn feuille(t) = section({class: "section", id: "feuille"}, [
+## The roadmap in short: the phases, a few figures, the axes of RYVEX 2.0, and
+## the way to the whole page.
+fn feuille(t lang) = section({class: "section", id: "feuille"}, [
   div({class: "wrap"}, [
     _intro(t.feuille_eyebrow, t.feuille_titre, t.feuille_lead),
     ol({class: "timeline"}, enumerate(t.phases).map { |[i, ph]|
-      etat = if i + 1 < textes.phase_courante then "done" else if i + 1 == textes.phase_courante then "now" else "next"
+      etat = textes.etat_phase(i)
       li({class: "phase {etat} reveal", style: "--i: {i}"}, [
         span({class: "phase-dot", "aria-hidden": "true"}, text(i + 1)),
         div({class: "phase-card"}, [
-          div({class: "phase-top"}, [span({class: "phase-label"}, "Phase {i + 1}"), span({class: "phase-state {etat}"}, match etat
-            "done" -> t.fait
-            "now" -> t.en_cours
-            _ -> t.a_venir
-          end)]),
+          div({class: "phase-top"}, [span({class: "phase-label"}, "{t.phase_mot} {i + 1}"), span({class: "phase-state {etat}"}, textes.nom_etat(t etat))]),
           h3(ph.t),
           p(ph.d),
         ]),
       ])
+    }),
+    ul({class: "roadmap-figures"}, enumerate(t.feuille_chiffres).map { |[i, c]|
+      li({class: "roadmap-figure reveal", style: "--i: {i}"}, [strong(c.v), span(c.t)])
     }),
     div({class: "suite"}, [
       h3({class: "suite-titre reveal"}, t.suite_titre),
@@ -231,9 +232,10 @@ fn feuille(t) = section({class: "section", id: "feuille"}, [
       ul({class: "eco suite-list"}, enumerate(t.suite).map { |[i, s]|
         li({class: "eco-tile reveal", style: "--i: {i}"}, [
           span({class: "eco-mark", "aria-hidden": "true"}, "2.0"),
-          div([h3(s.t), p(s.d), p({class: "suite-base"}, [span({class: "suite-k"}, t.suite_depart), " — " s.b])]),
+          div([h3(s.t), p(s.r)]),
         ])
       }),
+      a({class: "btn btn-primary roadmap-more reveal", href: textes.lien(lang, "/roadmap")}, [t.feuille_bouton, icones.fleche]),
     ]),
   ]),
 ])
@@ -273,23 +275,22 @@ fn famille(t) = section({class: "section", id: "famille"}, [
   div({class: "wrap"}, [
     _intro(t.famille_eyebrow, t.famille_titre, t.famille_lead),
     ul({class: "family"}, enumerate(t.famille).map { |[i, f]|
-      li({class: "reveal", style: "--i: {i}"}, a({class: "family-card", href: f.u, rel: "noopener"}, [
+      li({class: "family-card reveal", style: "--i: {i}"}, [
         span({class: "family-name"}, f.t),
         span({class: "family-desc"}, f.d),
-        span({class: "family-arrow", "aria-hidden": "true"}, icones.fleche),
-      ]))
+      ])
     }),
   ]),
 ])
 
-fn installer(t) = section({class: "section final", id: "installer"}, [
+fn installer(t lang) = section({class: "section final", id: "installer"}, [
   div({class: "wrap"}, [
     div({class: "final-card reveal"}, [
       div({class: "final-logo", "aria-hidden": "true"}, icones.wordmark("fin")),
       h2({class: "section-title"}, t.fin_titre),
       p({class: "section-lead"}, t.fin_lead),
       div({class: "hero-cta center"}, [
-        a({class: "btn btn-primary", href: textes.depot, rel: "noopener"}, [icones.github, t.cta_github]),
+        a({class: "btn btn-primary", href: textes.lien(lang, "/roadmap")}, [t.feuille_bouton, icones.fleche]),
         a({class: "btn btn-ghost", href: "#architecture"}, [t.cta_architecture, icones.fleche]),
       ]),
       p({class: "install-help"}, [icones.telecharger, span([strong(t.installer), " — ", t.installer_aide])]),
@@ -311,10 +312,10 @@ fn page_accueil(lang) = do
     fonctions(t),
     cli(t),
     ecosysteme(t),
-    feuille(t),
+    feuille(t, lang),
     principes(t),
     mesure(t),
     famille(t),
-    installer(t),
+    installer(t, lang),
   ])
 end

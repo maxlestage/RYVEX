@@ -1,4 +1,5 @@
-# The other pages: legal notice, privacy, the page not found, offline.
+# The other pages: the roadmap, legal notice, privacy, the page not found,
+# offline.
 
 use textes
 use icones
@@ -10,12 +11,15 @@ fn _texte(lang chemin titre sections) = mise_en_page.document(lang chemin mise_e
       p({class: "eyebrow"} [span({class: "eyebrow-line"}) "RYVEX"])
       h1({class: "page-title"} titre)
       div({class: "prose"} enumerate(sections).map { |[i s]|
-        div({class: "prose-block reveal" style: "--i: {i}"} [h2(s.h) p(s.p)])
+        div({class: "prose-block reveal" id: unwrap_or(get(s "id") ()) style: "--i: {i}"} [h2(s.h) p(_paragraphe(s))])
       })
       a({class: "btn btn-ghost" href: textes.lien(lang "/")} [icones.fleche_haut textes.textes(lang).introuvable_retour])
     ])
   ])
 ])
+
+## The text of a block, followed by the address of the publisher when it asks for it.
+fn _paragraphe(s) = if unwrap_or(get(s "courriel") false) then [s.p " " a({href: "mailto:{textes.courriel}"} textes.courriel)] else s.p
 
 fn mentions(lang) = do
   t = textes.textes(lang)
@@ -51,4 +55,74 @@ end
 fn hors_ligne(lang) = do
   t = textes.textes(lang)
   _erreur(lang "/offline" t.hors_ligne_titre t.hors_ligne_texte "∅" 200)
+end
+
+# ----- the roadmap ------------------------------------------------------------
+
+fn _liste(classe icone lignes) = ul({class: classe} lignes.map { |l| li([icone span(l)]) })
+
+## The points of a phase: what is done, then, for the phase under way, what is
+## being done.
+fn _points(t ph) = match get(ph "e")
+  Some(en_cours) -> div({class: "rm-cols"} [
+    div({class: "rm-col done"} [p({class: "rm-k"} t.feuille_fait) _liste("rm-list" icones.coche ph.p)])
+    div({class: "rm-col todo"} [p({class: "rm-k"} t.en_cours) _liste("rm-list" icones.fleche en_cours)])
+  ])
+  _ -> _liste("rm-points" icones.coche ph.p)
+end
+
+## The whole roadmap: the six phases point by point, the ten axes of RYVEX 2.0
+## (what is done, what remains), the next steps, and the day of the update.
+fn feuille_de_route(lang) = do
+  t = textes.textes(lang)
+  sommaire = [["phases" t.feuille_phases_titre] ["ryvex-2" t.suite_titre] ["etapes" t.etapes_titre]]
+  mise_en_page.document(lang "/roadmap" mise_en_page.reglages({title: Some(t.feuille_page_titre) description: Some(t.feuille_page_lead)}) [
+    section({class: "section page-text roadmap"} [
+      div({class: "wrap"} [
+        p({class: "eyebrow"} [span({class: "eyebrow-line"}) "RYVEX"])
+        h1({class: "page-title"} t.feuille_page_titre)
+        p({class: "section-lead"} t.feuille_page_lead)
+        p({class: "roadmap-date"} [icones.horloge raw("<time datetime=\"{textes.feuille_date}\">{t.feuille_maj}</time>")])
+        nav({class: "roadmap-toc" "aria-label": t.feuille_sommaire} enumerate(sommaire).map { |[i [id titre]]|
+          a({href: "#{id}"} [span({class: "roadmap-toc-n"} "0{i + 1}") titre])
+        })
+
+        h2({class: "roadmap-h" id: "phases"} t.feuille_phases_titre)
+        ol({class: "roadmap-phases"} enumerate(t.phases).map { |[i ph]|
+          etat = textes.etat_phase(i)
+          li({class: "rm-phase {etat} reveal" style: "--i: {i}"} [
+            div({class: "rm-phase-head"} [
+              span({class: "rm-phase-n" "aria-hidden": "true"} text(i + 1))
+              div([
+                div({class: "phase-top"} [span({class: "phase-label"} "{t.phase_mot} {i + 1}") span({class: "phase-state {etat}"} textes.nom_etat(t etat))])
+                h3(ph.t)
+              ])
+            ])
+            _points(t ph)
+          ])
+        })
+
+        h2({class: "roadmap-h" id: "ryvex-2"} t.suite_titre)
+        p({class: "roadmap-lead"} t.feuille_suite_lead)
+        ul({class: "rm-axes"} enumerate(t.suite).map { |[i s]|
+          li({class: "rm-axis reveal" style: "--i: {i}"} [
+            h3([span({class: "rm-axis-n"} if i < 9 then "0{i + 1}" else text(i + 1)) s.t])
+            p({class: "rm-axis-r"} s.r)
+            div({class: "rm-cols"} [
+              div({class: "rm-col done"} [p({class: "rm-k"} t.feuille_fait) _liste("rm-list" icones.coche s.f)])
+              div({class: "rm-col todo"} [p({class: "rm-k"} t.feuille_reste) _liste("rm-list" icones.fleche s.x)])
+            ])
+          ])
+        })
+
+        h2({class: "roadmap-h" id: "etapes"} t.etapes_titre)
+        p({class: "roadmap-lead"} t.etapes_lead)
+        ol({class: "rm-steps"} enumerate(t.etapes).map { |[i e]|
+          li({class: "rm-step reveal" style: "--i: {i}"} [span({class: "rm-step-n" "aria-hidden": "true"} "0{i + 1}") div([h3(e.t) p(e.d)])])
+        })
+
+        a({class: "btn btn-ghost roadmap-back" href: textes.lien(lang "/")} [icones.fleche_haut t.introuvable_retour])
+      ])
+    ])
+  ])
 end
