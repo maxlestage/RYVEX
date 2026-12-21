@@ -286,6 +286,41 @@ static void compile(const ryvex_module_t *m, const char *dir) {
     printf("compile: ok\n");
 }
 
+/* A u32 read at an odd offset of a buffer and written back at another,
+ * each access saying the alignment of its address. */
+static void aligned(void) {
+    static const uint8_t BYTES[12] = {0, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0};
+    ryvex_module_t *m = NULL;
+    ryvex_builder_t *b = NULL;
+    ryvex_function_t f;
+    ryvex_value_t p, x, y, w, v;
+    char *text = NULL;
+    uint64_t ret = 0;
+
+    CHECK(ryvex_module_create(&m));
+    CHECK(ryvex_builder_create(m, &b));
+    CHECK(ryvex_module_add_data(m, "buffer", RYVEX_LINKAGE_LOCAL, 1, 8, BYTES, sizeof BYTES, NULL));
+    CHECK(ryvex_module_add_function(m, "main", RYVEX_LINKAGE_EXPORT, NULL, 0, I64, 1, &f));
+    CHECK(ryvex_builder_position(b, f, 0));
+    CHECK(ryvex_build_addr(b, "buffer", &p));
+    CHECK(ryvex_build_load_aligned(b, RYVEX_TYPE_I32, p, 1, 1, &x));
+    CHECK(ryvex_build_store_aligned(b, x, p, 7, 1));
+    CHECK(ryvex_build_load_aligned(b, RYVEX_TYPE_I16, p, 8, 2, &y));
+    CHECK(ryvex_build_cast(b, RYVEX_CAST_ZEXT, y, RYVEX_TYPE_I64, &w));
+    CHECK(ryvex_build_ret(b, w));
+    EXPECT(ryvex_build_load_aligned(b, RYVEX_TYPE_I32, p, 0, 3, &v) == RYVEX_ERR_INVALID);
+    EXPECT(ryvex_build_store_aligned(b, x, p, 0, 12) == RYVEX_ERR_INVALID);
+    CHECK(ryvex_module_verify(m));
+    CHECK(ryvex_module_print(m, &text));
+    EXPECT(strstr(text, "+1 align 1\n") != NULL && strstr(text, "+8 align 2\n") != NULL);
+    ryvex_string_free(text);
+    CHECK(ryvex_interpret(m, "main", NULL, 0, &ret, NULL));
+    EXPECT(ret == 0x3322);
+    ryvex_builder_free(b);
+    ryvex_module_free(m);
+    printf("aligned: ok\n");
+}
+
 static void errors(void) {
     ryvex_module_t *m = NULL;
     ryvex_value_t v;
@@ -355,6 +390,7 @@ int main(int argc, char **argv) {
 
     jit(m);
     compile(m, dir);
+    aligned();
     errors();
     ryvex_module_free(m);
 

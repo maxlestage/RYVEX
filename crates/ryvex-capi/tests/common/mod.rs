@@ -239,6 +239,13 @@ impl Builder {
         // SAFETY: a live builder.
         ok!(unsafe { ryvex_build_store(self.0, x, addr, offset) });
     }
+    pub fn load_aligned(&self, ty: u32, addr: u32, offset: i32, align: u32) -> u32 {
+        value!(ryvex_build_load_aligned(self.0, ty, addr, offset, align))
+    }
+    pub fn store_aligned(&self, x: u32, addr: u32, offset: i32, align: u32) {
+        // SAFETY: a live builder.
+        ok!(unsafe { ryvex_build_store_aligned(self.0, x, addr, offset, align) });
+    }
     pub fn slot(&self, size: u32, align: u32) -> u32 {
         value!(ryvex_build_slot(self.0, size, align))
     }

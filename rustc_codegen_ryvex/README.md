@@ -121,6 +121,29 @@ What differs from x86-64:
 - on LoongArch the hash tables of the standard library use LSX, which runs
   lane by lane like SSE2 and Advanced SIMD.
 
+## Alignment
+
+Each load and store says the alignment rustc knows of its address when it
+is below the size of the access (`ryvex_ir::Function::align`), as
+rustc_codegen_llvm gives it to LLVM: a place is aligned as its layout, a
+field as its place and its offset allow (so the fields of a
+`#[repr(packed)]` or `#[repr(packed(N))]` structure, and what is projected
+from them, say 1 or N), an element of an array as the array and the
+multiples of its size, what a pointer points to as its type;
+`unaligned_volatile_load` and `unaligned_volatile_store` say 1. The copies
+of values in memory say what their two places allow, and on RISC-V, whose
+backend splits the accesses less aligned than their size, they are made of
+pieces no wider than that alignment, as LLVM copies there. A value that a
+function takes by pointer and that a packed field holds is copied first to
+a place aligned as its type wants. An access that is aligned says nothing,
+and the backends of x86-64, AArch64, LoongArch and PowerPC take the others
+whole: their code for the programs of `tests/programs` is the same byte for
+byte as without the alignments (on RISC-V, the copies of values aligned
+below 8 bytes are of narrower pieces). `tests/programs/packed.rs` reads and writes
+integers, floats, pointers, slices, 128-bit integers and enums at odd
+offsets, through references and raw pointers (`read_unaligned`,
+`write_unaligned`), in arrays and in values passed and returned.
+
 ## Incremental builds: the store of RYVEX
 
 The backend shares RYVEX Build Predictor and RYVEX Cache Intelligence with
@@ -223,17 +246,17 @@ taken of); `-g` writes no debug information either way.
 
 ## Tests
 
-`tests/run.sh` builds the 22 programs of `tests/programs` with RYVEX and with
+`tests/run.sh` builds the 23 programs of `tests/programs` with RYVEX and with
 LLVM, runs both and compares their output and exit status
 (`RYVEX_OPT_LEVEL=0|1|2`). They cover `no_std` code, formatting, `Vec`,
 `String`, `HashMap` (its SSE2 code), `BTreeMap`, `Rc`/`RefCell`, trait objects,
 closures and iterators, 128-bit integers, threads, atomics, channels,
 thread-locals, async/await, FFI with libc (callbacks, variadic `printf`),
-`std::fs`, `std::process` and panics. A program with a C file of the same
+`std::fs`, `std::process`, panics and `#[repr(packed)]` structures. A program with a C file of the same
 name is linked with it, compiled by clang (the first of `clang`, `clang-21`
 to `clang-17` that knows the target) and skipped without one:
 `variadic_structs` passes structures of floats, of doubles and of integers to
-a variadic C function that reads them with `va_arg`. All 22 give the same
+a variadic C function that reads them with `va_arg`. All 23 give the same
 results as LLVM at each level, and the CI checks them at each push.
 
 The programs are built with `-C panic=abort` unless `RYVEX_PANIC=unwind`,
@@ -243,7 +266,7 @@ RYVEX and of the standard library (formatting, `sort_by`, `Once`, trait
 objects), `resume_unwind`, threads whose `join` gives the panic, a panic in a
 destructor during another and one out of an `extern "C"` function (both
 abort), an uncaught panic (exit status 101). Standard error is compared too.
-The 29 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
+The 30 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
 RISC-V, LoongArch and PowerPC. One run of the script takes about 12 s with
 `abort` and 20 s with `unwind` on the host (25 s under QEMU); the CI runs
 both.
@@ -251,7 +274,7 @@ both.
 `RYVEX_TARGET` builds for another target and runs both builds under the
 emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, `loongarch64-unknown-linux-musl` or
-`powerpc64le-unknown-linux-musl`. The 22 programs give the same results as
+`powerpc64le-unknown-linux-musl`. The 23 programs give the same results as
 LLVM at O0 and O2 on the four.
 
 `tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks

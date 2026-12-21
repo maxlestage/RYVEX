@@ -313,6 +313,7 @@ fn run_executable(arch: u32, name: &str, bytes: &[u8]) -> Option<(i32, Vec<u8>)>
         RYVEX_ARCH_X86_64 => Some("qemu-x86_64"),
         RYVEX_ARCH_AARCH64 => Some("qemu-aarch64"),
         RYVEX_ARCH_RISCV64 => Some("qemu-riscv64"),
+        RYVEX_ARCH_SPARC64 => Some("qemu-sparc64"),
         _ => return None,
     };
     if let Some(r) = runner
@@ -362,6 +363,123 @@ fn compiles_for_every_architecture() {
     }
     let wasm = m.compile(RYVEX_ARCH_WASM32, RYVEX_OUTPUT_EXECUTABLE, RYVEX_O2);
     assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0");
+}
+
+/// `export fn @main() -> i64`: integers and floats of a buffer read and
+/// written at odd offsets, each access saying the alignment of its address;
+/// gives a sum of what it read, with `bad` an access that says more than
+/// its address has.
+fn misaligned(m: &Module, bad: bool) {
+    m.data("buffer", true, &(1..=32).collect::<Vec<u8>>());
+    let f = m.function("main", &[], &[RYVEX_TYPE_I64]);
+    let b = m.builder();
+    b.at(f, 0);
+    let p = b.addr("buffer");
+    let x = b.load_aligned(RYVEX_TYPE_I64, p, 1, 1);
+    let y = b.load_aligned(RYVEX_TYPE_I32, p, 6, 2);
+    let z = b.load_aligned(RYVEX_TYPE_I16, p, 11, 1);
+    b.store_aligned(x, p, 17, 1);
+    let w = b.load_aligned(RYVEX_TYPE_I64, p, 17, 1);
+    let g = b.load_aligned(RYVEX_TYPE_F64, p, 3, 1);
+    b.store_aligned(g, p, 21, if bad { 8 } else { 1 });
+    let h = b.load_aligned(RYVEX_TYPE_I64, p, 21, 1);
+    let natural = b.load_aligned(RYVEX_TYPE_I64, p, 8, 0);
+    let y = b.cast(RYVEX_CAST_ZEXT, y, RYVEX_TYPE_I64);
+    let z = b.cast(RYVEX_CAST_ZEXT, z, RYVEX_TYPE_I64);
+    let mut s = b.bin(RYVEX_BINOP_XOR, x, y);
+    for v in [z, w, h, natural] {
+        let k = b.iconst(RYVEX_TYPE_I64, 31);
+        s = b.bin(RYVEX_BINOP_MUL, s, k);
+        s = b.bin(RYVEX_BINOP_XOR, s, v);
+    }
+    let k = b.iconst(RYVEX_TYPE_I64, 7);
+    let r = b.bin(RYVEX_BINOP_LSHR, s, k);
+    let mask = b.iconst(RYVEX_TYPE_I64, 0x7f);
+    let r = b.bin(RYVEX_BINOP_AND, r, mask);
+    b.ret(r);
+}
+
+/// What [`misaligned`] gives on a processor of that byte order.
+fn misaligned_expected(big: bool) -> i64 {
+    let mut buf: Vec<u8> = (1..=32).collect();
+    let int = |b: &[u8]| {
+        let mut x = [0u8; 8];
+        if big {
+            x[8 - b.len()..].copy_from_slice(b);
+            u64::from_be_bytes(x)
+        } else {
+            x[..b.len()].copy_from_slice(b);
+            u64::from_le_bytes(x)
+        }
+    };
+    let bytes = |x: u64| if big { x.to_be_bytes() } else { x.to_le_bytes() };
+    let x = int(&buf[1..9]);
+    let y = int(&buf[6..10]);
+    let z = int(&buf[11..13]);
+    buf[17..25].copy_from_slice(&bytes(x));
+    let w = int(&buf[17..25]);
+    let g = int(&buf[3..11]);
+    buf[21..29].copy_from_slice(&bytes(g));
+    let h = int(&buf[21..29]);
+    let natural = int(&buf[8..16]);
+    let mut s = x ^ y;
+    for v in [z, w, h, natural] {
+        s = s.wrapping_mul(31) ^ v;
+    }
+    ((s >> 7) & 0x7f) as i64
+}
+
+#[test]
+fn accesses_say_their_alignment() {
+    let m = Module::new();
+    misaligned(&m, false);
+    m.verify();
+    let text = m.text();
+    assert!(text.contains("+1 align 1\n") && text.contains("+6 align 2\n") && text.contains("+8\n"), "{text}");
+    assert_eq!(Module::parse(&text).text(), text);
+    // The bytes are those of a little-endian processor.
+    let want = misaligned_expected(false);
+    assert_eq!(m.run("main", &[]).0 as i64, want);
+    let o = m.clone_module();
+    o.optimize(RYVEX_O2);
+    o.verify();
+    assert_eq!(o.run("main", &[]).0 as i64, want);
+    for (arch, name) in [
+        (RYVEX_ARCH_X86_64, "x86_64"),
+        (RYVEX_ARCH_AARCH64, "aarch64"),
+        (RYVEX_ARCH_RISCV64, "riscv64"),
+        (RYVEX_ARCH_SPARC64, "sparc64"),
+    ] {
+        for level in [RYVEX_O0, RYVEX_O2] {
+            let exe = m.compile(arch, RYVEX_OUTPUT_EXECUTABLE, level);
+            if let Some((code, _)) = run_executable(arch, &format!("capi-aligned-{name}-O{level}"), &exe) {
+                // SPARC64 is big-endian: it reads other numbers.
+                let want = misaligned_expected(arch == RYVEX_ARCH_SPARC64);
+                assert_eq!(code as i64, want, "{name} at O{level}");
+            }
+        }
+    }
+
+    // An access that says more than its address has stops the interpreter.
+    let bad = Module::new();
+    misaligned(&bad, true);
+    bad.verify();
+    // SAFETY: a live module, a string, no arguments, no outputs.
+    let status = unsafe { ryvex_interpret(bad.0, c("main").as_ptr(), null(), 0, null_mut(), null_mut()) };
+    assert_eq!(status, RYVEX_ERR_INTERP, "{}", last_error());
+
+    // An alignment that is not a power of two is refused.
+    let f = bad.function("other", &[RYVEX_TYPE_PTR], &[]);
+    let b = bad.builder();
+    b.at(f, 0);
+    let p = bad.param(f, 0);
+    let mut out = u32::MAX;
+    // SAFETY: a live builder and a valid output.
+    unsafe {
+        assert_eq!(ryvex_build_load_aligned(b.0, RYVEX_TYPE_I32, p, 0, 3, &mut out), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_build_store_aligned(b.0, p, p, 0, 6), RYVEX_ERR_INVALID);
+    }
+    assert_eq!(out, u32::MAX);
 }
 
 /// The flags of an ELF64 header of big-endian PowerPC64: 1 for ELFv1, 2 for

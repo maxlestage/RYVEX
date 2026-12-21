@@ -1,7 +1,7 @@
 //! Places: the address of a value in memory, its metadata when it is unsized
 //! (a slice length or a vtable), and its layout; projections from MIR places.
 
-use rustc_abi::{FieldIdx, FieldsShape, TagEncoding, VariantIdx, Variants};
+use rustc_abi::{Align, FieldIdx, FieldsShape, Size, TagEncoding, VariantIdx, Variants};
 use rustc_middle::mir::{self, PlaceElem, ProjectionElem};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Ty};
@@ -16,11 +16,21 @@ pub struct PlaceRef<'tcx> {
     /// The length or vtable of an unsized place.
     pub meta: Option<Value>,
     pub layout: TyAndLayout<'tcx>,
+    /// The alignment known of `ptr`: that of the layout, or less for a
+    /// field of a packed structure and what is projected from it, as
+    /// rustc_codegen_ssa computes it.
+    pub align: Align,
 }
 
 impl<'tcx> PlaceRef<'tcx> {
+    /// A place at an address aligned as its layout wants.
     pub fn new(ptr: Value, layout: TyAndLayout<'tcx>) -> PlaceRef<'tcx> {
-        PlaceRef { ptr, meta: None, layout }
+        PlaceRef { ptr, meta: None, layout, align: layout.align }
+    }
+
+    /// A place at an address aligned to `align` only.
+    pub fn aligned(ptr: Value, layout: TyAndLayout<'tcx>, align: Align) -> PlaceRef<'tcx> {
+        PlaceRef { ptr, meta: None, layout, align }
     }
 
     /// The place of field `i`, at its offset; the metadata goes to an
@@ -32,9 +42,10 @@ impl<'tcx> PlaceRef<'tcx> {
 
     pub fn project_field_with(&self, fx: &mut FnCx<'_, 'tcx>, i: usize, field: TyAndLayout<'tcx>) -> PlaceRef<'tcx> {
         let offset = self.layout.fields.offset(i).bytes();
+        let align = self.align.restrict_for_offset(Size::from_bytes(offset));
         if field.is_sized() {
             let ptr = fx.ptr_off(self.ptr, offset as i64);
-            return PlaceRef { ptr, meta: None, layout: field };
+            return PlaceRef { ptr, meta: None, layout: field, align };
         }
         // An unsized last field. Its offset depends on its alignment, known
         // only from the vtable for a trait object.
@@ -53,7 +64,7 @@ impl<'tcx> PlaceRef<'tcx> {
             }
             _ => fx.ptr_off(self.ptr, offset as i64),
         };
-        PlaceRef { ptr, meta: self.meta, layout: field }
+        PlaceRef { ptr, meta: self.meta, layout: field, align }
     }
 
     /// The same memory seen as one variant of an enum.
@@ -81,10 +92,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let pointee = projected.ty;
                 let layout = self.layout(pointee);
                 let op = self.load_operand(cur);
+                // What a pointer points to has the alignment of its type.
+                let align = layout.align;
                 match op.val {
-                    OpVal::Imm(p) => PlaceRef { ptr: p, meta: None, layout },
-                    OpVal::Pair(p, m) => PlaceRef { ptr: p, meta: Some(m), layout },
-                    OpVal::Mem(_) | OpVal::Zst => {
+                    OpVal::Imm(p) => PlaceRef { ptr: p, meta: None, layout, align },
+                    OpVal::Pair(p, m) => PlaceRef { ptr: p, meta: Some(m), layout, align },
+                    OpVal::Mem(..) | OpVal::Zst => {
                         self.unsupported(&format!("dereferencing a `{}`", cur.layout.ty));
                         let p = self.undef(Type::Ptr);
                         PlaceRef::new(p, layout)
@@ -99,21 +112,23 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let idx_place = self.locals[local];
                 let idx = self.load_operand(idx_place);
                 let idx = self.imm(idx);
-                self.index_place(cur, projected.ty, idx)
+                self.index_place(cur, projected.ty, idx, None)
             }
             ProjectionElem::ConstantIndex { offset, from_end, .. } => {
-                let idx = if from_end {
+                let (idx, at) = if from_end {
                     let len = self.place_len(cur);
                     let off = self.iconst(Type::I64, offset as i64);
-                    self.bin(BinOp::Sub, len, off)
+                    (self.bin(BinOp::Sub, len, off), None)
                 } else {
-                    self.iconst(Type::I64, offset as i64)
+                    (self.iconst(Type::I64, offset as i64), Some(offset))
                 };
-                self.index_place(cur, projected.ty, idx)
+                self.index_place(cur, projected.ty, idx, at)
             }
             ProjectionElem::Subslice { from, to, from_end } => {
                 let elem_layout = cur.layout.field(&*self.cx, 0);
-                let ptr = self.ptr_off(cur.ptr, (from * elem_layout.size.bytes()) as i64);
+                let offset = from * elem_layout.size.bytes();
+                let ptr = self.ptr_off(cur.ptr, offset as i64);
+                let align = cur.align.restrict_for_offset(Size::from_bytes(offset));
                 let layout = self.layout(projected.ty);
                 let meta = if from_end {
                     let len = self.place_len(cur);
@@ -122,7 +137,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 } else {
                     None
                 };
-                PlaceRef { ptr, meta, layout }
+                PlaceRef { ptr, meta, layout, align }
             }
             ProjectionElem::Downcast(_, v) => cur.downcast(self, v),
             ProjectionElem::OpaqueCast(ty) | ProjectionElem::UnwrapUnsafeBinder(ty) => {
@@ -134,10 +149,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
-    /// Element `idx` of an array or slice place.
-    fn index_place(&mut self, cur: PlaceRef<'tcx>, elem_ty: Ty<'tcx>, idx: Value) -> PlaceRef<'tcx> {
+    /// Element `idx` of an array or slice place: aligned as the array, and
+    /// as the offset of an element (of any element when `at` is `None`).
+    fn index_place(&mut self, cur: PlaceRef<'tcx>, elem_ty: Ty<'tcx>, idx: Value, at: Option<u64>) -> PlaceRef<'tcx> {
         let layout = self.layout(elem_ty);
         let size = layout.size.bytes();
+        let align = cur.align.restrict_for_offset(Size::from_bytes(at.map_or(size, |i| i * size)));
         let idx = self.int_resize(idx, Type::I64, false);
         let ptr = if size == 0 {
             cur.ptr
@@ -146,7 +163,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             let off = self.bin(BinOp::Mul, idx, s);
             self.ptr_add(cur.ptr, off)
         };
-        PlaceRef { ptr, meta: None, layout }
+        PlaceRef { ptr, meta: None, layout, align }
     }
 
     /// The number of elements of an array or slice place.
@@ -209,8 +226,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         encoding: &TagEncoding<VariantIdx>,
         to: Type,
     ) -> Value {
-        let lo = self.load(Type::I64, tag_place.ptr, 0);
-        let hi = self.load(Type::I64, tag_place.ptr, 8);
+        let lo = self.load_aligned(Type::I64, tag_place.ptr, 0, tag_place.align);
+        let hi = self.load_aligned(Type::I64, tag_place.ptr, 8, tag_place.align);
         match encoding {
             // Direct tags are the discriminants, which fit in 64 bits.
             TagEncoding::Direct => self.int_resize(lo, to, false),
@@ -281,8 +298,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         if tag_place.layout.size.bytes() == 16 {
             let lo = self.iconst(Type::I64, value as u64 as i64);
             let hi = self.iconst(Type::I64, (value >> 64) as u64 as i64);
-            self.store(lo, tag_place.ptr, 0);
-            self.store(hi, tag_place.ptr, 8);
+            self.store_aligned(lo, tag_place.ptr, 0, tag_place.align);
+            self.store_aligned(hi, tag_place.ptr, 8, tag_place.align);
             return;
         }
         let t = match crate::abi::repr(tag_place.layout) {
@@ -295,6 +312,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let int_t = if t == Type::Ptr { Type::I64 } else { t };
         let v = self.iconst(int_t, value as i64);
         let v = self.bitcast(v, t);
-        self.store(v, tag_place.ptr, 0);
+        self.store_aligned(v, tag_place.ptr, 0, tag_place.align);
     }
 }

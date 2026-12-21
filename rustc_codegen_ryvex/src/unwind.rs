@@ -165,7 +165,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let data = self.imm(ops[1]);
         let result = |fx: &mut Self, x: i64| {
             let v = fx.iconst(Type::I32, x);
-            fx.store_operand(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest.ptr);
+            fx.store_to(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest);
         };
         if !self.unwinds {
             // Nothing unwinds: the function runs and 0 is returned.

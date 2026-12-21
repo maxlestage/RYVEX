@@ -509,6 +509,19 @@ ryvex_status_t ryvex_build_load(ryvex_builder_t *b, ryvex_type_t ty, ryvex_value
 /* Writes `value` at `addr + offset`. No value. */
 ryvex_status_t ryvex_build_store(ryvex_builder_t *b, ryvex_value_t value, ryvex_value_t addr, int32_t offset);
 
+/* ryvex_build_load and ryvex_build_store at an address `addr + offset`
+ * aligned to `align` bytes only: 0 (says nothing, as ryvex_build_load) or a
+ * power of two, else RYVEX_ERR_INVALID. An access that says nothing is taken
+ * as aligned on its size (8 bytes for a ptr); say less for the members of a
+ * packed structure, a buffer read at any offset... The backends of the
+ * processors that refuse a misaligned access (SPARC64, RISC-V, ARM before
+ * ARMv7) then make it of narrower accesses, as clang does; the others read
+ * it whole. The text of the IR writes it `load v0+3 align 1`. */
+ryvex_status_t ryvex_build_load_aligned(ryvex_builder_t *b, ryvex_type_t ty, ryvex_value_t addr, int32_t offset,
+                                        uint32_t align, ryvex_value_t *out);
+ryvex_status_t ryvex_build_store_aligned(ryvex_builder_t *b, ryvex_value_t value, ryvex_value_t addr, int32_t offset,
+                                         uint32_t align);
+
 /* The address (a ptr) of `size` bytes in the frame of the function, aligned
  * to `align` (a power of two). */
 ryvex_status_t ryvex_build_slot(ryvex_builder_t *b, uint32_t size, uint32_t align, ryvex_value_t *out);

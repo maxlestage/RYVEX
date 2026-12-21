@@ -107,6 +107,23 @@ impl<'f> Builder<'f> {
         self.push(Inst::Store(value, addr, offset), None);
     }
 
+    /// A load from `addr + offset`, which says that this address is aligned
+    /// to `align` bytes, a power of two (see [`Function::align`]): a member
+    /// of a packed structure, read on a processor that refuses a misaligned
+    /// access, is read in pieces. 0 says nothing, as [`Builder::load`].
+    pub fn load_aligned(&mut self, ty: Type, addr: Value, offset: i32, align: u32) -> Value {
+        let v = self.load(ty, addr, offset);
+        self.func.set_align(v, align);
+        v
+    }
+
+    /// A store to `addr + offset`, aligned to `align` bytes as
+    /// [`Builder::load_aligned`] says.
+    pub fn store_aligned(&mut self, value: Value, addr: Value, offset: i32, align: u32) {
+        let s = self.push(Inst::Store(value, addr, offset), None);
+        self.func.set_align(s, align);
+    }
+
     pub fn slot(&mut self, size: u32, align: u32) -> Value {
         self.push(Inst::Slot { size, align }, Some(Type::Ptr))
     }

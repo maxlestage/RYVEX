@@ -421,6 +421,76 @@ fn segment_out_of_bounds_fails_instantiation() {
 }
 
 #[test]
+fn memarg_alignment() {
+    let mut w = Wasm::new();
+    let write = w.import("env", "write", &[I32, I32, I64], &[I64]);
+    w.memory = Some((1, None));
+    w.export_memory();
+    w.data(32, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    let pieces: Vec<Code> = [
+        // Hints below the size of the access, at addresses that have them.
+        Code::new().i32(32).mem_aligned(0x29, 0, 1).bytes(),
+        Code::new().i32(33).mem_aligned(0x29, 1, 1).bytes(),
+        Code::new().i32(36).mem_aligned(0x28, 0, 1).op(0xad).bytes(),
+        Code::new().i32(32).mem_aligned(0x2f, 0, 3).op(0xad).bytes(),
+        Code::new().i32(36).mem_aligned(0x2b, 2, 0).op(0xbd).bytes(),
+        Code::new()
+            .i32(301)
+            .i64(0x0102_0304_0506_0708)
+            .mem_aligned(0x37, 0, 0)
+            .i32(301)
+            .mem_aligned(0x29, 0, 0)
+            .bytes(),
+        Code::new().i32(306).i32(0x0a0b_0c0d).mem_aligned(0x36, 1, 0).i32(306).mem_aligned(0x35, 1, 0).bytes(),
+        Code::new()
+            .i32(402)
+            .f32(0x4049_0fdb)
+            .mem_aligned(0x38, 1, 0)
+            .i32(402)
+            .mem_aligned(0x2a, 1, 0)
+            .op(0xbc)
+            .op(0xad)
+            .bytes(),
+        // Natural hints at aligned addresses.
+        Code::new().i32(32).mem_aligned(0x29, 3, 0).bytes(),
+        Code::new().i32(36).mem_aligned(0x28, 2, 0).op(0xad).bytes(),
+        // memory.copy and memory.fill at odd addresses, more than a word.
+        {
+            let mut c = Code::new();
+            c.i32(501).i32(0x5a).i32(19).op(0xfc).u(11).u(0);
+            c.i32(523).i32(33).i32(13).op(0xfc).u(10).u(0).u(0);
+            c.i32(505).i32(503).i32(11).op(0xfc).u(10).u(0).u(0);
+            c.i32(503).mem(0x29, 0).i32(525).mem(0x29, 0).op(0x85).i32(509).mem(0x29, 0).op(0x85);
+            c.bytes()
+        },
+        // A hint is not a promise: 4 for an address that is odd.
+        Code::new().i32(33).mem_aligned(0x29, 2, 0).bytes(),
+    ]
+    .into_iter()
+    .map(Code)
+    .collect();
+    main_of_results(&mut w, write, &pieces);
+    let wasm = w.finish();
+    let m = import(&wasm, &Options::default()).unwrap();
+    let text = m.to_string();
+    // The loads and stores of main whose hints are below their sizes say
+    // 1, and only those; the words of memory.copy and memory.fill too.
+    let main = text.split("\nfn @").find(|f| f.split('(').next().is_some_and(|n| n.ends_with("_main"))).expect("main");
+    let said = |a: u32| main.matches(&format!(" align {a}\n")).count();
+    assert_eq!((said(1), said(2), said(4)), (27, 0, 0), "{main}");
+    for helper in ["__wasm_memmove", "__wasm_memset"] {
+        let f = text.split("\nfn @").find(|f| f.starts_with(helper)).expect(helper);
+        assert!(f.contains(" align 1\n"), "{f}");
+    }
+    let (out, _) = run_everywhere("memarg", &wasm);
+    let r: Vec<u64> = results(&out).into_iter().map(i64::cast_unsigned).collect();
+    assert_eq!(&r[..2], &[0x9988_7766_5544_3322, 0xaa99_8877_6655_4433]);
+    assert_eq!(&r[5..8], &[0x0102_0304_0506_0708, 0x0a0b_0c0d, 0x4049_0fdb]);
+    assert_eq!(&r[8..10], &[0x8877_6655_4433_2211, 0x8877_6655]);
+    assert_eq!(r[11], 0x9988_7766_5544_3322);
+}
+
+#[test]
 fn bounds_checks_can_be_disabled() {
     let wasm = trap_module(|_| Code::new().i32(70000).mem(0x28, 0).op(0x1a).bytes().into());
     let checked = import(&wasm, &Options::default()).unwrap();

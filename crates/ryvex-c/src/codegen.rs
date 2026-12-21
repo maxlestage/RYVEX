@@ -1138,11 +1138,16 @@ impl<'a> FnGen<'a> {
 
     /// Copies a value of type `ty` from `src` to `dst`: a vector of 8 bytes
     /// as the `f64` of its bits ([`FnGen::short_vector`]), which keeps the
-    /// slots it goes through promotable; anything else as [`FnGen::copy`].
+    /// slots it goes through promotable, aligned as [`FnGen::base_align`]
+    /// says; anything else as [`FnGen::copy`].
     fn copy_typed(&mut self, dst: Value, src: Value, ty: &Type) {
         if self.short_vector(ty) {
             let d = self.load(T::F64, src, 0);
-            self.store(d, dst, 0);
+            let align = self.base_align(src, 0);
+            self.misaligned(d, T::F64, align);
+            let s = self.store(d, dst, 0);
+            let align = self.base_align(dst, 0);
+            self.misaligned(s, T::F64, align);
         } else {
             let (size, align) = (self.size(ty), self.types.align(ty));
             self.copy(dst, 0, src, 0, size, align);
@@ -3282,12 +3287,18 @@ impl<'a> FnGen<'a> {
         self.ir_vector(ty).is_some() && self.size(ty) == 8
     }
 
-    /// The vector of type `vty` (that of the IR of `ty`) at `addr + off`.
+    /// The vector of type `vty` (that of the IR of `ty`) at `addr + off`,
+    /// which says the alignment of a member of a packed structure
+    /// ([`FnGen::base_align`]).
     fn load_vector(&mut self, vty: T, ty: &Type, addr: Value, off: i64) -> Value {
+        let align = self.base_align(addr, off);
         if !self.short_vector(ty) {
-            return self.load(vty, addr, off);
+            let v = self.load(vty, addr, off);
+            self.misaligned(v, vty, align);
+            return v;
         }
         let d = self.load(T::F64, addr, off);
+        self.misaligned(d, T::F64, align);
         self.short_of_bits(vty, d)
     }
 
@@ -3307,10 +3318,12 @@ impl<'a> FnGen<'a> {
     }
 
     /// Stores the vector `v` of the IR of `ty` at `addr + off`: of 8 bytes,
-    /// its low half alone.
+    /// its low half alone. Aligned as [`FnGen::load_vector`] says.
     fn store_vector(&mut self, v: Value, ty: &Type, addr: Value, off: i64) {
         let x = if self.short_vector(ty) { self.bits_of_short(v) } else { v };
-        self.store(x, addr, off);
+        let s = self.store(x, addr, off);
+        let (t, align) = (self.ty(x), self.base_align(addr, off));
+        self.misaligned(s, t, align);
     }
 
     /// The picks of a `vshuffle` of two vectors of `n` elements each into
@@ -3411,7 +3424,9 @@ impl<'a> FnGen<'a> {
         // Of 8 bytes, the `f64` of its bits, as everywhere else.
         let t = if self.short_vector(ty) { T::F64 } else { vty };
         let v = self.load(t, src.base, src.off);
-        self.store(v, dst.base, dst.off);
+        self.misaligned(v, t, src.align);
+        let s = self.store(v, dst.base, dst.off);
+        self.misaligned(s, t, dst.align);
         true
     }
 

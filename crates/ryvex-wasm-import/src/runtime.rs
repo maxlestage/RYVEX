@@ -972,7 +972,9 @@ fn counted_loop(
 }
 
 /// `memmove`: 8 bytes at a time, then bytes; forwards when the destination
-/// is below the source, backwards otherwise.
+/// is below the source, backwards otherwise. The words are at any address
+/// (`memory.copy` says nothing of its addresses): their accesses say an
+/// alignment of 1.
 fn memmove() -> Function {
     let mut f = helper_function(Helper::MemMove, vec![Type::Ptr, Type::Ptr, Type::I64], None);
     let p = Builder::new(&mut f).params();
@@ -994,7 +996,11 @@ fn memmove() -> Function {
         let d = fb.bin(BinOp::Add, dst, at);
         let d = fb.cast(CastOp::Bitcast, d, Type::Ptr);
         let x = fb.b().load(t, s, 0);
-        fb.b().store(x, d, 0);
+        let y = fb.b().push(Inst::Store(x, d, 0), None);
+        if t != Type::I8 {
+            fb.f.set_align(x, 1);
+            fb.f.set_align(y, 1);
+        }
     };
 
     // Forwards: words while 8 bytes remain, then bytes.
@@ -1038,7 +1044,7 @@ fn memmove() -> Function {
     f
 }
 
-/// `memset`: 8 bytes at a time, then bytes.
+/// `memset`: 8 bytes at a time, then bytes, at any address as `memmove`.
 fn memset() -> Function {
     let mut f = helper_function(Helper::MemSet, vec![Type::Ptr, Type::I32, Type::I64], None);
     let p = Builder::new(&mut f).params();
@@ -1055,7 +1061,10 @@ fn memset() -> Function {
     let put = |fb: &mut Fb, at: Value, v: Value| {
         let d = fb.bin(BinOp::Add, dst, at);
         let d = fb.cast(CastOp::Bitcast, d, Type::Ptr);
-        fb.b().store(v, d, 0);
+        let s = fb.b().push(Inst::Store(v, d, 0), None);
+        if v == word {
+            fb.f.set_align(s, 1);
+        }
     };
     let i = counted_loop(
         &mut fb,

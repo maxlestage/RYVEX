@@ -6,11 +6,13 @@
 //! that have a scalar or pair representation travel as one or two RYVEX
 //! values ([`crate::operand::OpVal`]); the others stay in memory.
 
+use rustc_abi::{Align, Size};
 use rustc_index::IndexVec;
 use rustc_middle::mir::{self, BasicBlock, Body, Local, StatementKind};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt};
 use rustc_target::callconv::FnAbi;
+use ryvex_codegen::Arch;
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value};
 
 use crate::abi::{ArgPass, Signature, Slot, scratch_size, slots};
@@ -136,12 +138,42 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     }
 
     pub fn store(&mut self, v: Value, addr: Value, off: i64) {
-        match i32::try_from(off) {
-            Ok(off) => self.bx().store(v, addr, off),
-            Err(_) => {
-                let a = self.ptr_off(addr, off);
-                self.bx().store(v, a, 0)
-            }
+        self.store_access(v, addr, off);
+    }
+
+    /// The store of `store`, given back.
+    fn store_access(&mut self, v: Value, addr: Value, off: i64) -> Value {
+        let (addr, off) = match i32::try_from(off) {
+            Ok(off) => (addr, off),
+            Err(_) => (self.ptr_off(addr, off), 0),
+        };
+        self.push(Inst::Store(v, addr, off), None)
+    }
+
+    /// A load from `addr + off`, `addr` aligned to `align`: an access the
+    /// alignment of `addr + off` does not cover says it (see
+    /// [`ryvex_ir::Function::align`]), as the `align` LLVM is given.
+    pub fn load_aligned(&mut self, ty: Type, addr: Value, off: i64, align: Align) -> Value {
+        let v = self.load(ty, addr, off);
+        self.say_align(v, ty, align, off);
+        v
+    }
+
+    /// A store to `addr + off`, `addr` aligned to `align` (see
+    /// [`FnCx::load_aligned`]).
+    pub fn store_aligned(&mut self, v: Value, addr: Value, off: i64, align: Align) {
+        let s = self.store_access(v, addr, off);
+        let ty = self.ty(v);
+        self.say_align(s, ty, align, off);
+    }
+
+    /// Gives the access `v` of type `ty` the alignment of `addr + off` when
+    /// it is below the bytes the access takes; an access that says nothing
+    /// is aligned on its size.
+    fn say_align(&mut self, v: Value, ty: Type, align: Align, off: i64) {
+        let align = align_at(align, off).bytes();
+        if align < u64::from(ty.bytes()) {
+            self.func.set_align(v, align as u32);
         }
     }
 
@@ -223,23 +255,39 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         self.bx().call(callee, args, ret)
     }
 
-    /// Copies `size` bytes; small copies are done inline.
+    /// Copies `size` bytes between two addresses aligned on 8 bytes;
+    /// small copies are done inline.
     pub fn memcpy(&mut self, dst: Value, src: Value, size: u64) {
+        let eight = Align::EIGHT;
+        self.memcpy_aligned(dst, eight, src, eight, size);
+    }
+
+    /// Copies `size` bytes from `src`, aligned to `src_align`, to `dst`,
+    /// aligned to `dst_align`; small copies are done inline, in accesses
+    /// that say the alignment their addresses lack. On RISC-V, which
+    /// splits those (see `ryvex_codegen::unaligned`), the pieces are no
+    /// wider than the alignment, as LLVM copies there, and more than 16 of
+    /// them are a call of `memcpy`.
+    pub fn memcpy_aligned(&mut self, dst: Value, dst_align: Align, src: Value, src_align: Align, size: u64) {
         if size == 0 {
             return;
         }
-        if size <= 64 {
+        let widest = match self.cx.arch {
+            Arch::Riscv64 => dst_align.min(src_align).bytes().min(8),
+            _ => 8,
+        };
+        if size <= 64 && size.div_ceil(widest) <= 16 {
             let mut off = 0u64;
             while off < size {
                 let left = size - off;
-                let t = match left {
+                let t = match left.min(widest) {
                     8.. => Type::I64,
                     4..=7 => Type::I32,
                     2..=3 => Type::I16,
                     _ => Type::I8,
                 };
-                let v = self.load(t, src, off as i64);
-                self.store(v, dst, off as i64);
+                let v = self.load_aligned(t, src, off as i64, src_align);
+                self.store_aligned(v, dst, off as i64, dst_align);
                 off += t.bytes() as u64;
             }
             return;
@@ -431,16 +479,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     for (&(_, off), v) in parts.iter().zip(vals) {
                         self.store(v, tmp, off as i64);
                     }
-                    self.memcpy(place.ptr, tmp, place.layout.size.bytes());
+                    self.memcpy_aligned(place.ptr, place.align, tmp, Align::EIGHT, place.layout.size.bytes());
                 } else {
+                    // The registers of a value cast to wider integers may be
+                    // wider than the alignment of its slot.
                     for (&(_, off), v) in parts.iter().zip(vals) {
-                        self.store(v, place.ptr, off as i64);
+                        self.store_aligned(v, place.ptr, off as i64, place.align);
                     }
                 }
             }
             ArgPass::Indirect => {
                 // A field of a spread tuple, passed by pointer: copy it in.
-                self.memcpy(place.ptr, params[*next], place.layout.size.bytes());
+                let align = place.layout.align;
+                self.memcpy_aligned(place.ptr, place.align, params[*next], align, place.layout.size.bytes());
                 *next += 1;
             }
             ArgPass::Ignore | ArgPass::Unsupported(_) => {}
@@ -506,6 +557,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
 
 fn bug_unsupported(fx: &mut FnCx<'_, '_>, what: &str) {
     fx.unsupported(what);
+}
+
+/// The alignment of `addr + off` for an address aligned to `align`.
+pub fn align_at(align: Align, off: i64) -> Align {
+    align.restrict_for_offset(Size::from_bytes(off.unsigned_abs()))
 }
 
 /// The integer type of a number of bits.

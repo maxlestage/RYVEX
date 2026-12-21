@@ -383,6 +383,11 @@ impl Code {
         self.op(op).u(0).u(offset as u64)
     }
 
+    /// A load or store with the log2 of an alignment and an offset.
+    pub fn mem_aligned(&mut self, op: u8, align: u32, offset: u32) -> &mut Code {
+        self.op(op).u(align as u64).u(offset as u64)
+    }
+
     /// `block`, `loop` or `if` with a block type byte (0x40 for none).
     pub fn begin(&mut self, op: u8, bt: u8) -> &mut Code {
         self.op(op).op(bt)

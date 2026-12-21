@@ -658,8 +658,16 @@ fn swap_bytes(b: &mut Builder, v: Value) -> Value {
 /// they are little-endian whatever the target, so on a big-endian one the
 /// bytes are read as an integer and reversed.
 pub(crate) fn load_le(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32) -> Value {
+    load_le_aligned(b, order, t, p, off, 0)
+}
+
+/// [`load_le`] with the alignment hint of a `memarg`, in bytes (see
+/// [`say_hint`]); 0 for none.
+pub(crate) fn load_le_aligned(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32, hint: u32) -> Value {
     if order == ByteOrder::Little || t == Type::I8 {
-        return b.load(t, p, off);
+        let v = b.load(t, p, off);
+        say_hint(b, v, t, hint);
+        return v;
     }
     let int = match t {
         Type::F32 => Type::I32,
@@ -667,24 +675,45 @@ pub(crate) fn load_le(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off:
         t => t,
     };
     let raw = b.load(int, p, off);
+    say_hint(b, raw, int, hint);
     let x = swap_bytes(b, raw);
     if int == t { x } else { b.cast(CastOp::Bitcast, x, t) }
 }
 
 /// The store that [`load_le`] reads.
 pub(crate) fn store_le(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32) {
+    store_le_aligned(b, order, v, p, off, 0)
+}
+
+/// The store that [`load_le_aligned`] reads.
+pub(crate) fn store_le_aligned(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32, hint: u32) {
     let t = b.func.value_type(v);
-    if order == ByteOrder::Little || t == Type::I8 {
-        b.store(v, p, off);
-        return;
-    }
-    let x = match t {
-        Type::F32 => b.cast(CastOp::Bitcast, v, Type::I32),
-        Type::F64 => b.cast(CastOp::Bitcast, v, Type::I64),
-        _ => v,
+    let x = if order == ByteOrder::Little || t == Type::I8 {
+        v
+    } else {
+        let x = match t {
+            Type::F32 => b.cast(CastOp::Bitcast, v, Type::I32),
+            Type::F64 => b.cast(CastOp::Bitcast, v, Type::I64),
+            _ => v,
+        };
+        swap_bytes(b, x)
     };
-    let x = swap_bytes(b, x);
-    b.store(x, p, off);
+    let s = b.push(Inst::Store(x, p, off), None);
+    say_hint(b, s, t, hint);
+}
+
+/// What the access `v` of type `t` says of its address, from the alignment
+/// hint of its `memarg` (`2^align` bytes): an alignment of 1 when the hint
+/// is below the bytes of the access. The hint is not a promise (WebAssembly
+/// runs a misaligned access all the same), so no more than 1 is said: an
+/// address said to be aligned to 4 that is not would stop the interpreter,
+/// and SPARC64 on the words it is split into. A hint of the size of the
+/// access leaves it as before (SPARC64 still tests its address, MIPS64
+/// still reads it in pieces).
+fn say_hint(b: &mut Builder, v: Value, t: Type, hint: u32) {
+    if hint != 0 && hint < t.bytes() {
+        b.func.set_align(v, 1);
+    }
 }
 
 fn data(name: impl Into<String>, writable: bool, align: u32, bytes: Vec<u8>, relocs: Vec<Reloc>) -> Data {

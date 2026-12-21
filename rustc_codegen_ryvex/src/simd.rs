@@ -3,6 +3,7 @@
 //! operations. This is slow but exact, and enough for the SSE2, Advanced
 //! SIMD and LSX code the standard library's hash tables use.
 
+use rustc_abi::Align;
 use rustc_middle::mir::{BinOp as MirBin, UnOp as MirUn};
 use rustc_middle::ty::layout::TyAndLayout;
 use ryvex_ir::{BinOp, ICond, Type, Value};
@@ -80,9 +81,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             r = self.bin(BinOp::Or, r, bit);
         }
         let zero = self.iconst(Type::I64, 0);
-        self.store(r, dest.ptr, 0);
+        self.store_aligned(r, dest.ptr, 0, dest.align);
         for at in (8..dest.layout.size.bytes()).step_by(8) {
-            self.store(zero, dest.ptr, at as i64);
+            self.store_aligned(zero, dest.ptr, at as i64, dest.align);
         }
     }
 
@@ -149,11 +150,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let a = self.spill(ops[0]);
                 let i = self.imm(ops[1]);
                 let v = self.lane(a, i, elem);
-                self.store_operand(v, dest.ptr);
+                self.store_to(v, dest);
             }
             "simd_insert" | "simd_insert_dyn" => {
                 let (_, elem) = self.lanes(ops[0].layout);
-                self.store_operand(ops[0], dest.ptr);
+                self.store_to(ops[0], dest);
                 let i = self.imm(ops[1]);
                 let i = self.int_resize(i, Type::I64, false);
                 let size = self.iconst(Type::I64, elem.size.bytes() as i64);
@@ -221,7 +222,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 match repr(dest.layout) {
                     Repr::Scalar(t) => {
                         let v = self.int_resize(r, t, false);
-                        self.store(v, dest.ptr, 0);
+                        self.store_aligned(v, dest.ptr, 0, dest.align);
                     }
                     _ => {
                         // A byte array, little-endian.
@@ -229,7 +230,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             let k = self.iconst(Type::I64, 8 * byte as i64);
                             let b = self.bin(BinOp::LShr, r, k);
                             let b = self.int_resize(b, Type::I8, false);
-                            self.store(b, dest.ptr, byte as i64);
+                            self.store_aligned(b, dest.ptr, byte as i64, dest.align);
                         }
                     }
                 }
@@ -253,7 +254,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let v = self.lane(both, k, elem);
                     self.set_lane(tmp, i, v, elem);
                 }
-                self.memcpy(dest.ptr, tmp, out_n * size);
+                self.memcpy_aligned(dest.ptr, dest.align, tmp, Align::from_bytes(16).unwrap(), out_n * size);
             }
             "simd_cast" | "simd_as" => {
                 let (n, from) = self.lanes(ops[0].layout);
@@ -288,7 +289,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         let op = if name == "simd_reduce_all" { BinOp::And } else { BinOp::Or };
                         acc = self.bin(op, acc, t);
                     }
-                    self.store(acc, dest.ptr, 0);
+                    self.store_aligned(acc, dest.ptr, 0, dest.align);
                     return true;
                 }
                 let op = match name {
@@ -303,7 +304,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let x = self.lane_at(a, i, elem);
                     acc = self.codegen_binop(op, acc, x, elem);
                 }
-                self.store_operand(acc, dest.ptr);
+                self.store_to(acc, dest);
             }
             _ => return false,
         }

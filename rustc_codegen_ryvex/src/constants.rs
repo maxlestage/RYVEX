@@ -45,7 +45,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let bytes = bits.to_le_bytes()[..size].to_vec();
                     let name = self.cx.bytes_data(bytes, layout.align.bytes() as u32);
                     let p = self.bx().addr(name);
-                    OpVal::Mem(p)
+                    OpVal::Mem(p, layout.align)
                 }
             },
             ConstValue::Slice { alloc_id, meta } => {

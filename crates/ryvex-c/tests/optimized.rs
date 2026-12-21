@@ -525,3 +525,37 @@ void fill(int *p) { memset(p, 0, 8); }
         assert_eq!(alignments(&m, "fill"), [("i64".to_string(), 4)], "{n}");
     }
 }
+
+/// A vector member of a packed structure, read, written and copied whole
+/// (an `f64` for one of 8 bytes), says its alignment; one of an aligned
+/// structure says nothing.
+#[test]
+fn vectors_in_packed_structures_say_their_alignment() {
+    let src = r#"
+typedef int v4si __attribute__((vector_size(16)));
+typedef short v4hi __attribute__((vector_size(8)));
+struct __attribute__((packed)) pv { char c; v4si v; v4hi h; };
+struct aligned_v { char c; v4si v; v4hi h; };
+v4si get(struct pv *p) { return p->v + p->v; }
+void put(struct pv *p, v4si x) { p->v = x * x; }
+v4hi half(struct pv *p) { v4hi h = p->h; return h + h; }
+void put_half(struct pv *p, v4hi x) { p->h = x; }
+v4si plain(struct aligned_v *p, v4si x) { p->v = x; p->h = p->h + p->h; return p->v + p->v; }
+"#;
+    for arch in ARCHS {
+        let n = arch.name();
+        let m = compile(src, arch, Level::O0);
+        let said = |name: &str| alignments(&m, name).into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        let s = |t: &str, x: u32| (t.to_string(), x);
+        // A vector of the IR only where the target computes it whole.
+        if function(&m, "get").to_string().contains("i32x4 = load") {
+            assert_eq!(said("get"), [s("i32x4", 1), s("i32x4", 1)], "{n}: {}", function(&m, "get"));
+            assert_eq!(said("put"), [s("i32x4", 1)], "{n}: {}", function(&m, "put"));
+        }
+        if function(&m, "half").to_string().contains("vsplat") {
+            assert_eq!(said("half"), [s("f64", 1)], "{n}: {}", function(&m, "half"));
+            assert_eq!(said("put_half"), [s("f64", 1)], "{n}: {}", function(&m, "put_half"));
+        }
+        assert!(said("plain").is_empty(), "{n}: {}", function(&m, "plain"));
+    }
+}

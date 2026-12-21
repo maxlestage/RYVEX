@@ -2,6 +2,7 @@
 //! handled here are called through their fallback body when they have one
 //! (rustc then compiles that body like any function).
 
+use rustc_abi::Align;
 use rustc_attr_ir::LangItem;
 use rustc_middle::mir::{self, SourceInfo};
 use rustc_middle::ty::layout::{TyAndLayout, ValidityRequirement};
@@ -41,7 +42,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             match tcx.const_eval_instance(self.cx.typing_env(), instance, source_info.span) {
                 Ok(val) => {
                     let op = self.const_value(val, dest.layout);
-                    self.store_operand(op, dest.ptr);
+                    self.store_to(op, dest);
                 }
                 Err(_) => self.unsupported(&format!("the intrinsic {name} on these types")),
             }
@@ -61,7 +62,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let ops: Vec<OpRef<'tcx>> = args.iter().map(|a| self.codegen_operand(&a.node)).collect();
         let result = |fx: &mut Self, v: Value| {
             let op = OpRef { val: OpVal::Imm(v), layout: dest.layout };
-            fx.store_operand(op, dest.ptr);
+            fx.store_to(op, dest);
         };
         match name {
             "abort" | "abort_immediate" | "breakpoint" | "unreachable" => self.trap(),
@@ -69,7 +70,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let v = self.caller_location_value(source_info);
                 result(self, v);
             }
-            "black_box" | "likely" | "unlikely" => self.store_operand(ops[0], dest.ptr),
+            "black_box" | "likely" | "unlikely" => self.store_to(ops[0], dest),
             "cold_path" | "assume" | "forget" => {}
             "ub_checks" => {
                 let v = self.iconst(Type::I8, tcx.sess.ub_checks() as i64);
@@ -98,17 +99,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             "volatile_load" | "unaligned_volatile_load" => {
                 let p = self.imm(ops[0]);
-                let op = self.load_operand(PlaceRef::new(p, dest.layout));
-                self.store_operand(op, dest.ptr);
+                let align = if name == "volatile_load" { dest.layout.align } else { Align::ONE };
+                let op = self.load_operand(PlaceRef::aligned(p, dest.layout, align));
+                self.store_to(op, dest);
             }
             "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
                 let p = self.imm(ops[0]);
-                self.store_operand(ops[1], p);
+                let align = if name == "unaligned_volatile_store" { Align::ONE } else { ops[1].layout.align };
+                self.store_operand_aligned(ops[1], p, align);
             }
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse" => {
                 if repr(ops[0].layout) == Repr::Mem {
                     let r = self.wide_bit_intrinsic(name, ops[0], dest.layout);
-                    self.store_operand(r, dest.ptr);
+                    self.store_to(r, dest);
                     return true;
                 }
                 let x = self.imm(ops[0]);
@@ -123,7 +126,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 if repr(ops[0].layout) == Repr::Mem {
                     let s = self.imm(ops[1]);
                     let r = self.wide_rotate(name == "rotate_left", ops[0], s, dest.layout);
-                    self.store_operand(r, dest.ptr);
+                    self.store_to(r, dest);
                     return true;
                 }
                 let x = self.imm(ops[0]);
@@ -145,7 +148,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "exact_div" | "unchecked_div" | "unchecked_rem" => {
                 let op = if name == "unchecked_rem" { mir::BinOp::Rem } else { mir::BinOp::Div };
                 let r = self.codegen_binop(op, ops[0], ops[1], dest.layout);
-                self.store_operand(r, dest.ptr);
+                self.store_to(r, dest);
             }
             "saturating_add" | "saturating_sub" => {
                 if repr(ops[0].layout) == Repr::Mem {
@@ -256,7 +259,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     _ => mir::BinOp::Rem,
                 };
                 let r = self.codegen_binop(op, ops[0], ops[1], dest.layout);
-                self.store_operand(r, dest.ptr);
+                self.store_to(r, dest);
             }
             // The square root of IEEE 754, correctly rounded: an instruction
             // of every target (`fsqrt`), where a call of the C library would

@@ -7,7 +7,7 @@ use rustc_middle::ty::{self, Instance, Ty};
 use ryvex_ir::{BinOp, CastOp, FCond, ICond, Type, UnOp, Value};
 
 use crate::abi::{Repr, repr};
-use crate::function::FnCx;
+use crate::function::{FnCx, align_at};
 use crate::operand::{OpRef, OpVal};
 use crate::place::PlaceRef;
 
@@ -16,12 +16,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         match rv {
             Rvalue::Use(op, _) | Rvalue::WrapUnsafeBinder(op, _) => {
                 let o = self.codegen_operand(op);
-                self.store_operand(o, dest.ptr);
+                self.store_to(o, dest);
             }
             Rvalue::CopyForDeref(place) | Rvalue::Reborrow(_, _, place) => {
                 let p = self.codegen_place(*place);
                 let o = self.load_operand(p);
-                self.store_operand(o, dest.ptr);
+                self.store_to(o, dest);
             }
             Rvalue::Repeat(op, count) => {
                 let o = self.codegen_operand(op);
@@ -34,41 +34,41 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     Some(m) => OpVal::Pair(p.ptr, m),
                     None => OpVal::Imm(p.ptr),
                 };
-                self.store_operand(OpRef { val, layout: dest.layout }, dest.ptr);
+                self.store_to(OpRef { val, layout: dest.layout }, dest);
             }
             Rvalue::ThreadLocalRef(def_id) => {
                 let p = self.thread_local_address(*def_id);
-                self.store(p, dest.ptr, 0);
+                self.store_aligned(p, dest.ptr, 0, dest.align);
             }
             Rvalue::Cast(kind, op, _) => {
                 let o = self.codegen_operand(op);
                 if let CastKind::PointerCoercion(PointerCoercion::Unsize, _) = kind
-                    && let OpVal::Mem(src) = o.val
+                    && let OpVal::Mem(src, align) = o.val
                 {
                     // A struct holding a pointer: coerced field by field.
-                    self.coerce_unsized_into(PlaceRef::new(src, o.layout), dest);
+                    self.coerce_unsized_into(PlaceRef::aligned(src, o.layout, align), dest);
                     return;
                 }
                 let r = self.codegen_cast(*kind, o, dest.layout);
-                self.store_operand(r, dest.ptr);
+                self.store_to(r, dest);
             }
             Rvalue::BinaryOp(op, ops) => {
                 let a = self.codegen_operand(&ops.0);
                 let b = self.codegen_operand(&ops.1);
                 let r = self.codegen_binop(*op, a, b, dest.layout);
-                self.store_operand(r, dest.ptr);
+                self.store_to(r, dest);
             }
             Rvalue::UnaryOp(op, a) => {
                 let a = self.codegen_operand(a);
                 let r = self.codegen_unop(*op, a, dest.layout);
-                self.store_operand(r, dest.ptr);
+                self.store_to(r, dest);
             }
             Rvalue::Discriminant(place) => {
                 let p = self.codegen_place(*place);
                 match repr(dest.layout) {
                     Repr::Scalar(t) => {
                         let v = self.read_discriminant(p, t);
-                        self.store(v, dest.ptr, 0);
+                        self.store_aligned(v, dest.ptr, 0, dest.align);
                     }
                     _ => self.unsupported(&format!("a discriminant of type `{}`", dest.layout.ty)),
                 }
@@ -86,7 +86,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         if count <= 8 {
             for i in 0..count {
                 let p = self.ptr_off(dest.ptr, (i * size) as i64);
-                self.store_operand(elem, p);
+                self.store_operand_aligned(elem, p, align_at(dest.align, (i * size) as i64));
             }
             return;
         }
@@ -105,7 +105,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let s = self.iconst(Type::I64, size as i64);
         let off = self.bin(BinOp::Mul, i, s);
         let p = self.ptr_add(dest.ptr, off);
-        self.store_operand(elem, p);
+        self.store_operand_aligned(elem, p, align_at(dest.align, size as i64));
         let one = self.iconst(Type::I64, 1);
         let next = self.bin(BinOp::Add, i, one);
         self.store(next, counter, 0);
@@ -126,7 +126,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 for (i, op) in ops.iter().enumerate() {
                     let o = self.codegen_operand(op);
                     let p = self.ptr_off(dest.ptr, (i as u64 * size) as i64);
-                    self.store_operand(o, p);
+                    self.store_operand_aligned(o, p, align_at(dest.align, (i as u64 * size) as i64));
                 }
             }
             AggregateKind::RawPtr(..) => {
@@ -140,7 +140,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         OpVal::Pair(data, m)
                     }
                 };
-                self.store_operand(OpRef { val, layout: dest.layout }, dest.ptr);
+                self.store_to(OpRef { val, layout: dest.layout }, dest);
             }
             AggregateKind::Adt(def_id, variant, _, _, active_field) => {
                 let adt = self.tcx.adt_def(*def_id);
@@ -148,7 +148,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     // A union: one field.
                     let o = self.codegen_operand(&ops[rustc_abi::FieldIdx::from_u32(0)]);
                     let field = dest.project_field(self, f.as_usize());
-                    self.store_operand(o, field.ptr);
+                    self.store_to(o, field);
                     return;
                 }
                 let vdest = if adt.is_enum() { dest.downcast(self, *variant) } else { dest };
@@ -158,7 +158,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         continue;
                     }
                     let field = vdest.project_field(self, i);
-                    self.store_operand(o, field.ptr);
+                    self.store_to(o, field);
                 }
                 if adt.is_enum() {
                     self.set_discriminant(dest, *variant);
@@ -174,7 +174,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         continue;
                     }
                     let field = dest.project_field(self, i);
-                    self.store_operand(o, field.ptr);
+                    self.store_to(o, field);
                 }
                 // A new coroutine starts in its "unresumed" state.
                 if matches!(kind, AggregateKind::Coroutine(..)) {
@@ -245,7 +245,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         return r;
                     }
                     self.unsupported(&format!("a cast from `{}` to `{}`", op.layout.ty, to.ty));
-                    return OpRef { val: OpVal::Mem(self.undef(Type::Ptr)), layout: to };
+                    return OpRef::mem(self.undef(Type::Ptr), to);
                 };
                 let v = self.imm(op);
                 let r = match kind {
@@ -296,11 +296,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let p = self.alloca(16, 16);
                 self.store(lo, p, 0);
                 self.store(hi, p, 8);
-                OpRef { val: OpVal::Mem(p), layout: to }
+                OpRef::mem(p, to)
             }
             (Repr::Mem, Repr::Mem) => {
                 let p = self.spill(op);
-                OpRef { val: OpVal::Mem(p), layout: to }
+                OpRef::mem(p, to)
             }
             _ => {
                 self.unsupported(&format!("a cast from `{}` to `{}`", op.layout.ty, to.ty));
@@ -321,7 +321,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             _ => {
                 let p = self.spill(op);
                 self.coerce_unsized_into(PlaceRef::new(p, op.layout), PlaceRef::new(p, to));
-                return OpRef { val: OpVal::Mem(p), layout: to };
+                return OpRef::mem(p, to);
             }
         };
         let info = self.unsized_info(src_pointee, dst_pointee, old);
@@ -388,7 +388,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             (ty::Ref(..) | ty::RawPtr(..), ty::Ref(..) | ty::RawPtr(..)) => {
                 let op = self.load_operand(src);
                 let r = self.unsize_operand(op, dst.layout);
-                self.store_operand(r, dst.ptr);
+                self.store_to(r, dst);
             }
             (ty::Adt(def, _), ty::Adt(..)) => {
                 let n = def.non_enum_variant().fields.len();
@@ -404,23 +404,24 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let op = self.load_operand(sf);
                     let op = if sf.layout.ty == df.layout.ty {
                         match op.val {
-                            OpVal::Mem(_) => OpRef { val: OpVal::Mem(self.spill_copy(op)), layout: op.layout },
+                            OpVal::Mem(..) => OpRef::mem(self.spill_copy(op), op.layout),
                             _ => op,
                         }
                     } else {
                         match op.val {
-                            OpVal::Mem(p) => {
+                            OpVal::Mem(p, align) => {
                                 let tmp = self.alloca_layout(df.layout);
-                                self.coerce_unsized_into(PlaceRef::new(p, sf.layout), PlaceRef::new(tmp, df.layout));
-                                OpRef { val: OpVal::Mem(tmp), layout: df.layout }
+                                let src = PlaceRef::aligned(p, sf.layout, align);
+                                self.coerce_unsized_into(src, PlaceRef::new(tmp, df.layout));
+                                OpRef::mem(tmp, df.layout)
                             }
                             _ => self.unsize_operand(op, df.layout),
                         }
                     };
-                    done.push((op, df.ptr));
+                    done.push((op, df));
                 }
-                for (op, p) in done {
-                    self.store_operand(op, p);
+                for (op, df) in done {
+                    self.store_to(op, df);
                 }
             }
             _ => self.unsupported(&format!("coercing `{}` to `{}`", src.layout.ty, dst.layout.ty)),
@@ -433,7 +434,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         match op {
             MirUn::PtrMetadata => match a.val {
                 OpVal::Pair(_, m) => OpRef { val: OpVal::Imm(m), layout: to },
-                OpVal::Mem(_) => {
+                OpVal::Mem(..) => {
                     let (_, m) = self.pair(a);
                     OpRef { val: OpVal::Imm(m), layout: to }
                 }

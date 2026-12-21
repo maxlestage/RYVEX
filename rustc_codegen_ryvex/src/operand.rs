@@ -1,5 +1,6 @@
 //! Operands: values as RYVEX values (one, two, or none) or in memory.
 
+use rustc_abi::Align;
 use rustc_middle::mir;
 use rustc_middle::ty::layout::TyAndLayout;
 use ryvex_ir::{Type, Value};
@@ -16,8 +17,9 @@ pub enum OpVal {
     Imm(Value),
     /// A pair of scalars (a slice, a trait object, a `(T, bool)`...).
     Pair(Value, Value),
-    /// The address of the value in memory.
-    Mem(Value),
+    /// The address of the value in memory, and its alignment: that of the
+    /// layout, or less for a field of a packed structure.
+    Mem(Value, Align),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +31,11 @@ pub struct OpRef<'tcx> {
 impl<'tcx> OpRef<'tcx> {
     pub fn zst(layout: TyAndLayout<'tcx>) -> OpRef<'tcx> {
         OpRef { val: OpVal::Zst, layout }
+    }
+
+    /// A value in memory aligned as its layout wants.
+    pub fn mem(p: Value, layout: TyAndLayout<'tcx>) -> OpRef<'tcx> {
+        OpRef { val: OpVal::Mem(p, layout.align), layout }
     }
 }
 
@@ -54,42 +61,53 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let layout = place.layout;
         let val = match repr(layout) {
             Repr::Zst => OpVal::Zst,
-            Repr::Scalar(t) => OpVal::Imm(self.load(t, place.ptr, 0)),
+            Repr::Scalar(t) => OpVal::Imm(self.load_aligned(t, place.ptr, 0, place.align)),
             Repr::Pair(a, b, off) => {
-                let x = self.load(a, place.ptr, 0);
-                let y = self.load(b, place.ptr, off as i64);
+                let x = self.load_aligned(a, place.ptr, 0, place.align);
+                let y = self.load_aligned(b, place.ptr, off as i64, place.align);
                 OpVal::Pair(x, y)
             }
-            Repr::Mem => OpVal::Mem(place.ptr),
+            Repr::Mem => OpVal::Mem(place.ptr, place.align),
         };
         OpRef { val, layout }
     }
 
-    /// Writes a value into memory, with the layout of the value.
+    /// Writes a value into memory, with the layout of the value, at an
+    /// address aligned as the layout wants.
     pub fn store_operand(&mut self, op: OpRef<'tcx>, dest: Value) {
+        self.store_operand_aligned(op, dest, op.layout.align);
+    }
+
+    /// Writes a value into a place, with the layout of the value.
+    pub fn store_to(&mut self, op: OpRef<'tcx>, dest: PlaceRef<'tcx>) {
+        self.store_operand_aligned(op, dest.ptr, dest.align);
+    }
+
+    /// Writes a value into memory at an address aligned to `align`.
+    pub fn store_operand_aligned(&mut self, op: OpRef<'tcx>, dest: Value, align: Align) {
         match op.val {
             OpVal::Zst => {}
             OpVal::Imm(v) => match repr(op.layout) {
                 Repr::Scalar(t) => {
                     let v = self.convert_scalar(v, t);
-                    self.store(v, dest, 0)
+                    self.store_aligned(v, dest, 0, align)
                 }
-                _ => self.store(v, dest, 0),
+                _ => self.store_aligned(v, dest, 0, align),
             },
             OpVal::Pair(a, b) => match repr(op.layout) {
                 Repr::Pair(ta, tb, off) => {
                     let a = self.convert_scalar(a, ta);
                     let b = self.convert_scalar(b, tb);
-                    self.store(a, dest, 0);
-                    self.store(b, dest, off as i64);
+                    self.store_aligned(a, dest, 0, align);
+                    self.store_aligned(b, dest, off as i64, align);
                 }
                 _ => {
                     self.unsupported(&format!("storing a pair as `{}`", op.layout.ty));
                 }
             },
-            OpVal::Mem(src) => {
+            OpVal::Mem(src, src_align) => {
                 if src != dest {
-                    self.memcpy(dest, src, op.layout.size.bytes());
+                    self.memcpy_aligned(dest, align, src, src_align, op.layout.size.bytes());
                 }
             }
         }
@@ -112,8 +130,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn imm(&mut self, op: OpRef<'tcx>) -> Value {
         match op.val {
             OpVal::Imm(v) => v,
-            OpVal::Mem(p) => match repr(op.layout) {
-                Repr::Scalar(t) => self.load(t, p, 0),
+            OpVal::Mem(p, align) => match repr(op.layout) {
+                Repr::Scalar(t) => self.load_aligned(t, p, 0, align),
                 _ => {
                     self.unsupported(&format!("a value of `{}` used as a scalar", op.layout.ty));
                     self.undef(Type::I64)
@@ -131,10 +149,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn pair(&mut self, op: OpRef<'tcx>) -> (Value, Value) {
         match op.val {
             OpVal::Pair(a, b) => (a, b),
-            OpVal::Mem(p) => match repr(op.layout) {
+            OpVal::Mem(p, align) => match repr(op.layout) {
                 Repr::Pair(ta, tb, off) => {
-                    let a = self.load(ta, p, 0);
-                    let b = self.load(tb, p, off as i64);
+                    let a = self.load_aligned(ta, p, 0, align);
+                    let b = self.load_aligned(tb, p, off as i64, align);
                     (a, b)
                 }
                 _ => {
@@ -149,10 +167,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
-    /// The address of a copy of the value in memory (the value itself when
-    /// it is already in memory).
+    /// The address of a copy of the value in memory, aligned as its layout
+    /// wants (the value itself when it is already in such memory).
     pub fn spill(&mut self, op: OpRef<'tcx>) -> Value {
-        if let OpVal::Mem(p) = op.val {
+        if let OpVal::Mem(p, align) = op.val
+            && align >= op.layout.align
+        {
             return p;
         }
         let p = self.alloca_layout(op.layout);
@@ -175,8 +195,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             return OpRef::zst(field);
         }
         match op.val {
-            OpVal::Mem(p) => {
-                let place = PlaceRef::new(p, op.layout).project_field_with(self, i, field);
+            OpVal::Mem(p, align) => {
+                let place = PlaceRef::aligned(p, op.layout, align).project_field_with(self, i, field);
                 self.load_operand(place)
             }
             OpVal::Imm(v) => OpRef { val: OpVal::Imm(v), layout: field },
@@ -193,7 +213,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn transmute_operand(&mut self, op: OpRef<'tcx>, to: TyAndLayout<'tcx>) -> OpRef<'tcx> {
         match (op.val, repr(to)) {
             (_, Repr::Zst) => OpRef::zst(to),
-            (OpVal::Mem(p), _) => self.load_operand(PlaceRef::new(p, to)),
+            (OpVal::Mem(p, align), _) => self.load_operand(PlaceRef::aligned(p, to, align)),
             (OpVal::Imm(v), Repr::Scalar(t)) if self.ty(v).bits() == t.bits() => {
                 let v = self.bitcast(v, t);
                 OpRef { val: OpVal::Imm(v), layout: to }

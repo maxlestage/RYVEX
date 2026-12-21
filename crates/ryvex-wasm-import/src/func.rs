@@ -19,9 +19,10 @@
 //! whose incoming values are all one value (or themselves) are replaced by
 //! that value.
 
-use crate::decode::{BlockType, Body, FuncType, Op, ValType};
+use crate::decode::{BlockType, Body, FuncType, MemArg, Op, ValType};
 use crate::translate::{
-    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, descriptor, emit_call, emit_ret, ir_signature, ir_type, load_le, store_le,
+    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, descriptor, emit_call, emit_ret, ir_signature, ir_type, load_le_aligned,
+    store_le_aligned,
 };
 use crate::{Error, runtime::Helper};
 use ryvex_ir::{BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Term, Type, Value};
@@ -713,8 +714,8 @@ impl Tx<'_, '_> {
                 let slot = self.table_slot(*t, i)?;
                 self.b().store(v, slot, 0);
             }
-            Op::Load(code, arg) => self.load(*code, arg.offset)?,
-            Op::Store(code, arg) => self.store(*code, arg.offset)?,
+            Op::Load(code, arg) => self.load(*code, *arg)?,
+            Op::Store(code, arg) => self.store(*code, *arg)?,
             Op::MemorySize => {
                 let bytes = self.memory_bytes()?;
                 let sixteen = self.iconst(Type::I64, 16);
@@ -1125,7 +1126,9 @@ impl Tx<'_, '_> {
         Ok(())
     }
 
-    fn load(&mut self, code: u8, offset: u32) -> Res<()> {
+    /// A load, which says an alignment of 1 when the hint of its `memarg`
+    /// is below its size.
+    fn load(&mut self, code: u8, arg: MemArg) -> Res<()> {
         let (mem, size, result, ext) = match code {
             0x28 => (Type::I32, 4, ValType::I32, None),
             0x29 => (Type::I64, 8, ValType::I64, None),
@@ -1144,9 +1147,9 @@ impl Tx<'_, '_> {
             _ => return err(format!("bad load opcode {code:#04x}")),
         };
         let addr = self.pop(ValType::I32)?;
-        let (p, off) = self.mem_addr(addr, offset, size)?;
+        let (p, off) = self.mem_addr(addr, arg.offset, size)?;
         let order = self.cx.opts.byte_order;
-        let mut v = load_le(&mut self.b(), order, mem, p, off);
+        let mut v = load_le_aligned(&mut self.b(), order, mem, p, off, hint(arg));
         if let Some(op) = ext {
             v = self.cast(op, v, ir_type(result));
         }
@@ -1154,7 +1157,8 @@ impl Tx<'_, '_> {
         Ok(())
     }
 
-    fn store(&mut self, code: u8, offset: u32) -> Res<()> {
+    /// A store, which reads the hint of its `memarg` as a load.
+    fn store(&mut self, code: u8, arg: MemArg) -> Res<()> {
         let (operand, size, narrow) = match code {
             0x36 => (ValType::I32, 4, None),
             0x37 => (ValType::I64, 8, None),
@@ -1169,14 +1173,20 @@ impl Tx<'_, '_> {
         };
         let mut v = self.pop(operand)?;
         let addr = self.pop(ValType::I32)?;
-        let (p, off) = self.mem_addr(addr, offset, size)?;
+        let (p, off) = self.mem_addr(addr, arg.offset, size)?;
         if let Some(t) = narrow {
             v = self.cast(CastOp::Trunc, v, t);
         }
         let order = self.cx.opts.byte_order;
-        store_le(&mut self.b(), order, v, p, off);
+        store_le_aligned(&mut self.b(), order, v, p, off, hint(arg));
         Ok(())
     }
+}
+
+/// The alignment hint of the `memarg` of an access, for its effective
+/// address (offset included), in bytes: `2^align`.
+fn hint(arg: MemArg) -> u32 {
+    1 << arg.align
 }
 
 /// Replaces the phis whose incoming values are one value (or the phi itself)

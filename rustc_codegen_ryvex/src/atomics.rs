@@ -141,7 +141,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "atomic_load" if plain => {
                 let p = self.imm(ops[0]);
                 let op = self.load_operand(PlaceRef::new(p, dest.layout));
-                self.store_operand(op, dest.ptr);
+                self.store_to(op, dest);
                 return;
             }
             "atomic_store" if plain => {
@@ -169,7 +169,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let p = self.imm(ops[0]);
         let result = |fx: &mut Self, v: Value| {
             let v = fx.atomic_unword(v, t);
-            fx.store_operand(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest.ptr);
+            fx.store_to(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest);
         };
         match name {
             "atomic_load" => {
@@ -200,7 +200,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (old, new) = (self.atomic_word(old), self.atomic_word(new));
                 let (prev, ok) = self.cmpxchg(size, p, old, new);
                 let prev = self.atomic_unword(prev, t);
-                self.store_operand(OpRef { val: OpVal::Pair(prev, ok), layout: dest.layout }, dest.ptr);
+                self.store_to(OpRef { val: OpVal::Pair(prev, ok), layout: dest.layout }, dest);
             }
             _ => {
                 // and, nand, or, xor, max, min, umax, umin: a loop.

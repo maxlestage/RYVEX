@@ -14,9 +14,12 @@ use crate::rvalue::icond;
 impl<'a, 'tcx> FnCx<'a, 'tcx> {
     /// The two halves of a 128-bit operand.
     pub fn wide_halves(&mut self, op: OpRef<'tcx>) -> (Value, Value) {
-        let p = self.spill(op);
-        let lo = self.load(Type::I64, p, 0);
-        let hi = self.load(Type::I64, p, 8);
+        let (p, align) = match op.val {
+            OpVal::Mem(p, align) => (p, align),
+            _ => (self.spill(op), op.layout.align),
+        };
+        let lo = self.load_aligned(Type::I64, p, 0, align);
+        let hi = self.load_aligned(Type::I64, p, 8, align);
         (lo, hi)
     }
 
@@ -25,7 +28,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let p = self.alloca(16, 16);
         self.store(lo, p, 0);
         self.store(hi, p, 8);
-        OpRef { val: OpVal::Mem(p), layout }
+        OpRef::mem(p, layout)
     }
 
     /// Calls a `compiler_builtins` function on 128-bit values; returns the
@@ -228,7 +231,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             MirBin::Shl | MirBin::ShlUnchecked | MirBin::Shr | MirBin::ShrUnchecked => {
                 let amount = match b.val {
-                    OpVal::Mem(_) => self.wide_halves(b).0,
+                    OpVal::Mem(..) => self.wide_halves(b).0,
                     _ => {
                         let v = self.imm(b);
                         self.int_resize(v, Type::I64, false)
@@ -292,7 +295,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.store(r.1, p, 8);
                 let flag_off = to.fields.offset(1).bytes();
                 self.store(of, p, flag_off as i64);
-                OpRef { val: OpVal::Mem(p), layout: to }
+                OpRef::mem(p, to)
             }
             _ => {
                 let y = self.wide_halves(b);

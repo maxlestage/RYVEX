@@ -1,7 +1,7 @@
 //! Terminators: branches, returns, calls (with the calling convention),
 //! drops and checks.
 
-use rustc_abi::ExternAbi;
+use rustc_abi::{Align, ExternAbi};
 use rustc_attr_ir::LangItem;
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{self, AssertKind, BasicBlock, ConstValue, SourceInfo, TerminatorKind, UnwindAction};
@@ -106,7 +106,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             return;
         }
         let op = self.codegen_operand(discr);
-        let v = if let OpVal::Mem(_) = op.val {
+        let v = if let OpVal::Mem(..) = op.val {
             // A 128-bit discriminant: one comparison per case.
             let x = self.wide_halves(op);
             for (value, bb) in targets.iter() {
@@ -345,10 +345,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 for (&(_, off), &v) in parts.iter().zip(&results) {
                     self.store(v, tmp, off as i64);
                 }
-                self.memcpy(dest.ptr, tmp, size);
+                self.memcpy_aligned(dest.ptr, dest.align, tmp, Align::EIGHT, size);
             } else {
                 for (&(_, off), &v) in parts.iter().zip(&results) {
-                    self.store(v, dest.ptr, off as i64);
+                    self.store_aligned(v, dest.ptr, off as i64, dest.align);
                 }
             }
         }
@@ -364,7 +364,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     (OpVal::Pair(a, b), 2) if !cast => {
                         vec![self.convert_scalar(a, parts[0].0), self.convert_scalar(b, parts[1].0)]
                     }
-                    (OpVal::Mem(p), _) if !cast => parts.iter().map(|&(t, off)| self.load(t, p, off as i64)).collect(),
+                    (OpVal::Mem(p, align), _) if !cast => {
+                        parts.iter().map(|&(t, off)| self.load_aligned(t, p, off as i64, align)).collect()
+                    }
                     _ => {
                         // Through a scratch area large enough for every register.
                         let tmp = self.alloca(scratch_size(op.layout.size.bytes(), parts), 16);
@@ -382,8 +384,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
             }
             ArgPass::Indirect => {
+                // The callee takes the value aligned as its layout wants: a
+                // field of a packed structure goes through a copy.
                 let p = match op.val {
-                    OpVal::Mem(p) if is_move => p,
+                    OpVal::Mem(p, align) if is_move && align >= op.layout.align => p,
                     _ => self.spill_copy(op),
                 };
                 out.push(p);

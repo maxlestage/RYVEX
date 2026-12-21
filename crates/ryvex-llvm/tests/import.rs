@@ -1136,3 +1136,54 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
     ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
     assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &opt, "main", &[], 10_000).unwrap().code, out.code);
 }
+
+/// A call of memcpy, memmove or memset by name says the least `align` of
+/// its pointers, nothing when one has none; the copies the optimizer makes
+/// of it heed that alignment.
+#[test]
+fn alignments_of_calls_of_memcpy() {
+    let text = r#"
+target triple = "riscv64-unknown-linux-gnu"
+
+@bytes = global [64 x i8] zeroinitializer, align 8
+
+define i32 @main() {
+  %a = getelementptr inbounds i8, ptr @bytes, i64 8
+  %b = getelementptr inbounds i8, ptr @bytes, i64 36
+  %c = getelementptr inbounds i8, ptr @bytes, i64 49
+  call ptr @memset(ptr align 8 %a, i32 7, i64 16)
+  call ptr @memcpy(ptr align 4 %b, ptr align 8 %a, i64 12)
+  call ptr @memmove(ptr %c, ptr align 8 %a, i64 9)
+  %x = load i32, ptr %b, align 4
+  %y = load i8, ptr %c, align 1
+  %z = zext i8 %y to i32
+  %r = add i32 %x, %z
+  ret i32 %r
+}
+
+declare ptr @memcpy(ptr, ptr, i64)
+declare ptr @memmove(ptr, ptr, i64)
+declare ptr @memset(ptr, i32, i64)
+"#;
+    let m = ryvex_llvm::import(text, Arch::Riscv64).unwrap_or_else(|e| panic!("import: {e}"));
+    verify::module(&m).unwrap();
+    let f = m.function("main").unwrap();
+    let said: Vec<(String, Option<u32>)> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match f.inst(v) {
+            ryvex_ir::Inst::Call(name, ..) => Some((name.clone(), f.call_align(v))),
+            _ => None,
+        })
+        .collect();
+    let want = [("memset", Some(8)), ("memcpy", Some(4)), ("memmove", None)];
+    assert_eq!(said, want.map(|(n, a)| (n.to_string(), a)), "{f}");
+    let printed = m.to_string();
+    assert!(printed.contains("align 4\n") && printed.contains("align 8\n"), "{printed}");
+    let out = interp::run_in(ryvex_ir::DataLayout::LP64, &m, "main", &[], 10_000).unwrap();
+    assert_eq!(out.code, 0x0707_0707 + 7);
+    let mut opt = m.clone();
+    ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+    assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &opt, "main", &[], 10_000).unwrap().code, out.code);
+}

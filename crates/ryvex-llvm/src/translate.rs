@@ -2882,6 +2882,18 @@ impl<'a, 'm> Fx<'a, 'm> {
             Err(name) => self.push(Inst::Call(name, call_args, sret), rt),
             Ok(p) => self.push(Inst::CallInd(p, call_args, sret), rt),
         };
+        // A call of memcpy, memmove or memset by name says what the `align`
+        // of its pointers tells of their addresses, as the expansion of
+        // `llvm.memcpy` reads it: the least, nothing when one says nothing.
+        if let Inst::Call(name, ..) = self.f.inst(call)
+            && ryvex_ir::MEMORY_FUNCTIONS.contains(&name.as_str())
+        {
+            let pointers = if name == "memset" { 1 } else { 2 };
+            let align = args.iter().take(pointers).map(|a| a.attrs.align).min().unwrap_or(0);
+            if align > 1 && align.is_power_of_two() && args.len() >= pointers {
+                self.f.set_align(call, align.min(1 << 16) as u32);
+            }
+        }
         let mut out = vec![];
         if rt.is_some() && !sret_ret {
             out.push(call);
