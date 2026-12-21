@@ -23,9 +23,10 @@
 //! division (a division of 32 bits goes through `f64`, see [`lower`]), no
 //! NEON, no `d16` to `d31`. The integer loads and stores of the IR take any
 //! address (ARMv7 does them unaligned, as Linux sets it up); those of floats
-//! go through integer registers (`vldr` and `vstr` only in the frame, where
-//! a slot is aligned): no `vldr`, `ldrd` or `ldm` meets a misaligned
-//! address.
+//! are `vldr` and `vstr` where the IR promises an address aligned to 4 (an
+//! access that says nothing of its alignment is aligned on its size, as
+//! clang takes those of C), else they go through integer registers: no
+//! `vldr`, `ldrd` or `ldm` meets a misaligned address.
 //!
 //! The older versions of the architecture ([`ryvex_codegen::arm`]: ARMv4T,
 //! ARMv5T, ARMv5TE, ARMv6, ARMv6K, ARMv6KZ, as clang reads
@@ -534,7 +535,7 @@ fn forwarded(blocks: &mut [regalloc::VBlock<Inst>]) {
                     }
                     continue;
                 }
-                Inst::Store { .. } => held.retain(|(a, _)| spill(a)),
+                Inst::Store { .. } | Inst::FStore { .. } => held.retain(|(a, _)| spill(a)),
                 Inst::Alu { .. }
                 | Inst::Mov { .. }
                 | Inst::MovOp { .. }
@@ -554,6 +555,8 @@ fn forwarded(blocks: &mut [regalloc::VBlock<Inst>]) {
                 | Inst::LeaSym { .. }
                 | Inst::LoadGot { .. }
                 | Inst::FAlu { .. }
+                | Inst::FMulAcc { .. }
+                | Inst::FLoad { .. }
                 | Inst::FUn { .. }
                 | Inst::FMov { .. }
                 | Inst::FMovCond { .. }

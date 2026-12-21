@@ -107,6 +107,9 @@ pub fn same_in_both(inst: &Inst) -> bool {
     matches!(
         inst,
         Inst::FAlu { .. }
+            | Inst::FMulAcc { .. }
+            | Inst::FLoad { .. }
+            | Inst::FStore { .. }
             | Inst::FUn { .. }
             | Inst::FMov { .. }
             | Inst::FCmp { .. }

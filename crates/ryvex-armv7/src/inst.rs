@@ -159,6 +159,12 @@ pub enum MemOp {
     Half,
 }
 
+/// Whether `vldr` and `vstr` hold the offset: a multiple of 4 below 1024
+/// either way.
+pub fn vmem_fits(off: i32) -> bool {
+    off % 4 == 0 && (-1020..=1020).contains(&off)
+}
+
 impl MemOp {
     /// Whether the instruction holds this offset: 12 bits for words and
     /// bytes, 8 for halfwords, either sign.
@@ -175,6 +181,18 @@ pub enum FOp {
     Sub,
     Mul,
     Div,
+}
+
+/// The products accumulated in a register ([`Inst::FMulAcc`]): the
+/// product rounded, then added, as `vmul` and `vadd` compute them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MulAcc {
+    /// `vmla`: `dst + a * b`.
+    Add,
+    /// `vmls`: `dst - a * b` (`dst + -(a * b)`).
+    Sub,
+    /// `vnmls`: `a * b - dst` (`-dst + a * b`).
+    SubFrom,
 }
 
 /// Float operations on one register.
@@ -432,6 +450,31 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `dst = dst + a * b`, or the other [`MulAcc`]: the product rounded
+    /// first, as a `vmul` then a `vadd` give it (VFPv2 has them).
+    FMulAcc {
+        op: MulAcc,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `vldr` of a `d` register (`double`) or of the `f32` of one at `base
+    /// + off`: an offset that is a multiple of 4 below 1024 either way
+    /// ([`vmem_fits`]), an address aligned to 4.
+    FLoad {
+        double: bool,
+        dst: Reg,
+        base: Reg,
+        off: i32,
+    },
+    /// `vstr`, as [`Inst::FLoad`].
+    FStore {
+        double: bool,
+        src: Reg,
+        base: Reg,
+        off: i32,
+    },
     /// A copy of a whole `d` register.
     FMov {
         dst: Reg,
@@ -568,6 +611,19 @@ impl MachInst for Inst {
             Inst::FMovCond { dst, src, .. } | Inst::FInsertHigh { dst, src } => {
                 f(src, Use);
                 f(dst, UseDef)
+            }
+            Inst::FMulAcc { dst, a, b, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(dst, UseDef)
+            }
+            Inst::FLoad { dst, base, .. } => {
+                f(base, Use);
+                f(dst, Def)
+            }
+            Inst::FStore { src, base, .. } => {
+                f(src, Use);
+                f(base, Use)
             }
             Inst::LoadImm { dst, .. }
             | Inst::SetCond { dst, .. }
@@ -1549,6 +1605,20 @@ impl Asm {
                     self.vfp_s(base, low(r(dst)), 0, low(r(src)))
                 }
             }
+            Inst::FMulAcc { op, double, dst, a, b } => {
+                let base = match op {
+                    MulAcc::Add => 0x0e00_0a00,
+                    MulAcc::Sub => 0x0e00_0a40,
+                    MulAcc::SubFrom => 0x0e10_0a00,
+                } | Cond::Al.bits();
+                if *double {
+                    self.vfp_d(base, r(dst), r(a), r(b))
+                } else {
+                    self.vfp_s(base, low(r(dst)), low(r(a)), low(r(b)))
+                }
+            }
+            Inst::FLoad { double, dst, base, off } => self.vmem(*double, true, r(dst), r(base), *off),
+            Inst::FStore { double, src, base, off } => self.vmem(*double, false, r(src), r(base), *off),
             Inst::FMov { dst, src } => self.fmov(Cond::Al, r(dst), r(src)),
             Inst::FMovCond { cond, dst, src } => self.fmov(*cond, r(dst), r(src)),
             Inst::FCmp { double, a, b } => {
@@ -1683,6 +1753,16 @@ mod tests {
         let d = |n| reg(D0 + n);
         assert_eq!(one(Inst::FAlu { op: FOp::Add, double: true, dst: d(0), a: d(1), b: d(2) }), [0xee31_0b02]); // vadd.f64 d0, d1, d2
         assert_eq!(one(Inst::FAlu { op: FOp::Div, double: false, dst: d(0), a: d(1), b: d(2) }), [0xee81_0a02]); // vdiv.f32 s0, s2, s4
+        let acc = |op, double| one(Inst::FMulAcc { op, double, dst: d(0), a: d(1), b: d(2) });
+        assert_eq!(acc(MulAcc::Add, true), [0xee01_0b02]); // vmla.f64 d0, d1, d2
+        assert_eq!(acc(MulAcc::Sub, true), [0xee01_0b42]); // vmls.f64 d0, d1, d2
+        assert_eq!(acc(MulAcc::SubFrom, true), [0xee11_0b02]); // vnmls.f64 d0, d1, d2
+        assert_eq!(acc(MulAcc::Add, false), [0xee01_0a02]); // vmla.f32 s0, s2, s4
+        assert_eq!(acc(MulAcc::Sub, false), [0xee01_0a42]); // vmls.f32 s0, s2, s4
+        let fload = |double, off| one(Inst::FLoad { double, dst: d(3), base: reg(1), off });
+        assert_eq!(fload(true, 8), [0xed91_3b02]); // vldr d3, [r1, #8]
+        assert_eq!(fload(false, -1020), [0xed11_3aff]); // vldr s6, [r1, #-1020]
+        assert_eq!(one(Inst::FStore { double: true, src: d(9), base: reg(2), off: 1016 }), [0xed82_9bfe]); // vstr d9, [r2, #1016]
         assert_eq!(one(Inst::FUn { op: FUnOp::Sqrt, double: true, dst: d(3), src: d(4) }), [0xeeb1_3bc4]); // vsqrt.f64 d3, d4
         assert_eq!(one(Inst::FUn { op: FUnOp::Neg, double: false, dst: d(1), src: d(1) }), [0xeeb1_1a41]); // vneg.f32 s2, s2
         assert_eq!(one(Inst::FMov { dst: d(8), src: d(1) }), [0xeeb0_8b41]); // vmov.f64 d8, d1

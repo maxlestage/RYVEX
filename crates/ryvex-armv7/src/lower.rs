@@ -22,8 +22,18 @@
 //! error of the rounding is below the distance to the next integer); the
 //! remainder is `a - q * b`. Division by zero and `MIN / -1` trap first.
 //!
-//! The loads and stores of floats go through integer registers: `ldr` and
-//! `str` take any address, `vldr` and `vstr` a multiple of 4 only.
+//! The loads and stores of floats are `vldr` and `vstr` where the IR
+//! promises an address aligned to 4 at least ([`Function::trusted_aligned`]:
+//! an access that says nothing is aligned on its size, as clang takes those
+//! of C); the others (the members of packed structures, the accesses of
+//! WebAssembly that only hint their alignment) go through integer
+//! registers: `ldr` and `str` take any address, `vldr` and `vstr` a
+//! multiple of 4 only.
+//!
+//! A product of floats that only an addition or a subtraction of the same
+//! block reads is accumulated there ([`Lower::fuse_products`]): `vmla`,
+//! `vmls` or `vnmls`, which round the product before the sum as `vmul` and
+//! `vadd` do, as clang writes them for VFPv3.
 //!
 //! The AAPCS-VFP convention: integers in r0 to r3, an `i64` in an even pair
 //! (r0:r1 or r2:r3) or on the stack aligned to 8, never split; an `f32` in
@@ -56,7 +66,7 @@ use ryvex_codegen::int64::Helper;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
-use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -241,6 +251,10 @@ struct Lower<'a> {
     /// For an address `base + k` that only loads and stores read, `base`
     /// and `k`: each reaches `base` at its offset plus `k`.
     folded: Vec<Option<(Value, i32)>>,
+    /// For an addition or a subtraction of floats that reads a product
+    /// only it reads ([`Lower::fuse_products`]): the product (not computed
+    /// alone), the accumulation, and the other operand.
+    products: Vec<Option<(Value, MulAcc, Value)>>,
     /// The soft-float convention: floats cross calls in the core registers
     /// and on the stack ([`in_core_registers`]).
     soft: bool,
@@ -275,6 +289,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         folded: vec![None; f.insts.len()],
+        products: vec![None; f.insts.len()],
         soft,
         thumb,
         vfp: ryvex_codegen::arm::current().vfp,
@@ -305,8 +320,13 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 32) {
             l.fused[x.index()] = true;
         }
+        l.fuse_products(&data.insts);
         for &v in &data.insts {
             if !l.fused[v.index()] {
+                // A product accumulated has its place where its sum is.
+                if let Some((m, ..)) = l.products[v.index()] {
+                    marks.mark(&l.out, Origin::Inst(m));
+                }
                 marks.mark(&l.out, Origin::Inst(v));
                 l.inst(v);
             }
@@ -598,6 +618,21 @@ impl Lower<'_> {
         (d, 0)
     }
 
+    /// The base and the offset of a `vldr` or a `vstr` of `base + off`: the
+    /// address computed when the instruction does not hold the offset.
+    fn vaddress(&mut self, base: Reg, off: i32) -> (Reg, i32) {
+        if vmem_fits(off) {
+            return (base, off);
+        }
+        let k = self.op2_add(off as u32);
+        let d = self.itmp();
+        match k {
+            (true, b) => self.alu(AluOp::Sub, d, base, b),
+            (false, b) => self.alu(AluOp::Add, d, base, b),
+        }
+        (d, 0)
+    }
+
     /// `k` as an operand to add, or (true) to subtract: in Thumb-2, the 12
     /// bits of `addw` and `subw` too.
     fn op2_add(&mut self, k: u32) -> (bool, Op2) {
@@ -631,10 +666,20 @@ impl Lower<'_> {
         self.slot_values.iter().find(|&&(_, v)| v == a).map(|&(k, _)| (k, align >= 4))
     }
 
-    /// Whether a load or a store of a value of type `t` holds the offset
-    /// `off` (and `off + 4` for the two words of an `i64` or an `f64`).
-    fn access_fits(&self, t: Type, off: i32) -> bool {
+    /// Whether the load or the store `v` of a float is a `vldr` or a
+    /// `vstr`: the IR promises an address aligned to 4 at least.
+    fn vfp_access(&self, v: Value, t: Type) -> bool {
+        t.is_float() && self.p.func.trusted_aligned(v, 4)
+    }
+
+    /// Whether the load or the store `v` of a value of type `t` holds the
+    /// offset `off` (and `off + 4` for the two words of an `i64` or an
+    /// `f64` read through integer registers).
+    fn access_fits(&self, v: Value, t: Type, off: i32) -> bool {
         let fits = |op, o: i32| self.mem_fits(op, o);
+        if self.vfp_access(v, t) {
+            return vmem_fits(off);
+        }
         match t {
             Type::I64 | Type::F64 => fits(MemOp::Word, off) && off.checked_add(4).is_some_and(|o| fits(MemOp::Word, o)),
             Type::I8 => fits(MemOp::Byte, off),
@@ -693,10 +738,12 @@ impl Lower<'_> {
                     _ => continue,
                 };
                 if let Some((_, k)) = sums[a.index()]
-                    && let Some(o) = k.checked_add(off).filter(|&o| self.access_fits(t, o))
+                    && let Some(o) = k.checked_add(off).filter(|&o| self.access_fits(v, t, o))
                 {
                     held[a.index()] += 1;
-                    near[a.index()] += u32::from(Lower::narrow_offset(t, o));
+                    // A `vldr` has 4 bytes whatever its offset.
+                    let near_enough = self.vfp_access(v, t) || Lower::narrow_offset(t, o);
+                    near[a.index()] += u32::from(near_enough);
                 }
             }
         }
@@ -1169,6 +1216,11 @@ impl Lower<'_> {
                 let t = t.expect("typed");
                 let base = self.reg(a);
                 match t {
+                    Type::F64 | Type::F32 if self.vfp_access(v, t) => {
+                        let (base, off) = self.vaddress(base, off);
+                        let d = self.reg(v);
+                        self.e(Inst::FLoad { double: t == Type::F64, dst: d, base, off })
+                    }
                     Type::I64 | Type::F64 => {
                         let (base, off) = self.address(base, off, MemOp::Word, 4);
                         let (lo, hi) = if t == Type::I64 { self.pair(v) } else { (self.itmp(), self.itmp()) };
@@ -1238,6 +1290,11 @@ impl Lower<'_> {
                 let tx = self.ty(x);
                 let base = self.reg(a);
                 match tx {
+                    Type::F64 | Type::F32 if self.vfp_access(v, tx) => {
+                        let src = self.reg(x);
+                        let (base, off) = self.vaddress(base, off);
+                        self.e(Inst::FStore { double: tx == Type::F64, src, base, off })
+                    }
                     Type::I64 | Type::F64 => {
                         let (lo, hi) = if tx == Type::I64 {
                             self.pair(x)
@@ -1466,10 +1523,59 @@ impl Lower<'_> {
         }
     }
 
+    /// The products of floats of the block that only an addition or a
+    /// subtraction after them in the block reads: accumulated there
+    /// ([`Lower::products`]), not computed alone. `c + a * b` is `vmla`
+    /// (exactly `vmul` then `vadd`, the NaN of `c` first), and is preferred
+    /// when both operands are such products; `a * b + c` is `vmla` too,
+    /// `c - a * b` `vmls`, `a * b - c` `vnmls`, the same numbers (`vmls`
+    /// and `vnmls` negate an operand, so the sign of a NaN may differ, as it
+    /// does in clang's code). A product read in another block (computed
+    /// out of a loop) stays computed once.
+    fn fuse_products(&mut self, insts: &[Value]) {
+        let f: &Function = &self.p.func;
+        // The products of the block before the instruction, read once.
+        let mut before = std::collections::HashSet::new();
+        let product = |m: Value, fused: &[bool], before: &std::collections::HashSet<Value>| {
+            before.contains(&m) && !fused[m.index()]
+        };
+        for &v in insts {
+            let (op, a, b) = match *f.inst(v) {
+                I::Bin(BinOp::FMul, ..) if self.p.uses[v.index()] == 1 => {
+                    before.insert(v);
+                    continue;
+                }
+                I::Bin(op @ (BinOp::FAdd | BinOp::FSub), a, b) if a != b && f.ty(v).is_some_and(Type::is_float) => {
+                    (op, a, b)
+                }
+                _ => continue,
+            };
+            let fused = if product(b, &self.fused, &before) {
+                let acc = if op == BinOp::FAdd { MulAcc::Add } else { MulAcc::Sub };
+                Some((b, acc, a))
+            } else if product(a, &self.fused, &before) {
+                let acc = if op == BinOp::FAdd { MulAcc::Add } else { MulAcc::SubFrom };
+                Some((a, acc, b))
+            } else {
+                None
+            };
+            if let Some((m, _, _)) = fused {
+                self.fused[m.index()] = true;
+                self.products[v.index()] = fused;
+            }
+        }
+    }
+
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let t = self.ty(v);
         if t == Type::I64 {
             return self.bin64(v, op, a, b);
+        }
+        if let Some((m, acc, c)) = self.products[v.index()] {
+            let I::Bin(BinOp::FMul, x, y) = *self.p.func.inst(m) else { unreachable!("a product") };
+            let (d, rc, rx, ry) = (self.reg(v), self.reg(c), self.reg(x), self.reg(y));
+            self.e(Inst::FMov { dst: d, src: rc });
+            return self.e(Inst::FMulAcc { op: acc, double: t == Type::F64, dst: d, a: rx, b: ry });
         }
         if t.is_float() {
             let (d, ra, rb) = (self.reg(v), self.reg(a), self.reg(b));

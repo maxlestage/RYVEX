@@ -1526,3 +1526,113 @@ fn multiplication_additions_call_the_c_library() {
     assert_eq!(called.count(), 4 * (2 + 4) + 2 * (4 + 8) + 7 * (2 + 4 + 4 + 8) + 4 + 8);
     check("fma-vectors", text);
 }
+
+/// Floats in memory and products accumulated: `vldr` and `vstr` at the
+/// offsets they hold and beyond, the accesses the IR says are misaligned
+/// (`align 1`, `align 2`) and those whose alignment is only hinted through
+/// the core registers; `c + a * b`, `a * b + c`, `c - a * b` and `a * b -
+/// c` as `vmla`, `vmls` and `vnmls`, which round the product as `vmul` does.
+#[test]
+fn floats_in_memory_and_accumulated_products() {
+    let mut text = String::from(PRINT);
+    text.push_str("data mut @buf align 8 = zeroes 2304\n\n");
+    let mut g = Gen::new();
+    let base = g.val("ptr", "addr @buf");
+    let mut k = 0;
+    for f in ["f64", "f32"] {
+        let ity = if f == "f32" { "i32" } else { "i64" };
+        let places = [
+            ("0", ""),
+            ("8", ""),
+            ("1016", ""),
+            ("1020", " align 4"),
+            ("1024", ""),
+            ("2052", " align 4"),
+            ("1", " align 1"),
+            ("1034", " align 2"),
+            ("1043", " hint 8"),
+        ];
+        for (off, how) in places {
+            k += 1;
+            let x = g.fconst(f, &format!("{k}.375"));
+            g.line(&format!("store {x}, {base}+{off}{how}"));
+            let back = g.val(f, &format!("load {base}+{off}{how}"));
+            let bits = g.val(ity, &format!("bitcast {back}"));
+            g.print(ity, &bits);
+        }
+        // Through an address computed far from the base.
+        let far = g.val("ptr", "iconst 2056");
+        let p = g.val("ptr", &format!("add {base}, {far}"));
+        let x = g.fconst(f, "-6.5");
+        g.line(&format!("store {x}, {p}"));
+        let back = g.val(f, &format!("load {p}"));
+        let bits = g.val(ity, &format!("bitcast {back}"));
+        g.print(ity, &bits);
+    }
+    g.line("ret");
+    writeln!(text, "fn @memory() {{\nb0:\n{}}}\n", g.text).unwrap();
+    for f in ["f32", "f64"] {
+        let ity = if f == "f32" { "i32" } else { "i64" };
+        let mut g = Gen::new();
+        let (a, b, c) = (g.val(f, "param 0"), g.val(f, "param 1"), g.val(f, "param 2"));
+        for form in ["c+ab", "ab+c", "c-ab", "ab-c", "a+aa"] {
+            let m =
+                if form == "a+aa" { g.val(f, &format!("fmul {a}, {a}")) } else { g.val(f, &format!("fmul {a}, {b}")) };
+            let r = match form {
+                "c+ab" => g.val(f, &format!("fadd {c}, {m}")),
+                "ab+c" => g.val(f, &format!("fadd {m}, {c}")),
+                "c-ab" => g.val(f, &format!("fsub {c}, {m}")),
+                "ab-c" => g.val(f, &format!("fsub {m}, {c}")),
+                _ => g.val(f, &format!("fadd {a}, {m}")),
+            };
+            // A NaN prints as 0 (its sign and payload are the machine's).
+            let ok = g.val("i8", &format!("fcmp oeq {r}, {r}"));
+            let bits = g.val(ity, &format!("bitcast {r}"));
+            let zero = g.val(ity, "iconst 0");
+            let shown = g.val(ity, &format!("select {ok}, {bits}, {zero}"));
+            g.print(ity, &shown);
+        }
+        // A product read twice is computed once.
+        let m = g.val(f, &format!("fmul {b}, {c}"));
+        let s = g.val(f, &format!("fadd {a}, {m}"));
+        let t = g.val(f, &format!("fsub {s}, {m}"));
+        let ok = g.val("i8", &format!("fcmp oeq {t}, {t}"));
+        let bits = g.val(ity, &format!("bitcast {t}"));
+        let zero = g.val(ity, "iconst 0");
+        let shown = g.val(ity, &format!("select {ok}, {bits}, {zero}"));
+        g.print(ity, &shown);
+        g.line("ret");
+        writeln!(text, "fn @acc_{f}({f}, {f}, {f}) {{\nb0:\n{}}}\n", g.text).unwrap();
+    }
+    let mut g = Gen::new();
+    g.line("call @memory()");
+    let values = ["0.1", "-3.75", "1e300", "7.0", "-0.0", "1e-310"];
+    for x in values {
+        for y in values {
+            for z in ["0.3", "-1e300", "-0.0"] {
+                for f in ["f32", "f64"] {
+                    let (a, b, c) = (g.fconst(f, x), g.fconst(f, y), g.fconst(f, z));
+                    g.line(&format!("call @acc_{f}({a}, {b}, {c})"));
+                }
+            }
+        }
+    }
+    let ret = g.val("i32", "iconst 0");
+    g.line(&format!("ret {ret}"));
+    writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
+    // The instructions: `vmla`, `vmls` or `vnmls` for each product read
+    // once, `vldr` for the aligned loads (those at 1024 and beyond from an
+    // address computed).
+    use ryvex_codegen::Backend;
+    let obj = ryvex_armv7::Armv7.compile(&parse::module(&text).unwrap()).unwrap();
+    let words = |name: &str| -> Vec<u32> {
+        let f = obj.functions.iter().find(|f| f.name == name).unwrap();
+        f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+    let accumulated = |w: &u32| w & 0x0fa0_0e10 == 0x0e00_0a00;
+    assert_eq!(words("acc_f64").iter().filter(|w| accumulated(w)).count(), 5);
+    assert_eq!(words("acc_f32").iter().filter(|w| accumulated(w)).count(), 5);
+    let vldr = words("memory").iter().filter(|&&w| w & 0x0f30_0e00 == 0x0d10_0a00).count();
+    assert_eq!(vldr, 2 * 7, "the aligned loads");
+    check("float-memory", &text);
+}
