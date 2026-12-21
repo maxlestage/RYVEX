@@ -2060,7 +2060,20 @@ impl Machine {
         let program = dir.0.join("program");
         std::fs::write(&program, bytes).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = self.command(&program).output().unwrap();
+        // A test that forks while this one still holds the file open for
+        // writing keeps it open in its child until that child runs its
+        // own program: the kernel refuses to run this one for a moment
+        // (ETXTBSY).
+        let mut tries = 0;
+        let out = loop {
+            match self.command(&program).output() {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        };
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 }
