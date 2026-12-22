@@ -1769,8 +1769,9 @@ pub fn link_executable_with(
     }
     let page = segment_align(arch);
     // Each segment starts where the one before ends, modulo the page: these
-    // ends are aligned as the most aligned data object wants, so that the
-    // offset of an object in its segment gives it its alignment.
+    // ends are aligned as the most aligned data object wants, so that no
+    // byte is lost before the first; beyond a page, the bytes that align
+    // an object come before it in its segment.
     let data_align = (0..datas.len())
         .filter(|&i| plan.data[i])
         .map(|i| data_align_of(arch, datas[i].1))
@@ -1778,6 +1779,8 @@ pub fn link_executable_with(
         .unwrap_or(1)
         .clamp(1, 4096) as usize;
     text.resize((headers + text.len()).next_multiple_of(data_align) - headers, 0);
+    // Where an object goes in a segment at `base` that has `len` bytes.
+    let aligned = |base: u64, len: u64, d: &Data| (base + len).next_multiple_of(data_align_of(arch, d)) - base;
     let text_end = BASE + headers as u64 + text.len() as u64;
     let ro_base = text_end.next_multiple_of(page) + text_end % page;
     let mut ro = vec![];
@@ -1786,7 +1789,7 @@ pub fn link_executable_with(
     let mut data_spans = vec![];
     for &i in read_only.iter().filter(|&&i| plan.data[i]) {
         let d = datas[i].1;
-        ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
+        ro.resize(aligned(ro_base, ro.len() as u64, d) as usize, 0);
         data_spans.push((i, false, ro.len()));
         data_addr[i] = ro_base + ro.len() as u64;
         ro.extend_from_slice(&d.bytes);
@@ -1800,7 +1803,7 @@ pub fn link_executable_with(
         let mut first = true;
         for &i in arrays.iter().filter(|&&i| plan.data[i] && array_of(i).is_some_and(|a| a.0 == array)) {
             let d = datas[i].1;
-            ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
+            ro.resize(aligned(ro_base, ro.len() as u64, d) as usize, 0);
             if std::mem::take(&mut first) {
                 bounds.insert(start, ro_base + ro.len() as u64);
             }
@@ -1821,7 +1824,7 @@ pub fn link_executable_with(
     let mut rw_len = 0u64;
     for &i in writable.iter().filter(|&&i| plan.data[i]) {
         let d = datas[i].1;
-        rw_len = rw_len.next_multiple_of(data_align_of(arch, d));
+        rw_len = aligned(rw_base, rw_len, d);
         data_spans.push((i, true, rw_len as usize));
         data_addr[i] = rw_base + rw_len;
         if !d.bytes.is_empty() {
@@ -2157,6 +2160,49 @@ mod tests {
             section: None,
             relocs,
         }
+    }
+
+    /// In an executable, every data object is at a multiple of its
+    /// alignment, beyond the page of the segments too (`_Alignas(65536)`).
+    #[test]
+    fn data_aligned_beyond_a_page_in_an_executable() {
+        for arch in [Arch::X86_64, Arch::Aarch64, Arch::Sparc64, Arch::I686] {
+            let mut objects = vec![];
+            for (i, align) in [8, 65536, 4, 0x40_0000].into_iter().enumerate() {
+                for (writable, bytes, zeros) in [(false, &[1u8, 2, 3][..], 0), (true, &[4], 0), (true, &[], 5)] {
+                    let mut d = data(&format!("d{i}{writable}{zeros}"), writable, bytes, zeros, vec![]);
+                    d.align = align;
+                    objects.push(d);
+                }
+            }
+            let start = CompiledFunction {
+                name: "_start".into(),
+                linkage: Linkage::Export,
+                code: vec![0; 4],
+                relocs: vec![],
+                align: 16,
+            };
+            let aligns: HashMap<String, u64> = objects.iter().map(|d| (d.name.clone(), d.align as u64)).collect();
+            let obj = Object { arch, os: crate::Os::Linux, functions: vec![start], data: objects };
+            let exe = link_executable(&[obj], "_start").unwrap();
+            let (symtab, strtab) = (section_of(&exe, ".symtab"), section_of(&exe, ".strtab"));
+            let (w, order) = (wide(arch), arch.byte_order());
+            let mut seen = 0;
+            for sym in symtab.chunks(sym_size(w) as usize) {
+                let name = &strtab[order.read(&sym[..4]) as usize..];
+                let name = String::from_utf8_lossy(name.split(|&b| b == 0).next().unwrap()).to_string();
+                let value = order.read(if w { &sym[8..16] } else { &sym[4..8] });
+                if let Some(align) = aligns.get(&name) {
+                    assert_eq!(value % align, 0, "{name} at {value:#x} on {}", arch.name());
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, aligns.len());
+        }
+    }
+
+    fn section_of(elf: &[u8], name: &str) -> Vec<u8> {
+        super::section(elf, name).unwrap().unwrap().to_vec()
     }
 
     /// A writable object of zeros only is in `.bss` and takes no room in

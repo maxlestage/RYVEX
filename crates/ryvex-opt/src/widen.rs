@@ -410,10 +410,11 @@ fn apply(
     // The truncations of the members still read narrow: one right after
     // the wide value for the readers in the loop, one at the start of each
     // block after it that reads it (at the end of the block it comes from,
-    // for a phi).
-    let mut truncs: HashMap<(Value, Option<Block>), Value> = HashMap::new();
+    // for a phi: a block may need both, that of its end being too late for
+    // what the block reads).
+    let mut truncs: HashMap<(Value, Option<Block>, bool), Value> = HashMap::new();
     let mut trunc = |f: &mut Function, x: Value, at: Option<Block>, end: bool| -> Value {
-        if let Some(&t) = truncs.get(&(x, at)) {
+        if let Some(&t) = truncs.get(&(x, at, end)) {
             return t;
         }
         let wx = wide[&x];
@@ -424,7 +425,7 @@ fn apply(
             None if x == p.phi => insert_first(f, p.header, t),
             None => insert_after(f, block_of[x.index()].expect("a member is placed").0, wx, t),
         }
-        truncs.insert((x, at), t);
+        truncs.insert((x, at, end), t);
         t
     };
     let in_loop = |b: Block| l.contains(b);

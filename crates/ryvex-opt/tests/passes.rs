@@ -3103,6 +3103,75 @@ b0:
 }
 
 #[test]
+fn widen_truncates_before_every_reader_of_a_block_after_the_loop() {
+    // `int i = 0; if (n) { for (i = 0; i != n; i++) s += a[i]; s += a[i & 3];
+    // } return s + i;` (a program `ryvex fuzz --against llvm` found, seed
+    // 1360): b4 reads the counter, and gives it to a phi. The truncation at
+    // its end, for the phi met first, came after what b4 itself reads.
+    let text = "fn @sum(ptr, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i64 = iconst 0
+  v5:i64 = iconst 3
+  v6:i64 = bitcast v0
+  v7:i8 = icmp ne v2, v1
+  br v7, b1, b3
+b1:
+  jump b2
+b2:
+  v8:i32 = phi [b1: v2], [b2: v15]
+  v9:i64 = phi [b1: v4], [b2: v14]
+  v10:i64 = sext v8
+  v11:i64 = shl v10, v5
+  v12:i64 = add v6, v11
+  v13:ptr = bitcast v12
+  v16:i64 = load v13
+  v14:i64 = add v9, v16
+  v15:i32 = add nsw v8, v3
+  v17:i8 = icmp ne v15, v1
+  br v17, b2, b4
+b3:
+  v18:i64 = phi [b0: v4], [b4: v27]
+  v19:i32 = phi [b0: v2], [b4: v15]
+  v20:i64 = sext v19
+  v21:i64 = add v18, v20
+  ret v21
+b4:
+  v22:i32 = and v15, v3
+  v23:i64 = zext v22
+  v24:i64 = shl v23, v5
+  v25:i64 = add v6, v24
+  v26:ptr = bitcast v25
+  v28:i64 = load v26
+  v27:i64 = add v14, v28
+  jump b3
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 21
+  store v1, v0
+  v2:i64 = iconst 300
+  store v2, v0+8
+  v3:i64 = iconst 4000
+  store v3, v0+16
+  v4:i32 = iconst 3
+  v5:i64 = call @sum(v0, v4)
+  ret v5
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("sum").unwrap();
+    assert!(f.to_string().contains(":i64 = add nsw "), "{f}");
+    let m = lsr_in(text, DataLayout::LP64);
+    assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 4321 + 300 + 3);
+}
+
+#[test]
 fn lsr_leaves_short_copies_beside_an_index_that_stays() {
     // The copy at the end of a merge, `while (i < h) tmp[k++] = a[i++];`,
     // outside any loop: a turn or two at each call. A pointer for `a + i`
