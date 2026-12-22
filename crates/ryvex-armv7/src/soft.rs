@@ -162,6 +162,11 @@ fn cast(g: &mut Function, out: &mut Vec<Value>, op: CastOp, from: Type, to: Type
     let call = |name: &str| I::Call(name.into(), vec![a], false);
     let narrow = |t: Type| matches!(t, Type::I8 | Type::I16);
     Ok(Some(match op {
+        // A pointer has half the bits of an `f64`: with it, a bitcast between
+        // it and the `i64` of the float, whose upper half is then 0.
+        CastOp::Bitcast if from == Type::Ptr && to == Type::F64 || from == Type::F64 && to == Type::Ptr => {
+            I::Cast(CastOp::Bitcast, a)
+        }
         CastOp::Bitcast if from.is_float() || to.is_float() => I::Copy(a),
         CastOp::FExt => call("__aeabi_f2d"),
         CastOp::FTrunc => call("__aeabi_d2f"),
