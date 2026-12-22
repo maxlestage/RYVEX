@@ -91,8 +91,19 @@ struct Output {
     code: Option<i32>,
 }
 
+/// The time the processors gave to a process so far, where the system says
+/// it (`/proc` of Linux, in its hundredths of a second).
+fn computed(pid: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the name of the program, which may have spaces: the state, then
+    // ten numbers, then the times of the program and of the kernel for it.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let mut next = || fields.next()?.parse::<u64>().ok();
+    Some(Duration::from_millis((next()? + next()?) * 10))
+}
+
 /// Runs an executable (under `qemu` if given) with nothing in its
-/// environment but what the run says; stopped after two minutes.
+/// environment but what the run says; stopped after two minutes of computing.
 fn execute(exe: &Path, qemu: Option<&str>, run: &Run) -> Output {
     let mut cmd = match qemu {
         Some(q) => {
@@ -135,7 +146,11 @@ fn execute(exe: &Path, qemu: Option<&str>, run: &Run) -> Output {
         if let Some(s) = child.try_wait().expect("the program is waited for") {
             break s;
         }
-        if start.elapsed() > Duration::from_secs(120) {
+        // A program that does not end is one that computes for long: those
+        // of eight processors run at once, for several tests, and the time
+        // that passes says how loaded the machine is.
+        let limit = |time: Duration, seconds: u64| time > Duration::from_secs(seconds);
+        if computed(child.id()).is_some_and(|t| limit(t, 120)) || limit(start.elapsed(), 1200) {
             let _ = child.kill();
             panic!("{} {:?} does not end", exe.display(), run.args);
         }
