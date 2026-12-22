@@ -40,7 +40,7 @@ const MSVC: &str = "x86_64-pc-windows-msvc";
 const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
 
 /// The programs of `tests/c` of ryvex-c that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 12] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 13] = [
     ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
@@ -53,6 +53,7 @@ const NOT_FOR_WINDOWS: [(&str, &str); 12] = [
     ("volatile.c", "waits for the signals of the timers of POSIX"),
     ("vectors.c", "clang's IR has vectors the importer refuses: of 64 bytes as arguments, of i1 in memory"),
     ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+    ("vla_jumps.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
 
 /// What the importer refuses of these programs: the file, the level, and
