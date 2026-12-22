@@ -258,7 +258,7 @@ en = {
       "The values a loop carries keep one register from turn to turn: the sieve of tests/c at 2.35 million instructions on AArch64 (clang 2.61). The copies made before the branch of a loop are withdrawn since 22 December (a value read after the loop could be the one of the next turn): without them the sieve runs 16 % more instructions on i686, 7 % on RISC-V 64, 3 % on ARMv7, as many on x86-64 and AArch64."
       "On AArch64, small branches that only choose a value become csel, and a && b one branch: sorting.c from 777 to 762 thousand instructions (clang 642)."
       "In C, _BitInt up to 128 bits on the 64-bit targets, signbit and the other macros of <math.h> with clang's values, a <tgmath.h>, and aligned names of arrays laid out as GCC and clang do."
-      "A review by six readers of two days of changes: 26 errors confirmed, each with the program that shows it; 21 are fixed or their pass withdrawn, with a test for each, and -fwrapv is followed. Left: increments of _Atomic objects, FENV_ACCESS, clang's rule for unnamed bit-fields on macOS, #__VA_OPT__."
+      "A review by six readers of two days of changes: 26 errors confirmed, each with the program that shows it; 23 are fixed or their pass withdrawn, with a test for each, and -fwrapv is followed. Left: increments of _Atomic objects and FENV_ACCESS."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -695,7 +695,7 @@ fr = {
       "Les valeurs qu'une boucle porte gardent un même registre d'un tour à l'autre : le crible de tests/c à 2,35 millions d'instructions sur AArch64 (clang 2,61). Les copies faites avant le branchement d'une boucle sont retirées depuis le 22 décembre (une valeur lue après la boucle pouvait être celle du tour suivant) : sans elles, le crible exécute 16 % d'instructions de plus sur i686, 7 % sur RISC-V 64, 3 % sur ARMv7, autant sur x86-64 et AArch64."
       "Sur AArch64, les petites branches qui ne font que choisir une valeur deviennent des csel, et a && b une seule branche : sorting.c de 777 à 762 milliers d'instructions (clang 642)."
       "En C, _BitInt jusqu'à 128 bits sur les cibles de 64 bits, signbit et les autres macros de <math.h> avec les valeurs de clang, un <tgmath.h>, et les noms de tableaux alignés disposés comme GCC et clang."
-      "Une relecture à six relecteurs de deux jours de changements : 26 erreurs confirmées, chacune avec le programme qui la montre ; 21 sont corrigées ou leur passe retirée, avec un test pour chacune, et -fwrapv est suivi. Restent : les incréments d'objets _Atomic, FENV_ACCESS, la règle de clang pour les champs de bits sans nom sur macOS, #__VA_OPT__."
+      "Une relecture à six relecteurs de deux jours de changements : 26 erreurs confirmées, chacune avec le programme qui la montre ; 23 sont corrigées ou leur passe retirée, avec un test pour chacune, et -fwrapv est suivi. Restent : les incréments d'objets _Atomic et FENV_ACCESS."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1132,7 +1132,7 @@ es = {
       "Los valores que lleva un bucle conservan un mismo registro de una vuelta a otra: la criba de tests/c en 2,35 millones de instrucciones en AArch64 (clang 2,61). Las copias hechas antes del salto de un bucle están retiradas desde el 22 de diciembre (un valor leído después del bucle podía ser el de la vuelta siguiente): sin ellas, la criba ejecuta un 16 % más de instrucciones en i686, un 7 % en RISC-V 64, un 3 % en ARMv7, las mismas en x86-64 y AArch64."
       "En AArch64, las pequeñas ramas que solo eligen un valor pasan a ser csel, y a && b una sola rama: sorting.c de 777 a 762 miles de instrucciones (clang 642)."
       "En C, _BitInt hasta 128 bits en los objetivos de 64 bits, signbit y las demás macros de <math.h> con los valores de clang, un <tgmath.h>, y los nombres de arrays alineados dispuestos como GCC y clang."
-      "Una revisión por seis revisores de dos días de cambios: 26 errores confirmados, cada uno con el programa que lo muestra; 21 están corregidos o su pase retirado, con una prueba para cada uno, y se sigue -fwrapv. Quedan: los incrementos de objetos _Atomic, FENV_ACCESS, la regla de clang para los campos de bits sin nombre en macOS, #__VA_OPT__."
+      "Una revisión por seis revisores de dos días de cambios: 26 errores confirmados, cada uno con el programa que lo muestra; 23 están corregidos o su pase retirado, con una prueba para cada uno, y se sigue -fwrapv. Quedan: los incrementos de objetos _Atomic y FENV_ACCESS."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
