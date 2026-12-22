@@ -259,6 +259,7 @@ en = {
       "On AArch64, small branches that only choose a value become csel, and a && b one branch: sorting.c from 777 to 762 thousand instructions (clang 642)."
       "In C, _BitInt up to 128 bits on the 64-bit targets, signbit and the other macros of <math.h> with clang's values, a <tgmath.h>, and aligned names of arrays laid out as GCC and clang do."
       "A review by six readers of two days of changes: 26 errors confirmed, each with the program that shows it; 23 are fixed or their pass withdrawn, with a test for each, and -fwrapv is followed. Left: increments of _Atomic objects and FENV_ACCESS."
+      "Real projects and the execution tests of GCC (over 1,600 programs) found what the review had not: a minimum of floats inside a maximum on x86-64, a value kept after memory took another type, bit-fields of long, initializers, the memory of variable arrays left by a goto. All fixed, each with a test; _Generic does not tell const char * from char * yet."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -361,7 +362,7 @@ en = {
       "ryvex cc reads the command line of GCC and clang: make CC='ryvex cc' builds a project."
       "Shared libraries and position-independent executables on the 13 ELF targets of Linux."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
-      "zlib, Lua, GNU sed, SQLite and pixman build and pass their own tests; CMake and Meson work with it."
+      "Sixteen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp without assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake and Meson work with it. busybox (inline assembly) and QuickJS (<stdatomic.h>) do not build yet."
     ] x: [
       "Mnemonics in the assembly of -S, which writes bytes; -S on macOS, Windows and MIPS64."
       "Position-independent code and -g on macOS, Windows and WebAssembly."
@@ -696,6 +697,7 @@ fr = {
       "Sur AArch64, les petites branches qui ne font que choisir une valeur deviennent des csel, et a && b une seule branche : sorting.c de 777 à 762 milliers d'instructions (clang 642)."
       "En C, _BitInt jusqu'à 128 bits sur les cibles de 64 bits, signbit et les autres macros de <math.h> avec les valeurs de clang, un <tgmath.h>, et les noms de tableaux alignés disposés comme GCC et clang."
       "Une relecture à six relecteurs de deux jours de changements : 26 erreurs confirmées, chacune avec le programme qui la montre ; 23 sont corrigées ou leur passe retirée, avec un test pour chacune, et -fwrapv est suivi. Restent : les incréments d'objets _Atomic et FENV_ACCESS."
+      "De vrais projets et les tests d'exécution de GCC (plus de 1 600 programmes) ont trouvé ce que la relecture n'avait pas vu : un minimum de flottants dans un maximum sur x86-64, une valeur gardée après que la mémoire a changé de type, les champs de bits de long, les initialiseurs, la mémoire des tableaux de taille variable quittés par un goto. Tout est corrigé, avec un test pour chacun ; _Generic ne distingue pas encore const char * de char *."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -798,7 +800,7 @@ fr = {
       "ryvex cc lit la ligne de commande de GCC et de clang : make CC='ryvex cc' compile un projet."
       "Des bibliothèques partagées et des exécutables indépendants de la position sur les 13 cibles ELF de Linux."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
-      "zlib, Lua, GNU sed, SQLite et pixman se compilent et passent leurs propres tests ; CMake et Meson fonctionnent avec lui."
+      "Seize projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp sans assembleur, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc ; CMake et Meson fonctionnent avec lui. busybox (assembleur en ligne) et QuickJS (<stdatomic.h>) ne se compilent pas encore."
     ] x: [
       "Les mnémoniques dans l'assembleur de -S, qui écrit des octets ; -S sur macOS, Windows et MIPS64."
       "Le code indépendant de la position et -g sur macOS, Windows et WebAssembly."
@@ -1133,6 +1135,7 @@ es = {
       "En AArch64, las pequeñas ramas que solo eligen un valor pasan a ser csel, y a && b una sola rama: sorting.c de 777 a 762 miles de instrucciones (clang 642)."
       "En C, _BitInt hasta 128 bits en los objetivos de 64 bits, signbit y las demás macros de <math.h> con los valores de clang, un <tgmath.h>, y los nombres de arrays alineados dispuestos como GCC y clang."
       "Una revisión por seis revisores de dos días de cambios: 26 errores confirmados, cada uno con el programa que lo muestra; 23 están corregidos o su pase retirado, con una prueba para cada uno, y se sigue -fwrapv. Quedan: los incrementos de objetos _Atomic y FENV_ACCESS."
+      "Proyectos reales y las pruebas de ejecución de GCC (más de 1600 programas) encontraron lo que la revisión no había visto: un mínimo de flotantes dentro de un máximo en x86-64, un valor conservado después de que la memoria cambiara de tipo, los campos de bits de long, los inicializadores, la memoria de los arrays de tamaño variable abandonados por un goto. Todo está corregido, con una prueba para cada uno; _Generic aún no distingue const char * de char *."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
@@ -1235,7 +1238,7 @@ es = {
       "ryvex cc lee la línea de comandos de GCC y clang: make CC='ryvex cc' compila un proyecto."
       "Bibliotecas compartidas y ejecutables independientes de la posición en los 13 destinos ELF de Linux."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
-      "zlib, Lua, GNU sed, SQLite y pixman se compilan y pasan sus propias pruebas; CMake y Meson funcionan con él."
+      "Dieciséis proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp sin ensamblador, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake y Meson funcionan con él. busybox (ensamblador en línea) y QuickJS (<stdatomic.h>) aún no se compilan."
     ] x: [
       "Los mnemónicos en el ensamblador de -S, que escribe bytes; -S en macOS, Windows y MIPS64."
       "El código independiente de la posición y -g en macOS, Windows y WebAssembly."
