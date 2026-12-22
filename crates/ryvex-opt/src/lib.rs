@@ -349,6 +349,23 @@ fn finish(f: &mut Function, finally: &[Pass], layout: DataLayout, check: bool) {
         run_pass(f, pass_for(p, layout), check);
     }
     run_pass(f, ("compact", compact::run), check);
+    // A debug build checks the function after each pass; the others check
+    // it once, as the optimizer leaves it.
+    if !cfg!(debug_assertions) {
+        timing::time("verify", || sound(f));
+    }
+}
+
+/// Stops the compilation when the function the optimizer leaves does not
+/// verify (a value read where it is not defined, a block that is not
+/// there): a backend would make code of it that computes something else,
+/// and no code is better than wrong code. The producers of the IR verify
+/// what they give the optimizer, so that a function broken here was broken
+/// by a pass.
+fn sound(f: &Function) {
+    if let Err(e) = verify::function(f) {
+        panic!("ryvex-opt: the function is broken after the optimizer: {e}\n{f}");
+    }
 }
 
 /// Does `work` on a function, or takes what an earlier build kept of the
@@ -823,4 +840,42 @@ fn run_plan(
     }
     let finally = function_passes(&pipeline.finally);
     finish_all(&mut m.functions, &finally, layout, jobs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_ir::parse;
+
+    /// A function whose block `b2` reads `v2`, defined on one way to it
+    /// alone when `broken`.
+    fn function(broken: bool) -> Function {
+        let read = if broken { "v2" } else { "v0" };
+        parse::function(&format!(
+            "fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i8 = icmp eq v0, v0
+  br v1, b1, b2
+b1:
+  v2:i64 = add v0, v0
+  jump b2
+b2:
+  ret {read}
+}}
+"
+        ))
+        .expect("the function parses")
+    }
+
+    #[test]
+    fn a_function_that_verifies_goes_on() {
+        sound(&function(false));
+    }
+
+    #[test]
+    #[should_panic(expected = "broken after the optimizer")]
+    fn a_function_the_optimizer_broke_stops_the_compilation() {
+        sound(&function(true));
+    }
 }
