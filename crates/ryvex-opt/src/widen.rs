@@ -33,6 +33,15 @@
 //! values from outside go at the end of that block when there is one,
 //! else right after the values.
 
+/// Whether the optimizer runs this pass. It does not: a review found five
+/// ways in which it breaks a function (a truncation put between the phis
+/// of a header, the entry blocks of a loop kept from before another
+/// loop's edge was split, instructions put before a landing pad or after
+/// the call of an invoke block, an extension placed before the truncation
+/// it reads). The pass stays for its tests until each is fixed and has
+/// its own.
+pub const ENABLED: bool = false;
+
 use crate::util::{Replacements, int_const, phi_count, phis, pointer_mask, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
 use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};

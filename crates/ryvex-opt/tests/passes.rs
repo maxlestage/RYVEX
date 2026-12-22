@@ -3336,6 +3336,10 @@ const OFFSET64: DataLayout = DataLayout::LP64.with_addressing(Addressing::Offset
 fn widen_truncates_on_the_way_out_what_a_phi_after_the_loop_reads() {
     // `i + 1` is read narrow after the loop: its truncation is on the edge
     // out (a block of its own, the latch branching), not at each turn.
+    // Nothing to see while the optimizer does not run the pass.
+    if !widen::ENABLED {
+        return;
+    }
     for layout in [DataLayout::LP64, OFFSET64] {
         let m = lsr_in(SCANS, layout);
         for name in ["find", "skip"] {

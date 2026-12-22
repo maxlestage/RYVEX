@@ -286,7 +286,9 @@ pub fn merge(blocks: &mut [VBlock<Inst>]) {
         }
         for i in 0..insts.len() {
             let Some(a) = single(&insts[i]) else { continue };
-            if a.load && a.reg == a.base {
+            // A load into its base, or a store of its base: writing the
+            // base back is unpredictable (`str x0, [x0], #8`).
+            if a.reg == a.base {
                 continue;
             }
             // The next instruction that reads or writes the base.

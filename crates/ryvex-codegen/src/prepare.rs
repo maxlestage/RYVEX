@@ -11,6 +11,16 @@
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
 
+/// Whether the copies of an edge back to the head of a loop are made
+/// before the branch that takes it ([`latch_copies`]). They are not: the
+/// backends compute some values where they are read (a truncation that
+/// shares the register of its operand, an address folded into the access
+/// of another block, a comparison made again at each branch), and such a
+/// value read after the loop read the phi of the head once the copies had
+/// given it the value of the next turn. The rule stays for its tests,
+/// until it knows what each backend reads after the loop.
+pub const LATCH_COPIES: bool = false;
+
 pub struct Prepared {
     pub func: Function,
     pub cfg: Cfg,
@@ -30,7 +40,7 @@ pub struct Prepared {
 impl Prepared {
     pub fn new(f: &Function) -> Prepared {
         let mut func = f.clone();
-        let latch = latch_copies(&func);
+        let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
         split_phi_edges(&mut func, &latch);
         let mut latch = latch;
         latch.resize(func.blocks.len(), None);
@@ -435,10 +445,12 @@ b2:
     #[test]
     fn the_copies_of_a_loop_go_before_its_branch_back() {
         let f = rotated("v6");
+        assert_eq!(latch_copies(&f)[1], Some(Block(1)));
+        // The backends do not make them yet (`LATCH_COPIES`): the edge
+        // back is split as every other.
         let p = Prepared::new(&f);
-        assert_eq!(p.latch[1], Some(Block(1)));
-        assert_eq!(p.func.blocks.len(), f.blocks.len(), "no edge split");
-        assert_eq!(p.phi_moves(Block(1), Block(1)).len(), 2);
+        assert_eq!(p.latch[1], None);
+        assert_eq!(p.func.blocks.len(), f.blocks.len() + 1, "the edge back is split");
     }
 
     #[test]
@@ -467,9 +479,9 @@ b2:
             ))
             .expect("the function parses")
         };
-        assert_eq!(Prepared::new(&f("v0")).latch[1], Some(Block(1)));
+        assert_eq!(latch_copies(&f("v0"))[1], Some(Block(1)));
         for address in ["v3", "v4"] {
-            assert_eq!(Prepared::new(&f(address)).latch[1], None, "{address}");
+            assert_eq!(latch_copies(&f(address))[1], None, "{address}");
         }
     }
 
@@ -504,14 +516,17 @@ b2:
 ",
         )
         .expect("the function parses");
-        assert_eq!(Prepared::new(&f).latch[1], None);
+        assert_eq!(latch_copies(&f)[1], None);
     }
 
     #[test]
     #[should_panic(expected = "read after the copies")]
     fn a_phi_already_copied_is_not_read() {
         let p = Prepared::new(&rotated("v6"));
-        p.copied(Block(1), Block(1));
+        // The block the edge back leaves: the loop itself, or the block
+        // the edge is split by.
+        let from = (1..p.func.blocks.len()).map(|b| Block(b as _)).find(|&b| !p.phi_moves(b, Block(1)).is_empty());
+        p.copied(from.expect("an edge back"), Block(1));
         p.read(Value(4));
         p.read(Value(3));
     }
@@ -521,9 +536,7 @@ b2:
         // The exit reads the phi: the copies before the branch would give
         // it the value of the next turn.
         let f = rotated("v5");
-        let p = Prepared::new(&f);
-        assert_eq!(p.latch[1], None);
-        assert_eq!(p.func.blocks.len(), f.blocks.len() + 1, "the edge back is split");
+        assert_eq!(latch_copies(&f)[1], None);
         // A branch that reads a phi of the head through its comparison.
         let g = parse::function(
             "fn @g(i64) -> i64 {
@@ -543,6 +556,6 @@ b2:
 ",
         )
         .expect("the function parses");
-        assert_eq!(Prepared::new(&g).latch[1], None);
+        assert_eq!(latch_copies(&g)[1], None);
     }
 }

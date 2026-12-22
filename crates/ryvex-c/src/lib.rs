@@ -276,6 +276,11 @@ pub struct Options {
     /// the tags out of the module before the optimizer, for code that reads
     /// an object through another type than a character type or a union.
     pub strict_aliasing: bool,
+    /// Whether the signed arithmetic of C wraps (`-fwrapv`,
+    /// `-fno-strict-overflow`): the promises not to wrap (`nsw`) are taken
+    /// out of the module before the optimizer, which then decides nothing
+    /// from an overflow that cannot happen (`x + 1 > x`).
+    pub wrapv: bool,
     /// Which products of `float` and `double` are computed with the sum or
     /// the difference they are an operand of as one multiplication-addition
     /// of the IR (`fmuladd`), rounded once where the target has the fused
@@ -388,6 +393,7 @@ impl Default for Options {
             math_errno: None,
             builtins: true,
             strict_aliasing: true,
+            wrapv: false,
             fp_contract: FpContract::On,
             standard: Standard::C17,
         }
@@ -545,7 +551,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 17\0");
+        out.extend_from_slice(b"ryvex-c front-end 18\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -836,6 +842,13 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     if !options.strict_aliasing {
         for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
             d.tag = ryvex_ir::TypeTag::NONE;
+        }
+    }
+    if options.wrapv {
+        for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
+            if let ryvex_ir::Inst::Bin(_, _, _, wrap) = &mut d.inst {
+                *wrap = ryvex_ir::Wrap::NONE;
+            }
         }
     }
     if ryvex_codegen::stack_protector::guard(target).is_some() {

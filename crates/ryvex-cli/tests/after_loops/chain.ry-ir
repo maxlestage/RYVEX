@@ -1,0 +1,45 @@
+; A comparison of the loop under an `and` read by the branch after it.
+data mut @tab align 8 = "\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00"
+
+fn @g(ptr, i64, i64) -> i64 noinline {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = iconst 0
+  v4:i64 = iconst 3
+  v5:i64 = bitcast v0
+  v6:i64 = iconst 1
+  jump b1
+b1:
+  v7:i64 = phi [b0: v3], [b1: v16]
+  v8:i64 = phi [b0: v3], [b1: v15]
+  v9:i8 = icmp slt v7, v2
+  v11:i64 = shl v7, v4
+  v12:i64 = add v5, v11
+  v13:ptr = bitcast v12
+  v14:i64 = load v13 typed i64
+  v15:i64 = add nsw v8, v14
+  v16:i64 = add nsw v7, v6
+  v17:i8 = icmp slt v16, v1
+  br v17, b1, b2
+b2:
+  v19:i64 = iconst 5
+  v20:i8 = icmp sgt v15, v19
+  v21:i8 = and v9, v20
+  br v21, b3, b4
+b3:
+  ret v15
+b4:
+  v18:i64 = iconst 77
+  ret v18
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @tab
+  v1:i64 = iconst 4
+  v2:i64 = call @g(v0, v1, v1)
+  v3:i32 = trunc v2
+  ret v3
+}

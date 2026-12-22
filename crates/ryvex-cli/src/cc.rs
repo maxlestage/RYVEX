@@ -783,7 +783,10 @@ fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Optio
     let level = [
         opts.opt as u8,
         opts.stack_protector as u8,
-        opts.math_errno() as u8 | (opts.builtins as u8) << 1 | (opts.strict_aliasing as u8) << 2,
+        opts.math_errno() as u8
+            | (opts.builtins as u8) << 1
+            | (opts.strict_aliasing as u8) << 2
+            | (opts.wrapv as u8) << 3,
     ];
     if let Some(key) = key
         && let Some(bytes) = incremental.kept(OPTIMIZED, &[key, &level])

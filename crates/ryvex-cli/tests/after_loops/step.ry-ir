@@ -1,0 +1,49 @@
+; A counter of 8 bits that advances by 200 without wrapping (`nuw`), extended with zeros.
+data mut @g align 4 = zeroes 4
+
+fn @note(i32) -> i32 noinline {
+b0:
+  v0:i32 = param 0
+  v1:ptr = addr @g
+  v2:i32 = load v1 typed i32
+  v3:i32 = add v2, v0
+  store v3, v1 typed i32
+  ret v3
+}
+
+fn @f(i32, i8, i8) -> i32 noinline {
+b0:
+  v0:i32 = param 0
+  v1:i8 = param 1
+  v5:i8 = param 2
+  v2:i32 = iconst 0
+  v3:i32 = iconst 3
+  v4:i8 = iconst 200
+  jump b1
+b1:
+  v10:i8 = phi [b0: v1], [b2: v20]
+  v11:i32 = phi [b0: v2], [b2: v15]
+  v12:i32 = zext v10
+  v13:i32 = mul v12, v3
+  v14:i32 = add v13, v0
+  v17:i32 = call @note(v14)
+  v15:i32 = add v11, v14
+  v16:i8 = icmp eq v10, v5
+  br v16, b3, b2
+b2:
+  v20:i8 = add nuw v10, v4
+  jump b1
+b3:
+  ret v15
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 10
+  v5:i8 = iconst 5
+  v6:i8 = iconst 205
+  v1:i32 = call @f(v0, v5, v6)
+  v2:i32 = iconst 251
+  v3:i32 = urem v1, v2
+  ret v3
+}

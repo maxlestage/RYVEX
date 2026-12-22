@@ -863,7 +863,9 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 && only_def(&inst).is_some_and(|v| {
                     matches!(home[v], Home::Remat)
                         || twin[v].is_some_and(|t| {
-                            matches!((&home[v], &home[t]), (Home::Reg(p), Home::Reg(q)) if p == q)
+                            // Its twin is still computed.
+                            !folds.dropped[t]
+                                && matches!((&home[v], &home[t]), (Home::Reg(p), Home::Reg(q)) if p == q)
                                 && holds(&ranges[t], 2 * gpos + 1)
                         })
                 })

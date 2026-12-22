@@ -1181,7 +1181,10 @@ fn va_opt(body: &[Token], present: bool) -> Result<Vec<Token>> {
             }
             end += 1;
         }
-        if present {
+        // With nothing between its parentheses it is the empty sequence
+        // whether there are arguments or not: `x ## __VA_OPT__() ## y`
+        // pastes `x` and `y`.
+        if present && end > i + 2 {
             let inner = &body[i + 2..end];
             let start = out.len();
             out.extend(inner.iter().cloned());

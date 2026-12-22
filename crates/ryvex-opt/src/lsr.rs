@@ -814,7 +814,19 @@ impl<'a> Analysis<'a> {
         let (phi, factor, k) = self.affine(l, inner, shape, a, is_signed, 0)?;
         let Some(phi) = phi else { return Some(Form::konst(k as u64 & m)) };
         let counter = shape.counters.iter().find(|c| c.phi == phi)?;
-        let c = signed(bits(self.f.value_type(phi)), counter.step);
+        // The step in numbers. A counter whose increment promises not to
+        // wrap as the extension reads it (`nuw` for `zext`, `nsw` for
+        // `sext`) advances by its constant read that way: `add nuw 200` of
+        // an `i8` is +200, not -56. Without the promise, the range of the
+        // counter was proved with the step read signed.
+        let ty = self.f.value_type(phi);
+        let keeps = |w: Wrap| if is_signed { w.nsw() } else { w.nuw() };
+        let read = |k: u64| if is_signed { signed(bits(ty), k) } else { (k & mask(ty)) as i128 };
+        let c = match *self.f.inst(counter.next) {
+            Inst::Bin(BinOp::Add, a, b, w) if keeps(w) => read(int_const(self.f, if a == phi { b } else { a })?),
+            Inst::Bin(BinOp::Sub, a, b, w) if keeps(w) && a == phi => -read(int_const(self.f, b)?),
+            _ => signed(bits(ty), counter.step),
+        };
         let step = factor.checked_mul(c)? as u64 & m;
         let factor = factor as u64 & m;
         let terms = if factor == 0 { vec![] } else { vec![(Atom::CastStart(op, phi), factor)] };
@@ -1748,7 +1760,7 @@ pub fn run_offset(f: &mut Function) -> bool {
 /// Returns whether the function changed.
 pub fn run_for(f: &mut Function, addressing: Addressing) -> bool {
     // The counters that promise not to wrap, of 64 bits first.
-    let widened = crate::widen::run(f);
+    let widened = crate::widen::ENABLED && crate::widen::run(f);
     // The graph and its loops, made again when a preheader is added.
     let mut graph: Option<(Cfg, DomTree, Vec<Loop>)> = None;
     let mut done: HashSet<Block> = HashSet::new();

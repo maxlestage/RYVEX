@@ -342,6 +342,50 @@ fn c_caches_are_ephemeral_by_default() {
     assert_eq!(entries(&home), 0);
 }
 
+/// `-fwrapv` and `-fno-strict-overflow` make signed arithmetic wrap: the
+/// optimizer no longer takes `x + 1 > x` for true, nor a counter for one
+/// that cannot pass the highest `int`. Without them (and with
+/// `-fno-wrapv`, `-fstrict-overflow`) an overflow does not happen, as with
+/// GCC and clang. The choice is part of what the optimized module of a unit
+/// is kept under: one cache serves both.
+#[test]
+fn signed_arithmetic_wraps_when_asked() {
+    let dir = TempDir::new("wrapv");
+    let d = &dir.0;
+    let home = d.join("home");
+    std::fs::write(
+        d.join("wrap.c"),
+        "__attribute__((noinline)) int above(int x) { return x + 1 > x; }\n\
+         __attribute__((noinline)) int turns(int from) {\n    int n = 0;\n    \
+         for (int i = from; i > 0 && n < 5; i += 0x40000000) n++;\n    return n;\n}\n\
+         static void put(long v) {\n    char b[2] = { (char)('0' + v), '\\n' };\n    __ryvex_write(1, b, 2);\n}\n\
+         int main(void) {\n    put(above(0x7fffffff));\n    put(turns(1));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let flags = [
+        ("-fwrapv", "wrapv", Some("0\n2\n")),
+        ("-fno-strict-overflow", "loose", Some("0\n2\n")),
+        ("-fno-wrapv", "strict", None),
+        ("-fstrict-overflow", "default", None),
+    ];
+    for level in ["-O0", "-O1", "-O2"] {
+        for (flag, out, want) in flags {
+            let out = format!("{out}{level}");
+            let err = ryvex(d, &home, &["cc", level, flag, "wrap.c", "-o", &out, "--cache", "ttl=10m", "--explain"]);
+            let clean = format!("{out}.clean");
+            ryvex(d, &d.join("clean-home"), &["cc", level, flag, "wrap.c", "-o", &clean]);
+            assert!(std::fs::read(d.join(&out)).unwrap() == std::fs::read(d.join(&clean)).unwrap(), "{out}:\n{err}");
+            if let (Some(want), Some(got)) = (want, execute(&d.join(&out), std::env::consts::ARCH)) {
+                assert_eq!(got, want, "{flag} {level}");
+            }
+        }
+    }
+    // The promise is used where it is given: `x + 1 > x` is 1 at -O2.
+    if let Some(got) = execute(&d.join("strict-O2"), std::env::consts::ARCH) {
+        assert!(got.starts_with("1\n"), "-fno-wrapv -O2: {got}");
+    }
+}
+
 /// The rules of C on types are part of what a unit's optimized module is
 /// kept under: the same unit built with `-fstrict-aliasing` (the default)
 /// then with `-fno-strict-aliasing` in one cache is optimized again, and

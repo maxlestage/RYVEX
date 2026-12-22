@@ -1,0 +1,49 @@
+; Two loops, one in the other, whose counters promise not to wrap, one signed and one not.
+data mut @g align 8 = zeroes 16
+
+fn @f(i32, i32, i32) -> i64 noinline {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:i32 = iconst 0
+  v4:i64 = iconst 0
+  v5:i32 = iconst 1
+  v6:ptr = addr @g
+  jump b1
+b1:
+  v10:i32 = phi [b0: v3], [b4: v14]
+  v11:i64 = phi [b0: v4], [b4: v24]
+  v12:i64 = sext v10
+  v13:i64 = add v11, v12
+  v14:i32 = add nsw v10, v5
+  v15:i8 = icmp ne v2, v3
+  br v15, b3, b2
+b2:
+  store v13, v6 typed i64
+  jump b3
+b3:
+  v20:i32 = phi [b1: v14], [b2: v14], [b3: v25]
+  v21:i64 = phi [b1: v13], [b2: v13], [b3: v24]
+  v22:i64 = zext v20
+  v23:i64 = mul v22, v22
+  v24:i64 = add v21, v23
+  v25:i32 = add nuw v20, v5
+  v26:i8 = icmp ult v25, v1
+  br v26, b3, b4
+b4:
+  v30:i8 = icmp slt v14, v0
+  br v30, b1, b5
+b5:
+  ret v24
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 4
+  v1:i32 = iconst 7
+  v2:i32 = iconst 0
+  v4:i64 = call @f(v0, v1, v2)
+  v5:i32 = trunc v4
+  ret v5
+}

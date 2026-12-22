@@ -2961,8 +2961,14 @@ impl Parser {
             return Ok(Stmt::Empty);
         }
         // `[[likely]]`, `[[gnu::...]]` before a statement: read and left.
+        let mut attributes = false;
         while self.is("[") && self.is_at(1, "[") {
             self.std_attributes(&mut Attrs::default())?;
+            attributes = true;
+        }
+        // `[[likely]] { ... }`: a block may have them as any statement.
+        if attributes && self.is("{") {
+            return self.compound_stmt();
         }
         if self.is_ident() && self.is_at(1, ":") {
             let (name, loc) = self.ident()?;
@@ -3063,13 +3069,17 @@ impl Parser {
                 );
                 // A switch on `__int128` compares the low word of values whose
                 // high word only extends its sign.
-                if [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
+                // (An unsigned type of 64 bits or fewer holds them all.)
+                if self.types.size(&ty) > 8 && [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
                     let name = self.types.name(&ty);
                     return err(loc, format!("a case of a switch on {name} beyond 64 bits is not supported"));
                 }
                 let (lo, hi) = (lo as u64, hi as u64);
+                let signed = ty.is_signed();
                 let sw = self.fctx().switches.last_mut().expect("checked");
-                if sw.cases.iter().any(|&(a, b)| lo as i64 <= b as i64 && a as i64 <= hi as i64) {
+                // In the order of the type: an unsigned range may cross 2^63.
+                let order = |x: u64| if signed { x ^ (1 << 63) } else { x };
+                if sw.cases.iter().any(|&(a, b)| order(lo) <= order(b) && order(a) <= order(hi)) {
                     return err(loc, "duplicate case value");
                 }
                 sw.cases.push((lo, hi));

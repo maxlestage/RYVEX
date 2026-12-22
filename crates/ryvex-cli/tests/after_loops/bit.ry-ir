@@ -1,0 +1,45 @@
+; A truncation of the counter whose bit the branch after the loop tests.
+data mut @tab align 8 = "\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00"
+
+fn @h(ptr, i64) -> i64 noinline {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 3
+  v20:i64 = bitcast v0
+  jump b1
+b1:
+  v5:i64 = phi [b0: v2], [b1: v11]
+  v6:i64 = phi [b0: v2], [b1: v10]
+  v7:i8 = trunc v5
+  v8:i64 = shl v5, v4
+  v21:i64 = add v20, v8
+  v22:ptr = bitcast v21
+  v9:i64 = load v22 typed i64
+  v10:i64 = add v6, v9
+  v11:i64 = add v5, v3
+  v12:i8 = icmp slt v11, v1
+  br v12, b1, b2
+b2:
+  v13:i8 = iconst 4
+  v14:i8 = and v7, v13
+  v15:i8 = iconst 0
+  v16:i8 = icmp ne v14, v15
+  br v16, b3, b4
+b3:
+  ret v10
+b4:
+  v17:i64 = iconst 77
+  ret v17
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @tab
+  v1:i64 = iconst 4
+  v2:i64 = call @h(v0, v1)
+  v3:i32 = trunc v2
+  ret v3
+}

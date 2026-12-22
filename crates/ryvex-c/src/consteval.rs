@@ -342,8 +342,15 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
         }
         Const::Int(v) => {
             if to.is_float() {
-                let f = if from.is_signed() || from.is_pointer() { v as i128 as f64 } else { v as f64 };
-                Some(Const::Float(if *to == Type::Float { f as f32 as f64 } else { f }))
+                // Rounded once, to the type asked: through a `double`, an
+                // integer above 2^53 would be rounded twice.
+                let signed = from.is_signed() || from.is_pointer();
+                Some(Const::Float(match (*to == Type::Float, signed) {
+                    (true, true) => v as i128 as f32 as f64,
+                    (true, false) => v as f32 as f64,
+                    (false, true) => v as i128 as f64,
+                    (false, false) => v as f64,
+                }))
             } else {
                 Some(Const::Int(normalize(v, to, types)))
             }

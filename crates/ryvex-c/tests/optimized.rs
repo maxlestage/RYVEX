@@ -916,7 +916,8 @@ v4si pass(struct pv *p) { return take(p->v); }
 
 /// The flags of C arithmetic at -O0, as the front-end writes them, and a
 /// loop over an array indexed by an `int` at -O2: its counter is one of 64
-/// bits, no `sext` of it at each turn (that of the `int` read stays).
+/// bits, no `sext` of it at each turn (that of the `int` read stays), when
+/// the optimizer runs the pass that makes it so.
 #[test]
 fn signed_arithmetic_does_not_wrap() {
     let src = "int f(int a, int b) { return a * b + 1; }
@@ -937,6 +938,9 @@ long diff(const int *p, int n) { long s = 0; for (int i = 0; i + 1 < n; i++) s +
         // `s++` of a `short` is a sum of `int`s: it does not wrap there.
         assert!(text("k").contains(":i32 = add nsw "), "{}", text("k"));
         assert!(!text("vec").contains("nsw"), "{}", text("vec"));
+        if !ryvex_opt::widen::ENABLED {
+            continue;
+        }
         let m = compile(src, arch, Level::O2);
         for f in [function(&m, "sum"), function(&m, "diff")] {
             let loops = ryvex_ir::analysis::loops(

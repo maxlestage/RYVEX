@@ -1,0 +1,29 @@
+; An address computed from the pointer of the loop, read by a load after it.
+data mut @arr align 4 = "\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x09\x00\x00\x00\x0a\x00\x00\x00"
+
+fn @f(ptr, ptr) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:ptr = iconst 4
+  v3:ptr = iconst 8
+  jump b1
+b1:
+  v4:ptr = phi [b0: v0], [b1: v6]
+  v5:ptr = add v4, v2
+  v6:ptr = add v4, v3
+  v7:i8 = icmp ult v6, v1
+  br v7, b1, b2
+b2:
+  v8:i32 = load v5
+  ret v8
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @arr
+  v1:ptr = iconst 24
+  v2:ptr = add v0, v1
+  v3:i32 = call @f(v0, v2)
+  ret v3
+}

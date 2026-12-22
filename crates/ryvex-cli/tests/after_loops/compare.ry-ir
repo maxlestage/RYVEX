@@ -1,0 +1,32 @@
+; A comparison of the counter read by a branch after the loop.
+fn @f(i32, i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  jump b1
+b1:
+  v4:i32 = phi [b0: v2], [b2: v6]
+  v5:i8 = icmp slt v4, v1
+  jump b2
+b2:
+  v6:i32 = add v4, v3
+  v7:i8 = icmp slt v6, v0
+  br v7, b1, b3
+b3:
+  br v5, b4, b5
+b4:
+  v8:i32 = iconst 10
+  ret v8
+b5:
+  v9:i32 = iconst 20
+  ret v9
+}
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 5
+  v1:i32 = iconst 5
+  v2:i32 = call @f(v0, v1)
+  ret v2
+}
