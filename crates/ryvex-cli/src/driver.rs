@@ -54,15 +54,20 @@ ryvex cc --target=TRIPLE, as clang reads its name):
 
   -E, -c, -fsyntax-only   preprocess (to -o or the standard output), compile to an
                    object, check only; with none, link
-  -S               refused: RYVEX writes machine code, not assembly
+  -S               the module of RYVEX's IR of each file, optimized at the level asked,
+                   to FILE.s (or -o): RYVEX writes machine code without assembly, and
+                   this is what its backend compiles, for every target (ryvex ir
+                   check, run and build read it)
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
   -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -nostdinc,
   -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS, -dM (with -E: the macros defined)
   -M, -MM, -MD, -MMD, -MF FILE, -MT TARGET, -MQ TARGET, -MP
                    the rules of make (-MG is refused)
-  -std=c89|c90|c99|c11|c17|c18|gnu89...gnu18, -ansi
-                   __STDC_VERSION__ and __STRICT_ANSI__ as GCC sets them (the
-                   language is C17 whatever the standard); C23 is refused
+  -std=c89|c90|c99|c11|c17|c18|c23|c2x|gnu89...gnu23, -ansi
+                   __STDC_VERSION__ and __STRICT_ANSI__ as GCC sets them; gnu17 by
+                   default, as with clang 21. C23 (202311L): bool, true, false,
+                   nullptr, constexpr, static_assert, typeof_unqual, auto, enums of a
+                   fixed type, int f() a prototype, no definitions of the old style
   -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Os, -Oz, -Ofast   its -O2
                    (-Ofast without fast math: the results are those of -O2)
   -g, -g1...-g3, -ggdb, -gdwarf-N...
@@ -228,6 +233,9 @@ pub enum Input {
 pub enum Stage {
     Preprocess,
     Syntax,
+    /// `-S`: the listing of the unit, which is the text of its module of
+    /// the IR, RYVEX writing machine code without assembly.
+    Assembly,
     Object,
     Link,
 }
@@ -781,9 +789,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-c" => line.stage = line.stage.min(Stage::Object),
             "-E" => line.stage = Stage::Preprocess,
             "-fsyntax-only" => line.stage = line.stage.min(Stage::Syntax),
-            "-S" => {
-                return Err("-S: RYVEX writes machine code and objects directly, not assembly; use -c".into());
-            }
+            "-S" => line.stage = line.stage.min(Stage::Assembly),
             "-o" => line.out = Some(PathBuf::from(value(&mut args, "-o", "")?)),
             "-v" => line.verbose = true,
             "--version" => line.query = Some(Query::Version),
@@ -1242,31 +1248,29 @@ fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
     Ok(())
 }
 
-/// `-std=`: the macros GCC defines for the standard. The language RYVEX
-/// reads is C17 whatever the standard; C23 is refused.
+/// `-std=`: the edition of C ([`ryvex_c::Standard`]), which gives
+/// `__STDC_VERSION__` as GCC and clang set it, and `__STRICT_ANSI__` for
+/// those of ISO (`c99`, not `gnu99`). C17 without the option, as with
+/// clang 21 (GCC 15 reads `gnu23`). The editions of C before C23 are read
+/// alike but for the macro; C23 (`c23`, `gnu23`, `c2x`, `gnu2x`,
+/// `iso9899:2024`) as [`ryvex_c::Standard::C23`] says. C2y is refused.
 fn apply_standard(o: &mut ryvex_c::Options, std: &str) -> Result<(), String> {
+    use ryvex_c::Standard;
     let (gnu, year) = match std.strip_prefix("gnu") {
         Some(y) => (true, y),
         None => (false, std.strip_prefix("iso9899:").or_else(|| std.strip_prefix('c')).unwrap_or(std)),
     };
-    let version = match year {
-        "89" | "90" | "1990" => None,
-        "199409" => Some("199409L"),
-        "99" | "9x" | "1999" | "199x" => Some("199901L"),
-        "11" | "1x" | "2011" => Some("201112L"),
-        "17" | "18" | "2017" | "2018" => Some("201710L"),
-        "2x" | "23" | "2y" | "2024" => {
-            return Err(format!("-std={std}: RYVEX's C front-end reads C17, not C23"));
-        }
+    o.standard = match year {
+        "89" | "90" | "1990" => Standard::C89,
+        "199409" => Standard::C94,
+        "99" | "9x" | "1999" | "199x" => Standard::C99,
+        "11" | "1x" | "2011" => Standard::C11,
+        "17" | "18" | "2017" | "2018" => Standard::C17,
+        "2x" | "23" | "2024" => Standard::C23,
+        "2y" => return Err(format!("-std={std}: RYVEX's C front-end reads C up to C23, not C2y")),
         _ => return Err(format!("-std={std}: not a standard of C")),
     };
-    match version {
-        Some(v) => o.define(&format!("__STDC_VERSION__={v}")),
-        None => {
-            o.defines.retain(|(k, _)| k != "__STDC_VERSION__");
-            o.undefines.push("__STDC_VERSION__".into());
-        }
-    }
+    o.defines.retain(|(k, _)| k != "__STRICT_ANSI__");
     if !gnu {
         o.define("__STRICT_ANSI__");
     }
@@ -1356,7 +1360,7 @@ pub fn answer(query: &Query, line: &Line) -> Result<std::process::ExitCode, Stri
         Query::Version => {
             println!("{}", version_line());
             println!("Target: {}", if line.mingw { mingw_machine(target) } else { triple(target) });
-            println!("This is the C compiler of RYVEX (C17), not GCC or Clang: it reads their command line.");
+            println!("This is the C compiler of RYVEX (C17 and C23), not GCC or Clang: it reads their command line.");
         }
         Query::DumpMachine if line.mingw => println!("{}", mingw_machine(target)),
         Query::DumpMachine => println!("{}", triple(target)),
@@ -1383,7 +1387,7 @@ fn mingw_machine(target: Target) -> String {
 
 /// The first line of `--version` and `-v`.
 pub fn version_line() -> String {
-    format!("RYVEX ryvex cc version {} (C17; the command line of GCC and Clang)", env!("CARGO_PKG_VERSION"))
+    format!("RYVEX ryvex cc version {} (C17 and C23; the command line of GCC and Clang)", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
@@ -1472,7 +1476,7 @@ mod tests {
         assert_eq!(l.opts.include_dirs, vec![PathBuf::from("inc"), PathBuf::from("inc2")]);
         assert!(l.opts.defines.iter().any(|(k, v)| k == "A" && v.as_deref() == Some("1")));
         assert!(!l.opts.defines.iter().any(|(k, _)| k == "B"));
-        assert!(l.opts.defines.iter().any(|(k, v)| k == "__STDC_VERSION__" && v.as_deref() == Some("199901L")));
+        assert_eq!(l.opts.standard, ryvex_c::Standard::C99);
         assert!(l.opts.defines.iter().any(|(k, _)| k == "__STRICT_ANSI__"));
         assert_eq!(l.sources().count(), 1);
         let d = l.deps.unwrap();
@@ -1480,14 +1484,9 @@ mod tests {
         let l = parse(args(&["a.o", "-L.", "-lz", "b.c", "-Wl,--as-needed", "-pthread", "-o", "p"])).unwrap();
         let link: Vec<&str> = l.link_args().collect();
         assert_eq!(link, ["a.o", "-L.", "-lz", "-Wl,--as-needed", "-pthread"]);
-        for refused in [
-            &["-S", "a.c"][..],
-            &["-static-pie", "a.o"],
-            &["-fsanitize=address"],
-            &["-mavx512f"],
-            &["x.s"],
-            &["-std=c23"],
-        ] {
+        assert_eq!(parse(args(&["-S", "a.c"])).unwrap().stage, Stage::Assembly);
+        assert_eq!(parse(args(&["-c", "-S", "a.c"])).unwrap().stage, Stage::Assembly);
+        for refused in [&["-static-pie", "a.o"][..], &["-fsanitize=address"], &["-mavx512f"], &["x.s"], &["-std=c2y"]] {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
@@ -1502,6 +1501,28 @@ mod tests {
         assert_eq!(contract(&["-ffast-math", "-fno-fast-math", "a.c"]), FpContract::On);
         assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
+    }
+
+    /// `-std=`: the edition of C, `__STRICT_ANSI__` for those of ISO, the
+    /// last one counts; C17 without it, as with clang 21.
+    #[test]
+    fn standards_of_c() {
+        use ryvex_c::Standard;
+        let std = |a: &[&str]| {
+            let l = parse(args(a)).unwrap();
+            (l.opts.standard, l.opts.defines.iter().any(|(k, _)| k == "__STRICT_ANSI__"))
+        };
+        assert_eq!(std(&["a.c"]), (Standard::C17, false));
+        assert_eq!(std(&["-std=c23", "a.c"]), (Standard::C23, true));
+        assert_eq!(std(&["-std=gnu23", "a.c"]), (Standard::C23, false));
+        assert_eq!(std(&["-std=c2x", "a.c"]), (Standard::C23, true));
+        assert_eq!(std(&["-std=gnu2x", "a.c"]), (Standard::C23, false));
+        assert_eq!(std(&["-std=iso9899:2024", "a.c"]), (Standard::C23, true));
+        assert_eq!(std(&["-std=c23", "-std=gnu11", "a.c"]), (Standard::C11, false));
+        assert_eq!(std(&["-ansi", "a.c"]), (Standard::C89, true));
+        assert_eq!(std(&["-std=iso9899:199409", "a.c"]), (Standard::C94, true));
+        assert!(parse(args(&["-std=gnu2y", "a.c"])).unwrap_err().contains("C2y"));
+        assert!(parse(args(&["-std=c++17", "a.c"])).is_err());
     }
 
     /// `-march=` and the extensions of x86-64: in their order, with the

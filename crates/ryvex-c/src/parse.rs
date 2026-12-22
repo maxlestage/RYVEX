@@ -1,5 +1,7 @@
-//! The parser of C17, which also checks types: declarations, statements and
-//! (in [`expr`]) expressions become the typed tree of [`crate::ast`].
+//! The parser of C17 and C23, which also checks types: declarations,
+//! statements and (in [`expr`]) expressions become the typed tree of
+//! [`crate::ast`]. C23 ([`parse_packed`] with `c23`) has its words, its
+//! prototypes and its `auto`; its other forms are read in every edition.
 //!
 //! The parser stops at the first error. GNU extensions the headers of the C
 //! library use are accepted: `__attribute__((...))` (`aligned`, `packed`,
@@ -85,7 +87,17 @@ const KEYWORDS: &[&str] = &[
     "__attribute",
     "__builtin_va_list",
     "__int128",
+    "__typeof_unqual__",
+    "__auto_type",
+    "_BitInt",
 ];
+
+/// The words C23 adds that are not those of C17 under another name:
+/// `bool`, `alignas`, `alignof`, `static_assert`, `thread_local` and
+/// `typeof_unqual` are read as `_Bool`, `_Alignas`, `_Alignof`,
+/// `_Static_assert`, `_Thread_local` and `__typeof_unqual__`
+/// ([`Parser::c23_words`]).
+const C23_KEYWORDS: &[&str] = &["true", "false", "nullptr", "constexpr"];
 
 /// Words that start a type name or the specifiers of a declaration.
 const DECL_START: &[&str] = &[
@@ -121,6 +133,9 @@ const DECL_START: &[&str] = &[
     "__attribute",
     "__builtin_va_list",
     "__int128",
+    "__typeof_unqual__",
+    "__auto_type",
+    "_BitInt",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +204,11 @@ enum Sym {
     /// A parameter of a function in the condition of its `enable_if` or
     /// `diagnose_if`, read again at a call: the argument of the call.
     Arg(Expr),
+    /// An object declared `constexpr` (C23) of a scalar type: the object
+    /// (a [`Sym::Local`] or a [`Sym::Global`]), and its value, which its
+    /// name gives in expressions, constant ones too; `&` gives the address
+    /// of the object.
+    Constexpr(Box<Sym>, Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +257,11 @@ struct Attrs {
     inline: bool,
     /// `_Thread_local` among the specifiers.
     thread_local: bool,
+    /// `constexpr` among the specifiers (C23).
+    constexpr: bool,
+    /// No type among the specifiers but `auto` (C23) or `__auto_type`: the
+    /// type is that of the initializer.
+    infer: bool,
     /// `overloadable` (clang's overloading of C functions, which the
     /// headers of bionic use): see [`fortify`].
     overloadable: bool,
@@ -280,6 +305,8 @@ impl Attrs {
             packed: self.packed || more.packed,
             inline: self.inline,
             thread_local: self.thread_local,
+            constexpr: self.constexpr,
+            infer: self.infer,
             overloadable: self.overloadable || more.overloadable,
             dllimport: self.dllimport || more.dllimport,
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
@@ -382,6 +409,16 @@ pub struct Parser {
     /// call (another name may have the same symbol: the one of the
     /// library, as glibc's `__realpath_alias`).
     gnu_copies: HashMap<Rc<str>, Rc<str>>,
+    /// The unit is read as C23 ([`crate::Standard::C23`]).
+    c23: bool,
+    /// The initializer of the object being declared, read already to give
+    /// it its type (`auto x = 1.5;`): what its declaration initializes it
+    /// with in place of the tokens after a `=`.
+    inferred: Option<Expr>,
+    /// The attributes of C23 after the name of the last declarator
+    /// (`int x [[gnu::aligned(8)]]`), which the attributes after the
+    /// declarator join ([`Parser::decl_suffix`]).
+    name_attrs: Attrs,
 }
 
 /// A vector mode of GCC (`V4SF`, `__V16QI__`): the number of elements,
@@ -425,21 +462,26 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![], vec![])
+    parse_packed(tokens, target, vec![], vec![], false)
 }
 
 /// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
 /// is the index of the first token a pragma applies to and the packing it
-/// sets (0 for none), in the order of the tokens.
+/// sets (0 for none), in the order of the tokens. With `c23`, the unit is
+/// read as C23.
 pub fn parse_packed(
     tokens: Vec<Token>,
     target: Target,
     packs: Vec<(usize, u64)>,
     contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    c23: bool,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
     p.contracts = contracts;
+    if c23 {
+        p.c23_words();
+    }
     match p.unit() {
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
@@ -505,6 +547,9 @@ impl Parser {
             overloads: HashMap::new(),
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
+            c23: false,
+            inferred: None,
+            name_attrs: Attrs::default(),
         };
         p.eof.loc = end;
         // The names GCC and clang give the 128-bit integers.
@@ -573,7 +618,46 @@ impl Parser {
 
     /// An identifier (not a keyword).
     fn is_ident(&self) -> bool {
-        !self.at_end() && self.peek().kind == Kind::Ident && !KEYWORDS.contains(&&*self.peek().text)
+        !self.at_end() && self.peek().kind == Kind::Ident && !self.is_keyword(&self.peek().text)
+    }
+
+    fn is_keyword(&self, word: &str) -> bool {
+        KEYWORDS.contains(&word) || self.c23 && C23_KEYWORDS.contains(&word)
+    }
+
+    /// Reads the unit as C23: its new words, the type of `nullptr`.
+    fn c23_words(&mut self) {
+        self.c23 = true;
+        for t in &mut self.toks {
+            if t.kind != Kind::Ident {
+                continue;
+            }
+            let word = match &*t.text {
+                "bool" => "_Bool",
+                "alignas" => "_Alignas",
+                "alignof" => "_Alignof",
+                "static_assert" => "_Static_assert",
+                "thread_local" => "_Thread_local",
+                "typeof_unqual" => "__typeof_unqual__",
+                _ => continue,
+            };
+            t.text = word.into();
+        }
+        let id = self.new_record(Some("nullptr_t".into()), false);
+        self.types.nullptr_record = Some(id);
+    }
+
+    /// `nullptr_t`, the type of `nullptr` (C23): a pointer to a structure
+    /// that is never complete, which no name reaches, so that `_Generic`
+    /// tells it from the other pointers; passed, compared and converted as
+    /// a pointer, converted to any pointer and to `bool`.
+    pub(super) fn nullptr_type(&self) -> Option<Type> {
+        Some(Type::ptr(Type::Record(self.types.nullptr_record?)))
+    }
+
+    /// Whether a type is `nullptr_t`.
+    pub(super) fn is_nullptr_type(&self, t: &Type) -> bool {
+        self.types.is_nullptr(t)
     }
 
     fn ident(&mut self) -> Result<(Rc<str>, Loc)> {
@@ -699,7 +783,8 @@ impl Parser {
             return false;
         }
         let t = self.peek();
-        t.kind == Kind::Ident && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t))
+        t.kind == Kind::Ident
+            && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t) || self.c23 && &*t.text == "constexpr")
     }
 
     fn char_type(&self) -> Type {
@@ -769,6 +854,12 @@ impl Parser {
             }
             if self.is("_Static_assert") {
                 self.static_assert()?;
+                continue;
+            }
+            // A declaration of attributes alone (C23): `[[...]];`.
+            let k = self.after_std_attributes(0);
+            if k > 0 && self.is_at(k, ";") {
+                self.pos += k + 1;
                 continue;
             }
             if self.is("asm") || self.is("__asm__") || self.is("__asm") {
@@ -859,7 +950,13 @@ impl Parser {
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
-            if storage == Storage::Typedef {
+            if attrs.infer {
+                self.infer(&mut d, storage, loc)?;
+            }
+            if attrs.constexpr {
+                let sym = self.symbol_of(&name, asm_name);
+                self.constexpr_global(name, sym, d, storage, attrs, loc)?;
+            } else if storage == Storage::Typedef {
                 let quals = self.typedef_quals(&d.ty, d.quals, attrs.align);
                 self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty
@@ -942,6 +1039,114 @@ impl Parser {
         Ok(())
     }
 
+    /// The type of an object declared with `auto` (C23) or `__auto_type`:
+    /// that of its initializer, an expression read here, after its lvalue
+    /// conversion (an array or a function, a pointer), kept for the
+    /// declaration ([`Parser::inferred`]).
+    fn infer(&mut self, d: &mut Declarator, storage: Storage, loc: Loc) -> Result<()> {
+        if d.ty != Type::Void || !d.params.is_empty() {
+            return err(loc, "the declarator of an object whose type is inferred is its name alone");
+        }
+        if storage == Storage::Typedef {
+            return err(loc, "a type cannot be inferred for a typedef");
+        }
+        if !self.is("=") {
+            return err(self.loc(), "an object whose type is inferred needs an initializer");
+        }
+        self.pos += 1;
+        if self.is("{") {
+            return err(self.loc(), "the type of a braced initializer is not inferred");
+        }
+        let e = self.assign_expr()?;
+        let e = self.rvalue(e);
+        if e.ty.is_void() {
+            return err(e.loc, "an object cannot have the type void");
+        }
+        d.ty = e.ty.clone();
+        self.inferred = Some(e);
+        Ok(())
+    }
+
+    /// The initializer of an object of type `ty`: the one [`Parser::infer`]
+    /// read, or the one after the `=` here.
+    fn read_initializer(&mut self, ty: Type) -> Result<(Init, Type)> {
+        let Some(e) = self.inferred.take() else {
+            self.expect("=")?;
+            return self.initializer(ty);
+        };
+        let kind = if ty.is_record() || ty.is_vector() {
+            InitKind::Copy(self.assign_conv(e, &ty, "initialization")?)
+        } else {
+            InitKind::Scalar(self.assign_conv(e, &ty, "initialization")?, None)
+        };
+        Ok((Init { items: vec![InitItem { offset: 0, kind }] }, ty))
+    }
+
+    /// Whether an initializer follows: a `=`, or one inferred.
+    fn has_initializer(&self) -> bool {
+        self.inferred.is_some() || self.is("=")
+    }
+
+    /// A `constexpr` object (C23) at file scope: a constant of internal
+    /// linkage, which C's names of it give as a value ([`Sym::Constexpr`]).
+    fn constexpr_global(
+        &mut self,
+        name: Rc<str>,
+        sym: Rc<str>,
+        d: Declarator,
+        storage: Storage,
+        attrs: Attrs,
+        loc: Loc,
+    ) -> Result<()> {
+        if !matches!(storage, Storage::None | Storage::Static) || attrs.thread_local {
+            return err(loc, "constexpr goes with no storage class but static");
+        }
+        if d.ty.is_func() {
+            return err(loc, "a function cannot be constexpr");
+        }
+        if !self.has_initializer() {
+            return err(loc, format!("the constexpr object '{name}' needs an initializer"));
+        }
+        let quals = Quals { constant: true, ..d.quals };
+        self.global_var(name.clone(), sym.clone(), d.ty, quals, Storage::Static, attrs, loc)?;
+        let g = &self.unit.globals[self.globals[&sym].index];
+        let (ty, init) = (g.ty.clone(), g.init.clone());
+        if let Some(value) = self.constexpr_value(init.as_ref(), &ty, loc)? {
+            let entry = Sym::Constexpr(Box::new(Sym::Global(sym, ty)), value);
+            if self.scopes.len() > 1 {
+                self.declare(name.clone(), entry.clone());
+            }
+            self.scopes[0].syms.insert(name, entry);
+        }
+        Ok(())
+    }
+
+    /// The value of a `constexpr` object of type `ty` initialized with
+    /// `init`: a constant, which its name stands for, for a scalar; none for
+    /// an aggregate, which stays an object (constant too).
+    fn constexpr_value(&self, init: Option<&Init>, ty: &Type, loc: Loc) -> Result<Option<Expr>> {
+        let Some(init) = init else { return err(loc, "a constexpr object needs an initializer") };
+        for item in &init.items {
+            let e = match &item.kind {
+                InitKind::Scalar(e, _) | InitKind::Copy(e) => e,
+                InitKind::Bytes(_) => continue,
+            };
+            if consteval::eval(e, &self.types).is_none() {
+                return err(e.loc, "the initializer of a constexpr object is not a constant");
+            }
+        }
+        if !ty.is_scalar() {
+            return Ok(None);
+        }
+        let Some(InitItem { kind: InitKind::Scalar(e, None), .. }) = init.items.first() else { return Ok(None) };
+        Ok(match consteval::eval(e, &self.types) {
+            Some(consteval::Const::Int(v)) => Some(Expr::int(v, ty.clone(), loc)),
+            Some(consteval::Const::Float(f)) => Some(Expr::new(ExprKind::Float(f), ty.clone(), loc)),
+            Some(consteval::Const::Quad(q)) => Some(Expr::new(ExprKind::Quad(q), ty.clone(), loc)),
+            _ => None,
+        })
+    }
+
     /// The symbol of a function or a variable declared at file scope: its
     /// label of asm, the one an earlier declaration gave it, or its name.
     fn symbol_of(&self, name: &Rc<str>, asm_name: Option<Rc<str>>) -> Rc<str> {
@@ -999,7 +1204,7 @@ impl Parser {
     /// What follows a declarator: `__asm__("name")` and attributes.
     fn decl_suffix(&mut self) -> Result<(Option<Rc<str>>, Attrs)> {
         let mut name = None;
-        let mut attrs = Attrs::default();
+        let mut attrs = std::mem::take(&mut self.name_attrs);
         loop {
             if self.is("asm") || self.is("__asm__") || self.is("__asm") {
                 self.pos += 1;
@@ -1019,8 +1224,8 @@ impl Parser {
                     _ => s,
                 };
                 name = Some(s.into());
-            } else if self.is("__attribute__") || self.is("__attribute") {
-                self.attribute(&mut attrs)?;
+            } else if self.is_attr_start() {
+                self.any_attribute(&mut attrs)?;
             } else {
                 return Ok((name, attrs));
             }
@@ -1043,81 +1248,165 @@ impl Parser {
                 continue;
             }
             let t = self.next();
-            let name = t.text.trim_matches('_').to_string();
-            if self.is("(") {
-                // `__declspec(align(n))` is read as an attribute.
-                if name == "aligned" || name == "align" {
-                    self.pos += 1;
-                    let e = self.cond_expr()?;
-                    match consteval::int(&e, &self.types) {
-                        Some(a) if a > 0 && (a as u64).is_power_of_two() => attrs.align = attrs.align.max(a as u64),
-                        _ => return err(e.loc, "the alignment must be a power of two"),
-                    }
-                    self.expect(")")?;
-                } else if name == "vector_size" || name == "ext_vector_type" {
-                    let loc = t.loc;
-                    self.pos += 1;
-                    let e = self.cond_expr()?;
-                    match consteval::int(&e, &self.types) {
-                        Some(n) if n > 0 => {
-                            let kind = if name == "ext_vector_type" { VectorAttr::Ext } else { VectorAttr::Size };
-                            attrs.vector = Some((n as u64, kind, loc));
-                        }
-                        _ => return err(e.loc, format!("the argument of {name} must be a positive integer constant")),
-                    }
-                    self.expect(")")?;
-                } else if name == "mode"
-                    && let Some(mode) = self.toks.get(self.pos + 1).and_then(|m| vector_mode(&m.text))
-                {
-                    // A vector mode of GCC: `V`, the number of elements,
-                    // and the mode of one.
-                    let loc = t.loc;
-                    self.pos += 2;
-                    attrs.vector = Some((mode.0 * mode.1, VectorAttr::Mode(mode.1, mode.2), loc));
-                    self.expect(")")?;
-                } else if name == "visibility" {
-                    self.pos += 1;
-                    let loc = self.loc();
-                    let (bytes, _) = self.string_literal()?;
-                    attrs.hidden = Some(match &bytes[..bytes.len() - 1] {
-                        b"hidden" | b"internal" => true,
-                        b"default" | b"protected" => false,
-                        _ => return err(loc, "the visibility is default, hidden, internal or protected"),
-                    });
-                    self.expect(")")?;
-                } else if name == "constructor" || name == "destructor" {
-                    self.pos += 1;
-                    let e = self.cond_expr()?;
-                    match consteval::int(&e, &self.types).and_then(|p| u16::try_from(p).ok()) {
-                        Some(priority) => attrs.init = Some((name == "destructor", priority)),
-                        None => return err(e.loc, format!("the priority of {name} is an integer from 0 to 65535")),
-                    }
-                    self.expect(")")?;
-                } else if !self.fortify_attribute(&name)? {
-                    self.skip_parens()?;
-                }
-            } else if name == "constructor" || name == "destructor" {
-                attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
-            } else if name == "aligned" {
-                attrs.align = attrs.align.max(16);
-            } else if name == "dllimport" {
-                attrs.dllimport = true;
-            } else if name == "overloadable" {
-                attrs.overloadable = true;
-            } else if name == "packed" {
-                attrs.packed = true;
-            } else if name == "noinline" {
-                attrs.hint = Inline::Never;
-            } else if name == "always_inline" && attrs.hint == Inline::Auto {
-                attrs.hint = Inline::Always;
-            } else if name == "gnu_inline" {
-                attrs.gnu_inline = true;
-            } else if name == "unavailable" {
-                self.decl_extra.unavailable = Some(String::new());
-            }
+            self.attribute_item(attrs, &t)?;
         }
         self.expect(")")?;
         self.expect(")")?;
+        Ok(())
+    }
+
+    /// Whether attributes start here: `__attribute__((...))`, or those of
+    /// C23, `[[...]]`.
+    fn is_attr_start(&self) -> bool {
+        self.is("__attribute__") || self.is("__attribute") || self.is("[") && self.is_at(1, "[")
+    }
+
+    /// The attributes that start here ([`Parser::is_attr_start`]).
+    fn any_attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
+        if self.is("[") { self.std_attributes(attrs) } else { self.attribute(attrs) }
+    }
+
+    /// The index of the token after the attributes of C23 that start at
+    /// `k` tokens from here, `k` itself without them.
+    fn after_std_attributes(&self, mut k: usize) -> usize {
+        while self.is_at(k, "[") && self.is_at(k + 1, "[") {
+            let mut depth = 0usize;
+            let mut i = k;
+            loop {
+                let Some(t) = self.peek_at(i) else { return i };
+                if t.is("[") || t.is("(") {
+                    depth += 1;
+                } else if t.is("]") || t.is(")") {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            k = i + 1;
+        }
+        k
+    }
+
+    /// The attributes of C23, `[[...]]` (in every edition, as clang reads
+    /// them): those of GNU (`gnu::aligned`, `__gnu__::packed`...) and of
+    /// clang as `__attribute__` has them; `deprecated`, `fallthrough`,
+    /// `maybe_unused`, `nodiscard`, `noreturn`, `unsequenced`,
+    /// `reproducible` and those of other vendors read and left, RYVEX
+    /// giving no warnings.
+    fn std_attributes(&mut self, attrs: &mut Attrs) -> Result<()> {
+        self.expect("[")?;
+        self.expect("[")?;
+        loop {
+            if self.is("]") {
+                break;
+            }
+            if self.eat(",") {
+                continue;
+            }
+            let t = self.next();
+            if t.kind != Kind::Ident {
+                return err(t.loc, format!("expected the name of an attribute before '{}'", t.text));
+            }
+            let (vendor, t) = if self.is(":") && self.is_at(1, ":") {
+                self.pos += 2;
+                let name = self.next();
+                if name.kind != Kind::Ident {
+                    return err(name.loc, format!("expected the name of an attribute before '{}'", name.text));
+                }
+                (Some(t.text.trim_matches('_').to_string()), name)
+            } else {
+                (None, t)
+            };
+            match vendor.as_deref() {
+                None | Some("gnu" | "clang") => self.attribute_item(attrs, &t)?,
+                Some(_) => {
+                    if self.is("(") {
+                        self.skip_parens()?;
+                    }
+                }
+            }
+        }
+        self.expect("]")?;
+        self.expect("]")?;
+        Ok(())
+    }
+
+    /// One attribute of a list, its name `t` read.
+    fn attribute_item(&mut self, attrs: &mut Attrs, t: &Token) -> Result<()> {
+        let name = t.text.trim_matches('_').to_string();
+        if self.is("(") {
+            // `__declspec(align(n))` is read as an attribute.
+            if name == "aligned" || name == "align" {
+                self.pos += 1;
+                let e = self.cond_expr()?;
+                match consteval::int(&e, &self.types) {
+                    Some(a) if a > 0 && (a as u64).is_power_of_two() => attrs.align = attrs.align.max(a as u64),
+                    _ => return err(e.loc, "the alignment must be a power of two"),
+                }
+                self.expect(")")?;
+            } else if name == "vector_size" || name == "ext_vector_type" {
+                let loc = t.loc;
+                self.pos += 1;
+                let e = self.cond_expr()?;
+                match consteval::int(&e, &self.types) {
+                    Some(n) if n > 0 => {
+                        let kind = if name == "ext_vector_type" { VectorAttr::Ext } else { VectorAttr::Size };
+                        attrs.vector = Some((n as u64, kind, loc));
+                    }
+                    _ => return err(e.loc, format!("the argument of {name} must be a positive integer constant")),
+                }
+                self.expect(")")?;
+            } else if name == "mode"
+                && let Some(mode) = self.toks.get(self.pos + 1).and_then(|m| vector_mode(&m.text))
+            {
+                // A vector mode of GCC: `V`, the number of elements,
+                // and the mode of one.
+                let loc = t.loc;
+                self.pos += 2;
+                attrs.vector = Some((mode.0 * mode.1, VectorAttr::Mode(mode.1, mode.2), loc));
+                self.expect(")")?;
+            } else if name == "visibility" {
+                self.pos += 1;
+                let loc = self.loc();
+                let (bytes, _) = self.string_literal()?;
+                attrs.hidden = Some(match &bytes[..bytes.len() - 1] {
+                    b"hidden" | b"internal" => true,
+                    b"default" | b"protected" => false,
+                    _ => return err(loc, "the visibility is default, hidden, internal or protected"),
+                });
+                self.expect(")")?;
+            } else if name == "constructor" || name == "destructor" {
+                self.pos += 1;
+                let e = self.cond_expr()?;
+                match consteval::int(&e, &self.types).and_then(|p| u16::try_from(p).ok()) {
+                    Some(priority) => attrs.init = Some((name == "destructor", priority)),
+                    None => return err(e.loc, format!("the priority of {name} is an integer from 0 to 65535")),
+                }
+                self.expect(")")?;
+            } else if !self.fortify_attribute(&name)? {
+                self.skip_parens()?;
+            }
+        } else if name == "constructor" || name == "destructor" {
+            attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
+        } else if name == "aligned" {
+            attrs.align = attrs.align.max(16);
+        } else if name == "dllimport" {
+            attrs.dllimport = true;
+        } else if name == "overloadable" {
+            attrs.overloadable = true;
+        } else if name == "packed" {
+            attrs.packed = true;
+        } else if name == "noinline" {
+            attrs.hint = Inline::Never;
+        } else if name == "always_inline" && attrs.hint == Inline::Auto {
+            attrs.hint = Inline::Always;
+        } else if name == "gnu_inline" {
+            attrs.gnu_inline = true;
+        } else if name == "unavailable" {
+            self.decl_extra.unavailable = Some(String::new());
+        }
         Ok(())
     }
 
@@ -1155,9 +1444,17 @@ impl Parser {
         // written (for a debugger).
         let mut name: Option<u32> = None;
         let mut spelled = 0u8;
+        // `auto` among the specifiers, `__auto_type`.
+        let (mut auto, mut auto_type) = (false, false);
+        // `_BitInt(N)`: its width, and where it was.
+        let mut bitint: Option<(u32, Loc)> = None;
         loop {
             if self.at_end() {
                 break;
+            }
+            if self.is("[") && self.is_at(1, "[") {
+                self.std_attributes(&mut attrs)?;
+                continue;
             }
             let t = self.peek().clone();
             if t.kind != Kind::Ident {
@@ -1175,7 +1472,13 @@ impl Parser {
                 "extern" => set_storage(Storage::Extern, &mut storage)?,
                 "static" => set_storage(Storage::Static, &mut storage)?,
                 "_Thread_local" => attrs.thread_local = true,
-                "auto" | "register" => {}
+                "auto" => auto = true,
+                "__auto_type" => auto_type = true,
+                "constexpr" if self.c23 => {
+                    attrs.constexpr = true;
+                    attrs.quals.constant = true;
+                }
+                "register" => {}
                 "inline" => attrs.inline = true,
                 "const" => {
                     attrs.quals.constant = true;
@@ -1230,7 +1533,21 @@ impl Parser {
                 "_Complex" | "_Imaginary" => return err(t.loc, "complex types are not supported"),
                 "__int128" if self.types.ilp32 => return err(t.loc, "__int128 is not supported on this target"),
                 "__int128" => int128 += 1,
-                "struct" | "union" | "enum" | "typeof" | "__builtin_va_list" => {
+                "_BitInt" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let e = self.cond_expr()?;
+                    self.expect(")")?;
+                    let Some(n) = consteval::int(&e, &self.types).filter(|n| *n > 0) else {
+                        return err(e.loc, "the width of a _BitInt is a positive integer constant");
+                    };
+                    if bitint.is_some() {
+                        return err(t.loc, "invalid combination of type specifiers");
+                    }
+                    bitint = Some((n.min(u32::MAX as i64) as u32, e.loc));
+                    continue;
+                }
+                "struct" | "union" | "enum" | "typeof" | "__typeof_unqual__" | "__builtin_va_list" => {
                     if other.is_some() {
                         return err(t.loc, "two types in one declaration");
                     }
@@ -1241,6 +1558,12 @@ impl Parser {
                         "typeof" => {
                             let (ty, volatile, align) = self.typeof_spec()?;
                             attrs.quals.volatile |= volatile;
+                            attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
+                            ty
+                        }
+                        // Without its qualifiers (C23).
+                        "__typeof_unqual__" => {
+                            let (ty, _, align) = self.typeof_spec()?;
                             attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
                             ty
                         }
@@ -1267,6 +1590,35 @@ impl Parser {
             self.pos += 1;
         }
         let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
+        if let Some((n, nloc)) = bitint {
+            if other.is_some() || counted != signed + unsigned || signed + unsigned > 1 {
+                return err(loc, "invalid combination of type specifiers");
+            }
+            let is_signed = unsigned == 0;
+            if n < 1 + is_signed as u32 {
+                return err(
+                    nloc,
+                    format!(
+                        "a {}_BitInt has at least {} bits",
+                        if is_signed { "" } else { "unsigned " },
+                        1 + is_signed as u32
+                    ),
+                );
+            }
+            if n > BITINT_MAXWIDTH {
+                return err(nloc, format!("a _BitInt of more than {BITINT_MAXWIDTH} bits is not supported"));
+            }
+            if attrs.vector.is_some() {
+                return err(loc, "a vector of _BitInt is not supported");
+            }
+            return Ok((Type::Int(IntKind::BitInt(n as u8), is_signed), storage, attrs));
+        }
+        // No type but `auto` in C23, or `__auto_type`: that of the
+        // initializer, which the declaration reads.
+        if counted == 0 && other.is_none() && (auto_type || auto && self.c23) {
+            attrs.infer = true;
+            return Ok((Type::Void, storage, attrs));
+        }
         if let Some(id) = name {
             attrs.quals.name = Some(TypeName { id, quals: spelled });
         }
@@ -1483,8 +1835,8 @@ impl Parser {
 
     fn record_spec(&mut self, union: bool) -> Result<Type> {
         let mut attrs = Attrs::default();
-        while self.is("__attribute__") || self.is("__attribute") {
-            self.attribute(&mut attrs)?;
+        while self.is_attr_start() {
+            self.any_attribute(&mut attrs)?;
         }
         let tag = if self.is_ident() { Some(self.ident()?) } else { None };
         if !self.is("{") {
@@ -1558,7 +1910,11 @@ impl Parser {
                     if ty.is_int128() {
                         return err(e.loc, "a bit-field of type __int128 is not supported");
                     }
-                    if w < 0 || w as u64 > self.size_of(&ty) * 8 {
+                    let bits = match ty {
+                        Type::Int(k @ IntKind::BitInt(_), _) => u64::from(k.width()),
+                        _ => self.size_of(&ty) * 8,
+                    };
+                    if w < 0 || w as u64 > bits {
                         return err(e.loc, "invalid width of a bit-field");
                     }
                     Some(w as u32)
@@ -1595,8 +1951,8 @@ impl Parser {
             }
             self.expect(";")?;
         }
-        while self.is("__attribute__") || self.is("__attribute") {
-            self.attribute(&mut attrs)?;
+        while self.is_attr_start() {
+            self.any_attribute(&mut attrs)?;
         }
         if !self.types.layout(id, members, Packing { packed: attrs.packed, align: attrs.align.max(1), pack }) {
             return err(
@@ -1623,12 +1979,31 @@ impl Parser {
 
     fn enum_spec(&mut self) -> Result<Type> {
         let mut attrs = Attrs::default();
-        while self.is("__attribute__") || self.is("__attribute") {
-            self.attribute(&mut attrs)?;
+        while self.is_attr_start() {
+            self.any_attribute(&mut attrs)?;
         }
         let tag = if self.is_ident() { Some(self.ident()?) } else { None };
+        // The type of the values, fixed (C23, `enum e : unsigned char`):
+        // what follows the colon is a type, not the width of a bit-field.
+        let fixed = if self.is(":") && self.type_start_at(1) {
+            let loc = self.expect(":")?;
+            let (base, storage, battrs) = self.declspec()?;
+            if storage != Storage::None || battrs.infer || !base.is_integer() || base.is_bool() {
+                return err(loc, "the type of the values of an enumeration is an integer type other than bool");
+            }
+            Some(base)
+        } else {
+            None
+        };
         if !self.is("{") {
             let Some((name, loc)) = tag else { return err(self.loc(), "expected '{' or a tag") };
+            if let Some(ty) = fixed {
+                // A declaration of the enumeration with its type, complete.
+                if !matches!(self.scopes.last().expect("scope").tags.get(&name), Some(Tag::Enum(t)) if *t == ty) {
+                    self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
+                }
+                return Ok(ty);
+            }
             return match self.lookup_tag(&name) {
                 Some(Tag::Enum(t)) => Ok(t.clone()),
                 Some(_) => err(loc, format!("'{name}' is not an enum")),
@@ -1649,17 +2024,23 @@ impl Parser {
                 };
                 next = v;
             }
+            if let Some(ty) = &fixed
+                && consteval::normalize(next as u128, ty, &self.types) as i64 != next
+                && !(!ty.is_signed() && self.size_of(ty) == 8)
+            {
+                return err(loc, format!("the value of '{name}' does not fit in '{}'", self.types.name(ty)));
+            }
             values.push((name.clone(), next, loc));
             // Visible to the next enumerators already.
-            self.declare(name, Sym::Enum(next, INT));
+            self.declare(name, Sym::Enum(next, fixed.clone().unwrap_or(INT)));
             next = next.wrapping_add(1);
             if !self.eat(",") {
                 self.expect("}")?;
                 break;
             }
         }
-        while self.is("__attribute__") || self.is("__attribute") {
-            self.attribute(&mut attrs)?;
+        while self.is_attr_start() {
+            self.any_attribute(&mut attrs)?;
         }
         // The underlying type: unsigned int without negative values (as
         // GCC does), else int; long (long long where long has 32 bits) when
@@ -1667,7 +2048,16 @@ impl Parser {
         let min = values.iter().map(|v| v.1).min().unwrap_or(0);
         let max = values.iter().map(|v| v.1).max().unwrap_or(0);
         let wide = if self.long32() { IntKind::LongLong } else { IntKind::Long };
-        let ty = if self.os == Os::Windows {
+        let ty = if let Some(ty) = fixed {
+            // The values have the type of the enumeration.
+            for (name, v, _) in values {
+                self.declare(name, Sym::Enum(v, ty.clone()));
+            }
+            if let Some((name, _)) = tag {
+                self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
+            }
+            return Ok(ty);
+        } else if self.os == Os::Windows {
             // Always int, as the Microsoft compiler has it.
             INT
         } else if min >= 0 {
@@ -1703,9 +2093,9 @@ impl Parser {
             } else if self.is("_Atomic") {
                 self.unit.atomics = true;
                 self.pos += 1;
-            } else if self.is("__attribute__") || self.is("__attribute") {
+            } else if self.is_attr_start() {
                 let mut a = Attrs::default();
-                self.attribute(&mut a)?;
+                self.any_attribute(&mut a)?;
             } else {
                 return Ok(quals);
             }
@@ -1740,6 +2130,10 @@ impl Parser {
         }
         let name = if self.is_ident() { Some(self.ident()?) } else { None };
         let loc = name.as_ref().map_or_else(|| self.loc(), |n| n.1);
+        let mut name_attrs = Attrs::default();
+        while name.is_some() && self.is("[") && self.is_at(1, "[") {
+            self.std_attributes(&mut name_attrs)?;
+        }
         let elem = (quals.align != 0).then(|| ty.clone());
         let ty = self.type_suffix(ty)?;
         if let Some(elem) = elem
@@ -1748,6 +2142,7 @@ impl Parser {
             self.check_named_elements(&elem, quals.align.into(), loc)?;
         }
         let params = std::mem::take(&mut self.last_params);
+        self.name_attrs = name_attrs;
         Ok(Declarator { name, ty, quals, params })
     }
 
@@ -1772,7 +2167,7 @@ impl Parser {
         if t.is("__attribute__") || t.is("__attribute") {
             return true;
         }
-        t.kind == Kind::Ident && !KEYWORDS.contains(&&*t.text) && !self.is_typedef_name(t)
+        t.kind == Kind::Ident && !self.is_keyword(&t.text) && !self.is_typedef_name(t)
     }
 
     fn type_suffix(&mut self, ty: Type) -> Result<Type> {
@@ -1882,10 +2277,16 @@ impl Parser {
         let mut variadic = false;
         let prototyped;
         if self.eat(")") {
-            prototyped = false;
+            // C23: no parameters, as `(void)`.
+            prototyped = self.c23;
         } else if self.is("void") && self.is_at(1, ")") {
             self.pos += 2;
             prototyped = true;
+        } else if self.is_ident() && !self.is_type_start() && self.c23 {
+            return err(
+                self.loc(),
+                format!("unknown type name '{}' (C23 has no definitions of the old style)", self.peek().text),
+            );
         } else if self.is_ident() && !self.is_type_start() {
             // The identifiers of an old-style (K&R) definition: their types
             // follow the declarator ([`Parser::knr_params`]); `void` until
@@ -1938,9 +2339,9 @@ impl Parser {
                 // Attributes after the declarator of a parameter, as
                 // `int b __attribute__((unused))`: read and left, but a
                 // vector.
-                let mut more = Attrs::default();
-                while self.is("__attribute__") || self.is("__attribute") {
-                    self.attribute(&mut more)?;
+                let mut more = std::mem::take(&mut self.name_attrs);
+                while self.is_attr_start() {
+                    self.any_attribute(&mut more)?;
                 }
                 d.ty = self.declared_type(d.ty, &more, None)?;
                 // An array is a pointer to its elements, which have the
@@ -2011,7 +2412,7 @@ impl Parser {
             return err(loc, format!("variable '{name}' declared void"));
         }
         let linkage = if storage == Storage::Static { Linkage::Local } else { Linkage::Export };
-        let has_init = self.is("=");
+        let has_init = self.has_initializer();
         let defines = has_init || storage != Storage::Extern;
         let index = match self.globals.get(&sym) {
             Some(g) => {
@@ -2070,11 +2471,10 @@ impl Parser {
             self.unit.dllimports.insert(sym.clone());
         }
         if has_init {
-            self.pos += 1;
             if self.unit.globals[index].init.is_some() {
                 return err(loc, format!("redefinition of '{name}'"));
             }
-            let (init, ty) = self.initializer(gty)?;
+            let (init, ty) = self.read_initializer(gty)?;
             self.check_constant(&init)?;
             let g = &mut self.unit.globals[index];
             g.ty = ty.clone();
@@ -2281,8 +2681,12 @@ impl Parser {
         if self.attribute_statement()? {
             return Ok(Stmt::Empty);
         }
-        // A label is not a declaration even if it names a type.
-        let item = if self.is_type_start() && !self.is_at(1, ":") { self.local_decl()? } else { self.stmt()? };
+        // A label is not a declaration even if it names a type. The
+        // attributes of C23 before a declaration are those of its
+        // specifiers, before a statement those of the statement.
+        let k = self.after_std_attributes(0);
+        let declaration = self.type_start_at(k) && !self.is_at(k + 1, ":") || self.c23 && self.is_at(k, "constexpr");
+        let item = if declaration { self.local_decl()? } else { self.stmt()? };
         // Sizes of types that no expression took (as in `_Alignof`), and
         // those of a statement that is not a declaration: computed before
         // it.
@@ -2299,8 +2703,8 @@ impl Parser {
     /// declaration.
     fn attribute_statement(&mut self) -> Result<bool> {
         let start = self.pos;
-        while self.is("__attribute__") || self.is("__attribute") {
-            self.attribute(&mut Attrs::default())?;
+        while self.is_attr_start() {
+            self.any_attribute(&mut Attrs::default())?;
         }
         if self.pos > start && self.eat(";") {
             return Ok(true);
@@ -2323,7 +2727,24 @@ impl Parser {
             let (asm_name, more) = self.decl_suffix()?;
             let align = attrs.align.max(more.align);
             d.ty = self.declared_type(d.ty, &more, (storage == Storage::Typedef).then_some(align))?;
-            let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a declaration") };
+            let Some((name, loc)) = d.name.clone() else {
+                return err(self.loc(), "expected the name of a declaration");
+            };
+            if attrs.infer {
+                self.infer(&mut d, storage, loc)?;
+            }
+            // A `constexpr` object of a block: a constant with static
+            // storage, which its name gives as a value.
+            let storage = match (attrs.constexpr, storage) {
+                (false, s) => s,
+                (true, Storage::None | Storage::Static) if !attrs.thread_local && !d.ty.is_func() => {
+                    if !self.has_initializer() {
+                        return err(loc, format!("the constexpr object '{name}' needs an initializer"));
+                    }
+                    Storage::Static
+                }
+                (true, _) => return err(loc, "constexpr goes with no storage class but static"),
+            };
             if !self.pending_sizes.is_empty() {
                 if !items.is_empty() {
                     stmts.push(Stmt::Decl(std::mem::take(&mut items)));
@@ -2375,12 +2796,14 @@ impl Parser {
                     self.unit.thread_locals.insert(sym.clone());
                 }
                 self.declare(name.clone(), Sym::Global(sym.clone(), d.ty.clone()));
-                if self.eat("=") {
-                    let (init, ty) = self.initializer(d.ty)?;
+                if self.has_initializer() {
+                    let (init, ty) = self.read_initializer(d.ty)?;
+                    let value = if attrs.constexpr { self.constexpr_value(Some(&init), &ty, loc)? } else { None };
                     self.check_constant(&init)?;
                     self.unit.globals[index].ty = ty.clone();
                     self.unit.globals[index].init = Some(init);
-                    self.declare(name, Sym::Global(sym, ty));
+                    let entry = Sym::Global(sym, ty);
+                    self.declare(name, if let Some(v) = value { Sym::Constexpr(Box::new(entry), v) } else { entry });
                 } else if !self.types.is_complete(&d.ty) {
                     return err(loc, format!("'{name}' has an incomplete type"));
                 }
@@ -2395,11 +2818,16 @@ impl Parser {
                     self.fctx().type_aligns.insert(id, d.quals.align.into());
                 }
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
-                if d.ty.is_vla() && self.is("=") {
-                    return err(self.loc(), "an array of variable length cannot be initialized");
+                // `= {}` (C23): the array of variable length made zero
+                // once its memory is taken.
+                let zero_vla = d.ty.is_vla() && self.is("=") && self.is_at(1, "{") && self.is_at(2, "}");
+                if zero_vla {
+                    self.pos += 3;
+                } else if d.ty.is_vla() && self.has_initializer() {
+                    return err(self.loc(), "an array of variable length can only be initialized with {}");
                 }
-                let init = if self.eat("=") {
-                    let (init, ty) = self.initializer(d.ty.clone())?;
+                let init = if self.has_initializer() {
+                    let (init, ty) = self.read_initializer(d.ty.clone())?;
                     self.fctx().locals[id as usize].ty = ty.clone();
                     self.declare(name, Sym::Local(id, ty));
                     Some(init)
@@ -2411,6 +2839,11 @@ impl Parser {
                     return err(loc, format!("variable has incomplete type '{}'", self.types.name(ty)));
                 }
                 items.push((id, init));
+                if zero_vla {
+                    stmts.push(Stmt::Decl(std::mem::take(&mut items)));
+                    let array = Expr::new(ExprKind::Local(id), d.ty.clone(), loc);
+                    stmts.push(Stmt::Expr(self.memset_zero(array, loc)));
+                }
             }
             if !self.eat(",") {
                 break;
@@ -2426,6 +2859,25 @@ impl Parser {
         Ok(Stmt::Seq(stmts))
     }
 
+    /// `memset(&object, 0, sizeof object)`, for an array of variable
+    /// length: a call of the function of the C library (or of RYVEX's
+    /// runtime).
+    fn memset_zero(&self, object: Expr, loc: Loc) -> Expr {
+        let size = self.size_expr(&object.ty, loc);
+        let void_ptr = Type::ptr(Type::Void);
+        let fty = Rc::new(FuncType {
+            ret: void_ptr.clone(),
+            params: vec![void_ptr.clone(), INT, self.size_type()],
+            variadic: false,
+            prototyped: true,
+        });
+        let function = Expr::new(ExprKind::Global("memset".into()), Type::Func(fty.clone()), loc);
+        let callee = Expr::new(ExprKind::Decay(Box::new(function)), Type::ptr(Type::Func(fty.clone())), loc);
+        let address = self.cast(self.rvalue(object), &void_ptr);
+        let args = vec![address, Expr::int(0, INT, loc), size];
+        Expr::new(ExprKind::Call(Box::new(callee), fty, args), void_ptr, loc)
+    }
+
     fn stmt(&mut self) -> Result<Stmt> {
         let loc = self.loc();
         if self.at_end() {
@@ -2437,18 +2889,21 @@ impl Parser {
         if self.eat(";") || self.attribute_statement()? {
             return Ok(Stmt::Empty);
         }
+        // `[[likely]]`, `[[gnu::...]]` before a statement: read and left.
+        while self.is("[") && self.is_at(1, "[") {
+            self.std_attributes(&mut Attrs::default())?;
+        }
         if self.is_ident() && self.is_at(1, ":") {
             let (name, loc) = self.ident()?;
             self.pos += 1;
             let mut a = Attrs::default();
-            while self.is("__attribute__") {
-                self.attribute(&mut a)?;
+            while self.is_attr_start() {
+                self.any_attribute(&mut a)?;
             }
             if !self.fctx().labels.insert(name.clone()) {
                 return err(loc, format!("redefinition of label '{name}'"));
             }
-            let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
-            return Ok(Stmt::Label(name, Box::new(s), loc));
+            return self.labeled(|s| Stmt::Label(name, Box::new(s), loc));
         }
         let word = self.peek().text.clone();
         if self.peek().kind != Kind::Ident {
@@ -2488,9 +2943,10 @@ impl Parser {
                 self.pos += 1;
                 self.expect("(")?;
                 self.scopes.push(Scope::default());
+                let k = self.after_std_attributes(0);
                 let init = if self.eat(";") {
                     None
-                } else if self.is_type_start() {
+                } else if self.type_start_at(k) || self.c23 && self.is_at(k, "constexpr") {
                     Some(Box::new(self.local_decl()?))
                 } else {
                     let e = self.expr()?;
@@ -2546,8 +3002,7 @@ impl Parser {
                 }
                 sw.cases.push((lo, hi));
                 let n = sw.cases.len() - 1;
-                let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
-                Ok(Stmt::Case(n, Box::new(s)))
+                self.labeled(|s| Stmt::Case(n, Box::new(s)))
             }
             "default" => {
                 self.pos += 1;
@@ -2558,8 +3013,7 @@ impl Parser {
                 if std::mem::replace(&mut sw.default, true) {
                     return err(loc, "multiple default labels in one switch");
                 }
-                let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
-                Ok(Stmt::Default(Box::new(s)))
+                self.labeled(|s| Stmt::Default(Box::new(s)))
             }
             "break" => {
                 self.pos += 1;
@@ -2615,6 +3069,25 @@ impl Parser {
                 Ok(Stmt::Expr(e))
             }
         }
+    }
+
+    /// What follows a label (a name, `case` or `default`): a statement,
+    /// made labeled by `label`. As C23 has it, a label may end a compound
+    /// statement or come before a declaration, which belongs to the block:
+    /// the label then marks an empty statement before it.
+    fn labeled(&mut self, label: impl FnOnce(Stmt) -> Stmt) -> Result<Stmt> {
+        if self.is("}") {
+            return Ok(label(Stmt::Empty));
+        }
+        let k = self.after_std_attributes(0);
+        if self.type_start_at(k) && !self.is_at(k + 1, ":") || self.c23 && self.is_at(k, "constexpr") {
+            let decl = self.local_decl()?;
+            let mut stmts = vec![label(Stmt::Empty)];
+            stmts.extend(self.pending_sizes.drain(..).map(Stmt::Expr));
+            stmts.push(decl);
+            return Ok(Stmt::Seq(stmts));
+        }
+        Ok(label(self.stmt()?))
     }
 
     fn case_value(&mut self) -> Result<i128> {
@@ -3095,6 +3568,83 @@ mod tests {
         assert!(parse_src("int f(int); int g(void) { return f(1, 2); }").unwrap_err().contains("arguments"));
         assert!(parse_src("void f(void) { break; }").unwrap_err().contains("break"));
         assert!(parse_src("int x; int x = 1; int x = 2;").unwrap_err().contains("redefinition"));
+    }
+
+    fn parse23(src: &str) -> std::result::Result<Unit, String> {
+        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], true)
+            .map_err(|e| e[0].message.clone())
+    }
+
+    /// The words of C23 are words in C23 only: names before it.
+    #[test]
+    fn the_words_of_c23() {
+        let old = "typedef int bool; enum { false, true }; int nullptr = 3; int constexpr = 2; \
+                   int f() { return nullptr + constexpr + true; }";
+        assert!(parse_src(old).is_ok());
+        assert!(parse23(old).is_err());
+        let u = parse23(
+            "constexpr int N = 4; static int a[N * 2]; bool b = true; int *p = nullptr; \
+             static_assert(N == 4); alignas(16) char c; thread_local int t; \
+             int f(void) { auto x = 1.5; typeof_unqual(const int) y = 2; return (int)x + y + N; }",
+        )
+        .unwrap();
+        assert_eq!(global(&u, "a").ty, Type::Array(Rc::new(INT), Some(8)));
+        assert_eq!(global(&u, "b").ty, BOOL);
+        assert_eq!(global(&u, "c").align, 16);
+        // `constexpr` at file scope has internal linkage.
+        assert_eq!(global(&u, "N").linkage, Linkage::Local);
+    }
+
+    /// C23: `int f()` has no parameters, and the definitions of the old
+    /// style and the implicit declarations are gone.
+    #[test]
+    fn prototypes_of_c23() {
+        assert!(parse23("int f(); int g(void) { return f(1); }").unwrap_err().contains("arguments"));
+        assert!(parse23("int f(a) int a; { return a; }").unwrap_err().contains("old style"));
+        assert!(parse23("int g(void) { return h(); }").unwrap_err().contains("undeclared"));
+        assert!(parse_src("int g(void) { return h(); }").is_ok());
+        assert!(parse23("int f(int, int b) { return b; }").is_ok());
+    }
+
+    /// `auto`, `constexpr`, enumerations of a fixed type, labels before
+    /// declarations, the attributes of C23, `_BitInt`.
+    #[test]
+    fn declarations_of_c23() {
+        assert!(parse23("int f(void) { auto x; return 0; }").unwrap_err().contains("initializer"));
+        assert!(parse23("int f(void) { auto *p = 0; return 0; }").unwrap_err().contains("name alone"));
+        assert!(
+            parse23("int g(int); int f(int v) { constexpr int k = g(v); return k; }")
+                .unwrap_err()
+                .contains("not a constant")
+        );
+        assert!(parse23("int f(void) { constexpr int k; return 0; }").unwrap_err().contains("initializer"));
+        let u =
+            parse23("enum e : unsigned char { A, B = 255 }; enum e x; enum : long long { C = 1LL << 40 } y;").unwrap();
+        assert_eq!(global(&u, "x").ty, Type::Int(IntKind::Char, false));
+        assert_eq!(global(&u, "y").ty, Type::Int(IntKind::LongLong, true));
+        assert!(parse23("enum e : unsigned char { A = 256 };").unwrap_err().contains("does not fit"));
+        assert!(parse23("void f(int n) { int a[n] = {}, b[n][2] = {}; }").is_ok());
+        assert!(parse23("void f(int n) { int a[n] = { 1 }; }").unwrap_err().contains("only be initialized with {}"));
+        // A bit-field of an enumeration, not its type.
+        assert!(parse23("enum e { E }; struct s { enum e : 3; };").is_ok());
+        assert!(
+            parse23("int f(int v) { switch (v) { case 1: int x = 2; return x; } l: int y = 1; return y; e: }").is_ok()
+        );
+        assert!(
+            parse23(
+                "[[nodiscard, gnu::noinline]] int f(int x [[maybe_unused]], [[maybe_unused]] int y); \
+                 struct [[deprecated]] s { [[maybe_unused]] int a; }; \
+                 int f(int x, int y) { [[maybe_unused]] int z = 0; switch (x) { case 0: [[fallthrough]]; default: } \
+                 [[clang::likely]] return y + z; }"
+            )
+            .is_ok()
+        );
+        let u = parse_src("unsigned _BitInt(7) a; _BitInt(40) b; struct t { _BitInt(9) f : 9; } c;").unwrap();
+        assert_eq!(global(&u, "a").ty, Type::Int(IntKind::BitInt(7), false));
+        assert_eq!(u.types.size(&global(&u, "b").ty), 8);
+        assert!(parse_src("_BitInt(65) z;").unwrap_err().contains("64 bits"));
+        assert!(parse_src("_BitInt(1) z;").unwrap_err().contains("at least 2"));
+        assert!(parse_src("struct t { _BitInt(9) f : 10; };").unwrap_err().contains("width"));
     }
 
     #[test]

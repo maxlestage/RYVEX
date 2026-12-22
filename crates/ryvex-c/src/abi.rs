@@ -718,6 +718,7 @@ pub fn scalar(t: &Type) -> T {
     match t {
         Type::Int(k, _) => match k {
             IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
+            IntKind::BitInt(n) if *n > 32 => T::I64,
             _ => T::I32,
         },
         Type::Float => T::F32,
@@ -745,6 +746,12 @@ pub fn mem_type(t: &Type) -> T {
             IntKind::Short => T::I16,
             IntKind::Int | IntKind::Long32 => T::I32,
             IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
+            IntKind::BitInt(n) => match n {
+                ..=8 => T::I8,
+                9..=16 => T::I16,
+                17..=32 => T::I32,
+                _ => T::I64,
+            },
         },
         Type::Float => T::F32,
         Type::Double(_) => T::F64,

@@ -1148,7 +1148,10 @@ impl<'a> FnGen<'a> {
 
     fn load_lv(&mut self, lv: LV, ty: &Type) -> Value {
         let t = vt(ty);
-        let Some((b, w)) = lv.bits else { return self.load_at(t, lv) };
+        let Some((b, w)) = lv.bits else {
+            let v = self.load_at(t, lv);
+            return self.bitint(v, ty);
+        };
         let unit = self.load_at(t, lv);
         let bits = t.bits();
         let up = self.iconst(t, (bits - b - w) as i64);
@@ -1310,6 +1313,32 @@ impl<'a> FnGen<'a> {
 
     /// Converts a scalar from one C type to another.
     fn conv(&mut self, v: Value, from: &Type, to: &Type) -> Value {
+        let v = self.conv_storage(v, from, to);
+        if from == to { v } else { self.bitint(v, to) }
+    }
+
+    /// A value of a `_BitInt` of fewer bits than its storage
+    /// ([`crate::types::IntKind::BitInt`]), extended again from its bits:
+    /// by its sign, or with zeros; any other value as it is.
+    fn bitint(&mut self, v: Value, ty: &Type) -> Value {
+        let Type::Int(IntKind::BitInt(n), signed) = *ty else { return v };
+        let t = vt(ty);
+        let bits = t.bits();
+        if u32::from(n) >= bits {
+            return v;
+        }
+        if signed {
+            let by = self.iconst(t, i64::from(bits - u32::from(n)));
+            let up = self.bin(IrBin::Shl, v, by);
+            self.bin(IrBin::AShr, up, by)
+        } else {
+            let mask = self.iconst(t, ((1u64 << n) - 1) as i64);
+            self.bin(IrBin::And, v, mask)
+        }
+    }
+
+    /// [`FnGen::conv`] to the storage of the type.
+    fn conv_storage(&mut self, v: Value, from: &Type, to: &Type) -> Value {
         if to.is_void() || from == to {
             return v;
         }
@@ -4000,8 +4029,14 @@ impl<'a> FnGen<'a> {
                 let t = self.ty(v);
                 RV::Val(match op {
                     UnOp::Neg if t.is_float() => self.push(Inst::Unary(IrUn::FNeg, v), Some(t)),
-                    UnOp::Neg => self.push(Inst::Unary(IrUn::Neg, v), Some(t)),
-                    UnOp::BitNot => self.push(Inst::Unary(IrUn::Not, v), Some(t)),
+                    UnOp::Neg => {
+                        let n = self.push(Inst::Unary(IrUn::Neg, v), Some(t));
+                        self.bitint(n, ty)
+                    }
+                    UnOp::BitNot => {
+                        let n = self.push(Inst::Unary(IrUn::Not, v), Some(t));
+                        self.bitint(n, ty)
+                    }
                     UnOp::LogNot => {
                         let c = self.truth(v);
                         let one = self.iconst(T::I8, 1);
@@ -4188,7 +4223,12 @@ impl<'a> FnGen<'a> {
                 self.expr(a)?;
                 self.expr(b)?
             }
-            ExprKind::Call(callee, fty, args) => self.call(callee, fty, args, ty, e.loc)?,
+            ExprKind::Call(callee, fty, args) => match self.call(callee, fty, args, ty, e.loc)? {
+                // A `_BitInt` comes back with what the convention leaves in
+                // the bits above its own.
+                RV::Val(v) => RV::Val(self.bitint(v, ty)),
+                other => other,
+            },
             ExprKind::Cast(x) => {
                 let v = self.expr(x)?;
                 if ty.is_void() {
@@ -4629,12 +4669,14 @@ impl<'a> FnGen<'a> {
             && matches!(irop, IrBin::Add | IrBin::Sub | IrBin::Mul)
             && t != T::Ptr
             && t.bits() == vt(ty).bits()
+            && !matches!(ty, Type::Int(IntKind::BitInt(_), _))
         {
             Wrap::NSW
         } else {
             Wrap::NONE
         };
-        self.push(Inst::Bin(irop, x, y, wrap), Some(t))
+        let v = self.push(Inst::Bin(irop, x, y, wrap), Some(t));
+        if t.bits() == vt(ty).bits() { self.bitint(v, ty) } else { v }
     }
 
     // --- Calls ---

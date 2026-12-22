@@ -459,6 +459,10 @@ impl Parser {
             common(&a.ty, &b.ty)
         } else if a.ty.is_void() || b.ty.is_void() {
             Type::Void
+        } else if a.ty.is_pointer() && b.ty.is_pointer() && self.is_nullptr_type(&a.ty) {
+            b.ty.clone()
+        } else if a.ty.is_pointer() && b.ty.is_pointer() && self.is_nullptr_type(&b.ty) {
+            a.ty.clone()
         } else if a.ty.is_pointer() && b.ty.is_pointer() {
             match (a.ty.pointee(), b.ty.pointee()) {
                 (Some(x), _) if x.is_void() => a.ty.clone(),
@@ -654,7 +658,7 @@ impl Parser {
         }
     }
 
-    fn type_start_at(&self, k: usize) -> bool {
+    pub(super) fn type_start_at(&self, k: usize) -> bool {
         match self.peek_at(k) {
             Some(t) => t.kind == Kind::Ident && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t)),
             None => false,
@@ -704,6 +708,11 @@ impl Parser {
                 }
                 "&" => {
                     self.pos += 1;
+                    // The object of a `constexpr` name (C23), which
+                    // stands for its value elsewhere.
+                    if let Some(e) = self.constexpr_object() {
+                        return self.address_of(e, loc);
+                    }
                     let e = self.cast_expr()?;
                     return self.address_of(e, loc);
                 }
@@ -820,6 +829,23 @@ impl Parser {
         }
         let e = self.primary()?;
         self.postfix_ops(e)
+    }
+
+    /// The object a `constexpr` name designates when it is the whole of
+    /// the operand of `&`, read; none otherwise.
+    fn constexpr_object(&mut self) -> Option<Expr> {
+        if !self.is_ident() || ["[", "(", ".", "->", "++", "--"].iter().any(|op| self.is_at(1, op)) {
+            return None;
+        }
+        let t = self.peek().clone();
+        let Some(Sym::Constexpr(object, _)) = self.lookup(&t.text) else { return None };
+        let e = match &**object {
+            Sym::Local(id, ty) => mk(ExprKind::Local(*id), ty.clone(), t.loc),
+            Sym::Global(sym, ty) => mk(ExprKind::Global(sym.clone()), ty.clone(), t.loc),
+            _ => return None,
+        };
+        self.pos += 1;
+        Some(e)
     }
 
     fn address_of(&self, e: Expr, loc: Loc) -> Result<Expr> {
@@ -1021,7 +1047,9 @@ impl Parser {
                 let Some(mut v) = crate::pp::char_value(&t.text) else { return err(loc, "invalid character constant") };
                 let ty = match t.text.as_bytes()[0] {
                     b'L' => self.wchar_type(),
-                    b'u' if !t.text.starts_with("u8") => Type::Int(IntKind::Short, false),
+                    // `char8_t` (C23).
+                    b'u' if t.text.starts_with("u8") => Type::Int(IntKind::Char, false),
+                    b'u' => Type::Int(IntKind::Short, false),
                     b'U' => UINT,
                     _ => INT,
                 };
@@ -1070,6 +1098,19 @@ impl Parser {
                 if &*t.text == "_Generic" {
                     return self.generic();
                 }
+                if self.c23 {
+                    match &*t.text {
+                        "true" | "false" => {
+                            self.pos += 1;
+                            return Ok(Expr::int((&*t.text == "true") as u128, BOOL, loc));
+                        }
+                        "nullptr" => {
+                            self.pos += 1;
+                            return Ok(Expr::int(0, self.nullptr_type().expect("C23"), loc));
+                        }
+                        _ => {}
+                    }
+                }
                 if !self.is_ident() {
                     return err(loc, format!("expected an expression before '{}'", t.text));
                 }
@@ -1110,6 +1151,7 @@ impl Parser {
                     }
                     Some(Sym::Typedef(..)) => err(loc, format!("unexpected type name '{name}'")),
                     Some(Sym::Arg(e)) => Ok(Expr { loc, ..e }),
+                    Some(Sym::Constexpr(_, value)) => Ok(Expr { loc, ..value }),
                     None => self.builtin(&name, loc),
                 }
             }
@@ -1134,9 +1176,26 @@ impl Parser {
 
     fn number(&self, t: &Token) -> Result<Expr> {
         let text = &*t.text;
-        let lower = text.to_ascii_lowercase();
+        let lower = text.to_ascii_lowercase().replace('\'', "");
         let hex = lower.starts_with("0x");
         let is_float = if hex { lower.contains('.') || lower.contains('p') } else { lower.contains(['.', 'e']) };
+        if !is_float && (lower.ends_with("wb") || lower.ends_with("wbu")) {
+            // A constant of `_BitInt` (C23): of the least width that holds
+            // it, with its sign for `wb`.
+            let (body, unsigned) = match lower.strip_suffix("uwb").or_else(|| lower.strip_suffix("wbu")) {
+                Some(b) => (b, true),
+                None => (&lower[..lower.len() - 2], false),
+            };
+            let Some((v, _, 0)) = crate::pp::parse_int(body) else {
+                return err(t.loc, format!("invalid integer constant '{text}'"));
+            };
+            let n = (64 - v.leading_zeros()).max(1) + u32::from(!unsigned);
+            if n > crate::types::BITINT_MAXWIDTH {
+                return err(t.loc, format!("'{text}' needs a _BitInt of more than 64 bits, which is not supported"));
+            }
+            let ty = Type::Int(IntKind::BitInt(n as u8), !unsigned);
+            return Ok(Expr::int(v as u128, ty, t.loc));
+        }
         if !is_float {
             let Some((v, _, longs)) = crate::pp::parse_int(text) else {
                 return err(t.loc, format!("invalid integer constant '{text}'"));
@@ -1604,9 +1663,10 @@ impl Parser {
                 return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
             }
         }
-        if self.is("(") && !name.starts_with("__builtin_") {
+        if self.is("(") && !name.starts_with("__builtin_") && !self.c23 {
             // An implicit declaration, as C89 has it and GCC up to 13
             // accepts it: `extern int name();`, for the rest of the unit.
+            // C23 has none, as with clang.
             let f = Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false });
             let name: Rc<str> = name.into();
             self.declare_function(&name, &name, f.clone(), loc)?;

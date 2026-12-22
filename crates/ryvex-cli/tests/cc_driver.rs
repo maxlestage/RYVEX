@@ -338,13 +338,13 @@ fn queries_and_refusals() {
     assert!(cc(&dir, &["-v"]).status.success());
     dir.write("a.c", "int main(void) { return 0; }\n");
     for (args, named) in [
-        (&["-S", "a.c"][..], "-S"),
-        (&["-static-pie", "a.c"], "-static-pie"),
+        (&["-static-pie", "a.c"][..], "-static-pie"),
         (&["--target=x86_64-apple-darwin", "-shared", "a.c"], "-shared"),
         (&["-fvisibility=secret", "a.c"], "-fvisibility=secret"),
         (&["-fsanitize=address", "a.c"], "-fsanitize=address"),
         (&["-mavx512f", "a.c"], "-mavx512f"),
-        (&["-std=c23", "a.c"], "-std=c23"),
+        (&["-std=c2y", "a.c"], "-std=c2y"),
+        (&["-S", "a.c", "a.c", "-o", "both.s"], "-S"),
         (&["-frobnicate", "a.c"], "-frobnicate"),
         (&["--target=x86_64", "-funsigned-char", "a.c"], "-funsigned-char"),
         (&["--target=x86_64-pc-cygwin", "a.c"], "Cygwin"),
@@ -392,6 +392,62 @@ fn queries_and_refusals() {
     // -fsyntax-only writes nothing.
     done(&dir, &["-fsyntax-only", "a.c"]);
     assert!(!dir.path("a.out").exists());
+}
+
+/// `-std=c23` and its other names: C23 and its `__STDC_VERSION__`;
+/// `gnu17` by default, as with clang, where its words are names. `-S`: the
+/// module of the IR, which `ryvex ir` reads.
+#[test]
+fn c23_and_listings() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("c23");
+    dir.write(
+        "c23.c",
+        "#include <stdio.h>\n\
+         constexpr int N = 3;\n\
+         enum e : unsigned char { A = 255 };\n\
+         int main(void) {\n\
+             bool b = true;\n\
+             int *p = nullptr;\n\
+             auto x = N * 2;\n\
+             [[maybe_unused]] int a[N] = {};\n\
+             printf(\"%ld %d %d %d %zu\\n\", __STDC_VERSION__, b, p == nullptr, x, sizeof(enum e));\n\
+             return 0;\n\
+         }\n",
+    );
+    for std in ["-std=c23", "-std=gnu23", "-std=c2x", "-std=gnu2x", "-std=iso9899:2024"] {
+        done(&dir, &[std, "c23.c", "-o", "c23"]);
+        assert_eq!(run(&dir, "c23"), (0, "202311 1 1 6 1\n".into()), "{std}");
+    }
+    assert!(refused(&dir, &["c23.c", "-o", "c23"]).contains("constexpr"));
+    dir.write("old.c", "typedef int bool;\nint f(a) int a; { return a; }\nint main() { bool t = 0; return f(t); }\n");
+    done(&dir, &["old.c", "-o", "old"]);
+    assert_eq!(run(&dir, "old").0, 0);
+    assert!(refused(&dir, &["-std=c23", "old.c", "-o", "old"]).contains("bool"));
+    let macros = done(&dir, &["-std=c23", "-dM", "-E", "-x", "c", "/dev/null"]);
+    assert!(macros.contains("#define __STDC_VERSION__ 202311L") && macros.contains("__STRICT_ANSI__"));
+    let macros = done(&dir, &["-std=gnu23", "-dM", "-E", "-x", "c", "/dev/null"]);
+    assert!(macros.contains("#define __STDC_VERSION__ 202311L") && !macros.contains("__STRICT_ANSI__"));
+    let macros = done(&dir, &["-dM", "-E", "-x", "c", "/dev/null"]);
+    assert!(macros.contains("#define __STDC_VERSION__ 201710L"));
+
+    // -S: FILE.s, -o, the standard output, every target.
+    dir.write("sq.c", "int sq(int x) { return x * x; }\nint main(void) { return sq(3) - 9; }\n");
+    done(&dir, &["-S", "-O2", "sq.c"]);
+    let listing = dir.read("sq.s");
+    assert!(listing.starts_with("; sq.c, for ") && listing.contains("export fn @sq(i32) -> i32"), "{listing}");
+    let out = Command::new(RYVEX).args(["ir", "run"]).arg(dir.path("sq.s")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for target in
+        ["aarch64-linux-gnu", "riscv32-linux-gnu", "x86_64-windows-msvc", "aarch64-apple-darwin", "s390x-linux-gnu"]
+    {
+        let text = done(&dir, &[&format!("--target={target}"), "-S", "-g", "sq.c", "-o", "-"]);
+        assert!(text.contains(&format!("for {target}")) || text.contains("export fn @sq"), "{target}: {text}");
+    }
+    done(&dir, &["-S", "-std=c23", "c23.c", "sq.c"]);
+    assert!(dir.path("c23.s").exists() && dir.path("sq.s").exists());
 }
 
 const SHARED_LIB: &str = r#"#include <stdio.h>

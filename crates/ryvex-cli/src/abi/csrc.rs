@@ -70,6 +70,7 @@ impl Writer<'_> {
                     IntKind::Long => "long",
                     IntKind::LongLong => "long long",
                     IntKind::Int128 => "__int128",
+                    IntKind::BitInt(n) => &format!("_BitInt({n})"),
                 };
                 if *signed { name.into() } else { format!("unsigned {name}") }
             }

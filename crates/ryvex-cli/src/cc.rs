@@ -254,6 +254,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     if sources.len() > 1 && line.stage == Stage::Object && line.out.is_some() {
         return Err("-o names one object: with -c, one C file (each of several gets FILE.o)".into());
     }
+    if sources.len() > 1 && line.stage == Stage::Assembly && line.out.as_deref().is_some_and(|o| o != Path::new("-")) {
+        return Err("-o names one listing: with -S, one C file (each of several gets FILE.s)".into());
+    }
     // A program of several files, or with other objects, libraries or
     // options of the linker, is linked by the system C compiler; so are
     // shared libraries and executables of position.
@@ -334,6 +337,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         let mut rule_target = PathBuf::from(&object_name);
         if line.stage == Stage::Syntax {
             // Checked: nothing is written.
+        } else if line.stage == Stage::Assembly {
+            optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
+            let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
+            write_listing(&out, &name, &compiled.module, target, opts.opt)?;
+            rule_target = out;
         } else {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
@@ -381,6 +389,34 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         link_system(&line, &objects, &link)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `-S` writes for a unit: RYVEX writes machine code without
+/// assembly, and has no listing of its backends, so the text of the module
+/// of the IR, optimized, which the backend of the target compiles as it is
+/// (`ryvex ir check|run|build` read it), after comments that say so. `-o -`
+/// writes it to the standard output.
+fn write_listing(
+    out: &Path,
+    file: &str,
+    module: &ryvex_ir::Module,
+    target: Target,
+    level: ryvex_opt::Level,
+) -> Result<(), String> {
+    let mut module = module.clone();
+    module.functions = module.functions.iter().map(|f| f.without_debug().0).collect();
+    let text = format!(
+        "; {file}, for {} at -O{}: the module of RYVEX's IR its backend compiles.\n\
+         ; RYVEX writes machine code without assembly: this listing is IR, not\n\
+         ; assembly (ryvex ir check, run and build read it).\n\n{module}",
+        driver::triple(target),
+        level as u8,
+    );
+    if out == Path::new("-") {
+        use std::io::Write;
+        return std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("cannot write the output: {e}"));
+    }
+    std::fs::write(out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))
 }
 
 /// Links a program of MinGW-w64 by RYVEX ([`crate::mingw`]): the objects
@@ -793,6 +829,9 @@ impl Sources {
             });
         }
         options.extend(opts.undefines.iter().map(|u| format!("-U{u}")));
+        if let Some(v) = opts.standard.version().filter(|_| opts.standard != ryvex_c::Standard::C17) {
+            options.push(format!("-std={v}"));
+        }
         options.extend(opts.include_dirs.iter().map(|d| format!("-I{}", d.display())));
         for d in opts.system_include_dirs.iter().flatten() {
             options.push(format!("--sysroot {}", d.display()));

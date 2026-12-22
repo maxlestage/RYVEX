@@ -31,6 +31,7 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("stdalign.h", include_str!("../include/stdalign.h")),
     ("stdnoreturn.h", include_str!("../include/stdnoreturn.h")),
     ("iso646.h", include_str!("../include/iso646.h")),
+    ("stdckdint.h", include_str!("../include/stdckdint.h")),
 ];
 
 /// The headers of the C library of Windows on x86-64 and ARM64, written for RYVEX
@@ -133,6 +134,12 @@ enum Macro {
     HasInclude(bool),
     /// `__has_attribute`, `__has_builtin`...: always 0.
     HasNothing,
+    /// `__has_c_attribute`: the attributes of C23 RYVEX reads
+    /// ([`c_attribute`]).
+    HasCAttribute,
+    /// `__has_embed`: whether `#embed` would find the resource, and give
+    /// something (C23).
+    HasEmbed,
 }
 
 struct FuncMacro {
@@ -216,6 +223,8 @@ pub struct Preprocessor {
     /// is: the index of the first token given to the parser after it, what
     /// it says (`None` for `DEFAULT`) and the place of the pragma.
     pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    /// The unit is read as C23: `true` and `false` are 1 and 0 in `#if`.
+    c23: bool,
 }
 
 /// The directories of the C library's headers for a Linux target: those of a
@@ -287,8 +296,7 @@ pub fn predefined(target: Target) -> String {
     // own extensions, and the headers of Windows then leave much out.
     let mut s = String::from(if os == Os::Windows { "" } else { "#define __STDC__ 1\n" });
     s.push_str(
-        "#define __STDC_VERSION__ 201710L
-#define __STDC_HOSTED__ 1
+        "#define __STDC_HOSTED__ 1
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
 #define __STDC_NO_ATOMICS__ 1
@@ -440,6 +448,11 @@ pub fn predefined(target: Target) -> String {
 #define __signed signed
 #define __typeof__ typeof
 #define __typeof typeof
+#define __typeof_unqual __typeof_unqual__
+#define __STDC_EMBED_NOT_FOUND__ 0
+#define __STDC_EMBED_FOUND__ 1
+#define __STDC_EMBED_EMPTY__ 2
+#define __BITINT_MAXWIDTH__ 64
 #define __volatile__ volatile
 #define __volatile volatile
 #define __extension__
@@ -1129,6 +1142,105 @@ fn intersect(a: &HideSet, b: &HideSet) -> HideSet {
     }
 }
 
+/// The body of a variadic macro with each `__VA_OPT__(...)` (C23)
+/// replaced: by what its parentheses hold when the variable arguments are
+/// some tokens (`present`), by nothing otherwise, with a `##` next to it.
+fn va_opt(body: &[Token], present: bool) -> Result<Vec<Token>> {
+    let mut out: Vec<Token> = vec![];
+    let mut i = 0;
+    while i < body.len() {
+        let t = &body[i];
+        if !(t.kind == Kind::Ident && &*t.text == "__VA_OPT__") {
+            out.push(t.clone());
+            i += 1;
+            continue;
+        }
+        if !body.get(i + 1).is_some_and(|p| p.is("(")) {
+            return err(t.loc, "__VA_OPT__ needs parentheses");
+        }
+        let mut depth = 0;
+        let mut end = i + 1;
+        loop {
+            let Some(u) = body.get(end) else { return err(t.loc, "unterminated __VA_OPT__") };
+            if u.is("(") {
+                depth += 1;
+            } else if u.is(")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            end += 1;
+        }
+        if present {
+            let inner = &body[i + 2..end];
+            let start = out.len();
+            out.extend(inner.iter().cloned());
+            if let Some(first) = out.get_mut(start) {
+                first.space = t.space;
+            }
+        } else if out.last().is_some_and(|l| l.is("##")) {
+            out.pop();
+        } else if body.get(end + 1).is_some_and(|n| n.is("##")) {
+            end += 1;
+        }
+        i = end + 1;
+    }
+    Ok(out)
+}
+
+/// A resource of `#embed`: its bytes (as far as its parameters ask) and
+/// the tokens of its parameters `prefix`, `suffix` and `if_empty`.
+struct Embedded {
+    bytes: Vec<u8>,
+    prefix: Vec<Token>,
+    suffix: Vec<Token>,
+    if_empty: Vec<Token>,
+}
+
+/// What `__has_c_attribute` gives for the tokens of its parentheses: the
+/// version of C23 of each of its attributes, 1 for those of GNU that RYVEX
+/// follows or that change nothing it does, 0 for the others.
+fn c_attribute(args: &[Token]) -> u32 {
+    let words: Vec<&str> = args.iter().map(|t| t.text.trim_matches('_')).collect();
+    match words.as_slice() {
+        ["deprecated"] | ["maybe_unused"] => 201904,
+        ["fallthrough"] => 201910,
+        ["nodiscard"] => 202003,
+        ["noreturn"] | ["Noreturn"] => 202202,
+        ["unsequenced"] | ["reproducible"] => 202207,
+        ["gnu", ":", ":", name] => matches!(
+            *name,
+            "aligned"
+                | "packed"
+                | "noinline"
+                | "always_inline"
+                | "gnu_inline"
+                | "visibility"
+                | "constructor"
+                | "destructor"
+                | "vector_size"
+                | "unused"
+                | "deprecated"
+                | "noreturn"
+                | "cold"
+                | "hot"
+                | "const"
+                | "pure"
+                | "nonnull"
+                | "returns_nonnull"
+                | "warn_unused_result"
+                | "format"
+                | "malloc"
+                | "nothrow"
+                | "leaf"
+                | "sentinel"
+                | "fallthrough"
+        ) as u32,
+        _ => 0,
+    }
+}
+
 fn contains(h: &HideSet, id: u32) -> bool {
     h.as_ref().is_some_and(|v| v.binary_search(&id).is_ok())
 }
@@ -1228,6 +1340,7 @@ impl Preprocessor {
             emitted: 0,
             packs: vec![],
             contracts: vec![],
+            c23: opts.standard == crate::Standard::C23,
         };
         for (name, m) in [
             ("__FILE__", Macro::File),
@@ -1240,7 +1353,8 @@ impl Preprocessor {
             ("__has_builtin", Macro::HasNothing),
             ("__has_feature", Macro::HasNothing),
             ("__has_extension", Macro::HasNothing),
-            ("__has_c_attribute", Macro::HasNothing),
+            ("__has_c_attribute", Macro::HasCAttribute),
+            ("__has_embed", Macro::HasEmbed),
             ("__has_cpp_attribute", Macro::HasNothing),
             ("__has_declspec_attribute", Macro::HasNothing),
         ] {
@@ -1291,6 +1405,9 @@ impl Preprocessor {
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
+        if let Some(version) = opts.standard.version() {
+            builtin.push_str(&format!("#define __STDC_VERSION__ {version}\n"));
+        }
         // As clang has it, from -O1 on: the headers of glibc check
         // `_FORTIFY_SOURCE` only then, those of RYVEX for macOS turn it on.
         if opts.opt != ryvex_opt::Level::O0 {
@@ -1437,19 +1554,27 @@ impl Preprocessor {
                 }
                 Ok(())
             }
-            "elif" => {
+            "elif" | "elifdef" | "elifndef" => {
                 let file_conds = self.files.last().map_or(0, |f| f.conds);
                 let open = self.conds.len() > file_conds;
                 let Some(c) = self.conds.last_mut().filter(|_| open) else {
-                    return err(loc, "#elif without #if");
+                    return err(loc, format!("#{} without #if", name.text));
                 };
                 if c.in_else {
-                    return err(loc, "#elif after #else");
+                    return err(loc, format!("#{} after #else", name.text));
                 }
                 if c.taken {
                     return self.skip();
                 }
-                let cond = self.eval_if(&line[1..], loc)?;
+                // `#elifdef` and `#elifndef` (C23): `#elif defined`.
+                let cond = if &*name.text == "elif" {
+                    self.eval_if(&line[1..], loc)?
+                } else {
+                    let Some(n) = line.get(1).filter(|t| t.kind == Kind::Ident) else {
+                        return err(loc, format!("#{} needs the name of a macro", name.text));
+                    };
+                    self.macros.contains_key(&n.text) == (&*name.text == "elifdef")
+                };
                 if cond {
                     self.conds.last_mut().expect("checked").taken = true;
                     Ok(())
@@ -1482,6 +1607,7 @@ impl Preprocessor {
                 Ok(())
             }
             "error" => err(loc, format!("#error {}", spell(&line[1..]))),
+            "embed" => self.embed(&line, loc),
             "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
             "pragma" => {
                 self.pragma(&line[1..], loc);
@@ -1556,7 +1682,7 @@ impl Preprocessor {
             let Some(name) = self.input.last().filter(|n| !n.bol) else { continue };
             match &*name.text {
                 "if" | "ifdef" | "ifndef" => depth += 1,
-                "elif" | "else" if depth == 0 => {
+                "elif" | "elifdef" | "elifndef" | "else" if depth == 0 => {
                     self.input.push(t);
                     return Ok(());
                 }
@@ -1675,6 +1801,19 @@ impl Preprocessor {
                 }
                 self.raw_parens(tok)?;
                 vec![number("0".into(), tok.loc)]
+            }
+            Macro::HasCAttribute => {
+                let args = self.raw_parens(tok)?;
+                vec![number(c_attribute(&args).to_string(), tok.loc)]
+            }
+            Macro::HasEmbed => {
+                let args = self.raw_parens(tok)?;
+                let v = match self.embedded(&args, tok.loc) {
+                    Ok(Some(e)) if e.bytes.is_empty() => 2,
+                    Ok(Some(_)) => 1,
+                    Ok(None) | Err(_) => 0,
+                };
+                vec![number(v.to_string(), tok.loc)]
             }
         };
         let mut result: Vec<Token> = result;
@@ -1797,7 +1936,15 @@ impl Preprocessor {
             fm.params.iter().position(|p| *p == t.text)
         };
         let mut expanded: Vec<Option<Vec<Token>>> = vec![None; args.len()];
-        let body = &fm.body;
+        let with_opt;
+        let mut body = &fm.body;
+        if fm.variadic && body.iter().any(|t| t.kind == Kind::Ident && &*t.text == "__VA_OPT__") {
+            let last = args.len() - 1;
+            let e = self.expand_all(args[last].clone())?;
+            with_opt = va_opt(body, !e.is_empty())?;
+            expanded[last] = Some(e);
+            body = &with_opt;
+        }
         let mut out: Vec<Token> = vec![];
         let mut i = 0;
         while i < body.len() {
@@ -2006,13 +2153,128 @@ impl Preprocessor {
         Ok(())
     }
 
+    /// `#embed` (C23): the bytes of a resource, found as `#include` finds a
+    /// header, as integer constants separated by commas, with what its
+    /// parameters say (`limit`, `prefix`, `suffix`, `if_empty`, and the
+    /// `offset` of GNU and clang).
+    fn embed(&mut self, line: &[Token], loc: Loc) -> Result<()> {
+        let Some(e) = self.embedded(&line[1..], loc)? else {
+            let shown = line.get(1).map_or(String::new(), |t| t.text.to_string());
+            return err(line.get(1).map_or(loc, |t| t.loc), format!("'{shown}' resource not found"));
+        };
+        let mut out: Vec<Token> = vec![];
+        if e.bytes.is_empty() {
+            out.extend(e.if_empty);
+        } else {
+            out.extend(e.prefix);
+            for (i, b) in e.bytes.iter().enumerate() {
+                if i > 0 {
+                    out.push(Token { kind: Kind::Punct, text: ",".into(), loc, bol: false, space: false, hide: None });
+                }
+                out.push(number(b.to_string(), loc));
+            }
+            out.extend(e.suffix);
+        }
+        if let Some(first) = out.first_mut() {
+            first.space = true;
+        }
+        for t in &mut out {
+            t.bol = false;
+        }
+        self.input.extend(out.into_iter().rev());
+        Ok(())
+    }
+
+    /// The resource of `#embed` or `__has_embed` and its parameters, from
+    /// the tokens after the directive; none when it is not found.
+    fn embedded(&mut self, toks: &[Token], loc: Loc) -> Result<Option<Embedded>> {
+        let (name, quoted) = self.header_name(toks, loc)?;
+        let mut rest = match toks.first() {
+            Some(t) if t.is("<") => &toks[toks.iter().position(|t| t.is(">")).map_or(toks.len(), |i| i + 1)..],
+            Some(t) if t.kind == Kind::Str => &toks[1..],
+            _ => &[][..],
+        };
+        let mut e = Embedded { bytes: vec![], prefix: vec![], suffix: vec![], if_empty: vec![] };
+        let (mut limit, mut offset) = (None, 0usize);
+        while let Some(t) = rest.first() {
+            let (vendor, pname, after) =
+                if rest.get(1).is_some_and(|c| c.is(":")) && rest.get(2).is_some_and(|c| c.is(":")) {
+                    (Some(t.text.trim_matches('_')), rest.get(3), 4)
+                } else {
+                    (None, Some(t), 1)
+                };
+            let Some(pname) = pname.filter(|p| p.kind == Kind::Ident) else {
+                return err(t.loc, format!("expected a parameter of #embed before '{}'", t.text));
+            };
+            rest = &rest[after..];
+            // The tokens of its parentheses.
+            let mut args = vec![];
+            if rest.first().is_some_and(|t| t.is("(")) {
+                let mut depth = 0;
+                let mut i = 0;
+                loop {
+                    let Some(t) = rest.get(i) else { return err(pname.loc, "unbalanced parentheses in #embed") };
+                    if t.is("(") {
+                        depth += 1;
+                    } else if t.is(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if i > 0 {
+                        args.push(t.clone());
+                    }
+                    i += 1;
+                }
+                rest = &rest[i + 1..];
+            }
+            let count = |pp: &mut Preprocessor, args: &[Token]| -> Result<usize> {
+                let toks = pp.expand_all(args.to_vec())?;
+                let mut x = IfExpr { toks: &toks, pos: 0, loc: pname.loc, chars_unsigned: pp.chars_unsigned };
+                let v = x.expr()?;
+                if x.pos < toks.len() || v.0 < 0 {
+                    return err(pname.loc, format!("the parameter {} of #embed is a count", pname.text));
+                }
+                Ok(v.0 as usize)
+            };
+            match (vendor, pname.text.trim_matches('_')) {
+                (None, "limit") => limit = Some(count(self, &args)?),
+                (None, "prefix") => e.prefix = args,
+                (None, "suffix") => e.suffix = args,
+                (None, "if_empty") => e.if_empty = args,
+                (Some("gnu" | "clang"), "offset") => offset = count(self, &args)?,
+                _ => return err(pname.loc, format!("unknown parameter '{}' of #embed", pname.text)),
+            }
+        }
+        let Some((path, _, shown)) = self.find_include(&name, quoted, false) else { return Ok(None) };
+        let Some(path) = path else { return Ok(None) };
+        let bytes =
+            std::fs::read(&path).map_err(|why| Error::new(loc, format!("cannot read {}: {why}", path.display())))?;
+        let end = limit.map_or(bytes.len(), |l| offset.saturating_add(l).min(bytes.len()));
+        e.bytes = bytes.get(offset.min(end)..end).unwrap_or_default().to_vec();
+        // A file of the unit, for the rules of make.
+        if !self.map.files.iter().any(|f| f.path.as_deref() == Some(path.as_path())) {
+            self.map.add(shown, Some(path), Rc::from(""));
+        }
+        Ok(Some(e))
+    }
+
     fn eval_if(&mut self, line: &[Token], loc: Loc) -> Result<bool> {
         if line.is_empty() {
             return err(loc, "#if with no expression");
         }
         let toks = self.replace_defined(line)?;
         let toks = self.expand_all(toks)?;
-        let toks = self.replace_defined(&toks)?;
+        let mut toks = self.replace_defined(&toks)?;
+        // C23: `true` and `false` are words of the language, 1 and 0 here.
+        if self.c23 {
+            for t in &mut toks {
+                if t.kind == Kind::Ident && matches!(&*t.text, "true" | "false") {
+                    *t = number(((&*t.text == "true") as u32).to_string(), t.loc);
+                }
+            }
+        }
         let mut e = IfExpr { toks: &toks, pos: 0, loc, chars_unsigned: self.chars_unsigned };
         let v = e.expr()?;
         if e.pos < toks.len() {
@@ -2112,7 +2374,8 @@ fn include_guard(tokens: &[Token]) -> Option<Rc<str>> {
 /// Parses an integer constant of the preprocessor or the parser: its value
 /// and whether it is unsigned. `None` if it is not an integer.
 pub fn parse_int(text: &str) -> Option<(u64, bool, usize)> {
-    let lower = text.to_ascii_lowercase();
+    // The separators of digits of C23 (`1'000`) say nothing of the value.
+    let lower = text.to_ascii_lowercase().replace('\'', "");
     let (digits, radix) = if let Some(h) = lower.strip_prefix("0x") {
         (h, 16)
     } else if let Some(b) = lower.strip_prefix("0b") {
@@ -2439,6 +2702,62 @@ mod tests {
         assert_eq!(pp("#include <stdbool.h>\nbool b = true;").unwrap(), "_Bool b = 1;");
         assert_eq!(pp("#if __has_include(<stddef.h>) && !__has_include(\"nope.h\")\nok\n#endif").unwrap(), "ok");
         assert_eq!(pp("__STDC_VERSION__ __x86_64__ __LP64__").unwrap(), "201710L 1 1");
+    }
+
+    fn pp23(src: &str) -> std::result::Result<String, String> {
+        let opts = Options { standard: crate::Standard::C23, ..Options::default() };
+        let mut p = Preprocessor::new(&opts);
+        match p.run("t.c", None, src.into(), &opts) {
+            Ok(toks) => Ok(spell(&toks)),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    /// What C23 adds: its version, `#elifdef`, `#elifndef`, `true` and
+    /// `false` in `#if`, `__has_c_attribute`, `bool` a word of the
+    /// language and not a macro of `<stdbool.h>`.
+    #[test]
+    fn the_preprocessor_of_c23() {
+        assert_eq!(pp23("__STDC_VERSION__").unwrap(), "202311L");
+        let c89 = Options { standard: crate::Standard::C89, ..Options::default() };
+        let mut p = Preprocessor::new(&c89);
+        assert_eq!(spell(&p.run("t.c", None, "__STDC_VERSION__".into(), &c89).unwrap()), "__STDC_VERSION__");
+        let branches = "#define A\n#ifdef B\n1\n#elifndef A\n2\n#elifdef A\n3\n#else\n4\n#endif";
+        assert_eq!(pp23(branches).unwrap(), "3");
+        assert_eq!(pp(branches).unwrap(), "3");
+        assert_eq!(pp("#if 0\n#elifdef X\n#if 1\n#endif\n#elifndef X\nyes\n#endif").unwrap(), "yes");
+        assert_eq!(pp23("#if true && !false\nyes\n#endif").unwrap(), "yes");
+        assert_eq!(pp("#if true\nyes\n#else\nno\n#endif").unwrap(), "no");
+        assert_eq!(
+            pp23("__has_c_attribute(nodiscard) __has_c_attribute(gnu::packed) __has_c_attribute(xyz)").unwrap(),
+            "202003 1 0"
+        );
+        assert_eq!(pp23("#include <stdbool.h>\nbool b = true;").unwrap(), "bool b = true;");
+        assert!(pp23("#elifdef A\n").unwrap_err().contains("without #if"));
+        let opt = "#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)\n#define E\nF(1) F(1, 2, 3) F(1, E)";
+        assert_eq!(pp(opt).unwrap(), "f(1) f(1 , 2, 3) f(1)");
+        assert_eq!(pp("#define G(x, ...) x ## __VA_OPT__(_more)\nG(a) G(a, b)").unwrap(), "a a_more");
+    }
+
+    /// `#embed`: the bytes of a file as constants, with its parameters, and
+    /// `__has_embed`.
+    #[test]
+    fn embed() {
+        let dir = std::env::temp_dir().join(format!("ryvex-c-embed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        std::fs::write(&file, [1u8, 2, 255]).unwrap();
+        let name = file.display().to_string();
+        let run = |src: String| pp23(&src).map(|t| t.replace(' ', ""));
+        assert_eq!(run(format!("#embed \"{name}\"")).unwrap(), "1,2,255");
+        assert_eq!(run(format!("#embed \"{name}\" limit(2) prefix(0,) suffix(,9)")).unwrap(), "0,1,2,9");
+        assert_eq!(run(format!("#embed \"{name}\" limit(0) if_empty(-1)")).unwrap(), "-1");
+        assert_eq!(run(format!("#embed \"{name}\" clang::offset(1)")).unwrap(), "2,255");
+        let has = format!("__has_embed(\"{name}\") __has_embed(\"{name}\" limit(0)) __has_embed(\"nope.bin\")");
+        assert_eq!(run(has).unwrap(), "120");
+        assert!(run(format!("#embed \"{name}\" color(red)")).unwrap_err().contains("unknown parameter"));
+        assert!(run("#embed \"nope.bin\"".into()).unwrap_err().contains("not found"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The byte order a program asks for is that of the target.

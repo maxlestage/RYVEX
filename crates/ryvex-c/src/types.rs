@@ -58,6 +58,49 @@ pub enum IntKind {
     /// `i64` in values of the IR, the low one first in memory but on the
     /// big-endian targets.
     Int128,
+    /// `_BitInt(N)` (C23) of `N` bits, 1 to 64 ([`BITINT_MAXWIDTH`]):
+    /// held in the smallest of `char`, `short`, `int` and `long long` that
+    /// has them, aligned as it is, as on every target clang has it. The
+    /// values are kept extended from their `N` bits (by their sign for a
+    /// signed type) in those of the storage: each operation, conversion
+    /// and read of a value of the type extends its result again. Not
+    /// promoted to `int`; ranked by its width, below the standard type of
+    /// that width.
+    BitInt(u8),
+}
+
+/// The widest `_BitInt` (`BITINT_MAXWIDTH`): that of the widest integer of
+/// the IR.
+pub const BITINT_MAXWIDTH: u32 = 64;
+
+impl IntKind {
+    /// The bits of the values of the kind: 1 for `_Bool`, the width of a
+    /// `_BitInt`, those of its storage for the others (`long` has 32 bits
+    /// where [`IntKind::Long32`] is).
+    pub fn width(self) -> u32 {
+        match self {
+            IntKind::Bool => 1,
+            IntKind::Char => 8,
+            IntKind::Short => 16,
+            IntKind::Int | IntKind::Long32 => 32,
+            IntKind::Long | IntKind::LongLong => 64,
+            IntKind::Int128 => 128,
+            IntKind::BitInt(n) => n as u32,
+        }
+    }
+
+    /// The rank of the usual arithmetic conversions: by width, a standard
+    /// type above a `_BitInt` of its width, `long` (of 32 bits) above `int`;
+    /// `long` and `long long`, of one width, of one rank here.
+    fn rank(self) -> (u32, u8) {
+        let order = match self {
+            IntKind::BitInt(_) => 0,
+            IntKind::Long32 => 2,
+            IntKind::Long | IntKind::LongLong => 3,
+            _ => 1,
+        };
+        (self.width(), order)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -523,6 +566,9 @@ pub struct Types {
     pub soft_float: bool,
     /// The names of types the unit declares (`typedef`), for a debugger.
     pub typedefs: Vec<Typedef>,
+    /// In C23, the structure that is never complete `nullptr_t` points to
+    /// (see [`Types::is_nullptr`]).
+    pub nullptr_record: Option<u32>,
     /// In the Microsoft layout, the alignment a structure or a union
     /// requires of the places it is a member of, by record, where it has
     /// one: what its attribute `aligned` asks, and what its members require
@@ -576,6 +622,7 @@ impl Types {
                 IntKind::Int | IntKind::Long32 => 4,
                 IntKind::Long | IntKind::LongLong => 8,
                 IntKind::Int128 => 16,
+                IntKind::BitInt(n) => (*n as u64).div_ceil(8).next_power_of_two(),
             },
             Type::Float => 4,
             Type::Double(true) if self.x87 && self.ilp32 => 12,
@@ -927,8 +974,17 @@ impl Types {
         r.complete = true;
     }
 
+    /// Whether `t` is `nullptr_t`, the type of `nullptr` (C23): a pointer to
+    /// a structure of its own, which nothing else points to.
+    pub fn is_nullptr(&self, t: &Type) -> bool {
+        matches!((t, self.nullptr_record), (Type::Ptr(p), Some(id)) if **p == Type::Record(id))
+    }
+
     /// A readable name of a type, for messages.
     pub fn name(&self, t: &Type) -> String {
+        if self.is_nullptr(t) {
+            return "nullptr_t".into();
+        }
         match t {
             Type::Void => "void".into(),
             Type::Int(k, s) => {
@@ -940,6 +996,7 @@ impl Types {
                     IntKind::Long32 | IntKind::Long => "long",
                     IntKind::LongLong => "long long",
                     IntKind::Int128 => "__int128",
+                    IntKind::BitInt(n) => &format!("_BitInt({n})"),
                 };
                 if *s { base.into() } else { format!("unsigned {base}") }
             }
@@ -1023,18 +1080,19 @@ pub fn common(a: &Type, b: &Type) -> Type {
             let (a, b) = (promote(a), promote(b));
             let (Type::Int(ka, sa), Type::Int(kb, sb)) = (&a, &b) else { return a };
             // long long and long have the same width: rank by width first.
-            let rank = |k: IntKind| if k == IntKind::LongLong { IntKind::Long } else { k };
-            let (ra, rb) = (rank(*ka), rank(*kb));
+            let (ra, rb) = (ka.rank(), kb.rank());
             if sa == sb {
                 return if ra >= rb { a.clone() } else { b.clone() };
             }
             let (s, u, rs, ru) = if *sa { (&a, &b, ra, rb) } else { (&b, &a, rb, ra) };
+            let (Type::Int(ks, _), Type::Int(ku, _)) = (s, u) else { unreachable!("integers") };
             if ru >= rs {
                 u.clone()
-            } else if rs == IntKind::Long32 {
-                // A 32-bit long does not hold every unsigned int: the
-                // unsigned type of the rank of the signed one.
-                Type::Int(IntKind::Long32, false)
+            } else if ks.width() == ku.width() {
+                // A 32-bit long does not hold every unsigned int (nor an
+                // int every unsigned _BitInt(32)): the unsigned type of the
+                // rank of the signed one.
+                Type::Int(*ks, false)
             } else {
                 // The signed type is wider: it holds every value of the other.
                 s.clone()

@@ -39,7 +39,10 @@ pub fn normalize(v: u128, t: &Type, types: &Types) -> u128 {
     if size >= 16 || size == 0 {
         return v;
     }
-    let bits = size * 8;
+    let bits = match t {
+        Type::Int(crate::types::IntKind::BitInt(n), _) => u64::from(*n),
+        _ => size * 8,
+    };
     let masked = v & ((1u128 << bits) - 1);
     if t.is_signed() { (((masked << (128 - bits)) as i128) >> (128 - bits)) as u128 } else { masked }
 }

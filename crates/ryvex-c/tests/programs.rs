@@ -23,7 +23,10 @@
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
 //! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
-//! from left to right): clang is their reference.
+//! from left to right): clang is their reference. Those of `tests/c23` are
+//! read as C23 (`-std=c23`), with clang's as their reference; on x86-64
+//! they are compared with GCC's too where it compiles them (`-std=c2x`:
+//! GCC 13 has no `_BitInt`, `#embed` nor `<stdckdint.h>`).
 //!
 //! `RYVEX_C_ONLY=name` runs only the programs whose file name contains
 //! `name`.
@@ -122,11 +125,13 @@ fn compare(what: &str, got: &Outcome, want: &Outcome) -> Result<(), String> {
     }
 }
 
-/// A program, its name in the results and the compiler of its reference.
+/// A program, its name in the results, the compiler of its reference and
+/// the edition of C it is written in (`-std=`).
 struct Program {
     path: PathBuf,
     name: String,
     reference: &'static str,
+    std: &'static str,
 }
 
 /// The programs that compute with `__int128`, which the targets of 32 bits
@@ -138,11 +143,12 @@ fn programs() -> Vec<Program> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = vec![];
     let dirs = [
-        (root.join("tests/c"), "", "cc"),
-        (root.join("tests/real"), "real-", "cc"),
-        (root.join("../ryvex-llvm/tests/c"), "llvm-", "clang"),
+        (root.join("tests/c"), "", "cc", "gnu17"),
+        (root.join("tests/real"), "real-", "cc", "gnu17"),
+        (root.join("tests/c23"), "c23-", "clang", "c23"),
+        (root.join("../ryvex-llvm/tests/c"), "llvm-", "clang", "gnu17"),
     ];
-    for (dir, prefix, reference) in dirs {
+    for (dir, prefix, reference, std) in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut v: Vec<PathBuf> = entries
             .map(|e| e.unwrap().path())
@@ -152,25 +158,46 @@ fn programs() -> Vec<Program> {
         v.sort();
         for path in v {
             let name = format!("{prefix}{}", path.file_stem().unwrap().to_string_lossy());
-            out.push(Program { path, name, reference });
+            out.push(Program { path, name, reference, std });
         }
     }
     out
 }
 
 /// The program compiled by its reference compiler, run. The reference is
-/// asked for the C17 of GNU, the language ryvex-c compiles: a compiler that
-/// defaults to C23 (GCC 15 and later) reads `int f();` as a prototype
-/// without parameters and refuses the old-style definitions of the tests.
+/// asked for the edition of the program, the C17 of GNU but for those of
+/// C23: a compiler that defaults to C23 (GCC 15 and later) reads `int f();`
+/// as a prototype without parameters and refuses the old-style definitions
+/// of the tests.
 fn reference(p: &Program, dir: &TempDir) -> Result<Outcome, String> {
     let exe = dir.path(&format!("{}.ref", p.name));
     let src = p.path.to_str().unwrap();
-    run_tool(p.reference, &["-std=gnu17", "-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
+    let std = format!("-std={}", p.std);
+    run_tool(p.reference, &[&std, "-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
     run_exe(None, &exe)
 }
 
+/// The options of ryvex-c for a program: its edition of C.
+fn options(p: &Program, arch: Arch, level: Level) -> Options {
+    let mut o = Options::new(arch, level);
+    if p.std == "c23" {
+        o.standard = ryvex_c::Standard::C23;
+    }
+    o
+}
+
 fn compile(p: &Program, arch: Arch, level: Level) -> Result<Module, String> {
-    ryvex_c::compile(&p.path, &Options::new(arch, level)).map_err(|e| format!("ryvex-c:\n{e}"))
+    ryvex_c::compile(&p.path, &options(p, arch, level)).map_err(|e| format!("ryvex-c:\n{e}"))
+}
+
+/// A program of C23 compiled by GCC (`-std=c2x`, which GCC 13 reads too)
+/// and run, when GCC compiles it: none when it does not (GCC 13 has no
+/// `_BitInt`, `#embed` nor `<stdckdint.h>`).
+fn gcc_c23(p: &Program, dir: &TempDir) -> Option<Result<Outcome, String>> {
+    let exe = dir.path(&format!("{}.gcc", p.name));
+    let src = p.path.to_str().unwrap();
+    run_tool("gcc", &["-std=c2x", "-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"]).ok()?;
+    Some(run_exe(None, &exe))
 }
 
 /// The functions of the C library the interpreter knows.
@@ -224,6 +251,15 @@ const LEVELS: [(Level, &str); 2] = [(Level::O0, "O0"), (Level::O2, "O2")];
 fn check_x86_64(p: &Program, dir: &TempDir) -> Result<String, String> {
     let want = reference(p, dir)?;
     let mut notes = String::new();
+    if p.std == "c23" {
+        match gcc_c23(p, dir) {
+            Some(gcc) => {
+                compare("gcc -std=c2x", &gcc?, &want)?;
+                notes.push_str(" gcc");
+            }
+            None => notes.push_str(" (not compiled by gcc)"),
+        }
+    }
     for (level, lname) in LEVELS {
         let m = compile(p, Arch::X86_64, level)?;
         let obj = ryvex_x64::X64.compile(&m).map_err(|e| format!("{lname}: x86-64 backend: {e}"))?;
@@ -439,7 +475,7 @@ int main(void) {
 "#,
     )
     .unwrap();
-    let p = Program { path: src, name: "link".into(), reference: "cc" };
+    let p = Program { path: src, name: "link".into(), reference: "cc", std: "gnu17" };
     let want = reference(&p, &dir).unwrap();
     assert!(want.0.starts_with("1 768 16 16 "), "{want:?}");
     for (level, lname) in LEVELS {
@@ -792,7 +828,7 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
     if WIDE_ONLY.contains(&p.name.as_str()) {
         return Ok(" skipped (no __int128 on a target of 32 bits)".into());
     }
-    let with_libc = p.reference == "clang";
+    let with_libc = p.name.starts_with("llvm-");
     let runs =
         !LP64_ONLY.contains(&p.name.as_str()) && !(t.arch == Arch::Armv7 && WIDE_SHIFTS.contains(&p.name.as_str()));
     let mut want = None;
@@ -805,7 +841,8 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         let o = dir.path(&format!("{}.{name}.clang.o", p.name));
         let exe = dir.path(&format!("{}.{name}.clang", p.name));
         let target = format!("--target={}", t.triple);
-        let mut args = vec![target.as_str()];
+        let std = format!("-std={}", p.std);
+        let mut args = vec![target.as_str(), std.as_str()];
         args.extend(t.flags);
         args.extend(["-O0", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
         args.extend(extra);
@@ -822,7 +859,7 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         None => how,
     };
     for (level, lname) in LEVELS {
-        let mut options = Options::new(t.arch, level);
+        let mut options = options(p, t.arch, level);
         if with_libc {
             options.define("main=test_main");
         }

@@ -1,5 +1,5 @@
 //! The C front-end of RYVEX: C17 source to a module of the RYVEX IR, with no
-//! other compiler involved.
+//! other compiler involved, and C23 with [`Standard::C23`] (`-std=c23`).
 //!
 //! - [`pp`]: the preprocessor, with the freestanding headers of RYVEX
 //!   (`stddef.h`, `stdint.h`, `stdbool.h`, `stdarg.h`, `limits.h`,
@@ -119,6 +119,27 @@
 //!
 //! Neither has `<complex.h>`, `<stdatomic.h>`, `<threads.h>` or `<uchar.h>`,
 //! nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
+//!
+//! C23 ([`Options::standard`]): `bool`, `true`, `false`, `nullptr` and
+//! `nullptr_t` (of `<stddef.h>`), `constexpr` (scalars as constants, the
+//! others as constant objects), `static_assert`, `alignas`, `alignof`,
+//! `thread_local`, `typeof_unqual`, `auto` without a type, enumerations of a
+//! fixed type, `[[...]]` (those of GNU followed as `__attribute__`, the
+//! standard ones read), `u8` character constants, the empty initializer
+//! (for arrays of variable length too), labels before declarations and at
+//! the end of blocks, parameters without names in definitions, `int f()`
+//! as `int f(void)`, no definitions of the old style nor implicit
+//! declarations, `#elifdef`, `#elifndef`, `#embed` (with `limit`, `prefix`,
+//! `suffix`, `if_empty` and `clang::offset`), `__has_embed`,
+//! `__has_c_attribute`, `__VA_OPT__`, `true` and `false` in `#if`, and
+//! `<stdckdint.h>`. Some are there in every edition, as with clang: the
+//! separators of digits, binary constants, `[[...]]`, `_BitInt(N)` and
+//! `__auto_type`, `#elifdef`, `#embed`, `__VA_OPT__`. `_BitInt(N)` goes up
+//! to 64 bits ([`types::BITINT_MAXWIDTH`]), in the storage of the smallest
+//! standard integer that holds it, as clang lays it out on every target.
+//! Not supported: `_BitInt` beyond 64 bits, the decimal floats
+//! (`_Decimal32`...), the builtins `__builtin_stdc_...` (the C library's
+//! `<stdbit.h>` calls its own functions).
 //!
 //! A function that calls `setjmp` is compiled without optimization, so that
 //! every variable is in memory when `longjmp` comes back to it.
@@ -251,6 +272,47 @@ pub struct Options {
     /// for the rest of the compound statement they begin, or of the unit at
     /// file scope, as with clang, but under [`FpContract::Fast`].
     pub fp_contract: FpContract,
+    /// The edition of C the unit is read as (`-std=`): C17 unless said, as
+    /// with clang. It gives `__STDC_VERSION__`, and C23 the words, the
+    /// prototypes and the rest that are its own ([`Standard::C23`]).
+    pub standard: Standard,
+}
+
+/// An edition of C (`-std=c99`, `-std=gnu23`...). The GNU editions are the
+/// same here: what tells them apart is `__STRICT_ANSI__`, which the driver
+/// defines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Standard {
+    /// C89 (and C90): no `__STDC_VERSION__`.
+    C89,
+    /// C89 with its amendment of 1994: `199409L`.
+    C94,
+    C99,
+    C11,
+    /// C17 (and C18), the default.
+    #[default]
+    C17,
+    /// C23: `bool`, `true`, `false`, `nullptr`, `constexpr`,
+    /// `static_assert`, `alignas`, `alignof`, `thread_local` and
+    /// `typeof_unqual` are words of the language; `auto` without a type
+    /// takes that of its initializer; `int f()` is a prototype without
+    /// parameters, and definitions of the old style are refused, as with
+    /// clang; `true` and `false` are 1 and 0 in `#if`.
+    C23,
+}
+
+impl Standard {
+    /// The value of `__STDC_VERSION__`, none for C89.
+    pub fn version(self) -> Option<&'static str> {
+        match self {
+            Standard::C89 => None,
+            Standard::C94 => Some("199409L"),
+            Standard::C99 => Some("199901L"),
+            Standard::C11 => Some("201112L"),
+            Standard::C17 => Some("201710L"),
+            Standard::C23 => Some("202311L"),
+        }
+    }
 }
 
 /// What `-ffp-contract=` says of the products of floats
@@ -314,6 +376,7 @@ impl Default for Options {
             builtins: true,
             strict_aliasing: true,
             fp_contract: FpContract::On,
+            standard: Standard::C17,
         }
     }
 }
@@ -455,6 +518,8 @@ pub struct Preprocessed {
     /// What `#pragma STDC FP_CONTRACT` says, by the index of the token it
     /// is before, with where it is: `None` for `DEFAULT`.
     contracts: Vec<(usize, Option<FpContract>, diag::Loc)>,
+    /// [`Options::standard`].
+    standard: Standard,
 }
 
 impl Preprocessed {
@@ -467,7 +532,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 15\0");
+        out.extend_from_slice(b"ryvex-c front-end 16\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -478,6 +543,11 @@ impl Preprocessed {
         }
         if self.fp_contract != FpContract::On {
             out.extend_from_slice(format!("-ffp-contract={}\0", self.fp_contract.name()).as_bytes());
+        }
+        // The parser reads C23 in its own way; the other editions differ
+        // only by `__STDC_VERSION__`, which the tokens say.
+        if self.standard == Standard::C23 {
+            out.extend_from_slice(b"-std=c23\0");
         }
         for t in &self.tokens {
             let kind = match t.kind {
@@ -657,7 +727,16 @@ fn preprocess_source(
     };
     let packs = std::mem::take(&mut pp.packs);
     let contracts = std::mem::take(&mut pp.contracts);
-    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv, fp_contract: options.fp_contract, contracts })
+    Ok(Preprocessed {
+        tokens,
+        packs,
+        map: pp.map,
+        target,
+        conv,
+        fp_contract: options.fp_contract,
+        contracts,
+        standard: options.standard,
+    })
 }
 
 /// The tree of a unit, the convention of its target, and the map of its
@@ -672,7 +751,7 @@ fn parse_source(
 }
 
 fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts) {
+    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.standard == Standard::C23) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }

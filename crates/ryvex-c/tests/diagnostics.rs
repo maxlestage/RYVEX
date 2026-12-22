@@ -6,7 +6,11 @@ use ryvex_c::{Arch, Level, Options, Os, Target};
 /// Compiles `src` as `t.c` and checks the first error: its position and its
 /// message, then the source line and the caret.
 fn check(src: &str, line: u32, col: u32, message: &str) {
-    let opts = Options::new(Arch::X86_64, Level::O0);
+    check_as(Options::new(Arch::X86_64, Level::O0), src, line, col, message);
+}
+
+/// [`check`] with options.
+fn check_as(opts: Options, src: &str, line: u32, col: u32, message: &str) {
     let e = match ryvex_c::compile_str("t.c", src, &opts) {
         Ok(_) => panic!("compiled without an error:\n{src}"),
         Err(e) => e.to_string(),
@@ -72,7 +76,7 @@ fn type_errors() {
         23,
         "alignment of array elements is greater than element size",
     );
-    check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length cannot be initialized");
+    check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length can only be initialized with {}");
     check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
     check(
         "void f(int n, int a[n][n]);\n",
@@ -341,4 +345,37 @@ fn priorities_of_constructors() {
     check("__attribute__((constructor(-1))) static void f(void) {}\n", 1, 28, message);
     let message = "the priority of destructor is an integer from 0 to 65535";
     check("int n;\n__attribute__((destructor(n))) static void f(void) {}\n", 2, 27, message);
+}
+
+/// The errors of C23: its words in an older program, what it took out, and
+/// what it adds.
+#[test]
+fn errors_of_c23() {
+    let c23 = || Options { standard: ryvex_c::Standard::C23, ..Options::new(Arch::X86_64, Level::O0) };
+    check_as(c23(), "typedef int bool;\n", 1, 1, "invalid combination of type specifiers");
+    check_as(
+        c23(),
+        "int f(a) int a; { return a; }\n",
+        1,
+        7,
+        "unknown type name 'a' (C23 has no definitions of the old style)",
+    );
+    check_as(c23(), "int g(void) { return h(); }\n", 1, 22, "call to undeclared function 'h'");
+    check_as(
+        c23(),
+        "int f(int v) {\n    constexpr int k = v;\n    return k;\n}\n",
+        2,
+        23,
+        "the initializer of a constexpr object is not a constant",
+    );
+    check_as(c23(), "enum e : unsigned char { A = 300 };\n", 1, 26, "the value of 'A' does not fit in 'unsigned char'");
+    check_as(
+        c23(),
+        "int f(void) { auto x; return 0; }\n",
+        1,
+        21,
+        "an object whose type is inferred needs an initializer",
+    );
+    check_as(c23(), "#embed \"no/such/file\"\n", 1, 8, "'\"no/such/file\"' resource not found");
+    check("_BitInt(65) x;\n", 1, 9, "a _BitInt of more than 64 bits is not supported");
 }

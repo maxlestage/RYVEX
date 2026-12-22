@@ -1,4 +1,5 @@
-//! The tokens of the preprocessor: identifiers, numbers (pp-numbers),
+//! The tokens of the preprocessor: identifiers, numbers (pp-numbers, with
+//! the separators of digits of C23: `0b1010'1010`),
 //! character constants, string literals and punctuators, each with its place
 //! and the white space before it.
 //!
@@ -159,6 +160,9 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
                 let d = src[i];
                 if matches!(d, b'e' | b'E' | b'p' | b'P') && i + 1 < n && matches!(src[i + 1], b'+' | b'-') {
                     i += 2;
+                } else if d == b'\'' && i + 1 < n && is_ident_char(src[i + 1]) {
+                    // A separator of digits, as C23 has it: `1'000'000`.
+                    i += 2;
                 } else if is_ident_char(d) || d == b'.' {
                     i += 1;
                 } else {
@@ -244,6 +248,11 @@ mod tests {
         assert!(!t[4].bol);
         assert!(t[6].bol);
         assert_eq!(t[6].loc.line, 3);
+    }
+
+    #[test]
+    fn separators_of_digits() {
+        assert_eq!(texts("1'000'000 0x7f'ff 'a' x'"), ["1'000'000", "0x7f'ff", "'a'", "x", "'"]);
     }
 
     #[test]

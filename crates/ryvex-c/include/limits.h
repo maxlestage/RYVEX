@@ -49,5 +49,13 @@
 #define ULONG_WIDTH (__SIZEOF_LONG__ * 8)
 #define LLONG_WIDTH 64
 #define ULLONG_WIDTH 64
+#if defined __STDC_VERSION__ && __STDC_VERSION__ >= 202311L
+#define BOOL_MAX 1
+#define BOOL_WIDTH 1
+#define BITINT_MAXWIDTH __BITINT_MAXWIDTH__
+#ifndef __STDC_VERSION_LIMITS_H__
+#define __STDC_VERSION_LIMITS_H__ 202311L
+#endif
+#endif
 
 #endif
