@@ -396,7 +396,8 @@ fn queries_and_refusals() {
 
 /// `-std=c23` and its other names: C23 and its `__STDC_VERSION__`;
 /// `gnu17` by default, as with clang, where its words are names. `-S`: the
-/// module of the IR, which `ryvex ir` reads.
+/// assembly of the object for the targets of ELF (`cc_assembly.rs` assembles
+/// it), the module of the IR, which `ryvex ir` reads, for the others.
 #[test]
 fn c23_and_listings() {
     if !can_build() {
@@ -433,18 +434,23 @@ fn c23_and_listings() {
     let macros = done(&dir, &["-dM", "-E", "-x", "c", "/dev/null"]);
     assert!(macros.contains("#define __STDC_VERSION__ 201710L"));
 
-    // -S: FILE.s, -o, the standard output, every target.
+    // -S: FILE.s, -o, the standard output, every target: assembly for
+    // those of ELF, the IR for the others.
     dir.write("sq.c", "int sq(int x) { return x * x; }\nint main(void) { return sq(3) - 9; }\n");
     done(&dir, &["-S", "-O2", "sq.c"]);
     let listing = dir.read("sq.s");
-    assert!(listing.starts_with("; sq.c, for ") && listing.contains("export fn @sq(i32) -> i32"), "{listing}");
-    let out = Command::new(RYVEX).args(["ir", "run"]).arg(dir.path("sq.s")).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    for target in
-        ["aarch64-linux-gnu", "riscv32-linux-gnu", "x86_64-windows-msvc", "aarch64-apple-darwin", "s390x-linux-gnu"]
-    {
+    assert!(listing.starts_with("/*\n * sq.c, for ") && listing.contains("\t.globl\tsq\n"), "{listing}");
+    for target in ["aarch64-linux-gnu", "riscv32-linux-gnu", "s390x-linux-gnu", "mips64el-linux-gnuabi64"] {
         let text = done(&dir, &[&format!("--target={target}"), "-S", "-g", "sq.c", "-o", "-"]);
-        assert!(text.contains(&format!("for {target}")) || text.contains("export fn @sq"), "{target}: {text}");
+        let assembly = !target.starts_with("mips");
+        assert_eq!(text.contains("\t.section\t.debug_info,"), assembly, "{target}: {text}");
+        assert_eq!(text.contains("export fn @sq"), !assembly, "{target}: {text}");
+    }
+    for target in ["x86_64-windows-msvc", "aarch64-apple-darwin"] {
+        done(&dir, &[&format!("--target={target}"), "-S", "-O1", "sq.c", "-o", "sq.ry-ir"]);
+        assert!(dir.read("sq.ry-ir").starts_with("; sq.c, for "), "{target}");
+        let out = Command::new(RYVEX).args(["ir", "check"]).arg(dir.path("sq.ry-ir")).output().unwrap();
+        assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
     }
     done(&dir, &["-S", "-std=c23", "c23.c", "sq.c"]);
     assert!(dir.path("c23.s").exists() && dir.path("sq.s").exists());

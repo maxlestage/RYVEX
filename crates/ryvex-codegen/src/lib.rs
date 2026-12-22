@@ -46,6 +46,7 @@ pub mod int64;
 pub mod layout;
 pub mod ld64;
 pub mod linkopt;
+pub mod listing;
 pub mod macho;
 pub mod macho_unwind;
 pub mod mingw;

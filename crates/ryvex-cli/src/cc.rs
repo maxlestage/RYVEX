@@ -340,7 +340,20 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         } else if line.stage == Stage::Assembly {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
             let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
-            write_listing(&out, &name, &compiled.module, target, opts.opt)?;
+            if target.os.elf() && ryvex_codegen::listing::assembles(target.arch) && !line.emit_ir {
+                // The object `-c` writes, in assembly.
+                let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
+                let with_libc = !ryvex_c::is_freestanding(&compiled.module);
+                let position = ryvex_codegen::pic::Position::new(
+                    unit_model(model, target, &line, with_libc),
+                    compiled.hidden(line.hidden_by_default),
+                );
+                let _position = Positioned::new(position);
+                let object = object_of(&compiled, target, &incremental, debug)?;
+                write_assembly(&out, &name, &object, target, opts.opt)?;
+            } else {
+                write_listing(&out, &name, &compiled.module, target, opts.opt)?;
+            }
             rule_target = out;
         } else {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
@@ -391,11 +404,42 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `-S` writes for a unit: RYVEX writes machine code without
-/// assembly, and has no listing of its backends, so the text of the module
-/// of the IR, optimized, which the backend of the target compiles as it is
-/// (`ryvex ir check|run|build` read it), after comments that say so. `-o -`
-/// writes it to the standard output.
+/// What `-S` writes for a unit of Linux, FreeBSD or Android (ELF): the
+/// object `-c` writes, in the directives of the GNU assembler
+/// ([`ryvex_codegen::listing`]), which clang assembles into the same
+/// object. `-o -` writes it to the standard output.
+fn write_assembly(
+    out: &Path,
+    file: &str,
+    object: &[u8],
+    target: Target,
+    level: ryvex_opt::Level,
+) -> Result<(), String> {
+    let title = format!(
+        "{file}, for {} at -O{}: the object RYVEX writes for it (ryvex cc -c),\n\
+         in the directives of the GNU assembler (clang -c assembles it).",
+        driver::triple(target),
+        level as u8,
+    );
+    let text = ryvex_codegen::listing::assembly(object, &title).map_err(|e| format!("{file}: -S: {e}"))?;
+    write_text(out, &text)
+}
+
+fn write_text(out: &Path, text: &str) -> Result<(), String> {
+    if out == Path::new("-") {
+        use std::io::Write;
+        return std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("cannot write the output: {e}"));
+    }
+    std::fs::write(out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))
+}
+
+/// What `-S` writes for a unit of the other targets (macOS and Windows,
+/// whose objects are not of ELF, and 64-bit MIPS, whose relocations of code
+/// the `.reloc` of clang does not name), and for every target with
+/// `-emit-ir`: the text of the module of the IR, optimized, which the
+/// backend of the target compiles as it is (`ryvex ir check|run|build`
+/// read it), after comments that say so. `-o -` writes it to the standard
+/// output.
 fn write_listing(
     out: &Path,
     file: &str,
@@ -412,11 +456,7 @@ fn write_listing(
         driver::triple(target),
         level as u8,
     );
-    if out == Path::new("-") {
-        use std::io::Write;
-        return std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("cannot write the output: {e}"));
-    }
-    std::fs::write(out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))
+    write_text(out, &text)
 }
 
 /// Links a program of MinGW-w64 by RYVEX ([`crate::mingw`]): the objects

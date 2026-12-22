@@ -54,10 +54,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
 
   -E, -c, -fsyntax-only   preprocess (to -o or the standard output), compile to an
                    object, check only; with none, link
-  -S               the module of RYVEX's IR of each file, optimized at the level asked,
-                   to FILE.s (or -o): RYVEX writes machine code without assembly, and
-                   this is what its backend compiles, for every target (ryvex ir
-                   check, run and build read it)
+  -S               the assembly of each file, to FILE.s (or -o, - for the standard
+                   output): for Linux, FreeBSD and Android, the object -c writes, in
+                   the directives of the GNU assembler, which clang -c assembles into
+                   the same object (as too, on x86-64); for macOS, Windows and MIPS64, and with
+                   -emit-ir, the module of RYVEX's IR, optimized (ryvex ir check, run
+                   and build read it)
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
   -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -nostdinc,
   -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS, -dM (with -E: the macros defined)
@@ -233,8 +235,8 @@ pub enum Input {
 pub enum Stage {
     Preprocess,
     Syntax,
-    /// `-S`: the listing of the unit, which is the text of its module of
-    /// the IR, RYVEX writing machine code without assembly.
+    /// `-S`: the listing of the unit, the assembly of its object for the
+    /// targets of ELF, the text of its module of the IR for the others.
     Assembly,
     Object,
     Link,
@@ -290,6 +292,9 @@ pub struct Line {
     /// `-fvisibility=hidden`: the symbols a unit defines are hidden unless
     /// it says otherwise.
     pub hidden_by_default: bool,
+    /// `-emit-ir` with `-S`: the module of the IR in place of the assembly,
+    /// as `-S -emit-llvm` gives that of LLVM with clang.
+    pub emit_ir: bool,
     /// What the link makes: `-shared`, `-pie`, or an executable of fixed
     /// address (the default, and `-no-pie`).
     pub output: Output,
@@ -741,6 +746,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         dump_macros: false,
         model: Model::Static,
         hidden_by_default: false,
+        emit_ir: false,
         output: Output::Executable,
         sysroot: None,
         cpu: Features::BASELINE,
@@ -790,6 +796,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-E" => line.stage = Stage::Preprocess,
             "-fsyntax-only" => line.stage = line.stage.min(Stage::Syntax),
             "-S" => line.stage = line.stage.min(Stage::Assembly),
+            "-emit-ir" => line.emit_ir = true,
             "-o" => line.out = Some(PathBuf::from(value(&mut args, "-o", "")?)),
             "-v" => line.verbose = true,
             "--version" => line.query = Some(Query::Version),
@@ -1127,6 +1134,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     }
     if freestanding {
         line.opts.define("__STDC_HOSTED__=0");
+    }
+    if line.emit_ir && line.stage != Stage::Assembly {
+        return Err("-emit-ir writes the module of the IR with -S".into());
     }
     // -MF, -MT and -MP alone ask nothing.
     if deps.only || wants_deps {
@@ -1486,6 +1496,8 @@ mod tests {
         assert_eq!(link, ["a.o", "-L.", "-lz", "-Wl,--as-needed", "-pthread"]);
         assert_eq!(parse(args(&["-S", "a.c"])).unwrap().stage, Stage::Assembly);
         assert_eq!(parse(args(&["-c", "-S", "a.c"])).unwrap().stage, Stage::Assembly);
+        assert!(parse(args(&["-S", "-emit-ir", "a.c"])).unwrap().emit_ir);
+        assert!(parse(args(&["-c", "-emit-ir", "a.c"])).unwrap_err().contains("-S"));
         for refused in [&["-static-pie", "a.o"][..], &["-fsanitize=address"], &["-mavx512f"], &["x.s"], &["-std=c2y"]] {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
