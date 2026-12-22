@@ -252,6 +252,8 @@ en = {
       "The copies of a constant are the constant itself once registers are given, and a zero is xor on x86: the code of tests/c 1.3 % smaller on i686."
       "On AArch64, ldp and stp, loads and stores that write their base back, tbz and cbz, bitmask immediates and madd: a step of an n-body from 539 to 458 instructions (clang 430), sieve from 4.31 to 3.23 million (clang 2.52), 8.2 % less code."
       "ryvex cc reads C23 (-std=c23): constexpr, auto, nullptr, [[attributes]], _BitInt up to 64 bits, #embed; -S writes the module of the IR."
+      "On ARMv7, comparisons made again before each branch and float constants by vmov or a pool: 549 instructions per n-body step (clang 548); on i686, memory operands with immediates, 3.8 % less code."
+      "lsr weighs an address as the target computes it: sorting.c 18 to 22 % fewer instructions on RISC-V 64, LoongArch64 and MIPS64; bounds reads nsw, and checked loops of C run 11 to 21 % fewer instructions."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -681,6 +683,8 @@ fr = {
       "Les copies d'une constante deviennent la constante elle-même une fois les registres donnés, et un zéro est un xor sur x86 : le code de tests/c 1,3 % plus petit sur i686."
       "Sur AArch64, ldp et stp, des chargements et rangements qui mettent à jour leur base, tbz et cbz, les immédiats de masques et madd : un pas d'un n-body de 539 à 458 instructions (clang 430), le crible de 4,31 à 3,23 millions (clang 2,52), 8,2 % de code en moins."
       "ryvex cc lit le C23 (-std=c23) : constexpr, auto, nullptr, [[attributs]], _BitInt jusqu'à 64 bits, #embed ; -S écrit le module de l'IR."
+      "Sur ARMv7, les comparaisons refaites avant chaque branche et les constantes flottantes par vmov ou une réserve : 549 instructions par pas d'un n-body (clang 548) ; sur i686, des opérandes mémoire avec immédiats, 3,8 % de code en moins."
+      "lsr pèse une adresse comme la cible la calcule : sorting.c, 18 à 22 % d'instructions en moins sur RISC-V 64, LoongArch64 et MIPS64 ; bounds lit nsw, et les boucles C vérifiées exécutent 11 à 21 % d'instructions en moins."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1110,6 +1114,8 @@ es = {
       "Las copias de una constante pasan a ser la propia constante una vez asignados los registros, y un cero es un xor en x86: el código de tests/c un 1,3 % más pequeño en i686."
       "En AArch64, ldp y stp, cargas y almacenamientos que actualizan su base, tbz y cbz, inmediatos de máscara y madd: un paso de un n-body de 539 a 458 instrucciones (clang 430), la criba de 4,31 a 3,23 millones (clang 2,52), un 8,2 % menos de código."
       "ryvex cc lee C23 (-std=c23): constexpr, auto, nullptr, [[atributos]], _BitInt hasta 64 bits, #embed; -S escribe el módulo del IR."
+      "En ARMv7, las comparaciones se repiten antes de cada rama y las constantes flotantes van por vmov o una reserva: 549 instrucciones por paso de un n-body (clang 548); en i686, operandos de memoria con inmediatos, un 3,8 % menos de código."
+      "lsr pesa una dirección como la calcula el objetivo: sorting.c, entre un 18 y un 22 % menos de instrucciones en RISC-V 64, LoongArch64 y MIPS64; bounds lee nsw, y los bucles de C comprobados ejecutan entre un 11 y un 21 % menos de instrucciones."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
