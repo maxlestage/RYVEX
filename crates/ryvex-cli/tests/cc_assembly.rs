@@ -261,12 +261,15 @@ fn differences(c: &[u8], s: &[u8]) -> Vec<String> {
     let (c, s) = (normalize(&ce), normalize(&se));
     let machine = ce.machine;
     let mut out = vec![];
-    // The flags an assembler takes from its command line, not from the
-    // file: those of the floats of ARM, of the compressed instructions of
-    // RISC-V.
+    // The flags an assembler takes from its command line or its version,
+    // not from the file: those of the floats of ARM, of the compressed
+    // instructions of RISC-V, and EF_SPARC_SUN_US1, which the SPARC
+    // assembler of clang 21 sets for the UltraSPARC extensions and that of
+    // clang 18 does not.
     let ignored = match machine {
         listing::EM_ARM => 0x400,
         listing::EM_RISCV => 1,
+        listing::EM_SPARCV9 => 0x200,
         _ => 0,
     };
     if (c.flags | ignored) != (s.flags | ignored) || c.osabi != s.osabi {
