@@ -243,6 +243,8 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_macos() {
         return;
     }
     both_ways("int128.c", 120);
+    // `_BitInt` of 100 bits, the same way.
+    both_ways("bitint.c", 120);
 }
 
 /// The two sides of a file of `abi`, compiled by ryvex-c and by clang for

@@ -11,7 +11,9 @@
 //! ([`ryvex_codegen::int128`]): in memory the low one first, but on the
 //! big-endian targets. Its divisions and its conversions from and to
 //! floats call functions the module gets ([`Helper`], named
-//! `int128.udivmod`...), so that no library of a compiler is needed.
+//! `int128.udivmod`...), so that no library of a compiler is needed. A
+//! `_BitInt` of more than 64 bits is the same two words, extended again
+//! from its bits after each operation.
 //!
 //! A `long double` of 128 bits (the binary128 of IEEE 754, see
 //! [`Types::quad`]) is two `i64` values in the same way. Its sign and its
@@ -415,9 +417,9 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     // unless the declaration says its alignment with an attribute (clang
     // does the same; the name of a type aligned below its type does not
     // stop it), which may lower it ([`GlobalVar::align`]).
-    let named = unit.named_aligns.get(&g.name).copied().unwrap_or(0);
+    let named = unit.named_aligns.get(&g.name).copied().unwrap_or_default();
     let mut align = types.named_align(&g.ty, named).max(g.align).max(1);
-    let asked = g.align > 1 || g.align == 1 && named != 0;
+    let asked = g.align > 1 || g.align == 1 && !named.is_none();
     if g.ty.unqualified().is_array() && size >= 16 && !asked {
         align = align.max(types.large_array_align);
     }
@@ -1337,6 +1339,15 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// [`FnGen::bitint`] of the two words of an integer of more than 64
+    /// bits.
+    fn bitint_wide(&mut self, p: Pair, ty: &Type) -> Pair {
+        let Type::Int(IntKind::BitInt(n @ 65..128), signed) = *ty else { return p };
+        let by = self.iconst(T::I64, i64::from(128 - n));
+        let up = self.bin(IrBin::Shl, p.hi, by);
+        Pair::new(p.lo, self.bin(if signed { IrBin::AShr } else { IrBin::LShr }, up, by))
+    }
+
     /// [`FnGen::conv`] to the storage of the type.
     fn conv_storage(&mut self, v: Value, from: &Type, to: &Type) -> Value {
         if to.is_void() || from == to {
@@ -1431,20 +1442,29 @@ impl<'a> FnGen<'a> {
         tmp
     }
 
-    /// The words of an `__int128` value, wherever it is.
-    fn as_wide(&mut self, v: RV, loc: Loc) -> Result<Pair> {
+    /// The words of a value of type `ty`, an `__int128` or another of two
+    /// words, wherever it is.
+    fn as_wide(&mut self, v: RV, ty: &Type, loc: Loc) -> Result<Pair> {
         match v {
             RV::Wide(p) => Ok(p),
             RV::Mem(a) => {
-                Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 }))
+                let at = LV { base: a, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
+                Ok(self.load_wide_of(at, ty))
             }
             _ => err(loc, "internal error: expected an __int128"),
         }
     }
 
+    /// [`FnGen::load_wide`] of a value of type `ty`: a `_BitInt` is extended
+    /// from its bits.
+    fn load_wide_of(&mut self, lv: LV, ty: &Type) -> Pair {
+        let p = self.load_wide(lv);
+        self.bitint_wide(p, ty)
+    }
+
     fn wide(&mut self, e: &Expr) -> Result<Pair> {
         let v = self.expr(e)?;
-        self.as_wide(v, e.loc)
+        self.as_wide(v, &e.ty, e.loc)
     }
 
     /// Calls a function for `__int128`, which the module gets.
@@ -1472,25 +1492,30 @@ impl<'a> FnGen<'a> {
         if fq || tq {
             return self.convert_quad(v, from, to, loc);
         }
-        match (from.is_int128(), to.is_int128()) {
+        match (from.is_wide_int(), to.is_wide_int()) {
             (false, false) => Ok(match v {
                 RV::Val(x) => RV::Val(self.conv(x, from, to)),
                 other => other,
             }),
-            (true, true) => Ok(RV::Wide(self.as_wide(v, loc)?)),
+            (true, true) => {
+                let p = self.as_wide(v, from, loc)?;
+                Ok(RV::Wide(if from == to { p } else { self.bitint_wide(p, to) }))
+            }
             (false, true) => {
                 let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
                 if from.is_float() {
                     let x = self.cast_ir(CastOp::FExt, x, T::F64);
                     let unsigned = self.iconst(T::I32, i64::from(!to.is_signed()));
-                    return Ok(RV::Wide(self.call_helper_pair(Helper::FromF64, vec![x, unsigned])));
+                    let p = self.call_helper_pair(Helper::FromF64, vec![x, unsigned]);
+                    return Ok(RV::Wide(self.bitint_wide(p, to)));
                 }
                 let signed = from.is_signed();
                 let x = self.resize(x, T::I64, signed);
-                Ok(RV::Wide(int128::extend(self, x, signed)))
+                let p = int128::extend(self, x, signed);
+                Ok(RV::Wide(self.bitint_wide(p, to)))
             }
             (true, false) => {
-                let p = self.as_wide(v, loc)?;
+                let p = self.as_wide(v, from, loc)?;
                 if to.is_bool() {
                     return Ok(RV::Val(int128::nonzero(self, p)));
                 }
@@ -1499,7 +1524,8 @@ impl<'a> FnGen<'a> {
                     let (h, t) = if vt(to) == T::F32 { (Helper::ToF32, T::F32) } else { (Helper::ToF64, T::F64) };
                     return Ok(RV::Val(self.call_helper(h, vec![p.lo, p.hi, unsigned], t)));
                 }
-                Ok(RV::Val(self.resize(p.lo, vt(to), false)))
+                let x = self.resize(p.lo, vt(to), false);
+                Ok(RV::Val(self.bitint(x, to)))
             }
         }
     }
@@ -1750,45 +1776,158 @@ impl<'a> FnGen<'a> {
         Pair::new(p.lo, self.bin(IrBin::And, p.hi, m))
     }
 
-    /// `isnan`, `isunordered`, `isinf` and `isfinite` of `long double` of
-    /// 128 bits, from their bits: an `int`.
-    fn quad_class(&mut self, op: Builtin, args: &[Expr]) -> Result<Value> {
-        let mut vals = vec![];
-        for a in args {
-            vals.push(self.wide(a)?);
-        }
+    /// Whether a `long double` of 128 bits is of a class, read in its bits:
+    /// an `i8`.
+    fn quad_is(&mut self, p: Pair, class: FloatClass) -> Value {
         if self.types.x87 {
-            return Ok(self.x87_class(op, &vals));
+            return self.x87_is(p, class);
         }
         let inf = self.iconst(T::I64, 0x7fff_0000_0000_0000);
         let m = self.iconst(T::I64, i64::MAX);
-        let class = |g: &mut Self, p: Pair, cond: ICond| {
-            // The magnitude against that of an infinity: above for a NaN.
-            let hi = g.bin(IrBin::And, p.hi, m);
-            let z = g.iconst(T::I64, 0);
-            let lo_set = g.icmp(ICond::Ne, p.lo, z);
-            let lo_set = g.cast_ir(CastOp::Zext, lo_set, T::I64);
-            let hi = g.bin(IrBin::Or, hi, lo_set);
-            g.icmp(cond, hi, inf)
-        };
-        let c = match op {
-            Builtin::Unordered => {
-                let a = class(self, vals[0], ICond::Ugt);
-                let b = class(self, vals[1], ICond::Ugt);
-                self.bin(IrBin::Or, a, b)
+        let zero = self.iconst(T::I64, 0);
+        match class {
+            FloatClass::Negative => self.icmp(ICond::Slt, p.hi, zero),
+            FloatClass::Nan => {
+                // The magnitude above that of an infinity.
+                let hi = self.bin(IrBin::And, p.hi, m);
+                let lo_set = self.icmp(ICond::Ne, p.lo, zero);
+                let lo_set = self.cast_ir(CastOp::Zext, lo_set, T::I64);
+                let hi = self.bin(IrBin::Or, hi, lo_set);
+                self.icmp(ICond::Ugt, hi, inf)
             }
-            Builtin::IsInf => {
-                // An infinity has no bit of its fraction set.
-                let hi = self.bin(IrBin::And, vals[0].hi, m);
+            FloatClass::Infinite => {
+                // No bit of its fraction set.
+                let hi = self.bin(IrBin::And, p.hi, m);
                 let a = self.icmp(ICond::Eq, hi, inf);
-                let z = self.iconst(T::I64, 0);
-                let b = self.icmp(ICond::Eq, vals[0].lo, z);
+                let b = self.icmp(ICond::Eq, p.lo, zero);
                 self.bin(IrBin::And, a, b)
             }
-            _ => {
-                let hi = self.bin(IrBin::And, vals[0].hi, inf);
-                self.icmp(ICond::Ne, hi, inf)
+            FloatClass::Zero => {
+                let hi = self.bin(IrBin::And, p.hi, m);
+                let any = self.bin(IrBin::Or, hi, p.lo);
+                self.icmp(ICond::Eq, any, zero)
             }
+            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => {
+                let e = self.bin(IrBin::And, p.hi, inf);
+                self.exponent_is(p, e, inf, class)
+            }
+        }
+    }
+
+    /// Whether a `long double` whose exponent bits are `e`, `top` when all
+    /// are set, is finite, normal or subnormal: an `i8`.
+    fn exponent_is(&mut self, p: Pair, e: Value, top: Value, class: FloatClass) -> Value {
+        let zero = self.iconst(T::I64, 0);
+        if class == FloatClass::Subnormal {
+            let least = self.icmp(ICond::Eq, e, zero);
+            let any = self.quad_nonzero(p);
+            return self.bin(IrBin::And, least, any);
+        }
+        let finite = self.icmp(ICond::Ne, e, top);
+        if class == FloatClass::Finite {
+            return finite;
+        }
+        let above = self.icmp(ICond::Ne, e, zero);
+        self.bin(IrBin::And, finite, above)
+    }
+
+    /// Whether a float is of a class: an `i8`.
+    fn float_is(&mut self, x: &RV, class: FloatClass, loc: Loc) -> Result<Value> {
+        let x = match *x {
+            RV::Val(x) => x,
+            RV::Wide(p) => return Ok(self.quad_is(p, class)),
+            _ => return err(loc, "internal error: expected a scalar value"),
+        };
+        let t = self.ty(x);
+        // The least normal number of the type.
+        let least = if t == T::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
+        Ok(match class {
+            FloatClass::Nan => self.fcmp(FCond::Ne, x, x),
+            FloatClass::Infinite | FloatClass::Finite => {
+                let a = self.fabs(x);
+                let inf = self.fconst(t, f64::INFINITY);
+                self.fcmp(if class == FloatClass::Infinite { FCond::Eq } else { FCond::Lt }, a, inf)
+            }
+            FloatClass::Normal => {
+                let a = self.fabs(x);
+                let least = self.fconst(t, least);
+                let above = self.fcmp(FCond::Ge, a, least);
+                let inf = self.fconst(t, f64::INFINITY);
+                let finite = self.fcmp(FCond::Lt, a, inf);
+                self.bin(IrBin::And, above, finite)
+            }
+            FloatClass::Subnormal => {
+                let a = self.fabs(x);
+                let least = self.fconst(t, least);
+                let below = self.fcmp(FCond::Lt, a, least);
+                let zero = self.fconst(t, 0.0);
+                let any = self.fcmp(FCond::Ne, a, zero);
+                self.bin(IrBin::And, below, any)
+            }
+            FloatClass::Zero => {
+                let zero = self.fconst(t, 0.0);
+                self.fcmp(FCond::Eq, x, zero)
+            }
+            FloatClass::Negative => {
+                let it = if t == T::F32 { T::I32 } else { T::I64 };
+                let bits = self.cast_ir(CastOp::Bitcast, x, it);
+                let zero = self.iconst(it, 0);
+                self.icmp(ICond::Slt, bits, zero)
+            }
+        })
+    }
+
+    /// The builtins that tell the class of a float, of every floating type:
+    /// an `int`.
+    fn classify(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
+        let mut vals = vec![];
+        for a in args {
+            vals.push(if self.types.is_quad(&a.ty) { RV::Wide(self.wide(a)?) } else { RV::Val(self.rval(a)?) });
+        }
+        let c = match op {
+            Builtin::Unordered => {
+                let a = self.float_is(&vals[0], FloatClass::Nan, loc)?;
+                let b = self.float_is(&vals[1], FloatClass::Nan, loc)?;
+                self.bin(IrBin::Or, a, b)
+            }
+            Builtin::LessGreater => {
+                let (below, above) = match (&vals[0], &vals[1]) {
+                    (&RV::Wide(x), &RV::Wide(y)) => {
+                        (self.quad_compare(ast::BinOp::Lt, x, y), self.quad_compare(ast::BinOp::Gt, x, y))
+                    }
+                    (&RV::Val(x), &RV::Val(y)) => (self.fcmp(FCond::Lt, x, y), self.fcmp(FCond::Gt, x, y)),
+                    _ => return err(loc, "internal error: two operands of two types"),
+                };
+                self.bin(IrBin::Or, below, above)
+            }
+            Builtin::Is(class) => self.float_is(&vals[0], class, loc)?,
+            Builtin::IsInfSign => {
+                let inf = self.float_is(&vals[0], FloatClass::Infinite, loc)?;
+                let neg = self.float_is(&vals[0], FloatClass::Negative, loc)?;
+                let (one, minus, zero) = (self.iconst(T::I32, 1), self.iconst(T::I32, -1), self.iconst(T::I32, 0));
+                let sign = self.select(neg, minus, one);
+                return Ok(self.select(inf, sign, zero));
+            }
+            Builtin::FpClassify => {
+                let mut of = vec![];
+                for v in &vals[1..] {
+                    let RV::Val(v) = *v else { return err(loc, "internal error: expected a scalar value") };
+                    of.push(v);
+                }
+                let [nan, inf, normal, subnormal, zero] = of[..] else { unreachable!("five values") };
+                let mut out = subnormal;
+                for (class, v) in [
+                    (FloatClass::Normal, normal),
+                    (FloatClass::Zero, zero),
+                    (FloatClass::Infinite, inf),
+                    (FloatClass::Nan, nan),
+                ] {
+                    let c = self.float_is(&vals[0], class, loc)?;
+                    out = self.select(c, v, out);
+                }
+                return Ok(out);
+            }
+            _ => return err(loc, "internal error: not a class of floats"),
         };
         Ok(self.resize(c, T::I32, false))
     }
@@ -1797,14 +1936,14 @@ impl<'a> FnGen<'a> {
     fn convert_quad(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
         let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
         if fq && tq {
-            return Ok(RV::Wide(self.as_wide(v, loc)?));
+            return Ok(RV::Wide(self.as_wide(v, from, loc)?));
         }
         if self.types.x87 {
             return self.convert_x87(v, from, to, loc);
         }
         if tq {
-            if from.is_int128() {
-                let p = self.as_wide(v, loc)?;
+            if from.is_wide_int() {
+                let p = self.as_wide(v, from, loc)?;
                 let name = if from.is_signed() { "__floattitf" } else { "__floatuntitf" };
                 if self.conv == Conv::S390x {
                     // Both by address.
@@ -1848,11 +1987,11 @@ impl<'a> FnGen<'a> {
             };
             return Ok(RV::Wide(p));
         }
-        let p = self.as_wide(v, loc)?;
+        let p = self.as_wide(v, from, loc)?;
         if to.is_bool() {
             return Ok(RV::Val(self.quad_nonzero(p)));
         }
-        if to.is_int128() {
+        if to.is_wide_int() {
             let name = if to.is_signed() { "__fixtfti" } else { "__fixunstfti" };
             if self.conv == Conv::S390x {
                 // Both by address: the `__int128` written at the address
@@ -1861,7 +2000,8 @@ impl<'a> FnGen<'a> {
                 return Ok(RV::Wide(self.call_qp_giving(name, vec![a])));
             }
             let args = self.quad_args(p);
-            return Ok(RV::Wide(self.call_giving_int128(name, args, &[0])));
+            let r = self.call_giving_int128(name, args, &[0]);
+            return Ok(RV::Wide(self.bitint_wide(r, to)));
         }
         let want = vt(to);
         // AArch64: clang converts to an unsigned type narrower than `int`
@@ -1928,49 +2068,40 @@ impl<'a> FnGen<'a> {
         tmp
     }
 
-    /// `isnan` (`isunordered`), `isinf` and `isfinite` of `long double` of
-    /// x87, from their bits: an `int`. The exponent all ones is an infinity
-    /// when the significand is its integer bit alone, else a NaN (or an
-    /// encoding x87 takes for one).
-    fn x87_class(&mut self, op: Builtin, vals: &[Pair]) -> Value {
-        let class = |g: &mut Self, p: Pair| {
-            let m = g.iconst(T::I64, 0x7fff);
-            let e = g.bin(IrBin::And, p.hi, m);
-            let top = g.icmp(ICond::Eq, e, m);
-            let integer = g.iconst(T::I64, i64::MIN);
-            let bare = g.icmp(ICond::Eq, p.lo, integer);
-            (top, bare)
-        };
-        let nan = |g: &mut Self, p: Pair| {
-            let (top, bare) = class(g, p);
-            let one = g.iconst(T::I8, 1);
-            let not_bare = g.bin(IrBin::Xor, bare, one);
-            g.bin(IrBin::And, top, not_bare)
-        };
-        let c = match op {
-            Builtin::Unordered => {
-                let a = nan(self, vals[0]);
-                let b = nan(self, vals[1]);
-                self.bin(IrBin::Or, a, b)
+    /// Whether a `long double` of x87 is of a class, read in its bits: an
+    /// `i8`. The exponent all ones is an infinity when the significand is
+    /// its integer bit alone, else a NaN (or an encoding x87 takes for one).
+    fn x87_is(&mut self, p: Pair, class: FloatClass) -> Value {
+        let m = self.iconst(T::I64, 0x7fff);
+        let e = self.bin(IrBin::And, p.hi, m);
+        match class {
+            FloatClass::Negative => {
+                let sign = self.iconst(T::I64, 0x8000);
+                let sign = self.bin(IrBin::And, p.hi, sign);
+                let zero = self.iconst(T::I64, 0);
+                self.icmp(ICond::Ne, sign, zero)
             }
-            Builtin::IsInf => {
-                let (top, bare) = class(self, vals[0]);
+            FloatClass::Nan | FloatClass::Infinite => {
+                let top = self.icmp(ICond::Eq, e, m);
+                let integer = self.iconst(T::I64, i64::MIN);
+                let cond = if class == FloatClass::Nan { ICond::Ne } else { ICond::Eq };
+                let bare = self.icmp(cond, p.lo, integer);
                 self.bin(IrBin::And, top, bare)
             }
-            _ => {
-                let (top, _) = class(self, vals[0]);
+            FloatClass::Zero => {
+                let any = self.quad_nonzero(p);
                 let one = self.iconst(T::I8, 1);
-                self.bin(IrBin::Xor, top, one)
+                self.bin(IrBin::Xor, any, one)
             }
-        };
-        self.resize(c, T::I32, false)
+            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => self.exponent_is(p, e, m, class),
+        }
     }
 
     /// A conversion from or to a `long double` of x87.
     fn convert_x87(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
         if self.types.is_quad(to) {
-            if from.is_int128() {
-                let p = self.as_wide(v, loc)?;
+            if from.is_wide_int() {
+                let p = self.as_wide(v, from, loc)?;
                 let name = if from.is_signed() { "__floattixf" } else { "__floatuntixf" };
                 self.push(Inst::Call(name.into(), vec![p.lo, p.hi], false), None);
                 return Ok(RV::Mem(self.x87_result()));
@@ -1993,11 +2124,11 @@ impl<'a> FnGen<'a> {
             let a = self.spill_scalar(x);
             return Ok(RV::Wide(self.x87_giving(op, vec![a])));
         }
-        let p = self.as_wide(v, loc)?;
+        let p = self.as_wide(v, from, loc)?;
         if to.is_bool() {
             return Ok(RV::Val(self.quad_nonzero(p)));
         }
-        if to.is_int128() {
+        if to.is_wide_int() {
             // The value on the stack, after six values that fill the
             // integer registers; the result in rax and rdx.
             let name = if to.is_signed() { "__fixxfti" } else { "__fixunsxfti" };
@@ -2005,7 +2136,7 @@ impl<'a> FnGen<'a> {
             args.extend([p.lo, p.hi]);
             let lo = self.push(Inst::Call(name.into(), args, false), Some(T::I64));
             let hi = self.push(Inst::Result(lo, 1), Some(T::I64));
-            return Ok(RV::Wide(Pair::new(lo, hi)));
+            return Ok(RV::Wide(self.bitint_wide(Pair::new(lo, hi), to)));
         }
         let want = vt(to);
         // An `unsigned` through a `long long`, a narrower integer through
@@ -2025,10 +2156,12 @@ impl<'a> FnGen<'a> {
         Ok(RV::Val(if t.is_float() { r } else { self.resize(r, want, to.is_signed()) }))
     }
 
-    /// An arithmetic operation on `__int128` operands: a shift by the low
-    /// word of the count, a division by a function of the module.
-    fn arith_wide(&mut self, op: ast::BinOp, x: Pair, y: Pair, signed: bool) -> Pair {
-        match op {
+    /// An arithmetic operation on operands of type `ty`, `__int128` or
+    /// another integer of two words: a shift by the low word of the count, a
+    /// division by a function of the module.
+    fn arith_wide(&mut self, op: ast::BinOp, x: Pair, y: Pair, ty: &Type) -> Pair {
+        let signed = ty.is_signed();
+        let r = match op {
             ast::BinOp::Add => int128::add(self, x, y),
             ast::BinOp::Sub => int128::sub(self, x, y),
             ast::BinOp::Mul => int128::mul(self, x, y),
@@ -2043,19 +2176,20 @@ impl<'a> FnGen<'a> {
                 self.call_helper_pair(h, vec![x.lo, x.hi, y.lo, y.hi, rem])
             }
             _ => unreachable!("comparisons are handled apart"),
-        }
+        };
+        self.bitint_wide(r, ty)
     }
 
     /// An arithmetic operation on operands of the C type `ty`, `__int128`
     /// or not.
     fn arith_rv(&mut self, op: ast::BinOp, x: RV, y: RV, ty: &Type, loc: Loc) -> Result<RV> {
         if self.types.is_quad(ty) {
-            let (a, b) = (self.as_wide(x, loc)?, self.as_wide(y, loc)?);
+            let (a, b) = (self.as_wide(x, ty, loc)?, self.as_wide(y, ty, loc)?);
             return Ok(RV::Wide(self.quad_arith(op, a, b)));
         }
-        if ty.is_int128() {
-            let (a, b) = (self.as_wide(x, loc)?, self.as_wide(y, loc)?);
-            return Ok(RV::Wide(self.arith_wide(op, a, b, ty.is_signed())));
+        if ty.is_wide_int() {
+            let (a, b) = (self.as_wide(x, ty, loc)?, self.as_wide(y, ty, loc)?);
+            return Ok(RV::Wide(self.arith_wide(op, a, b, ty)));
         }
         match (x, y) {
             (RV::Val(a), RV::Val(b)) => Ok(RV::Val(self.arith_c(op, a, b, ty))),
@@ -2328,7 +2462,7 @@ impl<'a> FnGen<'a> {
                 Class::Pieces(ps) => {
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
-                    let places = if lty.is_int128() || abi::even_pair(&lty, self.conv, self.types) {
+                    let places = if abi::as_int128(&lty, self.conv) || abi::even_pair(&lty, self.conv, self.types) {
                         Some(slots.int128().to_vec())
                     } else if let [t] = kinds[..] {
                         Some(vec![slots.scalar(t)])
@@ -2603,10 +2737,10 @@ impl<'a> FnGen<'a> {
                 let end = self.new_block();
                 let blocks: Vec<Block> = cases.iter().map(|_| self.func.add_block()).collect();
                 let default = if *has_default { Some(self.new_block()) } else { None };
-                // An `__int128`: its cases are those of its low word, when
+                // An `__int128` (or a `_BitInt` as wide): its cases are those of its low word, when
                 // the high one is the extension of its sign (the parser
                 // refuses the others).
-                let wide = e.ty.is_int128();
+                let wide = e.ty.is_wide_int();
                 let v = if wide {
                     let p = self.wide(e)?;
                     let c63 = self.iconst(T::I64, 63);
@@ -3048,7 +3182,7 @@ impl<'a> FnGen<'a> {
                 let c = if self.types.is_quad(&e.ty) {
                     let p = self.wide(e)?;
                     self.quad_nonzero(p)
-                } else if e.ty.is_int128() {
+                } else if e.ty.is_wide_int() {
                     let p = self.wide(e)?;
                     int128::nonzero(self, p)
                 } else {
@@ -3067,7 +3201,7 @@ impl<'a> FnGen<'a> {
             let y = self.wide(b)?;
             return Ok(self.quad_compare(op, x, y));
         }
-        if a.ty.is_int128() {
+        if a.ty.is_wide_int() {
             let x = self.wide(a)?;
             let y = self.wide(b)?;
             return Ok(int128::cmp(self, icond(op, a.ty.is_signed()), x, y));
@@ -3141,24 +3275,32 @@ impl<'a> FnGen<'a> {
     /// name ([`Types::named_align`]).
     fn lv_align(&self, e: &Expr) -> u64 {
         match &e.kind {
-            ExprKind::Local(id) => self.types.named_align(&e.ty, self.def.locals[*id as usize].named_align),
+            ExprKind::Local(id) | ExprKind::CompoundLocal(id, _) => {
+                self.types.named_align(&e.ty, self.def.locals[*id as usize].named_align)
+            }
             ExprKind::Global(sym) => {
-                self.types.named_align(&e.ty, self.unit.named_aligns.get(sym).copied().unwrap_or(0))
+                self.types.named_align(&e.ty, self.unit.named_aligns.get(sym).copied().unwrap_or_default())
             }
             ExprKind::Member(b, f) => match f.offset {
                 0 => self.lv_align(b),
                 off => self.lv_align(b).min(1 << off.trailing_zeros()),
             },
-            // Through a pointer to a type named with a lower alignment.
-            ExprKind::Deref(p) if let Some(a) = p.ty.pointee_align() => self.types.align(&e.ty).min(a as u64),
-            ExprKind::Deref(p) => match &p.kind {
-                ExprKind::PtrAdd(a, _, _) if let ExprKind::Decay(array) = &a.kind => {
-                    self.lv_align(array).min(self.types.align(&e.ty))
-                }
-                ExprKind::Decay(array) => self.lv_align(array).min(self.types.align(&e.ty)),
-                _ => self.types.align(&e.ty),
-            },
+            ExprKind::Deref(p) => self.pointee_align(p).min(self.types.align(&e.ty)),
             _ => self.types.align(&e.ty),
+        }
+    }
+
+    /// The alignment known of what a pointer points to, as large as any
+    /// when it is that of its type: that of an array it moves in, or that
+    /// of the name of a type it points to.
+    fn pointee_align(&self, p: &Expr) -> u64 {
+        if let Some(a) = p.ty.pointee_align() {
+            return a.into();
+        }
+        match &p.kind {
+            ExprKind::PtrAdd(a, _, _) => self.pointee_align(a),
+            ExprKind::Decay(array) if array.ty.is_array() => self.lv_align(array),
+            _ => u64::MAX,
         }
     }
 
@@ -3295,7 +3437,7 @@ impl<'a> FnGen<'a> {
     fn expr_wide(&mut self, e: &Expr) -> Result<Option<RV>> {
         let ty = &e.ty;
         let quad = self.types.is_quad(ty);
-        let wide = quad || ty.is_int128();
+        let wide = quad || ty.is_wide_int();
         Ok(Some(match &e.kind {
             ExprKind::Int(v) if wide => RV::Wide(int128::constant(self, *v)),
             ExprKind::Quad(q) => RV::Wide(self.quad_const(*q)),
@@ -3311,7 +3453,7 @@ impl<'a> FnGen<'a> {
                 if wide =>
             {
                 let lv = self.lvalue(e)?;
-                RV::Wide(self.load_wide(lv))
+                RV::Wide(self.load_wide_of(lv, ty))
             }
             ExprKind::Unary(op, x) if self.types.is_quad(&x.ty) => {
                 let p = self.wide(x)?;
@@ -3326,11 +3468,13 @@ impl<'a> FnGen<'a> {
                     UnOp::BitNot => return err(e.loc, "internal error: '~' on a float"),
                 }
             }
-            ExprKind::Unary(op, x) if x.ty.is_int128() => {
+            ExprKind::Unary(op, x) if x.ty.is_wide_int() => {
                 let p = self.wide(x)?;
                 match op {
-                    UnOp::Neg => RV::Wide(int128::neg(self, p)),
-                    UnOp::BitNot => RV::Wide(int128::not(self, p)),
+                    UnOp::Neg | UnOp::BitNot => {
+                        let r = if *op == UnOp::Neg { int128::neg(self, p) } else { int128::not(self, p) };
+                        RV::Wide(self.bitint_wide(r, ty))
+                    }
                     UnOp::LogNot => {
                         let c = int128::nonzero(self, p);
                         let one = self.iconst(T::I8, 1);
@@ -3349,7 +3493,7 @@ impl<'a> FnGen<'a> {
                 if self.types.is_quad(&a.ty) {
                     RV::Wide(self.quad_arith(*op, x, y))
                 } else {
-                    RV::Wide(self.arith_wide(*op, x, y, a.ty.is_signed()))
+                    RV::Wide(self.arith_wide(*op, x, y, &a.ty))
                 }
             }
             ExprKind::Assign(l, r) if wide => {
@@ -3361,7 +3505,7 @@ impl<'a> FnGen<'a> {
             ExprKind::CompoundAssign(op, l, r, comp, _) if wide || self.types.is_pair(comp) => {
                 let rv = self.expr(r)?;
                 let lv = self.lvalue(l)?;
-                let old = if wide { RV::Wide(self.load_wide(lv)) } else { RV::Val(self.load_lv(lv, ty)) };
+                let old = if wide { RV::Wide(self.load_wide_of(lv, ty)) } else { RV::Val(self.load_lv(lv, ty)) };
                 let o = self.convert(old, ty, comp, e.loc)?;
                 let res = self.arith_rv(*op, o, rv, comp, e.loc)?;
                 match self.convert(res, comp, ty, e.loc)? {
@@ -3378,14 +3522,15 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::IncDec(prefix, inc, x, _) if wide => {
                 let lv = self.lvalue(x)?;
-                let old = self.load_wide(lv);
+                let old = self.load_wide_of(lv, ty);
                 let new = if quad {
                     let one = crate::quad::parse("1", self.types.ld_format()).expect("a number");
                     let one = self.quad_const(one);
                     self.quad_arith(if *inc { ast::BinOp::Add } else { ast::BinOp::Sub }, old, one)
                 } else {
                     let one = int128::constant(self, 1);
-                    if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) }
+                    let new = if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) };
+                    self.bitint_wide(new, ty)
                 };
                 self.store_wide(new, lv);
                 RV::Wide(if *prefix { new } else { old })
@@ -3418,11 +3563,6 @@ impl<'a> FnGen<'a> {
             ExprKind::Builtin(Builtin::Fabs, args) if quad => {
                 let p = self.wide(&args[0])?;
                 RV::Wide(self.quad_abs(p))
-            }
-            ExprKind::Builtin(op @ (Builtin::Unordered | Builtin::IsInf | Builtin::IsFinite), args)
-                if self.types.is_quad(&args[0].ty) =>
-            {
-                RV::Val(self.quad_class(*op, args)?)
             }
             _ => return Ok(None),
         }))
@@ -3608,7 +3748,7 @@ impl<'a> FnGen<'a> {
             ast::BinOp::Shr => IrBin::LShr,
             _ => return Ok(None),
         };
-        if elem.is_float() || !n.ty.is_integer() || n.ty.is_int128() {
+        if elem.is_float() || !n.ty.is_integer() || n.ty.is_wide_int() {
             return Ok(None);
         }
         let x = self.mem(a)?;
@@ -3912,8 +4052,8 @@ impl<'a> FnGen<'a> {
             ExprKind::Cast(x) if x.ty.is_vector() && !ty.is_void() => {
                 let src = self.mem(x)?;
                 let at = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
-                if ty.is_int128() {
-                    RV::Wide(self.load_wide(at))
+                if ty.is_wide_int() {
+                    RV::Wide(self.load_wide_of(at, ty))
                 } else if self.short_vector(&x.ty) && vt(ty) == T::I64 {
                     let d = self.load(T::F64, src, 0);
                     RV::Val(self.cast_ir(CastOp::Bitcast, d, vt(ty)))
@@ -4288,7 +4428,7 @@ impl<'a> FnGen<'a> {
                 self.term(Term::Trap);
                 RV::None
             }
-            ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, ty)?),
+            ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, e.loc)?),
             ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) => {
                 return err(e.loc, "internal error: a vector operation not lowered");
             }
@@ -4331,9 +4471,13 @@ impl<'a> FnGen<'a> {
         self.resize(x, t, false)
     }
 
-    fn builtin(&mut self, op: Builtin, args: &[Expr], ty: &Type) -> Result<Value> {
-        if let Builtin::Overflow(op) = op {
-            return self.overflow(op, args);
+    fn builtin(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
+        match op {
+            Builtin::Overflow(op) => return self.overflow(op, args),
+            Builtin::Unordered | Builtin::LessGreater | Builtin::Is(_) | Builtin::IsInfSign | Builtin::FpClassify => {
+                return self.classify(op, args, loc);
+            }
+            _ => {}
         }
         let vals = args.iter().map(|a| self.rval(a)).collect::<Result<Vec<_>>>()?;
         let x = vals[0];
@@ -4399,20 +4543,12 @@ impl<'a> FnGen<'a> {
                 acc
             }
             Builtin::Fabs => self.fabs(x),
-            Builtin::Unordered => {
-                let a = self.fcmp(FCond::Ne, x, x);
-                let b = self.fcmp(FCond::Ne, vals[1], vals[1]);
-                let c = self.bin(IrBin::Or, a, b);
-                self.resize(c, vt(ty), false)
-            }
-            Builtin::IsInf | Builtin::IsFinite => {
-                let a = self.fabs(x);
-                let inf = self.fconst(t, f64::INFINITY);
-                let c = if op == Builtin::IsInf { FCond::Eq } else { FCond::Lt };
-                let c = self.fcmp(c, a, inf);
-                self.resize(c, vt(ty), false)
-            }
-            Builtin::Overflow(_) => unreachable!("handled above"),
+            Builtin::Overflow(_)
+            | Builtin::Unordered
+            | Builtin::LessGreater
+            | Builtin::Is(_)
+            | Builtin::IsInfSign
+            | Builtin::FpClassify => unreachable!("handled above"),
         })
     }
 
@@ -5440,7 +5576,9 @@ impl<'a> FnGen<'a> {
                         placed.push((x, Slot::Stack(first + k)));
                     }
                 }
-                (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() || abi::even_pair(t, self.conv, self.types) => {
+                (Class::Pieces(ps), RV::Mem(src))
+                    if abi::as_int128(t, self.conv) || abi::even_pair(t, self.conv, self.types) =>
+                {
                     for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
                         let x = self.load_piece(pt, *src, off as i64, self.types.align(t));
                         placed.push((x, s));
@@ -5456,8 +5594,12 @@ impl<'a> FnGen<'a> {
                     let tmp = self.slot(size.next_multiple_of(8), 8);
                     self.copy_typed(tmp, *src, t);
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
-                    // One piece is placed as a scalar is.
-                    let places = if let [t] = kinds[..] { Some(vec![slots.scalar(t)]) } else { slots.pieces(&kinds) };
+                    // One piece is placed as a scalar is, but one followed
+                    // by padding, whole on the stack.
+                    let places = match kinds[..] {
+                        [t] if size <= 8 => Some(vec![slots.scalar(t)]),
+                        _ => slots.pieces(&kinds),
+                    };
                     if let Some(places) = places {
                         for ((pt, off), s) in ps.into_iter().zip(places) {
                             let x = self.load_piece(pt, tmp, off as i64, 0);
@@ -5840,10 +5982,10 @@ impl<'a> FnGen<'a> {
         // AArch64 Linux: a structure of 16 bytes aligned to 16 by its
         // members is where an `__int128` is (clang's `va_arg` of Windows
         // reads one in the next two words).
-        if ty.is_int128() || self.conv == Conv::Aapcs64 && abi::even_pair(ty, self.conv, self.types) {
+        if abi::as_int128(ty, self.conv) || self.conv == Conv::Aapcs64 && abi::even_pair(ty, self.conv, self.types) {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
         }
-        if !ty.is_aggregate_value() {
+        if !ty.is_aggregate_value() && !ty.is_wide_bitint() {
             return self.va_arg_scalar(addr, ty).map(RV::Val);
         }
         // A structure, or a vector of 8 bytes or fewer: in its pieces. On
@@ -6010,7 +6152,7 @@ impl<'a> FnGen<'a> {
     fn va_arg_eightbytes(&mut self, addr: Value, ty: &Type, pieces: &[(T, u32)]) -> RV {
         let floats = pieces.iter().filter(|p| p.0.is_float()).count() as i64;
         let ints = pieces.len() as i64 - floats;
-        let whole = self.slot(8 * pieces.len() as u64, 8);
+        let whole = self.slot(self.size(ty).next_multiple_of(8), 8);
         let tmp = self.slot(8, 8);
         let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
         let gp = self.load(T::I32, addr, 0);

@@ -276,7 +276,9 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows_on_arm64() {
         return;
     }
     let checks = both_ways("int128.c", 120);
-    eprintln!("{checks} checks of __int128, each in both directions at -O0 and -O2");
+    // `_BitInt` of 100 bits, the same way.
+    let checks = checks + both_ways("bitint.c", 120);
+    eprintln!("{checks} checks of __int128 and _BitInt, each in both directions at -O0 and -O2");
 }
 
 /// The vectors of GCC (`vector_size`) with the convention of Windows on

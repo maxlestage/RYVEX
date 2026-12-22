@@ -3,7 +3,7 @@
 //! with static storage, which may also be addresses of objects and
 //! functions plus an offset.
 
-use crate::ast::{BinOp, Expr, ExprKind, UnOp};
+use crate::ast::{BinOp, Builtin, Expr, ExprKind, FloatClass, UnOp};
 use crate::quad;
 use crate::types::{Type, Types};
 use std::rc::Rc;
@@ -32,17 +32,16 @@ pub fn normalize(v: u128, t: &Type, types: &Types) -> u128 {
     if t.is_bool() {
         return (v != 0) as u128;
     }
-    let size = types.size(t);
     if !t.is_integer() {
         return v as u64 as u128;
     }
-    if size >= 16 || size == 0 {
-        return v;
-    }
     let bits = match t {
         Type::Int(crate::types::IntKind::BitInt(n), _) => u64::from(*n),
-        _ => size * 8,
+        _ => types.size(t) * 8,
     };
+    if bits >= 128 || bits == 0 {
+        return v;
+    }
     let masked = v & ((1u128 << bits) - 1);
     if t.is_signed() { (((masked << (128 - bits)) as i128) >> (128 - bits)) as u128 } else { masked }
 }
@@ -196,8 +195,42 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             }
         }
         ExprKind::Addr(x) | ExprKind::Decay(x) => address(x, types),
+        ExprKind::Builtin(op, args) => int(classify(*op, args, types)? as i128 as u128),
         _ => None,
     }
+}
+
+/// The value of a builtin that tells the class of a constant float, as
+/// clang folds them: `signbit(-1.0)` is a constant expression.
+fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
+    // The bits of an operand, and their format.
+    let bits = |e: &Expr| match eval(e, types)? {
+        Const::Float(f) if e.ty == Type::Float => Some((u128::from((f as f32).to_bits()), quad::SINGLE)),
+        Const::Float(f) => Some((u128::from(f.to_bits()), quad::DOUBLE)),
+        Const::Quad(q) => Some((q, types.ld_format())),
+        _ => None,
+    };
+    let is = |(b, f): (u128, quad::Format), class| quad::is(b, class, f);
+    Some(match op {
+        Builtin::Unordered => i64::from(is(bits(&args[0])?, FloatClass::Nan) || is(bits(&args[1])?, FloatClass::Nan)),
+        Builtin::LessGreater => {
+            let ((x, f), (y, _)) = (bits(&args[0])?, bits(&args[1])?);
+            i64::from(quad::compare(x, y, f).is_some_and(|o| o.is_ne()))
+        }
+        Builtin::Is(class) => i64::from(is(bits(&args[0])?, class)),
+        Builtin::IsInfSign => {
+            let x = bits(&args[0])?;
+            let sign = if is(x, FloatClass::Negative) { -1 } else { 1 };
+            if is(x, FloatClass::Infinite) { sign } else { 0 }
+        }
+        Builtin::FpClassify => {
+            let x = bits(&args[0])?;
+            let of =
+                [FloatClass::Nan, FloatClass::Infinite, FloatClass::Normal, FloatClass::Subnormal, FloatClass::Zero];
+            self::int(&args[1 + of.into_iter().position(|c| is(x, c))?], types)?
+        }
+        _ => return None,
+    })
 }
 
 /// Whether an integer constant expression is true; `None` for any other

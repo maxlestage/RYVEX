@@ -733,7 +733,7 @@ impl Parser {
             return Expr::int(1, INT, loc);
         }
         let e = self.rvalue(e);
-        let scalar = (e.ty.is_integer() && !e.ty.is_int128()) || e.ty.is_pointer();
+        let scalar = (e.ty.is_integer() && !e.ty.is_wide_int()) || e.ty.is_pointer();
         if has_side_effects(&e) || !scalar || self.fctx.is_none() {
             return Expr::int(0, INT, loc);
         }

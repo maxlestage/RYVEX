@@ -134,9 +134,10 @@ struct Program {
     std: &'static str,
 }
 
-/// The programs that compute with `__int128`, which the targets of 32 bits
-/// do not have: refused there (see `int128_is_refused_on_32_bit_targets`).
-const WIDE_ONLY: &[&str] = &["int128_arith", "llvm-int128"];
+/// The programs that compute with integers of more than 64 bits, `__int128`
+/// or `_BitInt`, which the targets of 32 bits do not have: refused there (see
+/// `int128_is_refused_on_32_bit_targets`).
+const WIDE_ONLY: &[&str] = &["int128_arith", "llvm-int128", "c23-bitint_wide"];
 
 fn programs() -> Vec<Program> {
     let only = std::env::var("RYVEX_C_ONLY").unwrap_or_default();

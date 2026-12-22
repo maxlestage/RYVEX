@@ -144,7 +144,7 @@ impl Parser {
             // The elements of a volatile array are volatile; those of an
             // array declared with the name of a type aligned below its type
             // are pointed to as that name ([`Type::Aligned`]).
-            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile || self.named_align_of(&e) != 0 => {
+            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile || !self.named_align_of(&e).is_none() => {
                 let below = self.types.named_below(elem, self.named_align_of(&e));
                 let ty = Type::ptr_to_aligned((**elem).clone(), e.volatile, below);
                 let loc = e.loc;
@@ -618,10 +618,10 @@ impl Parser {
         {
             let loc = self.loc();
             self.pos += 1;
-            let ty = self.type_name()?;
+            let (ty, named) = self.named_type_name()?;
             self.expect(")")?;
             if self.is("{") {
-                let lit = self.compound_literal(ty, loc)?;
+                let lit = self.compound_literal(ty, named, loc)?;
                 return self.postfix_ops(lit);
             }
             let e = self.cast_expr()?;
@@ -665,7 +665,9 @@ impl Parser {
         }
     }
 
-    fn compound_literal(&mut self, ty: Type, loc: Loc) -> Result<Expr> {
+    /// A compound literal, from its braces: an object of the type `ty`,
+    /// aligned as the name of its type says (`named`).
+    fn compound_literal(&mut self, ty: Type, named: NamedAlign, loc: Loc) -> Result<Expr> {
         if ty.is_vla() {
             return err(loc, "a compound literal of variable length");
         }
@@ -685,11 +687,20 @@ impl Parser {
                 quals: Qualifiers::default(),
             });
             self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
+            if !named.is_none() {
+                self.unit.named_aligns.insert(sym.clone(), named);
+                self.type_aligns.insert(sym.clone(), named);
+            }
             return Ok(mk(ExprKind::Global(sym), ty, loc));
         }
         let id = self.add_local(".compound".into(), ty.clone(), 1, false, loc);
         let (init, ty) = self.initializer(ty)?;
-        self.fctx().locals[id as usize].ty = ty.clone();
+        let local = &mut self.fctx().locals[id as usize];
+        local.ty = ty.clone();
+        local.named_align = named;
+        if !named.is_none() {
+            self.fctx().type_aligns.insert(id, named);
+        }
         Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc))
     }
 
@@ -786,10 +797,10 @@ impl Parser {
                     let mark = self.pending_sizes.len();
                     let ty = if self.is("(") && self.type_start_at(1) {
                         self.pos += 1;
-                        let ty = self.type_name()?;
+                        let (ty, named) = self.named_type_name()?;
                         self.expect(")")?;
                         if self.is("{") {
-                            let lit = self.compound_literal(ty, loc)?;
+                            let lit = self.compound_literal(ty, named, loc)?;
                             self.postfix_ops(lit)?.ty
                         } else {
                             ty
@@ -1186,15 +1197,17 @@ impl Parser {
                 Some(b) => (b, true),
                 None => (&lower[..lower.len() - 2], false),
             };
-            let Some((v, _, 0)) = crate::pp::parse_int(body) else {
+            let Some((v, _, 0)) = crate::pp::parse_wide_int(body) else {
                 return err(t.loc, format!("invalid integer constant '{text}'"));
             };
-            let n = (64 - v.leading_zeros()).max(1) + u32::from(!unsigned);
-            if n > crate::types::BITINT_MAXWIDTH {
-                return err(t.loc, format!("'{text}' needs a _BitInt of more than 64 bits, which is not supported"));
+            let n = (128 - v.leading_zeros()).max(1) + u32::from(!unsigned);
+            let most = self.types.bitint_maxwidth();
+            if n > most {
+                let message = format!("'{text}' needs a _BitInt of more than {most} bits, which is not supported");
+                return err(t.loc, message);
             }
             let ty = Type::Int(IntKind::BitInt(n as u8), !unsigned);
-            return Ok(Expr::int(v as u128, ty, t.loc));
+            return Ok(Expr::int(v, ty, t.loc));
         }
         if !is_float {
             let Some((v, _, longs)) = crate::pp::parse_int(text) else {
@@ -1757,10 +1770,28 @@ impl Parser {
             let a = self.assign_conv(a, &params[0], "argument passing")?;
             return Ok(Some(mk(ExprKind::Builtin(op, vec![a]), ret, loc)));
         }
+        // The comparisons that raise no exception for a NaN: those of the
+        // operators, which raise none here.
+        let quiet = match base {
+            "isgreater" => Some(BinOp::Gt),
+            "isgreaterequal" => Some(BinOp::Ge),
+            "isless" => Some(BinOp::Lt),
+            "islessequal" => Some(BinOp::Le),
+            _ => None,
+        };
         let op = match base {
-            "isunordered" | "isnan" => Builtin::Unordered,
-            "isinf" => Builtin::IsInf,
-            "isfinite" => Builtin::IsFinite,
+            _ if quiet.is_some() => Builtin::Unordered,
+            "isunordered" => Builtin::Unordered,
+            "isnan" => Builtin::Is(FloatClass::Nan),
+            "islessgreater" => Builtin::LessGreater,
+            "isinf" => Builtin::Is(FloatClass::Infinite),
+            "isinf_sign" => Builtin::IsInfSign,
+            "isfinite" => Builtin::Is(FloatClass::Finite),
+            "isnormal" => Builtin::Is(FloatClass::Normal),
+            "issubnormal" => Builtin::Is(FloatClass::Subnormal),
+            "iszero" => Builtin::Is(FloatClass::Zero),
+            "signbit" | "signbitf" | "signbitl" => Builtin::Is(FloatClass::Negative),
+            "fpclassify" => Builtin::FpClassify,
             "add_overflow" => Builtin::Overflow(BinOp::Add),
             "sub_overflow" => Builtin::Overflow(BinOp::Sub),
             "mul_overflow" => Builtin::Overflow(BinOp::Mul),
@@ -1775,7 +1806,8 @@ impl Parser {
         let mut args: Vec<Expr> = args.into_iter().map(|a| self.rvalue(a)).collect();
         let want = match op {
             Builtin::Overflow(_) => 3,
-            Builtin::Unordered if base == "isunordered" => 2,
+            Builtin::FpClassify => 6,
+            Builtin::LessGreater | Builtin::Unordered => 2,
             _ => 1,
         };
         if args.len() != want {
@@ -1787,22 +1819,36 @@ impl Parser {
             if !ok(&args[0].ty) || !ok(&args[1].ty) || !res.as_ref().is_some_and(ok) {
                 return err(loc, format!("'{name}' wants two integers and a pointer to an integer"));
             }
-            if args[..2].iter().any(|a| a.ty.is_int128()) || res.as_ref().is_some_and(Type::is_int128) {
-                return err(loc, format!("'{name}' on __int128 is not supported"));
+            if let Some(wide) = args[..2].iter().map(|a| &a.ty).chain(&res).find(|t| t.is_wide_int()) {
+                return err(loc, format!("'{name}' on {} is not supported", self.types.name(wide)));
             }
             return Ok(Some(mk(ExprKind::Builtin(op, args), BOOL, loc)));
         }
         if args.iter().any(|a| !a.ty.is_arith()) {
             return err(loc, format!("'{name}' wants floating arguments"));
         }
+        // The five values `__builtin_fpclassify` chooses from come before
+        // the float; they are kept after it.
+        let mut classes = vec![];
+        if op == Builtin::FpClassify {
+            for a in args.drain(..5) {
+                classes.push(self.assign_conv(a, &INT, "argument passing")?);
+            }
+        }
         let mut ty = args.iter().fold(Type::Float, |t, a| common(&t, &a.ty));
-        if !ty.is_float() {
-            ty = DOUBLE;
-        }
+        ty = match base {
+            "signbitf" => Type::Float,
+            "signbitl" => Type::Double(true),
+            _ if !ty.is_float() => DOUBLE,
+            _ => ty,
+        };
         args = args.into_iter().map(|a| self.cast(a, &ty)).collect();
-        if args.len() == 1 && op == Builtin::Unordered {
-            args.push(args[0].clone());
+        if let Some(op) = quiet {
+            let b = args.pop().expect("two operands");
+            let a = args.pop().expect("two operands");
+            return Ok(Some(mk(ExprKind::Binary(op, bx(a), bx(b)), INT, loc)));
         }
+        args.extend(classes);
         Ok(Some(mk(ExprKind::Builtin(op, args), INT, loc)))
     }
 }

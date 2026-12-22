@@ -279,6 +279,32 @@ fn ryvex_c_and_clang_agree_on_int128() {
     }
 }
 
+/// `_BitInt` of more than 64 bits: as an `__int128`, but whole on the stack
+/// at a multiple of 8 bytes on x86-64, and returned in memory by Windows.
+#[test]
+fn wide_bit_integers_travel_as_clang_passes_them() {
+    let f = "_BitInt(100) f(long a, _BitInt(100) b, long c, long d, unsigned _BitInt(128) e, int f, _BitInt(65) g);";
+    has(
+        &explained("x86_64", f, &[]),
+        &[
+            "p2      _BitInt(100)           16 bytes, align 8  integer of 65 to 128 bits, as its two doublewords in \
+             registers: bytes 0-7 in rsi, bytes 8-15 in rdx",
+            "p5      unsigned _BitInt(128)  16 bytes, align 8  aggregate on the stack: too few registers left for all \
+             of it: 16 bytes at stack+0",
+            "p6      int                    4 bytes, align 4   integer: r9",
+        ],
+    );
+    for target in ["x86_64", "aarch64", "riscv64", "ppc64le", "mips64", "s390x", "aarch64-macos", "x86_64-windows"] {
+        let Some((out, code)) = check(target, f) else { continue };
+        assert_eq!(code, Some(0), "{target}:\n{out}");
+        has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+        assert!(!out.contains("DIFFER") && !out.contains("FAILED") && !out.contains("DISAGREE"), "{target}:\n{out}");
+    }
+    let (_, err, code) = abi(&["--target", "i686", "-e", f]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("a _BitInt of more than 64 bits is not supported on this target"), "{err}");
+}
+
 /// A long double between other values: binary128 where the C compilers
 /// of the target have it.
 const QUAD: &str = "long double f(int a, long double b, double c, long double d);";

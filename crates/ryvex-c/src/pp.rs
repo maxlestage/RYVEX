@@ -32,6 +32,7 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("stdnoreturn.h", include_str!("../include/stdnoreturn.h")),
     ("iso646.h", include_str!("../include/iso646.h")),
     ("stdckdint.h", include_str!("../include/stdckdint.h")),
+    ("tgmath.h", include_str!("../include/tgmath.h")),
 ];
 
 /// The headers of the C library of Windows on x86-64 and ARM64, written for RYVEX
@@ -52,7 +53,6 @@ const WINDOWS_HEADERS: &[(&str, &str)] = &[
     ("stdlib.h", include_str!("../include/windows/stdlib.h")),
     ("string.h", include_str!("../include/windows/string.h")),
     ("strings.h", include_str!("../include/windows/strings.h")),
-    ("tgmath.h", include_str!("../include/tgmath.h")),
     ("time.h", include_str!("../include/windows/time.h")),
     ("wchar.h", include_str!("../include/windows/wchar.h")),
     ("wctype.h", include_str!("../include/windows/wctype.h")),
@@ -74,15 +74,18 @@ const MACOS_HEADERS: &[(&str, &str)] = &[
     ("stdlib.h", include_str!("../include/macos/stdlib.h")),
     ("string.h", include_str!("../include/macos/string.h")),
     ("strings.h", include_str!("../include/macos/strings.h")),
-    ("tgmath.h", include_str!("../include/tgmath.h")),
     ("time.h", include_str!("../include/macos/time.h")),
     ("wchar.h", include_str!("../include/macos/wchar.h")),
     ("wctype.h", include_str!("../include/macos/wctype.h")),
 ];
 
-/// The header RYVEX puts in front of those of the base system of FreeBSD:
-/// one of them names a type that its others define only for GCC.
-const FREEBSD_HEADERS: &[(&str, &str)] = &[("xlocale/_ctype.h", include_str!("../include/freebsd/xlocale/_ctype.h"))];
+/// The headers RYVEX puts in front of those of the base system of FreeBSD:
+/// one of them names a type that its others define only for GCC, and
+/// `<math.h>` has comparisons that read their operands once only for it.
+const FREEBSD_HEADERS: &[(&str, &str)] = &[
+    ("math.h", include_str!("../include/freebsd/math.h")),
+    ("xlocale/_ctype.h", include_str!("../include/freebsd/xlocale/_ctype.h")),
+];
 
 /// The headers of the C library RYVEX has for a system, by name: those of
 /// C17 for Windows (`msvcrt.dll`) and macOS (libSystem). None for Linux,
@@ -114,9 +117,14 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
 
 /// The headers RYVEX puts in front of those of the GNU C library, for
 /// what they only give GCC and clang: the checks of `_FORTIFY_SOURCE`
-/// (see `include/glibc/cdefs.h`).
+/// (see `include/glibc/cdefs.h`), the macros of `<math.h>` that tell the
+/// class of a float, `register_t`, `strdupa`. RYVEX does not define
+/// `__GNUC__`, which would promise what it does not have: inline assembly,
+/// `_Complex`, `_Float128`, `__builtin_va_arg_pack`...
 const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
+    ("math.h", include_str!("../include/glibc/math.h")),
+    ("sys/types.h", include_str!("../include/glibc/types.h")),
     ("string.h", include_str!("../include/glibc/string.h")),
     ("strings.h", include_str!("../include/glibc/strings.h")),
     ("sys/select.h", include_str!("../include/glibc/select.h")),
@@ -452,7 +460,6 @@ pub fn predefined(target: Target) -> String {
 #define __STDC_EMBED_NOT_FOUND__ 0
 #define __STDC_EMBED_FOUND__ 1
 #define __STDC_EMBED_EMPTY__ 2
-#define __BITINT_MAXWIDTH__ 64
 #define __volatile__ volatile
 #define __volatile volatile
 #define __extension__
@@ -611,10 +618,12 @@ pub fn predefined(target: Target) -> String {
         }
         s = out;
     }
-    // `__int128` is there on the 64-bit targets.
+    // `__int128` is there on the 64-bit targets, and `_BitInt` as wide.
     if !ilp32 {
         s.push_str("#define __SIZEOF_INT128__ 16\n");
     }
+    let widest = if ilp32 { crate::types::BITINT_MAXWIDTH_ILP32 } else { crate::types::BITINT_MAXWIDTH };
+    s.push_str(&format!("#define __BITINT_MAXWIDTH__ {widest}\n"));
     if ilp32 {
         for (from, to) in [
             ("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
@@ -2374,6 +2383,12 @@ fn include_guard(tokens: &[Token]) -> Option<Rc<str>> {
 /// Parses an integer constant of the preprocessor or the parser: its value
 /// and whether it is unsigned. `None` if it is not an integer.
 pub fn parse_int(text: &str) -> Option<(u64, bool, usize)> {
+    let (value, unsigned, longs) = parse_wide_int(text)?;
+    Some((u64::try_from(value).ok()?, unsigned, longs))
+}
+
+/// [`parse_int`] of a constant of up to 128 bits, as those of `_BitInt`.
+pub fn parse_wide_int(text: &str) -> Option<(u128, bool, usize)> {
     // The separators of digits of C23 (`1'000`) say nothing of the value.
     let lower = text.to_ascii_lowercase().replace('\'', "");
     let (digits, radix) = if let Some(h) = lower.strip_prefix("0x") {
@@ -2390,7 +2405,7 @@ pub fn parse_int(text: &str) -> Option<(u64, bool, usize)> {
     if num.is_empty() && radix != 8 {
         return None;
     }
-    let value = if num.is_empty() { 0 } else { u64::from_str_radix(num, radix).ok()? };
+    let value = if num.is_empty() { 0 } else { u128::from_str_radix(num, radix).ok()? };
     let (unsigned, longs) = match suffix {
         "" => (false, 0),
         "u" => (true, 0),
@@ -2400,7 +2415,7 @@ pub fn parse_int(text: &str) -> Option<(u64, bool, usize)> {
         "ull" | "llu" => (true, 2),
         _ => return None,
     };
-    Some((value, unsigned || radix != 10 && value > i64::MAX as u64, longs))
+    Some((value, unsigned || radix != 10 && value > i64::MAX as u128, longs))
 }
 
 /// The value of a character constant (without prefix handling of wide

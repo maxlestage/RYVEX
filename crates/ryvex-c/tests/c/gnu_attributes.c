@@ -1,7 +1,8 @@
 /* GNU C where the headers of the GNU C library put it: attributes after
    declarators and parameter lists, before names and in statements; labels
    of asm, which with large files rename the functions of the library
-   (`stat` is `stat64`); `__restrict`, `__extension__`, `__inline`. */
+   (`stat` is `stat64`); `__restrict`, `__extension__`, `__inline`; what
+   those headers only give GCC and clang (`strdupa`, `register_t`). */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <dirent.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 extern int print(const char *__restrict __fmt, ...) __asm__("printf") __attribute__((__format__(__printf__, 1, 2)));
@@ -70,5 +72,12 @@ int main(void) {
     struct dirent *e = d ? readdir(d) : 0;
     if (d) closedir(d);
     print("%d %d %zu %d %lld %d\n", r, S_ISDIR(st.st_mode), sizeof st.st_size, none, (long long)end, e != 0);
+    /* What the headers of glibc give GCC and clang only: the integer of a
+       register, copies of strings in the stack. */
+#ifdef __GLIBC__
+    char *whole = strdupa("a copy of a string"), *part = strndupa(whole + 2, 4);
+    whole[0] = 'A';
+    print("%d %s %s\n", sizeof(register_t) == sizeof(void *), whole, part);
+#endif
     return 0;
 }

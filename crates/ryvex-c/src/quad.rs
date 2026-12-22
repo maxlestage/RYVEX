@@ -10,6 +10,7 @@
 //! serve the formats of `double` and `float` ([`Format`]), which is how
 //! they are tested against the arithmetic of the machine.
 
+use crate::ast::FloatClass;
 use std::cmp::Ordering;
 
 /// An IEEE 754 binary format: the bits of its significand, the implicit
@@ -415,6 +416,21 @@ pub fn to_int(bits: u128, signed: bool, f: Format) -> u128 {
             Some(x) if x <= 1u128 << 127 => (x as i128).wrapping_neg() as u128,
             _ => i128::MIN as u128,
         },
+    }
+}
+
+/// Whether a number is of a class.
+pub fn is(bits: u128, class: FloatClass, f: Format) -> bool {
+    let (exp, all) = (f.exp_field(bits), (1i64 << f.ebits) - 1);
+    let frac = bits & f.frac_mask();
+    match class {
+        FloatClass::Nan => exp == all && frac != 0,
+        FloatClass::Infinite => exp == all && frac == 0,
+        FloatClass::Finite => exp != all,
+        FloatClass::Normal => exp != all && exp != 0,
+        FloatClass::Subnormal => exp == 0 && frac != 0,
+        FloatClass::Zero => exp == 0 && frac == 0,
+        FloatClass::Negative => bits & f.sign_bit() != 0,
     }
 }
 

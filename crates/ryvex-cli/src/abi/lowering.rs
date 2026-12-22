@@ -399,7 +399,7 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             _ if i386 && c.is_record() => Shape::StackCopy,
             // s390x: clang's IR has the address of a copy of a `long
             // double` too.
-            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128() || c.is_vector() || types.is_quad(c)) => {
+            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_wide_int() || c.is_vector() || types.is_quad(c)) => {
                 Shape::Reference
             }
             // A vector the IR keeps a vector: in a vector register, which
@@ -415,9 +415,10 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
                 LType::Vector(..) => Shape::Reference,
                 _ => Shape::Values(values_of(std::slice::from_ref(&p.ty), c, types, &named, false)),
             },
-            // An `__int128` is one `i128` of the IR, which the backend
-            // passes as its two doublewords.
-            [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
+            // An `__int128` is one `i128` of the IR, a `_BitInt` as wide an
+            // integer of its bits, which the backend passes as its two
+            // doublewords.
+            [p] if matches!(p.ty, LType::Int(65..=128)) => Shape::Values(vec![Kind::Int; 2]),
             // The 80 bits of x87: the backend puts them on the stack.
             [p] if p.ty == LType::Float(10) && types.x87 => Shape::StackCopy,
             // RISC-V 32: the backend passes it by the address of a copy.
@@ -452,7 +453,7 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         Shape::Memory
     } else if ret == LType::Void {
         Shape::Nothing
-    } else if ret == LType::Int(128) {
+    } else if matches!(ret, LType::Int(65..=128)) {
         Shape::Values(vec![Kind::Int; 2])
     } else if conv == Conv::Win64 && sig.ret.is_int128() && ret == LType::Vector(2, Box::new(LType::Int(64))) {
         // Windows on x86-64: an `__int128` comes back whole in xmm0, a

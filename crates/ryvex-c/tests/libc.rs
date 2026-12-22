@@ -387,11 +387,6 @@ fn library_programs() -> Vec<(String, PathBuf, String)> {
     found.into_iter().map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), p.clone(), text(&p))).collect()
 }
 
-/// The programs that are not for Linux, where ryvex-c reads the headers of
-/// the system.
-const NOT_FOR_LINUX: [(&str, &str); 1] =
-    [("tgmath_h", "the tgmath.h of the C library of Linux is written for the compilers it knows")];
-
 /// The texts the programs must print are not those of one C library: on
 /// Linux, with the headers and the library of the system, the programs
 /// compiled by ryvex-c print them too.
@@ -406,9 +401,6 @@ fn the_programs_print_the_same_on_linux() {
     let mut failures = vec![];
     let mut runs = 0;
     for (name, path, want) in library_programs() {
-        if NOT_FOR_LINUX.iter().any(|(n, _)| *n == name) {
-            continue;
-        }
         for level in [Level::O0, Level::O2] {
             let what = format!("{name} at {level:?}");
             let module =

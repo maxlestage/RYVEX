@@ -386,7 +386,7 @@ impl Banks {
 
     fn param(&mut self, c: &Class, t: &Type, types: &Types, variable: bool) -> Out {
         let size = types.size(t);
-        if self.conv == Conv::Apple64 && variable && !t.is_int128() {
+        if self.conv == Conv::Apple64 && variable && !t.is_wide_int() {
             return self.on_the_stack_8(c, size);
         }
         match c {
@@ -671,6 +671,8 @@ fn in_memory(reg: &str, back: &str) -> Out {
 /// The class of an `__int128`, which travels as the two doublewords of its
 /// bytes (the high one first in big-endian).
 const INT128: &str = "integer of 128 bits, as its two doublewords";
+/// The class of a `_BitInt` of more than 64 bits.
+const BITINT: &str = "integer of 65 to 128 bits, as its two doublewords";
 
 /// The class of a `long double` that is the binary128 of IEEE 754, which
 /// travels as the two doublewords of its bytes, as an `__int128` does (the
@@ -693,11 +695,13 @@ fn x87_result(ret: &Type, types: &Types) -> Out {
     Out::new(class, vec!["st0".into()])
 }
 
-/// What the pieces of a class are of: an aggregate, an `__int128`, or a
-/// `long double` of 128 bits.
+/// What the pieces of a class are of: an aggregate, an `__int128`, a
+/// `_BitInt` as wide, or a `long double` of 128 bits.
 fn what(t: &Type, types: &Types) -> &'static str {
     if t.is_int128() {
         INT128
+    } else if t.is_wide_bitint() {
+        BITINT
     } else if types.is_x87(t) {
         X87
     } else if types.is_quad(t) {
@@ -1156,7 +1160,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
 /// register are in its doublewords.
 fn elfv2_out(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable: bool) -> Out {
     match c {
-        Class::Pieces(p) if !t.is_record() && !t.is_int128() => {
+        Class::Pieces(p) if !t.is_record() && !t.is_wide_int() => {
             let class = if variable {
                 "floating point (variable: in its doubleword and in a float register)"
             } else {

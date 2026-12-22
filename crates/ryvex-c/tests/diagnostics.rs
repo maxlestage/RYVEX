@@ -377,5 +377,78 @@ fn errors_of_c23() {
         "an object whose type is inferred needs an initializer",
     );
     check_as(c23(), "#embed \"no/such/file\"\n", 1, 8, "'\"no/such/file\"' resource not found");
-    check("_BitInt(65) x;\n", 1, 9, "a _BitInt of more than 64 bits is not supported");
+}
+
+/// `_BitInt` goes to 128 bits on the targets of 64 bits, to 64 on those of
+/// 32, and has beyond 64 bits the limits of `__int128`; a structure of one
+/// aligned to 16 bytes does not cross a call to another module on
+/// LoongArch64.
+#[test]
+fn bitint_limits_are_refused() {
+    check("_BitInt(129) x;\n", 1, 9, "a _BitInt of more than 128 bits is not supported");
+    check("unsigned _BitInt(128) x = 0x1'00000000'00000000'00000000'00000000uwb;\n", 1, 27, "invalid integer constant");
+    check(
+        "_BitInt(128) x = 0x80000000000000000000000000000000wb;\n",
+        1,
+        18,
+        "'0x80000000000000000000000000000000wb' needs a _BitInt of more than 128 bits, which is not supported",
+    );
+    check("struct s { _BitInt(100) b : 70; };\n", 1, 29, "a bit-field of type _BitInt(100) is not supported");
+    check(
+        "int f(_BitInt(90) v) { switch (v) { case (_BitInt(90))1 << 64: return 1; } return 0; }\n",
+        1,
+        37,
+        "a case of a switch on _BitInt(90) beyond 64 bits is not supported",
+    );
+    check(
+        "int f(_BitInt(90) a, _BitInt(90) *r) { return __builtin_add_overflow(a, a, r); }\n",
+        1,
+        47,
+        "'__builtin_add_overflow' on _BitInt(90) is not supported",
+    );
+    for arch in [Arch::I686, Arch::Riscv32, Arch::Armv7] {
+        let on = |src: &str, col, message: &str| check_as(Options::new(arch, Level::O0), src, 1, col, message);
+        on("_BitInt(65) x;\n", 9, "a _BitInt of more than 64 bits is not supported on this target");
+        on("int x = 0x10000000000000000wb;\n", 9, "'0x10000000000000000wb' needs a _BitInt of more than 64 bits");
+    }
+    let loongarch = Options::new(Arch::Loongarch64, Level::O0);
+    let src = "struct s { _BitInt(100) v; };\nvoid g(struct s);\nvoid f(struct s x) { g(x); }\n";
+    let message = "cannot call g of another module: a structure aligned to more than 8 bytes passed by value";
+    check_as(loongarch, src, 3, 23, message);
+}
+
+/// `_Alignas` below the alignment of the type, as the name of the type
+/// gives it, on a variable or a member, and where C does not have it; the
+/// arrays of a type aligned above its size, whatever their declarator.
+#[test]
+fn alignments_are_refused() {
+    let least =
+        |n: u32, name: &str| format!("requested alignment is less than minimum alignment of {n} for type '{name}'");
+    check("_Alignas(1) int a;\n", 1, 17, &least(4, "int"));
+    check("_Alignas(2) int a[3];\n", 1, 17, &least(4, "int[3]"));
+    check("void f(void) { _Alignas(char) double d; }\n", 1, 38, &least(8, "double"));
+    check("void f(void) { static _Alignas(4) long d; }\n", 1, 40, &least(8, "long"));
+    check("struct s { _Alignas(2) int m; };\n", 1, 28, &least(4, "int"));
+    check("_Alignas(1) int a __attribute__((aligned(2)));\n", 1, 17, &least(4, "int"));
+    let named = "typedef int T16 __attribute__((aligned(16)));\n";
+    let array = "typedef int A16[4] __attribute__((aligned(16)));\n";
+    check(&format!("{named}_Alignas(8) T16 a;\n"), 2, 17, &least(16, "int"));
+    check(&format!("{array}_Alignas(8) A16 a;\n"), 2, 17, &least(16, "int[4]"));
+    check("_Alignas(3) int a;\n", 1, 10, "requested alignment is not a power of 2");
+    check("typedef _Alignas(16) int t;\n", 1, 26, "'_Alignas' only applies to variables and members");
+    check("_Alignas(16) int f(void);\n", 1, 18, "'_Alignas' only applies to variables and members");
+    check("struct s { _Alignas(8) int m : 3; };\n", 1, 28, "'_Alignas' cannot be applied to a bit-field");
+    check("void f(_Alignas(16) int x);\n", 1, 8, "'_Alignas' cannot be applied to a parameter");
+    let message = "alignment of array elements is greater than element size";
+    check(&format!("{named}T16 a[2];\n"), 2, 5, message);
+    check(&format!("{named}T16 (a)[2];\n"), 2, 8, message);
+    check(&format!("{named}T16 (*a)[2];\n"), 2, 9, message);
+    check(&format!("{named}struct s {{ T16 (m)[2]; }};\n"), 2, 19, message);
+    check("typedef char C16[3] __attribute__((aligned(16)));\nC16 a[2];\n", 2, 5, message);
+    // What is allowed: a type named with a lower alignment, the attribute
+    // alone, no alignment at all, and what both ask together.
+    let ok = "typedef int T1 __attribute__((aligned(1)));\n_Alignas(1) T1 a;\n_Alignas(0) int b;\n\
+              __attribute__((aligned(1))) int c;\n_Alignas(1) int d __attribute__((aligned(8)));\n\
+              _Alignas(1) _Alignas(8) int e;\ntypedef int A16[4] __attribute__((aligned(16)));\nA16 (f)[2];\n";
+    ryvex_c::compile_str("t.c", ok, &Options::new(Arch::X86_64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
 }

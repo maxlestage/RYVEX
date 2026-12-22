@@ -35,10 +35,10 @@
 //! kept apart for a debugger, on each variable and member, by the level of
 //! pointer they apply to ([`Qualifiers`]). Enumerations are their
 //! underlying integer type. The alignment a name of a type (`typedef`) of
-//! a scalar, a structure or a union may give below that of its type is
-//! kept on what a pointer points to ([`Type::Aligned`]); the objects and
-//! the members declared with such a name are aligned as it says, below or
-//! above the alignment of the type ([`Types::named_align`]).
+//! a scalar, a structure, a union or an array may give below that of its
+//! type is kept on what a pointer points to ([`Type::Aligned`]); the
+//! objects and the members declared with such a name are aligned as it
+//! says, below or above the alignment of the type ([`Types::named_align`]).
 
 use std::rc::Rc;
 
@@ -58,20 +58,25 @@ pub enum IntKind {
     /// `i64` in values of the IR, the low one first in memory but on the
     /// big-endian targets.
     Int128,
-    /// `_BitInt(N)` (C23) of `N` bits, 1 to 64 ([`BITINT_MAXWIDTH`]):
-    /// held in the smallest of `char`, `short`, `int` and `long long` that
-    /// has them, aligned as it is, as on every target clang has it. The
-    /// values are kept extended from their `N` bits (by their sign for a
-    /// signed type) in those of the storage: each operation, conversion
-    /// and read of a value of the type extends its result again. Not
-    /// promoted to `int`; ranked by its width, below the standard type of
-    /// that width.
+    /// `_BitInt(N)` (C23) of `N` bits, 1 to 128 ([`BITINT_MAXWIDTH`]), or
+    /// to 64 on the targets of 32 bits: held in the smallest of `char`,
+    /// `short`, `int` and `long long` that has them, aligned as it is, as on
+    /// every target clang has it; beyond 64 bits in two doublewords, as an
+    /// `__int128`, aligned to 8 bytes, or to 16 where clang aligns them so
+    /// ([`Types::bitint_align16`]). The values are kept extended from their
+    /// `N` bits (by their sign for a signed type) in those of the storage:
+    /// each operation, conversion and read of a value of the type extends
+    /// its result again. Not promoted to `int`; ranked by its width, below
+    /// the standard type of that width.
     BitInt(u8),
 }
 
-/// The widest `_BitInt` (`BITINT_MAXWIDTH`): that of the widest integer of
-/// the IR.
-pub const BITINT_MAXWIDTH: u32 = 64;
+/// The widest `_BitInt` (`BITINT_MAXWIDTH`) of the targets of 64 bits: two
+/// doublewords, which is also the limit of clang but on x86.
+pub const BITINT_MAXWIDTH: u32 = 128;
+/// The widest of the targets of 32 bits, which have no `__int128`: that of
+/// the widest integer of the IR.
+pub const BITINT_MAXWIDTH_ILP32: u32 = 64;
 
 impl IntKind {
     /// The bits of the values of the kind: 1 for `_Bool`, the width of a
@@ -133,8 +138,8 @@ pub enum Type {
     /// expression has this type: reading through the pointer gives an
     /// lvalue of the type inside, marked volatile.
     Volatile(Rc<Type>),
-    /// A scalar type, a structure or a union named by a `typedef` that
-    /// gives it an alignment below its own (`typedef int u32a
+    /// A type (a scalar, a structure, a union, an array) named by a
+    /// `typedef` that gives it an alignment below its own (`typedef int u32a
     /// __attribute__((aligned(1)))`, as GCC and clang lower it), as what a
     /// pointer points to and nowhere else:
     /// `Ptr(Aligned(int, 1))` is `u32a *`, and `Ptr(Volatile(Aligned(int,
@@ -251,7 +256,7 @@ pub struct Field {
     /// Its qualifiers, for a debugger.
     pub quals: Qualifiers,
     /// The alignment the name of its type gives it ([`Member::named_align`]).
-    pub named_align: u64,
+    pub named_align: NamedAlign,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -286,10 +291,10 @@ pub struct Member {
     /// Its qualifiers, for a debugger ([`Field::quals`]).
     pub quals: Qualifiers,
     /// The alignment the name of a type it was declared with gives it in
-    /// place of that of its type, below or above it, 0 for none
-    /// (`typedef unsigned u32a __attribute__((aligned(1)))`: 1, for a
-    /// `u32a` and an array of them): see [`Types::named_align`].
-    pub named_align: u64,
+    /// place of that of its type, below or above it (`typedef unsigned u32a
+    /// __attribute__((aligned(1)))`: 1, for a `u32a` and an array of them):
+    /// see [`Types::named_align`].
+    pub named_align: NamedAlign,
 }
 
 impl Member {
@@ -302,8 +307,41 @@ impl Member {
             packed: false,
             volatile: false,
             quals: Qualifiers::default(),
-            named_align: 0,
+            named_align: NamedAlign::NONE,
         }
+    }
+}
+
+/// The alignment the name of a type (`typedef`) with an attribute `aligned`
+/// gives what is declared with it in place of that of its type, below or
+/// above it, 0 for none: that of the object, and of the elements of an
+/// array of them (`typedef int u32a __attribute__((aligned(1)))`, `u32a
+/// a[4]`), but not that of the elements of an array the name itself stands
+/// for (`typedef int quad[4] __attribute__((aligned(16)))`): an element of
+/// a `quad` is an `int`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NamedAlign {
+    pub align: u64,
+    /// How many times an array the type so aligned is.
+    pub dims: u32,
+}
+
+impl NamedAlign {
+    pub const NONE: NamedAlign = NamedAlign { align: 0, dims: 0 };
+
+    /// The alignment `align` (0 for none) of the type `t` itself.
+    pub fn of(t: &Type, align: u64) -> NamedAlign {
+        if align == 0 { NamedAlign::NONE } else { NamedAlign { align, dims: t.dims() } }
+    }
+
+    /// The alignment of an object of type `t`, the one declared or an
+    /// element of it, as it has it; 0 for none.
+    pub fn on(self, t: &Type) -> u64 {
+        if t.dims() >= self.dims { self.align } else { 0 }
+    }
+
+    pub fn is_none(self) -> bool {
+        self.align == 0
     }
 }
 
@@ -351,6 +389,14 @@ impl Type {
             Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => 1 + t.depth(),
             Type::Func(f) => 1 + f.ret.depth(),
             Type::Volatile(t) | Type::Aligned(t, _) => t.depth(),
+            _ => 0,
+        }
+    }
+
+    /// How many times the type is an array: 2 for `int[4][3]`.
+    pub fn dims(&self) -> u32 {
+        match self {
+            Type::Array(t, _) | Type::Vla(t, _) => 1 + t.dims(),
             _ => 0,
         }
     }
@@ -463,6 +509,17 @@ impl Type {
         matches!(self, Type::Int(IntKind::Int128, _))
     }
 
+    /// Whether this is a `_BitInt` of more than 64 bits.
+    pub fn is_wide_bitint(&self) -> bool {
+        matches!(self, Type::Int(IntKind::BitInt(n), _) if *n > 64)
+    }
+
+    /// Whether this is an integer of more than 64 bits, whose values are
+    /// two `i64` of the IR: `__int128`, or a `_BitInt` as wide.
+    pub fn is_wide_int(&self) -> bool {
+        self.is_int128() || self.is_wide_bitint()
+    }
+
     /// What a pointer or an array points to, volatile or not.
     pub fn pointee(&self) -> Option<&Type> {
         match self {
@@ -489,9 +546,10 @@ impl Type {
 
     /// Whether the name of a type (`typedef`) of this type may align it
     /// below or above its alignment ([`Types::named_align`]): a scalar, a
-    /// structure or a union.
+    /// structure, a union or an array (a vector has its alignment in its
+    /// type).
     pub fn takes_named_align(&self) -> bool {
-        matches!(self, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_) | Type::Record(_))
+        self.is_scalar() || self.is_record() || self.is_array()
     }
 
     /// The type a value of this type has once used: arrays become pointers
@@ -533,6 +591,9 @@ pub struct Types {
     /// vector to its size, but to at most 16 bytes on AArch64 and on
     /// x86-64 macOS, 8 on ARMv7.
     pub vector_align_cap: u64,
+    /// A `_BitInt` of more than 64 bits is aligned to 16 bytes, as clang has
+    /// it on AArch64 and LoongArch64; to 8 elsewhere.
+    pub bitint_align16: bool,
     /// The least alignment of an array of 16 bytes or more with static
     /// storage, 0 for none: 16 on x86-64 but on Windows, as its System V
     /// ABI has it, which clang and GCC follow (code that reaches the array
@@ -600,10 +661,15 @@ impl Types {
         if self.x87 { crate::quad::X87 } else { crate::quad::QUAD }
     }
 
-    /// Whether the values of a type are two `i64` in the IR: `__int128`,
-    /// and a `long double` of 128 bits.
+    /// Whether the values of a type are two `i64` in the IR: `__int128`, a
+    /// `_BitInt` of more than 64 bits, and a `long double` of 128 bits.
     pub fn is_pair(&self, t: &Type) -> bool {
-        t.is_int128() || self.is_quad(t)
+        t.is_wide_int() || self.is_quad(t)
+    }
+
+    /// The widest `_BitInt` of the target.
+    pub fn bitint_maxwidth(&self) -> u32 {
+        if self.ilp32 { BITINT_MAXWIDTH_ILP32 } else { BITINT_MAXWIDTH }
     }
 
     /// The bytes of a pointer: 8, or 4 on an ILP32 target.
@@ -656,6 +722,13 @@ impl Types {
             Type::Vector(_, _, a) => *a as u64,
             Type::Volatile(t) => self.align(t),
             Type::Aligned(t, a) => self.align(t).min(*a as u64),
+            t if t.is_wide_bitint() => {
+                if self.bitint_align16 {
+                    16
+                } else {
+                    8
+                }
+            }
             t => match self.size(t).max(1) {
                 n if self.align_cap > 0 => n.min(self.align_cap),
                 n => n,
@@ -729,41 +802,45 @@ impl Types {
             Type::Record(id) => self.required_aligns.get(id).copied().unwrap_or(1),
             _ => 1,
         };
-        m.align.max(m.named_align).max(record).max(1)
+        m.align.max(m.named_align.align).max(record).max(1)
     }
 
     /// The alignment of the type of a member, as the name of its type says
     /// ([`Types::named_align`]). In the Microsoft layout, as clang lays it
-    /// out, a name only raises the alignment of a member that is not an
-    /// array (the layout reads the type behind the name, then what the
-    /// name requires above it: [`Types::ms_required`]), while an array of
-    /// them takes the alignment of the name.
+    /// out, a name only raises the alignment of a member of its type (the
+    /// layout reads the type behind the name, then what the name requires
+    /// above it: [`Types::ms_required`]), while an array of them takes the
+    /// alignment of the name.
     fn member_type_align(&self, m: &Member) -> u64 {
-        match m.named_align {
+        match m.named_align.align {
             0 => self.align(&m.ty),
-            _ if self.ms_layout && !m.ty.is_array() => self.align(&m.ty),
+            _ if self.ms_layout && m.ty.dims() <= m.named_align.dims => self.align(&m.ty),
             named => named,
         }
     }
 
     /// The alignment of an object or a member of type `t` declared with
-    /// the name of a type that gives it `named` (0 for none) in place of
-    /// that of `t`, below or above it: `typedef unsigned u32a
+    /// the name of a type that gives it `named` in place of that of `t`,
+    /// below or above it: `typedef unsigned u32a
     /// __attribute__((aligned(1)))` makes a `u32a` and an array of them
     /// aligned to 1, a member of that type too (structures that hold one
     /// are laid out so, as GCC and clang lay them out), and its accesses
     /// say it.
-    pub fn named_align(&self, t: &Type, named: u64) -> u64 {
-        if named == 0 { self.align(t) } else { named }
+    pub fn named_align(&self, t: &Type, named: NamedAlign) -> u64 {
+        match named.on(t) {
+            0 => self.align(t),
+            a => a,
+        }
     }
 
     /// The alignment a pointer to an object of type `t` (an element of an
     /// array declared so) declared with a name of a type that gives it
     /// `named` ([`Types::named_align`]) says of what it points to
     /// ([`Type::Aligned`]): `named` when it is below the alignment of `t`,
-    /// a scalar type, a structure or a union, else 0.
-    pub fn named_below(&self, t: &Type, named: u64) -> u32 {
-        if named != 0 && t.takes_named_align() && named < self.align(t) { named as u32 } else { 0 }
+    /// else 0.
+    pub fn named_below(&self, t: &Type, named: NamedAlign) -> u32 {
+        let a = named.on(t);
+        if a != 0 && t.takes_named_align() && a < self.align(t) { a as u32 } else { 0 }
     }
 
     /// Lays out a structure or a union and completes the record `id`.

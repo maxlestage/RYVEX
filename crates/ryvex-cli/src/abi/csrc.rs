@@ -287,6 +287,13 @@ impl Writer<'_> {
                 let v = format!("((unsigned __int128){high:#x}ULL << 64 | {low:#x}ULL)");
                 if *signed { format!("((__int128){v})") } else { format!("({v})") }
             }
+            // The low bits of the same, in the width of the type.
+            t @ Type::Int(IntKind::BitInt(_), signed) if t.is_wide_bitint() => {
+                let low = mixed.rotate_left(17) ^ k;
+                let high = if *signed && k.is_multiple_of(2) { mixed >> 1 } else { mixed | 1 << 63 };
+                let name = self.declare(t, "");
+                format!("(({name})((unsigned __int128){high:#x}ULL << 64 | {low:#x}ULL))")
+            }
             Type::Int(_, true) if leaf.width == Some(1) => "0".into(),
             Type::Int(_, signed) => {
                 let bits = leaf.width.unwrap_or_else(|| self.types.size(&leaf.ty) as u32 * 8);

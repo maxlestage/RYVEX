@@ -83,6 +83,46 @@ struct pack2_nested { char a; struct { char x; pair_16 y; } b; char c; };
 struct __attribute__((packed)) packed_named { char a; pair_16 b; char c; };
 struct __attribute__((packed)) packed_record { char a; struct over16 b; char c; };
 struct packed_member_named { char a; pair_16 b __attribute__((packed)); char c; };
+
+typedef int quad16[4] __attribute__((aligned(16)));
+typedef int quad_1[4] __attribute__((aligned(1)));
+typedef int quad_2[4] __attribute__((aligned(2)));
+typedef int rows32[2][3] __attribute__((aligned(32)));
+typedef char three16[3] __attribute__((aligned(16)));
+typedef struct pair pairs_1[2] __attribute__((aligned(1)));
+typedef struct pair pairs16[2] __attribute__((aligned(16)));
+typedef void *ptrs32[2] __attribute__((aligned(32)));
+typedef int open16[] __attribute__((aligned(16)));
+typedef quad16 quad16b;
+typedef quad16 quad8 __attribute__((aligned(8)));
+typedef quad_1 quads_1[2];
+typedef quad16 quads16[2];
+typedef u32_1 low3[3];
+/* The targets of 32 bits have a _BitInt of 64 bits at most. */
+#if __SIZEOF_POINTER__ == 8
+typedef _BitInt(65) wide65;
+typedef unsigned _BitInt(100) wide100;
+typedef _BitInt(128) wide128;
+#else
+typedef _BitInt(33) wide65;
+typedef unsigned _BitInt(40) wide100;
+typedef _BitInt(64) wide128;
+#endif
+extern quad16 var16, arr16[2];
+extern quad_1 var_1, arr_1[2];
+extern low3 varlow;
+extern int attr_1[4] __attribute__((aligned(1)));
+extern int attr32[4] __attribute__((aligned(32)));
+extern quad16 lowered __attribute__((aligned(4)));
+extern quad_1 *to_1;
+extern struct holds { char a; quad_1 b; char c; quad16 d; } held;
+struct of_typeof { char a; __typeof__(var_1) b; char c; __typeof__(var16) d; __typeof__(var16[0]) e; char f; __typeof__(var_1[0]) g; };
+#pragma pack(push, 2)
+struct pack2_quad { char a; quad16 b; char c; };
+struct pack2_quad_low { char a; quad_1 b; char c; };
+#pragma pack(pop)
+struct __attribute__((packed)) packed_quad { char a; quad16 b; char c; };
+struct packed_member_quad { char a; quad16 b __attribute__((packed)); char c; };
 "#;
 
 /// Structures and unions: (name, members, a member whose offset is probed).
@@ -184,6 +224,33 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ("struct", "char a; pair_1 b __attribute__((aligned(4))); char c;", "c"),
     ("struct", "char a; struct { char x; pair_16 y; } b; char c;", "c"),
     ("union", "char a; pair_1 b; union_1 c;", "c"),
+    // Names of arrays aligned below and above their types.
+    ("struct", "char a; quad16 b; char c;", "c"),
+    ("struct", "char a; quad16 b;", "b"),
+    ("struct", "char a; quad_1 b; char c;", "c"),
+    ("struct", "char a; quad_2 b; char c;", "b"),
+    ("struct", "char a; rows32 b; char c;", "c"),
+    ("struct", "char a; three16 b; char c;", "c"),
+    ("struct", "char a; pairs_1 b; char c;", "c"),
+    ("struct", "char a; pairs16 b; char c;", "c"),
+    ("struct", "char a; ptrs32 b; char c;", "c"),
+    ("struct", "char a; quad16b b; char c; quad8 d;", "d"),
+    ("struct", "char a; quads_1 b; char c; quads16 d;", "d"),
+    ("struct", "char a; quad16 b[2]; char c;", "c"),
+    ("struct", "char a; quad_1 b[2]; char c;", "c"),
+    ("struct", "char a; low3 b; char c;", "c"),
+    ("struct", "char a; open16 b;", "b"),
+    ("struct", "char a; quad16 *b; char c;", "c"),
+    ("struct", "char a; quad_1 b __attribute__((aligned(8))); char c;", "c"),
+    ("struct", "char a; struct { char x; quad16 y; } b; char c;", "c"),
+    ("union", "char a; quad16 b;", "b"),
+    ("union", "char a; quad_1 b;", "b"),
+    // `_BitInt` of more than 64 bits.
+    ("struct", "char a; wide65 b; char c;", "c"),
+    ("struct", "char a; wide100 b[2]; char c;", "c"),
+    ("struct", "char a; struct { char x; wide128 y; } b; char c;", "c"),
+    ("struct __attribute__((packed))", "char a; wide100 b; char c;", "c"),
+    ("union", "char a; wide128 b;", "b"),
 ];
 
 /// The other probes.
@@ -220,6 +287,78 @@ const PROBES: &[&str] = &[
     "_Alignof(wide_1)",
     "_Alignof(union_1)",
     "_Alignof(union_32)",
+    "sizeof(wide65)",
+    "_Alignof(wide65)",
+    "sizeof(wide100)",
+    "_Alignof(wide100)",
+    "sizeof(wide128)",
+    "_Alignof(wide128)",
+    "sizeof((wide65)1 + 1)",
+    "(wide100)-1 > 0",
+    "((wide100)-1 >> 39)",
+    "((wide128)-7 / 2)",
+    "sizeof(quad16)",
+    "_Alignof(quad16)",
+    "_Alignof(quad_1)",
+    "_Alignof(quad_2)",
+    "sizeof(rows32)",
+    "_Alignof(rows32)",
+    "sizeof(three16)",
+    "_Alignof(three16)",
+    "_Alignof(pairs_1)",
+    "_Alignof(pairs16)",
+    "_Alignof(ptrs32)",
+    "_Alignof(quad16b)",
+    "_Alignof(quad8)",
+    "_Alignof(quads_1)",
+    "_Alignof(quads16)",
+    "_Alignof(quad16[3])",
+    "sizeof(quad16[3])",
+    "_Alignof(quad_1[3])",
+    "_Alignof(quad16 *)",
+    "_Alignof(var16)",
+    "_Alignof(var16[1])",
+    "_Alignof(arr16)",
+    "_Alignof(arr16[1])",
+    "_Alignof(arr16[1][1])",
+    "_Alignof(var_1)",
+    "_Alignof(var_1[1])",
+    "_Alignof(arr_1[1])",
+    "_Alignof(arr_1[1][1])",
+    "_Alignof(*to_1)",
+    "_Alignof((*to_1)[1])",
+    "_Alignof(varlow)",
+    "_Alignof(varlow[1])",
+    "_Alignof(attr_1)",
+    "_Alignof(attr_1[1])",
+    "_Alignof(attr32)",
+    "_Alignof(attr32[1])",
+    "_Alignof(lowered)",
+    "_Alignof(__typeof__(lowered))",
+    "_Alignof(__typeof__(attr32))",
+    "_Alignof(held.b)",
+    "_Alignof(held.b[1])",
+    "_Alignof(held.d)",
+    "sizeof(struct of_typeof)",
+    "offsetof(struct of_typeof, b)",
+    "offsetof(struct of_typeof, d)",
+    "offsetof(struct of_typeof, f)",
+    "offsetof(struct of_typeof, g)",
+    "sizeof(struct pack2_quad)",
+    "_Alignof(struct pack2_quad)",
+    "offsetof(struct pack2_quad, b)",
+    "sizeof(struct pack2_quad_low)",
+    "offsetof(struct pack2_quad_low, c)",
+    "sizeof(struct packed_quad)",
+    "_Alignof(struct packed_quad)",
+    "sizeof(struct packed_member_quad)",
+    "offsetof(struct packed_member_quad, b)",
+    "_Alignof((quad16){1})",
+    "_Alignof((u32_16){1})",
+    "_Alignof((pair_16){1})",
+    "_Alignof((pair_1){1})",
+    "_Alignof((quad_1){1})",
+    "_Alignof(__typeof__((u32_16){1}))",
     "_Alignof(pair_1b)",
     "_Alignof(pair_4)",
     "_Alignof(pair_8)",

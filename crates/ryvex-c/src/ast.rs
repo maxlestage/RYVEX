@@ -3,7 +3,7 @@
 
 use crate::FpContract;
 use crate::diag::Loc;
-use crate::types::{Field, FuncType, Qualifiers, Type, Types};
+use crate::types::{Field, FuncType, NamedAlign, Qualifiers, Type, Types};
 use ryvex_codegen::Os;
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
@@ -159,11 +159,32 @@ pub enum Builtin {
     Fabs,
     /// True when one of two floats is a NaN.
     Unordered,
-    IsInf,
-    IsFinite,
+    /// True when one of two floats is below the other (`islessgreater`).
+    LessGreater,
+    /// Whether a float is of a class, 1 or 0.
+    Is(FloatClass),
+    /// `__builtin_isinf_sign`: 1 for the positive infinity, -1 for the
+    /// negative one, else 0.
+    IsInfSign,
+    /// `__builtin_fpclassify`: the float, then the values to give for a NaN,
+    /// an infinity, a normal number, a subnormal one and a zero (`int`).
+    FpClassify,
     /// `__builtin_add_overflow(a, b, &r)` and its siblings: the operation
     /// (add, sub or mul), the operands, and the pointer to the result.
     Overflow(BinOp),
+}
+
+/// A class of floats, as the macros of `<math.h>` tell them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatClass {
+    Nan,
+    Infinite,
+    Finite,
+    Normal,
+    Subnormal,
+    Zero,
+    /// The sign bit set, of a zero or a NaN too (`signbit`).
+    Negative,
 }
 
 impl Expr {
@@ -253,10 +274,10 @@ pub struct Local {
     pub quals: Qualifiers,
     /// The alignment the name of its type gives it in place of that of its
     /// type, or the attribute `aligned` of its declaration, which replaces
-    /// both, below or above them, 0 for none
+    /// both, below or above them
     /// ([`crate::types::Types::named_align`]); none for a parameter, which
     /// the function stores to a slot of its own aligned as its type.
-    pub named_align: u64,
+    pub named_align: NamedAlign,
 }
 
 #[derive(Clone, Debug)]
@@ -343,7 +364,7 @@ pub struct Unit {
     /// `aligned` that replaces it, below or above it (defined in the unit
     /// or not), by symbol: that alignment
     /// ([`crate::types::Types::named_align`]).
-    pub named_aligns: HashMap<Rc<str>, u64>,
+    pub named_aligns: HashMap<Rc<str>, NamedAlign>,
     /// The target emulates thread-local variables (Android below API level
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable

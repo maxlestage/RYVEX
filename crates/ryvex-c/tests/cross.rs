@@ -395,6 +395,14 @@ const ARMV5TE_GLIBC: Machine = Machine { triple: "arm-linux-gnueabi", ..ARMV5TE 
 /// ARMv4T with that C library, run on the ARM926EJ-S, which it needs.
 const ARMV4T_GLIBC: Machine = Machine { cpu: Some("arm926"), ..ARMV4T };
 
+/// The major version of a clang: 21 of `clang version 21.1.8`.
+fn major_version(clang: &str) -> u32 {
+    let out = Command::new(clang).arg("--version").output().expect("clang --version");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let number = text.split("version ").nth(1).and_then(|v| v.split('.').next()).and_then(|v| v.parse().ok());
+    number.unwrap_or_else(|| panic!("no version in {text}"))
+}
+
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
 }
@@ -1014,6 +1022,24 @@ fn wide_integers(m: Machine) {
     eprintln!("{}: {checks} checks of __int128, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
+/// `_BitInt` of more than 64 bits, the same calls and structures of one
+/// ([`wide_integers`]), of widths whose high doubleword is full, half full
+/// and holds one bit: the two sides of `abi/bitint.c`.
+/// clang before 20 aligned them to 8 bytes on LoongArch64, and gave them any
+/// place on SPARC64: skipped there with such a clang.
+fn wide_bit_integers(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    if matches!(m.arch, Arch::Loongarch64 | Arch::Sparc64) && major_version(clang) < 20 {
+        eprintln!("{}: _BitInt skipped, {clang} is older than 20", m.name());
+        return;
+    }
+    let checks: usize = ["WIDTH=128", "WIDTH=100", "WIDTH=65"]
+        .iter()
+        .map(|width| both_ways_defined(m, clang, "bitint.c", 120, None, &[width]))
+        .sum();
+    eprintln!("{}: {checks} checks of _BitInt, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
 /// The vectors of GCC (`vector_size`) of 2 to 64 bytes, of integers and
 /// floats, as arguments (among integers and floats, past the registers,
 /// on the stack, among variable arguments, read by the `va_arg` of each
@@ -1472,6 +1498,57 @@ fn ryvex_c_and_clang_pass_int128_on_s390x() {
 #[test]
 fn ryvex_c_and_clang_pass_int128_on_sparc64() {
     wide_integers(SPARC64);
+}
+
+/// `abi/padded_records.c` in both directions, on x86-64: structures of 16
+/// bytes of one member, which fills them or is followed by padding.
+#[test]
+fn ryvex_c_and_clang_pass_padded_structures_on_x86_64() {
+    let Some(clang) = X86_64.tools() else { return };
+    let checks = both_ways(X86_64, clang, "padded_records.c", 60);
+    eprintln!("x86_64: {checks} checks of padded structures, each in both directions at -O0 and -O2");
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_x86_64() {
+    wide_bit_integers(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_aarch64() {
+    wide_bit_integers(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_riscv64() {
+    wide_bit_integers(RISCV64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_loongarch64() {
+    wide_bit_integers(LOONGARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_ppc64() {
+    wide_bit_integers(PPC64LE);
+    wide_bit_integers(PPC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_mips64() {
+    wide_bit_integers(MIPS64EL);
+    wide_bit_integers(MIPS64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_s390x() {
+    wide_bit_integers(S390X);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_on_sparc64() {
+    wide_bit_integers(SPARC64);
 }
 
 #[test]

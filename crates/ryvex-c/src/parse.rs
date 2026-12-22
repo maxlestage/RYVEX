@@ -159,10 +159,10 @@ struct Quals {
     name: Option<TypeName>,
     /// The alignment a name of a type gives the object in place of that of
     /// its type (`typedef int u32a __attribute__((aligned(1)))`), below or
-    /// above it, 0 for none: the object or the member is so aligned
+    /// above it: the object or the member is so aligned
     /// ([`Types::named_align`]), and a pointer to it says it when it is
     /// below ([`Type::Aligned`]).
-    align: u32,
+    align: NamedAlign,
 }
 
 impl Quals {
@@ -185,8 +185,9 @@ impl Quals {
             below: self.below.or(o.below),
             name: self.name.or(o.name),
             align: match (self.align, o.align) {
-                (0, a) | (a, 0) => a,
-                (a, b) => a.min(b),
+                (NamedAlign::NONE, a) | (a, NamedAlign::NONE) => a,
+                (a, b) if a.align <= b.align => a,
+                (_, b) => b,
             },
         }
     }
@@ -245,13 +246,16 @@ struct FnCtx {
     sizes: Vec<(u32, u32, u8)>,
     /// The alignment the names of their types give the locals declared
     /// with them, by local, as `typeof` keeps it ([`Parser::type_aligns`]).
-    type_aligns: HashMap<u32, u64>,
+    type_aligns: HashMap<u32, NamedAlign>,
 }
 
 /// What the specifiers of a declaration say, besides the type.
 #[derive(Clone, Copy, Debug, Default)]
 struct Attrs {
     align: u64,
+    /// `_Alignas` among the specifiers, asking for some alignment: it may
+    /// not lower that of the type ([`Parser::check_alignas`]).
+    alignas: bool,
     packed: bool,
     /// `inline` among the specifiers.
     inline: bool,
@@ -302,6 +306,7 @@ impl Attrs {
     fn with(self, more: Attrs) -> Attrs {
         Attrs {
             align: self.align.max(more.align),
+            alignas: self.alignas,
             packed: self.packed || more.packed,
             inline: self.inline,
             thread_local: self.thread_local,
@@ -372,7 +377,7 @@ pub struct Parser {
     /// static storage declared with them, by symbol: what `typeof` of
     /// such a variable keeps, without what an attribute of the variable
     /// asks ([`crate::ast::Unit::named_aligns`] has both).
-    type_aligns: HashMap<Rc<str>, u64>,
+    type_aligns: HashMap<Rc<str>, NamedAlign>,
     /// Where `#pragma pack` changes the packing: the index of the first
     /// token it applies to, and the new value (0 for none), in order.
     packs: Vec<(usize, u64)>,
@@ -437,6 +442,19 @@ fn vector_mode(name: &str) -> Option<(u64, u64, bool)> {
         _ => return None,
     };
     (count > 0).then_some((count, bytes, float))
+}
+
+/// The array a pointer points into, when it is written as one of its
+/// elements: `a`, `a + i`.
+fn array_of(p: &Expr) -> Option<&Expr> {
+    match &p.kind {
+        ExprKind::Decay(a) if a.ty.is_array() => Some(a),
+        ExprKind::PtrAdd(a, _, _) => match &a.kind {
+            ExprKind::Decay(a) if a.ty.is_array() => Some(a),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
@@ -517,6 +535,7 @@ impl Parser {
                     _ => 0,
                 },
                 large_array_align: if arch == Arch::X86_64 && os != Os::Windows { 16 } else { 0 },
+                bitint_align16: matches!(arch, Arch::Aarch64 | Arch::Loongarch64),
                 quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 mmx_integer: arch == Arch::X86_64 && matches!(os, Os::Macos | Os::Freebsd(_)),
@@ -692,9 +711,9 @@ impl Parser {
 
     /// The qualifiers of a name of a type: those of its declaration, with
     /// the alignment its attribute `aligned` gives a scalar type, a
-    /// structure or a union in place of that of the type, below or above it
-    /// (see [`Quals::align`]), as GCC and clang take it: it replaces what
-    /// the name it is written with gave (`typedef u32a u32b
+    /// structure, a union or an array in place of that of the type, below or
+    /// above it (see [`Quals::align`]), as GCC and clang take it: it replaces
+    /// what the name it is written with gave (`typedef u32a u32b
     /// __attribute__((aligned(2)))` is aligned to 2). The size stays that
     /// of the type. The names of other types keep the layout of their
     /// types. A structure not yet complete keeps the alignment asked, which
@@ -704,53 +723,54 @@ impl Parser {
             return quals;
         }
         let same = self.types.is_complete(ty) && align == self.types.align(ty);
-        let align = if same { 0 } else { align as u32 };
-        Quals { align, ..quals }
+        Quals { align: if same { NamedAlign::NONE } else { NamedAlign::of(ty, align) }, ..quals }
     }
 
-    /// The alignment a variable declared with the qualifiers `quals` and
-    /// an attribute `aligned` (or `_Alignas`) of `attr` bytes (0 for none)
-    /// has in place of that of its type, 0 for none: that of the
-    /// attribute, below the alignment of its type or of the name of its
-    /// type too, whatever the type (a structure, an array), as GCC and
-    /// clang take it on a variable (not on a member, which it only raises),
-    /// else that of the name of its type ([`Quals::align`]).
-    fn variable_named_align(&self, quals: Quals, attr: u64) -> u64 {
-        match attr {
-            0 => quals.align.into(),
-            a => a,
-        }
+    /// The alignment a variable of type `ty` declared with the qualifiers
+    /// `quals` and an attribute `aligned` (or `_Alignas`) of `attr` bytes (0
+    /// for none) has in place of that of its type: that of the attribute,
+    /// below the alignment of its type or of the name of its type too,
+    /// whatever the type (a structure, an array), as GCC and clang take it
+    /// on a variable (not on a member, which it only raises), else that of
+    /// the name of its type ([`Quals::align`]).
+    fn variable_named_align(&self, ty: &Type, quals: Quals, attr: u64) -> NamedAlign {
+        if attr == 0 { quals.align } else { NamedAlign::of(ty, attr) }
     }
 
     /// The alignment the name of the type of the object `e` designates
-    /// gives it, 0 for none, as `typeof` keeps it: that of a variable, a
-    /// member or what a pointer points to declared with such a name, but
-    /// not what an attribute of a variable asks ([`Parser::type_aligns`]).
-    fn typeof_align(&self, e: &Expr) -> u64 {
+    /// gives it, as `typeof` keeps it: that of a variable, a member or what
+    /// a pointer points to declared with such a name, but not what an
+    /// attribute of a variable asks ([`Parser::type_aligns`]). It may be
+    /// that of an array `e` is an element of, which says nothing of `e`
+    /// ([`NamedAlign::on`]).
+    fn typeof_align(&self, e: &Expr) -> NamedAlign {
         match &e.kind {
-            ExprKind::Local(id) => self.fctx.as_ref().and_then(|c| c.type_aligns.get(id)).copied().unwrap_or(0),
-            ExprKind::Global(sym) => self.type_aligns.get(sym).copied().unwrap_or(0),
+            ExprKind::Local(id) | ExprKind::CompoundLocal(id, _) => {
+                self.fctx.as_ref().and_then(|c| c.type_aligns.get(id)).copied().unwrap_or_default()
+            }
+            ExprKind::Global(sym) => self.type_aligns.get(sym).copied().unwrap_or_default(),
             // An element of an array: as the array was declared.
-            ExprKind::Deref(p) => match &p.kind {
-                ExprKind::Decay(a) => self.typeof_align(a),
-                ExprKind::PtrAdd(a, _, _) if let ExprKind::Decay(a) = &a.kind => self.typeof_align(a),
-                _ => self.named_align_of(e),
-            },
+            ExprKind::Deref(p) if let Some(array) = array_of(p) => self.typeof_align(array),
             _ => self.named_align_of(e),
         }
     }
 
     /// The alignment the name of a type gives the object `e` designates in
-    /// place of that of its type, 0 for none ([`Types::named_align`]): a
-    /// variable or a member declared with such a name, or what a pointer to
-    /// one points to ([`Type::Aligned`]).
-    pub(super) fn named_align_of(&self, e: &Expr) -> u64 {
+    /// place of that of its type ([`Types::named_align`]): a variable, a
+    /// compound literal or a member declared with such a name, or what a
+    /// pointer to one points to ([`Type::Aligned`]).
+    pub(super) fn named_align_of(&self, e: &Expr) -> NamedAlign {
         match &e.kind {
-            ExprKind::Local(id) => self.fctx.as_ref().map_or(0, |c| c.locals[*id as usize].named_align),
-            ExprKind::Global(sym) => self.unit.named_aligns.get(sym).copied().unwrap_or(0),
+            ExprKind::Local(id) | ExprKind::CompoundLocal(id, _) => {
+                self.fctx.as_ref().map_or(NamedAlign::NONE, |c| c.locals[*id as usize].named_align)
+            }
+            ExprKind::Global(sym) => self.unit.named_aligns.get(sym).copied().unwrap_or_default(),
             ExprKind::Member(_, f) => f.named_align,
-            ExprKind::Deref(p) => p.ty.pointee_align().map_or(0, u64::from),
-            _ => 0,
+            // An element of an array: as the array was declared, an
+            // attribute of the variable aside, which is not of its elements.
+            ExprKind::Deref(p) if let Some(array) = array_of(p) => self.typeof_align(array),
+            ExprKind::Deref(p) => NamedAlign::of(&e.ty, p.ty.pointee_align().map_or(0, u64::from)),
+            _ => NamedAlign::NONE,
         }
     }
 
@@ -953,6 +973,7 @@ impl Parser {
             if attrs.infer {
                 self.infer(&mut d, storage, loc)?;
             }
+            self.check_alignas(&d, storage, &attrs, attrs.align, loc)?;
             if attrs.constexpr {
                 let sym = self.symbol_of(&name, asm_name);
                 self.constexpr_global(name, sym, d, storage, attrs, loc)?;
@@ -1506,6 +1527,7 @@ impl Parser {
                 "_Alignas" => {
                     self.pos += 1;
                     self.expect("(")?;
+                    let place = self.loc();
                     let a = if self.is_type_start() {
                         let (ty, named) = self.named_type_name()?;
                         self.types.named_align(&ty, named)
@@ -1517,6 +1539,11 @@ impl Parser {
                         }
                     };
                     self.expect(")")?;
+                    if a != 0 && !a.is_power_of_two() {
+                        return err(place, "requested alignment is not a power of 2");
+                    }
+                    // `_Alignas(0)` asks for nothing.
+                    attrs.alignas |= a != 0;
                     attrs.align = attrs.align.max(a);
                     continue;
                 }
@@ -1605,8 +1632,10 @@ impl Parser {
                     ),
                 );
             }
-            if n > BITINT_MAXWIDTH {
-                return err(nloc, format!("a _BitInt of more than {BITINT_MAXWIDTH} bits is not supported"));
+            let most = self.types.bitint_maxwidth();
+            if n > most {
+                let on = if most < BITINT_MAXWIDTH { " on this target" } else { "" };
+                return err(nloc, format!("a _BitInt of more than {most} bits is not supported{on}"));
             }
             if attrs.vector.is_some() {
                 return err(loc, "a vector of _BitInt is not supported");
@@ -1815,18 +1844,18 @@ impl Parser {
     }
 
     /// The type of `typeof`, whether it is that of a volatile object, and
-    /// the alignment the name of a type gives it ([`Quals::align`], 0 for
-    /// none), kept as GCC and clang keep it: `typeof(v)` of a variable
-    /// declared `u32a v` is `u32a`, aligned as it says
-    /// ([`Parser::typeof_align`]).
-    fn typeof_spec(&mut self) -> Result<(Type, bool, u32)> {
+    /// the alignment the name of a type gives it ([`Quals::align`]), kept as
+    /// GCC and clang keep it: `typeof(v)` of a variable declared `u32a v` is
+    /// `u32a`, aligned as it says ([`Parser::typeof_align`]).
+    fn typeof_spec(&mut self) -> Result<(Type, bool, NamedAlign)> {
         self.expect("(")?;
         let out = if self.is_type_start() {
             let (ty, named) = self.named_type_name()?;
-            (ty, false, named as u32)
+            (ty, false, named)
         } else {
             let e = self.expr()?;
-            let align = self.typeof_align(&e) as u32;
+            let align = self.typeof_align(&e);
+            let align = if align.on(&e.ty) == 0 { NamedAlign::NONE } else { align };
             (e.ty, e.volatile, align)
         };
         self.expect(")")?;
@@ -1893,6 +1922,7 @@ impl Parser {
                 continue;
             }
             loop {
+                let place = self.loc();
                 let (name, ty, quals) = if self.is(":") {
                     (None, base.clone(), mattrs.quals)
                 } else {
@@ -1907,8 +1937,8 @@ impl Parser {
                     if !ty.is_integer() {
                         return err(e.loc, "a bit-field must have an integer type");
                     }
-                    if ty.is_int128() {
-                        return err(e.loc, "a bit-field of type __int128 is not supported");
+                    if ty.is_wide_int() {
+                        return err(e.loc, format!("a bit-field of type {} is not supported", self.types.name(&ty)));
                     }
                     let bits = match ty {
                         Type::Int(k @ IntKind::BitInt(_), _) => u64::from(k.width()),
@@ -1935,15 +1965,20 @@ impl Parser {
                         return err(self.loc(), format!("member of incomplete type '{}'", self.types.name(&ty)));
                     }
                 }
+                let align = mattrs.align.max(more.align);
+                if mattrs.alignas && width.is_some() {
+                    return err(place, "'_Alignas' cannot be applied to a bit-field");
+                }
+                self.check_alignas_of(&ty, quals, &mattrs, align, place)?;
                 members.push(Member {
                     name,
                     ty,
                     width,
-                    align: mattrs.align.max(more.align).max(1),
+                    align: align.max(1),
                     packed: mattrs.packed || more.packed,
                     volatile: quals.volatile,
                     quals: quals.chain(),
-                    named_align: quals.align.into(),
+                    named_align: quals.align,
                 });
                 if !self.eat(",") {
                     break;
@@ -2109,7 +2144,7 @@ impl Parser {
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
         while self.eat("*") {
-            let below = self.types.named_below(&ty, quals.align.into());
+            let below = self.types.named_below(&ty, quals.align);
             ty = Type::ptr_to_aligned(ty, quals.volatile, below);
             let below = quals.chain();
             quals = Quals { below, ..self.qualifiers()? };
@@ -2118,7 +2153,14 @@ impl Parser {
             // The inside applies to the type built by what follows it.
             let start = self.pos;
             self.skip_parens()?;
+            let elem = (!quals.align.is_none()).then(|| ty.clone());
+            let loc = self.loc();
             let ty = self.type_suffix(ty)?;
+            if let Some(elem) = elem
+                && ty.dims() > elem.dims()
+            {
+                self.check_named_elements(&elem, quals.align, loc)?;
+            }
             let saved_params = std::mem::take(&mut self.last_params);
             let end = self.pos;
             self.pos = start + 1;
@@ -2134,12 +2176,12 @@ impl Parser {
         while name.is_some() && self.is("[") && self.is_at(1, "[") {
             self.std_attributes(&mut name_attrs)?;
         }
-        let elem = (quals.align != 0).then(|| ty.clone());
+        let elem = (!quals.align.is_none()).then(|| ty.clone());
         let ty = self.type_suffix(ty)?;
         if let Some(elem) = elem
-            && ty.is_array()
+            && ty.dims() > elem.dims()
         {
-            self.check_named_elements(&elem, quals.align.into(), loc)?;
+            self.check_named_elements(&elem, quals.align, loc)?;
         }
         let params = std::mem::take(&mut self.last_params);
         self.name_attrs = name_attrs;
@@ -2151,11 +2193,34 @@ impl Parser {
     /// or to what does not divide it (`typedef struct { int a; char b; } t
     /// __attribute__((aligned(16)))`, `t a[2]`): they could not all be so
     /// aligned, as GCC and clang refuse them.
-    fn check_named_elements(&self, elem: &Type, named: u64, loc: Loc) -> Result<()> {
+    fn check_named_elements(&self, elem: &Type, named: NamedAlign, loc: Loc) -> Result<()> {
         if !self.types.is_complete(elem) || self.types.size(elem).is_multiple_of(self.types.named_align(elem, named)) {
             return Ok(());
         }
         err(loc, "alignment of array elements is greater than element size")
+    }
+
+    /// Refuses `_Alignas` where C forbids it, as GCC and clang do: on what
+    /// is neither a variable nor a member, and below the alignment of the
+    /// type ([`Parser::check_alignas_of`]).
+    fn check_alignas(&self, d: &Declarator, storage: Storage, attrs: &Attrs, align: u64, loc: Loc) -> Result<()> {
+        if attrs.alignas && (storage == Storage::Typedef || d.ty.is_func()) {
+            return err(loc, "'_Alignas' only applies to variables and members");
+        }
+        self.check_alignas_of(&d.ty, d.quals, attrs, align, loc)
+    }
+
+    /// Refuses `_Alignas` on a variable or a member of type `ty` when what
+    /// its declaration asks in all (`align`) is below the alignment its type
+    /// has, as the name of the type may say it (`quals`). The attribute
+    /// `aligned` alone may lower the alignment of a variable.
+    fn check_alignas_of(&self, ty: &Type, quals: Quals, attrs: &Attrs, align: u64, loc: Loc) -> Result<()> {
+        let least = self.types.named_align(ty, quals.align);
+        if !attrs.alignas || align >= least {
+            return Ok(());
+        }
+        let name = self.types.name(ty);
+        err(loc, format!("requested alignment is less than minimum alignment of {least} for type '{name}'"))
     }
 
     /// Whether a `(` opens a nested declarator rather than parameters.
@@ -2335,6 +2400,9 @@ impl Parser {
                 let ploc = self.loc();
                 self.pos_attr = None;
                 let (base, _, pattrs) = self.declspec()?;
+                if pattrs.alignas {
+                    return err(ploc, "'_Alignas' cannot be applied to a parameter");
+                }
                 let mut d = self.declarator(base, pattrs.quals)?;
                 // Attributes after the declarator of a parameter, as
                 // `int b __attribute__((unused))`: read and left, but a
@@ -2347,10 +2415,11 @@ impl Parser {
                 // An array is a pointer to its elements, which have the
                 // qualifiers; the parameter itself has none then.
                 let (ty, volatile, quals) = match d.ty {
-                    Type::Array(e, _) | Type::Vla(e, _) if d.quals.volatile => {
-                        (Type::ptr_to((*e).clone(), true), false, d.quals.chain().above())
+                    Type::Array(e, _) | Type::Vla(e, _) => {
+                        let below = self.types.named_below(&e, d.quals.align);
+                        let ty = Type::ptr_to_aligned((*e).clone(), d.quals.volatile, below);
+                        (ty, false, d.quals.chain().above())
                     }
-                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), false, d.quals.chain().above()),
                     t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
                     t => (t, d.quals.volatile, d.quals.chain()),
                 };
@@ -2383,8 +2452,9 @@ impl Parser {
     }
 
     /// A type name, with the alignment the name of a type gives it in place
-    /// of that of the type (0 for none: [`Quals::align`]), for `_Alignof`.
-    pub(super) fn named_type_name(&mut self) -> Result<(Type, u64)> {
+    /// of that of the type ([`Quals::align`]), for `_Alignof` and the
+    /// compound literals.
+    pub(super) fn named_type_name(&mut self) -> Result<(Type, NamedAlign)> {
         let (base, storage, attrs) = self.declspec()?;
         if storage != Storage::None {
             return err(self.loc(), "a storage class in a type name");
@@ -2393,7 +2463,7 @@ impl Parser {
         if let Some((n, loc)) = d.name {
             return err(loc, format!("unexpected name '{n}' in a type name"));
         }
-        Ok((d.ty, d.quals.align.into()))
+        Ok((d.ty, d.quals.align))
     }
 
     // --- Global variables ---
@@ -2452,12 +2522,12 @@ impl Parser {
         if attrs.thread_local {
             self.unit.thread_locals.insert(sym.clone());
         }
-        let named = self.variable_named_align(quals, attrs.align);
-        if named != 0 {
+        let named = self.variable_named_align(&gty, quals, attrs.align);
+        if !named.is_none() {
             self.unit.named_aligns.insert(sym.clone(), named);
         }
-        if quals.align != 0 {
-            self.type_aligns.insert(sym.clone(), quals.align.into());
+        if !quals.align.is_none() {
+            self.type_aligns.insert(sym.clone(), quals.align);
         }
         let g = &mut self.unit.globals[index];
         g.align = g.align.max(attrs.align);
@@ -2645,7 +2715,7 @@ impl Parser {
     fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
         let quals = Qualifiers::default();
-        ctx.locals.push(Local { name, ty, align, volatile, loc, quals, named_align: 0 });
+        ctx.locals.push(Local { name, ty, align, volatile, loc, quals, named_align: NamedAlign::NONE });
         ctx.locals.len() as u32 - 1
     }
 
@@ -2733,6 +2803,7 @@ impl Parser {
             if attrs.infer {
                 self.infer(&mut d, storage, loc)?;
             }
+            self.check_alignas(&d, storage, &attrs, align, loc)?;
             // A `constexpr` object of a block: a constant with static
             // storage, which its name gives as a value.
             let storage = match (attrs.constexpr, storage) {
@@ -2785,12 +2856,12 @@ impl Parser {
                 });
                 let index = self.unit.globals.len() - 1;
                 self.globals.insert(sym.clone(), GlobalState { index, defined: true });
-                let named = self.variable_named_align(d.quals, align);
-                if named != 0 {
+                let named = self.variable_named_align(&d.ty, d.quals, align);
+                if !named.is_none() {
                     self.unit.named_aligns.insert(sym.clone(), named);
                 }
-                if d.quals.align != 0 {
-                    self.type_aligns.insert(sym.clone(), d.quals.align.into());
+                if !d.quals.align.is_none() {
+                    self.type_aligns.insert(sym.clone(), d.quals.align);
                 }
                 if attrs.thread_local {
                     self.unit.thread_locals.insert(sym.clone());
@@ -2813,9 +2884,9 @@ impl Parser {
                 }
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.fctx().locals[id as usize].quals = d.quals.chain();
-                self.fctx().locals[id as usize].named_align = self.variable_named_align(d.quals, align);
-                if d.quals.align != 0 {
-                    self.fctx().type_aligns.insert(id, d.quals.align.into());
+                self.fctx().locals[id as usize].named_align = self.variable_named_align(&d.ty, d.quals, align);
+                if !d.quals.align.is_none() {
+                    self.fctx().type_aligns.insert(id, d.quals.align);
                 }
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
                 // `= {}` (C23): the array of variable length made zero
@@ -2993,7 +3064,8 @@ impl Parser {
                 // A switch on `__int128` compares the low word of values whose
                 // high word only extends its sign.
                 if [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
-                    return err(loc, "a case of a switch on __int128 beyond 64 bits is not supported");
+                    let name = self.types.name(&ty);
+                    return err(loc, format!("a case of a switch on {name} beyond 64 bits is not supported"));
                 }
                 let (lo, hi) = (lo as u64, hi as u64);
                 let sw = self.fctx().switches.last_mut().expect("checked");
@@ -3642,7 +3714,13 @@ mod tests {
         let u = parse_src("unsigned _BitInt(7) a; _BitInt(40) b; struct t { _BitInt(9) f : 9; } c;").unwrap();
         assert_eq!(global(&u, "a").ty, Type::Int(IntKind::BitInt(7), false));
         assert_eq!(u.types.size(&global(&u, "b").ty), 8);
-        assert!(parse_src("_BitInt(65) z;").unwrap_err().contains("64 bits"));
+        let u = parse_src("_BitInt(65) a; unsigned _BitInt(128) b; struct { char c; _BitInt(100) d; } s;").unwrap();
+        assert_eq!(global(&u, "a").ty, Type::Int(IntKind::BitInt(65), true));
+        assert_eq!((u.types.size(&global(&u, "b").ty), u.types.align(&global(&u, "b").ty)), (16, 8));
+        assert_eq!(u.types.size(&global(&u, "s").ty), 24);
+        assert!(parse_src("_BitInt(129) z;").unwrap_err().contains("128 bits"));
+        let on32 = parse_for(tokenize("_BitInt(65) z;", 0), Target::new(Arch::I686, Os::Linux));
+        assert!(on32.unwrap_err()[0].message.contains("64 bits is not supported on this target"));
         assert!(parse_src("_BitInt(1) z;").unwrap_err().contains("at least 2"));
         assert!(parse_src("struct t { _BitInt(9) f : 10; };").unwrap_err().contains("width"));
     }

@@ -20,7 +20,13 @@
    and its `va_arg` looks for it at an even one: the variable ones are left
    out there. Windows on ARM64: the other way round, clang passes it at an
    even place and looks for it at the next one: the variable ones at odd
-   places are left out there. */
+   places are left out there.
+
+   bitint.c is this file with `_BitInt(WIDTH)` in the place of __int128,
+   and structures of them passed by value (not on LoongArch64, where one is
+   aligned to 16 bytes, which RYVEX refuses to pass there). clang passes a
+   variable _BitInt at an even place on RISC-V, where its `va_arg` looks for
+   it at the next one: the variable ones at odd places are left out there. */
 
 #include <stdarg.h>
 
@@ -37,19 +43,29 @@
 #else
 #define ODD 1
 #endif
-#ifdef __mips__
+#if defined(__mips__) && !defined(WIDTH)
 #define VARIABLE 0
 #else
 #define VARIABLE 1
 #endif
-#if defined(_WIN32) && defined(__aarch64__)
+#if defined(_WIN32) && defined(__aarch64__) || defined(WIDTH) && defined(__riscv)
 #define ODD_VARIABLE 0
 #else
 #define ODD_VARIABLE ODD
 #endif
+#if defined(WIDTH) && !defined(__loongarch__)
+#define STRUCTURES 1
+#else
+#define STRUCTURES 0
+#endif
 
+#ifdef WIDTH
+typedef _BitInt(WIDTH) i128;
+typedef unsigned _BitInt(WIDTH) u128;
+#else
 typedef __int128 i128;
 typedef unsigned __int128 u128;
+#endif
 typedef unsigned long long u64;
 typedef long long i64;
 
@@ -68,12 +84,12 @@ struct holder {
     char c;
     i128 v;
     long l;
-    unsigned __int128 u;
+    u128 u;
 };
 
 i128 MINE(ret)(i64 k) { return make(k, 1); }
 
-u128 MINE(uret)(u128 x) { return ~x + 3 + (x >> 100); }
+u128 MINE(uret)(u128 x) { return ~x + 3 + (x >> 60); }
 
 i128 MINE(first)(i128 a, i64 b) { return a + b; }
 
@@ -173,9 +189,43 @@ function MINE(pick)(void) { return MINE(first); }
 void MINE(fill)(i128 v, u128 u, struct holder *h) {
     h->c = (char)v;
     h->v = v;
-    h->l = (long)(v >> 70);
+    h->l = (long)(v >> 40);
     h->u = u + h->c;
 }
+
+#if STRUCTURES
+struct lone {
+    i128 v;
+};
+struct large {
+    i64 a;
+    i128 v;
+    char c;
+};
+
+i128 MINE(of_lone)(i64 a, struct lone x, i64 b, struct lone y) { return x.v + (y.v >> 3) + a * 5 + b; }
+
+struct lone MINE(ret_lone)(i128 x) {
+    struct lone s = { x - 9 };
+    return s;
+}
+
+i128 MINE(many_lone)(struct lone a, i64 b, double c, struct lone d, i64 e, struct lone f, i64 g, i64 h) {
+    return (a.v ^ d.v) - f.v + b + (i64)(c * 4) + 3 * e + 5 * g + 7 * h;
+}
+
+struct large MINE(of_large)(struct large s, i128 by) {
+    s.v += by;
+    s.a++;
+    s.c = (char)by;
+    return s;
+}
+
+i128 THEIRS(of_lone)(i64, struct lone, i64, struct lone);
+struct lone THEIRS(ret_lone)(i128);
+i128 THEIRS(many_lone)(struct lone, i64, double, struct lone, i64, struct lone, i64, i64);
+struct large THEIRS(of_large)(struct large, i128);
+#endif
 
 i128 THEIRS(ret)(i64);
 u128 THEIRS(uret)(u128);
@@ -243,6 +293,21 @@ void MINE(run)(i64 k) {
     MINE(fill)(x, u, &g);
     check(fold(h.v) + (u64)h.c + (u64)h.l + fold((i128)h.u));
     check(fold(g.v) + (u64)g.c + (u64)g.l + fold((i128)g.u));
+#if STRUCTURES
+    struct lone sx = { x }, sy = { y }, sz = { z };
+    struct large l = { k, x, 1 }, m;
+    check(r(THEIRS(ret_lone)(z).v));
+    check(r(MINE(ret_lone)(z).v));
+    check(r(THEIRS(of_lone)(k, sx, k + 1, sy)));
+    check(r(MINE(of_lone)(k, sx, k + 1, sy)));
+    check(r(THEIRS(many_lone)(sx, k, half, sy, k + 1, sz, k + 2, k + 3)));
+    check(r(MINE(many_lone)(sx, k, half, sy, k + 1, sz, k + 2, k + 3)));
+    m = THEIRS(of_large)(l, y);
+    check(r(m.v) + (u64)m.a + (unsigned char)m.c);
+    m = MINE(of_large)(l, y);
+    check(r(m.v) + (u64)m.a + (unsigned char)m.c);
+    check(sizeof(struct lone) * 100 + _Alignof(struct lone) * 10000 + sizeof(struct large));
+#endif
 #if ODD
     check(r(THEIRS(second)(k, x)));
     check(r(MINE(second)(k, x)));

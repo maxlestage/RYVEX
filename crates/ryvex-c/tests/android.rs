@@ -12,7 +12,8 @@
 //!   status (three at the later API level whose functions they use);
 //! - the calling convention between ryvex-c and the clang of the NDK: the
 //!   two sides of `abi/abi.c`, `abi/registers.c`, `abi/variable.c`,
-//!   `abi/many_variable.c`, `abi/int128.c`, `abi/vectors.c`, `abi/packed.c`,
+//!   `abi/many_variable.c`, `abi/int128.c`, `abi/bitint.c`,
+//!   `abi/vectors.c`, `abi/packed.c`,
 //!   `abi/long_double.c` and `abi/long_double_records.c`, each side by
 //!   each compiler, ryvex-c at -O0 and -O2, with the binary128 `long double`
 //!   of Android: in vector registers on AArch64 and in those of SSE on
@@ -608,6 +609,7 @@ fn calling_convention_of(a: &Android) {
         ("long_double.c", 140),
         ("long_double_records.c", 240),
         ("int128.c", 120),
+        ("bitint.c", 120),
         ("vectors.c", 100),
         ("packed.c", 400),
         ("aligned_records.c", 150),
@@ -624,7 +626,7 @@ fn calling_convention_of(a: &Android) {
         let skip = match file {
             "long_double_records.c" => arch == Arch::Riscv64 || bits32,
             "aligned_records.c" => arch != Arch::Aarch64,
-            "int128.c" | "long_double.c" | "vectors.c" => bits32,
+            "int128.c" | "bitint.c" | "long_double.c" | "vectors.c" => bits32,
             _ => false,
         };
         if skip {

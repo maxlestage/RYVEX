@@ -439,6 +439,14 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows() {
     both_ways(&wine, "int128", 100);
 }
 
+/// `_BitInt` of 100 bits between ryvex-c and clang: arguments and
+/// structures of one by the address of a copy, results in memory.
+#[test]
+fn ryvex_c_and_clang_pass_bit_integers_with_the_convention_of_windows() {
+    let Some(wine) = tools("_BitInt between ryvex-c and clang") else { return };
+    both_ways(&wine, "bitint", 120);
+}
+
 /// The vectors of GCC (`vector_size`) of 2 to 16 bytes between ryvex-c
 /// and clang, in both directions and at both levels (`abi/vectors.c`):
 /// arguments by the address of a copy aligned to 16 bytes, those of one

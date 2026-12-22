@@ -334,6 +334,12 @@
 //!   `f64` of its bits, the low doubleword first); on ARM64, a variable one
 //!   from an even word ([`va_even`], where clang's caller puts it).
 //!
+//! A `_BitInt` of more than 64 bits (up to 128) is two `i64` too, and
+//! travels as an `__int128` ([`as_int128`]) but on x86-64: System V has it
+//! as a structure of two `long` (on the stack at a multiple of 8 bytes),
+//! Windows returns it in memory. The bits above its own are unspecified in
+//! those registers: the front-end extends them again.
+//!
 //! # `long double`
 //!
 //! On RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux, RISC-V 32 and
@@ -718,6 +724,7 @@ pub fn scalar(t: &Type) -> T {
     match t {
         Type::Int(k, _) => match k {
             IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
+            // One of more than 64 bits: each of its two words.
             IntKind::BitInt(n) if *n > 32 => T::I64,
             _ => T::I32,
         },
@@ -1470,16 +1477,20 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             // its unit.
             let mut bits = vec![false; eightbytes as usize];
             bit_field_eightbytes(t, 0, types, &mut bits);
-            let pieces = (0..eightbytes)
+            let within = |i: u32| {
+                let lo = i as u64 * 8;
+                ls.iter().filter(move |(t, o)| *o < lo + 8 && *o + types.size(t) > lo)
+            };
+            // The last eightbyte of a structure aligned to 16 bytes may be
+            // padding alone: of no class, it takes no register.
+            let padding = eightbytes == 2 && !bits[1] && within(1).next().is_none() && within(0).next().is_some();
+            let pieces = (0..eightbytes - u32::from(padding))
                 .map(|i| {
-                    let lo = i as u64 * 8;
                     // A vector of 8 bytes is of the class SSE, as a
-                    // `double` ([`vector_aggregate`]).
+                    // `double` ([`vector_aggregate`]); an integer of 16
+                    // bytes is in both eightbytes.
                     let sse = !bits[i as usize]
-                        && ls
-                            .iter()
-                            .filter(|(_, o)| *o >= lo && *o < lo + 8)
-                            .all(|(t, _)| t.is_float() || t.is_vector() && types.size(t) == 8);
+                        && within(i).all(|(t, _)| t.is_float() || t.is_vector() && types.size(t) == 8);
                     (if sse { T::F64 } else { T::I64 }, i * 8)
                 })
                 .collect();
@@ -1666,7 +1677,7 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
             None => (Class::Indirect, Some(VECTOR_MEMBER.into())),
         },
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
-        t if t.is_int128() => int128(conv, pass),
+        t if t.is_wide_int() => int128(t, conv, pass),
         t if types.is_x87(t) => x87(conv, pass),
         t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
@@ -1775,7 +1786,9 @@ fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<C
             if classes.contains(&Eightbyte::Memory) {
                 return Some(Class::Indirect);
             }
-            let pieces = classes
+            // Padding alone takes no register.
+            let used = classes.iter().rposition(|c| *c != Eightbyte::None).map_or(classes.len(), |i| i + 1);
+            let pieces = classes[..used]
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (if *c == Eightbyte::Integer { T::I64 } else { T::F64 }, 8 * i as u32));
@@ -1857,6 +1870,10 @@ fn sysv_eightbytes(t: &Type, types: &Types) -> Vec<Eightbyte> {
                 _ => put(at, E::Memory),
             },
             None if l.is_float() => put(at, E::Sse),
+            None if l.is_wide_int() => {
+                put(at, E::Integer);
+                put(at + 1, E::Integer);
+            }
             None => put(at, E::Integer),
         }
     }
@@ -2100,13 +2117,23 @@ fn x87(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// an argument on Windows on x86-64; elsewhere the two doublewords of its
 /// bytes, the high one first in big-endian as in memory. Windows returns
 /// one in xmm0: two `f64` of its bits, which the backend puts in the two
-/// halves of xmm0.
-fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
+/// halves of xmm0. A `_BitInt` of more than 64 bits as an `__int128`, but
+/// returned in memory by Windows on x86-64.
+fn int128(t: &Type, conv: Conv, pass: Pass) -> (Class, Option<String>) {
     match (conv, pass) {
+        (Conv::Win64, _) if t.is_wide_bitint() => (Class::Indirect, None),
         (Conv::S390x, _) | (Conv::Win64, Pass::Named | Pass::Variable) => (Class::Indirect, None),
         (Conv::Win64, Pass::Result) => (Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]), None),
         _ => (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None),
     }
+}
+
+/// Whether an integer of two doublewords is where the convention puts an
+/// `__int128`: one is, and a `_BitInt` of more than 64 bits, but on x86-64
+/// System V, which has that one as a structure of two `long`: with fewer
+/// than two registers left, on the stack at a multiple of 8 bytes.
+pub fn as_int128(t: &Type, conv: Conv) -> bool {
+    t.is_int128() || t.is_wide_bitint() && conv != Conv::SysV
 }
 
 /// Whether a value of this type is at an even place of the arguments, a
@@ -2118,7 +2145,7 @@ fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// LoongArch ([`vector_pair`]), a vector aligned to 16 bytes or more on
 /// MIPS64, or an aggregate with vectors aligned so.
 pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
-    t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
+    as_int128(t, conv) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
         || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
         || vector_pair(t, conv, types)
         || conv == Conv::N64 && vector_like(t, types) && types.align(t) >= 16
@@ -2231,7 +2258,9 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         // not all find a register of their kinds, whole on the stack (at a
         // multiple of 16 bytes when it is aligned to 16). A structure of a
         // binary128 `long double` takes one register of SSE (below).
-        if conv == Conv::SysV && types.align(p) <= 16 && p.is_record() && quad_members(p, conv, types) == 0 {
+        // A `_BitInt` of more than 64 bits is such a structure.
+        let record = p.is_record() || p.is_wide_bitint();
+        if conv == Conv::SysV && types.align(p) <= 16 && record && quad_members(p, conv, types) == 0 {
             let whole = match &c {
                 Class::Indirect => true,
                 Class::Pieces(pieces) => {
@@ -2275,7 +2304,7 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
             // An `__int128` takes an even pair of registers, or 16 bytes of
             // the stack at a multiple of 16, and so does a structure of 16
             // bytes aligned to 16 on Linux ([`even_pair`]).
-            let wide = p.is_int128() || even_pair(p, conv, types);
+            let wide = as_int128(p, conv) || even_pair(p, conv, types);
             if wide && ni % 2 == 1 && ni + 3 <= gprs {
                 pad.push(T::I64);
                 ni += 1;
@@ -2528,7 +2557,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         // RISC-V 64 and LoongArch: one of 16 bytes as an `__int128`.
         let mut pad = vec![];
         let even_vector = conv == Conv::N64 && vector_like(p, types) && types.align(p) >= 16;
-        if p.is_int128() || types.is_quad(p) || even_vector || vector_pair(p, conv, types) {
+        if as_int128(p, conv) || types.is_quad(p) || even_vector || vector_pair(p, conv, types) {
             match conv {
                 Conv::V9 if ni % 2 == 1 => {
                     pad.push(T::I64);
@@ -3474,7 +3503,7 @@ fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> S
         let c = classify(p, conv, types, Pass::Variable).0;
         // An `__int128` at an even place.
         let odd = (sig.ir_params.len() - usize::from(sig.sret)) % 2 == 1;
-        let pad = if p.is_int128() && odd { vec![T::I64] } else { vec![] };
+        let pad = if as_int128(p, conv) && odd { vec![T::I64] } else { vec![] };
         sig.ir_params.extend(&pad);
         pads.push(pad);
         match &c {
@@ -3566,7 +3595,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         }
         if !in_regs {
             // An `__int128` on the stack is at a multiple of 16 bytes.
-            if p.is_int128() && stack.next_multiple_of(8) % 16 == 8 {
+            if as_int128(p, conv) && stack.next_multiple_of(8) % 16 == 8 {
                 pad.push(T::I64);
                 on_stack(&mut stack, T::I64);
             }

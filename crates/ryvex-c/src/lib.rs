@@ -93,7 +93,15 @@
 //! RYVEX in the place of the few that depend on the architecture
 //! (`bits/wordsize.h`, `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`):
 //! enough for the types and the macros of the standard headers, not for the
-//! structures of the system the host lays out in its own way. For Windows
+//! structures of the system the host lays out in its own way. RYVEX does
+//! not define `__GNUC__`; what the headers of glibc then leave out or do
+//! otherwise, headers of RYVEX in front of a few of them put back: the
+//! macros of `<math.h>` that tell the class of a float are the builtins
+//! (`signbit` is 1 as with clang, and a constant of a constant),
+//! `register_t` is the integer of a register, `strdupa` is there. The
+//! signaling NaNs of `<math.h>` (`SNAN`) and `_Float128` are left out.
+//! `<tgmath.h>` is RYVEX's own over every C library, without complex
+//! numbers. For Windows
 //! and macOS they are part of RYVEX
 //! ([`libc_headers`]): the headers of C17, written for `msvcrt.dll` and for
 //! libSystem, found after the directories of [`Options::include_dirs`] and
@@ -135,9 +143,14 @@
 //! `<stdckdint.h>`. Some are there in every edition, as with clang: the
 //! separators of digits, binary constants, `[[...]]`, `_BitInt(N)` and
 //! `__auto_type`, `#elifdef`, `#embed`, `__VA_OPT__`. `_BitInt(N)` goes up
-//! to 64 bits ([`types::BITINT_MAXWIDTH`]), in the storage of the smallest
-//! standard integer that holds it, as clang lays it out on every target.
-//! Not supported: `_BitInt` beyond 64 bits, the decimal floats
+//! to 128 bits on the targets of 64 bits ([`types::BITINT_MAXWIDTH`], which
+//! is clang's limit too but on x86) and to 64 on those of 32: in the storage
+//! of the smallest standard integer that holds it, beyond 64 bits in two
+//! doublewords aligned to 8 bytes (16 on AArch64 and LoongArch64), as clang
+//! lays it out on every target, and passed as clang passes it ([`abi`]).
+//! Beyond 64 bits it has the limits of `__int128` (above); on LoongArch64 a
+//! structure of one, aligned to 16 bytes, does not cross a call to another
+//! module. Not supported: `_BitInt` beyond 128 bits, the decimal floats
 //! (`_Decimal32`...), the builtins `__builtin_stdc_...` (the C library's
 //! `<stdbit.h>` calls its own functions).
 //!
@@ -532,7 +545,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 16\0");
+        out.extend_from_slice(b"ryvex-c front-end 17\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
