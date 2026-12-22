@@ -580,6 +580,17 @@ struct FnGen<'a> {
     locals: Vec<Value>,
     breaks: Vec<Block>,
     conts: Vec<Block>,
+    /// The stack pointer before each array of variable length whose scope
+    /// the current statement is in, outermost first: what a jump out of the
+    /// scope of some of them gives the stack back to.
+    vlas: Vec<Value>,
+    /// How many of these arrays each label is in the scope of. Empty when
+    /// the function declares none, or has no label.
+    label_vlas: HashMap<Rc<str>, usize>,
+    /// The same for the end of each loop and `switch` around the statement
+    /// (`break`), and for the next turn of each loop (`continue`).
+    break_vlas: Vec<usize>,
+    cont_vlas: Vec<usize>,
     switches: Vec<(Vec<Block>, Option<Block>)>,
     labels: HashMap<Rc<str>, Block>,
     sret: Option<Value>,
@@ -708,21 +719,6 @@ fn whole_fast(unit: &Unit, def: &FuncDef) -> bool {
     start && !rest.iter().any(|s| others(s, &fast))
 }
 
-/// Whether a statement holds a label a `goto` can reach, or with `cases`,
-/// a `case` or a `default` of a switch around it.
-fn has_label(s: &Stmt, cases: bool) -> bool {
-    match s {
-        Stmt::Label(..) => true,
-        Stmt::Case(_, s) | Stmt::Default(s) => cases || has_label(s, cases),
-        Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|s| has_label(s, cases)),
-        Stmt::If(_, a, b) => has_label(a, cases) || b.as_ref().is_some_and(|b| has_label(b, cases)),
-        Stmt::While(_, b) | Stmt::DoWhile(b, _) => has_label(b, cases),
-        Stmt::For(i, _, _, b) => i.as_ref().is_some_and(|i| has_label(i, cases)) || has_label(b, cases),
-        Stmt::Switch(_, b, ..) => has_label(b, false),
-        _ => false,
-    }
-}
-
 fn vt(t: &Type) -> T {
     abi::mem_type(t)
 }
@@ -740,6 +736,10 @@ impl<'a> FnGen<'a> {
             locals: vec![],
             breaks: vec![],
             conts: vec![],
+            vlas: vec![],
+            label_vlas: HashMap::new(),
+            break_vlas: vec![],
+            cont_vlas: vec![],
             switches: vec![],
             labels: HashMap::new(),
             sret: None,
@@ -2354,6 +2354,9 @@ impl<'a> FnGen<'a> {
         }
         let body = self.new_block();
         self.jump_from_entry(body);
+        if def.locals.iter().any(|l| l.ty.is_vla()) {
+            self.find_labels(&def.body, &mut 0);
+        }
         // The outermost compound statement is the scope of the parameters.
         match &def.body {
             Stmt::Block(stmts) => self.block(stmts)?,
@@ -2635,6 +2638,8 @@ impl<'a> FnGen<'a> {
                         let t = self.size_t();
                         let n = self.load(t, self.locals[*size as usize], 0);
                         let n = if t == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
+                        let sp = self.push(Inst::StackSave, Some(T::Ptr));
+                        self.vlas.push(sp);
                         let p = self.push(Inst::Alloca(n, align as u32), Some(T::Ptr));
                         self.store(p, self.locals[*id as usize], 0);
                         continue;
@@ -2677,42 +2682,35 @@ impl<'a> FnGen<'a> {
             }
             Stmt::While(c, body) => {
                 let (head, bb, end) = (self.new_block(), self.new_block(), self.new_block());
-                let saved = self.save_stack_for(body);
                 self.at(c.loc);
                 self.enter(head);
-                self.restore_stack(saved);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(bb);
                 self.loop_body(body, end, head)?;
                 self.jump(head);
                 self.switch_to(end);
-                self.restore_stack(saved);
             }
             Stmt::DoWhile(body, c) => {
                 let (bb, test, end) = (self.new_block(), self.new_block(), self.new_block());
-                let saved = self.save_stack_for(body);
                 self.enter(bb);
-                self.restore_stack(saved);
                 self.loop_body(body, end, test)?;
                 self.at(c.loc);
                 self.enter(test);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(end);
-                self.restore_stack(saved);
             }
             Stmt::For(init, c, step, body) => {
                 // Its declarations are in a scope of their own.
                 let outer = init.is_some().then(|| self.open_scope());
+                let vlas = self.vlas.len();
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
                 let (head, bb, next, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
-                let saved = self.save_stack_for(body);
                 if let Some(c) = c {
                     self.at(c.loc);
                 }
                 self.enter(head);
-                self.restore_stack(saved);
                 match c {
                     Some(c) => self.cond_branch(c, bb, end)?,
                     None => self.jump(bb),
@@ -2728,7 +2726,8 @@ impl<'a> FnGen<'a> {
                 }
                 self.jump(head);
                 self.switch_to(end);
-                self.restore_stack(saved);
+                self.leave_vlas(vlas);
+                self.vlas.truncate(vlas);
                 if let Some(outer) = outer {
                     self.close_scope(outer);
                 }
@@ -2769,18 +2768,16 @@ impl<'a> FnGen<'a> {
                         list.push(((lo as u64).wrapping_add(k) & t.mask(), blocks[n]));
                     }
                 }
-                // The memory of the arrays of variable length of the body
-                // is given back at its end (after a `break` too).
-                let saved = self.save_stack_for(body);
                 self.term(Term::Switch(v, list, default.unwrap_or(end)));
                 self.switches.push((blocks, default));
                 self.breaks.push(end);
+                self.break_vlas.push(self.vlas.len());
                 let r = self.stmt(body);
                 self.breaks.pop();
+                self.break_vlas.pop();
                 self.switches.pop();
                 r?;
                 self.enter(end);
-                self.restore_stack(saved);
             }
             Stmt::Case(n, s) => {
                 let b = self.switches.last().expect("in a switch").0[*n];
@@ -2799,14 +2796,19 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Goto(name, _) => {
                 let b = self.label_block(name);
+                if let Some(&n) = self.label_vlas.get(name) {
+                    self.leave_vlas(n);
+                }
                 self.jump(b);
             }
             Stmt::Break => {
                 let b = *self.breaks.last().expect("checked by the parser");
+                self.leave_vlas(*self.break_vlas.last().expect("as many"));
                 self.jump(b);
             }
             Stmt::Continue => {
                 let b = *self.conts.last().expect("checked by the parser");
+                self.leave_vlas(*self.cont_vlas.last().expect("as many"));
                 self.jump(b);
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
@@ -2818,61 +2820,71 @@ impl<'a> FnGen<'a> {
     fn block(&mut self, stmts: &[Stmt]) -> Result<()> {
         // The arrays of variable length of the block give back their
         // memory at its end.
-        let first = stmts.iter().position(|s| self.declares_vla(s, false));
-        let mut saved = None;
+        let outer = self.vlas.len();
         // A pragma of contraction holds to the end of the block.
         let contract = self.contract;
-        for (i, s) in stmts.iter().enumerate() {
-            if Some(i) == first && !stmts[i..].iter().any(|s| has_label(s, true)) {
-                saved = Some(self.push(Inst::StackSave, Some(T::Ptr)));
-            }
+        for s in stmts {
             self.stmt(s)?;
         }
-        if let Some(sp) = saved {
-            self.push(Inst::StackRestore(sp), None);
-        }
+        self.leave_vlas(outer);
+        self.vlas.truncate(outer);
         self.contract = contract;
         Ok(())
     }
 
-    /// Whether a statement declares an array of variable length: itself, or
-    /// with `deep`, in the statements it holds.
-    fn declares_vla(&self, s: &Stmt, deep: bool) -> bool {
-        match s {
-            Stmt::Decl(items) => items.iter().any(|(id, _)| self.def.locals[*id as usize].ty.is_vla()),
-            Stmt::Seq(v) => v.iter().any(|s| self.declares_vla(s, deep)),
-            _ if !deep => false,
-            Stmt::Block(v) => v.iter().any(|s| self.declares_vla(s, true)),
-            Stmt::If(_, a, b) => self.declares_vla(a, true) || b.as_ref().is_some_and(|b| self.declares_vla(b, true)),
-            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => self.declares_vla(b, true),
-            Stmt::For(i, _, _, b) => {
-                i.as_ref().is_some_and(|i| self.declares_vla(i, true)) || self.declares_vla(b, true)
-            }
-            Stmt::Case(_, s) | Stmt::Default(s) | Stmt::Label(_, s, _) => self.declares_vla(s, true),
-            _ => false,
+    /// Gives back the memory of the arrays of variable length declared after
+    /// the first `n` whose scope the statement is in: a jump leaves their
+    /// scope. C has no jump into the scope of one (C17 6.8.6.1p1), so that
+    /// every way here has passed by their declarations.
+    fn leave_vlas(&mut self, n: usize) {
+        if let Some(&sp) = self.vlas.get(n) {
+            self.push(Inst::StackRestore(sp), None);
         }
     }
 
-    /// The stack pointer before a loop or a switch whose body declares
-    /// arrays of variable length, to give their memory back at each turn
-    /// and at the end; none when the body has labels (a `goto` from
-    /// outside would not pass by this point).
-    fn save_stack_for(&mut self, body: &Stmt) -> Option<Value> {
-        (self.declares_vla(body, true) && !has_label(body, false)).then(|| self.push(Inst::StackSave, Some(T::Ptr)))
-    }
-
-    fn restore_stack(&mut self, saved: Option<Value>) {
-        if let Some(sp) = saved {
-            self.push(Inst::StackRestore(sp), None);
+    /// How many arrays of variable length each label of a statement is in
+    /// the scope of, `n` being those declared before it, changed by those it
+    /// declares ([`FnGen::label_vlas`]).
+    fn find_labels(&mut self, s: &Stmt, n: &mut usize) {
+        let mut inner = *n;
+        match s {
+            Stmt::Decl(items) => {
+                *n += items.iter().filter(|(id, _)| self.def.locals[*id as usize].ty.is_vla()).count();
+            }
+            Stmt::Seq(v) => v.iter().for_each(|s| self.find_labels(s, n)),
+            Stmt::Label(name, s, _) => {
+                self.label_vlas.insert(name.clone(), *n);
+                self.find_labels(s, n);
+            }
+            Stmt::Case(_, s) | Stmt::Default(s) => self.find_labels(s, n),
+            Stmt::Block(v) => v.iter().for_each(|s| self.find_labels(s, &mut inner)),
+            Stmt::If(_, a, b) => {
+                self.find_labels(a, &mut inner);
+                if let Some(b) = b {
+                    self.find_labels(b, &mut inner);
+                }
+            }
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => self.find_labels(b, &mut inner),
+            Stmt::For(i, _, _, b) => {
+                if let Some(i) = i {
+                    self.find_labels(i, &mut inner);
+                }
+                self.find_labels(b, &mut inner);
+            }
+            _ => {}
         }
     }
 
     fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
         self.breaks.push(brk);
         self.conts.push(cont);
+        self.break_vlas.push(self.vlas.len());
+        self.cont_vlas.push(self.vlas.len());
         let r = self.stmt(body);
         self.breaks.pop();
         self.conts.pop();
+        self.break_vlas.pop();
+        self.cont_vlas.pop();
         r
     }
 
@@ -4402,6 +4414,7 @@ impl<'a> FnGen<'a> {
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
                 let contract = self.contract;
+                let outer = self.vlas.len();
                 for s in rest {
                     self.stmt(s)?;
                 }
@@ -4412,6 +4425,12 @@ impl<'a> FnGen<'a> {
                         RV::None
                     }
                 };
+                // Its arrays of variable length give back their memory, unless
+                // the value is still read there.
+                if !matches!(v, RV::Mem(..)) {
+                    self.leave_vlas(outer);
+                }
+                self.vlas.truncate(outer);
                 self.contract = contract;
                 v
             }
