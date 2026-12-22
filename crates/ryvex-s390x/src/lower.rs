@@ -189,6 +189,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         }
         marks.mark(&l.out, Origin::Term(b));
         l.term(b);
+        p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
@@ -209,6 +210,7 @@ impl Lower<'_> {
     }
 
     fn reg(&mut self, v: Value) -> Reg {
+        self.p.read(v);
         if let Some(r) = self.vregs[v.index()] {
             return r;
         }
@@ -885,6 +887,26 @@ impl Lower<'_> {
         }
     }
 
+    /// The copies of the phis of `to` on the edge from `b`, which are
+    /// parallel: every source is read before any phi is written.
+    fn phi_copies(&mut self, b: Block, to: Block) {
+        let moves = self.p.phi_moves(b, to);
+        let temps: Vec<(Reg, Value, Type)> = moves
+            .iter()
+            .map(|&(phi, src)| {
+                let t = self.ty(phi);
+                let tmp = self.tmp(class(t));
+                let s = self.reg(src);
+                self.mov(t, tmp, s);
+                (tmp, phi, t)
+            })
+            .collect();
+        for (tmp, phi, t) in temps {
+            let d = self.reg(phi);
+            self.mov(t, d, tmp);
+        }
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -913,25 +935,17 @@ impl Lower<'_> {
                 self.e(Inst::Ret { rets })
             }
             Term::Jump(to) => {
-                let moves = self.p.phi_moves(b, to);
-                let temps: Vec<(Reg, Value, Type)> = moves
-                    .iter()
-                    .map(|&(phi, src)| {
-                        let t = self.ty(phi);
-                        let tmp = self.tmp(class(t));
-                        let s = self.reg(src);
-                        self.mov(t, tmp, s);
-                        (tmp, phi, t)
-                    })
-                    .collect();
-                for (tmp, phi, t) in temps {
-                    let d = self.reg(phi);
-                    self.mov(t, d, tmp);
-                }
+                self.phi_copies(b, to);
                 let target = self.block_index(to);
                 self.e(Inst::Jump { target })
             }
             Term::Br(c, then, other) => {
+                // The copies of an edge back to the head of a loop, before
+                // the branch (see `prepare::latch_copies`).
+                if let Some(to) = self.p.latch[b.index()] {
+                    self.phi_copies(b, to);
+                    self.p.copied(b, to);
+                }
                 let test = if self.fused[c.index()] {
                     let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
                     self.test(cond, a, b)

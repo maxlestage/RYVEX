@@ -677,13 +677,20 @@ fn debug_under_qemu(name: &str, qemu: &str, path: &Path, m: &Module, map: &LineM
     }
     let fact = map.function("fact").unwrap();
     let main = map.function("main").unwrap();
-    // The first line with code after the prologue: `v1 = iconst 1`.
-    let first = fact.value_line(Value(1)).unwrap();
+    // The first line with code after the prologue: `v1 = iconst 1`, or
+    // the copies of the phis on `jump b1`, which compute it when they are
+    // all that reads it.
+    let (jump, br) = (fact.term_line(Block(0)).unwrap(), fact.term_line(Block(1)).unwrap());
+    let constant = fact.value_line(Value(1)).unwrap();
+    let (first, source) = if text.contains(&format!("`fact at sample.ry-ir:{constant}\n")) {
+        (constant, "v1:i64 = iconst 1")
+    } else {
+        (jump, "jump b1")
+    };
     assert!(text.contains(&format!("`fact at sample.ry-ir:{first}\n")), "{name}: lldb:\n{text}");
-    let shown = text.lines().any(|l| l.starts_with(&format!("-> {first} ")) && l.ends_with("v1:i64 = iconst 1"));
+    let shown = text.lines().any(|l| l.starts_with(&format!("-> {first} ")) && l.ends_with(source));
     assert!(shown, "{name}: lldb shows no line {first} of the text:\n{text}");
     // `next`: the copies of the phis on `jump b1`, or the branch of b1.
-    let (jump, br) = (fact.term_line(Block(0)).unwrap(), fact.term_line(Block(1)).unwrap());
     let step = text.split("stop reason = step over").nth(1).unwrap_or_else(|| panic!("{name}: lldb:\n{text}"));
     let at = step.split("`fact at sample.ry-ir:").nth(1).unwrap_or_else(|| panic!("{name}: lldb:\n{text}"));
     let line: u32 = at.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();

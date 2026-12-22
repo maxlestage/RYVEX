@@ -529,23 +529,30 @@ fn gdb_shows_the_lines() {
         eprintln!("gdb cannot run programs here: skipped\n{text}");
         return;
     }
-    // The breakpoint on the first instruction after the argument; `next`
-    // goes to the copies of the phis on `jump b1`, or to the branch of b1;
-    // `finish` back to the instruction after the call.
-    let first = fact.value_line(Value(1)).unwrap();
+    // The breakpoint on the first instruction after the argument: the
+    // constant, or the copies of the phis on `jump b1`, which compute it
+    // when they are all that reads it; `next` goes to those copies, or to
+    // the branch of b1; `finish` back to the instruction after the call.
+    let constant = fact.value_line(Value(1)).unwrap();
+    let jump = fact.term_line(ryvex_ir::Block(0)).unwrap();
+    let (first, source) = if text.contains(&format!("file sample.ry-ir, line {constant}.")) {
+        (constant, "v1:i64 = iconst 1")
+    } else {
+        (jump, "jump b1")
+    };
     let after = map.function("main").unwrap().value_line(Value(6)).unwrap();
     for want in [
         format!("file sample.ry-ir, line {first}."),
         format!("fact () at sample.ry-ir:{first}"),
-        format!("{first}\t  v1:i64 = iconst 1"),
+        format!("{first}\t  {source}"),
         format!("in main () at sample.ry-ir:{call}"),
         format!("main () at sample.ry-ir:{after}"),
         format!("{after}\t  v6:ptr = slot 16, 8"),
     ] {
         assert!(text.contains(&want), "gdb printed no {want:?}:\n{text}");
     }
-    let (jump, br) = (fact.term_line(ryvex_ir::Block(0)).unwrap(), fact.term_line(ryvex_ir::Block(1)).unwrap());
-    let stepped = text.lines().any(|l| [jump, br].iter().any(|n| l.starts_with(&format!("{n}\t"))));
+    let br = fact.term_line(ryvex_ir::Block(1)).unwrap();
+    let stepped = text.lines().any(|l| [jump, br].iter().any(|n| *n != first && l.starts_with(&format!("{n}\t"))));
     assert!(stepped, "gdb did not step to line {jump} or {br}:\n{text}");
 }
 

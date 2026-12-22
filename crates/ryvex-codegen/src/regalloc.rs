@@ -10,16 +10,29 @@
 //!    one interval, from its first position to its last;
 //! 3. gives each physical register the ranges where it is taken by the code
 //!    itself (written, then read; overwritten by a call);
-//! 4. scans the intervals by start, giving each a free register whose ranges do
+//! 4. joins the values of copies into webs (a phi, the values it receives
+//!    and the temporaries its copies go through) whose ranges do not meet,
+//!    or meet only where they hold the same value (a copy and its source,
+//!    see [`webs`]);
+//! 5. scans the intervals by start, giving each a free register whose ranges do
 //!    not meet it, preferably the one of the other side of a move (or of a
 //!    move after it, through a register that has none yet; or, for the
 //!    copy before an operation whose operands may be swapped, the register
-//!    of the operand that dies there, see [`MachInst::commutes`]); when none is
-//!    free, the interval that is cheapest to keep in memory goes there: the one
-//!    with the fewest reads and writes for its length, those in loops counting
+//!    of the operand that dies there, see [`MachInst::commutes`]), else one
+//!    free for the rest of its web (the phi of a loop, met first, takes a
+//!    register that its next value, live across a call, may keep: the
+//!    copies on the edge back come to nothing); when none is free, the
+//!    interval that is cheapest to keep in memory goes there: the one with
+//!    the fewest reads and writes for its length, those in loops counting
 //!    ten times more per level of nesting (a value carried around a loop and
-//!    read at each turn stays in a register);
-//! 5. rewrites the code: registers in place of virtual ones, and for those in
+//!    read at each turn stays in a register), a constant of one instruction
+//!    counting half as much (computed again where it is read, it takes no
+//!    store), one of several as much as any value (two instructions where
+//!    it is read, against one reload). A constant of one instruction that is
+//!    only copied takes no register: each copy is the constant itself; the
+//!    same constant of several instructions computed twice in the first
+//!    block (as `i32` and as `i64`) is one value;
+//! 6. rewrites the code: registers in place of virtual ones, and for those in
 //!    memory, a reload into a scratch register before the instruction and a
 //!    spill after it; a copy of a constant is the constant itself, computed
 //!    in the place of the copy, where it is then computed nowhere else (see
@@ -429,15 +442,34 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     let mut fixed: Vec<Vec<(u32, u32)>> = vec![vec![]; 128];
     let mut hints: Vec<Vec<usize>> = vec![vec![]; nv];
     let mut phys_hint: Vec<Option<u8>> = vec![None; nv];
+    // The copies between virtual registers, with the weight of their block.
+    let mut copies: Vec<VCopy> = vec![];
+    // Where each virtual register is written.
+    let mut written_at: Vec<Vec<u32>> = vec![vec![]; nv];
     for (bi, b) in code.blocks.iter_mut().enumerate() {
+        let b_len = b.insts.len() as u32;
         for (i, inst) in b.insts.iter_mut().enumerate() {
             let gpos = block_start[bi] + i as u32;
             let (use_pos, def_pos) = (2 * gpos, 2 * gpos + 1);
+            inst.regs(&mut |r, a| {
+                if r.is_virt() && a != Access::Use {
+                    written_at[r.vindex()].push(def_pos);
+                }
+            });
             if let Some((d, s)) = inst.as_move() {
                 match (d.is_virt(), s.is_virt()) {
                     (true, true) => {
                         hints[d.vindex()].push(s.vindex());
                         hints[s.vindex()].push(d.vindex());
+                        copies.push(VCopy {
+                            weight: 10f64.powi(depth[bi].min(6) as i32),
+                            d: d.vindex(),
+                            s: s.vindex(),
+                            at: def_pos,
+                            start: 2 * block_start[bi],
+                            end: 2 * (block_start[bi] + b_len) - 1,
+                            twin: false,
+                        });
                     }
                     (true, false) => phys_hint[d.vindex()] = Some(s.num()),
                     (false, true) => phys_hint[s.vindex()] = Some(d.num()),
@@ -474,9 +506,47 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             }
         }
     }
+    // The constants of one instruction that are only copied: each copy is
+    // the constant itself, computed where it is (as [`fold_constants`]
+    // would), and they take no register meanwhile.
+    let mut read_otherwise = vec![false; nv];
+    for inst in code.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+        let copied = inst.as_move().map(|(_, s)| s);
+        inst.regs(&mut |r, a| {
+            if r.is_virt() && a != Access::Def && copied != Some(*r) {
+                read_otherwise[r.vindex()] = true;
+            }
+        });
+    }
+    let copied_only = |v: usize| !read_otherwise[v] && remat[v].as_ref().is_some_and(|k| k.remat_single());
     let mut ranges = live_ranges(code, &block_start, &live_out);
+    // A constant of several instructions computed twice in the first block
+    // (the same number as `i32` and as `i64`): the two hold one value,
+    // which one register may hold.
+    let mut twin: Vec<Option<usize>> = vec![None; nv];
+    {
+        let mut seen: Vec<(String, usize, u32)> = vec![];
+        let first = code.blocks.first().map_or(0, |b| b.insts.len());
+        for (i, inst) in code.blocks.first().map_or(&[][..], |b| &b.insts[..]).iter().enumerate() {
+            let Some(v) = only_def(inst).filter(|&v| remat[v].as_ref().is_some_and(|k| !k.remat_single())) else {
+                continue;
+            };
+            let mut k = remat[v].clone().expect("a constant");
+            k.regs(&mut |r, _| *r = Reg::phys(0));
+            let key = format!("{k:?}");
+            let at = 2 * i as u32 + 1;
+            match seen.iter().find(|x| x.0 == key && code.classes[x.1] == code.classes[v]) {
+                Some(&(_, s, _)) => {
+                    twin[v] = Some(s);
+                    copies.push(VCopy { weight: 1.0, d: v, s, at, start: 0, end: 2 * first as u32 - 1, twin: true });
+                }
+                None => seen.push((key, v, at)),
+            }
+        }
+    }
+    let webs = webs(copies, &ranges, &written_at, &code.classes, &remat);
     let mut intervals: Vec<Interval> = (0..nv)
-        .filter(|&v| !ranges[v].is_empty())
+        .filter(|&v| !ranges[v].is_empty() && !copied_only(v))
         .map(|v| Interval { vreg: v, start: ranges[v][0].0, end: ranges[v][ranges[v].len() - 1].1 })
         .collect();
     intervals.sort_by_key(|i| (i.start, i.end));
@@ -490,17 +560,24 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         })
     };
 
-    let mut home: Vec<Home> = (0..nv).map(|_| Home::Unset).collect();
+    let mut home: Vec<Home> =
+        (0..nv).map(|v| if !ranges[v].is_empty() && copied_only(v) { Home::Remat } else { Home::Unset }).collect();
     // The intervals each physical register holds that have not ended: they
     // may share it, each in the holes of the others.
     let mut held: Vec<Vec<Interval>> = vec![vec![]; 128];
     let mut slots = 0u32;
     let mut spilled = 0u32;
-    // A constant costs less in memory: computed again where it is read, it
-    // takes no store and no slot.
+    // A constant of one instruction costs less in memory: computed again
+    // where it is read, it takes no store and no slot. One of several
+    // instructions (`mov` and `movk` of AArch64, `lui` and `addiw` of
+    // RISC-V) costs as much as any value: those instructions where it is
+    // read, against a reload, in the loops of its reads.
     let cost = |i: &Interval| {
         let c = weight[i.vreg] / (i.end - i.start + 1) as f64;
-        if remat[i.vreg].is_some() { c / 2.0 } else { c }
+        match &remat[i.vreg] {
+            Some(k) if k.remat_single() => c / 2.0,
+            _ => c,
+        }
     };
     let classes = &code.classes;
     // The spill slots given when the backend shares them: the first of
@@ -529,10 +606,37 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     };
     // The swaps made (see [`Swap`]), by the register written.
     let mut swapped: Vec<usize> = vec![];
+    // For each web of copies (see [`webs`]), the registers its values took,
+    // and the values of it not given a place yet.
+    let mut web_regs: Vec<Vec<u8>> = vec![vec![]; nv];
+    let mut web_left: Vec<u32> = vec![0; nv];
+    for i in &intervals {
+        web_left[webs.root[i.vreg]] += 1;
+    }
+    // The webs of several values that each physical register was given to:
+    // the other values of a web want it too, and the values met before them
+    // leave it to them where they meet.
+    let mut reserved: Vec<Vec<usize>> = vec![vec![]; 128];
+    // The registers the code names that the values of each web are copied
+    // to or from (an argument, a result): a constant leaves them to the web.
+    let mut named: Vec<Vec<usize>> = vec![vec![]; 128];
+    for v in 0..nv {
+        if let Some(p) = phys_hint[v]
+            && !ranges[v].is_empty()
+            && !named[p as usize].contains(&webs.root[v])
+        {
+            named[p as usize].push(webs.root[v]);
+        }
+    }
     for cur in intervals {
         for h in held.iter_mut() {
             h.retain(|a| a.end >= cur.start);
         }
+        for r in reserved.iter_mut().chain(named.iter_mut()) {
+            r.retain(|&w| webs.ranges[w].last().is_some_and(|l| l.1 >= cur.start));
+        }
+        let web = webs.root[cur.vreg];
+        web_left[web] -= 1;
         let class = code.classes[cur.vreg];
         // The register of `b` of a swap, free once `b` dies at the copy.
         let swap = swaps[cur.vreg].and_then(|w| {
@@ -548,14 +652,32 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         });
         let mine = &ranges[cur.vreg][..];
         let free = |p: u8, held: &[Vec<Interval>]| {
-            !meets_fixed(p, mine) && held[p as usize].iter().all(|a| !meets(&ranges[a.vreg], mine))
+            !meets_fixed(p, mine)
+                && held[p as usize].iter().all(|a| !meets(&ranges[a.vreg], mine) || webs.equal(a.vreg, cur.vreg))
+        };
+        // What of the web is still to come: a register free there lets the
+        // copies between its values come to nothing.
+        let ahead = if web_left[web] > 0 {
+            let all = &webs.ranges[web];
+            &all[all.partition_point(|r| r.1 < cur.start)..]
+        } else {
+            mine
+        };
+        // Free for the rest of the web, and wanted by no other web there.
+        let clear = |p: u8, held: &[Vec<Interval>]| {
+            !meets_fixed(p, ahead)
+                && held[p as usize].iter().all(|a| webs.root[a.vreg] == web || !meets(&ranges[a.vreg], ahead))
+                && reserved[p as usize].iter().all(|&w| w == web || !meets(&webs.ranges[w], ahead))
         };
         let reg = |h: usize| match home[h] {
-            Home::Reg(p) => Some(p),
+            // A constant of one instruction is written where it is copied
+            // (see [`fold_constants`]): its register does not matter.
+            Home::Reg(p) if !remat[h].as_ref().is_some_and(|k| k.remat_single()) => Some(p),
             _ => None,
         };
         let mut wanted: Vec<u8> = hints[cur.vreg].iter().filter_map(|&h| reg(h)).collect();
         wanted.extend(phys_hint[cur.vreg]);
+        wanted.extend(web_regs[web].iter().rev());
         // Through a copy that has no register yet: the copies of a phi go
         // through temporaries (`t = x; phi = t`), so that the value of a
         // loop carried to its next turn (`x`, met before the temporary)
@@ -565,7 +687,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 wanted.extend(hints[h].iter().filter(|&&g| g != cur.vreg).filter_map(|&g| reg(g)));
             }
         }
-        let choice = wanted.into_iter().filter(|p| info.allocatable(class).contains(p)).find(|&p| free(p, &held));
+        wanted.retain(|p| info.allocatable(class).contains(p));
+        let choice = wanted.iter().copied().find(|&p| free(p, &held));
         // The copy before an operation whose operands may be swapped then
         // reads the operand that dies there, in the register it frees.
         if choice.is_none()
@@ -580,10 +703,27 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             held[p as usize].push(cur);
             continue;
         }
-        let choice = choice.or_else(|| info.allocatable(class).iter().copied().find(|&p| free(p, &held)));
+        let order = info.allocatable(class);
+        // A register for the whole web, before one for this value alone; a
+        // constant, cheap anywhere, leaves alone those the code names that
+        // a web it meets is copied to or from.
+        let constant = remat[cur.vreg].is_some();
+        let named_here = |p: u8| constant && named[p as usize].iter().any(|&w| meets(&webs.ranges[w], mine));
+        let choice = choice
+            .or_else(|| order.iter().copied().find(|&p| free(p, &held) && clear(p, &held) && !named_here(p)))
+            .or_else(|| order.iter().copied().find(|&p| free(p, &held) && clear(p, &held)))
+            .or_else(|| order.iter().copied().find(|&p| free(p, &held)));
         if let Some(p) = choice {
             home[cur.vreg] = Home::Reg(p);
             held[p as usize].push(cur);
+            if webs.size[web] > 1 {
+                if !web_regs[web].contains(&p) {
+                    web_regs[web].push(p);
+                }
+                if !reserved[p as usize].contains(&web) {
+                    reserved[p as usize].push(web);
+                }
+            }
             continue;
         }
         // Nothing free: the intervals that are cheapest to keep in memory go
@@ -597,7 +737,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             .filter_map(|p| {
                 let dearest = held[p as usize]
                     .iter()
-                    .filter(|a| meets(&ranges[a.vreg], mine))
+                    .filter(|a| meets(&ranges[a.vreg], mine) && !webs.equal(a.vreg, cur.vreg))
                     .map(cost)
                     .fold(f64::NEG_INFINITY, f64::max);
                 (dearest < cost(&cur)).then_some((p, dearest))
@@ -606,14 +746,18 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             .map(|(p, _)| p);
         match victim {
             Some(p) => {
-                let (out, kept): (Vec<Interval>, Vec<Interval>) =
-                    held[p as usize].drain(..).partition(|a| meets(&ranges[a.vreg], mine));
+                let (out, kept): (Vec<Interval>, Vec<Interval>) = held[p as usize]
+                    .drain(..)
+                    .partition(|a| meets(&ranges[a.vreg], mine) && !webs.equal(a.vreg, cur.vreg));
                 held[p as usize] = kept;
                 for a in out {
                     to_memory(a.vreg, &ranges, &mut home);
                 }
                 home[cur.vreg] = Home::Reg(p);
                 held[p as usize].push(cur);
+                if webs.size[web] > 1 && !web_regs[web].contains(&p) {
+                    web_regs[web].push(p);
+                }
             }
             None => to_memory(cur.vreg, &ranges, &mut home),
         }
@@ -713,8 +857,17 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     continue;
                 }
             }
-            // A constant computed where it is read is not computed here.
-            if inst.remat().is_some() && only_def(&inst).is_some_and(|v| matches!(home[v], Home::Remat)) {
+            // A constant computed where it is read is not computed here,
+            // nor one its twin, live there, holds in its register.
+            if inst.remat().is_some()
+                && only_def(&inst).is_some_and(|v| {
+                    matches!(home[v], Home::Remat)
+                        || twin[v].is_some_and(|t| {
+                            matches!((&home[v], &home[t]), (Home::Reg(p), Home::Reg(q)) if p == q)
+                                && holds(&ranges[t], 2 * gpos + 1)
+                        })
+                })
+            {
                 continue;
             }
             // A constant whose register is in memory (a phi): stored there
@@ -1151,6 +1304,202 @@ impl<R: RegInfo> Folder<'_, R> {
     }
 }
 
+/// The webs of copies: virtual registers joined by copies between them
+/// (a phi, the values it receives and the temporaries its copies go
+/// through) whose ranges do not meet, or meet only where a copy holds the
+/// same value as what it reads ([`same_value`]: the phi given its next
+/// value before the branch of the loop, which reads that value), the
+/// copies of the hottest blocks first; and the twins of constants, which
+/// hold the same value everywhere. The values of a web may all have one
+/// register: the copies between them then come to nothing. The allocator
+/// gives the first value of a web a register free where the others live,
+/// if there is one (the phi of a loop takes a register its next value,
+/// live across a call, may keep), and the others that register (it
+/// reserves it for them). A web of one value is its value alone.
+struct Webs {
+    /// The web of each virtual register: one of its values.
+    root: Vec<usize>,
+    /// The ranges of the values of each web, by its root.
+    ranges: Vec<Ranges>,
+    /// The number of values of each web, by its root.
+    size: Vec<u32>,
+    /// The copies and their sources whose ranges meet where they hold the
+    /// same value (see [`same_value`]), by pair `(lower, higher)`: they
+    /// may share a register all the same.
+    equal: std::collections::HashSet<(usize, usize)>,
+}
+
+impl Webs {
+    fn equal(&self, a: usize, b: usize) -> bool {
+        !self.equal.is_empty() && self.equal.contains(&(a.min(b), a.max(b)))
+    }
+}
+
+fn webs<I>(
+    mut copies: Vec<VCopy>,
+    ranges: &[Ranges],
+    written_at: &[Vec<u32>],
+    classes: &[Class],
+    remat: &[Option<I>],
+) -> Webs {
+    let nv = classes.len();
+    let mut parent: Vec<usize> = (0..nv).collect();
+    let mut joined: Vec<Ranges> = vec![vec![]; nv];
+    let mut size = vec![1u32; nv];
+    let mut equal = std::collections::HashSet::new();
+    fn find(parent: &mut [usize], mut v: usize) -> usize {
+        while parent[v] != v {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        v
+    }
+    // The copy that writes each value written once by a copy: its source,
+    // and where.
+    let mut copied: Vec<Option<(usize, u32)>> = vec![None; nv];
+    for c in &copies {
+        if written_at[c.d].len() == 1 {
+            copied[c.d] = Some((c.s, c.at));
+        }
+    }
+    copies.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    for c in &copies {
+        let (d, s) = (c.d, c.s);
+        // A constant is written again where it is copied (see
+        // [`fold_constants`]), or kept where it is (a register or none): it
+        // joins no web, but its twin's.
+        if classes[d] != classes[s] || !c.twin && (remat[d].is_some() || remat[s].is_some()) {
+            continue;
+        }
+        if ranges[d].is_empty() || ranges[s].is_empty() {
+            continue;
+        }
+        let (mut a, mut b) = (find(&mut parent, d), find(&mut parent, s));
+        if a == b {
+            continue;
+        }
+        if size[a] < size[b] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let ra = if size[a] > 1 { &joined[a] } else { &ranges[a] };
+        let rb = if size[b] > 1 { &joined[b] } else { &ranges[b] };
+        let both = common(ra, rb);
+        if !both.is_empty() {
+            // Where the two webs meet, the copy and what it reads alone, and
+            // they hold the same value there: one register holds them.
+            let (same, with) = same_value(c, ranges, written_at, &copied);
+            if !holds_all(&same, &both) {
+                continue;
+            }
+            for m in with {
+                equal.insert((d.min(m), d.max(m)));
+            }
+        }
+        joined[a] = merged(ra, rb);
+        joined[b] = vec![];
+        parent[b] = a;
+        size[a] += size[b];
+    }
+    let root: Vec<usize> = (0..nv).map(|v| find(&mut parent, v)).collect();
+    for v in 0..nv {
+        if root[v] == v && size[v] == 1 {
+            joined[v] = ranges[v].clone();
+        }
+    }
+    let size = (0..nv).map(|v| size[root[v]]).collect();
+    Webs { root, ranges: joined, size, equal }
+}
+
+/// Where a copy holds the same value as its source, or as what its source
+/// was copied from (the copies of a phi go through temporaries, `t = x;
+/// phi = t`), and they all live: the positions, and the values. Each pair
+/// is written once (the copy, and its source before it, which every path to
+/// the copy goes through); or the positions are after the copy, in its
+/// block, where none of them is written again.
+fn same_value(
+    c: &VCopy,
+    ranges: &[Ranges],
+    written_at: &[Vec<u32>],
+    copied: &[Option<(usize, u32)>],
+) -> (Ranges, Vec<usize>) {
+    let (d, s) = (c.d, c.s);
+    let (mut same, mut with) = (vec![], vec![]);
+    let direct = common(&ranges[d], &ranges[s]);
+    if !direct.is_empty() && written_at[d].len() == 1 && written_at[s].len() == 1 {
+        return (direct, vec![s]);
+    }
+    // The values the copy reads, back through the copies of its block: each
+    // with the position where the chain reads it.
+    let mut chain = vec![(s, c.at - 1)];
+    while let Some(&(m, _)) = chain.last()
+        && let Some((from, at)) = copied[m]
+        && at >= c.start
+        && at < c.at
+        && chain.len() < 8
+    {
+        chain.push((from, at - 1));
+    }
+    for (k, &(m, read)) in chain.iter().enumerate() {
+        let both = common(&ranges[d], &ranges[m]);
+        let (Some(first), Some(last)) = (both.first(), both.last()) else { continue };
+        let kept = |v: usize, from: u32, own: u32| written_at[v].iter().all(|&w| w == own || w < from || w > last.1);
+        if first.0 >= c.at
+            && last.1 <= c.end
+            && kept(d, c.at, c.at)
+            && chain[..=k].iter().all(|&(v, r)| kept(v, r, copied[v].map_or(u32::MAX, |x| x.1)))
+            && read >= c.start
+        {
+            same = merged(&same, &both);
+            with.push(m);
+        }
+    }
+    (same, with)
+}
+
+/// The positions two lists of ranges (in order, each inclusive) have in
+/// common.
+fn common(a: &[(u32, u32)], b: &[(u32, u32)]) -> Ranges {
+    let (mut i, mut j) = (0, 0);
+    let mut out = vec![];
+    while i < a.len() && j < b.len() {
+        let (s, e) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if s <= e {
+            out.push((s, e));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Whether every position of `inner` is one of `outer` (lists of ranges in
+/// order, each inclusive).
+fn holds_all(outer: &[(u32, u32)], inner: &[(u32, u32)]) -> bool {
+    inner.iter().all(|&(s, e)| {
+        let i = outer.partition_point(|r| r.1 < s);
+        outer.get(i).is_some_and(|r| r.0 <= s && e <= r.1)
+    })
+}
+
+/// A copy between virtual registers (`d = s`).
+struct VCopy {
+    /// What it weighs: 10 to the depth of its loops.
+    weight: f64,
+    d: usize,
+    s: usize,
+    /// The position where it writes `d`.
+    at: u32,
+    /// The first and the last position of its block.
+    start: u32,
+    end: u32,
+    /// Not a copy: the second of two constants computed alike in the
+    /// first block, `s` the first.
+    twin: bool,
+}
+
 /// An operation of two addresses whose operands may be swapped
 /// ([`MachInst::commutes`]), right after the copy of its first operand:
 /// `d = a; d = d op b`, where `a` lives on and `b` dies. If `d` cannot have
@@ -1450,6 +1799,9 @@ mod tests {
         Const(Reg, u64),
         /// A constant written to a spill slot: `SpillConst(slot, k)`.
         SpillConst(u32, u64),
+        /// A constant of two instructions (`movz`, `movk`): computed again
+        /// where it is read, but not where it is copied.
+        Wide(Reg, u64),
     }
 
     impl MachInst for T {
@@ -1466,7 +1818,7 @@ mod tests {
                     f(c, Access::Use);
                     f(d, Access::Def)
                 }
-                T::Def(d) | T::Const(d, _) => f(d, Access::Def),
+                T::Def(d) | T::Const(d, _) | T::Wide(d, _) => f(d, Access::Def),
                 T::Use(u) => f(u, Access::Use),
                 T::Mov(d, s) => {
                     f(s, Access::Use);
@@ -1492,7 +1844,7 @@ mod tests {
             if *self == T::Call { 0b0011 } else { 0 }
         }
         fn remat(&self) -> Option<T> {
-            matches!(self, T::Const(..)).then(|| self.clone())
+            matches!(self, T::Const(..) | T::Wide(..)).then(|| self.clone())
         }
         fn remat_single(&self) -> bool {
             matches!(self, T::Const(..))
@@ -1679,7 +2031,7 @@ mod tests {
                         regs.insert(key(d), fresh);
                         fresh += 1;
                     }
-                    T::Const(d, k) => {
+                    T::Const(d, k) | T::Wide(d, k) => {
                         regs.insert(key(d), k);
                     }
                     T::Op(d, x, y) => {
@@ -1800,7 +2152,11 @@ mod tests {
             // The entry block gives every register a value; the others read
             // and write them in any order, and jump anywhere.
             let mut entry: Vec<T> = (0..nv).map(|i| T::Def(v(i))).collect();
-            entry.extend((nv..nv + nc).map(|i| T::Const(v(i), 1000 + i as u64)));
+            // Some of several instructions, the same twice at times.
+            entry.extend((nv..nv + nc).map(|i| match next(3) {
+                0 => T::Wide(v(i), 7 + next(2) as u64),
+                _ => T::Const(v(i), 1000 + i as u64),
+            }));
             let mut blocks = vec![VBlock { insts: entry, succs: vec![1 % (nb + 1)], marks: vec![] }];
             for b in 1..=nb {
                 let insts = (0..next(8))
@@ -1965,5 +2321,120 @@ mod tests {
         assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
         assert!(matches!(c.blocks[0].insts.last(), Some(T::SpillConst(_, 7))), "{c:?}");
         assert!(!c.blocks[0].insts.iter().any(|i| matches!(i, T::Const(..))), "{c:?}");
+    }
+
+    /// The copies of the phi of a loop come to nothing when its next
+    /// value, live across a call, takes a register the call keeps: the
+    /// phi, met first, takes that one too.
+    #[test]
+    fn a_phi_takes_the_register_its_next_value_keeps_across_a_call() {
+        let v = Reg::virt;
+        // 0: v0 = ..; t = v0; v1 = t   1: v2 = v1 op v1; call; use v2;
+        // t2 = v2; v1 = t2 -> 1 or 2   2: use v1.
+        let mut b = blocks(&[&[1], &[1, 2], &[]]);
+        b[0].insts = vec![T::Def(v(0)), T::Mov(v(3), v(0)), T::Mov(v(1), v(3))];
+        b[1].insts = vec![T::Op(v(2), v(1), v(1)), T::Call, T::Use(v(2)), T::Mov(v(4), v(2)), T::Mov(v(1), v(4))];
+        b[2].insts = vec![T::Use(v(1))];
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 5] };
+        let want = run(&c, &[0, 1, 1, 2], true);
+        let a = allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
+        assert_eq!(a.spilled, 0);
+        assert!(c.blocks.iter().flat_map(|b| &b.insts).all(|i| !matches!(i, T::Mov(..))), "{c:?}");
+        let [T::Op(d, x, _), ..] = c.blocks[1].insts[..] else { panic!("{c:?}") };
+        assert!(d == x && d.num() >= 2, "{c:?}");
+    }
+
+    /// A copy and its source hold the same value where both live: after the
+    /// copy, each written once, or in the block of the copy until either is
+    /// written again (the phi of a loop given its next value before the
+    /// branch reads that value). They share a register, and the copy goes.
+    #[test]
+    fn a_copy_shares_the_register_of_its_source_where_they_hold_one_value() {
+        let v = Reg::virt;
+        let mut c = code(vec![T::Def(v(0)), T::Mov(v(1), v(0)), T::Use(v(0)), T::Use(v(1))], 2);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+        assert_eq!(c.blocks[0].insts.len(), 3, "{c:?}");
+        // 0: v0 = ..; v1 = v0   1: v2 = v1 op v0; t = v2; v1 = t; use v2
+        // (the branch) -> 1 or 2   2: use v1.
+        let mut b = blocks(&[&[1], &[1, 2], &[]]);
+        b[0].insts = vec![T::Def(v(0)), T::Mov(v(1), v(0))];
+        b[1].insts = vec![T::Op(v(2), v(1), v(0)), T::Mov(v(3), v(2)), T::Mov(v(1), v(3)), T::Use(v(2))];
+        b[2].insts = vec![T::Use(v(1))];
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 4] };
+        let want = run(&c, &[0, 1, 1, 2], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
+        assert!(c.blocks[1].insts.iter().all(|i| !matches!(i, T::Mov(..))), "{c:?}");
+        // Written again after the copy, the source holds another value.
+        let mut c = code(vec![T::Def(v(0)), T::Mov(v(1), v(0)), T::Add(v(0), v(0)), T::Use(v(0)), T::Use(v(1))], 2);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+    }
+
+    /// A constant of several instructions read in a loop costs as much as a
+    /// value reloaded there: a value as long and as read goes to memory
+    /// before it. The same constant computed twice is one register.
+    #[test]
+    fn a_constant_of_several_instructions_stays_in_its_register() {
+        let v = Reg::virt;
+        // v0 = big constant, v1..v4 values; in the loop each read once; v4
+        // read again after it. Five values, four registers.
+        let mut b = blocks(&[&[1], &[1, 2], &[]]);
+        b[0].insts = vec![T::Wide(v(0), 100_000), T::Wide(v(5), 100_000)];
+        b[0].insts.extend((1..5).map(|i| T::Def(v(i))));
+        b[1].insts = (0..6).map(|i| T::Use(v(i))).collect();
+        b[2].insts = (0..8).map(|_| T::Def(v(6))).chain([T::Use(v(4))]).collect();
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 7] };
+        let want = run(&c, &[0, 1, 1, 2], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
+        let wide = |b: usize| c.blocks[b].insts.iter().filter(|i| matches!(i, T::Wide(..))).count();
+        assert_eq!((wide(0), wide(1)), (1, 0), "{c:?}");
+    }
+
+    /// A constant computed again in the first block shares the register of
+    /// its twin, and is not computed again where the twin still holds it;
+    /// where the twin is dead, its register may hold another value, and the
+    /// constant is computed again.
+    #[test]
+    fn a_twin_constant_is_computed_again_where_the_first_is_dead() {
+        let v = Reg::virt;
+        // v0 dies, v1 takes its register and dies, v4 takes it again.
+        let insts = vec![T::Wide(v(0), 7), T::Use(v(0)), T::Def(v(1)), T::Use(v(1)), T::Wide(v(4), 7), T::Use(v(4))];
+        let mut c = code(insts, 5);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+        // Live from one to the other: computed once.
+        let insts = vec![T::Wide(v(0), 7), T::Def(v(1)), T::Wide(v(4), 7), T::Use(v(1)), T::Use(v(4)), T::Use(v(0))];
+        let mut c = code(insts, 5);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+        assert_eq!(c.blocks[0].insts.iter().filter(|i| matches!(i, T::Wide(..))).count(), 1, "{c:?}");
+    }
+
+    /// A constant that is only copied takes no register: each copy is the
+    /// constant itself.
+    #[test]
+    fn a_constant_only_copied_takes_no_register() {
+        let v = Reg::virt;
+        // Four values live across the constant and its two copies, which
+        // write two more: the constant held in a register would take a
+        // fifth.
+        let mut insts: Vec<T> = (0..4).map(|i| T::Def(v(i))).collect();
+        insts.extend([T::Const(v(4), 7), T::Use(v(0)), T::Mov(v(5), v(4)), T::Use(v(5)), T::Use(v(1))]);
+        insts.extend([T::Mov(v(6), v(4)), T::Use(v(6))]);
+        insts.extend((1..4).map(|i| T::Use(v(i))));
+        let mut c = code(insts, 7);
+        let want = run(&c, &[0], true);
+        let a = allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+        assert_eq!((a.spilled, a.spill_slots), (0, 0), "{c:?}");
+        assert_eq!(c.blocks[0].insts.iter().filter(|i| matches!(i, T::Const(_, 7))).count(), 2, "{c:?}");
     }
 }

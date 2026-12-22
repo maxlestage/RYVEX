@@ -506,6 +506,7 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         }
         marks.mark(&l.out, Origin::Term(b));
         l.term(b);
+        p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
@@ -520,6 +521,7 @@ impl Lower<'_> {
 
     /// The register of a value; the low half of an `i64`.
     fn reg(&mut self, v: Value) -> Reg {
+        self.p.read(v);
         if let Some(r) = self.lo[v.index()] {
             return r;
         }
@@ -2070,6 +2072,41 @@ impl Lower<'_> {
         }
     }
 
+    /// The copies of the phis of `to` on the edge from `b`, which are
+    /// parallel: every source is read before any phi is written.
+    fn phi_copies(&mut self, b: Block, to: Block) {
+        let moves = self.p.phi_moves(b, to);
+        let mut temps = vec![];
+        for (phi, src) in moves {
+            let t = self.ty(phi);
+            if t == Type::I64 {
+                let (sl, sh) = self.pair(src);
+                let (tl, th) = (self.tmp(Class::Int), self.tmp(Class::Int));
+                self.mov(tl, sl);
+                self.mov(th, sh);
+                temps.push((phi, t, tl, Some(th)));
+            } else {
+                let s = self.reg(src);
+                let tmp = self.tmp(class(t));
+                self.mov_t(t, tmp, s);
+                temps.push((phi, t, tmp, None));
+            }
+        }
+        for (phi, t, tl, th) in temps {
+            match th {
+                Some(th) => {
+                    let (dl, dh) = self.pair(phi);
+                    self.mov(dl, tl);
+                    self.mov(dh, th);
+                }
+                None => {
+                    let d = self.reg(phi);
+                    self.mov_t(t, d, tl);
+                }
+            }
+        }
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -2126,40 +2163,17 @@ impl Lower<'_> {
                 self.e(Inst::Ret { rets, x87, pop })
             }
             Term::Jump(to) => {
-                let moves = self.p.phi_moves(b, to);
-                let mut temps = vec![];
-                for (phi, src) in moves {
-                    let t = self.ty(phi);
-                    if t == Type::I64 {
-                        let (sl, sh) = self.pair(src);
-                        let (tl, th) = (self.tmp(Class::Int), self.tmp(Class::Int));
-                        self.mov(tl, sl);
-                        self.mov(th, sh);
-                        temps.push((phi, t, tl, Some(th)));
-                    } else {
-                        let s = self.reg(src);
-                        let tmp = self.tmp(class(t));
-                        self.mov_t(t, tmp, s);
-                        temps.push((phi, t, tmp, None));
-                    }
-                }
-                for (phi, t, tl, th) in temps {
-                    match th {
-                        Some(th) => {
-                            let (dl, dh) = self.pair(phi);
-                            self.mov(dl, tl);
-                            self.mov(dh, th);
-                        }
-                        None => {
-                            let d = self.reg(phi);
-                            self.mov_t(t, d, tl);
-                        }
-                    }
-                }
+                self.phi_copies(b, to);
                 let target = self.block_index(to);
                 self.e(Inst::Jmp { target })
             }
             Term::Br(c, then, other) => {
+                // The copies of an edge back to the head of a loop, before
+                // the branch (see `prepare::latch_copies`).
+                if let Some(to) = self.p.latch[b.index()] {
+                    self.phi_copies(b, to);
+                    self.p.copied(b, to);
+                }
                 let cc = if self.fused[c.index()]
                     && let Some((x, k)) = self.tested(c)
                 {
