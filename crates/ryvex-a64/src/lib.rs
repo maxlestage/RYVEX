@@ -402,6 +402,7 @@ impl Backend for A64 {
         if helpers::needs_aapcs64_call(module) {
             functions.push(helpers::aapcs64_call());
         }
+        functions.extend(helpers::atomics(module));
         // The addresses of the thread-local variables it reaches.
         functions.extend(helpers::tls_functions(module));
         // The canary of the stack protector, if it is read.

@@ -63,6 +63,7 @@
 //! [`ryvex_codegen::int64`] added), which every build does the same way.
 //! The relocations are kept with their addends (`Elf32_Rela` on RISC-V 32).
 
+pub mod atomics;
 pub mod lower;
 
 use ryvex_codegen::int64::{Helper, Names};
@@ -255,6 +256,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     let mut forms = vec![];
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
+        asm.dynamic_rounding = f.strict_float;
         // Prologue: sw ra and s0 at the top of the frame, s0 = the entry sp.
         // The rules of call frame information follow it as on RISC-V 64:
         // a debugger finds the frame of the caller with them.
@@ -360,8 +362,10 @@ impl Backend for Rv32 {
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv32-linux");
         let got = ryvex_codegen::pic::through_got_of(module);
-        let functions =
+        let mut functions =
             module.functions.iter().map(|f| reuse.plain(f, || compile(f, &got))).collect::<Result<Vec<_>>>()?;
+        // The atomic operations it calls.
+        functions.extend(atomics::atomics(module));
         Ok(Object { arch: Arch::Riscv32, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }

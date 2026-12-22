@@ -213,6 +213,15 @@ fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
     let is = |(b, f): (u128, quad::Format), class| quad::is(b, class, f);
     Some(match op {
         Builtin::Unordered => i64::from(is(bits(&args[0])?, FloatClass::Nan) || is(bits(&args[1])?, FloatClass::Nan)),
+        Builtin::Quiet(op) => {
+            let ((x, f), (y, _)) = (bits(&args[0])?, bits(&args[1])?);
+            i64::from(quad::compare(x, y, f).is_some_and(|o| match op {
+                BinOp::Lt => o.is_lt(),
+                BinOp::Le => o.is_le(),
+                BinOp::Gt => o.is_gt(),
+                _ => o.is_ge(),
+            }))
+        }
         Builtin::LessGreater => {
             let ((x, f), (y, _)) = (bits(&args[0])?, bits(&args[1])?);
             i64::from(quad::compare(x, y, f).is_some_and(|o| o.is_ne()))
@@ -239,6 +248,21 @@ pub fn known_truth(e: &Expr, types: &Types) -> Option<bool> {
     match eval(e, types)? {
         Const::Int(v) => Some(v != 0),
         _ => None,
+    }
+}
+
+/// Whether an expression computes on floats, of any type, or converts one:
+/// what the rounding mode changes, or what may raise an exception.
+pub fn computes_floats(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary(_, a, b) | ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) => {
+            matches!(e.kind, ExprKind::Binary(..)) && a.ty.is_float() || computes_floats(a) || computes_floats(b)
+        }
+        ExprKind::Unary(_, x) => x.ty.is_float() || computes_floats(x),
+        ExprKind::Cast(x) => e.ty.is_float() || x.ty.is_float() || computes_floats(x),
+        ExprKind::Cond(c, a, b) => [c, a, b].into_iter().any(|x| computes_floats(x)),
+        ExprKind::Builtin(_, args) => args.iter().any(|a| a.ty.is_float() || computes_floats(a)),
+        _ => false,
     }
 }
 

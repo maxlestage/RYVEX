@@ -98,11 +98,9 @@ impl ModuleCx<'_> {
                     Helper::Cmpxchg => helpers::Atomic::CompareSwap,
                     Helper::Fence => helpers::Atomic::Fence,
                 };
-                let name = helpers::atomic_name(op, size);
-                if self.defined.insert(name.clone()) {
-                    self.raw_functions.push(helpers::atomic(op, size));
-                }
-                return name;
+                // The backend adds the function to the object of a module
+                // that calls it.
+                return helpers::atomic_name(op, size);
             }};
         }
         match self.arch {

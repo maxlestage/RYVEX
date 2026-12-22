@@ -32,7 +32,12 @@
 //! - the sums, differences and products of signed integers (of `int` and
 //!   wider) promise not to wrap (`nsw`, as clang marks them), not those of
 //!   unsigned ones, of narrower types or of vectors; a loop indexed by an
-//!   `int` then extends no index at each turn on a 64-bit target.
+//!   `int` then extends no index at each turn on a 64-bit target;
+//! - the operations on `_Atomic` objects and those of the atomic builtins
+//!   are calls the optimizer neither removes, merges nor moves across the
+//!   accesses of memory around them;
+//! - where `#pragma STDC FENV_ACCESS` is `ON`, the operations on floats are
+//!   those of the program, none computed by the compiler.
 
 use ryvex_c::{Arch, FpContract, Level, Options};
 use ryvex_ir::{FmaOp, Function, Inst, Module, Value};
@@ -969,6 +974,144 @@ long diff(const int *p, int n) { long s = 0; for (int i = 0; i + 1 < n; i++) s +
             .count();
             assert!(!loops.is_empty(), "{}: {f}", arch.name());
             assert_eq!(sext_in_loops, 0, "{}: {f}", arch.name());
+        }
+    }
+}
+
+const ATOMICS: &str = r#"
+#include <stdatomic.h>
+_Atomic int x, y;
+static _Atomic _Bool full;
+static int message;
+int reads(void) { return x + x + y; }
+void read_alone(void) { x; y, (void)0; (void)x; }
+void writes(void) { x = 1; x = 1; y = 2; x = 3; }
+int receive(void) { while (!full) {} return message; }
+void send(int v) { message = v; full = 1; message = v + 1; full = 0; message = v + 2; }
+int around(void) { int a = message; int b = x; return a + b * 0 + message; }
+int wait_for(int *p) { int n = 0; while (atomic_load_explicit(&x, memory_order_relaxed) == 0) n += *p; return n; }
+int updates(void) { x++; x += 2; x -= 3; return --x; }
+int loops(void) { x *= 3; x |= 1; return x /= 5; }
+int fences(void) { int a = message; atomic_thread_fence(memory_order_acquire); a += message;
+                   atomic_signal_fence(memory_order_seq_cst); return a + message; }
+void builtins(int *p, long *q) { __atomic_fetch_add(p, 1, 0); __sync_fetch_and_add(q, 1); __sync_synchronize();
+                                 __atomic_store_n(p, 1, 0); }
+_Bool swap(int *expected) { return atomic_compare_exchange_weak(&x, expected, 5); }
+int locals(void) { _Atomic int a = 4; a++; return a; }
+"#;
+
+/// The calls of atomic operations in a function and its accesses of
+/// `message`, in the order of its blocks: `load_4`, `add_4`..., `read` and
+/// `write`.
+fn atomics(m: &Module, name: &str) -> Vec<String> {
+    let f = function(m, name);
+    let of_message = |a: Value| matches!(f.inst(a), Inst::Addr(s) if s == "message");
+    let mut out = vec![];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        match f.inst(v) {
+            Inst::Call(callee, ..) => {
+                out.extend(callee.strip_prefix("__ryvex_atomic_").map(String::from));
+            }
+            Inst::Load(a, 0) if of_message(*a) => out.push("read".into()),
+            Inst::Store(_, a, 0) if of_message(*a) => out.push("write".into()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every operation on an `_Atomic` object is a call, which the optimizer
+/// neither removes, merges, nor moves across another or across an access of
+/// memory that another thread may see; never a plain access.
+#[test]
+fn atomic_operations_stay_as_written() {
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O1, Level::O2] {
+            let m = compile(ATOMICS, arch, level);
+            let what = format!("{} at {level:?}:\n{m}", arch.name());
+            let of = |name| atomics(&m, name).join(" ");
+            assert_eq!(of("reads"), "load_4 load_4 load_4", "{what}");
+            assert_eq!(of("read_alone"), "load_4 load_4 load_4", "{what}");
+            assert_eq!(of("writes"), "store_4 store_4 store_4 store_4", "{what}");
+            assert_eq!(of("receive"), "load_1 read", "{what}");
+            assert_eq!(of("send"), "write store_1 write store_1 write", "{what}");
+            assert_eq!(of("around"), "read load_4 read", "{what}");
+            assert_eq!(of("updates"), "add_4 add_4 add_4 add_4", "{what}");
+            assert_eq!(of("loops"), ["load_4 cas_4"; 3].join(" "), "{what}");
+            assert_eq!(of("fences"), "read fence read fence read", "{what}");
+            assert_eq!(of("builtins"), "add_4 add_8 fence store_4", "{what}");
+            assert_eq!(of("swap"), "cas_4", "{what}");
+            assert_eq!(of("locals"), "add_4 load_4", "{what}");
+            // What another thread may write is read again at each turn.
+            assert_eq!(loads_in_loops(&m, "wait_for"), if level == Level::O0 { 3 } else { 1 }, "{what}");
+            // No plain access of the objects themselves.
+            for f in &m.functions {
+                for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+                    if let Inst::Load(a, _) | Inst::Store(_, a, _) = f.inst(v)
+                        && let Inst::Addr(s) = f.inst(*a)
+                    {
+                        assert!(!["x", "y", "full"].contains(&s.as_str()), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where `#pragma STDC FENV_ACCESS` is `ON`, the operations of a function
+/// are done as written, at every level, also those nothing reads; elsewhere
+/// they are computed by the compiler.
+#[test]
+fn the_environment_of_floats() {
+    let src = r#"
+int fetestexcept(int);
+double folded(void) { return 1.0 / 3.0; }
+#pragma STDC FENV_ACCESS ON
+static inline double add(double a, double b) { return a + b; }
+static double at_compile_time = 1.0 / 3.0;
+double constant(void) { static double inner = 2.0 / 3.0; return 1.0 / 3.0 + at_compile_time + inner; }
+int unused(double a, double b) { a / b; int f = fetestexcept(4); (void)(a / b); return f; }
+double call(double a) { return add(a, a) + add(a, a); }
+float narrow(void) { return 0.1; }
+double exact(void) { return 0.5f; }
+#pragma STDC FENV_ACCESS OFF
+double after(double a) { return a * (1.0 / 4.0); }
+double inside(double a, int n) {
+    if (n) {
+#pragma STDC FENV_ACCESS ON
+        return a * (1.0 / 4.0);
+    }
+    return 1.0 / 8.0;
+}
+#pragma STDC FENV_ACCESS DEFAULT
+double last(void) { return 1.0 / 3.0; }
+"#;
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O2] {
+            let m = compile(src, arch, level);
+            let what = format!("{} at {level:?}:\n{m}", arch.name());
+            let of = |name: &str, op: ryvex_ir::BinOp| {
+                let f = function(&m, name);
+                let insts = f.blocks.iter().flat_map(|b| &b.insts);
+                insts.filter(|&&v| matches!(f.inst(v), Inst::Bin(o, ..) if *o == op)).count()
+            };
+            use ryvex_ir::BinOp::{FAdd, FDiv};
+            for name in ["constant", "unused", "call", "narrow", "exact", "inside"] {
+                assert!(function(&m, name).strict_float, "{name}, {what}");
+            }
+            for name in ["folded", "after", "last"] {
+                assert!(!function(&m, name).strict_float, "{name}, {what}");
+                assert_eq!(of(name, FDiv), 0, "{name}, {what}");
+            }
+            assert_eq!((of("constant", FDiv), of("constant", FAdd)), (1, 2), "{what}");
+            assert_eq!(of("unused", FDiv), 2, "{what}");
+            assert_eq!((calls(function(&m, "call"), "add"), of("call", FAdd)), (2, 1), "{what}");
+            assert_eq!(of("inside", FDiv), 1, "{what}");
+            let casts = |name: &str| {
+                let f = function(&m, name);
+                f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Cast(..))).count()
+            };
+            assert_eq!((casts("narrow"), casts("exact")), (1, 0), "{what}");
         }
     }
 }

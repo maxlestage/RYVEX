@@ -137,6 +137,7 @@
 //! addends in the bytes they patch when the object is written, as it always
 //! does.
 
+pub mod atomics;
 pub mod inst;
 pub mod lower;
 pub mod soft;
@@ -713,7 +714,8 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
     // unwound through (EXIDX_CANTUNWIND).
     let mut functions = functions;
     let mut unwind = unwind;
-    for f in tls_functions(module) {
+    // The atomic operations it calls, neither.
+    for f in tls_functions(module).into_iter().chain(atomics::atomics(module)) {
         functions.push(f);
         unwind.push(ryvex_codegen::unwind::Unwind::default());
     }

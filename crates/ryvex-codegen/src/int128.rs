@@ -21,9 +21,10 @@
 //!   division of the IR does it; when the divisor holds in 32 bits, four do
 //!   it, on the dividend taken 32 bits at a time; otherwise the quotient is
 //!   found bit by bit (128 steps);
-//! - `(lo, hi: i64, unsigned: i32) -> f64`, and `-> f32`: rounded to nearest
-//!   once. The 64 highest bits of the magnitude are converted, the bits
-//!   below them kept in their last bit, then scaled by a power of two;
+//! - `(lo, hi: i64, unsigned: i32) -> f64`, and `-> f32`: rounded once, in
+//!   the rounding mode in force. The highest bits of the magnitude, those
+//!   below them kept in their last bit, are converted with their sign, which
+//!   the modes that round up or down look at, then scaled by a power of two;
 //! - `(x: f64, unsigned: i32) -> (i64, i64)`: towards zero, saturating, NaN
 //!   giving 0, as Rust's `as` (C leaves the values out of range undefined).
 
@@ -250,6 +251,13 @@ impl Helper {
         }
     }
 
+    /// Whether it computes with floats: in a program that reads their
+    /// environment, it is to be compiled as the functions that do
+    /// ([`Function::strict_float`]).
+    pub fn has_floats(self) -> bool {
+        matches!(self, Helper::ToF64 | Helper::ToF32 | Helper::FromF64)
+    }
+
     /// The function, local, under the name `name`; `name_of` names the
     /// helpers it calls.
     pub fn function(self, name: &str, name_of: impl Fn(Helper) -> String) -> Function {
@@ -448,15 +456,20 @@ fn to_float(b: &mut Builder, t: Type) {
     let m = Pair::new(b.select(negative, n.lo, a.lo), b.select(negative, n.hi, a.hi));
     let (small, large, done) = (b.new_block(), b.new_block(), b.new_block());
     let out = b.slot(8, 8);
-    let fits = b.icmp(ICond::Eq, m.hi, z);
+    let k63 = b.iconst(Type::I64, 63);
+    let above = b.bin(BinOp::LShr, m.lo, k63);
+    let above = b.bin(BinOp::Or, above, m.hi);
+    let fits = b.icmp(ICond::Eq, above, z);
     b.br(fits, small, large);
-    // In 64 bits: one conversion.
+    // A magnitude of 63 bits: the low word is the number.
     b.switch_to(small);
-    let f = b.cast(CastOp::UIToF, m.lo, t);
+    let f = b.cast(CastOp::SIToF, a.lo, t);
     b.store(f, out, 0);
     b.jump(done);
-    // The 64 highest bits, those below kept in the last one (so that it
-    // rounds once, as the whole would), times 2 to the bits shifted out.
+    // At most 64 bits, those below kept in the last one (so that it rounds
+    // once, as the whole would), then 63 the same way, which hold with
+    // their sign: the conversion rounds the number, not its magnitude. Then
+    // times 2 to the bits shifted out, which is exact.
     b.switch_to(large);
     let sh = bit_length(b, m.hi);
     let top = shift(b, BinOp::LShr, m, sh);
@@ -466,10 +479,16 @@ fn to_float(b: &mut Builder, t: Type) {
     let sticky = b.icmp(ICond::Ne, out_bits, z);
     let sticky = wide(b, sticky);
     let v = b.bin(BinOp::Or, top.lo, sticky);
-    let f = b.cast(CastOp::UIToF, v, t);
+    let one = b.iconst(Type::I64, 1);
+    let last = b.bin(BinOp::And, v, one);
+    let v = b.bin(BinOp::LShr, v, one);
+    let v = b.bin(BinOp::Or, v, last);
+    let nv = b.bin(BinOp::Sub, z, v);
+    let v = b.select(negative, nv, v);
+    let f = b.cast(CastOp::SIToF, v, t);
     let (bias, at, it) = if t == Type::F64 { (1023, 52, Type::I64) } else { (127, 23, Type::I32) };
     let e = if it == Type::I64 { sh } else { b.cast(CastOp::Trunc, sh, it) };
-    let k = b.iconst(it, bias);
+    let k = b.iconst(it, bias + 1);
     let e = b.bin(BinOp::Add, e, k);
     let k = b.iconst(it, at);
     let e = b.bin(BinOp::Shl, e, k);
@@ -478,9 +497,7 @@ fn to_float(b: &mut Builder, t: Type) {
     b.store(f, out, 0);
     b.jump(done);
     b.switch_to(done);
-    let f = b.load(t, out, 0);
-    let nf = b.unary(UnOp::FNeg, f);
-    let r = b.select(negative, nf, f);
+    let r = b.load(t, out, 0);
     b.ret(Some(r));
 }
 

@@ -418,14 +418,24 @@ pub fn helper_in(order: ByteOrder, name: &str) -> Option<CompiledFunction> {
     Some(function(order, name.into(), &words))
 }
 
+/// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
+/// which its object gets, for the target of the byte order given.
+pub fn atomics(order: ByteOrder, module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    ryvex_codegen::threads::atomics(module).iter().filter_map(|name| helper_in(order, name)).collect()
+}
+
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
-/// `module` calls, for the target of the byte order given.
+/// `module` calls and that it does not hold yet, for the target of the
+/// byte order given.
 pub fn add_needed(
     order: ByteOrder,
     module: &ryvex_ir::Module,
     obj: &mut ryvex_codegen::Object,
 ) -> ryvex_codegen::Result<()> {
     for name in ryvex_codegen::threads::needed(module) {
+        if obj.functions.iter().any(|f| f.name == name) {
+            continue;
+        }
         let f = helper_in(order, &name)
             .ok_or_else(|| ryvex_codegen::Error(format!("{name} is not a function RYVEX knows")))?;
         obj.functions.push(f);

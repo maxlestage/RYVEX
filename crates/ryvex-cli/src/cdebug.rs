@@ -1327,6 +1327,8 @@ impl TypeTable<'_> {
             CType::Volatile(t) => (&**t, true),
             t => (t, false),
         };
+        // An `_Atomic` object is described as one of the type inside.
+        let t = t.value();
         let q = Qualifiers { volatile: q.volatile | marked as u32, ..q };
         if q.is_empty() {
             return (!t.is_void()).then(|| self.plain(t));
@@ -1400,7 +1402,7 @@ impl TypeTable<'_> {
 
     /// A type without qualifiers.
     fn plain(&mut self, t: &CType) -> TypeId {
-        let t = t.unqualified();
+        let t = t.unqualified().value();
         if let CType::Record(id) = t {
             return self.record(*id);
         }

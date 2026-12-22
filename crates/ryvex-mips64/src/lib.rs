@@ -361,6 +361,9 @@ fn object(arch: Arch, module: &Module) -> Result<Object> {
         .unzip();
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
+    // The atomic operations it calls.
+    let mut functions = functions;
+    functions.extend(helpers::atomics(arch.byte_order(), module));
     Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
 }
 

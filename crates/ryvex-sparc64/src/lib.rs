@@ -329,6 +329,9 @@ impl Backend for Sparc64 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::Sparc64, &functions, &unwind)?);
+        // The atomic operations it calls.
+        let mut functions = functions;
+        functions.extend(helpers::atomics(module));
         Ok(Object { arch: Arch::Sparc64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

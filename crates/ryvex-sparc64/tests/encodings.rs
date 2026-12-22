@@ -142,12 +142,14 @@ fn instructions_as_llvm_mc_assembles_them() {
     };
     let nan = "fcmpd %f2, %f2\nmovu %fcc0, %g0, %o0";
     let single_nan = "fcmpd %f32, %f32\nmovu %fcc0, %g0, %o0";
-    // From 2^63 up, for an unsigned result of 64 bits.
-    let above = |s: &str| {
+    // To an unsigned integer of 64 bits: from 2^63 up, less 2^63 before the
+    // conversion, and more after it.
+    let unsigned_64 = |s: &str| {
         format!(
-            "mov 543, %g1\nsllx %g1, 53, %g1\n{}\nfcmpd {s}, %f34\nfsubd {s}, %f34, %f34\nfdtox %f34, %f34\n{}\nmov -1, %g2\nsllx %g2, 63, %g2\nxor %g1, %g2, %g1\nmovge %fcc0, %g1, %o0\nmovu %fcc0, %g0, %o0",
+            "mov 543, %g1\nsllx %g1, 53, %g1\n{}\nfcmpd {s}, %f34\nmov %g0, %g2\nmovge %fcc0, %g1, %g2\n{}\nfsubd {s}, %f34, %f34\nfdtox %f34, %f34\n{}\nmovrlz %o0, %g0, %o0\nmov -1, %g1\nsllx %g1, 63, %g1\nor %o0, %g1, %g1\nmovge %fcc0, %g1, %o0\nmovu %fcc0, %g0, %o0",
             to_float("%g1", "%f34"),
-            to_int("%f34", "%g1"),
+            to_float("%g2", "%f34"),
+            to_int("%f34", "%o0"),
         )
     };
     let cases: Vec<(Inst, String)> = vec![
@@ -450,15 +452,11 @@ fn instructions_as_llvm_mc_assembles_them() {
         ),
         (
             ftoi(true, false, 64),
-            format!("fdtox %f2, %f34\n{}\nmovrlz %o0, %g0, %o0\n{}", to_int("%f34", "%o0"), above("%f2")),
+            unsigned_64("%f2"),
         ),
         (
             ftoi(false, false, 64),
-            format!(
-                "fstod %f2, %f32\nfdtox %f32, %f34\n{}\nmovrlz %o0, %g0, %o0\n{}",
-                to_int("%f34", "%o0"),
-                above("%f32")
-            ),
+            format!("fstod %f2, %f32\n{}", unsigned_64("%f32")),
         ),
         (
             ftoi(true, true, 32),

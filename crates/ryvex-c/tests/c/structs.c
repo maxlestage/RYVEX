@@ -113,6 +113,9 @@ int main(void) {
     pp[1] = *pp;
     pp[1].x += 5;
     printf("pp %d %d\n", (pp + 1)->x, pp[1].y);
+    /* ++ and -- of a compound literal, and of what is reached in one. */
+    printf("literals %d %d", ++(int){ 3 } + sizeof (int){ 3 } + *&(int){ 4 } == 8 + sizeof(int), --(int){ 3 } * 2);
+    printf(" %d %d %d\n", ++(struct point){ 4, 5 }.y, ++(int[]){ 6, 7 }[1], *++(int *){ (int[]){ 8, 9 } });
     struct mixed m;
     memset(&m, 0, sizeof m);
     m.c = 'z';

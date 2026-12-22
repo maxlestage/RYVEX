@@ -133,6 +133,9 @@ pub enum ExprKind {
     /// the vector of the expression: the scalar operand of an operation
     /// on vectors.
     Splat(Box<Expr>),
+    /// An atomic operation, on the object the lvalue designates (none for a
+    /// fence), with its operands: see [`AtomicOp`].
+    Atomic(AtomicOp, Option<Box<Expr>>, Vec<Expr>),
     /// `__builtin_shufflevector(a, b, i...)`: the elements of two vectors
     /// of one type, those of `a` then those of `b`, picked by index; -1 for
     /// an element left undefined (zero).
@@ -140,6 +143,46 @@ pub enum ExprKind {
     /// `__builtin_convertvector(v, type)`: each element converted to the
     /// type of the elements of the vector of the expression, as a cast does.
     ConvertVector(Box<Expr>),
+}
+
+/// An atomic operation: on an `_Atomic` object, or on any object with the
+/// builtins `__atomic_...` and `__sync_...`; sequentially consistent,
+/// whatever order the program asks for. The object has 1, 2, 4 or 8 bytes:
+/// a scalar, or with the generic forms of the builtins a structure or a
+/// union, whose bytes are read and written as an integer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AtomicOp {
+    /// The value of the object.
+    Load,
+    /// Writes the operand, of the type of the object, which is the value.
+    Store,
+    /// Writes the operand and gives the value from before it.
+    Swap,
+    /// Writes what the operation gives of the value of the object and the
+    /// operand; the value is that from before with `old`, else the one
+    /// written. The operation is done in the type `comp`, which the operand
+    /// has; for an object that is a pointer it adds (or takes off) the
+    /// operand, an integer, times `scale`.
+    Update { op: UpdateOp, comp: Type, scale: u64, old: bool },
+    /// Writes the second operand if the object holds the first, a value;
+    /// gives what it held, or with `wrote` whether it did, a `_Bool`.
+    CompareSwap { wrote: bool },
+    /// Writes the second operand if the object holds the value of the
+    /// first, an lvalue, which gets what the object held if it does not;
+    /// whether it wrote, a `_Bool`.
+    CompareExchange,
+    /// A full barrier: no object, no value.
+    Fence,
+}
+
+/// What an [`AtomicOp::Update`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateOp {
+    Arith(BinOp),
+    /// `~(a & b)`.
+    Nand,
+    Min,
+    Max,
 }
 
 /// The builtin functions computed without a call.
@@ -161,6 +204,10 @@ pub enum Builtin {
     Unordered,
     /// True when one of two floats is below the other (`islessgreater`).
     LessGreater,
+    /// A comparison of two floats as `isless` and its siblings make it,
+    /// which raises no exception for a NaN, where the operator does: only
+    /// where the environment of floats is accessed, else the operator.
+    Quiet(BinOp),
     /// Whether a float is of a class, 1 or 0.
     Is(FloatClass),
     /// `__builtin_isinf_sign`: 1 for the positive infinity, -1 for the
@@ -320,6 +367,9 @@ pub struct FuncDef {
     /// The contraction of products a pragma at file scope set before it
     /// (`None`: that of the command line).
     pub contract: Option<FpContract>,
+    /// `#pragma STDC FENV_ACCESS ON` is in force in some of its body: its
+    /// floats are computed as written ([`ryvex_ir::Function::strict_float`]).
+    pub strict_float: bool,
 }
 
 /// A variable with static storage defined in the unit.
@@ -401,11 +451,13 @@ pub struct Unit {
     /// On the targets that have neither, `_Thread_local` is read and has
     /// no effect: the variable is one for the whole program.
     pub elf_tls: bool,
-    /// The unit names `_Atomic`, a qualifier read and dropped: its loads and
-    /// stores carry no type tag ([`ryvex_ir::TypeTag`]), so that the
-    /// optimizer moves none of them out of a loop that waits for another
-    /// thread.
+    /// The unit names `_Atomic`: its loads and stores carry no type tag
+    /// ([`ryvex_ir::TypeTag`]), so that the optimizer keeps in their loops
+    /// the plain accesses of a program that shares memory between threads.
     pub atomics: bool,
+    /// The widest atomic operation of the target, in bytes: 0 where there is
+    /// none ([`ryvex_codegen::threads::atomic_bytes`]).
+    pub atomic_bytes: u32,
 }
 
 /// A function declared `__attribute__((constructor))` or `destructor`, with

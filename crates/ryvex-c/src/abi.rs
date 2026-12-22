@@ -762,6 +762,7 @@ pub fn mem_type(t: &Type) -> T {
         },
         Type::Float => T::F32,
         Type::Double(_) => T::F64,
+        Type::Atomic(t) => mem_type(t),
         _ => T::Ptr,
     }
 }

@@ -31,6 +31,7 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("stdalign.h", include_str!("../include/stdalign.h")),
     ("stdnoreturn.h", include_str!("../include/stdnoreturn.h")),
     ("iso646.h", include_str!("../include/iso646.h")),
+    ("stdatomic.h", include_str!("../include/stdatomic.h")),
     ("stdckdint.h", include_str!("../include/stdckdint.h")),
     ("tgmath.h", include_str!("../include/tgmath.h")),
 ];
@@ -233,6 +234,10 @@ pub struct Preprocessor {
     /// is: the index of the first token given to the parser after it, what
     /// it says (`None` for `DEFAULT`) and the place of the pragma.
     pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    /// Where `#pragma STDC FENV_ACCESS` is: the index of the first token
+    /// given to the parser after it, whether it says `ON` (`OFF` and
+    /// `DEFAULT` say the same) and the place of the pragma.
+    pub fenv: Vec<(usize, bool, Loc)>,
     /// The unit is read as C23: `true` and `false` are 1 and 0 in `#if`.
     c23: bool,
 }
@@ -309,7 +314,6 @@ pub fn predefined(target: Target) -> String {
         "#define __STDC_HOSTED__ 1
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
-#define __STDC_NO_ATOMICS__ 1
 #define __STDC_NO_COMPLEX__ 1
 #define __STDC_NO_THREADS__ 1
 #define __STDC_NO_VLA__ 1
@@ -469,6 +473,30 @@ pub fn predefined(target: Target) -> String {
 #define __TIME__ \"00:00:00\"
 ",
     );
+    // The atomic operations: the orders of the builtins, and up to which
+    // size the target has them, as GCC and clang say it (1 for a type
+    // whose operations are not single instructions, which RYVEX refuses).
+    let widest = ryvex_codegen::threads::atomic_bytes(target);
+    if widest == 0 {
+        s.push_str("#define __STDC_NO_ATOMICS__ 1\n");
+    }
+    for (order, value) in
+        [("RELAXED", 0), ("CONSUME", 1), ("ACQUIRE", 2), ("RELEASE", 3), ("ACQ_REL", 4), ("SEQ_CST", 5)]
+    {
+        s.push_str(&format!("#define __ATOMIC_{order} {value}\n"));
+    }
+    s.push_str("#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n");
+    for size in [1, 2, 4, 8].into_iter().filter(|&n| n <= widest) {
+        s.push_str(&format!("#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{size} 1\n"));
+    }
+    for name in ["BOOL", "CHAR", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER"] {
+        // Only `long long`, and where they have 64 bits `long` and the
+        // pointers, are wider than 4 bytes.
+        let free = if widest >= if name == "LLONG" { 8 } else { 4 } { 2 } else { 1 };
+        for prefix in ["GCC", "CLANG"] {
+            s.push_str(&format!("#define __{prefix}_ATOMIC_{name}_LOCK_FREE {free}\n"));
+        }
+    }
     // The system: what names it, and how it names symbols. Android is a
     // Linux without the GNU C library, as clang has it: `__ANDROID__`, the
     // API level of the triple when it says one (bionic's headers then
@@ -1364,6 +1392,7 @@ impl Preprocessor {
             emitted: 0,
             packs: vec![],
             contracts: vec![],
+            fenv: vec![],
             c23: opts.standard == crate::Standard::C23,
         };
         for (name, m) in [
@@ -1431,6 +1460,14 @@ impl Preprocessor {
         let mut builtin = predefined(opts.target());
         if let Some(version) = opts.standard.version() {
             builtin.push_str(&format!("#define __STDC_VERSION__ {version}\n"));
+        }
+        // The `char8_t` of C23, atomic as another character.
+        if opts.standard == crate::Standard::C23 {
+            let free = if ryvex_codegen::threads::atomic_bytes(opts.target()) >= 4 { 2 } else { 1 };
+            builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
+            for prefix in ["GCC", "CLANG"] {
+                builtin.push_str(&format!("#define __{prefix}_ATOMIC_CHAR8_T_LOCK_FREE {free}\n"));
+            }
         }
         // As clang has it, from -O1 on: the headers of glibc check
         // `_FORTIFY_SOURCE` only then, those of RYVEX for macOS turn it on.
@@ -1642,8 +1679,8 @@ impl Preprocessor {
     }
 
     /// A pragma, by its tokens, at `loc`: `once`, `pack`, `push_macro`,
-    /// `pop_macro`, `STDC FP_CONTRACT` and `clang fp contract` are followed,
-    /// the others left.
+    /// `pop_macro`, `STDC FP_CONTRACT`, `STDC FENV_ACCESS` and `clang fp
+    /// contract` are followed, the others left.
     fn pragma(&mut self, line: &[Token], loc: Loc) {
         let Some(name) = line.first() else { return };
         if name.is("once") {
@@ -1656,6 +1693,12 @@ impl Preprocessor {
             self.pragma_macro(name.is("push_macro"), &line[1..]);
         } else if let Some(mode) = contract_pragma(line) {
             self.contracts.push((self.emitted, mode, loc));
+        } else if let [stdc, access, on] = line
+            && stdc.is("STDC")
+            && access.is("FENV_ACCESS")
+            && ["ON", "OFF", "DEFAULT"].iter().any(|w| on.is(w))
+        {
+            self.fenv.push((self.emitted, on.is("ON"), loc));
         }
     }
 
@@ -2856,6 +2899,8 @@ mod tests {
             "202003 1 0"
         );
         assert_eq!(pp23("#include <stdbool.h>\nbool b = true;").unwrap(), "bool b = true;");
+        assert_eq!(pp23("__GCC_ATOMIC_CHAR8_T_LOCK_FREE __CHAR8_TYPE__").unwrap(), "2 unsigned char");
+        assert_eq!(pp("__GCC_ATOMIC_CHAR8_T_LOCK_FREE").unwrap(), "__GCC_ATOMIC_CHAR8_T_LOCK_FREE");
         assert!(pp23("#elifdef A\n").unwrap_err().contains("without #if"));
         let opt = "#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)\n#define E\nF(1) F(1, 2, 3) F(1, E)";
         assert_eq!(pp(opt).unwrap(), "f(1) f(1 , 2, 3) f(1)");

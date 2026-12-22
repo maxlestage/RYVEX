@@ -9,6 +9,14 @@
 //! [`ARCHES`]); for the others, a module that calls them is refused when
 //! it is linked.
 //!
+//! The atomic operations alone have more targets: every backend but that
+//! of WebAssembly writes them ([`atomic_bytes`] says up to which size), on
+//! each of its systems (those of i686, ARMv7 and RISC-V 32 are the
+//! `atomics` of `ryvex_x86`, `ryvex_armv7` and `ryvex_rv32`), and adds
+//! those a module calls to its objects too ([`atomics`]), as functions
+//! local to each: objects that hold the same ones link together, with any
+//! linker.
+//!
 //! Every operand and result is a 64-bit integer or an address, in the C
 //! convention of the target; an operation on 1, 2 or 4 bytes reads the
 //! low bytes of its operands and clears the bits above its result.
@@ -67,7 +75,7 @@ pub const CLONE_FLAGS: u32 = 0x100 // CLONE_VM
     | 0x8_0000 // CLONE_SETTLS
     | 0x20_0000; // CLONE_CHILD_CLEARTID
 
-/// The architectures whose backends have these functions, on Linux
+/// The architectures whose backends have all these functions, on Linux
 /// (big-endian PowerPC64 with ELFv2 only, the one RYVEX links).
 pub const ARCHES: [crate::Arch; 10] = [
     crate::Arch::X86_64,
@@ -89,6 +97,25 @@ pub const NAMES: &str = "x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE,
 /// Whether `name` is one of these functions.
 pub fn is_helper(name: &str) -> bool {
     PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The widest atomic operation of a target, in bytes, for the code
+/// compiled on this thread: 8, or 4 on RISC-V 32, whose A extension has no
+/// more; 0 where there is none, WebAssembly and the processors of ARM
+/// before ARMv7 ([`crate::arm`]), which have neither `ldrexb` nor `dmb`.
+pub fn atomic_bytes(target: crate::Target) -> u32 {
+    match target.arch {
+        crate::Arch::Wasm32 => 0,
+        crate::Arch::Armv7 if !crate::arm::current().level.has_v7() => 0,
+        crate::Arch::Riscv32 => 4,
+        _ => 8,
+    }
+}
+
+/// The atomic operations among [`needed`]: those the backend adds to every
+/// object of the module.
+pub fn atomics(module: &Module) -> Vec<String> {
+    needed(module).into_iter().filter(|name| atomic_of_name(name).is_some()).collect()
 }
 
 /// The functions of this family that `module` calls or takes the address
@@ -167,5 +194,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(needed(&m), ["__ryvex_atomic_load_4", "__ryvex_thread_self", "__ryvex_thread_spawn"]);
+        assert_eq!(atomics(&m), ["__ryvex_atomic_load_4"]);
+    }
+
+    #[test]
+    fn the_widest_operation() {
+        use crate::{Arch, Os, Target};
+        assert_eq!(atomic_bytes(Target::new(Arch::X86_64, Os::Windows)), 8);
+        assert_eq!(atomic_bytes(Target::new(Arch::I686, Os::Linux)), 8);
+        assert_eq!(atomic_bytes(Target::new(Arch::Riscv32, Os::Linux)), 4);
+        assert_eq!(atomic_bytes(Target::new(Arch::Wasm32, Os::Linux)), 0);
+        let arm = Target::new(Arch::Armv7, Os::Linux);
+        assert_eq!(atomic_bytes(arm), 8);
+        let old = crate::arm::Profile::parse_name("armv6kz").unwrap();
+        assert_eq!(crate::arm::with(old, || atomic_bytes(arm)), 0);
     }
 }

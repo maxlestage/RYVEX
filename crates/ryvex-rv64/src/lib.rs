@@ -174,6 +174,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     let mut forms = vec![];
     loop {
         let mut asm = Asm::new(lowered.code.blocks.len(), forms);
+        asm.dynamic_rounding = f.strict_float;
         asm.unwind = Unwind::of(&prepared.func);
         // Prologue.
         asm.enter(frame.home);
@@ -263,6 +264,8 @@ impl Backend for Rv64 {
         // The addresses of the thread-local variables it reaches.
         let mut functions = functions;
         functions.extend(helpers::tls_functions(module));
+        // The atomic operations it calls.
+        functions.extend(helpers::atomics(module));
         // The canary of the stack protector, if it is read.
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(helpers::stack_guard());

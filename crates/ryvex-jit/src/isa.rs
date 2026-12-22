@@ -75,16 +75,23 @@ impl Isa {
     /// object: on x86-64 the routines of the `long double` of x87
     /// ([`ryvex_codegen::x87`]) and the call through an image of the
     /// registers ([`ryvex_codegen::sysv::CALL`]), on AArch64 that call
-    /// ([`ryvex_codegen::aapcs64::CALL`]).
+    /// ([`ryvex_codegen::aapcs64::CALL`]); on both the atomic operations
+    /// ([`ryvex_codegen::threads::atomics`]).
     pub(crate) fn helpers(self, module: &Module) -> Vec<CompiledFunction> {
         match self {
             Isa::X86_64 => {
                 let mut v = ryvex_codegen::x87::functions(module, true);
                 v.extend(ryvex_x64::helpers::sysv_calls(module));
+                v.extend(ryvex_x64::helpers::atomics(module));
                 v
             }
-            Isa::Aarch64 if ryvex_a64::helpers::needs_aapcs64_call(module) => vec![ryvex_a64::helpers::aapcs64_call()],
-            Isa::Aarch64 => vec![],
+            Isa::Aarch64 => {
+                let mut v = ryvex_a64::helpers::atomics(module);
+                if ryvex_a64::helpers::needs_aapcs64_call(module) {
+                    v.push(ryvex_a64::helpers::aapcs64_call());
+                }
+                v
+            }
         }
     }
 

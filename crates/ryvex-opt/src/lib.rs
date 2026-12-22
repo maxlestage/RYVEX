@@ -46,6 +46,11 @@
 //! of it, where every variable must be in memory as the code last wrote it
 //! (C asks that of the `volatile` ones, which the IR does not tell apart).
 //!
+//! So is a function whose floats are computed as written
+//! ([`ryvex_ir::Function::strict_float`], [`left_alone`]): its operations
+//! read the rounding mode and raise the exceptions of the thread, which
+//! the calls around them set and test and the IR does not say.
+//!
 //! [`Pipeline`] writes a level out as a sequence of passes by name, and
 //! takes any other sequence of the same passes, which [`optimize_pipeline`]
 //! runs ([`optimize_with`] runs a list of names once, in its order): what
@@ -309,6 +314,14 @@ pub fn calls_returns_twice(f: &Function) -> bool {
         .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if RETURNS_TWICE.contains(&name.as_str())))
 }
 
+/// Whether the optimizer leaves a function as it is, at every level, and
+/// neither inlines it nor inlines anything in it: it calls a function that
+/// may return twice ([`calls_returns_twice`]), or its floats are computed
+/// as written ([`Function::strict_float`]).
+pub fn left_alone(f: &Function) -> bool {
+    f.strict_float || calls_returns_twice(f)
+}
+
 /// Optimizes one function alone (no inlining), for a little-endian target.
 pub fn optimize_function(f: &mut Function, level: Level) {
     optimize_function_for(f, level, ByteOrder::Little)
@@ -323,7 +336,7 @@ pub fn optimize_function_for(f: &mut Function, level: Level, layout: impl Into<D
         Level::O1 => (O1_PASSES, &[][..]),
         Level::O2 => (O2_PASSES, O2_FINALLY),
     };
-    if f.blocks.is_empty() || calls_returns_twice(f) {
+    if f.blocks.is_empty() || left_alone(f) {
         return;
     }
     let what = if level == Level::O1 { "function O1" } else { "function O2" };
@@ -501,7 +514,7 @@ fn names_unique(functions: &[Function]) -> bool {
 }
 
 /// One round of `passes` on the functions that `select` takes, have a
-/// body, call no `setjmp`, and did not settle as they are, under the name
+/// body, are not [`left_alone`], and did not settle as they are, under the name
 /// `settled` knows them by (`name_of`): whether a function changed. A
 /// function the passes leave settled is noted in `settled`, as it is then.
 #[allow(clippy::too_many_arguments)]
@@ -521,7 +534,7 @@ fn settle_round<K: std::hash::Hash + Eq>(
     if jobs <= 1 || !names_unique(functions) {
         // One after the other: a function sees what the one before it, of
         // the same name, left in `settled`.
-        for f in functions.iter_mut().filter(|f| select(f) && !f.blocks.is_empty() && !calls_returns_twice(f)) {
+        for f in functions.iter_mut().filter(|f| select(f) && !f.blocks.is_empty() && !left_alone(f)) {
             let name = name_of(f);
             if settled.get(&name) == Some(f) {
                 continue;
@@ -539,7 +552,7 @@ fn settle_round<K: std::hash::Hash + Eq>(
     let chosen: Vec<usize> = (0..functions.len())
         .filter(|&i| {
             let f = &functions[i];
-            select(f) && !f.blocks.is_empty() && !calls_returns_twice(f) && settled.get(&name_of(f)) != Some(f)
+            select(f) && !f.blocks.is_empty() && !left_alone(f) && settled.get(&name_of(f)) != Some(f)
         })
         .collect();
     let results = kept_all(functions, &chosen, what, layout, jobs, work);
@@ -556,13 +569,13 @@ fn settle_round<K: std::hash::Hash + Eq>(
 }
 
 /// The last step of the optimizer on every function that has a body: the
-/// passes `finally` once each (not on a function that calls `setjmp`),
+/// passes `finally` once each (not on a function that is [`left_alone`]),
 /// then [`compact`].
 fn finish_all(functions: &mut [Function], finally: &[Pass], layout: DataLayout, jobs: usize) {
     let chosen: Vec<usize> = (0..functions.len()).filter(|&i| !functions[i].blocks.is_empty()).collect();
     each_function(functions, &chosen, jobs, |f| {
         let check = checking(f);
-        let finally = if calls_returns_twice(f) { &[][..] } else { finally };
+        let finally = if left_alone(f) { &[][..] } else { finally };
         finish(f, finally, layout, check);
     });
 }
@@ -632,7 +645,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             constload(m);
             let fs = &mut m.functions;
             let chosen: Vec<usize> =
-                (0..fs.len()).filter(|&i| !fs[i].blocks.is_empty() && !calls_returns_twice(&fs[i])).collect();
+                (0..fs.len()).filter(|&i| !fs[i].blocks.is_empty() && !left_alone(&fs[i])).collect();
             kept_all(fs, &chosen, "function O1", layout, jobs, |f| function_work(f, O1_PASSES, &[], layout));
         }
         Level::O2 => {

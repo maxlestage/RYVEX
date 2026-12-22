@@ -507,3 +507,132 @@ fn alignments_are_refused() {
               _Alignas(1) _Alignas(8) int e;\ntypedef int A16[4] __attribute__((aligned(16)));\nA16 (f)[2];\n";
     ryvex_c::compile_str("t.c", ok, &Options::new(Arch::X86_64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn atomic_types_and_operations_are_refused() {
+    check("_Atomic(int[3]) x;\n", 1, 1, "_Atomic cannot be applied to array type 'int[3]'");
+    check("typedef int A[3];\n_Atomic A x;\n", 2, 1, "_Atomic cannot be applied to array type 'int[3]'");
+    check("_Atomic(const int) x;\n", 1, 1, "_Atomic cannot be applied to a qualified type");
+    check("_Atomic(_Atomic int) x;\n", 1, 1, "_Atomic cannot be applied to atomic type '_Atomic(int)'");
+    check("_Atomic void *p;\n", 1, 1, "_Atomic cannot be applied to incomplete type 'void'");
+    check("_Atomic(int (void)) f;\n", 1, 1, "_Atomic cannot be applied to function type");
+    check(
+        "struct s { int a; };\n_Atomic struct s x;\n",
+        2,
+        1,
+        "an _Atomic structure, union or vector is not supported",
+    );
+    check("_Atomic long double x;\n", 1, 1, "an _Atomic object of 16 bytes is not supported ('long double')");
+    check("_Atomic __int128 x;\n", 1, 1, "an _Atomic object of 16 bytes is not supported ('__int128')");
+    check("_Atomic _BitInt(32) x;\n", 1, 1, "_Atomic cannot be applied to integer type '_BitInt(32)'");
+    check("struct s { _Atomic int a : 3; };\n", 1, 28, "a bit-field must have an integer type");
+    // By value, GCC and clang do not agree.
+    check(
+        "struct s { _Atomic int a; };\nint f(struct s v) { return 1; }\n",
+        2,
+        5,
+        "passing 'struct s', which has _Atomic members, by value is not supported",
+    );
+    check(
+        "struct s { _Atomic int a; } x;\nvoid g();\nvoid f(void) { g(x); }\n",
+        3,
+        18,
+        "passing 'struct s', which has _Atomic members, by value is not supported",
+    );
+    // An object that is not aligned to its size.
+    check(
+        "struct __attribute__((packed)) s { char c; _Atomic int a; };\nint f(struct s *p) { return p->a; }\n",
+        2,
+        32,
+        "an atomic operation on 4 bytes at an address aligned to 1 is not supported",
+    );
+    check(
+        "struct s { short a, b; } x, y;\nvoid f(void) { __atomic_load(&x, &y, 5); }\n",
+        2,
+        16,
+        "an atomic operation on 4 bytes at an address aligned to 2 is not supported",
+    );
+    // The builtins.
+    check(
+        "int x;\nint f(void) { return __c11_atomic_load(&x, 5); }\n",
+        2,
+        40,
+        "the first argument of __c11_atomic_load must be a pointer to an _Atomic type, not 'int *'",
+    );
+    check(
+        "void f(void *p) { __atomic_store_n(p, 1, 5); }\n",
+        1,
+        36,
+        "the first argument of __atomic_store_n must be a pointer to an integer, a float or a pointer, not 'void *'",
+    );
+    check(
+        "__int128 x;\nvoid f(void) { __atomic_store_n(&x, 1, 5); }\n",
+        2,
+        33,
+        "__atomic_store_n on an object of 16 bytes is not supported (1, 2, 4 or 8 are)",
+    );
+    check("int x;\nvoid f(void) { __atomic_store_n(&x, 1); }\n", 2, 16, "__atomic_store_n takes 3 arguments, given 2");
+    check(
+        "int x; long y;\nint f(void) { return __atomic_compare_exchange_n(&x, &y, 1, 0, 5, 5); }\n",
+        2,
+        54,
+        "an argument of __atomic_compare_exchange_n must point to 'int', not 'long *'",
+    );
+    check("float x;\nvoid f(void) { __atomic_fetch_or(&x, 1, 5); }\n", 2, 16, "invalid atomic operation on 'float'");
+    check(
+        "int x;\nvoid f(void) { __sync_fetch_and_add_8(&x, 1); }\n",
+        2,
+        16,
+        "__sync_fetch_and_add_8 on an object of 4 bytes",
+    );
+}
+
+/// Where the target has no atomic operation of a size, an object may be
+/// declared, and its first access is an error, a plain one never made.
+#[test]
+fn atomic_operations_a_target_lacks_are_refused() {
+    let rv32 = || Options::new(Arch::Riscv32, Level::O0);
+    let message = "atomic operations on 8 bytes are not supported on this target";
+    check_as(rv32(), "_Atomic long long x;\nlong long f(void) { return x; }\n", 2, 28, message);
+    check_as(rv32(), "_Atomic long long x;\nvoid f(void) { x++; }\n", 2, 17, message);
+    check_as(rv32(), "_Atomic double x;\nvoid f(void) { x = 1; }\n", 2, 18, message);
+    let fine = "_Atomic long long unused;\n_Atomic int x;\nint f(void) { return x++; }\n";
+    ryvex_c::compile_str("t.c", fine, &rv32()).unwrap();
+    // The processors of ARM before ARMv7 have none, and say it.
+    let old = ryvex_codegen::arm::Profile::parse_name("armv6kz").unwrap();
+    ryvex_codegen::arm::with(old, || {
+        let arm = || Options::new(Arch::Armv7, Level::O0);
+        let message = "atomic operations on 1 bytes are not supported on this target";
+        check_as(arm(), "_Atomic char x;\nvoid f(void) { x = 1; }\n", 2, 18, message);
+        let message = "atomic operations are not supported on this target";
+        check_as(arm(), "void f(void) { __sync_synchronize(); }\n", 1, 16, message);
+        let source = "#include <stdatomic.h>\natomic_int x;\nint has = !__STDC_NO_ATOMICS__;\n";
+        ryvex_c::compile_str("t.c", source, &arm()).unwrap();
+    });
+    for (arch, os) in [(Arch::X86_64, Os::Windows), (Arch::Aarch64, Os::Macos), (Arch::Riscv32, Os::Linux)] {
+        let opts = Options::for_target(Target::new(arch, os), Level::O0);
+        let source =
+            "#ifdef __STDC_NO_ATOMICS__\n#error no atomics\n#endif\n_Atomic int x;\nint f(void) { return ++x; }\n";
+        ryvex_c::compile_str("t.c", source, &opts).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+    }
+}
+
+/// A compound literal is an object, a cast to the type of an object not.
+#[test]
+fn an_increment_of_a_cast_is_refused() {
+    for source in [
+        "int f(int x) { return ++(int){3} + --(int){x}; }\n",
+        "int f(int x) { return ++(_Atomic int){3} + --(_Atomic(int)){x}; }\n",
+    ] {
+        ryvex_c::compile_str("t.c", source, &Options::new(Arch::X86_64, Level::O0)).unwrap();
+    }
+    let message = "the operand of '++' is not a modifiable lvalue";
+    check("int f(int x) { return ++(int)x; }\n", 1, 25, message);
+    check("int f(int x) { return --(int)x; }\n", 1, 25, "the operand of '--' is not a modifiable lvalue");
+}
+
+#[test]
+fn a_misplaced_pragma_of_the_environment_of_floats() {
+    let message = "'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a compound statement";
+    check("void f(void) {\n  int a;\n#pragma STDC FENV_ACCESS ON\n  a = 1;\n}\nint b;\n", 3, 2, message);
+}

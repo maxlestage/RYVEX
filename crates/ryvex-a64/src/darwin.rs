@@ -168,6 +168,9 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
         .unzip();
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::macho_unwind::tables(Arch::Aarch64, &functions, &unwind)?);
+    // The atomic operations it calls, whose registers are those of AAPCS64.
+    let mut functions = functions;
+    functions.extend(crate::helpers::atomics(&module));
     Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data })
 }
 

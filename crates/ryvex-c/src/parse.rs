@@ -18,6 +18,7 @@
 //! three are kept for a debugger on the variables, the members and what
 //! the functions return ([`Qualifiers`]).
 
+mod atomic;
 mod expr;
 mod fortify;
 
@@ -146,13 +147,15 @@ enum Storage {
     Static,
 }
 
-/// The qualifiers of an object, and of what it points to (for a debugger):
-/// `_Atomic` is not kept.
+/// The qualifiers of an object, and of what it points to (for a debugger).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Quals {
     constant: bool,
     volatile: bool,
     restrict: bool,
+    /// Where `_Atomic` is among those of a pointer, until its type is made
+    /// atomic ([`Parser::atomic_type`]).
+    atomic: Option<Loc>,
     /// Those of what the object points to, as [`Qualifiers`] of an object.
     below: Qualifiers,
     /// The name of a type the declaration was written with.
@@ -182,6 +185,7 @@ impl Quals {
             constant: self.constant || o.constant,
             volatile: self.volatile || o.volatile,
             restrict: self.restrict || o.restrict,
+            atomic: self.atomic.or(o.atomic),
             below: self.below.or(o.below),
             name: self.name.or(o.name),
             align: match (self.align, o.align) {
@@ -273,6 +277,8 @@ struct Attrs {
     dllimport: bool,
     /// `noinline` or `always_inline` among the attributes.
     hint: Inline,
+    /// Where `_Atomic` is among the specifiers as a qualifier.
+    atomic: Option<Loc>,
     /// `gnu_inline`: an `extern inline` definition is only there to be
     /// inlined, never an external definition.
     gnu_inline: bool,
@@ -318,6 +324,7 @@ impl Attrs {
             overloadable: self.overloadable || more.overloadable,
             dllimport: self.dllimport || more.dllimport,
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
+            atomic: None,
             gnu_inline: self.gnu_inline || more.gnu_inline,
             hidden: more.hidden.or(self.hidden),
             init: more.init.or(self.init),
@@ -391,6 +398,17 @@ pub struct Parser {
     next_contract: usize,
     /// What the last of them at file scope said (`None`: the command line).
     contract: Option<FpContract>,
+    /// Where `#pragma STDC FENV_ACCESS` is: the index of the first token
+    /// after it, whether it says `ON` and its place, in order; and the
+    /// first not yet met.
+    fenvs: Vec<(usize, bool, Loc)>,
+    next_fenv: usize,
+    /// Whether it is `ON` here: for the rest of the compound statement it
+    /// began, or of the unit at file scope.
+    fenv: bool,
+    /// Whether it was `ON` somewhere in the body of the function being
+    /// parsed ([`FuncDef::strict_float`]).
+    strict: bool,
     /// What `peek` gives at the end.
     eof: Token,
     /// The sizes of the arrays of variable length of the types parsed and
@@ -507,23 +525,26 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![], vec![], false)
+    parse_packed(tokens, target, vec![], vec![], vec![], false)
 }
 
 /// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
 /// is the index of the first token a pragma applies to and the packing it
-/// sets (0 for none), in the order of the tokens. With `c23`, the unit is
-/// read as C23.
+/// sets (0 for none), in the order of the tokens; and with the pragmas of
+/// the contraction of products and of the access to the environment of
+/// floats, by token too. With `c23`, the unit is read as C23.
 pub fn parse_packed(
     tokens: Vec<Token>,
     target: Target,
     packs: Vec<(usize, u64)>,
     contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    fenvs: Vec<(usize, bool, Loc)>,
     c23: bool,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
     p.contracts = contracts;
+    p.fenvs = fenvs;
     if c23 {
         p.c23_words();
     }
@@ -595,7 +616,13 @@ impl Parser {
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
-            unit: Unit { os, emulated_tls: target.emulated_tls(), elf_tls: target.elf_tls(), ..Unit::default() },
+            unit: Unit {
+                os,
+                emulated_tls: target.emulated_tls(),
+                elf_tls: target.elf_tls(),
+                atomic_bytes: ryvex_codegen::threads::atomic_bytes(target),
+                ..Unit::default()
+            },
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
@@ -607,6 +634,10 @@ impl Parser {
             type_aligns: HashMap::new(),
             packs: vec![],
             contracts: vec![],
+            fenvs: vec![],
+            next_fenv: 0,
+            fenv: false,
+            strict: false,
             next_contract: 0,
             contract: None,
             eof: Token::eof(Loc::default()),
@@ -919,6 +950,7 @@ impl Parser {
             if let Some(mode) = self.contract_pragmas()? {
                 self.contract = mode;
             }
+            self.fenv_pragmas()?;
             if self.at_end() {
                 break;
             }
@@ -983,6 +1015,28 @@ impl Parser {
             self.next_contract += 1;
         }
         Ok(said)
+    }
+
+    /// The pragmas of the access to the environment of floats just before
+    /// the token at `self.pos`: the last one says whether it is accessed
+    /// from here on. One left behind is an error, as with
+    /// [`Parser::contract_pragmas`].
+    fn fenv_pragmas(&mut self) -> Result<()> {
+        while let Some(&(at, on, loc)) = self.fenvs.get(self.next_fenv) {
+            if at > self.pos {
+                break;
+            }
+            if at < self.pos {
+                return err(
+                    loc,
+                    "'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a compound statement",
+                );
+            }
+            self.fenv = on;
+            self.strict |= on;
+            self.next_fenv += 1;
+        }
+        Ok(())
     }
 
     fn static_assert(&mut self) -> Result<()> {
@@ -1600,7 +1654,18 @@ impl Parser {
 
     // --- Specifiers ---
 
+    /// The specifiers of a declaration: the type, atomic with the
+    /// qualifier `_Atomic` among them, the storage class and the rest.
     fn declspec(&mut self) -> Result<(Type, Storage, Attrs)> {
+        let (ty, storage, mut attrs) = self.specifiers()?;
+        let Some(loc) = attrs.atomic.take() else { return Ok((ty, storage, attrs)) };
+        if attrs.infer {
+            return err(loc, "'_Atomic' on an object whose type is inferred is not supported");
+        }
+        Ok((self.atomic_type(ty, loc)?, storage, attrs))
+    }
+
+    fn specifiers(&mut self) -> Result<(Type, Storage, Attrs)> {
         let mut storage = Storage::None;
         let mut attrs = Attrs::default();
         let loc = self.loc();
@@ -1664,10 +1729,19 @@ impl Parser {
                 }
                 "_Noreturn" => {}
                 "_Atomic" => {
-                    if self.is_at(1, "(") {
-                        return err(t.loc, "_Atomic types are not supported");
-                    }
                     self.unit.atomics = true;
+                    if self.is_at(1, "(") {
+                        if other.is_some() {
+                            return err(t.loc, "two types in one declaration");
+                        }
+                        self.pos += 2;
+                        let (ty, align) = self.atomic_specifier(t.loc)?;
+                        self.expect(")")?;
+                        other = Some(ty);
+                        attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
+                        continue;
+                    }
+                    attrs.atomic = Some(t.loc);
                 }
                 "__attribute__" | "__attribute" => {
                     self.attribute(&mut attrs)?;
@@ -1737,11 +1811,12 @@ impl Parser {
                             attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
                             ty
                         }
-                        // Without its qualifiers (C23).
+                        // Without its qualifiers (C23), `_Atomic` one of
+                        // them.
                         "__typeof_unqual__" => {
                             let (ty, _, align) = self.typeof_spec()?;
                             attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
-                            ty
+                            ty.value().clone()
                         }
                         _ => self.va_list_type(),
                     });
@@ -2300,6 +2375,7 @@ impl Parser {
                 quals.restrict = true;
             } else if self.is("_Atomic") {
                 self.unit.atomics = true;
+                quals.atomic = Some(self.loc());
                 self.pos += 1;
             } else if self.is_attr_start() {
                 let mut a = Attrs::default();
@@ -2316,11 +2392,17 @@ impl Parser {
     fn declarator(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
+        if let Some(loc) = quals.atomic.take() {
+            ty = self.atomic_type(ty, loc)?;
+        }
         while self.eat("*") {
             let below = self.types.named_below(&ty, quals.align);
             ty = Type::ptr_to_aligned(ty, quals.volatile, below);
             let below = quals.chain();
             quals = Quals { below, ..self.qualifiers()? };
+            if let Some(loc) = quals.atomic.take() {
+                ty = self.atomic_type(ty, loc)?;
+            }
         }
         if self.is("(") && self.nested_declarator() {
             // The inside applies to the type built by what follows it.
@@ -2511,6 +2593,9 @@ impl Parser {
         if ret.is_func() || ret.is_array() {
             return err(loc, "a function cannot return a function or an array");
         }
+        // The result and the parameters are values, which no qualifier
+        // changes.
+        let ret = ret.value().clone();
         let mut list = vec![];
         let mut variadic = false;
         let prototyped;
@@ -2557,7 +2642,7 @@ impl Parser {
             self.scopes.pop();
             self.expect(")")?;
         }
-        let params: Vec<Type> = list.iter().map(|p| p.ty.clone()).collect();
+        let params: Vec<Type> = list.iter().map(|p| p.ty.value().clone()).collect();
         self.last_params = list;
         Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
     }
@@ -2792,7 +2877,7 @@ impl Parser {
             if p.ty.is_void() {
                 p.ty = INT;
             }
-            promoted.push(match &p.ty {
+            promoted.push(match p.ty.value() {
                 Type::Float => DOUBLE,
                 Type::Int(k, _) if *k < IntKind::Int => INT,
                 t => t.clone(),
@@ -2861,6 +2946,7 @@ impl Parser {
                 ids.push(hidden);
             }
         }
+        self.strict = self.fenv;
         let body = self.compound_stmt()?;
         self.scopes.pop();
         let ctx = self.fctx.take().expect("in a function");
@@ -2882,6 +2968,7 @@ impl Parser {
             loc,
             ret_quals,
             contract: self.contract,
+            strict_float: self.strict,
         });
         Ok(())
     }
@@ -2906,6 +2993,8 @@ impl Parser {
         if let Some(mode) = self.contract_pragmas()? {
             stmts.push(Stmt::Contract(mode));
         }
+        let fenv = self.fenv;
+        self.fenv_pragmas()?;
         while !self.eat("}") {
             if self.at_end() {
                 self.scopes.pop();
@@ -2914,6 +3003,7 @@ impl Parser {
             stmts.push(self.block_item()?);
         }
         self.scopes.pop();
+        self.fenv = fenv;
         Ok(Stmt::Block(stmts))
     }
 
@@ -3160,7 +3250,7 @@ impl Parser {
         }
         let word = self.peek().text.clone();
         if self.peek().kind != Kind::Ident {
-            let e = self.expr()?;
+            let e = self.expr_unused()?;
             self.expect(";")?;
             return Ok(Stmt::Expr(e));
         }
@@ -3202,13 +3292,13 @@ impl Parser {
                 } else if self.type_start_at(k) || self.c23 && self.is_at(k, "constexpr") {
                     Some(Box::new(self.local_decl()?))
                 } else {
-                    let e = self.expr()?;
+                    let e = self.expr_unused()?;
                     self.expect(";")?;
                     Some(Box::new(Stmt::Expr(e)))
                 };
                 let cond = if self.is(";") { None } else { Some(self.cond_value()?) };
                 self.expect(";")?;
-                let step = if self.is(")") { None } else { Some(self.expr()?) };
+                let step = if self.is(")") { None } else { Some(self.expr_unused()?) };
                 self.expect(")")?;
                 let body = self.loop_body()?;
                 self.scopes.pop();
@@ -3322,7 +3412,7 @@ impl Parser {
             }
             "asm" | "__asm__" | "__asm" => err(loc, "inline assembly is not supported"),
             _ => {
-                let e = self.expr()?;
+                let e = self.expr_unused()?;
                 self.expect(";")?;
                 Ok(Stmt::Expr(e))
             }
@@ -3545,6 +3635,7 @@ impl Parser {
     }
 
     fn zero_of(&self, ty: &Type) -> Expr {
+        let ty = ty.value();
         let loc = self.loc();
         if ty.is_float() { Expr::new(ExprKind::Float(0.0), ty.clone(), loc) } else { Expr::int(0, ty.clone(), loc) }
     }
@@ -3789,6 +3880,58 @@ mod tests {
         u.globals.iter().find(|g| &*g.name == name).unwrap()
     }
 
+    /// `_Atomic` is a part of the type of what it qualifies, wherever it is,
+    /// and of no value.
+    #[test]
+    fn atomic_types() {
+        let u = parse_src(
+            "typedef _Atomic(int) counter; _Atomic char *p; char *_Atomic q; int *_Atomic *r; counter a[3];\n\
+             struct s { char c; _Atomic long l; } v; const volatile _Atomic short w; _Atomic counter twice;\n\
+             int f(_Atomic int n, int *_Atomic m) { return n; } _Atomic int g(void);\n\
+             typeof(a[0]) t; typeof(+a[0]) d;",
+        )
+        .unwrap();
+        let name = |v: &str| u.types.name(&global(&u, v).ty);
+        assert_eq!(name("p"), "_Atomic(char) *");
+        assert_eq!(name("q"), "_Atomic(char *)");
+        assert_eq!(name("r"), "_Atomic(int *) *");
+        assert_eq!(name("a"), "_Atomic(int)[3]");
+        assert_eq!(name("w"), "_Atomic(short)");
+        assert_eq!(name("twice"), "_Atomic(int)");
+        assert_eq!((name("t"), name("d")), ("_Atomic(int)".into(), "int".into()));
+        let Type::Record(s) = global(&u, "v").ty else { panic!() };
+        assert_eq!(u.types.record(s).fields[1].offset, 8);
+        // The parameters are values, their objects in the function atomic.
+        let f = u.functions.iter().find(|f| &*f.name == "f").unwrap();
+        assert_eq!(f.ty.params, [INT, Type::ptr(INT)]);
+        assert_eq!(u.types.name(&f.locals[1].ty), "_Atomic(int *)");
+        assert_eq!(u.func_types["g"].ret, INT);
+        // What is read is a value of the type inside.
+        parse_src(
+            "_Atomic int x; _Atomic(int *) y; int f(void) {\n\
+             _Static_assert(_Generic(x, int: 1, default: 0) && _Generic(&x, int *: 0, _Atomic int *: 1), \"\");\n\
+             _Static_assert(_Generic(x++, int: 1, default: 0) && _Generic(x = 1, int: 1, default: 0), \"\");\n\
+             _Static_assert(_Generic(y, int *: 1, default: 0) && _Generic((_Atomic int)1, int: 1, default: 0), \"\");\n\
+             _Static_assert(sizeof x == 4 && _Alignof(_Atomic(double)) == 8 && sizeof(_Atomic(char)) == 1, \"\");\n\
+             return *y; }",
+        )
+        .unwrap();
+        // An `auto` object takes the type of the value, without `_Atomic`.
+        let u = parse23("_Atomic int x; int f(void) { auto v = x; return v; } typeof_unqual(x) n;").unwrap();
+        assert_eq!((&u.functions[0].locals[0].ty, &global(&u, "n").ty), (&INT, &INT));
+    }
+
+    /// On i686, clang aligns an atomic object to its size, 8 for a `long
+    /// long`, in structures too.
+    #[test]
+    fn atomic_alignment_on_i686() {
+        let src = "struct s { char a; _Atomic long long b; char c; double d; } x;";
+        let u = parse(tokenize(src, 0), Arch::I686).unwrap();
+        let Type::Record(s) = global(&u, "x").ty else { panic!() };
+        let r = u.types.record(s);
+        assert_eq!((r.fields[1].offset, r.fields[3].offset, r.size, r.align), (8, 20, 32, 8));
+    }
+
     #[test]
     fn declarators() {
         let u = parse_src("int *a[3]; int (*b)[3]; int (*f(int))(char); char **(*g)(void); int x, *y;").unwrap();
@@ -3869,7 +4012,7 @@ mod tests {
     }
 
     fn parse23(src: &str) -> std::result::Result<Unit, String> {
-        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], true)
+        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], vec![], true)
             .map_err(|e| e[0].message.clone())
     }
 

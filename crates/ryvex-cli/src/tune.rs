@@ -667,14 +667,14 @@ impl Search<'_> {
 /// The functions to tune one at a time: those of 1 % of the instructions
 /// the interpreter ran at least, the most first (with `size`, the largest
 /// functions as written), at most `n`; neither those without a body nor
-/// those the optimizer leaves alone (they call `setjmp`).
+/// those the optimizer leaves alone ([`ryvex_opt::left_alone`]).
 fn hot_functions(m: &Module, profile: &[u64], n: usize, size: bool) -> Vec<(String, f64)> {
     let total: u64 = profile.iter().sum();
     let mut hot: Vec<(usize, f64)> = m
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.blocks.is_empty() && !ryvex_opt::calls_returns_twice(f))
+        .filter(|(_, f)| !f.blocks.is_empty() && !ryvex_opt::left_alone(f))
         .map(|(i, f)| {
             let share = 100.0 * profile.get(i).copied().unwrap_or(0) as f64 / total.max(1) as f64;
             (i, if size { f.size() as f64 } else { share })

@@ -13,9 +13,14 @@
 //!   steps).
 //! - Conversions, for an instruction set that converts floats from and to
 //!   integers of 32 bits only (RISC-V 32): `(x: i64, unsigned: i32) -> f64`
-//!   and `-> f32`, rounded to nearest once; `(x: f64, unsigned: i32) -> i64`
-//!   as Rust's `as`: towards zero, saturating, NaN giving 0. They are made of
-//!   conversions of 32 bits, exact products by 2^32 and one rounding.
+//!   and `-> f32`, rounded once, in the rounding mode in force; `(x: f64,
+//!   unsigned: i32) -> i64` as Rust's `as`: towards zero, saturating, NaN
+//!   giving 0. They are made of conversions of 32 bits, exact products by
+//!   2^32 and one rounding. In a module with a function that reads the
+//!   environment of floats ([`Function::strict_float`]), they are marked as
+//!   it is, and the last one raises the inexact exception for a number with
+//!   a fraction only, where the other way of computing it raises it for the
+//!   halves of an integer too.
 
 use ryvex_ir::{Function, Module, parse};
 
@@ -53,19 +58,23 @@ impl Names {
         }
     }
 
-    /// The function `h`, under its name. The signed division calls the
+    /// The function `h`, under its name, for a module that reads the
+    /// environment of floats if `strict`. The signed division calls the
     /// unsigned one.
-    pub fn function(&self, h: Helper) -> Function {
+    pub fn function(&self, h: Helper, strict: bool) -> Function {
         let text = match h {
             Helper::UDivMod => UNSIGNED,
             Helper::SDivMod => SIGNED,
             Helper::ToF64 => TO_F64,
             Helper::ToF32 => TO_F32,
+            Helper::FromF64 if strict => FROM_F64_STRICT,
             Helper::FromF64 => FROM_F64,
         };
         let text =
             text.replace("@UDIVMOD", &format!("@{}", self.udivmod)).replace("@NAME", &format!("@{}", self.name(h)));
-        parse::function(&text).expect("the functions of 64-bit integers parse")
+        let mut f = parse::function(&text).expect("the functions of 64-bit integers parse");
+        f.strict_float = strict && matches!(h, Helper::ToF64 | Helper::ToF32 | Helper::FromF64);
+        f
     }
 
     /// The module with the functions of `needed` its functions call (and
@@ -80,11 +89,12 @@ impl Names {
         if missing.is_empty() {
             return None;
         }
+        let strict = module.functions.iter().any(|f| f.strict_float);
         let mut m = module.clone();
         let mut added = vec![];
         for h in missing {
             if !added.contains(&h) {
-                m.functions.push(self.function(h));
+                m.functions.push(self.function(h, strict));
                 added.push(h);
             }
         }
@@ -246,7 +256,8 @@ b0:
 
 /// The magnitude, made exact in an `f64` (above 2^53, its 11 low bits are
 /// replaced by one bit that keeps whether they were 0, below the place
-/// where an `f32` rounds), rounded once to `f32`, then the sign.
+/// where an `f32` rounds), then the sign, before the one rounding to `f32`:
+/// the modes that round up or down look at it.
 const TO_F32: &str = "fn @NAME(i64, i32) -> f32 {
 b0:
   v0:i64 = param 0
@@ -279,9 +290,9 @@ b0:
   v27:f64 = fmul v25, v26
   v28:f64 = uitofp v24
   v29:f64 = fadd v27, v28
-  v30:f32 = fptrunc v29
-  v31:f32 = fneg v30
-  v32:f32 = select v6, v31, v30
+  v30:f64 = fneg v29
+  v31:f64 = select v6, v30, v29
+  v32:f32 = fptrunc v31
   ret v32
 }";
 
@@ -333,6 +344,79 @@ b0:
   v40:i8 = fcmp oeq v0, v0
   v41:i64 = select v40, v39, v37
   ret v41
+}";
+
+/// The same without an operation that is inexact when the conversion is
+/// exact: the bits of the mantissa shifted to their place. What the shift
+/// loses is a fraction: 0.5 is then converted, which is inexact (its result,
+/// 0, is part of the sum, so that it is computed); not when the number is
+/// out of range, an invalid operation and no more, which the caller raises.
+const FROM_F64_STRICT: &str = "fn @NAME(f64, i32) -> i64 {
+b0:
+  v0:f64 = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i8 = icmp ne v1, v2
+  v4:i64 = bitcast v0
+  v5:i64 = iconst 0
+  v6:i8 = icmp slt v4, v5
+  v7:i64 = iconst 52
+  v8:i64 = lshr v4, v7
+  v9:i64 = iconst 2047
+  v10:i64 = and v8, v9
+  v11:i64 = iconst 4503599627370495
+  v12:i64 = and v4, v11
+  v13:i64 = iconst 4503599627370496
+  v14:i64 = or v12, v13
+  v15:i64 = iconst 1075
+  v16:i64 = iconst 63
+  v17:i64 = sub v10, v15
+  v18:i64 = and v17, v16
+  v19:i64 = shl v14, v18
+  v20:i64 = sub v15, v10
+  v21:i64 = and v20, v16
+  v22:i64 = lshr v14, v21
+  v23:i64 = shl v22, v21
+  v24:i8 = icmp ne v23, v14
+  v25:i64 = iconst 1023
+  v26:i8 = icmp ult v10, v25
+  v27:i64 = select v26, v5, v22
+  v28:i64 = iconst 1
+  v29:i64 = shl v4, v28
+  v30:i8 = icmp ne v29, v5
+  v31:i8 = select v26, v30, v24
+  v32:i8 = icmp uge v10, v15
+  v33:i64 = select v32, v19, v27
+  v34:i8 = iconst 0
+  v35:i8 = select v32, v34, v31
+  v36:i64 = neg v33
+  v37:i64 = select v6, v36, v33
+  v38:i64 = iconst 1086
+  v39:i8 = icmp uge v10, v38
+  v40:i64 = iconst 9223372036854775807
+  v41:i64 = iconst 9223372036854775808
+  v42:i64 = select v6, v41, v40
+  v43:i64 = select v39, v42, v37
+  v44:i64 = iconst 1087
+  v45:i8 = icmp uge v10, v44
+  v46:i64 = iconst 18446744073709551615
+  v47:i64 = select v45, v46, v33
+  v48:i64 = select v6, v5, v47
+  v49:i64 = select v3, v48, v43
+  v50:i64 = iconst 18437736874454810624
+  v51:i8 = icmp ugt v29, v50
+  v52:i64 = select v51, v5, v49
+  v53:i8 = icmp eq v26, v34
+  v54:i8 = and v3, v6
+  v55:i8 = and v53, v54
+  v56:i8 = select v55, v34, v35
+  v57:f64 = fconst 0.5
+  v58:f64 = fconst 0.0
+  v59:f64 = select v56, v57, v58
+  v60:i32 = fptoui v59
+  v61:i64 = zext v60
+  v62:i64 = or v52, v61
+  ret v62
 }";
 
 #[cfg(test)]
@@ -437,7 +521,15 @@ mod tests {
 
     #[test]
     fn they_convert_floats_to_integers() {
+        // Those of a module that reads the environment of floats too.
+        let mut strict = Module::default();
+        strict.functions.push(parse::function("fn @reader() strictfp {\nb0:\n  ret\n}").unwrap());
+        let strict = NAMES.add_to(&strict, &[Helper::FromF64, Helper::ToF64, Helper::UDivMod]).unwrap();
+        ryvex_ir::verify::module(&strict).unwrap();
+        let marked = |m: &Module, name: &str| m.function(name).unwrap().strict_float;
+        assert!(marked(&strict, "t_from_f64") && marked(&strict, "t_to_f64") && !marked(&strict, "t_udivmod"));
         let m = module();
+        assert!(!marked(&m, "t_from_f64"));
         let mut xs: Vec<f64> = vec![0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 0.999, -0.999, 1e300, -1e300, f64::NAN];
         xs.extend([f64::INFINITY, f64::NEG_INFINITY, 2f64.powi(63), -(2f64.powi(63))]);
         xs.extend([2f64.powi(64), 2f64.powi(64) - 2048.0, 4294967296.0, 4294967295.5, -4294967296.5]);
@@ -448,8 +540,10 @@ mod tests {
             xs.push(f64::from_bits(x as u64));
         }
         for x in xs {
-            assert_eq!(run(&m, "t_from_f64", &[x.to_bits(), 0]) as i64, x as i64, "{x} as i64");
-            assert_eq!(run(&m, "t_from_f64", &[x.to_bits(), 1]), x as u64, "{x} as u64");
+            for m in [&m, &strict] {
+                assert_eq!(run(m, "t_from_f64", &[x.to_bits(), 0]) as i64, x as i64, "{x} as i64");
+                assert_eq!(run(m, "t_from_f64", &[x.to_bits(), 1]), x as u64, "{x} as u64");
+            }
         }
     }
 }

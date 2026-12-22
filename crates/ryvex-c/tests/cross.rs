@@ -47,7 +47,11 @@
 //!   on an x86-64 host, by its `cc`, run in the order of clang's program;
 //!   on every target, in the static executables RYVEX links alone,
 //!   `linux/constructors.c` whole and in two objects, at -O0 and -O2,
-//!   printing what clang's program prints.
+//!   printing what clang's program prints;
+//! - atomic operations between threads and the floats of a program that
+//!   accesses their environment (`linux/threads.c`, `linux/fenv_access.c`,
+//!   `linux/fenv_integers.c`), with the C library of each target that has
+//!   one here; the last without one on RISC-V 32.
 //!
 //! `long double` is left out of the other programs (`-DWIDE=double`) but on
 //! s390x, whose processor computes with it: elsewhere a binary128 one
@@ -2312,11 +2316,25 @@ fn fortified_run(
     level: Level,
     defines: &[&str],
 ) -> (String, bool, String) {
-    let name = path.file_stem().unwrap().to_str().unwrap();
-    let who = if by_ryvex { "ryvex" } else { "clang" };
-    let dir = TempDir::new(&format!("fortify-{}-{name}-{who}-{level:?}", m.name()));
     let mut defines = defines.to_vec();
     defines.push("_FORTIFY_SOURCE=2");
+    glibc_run(m, libc, path, by_ryvex, level, &defines)
+}
+
+/// A program of one file compiled by ryvex-c or by clang with the headers
+/// of the target, linked with its C library and run: what it printed,
+/// whether it succeeded, and what it wrote on the standard error.
+fn glibc_run(
+    m: Machine,
+    libc: &Libc,
+    path: &Path,
+    by_ryvex: bool,
+    level: Level,
+    defines: &[&str],
+) -> (String, bool, String) {
+    let name = path.file_stem().unwrap().to_str().unwrap();
+    let who = if by_ryvex { "ryvex" } else { "clang" };
+    let dir = TempDir::new(&format!("glibc-{}-{name}-{who}-{level:?}", m.name()));
     let program = dir.0.join("program");
     let flag = match level {
         Level::O0 => "-O0",
@@ -2326,7 +2344,7 @@ fn fortified_run(
     let mut link = Command::new(libc.clang);
     link.args(&libc.flags).envs(libc.env.iter().map(|(k, v)| (k, v)));
     if by_ryvex {
-        let mut options = m.options(level, &defines);
+        let mut options = m.options(level, defines);
         let include = cross_usr().join(m.triple).join("include");
         if include.is_dir() {
             options.system_include_dirs = Some(vec![include]);
@@ -2338,7 +2356,7 @@ fn fortified_run(
     } else {
         link.args(m.flags).args(["-std=gnu17", "-w", flag]).args(defines.iter().map(|d| format!("-D{d}"))).arg(path);
     }
-    let built = link.args(["-o"]).arg(&program).output().unwrap();
+    let built = link.args(["-lm", "-lpthread", "-o"]).arg(&program).output().unwrap();
     assert!(built.status.success(), "{} {name} by {who}: {}", m.name(), String::from_utf8_lossy(&built.stderr));
     let out = match m.qemu() {
         Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
@@ -2395,5 +2413,94 @@ fn fortified_programs_with_glibc_on_x86_64_and_i686() {
 fn fortified_programs_with_glibc_on_the_other_targets() {
     for m in [RISCV64, ARMV7_GLIBC, LOONGARCH64, S390X, PPC64LE] {
         fortified_with_glibc(m);
+    }
+}
+
+/// What `linux/threads.c` prints: no update lost, no message read before it
+/// is written.
+const THREADS: &str =
+    "byte 1 1\nshort 1\nint 1\nwide 1\nfloat 1\npointer 1 1\nproduct 1\nsync 1\nlocked 1\norder 0\nmessages 1\n";
+
+/// Atomic operations between the threads of a program, `linux/threads.c`,
+/// and the operations on floats of `linux/fenv_access.c` and
+/// `linux/fenv_integers.c`, where `#pragma STDC FENV_ACCESS` is `ON`,
+/// linked with the C library of the target, at -O0 and -O2. The second
+/// prints what clang's program prints on x86-64: for several targets
+/// (LoongArch64, MIPS64, SPARC64, ARMv7) clang does not follow the pragma,
+/// and says so. The third checks itself, as neither clang nor GCC raises
+/// every exception of these conversions.
+fn threads_and_the_environment_of_floats(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux");
+    let (threads, floats) = (dir.join("threads.c"), dir.join("fenv_access.c"));
+    let Some(reference) = X86_64.tools().and_then(|clang| X86_64.libc(clang)) else { return };
+    let long: &[&str] = if m.ilp32() { &["LONG=int"] } else { &["LONG=long"] };
+    let want = glibc_run(X86_64, &reference, &floats, false, Level::O0, long);
+    assert!(want.1, "{}: {}", m.name(), want.2);
+    // An emulator may lose the rounding mode, clang's program says so.
+    let environment = glibc_run(m, &libc, &dir.join("rounding_mode.c"), false, Level::O0, &[]).1;
+    if !environment {
+        assert!(m.qemu().is_some(), "{}: the rounding mode set is not the one read", m.name());
+        eprintln!("{}: the emulator does not keep the rounding mode: floats skipped", m.name());
+    }
+    for level in [Level::O0, Level::O2] {
+        // Fewer turns under an emulator.
+        let turns: &[&str] = if m.qemu().is_some() { &["TURNS=4000"] } else { &[] };
+        let got = glibc_run(m, &libc, &threads, true, level, turns);
+        assert!(got.1, "{} threads at {level:?}: {}", m.name(), got.2);
+        assert!(got.0 == THREADS, "{} threads at {level:?}: {}", m.name(), difference(&got.0, THREADS));
+        if !environment {
+            continue;
+        }
+        let got = glibc_run(m, &libc, &floats, true, level, long);
+        assert!(got.1, "{} floats at {level:?}: {}", m.name(), got.2);
+        assert!(got.0 == want.0, "{} floats at {level:?}: {}", m.name(), difference(&got.0, &want.0));
+        let got = glibc_run(m, &libc, &dir.join("fenv_integers.c"), true, level, &[]);
+        let errors: String = got.0.lines().take(20).map(|l| format!("{l}\n")).collect();
+        assert!(got.1 && got.0.starts_with("0 errors\n"), "{} integers at {level:?}: {errors}{}", m.name(), got.2);
+    }
+}
+
+/// The same conversions, `linux/fenv_integers.c`, on RISC-V 32, which has no
+/// C library here: the rounding mode and the exceptions are read and written
+/// by functions clang compiles.
+#[test]
+fn conversions_in_the_environment_of_floats_on_riscv32() {
+    let m = RISCV32;
+    let Some(clang) = m.tools() else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux");
+    let registers = m.by_clang(clang, &dir.join("riscv_fenv.c"), &[]);
+    let system = m.system();
+    for level in [Level::O0, Level::O2] {
+        let c = ryvex_c::compile_unit(&dir.join("fenv_integers.c"), &m.options(level, &["BARE"])).unwrap();
+        let object = elf::write_object(&m.backend(&c.module)).unwrap();
+        let (_, status) = m.run(&format!("integers-{level:?}"), &[&system, &object, &registers]);
+        assert_eq!(status, Some(0), "{level:?}: the line of the first error, modulo 251, and 1");
+    }
+}
+
+#[test]
+fn threads_and_the_environment_of_floats_on_x86_64_and_i686() {
+    threads_and_the_environment_of_floats(X86_64);
+    threads_and_the_environment_of_floats(I686);
+}
+
+#[test]
+fn threads_and_the_environment_of_floats_on_the_other_targets() {
+    for m in [
+        AARCH64,
+        RISCV64,
+        LOONGARCH64,
+        PPC64LE,
+        PPC64_ELFV1,
+        S390X,
+        MIPS64EL,
+        MIPS64,
+        SPARC64,
+        ARMV7_GLIBC,
+        ARMV7_GLIBC_THUMB,
+    ] {
+        threads_and_the_environment_of_floats(m);
     }
 }

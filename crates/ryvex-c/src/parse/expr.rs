@@ -4,11 +4,11 @@
 use super::*;
 use crate::pp::unescape_wide;
 
-fn mk(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
+pub(super) fn mk(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
     Expr::new(kind, ty, loc)
 }
 
-fn bx(e: Expr) -> Box<Expr> {
+pub(super) fn bx(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
@@ -95,12 +95,17 @@ impl Parser {
     // --- Conversions ---
 
     /// An expression used for its value: arrays and functions decay to
-    /// pointers; a bit-field is promoted ([`promoted_bit_field`]).
+    /// pointers; a bit-field is promoted ([`promoted_bit_field`]); an
+    /// `_Atomic` object is read, as a value of the type inside.
     pub(super) fn rvalue(&self, e: Expr) -> Expr {
         if let Some(ty) = promoted_bit_field(&e) {
             return self.cast(e, &ty);
         }
         match &e.ty {
+            Type::Atomic(t) => {
+                let (ty, loc) = ((**t).clone(), e.loc);
+                mk(ExprKind::Atomic(AtomicOp::Load, Some(bx(e)), vec![]), ty, loc)
+            }
             // The elements of a volatile array are volatile; those of an
             // array declared with the name of a type aligned below its type
             // are pointed to as that name ([`Type::Aligned`]).
@@ -140,8 +145,12 @@ impl Parser {
             && matches!(e.ty, Type::Float | DOUBLE)
             && matches!(*to, Type::Float | DOUBLE)
         {
-            let f = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { f as f32 as f64 };
-            return mk(ExprKind::Float(f), to.clone(), e.loc);
+            let r = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { f as f32 as f64 };
+            // Where the environment of floats is accessed, a rounding is
+            // done when the program runs.
+            if r == f || f.is_nan() || !self.computed_at_run() {
+                return mk(ExprKind::Float(r), to.clone(), e.loc);
+            }
         }
         let loc = e.loc;
         mk(ExprKind::Cast(bx(e)), to.clone(), loc)
@@ -150,7 +159,7 @@ impl Parser {
     /// The conversion of an assignment (and of arguments, returns and
     /// initializers).
     pub(super) fn assign_conv(&self, e: Expr, to: &Type, what: &str) -> Result<Expr> {
-        let e = self.rvalue(e);
+        let (e, to) = (self.rvalue(e), to.value());
         let bad = || {
             err(
                 e.loc,
@@ -291,7 +300,7 @@ impl Parser {
         Ok(())
     }
 
-    fn elem_size(&self, ptr: &Type) -> u64 {
+    pub(super) fn elem_size(&self, ptr: &Type) -> u64 {
         match ptr.pointee() {
             Some(t) if t.is_void() || t.is_func() => 1,
             Some(t) => self.types.size(t),
@@ -331,9 +340,27 @@ impl Parser {
 
     // --- Expressions by precedence ---
 
+    /// An expression whose value is not used, but for what computing it
+    /// does: the read of an `_Atomic` object is done.
+    pub(super) fn expr_unused(&mut self) -> Result<Expr> {
+        let e = self.expr()?;
+        Ok(if e.ty.is_atomic() { self.rvalue(e) } else { e })
+    }
+
+    /// Whether the floating operations here are done when the program runs:
+    /// in a function, where `#pragma STDC FENV_ACCESS` is `ON`. (The
+    /// initializers of static objects are constants all the same, which
+    /// [`consteval`] computes.)
+    fn computed_at_run(&self) -> bool {
+        self.fenv && self.fctx.is_some()
+    }
+
     pub(super) fn expr(&mut self) -> Result<Expr> {
         let mut e = self.assign_expr()?;
         while self.is(",") {
+            if e.ty.is_atomic() {
+                e = self.rvalue(e);
+            }
             let loc = self.loc();
             self.pos += 1;
             let r = self.assign_expr()?;
@@ -362,9 +389,12 @@ impl Parser {
         self.pos += 1;
         let rhs = self.assign_expr()?;
         self.check_assignable(&lhs, "an assignment")?;
-        let ty = lhs.ty.clone();
+        let ty = lhs.ty.value().clone();
         let Some(op) = compound else {
             let rhs = self.assign_conv(rhs, &ty, "assignment")?;
+            if lhs.ty.is_atomic() {
+                return Ok(mk(ExprKind::Atomic(AtomicOp::Store, Some(bx(lhs)), vec![rhs]), ty, loc));
+            }
             return Ok(mk(ExprKind::Assign(bx(lhs), bx(rhs)), ty, loc));
         };
         let rhs = self.rvalue(rhs);
@@ -385,7 +415,7 @@ impl Parser {
             let index = self.ptrdiff_type();
             let rhs = self.cast(rhs, &index);
             let (rhs, size) = self.scaled(&ty, rhs, size);
-            return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), index, size), ty, loc));
+            return Ok(Self::updated(op, lhs, rhs, (index, size), false, loc));
         }
         let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
         if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
@@ -395,7 +425,20 @@ impl Parser {
         let value_ty = promoted_bit_field(&lhs).unwrap_or_else(|| ty.clone());
         let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&value_ty) } else { common(&value_ty, &rhs.ty) };
         let rhs = self.cast(rhs, &comp);
-        Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, 0), ty, loc))
+        Ok(Self::updated(op, lhs, rhs, (comp, 0), false, loc))
+    }
+
+    /// `lhs op= rhs`, the operation in the type `comp`, or on a pointer
+    /// scaled by `scale` ([`ExprKind::CompoundAssign`]); on an `_Atomic`
+    /// object, one atomic operation, whose value is that from before it with
+    /// `old`.
+    pub(super) fn updated(op: BinOp, lhs: Expr, rhs: Expr, (comp, scale): (Type, u64), old: bool, loc: Loc) -> Expr {
+        let ty = lhs.ty.value().clone();
+        if lhs.ty.is_atomic() {
+            let op = AtomicOp::Update { op: UpdateOp::Arith(op), comp, scale, old };
+            return mk(ExprKind::Atomic(op, Some(bx(lhs)), vec![rhs]), ty, loc);
+        }
+        mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, scale), ty, loc)
     }
 
     pub(super) fn cond_expr(&mut self) -> Result<Expr> {
@@ -541,7 +584,8 @@ impl Parser {
     /// arithmetic on constants of type `float` or `double`, as clang folds
     /// them wherever they are ([`consteval::arith_float`]): `NAN`, which
     /// is `(0.0f / 0.0f)` without `__GNUC__`, is then the positive NaN of
-    /// clang, not the negative one x86 computes.
+    /// clang, not the negative one x86 computes. Not where the environment
+    /// of floats is accessed ([`Parser::computed_at_run`]).
     fn fold(&self, e: Expr) -> Expr {
         if e.ty.is_integer()
             && let ExprKind::Binary(_, a, b) | ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) = &e.kind
@@ -552,6 +596,7 @@ impl Parser {
             return Expr::int(v, e.ty.clone(), e.loc);
         }
         if matches!(e.ty, Type::Float | DOUBLE)
+            && !self.computed_at_run()
             && let ExprKind::Binary(op, a, b) = &e.kind
             && let (ExprKind::Float(x), ExprKind::Float(y)) = (&a.kind, &b.kind)
             && a.ty == e.ty
@@ -583,6 +628,8 @@ impl Parser {
                 let lit = self.compound_literal(ty, named, loc)?;
                 return self.postfix_ops(lit);
             }
+            // A cast gives a value.
+            let ty = ty.value().clone();
             let e = self.cast_expr()?;
             let e = self.rvalue(e);
             if ty.is_void() {
@@ -674,7 +721,21 @@ impl Parser {
             match &*t.text {
                 "++" | "--" => {
                     self.pos += 1;
-                    let e = self.unary()?;
+                    let e = if self.is("(") && self.type_start_at(1) {
+                        // A compound literal, an object as another is; a
+                        // cast gives none.
+                        let at = self.loc();
+                        self.pos += 1;
+                        let (ty, named) = self.named_type_name()?;
+                        self.expect(")")?;
+                        if !self.is("{") {
+                            return err(at, format!("the operand of '{}' is not a modifiable lvalue", t.text));
+                        }
+                        let lit = self.compound_literal(ty, named, at)?;
+                        self.postfix_ops(lit)?
+                    } else {
+                        self.unary()?
+                    };
                     return self.inc_dec(e, true, &*t.text == "++", loc);
                 }
                 "&" => {
@@ -839,7 +900,7 @@ impl Parser {
         Ok(mk(ExprKind::Addr(bx(e)), ty, loc))
     }
 
-    fn deref(&self, e: Expr, loc: Loc) -> Result<Expr> {
+    pub(super) fn deref(&self, e: Expr, loc: Loc) -> Result<Expr> {
         let e = self.rvalue(e);
         let Type::Ptr(to) = &e.ty else {
             return err(loc, format!("indirection of a '{}', not a pointer", self.types.name(&e.ty)));
@@ -860,6 +921,9 @@ impl Parser {
                 return Ok(mk(ExprKind::CompoundAssign(op, bx(e), bx(one), ty.clone(), 0), ty, loc));
             }
             return err(loc, "the postfix '++' and '--' of a vector are not supported");
+        }
+        if e.ty.is_atomic() {
+            return self.atomic_inc_dec(e, prefix, inc, loc);
         }
         if !e.ty.is_scalar() {
             return err(loc, "invalid operand to '++' or '--'");
@@ -1368,7 +1432,7 @@ impl Parser {
                     }
                     _ => {
                         self.expect(",")?;
-                        let ty = self.type_name()?;
+                        let ty = self.type_name()?.value().clone();
                         let record = ty.is_record() && self.types.is_complete(&ty);
                         if !ty.is_scalar() && !record && !ty.is_vector() {
                             return err(loc, "va_arg of a type that is not a scalar or a structure");
@@ -1573,6 +1637,9 @@ impl Parser {
         if let Some(e) = self.computed_builtin(name, loc)? {
             return Ok(e);
         }
+        if let Some(e) = self.atomic_builtin(name, loc)? {
+            return Ok(e);
+        }
         if let Some(base) = name.strip_prefix("__builtin_")
             && let Some(Sym::Global(sym, ty)) = self.lookup(base).cloned()
             && ty.is_func()
@@ -1732,7 +1799,8 @@ impl Parser {
             return Ok(Some(mk(ExprKind::Builtin(op, vec![a]), ret, loc)));
         }
         // The comparisons that raise no exception for a NaN: those of the
-        // operators, which raise none here.
+        // operators, which raise none here but where the environment of
+        // floats is accessed.
         let quiet = match base {
             "isgreater" => Some(BinOp::Gt),
             "isgreaterequal" => Some(BinOp::Ge),
@@ -1807,6 +1875,9 @@ impl Parser {
         if let Some(op) = quiet {
             let b = args.pop().expect("two operands");
             let a = args.pop().expect("two operands");
+            if self.computed_at_run() && !self.types.is_quad(&ty) {
+                return Ok(Some(mk(ExprKind::Builtin(Builtin::Quiet(op), vec![a, b]), INT, loc)));
+            }
             return Ok(Some(mk(ExprKind::Binary(op, bx(a), bx(b)), INT, loc)));
         }
         args.extend(classes);

@@ -107,6 +107,8 @@ impl Writer<'_> {
                 self.declare(&f.ret, &format!("{inner}({})", params.join(", ")))
             }
             Type::Volatile(t) => format!("volatile {}", self.declare(t, inner)),
+            Type::Atomic(t) if inner.is_empty() => format!("_Atomic({})", self.declare(t, "")),
+            Type::Atomic(t) => format!("_Atomic({}) {inner}", self.declare(t, "")),
             base if inner.is_empty() => self.base(base),
             base => format!("{} {inner}", self.base(base)),
         }
@@ -116,7 +118,7 @@ impl Writer<'_> {
     /// after their members' (`defined`), every one in `declared`.
     fn collect(&self, t: &Type, by_value: bool, declared: &mut Vec<u32>, defined: &mut Vec<u32>) {
         match t {
-            Type::Ptr(p) | Type::Volatile(p) => self.collect(p, false, declared, defined),
+            Type::Ptr(p) | Type::Volatile(p) | Type::Atomic(p) => self.collect(p, false, declared, defined),
             Type::Array(e, _) => self.collect(e, by_value, declared, defined),
             Type::Func(f) => {
                 self.collect(&f.ret, false, declared, defined);

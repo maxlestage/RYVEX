@@ -280,6 +280,9 @@ impl Backend for La64 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::Loongarch64, &functions, &unwind)?);
+        // The atomic operations it calls.
+        let mut functions = functions;
+        functions.extend(helpers::atomics(module));
         Ok(Object { arch: Arch::Loongarch64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

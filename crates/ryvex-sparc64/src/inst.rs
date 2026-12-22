@@ -1673,22 +1673,30 @@ impl Asm {
             self.word(fpop(FPOP1, FSTOD, nd(FAT), 0, ns(src)));
             FAT
         };
-        self.word(fpop(FPOP1, FDTOX, nd(FAT2), 0, nd(s)));
+        if !signed && bits == 64 {
+            // From 2^63 up, 2^63 less converted, then added to the integer:
+            // one conversion whatever the number, and a difference that is
+            // exact, as the other conversion or a difference below 2^63
+            // would raise exceptions for a number the type holds.
+            self.li(AT, 0x43e0_0000_0000_0000);
+            self.int_to_float_reg(FAT2, AT);
+            self.word(fpop(FPOP2, FCMPD, 0, nd(s), nd(FAT2)));
+            self.mv(AT2, G0);
+            self.mov_if(true, F_GE, AT2, AT);
+            self.int_to_float_reg(FAT2, AT2);
+            self.word(fpop(FPOP1, FSUBS + 1, nd(FAT2), nd(s), nd(FAT2)));
+            self.word(fpop(FPOP1, FDTOX, nd(FAT2), 0, nd(FAT2)));
+        } else {
+            self.word(fpop(FPOP1, FDTOX, nd(FAT2), 0, nd(s)));
+        }
         self.float_to_int_reg(dst, FAT2);
         if !signed {
             // Nothing below zero.
             self.mov_if_reg(R_NEGATIVE, dst, dst, G0);
         }
         if !signed && bits == 64 {
-            // From 2^63 up: what is above 2^63 converted, and 2^63 added.
-            self.li(AT, 0x43e0_0000_0000_0000);
-            self.int_to_float_reg(FAT2, AT);
-            self.word(fpop(FPOP2, FCMPD, 0, nd(s), nd(FAT2)));
-            self.word(fpop(FPOP1, FSUBS + 1, nd(FAT2), nd(s), nd(FAT2)));
-            self.word(fpop(FPOP1, FDTOX, nd(FAT2), 0, nd(FAT2)));
-            self.float_to_int_reg(AT, FAT2);
-            self.li(AT2, i64::MIN);
-            self.rr(XOR, AT, AT, AT2);
+            self.li(AT, i64::MIN);
+            self.rr(OR, AT, dst, AT);
             self.mov_if(true, F_GE, dst, AT);
         } else {
             self.word(fpop(FPOP2, FCMPD, 0, nd(s), nd(s)));

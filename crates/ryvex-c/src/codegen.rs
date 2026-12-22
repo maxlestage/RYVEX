@@ -54,6 +54,18 @@
 //! module that does it and is never inlined ([`Access`]): the optimizer
 //! knows nothing of what a call reads and writes, so it neither removes one,
 //! nor merges two, nor keeps the object anywhere but in memory.
+//!
+//! An atomic operation ([`ExprKind::Atomic`]) is a call of the functions the
+//! backend adds to the object ([`ryvex_codegen::threads`]), which the
+//! optimizer knows nothing of either: `__ryvex_atomic_add_4` and the like,
+//! and a loop of compare-and-exchange for the operations they do not have
+//! ([`FnGen::atomic`]).
+//!
+//! In a function where `#pragma STDC FENV_ACCESS` is `ON`, which the
+//! optimizer leaves as it is ([`Function::strict_float`]), the result of
+//! each floating operation is stored where it is computed
+//! ([`FnGen::pin`]), so that a backend does it there, once, whether the
+//! program reads the result or not.
 
 use crate::FpContract;
 use crate::abi::{self, Class, Conv, Pass, Slot};
@@ -201,6 +213,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     let mut extra = vec![];
     let mut accesses: Vec<Access> = vec![];
     let mut helpers: Vec<Helper> = vec![];
+    // Those that functions that read the environment of floats call: they
+    // compute in it too.
+    let mut strict: Vec<Helper> = vec![];
     for f in &unit.functions {
         let mut fg = FnGen::new(unit, conv, f, &defined);
         fg.marks = marks.0;
@@ -215,6 +230,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         for h in fg.helpers.iter().flat_map(|h| std::iter::once(h).chain(h.calls())) {
             if !helpers.contains(h) {
                 helpers.push(*h);
+            }
+            if f.strict_float && h.has_floats() {
+                strict.push(*h);
             }
         }
         let mut l = std::mem::take(&mut fg.lines);
@@ -241,7 +259,11 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     module.data.extend(extra);
     structors(unit, &mut module);
     module.functions.extend(accesses.iter().map(|a| a.function()));
-    module.functions.extend(helpers.iter().map(|h| h.function(&helper_name(*h), helper_name)));
+    module.functions.extend(helpers.iter().map(|h| {
+        let mut f = h.function(&helper_name(*h), helper_name);
+        f.strict_float = strict.contains(h);
+        f
+    }));
     Ok((module, variadic.into_iter().collect(), lines))
 }
 
@@ -642,6 +664,9 @@ struct FnGen<'a> {
     /// Whether all the code of the function is under `fast`
     /// ([`whole_fast`]): its products are left to [`crate::contract`].
     whole_fast: bool,
+    /// Where [`FnGen::pin`] stores the results of each type: a slot nothing
+    /// reads.
+    pins: HashMap<T, Value>,
     /// [`FnGen::whole_fast`], and no pragma met that says otherwise
     /// ([`Lines::fast_contract`]).
     fast_kept: bool,
@@ -766,6 +791,7 @@ impl<'a> FnGen<'a> {
             contract: def.contract.unwrap_or(unit.fp_contract),
             whole_fast: whole_fast(unit, def),
             fast_kept: whole_fast(unit, def),
+            pins: HashMap::new(),
         }
     }
 
@@ -858,7 +884,44 @@ impl<'a> FnGen<'a> {
             }
             lines[v.index()] = self.line;
         }
+        if self.def.strict_float {
+            self.pin(v);
+        }
         v
+    }
+
+    /// Stores the result of `v`, if it is an operation that reads the
+    /// rounding mode or may raise an exception, in a slot of its type: the
+    /// backends make no code for a value nothing uses, and may compute one
+    /// where it is used, after a call that reads the exceptions.
+    fn pin(&mut self, v: Value) {
+        let float = |t: T| t.lane().map_or(t, ryvex_ir::Lane::ty).is_float();
+        let computes = match *self.func.inst(v) {
+            Inst::Bin(IrBin::FAdd | IrBin::FSub | IrBin::FMul | IrBin::FDiv, ..) | Inst::Fma(..) | Inst::Fcmp(..) => {
+                true
+            }
+            Inst::VBin(..) => float(self.ty(v)),
+            Inst::VFcmp(..) => true,
+            Inst::Unary(op, _) => op.is_float() && op != IrUn::FNeg,
+            Inst::Cast(
+                CastOp::SIToF | CastOp::UIToF | CastOp::FToSI | CastOp::FToUI | CastOp::FTrunc | CastOp::FExt,
+                _,
+            ) => true,
+            _ => false,
+        };
+        if !computes {
+            return;
+        }
+        let t = self.ty(v);
+        let slot = match self.pins.get(&t) {
+            Some(&s) => s,
+            None => {
+                let s = self.slot(u64::from(t.bytes()), u64::from(t.bytes()));
+                self.pins.insert(t, s);
+                s
+            }
+        };
+        self.push(Inst::Store(v, slot, 0), None);
     }
 
     fn iconst(&mut self, ty: T, x: i64) -> Value {
@@ -1385,6 +1448,18 @@ impl<'a> FnGen<'a> {
                 self.cast_ir(op, v, tt)
             }
             (true, false) => {
+                let mut v = v;
+                if self.def.strict_float {
+                    v = self.check_range(v, tt.bits().max(32), to.is_signed());
+                    // Some processors clamp from -2^31 down without a
+                    // conversion, and miss that the fraction of a number
+                    // just below is lost: 64 bits hold it.
+                    let narrow = tt.bits() <= 32 && to.is_signed() && ft == T::F64;
+                    if narrow && (self.types.x87 || !self.types.ilp32) {
+                        let i = self.cast_ir(CastOp::FToSI, v, T::I64);
+                        return self.resize(i, tt, true);
+                    }
+                }
                 if tt.bits() < 32 || tt == T::Ptr {
                     let i = self.cast_ir(if to.is_signed() { CastOp::FToSI } else { CastOp::FToUI }, v, T::I32);
                     return self.resize(i, tt, to.is_signed());
@@ -1393,6 +1468,44 @@ impl<'a> FnGen<'a> {
             }
             (false, false) => self.resize(v, tt, from.is_signed()),
         }
+    }
+
+    /// Raises the exception of an invalid operation (`0.0 / 0.0`) when `ok`
+    /// is 0, by a division that is always done: the comparisons of the IR
+    /// raise none for a NaN, where those of C do but `==` and `!=`.
+    fn invalid_unless(&mut self, ok: Value) {
+        let (one, zero) = (self.fconst(T::F64, 1.0), self.fconst(T::F64, 0.0));
+        let x = self.select(ok, one, zero);
+        self.bin(IrBin::FDiv, x, x);
+    }
+
+    /// Raises that exception for a float `v` an integer of `bits` bits does
+    /// not hold once truncated: the conversions of the IR give the nearest
+    /// integer. Gives the float to convert: `v`, or its opposite between -1
+    /// and 0 when the integer is unsigned, which the processors that clamp
+    /// at 0 convert, so that it is inexact there too.
+    fn check_range(&mut self, v: Value, bits: u32, signed: bool) -> Value {
+        let t = self.ty(v);
+        let top = (if signed { bits - 1 } else { bits }) as i32;
+        let least = if signed { -(2f64.powi(top)) } else { 0.0 };
+        // Above the least integer minus 1, or where the float type has not
+        // that number, at the least integer or above it.
+        let digits = if t == T::F32 { 24 } else { 53 };
+        let below = !signed || top < digits;
+        let from = self.fconst(t, if below { least - 1.0 } else { least });
+        let to = self.fconst(t, 2f64.powi(top));
+        let above = self.fcmp(if below { FCond::Gt } else { FCond::Ge }, v, from);
+        let under = self.fcmp(FCond::Lt, v, to);
+        let ok = self.bin(IrBin::And, above, under);
+        self.invalid_unless(ok);
+        if signed {
+            return v;
+        }
+        let zero = self.fconst(t, 0.0);
+        let below = self.fcmp(FCond::Lt, v, zero);
+        let fraction = self.bin(IrBin::And, above, below);
+        let opposite = self.push(Inst::Unary(IrUn::FNeg, v), Some(t));
+        self.select(fraction, opposite, v)
     }
 
     /// Whether a scalar is not zero, as an `i8`.
@@ -1509,6 +1622,7 @@ impl<'a> FnGen<'a> {
             (false, true) => {
                 let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
                 if from.is_float() {
+                    let x = if self.def.strict_float { self.check_range(x, 128, to.is_signed()) } else { x };
                     let x = self.cast_ir(CastOp::FExt, x, T::F64);
                     let unsigned = self.iconst(T::I32, i64::from(!to.is_signed()));
                     let p = self.call_helper_pair(Helper::FromF64, vec![x, unsigned]);
@@ -1900,6 +2014,13 @@ impl<'a> FnGen<'a> {
                     (&RV::Wide(x), &RV::Wide(y)) => {
                         (self.quad_compare(ast::BinOp::Lt, x, y), self.quad_compare(ast::BinOp::Gt, x, y))
                     }
+                    (&RV::Val(x), &RV::Val(y)) if self.def.strict_float => {
+                        // By `==`, which raises no exception anywhere.
+                        let (one, other) = (self.fcmp(FCond::Eq, x, x), self.fcmp(FCond::Eq, y, y));
+                        let (ordered, equal) = (self.bin(IrBin::And, one, other), self.fcmp(FCond::Eq, x, y));
+                        let c = self.bin(IrBin::Xor, ordered, equal);
+                        return Ok(self.resize(c, T::I32, false));
+                    }
                     (&RV::Val(x), &RV::Val(y)) => (self.fcmp(FCond::Lt, x, y), self.fcmp(FCond::Gt, x, y)),
                     _ => return err(loc, "internal error: two operands of two types"),
                 };
@@ -2202,6 +2323,17 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Refuses a structure with `_Atomic` members as a parameter, an
+    /// argument or a result: GCC passes it as one without `_Atomic`, clang
+    /// on several targets in another way.
+    fn check_by_value(&self, t: &Type, loc: Loc) -> Result<()> {
+        if t.is_record() && self.types.holds_atomic(t) {
+            let name = self.types.name(t);
+            return err(loc, format!("passing '{name}', which has _Atomic members, by value is not supported"));
+        }
+        Ok(())
+    }
+
     // --- Function ---
 
     fn run(&mut self) -> Result<()> {
@@ -2209,6 +2341,9 @@ impl<'a> FnGen<'a> {
         let fty = def.ty.clone();
         let entry = self.func.add_block();
         self.cur = entry;
+        for t in fty.params.iter().chain([&fty.ret]) {
+            self.check_by_value(t, def.loc)?;
+        }
         // The parameters are received on the line of the function.
         self.at(def.loc);
         // Windows on ARM64 and ARMv7 pass the named parameters of a function
@@ -2219,6 +2354,7 @@ impl<'a> FnGen<'a> {
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
+        self.func.strict_float = def.strict_float;
         self.func.ret = sig.ir_ret;
         self.func.extra_rets = sig.extra_rets.clone();
         // Every local gets its slot first; parameters passed by address use
@@ -2300,7 +2436,7 @@ impl<'a> FnGen<'a> {
             for (pi, class) in sig.params.iter().enumerate() {
                 k += sig.pads[pi].len();
                 let local = def.params[pi] as usize;
-                let lty = def.locals[local].ty.clone();
+                let lty = def.locals[local].ty.value().clone();
                 let slot = self.locals[local];
                 match class {
                     Class::Ignore | Class::X87 => {}
@@ -2439,7 +2575,7 @@ impl<'a> FnGen<'a> {
         }
         for (pi, class) in sig.params.iter().enumerate() {
             let local = def.params[pi] as usize;
-            let lty = def.locals[local].ty.clone();
+            let lty = def.locals[local].ty.value().clone();
             let slot = self.locals[local];
             match class {
                 Class::Ignore => {}
@@ -2991,6 +3127,7 @@ impl<'a> FnGen<'a> {
     /// Initializes a volatile object: a scalar with one write, anything else
     /// with one copy of the object built aside.
     fn init_volatile(&mut self, base: Value, ty: &Type, init: &Init) -> Result<()> {
+        let ty = ty.value();
         let place = LV { base, off: 0, bits: None, volatile: true, tag: TypeTag::NONE, align: 0 };
         if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
             && ty.is_scalar()
@@ -3225,6 +3362,11 @@ impl<'a> FnGen<'a> {
         }
         let x = self.rval(a)?;
         let y = self.rval(b)?;
+        if self.def.strict_float && a.ty.is_float() && !matches!(op, ast::BinOp::Eq | ast::BinOp::Ne) {
+            let (one, other) = (self.fcmp(FCond::Eq, x, x), self.fcmp(FCond::Eq, y, y));
+            let ordered = self.bin(IrBin::And, one, other);
+            self.invalid_unless(ordered);
+        }
         Ok(if a.ty.is_float() { self.fcmp(fcond(op), x, y) } else { self.icmp(icond(op, a.ty.is_signed()), x, y) })
     }
 
@@ -3556,8 +3698,8 @@ impl<'a> FnGen<'a> {
             // A constant condition: the other operand is not evaluated,
             // and not compiled (the type-generic macros of the C library
             // name the functions of every floating type in it).
-            ExprKind::Cond(c, a, b) if wide && consteval::known_truth(c, self.types).is_some() => {
-                let live = if consteval::known_truth(c, self.types) == Some(true) { a } else { b };
+            ExprKind::Cond(c, a, b) if wide && self.known_truth(c).is_some() => {
+                let live = if self.known_truth(c) == Some(true) { a } else { b };
                 RV::Wide(self.wide(live)?)
             }
             ExprKind::Cond(c, a, b) if wide => {
@@ -4011,9 +4153,11 @@ impl<'a> FnGen<'a> {
                 }
                 RV::Mem(out)
             }
-            // Between integers and floats of the same width, whole.
+            // Between integers and floats of the same width, whole; but one
+            // by one where the exceptions are read ([`FnGen::check_range`]).
             ExprKind::ConvertVector(a)
-                if let (Some(from), Some(to)) = (self.ir_vector(&a.ty), self.ir_vector(ty))
+                if !self.def.strict_float
+                    && let (Some(from), Some(to)) = (self.ir_vector(&a.ty), self.ir_vector(ty))
                     && from.lane().map(|l| l.bytes()) == to.lane().map(|l| l.bytes()) =>
             {
                 let (fe, te) = (a.ty.vector().expect("a vector").0, ty.vector().expect("a vector").0);
@@ -4150,6 +4294,9 @@ impl<'a> FnGen<'a> {
                 if ty.is_func() {
                     return err(e.loc, "internal error: a function used as a value");
                 }
+                if ty.is_atomic() {
+                    return err(e.loc, "internal error: an atomic object read as another");
+                }
                 let lv = self.lvalue(e)?;
                 if lv.volatile && ty.is_aggregate_value() {
                     // The value of a volatile structure: one read of it.
@@ -4254,6 +4401,12 @@ impl<'a> FnGen<'a> {
                 self.switch_to(end);
                 RV::Val(self.load(T::I32, tmp, 0))
             }
+            ExprKind::Assign(l, _) | ExprKind::CompoundAssign(_, l, ..) | ExprKind::IncDec(_, _, l, _)
+                if l.ty.is_atomic() =>
+            {
+                return err(e.loc, "internal error: an atomic object written as another");
+            }
+            ExprKind::Atomic(op, object, args) => self.atomic(op, object.as_deref(), args, ty, e.loc)?,
             ExprKind::Assign(l, r) => {
                 if ty.is_aggregate_value() {
                     let src = self.mem(r)?;
@@ -4336,8 +4489,8 @@ impl<'a> FnGen<'a> {
                 if *prefix { RV::Val(self.assigned(lv, new, ty)) } else { RV::Val(old) }
             }
             // See the case of `__int128` above.
-            ExprKind::Cond(c, a, b) if consteval::known_truth(c, self.types).is_some() => {
-                let live = if consteval::known_truth(c, self.types) == Some(true) { a } else { b };
+            ExprKind::Cond(c, a, b) if self.known_truth(c).is_some() => {
+                let live = if self.known_truth(c) == Some(true) { a } else { b };
                 match self.expr(live)? {
                     _ if ty.is_void() => RV::None,
                     v => v,
@@ -4466,6 +4619,248 @@ impl<'a> FnGen<'a> {
         })
     }
 
+    /// Whether a condition is a constant expression, and true
+    /// ([`consteval::known_truth`]): one that computes on floats is not
+    /// where their environment is accessed.
+    fn known_truth(&self, c: &Expr) -> Option<bool> {
+        if self.def.strict_float && consteval::computes_floats(c) {
+            return None;
+        }
+        consteval::known_truth(c, self.types)
+    }
+
+    // --- Atomic operations ---
+
+    /// The value of an object of type `ty` as the 64-bit integer of its
+    /// bytes, zeros above them, that the functions of
+    /// [`ryvex_codegen::threads`] take. A structure is read where it is.
+    fn atomic_bits(&mut self, v: RV, ty: &Type, loc: Loc) -> Result<Value> {
+        let int = Self::atomic_int(self.size(ty));
+        let v = match v {
+            RV::Mem(m) => {
+                // A copy that is aligned for it.
+                let (size, align) = (self.size(ty), self.types.align(ty));
+                let tmp = self.slot(8, 8);
+                self.copy(tmp, 0, m, 0, size, align);
+                self.load(int, tmp, 0)
+            }
+            RV::Val(v) if self.ty(v).is_float() => self.cast_ir(CastOp::Bitcast, v, int),
+            RV::Val(v) => self.resize(v, int, false),
+            _ => return err(loc, "internal error: no value"),
+        };
+        Ok(self.resize(v, T::I64, false))
+    }
+
+    /// The value of type `ty` whose bytes [`FnGen::atomic_bits`] gives.
+    fn atomic_value(&mut self, bits: Value, ty: &Type) -> RV {
+        let int = Self::atomic_int(self.size(ty));
+        let v = self.resize(bits, int, false);
+        if ty.is_record() {
+            let tmp = self.slot(8, 8);
+            self.store(v, tmp, 0);
+            return RV::Mem(tmp);
+        }
+        let t = vt(ty);
+        RV::Val(if t.is_float() { self.cast_ir(CastOp::Bitcast, v, t) } else { self.resize(v, t, false) })
+    }
+
+    /// The integer of the IR of `size` bytes.
+    fn atomic_int(size: u64) -> T {
+        match size {
+            1 => T::I8,
+            2 => T::I16,
+            4 => T::I32,
+            _ => T::I64,
+        }
+    }
+
+    /// An operation of [`ryvex_codegen::threads`] on the `size` bytes at
+    /// `p`.
+    fn atomic_call(&mut self, op: &str, size: u64, args: Vec<Value>) -> Value {
+        let ret = (op != "store").then_some(T::I64);
+        self.push(Inst::Call(format!("__ryvex_atomic_{op}_{size}"), args, false), ret)
+    }
+
+    /// The place of the object of an atomic operation, and its size: an
+    /// error where the target has no such operation, or where the object
+    /// is not aligned to its size, which would not be atomic. (Those of
+    /// i686 are atomic on 8 bytes at any address, where the ABI aligns a
+    /// `long long` to 4.)
+    fn atomic_place(&mut self, object: &Expr, loc: Loc) -> Result<(Value, u64)> {
+        let (size, widest) = (self.size(&object.ty), u64::from(self.unit.atomic_bytes));
+        if size > widest {
+            return err(loc, format!("atomic operations on {size} bytes are not supported on this target"));
+        }
+        let align = self.lv_align(object);
+        let enough = if self.conv == Conv::I386 && size == 8 { 4 } else { size };
+        if align < enough {
+            return err(
+                loc,
+                format!("an atomic operation on {size} bytes at an address aligned to {align} is not supported"),
+            );
+        }
+        let lv = self.lvalue(object)?;
+        Ok((self.lv_addr(lv), size))
+    }
+
+    /// An atomic operation ([`AtomicOp`]) on `object`, of the value type
+    /// `ty`.
+    fn atomic(&mut self, op: &AtomicOp, object: Option<&Expr>, args: &[Expr], ty: &Type, loc: Loc) -> Result<RV> {
+        let Some(object) = object else {
+            if self.unit.atomic_bytes == 0 {
+                return err(loc, "atomic operations are not supported on this target");
+            }
+            self.push(Inst::Call("__ryvex_atomic_fence".into(), vec![], false), None);
+            return Ok(RV::None);
+        };
+        let of = object.ty.value();
+        match op {
+            AtomicOp::Load => {
+                let (p, size) = self.atomic_place(object, loc)?;
+                let bits = self.atomic_call("load", size, vec![p]);
+                Ok(self.atomic_value(bits, of))
+            }
+            AtomicOp::Store | AtomicOp::Swap => {
+                let v = self.expr(&args[0])?;
+                let bits = self.atomic_bits(v, of, loc)?;
+                let (p, size) = self.atomic_place(object, loc)?;
+                if *op == AtomicOp::Swap {
+                    let old = self.atomic_call("swap", size, vec![p, bits]);
+                    return Ok(self.atomic_value(old, of));
+                }
+                self.atomic_call("store", size, vec![p, bits]);
+                Ok(if ty.is_void() { RV::None } else { v })
+            }
+            AtomicOp::CompareSwap { wrote } => {
+                let (v, new) = (self.expr(&args[0])?, self.expr(&args[1])?);
+                let (v, new) = (self.atomic_bits(v, of, loc)?, self.atomic_bits(new, of, loc)?);
+                let (p, size) = self.atomic_place(object, loc)?;
+                let seen = self.atomic_call("cas", size, vec![p, v, new]);
+                Ok(if *wrote { RV::Val(self.icmp(ICond::Eq, seen, v)) } else { self.atomic_value(seen, of) })
+            }
+            AtomicOp::CompareExchange => {
+                let new = self.expr(&args[1])?;
+                let new = self.atomic_bits(new, of, loc)?;
+                let place = self.lvalue(&args[0])?;
+                let expected = if of.is_record() {
+                    let v = RV::Mem(self.lv_addr(place));
+                    self.atomic_bits(v, of, loc)?
+                } else {
+                    let v = RV::Val(self.load_lv(place, &args[0].ty));
+                    self.atomic_bits(v, &args[0].ty, loc)?
+                };
+                let (p, size) = self.atomic_place(object, loc)?;
+                let seen = self.atomic_call("cas", size, vec![p, expected, new]);
+                let wrote = self.icmp(ICond::Eq, seen, expected);
+                let (failed, end) = (self.new_block(), self.new_block());
+                self.term(Term::Br(wrote, end, failed));
+                self.switch_to(failed);
+                match self.atomic_value(seen, &args[0].ty) {
+                    RV::Mem(m) => {
+                        let align = self.types.align(of);
+                        let from = LV { base: m, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
+                        self.copy_lv(place, from, size, align);
+                    }
+                    RV::Val(v) => self.store_lv(place, v, &args[0].ty),
+                    _ => return err(loc, "internal error: no value"),
+                }
+                self.jump(end);
+                self.switch_to(end);
+                Ok(RV::Val(wrote))
+            }
+            AtomicOp::Update { op, comp, scale, old } => {
+                let by = self.expr(&args[0])?;
+                let sum = matches!(op, UpdateOp::Arith(ast::BinOp::Add | ast::BinOp::Sub));
+                if sum && (of.is_pointer() || of.is_integer() && !of.is_bool() && comp.is_integer()) {
+                    // Modulo the size of the object, whatever type the sum
+                    // is computed in: one addition.
+                    let by = if of.is_pointer() {
+                        let by = self.rv_scalar(by, loc)?;
+                        self.scale(by, *scale)
+                    } else {
+                        let by = self.convert(by, comp, of, loc)?;
+                        self.rv_scalar(by, loc)?
+                    };
+                    let int = Self::atomic_int(self.size(of));
+                    let mut by = self.resize(by, int, true);
+                    if *op == UpdateOp::Arith(ast::BinOp::Sub) {
+                        by = self.push(Inst::Unary(IrUn::Neg, by), Some(int));
+                    }
+                    let (p, size) = self.atomic_place(object, loc)?;
+                    let word = self.resize(by, T::I64, false);
+                    let was = self.atomic_call("add", size, vec![p, word]);
+                    if *old {
+                        return Ok(self.atomic_value(was, of));
+                    }
+                    let was = self.resize(was, int, false);
+                    let now = self.bin(IrBin::Add, was, by);
+                    let now = self.resize(now, T::I64, false);
+                    return Ok(self.atomic_value(now, of));
+                }
+                // The value read, what the operation gives of it, written if
+                // the object still holds the value read, again otherwise
+                // with the one it holds.
+                let (p, size) = self.atomic_place(object, loc)?;
+                let first = self.atomic_call("load", size, vec![p]);
+                let seen = self.slot(8, 8);
+                self.store(first, seen, 0);
+                let (again, done) = (self.new_block(), self.new_block());
+                self.enter(again);
+                let was = self.load(T::I64, seen, 0);
+                let value = self.atomic_value(was, of);
+                let x = self.convert(value, of, comp, loc)?;
+                let new = self.updated(*op, x, by, comp, loc)?;
+                let new = self.convert(new, comp, of, loc)?;
+                let bits = self.atomic_bits(new, of, loc)?;
+                let now = self.atomic_call("cas", size, vec![p, was, bits]);
+                self.store(now, seen, 0);
+                let wrote = self.icmp(ICond::Eq, now, was);
+                self.term(Term::Br(wrote, done, again));
+                self.switch_to(done);
+                Ok(if *old { value } else { new })
+            }
+            AtomicOp::Fence => err(loc, "internal error: a fence on an object"),
+        }
+    }
+
+    /// The value of a scalar of one value of the IR.
+    fn rv_scalar(&self, v: RV, loc: Loc) -> Result<Value> {
+        match v {
+            RV::Val(v) => Ok(v),
+            _ => err(loc, "internal error: expected a scalar value"),
+        }
+    }
+
+    /// What an atomic update computes of two operands of type `ty`; the
+    /// integers wrap, as the operations of `<stdatomic.h>` do.
+    fn updated(&mut self, op: UpdateOp, x: RV, y: RV, ty: &Type, loc: Loc) -> Result<RV> {
+        let bop = match op {
+            UpdateOp::Arith(op) => op,
+            _ => ast::BinOp::And,
+        };
+        if self.types.is_pair(ty) {
+            return self.arith_rv(bop, x, y, ty, loc);
+        }
+        let (x, y) = (self.rv_scalar(x, loc)?, self.rv_scalar(y, loc)?);
+        Ok(RV::Val(match op {
+            UpdateOp::Arith(op) => self.arith(op, x, y, ty),
+            UpdateOp::Nand => {
+                let both = self.arith(ast::BinOp::And, x, y, ty);
+                let t = self.ty(both);
+                self.push(Inst::Unary(IrUn::Not, both), Some(t))
+            }
+            UpdateOp::Min | UpdateOp::Max => {
+                let less = if op == UpdateOp::Min { ast::BinOp::Lt } else { ast::BinOp::Gt };
+                let keep = if ty.is_float() {
+                    self.fcmp(fcond(less), x, y)
+                } else {
+                    self.icmp(icond(less, ty.is_signed()), x, y)
+                };
+                self.select(keep, x, y)
+            }
+        }))
+    }
+
     fn select(&mut self, c: Value, a: Value, b: Value) -> Value {
         let t = self.ty(a);
         self.push(Inst::Select(c, a, b), Some(t))
@@ -4508,6 +4903,18 @@ impl<'a> FnGen<'a> {
         let x = vals[0];
         let t = self.ty(x);
         let int = |g: &mut Self, v: Value| g.resize(v, T::I32, false);
+        if let Builtin::Quiet(op) = op {
+            // The comparison of some processors raises an exception for a
+            // NaN (`flt` of RISC-V): of zeros then.
+            let y = vals[1];
+            let (one, other) = (self.fcmp(FCond::Eq, x, x), self.fcmp(FCond::Eq, y, y));
+            let ordered = self.bin(IrBin::And, one, other);
+            let zero = self.fconst(t, 0.0);
+            let (x, y) = (self.select(ordered, x, zero), self.select(ordered, y, zero));
+            let c = self.fcmp(fcond(op), x, y);
+            let c = self.bin(IrBin::And, c, ordered);
+            return Ok(int(self, c));
+        }
         Ok(match op {
             Builtin::Popcount => {
                 let n = self.popcount(x);
@@ -4571,6 +4978,7 @@ impl<'a> FnGen<'a> {
             Builtin::Overflow(_)
             | Builtin::Unordered
             | Builtin::LessGreater
+            | Builtin::Quiet(_)
             | Builtin::Is(_)
             | Builtin::IsInfSign
             | Builtin::FpClassify => unreachable!("handled above"),
@@ -4959,7 +5367,9 @@ impl<'a> FnGen<'a> {
                 }
                 None => vals.push((v, a.ty.clone(), true)),
             }
+            self.check_by_value(&vals[i].1, a.loc)?;
         }
+        self.check_by_value(&fty.ret, loc)?;
         let target = match &direct {
             Some(s) => Ok(s.clone()),
             None => Err(self.rval(callee)?),

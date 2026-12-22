@@ -2,7 +2,8 @@
 //! x86-64 Linux: what a module that runs in several threads calls for its
 //! atomic operations, its thread pointer and the system calls of its
 //! threads. [`compile_executable`](crate::compile_executable) adds those
-//! the module calls.
+//! the module calls; every object has the atomic operations it calls, on
+//! Windows with the registers of its convention ([`atomics_windows`]).
 //!
 //! An aligned load is atomic and, with stores that are `xchg`, the order
 //! of loads and stores is sequentially consistent; the operations that
@@ -110,6 +111,50 @@ fn syscall(name: &str, nr: u32, four: bool) -> CompiledFunction {
     c.extend(SYSCALL);
     c.push(RET);
     function(name, c)
+}
+
+/// The atomic operation `op` on `size` bytes in the convention of Windows:
+/// the address in rcx, the operands in rdx and r8, the results in rax and
+/// rdx.
+fn atomic_windows(name: &str, op: &str, size: u32) -> CompiledFunction {
+    let rex_w: &[u8] = if size == 8 { &[0x48] } else { &[] };
+    let opsize: &[u8] = if size == 2 { &[0x66] } else { &[] };
+    // The instruction on a byte, or the one after it on the other sizes.
+    let sized = |byte: u8| if size == 1 { byte } else { byte + 1 };
+    let widen: &[u8] = match size {
+        1 => &[0x0f, 0xb6, 0xc0], // movzx eax, al
+        2 => &[0x0f, 0xb7, 0xc0], // movzx eax, ax
+        _ => &[],
+    };
+    let mov_rax_rdx = [0x48, 0x89, 0xd0];
+    let code = match op {
+        "fence" => vec![0x0f, 0xae, 0xf0], // mfence
+        "load" => match size {
+            1 => vec![0x0f, 0xb6, 0x01], // movzx eax, byte [rcx]
+            2 => vec![0x0f, 0xb7, 0x01], // movzx eax, word [rcx]
+            4 => vec![0x8b, 0x01],       // mov eax, [rcx]
+            _ => vec![0x48, 0x8b, 0x01], // mov rax, [rcx]
+        },
+        // xchg [rcx], dl / dx / edx / rdx
+        "store" => [opsize, rex_w, &[sized(0x86), 0x11]].concat(),
+        // xchg [rcx], al / ax / eax / rax
+        "swap" => [&mov_rax_rdx[..], opsize, rex_w, &[sized(0x86), 0x01], widen].concat(),
+        // lock xadd [rcx], al / ax / eax / rax
+        "add" => [&mov_rax_rdx[..], &[0xf0], opsize, rex_w, &[0x0f, sized(0xc0), 0x01], widen].concat(),
+        // lock cmpxchg [rcx], r8b / r8w / r8d / r8; sete dl; movzx edx, dl
+        _ => {
+            let rex = [if size == 8 { 0x4c } else { 0x44 }];
+            let set = [0x0f, 0x94, 0xc2, 0x0f, 0xb6, 0xd2];
+            [&mov_rax_rdx[..], &[0xf0], opsize, &rex, &[0x0f, sized(0xb0), 0x01], &set, widen].concat()
+        }
+    };
+    function(name, [code, vec![RET]].concat())
+}
+
+/// The atomic operations `module` calls, for its object for Windows.
+pub fn atomics_windows(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    let of = |name: &String| threads::atomic_of_name(name).map(|(op, size)| atomic_windows(name, op, size));
+    threads::atomics(module).iter().filter_map(of).collect()
 }
 
 /// The atomic operation `op` on `size` bytes: the address in rdi, the
@@ -355,10 +400,19 @@ fn image_call(ymm: bool, vex: bool) -> CompiledFunction {
     function(if ymm { sysv::CALL_YMM } else { sysv::CALL }, c)
 }
 
+/// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
+/// which its object gets.
+pub fn atomics(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    threads::atomics(module).iter().filter_map(|name| helper(name)).collect()
+}
+
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
-/// `module` calls.
+/// `module` calls and that it does not hold yet.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> Result<()> {
     for name in threads::needed(module) {
+        if obj.functions.iter().any(|f| f.name == name) {
+            continue;
+        }
         let f = helper(&name).ok_or_else(|| Error(format!("{name} is not a function RYVEX knows")))?;
         obj.functions.push(f);
     }
@@ -424,6 +478,20 @@ mod tests {
         assert_eq!(code("__ryvex_thread_self"), [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, RET]);
         assert!(helper("__ryvex_thread_other").is_none());
         assert!(helper("__ryvex_atomic_load_3").is_none());
+        // The convention of Windows: the instructions clang's assembler
+        // gives for the same operations on rcx, rdx and r8.
+        let win = |op, size| atomic_windows("f", op, size).code;
+        assert_eq!(win("load", 2), [0x0f, 0xb7, 0x01, RET]);
+        assert_eq!(win("store", 1), [0x86, 0x11, RET]);
+        assert_eq!(win("store", 8), [0x48, 0x87, 0x11, RET]);
+        assert_eq!(win("swap", 2), [0x48, 0x89, 0xd0, 0x66, 0x87, 0x01, 0x0f, 0xb7, 0xc0, RET]);
+        assert_eq!(win("add", 8), [0x48, 0x89, 0xd0, 0xf0, 0x48, 0x0f, 0xc1, 0x01, RET]);
+        let set = [0x0f, 0x94, 0xc2, 0x0f, 0xb6, 0xd2];
+        let cas = |bytes: &[u8], widen: &[u8]| [&[0x48, 0x89, 0xd0, 0xf0][..], bytes, &set, widen, &[RET]].concat();
+        assert_eq!(win("cas", 1), cas(&[0x44, 0x0f, 0xb0, 0x01], &[0x0f, 0xb6, 0xc0]));
+        assert_eq!(win("cas", 2), cas(&[0x66, 0x44, 0x0f, 0xb1, 0x01], &[0x0f, 0xb7, 0xc0]));
+        assert_eq!(win("cas", 4), cas(&[0x44, 0x0f, 0xb1, 0x01], &[]));
+        assert_eq!(win("cas", 8), cas(&[0x4c, 0x0f, 0xb1, 0x01], &[]));
     }
 
     /// The bytes llvm-mc gives for the instructions of [`sysv_call`].

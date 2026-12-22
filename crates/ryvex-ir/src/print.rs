@@ -137,6 +137,9 @@ impl fmt::Display for Function {
             let [level, holds] = self.protect.words();
             write!(f, " ssp {level} {holds}")?;
         }
+        if self.strict_float {
+            write!(f, " strictfp")?;
+        }
         writeln!(f, " {{")?;
         for c in &self.inlined {
             writeln!(f, "  inlined {} in {} at {}:{}", sym(&c.callee), c.parent, c.line, c.column)?;

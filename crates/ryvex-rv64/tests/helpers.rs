@@ -5,7 +5,7 @@
 
 use ryvex_codegen::Backend;
 use ryvex_ir::parse;
-use ryvex_rv64::helpers::{Atomic, atomic, tls_address};
+use ryvex_rv64::helpers::tls_address;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -167,7 +167,6 @@ fn atomic_operations() {
             let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut obj = ryvex_rv64::Rv64.compile(&m).unwrap();
             obj.functions.insert(0, ryvex_rv64::start(true));
-            obj.functions.extend(Atomic::ALL.map(|op| atomic(op, size)));
             let exe = ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap();
             if !have(QEMU) {
                 return;

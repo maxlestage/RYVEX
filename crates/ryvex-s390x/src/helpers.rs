@@ -323,10 +323,19 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
     Some(function(name, c))
 }
 
+/// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
+/// which its object gets.
+pub fn atomics(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    threads::atomics(module).iter().filter_map(|name| helper(name)).collect()
+}
+
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
-/// `module` calls.
+/// `module` calls and that it does not hold yet.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> Result<()> {
     for name in threads::needed(module) {
+        if obj.functions.iter().any(|f| f.name == name) {
+            continue;
+        }
         let f = helper(&name).ok_or_else(|| Error(format!("{name} is not a function RYVEX knows")))?;
         obj.functions.push(f);
     }

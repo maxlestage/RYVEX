@@ -39,6 +39,11 @@
 //! type is kept on what a pointer points to ([`Type::Aligned`]); the
 //! objects and the members declared with such a name are aligned as it
 //! says, below or above the alignment of the type ([`Types::named_align`]).
+//!
+//! `_Atomic`, as a qualifier or as `_Atomic(T)`, is part of a type
+//! ([`Type::Atomic`]): of an object, of a member, of the elements of an
+//! array, of what a pointer points to. Its values are those of the type
+//! inside.
 
 use std::rc::Rc;
 
@@ -149,6 +154,14 @@ pub enum Type {
     /// type inside, and the alignment of the name beside it
     /// ([`Member::named_align`], [`Types::named_align`]).
     Aligned(Rc<Type>, u32),
+    /// An `_Atomic` type: an integer, a floating type or a pointer of 1, 2,
+    /// 4 or 8 bytes, aligned to its size. Lvalues have it, and what a
+    /// pointer points to; no value has it: the lvalue conversion gives a
+    /// value of the type inside ([`Type::value`]), read by one atomic
+    /// operation, and an assignment writes one ([`crate::ast::AtomicOp`]).
+    /// Neither the parameters nor the result of a [`FuncType`] have it:
+    /// they are values.
+    Atomic(Rc<Type>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -388,7 +401,7 @@ impl Type {
         match self {
             Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => 1 + t.depth(),
             Type::Func(f) => 1 + f.ret.depth(),
-            Type::Volatile(t) | Type::Aligned(t, _) => t.depth(),
+            Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => t.depth(),
             _ => 0,
         }
     }
@@ -407,6 +420,19 @@ impl Type {
         match self {
             Type::Volatile(t) => t.unqualified(),
             Type::Aligned(t, _) => t,
+            t => t,
+        }
+    }
+
+    pub fn is_atomic(&self) -> bool {
+        matches!(self, Type::Atomic(_))
+    }
+
+    /// The type of the values of an object of this type: the type inside
+    /// an `_Atomic` one, else itself.
+    pub fn value(&self) -> &Type {
+        match self {
+            Type::Atomic(t) => t,
             t => t,
         }
     }
@@ -549,7 +575,7 @@ impl Type {
     /// structure, a union or an array (a vector has its alignment in its
     /// type).
     pub fn takes_named_align(&self) -> bool {
-        self.is_scalar() || self.is_record() || self.is_array()
+        self.value().is_scalar() || self.is_record() || self.is_array()
     }
 
     /// The type a value of this type has once used: arrays become pointers
@@ -704,7 +730,7 @@ impl Types {
             Type::Vla(..) => 0,
             Type::Record(id) => self.record(*id).size,
             Type::Vector(e, n, _) => self.size(e) * *n as u64,
-            Type::Volatile(t) | Type::Aligned(t, _) => self.size(t),
+            Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => self.size(t),
         }
     }
 
@@ -727,6 +753,8 @@ impl Types {
             Type::Vector(_, _, a) => *a as u64,
             Type::Volatile(t) => self.align(t),
             Type::Aligned(t, a) => self.align(t).min(*a as u64),
+            // To its size, on i686 too, as clang has it.
+            Type::Atomic(t) => self.size(t).max(1),
             t if t.is_wide_bitint() => {
                 if self.bitint_align16 {
                     16
@@ -750,6 +778,17 @@ impl Types {
             Type::Record(id) => self.record(*id).complete,
             Type::Volatile(t) | Type::Aligned(t, _) => self.is_complete(t),
             _ => true,
+        }
+    }
+
+    /// Whether an object of the type holds an `_Atomic` one: itself, its
+    /// elements or its members.
+    pub fn holds_atomic(&self, t: &Type) -> bool {
+        match t {
+            Type::Atomic(_) => true,
+            Type::Array(e, _) | Type::Vla(e, _) => self.holds_atomic(e),
+            Type::Record(id) => self.record(*id).fields.iter().any(|f| self.holds_atomic(&f.ty)),
+            _ => false,
         }
     }
 
@@ -1104,6 +1143,7 @@ impl Types {
                 }
             }
             Type::Volatile(t) => format!("volatile {}", self.name(t)),
+            Type::Atomic(t) => format!("_Atomic({})", self.name(t)),
             Type::Aligned(t, a) => format!("{} __attribute__((aligned({a})))", self.name(t)),
             Type::Vector(e, n, _) => {
                 format!("{} __attribute__((vector_size({})))", self.name(e), self.size(e) * *n as u64)
@@ -1126,7 +1166,7 @@ impl Types {
     /// not compared, and an unprototyped function matches any.
     pub fn compatible(&self, a: &Type, b: &Type) -> bool {
         match (a.unqualified(), b.unqualified()) {
-            (Type::Ptr(x), Type::Ptr(y)) => self.compatible(x, y),
+            (Type::Ptr(x), Type::Ptr(y)) | (Type::Atomic(x), Type::Atomic(y)) => self.compatible(x, y),
             (Type::Array(x, n), Type::Array(y, m)) => self.compatible(x, y) && (n.is_none() || m.is_none() || n == m),
             (Type::Vla(x, _), Type::Array(y, _) | Type::Vla(y, _)) | (Type::Array(x, _), Type::Vla(y, _)) => {
                 self.compatible(x, y)

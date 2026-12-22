@@ -467,6 +467,9 @@ pub fn compile(module: &Module) -> Result<Object> {
         data.push(info);
         functions.push(compiled);
     }
+    // The atomic operations it calls: they move no register of the stack,
+    // and need no unwinding information.
+    functions.extend(crate::helpers::atomics_windows(&module));
     Ok(Object { arch: Arch::X86_64, os: Os::Windows, functions, data })
 }
 

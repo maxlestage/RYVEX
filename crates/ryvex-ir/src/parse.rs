@@ -459,6 +459,7 @@ impl Parser {
                 }
             }
         }
+        f.strict_float = self.eat_word("strictfp");
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.quads = quads;

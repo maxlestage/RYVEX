@@ -699,13 +699,18 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
         Conv::Swift => 1,
     });
     w.opt_str(f.personality.as_deref());
-    w.u8(match f.inline {
+    let inline = match f.inline {
         Inline::Auto => 0,
         Inline::Never => 1,
         Inline::Always => 2,
-    });
+    };
+    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 });
     w.u8(f.protect.code());
 }
+
+/// The bit of [`Function::strict_float`] in the byte of
+/// [`Function::inline`]: the functions without it are written as before.
+const STRICT_FLOAT: u8 = 4;
 
 /// Writes a function, exactly.
 pub fn write_function(w: &mut Writer, f: &Function) {
@@ -752,7 +757,9 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         _ => return Err(bad()),
     };
     f.personality = r.opt_str()?;
-    f.inline = match r.u8()? {
+    let inline = r.u8()?;
+    f.strict_float = inline & STRICT_FLOAT != 0;
+    f.inline = match inline & !STRICT_FLOAT {
         0 => Inline::Auto,
         1 => Inline::Never,
         2 => Inline::Always,

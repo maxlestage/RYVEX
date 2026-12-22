@@ -60,6 +60,7 @@ pub fn compile(module: &Module) -> Result<Object> {
     data.extend(ryvex_codegen::macho_unwind::tables(Arch::X86_64, &functions, &unwind)?);
     let mut functions = functions;
     functions.extend(crate::helpers::sysv_calls(&module));
+    functions.extend(crate::helpers::atomics(&module));
     Ok(Object { arch: Arch::X86_64, os: Os::Macos, functions, data })
 }
 

@@ -403,6 +403,50 @@ fn c_programs_on_x86_64_with_extensions() {
     }
 }
 
+/// Two objects that call the same atomic operations, each with its own copy
+/// of the functions the backend adds, linked by the linker of the system,
+/// at a fixed address and in position-independent code: four threads
+/// update the objects of both.
+#[test]
+fn objects_with_the_same_atomic_operations_link_together() {
+    use ryvex_codegen::pic::{self, Model, Position};
+    if Arch::host() != Some(Arch::X86_64) || !works("cc", &["--version"]) {
+        eprintln!("skipped: needs an x86-64 host with cc");
+        return;
+    }
+    let units = [
+        "#include <pthread.h>\n#include <stdio.h>\n\
+         extern _Atomic long shared; extern _Atomic unsigned short narrow; void bump(void); static _Atomic long here;\n\
+         static void *work(void *arg) { for (int i = 0; i < 100000; i++) { bump(); here += 2; shared++; narrow *= 5; }\n\
+         return arg; }\n\
+         int main(void) { pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, 0);\n\
+         for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n\
+         printf(\"%ld %ld %d\\n\", shared, here, narrow); return 0; }\n",
+        "_Atomic long shared; _Atomic unsigned short narrow = 1; void bump(void) { shared += 3; narrow *= 3; }\n",
+    ];
+    // The product of the odd numbers, modulo 2^16, in any order.
+    let product = (0..400_000).fold(1u16, |p, _| p.wrapping_mul(15));
+    let want = (format!("1600000 800000 {product}\n"), 0);
+    let dir = TempDir::new("two-objects");
+    for (model, flag) in [(Model::Static, "-no-pie"), (Model::Pie, "-pie"), (Model::Pic, "-pie")] {
+        for (level, lname) in LEVELS {
+            let what = format!("{model:?} {lname}");
+            let exe = dir.path(&what.replace(' ', "-"));
+            let mut args = vec![flag.to_string()];
+            for (i, source) in units.iter().enumerate() {
+                let m = ryvex_c::compile_str("t.c", source, &Options::new(Arch::X86_64, level)).unwrap();
+                let obj = pic::with(Position::new(model, []), || ryvex_x64::X64.compile(&m)).unwrap();
+                let path = dir.path(&format!("{i}.o"));
+                std::fs::write(&path, elf::write_object(&obj).unwrap()).unwrap();
+                args.push(path.to_str().unwrap().into());
+            }
+            args.extend(["-o", exe.to_str().unwrap(), "-lpthread"].map(String::from));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_tool("cc", &args).and_then(|()| compare(&what, &run_exe(None, &exe)?, &want)).unwrap();
+        }
+    }
+}
+
 /// `ryvex-llvm/tests/linked/main.c`, compiled by ryvex-c, linked with
 /// `library.c` compiled by `cc`: float variable arguments to the C library
 /// and to functions compiled by `cc` (which read `%al`), a variadic function

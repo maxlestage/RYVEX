@@ -7,8 +7,8 @@
 //! each call of it stays a call, and one marked `alwaysinline` is inlined
 //! whatever its size. Functions that can reach themselves through direct
 //! calls are never inlined, so the process ends; nor are those that call
-//! `setjmp`, in which nothing is inlined either (see
-//! [`crate::calls_returns_twice`]). Callers are visited callees
+//! `setjmp` or compute their floats as written, in which nothing is inlined
+//! either (see [`crate::left_alone`]). Callers are visited callees
 //! first, so that small functions are already inlined into the functions that
 //! are inlined in turn.
 //!
@@ -108,11 +108,12 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             }
         }
     }
-    // A function that calls `setjmp` stays whole and as it is: counted as
-    // recursive, it is not inlined, and nothing is inlined in it.
-    let twice: Vec<bool> = m.functions.iter().map(crate::calls_returns_twice).collect();
+    // A function that calls `setjmp`, or whose floats are computed as
+    // written, stays whole and as it is: counted as recursive, it is not
+    // inlined, and nothing is inlined in it.
+    let alone: Vec<bool> = m.functions.iter().map(crate::left_alone).collect();
     let cyclic = on_cycles(&callees);
-    let recursive: Vec<bool> = (0..n).map(|j| twice[j] || cyclic[j]).collect();
+    let recursive: Vec<bool> = (0..n).map(|j| alone[j] || cyclic[j]).collect();
 
     // What the search for call sites reads of each callee, kept up to date
     // as functions grow (reading it again at each call site of each search
@@ -121,7 +122,7 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
 
     let mut changed = false;
     for i in callees_first(&callees) {
-        if twice[i] {
+        if alone[i] {
             continue;
         }
         let mut count = 0;

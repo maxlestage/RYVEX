@@ -3453,3 +3453,55 @@ b0:
         }
     }
 }
+
+/// A function whose floats are computed as written (`strictfp`) comes out
+/// of the whole pipeline as it went in, at every level: a constant
+/// division is not computed, two equal ones are not merged, one nothing
+/// reads stays. It is inlined nowhere, even marked `alwaysinline`, and
+/// nothing is inlined in it. The text and the binary form keep the mark.
+#[test]
+fn a_function_of_strict_floats_is_left_as_it_is() {
+    let strict = "fn @strict(f64) -> f64 alwaysinline strictfp {
+b0:
+  v0:f64 = param 0
+  v1:f64 = fconst 1.0
+  v2:f64 = fconst 3.0
+  v3:f64 = fdiv v1, v2
+  v4:i32 = call @fegetround()
+  v5:f64 = fdiv v1, v2
+  v6:f64 = fdiv v0, v2
+  v7:f64 = call @plain(v5)
+  ret v7
+}
+";
+    let text = format!(
+        "{strict}
+fn @plain(f64) -> f64 alwaysinline {{
+b0:
+  v0:f64 = param 0
+  v1:f64 = fadd v0, v0
+  ret v1
+}}
+
+export fn @main() -> f64 {{
+b0:
+  v0:f64 = fconst 2.0
+  v1:f64 = call @strict(v0)
+  v2:f64 = call @plain(v1)
+  ret v2
+}}
+"
+    );
+    for level in [Level::O1, Level::O2] {
+        let mut m = parse::module(&text).unwrap();
+        optimize(&mut m, level);
+        let kept = m.functions.iter().find(|f| f.name == "strict").expect("called").to_string();
+        assert_eq!(kept.trim(), strict.trim(), "{level:?}");
+        let main = m.functions.iter().find(|f| f.name == "main").unwrap();
+        assert_eq!(count(main, |i| matches!(i, Inst::Call(name, ..) if name == "strict")), 1, "{m}");
+        assert_eq!(count(main, |i| matches!(i, Inst::Call(name, ..) if name == "plain")), 0, "{m}");
+        let f = parse::module(&m.to_string()).unwrap().functions.remove(0);
+        assert!(f.strict_float);
+        assert_eq!(ryvex_ir::binary::read(&ryvex_ir::binary::function(&f)).unwrap(), f);
+    }
+}

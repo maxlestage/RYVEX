@@ -138,6 +138,7 @@
 //! writer puts the addends in the bytes they patch when the object is
 //! written, as it always does.
 
+pub mod atomics;
 pub mod helpers;
 pub mod inst;
 pub mod lower;
@@ -388,6 +389,8 @@ impl Backend for I686 {
         functions.extend(ryvex_codegen::x87::functions(module, false));
         // The addresses of the thread-local variables it reaches.
         functions.extend(tls_functions(module));
+        // The atomic operations it calls.
+        functions.extend(atomics::atomics(module));
         // The canary of the stack protector, if it is read.
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(stack_guard());

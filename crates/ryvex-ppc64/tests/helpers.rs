@@ -241,7 +241,7 @@ b0:
 
 /// Every operation at every size, at every place of an aligned word, in
 /// both byte orders: the bytes around a value of 1 or 2 bytes stay as they
-/// are. The executable of `ppc64le` is linked here with the helpers; that
+/// are. The executable of `ppc64le` is linked here from its object, which holds the helpers; that
 /// of `ppc64` gets those the module calls from `compile_executable_in`.
 #[test]
 fn atomic_operations() {
@@ -257,7 +257,6 @@ fn atomic_operations() {
                 let exe = if order == ByteOrder::Little {
                     let mut obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
                     obj.functions.insert(0, ryvex_ppc64::start(true));
-                    obj.functions.extend(Atomic::ALL.map(|op| atomic(op, size)));
                     ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap()
                 } else {
                     ryvex_ppc64::compile_executable_in(order, &m).unwrap_or_else(|e| panic!("{name}: {e}"))

@@ -46,7 +46,9 @@ pub fn expand(m: &mut Module, errno: bool, reoptimize: impl Fn(&mut Function)) {
     if names.is_empty() {
         return;
     }
-    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
+    // Where the rounding mode and the exceptions are read, they stay the
+    // calls the program makes.
+    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !f.strict_float) {
         let mut changed = false;
         for v in calls(f, &names) {
             let Inst::Call(_, ref args, _) = *f.inst(v) else { unreachable!() };

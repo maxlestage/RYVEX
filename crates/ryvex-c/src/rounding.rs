@@ -60,7 +60,9 @@ fn op(name: &str) -> Option<(Op, Type)> {
 /// them itself and they have the types of `<math.h>`, become the operations.
 pub fn expand(m: &mut Module) {
     let defined: Vec<String> = m.functions.iter().filter(|f| !f.blocks.is_empty()).map(|f| f.name.clone()).collect();
-    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
+    // Where the rounding mode and the exceptions are read, they stay the
+    // calls the program makes.
+    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !f.strict_float) {
         for b in 0..f.blocks.len() {
             let insts = std::mem::take(&mut f.blocks[b].insts);
             let mut out = Vec::with_capacity(insts.len());

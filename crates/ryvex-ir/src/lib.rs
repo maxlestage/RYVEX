@@ -1944,6 +1944,14 @@ pub struct Function {
     /// What the stack protector is asked for the function: nothing for
     /// most functions.
     pub protect: StackProtect,
+    /// The floats of the function are computed as its code says, where it
+    /// says it, in the rounding mode in force there and raising the
+    /// exceptions they raise (`#pragma STDC FENV_ACCESS ON` in C): the
+    /// optimizer leaves the function as it is, inlines it nowhere and
+    /// inlines nothing in it, and no pass computes, removes, merges or
+    /// moves one of its operations. `strictfp` after the signature in the
+    /// text format; false for most functions.
+    pub strict_float: bool,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -1995,6 +2003,7 @@ impl Function {
             personality: None,
             inline: Inline::Auto,
             protect: StackProtect::default(),
+            strict_float: false,
             insts: vec![],
             blocks: vec![],
             inlined: vec![],

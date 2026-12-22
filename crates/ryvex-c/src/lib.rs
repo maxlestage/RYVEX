@@ -3,7 +3,7 @@
 //!
 //! - [`pp`]: the preprocessor, with the freestanding headers of RYVEX
 //!   (`stddef.h`, `stdint.h`, `stdbool.h`, `stdarg.h`, `limits.h`,
-//!   `float.h`...) and the headers of a C library: those of the system for
+//!   `float.h`, `stdatomic.h`...) and the headers of a C library: those of the system for
 //!   Linux, RYVEX's own for Windows and macOS;
 //! - [`parse`]: the parser, which also checks types and builds a typed tree
 //!   ([`ast`]), with the C types of [`types`];
@@ -125,8 +125,7 @@
 //!   but `quick_exit`. On x86-64 the functions for `long double` are defined
 //!   over those for `double`: the library's take the 80-bit type.
 //!
-//! Neither has `<complex.h>`, `<stdatomic.h>`, `<threads.h>` or `<uchar.h>`,
-//! nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
+//! Neither has `<complex.h>`, `<threads.h>` or `<uchar.h>`, nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
 //!
 //! C23 ([`Options::standard`]): `bool`, `true`, `false`, `nullptr` and
 //! `nullptr_t` (of `<stddef.h>`), `constexpr` (scalars as constants, the
@@ -153,6 +152,45 @@
 //! module. Not supported: `_BitInt` beyond 128 bits, the decimal floats
 //! (`_Decimal32`...), the builtins `__builtin_stdc_...` (the C library's
 //! `<stdbit.h>` calls its own functions).
+//!
+//! `_Atomic` is part of a type ([`types::Type::Atomic`]), as a qualifier and
+//! as `_Atomic(T)`: integers, `_Bool`, enumerations, pointers, `float` and
+//! `double`, in objects, members, arrays and behind pointers. Each read of
+//! such an object, each assignment, compound assignment, `++` and `--` is
+//! one atomic operation, sequentially consistent: a call of a small
+//! function of machine code the backend adds to the object
+//! ([`ryvex_codegen::threads`]), in a loop of compare-and-exchange where
+//! there is none for it (every update but the sums of integers and
+//! pointers). `<stdatomic.h>` is RYVEX's own, over the builtins of
+//! clang `__c11_atomic_...`; those of GCC and clang, `__atomic_...` and
+//! `__sync_...`, are there too, on any object of 1, 2, 4 or 8 bytes. The
+//! memory orders asked are not told apart: every operation has the
+//! strongest. Every target of the front-end has these operations, up to 8
+//! bytes (4 on RISC-V 32), but the processors of ARM before ARMv7: there an
+//! object may be declared, each operation the target lacks is an error,
+//! never a plain access, and `__STDC_NO_ATOMICS__` is defined where it has
+//! none. Not supported, with an error: atomic structures, unions, vectors,
+//! `_BitInt` and types of 16 bytes (`long double` where it is wider than
+//! `double`); an operation on an object aligned to less than its size (a
+//! member of a packed structure); structures with atomic members passed by
+//! value, which GCC and clang pass in two ways. The parameters and the
+//! result of a function are values: `void f(_Atomic int)` declares the
+//! same function as `void f(int)`.
+//!
+//! `#pragma STDC FENV_ACCESS ON`, to the end of the compound statement it
+//! begins or of the unit at file scope: the operations on `float` and
+//! `double` of a function with such code are done when the program runs, in
+//! the rounding mode in force, and raise their exceptions, whether their
+//! results are used or not. The front-end folds none, but in the
+//! initializers of static objects, and marks the function
+//! ([`ryvex_ir::Function::strict_float`]): the optimizer leaves it as it is
+//! at every level, neither inlining it nor inlining in it. A conversion
+//! between a float and an integer, of 64 and 128 bits too, rounds the
+//! number with its sign, is inexact only when its value changes, and
+//! invalid when the integer does not hold it. Clang follows the pragma
+//! on x86-64, i686, AArch64, RISC-V, PowerPC64 and s390x; RYVEX on every
+//! target. In the other functions, the operations round to nearest and
+//! their exceptions are not kept, as C allows.
 //!
 //! A function that calls `setjmp` is compiled without optimization, so that
 //! every variable is in memory when `longjmp` comes back to it.
@@ -187,12 +225,12 @@
 //! `diagnose_if`, `gnu_inline`; what the parser leaves is decided once the
 //! module is optimized ([`fortify`]).
 //!
-//! Not supported, with an error: `_Complex`,
-//! `_Atomic`, inline assembly; `va_arg` of a structure on x86-64, AArch64
-//! and RISC-V Linux, where `va_list` is not a pointer; calls to functions
-//! of other modules whose structure arguments or result the IR cannot pass
-//! as C does (see [`abi`]). Type qualifiers are accepted and not checked:
-//! writing a `const` object is not diagnosed.
+//! Not supported, with an error: `_Complex`, inline assembly; `va_arg` of
+//! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
+//! pointer; calls to functions of other modules whose structure arguments
+//! or result the IR cannot pass as C does (see [`abi`]). Type qualifiers but
+//! `_Atomic` are accepted and not checked: writing a `const` object is not
+//! diagnosed.
 
 pub mod abi;
 pub mod ast;
@@ -537,6 +575,9 @@ pub struct Preprocessed {
     /// What `#pragma STDC FP_CONTRACT` says, by the index of the token it
     /// is before, with where it is: `None` for `DEFAULT`.
     contracts: Vec<(usize, Option<FpContract>, diag::Loc)>,
+    /// What `#pragma STDC FENV_ACCESS` says, by the index of the token it is
+    /// before, with where it is: `true` for `ON`.
+    fenv: Vec<(usize, bool, diag::Loc)>,
     /// [`Options::standard`].
     standard: Standard,
 }
@@ -545,13 +586,13 @@ impl Preprocessed {
     /// Everything the parser and the lowering read of the unit: the target,
     /// the version of 32-bit ARM and the convention of its floats
     /// (`ryvex_codegen::arm`, nothing for the default), the kind and text of
-    /// each token, the packing of structures, and the contraction of
-    /// products (`-ffp-contract=` and its pragmas). The
-    /// places of the tokens (lines, files) reach only diagnostics, and are
+    /// each token, the packing of structures, the contraction of
+    /// products (`-ffp-contract=` and its pragmas) and the access to the
+    /// environment of floats. The places of the tokens (lines, files) reach only diagnostics, and are
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 21\0");
+        out.extend_from_slice(b"ryvex-c front-end 22\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -594,6 +635,10 @@ impl Preprocessed {
             out.extend_from_slice(&(*at as u64).to_le_bytes());
             out.extend_from_slice(mode.map_or("default", |m| m.name()).as_bytes());
             out.push(0);
+        }
+        for (at, on, _) in &self.fenv {
+            out.extend_from_slice(if *on { b"fenv on " } else { b"fenv off" });
+            out.extend_from_slice(&(*at as u64).to_le_bytes());
         }
         out
     }
@@ -746,6 +791,7 @@ fn preprocess_source(
     };
     let packs = std::mem::take(&mut pp.packs);
     let contracts = std::mem::take(&mut pp.contracts);
+    let fenv = std::mem::take(&mut pp.fenv);
     Ok(Preprocessed {
         tokens,
         packs,
@@ -754,6 +800,7 @@ fn preprocess_source(
         conv,
         fp_contract: options.fp_contract,
         contracts,
+        fenv,
         standard: options.standard,
     })
 }
@@ -770,7 +817,7 @@ fn parse_source(
 }
 
 fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.standard == Standard::C23) {
+    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.standard == Standard::C23) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }
@@ -872,6 +919,7 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
         for f in &mut c.module.functions {
             if let Ok(i) = c.fast_contract.binary_search_by(|(n, _)| n.as_str().cmp(&f.name))
                 && c.fast_contract[i].1 == optimized
+                && !f.strict_float
             {
                 contract::contract(f, aggressive);
             }
@@ -961,14 +1009,16 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
 /// every symbol it uses is defined in it or by the runtime of RYVEX
 /// (`memcpy`, `memmove`, `memset`, `memcmp`) or by its backend (the calls
 /// through an image of the registers, [`ryvex_codegen::aapcs64`] and
-/// [`ryvex_codegen::sysv`]). Its constructors and destructors, if it has
+/// [`ryvex_codegen::sysv`], and the atomic operations of
+/// [`ryvex_codegen::threads`]). Its constructors and destructors, if it has
 /// some, are those of Linux: the startup code of the executable runs them
 /// ([`ryvex_codegen::runtime::add_startup`]); those of macOS and Windows
 /// are run by their C library.
 pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
     let backend = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL, ryvex_codegen::sysv::CALL_YMM];
-    external_symbols(m).iter().all(|s| rt.function(s).is_some() || backend.contains(&s.as_str()))
+    let atomic = |s: &str| ryvex_codegen::threads::atomic_of_name(s).is_some();
+    external_symbols(m).iter().all(|s| rt.function(s).is_some() || backend.contains(&s.as_str()) || atomic(s))
         && !m.data.iter().any(|d| {
             d.section.as_deref().is_some_and(|s| {
                 s == ryvex_codegen::macho::MOD_INIT_FUNC || ryvex_codegen::coff::is_structor_section(s)

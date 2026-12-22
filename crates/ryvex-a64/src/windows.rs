@@ -567,6 +567,9 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
         functions.push(compiled);
         data.push(info);
     }
+    // The atomic operations it calls, whose registers are those of AAPCS64;
+    // they move no register of the stack, and need no unwinding information.
+    functions.extend(crate::helpers::atomics(&module));
     Ok(Object { arch: Arch::Aarch64, os: Os::Windows, functions, data })
 }
 

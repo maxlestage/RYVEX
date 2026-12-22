@@ -284,6 +284,8 @@ pub enum IntKind {
 
 /// Round to nearest, ties to even.
 const RNE: u32 = 0;
+/// Round as the register `frm` says.
+const DYN: u32 = 7;
 /// Round towards zero.
 const RTZ: u32 = 1;
 
@@ -792,6 +794,10 @@ pub struct Asm {
     pub unwind: Unwind,
     /// Code for RISC-V 32: registers and constants of 32 bits.
     pub xlen32: bool,
+    /// The operations on floats round as the processor is told to
+    /// (`frm`), not to nearest whatever it says: for the functions that
+    /// read the environment of floats ([`ryvex_ir::Function::strict_float`]).
+    pub dynamic_rounding: bool,
 }
 
 impl Asm {
@@ -805,7 +811,13 @@ impl Asm {
             site: 0,
             unwind: Unwind::default(),
             xlen32: false,
+            dynamic_rounding: false,
         }
+    }
+
+    /// The rounding mode of an operation that would round to nearest.
+    fn rounding(&self) -> u32 {
+        if self.dynamic_rounding { DYN } else { RNE }
     }
 
     /// An assembler for RISC-V 32 (RV32IMAFD).
@@ -1187,12 +1199,13 @@ impl Asm {
             }
             Inst::FAlu { op, double, dst, a, b } => {
                 let (f5, rm) = op.code();
+                let rm = if matches!(op, FOp::Sgnj | FOp::Sgnjn) { rm } else { self.rounding() };
                 // The field of the second operand of a square root is 0.
                 let b = if *op == FOp::Sqrt { 0 } else { r(b) };
                 self.word(enc_fp(f5, *double, r(dst), r(a), b, rm))
             }
             Inst::FMadd { opcode, double, dst, a, b, c } => {
-                self.word(enc_r4(*opcode, *double, r(dst), r(a), r(b), r(c), RNE))
+                self.word(enc_r4(*opcode, *double, r(dst), r(a), r(b), r(c), self.rounding()))
             }
             Inst::FMov { dst, src } => {
                 if dst != src {
@@ -1201,10 +1214,10 @@ impl Asm {
             }
             Inst::FCmp { op, double, dst, a, b } => self.word(enc_fp(0x14, *double, r(dst), r(a), r(b), *op as u32)),
             Inst::CvtIF { double, from, dst, src } => {
-                self.word(enc_fp(0x1a, *double, r(dst), r(src), *from as u8, RNE))
+                self.word(enc_fp(0x1a, *double, r(dst), r(src), *from as u8, self.rounding()))
             }
             Inst::CvtFF { to_double, dst, src } => {
-                self.word(enc_fp(0x08, *to_double, r(dst), r(src), !*to_double as u8, RNE))
+                self.word(enc_fp(0x08, *to_double, r(dst), r(src), !*to_double as u8, self.rounding()))
             }
             Inst::MovIF { double, dst, src } => self.word(enc_fp(0x1e, *double, r(dst), r(src), 0, 0)),
             Inst::MovFI { double, dst, src } => self.word(enc_fp(0x1c, *double, r(dst), r(src), 0, 0)),

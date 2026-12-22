@@ -493,6 +493,7 @@ impl Backend for X64 {
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, true));
         functions.extend(helpers::sysv_calls(module));
+        functions.extend(helpers::atomics(module));
         // The addresses of the thread-local variables it reaches.
         functions.extend(helpers::tls_functions(module));
         // The canary of the stack protector, if it is read.

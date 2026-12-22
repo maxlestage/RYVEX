@@ -342,6 +342,12 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
         data.extend(descriptors(&mut functions));
     }
     data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
+    // The atomic operations it calls.
+    let mut atomics = helpers::atomics(arch.byte_order(), module);
+    if abi == Abi::Elfv1 {
+        data.extend(descriptors(&mut atomics));
+    }
+    functions.extend(atomics);
     Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
 }
 

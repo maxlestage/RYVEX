@@ -284,6 +284,8 @@ impl Backend for S390x {
         // The functions of the binary128 `long double` the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::s390x_quad::functions(module));
+        // The atomic operations it calls.
+        functions.extend(helpers::atomics(module));
         Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

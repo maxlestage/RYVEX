@@ -270,7 +270,6 @@ fn atomic_operations() {
             let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut obj = ryvex_la64::La64.compile(&m).unwrap();
             obj.functions.insert(0, ryvex_la64::start(true));
-            obj.functions.extend(Atomic::ALL.map(|op| atomic(op, size)));
             let exe = ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap();
             if !have(QEMU) {
                 return;
