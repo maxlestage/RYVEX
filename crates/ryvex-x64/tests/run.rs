@@ -108,6 +108,20 @@ fn slots_aligned_beyond_the_stack() {
     check("overalign", ryvex_codegen::overalign::SAMPLE);
 }
 
+/// The address of such a slot is not computed again between a comparison
+/// and what reads its flags, which rounding it writes.
+#[test]
+fn a_rounded_address_leaves_the_flags() {
+    check("chosen_slot", include_str!("chosen_slot.ry-ir"));
+    check("slot_at_branch", include_str!("slot_at_branch.ry-ir"));
+}
+
+/// The shift that a memory operand takes as its scale is the one left out.
+#[test]
+fn the_index_of_an_address_is_its_shifted_operand() {
+    check("shifted_base", include_str!("shifted_base.ry-ir"));
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("arith.ry-ir"));

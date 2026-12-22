@@ -578,6 +578,14 @@ pub enum Inst {
         dst: Reg,
         at: FrameRef,
     },
+    /// The address of a slot aligned to more than the stack, rounded when
+    /// the program runs: `lea` and `and`, which writes the flags. It is not
+    /// computed again where it is read, as [`Inst::LeaFrame`] may be, between
+    /// a comparison and what reads its flags.
+    LeaRounded {
+        dst: Reg,
+        slot: u32,
+    },
     /// A value in the frame: spills, reloads, parameters on the stack.
     LoadFrame {
         float: bool,
@@ -1153,6 +1161,7 @@ impl MachInst for Inst {
             | Inst::MovImmKeepFlags { dst, .. }
             | Inst::Setcc { dst, .. }
             | Inst::LeaFrame { dst, .. }
+            | Inst::LeaRounded { dst, .. }
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
@@ -1704,6 +1713,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::Ucomi { .. }
             | Inst::UcomiMem { .. }
             | Inst::MovImm { imm: 0, .. }
+            | Inst::LeaRounded { .. }
             | Inst::CallSym { .. }
             | Inst::CallReg { .. }
             | Inst::Ret { .. } => return true,
@@ -2694,10 +2704,10 @@ impl Asm {
             Inst::StoreF { double, src, base, index, off } => {
                 self.rmx(Some(Asm::fp(*double)), false, &[0x0f, 0x11], xmm(*src), *base, *index, *off, false)
             }
-            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+            Inst::LeaRounded { dst, slot } => {
                 // Rounded in what the frame keeps for it.
-                let Place { round, bias, .. } = frame.slot_places[*i as usize];
-                let (base, off) = frame.at(frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                let Place { round, bias, .. } = frame.slot_places[*slot as usize];
+                let (base, off) = frame.at(frame.offset(FrameRef::Slot(*slot)) + bias as i32);
                 self.rm(None, true, &[0x8d], *dst, base, off, false);
                 self.alu_imm(Alu::And as u8, Size::Q, *dst, -(round as i32))
             }

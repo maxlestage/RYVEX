@@ -633,9 +633,15 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         if let Term::Br(c, ..) = data.term
             && let I::Icmp(..) | I::Fcmp(FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le, ..) = f.inst(c)
             && p.uses[c.index()] == 1
-            && data.insts.contains(&c)
+            && let Some(at) = data.insts.iter().position(|&x| x == c)
         {
-            l.fused[c.index()] = true;
+            // Made at the jump, a comparison that reads a float again from
+            // memory would read what a store between them wrote.
+            let again = match *f.inst(c) {
+                I::Fcmp(_, a, b) => l.reread[a.index()] || l.reread[b.index()],
+                _ => false,
+            };
+            l.fused[c.index()] = !again || data.insts[at + 1..].iter().all(|&y| l.pure(y));
         }
         // A shift by 1 to 3 that only an addition of the block reads is the
         // scaled index of a `lea`.
@@ -728,8 +734,12 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 && data.insts.contains(&made[0])
                 && p.uses[made[0].index()] == 1
             {
-                for m in made {
-                    if data.insts.contains(&m) && p.uses[m.index()] == 1 {
+                let left_out = |m: Value| data.insts.contains(&m) && p.uses[m.index()] == 1;
+                l.fused[made[0].index()] = true;
+                // The integer of a float is read by its mask: left out only
+                // with it.
+                for mask in made[1..].chunks(2) {
+                    for &m in mask.iter().take_while(|&&m| left_out(m)) {
                         l.fused[m.index()] = true;
                     }
                 }
@@ -961,11 +971,13 @@ impl Lower<'_> {
             }
             (i, 1, made)
         };
+        // One that is shifted first, the one [`Lower::scaled_add`] takes: its
+        // shift is made nowhere else. Then one that only loses a `bitcast`.
         let (iq, sq, mq) = split(q);
-        if mq.len() > first.len() {
+        let (ip, sp, mp) = split(p);
+        if sq > 1 || sp == 1 && mq.len() > first.len() {
             return Some((p, iq, sq, mq));
         }
-        let (ip, sp, mp) = split(p);
         if mp.len() > first.len() {
             return Some((q, ip, sp, mp));
         }
@@ -1274,7 +1286,8 @@ impl Lower<'_> {
     /// is `copysign` as the front-ends write it (`m` every bit but the
     /// sign bit for one, the sign bit for the other), and the sign of a
     /// float given to a constant. The two parts, and the integer
-    /// instructions between them and `v`, the `or` first.
+    /// instructions between them and `v`: the `or` first, then each mask
+    /// followed by the `bitcast` it reads.
     fn bits_of_floats(&self, v: Value) -> Option<([BitsPart; 2], Vec<Value>)> {
         let f = &self.p.func;
         let t = f.ty(v)?;
@@ -1874,8 +1887,12 @@ impl Lower<'_> {
             I::Slot { size, align } => {
                 self.slots.push((size, align));
                 self.slot_values.push(v);
-                let d = self.reg(v);
-                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
+                let (d, slot) = (self.reg(v), self.slots.len() as u32 - 1);
+                if ryvex_codegen::overalign::place(size, align, 16).round != 0 {
+                    self.e(Inst::LeaRounded { dst: d, slot })
+                } else {
+                    self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(slot) })
+                }
             }
             I::Addr(sym) => {
                 let d = self.reg(v);

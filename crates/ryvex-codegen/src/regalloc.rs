@@ -423,6 +423,12 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             }
         }
     }
+    // A register read on some path from the entry that wrote nothing in it:
+    // a backend left out an instruction that something still reads. No code
+    // is better than wrong code.
+    if let Some(v) = live_in.first().and_then(|l| (0..nv).find(|&v| l[v / 64] & (1 << (v % 64)) != 0)) {
+        panic!("the virtual register {v} is read before anything is written in it");
+    }
     let swaps = commute(code, &block_start, &live_out);
     let loops = loop_heads(&code.blocks);
     let depth: Vec<u32> = loops.iter().map(|l| l.len() as u32).collect();
@@ -1902,6 +1908,13 @@ mod tests {
         // 1 -> 5 -> 1: three back edges, two loops; 6 is after them.
         let b = blocks(&[&[1], &[2, 6], &[3, 4], &[2], &[1, 5], &[1], &[]]);
         assert_eq!(loop_depth(&b), vec![0, 1, 2, 2, 1, 1, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the virtual register 1 is read before anything is written in it")]
+    fn a_register_nothing_wrote_is_refused() {
+        let v = Reg::virt;
+        allocate(&Toy, &mut code(vec![T::Def(v(0)), T::Add(v(0), v(1))], 2));
     }
 
     #[test]
