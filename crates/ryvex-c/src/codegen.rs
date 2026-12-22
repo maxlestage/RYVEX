@@ -3317,6 +3317,7 @@ impl<'a> FnGen<'a> {
         match &p.kind {
             ExprKind::PtrAdd(a, _, _) => self.pointee_align(a),
             ExprKind::Decay(array) if array.ty.is_array() => self.lv_align(array),
+            ExprKind::Addr(object) => self.lv_align(object),
             _ => u64::MAX,
         }
     }
@@ -5089,22 +5090,27 @@ impl<'a> FnGen<'a> {
     /// What a call of `memcpy`, `memmove` or `memset` says of the
     /// alignment of the addresses it gives ([`ryvex_ir::Function::call_align`]):
     /// that of the types its pointers had before they became `void *`, as
-    /// clang gives them to `llvm.memcpy` (1 for a `char *`, a `void *`).
+    /// clang gives them to `llvm.memcpy` (1 for a `char *`, a `void *`), or
+    /// less where the address says less (`&p->x` of a packed structure).
     fn memory_call_align(&self, callee: Option<&str>, args: &[Expr]) -> Option<u32> {
         let pointers = match callee? {
             "memcpy" | "memmove" => args.get(..2)?,
             "memset" => args.get(..1)?,
             _ => return None,
         };
-        fn pointee(types: &Types, a: &Expr) -> u64 {
-            match (&a.kind, &a.ty) {
-                // Through the conversions of a pointer to another.
-                (ExprKind::Cast(x), Type::Ptr(_)) if matches!(x.ty, Type::Ptr(_)) => pointee(types, x),
-                (_, Type::Ptr(t)) if !t.is_void() => types.align(t),
+        let pointee = |mut a: &Expr| {
+            // Through the conversions of a pointer to another.
+            while let ExprKind::Cast(x) = &a.kind
+                && matches!((&a.ty, &x.ty), (Type::Ptr(_), Type::Ptr(_)))
+            {
+                a = x;
+            }
+            match &a.ty {
+                Type::Ptr(t) if !t.is_void() => self.types.align(t).min(self.pointee_align(a)),
                 _ => 1,
             }
-        }
-        let align = pointers.iter().map(|a| pointee(self.types, a)).min()?;
+        };
+        let align = pointers.iter().map(pointee).min()?;
         u32::try_from(align).ok()
     }
 

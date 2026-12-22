@@ -22,7 +22,7 @@ use ryvex_ir::{
     BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp,
     Value, Wrap,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The name [`structors_in_main`] gives the `main` of a module with static
 /// constructors or destructors for Linux; a new `main` calls the
@@ -766,6 +766,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// The list of the blocks of the `alloca`s of a size known only when
     /// the program runs, if the function has any: see [`DYNAMIC_ALLOCA`].
     pub dynamic: Option<Value>,
+    /// The block being translated may run again: an `alloca` there is not
+    /// one slot of the frame.
+    repeated: bool,
     /// The landing block of the `invoke` being translated: its call ends
     /// its block.
     unwind: Option<Block>,
@@ -803,6 +806,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         va: None,
         swift_error: None,
         dynamic: None,
+        repeated: false,
         unwind: None,
         scratch: None,
         access_align: 0,
@@ -1432,18 +1436,6 @@ impl<'a, 'm> Fx<'a, 'm> {
         if sig.swift == Some(false) {
             self.swift_error = Some(Err(params[params.len() - 1]));
         }
-        let sized_late = |i: &llvm::Inst| matches!(&i.kind, InstKind::Alloca { count: Some(c), .. } if !matches!(c.value, Operand::Const(_)));
-        if lf.blocks.iter().flat_map(|b| &b.insts).any(sized_late) {
-            let list = self.slot(8, 8)?;
-            let null = self.zero(Type::Ptr);
-            self.store(null, list, 0);
-            self.dynamic = Some(list);
-            self.cx.dynamic_allocas.set(true);
-        }
-        if lf.varargs {
-            self.va_area(&sig.placed, &params, sig.settled)?;
-        }
-        // The blocks, in reverse postorder.
         let index: HashMap<&str, usize> = lf.blocks.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         fn succs(b: &llvm::BasicBlock) -> Vec<&str> {
             match &b.term {
@@ -1458,6 +1450,40 @@ impl<'a, 'm> Fx<'a, 'm> {
                 _ => vec![],
             }
         }
+        // Whether a block may run again: each of its `alloca`s is then a new
+        // object at each turn.
+        let repeats = |b: &llvm::BasicBlock| {
+            let (mut seen, mut stack) = (vec![false; lf.blocks.len()], succs(b));
+            while let Some(name) = stack.pop() {
+                if name == b.name {
+                    return true;
+                }
+                if let Some(&j) = index.get(name)
+                    && !std::mem::replace(&mut seen[j], true)
+                {
+                    stack.extend(succs(&lf.blocks[j]));
+                }
+            }
+            false
+        };
+        let is_alloca = |i: &llvm::Inst| matches!(i.kind, InstKind::Alloca { .. });
+        let repeated: HashSet<&str> = lf.blocks[1..]
+            .iter()
+            .filter(|b| b.insts.iter().any(is_alloca) && repeats(b))
+            .map(|b| b.name.as_str())
+            .collect();
+        let sized_late = |i: &llvm::Inst| matches!(&i.kind, InstKind::Alloca { count: Some(c), .. } if !matches!(c.value, Operand::Const(_)));
+        if !repeated.is_empty() || lf.blocks.iter().flat_map(|b| &b.insts).any(sized_late) {
+            let list = self.slot(8, 8)?;
+            let null = self.zero(Type::Ptr);
+            self.store(null, list, 0);
+            self.dynamic = Some(list);
+            self.cx.dynamic_allocas.set(true);
+        }
+        if lf.varargs {
+            self.va_area(&sig.placed, &params, sig.settled)?;
+        }
+        // The blocks, in reverse postorder.
         let mut seen = vec![false; lf.blocks.len()];
         let mut post = vec![];
         let mut stack = vec![(0usize, 0usize)];
@@ -1513,6 +1539,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         for &b in &post {
             let block = &lf.blocks[b];
             self.cur = self.blocks[&block.name];
+            self.repeated = repeated.contains(block.name.as_str());
             let phis = landing_phis.get(block.name.as_str());
             let mut insts: Vec<&'m llvm::Inst> = block.insts.iter().collect();
             if let Some(phis) = phis {
@@ -1963,24 +1990,22 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Alloca { ty, count, align } => {
                 let n = match count {
                     None => 1,
-                    Some(c) => match (self.const_int(c), self.dynamic) {
-                        (Some(n), _) => n.max(0) as u64,
-                        (None, Some(list)) => {
+                    Some(c) => match self.const_int(c) {
+                        Some(n) => n.max(0) as u64,
+                        None => {
                             let n = self.scalar_op(c)?;
                             let n = self.resize(n, Type::I64);
                             let size = self.bin_k(BinOp::Mul, n, self.lay().size(ty)?);
-                            let align = (*align).max(self.lay().align(ty)?).max(1);
-                            let align = self.iconst(Type::I64, align);
-                            let args = vec![list, size, align];
-                            return Ok(vec![
-                                self.push(Inst::Call(DYNAMIC_ALLOCA.into(), args, false), Some(Type::Ptr)),
-                            ]);
+                            return self.late_alloca(size, (*align).max(self.lay().align(ty)?));
                         }
-                        (None, None) => return err("an alloca whose size is neither a constant nor a value"),
                     },
                 };
                 let size = self.lay().size(ty)? * n;
                 let align = (*align).max(self.lay().align(ty)?);
+                if self.repeated {
+                    let size = self.iconst(Type::I64, size);
+                    return self.late_alloca(size, align);
+                }
                 vec![self.slot(size, align)?]
             }
             InstKind::Load { ty, ptr, align, .. } => {
@@ -2391,6 +2416,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             out.push(self.gep_from(source, p, &list, wrap)?);
         }
         Ok(out)
+    }
+
+    /// An `alloca` made when the program reaches it, of a size in an `i64`
+    /// ([`DYNAMIC_ALLOCA`]).
+    fn late_alloca(&mut self, size: Value, align: u64) -> Result<Vec<Value>, Error> {
+        let Some(list) = self.dynamic else {
+            return err("an alloca whose size is neither a constant nor a value");
+        };
+        let align = self.iconst(Type::I64, align.max(1));
+        Ok(vec![self.push(Inst::Call(DYNAMIC_ALLOCA.into(), vec![list, size, align], false), Some(Type::Ptr))])
     }
 
     /// The address `p` plus the offsets of `indices` into `source`. With

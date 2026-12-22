@@ -35,6 +35,7 @@ pub fn run(m: &mut Module) -> bool {
         data.entry(d.name.as_str()).or_insert(d);
     }
     while let Some(name) = work.pop() {
+        let types: Vec<Option<String>>;
         let mut refs: Vec<&str> = vec![];
         if let Some(f) = functions.get(name.as_str()) {
             for &v in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -43,6 +44,11 @@ pub fn run(m: &mut Module) -> bool {
                     refs.push(s);
                 }
             }
+            // What the tables of exceptions name: the personality and the
+            // types the landing pads tell apart.
+            types = f.catch_types();
+            refs.extend(types.iter().flatten().map(|t| t.as_str()));
+            refs.extend(f.personality.as_deref());
         }
         if let Some(d) = data.get(name.as_str()) {
             refs.extend(d.relocs.iter().map(|r| r.symbol.as_str()));

@@ -197,6 +197,43 @@ define i32 @main() {
     assert_eq!(code, 43);
 }
 
+/// An `alloca` of a block that runs again is another object at each turn,
+/// as those of the turns before are still there.
+#[test]
+fn an_alloca_in_a_loop_is_new_at_each_turn() {
+    let (_, code) = run(r#"
+define i32 @main() {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %list = phi ptr [ null, %entry ], [ %cell, %loop ]
+  %cell = alloca { ptr, i32 }, align 8
+  store ptr %list, ptr %cell, align 8
+  %at = getelementptr inbounds { ptr, i32 }, ptr %cell, i64 0, i32 1
+  store i32 %i, ptr %at, align 8
+  %next = add nsw i32 %i, 1
+  %more = icmp slt i32 %next, 8
+  br i1 %more, label %loop, label %sum
+
+sum:
+  %p = phi ptr [ %cell, %loop ], [ %before, %sum ]
+  %s = phi i32 [ 0, %loop ], [ %s2, %sum ]
+  %from = getelementptr inbounds { ptr, i32 }, ptr %p, i64 0, i32 1
+  %v = load i32, ptr %from, align 8
+  %s2 = add nsw i32 %s, %v
+  %before = load ptr, ptr %p, align 8
+  %end = icmp eq ptr %before, null
+  br i1 %end, label %done, label %sum
+
+done:
+  ret i32 %s2
+}
+"#);
+    assert_eq!(code, 28);
+}
+
 #[test]
 fn skips_debug_information() {
     let (_, code) = run(r#"

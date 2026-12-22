@@ -50,6 +50,9 @@ fn attributes_not_supported() {
         29,
         "the attribute 'alias' is not supported",
     );
+    check("__attribute__((ms_abi)) int f(int);\n", 1, 16, "the attribute 'ms_abi' is not supported");
+    check("extern int w __attribute__((__weak__));\n", 1, 29, "the attribute 'weak' is not supported");
+    check("int t __attribute__((section(\"s\")));\n", 1, 22, "the attribute 'section' is not supported");
     check("struct s { int a; } __attribute__((ms_struct));\n", 1, 36, "the attribute 'ms_struct' is not supported");
     check(
         "struct s { int a; } __attribute__((scalar_storage_order(\"big-endian\")));\n",

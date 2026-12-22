@@ -1542,6 +1542,33 @@ b0:
     assert_eq!(names, ["via_table", "kept", "main", "used", "table"]);
 }
 
+/// What only the tables of exceptions name: the type of a clause, and what
+/// its data points to.
+#[test]
+fn globaldce_keeps_the_types_of_landing_pads() {
+    // Not run: what it calls is elsewhere.
+    let mut m = parse::module(
+        "data @type align 8 = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 0: @name }
+data @name = \"3Foo\"
+data @unread = \"x\"
+export fn @main() -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = call @other(v0)
+  invoke b1, b2
+b1:
+  ret v1
+b2:
+  v2:ptr = landingpad catch @type
+  ret v0
+}",
+    )
+    .unwrap();
+    globaldce::run(&mut m);
+    let names: Vec<&str> = m.data.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["type", "name"]);
+}
+
 // --- compact ---
 
 #[test]

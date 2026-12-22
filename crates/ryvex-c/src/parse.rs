@@ -1450,8 +1450,7 @@ impl Parser {
                 };
                 attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
                 self.expect(")")?;
-            } else if matches!(&*name, "cleanup" | "alias" | "ifunc") {
-                // The program would not do what it says without them.
+            } else if self.unsupported_attribute(&name) {
                 return err(t.loc, format!("the attribute '{name}' is not supported"));
             } else if name == "scalar_storage_order" {
                 self.pos += 1;
@@ -1486,6 +1485,8 @@ impl Parser {
             attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
         } else if name == "aligned" {
             attrs.align = attrs.align.max(16);
+        } else if self.unsupported_attribute(&name) {
+            return err(t.loc, format!("the attribute '{name}' is not supported"));
         } else if name == "ms_struct" && !self.types.ms_layout {
             return err(t.loc, "the attribute 'ms_struct' is not supported on this target");
         } else if name == "dllimport" {
@@ -1504,6 +1505,21 @@ impl Parser {
             self.decl_extra.unavailable = Some(String::new());
         }
         Ok(())
+    }
+
+    /// Whether a program would not do what it says without an attribute that
+    /// RYVEX does not have: what runs at the end of a scope, another name or
+    /// place for a symbol, the convention of a call where it is not the one
+    /// of the target (GCC and clang leave those of i686 on the others).
+    fn unsupported_attribute(&self, name: &str) -> bool {
+        match name {
+            "cleanup" | "alias" | "ifunc" | "weak" | "weakref" | "section" => true,
+            "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
+            "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
+            "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
+            "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
+            _ => false,
+        }
     }
 
     /// Skips balanced parentheses, the next token being `(`.
