@@ -255,6 +255,8 @@ en = {
       "On ARMv7, comparisons made again before each branch and float constants by vmov or a pool: 549 instructions per n-body step (clang 548); on i686, memory operands with immediates, 3.8 % less code."
       "lsr weighs an address as the target computes it: sorting.c 18 to 22 % fewer instructions on RISC-V 64, LoongArch64 and MIPS64; bounds reads nsw, and checked loops of C run 11 to 21 % fewer instructions."
       "ryvex cc -S writes assembly that clang assembles into the same object as -c, on Linux, FreeBSD and Android, for x86-64, AArch64, i686, ARMv7, RISC-V, PowerPC64, s390x, LoongArch64 and SPARC64."
+      "The values a loop carries keep one register from turn to turn: the sieve of tests/c 13 to 27 % fewer instructions on five architectures, 2.44 million on AArch64 (clang 2.61)."
+      "On AArch64, small branches that only choose a value become csel, and a && b one branch: sorting.c from 777 to 762 thousand instructions (clang 642)."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -365,7 +367,7 @@ en = {
   ]
   feuille_page_titre: "Roadmap"
   feuille_page_lead: "Where RYVEX stands: the six phases, the ten axes of RYVEX 2.0, and the next steps. Every figure comes from the measures of the project."
-  feuille_maj: "Updated on 21 December 2026"
+  feuille_maj: "Updated on 22 December 2026"
   feuille_sommaire: "On this page"
   feuille_phases_titre: "The six phases"
   feuille_suite_lead: "Each axis is delivered in a first form. Here is what it does today, and what remains."
@@ -687,6 +689,8 @@ fr = {
       "Sur ARMv7, les comparaisons refaites avant chaque branche et les constantes flottantes par vmov ou une réserve : 549 instructions par pas d'un n-body (clang 548) ; sur i686, des opérandes mémoire avec immédiats, 3,8 % de code en moins."
       "lsr pèse une adresse comme la cible la calcule : sorting.c, 18 à 22 % d'instructions en moins sur RISC-V 64, LoongArch64 et MIPS64 ; bounds lit nsw, et les boucles C vérifiées exécutent 11 à 21 % d'instructions en moins."
       "ryvex cc -S écrit de l'assembleur que clang assemble en le même objet que -c, sur Linux, FreeBSD et Android, pour x86-64, AArch64, i686, ARMv7, RISC-V, PowerPC64, s390x, LoongArch64 et SPARC64."
+      "Les valeurs qu'une boucle porte gardent un même registre d'un tour à l'autre : le crible de tests/c, 13 à 27 % d'instructions en moins sur cinq architectures, 2,44 millions sur AArch64 (clang 2,61)."
+      "Sur AArch64, les petites branches qui ne font que choisir une valeur deviennent des csel, et a && b une seule branche : sorting.c de 777 à 762 milliers d'instructions (clang 642)."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -797,7 +801,7 @@ fr = {
   ]
   feuille_page_titre: "Feuille de route"
   feuille_page_lead: "Où en est RYVEX : les six phases, les dix axes de RYVEX 2.0 et les prochaines étapes. Chaque chiffre vient des mesures du projet."
-  feuille_maj: "Mise à jour le 21 décembre 2026"
+  feuille_maj: "Mise à jour le 22 décembre 2026"
   feuille_sommaire: "Sur cette page"
   feuille_phases_titre: "Les six phases"
   feuille_suite_lead: "Chaque axe est livré sous une première forme. Voici ce qu'il fait aujourd'hui, et ce qui reste."
@@ -1119,6 +1123,8 @@ es = {
       "En ARMv7, las comparaciones se repiten antes de cada rama y las constantes flotantes van por vmov o una reserva: 549 instrucciones por paso de un n-body (clang 548); en i686, operandos de memoria con inmediatos, un 3,8 % menos de código."
       "lsr pesa una dirección como la calcula el objetivo: sorting.c, entre un 18 y un 22 % menos de instrucciones en RISC-V 64, LoongArch64 y MIPS64; bounds lee nsw, y los bucles de C comprobados ejecutan entre un 11 y un 21 % menos de instrucciones."
       "ryvex cc -S escribe ensamblador que clang ensambla en el mismo objeto que -c, en Linux, FreeBSD y Android, para x86-64, AArch64, i686, ARMv7, RISC-V, PowerPC64, s390x, LoongArch64 y SPARC64."
+      "Los valores que lleva un bucle conservan un mismo registro de una vuelta a otra: la criba de tests/c, entre un 13 y un 27 % menos de instrucciones en cinco arquitecturas, 2,44 millones en AArch64 (clang 2,61)."
+      "En AArch64, las pequeñas ramas que solo eligen un valor pasan a ser csel, y a && b una sola rama: sorting.c de 777 a 762 miles de instrucciones (clang 642)."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
@@ -1229,7 +1235,7 @@ es = {
   ]
   feuille_page_titre: "Hoja de ruta"
   feuille_page_lead: "Dónde está RYVEX: las seis fases, los diez ejes de RYVEX 2.0 y los próximos pasos. Cada cifra viene de las mediciones del proyecto."
-  feuille_maj: "Actualizada el 21 de diciembre de 2026"
+  feuille_maj: "Actualizada el 22 de diciembre de 2026"
   feuille_sommaire: "En esta página"
   feuille_phases_titre: "Las seis fases"
   feuille_suite_lead: "Cada eje se entrega en una primera forma. Esto es lo que hace hoy, y lo que queda."
