@@ -20,6 +20,7 @@
 
 pub mod cprog;
 pub mod llvm;
+pub mod pages;
 pub mod program;
 pub mod reduce;
 pub mod run;
@@ -83,6 +84,12 @@ impl Stage {
         self.layout().order
     }
 
+    pub fn level(&self) -> Level {
+        match self {
+            Stage::Optimizer(level, _) | Stage::Native(_, level) => *level,
+        }
+    }
+
     /// The memory the interpreter is told of, for what the stage must do.
     pub fn layout(&self) -> DataLayout {
         match self {
@@ -117,16 +124,18 @@ fn catching<T>(what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// What the interpreter makes of `main`, memory in the byte order (or the
-/// data layout) given; an error when it cannot run the program to its end.
+/// data layout) given; an error when it cannot run the program to its end,
+/// or when it reads a page `protect` took away ([`pages`]).
 pub fn interpret(m: &Module, layout: impl Into<DataLayout>, fuel: u64) -> Result<Behavior, String> {
-    let out = interp::run_in(layout, m, "main", &[], fuel).map_err(|e| e.message)?;
+    let out = interp::run_in(layout, &pages::interpreted(m), "main", &[], fuel).map_err(|e| e.message)?;
     Ok(Behavior { stdout: out.stdout, status: Ok(out.code as u8) })
 }
 
 /// A copy of `m` optimized at `level` for a byte order (or a data layout),
-/// checked by the verifier.
+/// checked by the verifier; `protect` ([`pages`]) is then a function it
+/// knows nothing of.
 pub fn optimized(m: &Module, level: Level, layout: impl Into<DataLayout>) -> Result<Module, String> {
-    let mut o = m.clone();
+    let mut o = pages::opened(m).into_owned();
     let layout = layout.into();
     catching("optimizer", || ryvex_opt::optimize_for(&mut o, level, layout))?;
     verify::module(&o).map_err(|e| format!("optimizer: broken module: {e}"))?;
@@ -135,19 +144,21 @@ pub fn optimized(m: &Module, level: Level, layout: impl Into<DataLayout>) -> Res
 
 /// Runs `m` as `stage` says.
 pub fn run_stage(m: &Module, stage: Stage, fuel: u64, limit: Duration) -> Behavior {
-    let o = match stage {
-        Stage::Optimizer(level, layout) | Stage::Native(&Target { layout, .. }, level) => {
-            match optimized(m, level, layout) {
-                Ok(o) => o,
-                Err(e) => return Behavior::failed(e),
-            }
-        }
+    run_optimized(&optimized(m, stage.level(), stage.layout()), stage, fuel, limit)
+}
+
+/// [`run_stage`] on what the optimizer made of the program for the level and
+/// the layout of the stage.
+fn run_optimized(o: &Result<Module, String>, stage: Stage, fuel: u64, limit: Duration) -> Behavior {
+    let o = match o {
+        Ok(o) => o,
+        Err(e) => return Behavior::failed(e.clone()),
     };
     match stage {
-        Stage::Optimizer(_, layout) => interpret(&o, layout, fuel)
+        Stage::Optimizer(_, layout) => interpret(o, layout, fuel)
             .unwrap_or_else(|e| Behavior::failed(format!("interpreter: on the optimized program: {e}"))),
         Stage::Native(t, _) => {
-            let exe = match catching("compile", || t.compile(&o)) {
+            let exe = match catching("compile", || t.compile(o)) {
                 Ok(Ok(exe)) => exe,
                 Ok(Err(e)) => return Behavior::failed(format!("compile: {e}")),
                 Err(e) => return Behavior::failed(e),
@@ -165,7 +176,7 @@ fn rename(m: &Module, prefix: &str) -> Module {
     let defined: Vec<String> =
         m.functions.iter().map(|f| f.name.clone()).chain(m.data.iter().map(|d| d.name.clone())).collect();
     let new = |s: &mut String| {
-        if defined.contains(s) {
+        if defined.contains(s) && s != pages::PROTECT {
             *s = format!("{prefix}{s}");
         }
     };
@@ -198,7 +209,11 @@ pub fn combine(programs: &[&Module]) -> Module {
         let prefix = format!("p{i}_");
         let r = b.call(format!("{prefix}main"), vec![], Some(Type::I64));
         acc = b.bin(BinOp::Xor, acc, r);
-        let renamed = rename(p, &prefix);
+        let mut renamed = rename(p, &prefix);
+        // One `protect` for all the programs.
+        if all.defines(pages::PROTECT) {
+            renamed.functions.retain(|f| f.name != pages::PROTECT);
+        }
         all.functions.extend(renamed.functions);
         all.data.extend(renamed.data);
     }
@@ -399,6 +414,12 @@ pub fn fuzz(opts: &Options) -> Report {
             layouts.push(stage.layout());
         }
     }
+    let mut works: Vec<(Level, DataLayout)> = vec![];
+    for stage in &stages {
+        if !works.contains(&(stage.level(), stage.layout())) {
+            works.push((stage.level(), stage.layout()));
+        }
+    }
     let layout_index = |layout: DataLayout| layouts.iter().position(|&l| l == layout).expect("a layout of a stage");
     let seeds: Vec<u64> = opts.seeds.clone().collect();
     for chunk in seeds.chunks(opts.batch) {
@@ -450,12 +471,16 @@ pub fn fuzz(opts: &Options) -> Report {
         let combined = combine(&kept.iter().map(|p| &p.1).collect::<Vec<_>>());
         let fuel = FUEL * kept.len() as u64;
         let combined_wants: Vec<_> = layouts.iter().map(|&layout| interpret(&combined, layout, fuel)).collect();
+        // What the optimizer makes of the batch, once for all the stages of
+        // a level and a layout.
+        let optimizations = par_map(&works, opts.jobs, |&(level, layout)| optimized(&combined, level, layout));
         // Each stage on the whole batch, then on each program of a batch
         // that differs.
         let found: Vec<Vec<(u64, Behavior, Behavior)>> = par_map(&stages, opts.jobs, |&stage| {
             let at = layout_index(stage.layout());
             let want = &combined_wants[at];
-            let got = run_stage(&combined, stage, fuel, opts.limit);
+            let work = works.iter().position(|w| *w == (stage.level(), stage.layout())).expect("the work of a stage");
+            let got = run_optimized(&optimizations[work], stage, fuel, opts.limit);
             if want.as_ref().is_ok_and(|w| *w == got) {
                 return vec![];
             }

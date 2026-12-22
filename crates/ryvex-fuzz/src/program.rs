@@ -16,6 +16,11 @@
 //! saturate, NaN gives 0), next to shifts by masked amounts and conversions
 //! of floats clamped between bounds that convert exactly.
 //!
+//! Between the statements come the shapes of code that miscompilations were
+//! found in: loops that test what they just loaded, conditions of several
+//! comparisons, small branches that only choose values, memory that goes
+//! away (see [`shapes`]).
+//!
 //! What the programs avoid, because the IR leaves it open or because the
 //! interpreter and the machines may disagree on it:
 //!
@@ -50,6 +55,9 @@
 //!   recursion at most 7 levels, and calls are placed only while an estimate of the steps of the
 //!   whole run stays below a bound.
 
+pub(crate) mod shapes;
+
+use crate::pages::{self, PAGE};
 use ryvex_ir::*;
 
 /// splitmix64: small, fast, and deterministic.
@@ -180,6 +188,8 @@ impl Profile {
 
 struct Gen<'r, 'f> {
     rng: &'r mut Rng,
+    /// The random numbers of the shapes ([`shapes`]).
+    apart: Rng,
     profile: &'r Profile,
     b: Builder<'f>,
     /// The values usable at the current point (pointers aside).
@@ -474,6 +484,7 @@ impl Gen<'_, '_> {
         }
         let ty = self.any_ty();
         let (x, y) = (self.value(ty), self.value(ty));
+        let c = self.wider(c);
         let v = self.b.select(c, x, y);
         self.push(v);
         self.spend(1);
@@ -905,6 +916,7 @@ impl Gen<'_, '_> {
                 break;
             }
             self.stmt();
+            self.more();
         }
     }
 
@@ -991,7 +1003,7 @@ impl Gen<'_, '_> {
         let then = self.b.new_block();
         let other = self.b.new_block();
         let join = self.b.new_block();
-        self.b.br(c, then, other);
+        self.branch(c, then, other);
         let types = self.phi_types();
         let scope = (self.vals.len(), self.regions.len());
         let mut ends = vec![];
@@ -1144,6 +1156,7 @@ impl Gen<'_, '_> {
         let mut brk = None;
         if self.rng.chance(30) {
             let c = self.condition();
+            let c = self.wider(c);
             let vs: Vec<Value> = types.iter().map(|&t| self.value(t)).collect();
             let cont = self.b.new_block();
             brk = Some((self.b.block, vs));
@@ -1215,9 +1228,9 @@ impl Gen<'_, '_> {
         let out = self.b.new_block();
         let rest = self.b.new_block();
         if self.rng.chance(50) {
-            self.b.br(c, out, rest);
+            self.branch(c, out, rest);
         } else {
-            self.b.br(c, rest, out);
+            self.branch(c, rest, out);
         }
         self.b.switch_to(out);
         let scope = (self.vals.len(), self.regions.len());
@@ -1306,6 +1319,9 @@ fn function(
         };
     }
     let mut b = Builder::new(&mut f);
+    if main {
+        shapes::raise_fence(&mut b);
+    }
     let params = b.params();
     let mut vals = vec![];
     let mut regions = vec![];
@@ -1378,8 +1394,10 @@ fn function(
         }
         far.push((s, size));
     }
+    let apart = Rng::new(rng.clone().bits() ^ 0x5ba9_e5ba);
     let mut g = Gen {
         rng,
+        apart,
         profile,
         b,
         vals,
@@ -1401,6 +1419,7 @@ fn function(
     };
     while g.budget > 0 {
         g.stmt();
+        g.more();
     }
     let sum = g.checksum();
     let cost = g.cost + 3 * g.vals.len() as u64 + 30;
@@ -1499,6 +1518,7 @@ pub fn generate(seed: u64) -> Module {
             relocs: vec![],
         });
     }
+    m.data.extend(shapes::data());
     let profile = Profile::new(&mut rng);
     let count = 1 + rng.below(6) as usize;
     // Addresses the linker writes: of the functions, and into data objects.
@@ -1509,7 +1529,15 @@ pub fn generate(seed: u64) -> Module {
         form: RelocForm::Abs64,
     };
     let fns = (0..count).map(|i| reloc(8 * i as u32, &format!("f{i}"), 0)).collect();
-    let ptrs = vec![reloc(0, "rw", 0), reloc(8, "ro", 0), reloc(16, "rw", 16), reloc(24, "big", 65_536)];
+    let ptrs = vec![
+        reloc(0, "rw", 0),
+        reloc(8, "ro", 0),
+        reloc(16, "rw", 16),
+        reloc(24, "big", 65_536),
+        // What the loops walk, and the page after it.
+        reloc(shapes::WALK as u32, "walk", (PAGE - REGION) as i64),
+        reloc(shapes::FENCE as u32, "walk", PAGE as i64),
+    ];
     for (name, relocs) in [("fns", fns), ("ptrs", ptrs)] {
         let relocs: Vec<Reloc> = relocs;
         m.data.push(Data {
@@ -1558,5 +1586,6 @@ pub fn generate(seed: u64) -> Module {
     let (f, _) = function(&mut rng, &profile, &main, sigs, budget, true);
     m.functions.push(f);
     m.functions.extend(bodies.into_iter().rev());
+    m.functions.push(pages::stand_in());
     m
 }

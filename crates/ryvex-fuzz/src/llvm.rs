@@ -142,7 +142,7 @@ impl Machine {
     }
 
     /// The backend of RYVEX for it.
-    fn backend(&self, m: &Module) -> ryvex_codegen::Result<ryvex_codegen::Object> {
+    pub(crate) fn backend(&self, m: &Module) -> ryvex_codegen::Result<ryvex_codegen::Object> {
         match self.arch {
             Arch::X86_64 => ryvex_x64::X64.compile(m),
             Arch::Aarch64 => ryvex_a64::A64.compile(m),
@@ -161,7 +161,7 @@ impl Machine {
     }
 
     /// The entry of a program whose `main` returns its status.
-    fn start(&self) -> ryvex_codegen::CompiledFunction {
+    pub(crate) fn start(&self) -> ryvex_codegen::CompiledFunction {
         match self.arch {
             Arch::X86_64 => ryvex_x64::start(true),
             Arch::Aarch64 => ryvex_a64::start(true),
@@ -204,6 +204,8 @@ impl Machine {
             f.linkage = Linkage::Export;
         }
         obj.functions.insert(0, self.start());
+        // The system call that takes the pages of the programs away.
+        obj.functions.extend(crate::pages::machine_code(self.arch));
         ryvex_codegen::elf::write_object(&obj).map_err(e)
     }
 }
@@ -394,6 +396,7 @@ fn clang_command(tools: &Tools, m: &Machine, level: Level) -> Command {
     cmd.arg(format!("--target={}", m.triple))
         .args(m.cflags)
         .arg(flag(level))
+        .arg(format!("-D{}", crate::pages::DEFINE))
         .args(["-ffreestanding", "-fno-stack-protector", "-ffp-contract=off", "-w"])
         .stdin(Stdio::null());
     cmd
@@ -446,7 +449,8 @@ fn ryvex_module(
     match build {
         Build::RyvexC(_) => {
             let options = ryvex_c::Options::for_target(ryvex_codegen::Target::new(m.arch, Os::Linux), level);
-            let c = catching("ryvex-c", || ryvex_c::compile_str_unit("fuzz.c", source, &options))?;
+            let source = format!("#define {} 1\n{source}", crate::pages::DEFINE);
+            let c = catching("ryvex-c", || ryvex_c::compile_str_unit("fuzz.c", &source, &options))?;
             c.map(|c| c.module).map_err(|d| format!("ryvex-c refuses: {}", d.to_string().lines().next().unwrap_or("")))
         }
         Build::Imported(l) => {
@@ -793,21 +797,28 @@ pub fn fuzz(opts: &Options) -> Report {
         report.checked.end = chunk.last().map_or(report.checked.end, |s| s + 1);
         let refs: Vec<&Program> = programs.iter().collect();
         let source = cprog::render(&refs);
-        // Every build of every machine, and the sanitized build.
+        // The sanitized build (the longest), and every build of every
+        // machine.
         let mut jobs: Vec<(usize, Build)> = vec![];
+        if host.is_some() {
+            jobs.push((machines.len(), Build::Sanitized));
+        }
         for i in 0..machines.len() {
             jobs.push((i, Build::Clang(Level::O0)));
             jobs.push((i, Build::Clang(Level::O2)));
             jobs.extend(builds.iter().map(|&b| (i, b)));
         }
-        let results = par_map(&jobs, opts.jobs, |&(i, b)| {
-            let (m, tools) = &machines[i];
+        let mut results = par_map(&jobs, opts.jobs, |&(i, b)| {
+            let (m, tools) = machines.get(i).map_or_else(
+                || (&MACHINES[0], host.as_ref().expect("the tools of this machine")),
+                |(m, tools)| (*m, tools),
+            );
             let dir = TempDir::new(m.name);
             behave(tools, m, &source, b, &dir.0, opts.limit)
         });
-        let sanitized = host.as_ref().map(|t| {
-            let dir = TempDir::new("ubsan");
-            behave(t, &MACHINES[0], &source, Build::Sanitized, &dir.0, opts.limit)
+        let sanitized = host.is_some().then(|| {
+            jobs.remove(0);
+            results.remove(0)
         });
         // The programs to look at one by one: those whose references
         // disagree (the generator), those a build of RYVEX makes differ.
@@ -1013,9 +1024,9 @@ fn locate(
         Err(e) => return (format!("{front}: {e}"), None),
     };
     let layout = m.arch.data_layout();
-    let interpret = |module: &Module| match ryvex_ir::interp::run_in(layout, module, "main", &[], FUEL) {
-        Ok(o) => Behavior { stdout: o.stdout, status: Ok(o.code as u8) },
-        Err(e) => Behavior { stdout: vec![], status: Err(format!("interpreter: {}", e.message)) },
+    let interpret = |module: &Module| match crate::interpret(module, layout, FUEL) {
+        Ok(b) => b,
+        Err(e) => Behavior { stdout: vec![], status: Err(format!("interpreter: {e}")) },
     };
     let before = interpret(&module);
     if before != *want {

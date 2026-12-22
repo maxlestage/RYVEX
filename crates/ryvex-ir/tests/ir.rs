@@ -21,6 +21,46 @@ fn program_verifies_and_runs() {
     assert_eq!(out.code, 92 + 70 + 82);
 }
 
+/// A page `mprotect` takes away is not read, those beside it are, and it
+/// holds what it held once given back.
+#[test]
+fn a_page_taken_away_is_not_read() {
+    let run = |body: &str| {
+        let text = format!(
+            "data mut @d align 4096 = \"\" zeroes 12288
+
+fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @d
+  v1:i64 = iconst 7
+  store v1, v0+8184
+  v2:i64 = bitcast v0
+  v3:i64 = iconst 4096
+  v4:i64 = add v2, v3
+  v5:ptr = bitcast v4
+  v6:i32 = iconst 0
+  v7:i32 = iconst 3
+{body}}}
+"
+        );
+        let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        verify::module(&m).unwrap();
+        interp::run(&m, "main", &[], 1000).map(|o| o.code).map_err(|e| e.message)
+    };
+    let close = "  v8:i32 = call @mprotect(v5, v3, v6)\n";
+    assert_eq!(run(&format!("{close}  v9:i64 = load v0+8192\n  ret v9\n")), Ok(0));
+    let e = run(&format!("{close}  v9:i64 = load v0+8184\n  ret v9\n")).unwrap_err();
+    assert!(e.contains("taken away"), "{e}");
+    // An access that starts in the page before.
+    let e = run(&format!("{close}  v9:i64 = load v0+4092\n  ret v9\n")).unwrap_err();
+    assert!(e.contains("taken away"), "{e}");
+    let back = "  v9:i32 = call @mprotect(v5, v3, v7)\n  v10:i64 = load v0+8184\n  ret v10\n";
+    assert_eq!(run(&format!("{close}{back}")), Ok(7));
+    // Not the start of a page.
+    let odd = "  v8:ptr = bitcast v1\n  v9:i32 = call @mprotect(v8, v3, v6)\n  v10:i64 = sext v9\n  ret v10\n";
+    assert_eq!(run(odd), Ok(-1));
+}
+
 const SYSTEM: &str = include_str!("system.ry-ir");
 
 /// Zeros that no file holds, 32-bit relative addresses, square roots and

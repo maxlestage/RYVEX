@@ -2,6 +2,9 @@
 //! natively on the machine that runs the tests when it is the target,
 //! under qemu-user otherwise; WebAssembly modules in Node.js.
 
+use crate::llvm::Machine;
+use crate::pages;
+use ryvex_codegen::runtime;
 use ryvex_ir::{ByteOrder, DataLayout, Module, Selects};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -105,6 +108,7 @@ const env = {
     return BigInt(n);
   },
   exit(code) { throw new Exit(code); },
+  protect(ptr, how) { return ptr; },
   fuzz_read(fd, ptr, len) { return fd === 0 ? 0n : -9n; },
 };
 function flush() {
@@ -143,6 +147,22 @@ fn harness() -> &'static Path {
     })
 }
 
+/// What the `compile_executable` of a backend does, with `protect` in
+/// machine code beside the module.
+fn link_with_protect(machine: &Machine, m: &Module) -> ryvex_codegen::Result<Vec<u8>> {
+    let mut module = m.clone();
+    if machine.ilp32() {
+        runtime::link_into_32(&mut module)?
+    } else {
+        runtime::link_into(&mut module)?
+    }
+    let entry = runtime::add_startup(&mut module, machine.arch.pointer_bits() / 8)?;
+    let mut obj = machine.backend(&module)?;
+    obj.functions.insert(0, runtime::start_calling(machine.start(), entry));
+    obj.functions.extend(pages::machine_code(machine.arch));
+    ryvex_codegen::elf::link_executable(&[obj], &machine.start().name)
+}
+
 impl Target {
     pub fn by_name(name: &str) -> Option<&'static Target> {
         TARGETS.iter().find(|t| t.name == name)
@@ -170,8 +190,14 @@ impl Target {
         self.native() || Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
     }
 
+    /// The executable (or the module of WebAssembly) of a program; one that
+    /// calls `protect` without defining it is given the system call (see
+    /// [`crate::pages`]).
     pub fn compile(&self, m: &Module) -> Result<Vec<u8>, String> {
-        (self.compile)(m)
+        match Machine::by_name(self.name) {
+            Some(machine) if pages::wants(m) => link_with_protect(machine, m).map_err(|e| e.to_string()),
+            _ => (self.compile)(m),
+        }
     }
 
     /// Runs an executable, killed after `limit`: what it wrote, and its

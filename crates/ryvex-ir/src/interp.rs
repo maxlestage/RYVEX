@@ -4,7 +4,9 @@
 //! Memory is one byte array: data objects first, then the frames of the
 //! functions, then the blocks `malloc` gives. Address 0 and the first page are
 //! never valid. Functions have addresses outside the array, so that `call_ind`
-//! can find them; reading them is an error.
+//! can find them; reading them is an error. A program may take pages of
+//! memory away and give them back, by calls of `mprotect`: an access to one
+//! taken away is an error too.
 //!
 //! Values wider than a byte lie in memory in a [`ByteOrder`]: little-endian
 //! unless the interpreter is made with [`Interpreter::with_byte_order`] (or
@@ -27,6 +29,8 @@ const FUNC_BASE: u64 = 0x7f00_0000_0000;
 const FUNC_BASE_32: u64 = 0xf000_0000;
 const STACK_SIZE: u64 = 8 << 20;
 const MAX_DEPTH: usize = 10_000;
+/// What `mprotect` counts memory by.
+const PAGE: u64 = 4096;
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +58,9 @@ pub struct Interpreter<'m> {
     stack_base: u64,
     sp: u64,
     heap_top: u64,
+    /// For each page, whether `mprotect` took it away; those past the end
+    /// are as they were.
+    closed: Vec<bool>,
     out: Outcome,
     /// Instructions left before the run is stopped.
     pub fuel: u64,
@@ -171,6 +178,7 @@ impl<'m> Interpreter<'m> {
             stack_base,
             sp: stack_base,
             heap_top,
+            closed: vec![],
             out: Outcome { code: 0, stdout: vec![], stderr: vec![], steps: 0 },
             fuel: 100_000_000,
             depth: 0,
@@ -199,9 +207,35 @@ impl<'m> Interpreter<'m> {
     fn mem_range(&self, addr: u64, len: u64) -> Run<std::ops::Range<usize>> {
         let end = addr.checked_add(len).filter(|&e| e <= self.mem.len() as u64);
         match end {
-            Some(end) if addr >= DATA_BASE => Ok(addr as usize..end as usize),
+            Some(end) if addr >= DATA_BASE => {
+                if !self.closed.is_empty() && self.is_closed(addr, end) {
+                    return fail(format!("access to {len} bytes at {addr:#x}, in a page taken away by mprotect"));
+                }
+                Ok(addr as usize..end as usize)
+            }
             _ => fail(format!("access to {len} bytes at {addr:#x}, outside memory")),
         }
+    }
+
+    /// Whether a page of the bytes `addr..end` was taken away.
+    fn is_closed(&self, addr: u64, end: u64) -> bool {
+        (addr / PAGE..end.div_ceil(PAGE)).any(|p| self.closed.get(p as usize) == Some(&true))
+    }
+
+    /// `mprotect`: the pages of `len` bytes from `addr` may be accessed when
+    /// `prot` has a right, and not without any (`PROT_NONE`). Which right is
+    /// not looked at: a page only to read may be written.
+    fn mprotect(&mut self, addr: u64, len: u64, prot: u32) -> u64 {
+        let end = addr.checked_add(len).filter(|&e| e <= self.mem.len() as u64);
+        let Some(end) = end.filter(|_| addr >= DATA_BASE && addr.is_multiple_of(PAGE)) else {
+            return u32::MAX as u64; // -1
+        };
+        let (first, last) = ((addr / PAGE) as usize, end.div_ceil(PAGE) as usize);
+        if self.closed.len() < last {
+            self.closed.resize(last, false);
+        }
+        self.closed[first..last].fill(prot == 0);
+        0
     }
 
     /// An address plus an offset, at the width of a `ptr`.
@@ -757,6 +791,7 @@ impl<'m> Interpreter<'m> {
                 new
             }
             "free" => 0,
+            "mprotect" => self.mprotect(arg(0), arg(1), arg(2) as u32),
             "write" => self.sys_write(arg(0), arg(1), arg(2))?,
             "putchar" => {
                 self.out.stdout.push(arg(0) as u8);

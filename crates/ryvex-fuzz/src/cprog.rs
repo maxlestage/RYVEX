@@ -17,7 +17,10 @@
 //! same memory reached by two names); arrays passed to functions that also
 //! reach them by their name; `if`, `for`, `while`, `do`, `switch` with cases
 //! that fall through, `break`, `continue`, early `return`; calls with
-//! arguments of every type.
+//! arguments of every type; and the shapes of code that miscompilations
+//! were found in (see [`shapes`]): loops that test what they just loaded,
+//! conditions of several comparisons, `if`s that only choose a value,
+//! pages that go away.
 //!
 //! What they avoid:
 //!
@@ -50,6 +53,9 @@
 
 use crate::program::Rng;
 use std::fmt::Write;
+
+mod shapes;
+pub use shapes::{Cond, Going, Home, Local, Side, Sum, Vanish, Walk};
 
 /// The scalar types of C the programs use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,8 +313,9 @@ pub enum Stmt {
     /// `place = f(args)`, or `f(args)`.
     Call(Option<Place>, usize, Vec<Arg>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
-    /// A loop, its counter (a variable of the function), its trips.
-    Loop(LoopKind, usize, u32, Vec<Stmt>),
+    /// A loop, its counter (a variable of the function), its trips, and
+    /// maybe another condition to go on, first or not.
+    Loop(LoopKind, usize, u32, Option<(Expr, bool)>, Vec<Stmt>),
     /// `switch`: the cases, each with its body and whether it ends with
     /// `break`, then `default`.
     Switch(Expr, Vec<(u32, Vec<Stmt>, bool)>, Vec<Stmt>),
@@ -319,6 +326,10 @@ pub enum Stmt {
     Copy(Whole, Whole),
     /// A pointer pointed elsewhere.
     Point(usize, Target),
+    /// A loop that tests what it loads.
+    Walk(Box<Walk>),
+    /// A page that goes away.
+    Vanish(Box<Vanish>),
 }
 
 /// The shape of a variable.
@@ -407,6 +418,8 @@ const SLEN: u32 = 4;
 
 struct Gen {
     rng: Rng,
+    /// The random numbers of the shapes ([`shapes`]).
+    apart: Rng,
     p: Program,
     /// The function being generated, its costs by function.
     func: usize,
@@ -427,6 +440,7 @@ struct Gen {
 pub fn generate(seed: u64) -> Program {
     let mut g = Gen {
         rng: Rng::new(seed ^ 0xc0de_c0de),
+        apart: Rng::new(seed ^ 0x5ba9_e5ba),
         p: Program { seed, structs: vec![], vars: vec![], funcs: vec![], main: vec![], removed: vec![] },
         func: 0,
         costs: vec![],
@@ -760,7 +774,9 @@ impl Gen {
             _ => {
                 let c = self.int_type();
                 let other = self.operand_type(ty);
-                Expr::Cond(Box::new(self.expr(c, d)), Box::new(self.expr(ty, d)), Box::new(self.expr(other, d)))
+                let c = self.expr(c, d);
+                let c = self.wider(c, 15);
+                Expr::Cond(Box::new(c), Box::new(self.expr(ty, d)), Box::new(self.expr(other, d)))
             }
         }
     }
@@ -776,8 +792,36 @@ impl Gen {
             if let Some(s) = self.stmt() {
                 out.push(s);
             }
+            self.more(&mut out);
         }
         out
+    }
+
+    /// A call of a function after this one, when the budget allows one.
+    fn call(&mut self) -> Option<Stmt> {
+        let f = self.func;
+        let callees: Vec<usize> = (f + 1..self.p.funcs.len()).collect();
+        if callees.is_empty() {
+            return None;
+        }
+        let g = self.rng.pick(&callees);
+        let cost = self.costs[g] * self.mult;
+        if self.total + cost > MAX_COST / 2 {
+            return None;
+        }
+        self.total += cost;
+        let args = self.args(g, false);
+        // A place without an index: the call may write what an index reads.
+        let place = if self.rng.chance(80) {
+            let p = self.place(true, 0)?;
+            match p {
+                Place::Elem(..) | Place::ElemField(..) => None,
+                p => Some(p),
+            }
+        } else {
+            None
+        };
+        Some(Stmt::Call(place, g, args))
     }
 
     /// A statement; what running it costs is added to `total`.
@@ -793,34 +837,11 @@ impl Gen {
                 Stmt::Assign(p, op, e)
             }
             8 => Stmt::Step(self.place(true, 1)?, self.rng.chance(50)),
-            9 | 10 => {
-                let f = self.func;
-                let callees: Vec<usize> = (f + 1..self.p.funcs.len()).collect();
-                if callees.is_empty() {
-                    return None;
-                }
-                let g = self.rng.pick(&callees);
-                let cost = self.costs[g] * self.mult;
-                if self.total + cost > MAX_COST / 2 {
-                    return None;
-                }
-                self.total += cost;
-                let args = self.args(g, false);
-                // A place without an index: the call may write what an index reads.
-                let place = if self.rng.chance(80) {
-                    let p = self.place(true, 0)?;
-                    match p {
-                        Place::Elem(..) | Place::ElemField(..) => None,
-                        p => Some(p),
-                    }
-                } else {
-                    None
-                };
-                Stmt::Call(place, g, args)
-            }
+            9 | 10 => self.call()?,
             11..=13 if nested => {
                 let c = self.int_type();
                 let c = self.expr(c, 3);
+                let c = self.wider(c, 35);
                 self.depth += 1;
                 let then = {
                     let n = 1 + self.rng.below(4) as usize;
@@ -860,7 +881,13 @@ impl Gen {
                 self.mult /= trips as u64;
                 self.loops -= 1;
                 self.depth -= 1;
-                Stmt::Loop(kind, counter, trips, body)
+                let more = self.apart(|g| {
+                    g.rng.chance(25).then(|| {
+                        let n = 1 + g.rng.below(4);
+                        (g.terms(n), g.rng.chance(40))
+                    })
+                });
+                Stmt::Loop(kind, counter, trips, more, body)
             }
             17 | 18 if nested => {
                 let t = self.int_type();
@@ -1087,6 +1114,7 @@ fn prelude() -> String {
             g = t.tag()
         );
     }
+    s.push_str(&shapes::prelude());
     s
 }
 
@@ -1420,23 +1448,28 @@ impl Writer<'_> {
                     let _ = writeln!(out, "{pad}}}");
                 }
             }
-            Stmt::Loop(kind, c, trips, body) => {
+            Stmt::Loop(kind, c, trips, more, body) => {
                 let i = self.var(*c);
+                let test = match more {
+                    None => format!("{i} < {trips}"),
+                    Some((e, true)) => format!("{} && {i} < {trips}", self.expr(e).text),
+                    Some((e, false)) => format!("{i} < {trips} && {}", self.expr(e).text),
+                };
                 match kind {
                     LoopKind::For => {
-                        let _ = writeln!(out, "{pad}for ({i} = 0; {i} < {trips}; {i}++) {{");
+                        let _ = writeln!(out, "{pad}for ({i} = 0; {test}; {i}++) {{");
                         self.block(body, out, ind + 1);
                         let _ = writeln!(out, "{pad}}}");
                     }
                     LoopKind::While => {
-                        let _ = writeln!(out, "{pad}{i} = 0;\n{pad}while ({i} < {trips}) {{\n{pad}  {i}++;");
+                        let _ = writeln!(out, "{pad}{i} = 0;\n{pad}while ({test}) {{\n{pad}  {i}++;");
                         self.block(body, out, ind + 1);
                         let _ = writeln!(out, "{pad}}}");
                     }
                     LoopKind::DoWhile => {
                         let _ = writeln!(out, "{pad}{i} = 0;\n{pad}do {{\n{pad}  {i}++;");
                         self.block(body, out, ind + 1);
-                        let _ = writeln!(out, "{pad}}} while ({i} < {trips});");
+                        let _ = writeln!(out, "{pad}}} while ({test});");
                     }
                 }
             }
@@ -1471,6 +1504,8 @@ impl Writer<'_> {
             Stmt::Point(p, t) => {
                 let _ = writeln!(out, "{pad}{} = {};", self.var(*p), self.target(t));
             }
+            Stmt::Walk(w) => self.walk(w, out, &pad),
+            Stmt::Vanish(v) => self.vanish(v, out, &pad),
         }
     }
 
@@ -1670,6 +1705,7 @@ impl Writer<'_> {
             let _ = writeln!(out, "}}");
         }
         let _ = writeln!(out, "static int {}main(void) {{\n  crc = {:#x}ull;", self.prefix, p.seed);
+        let _ = writeln!(out, "  {}", shapes::fence());
         for (k, (f, args)) in p.main.iter().enumerate() {
             let ret = p.funcs.get(*f).map_or(I32, |f| f.ret);
             let call = self.call(*f, args);
@@ -1725,6 +1761,14 @@ impl Program {
         let mut s = 0;
         visit_blocks(&mut p, &mut |b| {
             s += b.len();
+            for x in b.iter() {
+                s += match x {
+                    Stmt::Walk(w) => w.size(),
+                    Stmt::Vanish(v) => v.size(),
+                    Stmt::Loop(_, _, _, Some(_), _) => 1,
+                    _ => 0,
+                };
+            }
             false
         });
         n + s + self.funcs.len()
@@ -1761,7 +1805,9 @@ fn visit_exprs(p: &mut Program, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
                         || args.iter_mut().any(|a| if let Arg::Value(e) = a { expr(e, f) } else { false })
                 }
                 Stmt::If(c, a, b) => expr(c, f) || stmts(a, f) || stmts(b, f),
-                Stmt::Loop(_, _, _, b) => stmts(b, f),
+                Stmt::Loop(_, _, _, more, b) => more.as_mut().is_some_and(|m| expr(&mut m.0, f)) || stmts(b, f),
+                Stmt::Walk(w) => w.exprs(&mut |e| expr(e, f)),
+                Stmt::Vanish(v) => v.exprs(&mut |e| expr(e, f)),
                 Stmt::Switch(e, cases, d) => expr(e, f) || cases.iter_mut().any(|c| stmts(&mut c.1, f)) || stmts(d, f),
                 Stmt::Return(e) => expr(e, f),
                 Stmt::Copy(a, b) => {
@@ -1804,7 +1850,7 @@ fn visit_blocks(p: &mut Program, f: &mut dyn FnMut(&mut Vec<Stmt>) -> bool) -> b
         for s in b.iter_mut() {
             let done = match s {
                 Stmt::If(_, a, c) => block(a, f) || block(c, f),
-                Stmt::Loop(_, _, _, b) => block(b, f),
+                Stmt::Loop(_, _, _, _, b) => block(b, f),
                 Stmt::Switch(_, cases, d) => cases.iter_mut().any(|c| block(&mut c.1, f)) || block(d, f),
                 _ => false,
             };
@@ -1864,7 +1910,8 @@ fn simplify_expr(p: &Program, n: usize, k: usize) -> Option<Program> {
 
 /// The `n`-th statement (counted over every list) removed (`k` = 0) or
 /// replaced by a simpler form: what an `if` runs, the body of a loop run
-/// once, a `switch` without its cases, a call without its result.
+/// once, a `switch` without its cases, a call without its result, a walk
+/// that carries less.
 fn simplify_stmt(p: &Program, n: usize, k: usize) -> Option<Program> {
     let mut q = p.clone();
     let mut i = 0;
@@ -1877,10 +1924,24 @@ fn simplify_stmt(p: &Program, n: usize, k: usize) -> Option<Program> {
         let at = n - i;
         let forms: Vec<Vec<Stmt>> = match &b[at] {
             Stmt::If(_, a, c) => vec![vec![], a.clone(), c.clone()],
-            Stmt::Loop(kind, c, trips, body) if *trips > 1 => {
-                vec![vec![], body.clone(), vec![Stmt::Loop(*kind, *c, 1, body.clone())]]
+            Stmt::Loop(kind, c, trips, more, body) => {
+                let mut forms = vec![vec![], body.clone()];
+                if more.is_some() {
+                    forms.push(vec![Stmt::Loop(*kind, *c, *trips, None, body.clone())]);
+                }
+                if *trips > 1 {
+                    forms.push(vec![Stmt::Loop(*kind, *c, 1, more.clone(), body.clone())]);
+                }
+                forms
             }
-            Stmt::Loop(_, _, _, body) => vec![vec![], body.clone()],
+            Stmt::Walk(w) => {
+                let forms = w.simpler().into_iter().map(|w| vec![Stmt::Walk(Box::new(w))]);
+                std::iter::once(vec![]).chain(forms).collect()
+            }
+            Stmt::Vanish(v) => {
+                let forms = v.simpler().into_iter().map(|v| vec![Stmt::Vanish(Box::new(v))]);
+                std::iter::once(vec![]).chain(forms).collect()
+            }
             Stmt::Switch(e, cases, d) => {
                 let mut forms = vec![vec![], d.clone()];
                 for c in cases {
@@ -1975,7 +2036,7 @@ pub fn reduce(p: &Program, mut fails: impl FnMut(&Program) -> bool, budget: usiz
             false
         });
         for n in (0..count).rev() {
-            for k in 0..4 {
+            for k in 0..9 {
                 if tries >= budget {
                     return best;
                 }
@@ -2101,6 +2162,66 @@ mod tests {
     fn generation_is_deterministic() {
         for seed in 0..50 {
             assert_eq!(generate(seed).text(), generate(seed).text(), "seed {seed}");
+        }
+    }
+
+    /// The shapes miscompilations were found in are in the first programs,
+    /// each many times: loops whose test alone reads what they load, memory
+    /// that goes away, conditions of several comparisons.
+    #[test]
+    fn the_shapes_are_often_there() {
+        let (mut bare, mut pages, mut vanishing, mut joined) = (0, 0, 0, 0);
+        for seed in 0..100 {
+            let mut p = generate(seed);
+            visit_blocks(&mut p, &mut |b| {
+                for s in b.iter() {
+                    match s {
+                        Stmt::Walk(w) => {
+                            bare += (w.more.is_none() && w.sums.is_empty()) as u32;
+                            pages += (w.home == Home::Page) as u32;
+                        }
+                        Stmt::Vanish(_) => vanishing += 1,
+                        Stmt::If(Expr::Bin(BinOp::LAnd | BinOp::LOr, ..), ..) => joined += 1,
+                        _ => {}
+                    }
+                }
+                false
+            });
+        }
+        assert!(bare >= 20 && pages >= 40 && vanishing >= 80 && joined >= 100, "{bare} {pages} {vanishing} {joined}");
+    }
+
+    /// Whatever the reducer cuts, a walk ends and a page taken away is not
+    /// read: every form it tries runs to its end.
+    #[test]
+    fn the_reducer_keeps_the_shapes_defined() {
+        for seed in 0..8 {
+            let p = generate(seed);
+            let has = |p: &Program| {
+                let mut n = 0;
+                visit_blocks(&mut p.clone(), &mut |b| {
+                    n += b.iter().filter(|s| matches!(s, Stmt::Walk(_) | Stmt::Vanish(_))).count();
+                    false
+                });
+                n > 0
+            };
+            if !has(&p) {
+                continue;
+            }
+            let target = ryvex_c::Target::new(ryvex_c::Arch::X86_64, ryvex_c::Os::Linux);
+            let options = ryvex_c::Options::for_target(target, ryvex_c::Level::O0);
+            reduce(
+                &p,
+                |q| {
+                    let text = format!("#define {} 1\n{}", crate::pages::DEFINE, q.text());
+                    let c = ryvex_c::compile_str_unit("fuzz.c", &text, &options)
+                        .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+                    crate::interpret(&c.module, ryvex_ir::DataLayout::LP64, crate::FUEL)
+                        .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+                    has(q)
+                },
+                30,
+            );
         }
     }
 

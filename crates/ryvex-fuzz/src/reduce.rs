@@ -6,6 +6,7 @@
 //! [`crate::program`]): [`guarded`] checks that the guards are still whole, and
 //! the caller checks that the interpreter still runs the program to its end.
 
+use crate::program::shapes::WALK;
 use ryvex_ir::*;
 
 /// Whether the guards the generator puts before what the IR leaves open are
@@ -20,7 +21,9 @@ fn guarded_function(f: &Function) -> bool {
         for &v in &b.insts {
             let ok = match f.inst(v) {
                 Inst::Cast(CastOp::Bitcast, x) if f.value_type(*x).is_float() => without_nan(f, *x),
-                Inst::Cast(CastOp::Bitcast, x) if f.ty(v) == Some(Type::Ptr) => inner_pointer(f, *x),
+                Inst::Cast(CastOp::Bitcast, x) if f.ty(v) == Some(Type::Ptr) => {
+                    inner_pointer(f, *x) || walks(f, v, &mut vec![])
+                }
                 Inst::Store(x, _, _) if f.value_type(*x).is_float() => without_nan(f, *x),
                 // The length of a copy within the regions.
                 Inst::Call(name, args, _) if matches!(name.as_str(), "memcpy" | "memmove" | "memset" | "memcmp") => {
@@ -93,6 +96,27 @@ fn inner_pointer(f: &Function, a: Value) -> bool {
             iconst(f, *a).is_some_and(|k| k <= 3) || iconst(f, *b).is_some_and(|k| k <= 3)
         }
         Inst::Iconst(k) => *k <= 3,
+        _ => false,
+    }
+}
+
+/// Whether a pointer is one of a loop that walks the page kept for them
+/// (its address read from `ptrs`), advanced or not: a loop that goes too far
+/// stops on the page after it, which nothing may read.
+fn walks(f: &Function, p: Value, seen: &mut Vec<Value>) -> bool {
+    if seen.contains(&p) {
+        return false;
+    }
+    seen.push(p);
+    match f.inst(p) {
+        Inst::Load(a, WALK) => matches!(f.inst(*a), Inst::Addr(s) if s.ends_with("ptrs")),
+        Inst::Phi(incoming) => incoming.iter().any(|&(_, x)| walks(f, x, seen)),
+        Inst::Cast(CastOp::Bitcast, a) => match f.inst(*a) {
+            Inst::Bin(BinOp::Add, q, _, _) => {
+                matches!(f.inst(*q), Inst::Cast(CastOp::Bitcast, q) if f.ty(*q) == Some(Type::Ptr) && walks(f, *q, seen))
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
