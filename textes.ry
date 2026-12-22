@@ -361,7 +361,7 @@ en = {
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
       "zlib, Lua, GNU sed, SQLite and pixman build and pass their own tests; CMake and Meson work with it."
     ] x: [
-      "-S and C23."
+      "Mnemonics in the assembly of -S, which writes bytes; -S on macOS, Windows and MIPS64."
       "Position-independent code and -g on macOS, Windows and WebAssembly."
       "macOS and Windows as hosts, the language server in editors, a simple installation."
     ]}
@@ -796,7 +796,7 @@ fr = {
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
       "zlib, Lua, GNU sed, SQLite et pixman se compilent et passent leurs propres tests ; CMake et Meson fonctionnent avec lui."
     ] x: [
-      "-S et C23."
+      "Les mnémoniques dans l'assembleur de -S, qui écrit des octets ; -S sur macOS, Windows et MIPS64."
       "Le code indépendant de la position et -g sur macOS, Windows et WebAssembly."
       "macOS et Windows comme hôtes, le serveur de langage dans les éditeurs, une installation simple."
     ]}
@@ -1231,7 +1231,7 @@ es = {
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
       "zlib, Lua, GNU sed, SQLite y pixman se compilan y pasan sus propias pruebas; CMake y Meson funcionan con él."
     ] x: [
-      "-S y C23."
+      "Los mnemónicos en el ensamblador de -S, que escribe bytes; -S en macOS, Windows y MIPS64."
       "El código independiente de la posición y -g en macOS, Windows y WebAssembly."
       "macOS y Windows como anfitriones, el servidor de lenguaje en los editores, una instalación sencilla."
     ]}
