@@ -614,6 +614,11 @@ pub struct Types {
     /// crosses calls as that integer, alone or in an aggregate, where Linux
     /// and Android have it in a register of SSE (as clang has them).
     pub mmx_integer: bool,
+    /// x86-64 System V where the compiler of the platform is clang (macOS,
+    /// FreeBSD, Android): a bit-field without a name gives its eightbyte no
+    /// class, as other padding. GCC, whose convention Linux has, makes it
+    /// an INTEGER.
+    pub unnamed_bits_pad: bool,
     /// Why a `long double` does not cross a call to another module as the
     /// C convention has it, on the targets where RYVEX has the 64-bit
     /// `double` for it and C another type: see

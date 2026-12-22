@@ -539,6 +539,8 @@ impl Parser {
                 quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 mmx_integer: arch == Arch::X86_64 && matches!(os, Os::Macos | Os::Freebsd(_)),
+                unnamed_bits_pad: arch == Arch::X86_64
+                    && (matches!(os, Os::Macos | Os::Freebsd(_)) || target.is_android()),
                 long_double_refused: crate::abi::long_double_refused(target),
                 soft_float: target.softfp(),
                 ..Types::default()

@@ -779,6 +779,10 @@ fn scalars(t: &Type, off: u64, types: &Types, aligned: bool, out: &mut Vec<(Type
             let r = types.record(*id);
             for f in &r.fields {
                 if f.bits.is_some() {
+                    // Without a name, padding where clang's rule holds.
+                    if f.name.is_none() && types.unnamed_bits_pad {
+                        continue;
+                    }
                     // Bit-fields are integers in their unit.
                     out.push((f.ty.clone(), off + f.offset));
                     continue;
@@ -1484,7 +1488,15 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             // The last eightbyte of a structure aligned to 16 bytes may be
             // padding alone: of no class, it takes no register.
             let padding = eightbytes == 2 && !bits[1] && within(1).next().is_none() && within(0).next().is_some();
+            // So is any eightbyte that holds only bit-fields without a name
+            // where they are padding, the first one too; a structure of
+            // nothing else is not passed.
+            let holds = |i: u32| !types.unnamed_bits_pad || bits[i as usize] || within(i).next().is_some();
+            if !(0..eightbytes).any(holds) {
+                return (Class::Ignore, None);
+            }
             let pieces = (0..eightbytes - u32::from(padding))
+                .filter(|&i| holds(i))
                 .map(|i| {
                     // A vector of 8 bytes is of the class SSE, as a
                     // `double` ([`vector_aggregate`]); an integer of 16
@@ -1526,13 +1538,15 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
 const ALIGNED: &str = "a structure aligned to more than 8 bytes passed by value";
 
 /// x86-64: marks the eightbytes of an aggregate (at `off` bytes in the one
-/// passed) that hold bits of a bit-field, of a width other than 0.
+/// passed) that hold bits of a bit-field, of a width other than 0; not of
+/// one without a name where clang's rule holds ([`Types::unnamed_bits_pad`]).
 fn bit_field_eightbytes(t: &Type, off: u64, types: &Types, out: &mut [bool]) {
     match t {
         Type::Record(id) => {
             for f in &types.record(*id).fields {
                 match f.bits {
                     Some((_, 0)) => {}
+                    Some(_) if f.name.is_none() && types.unnamed_bits_pad => {}
                     Some((lo, width)) => {
                         let first = 8 * (off + f.offset) + lo as u64;
                         let last = first + width as u64 - 1;
@@ -1791,6 +1805,7 @@ fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<C
             let pieces = classes[..used]
                 .iter()
                 .enumerate()
+                .filter(|(_, c)| !types.unnamed_bits_pad || **c != Eightbyte::None)
                 .map(|(i, c)| (if *c == Eightbyte::Integer { T::I64 } else { T::F64 }, 8 * i as u32));
             Some(Class::Pieces(pieces.collect()))
         }
@@ -4582,6 +4597,37 @@ mod tests {
         let bf = Type::Record(id);
         assert_eq!(t.size(&bf), 10);
         assert_eq!(classify(&bf, Conv::SysV, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+    }
+
+    /// Bit-fields without a name: an INTEGER for GCC, whose convention Linux
+    /// has, padding for clang, whose convention macOS, FreeBSD and Android
+    /// have (as clang passes each to them).
+    #[test]
+    fn unnamed_bit_fields_on_x86_64() {
+        let long = || Type::Int(IntKind::Long, true);
+        let named = |ty: Type| Member::new(Some("m".into()), ty);
+        let hole = |ty: Type, width: u32| Member { width: Some(width), ..Member::new(None, ty) };
+        let gcc = vec![(T::I64, 0), (T::I64, 8)];
+        let cases = [
+            (vec![named(long()), hole(INT, 32)], gcc.clone(), vec![(T::I64, 0)]),
+            (vec![hole(long(), 64), named(long())], gcc.clone(), vec![(T::I64, 8)]),
+            (vec![hole(long(), 64), named(DOUBLE)], vec![(T::I64, 0), (T::F64, 8)], vec![(T::F64, 8)]),
+            (vec![named(DOUBLE), hole(INT, 32)], vec![(T::F64, 0), (T::I64, 8)], vec![(T::F64, 0)]),
+            (vec![named(Type::Float), hole(INT, 32)], vec![(T::I64, 0)], vec![(T::F64, 0)]),
+            (vec![hole(long(), 64)], vec![(T::I64, 0)], vec![]),
+        ];
+        for (n, (members, linux, clang)) in cases.into_iter().enumerate() {
+            for (pad, want) in [(false, linux), (true, clang)] {
+                let mut t = Types { unnamed_bits_pad: pad, ..Types::default() };
+                let id = rec(&mut t, vec![]);
+                let Type::Record(at) = id else { panic!() };
+                t.layout(at, members.clone(), Packing::default());
+                let want = if want.is_empty() { Class::Ignore } else { Class::Pieces(want) };
+                for pass in [Pass::Named, Pass::Result] {
+                    assert_eq!(classify(&id, Conv::SysV, &t, pass).0, want, "case {n}, padding: {pad}");
+                }
+            }
+        }
     }
 
     #[test]

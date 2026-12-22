@@ -1154,7 +1154,9 @@ fn intersect(a: &HideSet, b: &HideSet) -> HideSet {
 /// The body of a variadic macro with each `__VA_OPT__(...)` (C23)
 /// replaced: by what its parentheses hold when the variable arguments are
 /// some tokens (`present`), by nothing otherwise, with a `##` next to it.
-fn va_opt(body: &[Token], present: bool) -> Result<Vec<Token>> {
+/// `#__VA_OPT__(...)` is a string: the text `spelled` gives of what the
+/// parentheses hold, empty without variable arguments.
+fn va_opt(body: &[Token], present: bool, mut spelled: impl FnMut(&[Token]) -> Result<String>) -> Result<Vec<Token>> {
     let mut out: Vec<Token> = vec![];
     let mut i = 0;
     while i < body.len() {
@@ -1180,6 +1182,13 @@ fn va_opt(body: &[Token], present: bool) -> Result<Vec<Token>> {
                 }
             }
             end += 1;
+        }
+        if let Some(hash) = out.pop_if(|l| l.is("#")) {
+            let inner = &body[i + 2..end];
+            let text = if present { spelled(inner)? } else { String::new() };
+            out.push(Token { space: hash.space, ..string_token(&text, hash.loc) });
+            i = end + 1;
+            continue;
         }
         // With nothing between its parentheses it is the empty sequence
         // whether there are arguments or not: `x ## __VA_OPT__() ## y`
@@ -1953,7 +1962,12 @@ impl Preprocessor {
         if fm.variadic && body.iter().any(|t| t.kind == Kind::Ident && &*t.text == "__VA_OPT__") {
             let last = args.len() - 1;
             let e = self.expand_all(args[last].clone())?;
-            with_opt = va_opt(body, !e.is_empty())?;
+            // `#__VA_OPT__(...)` spells what is between the parentheses with
+            // the arguments in place.
+            with_opt = va_opt(body, !e.is_empty(), |inner| {
+                let inner = FuncMacro { params: fm.params.clone(), variadic: true, body: inner.to_vec() };
+                Ok(spell(&self.subst(&inner, args)?))
+            })?;
             expanded[last] = Some(e);
             body = &with_opt;
         }
