@@ -3198,6 +3198,416 @@ b0:
     assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 4321 + 300 + 3);
 }
 
+/// The instructions of `f` that extend, or truncate, an integer in a block
+/// that a loop has.
+fn casts_in_loops(f: &Function) -> Vec<Value> {
+    let cfg = ryvex_ir::analysis::Cfg::new(f);
+    let all = ryvex_ir::analysis::loops(&cfg, &ryvex_ir::analysis::DomTree::new(&cfg));
+    let cast = |v: &Value| matches!(f.inst(*v), Inst::Cast(CastOp::Sext | CastOp::Zext | CastOp::Trunc, _));
+    let inside = |b: Block| all.iter().any(|l| l.contains(b));
+    f.block_ids().filter(|&b| inside(b)).flat_map(|b| &f.block(b).insts).copied().filter(cast).collect()
+}
+
+#[test]
+fn widen_truncates_after_all_the_phis_of_the_header() {
+    // `s += a[p] + a[q]; g += p; q = p; p = i;`: the counters of the turn
+    // before and of the one before it are phis too, and the first is read
+    // narrow.
+    let text = "fn @f(ptr, i32) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 1
+  v3:i32 = iconst 2
+  v4:i32 = iconst 3
+  v5:i64 = iconst 0
+  v6:i64 = iconst 3
+  v7:i64 = bitcast v0
+  v8:i32 = iconst 0
+  jump b1
+b1:
+  v10:i32 = phi [b0: v4], [b1: v26]
+  v11:i32 = phi [b0: v2], [b1: v10]
+  v12:i32 = phi [b0: v3], [b1: v11]
+  v13:i64 = phi [b0: v5], [b1: v23]
+  v14:i32 = phi [b0: v8], [b1: v24]
+  v15:i64 = sext v11
+  v16:i64 = shl v15, v6
+  v17:i64 = add v7, v16
+  v18:ptr = bitcast v17
+  v19:i64 = load v18
+  v20:i64 = sext v12
+  v21:i64 = mul v20, v19
+  v23:i64 = add v13, v21
+  v24:i32 = add v14, v11
+  v25:i32 = xor v12, v24
+  v26:i32 = add nsw v10, v2
+  v27:i8 = icmp slt v26, v1
+  br v27, b1, b2
+b2:
+  v28:i32 = add v24, v25
+  v29:i64 = sext v28
+  v30:i64 = add v23, v29
+  ret v30
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 21
+  store v1, v0+8
+  store v1, v0+16
+  v2:i64 = iconst 300
+  store v2, v0+24
+  store v1, v0+32
+  v3:i32 = iconst 7
+  v4:i64 = call @f(v0, v3)
+  ret v4
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("f").unwrap();
+    assert!(f.to_string().contains(":i64 = add nsw "), "{f}");
+    lsr_in(text, DataLayout::LP64);
+}
+
+#[test]
+fn widen_splits_the_edge_between_two_loops_that_share_a_counter() {
+    // `do s += i * 8; while (++i < n); do s += i * i; while (++i < m);`:
+    // the way out of the first loop is the way into the second.
+    let text = "fn @f(i32, i32) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  v5:i64 = iconst 8
+  jump b1
+b1:
+  v10:i32 = phi [b0: v2], [b1: v15]
+  v11:i64 = phi [b0: v3], [b1: v14]
+  v12:i64 = sext v10
+  v13:i64 = mul v12, v5
+  v14:i64 = add v11, v13
+  v15:i32 = add nsw v10, v4
+  v16:i8 = icmp slt v15, v0
+  br v16, b1, b2
+b2:
+  v20:i32 = phi [b1: v15], [b2: v25]
+  v21:i64 = phi [b1: v14], [b2: v24]
+  v22:i64 = sext v20
+  v23:i64 = mul v22, v22
+  v24:i64 = add v21, v23
+  v25:i32 = add nsw v20, v4
+  v26:i8 = icmp slt v25, v1
+  br v26, b2, b3
+b3:
+  v30:i64 = sext v25
+  v31:i64 = add v24, v30
+  ret v31
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i32 = iconst 3
+  v1:i32 = iconst 9
+  v2:i64 = call @f(v0, v1)
+  ret v2
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("f").unwrap();
+    // Both, the second on what the first left: the loops extend nothing.
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Add, .., w) if w.nsw())), 2, "{f}");
+    assert!(casts_in_loops(f).is_empty(), "{f}");
+    lsr_in(text, DataLayout::LP64);
+}
+
+#[test]
+fn widen_starts_a_loop_from_the_wide_counter_of_the_one_around() {
+    // `for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) s += i * j;`: `j`
+    // starts from a value that the first round makes wide, the second round
+    // widens `j`.
+    let text = "fn @f(i32) -> i64 {
+b0:
+  v0:i32 = param 0
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  jump b1
+b1:
+  v10:i32 = phi [b0: v2], [b3: v14]
+  v11:i64 = phi [b0: v3], [b3: v30]
+  v12:i64 = sext v10
+  v14:i32 = add nsw v10, v4
+  v15:i8 = icmp slt v14, v0
+  br v15, b2, b3
+b2:
+  v20:i32 = phi [b1: v14], [b2: v25]
+  v21:i64 = phi [b1: v11], [b2: v24]
+  v22:i64 = sext v20
+  v23:i64 = mul v22, v12
+  v24:i64 = add v21, v23
+  v25:i32 = add nsw v20, v4
+  v26:i8 = icmp slt v25, v0
+  br v26, b2, b3
+b3:
+  v30:i64 = phi [b1: v11], [b2: v24]
+  v31:i8 = icmp slt v14, v0
+  br v31, b1, b4
+b4:
+  ret v30
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i32 = iconst 6
+  v1:i64 = call @f(v0)
+  ret v1
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Add, .., w) if w.nsw())), 2, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Cast(CastOp::Sext, _))), 1, "that of the bound\n{f}");
+    lsr_in(text, DataLayout::LP64);
+}
+
+#[test]
+fn widen_makes_nothing_before_a_landing_pad() {
+    // `try { for (; i < n; i++) { call(i); s += a[i]; } } catch (...) { s +=
+    // i ^ 1000; }`: the landing block reads the counter narrow.
+    let text = "fn @may_throw(i32) noinline {
+b0:
+  v0:i32 = param 0
+  ret
+}
+
+fn @f(ptr, i32) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  v5:i64 = iconst 3
+  v6:i64 = bitcast v0
+  jump b1
+b1:
+  v10:i32 = phi [b0: v2], [b2: v16]
+  v11:i64 = phi [b0: v3], [b2: v15]
+  call @may_throw(v10)
+  invoke b2, b4
+b2:
+  v12:i64 = sext v10
+  v13:i64 = shl v12, v5
+  v18:i64 = add v6, v13
+  v19:ptr = bitcast v18
+  v14:i64 = load v19
+  v15:i64 = add v11, v14
+  v16:i32 = add nsw v10, v4
+  v17:i8 = icmp slt v16, v1
+  br v17, b1, b3
+b3:
+  ret v15
+b4:
+  v20:ptr = landingpad catch null
+  v21:i32 = result v20, 1
+  v22:i32 = xor v10, v21
+  v23:i64 = sext v22
+  v24:i64 = add v11, v23
+  ret v24
+}
+
+export fn @main() -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 21
+  store v1, v0
+  v2:i64 = iconst 300
+  store v2, v0+8
+  v3:i32 = iconst 2
+  v4:i64 = call @f(v0, v3)
+  ret v4
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("f").unwrap();
+    assert!(f.is_landing(Block(4)) && matches!(f.inst(f.block(Block(4)).insts[1]), Inst::Result(_, 1)), "{f}");
+    assert!(f.to_string().contains(":i64 = add nsw "), "{f}");
+    lsr_in(text, DataLayout::LP64);
+}
+
+#[test]
+fn widen_puts_nothing_after_the_call_of_an_invoke() {
+    // A phi after the loop reads the counter from a block that ends with a
+    // call that may unwind; and, the loop entered from two blocks, its bound
+    // is the second result of such a call.
+    let text = "fn @may_throw() -> i32 {
+b0:
+  v0:i32 = iconst 1
+  ret v0
+}
+
+fn @after(i32, i32) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  v5:i32 = iconst 5
+  jump b1
+b1:
+  v10:i32 = phi [b0: v2], [b1: v14]
+  v11:i64 = phi [b0: v3], [b1: v13]
+  v12:i64 = sext v10
+  v13:i64 = add v11, v12
+  v14:i32 = add nsw v10, v4
+  v15:i8 = icmp slt v14, v0
+  br v15, b1, b2
+b2:
+  br v1, b3, b4
+b3:
+  v16:i32 = call @may_throw()
+  invoke b4, b5
+b4:
+  v17:i32 = phi [b2: v5], [b3: v14]
+  v18:i64 = zext v17
+  v19:i64 = add v13, v18
+  ret v19
+b5:
+  v20:ptr = landingpad cleanup
+  resume v20
+}
+
+fn @bound(i32) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i32 = param 0
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  v5:i32 = call @other(v0)
+  v6:i32 = result v5, 1
+  invoke b1, b5
+b1:
+  br v0, b2, b3
+b2:
+  jump b3
+b3:
+  v10:i32 = phi [b1: v2], [b2: v2], [b3: v14]
+  v11:i64 = phi [b1: v3], [b2: v3], [b3: v13]
+  v12:i64 = sext v10
+  v13:i64 = add v11, v12
+  v14:i32 = add nsw v10, v4
+  v15:i8 = icmp slt v14, v6
+  br v15, b3, b4
+b4:
+  ret v13
+b5:
+  v20:ptr = landingpad cleanup
+  resume v20
+}
+
+fn @results(i32) -> i64 {
+b0:
+  v0:i32 = param 0
+  v2:i32 = iconst 0
+  v3:i64 = iconst 0
+  v4:i32 = iconst 1
+  v5:i32 = call @other(v0)
+  v6:i32 = result v5, 1
+  v7:i32 = result v5, 2
+  br v0, b1, b2
+b1:
+  jump b2
+b2:
+  v10:i32 = phi [b0: v5], [b1: v5], [b2: v14]
+  v11:i64 = phi [b0: v3], [b1: v3], [b2: v13]
+  v12:i64 = sext v10
+  v13:i64 = add v11, v12
+  v14:i32 = add nsw v10, v4
+  v15:i8 = icmp slt v14, v6
+  br v15, b2, b3
+b3:
+  v16:i64 = zext v7
+  v17:i64 = add v13, v16
+  ret v17
+}
+
+export fn @main() -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i32 = iconst 7
+  v1:i64 = call @after(v0, v0)
+  ret v1
+}
+";
+    let m = apply(text, widen::run);
+    for name in ["after", "bound", "results"] {
+        let f = m.function(name).unwrap();
+        assert!(f.to_string().contains(":i64 = add nsw "), "{f}");
+        assert!(casts_in_loops(f).is_empty(), "{f}");
+    }
+}
+
+#[test]
+fn widen_extends_a_counter_that_another_loop_widens_the_other_way() {
+    // The loop inside, of an unsigned counter, starts from `i + 1` of the
+    // signed one around it, and is entered from two blocks.
+    let text = "fn @f(i32, i32, i32, ptr) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v6:ptr = param 3
+  v3:i32 = iconst 0
+  v4:i64 = iconst 0
+  v5:i32 = iconst 1
+  jump b1
+b1:
+  v10:i32 = phi [b0: v3], [b4: v14]
+  v11:i64 = phi [b0: v4], [b4: v24]
+  v12:i64 = sext v10
+  v13:i64 = add v11, v12
+  v14:i32 = add nsw v10, v5
+  v15:i8 = icmp ne v2, v3
+  br v15, b3, b2
+b2:
+  store v13, v6
+  jump b3
+b3:
+  v20:i32 = phi [b1: v14], [b2: v14], [b3: v25]
+  v21:i64 = phi [b1: v13], [b2: v13], [b3: v24]
+  v22:i64 = zext v20
+  v23:i64 = mul v22, v22
+  v24:i64 = add v21, v23
+  v25:i32 = add nuw v20, v5
+  v26:i8 = icmp ult v25, v1
+  br v26, b3, b4
+b4:
+  v30:i8 = icmp slt v14, v0
+  br v30, b1, b5
+b5:
+  ret v24
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i32 = iconst 4
+  v1:i32 = iconst 7
+  v2:i32 = iconst 0
+  v3:ptr = slot 8, 8
+  v4:i64 = call @f(v0, v1, v2, v3)
+  ret v4
+}
+";
+    let m = apply(text, widen::run);
+    let f = m.function("f").unwrap();
+    assert!(f.to_string().contains(":i64 = add nsw ") && f.to_string().contains(":i64 = add nuw "), "{f}");
+    lsr_in(text, DataLayout::LP64);
+}
+
 #[test]
 fn lsr_leaves_short_copies_beside_an_index_that_stays() {
     // The copy at the end of a merge, `while (i < h) tmp[k++] = a[i++];`,
@@ -3363,10 +3773,6 @@ const OFFSET64: DataLayout = DataLayout::LP64.with_addressing(Addressing::Offset
 fn widen_truncates_on_the_way_out_what_a_phi_after_the_loop_reads() {
     // `i + 1` is read narrow after the loop: its truncation is on the edge
     // out (a block of its own, the latch branching), not at each turn.
-    // Nothing to see while the optimizer does not run the pass.
-    if !widen::ENABLED {
-        return;
-    }
     for layout in [DataLayout::LP64, OFFSET64] {
         let m = lsr_in(SCANS, layout);
         for name in ["find", "skip"] {

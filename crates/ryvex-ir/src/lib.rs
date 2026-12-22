@@ -788,6 +788,11 @@ impl SysOp {
 /// keeps a flag only where the new computation keeps the promise for every
 /// operand that kept the old one; it drops the flags otherwise
 /// ([`Wrap::NONE`]), which is always right.
+///
+/// Two readers of a result without a definition may see two values: the IR
+/// has nothing that makes one of it, as `freeze` does in LLVM. A front-end
+/// that needs one value of an operation that may wrap writes it without
+/// flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Wrap(u8);
 

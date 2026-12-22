@@ -227,6 +227,62 @@ pub struct VCode<I> {
     pub blocks: Vec<VBlock<I>>,
     /// The class of each virtual register.
     pub classes: Vec<Class>,
+    /// The copies of phis made before the branch of a loop, which
+    /// [`allocate`] checks.
+    pub early: Vec<EarlyCopies>,
+}
+
+/// The copies of the phis of the head of a loop made before the branch that
+/// goes back to it, on the way out of the loop too (see
+/// [`crate::prepare::latch_copies`]). After them, the registers of these
+/// phis hold the values of the next turn: nothing may read them until they
+/// are written again, neither the end of the block nor what follows the
+/// loop. That is a rule for the code of a backend, not for the IR: a
+/// backend that computes a value where it is read (a comparison at its
+/// branch, an address in its access), or gives it the register of its
+/// operand, reads the phi where the IR reads that value.
+#[derive(Clone, Debug)]
+#[must_use = "the copies go in `VCode::early`, for `allocate` to check them"]
+pub struct EarlyCopies {
+    /// The name of the function.
+    pub function: String,
+    /// The block of the branch, in [`VCode::blocks`], and the one the
+    /// branch goes to out of the loop.
+    pub block: usize,
+    pub exit: usize,
+    /// The phis written, each with its register (its two, for a pair).
+    pub phis: Vec<(ryvex_ir::Value, Reg)>,
+}
+
+/// Checks that nothing reads a phi after the copies of `early` but the head
+/// of its loop: `live_in` is what the code reads from the start of each
+/// block. No code is better than wrong code.
+fn check_early<I: MachInst>(early: &[EarlyCopies], blocks: &mut [VBlock<I>], live_in: &[Vec<u64>]) {
+    for e in early {
+        let read = |v: ryvex_ir::Value| -> ! { panic!("{}: {v} is read after the copies of its loop", e.function) };
+        let mut left = e.phis.clone();
+        for &(v, r) in &left {
+            let r = r.vindex();
+            if live_in[e.exit][r / 64] & (1 << (r % 64)) != 0 {
+                read(v);
+            }
+        }
+        // The end of the block, back to the copies.
+        for inst in blocks[e.block].insts.iter_mut().rev() {
+            if left.is_empty() {
+                break;
+            }
+            let mut written = vec![];
+            inst.regs(&mut |r, a| {
+                if a == Access::Def {
+                    written.push(*r);
+                } else if let Some(&(v, _)) = left.iter().find(|x| x.1 == *r) {
+                    read(v);
+                }
+            });
+            left.retain(|x| !written.contains(&x.1));
+        }
+    }
 }
 
 impl<I> VCode<I> {
@@ -429,6 +485,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     if let Some(v) = live_in.first().and_then(|l| (0..nv).find(|&v| l[v / 64] & (1 << (v % 64)) != 0)) {
         panic!("the virtual register {v} is read before anything is written in it");
     }
+    check_early(&code.early, &mut code.blocks, &live_in);
     let swaps = commute(code, &block_start, &live_out);
     let loops = loop_heads(&code.blocks);
     let depth: Vec<u32> = loops.iter().map(|l| l.len() as u32).collect();
@@ -1895,7 +1952,11 @@ mod tests {
     }
 
     fn code(insts: Vec<T>, nv: u32) -> VCode<T> {
-        VCode { blocks: vec![VBlock { insts, succs: vec![], marks: vec![] }], classes: vec![Class::Int; nv as usize] }
+        VCode {
+            blocks: vec![VBlock { insts, succs: vec![], marks: vec![] }],
+            classes: vec![Class::Int; nv as usize],
+            early: vec![],
+        }
     }
 
     fn blocks(succs: &[&[usize]]) -> Vec<VBlock<T>> {
@@ -2009,6 +2070,44 @@ mod tests {
         assert!(c.blocks[0].insts.iter().all(|i| !matches!(i, T::Mov(_, s) if *s == p(8) || *s == p(9))));
     }
 
+    /// A loop of one block whose phi is `v0`, given its next value `v1` at
+    /// instruction 1 of block 1, before the branch: `end` ends that block,
+    /// `exit` is what follows the loop.
+    fn early(end: Vec<T>, exit: Vec<T>) -> VCode<T> {
+        let v = Reg::virt;
+        let mut b = blocks(&[&[1], &[1, 2], &[3], &[]]);
+        b[0].insts = vec![T::Def(v(0)), T::Def(v(2))];
+        b[1].insts = vec![T::Op(v(1), v(0), v(2)), T::Mov(v(0), v(1))];
+        b[1].insts.extend(end);
+        // Read in a block further than the first after the loop.
+        b[3].insts = exit;
+        let phis = vec![(ryvex_ir::Value(7), v(0))];
+        let early = vec![EarlyCopies { function: "f".into(), block: 1, exit: 2, phis }];
+        VCode { blocks: b, classes: vec![Class::Int; 3], early }
+    }
+
+    #[test]
+    fn a_phi_copied_early_is_read_by_its_loop_alone() {
+        let v = Reg::virt;
+        let mut c = early(vec![T::Use(v(1))], vec![T::Use(v(1))]);
+        assert_eq!(allocate(&Toy, &mut c).spilled, 0);
+        // Written again before it is read, after the loop.
+        let mut c = early(vec![], vec![T::Def(v(0)), T::Use(v(0))]);
+        allocate(&Toy, &mut c);
+    }
+
+    #[test]
+    #[should_panic(expected = "f: v7 is read after the copies of its loop")]
+    fn a_phi_copied_early_is_not_read_after_the_loop() {
+        allocate(&Toy, &mut early(vec![], vec![T::Use(Reg::virt(0))]));
+    }
+
+    #[test]
+    #[should_panic(expected = "f: v7 is read after the copies of its loop")]
+    fn a_phi_copied_early_is_not_read_by_the_branch() {
+        allocate(&Toy, &mut early(vec![T::Use(Reg::virt(0))], vec![]));
+    }
+
     #[test]
     fn a_loop_variable_shares_a_register_with_its_next_value() {
         let v = Reg::virt;
@@ -2021,6 +2120,7 @@ mod tests {
                 VBlock { insts: vec![T::Use(v(0))], succs: vec![], marks: vec![] },
             ],
             classes: vec![Class::Int; 3],
+            early: vec![],
         };
         let a = allocate(&Toy, &mut c);
         assert_eq!(a.spilled, 0);
@@ -2196,7 +2296,7 @@ mod tests {
             if next(2) == 0 {
                 blocks[nb].insts.extend((0..nv).map(|i| T::Use(v(i))));
             }
-            let mut c = VCode { blocks, classes: vec![Class::Int; nv + nc] };
+            let mut c = VCode { blocks, classes: vec![Class::Int; nv + nc], early: vec![] };
             let mut path = vec![0];
             while path.len() < 60 {
                 let succs = &c.blocks[*path.last().unwrap()].succs;
@@ -2330,7 +2430,7 @@ mod tests {
         b[1].insts = (0..64).map(|i| T::Use(v(i % 4))).collect();
         b[1].insts.extend([T::Op(v(7), v(6), v(0)), T::Mov(v(8), v(7)), T::Mov(v(6), v(8))]);
         b[2].insts = vec![T::Use(v(6))];
-        let mut c = VCode { blocks: b, classes: vec![Class::Int; 9] };
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 9], early: vec![] };
         let want = run(&c, &[0, 1, 1, 2], true);
         allocate(&Imm, &mut c);
         assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
@@ -2350,7 +2450,7 @@ mod tests {
         b[0].insts = vec![T::Def(v(0)), T::Mov(v(3), v(0)), T::Mov(v(1), v(3))];
         b[1].insts = vec![T::Op(v(2), v(1), v(1)), T::Call, T::Use(v(2)), T::Mov(v(4), v(2)), T::Mov(v(1), v(4))];
         b[2].insts = vec![T::Use(v(1))];
-        let mut c = VCode { blocks: b, classes: vec![Class::Int; 5] };
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 5], early: vec![] };
         let want = run(&c, &[0, 1, 1, 2], true);
         let a = allocate(&Toy, &mut c);
         assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
@@ -2378,7 +2478,7 @@ mod tests {
         b[0].insts = vec![T::Def(v(0)), T::Mov(v(1), v(0))];
         b[1].insts = vec![T::Op(v(2), v(1), v(0)), T::Mov(v(3), v(2)), T::Mov(v(1), v(3)), T::Use(v(2))];
         b[2].insts = vec![T::Use(v(1))];
-        let mut c = VCode { blocks: b, classes: vec![Class::Int; 4] };
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 4], early: vec![] };
         let want = run(&c, &[0, 1, 1, 2], true);
         allocate(&Toy, &mut c);
         assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");
@@ -2403,7 +2503,7 @@ mod tests {
         b[0].insts.extend((1..5).map(|i| T::Def(v(i))));
         b[1].insts = (0..6).map(|i| T::Use(v(i))).collect();
         b[2].insts = (0..8).map(|_| T::Def(v(6))).chain([T::Use(v(4))]).collect();
-        let mut c = VCode { blocks: b, classes: vec![Class::Int; 7] };
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 7], early: vec![] };
         let want = run(&c, &[0, 1, 1, 2], true);
         allocate(&Toy, &mut c);
         assert_eq!(run(&c, &[0, 1, 1, 2], false), want, "{c:?}");

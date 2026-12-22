@@ -32,23 +32,30 @@
 //! start from each block outside that enters it. The extensions of the
 //! values from outside go at the end of that block when there is one,
 //! else right after the values.
+//!
+//! Everything the pass adds goes through [`insert`], at a [`Place`]: after
+//! all the phis of a block and its landing pad, right after a value (and
+//! the other results of its call), at the end of a block but before the
+//! call an `invoke` is about, or on an edge, in a block of its own when it
+//! cannot be at the end of the block the edge leaves. The pass works in
+//! rounds: each plans on the function as it is, then applies the plans
+//! that read nothing another plan of the round changed, neither a value it
+//! made wide nor a block whose edge it split; the others wait for the next
+//! round, which plans them again on what the first ones left.
 
-/// Whether the optimizer runs this pass. It does not: a review found five
-/// ways in which it breaks a function (a truncation put between the phis
-/// of a header, the entry blocks of a loop kept from before another
-/// loop's edge was split, instructions put before a landing pad or after
-/// the call of an invoke block, an extension placed before the truncation
-/// it reads). The pass stays for its tests until each is fixed and has
-/// its own.
-pub const ENABLED: bool = false;
+/// Whether the optimizer runs this pass (before [`crate::lsr`]).
+pub const ENABLED: bool = true;
 
-use crate::util::{Replacements, int_const, phi_count, phis, pointer_mask, remove_marked};
+use crate::util::{Replacements, insert_in_entry, int_const, phi_count, phis, pointer_mask, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
 use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::collections::{HashMap, HashSet};
 
 /// Counters widened, at most, in one function.
 const MAX_COUNTERS: usize = 256;
+/// Rounds, at most: loops one inside the other whose counters start from
+/// one another take one each.
+const MAX_ROUNDS: usize = 32;
 /// How far the values computed from a counter are followed to an extension.
 const MAX_DEPTH: u32 = 4;
 
@@ -86,6 +93,8 @@ enum Reader {
 
 /// A counter to widen and what reads it.
 struct Plan {
+    /// The index of its loop.
+    of: usize,
     /// `sext` (`nsw`) or `zext` (`nuw`).
     signed: bool,
     narrow: Type,
@@ -108,9 +117,9 @@ struct Plan {
     /// wide values.
     cmps: Vec<Value>,
     /// What else reads the members: it reads their truncation, made
-    /// right after the wide value for a reader in the loop, before the
-    /// reader for one after it, and on the edge out of the loop for a phi
-    /// after it (so that the loop does not compute it).
+    /// right after the wide value for a reader in the loop, at the start of
+    /// its block for one after it, and on the edge out of the loop for a
+    /// phi after it (so that the loop does not compute it).
     readers: Vec<(Value, Reader)>,
 }
 
@@ -198,7 +207,7 @@ impl Finder<'_> {
     /// The plan for the counter `phi` of the loop `l`, if it is one to
     /// widen: by `sext` when its increment is `nsw`, else by `zext` when it
     /// is `nuw`.
-    fn plan(&self, l: &Loop, outs: &[Block], latch: Block, phi: Value) -> Option<Plan> {
+    fn plan(&self, (of, l): (usize, &Loop), outs: &[Block], latch: Block, phi: Value) -> Option<Plan> {
         let f = self.f;
         f.ty(phi).filter(|t| matches!(t, Type::I8 | Type::I16 | Type::I32))?;
         let Inst::Phi(incoming) = f.inst(phi) else { return None };
@@ -220,14 +229,14 @@ impl Finder<'_> {
             Inst::Bin(BinOp::Sub, a, b, w) if a == phi && k(b) => w,
             _ => return None,
         };
-        let signed = w.nsw().then(|| self.plan_of(l, outs, latch, phi, start, next, true)).flatten();
-        signed.or_else(|| w.nuw().then(|| self.plan_of(l, outs, latch, phi, start, next, false)).flatten())
+        let signed = w.nsw().then(|| self.plan_of((of, l), outs, latch, phi, start, next, true)).flatten();
+        signed.or_else(|| w.nuw().then(|| self.plan_of((of, l), outs, latch, phi, start, next, false)).flatten())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn plan_of(
         &self,
-        l: &Loop,
+        (of, l): (usize, &Loop),
         outs: &[Block],
         latch: Block,
         phi: Value,
@@ -282,97 +291,223 @@ impl Finder<'_> {
             _ => None,
         };
         let outs = outs.to_vec();
-        Some(Plan { signed, narrow, outs, pre, header: l.header, latch, phi, start, members, exts, cmps, readers })
+        Some(Plan { of, signed, narrow, outs, pre, header: l.header, latch, phi, start, members, exts, cmps, readers })
     }
 }
 
-/// The values a plan changes: its members, extensions and comparisons.
-fn touched(p: &Plan) -> impl Iterator<Item = Value> + '_ {
-    p.members.iter().copied().chain(p.exts.iter().map(|e| e.0)).chain(p.cmps.iter().copied())
+/// Where an instruction may go in a function that stays valid.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    /// The start of a block: after its phis, or after the landing pad and
+    /// its selector.
+    Start(Block),
+    /// Right after a value of the block, and after the other results of its
+    /// call; after all the phis for a phi.
+    After(Block, Value),
+    /// The end of a block: before its terminator, and before the call it is
+    /// about for an `invoke`.
+    End(Block),
 }
 
-/// Inserts `v` after the phis of `b`.
-fn insert_first(f: &mut Function, b: Block, v: Value) {
-    let at = phi_count(f, b);
+/// Inserts `v` at a place.
+fn insert(f: &mut Function, place: Place, v: Value) {
+    let result = |f: &Function, x: &Value| matches!(f.inst(*x), Inst::Result(..));
+    let (b, at) = match place {
+        Place::After(b, x) if !matches!(f.inst(x), Inst::Phi(_)) => {
+            let insts = &f.block(b).insts;
+            let at = insts.iter().position(|&y| y == x).expect("the value is in the block") + 1;
+            (b, at + insts[at..].iter().take_while(|y| result(f, y)).count())
+        }
+        Place::Start(b) | Place::After(b, _) if f.is_landing(b) => {
+            (b, 1 + f.block(b).insts[1..].iter().take_while(|y| result(f, y)).count())
+        }
+        Place::Start(b) | Place::After(b, _) => (b, phi_count(f, b)),
+        Place::End(b) => {
+            let insts = &f.block(b).insts;
+            let call = f.invoke_call(b).and_then(|c| insts.iter().position(|&y| y == c));
+            (b, call.unwrap_or(insts.len()))
+        }
+    };
     f.block_mut(b).insts.insert(at, v);
 }
 
-/// Inserts `v` right after `after` in its block (or at `at` of `b`).
-fn insert_after(f: &mut Function, b: Block, after: Value, v: Value) {
-    let insts = &mut f.block_mut(b).insts;
-    let at = insts.iter().position(|&x| x == after).map_or(insts.len(), |i| i + 1);
-    insts.insert(at, v);
+/// What a round knows of the function as it was at its start.
+struct Graph<'a> {
+    dom: &'a DomTree,
+    all: &'a [Loop],
+    block_of: &'a [Option<(Block, usize)>],
 }
 
-/// The wide values made, of every plan applied: the wide value of each
-/// member, and whether its plan extends by `sext`; and the extensions of
-/// values from outside (by the value, the kind and where they are).
+impl Graph<'_> {
+    /// The block of a value placed when the round started.
+    fn block(&self, v: Value) -> Block {
+        self.block_of.get(v.index()).copied().flatten().expect("the value is placed").0
+    }
+}
+
+/// What the plans applied in a round have changed.
+#[derive(Default)]
+struct Changed {
+    /// The values made wide, the extensions and the comparisons of them.
+    values: HashSet<Value>,
+    /// The values whose plan would no longer be what it was: those that read
+    /// a truncation now (the counter of a loop inside, which starts from a
+    /// value made wide), and those from outside a loop that an extension
+    /// made since reads.
+    around: HashSet<Value>,
+    /// The two ends of the edges split.
+    blocks: HashSet<Block>,
+}
+
+impl Changed {
+    /// Whether the plan `p` reads something changed since it was made: a
+    /// value it widens, extends or compares, or a block it goes by.
+    fn touches(&self, f: &Function, p: &Plan) -> bool {
+        if self.values.is_empty() {
+            return false;
+        }
+        let value = |v: &Value| self.values.contains(v);
+        let block = |b: &Block| self.blocks.contains(b);
+        // What a value reads, a phi by the blocks it comes from too.
+        let read = |v: &Value| {
+            let mut hit = value(v);
+            f.inst(*v).for_each_arg(|a| hit |= value(&a));
+            if let Inst::Phi(incoming) = f.inst(*v) {
+                hit |= incoming.iter().any(|e| block(&e.0));
+            }
+            hit
+        };
+        p.members.iter().any(|v| read(v) || self.around.contains(v))
+            || p.exts.iter().any(|(u, x)| value(u) || value(x))
+            || p.cmps.iter().any(|v| read(v) || self.around.contains(v))
+            || p.outs.iter().chain([&p.header, &p.latch]).any(block)
+            || p.readers.iter().any(|&(x, r)| {
+                value(&x)
+                    || match r {
+                        Reader::Term(b) => block(&b),
+                        Reader::Inst(u) if matches!(f.inst(u), Inst::Phi(_)) => read(&u),
+                        Reader::Inst(u) => value(&u),
+                    }
+            })
+    }
+}
+
+/// An extension made of a value from outside a loop.
+struct Extension {
+    /// The block at the end of which it is, or `None` for one that every
+    /// reader of the value may read (a constant, or right after the value).
+    end_of: Option<Block>,
+    wide: Value,
+}
+
+/// The wide values made, in every round.
 #[derive(Default)]
 struct Made {
-    members: HashMap<Value, (Value, bool)>,
-    outside: HashMap<(Value, bool, Option<Block>), Value>,
+    /// The wide value of each member, with its type before and whether it is
+    /// extended by `sext`: the extension of its truncation is itself.
+    wide: HashMap<Value, (Type, bool)>,
+    /// The extensions of the values from outside, by the value and the kind.
+    outside: HashMap<(Value, bool), Vec<Extension>>,
+}
+
+/// The place for an instruction that runs when the edge from `from` to `to`
+/// is taken and, as far as it can be, only then: the end of `from` when it
+/// goes nowhere else, else a block of its own on the edge. `None` when the
+/// edge cannot have one: a `switch`, an edge that unwinds, two edges between
+/// the same blocks.
+fn on_edge(f: &mut Function, from: Block, to: Block, changed: &mut Changed) -> Option<Place> {
+    let once = match f.block(from).term {
+        Term::Jump(_) => return Some(Place::End(from)),
+        Term::Br(_, t, e) => t != e,
+        Term::Invoke(next, landing) => next == to && next != landing,
+        _ => false,
+    };
+    if !once || f.is_landing(to) {
+        return None;
+    }
+    changed.blocks.extend([from, to]);
+    Some(Place::End(split_edge(f, from, to)))
+}
+
+/// The place where what is computed from `v` alone may go, to be read
+/// wherever `v` is: right after it. The value of a call that may unwind
+/// exists only where the call has returned: on that edge.
+fn after(f: &mut Function, g: &Graph, v: Value, changed: &mut Changed) -> Place {
+    let b = g.block(v);
+    if let Some(call) = f.invoke_call(b)
+        && let Term::Invoke(next, _) = f.block(b).term
+        && (v == call || matches!(*f.inst(v), Inst::Result(c, _) if c == call))
+    {
+        return on_edge(f, b, next, changed).expect("the edge of a call that returns");
+    }
+    Place::After(b, v)
+}
+
+/// The extension to 64 bits of a value from outside the loop of `p`: one
+/// already made that the loop may read, else a new one, at the end of the
+/// block that enters the loop, or right after the value (a constant: the
+/// constant of 64 bits, in the entry block); of the truncation of a wide
+/// value, that value.
+fn widen_outside(f: &mut Function, g: &Graph, p: &Plan, made: &mut Made, changed: &mut Changed, v: Value) -> Value {
+    if let Inst::Cast(CastOp::Trunc, w) = *f.inst(v)
+        && made.wide.get(&w) == Some(&(p.narrow, p.signed))
+    {
+        return w;
+    }
+    let known = made.outside.entry((v, p.signed)).or_default();
+    let reaches = |b: Block| b != p.header && g.dom.dominates(b, p.header);
+    if let Some(x) = known.iter().find(|x| x.end_of.is_none_or(reaches)) {
+        return x.wide;
+    }
+    if let Some(k) = int_const(f, v) {
+        let k = if p.signed { p.narrow.sext(k) as u64 } else { k & p.narrow.mask() };
+        let w = f.add_inst(Inst::Iconst(k), Some(Type::I64));
+        insert_in_entry(f, &[w]);
+        known.push(Extension { end_of: None, wide: w });
+        return w;
+    }
+    let w = f.add_inst(Inst::Cast(if p.signed { CastOp::Sext } else { CastOp::Zext }, v), Some(Type::I64));
+    let place = p.pre.map_or_else(|| after(f, g, v, changed), Place::End);
+    insert(f, place, w);
+    changed.around.insert(v);
+    known.push(Extension { end_of: p.pre, wide: w });
+    w
+}
+
+/// The place of the truncation of a member for one of its readers: before
+/// the reader, on every way to it, and at each turn of the loop `l` only
+/// when the loop reads it. The member is in the block `x_block`, its wide
+/// value is `wx`; the reader is a phi of the block `to` that reads it from
+/// the block `from`, or something else in the block `to`.
+fn trunc_place(
+    f: &mut Function,
+    l: &Loop,
+    changed: &mut Changed,
+    (x_block, wx): (Block, Value),
+    from: Option<Block>,
+    to: Block,
+) -> Place {
+    // A member is an operation or a phi of the loop: its block goes on
+    // after it, and every reader of it is after it.
+    let turn = Place::After(x_block, wx);
+    match from {
+        // An operation or a terminator of the loop, or after it.
+        None if l.contains(to) => turn,
+        None => Place::Start(to),
+        // A phi reads at the end of the block it comes from.
+        Some(from) if !l.contains(from) => Place::End(from),
+        Some(_) if l.contains(to) => turn,
+        Some(from) => on_edge(f, from, to, changed).unwrap_or(turn),
+    }
 }
 
 /// Makes the wide values of a plan and rewrites what read the narrow ones.
-fn apply(
-    f: &mut Function,
-    l: &Loop,
-    p: &Plan,
-    block_of: &[Option<(Block, usize)>],
-    made: &mut Made,
-    dead: &mut Vec<bool>,
-) {
-    let ext_op = if p.signed { CastOp::Sext } else { CastOp::Zext };
+fn apply(f: &mut Function, g: &Graph, p: &Plan, made: &mut Made, changed: &mut Changed) {
+    let l = &g.all[p.of];
     let wrap = if p.signed { Wrap::NSW } else { Wrap::NUW };
-    // The extension of a value from outside, at the end of the block that
-    // enters the loop, else right after the value (a constant: the
-    // constant of 64 bits, in the entry block, once); of a counter of
-    // another loop, widened the same way, its wide value.
-    let widen_outside = |f: &mut Function, made: &mut Made, v: Value| -> Value {
-        if let Some(&(w, signed)) = made.members.get(&v)
-            && signed == p.signed
-        {
-            return w;
-        }
-        // The truncation of a wide value of another plan, made since.
-        if let Inst::Cast(CastOp::Trunc, w) = *f.inst(v)
-            && made.members.values().any(|&(x, signed)| x == w && signed == p.signed)
-        {
-            return w;
-        }
-        let k = int_const(f, v);
-        let place = block_of
-            .get(v.index())
-            .copied()
-            .flatten()
-            .or_else(|| f.block_ids().find_map(|b| f.block(b).insts.iter().position(|&x| x == v).map(|i| (b, i))));
-        let key = (v, p.signed, if k.is_some() { None } else { p.pre.or(place.map(|b| b.0)) });
-        if let Some(&w) = made.outside.get(&key) {
-            return w;
-        }
-        let w = match k {
-            Some(k) => {
-                let k = if p.signed { p.narrow.sext(k) as u64 } else { k & p.narrow.mask() };
-                f.add_inst(Inst::Iconst(k), Some(Type::I64))
-            }
-            None => f.add_inst(Inst::Cast(ext_op, v), Some(Type::I64)),
-        };
-        match (p.pre, k, place) {
-            (_, Some(_), _) => crate::util::insert_in_entry(f, &[w]),
-            (Some(pre), ..) => f.block_mut(pre).insts.push(w),
-            (None, None, Some((b, _))) if matches!(f.inst(v), Inst::Phi(_)) => {
-                let at = phi_count(f, b);
-                f.block_mut(b).insts.insert(at, w);
-            }
-            (None, None, Some((b, _))) => insert_after(f, b, v, w),
-            _ => crate::util::insert_in_entry(f, &[w]),
-        }
-        made.outside.insert(key, w);
-        w
-    };
     let mut wide: HashMap<Value, Value> = HashMap::new();
     // The counter: a phi of 64 bits after those of the header.
-    let wstart = widen_outside(f, made, p.start);
+    let wstart = widen_outside(f, g, p, made, changed, p.start);
     let wphi = f.add_inst(Inst::Phi(p.outs.iter().map(|&b| (b, wstart)).collect()), Some(Type::I64));
     let at = phi_count(f, p.header);
     f.block_mut(p.header).insts.insert(at, wphi);
@@ -382,22 +517,21 @@ fn apply(
             // A phi of the turn before: its start, then the wide member.
             let start = incoming.iter().find(|e| e.0 != p.latch).expect("a way in").1;
             let latch = incoming.iter().find(|e| e.0 == p.latch).expect("the latch").1;
-            let ws = match wide.get(&start) {
-                Some(&w) => w,
-                None => widen_outside(f, made, start),
-            };
+            let ws = widen_outside(f, g, p, made, changed, start);
             let mut list: Vec<(Block, Value)> = p.outs.iter().map(|&b| (b, ws)).collect();
             list.push((p.latch, wide[&latch]));
             let wx = f.add_inst(Inst::Phi(list), Some(Type::I64));
-            insert_first(f, p.header, wx);
+            let at = phi_count(f, p.header);
+            f.block_mut(p.header).insts.insert(at, wx);
             wide.insert(x, wx);
             continue;
         }
         let Inst::Bin(op, a, b, _) = *f.inst(x) else { unreachable!("a member is an operation or a phi") };
         let mut operand = |f: &mut Function, v: Value| match wide.get(&v) {
             Some(&w) => w,
-            None => widen_outside(f, made, v),
+            None => widen_outside(f, g, p, made, changed, v),
         };
+        let place = Place::After(g.block(x), x);
         let (wa, wb) = if op == BinOp::Shl {
             let k = int_const(f, b).expect("a shift by a constant");
             (operand(f, a), f.add_inst(Inst::Iconst(k), Some(Type::I64)))
@@ -405,10 +539,9 @@ fn apply(
             (operand(f, a), operand(f, b))
         };
         let wx = f.add_inst(Inst::Bin(op, wa, wb, wrap), Some(Type::I64));
-        let b = block_of[x.index()].expect("a member is placed").0;
-        insert_after(f, b, x, wx);
+        insert(f, place, wx);
         if op == BinOp::Shl {
-            insert_after(f, b, x, wb);
+            insert(f, place, wb);
         }
         wide.insert(x, wx);
     }
@@ -416,71 +549,58 @@ fn apply(
         let next = p.members[1];
         incoming.push((p.latch, wide[&next]));
     }
-    // The truncations of the members still read narrow: one right after
-    // the wide value for the readers in the loop, one at the start of each
-    // block after it that reads it (at the end of the block it comes from,
-    // for a phi: a block may need both, that of its end being too late for
-    // what the block reads).
-    let mut truncs: HashMap<(Value, Option<Block>, bool), Value> = HashMap::new();
-    let mut trunc = |f: &mut Function, x: Value, at: Option<Block>, end: bool| -> Value {
-        if let Some(&t) = truncs.get(&(x, at, end)) {
-            return t;
-        }
-        let wx = wide[&x];
-        let t = f.add_inst(Inst::Cast(CastOp::Trunc, wx), Some(p.narrow));
-        match at {
-            Some(b) if end => f.block_mut(b).insts.push(t),
-            Some(b) => insert_first(f, b, t),
-            None if x == p.phi => insert_first(f, p.header, t),
-            None => insert_after(f, block_of[x.index()].expect("a member is placed").0, wx, t),
-        }
-        truncs.insert((x, at, end), t);
-        t
+    // The truncations of the members still read narrow, one at each place.
+    let mut truncs: HashMap<(Value, Place), Value> = HashMap::new();
+    let mut trunc = |f: &mut Function, x: Value, place: Place| -> Value {
+        *truncs.entry((x, place)).or_insert_with(|| {
+            let t = f.add_inst(Inst::Cast(CastOp::Trunc, wide[&x]), Some(p.narrow));
+            insert(f, place, t);
+            t
+        })
     };
-    let in_loop = |b: Block| l.contains(b);
     for &(x, r) in &p.readers {
+        let wx = wide[&x];
+        let at = (g.block(x), wx);
         match r {
             Reader::Term(b) => {
-                let to = match f.block(b).term {
-                    Term::Br(..) => wide[&x],
-                    _ if in_loop(b) => trunc(f, x, None, false),
-                    _ => trunc(f, x, Some(b), true),
+                let to = if let Term::Br(..) = f.block(b).term {
+                    wx
+                } else {
+                    let place = trunc_place(f, l, changed, at, None, b);
+                    trunc(f, x, place)
                 };
                 f.block_mut(b).term.map_arg(|a| *a = to);
             }
             Reader::Inst(u) => {
-                let b = block_of[u.index()].expect("a reader is placed").0;
-                if let Inst::Phi(incoming) = f.inst(u).clone() {
-                    let mut incoming = incoming;
-                    for e in incoming.iter_mut().filter(|e| e.1 == x) {
-                        e.1 = if !in_loop(e.0) {
-                            trunc(f, x, Some(e.0), true)
-                        } else if in_loop(b) {
-                            trunc(f, x, None, false)
-                        } else {
-                            // Read on the way out: the truncation on that
-                            // edge alone, not at each turn (at the end of
-                            // the block that leaves when it jumps, else in
-                            // a block of its own on the edge).
-                            match f.block(e.0).term {
-                                Term::Jump(_) => trunc(f, x, Some(e.0), true),
-                                Term::Br(_, t, o) if t != o && !f.is_landing(b) => {
-                                    e.0 = split_edge(f, e.0, b);
-                                    trunc(f, x, Some(e.0), true)
-                                }
-                                _ => trunc(f, x, None, false),
-                            }
-                        };
-                    }
-                    *f.inst_mut(u) = Inst::Phi(incoming);
+                changed.around.insert(u);
+                let b = g.block(u);
+                let Inst::Phi(incoming) = f.inst(u) else {
+                    let place = trunc_place(f, l, changed, at, None, b);
+                    let t = trunc(f, x, place);
+                    f.inst_mut(u).map_args(|a| {
+                        if *a == x {
+                            *a = t;
+                        }
+                    });
                     continue;
-                }
-                let t = if in_loop(b) { trunc(f, x, None, false) } else { trunc(f, x, Some(b), false) };
-                f.inst_mut(u).map_args(|a| {
-                    if *a == x {
-                        *a = t;
+                };
+                // An edge split gives the entry another block, not another
+                // number.
+                for i in 0..incoming.len() {
+                    let entry = |f: &Function| match f.inst(u) {
+                        Inst::Phi(incoming) => incoming[i],
+                        _ => unreachable!("a phi"),
+                    };
+                    let (from, v) = entry(f);
+                    if v != x {
+                        continue;
                     }
-                });
+                    let place = trunc_place(f, l, changed, at, Some(from), b);
+                    let t = trunc(f, x, place);
+                    if let Inst::Phi(incoming) = f.inst_mut(u) {
+                        incoming[i].1 = t;
+                    }
+                }
             }
         }
     }
@@ -493,15 +613,13 @@ fn apply(
         let Inst::Icmp(c, a, b) = *f.inst(u) else { unreachable!("a comparison") };
         let mut side = |f: &mut Function, v: Value| match wide.get(&v) {
             Some(&w) => w,
-            None => widen_outside(f, made, v),
+            None => widen_outside(f, g, p, made, changed, v),
         };
         let (wa, wb) = (side(f, a), side(f, b));
         *f.inst_mut(u) = Inst::Icmp(c, wa, wb);
     }
-    for &x in &p.members {
-        mark(dead, x);
-        made.members.insert(x, (wide[&x], p.signed));
-    }
+    made.wide.extend(p.members.iter().map(|x| (wide[x], (p.narrow, p.signed))));
+    changed.values.extend(p.members.iter().chain(p.exts.iter().map(|(u, _)| u)).chain(&p.cmps));
 }
 
 /// A block of its own on the edge from `from` to `to`, which is the only
@@ -525,18 +643,25 @@ fn split_edge(f: &mut Function, from: Block, to: Block) -> Block {
     n
 }
 
-fn mark(dead: &mut Vec<bool>, v: Value) {
-    if dead.len() <= v.index() {
-        dead.resize(v.index() + 1, false);
-    }
-    dead[v.index()] = true;
-}
-
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     if pointer_mask() != u64::MAX || f.blocks.is_empty() {
         return false;
     }
+    let mut made = Made::default();
+    let mut left = MAX_COUNTERS;
+    for _ in 0..MAX_ROUNDS {
+        if !round(f, &mut made, &mut left) {
+            break;
+        }
+    }
+    left < MAX_COUNTERS
+}
+
+/// Plans the counters of the function and widens those that do not read what
+/// another one changed, `left` of them at most. Returns whether some wait
+/// for another round.
+fn round(f: &mut Function, made: &mut Made, left: &mut usize) -> bool {
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let all = loops(&cfg, &dom);
@@ -547,8 +672,7 @@ pub fn run(f: &mut Function) -> bool {
     let users = Users::new(f);
     let finder = Finder { f, dom: &dom, block_of: &block_of, users: &users };
     let mut plans: Vec<Plan> = vec![];
-    let mut taken: HashSet<Value> = HashSet::new();
-    for l in &all {
+    for (of, l) in all.iter().enumerate() {
         let h = l.header;
         if f.is_landing(h) {
             continue;
@@ -562,77 +686,43 @@ pub fn run(f: &mut Function) -> bool {
         if outside.iter().any(|&p| matches!(f.block(p).term, Term::Invoke(..))) {
             continue;
         }
-        for phi in phis(f, h) {
-            if plans.len() == MAX_COUNTERS {
-                break;
-            }
-            let Some(p) = finder.plan(l, &outside, latch, phi) else { continue };
-            if touched(&p).any(|v| taken.contains(&v)) {
-                continue;
-            }
-            taken.extend(touched(&p));
-            plans.push(p);
-        }
+        plans.extend(phis(f, h).into_iter().filter_map(|phi| finder.plan((of, l), &outside, latch, phi)));
     }
-    if plans.is_empty() {
-        return false;
-    }
-    let mut dead = vec![false; f.insts.len()];
-    let mut made = Made::default();
     // In the order of the graph, loops around first: a loop after another,
     // or inside it, reads its wide counters.
     plans.sort_by_key(|p| cfg.order[p.header.index()]);
+    let graph = Graph { dom: &dom, all: &all, block_of: &block_of };
+    let mut changed = Changed::default();
+    let mut waiting = false;
     for p in &plans {
-        let l = all.iter().find(|l| l.header == p.header).expect("the loop of a plan");
-        apply(f, l, p, &block_of, &mut made, &mut dead);
+        if *left == 0 {
+            waiting = false;
+            break;
+        }
+        if changed.touches(f, p) {
+            waiting = true;
+            continue;
+        }
+        apply(f, &graph, p, made, &mut changed);
+        *left -= 1;
     }
+    if changed.values.is_empty() {
+        return false;
+    }
+    // Nothing reads the members any more; the copies that stand for
+    // extensions go.
+    let mut dead = vec![false; f.insts.len()];
     let mut repl = Replacements::new(f);
-    // The copies that stand for extensions go.
-    for &(u, _) in plans.iter().flat_map(|p| &p.exts) {
-        if let Inst::Copy(x) = *f.inst(u) {
-            repl.set(u, x);
-            mark(&mut dead, u);
+    for &v in &changed.values {
+        match *f.inst(v) {
+            Inst::Copy(x) => repl.set(v, x),
+            // An extension to a `ptr`, a comparison.
+            Inst::Cast(..) | Inst::Icmp(..) => continue,
+            _ => {}
         }
-    }
-    // A member that something made since reads (the extension of a value
-    // from outside, for a loop inside that extends it another way) reads its
-    // truncation.
-    let mut late: Vec<Value> = vec![];
-    let gone = |a: Value| dead.get(a.index()).copied().unwrap_or(false) && repl.resolve(a) == a;
-    for b in f.block_ids() {
-        for &v in &f.block(b).insts {
-            if dead.get(v.index()).copied().unwrap_or(false) {
-                continue;
-            }
-            f.inst(v).for_each_arg(|a| {
-                if gone(a) && made.members.contains_key(&a) {
-                    late.push(a);
-                }
-            });
-        }
-        if let Some(a) = f.block(b).term.arg()
-            && gone(a)
-            && made.members.contains_key(&a)
-        {
-            late.push(a);
-        }
-    }
-    late.sort();
-    late.dedup();
-    for x in late {
-        let (wx, _) = made.members[&x];
-        let t = f.add_inst(Inst::Cast(CastOp::Trunc, wx), Some(f.value_type(x)));
-        let (b, _) = block_of[x.index()].expect("a member is placed");
-        if matches!(f.inst(x), Inst::Phi(_)) {
-            let at = phi_count(f, b);
-            f.block_mut(b).insts.insert(at, t);
-        } else {
-            insert_after(f, b, wx, t);
-        }
-        repl.set(x, t);
+        dead[v.index()] = true;
     }
     repl.apply(f);
-    dead.resize(f.insts.len(), false);
     remove_marked(f, &dead);
-    true
+    waiting
 }

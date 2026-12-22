@@ -188,7 +188,7 @@ pub fn lower(p: &Prepared) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
-        code: VCode { blocks: vec![], classes: vec![] },
+        code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         lo: vec![None; f.insts.len()],
         hi: vec![None; f.insts.len()],
         slots: vec![],
@@ -1628,7 +1628,7 @@ impl Lower<'_> {
                 // the branch (see `prepare::latch_copies`).
                 if let Some(to) = self.p.latch[b.index()] {
                     self.phi_copies(b, to);
-                    self.p.copied(b, to);
+                    self.code.early.push(self.p.copied(b, to, &[&self.lo, &self.hi]));
                 }
                 let (cond, x, y) = if self.fused[c.index()] {
                     let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };

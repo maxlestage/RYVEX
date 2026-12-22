@@ -1468,3 +1468,130 @@ entry:
     // beside grid[2][1] (0).
     assert_eq!(run(text).1, 7);
 }
+
+/// `freeze` of an operation that wraps in spite of its `nsw` is one number
+/// for all its readers, whatever way the operation comes to it: at each
+/// turn of these loops, the 32 bits of the counter, which passes `INT_MAX`
+/// on the last one, extended, plus 2^31 is a number of 32 bits, whose top 4
+/// bits are 15, 15, then 0 as the sum wraps. Read as the exact sum, the
+/// last would be 16. The value frozen is the counter itself, a sum of it, a
+/// selection, what a slot, a function called or its caller gives, a lane of
+/// a vector, the address a `getelementptr` computes.
+#[test]
+fn a_frozen_operation_loses_its_promises() {
+    let program = |helpers: &str, body: &str| {
+        format!(
+            "@cell = internal global i32 0
+{helpers}
+define i64 @f(i32 noundef %s, i32 noundef %k) noinline {{
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ %s, %entry ], [ %n, %loop ]
+  %t = phi i32 [ 0, %entry ], [ %t1, %loop ]
+  %h = phi i64 [ 0, %entry ], [ %h1, %loop ]
+  %n = add nsw i32 %i, 1
+{body}
+  %y = add i64 %x, 2147483648
+  %z = lshr i64 %y, 28
+  %h0 = mul i64 %h, 100
+  %h1 = add i64 %h0, %z
+  %t1 = add i32 %t, 1
+  %c = icmp slt i32 %t1, %k
+  br i1 %c, label %loop, label %out
+out:
+  ret i64 %h1
+}}
+define i32 @main() {{
+  %r = call i64 @f(i32 2147483645, i32 3)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}}
+"
+        )
+    };
+    let wide = "  %fr = freeze i32 %m\n  %x = sext i32 %fr to i64";
+    let cases: [(&str, &str, String); 8] = [
+        ("itself", "", "  %fr = freeze i32 %n\n  %x = sext i32 %fr to i64".into()),
+        ("a sum", "", format!("  %n0 = add nsw i32 %n, 7\n  %m = add i32 %n0, -7\n{wide}")),
+        ("a selection", "", format!("  %q = icmp eq i32 %t, 9\n  %m = select i1 %q, i32 5, i32 %n\n{wide}")),
+        ("memory", "", format!("  store i32 %n, ptr @cell\n  %m = load i32, ptr @cell\n{wide}")),
+        (
+            "a result",
+            "define internal i32 @g(i32 %a) {\n  %b = add nsw i32 %a, 1\n  ret i32 %b\n}",
+            format!("  %m = call i32 @g(i32 %i)\n{wide}"),
+        ),
+        (
+            "an argument",
+            "define internal i64 @g(i32 %m) {\n  %fr = freeze i32 %m\n  %x = sext i32 %fr to i64\n  ret i64 %x\n}",
+            "  %x = call i64 @g(i32 %n)".into(),
+        ),
+        (
+            "a vector",
+            "",
+            "  %v0 = insertelement <4 x i32> zeroinitializer, i32 %n, i64 1\n  %v = freeze <4 x i32> %v0
+  %fr = extractelement <4 x i32> %v, i64 1\n  %x = sext i32 %fr to i64"
+                .into(),
+        ),
+        (
+            "an offset",
+            "",
+            "  %w = sext i32 %n to i64\n  %p = getelementptr inbounds i8, ptr null, i64 %w\n  %fr = freeze ptr %p
+  %x = ptrtoint ptr %fr to i64"
+                .into(),
+        ),
+    ];
+    for (name, helpers, body) in &cases {
+        let text = program(helpers, body);
+        let m = ryvex_llvm::import(&text, Arch::X86_64).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+        let f = m.function("f").unwrap().to_string();
+        assert!(!f.contains(" nsw "), "{name}:\n{f}");
+        assert_eq!(run(&text).1, 151500, "{name}");
+    }
+    // What does not reach a `freeze` keeps its promises.
+    let text = program("", "  %a = add nsw i32 %t, 3\n  %fr = freeze i32 %a\n  %x = sext i32 %n to i64");
+    let f = ryvex_llvm::import(&text, Arch::X86_64).unwrap().function("f").unwrap().to_string();
+    assert_eq!(f.matches(" nsw ").count(), 1, "{f}");
+}
+
+/// The comparison of a frozen counter, made on 64 bits, and the index
+/// computed from its 32 bits agree: the index is never past the table.
+#[test]
+fn a_frozen_counter_is_compared_as_it_is_read() {
+    let text = "@t = global [8 x i64] [i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8]
+@a = global [16 x i64] zeroinitializer
+define i64 @f(i32 noundef %s, i32 noundef %k, i64 %b) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ %s, %entry ], [ %n, %loop ]
+  %j = phi i32 [ 0, %entry ], [ %t1, %loop ]
+  %h = phi i64 [ 0, %entry ], [ %h1, %loop ]
+  %e = sext i32 %i to i64
+  %e1 = sub i64 %e, %b
+  %p = getelementptr i64, ptr @a, i64 %e1
+  store i64 %e, ptr %p
+  %n = add nsw i32 %i, 1
+  %fr = freeze i32 %n
+  %neg = icmp slt i32 %fr, 0
+  %top = lshr i32 %fr, 28
+  %ix = select i1 %neg, i32 0, i32 %top
+  %ixw = zext i32 %ix to i64
+  %q = getelementptr i64, ptr @t, i64 %ixw
+  %v = load i64, ptr %q
+  %h0 = mul i64 %h, 10
+  %h1 = add i64 %h0, %v
+  %t1 = add i32 %j, 1
+  %c = icmp slt i32 %t1, %k
+  br i1 %c, label %loop, label %out
+out:
+  ret i64 %h1
+}
+define i32 @main() {
+  %r = call i64 @f(i32 2147483645, i32 3, i64 2147483645)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+";
+    assert_eq!(run(text).1, 881);
+}

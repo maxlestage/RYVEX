@@ -509,13 +509,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     // it: what a function that does not holds goes to the callers it is
     // inlined in.
     let protector = crate::ssp::wanted(m, target)?;
+    let mut frozen: Vec<crate::freeze::At> = vec![];
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
-        let mut g = function(&cx, f)?;
+        let (mut g, values) = function(&cx, f)?;
+        frozen.extend(values.into_iter().map(|v| (out.functions.len(), v)));
         if protector {
             g.protect = crate::ssp::of(&cx.lay, m, f);
         }
         out.functions.push(g);
     }
+    crate::freeze::drop_promises(&mut out, frozen);
     if cx.dynamic_allocas.get() {
         let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
         // A function with such an `alloca` is protected by every level, as
@@ -786,9 +789,13 @@ pub(crate) struct Fx<'a, 'm> {
     /// translated: [`Fx::bin1`] gives them to the operation of the IR when
     /// its type is that of LLVM (not an `i1` or an `i24` in a wider type).
     pub wrap: Wrap,
+    /// The operands of the `freeze`s: see [`crate::freeze`].
+    pub frozen: Vec<Value>,
 }
 
-pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
+/// The translation of a function, and the operands of its `freeze`s, for
+/// [`crate::freeze::drop_promises`].
+pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>), Error> {
     let mut fx = Fx {
         cx,
         lf,
@@ -812,6 +819,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         access_align: 0,
         contract: vec![],
         wrap: Wrap::NONE,
+        frozen: vec![],
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -827,9 +835,14 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         Error::new(at, format!("in @{}: {}", lf.name, e.message))
     })?;
     fx.drop_unread_lanes();
-    let marked = std::mem::take(&mut fx.contract);
+    let mut marked = std::mem::take(&mut fx.contract);
+    // A product read through a `freeze` is not fused, as LLVM leaves it.
+    if !fx.frozen.is_empty() {
+        let frozen: HashSet<Value> = fx.frozen.iter().copied().collect();
+        marked.retain(|v| !frozen.contains(v));
+    }
     crate::contract::contract(&mut fx.f, &marked);
-    Ok(fx.f)
+    Ok((fx.f, fx.frozen))
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
@@ -2177,7 +2190,17 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
-            InstKind::Freeze(v) => self.typed(v)?,
+            InstKind::Freeze(v) => {
+                let r = self.typed(v)?;
+                // The lanes of a vector may be read through it alone.
+                for &v in &r {
+                    self.frozen.push(v);
+                    if let Inst::VExtract(whole, _) = *self.f.inst(v) {
+                        self.frozen.push(whole);
+                    }
+                }
+                r
+            }
             InstKind::AtomicRmw { op, ptr, value } => {
                 // Atomics are plain memory operations: correct for programs
                 // of one thread only.

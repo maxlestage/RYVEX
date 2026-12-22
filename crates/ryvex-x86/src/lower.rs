@@ -389,7 +389,7 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
     let mut l = Lower {
         through_got,
         p,
-        code: VCode { blocks: vec![], classes: vec![] },
+        code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         lo: vec![None; f.insts.len()],
         hi: vec![None; f.insts.len()],
         slots: vec![],
@@ -2172,7 +2172,7 @@ impl Lower<'_> {
                 // the branch (see `prepare::latch_copies`).
                 if let Some(to) = self.p.latch[b.index()] {
                     self.phi_copies(b, to);
-                    self.p.copied(b, to);
+                    self.code.early.push(self.p.copied(b, to, &[&self.lo, &self.hi]));
                 }
                 let cc = if self.fused[c.index()]
                     && let Some((x, k)) = self.tested(c)

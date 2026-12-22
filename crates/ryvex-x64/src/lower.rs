@@ -568,7 +568,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         conv,
         defined,
         callees,
-        code: VCode { blocks: vec![], classes: vec![] },
+        code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         vregs: vec![None; f.insts.len()],
         slots: vec![],
         slot_values: vec![],
@@ -2551,7 +2551,7 @@ impl Lower<'_> {
                 // the branch (see `prepare::latch_copies`).
                 if let Some(to) = self.p.latch[b.index()] {
                     self.phi_copies(b, to);
-                    self.p.copied(b, to);
+                    self.code.early.push(self.p.copied(b, to, &[&self.vregs]));
                 }
                 let cc = if self.fused[c.index()] {
                     match f.inst(c).clone() {

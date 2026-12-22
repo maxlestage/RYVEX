@@ -8,18 +8,13 @@
 //! block that only jumps. Blocks are laid out in reverse postorder, without
 //! the unreachable ones.
 
+use crate::regalloc::{EarlyCopies, Reg};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
 
 /// Whether the copies of an edge back to the head of a loop are made
-/// before the branch that takes it ([`latch_copies`]). They are not: the
-/// backends compute some values where they are read (a truncation that
-/// shares the register of its operand, an address folded into the access
-/// of another block, a comparison made again at each branch), and such a
-/// value read after the loop read the phi of the head once the copies had
-/// given it the value of the next turn. The rule stays for its tests,
-/// until it knows what each backend reads after the loop.
-pub const LATCH_COPIES: bool = false;
+/// before the branch that takes it, where they may be ([`latch_copies`]).
+pub const LATCH_COPIES: bool = true;
 
 pub struct Prepared {
     pub func: Function,
@@ -51,9 +46,21 @@ impl Prepared {
     }
 
     /// Says that the copies of the phis of `to` on the edge from `b` are
-    /// made: what ends `b` reads none of these phis.
-    pub fn copied(&self, b: Block, to: Block) {
-        self.written.replace(self.phi_moves(b, to).into_iter().map(|(phi, _)| phi).collect());
+    /// made, before the branch that ends `b`: that branch reads none of
+    /// these phis ([`Prepared::read`]), nor does what follows the loop,
+    /// which the allocator checks on the code itself. `regs`: the register
+    /// of each value (the two halves, in two tables).
+    pub fn copied(&self, b: Block, to: Block, regs: &[&[Option<Reg>]]) -> EarlyCopies {
+        let phis: Vec<Value> = self.phi_moves(b, to).into_iter().map(|(phi, _)| phi).collect();
+        let exit = self.func.block(b).term.successors().into_iter().find(|&t| t != to).expect("a way out of the loop");
+        let early = EarlyCopies {
+            function: self.func.name.clone(),
+            block: self.cfg.order[b.index()],
+            exit: self.cfg.order[exit.index()],
+            phis: phis.iter().flat_map(|&p| regs.iter().filter_map(move |r| Some((p, r[p.index()]?)))).collect(),
+        };
+        self.written.replace(phis);
+        early
     }
 
     /// Says that a block is lowered: the phis may be read again.
@@ -62,8 +69,11 @@ impl Prepared {
     }
 
     /// Checks that `v`, which a backend reads or writes, is not a phi
-    /// already copied over: the code would read the value of the next turn
-    /// of a loop. No code is better than wrong code.
+    /// already copied over in the block being lowered: the code would read
+    /// the value of the next turn of a loop. No code is better than wrong
+    /// code. The blocks after the loop, and the values that share the
+    /// register of a phi, are checked on the code, by
+    /// [`crate::regalloc::allocate`] (see [`EarlyCopies`]).
     pub fn read(&self, v: Value) {
         let written = self.written.borrow().contains(&v);
         assert!(!written, "{}: v{} is read after the copies of its loop", self.func.name, v.0);
@@ -241,11 +251,11 @@ pub fn refuse_stack_args(f: &Function, target: &str, room: u32) -> crate::Result
 ///
 /// - `s` dominates `b`: the copies are made at each turn anyway, and once
 ///   more on the way out;
-/// - no phi of `s` is live where `t` starts: the copies write them before
-///   the branch, on both of its ways;
-/// - no phi of `s` is read by the branch, nor by what the backends compute
-///   at the branch ([`read_at_branch`]): those would read the values of the
-///   next turn;
+/// - no phi of `s` is read after the copies, which write them before the
+///   branch, on both of its ways: neither by the branch nor from where `t`
+///   starts, and no value read there may be one that a backend computes,
+///   from a phi of `s`, where it is read ([`read_late`]): that would read
+///   the values of the next turn;
 /// - each phi of `s` receives a value computed in the loop, not a constant,
 ///   a value from before the loop, another phi of `s` or a phi that takes
 ///   the value of another phi of `s` and never its own, nor one computed
@@ -275,16 +285,6 @@ pub fn latch_copies(f: &Function) -> Vec<Option<Block>> {
         for (s, t) in [(x, y), (y, x)] {
             let ps = phis(s);
             if ps.is_empty() || !dom.dominates(s, b) {
-                continue;
-            }
-            let read = read_at_branch(f, c);
-            // Nor by the copies of the phis of `t` on the edge from `b`,
-            // made after the branch.
-            let after = phis(t).into_iter().any(|p| match f.inst(p) {
-                Inst::Phi(incoming) => incoming.iter().any(|&(from, v)| from == b && ps.contains(&v)),
-                _ => false,
-            });
-            if after || read.iter().any(|v| ps.contains(v)) {
                 continue;
             }
             // Each phi receives a value computed in the loop, which may take
@@ -325,11 +325,28 @@ pub fn latch_copies(f: &Function) -> Vec<Option<Block>> {
                     reads
                 })
             };
-            if !received.into_iter().all(|(p, x)| made_in_loop(x) && !traded(p, x) && !overlaps(p, x)) {
+            if !received.iter().all(|&(p, x)| made_in_loop(x) && !traded(p, x) && !overlaps(p, x)) {
+                continue;
+            }
+            // Nothing read after the copies is made of the phis: neither the
+            // condition of the branch, nor what the phis of `t` receive on
+            // the edge from `b`, copied after the branch, nor what lives
+            // where `t` starts, which every block after it that reads a
+            // value of the loop reads.
+            let kept: Vec<Value> = received.iter().map(|&(_, x)| x).collect();
+            if read_late(f, &[c], &ps, &kept, true) {
                 continue;
             }
             let live = live.get_or_insert_with(|| ryvex_ir::analysis::live_in(f, &cfg));
-            if live[t.index()].iter().any(|v| ps.contains(v)) {
+            let mut after: Vec<Value> = live[t.index()].clone();
+            for p in phis(t) {
+                if let Inst::Phi(incoming) = f.inst(p) {
+                    after.extend(incoming.iter().filter(|x| x.0 == b).map(|x| x.1));
+                }
+            }
+            // A value from before the loop reads none of them.
+            after.retain(|v| pos[v.index()].is_some_and(|(at, _)| dom.dominates(s, at)));
+            if read_late(f, &after, &ps, &kept, false) {
                 continue;
             }
             latch[b.index()] = Some(s);
@@ -339,37 +356,60 @@ pub fn latch_copies(f: &Function) -> Vec<Option<Block>> {
     latch
 }
 
-/// The values a branch on `c` may read where it is written, `c` among them:
-/// the comparison the backends compute there, or the `and` and the `or` of
-/// comparisons (`ccmp`), with the bits, shifts, masks and extensions under
-/// them; and a load such a comparison reads from memory itself (`cmp dword
-/// [mem], imm`), with all its address is made of, which may be folded into
-/// it. More than what one backend reads: a value too many only leaves the
-/// copies on a block of their own.
-fn read_at_branch(f: &Function, c: Value) -> Vec<Value> {
-    let mut read = vec![];
-    // Each value with whether it is part of an address.
-    let mut work = vec![(c, false)];
-    while let Some((v, address)) = work.pop() {
-        if read.contains(&(v, address)) {
+/// Whether a backend may read one of the phis `ps` where it reads one of the
+/// values `roots`, being computed there rather than where the IR computes
+/// it. `kept` are the values the phis receive for the next turn: their
+/// copies read each in a register, where it is computed. `here`: the reader
+/// is in the block of the values.
+///
+/// What a backend computes at a reader, in this block or in another one:
+///
+/// - a comparison, at each branch or choice that reads it, though it be
+///   kept in a register too (the `cmp` before a `jcc`, the `ccmp` of a row
+///   of them);
+/// - a truncation, an extension, a copy or another cast, which may also
+///   have the register of its operand;
+/// - the bits, shifts and masks under them: a bit tested (`tbz`), the sign
+///   of a float put back among its bits (`andps`);
+/// - whatever computes the address of a load or a store, folded into it, and
+///   any other operation, into the one that reads it (`madd`, `csinc`):
+///   unless it is `kept`, since they are all left out where they are, which
+///   one a phi reads may not be;
+/// - a load, into the operation that reads it: in its block, or that of a
+///   float in another one (see [`crate::reread`]).
+///
+/// Through a `kept` value of bits, backends only look for a cast or a
+/// comparison under it (`x = (x >> 8) ^ ...`, a sum of the turns, is read
+/// after the loop in its register). A value too many only leaves the copies
+/// on a block of their own; one too few, and the allocator stops the
+/// compilation (see [`crate::regalloc::EarlyCopies`]).
+fn read_late(f: &Function, roots: &[Value], ps: &[Value], kept: &[Value], here: bool) -> bool {
+    // Each value with whether what reads it is under a kept value.
+    let mut work: Vec<(Value, bool)> = roots.iter().map(|&v| (v, false)).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((v, under)) = work.pop() {
+        if !seen.insert((v, under)) {
             continue;
         }
-        read.push((v, address));
-        let (under, address) = match f.inst(v) {
-            Inst::Load(..) => (true, true),
-            Inst::Phi(_) => (false, address),
-            Inst::Icmp(..) | Inst::Fcmp(..) | Inst::Cast(..) | Inst::Copy(_) | Inst::Unary(..) => (true, address),
-            Inst::Bin(op, ..) => {
-                let bits = matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::LShr | BinOp::AShr);
-                (bits || address, address)
+        if ps.contains(&v) {
+            if under {
+                continue;
             }
-            _ => (false, address),
-        };
-        if under {
-            f.inst(v).for_each_arg(|a| work.push((a, address)));
+            return true;
         }
+        let own = kept.contains(&v);
+        let next = match f.inst(v) {
+            Inst::Phi(_) => continue,
+            Inst::Icmp(..) | Inst::Fcmp(..) | Inst::Cast(..) | Inst::Copy(_) => false,
+            Inst::Bin(BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::LShr | BinOp::AShr, ..) => under || own,
+            _ if under || own => continue,
+            Inst::Load(..) if here || f.value_type(v).is_float() => false,
+            inst if inst.is_pure() || matches!(inst, Inst::Bin(..)) => false,
+            _ => continue,
+        };
+        f.inst(v).for_each_arg(|a| work.push((a, next)));
     }
-    read.into_iter().map(|(v, _)| v).collect()
+    false
 }
 
 /// Splits every edge from a block with several successors to a block with
@@ -446,11 +486,9 @@ b2:
     fn the_copies_of_a_loop_go_before_its_branch_back() {
         let f = rotated("v6");
         assert_eq!(latch_copies(&f)[1], Some(Block(1)));
-        // The backends do not make them yet (`LATCH_COPIES`): the edge
-        // back is split as every other.
         let p = Prepared::new(&f);
-        assert_eq!(p.latch[1], None);
-        assert_eq!(p.func.blocks.len(), f.blocks.len() + 1, "the edge back is split");
+        assert_eq!(p.latch[1], Some(Block(1)));
+        assert_eq!(p.func.blocks.len(), f.blocks.len(), "the edge back is not split");
     }
 
     #[test]
@@ -523,10 +561,8 @@ b2:
     #[should_panic(expected = "read after the copies")]
     fn a_phi_already_copied_is_not_read() {
         let p = Prepared::new(&rotated("v6"));
-        // The block the edge back leaves: the loop itself, or the block
-        // the edge is split by.
-        let from = (1..p.func.blocks.len()).map(|b| Block(b as _)).find(|&b| !p.phi_moves(b, Block(1)).is_empty());
-        p.copied(from.expect("an edge back"), Block(1));
+        let early = p.copied(Block(1), Block(1), &[]);
+        assert_eq!((early.block, early.exit), (1, 2));
         p.read(Value(4));
         p.read(Value(3));
     }
@@ -557,5 +593,93 @@ b2:
         )
         .expect("the function parses");
         assert_eq!(latch_copies(&g)[1], None);
+    }
+
+    /// A loop of one block on a counter, `v4` its phi and `v6` its next
+    /// value: `made` is computed in it, `after` is what follows it.
+    fn loop_then(made: &str, after: &str) -> Option<Block> {
+        let f = parse::function(&format!(
+            "fn @f(ptr, i64, f64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v40:f64 = param 2
+  jump b1
+b1:
+  v4:i64 = phi [b0: v2], [b1: v6]
+  v5:i64 = phi [b0: v2], [b1: v7]
+  v8:f64 = phi [b0: v40], [b1: v9]
+{made}
+  v9:f64 = fadd v8, v40
+  v6:i64 = add v4, v3
+  v7:i64 = xor v5, v6
+  v10:i8 = icmp slt v6, v1
+  br v10, b1, b2
+b2:
+  jump b3
+b3:
+{after}
+}}
+"
+        ))
+        .unwrap_or_else(|e| panic!("{e}\n{made}\n{after}"));
+        ryvex_ir::verify::function(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+        latch_copies(&f)[1]
+    }
+
+    #[test]
+    fn what_a_loop_computes_from_a_phi_and_leaves_keeps_its_edge() {
+        // Each is read two blocks after the loop, where a backend may
+        // compute it.
+        for (made, after) in [
+            // A truncation, which may have the register of the phi.
+            ("  v11:i32 = trunc v4", "  v12:i64 = sext v11\n  ret v12"),
+            // A comparison made again at its branch, or at its choice.
+            ("  v11:i8 = icmp slt v4, v3", "  br v11, b4, b5\nb4:\n  ret v2\nb5:\n  ret v3"),
+            ("  v11:i8 = icmp slt v4, v3", "  v12:i64 = select v11, v2, v3\n  ret v12"),
+            ("  v11:i8 = fcmp olt v8, v40", "  v12:i64 = select v11, v2, v3\n  ret v12"),
+            // One of a row of comparisons.
+            (
+                "  v11:i8 = icmp slt v4, v3\n  v12:i8 = icmp ne v1, v3\n  v13:i8 = and v11, v12",
+                "  br v13, b4, b5\nb4:\n  ret v2\nb5:\n  ret v3",
+            ),
+            // The bit of a mask.
+            ("  v11:i64 = and v4, v3", "  br v11, b4, b5\nb4:\n  ret v2\nb5:\n  ret v3"),
+            // An address: base and index, or base and constant.
+            (
+                "  v11:i64 = bitcast v0\n  v12:i64 = add v11, v4\n  v13:ptr = bitcast v12",
+                "  v14:i64 = load v13\n  ret v14",
+            ),
+            // The bits of a float.
+            ("  v11:i64 = bitcast v8", "  ret v11"),
+            // An operation another one may take in, and a choice.
+            ("  v11:i64 = mul v4, v1", "  v12:i64 = add v11, v1\n  ret v12"),
+            ("  v11:i64 = select v1, v4, v3", "  ret v11"),
+        ] {
+            assert_eq!(loop_then(made, after), None, "{made}\n{after}");
+        }
+    }
+
+    #[test]
+    fn what_a_loop_leaves_in_registers_does_not_keep_its_edge() {
+        for (made, after) in [
+            ("", "  ret v2"),
+            // The next values, which the copies read: a sum, one of bits.
+            ("", "  ret v6"),
+            ("", "  v11:i64 = add v6, v7\n  ret v11"),
+            ("", "  v11:i32 = trunc v7\n  v12:i64 = sext v11\n  ret v12"),
+            // What is computed from them, and an address made of one.
+            ("  v11:i32 = trunc v2", "  v12:i64 = sext v11\n  ret v12"),
+            (
+                "",
+                "  v11:i64 = bitcast v0\n  v12:i64 = add v11, v6\n  v13:ptr = bitcast v12\n  v14:i64 = load v13\n  ret v14",
+            ),
+            // What the loop reads from memory, and a comparison of it.
+            ("  v11:i64 = load v0\n  v12:i8 = icmp slt v11, v3", "  v13:i64 = select v12, v2, v11\n  ret v13"),
+        ] {
+            assert_eq!(loop_then(made, after), Some(Block(1)), "{made}\n{after}");
+        }
     }
 }

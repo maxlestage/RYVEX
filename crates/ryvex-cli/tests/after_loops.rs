@@ -130,6 +130,11 @@ fn an_address_of_the_loop_read_by_a_load_after_it() {
 }
 
 #[test]
+fn what_the_last_turn_computed_read_two_blocks_after_it() {
+    check("values", include_str!("after_loops/values.ry-ir"), 81, Needs::Nothing);
+}
+
+#[test]
 fn a_step_that_only_fits_an_unsigned_number() {
     check("step", include_str!("after_loops/step.ry-ir"), 148, Needs::Nothing);
 }

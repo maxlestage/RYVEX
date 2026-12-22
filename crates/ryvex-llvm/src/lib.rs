@@ -99,6 +99,7 @@ mod abi;
 mod abi32;
 mod consts;
 mod contract;
+mod freeze;
 mod intrinsics;
 mod lexer;
 mod masked;
