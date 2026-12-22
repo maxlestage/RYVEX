@@ -36,7 +36,7 @@ use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
-use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -357,6 +357,28 @@ struct Lower<'a> {
     /// Whether the address of a symbol is read from the global offset
     /// table.
     through_got: &'a dyn Fn(&str) -> bool,
+    /// Whether the high half of each value is read ([`highs_read`]).
+    high_read: Vec<bool>,
+}
+
+/// For each `i64`, whether an instruction reads its high half: not where
+/// only truncations and system requests (which pass the low half of their
+/// arguments) read it. The high half of a system request's result or of
+/// an extension that nothing reads is not computed (`sar eax, 31` after
+/// `int 0x80`).
+fn highs_read(f: &Function) -> Vec<bool> {
+    let mut read = vec![false; f.insts.len()];
+    for d in &f.insts {
+        if !matches!(d.inst, I::Cast(CastOp::Trunc, _) | I::Sys(..)) {
+            d.inst.for_each_arg(|a| read[a.index()] = true);
+        }
+    }
+    for b in &f.blocks {
+        if let Some(a) = b.term.arg() {
+            read[a.index()] = true;
+        }
+    }
+    read
 }
 
 /// `integers` and `floats`: the registers of each the allocator has;
@@ -376,6 +398,7 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         reread: vec![],
+        high_read: highs_read(f),
     };
     // A load of a float of another block, read only by operations of
     // floats and comparisons that may read its bytes again (see
@@ -406,6 +429,26 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         {
             l.fused[c.index()] = true;
         }
+        // A word loaded only to be compared with a constant, or combined
+        // with one and stored back where it was, is the memory operand of
+        // the comparison or of the operation (`cmp dword [mem], imm`, `add
+        // dword [mem], imm`), as clang writes them.
+        let mut memory: Vec<(Value, Vec<Value>)> = vec![];
+        for (k, &v) in data.insts.iter().enumerate() {
+            let read = l.memory_operation(v, &data.insts[..k], &data.insts[k + 1..]);
+            for x in &read {
+                l.fused[x.index()] = true;
+            }
+            if !read.is_empty() {
+                memory.push((v, read));
+            }
+        }
+        // Those have their places where the instruction that reads them is.
+        let mark_read = |marks: &mut Marks, out: &[Inst], v: Value| {
+            for x in memory.iter().filter(|m| m.0 == v).flat_map(|m| &m.1) {
+                marks.mark(out, Origin::Inst(*x));
+            }
+        };
         // A load of a float read once, by an operation of floats of the
         // block after it, is the memory operand of that operation (`addsd
         // d, [mem]` after the copy of the first operand: the scalar
@@ -451,9 +494,15 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         }
         for &v in &data.insts {
             if !l.fused[v.index()] {
+                mark_read(&mut marks, &l.out, v);
                 marks.mark(&l.out, Origin::Inst(v));
                 l.inst(v);
             }
+        }
+        if let Term::Br(c, ..) = data.term
+            && l.fused[c.index()]
+        {
+            mark_read(&mut marks, &l.out, c);
         }
         marks.mark(&l.out, Origin::Term(b));
         l.term(b);
@@ -521,6 +570,59 @@ impl Lower<'_> {
             Some(a)
         } else {
             None
+        }
+    }
+
+    /// For a comparison or a store `v` of a word, the values it reads from
+    /// memory itself ([`Lower::memory_operand`]): a load of 4 bytes
+    /// compared with a constant (`cmp dword [mem], imm`), it alone reading
+    /// it; or the load and the operation of a store of the sum, the
+    /// difference or the bits of that load and of a constant, to where it
+    /// was loaded (`add dword [mem], imm`), each read once. Nothing between
+    /// the load and its reader touches memory (`before`, and `after` it
+    /// until the branch of the block where that compares); none is a
+    /// signed comparison of a narrower type, which compares the sign
+    /// extended.
+    fn memory_operation(&self, v: Value, before: &[Value], after: &[Value]) -> Vec<Value> {
+        let f = &self.p.func;
+        let word = |x: Value| matches!(f.ty(x), Some(Type::I32 | Type::Ptr));
+        let once = |x: Value| self.p.uses[x.index()] == 1 && !self.fused[x.index()];
+        let near = |x: Value| {
+            before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(|&y| self.pure(y)))
+        };
+        match *f.inst(v) {
+            I::Icmp(_, a, b) if word(a) => {
+                let x = if self.konst(b).is_some() { a } else { b };
+                let k = if x == a { b } else { a };
+                let branched = self.fused[v.index()];
+                let ok = matches!(f.inst(x), I::Load(..))
+                    && self.imm(k).is_some()
+                    && once(x)
+                    && near(x)
+                    && (!branched || after.iter().all(|&y| self.pure(y)));
+                if ok { vec![x] } else { vec![] }
+            }
+            I::Store(y, a, off) if word(y) && once(y) && near(y) => {
+                let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), p, q, _) = *f.inst(y)
+                else {
+                    return vec![];
+                };
+                let (x, k) = if self.imm(q).is_some() { (p, q) } else { (q, p) };
+                let loaded = matches!(*f.inst(x), I::Load(b, o) if b == a && o == off);
+                let ordered = x == p || op != BinOp::Sub;
+                if loaded && ordered && self.imm(k).is_some() && once(x) && near(x) { vec![x, y] } else { vec![] }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The load of the address `base + off` that a comparison or a store
+    /// reads from memory ([`Lower::memory_operation`]): its register and
+    /// its offset.
+    fn memory_operand(&mut self, x: Value) -> Option<(Reg, i32)> {
+        match *self.p.func.inst(x) {
+            I::Load(a, off) if self.fused[x.index()] && !self.reread[x.index()] => Some((self.reg(a), off)),
+            _ => None,
         }
     }
 
@@ -1216,6 +1318,21 @@ impl Lower<'_> {
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
                 let base = self.reg(a);
+                // The operation on the word loaded there ([`Lower::memory_operation`]).
+                if self.fused[x.index()]
+                    && let I::Bin(op, p, q, _) = *self.p.func.inst(x)
+                {
+                    let k = if self.memory_operand(p).is_some() { q } else { p };
+                    let imm = self.imm(k).expect("a constant");
+                    let op = match op {
+                        BinOp::Add => Alu::Add,
+                        BinOp::Sub => Alu::Sub,
+                        BinOp::And => Alu::And,
+                        BinOp::Or => Alu::Or,
+                        _ => Alu::Xor,
+                    };
+                    return self.e(Inst::AluMemImm { op, base, off, imm });
+                }
                 match tx {
                     Type::I64 => {
                         let (lo, hi) = self.pair(x);
@@ -1303,8 +1420,10 @@ impl Lower<'_> {
         }
         let (lo, hi) = self.pair(v);
         self.mov(lo, Reg::phys(EAX));
-        self.mov(hi, lo);
-        self.e(Inst::ShiftImm { op: Shift::Sar, dst: hi, imm: 31 });
+        if self.high_read[v.index()] {
+            self.mov(hi, lo);
+            self.e(Inst::ShiftImm { op: Shift::Sar, dst: hi, imm: 31 });
+        }
     }
 
     /// Compares `a` and `b` for `c`: the condition of the flags that holds
@@ -1337,6 +1456,10 @@ impl Lower<'_> {
                     self.e(Inst::Alu { op: Alu::Cmp, dst: xa, src: xb })
                 }
             }
+            return icc(c);
+        }
+        if let (Some((base, off)), Some(imm)) = (self.memory_operand(a), self.imm(b)) {
+            self.e(Inst::AluMemImm { op: Alu::Cmp, base, off, imm });
             return icc(c);
         }
         let ra = self.reg(a);
@@ -1810,7 +1933,9 @@ impl Lower<'_> {
                 if to == Type::I64 {
                     let (dl, dh) = self.pair(v);
                     self.mov(dl, ra);
-                    self.e(Inst::MovImm { dst: dh, imm: 0 });
+                    if self.high_read[v.index()] {
+                        self.e(Inst::MovImm { dst: dh, imm: 0 });
+                    }
                 } else {
                     let d = self.reg(v);
                     self.mov(d, ra)
@@ -1821,8 +1946,10 @@ impl Lower<'_> {
                 if to == Type::I64 {
                     let (dl, dh) = self.pair(v);
                     self.e(Inst::Ext { signed: true, from: size_of(from), dst: dl, src: ra });
-                    self.mov(dh, dl);
-                    self.e(Inst::ShiftImm { op: Shift::Sar, dst: dh, imm: 31 });
+                    if self.high_read[v.index()] {
+                        self.mov(dh, dl);
+                        self.e(Inst::ShiftImm { op: Shift::Sar, dst: dh, imm: 31 });
+                    }
                 } else {
                     let d = self.reg(v);
                     self.e(Inst::Ext { signed: true, from: size_of(from), dst: d, src: ra });

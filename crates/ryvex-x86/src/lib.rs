@@ -110,6 +110,13 @@
 //! code computes such an address from ebx where it is read (`lea eax, [ebx
 //! + str@GOTOFF]`), as clang does.
 //!
+//! A word of memory that is only compared with a constant, or combined with
+//! one and stored back where it was, is the memory operand of the
+//! comparison or of the operation, `cmp dword [eax + 4], 10` and `add dword
+//! [counter], 1` ([`lower`]), and so is a value of a spill slot read into a
+//! register of the allocator for that alone, `add dword [esp + 16], 1`
+//! ([`inst::memory_immediates`]).
+//!
 //! # Thread-local variables
 //!
 //! Those of ELF (Android from API level 29) are reached through the
@@ -269,6 +276,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     immediates(&mut lowered.code.blocks, pic);
     let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
+    memory_immediates(&mut lowered.code.blocks, &regs.scratch(Class::Int));
     zeros_by_xor(&mut lowered.code.blocks);
     let saved: Vec<u8> = CALLEE_SAVED
         .iter()
@@ -906,6 +914,65 @@ b4:
             lea_end.clone().any(|o| code[o - 3] == 0x8d && code[o - 2] & 0xc7 == 0x84 && code[o - 1] & 7 == EBX),
             "{code:02x?}"
         );
+    }
+
+    /// A word of memory combined with a constant where it is, or compared
+    /// with one, as clang -m32 writes them: `add dword [r], 5`, `sub dword
+    /// [counter], 2`, `cmp dword [r + 4], 10`; a value in a spill slot the
+    /// same way (`add dword [esp + 16], 1`). Not where the word loaded is
+    /// read again, nor across a store.
+    #[test]
+    fn operations_on_words_of_memory() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(ptr, i32) -> i32 {\nb0:\n  v0:ptr = param 0\n  v1:i32 = param 1\n  v2:i32 = load v0\n  \
+             v3:i32 = iconst 5\n  v4:i32 = add v2, v3\n  store v4, v0\n  v5:ptr = addr @counter\n  \
+             v6:i32 = load v5\n  v7:i32 = iconst 2\n  v8:i32 = sub v6, v7\n  store v8, v5\n  \
+             v9:i32 = load v0+4\n  v10:i32 = iconst 10\n  v11:i8 = icmp slt v9, v10\n  br v11, b1, b2\n\
+             b1:\n  v12:i32 = load v0+8\n  store v1, v0+8\n  v13:i8 = icmp eq v12, v10\n  br v13, b2, b3\n\
+             b2:\n  ret v1\nb3:\n  v14:i32 = load v0+12\n  v15:i32 = add v14, v3\n  store v15, v0+12\n  \
+             ret v14\n}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, _) = compile(&f, false, &|_| false).unwrap();
+        let code = &compiled.code;
+        // add dword [r], 5: 83 /0 of a register without displacement.
+        assert!(code.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0x00 && w[2] == 5), "{code:02x?}");
+        // sub dword [counter], 2.
+        let counter = compiled.relocs.iter().find(|r| r.symbol == "counter").expect("counter").offset as usize;
+        assert_eq!(code[counter - 2..counter], [0x83, 0x2d], "{code:02x?}");
+        assert_eq!(code[counter + 4], 2);
+        // cmp dword [r + 4], 10; the word read again is loaded, and so is
+        // the one compared after a store to it.
+        assert_eq!(code.windows(4).filter(|w| w[0] == 0x83 && w[1] & 0xf8 == 0x78 && w[3] == 10).count(), 1);
+        assert_eq!(code.windows(3).filter(|w| w[0] == 0x83 && w[1] & 0xf8 == 0x40 && w[2] == 12).count(), 0);
+        // Spill slots: eight counters of a loop that calls, more than the
+        // registers that calls keep.
+        let mut text =
+            String::from("fn @g(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = iconst 0\n  jump b1\nb1:\n");
+        for i in 1..=8 {
+            text += &format!("  v{}:i32 = phi [b0: v1], [b1: v{}]\n", 10 + i, 30 + i);
+        }
+        text += "  call @h()\n";
+        for i in 1..=8 {
+            text += &format!("  v{}:i32 = iconst {i}\n  v{}:i32 = add v{}, v{}\n", 20 + i, 30 + i, 10 + i, 20 + i);
+        }
+        text += "  v40:i8 = icmp slt v31, v0\n  br v40, b1, b2\nb2:\n  v41:i32 = xor v31, v32\n";
+        for i in 3..=8 {
+            text += &format!("  v{}:i32 = xor v{}, v{}\n", 39 + i, 38 + i, 30 + i);
+        }
+        text += "  ret v47\n}";
+        let g = ryvex_ir::parse::function(&text).unwrap();
+        ryvex_ir::verify::function(&g).unwrap();
+        let (compiled, _) = compile(&g, false, &|_| false).unwrap();
+        let code = &compiled.code;
+        // add dword [esp + disp], k; no `mov esi, [esp + disp]; add esi, k`.
+        assert!(code.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xc7 == 0x84 && w[2] == 0x24), "{code:02x?}");
+        let reloaded = |w: &[u8]| {
+            w[..3] == [0x8b, 0x74, 0x24] && w[4..6] == [0x83, 0xc6]
+                || w[..3] == [0x8b, 0xb4, 0x24] && w[7..9] == [0x83, 0xc6]
+        };
+        assert!(!code.windows(9).any(reloaded), "{code:02x?}");
     }
 
     /// A system call whose argument is the address of a symbol, in

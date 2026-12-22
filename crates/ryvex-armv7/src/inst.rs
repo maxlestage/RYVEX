@@ -475,6 +475,17 @@ pub enum Inst {
         base: Reg,
         off: i32,
     },
+    /// A float constant, by its bits (those of an `f32` in the low 32):
+    /// `vmov.f64` or `vmov.f32` of the 8 bits VFPv3 holds ([`vfp_imm`]);
+    /// else, in A32, `vldr` from the pool of constants after the code of
+    /// the function ([`Asm::finish`]). Thumb-2 has only the first (a
+    /// function of Thumb code is aligned to 2 bytes, a pool of words would
+    /// not be: [`crate::lower`] makes the others of integers there).
+    FConst {
+        double: bool,
+        dst: Reg,
+        bits: u64,
+    },
     /// A copy of a whole `d` register.
     FMov {
         dst: Reg,
@@ -626,6 +637,7 @@ impl MachInst for Inst {
                 f(base, Use)
             }
             Inst::LoadImm { dst, .. }
+            | Inst::FConst { dst, .. }
             | Inst::SetCond { dst, .. }
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
@@ -684,12 +696,13 @@ impl MachInst for Inst {
     /// fewer than computing it again.
     fn remat(&self) -> Option<Inst> {
         let frame = matches!(self, Inst::LeaFrame { .. }) && !ryvex_codegen::thumb::current();
-        (matches!(self, Inst::LoadImm { .. }) || frame).then(|| self.clone())
+        (matches!(self, Inst::LoadImm { .. } | Inst::FConst { .. }) || frame).then(|| self.clone())
     }
 
-    /// `mov` or `mvn` of 8 bits, alone in A32 and in Thumb-2.
+    /// `mov` or `mvn` of 8 bits, alone in A32 and in Thumb-2; a float
+    /// constant (`vmov` or `vldr`).
     fn remat_single(&self) -> bool {
-        matches!(*self, Inst::LoadImm { imm, .. } if imm < 256 || !imm < 256)
+        matches!(*self, Inst::LoadImm { imm, .. } if imm < 256 || !imm < 256) || matches!(self, Inst::FConst { .. })
     }
 
     fn clobbers(&self) -> u128 {
@@ -834,6 +847,26 @@ pub fn imm_fits(x: u32) -> Option<u32> {
     })
 }
 
+/// The 8 bits `abcdefgh` of `vmov.f64` or `vmov.f32` (VFPv3) that make
+/// the float of bits `x` (an `f32` in the low 32), if they can: the sign
+/// `a`, an exponent of -3 to 4 (`NOT(b)`, `b` repeated, `cd`), 4 bits of
+/// mantissa (`efgh`), the others zero. Not 0.0, whose exponent is none of
+/// those.
+pub fn vfp_imm(double: bool, x: u64) -> Option<u32> {
+    // The bits below the mantissa that is held, and the place of `b`.
+    let (zeros, b_at, repeats) = if double { (48, 54, 8) } else { (19, 25, 5) };
+    let top = if double { 63 } else { 31 };
+    if (!double && x >> 32 != 0) || x & ((1 << zeros) - 1) != 0 {
+        return None;
+    }
+    let b = (x >> b_at) & 1;
+    let ones = (1 << repeats) - 1;
+    if (x >> b_at) & ones != b * ones || (x >> (top - 1)) & 1 == b {
+        return None;
+    }
+    Some((((x >> top) << 7) | (b << 6) | ((x >> zeros) & 0x3f)) as u32)
+}
+
 /// The bits of `x` as constants an instruction holds, each 8 bits at an
 /// even position, from the lowest.
 fn byte_chunks(mut x: u32) -> Vec<u32> {
@@ -947,6 +980,15 @@ pub struct Asm {
     /// The version of the architecture the code is for
     /// ([`ryvex_codegen::arm`]): what it has of ARMv7.
     pub level: Level,
+    /// A32: the `vldr` of the pool of constants after the code
+    /// ([`Inst::FConst`]): where each is, the bits it reads and whether
+    /// they are those of an `f64`.
+    pool: Vec<(usize, u64, bool)>,
+    /// The constants of the pool, by their order in the code, that are
+    /// written in it instead ([`Asm::pool_misses`]).
+    pub far: Vec<usize>,
+    /// How many constants of the pool have been emitted.
+    constants: usize,
 }
 
 impl Asm {
@@ -962,6 +1004,9 @@ impl Asm {
             cfi: vec![],
             calls: vec![],
             level: ryvex_codegen::arm::current().level,
+            pool: vec![],
+            far: vec![],
+            constants: 0,
         }
     }
 
@@ -1624,6 +1669,7 @@ impl Asm {
             }
             Inst::FLoad { double, dst, base, off } => self.vmem(*double, true, r(dst), r(base), *off),
             Inst::FStore { double, src, base, off } => self.vmem(*double, false, r(src), r(base), *off),
+            Inst::FConst { double, dst, bits } => self.fconst(*double, r(dst), *bits),
             Inst::FMov { dst, src } => self.fmov(Cond::Al, r(dst), r(src)),
             Inst::FMovCond { cond, dst, src } => self.fmov(*cond, r(dst), r(src)),
             Inst::FCmp { double, a, b } => {
@@ -1678,11 +1724,92 @@ impl Asm {
         }
     }
 
-    /// The offsets of the branches to blocks. A `b` reaches 32 MiB either
-    /// way: a function larger than that is refused.
+    /// A float constant ([`Inst::FConst`]): `vmov` of its 8 bits where
+    /// VFPv3 holds them; else `vldr` of a word or two of the pool after the
+    /// code, whose offset [`Asm::finish`] writes. One the pool is too far
+    /// for ([`Asm::far`]) is read from the words right after the `vldr`,
+    /// which a `b` passes over.
+    fn fconst(&mut self, double: bool, d: u8, bits: u64) {
+        if self.level.has_v7()
+            && let Some(imm) = vfp_imm(double, bits)
+        {
+            let (vd, dd) = if double { dreg(d) } else { sreg(low(d)) };
+            let size = if double { 0xb00 } else { 0xa00 };
+            return self.vfp(0xeeb0_0000 | size | (dd << 22) | ((imm >> 4) << 16) | (vd << 12) | (imm & 15));
+        }
+        assert!(!self.thumb, "a float constant of the pool in Thumb-2");
+        let k = self.constants;
+        self.constants += 1;
+        if !self.far.contains(&k) {
+            self.pool.push((self.code.len(), bits, double));
+            return self.vmem(double, true, d, PC, 0);
+        }
+        // `vldr` reads pc plus 8: the word after the `b`, which goes on
+        // after the words.
+        self.vmem(double, true, d, PC, 0);
+        self.word(0xea00_0000 | double as u32);
+        self.word(bits as u32);
+        if double {
+            self.word((bits >> 32) as u32);
+        }
+    }
+
+    /// The pool of constants after the code: each `f64` once, then each
+    /// `f32` once, a word or two each; with the offset of each from the
+    /// code.
+    fn pool_layout(&self) -> Vec<((u64, bool), usize)> {
+        let mut layout: Vec<((u64, bool), usize)> = vec![];
+        let mut at = self.code.len();
+        for double in [true, false] {
+            for &(_, bits, d) in &self.pool {
+                if d == double && !layout.iter().any(|e| e.0 == (bits, d)) {
+                    layout.push(((bits, d), at));
+                    at += if d { 8 } else { 4 };
+                }
+            }
+        }
+        layout
+    }
+
+    /// The constants of the pool, by their order in the code, whose `vldr`
+    /// does not reach their place after the code (1020 bytes from its
+    /// address plus 8): to write again with them in [`Asm::far`].
+    pub fn pool_misses(&self) -> Vec<usize> {
+        let layout = self.pool_layout();
+        let near: Vec<usize> = (0..self.constants).filter(|k| !self.far.contains(k)).collect();
+        (self.pool.iter().zip(near))
+            .filter(|((at, bits, d), _)| {
+                let place = layout.iter().find(|e| e.0 == (*bits, *d)).expect("in the pool").1;
+                !vmem_fits(place as i32 - (*at as i32 + 8))
+            })
+            .map(|(_, k)| k)
+            .collect()
+    }
+
+    /// The offsets of the branches to blocks, then the pool of constants
+    /// after the code ([`Inst::FConst`]). A `b` reaches 32 MiB either way:
+    /// a function larger than that is refused.
     pub fn finish(&mut self) -> Result<(), String> {
         if self.thumb {
             return self.t_finish();
+        }
+        let layout = self.pool_layout();
+        for (at, bits, d) in std::mem::take(&mut self.pool) {
+            let place = layout.iter().find(|e| e.0 == (bits, d)).expect("in the pool").1;
+            let rel = place as i32 - (at as i32 + 8);
+            if !vmem_fits(rel) {
+                return Err(format!("a constant {rel} bytes from its vldr"));
+            }
+            // The offset of the `vldr` written with 0, upwards.
+            let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
+            let w = if rel < 0 { w & !(1 << 23) } else { w };
+            self.patch(at, w | (rel.unsigned_abs() >> 2));
+        }
+        for &((bits, d), _) in &layout {
+            self.word(bits as u32);
+            if d {
+                self.word((bits >> 32) as u32);
+            }
         }
         for i in 0..self.fixups.len() {
             let Fixup { at, target, .. } = self.fixups[i];
@@ -1816,6 +1943,60 @@ mod tests {
         let mut asm = Asm::new(1);
         asm.clear_low(3, 12);
         assert_eq!(words(&asm.code), [0xe7cb_301f]); // bfc r3, #0, #12
+    }
+
+    /// The float constants: `vmov` of the 8 bits of VFPv3 (as llvm-mc
+    /// encodes them), else `vldr` from the pool after the code, each
+    /// constant once, or from the words after a `b` where the pool is
+    /// too far.
+    #[test]
+    fn float_constants() {
+        assert_eq!(vfp_imm(true, 0.5f64.to_bits()), Some(0x60));
+        assert_eq!(vfp_imm(true, (-2.0f64).to_bits()), Some(0x80));
+        assert_eq!(vfp_imm(false, u64::from(31.0f32.to_bits())), Some(0x3f));
+        assert_eq!(vfp_imm(false, u64::from(0.125f32.to_bits())), Some(0x40));
+        for x in [0.0, -0.0, 0.1, 32.5, 0.0625 * 1.0625 / 2.0, f64::INFINITY, f64::NAN, 1e300] {
+            assert_eq!(vfp_imm(true, x.to_bits()), None, "{x}");
+            assert_eq!(vfp_imm(false, u64::from((x as f32).to_bits())), None, "{x}");
+        }
+        // Every value of the 8 bits, and only them, as the ARM ARM
+        // expands them (VFPExpandImm).
+        let mut held = 0;
+        for x in -64..=64 {
+            for k in 16..32 {
+                let v = f64::from(k) * 2f64.powi(x) / 16.0;
+                let found = vfp_imm(true, v.to_bits()).is_some();
+                assert_eq!(found, (-3..=4).contains(&x), "{v}");
+                assert_eq!(vfp_imm(false, u64::from((v as f32).to_bits())).is_some(), found, "{v}");
+                held += found as u32;
+            }
+        }
+        assert_eq!(held, 128);
+        let d = |n| reg(D0 + n);
+        assert_eq!(one(Inst::FConst { double: true, dst: d(0), bits: 0.5f64.to_bits() }), [0xeeb6_0b00]); // vmov.f64 d0, #0.5
+        assert_eq!(one(Inst::FConst { double: true, dst: d(13), bits: (-2.0f64).to_bits() }), [0xeeb8_db00]);
+        assert_eq!(one(Inst::FConst { double: false, dst: d(13), bits: 31.0f32.to_bits().into() }), [0xeeb3_da0f]); // vmov.f32 s26, #31.0
+        // vldr d3, [pc, #8]; vldr s4, [pc, #12]; vldr d1, [pc]; bx lr; then
+        // 0.1 and 0.1f.
+        let tenth = 0.1f64.to_bits();
+        let mut asm = Asm::new(1);
+        asm.emit(&Inst::FConst { double: true, dst: d(3), bits: tenth }, &frame(), None);
+        asm.emit(&Inst::FConst { double: false, dst: d(2), bits: 0.1f32.to_bits().into() }, &frame(), None);
+        asm.emit(&Inst::FConst { double: true, dst: d(1), bits: tenth }, &frame(), None);
+        asm.word(BX_LR);
+        assert!(asm.pool_misses().is_empty());
+        asm.finish().unwrap();
+        let pool = [tenth as u32, (tenth >> 32) as u32, 0.1f32.to_bits()];
+        assert_eq!(words(&asm.code), [[0xed9f_3b02, 0xed9f_2a03, 0xed9f_1b00, BX_LR].as_slice(), &pool].concat());
+        // Too far: vldr d3, [pc]; b .+16; the words.
+        let mut asm = Asm::new(1);
+        asm.emit(&Inst::FConst { double: true, dst: d(3), bits: tenth }, &frame(), None);
+        (0..300).for_each(|_| asm.word(BX_LR));
+        assert_eq!(asm.pool_misses(), [0]);
+        let mut asm = Asm::new(1);
+        asm.far = vec![0];
+        asm.emit(&Inst::FConst { double: true, dst: d(3), bits: tenth }, &frame(), None);
+        assert_eq!(words(&asm.code), [0xed9f_3b00, 0xea00_0001, tenth as u32, (tenth >> 32) as u32]);
     }
 
     /// Constants: `mov`, `mvn`, `movw` and `movt`; additions of any size.

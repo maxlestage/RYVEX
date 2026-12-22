@@ -1622,7 +1622,7 @@ fn floats_in_memory_and_accumulated_products() {
     writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
     // The instructions: `vmla`, `vmls` or `vnmls` for each product read
     // once, `vldr` for the aligned loads (those at 1024 and beyond from an
-    // address computed).
+    // address computed; not those of the constants, from pc).
     use ryvex_codegen::Backend;
     let obj = ryvex_armv7::Armv7.compile(&parse::module(&text).unwrap()).unwrap();
     let words = |name: &str| -> Vec<u32> {
@@ -1632,7 +1632,8 @@ fn floats_in_memory_and_accumulated_products() {
     let accumulated = |w: &u32| w & 0x0fa0_0e10 == 0x0e00_0a00;
     assert_eq!(words("acc_f64").iter().filter(|w| accumulated(w)).count(), 5);
     assert_eq!(words("acc_f32").iter().filter(|w| accumulated(w)).count(), 5);
-    let vldr = words("memory").iter().filter(|&&w| w & 0x0f30_0e00 == 0x0d10_0a00).count();
+    let vldr =
+        words("memory").iter().filter(|&&w| w & 0x0f30_0e00 == 0x0d10_0a00 && w & 0x000f_0000 != 0x000f_0000).count();
     assert_eq!(vldr, 2 * 7, "the aligned loads");
     check("float-memory", &text);
 }

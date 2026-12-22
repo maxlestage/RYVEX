@@ -37,8 +37,12 @@
 //! ARMv6, `uxtb`, `sxth`... as `and` and shifts, and multiplications whose
 //! result is not the register they read first; on ARMv4T, a call through a
 //! register as `mov lr, pc` and `bx`, a return as a `pop` into lr and `bx
-//! lr`. VFPv2 computes the floats from ARMv6 on, as VFPv3 does (the code
-//! uses nothing VFPv3 added). Without VFP (ARMv5, ARMv4T, `-mfloat-abi=soft`)
+//! lr`. VFPv2 computes the floats from ARMv6 on, as VFPv3 does; of what
+//! VFPv3 added, the code uses only the float constants of `vmov.f64` and
+//! `vmov.f32`, on ARMv7-A, whose unit of floats is VFPv3 (as the build
+//! attributes say, whatever `-mfpu=` names): before ARMv7, those constants
+//! are read from the pool after the function too ([`inst::Inst::FConst`]).
+//! Without VFP (ARMv5, ARMv4T, `-mfloat-abi=soft`)
 //! the function is rewritten first ([`soft`]): its floats are integers, their
 //! operations calls of the run-time ABI of ARM, its divisions of 32 bits
 //! calls of functions the backend adds; [`aeabi`] then has the functions of
@@ -419,7 +423,20 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
         let sizes = write(Asm::thumb(blocks.len(), vec![]), &mut Recorder::new()).shortened();
         write(Asm::thumb(blocks.len(), sizes), &mut map)
     } else {
-        write(Asm::new(blocks.len()), &mut map)
+        // A32 is written again while a float constant does not reach the
+        // pool after the code: those that do not are in the code.
+        let mut far = vec![];
+        loop {
+            let mut asm = Asm::new(blocks.len());
+            asm.far = far.clone();
+            let asm = write(asm, &mut map);
+            let misses = asm.pool_misses();
+            if misses.is_empty() {
+                break asm;
+            }
+            far.extend(misses);
+            map = Recorder::new();
+        }
     };
     asm.finish().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
     // The values are in their registers, or in their spill slots, found
@@ -559,6 +576,7 @@ fn forwarded(blocks: &mut [regalloc::VBlock<Inst>]) {
                 | Inst::FLoad { .. }
                 | Inst::FUn { .. }
                 | Inst::FMov { .. }
+                | Inst::FConst { .. }
                 | Inst::FMovCond { .. }
                 | Inst::FCmp { .. }
                 | Inst::CvtFF { .. }
@@ -1367,6 +1385,25 @@ b4:
         }
         let code = words("armv7-a+vfp");
         assert_eq!(code.iter().filter(|&&w| whole(w)).count(), 4, "{code:08x?}");
+    }
+
+    /// A comparison read by two branches and a select is made again before
+    /// each of them, as clang does: no 0 or 1 of it, compared with 0.
+    #[test]
+    fn comparisons_read_by_branches() {
+        let text = "fn @f(i32, i32, f64) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  \
+                    v2:f64 = param 2\n  v3:i8 = icmp slt v0, v1\n  br v3, b1, b2\nb1:\n  call @g()\n  \
+                    br v3, b2, b3\nb2:\n  v4:i8 = fcmp olt v2, v2\n  v5:i32 = select v4, v0, v1\n  ret v5\n\
+                    b3:\n  v6:i32 = select v3, v0, v1\n  ret v6\n}\n\nfn @g() {\nb0:\n  ret\n}";
+        let m = ryvex_ir::parse::module(text).unwrap();
+        let f = compile_function(&m.functions[0]).unwrap();
+        let words: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // cmp r, r before each branch and the select; one vcmp.
+        assert_eq!(words.iter().filter(|&&w| w & 0xfff0_fff0 == 0xe150_0000).count(), 3);
+        assert_eq!(words.iter().filter(|&&w| w & 0xffbf_0fd0 == 0xeeb4_0b40).count(), 1);
+        // No `mov<cond> r, #1`, no `cmp r, #0`.
+        assert!(!words.iter().any(|&w| w >> 28 != 0xe && w & 0x0fff_0fff == 0x03a0_0001), "{words:x?}");
+        assert!(!words.iter().any(|&w| w & 0xfff0_ffff == 0xe350_0000), "{words:x?}");
     }
 
     /// The prologue and the epilogue: none for a function that calls

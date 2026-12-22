@@ -35,6 +35,15 @@
 //! `vmls` or `vnmls`, which round the product before the sum as `vmul` and
 //! `vadd` do, as clang writes them for VFPv3.
 //!
+//! A comparison that only branches and selects read, in its block or in
+//! others, is made again before each of them (`Lower::fuse_comparisons`),
+//! as clang does: the flags of a comparison are read in the block that
+//! sets them, never kept as a 0 or a 1 compared again with 0. A float
+//! constant is `vmov` of 8 bits where VFPv3 holds it, else in A32 `vldr`
+//! from the pool after the function ([`Inst::FConst`]); in Thumb-2, whose
+//! functions are aligned to 2 bytes only, the others are made of the
+//! integers of their bits.
+//!
 //! The AAPCS-VFP convention: integers in r0 to r3, an `i64` in an even pair
 //! (r0:r1 or r2:r3) or on the stack aligned to 8, never split; an `f32` in
 //! the first free `s` register of s0 to s15 (filling a hole left by an
@@ -263,6 +272,9 @@ struct Lower<'a> {
     thumb: bool,
     /// The processor has VFP, which divides integers ([`Lower::div32`]).
     vfp: bool,
+    /// It has VFPv3 (ARMv7-A with VFP), whose `vmov` holds some float
+    /// constants ([`vfp_imm`]).
+    vfp3: bool,
     /// The loads and stores of a slot reach it from fp or sp
     /// ([`Lower::frame_slot`]); not in Thumb-2 in a frame of more than
     /// [`NEAR_SLOTS`] bytes of slots, where most of them are beyond the
@@ -293,6 +305,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         soft,
         thumb,
         vfp: ryvex_codegen::arm::current().vfp,
+        vfp3: ryvex_codegen::arm::current().vfp && ryvex_codegen::arm::current().level.has_v7(),
         slot_access: true,
     };
     if thumb {
@@ -303,19 +316,13 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         l.slot_access = slots.sum::<u64>() <= NEAR_SLOTS;
     }
     l.fold_addresses();
+    l.fuse_comparisons();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
         if bi == 0 {
             l.params();
         }
         let data = f.block(b);
-        if let Term::Br(c, ..) = data.term
-            && let I::Icmp(..) = f.inst(c)
-            && p.uses[c.index()] == 1
-            && data.insts.contains(&c)
-        {
-            l.fused[c.index()] = true;
-        }
         // A truncation stored: the store takes the wider register.
         for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 32) {
             l.fused[x.index()] = true;
@@ -323,13 +330,25 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         l.fuse_products(&data.insts);
         for &v in &data.insts {
             if !l.fused[v.index()] {
-                // A product accumulated has its place where its sum is.
+                // A product accumulated has its place where its sum is, a
+                // comparison made again where its select is.
                 if let Some((m, ..)) = l.products[v.index()] {
                     marks.mark(&l.out, Origin::Inst(m));
+                }
+                if let I::Select(c, ..) = *f.inst(v)
+                    && l.fused[c.index()]
+                {
+                    marks.mark(&l.out, Origin::Inst(c));
                 }
                 marks.mark(&l.out, Origin::Inst(v));
                 l.inst(v);
             }
+        }
+        // And where its branch is.
+        if let Term::Br(c, ..) = data.term
+            && l.fused[c.index()]
+        {
+            marks.mark(&l.out, Origin::Inst(c));
         }
         marks.mark(&l.out, Origin::Term(b));
         l.term(b);
@@ -369,6 +388,7 @@ fn pure(inst: &Inst) -> bool {
             | Inst::FAlu { .. }
             | Inst::FUn { .. }
             | Inst::FMov { .. }
+            | Inst::FConst { .. }
             | Inst::CvtFF { .. }
             | Inst::CvtIF { .. }
             | Inst::CvtFI { .. }
@@ -1127,13 +1147,20 @@ impl Lower<'_> {
                 }
             }
             I::Fconst(x) => {
+                // `vmov` of 8 bits, or in A32 `vldr` from the pool after
+                // the code, as clang has them; in Thumb-2 the others from
+                // the integers of their bits.
                 let d = self.reg(v);
-                if t == Some(Type::F64) {
-                    let bits = x.to_bits();
-                    let (lo, hi) = (self.const_reg(bits as u32), self.const_reg((bits >> 32) as u32));
+                let double = t == Some(Type::F64);
+                let bits = if double { x.to_bits() } else { u64::from((x as f32).to_bits()) };
+                if !self.thumb || (self.vfp3 && vfp_imm(double, bits).is_some()) {
+                    self.e(Inst::FConst { double, dst: d, bits })
+                } else if double {
+                    let lo = self.const_reg(bits as u32);
+                    let hi = if bits as u32 == (bits >> 32) as u32 { lo } else { self.const_reg((bits >> 32) as u32) };
                     self.e(Inst::MovIF64 { dst: d, lo, hi })
                 } else {
-                    let src = self.const_reg((x as f32).to_bits());
+                    let src = self.const_reg(bits as u32);
                     self.e(Inst::MovIF { dst: d, src })
                 }
             }
@@ -1157,18 +1184,7 @@ impl Lower<'_> {
                 self.set_cond(d, cond)
             }
             I::Fcmp(c, a, b) => {
-                let double = self.ty(a) == Type::F64;
-                let (ra, rb) = (self.reg(a), self.reg(b));
-                self.e(Inst::FCmp { double, a: ra, b: rb });
-                // An unordered comparison sets C and V: false but for `ne`.
-                let cond = match c {
-                    FCond::Eq => Cond::Eq,
-                    FCond::Ne => Cond::Ne,
-                    FCond::Lt => Cond::Mi,
-                    FCond::Le => Cond::Ls,
-                    FCond::Gt => Cond::Gt,
-                    FCond::Ge => Cond::Ge,
-                };
+                let cond = self.fcompare(c, a, b);
                 let d = self.reg(v);
                 self.set_cond(d, cond)
             }
@@ -1455,6 +1471,68 @@ impl Lower<'_> {
         }
     }
 
+    /// The comparisons whose every read is the condition of a branch or of
+    /// a select, in their block or another: not computed where they are
+    /// ([`Lower::fused`]), but before each instruction that reads them, as
+    /// clang compares again in each block that branches on a comparison
+    /// (`cmp; blt` where a 0 or a 1 would be made, kept, then compared
+    /// with 0). Their operands are values that live on until there.
+    fn fuse_comparisons(&mut self) {
+        let f = &self.p.func;
+        let mut conditions = vec![0u32; f.insts.len()];
+        for &b in &self.p.order {
+            let data = f.block(b);
+            if let Term::Br(c, ..) = data.term {
+                conditions[c.index()] += 1;
+            }
+            for &v in &data.insts {
+                if let I::Select(c, a, b) = *f.inst(v)
+                    && a != c
+                    && b != c
+                {
+                    conditions[c.index()] += 1;
+                }
+            }
+        }
+        for (i, &n) in conditions.iter().enumerate() {
+            if n > 0 && n == self.p.uses[i] && matches!(f.insts[i].inst, I::Icmp(..) | I::Fcmp(..)) {
+                self.fused[i] = true;
+            }
+        }
+    }
+
+    /// Sets the flags for the condition `c`; the condition to read them
+    /// with: those of the comparison itself where it is not computed
+    /// ([`Lower::fuse_comparisons`]), else `c != 0`.
+    fn condition(&mut self, c: Value) -> Cond {
+        if self.fused[c.index()] {
+            match self.p.func.inst(c).clone() {
+                I::Icmp(cond, a, b) => return self.compare(cond, a, b),
+                I::Fcmp(cond, a, b) => return self.fcompare(cond, a, b),
+                _ => {}
+            }
+        }
+        self.test(c);
+        Cond::Ne
+    }
+
+    /// Sets the flags for the comparison of two floats; the condition to
+    /// read them with. An unordered comparison sets C and V: false but for
+    /// `ne`.
+    fn fcompare(&mut self, c: FCond, a: Value, b: Value) -> Cond {
+        let double = self.ty(a) == Type::F64;
+        let (ra, rb) = (self.reg(a), self.reg(b));
+        self.e(Inst::FCmp { double, a: ra, b: rb });
+        match c {
+            FCond::Eq => Cond::Eq,
+            FCond::Ne => Cond::Ne,
+            FCond::Lt => Cond::Mi,
+            FCond::Le => Cond::Ls,
+            FCond::Gt => Cond::Gt,
+            FCond::Ge => Cond::Ge,
+        }
+    }
+
     /// Sets the flags for `v != 0`: the condition `ne`.
     fn test(&mut self, v: Value) {
         if self.ty(v) == Type::I64 {
@@ -1476,14 +1554,14 @@ impl Lower<'_> {
             let (d, ra, rb) = (self.reg(v), self.reg(a), self.reg(b));
             vec![(d, ra, rb)]
         };
-        self.test(c);
+        let cond = self.condition(c);
         for (d, ra, rb) in halves {
             if t.is_float() {
                 self.e(Inst::FMov { dst: d, src: rb });
-                self.e(Inst::FMovCond { cond: Cond::Ne, dst: d, src: ra });
+                self.e(Inst::FMovCond { cond, dst: d, src: ra });
             } else {
                 self.mov(d, rb);
-                self.e(Inst::MovCond { cond: Cond::Ne, dst: d, src: Op2::Reg(ra) });
+                self.e(Inst::MovCond { cond, dst: d, src: Op2::Reg(ra) });
             }
         }
     }
@@ -2180,13 +2258,7 @@ impl Lower<'_> {
                 self.e(Inst::Jump { target })
             }
             Term::Br(c, then, other) => {
-                let cond = if self.fused[c.index()] {
-                    let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
-                    self.compare(cond, a, b)
-                } else {
-                    self.test(c);
-                    Cond::Ne
-                };
+                let cond = self.condition(c);
                 let (ti, ei) = (self.block_index(then), self.block_index(other));
                 if next == Some(then) {
                     self.e(Inst::Branch { cond: cond.invert(), target: ei });

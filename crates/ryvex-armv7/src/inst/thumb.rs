@@ -112,6 +112,7 @@ pub fn same_in_both(inst: &Inst) -> bool {
             | Inst::FStore { .. }
             | Inst::FUn { .. }
             | Inst::FMov { .. }
+            | Inst::FConst { .. }
             | Inst::FCmp { .. }
             | Inst::CvtFF { .. }
             | Inst::CvtIF { .. }

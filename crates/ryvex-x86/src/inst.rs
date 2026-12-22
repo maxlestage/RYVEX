@@ -371,6 +371,16 @@ pub enum Inst {
         base: Reg,
         off: i32,
     },
+    /// `op dword [base + off], imm` of the group of `add`: a word of memory
+    /// combined with a constant where it is (`cmp` compares it), as clang
+    /// writes `add dword [counter], 1` and `cmp dword [esp + 8], 10`
+    /// ([`crate::lower`], [`memory_immediates`]).
+    AluMemImm {
+        op: Alu,
+        base: Reg,
+        off: i32,
+        imm: i32,
+    },
     /// `lea dst, [base]`, in an [`Inst::At`] alone: the address of a
     /// symbol or of a place of the frame plus a register, `lea eax, [ecx +
     /// table]`, `lea eax, [esp + ecx + 16]`.
@@ -647,7 +657,7 @@ impl MachInst for Inst {
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::StoreArgImm { .. } => {}
             Inst::TestImm { a, .. } => f(a, Use),
-            Inst::StoreImm { base, .. } => f(base, Use),
+            Inst::StoreImm { base, .. } | Inst::AluMemImm { base, .. } => f(base, Use),
             Inst::Lea { dst, base } | Inst::ImulImm { dst, src: base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -855,6 +865,7 @@ impl Inst {
             Inst::Load { base, .. }
             | Inst::Store { base, .. }
             | Inst::StoreImm { base, .. }
+            | Inst::AluMemImm { base, .. }
             | Inst::Lea { base, .. }
             | Inst::LoadF { base, .. }
             | Inst::StoreF { base, .. }
@@ -1045,6 +1056,64 @@ pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
     }
 }
 
+/// After allocation: a value in a spill slot read into a register the
+/// allocator keeps for values in memory (`scratch`: esi, edi), combined
+/// with a constant there and written back (`mov esi, [esp + 16]; add esi,
+/// 1; mov [esp + 16], esi`), or read only to be compared with one, is
+/// combined or compared where it is: `add dword [esp + 16], 1`, `cmp dword
+/// [esp + 16], 10`, which leave the flags the operation on the register
+/// leaves. Nothing reads the register after: the next instruction of the
+/// block that names it writes it, or none does (the allocator keeps
+/// nothing in those registers from one block to another). The load and
+/// the store become copies of the register to itself, which make no code:
+/// the instructions keep their places, where the allocation says the
+/// values are.
+pub fn memory_immediates(blocks: &mut [VBlock<Inst>], scratch: &[u8]) {
+    for b in blocks.iter_mut() {
+        for i in 0..b.insts.len() {
+            let Inst::LoadFrame { kind: Kind::Int, dst, at: at @ FrameRef::Spill(_) } = b.insts[i] else { continue };
+            if !scratch.contains(&dst.num()) {
+                continue;
+            }
+            let (op, imm, end) = match (b.insts.get(i + 1), b.insts.get(i + 2)) {
+                (Some(&Inst::AluImm { op: Alu::Cmp, dst: d, imm }), _) if d == dst => (Alu::Cmp, imm, i + 2),
+                (
+                    Some(&Inst::AluImm { op: op @ (Alu::Add | Alu::Sub | Alu::And | Alu::Or | Alu::Xor), dst: d, imm }),
+                    Some(&Inst::StoreFrame { kind: Kind::Int, src, at: back }),
+                ) if d == dst && src == dst && back == at => (op, imm, i + 3),
+                _ => continue,
+            };
+            if !unread(&b.insts[end..], dst) {
+                continue;
+            }
+            let inst = Box::new(Inst::AluMemImm { op, base: Reg::phys(KNOWN), off: 0, imm });
+            b.insts[i + 1] = Inst::At { at: Known::Frame(at), inst };
+            b.insts[i] = Inst::Mov { dst, src: dst };
+            if end == i + 3 {
+                b.insts[i + 2] = Inst::Mov { dst, src: dst };
+            }
+        }
+    }
+}
+
+/// Whether the instructions read the physical register `r` before they
+/// write it, if they do.
+fn unread(insts: &[Inst], r: Reg) -> bool {
+    for inst in insts {
+        let (mut read, mut written) = (false, inst.clobbers() & (1u128 << r.num()) != 0);
+        inst.clone().regs(&mut |x, a| {
+            if *x == r {
+                read |= a != Access::Def;
+                written |= a != Access::Use;
+            }
+        });
+        if read || written {
+            return !read;
+        }
+    }
+    true
+}
+
 /// Whether the flags are dead before instruction `from` of block `b`: the
 /// first instruction after it that touches them writes them without
 /// reading them, or the function returns, through the blocks that follow
@@ -1064,6 +1133,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             Inst::Alu { .. }
             | Inst::AluImm { .. }
             | Inst::AluSym { .. }
+            | Inst::AluMemImm { .. }
             | Inst::Test { .. }
             | Inst::TestImm { .. }
             | Inst::Imul { .. }
@@ -1839,6 +1909,15 @@ impl Asm {
                 (_, Imm::Sym(_)) => unreachable!("an address of 4 bytes"),
             },
             Inst::Lea { dst, base } => self.rm(&[0x8d], n(*dst), n(*base), 0),
+            Inst::AluMemImm { op, base, off, imm } => {
+                if (-128..128).contains(imm) {
+                    self.rm(&[0x83], *op as u8, n(*base), *off);
+                    self.b(*imm as i8 as u8);
+                } else {
+                    self.rm(&[0x81], *op as u8, n(*base), *off);
+                    self.d(*imm as u32);
+                }
+            }
             Inst::StackAlloc { size, align, dst } => {
                 // The size rounded to 16, with room to align above 16.
                 let extra = (*align).max(16) as i32 - 16;
@@ -2361,6 +2440,13 @@ mod tests {
         let (code, relocs) = one(Inst::At { at: Known::Sym("x".into()), inst: Box::new(inst) });
         assert_eq!(code, [0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(relocs, [(2, "x".into(), 4), (6, "y".into(), 0)]);
+        // add dword [eax], 5 / sub dword [ecx + 4], 1000 / add dword [counter + 8], 1
+        let mem = |op, base, off, imm| Inst::AluMemImm { op, base: r(base), off, imm };
+        assert_eq!(bytes(mem(Alu::Add, EAX, 0, 5)), [0x83, 0x00, 0x05]);
+        assert_eq!(bytes(mem(Alu::Sub, ECX, 4, 1000)), [0x81, 0x69, 0x04, 0xe8, 0x03, 0, 0]);
+        let (code, relocs) =
+            one(Inst::At { at: Known::Sym("counter".into()), inst: Box::new(mem(Alu::Add, KNOWN, 8, 1)) });
+        assert_eq!((code, relocs), (vec![0x83, 0x05, 0, 0, 0, 0, 0x01], vec![(2, "counter".into(), 8)]));
         // lea eax, [ecx + table] / lea edx, [esp + ecx + 16]
         let lea = |dst, base| Box::new(Inst::Lea { dst: r(dst), base: r(base) });
         let (code, relocs) = one(Inst::At { at: Known::Sym("table".into()), inst: lea(EAX, ECX) });
