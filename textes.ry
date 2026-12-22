@@ -313,6 +313,7 @@ en = {
       "ryvex fuzz --against llvm builds random C programs with clang and with RYVEX, at -O0 and -O2, in CI."
       "The import of LLVM IR on i686, RISC-V 32 and ARMv7 too: 3 000 seeds each, no difference."
       "It found a bit-field bug in ryvex-c, fixed."
+      "Its programs now hold loops that test what they load, long conditions and memory that goes away: it found a wrong counter at -O2 and a misplaced aligned object, both fixed."
     ] x: [
       "The random IR programs as LLVM IR for llc."
       "More of C: unions, variable arguments, structures by value."
@@ -748,6 +749,7 @@ fr = {
       "ryvex fuzz --against llvm compile des programmes C aléatoires avec clang et avec RYVEX, en -O0 et -O2, en CI."
       "L'import de LLVM IR sur i686, RISC-V 32 et ARMv7 aussi : 3 000 graines chacun, aucune différence."
       "Il a trouvé un bug de champs de bits dans ryvex-c, corrigé."
+      "Ses programmes contiennent maintenant des boucles qui testent ce qu'elles lisent, de longues conditions et de la mémoire qui disparaît : il a trouvé un compteur faux en -O2 et un objet aligné mal placé, corrigés tous les deux."
     ] x: [
       "Les programmes aléatoires de l'IR en LLVM IR pour llc."
       "Plus de C : unions, arguments variables, structures par valeur."
@@ -1183,6 +1185,7 @@ es = {
       "ryvex fuzz --against llvm compila programas C aleatorios con clang y con RYVEX, en -O0 y -O2, en CI."
       "La importación de LLVM IR en i686, RISC-V 32 y ARMv7 también: 3 000 semillas cada uno, ninguna diferencia."
       "Encontró un error de campos de bits en ryvex-c, corregido."
+      "Sus programas contienen ahora bucles que comprueban lo que leen, condiciones largas y memoria que desaparece: encontró un contador erróneo en -O2 y un objeto alineado mal colocado, ambos corregidos."
     ] x: [
       "Los programas aleatorios de la IR como LLVM IR para llc."
       "Más de C: uniones, argumentos variables, estructuras por valor."
