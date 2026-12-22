@@ -18,6 +18,16 @@ use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type,
 
 pub use simd::native;
 
+/// The memory operand of loads and stores whose address an addition makes
+/// there (see [`Lower::indexed`]).
+struct Indexed {
+    base: Value,
+    index: Value,
+    scale: u8,
+    sxtw: bool,
+    made: Vec<Value>,
+}
+
 pub struct Lowered {
     pub code: VCode<Inst>,
     /// (size, alignment) of the slots of the IR.
@@ -81,6 +91,73 @@ struct Lower<'a> {
     /// Comparisons folded into the branch that reads them, and the
     /// other instructions made by those that read them.
     fused: Vec<bool>,
+    /// The addresses that only the loads and the stores of the block being
+    /// lowered read, at no offset: the log2 of the size of what they move,
+    /// or `None` when it differs from one to the other.
+    addresses: std::collections::HashMap<Value, Option<u32>>,
+    /// The truncations of an `i64` to an `i32` that only read the low 32
+    /// bits of their register: the register of the `i64` (see
+    /// [`low_halves`]).
+    low_halves: Vec<bool>,
+}
+
+/// The truncations of an `i64` to an `i32` whose every reader reads only
+/// the low 32 bits of the register (operations of 32 bits, comparisons,
+/// stores of 4 bytes, extensions of the sign, conversions to floats,
+/// branches): those need not clear the high half, which the registers of
+/// the other `i32` have clear.
+fn low_halves(f: &ryvex_ir::Function) -> Vec<bool> {
+    let mut ok: Vec<bool> = f
+        .insts
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            matches!(d.inst, I::Cast(CastOp::Trunc, a) if f.ty(a) == Some(Type::I64))
+                && f.ty(Value(i as u32)) == Some(Type::I32)
+        })
+        .collect();
+    if !ok.contains(&true) {
+        return ok;
+    }
+    for b in &f.blocks {
+        for &u in &b.insts {
+            let inst = f.inst(u);
+            let low = match *inst {
+                I::Bin(op, _, y, _) => {
+                    let t = f.ty(u);
+                    let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
+                    let div = matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem);
+                    // Of 32 bits, or the count of a shift.
+                    Some((t == Some(Type::I32) && !div, shift.then_some(y)))
+                }
+                I::Icmp(_, x, _) => Some((f.ty(x) == Some(Type::I32), None)),
+                I::Cast(CastOp::Sext | CastOp::Trunc | CastOp::SIToF | CastOp::UIToF | CastOp::Bitcast, _) => {
+                    Some((true, None))
+                }
+                I::Debug(..) => Some((true, None)),
+                _ => None,
+            };
+            let stored = match *inst {
+                I::Store(x, a, _) if x != a => Some(x),
+                _ => None,
+            };
+            for a in inst.args() {
+                let fine = match low {
+                    Some((all, count)) => all || count == Some(a),
+                    None => stored == Some(a),
+                };
+                if !fine {
+                    ok[a.index()] = false;
+                }
+            }
+        }
+        match b.term {
+            Term::Br(..) | Term::Switch(..) => {}
+            Term::Ret(Some(v)) | Term::Resume(v) => ok[v.index()] = false,
+            _ => {}
+        }
+    }
+    ok
 }
 
 fn class(t: Type) -> Class {
@@ -96,6 +173,12 @@ fn class(t: Type) -> Class {
 /// Whether a value of the type is in a register of SIMD: a float, a vector.
 fn in_v(t: Type) -> bool {
     t.is_float() || t.is_vector()
+}
+
+/// Whether a constant is an immediate of `add`, `sub` and `cmp`: 12 bits,
+/// shifted left by 12 or not.
+pub fn arith_imm(k: u64) -> bool {
+    k < 4096 || k & 0xfff == 0 && k < 1 << 24
 }
 
 /// Whether a type works on the 64-bit registers.
@@ -315,33 +398,15 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        addresses: std::collections::HashMap::new(),
+        low_halves: low_halves(f),
     };
-    for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
-        if bi == 0 {
-            l.params();
-        }
+    // The 8 bytes of a vector loaded and splat into both halves of a
+    // vector register (a vector of 8 bytes read from memory, see
+    // `ryvex_c`), with nothing between that writes memory: `ld1r`, which
+    // the splat makes of the load.
+    for &b in &p.order {
         let data = f.block(b);
-        if let Term::Br(c, ..) = data.term
-            && let I::Icmp(..) = f.inst(c)
-            && p.uses[c.index()] == 1
-            && data.insts.contains(&c)
-        {
-            l.fused[c.index()] = true;
-        }
-        // A shift that only an addition or a subtraction of the block reads
-        // is the shifted operand of that instruction.
-        for &v in &data.insts {
-            if let Some((_, shl)) = l.shifted_operand(v)
-                && data.insts.contains(&shl)
-            {
-                l.fused[shl.index()] = true;
-            }
-        }
-        // The 8 bytes of a vector loaded and splat into both halves of a
-        // vector register (a vector of 8 bytes read from memory, see
-        // `ryvex_c`), with nothing between that writes memory: `ld1r`,
-        // which the splat makes of the load.
         for (i, &v) in data.insts.iter().enumerate() {
             if let I::VSplat(x) = *f.inst(v)
                 && f.ty(v) == Some(Type::Vector(ryvex_ir::Lane::F64))
@@ -354,6 +419,100 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 l.fused[x.index()] = true;
             }
         }
+    }
+    // An addition read only as the address of loads and stores, at no
+    // offset, in any block, is the base and the index of their operand,
+    // as clang sinks it into the blocks of its accesses. (A load made into
+    // another instruction reads its address in a register.)
+    let accesses = || {
+        p.order.iter().flat_map(|&b| &f.block(b).insts).filter(|v| !l.fused[v.index()]).filter_map(|&v| {
+            match *f.inst(v) {
+                I::Load(a, 0) => Some((a, f.value_type(v))),
+                I::Store(x, a, 0) if x != a => Some((a, f.value_type(x))),
+                _ => None,
+            }
+        })
+    };
+    let mut counts = std::collections::HashMap::new();
+    for (a, t) in accesses() {
+        let scale = mem_kind(t).scale();
+        let e = l.addresses.entry(a).or_insert(Some(scale));
+        if *e != Some(scale) {
+            *e = None;
+        }
+        *counts.entry(a).or_insert(0) += 1;
+    }
+    l.addresses.retain(|a, _| counts[a] == p.uses[a.index()]);
+    let found: Vec<_> = accesses().filter_map(|(a, t)| l.indexed(a, t)).collect();
+    for x in found {
+        for m in x.made {
+            l.fused[m.index()] = true;
+        }
+    }
+    for (bi, &b) in p.order.iter().enumerate() {
+        let mut marks = Marks::of(b);
+        if bi == 0 {
+            l.params();
+        }
+        let data = f.block(b);
+        let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
+        let once_here = |x: Value| p.uses[x.index()] == 1 && here.contains(&x);
+        // The comparison a branch reads alone is its condition: `b.cond`,
+        // `cbz` and `cbnz` against zero, `tbz` and `tbnz` for a sign or a
+        // bit, as does the bit a branch tests.
+        if let Term::Br(c, ..) = data.term
+            && once_here(c)
+        {
+            match f.inst(c) {
+                I::Icmp(..) | I::Fcmp(..) => {
+                    l.fused[c.index()] = true;
+                    if let Some((_, _, made)) = l.compared_bit(c)
+                        && made.iter().all(|m| once_here(*m))
+                    {
+                        made.iter().for_each(|m| l.fused[m.index()] = true);
+                    }
+                }
+                I::Bin(BinOp::And, ..) => {
+                    if let Some((_, _, made)) = l.bit_test(c)
+                        && made.iter().all(|m| once_here(*m))
+                    {
+                        l.fused[c.index()] = true;
+                        made.iter().for_each(|m| l.fused[m.index()] = true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The comparison a selection reads alone sets the flags of its
+        // `csel`.
+        for &v in &data.insts {
+            if let I::Select(c, ..) = *f.inst(v)
+                && !f.value_type(v).is_vector()
+                && matches!(f.inst(c), I::Icmp(..) | I::Fcmp(..))
+                && once_here(c)
+            {
+                l.fused[c.index()] = true;
+            }
+        }
+        // The count of a shift taken modulo its width by the code (`and`
+        // with 31 or 63, an extension, a truncation): the instruction
+        // takes it so.
+        for &v in &data.insts {
+            if let Some((_, made)) = l.shift_count(v)
+                && made.iter().all(|m| once_here(*m))
+            {
+                made.iter().for_each(|m| l.fused[m.index()] = true);
+            }
+        }
+        // A shift that only an addition or a subtraction of the block reads
+        // is the shifted operand of that instruction.
+        for &v in &data.insts {
+            if let Some((_, shl)) = l.shifted_operand(v)
+                && data.insts.contains(&shl)
+            {
+                l.fused[shl.index()] = true;
+            }
+        }
         // A negation of a float read once, by a multiplication-addition of
         // the block: `fmsub`, `fnmsub` or `fnmadd` negate it; `fmls` that of
         // a factor of vectors (its sign bits flipped).
@@ -363,24 +522,16 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         for x in ryvex_codegen::fma::vector_negations(f, &data.insts, &p.uses, false) {
             l.fused[x.index()] = true;
         }
-        // An addition read only as the address of a load or a store of the
-        // block, at no offset, is the base and the index of its operand.
-        let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
+        // A product of integers that only an addition or a subtraction of
+        // the block reads: `madd`, `msub`.
         for &v in &data.insts {
-            if l.fused[v.index()] {
-                continue;
-            }
-            let (a, t) = match *f.inst(v) {
-                I::Load(a, 0) => (a, f.value_type(v)),
-                I::Store(x, a, 0) if x != a => (a, f.value_type(x)),
-                _ => continue,
-            };
-            if let Some((_, _, _, made)) = l.indexed(a, t)
-                && made.iter().all(|m| here.contains(m))
+            if !l.fused[v.index()]
+                && let Some((_, mul, _)) = l.product_operand(v)
+                && here.contains(&mul)
+                && !l.fused[mul.index()]
+                && l.shifted_operand(v).is_none_or(|(_, shl)| !l.fused[shl.index()])
             {
-                for m in made {
-                    l.fused[m.index()] = true;
-                }
+                l.fused[mul.index()] = true;
             }
         }
         for &v in &data.insts {
@@ -394,6 +545,11 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
+    }
+    // The loads and stores that may become pairs brought together, in
+    // optimized code (see [`crate::pairs`]).
+    if ryvex_codegen::layout::current().cold {
+        crate::pairs::cluster(&mut l.code.blocks);
     }
     Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.vregs }
 }
@@ -456,23 +612,36 @@ impl Lower<'_> {
         }
     }
 
-    /// For an address `a = add base, x` of a `ptr` read once, by a load or
-    /// a store of `t`: the base, the index (`x`, or the `i64` that a
-    /// `bitcast` read there alone made `x`, without a shift left by the
-    /// size of `t` read there alone, which is its scale), and the
+    /// For an address `a = add base, x` of a `ptr` (or the `ptr` an `i64`
+    /// sum is made into, read there alone) that only loads and stores of
+    /// `t` of the block read, at no offset: the base, the index (`x`, or
+    /// the `i64` that a `bitcast` read there alone made `x`, without a
+    /// shift left by the size of `t` read there alone, which is its scale,
+    /// and without an extension read there alone: `sxtw` for a sign, none
+    /// for zeros, which the register of a narrow integer has), and the
     /// instructions that only the memory operand needs then. None when the
     /// index is shifted by another amount, which the addition takes.
-    fn indexed(&self, a: Value, t: Type) -> Option<(Value, Value, u8, Vec<Value>)> {
+    fn indexed(&self, a: Value, t: Type) -> Option<Indexed> {
         let f = &self.p.func;
         let once = |x: Value| self.p.uses[x.index()] == 1;
-        let I::Bin(BinOp::Add, p, q, _) = *f.inst(a) else { return None };
-        if f.ty(a) != Some(Type::Ptr) || !once(a) {
+        if f.ty(a) != Some(Type::Ptr) || self.addresses.get(&a) != Some(&Some(mem_kind(t).scale())) {
             return None;
         }
+        let mut made = vec![a];
+        let mut sum = a;
+        if let I::Cast(CastOp::Bitcast, y) = *f.inst(a)
+            && f.ty(y) == Some(Type::I64)
+            && once(y)
+        {
+            made.push(y);
+            sum = y;
+        }
+        let I::Bin(BinOp::Add, p, q, _) = *f.inst(sum) else { return None };
         let size = mem_kind(t).scale() as u64;
-        // An operand as an index: the value, its scale, what made it.
+        // An operand as an index: the value, its scale, whether it is
+        // sign-extended, what made it.
         let split = |x: Value| {
-            let (mut i, mut made) = (x, vec![a]);
+            let (mut i, mut made) = (x, vec![]);
             if let I::Cast(CastOp::Bitcast, y) = *f.inst(i)
                 && once(i)
                 && f.ty(y) == Some(Type::I64)
@@ -480,6 +649,7 @@ impl Lower<'_> {
                 made.push(i);
                 i = y;
             }
+            let mut scale = 1;
             if let I::Bin(BinOp::Shl, y, k, _) = *f.inst(i)
                 && once(i)
                 && let I::Iconst(k) = *f.inst(k)
@@ -488,36 +658,141 @@ impl Lower<'_> {
                     return None;
                 }
                 made.push(i);
-                return Some((y, 1u8 << k, made));
+                i = y;
+                scale = 1u8 << k;
             }
-            Some((i, 1, made))
+            let mut sxtw = false;
+            if let I::Cast(op @ (CastOp::Sext | CastOp::Zext), y) = *f.inst(i)
+                && once(i)
+                && f.ty(i) == Some(Type::I64)
+                && let Some(from) = f.ty(y)
+                && (from == Type::I32 || op == CastOp::Zext && matches!(from, Type::I8 | Type::I16))
+            {
+                made.push(i);
+                i = y;
+                sxtw = op == CastOp::Sext;
+            }
+            Some((i, scale, sxtw, made))
         };
-        let (iq, sq, mq) = split(q)?;
-        if mq.len() > 1 {
-            return Some((p, iq, sq, mq));
+        let (iq, sq, xq, mq) = split(q)?;
+        if !mq.is_empty() {
+            made.extend(mq);
+            return Some(Indexed { base: p, index: iq, scale: sq, sxtw: xq, made });
         }
-        let (ip, sp, mp) = split(p)?;
-        if mp.len() > 1 {
-            return Some((q, ip, sp, mp));
+        let (ip, sp, xp, mp) = split(p)?;
+        if !mp.is_empty() {
+            made.extend(mp);
+            return Some(Indexed { base: q, index: ip, scale: sp, sxtw: xp, made });
         }
-        Some((p, q, 1, vec![a]))
+        Some(Indexed { base: p, index: q, scale: 1, sxtw: false, made })
     }
 
     /// The memory operand of a load or a store at `a`: the base, and the
-    /// index with its scale when the address is made there.
-    fn address(&mut self, a: Value, t: Type) -> (Reg, Option<(Reg, u8)>) {
+    /// index when the address is made there.
+    fn address(&mut self, a: Value, t: Type) -> (Reg, Option<Index>) {
         if self.fused[a.index()]
-            && let Some((base, index, scale, _)) = self.indexed(a, t)
+            && let Some(x) = self.indexed(a, t)
         {
-            let (base, index) = (self.reg(base), self.reg(index));
-            return (base, Some((index, scale)));
+            let (base, reg) = (self.reg(x.base), self.reg(x.index));
+            return (base, Some(Index { reg, scale: x.scale, sxtw: x.sxtw }));
         }
         (self.reg(a), None)
     }
 
-    /// The constant of a value, if it fits the 12 bits of `add`, `sub`, `cmp`.
+    /// For `v = and x, 2^k` of an integer: the register to test (`x`, or
+    /// the value a truncation read there alone made `x`), the bit, and the
+    /// truncation.
+    fn bit_test(&self, v: Value) -> Option<(Value, u8, Vec<Value>)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, a, b, _) = *f.inst(v) else { return None };
+        let t = f.ty(v).filter(|t| t.is_int())?;
+        let (x, k) = match (self.constant(a), self.constant(b)) {
+            (_, Some(k)) => (a, k),
+            (Some(k), None) => (b, k),
+            _ => return None,
+        };
+        let k = k & if t.bits() == 64 { u64::MAX } else { (1 << t.bits()) - 1 };
+        if !k.is_power_of_two() {
+            return None;
+        }
+        let bit = k.trailing_zeros() as u8;
+        if let I::Cast(CastOp::Trunc, y) = *f.inst(x)
+            && self.p.uses[x.index()] == 1
+        {
+            return Some((y, bit, vec![x]));
+        }
+        Some((x, bit, vec![]))
+    }
+
+    /// For `c = icmp eq|ne (and x, 2^k), 0`: what [`Lower::bit_test`]
+    /// gives of the `and`, which is among what it made then.
+    fn compared_bit(&self, c: Value) -> Option<(Value, u8, Vec<Value>)> {
+        let f = &self.p.func;
+        let I::Icmp(ICond::Eq | ICond::Ne, a, b) = *f.inst(c) else { return None };
+        if self.constant(b) != Some(0) || self.p.uses[a.index()] != 1 {
+            return None;
+        }
+        let (x, bit, mut made) = self.bit_test(a)?;
+        made.push(a);
+        Some((x, bit, made))
+    }
+
+    /// For a shift `v` of 32 or 64 bits by a register: the count the
+    /// instruction may read in place of its own, which has the same low
+    /// bits (through extensions, truncations and an `and` that keeps all
+    /// the bits the instruction reads), and those instructions, which
+    /// only the count needs.
+    fn shift_count(&self, v: Value) -> Option<(Value, Vec<Value>)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::Shl | BinOp::LShr | BinOp::AShr, _, c, _) = *f.inst(v) else { return None };
+        let low = match f.ty(v) {
+            Some(Type::I32) => 31,
+            Some(Type::I64) => 63,
+            _ => return None,
+        };
+        let (mut x, mut made) = (c, vec![]);
+        loop {
+            if self.p.uses[x.index()] != 1 {
+                break;
+            }
+            match *f.inst(x) {
+                I::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, y) if f.ty(y).is_some_and(|t| t.bits() >= 8) => {
+                    made.push(x);
+                    x = y;
+                }
+                I::Bin(BinOp::And, y, k, _) if self.constant(k).is_some_and(|k| k & low == low) => {
+                    made.push(x);
+                    x = y;
+                }
+                _ => break,
+            }
+        }
+        (!made.is_empty() && self.constant(x).is_none()).then_some((x, made))
+    }
+
+    /// For `v = add c, (mul a, b)` (or of the other order) or `v = sub c,
+    /// (mul a, b)` of integers, the product read only there: `c`, the
+    /// product, and whether it is subtracted.
+    fn product_operand(&self, v: Value) -> Option<(Value, Value, bool)> {
+        let f = &self.p.func;
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) = *f.inst(v) else { return None };
+        if !f.ty(v).is_some_and(|t| t.is_int()) {
+            return None;
+        }
+        let is_mul = |x: Value| self.p.uses[x.index()] == 1 && matches!(f.inst(x), I::Bin(BinOp::Mul, ..));
+        if is_mul(b) {
+            Some((a, b, op == BinOp::Sub))
+        } else if op == BinOp::Add && is_mul(a) {
+            Some((b, a, false))
+        } else {
+            None
+        }
+    }
+
+    /// The constant of a value, if it fits the 12 bits of `add`, `sub`,
+    /// `cmp`, shifted left by 12 or not (see [`arith_imm`]).
     fn imm12(&self, v: Value) -> Option<u32> {
-        self.constant(v).filter(|&x| x < 4096).map(|x| x as u32)
+        self.constant(v).filter(|&x| arith_imm(x)).map(|x| x as u32)
     }
 
     /// Clears the bits above an `i8` or an `i16`, and the upper half of an `i32`.
@@ -701,6 +976,13 @@ impl Lower<'_> {
             I::Fconst(x) => {
                 let double = t == Some(Type::F64);
                 let bits = if double { x.to_bits() } else { (x as f32).to_bits() as u64 };
+                // Zero, and the constants of 8 bits of `fmov`, without a
+                // general register.
+                if bits == 0 || fmov_imm(bits, double).is_some() {
+                    let d = self.reg(v);
+                    let imm8 = if bits == 0 { None } else { fmov_imm(bits, double) };
+                    return self.e(Inst::FMovImm { double, dst: d, imm8 });
+                }
                 let tmp = self.tmp(Class::Int);
                 let d = self.reg(v);
                 self.e(Inst::MovImm { dst: tmp, imm: bits });
@@ -751,13 +1033,29 @@ impl Lower<'_> {
             I::Cast(op, a) => self.cast(v, op, a),
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
-                let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
-                let d = self.reg(v);
-                self.e(Inst::CmpImm { wide: wide(self.ty(c)), a: rc, imm: 0 });
-                if t.is_float() {
-                    self.e(Inst::FCsel { cond: Cond::Ne, double: t == Type::F64, dst: d, a: ra, b: rb })
+                // The flags of the comparison itself, or of its result.
+                let cond = if self.fused[c.index()] {
+                    match *f.inst(c) {
+                        I::Icmp(ic, x, y) => self.compare(ic, x, y),
+                        I::Fcmp(fc, x, y) => {
+                            let double = self.ty(x) == Type::F64;
+                            let (rx, ry) = (self.reg(x), self.reg(y));
+                            self.e(Inst::FCmp { double, a: rx, b: ry });
+                            fcond(fc)
+                        }
+                        _ => unreachable!("a fused comparison"),
+                    }
                 } else {
-                    self.e(Inst::Csel { cond: Cond::Ne, wide: true, dst: d, a: ra, b: rb })
+                    let rc = self.reg(c);
+                    self.e(Inst::CmpImm { wide: wide(self.ty(c)), a: rc, imm: 0 });
+                    Cond::Ne
+                };
+                let (ra, rb) = (self.reg(a), self.reg(b));
+                let d = self.reg(v);
+                if t.is_float() {
+                    self.e(Inst::FCsel { cond, double: t == Type::F64, dst: d, a: ra, b: rb })
+                } else {
+                    self.e(Inst::Csel { cond, wide: true, dst: d, a: ra, b: rb })
                 }
             }
             I::Load(a, off) => {
@@ -900,6 +1198,23 @@ impl Lower<'_> {
         icond(c)
     }
 
+    /// For `and`, `orr` or `eor` of `t` with a constant that is a bitmask
+    /// immediate (see [`bitmask`]), of either side: the other side and
+    /// the constant, of the bits of `t`.
+    fn logic_imm(&self, op: BinOp, t: Type, a: Value, b: Value) -> Option<(Value, u64)> {
+        let mask = if t.bits() >= 64 { u64::MAX } else { (1u64 << t.bits()) - 1 };
+        let (x, k) = match (self.constant(a), self.constant(b)) {
+            (_, Some(k)) => (a, k),
+            (Some(k), None) => (b, k),
+            _ => return None,
+        };
+        let k = k & mask;
+        // `and` with all the bits of `t` is a copy, which the other form
+        // gives the allocator.
+        let ok = !(op == BinOp::And && k == mask) && bitmask(k, wide(t)).is_some();
+        ok.then_some((x, k))
+    }
+
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let t = self.ty(v);
         let w = wide(t);
@@ -926,14 +1241,23 @@ impl Lower<'_> {
                 let (a, b) = (self.reg(other), self.reg(x));
                 self.e(Inst::AluShift { sub: op == BinOp::Sub, wide: w, dst: d, a, b, shift: k as u8 });
             }
+            BinOp::Add | BinOp::Sub
+                if let Some((c, mul, sub)) = self.product_operand(v)
+                    && self.fused[mul.index()] =>
+            {
+                let I::Bin(_, x, y, _) = *self.p.func.inst(mul) else { unreachable!() };
+                let (rc, rx, ry) = (self.reg(c), self.reg(x), self.reg(y));
+                self.e(Inst::MAdd { sub, wide: w, dst: d, a: rx, b: ry, c: rc });
+                self.narrow(d, t)
+            }
             BinOp::Add | BinOp::Sub => {
                 let sub = op == BinOp::Sub;
                 // A constant, or its negation, that fits 12 bits.
                 let mask = if w { u64::MAX } else { u32::MAX as u64 };
                 let k = self.constant(b);
                 match k {
-                    Some(k) if k < 4096 => self.e(Inst::AddImm { sub, wide: w, dst: d, a: ra, imm: k as u32 }),
-                    Some(k) if k.wrapping_neg() & mask < 4096 => {
+                    Some(k) if arith_imm(k) => self.e(Inst::AddImm { sub, wide: w, dst: d, a: ra, imm: k as u32 }),
+                    Some(k) if arith_imm(k.wrapping_neg() & mask) => {
                         let imm = (k.wrapping_neg() & mask) as u32;
                         self.e(Inst::AddImm { sub: !sub, wide: w, dst: d, a: ra, imm })
                     }
@@ -944,6 +1268,15 @@ impl Lower<'_> {
                     }
                 }
                 self.narrow(d, t)
+            }
+            BinOp::And | BinOp::Or | BinOp::Xor if let Some((x, imm)) = self.logic_imm(op, t, a, b) => {
+                let alu = match op {
+                    BinOp::And => AluOp::And,
+                    BinOp::Or => AluOp::Orr,
+                    _ => AluOp::Eor,
+                };
+                let rx = self.reg(x);
+                self.e(Inst::LogicImm { op: alu, wide: w, dst: d, a: rx, imm });
             }
             BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul => {
                 let rb = self.reg(b);
@@ -958,7 +1291,13 @@ impl Lower<'_> {
                     self.narrow(d, t)
                 }
             }
-            BinOp::Shl | BinOp::LShr | BinOp::AShr => self.shift(op, t, d, ra, b),
+            BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                let b = match self.shift_count(v) {
+                    Some((x, made)) if made.iter().all(|m| self.fused[m.index()]) => x,
+                    _ => b,
+                };
+                self.shift(op, t, d, ra, b)
+            }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
                 if let Some(c) = self.constant(b)
                     && self.div_const(op, t, d, ra, c)
@@ -1110,12 +1449,9 @@ impl Lower<'_> {
         }
         if rem {
             // x - q * c
-            // (not `msub`: an instruction reads two values at most, which
-            // may be in memory)
             let k = self.tmp(Class::Int);
             self.e(Inst::MovImm { dst: k, imm: c });
-            self.e(Inst::Alu { op: AluOp::Mul, wide: w, dst: q, a: q, b: k });
-            self.e(Inst::Alu { op: AluOp::Sub, wide: w, dst: d, a: x, b: q });
+            self.e(Inst::MAdd { sub: true, wide: w, dst: d, a: q, b: k, c: x });
         } else {
             self.e(Inst::Mov { wide: true, dst: d, src: q });
         }
@@ -1168,6 +1504,11 @@ impl Lower<'_> {
     }
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
+        // The register of the `i64`, whose high half nothing reads.
+        if self.low_halves[v.index()] && self.vregs[v.index()].is_none() {
+            self.vregs[v.index()] = Some(self.reg(a));
+            return;
+        }
         let (from, to) = (self.ty(a), self.ty(v));
         let ra = self.reg(a);
         let d = self.reg(v);
@@ -1280,33 +1621,56 @@ impl Lower<'_> {
             }
             Term::Br(c, then, other) => {
                 let (ti, ei) = (self.block_index(then), self.block_index(other));
-                if self.fused[c.index()] {
-                    let I::Icmp(ic, x, y) = f.inst(c).clone() else { unreachable!() };
-                    let cond = self.compare(ic, x, y);
-                    if next == Some(then) {
-                        self.e(Inst::BCond { cond: cond.invert(), target: ei });
-                        self.e(Inst::B { target: ti })
-                    } else {
-                        self.e(Inst::BCond { cond, target: ti });
-                        self.e(Inst::B { target: ei })
-                    }
+                // The branch to `then` when the test holds, as a `b.cond`,
+                // or as a `cbnz` (`tbnz`) of a register.
+                let test = if !self.fused[c.index()] {
+                    Err((true, self.reg(c), wide(self.ty(c)), None))
                 } else {
-                    let r = self.reg(c);
-                    let w = wide(self.ty(c));
-                    if next == Some(then) {
-                        self.e(Inst::Cb { nonzero: false, wide: w, src: r, target: ei });
-                        self.e(Inst::B { target: ti })
-                    } else {
-                        self.e(Inst::Cb { nonzero: true, wide: w, src: r, target: ti });
-                        self.e(Inst::B { target: ei })
+                    match f.inst(c).clone() {
+                        I::Icmp(..) if let Some((x, bit, _)) = self.compared_bit(c) => {
+                            let I::Icmp(ic, ..) = *f.inst(c) else { unreachable!() };
+                            Err((ic == ICond::Ne, self.reg(x), bit >= 32, Some(bit)))
+                        }
+                        I::Bin(BinOp::And, ..) => {
+                            let (x, bit, _) = self.bit_test(c).expect("a test of a bit");
+                            Err((true, self.reg(x), bit >= 32, Some(bit)))
+                        }
+                        I::Icmp(ic, x, y) if self.constant(y) == Some(0) => {
+                            let t = self.ty(x);
+                            match ic {
+                                ICond::Eq | ICond::Ne => Err((ic == ICond::Ne, self.reg(x), wide(t), None)),
+                                // The sign bit, of a narrow integer too,
+                                // whose register has it zero-extended.
+                                ICond::Slt | ICond::Sge => {
+                                    Err((ic == ICond::Slt, self.reg(x), wide(t), Some(t.bits() as u8 - 1)))
+                                }
+                                _ => Ok(self.compare(ic, x, y)),
+                            }
+                        }
+                        I::Icmp(ic, x, y) => Ok(self.compare(ic, x, y)),
+                        I::Fcmp(fc, x, y) => {
+                            let double = self.ty(x) == Type::F64;
+                            let (rx, ry) = (self.reg(x), self.reg(y));
+                            self.e(Inst::FCmp { double, a: rx, b: ry });
+                            Ok(fcond(fc))
+                        }
+                        _ => unreachable!("a fused condition"),
+                    }
+                };
+                let (to, fall, holds) = if next == Some(then) { (ei, ti, false) } else { (ti, ei, true) };
+                match test {
+                    Ok(cond) => self.e(Inst::BCond { cond: if holds { cond } else { cond.invert() }, target: to }),
+                    Err((nonzero, src, wide, bit)) => {
+                        self.e(Inst::Cb { nonzero: nonzero == holds, wide, src, bit, target: to })
                     }
                 }
+                self.e(Inst::B { target: fall })
             }
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
                 for (k, to) in cases {
-                    if k < 4096 {
+                    if arith_imm(k) {
                         self.e(Inst::CmpImm { wide: wide(t), a: r, imm: k as u32 });
                     } else {
                         let tmp = self.tmp(Class::Int);

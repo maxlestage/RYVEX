@@ -294,8 +294,10 @@ fn every_backend_maps_its_code() {
             for b in &f.blocks {
                 for &v in &b.insts {
                     let free = matches!(f.inst(v), ryvex_ir::Inst::Phi(_) | ryvex_ir::Inst::Param(_));
-                    let fused =
-                        name_fuses(f, v) || name == "x86-64" && x86_64_fuses(f, v) || truncation_stored(name, f, v);
+                    let fused = name_fuses(f, v)
+                        || name == "x86-64" && x86_64_fuses(f, v)
+                        || name == "aarch64" && aarch64_fuses(f, v)
+                        || truncation_stored(name, f, v);
                     assert!(free || marked(v) || fused, "{name}: @{} {v:?}", f.name);
                 }
             }
@@ -346,8 +348,20 @@ fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
 /// made a `ptr` for them (`[rbx + rcx * 8]`).
 fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     use ryvex_ir::{BinOp, CastOp, Inst};
-    let users: Vec<Value> = f
-        .blocks
+    let users = users(f, v);
+    match *f.inst(v) {
+        Inst::Load(..) => users.len() == 1,
+        Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
+        Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
+            matches!(users[..], [u] if matches!(*f.inst(u), Inst::Store(x, ..) if x == v))
+        }
+        _ => false,
+    }
+}
+
+/// The instructions that read `v`.
+fn users(f: &ryvex_ir::Function, v: Value) -> Vec<Value> {
+    f.blocks
         .iter()
         .flat_map(|b| &b.insts)
         .copied()
@@ -356,25 +370,47 @@ fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
             f.inst(u).for_each_arg(|x| reads |= x == v);
             reads
         })
-        .collect();
-    fn address_only(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
-        users.iter().all(|&u| match *f.inst(u) {
-            Inst::Load(a, _) => a == v,
-            Inst::Store(x, a, _) => a == v && x != v,
-            Inst::Cast(CastOp::Bitcast, _) => f.blocks.iter().flat_map(|b| &b.insts).all(|&w| {
-                let mut reads = false;
-                f.inst(w).for_each_arg(|x| reads |= x == u);
-                !reads || matches!(*f.inst(w), Inst::Load(a, _) | Inst::Store(_, a, _) if a == u)
-            }),
-            _ => false,
-        })
-    }
+        .collect()
+}
+
+/// Whether only loads and stores read `v` as their address, or as the
+/// `ptr` it is made into for them.
+fn address_only(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
+    use ryvex_ir::{CastOp, Inst};
+    users.iter().all(|&u| match *f.inst(u) {
+        Inst::Load(a, _) => a == v,
+        Inst::Store(x, a, _) => a == v && x != v,
+        Inst::Cast(CastOp::Bitcast, _) => f.blocks.iter().flat_map(|b| &b.insts).all(|&w| {
+            let mut reads = false;
+            f.inst(w).for_each_arg(|x| reads |= x == u);
+            !reads || matches!(*f.inst(w), Inst::Load(a, _) | Inst::Store(_, a, _) if a == u)
+        }),
+        _ => false,
+    })
+}
+
+/// On AArch64, instructions whose code is in the instruction that reads
+/// them, which have no mark of their own: an address read only by loads
+/// and stores, or made a `ptr` for them (`[x1, x2, lsl #3]`, `[x1, w2,
+/// sxtw #2]`), a product read once by an addition or a subtraction
+/// (`madd`, `msub`), the `and` of a bit that a branch tests (`tbnz`), what
+/// only the count of a shift reads (an `and` of the bits it takes, an
+/// extension, a truncation), and a comparison read by a branch or a
+/// selection (`fcmp` and `b.cond`, `csel`).
+fn aarch64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
+    use ryvex_ir::{BinOp, CastOp, Inst, Term};
+    let users = users(f, v);
+    let branched = f.blocks.iter().any(|b| matches!(b.term, Term::Br(c, ..) if c == v));
+    let once = |p: &dyn Fn(&Inst) -> bool| matches!(users[..], [u] if p(f.inst(u)));
     match *f.inst(v) {
-        Inst::Load(..) => users.len() == 1,
         Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
-        Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
-            matches!(users[..], [u] if matches!(*f.inst(u), Inst::Store(x, ..) if x == v))
-        }
+        Inst::Bin(BinOp::Mul, ..) => once(&|u| matches!(u, Inst::Bin(BinOp::Add | BinOp::Sub, ..))),
+        Inst::Bin(BinOp::And, ..) if branched && users.is_empty() => true,
+        Inst::Bin(BinOp::And, ..) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, _) => once(&|u| {
+            matches!(u, Inst::Icmp(..) | Inst::Bin(BinOp::And | BinOp::Shl | BinOp::LShr | BinOp::AShr, ..))
+                || matches!(u, Inst::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, _))
+        }),
+        Inst::Icmp(..) | Inst::Fcmp(..) => branched || once(&|u| matches!(u, Inst::Select(..))),
         _ => false,
     }
 }

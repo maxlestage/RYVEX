@@ -972,6 +972,16 @@ pub fn run_prologue(arch: Arch, code: &[u8], m: &mut Machine) -> (Vec<u16>, usiz
             let float = word >> 26 & 1 == 1;
             m.store(reg(m, 31) + 8 * (word >> 10 & 0xfff) as u64, m.reg(source(float)));
             stored.push(source(float));
+        } else if (word & 0xffc0_0000 == 0xa900_0000 || word & 0xffc0_0000 == 0x6d00_0000) && rn == 31 && callers {
+            // stp xt, xt2 / dt, dt2, [sp, #imm7 * 8]
+            let float = word >> 26 & 1 == 1;
+            let imm = (((word >> 15 & 0x7f) as i64) << 57 >> 57) * 8;
+            let second = (word >> 10 & 31) as u16;
+            let second = if float { 64 + second } else { second };
+            let at = reg(m, 31).wrapping_add(imm as u64);
+            m.store(at, m.reg(source(float)));
+            m.store(at + 8, m.reg(second));
+            stored.extend([source(float), second]);
         } else if (word & 0xffe0_0c00 == 0xf800_0000 || word & 0xffe0_0c00 == 0xfc00_0000) && rn == 31 && callers {
             // stur xt / dt, [sp, #imm9]
             let float = word >> 26 & 1 == 1;

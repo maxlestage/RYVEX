@@ -9,6 +9,7 @@ pub mod darwin;
 pub mod helpers;
 pub mod inst;
 pub mod lower;
+pub mod pairs;
 pub mod windows;
 
 use inst::*;
@@ -118,6 +119,7 @@ fn compile_function_unwind(
         }
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    pairs::merge(&mut lowered.code.blocks);
     // The frame, from sp up: outgoing arguments, spills, slots, saved
     // registers; then x29 and x30.
     let mut saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
@@ -173,11 +175,13 @@ fn compile_function_unwind(
         if frame.size > 0 {
             asm.add_any(true, SP as u32, SP as u32, frame.size as u64);
         }
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let (m, rt) = if r >= V0 { (Mem::D, (r - V0) as u32) } else { (Mem::X, r as u32) };
-            asm.mem(m, false, rt, SP as u32, frame.save_base as i64 + 8 * i as i64);
-            let below = 16 + frame.size - frame.save_base - 8 * i as u32;
-            asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), below)));
+        for (i, two) in frame.saved_pairs() {
+            let regs = &frame.saved[i..i + 1 + two as usize];
+            asm.save(regs, false, SP as u32, frame.save_base as i64 + 8 * i as i64);
+            for (k, &r) in regs.iter().enumerate() {
+                let below = 16 + frame.size - frame.save_base - 8 * (i + k) as u32;
+                asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), below)));
+            }
         }
     })
     .map_err(|far| far.error(&f.name))?;
@@ -509,9 +513,10 @@ b4:
         let prologue =
             [(4, Cfi::DefCfaOffset(16)), (4, Cfi::Saved(29, 16)), (4, Cfi::Saved(30, 8)), (8, Cfi::DefCfaRegister(29))];
         assert_eq!(u.cfi[..4], prologue);
-        // v1 and v2 live across the calls, in x19 to x28: each saved by
-        // `str xN, [sp, #offset]` just before its rule, at an address that
-        // is this many bytes below the frame address.
+        // v1 and v2 live across the calls, in x19 to x28: saved by `stp
+        // xA, xB, [sp, #offset]` (or `str xN` for one) just before their
+        // rules, at an address that is this many bytes below the frame
+        // address.
         let saved: Vec<(u32, u8, u32)> = u.cfi[4..]
             .iter()
             .map_while(|&(at, c)| match c {
@@ -522,12 +527,22 @@ b4:
         assert!(saved.len() >= 2, "{:?}", u.cfi);
         let size = (word(8) >> 10) & 0xfff;
         assert_eq!(word(8) & 0xffc0_03ff, 0xd100_03ff, "sub sp, sp, #size");
+        let mut pairs = 0;
         for &(at, r, below) in &saved {
             let store = word(at - 4);
             assert!((19..=28).contains(&r));
-            assert_eq!(store & 0xffc0_03ff, 0xf900_03e0 | r as u32, "str x{r}, [sp, #offset]");
-            assert_eq!(below, 16 + size - 8 * ((store >> 10) & 0xfff));
+            let off = if store & 0xffc0_03e0 == 0xa900_03e0 {
+                let (a, b, k) = (store & 31, (store >> 10) & 31, (store >> 15) & 0x7f);
+                assert!(r as u32 == a || r as u32 == b, "stp x{a}, x{b}, [sp, #offset] saves x{r}");
+                pairs += 1;
+                8 * k + if r as u32 == b { 8 } else { 0 }
+            } else {
+                assert_eq!(store & 0xffc0_03ff, 0xf900_03e0 | r as u32, "str x{r}, [sp, #offset]");
+                8 * ((store >> 10) & 0xfff)
+            };
+            assert_eq!(below, 16 + size - off);
         }
+        assert!(pairs >= 2, "{:?}", u.cfi);
         // The two epilogues: the registers are back before `mov sp, x29`,
         // the frame address is sp after `ldp x29, x30, [sp], #16`; the
         // rules of before come back after `ret`, unless the function ends
@@ -726,7 +741,10 @@ b2:
         let blocks = || {
             vec![
                 block(
-                    vec![Inst::Cb { nonzero: true, wide: true, src: x(0), target: 1 }, Inst::B { target: 2 }],
+                    vec![
+                        Inst::Cb { nonzero: true, wide: true, src: x(0), bit: None, target: 1 },
+                        Inst::B { target: 2 },
+                    ],
                     vec![1, 2],
                 ),
                 block(vec![Inst::Brk], vec![]),

@@ -164,6 +164,15 @@ impl Mem {
     }
 }
 
+/// The index of a memory operand: a register scaled by 1 or by the size
+/// of the access (`lsl`), or its low 32 bits sign-extended first (`sxtw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub reg: Reg,
+    pub scale: u8,
+    pub sxtw: bool,
+}
+
 /// Where a value of the frame is: a slot of the IR, or a spill slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRef {
@@ -200,7 +209,8 @@ pub enum Inst {
         b: Reg,
         shift: u8,
     },
-    /// `add` / `sub` of a 12-bit immediate.
+    /// `add` / `sub` of a 12-bit immediate, shifted left by 12 or not
+    /// (`imm` a multiple of 4096 below 2^24).
     AddImm {
         sub: bool,
         wide: bool,
@@ -257,28 +267,81 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// `and`, `orr` or `eor` of a bitmask immediate (see [`bitmask`]).
+    LogicImm {
+        op: AluOp,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        imm: u64,
+    },
+    /// `madd` (`dst = c + a * b`) or `msub` (`c - a * b`).
+    MAdd {
+        sub: bool,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     /// `cbnz` over a `brk`: stops the program when `src` is 0.
     TrapIfZero {
         wide: bool,
         src: Reg,
     },
     /// The memory operands of loads and stores are `[base + off]`, or
-    /// `[base + index * scale]` (`scale` 1 or the size of the access, `off`
-    /// 0) with an index.
+    /// `[base + index]` (`off` 0) with an index.
     Load {
         m: Mem,
         dst: Reg,
         base: Reg,
-        index: Option<(Reg, u8)>,
+        index: Option<Index>,
         off: i32,
     },
     Store {
         m: Mem,
         src: Reg,
         base: Reg,
-        index: Option<(Reg, u8)>,
+        index: Option<Index>,
         off: i32,
     },
+    /// `ldp`: `a` from `[base + off]`, `b` from the bytes after, once
+    /// registers are allocated (see [`crate::pairs`]).
+    LoadPair {
+        m: Mem,
+        a: Reg,
+        b: Reg,
+        base: Reg,
+        off: i32,
+    },
+    /// `stp`, as [`Inst::LoadPair`].
+    StorePair {
+        m: Mem,
+        a: Reg,
+        b: Reg,
+        base: Reg,
+        off: i32,
+    },
+    /// A load or a store that adds `off` to its base, once registers are
+    /// allocated: before the access (`[base, #off]!`, `pre`) or after it
+    /// (`[base], #off`).
+    LoadWb {
+        m: Mem,
+        dst: Reg,
+        base: Reg,
+        off: i32,
+        pre: bool,
+    },
+    StoreWb {
+        m: Mem,
+        src: Reg,
+        base: Reg,
+        off: i32,
+        pre: bool,
+    },
+    /// An instruction that another one took in (the second of a pair, the
+    /// addition of a base that a load or a store writes back): no code.
+    Merged,
     /// An address in the frame.
     AddrFrame {
         dst: Reg,
@@ -344,11 +407,13 @@ pub enum Inst {
         cond: Cond,
         target: usize,
     },
-    /// `cbz` / `cbnz`.
+    /// `cbz` / `cbnz`; with a bit, `tbz` / `tbnz`, which test it alone
+    /// (and reach ±32 KiB only).
     Cb {
         nonzero: bool,
         wide: bool,
         src: Reg,
+        bit: Option<u8>,
         target: usize,
     },
     /// The epilogue, then `ret`.
@@ -452,6 +517,13 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// `fmov` of an immediate of 8 bits (see [`fmov_imm`]), or `movi dd,
+    /// #0` for none: a float constant without a general register.
+    FMovImm {
+        double: bool,
+        dst: Reg,
+        imm8: Option<u8>,
+    },
     /// `fmov` from a general register (`wn` to `sd`, `xn` to `dd`).
     FMovFromInt {
         double: bool,
@@ -550,16 +622,35 @@ impl MachInst for Inst {
             | Inst::FCvt { dst, src, .. }
             | Inst::MovV { dst, src }
             | Inst::Neon2 { dst, src, .. }
-            | Inst::AddImm { dst, a: src, .. } => {
+            | Inst::AddImm { dst, a: src, .. }
+            | Inst::LogicImm { dst, a: src, .. } => {
                 f(src, Use);
                 f(dst, Def)
             }
             Inst::Load { dst, base, index, .. } => {
                 f(base, Use);
-                if let Some((i, _)) = index {
-                    f(i, Use);
+                if let Some(i) = index {
+                    f(&mut i.reg, Use);
                 }
                 f(dst, Def)
+            }
+            Inst::LoadPair { a, b, base, .. } => {
+                f(base, Use);
+                f(a, Def);
+                f(b, Def)
+            }
+            Inst::StorePair { a, b, base, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(base, Use)
+            }
+            Inst::LoadWb { dst, base, .. } => {
+                f(base, UseDef);
+                f(dst, Def)
+            }
+            Inst::StoreWb { src, base, .. } => {
+                f(src, Use);
+                f(base, UseDef)
             }
             Inst::MovImm { dst, .. }
             | Inst::Cset { dst, .. }
@@ -570,6 +661,7 @@ impl MachInst for Inst {
             | Inst::AddrSym { dst, .. }
             | Inst::LoadFrameV { dst, .. }
             | Inst::VSplatBit { dst, .. }
+            | Inst::FMovImm { dst, .. }
             | Inst::AddrGot { dst, .. } => f(dst, Def),
             Inst::Neon3 { dst, a, b, .. } => {
                 f(a, Use);
@@ -592,7 +684,7 @@ impl MachInst for Inst {
                 f(b, Use);
                 f(dst, Def)
             }
-            Inst::FMadd { dst, a, b, c, .. } => {
+            Inst::FMadd { dst, a, b, c, .. } | Inst::MAdd { dst, a, b, c, .. } => {
                 f(a, Use);
                 f(b, Use);
                 f(c, Use);
@@ -609,8 +701,8 @@ impl MachInst for Inst {
             Inst::Store { src, base, index, .. } => {
                 f(src, Use);
                 f(base, Use);
-                if let Some((i, _)) = index {
-                    f(i, Use);
+                if let Some(i) = index {
+                    f(&mut i.reg, Use);
                 }
             }
             Inst::CmpImm { a: src, .. }
@@ -634,7 +726,7 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::UnwindTo { .. } => {}
+            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::UnwindTo { .. } | Inst::Merged => {}
             Inst::Landing => {
                 f(&mut Reg::phys(X0), Def);
                 f(&mut Reg::phys(X1), Def)
@@ -741,6 +833,27 @@ impl Frame {
 }
 
 impl Frame {
+    /// The saved registers by pairs where `stp` and `ldp` reach them, from
+    /// sp in the prologue and from the base of the epilogue (x29 in a
+    /// function that moves sp): the index of each first one, and whether
+    /// the next one, of the same class, is with it.
+    pub fn saved_pairs(&self) -> Vec<(usize, bool)> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.saved.len() {
+            let at = self.save_base as i64 + 8 * i as i64;
+            let reaches = |off: i64| i32::try_from(off).is_ok_and(|off| pair_reaches(Mem::X, off));
+            let two = self.saved.get(i + 1).is_some_and(|&next| (next >= V0) == (self.saved[i] >= V0))
+                && reaches(at)
+                && reaches(self.from_base(at).1);
+            out.push((i, two));
+            i += 1 + two as usize;
+        }
+        out
+    }
+}
+
+impl Frame {
     /// The base register and offset of a place of the frame.
     pub fn place(&self, at: FrameRef) -> (u8, i64) {
         let off = match at {
@@ -787,6 +900,52 @@ pub fn fmadd(neg_product: bool, neg_addend: bool) -> u32 {
     }
 }
 
+/// The fields `N:immr:imms` of a bitmask immediate of `and`, `orr` and
+/// `eor` (bits 22 to 10 of the instruction), if `imm` is one: a run of
+/// ones rotated in an element of 2, 4, 8, 16, 32 or 64 bits, repeated
+/// (of 32 bits for a 32-bit operation, whose upper half `imm` ignores).
+pub fn bitmask(imm: u64, wide: bool) -> Option<u32> {
+    let imm = if wide { imm } else { (imm & 0xffff_ffff) | imm << 32 };
+    if imm == 0 || imm == u64::MAX {
+        return None;
+    }
+    let mut size = 64;
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1u64 << half) - 1;
+        if imm & mask != (imm >> half) & mask {
+            break;
+        }
+        size = half;
+    }
+    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let elt = imm & mask;
+    let ones = elt.count_ones();
+    let run = (1u64 << ones) - 1;
+    let ror = |x: u64, r: u32| if r == 0 { x } else { ((x >> r) | (x << (size - r))) & mask };
+    // The rotation that brings the run of ones to the low bits.
+    let rot = (0..size).find(|&r| ror(elt, r) == run)?;
+    let immr = (size - rot) % size;
+    let nimms = (!(size - 1) << 1) | (ones - 1);
+    let n = ((nimms >> 6) & 1) ^ 1;
+    Some(n << 12 | immr << 6 | (nimms & 0x3f))
+}
+
+/// The 8 bits of `fmov` of an immediate that give the float of these bits
+/// (`double`, or the low 32 bits of a single), if one does: ±(16 + m) / 16
+/// × 2^e, `m` from 0 to 15, `e` from -3 to 4.
+pub fn fmov_imm(bits: u64, double: bool) -> Option<u8> {
+    (0..=255u8).find(|&k| {
+        let (a, b, low) = ((k >> 7) as u64, ((k >> 6) & 1) as u64, (k & 0x3f) as u64);
+        let x = if double {
+            a << 63 | (b ^ 1) << 62 | (if b == 1 { 0xff } else { 0 }) << 54 | low << 48
+        } else {
+            a << 31 | (b ^ 1) << 30 | (if b == 1 { 0x1f } else { 0 }) << 25 | low << 19
+        };
+        x == bits
+    })
+}
+
 /// The scalar rounding of a float to an integer, and that of the lanes of
 /// a vector (`.4s`; bit 22 set for `.2d`): `frintm` toward minus
 /// infinity, `frintp` toward plus infinity, `frintz` toward zero, `frintn`
@@ -816,6 +975,18 @@ fn ftype(double: bool) -> u32 {
 pub fn add_imm(wide: bool, sub: bool, rd: u32, rn: u32, imm: u32, shift: bool) -> u32 {
     debug_assert!(imm < 4096);
     sf(wide) | if sub { 0x5100_0000 } else { 0x1100_0000 } | (shift as u32) << 22 | imm << 10 | rn << 5 | rd
+}
+
+/// The 12 bits of an immediate of `add`, `sub`, `cmp`, and whether they
+/// are shifted left by 12 (an immediate of 4096 or more, a multiple of
+/// 4096 below 2^24).
+fn shifted_imm(imm: u32) -> (u32, bool) {
+    if imm < 4096 {
+        (imm, false)
+    } else {
+        debug_assert!(imm & 0xfff == 0 && imm < 1 << 24, "{imm:#x} is no immediate of add");
+        (imm >> 12, true)
+    }
 }
 
 /// `add`/`sub` (extended register, `uxtx`): sp may be `rd` or `rn`.
@@ -860,6 +1031,33 @@ pub fn mem_reg(m: Mem, load: bool, rt: u32, rn: u32, rm: u32) -> u32 {
     (op & !0x0100_0000) | 0x0020_6800 | rm << 16 | rn << 5 | rt
 }
 
+/// Load or store at `rn + imm9`, `rn` written with the address before the
+/// access (`pre`, `[rn, #imm9]!`) or after it (`[rn], #imm9`).
+pub fn mem_wb(m: Mem, load: bool, rt: u32, rn: u32, imm9: i32, pre: bool) -> u32 {
+    mem_unscaled(m, load, rt, rn, imm9) | if pre { 0xc00 } else { 0x400 }
+}
+
+/// `ldp` / `stp` at `rn + off`, `off` a multiple of the size of `m` (`W`,
+/// `X`, `S`, `D`, `Q`) of 7 bits once divided by it.
+pub fn mem_pair(m: Mem, load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    let op = match m {
+        Mem::W => 0x2900_0000,
+        Mem::X => 0xa900_0000,
+        Mem::S => 0x2d00_0000,
+        Mem::D => 0x6d00_0000,
+        Mem::Q => 0xad00_0000,
+        Mem::B | Mem::H => unreachable!("no pairs of bytes"),
+    };
+    let imm7 = ((off >> m.scale()) as u32) & 0x7f;
+    op | (load as u32) << 22 | imm7 << 15 | rt2 << 10 | rn << 5 | rt
+}
+
+/// Whether `ldp` and `stp` of `m` reach `off`.
+pub fn pair_reaches(m: Mem, off: i32) -> bool {
+    let size = 1 << m.scale();
+    !matches!(m, Mem::B | Mem::H) && off % size == 0 && (-64..64).contains(&(off / size))
+}
+
 pub const RET: u32 = 0xd65f_03c0;
 pub const NOP: u32 = 0xd503_201f;
 pub const BRK: u32 = 0xd420_0000;
@@ -880,6 +1078,8 @@ pub struct Fixup {
     /// 19 bits, ±1 MiB), its number among those of the function; `None`
     /// for `b` (26 bits, ±128 MiB).
     pub cond: Option<usize>,
+    /// `tbz` or `tbnz`, whose field is 14 bits (±32 KiB).
+    pub tb: bool,
 }
 
 /// Machine code being written, with the branches to fix once blocks are placed.
@@ -974,6 +1174,17 @@ impl Asm {
         }
     }
 
+    /// Saves one or two registers (`str`, `stp`) at `rn + off`, or reads
+    /// them back (`load`: `ldr`, `ldp`); two in [`Frame::saved_pairs`].
+    pub fn save(&mut self, regs: &[u8], load: bool, rn: u32, off: i64) {
+        let m = if regs[0] >= V0 { Mem::D } else { Mem::X };
+        let rt = |r: u8| Asm::reg_num(Reg::phys(r));
+        match *regs {
+            [a, b] => self.w(mem_pair(m, load, rt(a), rt(b), rn, off as i32)),
+            _ => self.mem(m, load, rt(regs[0]), rn, off),
+        }
+    }
+
     /// A load or a store at `rn + off`, whatever the offset.
     pub fn mem(&mut self, m: Mem, load: bool, rt: u32, rn: u32, off: i64) {
         let size = 1i64 << m.scale();
@@ -988,33 +1199,36 @@ impl Asm {
     }
 
     /// A load or a store at `rn + off`, or at `rn + index * scale`.
-    fn mem_at(&mut self, m: Mem, load: bool, rt: u32, rn: u32, index: Option<(Reg, u8)>, off: i32) {
-        let Some((index, scale)) = index else { return self.mem(m, load, rt, rn, off as i64) };
+    fn mem_at(&mut self, m: Mem, load: bool, rt: u32, rn: u32, index: Option<Index>, off: i32) {
+        let Some(Index { reg, scale, sxtw }) = index else { return self.mem(m, load, rt, rn, off as i64) };
         debug_assert!(off == 0, "no offset with an index");
         debug_assert!(scale == 1 || scale as u32 == 1 << m.scale(), "an index scaled by 1 or the size");
         let shifted = if scale > 1 { 0x1000 } else { 0 };
-        self.w(mem_reg(m, load, rt, rn, gpr(index)) | shifted);
+        let w = mem_reg(m, load, rt, rn, gpr(reg)) | shifted;
+        // The option `sxtw` (110) in place of `lsl` (011).
+        self.w(if sxtw { (w & !0xe000) | 0xc000 } else { w });
     }
 
     fn reg_num(r: Reg) -> u32 {
         if r.num() >= V0 { fpr(r) } else { gpr(r) }
     }
 
-    fn branch(&mut self, word: u32, target: usize, cond: Option<usize>) {
-        self.fixups.push(Fixup { at: self.code.len(), block: target, cond });
+    fn branch(&mut self, word: u32, target: usize, cond: Option<usize>, tb: bool) {
+        self.fixups.push(Fixup { at: self.code.len(), block: target, cond, tb });
         self.w(word);
     }
 
     /// A conditional branch, `word`, to `target`; or, if it is one of
-    /// [`Asm::long`], `inverse` over a `b` to `target`.
-    fn cond_branch(&mut self, word: u32, inverse: u32, target: usize) {
+    /// [`Asm::long`], `inverse` over a `b` to `target`. `tb`: `tbz` or
+    /// `tbnz`, of a shorter reach.
+    fn cond_branch(&mut self, word: u32, inverse: u32, target: usize, tb: bool) {
         let k = self.conds;
         self.conds += 1;
         if self.long.get(k).copied().unwrap_or(false) {
             self.w(inverse | 2 << 5);
-            self.branch(0x1400_0000, target, None)
+            self.branch(0x1400_0000, target, None, false)
         } else {
-            self.branch(word, target, Some(k))
+            self.branch(word, target, Some(k), tb)
         }
     }
 
@@ -1024,11 +1238,9 @@ impl Asm {
     /// x30 are back; the code after the `ret` that follows has the rules of
     /// before.
     pub fn epilogue(&mut self, frame: &Frame) {
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let m = if r >= V0 { Mem::D } else { Mem::X };
-            let rt = Asm::reg_num(Reg::phys(r));
+        for (i, two) in frame.saved_pairs() {
             let (base, off) = frame.from_base(frame.save_base as i64 + 8 * i as i64);
-            self.mem(m, true, rt, base as u32, off);
+            self.save(&frame.saved[i..i + 1 + two as usize], true, base as u32, off);
         }
         let at = self.code.len() as u32;
         self.unwind.cfi.push((at, Cfi::Remember));
@@ -1056,7 +1268,10 @@ impl Asm {
                 let op = if *sub { AluOp::Sub } else { AluOp::Add };
                 self.w(sf(*wide) | op.base() | gpr(*b) << 16 | (*shift as u32) << 10 | gpr(*a) << 5 | gpr(*dst))
             }
-            Inst::AddImm { sub, wide, dst, a, imm } => self.w(add_imm(*wide, *sub, gpr(*dst), gpr(*a), *imm, false)),
+            Inst::AddImm { sub, wide, dst, a, imm } => {
+                let (imm, shift) = shifted_imm(*imm);
+                self.w(add_imm(*wide, *sub, gpr(*dst), gpr(*a), imm, shift))
+            }
             Inst::Bfm { signed, wide, dst, src, immr, imms } => {
                 self.w(bfm(*signed, *wide, gpr(*dst), gpr(*src), *immr as u32, *imms as u32))
             }
@@ -1069,7 +1284,8 @@ impl Asm {
             }
             Inst::CmpImm { wide, a, imm } => {
                 // subs zr, a, #imm
-                self.w(sf(*wide) | 0x7100_001f | imm << 10 | gpr(*a) << 5)
+                let (imm, shift) = shifted_imm(*imm);
+                self.w(sf(*wide) | 0x7100_001f | (shift as u32) << 22 | imm << 10 | gpr(*a) << 5)
             }
             Inst::Cset { cond, dst } => self.w(csinc(false, gpr(*dst), ZR as u32, ZR as u32, cond.invert())),
             Inst::Csel { cond, wide, dst, a, b } => {
@@ -1086,6 +1302,36 @@ impl Asm {
             Inst::Store { m, src, base, index, off } => {
                 self.mem_at(*m, false, Asm::reg_num(*src), gpr(*base), *index, *off)
             }
+            Inst::LoadPair { m, a, b, base, off } => {
+                self.w(mem_pair(*m, true, Asm::reg_num(*a), Asm::reg_num(*b), gpr(*base), *off))
+            }
+            Inst::StorePair { m, a, b, base, off } => {
+                self.w(mem_pair(*m, false, Asm::reg_num(*a), Asm::reg_num(*b), gpr(*base), *off))
+            }
+            Inst::LoadWb { m, dst, base, off, pre } => {
+                self.w(mem_wb(*m, true, Asm::reg_num(*dst), gpr(*base), *off, *pre))
+            }
+            Inst::StoreWb { m, src, base, off, pre } => {
+                self.w(mem_wb(*m, false, Asm::reg_num(*src), gpr(*base), *off, *pre))
+            }
+            Inst::Merged => {}
+            Inst::LogicImm { op, wide, dst, a, imm } => {
+                let base = match op {
+                    AluOp::And => 0x1200_0000,
+                    AluOp::Orr => 0x3200_0000,
+                    _ => 0x5200_0000,
+                };
+                let fields = bitmask(*imm, *wide).expect("a bitmask immediate");
+                self.w(sf(*wide) | base | fields << 10 | gpr(*a) << 5 | gpr(*dst))
+            }
+            Inst::MAdd { sub, wide, dst, a, b, c } => {
+                let op = if *sub { 0x1b00_8000 } else { 0x1b00_0000 };
+                self.w(sf(*wide) | op | gpr(*b) << 16 | gpr(*c) << 10 | gpr(*a) << 5 | gpr(*dst))
+            }
+            Inst::FMovImm { double, dst, imm8: Some(k) } => {
+                self.w(0x1e20_1000 | ftype(*double) | (*k as u32) << 13 | fpr(*dst))
+            }
+            Inst::FMovImm { dst, imm8: None, .. } => self.w(0x2f00_e400 | fpr(*dst)),
             Inst::AddrFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
                 // Rounded in what the frame keeps for it.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
@@ -1195,20 +1441,25 @@ impl Asm {
             Inst::Svc { .. } => self.w(SVC0),
             Inst::B { target } => {
                 if next_block != Some(*target) {
-                    self.branch(0x1400_0000, *target, None)
+                    self.branch(0x1400_0000, *target, None, false)
                 }
             }
             Inst::BCond { cond, target } => {
-                self.cond_branch(0x5400_0000 | *cond as u32, 0x5400_0000 | cond.invert() as u32, *target)
+                self.cond_branch(0x5400_0000 | *cond as u32, 0x5400_0000 | cond.invert() as u32, *target, false)
             }
-            Inst::Cb { nonzero, wide, src, target } => {
+            Inst::Cb { nonzero, wide, src, bit: None, target } => {
                 let word = |nonzero| sf(*wide) | if nonzero { 0x3500_0000 } else { 0x3400_0000 } | gpr(*src);
-                self.cond_branch(word(*nonzero), word(!*nonzero), *target)
+                self.cond_branch(word(*nonzero), word(!*nonzero), *target, false)
+            }
+            Inst::Cb { nonzero, src, bit: Some(bit), target, .. } => {
+                let (b5, b40) = ((*bit as u32) >> 5, (*bit as u32) & 31);
+                let word = |nonzero| b5 << 31 | if nonzero { 0x3700_0000 } else { 0x3600_0000 } | b40 << 19 | gpr(*src);
+                self.cond_branch(word(*nonzero), word(!*nonzero), *target, true)
             }
             Inst::Ret { .. } => match frame.epilogue {
                 Some(epilogue) => {
                     if next_block != Some(epilogue) {
-                        self.branch(0x1400_0000, epilogue, None)
+                        self.branch(0x1400_0000, epilogue, None, false)
                     }
                 }
                 None => {
@@ -1274,8 +1525,9 @@ impl Asm {
     /// refused.
     pub fn finish(&mut self) -> std::result::Result<(), Far> {
         let rel = |f: &Fixup| (self.block_at[f.block] as i64 - f.at as i64) >> 2;
+        let reach = |f: &Fixup| if f.tb { 1 << 13 } else { 1 << 18 };
         let far: Vec<usize> =
-            (self.fixups.iter()).filter_map(|f| f.cond.filter(|_| !(-(1 << 18)..1 << 18).contains(&rel(f)))).collect();
+            (self.fixups.iter()).filter_map(|f| f.cond.filter(|_| !(-reach(f)..reach(f)).contains(&rel(f)))).collect();
         if !far.is_empty() {
             let mut long = self.long.clone();
             long.resize(self.conds, false);
@@ -1290,6 +1542,7 @@ impl Asm {
         for f in &self.fixups {
             let w = u32::from_le_bytes(self.code[f.at..f.at + 4].try_into().expect("4 bytes"));
             let w = match f.cond {
+                Some(_) if f.tb => w | ((rel(f) as u32) & 0x3fff) << 5,
                 Some(_) => w | ((rel(f) as u32) & 0x7_ffff) << 5,
                 None => w | (rel(f) as u32) & 0x3ff_ffff,
             };
@@ -1368,10 +1621,12 @@ mod tests {
         // ldrb w12, [x10, x27] / str x3, [x1, x2, lsl #3] / ldr x3, [x1, x2]
         // / ldr w5, [sp, x7, lsl #2] / strh wzr, [x2, x9, lsl #1] /
         // ldr d1, [x0, x5, lsl #3] / str s2, [x4, x6]
-        let load =
-            |m, dst, base, i, scale| one(Inst::Load { m, dst, base: x(base), index: Some((x(i), scale)), off: 0 });
-        let store =
-            |m, src, base, i, scale| one(Inst::Store { m, src, base: x(base), index: Some((x(i), scale)), off: 0 });
+        let load = |m, dst, base, i, scale| {
+            one(Inst::Load { m, dst, base: x(base), index: Some(Index { reg: x(i), scale, sxtw: false }), off: 0 })
+        };
+        let store = |m, src, base, i, scale| {
+            one(Inst::Store { m, src, base: x(base), index: Some(Index { reg: x(i), scale, sxtw: false }), off: 0 })
+        };
         assert_eq!(store(Mem::B, x(24), 10, 12, 1), [0x382c6958]);
         assert_eq!(load(Mem::B, x(12), 10, 27, 1), [0x387b694c]);
         assert_eq!(store(Mem::X, x(3), 1, 2, 8), [0xf8227823]);
@@ -1428,7 +1683,7 @@ mod tests {
         let frame = Frame::empty();
         let body = |a: &mut Asm| {
             a.emit(&Inst::BCond { cond: Cond::Eq, target: 1 }, &frame, None);
-            a.emit(&Inst::Cb { nonzero: false, wide: true, src: Reg::phys(3), target: 1 }, &frame, None);
+            a.emit(&Inst::Cb { nonzero: false, wide: true, src: Reg::phys(3), bit: None, target: 1 }, &frame, None);
             a.emit(&Inst::BCond { cond: Cond::Lt, target: 0 }, &frame, None);
             for _ in 0..1 << 18 {
                 a.w(NOP);
@@ -1449,6 +1704,102 @@ mod tests {
         assert_eq!((word(0), word(1)), (0x5400_0041, 0x1400_0000 | (end - 1)));
         assert_eq!((word(2), word(3)), (0xb500_0043, 0x1400_0000 | (end - 3)));
         assert_eq!(word(4), 0x5400_0000 | Cond::Lt as u32 | (-4i32 as u32 & 0x7_ffff) << 5);
+    }
+
+    /// The instructions of bitmask immediates, multiplication-additions of
+    /// integers, pairs, write-backs, indexes of 32 bits sign-extended,
+    /// float immediates and shifted immediates, as llvm-mc encodes them.
+    #[test]
+    fn immediates_pairs_and_write_backs() {
+        let (x, v) = (Reg::phys, |n: u8| Reg::phys(V0 + n));
+        let logic = |op, wide, d, a, imm| one(Inst::LogicImm { op, wide, dst: x(d), a: x(a), imm });
+        // and w10, w10, #0x1 / and x1, x2, #0xfffffffffffffff8 / orr w3, w4,
+        // #0xff00 / eor x5, x6, #0x5555555555555555 / and x7, x8,
+        // #0x1ffffffffffffff8
+        assert_eq!(logic(AluOp::And, false, 10, 10, 1), [0x1200014a]);
+        assert_eq!(logic(AluOp::And, true, 1, 2, !7), [0x927df041]);
+        assert_eq!(logic(AluOp::Orr, false, 3, 4, 0xff00), [0x32181c83]);
+        assert_eq!(logic(AluOp::Eor, true, 5, 6, 0x5555_5555_5555_5555), [0xd200f0c5]);
+        assert_eq!(logic(AluOp::And, true, 7, 8, 0x1fff_ffff_ffff_fff8), [0x927de507]);
+        // None for 0, all ones, and what is no rotated run of ones.
+        for (imm, wide) in [(0, true), (u64::MAX, true), (0xffff_ffff, false), (5, true), (0x1234, false)] {
+            assert_eq!(bitmask(imm, wide), None, "{imm:#x}");
+        }
+        // madd w0, w1, w2, w3 / msub x4, x5, x6, x7
+        assert_eq!(one(Inst::MAdd { sub: false, wide: false, dst: x(0), a: x(1), b: x(2), c: x(3) }), [0x1b020c20]);
+        assert_eq!(one(Inst::MAdd { sub: true, wide: true, dst: x(4), a: x(5), b: x(6), c: x(7) }), [0x9b069ca4]);
+        // ldp d1, d2, [x3, #-512] / stp x4, x5, [x6, #504] / ldp w7, w8, [x9,
+        // #8] / stp s10, s11, [x12, #-4] / ldp q1, q2, [x3, #1008]
+        let pair = |load, m, a, b, base, off| {
+            one(if load {
+                Inst::LoadPair { m, a, b, base: x(base), off }
+            } else {
+                Inst::StorePair { m, a, b, base: x(base), off }
+            })
+        };
+        assert_eq!(pair(true, Mem::D, v(1), v(2), 3, -512), [0x6d600861]);
+        assert_eq!(pair(false, Mem::X, x(4), x(5), 6, 504), [0xa91f94c4]);
+        assert_eq!(pair(true, Mem::W, x(7), x(8), 9, 8), [0x29412127]);
+        assert_eq!(pair(false, Mem::S, v(10), v(11), 12, -4), [0x2d3fad8a]);
+        assert_eq!(pair(true, Mem::Q, v(1), v(2), 3, 1008), [0xad5f8861]);
+        assert!(pair_reaches(Mem::X, -512) && pair_reaches(Mem::X, 504) && pair_reaches(Mem::Q, 1008));
+        assert!(!pair_reaches(Mem::X, 512) && !pair_reaches(Mem::X, 4) && !pair_reaches(Mem::H, 0));
+        // ldr x6, [x5], #8 / str d7, [x8, #-16]! / ldr w1, [x2], #-256 /
+        // str q3, [x4], #255
+        assert_eq!(one(Inst::LoadWb { m: Mem::X, dst: x(6), base: x(5), off: 8, pre: false }), [0xf84084a6]);
+        assert_eq!(one(Inst::StoreWb { m: Mem::D, src: v(7), base: x(8), off: -16, pre: true }), [0xfc1f0d07]);
+        assert_eq!(one(Inst::LoadWb { m: Mem::W, dst: x(1), base: x(2), off: -256, pre: false }), [0xb8500441]);
+        assert_eq!(one(Inst::StoreWb { m: Mem::Q, src: v(3), base: x(4), off: 255, pre: false }), [0x3c8ff483]);
+        // ldr x1, [x2, w3, sxtw #3] / str s4, [x5, w6, sxtw] / ldrb w7,
+        // [x8, w9, sxtw]
+        let index = |reg, scale| Some(Index { reg: x(reg), scale, sxtw: true });
+        assert_eq!(one(Inst::Load { m: Mem::X, dst: x(1), base: x(2), index: index(3, 8), off: 0 }), [0xf863d841]);
+        assert_eq!(one(Inst::Store { m: Mem::S, src: v(4), base: x(5), index: index(6, 1), off: 0 }), [0xbc26c8a4]);
+        assert_eq!(one(Inst::Load { m: Mem::B, dst: x(7), base: x(8), index: index(9, 1), off: 0 }), [0x3869c907]);
+        // fmov d1, #0.5 / fmov s2, #-31.0 / movi d3, #0
+        let half = fmov_imm(0.5f64.to_bits(), true);
+        let minus31 = fmov_imm((-31.0f32).to_bits() as u64, false);
+        assert_eq!(one(Inst::FMovImm { double: true, dst: v(1), imm8: half }), [0x1e6c1001]);
+        assert_eq!(one(Inst::FMovImm { double: false, dst: v(2), imm8: minus31 }), [0x1e37f002]);
+        assert_eq!(one(Inst::FMovImm { double: true, dst: v(3), imm8: None }), [0x2f00e403]);
+        for f in [0.1f64, 33.0, 0.0625 / 2.0, 1e10] {
+            assert_eq!(fmov_imm(f.to_bits(), true), None, "{f}");
+        }
+        // cmp x1, #1, lsl #12 / add w2, w3, #4095, lsl #12 / sub x4, x5, #5,
+        // lsl #12
+        assert_eq!(one(Inst::CmpImm { wide: true, a: x(1), imm: 0x1000 }), [0xf140043f]);
+        assert_eq!(one(Inst::AddImm { sub: false, wide: false, dst: x(2), a: x(3), imm: 0xfff000 }), [0x117ffc62]);
+        assert_eq!(one(Inst::AddImm { sub: true, wide: true, dst: x(4), a: x(5), imm: 0x5000 }), [0xd14014a4]);
+    }
+
+    /// `tbz` and `tbnz` reach ±32 KiB: beyond, the inverse over a `b`.
+    #[test]
+    fn tests_of_a_bit() {
+        let frame = Frame::empty();
+        let body = |a: &mut Asm, gap: usize| {
+            a.emit(&Inst::Cb { nonzero: false, wide: false, src: Reg::phys(1), bit: Some(0), target: 1 }, &frame, None);
+            a.emit(&Inst::Cb { nonzero: true, wide: true, src: Reg::phys(2), bit: Some(63), target: 0 }, &frame, None);
+            for _ in 0..gap {
+                a.w(NOP);
+            }
+            a.block_at[1] = a.code.len();
+        };
+        let mut a = Asm::new(2);
+        body(&mut a, 0);
+        a.finish().unwrap();
+        // tbz w1, #0, .+8 / tbnz x2, #63, .-4
+        assert_eq!(a.code, [0x36000041u32, 0xb7ffffe2].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let mut a = Asm::new(2);
+        body(&mut a, 1 << 13);
+        let Err(Far::Branches(long)) = a.finish() else { panic!("a test of a bit across 32 KiB") };
+        assert_eq!(long, [true, false]);
+        let mut a = Asm::new(2);
+        a.long = long;
+        body(&mut a, 1 << 13);
+        a.finish().unwrap();
+        let word = |i: usize| u32::from_le_bytes(a.code[4 * i..4 * i + 4].try_into().unwrap());
+        // tbnz w1, #0 over the `b`, then `b` to the end.
+        assert_eq!((word(0), word(1)), (0x3700_0041, 0x1400_0000 | (a.block_at[1] as u32 / 4 - 1)));
     }
 
     #[test]

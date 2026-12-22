@@ -495,3 +495,392 @@ fn fused_multiplication_additions_of_vectors() {
     }
     check("fma-vectors", text);
 }
+
+/// Writes IR: values and blocks numbered in order.
+struct Gen {
+    text: String,
+    values: u32,
+    blocks: u32,
+}
+
+impl Gen {
+    fn new() -> Gen {
+        Gen { text: String::new(), values: 0, blocks: 1 }
+    }
+
+    fn line(&mut self, s: &str) {
+        self.text.push_str("  ");
+        self.text.push_str(s);
+        self.text.push('\n');
+    }
+
+    fn val(&mut self, ty: &str, rhs: &str) -> String {
+        let v = format!("v{}", self.values);
+        self.values += 1;
+        self.line(&format!("{v}:{ty} = {rhs}"));
+        v
+    }
+
+    fn print(&mut self, ty: &str, v: &str) {
+        let x = match ty {
+            "i64" => v.to_string(),
+            "i32" | "i16" | "i8" => self.val("i64", &format!("sext {v}")),
+            _ => self.val("i64", &format!("fptosi {v}")),
+        };
+        self.line(&format!("call @print({x})"));
+    }
+
+    fn label(&mut self) -> String {
+        self.blocks += 1;
+        format!("b{}", self.blocks - 1)
+    }
+
+    fn start(&mut self, label: &str) {
+        self.text.push_str(&format!("{label}:\n"));
+    }
+
+    /// Prints 1 where `c` holds, else 0, through a branch on it.
+    fn branch(&mut self, c: &str) {
+        let (yes, no, join) = (self.label(), self.label(), self.label());
+        self.line(&format!("br {c}, {yes}, {no}"));
+        for (b, k) in [(&yes, 1), (&no, 0)] {
+            self.start(b);
+            let x = self.val("i64", &format!("iconst {k}"));
+            self.line(&format!("call @print({x})"));
+            self.line(&format!("jump {join}"));
+        }
+        self.start(&join);
+    }
+}
+
+/// Loads and stores of neighbouring bytes (`ldp`, `stp`) with what keeps
+/// them apart (an access of the same bytes between, a store through
+/// another base that is the same memory), the additions to a base that
+/// a load or a store writes back, the tests of a bit or a sign that
+/// branches make (`tbz`, `cbz`), bitmask immediates, truncations of an
+/// `i64` that only 32-bit instructions read, products added to integers
+/// (`madd`, `msub`), comparisons that set the flags of a selection or a
+/// branch (NaN too), counts of shifts taken modulo by the code, float
+/// constants (`fmov`, `movi`) and shifted immediates: what the
+/// interpreter prints.
+#[test]
+fn pairs_tests_of_bits_and_immediates() {
+    use ryvex_codegen::Backend;
+    use std::fmt::Write;
+    let mut text = with_print("data mut @buf align 16 = \"\" zeroes 512\n\n");
+    // Pairs, and the accesses between that keep them apart.
+    let mut g = Gen::new();
+    let (p, q, n) = (g.val("ptr", "param 0"), g.val("ptr", "param 1"), g.val("i64", "param 2"));
+    let twice = g.val("i64", &format!("add {n}, {n}"));
+    g.line(&format!("store {n}, {p}+0"));
+    g.line(&format!("store {twice}, {p}+8"));
+    let a = g.val("i64", &format!("load {p}+0"));
+    let b = g.val("i64", &format!("load {p}+8"));
+    let d = g.val("i64", &format!("sub {b}, {a}"));
+    g.print("i64", &d);
+    // A store of the bytes of the second load between the two.
+    let a = g.val("i64", &format!("load {p}+8"));
+    g.line(&format!("store {a}, {p}+16"));
+    let b = g.val("i64", &format!("load {p}+16"));
+    let s = g.val("i64", &format!("add {a}, {b}"));
+    g.print("i64", &s);
+    // A store through the other base, of the same memory.
+    let a = g.val("i64", &format!("load {p}+16"));
+    let k = g.val("i64", "iconst 77");
+    g.line(&format!("store {k}, {q}+24"));
+    let b = g.val("i64", &format!("load {p}+24"));
+    let s = g.val("i64", &format!("add {a}, {b}"));
+    g.print("i64", &s);
+    // A store, a load of its bytes, the next store.
+    let k = g.val("i64", "iconst 3");
+    g.line(&format!("store {k}, {p}+32"));
+    let a = g.val("i64", &format!("load {p}+32"));
+    let s = g.val("i64", &format!("add {a}, {k}"));
+    g.line(&format!("store {s}, {p}+40"));
+    let b = g.val("i64", &format!("load {p}+40"));
+    g.print("i64", &b);
+    // A store, a store of the same bytes through the other base, the next.
+    for (k, at) in [(11, format!("{p}+48")), (12, format!("{q}+48")), (13, format!("{p}+56"))] {
+        let k = g.val("i64", &format!("iconst {k}"));
+        g.line(&format!("store {k}, {at}"));
+    }
+    let a = g.val("i64", &format!("load {p}+48"));
+    let b = g.val("i64", &format!("load {p}+56"));
+    let s = g.val("i64", &format!("mul {a}, {b}"));
+    g.print("i64", &s);
+    // Floats of 8 and 4 bytes, integers of 4, offsets down and up,
+    // vectors of 16 bytes.
+    for (ty, size, int) in [("f64", 8, "i64"), ("f32", 4, "i32"), ("i32", 4, "i32"), ("f64x2", 16, "")] {
+        let base = 64 + 64 * (size / 4);
+        let x = match ty {
+            "f64x2" => g.val(ty, &format!("load {p}+0")),
+            "i32" => g.val(ty, &format!("trunc {n}")),
+            _ => g.val(ty, &format!("sitofp {n}")),
+        };
+        let op = |name: &str| match ty {
+            "i32" => name.to_string(),
+            "f64x2" => format!("vf{name}"),
+            _ => format!("f{name}"),
+        };
+        let y = g.val(ty, &format!("{} {x}, {x}", op("add")));
+        g.line(&format!("store {y}, {p}+{}", base + size));
+        g.line(&format!("store {x}, {p}+{base}"));
+        let a = g.val(ty, &format!("load {p}+{base}"));
+        let m = g.val(ty, &format!("{} {a}, {a}", op("mul")));
+        let b = g.val(ty, &format!("load {p}+{}", base + size));
+        let s = g.val(ty, &format!("{} {m}, {b}", op("sub")));
+        if ty == "f64x2" {
+            for lane in 0..2 {
+                let e = g.val("f64", &format!("vextract {s}, {lane}"));
+                let bits = g.val("i64", &format!("bitcast {e}"));
+                g.print("i64", &bits);
+            }
+        } else if ty == "i32" {
+            g.print(ty, &s);
+        } else {
+            let bits = g.val(int, &format!("bitcast {s}"));
+            g.print(int, &bits);
+        }
+    }
+    g.line("ret");
+    writeln!(text, "fn @pairs(ptr, ptr, i64) {{\nb0:\n{}}}\n", g.text).unwrap();
+    // Write-backs: a sum through a pointer that advances after each load,
+    // a fill through one that advances before each store.
+    writeln!(
+        text,
+        "fn @sum(ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:ptr = iconst 8
+  v4:i64 = iconst 1
+  jump b1
+b1:
+  v5:ptr = phi [b0: v0], [b1: v8]
+  v6:i64 = phi [b0: v2], [b1: v9]
+  v7:i64 = phi [b0: v1], [b1: v10]
+  v11:i64 = load v5+0
+  v8:ptr = add v5, v3
+  v9:i64 = add v6, v11
+  v10:i64 = sub v7, v4
+  v12:i8 = icmp ne v10, v2
+  br v12, b1, b2
+b2:
+  ret v9
+}}
+
+fn @fill(ptr, i64) {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:ptr = iconst 8
+  v4:i64 = iconst 3
+  jump b1
+b1:
+  v5:ptr = phi [b0: v0], [b1: v7]
+  v6:i64 = phi [b0: v2], [b1: v8]
+  v9:i64 = mul v6, v4
+  store v9, v5+8
+  v7:ptr = add v5, v3
+  v8:i64 = add v6, v4
+  v10:i8 = icmp slt v8, v1
+  br v10, b1, b2
+b2:
+  ret
+}}
+"
+    )
+    .unwrap();
+    // Tests of bits and signs, immediates, truncations, products,
+    // comparisons, shifts, constants.
+    let mut g = Gen::new();
+    let (x, y, f) = (g.val("i64", "param 0"), g.val("i32", "param 1"), g.val("f64", "param 2"));
+    for k in [0u32, 5, 31, 32, 63] {
+        let m = g.val("i64", &format!("iconst {}", 1u64 << k));
+        let c = g.val("i64", &format!("and {x}, {m}"));
+        g.branch(&c);
+        let zero = g.val("i64", "iconst 0");
+        let c = g.val("i64", &format!("and {m}, {x}"));
+        let c = g.val("i8", &format!("icmp eq {c}, {zero}"));
+        g.branch(&c);
+    }
+    for k in [3u32, 31] {
+        let t = g.val("i32", &format!("trunc {x}"));
+        let m = g.val("i32", &format!("iconst {}", 1u64 << k));
+        let c = g.val("i32", &format!("and {t}, {m}"));
+        let zero = g.val("i32", "iconst 0");
+        let c = g.val("i8", &format!("icmp ne {c}, {zero}"));
+        g.branch(&c);
+    }
+    for (ty, v) in [("i64", x.clone()), ("i32", y.clone())] {
+        for narrow in ["", "i16", "i8"] {
+            let (ty, v) =
+                if narrow.is_empty() { (ty, v.clone()) } else { (narrow, g.val(narrow, &format!("trunc {v}"))) };
+            let zero = g.val(ty, "iconst 0");
+            for c in ["slt", "sge", "eq", "ne"] {
+                let c = g.val("i8", &format!("icmp {c} {v}, {zero}"));
+                g.branch(&c);
+            }
+        }
+    }
+    // Bitmask immediates, of each width, of either side.
+    for (ty, k) in [
+        ("i64", "-8"),
+        ("i64", "6148914691236517205"),
+        ("i64", "4294901760"),
+        ("i32", "65280"),
+        ("i32", "-2"),
+        ("i16", "4080"),
+        ("i8", "-16"),
+        ("i64", "5"),
+    ] {
+        let v = if ty == "i64" { x.clone() } else { g.val(ty, &format!("trunc {x}")) };
+        let k = g.val(ty, &format!("iconst {k}"));
+        for op in ["and", "or", "xor"] {
+            let r = g.val(ty, &format!("{op} {v}, {k}"));
+            g.print(ty, &r);
+            let r = g.val(ty, &format!("{op} {k}, {v}"));
+            g.print(ty, &r);
+        }
+    }
+    // Truncations read in 32 bits, and one that an extension of zeros reads.
+    let t = g.val("i32", &format!("trunc {x}"));
+    let u = g.val("i32", &format!("add {t}, {y}"));
+    g.print("i32", &u);
+    let s = g.val("i64", &format!("sext {t}"));
+    g.print("i64", &s);
+    let z = g.val("i64", &format!("zext {t}"));
+    g.print("i64", &z);
+    let h = g.val("f64", &format!("sitofp {t}"));
+    g.print("f64", &h);
+    let c = g.val("i8", &format!("icmp slt {t}, {y}"));
+    g.branch(&c);
+    // Products added and subtracted, of 64, 32 and 8 bits.
+    for ty in ["i64", "i32", "i8"] {
+        let (a, b) = if ty == "i64" {
+            (x.clone(), g.val("i64", &format!("sext {y}")))
+        } else {
+            (g.val(ty, &format!("trunc {x}")), if ty == "i32" { y.clone() } else { g.val(ty, &format!("trunc {y}")) })
+        };
+        let m = g.val(ty, &format!("mul {a}, {b}"));
+        let s = g.val(ty, &format!("add {m}, {b}"));
+        g.print(ty, &s);
+        let m = g.val(ty, &format!("mul {a}, {a}"));
+        let s = g.val(ty, &format!("sub {b}, {m}"));
+        g.print(ty, &s);
+        let minus7 = g.val(ty, "iconst -7");
+        let r = g.val(ty, &format!("srem {a}, {minus7}"));
+        g.print(ty, &r);
+        let seven = g.val(ty, "iconst 7");
+        let r = g.val(ty, &format!("urem {a}, {seven}"));
+        let r = if ty == "i64" { r } else { g.val("i64", &format!("zext {r}")) };
+        g.print("i64", &r);
+    }
+    let k = g.val("i8", &format!("fcmp oeq {f}, {f}"));
+    g.branch(&k);
+    g.line("ret");
+    writeln!(text, "fn @tests(i64, i32, f64) {{\nb0:\n{}}}\n", g.text).unwrap();
+    // Floats compared, NaN among them; shifts; constants.
+    let mut g = Gen::new();
+    let (a, b, n) = (g.val("f64", "param 0"), g.val("f64", "param 1"), g.val("i64", "param 2"));
+    for c in ["oeq", "une", "olt", "ole", "ogt", "oge"] {
+        let k = g.val("i8", &format!("fcmp {c} {a}, {b}"));
+        g.branch(&k);
+        let k = g.val("i8", &format!("fcmp {c} {a}, {b}"));
+        let one = g.val("i64", "iconst 1");
+        let two = g.val("i64", "iconst 2");
+        let s = g.val("i64", &format!("select {k}, {one}, {two}"));
+        g.print("i64", &s);
+        let s = g.val("f64", &format!("select {k}, {a}, {b}"));
+        let s = g.val("i64", &format!("bitcast {s}"));
+        g.print("i64", &s);
+        let k = g.val("i8", &format!("icmp {} {n}, {one}", if c == "olt" { "slt" } else { "ugt" }));
+        let s = g.val("i64", &format!("select {k}, {n}, {two}"));
+        g.print("i64", &s);
+    }
+    let t = g.val("i32", &format!("trunc {n}"));
+    for (ty, mask) in [("i64", 63), ("i32", 31), ("i64", 127)] {
+        let count = g.val("i32", &format!("iconst {mask}"));
+        let count = g.val("i32", &format!("and {t}, {count}"));
+        let count = if ty == "i64" { g.val("i64", &format!("zext {count}")) } else { count };
+        let v = if ty == "i64" { g.val("i64", "iconst -81985529216486896") } else { g.val("i32", "iconst -19088744") };
+        for op in ["shl", "lshr", "ashr"] {
+            let r = g.val(ty, &format!("{op} {v}, {count}"));
+            g.print(ty, &r);
+        }
+    }
+    for c in ["0.0", "-0.0", "0.5", "-31.0", "1e10", "100.25"] {
+        for ty in ["f64", "f32"] {
+            let k = g.val(ty, &format!("fconst {c}"));
+            let int = if ty == "f64" { "i64" } else { "i32" };
+            let bits = g.val(int, &format!("bitcast {k}"));
+            g.print(int, &bits);
+        }
+    }
+    for k in ["4096", "16773120", "20480", "-4096"] {
+        let c = g.val("i64", &format!("iconst {k}"));
+        let s = g.val("i64", &format!("add {n}, {c}"));
+        g.print("i64", &s);
+        let s = g.val("i64", &format!("sub {n}, {c}"));
+        g.print("i64", &s);
+        let c = g.val("i8", &format!("icmp ugt {n}, {c}"));
+        g.branch(&c);
+    }
+    g.line("ret");
+    writeln!(text, "fn @floats(f64, f64, i64) {{\nb0:\n{}}}\n", g.text).unwrap();
+    // main: each with values on both sides of the tests.
+    let mut g = Gen::new();
+    let buf = g.val("ptr", "addr @buf");
+    let five = g.val("i64", "iconst 5");
+    g.line(&format!("call @pairs({buf}, {buf}, {five})"));
+    let ten = g.val("i64", "iconst 10");
+    let off = g.val("ptr", "iconst 256");
+    let at = g.val("ptr", &format!("add {buf}, {off}"));
+    g.line(&format!("call @fill({at}, {ten})"));
+    let s = g.val("i64", &format!("call @sum({at}, {ten})"));
+    g.print("i64", &s);
+    for (x, y, f) in [
+        ("0", "0", "1.5"),
+        ("-1", "-1", "-2.25"),
+        ("-9223372036854775807", "2147483647", "0.0"),
+        ("2147483681", "-2147483648", "1e300"),
+        ("6442450975", "-7", "-0.0"),
+        ("-4294967296", "40", "3.0"),
+    ] {
+        let (x, y, f) = (
+            g.val("i64", &format!("iconst {x}")),
+            g.val("i32", &format!("iconst {y}")),
+            g.val("f64", &format!("fconst {f}")),
+        );
+        g.line(&format!("call @tests({x}, {y}, {f})"));
+    }
+    let values = ["1.0", "-1.0", "0.0", "-0.0", "NaN", "inf"];
+    for (i, a) in values.iter().enumerate() {
+        for b in values {
+            let (a, b) = (g.val("f64", &format!("fconst {a}")), g.val("f64", &format!("fconst {b}")));
+            let n = g.val("i64", &format!("iconst {}", [0, 1, 2, 70, -3, 4096][i]));
+            g.line(&format!("call @floats({a}, {b}, {n})"));
+        }
+    }
+    let ret = g.val("i32", "iconst 0");
+    g.line(&format!("ret {ret}"));
+    writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
+    // The instructions: pairs, write-backs and tests of bits are there.
+    let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let obj = ryvex_a64::A64.compile(&m).unwrap();
+    let words = |name: &str| -> Vec<u32> {
+        let f = obj.functions.iter().find(|f| f.name == name).unwrap();
+        f.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    };
+    let count = |name: &str, mask: u32, word: u32| words(name).iter().filter(|&&w| w & mask == word).count();
+    // ldp and stp (signed offset), of any size.
+    assert!(count("pairs", 0x3bc0_0000, 0x2940_0000) >= 4, "ldp");
+    assert!(count("pairs", 0x3bc0_0000, 0x2900_0000) >= 4, "stp");
+    // ldr [x], #imm and str [x, #imm]!
+    assert_eq!(count("sum", 0xffe0_0c00, 0xf840_0400), 1, "ldr x, [x], #8");
+    assert_eq!(count("fill", 0xffe0_0c00, 0xf800_0c00), 1, "str x, [x, #8]!");
+    assert!(count("tests", 0x7e00_0000, 0x3600_0000) >= 15, "tbz, tbnz");
+    check("neighbours", &text);
+}
