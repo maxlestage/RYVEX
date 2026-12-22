@@ -239,7 +239,7 @@ impl Taken<'_, '_> {
                 InstKind::Cast { op, .. } if op == "bitcast" || op == "addrspacecast" => follow(visited, size),
                 InstKind::Select { .. } => follow(visited, size),
                 InstKind::Phi { .. } => visited.insert(user) && follow(visited, size),
-                InstKind::Gep { source, base, indices } if is(base, name) => match self.offset(source, indices) {
+                InstKind::Gep { source, base, indices, .. } if is(base, name) => match self.offset(source, indices) {
                     Some(offset) if offset < size => follow(visited, size - offset),
                     _ => true,
                 },

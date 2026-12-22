@@ -19,8 +19,12 @@
 //! one of them with a value from outside compares their extensions (both
 //! extensions keep the unsigned order and equality, `sext` the signed order
 //! too). What else reads the narrow values reads the truncation of the wide
-//! ones, which costs nothing on the 64-bit targets (a 32-bit register is
-//! the low half of its 64-bit one).
+//! ones, which costs nothing on x86-64 and AArch64 (a 32-bit register is
+//! the low half of its 64-bit one), and an instruction on RISC-V, MIPS64
+//! and LoongArch64 (which keep an `i32` sign-extended): a phi after the
+//! loop that reads a narrow value on its way out takes the truncation on
+//! that edge alone (at the end of the block that leaves, when it jumps;
+//! else in a block of its own on the edge), not at each turn.
 //!
 //! Only on targets of 64-bit pointers, where an index is extended to 64
 //! bits and a 64-bit counter is a register: on a 32-bit target it would
@@ -96,7 +100,8 @@ struct Plan {
     cmps: Vec<Value>,
     /// What else reads the members: it reads their truncation, made
     /// right after the wide value for a reader in the loop, before the
-    /// reader for one after it (so that the loop does not compute it).
+    /// reader for one after it, and on the edge out of the loop for a phi
+    /// after it (so that the loop does not compute it).
     readers: Vec<(Value, Reader)>,
 }
 
@@ -438,7 +443,24 @@ fn apply(
                 if let Inst::Phi(incoming) = f.inst(u).clone() {
                     let mut incoming = incoming;
                     for e in incoming.iter_mut().filter(|e| e.1 == x) {
-                        e.1 = if in_loop(e.0) { trunc(f, x, None, false) } else { trunc(f, x, Some(e.0), true) };
+                        e.1 = if !in_loop(e.0) {
+                            trunc(f, x, Some(e.0), true)
+                        } else if in_loop(b) {
+                            trunc(f, x, None, false)
+                        } else {
+                            // Read on the way out: the truncation on that
+                            // edge alone, not at each turn (at the end of
+                            // the block that leaves when it jumps, else in
+                            // a block of its own on the edge).
+                            match f.block(e.0).term {
+                                Term::Jump(_) => trunc(f, x, Some(e.0), true),
+                                Term::Br(_, t, o) if t != o && !f.is_landing(b) => {
+                                    e.0 = split_edge(f, e.0, b);
+                                    trunc(f, x, Some(e.0), true)
+                                }
+                                _ => trunc(f, x, None, false),
+                            }
+                        };
                     }
                     *f.inst_mut(u) = Inst::Phi(incoming);
                     continue;
@@ -470,6 +492,27 @@ fn apply(
         mark(dead, x);
         made.members.insert(x, (wide[&x], p.signed));
     }
+}
+
+/// A block of its own on the edge from `from` to `to`, which is the only
+/// edge between them: `from` goes to it, it jumps to `to`, and the phis of
+/// `to` take from it what they took from `from`.
+fn split_edge(f: &mut Function, from: Block, to: Block) -> Block {
+    let n = f.add_block();
+    f.block_mut(n).term = Term::Jump(to);
+    f.block_mut(from).term.map_successors(|s| {
+        if *s == to {
+            *s = n;
+        }
+    });
+    for phi in phis(f, to) {
+        if let Inst::Phi(incoming) = f.inst_mut(phi) {
+            for e in incoming.iter_mut().filter(|e| e.0 == from) {
+                e.0 = n;
+            }
+        }
+    }
+    n
 }
 
 fn mark(dead: &mut Vec<bool>, v: Value) {

@@ -74,7 +74,7 @@ pub mod unwind;
 pub mod windows;
 pub mod x87;
 
-use ryvex_ir::{ByteOrder, Data, DataLayout, Linkage};
+use ryvex_ir::{Addressing, ByteOrder, Data, DataLayout, Linkage};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,10 +201,21 @@ impl Arch {
         }
     }
 
+    /// The addresses the loads and stores of the architecture compute in
+    /// their operands, as its backend writes them: a scaled index on x86-64,
+    /// i686, AArch64 and ARMv7, a constant alone elsewhere.
+    pub fn addressing(self) -> Addressing {
+        match self {
+            Arch::X86_64 | Arch::I686 | Arch::Aarch64 | Arch::Armv7 => Addressing::Indexed,
+            _ => Addressing::Offset,
+        }
+    }
+
     /// What the interpreter and the optimizer are told of the memory of the
-    /// architecture: its byte order, and the width of a `ptr`.
+    /// architecture: its byte order, the width of a `ptr`, and what its
+    /// accesses compute ([`Arch::addressing`]).
     pub fn data_layout(self) -> DataLayout {
-        DataLayout::new(self.byte_order(), self.pointer_bits() / 8)
+        DataLayout::new(self.byte_order(), self.pointer_bits() / 8).with_addressing(self.addressing())
     }
 }
 

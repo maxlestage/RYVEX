@@ -26,14 +26,20 @@
 //! once the same way, one of a product when none wraps, unless the
 //! operation promises not to wrap (`nsw` for the signed range, `nuw` for
 //! the unsigned one): its result is then the exact one, within the
-//! numbers of its type. `i < n` never says anything of `i + 1`. Signed and unsigned ranges are kept apart, one giving the
+//! numbers of its type. Read as ranges, `i < n` never says anything of
+//! `i + 1`; but a side of a comparison that is a value plus a constant by
+//! additions and subtractions that promise not to wrap in the order
+//! compared (`nsw` for the signed one, `nuw` for the unsigned one) is that
+//! exact sum, which the facts on the same values bound: with `i + 1` an
+//! `add nsw`, `i < n` decides `i + 1 <= n`, `i < n - 1` decides `i + 1 <
+//! n`, `i + 2 < n` decides `i < n`. Signed and unsigned ranges are kept apart, one giving the
 //! other only when it does not cross the place where the two orders
 //! differ; two values both in the lower half of both orders compare the
 //! same way in each.
 
 use crate::util::{ConstPool, Replacements, drop_phi_entries_if_no_edge, mask};
 use ryvex_ir::analysis::{Cfg, DomTree, positions};
-use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -42,6 +48,9 @@ use std::collections::HashMap;
 const MAX_DOMINATORS: usize = 128;
 /// The facts a block takes, at most.
 const MAX_FACTS: usize = 64;
+/// The additions of a constant that promise not to wrap that a side of a
+/// comparison is taken apart through, at most.
+const OFFSET_DEPTH: u32 = 4;
 /// How deep ranges look into the operands of an instruction, or into the
 /// other side of a fact.
 const RANGE_DEPTH: u32 = 3;
@@ -630,6 +639,122 @@ impl<'f> Pass<'f> {
         }
     }
 
+    /// `s` as a value (or a constant) plus a constant, exactly, in the
+    /// signed order or not: through the additions and subtractions of a
+    /// constant that promise not to wrap in that order (`nsw` for the
+    /// signed one, `nuw` for the other), which then compute the exact sum.
+    fn offset(&self, s: Side, signed: bool) -> (Side, i128) {
+        let f = self.f;
+        let (mut cur, mut off) = (s, 0i128);
+        for _ in 0..OFFSET_DEPTH {
+            let Side::Val(v) = cur else { break };
+            let ty = f.value_type(v);
+            let k = |x: Value| match self.side(x) {
+                Side::Const(c) => Some(if signed { sext(ty, c) as i128 } else { c as i128 }),
+                Side::Val(_) => None,
+            };
+            let keeps = |w: Wrap| if signed { w.nsw() } else { w.nuw() };
+            let (next, d) = match *f.inst(v) {
+                Inst::Bin(BinOp::Add, a, b, w) if keeps(w) => match (k(a), k(b)) {
+                    (_, Some(c)) => (a, c),
+                    (Some(c), _) => (b, c),
+                    _ => break,
+                },
+                Inst::Bin(BinOp::Sub, a, b, w) if keeps(w) => match k(b) {
+                    Some(c) => (a, -c),
+                    None => break,
+                },
+                _ => break,
+            };
+            cur = self.side(next);
+            off += d;
+        }
+        (cur, off)
+    }
+
+    /// Whether the facts decide `x rel y` of type `ty` once each side is
+    /// read as a value plus a constant ([`Pass::offset`]): with `i + 1` an
+    /// `add nsw`, `i < n` says `i + 1 <= n`, `i < n - 1` (a `sub nsw`)
+    /// says `i + 1 < n`, and `i + 2 < n` says `i < n`. Of the difference
+    /// of the two values, each fact on the same two gives a bound (or one
+    /// value it is not), all of them exact sums in the integers.
+    fn by_offsets(&self, facts: &[Fact], ty: Type, rel: Rel, x: Side, y: Side) -> Option<bool> {
+        let orders: &[bool] = match rel {
+            Rel::Slt | Rel::Sle => &[true],
+            Rel::Ult | Rel::Ule => &[false],
+            Rel::Eq | Rel::Ne => &[true, false],
+        };
+        for &signed in orders {
+            let (rx, ox) = self.offset(x, signed);
+            let (ry, oy) = self.offset(y, signed);
+            let num = |s: Side| match s {
+                Side::Const(c) => Some(if signed { sext(ty, c) as i128 } else { c as i128 }),
+                Side::Val(_) => None,
+            };
+            // The bounds of `rx - ry`, and the values it is not.
+            let (mut lo, mut hi) = (i128::MIN, i128::MAX);
+            let mut not = vec![];
+            if rx == ry {
+                (lo, hi) = (0, 0);
+            } else if let (Some(a), Some(b)) = (num(rx), num(ry)) {
+                (lo, hi) = (a - b, a - b);
+            } else {
+                for fact in facts.iter().filter(|fact| fact.ty == ty) {
+                    let order = match fact.rel {
+                        Rel::Slt | Rel::Sle => Some(true),
+                        Rel::Ult | Rel::Ule => Some(false),
+                        Rel::Eq | Rel::Ne => None,
+                    };
+                    if order.is_some_and(|o| o != signed) {
+                        continue;
+                    }
+                    // `ra + oa rel rb + ob`: `ra - rb rel ob - oa`.
+                    let (ra, oa) = self.offset(fact.a, signed);
+                    let (rb, ob) = self.offset(fact.b, signed);
+                    let k = ob - oa;
+                    // `rx - ry` is `ra - rb`, or its opposite.
+                    let same = if (ra, rb) == (rx, ry) {
+                        true
+                    } else if (ra, rb) == (ry, rx) {
+                        false
+                    } else {
+                        continue;
+                    };
+                    match (fact.rel, same) {
+                        (Rel::Slt | Rel::Ult, true) => hi = hi.min(k - 1),
+                        (Rel::Sle | Rel::Ule, true) => hi = hi.min(k),
+                        (Rel::Slt | Rel::Ult, false) => lo = lo.max(1 - k),
+                        (Rel::Sle | Rel::Ule, false) => lo = lo.max(-k),
+                        (Rel::Eq, _) => {
+                            let d = if same { k } else { -k };
+                            (lo, hi) = (lo.max(d), hi.min(d));
+                        }
+                        (Rel::Ne, _) => not.push(if same { k } else { -k }),
+                    }
+                }
+            }
+            // Facts that contradict each other: a place never reached.
+            if lo > hi {
+                return None;
+            }
+            // `x rel y` is `rx - ry rel q`.
+            let q = oy - ox;
+            let known = match rel {
+                Rel::Slt | Rel::Ult if hi < q => Some(true),
+                Rel::Slt | Rel::Ult if lo >= q => Some(false),
+                Rel::Sle | Rel::Ule if hi <= q => Some(true),
+                Rel::Sle | Rel::Ule if lo > q => Some(false),
+                Rel::Eq | Rel::Ne if lo == q && hi == q => Some(rel == Rel::Eq),
+                Rel::Eq | Rel::Ne if q < lo || q > hi || not.contains(&q) => Some(rel == Rel::Ne),
+                _ => None,
+            };
+            if known.is_some() {
+                return known;
+            }
+        }
+        None
+    }
+
     /// Whether `a cond b` is decided where `facts` hold, `a` and `b` being
     /// read as they are there.
     fn decide(&self, facts: &[Fact], cond: ICond, a: Value, b: Value) -> Option<bool> {
@@ -641,6 +766,9 @@ impl<'f> Pass<'f> {
         let ty = self.f.value_type(a);
         let (x, y) = (self.side(a), self.side(b));
         if let Some(known) = self.written(facts, ty, rel, x, y) {
+            return Some(known);
+        }
+        if let Some(known) = self.by_offsets(facts, ty, rel, x, y) {
             return Some(known);
         }
         self.budget.set(RANGE_BUDGET);
@@ -935,6 +1063,71 @@ b4:
         assert!(read(&after, 6), "{after}");
         same(&before, &after, pairs());
         assert_eq!(outcome(&alone(&after), &[254, 0]), Err(true));
+    }
+
+    /// The same with arithmetic that promises not to wrap: `i < n - 1`
+    /// (`sub nsw`) says `i + 1 < n` (`add nsw`) in the signed order, as
+    /// `nuw` does in the unsigned one; `i < n` says `i + 1 <= n` and `i + 1
+    /// != n + 1`, and `i + 2 < n` says `i < n`. The arguments that break a
+    /// promise are left out: the result has no meaning there.
+    #[test]
+    fn sums_that_promise_not_to_wrap() {
+        let text = |flag: &str, lt: &str, le: &str| {
+            format!(
+                "fn @next(i8, i8) -> i8 {{
+b0:
+  v0:i8 = param 0
+  v1:i8 = param 1
+  v2:i8 = iconst 1
+  v12:i8 = iconst 2
+  v13:i8 = add {flag} v0, v12
+  v14:i8 = icmp {lt} v13, v1
+  br v14, b5, b6
+b1:
+  v5:i8 = add {flag} v0, v2
+  v6:i8 = icmp {lt} v5, v1
+  v7:i8 = icmp {le} v5, v3
+  v8:i8 = add {flag} v1, v2
+  v9:i8 = icmp ne v5, v8
+  v10:i8 = and v7, v9
+  v11:i8 = and v6, v10
+  br v11, b2, b4
+b2:
+  ret v5
+b3:
+  ret v2
+b4:
+  trap
+b5:
+  v15:i8 = icmp {lt} v0, v1
+  ret v15
+b6:
+  v3:i8 = sub {flag} v1, v2
+  v4:i8 = icmp {lt} v0, v3
+  br v4, b1, b3
+}}"
+            )
+        };
+        for (flag, lt, le, signed) in [("nsw", "slt", "sle", true), ("nuw", "ult", "ule", false)] {
+            let (before, after) = pass(&text(flag, lt, le));
+            for v in [6, 7, 9, 15] {
+                assert!(!read(&after, v), "{flag} v{v}\n{after}");
+            }
+            let keeps = |x: u64, d: i64| {
+                if signed {
+                    (-128..=127).contains(&(x as u8 as i8 as i64 + d))
+                } else {
+                    (0..=255).contains(&(x as i64 + d))
+                }
+            };
+            let args = pairs().filter(|a| keeps(a[0], 2) && keeps(a[1], 1) && keeps(a[1], -1));
+            same(&before, &after, args);
+        }
+        // Without the promises, nothing of it.
+        let (_, after) = pass(&text("", "slt", "sle"));
+        for v in [6, 7, 9, 15] {
+            assert!(read(&after, v), "v{v}\n{after}");
+        }
     }
 
     /// Ranges near the largest byte: `x < 200` gives `x + 50 < 250`, but

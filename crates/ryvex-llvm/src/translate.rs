@@ -2006,7 +2006,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 r?;
                 vec![]
             }
-            InstKind::Gep { source, base, indices } => self.gep_values(source, base, indices)?,
+            InstKind::Gep { source, base, indices, nusw, nuw } => {
+                let nsw = if *nusw { Wrap::NSW } else { Wrap::NONE };
+                let wrap = nsw.join(if *nuw { Wrap::NUW } else { Wrap::NONE });
+                self.gep_values(source, base, indices, wrap)?
+            }
             InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.vector_lanes(ty) => {
                 let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
                 let block = &mut self.f.blocks[self.cur.index()];
@@ -2227,14 +2231,22 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     /// `i * k` as an `i64`, for an index `i` of any integer type.
     pub fn bin_k_any(&mut self, i: Value, k: u64) -> Value {
+        self.bin_k_wrap(i, k, Wrap::NONE)
+    }
+
+    /// [`Self::bin_k_any`], the product promising `wrap` (a shift by the
+    /// power of two promises the same as the product by it).
+    pub fn bin_k_wrap(&mut self, i: Value, k: u64, wrap: Wrap) -> Value {
         let i = self.sresize(i, Type::I64);
-        if k == 1 {
-            i
+        let (op, k) = if k == 1 {
+            return i;
         } else if k.is_power_of_two() {
-            self.bin_k(BinOp::Shl, i, k.trailing_zeros() as u64)
+            (BinOp::Shl, k.trailing_zeros() as u64)
         } else {
-            self.bin_k(BinOp::Mul, i, k)
-        }
+            (BinOp::Mul, k)
+        };
+        let kv = self.iconst(Type::I64, k);
+        self.push(Inst::Bin(op, i, kv, wrap), Some(Type::I64))
     }
 
     /// Writes a value in a new slot; returns the slot.
@@ -2312,26 +2324,38 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn gep(&mut self, source: &Ty, base: &Typed, indices: &[Typed]) -> Result<Value, Error> {
+        self.gep_wrap(source, base, indices, Wrap::NONE)
+    }
+
+    /// [`Self::gep`], the arithmetic of the indices promising `wrap` (that
+    /// of `getelementptr inbounds`, `nusw` and `nuw`).
+    fn gep_wrap(&mut self, source: &Ty, base: &Typed, indices: &[Typed], wrap: Wrap) -> Result<Value, Error> {
         if matches!(self.lay().resolve(&base.ty)?, Ty::Vector(..)) {
             return err("getelementptr on vectors of pointers is not supported");
         }
         let p = self.scalar_op(base)?;
         let indices: Vec<GepIndex> = indices.iter().map(GepIndex::Operand).collect();
-        self.gep_from(source, p, &indices)
+        self.gep_from(source, p, &indices, wrap)
     }
 
     /// A `getelementptr` whose base or some index is a vector: a vector of
     /// addresses, each computed from its lane of the vectors and from the
     /// scalars (as `@llvm.masked.gather` and `@llvm.masked.scatter` take
     /// them).
-    pub fn gep_values(&mut self, source: &Ty, base: &Typed, indices: &[Typed]) -> Result<Vec<Value>, Error> {
+    pub fn gep_values(
+        &mut self,
+        source: &Ty,
+        base: &Typed,
+        indices: &[Typed],
+        wrap: Wrap,
+    ) -> Result<Vec<Value>, Error> {
         let mut n = None;
         for t in std::iter::once(&base.ty).chain(indices.iter().map(|i| &i.ty)) {
             if let Ty::Vector(m, _) = self.lay().resolve(t)? {
                 n = Some(*m as usize);
             }
         }
-        let Some(n) = n else { return Ok(vec![self.gep(source, base, indices)?]) };
+        let Some(n) = n else { return Ok(vec![self.gep_wrap(source, base, indices, wrap)?]) };
         let bases = self.typed(base)?;
         // The lanes of each index that is a vector, its scalar otherwise.
         let mut lanes: Vec<Option<(Vec<Value>, u32)>> = vec![];
@@ -2364,14 +2388,26 @@ impl<'a, 'm> Fx<'a, 'm> {
                     None => GepIndex::Operand(idx),
                 })
                 .collect();
-            out.push(self.gep_from(source, p, &list)?);
+            out.push(self.gep_from(source, p, &list, wrap)?);
         }
         Ok(out)
     }
 
-    fn gep_from(&mut self, source: &Ty, p: Value, indices: &[GepIndex]) -> Result<Value, Error> {
+    /// The address `p` plus the offsets of `indices` into `source`. With
+    /// `wrap` (`getelementptr inbounds`, `nusw`, `nuw`), each product of an
+    /// index by the size of its element promises not to wrap, as LLVM says
+    /// of it (`mul nsw`, `shl nsw`), and so does the sum of the offsets
+    /// chosen when the program runs while no constant offset came before
+    /// the second of them (LLVM promises it of the sums of all of them, in
+    /// their order); an index wider than the pointers, which LLVM
+    /// truncates first, promises nothing here.
+    fn gep_from(&mut self, source: &Ty, p: Value, indices: &[GepIndex], wrap: Wrap) -> Result<Value, Error> {
         let mut off: i64 = 0;
         let mut dynamic: Option<Value> = None;
+        let ptr_bits = 8 * self.lay().ptr_bytes as u32;
+        // Whether every index chosen when the program runs so far is as
+        // wide as the pointers or narrower: its product promises.
+        let mut narrow = true;
         let mut cur = source.clone();
         for (k, index) in indices.iter().enumerate() {
             let known = match *index {
@@ -2430,9 +2466,16 @@ impl<'a, 'm> Fx<'a, 'm> {
                         GepIndex::Lane(v, bits) => (v, bits),
                     };
                     let i = self.sext_in(i, bits);
-                    let x = self.bin_k_any(i, scale);
+                    narrow &= bits <= ptr_bits;
+                    let x = self.bin_k_wrap(i, scale, if bits <= ptr_bits { wrap } else { Wrap::NONE });
                     dynamic = Some(match dynamic {
-                        Some(d) => self.bin(BinOp::Add, d, x),
+                        Some(d) => {
+                            // The sum of the offsets so far is that of
+                            // these two when no constant came before.
+                            let w = if off == 0 && narrow { wrap } else { Wrap::NONE };
+                            let t = self.ty(d);
+                            self.push(Inst::Bin(BinOp::Add, d, x, w), Some(t))
+                        }
                         None => x,
                     });
                 }

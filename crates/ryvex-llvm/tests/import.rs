@@ -1383,3 +1383,51 @@ entry:
     // ((5 + 7 - 1) * 3 << 2) + 5 + 10
     assert_eq!(run(text).1, 147);
 }
+
+/// The arithmetic of the indices of `getelementptr inbounds` (or `nusw`)
+/// promises `nsw`, that of `nuw` promises `nuw`: the product of each index
+/// by the size of its element, and the sum of the offsets chosen when the
+/// program runs while no constant offset came before them. A plain
+/// `getelementptr` promises nothing.
+#[test]
+fn indices_of_getelementptr_inbounds_do_not_wrap() {
+    let text = "%struct.S = type { i32, [3 x i32] }
+
+@grid = global [4 x [3 x i32]] zeroinitializer, align 4
+@recs = global [2 x %struct.S] zeroinitializer, align 4
+
+define i32 @at(i64 %i, i64 %j, i32 %k) {
+entry:
+  %p = getelementptr inbounds [4 x [3 x i32]], ptr @grid, i64 0, i64 %i, i64 %j
+  store i32 7, ptr %p, align 4
+  %q = getelementptr nuw [4 x [3 x i32]], ptr @grid, i64 0, i64 %i, i32 %k
+  %a = load i32, ptr %q, align 4
+  %r = getelementptr inbounds [2 x %struct.S], ptr @recs, i64 0, i64 %i, i32 1, i64 %j
+  store i32 %a, ptr %r, align 4
+  %s = getelementptr [4 x [3 x i32]], ptr @grid, i64 0, i64 %j, i64 %i
+  %b = load i32, ptr %s, align 4
+  %c = load i32, ptr %r, align 4
+  %d = add i32 %b, %c
+  ret i32 %d
+}
+
+define i32 @main() {
+entry:
+  %r = call i32 @at(i64 1, i64 2, i32 2)
+  ret i32 %r
+}
+";
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let f = m.function("at").unwrap().to_string();
+    // @grid[i][j]: `mul nsw` by 12, `shl nsw` by 2 and their `add nsw`;
+    // @grid[i][k] (`nuw`): `mul nuw`, `shl nuw`, `add nuw`; @recs[i].f[j]:
+    // `mul nsw` by 16 and `shl nsw`, their sum after the offset of the
+    // field without a flag; @grid[j][i]: nothing.
+    assert_eq!(f.matches("= mul nsw ").count() + f.matches("= shl nsw ").count(), 4, "{f}");
+    assert_eq!(f.matches("= add nsw ").count(), 1, "{f}");
+    assert_eq!(f.matches(" nuw ").count(), 3, "{f}");
+    assert_eq!(f.matches(" nsw ").count() + f.matches(" nuw ").count(), 8, "{f}");
+    // grid[1][2] = 7, then grid[1][2] (7) into recs[1].f[2], read back
+    // beside grid[2][1] (0).
+    assert_eq!(run(text).1, 7);
+}

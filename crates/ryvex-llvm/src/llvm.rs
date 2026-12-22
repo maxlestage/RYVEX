@@ -201,10 +201,14 @@ pub enum InstKind {
         atomic: bool,
         align: u64,
     },
+    /// `nusw` is also what `inbounds` promises; both promise that the
+    /// arithmetic of the indices does not wrap ([`ryvex_ir::Wrap`]).
     Gep {
         source: Ty,
         base: Typed,
         indices: Vec<Typed>,
+        nusw: bool,
+        nuw: bool,
     },
     Phi {
         ty: Ty,

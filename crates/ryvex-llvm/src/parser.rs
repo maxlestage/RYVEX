@@ -598,6 +598,26 @@ impl Parser {
         Ok(())
     }
 
+    /// The flags of a `getelementptr`: whether it promises `nusw` (or
+    /// `inbounds`, which says as much) and `nuw`.
+    fn gep_flags(&mut self) -> Result<(bool, bool), Error> {
+        let (mut nusw, mut nuw) = (false, false);
+        while let Some(w) = self.ident() {
+            if w == "inrange" {
+                self.pos += 1;
+                self.skip_group()?;
+                continue;
+            }
+            if !FLAGS.contains(&w) {
+                break;
+            }
+            nusw |= matches!(w, "inbounds" | "nusw");
+            nuw |= w == "nuw";
+            self.pos += 1;
+        }
+        Ok((nusw, nuw))
+    }
+
     fn operand(&mut self, ty: &Ty) -> Result<Operand, Error> {
         match self.peek() {
             Some(Tok::Local(n)) => {
@@ -1161,7 +1181,7 @@ impl Parser {
                 InstKind::Store { value, ptr, atomic, align: self.access_align() }
             }
             "getelementptr" => {
-                self.const_flags()?;
+                let (nusw, nuw) = self.gep_flags()?;
                 let source = self.ty()?;
                 self.expect_punct(',')?;
                 let base = self.typed()?;
@@ -1175,7 +1195,7 @@ impl Parser {
                     }
                     indices.push(self.typed()?);
                 }
-                InstKind::Gep { source, base, indices }
+                InstKind::Gep { source, base, indices, nusw, nuw }
             }
             "phi" => {
                 self.skip_flags();

@@ -159,18 +159,46 @@ pub struct DataLayout {
     pub order: ByteOrder,
     /// The bytes of a `ptr` in memory: 8, or 4 on a 32-bit target.
     pub pointer_bytes: u32,
+    /// What the address of a load or a store may hold: the optimizer
+    /// weighs the computations of addresses by it.
+    pub addressing: Addressing,
+}
+
+/// The addresses that the loads and stores of a target compute in their
+/// operands, as its backend writes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Addressing {
+    /// A base plus an index scaled by 1, 2, 4 or 8, plus a constant: x86-64
+    /// and i686 (`[base + index * 8 + 16]`), AArch64 and ARM (`[x0, x1, lsl
+    /// #3]`). An index and its scaling cost nothing there.
+    #[default]
+    Indexed,
+    /// A base plus a constant alone: RISC-V, MIPS64, LoongArch64, PowerPC64,
+    /// s390x, SPARC64 and WebAssembly as RYVEX writes them. The scaling of
+    /// an index and its addition to the base are instructions of their own.
+    Offset,
 }
 
 impl DataLayout {
     /// Little-endian, 64-bit pointers: x86-64, AArch64, RISC-V 64...
-    pub const LP64: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 8 };
+    pub const LP64: DataLayout =
+        DataLayout { order: ByteOrder::Little, pointer_bytes: 8, addressing: Addressing::Indexed };
     /// Big-endian, 64-bit pointers: s390x, SPARC64, MIPS64, PowerPC64.
-    pub const LP64_BIG: DataLayout = DataLayout { order: ByteOrder::Big, pointer_bytes: 8 };
+    pub const LP64_BIG: DataLayout =
+        DataLayout { order: ByteOrder::Big, pointer_bytes: 8, addressing: Addressing::Indexed };
     /// Little-endian, 32-bit pointers: i686, RISC-V 32, ARMv7.
-    pub const ILP32: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 4 };
+    pub const ILP32: DataLayout =
+        DataLayout { order: ByteOrder::Little, pointer_bytes: 4, addressing: Addressing::Indexed };
 
+    /// The layout of the byte order and pointers given, whose accesses take
+    /// an index ([`Addressing::Indexed`]).
     pub const fn new(order: ByteOrder, pointer_bytes: u32) -> DataLayout {
-        DataLayout { order, pointer_bytes }
+        DataLayout { order, pointer_bytes, addressing: Addressing::Indexed }
+    }
+
+    /// The same layout, for a target whose accesses compute `addressing`.
+    pub const fn with_addressing(self, addressing: Addressing) -> DataLayout {
+        DataLayout { addressing, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.
@@ -205,7 +233,7 @@ impl Default for DataLayout {
 impl From<ByteOrder> for DataLayout {
     /// The layout of 64-bit pointers in this byte order.
     fn from(order: ByteOrder) -> DataLayout {
-        DataLayout { order, pointer_bytes: 8 }
+        DataLayout::new(order, 8)
     }
 }
 

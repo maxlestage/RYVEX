@@ -3175,3 +3175,134 @@ b0:
         "{f}"
     );
 }
+
+/// `find` returns the index of the first 0 after the first element (C's
+/// `while (a[++i] != 0);` of an `int i`), which the loop reads on its way
+/// out; `skip` the first index from `i` whose element is not below `p`
+/// (`while (a[i] < p) i++;`, rotated: the guard loads `a[i]` before the
+/// first turn). `@main` runs both on [5, 4, 3, 0, 9].
+const SCANS: &str = "fn @find(ptr) -> i32 {
+b0:
+  v0:ptr = param 0
+  v2:i32 = iconst 0
+  v3:i32 = iconst 1
+  v4:i64 = iconst 4
+  v5:i64 = bitcast v0
+  v16:i32 = load v0 typed i32
+  v17:i8 = icmp eq v16, v2
+  br v17, b2, b1
+b1:
+  v7:i32 = phi [b0: v2], [b1: v8]
+  v8:i32 = add nsw v7, v3
+  v9:i64 = sext v8
+  v10:i64 = mul v9, v4
+  v11:i64 = add v5, v10
+  v12:ptr = bitcast v11
+  v13:i32 = load v12 typed i32
+  v14:i8 = icmp ne v13, v2
+  br v14, b1, b2
+b2:
+  v15:i32 = phi [b0: v2], [b1: v8]
+  ret v15
+}
+
+fn @skip(ptr, i32, i32) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:i64 = sext v1
+  v4:i64 = iconst 2
+  v5:i64 = shl v3, v4
+  v6:i64 = bitcast v0
+  v7:i64 = add v6, v5
+  v8:ptr = bitcast v7
+  v9:i32 = load v8 typed i32
+  v10:i8 = icmp slt v9, v2
+  v11:i32 = iconst 1
+  br v10, b1, b2
+b1:
+  v12:i32 = phi [b0: v1], [b1: v13]
+  v13:i32 = add nsw v12, v11
+  v14:i64 = sext v13
+  v15:i64 = shl v14, v4
+  v16:i64 = add v6, v15
+  v17:ptr = bitcast v16
+  v18:i32 = load v17 typed i32
+  v19:i8 = icmp slt v18, v2
+  br v19, b1, b2
+b2:
+  v20:i32 = phi [b0: v1], [b1: v13]
+  ret v20
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 20, 4
+  v1:i32 = iconst 5
+  store v1, v0 typed i32
+  v2:i32 = iconst 4
+  store v2, v0+4 typed i32
+  v3:i32 = iconst 3
+  store v3, v0+8 typed i32
+  v4:i32 = iconst 0
+  store v4, v0+12 typed i32
+  v5:i32 = iconst 9
+  store v5, v0+16 typed i32
+  v6:i32 = call @find(v0)
+  v7:i32 = iconst 1
+  v8:i32 = call @skip(v0, v7, v1)
+  v9:i32 = iconst 10
+  v10:i32 = mul v6, v9
+  v11:i32 = add v10, v8
+  ret v11
+}
+";
+
+/// What the layout of 64-bit little-endian pointers is on RISC-V 64, whose
+/// accesses take a base and a constant alone.
+const OFFSET64: DataLayout = DataLayout::LP64.with_addressing(Addressing::Offset);
+
+#[test]
+fn widen_truncates_on_the_way_out_what_a_phi_after_the_loop_reads() {
+    // `i + 1` is read narrow after the loop: its truncation is on the edge
+    // out (a block of its own, the latch branching), not at each turn.
+    for layout in [DataLayout::LP64, OFFSET64] {
+        let m = lsr_in(SCANS, layout);
+        for name in ["find", "skip"] {
+            let f = m.function(name).unwrap();
+            let is_trunc = |v: &Value| matches!(f.inst(*v), Inst::Cast(CastOp::Trunc, _));
+            assert!(!f.block(Block(1)).insts.iter().any(is_trunc), "{f}");
+            let out = f.block_ids().find(|&b| f.block(b).insts.iter().any(is_trunc)).expect("a truncation");
+            assert_eq!(f.block(out).term, Term::Jump(Block(2)), "{f}");
+            assert_eq!(f.block(out).insts.len(), 1, "{f}");
+        }
+    }
+}
+
+#[test]
+fn lsr_advances_pointers_where_the_accesses_take_no_index() {
+    // The counter stays (read after the loop). With a scaled index in the
+    // operands of the load (x86, AArch64), the address costs nothing and
+    // stays; on RISC-V it costs a shift and an addition at each turn, which
+    // a pointer that advances saves for a register more.
+    let m = lsr_in(SCANS, DataLayout::LP64);
+    let f = m.function("find").unwrap();
+    assert_eq!(loop_shape(f, 1), (1, true), "the counter, the index scaled\n{f}");
+    let m = lsr_in(SCANS, OFFSET64);
+    for name in ["find", "skip"] {
+        let f = m.function(name).unwrap();
+        assert_eq!(loop_shape(f, 1), (2, false), "the counter and the pointer\n{f}");
+        assert!(
+            f.block(Block(1)).insts.iter().any(|&v| f.ty(v) == Some(Type::Ptr) && matches!(f.inst(v), Inst::Phi(_))),
+            "{f}"
+        );
+    }
+    // The pointer of `skip` starts at the address its guard loads, plus 4:
+    // the address of `a[i + 1]` is not computed again.
+    let f = m.function("skip").unwrap();
+    let starts_from_guard =
+        f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Bin(BinOp::Add, Value(8), _, _)));
+    assert!(starts_from_guard, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl, ..))), 1, "the guard's alone\n{f}");
+}

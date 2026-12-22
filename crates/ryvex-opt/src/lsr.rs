@@ -77,10 +77,22 @@
 //! address of a symbol or of a slot of the frame plus a constant needs no
 //! register: the backends put it in the operands of the accesses, or
 //! compute it again (an end of that kind costs an instruction at each
-//! turn). An instruction is counted as the backends of x86, AArch64 and
-//! ARM compute an address: the scaling of an index by 1, 2, 4 or 8 and an
-//! addition read only as an address cost nothing, being operands of the
-//! access, nor does a cast that keeps the bits. What the rewriting
+//! turn). An instruction is counted as the backend of the target computes
+//! an address ([`ryvex_ir::Addressing`] of its layout): on x86, AArch64 and
+//! ARM, the scaling of an index by 1, 2, 4 or 8 and an addition read only
+//! as an address cost nothing, being operands of the access; on RISC-V,
+//! MIPS64, LoongArch64 and the others, whose accesses take a base and a
+//! constant alone, the scaling is a shift and the addition an addition
+//! (but that of a constant, in the offset). A cast that keeps the bits
+//! costs nothing anywhere. There, pointers that advance are preferred: a
+//! loop may take a register more for each instruction it saves at each
+//! turn (they have 31), the instructions decide before the registers which
+//! group is left out, a counter plus values from outside read as an address
+//! (`p[i]` of bytes) is rewritten too, and so is a value read after the
+//! loop (the new phi holds it there). The start of a new phi is then the
+//! address that the way into the loop computes already plus a constant,
+//! when there is one (`a[i]`, loaded by the guard of a rotated `while
+//! (a[i] < p) i++`, is the start of `a[i + 1]` less 4). What the rewriting
 //! computes before the loop (the starts of the new phis, the end of the
 //! test) runs each time the loop is entered, unless it goes before a loop
 //! around it: the instructions it saves in [`TURNS`] turns, and the
@@ -96,7 +108,7 @@
 
 use crate::util::{Replacements, int_const, mask, phi_count, phis, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
-use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
+use ryvex_ir::{Addressing, BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -339,6 +351,8 @@ impl Users {
 /// What is known of a function to rewrite its loops.
 struct Analysis<'a> {
     f: &'a Function,
+    /// What the accesses of the target compute in their operands.
+    addressing: Addressing,
     cfg: &'a Cfg,
     dom: &'a DomTree,
     all: &'a [Loop],
@@ -384,6 +398,63 @@ struct Plan {
     /// have one (innermost first, up to the first that has none), with the
     /// blocks of their loops: where what is computed once goes.
     pres: Vec<(Block, Vec<Block>)>,
+    /// For each group, a value the way into the loop computes already and
+    /// the constant its start differs by ([`Analysis::found`]).
+    found: Vec<Option<(Value, u64)>>,
+}
+
+/// What a value of 64 bits is made of, when it is not taken apart: a value,
+/// or the extension of one (`sext` when `true`, `zext` when `false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Leaf {
+    Val(Value),
+    Ext(bool, Value),
+}
+
+/// A sum of leaves times constants (sorted, none of them 0) plus a
+/// constant, modulo 2^64.
+type Linear = (Vec<(Leaf, u64)>, u64);
+
+/// `a + b * k`, modulo 2^64.
+fn linear_add(a: Linear, b: &Linear, k: u64) -> Linear {
+    let (mut terms, c) = a;
+    for &(leaf, x) in &b.0 {
+        match terms.iter_mut().find(|t| t.0 == leaf) {
+            Some(t) => t.1 = t.1.wrapping_add(x.wrapping_mul(k)),
+            None => terms.push((leaf, x.wrapping_mul(k))),
+        }
+    }
+    terms.retain(|t| t.1 != 0);
+    terms.sort();
+    (terms, c.wrapping_add(b.1.wrapping_mul(k)))
+}
+
+/// What `v`, an integer of 64 bits or a `ptr` of 64 bits, computes, taken
+/// apart through sums, differences, products and shifts by constants and
+/// bitcasts, `depth` deep at most.
+fn linear(f: &Function, v: Value, depth: u32) -> Linear {
+    let leaf = |l: Leaf| (vec![(l, 1)], 0);
+    let k = |x: Value| int_const(f, x);
+    let wide = |x: Value| matches!(f.ty(x), Some(Type::I64 | Type::Ptr));
+    if let Some(c) = k(v) {
+        return (vec![], c);
+    }
+    if depth == 0 {
+        return leaf(Leaf::Val(v));
+    }
+    let sub = |x: Value| linear(f, x, depth - 1);
+    match *f.inst(v) {
+        Inst::Cast(CastOp::Bitcast, a) if wide(a) => sub(a),
+        Inst::Cast(op @ (CastOp::Sext | CastOp::Zext), a) => leaf(Leaf::Ext(op == CastOp::Sext, a)),
+        Inst::Bin(BinOp::Add, a, b, _) => linear_add(sub(a), &sub(b), 1),
+        Inst::Bin(BinOp::Sub, a, b, _) => linear_add(sub(a), &sub(b), u64::MAX),
+        Inst::Bin(BinOp::Mul, a, b, _) if k(b).is_some() => linear_add((vec![], 0), &sub(a), k(b).unwrap_or(0)),
+        Inst::Bin(BinOp::Mul, a, b, _) if k(a).is_some() => linear_add((vec![], 0), &sub(b), k(a).unwrap_or(0)),
+        Inst::Bin(BinOp::Shl, a, b, _) if k(b).is_some_and(|s| s < 64) => {
+            linear_add((vec![], 0), &sub(a), 1u64 << k(b).unwrap_or(0))
+        }
+        _ => leaf(Leaf::Val(v)),
+    }
 }
 
 impl<'a> Analysis<'a> {
@@ -898,17 +969,24 @@ impl<'a> Analysis<'a> {
                 }
                 let read =
                     !self.users.terms(v).is_empty() || self.users.insts(v).iter().any(|&u| !stepping(u, &mut memo));
-                if !read || used_outside(v) {
+                // Read after the loop, it is the new phi there as well (the
+                // header dominates the ways out, and the phi holds the value
+                // of the turn that left); where the accesses take an index,
+                // it stays as it is.
+                if !read || (used_outside(v) && self.addressing == Addressing::Indexed) {
                     continue;
                 }
                 let form = memo[&v].clone().expect("a form");
                 // A counter plus values from outside, in its own type, costs
-                // an addition at most (none in the operands of an access):
-                // it stays, and with it the counter and those values, which
-                // a debugger shows.
+                // an addition at most (none in the operands of an access
+                // that takes an index): it stays, and with it the counter
+                // and those values, which a debugger shows; but for an
+                // address where the accesses take none, which a pointer
+                // that advances saves.
                 let plain =
                     |&(a, c): &(Atom, u64)| matches!(a, Atom::Inv(_)) || (matches!(a, Atom::Start(_)) && c == 1);
-                if form.terms.iter().all(plain) {
+                let indexed = self.addressing == Addressing::Indexed;
+                if form.terms.iter().all(plain) && (indexed || !self.only_addresses(v)) {
                     continue;
                 }
                 // Of no counter but those of this loop.
@@ -958,14 +1036,15 @@ impl<'a> Analysis<'a> {
                 _ => break,
             }
         }
-        Some(Plan { shape, groups, exit, dead, pres })
+        let found = groups.iter().map(|g| self.found(l, &shape, &g.form, g.ty)).collect();
+        Some(Plan { shape, groups, exit, dead, pres, found })
     }
 
     /// Whether rewriting the groups `chosen` pays (see the [module](self)),
     /// the balance of the values needed throughout the loop (those freed
     /// less those added) and of the instructions of each turn (saved less
-    /// added), the rewriting of the test it would make and the values that
-    /// would go.
+    /// added), the instructions first where the accesses take no index, the
+    /// rewriting of the test it would make and the values that would go.
     fn balance(
         &self,
         l: &Loop,
@@ -995,6 +1074,13 @@ impl<'a> Analysis<'a> {
         let added = groups.len() + exit.is_some() as usize * (1 + !end as usize) + in_place;
         // Fewer instructions at each turn, or as many and fewer registers.
         let mut pays = new <= freed && (removed > added || (removed == added && new < freed));
+        // Where the accesses take no index, a pointer that advances saves
+        // the scaling and the addition of each access: it may take a
+        // register more for each instruction it saves at each turn (the
+        // targets of that kind have 31 registers).
+        if self.addressing == Addressing::Offset && removed > added && new <= freed + (removed - added) {
+            pays = true;
+        }
         // What is computed before the loop each time it is entered (the
         // starts of the new phis, the end of the test) is paid for by the
         // turns: a loop of a few turns (the copies at the end of a merge)
@@ -1006,7 +1092,13 @@ impl<'a> Analysis<'a> {
             pays = false;
         }
         let exit = exit.map(|e| Exit { group: chosen[e.group], ..e });
-        (pays, (freed as i64 - new as i64, removed as i64 - added as i64), exit, dead)
+        let (values, insts) = (freed as i64 - new as i64, removed as i64 - added as i64);
+        // The balance compared, the instructions first where they decide.
+        let balance = match self.addressing {
+            Addressing::Indexed => (values, insts),
+            Addressing::Offset => (insts, values),
+        };
+        (pays, balance, exit, dead)
     }
 
     /// The instructions computed before the loop each time it is entered
@@ -1044,7 +1136,19 @@ impl<'a> Analysis<'a> {
             }
             n + (acc && form.konst != 0) as usize
         };
-        let mut total: usize = groups.iter().map(|g| cost(&g.form, None)).sum();
+        let mut total = 0;
+        let mut found_around = false;
+        for g in groups {
+            let c = cost(&g.form, None);
+            // A start the way in computes already, plus a constant.
+            total += match self.found(l, shape, &g.form, g.ty) {
+                Some((v, d)) if c > (d != 0) as usize => {
+                    found_around |= around.is_some_and(|m| self.block(v).is_some_and(|b| m.contains(b)));
+                    (d != 0) as usize
+                }
+                _ => c,
+            };
+        }
         if let Some(e) = exit {
             let bound = match e.bound {
                 Bound::Value(n) => n,
@@ -1053,39 +1157,100 @@ impl<'a> Analysis<'a> {
             };
             total += cost(&groups[e.group].form, Some((e.test.counter, bound)));
         }
-        if each_entry { total } else { 0 }
+        if each_entry || found_around { total } else { 0 }
+    }
+
+    /// A value that the way into the loop computes already (in the blocks
+    /// that dominate it, the nearest first), whose start of `form` is that
+    /// value plus a constant: the address a rotated loop loads before its
+    /// first turn (`a[i]` of `while (a[i] < p) i++`), which the start of
+    /// the pointer that replaces `a[i + 1]` is plus 4. Where the accesses
+    /// take no index, and on 64-bit targets alone (the sums are taken
+    /// modulo 2^64).
+    fn found(&self, l: &Loop, shape: &Shape, form: &Form, ty: Type) -> Option<(Value, u64)> {
+        const DEPTH: u32 = 4;
+        if self.addressing != Addressing::Offset || mask(Type::Ptr) != u64::MAX || bits(ty) != 64 {
+            return None;
+        }
+        let f = self.f;
+        let start = |p: Value| shape.counters.iter().find(|k| k.phi == p).map_or(p, |k| k.start);
+        let mut want: Linear = (vec![], form.konst);
+        for &(atom, coef) in &form.terms {
+            let part = match atom {
+                Atom::Inv(v) | Atom::CastInv(CastOp::Bitcast, v) => linear(f, v, DEPTH),
+                Atom::Start(p) | Atom::CastStart(CastOp::Bitcast, p) => linear(f, start(p), DEPTH),
+                Atom::CastInv(op, v) => (vec![(Leaf::Ext(op == CastOp::Sext, v), 1)], 0),
+                Atom::CastStart(op, p) => (vec![(Leaf::Ext(op == CastOp::Sext, start(p)), 1)], 0),
+            };
+            want = linear_add(want, &part, coef);
+        }
+        // A form of one value alone is that value: nothing to find.
+        if want.0.len() < 2 && want.0.iter().all(|t| t.1 == 1) {
+            return None;
+        }
+        let mut b = shape.entry.0;
+        for _ in 0..4 {
+            if l.contains(b) {
+                return None;
+            }
+            for &v in f.block(b).insts.iter().rev().take(64) {
+                if !matches!(f.ty(v), Some(Type::I64 | Type::Ptr)) || matches!(f.inst(v), Inst::Phi(_)) {
+                    continue;
+                }
+                let have = linear(f, v, DEPTH);
+                if have.0 == want.0 {
+                    return Some((v, want.1.wrapping_sub(have.1)));
+                }
+            }
+            match self.dom.idom[b.index()] {
+                Some(d) if d != b => b = d,
+                _ => break,
+            }
+        }
+        None
     }
 
     /// What an instruction costs at each turn, as the backends compute an
     /// address: nothing for a phi, a bitcast, a cast that keeps the bits,
-    /// the scaling of an index by 1, 2, 4 or 8 and an addition that only
-    /// loads and stores read as their address (both in the operands of the
-    /// access on x86, AArch64 and ARM), one instruction for the others.
+    /// an addition of a constant that only loads and stores read as their
+    /// address (in their offset), and, where the accesses take a scaled
+    /// index (x86, AArch64 and ARM), the scaling of an index by 1, 2, 4 or
+    /// 8 and any addition that only they read; one instruction for the
+    /// others. Elsewhere (RISC-V, MIPS64, LoongArch64...) the scaling is a
+    /// shift and the addition an addition.
     fn cost(&self, v: Value) -> usize {
+        let f = self.f;
+        let only_addresses = |v: Value| self.only_addresses(v);
+        let k = |x: Value| int_const(f, x);
+        let indexed = self.addressing == Addressing::Indexed;
+        match *f.inst(v) {
+            Inst::Phi(_) | Inst::Copy(_) | Inst::Cast(CastOp::Bitcast, _) => 0,
+            Inst::Cast(_, a) if bits(f.value_type(v)) <= bits(f.value_type(a)) => 0,
+            Inst::Bin(BinOp::Shl, _, b, _) if indexed && k(b).is_some_and(|k| k <= 3) => 0,
+            Inst::Bin(BinOp::Shl, _, b, _) if k(b) == Some(0) => 0,
+            Inst::Bin(BinOp::Mul, _, b, _) if indexed && k(b).is_some_and(|k| matches!(k, 2 | 4 | 8)) => 0,
+            Inst::Bin(BinOp::Mul, _, b, _) if k(b) == Some(1) => 0,
+            Inst::Bin(BinOp::Add, a, b, _) if (indexed || k(a).is_some() || k(b).is_some()) && only_addresses(v) => 0,
+            _ => 1,
+        }
+    }
+
+    /// Whether loads and stores alone read `v`, as their address (or a
+    /// bitcast of it).
+    fn only_addresses(&self, v: Value) -> bool {
         let f = self.f;
         let address = |v: Value, u: Value| match *f.inst(u) {
             Inst::Load(a, _) => a == v,
             Inst::Store(x, a, _) => a == v && x != v,
             _ => false,
         };
-        let only_addresses = |v: Value| {
-            self.users.terms(v).is_empty()
-                && self.users.insts(v).iter().all(|&u| {
-                    address(v, u)
-                        || (matches!(f.inst(u), Inst::Cast(CastOp::Bitcast, _))
-                            && self.users.terms(u).is_empty()
-                            && self.users.insts(u).iter().all(|&w| address(u, w)))
-                })
-        };
-        let k = |x: Value| int_const(f, x);
-        match *f.inst(v) {
-            Inst::Phi(_) | Inst::Copy(_) | Inst::Cast(CastOp::Bitcast, _) => 0,
-            Inst::Cast(_, a) if bits(f.value_type(v)) <= bits(f.value_type(a)) => 0,
-            Inst::Bin(BinOp::Shl, _, b, _) if k(b).is_some_and(|k| k <= 3) => 0,
-            Inst::Bin(BinOp::Mul, _, b, _) if k(b).is_some_and(|k| matches!(k, 1 | 2 | 4 | 8)) => 0,
-            Inst::Bin(BinOp::Add, ..) if only_addresses(v) => 0,
-            _ => 1,
-        }
+        self.users.terms(v).is_empty()
+            && self.users.insts(v).iter().all(|&u| {
+                address(v, u)
+                    || (matches!(f.inst(u), Inst::Cast(CastOp::Bitcast, _))
+                        && self.users.terms(u).is_empty()
+                        && self.users.insts(u).iter().all(|&w| address(u, w)))
+            })
     }
 
     /// Whether `v` takes an instruction of its own to compute, not only
@@ -1098,7 +1263,10 @@ impl<'a> Analysis<'a> {
             if !seen.insert(x) || (x != v && gone.binary_search(&x).is_err()) {
                 continue;
             }
-            if self.cost(x) > 0 && !matches!(self.f.inst(x), Inst::Bin(BinOp::Add, ..)) {
+            // An addition is in the operands of an access where they take
+            // an index; elsewhere it is an instruction as the others.
+            let add = matches!(self.f.inst(x), Inst::Bin(BinOp::Add, ..));
+            if self.cost(x) > 0 && (!add || self.addressing == Addressing::Offset) {
                 return true;
             }
             self.f.inst(x).for_each_arg(|a| work.push(a));
@@ -1486,7 +1654,7 @@ impl Emit<'_> {
 
 /// Rewrites a loop as planned.
 fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Option<(Block, usize)>], plan: Plan) {
-    let Plan { mut shape, groups, exit, dead, mut pres } = plan;
+    let Plan { mut shape, groups, exit, dead, mut pres, found } = plan;
     if shape.split {
         // The preheader, a block of the loops around it.
         let pre = crate::licm::preheader(f, cfg, l);
@@ -1505,8 +1673,16 @@ fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Opt
     for &v in &dead {
         gone[v.index()] = true;
     }
-    for g in &groups {
-        let start = emit.form(f, &g.form, g.ty, |p| starts[&p]);
+    for (g, found) in groups.iter().zip(found) {
+        let start = match found {
+            // What the way in computes already, plus a constant.
+            Some((v, d)) => {
+                let v = if f.value_type(v) == g.ty { Opd::V(v) } else { emit.cast(f, CastOp::Bitcast, v, g.ty) };
+                let start = emit.bin(f, BinOp::Add, v, Opd::K(d), g.ty);
+                emit.value(f, start, g.ty)
+            }
+            None => emit.form(f, &g.form, g.ty, |p| starts[&p]),
+        };
         let step = emit.value(f, Opd::K(g.form.step), g.ty);
         let phi = f.add_inst(Inst::Phi(vec![(shape.pre, start)]), Some(g.ty));
         let at = phi_count(f, shape.header);
@@ -1554,8 +1730,23 @@ fn rewrite(f: &mut Function, cfg: &Cfg, l: &Loop, users: &Users, block_of: &[Opt
     remove_marked(f, &gone);
 }
 
-/// Runs the pass. Returns whether the function changed.
+/// Runs the pass for a target whose accesses take a scaled index (x86,
+/// AArch64, ARM). Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    run_for(f, Addressing::Indexed)
+}
+
+/// Runs the pass for a target whose accesses take a base and a constant
+/// alone (RISC-V, MIPS64, LoongArch64...), where the scaling of an index
+/// and its addition to the base are instructions: the pass is run so for
+/// a [`ryvex_ir::DataLayout`] of [`Addressing::Offset`].
+pub fn run_offset(f: &mut Function) -> bool {
+    run_for(f, Addressing::Offset)
+}
+
+/// Runs the pass for a target whose accesses compute `addressing`.
+/// Returns whether the function changed.
+pub fn run_for(f: &mut Function, addressing: Addressing) -> bool {
     // The counters that promise not to wrap, of 64 bits first.
     let widened = crate::widen::run(f);
     // The graph and its loops, made again when a preheader is added.
@@ -1581,6 +1772,7 @@ pub fn run(f: &mut Function) -> bool {
         let plan = {
             let an = Analysis {
                 f: &*f,
+                addressing,
                 cfg,
                 dom,
                 all,

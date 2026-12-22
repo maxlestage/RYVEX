@@ -18,7 +18,8 @@
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
 //!   changes (or a bound on the rounds is reached); then [`lsr`] runs once on each
 //!   function, the loops settled (the addresses of a loop computed from its counter
-//!   become pointers that advance).
+//!   become pointers that advance, weighed by what the accesses of the target
+//!   compute: [`ryvex_ir::Addressing`] of its [`DataLayout`]).
 //!
 //! Two passes read bytes inside wider values, which depends on the byte order
 //! of the target: [`constload`] (the bytes of a constant) and [`gvn`] (a
@@ -103,7 +104,7 @@ pub mod widen;
 
 pub use parallel::{jobs, set_jobs};
 pub use pipeline::{Pipeline, Plan};
-use ryvex_ir::{ByteOrder, DataLayout, Function, Module, binary, reuse, verify};
+use ryvex_ir::{Addressing, ByteOrder, DataLayout, Function, Module, binary, reuse, verify};
 use std::collections::HashMap;
 
 /// How hard to optimize.
@@ -181,7 +182,8 @@ const MODULE_ROUNDS: usize = 6;
 
 /// [`FUNCTION_PASSES`] as they are run for a target of the byte order (or
 /// the [`DataLayout`]) given: the same names, with the entry for big-endian
-/// targets, or targets of 32-bit pointers, of the passes that have one.
+/// targets, targets of 32-bit pointers, or targets whose accesses take no
+/// index ([`lsr::run_offset`]), of the passes that have one.
 pub fn function_passes_for(layout: impl Into<DataLayout>) -> Vec<Pass> {
     let layout = layout.into();
     FUNCTION_PASSES.iter().map(|&p| pass_for(p, layout)).collect()
@@ -189,20 +191,23 @@ pub fn function_passes_for(layout: impl Into<DataLayout>) -> Vec<Pass> {
 
 /// The pass as it is run for a target of `layout`: the passes that read
 /// bytes inside values have other entries for big-endian targets and for
-/// targets of 32-bit pointers.
+/// targets of 32-bit pointers, and [`lsr`] one for the targets whose
+/// accesses take no index ([`Addressing::Offset`]).
 fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
     if !layout.wide_pointers() {
-        return narrow(name, layout.order).map_or((name, pass), |run| (name, run));
+        return narrow(name, layout).map_or((name, pass), |run| (name, run));
     }
-    match (layout.order, name) {
-        (ByteOrder::Big, "gvn") => (name, gvn::run_big),
+    match (layout.order, layout.addressing, name) {
+        (ByteOrder::Big, _, "gvn") => (name, gvn::run_big),
+        (_, Addressing::Offset, "lsr") => (name, lsr::run_offset),
         _ => (name, pass),
     }
 }
 
 /// The entry of a function pass for a target of 32-bit pointers: the pass
 /// folds a `ptr` modulo 2^32, and [`gvn`] reads a stored `ptr` as 4 bytes.
-fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
+fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
+    let order = layout.order;
     macro_rules! narrow {
         ($run:path) => {{
             fn run(f: &mut Function) -> bool {
@@ -226,6 +231,7 @@ fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
         "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),
+        "lsr" if layout.addressing == Addressing::Offset => narrow!(lsr::run_offset),
         "lsr" => narrow!(lsr::run),
         "compact" => narrow!(compact::run),
         _ => return None,
@@ -332,7 +338,9 @@ fn finish(f: &mut Function, finally: &[Pass], layout: DataLayout, check: bool) {
 /// Does `work` on a function, or takes what an earlier build kept of the
 /// same work: the function as `work` left it, and the two flags it gave.
 /// `what` names the work (the passes, how many rounds), and the key holds it
-/// with the byte order, the pointer width and the function exactly as it is.
+/// with the byte order, the pointer width, the addressing of the accesses
+/// when they take no index (which [`lsr`] weighs) and the function exactly
+/// as it is.
 fn kept(
     f: &mut Function,
     what: &str,
@@ -365,15 +373,16 @@ fn kept_key(f: &Function, what: &str, layout: DataLayout) -> String {
     let rounds = FUNCTION_ROUNDS.to_string();
     // What the module tells the alias analysis about the symbols `f` names.
     let context = alias::context_key(f);
-    reuse::key(&[
-        b"ryvex-opt",
-        what.as_bytes(),
-        rounds.as_bytes(),
-        order_name,
-        pointer_bits.as_bytes(),
-        context.as_bytes(),
-        &binary::function(f),
-    ])
+    let function = binary::function(f);
+    let mut parts: Vec<&[u8]> =
+        vec![b"ryvex-opt", what.as_bytes(), rounds.as_bytes(), order_name, pointer_bits.as_bytes()];
+    // What lsr weighs the addresses by, for the targets of accesses of a
+    // constant offset alone (the keys of the others as they were).
+    if layout.addressing == Addressing::Offset {
+        parts.push(b"offset");
+    }
+    parts.extend([context.as_bytes(), &function[..]]);
+    reuse::key(&parts)
 }
 
 /// What [`kept`] keeps: the two flags, then the function.
