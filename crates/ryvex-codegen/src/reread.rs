@@ -22,8 +22,10 @@
 //!   often as the program says;
 //! - on every path from the load to a read of it that does not run the
 //!   load again, no store may touch its bytes (one at the same address, at
-//!   bytes that do not meet, or whose tag does not alias it, may), and
-//!   there is no call, system call or instruction of the stack;
+//!   bytes that do not meet, or to another member of the same structure,
+//!   may; one of another type may not: it may give the memory that the load
+//!   read a new type, [`ryvex_ir::TypeTag::other_member`]), and there is no
+//!   call, system call or instruction of the stack;
 //! - its address is read in the block of each of its reads, by another
 //!   instruction than a phi: its register is live there, no register more
 //!   is taken; or the backend reads it without a register (the address of
@@ -195,7 +197,7 @@ fn may_write(f: &Function, y: Value, x: Value) -> bool {
         Inst::Store(z, a, o) => {
             let Some(bytes) = f.ty(z).map(|t| t.bytes() as i64) else { return true };
             let apart = a == at && (o as i64 + bytes <= off as i64 || off as i64 + size <= o as i64);
-            !apart && f.tag(y).may_alias(f.tag(x))
+            !apart && !f.tag(y).other_member(f.tag(x))
         }
         ref inst => inst.has_side_effects() && !matches!(inst, Inst::Debug(..) | Inst::RetExtra(..)),
     }
@@ -284,6 +286,19 @@ b4:
         let text =
             NBODY.replace("store v22, v14+8 typed f64 in 1 at 8 to 16", "store v22, v14 typed f64 in 1 at 0 to 8");
         assert_eq!(again(&text), vec![20]);
+    }
+
+    /// A store in the inner loop of another type at another address: it may
+    /// give the memory the load read a new type, after the load. One to
+    /// another member of the structure is apart whatever its type.
+    #[test]
+    fn a_store_of_another_type_keeps_the_load() {
+        let store = |tag: &str| {
+            again(&NBODY.replace("store v22, v14+8 typed f64 in 1 at 8 to 16", &format!("store v11, v14 typed {tag}")))
+        };
+        assert_eq!(store("i64"), Vec::<u32>::new());
+        assert_eq!(store("i64 in 2 at 0 to 8"), Vec::<u32>::new());
+        assert_eq!(store("i64 in 1 at 8 to 16"), vec![9, 20]);
     }
 
     /// A call in the loop, a load without a tag, an address the loop does

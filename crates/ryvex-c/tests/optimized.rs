@@ -193,6 +193,20 @@ fn what_attributes_say_to_the_inliner() {
     }
 }
 
+/// A function defined without a prototype, called with arguments it does not
+/// name, as GCC and clang let it be: the program compiles.
+#[test]
+fn more_arguments_than_an_old_function_has() {
+    let src = "int none() { return 8; } int two(a, b) int a, b; { return a - b; }
+        int main(void) { return none(1, 2L) + two(3, 1) + none(); }";
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O2] {
+            let m = compile(src, arch, level);
+            ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{}: {e}\n{m}", arch.name()));
+        }
+    }
+}
+
 #[test]
 fn const_objects_are_read_only() {
     let src = r#"

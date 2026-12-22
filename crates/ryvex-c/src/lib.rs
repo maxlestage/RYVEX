@@ -705,7 +705,7 @@ pub fn macro_definitions_of(
 /// The text of a source file.
 fn read_source(source_path: &Path) -> Result<String, Diagnostics> {
     match std::fs::read(source_path) {
-        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Ok(b) => Ok(lex::source_text(&b)),
         Err(e) => Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
             format!("cannot read {}: {e}", source_path.display()),

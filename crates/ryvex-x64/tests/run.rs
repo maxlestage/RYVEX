@@ -905,16 +905,15 @@ fn fused_multiplication_additions_of_vectors() {
 
 /// Loads out of a loop that the operations of the loop read again from
 /// memory (`ryvex_codegen::reread`): `s->x`, which the inner loop
-/// subtracts from, and `t->a + t->b`, of tags no store of that loop may
-/// alias. Without AVX, `movsd d, [s]` in place of `movaps d, x`: no copy
-/// of a float is left. With AVX, `t->a` and `t->b` stay in registers: an
+/// subtracts from, and `s->a + s->b`, the stores of that loop being to
+/// other members of the structure. Without AVX, `movsd d, [s]` in place of `movaps d, x`: no copy
+/// of a float is left. With AVX, `s->a` and `s->b` stay in registers: an
 /// instruction reads one operand from memory.
 #[test]
 fn loads_read_again_by_the_operations() {
     let text = r#"
 data mut @a align 8 = zeroes 64
-data mut @s align 8 = zeroes 16
-data mut @t align 8 = zeroes 24
+data mut @s align 8 = zeroes 40
 export fn @main() -> i32 {
 b0:
   v0:ptr = addr @a
@@ -927,17 +926,16 @@ b0:
   v7:i64 = iconst 4
   v8:f64 = fconst 0
   store v6, v1 typed f64 in 1 at 0 to 8
-  v60:ptr = addr @t
   v61:f64 = fconst 0.25
-  store v61, v60 typed f64 in 2 at 0 to 8
-  store v6, v60+8 typed f64 in 2 at 8 to 16
+  store v61, v1+16 typed f64 in 1 at 16 to 24
+  store v6, v1+24 typed f64 in 1 at 24 to 32
   jump b1
 b1:
   v10:i64 = phi [b0: v2], [b3: v30]
   v11:f64 = phi [b0: v8], [b3: v24]
   v12:f64 = load v1 typed f64 in 1 at 0 to 8
-  v62:f64 = load v60 typed f64 in 2 at 0 to 8
-  v63:f64 = load v60+8 typed f64 in 2 at 8 to 16
+  v62:f64 = load v1+16 typed f64 in 1 at 16 to 24
+  v63:f64 = load v1+24 typed f64 in 1 at 24 to 32
   jump b2
 b2:
   v13:i64 = phi [b1: v2], [b2: v21]
@@ -953,9 +951,9 @@ b2:
   v20:i64 = load v1+8 typed i64 in 1 at 8 to 16
   v22:i64 = add v20, v3
   store v22, v1+8 typed i64 in 1 at 8 to 16
-  v66:i64 = load v60+16 typed i64 in 2 at 16 to 24
+  v66:i64 = load v1+32 typed i64 in 1 at 32 to 40
   v67:i64 = add v66, v20
-  store v67, v60+16 typed i64 in 2 at 16 to 24
+  store v67, v1+32 typed i64 in 1 at 32 to 40
   v21:i64 = add v13, v3
   v23:i8 = icmp ult v21, v4
   br v23, b2, b3
@@ -973,7 +971,7 @@ b3:
 b4:
   v40:i64 = fptosi v24
   v41:i64 = load v1+8 typed i64 in 1 at 8 to 16
-  v68:i64 = load v60+16 typed i64 in 2 at 16 to 24
+  v68:i64 = load v1+32 typed i64 in 1 at 32 to 40
   v69:i64 = add v41, v68
   v42:i64 = add v40, v69
   v43:i32 = trunc v42

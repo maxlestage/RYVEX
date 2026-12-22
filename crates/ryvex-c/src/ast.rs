@@ -203,11 +203,34 @@ pub struct Init {
     pub items: Vec<InitItem>,
 }
 
+impl Init {
+    /// The size of an object of `size` bytes with this initializer: that of
+    /// its type, and of the elements given to a flexible array member, which
+    /// are after it (GNU C, for objects with static storage).
+    pub fn extent(&self, size: u64, types: &Types) -> u64 {
+        self.items.iter().fold(size, |size, item| size.max(item.offset + item.bytes(types)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InitItem {
     /// The byte offset in the object.
     pub offset: u64,
     pub kind: InitKind,
+}
+
+impl InitItem {
+    /// The number of its bytes; of a bit-field, those of its unit up to the
+    /// last one that holds it (the unit of one in a packed structure may go
+    /// past the end of the structure).
+    pub fn bytes(&self, types: &Types) -> u64 {
+        match &self.kind {
+            InitKind::Bytes(b) => b.len() as u64,
+            InitKind::Scalar(e, Some((low, _))) if types.big_endian => types.size(&e.ty) - u64::from(low / 8),
+            InitKind::Scalar(_, Some((low, width))) => u64::from((low + width).div_ceil(8)),
+            InitKind::Scalar(e, _) | InitKind::Copy(e) => types.size(&e.ty),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

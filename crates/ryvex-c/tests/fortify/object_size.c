@@ -25,6 +25,17 @@ struct N {
     struct T t;
     char tail[2];
 };
+/* A flexible member with elements, which its object holds; old-style
+   members at the end, over an array of characters. */
+struct F {
+    int n;
+    char f[];
+};
+struct O {
+    int n;
+    char f[1];
+};
+static struct F flexible = {1, "01234"}, bytes = {1, {1, 2, 3, 4, 5, 6, 7, 8, 9}}, none = {1};
 static struct S gs;
 struct T gt;
 extern char ext[];
@@ -99,6 +110,14 @@ int main(int argc, char **argv) {
     B(argv[0]);
     param(&t, &s, buf, k);
     char *h = malloc(12);
+    B(flexible.f);
+    B(&flexible.f);
+    B(&flexible.f[2]);
+    B(&flexible);
+    B(bytes.f);
+    B(none.f);
+    B(((struct F *)&n)->f);
+    B(((struct O *)&n)->f);
     B(h);
     B(h + 4);
     free(h);

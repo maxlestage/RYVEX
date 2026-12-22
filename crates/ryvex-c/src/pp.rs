@@ -10,7 +10,7 @@
 //! the conditionals of a file must close in it.
 
 use crate::diag::{Error, Loc, Result, SourceMap};
-use crate::lex::{HideSet, Kind, Token, tokenize};
+use crate::lex::{HideSet, Kind, Token, source_text, tokenize};
 use crate::{FpContract, Options};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
@@ -222,6 +222,8 @@ pub struct Preprocessor {
     /// The packing `#pragma pack` set (0 for none), and those `push` saved.
     pack: u64,
     pack_stack: Vec<u64>,
+    /// The definitions `#pragma push_macro` keeps, the last one at the end.
+    pushed_macros: HashMap<Rc<str>, Vec<Option<Macro>>>,
     /// The number of tokens given to the parser so far.
     emitted: usize,
     /// Where `#pragma pack` changes the packing: the index of the first
@@ -1358,6 +1360,7 @@ impl Preprocessor {
             chars_unsigned: !crate::parse::char_is_signed(opts.target()),
             pack: 0,
             pack_stack: vec![],
+            pushed_macros: HashMap::new(),
             emitted: 0,
             packs: vec![],
             contracts: vec![],
@@ -1638,8 +1641,9 @@ impl Preprocessor {
         }
     }
 
-    /// A pragma, by its tokens, at `loc`: `once`, `pack`, `STDC
-    /// FP_CONTRACT` and `clang fp contract` are followed, the others left.
+    /// A pragma, by its tokens, at `loc`: `once`, `pack`, `push_macro`,
+    /// `pop_macro`, `STDC FP_CONTRACT` and `clang fp contract` are followed,
+    /// the others left.
     fn pragma(&mut self, line: &[Token], loc: Loc) {
         let Some(name) = line.first() else { return };
         if name.is("once") {
@@ -1648,8 +1652,31 @@ impl Preprocessor {
             }
         } else if name.is("pack") {
             self.pragma_pack(&line[1..]);
+        } else if name.is("push_macro") || name.is("pop_macro") {
+            self.pragma_macro(name.is("push_macro"), &line[1..]);
         } else if let Some(mode) = contract_pragma(line) {
             self.contracts.push((self.emitted, mode, loc));
+        }
+    }
+
+    /// `#pragma push_macro("name")` keeps the definition of a macro, or that
+    /// it has none; `#pragma pop_macro("name")` gives back the last one kept
+    /// (nothing when there is none, as with clang).
+    fn pragma_macro(&mut self, push: bool, args: &[Token]) {
+        let [open, name, close] = args else { return };
+        let Some(name) = name.text.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else { return };
+        if !open.is("(") || !close.is(")") {
+            return;
+        }
+        let name: Rc<str> = name.into();
+        if push {
+            let had = self.macros.get(&name).cloned();
+            self.pushed_macros.entry(name).or_default().push(had);
+        } else if let Some(had) = self.pushed_macros.get_mut(&name).and_then(Vec::pop) {
+            match had {
+                Some(m) => self.macros.insert(name, m),
+                None => self.macros.remove(&name),
+            };
         }
     }
 
@@ -2158,7 +2185,7 @@ impl Preprocessor {
         }
         let text: Rc<str> = match &path {
             Some(p) => match std::fs::read(p) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into(),
+                Ok(bytes) => source_text(&bytes).into(),
                 Err(e) => return err(line[1].loc, format!("cannot read {}: {e}", p.display())),
             },
             None => {
@@ -2435,11 +2462,14 @@ pub fn parse_wide_int(text: &str) -> Option<(u128, bool, usize)> {
     Some((value, unsigned || radix != 10 && value > i64::MAX as u128, longs))
 }
 
-/// The value of a character constant (without prefix handling of wide
-/// characters beyond their value).
+/// The value of a character constant. A wide one is one code unit, which an
+/// escape gives as a number: `L'\xffff'` is not a character of UTF-8.
 pub fn char_value(text: &str) -> Option<i64> {
     let (prefix, body) = text.split_once('\'')?;
     let body = body.strip_suffix('\'')?;
+    if !prefix.is_empty() && prefix != "u8" {
+        return Some(unescape_wide(body, 4).first().map_or(0, |&u| u as i64));
+    }
     let bytes = unescape(body.as_bytes());
     if prefix.is_empty() {
         // Multi-character constants as GCC computes them.
@@ -2514,6 +2544,67 @@ pub fn unescape(s: &[u8]) -> Vec<u8> {
         out.push(v as u8);
     }
     out
+}
+
+/// Decodes the inside of a wide literal into code units.
+pub fn unescape_wide(s: &str, elem: u32) -> Vec<u32> {
+    let mut out = vec![];
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let c = b[i + 1];
+            i += 2;
+            let v = match c {
+                b'x' => {
+                    let mut v = 0u32;
+                    while i < b.len() && b[i].is_ascii_hexdigit() {
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).expect("hex");
+                        i += 1;
+                    }
+                    v
+                }
+                b'0'..=b'7' => {
+                    let mut v = (c - b'0') as u32;
+                    let mut n = 1;
+                    while n < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        i += 1;
+                        n += 1;
+                    }
+                    v
+                }
+                b'u' | b'U' => {
+                    let n = if c == b'u' { 4 } else { 8 };
+                    let mut v = 0u32;
+                    for _ in 0..n {
+                        if i < b.len() && b[i].is_ascii_hexdigit() {
+                            v = v * 16 + (b[i] as char).to_digit(16).expect("hex");
+                            i += 1;
+                        }
+                    }
+                    v
+                }
+                _ => unescape(&[b'\\', c])[0] as u32,
+            };
+            push_unit(&mut out, v, elem);
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("char");
+        i += ch.len_utf8();
+        push_unit(&mut out, ch as u32, elem);
+    }
+    out
+}
+
+fn push_unit(out: &mut Vec<u32>, v: u32, elem: u32) {
+    if elem == 2 && v > 0xffff {
+        let v = v - 0x10000;
+        out.push(0xd800 + (v >> 10));
+        out.push(0xdc00 + (v & 0x3ff));
+    } else {
+        out.push(v);
+    }
 }
 
 /// The expression of `#if`, over 64-bit integers, signed or unsigned.

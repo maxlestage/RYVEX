@@ -2,6 +2,7 @@
 //! conversions of C made explicit.
 
 use super::*;
+use crate::pp::unescape_wide;
 
 fn mk(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
     Expr::new(kind, ty, loc)
@@ -61,84 +62,43 @@ fn arith_op(op: &str) -> Option<BinOp> {
     })
 }
 
-/// Decodes the inside of a wide literal into code units.
-fn unescape_wide(s: &str, elem: u32) -> Vec<u32> {
-    let mut out = vec![];
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            let c = b[i + 1];
-            i += 2;
-            let v = match c {
-                b'x' => {
-                    let mut v = 0u32;
-                    while i < b.len() && b[i].is_ascii_hexdigit() {
-                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).expect("hex");
-                        i += 1;
-                    }
-                    v
-                }
-                b'0'..=b'7' => {
-                    let mut v = (c - b'0') as u32;
-                    let mut n = 1;
-                    while n < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
-                        v = v * 8 + (b[i] - b'0') as u32;
-                        i += 1;
-                        n += 1;
-                    }
-                    v
-                }
-                b'u' | b'U' => {
-                    let n = if c == b'u' { 4 } else { 8 };
-                    let mut v = 0u32;
-                    for _ in 0..n {
-                        if i < b.len() && b[i].is_ascii_hexdigit() {
-                            v = v * 16 + (b[i] as char).to_digit(16).expect("hex");
-                            i += 1;
-                        }
-                    }
-                    v
-                }
-                _ => crate::pp::unescape(&[b'\\', c])[0] as u32,
-            };
-            push_unit(&mut out, v, elem);
-            continue;
-        }
-        let ch = s[i..].chars().next().expect("char");
-        i += ch.len_utf8();
-        push_unit(&mut out, ch as u32, elem);
-    }
-    out
-}
-
-fn push_unit(out: &mut Vec<u32>, v: u32, elem: u32) {
-    if elem == 2 && v > 0xffff {
-        let v = v - 0x10000;
-        out.push(0xd800 + (v >> 10));
-        out.push(0xdc00 + (v & 0x3ff));
-    } else {
-        out.push(v);
-    }
-}
-
-/// Whether an expression is a bit-field of `unsigned int` narrower than
-/// `int` (32 bits on every target): `int` holds all its values, so the
-/// integer promotions make its value an `int`, not an `unsigned int`
-/// (C17 6.3.1.1p2), as clang and GCC do (`-1 < s.f` is true).
-fn promoted_to_int(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Member(_, f) if matches!(f.bits, Some((_, w)) if w < 32))
-        && e.ty == Type::Int(IntKind::Int, false)
+/// The type the integer promotions give the value of a bit-field, when it
+/// is not that of its member: `int` for one of `unsigned int` or of a wider
+/// type narrower than `int` (32 bits on every target), which holds all its
+/// values (C17 6.3.1.1p2: `-1 < s.f` is true), and `int` or `unsigned int`
+/// for one of 32 bits of a wider type (`long f : 32`), as clang and GCC do.
+/// A wider one has the type of its member, and so has a `_BitInt` (C23
+/// 6.3.1.1p2). The value of an assignment to a bit-field, of `++` or `--`
+/// before one and of a comma that ends with one is promoted as it is, as
+/// with clang.
+fn promoted_bit_field(e: &Expr) -> Option<Type> {
+    let f = match &e.kind {
+        ExprKind::Member(_, f) => f,
+        ExprKind::Assign(x, _)
+        | ExprKind::CompoundAssign(_, x, ..)
+        | ExprKind::IncDec(true, _, x, _)
+        | ExprKind::Comma(_, x) => return promoted_bit_field(x),
+        _ => return None,
+    };
+    let Type::Int(kind, signed) = &e.ty else { return None };
+    let (_, width) = f.bits?;
+    let ty = match width {
+        _ if *kind < IntKind::Int || matches!(kind, IntKind::BitInt(_)) => return None,
+        0..32 => INT,
+        32 => Type::Int(IntKind::Int, *signed),
+        _ => return None,
+    };
+    (ty != e.ty).then_some(ty)
 }
 
 impl Parser {
     // --- Conversions ---
 
     /// An expression used for its value: arrays and functions decay to
-    /// pointers; a narrow bit-field of `unsigned int` becomes an `int`.
+    /// pointers; a bit-field is promoted ([`promoted_bit_field`]).
     pub(super) fn rvalue(&self, e: Expr) -> Expr {
-        if promoted_to_int(&e) {
-            return self.cast(e, &INT);
+        if let Some(ty) = promoted_bit_field(&e) {
+            return self.cast(e, &ty);
         }
         match &e.ty {
             // The elements of a volatile array are volatile; those of an
@@ -431,9 +391,8 @@ impl Parser {
         if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
             return err(loc, format!("invalid operands to '{optext}'"));
         }
-        // The value of the place, promoted: a narrow bit-field of `unsigned
-        // int` is an `int` (see `promoted_to_int`).
-        let value_ty = if promoted_to_int(&lhs) { INT } else { ty.clone() };
+        // The value of the place, promoted (see `promoted_bit_field`).
+        let value_ty = promoted_bit_field(&lhs).unwrap_or_else(|| ty.clone());
         let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&value_ty) } else { common(&value_ty, &rhs.ty) };
         let rhs = self.cast(rhs, &comp);
         Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, 0), ty, loc))
@@ -695,6 +654,7 @@ impl Parser {
         }
         let id = self.add_local(".compound".into(), ty.clone(), 1, false, loc);
         let (init, ty) = self.initializer(ty)?;
+        self.check_extent(&init, &ty, loc)?;
         let local = &mut self.fctx().locals[id as usize];
         local.ty = ty.clone();
         local.named_align = named;
@@ -1064,12 +1024,7 @@ impl Parser {
                     b'U' => UINT,
                     _ => INT,
                 };
-                // A wide constant is one code unit, which an escape gives
-                // as a number: `L'\xffff'` is not a character of UTF-8.
-                if t.text.as_bytes()[0] != b'\'' && !t.text.starts_with("u8") {
-                    let inner = &t.text[t.text.find('\'').expect("a quote") + 1..t.text.len() - 1];
-                    v = unescape_wide(inner, 4).first().map_or(0, |&u| u as i64);
-                } else if !self.char_signed
+                if !self.char_signed
                     && t.text.starts_with('\'')
                     && crate::pp::unescape(&t.text.as_bytes()[1..t.text.len() - 1]).len() == 1
                 {

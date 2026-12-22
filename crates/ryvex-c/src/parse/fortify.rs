@@ -804,6 +804,11 @@ impl Parser {
     fn pointee_place(&self, p: &Expr) -> Option<Place> {
         match &p.kind {
             ExprKind::Cast(x) if x.ty.is_pointer() => self.pointee_place(x),
+            // A flexible member has what its object has after it.
+            ExprKind::Addr(x) | ExprKind::Decay(x) if matches!(x.ty, Type::Array(_, None)) => {
+                let pl = self.object_place(x).filter(|pl| pl.whole.is_some())?;
+                Some(Place { sub: None, valid: false, ty: None, ..pl })
+            }
             ExprKind::Addr(x) => {
                 let mut pl = self.object_place(x)?;
                 pl.ty = Some(x.ty.clone());
@@ -842,7 +847,12 @@ impl Parser {
                 let ctx = self.fctx.as_ref()?;
                 whole(Some(complete(&ctx.locals.get(*id as usize)?.ty)?))
             }
-            ExprKind::Global(_) => whole(Some(complete(&x.ty)?)),
+            // With the elements its initializer gives a flexible member.
+            ExprKind::Global(sym) => {
+                let size = complete(&x.ty)?;
+                let init = self.globals.get(sym).and_then(|g| self.unit.globals[g.index].init.as_ref());
+                whole(Some(init.map_or(size, |init| init.extent(size, &self.types))))
+            }
             ExprKind::Str(id) => whole(Some(self.unit.strings[*id as usize].bytes.len() as u64)),
             ExprKind::Member(b, f) if f.bits.is_none() => {
                 let mut pl = self.object_place(b)?;
@@ -858,9 +868,16 @@ impl Parser {
                 pl.ty = Some(f.ty.clone());
                 Some(pl)
             }
-            ExprKind::Deref(p) => self.pointee_place(p).or_else(|| {
-                Some(Place { whole: None, offset: 0, sub: None, valid: true, ty: p.ty.pointee().cloned() })
-            }),
+            ExprKind::Deref(p) => match self.pointee_place(p) {
+                // An object read as one of another type (a structure at the
+                // start of an array of characters): its members say nothing
+                // of the bytes there are, as with clang.
+                Some(mut pl) => {
+                    pl.valid &= pl.ty.as_ref() == p.ty.pointee();
+                    Some(pl)
+                }
+                None => Some(Place { whole: None, offset: 0, sub: None, valid: true, ty: p.ty.pointee().cloned() }),
+            },
             _ => None,
         }
     }

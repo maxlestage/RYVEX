@@ -299,6 +299,9 @@ enum VectorAttr {
     /// `mode(V<n><m>)`: the elements of the mode `m`, of this many bytes,
     /// floats or integers.
     Mode(u64, bool),
+    /// `mode(DI)`, `mode(SF)`... of a scalar: not a vector, but an integer or
+    /// a float of that many bytes, in place of the type.
+    Scalar(bool),
 }
 
 impl Attrs {
@@ -444,6 +447,24 @@ fn vector_mode(name: &str) -> Option<(u64, u64, bool)> {
     (count > 0).then_some((count, bytes, float))
 }
 
+/// A mode of GCC for a scalar (`DI`, `__QI__`, `word`, `SF`): its bytes, and
+/// whether it is of floats.
+fn scalar_mode(name: &str, types: &Types) -> Option<(u64, bool)> {
+    Some(match name.trim_matches('_') {
+        "QI" | "byte" => (1, false),
+        "HI" => (2, false),
+        "SI" => (4, false),
+        "DI" => (8, false),
+        "TI" => (16, false),
+        "word" | "pointer" | "unwind_word" => (types.pointer_size(), false),
+        "SF" => (4, true),
+        "DF" => (8, true),
+        "XF" if types.size(&Type::Double(true)) != 8 && !types.quad => (types.size(&Type::Double(true)), true),
+        "TF" if types.quad => (16, true),
+        _ => return None,
+    })
+}
+
 /// The array a pointer points into, when it is written as one of its
 /// elements: `a`, `a + i`.
 fn array_of(p: &Expr) -> Option<&Expr> {
@@ -510,8 +531,30 @@ pub fn parse_packed(
     }
 }
 
+/// The word that a GNU spelling of one stands for. The preprocessor has them
+/// as macros; one reaches the parser when a program defines the word as its
+/// spelling, as `configure` does with `#define restrict __restrict`: each
+/// macro then gives the other, once.
+fn gnu_word(text: &str) -> Option<&'static str> {
+    let word = text.strip_prefix("__")?;
+    Some(match word.strip_suffix("__").unwrap_or(word) {
+        "const" => "const",
+        "inline" => "inline",
+        "restrict" => "restrict",
+        "signed" => "signed",
+        "typeof" => "typeof",
+        "volatile" => "volatile",
+        _ => return None,
+    })
+}
+
 impl Parser {
-    pub fn new(toks: Vec<Token>, target: Target) -> Parser {
+    pub fn new(mut toks: Vec<Token>, target: Target) -> Parser {
+        for t in toks.iter_mut().filter(|t| t.kind == Kind::Ident) {
+            if let Some(word) = gnu_word(&t.text) {
+                t.text = word.into();
+            }
+        }
         let end = toks.last().map_or(Loc::default(), |t| t.loc);
         let (arch, os) = (target.arch, target.os);
         let mut p = Parser {
@@ -1105,6 +1148,15 @@ impl Parser {
         Ok((Init { items: vec![InitItem { offset: 0, kind }] }, ty))
     }
 
+    /// Refuses elements for a flexible array member in an object of the
+    /// stack, which has no room for them (as clang and GCC do).
+    fn check_extent(&self, init: &Init, ty: &Type, loc: Loc) -> Result<()> {
+        if self.types.is_complete(ty) && init.extent(self.size_of(ty), &self.types) > self.size_of(ty) {
+            return err(loc, "a flexible array member is only initialized in an object with static storage");
+        }
+        Ok(())
+    }
+
     /// Whether an initializer follows: a `=`, or one inferred.
     fn has_initializer(&self) -> bool {
         self.inferred.is_some() || self.is("=")
@@ -1390,6 +1442,25 @@ impl Parser {
                 self.pos += 2;
                 attrs.vector = Some((mode.0 * mode.1, VectorAttr::Mode(mode.1, mode.2), loc));
                 self.expect(")")?;
+            } else if name == "mode" {
+                self.pos += 1;
+                let mode = self.next();
+                let Some((bytes, float)) = scalar_mode(&mode.text, &self.types) else {
+                    return err(mode.loc, format!("the mode '{}' is not supported", mode.text));
+                };
+                attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
+                self.expect(")")?;
+            } else if matches!(&*name, "cleanup" | "alias" | "ifunc") {
+                // The program would not do what it says without them.
+                return err(t.loc, format!("the attribute '{name}' is not supported"));
+            } else if name == "scalar_storage_order" {
+                self.pos += 1;
+                let loc = self.loc();
+                let (order, _) = self.string_literal()?;
+                if order.starts_with(b"big") != self.types.big_endian {
+                    return err(loc, "a structure in the other byte order than the target's is not supported");
+                }
+                self.expect(")")?;
             } else if name == "visibility" {
                 self.pos += 1;
                 let loc = self.loc();
@@ -1415,6 +1486,8 @@ impl Parser {
             attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
         } else if name == "aligned" {
             attrs.align = attrs.align.max(16);
+        } else if name == "ms_struct" && !self.types.ms_layout {
+            return err(t.loc, "the attribute 'ms_struct' is not supported on this target");
         } else if name == "dllimport" {
             attrs.dllimport = true;
         } else if name == "overloadable" {
@@ -1725,11 +1798,35 @@ impl Parser {
                 let ret = self.vector_type(f.ret.clone(), vector)?;
                 Type::Func(Rc::new(FuncType { ret, ..(*f).clone() }))
             }
+            old if matches!(kind, VectorAttr::Scalar(_)) => {
+                let float = kind == VectorAttr::Scalar(true);
+                match (&old, n) {
+                    (Type::Int(_, signed), _) if !float => {
+                        let kind = match n {
+                            1 => IntKind::Char,
+                            2 => IntKind::Short,
+                            4 => IntKind::Int,
+                            8 if self.types.pointer_size() == 8 && self.os != Os::Windows => IntKind::Long,
+                            8 => IntKind::LongLong,
+                            _ if self.types.pointer_size() == 8 => IntKind::Int128,
+                            _ => return err(loc, "an integer of 16 bytes is not supported on this target"),
+                        };
+                        Type::Int(kind, *signed)
+                    }
+                    (Type::Float | Type::Double(_), 4) if float => Type::Float,
+                    (Type::Float | Type::Double(_), 8) if float => Type::Double(false),
+                    (Type::Float | Type::Double(_), _) if float => Type::Double(true),
+                    _ => {
+                        let name = self.types.name(&old);
+                        return err(loc, format!("the mode is not one of the type '{name}'"));
+                    }
+                }
+            }
             elem => {
                 let what = match kind {
                     VectorAttr::Ext => "ext_vector_type",
                     VectorAttr::Size => "vector_size",
-                    VectorAttr::Mode(..) => "mode",
+                    VectorAttr::Mode(..) | VectorAttr::Scalar(_) => "mode",
                 };
                 let ok = match &elem {
                     Type::Int(k, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
@@ -2901,6 +2998,7 @@ impl Parser {
                 }
                 let init = if self.has_initializer() {
                     let (init, ty) = self.read_initializer(d.ty.clone())?;
+                    self.check_extent(&init, &ty, loc)?;
                     self.fctx().locals[id as usize].ty = ty.clone();
                     self.declare(name, Sym::Local(id, ty));
                     Some(init)
@@ -3206,7 +3304,7 @@ impl Parser {
     /// An initializer for an object of type `ty`: its parts, and the type
     /// completed (the length of an array of unknown size).
     fn initializer(&mut self, ty: Type) -> Result<(Init, Type)> {
-        let mut items = vec![];
+        let mut items = InitItems::default();
         let ty = match &ty {
             Type::Array(elem, None) => {
                 let string = self.peek_at(1).is_some_and(|t| t.kind == Kind::Str) && is_char_like(elem, &self.types);
@@ -3232,13 +3330,41 @@ impl Parser {
                 ty
             }
         };
-        Ok((Init { items }, ty))
+        Ok((Init { items: items.list }, ty))
+    }
+
+    /// Adds a part to an initializer.
+    fn init_put(&self, out: &mut InitItems, offset: u64, kind: InitKind) {
+        let item = InitItem { offset, kind };
+        out.end = out.end.max(offset + item.bytes(&self.types));
+        out.list.push(item);
+    }
+
+    /// Starts the braces, or the string, of an object of type `ty` at `off`:
+    /// what designators gave of it before counts no more, each part that
+    /// follows does not name being zero (C17 6.7.9p19).
+    fn init_again(&self, ty: &Type, off: u64, out: &mut InitItems) {
+        if out.end <= off || !self.types.is_complete(ty) {
+            return;
+        }
+        let size = self.size_of(ty);
+        let mut left = false;
+        out.list.retain(|item| {
+            let end = item.offset + item.bytes(&self.types);
+            let inside = item.offset >= off && end <= off + size;
+            left |= !inside && item.offset < off + size && off < end;
+            !inside
+        });
+        // Under a part of a larger one, a structure copied whole.
+        if left {
+            self.init_put(out, off, InitKind::Bytes(vec![0; size as usize]));
+        }
     }
 
     /// One element: braced, a string for a character array, an expression,
     /// or (when `top` is false) the start of an aggregate whose braces are
     /// left out.
-    fn init_elem(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>, top: bool) -> Result<()> {
+    fn init_elem(&mut self, ty: &Type, off: u64, out: &mut InitItems, top: bool) -> Result<()> {
         if self.is("{") {
             self.pos += 1;
             return self.init_braced(ty, off, out);
@@ -3246,6 +3372,7 @@ impl Parser {
         match ty {
             Type::Array(elem, n) => {
                 if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                    self.init_again(ty, off, out);
                     self.init_string(elem, *n, off, out)?;
                     return Ok(());
                 }
@@ -3262,7 +3389,7 @@ impl Parser {
                 let e = self.rvalue(e);
                 if e.ty.is_vector() {
                     let e = self.assign_conv(e, ty, "initialization")?;
-                    out.push(InitItem { offset: off, kind: InitKind::Copy(e) });
+                    self.init_put(out, off, InitKind::Copy(e));
                     return Ok(());
                 }
                 if top {
@@ -3279,7 +3406,7 @@ impl Parser {
                 if let Type::Record(eid) = e.ty
                     && eid == *id
                 {
-                    out.push(InitItem { offset: off, kind: InitKind::Copy(e) });
+                    self.init_put(out, off, InitKind::Copy(e));
                     return Ok(());
                 }
                 if top {
@@ -3293,14 +3420,17 @@ impl Parser {
                 let e = self.assign_expr()?;
                 let e = self.assign_conv(e, ty, "initialization")?;
                 let _ = loc;
-                out.push(InitItem { offset: off, kind: InitKind::Scalar(e, None) });
+                self.init_put(out, off, InitKind::Scalar(e, None));
                 Ok(())
             }
         }
     }
 
     /// After `{`: the members or elements, up to the `}`.
-    fn init_braced(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>) -> Result<()> {
+    fn init_braced(&mut self, ty: &Type, off: u64, out: &mut InitItems) -> Result<()> {
+        if !ty.is_scalar() {
+            self.init_again(ty, off, out);
+        }
         match ty {
             Type::Array(elem, n) => {
                 if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
@@ -3320,7 +3450,7 @@ impl Parser {
             _ => {
                 if self.eat("}") {
                     // `= {}`: zero.
-                    out.push(InitItem { offset: off, kind: InitKind::Scalar(self.zero_of(ty), None) });
+                    self.init_put(out, off, InitKind::Scalar(self.zero_of(ty), None));
                     return Ok(());
                 }
                 self.init_elem(ty, off, out, false)?;
@@ -3329,7 +3459,7 @@ impl Parser {
                     if self.is("}") {
                         break;
                     }
-                    let mut ignore = vec![];
+                    let mut ignore = InitItems::default();
                     self.init_elem(ty, off, &mut ignore, false)?;
                 }
                 self.expect("}")?;
@@ -3349,7 +3479,7 @@ impl Parser {
         elem: &Type,
         len: Option<u64>,
         off: u64,
-        out: &mut Vec<InitItem>,
+        out: &mut InitItems,
         braced: bool,
     ) -> Result<u64> {
         let esize = self.size_of(elem);
@@ -3402,7 +3532,7 @@ impl Parser {
             if len.is_some_and(|n| i >= n) {
                 if braced {
                     // Excess elements: parsed and dropped.
-                    let mut ignore = vec![];
+                    let mut ignore = InitItems::default();
                     self.init_elem(elem, 0, &mut ignore, false)?;
                     continue;
                 }
@@ -3416,7 +3546,7 @@ impl Parser {
     }
 
     /// What follows a designator: more designators, then `=` and the value.
-    fn designated(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>) -> Result<()> {
+    fn designated(&mut self, ty: &Type, off: u64, out: &mut InitItems) -> Result<()> {
         if self.is("[") {
             let (elem, n) = match ty {
                 Type::Array(elem, n) => (elem.clone(), *n),
@@ -3449,7 +3579,7 @@ impl Parser {
                 self.eat("=");
                 let e = self.assign_expr()?;
                 let e = self.assign_conv(e, &f.ty, "initialization")?;
-                out.push(InitItem { offset: o + f.offset, kind: InitKind::Scalar(e, Some(bits)) });
+                self.init_put(out, o + f.offset, InitKind::Scalar(e, Some(bits)));
                 return Ok(());
             }
             return self.designated(&f.ty.clone(), o + f.offset, out);
@@ -3458,7 +3588,7 @@ impl Parser {
         self.init_elem(ty, off, out, false)
     }
 
-    fn init_record(&mut self, id: u32, off: u64, out: &mut Vec<InitItem>, braced: bool) -> Result<()> {
+    fn init_record(&mut self, id: u32, off: u64, out: &mut InitItems, braced: bool) -> Result<()> {
         let rec = self.types.record(id).clone();
         let fields: Vec<&Field> = rec.fields.iter().filter(|f| f.name.is_some() || f.bits.is_none()).collect();
         let mut i = 0;
@@ -3507,7 +3637,7 @@ impl Parser {
             }
             if i >= fields.len() || (rec.union && i > 0) {
                 if braced {
-                    let mut ignore = vec![];
+                    let mut ignore = InitItems::default();
                     self.init_elem(&INT, 0, &mut ignore, false)?;
                     continue;
                 }
@@ -3526,7 +3656,7 @@ impl Parser {
                         self.assign_expr()?
                     };
                     let e = self.assign_conv(e, &f.ty, "initialization")?;
-                    out.push(InitItem { offset: off + f.offset, kind: InitKind::Scalar(e, Some(bits)) });
+                    self.init_put(out, off + f.offset, InitKind::Scalar(e, Some(bits)));
                 }
                 None => self.init_elem(&f.ty, off + f.offset, out, false)?,
             }
@@ -3536,7 +3666,7 @@ impl Parser {
     }
 
     /// A string literal into a character array; gives the length it needs.
-    fn init_string(&mut self, elem: &Type, len: Option<u64>, off: u64, out: &mut Vec<InitItem>) -> Result<u64> {
+    fn init_string(&mut self, elem: &Type, len: Option<u64>, off: u64, out: &mut InitItems) -> Result<u64> {
         let loc = self.loc();
         let (mut bytes, esize) = self.string_literal()?;
         let want = self.size_of(elem) as u32;
@@ -3552,9 +3682,17 @@ impl Parser {
             }
             None => n,
         };
-        out.push(InitItem { offset: off, kind: InitKind::Bytes(bytes) });
+        self.init_put(out, off, InitKind::Bytes(bytes));
         Ok(len)
     }
+}
+
+/// The parts of an initializer as they are read.
+#[derive(Default)]
+struct InitItems {
+    list: Vec<InitItem>,
+    /// The end of the last of their bytes: what is after is not given yet.
+    end: u64,
 }
 
 /// Whether an array of this element type may be initialized by a string.

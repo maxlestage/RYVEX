@@ -1779,11 +1779,22 @@ impl TypeTag {
         if a != b {
             return false;
         }
+        !self.other_member(other)
+    }
+
+    /// Whether two accesses with these tags are to members of one structure
+    /// at bytes that do not meet: apart in whichever order they are made.
+    /// Accesses of two scalars are not: a store gives the memory it writes
+    /// its own type (C17 6.5p6, for memory of `malloc`), so that a store of a
+    /// `long` may follow a load of a `double` at the same bytes, and the
+    /// load may not move after it. Only a load after a store is apart from
+    /// it by their scalars alone.
+    pub fn other_member(self, other: TypeTag) -> bool {
         match (self.aggregate(), other.aggregate()) {
             (Some((x, xf, xt)), Some((y, yf, yt))) if x == y => {
-                xt.is_none_or(|xt| yf < xt) && yt.is_none_or(|yt| xf < yt)
+                xt.is_some_and(|xt| yf >= xt) || yt.is_some_and(|yt| xf >= yt)
             }
-            _ => true,
+            _ => false,
         }
     }
 }

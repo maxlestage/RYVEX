@@ -345,7 +345,8 @@ fn types_pointer(unit: &Unit) -> u32 {
 fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     let types = &unit.types;
     let big = types.big_endian;
-    let size = types.size(&g.ty) as usize;
+    let size = types.size(&g.ty);
+    let size = g.init.as_ref().map_or(size, |init| init.extent(size, types)) as usize;
     let mut bytes = vec![0u8; size];
     let mut relocs: Vec<Reloc> = vec![];
     if let Some(init) = &g.init {
@@ -365,10 +366,14 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                     match c {
                         Const::Int(v) => match bits {
                             Some((b, w)) => {
-                                let mut unit = int_of_bytes(&bytes[off..off + n], big);
+                                // The unit of a packed structure may go past
+                                // its end, where the bit-field is not.
+                                let have = n.min(size - off);
+                                let mut held = bytes[off..off + have].to_vec();
+                                held.resize(n, 0);
                                 let mask = if *w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-                                unit = (unit & !(mask << b)) | ((v as u64 & mask) << b);
-                                bytes[off..off + n].copy_from_slice(&int_bytes(unit as u128, n, big));
+                                let unit = (int_of_bytes(&held, big) & !(mask << b)) | ((v as u64 & mask) << b);
+                                bytes[off..off + have].copy_from_slice(&int_bytes(unit as u128, n, big)[..have]);
                             }
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
@@ -4584,8 +4589,9 @@ impl<'a> FnGen<'a> {
     /// `__builtin_{add,sub,mul}_overflow(a, b, &r)`: stores the result
     /// wrapped to the type of `r`, gives whether the exact result did not
     /// fit. Operands of at most 32 bits are computed exactly in 64 bits;
-    /// wider ones must convert to the type of the result without change of
-    /// value, and are checked with the usual tests of that type.
+    /// wider ones that convert to the type of the result without change of
+    /// value are checked with the usual tests of that type, the others by
+    /// [`FnGen::overflow_mixed`].
     fn overflow(&mut self, op: ast::BinOp, args: &[Expr]) -> Result<Value> {
         let res_ty = args[2].ty.pointee().cloned().expect("checked pointer");
         let (rt, rs) = (vt(&res_ty), res_ty.is_signed());
@@ -4621,7 +4627,11 @@ impl<'a> FnGen<'a> {
         }
         let fits = |t: &Type| (t.is_signed() == rs || vt(t).bits() < rt.bits()) && vt(t).bits() <= rt.bits();
         if rt != T::I64 || !fits(at) || !fits(bt) {
-            return err(args[0].loc, "this mix of operand types is not supported by the overflow builtins");
+            let a = self.resize(a, T::I64, at.is_signed());
+            let b = self.resize(b, T::I64, bt.is_signed());
+            let (w, ovf) = self.overflow_mixed(op, (a, at.is_signed()), (b, bt.is_signed()), rt, rs);
+            self.store(w, p, 0);
+            return Ok(ovf);
         }
         let a = self.resize(a, T::I64, at.is_signed());
         let b = self.resize(b, T::I64, bt.is_signed());
@@ -4662,6 +4672,73 @@ impl<'a> FnGen<'a> {
                 }
             }
         })
+    }
+
+    /// An operation on two `i64`, each signed or not, whose exact result goes
+    /// to an integer of the type `rt`, signed (`rs`) or not: the result
+    /// wrapped to it, and whether it does not hold the exact one.
+    fn overflow_mixed(
+        &mut self,
+        op: ast::BinOp,
+        (a, a_signed): (Value, bool),
+        (b, b_signed): (Value, bool),
+        rt: T,
+        rs: bool,
+    ) -> (Value, Value) {
+        let zero = self.iconst(T::I64, 0);
+        let top = self.iconst(T::I64, 63);
+        if op == ast::BinOp::Mul {
+            // The product of the magnitudes, and its sign.
+            let zero8 = self.iconst(T::I8, 0);
+            let mut magnitude = |x: Value, signed: bool| {
+                if !signed {
+                    return (x, zero8);
+                }
+                let below = self.icmp(ICond::Slt, x, zero);
+                let minus = self.bin(IrBin::Sub, zero, x);
+                (self.select(below, minus, x), below)
+            };
+            let (ma, na) = magnitude(a, a_signed);
+            let (mb, nb) = magnitude(b, b_signed);
+            let m = self.bin(IrBin::Mul, ma, mb);
+            let r = self.bin(IrBin::Mul, a, b);
+            let w = self.resize(r, rt, false);
+            // It takes more than 64 bits: `m / ma != mb`.
+            let none = self.icmp(ICond::Eq, ma, zero);
+            let one = self.iconst(T::I64, 1);
+            let d = self.select(none, one, ma);
+            let q = self.bin(IrBin::UDiv, m, d);
+            let differs = self.icmp(ICond::Ne, q, mb);
+            let some = self.icmp(ICond::Ne, ma, zero);
+            let wide = self.bin(IrBin::And, differs, some);
+            // The largest magnitude the result holds, of each sign.
+            let bits = rt.bits() - u32::from(rs);
+            let most = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+            let most_below = self.iconst(T::I64, if rs { (most as i64).wrapping_add(1) } else { 0 });
+            let most = self.iconst(T::I64, most as i64);
+            let minus = self.bin(IrBin::Xor, na, nb);
+            let limit = self.select(minus, most_below, most);
+            let beyond = self.icmp(ICond::Ugt, m, limit);
+            return (w, self.bin(IrBin::Or, wide, beyond));
+        }
+        // The exact sum or difference in two halves: the upper ones extend
+        // the operands.
+        let mut upper = |x: Value, signed: bool| if signed { self.bin(IrBin::AShr, x, top) } else { zero };
+        let (ha, hb) = (upper(a, a_signed), upper(b, b_signed));
+        let irop = if op == ast::BinOp::Add { IrBin::Add } else { IrBin::Sub };
+        let low = self.bin(irop, a, b);
+        let carry = if op == ast::BinOp::Add { (low, a) } else { (a, b) };
+        let carry = self.icmp(ICond::Ult, carry.0, carry.1);
+        let carry = self.resize(carry, T::I64, false);
+        let high = self.bin(irop, ha, hb);
+        let high = self.bin(irop, high, carry);
+        // The result extended to two halves again.
+        let w = self.resize(low, rt, false);
+        let back = self.resize(w, T::I64, rs);
+        let back_high = if rs { self.bin(IrBin::AShr, back, top) } else { zero };
+        let x = self.icmp(ICond::Ne, back, low);
+        let y = self.icmp(ICond::Ne, back_high, high);
+        (w, self.bin(IrBin::Or, x, y))
     }
 
     /// An index times the size of an element, in `i64`.
@@ -4847,7 +4924,13 @@ impl<'a> FnGen<'a> {
     }
 
     fn call(&mut self, callee: &Expr, fty: &Rc<FuncType>, args: &[Expr], ret_ty: &Type, loc: Loc) -> Result<RV> {
-        let direct = Self::direct_callee(callee).cloned();
+        // A function of the unit defined without a prototype and called with
+        // another number of arguments than it has: through its address, as
+        // its own signature does not take them.
+        let direct = Self::direct_callee(callee).cloned().filter(|s| {
+            let ty = self.unit.func_types.get(s).filter(|t| !t.prototyped && self.defined.contains(s));
+            ty.is_none_or(|t| t.params.len() == args.len())
+        });
         let fty: Rc<FuncType> = direct
             .as_ref()
             .and_then(|s| self.unit.func_types.get(s))

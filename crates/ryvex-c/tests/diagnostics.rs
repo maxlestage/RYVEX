@@ -35,6 +35,41 @@ fn lexical_and_preprocessor_errors() {
     check("#ifdef X\nint a;\n", 1, 1, "unterminated conditional directive");
 }
 
+/// The attributes a program does not do what it says without.
+#[test]
+fn attributes_not_supported() {
+    check(
+        "void f(int *);\nvoid g(void) { int x __attribute__((cleanup(f))) = 1; }\n",
+        2,
+        37,
+        "the attribute 'cleanup' is not supported",
+    );
+    check(
+        "int a = 1;\nextern int b __attribute__((__alias__(\"a\")));\n",
+        2,
+        29,
+        "the attribute 'alias' is not supported",
+    );
+    check("struct s { int a; } __attribute__((ms_struct));\n", 1, 36, "the attribute 'ms_struct' is not supported");
+    check(
+        "struct s { int a; } __attribute__((scalar_storage_order(\"big-endian\")));\n",
+        1,
+        57,
+        "a structure in the other byte order than the target's is not supported",
+    );
+    check("typedef float c __attribute__((mode(SC)));\n", 1, 37, "the mode 'SC' is not supported");
+    check("typedef float c __attribute__((mode(SI)));\n", 1, 37, "the mode is not one of the type 'float'");
+}
+
+/// The elements of a flexible array member: in an object of the stack, no.
+#[test]
+fn flexible_members_of_locals() {
+    let message = "a flexible array member is only initialized in an object with static storage";
+    let list = "struct s { int n; int v[]; };\n";
+    check(&format!("{list}int f(void) {{ struct s x = {{1, {{2, 3}}}}; return x.n; }}\n"), 2, 24, message);
+    check(&format!("{list}int f(void) {{ return ((struct s){{1, {{2, 3}}}}).n; }}\n"), 2, 23, message);
+}
+
 #[test]
 fn syntax_errors() {
     check("int main(void) {\n    int a = 1\n    return a;\n}\n", 3, 5, "expected ';' before 'return'");

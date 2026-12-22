@@ -193,7 +193,11 @@ pub fn if_convert(f: &ryvex_ir::Function) -> Option<ryvex_ir::Function> {
         return None;
     }
     let mut g = f.clone();
+    // A choice between the results of others (`max(x, min(y, z))`): the phis
+    // of those made already are gone.
+    let mut made: HashMap<Value, Value> = HashMap::new();
     for (b, c, a, z, join, phi, arms) in changes {
+        let [a, z] = [a, z].map(|v| made.get(&v).copied().unwrap_or(v));
         let s = g.add_inst(I::Select(c, a, z), g.ty(phi));
         g.block_mut(b).insts.push(s);
         g.block_mut(b).term = Term::Jump(join);
@@ -202,6 +206,7 @@ pub fn if_convert(f: &ryvex_ir::Function) -> Option<ryvex_ir::Function> {
         }
         g.block_mut(join).insts.retain(|&v| v != phi);
         g.replace_uses(phi, s);
+        made.insert(phi, s);
     }
     Some(g)
 }

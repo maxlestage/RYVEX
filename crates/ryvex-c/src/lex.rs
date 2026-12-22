@@ -61,6 +61,20 @@ pub fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
 }
 
+/// The text of a source file. A byte that is not of UTF-8 (a file in Latin-1)
+/// becomes its octal escape, which a literal reads as the byte it was, as
+/// clang and GCC keep it; elsewhere such a byte is in a comment, or an error.
+pub fn source_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            text.push_str(&format!("\\{b:03o}"));
+        }
+    }
+    text
+}
+
 pub fn is_ident_char(c: u8) -> bool {
     is_ident_start(c) || c.is_ascii_digit()
 }

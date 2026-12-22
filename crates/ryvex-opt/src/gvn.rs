@@ -12,7 +12,8 @@
 //! same root, offset and type ([`crate::alias`]) as an earlier load or store,
 //! with nothing in between that may write those bytes, reads what that one
 //! read or wrote; a store that carries a [`ryvex_ir::TypeTag`] keeps what is
-//! known of the accesses its tag keeps apart from it, wherever they are. A
+//! known of the accesses its tag keeps apart from it, wherever they are, for
+//! the loads its tag keeps apart from it too. A
 //! narrower integer load inside the bytes of an earlier
 //! integer access reads a part of its value (`trunc (lshr x, 8 * k)`, where
 //! `k` counts the bytes of the value below the part: the bytes before it in
@@ -133,15 +134,48 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
 const WIDEST: i64 = 32;
 
 /// What an access of memory read or wrote: its type, the value, the tag of
-/// the access.
-type Known = (Type, Value, TypeTag);
+/// the access, and the stores since that its tag alone keeps apart from it.
+type Known = (Type, Value, TypeTag, Passed);
+
+/// The tags of the stores that what is known of an access stayed known
+/// after because of its tag alone. A load with that tag may read what is
+/// known; one with another tag (or none: a `memcpy`, a character) may read
+/// the bytes those stores wrote.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Passed {
+    None,
+    One(TypeTag),
+    Many,
+}
+
+impl Passed {
+    fn add(self, tag: TypeTag) -> Passed {
+        match self {
+            Passed::None => Passed::One(tag),
+            Passed::One(t) if t == tag => self,
+            _ => Passed::Many,
+        }
+    }
+
+    /// Whether a load with the tag `load` may read what is known of an
+    /// access with the tag `known`.
+    fn serves(self, known: TypeTag, load: TypeTag) -> bool {
+        match self {
+            Passed::None => true,
+            _ if load == known => true,
+            Passed::One(t) => !t.may_alias(load),
+            Passed::Many => false,
+        }
+    }
+}
 
 /// The memory known at a point of a block: for each root of an address
 /// ([`Analysis::root`]), by offset, the types read or written there, the
 /// value they hold and the tag of the access that read or wrote it. A store
 /// forgets what it may overwrite: the accesses of its root whose bytes it
 /// touches, and what is known of the other roots the alias analysis cannot
-/// keep apart from it, but the accesses its tag keeps apart from it. A call (or a system call)
+/// keep apart from it, but the accesses its tag keeps apart from it (which
+/// only serve the loads it is apart from too, [`Passed`]). A call (or a system call)
 /// forgets what it may reach: the memory of objects that escaped, of
 /// unknown memory, and of the objects its arguments point into. The roots
 /// known are listed by the objects they may point into, so that neither
@@ -162,24 +196,22 @@ struct Memory {
 }
 
 impl Memory {
-    /// What an access of `ty` at `r + o` reads, when it is known.
-    fn get(&self, r: &Root, o: i64, ty: Type) -> Option<Value> {
+    /// What a load of `ty` at `r + o`, with `tag`, reads, when it is known.
+    fn get(&self, r: &Root, o: i64, ty: Type, tag: TypeTag) -> Option<Value> {
         let at = self.known.get(r)?.get(&o)?;
-        at.iter().find(|&&(t, ..)| t == ty).map(|&(_, x, _)| x)
+        at.iter().find(|&&(t, _, k, over)| t == ty && over.serves(k, tag)).map(|&(_, x, ..)| x)
     }
 
-    /// The accesses known at `r` from offsets `lo` to `hi` (included), as
-    /// (offset, type, value).
-    fn around(&self, r: &Root, lo: i64, hi: i64) -> impl Iterator<Item = (i64, Type, Value)> + '_ {
-        self.known
-            .get(r)
-            .into_iter()
-            .flat_map(move |m| m.range(lo..=hi))
-            .flat_map(|(&o, at)| at.iter().map(move |&(t, x, _)| (o, t, x)))
+    /// The accesses known at `r` from offsets `lo` to `hi` (included) that a
+    /// load with `tag` may read, as (offset, type, value).
+    fn around(&self, r: &Root, lo: i64, hi: i64, tag: TypeTag) -> impl Iterator<Item = (i64, Type, Value)> + '_ {
+        self.known.get(r).into_iter().flat_map(move |m| m.range(lo..=hi)).flat_map(move |(&o, at)| {
+            at.iter().filter(move |(_, _, k, over)| over.serves(*k, tag)).map(move |&(t, x, ..)| (o, t, x))
+        })
     }
 
-    /// Records that `r + o` holds `x`, of `ty`, which is not known there yet,
-    /// as an access with `tag` read or wrote it.
+    /// Records that `r + o` holds `x`, of `ty`, which is not known there yet
+    /// for `tag`, as an access with that tag read or wrote it.
     fn insert(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type, x: Value, tag: TypeTag) {
         if !self.known.contains_key(r) {
             let p = an.root_pts(r);
@@ -196,7 +228,7 @@ impl Memory {
                 self.escaped.insert(r.clone());
             }
         }
-        self.known.entry(r.clone()).or_default().entry(o).or_default().push((ty, x, tag));
+        self.known.entry(r.clone()).or_default().entry(o).or_default().push((ty, x, tag, Passed::None));
     }
 
     /// Forgets everything known of a root.
@@ -215,7 +247,7 @@ impl Memory {
         self.escaped.remove(r);
     }
 
-    /// Forgets what is known of a root that an access with `tag` may have
+    /// Forgets what is known of a root that a store with `tag` may have
     /// written: all of it without a tag.
     fn forget_written(&mut self, an: &Analysis, r: &Root, tag: TypeTag) {
         if tag.is_none() {
@@ -223,7 +255,10 @@ impl Memory {
         }
         let Some(m) = self.known.get_mut(r) else { return };
         m.retain(|_, at| {
-            at.retain(|&(.., t)| !t.may_alias(tag));
+            at.retain_mut(|(_, _, t, over)| {
+                *over = over.add(tag);
+                !t.may_alias(tag)
+            });
             !at.is_empty()
         });
         if m.is_empty() {
@@ -440,14 +475,15 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                     // Too far from its root to be placed: neither read nor
                     // remembered.
                     let (r, Some(o)) = Analysis::location(f, a, o as i64) else { continue };
-                    if let Some(x) = memory.get(&r, o, ty) {
+                    let tag = f.tag(v);
+                    if let Some(x) = memory.get(&r, o, ty, tag) {
                         repl.set(v, x);
                         dead[v.index()] = true;
                         continue;
                     }
                     // A part of a wider value known at the same address.
                     let wider = memory
-                        .around(&r, o - WIDEST + 1, o)
+                        .around(&r, o - WIDEST + 1, o, tag)
                         .filter(|&(xo, xt, _)| {
                             xo <= o && xt.bytes() > ty.bytes() && o + ty.bytes() as i64 <= xo + xt.bytes() as i64
                         })
@@ -463,7 +499,7 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                             continue;
                         }
                     }
-                    memory.insert(&an, &r, o, ty, v, f.tag(v));
+                    memory.insert(&an, &r, o, ty, v, tag);
                     continue;
                 }
                 Inst::Store(x, a, o) => {

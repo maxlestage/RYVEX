@@ -783,3 +783,50 @@ b0:
     // the tags say, and the program reads 2.5 + 2.0.
     assert_eq!(loads_left("typed i64", "v0"), 2);
 }
+
+/// What is known past a store by the tag of an access serves the loads of
+/// that tag, not those that may read what the store wrote: memory takes the
+/// type of what is stored in it (C17 6.5p6).
+#[test]
+fn gvn_reads_again_what_a_store_of_another_type_may_have_written() {
+    let text = |read: &str, at: u32| {
+        format!(
+            "data mut @s align 8 = \"\" zeroes 16
+fn @work(ptr, ptr) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i64 = iconst 1
+  store v2, v0 typed i64
+  v3:f64 = fconst 2.5
+  store v3, v1 typed f64
+  {read}
+  ret v5
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @s
+  v2:i64 = iconst {at}
+  v3:ptr = bitcast v2
+  v4:ptr = add v0, v3
+  v1:i64 = call @work(v0, v4)
+  ret v1
+}}"
+        )
+    };
+    let run = |read: &str, at: u32| {
+        let t = text(read, at);
+        let m = apply(&t, gvn::run);
+        let left = loads_of(&m, "work").1;
+        (left, interp::run(&m, "main", &[], FUEL).unwrap().code)
+    };
+    let bits = 2.5f64.to_bits() as i64;
+    // Untagged: a copy of the bytes, one of them, one of the store's own
+    // scalar.
+    assert_eq!(run("v5:i64 = load v0", 0), (1, bits));
+    assert_eq!(run("v4:i8 = load v0+7\n  v5:i64 = zext v4", 0), (1, bits >> 56));
+    assert_eq!(run("v4:f64 = load v0 typed f64\n  v5:i64 = bitcast v4", 0), (1, bits));
+    // The tag of the first store: what it wrote. (Such a program has no
+    // meaning when the two addresses are one.)
+    assert_eq!(run("v5:i64 = load v0 typed i64", 8), (0, 1));
+}
