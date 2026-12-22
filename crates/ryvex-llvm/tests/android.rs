@@ -778,6 +778,7 @@ fn the_triples_of_android() {
     assert!(!Target::android(Arch::X86_64, 29).emulated_tls() && Target::android(Arch::X86_64, 29).elf_tls());
     assert!(
         Target::android(Arch::Aarch64, 0).emulated_tls()
-            && !Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux).elf_tls()
+            && Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux).elf_tls()
+            && !Target::new(Arch::S390x, ryvex_codegen::Os::Linux).elf_tls()
     );
 }

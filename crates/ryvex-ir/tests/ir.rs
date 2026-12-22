@@ -190,6 +190,14 @@ fn verifier_rejects() {
             "predecessors",
         ),
         ("fn @f() {\nb0:\n  v0:i32 = iconst 1\n  v1:ptr = addr @x\n  store v1, v0\n  ret\n}", "not a ptr"),
+        (
+            "fn @f() -> i64 {\nb0:\n  v0:i64 = call @g()\n  v1:i64 = result v0, 2\n  ret v1\n}",
+            "without those before it",
+        ),
+        (
+            "fn @f() -> i64 {\nb0:\n  v0:i64 = call @g()\n  v1:i64 = result v0, 1\n  v2:i64 = result v0, 1\n  ret v2\n}",
+            "read twice",
+        ),
     ];
     for (text, why) in bad {
         let f = parse::function(text).unwrap();

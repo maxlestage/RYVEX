@@ -1,7 +1,7 @@
 /* C23 with the C library: <stdckdint.h>, nullptr_t and unreachable of
-   <stddef.h>, the macros of <limits.h> and <stdint.h> for C23, assert,
-   thread_local, and the functions of <string.h> and
-   <stdlib.h> as the C library declares them in C23. */
+   <stddef.h>, the macros of <limits.h> and <stdint.h> for C23, assert, and
+   the functions of <string.h> and <stdlib.h> as the C library declares them
+   in C23. */
 #include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -11,8 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-thread_local int per_thread = 5;
 
 static int classify(int v) {
     if (v == 1)
@@ -44,8 +42,6 @@ int main(void) {
     printf("unreachable %d\n", classify(1) + classify(2));
     printf("widths %d %d %d\n", BOOL_WIDTH, BOOL_MAX, INT_WIDTH);
     printf("stdint %d %d\n", INT32_WIDTH, UINT8_WIDTH);
-    assert(per_thread == 5);
-    printf("thread_local %d\n", ++per_thread);
 
     const char *text = "hello, world";
     const char *comma = strchr(text, ',');

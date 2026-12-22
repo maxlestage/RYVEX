@@ -2246,6 +2246,60 @@ fn constructors_of_static_executables_on_the_other_targets() {
     }
 }
 
+/// `_Thread_local` with the C library of the target, where RYVEX reaches
+/// the variables of ELF: `android/thread_local.c` in its two sides, each by
+/// ryvex-c and by clang, prints from its threads what clang's two sides do.
+#[test]
+fn thread_local_variables_of_linux() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/thread_local.c");
+    let sides: [&[&str]; 2] = [&["SIDE_A"], &["SIDE_B"]];
+    let mut machines = 0;
+    for m in [X86_64, I686, AARCH64, RISCV64, ARMV7] {
+        let Some(clang) = m.tools() else { continue };
+        let Some(libc) = m.libc(clang) else { continue };
+        let dir = TempDir::new(&format!("tls-{}", m.name()));
+        let by_clang = sides.map(|d| {
+            let o = dir.0.join("c.o");
+            let out = Command::new(libc.clang)
+                .args(&libc.flags)
+                .envs(libc.env.iter().map(|(k, v)| (k, v)))
+                .args(m.flags)
+                .args(["-std=gnu17", "-w", "-O1", "-c"])
+                .args(d.iter().map(|d| format!("-D{d}")))
+                .arg(&source)
+                .arg("-o")
+                .arg(&o)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "clang for {}: {}", m.name(), String::from_utf8_lossy(&out.stderr));
+            std::fs::read(&o).unwrap()
+        });
+        let want = m.run_with_libc("tls-cc", &[&by_clang[0], &by_clang[1]], &libc);
+        assert!(want.0.lines().count() >= 5 && want.1 == Some(0), "{}: {want:?}", m.name());
+        let include = cross_usr().join(m.triple).join("include");
+        for level in [Level::O0, Level::O2] {
+            let by_ryvex = sides.map(|d| {
+                let mut options = m.options(level, d);
+                if include.is_dir() {
+                    options.system_include_dirs = Some(vec![include.clone()]);
+                }
+                let c = ryvex_c::compile_unit(&source, &options).unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+                elf::write_object(&m.backend(&c.module)).unwrap()
+            });
+            for (what, a, b) in [
+                ("rr", &by_ryvex[0], &by_ryvex[1]),
+                ("rc", &by_ryvex[0], &by_clang[1]),
+                ("cr", &by_clang[0], &by_ryvex[1]),
+            ] {
+                let got = m.run_with_libc(&format!("tls-{level:?}-{what}"), &[a, b], &libc);
+                assert!(got == want, "{} at {level:?}, {what}: {:?} {}", m.name(), got.1, difference(&got.0, &want.0));
+            }
+        }
+        machines += 1;
+    }
+    eprintln!("thread-local variables of Linux: {machines} machines, each side by each compiler");
+}
+
 /// What a program prints, its status and its error output, compiled with
 /// `_FORTIFY_SOURCE=2` and the defines given, by ryvex-c at a level with
 /// the headers of the C library of the target, or by clang (`None`) at the

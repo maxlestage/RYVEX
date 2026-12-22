@@ -1109,6 +1109,12 @@ impl Parser {
                         Ok(Expr { volatile, ..mk(ExprKind::Local(id), ty, loc) })
                     }
                     Some(Sym::Global(sym, ty)) => {
+                        if let Some(attribute) = self.missing_of.get(&sym) {
+                            return err(
+                                loc,
+                                format!("'{name}' has the attribute '{attribute}', which is not supported"),
+                            );
+                        }
                         let volatile = self.globals.get(&sym).is_some_and(|g| self.unit.globals[g.index].volatile);
                         Ok(Expr { volatile, ..mk(ExprKind::Global(sym), ty, loc) })
                     }

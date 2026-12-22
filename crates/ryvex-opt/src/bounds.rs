@@ -72,8 +72,18 @@ enum Rel {
 }
 
 impl Rel {
-    /// The relation of an `icmp` and the order of its sides.
-    fn of(cond: ICond) -> (Rel, bool) {
+    /// The relation of an `icmp` of two `ty` and the order of its sides. An
+    /// address of 32 bits is never negative: its signed comparisons are the
+    /// unsigned ones, as the interpreter and the backends have them.
+    fn of(cond: ICond, ty: Type) -> (Rel, bool) {
+        let cond = match cond {
+            _ if ty != Type::Ptr || mask(ty) == u64::MAX => cond,
+            ICond::Slt => ICond::Ult,
+            ICond::Sle => ICond::Ule,
+            ICond::Sgt => ICond::Ugt,
+            ICond::Sge => ICond::Uge,
+            c => c,
+        };
         match cond {
             ICond::Eq => (Rel::Eq, false),
             ICond::Ne => (Rel::Ne, false),
@@ -323,7 +333,7 @@ impl<'f> Pass<'f> {
         }
         match *f.inst(c) {
             Inst::Icmp(cond, a, b) => {
-                let (rel, swap) = Rel::of(if truth { cond } else { cond.invert() });
+                let (rel, swap) = Rel::of(if truth { cond } else { cond.invert() }, f.value_type(a));
                 let (a, b) = if swap { (b, a) } else { (a, b) };
                 out.push(Fact { a: self.side(a), rel, b: self.side(b), ty: f.value_type(a) });
             }
@@ -758,7 +768,7 @@ impl<'f> Pass<'f> {
     /// Whether `a cond b` is decided where `facts` hold, `a` and `b` being
     /// read as they are there.
     fn decide(&self, facts: &[Fact], cond: ICond, a: Value, b: Value) -> Option<bool> {
-        let (rel, swap) = Rel::of(cond);
+        let (rel, swap) = Rel::of(cond, self.f.value_type(a));
         let (a, b) = if swap { (b, a) } else { (a, b) };
         if a == b {
             return Some(rel.reflexive());

@@ -50,8 +50,16 @@ fn attributes_not_supported() {
         29,
         "the attribute 'alias' is not supported",
     );
-    check("__attribute__((ms_abi)) int f(int);\n", 1, 16, "the attribute 'ms_abi' is not supported");
-    check("extern int w __attribute__((__weak__));\n", 1, 29, "the attribute 'weak' is not supported");
+    // On a symbol only declared, as in <pthread.h>: refused where it is used
+    // or defined.
+    let declared = "__attribute__((ms_abi)) int f(int);\nextern int w __attribute__((section(\"s\")));\n";
+    ryvex_c::compile_str("t.c", declared, &Options::new(Arch::X86_64, Level::O0)).expect("declarations alone");
+    let used = "'f' has the attribute 'ms_abi', which is not supported";
+    check(&format!("{declared}int g(void) {{ return f(1); }}\n"), 3, 22, used);
+    check(&format!("{declared}int *g(void) {{ return &w; }}\n"), 3, 24, "'w' has the attribute 'section'");
+    check(&format!("{declared}int w = 1;\n"), 3, 5, "the attribute 'section' is not supported");
+    check("__attribute__((ms_abi)) int f(int a) { return a; }\n", 1, 16, "the attribute 'ms_abi' is not supported");
+    check("int (*p)(int) __attribute__((ms_abi));\n", 1, 30, "the attribute 'ms_abi' is not supported");
     check("int t __attribute__((section(\"s\")));\n", 1, 22, "the attribute 'section' is not supported");
     check("struct s { int a; } __attribute__((ms_struct));\n", 1, 36, "the attribute 'ms_struct' is not supported");
     check(
@@ -62,6 +70,15 @@ fn attributes_not_supported() {
     );
     check("typedef float c __attribute__((mode(SC)));\n", 1, 37, "the mode 'SC' is not supported");
     check("typedef float c __attribute__((mode(SI)));\n", 1, 37, "the mode is not one of the type 'float'");
+}
+
+/// A variable of each thread where RYVEX does not reach one: not shared in
+/// silence.
+#[test]
+fn thread_local_variables_of_other_targets() {
+    let message = "thread-local variables are not supported on this target";
+    check_as(Options::new(Arch::S390x, Level::O0), "static _Thread_local int x = 1;\n", 1, 26, message);
+    check_as(Options::new(Arch::S390x, Level::O0), "void f(void) { static _Thread_local int x; }\n", 1, 41, message);
 }
 
 /// The elements of a flexible array member: in an object of the stack, no.

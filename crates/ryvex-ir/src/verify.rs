@@ -630,7 +630,14 @@ impl Checker<'_> {
                 want(
                     bc == bv && iv > ic && between.iter().all(|&x| matches!(f.inst(x), Inst::Result(cc, _) if cc == c)),
                     "a result is not right after its call",
-                )
+                )?;
+                // Its register follows from those before it: a backend
+                // counts the results, and one is not read alone.
+                let numbers = |list: &[Value]| list.iter().any(|&x| matches!(f.inst(x), Inst::Result(_, m) if m == n));
+                want(!numbers(between), "a result read twice")?;
+                let run = f.block(bc).insts[ic + 1..].iter();
+                let run = run.take_while(|&&x| matches!(f.inst(x), Inst::Result(cc, _) if cc == c)).count();
+                want(*n as usize <= run, "a result read without those before it")
             }
             Inst::RetExtra(n, x) => {
                 let t = self.ty(*x)?;

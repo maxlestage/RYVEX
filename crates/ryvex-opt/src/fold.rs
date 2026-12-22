@@ -829,6 +829,13 @@ fn simplify_cast(f: &Function, op: CastOp, a: Value, ty: Type) -> Option<Simple>
                 Some(Simple::Inst(Inst::Cast(inner, x)))
             }
         }
+        // Through a pointer of 32 bits, an integer or a float of 64 loses its
+        // upper half.
+        (CastOp::Bitcast, CastOp::Bitcast)
+            if ta == Type::Ptr && tx != Type::Ptr && tx.bits() > crate::util::mask(Type::Ptr).count_ones() =>
+        {
+            None
+        }
         (CastOp::Bitcast, CastOp::Bitcast) => {
             if ty == tx {
                 Some(Simple::Value(x))

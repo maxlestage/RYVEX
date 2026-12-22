@@ -1326,11 +1326,13 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             }
             // One float, two floats, or a float and an integer go in the
             // registers of their kinds when the parameter is named,
-            // wherever a packed structure has them; a union never does.
+            // wherever a packed structure has them; a union never does, nor
+            // a float beside a pointer, which is not an integer there.
             let mut ls = vec![];
             let _ = scalars(t, 0, types, false, &mut ls);
             let floats = ls.iter().filter(|(t, _)| t.is_float()).count();
-            if pass != Pass::Variable && floats > 0 && ls.len() <= 2 && !has_union(t, types) {
+            let pointer = ls.iter().any(|(t, _)| matches!(t.unqualified(), Type::Ptr(_)));
+            if pass != Pass::Variable && floats > 0 && ls.len() <= 2 && !pointer && !has_union(t, types) {
                 if has_bit_field(t, types) {
                     return (int_pieces(), Some("a structure of a float and a bit-field passed by value".into()));
                 }
@@ -4146,6 +4148,15 @@ mod tests {
         let pair = rec(&mut t, vec![Type::Float, INT]);
         assert_eq!(classify(&pair, Conv::La64, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0), (T::I32, 4)]));
         assert_eq!(classify(&pair, Conv::La64, &t, Pass::Variable).0, Class::Pieces(vec![(T::I64, 0)]));
+        // A pointer is not the integer of the pair, for RISC-V either.
+        for members in [vec![Type::Float, Type::ptr(INT)], vec![Type::ptr(INT), DOUBLE]] {
+            let beside = rec(&mut t, members);
+            for conv in [Conv::La64, Conv::Lp64d] {
+                for pass in [Pass::Named, Pass::Result] {
+                    assert_eq!(classify(&beside, conv, &t, pass).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+                }
+            }
+        }
         let big = rec(&mut t, vec![LONG, LONG, LONG]);
         assert_eq!(classify(&big, Conv::La64, &t, Pass::Named), (Class::Indirect, None));
         // No float register left: the structure is in an integer one.

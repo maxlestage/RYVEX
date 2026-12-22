@@ -385,9 +385,16 @@ impl Target {
     /// Whether thread-local variables are those of ELF (`.tdata`,
     /// `.tbss`), each reached through a function of the object that
     /// computes its address in the running thread ([`tls`]): Android from
-    /// API level 29 on, as clang has it there.
+    /// API level 29 on, as clang has it there, Linux and FreeBSD on the
+    /// architectures whose backends write that function.
     pub fn elf_tls(self) -> bool {
-        matches!(self.abi, Abi::Android(api) if api >= 29)
+        match self.abi {
+            Abi::Android(api) => api >= 29,
+            _ => {
+                matches!(self.os, Os::Linux | Os::Freebsd(_))
+                    && matches!(self.arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Armv7 | Arch::I686)
+            }
+        }
     }
 
     /// Whether the calls pass floats in the core registers and on the stack,

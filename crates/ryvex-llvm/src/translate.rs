@@ -2616,6 +2616,10 @@ impl<'a, 'm> Fx<'a, 'm> {
         for (x, y) in a.into_iter().zip(b) {
             let (x, y) = match sc {
                 Sc::Int(bits) if signed && !native(bits) => (self.sext_in(x, bits), self.sext_in(y, bits)),
+                // A pointer of 32 bits is never negative in the IR.
+                Sc::Ptr if signed && self.lay().ptr_bytes == 4 => {
+                    (self.resize(x, Type::I32), self.resize(y, Type::I32))
+                }
                 _ => (x, y),
             };
             out.push(self.icmp(c, x, y));

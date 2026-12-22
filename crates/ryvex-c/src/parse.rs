@@ -406,6 +406,12 @@ pub struct Parser {
     /// What the attributes of the declaration being parsed say of a
     /// function beyond [`Attrs`]: conditions, `unavailable`, `error`.
     decl_extra: FnExtra,
+    /// The attribute RYVEX does not have ([`Parser::missing_attribute`]) of
+    /// the declaration being read, and its place; and those of the symbols
+    /// only declared so far, which are refused when they are used or defined:
+    /// `<pthread.h>` has some that few programs use.
+    missing: Option<(Rc<str>, Loc)>,
+    missing_of: HashMap<Rc<str>, Rc<str>>,
     /// The functions of a name that has overloads (`overloadable`, or
     /// parameters with `pass_object_size`, or `enable_if`), by name.
     overloads: HashMap<Rc<str>, Vec<Overload>>,
@@ -608,6 +614,8 @@ impl Parser {
             in_params: 0,
             pos_attr: None,
             decl_extra: FnExtra::default(),
+            missing: None,
+            missing_of: HashMap::new(),
             overloads: HashMap::new(),
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
@@ -998,10 +1006,15 @@ impl Parser {
 
     fn external_decl(&mut self) -> Result<()> {
         self.decl_extra = FnExtra::default();
+        self.missing = None;
         let (base, storage, attrs) = self.declspec()?;
         let spec_extra = std::mem::take(&mut self.decl_extra);
+        let spec_missing = self.missing.take();
         if self.eat(";") {
-            return Ok(());
+            return match spec_missing {
+                Some((name, loc)) => err(loc, format!("the attribute '{name}' is not supported")),
+                None => Ok(()),
+            };
         }
         let mut first = true;
         loop {
@@ -1015,6 +1028,9 @@ impl Parser {
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
+            let missing = self.missing.take().or_else(|| spec_missing.clone());
+            let sym = self.symbol_of(&name, asm_name.clone());
+            self.check_missing(sym, &d.ty, storage, missing, loc)?;
             if attrs.infer {
                 self.infer(&mut d, storage, loc)?;
             }
@@ -1450,8 +1466,8 @@ impl Parser {
                 };
                 attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
                 self.expect(")")?;
-            } else if self.unsupported_attribute(&name) {
-                return err(t.loc, format!("the attribute '{name}' is not supported"));
+            } else if self.missing_attribute(&name, t.loc)? {
+                self.skip_parens()?;
             } else if name == "scalar_storage_order" {
                 self.pos += 1;
                 let loc = self.loc();
@@ -1485,8 +1501,7 @@ impl Parser {
             attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
         } else if name == "aligned" {
             attrs.align = attrs.align.max(16);
-        } else if self.unsupported_attribute(&name) {
-            return err(t.loc, format!("the attribute '{name}' is not supported"));
+        } else if self.missing_attribute(&name, t.loc)? {
         } else if name == "ms_struct" && !self.types.ms_layout {
             return err(t.loc, "the attribute 'ms_struct' is not supported on this target");
         } else if name == "dllimport" {
@@ -1507,19 +1522,62 @@ impl Parser {
         Ok(())
     }
 
+    /// Refuses a thread-local variable where each thread would not have its
+    /// own: on the systems and the architectures RYVEX does not reach them on.
+    fn has_thread_locals(&self, loc: Loc) -> Result<()> {
+        if self.unit.emulated_tls || self.unit.elf_tls {
+            return Ok(());
+        }
+        err(loc, "thread-local variables are not supported on this target")
+    }
+
     /// Whether a program would not do what it says without an attribute that
     /// RYVEX does not have: what runs at the end of a scope, another name or
     /// place for a symbol, the convention of a call where it is not the one
-    /// of the target (GCC and clang leave those of i686 on the others).
-    fn unsupported_attribute(&self, name: &str) -> bool {
-        match name {
-            "cleanup" | "alias" | "ifunc" | "weak" | "weakref" | "section" => true,
+    /// of the target (GCC and clang leave those of i686 on the others). An
+    /// error, but on a symbol declared at file scope, where it is one of its
+    /// uses ([`Parser::missing`]). `weak` is read and left: a program that
+    /// needs it (two definitions, or none) does not link, which says so.
+    fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
+        let missing = match name {
+            "cleanup" | "alias" | "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
+            "weakref" | "section" => true,
             "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
             "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
             _ => false,
+        };
+        if missing && self.fctx.is_some() {
+            return err(loc, format!("the attribute '{name}' is not supported"));
         }
+        if missing {
+            self.missing.get_or_insert((name.into(), loc));
+        }
+        Ok(missing)
+    }
+
+    /// For a declaration at file scope of `sym`, after its declarator, with
+    /// `missing` one of its attributes: an error if it defines the symbol, or
+    /// declares something else than a function or a variable defined elsewhere.
+    fn check_missing(
+        &mut self,
+        sym: Rc<str>,
+        ty: &Type,
+        storage: Storage,
+        missing: Option<(Rc<str>, Loc)>,
+        loc: Loc,
+    ) -> Result<()> {
+        let missing = missing.or_else(|| self.missing_of.get(&sym).map(|name| (name.clone(), loc)));
+        let Some((name, at)) = missing else { return Ok(()) };
+        let elsewhere = (self.is(";") || self.is(","))
+            && storage != Storage::Typedef
+            && (ty.is_func() || storage == Storage::Extern && &*name == "section");
+        if !elsewhere {
+            return err(at, format!("the attribute '{name}' is not supported"));
+        }
+        self.missing_of.insert(sym, name);
+        Ok(())
     }
 
     /// Skips balanced parentheses, the next token being `(`.
@@ -2635,6 +2693,7 @@ impl Parser {
             self.declare(name.clone(), Sym::Global(sym.clone(), gty.clone()));
         }
         if attrs.thread_local {
+            self.has_thread_locals(loc)?;
             self.unit.thread_locals.insert(sym.clone());
         }
         let named = self.variable_named_align(&gty, quals, attrs.align);
@@ -2979,6 +3038,7 @@ impl Parser {
                     self.type_aligns.insert(sym.clone(), d.quals.align);
                 }
                 if attrs.thread_local {
+                    self.has_thread_locals(loc)?;
                     self.unit.thread_locals.insert(sym.clone());
                 }
                 self.declare(name.clone(), Sym::Global(sym.clone(), d.ty.clone()));

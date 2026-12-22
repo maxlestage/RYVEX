@@ -64,11 +64,17 @@ fn program(name: &str) -> PathBuf {
 }
 
 /// Constructors and destructors, weak, hidden and static functions, a
-/// pointer to one, `.bss`, addresses in data (and `_Thread_local`, which is
-/// one variable for the program on Linux).
+/// pointer to one, `.bss`, addresses in data, and `_Thread_local` where C
+/// has it on Linux.
 const FEATURES: &str = r#"#include <stdio.h>
-_Thread_local int tcount = 3;
-_Thread_local int tzero;
+#if defined __x86_64__ || defined __i386__ || defined __aarch64__ || defined __arm__ || \
+    (defined __riscv && __riscv_xlen == 64)
+#define EACH_THREAD _Thread_local
+#else
+#define EACH_THREAD
+#endif
+EACH_THREAD int tcount = 3;
+EACH_THREAD int tzero;
 static int counter;
 int big[1000];
 const char *names[] = {"alpha", "beta", "gamma"};
@@ -87,8 +93,7 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// The thread-local variables of ELF, which C has on Android from API
-/// level 29 on (elsewhere `_Thread_local` is one variable for the program),
+/// The thread-local variables of ELF, for Android from API level 29 on,
 /// without the C library: their sections `.tdata` and `.tbss`, their
 /// symbols and the relocations of their models.
 const THREAD_LOCALS: &str = r#"_Thread_local int tl = 4;

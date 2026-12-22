@@ -3406,3 +3406,50 @@ fn lsr_advances_pointers_where_the_accesses_take_no_index() {
     assert!(starts_from_guard, "{f}");
     assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl, ..))), 1, "the guard's alone\n{f}");
 }
+
+// --- pointers of 32 bits ---
+
+/// What a program gives does not change with the level where pointers have
+/// 32 bits: an integer of 64 bits made a pointer and back loses its upper
+/// half, and an address is never negative.
+#[test]
+fn pointers_of_32_bits_at_each_level() {
+    let round_trip = "fn @through(i64) -> i64 noinline {
+b0:
+  v0:i64 = param 0
+  v1:ptr = bitcast v0
+  v2:i64 = bitcast v1
+  ret v2
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 21474836487
+  v1:i64 = call @through(v0)
+  ret v1
+}";
+    let high_address = "fn @below(i8) -> i64 noinline {
+b0:
+  v0:i8 = param 0
+  v1:ptr = iconst 2415919104
+  v2:ptr = iconst 2415919105
+  v3:ptr = select v0, v1, v2
+  v4:ptr = iconst 4096
+  v5:i8 = icmp slt v3, v4
+  v6:i64 = zext v5
+  ret v6
+}
+export fn @main() -> i64 {
+b0:
+  v0:i8 = iconst 1
+  v1:i64 = call @below(v0)
+  ret v1
+}";
+    for (text, want) in [(round_trip, 7), (high_address, 0)] {
+        for level in [Level::O0, Level::O1, Level::O2] {
+            let mut m = parse::module(text).unwrap();
+            ryvex_opt::optimize_for(&mut m, level, DataLayout::ILP32);
+            let got = interp::run_in(DataLayout::ILP32, &m, "main", &[], FUEL).unwrap().code;
+            assert_eq!(got, want, "{level:?}\n{m}");
+        }
+    }
+}
