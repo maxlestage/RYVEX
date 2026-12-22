@@ -221,8 +221,9 @@ fn compile_function_unwind(
 }
 
 /// The layout of the code of a function, as this thread compiles it (see
-/// [`ryvex_codegen::layout`]): the cold blocks after the others, the heads
-/// of the other loops at a multiple of 16 bytes, as on x86-64.
+/// [`ryvex_codegen::layout`]): the cold blocks after the others, and the
+/// heads of the other loops at a multiple of 16 bytes when `RYVEX_ALIGN`
+/// asks for it.
 pub(crate) struct Placement {
     /// The blocks in the order of the code: the cold ones last, or as
     /// they come.
@@ -286,7 +287,8 @@ impl Placement {
             *cold |= skipped;
         }
         let order = layout::hot_first(&cold);
-        let mut heads = if current.loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
+        let mut heads =
+            if current.aarch64_loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
         for (head, cold) in heads.iter_mut().zip(&cold) {
             *head &= !cold;
         }
@@ -584,8 +586,9 @@ b4:
     }
 
     /// The head of a loop, which a block after it branches back to, starts
-    /// at a multiple of 16 bytes after NOPs, unless the layout is plain
-    /// (-O0).
+    /// at a multiple of 16 bytes after NOPs when the layout asks for it
+    /// (`RYVEX_ALIGN=loops`), and not in the layout of the optimized code,
+    /// as clang's generic tuning for AArch64 leaves it.
     #[test]
     fn heads_of_loops_are_aligned() {
         use ryvex_codegen::layout::{self, Layout};
@@ -610,8 +613,10 @@ b3:
         .unwrap();
         ryvex_ir::verify::function(&f).unwrap();
         let compile = |l: Layout| layout::with(l, || words(&compile_function(&f).unwrap().code));
-        let loops = Layout { loops: true, branches: false, cold: false };
+        let loops = Layout { loops: true, aarch64_loops: true, branches: false, cold: false };
         let (plain, aligned) = (compile(Layout::PLAIN), compile(loops));
+        let optimized = compile(Layout { cold: false, ..Layout::OPTIMIZED });
+        assert_eq!(optimized, plain, "no NOPs before the loop");
         assert!(aligned.len() >= plain.len() && aligned.len() < plain.len() + 4);
         // The branch back: `b` to a place before it.
         let back = |code: &[u32]| {
@@ -722,10 +727,19 @@ b2:
         let back = |w: &u32| w >> 24 == 0x54 && w & 1 << 23 != 0;
         assert!(plain.iter().any(b), "{plain:x?}");
         assert!(!hot.iter().any(b), "{hot:x?}");
-        let at = hot.iter().position(back).expect("b.cond back");
-        let head = (at as i64 + ((hot[at] << 8) as i32 >> 13) as i64) as usize;
-        // add, cmp, b.lt: the loop, at a multiple of 16 bytes.
-        assert_eq!((at - head, head % 4), (2, 0), "{hot:x?}");
+        let head = |code: &[u32]| {
+            let at = code.iter().position(back).expect("b.cond back");
+            (at, (at as i64 + ((code[at] << 8) as i32 >> 13) as i64) as usize)
+        };
+        // add, cmp, b.lt: the loop, right after the code before it, as
+        // clang's generic tuning leaves it.
+        let (at, start) = head(&hot);
+        assert_eq!(at - start, 2, "{hot:x?}");
+        assert!(!hot.contains(&NOP), "{hot:x?}");
+        // At a multiple of 16 bytes when the layout asks for it.
+        let aligned = compile(Layout { aarch64_loops: true, ..Layout::OPTIMIZED });
+        let (at, start) = head(&aligned);
+        assert_eq!((at - start, start % 4), (2, 0), "{aligned:x?}");
     }
 
     /// A block that the layout moves to the end, past 1 MiB of code, is

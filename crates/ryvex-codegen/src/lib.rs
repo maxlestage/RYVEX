@@ -75,7 +75,7 @@ pub mod unwind;
 pub mod windows;
 pub mod x87;
 
-use ryvex_ir::{Addressing, ByteOrder, Data, DataLayout, Linkage};
+use ryvex_ir::{Addressing, ByteOrder, Data, DataLayout, Linkage, Selects};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -212,11 +212,28 @@ impl Arch {
         }
     }
 
+    /// How the backend of the architecture chooses between two values,
+    /// which decides the branches the optimizer turns into `select`s:
+    /// `csel` and `ccmp` on AArch64; branches elsewhere. x86-64 has `cmov`,
+    /// but its backend tests the result of a comparison made apart
+    /// (`setcc`, `test`, then `cmov`), which costs more than the branch
+    /// it would replace: sorting.c ran 4.6 % more instructions with its
+    /// small branches made `select`s.
+    pub fn selects(self) -> Selects {
+        match self {
+            Arch::Aarch64 => Selects::Compares,
+            _ => Selects::Branches,
+        }
+    }
+
     /// What the interpreter and the optimizer are told of the memory of the
-    /// architecture: its byte order, the width of a `ptr`, and what its
-    /// accesses compute ([`Arch::addressing`]).
+    /// architecture: its byte order, the width of a `ptr`, what its
+    /// accesses compute ([`Arch::addressing`]) and how it chooses between
+    /// values ([`Arch::selects`]).
     pub fn data_layout(self) -> DataLayout {
-        DataLayout::new(self.byte_order(), self.pointer_bits() / 8).with_addressing(self.addressing())
+        DataLayout::new(self.byte_order(), self.pointer_bits() / 8)
+            .with_addressing(self.addressing())
+            .with_selects(self.selects())
     }
 }
 

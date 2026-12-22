@@ -395,22 +395,36 @@ fn address_only(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
 /// sxtw #2]`), a product read once by an addition or a subtraction
 /// (`madd`, `msub`), the `and` of a bit that a branch tests (`tbnz`), what
 /// only the count of a shift reads (an `and` of the bits it takes, an
-/// extension, a truncation), and a comparison read by a branch or a
-/// selection (`fcmp` and `b.cond`, `csel`).
+/// extension, a truncation), a comparison read by a branch or by
+/// selections (`fcmp` and `b.cond`, `csel`), the `and` and the `or` of
+/// comparisons (`ccmp`), and what a selection alone reads plus one,
+/// inverted or negated (`csinc`, `csinv`, `csneg`).
 fn aarch64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
-    use ryvex_ir::{BinOp, CastOp, Inst, Term};
+    use ryvex_ir::{BinOp, CastOp, Inst, Term, UnOp};
     let users = users(f, v);
     let branched = f.blocks.iter().any(|b| matches!(b.term, Term::Br(c, ..) if c == v));
     let once = |p: &dyn Fn(&Inst) -> bool| matches!(users[..], [u] if p(f.inst(u)));
+    // Read as conditions alone: by selections (`csel` on the flags) and by
+    // the `and` and `or` of comparisons (`ccmp`).
+    let conditions = !users.is_empty()
+        && users.iter().all(|&u| matches!(f.inst(u), Inst::Select(..) | Inst::Bin(BinOp::And | BinOp::Or, ..)));
+    let wide = matches!(f.ty(v), Some(ryvex_ir::Type::I32 | ryvex_ir::Type::I64));
     match *f.inst(v) {
         Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
+        // `csinc`, `csinv` and `csneg` compute what they choose.
+        Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::Xor, ..) | Inst::Unary(UnOp::Neg | UnOp::Not, _)
+            if wide && once(&|u| matches!(u, Inst::Select(..))) =>
+        {
+            true
+        }
+        Inst::Bin(BinOp::And | BinOp::Or, ..) if branched || conditions => true,
         Inst::Bin(BinOp::Mul, ..) => once(&|u| matches!(u, Inst::Bin(BinOp::Add | BinOp::Sub, ..))),
         Inst::Bin(BinOp::And, ..) if branched && users.is_empty() => true,
         Inst::Bin(BinOp::And, ..) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, _) => once(&|u| {
             matches!(u, Inst::Icmp(..) | Inst::Bin(BinOp::And | BinOp::Shl | BinOp::LShr | BinOp::AShr, ..))
                 || matches!(u, Inst::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, _))
         }),
-        Inst::Icmp(..) | Inst::Fcmp(..) => branched || once(&|u| matches!(u, Inst::Select(..))),
+        Inst::Icmp(..) | Inst::Fcmp(..) => branched || conditions,
         _ => false,
     }
 }

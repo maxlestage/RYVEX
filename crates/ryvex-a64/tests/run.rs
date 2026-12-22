@@ -884,3 +884,197 @@ b2:
     assert!(count("tests", 0x7e00_0000, 0x3600_0000) >= 15, "tbz, tbnz");
     check("neighbours", &text);
 }
+
+/// Choices of a value by `csel`, `csinc`, `csinv`, `csneg` and `fcsel`,
+/// on comparisons joined by `and` and `or` (`cmp` then `ccmp`, `ccmn` for
+/// small negative constants, `fccmp` with NaNs, the narrow signed integers
+/// extended first), several choices reading one comparison, branches on
+/// such conditions, comparisons with negative constants (`cmn`), and
+/// choices on one bit (`tst`).
+const CHOICES: &str = "
+fn @t32(i32, i32) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 1
+  v3:i32 = iconst -5
+  v4:i32 = iconst 7
+  v5:i32 = iconst 0
+  v6:i8 = icmp slt v0, v1
+  v7:i8 = icmp ne v1, v3
+  v8:i8 = and v6, v7
+  v9:i32 = add v0, v2
+  v10:i32 = select v8, v1, v9
+  v11:i8 = icmp ugt v0, v4
+  v12:i8 = or v11, v6
+  v13:i32 = not v1
+  v14:i32 = select v12, v13, v0
+  v15:i32 = sub v5, v0
+  v16:i32 = select v6, v10, v15
+  v17:i32 = select v6, v14, v5
+  v18:i32 = select v6, v2, v4
+  v19:i32 = xor v16, v17
+  v20:i32 = add v19, v18
+  v21:i64 = sext v20
+  v22:i64 = sext v10
+  v23:i64 = iconst 1000
+  v24:i64 = mul v22, v23
+  v25:i64 = add v21, v24
+  ret v25
+}
+fn @t8(i8, i8) -> i64 {
+b0:
+  v0:i8 = param 0
+  v1:i8 = param 1
+  v2:i8 = iconst -3
+  v3:i8 = icmp slt v0, v1
+  v4:i8 = icmp sgt v1, v2
+  v5:i8 = and v3, v4
+  v6:i8 = icmp sle v0, v2
+  v7:i8 = or v5, v6
+  v8:i64 = iconst 11
+  v9:i64 = iconst 22
+  v10:i64 = select v7, v8, v9
+  v11:i16 = sext v0
+  v12:i16 = sext v1
+  v13:i8 = icmp sge v11, v12
+  v14:i8 = and v13, v4
+  v15:i64 = select v14, v9, v8
+  v16:i64 = add v10, v15
+  ret v16
+}
+fn @tf(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:f64 = sitofp v0
+  v3:f64 = sitofp v1
+  v4:f64 = fconst 0.0
+  v5:i64 = iconst 3
+  v20:f64 = fdiv v4, v4
+  v21:i8 = icmp eq v0, v5
+  v22:f64 = select v21, v20, v2
+  v6:i8 = fcmp olt v22, v3
+  v7:i8 = fcmp une v22, v4
+  v8:i8 = and v6, v7
+  v9:f64 = select v8, v22, v3
+  v10:i8 = fcmp oge v3, v22
+  v11:i8 = or v10, v7
+  v12:f64 = fconst 2.5
+  v13:f64 = select v11, v12, v9
+  v14:f64 = fadd v9, v13
+  v15:i8 = fcmp oeq v14, v14
+  v16:f64 = select v15, v14, v4
+  v17:i64 = fptosi v16
+  ret v17
+}
+fn @tb(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 3
+  v4:i64 = iconst -7
+  v5:i64 = iconst -4096
+  v6:i8 = icmp slt v0, v2
+  v7:i8 = icmp sgt v1, v3
+  v8:i8 = or v6, v7
+  br v8, b1, b2
+b1:
+  v9:i8 = icmp eq v0, v4
+  v10:i8 = icmp ne v1, v5
+  v11:i8 = and v9, v10
+  br v11, b3, b4
+b2:
+  v12:i8 = icmp sge v1, v5
+  v13:i64 = select v12, v0, v1
+  v14:i64 = add v13, v13
+  v15:i64 = select v12, v14, v3
+  br v12, b3, b4
+b3:
+  v16:i64 = phi [b1: v3], [b2: v15]
+  ret v16
+b4:
+  v17:i64 = iconst 9
+  ret v17
+}
+fn @tt(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 4
+  v3:i64 = and v0, v2
+  v4:i64 = select v3, v0, v1
+  v5:i64 = iconst 4294967296
+  v6:i64 = add v1, v5
+  v7:i64 = and v6, v5
+  v8:i64 = iconst 0
+  v9:i8 = icmp eq v7, v8
+  v10:i64 = iconst 1
+  v11:i64 = add v4, v10
+  v12:i64 = select v9, v4, v11
+  ret v12
+}
+";
+
+#[test]
+fn conditional_selections_and_comparisons() {
+    let pairs: [(i64, i64); 12] = [
+        (1, 2),
+        (2, 1),
+        (5, 5),
+        (-3, 7),
+        (7, -3),
+        (0, 0),
+        (-5, -5),
+        (9, -5),
+        (-7, 4),
+        (-7, -4096),
+        (3, 1),
+        (-128, 127),
+    ];
+    let mut main = String::from("export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 0\n");
+    let mut n = 1;
+    let mut acc = 0;
+    for (a, b) in pairs {
+        for (name, t) in [("t32", "i32"), ("t8", "i8"), ("tf", "i64"), ("tb", "i64"), ("tt", "i64")] {
+            let (ka, kb) = match t {
+                "i8" => ((a as i8) as i64, (b as i8) as i64),
+                _ => (a, b),
+            };
+            main.push_str(&format!(
+                "  v{n}:{t} = iconst {ka}\n  v{}:{t} = iconst {kb}\n  v{}:i64 = call @{name}(v{n}, v{})\n  \
+                 call @print(v{})\n  v{}:i64 = xor v{acc}, v{}\n",
+                n + 1,
+                n + 2,
+                n + 1,
+                n + 2,
+                n + 4,
+                n + 2,
+            ));
+            acc = n + 4;
+            n += 5;
+        }
+    }
+    main.push_str(&format!("  ret v{acc}\n}}\n"));
+    let text = with_print(&format!("{CHOICES}\n{main}"));
+    // The code has the instructions the choices are for.
+    let m = parse::module(&text).unwrap();
+    let words: Vec<u32> = ["t32", "t8", "tf", "tb", "tt"]
+        .iter()
+        .flat_map(|name| {
+            let code = ryvex_a64::compile_function(m.function(name).unwrap()).unwrap().code;
+            code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()
+        })
+        .collect();
+    let has = |mask: u32, bits: u32| words.iter().any(|w| w & mask == bits);
+    assert!(has(0x7fe0_0c00, 0x7a40_0000), "ccmp of registers");
+    assert!(has(0x7fe0_0c00, 0x3a40_0800), "ccmn of an immediate");
+    assert!(has(0xffa0_0c00, 0x1e20_0400), "fccmp");
+    assert!(has(0x7fe0_0c00, 0x1a80_0400), "csinc");
+    assert!(has(0x7fe0_0c00, 0x5a80_0000), "csinv");
+    assert!(has(0x7fe0_0c00, 0x5a80_0400), "csneg");
+    assert!(has(0x7f80_001f, 0x3100_001f), "cmn");
+    assert!(has(0x7f80_001f, 0x7200_001f), "tst");
+    check("choices", &text);
+}

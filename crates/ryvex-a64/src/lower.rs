@@ -99,6 +99,9 @@ struct Lower<'a> {
     /// bits of their register: the register of the `i64` (see
     /// [`low_halves`]).
     low_halves: Vec<bool>,
+    /// The condition whose flags the last comparison set, and what to test,
+    /// while nothing emitted since changed them.
+    flags_now: Option<(Value, Cond)>,
 }
 
 /// The truncations of an `i64` to an `i32` whose every reader reads only
@@ -179,6 +182,19 @@ fn in_v(t: Type) -> bool {
 /// shifted left by 12 or not.
 pub fn arith_imm(k: u64) -> bool {
     k < 4096 || k & 0xfff == 0 && k < 1 << 24
+}
+
+/// The immediate of `cmn` that compares an integer of `t` (32 or 64 bits)
+/// with the constant `k`: its negation, if it fits 12 bits (shifted by 12
+/// or not) and is not 0.
+pub fn neg_imm(k: u64, t: Type) -> Option<u32> {
+    let mask = match t {
+        Type::I32 => u32::MAX as u64,
+        Type::I64 | Type::Ptr => u64::MAX,
+        _ => return None,
+    };
+    let n = k.wrapping_neg() & mask;
+    (n != 0 && arith_imm(n)).then_some(n as u32)
 }
 
 /// Whether a type works on the 64-bit registers.
@@ -400,6 +416,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         fused: vec![false; f.insts.len()],
         addresses: std::collections::HashMap::new(),
         low_halves: low_halves(f),
+        flags_now: None,
     };
     // The 8 bytes of a vector loaded and splat into both halves of a
     // vector register (a vector of 8 bytes read from memory, see
@@ -454,6 +471,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         if bi == 0 {
             l.params();
         }
+        l.flags_now = None;
         let data = f.block(b);
         let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
         let once_here = |x: Value| p.uses[x.index()] == 1 && here.contains(&x);
@@ -472,7 +490,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                         made.iter().for_each(|m| l.fused[m.index()] = true);
                     }
                 }
-                I::Bin(BinOp::And, ..) => {
+                I::Bin(BinOp::And, ..) if l.bit_test(c).is_some() => {
                     if let Some((_, _, made)) = l.bit_test(c)
                         && made.iter().all(|m| once_here(*m))
                     {
@@ -480,18 +498,70 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                         made.iter().for_each(|m| l.fused[m.index()] = true);
                     }
                 }
+                I::Bin(BinOp::And | BinOp::Or, ..) => l.fuse_chain(c, &once_here),
                 _ => {}
             }
         }
-        // The comparison a selection reads alone sets the flags of its
-        // `csel`.
+        // A comparison that only the selections and the branch of the block
+        // read, as their condition, sets the flags of their `csel`s, those
+        // of the first serving the others while nothing changes them (see
+        // [`Lower::flags`]); so do the comparisons of an `and` or an `or`
+        // of comparisons, `cmp` then `ccmp`.
+        let conditions_here = |c: Value| {
+            let selects = data
+                .insts
+                .iter()
+                .filter(|&&u| {
+                    matches!(*f.inst(u), I::Select(x, a, b) if x == c && a != c && b != c)
+                        && !f.value_type(u).is_vector()
+                })
+                .count();
+            let branch = matches!(data.term, Term::Br(x, ..) if x == c) as usize;
+            here.contains(&c) && selects + branch == p.uses[c.index()] as usize
+        };
         for &v in &data.insts {
-            if let I::Select(c, ..) = *f.inst(v)
-                && !f.value_type(v).is_vector()
-                && matches!(f.inst(c), I::Icmp(..) | I::Fcmp(..))
-                && once_here(c)
-            {
-                l.fused[c.index()] = true;
+            let I::Select(c, ..) = *f.inst(v) else { continue };
+            if f.value_type(v).is_vector() || !conditions_here(c) {
+                continue;
+            }
+            match f.inst(c) {
+                I::Icmp(..) | I::Fcmp(..) => {
+                    l.fused[c.index()] = true;
+                    // A bit tested: `tst`.
+                    if let Some((_, _, made)) = l.compared_bit(c)
+                        && made.iter().all(|m| once_here(*m))
+                    {
+                        made.iter().for_each(|m| l.fused[m.index()] = true);
+                    }
+                }
+                // A bit tested: `tst`.
+                I::Bin(BinOp::And, ..) if let Some((_, _, made)) = l.bit_test(c) => {
+                    if made.iter().all(|m| once_here(*m)) {
+                        l.fused[c.index()] = true;
+                        made.iter().for_each(|m| l.fused[m.index()] = true);
+                    }
+                }
+                I::Bin(BinOp::And | BinOp::Or, ..) => l.fuse_chain(c, &once_here),
+                _ => {}
+            }
+        }
+        // A value plus one, inverted or negated, that a selection of
+        // integers of 32 or 64 bits alone reads, as its second operand (or
+        // its first, the condition inverted): `csinc`, `csinv`, `csneg`.
+        for &v in &data.insts {
+            let I::Select(_, a, b) = *f.inst(v) else { continue };
+            if !matches!(f.value_type(v), Type::I32 | Type::I64) {
+                continue;
+            }
+            let ok = |x: Value| {
+                once_here(x)
+                    && !l.fused[x.index()]
+                    && l.cs_operand(x).is_some_and(|(_, y)| !l.fused[y.index()] && y != x)
+            };
+            if ok(b) {
+                l.fused[b.index()] = true;
+            } else if ok(a) {
+                l.fused[a.index()] = true;
             }
         }
         // The count of a shift taken modulo its width by the code (`and`
@@ -507,7 +577,8 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         // A shift that only an addition or a subtraction of the block reads
         // is the shifted operand of that instruction.
         for &v in &data.insts {
-            if let Some((_, shl)) = l.shifted_operand(v)
+            if !l.fused[v.index()]
+                && let Some((_, shl)) = l.shifted_operand(v)
                 && data.insts.contains(&shl)
             {
                 l.fused[shl.index()] = true;
@@ -573,6 +644,34 @@ impl Lower<'_> {
     }
 
     fn e(&mut self, i: Inst) {
+        // What leaves the flags as they were: the flags of a condition
+        // stay those of `flags_now`.
+        let keeps = matches!(
+            i,
+            Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::Mov { .. }
+                | Inst::MovImm { .. }
+                | Inst::AddImm { .. }
+                | Inst::Alu { .. }
+                | Inst::AluShift { .. }
+                | Inst::MAdd { .. }
+                | Inst::LogicImm { .. }
+                | Inst::Bfm { .. }
+                | Inst::Neg { .. }
+                | Inst::Not { .. }
+                | Inst::Csel { .. }
+                | Inst::Csx { .. }
+                | Inst::Cset { .. }
+                | Inst::FCsel { .. }
+                | Inst::AddrSym { .. }
+                | Inst::FAlu { .. }
+                | Inst::FMadd { .. }
+                | Inst::FNeg { .. }
+        );
+        if !keeps {
+            self.flags_now = None;
+        }
         self.out.push(i)
     }
 
@@ -1018,43 +1117,44 @@ impl Lower<'_> {
                     self.narrow(d, t)
                 }
             }
-            I::Icmp(c, a, b) => {
-                let cond = self.compare(c, a, b);
+            I::Icmp(..) | I::Fcmp(..) => {
+                // The flags stay for a selection that reads the result.
+                let cond = self.flags(v);
                 let d = self.reg(v);
                 self.e(Inst::Cset { cond, dst: d })
-            }
-            I::Fcmp(c, a, b) => {
-                let double = self.ty(a) == Type::F64;
-                let (ra, rb) = (self.reg(a), self.reg(b));
-                let d = self.reg(v);
-                self.e(Inst::FCmp { double, a: ra, b: rb });
-                self.e(Inst::Cset { cond: fcond(c), dst: d })
             }
             I::Cast(op, a) => self.cast(v, op, a),
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
-                // The flags of the comparison itself, or of its result.
+                // The flags of the comparisons themselves, or of the result.
                 let cond = if self.fused[c.index()] {
-                    match *f.inst(c) {
-                        I::Icmp(ic, x, y) => self.compare(ic, x, y),
-                        I::Fcmp(fc, x, y) => {
-                            let double = self.ty(x) == Type::F64;
-                            let (rx, ry) = (self.reg(x), self.reg(y));
-                            self.e(Inst::FCmp { double, a: rx, b: ry });
-                            fcond(fc)
-                        }
-                        _ => unreachable!("a fused comparison"),
-                    }
+                    self.flags(c)
+                } else if let Some((x, cond)) = self.flags_now
+                    && x == c
+                {
+                    cond
                 } else {
                     let rc = self.reg(c);
                     self.e(Inst::CmpImm { wide: wide(self.ty(c)), a: rc, imm: 0 });
                     Cond::Ne
                 };
-                let (ra, rb) = (self.reg(a), self.reg(b));
                 let d = self.reg(v);
                 if t.is_float() {
-                    self.e(Inst::FCsel { cond, double: t == Type::F64, dst: d, a: ra, b: rb })
+                    let (ra, rb) = (self.reg(a), self.reg(b));
+                    self.e(Inst::FCsel { cond, double: t == Type::F64, dst: d, a: ra, b: rb });
+                    return;
+                }
+                // `csinc`, `csinv` or `csneg` of an operand made for it.
+                let made = |x: Value| self.fused[x.index()].then(|| self.cs_operand(x)).flatten();
+                let (made_b, made_a) = (made(b), made(a));
+                if let Some((op, y)) = made_b {
+                    let (ra, ry) = (self.int_or_zero(a), self.reg(y));
+                    self.e(Inst::Csx { op, cond, wide: wide(t), dst: d, a: ra, b: ry });
+                } else if let Some((op, y)) = made_a {
+                    let (rb, ry) = (self.int_or_zero(b), self.reg(y));
+                    self.e(Inst::Csx { op, cond: cond.invert(), wide: wide(t), dst: d, a: rb, b: ry });
                 } else {
+                    let (ra, rb) = (self.int_or_zero(a), self.int_or_zero(b));
                     self.e(Inst::Csel { cond, wide: true, dst: d, a: ra, b: rb })
                 }
             }
@@ -1191,11 +1291,167 @@ impl Lower<'_> {
             self.e(Inst::CmpSext { from: t.bits(), a: ta, b: rb });
         } else if let Some(imm) = self.imm12(b) {
             self.e(Inst::CmpImm { wide: wide(t), a: ra, imm });
+        } else if let Some(imm) = self.constant(b).and_then(|k| neg_imm(k, t)) {
+            // `cmp x, #-5` as `cmn x, #5`.
+            self.e(Inst::CmnImm { wide: wide(t), a: ra, imm });
         } else {
             let rb = self.reg(b);
             self.e(Inst::Cmp { wide: wide(t), a: ra, b: rb });
         }
         icond(c)
+    }
+
+    /// Whether a condition is computed by comparisons in a row: the `and`
+    /// or the `or` of a comparison and of a comparison, or of such a
+    /// condition that `inner` accepts (read once, in the block).
+    fn chain(&self, c: Value, inner: &dyn Fn(Value) -> bool) -> bool {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And | BinOp::Or, x, y, _) = *f.inst(c) else { return false };
+        let leaf = |v: Value| match *f.inst(v) {
+            I::Icmp(_, a, _) => !f.value_type(a).is_vector(),
+            I::Fcmp(_, a, _) => matches!(f.value_type(a), Type::F32 | Type::F64),
+            _ => false,
+        };
+        let below = |v: Value| leaf(v) || inner(v) && self.chain(v, inner);
+        leaf(y) && below(x) || leaf(x) && below(y)
+    }
+
+    /// Fuses the condition `c` of a branch or a selection, an `and` or an
+    /// `or` of comparisons, into the `cmp` and `ccmp` that compute it
+    /// ([`Lower::flags`]): the comparisons and the conditions read once
+    /// in the block are made there; a comparison read elsewhere too is made
+    /// again.
+    fn fuse_chain(&mut self, c: Value, once_here: &dyn Fn(Value) -> bool) {
+        if !self.chain(c, once_here) {
+            return;
+        }
+        let f = &self.p.func;
+        let mut work = vec![c];
+        while let Some(v) = work.pop() {
+            self.fused[v.index()] = true;
+            if let I::Bin(_, x, y, _) = *f.inst(v) {
+                work.extend([x, y].into_iter().filter(|&u| once_here(u)));
+            }
+        }
+    }
+
+    /// Sets the flags for a condition fused into its reader: a comparison,
+    /// or the `and` or the `or` of comparisons ([`Lower::chain`]), with
+    /// `cmp` then `ccmp`. Gives the condition to test.
+    fn flags(&mut self, c: Value) -> Cond {
+        if let Some((x, cond)) = self.flags_now
+            && x == c
+        {
+            return cond;
+        }
+        let f = &self.p.func;
+        let cond = match *f.inst(c) {
+            // A bit of a register, whose `and` is not made: `tst`.
+            I::Icmp(ic, ..)
+                if let Some((x, bit, made)) = self.compared_bit(c)
+                    && made.iter().all(|m| self.fused[m.index()]) =>
+            {
+                let rx = self.reg(x);
+                self.e(Inst::TstImm { wide: bit >= 32, a: rx, imm: 1 << bit });
+                if ic == ICond::Eq { Cond::Eq } else { Cond::Ne }
+            }
+            I::Icmp(ic, x, y) => self.compare(ic, x, y),
+            I::Bin(BinOp::And, ..) if let Some((x, bit, _)) = self.bit_test(c) => {
+                let rx = self.reg(x);
+                self.e(Inst::TstImm { wide: bit >= 32, a: rx, imm: 1 << bit });
+                Cond::Ne
+            }
+            I::Fcmp(fc, x, y) => {
+                let double = self.ty(x) == Type::F64;
+                let (rx, ry) = (self.reg(x), self.reg(y));
+                self.e(Inst::FCmp { double, a: rx, b: ry });
+                fcond(fc)
+            }
+            I::Bin(op @ (BinOp::And | BinOp::Or), x, y, _) => {
+                let leaf = |v: Value| matches!(f.inst(v), I::Icmp(..) | I::Fcmp(..));
+                let (first, last) = if leaf(y) { (x, y) } else { (y, x) };
+                let before = self.flags(first);
+                // `a && b`: `b` is compared when `a` holds, and fails
+                // otherwise; `a || b`: compared when `a` fails, and holds
+                // otherwise.
+                let and = op == BinOp::And;
+                self.ccmp(last, if and { before } else { before.invert() }, !and)
+            }
+            _ => unreachable!("a fused condition"),
+        };
+        self.flags_now = Some((c, cond));
+        cond
+    }
+
+    /// The flags of the comparison `c` when `when` holds on the flags of
+    /// before, else flags for which its condition is `otherwise`: `ccmp`,
+    /// `ccmn` or `fccmp`. Gives the condition of `c`.
+    fn ccmp(&mut self, c: Value, when: Cond, otherwise: bool) -> Cond {
+        let f = &self.p.func;
+        match *f.inst(c) {
+            I::Icmp(ic, a, b) => {
+                let cond = icond(ic);
+                let nzcv = nzcv(cond, otherwise);
+                let t = self.ty(a);
+                let signed = matches!(ic, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+                let k = self.constant(b);
+                if signed && t.bits() < 32 {
+                    // Both sides sign-extended to 32 bits.
+                    let (ra, rb) = (self.reg(a), self.reg(b));
+                    let (ta, tb) = (self.tmp(Class::Int), self.tmp(Class::Int));
+                    self.sext32(ta, ra, t);
+                    self.sext32(tb, rb, t);
+                    self.e(Inst::Ccmp { cond: when, wide: false, a: ta, b: tb, nzcv });
+                } else if let Some(k) = k.filter(|&k| k < 32) {
+                    let ra = self.reg(a);
+                    self.e(Inst::CcmpImm { cond: when, wide: wide(t), neg: false, a: ra, imm: k as u8, nzcv });
+                } else if let Some(n) = k.and_then(|k| neg_imm(k, t)).filter(|&n| n < 32) {
+                    let ra = self.reg(a);
+                    self.e(Inst::CcmpImm { cond: when, wide: wide(t), neg: true, a: ra, imm: n as u8, nzcv });
+                } else {
+                    let (ra, rb) = (self.reg(a), self.reg(b));
+                    self.e(Inst::Ccmp { cond: when, wide: wide(t), a: ra, b: rb, nzcv });
+                }
+                cond
+            }
+            I::Fcmp(fc, a, b) => {
+                let cond = fcond(fc);
+                let double = self.ty(a) == Type::F64;
+                let (ra, rb) = (self.reg(a), self.reg(b));
+                self.e(Inst::FCcmp { cond: when, double, a: ra, b: rb, nzcv: nzcv(cond, otherwise) });
+                cond
+            }
+            _ => unreachable!("a comparison"),
+        }
+    }
+
+    /// For a value of 32 or 64 bits that a selection may compute itself:
+    /// `y + 1` (`csinc`), `~y` (`csinv`) or `-y` (`csneg`), and `y`.
+    fn cs_operand(&self, v: Value) -> Option<(Csx, Value)> {
+        let f = &self.p.func;
+        let t = f.ty(v)?;
+        if !matches!(t, Type::I32 | Type::I64) {
+            return None;
+        }
+        let ones = if t == Type::I64 { u64::MAX } else { u32::MAX as u64 };
+        match *f.inst(v) {
+            I::Bin(BinOp::Add, y, k, _) | I::Bin(BinOp::Add, k, y, _) if self.constant(k) == Some(1) => {
+                Some((Csx::Inc, y))
+            }
+            I::Bin(BinOp::Sub, y, k, _) if self.constant(k) == Some(ones) => Some((Csx::Inc, y)),
+            I::Bin(BinOp::Xor, y, k, _) | I::Bin(BinOp::Xor, k, y, _) if self.constant(k) == Some(ones) => {
+                Some((Csx::Inv, y))
+            }
+            I::Bin(BinOp::Sub, z, y, _) if self.constant(z) == Some(0) => Some((Csx::Neg, y)),
+            I::Unary(UnOp::Not, y) => Some((Csx::Inv, y)),
+            I::Unary(UnOp::Neg, y) => Some((Csx::Neg, y)),
+            _ => None,
+        }
+    }
+
+    /// The register of an integer, the zero register for 0.
+    fn int_or_zero(&mut self, v: Value) -> Reg {
+        if self.constant(v) == Some(0) { Reg::phys(ZR) } else { self.reg(v) }
     }
 
     /// For `and`, `orr` or `eor` of `t` with a constant that is a bitmask
@@ -1631,10 +1887,10 @@ impl Lower<'_> {
                             let I::Icmp(ic, ..) = *f.inst(c) else { unreachable!() };
                             Err((ic == ICond::Ne, self.reg(x), bit >= 32, Some(bit)))
                         }
-                        I::Bin(BinOp::And, ..) => {
-                            let (x, bit, _) = self.bit_test(c).expect("a test of a bit");
+                        I::Bin(BinOp::And, ..) if let Some((x, bit, _)) = self.bit_test(c) => {
                             Err((true, self.reg(x), bit >= 32, Some(bit)))
                         }
+                        I::Bin(BinOp::And | BinOp::Or, ..) => Ok(self.flags(c)),
                         I::Icmp(ic, x, y) if self.constant(y) == Some(0) => {
                             let t = self.ty(x);
                             match ic {
@@ -1644,16 +1900,10 @@ impl Lower<'_> {
                                 ICond::Slt | ICond::Sge => {
                                     Err((ic == ICond::Slt, self.reg(x), wide(t), Some(t.bits() as u8 - 1)))
                                 }
-                                _ => Ok(self.compare(ic, x, y)),
+                                _ => Ok(self.flags(c)),
                             }
                         }
-                        I::Icmp(ic, x, y) => Ok(self.compare(ic, x, y)),
-                        I::Fcmp(fc, x, y) => {
-                            let double = self.ty(x) == Type::F64;
-                            let (rx, ry) = (self.reg(x), self.reg(y));
-                            self.e(Inst::FCmp { double, a: rx, b: ry });
-                            Ok(fcond(fc))
-                        }
+                        I::Icmp(..) | I::Fcmp(..) => Ok(self.flags(c)),
                         _ => unreachable!("a fused condition"),
                     }
                 };
@@ -1672,6 +1922,8 @@ impl Lower<'_> {
                 for (k, to) in cases {
                     if arith_imm(k) {
                         self.e(Inst::CmpImm { wide: wide(t), a: r, imm: k as u32 });
+                    } else if let Some(imm) = neg_imm(k, t) {
+                        self.e(Inst::CmnImm { wide: wide(t), a: r, imm });
                     } else {
                         let tmp = self.tmp(Class::Int);
                         self.e(Inst::MovImm { dst: tmp, imm: k });

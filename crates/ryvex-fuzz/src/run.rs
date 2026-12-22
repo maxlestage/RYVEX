@@ -2,7 +2,7 @@
 //! natively on the machine that runs the tests when it is the target,
 //! under qemu-user otherwise; WebAssembly modules in Node.js.
 
-use ryvex_ir::{ByteOrder, DataLayout, Module};
+use ryvex_ir::{ByteOrder, DataLayout, Module, Selects};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,13 +37,16 @@ const fn target(
 
 const LITTLE: DataLayout = DataLayout::LP64;
 const BIG: DataLayout = DataLayout::LP64_BIG;
+/// AArch64, whose small branches the optimizer makes `select`s (`csel`,
+/// `ccmp`).
+const A64: DataLayout = DataLayout::LP64.with_selects(Selects::Compares);
 
 /// Every Linux target, x86-64 first, and WebAssembly. The 32-bit targets
 /// (RISC-V 32, ARMv7, i686) are checked against the interpreter of 32-bit
 /// pointers; an x86-64 Linux host runs the programs of i686 itself.
 pub static TARGETS: [Target; 14] = [
     target("x86_64", "qemu-x86_64", LITTLE, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
-    target("aarch64", "qemu-aarch64", LITTLE, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
+    target("aarch64", "qemu-aarch64", A64, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
     target("riscv64", "qemu-riscv64", LITTLE, |m| ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())),
     target("loongarch64", "qemu-loongarch64", LITTLE, |m| ryvex_la64::compile_executable(m).map_err(|e| e.to_string())),
     target("powerpc64le", "qemu-ppc64le", LITTLE, |m| ryvex_ppc64::compile_executable(m).map_err(|e| e.to_string())),

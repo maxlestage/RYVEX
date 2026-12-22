@@ -18,7 +18,7 @@
 //! rounds 4
 //! module-rounds 6
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm bounds fold narrow dce simplify_cfg rotate inline
+//! passes fold gvn licm bounds fold narrow dce speculate simplify_cfg rotate inline
 //! passes globaldce
 //! finally lsr
 //! ```
@@ -39,7 +39,7 @@
 //! rounds 4
 //! module-rounds 6
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm bounds fold narrow dce simplify_cfg rotate inline
+//! passes fold gvn licm bounds fold narrow dce speculate simplify_cfg rotate inline
 //! passes globaldce
 //!
 //! function @kernel

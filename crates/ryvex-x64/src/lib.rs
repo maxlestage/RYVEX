@@ -781,7 +781,7 @@ b3:
         .unwrap();
         ryvex_ir::verify::function(&f).unwrap();
         let compile = |l: Layout| layout::with(l, || compile_function(&f).unwrap().code);
-        let loops = Layout { loops: true, branches: false, cold: false };
+        let loops = Layout { loops: true, aarch64_loops: false, branches: false, cold: false };
         let (plain, aligned) = (compile(Layout::PLAIN), compile(loops));
         assert!(aligned.len() > plain.len() && aligned.len() < plain.len() + 16);
         // The jump back, the last instruction: `jmp rel8` to a place before

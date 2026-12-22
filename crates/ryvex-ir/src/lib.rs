@@ -162,6 +162,34 @@ pub struct DataLayout {
     /// What the address of a load or a store may hold: the optimizer
     /// weighs the computations of addresses by it.
     pub addressing: Addressing,
+    /// What a choice between two values costs against a branch: the
+    /// optimizer turns the small branches into `select`s where the target
+    /// chooses without a jump.
+    pub selects: Selects,
+}
+
+/// How a target chooses between two values, as its backend writes a
+/// `select`, against a conditional branch that the processor may
+/// mispredict. `ryvex_opt::speculate` turns the small diamonds and
+/// triangles of the code into `select`s for [`Selects::Moves`], and also
+/// merges the branches of `a && b` and `a || b` for [`Selects::Compares`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Selects {
+    /// With branches, or with a sequence of several instructions:
+    /// RISC-V, MIPS64, LoongArch64, PowerPC64, s390x, SPARC64, the
+    /// targets of 32 bits and WebAssembly as RYVEX writes them. Small
+    /// branches stay branches.
+    #[default]
+    Branches,
+    /// With a conditional move of integers (x86-64 `cmov`): the small
+    /// branches that only choose values become `select`s.
+    Moves,
+    /// With a conditional select that also adds one, inverts or negates
+    /// (AArch64 `csel`, `csinc`, `csinv`, `csneg`, `fcsel`), and a
+    /// comparison made under the flags of another (`ccmp`, `fccmp`): the
+    /// small branches become `select`s, and the branch of `a && b` or
+    /// `a || b` on two comparisons one branch on their `and` or `or`.
+    Compares,
 }
 
 /// The addresses that the loads and stores of a target compute in their
@@ -181,24 +209,28 @@ pub enum Addressing {
 
 impl DataLayout {
     /// Little-endian, 64-bit pointers: x86-64, AArch64, RISC-V 64...
-    pub const LP64: DataLayout =
-        DataLayout { order: ByteOrder::Little, pointer_bytes: 8, addressing: Addressing::Indexed };
+    pub const LP64: DataLayout = DataLayout::new(ByteOrder::Little, 8);
     /// Big-endian, 64-bit pointers: s390x, SPARC64, MIPS64, PowerPC64.
-    pub const LP64_BIG: DataLayout =
-        DataLayout { order: ByteOrder::Big, pointer_bytes: 8, addressing: Addressing::Indexed };
+    pub const LP64_BIG: DataLayout = DataLayout::new(ByteOrder::Big, 8);
     /// Little-endian, 32-bit pointers: i686, RISC-V 32, ARMv7.
-    pub const ILP32: DataLayout =
-        DataLayout { order: ByteOrder::Little, pointer_bytes: 4, addressing: Addressing::Indexed };
+    pub const ILP32: DataLayout = DataLayout::new(ByteOrder::Little, 4);
 
     /// The layout of the byte order and pointers given, whose accesses take
-    /// an index ([`Addressing::Indexed`]).
+    /// an index ([`Addressing::Indexed`]), and which chooses between values
+    /// with branches ([`Selects::Branches`]).
     pub const fn new(order: ByteOrder, pointer_bytes: u32) -> DataLayout {
-        DataLayout { order, pointer_bytes, addressing: Addressing::Indexed }
+        DataLayout { order, pointer_bytes, addressing: Addressing::Indexed, selects: Selects::Branches }
     }
 
     /// The same layout, for a target whose accesses compute `addressing`.
     pub const fn with_addressing(self, addressing: Addressing) -> DataLayout {
         DataLayout { addressing, ..self }
+    }
+
+    /// The same layout, for a target that chooses between values as
+    /// `selects` says.
+    pub const fn with_selects(self, selects: Selects) -> DataLayout {
+        DataLayout { selects, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.

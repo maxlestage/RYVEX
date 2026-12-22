@@ -49,10 +49,14 @@
 //! to its head.
 //!
 //! The same layout is that of AArch64 (`ryvex-a64`): the cold blocks last,
-//! the heads of the other loops at a multiple of 16 bytes with `nop`s, the
-//! hot path falling through; its conditional branches reach ±1 MiB only,
+//! the hot path falling through; its conditional branches reach ±1 MiB only,
 //! and one that the new order puts out of reach is written as the inverse
-//! branch over a `b`. The boundaries of 32 bytes are those of x86-64 only.
+//! branch over a `b`. Its loops are not aligned unless `RYVEX_ALIGN` names
+//! `loops` ([`Layout::aarch64_loops`]): LLVM's generic tuning for AArch64,
+//! that of clang without `-mcpu`, does not align them, and the `nop`s
+//! before a loop run each time the code enters it (under QEMU, vla.c ran
+//! 2.4 % fewer instructions without them, the n-body simulation 0.4 %,
+//! sorting.c 0.6 %). The boundaries of 32 bytes are those of x86-64 only.
 //!
 //! The choice is per thread ([`with`]), as the level of the optimizer is
 //! per build: the builds at `-O0` compile with [`Layout::PLAIN`]. It is
@@ -64,9 +68,10 @@ use std::cell::Cell;
 /// How the code of the functions compiled on a thread is laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// The first block of each loop at a multiple of 16 bytes (x86-64,
-    /// AArch64).
+    /// The first block of each loop at a multiple of 16 bytes (x86-64).
     pub loops: bool,
+    /// The same on AArch64: only when `RYVEX_ALIGN` asks for `loops`.
+    pub aarch64_loops: bool,
     /// No jump, and no comparison and the conditional jump fused with it,
     /// crosses a boundary of 32 bytes or ends on one, and the functions
     /// start at a multiple of 32 bytes (x86-64). Off unless asked for.
@@ -79,9 +84,9 @@ pub struct Layout {
 impl Layout {
     /// What the optimized builds have: the loops aligned, the cold blocks
     /// at the end; the jumps where they fall, as LLVM leaves them.
-    pub const OPTIMIZED: Layout = Layout { loops: true, branches: false, cold: true };
+    pub const OPTIMIZED: Layout = Layout { loops: true, aarch64_loops: false, branches: false, cold: true };
     /// The code as it comes, for `-O0`.
-    pub const PLAIN: Layout = Layout { loops: false, branches: false, cold: false };
+    pub const PLAIN: Layout = Layout { loops: false, aarch64_loops: false, branches: false, cold: false };
 
     /// The layout of a build at the level `level` of the optimizer (0, 1,
     /// 2), changed by `option` if there is one: `none`, or a list of
@@ -96,7 +101,7 @@ impl Layout {
         for part in option.split(',').map(str::trim) {
             match part {
                 "none" | "" => {}
-                "loops" => layout.loops = true,
+                "loops" => (layout.loops, layout.aarch64_loops) = (true, true),
                 "branches" => layout.branches = true,
                 "cold" => layout.cold = true,
                 _ => return Err(format!("RYVEX_ALIGN: {part}: none, loops, branches or cold")),
@@ -107,7 +112,7 @@ impl Layout {
 
     /// One byte for the keys of the code kept.
     pub fn key(self) -> u8 {
-        self.loops as u8 | (self.branches as u8) << 1 | (self.cold as u8) << 2
+        self.loops as u8 | (self.branches as u8) << 1 | (self.cold as u8) << 2 | (self.aarch64_loops as u8) << 3
     }
 }
 
@@ -269,9 +274,9 @@ mod tests {
         assert_eq!(Layout::for_level(2, None), Ok(Layout::OPTIMIZED));
         assert_eq!(
             Layout::for_level(0, Some("loops,branches")),
-            Ok(Layout { loops: true, branches: true, cold: false })
+            Ok(Layout { loops: true, aarch64_loops: true, branches: true, cold: false })
         );
-        assert_eq!(Layout::for_level(0, Some("cold,loops")), Ok(Layout::OPTIMIZED));
+        assert_eq!(Layout::for_level(0, Some("cold,loops")), Ok(Layout { aarch64_loops: true, ..Layout::OPTIMIZED }));
         assert_eq!(Layout::for_level(1, Some("loops,branches,cold")).map(|l| l.branches), Ok(true));
         assert_eq!(Layout::for_level(2, Some("none")), Ok(Layout::PLAIN));
         assert!(Layout::for_level(2, Some("all")).is_err());

@@ -27,7 +27,7 @@ pub mod run;
 pub use program::{Rng, generate};
 pub use run::{TARGETS, Target};
 
-use ryvex_ir::{BinOp, Builder, ByteOrder, DataLayout, Function, Inst, Linkage, Module, Type, interp, verify};
+use ryvex_ir::{BinOp, Builder, ByteOrder, DataLayout, Function, Inst, Linkage, Module, Selects, Type, interp, verify};
 use ryvex_opt::Level;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -96,7 +96,8 @@ impl Stage {
             Stage::Optimizer(level, layout) => {
                 let order = if layout.order == ByteOrder::Big { " big-endian" } else { "" };
                 let width = if layout.pointer_bytes == 4 { " 32-bit pointers" } else { "" };
-                format!("interpreter {level:?}{order}{width}")
+                let selects = if layout.selects == Selects::Branches { "" } else { " selects" };
+                format!("interpreter {level:?}{order}{width}{selects}")
             }
             Stage::Native(t, level) => format!("{} {level:?}", t.name),
         }

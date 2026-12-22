@@ -63,6 +63,43 @@ impl Cond {
     }
 }
 
+/// What a conditional selection makes of its second operand when the
+/// condition does not hold (see [`Inst::Csx`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Csx {
+    /// `csinc`: plus one.
+    Inc,
+    /// `csinv`: its bits inverted.
+    Inv,
+    /// `csneg`: negated.
+    Neg,
+}
+
+/// The flags `nzcv` (N in bit 3, Z, C, V in bit 0) for which `cond` holds
+/// if `holds`, or fails: what `ccmp` sets when its own condition fails.
+pub fn nzcv(cond: Cond, holds: bool) -> u8 {
+    let test = |f: u8| {
+        let (n, z, c, v) = (f & 8 != 0, f & 4 != 0, f & 2 != 0, f & 1 != 0);
+        match cond {
+            Cond::Eq => z,
+            Cond::Ne => !z,
+            Cond::Hs => c,
+            Cond::Lo => !c,
+            Cond::Mi => n,
+            Cond::Pl => !n,
+            Cond::Vs => v,
+            Cond::Vc => !v,
+            Cond::Hi => c && !z,
+            Cond::Ls => !(c && !z),
+            Cond::Ge => n == v,
+            Cond::Lt => n != v,
+            Cond::Gt => !z && n == v,
+            Cond::Le => !(!z && n == v),
+        }
+    };
+    (0..16).find(|&f| test(f) == holds).expect("every condition holds and fails on some flags")
+}
+
 /// Operations on two registers, giving a third.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AluOp {
@@ -254,6 +291,47 @@ pub enum Inst {
         a: Reg,
         imm: u32,
     },
+    /// `cmn a, #imm` (`adds zr, a, #imm`): the flags of a comparison with
+    /// `-imm`.
+    CmnImm {
+        wide: bool,
+        a: Reg,
+        imm: u32,
+    },
+    /// `tst a, #imm` (`ands zr, a, #imm`) of a bitmask immediate (see
+    /// [`bitmask`]): Z set when no bit of `imm` is set in `a`.
+    TstImm {
+        wide: bool,
+        a: Reg,
+        imm: u64,
+    },
+    /// `ccmp a, b, #nzcv, cond`: the flags of `cmp a, b` when `cond` holds
+    /// on the flags before, else `nzcv`.
+    Ccmp {
+        cond: Cond,
+        wide: bool,
+        a: Reg,
+        b: Reg,
+        nzcv: u8,
+    },
+    /// `ccmp a, #imm, #nzcv, cond`, or `ccmn` (`neg`) for `-imm`: an
+    /// immediate of 5 bits.
+    CcmpImm {
+        cond: Cond,
+        wide: bool,
+        neg: bool,
+        a: Reg,
+        imm: u8,
+        nzcv: u8,
+    },
+    /// `fccmp a, b, #nzcv, cond`.
+    FCcmp {
+        cond: Cond,
+        double: bool,
+        a: Reg,
+        b: Reg,
+        nzcv: u8,
+    },
     /// 1 if the condition holds, else 0.
     Cset {
         cond: Cond,
@@ -261,6 +339,16 @@ pub enum Inst {
     },
     /// `dst = cond ? a : b`.
     Csel {
+        cond: Cond,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `dst = cond ? a : b + 1` (`csinc`), `~b` (`csinv`) or `-b`
+    /// (`csneg`).
+    Csx {
+        op: Csx,
         cond: Cond,
         wide: bool,
         dst: Reg,
@@ -678,6 +766,7 @@ impl MachInst for Inst {
             Inst::Alu { dst, a, b, .. }
             | Inst::AluShift { dst, a, b, .. }
             | Inst::Csel { dst, a, b, .. }
+            | Inst::Csx { dst, a, b, .. }
             | Inst::FAlu { dst, a, b, .. }
             | Inst::FCsel { dst, a, b, .. } => {
                 f(a, Use);
@@ -694,7 +783,11 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(dst, UseDef)
             }
-            Inst::Cmp { a, b, .. } | Inst::CmpSext { a, b, .. } | Inst::FCmp { a, b, .. } => {
+            Inst::Cmp { a, b, .. }
+            | Inst::CmpSext { a, b, .. }
+            | Inst::FCmp { a, b, .. }
+            | Inst::Ccmp { a, b, .. }
+            | Inst::FCcmp { a, b, .. } => {
                 f(a, Use);
                 f(b, Use)
             }
@@ -706,6 +799,9 @@ impl MachInst for Inst {
                 }
             }
             Inst::CmpImm { a: src, .. }
+            | Inst::CmnImm { a: src, .. }
+            | Inst::TstImm { a: src, .. }
+            | Inst::CcmpImm { a: src, .. }
             | Inst::TrapIfZero { src, .. }
             | Inst::StoreFrame { src, .. }
             | Inst::StoreArg { src, .. }
@@ -1287,9 +1383,40 @@ impl Asm {
                 let (imm, shift) = shifted_imm(*imm);
                 self.w(sf(*wide) | 0x7100_001f | (shift as u32) << 22 | imm << 10 | gpr(*a) << 5)
             }
+            Inst::CmnImm { wide, a, imm } => {
+                // adds zr, a, #imm
+                let (imm, shift) = shifted_imm(*imm);
+                self.w(sf(*wide) | 0x3100_001f | (shift as u32) << 22 | imm << 10 | gpr(*a) << 5)
+            }
+            Inst::TstImm { wide, a, imm } => {
+                let fields = bitmask(*imm, *wide).expect("a bitmask immediate");
+                self.w(sf(*wide) | 0x7200_001f | fields << 10 | gpr(*a) << 5)
+            }
+            Inst::Ccmp { cond, wide, a, b, nzcv } => {
+                self.w(sf(*wide) | 0x7a40_0000 | gpr(*b) << 16 | (*cond as u32) << 12 | gpr(*a) << 5 | *nzcv as u32)
+            }
+            Inst::CcmpImm { cond, wide, neg, a, imm, nzcv } => {
+                let op = if *neg { 0x3a40_0800 } else { 0x7a40_0800 };
+                let imm = (*imm as u32 & 31) << 16;
+                self.w(sf(*wide) | op | imm | (*cond as u32) << 12 | gpr(*a) << 5 | *nzcv as u32)
+            }
+            Inst::FCcmp { cond, double, a, b, nzcv } => self.w(0x1e20_0400
+                | ftype(*double)
+                | fpr(*b) << 16
+                | (*cond as u32) << 12
+                | fpr(*a) << 5
+                | *nzcv as u32),
             Inst::Cset { cond, dst } => self.w(csinc(false, gpr(*dst), ZR as u32, ZR as u32, cond.invert())),
             Inst::Csel { cond, wide, dst, a, b } => {
                 self.w(sf(*wide) | 0x1a80_0000 | gpr(*b) << 16 | (*cond as u32) << 12 | gpr(*a) << 5 | gpr(*dst))
+            }
+            Inst::Csx { op, cond, wide, dst, a, b } => {
+                let op = match op {
+                    Csx::Inc => 0x1a80_0400,
+                    Csx::Inv => 0x5a80_0000,
+                    Csx::Neg => 0x5a80_0400,
+                };
+                self.w(sf(*wide) | op | gpr(*b) << 16 | (*cond as u32) << 12 | gpr(*a) << 5 | gpr(*dst))
             }
             Inst::TrapIfZero { wide, src } => {
                 // cbnz src, over the brk
@@ -1641,6 +1768,38 @@ mod tests {
         assert_eq!(one(Inst::Cmp { wide: true, a: x(0), b: x(1) }), [0xeb01001f]);
         // cset w0, eq
         assert_eq!(one(Inst::Cset { cond: Cond::Eq, dst: x(0) }), [0x1a9f17e0]);
+        // ccmp x1, x2, #4, ne / ccmp w1, #5, #0, lt / ccmn x3, #7, #2, ge
+        assert_eq!(one(Inst::Ccmp { cond: Cond::Ne, wide: true, a: x(1), b: x(2), nzcv: 4 }), [0xfa421024]);
+        let ccmp = |cond, wide, neg, a, imm, nzcv| one(Inst::CcmpImm { cond, wide, neg, a: x(a), imm, nzcv });
+        assert_eq!(ccmp(Cond::Lt, false, false, 1, 5, 0), [0x7a45b820]);
+        assert_eq!(ccmp(Cond::Ge, true, true, 3, 7, 2), [0xba47a862]);
+        // fccmp d1, d2, #8, eq / fccmp s1, s2, #0, mi
+        assert_eq!(one(Inst::FCcmp { cond: Cond::Eq, double: true, a: v(1), b: v(2), nzcv: 8 }), [0x1e620428]);
+        assert_eq!(one(Inst::FCcmp { cond: Cond::Mi, double: false, a: v(1), b: v(2), nzcv: 0 }), [0x1e224420]);
+        // csinc w0, w1, w2, ne / csinv x0, x1, x2, eq / csneg w3, w4, w5, lt
+        let csx = |op, cond, wide, d, a, b| one(Inst::Csx { op, cond, wide, dst: x(d), a: x(a), b: x(b) });
+        assert_eq!(csx(Csx::Inc, Cond::Ne, false, 0, 1, 2), [0x1a821420]);
+        assert_eq!(csx(Csx::Inv, Cond::Eq, true, 0, 1, 2), [0xda820020]);
+        assert_eq!(csx(Csx::Neg, Cond::Lt, false, 3, 4, 5), [0x5a85b483]);
+        // csel x0, x1, xzr, ne
+        assert_eq!(one(Inst::Csel { cond: Cond::Ne, wide: true, dst: x(0), a: x(1), b: x(ZR) }), [0x9a9f1020]);
+        // tst w9, #1 / tst x3, #0x100000000
+        assert_eq!(one(Inst::TstImm { wide: false, a: x(9), imm: 1 }), [0x7200013f]);
+        assert_eq!(one(Inst::TstImm { wide: true, a: x(3), imm: 1 << 32 }), [0xf260007f]);
+        // cmn w1, #5 / cmn x1, #5, lsl #12
+        assert_eq!(one(Inst::CmnImm { wide: false, a: x(1), imm: 5 }), [0x3100143f]);
+        assert_eq!(one(Inst::CmnImm { wide: true, a: x(1), imm: 5 << 12 }), [0xb140143f]);
+        // The flags that make each condition hold, and fail.
+        for c in 0..14u8 {
+            let cond = [Cond::Eq, Cond::Ne, Cond::Hs, Cond::Lo, Cond::Mi, Cond::Pl, Cond::Vs]
+                .into_iter()
+                .chain([Cond::Vc, Cond::Hi, Cond::Ls, Cond::Ge, Cond::Lt, Cond::Gt, Cond::Le])
+                .nth(c as usize)
+                .unwrap();
+            assert_ne!(nzcv(cond, true), nzcv(cond, false));
+            assert_eq!(nzcv(cond, true), nzcv(cond.invert(), false));
+        }
+        assert_eq!((nzcv(Cond::Eq, true), nzcv(Cond::Eq, false)), (4, 0));
         // uxtb w0, w1 / sxtw x0, w1
         assert_eq!(one(Inst::Bfm { signed: false, wide: false, dst: x(0), src: x(1), immr: 0, imms: 7 }), [0x53001c20]);
         assert_eq!(one(Inst::Bfm { signed: true, wide: true, dst: x(0), src: x(1), immr: 0, imms: 31 }), [0x93407c20]);
