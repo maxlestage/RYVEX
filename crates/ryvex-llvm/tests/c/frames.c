@@ -6,7 +6,7 @@
 #if defined __sparc__ || defined _WIN32 && defined __aarch64__
 /* Refused there. */
 int main(void) {
-    printf("same 1 1 1 1\nother 1 1 1 1\nin main 1 1 1 1\nframes 1 1\n");
+    printf("same 1 1 1 1\nother 1 1 1 1\nin main 1 1 1 1\nframes 1 1\nchain 1\n");
     return 0;
 }
 #else
@@ -68,6 +68,31 @@ N static int inside(char *above) {
     return below < mine && mine < above;
 }
 
+/* The frame starts with the address of that of the caller, where the
+   system has it so, whatever else the functions keep in their registers. */
+#if (defined __x86_64__ && !defined _WIN32) || defined __i386__ || defined __aarch64__
+N static int third(void **above, int n) {
+    char room[n];
+    void **mine = __builtin_frame_address(0);
+    room[n - 1] = 1;
+    sink += room[n - 1];
+    return *mine == above && mine < above;
+}
+N static int second(void **above, int n) {
+    void **mine = __builtin_frame_address(0);
+    int a = sink * 3, b = sink + n, c = sink ^ n, d = sink - n, e = sink | n, found = third(mine, n);
+    sink += a + b * c + d * e;
+    return found && *mine == above;
+}
+N static int chain(int n) {
+    int found = second(__builtin_frame_address(0), n);
+    sink++;
+    return found;
+}
+#else
+static int chain(int n) { return n > 0; }
+#endif
+
 int main(void) {
     char *code = (char *)&call, *here[4], *a[4], *b[4];
     int i;
@@ -89,6 +114,7 @@ int main(void) {
     for (i = 0; i < 4; i++)
         printf(" %d", a[i] > code && a[i] < code + 4096);
     printf("\nframes %d %d\n", inside(__builtin_frame_address(0)), frame() == frame());
+    printf("chain %d\n", chain(40));
     return 0;
 }
 #endif

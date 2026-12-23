@@ -146,9 +146,13 @@ fn compile_function_unwind(
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     // rbp is the frame pointer on macOS, as clang keeps it there, where it
-    // is asked for (-fno-omit-frame-pointer), and in a function that moves
-    // rsp; elsewhere one more register.
-    let pointer = os == Os::Macos || ryvex_codegen::frame_pointer::current() || f.uses_dynamic_stack();
+    // is asked for (-fno-omit-frame-pointer), in a function that moves rsp,
+    // and in one that reaches the arguments of its caller
+    // (`Inst::StackArgs`), which may read the address of its own frame,
+    // where the frame pointer of the caller is expected; elsewhere one more
+    // register.
+    let kept = ryvex_codegen::frame_pointer::current() || f.stack_args().is_some();
+    let pointer = os == Os::Macos || kept || f.uses_dynamic_stack();
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);

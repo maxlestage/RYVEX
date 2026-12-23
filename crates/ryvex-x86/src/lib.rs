@@ -63,7 +63,10 @@
 //! variadic ones and that of the result returned in memory from ebp + 8. A
 //! function whose esp moves (`alloca` of a size known only when it runs)
 //! keeps the bottom of its frame in esi, saved like the others, and has
-//! only edi left for the values it moves through memory.
+//! only edi left for the values it moves through memory. A function that
+//! reaches the arguments of its caller ([`ryvex_ir::Inst::StackArgs`]: variable
+//! ones, or its own frame and return address) is always made so: a chain of
+//! frames goes through its ebp.
 //!
 //! # Unwinding
 //!
@@ -251,7 +254,10 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     let dynamic = f.uses_dynamic_stack();
     // -mstackrealign: ebp is the frame pointer, pushed first; esi the base
     // of the frame of a function that moves esp.
-    let realign = ryvex_codegen::realign::current();
+    // A function that reaches the arguments of its caller
+    // (`Inst::StackArgs`) may read the address of its own frame, where the
+    // frame pointer of the caller is expected: it is made so too.
+    let realign = ryvex_codegen::realign::current() || f.stack_args().is_some();
     // The registers of integers the allocator has, at the fewest: ebx
     // holds the address of the global offset table in position-independent
     // code that reaches a symbol.
