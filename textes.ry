@@ -262,7 +262,11 @@ en = {
       "Real projects and the execution tests of GCC (over 1,600 programs) found what the review had not: a minimum of floats inside a maximum on x86-64, a value kept after memory took another type, bit-fields of long, initializers, the memory of variable arrays left by a goto. All fixed, each with a test; _Generic then learned to tell const char * from char *."
       "The import of LLVM IR was read again against clang, and what differed corrected or refused clearly: arguments aligned to 16 bytes, vectors among variable arguments, integers of odd widths, thread-local variables; volatile and atomic accesses are kept as such, and the inline functions and templates of C++ are one in the whole program."
       "Fourteen C++ projects, read by clang and compiled by RYVEX from the LLVM IR, run their own tests on x86-64: pugixml, GoogleTest, Catch2, fmt, doctest, double-conversion, tinyxml2, snappy, yaml-cpp and parts of Abseil pass at -O0 and -O2, RE2 at -O2, LevelDB but for a test that sometimes fails with clang too; nlohmann json passes 22 of 25 test programs (3 need data not downloaded) and simdjson, without its SIMD code, 14 of 15, as with clang. Seven files with inline assembly or other things refused were left to clang. With them came shared libraries and position-independent executables from LLVM IR, the 80-bit long double, atomics on 16 bytes and the RTTI of Microsoft's C++."
-      "The review goes on with the older code: 17 errors confirmed so far in the x86-64 backend, the passes on memory, and what concerns RISC-V, LoongArch64 and pointers of 32 bits; 14 are fixed, each with a test. Thread-local variables of C on Linux are now each thread's own (x86-64, i686, AArch64, ARMv7, RISC-V 64), and refused elsewhere. The register allocator refuses a register that nothing wrote."
+      "The review goes on with the older code: 17 errors confirmed so far in the x86-64 backend, the passes on memory, and what concerns RISC-V, LoongArch64 and pointers of 32 bits; 14 are fixed, each with a test. Thread-local variables of C on Linux became each thread's own. The register allocator refuses a register that nothing wrote."
+      "Inline assembly, in C, in LLVM IR and in asm! of Rust, encoded by an assembler written in Rust for x86-64, i686 and AArch64: its bytes are those of clang and GNU as over some 135,000 forms. busybox builds with it."
+      "The complex numbers of C (_Complex, <complex.h>), passed to functions as clang passes them on every target."
+      "Thread-local variables on every 64-bit Linux target, i686, ARMv7, macOS and Windows; Rust programs with threads, from LLVM IR, on LoongArch64 and PowerPC64 too; labels as values (blockaddress, indirectbr) in LLVM IR."
+      "Tables of jumps for a dense switch on every architecture of machine code but Windows on ARM64: on i686, an interpreter of 16 operations takes 0.18 s instead of 0.43."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -367,7 +371,7 @@ en = {
       "Weak symbols, aliases and sections: the attributes weak, weakref, alias, section, used and retain, and #pragma weak, checked against clang and GCC on the same 13 targets."
       "Labels as values (&&label, goto *e), as interpreters use them, and a switch of many cases in a few comparisons on every backend of machine code, by a table of jumps on x86-64 and AArch64."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
-      "Seventeen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp without assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake and Meson work with it. busybox (inline assembly) does not build yet."
+      "Seventeen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp with its inline assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake and Meson work with it. busybox builds too and passes the same checks as with GCC."
     ] x: [
       "Mnemonics in the assembly of -S, which writes bytes; -S on macOS, Windows and MIPS64."
       "Position-independent code and -g on macOS, Windows and WebAssembly."
@@ -388,7 +392,7 @@ en = {
     {t: "The speed of the generated code" d: "The gap left on one step of an n-body, in instructions under QEMU: 630 against clang's 594 on x86-64, 716 against 615 on i686, 539 against 430 on AArch64 and 1152 against 548 on ARMv7; RISC-V 64 is level, 520 against 521."}
     {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
     {t: "Compilation between machines" d: "Only 127.0.0.1 has been tried: separate machines, authentication and encryption."}
-    {t: "ryvex cc" d: "_Complex, inline assembly, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
+    {t: "ryvex cc" d: "Inline assembly beyond x86-64, i686 and AArch64, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
     {t: "Debugging" d: "Steps and backtraces on LoongArch64, MIPS64 and SPARC64; Windows, macOS and WebAssembly."}
     {t: "Incremental builds" d: "A cache shared between machines, C files no longer preprocessed on every build, and no hashing when nothing changed."}
     {t: "Tests against LLVM" d: "The random programs of the IR through llc, more of C, and every 64-bit QEMU target in CI."}
@@ -713,7 +717,11 @@ fr = {
       "De vrais projets et les tests d'exécution de GCC (plus de 1 600 programmes) ont trouvé ce que la relecture n'avait pas vu : un minimum de flottants dans un maximum sur x86-64, une valeur gardée après que la mémoire a changé de type, les champs de bits de long, les initialiseurs, la mémoire des tableaux de taille variable quittés par un goto. Tout est corrigé, avec un test pour chacun ; _Generic distingue désormais const char * de char *."
       "L'import de l'IR de LLVM a été relu face à clang, et ce qui différait corrigé ou refusé clairement : arguments alignés à 16 octets, vecteurs parmi les arguments variables, entiers de largeurs inhabituelles, variables propres à un thread ; les accès volatile et atomiques sont gardés comme tels, et les fonctions inline et les patrons de C++ sont uniques dans tout le programme."
       "Quatorze projets C++, lus par clang et compilés par RYVEX depuis l'IR de LLVM, exécutent leurs propres tests sur x86-64 : pugixml, GoogleTest, Catch2, fmt, doctest, double-conversion, tinyxml2, snappy, yaml-cpp et des parties d'Abseil passent à -O0 et à -O2, RE2 à -O2, LevelDB sauf un test qui échoue parfois aussi avec clang ; nlohmann json passe 22 programmes de test sur 25 (3 demandent des données non téléchargées) et simdjson, sans son code SIMD, 14 sur 15, comme avec clang. Sept fichiers avec de l'assembleur en ligne ou d'autres éléments refusés ont été laissés à clang. Avec eux sont venus les bibliothèques partagées et les exécutables indépendants de la position depuis l'IR de LLVM, le long double de 80 bits, les atomiques de 16 octets et le RTTI du C++ de Microsoft."
-      "La relecture continue avec le code plus ancien : 17 erreurs confirmées jusqu'ici dans le backend x86-64, les passes sur la mémoire, et ce qui touche RISC-V, LoongArch64 et les pointeurs de 32 bits ; 14 sont corrigées, avec un test pour chacune. Les variables par thread du C sous Linux sont maintenant propres à chaque thread (x86-64, i686, AArch64, ARMv7, RISC-V 64), et refusées ailleurs. L'allocateur de registres refuse un registre que rien n'a écrit."
+      "La relecture continue avec le code plus ancien : 17 erreurs confirmées jusqu'ici dans le backend x86-64, les passes sur la mémoire, et ce qui touche RISC-V, LoongArch64 et les pointeurs de 32 bits ; 14 sont corrigées, avec un test pour chacune. Les variables par thread du C sous Linux sont devenues propres à chaque thread. L'allocateur de registres refuse un registre que rien n'a écrit."
+      "L'assembleur en ligne, en C, en LLVM IR et dans asm! de Rust, encodé par un assembleur écrit en Rust pour x86-64, i686 et AArch64 : ses octets sont ceux de clang et de GNU as sur quelque 135 000 formes. busybox se construit avec lui."
+      "Les nombres complexes du C (_Complex, <complex.h>), passés aux fonctions comme clang les passe sur chaque cible."
+      "Les variables par thread sur toutes les cibles Linux de 64 bits, i686, ARMv7, macOS et Windows ; des programmes Rust à plusieurs threads, depuis LLVM IR, sur LoongArch64 et PowerPC64 aussi ; les étiquettes comme valeurs (blockaddress, indirectbr) en LLVM IR."
+      "Des tables de sauts pour un switch dense sur toutes les architectures de code machine, sauf Windows sur ARM64 : sur i686, un interpréteur de 16 opérations prend 0,18 s au lieu de 0,43."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -818,7 +826,7 @@ fr = {
       "Les symboles faibles, les alias et les sections : les attributs weak, weakref, alias, section, used et retain, et #pragma weak, vérifiés face à clang et GCC sur les mêmes 13 cibles."
       "Les étiquettes comme valeurs (&&étiquette, goto *e), telles que les interpréteurs les emploient, et un switch de nombreux cas en quelques comparaisons sur tous les backends de code machine, par une table de sauts sur x86-64 et AArch64."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
-      "Dix-sept projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp sans assembleur, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS ; CMake et Meson fonctionnent avec lui. busybox (assembleur en ligne) ne se compile pas encore."
+      "Dix-sept projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp avec son assembleur en ligne, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS ; CMake et Meson fonctionnent avec lui. busybox se compile aussi et passe les mêmes contrôles qu'avec GCC."
     ] x: [
       "Les mnémoniques dans l'assembleur de -S, qui écrit des octets ; -S sur macOS, Windows et MIPS64."
       "Le code indépendant de la position et -g sur macOS, Windows et WebAssembly."
@@ -839,7 +847,7 @@ fr = {
     {t: "La vitesse du code généré" d: "L'écart qui reste sur un pas d'un n-body, en instructions sous QEMU : 630 contre 594 pour clang sur x86-64, 716 contre 615 sur i686, 539 contre 430 sur AArch64 et 1152 contre 548 sur ARMv7 ; RISC-V 64 est à égalité, 520 contre 521."}
     {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
     {t: "La compilation entre machines" d: "Seul 127.0.0.1 a été essayé : des machines séparées, l'authentification et le chiffrement."}
-    {t: "ryvex cc" d: "_Complex, l'assembleur en ligne, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
+    {t: "ryvex cc" d: "L'assembleur en ligne ailleurs que sur x86-64, i686 et AArch64, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
     {t: "Le débogage" d: "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64 ; Windows, macOS et WebAssembly."}
     {t: "Les compilations incrémentales" d: "Un cache partagé entre machines, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
     {t: "Les tests face à LLVM" d: "Les programmes aléatoires de l'IR passés par llc, plus de C, et toutes les cibles QEMU 64 bits en CI."}
@@ -1164,7 +1172,11 @@ es = {
       "Proyectos reales y las pruebas de ejecución de GCC (más de 1600 programas) encontraron lo que la revisión no había visto: un mínimo de flotantes dentro de un máximo en x86-64, un valor conservado después de que la memoria cambiara de tipo, los campos de bits de long, los inicializadores, la memoria de los arrays de tamaño variable abandonados por un goto. Todo está corregido, con una prueba para cada uno; _Generic ya distingue const char * de char *."
       "La importación de la IR de LLVM se revisó frente a clang, y lo que difería se corrigió o se rechaza con claridad: argumentos alineados a 16 bytes, vectores entre los argumentos variables, enteros de anchos inusuales, variables propias de un hilo; los accesos volatile y atómicos se conservan como tales, y las funciones inline y las plantillas de C++ son únicas en todo el programa."
       "Catorce proyectos de C++, leídos por clang y compilados por RYVEX desde la IR de LLVM, ejecutan sus propias pruebas en x86-64: pugixml, GoogleTest, Catch2, fmt, doctest, double-conversion, tinyxml2, snappy, yaml-cpp y partes de Abseil pasan con -O0 y -O2, RE2 con -O2, LevelDB salvo una prueba que a veces también falla con clang; nlohmann json pasa 22 de 25 programas de prueba (3 necesitan datos no descargados) y simdjson, sin su código SIMD, 14 de 15, igual que con clang. Siete archivos con ensamblador en línea u otros elementos rechazados se dejaron a clang. Con ellos llegaron las bibliotecas compartidas y los ejecutables independientes de la posición desde la IR de LLVM, el long double de 80 bits, las operaciones atómicas de 16 bytes y el RTTI del C++ de Microsoft."
-      "La revisión sigue con el código más antiguo: 17 errores confirmados hasta ahora en el backend x86-64, los pases sobre la memoria y lo que toca a RISC-V, LoongArch64 y los punteros de 32 bits; 14 están corregidos, con una prueba para cada uno. Las variables por hilo de C en Linux son ahora propias de cada hilo (x86-64, i686, AArch64, ARMv7, RISC-V 64), y se rechazan en los demás. El asignador de registros rechaza un registro que nada escribió."
+      "La revisión sigue con el código más antiguo: 17 errores confirmados hasta ahora en el backend x86-64, los pases sobre la memoria y lo que toca a RISC-V, LoongArch64 y los punteros de 32 bits; 14 están corregidos, con una prueba para cada uno. Las variables por hilo de C en Linux pasaron a ser propias de cada hilo. El asignador de registros rechaza un registro que nada escribió."
+      "El ensamblador en línea, en C, en LLVM IR y en asm! de Rust, codificado por un ensamblador escrito en Rust para x86-64, i686 y AArch64: sus bytes son los de clang y de GNU as en unas 135 000 formas. busybox se construye con él."
+      "Los números complejos de C (_Complex, <complex.h>), pasados a las funciones como clang los pasa en cada destino."
+      "Las variables por hilo en todos los destinos Linux de 64 bits, i686, ARMv7, macOS y Windows; programas de Rust con hilos, desde LLVM IR, también en LoongArch64 y PowerPC64; las etiquetas como valores (blockaddress, indirectbr) en LLVM IR."
+      "Tablas de saltos para un switch denso en todas las arquitecturas de código máquina, salvo Windows en ARM64: en i686, un intérprete de 16 operaciones tarda 0,18 s en lugar de 0,43."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
@@ -1269,7 +1281,7 @@ es = {
       "Los símbolos débiles, los alias y las secciones: los atributos weak, weakref, alias, section, used y retain, y #pragma weak, comprobados frente a clang y GCC en los mismos 13 destinos."
       "Las etiquetas como valores (&&etiqueta, goto *e), tal como las usan los intérpretes, y un switch de muchos casos en unas pocas comparaciones en todos los backends de código máquina, mediante una tabla de saltos en x86-64 y AArch64."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
-      "Diecisiete proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp sin ensamblador, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake y Meson funcionan con él. busybox (ensamblador en línea) aún no se compila."
+      "Diecisiete proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp con su ensamblador en línea, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake y Meson funcionan con él. busybox también se compila y pasa las mismas comprobaciones que con GCC."
     ] x: [
       "Los mnemónicos en el ensamblador de -S, que escribe bytes; -S en macOS, Windows y MIPS64."
       "El código independiente de la posición y -g en macOS, Windows y WebAssembly."
@@ -1290,7 +1302,7 @@ es = {
     {t: "La velocidad del código generado" d: "La distancia que queda en un paso de un n-body, en instrucciones bajo QEMU: 630 frente a 594 de clang en x86-64, 716 frente a 615 en i686, 539 frente a 430 en AArch64 y 1152 frente a 548 en ARMv7; RISC-V 64 está a la par, 520 frente a 521."}
     {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
     {t: "La compilación entre máquinas" d: "Solo se ha probado 127.0.0.1: máquinas separadas, autenticación y cifrado."}
-    {t: "ryvex cc" d: "_Complex, el ensamblador en línea, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
+    {t: "ryvex cc" d: "El ensamblador en línea fuera de x86-64, i686 y AArch64, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
     {t: "La depuración" d: "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64; Windows, macOS y WebAssembly."}
     {t: "Las compilaciones incrementales" d: "Una caché compartida entre máquinas, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}
     {t: "Las pruebas frente a LLVM" d: "Los programas aleatorios de la IR pasados por llc, más de C, y todos los destinos QEMU de 64 bits en CI."}
