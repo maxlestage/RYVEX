@@ -1401,9 +1401,12 @@ pub fn system_cc() -> String {
         let canonical = std::fs::canonicalize(&found).ok();
         canonical.is_none() || canonical == me
     };
+    // By the name of the program: a compiler may be in a directory that has
+    // the name of RYVEX.
+    let named_ryvex = |cc: &str| Path::new(cc).file_name().is_some_and(|name| name.to_string_lossy().contains("ryvex"));
     let from_env = std::env::var("CC")
         .ok()
-        .filter(|cc| !cc.is_empty() && !cc.contains(char::is_whitespace) && !cc.contains("ryvex") && !is_me(cc));
+        .filter(|cc| !cc.is_empty() && !cc.contains(char::is_whitespace) && !named_ryvex(cc) && !is_me(cc));
     from_env
         .into_iter()
         .chain(["cc", "gcc", "clang"].map(String::from))

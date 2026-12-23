@@ -420,7 +420,9 @@ fn a_program_is_linked_with_libatomic_by_itself() {
 /// install, and writes no program.
 #[test]
 fn a_missing_libatomic_is_said() {
-    let dir = TempDir::new("ir-latomic-missing");
+    // `CC` below names a compiler in a directory that has the name of RYVEX,
+    // which must not make it RYVEX.
+    let dir = TempDir::new("ryvex-latomic-missing");
     // Another architecture: a root with a C library and nothing else.
     let lib = dir.0.join("root/usr/riscv64-linux-gnu/lib");
     std::fs::create_dir_all(&lib).unwrap();
