@@ -167,8 +167,18 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    CPU is x86-64 (the baseline, SSE2: the default, as with clang),
                    x86-64-v2, x86-64-v3 (x86-64-v4: the same), a processor of Intel or AMD
                    (nehalem, sandybridge, haswell, znver4...), or native: that of this
-                   machine, read by cpuid; another CPU is the baseline. For i686 accepted
-                   with no effect, as -march= for the other architectures but 32-bit ARM
+                   machine, read by cpuid; another CPU is the baseline. For i686: the
+                   roundings and the multiplication-additions of floats, the macros and
+                   the functions below. No effect on the other architectures but 32-bit ARM
+  -mfma, -mf16c, -maes, -mpclmul, -msha, -mbmi, -mbmi2, -mlzcnt, -mabm, -mmovbe, -mcrc32,
+  -mrdrnd, -mrdseed, -madx, -mfsgsbase, -mno-...
+                   x86-64 and i686: the same, for the functions of <xmmintrin.h>,
+                   <emmintrin.h>, <pmmintrin.h>, <tmmintrin.h>, <smmintrin.h>,
+                   <nmmintrin.h>, <wmmintrin.h>, <immintrin.h>, <x86intrin.h> and, for
+                   Windows, <intrin.h>. A function that needs an extension is refused in
+                   code that may not use it, unless the function of the program has
+                   __attribute__((target(\"avx2,fma\"))) (or no-avx2, arch=haswell...). Not
+                   there: the functions of MMX registers, of AVX-512 and of AMD alone
   -mstackrealign   i686: every function aligns the stack to 16 bytes itself (push ebp;
                    mov ebp, esp; and esp, -16, as clang does), for code called with a
                    stack aligned to 4 only (old i386 code, callbacks of Android); its
@@ -1628,14 +1638,18 @@ mod tests {
         assert!(!predefined(&l).contains("__SSE4_2__"));
         // FMA stays, as with clang.
         let l = parse(args(&target(&["-march=x86-64-v3", "-mno-avx2"]))).unwrap();
-        assert_eq!(l.cpu, Features::X86_64_V2.with(Features::AVX).with(Features::FMA));
+        assert_eq!(l.cpu, Features::X86_64_V3.without(Features::AVX2));
+        assert!(l.cpu.has(Features::AVX) && l.cpu.has(Features::FMA) && !l.cpu.has(Features::AVX2));
         // -mavx2 does not fuse; -mfma does, and implies AVX.
         let l = parse(args(&target(&["-mavx2"]))).unwrap();
         assert!(!l.cpu.has(Features::FMA) && !predefined(&l).contains("__FMA__"));
         let l = parse(args(&target(&["-mfma"]))).unwrap();
         assert_eq!(l.cpu, Features::BASELINE.with(Features::FMA));
         assert!(predefined(&l).contains("#define __FMA__ 1") && predefined(&l).contains("__AVX__"));
-        assert_eq!(parse(args(&target(&["-march=haswell"]))).unwrap().cpu, Features::X86_64_V3);
+        // (It has PCLMUL and others too, which the level v3 does not.)
+        let haswell = Features::of_cpu("haswell").unwrap();
+        assert!(haswell.has(Features::X86_64_V3) && haswell.has(Features::PCLMUL));
+        assert_eq!(parse(args(&target(&["-march=haswell"]))).unwrap().cpu, haswell);
         assert_eq!(parse(args(&target(&["-march=pentium4", "-mtune=generic"]))).unwrap().cpu, Features::BASELINE);
         let l = parse(args(&target(&[]))).unwrap();
         assert_eq!(l.cpu, Features::BASELINE);
@@ -1653,7 +1667,7 @@ mod tests {
         assert_eq!(i686.cpu, Features::BASELINE.with(Features::SSE4_2));
         assert!(predefined(&i686).contains("#define __SSE4_1__ 1"));
         let i686 = parse(args(&["--target=i686-linux-gnu", "-march=haswell", "-c", "a.c"])).unwrap();
-        assert_eq!(i686.cpu, Features::X86_64_V3);
+        assert_eq!(i686.cpu, haswell);
         assert!(predefined(&i686).contains("#define __FMA__ 1"));
         let i686 = parse(args(&["--target=i686-linux-gnu", "-march=pentium4", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
