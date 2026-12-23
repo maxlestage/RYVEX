@@ -545,11 +545,8 @@ fn symbols_of_a_library(cross: &Cross, dir: &TempDir) {
                 assert_eq!(cross.run(dir, "sides", &[]), want, "{what}");
             }
         }
-        // Of fixed address, linked by RYVEX; of position for LoongArch, where
-        // ld.lld gives the code of RYVEX for a fixed address the place of a
-        // stub instead of the variable of a library.
-        let position = if cross.m.triple.starts_with("loongarch64") { "-pie" } else { "-no-pie" };
-        cross.ryvex(dir, &["-O2", position, side, "sides.c", "-L.", "-lbyryvex-O2", "-o", "sides"]);
+        // Of fixed address, linked by RYVEX.
+        cross.ryvex(dir, &["-O2", "-no-pie", side, "sides.c", "-L.", "-lbyryvex-O2", "-o", "sides"]);
         assert_eq!(cross.run(dir, "sides", &[]), want, "{} {side}, linked by ryvex", cross.m.triple);
     }
 }

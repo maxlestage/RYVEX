@@ -121,6 +121,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
         return Ok(None);
     }
     refused(lay, ty)?;
+    if crate::abi::in_st0(lay, ty)? {
+        return Ok(Some(RetForm::X87));
+    }
     let t = lay.resolve(ty)?;
     if let Ty::Int(b) = t
         && let Some(to) = widened(lay.abi, *b, attrs)

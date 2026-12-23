@@ -2170,11 +2170,74 @@ define i32 @f(ptr %p, i32 %x, ptr %q, i16 %h) {
     for op in ["load_4", "store_4", "add_4", "load_2", "cas_2", "cas_4", "fence"] {
         assert!(f.contains(&format!("@__ryvex_atomic_{op}(")), "{op}: {f}");
     }
+    // Those x86-64 has no instruction for are calls of libatomic.
     let body = |inst: &str| format!("define void @f(ptr %p) {{\n  {inst}\n  ret void\n}}\n");
-    let e = error(&body("%a = load atomic i128, ptr %p seq_cst, align 16"));
-    assert!(e.message.contains("atomic operations on 16 bytes"), "{e}");
-    let e = error(&body("%a = load atomic i32, ptr %p seq_cst, align 2"));
-    assert!(e.message.contains("aligned to 2"), "{e}");
-    let e = error(&body("%a = atomicrmw uinc_wrap ptr %p, i32 1 seq_cst, align 4"));
-    assert!(e.message.contains("uinc_wrap"), "{e}");
+    let calls = |inst: &str, function: &str| {
+        let f = imported(&body(inst)).function("f").unwrap().to_string();
+        assert!(f.contains(&format!("@{function}")), "{function}: {f}");
+    };
+    calls("%a = load atomic i128, ptr %p seq_cst, align 16", "__atomic_load");
+    calls("%a = load atomic i32, ptr %p seq_cst, align 2", "__atomic_load");
+    calls("%a = atomicrmw uinc_wrap ptr %p, i32 1 seq_cst, align 4", "__ryvex_atomic_cas_4");
+}
+
+/// The intrinsics of funnel shifts, extremes and comparisons on integers of
+/// two words, and the hint of a loop that waits, as rustc writes them.
+#[test]
+fn intrinsics_on_integers_of_two_words() {
+    let run = |call: &str, word: u32| {
+        let text = format!(
+            "declare void @llvm.x86.sse2.pause()\n\
+             define i64 @f(i128 %x, i128 %y, i128 %n) noinline {{\n  \
+             call void @llvm.x86.sse2.pause()\n  {call}\n  %s = lshr i128 %r, {}\n  \
+             %t = trunc i128 %s to i64\n  %u = and i64 %t, 4294967295\n  ret i64 %u\n}}\n\
+             define i64 @main() {{\n  %r = call i64 @f(i128 {X}, i128 {Y}, i128 197)\n  ret i64 %r\n}}\n",
+            32 * word
+        );
+        run(&text).1 as u32
+    };
+    const X: i128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    const Y: i128 = -0x0f1e_2d3c_4b5a_6978_8796_a5b4_c3d2_e1f0;
+    // 197 is 69 modulo 128.
+    let left = (X << 69) | (Y as u128 >> 59) as i128;
+    let right = (X << 59) | (Y as u128 >> 69) as i128;
+    let two = |name: &str| format!("%r = call i128 @llvm.{name}.i128(i128 %x, i128 %y)");
+    let three = |name: &str, n: &str| format!("%r = call i128 @llvm.{name}.i128(i128 %x, i128 %y, i128 {n})");
+    for (call, want) in [
+        (three("fshl", "%n"), left),
+        (three("fshr", "%n"), right),
+        (three("fshl", "128"), X),
+        (three("fshr", "0"), Y),
+        (two("smax"), X),
+        (two("smin"), Y),
+        (two("umax"), Y),
+        (two("umin"), X),
+        ("%r = call i128 @llvm.scmp.i128.i128(i128 %x, i128 %y)".into(), 1),
+        ("%r = call i128 @llvm.ucmp.i128.i128(i128 %x, i128 %y)".into(), -1),
+        ("%r = call i128 @llvm.scmp.i128.i128(i128 %x, i128 %x)".into(), 0),
+    ] {
+        for word in 0..4 {
+            assert_eq!(run(&call, word), (want >> (32 * word)) as u32, "{call}, word {word}");
+        }
+    }
+}
+
+/// The code clang writes for the address of a virtual function in the ABI
+/// of Microsoft, which gives on the arguments it does not know.
+#[test]
+fn variable_arguments_given_on_are_refused() {
+    let e = error(
+        "define void @f(ptr %this, ...) {\n  %v = load ptr, ptr %this\n  \
+         musttail call void (ptr, ...) %v(ptr %this, ...)\n  ret void\n}\n",
+    );
+    assert_eq!(e.line, 3);
+    assert!(e.message.contains("gives the variable arguments of its function"), "{}", e.message);
+}
+
+/// An intrinsic without an argument that RYVEX does not have is refused by
+/// its name.
+#[test]
+fn an_intrinsic_without_an_argument_is_refused_by_its_name() {
+    let e = error("define i64 @f() {\n  %r = call i64 @llvm.x86.rdtsc()\n  ret i64 %r\n}\n");
+    assert!(e.message.contains("the intrinsic @llvm.x86.rdtsc is not supported"), "{}", e.message);
 }

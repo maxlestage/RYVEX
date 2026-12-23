@@ -4,6 +4,8 @@
 //! `.jar`), compiled ahead of time: check, interpret, run in the JIT, compile
 //! to executables and objects.
 
+use crate::driver::Output;
+use ryvex_codegen::pic::Model;
 use ryvex_codegen::{Arch, Os, Target};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,7 +18,7 @@ rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. A module is built for the target its
 triple names, whose calling conventions it follows: Linux on every
 architecture below but wasm32 (ppc64 in the ELFv2 convention, or in ELFv1,
-as objects for GNU ld, when its data layout says so; i686, riscv32 and
+linked by GNU ld, when its data layout says so; i686, riscv32 and
 armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
 x86-64 and ARM64 (the triples of MSVC and of MinGW), macOS on both of
 its architectures, and Android on aarch64, x86_64, riscv64, armv7
@@ -40,8 +42,15 @@ PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, for macOS on x86-64
 and arm64 (the tables of clang: __compact_unwind, __gcc_except_tab, with
 the personality from libc++), and for Windows on x86-64 and ARM64 with
 the triples of MinGW; they are refused elsewhere (Rust: -C panic=abort),
-as are the 80-bit long double of x86-64 and the exceptions of the
-Microsoft C++ library. A Windows program that unwinds or uses the C++
+as are the exceptions of the Microsoft C++ library (its classes with RTTI
+are compiled). The 80-bit long double of x86-64 and i686 is compiled for
+Linux, and refused elsewhere, as is the 128-bit one of LLVM IR. Inline
+assembly is refused, but for that of the headers of C and C++: barriers,
+pause, mfence, int3, cpuid, xgetbv, rdtsc and rdtscp; so is that of a module
+that does more than to say a symbol is global, weak, hidden or protected.
+The atomic operations on 16 bytes, but on AArch64 and on x86-64 with -mcx16,
+and those at an address that is not aligned are calls of libatomic, as with
+clang: a program that has them is linked with -latomic. A Windows program that unwinds or uses the C++
 library (and any Windows program of LLVM IR with --mingw ROOT) is linked by
 RYVEX with the run-time of a toolchain of MinGW-w64, statically, as
 clang++ -static links it: crt2.o, crtbegin.o, the program, libstdc++ (GCC's
@@ -151,8 +160,10 @@ Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
                    i686 (32-bit x86, ELF32), riscv32 (RV32IMAFD, ELF32), armv7 (ARMv7-A,
-                   VFPv3-D16, hard float, ELF32): files of the RYVEX IR, and of LLVM IR
-                   as objects (--object), C through ryvex cc; wasm32;
+                   VFPv3-D16, hard float, ELF32): files of the RYVEX IR, and of LLVM IR,
+                   linked for another architecture than this host's as ryvex cc links
+                   (ld.lld or the GNU ld of the target, with the C library under
+                   RYVEX_CROSS_ROOT) or written as objects (--object); wasm32;
                    or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
@@ -161,8 +172,8 @@ Options of build:
                    x86_64-unknown-freebsd15.1, aarch64-freebsd15, riscv64-freebsd15
                    (FreeBSD: linked by ld.lld with its base system);
                    ppc64-elfv1 (or powerpc64-linux-gnu, as clang reads it): big-endian
-                   PowerPC64 in the ELFv1 of glibc, objects only (--object), linked by
-                   GNU ld; ppc64 is ELFv2 (musl), which RYVEX links itself;
+                   PowerPC64 in the ELFv1 of glibc, LLVM IR and objects (--object) only,
+                   linked by GNU ld; ppc64 is ELFv2 (musl), which RYVEX links itself;
                    compiler triples such as arm64-apple-macosx14.0 are read too.
                    LLVM IR is built for the target of its triple; a big-endian
                    PowerPC64 module whose data layout has Fi64 (clang's
@@ -174,6 +185,15 @@ Options of build:
                    `finally NAME...`, the passes run once on each function at the end,
                    for the module, then `function NAME` and its own `rounds` and `passes`)
   --object         write a relocatable object for a system linker
+  -fPIC, -fPIE, -fno-pic
+                   Linux, objects (--object) and what the system links: code for a
+                   shared library, for an executable of any position, or for a fixed
+                   address (as ryvex cc --help says); without them, as LLVM IR says (its
+                   flags \"PIC Level\" and \"PIE Level\", as clang -fPIC and -fPIE
+                   write them), else for a fixed address
+  -shared, -pie, -no-pie
+                   Linux: link a shared library, an executable of any position or one of
+                   a fixed address with the system C compiler (-fPIC and -fPIE implied)
   --mingw ROOT     Windows: link with the toolchain of MinGW-w64 under ROOT (above)
   -march=CPU, -msse4.1, -msse4.2, -mavx, -mavx2, -mno-...
                    x86-64: the extensions the vectors of 16 bytes may use (as ryvex cc
@@ -758,6 +778,10 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // -fno-omit-frame-pointer, -fomit-frame-pointer: rbp as the frame
     // pointer on x86-64.
     let mut frame_option: Option<bool> = None;
+    // -fPIC, -fPIE, -fno-pic: how the code reaches the symbols; -shared,
+    // -pie, -no-pie: what is linked.
+    let mut model_option: Option<Model> = None;
+    let mut output = Output::Executable;
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
@@ -765,6 +789,12 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             "-mno-stackrealign" => realign_option = Some(false),
             "-fno-omit-frame-pointer" => frame_option = Some(true),
             "-fomit-frame-pointer" => frame_option = Some(false),
+            "-fPIC" | "-fpic" => model_option = Some(Model::Pic),
+            "-fPIE" | "-fpie" => model_option = Some(Model::Pie),
+            "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" => model_option = Some(Model::Static),
+            "-shared" => output = Output::Shared,
+            "-pie" => output = Output::Pie,
+            "-no-pie" => output = Output::Executable,
             "-mthumb" => thumb_option = Some(true),
             "-marm" => thumb_option = Some(false),
             _ if a.starts_with("-march=") || ryvex_codegen::cpu::Features::BASELINE.option(&a).is_some() => {
@@ -798,6 +828,30 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let (arch, os) = (target.arch, target.os);
     let linux = os.elf() || arch == ryvex_codegen::Arch::Wasm32;
+    // What the system links: a program with a C library, or what only its
+    // linkers make.
+    let system_link = !object
+        && arch != ryvex_codegen::Arch::Wasm32
+        && (is_llvm(file) || target.is_freebsd() || output != Output::Executable);
+    if output != Output::Executable {
+        if object {
+            return Err(format!("{}: --object writes an object: -fPIC makes one for it", output.flag()));
+        }
+        if !os.elf() || arch == ryvex_codegen::Arch::Wasm32 {
+            return Err(format!(
+                "{}: RYVEX makes position-independent code for Linux, FreeBSD and Android, not for {}",
+                output.flag(),
+                target.name()
+            ));
+        }
+        if !is_llvm(file) && !file.ends_with(".ry-ir") {
+            return Err(format!("{}: for files of the RYVEX IR and of LLVM IR, not for {file}", output.flag()));
+        }
+        if debug {
+            return Err(format!("{}: -g is for executables of fixed address", output.flag()));
+        }
+        crate::linkopt::refuse(&link, &format!("{} is linked by the linker of the system", output.flag()))?;
+    }
     if mingw_root.is_some() && (os != ryvex_codegen::Os::Windows || !is_llvm(file) || object) {
         return Err(format!(
             "--mingw names the toolchain a Windows executable of LLVM IR is linked with: not for {}",
@@ -821,7 +875,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // of LLVM IR.
     let mut variadic = vec![];
     // The symbols LLVM IR says are hidden.
-    let mut hidden = vec![];
+    let (mut hidden, mut protected) = (vec![], vec![]);
+    // How LLVM IR says its code is to reach the symbols.
+    let mut model = Model::Static;
     if arch != ryvex_codegen::Arch::Wasm32 {
         refuse_import(file, arch)?;
     }
@@ -842,7 +898,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     } else if is_llvm(file) {
         let imported = read_llvm(file, target)?;
         variadic = imported.variadic;
-        hidden = imported.hidden;
+        (hidden, protected) = (imported.hidden, imported.protected);
+        // The programs of Swift are linked at a fixed address.
+        if !imported.module.functions.iter().any(|f| f.uses_swift()) {
+            model = imported.model;
+        }
         if cpu_options.is_empty() {
             cpu = imported.cpu;
         }
@@ -864,11 +924,22 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let _android = target.is_android().then(|| ryvex_codegen::opt_goal::scoped(None));
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
     let _thumb = ryvex_codegen::thumb::scoped(thumb && arch == ryvex_codegen::Arch::Armv7);
-    let position = ryvex_codegen::pic::current();
-    let _position = crate::cc::Positioned::new(ryvex_codegen::pic::Position {
-        hidden: hidden.into_iter().collect(),
-        ..(*position).clone()
-    });
+    // Position-independent code as the options say, else as LLVM IR says
+    // ("PIC Level", "PIE Level"), and what -shared and -pie need at the
+    // least. The executables RYVEX links itself have a fixed address.
+    let model = match (model_option.unwrap_or(model), output) {
+        _ if !os.elf() || !(object || system_link) => Model::Static,
+        (Model::Pic, _) | (_, Output::Shared) => Model::Pic,
+        (Model::Pie, _) | (_, Output::Pie) => Model::Pie,
+        // As ryvex cc compiles for the C library of MIPS64.
+        _ if system_link && matches!(arch, ryvex_codegen::Arch::Mips64 | ryvex_codegen::Arch::Mips64el) => Model::Pie,
+        _ => Model::Static,
+    };
+    let position = ryvex_codegen::pic::Position {
+        protected: protected.into_iter().collect(),
+        ..ryvex_codegen::pic::Position::new(model, hidden)
+    };
+    let _position = crate::cc::Positioned::new(crate::cc::for_the_system(position, target));
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && arch == ryvex_codegen::Arch::X86_64);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
@@ -914,7 +985,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     // The executables of FreeBSD are linked with its C library, which their
     // requests to the system call: from the IR as from LLVM IR.
-    if (is_llvm(file) || target.is_freebsd()) && !object && arch != ryvex_codegen::Arch::Wasm32 {
+    if system_link {
         if debug && target.is_freebsd() {
             return Err("-g is for Linux executables of the ELF targets, not those of FreeBSD: build an object".into());
         }
@@ -956,11 +1027,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }.to_string()
         } else {
-            incremental.run(|| link_with_cc(&m, target, &out, "--object"))?;
+            incremental.run(|| link_module(&m, target, output, &out, "--object", &[]))?;
             if target.is_android() {
                 "the ld.lld of the NDK"
             } else if target.is_freebsd() {
                 "ld.lld, with the base system of FreeBSD"
+            } else if crate::crosslink::applies(target) {
+                "a cross linker"
             } else if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
@@ -1132,22 +1205,7 @@ fn uses_cxx(m: &ryvex_ir::Module) -> bool {
     }) || m.data.iter().any(|d| d.relocs.iter().any(|r| runtime(&r.symbol)))
 }
 
-/// Compiles to an object and links it with the system C compiler, as a
-/// program from an LLVM front-end expects (libc, libm, its start files); with
-/// the C++ compiler (`c++`, or the one `CXX` names) when the module needs
-/// the C++ runtime. The object is written in a directory destroyed at the end.
-/// `object_option` is the option of the command that writes an object
-/// instead, named when this host cannot link for the target.
-pub(crate) fn link_with_cc(
-    m: &ryvex_ir::Module,
-    target: Target,
-    out: &Path,
-    object_option: &str,
-) -> Result<(), String> {
-    link_with_cc_flags(m, target, out, object_option, &[])
-}
-
-/// [`link_with_cc`], with more options for the system's compiler.
+/// [`link_module`], for an executable of fixed address.
 pub(crate) fn link_with_cc_flags(
     m: &ryvex_ir::Module,
     target: Target,
@@ -1155,12 +1213,39 @@ pub(crate) fn link_with_cc_flags(
     object_option: &str,
     extra: &[&str],
 ) -> Result<(), String> {
-    let arch = target.arch;
+    link_module(m, target, Output::Executable, out, object_option, extra)
+}
+
+/// Compiles to an object and links it with the system C compiler, as a
+/// program from an LLVM front-end expects (libc, libm, its start files); with
+/// the C++ compiler (`c++`, or the one `CXX` names) when the module needs
+/// the C++ runtime; into an executable of fixed address, one of position or
+/// a shared library. For the Linux of another architecture, RYVEX runs the
+/// linker itself, with the C library of the target
+/// ([`crate::crosslink`]). The object is written in a directory destroyed at
+/// the end. `object_option` is the option of the command that writes an
+/// object instead, named when this host cannot link for the target; `extra`
+/// are more options for the system's compiler.
+fn link_module(
+    m: &ryvex_ir::Module,
+    target: Target,
+    output: Output,
+    out: &Path,
+    object_option: &str,
+    extra: &[&str],
+) -> Result<(), String> {
     // Android: the linker of its NDK, with bionic; FreeBSD: ld.lld, with
-    // its base system (C only: their C++ runtimes are not linked).
-    if target.is_android() || target.is_freebsd() {
+    // its base system; another architecture of Linux, with its C library (C
+    // only: their C++ runtimes are not linked).
+    if crate::crosslink::applies(target) {
         if uses_cxx(m) || m.functions.iter().any(|f| f.uses_swift()) {
-            let cxx = if target.is_android() { "the clang++ of the NDK" } else { "the clang++ of FreeBSD" };
+            let cxx = if target.is_android() {
+                "the clang++ of the NDK"
+            } else if target.is_freebsd() {
+                "the clang++ of FreeBSD"
+            } else {
+                "a C++ compiler that links for it"
+            };
             return Err(format!(
                 "the module uses the C++ or Swift runtime, which RYVEX does not link for {}: use {object_option} \
                  and {cxx}",
@@ -1169,29 +1254,25 @@ pub(crate) fn link_with_cc_flags(
         }
         let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
         let options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-        return crate::crosslink::link_objects(
-            target,
-            crate::driver::Output::Executable,
-            &[bytes],
-            &options,
-            out,
-            None,
-        );
-    }
-    if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
-        let linker = if target.abi == ryvex_codegen::Abi::Elfv1 { "GNU ld" } else { "a cross linker" };
-        return Err(format!("this host cannot link {} executables: use {object_option} and {linker}", target.name()));
+        return crate::crosslink::link_objects(target, output, &[bytes], &options, out, None);
     }
     let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
     // A Swift program needs the Swift runtime and its start files: the
     // Swift compiler links it.
     let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
+        if output != Output::Executable {
+            return Err(format!(
+                "{}: a module of Swift is linked into an executable of fixed address only (use {object_option} and \
+                 swiftc)",
+                output.flag()
+            ));
+        }
         (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
     } else if uses_cxx(m) {
-        (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &["-no-pie", "-lm"])
+        (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &[output.flag(), "-lm"])
     } else {
         // CC, unless it is RYVEX (`make CC="ryvex cc"` puts it there).
-        (crate::driver::system_cc(), &["-no-pie", "-lm"])
+        (crate::driver::system_cc(), &[output.flag(), "-lm"])
     };
     let flags: Vec<&str> = extra.iter().chain(flags).copied().collect();
     link_objects(&[bytes], &cc, &flags, out)

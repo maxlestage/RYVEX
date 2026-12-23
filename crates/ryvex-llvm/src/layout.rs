@@ -44,6 +44,9 @@ pub struct Layout<'m> {
     /// The alignment of the integers of 33 to 64 bits, and of `double`.
     i64_align: u64,
     f64_align: u64,
+    /// Whether `x86_fp80` is computed with the functions of
+    /// [`ryvex_codegen::x87`]: on x86-64 and i686, for Linux and FreeBSD.
+    x87: bool,
 }
 
 /// The RYVEX integer that holds an integer of `bits` bits.
@@ -111,7 +114,8 @@ impl<'m> Layout<'m> {
                 i128_align = 8;
             }
         }
-        Ok(Layout { types, arch, abi, order, i128_align, vector_align, ptr_bytes, i64_align, f64_align })
+        let x87 = matches!(arch, Arch::X86_64 | Arch::I686) && target.os.elf() && !target.is_android();
+        Ok(Layout { types, arch, abi, order, i128_align, vector_align, ptr_bytes, i64_align, f64_align, x87 })
     }
 
     /// The type itself, or the body of a named structure.
@@ -141,6 +145,8 @@ impl<'m> Layout<'m> {
             Ty::Float => 4,
             Ty::Double => self.f64_align,
             Ty::Ptr => self.ptr_bytes,
+            // `f80:128`, or `f80:32` on i686.
+            Ty::X86Fp80 if self.arch == Arch::I686 => 4,
             Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128 => 16,
             Ty::Array(_, e) => self.align(e)?,
             Ty::Vector(n, e) => self.vector_bytes(*n, e)?.next_power_of_two().clamp(1, self.vector_align.max(1)),
@@ -163,6 +169,7 @@ impl<'m> Layout<'m> {
             Ty::Vector(n, e) => self.vector_bytes(*n, e)?.next_multiple_of(self.align(ty)?),
             Ty::Struct(fields, packed) => self.offsets(fields, *packed)?.1,
             Ty::Double => 8,
+            Ty::X86Fp80 => 10u64.next_multiple_of(self.align(ty)?),
             _ => self.align(ty)?,
         })
     }
@@ -192,10 +199,11 @@ impl<'m> Layout<'m> {
     }
 
     /// The bytes a store of the type writes: the size without the padding of
-    /// an integer of an odd width.
+    /// an integer of an odd width, or of an `x86_fp80`.
     pub fn store_size(&self, ty: &Ty) -> Result<u64, Error> {
         match self.resolve(ty)? {
             Ty::Int(b) => Ok((*b as u64).div_ceil(8)),
+            Ty::X86Fp80 => Ok(10),
             _ => self.size(ty),
         }
     }
@@ -285,6 +293,12 @@ impl<'m> Layout<'m> {
                     self.add_leaves(f, base + o, out)?;
                 }
             }
+            // The bits of the significand, then those of the sign and the
+            // exponent.
+            Ty::X86Fp80 if self.x87 => self.add_leaves(&Ty::Int(80), base, out)?,
+            t @ Ty::Vector(_, e) if *self.resolve(e)? == Ty::X86Fp80 => {
+                return Err(Error::new(0, format!("values of type {} are not supported", show(t))));
+            }
             Ty::Array(n, e) | Ty::Vector(n, e) => {
                 if *n as usize > MAX_LEAVES {
                     return Err(Error::new(0, format!("a value with more than {MAX_LEAVES} scalars")));
@@ -304,7 +318,8 @@ impl<'m> Layout<'m> {
 }
 
 /// Why a float wider than 64 bits is refused: the `long double` of C for
-/// most targets, which RYVEX has no arithmetic for.
+/// most targets, which the import has no arithmetic for but on x86-64 and
+/// i686 ([`Layout::leaves`]).
 pub fn wide_float(ty: &Ty) -> Option<String> {
     matches!(ty, Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128).then(|| {
         format!("{} (the `long double` of C for this target) is not supported: floats have 32 or 64 bits", show(ty))

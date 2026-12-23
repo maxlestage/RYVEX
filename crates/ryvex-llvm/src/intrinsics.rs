@@ -64,7 +64,7 @@ impl Fx<'_, '_> {
         self.operand(&a.ty, &a.value)
     }
 
-    fn arg1(&mut self, a: &Arg) -> Result<Value, Error> {
+    pub(crate) fn arg1(&mut self, a: &Arg) -> Result<Value, Error> {
         let v = self.arg(a)?;
         match v.as_slice() {
             [x] => Ok(*x),
@@ -103,6 +103,40 @@ impl Fx<'_, '_> {
                 }
                 return self.arg(a(0)?);
             }
+            // The hint of a loop that waits (`std::hint::spin_loop` of Rust):
+            // nothing to do, as for the one of inline assembly.
+            "x86" if name == "llvm.x86.sse2.pause" => return Ok(vec![]),
+            // The signs of the elements of a vector, as bits: what the hash
+            // tables of C++ and Rust look at (`_mm_movemask_epi8`). clang
+            // writes them so when it does not optimize, and as a comparison
+            // when it does.
+            "x86"
+                if matches!(
+                    &parts[1..],
+                    ["sse2" | "avx2", "pmovmskb", ..] | ["sse" | "sse2" | "avx", "movmsk", ..]
+                ) =>
+            {
+                let arg = a(0)?;
+                let v = self.arg(arg)?;
+                let Ty::Vector(n, of) = self.lay().resolve(&arg.ty)?.clone() else {
+                    return err(format!("@{name} of what is not a vector"));
+                };
+                let bits = match self.lay().resolve(&of)? {
+                    Ty::Double => 64,
+                    Ty::Float => 32,
+                    _ => 8,
+                };
+                let ints = Ty::Vector(n, Box::new(Ty::Int(bits)));
+                let v = match self.vector_convert("bitcast", &arg.ty, &v, &ints) {
+                    Some(v) => v,
+                    None => self.convert("bitcast", &arg.ty, v, &ints)?,
+                };
+                let zeros = self.operand(&ints, &Operand::Const(Const::Zero))?;
+                let signs = self.icmp_op("slt", &ints, v, zeros)?;
+                let all = Ty::Int(n as u32);
+                let mask = self.convert("bitcast", &Ty::Vector(n, Box::new(Ty::Int(1))), signs, &all)?;
+                return self.convert("zext", &all, mask, ret);
+            }
             // The number a `landingpad` gives for a type it catches.
             "eh" if two == "eh.typeid" => {
                 let Operand::Const(Const::Global(n)) = &a(0)?.value else {
@@ -124,6 +158,10 @@ impl Fx<'_, '_> {
                 return Ok(vec![self.iconst(t, if min { 0 } else { u64::MAX })]);
             }
             "memcpy" | "memmove" | "memset" => return self.mem(base, args).map(|_| vec![]),
+            "debugtrap" if self.cx.x86_insts => {
+                self.breakpoint();
+                return Ok(vec![]);
+            }
             "trap" | "debugtrap" | "ubsantrap" => {
                 self.trap();
                 return Ok(vec![]);
@@ -158,9 +196,35 @@ impl Fx<'_, '_> {
             }
             _ => {}
         }
-        let ty = &a(0)?.ty;
-        const ON_I128: [&str; 12] =
-            ["abs", "sadd", "uadd", "ssub", "usub", "smul", "umul", "ctpop", "ctlz", "cttz", "bswap", "bitreverse"];
+        // Those above are all that have no argument.
+        let Some(ty) = args.first().map(|a| &a.ty) else {
+            return err(format!("the intrinsic @{name} is not supported"));
+        };
+        if self.is_fp80(ty) || self.is_fp80(ret) {
+            return self.x87_intrinsic(name, ret, args);
+        }
+        const ON_I128: [&str; 20] = [
+            "abs",
+            "fshl",
+            "fshr",
+            "sadd",
+            "uadd",
+            "ssub",
+            "usub",
+            "smul",
+            "umul",
+            "ctpop",
+            "ctlz",
+            "cttz",
+            "bswap",
+            "bitreverse",
+            "smax",
+            "smin",
+            "umax",
+            "umin",
+            "scmp",
+            "ucmp",
+        ];
         if self.is_i128(ty) && !ON_I128.contains(&base) {
             return err(format!("the intrinsic @{name} on i128 is not supported"));
         }
@@ -199,7 +263,9 @@ impl Fx<'_, '_> {
                     _ => "ult",
                 };
                 let c = self.icmp_op(cond, ty, x.clone(), y.clone())?;
-                Ok((0..x.len()).map(|i| self.select(c[i], x[i], y[i])).collect())
+                // One comparison for the two words of an integer wider than
+                // 64 bits.
+                Ok((0..x.len()).map(|i| self.select(c[i.min(c.len() - 1)], x[i], y[i])).collect())
             }
             "scmp" | "ucmp" => {
                 let x = self.arg(a(0)?)?;
@@ -207,6 +273,13 @@ impl Fx<'_, '_> {
                 let (lt, gt) = if base == "scmp" { ("slt", "sgt") } else { ("ult", "ugt") };
                 let l = self.icmp_op(lt, ty, x.clone(), y.clone())?;
                 let g = self.icmp_op(gt, ty, x, y)?;
+                if self.is_i128(ret) {
+                    // -1, 0 or 1 in the low word, and its sign in the other.
+                    let (minus, zero) = (self.iconst(Type::I64, u64::MAX), self.iconst(Type::I64, 0));
+                    let one = self.iconst(Type::I64, 1);
+                    let lo = self.select(g[0], one, zero);
+                    return Ok(vec![self.select(l[0], minus, lo), self.select(l[0], minus, zero)]);
+                }
                 let rt = self.scalar(ret)?;
                 let Sc::Int(rbits) = rt else { return err("scmp of a float result") };
                 let mut out = vec![];
@@ -368,6 +441,27 @@ impl Fx<'_, '_> {
                 fracs.extend(ints);
                 Ok(fracs)
             }
+            // The fraction and the exponent, which the library writes.
+            "frexp" if self.lanes(ty)?.0 == 1 && name.ends_with(".i32") => {
+                let x = self.arg1(a(0)?)?;
+                let t = self.ty(x);
+                let to = self.slot(4, 4)?;
+                let f = if t == Type::F32 { "frexpf" } else { "frexp" };
+                let fraction = self.push(Inst::Call(f.into(), vec![x, to], false), Some(t));
+                Ok(vec![fraction, self.load(Type::I32, to, 0)])
+            }
+            "sincos" => {
+                let x = self.arg(a(0)?)?;
+                let mut out = vec![];
+                for f in ["sin", "cos"] {
+                    for &v in &x {
+                        let t = self.ty(v);
+                        let f = if t == Type::F32 { format!("{f}f") } else { f.into() };
+                        out.push(self.push(Inst::Call(f, vec![v], false), Some(t)));
+                    }
+                }
+                Ok(out)
+            }
             "minimum" | "maximum" => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
@@ -435,6 +529,24 @@ impl Fx<'_, '_> {
                     });
                 }
                 Ok(out)
+            }
+            "fshl" | "fshr" if self.is_i128(ty) => {
+                let x = self.arg(a(0)?)?;
+                let y = self.arg(a(1)?)?;
+                let z = self.arg(a(2)?)?;
+                // The words shifted by n and, on the other side, by 1 then
+                // by 127 - n, which is a shift of 128 when n is 0.
+                let n = self.bin_k(BinOp::And, z[0], 127);
+                let rest = self.bin_k(BinOp::Xor, n, 127);
+                let (n, rest, one) = ([n, n], [rest, rest], self.iconst(Type::I64, 1));
+                let (a, b) = if base == "fshl" {
+                    let once = self.i128_bin("lshr", &y, &[one, one])?;
+                    (self.i128_bin("shl", &x, &n)?, self.i128_bin("lshr", &once, &rest)?)
+                } else {
+                    let once = self.i128_bin("shl", &x, &[one, one])?;
+                    (self.i128_bin("shl", &once, &rest)?, self.i128_bin("lshr", &y, &n)?)
+                };
+                self.i128_bin("or", &a, &b)
             }
             "fshl" | "fshr" => {
                 let x = self.arg(a(0)?)?;
@@ -557,7 +669,7 @@ impl Fx<'_, '_> {
 
     /// `llvm.maxnum` (`max`) or `llvm.minnum` of two floats (see
     /// [`Fx::intrinsic`]).
-    fn minmax(&mut self, max: bool, x: Value, y: Value) -> Value {
+    pub(crate) fn minmax(&mut self, max: bool, x: Value, y: Value) -> Value {
         let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, y, x);
         let m = self.select(c, y, x);
         let nan = self.fcmp(FCond::Ne, x, x);
@@ -566,7 +678,7 @@ impl Fx<'_, '_> {
 
     /// `llvm.maximum` (`max`) or `llvm.minimum` of two floats: a NaN when
     /// one is, and of two zeros -0 the smaller.
-    fn minimum(&mut self, max: bool, x: Value, y: Value) -> Value {
+    pub(crate) fn minimum(&mut self, max: bool, x: Value, y: Value) -> Value {
         let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, x, y);
         // `y` when it is a NaN.
         let m = self.select(c, x, y);

@@ -243,6 +243,7 @@ pub enum Pass {
     FloatAsInt(Type),
     /// A variadic value passed as the 8-byte words of its `size` bytes of
     /// memory; with `stack`, they must go to the stack.
+    /// An `x86_fp80` of x86-64 System V is one of 16 bytes, named or not.
     Words { size: u64, stack: bool },
     /// A variadic scalar that takes 8 bytes of the stack (Apple Silicon),
     /// widened to this type; with `stack`, it must be put there here.
@@ -588,6 +589,11 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         });
     }
     let ty = lay.resolve(ty)?;
+    if *ty == Ty::X86Fp80 && abi == Abi::SysV {
+        // Refused where nothing computes it.
+        lay.leaves(ty)?;
+        return Ok(Pass::Words { size: 16, stack: true });
+    }
     // A variable one is passed as a named one on x86-64 (Windows: by the
     // address of a copy, which its backend makes) and on AArch64 Linux.
     let vector = match variadic {
@@ -833,7 +839,7 @@ pub struct Settled {
 /// x86-64 System V: puts whole on the stack the `i128` that finds less than
 /// two integer registers left, which later integers may still take, and
 /// aligns there the `i128` and the structures in memory (`byval`), with
-/// words before them. A structure aligned to more than 16 bytes is at the
+/// words before them, as an `x86_fp80`. A structure aligned to more than 16 bytes is at the
 /// offset the convention gives it; its address is then so aligned if the
 /// caller aligned its arguments, which RYVEX does not: `caller` refuses it.
 pub fn settle_sysv(lay: &Layout, types: &[&Ty], passes: &mut [Pass], caller: bool) -> Result<(), Error> {
@@ -856,6 +862,7 @@ pub fn settle_sysv(lay: &Layout, types: &[&Ty], passes: &mut [Pass], caller: boo
                 *pass = Pass::Stack(Box::new(pass.clone()));
                 align = 16;
             }
+            Pass::Words { .. } if *lay.resolve(ty)? == Ty::X86Fp80 => align = 16,
             _ => {}
         }
         let to = stack.next_multiple_of(align);
@@ -1218,6 +1225,38 @@ pub enum RetForm {
     /// AArch64: a vector of 8 bytes in d0, or the vectors of a homogeneous
     /// aggregate from v0 on (see [`neon`]).
     Neon,
+    /// x86-64 System V and i686: an `x86_fp80`, in st0 (see
+    /// [`crate::x87`]): no result of the IR.
+    X87,
+}
+
+/// Whether a result has an `x86_fp80` in it; an error unless it is one: the
+/// convention returns two in st0 and st1.
+pub fn in_st0(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+    fn has(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+        Ok(match lay.resolve(ty)? {
+            Ty::X86Fp80 => true,
+            Ty::Array(_, e) | Ty::Vector(_, e) => has(lay, e)?,
+            Ty::Struct(fields, _) => {
+                for f in fields {
+                    if has(lay, f)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            _ => false,
+        })
+    }
+    let whole = *lay.resolve(ty)? == Ty::X86Fp80;
+    if !whole && has(lay, ty)? {
+        return Err(Error::new(0, format!("a result of type {} is not supported", show(ty))));
+    }
+    if whole {
+        // Refused where nothing computes it.
+        lay.leaves(ty)?;
+    }
+    Ok(whole)
 }
 
 /// Windows on x86-64: the registers of SSE a vector of more than one
@@ -1250,6 +1289,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     let abi = lay.abi;
     if abi.words32() {
         return crate::abi32::ret_form(lay, ty, attrs, false);
+    }
+    if *ty != Ty::Void && in_st0(lay, ty)? {
+        return Ok(Some(RetForm::X87));
     }
     if *ty != Ty::Void && !float_pairs(lay, ty)?.is_empty() {
         return Ok(Some(RetForm::FloatVectors));
@@ -1291,7 +1333,7 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
 /// The results of a function returning `ty`, in the form `form`: the first,
 /// then the others, in the order of [`Layout::wire`].
 pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<Type>, Vec<Type>), Error> {
-    if *ty == Ty::Void {
+    if *ty == Ty::Void || form == Some(RetForm::X87) {
         return Ok((None, vec![]));
     }
     if let Some(RetForm::Widened { to, .. }) = form {

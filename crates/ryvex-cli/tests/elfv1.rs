@@ -116,7 +116,7 @@ impl Cross {
 
     /// What a program prints under qemu-ppc64, and its status.
     fn run(&self, exe: &Path) -> (String, Option<i32>) {
-        let out = Command::new("qemu-ppc64").arg(exe).output().unwrap();
+        let out = Command::new("qemu-ppc64").arg("-L").arg(self.usr.join(TRIPLE)).arg(exe).output().unwrap();
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 
@@ -287,7 +287,8 @@ fn c_and_llvm_ir_are_built_as_objects_of_elfv1_for_gnu_ld() {
     cross.link(&[&dir.path("ll.o")], &dir.path("ll"));
     assert_eq!(cross.run(&dir.path("ll")), (C_OUTPUT.to_string(), Some(19)), "the LLVM IR of clang");
     let (said, ok) = ryvex(&dir, &["ir", "build", "prog.ll", "-o", "ll-exe"]);
-    assert!(!ok && said.contains("--object and GNU ld"), "{said}");
+    assert!(ok && said.contains("(ppc64-elfv1-linux, linked by a cross linker)"), "{said}");
+    assert_eq!(cross.run(&dir.path("ll-exe")), (C_OUTPUT.to_string(), Some(19)), "linked by RYVEX's cross linker");
     // ELFv2: the IR for musl has another data layout (`Fn32`); that of
     // -mabi=elfv2 for the triple of glibc has the same as ELFv1, and is
     // built for ELFv2 with --target ppc64.

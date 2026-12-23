@@ -400,9 +400,25 @@ define i32 @main() {{
         assert_eq!(ryvex(dir, &["run", "m.ll", level]).1, Some(7), "{arch} {level}");
     }
     build(dir, &["m.ll", "--object", "-o", "m.o"]).unwrap();
-    // A program is linked by a cross linker, not by the C compiler of the host.
-    let said = build(dir, &["m.ll", "-o", "m"]).unwrap_err();
-    assert!(said.contains("--object and a cross linker"), "{said}");
+    // A program is linked by a cross linker, not by the C compiler of the
+    // host, with the C library of the target where there is one.
+    match build(dir, &["m.ll", "-o", "m"]) {
+        Ok(said) => {
+            assert!(said.contains("linked by a cross linker"), "{said}");
+            let root = std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into());
+            let (library, qemu) = match arch {
+                "i686" => ("i686-linux-gnu", "qemu-i386"),
+                "armv7" => ("arm-linux-gnueabihf", "qemu-arm"),
+                _ => ("riscv32-linux-gnu", "qemu-riscv32"),
+            };
+            let system = Path::new(&root).join("usr").join(library);
+            match Command::new(qemu).arg("-L").arg(system).arg(dir.join("m")).status() {
+                Ok(status) => assert_eq!(status.code(), Some(7), "{arch}"),
+                Err(e) => eprintln!("{arch}: {qemu}: {e}: not run"),
+            }
+        }
+        Err(said) => assert!(said.contains(&format!("linking for {arch}-linux")), "{said}"),
+    }
     std::fs::write(dir.join("w.wasm"), b"\0asm\x01\0\0\0").unwrap();
     let said = build(dir, &["w.wasm", "--target", arch]).unwrap_err();
     assert!(said.contains(&format!("a WebAssembly module is not imported for {arch}")), "{said}");

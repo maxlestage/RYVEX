@@ -119,6 +119,9 @@ pub struct ParamAttrs {
     pub byval: Option<Ty>,
     /// `sret(T)`: the pointer to the result.
     pub sret: Option<Ty>,
+    /// `elementtype(T)`: what is at the address, for an operand in memory of
+    /// inline assembly.
+    pub elementtype: Option<Ty>,
     pub signext: bool,
     pub zeroext: bool,
     pub inreg: bool,
@@ -392,6 +395,12 @@ pub struct Function {
     pub code_align: u32,
     /// `hidden`: no other program or shared library sees the symbol.
     pub hidden: bool,
+    /// `protected`: others see the symbol, and none takes its place in the
+    /// shared library that defines it.
+    pub protected: bool,
+    /// `dso_local`: the symbol is that of the program or shared library the
+    /// module is a part of.
+    pub dso_local: bool,
     /// The words written after the parameters of a definition (`noinline`,
     /// `sspstrong`...; and the other words there).
     pub attr_words: Vec<String>,
@@ -433,8 +442,14 @@ pub struct Global {
     pub thread_local: bool,
     /// See [`Function::hidden`].
     pub hidden: bool,
+    /// See [`Function::protected`].
+    pub protected: bool,
+    /// See [`Function::dso_local`].
+    pub dso_local: bool,
     /// `dllimport`: a variable of another library of a Windows program.
     pub dllimport: bool,
+    /// `comdat` or `comdat($name)`: the name of its comdat.
+    pub comdat: Option<String>,
     pub line: u32,
 }
 
@@ -446,6 +461,10 @@ pub struct Alias {
     pub aliasee: (Ty, Const),
     /// See [`Function::hidden`].
     pub hidden: bool,
+    /// See [`Function::protected`].
+    pub protected: bool,
+    /// See [`Function::dso_local`].
+    pub dso_local: bool,
     pub line: u32,
 }
 
@@ -458,8 +477,12 @@ pub struct Module {
     pub globals: Vec<Global>,
     pub functions: Vec<Function>,
     pub aliases: Vec<Alias>,
-    /// `module asm` lines, which nothing here can assemble.
+    /// The `module asm` lines, but those that only say something of symbols,
+    /// which the other fields then hold: nothing here can assemble them.
     pub module_asm: Vec<String>,
+    /// The symbols the module asks for by a `.globl` of its assembly and
+    /// does not define, whether it uses them or not.
+    pub asked: Vec<String>,
     /// The attributes `"key"="value"` of each group (`attributes #0 =
     /// {...}`), by its number.
     pub attributes: HashMap<String, Vec<(String, String)>>,
@@ -470,6 +493,9 @@ pub struct Module {
     /// string or an integer, by their names: `("PIC Level", "2")`,
     /// `("stack-protector-guard", "global")`.
     pub flags: Vec<(String, String)>,
+    /// The comdats, with how the linker chooses one of each: `any`,
+    /// `largest`, `exactmatch`, `samesize` or `nodeduplicate`.
+    pub comdats: std::collections::HashMap<String, String>,
 }
 
 impl Module {

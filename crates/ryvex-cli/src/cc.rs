@@ -350,7 +350,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                     unit_model(model, target, &line, with_libc),
                     compiled.hidden(line.hidden_by_default),
                 );
-                let _position = Positioned::new(position);
+                let _position = Positioned::new(for_the_system(position, target));
                 let object = object_of(&compiled, target, &incremental, debug)?;
                 write_assembly(&out, &name, &object, target, opts.opt)?;
             } else {
@@ -366,7 +366,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 unit_model(model, target, &line, system_link || !ryvex_c::is_freestanding(&compiled.module)),
                 compiled.hidden(line.hidden_by_default),
             );
-            let _position = Positioned::new(position);
+            let _position = Positioned::new(for_the_system(position, target));
             if system_link {
                 objects.push(object_of(&compiled, target, &incremental, debug)?);
             } else {
@@ -623,6 +623,17 @@ fn unit_model(
     } else {
         model
     }
+}
+
+/// The position of the code with what the dynamic linker of the target
+/// asks: only that of Android knows the descriptors of the thread-local
+/// variables of RISC-V 64 in every version. The code of an executable has
+/// neither them nor the calls, and stays that of the workers of a
+/// distributed build, which know no position.
+pub(crate) fn for_the_system(position: ryvex_codegen::pic::Position, target: Target) -> ryvex_codegen::pic::Position {
+    let library = position.model == ryvex_codegen::pic::Model::Pic;
+    let tls_get_addr = library && target.arch == Arch::Riscv64 && !target.is_android();
+    ryvex_codegen::pic::Position { tls_get_addr, ..position }
 }
 
 /// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of

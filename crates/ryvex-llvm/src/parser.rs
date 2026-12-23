@@ -314,7 +314,18 @@ impl Parser {
                 }
                 Tok::Global(name) => self.global(name)?,
                 Tok::Meta(name) if !name.is_empty() => self.metadata(name),
-                // source_filename, attributes, comdats, summaries,
+                // `$name = comdat any`: how the linker chooses among the
+                // definitions of several objects.
+                Tok::Comdat(name) => {
+                    self.pos += 1;
+                    self.expect_punct('=')?;
+                    self.expect_ident("comdat")?;
+                    let Tok::Ident(selection) = self.next()? else {
+                        return self.err(format!("${name}: no selection"));
+                    };
+                    self.module.comdats.insert(name, selection);
+                }
+                // source_filename, attributes, summaries,
                 // uselistorder...
                 _ => self.skip_line(),
             }
@@ -481,14 +492,19 @@ impl Parser {
             Tok::HexFloat(s) if s.starts_with('f') => {
                 let bits = u128::from_str_radix(&s[3..], 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
                 match ty {
-                    Ty::Float => Const::Float(f32::from_bits(bits as u32) as f64),
+                    Ty::Float => Const::Float(crate::consts::float_as_double(bits as u32)),
                     Ty::Double => Const::Float(f64::from_bits(bits as u64)),
+                    Ty::X86Fp80 => Const::Int(bits as i128),
                     _ => Const::OtherFloat(s),
                 }
             }
             Tok::HexFloat(s) => {
                 let digits = &s[2..];
-                if digits.starts_with(['K', 'L', 'M', 'H', 'R']) {
+                if let (Some(bits), Ty::X86Fp80) = (digits.strip_prefix('K'), ty) {
+                    // The sign and the exponent, then the significand.
+                    let bits = u128::from_str_radix(bits, 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
+                    Const::Int(bits as i128)
+                } else if digits.starts_with(['K', 'L', 'M', 'H', 'R']) {
                     Const::OtherFloat(s)
                 } else {
                     let bits = u64::from_str_radix(digits, 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
@@ -675,7 +691,7 @@ impl Parser {
                             match w.as_str() {
                                 "byval" => a.byval = Some(ty),
                                 "sret" => a.sret = Some(ty),
-                                "elementtype" => {}
+                                "elementtype" => a.elementtype = Some(ty),
                                 _ => a.unsupported = Some(w.clone()),
                             }
                         }
@@ -715,7 +731,7 @@ impl Parser {
         let mut explicit_external = false;
         let mut thread_local = false;
         let mut dllimport = false;
-        let mut hidden = false;
+        let (mut hidden, mut protected, mut dso_local) = (false, false, false);
         let kind = loop {
             match self.next()? {
                 Tok::Ident(w) => match w.as_str() {
@@ -729,6 +745,8 @@ impl Parser {
                     "addrspace" | "partition" => self.skip_group()?,
                     "dllimport" => dllimport = true,
                     "hidden" => hidden = true,
+                    "protected" => protected = true,
+                    "dso_local" => dso_local = true,
                     w => {
                         if let Some(l) = Linkage::from_name(w) {
                             linkage = l;
@@ -749,13 +767,14 @@ impl Parser {
                     Some(Tok::Ident(w)) if !is_type_word(w) => (Ty::Ptr, self.constant(&Ty::Ptr)?),
                     _ => self.typed_const()?,
                 };
-                self.module.aliases.push(Alias { name, linkage, ty, aliasee, hidden, line });
+                self.module.aliases.push(Alias { name, linkage, ty, aliasee, hidden, protected, dso_local, line });
             }
             _ => {
                 let ty = self.ty()?;
                 let init = if explicit_external { None } else { Some(self.constant(&ty)?) };
                 let mut align = None;
                 let mut section = None;
+                let mut comdat = None;
                 while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
                     if self.eat_ident("align") {
                         align = Some(self.int()? as u64);
@@ -763,6 +782,11 @@ impl Parser {
                         if let Some(Tok::Str(s)) = self.peek() {
                             section = Some(String::from_utf8_lossy(s).into_owned());
                         }
+                    } else if self.eat_ident("comdat") {
+                        comdat = Some(match (self.peek(), self.peek_at(1)) {
+                            (Some(Tok::Punct('(')), Some(Tok::Comdat(c))) => c.clone(),
+                            _ => name.clone(),
+                        });
                     } else {
                         self.pos += 1;
                     }
@@ -777,7 +801,10 @@ impl Parser {
                     section,
                     thread_local,
                     hidden,
+                    protected,
+                    dso_local,
                     dllimport,
+                    comdat,
                     line,
                 });
             }
@@ -874,7 +901,8 @@ impl Parser {
         self.pos += 1;
         // The words before the name.
         let before = self.toks[self.pos..].iter().take_while(|t| t.line == line && !matches!(t.tok, Tok::Global(_)));
-        let hidden = before.clone().any(|t| matches!(&t.tok, Tok::Ident(w) if w == "hidden"));
+        let said = |word: &str| before.clone().any(|t| matches!(&t.tok, Tok::Ident(w) if w == word));
+        let (hidden, protected, dso_local) = (said("hidden"), said("protected"), said("dso_local"));
         let mut linkage = Linkage::External;
         let mut ret_attrs = ParamAttrs::default();
         // Linkage, visibility, calling convention and attributes of the result.
@@ -1001,6 +1029,8 @@ impl Parser {
             section,
             code_align,
             hidden,
+            protected,
+            dso_local,
         });
         Ok(())
     }
@@ -1410,6 +1440,10 @@ impl Parser {
                     self.pos += 1;
                 }
                 args.push(Arg { ty: Ty::Metadata, attrs: ParamAttrs::default(), value: Operand::Metadata });
+            } else if self.peek() == Some(&Tok::Ellipsis) {
+                // `musttail call ... (ptr %this, ...)`: clang writes it for
+                // the address of a virtual function in the ABI of Microsoft.
+                return self.err("a call that gives the variable arguments of its function is not supported");
             } else {
                 let ty = self.ty()?;
                 let attrs = self.attrs()?;

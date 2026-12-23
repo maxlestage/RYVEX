@@ -294,7 +294,7 @@ pub fn write(
         }
         Const::Float(x) => {
             match rty {
-                Ty::Float => lay.order.write((*x as f32).to_bits() as u64, &mut bytes[at..at + 4]),
+                Ty::Float => lay.order.write(float_bits(*x).into(), &mut bytes[at..at + 4]),
                 Ty::Double => lay.order.write(x.to_bits(), &mut bytes[at..at + 8]),
                 t => return Err(Error::new(0, format!("constants of type {} are not supported", show(t)))),
             }
@@ -334,6 +334,13 @@ pub fn write(
         }
         // A relative pointer: the distance from a place of this object, which
         // the relocation counts from the field itself.
+        // Windows: an address relative to the image, as the RTTI of Microsoft
+        // has them.
+        Some(CVal::Diff((symbol, addend), (base, from))) if base == "__ImageBase" && size == 4 => {
+            let addend = addend.wrapping_sub(from);
+            relocs.push(Reloc { offset: at as u32, symbol, addend, form: ryvex_ir::RelocForm::ImageRel32 });
+            Ok(())
+        }
         Some(CVal::Diff((symbol, addend), (base, from))) => {
             if size != 4 || base != own {
                 return Err(Error::new(
@@ -350,4 +357,25 @@ pub fn write(
         }
         None => Err(Error::new(0, format!("unsupported constant in an initializer: {c:?}"))),
     }
+}
+/// The bits of a constant of type `float`, that LLVM writes as a `double`.
+/// Those of a NaN are kept, but for the last ones that the `float` does not
+/// have: a conversion would make a signaling NaN
+/// (`std::numeric_limits<float>::signaling_NaN()`) a quiet one.
+pub fn float_bits(x: f64) -> u32 {
+    if !x.is_nan() {
+        return (x as f32).to_bits();
+    }
+    let bits = x.to_bits();
+    (bits >> 32) as u32 & 0x8000_0000 | 0x7f80_0000 | (bits >> 29) as u32 & 0x7f_ffff
+}
+
+/// The `double` LLVM writes for the bits of a `float`.
+pub fn float_as_double(bits: u32) -> f64 {
+    let x = f32::from_bits(bits);
+    if !x.is_nan() {
+        return x.into();
+    }
+    let bits = u64::from(bits);
+    f64::from_bits((bits & 0x8000_0000) << 32 | 0x7ff << 52 | (bits & 0x7f_ffff) << 29)
 }

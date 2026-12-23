@@ -38,8 +38,9 @@
 //! Linux; [`import_for`] for a system too, and tells what the code
 //! generation for Apple Silicon must know about the calls of the module
 //! ([`Imported::variadic`]). What a target cannot have is refused, and
-//! says so: a float of 80 bits (the `long double` of x86-64 outside the
-//! Microsoft convention), and unwinding on the targets whose backend
+//! says so: a `long double` of 80 bits (`x86_fp80`) elsewhere than on Linux
+//! for x86-64 and i686, where it is computed by x87 as ryvex-c computes it,
+//! one of 128 bits (`fp128`), and unwinding on the targets whose backend
 //! writes no tables for it.
 //!
 //! ```text
@@ -95,17 +96,32 @@
 //! of Swift): its address is that of the definition of another module.
 //! `extern_weak` declarations are the [`ryvex_ir::Module::weak_refs`] of the
 //! module, aliases its [`ryvex_ir::Module::aliases`]. The groups of
-//! `comdat` are not read: the object has one for each symbol that is
-//! `linkonce_odr`, and on Windows `weak_odr`. The section a definition names is kept, and what is
-//! `hidden` is told apart ([`Imported::hidden`]); `dso_local` is not read,
-//! the code of the backends reaches the symbols as its position asks
-//! ([`ryvex_codegen::pic`]). An `ifunc` is refused. The symbols of
+//! `comdat` are not those of the object, which has one for each symbol that
+//! is `linkonce_odr`, and on Windows `weak_odr`. They are read for Windows
+//! where another name than that of the data leads one, as the table of the
+//! virtual functions of a class with RTTI in the ABI of Microsoft (`largest`);
+//! the other choices than `any` are refused there. The section a definition names is kept, and what is
+//! `hidden` or `protected` is told apart ([`Imported::hidden`],
+//! [`Imported::protected`]). The code of the backends reaches the symbols as
+//! its position asks ([`ryvex_codegen::pic`]), which the flags `PIC Level`
+//! and `PIE Level` of the module give ([`Imported::model`]): `dso_local` says
+//! no more, but in a module of `-fsemantic-interposition`, where a
+//! definition without it may be replaced by that of another module of the
+//! running program, and is read as a weak one. An `ifunc` is refused. The symbols of
 //! `llvm.used` and `llvm.compiler.used` are the [`ryvex_ir::Module::used`] of
 //! the module, kept when nothing names them, those of the first by the
-//! linker too.
+//! linker too. Module-level inline assembly is read when it only says
+//! something of symbols (`.globl`, `.weak`, `.hidden`, `.protected`:
+//! `<iostream>` of libstdc++ asks for its initialization so), and refused
+//! otherwise. The inline assembly of a function is refused but for what the
+//! headers of C and C++ have (see the module `asm`).
 //!
 //! Volatile and atomic accesses are calls the optimizer leaves alone, the
-//! atomic ones sequentially consistent (see the module `memory`).
+//! atomic ones sequentially consistent (see the module `memory`). Those of
+//! 16 bytes are instructions on AArch64, and on x86-64 when the module may
+//! use `cmpxchg16b` (`-mcx16`); there without it, on the other targets, and
+//! at an address that is not aligned, they are calls of libatomic, as
+//! clang's are: the program is linked with `-latomic`.
 //!
 //! Values: `i1` is an `i8` holding 0 or 1; integers of other widths up to 64
 //! bits live in the next RYVEX integer, their upper bits cleared; `i128` is a
@@ -119,6 +135,7 @@ pub mod translate;
 
 mod abi;
 mod abi32;
+mod asm;
 mod consts;
 mod contract;
 mod freeze;
@@ -126,9 +143,11 @@ mod intrinsics;
 mod lexer;
 mod masked;
 mod memory;
+mod module_asm;
 mod parser;
 mod ssp;
 mod vectors;
+mod x87;
 
 pub use ryvex_codegen::{Arch, Os, Target};
 
@@ -158,7 +177,9 @@ impl std::error::Error for Error {}
 
 /// Parses the text of a module of LLVM IR.
 pub fn parse(text: &str) -> Result<llvm::Module, Error> {
-    parser::parse(text)
+    let mut m = parser::parse(text)?;
+    module_asm::apply(&mut m);
+    Ok(m)
 }
 
 /// A module imported for a target, and what its code generation must be
@@ -185,6 +206,11 @@ pub struct Imported {
     /// functions with `-fvisibility-inlines-hidden`, of a unit compiled with
     /// `-fvisibility=hidden`), for [`ryvex_codegen::pic::Position::hidden`].
     pub hidden: Vec<String>,
+    /// The symbols the module defines that are `protected`, for
+    /// [`ryvex_codegen::pic::Position::protected`].
+    pub protected: Vec<String>,
+    /// What the code of the module is for, as its flags say ([`model`]).
+    pub model: ryvex_codegen::pic::Model,
     /// Whether a function the module defines asks for a frame pointer
     /// ([`frame_pointer`]).
     pub frame_pointer: bool,
@@ -220,6 +246,8 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         stack_realign: stack_realign(module),
         thumb,
         hidden: hidden(module),
+        protected: protected(module),
+        model: model(module),
         frame_pointer: frame_pointer(module),
     })
 }
@@ -233,6 +261,30 @@ pub fn hidden(module: &llvm::Module) -> Vec<String> {
     let mut out: Vec<String> = functions.chain(globals).chain(aliases).map(|n| consts::symbol(n)).collect();
     out.sort();
     out
+}
+
+/// The symbols a module defines that are `protected`, sorted.
+pub fn protected(module: &llvm::Module) -> Vec<String> {
+    let functions = module.functions.iter().filter(|f| f.protected && !f.is_declaration()).map(|f| &f.name);
+    let globals = module.globals.iter().filter(|g| g.protected && g.init.is_some()).map(|g| &g.name);
+    let aliases = module.aliases.iter().filter(|a| a.protected).map(|a| &a.name);
+    let mut out: Vec<String> = functions.chain(globals).chain(aliases).map(|n| consts::symbol(n)).collect();
+    out.sort();
+    out
+}
+
+/// What the code of a module is for, as its flags say: a shared library
+/// with a `PIC Level` (`-fPIC`), an executable of position with a `PIE
+/// Level` too (`-fPIE`, the default of clang on most systems), an
+/// executable of fixed address without them.
+pub fn model(module: &llvm::Module) -> ryvex_codegen::pic::Model {
+    use ryvex_codegen::pic::Model;
+    let set = |flag: &str| module.flag(flag).is_some_and(|level| level != "0");
+    match (set("PIC Level"), set("PIE Level")) {
+        (_, true) => Model::Pie,
+        (true, false) => Model::Pic,
+        (false, false) => Model::Static,
+    }
 }
 
 /// Whether the module of ARMv7 is Thumb-2 code, as clang `-mthumb` writes
@@ -306,6 +358,12 @@ pub(crate) fn features_of(module: &llvm::Module, f: &llvm::Function) -> ryvex_co
     use ryvex_codegen::cpu::Features;
     let cpu = f.string_attr(module, "target-cpu").and_then(Features::of_cpu).unwrap_or(Features::BASELINE);
     cpu.apply_llvm(f.string_attr(module, "target-features").unwrap_or(""))
+}
+
+/// Whether a function is for processors of x86-64 with `cmpxchg16b`.
+pub(crate) fn has_cx16(module: &llvm::Module, f: &llvm::Function) -> bool {
+    let features = f.string_attr(module, "target-features").unwrap_or("");
+    features.split(',').rfind(|x| x.ends_with("cx16")) == Some("+cx16")
 }
 
 /// Parses and translates: [`parse`], then [`translate_for`].

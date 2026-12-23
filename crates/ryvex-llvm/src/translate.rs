@@ -152,28 +152,6 @@ fn sret_first(abi: Abi, first: Option<&ParamAttrs>, pieces: &[abi::Piece]) -> bo
         && pieces.first().map(|p| p.ty) == Some(Type::Ptr)
 }
 
-/// `__fastfail` for Windows on ARM64 in inline assembly: `brk 0xF003` (or
-/// `brk #0xF003`), its code given in w0 or x0 and nothing else, as the
-/// standard library of Rust writes it (`"brk 0xF003", "{w0},~{cc},~{memory}"`).
-fn is_fastfail(text: &str, constraints: &str, args: &[Arg]) -> bool {
-    let words: Vec<String> = text.split_whitespace().map(|w| w.trim_start_matches('#').to_ascii_lowercase()).collect();
-    let imm = match words.as_slice() {
-        [brk, imm] if brk == "brk" => imm.clone(),
-        _ => return false,
-    };
-    let value = match imm.strip_prefix("0x") {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None => imm.parse().ok(),
-    };
-    let mut parts = constraints.split(',');
-    let input = parts.next().unwrap_or("");
-    value == Some(0xf003)
-        && matches!(input, "{w0}" | "{x0}")
-        && parts.all(|c| c.starts_with("~{"))
-        && args.len() == 1
-        && matches!(args[0].ty, Ty::Int(32 | 64))
-}
-
 /// What every function of a module shares.
 pub struct ModCx<'m> {
     pub m: &'m llvm::Module,
@@ -218,6 +196,9 @@ pub struct ModCx<'m> {
     /// The thread-local variables of the module, those of other modules it
     /// declares too.
     pub thread_locals: std::collections::HashSet<String>,
+    /// Whether the backend has [`ryvex_codegen::x86_insts`]: x86-64 and
+    /// i686 with ELF objects.
+    pub x86_insts: bool,
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
@@ -476,7 +457,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     let lay = Layout::new(&m.types, target, m.datalayout.as_deref())?;
     let abi = lay.abi;
-    let (names, aliases) = other_names(m, &lay)?;
+    let (names, aliases) = other_names(m, &lay, target.os.elf())?;
     let mut funcs: HashMap<&str, &llvm::Function> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
     // A call by another name is that of the function.
     let by_symbol: HashMap<String, &llvm::Function> =
@@ -519,6 +500,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         emulated_tls: target.emulated_tls(),
         elf_tls: target.elf_tls(),
         thread_locals: m.globals.iter().filter(|g| g.thread_local).map(|g| symbol(&g.name)).collect(),
+        x86_insts: matches!(target.arch, Arch::X86_64 | Arch::I686) && target.os.elf(),
     };
     let mut out = Module { aliases: names, ..Default::default() };
     // The symbols of `llvm.used`, which the linker keeps too, and of
@@ -536,6 +518,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     // The static constructors and destructors: (destructor, priority,
     // function), in their order in the module.
     let mut structors: Vec<(bool, i128, String)> = vec![];
+    // Windows: the definition whose section each entry follows, if any.
+    let mut structor_keys: Vec<Option<String>> = vec![];
     for g in &m.globals {
         if g.name == "llvm.global_ctors" || g.name == "llvm.global_dtors" {
             let fini = g.name == "llvm.global_dtors";
@@ -552,6 +536,10 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
                             ));
                         }
                         structors.push((fini, *prio, symbol(f)));
+                        structor_keys.push(match fields.get(2) {
+                            Some((_, Const::Global(key))) => Some(symbol(key)),
+                            _ => None,
+                        });
                     }
                 }
             }
@@ -661,11 +649,23 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     if target.os == Os::Windows {
         keep_one_instance(m, &mut out, &mut used);
+        lead_by_names(m, &mut out)?;
+    }
+    if target.os.elf() {
+        let replaced = interposable(m);
+        let functions = out.functions.iter_mut().map(|f| (&f.name, &mut f.linkage));
+        let data = out.data.iter_mut().map(|d| (&d.name, &mut d.linkage));
+        let aliases = out.aliases.iter_mut().map(|a| (&a.name, &mut a.linkage));
+        for (_, linkage) in functions.chain(data).chain(aliases).filter(|(name, _)| replaced.contains(*name)) {
+            *linkage = Linkage::Weak;
+        }
     }
     // Those the module defines: a thread-local variable that is emulated has
     // another name, and is not one.
     let defined: HashSet<&str> = out.definitions().map(|(name, _)| name).collect();
     used.retain(|symbol, _| defined.contains(symbol.as_str()));
+    // What the assembly of the module asks the linker for.
+    used.extend(m.asked.iter().map(|symbol| (symbol.clone(), false)));
     out.used = used.into_iter().map(|(symbol, retain)| ryvex_ir::Used { symbol, retain }).collect();
     // The priorities were checked to fit 16 bits.
     match target.os {
@@ -683,7 +683,18 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Windows => {
             for (i, (fini, priority, f)) in structors.into_iter().enumerate() {
                 let section = ryvex_codegen::coff::structor_section(fini, priority as u16);
-                out.data.push(structor_address(format!("__ryvex_structor.{i}"), &section, f, false));
+                // The initializer of an inline variable, which no guard
+                // keeps from running once for each object: its address
+                // stays only with the variable the linker keeps. That is for
+                // the names of Microsoft; MinGW has guards.
+                let shared = |key: &String| {
+                    key.starts_with('?') && out.definitions().any(|(n, l)| n == key && l == Linkage::Once)
+                };
+                let name = match structor_keys[i].as_ref().filter(|k| shared(k)) {
+                    Some(key) => ryvex_codegen::coff::following(key, i),
+                    None => format!("__ryvex_structor.{i}"),
+                };
+                out.data.push(structor_address(name, &section, f, false));
             }
         }
         Os::Macos => macho_structors(&mut out, structors),
@@ -710,6 +721,40 @@ fn keep_one_instance(m: &llvm::Module, out: &mut ryvex_ir::Module, used: &mut BT
     }
 }
 
+/// The comdats of objects for Windows that another name leads than that of
+/// the data in it: the table of the virtual functions of a class with RTTI
+/// (`??_7A@@6B@`) is an alias, past the address of its RTTI, of private data
+/// in a comdat of its name, of which the linker takes the largest. The alias
+/// becomes the one definition every module has, and the writer of the
+/// objects gives the data its section. Other choices than `any` are refused
+/// for the rest.
+fn lead_by_names(m: &llvm::Module, out: &mut ryvex_ir::Module) -> Result<(), Error> {
+    let mut of_data = HashSet::new();
+    for g in m.globals.iter().filter(|g| g.init.is_some()) {
+        let Some(comdat) = &g.comdat else { continue };
+        of_data.insert(comdat);
+        let private = matches!(g.linkage, llvm::Linkage::Private | llvm::Linkage::Internal);
+        let (target, leader) = (symbol(&g.name), symbol(comdat));
+        let alias = out.aliases.iter_mut().find(|a| private && a.name == leader && a.target == target);
+        let selection = m.comdats.get(comdat).map_or("any", String::as_str);
+        match (alias, selection) {
+            (Some(alias), "any" | "largest") => alias.linkage = Linkage::Once,
+            (None, "any" | "nodeduplicate") => {}
+            _ => {
+                return Err(Error::new(g.line, format!("@{}: `comdat {selection}` is not supported there", g.name)));
+            }
+        }
+    }
+    // Those of functions.
+    let mut others = m.comdats.iter().filter(|(name, _)| !of_data.contains(name));
+    match others.find(|(_, selection)| !matches!(selection.as_str(), "any" | "nodeduplicate")) {
+        Some((name, selection)) => {
+            Err(Error::new(0, format!("${name}: `comdat {selection}` is not supported for code")))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Removes the functions `available_externally` whose address the module
 /// takes: the address is that of the function of the module that defines it,
 /// which the program may compare with the one another module takes. The
@@ -730,10 +775,34 @@ fn leave_definitions_of_others(m: &llvm::Module, out: &mut Module) {
     out.functions.retain(|f| !taken.contains(&f.name));
 }
 
+/// The definitions of a module of `-fsemantic-interposition` that another
+/// module of the running program may take the place of: those of a shared
+/// library that nothing says to be its own (`dso_local`, `hidden`,
+/// `protected`). Nothing is concluded from them, as from the weak ones;
+/// without that option LLVM optimizes as if none were replaced.
+fn interposable(m: &llvm::Module) -> HashSet<String> {
+    if m.flag("SemanticInterposition").is_none_or(|v| v == "0") {
+        return HashSet::new();
+    }
+    let external = |l: llvm::Linkage| l == llvm::Linkage::External;
+    let functions = m.functions.iter().filter(|f| !f.is_declaration() && external(f.linkage));
+    let functions = functions.filter(|f| !(f.dso_local || f.hidden || f.protected)).map(|f| &f.name);
+    let globals = m.globals.iter().filter(|g| g.init.is_some() && external(g.linkage));
+    let globals = globals.filter(|g| !(g.dso_local || g.hidden || g.protected)).map(|g| &g.name);
+    let aliases = m.aliases.iter().filter(|a| external(a.linkage));
+    let aliases = aliases.filter(|a| !(a.dso_local || a.hidden || a.protected)).map(|a| &a.name);
+    functions.chain(globals).chain(aliases).map(|n| symbol(n)).collect()
+}
+
 /// The aliases of a module: those of the module of RYVEX, and those that
 /// name their aliasee wherever they are read, whatever the linker chooses
-/// (the others are read by their own name).
-fn other_names(m: &llvm::Module, lay: &Layout) -> Result<(Vec<ryvex_ir::Alias>, Aliases), Error> {
+/// (the others are read by their own name). One that the programs which use
+/// a shared library see is not among them: such a program may have an
+/// address of its own for each name, a copy of a variable or an entry of
+/// its PLT. Nor is one that leads the comdat of its aliasee
+/// ([`lead_by_names`]): the linker may leave out this section for that of
+/// another object, and the code finds the one it keeps by that name only.
+fn other_names(m: &llvm::Module, lay: &Layout, elf: bool) -> Result<(Vec<ryvex_ir::Alias>, Aliases), Error> {
     if m.aliases.is_empty() {
         return Ok(Default::default());
     }
@@ -742,6 +811,9 @@ fn other_names(m: &llvm::Module, lay: &Layout) -> Result<(Vec<ryvex_ir::Alias>, 
     let globals = m.globals.iter().filter(|g| g.init.is_some()).map(|g| (symbol(&g.name), g.linkage));
     let defined: HashMap<String, llvm::Linkage> = functions.chain(globals).collect();
     let (mut names, mut plain) = (vec![], Aliases::new());
+    let replaced = interposable(m);
+    let leaders: HashSet<&String> =
+        m.globals.iter().filter(|g| g.init.is_some()).filter_map(|g| g.comdat.as_ref()).collect();
     for a in &m.aliases {
         let target = consts::eval(lay, &all, &a.aliasee.0, &a.aliasee.1).map_err(|e| Error::new(a.line, e.message))?;
         let target = match target {
@@ -752,7 +824,16 @@ fn other_names(m: &llvm::Module, lay: &Layout) -> Result<(Vec<ryvex_ir::Alias>, 
             return Err(Error::new(a.line, format!("@{}: an alias of what the module does not define", a.name)));
         };
         let linkage = consts::linkage(a.linkage);
-        if linkage.is_final() && !linkage.is_weak() && !of.is_weak() {
+        let replaced = |s: &str| replaced.contains(s);
+        let own =
+            if elf { linkage.is_local() || a.dso_local || a.hidden || a.protected } else { !leaders.contains(&a.name) };
+        if own
+            && linkage.is_final()
+            && !linkage.is_weak()
+            && !of.is_weak()
+            && !replaced(&symbol(&a.name))
+            && !replaced(&target)
+        {
             plain.insert(a.name.clone(), a.aliasee.clone());
         }
         names.push(ryvex_ir::Alias { name: symbol(&a.name), linkage, target, offset: offset as u64 });
@@ -923,7 +1004,7 @@ pub(crate) struct Fx<'a, 'm> {
     repeated: bool,
     /// The landing block of the `invoke` being translated: its call ends
     /// its block.
-    unwind: Option<Block>,
+    pub unwind: Option<Block>,
     /// The slot that the lanes left out of a load or a store under a mask
     /// read and write, once one needs it: see [`crate::masked`].
     pub scratch: Option<Value>,
@@ -943,6 +1024,9 @@ pub(crate) struct Fx<'a, 'm> {
     pub wrap: Wrap,
     /// The operands of the `freeze`s: see [`crate::freeze`].
     pub frozen: Vec<Value>,
+    /// x86-64: the function is for processors with `cmpxchg16b` (`+cx16`
+    /// among its `"target-features"`).
+    pub cx16: bool,
 }
 
 /// The translation of a function, and the operands of its `freeze`s, for
@@ -973,6 +1057,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         contract: vec![],
         wrap: Wrap::NONE,
         frozen: vec![],
+        cx16: crate::has_cx16(cx.m, lf),
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -1064,6 +1149,11 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn fconst(&mut self, ty: Type, x: f64) -> Value {
+        if ty == Type::F32 && x.is_nan() {
+            // The bits of a signaling NaN, which no `fconst` keeps.
+            let bits = self.iconst(Type::I32, consts::float_bits(x).into());
+            return self.cast(CastOp::Bitcast, bits, Type::F32);
+        }
         let x = if ty == Type::F32 { x as f32 as f64 } else { x };
         self.push(Inst::Fconst(x), Some(ty))
     }
@@ -1413,7 +1503,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     return Ok(vec![lo, hi]);
                 }
                 let leaves = self.leaves(&rty)?;
-                if matches!(rty, Ty::Int(b) if b > 64) {
+                if matches!(rty, Ty::Int(b) if b > 64) || rty == Ty::X86Fp80 {
                     let words: Vec<Value> = leaves
                         .iter()
                         .enumerate()
@@ -2050,6 +2140,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let vals = self.typed(v)?;
                 let vals = self.to_wire(&v.ty, vals)?;
                 let vals = match self.ret_form {
+                    Some(RetForm::X87) => {
+                        self.x87_return(&vals)?;
+                        vec![]
+                    }
                     Some(form) => self.form_result(&v.ty, form, vals)?,
                     None => vals,
                 };
@@ -2113,6 +2207,11 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     /// Ends the current block with a trap and goes on in a new block that
     /// nothing reaches.
+    /// Stops the program, which may go on ([`ModCx::x86_insts`]).
+    pub fn breakpoint(&mut self) {
+        self.push(Inst::Call(ryvex_codegen::x86_insts::BREAKPOINT.into(), vec![], false), None);
+    }
+
     pub fn trap(&mut self) {
         self.f.blocks[self.cur.index()].term = Term::Trap;
         self.cur = self.f.add_block();
@@ -2149,6 +2248,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::FNeg { ty, a } => {
                 let x = self.operand(ty, a)?;
+                if self.is_fp80(ty) {
+                    return Ok(self.x87_neg(&x));
+                }
                 if let Some(r) = self.vector_fneg(ty, &x) {
                     return Ok(r);
                 }
@@ -2162,6 +2264,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Fcmp { cond, ty, a, b } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
+                if self.is_fp80(ty) {
+                    return Ok(vec![self.x87_cmp(cond, &x, &y)?]);
+                }
                 let mut out = vec![];
                 for (p, q) in x.into_iter().zip(y) {
                     out.push(self.fcmp_op(cond, p, q)?);
@@ -2711,6 +2816,12 @@ impl<'a, 'm> Fx<'a, 'm> {
         if self.is_i128(ty) {
             return self.i128_bin(op, &a, &b);
         }
+        if self.is_fp80(ty) {
+            return self.x87_bin(op, &a, &b);
+        }
+        if let Some(bits) = self.two_words(ty) {
+            return self.two_words_bin(op, bits, &a, &b);
+        }
         let (n, e) = self.lanes(ty)?;
         let sc = self.scalar(&e)?;
         if a.len() != n || b.len() != n {
@@ -2777,6 +2888,9 @@ impl<'a, 'm> Fx<'a, 'm> {
     pub fn icmp_op(&mut self, cond: &str, ty: &Ty, a: Vec<Value>, b: Vec<Value>) -> Result<Vec<Value>, Error> {
         if self.is_i128(ty) {
             return Ok(vec![self.i128_cmp(cond, &a, &b)?]);
+        }
+        if let Some(bits) = self.two_words(ty) {
+            return Ok(vec![self.two_words_cmp(cond, bits, &a, &b)?]);
         }
         let (_, e) = self.lanes(ty)?;
         let sc = self.scalar(&e)?;
@@ -2862,16 +2976,25 @@ impl<'a, 'm> Fx<'a, 'm> {
         matches!(self.lay().resolve(ty), Ok(Ty::Int(b)) if *b > 64 && *b != 128)
     }
 
-    /// `zext` and `trunc` to or from an integer wider than 64 bits: the
-    /// words kept, the last one cut to its width, and zeros above.
+    /// `zext`, `sext` and `trunc` to or from an integer wider than 64 bits:
+    /// the words kept, the last one cut to its width, and zeros or the sign
+    /// above.
     fn wide_convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
         let ints = |t: &Ty| matches!(self.lay().resolve(t), Ok(Ty::Int(_)));
-        if !matches!(op, "zext" | "trunc") || !ints(from) || !ints(to) {
+        if !matches!(op, "zext" | "sext" | "trunc") || !ints(from) || !ints(to) {
             return err(format!("`{op}` from {} to {} is not supported", show(from), show(to)));
+        }
+        let (mut v, mut above) = (v, None);
+        if op == "sext" {
+            let last = v.len() - 1;
+            let bits = self.leaves(from)?[last].bits;
+            let x = self.sext_in(v[last], bits);
+            v[last] = self.sresize(x, Type::I64);
+            above = Some(self.bin_k(BinOp::AShr, v[last], 63));
         }
         let mut out = vec![];
         for (i, l) in self.leaves(to)?.into_iter().enumerate() {
-            out.push(match v.get(i) {
+            out.push(match v.get(i).or(above.as_ref()) {
                 Some(&x) => {
                     let x = self.resize(x, l.ty);
                     self.canon(x, l.bits)
@@ -2883,7 +3006,11 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
-        if self.is_wide(from) || self.is_wide(to) {
+        if op != "bitcast" && (self.is_fp80(from) || self.is_fp80(to)) {
+            return self.x87_convert(op, from, v, to);
+        }
+        let bits_of_fp80 = op == "bitcast" && (self.is_fp80(from) || self.is_fp80(to));
+        if (self.is_wide(from) || self.is_wide(to)) && !bits_of_fp80 {
             return self.wide_convert(op, from, v, to);
         }
         if op == "bitcast" || op == "addrspacecast" {
@@ -3001,7 +3128,7 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     // --- Calls -------------------------------------------------------------------------
 
-    fn call(
+    pub(crate) fn call(
         &mut self,
         ret: &Ty,
         ret_attrs: &ParamAttrs,
@@ -3010,22 +3137,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         args: &[Arg],
     ) -> Result<Vec<Value>, Error> {
         if let Operand::Asm(text, constraints) = callee {
-            if text.trim().is_empty() {
-                // An empty asm statement: a barrier for the compiler only.
-                if *ret == Ty::Void {
-                    return Ok(vec![]);
-                }
-                return self.constant(ret, &Const::Undef);
-            }
-            if self.cx.abi == Abi::WinA64 && *ret == Ty::Void && is_fastfail(text, constraints, args) {
-                // `__fastfail(code)` of Windows on ARM64, as the standard
-                // library of Rust writes it (`std::process::abort`): the
-                // backend writes the `brk #0xF003` of the call it becomes.
-                let code = self.operand(&args[0].ty, &args[0].value)?[0];
-                self.push(Inst::Call(ryvex_codegen::windows::FASTFAIL.into(), vec![code], false), None);
-                return Ok(vec![]);
-            }
-            return err(format!("inline assembly is not supported: {text:?}"));
+            return self.inline_asm(ret, text, constraints, args);
         }
         let mut known = None;
         if let Operand::Const(Const::Global(n)) = callee {
@@ -3072,6 +3184,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 Some(f) if i < f.params.len() => {
                     let d = &f.params[i].attrs;
                     ParamAttrs {
+                        elementtype: None,
                         byval: d.byval.clone().or(a.attrs.byval.clone()),
                         sret: d.sret.clone().or(a.attrs.sret.clone()),
                         signext: d.signext || a.attrs.signext,
@@ -3221,6 +3334,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.f.blocks[self.cur.index()].term = Term::Invoke(next, landing);
             self.cur = next;
         }
+        if form == Some(RetForm::X87) {
+            return self.x87_result();
+        }
         if !sret_ret && !out.is_empty() {
             if let Some(form) = form {
                 out = self.unform_result(ret, form, out)?;
@@ -3234,6 +3350,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// form its convention gives them.
     fn form_result(&mut self, ty: &Ty, form: RetForm, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
         Ok(match form {
+            RetForm::X87 => unreachable!("loaded in st0 by the return"),
             RetForm::Widened { signed, bits, to } => vec![self.widen(vals[0], signed, bits, to)],
             RetForm::Upper => {
                 let leaves = self.leaves(ty)?;
@@ -3352,6 +3469,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// values of their type.
     fn unform_result(&mut self, ty: &Ty, form: RetForm, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
         Ok(match form {
+            RetForm::X87 => unreachable!("stored from st0 by the call"),
             RetForm::Widened { bits, .. } => {
                 let v = self.resize(vals[0], container(bits));
                 vec![self.canon(v, bits)]
