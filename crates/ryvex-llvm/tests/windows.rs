@@ -146,10 +146,22 @@ fn run(cmd: &mut Command) {
 type Outcome = (String, String, Option<i32>);
 
 /// Runs a Windows program in its directory, with two arguments. One at a
-/// time: the first run sets wine up.
+/// time: the first run sets wine up. A run that wine itself fails (`wine
+/// client error`, when the machine is loaded) is run again, up to two times.
 fn run_wine(wine: &Path, exe: &Path) -> Outcome {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut outcome = run_wine_once(wine, exe);
+    for _ in 0..2 {
+        if !outcome.1.contains("wine client error") {
+            break;
+        }
+        outcome = run_wine_once(wine, exe);
+    }
+    outcome
+}
+
+fn run_wine_once(wine: &Path, exe: &Path) -> Outcome {
     // What the program prints goes to files: the server wine starts on its
     // first run inherits a pipe, and holds it open for seconds after the
     // program has ended.
