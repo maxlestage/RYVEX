@@ -21,7 +21,10 @@
 //! value, whether it may hold a label and which objects it may point to (the
 //! variables local to the module and the `alloca`s, each as a whole); for
 //! each object, what it may hold. It goes on until nothing is new, each step
-//! only adding to these sets, then looks at every use of a label.
+//! only adding to these sets, then looks at every use of a label. Where a
+//! value may point to more than [`MANY`] objects, they are followed as one:
+//! the time this takes grows as the module does, and not as its square, when
+//! a table names thousands of objects.
 
 use crate::Error;
 use crate::llvm::{BasicBlock, Const, ConstExpr, Function, Inst, InstKind, Linkage, Module, Operand, Term, Ty, Typed};
@@ -43,6 +46,9 @@ enum Atom {
 }
 
 type Set = BTreeSet<Atom>;
+
+/// How many objects a set may name before they are followed as one.
+const MANY: usize = 64;
 
 fn has_label(s: &Set) -> bool {
     s.contains(&Atom::Label)
@@ -157,6 +163,9 @@ struct Labels<'m> {
     /// The `alloca`s, by the function and the name.
     allocas: HashMap<(usize, &'m str), usize>,
     names: Vec<&'m str>,
+    /// The object each one is followed as: itself, or another it was merged
+    /// with ([`Labels::merge`]), which has what both hold.
+    merged: Vec<usize>,
     /// What each object may hold.
     holds: Vec<Set>,
     /// The objects whose address another module may have.
@@ -177,6 +186,7 @@ impl<'m> Labels<'m> {
             globals: HashMap::new(),
             allocas: HashMap::new(),
             names: vec![],
+            merged: vec![],
             holds: vec![],
             escaped: vec![],
             values: vec![HashMap::new(); m.functions.len()],
@@ -204,9 +214,53 @@ impl<'m> Labels<'m> {
 
     fn object(&mut self, name: &'m str) -> usize {
         self.names.push(name);
+        self.merged.push(self.merged.len());
         self.holds.push(Set::new());
         self.escaped.push(false);
         self.names.len() - 1
+    }
+
+    /// The object that `o` is followed as.
+    fn root(&self, mut o: usize) -> usize {
+        while self.merged[o] != o {
+            o = self.merged[o];
+        }
+        o
+    }
+
+    /// The set with each object by the one it is followed as.
+    fn rooted(&self, s: &Set) -> Set {
+        let rooted = |a: &Atom| if let Atom::Object(o) = *a { Atom::Object(self.root(o)) } else { *a };
+        s.iter().map(rooted).collect()
+    }
+
+    /// The set, whose objects are followed as one from now on if there are
+    /// more than [`MANY`]: this one holds what each did, and is one another
+    /// module may have if one of them was. What it holds may then be too much
+    /// in its turn.
+    fn merge(&mut self, s: Set) -> Set {
+        let mut s = self.rooted(&s);
+        let mut large = s.clone();
+        while large.len() > MANY {
+            let objects: Vec<usize> =
+                large.iter().filter_map(|a| if let Atom::Object(o) = *a { Some(o) } else { None }).collect();
+            let Some((&first, others)) = objects.split_first() else { break };
+            let mut held = std::mem::take(&mut self.holds[first]);
+            for &o in others {
+                self.merged[o] = first;
+                held.extend(std::mem::take(&mut self.holds[o]));
+            }
+            let escaped = objects.iter().any(|&o| self.escaped[o]);
+            self.escaped[first] = false;
+            self.holds[first] = self.rooted(&held);
+            if escaped {
+                self.escape(&Set::from([Atom::Object(first)]));
+            }
+            self.grown = true;
+            large = self.holds[first].clone();
+            s = self.rooted(&s);
+        }
+        s
     }
 
     /// Another module may have the values of `s`: it may read, and write,
@@ -214,6 +268,7 @@ impl<'m> Labels<'m> {
     fn escape(&mut self, s: &Set) {
         for a in s {
             if let Atom::Object(o) = *a
+                && let o = self.root(o)
                 && !self.escaped[o]
             {
                 self.escaped[o] = true;
@@ -230,9 +285,15 @@ impl<'m> Labels<'m> {
         for a in at {
             match *a {
                 Atom::Object(o) => {
-                    let n = self.holds[o].len();
-                    self.holds[o].extend(s);
-                    self.grown |= self.holds[o].len() > n;
+                    let o = self.root(o);
+                    let known = self.rooted(&self.holds[o]);
+                    let n = known.len();
+                    let all = self.merge(&known | &self.rooted(s));
+                    // Merging may have changed which one it is, and has
+                    // noted that something is new.
+                    let o = self.root(o);
+                    self.grown |= all.len() > n;
+                    self.holds[o] = self.rooted(&(&self.holds[o] | &all));
                     if self.escaped[o] {
                         self.escape(s);
                     }
@@ -247,20 +308,22 @@ impl<'m> Labels<'m> {
         let mut out = Set::new();
         for a in at {
             match *a {
-                Atom::Object(o) => out.extend(&self.holds[o]),
+                Atom::Object(o) => out.extend(&self.holds[self.root(o)]),
                 _ => {
                     out.insert(Atom::Other);
                 }
             }
         }
-        out
+        self.rooted(&out)
     }
 
     fn constant(&self, c: &Const) -> Set {
         let both = |a: &Const, b: &Const| -> Set { &self.constant(a) | &self.constant(b) };
         match c {
             Const::BlockAddress(..) => Set::from([Atom::Label]),
-            Const::Global(n) => Set::from([self.globals.get(n.as_str()).map_or(Atom::Other, |&o| Atom::Object(o))]),
+            Const::Global(n) => {
+                Set::from([self.globals.get(n.as_str()).map_or(Atom::Other, |&o| Atom::Object(self.root(o)))])
+            }
             Const::Aggregate(items) => items.iter().flat_map(|(_, c)| self.constant(c)).collect(),
             Const::Splat(item) => self.constant(&item.1),
             Const::Expr(e) => match &**e {
@@ -281,7 +344,7 @@ impl<'m> Labels<'m> {
 
     fn operand(&self, f: usize, o: &Operand) -> Set {
         match o {
-            Operand::Local(n) => self.values[f].get(n.as_str()).cloned().unwrap_or_default(),
+            Operand::Local(n) => self.values[f].get(n.as_str()).map(|s| self.rooted(s)).unwrap_or_default(),
             Operand::Const(c) => self.constant(c),
             Operand::Metadata | Operand::Asm(..) => Set::new(),
         }
@@ -292,7 +355,7 @@ impl<'m> Labels<'m> {
         let other = || Set::from([Atom::Other]);
         match &inst.kind {
             InstKind::Alloca { .. } => match inst.name.as_deref().and_then(|n| self.allocas.get(&(f, n))) {
-                Some(&o) => Set::from([Atom::Object(o)]),
+                Some(&o) => Set::from([Atom::Object(self.root(o))]),
                 None => Set::new(),
             },
             InstKind::Icmp { .. } | InstKind::Fcmp { .. } | InstKind::Fence => Set::new(),
@@ -386,10 +449,11 @@ impl<'m> Labels<'m> {
                     for inst in &b.insts {
                         let s = self.step(i, inst);
                         if let Some(name) = &inst.name {
-                            let known = self.values[i].entry(name).or_default();
-                            let n = known.len();
-                            known.extend(s);
-                            self.grown |= known.len() > n;
+                            let known = self.values[i].remove(name.as_str()).unwrap_or_default();
+                            let known = self.rooted(&known);
+                            let all = self.merge(&known | &s);
+                            self.grown |= all.len() > known.len();
+                            self.values[i].insert(name, all);
                         }
                     }
                     if let Term::Ret(Some(v)) | Term::Resume(v) = &b.term {
@@ -573,7 +637,7 @@ impl<'m> Labels<'m> {
                 }
             }
         }
-        match (0..self.names.len()).find(|&o| self.escaped[o] && has_label(&self.holds[o])) {
+        match (0..self.names.len()).find(|&o| self.merged[o] == o && self.escaped[o] && has_label(&self.holds[o])) {
             Some(o) => Err(refused(0, &format!("the variable `{}`", self.names[o]), LEAVES.into())),
             None => Ok(()),
         }

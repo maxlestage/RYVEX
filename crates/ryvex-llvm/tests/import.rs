@@ -2407,3 +2407,51 @@ fn an_intrinsic_without_an_argument_is_refused_by_its_name() {
     let e = error("define i64 @f() {\n  %r = call i64 @llvm.x86.rdtsc()\n  ret i64 %r\n}\n");
     assert!(e.message.contains("the intrinsic @llvm.x86.rdtsc is not supported"), "{}", e.message);
 }
+
+/// A module with a table of `count` objects local to it, the last of which
+/// holds the two labels of `main`; what `main` does with the pointer `%o` it
+/// reads there is `then`.
+fn labels_in_a_large_table(count: usize, then: &str) -> String {
+    let mut text = String::from("declare void @elsewhere(ptr)\n");
+    for i in 0..count - 1 {
+        text += &format!("@o{i} = internal global [2 x ptr] [ptr null, ptr @o{}]\n", (i * 7 + 3) % count);
+    }
+    text += &format!(
+        "@o{} = internal global [2 x ptr] [ptr blockaddress(@main, %one), ptr blockaddress(@main, %two)]\n",
+        count - 1
+    );
+    let names: Vec<String> = (0..count).map(|i| format!("ptr @o{i}")).collect();
+    text += &format!("@table = internal global [{count} x ptr] [{}]\n", names.join(", "));
+    text += &format!("define i32 @main() {{\n  %last = load i64, ptr @index\n  %at = getelementptr [{count} x ptr], ");
+    text += &format!("ptr @table, i64 0, i64 %last\n  %o = load ptr, ptr %at\n{then}\n  ");
+    text += "%p = getelementptr [2 x ptr], ptr %o, i64 0, i64 1\n  %l = load ptr, ptr %p\n  ";
+    text += "indirectbr ptr %l, [label %one, label %two]\none:\n  ret i32 1\ntwo:\n  ret i32 2\n}\n";
+    text + &format!("@index = internal global i64 {}\n", count - 1)
+}
+
+/// The objects a value may point to are followed as one past some number of
+/// them: the labels one of them holds are found all the same, and refused
+/// where they leave the module.
+#[test]
+fn labels_are_followed_through_large_tables() {
+    for count in [3, 60, 64, 65, 66, 300, 3000] {
+        assert_eq!(run(&labels_in_a_large_table(count, "")).1, 2, "{count}");
+        for then in [
+            "  call void @elsewhere(ptr %o)",
+            "  %q = load ptr, ptr %o\n  call void @elsewhere(ptr %q)",
+            "  %n = getelementptr [2 x ptr], ptr %o, i64 0, i64 1\n  %q = load ptr, ptr %n\n  store ptr %q, ptr @out",
+            "  store ptr %o, ptr @out",
+            "  store ptr @table, ptr @out",
+        ] {
+            let e = error(&format!("@out = global ptr null\n{}", labels_in_a_large_table(count, then)));
+            assert!(e.message.contains("a label that leaves the module"), "{count} {then}: {e}");
+        }
+        // What the module gives away beside the table is not the labels.
+        let beside = "  %x = alloca ptr\n  store ptr @given, ptr %x\n  %y = load ptr, ptr %x\n  store ptr %y, ptr @out";
+        let text = format!(
+            "@out = global ptr null\n@given = internal global i32 0\n{}",
+            labels_in_a_large_table(count, beside)
+        );
+        assert_eq!(run(&text).1, 2, "{count}");
+    }
+}
