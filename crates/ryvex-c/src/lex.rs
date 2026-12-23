@@ -16,6 +16,10 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Ident,
+    /// An identifier for the parser whatever its text: a word that is a
+    /// keyword in other editions of C only (`inline` with `-std=c89`,
+    /// [`crate::Dialect::plain_words`]).
+    Name,
     Number,
     /// A character constant, quotes and prefix included.
     Char,

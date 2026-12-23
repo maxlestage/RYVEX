@@ -1521,6 +1521,11 @@ impl Preprocessor {
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
+        // The GNU spelling of a word that is an identifier in the dialect
+        // is not another name of it: the parser reads it as the keyword.
+        for word in opts.dialect().plain_words() {
+            builtin = builtin.replace(&format!("#define __{word}__ {word}\n#define __{word} {word}\n"), "");
+        }
         if let Some(version) = opts.standard.version() {
             builtin.push_str(&format!("#define __STDC_VERSION__ {version}\n"));
         }

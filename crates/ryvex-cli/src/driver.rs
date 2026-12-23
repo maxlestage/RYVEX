@@ -92,7 +92,11 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (the other attributes of symbols are followed too: weak, weakref,
                    alias, section, used, retain, and #pragma weak; ifunc, and alias
                    for macOS, are refused)
-  -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
+  -fcommon         the variables defined without a value are common symbols, of
+                   which the linker makes one for the objects that define the same
+                   (ELF only; refused for Windows and macOS); -fno-common, the
+                   default: each is a definition of its own
+  -ffunction-sections, -fdata-sections,
   -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=...
@@ -662,8 +666,6 @@ fn value(args: &mut std::collections::VecDeque<String>, flag: &str, joined: &str
 
 /// The options `-f...` accepted because they change nothing RYVEX does.
 const NO_EFFECT_F: &[&str] = &[
-    "common",
-    "no-common",
     "function-sections",
     "no-function-sections",
     "data-sections",
@@ -1036,6 +1038,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fwrapv" | "-fno-strict-overflow" => o.wrapv = true,
             "-fgnu89-inline" => o.gnu89_inline = true,
             "-fno-gnu89-inline" => o.gnu89_inline = false,
+            "-fcommon" => o.common = true,
+            "-fno-common" => o.common = false,
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
@@ -1142,6 +1146,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             return Err(format!("--mingw: the root of MinGW-w64 is for the targets of Windows, not {}", target.name()));
         }
         line.mingw = true;
+    }
+    if line.opts.common && !target.os.elf() {
+        return Err(format!("-fcommon: RYVEX writes the common symbols of ELF only, not for {}", target.name()));
     }
     // Where RYVEX knows of no canary, the stack protector is accepted with
     // no effect, as before it had one.

@@ -86,6 +86,14 @@ const STV_PROTECTED: u8 = 3;
 /// position-independent code (see [`crate::pic`]).
 const DATA_REL_RO: &str = ".data.rel.ro";
 
+/// The name a data object of zeros has for its section when it is a common
+/// symbol (`SHN_COMMON`, the `int x;` of C with `-fcommon`): it is in no
+/// section of the object, and the linker makes one of those of the same name,
+/// as large as the largest, unless an object defines it. Another name than
+/// that of any section a program may ask for.
+pub const COMMON: &str = "*COM*";
+const SHN_COMMON: u16 = 0xfff2;
+
 /// The section of the function descriptors of PowerPC64 ELFv1.
 pub const OPD: &str = ".opd";
 /// The symbol whose address a descriptor of [`OPD`] holds for the TOC
@@ -1067,6 +1075,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut data_shndx = vec![];
     for d in &obj.data {
         let align = data_align_of(arch, d);
+        // The value of a common symbol is its alignment.
+        if d.section.as_deref() == Some(COMMON) {
+            data_at.push(align);
+            data_shndx.push(SHN_COMMON);
+            continue;
+        }
         let group = group_of.get(d.name.as_str()).copied();
         // What follows the name of the usual section in that of a section
         // apart: of a group, or of what the linker keeps.
@@ -1177,6 +1191,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, kind: u8| {
         // STB_LOCAL, STB_GLOBAL or STB_WEAK.
         let bind = match linkage {
+            _ if shndx == SHN_COMMON => 1,
             Linkage::Local => 0,
             Linkage::Export => 1,
             Linkage::Weak | Linkage::Once => 2,

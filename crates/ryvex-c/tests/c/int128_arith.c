@@ -7,6 +7,7 @@
 #include "free.h"
 
 typedef __int128 i128;
+typedef long v2 __attribute__((vector_size(16)));
 typedef unsigned __int128 u128;
 
 static void put_u128(u128 v) {
@@ -353,6 +354,14 @@ int main(void) {
     char sized[(int)(sizeof(i128) * ((u128)1 << 64 >> 63))];
     show_long("sized", sizeof sized);
     show_long("const-cmp", ((i128)-1 < 0) + 2 * ((u128)-1 > 0) + 4 * (((u128)1 << 127) > 0));
+
+    /* A vector and an integer of its size: the same bytes. */
+    union { v2 lanes; u128 whole; } both = {{0x1122334455667788, x > 0 ? 5 : -5}};
+    show_long("whole", (u128)both.lanes == both.whole);
+    v2 lanes = (v2)((i128)both.lanes + 1);
+    both.whole++;
+    show_long("lane 0", lanes[0] == both.lanes[0]);
+    show_long("lane 1", lanes[1] == both.lanes[1]);
 
     /* switch */
     i128 cases[] = {-1, 0, 5, 0x7fffffffffffffff, -0x7fffffffffffffff - 1, (i128)1 << 64, -((i128)1 << 64), 10};

@@ -265,7 +265,7 @@ fn unit(
         let (rows, files) = settled_rows(rows, fd.file);
         let ret = types.with(&fd.ret, fd.ret_quals);
         functions.push(dw::Function {
-            name: fd.name.clone(),
+            name: fd.source_name().to_string(),
             symbol: compiled.name.clone(),
             external: fd.external,
             file: fd.file,
@@ -365,7 +365,7 @@ impl Abstracts {
             return i;
         }
         let mut a = dw::Abstract {
-            name: fd.name.clone(),
+            name: fd.source_name().to_string(),
             external: fd.external,
             file: fd.file,
             line: fd.line,

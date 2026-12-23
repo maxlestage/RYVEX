@@ -315,7 +315,25 @@ impl Parser {
         if !self.types.is_complete(&e.ty) {
             return err(e.loc, format!("{what} of an incomplete type"));
         }
+        if e.constant {
+            return err(e.loc, format!("{what} of a const object"));
+        }
+        if let Some(name) = self.const_member(&e.ty) {
+            return err(e.loc, format!("{what} of a '{}', whose member '{name}' is const", self.types.name(&e.ty)));
+        }
         Ok(())
+    }
+
+    /// The name of a member declared `const` of a structure or union, or of a
+    /// member of it that is one, at any depth: an object of that type is not
+    /// assigned whole (C17 6.3.2.1p1). Not of the elements of an array, which
+    /// clang does not look at.
+    fn const_member(&self, t: &Type) -> Option<Rc<str>> {
+        let Type::Record(id) = t.value() else { return None };
+        self.types.record(*id).fields.iter().find_map(|f| match f.quals.constant & 1 {
+            0 => self.const_member(&f.ty),
+            _ => Some(f.name.clone().unwrap_or_default()),
+        })
     }
 
     pub(super) fn elem_size(&self, ptr: &Type) -> u64 {
@@ -482,8 +500,16 @@ impl Parser {
         if !c.ty.is_scalar() {
             return err(c.loc, "the condition of '?:' must be a scalar");
         }
-        // GNU `a ?: b`.
-        let a = if self.is(":") { c.clone() } else { self.expr()? };
+        // GNU `a ?: b`: `a` is evaluated once, kept in a local.
+        let (c, a) = if !self.is(":") {
+            (c, self.expr()?)
+        } else if self.fctx.is_none() || consteval::eval(&c, &self.types).is_some() {
+            (c.clone(), c)
+        } else {
+            let (ty, loc) = (c.ty.clone(), c.loc);
+            let kept = mk(ExprKind::Local(self.add_local(".cond".into(), ty.clone(), 1, false, loc)), ty.clone(), loc);
+            (mk(ExprKind::Assign(bx(kept.clone()), bx(c)), ty, loc), kept)
+        };
         self.expect(":")?;
         let b = self.cond_expr()?;
         let (a, b) = (self.rvalue(a), self.rvalue(b));
@@ -701,7 +727,7 @@ impl Parser {
 
     pub(super) fn type_start_at(&self, k: usize) -> bool {
         match self.peek_at(k) {
-            Some(t) => t.kind == Kind::Ident && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t)),
+            Some(t) => t.kind == Kind::Ident && DECL_START.contains(&&*t.text) || self.is_typedef_name(t),
             None => false,
         }
     }
@@ -1045,7 +1071,10 @@ impl Parser {
                 };
                 for f in path {
                     let ty = f.ty.clone();
-                    let cv = e.cv().or(Cv { constant: f.quals.constant & 1 != 0, volatile: f.volatile });
+                    // GCC only warns of a write to a bit-field declared
+                    // `const`, where clang refuses it: it is accepted.
+                    let constant = f.quals.constant & 1 != 0 && f.bits.is_none();
+                    let cv = e.cv().or(Cv { constant, volatile: f.volatile });
                     e = mk(ExprKind::Member(bx(e), f), ty, nloc).qualified(cv);
                 }
                 continue;
@@ -1175,7 +1204,7 @@ impl Parser {
                 self.expect(")")?;
                 Ok(e)
             }
-            Kind::Ident => {
+            Kind::Ident | Kind::Name => {
                 if &*t.text == "_Generic" {
                     return self.generic();
                 }
@@ -1668,7 +1697,9 @@ impl Parser {
             | "__builtin_infl"
             | "__builtin_nan"
             | "__builtin_nanf"
-            | "__builtin_nanl" => {
+            | "__builtin_nanl"
+            | "__builtin_nans"
+            | "__builtin_nansl" => {
                 self.expect("(")?;
                 // The payload of a NaN: the integer of its string, as
                 // strtoull reads it in base 0 (none where it reads none).
@@ -1685,15 +1716,25 @@ impl Parser {
                 // `__builtin_inf` and `__builtin_huge_val` are of `double`,
                 // as `__builtin_nan`; their names end in `f` and `l` too.
                 let ty = match name {
-                    "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => DOUBLE,
+                    "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" | "__builtin_nans" => DOUBLE,
                     _ if name.ends_with('f') => Type::Float,
                     _ => Type::Double(true),
                 };
                 if !name.contains("nan") {
                     return Ok(mk(ExprKind::Float(f64::INFINITY), ty, loc));
                 }
+                // There is no `__builtin_nansf`: the tree has the constants
+                // of `float` as a `double`, and to convert a signaling NaN
+                // makes it quiet.
+                let signaling = name.starts_with("__builtin_nans");
                 if self.types.is_quad(&ty) {
-                    return Ok(mk(ExprKind::Quad(quad::nan(payload, self.types.ld_format())), ty, loc));
+                    let f = self.types.ld_format();
+                    let v = if signaling { quad::signaling_nan(payload, f) } else { quad::nan(payload, f) };
+                    return Ok(mk(ExprKind::Quad(v), ty, loc));
+                }
+                if signaling {
+                    let v = f64::from_bits(quad::signaling_nan(payload, quad::DOUBLE) as u64);
+                    return Ok(mk(ExprKind::Float(v), ty, loc));
                 }
                 let v = if ty == Type::Float {
                     f64::from(f32::from_bits(0x7fc0_0000 | (payload as u32 & 0x3f_ffff)))
@@ -1893,6 +1934,9 @@ impl Parser {
             let res = args[2].ty.pointee().cloned();
             if !ok(&args[0].ty) || !ok(&args[1].ty) || !res.as_ref().is_some_and(ok) {
                 return err(loc, format!("'{name}' wants two integers and a pointer to an integer"));
+            }
+            if args[2].ty.pointee_cv().constant {
+                return err(args[2].loc, format!("'{name}' would write a const object"));
             }
             if let Some(wide) = args[..2].iter().map(|a| &a.ty).chain(&res).find(|t| t.is_wide_int()) {
                 return err(loc, format!("'{name}' on {} is not supported", self.types.name(wide)));

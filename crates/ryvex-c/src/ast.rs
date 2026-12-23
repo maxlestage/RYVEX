@@ -550,6 +550,12 @@ pub struct Unit {
     /// The widest atomic operation of the target, in bytes: 0 where there is
     /// none ([`ryvex_codegen::threads::atomic_bytes`]).
     pub atomic_bytes: u32,
+    /// The inline definitions that a later declaration made the external
+    /// ones: the symbol the calls before it have, and that of the function.
+    pub external_inlines: HashMap<Rc<str>, Rc<str>>,
+    /// The variables without a value are common symbols
+    /// ([`crate::Options::common`]).
+    pub common: bool,
 }
 
 /// Another name of a function or a variable of the unit.

@@ -105,6 +105,11 @@ int main(void) {
     for (int i = 0; i < 10; i++) switch (i) { case 2 ... 5: range++; }
     show("range", range);
     show("elvis", (0 ?: 7) + (3 ?: 9));
+    /* The first operand is evaluated once. */
+    int turns = 0;
+    int both = (turns++ ?: 20) + (++turns ?: 9);
+    char *start = "abc", *walk = start, *found = walk++ ?: start;
+    show("elvis once", both * 100 + turns * 10 + (walk - start) + (found == start));
     struct point p = (struct point){ .y = 3, .x = 1 };
     show("point", p.x * 10 + p.y);
     int arr[] = { [4] = 1, [1] = 2, 3 };

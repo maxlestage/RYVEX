@@ -515,13 +515,29 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     if g.ty.unqualified().is_array() && size >= 16 && !asked {
         align = align.max(types.large_array_align);
     }
+    // A variable without a value, with `-fcommon`: of a section the linker
+    // gives room to, as another object may define it with one.
+    let weak = unit.types.weak.contains(&g.name);
+    let plain = g.init.is_none() && g.linkage == Linkage::Export && !weak && !unit.sections.contains_key(&g.name);
+    if unit.common && plain && unit.os.elf() && !unit.thread_locals.contains(&g.name) {
+        return Ok(Data {
+            name: g.name.to_string(),
+            linkage: Linkage::Weak,
+            writable: true,
+            align: align as u32,
+            bytes: vec![],
+            zeros: size as u64,
+            section: Some(ryvex_codegen::elf::COMMON.into()),
+            relocs: vec![],
+        });
+    }
     // A constant object goes to read-only data, as with GCC and clang, the
     // addresses it holds included: the linker writes them in a program
     // that is not position-independent (on Linux), the loader in
     // `__DATA_CONST` (macOS) and `.rdata` (Windows).
     Ok(Data {
         name: g.name.to_string(),
-        linkage: if unit.types.weak.contains(&g.name) { Linkage::Weak } else { g.linkage },
+        linkage: if weak { Linkage::Weak } else { g.linkage },
         writable: !g.readonly,
         align: align as u32,
         bytes,
@@ -3888,7 +3904,9 @@ impl<'a> FnGen<'a> {
                 self.switch_to(end);
                 RV::Wide(self.load_wide(at))
             }
-            ExprKind::Cast(x) if !ty.is_void() && (wide || self.types.is_pair(&x.ty)) => {
+            ExprKind::Cast(x)
+                if !ty.is_void() && !ty.is_vector() && !x.ty.is_vector() && (wide || self.types.is_pair(&x.ty)) =>
+            {
                 let v = self.expr(x)?;
                 self.convert(v, &x.ty, ty, e.loc)?
             }
@@ -5645,6 +5663,7 @@ impl<'a> FnGen<'a> {
         // its own signature does not take them.
         let weak = &self.unit.types.weak;
         let symbol = Self::direct_callee(callee).cloned();
+        let symbol = symbol.map(|s| self.unit.external_inlines.get(&s).cloned().unwrap_or(s));
         let direct = symbol.clone().filter(|s| {
             let here = self.defined.contains(s) || weak.contains(s);
             let ty = self.unit.func_types.get(s).filter(|t| !t.prototyped && here);

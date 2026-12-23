@@ -368,6 +368,15 @@ pub fn nan(payload: u128, f: Format) -> u128 {
     f.nan() | (payload & (f.frac_mask() >> 1))
 }
 
+/// A signaling NaN of a format, positive, with the low bits of `payload`, as
+/// `__builtin_nans` gives it: the bit below the quiet one where they are all
+/// zeros, which would be an infinity.
+pub fn signaling_nan(payload: u128, f: Format) -> u128 {
+    let quiet = 1u128 << (f.mant - 2);
+    let payload = payload & (quiet - 1);
+    f.infinity(false) | if payload == 0 { quiet >> 1 } else { payload }
+}
+
 /// A number of one format in another (a NaN stays a NaN, quiet, its
 /// payload kept from the top).
 pub fn convert(bits: u128, from: Format, to: Format) -> u128 {

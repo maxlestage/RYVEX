@@ -1386,3 +1386,135 @@ fn a_cmake_project() {
         outputs[0].0.contains("#define HAVE_STRDUP 1") && outputs[0].0.contains("/* #undef HAVE_NO_SUCH_FUNCTION */")
     );
 }
+
+/// `-fcommon`: the definitions without a value of several objects are one
+/// variable, that with a value where there is one, as large and as aligned
+/// as the largest. Without it they are several definitions.
+#[test]
+fn common_symbols() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("common");
+    dir.write(
+        "one.c",
+        "int shared; int valued; long wide[4]; char big; static int own; int zero = 0;\n\
+         int other(void);\n\
+         int main(void) {\n\
+             shared = 4; big = 1; own = 2; wide[3] = 5;\n\
+             return other() == 4 + 7 + 5 && own == 2 && zero == 0 ? 0 : 1;\n\
+         }\n",
+    );
+    dir.write(
+        "two.c",
+        "int shared; int valued = 7; long wide[4]; static int own = 9; _Alignas(64) char big;\n\
+         int other(void) { return ((unsigned long)&big & 63) + shared + valued + (int)wide[3] + (own != 9); }\n",
+    );
+    for level in ["-O0", "-O2"] {
+        for file in ["one", "two"] {
+            done(&dir, &[level, "-fcommon", "-c", &format!("{file}.c"), "-o", &format!("{file}.o")]);
+        }
+        done(&dir, &["one.o", "two.o", "-o", "common"]);
+        assert_eq!(run(&dir, "common").0, 0, "{level}");
+    }
+    let symbols = readelf(&dir, &["-sW", "one.o"]);
+    let row = |name: &str| symbols.lines().find(|l| l.ends_with(&format!(" {name}"))).unwrap_or_default().to_string();
+    for name in ["shared", "valued", "wide", "big"] {
+        assert!(row(name).contains(" COM "), "{name}: {symbols}");
+    }
+    assert!(!row("own").contains(" COM ") && !row("zero").contains(" COM "), "{symbols}");
+    let e = refused(&dir, &["one.c", "two.c", "-o", "common"]);
+    assert!(e.contains("shared"), "{e}");
+    refused(&dir, &["-fcommon", "-fno-common", "one.c", "two.c", "-o", "common"]);
+    let e = refused(&dir, &["-fcommon", "--target=x86_64-windows", "-c", "one.c", "-o", "one.obj"]);
+    assert!(e.contains("-fcommon"), "{e}");
+}
+
+/// The inline definitions of C99 (the lines wanted are what C says, and what
+/// the programs of clang and GCC write with optimization): the address of a
+/// function is that of its external definition, which a declaration after an
+/// inline one may make of it.
+#[test]
+fn inline_definitions_of_c99() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("inline");
+    dir.write(
+        "f.h",
+        "inline int add(int a, int b) { return a + b; }\n\
+         inline int count(void) { return add(1, 1); }\n\
+         int (*add_elsewhere(void))(int, int);\n",
+    );
+    dir.write(
+        "main.c",
+        "#include \"f.h\"\n\
+         int printf(const char *, ...);\n\
+         static int (*const held)(int, int) = add;\n\
+         int main(void) {\n\
+             int (*p)(int, int) = add;\n\
+             printf(\"%d %d %d %d\\n\", p == add_elsewhere(), held == p, add(1, 2), count() + p(3, 4));\n\
+             return 0;\n\
+         }\n",
+    );
+    dir.write(
+        "f.c",
+        "#include \"f.h\"\n\
+         extern int add(int, int);\n\
+         int count(void);\n\
+         int (*add_elsewhere(void))(int, int) { return add; }\n",
+    );
+    for level in ["-O0", "-O2"] {
+        done(&dir, &[level, "main.c", "f.c", "-o", "inline"]);
+        assert_eq!(run(&dir, "inline"), (0, "1 1 3 9\n".into()), "{level}");
+    }
+    // The address of a function nothing defines but inline: none, as with
+    // GCC and clang; its calls are fine.
+    dir.write("call.c", "inline int f(void) { return 0; }\nint main(void) { return f(); }\n");
+    done(&dir, &["call.c", "-o", "call"]);
+    assert_eq!(run(&dir, "call").0, 0);
+    dir.write(
+        "address.c",
+        "inline int f(void) { return 0; }\nint main(void) { int (*volatile p)(void) = f; return p(); }\n",
+    );
+    refused(&dir, &["address.c", "-o", "address"]);
+}
+
+/// The words that are keywords in some editions only: `inline` and
+/// `restrict` since C99 (GNU has `inline` in C89 too), `asm` and `typeof` in
+/// the editions of GNU (`typeof` in C23). Their GNU spellings are keywords
+/// everywhere.
+#[test]
+fn keywords_of_each_edition() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("keywords");
+    let common = "static __inline__ int one(const char *__restrict p) { __typeof__(*p) c = *p; return c; }\n\
+                  static __inline int two(void) __asm__(\"other_name\");\n\
+                  static __inline int two(void) { return 2; }\n";
+    let plain = |word: &str| {
+        let body = "struct s { int WORD; } v; int WORD = 3;\n\
+             int main(void) { int typed = WORD; v.WORD = one(\"\"); { typedef char WORD; WORD c = 1; typed += c; }\n\
+             goto WORD; WORD: return typed + two() + v.WORD - 6; }\n";
+        common.to_string() + &body.replace("WORD", word)
+    };
+    let editions = ["-std=c89", "-std=gnu89", "-std=c99", "-std=gnu99", "-std=c17", "-std=gnu17", "-std=c23"];
+    let names = [
+        ("inline", &["-std=c89"][..]),
+        ("restrict", &["-std=c89", "-std=gnu89"]),
+        ("asm", &["-std=c89", "-std=c99", "-std=c17", "-std=c23"]),
+        ("typeof", &["-std=c89", "-std=c99", "-std=c17"]),
+    ];
+    for (word, where_plain) in names {
+        dir.write("word.c", &plain(word));
+        for std in editions {
+            if where_plain.contains(&std) {
+                done(&dir, &[std, "word.c", "-o", "word"]);
+                assert_eq!(run(&dir, "word").0, 0, "{word} {std}");
+            } else {
+                refused(&dir, &[std, "word.c", "-o", "word"]);
+            }
+        }
+    }
+}

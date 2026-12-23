@@ -161,7 +161,10 @@
 //! an external one, an `extern inline` one is only there to be inlined. The
 //! first two are errors in the later editions, as with clang since 16, but
 //! with `-Wno-implicit-int` and `-Wno-implicit-function-declaration` before
-//! C23. The C89 of ISO has no digraphs, and `//` before a `*` divides there
+//! C23. `restrict` is an identifier in C89, `inline` in the C89 of ISO, and
+//! `asm` in every edition of ISO, `typeof` in those before C23, where their
+//! GNU spellings (`__inline__`, `__restrict`...) stay keywords
+//! ([`Dialect::plain_words`]). The C89 of ISO has no digraphs, and `//` before a `*` divides there
 //! and in C94; the editions of ISO before C23 have the trigraphs
 //! ([`lex::Syntax`]).
 //!
@@ -307,9 +310,25 @@
 //! `_Complex`, inline assembly; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
 //! pointer; calls to functions of other modules whose structure arguments
-//! or result the IR cannot pass as C does (see [`abi`]). Type qualifiers but
-//! `_Atomic` are accepted and not checked: writing a `const` object is not
-//! diagnosed.
+//! or result the IR cannot pass as C does (see [`abi`]).
+//!
+//! Writing a `const` object by an assignment, `++` or `--` is refused, as is
+//! the assignment of a whole structure with a `const` member, where both GCC
+//! and clang refuse it: a bit-field declared `const`, of which GCC only
+//! warns, and a structure with an array of structures with `const` members,
+//! which clang accepts, are assigned. The other rules of the qualifiers are
+//! not checked (a pointer to `const` given where one to the plain type is
+//! wanted, of which GCC and clang warn).
+//!
+//! An `inline` definition of C99, without `extern`, is not the external one
+//! of the function: the calls by name of the unit call a local copy of it,
+//! and the address of the function is that of the external definition, of
+//! another unit, or of this one if a later declaration says `extern` or no
+//! `inline`. On Windows, where no other unit need define the function, its
+//! address is that of the copy.
+//!
+//! With [`Options::common`] (`-fcommon`), a variable defined without a value
+//! is a common symbol; ELF only.
 
 pub mod abi;
 pub mod ast;
@@ -415,6 +434,11 @@ pub struct Options {
     /// (`-fgnu89-inline`): an `inline` definition is an external one, and
     /// an `extern inline` one is only there to be inlined.
     pub gnu89_inline: bool,
+    /// Whether a variable defined without a value (`int x;` at file scope)
+    /// is a common symbol (`-fcommon`): the linker makes one variable of
+    /// those of the same name of several objects, or keeps the definition
+    /// with a value. ELF only.
+    pub common: bool,
     /// Whether a function may be called without a declaration, in C99 and
     /// the editions after too (`-Wno-implicit-function-declaration`, as
     /// clang has it): C89 has it, C23 never.
@@ -444,6 +468,31 @@ pub struct Dialect {
     pub implicit_int: bool,
     /// [`Options::gnu89_inline`], or C89.
     pub gnu_inline: bool,
+    /// Whether `asm` is an identifier as any other: in the editions of ISO.
+    pub no_asm: bool,
+    /// The same for `typeof`: in those before C23.
+    pub no_typeof: bool,
+    /// The same for `inline`, which C99 brought: in the C89 of ISO.
+    pub no_inline: bool,
+    /// The same for `restrict`: in C89, that of GNU too.
+    pub no_restrict: bool,
+    /// [`Options::common`].
+    pub common: bool,
+}
+
+impl Dialect {
+    /// The words that are identifiers in the dialect and keywords in others.
+    /// Their GNU spellings (`__inline__`, `__restrict`, `__asm__`,
+    /// `__typeof__`) are keywords everywhere.
+    pub fn plain_words(&self) -> impl Iterator<Item = &'static str> {
+        let words = [
+            (self.no_asm, "asm"),
+            (self.no_typeof, "typeof"),
+            (self.no_inline, "inline"),
+            (self.no_restrict, "restrict"),
+        ];
+        words.into_iter().filter(|w| w.0).map(|w| w.1)
+    }
 }
 
 impl Options {
@@ -456,6 +505,11 @@ impl Options {
             implicit_functions: c89 || self.implicit_functions && !c23,
             implicit_int: c89 || self.implicit_int && !c23,
             gnu_inline: c89 || self.gnu89_inline,
+            no_asm: self.iso,
+            no_typeof: self.iso && !c23,
+            no_inline: self.iso && c89,
+            no_restrict: c89,
+            common: self.common,
         }
     }
 
@@ -570,6 +624,7 @@ impl Default for Options {
             fp_contract: FpContract::On,
             standard: Standard::C17,
             gnu89_inline: false,
+            common: false,
             implicit_functions: false,
             implicit_int: false,
             iso: false,
@@ -736,7 +791,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 25\0");
+        out.extend_from_slice(b"ryvex-c front-end 26\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -757,6 +812,11 @@ impl Preprocessed {
             (d.implicit_functions, b"implicit functions\0"),
             (d.implicit_int, b"implicit int\0"),
             (d.gnu_inline, b"-fgnu89-inline\0"),
+            (d.no_asm, b"no asm\0"),
+            (d.no_typeof, b"no typeof\0"),
+            (d.no_inline, b"no inline\0"),
+            (d.no_restrict, b"no restrict\0"),
+            (d.common, b"-fcommon\0"),
         ] {
             if on {
                 out.extend_from_slice(name);
@@ -764,7 +824,7 @@ impl Preprocessed {
         }
         for t in &self.tokens {
             let kind = match t.kind {
-                lex::Kind::Ident => b'i',
+                lex::Kind::Ident | lex::Kind::Name => b'i',
                 lex::Kind::Number => b'n',
                 lex::Kind::Char => b'c',
                 lex::Kind::Str => b's',

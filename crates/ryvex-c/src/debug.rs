@@ -45,6 +45,14 @@ pub struct FunctionDebug {
     pub vars: Vec<VarDebug>,
 }
 
+impl FunctionDebug {
+    /// The name the source gives it: that of its symbol, but for the local
+    /// copy of an inline definition.
+    pub fn source_name(&self) -> &str {
+        self.name.strip_suffix(".inline").unwrap_or(&self.name)
+    }
+}
+
 /// A variable of a function.
 #[derive(Clone, Debug)]
 pub struct VarDebug {
@@ -105,6 +113,8 @@ pub(crate) fn of_unit(
     // The variables `static` in a function: `f.name.N`.
     let static_local = |g: &crate::ast::GlobalVar, f: &str| -> Option<String> {
         let rest = g.name.strip_prefix(f)?.strip_prefix('.')?;
+        // Of an inline definition, which had the symbol of its copy.
+        let rest = rest.strip_prefix("inline.").filter(|r| r.contains('.')).unwrap_or(rest);
         let (name, n) = rest.rsplit_once('.')?;
         n.parse::<u32>().ok().map(|_| name.to_string())
     };

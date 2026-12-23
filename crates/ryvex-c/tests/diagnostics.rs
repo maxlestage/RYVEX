@@ -69,6 +69,56 @@ fn attributes_not_supported() {
     check("typedef float c __attribute__((mode(SI)));\n", 1, 37, "the mode is not one of the type 'float'");
 }
 
+/// The writes of `const` objects, which GCC and clang both refuse, and the
+/// writes near them, which one of them accepts at least.
+#[test]
+fn writes_of_const_objects() {
+    let head = "struct c { const int k; int m; }; struct n { struct c in; int z; }; struct p { int v, a[3]; };
+struct arrays { struct c a[2]; }; struct bits { const int b : 3; int o; }; typedef const int row[2];
+extern const int ci; extern const struct p cp; extern struct c s1, s2; extern struct n n1, n2;
+extern const int arr[3]; extern row two[2]; extern const int *pc; extern int *const cpt; extern const struct p *pp;
+extern struct arrays a1, a2; extern struct bits b1; extern int i; extern const _Atomic int at;
+void f(const int par) { ";
+    let refused = [
+        ("ci = 1;", 1, "an assignment of a const object"),
+        ("ci += 1;", 1, "an assignment of a const object"),
+        ("ci++;", 1, "'++' of a const object"),
+        ("--ci;", 3, "'--' of a const object"),
+        ("cp.v = 1;", 4, "an assignment of a const object"),
+        ("cp.a[1] = 1;", 5, "an assignment of a const object"),
+        ("arr[0] = 1;", 4, "an assignment of a const object"),
+        ("two[1][0] = 1;", 7, "an assignment of a const object"),
+        ("*pc = 1;", 1, "an assignment of a const object"),
+        ("cpt = 0;", 1, "an assignment of a const object"),
+        ("pp->a[0]++;", 6, "'++' of a const object"),
+        ("s1.k = 1;", 4, "an assignment of a const object"),
+        ("s1 = s2;", 1, "an assignment of a 'struct c', whose member 'k' is const"),
+        ("n1 = n2;", 1, "an assignment of a 'struct n', whose member 'k' is const"),
+        ("n1.in = s1;", 4, "an assignment of a 'struct c', whose member 'k' is const"),
+        ("par = 1;", 1, "an assignment of a const object"),
+        ("at = 1;", 1, "an assignment of a const object"),
+        ("__typeof__(ci) x = 1; x = 2;", 23, "an assignment of a const object"),
+        ("__func__[0] = 1;", 9, "an assignment of a const object"),
+        ("__builtin_add_overflow(1, 2, &ci);", 30, "'__builtin_add_overflow' would write a const object"),
+    ];
+    let start = head.lines().last().unwrap().len() as u32 + 1;
+    for (line, col, message) in refused {
+        check(&format!("{head}{line} }}\n"), 6, start + col - 1, message);
+    }
+    let accepted = [
+        "s1.m = 1; n1.in.m = 2; n1.z = 3; pc = 0; *cpt = 1; *(int *)pc = 1;",
+        "a1 = a2; b1.b = 1; \"abc\"[0] = 'x'; { __auto_type x = ci; x = 2; }",
+        "struct { const int *p; } x, y = {0}; x = y; const int *q[2]; q[0] = pc; i = ci;",
+        "__typeof__(+ci) x = 1; x = 2; const struct p y = {1}; (void)y; for (const int *w = arr; w < arr + 3; w++);",
+    ];
+    for line in accepted {
+        let src = format!("{head}{line} }}\n");
+        if let Err(e) = ryvex_c::compile_str("t.c", &src, &Options::new(Arch::X86_64, Level::O0)) {
+            panic!("{line}: {e}");
+        }
+    }
+}
+
 /// The convention of Windows on x86-64 Linux, and that of System V on
 /// Windows, wherever a call would follow it; where they are those of the
 /// target, or where nothing is called (the convention of i686 on another),

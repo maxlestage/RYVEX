@@ -502,6 +502,11 @@ pub struct Parser {
     /// call (another name may have the same symbol: the one of the
     /// library, as glibc's `__realpath_alias`).
     gnu_copies: HashMap<Rc<str>, Rc<str>>,
+    /// The functions with an inline definition of C99, which is not the
+    /// external one: the symbol of each, and that of the local copy its
+    /// calls by name call ([`Parser::gnu_copies`] too). The definition is
+    /// the external one after all if a later declaration says so.
+    inline_copies: Vec<(Rc<str>, Rc<str>)>,
     /// The symbols of the functions declared `inline` with `gnu_inline`.
     gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
@@ -599,7 +604,7 @@ pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit
 /// floats, by token too; with those that make symbols weak; and in the
 /// dialect given.
 pub fn parse_packed(
-    tokens: Vec<Token>,
+    mut tokens: Vec<Token>,
     target: Target,
     packs: Vec<(usize, u64)>,
     contracts: Vec<(usize, Option<FpContract>, Loc)>,
@@ -607,6 +612,12 @@ pub fn parse_packed(
     weaks: Vec<WeakPragma>,
     dialect: Dialect,
 ) -> std::result::Result<Unit, Vec<Error>> {
+    let plain: Vec<&str> = dialect.plain_words().collect();
+    if !plain.is_empty() {
+        for t in tokens.iter_mut().filter(|t| t.kind == Kind::Ident && plain.contains(&&*t.text)) {
+            t.kind = Kind::Name;
+        }
+    }
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
     p.contracts = contracts;
@@ -620,6 +631,7 @@ pub fn parse_packed(
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
             unit.types = std::mem::take(&mut p.types);
+            unit.common = dialect.common;
             Ok(unit)
         }
         Err(e) => Err(vec![e]),
@@ -726,6 +738,7 @@ impl Parser {
             overloads: HashMap::new(),
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
+            inline_copies: vec![],
             gnu_inline: HashSet::new(),
             c23: false,
             dialect: Dialect::default(),
@@ -799,7 +812,12 @@ impl Parser {
 
     /// An identifier (not a keyword).
     fn is_ident(&self) -> bool {
-        !self.at_end() && self.peek().kind == Kind::Ident && !self.is_keyword(&self.peek().text)
+        !self.at_end() && self.is_name(self.peek())
+    }
+
+    /// Whether a token is an identifier (not a keyword).
+    fn is_name(&self, t: &Token) -> bool {
+        t.kind == Kind::Name || t.kind == Kind::Ident && !self.is_keyword(&t.text)
     }
 
     fn is_keyword(&self, word: &str) -> bool {
@@ -963,7 +981,7 @@ impl Parser {
     }
 
     fn is_typedef_name(&self, t: &Token) -> bool {
-        t.kind == Kind::Ident && matches!(self.lookup(&t.text), Some(Sym::Typedef(..)))
+        matches!(t.kind, Kind::Ident | Kind::Name) && matches!(self.lookup(&t.text), Some(Sym::Typedef(..)))
     }
 
     /// Whether the next token starts a declaration or a type name.
@@ -972,8 +990,8 @@ impl Parser {
             return false;
         }
         let t = self.peek();
-        t.kind == Kind::Ident
-            && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t) || self.c23 && &*t.text == "constexpr")
+        let word = t.kind == Kind::Ident;
+        word && (DECL_START.contains(&&*t.text) || self.c23 && &*t.text == "constexpr") || self.is_typedef_name(t)
     }
 
     fn char_type(&self) -> Type {
@@ -1088,7 +1106,26 @@ impl Parser {
             i += 1;
             keep[i - 1]
         });
+        self.finish_inline();
         self.finish_symbols()
+    }
+
+    /// The inline definitions that a declaration after them, without
+    /// `inline` or with `extern`, makes the external ones (C17 6.7.4p7), as
+    /// the file of a program that gives the functions of a header their
+    /// external definitions does.
+    fn finish_inline(&mut self) {
+        for (sym, copy) in std::mem::take(&mut self.inline_copies) {
+            if !self.external_decls.contains(&sym) && !self.is_weak(&sym) {
+                continue;
+            }
+            let Some(def) = self.unit.functions.iter_mut().find(|f| f.name == copy) else { continue };
+            (def.name, def.linkage) = (sym.clone(), Linkage::Export);
+            self.unit.func_types.insert(sym.clone(), def.ty.clone());
+            if copy != sym {
+                self.unit.external_inlines.insert(copy, sym);
+            }
+        }
     }
 
     /// The pragmas of contraction just before the token at `self.pos`: what
@@ -1284,7 +1321,21 @@ impl Parser {
                     // 6.7.4): the module keeps its own copy.
                     // One that is weak is a definition all the same.
                     let own = storage == Storage::None && !self.external_decls.contains(&sym) && !self.is_weak(&sym);
+                    // On Windows, as with the compilers of Microsoft and
+                    // clang there, no other module need define it, and its
+                    // address is that of the copy.
+                    if own && self.os != Os::Windows && !self.is_static_function(&sym) {
+                        let copy: Rc<str> = format!("{sym}.inline").into();
+                        self.hints.insert(copy.clone(), self.hints.get(&sym).copied().unwrap_or_default());
+                        self.gnu_copies.insert(name.clone(), copy.clone());
+                        self.inline_copies.push((sym, copy.clone()));
+                        let quals = d.quals.chain();
+                        return self.function_def(name, copy, (f, quals), params, Storage::Static, loc, false);
+                    }
                     let storage = if own { Storage::Static } else { storage };
+                    if own {
+                        self.inline_copies.push((sym.clone(), sym.clone()));
+                    }
                     return self.function_def(name, sym, (f, d.quals.chain()), params, storage, loc, true);
                 }
                 if storage == Storage::Static {
@@ -1827,9 +1878,12 @@ impl Parser {
                 continue;
             }
             let t = self.peek().clone();
-            if t.kind != Kind::Ident {
+            if !matches!(t.kind, Kind::Ident | Kind::Name) {
                 break;
             }
+            // An identifier that is a keyword in other dialects is no word
+            // of these.
+            let word = if t.kind == Kind::Name { "" } else { &*t.text };
             let set_storage = |s: Storage, storage: &mut Storage| -> Result<()> {
                 if *storage != Storage::None {
                     return err(t.loc, "more than one storage class");
@@ -1837,7 +1891,7 @@ impl Parser {
                 *storage = s;
                 Ok(())
             };
-            match &*t.text {
+            match word {
                 "typedef" => set_storage(Storage::Typedef, &mut storage)?,
                 "extern" => set_storage(Storage::Extern, &mut storage)?,
                 "static" => set_storage(Storage::Static, &mut storage)?,
@@ -2049,8 +2103,10 @@ impl Parser {
                             // The first of two names, or a name before a
                             // `*`, is that of a type nothing declares; else
                             // the type is missing, an `int` in C89.
-                            let name =
-                                self.is_ident() && self.peek_at(1).is_none_or(|t| t.kind == Kind::Ident || t.is("*"));
+                            let name = self.is_ident()
+                                && self
+                                    .peek_at(1)
+                                    .is_none_or(|t| t.is("*") || matches!(t.kind, Kind::Ident | Kind::Name));
                             if name || self.pos == start && !may_miss {
                                 return err(loc, format!("unknown type name '{}'", self.peek().text));
                             }
@@ -2684,7 +2740,7 @@ impl Parser {
         if t.is("__attribute__") || t.is("__attribute") {
             return true;
         }
-        t.kind == Kind::Ident && !self.is_keyword(&t.text) && !self.is_typedef_name(t)
+        self.is_name(t) && !self.is_typedef_name(t)
     }
 
     fn type_suffix(&mut self, ty: Type) -> Result<Type> {
@@ -4568,8 +4624,14 @@ mod tests {
     fn inline_definitions() {
         let linkage = |u: &Unit, name: &str| u.functions.iter().find(|f| &*f.name == name).unwrap().linkage;
         let u = parse_src("inline int sq(int x) { return x * x; } int g(void) { return sq(2); }").unwrap();
-        assert_eq!(linkage(&u, "sq"), Linkage::Local);
+        // The local copy of the calls; `sq` itself is of another unit.
+        assert_eq!(linkage(&u, "sq.inline"), Linkage::Local);
         assert_eq!(linkage(&u, "g"), Linkage::Export);
+        assert!(u.functions.iter().all(|f| &*f.name != "sq") && u.external_inlines.is_empty());
+        // Unless a later declaration makes the definition the external one.
+        let u = parse_src("inline int sq(int x) { return x * x; } int g(void) { return sq(2); } int sq(int);").unwrap();
+        assert_eq!(linkage(&u, "sq"), Linkage::Export);
+        assert_eq!(u.external_inlines.get("sq.inline").map(|s| &**s), Some("sq"));
         let u = parse_src("int sq(int); inline int sq(int x) { return x * x; }").unwrap();
         assert_eq!(linkage(&u, "sq"), Linkage::Export);
         let u = parse_src("extern inline int sq(int x) { return x * x; }").unwrap();

@@ -110,6 +110,17 @@ int main(void) {
     n += isnan(next(1.0)) + isfinite(next(1.0)) + isnormal(next(1.0)) + (fpclassify(next(1.0)) == FP_NORMAL);
     put_long(n * 100 + reads);
     put_char('\n');
+    /* Signaling NaNs, by their bits: to compute with one makes it quiet. */
+    static const union { double d; unsigned long long bits; } nans[] = {
+        {__builtin_nans("")}, {__builtin_nans("0x12")}, {-__builtin_nans("9")},
+    };
+    for (unsigned i = 0; i < sizeof nans / sizeof *nans; i++) {
+        put_hex((unsigned long)(nans[i].bits >> 32));
+        put_hex((unsigned long)(nans[i].bits & 0xffffffff));
+    }
+    static const long double big = __builtin_nansl("1");
+    put_long(isnan(big) != 0);
+    put_char('\n');
     flush();
     return 0;
 }
