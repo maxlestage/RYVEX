@@ -77,8 +77,9 @@ const PLAIN: &[(&str, &str)] = &[
 
 /// Those of `<math.h>`, each in three: on `double`, on `float` with `f` at
 /// the end of its name and on `long double` with `l`. `x` is that type, `X`
-/// a pointer to it, `q` a `long double`, `I` an `int *`, the others as in
-/// [`PLAIN`].
+/// a pointer to it, `C` the `_Complex` type of parts of it, `q` a `long
+/// double`, `I` an `int *`, the others as in [`PLAIN`]. Those of
+/// `<complex.h>` are here too.
 const MATH: &[(&str, &str)] = &[
     ("x:x", "acos acosh asin asinh atan atanh cbrt cos cosh erf erfc exp exp10 exp2 expm1 lgamma log log10"),
     ("x:x", "log1p log2 logb sin sinh sqrt tan tanh tgamma"),
@@ -95,6 +96,9 @@ const MATH: &[(&str, &str)] = &[
     ("l:x", "lrint lround"),
     ("L:x", "llrint llround"),
     ("v:xXX", "sincos"),
+    ("x:C", "cabs carg"),
+    ("C:C", "cacos cacosh casin casinh catan catanh ccos ccosh cexp clog cproj csin csinh csqrt ctan ctanh"),
+    ("C:CC", "cpow"),
 ];
 
 /// The prototype of `name` in a table.
@@ -140,6 +144,7 @@ impl Parser {
             'V' => self.va_list_type().decay(),
             'x' => x.clone(),
             'X' => Type::ptr(x.clone()),
+            'C' => Type::complex(x).expect("a floating type"),
             'q' => Type::Double(true),
             'I' => Type::ptr(INT),
             _ => INT,
@@ -212,7 +217,7 @@ impl Parser {
     }
 
     /// [`Parser::arguments`], from `least` to `most` of them.
-    fn some_arguments(&mut self, name: &str, least: usize, most: usize, loc: Loc) -> Result<Vec<Expr>> {
+    pub(super) fn some_arguments(&mut self, name: &str, least: usize, most: usize, loc: Loc) -> Result<Vec<Expr>> {
         let args = self.arguments()?;
         if args.len() < least {
             return err(loc, format!("too few arguments to '{name}'"));
@@ -244,6 +249,9 @@ impl Parser {
     pub(super) fn other_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
         let Some(base) = name.strip_prefix("__builtin_") else { return Ok(None) };
         if let Some(e) = self.bit_builtin(name, base, loc)? {
+            return Ok(Some(e));
+        }
+        if let Some(e) = self.complex_builtin(base, loc)? {
             return Ok(Some(e));
         }
         let nothing = |p: &Parser| p.cast(Expr::int(0, INT, loc), &Type::Void);
@@ -285,8 +293,9 @@ impl Parser {
                     t if t.is_integer() => 1,
                     Type::Ptr(_) => 5,
                     t if t.is_float() => 8,
+                    t if t.is_complex() => 9,
                     Type::Record(id) => {
-                        if self.types.records[*id as usize].union {
+                        if self.types.record(*id).union {
                             13
                         } else {
                             12

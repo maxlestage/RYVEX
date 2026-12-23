@@ -21,6 +21,7 @@
 //! the functions return ([`Qualifiers`]).
 
 mod atomic;
+mod complex;
 mod expr;
 mod fortify;
 mod library;
@@ -37,6 +38,7 @@ use crate::types::*;
 use fortify::{FnExtra, Overload};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 pub use symbols::WeakPragma;
@@ -98,6 +100,8 @@ const KEYWORDS: &[&str] = &[
     "__typeof_unqual__",
     "__auto_type",
     "_BitInt",
+    "__real__",
+    "__imag__",
 ];
 
 /// The words C23 adds that are not those of C17 under another name:
@@ -507,6 +511,9 @@ pub struct Parser {
     /// calls by name call ([`Parser::gnu_copies`] too). The definition is
     /// the external one after all if a later declaration says so.
     inline_copies: Vec<(Rc<str>, Rc<str>)>,
+    /// Whether the unit needs the functions of [`crate::complex`] for the
+    /// numbers of `double`, and for those of `float`.
+    complex_functions: Cell<(bool, bool)>,
     /// The symbols of the functions declared `inline` with `gnu_inline`.
     gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
@@ -632,6 +639,7 @@ pub fn parse_packed(
             let mut unit = std::mem::take(&mut p.unit);
             unit.types = std::mem::take(&mut p.types);
             unit.common = dialect.common;
+            unit.limited_range = dialect.limited_range;
             Ok(unit)
         }
         Err(e) => Err(vec![e]),
@@ -645,8 +653,11 @@ pub fn parse_packed(
 fn gnu_word(text: &str) -> Option<&'static str> {
     let word = text.strip_prefix("__")?;
     Some(match word.strip_suffix("__").unwrap_or(word) {
+        "complex" => "_Complex",
         "const" => "const",
+        "imag" => "__imag__",
         "inline" => "inline",
+        "real" => "__real__",
         "restrict" => "restrict",
         "signed" => "signed",
         "typeof" => "typeof",
@@ -694,7 +705,8 @@ impl Parser {
                 long_double_refused: crate::abi::long_double_refused(target),
                 soft_float: target.softfp(),
                 ..Types::default()
-            },
+            }
+            .with_complex(),
             scopes: vec![Scope::default()],
             unit: Unit {
                 os,
@@ -739,6 +751,7 @@ impl Parser {
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
             inline_copies: vec![],
+            complex_functions: Cell::default(),
             gnu_inline: HashSet::new(),
             c23: false,
             dialect: Dialect::default(),
@@ -1086,6 +1099,7 @@ impl Parser {
             }
             self.external_decl()?;
         }
+        self.define_complex_functions()?;
         // Tentative definitions of arrays of unknown size have one element.
         for g in &mut self.unit.globals {
             if let Type::Array(e, None) = &g.ty {
@@ -1458,6 +1472,16 @@ impl Parser {
                 InitKind::Scalar(e, _) | InitKind::Copy(e) => e,
                 InitKind::Bytes(_) => continue,
             };
+            if e.ty.is_complex() {
+                if crate::complex::parts(e, &self.types).is_none() {
+                    return err(e.loc, "the initializer of a constexpr object is not a constant");
+                }
+                // The name of a `_Complex` one stands for its value too.
+                if ty.is_complex() {
+                    return Ok(Some(Expr { loc, ..e.clone() }));
+                }
+                continue;
+            }
             if consteval::eval(e, &self.types).is_none() {
                 return err(e.loc, "the initializer of a constexpr object is not a constant");
             }
@@ -1858,7 +1882,7 @@ impl Parser {
         // Counts of the type specifiers.
         let (mut void, mut bool_, mut char_, mut short, mut int, mut long, mut float, mut double) =
             (0, 0, 0, 0, 0, 0, 0, 0);
-        let mut int128 = 0;
+        let (mut int128, mut complex) = (0, 0);
         let (mut signed, mut unsigned) = (0, 0);
         let mut other: Option<Type> = None;
         // The name of a type among the specifiers, and the qualifiers
@@ -1969,7 +1993,8 @@ impl Parser {
                 "double" => double += 1,
                 "signed" => signed += 1,
                 "unsigned" => unsigned += 1,
-                "_Complex" | "_Imaginary" => return err(t.loc, "complex types are not supported"),
+                "_Complex" => complex += 1,
+                "_Imaginary" => return err(t.loc, "imaginary types are not supported"),
                 "__int128" if self.types.ilp32 => return err(t.loc, "__int128 is not supported on this target"),
                 "__int128" => int128 += 1,
                 "_BitInt" => {
@@ -2011,8 +2036,18 @@ impl Parser {
                     continue;
                 }
                 _ => {
-                    let counted =
-                        void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
+                    let counted = void
+                        + bool_
+                        + char_
+                        + short
+                        + int
+                        + long
+                        + float
+                        + double
+                        + signed
+                        + unsigned
+                        + int128
+                        + complex;
                     if counted == 0
                         && other.is_none()
                         && let Some(Sym::Typedef(ty, quals, id)) = self.lookup(&t.text)
@@ -2029,6 +2064,14 @@ impl Parser {
             self.pos += 1;
         }
         let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
+        if complex > 0 && (complex > 1 || other.is_some() || int128 > 0 || bitint.is_some()) {
+            return err(loc, "invalid combination of type specifiers with _Complex");
+        }
+        // `_Complex` alone, as GCC and clang have it.
+        if complex > 0 && counted == 0 {
+            double = 1;
+        }
+        let counted = counted + complex;
         if let Some((n, nloc)) = bitint {
             if other.is_some() || counted != signed + unsigned || signed + unsigned > 1 {
                 return err(loc, "invalid combination of type specifiers");
@@ -2127,6 +2170,17 @@ impl Parser {
                     _ => return err(loc, "invalid combination of type specifiers"),
                 }
             }
+        };
+        let ty = if complex > 0 {
+            let Some(ty) = Type::complex(&ty) else {
+                return err(loc, format!("'_Complex {}' is invalid", self.types.name(&ty)));
+            };
+            if attrs.vector.is_some() {
+                return err(loc, "a mode or a vector of _Complex numbers is not supported");
+            }
+            ty
+        } else {
+            ty
         };
         let ty = self.vector_type(ty, attrs.vector.take())?;
         Ok((ty, storage, attrs))
@@ -3158,6 +3212,7 @@ impl Parser {
                         return err(e.loc, "the initializer of an object with static storage is not constant");
                     }
                 }
+                InitKind::Copy(e) if crate::complex::parts(e, &self.types).is_some() => {}
                 InitKind::Copy(e) => {
                     return err(e.loc, "the initializer of an object with static storage is not constant");
                 }
@@ -3940,6 +3995,7 @@ impl Parser {
     fn cond_value(&mut self) -> Result<Expr> {
         let e = self.expr()?;
         let e = self.rvalue(e);
+        let e = self.as_condition(e);
         if !e.ty.is_scalar() {
             return err(e.loc, format!("a condition of type '{}', not a scalar", self.types.name(&e.ty)));
         }
@@ -4048,6 +4104,12 @@ impl Parser {
                 self.init_array(elem, Some(*n as u64), off, out, false)?;
                 Ok(())
             }
+            Type::Record(_) if ty.is_complex() => {
+                let e = self.assign_expr()?;
+                let e = self.assign_conv(e, ty, "initialization")?;
+                self.init_put(out, off, InitKind::Copy(e));
+                Ok(())
+            }
             Type::Record(id) => {
                 // A structure expression, or members with braces left out.
                 let start = self.pos;
@@ -4089,6 +4151,21 @@ impl Parser {
                     return Ok(());
                 }
                 self.init_array(elem, *n, off, out, true)?;
+                Ok(())
+            }
+            Type::Record(_) if ty.is_complex() => {
+                if self.eat("}") {
+                    let size = self.size_of(ty) as usize;
+                    self.init_put(out, off, InitKind::Bytes(vec![0; size]));
+                    return Ok(());
+                }
+                if let Some(e) = self.complex_braces(ty)? {
+                    self.init_put(out, off, InitKind::Copy(e));
+                    return Ok(());
+                }
+                self.init_elem(ty, off, out, false)?;
+                self.eat(",");
+                self.expect("}")?;
                 Ok(())
             }
             Type::Record(id) => self.init_record(*id, off, out, true),

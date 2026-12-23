@@ -356,6 +356,7 @@ fn calling_convention(arch: Arch) {
         ("registers.c", 640, &["WIDE=double"][..]),
         ("many_variable.c", 52, &[][..]),
         ("bitint.c", 120, &[][..]),
+        ("complex.c", 1000, if arch == Arch::Riscv64 { &["NO_WIDE_RECORDS"][..] } else { &[][..] }),
     ];
     if arch != Arch::Riscv64 {
         files.push(("variable.c", 150, &[][..]));

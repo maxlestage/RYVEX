@@ -67,6 +67,8 @@
 //! ([`FnGen::pin`]), so that a backend does it there, once, whether the
 //! program reads the result or not.
 
+mod complex;
+
 use crate::FpContract;
 use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
@@ -82,6 +84,7 @@ use ryvex_ir::{
     Alias, BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc,
     Scalar, SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Used, Value, Wrap,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -428,6 +431,35 @@ fn types_pointer(unit: &Unit) -> u32 {
     unit.types.pointer_size() as u32
 }
 
+/// An initializer with the constant `_Complex` numbers of it as their two
+/// parts.
+fn constant_parts<'i>(init: &'i Init, types: &Types) -> Cow<'i, Init> {
+    if !init.items.iter().any(|item| matches!(&item.kind, InitKind::Copy(e) if e.ty.is_complex())) {
+        return Cow::Borrowed(init);
+    }
+    let mut items = vec![];
+    for item in &init.items {
+        if let InitKind::Copy(e) = &item.kind
+            && let Some(part) = e.ty.complex_part()
+            && let Some(parts) = crate::complex::parts(e, types)
+        {
+            for (i, c) in parts.into_iter().enumerate() {
+                let kind = match c {
+                    Const::Int(v) => ExprKind::Int(v),
+                    Const::Float(f) => ExprKind::Float(f),
+                    Const::Quad(q) => ExprKind::Quad(q),
+                    Const::Addr(..) => unreachable!("a number"),
+                };
+                let offset = item.offset + i as u64 * types.size(part);
+                items.push(InitItem { offset, kind: InitKind::Scalar(Expr::new(kind, part.clone(), e.loc), None) });
+            }
+            continue;
+        }
+        items.push(item.clone());
+    }
+    Cow::Owned(Init { items })
+}
+
 /// The bytes and relocations of a variable with static storage.
 fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     let types = &unit.types;
@@ -436,7 +468,7 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     let size = g.init.as_ref().map_or(size, |init| init.extent(size, types)) as usize;
     let mut bytes = vec![0u8; size];
     let mut relocs: Vec<Reloc> = vec![];
-    if let Some(init) = &g.init {
+    if let Some(init) = g.init.as_ref().map(|init| constant_parts(init, types)) {
         for item in &init.items {
             let off = item.offset as usize;
             match &item.kind {
@@ -2459,8 +2491,18 @@ impl<'a> FnGen<'a> {
         // Windows on ARM64 and ARMv7 pass the named parameters of a function
         // with variable arguments otherwise than those of the others.
         let all_integers = self.conv.variadic_all_integers() || self.conv.variadic_base();
-        let named = (fty.variadic && all_integers).then_some(fty.params.len());
-        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, named, false);
+        let types = self.params_apart(&fty.params);
+        // Which parameter each value of these types is, or is a part of,
+        // and at which byte.
+        let mut places = vec![];
+        for (i, t) in fty.params.iter().enumerate() {
+            places.push((i, 0));
+            if let Some(part) = self.apart(t, false) {
+                places.push((i, self.types.size(part) as i64));
+            }
+        }
+        let named = (fty.variadic && all_integers).then_some(types.len());
+        let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, false);
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
@@ -2550,27 +2592,29 @@ impl<'a> FnGen<'a> {
             }
             for (pi, class) in sig.params.iter().enumerate() {
                 k += sig.pads[pi].len();
-                let local = def.params[pi] as usize;
+                let (param, at) = places[pi];
+                let local = def.params[param] as usize;
                 let lty = def.locals[local].ty.value().clone();
+                let lty = self.apart(&lty, false).cloned().unwrap_or(lty);
                 let slot = self.locals[local];
                 match class {
                     Class::Ignore | Class::X87 => {}
                     Class::Scalar(_) => {
                         // A parameter of an old-style definition comes
                         // promoted, and is converted to its type.
-                        let pty = &fty.params[pi];
+                        let pty = &types[pi];
                         let v = if *pty != lty && pty.is_arith() && lty.is_arith() {
                             let v = self.resize_param(incoming[k], pty);
                             self.conv(v, pty, &lty)
                         } else {
                             self.resize_param(incoming[k], &lty)
                         };
-                        self.store(v, slot, 0);
+                        self.store(v, slot, at);
                         k += 1;
                     }
                     Class::Pieces(ps) => {
                         for (_, off) in ps {
-                            self.store_piece(incoming[k], slot, *off as i64, 0);
+                            self.store_piece(incoming[k], slot, at + *off as i64, 0);
                             k += 1;
                         }
                     }
@@ -2704,6 +2748,9 @@ impl<'a> FnGen<'a> {
             self.store(z, zero, 0);
             self.store(z, zero, 8);
             self.x87_call(X87::Return, vec![zero], None);
+            if self.def.ty.ret.is_complex() {
+                self.x87_call(X87::Return, vec![zero], None);
+            }
             self.term(Term::Ret(None));
             return;
         }
@@ -3227,6 +3274,9 @@ impl<'a> FnGen<'a> {
             }
             return Ok(());
         };
+        if self.return_complex(e)? {
+            return Ok(());
+        }
         match class {
             Class::Ignore => {
                 self.expr(e)?;
@@ -3388,6 +3438,10 @@ impl<'a> FnGen<'a> {
                     let v = self.rval(e)?;
                     self.store_lv(LV { bits: *bits, ..place }, v, &e.ty);
                 }
+                InitKind::Copy(e) if let Some(part) = e.ty.complex_part() => {
+                    let parts = self.parts(e)?;
+                    self.store_parts(parts, place, part)?;
+                }
                 InitKind::Copy(e) => {
                     let src = self.mem(e)?;
                     let n = self.size(&e.ty);
@@ -3538,6 +3592,9 @@ impl<'a> FnGen<'a> {
     }
 
     fn compare(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Value> {
+        if a.ty.is_complex() || b.ty.is_complex() {
+            return self.compare_complex(op, a, b);
+        }
         if self.types.is_quad(&a.ty) {
             let x = self.wide(a)?;
             let y = self.wide(b)?;
@@ -3695,7 +3752,9 @@ impl<'a> FnGen<'a> {
                     return Path::Union;
                 }
                 let size = self.types.size(&f.ty);
+                // A part of a `_Complex` number is a scalar as another.
                 match self.path(b) {
+                    Path::Plain if b.ty.is_complex() => Path::Plain,
                     Path::Plain => Path::Member { record: id, from: f.offset, to: Some(f.offset + size), exact: true },
                     Path::Member { record, from, exact: true, .. } => {
                         let at = from + f.offset;
@@ -4455,6 +4514,9 @@ impl<'a> FnGen<'a> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<RV> {
+        if let Some(v) = self.expr_complex(e)? {
+            return Ok(v);
+        }
         if let Some(v) = self.expr_wide(e)? {
             return Ok(v);
         }
@@ -4797,8 +4859,8 @@ impl<'a> FnGen<'a> {
                 RV::None
             }
             ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, e.loc)?),
-            ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) => {
-                return err(e.loc, "internal error: a vector operation not lowered");
+            ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) | ExprKind::Complex(..) => {
+                return err(e.loc, "internal error: an operation not lowered");
             }
             ExprKind::Alloca(size, align) => {
                 self.holds = Holds::Buffers;
@@ -5707,6 +5769,24 @@ impl<'a> FnGen<'a> {
         // Where the call is, for a debugger: at its callee, as other
         // compilers give it.
         self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
+        self.call_values(target, fty, vals, ret_ty, args, loc)
+    }
+
+    /// A call of a function, by its symbol or its address, with the values
+    /// of its arguments, the type each is passed as, and whether it is a
+    /// variable one; `args`, the arguments as they were written.
+    fn call_values(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        fty: Rc<FuncType>,
+        vals: Vec<(RV, Type, bool)>,
+        ret_ty: &Type,
+        args: &[Expr],
+        loc: Loc,
+    ) -> Result<RV> {
+        let direct = target.as_ref().ok().cloned();
+        let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
+        let (fty, vals) = self.with_apart(fty, vals, external, loc)?;
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
         // Variadic functions of the module take every register and stack
         // slot of variable arguments, see [`abi::variadic_params`]. So do
@@ -5735,7 +5815,6 @@ impl<'a> FnGen<'a> {
         let unknown = matches!(self.conv, Conv::Elfv2 | Conv::Elfv1) && !fty.prototyped;
         let named = if unknown { Some(0) } else { fty.variadic.then_some(fty.params.len()) };
         let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
-        let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
         // A function with variable arguments of another module, and a
         // structure that goes whole to the stack (it does not find all the
         // registers it wants, or x86-64 passes it in memory): the call that
@@ -6338,6 +6417,9 @@ impl<'a> FnGen<'a> {
 
     /// The value of a call as C sees it, from the values of its results.
     fn results(&mut self, results: Vec<Value>, sig: &abi::Sig, ret_ty: &Type, sret: Option<Value>) -> Result<RV> {
+        if let Some(v) = self.complex_result(&results, sig, ret_ty) {
+            return Ok(v);
+        }
         Ok(match &sig.ret {
             Class::Ignore => {
                 if ret_ty.is_aggregate_value() {
@@ -6805,6 +6887,9 @@ impl<'a> FnGen<'a> {
         let addr = self.va_list_addr(ap)?;
         if self.conv.words32() {
             return Ok(self.va_arg_words32(addr, ty));
+        }
+        if let Some(v) = self.va_arg_complex(addr, ty) {
+            return Ok(v);
         }
         if self.conv.va_list_is_pointer() {
             return Ok(self.va_arg_words(addr, ty));

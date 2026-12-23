@@ -11,7 +11,8 @@
 //!   directory of headers, and compiled by clang with the same headers
 //!   written to a directory;
 //! - the calling convention between ryvex-c and clang: the two sides of
-//!   `abi/abi.c`, of `abi/int128.c` and of `abi/vectors.c`, compiled by
+//!   `abi/abi.c`, of `abi/int128.c`, of `abi/vectors.c` and of
+//!   `abi/complex.c`, compiled by
 //!   one and the other in the four combinations, linked by `lld-link`,
 //!   and both by ryvex-c linked by RYVEX. Whatever compiles a side, the program prints the same;
 //! - constructors and destructors of several priorities
@@ -214,6 +215,17 @@ fn object(m: &ryvex_ir::Module) -> Object {
     obj
 }
 
+/// The functions that compute the products and the quotients of complex
+/// numbers for clang, over those of ryvex-c.
+const CALLED: &str = "
+#define PASS(name, own, type) \
+    type _Complex name(type a, type b, type c, type d) { return own(a, b, c, d); }
+PASS(__muldc3, __ryvex_muldc3_, double)
+PASS(__divdc3, __ryvex_divdc3_, double)
+PASS(__mulsc3, __ryvex_mulsc3_, float)
+PASS(__divsc3, __ryvex_divsc3_, float)
+";
+
 /// What clang and `lld-link` build the programs of reference with: the
 /// headers of RYVEX in a directory, the entry, and an import library for
 /// `msvcrt.dll` made from the tables of RYVEX.
@@ -244,6 +256,11 @@ impl Reference {
         let reference = Reference { dir };
         let start = reference.dir.write("start.c", START);
         reference.clang(&start, "start.obj", "-O1", &[]);
+        // The products and quotients of complex numbers, which clang calls
+        // in a library: those ryvex-c defines, under its names.
+        let text = [false, true].map(ryvex_c::complex::own_functions).concat();
+        let functions = reference.dir.write("complex.c", text.replace("static ", "").replace("c3(", "c3_(") + CALLED);
+        reference.clang(&functions, "complex.obj", "-O1", &[]);
         reference
     }
 
@@ -270,7 +287,7 @@ impl Reference {
         let mut cmd = Command::new("lld-link");
         cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib"]);
         cmd.arg(format!("/out:{}", out.display())).args(objects);
-        cmd.args(["start.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
+        cmd.args(["start.obj", "complex.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
         run(&mut cmd);
         out
     }
@@ -365,7 +382,7 @@ fn the_c_library_does_what_c_says() {
     }
     assert!(failures.is_empty(), "{} of {runs} runs differ:\n{}", failures.len(), failures.join("\n"));
     if std::env::var("RYVEX_C_ONLY").is_err() {
-        assert!(runs >= 34, "{runs} runs");
+        assert!(runs >= 36, "{runs} runs");
     }
 }
 
@@ -459,6 +476,15 @@ fn ryvex_c_and_clang_pass_bit_integers_with_the_convention_of_windows() {
 fn ryvex_c_and_clang_pass_vectors_with_the_convention_of_windows() {
     let Some(wine) = tools("vectors between ryvex-c and clang") else { return };
     both_ways(&wine, "vectors", 100);
+}
+
+/// `_Complex` numbers with the convention of Windows between ryvex-c and
+/// clang, in both directions and at both levels (`abi/complex.c`): those of
+/// 8 bytes or less in an integer register, the others by address.
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_with_the_convention_of_windows() {
+    let Some(wine) = tools("complex numbers between ryvex-c and clang") else { return };
+    both_ways(&wine, "complex", 1000);
 }
 
 /// Functions with variable arguments given 40 and 100 of them, of mixed

@@ -145,7 +145,9 @@ pub enum Type {
     /// local wherever the size is used.
     Vla(Rc<Type>, u32),
     Func(Rc<FuncType>),
-    /// A structure or a union, by its index in the table of records.
+    /// A structure or a union, by its index in the table of records; or a
+    /// `_Complex` type, whose two parts are the members of a structure as
+    /// far as its memory and its calls go ([`Type::complex`]).
     Record(u32),
     /// A vector (`__attribute__((vector_size(n)))`): its element, an
     /// integer or a floating type, the number of its elements (a power of
@@ -308,6 +310,21 @@ pub struct Field {
     pub named_align: NamedAlign,
 }
 
+impl Field {
+    /// The real or the imaginary part of a `_Complex` object.
+    fn of_part(ty: Type, offset: u64) -> Field {
+        Field {
+            name: None,
+            ty,
+            offset,
+            bits: None,
+            volatile: false,
+            quals: Qualifiers::default(),
+            named_align: NamedAlign::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub tag: Option<Rc<str>>,
@@ -416,6 +433,31 @@ pub const LONG: Type = Type::int(IntKind::Long, true);
 pub const ULONG: Type = Type::int(IntKind::Long, false);
 pub const BOOL: Type = Type::int(IntKind::Bool, false);
 pub const DOUBLE: Type = Type::Double(false);
+
+/// The types of the parts of the `_Complex` types: the floating types, as C
+/// has them, and the integers, as GNU C does.
+const COMPLEX_PARTS: &[Type] = &[
+    Type::Float,
+    Type::Double(false),
+    Type::Double(true),
+    Type::Int(IntKind::Char, true, PLAIN_CHAR),
+    Type::Int(IntKind::Char, false, PLAIN_CHAR),
+    Type::int(IntKind::Char, true),
+    Type::int(IntKind::Char, false),
+    Type::int(IntKind::Short, true),
+    Type::int(IntKind::Short, false),
+    INT,
+    UINT,
+    Type::int(IntKind::Long32, true),
+    Type::int(IntKind::Long32, false),
+    LONG,
+    ULONG,
+    Type::int(IntKind::LongLong, true),
+    Type::int(IntKind::LongLong, false),
+];
+/// The number a [`Type::Record`] has for the first of the `_Complex` types,
+/// the others after it: above those of any structure of a unit.
+const FIRST_COMPLEX: u32 = 0xffff_ff00;
 
 impl PartialEq for Type {
     fn eq(&self, o: &Type) -> bool {
@@ -619,8 +661,39 @@ impl Type {
         matches!(self, Type::Func(_))
     }
 
+    /// A structure or a union, or a `_Complex` type, which is one of two
+    /// members for what only moves its value.
     pub fn is_record(&self) -> bool {
         matches!(self, Type::Record(_))
+    }
+
+    /// The `_Complex` type whose parts have this type; `None` where C and
+    /// GNU C have none (`_Bool`, an enumeration, `__int128`, `_BitInt`).
+    pub fn complex(part: &Type) -> Option<Type> {
+        let at = COMPLEX_PARTS.iter().position(|t| t.identical(part))?;
+        Some(Type::Record(FIRST_COMPLEX + at as u32))
+    }
+
+    /// The type of the parts of a `_Complex` type, `None` for another type.
+    pub fn complex_part(&self) -> Option<&'static Type> {
+        match self {
+            Type::Record(id) => COMPLEX_PARTS.get(id.checked_sub(FIRST_COMPLEX)? as usize),
+            _ => None,
+        }
+    }
+
+    pub fn is_complex(&self) -> bool {
+        self.complex_part().is_some()
+    }
+
+    /// An arithmetic type, a `_Complex` one too.
+    pub fn is_number(&self) -> bool {
+        self.is_arith() || self.is_complex()
+    }
+
+    /// A scalar as C means it (6.2.5p21), a `_Complex` type too.
+    pub fn is_scalar_or_complex(&self) -> bool {
+        self.is_scalar() || self.is_complex()
     }
 
     pub fn is_vector(&self) -> bool {
@@ -718,6 +791,9 @@ impl Type {
 #[derive(Clone, Debug, Default)]
 pub struct Types {
     pub records: Vec<Record>,
+    /// The `_Complex` types as structures of two members, their parts, in
+    /// the order of [`Type::complex`] ([`Types::with_complex`]).
+    pub complex: Vec<Record>,
     /// Structures are laid out as the Microsoft compiler does (Windows):
     /// see [`Types::layout`].
     pub ms_layout: bool,
@@ -795,7 +871,38 @@ pub struct Types {
 
 impl Types {
     pub fn record(&self, id: u32) -> &Record {
-        &self.records[id as usize]
+        match id.checked_sub(FIRST_COMPLEX) {
+            Some(k) => &self.complex[k as usize],
+            None => &self.records[id as usize],
+        }
+    }
+
+    /// The table with the `_Complex` types, laid out for the target the
+    /// other fields describe.
+    pub fn with_complex(mut self) -> Types {
+        self.complex = COMPLEX_PARTS
+            .iter()
+            .map(|part| {
+                let (size, align) = (self.size(part), self.align(part));
+                Record {
+                    tag: None,
+                    union: false,
+                    fields: [0, size].map(|offset| Field::of_part(part.clone(), offset)).to_vec(),
+                    size: 2 * size,
+                    align,
+                    natural_align: align,
+                    complete: true,
+                }
+            })
+            .collect();
+        self
+    }
+
+    /// The member of a `_Complex` type that is its real part, or its
+    /// imaginary one.
+    pub fn part_field(&self, complex: &Type, imaginary: bool) -> Field {
+        let Type::Record(id) = complex else { unreachable!("a _Complex type") };
+        self.record(*id).fields[usize::from(imaginary)].clone()
     }
 
     /// Whether a type is a `long double` of 128 bits, or of 80 with
@@ -1284,6 +1391,7 @@ impl Types {
             },
             Type::Vla(e, _) => format!("{}[*]", self.name(e)),
             Type::Func(f) => format!("{} ({})", self.name(&f.ret), self.params(f)),
+            Type::Record(_) if let Some(part) = t.complex_part() => format!("_Complex {}", self.name(part)),
             Type::Record(id) => {
                 let r = self.record(*id);
                 let kw = if r.union { "union" } else { "struct" };
@@ -1406,6 +1514,29 @@ pub fn promote(t: &Type) -> Type {
         Type::Int(k, signed, _) => Type::int(*k, *signed),
         t => t.clone(),
     }
+}
+
+/// The type of an operation on two numbers of which one at least is
+/// `_Complex`: the parts have the common type of the parts of both, where
+/// clang does not promote the parts of a `_Complex` integer, but the
+/// other operand when it is a real one.
+pub fn common_complex(a: &Type, b: &Type) -> Type {
+    let part = |t: &Type| t.complex_part().cloned().unwrap_or_else(|| promote(t));
+    let (pa, pb) = (part(a), part(b));
+    let common = match (&pa, &pb) {
+        _ if pa.is_float() || pb.is_float() => common(&pa, &pb),
+        _ if pa.identical(&pb) => pa,
+        (Type::Int(ka, sa, _), Type::Int(kb, sb, _)) => {
+            // The type of the higher rank, or of the lower one without a
+            // sign where the other cannot hold its values.
+            let ((high, sh), (low, sl)) =
+                if ka.rank() >= kb.rank() { ((*ka, *sa), (*kb, *sb)) } else { ((*kb, *sb), (*ka, *sa)) };
+            let unsigned = !sh || !sl && low.width() == high.width();
+            Type::int(high, !unsigned)
+        }
+        _ => pa,
+    };
+    Type::complex(&common).unwrap_or_else(|| a.clone())
 }
 
 /// The common type of the usual arithmetic conversions.

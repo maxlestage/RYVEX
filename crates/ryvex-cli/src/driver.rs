@@ -129,6 +129,11 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (double t = a * b; return t + c;), whatever the pragmas say;
                    none at -O0, as with clang on x86-64 and AArch64;
                    fast-honor-pragmas: the same where no pragma says otherwise
+  -fcx-limited-range, -ffast-math   the products and the quotients of _Complex
+                   numbers are the plain formulas; -fno-cx-limited-range (the
+                   default): those of Annex G of C, by the functions of libgcc or
+                   compiler-rt where the plain product gives two NaNs and for the
+                   quotients (on Windows, functions RYVEX adds to the object)
   -fwrapv, -fno-strict-overflow   signed arithmetic wraps: the optimizer decides
                    nothing from an overflow that C leaves undefined (the default,
                    as with GCC and clang: it does not happen, x + 1 > x holds)
@@ -1048,11 +1053,15 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-ffast-math" => {
                 o.math_errno = Some(false);
                 o.fp_contract = FpContract::Fast;
+                o.limited_range = true;
             }
             "-fno-fast-math" => {
                 o.math_errno = None;
                 o.fp_contract = FpContract::On;
+                o.limited_range = false;
             }
+            "-fcx-limited-range" => o.limited_range = true,
+            "-fno-cx-limited-range" => o.limited_range = false,
             "-fbuiltin" => o.builtins = true,
             "-fno-builtin" => o.builtins = false,
             // The functions RYVEX computes in place: none of them is then.

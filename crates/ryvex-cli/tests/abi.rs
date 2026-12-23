@@ -75,6 +75,17 @@ fn has(text: &str, wanted: &[&str]) {
     }
 }
 
+/// `_Complex` numbers have rules of their own on many targets, which the
+/// command does not describe: it says so.
+#[test]
+fn complex_numbers_are_not_described() {
+    for source in ["void f(_Complex double z);", "struct s { int n; _Complex float z[2]; }; struct s f(int);"] {
+        let (_, err, code) = abi(&["--target", "x86_64", "-e", source]);
+        assert!(err.contains("f takes or returns _Complex numbers"), "{err}");
+        assert_eq!(code, Some(1));
+    }
+}
+
 #[test]
 fn two_doubles_travel_in_float_registers() {
     has(

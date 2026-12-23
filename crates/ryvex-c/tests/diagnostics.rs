@@ -119,6 +119,40 @@ void f(const int par) { ";
     }
 }
 
+/// The errors on `_Complex` numbers: what has no meaning for them, as with
+/// GCC and clang, and what RYVEX does not have.
+#[test]
+fn complex_numbers() {
+    let head = "struct s { int a; }; extern _Complex double z, w; extern _Complex int c; extern double d;
+extern int *p; extern struct s st; void f(void) { ";
+    let refused = [
+        ("z % w;", 3, "invalid operands to '%' ('_Complex double' and '_Complex double')"),
+        ("z < 1;", 3, "invalid operands to '<' ('_Complex double' and 'int')"),
+        ("z <<= 1;", 3, "invalid operands of an assignment of a _Complex number"),
+        ("d %= z;", 3, "invalid operands of an assignment of a _Complex number"),
+        ("z = p;", 5, "incompatible types in assignment: 'int *' to '_Complex double'"),
+        ("st = z;", 6, "incompatible types in assignment: '_Complex double' to 'struct s'"),
+        ("p = (int *)z;", 5, "cannot cast '_Complex double' to 'int *'"),
+        ("switch (c) {}", 9, "the expression of a switch must have an integer type"),
+        ("z.re;", 3, "no member named 're' in '_Complex double'"),
+        ("__real__ p;", 1, "a part of a 'int *', not a number"),
+        ("__imag__ d = 1;", 1, "the operand of an assignment is not a modifiable lvalue"),
+        ("&__real__ (z + w);", 1, "cannot take the address of an rvalue"),
+        ("d ? z : p;", 3, "the operands of '?:' have incompatible types"),
+        ("_Atomic _Complex double a;", 1, "an _Atomic number of the type '_Complex double' is not supported"),
+        ("_Complex _Bool b;", 1, "'_Complex _Bool' is invalid"),
+        ("_Complex struct s b;", 1, "invalid combination of type specifiers with _Complex"),
+        ("static _Complex double b = z;", 28, "the initializer of an object with static storage is not constant"),
+        ("const _Complex double b = 1; b = 2;", 30, "an assignment of a const object"),
+        ("__builtin_complex(1.0, 2.0f);", 1, "the arguments of __builtin_complex are two floats of one type"),
+        ("1.0ii;", 1, "invalid imaginary constant '1.0ii'"),
+    ];
+    let start = head.lines().last().unwrap().len() as u32 + 1;
+    for (line, col, message) in refused {
+        check(&format!("{head}{line} }}\n"), 2, start + col - 1, message);
+    }
+}
+
 /// The convention of Windows on x86-64 Linux, and that of System V on
 /// Windows, wherever a call would follow it; where they are those of the
 /// target, or where nothing is called (the convention of i686 on another),

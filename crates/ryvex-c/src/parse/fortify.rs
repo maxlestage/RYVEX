@@ -120,7 +120,7 @@ pub(super) fn has_side_effects(e: &Expr) -> bool {
         Binary(_, a, b) | PtrAdd(a, b, _) | PtrDiff(a, b, _) | LogAnd(a, b) | LogOr(a, b) | Comma(a, b) => {
             has_side_effects(a) || has_side_effects(b)
         }
-        Shuffle(a, b, _) => has_side_effects(a) || has_side_effects(b),
+        Shuffle(a, b, _) | Complex(a, b) => has_side_effects(a) || has_side_effects(b),
         Cond(c, a, b) => has_side_effects(c) || has_side_effects(a) || has_side_effects(b),
         Builtin(op, args) => {
             matches!(op, crate::ast::Builtin::Overflow(_) | crate::ast::Builtin::Carry(_))
@@ -373,6 +373,10 @@ impl Parser {
                 sub(format!("{v}{k}{to}"), seen)
             }
             (None, Type::Aligned(to, _)) => self.mangled_type(to, seen),
+            (None, Type::Record(_)) if let Some(part) = t.complex_part() => {
+                let part = self.mangled_type(part, seen);
+                sub(format!("C{part}"), seen)
+            }
             (None, Type::Record(id)) => match &self.types.record(*id).tag {
                 Some(tag) => sub(format!("{}{tag}", tag.len()), seen),
                 None => "v".into(),
@@ -713,6 +717,9 @@ impl Parser {
     /// optimized ([`crate::fortify`]), as clang has it from `-O1` on.
     pub(super) fn constant_p(&mut self, e: Expr, loc: Loc) -> Expr {
         let e = self.rvalue(e);
+        if e.ty.is_complex() {
+            return Expr::int(crate::complex::parts(&e, &self.types).is_some().into(), INT, loc);
+        }
         match consteval::eval(&e, &self.types) {
             Some(consteval::Const::Addr(symbol, offset)) => {
                 let literal = offset == 0 && symbol.starts_with(".L.str.");

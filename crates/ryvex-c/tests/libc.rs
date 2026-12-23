@@ -29,9 +29,9 @@ const MACOS_ARM: Target = Target::new(Arch::Aarch64, Os::Macos);
 const MACOS_INTEL: Target = Target::new(Arch::X86_64, Os::Macos);
 const TARGETS: [Target; 3] = [WINDOWS, MACOS_ARM, MACOS_INTEL];
 
-/// The headers of C17 RYVEX does not have: complex numbers, threads and the
-/// characters of Unicode.
-const ABSENT: [&str; 3] = ["complex.h", "threads.h", "uchar.h"];
+/// The headers of C17 RYVEX does not have: threads and the characters of
+/// Unicode.
+const ABSENT: [&str; 2] = ["threads.h", "uchar.h"];
 
 /// The headers of C17.
 const C17: [&str; 29] = [
@@ -218,7 +218,7 @@ fn every_header_compiles_for_every_target() {
     }
 }
 
-/// The names of the headers: all of C17 but four, the same for Windows and
+/// The names of the headers: all of C17 but two, the same for Windows and
 /// macOS; Linux has those of the compiler only, its C library has its own.
 #[test]
 fn the_headers_are_those_of_c17() {

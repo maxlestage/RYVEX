@@ -185,6 +185,13 @@ impl Parser {
             )
         };
         match to {
+            t if t.is_complex() || e.ty.is_complex() => {
+                if t.is_number() && e.ty.is_number() {
+                    Ok(self.cast_complex(e, to))
+                } else {
+                    bad()
+                }
+            }
             Type::Record(id) => match &e.ty {
                 Type::Record(eid) if eid == id => Ok(e),
                 _ => bad(),
@@ -465,6 +472,9 @@ impl Parser {
             let (rhs, size) = self.scaled(&ty, rhs, size);
             return Ok(Self::updated(op, lhs, rhs, (index, size), false, loc));
         }
+        if ty.is_complex() || rhs.ty.is_complex() {
+            return self.complex_assign(op, lhs, rhs, loc);
+        }
         let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
         if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
             return err(loc, format!("invalid operands to '{optext}'"));
@@ -497,7 +507,7 @@ impl Parser {
         let loc = self.loc();
         self.pos += 1;
         let c = self.rvalue(c);
-        if !c.ty.is_scalar() {
+        if !c.ty.is_scalar_or_complex() {
             return err(c.loc, "the condition of '?:' must be a scalar");
         }
         // GNU `a ?: b`: `a` is evaluated once, kept in a local.
@@ -512,7 +522,13 @@ impl Parser {
         };
         self.expect(":")?;
         let b = self.cond_expr()?;
+        let c = self.as_condition(c);
         let (a, b) = (self.rvalue(a), self.rvalue(b));
+        if a.ty != b.ty && (a.ty.is_complex() || b.ty.is_complex()) && a.ty.is_number() && b.ty.is_number() {
+            let ty = common_complex(&a.ty, &b.ty);
+            let (a, b) = (self.cast_complex(a, &ty), self.cast_complex(b, &ty));
+            return Ok(mk(ExprKind::Cond(bx(c), bx(a), bx(b)), ty, loc));
+        }
         let ty = if a.ty.is_arith() && b.ty.is_arith() {
             common(&a.ty, &b.ty)
         } else if a.ty.is_void() || b.ty.is_void() {
@@ -567,6 +583,7 @@ impl Parser {
         let invalid = || err(loc, msg.clone());
         match op {
             "&&" | "||" => {
+                let (a, b) = (self.as_condition(a), self.as_condition(b));
                 if !a.ty.is_scalar() || !b.ty.is_scalar() {
                     return invalid();
                 }
@@ -603,6 +620,9 @@ impl Parser {
             _ => {}
         }
         let bop = arith_op(op).expect("a binary operator");
+        if a.ty.is_complex() || b.ty.is_complex() {
+            return self.complex_binary(bop, a, b, loc).map_or_else(invalid, Ok);
+        }
         if bop.is_comparison() && (a.ty.is_pointer() || b.ty.is_pointer()) {
             let (a, b) = if a.ty.is_pointer() && (b.ty.is_pointer() || b.ty.is_integer()) {
                 let ty = a.ty.clone();
@@ -704,6 +724,12 @@ impl Parser {
                     );
                 }
                 return Ok(mk(ExprKind::Cast(bx(e)), ty, loc));
+            }
+            if (ty.is_complex() || e.ty.is_complex()) && ty.is_number() && e.ty.is_number() {
+                if Self::is_lvalue(&e) && e.ty == ty {
+                    return Ok(mk(ExprKind::Cast(bx(e)), ty, loc));
+                }
+                return Ok(Expr { loc, constant: false, ..self.cast_complex(e, &ty) });
             }
             let ok = (ty.is_scalar() && e.ty.is_scalar() && !(ty.is_float() && e.ty.is_pointer()))
                 && !(ty.is_pointer() && e.ty.is_float());
@@ -831,6 +857,9 @@ impl Parser {
                             _ => mk(ExprKind::Unary(UnOp::BitNot, bx(e)), ty, loc),
                         });
                     }
+                    if e.ty.is_complex() {
+                        return Ok(self.complex_unary(&t.text, e, loc));
+                    }
                     let ok = if &*t.text == "~" { e.ty.is_integer() } else { e.ty.is_arith() };
                     if !ok {
                         return err(loc, format!("invalid operand to unary '{}'", t.text));
@@ -863,6 +892,9 @@ impl Parser {
                     if e.ty.is_vector() {
                         let zero = Expr::int(0, INT, loc);
                         return self.vector_binary("==", e, zero, loc);
+                    }
+                    if e.ty.is_complex() {
+                        return Ok(self.complex_unary("!", e, loc));
                     }
                     if !e.ty.is_scalar() {
                         return err(loc, "invalid operand to '!'");
@@ -913,6 +945,11 @@ impl Parser {
                     };
                     self.pending_sizes.truncate(mark);
                     return Ok(Expr::int(size as u128, self.size_type(), loc));
+                }
+                "__real__" | "__imag__" => {
+                    self.pos += 1;
+                    let e = self.cast_expr()?;
+                    return self.part_of(e, &*t.text == "__imag__", loc);
                 }
                 "_Alignof" => {
                     self.pos += 1;
@@ -998,6 +1035,10 @@ impl Parser {
         }
         if e.ty.is_atomic() {
             return self.atomic_inc_dec(e, prefix, inc, loc);
+        }
+        if e.ty.is_complex() {
+            let ty = e.ty.clone();
+            return Ok(mk(ExprKind::IncDec(prefix, inc, bx(e), 1), ty, loc));
         }
         if !e.ty.is_scalar() {
             return err(loc, "invalid operand to '++' or '--'");
@@ -1299,6 +1340,25 @@ impl Parser {
     }
 
     fn number(&self, t: &Token) -> Result<Expr> {
+        // An imaginary constant of GNU C (`1.0i`, `2.0fj`): the suffix `i`
+        // or `j` among the others.
+        let digits = t.text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let hex = t.text.len() > 1 && t.text.as_bytes()[1].eq_ignore_ascii_case(&b'x');
+        let digits = if hex && !t.text.contains(['p', 'P']) {
+            t.text.trim_end_matches(|c: char| c.is_ascii_alphabetic() && !c.is_ascii_hexdigit())
+        } else {
+            digits
+        };
+        let suffix = &t.text[digits.len()..];
+        if let Some(at) = suffix.find(['i', 'j', 'I', 'J']) {
+            let rest: String = suffix[..at].chars().chain(suffix[at + 1..].chars()).collect();
+            let im = self.number(&Token { text: format!("{digits}{rest}").into(), ..t.clone() })?;
+            let Some(ty) = Type::complex(&im.ty) else {
+                return err(t.loc, format!("invalid imaginary constant '{}'", t.text));
+            };
+            let zero = self.cast(Expr::int(0, INT, t.loc), &im.ty);
+            return Ok(mk(ExprKind::Complex(bx(zero), bx(im)), ty, t.loc));
+        }
         let text = &*t.text;
         let lower = text.to_ascii_lowercase().replace('\'', "");
         let hex = lower.starts_with("0x");

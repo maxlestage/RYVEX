@@ -37,12 +37,18 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("tgmath.h", include_str!("../include/tgmath.h")),
 ];
 
+/// The headers RYVEX puts in front of those of the system, whatever its C
+/// library is: `<complex.h>`, whose imaginary unit and `CMPLX` some
+/// libraries give GCC or clang alone.
+const FRONT_HEADERS: &[(&str, &str)] = &[("complex.h", include_str!("../include/system/complex.h"))];
+
 /// The headers of the C library of Windows on x86-64 and ARM64, written for RYVEX
 /// against `msvcrt.dll`: the functions of C17 the library exports are
 /// declared, those it lacks and that C can express are defined in the
 /// headers as `static` functions, the others are left out.
 const WINDOWS_HEADERS: &[(&str, &str)] = &[
     ("assert.h", include_str!("../include/windows/assert.h")),
+    ("complex.h", include_str!("../include/windows/complex.h")),
     ("ctype.h", include_str!("../include/windows/ctype.h")),
     ("errno.h", include_str!("../include/windows/errno.h")),
     ("fenv.h", include_str!("../include/windows/fenv.h")),
@@ -64,6 +70,7 @@ const WINDOWS_HEADERS: &[(&str, &str)] = &[
 /// libSystem, for x86-64 and Apple Silicon.
 const MACOS_HEADERS: &[(&str, &str)] = &[
     ("assert.h", include_str!("../include/macos/assert.h")),
+    ("complex.h", include_str!("../include/macos/complex.h")),
     ("ctype.h", include_str!("../include/macos/ctype.h")),
     ("errno.h", include_str!("../include/macos/errno.h")),
     ("fenv.h", include_str!("../include/macos/fenv.h")),
@@ -122,7 +129,7 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
 /// (see `include/glibc/cdefs.h`), the macros of `<math.h>` that tell the
 /// class of a float, `register_t`, `strdupa`. RYVEX does not define
 /// `__GNUC__`, which would promise what it does not have: inline assembly,
-/// `_Complex`, `_Float128`, `__builtin_va_arg_pack`...
+/// `_Float128`, `__builtin_va_arg_pack`...
 const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
     ("math.h", include_str!("../include/glibc/math.h")),
@@ -171,6 +178,8 @@ enum SearchDir {
     Libc,
     /// The [`GLIBC_HEADERS`].
     Glibc,
+    /// The [`FRONT_HEADERS`].
+    Front,
 }
 
 /// A file being read.
@@ -343,7 +352,6 @@ pub fn predefined(target: Target) -> String {
         "#define __STDC_HOSTED__ 1
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
-#define __STDC_NO_COMPLEX__ 1
 #define __STDC_NO_THREADS__ 1
 #define __STDC_NO_VLA__ 1
 #define __RYVEX__ 1
@@ -1430,6 +1438,9 @@ impl Preprocessor {
         if opts.os == Os::Linux && !opts.target().is_android() && !system.is_empty() {
             search.push(SearchDir::Glibc);
         }
+        if !system.is_empty() {
+            search.push(SearchDir::Front);
+        }
         search.extend(system.into_iter().map(SearchDir::Path));
         search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
         let mut pp = Preprocessor {
@@ -2323,6 +2334,11 @@ impl Preprocessor {
                         return Some((None, Some(i), format!("<ryvex-glibc>/{name}")));
                     }
                 }
+                SearchDir::Front => {
+                    if FRONT_HEADERS.iter().any(|h| h.0 == name) {
+                        return Some((None, Some(i), format!("<ryvex-front>/{name}")));
+                    }
+                }
                 SearchDir::Path(d) => {
                     let p = d.join(name);
                     if p.is_file() {
@@ -2368,6 +2384,7 @@ impl Preprocessor {
                     Some(SearchDir::Compat) => COMPAT_HEADERS,
                     Some(SearchDir::Libc) => self.libc,
                     Some(SearchDir::Glibc) => GLIBC_HEADERS,
+                    Some(SearchDir::Front) => FRONT_HEADERS,
                     _ => BUILTIN_HEADERS,
                 };
                 table.iter().find(|h| h.0 == name).expect("found").1.into()

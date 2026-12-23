@@ -1,0 +1,45 @@
+I * I -1 0
+sum 4 -3
+product 13 1
+quotient -0.2 0.4
+productf 13 1
+quotientf -0.2 0.4
+productl 13 1
+quotientl -0.2 0.4
+infinite product nan inf
+infinite product inf nan
+infinite productf inf inf
+infinite productl -inf inf
+large product nan inf
+over zero inf inf
+over infinity 0 0
+infinity over inf -inf
+infinity overf inf -inf
+nan nan nan
+large quotient 0 1
+small quotient 0 1
+large quotientf 0 1
+1 1 1
+5 3 -0.927295 -4 5
+conj 3 4
+cproj 3 -4
+cproj inf -0
+cexp -1.1312 2.47173
+cexp 1 0
+clog 1.60944 -0.927295
+clog 0 -3.14159
+csqrt 2 -1
+csqrt 0 2
+csqrt 0 -2
+csqrt 1.09868e+154 4.5509e+153
+csqrt inf inf
+cpow -7 -24
+cpow 0.20788 0
+csqrtf 2 -1
+cexpl -1.1312 2.47173
+conjl 1 -2
+8 16 4 4
+sqrt 2 -1
+exp 1 -0
+pow 2 0
+5 3 0

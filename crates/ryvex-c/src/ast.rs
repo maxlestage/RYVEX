@@ -72,8 +72,12 @@ pub enum ExprKind {
     /// A variable or a function of the module or of another, by its symbol.
     Global(Rc<str>),
     Unary(UnOp, Box<Expr>),
+    /// A `_Complex` number, of its real and its imaginary part, of the type
+    /// of its parts.
+    Complex(Box<Expr>, Box<Expr>),
     /// Arithmetic on operands already converted to the type of the
-    /// operation; comparisons give an `int`, the type of the operands being
+    /// operation, but that an operand of a `_Complex` operation may be a
+    /// real number, of the type of the parts; comparisons give an `int`, the type of the operands being
     /// that of the left one. On vectors, element by element: a comparison
     /// gives a vector of signed integers of the size of the elements, -1
     /// where it holds and 0 elsewhere.
@@ -553,6 +557,9 @@ pub struct Unit {
     /// The inline definitions that a later declaration made the external
     /// ones: the symbol the calls before it have, and that of the function.
     pub external_inlines: HashMap<Rc<str>, Rc<str>>,
+    /// The products and the quotients of `_Complex` numbers are the plain
+    /// formulas ([`crate::Options::limited_range`]).
+    pub limited_range: bool,
     /// The variables without a value are common symbols
     /// ([`crate::Options::common`]).
     pub common: bool,

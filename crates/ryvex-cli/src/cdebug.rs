@@ -1410,7 +1410,7 @@ impl TypeTable<'_> {
     /// A type without qualifiers.
     fn plain(&mut self, t: &CType) -> TypeId {
         let t = t.unqualified().value();
-        if let CType::Record(id) = t {
+        if let (CType::Record(id), false) = (t, t.is_complex()) {
             return self.record(*id);
         }
         if let Some((_, id)) = self.others.iter().find(|(c, _)| c.identical(t)) {
@@ -1452,7 +1452,13 @@ impl TypeTable<'_> {
                 let name = self.c.name(t);
                 (name, if *signed { dw::DW_ATE_SIGNED } else { dw::DW_ATE_UNSIGNED })
             }
-            _ => (self.c.name(t), dw::DW_ATE_FLOAT),
+            // A `_Complex` number of integers is one of GNU C, for which the
+            // format has no code: that of GCC and clang.
+            t => match t.complex_part() {
+                Some(part) if part.is_float() => (self.c.name(t), dw::DW_ATE_COMPLEX_FLOAT),
+                Some(_) => (self.c.name(t), dw::DW_ATE_LO_USER),
+                None => (self.c.name(t), dw::DW_ATE_FLOAT),
+            },
         };
         dw::Type::Base { name, size, encoding }
     }

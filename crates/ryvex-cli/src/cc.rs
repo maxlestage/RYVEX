@@ -125,11 +125,11 @@ riscv32, where it is refused: that of ELF on Linux, that of the system on
 macOS and on Windows, whose executables get the directory of .tls.
 The headers of the C library of macOS and of Windows are part of RYVEX:
 those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
-<wchar.h>...) but <complex.h>, <threads.h> and <uchar.h>, and
-none of the system itself (<windows.h>, <unistd.h>). For Windows they
-declare what msvcrt.dll has and define the functions of C99 it lacks that C
-can express (snprintf, strtoll, round, log2...); fma, erf, lgamma, tgamma
-and vscanf are missing, and its printf does not read %zu or %lld on old
+<wchar.h>...) but <threads.h> and <uchar.h>, and none of the system itself
+(<windows.h>, <unistd.h>). For Windows they declare what msvcrt.dll has and
+define the functions of C99 it lacks that C can express (snprintf, strtoll,
+round, log2..., and of <complex.h> all but the trigonometric and hyperbolic
+ones); fma, erf, lgamma, tgamma and vscanf are missing, and its printf does not read %zu or %lld on old
 versions of Windows (%Iu and %I64d are read by all).";
 
 /// `NAME.dll:f,g`: a library and the functions a program takes from it.

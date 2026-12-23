@@ -3,20 +3,97 @@
    it does not know, that of FreeBSD names complex types, bionic has none.
    Each macro calls the function of the type of its arguments: the one for
    float when every argument is a float, the one for long double when one is,
-   else the one for double. There are no complex numbers. */
+   else the one for double; and that on complex numbers when one is complex
+   (csin for sin). */
 #ifndef __RYVEX_TGMATH_H
 #define __RYVEX_TGMATH_H
 
+#include <complex.h>
 #include <math.h>
 
 /* A zero of the type an argument selects: an integer selects double. */
-#define __ryvex_tg(x) _Generic((x), float: (float)0, long double: (long double)0, default: (double)0)
-#define __ryvex_tg1(x, name) _Generic(__ryvex_tg(x), float: name##f, long double: name##l, default: name)
-#define __ryvex_tg2(x, y, name) \
-    _Generic(__ryvex_tg(x) + __ryvex_tg(y), float: name##f, long double: name##l, default: name)
-#define __ryvex_tg3(x, y, z, name) \
-    _Generic(__ryvex_tg(x) + __ryvex_tg(y) + __ryvex_tg(z), float: name##f, long double: name##l, default: name)
+#define __ryvex_tg(x) \
+    _Generic((x), float: (float)0, long double: (long double)0, float _Complex: (float _Complex)0, \
+             double _Complex: (double _Complex)0, long double _Complex: (long double _Complex)0, default: (double)0)
 
+/* The functions on real numbers alone: a complex one selects none. */
+#define __ryvex_real(zero, name) _Generic(zero, float: name##f, long double: name##l, double: name)
+#define __ryvex_tg1(x, name) __ryvex_real(__ryvex_tg(x), name)
+#define __ryvex_tg2(x, y, name) __ryvex_real(__ryvex_tg(x) + __ryvex_tg(y), name)
+#define __ryvex_tg3(x, y, z, name) __ryvex_real(__ryvex_tg(x) + __ryvex_tg(y) + __ryvex_tg(z), name)
+
+/* The function name, or that named cname for the type of a complex zero. */
+#define __ryvex_pick(zero, name, cname) \
+    _Generic(zero, float: name##f, long double: name##l, float _Complex: cname##f, \
+             double _Complex: cname, long double _Complex: cname##l, double: name)
+/* The function on complex numbers, for real ones too. */
+#define __ryvex_complex(x, name) __ryvex_pick(__ryvex_tg(x), name, name)
+
+#if defined __FreeBSD__
+/* The library declares its functions, and has not all of these. */
+long double _Complex ccosl(long double _Complex);
+long double _Complex ccoshl(long double _Complex);
+long double _Complex csinl(long double _Complex);
+long double _Complex csinhl(long double _Complex);
+long double _Complex ctanl(long double _Complex);
+long double _Complex ctanhl(long double _Complex);
+#endif
+
+#if defined __ANDROID__
+/* The library declares those of the version of Android the program is for
+   and the later ones: one that is not there is an error of the linker, for
+   the programs that call it alone. */
+#define __ryvex_declare(name) \
+    float _Complex name##f(float _Complex); \
+    double _Complex name(double _Complex); \
+    long double _Complex name##l(long double _Complex);
+#define __ryvex_declare_real(name) \
+    float name##f(float _Complex); \
+    double name(double _Complex); \
+    long double name##l(long double _Complex);
+__ryvex_declare(cacos)
+__ryvex_declare(casin)
+__ryvex_declare(catan)
+__ryvex_declare(cacosh)
+__ryvex_declare(casinh)
+__ryvex_declare(catanh)
+__ryvex_declare(ccos)
+__ryvex_declare(csin)
+__ryvex_declare(ctan)
+__ryvex_declare(ccosh)
+__ryvex_declare(csinh)
+__ryvex_declare(ctanh)
+__ryvex_declare(cexp)
+__ryvex_declare(clog)
+__ryvex_declare(csqrt)
+__ryvex_declare(conj)
+__ryvex_declare(cproj)
+__ryvex_declare_real(cabs)
+__ryvex_declare_real(carg)
+__ryvex_declare_real(cimag)
+__ryvex_declare_real(creal)
+float _Complex cpowf(float _Complex, float _Complex);
+double _Complex cpow(double _Complex, double _Complex);
+long double _Complex cpowl(long double _Complex, long double _Complex);
+#undef __ryvex_declare
+#undef __ryvex_declare_real
+#endif
+
+#if !defined _WIN32 || defined __MINGW64_VERSION_MAJOR
+#define acos(x) __ryvex_pick(__ryvex_tg(x), acos, cacos)(x)
+#define asin(x) __ryvex_pick(__ryvex_tg(x), asin, casin)(x)
+#define atan(x) __ryvex_pick(__ryvex_tg(x), atan, catan)(x)
+#define acosh(x) __ryvex_pick(__ryvex_tg(x), acosh, cacosh)(x)
+#define asinh(x) __ryvex_pick(__ryvex_tg(x), asinh, casinh)(x)
+#define atanh(x) __ryvex_pick(__ryvex_tg(x), atanh, catanh)(x)
+#define cos(x) __ryvex_pick(__ryvex_tg(x), cos, ccos)(x)
+#define sin(x) __ryvex_pick(__ryvex_tg(x), sin, csin)(x)
+#define tan(x) __ryvex_pick(__ryvex_tg(x), tan, ctan)(x)
+#define cosh(x) __ryvex_pick(__ryvex_tg(x), cosh, ccosh)(x)
+#define sinh(x) __ryvex_pick(__ryvex_tg(x), sinh, csinh)(x)
+#define tanh(x) __ryvex_pick(__ryvex_tg(x), tanh, ctanh)(x)
+#else
+/* Not on complex numbers: <complex.h> has none of them for Windows. */
 #define acos(x) __ryvex_tg1(x, acos)(x)
 #define asin(x) __ryvex_tg1(x, asin)(x)
 #define atan(x) __ryvex_tg1(x, atan)(x)
@@ -29,10 +106,20 @@
 #define cosh(x) __ryvex_tg1(x, cosh)(x)
 #define sinh(x) __ryvex_tg1(x, sinh)(x)
 #define tanh(x) __ryvex_tg1(x, tanh)(x)
-#define exp(x) __ryvex_tg1(x, exp)(x)
-#define log(x) __ryvex_tg1(x, log)(x)
-#define sqrt(x) __ryvex_tg1(x, sqrt)(x)
-#define fabs(x) __ryvex_tg1(x, fabs)(x)
+#endif
+#define exp(x) __ryvex_pick(__ryvex_tg(x), exp, cexp)(x)
+#define log(x) __ryvex_pick(__ryvex_tg(x), log, clog)(x)
+#define sqrt(x) __ryvex_pick(__ryvex_tg(x), sqrt, csqrt)(x)
+#define fabs(x) __ryvex_pick(__ryvex_tg(x), fabs, cabs)(x)
+#define pow(x, y) __ryvex_pick(__ryvex_tg(x) + __ryvex_tg(y), pow, cpow)(x, y)
+
+/* The functions on complex numbers alone, which take real ones too. */
+#define carg(x) __ryvex_complex(x, carg)(x)
+#define cimag(x) __ryvex_complex(x, cimag)(x)
+#define conj(x) __ryvex_complex(x, conj)(x)
+#define cproj(x) __ryvex_complex(x, cproj)(x)
+#define creal(x) __ryvex_complex(x, creal)(x)
+
 #define cbrt(x) __ryvex_tg1(x, cbrt)(x)
 #define ceil(x) __ryvex_tg1(x, ceil)(x)
 #define exp2(x) __ryvex_tg1(x, exp2)(x)
@@ -59,7 +146,6 @@
 #define fmod(x, y) __ryvex_tg2(x, y, fmod)(x, y)
 #define hypot(x, y) __ryvex_tg2(x, y, hypot)(x, y)
 #define nextafter(x, y) __ryvex_tg2(x, y, nextafter)(x, y)
-#define pow(x, y) __ryvex_tg2(x, y, pow)(x, y)
 #define remainder(x, y) __ryvex_tg2(x, y, remainder)(x, y)
 #define frexp(x, e) __ryvex_tg1(x, frexp)(x, e)
 #define ldexp(x, n) __ryvex_tg1(x, ldexp)(x, n)

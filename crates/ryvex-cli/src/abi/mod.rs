@@ -178,6 +178,16 @@ fn arguments(args: Vec<String>) -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
+/// Whether a type holds a `_Complex` number by value.
+fn holds_complex(t: &Type, types: &ryvex_c::types::Types) -> bool {
+    match t.unqualified() {
+        t if t.is_complex() => true,
+        Type::Array(e, _) => holds_complex(e, types),
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| holds_complex(&f.ty, types)),
+        _ => false,
+    }
+}
+
 /// The signature of a function in a unit, with the variable arguments
 /// given (or, for a check, `int` and `double`).
 fn signature(unit: &ryvex_c::ast::Unit, name: &str, check: bool) -> Result<Signature, String> {
@@ -193,6 +203,9 @@ fn signature(unit: &ryvex_c::ast::Unit, name: &str, check: bool) -> Result<Signa
         extra.clear();
     } else if extra.is_empty() && check {
         extra = vec![ryvex_c::types::INT, Type::Double(false)];
+    }
+    if extra.iter().chain(&fty.params).chain([&fty.ret]).any(|t| holds_complex(t, &unit.types)) {
+        return Err(format!("{name} takes or returns _Complex numbers, which ryvex abi does not describe"));
     }
     Ok(Signature {
         name: name.to_string(),

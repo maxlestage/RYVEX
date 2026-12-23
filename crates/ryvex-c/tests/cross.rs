@@ -36,6 +36,11 @@
 //!   them on every 64-bit target, on every target but i686 and ARMv7,
 //!   whose conventions RYVEX refuses for them (SPARC64: the structures
 //!   and unions alone), on x86-64 also in a build for AVX2;
+//! - the `_Complex` numbers of every type, `abi/complex.c`, on every
+//!   target, and their arithmetic, `abi/complex_libc.c`, linked with the
+//!   C library and libgcc of each target that has them here. MIPS64 and
+//!   SPARC64: clang does not read there some of the variable ones it passes,
+//!   and `abi/complex_variable.c` has those that ryvex-c passes to it;
 //! - on AArch64, the structures and unions of 16 bytes aligned to 16 by
 //!   their members (a `long double` with a `long`, an `__int128`), in even
 //!   pairs of registers, `abi/aligned_records.c`;
@@ -655,7 +660,7 @@ b0:
                 return None;
             }
             let flags = [format!("--target={}", self.triple), "-static".into(), "-fuse-ld=lld".into()];
-            return Some(Libc { clang, flags: flags.to_vec(), env: vec![] });
+            return Some(Libc { clang, flags: flags.to_vec(), env: vec![], math: vec!["-lm".into()] });
         }
         if !usr.join("lib/gcc-cross").join(self.triple).is_dir() || !usr.join(self.triple).join("lib").is_dir() {
             eprintln!(
@@ -696,7 +701,8 @@ b0:
             flags.push("-Wl,-z,execstack".into());
         }
         flags.extend(self.link.iter().map(|f| format!("-Wl,{f}")));
-        Some(Libc { clang, flags, env })
+        let math = math_library(&usr.join(self.triple).join("lib"));
+        Some(Libc { clang, flags, env, math })
     }
 
     /// The command that runs a program: under qemu (on the processor of the
@@ -745,6 +751,21 @@ struct Libc {
     /// The environment of clang: where a cross `ld` unpacked under
     /// `RYVEX_CROSS_ROOT` finds its own libraries.
     env: Vec<(String, String)>,
+    /// What links the math library, after the objects.
+    math: Vec<String>,
+}
+
+/// What links the math library of a cross toolchain: `-lm`, but where
+/// `libm.a` is a script of the linker that names others under `/usr` and
+/// the packages were unpacked elsewhere: those others.
+fn math_library(dir: &Path) -> Vec<String> {
+    let bytes = std::fs::read(dir.join("libm.a")).unwrap_or_default();
+    if std::env::var_os("RYVEX_CROSS_ROOT").is_none() || !bytes.starts_with(b"/* GNU ld script") {
+        return vec!["-lm".into()];
+    }
+    let script = String::from_utf8_lossy(&bytes);
+    let names = script.split_whitespace().filter(|w| w.ends_with(".a"));
+    names.map(|w| dir.join(Path::new(w).file_name().unwrap()).display().to_string()).collect()
 }
 
 /// The directory of the libraries of a cross toolchain: `/usr`, or
@@ -1226,6 +1247,139 @@ fn quad_long_double_with_libc(m: Machine) {
     }
 }
 
+/// `_Complex` numbers: `abi/complex.c` in both directions, which each
+/// target passes and returns its own way, with the `long double` both
+/// compilers have the same (`wide`), then the arithmetic, `<complex.h>` and
+/// `<tgmath.h>` of `abi/complex_libc.c`, compiled by ryvex-c at -O0 and -O2,
+/// as by clang, linked with the C library and libgcc of the target.
+fn complex_numbers(m: Machine, wide: bool) {
+    let Some(clang) = m.tools() else { return };
+    let mut defines = if wide { vec![] } else { vec!["WIDE=double"] };
+    // The structures RYVEX refuses: those with a binary128 `long double`,
+    // and those with an `int` and a `float` in one doubleword.
+    if matches!(m.arch, Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64) {
+        defines.push("NO_WIDE_RECORDS");
+    }
+    if m.arch == Arch::Sparc64 {
+        defines.push("NO_MIXED");
+    }
+    // clang does not read there its own variable `_Complex float`, nor
+    // `_Complex long double`: `abi/complex_variable.c` has those of ryvex-c.
+    if matches!(m.arch, Arch::Sparc64 | Arch::Mips64 | Arch::Mips64el) {
+        defines.push("NO_VARIABLE_FLOATS");
+        complex_variables(m, clang);
+    }
+    if m.arch == Arch::Mips64 {
+        defines.push("NO_VARIABLE_WIDE");
+    }
+    let checks = if m.abi == Abi::Elfv1 {
+        let Some(libc) = m.libc(clang) else { return };
+        both_ways_defined(m, clang, "complex.c", 1000, Some(&libc), &defines)
+    } else {
+        both_ways_defined(m, clang, "complex.c", 1000, None, &defines)
+    };
+    eprintln!("{}: {checks} checks of _Complex numbers, each in both directions at -O0 and -O2", m.name());
+    // The C library of big-endian PowerPC64 is for ELFv1.
+    if m.arch != Arch::Ppc64 || m.abi == Abi::Elfv1 {
+        complex_library(m, clang);
+    }
+}
+
+/// `abi/complex_variable.c`: the variable `_Complex` arguments of ryvex-c,
+/// read by clang's `va_arg` and by its own.
+fn complex_variables(m: Machine, clang: &str) {
+    let path = source("complex_variable.c");
+    for level in [Level::O0, Level::O2] {
+        let caller = m.by_ryvex(&path, level, &["SIDE_A"]);
+        let support = m.by_ryvex(&source("bare_support.c"), level, &[]);
+        for reader in [m.by_clang(clang, &path, &[]), m.by_ryvex(&path, level, &[])] {
+            let (got, _) = m.run("complex_variable", &[&m.system(), &support, &caller, &reader]);
+            assert_eq!(got.lines().count(), 18, "{}: {got}", m.name());
+            assert!(got.lines().all(|l| l.ends_with(": 1")), "{} at {level:?}: {got}", m.name());
+        }
+    }
+}
+
+/// The second half of [`complex_numbers`], where the C library is at hand.
+fn complex_library(m: Machine, clang: &'static str) {
+    let Some(libc) = m.libc(clang) else { return };
+    let path = source("complex_libc.c");
+    // PowerPC64: the `long double` RYVEX has. The `ld` of ELFv1 does not
+    // link clang's program with it and this C library: the one for
+    // little-endian prints the same.
+    let ppc = matches!(m.arch, Arch::Ppc64 | Arch::Ppc64le);
+    let other = if m.abi == Abi::Elfv1 { PPC64LE } else { m };
+    let Some(its) = other.libc(clang) else { return };
+    let wanted = by_clang_with_libc_and(other, &its, &path, if ppc { &["-mlong-double-64"] } else { &[] });
+    for level in [Level::O0, Level::O2] {
+        let got = by_ryvex_with_libc(m, &libc, &path, level);
+        assert!(got == wanted, "{} complex_libc at {level:?}: {}", m.name(), difference(&got, &wanted));
+    }
+    eprintln!("{}: complex_libc, {} lines, by ryvex-c at -O0 and -O2 as by clang", m.name(), wanted.lines().count());
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_x86_64() {
+    complex_numbers(X86_64, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_i686() {
+    complex_numbers(I686, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_aarch64() {
+    complex_numbers(AARCH64, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_arm() {
+    for m in [ARMV7, ARMV7_THUMB, ARMV4T, ARMV5TE, ARMV6, ARMV6_SOFTFP, ARMV6KZ] {
+        let Some(clang) = m.tools() else { continue };
+        let checks = both_ways(m, clang, "complex.c", 1000);
+        eprintln!("{} {}: {checks} checks of _Complex numbers, each in both directions", m.name(), m.triple);
+    }
+    for m in [ARMV7_GLIBC, ARMV5TE_GLIBC] {
+        let Some(clang) = m.tools() else { continue };
+        complex_library(m, clang);
+    }
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_riscv() {
+    complex_numbers(RISCV64, true);
+    complex_numbers(RISCV32, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_loongarch64() {
+    complex_numbers(LOONGARCH64, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_ppc64() {
+    for m in [PPC64LE, PPC64, PPC64_ELFV1] {
+        complex_numbers(m, false);
+    }
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_mips64() {
+    complex_numbers(MIPS64EL, true);
+    complex_numbers(MIPS64, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_s390x() {
+    complex_numbers(S390X, true);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_on_sparc64() {
+    complex_numbers(SPARC64, true);
+}
+
 /// The 80-bit `long double` of x87 on x86-64 and i686 Linux, against clang:
 /// `abi/long_double.c` (arithmetic, comparisons, conversions, named and
 /// variable arguments, results in st0), `abi/long_double_records.c` (the
@@ -1331,7 +1485,8 @@ fn by_clang_with_libc_and(m: Machine, libc: &Libc, path: &Path, extra: &[&str]) 
         .args(["-std=gnu17", "-O1", "-w"])
         .args(extra)
         .arg(path)
-        .args(["-lm", "-o"])
+        .args(&libc.math)
+        .arg("-o")
         .arg(&program)
         .output()
         .unwrap();
@@ -1365,7 +1520,8 @@ fn by_ryvex_with_libc(m: Machine, libc: &Libc, path: &Path, level: Level) -> Str
         .args(&libc.flags)
         .envs(libc.env.iter().map(|(k, v)| (k, v)))
         .arg(&object)
-        .args(["-lm", "-o"])
+        .args(&libc.math)
+        .arg("-o")
         .arg(&program)
         .output()
         .unwrap();
@@ -2545,7 +2701,7 @@ fn glibc_run(
     } else {
         link.args(m.flags).args(["-std=gnu17", "-w", flag]).args(defines.iter().map(|d| format!("-D{d}"))).arg(path);
     }
-    let built = link.args(["-lm", "-lpthread", "-o"]).arg(&program).output().unwrap();
+    let built = link.args(&libc.math).args(["-lpthread", "-o"]).arg(&program).output().unwrap();
     assert!(built.status.success(), "{} {name} by {who}: {}", m.name(), String::from_utf8_lossy(&built.stderr));
     let out = match m.qemu() {
         Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),

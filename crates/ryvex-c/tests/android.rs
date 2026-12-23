@@ -613,6 +613,7 @@ fn calling_convention_of(a: &Android) {
         ("vectors.c", 100),
         ("packed.c", 400),
         ("aligned_records.c", 150),
+        ("complex.c", 1000),
     ];
     let mut checks = 0;
     for (file, least) in files {
@@ -625,6 +626,8 @@ fn calling_convention_of(a: &Android) {
         let bits32 = matches!(arch, Arch::Armv7 | Arch::I686);
         let skip = match file {
             "long_double_records.c" => arch == Arch::Riscv64 || bits32,
+            // `long double` in a structure, which RYVEX refuses there.
+            "complex.c" => arch == Arch::Riscv64,
             "aligned_records.c" => arch != Arch::Aarch64,
             "int128.c" | "bitint.c" | "long_double.c" | "vectors.c" => bits32,
             _ => false,

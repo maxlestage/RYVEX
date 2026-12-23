@@ -304,6 +304,17 @@ fn ryvex_c_and_clang_pass_vectors_with_the_convention_of_windows_on_arm64() {
     eprintln!("{checks} checks of vectors, each in both directions at -O0 and -O2");
 }
 
+/// `_Complex` numbers (`abi/complex.c`): the floating ones in two vector
+/// registers, the others as structures of their size.
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_with_the_convention_of_windows_on_arm64() {
+    if !tools("complex numbers between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("complex.c", 1000);
+    eprintln!("{checks} checks of _Complex numbers, each in both directions at -O0 and -O2");
+}
+
 /// Functions with variable arguments given 40 and 100 of them, of mixed
 /// types, most on the stack, after named parameters some of which are on
 /// the stack too (`abi/many_variable.c`).

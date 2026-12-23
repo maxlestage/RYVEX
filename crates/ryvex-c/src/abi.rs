@@ -176,8 +176,10 @@
 //! 16 bytes travels in one or two integer registers (the second half on the
 //! stack when one register is left), or, when it is one float, two floats,
 //! or a float and an integer, in the registers of their kinds if there are
-//! enough of both, packed or not; a union is never taken apart. A larger
-//! one goes by the address of a copy. Variable arguments are integers,
+//! enough of both, packed or not; a union is never taken apart. A structure
+//! of one `_Complex` integer alone is two integers in two registers, as clang
+//! has it (the `_Complex` integer itself is the bytes of a structure of two).
+//! A larger one goes by the address of a copy. Variable arguments are integers,
 //! floats included; `va_list` is a pointer.
 //!
 //! **i686 (System V i386).** Every argument is on the stack, in order, in
@@ -933,6 +935,43 @@ fn has_union(t: &Type, types: &Types) -> bool {
     }
 }
 
+/// RISC-V and LoongArch: the integer pieces of a structure whose only
+/// member, at any depth but through no union, is a `_Complex` integer. clang
+/// looks for the floats of a structure and stops at the two parts of one,
+/// whatever they are: they travel in two registers, if two are left.
+fn lone_complex_integer(t: &Type, types: &Types) -> Option<Vec<(T, u32)>> {
+    /// Adds the offsets of the `_Complex` integers; `None` for anything else.
+    fn find(t: &Type, off: u64, types: &Types, out: &mut Vec<(Type, u64)>) -> Option<()> {
+        match t.unqualified() {
+            t if t.is_complex() => out.push((t.complex_part().filter(|p| !p.is_float())?.clone(), off)),
+            Type::Record(id) => {
+                let r = types.record(*id);
+                for f in r.fields.iter().filter(|f| !matches!(f.bits, Some((_, 0)))) {
+                    if r.union || f.bits.is_some() {
+                        return None;
+                    }
+                    find(&f.ty, off + f.offset, types, out)?;
+                }
+            }
+            Type::Array(e, n) => {
+                for i in 0..n.unwrap_or(0).min(2) {
+                    find(e, off + i * types.size(e), types, out)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut found = vec![];
+    if t.is_complex() {
+        return None;
+    }
+    find(t, 0, types, &mut found)?;
+    let [(part, off)] = &found[..] else { return None };
+    let piece = mem_int(part, types);
+    Some(vec![(piece, *off as u32), (piece, (*off + types.size(part)) as u32)])
+}
+
 /// Whether a bit-field is among the members of an aggregate, at any depth.
 fn has_bit_field(t: &Type, types: &Types) -> bool {
     match t {
@@ -1302,7 +1341,13 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             {
                 return c;
             }
-            (ilp32d_integers(t, types), None)
+            match lone_complex_integer(t, types) {
+                Some(pieces) if pass != Pass::Variable && pieces[0].0 == T::I64 => {
+                    (ilp32d_integers(t, types), Some("a structure of a _Complex long long passed by value".into()))
+                }
+                Some(pieces) if pass != Pass::Variable => (Class::Pieces(pieces), None),
+                _ => (ilp32d_integers(t, types), None),
+            }
         }
         Conv::AapcsVfp => {
             // A homogeneous aggregate in float registers (as a result, the
@@ -1322,6 +1367,11 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             (Class::Pieces(arm_words(size)), aligned())
         }
         Conv::La64 | Conv::Lp64d => {
+            if pass != Pass::Variable
+                && let Some(pieces) = lone_complex_integer(t, types)
+            {
+                return (Class::Pieces(pieces), None);
+            }
             if size > 16 {
                 return (Class::Indirect, None);
             }
@@ -1681,6 +1731,9 @@ pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Opti
 }
 
 fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
+    if let Some(class) = t.complex_part().and_then(|part| complex(part, conv, types, pass)) {
+        return (class, None);
+    }
     match t {
         Type::Void => (Class::Ignore, None),
         Type::Vector(..) => vector(t, conv, types, pass),
@@ -1698,6 +1751,68 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
         t if types.is_x87(t) => x87(conv, pass),
         t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
+    }
+}
+
+/// Whether the convention passes a `_Complex` number, of parts of the type
+/// `part`, as two arguments, its parts: PowerPC64 does, and MIPS64 when they
+/// are floats. The code makes two arguments of it before [`signature`].
+///
+/// Two `float` among the variable arguments of MIPS64 are one, of 8 bytes, as
+/// GCC has them and as `va_arg` of clang reads them; a caller by clang gives
+/// two, which no `va_arg` reads, not its own.
+pub fn complex_apart(part: &Type, conv: Conv, variable: bool) -> bool {
+    match conv {
+        Conv::Elfv2 | Conv::Elfv1 => true,
+        Conv::N64 => part.is_float() && !(variable && *part == Type::Float),
+        _ => false,
+    }
+}
+
+/// The parameters of a function as [`signature`] takes them: two for each
+/// `_Complex` one that [`complex_apart`] tells.
+pub fn params_apart(params: &[Type], conv: Conv) -> Vec<Type> {
+    let two = |t: &Type| match t.complex_part() {
+        Some(part) if complex_apart(part, conv, false) => vec![part.clone(); 2],
+        _ => vec![t.clone()],
+    };
+    params.iter().flat_map(two).collect()
+}
+
+/// Whether the parts of a `_Complex` integer are the two results of a
+/// function, each as an integer of its type is one: on PowerPC64 and
+/// MIPS64.
+pub fn complex_results(part: &Type, conv: Conv) -> bool {
+    matches!(conv, Conv::Elfv2 | Conv::Elfv1 | Conv::N64) && part.is_integer()
+}
+
+/// The class of a `_Complex` number of parts of the type `part` where the
+/// convention does not treat it as the structure of its two parts, as clang
+/// does it (`None` elsewhere):
+///
+/// - x86-64 returns one of two `long double` of x87 in st0 and st1 (the
+///   class COMPLEX_X87), a structure of them in memory;
+/// - i686 returns one of 8 bytes or less in edx and eax, a structure in
+///   memory;
+/// - PowerPC64 returns the parts in two registers of their kind, and so
+///   does MIPS64 but for two `long double`, in memory;
+/// - s390x passes and returns every one by address;
+/// - RISC-V, LoongArch and SPARC64 pass one of two `long double` of 128 bits
+///   by address, and return it in memory, but SPARC64 in float registers.
+fn complex(part: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<Class> {
+    let ret = pass == Pass::Result;
+    let size = types.size(part);
+    let two = |t| Class::Pieces(vec![(t, 0), (t, size as u32)]);
+    let wide = types.is_quad(part);
+    match conv {
+        Conv::SysV if ret && types.is_x87(part) => Some(Class::X87),
+        Conv::I386 if ret && size <= 4 => Some(Class::Pieces(vec![(if size == 4 { T::I64 } else { T::I32 }, 0)])),
+        Conv::Elfv2 | Conv::Elfv1 | Conv::N64 if ret && !wide => Some(two(scalar_for(part, conv))),
+        Conv::N64 if ret => Some(Class::Indirect),
+        Conv::S390x => Some(Class::Indirect),
+        Conv::V9 if wide && ret => Some(Class::Pieces((0..4).map(|i| (T::F64, 8 * i)).collect())),
+        Conv::V9 | Conv::Lp64d | Conv::La64 | Conv::Ilp32d if wide => Some(Class::Indirect),
+        _ => None,
     }
 }
 
@@ -2637,7 +2752,9 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
                             // In its doubleword, where a function that
                             // walks its arguments reads it, and in a float
                             // register for one defined otherwise.
-                            let mut pieces = vec![(T::I64, 0)];
+                            // A `float` is a part of a `_Complex` one:
+                            // at the low end of the doubleword.
+                            let mut pieces = vec![(if t == T::F32 { T::I32 } else { T::I64 }, 0)];
                             doublewords.push(Some(ni));
                             if left > 0 {
                                 pieces.push((t, 0));
@@ -2706,8 +2823,17 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
                     // those it needs travels as one of integers.
                     let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
                     let need_i = pieces.len() - need_f;
-                    if need_f > 0 && (nf + need_f > fprs || ni + need_i > gprs) {
-                        c = Class::Pieces((0..types.size(p).div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect());
+                    let apart = need_f > 0 || lone_complex_integer(p, types).is_some();
+                    if apart && !variable && (nf + need_f > fprs || ni + need_i > gprs) {
+                        let size = types.size(p);
+                        if why.is_none() && types.align(p) > 8 {
+                            why = Some(ALIGNED.into());
+                        }
+                        c = if size > 16 {
+                            Class::Indirect
+                        } else {
+                            Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect())
+                        };
                     }
                 }
                 match &c {
@@ -2983,7 +3109,8 @@ fn signature_ilp32d(params: &[Type], ret: &Type, types: &Types, named: Option<us
         if let Class::Pieces(pieces) = &c {
             let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
             let need_i = pieces.len() - need_f;
-            if need_f > 0 && (at.nf + need_f > 8 || at.ni + need_i > 8) {
+            let apart = need_f > 0 || !variable && lone_complex_integer(p, types).is_some();
+            if apart && (at.nf + need_f > 8 || at.ni + need_i > 8) {
                 c = ilp32d_integers(p, types);
             }
         }
@@ -3966,6 +4093,65 @@ mod tests {
         let members = members.into_iter().map(|t| Member::new(Some("m".into()), t)).collect();
         types.layout(id, members, Packing::default());
         Type::Record(id)
+    }
+
+    /// `_Complex` numbers where they are not passed or returned as the
+    /// structure of their two parts.
+    #[test]
+    fn complex_numbers() {
+        let complex = |t: &Type| Type::complex(t).unwrap();
+        let (float, double, wide) = (complex(&Type::Float), complex(&DOUBLE), complex(&Type::Double(true)));
+        let int = complex(&INT);
+        let types = |quad, x87| Types { quad, x87, ..Types::default() }.with_complex();
+        let plain = types(false, false);
+        let class = |t: &Type, conv, types: &Types, pass| classify(t, conv, types, pass).0;
+        let pieces = |ps: &[(T, u32)]| Class::Pieces(ps.to_vec());
+        // x86-64: a `_Complex float` in one register, one of x87 in memory,
+        // but in st0 and st1 as a result.
+        let x87 = types(true, true);
+        assert_eq!(class(&float, Conv::SysV, &x87, Pass::Named), pieces(&[(T::F64, 0)]));
+        assert_eq!(class(&double, Conv::SysV, &x87, Pass::Result), pieces(&[(T::F64, 0), (T::F64, 8)]));
+        assert_eq!(class(&wide, Conv::SysV, &x87, Pass::Result), Class::X87);
+        assert_eq!(class(&wide, Conv::SysV, &x87, Pass::Named), Class::Indirect);
+        // i686: eight bytes in edx and eax, more in memory.
+        assert_eq!(class(&float, Conv::I386, &x87, Pass::Result), pieces(&[(T::I64, 0)]));
+        assert_eq!(class(&double, Conv::I386, &x87, Pass::Result), Class::Indirect);
+        // s390x: always by address.
+        for t in [&float, &double, &int] {
+            assert_eq!(class(t, Conv::S390x, &types(true, false), Pass::Named), Class::Indirect);
+            assert_eq!(class(t, Conv::S390x, &types(true, false), Pass::Result), Class::Indirect);
+        }
+        // RISC-V: two of 128 bits by address, the others as a structure.
+        let quad = types(true, false);
+        assert_eq!(class(&wide, Conv::Lp64d, &quad, Pass::Named), Class::Indirect);
+        assert_eq!(class(&float, Conv::Lp64d, &quad, Pass::Named), pieces(&[(T::F32, 0), (T::F32, 4)]));
+        // A structure of one `_Complex` integer alone: two registers, if two
+        // are left.
+        let mut t = types(true, false);
+        let alone = rec(&mut t, vec![int.clone()]);
+        assert_eq!(class(&int, Conv::Lp64d, &t, Pass::Named), pieces(&[(T::I64, 0)]));
+        assert_eq!(class(&alone, Conv::Lp64d, &t, Pass::Named), pieces(&[(T::I32, 0), (T::I32, 4)]));
+        assert_eq!(class(&alone, Conv::Lp64d, &t, Pass::Variable), pieces(&[(T::I64, 0)]));
+        assert_eq!(class(&alone, Conv::Aapcs64, &t, Pass::Named), pieces(&[(T::I64, 0)]));
+        let sig = signature(&vec![alone; 5], &INT, Conv::La64, &t, None, false);
+        assert_eq!(sig.params[3], pieces(&[(T::I32, 0), (T::I32, 4)]));
+        assert_eq!(sig.params[4], pieces(&[(T::I64, 0)]));
+        // PowerPC64: two arguments, variable ones too, and two results.
+        let four = [INT, float.clone(), int.clone()];
+        let parts = [INT, Type::Float, Type::Float, INT, INT];
+        assert_eq!(params_apart(&four, Conv::Elfv2), parts);
+        assert!(complex_apart(&INT, Conv::Elfv1, true) && complex_results(&INT, Conv::Elfv1));
+        assert_eq!(class(&float, Conv::Elfv2, &plain, Pass::Result), pieces(&[(T::F32, 0), (T::F32, 4)]));
+        // MIPS64: two arguments of the floats alone, but one of two `float`
+        // among variable arguments.
+        assert_eq!(params_apart(&four, Conv::N64), [INT, Type::Float, Type::Float, int.clone()]);
+        assert!(!complex_apart(&Type::Float, Conv::N64, true) && complex_apart(&DOUBLE, Conv::N64, true));
+        assert_eq!(class(&double, Conv::N64, &quad, Pass::Result), pieces(&[(T::F64, 0), (T::F64, 8)]));
+        assert_eq!(class(&wide, Conv::N64, &quad, Pass::Result), Class::Indirect);
+        // The others: as the structure.
+        for conv in [Conv::Aapcs64, Conv::Win64, Conv::Lp64d, Conv::La64, Conv::V9, Conv::AapcsVfp] {
+            assert_eq!(params_apart(&four, conv), four);
+        }
     }
 
     #[test]

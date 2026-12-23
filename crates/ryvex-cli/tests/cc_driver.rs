@@ -1518,3 +1518,36 @@ fn keywords_of_each_edition() {
         }
     }
 }
+
+/// The products and the quotients of `_Complex` numbers: those of Annex G by
+/// default, by the functions of libgcc, the plain formulas with
+/// `-fcx-limited-range` or `-ffast-math`, which call none, as with clang.
+#[test]
+fn the_range_of_complex_numbers() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("complex-range");
+    let text = "typedef double _Complex dc;\n\
+                __attribute__((noinline)) dc times(dc a, dc b) { return a * b; }\n\
+                __attribute__((noinline)) dc over(dc a, dc b) { return a / b; }\n\
+                int main(void) {\n\
+                    double inf = __builtin_inf(), nan = __builtin_nan(\"\");\n\
+                    dc p = times(__builtin_complex(inf, nan), 1 + 1i), q = over(1 + 2i, 3 - 4i);\n\
+                    dc big = over(__builtin_complex(1e300, 1e300), __builtin_complex(1e300, 1e300));\n\
+                    return (__real__ p == inf) + 2 * (__real__ big == 1) + 4 * (q == __builtin_complex(-0.2, 0.4));\n\
+                }\n";
+    dir.write("range.c", text);
+    let full = [&[][..], &["-ffast-math", "-fno-fast-math"], &["-fcx-limited-range", "-fno-cx-limited-range"]];
+    for (sets, wanted) in [(&full[..], 7), (&[&["-fcx-limited-range"][..], &["-ffast-math"]], 4)] {
+        for options in sets {
+            for level in ["-O0", "-O2"] {
+                done(&dir, &[options, &[level, "range.c", "-o", "range"][..]].concat());
+                assert_eq!(run(&dir, "range").0, wanted, "{options:?} {level}");
+                done(&dir, &[options, &[level, "-S", "range.c", "-o", "range.s"][..]].concat());
+                let assembly = std::fs::read_to_string(dir.path("range.s")).unwrap();
+                assert_eq!(assembly.contains("__divdc3"), wanted == 7, "{options:?} {level}");
+            }
+        }
+    }
+}

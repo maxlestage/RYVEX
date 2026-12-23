@@ -119,6 +119,15 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                 _ => None,
             }
         }
+        ExprKind::Binary(op, a, b) if a.ty.is_complex() || b.ty.is_complex() => {
+            let equal = crate::complex::equal(a, b, types)?;
+            int(((*op == BinOp::Eq) == equal).into())
+        }
+        // A part of a `_Complex` constant.
+        ExprKind::Member(z, f) if z.ty.is_complex() => {
+            let [re, im] = crate::complex::parts(z, types)?;
+            Some(if f.offset == 0 { re } else { im })
+        }
         ExprKind::Binary(op, a, b) => {
             let (x, y) = (eval(a, types)?, eval(b, types)?);
             match (x, y) {
@@ -308,12 +317,18 @@ pub fn known_truth(e: &Expr, types: &Types) -> Option<bool> {
 /// Whether an expression computes on floats, of any type, or converts one:
 /// what the rounding mode changes, or what may raise an exception.
 pub fn computes_floats(e: &Expr) -> bool {
+    let floats = |t: &Type| t.complex_part().unwrap_or(t).is_float();
     match &e.kind {
         ExprKind::Binary(_, a, b) | ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) => {
-            matches!(e.kind, ExprKind::Binary(..)) && a.ty.is_float() || computes_floats(a) || computes_floats(b)
+            matches!(e.kind, ExprKind::Binary(..)) && (floats(&a.ty) || floats(&b.ty))
+                || computes_floats(a)
+                || computes_floats(b)
         }
-        ExprKind::Unary(_, x) => x.ty.is_float() || computes_floats(x),
-        ExprKind::Cast(x) => e.ty.is_float() || x.ty.is_float() || computes_floats(x),
+        ExprKind::Unary(_, x) => floats(&x.ty) || computes_floats(x),
+        // The parts of a `_Complex` number.
+        ExprKind::Member(z, _) => computes_floats(z),
+        ExprKind::Complex(re, im) => computes_floats(re) || computes_floats(im),
+        ExprKind::Cast(x) => floats(&e.ty) || floats(&x.ty) || computes_floats(x),
         ExprKind::Cond(c, a, b) => [c, a, b].into_iter().any(|x| computes_floats(x)),
         ExprKind::Builtin(_, args) => args.iter().any(|a| a.ty.is_float() || computes_floats(a)),
         _ => false,
@@ -345,7 +360,7 @@ fn address(e: &Expr, types: &Types) -> Option<Const> {
     }
 }
 
-fn binary_int(op: BinOp, x: u128, y: u128, t: &Type, types: &Types) -> Option<u128> {
+pub fn binary_int(op: BinOp, x: u128, y: u128, t: &Type, types: &Types) -> Option<u128> {
     let signed = t.is_signed();
     let bits = (types.size(t) * 8).clamp(8, 128) as u32;
     let (sx, sy) = (x as i128, y as i128);

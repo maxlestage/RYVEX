@@ -66,6 +66,8 @@ pub enum Qualifier {
 
 pub const DW_ATE_BOOLEAN: u8 = 0x02;
 pub const DW_ATE_FLOAT: u8 = 0x04;
+pub const DW_ATE_COMPLEX_FLOAT: u8 = 0x03;
+pub const DW_ATE_LO_USER: u8 = 0x80;
 pub const DW_ATE_SIGNED: u8 = 0x05;
 pub const DW_ATE_SIGNED_CHAR: u8 = 0x06;
 pub const DW_ATE_UNSIGNED: u8 = 0x07;

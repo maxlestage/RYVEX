@@ -103,7 +103,7 @@
 //! 1 as with clang, and a constant of a constant), `register_t` is the
 //! integer of a register, `strdupa` is there. The signaling NaNs of
 //! `<math.h>` (`SNAN`) and `_Float128` are left out. `<tgmath.h>` is
-//! RYVEX's own over every C library, without complex numbers. For Windows
+//! RYVEX's own over every C library, on complex numbers too. For Windows
 //! and macOS they are part of RYVEX ([`libc_headers`]): the headers of C17,
 //! written for `msvcrt.dll` and for libSystem, found after the directories
 //! of [`Options::include_dirs`] and left aside when
@@ -116,7 +116,9 @@
 //!   functions for `float` and `long double`, `swprintf` with a size,
 //!   `asctime` as C writes it, `<fenv.h>` over `_controlfp`... Left out:
 //!   `fma`, `erf`, `erfc`, `lgamma`, `tgamma`, `vscanf` and its family,
-//!   `aligned_alloc`, `quick_exit`. Its `printf` is the one of the system:
+//!   `aligned_alloc`, `quick_exit`, and of `<complex.h>`, which is all
+//!   written in C, the trigonometric and hyperbolic functions and their
+//!   inverses. Its `printf` is the one of the system:
 //!   every version reads `%I64d` and `%Iu`, old ones do not read `%lld` or
 //!   `%zu`, none reads `%F`, an infinity is written `1.#INF`, and a number in
 //!   the middle of two texts is rounded away from zero. `setjmp` gives
@@ -126,7 +128,7 @@
 //!   but `quick_exit`. On x86-64 the functions for `long double` are defined
 //!   over those for `double`: the library's take the 80-bit type.
 //!
-//! Neither has `<complex.h>`, `<threads.h>` or `<uchar.h>`, nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
+//! Neither has `<threads.h>` or `<uchar.h>`, nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
 //!
 //! C23 ([`Options::standard`]): `bool`, `true`, `false`, `nullptr` and
 //! `nullptr_t` (of `<stddef.h>`), `constexpr` (scalars as constants, the
@@ -307,10 +309,20 @@
 //! Not supported, with an error: `ifunc`, `cleanup`, and `ms_abi`,
 //! `sysv_abi` and the conventions of i686 where they change a call (a
 //! function that is only declared with one may stay unused);
-//! `_Complex`, inline assembly; `va_arg` of
+//! `_Imaginary`, inline assembly; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
 //! pointer; calls to functions of other modules whose structure arguments
 //! or result the IR cannot pass as C does (see [`abi`]).
+//!
+//! `_Complex` numbers ([`complex`]) of `float`, `double` and `long double`,
+//! and those of integers of GNU C, are passed and returned as clang does on
+//! each target ([`abi`]), with the constants (`1.0i`, `2.0fj`), `__real__`,
+//! `__imag__`, `~` for the conjugate and `__builtin_complex` of GNU C. An
+//! initializer `{re, im}` gives both parts, as with clang (GCC warns and
+//! reads the first alone). `#pragma STDC CX_LIMITED_RANGE` changes nothing:
+//! the products and the quotients are always those of Annex G, but with
+//! [`Options::limited_range`]. Refused, with an error: an `_Atomic` one, a
+//! vector or a mode of one, and `_Imaginary`.
 //!
 //! Writing a `const` object by an assignment, `++` or `--` is refused, as is
 //! the assignment of a whole structure with a `const` member, where both GCC
@@ -333,6 +345,7 @@
 pub mod abi;
 pub mod ast;
 pub mod codegen;
+pub mod complex;
 pub mod consteval;
 pub mod contract;
 pub mod debug;
@@ -439,6 +452,11 @@ pub struct Options {
     /// those of the same name of several objects, or keeps the definition
     /// with a value. ELF only.
     pub common: bool,
+    /// Whether the products and the quotients of `_Complex` numbers are the
+    /// plain formulas (`-fcx-limited-range`, `-ffast-math`), without what
+    /// Annex G of C asks for infinities and NaNs, nor care for the parts
+    /// whose squares overflow.
+    pub limited_range: bool,
     /// Whether a function may be called without a declaration, in C99 and
     /// the editions after too (`-Wno-implicit-function-declaration`, as
     /// clang has it): C89 has it, C23 never.
@@ -478,6 +496,8 @@ pub struct Dialect {
     pub no_restrict: bool,
     /// [`Options::common`].
     pub common: bool,
+    /// [`Options::limited_range`].
+    pub limited_range: bool,
 }
 
 impl Dialect {
@@ -510,6 +530,7 @@ impl Options {
             no_inline: self.iso && c89,
             no_restrict: c89,
             common: self.common,
+            limited_range: self.limited_range,
         }
     }
 
@@ -625,6 +646,7 @@ impl Default for Options {
             standard: Standard::C17,
             gnu89_inline: false,
             common: false,
+            limited_range: false,
             implicit_functions: false,
             implicit_int: false,
             iso: false,
@@ -791,7 +813,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 26\0");
+        out.extend_from_slice(b"ryvex-c front-end 27\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -817,6 +839,7 @@ impl Preprocessed {
             (d.no_inline, b"no inline\0"),
             (d.no_restrict, b"no restrict\0"),
             (d.common, b"-fcommon\0"),
+            (d.limited_range, b"-fcx-limited-range\0"),
         ] {
             if on {
                 out.extend_from_slice(name);

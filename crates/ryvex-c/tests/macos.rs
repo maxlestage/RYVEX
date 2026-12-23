@@ -247,6 +247,16 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_macos() {
     both_ways("bitint.c", 120);
 }
 
+/// `_Complex` numbers with the convention of Apple Silicon, named and
+/// variable, whose arguments of the stack take no more than their size.
+#[test]
+fn ryvex_c_and_clang_pass_complex_numbers_with_the_convention_of_macos() {
+    if !have("clang") || !have(QEMU) {
+        return;
+    }
+    both_ways("complex.c", 1000);
+}
+
 /// The two sides of a file of `abi`, compiled by ryvex-c and by clang for
 /// macOS in the four combinations: the file, the defines of the sides and
 /// what the program prints.
@@ -461,8 +471,9 @@ fn programs_of_the_c_library_link() {
 }
 
 /// What clang's own code calls and the code of ryvex-c does not: copies of
-/// structures.
-const ONLY_CLANG: [&str; 1] = ["_memcpy"];
+/// structures, and on x86-64 the products of the `long double` of x87, which is
+/// `double` for ryvex-c on macOS.
+const ONLY_CLANG: [&str; 3] = ["_memcpy", "___mulxc3", "___divxc3"];
 
 /// With the same headers, written to a directory for clang, the programs
 /// need the same symbols of libSystem whichever compiler reads them: the

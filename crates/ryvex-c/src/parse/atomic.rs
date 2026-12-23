@@ -60,6 +60,7 @@ impl Parser {
             Type::Func(_) => refused("function type"),
             t if !self.types.is_complete(t) => refused("incomplete type"),
             Type::Int(IntKind::BitInt(_), _, _) => refused("integer type"),
+            t if t.is_complex() => err(loc, format!("an _Atomic number of the type '{name}' is not supported")),
             Type::Record(_) | Type::Vector(..) => {
                 err(loc, format!("an _Atomic structure, union or vector is not supported ('{name}')"))
             }
