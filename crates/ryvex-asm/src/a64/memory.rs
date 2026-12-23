@@ -203,8 +203,9 @@ fn other(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         let [s, t, m] = ops else { return wrong() };
         let ((t, size), s, b) = (sized(&rest, t)?, w(s)?, plain(m)?);
         // The register of the state is neither that of the value nor that
-        // of the address: the result is not defined.
-        if s == t && s != 31 || s == b && b != 31 {
+        // of the address: the result is not defined. Number 31 is the zero
+        // register for the first two, the stack pointer for the address.
+        if s == t || s == b && b != 31 {
             return wrong();
         }
         return Ok(Some(code | size << 30 | s << 16 | b << 5 | t));
@@ -222,7 +223,7 @@ fn other(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         "stxp" | "stlxp" => {
             let [s, a, b, m] = ops else { return wrong() };
             let ((a, sf), (b, sg), s, m) = (general(a)?, general(b)?, w(s)?, plain(m)?);
-            if sf != sg || s != 31 && (s == a || s == b || s == m) {
+            if sf != sg || s == a || s == b || s == m && m != 31 {
                 return wrong();
             }
             let order = ((name == "stlxp") as u32) << 15;
