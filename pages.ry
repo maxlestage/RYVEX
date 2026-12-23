@@ -10,9 +10,7 @@ fn _texte(lang chemin titre sections) = mise_en_page.document(lang chemin mise_e
     div({class: "wrap narrow"} [
       p({class: "eyebrow"} [span({class: "eyebrow-line"}) "RYVEX"])
       h1({class: "page-title"} titre)
-      div({class: "prose"} enumerate(sections).map { |[i s]|
-        div({class: "prose-block reveal" id: unwrap_or(get(s "id") ()) style: "--i: {i}"} [h2(s.h) p(_paragraphe(s))])
-      })
+      div({class: "prose"} enumerate(sections).map(fn([i s]) = div({class: "prose-block reveal" id: unwrap_or(get(s "id") ()) style: "--i: {i}"} [h2(s.h) p(_paragraphe(s))])))
       a({class: "btn btn-ghost" href: textes.lien(lang "/")} [icones.fleche_haut textes.textes(lang).introuvable_retour])
     ])
   ])
@@ -45,7 +43,7 @@ fn _erreur(lang chemin titre texte numero statut) = do
   ])
 end
 
-fn _lettres(mot) = enumerate(chars(mot)).map { |[i c]| span({class: "glitch" style: "--i: {i}"} c) }
+fn _lettres(mot) = enumerate(chars(mot)).map(fn([i c]) = span({class: "glitch" style: "--i: {i}"} c))
 
 fn introuvable(lang) = do
   t = textes.textes(lang)
@@ -59,7 +57,7 @@ end
 
 # ----- the roadmap ------------------------------------------------------------
 
-fn _liste(classe icone lignes) = ul({class: classe} lignes.map { |l| li([icone span(l)]) })
+fn _liste(classe icone lignes) = ul({class: classe} lignes.map(fn(l) = li([icone span(l)])))
 
 ## The points of a phase: what is done, then, for the phase under way, what is
 ## being done.
@@ -83,12 +81,10 @@ fn feuille_de_route(lang) = do
         h1({class: "page-title"} t.feuille_page_titre)
         p({class: "section-lead"} t.feuille_page_lead)
         p({class: "roadmap-date"} [icones.horloge raw("<time datetime=\"{textes.feuille_date}\">{t.feuille_maj}</time>")])
-        nav({class: "roadmap-toc" "aria-label": t.feuille_sommaire} enumerate(sommaire).map { |[i [id titre]]|
-          a({href: "#{id}"} [span({class: "roadmap-toc-n"} "0{i + 1}") titre])
-        })
+        nav({class: "roadmap-toc" "aria-label": t.feuille_sommaire} enumerate(sommaire).map(fn([i [id titre]]) = a({href: "{id}"} [span({class: "roadmap-toc-n"} "0{i + 1}") titre])))
 
         h2({class: "roadmap-h" id: "phases"} t.feuille_phases_titre)
-        ol({class: "roadmap-phases"} enumerate(t.phases).map { |[i ph]|
+        ol({class: "roadmap-phases"} enumerate(t.phases).map(fn([i ph])
           etat = textes.etat_phase(i)
           li({class: "rm-phase {etat} reveal" style: "--i: {i}"} [
             div({class: "rm-phase-head"} [
@@ -100,26 +96,22 @@ fn feuille_de_route(lang) = do
             ])
             _points(t ph)
           ])
-        })
+        end))
 
         h2({class: "roadmap-h" id: "ryvex-2"} t.suite_titre)
         p({class: "roadmap-lead"} t.feuille_suite_lead)
-        ul({class: "rm-axes"} enumerate(t.suite).map { |[i s]|
-          li({class: "rm-axis reveal" style: "--i: {i}"} [
+        ul({class: "rm-axes"} enumerate(t.suite).map(fn([i s]) = li({class: "rm-axis reveal" style: "--i: {i}"} [
             h3([span({class: "rm-axis-n"} if i < 9 then "0{i + 1}" else text(i + 1)) s.t])
             p({class: "rm-axis-r"} s.r)
             div({class: "rm-cols"} [
               div({class: "rm-col done"} [p({class: "rm-k"} t.feuille_fait) _liste("rm-list" icones.coche s.f)])
               div({class: "rm-col todo"} [p({class: "rm-k"} t.feuille_reste) _liste("rm-list" icones.fleche s.x)])
             ])
-          ])
-        })
+          ])))
 
         h2({class: "roadmap-h" id: "etapes"} t.etapes_titre)
         p({class: "roadmap-lead"} t.etapes_lead)
-        ol({class: "rm-steps"} enumerate(t.etapes).map { |[i e]|
-          li({class: "rm-step reveal" style: "--i: {i}"} [span({class: "rm-step-n" "aria-hidden": "true"} "0{i + 1}") div([h3(e.t) p(e.d)])])
-        })
+        ol({class: "rm-steps"} enumerate(t.etapes).map(fn([i e]) = li({class: "rm-step reveal" style: "--i: {i}"} [span({class: "rm-step-n" "aria-hidden": "true"} "0{i + 1}") div([h3(e.t) p(e.d)])])))
 
         a({class: "btn btn-ghost roadmap-back" href: textes.lien(lang "/")} [icones.fleche_haut t.introuvable_retour])
       ])

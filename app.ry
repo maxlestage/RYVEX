@@ -29,8 +29,8 @@ chemins = ["/" "/roadmap" "/legal" "/privacy"]
 fn robots(req) = "User-agent: *\nAllow: /\nDisallow: /en/offline\nDisallow: /fr/offline\nDisallow: /es/offline\nSitemap: {textes.site_url}/sitemap.xml\n"
 
 fn _url(chemin) = do
-  liens = textes.langues.map { |l| "    <xhtml:link rel=\"alternate\" hreflang=\"{l}\" href=\"{textes.site_url}{textes.lien(l chemin)}\"/>" }.join("\n")
-  textes.langues.map { |l| "  <url>\n    <loc>{textes.site_url}{textes.lien(l chemin)}</loc>\n{liens}\n  </url>" }.join("\n")
+  liens = textes.langues.map(fn(l) = "    <xhtml:link rel=\"alternate\" hreflang=\"{l}\" href=\"{textes.site_url}{textes.lien(l chemin)}\"/>").join("\n")
+  textes.langues.map(fn(l) = "  <url>\n    <loc>{textes.site_url}{textes.lien(l chemin)}</loc>\n{liens}\n  </url>").join("\n")
 end
 
 fn sitemap(req) = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n{chemins.map(_url).join("\n")}\n</urlset>\n"

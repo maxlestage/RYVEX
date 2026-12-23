@@ -27,7 +27,7 @@ _bande = [
 
 fn _colonne(i [nom lignes]) = div({class: "strip-col" style: "--c: {i}"}, [
   p({class: "strip-head"}, [span({class: "strip-step"}, "0{i + 1}"), nom]),
-  pre({class: "strip-code"}, code(enumerate(lignes).map { |[j l]| span({class: "strip-line" style: "--l: {j}"}, l) })),
+  pre({class: "strip-code"}, code(enumerate(lignes).map(fn([j l]) = span({class: "strip-line" style: "--l: {j}"}, l)))),
 ])
 
 ## A line of the title, revealed from below.
@@ -48,16 +48,14 @@ fn heros(t lang) = section({class: "hero" "aria-labelledby": "titre-heros"}, [
       a({class: "btn btn-primary" href: "#architecture"}, [t.cta_architecture icones.fleche]),
       a({class: "btn btn-ghost" href: textes.lien(lang "/roadmap")}, [t.feuille_bouton icones.fleche]),
     ]),
-    div({class: "strip" "aria-hidden": "true"}, enumerate(_bande).map { |[i c]| _colonne(i c) }),
-    ul({class: "stats"}, enumerate(t.chiffres).map { |[i c]|
-      li({class: "stat" style: "--i: {i}"}, [strong({class: "stat-n" style: "--to: {c.n}"}, span({class: "sr-only"}, text(c.n))), span(c.t)])
-    }),
+    div({class: "strip" "aria-hidden": "true"}, enumerate(_bande).map(fn([i c]) = _colonne(i c))),
+    ul({class: "stats"}, enumerate(t.chiffres).map(fn([i c]) = li({class: "stat" style: "--i: {i}"}, [strong({class: "stat-n" style: "--to: {c.n}"}, span({class: "sr-only"}, text(c.n))), span(c.t)]))),
   ]),
 ])
 
 fn bandeau() = do
   mots = ["Rust", "C", "C++", "Java", "Kotlin", "SSA", "LTO", "PGO", "x86-64", "ARM64", "RISC-V", "WebAssembly", "JIT", "SIMD", "Inlining"]
-  rangee = fn(liste, classe) = div({class: "marquee-track {classe}"}, (liste + liste).map { |m| span({class: "marquee-item"}, [m, span({class: "marquee-sep", "aria-hidden": "true"}, "/")]) })
+  rangee = fn(liste, classe) = div({class: "marquee-track {classe}"}, (liste + liste).map(fn(m) = span({class: "marquee-item"}, [m, span({class: "marquee-sep", "aria-hidden": "true"}, "/")])))
   div({class: "marquee", "aria-hidden": "true"}, [rangee(mots, ""), rangee(mots.reverse, "reverse")])
 end
 
@@ -67,7 +65,7 @@ fn vision(t) = section({class: "section", id: "vision"}, [
   div({class: "wrap"}, [
     _intro(t.vision_eyebrow, t.vision_titre, t.vision_lead),
     div({class: "vision-grid"}, [
-      div({class: "vision-text"}, t.vision_textes.map { |p_| p({class: "reveal"}, p_) }),
+      div({class: "vision-text"}, t.vision_textes.map(fn(p_) = p({class: "reveal"}, p_))),
       blockquote({class: "quote-card reveal"}, [span({class: "quote-mark", "aria-hidden": "true"}, "“"), p(t.vision_citation), span({class: "quote-sign"}, "RYVEX")]),
     ]),
   ]),
@@ -76,14 +74,12 @@ fn vision(t) = section({class: "section", id: "vision"}, [
 fn objectifs(t) = section({class: "section", id: "objectifs"}, [
   div({class: "wrap"}, [
     _intro(t.objectifs_eyebrow, t.objectifs_titre, t.objectifs_lead),
-    ul({class: "cards six"}, enumerate(t.objectifs).map { |[i, o]|
-      li({class: "card glow reveal", style: "--i: {i}"}, [
+    ul({class: "cards six"}, enumerate(t.objectifs).map(fn([i, o]) = li({class: "card glow reveal", style: "--i: {i}"}, [
         span({class: "card-num", "aria-hidden": "true"}, _num(i)),
         span({class: "card-icon ic-{o.i}"}, icones.par_nom(o.i)),
         h3(o.t),
         p(o.d),
-      ])
-    }),
+      ]))),
   ]),
 ])
 
@@ -101,17 +97,17 @@ fn architecture(t) = section({class: "section", id: "architecture"}, [
     _intro(t.archi_eyebrow, t.archi_titre, t.archi_lead),
     div({class: "pipeline"}, [
       _couche("l-front", icones.langues, t.couche_frontends, t.couche_frontends_d,
-        div({class: "chips"}, enumerate(["Rust", "C", "C++", "Java", "Kotlin", "Go", "WebAssembly", t.langage_perso]).map { |[i c]| span({class: "chip", style: "--i: {i}"}, c) })),
+        div({class: "chips"}, enumerate(["Rust", "C", "C++", "Java", "Kotlin", "Go", "WebAssembly", t.langage_perso]).map(fn([i c]) = span({class: "chip", style: "--i: {i}"}, c)))),
       _flux(""),
       _couche("l-ir", icones.couches, t.couche_ir, t.couche_ir_d,
-        div({class: "ir-ribbon", "aria-hidden": "true"}, ["SSA", "CFG", "Types", "Safe IR"].map { |c| span(c) })),
+        div({class: "ir-ribbon", "aria-hidden": "true"}, ["SSA", "CFG", "Types", "Safe IR"].map(fn(c) = span(c)))),
       _flux(""),
       _couche("l-opt", icones.fusee, t.couche_opt, t.couche_opt_d,
-        div({class: "eq", "aria-hidden": "true"}, (1..12).map { |i| span({style: "--i: {i}"}) })),
+        div({class: "eq", "aria-hidden": "true"}, (1..12).map(fn(i) = span({style: "--i: {i}"})))),
       _flux(""),
       _couche("l-back", icones.puce, t.couche_backend, t.couche_backend_d, ()),
       _flux("split"),
-      div({class: "targets reveal"}, ["x86-64", "ARM64", "RISC-V", "WebAssembly"].map { |c| div({class: "target"}, [icones.puce, span(c)]) }),
+      div({class: "targets reveal"}, ["x86-64", "ARM64", "RISC-V", "WebAssembly"].map(fn(c) = div({class: "target"}, [icones.puce, span(c)]))),
       p({class: "plugins reveal"}, [span({class: "plus", "aria-hidden": "true"}, "+"), t.plugins_note]),
     ]),
   ]),
@@ -120,13 +116,11 @@ fn architecture(t) = section({class: "section", id: "architecture"}, [
 fn composants(t) = section({class: "section", id: "composants"}, [
   div({class: "wrap"}, [
     _intro(t.composants_eyebrow, t.composants_titre, ""),
-    div({class: "engines"}, enumerate(t.composants).map { |[i, c]|
-      article({class: "engine reveal", style: "--i: {i}"}, [
+    div({class: "engines"}, enumerate(t.composants).map(fn([i, c]) = article({class: "engine reveal", style: "--i: {i}"}, [
         div({class: "engine-head"}, [span({class: "engine-letter"}, c.l), h3(c.t)]),
         p({class: "engine-lead"}, c.d),
-        ul({class: "ticks"}, enumerate(c.items).map { |[j, item]| li({style: "--j: {j}"}, [icones.coche, item]) }),
-      ])
-    }),
+        ul({class: "ticks"}, enumerate(c.items).map(fn([j, item]) = li({style: "--j: {j}"}, [icones.coche, item]))),
+      ]))),
   ]),
 ])
 
@@ -134,20 +128,18 @@ fn niveaux(t) = section({class: "section tight", id: "niveaux"}, [
   div({class: "wrap"}, [
     div({class: "levels-head"}, [h2({class: "section-title small reveal"}, t.niveaux_titre), p({class: "section-lead reveal"}, t.niveaux_lead)]),
     div({class: "levels-legend reveal"}, [span({class: "legend c"}, t.vitesse_compilation), span({class: "legend o"}, t.profondeur)]),
-    ul({class: "levels"}, enumerate(t.niveaux).map { |[i, n]|
-      li({class: "level reveal", style: "--i: {i}"}, [
+    ul({class: "levels"}, enumerate(t.niveaux).map(fn([i, n]) = li({class: "level reveal", style: "--i: {i}"}, [
         div({class: "level-text"}, [span({class: "level-num"}, "O{if i == 3 then "?" else text(i)}"), div([h3(n.t), p(n.d)])]),
         div({class: "bars"}, [
           div({class: "bar c", style: "--w: {n.c}%"}, span({class: "sr-only"}, "{t.vitesse_compilation}: {n.c}%")),
           div({class: "bar o", style: "--w: {n.o}%"}, span({class: "sr-only"}, "{t.profondeur}: {n.o}%")),
         ]),
-      ])
-    }),
+      ]))),
     div({class: "targets-table reveal", id: "cibles"}, [
       h3(t.cibles_titre),
       table([
-        thead(tr(t.cibles_colonnes.map { |c| th({scope: "col"}, c) })),
-        tbody(t.cibles.map { |c| tr([th({scope: "row"}, c.t), td(span({class: "tag {c.k}"}, c.s))]) }),
+        thead(tr(t.cibles_colonnes.map(fn(c) = th({scope: "col"}, c)))),
+        tbody(t.cibles.map(fn(c) = tr([th({scope: "row"}, c.t), td(span({class: "tag {c.k}"}, c.s))]))),
       ]),
     ]),
   ]),
@@ -162,19 +154,17 @@ fn optimiseur(t) = section({class: "section", id: "optimiseur"}, [
 
 # ----- features, CLI, ecosystem ------------------------------------------
 
-fn _illustration(i) = div({class: "viz viz-{i}", "aria-hidden": "true"}, (1..6).map { |k| span({style: "--k: {k}"}) })
+fn _illustration(i) = div({class: "viz viz-{i}", "aria-hidden": "true"}, (1..6).map(fn(k) = span({style: "--k: {k}"})))
 
 fn fonctions(t) = section({class: "section", id: "fonctions"}, [
   div({class: "wrap"}, [
     _intro(t.fonctions_eyebrow, t.fonctions_titre, t.fonctions_lead),
-    ul({class: "features"}, enumerate(t.fonctions).map { |[i, f]|
-      li({class: "feature reveal", style: "--i: {i}"}, [
+    ul({class: "features"}, enumerate(t.fonctions).map(fn([i, f]) = li({class: "feature reveal", style: "--i: {i}"}, [
         _illustration(i + 1),
         span({class: "feature-num"}, _num(i)),
         h3([span({class: "feature-ryvex"}, "RYVEX "), f.t]),
         p(f.d),
-      ])
-    }),
+      ]))),
   ]),
 ])
 
@@ -196,12 +186,10 @@ fn cli(t) = section({class: "section", id: "cli"}, [
 fn ecosysteme(t) = section({class: "section", id: "ecosysteme"}, [
   div({class: "wrap"}, [
     _intro(t.eco_eyebrow, t.eco_titre, t.eco_lead),
-    ul({class: "eco"}, enumerate(t.eco).map { |[i, e]|
-      li({class: if i == 0 then "eco-tile core reveal" else "eco-tile reveal", style: "--i: {i}"}, [
+    ul({class: "eco"}, enumerate(t.eco).map(fn([i, e]) = li({class: if i == 0 then "eco-tile core reveal" else "eco-tile reveal", style: "--i: {i}"}, [
         span({class: "eco-mark", "aria-hidden": "true"}, upper(take(remove_prefix(e.t, "RYVEX "), 2))),
         div([h3(e.t), p(e.d)]),
-      ])
-    }),
+      ]))),
   ]),
 ])
 
@@ -212,7 +200,7 @@ fn ecosysteme(t) = section({class: "section", id: "ecosysteme"}, [
 fn feuille(t lang) = section({class: "section", id: "feuille"}, [
   div({class: "wrap"}, [
     _intro(t.feuille_eyebrow, t.feuille_titre, t.feuille_lead),
-    ol({class: "timeline"}, enumerate(t.phases).map { |[i, ph]|
+    ol({class: "timeline"}, enumerate(t.phases).map(fn([i, ph])
       etat = textes.etat_phase(i)
       li({class: "phase {etat} reveal", style: "--i: {i}"}, [
         span({class: "phase-dot", "aria-hidden": "true"}, text(i + 1)),
@@ -222,19 +210,15 @@ fn feuille(t lang) = section({class: "section", id: "feuille"}, [
           p(ph.d),
         ]),
       ])
-    }),
-    ul({class: "roadmap-figures"}, enumerate(t.feuille_chiffres).map { |[i, c]|
-      li({class: "roadmap-figure reveal", style: "--i: {i}"}, [strong(c.v), span(c.t)])
-    }),
+    end)),
+    ul({class: "roadmap-figures"}, enumerate(t.feuille_chiffres).map(fn([i, c]) = li({class: "roadmap-figure reveal", style: "--i: {i}"}, [strong(c.v), span(c.t)]))),
     div({class: "suite"}, [
       h3({class: "suite-titre reveal"}, t.suite_titre),
       p({class: "suite-lead reveal"}, t.suite_lead),
-      ul({class: "eco suite-list"}, enumerate(t.suite).map { |[i, s]|
-        li({class: "eco-tile reveal", style: "--i: {i}"}, [
+      ul({class: "eco suite-list"}, enumerate(t.suite).map(fn([i, s]) = li({class: "eco-tile reveal", style: "--i: {i}"}, [
           span({class: "eco-mark", "aria-hidden": "true"}, "2.0"),
           div([h3(s.t), p(s.r)]),
-        ])
-      }),
+        ]))),
       a({class: "btn btn-primary roadmap-more reveal", href: textes.lien(lang, "/roadmap")}, [t.feuille_bouton, icones.fleche]),
     ]),
   ]),
@@ -243,9 +227,7 @@ fn feuille(t lang) = section({class: "section", id: "feuille"}, [
 fn principes(t) = section({class: "section tight", id: "principes"}, [
   div({class: "wrap"}, [
     _intro(t.principes_eyebrow, t.principes_titre, ""),
-    ul({class: "principles"}, enumerate(t.principes).map { |[i, p_]|
-      li({class: "principle reveal", style: "--i: {i}"}, [span({class: "check", "aria-hidden": "true"}, icones.coche), span(p_)])
-    }),
+    ul({class: "principles"}, enumerate(t.principes).map(fn([i, p_]) = li({class: "principle reveal", style: "--i: {i}"}, [span({class: "check", "aria-hidden": "true"}, icones.coche), span(p_)]))),
   ]),
 ])
 
@@ -260,13 +242,11 @@ end
 fn mesure(t) = section({class: "section", id: "mesure"}, [
   div({class: "wrap"}, [
     _intro(t.mesure_eyebrow, t.mesure_titre, t.mesure_lead),
-    ul({class: "axes"}, enumerate(t.axes).map { |[i, a_]|
-      li({class: "axis reveal", style: "--i: {i}"}, [
+    ul({class: "axes"}, enumerate(t.axes).map(fn([i, a_]) = li({class: "axis reveal", style: "--i: {i}"}, [
         span({class: "axis-icon"}, _icone_axe(i)),
         div([h3(a_.t), p(a_.d)]),
         span({class: "axis-scan", "aria-hidden": "true"}),
-      ])
-    }),
+      ]))),
     blockquote({class: "quote-card wide reveal"}, [span({class: "quote-mark", "aria-hidden": "true"}, "“"), p(t.mesure_citation)]),
   ]),
 ])
@@ -274,12 +254,10 @@ fn mesure(t) = section({class: "section", id: "mesure"}, [
 fn famille(t) = section({class: "section", id: "famille"}, [
   div({class: "wrap"}, [
     _intro(t.famille_eyebrow, t.famille_titre, t.famille_lead),
-    ul({class: "family"}, enumerate(t.famille).map { |[i, f]|
-      li({class: "family-card reveal", style: "--i: {i}"}, [
+    ul({class: "family"}, enumerate(t.famille).map(fn([i, f]) = li({class: "family-card reveal", style: "--i: {i}"}, [
         span({class: "family-name"}, f.t),
         span({class: "family-desc"}, f.d),
-      ])
-    }),
+      ]))),
   ]),
 ])
 

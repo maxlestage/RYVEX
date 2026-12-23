@@ -1371,6 +1371,6 @@ fn lien(lang chemin) = if chemin == "/" then "/{lang}/" else "/{lang}{chemin}"
 ## The language a browser prefers among those of the site, from its
 ## Accept-Language header ("fr-FR,fr;q=0.9,en;q=0.8" gives "fr").
 fn preferee(entete) = do
-  voulues = split(lower(entete) ",").map { |morceau| trim(split(morceau ";")[0]) }.map { |tag| split(tag "-")[0] }
-  unwrap_or(voulues.find { |l| connue?(l) } "en")
+  voulues = split(lower(entete) ",").map(fn(morceau) = trim(split(morceau ";")[0])).map(fn(tag) = split(tag "-")[0])
+  unwrap_or(voulues.find(fn(l) = connue?(l)) "en")
 end

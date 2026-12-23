@@ -27,13 +27,11 @@ fn _cible(lang id) = if starts_with(id "/") then textes.lien(lang id) else ancre
 fn marque(lang id) = a({class: "brand" href: textes.lien(lang "/") "aria-label": "RYVEX"} icones.wordmark(id))
 
 ## The links to the same page in the other languages.
-fn _langues(lang chemin classe) = div({class: classe role: "group" "aria-label": textes.textes(lang).langue} textes.langues.map { |l|
-  a({href: textes.lien(l chemin) hreflang: l lang: l "aria-current": if l == lang then "true" else ()} upper(l))
-})
+fn _langues(lang chemin classe) = div({class: classe role: "group" "aria-label": textes.textes(lang).langue} textes.langues.map(fn(l) = a({href: textes.lien(l chemin) hreflang: l lang: l "aria-current": if l == lang then "true" else ()} upper(l))))
 
 fn entete(lang chemin) = do
   t = textes.textes(lang)
-  liens = _ancres.map { |[id champ]| a({href: _cible(lang id)} _champ(t champ)) }
+  liens = _ancres.map(fn([id champ]) = a({href: _cible(lang id)} _champ(t champ)))
   header({class: "site-header"} [
     div({class: "wrap header-row"} [
       marque(lang "h")
@@ -54,9 +52,7 @@ fn menu_mobile(lang chemin) = do
       marque(lang "s")
       button({class: "menu-button" type: "button" popovertarget: "menu-mobile" popovertargetaction: "hide" "aria-label": t.fermer} icones.fermer)
     ])
-    nav({class: "sheet-nav" "aria-label": "Navigation"} enumerate(_ancres).map { |[i [id champ]]|
-      a({href: _cible(lang id) style: "--i: {i}"} [span({class: "sheet-num"} "0{i + 1}") _champ(t champ)])
-    })
+    nav({class: "sheet-nav" "aria-label": "Navigation"} enumerate(_ancres).map(fn([i [id champ]]) = a({href: _cible(lang id) style: "--i: {i}"} [span({class: "sheet-num"} "0{i + 1}") _champ(t champ)])))
     div({class: "sheet-foot"} [
       p({class: "sheet-label"} t.langue)
       _langues(lang chemin "lang-switch big")
@@ -66,7 +62,7 @@ end
 
 fn _colonne(titre liens) = div({class: "footer-col"} [
   h2({class: "footer-title"} titre)
-  ul(liens.map { |[texte href]| li(a({href} texte)) })
+  ul(liens.map(fn([texte href]) = li(a({href} texte))))
 ])
 
 fn pied(lang chemin) = do
@@ -91,7 +87,7 @@ fn pied(lang chemin) = do
           marque(lang "f")
           p({class: "footer-sub"} t.sous_titre)
           p({class: "status-pill"} [span({class: "dot"}) t.pied_statut])
-          ul({class: "guarantees"} t.pied_garanties.map { |g| li([icones.coche g]) })
+          ul({class: "guarantees"} t.pied_garanties.map(fn(g) = li([icones.coche g])))
           div({class: "socials"} [
             a({href: "/sitemap.xml" "aria-label": t.pied_plan} icones.livre)
           ])
@@ -106,9 +102,9 @@ fn pied(lang chemin) = do
           [t.pied_principes ac("principes")]
           [t.pied_mesure ac("mesure")]
         ])
-        _colonne(t.pied_ecosysteme t.eco.map { |e| [e.t ac("ecosysteme")] })
-        _colonne(t.pied_cibles t.cibles.map { |c| [c.t ac("cibles")] })
-        _colonne(t.pied_famille t.famille.map { |f| [f.t ac("famille")] } + [[t.pied_rust "https://www.rust-lang.org"]])
+        _colonne(t.pied_ecosysteme t.eco.map(fn(e) = [e.t ac("ecosysteme")]))
+        _colonne(t.pied_cibles t.cibles.map(fn(c) = [c.t ac("cibles")]))
+        _colonne(t.pied_famille t.famille.map(fn(f) = [f.t ac("famille")]) + [[t.pied_rust "https://www.rust-lang.org"]])
         _colonne(t.pied_ressources [
           [t.installer ac("installer")]
           [t.pied_plan "/sitemap.xml"]
@@ -121,9 +117,7 @@ fn pied(lang chemin) = do
       ])
       div({class: "footer-langs"} [
         span({class: "footer-langs-label"} [icones.globe t.langue])
-        div({class: "footer-langs-list"} textes.langues.map { |code|
-          a({href: textes.lien(code chemin) hreflang: code lang: code "aria-current": if code == lang then "true" else ()} textes.textes(code).nom_langue)
-        })
+        div({class: "footer-langs-list"} textes.langues.map(fn(code) = a({href: textes.lien(code chemin) hreflang: code lang: code "aria-current": if code == lang then "true" else ()} textes.textes(code).nom_langue)))
       ])
       div({class: "footer-giant" "aria-hidden": "true"} icones.wordmark("g"))
       div({class: "footer-bottom"} [

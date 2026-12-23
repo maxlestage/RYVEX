@@ -12,23 +12,23 @@ test "the three languages have the same texts"
 end
 
 test "the lists of texts have the same length in every language"
-  ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "suite" "axes" "famille" "mentions" "vie_privee" "chiffres" "feuille_chiffres" "etapes"].each do |champ|
+  for champ in ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "suite" "axes" "famille" "mentions" "vie_privee" "chiffres" "feuille_chiffres" "etapes"] do
     n = len(unwrap_or(get(textes.en champ) []))
     assert_eq(len(unwrap_or(get(textes.fr champ) [])) n)
     assert_eq(len(unwrap_or(get(textes.es champ) [])) n)
   end
   assert_eq(len(textes.fr.passes.etapes) len(textes.en.passes.etapes))
   assert_eq(len(textes.es.terminal.commandes) len(textes.en.terminal.commandes))
-  ["fr" "es"].each do |lang|
+  for lang in ["fr" "es"] do
     t = textes.textes(lang)
-    enumerate(textes.en.phases).each do |[i ph]|
+    enumerate(textes.en.phases).each(fn([i ph])
       assert_eq(len(t.phases[i].p) len(ph.p))
       assert_eq(len(unwrap_or(get(t.phases[i] "e") [])) len(unwrap_or(get(ph "e") [])))
-    end
-    enumerate(textes.en.suite).each do |[i s]|
+    end)
+    enumerate(textes.en.suite).each(fn([i s])
       assert_eq(len(t.suite[i].f) len(s.f))
       assert_eq(len(t.suite[i].x) len(s.x))
-    end
+    end)
   end
 end
 
@@ -40,18 +40,16 @@ test "the root sends to the language the browser prefers"
 end
 
 test "every page answers in every language"
-  textes.langues.each do |lang|
-    ["/" "/roadmap" "/legal" "/privacy" "/offline"].each do |chemin|
+  textes.langues.each(fn(lang) = for chemin in ["/" "/roadmap" "/legal" "/privacy" "/offline"] do
       reponse = client.get(textes.lien(lang chemin))
       assert_eq(reponse.status 200)
       assert(reponse.body.contains("<html lang=\"{lang}\"") "the language of {lang}{chemin}")
-    end
-  end
+    end)
 end
 
 test "the home page shows every section, and its islands"
   corps = client.get("/fr/").body
-  ["vision" "objectifs" "architecture" "optimiseur" "fonctions" "cli" "ecosysteme" "feuille" "principes" "mesure" "famille" "installer" "cibles"].each do |id|
+  for id in ["vision" "objectifs" "architecture" "optimiseur" "fonctions" "cli" "ecosysteme" "feuille" "principes" "mesure" "famille" "installer" "cibles"] do
     assert(corps.contains("id=\"{id}\"") "the section {id}")
   end
   assert(corps.contains("data-component=\"terminal\"") "the island of the terminal")
@@ -63,33 +61,27 @@ test "the home page shows every section, and its islands"
 end
 
 test "the roadmap is a page of its own, in each language"
-  textes.langues.each do |lang|
+  textes.langues.each(fn(lang)
     t = textes.textes(lang)
     corps = client.get(textes.lien(lang "/roadmap")).body
     assert(corps.contains(t.feuille_maj) "the day of the update in {lang}")
     assert(corps.contains("datetime=\"{textes.feuille_date}\"") "the date in {lang}")
-    ["phases" "ryvex-2" "etapes"].each do |id|
+    for id in ["phases" "ryvex-2" "etapes"] do
       assert(corps.contains("id=\"{id}\"") "the part {id} in {lang}")
     end
     assert_eq(len(t.phases) 6)
     assert_eq(len(t.suite) 10)
-    t.phases.each do |ph|
-      assert(corps.contains(ph.t) "the phase {ph.t} in {lang}")
-    end
-    t.suite.each do |s|
-      assert(corps.contains(s.t) "the axis {s.t} in {lang}")
-    end
-    t.etapes.each do |e|
-      assert(corps.contains(e.t) "the step {e.t} in {lang}")
-    end
-  end
+    t.phases.each(fn(ph) = assert(corps.contains(ph.t) "the phase {ph.t} in {lang}"))
+    t.suite.each(fn(s) = assert(corps.contains(s.t) "the axis {s.t} in {lang}"))
+    t.etapes.each(fn(e) = assert(corps.contains(e.t) "the step {e.t} in {lang}"))
+  end)
   assert(client.get("/sitemap.xml").body.contains("/fr/roadmap") "the roadmap in the sitemap")
 end
 
 test "no page links to a repository, and the footer credits the author"
-  textes.langues.each do |lang|
+  textes.langues.each(fn(lang)
     t = textes.textes(lang)
-    ["/" "/roadmap" "/legal" "/privacy" "/offline"].each do |chemin|
+    for chemin in ["/" "/roadmap" "/legal" "/privacy" "/offline"] do
       corps = client.get(textes.lien(lang chemin)).body
       assert(corps.contains("github.com") == false "no address of GitHub in {lang}{chemin}")
       pied = unwrap_or(get(split(corps "<footer") 1) "")
@@ -97,7 +89,7 @@ test "no page links to a repository, and the footer credits the author"
     end
     assert(client.get(textes.lien(lang "/legal")).body.contains("href=\"mailto:{textes.courriel}\"") "the address of the publisher in {lang}")
     assert(client.get(textes.lien(lang "/privacy")).body.contains("href=\"mailto:{textes.courriel}\"") "the address for the rights in {lang}")
-  end
+  end)
 end
 
 test "an unknown page is a 404 in the language of its path"

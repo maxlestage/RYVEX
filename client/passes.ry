@@ -75,8 +75,8 @@ end
 fn _code(etat) = if etat.etape < len(etapes) then
   etapes[etat.etape]
 else do
-  choisie = unwrap_or(cibles.find { |[nom _]| nom == etat.cible } cibles[0])
-  choisie[1].map { |l| ["new" l] }
+  choisie = unwrap_or(cibles.find(fn([nom _]) = nom == etat.cible) cibles[0])
+  choisie[1].map(fn(l) = ["new" l])
 end
 
 fn _ligne(i [genre texte]) = span({class: "ir-line {genre}" style: "--l: {i}"} [span({class: "ir-num"} text(i + 1)) span({class: "ir-text"} texte)])
@@ -84,17 +84,13 @@ fn _ligne(i [genre texte]) = span({class: "ir-line {genre}" style: "--l: {i}"} [
 fn view(etat) = do
   t = etat.textes
   div({class: "passes" "data-etape": etat.etape} [
-    div({class: "passes-steps" role: "tablist" "aria-label": t.titre} enumerate(t.etapes).map { |[i nom]|
-      button({class: if i == etat.etape then "step active" else if i < etat.etape then "step done" else "step" type: "button" role: "tab" "aria-selected": if i == etat.etape then "true" else "false" on_click: Aller(i)} [span({class: "step-dot"} text(i + 1)) span({class: "step-name"} nom)])
-    })
+    div({class: "passes-steps" role: "tablist" "aria-label": t.titre} enumerate(t.etapes).map(fn([i nom]) = button({class: if i == etat.etape then "step active" else if i < etat.etape then "step done" else "step" type: "button" role: "tab" "aria-selected": if i == etat.etape then "true" else "false" on_click: Aller(i)} [span({class: "step-dot"} text(i + 1)) span({class: "step-name"} nom)])))
     div({class: "passes-progress" "aria-hidden": "true"} div({class: "passes-bar" style: "--p: {etat.etape * 100 // (nombre - 1)}%"}))
     p({class: "passes-note" "aria-live": "polite"} t.notes[etat.etape])
     if etat.etape == nombre - 1 then
-      div({class: "passes-targets" role: "group" "aria-label": t.cible} cibles.map { |[nom _]|
-        button({class: if nom == etat.cible then "chip active" else "chip" type: "button" "aria-pressed": if nom == etat.cible then "true" else "false" on_click: Cible(nom)} nom)
-      })
+      div({class: "passes-targets" role: "group" "aria-label": t.cible} cibles.map(fn([nom _]) = button({class: if nom == etat.cible then "chip active" else "chip" type: "button" "aria-pressed": if nom == etat.cible then "true" else "false" on_click: Cible(nom)} nom)))
     else ()
-    pre({class: "ir t{etat.tour % 2}"} code(enumerate(_code(etat)).map { |[i ligne]| _ligne(i ligne) }))
+    pre({class: "ir t{etat.tour % 2}"} code(enumerate(_code(etat)).map(fn([i ligne]) = _ligne(i ligne))))
     div({class: "passes-controls"} [
       button({class: "round" type: "button" "aria-label": t.precedent on_click: Precedent} "‹")
       button({class: "play" type: "button" on_click: Basculer} if etat.lecture then t.pause else t.lecture)
