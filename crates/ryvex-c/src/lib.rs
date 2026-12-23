@@ -309,10 +309,26 @@
 //! Not supported, with an error: `ifunc`, `cleanup`, and `ms_abi`,
 //! `sysv_abi` and the conventions of i686 where they change a call (a
 //! function that is only declared with one may stay unused);
-//! `_Imaginary`, inline assembly; `va_arg` of
+//! `_Imaginary`; `asm` outside of the functions, the functions of assembly
+//! alone (`naked`) and the global variables in a register; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
 //! pointer; calls to functions of other modules whose structure arguments
 //! or result the IR cannot pass as C does (see [`abi`]).
+//!
+//! Inline assembly (`asm("text" : outputs : inputs : clobbers : labels)`) is
+//! compiled for x86-64, i686 and AArch64 by the assembler of RYVEX
+//! (`ryvex-asm`), which knows the instructions programs write there, the
+//! system ones and those of SSE and NEON among them, local labels and the
+//! names of symbols (on Linux, Android and FreeBSD). The operands have the
+//! constraints of GCC: registers of a class or by their letter, memory,
+//! constants, digits, `+`, `&`, `%`, several alternatives, the conditions
+//! of the flags (`=@ccz`), and local variables with a register (`register
+//! long r8 asm("r8")`); `asm goto` jumps to the labels of the function. The
+//! optimizer looks into none, and moves, merges and removes none that has
+//! an effect. What the assembler does not know is refused with its text:
+//! an instruction, a directive but `.byte` and those like it and
+//! `.p2align`, the registers of x87, MMX and AVX-512. The other targets
+//! take an empty statement only, a barrier for the optimizer.
 //!
 //! `_Complex` numbers ([`complex`]) of `float`, `double` and `long double`,
 //! and those of integers of GNU C, are passed and returned as clang does on
@@ -813,7 +829,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 27\0");
+        out.extend_from_slice(b"ryvex-c front-end 28\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();

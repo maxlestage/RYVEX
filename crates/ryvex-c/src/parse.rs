@@ -9,8 +9,9 @@
 //! `weak` and `section`, see [`symbols`], those of the fortified
 //! headers too, see [`fortify`]; the others read and left),
 //! `__asm__("name")` after a declarator (the name becomes the symbol),
-//! `__extension__`, `typeof`, statement expressions, `case a ... b:`, and
-//! some builtins. `#pragma pack` reaches the parser as a list of the places
+//! or of a local variable (its register), the statements of inline assembly
+//! (`asm`, in `asm.rs`), `__extension__`, `typeof`, statement expressions,
+//! `case a ... b:`, and some builtins. `#pragma pack` reaches the parser as a list of the places
 //! where the packing changes ([`parse_packed`]).
 //!
 //! Of the type qualifiers, `volatile` and `const` are followed everywhere
@@ -20,6 +21,7 @@
 //! data. All three are kept for a debugger on the variables, the members and what
 //! the functions return ([`Qualifiers`]).
 
+mod asm;
 mod atomic;
 mod complex;
 mod expr;
@@ -294,6 +296,8 @@ struct Attrs {
     packed: bool,
     /// `inline` among the specifiers.
     inline: bool,
+    /// `register` among the specifiers.
+    register: bool,
     /// `_Thread_local` among the specifiers.
     thread_local: bool,
     /// `constexpr` among the specifiers (C23).
@@ -349,6 +353,7 @@ impl Attrs {
             alignas: self.alignas,
             packed: self.packed || more.packed,
             inline: self.inline,
+            register: self.register,
             thread_local: self.thread_local,
             constexpr: self.constexpr,
             infer: self.infer,
@@ -1094,7 +1099,7 @@ impl Parser {
                 self.pos += k + 1;
                 continue;
             }
-            if self.is("asm") || self.is("__asm__") || self.is("__asm") {
+            if self.is_asm() {
                 return err(self.loc(), "top-level asm is not supported");
             }
             self.external_decl()?;
@@ -1235,6 +1240,9 @@ impl Parser {
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
+            if attrs.register && asm_name.is_some() {
+                return err(loc, format!("'{name}': a register for the whole program is not supported"));
+            }
             let missing = self.missing.take().or_else(|| spec_missing.clone());
             let sym = self.symbol_of(&name, asm_name.clone());
             self.check_missing(sym.clone(), &d.ty, storage, missing, loc)?;
@@ -1571,7 +1579,7 @@ impl Parser {
         let mut name = None;
         let mut attrs = std::mem::take(&mut self.name_attrs);
         loop {
-            if self.is("asm") || self.is("__asm__") || self.is("__asm") {
+            if self.is_asm() {
                 self.pos += 1;
                 self.expect("(")?;
                 let (bytes, _) = self.string_literal()?;
@@ -1807,6 +1815,8 @@ impl Parser {
     fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
         let missing = match name {
             "cleanup" | "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
+            // Its body is all of its code.
+            "naked" => true,
             "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
             "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
@@ -1926,7 +1936,7 @@ impl Parser {
                     attrs.constexpr = true;
                     attrs.quals.constant = true;
                 }
-                "register" => {}
+                "register" => attrs.register = true,
                 "inline" => attrs.inline = true,
                 "const" => {
                     attrs.quals.constant = true;
@@ -3453,7 +3463,7 @@ impl Parser {
     fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
         let quals = Qualifiers::default();
-        ctx.locals.push(Local { name, ty, align, volatile, loc, quals, named_align: NamedAlign::NONE });
+        ctx.locals.push(Local { name, ty, align, volatile, loc, quals, named_align: NamedAlign::NONE, register: None });
         ctx.locals.len() as u32 - 1
     }
 
@@ -3666,6 +3676,12 @@ impl Parser {
                 self.no_symbol_of_block(&symbol_attrs)?;
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.fctx().locals[id as usize].quals = d.quals.chain();
+                if let Some(register) = asm_name {
+                    if !attrs.register {
+                        return err(loc, format!("'{name}' names a register and is not declared 'register'"));
+                    }
+                    self.fctx().locals[id as usize].register = Some(register.trim_start_matches('%').into());
+                }
                 self.fctx().locals[id as usize].named_align = self.variable_named_align(&d.ty, d.quals, align);
                 if !d.quals.align.is_none() {
                     self.fctx().type_aligns.insert(id, d.quals.align);
@@ -3946,7 +3962,7 @@ impl Parser {
                 let e = self.assign_conv(e, &ret, "return")?;
                 Ok(Stmt::Return(Some(e), loc))
             }
-            "asm" | "__asm__" | "__asm" => err(loc, "inline assembly is not supported"),
+            "asm" | "__asm__" | "__asm" => self.asm_stmt(),
             _ => {
                 let e = self.expr_unused()?;
                 self.expect(";")?;

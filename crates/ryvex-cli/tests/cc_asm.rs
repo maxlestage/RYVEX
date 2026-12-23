@@ -1,0 +1,231 @@
+//! Inline assembly: programs that check themselves (`tests/asm`), on
+//! x86-64, i686 and AArch64.
+//!
+//! - `ryvex cc` compiles them at every level, position-independent or not;
+//! - clang writes their LLVM IR, with its constraints, that `ryvex ir
+//!   build` compiles; `asm!` of Rust comes the same way from rustc;
+//! - what is out of reach is refused, with the instruction, the constraint
+//!   or the text in the message, and never compiled to something else: the
+//!   architectures without an assembler among them, which take an empty
+//!   statement only.
+//!
+//! The tests are skipped, with a message, when the tools are missing.
+
+mod cross;
+
+use cross::{
+    AARCH64, Cross, HOST, I686, LOONGARCH64, MIPS64EL, Machine, PPC64LE, RISCV64, S390X, TempDir, tool, works,
+};
+use std::path::Path;
+use std::process::Command;
+
+fn source(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/asm").join(name).display().to_string()
+}
+
+fn ryvex(dir: &TempDir, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).args(args).current_dir(&dir.0).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+fn checks(c: &Cross, dir: &TempDir, exe: &str, what: &str) {
+    let (status, out) = c.run(dir, exe);
+    assert_eq!((status, out.lines().last()), (Some(0), Some("0 bad")), "{what}: {out}");
+}
+
+/// The program `file` for a target, by the front-end of RYVEX, then from
+/// the IR of clang.
+fn program(m: &'static Machine, target: &str, file: &str) {
+    let dir = TempDir::new(&format!("asm-{target}"));
+    let Some(c) = Cross::find(m, &dir) else { return };
+    let file = source(file);
+    for level in ["-O0", "-O1", "-O2"] {
+        for pic in [&[][..], &["-fPIC"]] {
+            let mut args = vec!["cc", "--target", target, level, &file, "-o", "p"];
+            args.extend(pic);
+            let (done, said) = ryvex(&dir, &args);
+            assert!(done, "{args:?}: {said}");
+            checks(&c, &dir, "p", &format!("{target} {level} {pic:?}"));
+        }
+    }
+    // clang++ is what `Cross` has; the casts of the outputs are of the
+    // headers of GCC.
+    for from in ["-O0", "-O2"] {
+        let mut args = vec!["-x", "c", "-std=gnu11", "-fheinous-gnu-extensions", from, "-S", "-emit-llvm", &file];
+        args.extend(["-o", "p.ll"]);
+        if target == "i686" {
+            args.push("-msse2");
+        }
+        c.clang(&dir, &args);
+        for level in ["-O0", "-O2"] {
+            cross::build(&dir, &["p.ll", level, "-o", "q"]);
+            checks(&c, &dir, "q", &format!("{target}: clang {from}, RYVEX {level}"));
+        }
+    }
+}
+
+#[test]
+fn c_on_x86_64() {
+    program(&HOST, "x86_64", "x86_64.c");
+}
+
+#[test]
+fn c_on_aarch64() {
+    program(&AARCH64, "aarch64", "aarch64.c");
+}
+
+#[test]
+fn c_on_i686() {
+    program(&I686, "i686", "i686.c");
+}
+
+#[test]
+fn rust() {
+    let file = source("rust.rs");
+    for (m, triple) in [(&HOST, "x86_64-unknown-linux-gnu"), (&AARCH64, "aarch64-unknown-linux-musl")] {
+        let dir = TempDir::new(&format!("asm-rust-{triple}"));
+        let Some(c) = Cross::find(m, &dir) else { continue };
+        for from in ["0", "2"] {
+            let level = format!("-Copt-level={from}");
+            let args = [
+                "--edition",
+                "2021",
+                &level,
+                "-Coverflow-checks=off",
+                "-Cpanic=abort",
+                "--emit=llvm-ir",
+                "--target",
+                triple,
+                &file,
+            ];
+            let out = Command::new("rustc").args(args).args(["-o", "r.ll"]).current_dir(&dir.0).output();
+            if !out.is_ok_and(|o| o.status.success()) {
+                eprintln!("{triple}: skipped: no rustc for it");
+                break;
+            }
+            for level in ["-O0", "-O2"] {
+                cross::build(&dir, &["r.ll", level, "-o", "r"]);
+                checks(&c, &dir, "r", &format!("{triple}: rustc {from}, RYVEX {level}"));
+            }
+        }
+    }
+}
+
+/// An empty statement on the targets without an assembler, where the same
+/// program prints what clang's does.
+#[test]
+fn barriers_on_the_other_targets() {
+    let text = r#"
+#include <stdio.h>
+#define launder(x) ({ __typeof__(x) y; asm("" : "=r"(y) : "0"(x)); y; })
+static int plus(int x) { asm("" : "+r"(x)); asm volatile("" ::: "memory"); return x + 1; }
+static double kept(double x) { asm volatile("" : "+m"(x) : : "memory"); return x; }
+static long all(long *p, short s) {
+    asm("" : : "r"(p), "m"(*p), "i"(4), "rm"(s));
+    asm volatile("" : "+g"(s), "=m"(*p) : "m"(*p));
+    return *p + s;
+}
+int main(int argc, char **argv) {
+    long v = 40;
+    char *text = launder((char *)"text");
+    printf("%d %g %ld %s %d\n", plus(argc), kept(2.5), all(&v, -3), text, launder(argc) == argc);
+    return 0;
+}
+"#;
+    for m in [&RISCV64, &LOONGARCH64, &PPC64LE, &MIPS64EL, &S390X] {
+        let target = m.triple.split('-').next().unwrap().replace("powerpc64le", "ppc64le");
+        let dir = TempDir::new(&format!("asm-empty-{target}"));
+        let Some(c) = Cross::find(m, &dir) else { continue };
+        std::fs::write(dir.0.join("e.c"), text).unwrap();
+        for level in ["-O0", "-O2"] {
+            let (done, said) = ryvex(&dir, &["cc", "--target", &target, level, "e.c", "-o", "e"]);
+            assert!(done, "{target}: {said}");
+            assert_eq!(c.run(&dir, "e"), (Some(0), "2 2.5 37 text 1\n".into()), "{target} {level}");
+        }
+    }
+}
+
+/// What the compiler says of a program with this in a function of an `int
+/// x`, which it must refuse.
+fn refusal(dir: &TempDir, target: &str, body: &str) -> String {
+    std::fs::write(dir.0.join("bad.c"), format!("int g; int f(int x) {{ {body}; return x; }}\n")).unwrap();
+    let (done, said) = ryvex(dir, &["cc", "--target", target, "-c", "bad.c", "-o", "bad.o"]);
+    assert!(!done, "{target}: {body} is compiled");
+    said
+}
+
+#[test]
+fn what_is_out_of_reach_is_refused() {
+    let dir = TempDir::new("asm-refused");
+    for (body, why) in [
+        // The instruction is in the message.
+        (r#"asm("frobnicate %0" : "+r"(x))"#, "frobnicate"),
+        (r#"asm("addl %0" : "+r"(x))"#, "addl"),
+        (r#"asm("movl %0, %%rax" : : "r"(x) : "rax")"#, "movl"),
+        (r#"asm(".macro m\n.endm")"#, ".macro"),
+        (r#"asm("jmp 1f")"#, "the label 1 is not defined"),
+        (r#"asm("addl %2, %0" : "+r"(x))"#, "operand 2"),
+        (r#"asm("addl %[no], %0" : "+r"(x))"#, "no"),
+        (r#"asm("nop" : "=t"(x))"#, "constraint"),
+        (r#"asm("nop" : "=r"(x) : : "r99")"#, "r99"),
+        (r#"asm("nop" : "=a"(x) : : "eax")"#, "clobbers"),
+        (r#"asm("nop" : : "a"(x), "a"(1))"#, "two operands"),
+        (r#"asm("nop" : "r"(x))"#, "'='"),
+        (r#"asm("nop" : "=r"(x + 1))"#, "lvalue"),
+        (r#"asm("movl %1, %0" : "=r"(x) : "I"(400))"#, "\"I\""),
+        (r#"asm("movl %1, %0" : "=r"(x) : "i"(x))"#, "constant"),
+        (r#"struct { int a[5]; } s; asm("nop" : "=r"(s))"#, "constraint"),
+        (r#"asm("nop" : "=@ccwhat"(x))"#, "what"),
+    ] {
+        let said = refusal(&dir, "x86_64", body);
+        assert!(said.contains(why), "{body}: {said}");
+    }
+    for (body, why) in [
+        (r#"asm("frobnicate %w0" : "+r"(x))"#, "frobnicate"),
+        (r#"asm("add %w0, %w0, #5000" : "+r"(x))"#, "add"),
+        (r#"asm("mov x18, x18" : : : "x99")"#, "x99"),
+    ] {
+        let said = refusal(&dir, "aarch64", body);
+        assert!(said.contains(why), "{body}: {said}");
+    }
+    for target in ["riscv64", "riscv32", "loongarch64", "ppc64le", "mips64", "s390x", "sparc64", "armv7"] {
+        let said = refusal(&dir, target, r#"asm("nop" : "+r"(x))"#);
+        assert!(said.contains("inline assembly") && said.contains("nop"), "{target}: {said}");
+        let said = refusal(&dir, target, r#"register long r asm("r5"); asm("" : "=r"(r)); x = r"#);
+        assert!(said.contains("inline assembly"), "{target}: {said}");
+    }
+    for (text, why) in [
+        ("asm(\".globl a\");", "top-level asm"),
+        ("register long sp asm(\"rsp\"); int main(void) { return 0; }", "register"),
+        ("__attribute__((naked)) void f(void) { asm(\"ret\"); }", "naked"),
+    ] {
+        std::fs::write(dir.0.join("top.c"), text).unwrap();
+        let (done, said) = ryvex(&dir, &["cc", "--target", "x86_64", "-c", "top.c", "-o", "top.o"]);
+        assert!(!done && said.contains(why), "{text}: {said}");
+    }
+}
+
+/// The statements are where the program has them, once each, whatever the
+/// optimizer does around them.
+#[test]
+fn statements_stay_in_their_order() {
+    if !works("objdump", &["--version"]) || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: no objdump for x86-64");
+        return;
+    }
+    let dir = TempDir::new("asm-order");
+    let text = r#"
+static inline void out(int port, int v) { asm volatile("outb %b0, %w1" : : "a"(v), "d"(port)); }
+extern int g;
+void f(void) { asm volatile("cli"); g = 1; out(5, g); asm volatile("mfence" ::: "memory"); g = 2; out(5, 3); asm volatile("sti"); }
+unsigned once(unsigned x) { unsigned unused; asm("bsf %1, %0" : "=r"(unused) : "r"(x)); return x; }
+"#;
+    std::fs::write(dir.0.join("o.c"), text).unwrap();
+    let (done, said) = ryvex(&dir, &["cc", "--target", "x86_64", "-O2", "-c", "o.c", "-o", "o.o"]);
+    assert!(done, "{said}");
+    let code = tool(&dir, Command::new("objdump").args(["-d", "--no-show-raw-insn", "o.o"]));
+    let names = ["cli", "out", "mfence", "sti", "bsf"];
+    let found: Vec<&str> =
+        code.lines().filter_map(|l| l.split('\t').nth(1)?.split(' ').next()).filter(|w| names.contains(w)).collect();
+    assert_eq!(found, ["cli", "out", "mfence", "out", "sti"], "{code}");
+}

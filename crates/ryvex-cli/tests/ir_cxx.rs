@@ -298,39 +298,32 @@ fn inline_assembly_of_headers_on_i686() {
     same("ir-asm-i686", ASM, i686(), &[&[]]);
 }
 
-/// What RYVEX has no function for is refused, with its text.
+/// What the assembler of RYVEX does not know, and any statement but an
+/// empty one for a target it does not know, is refused, with its text.
 #[test]
 fn inline_assembly_that_is_refused() {
     let dir = TempDir::new("ir-asm-refused");
-    for (text, constraints) in [
-        ("addl $1, $0", "=r,r,0"),
-        ("rdtsc", "=r,={dx}"),
-        ("cpuid", "={ax},={bx},={cx},={dx},{si}"),
-        ("cpuid\\0Anop", "={ax},={bx},={cx},={dx},0"),
-        ("cpuid", "=*m,={ax},0"),
-        // A register as it is: the stack pointer.
-        ("", "={rsp},r"),
+    let x86 = "x86_64-unknown-linux-gnu";
+    for (triple, asm, why) in [
+        (x86, "asm sideeffect \"frobnicate $0\", \"=r,0\"", "frobnicate"),
+        (x86, "asm sideeffect \"movl $1, $0\", \"=t,0\"", "constraint"),
+        (x86, "asm sideeffect \"nop\", \"=r,0,~{r99}\"", "r99"),
+        (x86, "asm sideeffect \"movl ${1:Z}, $0\", \"=r,r\"", "%Z1"),
+        (x86, "asm sideeffect \"movl $2, $0\", \"=r,r\"", "2"),
+        (x86, "asm sideeffect \"nop\", \"=*m,r\"", "inline assembly"),
+        (x86, "asm sideeffect unwind \"call f\", \"=r,0\"", "not supported"),
+        ("aarch64-unknown-linux-gnu", "asm sideeffect \"movl $1, $0\", \"=r,r\"", "movl"),
+        ("riscv64-unknown-linux-gnu", "asm sideeffect \"nop\", \"=r,0\"", "not supported: \"nop\""),
+        ("riscv64-unknown-linux-gnu", "asm sideeffect \"\", \"={x5},r\"", "{x5}"),
     ] {
-        let args = if constraints.contains("*m") { "ptr elementtype(i32) null, i32 1" } else { "i32 1" };
-        let n = constraints.matches('=').count() - constraints.matches("=*").count();
-        let ret = if n == 1 { "i32".to_string() } else { format!("{{ {} }}", vec!["i32"; n].join(", ")) };
-        let args = if text == "rdtsc" {
-            ""
-        } else if text.starts_with("addl") {
-            "i32 1, i32 2"
-        } else {
-            args
-        };
         let ll = format!(
-            "target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @f() {{\n  %x = call {ret} asm \"{text}\", \
-             \"{constraints}\"({args})\n  ret void\n}}\n"
+            "target triple = \"{triple}\"\ndefine void @f() {{\n  %x = call i32 {asm}(i32 1)\n  ret void\n}}\n"
         );
         std::fs::write(dir.0.join("p.ll"), ll).unwrap();
         let args = ["ir", "build", "p.ll", "--object", "-o", "p.o"];
         let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).args(args).current_dir(&dir.0).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        let why = if text.is_empty() { "reads the register {rsp}" } else { "inline assembly is not supported" };
-        assert!(!out.status.success() && said.contains(why), "{text}: {said}");
+        assert!(!out.status.success() && said.contains(why), "{asm}: {said}");
     }
 }
 

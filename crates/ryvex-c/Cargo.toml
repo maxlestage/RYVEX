@@ -13,6 +13,7 @@ repository.workspace = true
 ryvex-ir = { path = "../ryvex-ir" }
 ryvex-opt = { path = "../ryvex-opt" }
 ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-asm = { path = "../ryvex-asm" }
 
 [dev-dependencies]
 ryvex-x64 = { path = "../ryvex-x64" }

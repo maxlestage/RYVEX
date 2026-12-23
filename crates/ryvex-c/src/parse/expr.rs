@@ -306,7 +306,7 @@ impl Parser {
         }
     }
 
-    fn is_lvalue(e: &Expr) -> bool {
+    pub(super) fn is_lvalue(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Local(_) | ExprKind::Deref(_) | ExprKind::Str(_) | ExprKind::CompoundLocal(..) => true,
             ExprKind::Global(_) => !e.ty.is_func(),

@@ -365,6 +365,7 @@ pub enum Stmt {
     Break,
     Continue,
     Return(Option<Expr>, Loc),
+    Asm(Box<AsmStmt>),
     /// `#pragma STDC FP_CONTRACT` at the start of a compound statement:
     /// the contraction of products for the rest of it (`None`: that of the
     /// command line, `DEFAULT`).
@@ -388,6 +389,35 @@ pub struct Local {
     /// ([`crate::types::Types::named_align`]); none for a parameter, which
     /// the function stores to a slot of its own aligned as its type.
     pub named_align: NamedAlign,
+    /// The register it is in where it is an operand of inline assembly
+    /// (`register long r8 asm("r8")`).
+    pub register: Option<Rc<str>>,
+}
+
+/// A statement of inline assembly of GNU C.
+#[derive(Clone, Debug)]
+pub struct AsmStmt {
+    pub template: Rc<str>,
+    /// It has a colon: `%` begins an operand in its text.
+    pub extended: bool,
+    pub volatile: bool,
+    pub outputs: Vec<AsmArg>,
+    pub inputs: Vec<AsmArg>,
+    pub clobbers: Vec<Rc<str>>,
+    /// The labels it may go to (`asm goto`): the name in the source, and the
+    /// one in the function.
+    pub labels: Vec<(Rc<str>, Rc<str>)>,
+    pub loc: Loc,
+}
+
+/// An operand of inline assembly.
+#[derive(Clone, Debug)]
+pub struct AsmArg {
+    pub name: Option<Rc<str>>,
+    pub constraint: Rc<str>,
+    /// An lvalue for an output and for an input that is only in memory, else
+    /// a value.
+    pub value: Expr,
 }
 
 #[derive(Clone, Debug)]

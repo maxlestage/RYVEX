@@ -67,6 +67,7 @@
 //! ([`FnGen::pin`]), so that a backend does it there, once, whether the
 //! program reads the result or not.
 
+mod asm;
 mod complex;
 
 use crate::FpContract;
@@ -3012,6 +3013,7 @@ impl<'a> FnGen<'a> {
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match s {
             Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Switch(e, ..) => self.at(e.loc),
+            Stmt::Asm(a) => self.at(a.loc),
             Stmt::Return(_, loc) | Stmt::Goto(_, loc) | Stmt::GotoValue(_, _, loc) => self.at(*loc),
             _ => {}
         }
@@ -3045,6 +3047,9 @@ impl<'a> FnGen<'a> {
                         continue;
                     }
                     let again = !self.conts.is_empty() || !self.def.labels.is_empty();
+                    if init.is_none() && self.start_in_register(*id)? {
+                        continue;
+                    }
                     if init.is_none() && again && !self.def.locals[*id as usize].volatile {
                         let after = self.func.blocks[self.cur.index()].insts.last().copied();
                         self.begun.push((self.locals[*id as usize], self.cur, after));
@@ -3221,6 +3226,7 @@ impl<'a> FnGen<'a> {
                 self.jump(b);
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
+            Stmt::Asm(a) => self.asm(a)?,
         }
         Ok(())
     }
@@ -4548,6 +4554,11 @@ impl<'a> FnGen<'a> {
                 }
                 if ty.is_atomic() {
                     return err(e.loc, "internal error: an atomic object read as another");
+                }
+                if let ExprKind::Local(id) = e.kind
+                    && let Some(v) = self.stack_register(id)
+                {
+                    return Ok(RV::Val(v));
                 }
                 let lv = self.lvalue(e)?;
                 if lv.volatile && ty.is_aggregate_value() {

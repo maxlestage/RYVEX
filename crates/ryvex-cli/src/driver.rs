@@ -216,8 +216,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   --version, -v, -dumpmachine, -dumpversion
   -print-...       asked of the system C compiler (the files of the link are its own)
 
-Any other option is refused with its name. __GNUC__ is not defined: RYVEX has
-no inline assembly, alloca or variable length arrays, which GNU C has.";
+Any other option is refused with its name. __GNUC__ is not defined: RYVEX
+lacks some extensions of GNU C.
+
+Inline assembly (asm, asm goto) is encoded by the assembler of RYVEX on x86-64,
+i686 and AArch64. Refused: the instructions it does not know, the registers of
+x87, MMX and AVX-512, .section and the like, asm outside of the functions; on
+the other architectures, any statement but an empty one, a barrier.";
 
 /// A C translation unit to compile.
 #[derive(Clone, Debug)]

@@ -48,9 +48,11 @@ the triples of MinGW; they are refused elsewhere (Rust: -C panic=abort),
 as are the exceptions of the Microsoft C++ library (its classes with RTTI
 are compiled). The 80-bit long double of x86-64 and i686 is compiled for
 Linux, and refused elsewhere, as is the 128-bit one of LLVM IR. Inline
-assembly is refused, but for that of the headers of C and C++: barriers,
-pause, mfence, int3, cpuid, xgetbv, rdtsc and rdtscp; so is that of a module
-that does more than to say a symbol is global, weak, hidden or protected.
+assembly, that of asm! of Rust too, is encoded by the assembler of RYVEX for
+x86-64, i686 and AArch64; what it does not know is refused, and so is any
+but an empty statement (a barrier) for the other architectures, and that of
+a module that does more than to say a symbol is global, weak, hidden or
+protected.
 Labels as values (&&label, goto *p) are numbers and a switch; a module
 that gives one to a function or reads the memory there is refused.
 The atomic operations on 16 bytes, but on AArch64 and on x86-64 with -mcx16,
