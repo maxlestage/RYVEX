@@ -182,6 +182,12 @@ pub trait MachInst: Clone + Debug {
     fn commutes(&self) -> bool {
         false
     }
+    /// Whether the program may go on elsewhere than at the next instruction
+    /// (a jump, taken or not, a return, a trap). It writes no register, and
+    /// names no more of them than there are scratch ones: the allocator could
+    /// put after it neither the spill of a result nor what gives back a
+    /// register it borrowed, which would not run. It refuses to.
+    fn leaves(&self) -> bool;
 }
 
 /// What the allocator needs to know of a backend.
@@ -1156,6 +1162,11 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 }
             });
             written |= inst.clobbers();
+            // What comes after an instruction that leaves is never run.
+            assert!(
+                !inst.leaves() || borrowed.is_empty() && mem.iter().all(|m| m.1 == Access::Use),
+                "{inst:?} needs an instruction after it"
+            );
             out.push(inst);
             for &(v, a) in &mem {
                 if a != Access::Use {
@@ -1906,6 +1917,9 @@ mod tests {
         /// A constant of two instructions (`movz`, `movk`): computed again
         /// where it is read, but not where it is copied.
         Wide(Reg, u64),
+        /// A jump to the address in a register, which it reads, or changes
+        /// too.
+        Leave(Reg, bool),
     }
 
     impl MachInst for T {
@@ -1924,6 +1938,7 @@ mod tests {
                 }
                 T::Def(d) | T::Const(d, _) | T::Wide(d, _) => f(d, Access::Def),
                 T::Use(u) => f(u, Access::Use),
+                T::Leave(u, changed) => f(u, if *changed { Access::UseDef } else { Access::Use }),
                 T::Mov(d, s) => {
                     f(s, Access::Use);
                     f(d, Access::Def)
@@ -1934,6 +1949,9 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+        fn leaves(&self) -> bool {
+            matches!(self, T::Leave(..))
         }
         fn commutes(&self) -> bool {
             matches!(self, T::Add(..))
@@ -2037,6 +2055,30 @@ mod tests {
         assert_eq!(a.spilled, 2);
         assert!(c.blocks[0].insts.iter().filter(|i| matches!(i, T::Spill(..))).count() == 2);
         // At every point, the registers given hold distinct live values.
+    }
+
+    /// Six values, the last block ends with a jump through the one of them
+    /// that is in memory.
+    fn jump_through_memory(changed: bool) -> VCode<T> {
+        let v = Reg::virt;
+        let mut insts: Vec<T> = (0..6).map(|i| T::Def(v(i))).collect();
+        insts.extend((1..6).flat_map(|i| [T::Use(v(i)), T::Use(v(i))]));
+        insts.push(T::Leave(v(0), changed));
+        code(insts, 6)
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_jump() {
+        let mut c = jump_through_memory(false);
+        assert_eq!(allocate(&Toy, &mut c).spilled, 2);
+        let insts = &c.blocks[0].insts;
+        assert!(matches!(insts[insts.len() - 2..], [T::Reload(r, _), T::Leave(u, _)] if u == Reg::phys(r)), "{c:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "needs an instruction after it")]
+    fn a_jump_that_changes_a_value_in_memory_is_refused() {
+        allocate(&Toy, &mut jump_through_memory(true));
     }
 
     #[test]
@@ -2197,7 +2239,7 @@ mod tests {
                             ^ get(&regs, z).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                         regs.insert(key(d), r);
                     }
-                    T::Use(u) => seen.push(get(&regs, u)),
+                    T::Use(u) | T::Leave(u, _) => seen.push(get(&regs, u)),
                     T::Mov(d, s) => {
                         let x = get(&regs, s);
                         regs.insert(key(d), x);

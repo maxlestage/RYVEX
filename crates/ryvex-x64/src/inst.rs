@@ -1205,6 +1205,10 @@ pub fn vzeroupper(blocks: &mut [VBlock<Inst>], entry: bool) {
 }
 
 impl MachInst for Inst {
+    fn leaves(&self) -> bool {
+        matches!(self, Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::TableJmp { .. } | Inst::Ret { .. } | Inst::Ud2)
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {

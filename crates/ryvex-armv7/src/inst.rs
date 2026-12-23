@@ -573,6 +573,10 @@ fn op2_regs(b: &mut Op2, f: &mut dyn FnMut(&mut Reg, Access)) {
 }
 
 impl MachInst for Inst {
+    fn leaves(&self) -> bool {
+        matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {

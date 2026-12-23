@@ -348,6 +348,53 @@ NOINLINE static unsigned crowded(unsigned a, unsigned b, unsigned c, const unsig
 }
 #endif
 
+/* A switch in a loop whose cases read more values than there are registers,
+   in loops of their own: the number of the case is in memory where the table
+   is read, on the machines of 16 registers and of 32. */
+#define TURN(a, b, c) a += b ^ c;
+NOINLINE static unsigned spun(const unsigned char *p, unsigned *m, unsigned s) {
+    unsigned v0 = s + 1, v1 = s + 2, v2 = s + 3, v3 = s + 4, v4 = s + 5, v5 = s + 6,
+        v6 = s + 7, v7 = s + 8, v8 = s + 9, v9 = s + 10, v10 = s + 11, v11 = s + 12,
+        v12 = s + 13, v13 = s + 14, v14 = s + 15, v15 = s + 16, v16 = s + 17, v17 = s + 18,
+        v18 = s + 19, v19 = s + 20, v20 = s + 21, v21 = s + 22, v22 = s + 23, v23 = s + 24,
+        v24 = s + 25, v25 = s + 26, v26 = s + 27, v27 = s + 28, v28 = s + 29, v29 = s + 30;
+    for (;;) {
+        unsigned op = *p++;
+        switch (op) {
+        case 0: m[0] ^= v0; break;
+        case 1: m[1] ^= v1; continue;
+        case 2: m[2] ^= v2; break;
+        case 3: m[3] ^= v3; continue;
+        case 4: m[4] ^= v4; break;
+        case 5: m[5] ^= v5; continue;
+        case 6: m[6] ^= v6; break;
+        case 7: m[7] ^= v7; continue;
+        case 8: m[8] ^= v8; break;
+        case 9:
+            return v0 ^ v1 ^ v2 ^ v3 ^ v4 ^ v5 ^ v6 ^ v7 ^ v8 ^ v9 ^
+                v10 ^ v11 ^ v12 ^ v13 ^ v14 ^ v15 ^ v16 ^ v17 ^ v18 ^ v19 ^
+                v20 ^ v21 ^ v22 ^ v23 ^ v24 ^ v25 ^ v26 ^ v27 ^ v28 ^ v29;
+        default:
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 3; j++) {
+                    for (int k = 0; k < 3; k++) {
+                        TURN(v0, v1, v7) TURN(v1, v2, v8) TURN(v2, v3, v9) TURN(v3, v4, v10)
+                        TURN(v4, v5, v11) TURN(v5, v6, v12) TURN(v6, v7, v13) TURN(v7, v8, v14)
+                        TURN(v8, v9, v15) TURN(v9, v10, v16) TURN(v10, v11, v17) TURN(v11, v12, v18)
+                        TURN(v12, v13, v19) TURN(v13, v14, v20) TURN(v14, v15, v21) TURN(v15, v16, v22)
+                        TURN(v16, v17, v23) TURN(v17, v18, v24) TURN(v18, v19, v25) TURN(v19, v20, v26)
+                        TURN(v20, v21, v27) TURN(v21, v22, v28) TURN(v22, v23, v29) TURN(v23, v24, v0)
+                        TURN(v24, v25, v1) TURN(v25, v26, v2) TURN(v26, v27, v3) TURN(v27, v28, v4)
+                        TURN(v28, v29, v5) TURN(v29, v0, v6)
+                    }
+                }
+            }
+            break;
+        }
+        m[9] += op;
+    }
+}
+
 int main(void) {
     for (int i = -20; i < 20; i++) add(dense(i));
     add(dense(1 << 30));
@@ -411,6 +458,13 @@ int main(void) {
     }
     show("crowded");
 #endif
+    for (unsigned i = 0; i < 5; i++) {
+        static const unsigned char program[] = {1, 77, 0, 2, 3, 10, 4, 5, 6, 200, 7, 8, 1, 0, 9};
+        unsigned m[10] = {0};
+        add((int)spun(program, m, i * 1000003u));
+        for (int k = 0; k < 10; k++) add((int)m[k]);
+    }
+    show("spun");
     flush();
     return 0;
 }

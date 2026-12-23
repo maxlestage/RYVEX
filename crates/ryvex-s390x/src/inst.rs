@@ -368,7 +368,8 @@ pub enum Inst {
     },
     /// To the block of `targets` of the number `index`, through the table of
     /// jumps `table` (see [`ryvex_codegen::switches::Tables`]). The index is
-    /// below the length of the table.
+    /// below the length of the table; it is only read, as nothing could be
+    /// written after the jump, and what it reads goes to [`TABLE_ENTRY`].
     TableJump {
         index: Reg,
         table: usize,
@@ -535,7 +536,23 @@ pub enum Inst {
     },
 }
 
+/// The register an [`Inst::TableJump`] reads the entry of its table in: a
+/// scratch register of the allocator, which holds its index at most there.
+pub const TABLE_ENTRY: u8 = 13;
+
 impl MachInst for Inst {
+    fn leaves(&self) -> bool {
+        matches!(
+            self,
+            Inst::Jump { .. }
+                | Inst::TableJump { .. }
+                | Inst::Branch { .. }
+                | Inst::BranchImm { .. }
+                | Inst::Ret { .. }
+                | Inst::Trap
+        )
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {
@@ -619,7 +636,7 @@ impl MachInst for Inst {
             }
             Inst::BranchImm { a, .. } => f(a, Use),
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::TableJump { index, .. } => f(index, UseDef),
+            Inst::TableJump { index, .. } => f(index, Use),
             Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(R6), Def);
@@ -662,6 +679,7 @@ impl MachInst for Inst {
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::TableJump { .. } => 1 << TABLE_ENTRY,
             _ => 0,
         }
     }
@@ -1419,13 +1437,13 @@ impl Asm {
             Inst::TableJump { index, table, targets } => {
                 // The entries are the distances of the blocks from the
                 // table: `sllg`, `larl`, `lgf`, `b`.
-                let index = r(index);
-                self.shift(AluOp::Shl, index, index, 0, 2);
+                let entry = TABLE_ENTRY;
+                self.shift(AluOp::Shl, entry, r(index), 0, 2);
                 self.tables.jump(*table, targets, None);
                 self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::Table, target: *table, site: 0 });
                 self.ril(0xc0, LARL, R1, 0);
-                self.rxy(0xe3, LGF, index, index, R1, 0);
-                self.bytes(&[0x47, 0xf0 | index, R1 << 4, 0]);
+                self.rxy(0xe3, LGF, entry, entry, R1, 0);
+                self.bytes(&[0x47, 0xf0 | entry, R1 << 4, 0]);
             }
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
@@ -1770,13 +1788,13 @@ mod tests {
         a.emit(&Inst::TableJump { index: Reg::phys(3), table: 0, targets: [0, 1, 0].into() }, &frame, None);
         a.block_at[1] = a.code.len();
         a.finish().unwrap();
-        // sllg %r3, %r3, 2; larl %r1, .+18; lgf %r3, 0(%r3,%r1); b
-        // 0(%r3,%r1)
+        // sllg %r13, %r3, 2; larl %r1, .+18; lgf %r13, 0(%r13,%r1); b
+        // 0(%r13,%r1)
         assert_eq!(
             a.code[..22],
             [
-                0xeb, 0x33, 0x00, 0x02, 0x00, 0x0d, 0xc0, 0x10, 0x00, 0x00, 0x00, 0x09, 0xe3, 0x33, 0x10, 0x00, 0x00,
-                0x14, 0x47, 0xf3, 0x10, 0x00
+                0xeb, 0xd3, 0x00, 0x02, 0x00, 0x0d, 0xc0, 0x10, 0x00, 0x00, 0x00, 0x09, 0xe3, 0xdd, 0x10, 0x00, 0x00,
+                0x14, 0x47, 0xfd, 0x10, 0x00
             ]
         );
         // The table is on 4 bytes.

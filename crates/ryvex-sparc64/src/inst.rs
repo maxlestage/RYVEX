@@ -623,6 +623,10 @@ pub enum Inst {
 }
 
 impl MachInst for Inst {
+    fn leaves(&self) -> bool {
+        matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {

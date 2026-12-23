@@ -496,7 +496,8 @@ pub enum Inst {
     /// To the block of `targets` of the number `index`, through the table of
     /// jumps `table` (see [`ryvex_codegen::switches::Tables`]), whose
     /// entries are the distances from the [`Inst::TableBase`] `from`, in
-    /// `base`. The index is below the length of the table.
+    /// `base`. The index is below the length of the table; the two are only
+    /// read, as nothing could be written after the jump.
     TableJump {
         index: Reg,
         base: Reg,
@@ -649,6 +650,10 @@ pub enum Inst {
 }
 
 impl MachInst for Inst {
+    fn leaves(&self) -> bool {
+        matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {
@@ -731,7 +736,7 @@ impl MachInst for Inst {
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableBase { dst, .. } => f(dst, Def),
             Inst::TableJump { index, base, .. } => {
-                f(index, UseDef);
+                f(index, Use);
                 f(base, Use)
             }
             Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
@@ -1595,7 +1600,11 @@ impl Asm {
                 let (index, base) = (r(index), r(base));
                 self.tables.jump(*table, targets, Some(self.bases[from]));
                 let (form, site) = self.next_form();
-                self.alu_imm(ImmOp::Sldi, index, index, 2);
+                // In the scratch register of the allocator that does not
+                // hold the base.
+                let entry = if base == R12 { R11 } else { R12 };
+                self.alu_imm(ImmOp::Sldi, entry, index, 2);
+                let index = entry;
                 self.alu(AluOp::Add, index, index, base);
                 let kind = if form == 0 {
                     FixKind::Table
@@ -2133,30 +2142,30 @@ mod tests {
             a.finish()?;
             Ok::<Vec<u32>, Vec<u8>>(a.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
         };
-        // bcl 20, 31, .+4; mflr 5; sldi 4, 4, 2; add 4, 4, 5; lwa
-        // 4, 32(4); add 4, 4, 5; mtctr 4; bctr
+        // bcl 20, 31, .+4; mflr 5; sldi 12, 4, 2; add 12, 12, 5; lwa
+        // 12, 32(12); add 12, 12, 5; mtctr 12; bctr
         let near = run(vec![], 1).unwrap();
         assert_eq!(
             near[..8],
-            [0x429f_0005, 0x7ca8_02a6, 0x7884_1764, 0x7c84_2a14, 0xe884_0022, 0x7c84_2a14, 0x7c89_03a6, 0x4e80_0420]
+            [0x429f_0005, 0x7ca8_02a6, 0x788c_1764, 0x7d8c_2a14, 0xe98c_0022, 0x7d8c_2a14, 0x7d89_03a6, 0x4e80_0420]
         );
         assert_eq!(near[9..], [-4i32 as u32, 28, -4i32 as u32]);
         let forms = run(vec![], 0x2800).unwrap_err();
         assert_eq!(forms, [1]);
-        // bcl 20, 31, .+4; mflr 5; sldi 4, 4, 2; add 4, 4, 5; addis
-        // 4, 4, 1; lwa 4, -24544(4); add 4, 4, 5; mtctr 4; bctr
+        // bcl 20, 31, .+4; mflr 5; sldi 12, 4, 2; add 12, 12, 5; addis
+        // 12, 12, 1; lwa 12, -24544(12); add 12, 12, 5; mtctr 12; bctr
         let far = run(forms, 0x2800).unwrap();
         assert_eq!(
             far[..9],
             [
                 0x429f_0005,
                 0x7ca8_02a6,
-                0x7884_1764,
-                0x7c84_2a14,
-                0x3c84_0001,
-                0xe884_a022,
-                0x7c84_2a14,
-                0x7c89_03a6,
+                0x788c_1764,
+                0x7d8c_2a14,
+                0x3d8c_0001,
+                0xe98c_a022,
+                0x7d8c_2a14,
+                0x7d89_03a6,
                 0x4e80_0420
             ]
         );
