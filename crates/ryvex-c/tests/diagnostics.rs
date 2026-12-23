@@ -636,3 +636,34 @@ fn a_misplaced_pragma_of_the_environment_of_floats() {
     let message = "'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a compound statement";
     check("void f(void) {\n  int a;\n#pragma STDC FENV_ACCESS ON\n  a = 1;\n}\nint b;\n", 3, 2, message);
 }
+
+/// Local variables that no frame holds: larger than 4 GiB, whose size would
+/// wrap, or aligned to more than what the backends round to.
+#[test]
+fn local_variables_no_frame_holds_are_refused() {
+    let use_it = "void use(void *);\n";
+    check(
+        &format!("{use_it}void f(void) {{ char a[4294967296]; use(a); }}\n"),
+        2,
+        21,
+        "a local variable of 4 GiB or more",
+    );
+    check(
+        &format!("{use_it}void f(void) {{ char a[1L << 40]; use(a); }}\n"),
+        2,
+        21,
+        "a local variable of 4 GiB or more",
+    );
+    let aligned = |n: u32| format!("a local variable aligned to {n} bytes is not supported: at most 4096");
+    check(&format!("{use_it}void f(void) {{ _Alignas(8192) char a; use(&a); }}\n"), 2, 36, &aligned(8192));
+    let attribute = format!("{use_it}void f(void) {{ char a[7] __attribute__((aligned(65536))); use(a); }}\n");
+    check(&attribute, 2, 21, &aligned(65536));
+    let variable = format!("{use_it}void f(int n) {{ char a[n] __attribute__((aligned(8192))); use(a); }}\n");
+    check(&variable, 2, 22, &aligned(8192));
+    // Those of the frame's page, and any alignment out of a frame.
+    let fine = format!(
+        "{use_it}_Alignas(65536) char g;\nvoid f(void) {{ _Alignas(4096) char a; static _Alignas(65536) char s; \
+         use(&a); use(&s); use(&g); }}\n"
+    );
+    ryvex_c::compile_str("t.c", &fine, &Options::new(Arch::X86_64, Level::O0)).unwrap();
+}

@@ -2504,3 +2504,122 @@ fn threads_and_the_environment_of_floats_on_the_other_targets() {
         threads_and_the_environment_of_floats(m);
     }
 }
+
+/// Values computed before `setjmp` and read after its second return alone,
+/// more than the registers hold, while the way of the first return keeps as
+/// many of its own: a program of the IR, as the importer of LLVM IR makes
+/// them (those of C stay in the slots of their variables). `main` returns 0.
+fn values_across_setjmp() -> String {
+    use std::fmt::Write;
+    const N: usize = 24;
+    let mut s = String::from(
+        "data mut @back align 16 = zeroes 4096
+data mut @one align 4 = \"\\x01\\x01\\x01\\x01\"
+fn @thrower(i32) -> i32 noinline {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 40
+  v2:i8 = icmp eq v0, v1
+  br v2, b1, b2
+b1:
+  v3:ptr = addr @back
+  v4:i32 = iconst 7
+  call @longjmp(v3, v4)
+  trap
+b2:
+  ret v0
+}
+fn @f(i32) -> i32 noinline {
+b0:
+  v0:i32 = param 0
+  v1:ptr = addr @one
+  v2:i32 = load v1
+",
+    );
+    // Before: `k * one`.
+    for k in 0..N {
+        let _ = writeln!(s, "  v{}:i32 = iconst {}\n  v{}:i32 = mul v2, v{}", 10 + k, k + 1, 100 + k, 10 + k);
+    }
+    s.push_str("  v3:ptr = addr @back\n  v4:i32 = call @_setjmp(v3)\n  br v4, b2, b1\nb1:\n");
+    for k in 0..N {
+        let _ = writeln!(s, "  v{}:i32 = call @thrower(v{})", 200 + k, 10 + k);
+    }
+    s.push_str("  v5:i32 = call @thrower(v0)\n");
+    let sum = |s: &mut String, from: usize, into: usize| {
+        let _ = writeln!(s, "  v{}:i32 = mul v{}, v{}", into, from, from);
+        for k in 1..N {
+            let _ = writeln!(s, "  v{}:i32 = xor v{}, v{}", into + k, into + k - 1, from + k);
+        }
+        let _ = writeln!(s, "  ret v{}", into + N - 1);
+    };
+    sum(&mut s, 200, 300);
+    s.push_str("b2:\n");
+    sum(&mut s, 100, 400);
+    let one = 0x0101_0101i32;
+    let want = (2..=N as i32).fold(one.wrapping_mul(one), |a, k| a ^ one.wrapping_mul(k));
+    let _ = write!(
+        s,
+        "}}
+export fn @main() -> i32 {{
+b0:
+  v0:i32 = iconst 40
+  v1:i32 = call @f(v0)
+  v2:i32 = iconst {want}
+  v3:i32 = xor v1, v2
+  v4:i32 = iconst 0
+  v5:i8 = icmp ne v3, v4
+  v6:i32 = zext v5
+  ret v6
+}}
+"
+    );
+    s
+}
+
+/// What is read after the second return of `setjmp` is found where it was:
+/// on SPARC64 the registers a function keeps are not in a `jmp_buf`, and on
+/// ARMv7 values never live together share their places in the frame.
+fn setjmp_returns_twice(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/setjmp.c");
+    for level in [Level::O0, Level::O1, Level::O2] {
+        let got = glibc_run(m, &libc, &path, true, level, &[]);
+        assert_eq!((got.0.as_str(), got.1), ("right\n", true), "{} at {level:?}: {}", m.name(), got.2);
+    }
+    let module = ryvex_ir::parse::module(&values_across_setjmp()).unwrap();
+    ryvex_ir::verify::module(&module).unwrap();
+    let dir = TempDir::new(&format!("setjmp-values-{}", m.name()));
+    let (object, program) = (dir.0.join("values.o"), dir.0.join("values"));
+    std::fs::write(&object, elf::write_object(&m.backend(&module)).unwrap()).unwrap();
+    let mut link = Command::new(libc.clang);
+    link.args(&libc.flags).envs(libc.env.iter().map(|(k, v)| (k, v))).arg(&object).arg("-o").arg(&program);
+    let built = link.output().unwrap();
+    assert!(built.status.success(), "{}: {}", m.name(), String::from_utf8_lossy(&built.stderr));
+    let out = match m.qemu() {
+        Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
+        None => Command::new(&program).output().unwrap(),
+    };
+    assert_eq!(out.status.code(), Some(0), "{}: values across setjmp", m.name());
+}
+
+#[test]
+fn setjmp_returns_twice_on_every_target() {
+    for m in [
+        X86_64,
+        I686,
+        AARCH64,
+        RISCV64,
+        LOONGARCH64,
+        PPC64LE,
+        PPC64_ELFV1,
+        S390X,
+        MIPS64EL,
+        MIPS64,
+        SPARC64,
+        ARMV7_GLIBC,
+        ARMV7_GLIBC_THUMB,
+    ] {
+        setjmp_returns_twice(m);
+    }
+}

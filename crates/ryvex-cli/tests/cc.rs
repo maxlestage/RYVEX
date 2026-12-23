@@ -442,3 +442,45 @@ fn targets_without_a_c_compiler_are_refused() {
     done(&dir, &["hello.c", "--target", "aarch64", "-c"]);
     assert_eq!(&dir.read("hello.o")[..4], b"\x7fELF");
 }
+
+/// With `RYVEX_CROSS_ROOT`, where the libraries of a target are found, its
+/// headers are taken there too, before those of this machine, whose
+/// structures are not those of the target: Debian's cross packages
+/// (`usr/TRIPLE/include`), under either name of i686, and a system unpacked
+/// whole (`usr/include/TRIPLE`). Those of another target are not, nor those
+/// of a root without the headers of the kernel, which the C library reads,
+/// nor those of ELFv1, all that glibc has for big-endian PowerPC64, for a
+/// program of ELFv2.
+#[test]
+fn the_headers_of_a_target_come_from_the_root_of_its_libraries() {
+    let dir = TempDir::new("cross-headers");
+    dir.write("where.c", "#include <where.h>\nint found[WHERE == EXPECTED ? 1 : -1];\n");
+    dir.write("root/usr/riscv64-linux-gnu/include/where.h", "#define WHERE 1\n");
+    dir.write("root/usr/i686-linux-gnu/include/where.h", "#define WHERE 2\n");
+    dir.write("root/usr/include/s390x-linux-gnu/bits/any.h", "");
+    dir.write("root/usr/include/s390x-linux-gnu/where.h", "#define WHERE 3\n");
+    dir.write("root/usr/include/where.h", "#define WHERE 4\n");
+    dir.write("root/usr/powerpc64-linux-gnu/include/where.h", "#define WHERE 5\n");
+    dir.write("root/usr/loongarch64-linux-gnu/include/where.h", "#define WHERE 6\n");
+    let whole = ["riscv64-linux-gnu/include", "i686-linux-gnu/include", "powerpc64-linux-gnu/include", "include"];
+    for include in whole {
+        dir.write(&format!("root/usr/{include}/linux/limits.h"), "");
+    }
+    let compile = |target: &str, expected: u32| {
+        Command::new(env!("CARGO_BIN_EXE_ryvex"))
+            .args(["cc", "where.c", "-c", "-o", "where.o", "--target", target, &format!("-DEXPECTED={expected}")])
+            .env("RYVEX_CROSS_ROOT", dir.0.join("root"))
+            .current_dir(&dir.0)
+            .output()
+            .unwrap()
+    };
+    for (target, expected) in [("riscv64", 1), ("i686", 2), ("s390x", 3), ("powerpc64-linux-gnu", 5)] {
+        let out = compile(target, expected);
+        assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    for (target, other) in [("mips64el", 4), ("ppc64", 5), ("loongarch64", 6)] {
+        let out = compile(target, other);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("'where.h' file not found"), "{target}: {said}");
+    }
+}

@@ -158,6 +158,14 @@ fn compile(
     // fp is aligned to 16 (the stack pointer of the entry, less the home of
     // the variable arguments, a multiple of 16): a slot aligned beyond has
     // its address rounded in the bytes it keeps.
+    overalign::check_frame(
+        "LoongArch64",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = -16 - 8 * saved.len() as i32;
     let mut slot_offsets = vec![];
     let mut slot_places = vec![];

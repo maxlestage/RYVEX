@@ -213,6 +213,12 @@ pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Funct
     if f.stack_args().is_some() {
         return Err(Error(format!("@{}: stackargs: a function of WebAssembly receives no argument in memory", f.name)));
     }
+    let slots = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match *f.inst(v) {
+        Inst::Slot { size, align } => Some((size, align)),
+        _ => None,
+    });
+    let slots: Vec<(u32, u32)> = slots.collect();
+    ryvex_codegen::overalign::check_frame("WebAssembly", &f.name, &slots, 0, 0, ryvex_codegen::overalign::FRAME_LIMIT)?;
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let n = f.blocks.len();

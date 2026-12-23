@@ -305,6 +305,7 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     if defined && abi == Abi::Elfv2 && pieces.iter().any(|p| p.joined) {
         return err("a variadic function with a structure of floats among its named parameters (PowerPC64)");
     }
+    abi::check_packed(abi, &pieces)?;
     let placed = abi::place(abi, &pieces, defined, sret);
     // The variable arguments would come in the registers left, then on the
     // stack past the bytes: not one area. clang passes such a structure by
@@ -1035,7 +1036,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// address in the frame.
     pub fn slot(&mut self, size: u64, align: u64) -> Result<Value, Error> {
         let size = u32::try_from(size.max(1)).map_err(|_| Error::new(0, "a stack object of more than 4 GiB"))?;
-        let v = self.f.add_inst(Inst::Slot { size, align: align.clamp(1, 4096) as u32 }, Some(Type::Ptr));
+        if align > 4096 {
+            return err(format!("a stack object aligned to {align} bytes is not supported: at most 4096"));
+        }
+        let v = self.f.add_inst(Inst::Slot { size, align: align.max(1) as u32 }, Some(Type::Ptr));
         self.f.blocks[self.entry.index()].insts.push(v);
         Ok(v)
     }
@@ -2729,7 +2733,10 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         if op == "bitcast" || op == "addrspacecast" {
             let (fl, tl) = (self.leaves(from)?, self.leaves(to)?);
-            if fl.len() == tl.len() && fl.iter().zip(&tl).all(|(a, b)| a.ty == b.ty && a.bits == b.bits) {
+            // The same leaves at the same places (the low half of an `i128`
+            // is the second on a big-endian target).
+            let same = |(a, b): (&Leaf, &Leaf)| a.ty == b.ty && a.bits == b.bits && a.offset == b.offset;
+            if fl.len() == tl.len() && fl.iter().zip(&tl).all(same) {
                 return Ok(v);
             }
             if let ([a], [b]) = (fl.as_slice(), tl.as_slice())
@@ -2979,7 +2986,10 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         let placed = match abi.words32() {
             true => abi32::place(self.lay(), &types, &passes, nfixed, base, false)?,
-            false => abi::place(abi, &pieces, false, sret),
+            false => {
+                abi::check_packed(abi, &pieces)?;
+                abi::place(abi, &pieces, false, sret)
+            }
         };
         let mut call_args: Vec<Option<Value>> = vec![None; placed.types.len()];
         for (k, v) in values.into_iter().enumerate() {

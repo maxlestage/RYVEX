@@ -1595,3 +1595,92 @@ define i32 @main() {
 ";
     assert_eq!(run(text).1, 881);
 }
+
+/// A `bitcast` between a vector and an `i128` keeps the bytes: the first
+/// element is the low half on a little-endian target and the high one on a
+/// big-endian one, which is also the first doubleword of the result there.
+#[test]
+fn a_vector_cast_to_an_integer_keeps_its_bytes() {
+    let body = "define i128 @f(i64 %a, i64 %b) {\n\
+                  %v = insertelement <2 x i64> poison, i64 %a, i64 0\n\
+                  %w = insertelement <2 x i64> %v, i64 %b, i64 1\n\
+                  %r = bitcast <2 x i64> %w to i128\n\
+                  ret i128 %r\n}\n\
+                define i64 @g(i128 %x) {\n\
+                  %v = bitcast i128 %x to <2 x i64>\n\
+                  %r = extractelement <2 x i64> %v, i64 0\n\
+                  ret i64 %r\n}\n";
+    let le = "target datalayout = \"e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512\"\n\
+              target triple = \"powerpc64le-unknown-linux-gnu\"\n";
+    let be = "target datalayout = \"E-m:e-Fi64-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512\"\n\
+              target triple = \"powerpc64-unknown-linux-gnu\"\n";
+    for (head, arch) in [(le, Arch::Ppc64le), (be, Arch::Ppc64)] {
+        let mut m = ryvex_llvm::import(&format!("{head}{body}"), arch).unwrap();
+        verify::module(&m).unwrap();
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+        for (name, want) in [("f", &[0, 1][..]), ("g", &[0])] {
+            let f = m.function(name).unwrap();
+            let ryvex_ir::Term::Ret(values) = &f.blocks[0].term else { panic!("{f}") };
+            let params: Vec<_> = values
+                .iter()
+                .map(|&v| match f.inst(v) {
+                    ryvex_ir::Inst::Param(n) => *n,
+                    other => panic!("{arch:?} {name}: {other:?} in\n{f}"),
+                })
+                .collect();
+            assert_eq!(params, want, "{arch:?} {name}:\n{f}");
+        }
+    }
+}
+
+/// PowerPC64 ELFv2: past the 13 float registers a `float` goes where its
+/// doubleword is, which the importer cannot say once a structure of two
+/// floats has taken one doubleword for both: refused, not misplaced.
+#[test]
+fn floats_past_the_registers_after_a_pair_are_refused_on_ppc64le() {
+    let head = "target datalayout = \"e-m:e-Fn32-i64:64-i128:128-n32:64-S128-v256:256:256-v512:512:512\"\n\
+                target triple = \"powerpc64le-unknown-linux-gnu\"\n";
+    let define = |first: &str, doubles: usize| {
+        let rest: String = (0..doubles).map(|i| format!(", double %d{i}")).collect();
+        format!("{head}define void @f({first} %p{rest}) {{\n  ret void\n}}\n")
+    };
+    let call = |doubles: usize| {
+        let types = ", double".repeat(doubles);
+        let given = ", double 1.0".repeat(doubles);
+        format!(
+            "{head}declare void @f([2 x float]{types})\ndefine void @g([2 x float] %p) {{\n  \
+             call void @f([2 x float] %p{given})\n  ret void\n}}\n"
+        )
+    };
+    for text in [define("[2 x float]", 11), define("double", 14), call(11)] {
+        verify::module(&ryvex_llvm::import(&text, Arch::Ppc64le).unwrap()).unwrap();
+    }
+    for text in [define("[2 x float]", 12), call(12)] {
+        let e = ryvex_llvm::import(&text, Arch::Ppc64le).expect_err("imported");
+        assert!(e.message.contains("more than 13 floats with a structure of floats"), "{e}");
+    }
+}
+
+/// The alignment of a stack object is kept or refused, never lowered; that
+/// of a global is the one asked for.
+#[test]
+fn large_alignments_are_kept_or_refused() {
+    let of = |align: u32| {
+        format!(
+            "@g = global i32 1, align 65536\ndeclare void @use(ptr)\ndefine void @f() {{\n  \
+             %a = alloca i32, align {align}\n  call void @use(ptr %a)\n  ret void\n}}\n"
+        )
+    };
+    let m = ryvex_llvm::import(&of(4096), Arch::X86_64).unwrap();
+    assert_eq!(m.datas.iter().find(|d| d.name == "g").unwrap().align, 65536);
+    let f = m.function("f").unwrap();
+    let slots: Vec<u32> = (f.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|&v| match f.inst(v) {
+            ryvex_ir::Inst::Slot { align, .. } => Some(*align),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slots, [4096]);
+    let e = error(&of(8192));
+    assert!(e.message.contains("a stack object aligned to 8192 bytes is not supported: at most 4096"), "{e}");
+}

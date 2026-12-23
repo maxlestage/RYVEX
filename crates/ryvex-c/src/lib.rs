@@ -88,25 +88,26 @@
 //! big-endian PowerPC64, whose convention RYVEX follows there (ELFv2).
 //!
 //! The headers of the C library are read on this machine for Linux, which
-//! has them. Where the target has none installed (a cross compilation with
-//! no C library of the target), those of the host stand in, with headers of
-//! RYVEX in the place of the few that depend on the architecture
-//! (`bits/wordsize.h`, `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`):
-//! enough for the types and the macros of the standard headers, not for the
-//! structures of the system the host lays out in its own way. RYVEX does
-//! not define `__GNUC__`; what the headers of glibc then leave out or do
-//! otherwise, headers of RYVEX in front of a few of them put back: the
-//! macros of `<math.h>` that tell the class of a float are the builtins
-//! (`signbit` is 1 as with clang, and a constant of a constant),
-//! `register_t` is the integer of a register, `strdupa` is there. The
-//! signaling NaNs of `<math.h>` (`SNAN`) and `_Float128` are left out.
-//! `<tgmath.h>` is RYVEX's own over every C library, without complex
-//! numbers. For Windows
-//! and macOS they are part of RYVEX
-//! ([`libc_headers`]): the headers of C17, written for `msvcrt.dll` and for
-//! libSystem, found after the directories of [`Options::include_dirs`] and
-//! left aside when [`Options::system_include_dirs`] names the directories of
-//! other ones.
+//! has them: those of the target under the root `$RYVEX_CROSS_ROOT` names,
+//! where the linker finds its libraries, if it has those of the kernel too
+//! and follows the convention of the target, else under `/usr`. Where the
+//! target has none (a cross compilation with no C library of the target),
+//! those of the host stand in, with headers of RYVEX in the place of the
+//! few that depend on the architecture (`bits/wordsize.h`,
+//! `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`): enough for the
+//! types and the macros of the standard headers, not for the structures of
+//! the system the host lays out in its own way. RYVEX does not define
+//! `__GNUC__`; what the headers of glibc then leave out or do otherwise,
+//! headers of RYVEX in front of a few of them put back: the macros of
+//! `<math.h>` that tell the class of a float are the builtins (`signbit` is
+//! 1 as with clang, and a constant of a constant), `register_t` is the
+//! integer of a register, `strdupa` is there. The signaling NaNs of
+//! `<math.h>` (`SNAN`) and `_Float128` are left out. `<tgmath.h>` is
+//! RYVEX's own over every C library, without complex numbers. For Windows
+//! and macOS they are part of RYVEX ([`libc_headers`]): the headers of C17,
+//! written for `msvcrt.dll` and for libSystem, found after the directories
+//! of [`Options::include_dirs`] and left aside when
+//! [`Options::system_include_dirs`] names the directories of other ones.
 //!
 //! - Windows on x86-64 and ARM64: `msvcrt.dll` is the library of C89 with a part of
 //!   C99. The headers declare what it exports and define, as `static`

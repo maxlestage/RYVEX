@@ -1035,6 +1035,18 @@ fn place_windows_variadic(pieces: &[Piece]) -> Placed {
     placed
 }
 
+/// Refuses the arguments [`place_packed`] has no place for: once the 13
+/// float registers are taken, a `float` or a `double` goes in the doubleword
+/// of its position, where a pair counts for one and in the list of the
+/// backend for two.
+pub fn check_packed(abi: Abi, pieces: &[Piece]) -> Result<(), Error> {
+    let floats = pieces.iter().filter(|p| p.ty.is_float()).count();
+    if abi == Abi::Elfv2 && floats > 13 && pieces.iter().any(|p| p.joined) {
+        return Err(Error::new(0, "more than 13 floats with a structure of floats among the arguments (PowerPC64)"));
+    }
+    Ok(())
+}
+
 /// ELFv2 with structures of `float`s: an integer is in the register or the
 /// doubleword of the stack of its position, counted in the doublewords the
 /// values before it take, two `float`s of a structure taking one; a float

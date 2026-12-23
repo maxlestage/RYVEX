@@ -169,6 +169,14 @@ fn compile_function_unwind(
     // its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the first below
     // them, above the other slots.
+    overalign::check_frame(
+        "x86-64",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = -(Frame::saved_size_of(pointer, &saved) as i32);
     let top = off;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();

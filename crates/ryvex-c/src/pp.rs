@@ -242,15 +242,18 @@ pub struct Preprocessor {
     c23: bool,
 }
 
-/// The directories of the C library's headers for a Linux target: those of a
-/// cross toolchain if one is installed, else those of the host.
-pub fn system_include_dirs(arch: Arch) -> Vec<PathBuf> {
-    system_dirs(arch).0
+/// The directories of the C library's headers for a Linux target: those of
+/// the target under the root `$RYVEX_CROSS_ROOT` names, where the linker
+/// finds its libraries, if it has them all, else those of a cross toolchain
+/// if one is installed, else those of the host.
+pub fn system_include_dirs(target: Target) -> Vec<PathBuf> {
+    system_dirs(target).0
 }
 
 /// The system directories, and whether they are those of the host standing
 /// in for a target that has none.
-fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
+fn system_dirs(target: Target) -> (Vec<PathBuf>, bool) {
+    let arch = target.arch;
     let triple = match arch {
         Arch::X86_64 => "x86_64-linux-gnu",
         Arch::Aarch64 => "aarch64-linux-gnu",
@@ -269,6 +272,25 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::Armv7 => "arm-linux-gnueabihf",
         Arch::Wasm32 => "wasm32",
     };
+    // The GNU C library of big-endian PowerPC64 has the headers of ELFv1
+    // only: a program of ELFv2 does not compile with them.
+    let ours = Arch::host() != Some(arch) && (arch != Arch::Ppc64 || target.abi == Abi::Elfv1);
+    // The headers of the kernel are a package of their own, which a root
+    // made for its libraries may lack: those of the C library read them.
+    let whole = |d: &Path| d.join("linux/limits.h").is_file();
+    let root = std::env::var_os("RYVEX_CROSS_ROOT").filter(|r| !r.is_empty() && ours);
+    if let Some(root) = root {
+        let usr = PathBuf::from(root).join("usr");
+        let multiarch = usr.join("include").join(triple);
+        if multiarch.join("bits").is_dir() && whole(&usr.join("include")) {
+            return (vec![multiarch, usr.join("include")], false);
+        }
+        // Debian's cross packages of i686 have the name of its toolchain.
+        let names = [triple, if arch == Arch::I686 { "i686-linux-gnu" } else { triple }];
+        if let Some(cross) = names.iter().map(|t| usr.join(t).join("include")).find(|d| whole(d)) {
+            return (vec![cross], false);
+        }
+    }
     let mut dirs = vec![PathBuf::from("/usr/local/include")];
     let cross = PathBuf::from(format!("/usr/{triple}/include"));
     let multiarch = PathBuf::from(format!("/usr/include/{triple}"));
@@ -279,7 +301,7 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
     } else if let Some(host) = Arch::host().filter(|&h| h != arch) {
         // No headers for the target: those of the host stand in for the
         // parts of the C library that depend on the architecture.
-        return (system_dirs(host).0, true);
+        return (system_dirs(Target::new(host, target.os)).0, true);
     }
     dirs.push(PathBuf::from("/usr/include"));
     (dirs, false)
@@ -1359,7 +1381,7 @@ impl Preprocessor {
                     (vec![], false)
                 }
             },
-            None => system_dirs(opts.arch),
+            None => system_dirs(opts.target()),
         };
         if foreign {
             search.push(SearchDir::Compat);

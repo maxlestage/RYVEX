@@ -1013,13 +1013,23 @@ impl<'a> FnGen<'a> {
 
     /// A slot of the frame, in the entry block, aligned as asked up to a
     /// page (as the arrays of variable length are): beyond the alignment of
-    /// the stack, the backends round its address in the frame.
+    /// the stack, the backends round its address in the frame. A value of
+    /// 4 GiB or more gets the largest slot there is, which no backend has
+    /// room for in a frame.
     fn slot(&mut self, size: u64, align: u64) -> Value {
-        let v = self
-            .func
-            .add_inst(Inst::Slot { size: size.max(1) as u32, align: align.clamp(1, 4096) as u32 }, Some(T::Ptr));
+        let size = u32::try_from(size.max(1)).unwrap_or(u32::MAX);
+        let v = self.func.add_inst(Inst::Slot { size, align: align.clamp(1, 4096) as u32 }, Some(T::Ptr));
         self.func.blocks[0].insts.push(v);
         v
+    }
+
+    /// Refuses a local variable aligned to more than the frames and the
+    /// memory taken from the stack can be.
+    fn check_local_align(&self, align: u64, loc: Loc) -> Result<()> {
+        if align > 4096 {
+            return err(loc, format!("a local variable aligned to {align} bytes is not supported: at most 4096"));
+        }
+        Ok(())
     }
 
     fn new_block(&mut self) -> Block {
@@ -2415,6 +2425,10 @@ impl<'a> FnGen<'a> {
         for (i, l) in def.locals.iter().enumerate() {
             let size = slots[i].expect("set");
             let align = if l.ty.is_vla() { 8 } else { self.types.named_align(&l.ty, l.named_align).max(l.align) };
+            if size > u64::from(u32::MAX) {
+                return err(l.loc, "a local variable of 4 GiB or more is not supported");
+            }
+            self.check_local_align(align, l.loc)?;
             let s = self.slot(size, align);
             self.locals.push(s);
         }
@@ -2775,7 +2789,8 @@ impl<'a> FnGen<'a> {
                         // Its memory, from the stack.
                         let local = &self.def.locals[*id as usize];
                         self.at(local.loc);
-                        let align = self.types.align(elem).max(local.align).clamp(16, 4096);
+                        let align = self.types.align(elem).max(local.align).max(16);
+                        self.check_local_align(align, local.loc)?;
                         let t = self.size_t();
                         let n = self.load(t, self.locals[*size as usize], 0);
                         let n = if t == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };

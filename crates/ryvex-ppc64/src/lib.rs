@@ -211,6 +211,14 @@ fn compile(
     // r31, saved registers, slots, spills; at the bottom, the parameters of
     // the calls above the header.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
+    overalign::check_frame(
+        "PowerPC64",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = -8 - 8 * saved.len() as i32;
     // A function that moves its stack pointer keeps r2 below the saved
     // registers: memory of the stack covers the header of its first frame.
@@ -328,7 +336,16 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
         (Arch::Ppc64, Abi::Elfv2) => "ppc64-linux",
         _ => "ppc64le-linux",
     };
-    let got = ryvex_codegen::pic::through_got_of(module);
+    // In ELFv1, the address of a symbol the module does not define is read
+    // from the TOC in code of a fixed address too: it may be a variable of
+    // a shared library, which the linker does not copy into the program for
+    // the relocations of an address by its distance (`stdout`).
+    let through = ryvex_codegen::pic::through_got_of(module);
+    let defined: std::collections::HashSet<&str> =
+        module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
+    let got = |s: &str| {
+        through(s) || abi == Abi::Elfv1 && !defined.contains(s) && ryvex_codegen::threads::atomic_of_name(s).is_none()
+    };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
     let (mut functions, unwind): (Vec<_>, Vec<_>) = module
         .functions

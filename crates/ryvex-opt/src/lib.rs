@@ -298,20 +298,13 @@ fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize, layout:
     (changed, false)
 }
 
-/// The functions that return a second time when `longjmp` (or the like) is
-/// called: `setjmp` under the names the C libraries give it, `getcontext`
-/// and `vfork`.
-const RETURNS_TWICE: [&str; 7] = ["setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "__sigsetjmp", "getcontext", "vfork"];
-
-/// Whether a function calls, by name, a function that may return twice.
+/// Whether a function calls, by name, a function that may return twice
+/// ([`Function::calls_returns_twice`]).
 /// Such a function is not optimized: between the two returns its variables
 /// change, and the second return must find what was last written, which is
 /// only so while each variable stays in its slot.
 pub fn calls_returns_twice(f: &Function) -> bool {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if RETURNS_TWICE.contains(&name.as_str())))
+    f.calls_returns_twice()
 }
 
 /// Whether the optimizer leaves a function as it is, at every level, and

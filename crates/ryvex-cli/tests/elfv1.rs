@@ -239,6 +239,8 @@ int main(void) {
     char buf[64];
     snprintf(buf, sizeof buf, "%.1f %.1f %ld %ld %ld %d %d", m.x, m.y, b.a, b.b, b.c, d.quot, d.rem);
     puts(buf);
+    /* A variable of the C library, which the linker copies in the program. */
+    fputs("out\n", stdout);
     printf("%g\n", strtod("2.5", 0));
 #ifdef WITH_LONG_DOUBLE
     printf("%Lg\n", (long double)1.25);
@@ -247,7 +249,7 @@ int main(void) {
 }
 "#;
 
-const C_OUTPUT: &str = "1 3 5 7 9 2.0 4.0 7 14 21 3 2\n2.5\n";
+const C_OUTPUT: &str = "1 3 5 7 9 2.0 4.0 7 14 21 3 2\nout\n2.5\n";
 
 #[test]
 fn c_and_llvm_ir_are_built_as_objects_of_elfv1_for_gnu_ld() {

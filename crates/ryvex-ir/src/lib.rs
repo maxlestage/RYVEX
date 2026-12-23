@@ -1966,7 +1966,24 @@ pub struct Function {
     pub inlined: Vec<InlinedCall>,
 }
 
+/// The functions that return a second time when `longjmp` (or the like) is
+/// called: `setjmp` under the names the C libraries give it, `getcontext`
+/// and `vfork`.
+pub const RETURNS_TWICE: [&str; 7] =
+    ["setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "__sigsetjmp", "getcontext", "vfork"];
+
 impl Function {
+    /// Whether the function calls, by name, one that may return twice
+    /// ([`RETURNS_TWICE`]). The second return comes from a later call that
+    /// no edge of the graph says: what it reads must be where it was at
+    /// the first one, whatever ran since.
+    pub fn calls_returns_twice(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|&v| matches!(self.inst(v), Inst::Call(name, ..) if RETURNS_TWICE.contains(&name.as_str())))
+    }
+
     /// Whether the function moves its stack pointer while it runs: it
     /// has an `alloca` (memory of the stack of a size known when the program
     /// runs) or a `stackrestore`. A backend gives such a function a frame

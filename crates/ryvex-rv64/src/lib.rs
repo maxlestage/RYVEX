@@ -150,6 +150,14 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     // its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the first below
     // them, above the other slots.
+    overalign::check_frame(
+        "RISC-V 64",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = -16 - 8 * saved.len() as i32;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];

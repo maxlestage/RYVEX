@@ -52,6 +52,32 @@ pub fn place(size: u32, align: u32, guaranteed: u32) -> Place {
     Place { bytes: size.saturating_add(bias), align: guaranteed, round: align, bias }
 }
 
+/// The largest frame of a backend that reaches its slots by 32-bit signed
+/// offsets, and of the 32-bit targets, in bytes.
+pub const FRAME_LIMIT: u64 = i32::MAX as u64;
+
+/// Refuses the frame of a function that would not hold in `limit` bytes:
+/// its slots, with all that may go between two of them, `spills` slots of 8
+/// bytes, the `outgoing` arguments and the registers saved. The offsets of
+/// a larger one would wrap, and its slots lie over the frame of the caller.
+pub fn check_frame(
+    target: &str,
+    function: &str,
+    slots: &[(u32, u32)],
+    spills: u32,
+    outgoing: u32,
+    limit: u64,
+) -> crate::Result<()> {
+    // The registers saved and the padding of the frame are far below.
+    const REST: u64 = 4096;
+    let slots: u64 = slots.iter().map(|&(size, align)| u64::from(size) + 2 * u64::from(align.max(16))).sum();
+    if slots + 8 * u64::from(spills) + u64::from(outgoing) + REST > limit {
+        let limit = limit.div_ceil(1 << 30);
+        return Err(crate::Error(format!("{target}: @{function}: a frame of more than {limit} GiB")));
+    }
+    Ok(())
+}
+
 /// A program of the IR whose slots are aligned to 16 to 4096 bytes, in
 /// frames that call, recurse and take memory from the stack when the
 /// program runs (the stack moved by a different amount at each level):
@@ -162,6 +188,21 @@ b0:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_too_large_is_refused() {
+        let check = |slots: &[(u32, u32)], spills, limit| check_frame("X", "f", slots, spills, 0, limit);
+        assert!(check(&[(1 << 30, 16), ((1 << 30) - 8192, 16)], 4, FRAME_LIMIT).is_ok());
+        for (slots, spills) in [(&[(1 << 30, 16), (1 << 30, 16)][..], 0), (&[(u32::MAX, 1)], 0), (&[], 1 << 28)] {
+            let e = check(slots, spills, FRAME_LIMIT).unwrap_err();
+            assert_eq!(e.0, "X: @f: a frame of more than 2 GiB");
+        }
+        // A backend that reaches further, whose slots alone would fit.
+        let limit = u64::from(u32::MAX);
+        assert!(check(&[(9 << 28, 16)], 0, limit).is_ok());
+        let e = check(&[(u32::MAX, 1)], 0, limit).unwrap_err();
+        assert_eq!(e.0, "X: @f: a frame of more than 4 GiB");
+    }
 
     #[test]
     fn a_rounded_address_stays_in_the_bytes_of_its_slot() {

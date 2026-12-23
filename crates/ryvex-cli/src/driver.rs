@@ -390,7 +390,7 @@ impl Line {
         let o = &self.opts;
         let mut dirs = match &o.system_include_dirs {
             Some(d) => d.clone(),
-            None if o.os == Os::Linux => ryvex_c::pp::system_include_dirs(o.arch),
+            None if o.os == Os::Linux => ryvex_c::pp::system_include_dirs(o.target()),
             None if o.target().is_freebsd() => ryvex_codegen::freebsd::sysroot(o.target())
                 .map(|r| ryvex_codegen::freebsd::include_dirs(&r))
                 .unwrap_or_default(),

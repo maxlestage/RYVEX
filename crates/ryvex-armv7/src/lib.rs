@@ -180,6 +180,10 @@ pub const NAMES: Names = Names {
 /// are read into a low register where one is free (2 bytes from sp).
 struct Regs {
     thumb: bool,
+    /// The function calls one that may return twice: the second return
+    /// reads values that no edge says are live since, in slots that no
+    /// other value may take.
+    twice: bool,
 }
 
 /// r0 to r7: the registers of the instructions of 2 bytes of Thumb-2.
@@ -219,7 +223,7 @@ impl RegInfo for Regs {
     }
 
     fn share_slots(&self) -> bool {
-        true
+        !self.twice
     }
 
     fn reload_regs(&self, class: Class) -> &[u8] {
@@ -313,7 +317,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs { thumb }, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { thumb, twice: f.calls_returns_twice() }, &mut lowered.code);
     straightened(&mut lowered.code.blocks);
     forwarded(&mut lowered.code.blocks);
     // Every register the code names: the allocator counts those it writes,
@@ -333,6 +337,14 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     // address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the first below
     // them, above the other slots.
+    overalign::check_frame(
+        "ARMv7",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = -(inst::saved_bytes(&saved).next_multiple_of(8) as i32);
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 8)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];

@@ -296,6 +296,14 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // aligned beyond has its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the last slot,
     // nearest to the saved registers and the return address.
+    overalign::check_frame(
+        "i686",
+        &f.name,
+        &lowered.slots,
+        alloc.spill_slots,
+        lowered.outgoing,
+        overalign::FRAME_LIMIT,
+    )?;
     let mut off = spill_base + 8 * alloc.spill_slots;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];

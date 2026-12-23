@@ -205,7 +205,8 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
     let mut relocs = vec![];
     write(lay, aliases, &symbol(&g.name), &g.ty, init, &mut bytes, 0, &mut relocs)
         .map_err(|e| Error::new(g.line, format!("@{}: {}", g.name, e.message)))?;
-    let align = g.align.unwrap_or(1).max(lay.align(&g.ty)?).clamp(1, 4096) as u32;
+    let align = u32::try_from(g.align.unwrap_or(1).max(lay.align(&g.ty)?).max(1))
+        .map_err(|_| Error::new(g.line, format!("@{}: an alignment of 4 GiB or more", g.name)))?;
     Ok(Data {
         name: symbol(&g.name),
         linkage: if is_local(g.linkage) { ryvex_ir::Linkage::Local } else { ryvex_ir::Linkage::Export },

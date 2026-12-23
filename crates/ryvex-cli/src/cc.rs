@@ -61,8 +61,10 @@ function again (and those it is inlined into); every object and executable
 is the same, byte for byte, as a clean build. `ryvex clean` destroys the
 store.
 
-Linux: the headers are those of the system's C library (the host's where the
-target has none installed). A program that uses nothing from it becomes a
+Linux: the headers are those of the system's C library: for a target that is
+not the host, those of RYVEX_CROSS_ROOT when it has them (usr/TRIPLE/include,
+usr/include/TRIPLE), else those installed for it under /usr, else the host's.
+A program that uses nothing from it becomes a
 static executable written by RYVEX alone; one that uses it is linked by the
 system C compiler for the architecture of the host, and for another by
 ld.lld (the ld of the binutils of the target for SPARC64 and ELFv1, which

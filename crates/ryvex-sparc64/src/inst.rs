@@ -716,6 +716,13 @@ impl MachInst for Inst {
 
     fn clobbers(&self) -> u128 {
         match self {
+            // The registers of the window are not in a `jmp_buf`: after a
+            // `longjmp` they hold what they last held, for another value
+            // since. What the second return reads is in the frame, in a
+            // slot of its own.
+            Inst::CallSym { sym, .. } if ryvex_ir::RETURNS_TWICE.contains(&sym.as_str()) => {
+                CALLER_SAVED | span(L0, L0 + 7) | span(I0, I5)
+            }
             Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } => CALLER_SAVED,
             _ => 0,
         }
