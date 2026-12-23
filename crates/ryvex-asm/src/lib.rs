@@ -24,7 +24,7 @@ mod source;
 mod x86;
 
 use ryvex_codegen::{Arch, CodeReloc};
-use source::Syntax;
+use source::{Source, Syntax};
 
 /// The machines whose assembly is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,11 +69,31 @@ pub struct Code {
 /// Encodes a text without operands left in it, that will be at the offset
 /// `base` of its function (which the alignments of the text count from).
 pub fn assemble(machine: Machine, intel: bool, text: &str, base: u32) -> Result<Code, String> {
+    assemble_with(machine, intel, text, base, &|_| false)
+}
+
+/// As [`assemble`], for a text whose operands name symbols: `known` tells
+/// those that the text does not define though their names are of the kind of
+/// its own labels (`.L.str.0`, the data of a string).
+pub(crate) fn assemble_with(
+    machine: Machine,
+    intel: bool,
+    text: &str,
+    base: u32,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<Code, String> {
     let mut syntax: Box<dyn Syntax> = match machine {
         Machine::X86_64 => Box::new(x86::X86::new(true, intel)),
         Machine::I686 => Box::new(x86::X86::new(false, intel)),
         Machine::Aarch64 => Box::new(a64::A64),
     };
     let src = source::read(text, &mut *syntax)?;
-    source::layout(&src, base, &*syntax)
+    let code = source::layout(&src, base, &*syntax)?;
+    match code.relocs.iter().find(|r| Source::is_local(&r.symbol) && !known(&r.symbol)) {
+        Some(r) => {
+            let name = r.symbol.split('#').next().unwrap_or(&r.symbol);
+            Err(format!("the label {name} is not defined in this assembly"))
+        }
+        None => Ok(code),
+    }
 }

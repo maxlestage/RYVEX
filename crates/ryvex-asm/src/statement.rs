@@ -3,7 +3,7 @@
 
 use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
 use crate::template::{Operand, expand};
-use crate::{Code, Machine, assemble};
+use crate::{Code, Machine, assemble_with};
 use ryvex_ir::{Asm, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
 
 /// What a backend says of itself.
@@ -283,7 +283,9 @@ impl Statement {
             });
         }
         let text = expand(self.machine, self.intel, &self.template, &operands)?;
-        assemble(self.machine, self.intel, &text, base)
+        let known =
+            |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
+        assemble_with(self.machine, self.intel, &text, base, &known)
     }
 }
 

@@ -109,6 +109,21 @@ static __int128 pairs(ul x) { __int128 r; asm("mulq %1" : "=A"(r) : "r"(x), "a"(
 static int both(int x) { asm("{addl $2, %0|add %0, 2}" : "+r"(x)); return x; }
 static const char *text(void) { const char *p; asm("lea %1, %0" : "=r"(p) : "m"("abc"[1])); return p; }
 static int global = 5;
+/* Constants the language computes, an address in an array and a string among them, at every level. */
+static int table[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+static struct { int a; long b[4]; } nested = {1, {2, 3, 4, 5}};
+static int element(void) { int *p; asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(&table[2])); return *p; }
+static long inside(void) { long *p; asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"(nested.b + 2)); return *p; }
+static const char *string(void) { const char *p; asm("leaq %c1(%%rip), %0" : "=r"(p) : "i"("string")); return p; }
+static int folded(void) { int r; asm("movl %1, %0\n\taddl %2, %0" : "=r"(r) : "i"(2.5 > 2.0), "i"(3 && sizeof(long) == 8)); return r; }
+/* Every register but the frame pointer and the stack pointer. */
+static ul all(ul a, ul b, ul c, ul d) {
+    ul x = a * 3, y = b * 5, z = c * 7;
+    asm volatile("leaq (%0, %1, 2), %0\n\txorq %2, %0\n\taddq %3, %0\n\tnotq %1\n\taddq %4, %2\n\taddq %5, %1"
+        : "+&r"(a), "+&r"(b), "+&r"(c) : "r"(d), "r"(x), "r"(y)
+        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "cc");
+    return a + b * 3 + c * 5 + d * 7 + x * 11 + z * 17;
+}
 /* Its only output is in memory, and it is not volatile. */
 static int bump(int n) { int x = n; asm("addl $3, %0" : "+m"(x)); asm("incl %0" : "+m"(global)); return x; }
 static int glob(void) { int r; asm("movl %1, %0\n\taddl $1, %1" : "=r"(r), "+m"(global)); return r; }
@@ -142,6 +157,8 @@ int main(int argc, char **argv) {
     int local; check((ul)&local - (ul)stack() < 4096);
     check(tsc() != 0); check(pairs(1ul << 33) == (__int128)1 << 66); check(both(1) == 3);
     check(!strcmp(text(), "bc")); check(glob() == 5 && global == 6); check(bump(2) == 5 && global == 7); check(narrow(5) == -5); check(aligned() == 0);
+    check(element() == 3 && inside() == 4 && !strcmp(string(), "string")); check(folded() == 2);
+    check(all(1, 2, 3, 4) == ((5 ^ 3) + 4) + (~2ul + 10) * 3 + (3 + 3) * 5 + 28 + 33 + 21 * 17);
     printf("%d bad\n", bad);
     return bad;
 }

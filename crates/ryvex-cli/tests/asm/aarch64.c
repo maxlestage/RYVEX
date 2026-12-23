@@ -62,6 +62,7 @@ static int call(int x) {
 }
 static void *stack(void) { register void *sp asm("sp"); void *r; asm("mov %0, %1" : "=r"(r) : "r"(sp)); return r; }
 static int global = 5;
+static int table[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 /* Its only output is in memory, and it is not volatile. */
 static int bump(int n) { int x = n; asm("str wzr, %0" : "=m"(x)); return x; }
 static int glob(void) { int r; asm("ldr %w0, %1\n\tadd %w0, %w0, #1\n\tstr %w0, %1" : "=&r"(r), "+m"(global)); return r; }
@@ -71,6 +72,7 @@ static int scratch(int a, int b) {
     return r16 * 100 + r17;
 }
 static ul page(void) { ul r; asm("adrp %0, %1\n\tadd %0, %0, :lo12:%1" : "=r"(r) : "S"(&global)); return r; }
+static int element(void) { int *p; asm("adrp %0, %1\n\tadd %0, %0, :lo12:%1" : "=r"(p) : "S"(&table[2])); return *p; }
 static ul zeros(void) { ul r; asm("orr %0, %x1, %x1" : "=r"(r) : "rZ"(0)); return r; }
 struct s { long a, b; };
 static long second(struct s *p) { long r; asm("ldr %0, %1" : "=r"(r) : "m"(p->b)); return r; }
@@ -91,7 +93,7 @@ int main(int argc, char **argv) {
     check(call(20) == 41);
     int local; check((ul)&local - (ul)stack() < 4096);
     check(glob() == 6 && global == 6); check(bump(2) == 0); check(scratch(3, 4) == 703);
-    check(page() == (ul)&global); check(zeros() == 0);
+    check(page() == (ul)&global); check(element() == 3); check(zeros() == 0);
     struct s p = {1, 2}; check(second(&p) == 2);
     printf("%d bad\n", bad);
     return bad;

@@ -326,6 +326,26 @@ impl FnGen<'_> {
         Ok(self.asm_load(lv, &e.ty, t))
     }
 
+    /// The value of an operand that must be a constant. What the language
+    /// knows to be one is written as the number, or the address plus a
+    /// number, that it is: nothing may have to compute it, as the optimizer
+    /// does not run at -O0.
+    fn asm_constant(&mut self, e: &Expr) -> Result<Value> {
+        match consteval::eval(e, self.types) {
+            Some(Const::Int(v)) => {
+                let t = if self.size(&e.ty) <= 8 { vt(&e.ty) } else { T::I64 };
+                Ok(self.iconst(t, v as i64))
+            }
+            Some(Const::Addr(symbol, offset))
+                if !self.unit.thread_locals.contains(&symbol) && !self.unit.dllimports.contains(&symbol) =>
+            {
+                let base = self.push(Inst::Addr(symbol.to_string()), Some(T::Ptr));
+                Ok(self.ptr_add_const(base, offset))
+            }
+            _ => self.rval(e),
+        }
+    }
+
     /// The type of one register of two.
     fn half(&self) -> T {
         if self.word() == 4 { T::I32 } else { T::I64 }
@@ -556,6 +576,10 @@ impl FnGen<'_> {
                 }
             }
         }
+        // The objects of the outputs in memory that start with the value of
+        // an input: written once every input is read, as one of them may
+        // read the object.
+        let mut starts: Vec<(LV, Value, u64, u64)> = vec![];
         for (k, arg) in a.inputs.iter().enumerate() {
             let i = a.outputs.len() + k;
             let (e, ty) = (&arg.value, &arg.value.ty);
@@ -565,7 +589,7 @@ impl FnGen<'_> {
                     operands.push(self.asm_place(lv, e.loc)?);
                 }
                 At::Constant => {
-                    let value = self.rval(e)?;
+                    let value = self.asm_constant(e)?;
                     operands.push(AsmOperand::In { value, place: AsmPlace::Constant });
                 }
                 At::Register(place, bank) => {
@@ -587,8 +611,7 @@ impl FnGen<'_> {
                             return err(e.loc, "an input of inline assembly tied to an output of another size");
                         }
                         let from = self.value_in_memory(e)?;
-                        let (d, size, align) = (self.lv_addr(lv), self.size(ty), self.types.align(ty));
-                        self.copy(d, 0, from, 0, size, align.min(self.types.align(to)));
+                        starts.push((lv, from, self.size(ty), self.types.align(ty).min(self.types.align(to))));
                         operands.push(self.asm_place(lv, e.loc)?);
                     }
                     At::Pair => {
@@ -615,6 +638,10 @@ impl FnGen<'_> {
                 },
                 At::Flag(_) => return err(e.loc, "the flags are no input of inline assembly"),
             }
+        }
+        for (lv, from, size, align) in starts {
+            let to = self.lv_addr(lv);
+            self.copy(to, 0, from, 0, size, align);
         }
         operands.append(&mut hidden);
         text += &flags;

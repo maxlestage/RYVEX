@@ -1029,6 +1029,12 @@ fn refused() {
         "b 5",
         "ldr x0, =5",
         "stxr w0, w0, [x1]",
+        "ldr x1, [x1], #8",
+        "strh w1, [x1, #2]!",
+        "stp x0, x1, [x1, #-16]!",
+        "ldp x1, x0, [x1], #16",
+        "ldp x3, x3, [x1]",
+        "ldpsw x3, x3, [x1]",
         "mrs x0, nothing",
         "uxtb x0, x1",
     ] {

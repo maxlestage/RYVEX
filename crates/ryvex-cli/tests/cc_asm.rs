@@ -111,6 +111,26 @@ fn rust() {
     }
 }
 
+/// An input that must be in the memory of an output, where GCC has none but
+/// the same object: the object starts with its value, once the other inputs
+/// are read, one of which is what the object held.
+#[test]
+fn an_input_in_the_memory_of_an_output() {
+    let dir = TempDir::new("asm-memory");
+    let Some(c) = Cross::find(&HOST, &dir) else { return };
+    let text = r#"
+#include <stdio.h>
+__attribute__((noinline)) int add(int x, int y) { asm("addl %2, %0" : "=m"(x) : "0"(y), "r"(x)); return x; }
+int main(void) { printf("%d bad\n", add(3, 4) != 7); return 0; }
+"#;
+    std::fs::write(dir.0.join("m.c"), text).unwrap();
+    for level in ["-O0", "-O2"] {
+        let (done, said) = ryvex(&dir, &["cc", "--target", "x86_64", level, "m.c", "-o", "m"]);
+        assert!(done, "{said}");
+        checks(&c, &dir, "m", level);
+    }
+}
+
 /// On AArch64, x15 holds the offset of what is far in the frame, a thing of
 /// functions with thousands of values: an operand in it is loaded after the
 /// others and stored before them.

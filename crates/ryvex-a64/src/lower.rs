@@ -1238,8 +1238,8 @@ impl Lower<'_> {
                 let target = self.reg(p);
                 self.call(&args, sret, t, Err(target), t.map(|_| v))
             }
-            // macOS: the function of libSystem; it never returns from `exit`.
             I::Asm(asm) => self.asm(v, &asm),
+            // macOS: the function of libSystem; it never returns from `exit`.
             I::Sys(op, args) if self.conv.os() == Os::Macos => {
                 self.call(&args, false, t, Ok(darwin::sys_function(op).into()), t.map(|_| v));
                 if op == SysOp::Exit {

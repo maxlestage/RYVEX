@@ -7,15 +7,16 @@ use ryvex_asm::assign::Pool;
 use ryvex_asm::statement::{Target, prepare};
 
 /// The registers a statement may be given: those a call overwrites first.
-/// r10, r11, xmm14 and xmm15, which hold for an instruction the values that
-/// are in memory, are only taken by their names.
+/// r10, r11, xmm14 and xmm15 (r10, r11, xmm4 and xmm5 for Windows), which
+/// hold for an instruction the values that are in memory, come last: they
+/// are written last before the statement, and read first after it.
 const SYSV: Pool<'static> = Pool {
-    ints: &[RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15],
-    vectors: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+    ints: &[RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15, R10, R11],
+    vectors: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
 };
 const WIN64: Pool<'static> = Pool {
-    ints: &[RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15],
-    vectors: &[0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    ints: &[RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15, R10, R11],
+    vectors: &[0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5],
 };
 
 /// `reserved`: the registers a statement may not change.

@@ -82,7 +82,12 @@ pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
             Err("an offset that does not fit the instruction".to_string())
         }
     };
-    let post = |b: &Reg, n: i64, mode: u32| Ok(Some(base | 0x3800_0000 | nine(n)? | mode << 10 | b.n << 5));
+    let post = |b: &Reg, n: i64, mode: u32| {
+        if mode != 0 && v == 0 {
+            written(b, &[t])?;
+        }
+        Ok(Some(base | 0x3800_0000 | nine(n)? | mode << 10 | b.n << 5))
+    };
     match rest {
         [Op::Mem(b, Index::Number(0), Mode::Offset), Op::Imm(e)] if !unscaled && !name.starts_with("prf") => {
             post(b, e.constant().ok_or("a number is wanted")?, 1)
@@ -110,6 +115,16 @@ pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         }
         _ => wrong(),
     }
+}
+
+/// Refuses an address that the instruction writes and that is one of the
+/// registers `moved` too: what happens then is not defined. Two operands of
+/// a statement without the `&` they need come to that.
+fn written(base: &Reg, moved: &[u32]) -> Result<()> {
+    if base.n != 31 && moved.contains(&base.n) {
+        return Err("the address the instruction changes is one of its other registers".into());
+    }
+    Ok(())
 }
 
 /// Two registers, exclusive accesses, atomic operations.
@@ -145,6 +160,12 @@ fn other(name: &str, ops: &[Op]) -> Result<Option<u32>> {
             return Err("an offset that does not fit the instruction".into());
         }
         let load = name.starts_with('l') as u32;
+        if load == 1 && a.n == b.n {
+            return Err("the two registers of a load are the same".into());
+        }
+        if v == 0 && matches!(mode, 1 | 3) {
+            written(base, &[a.n, b.n])?;
+        }
         let imm = ((n >> scale) as u32 & 0x7f) << 15;
         return Ok(Some(
             opc << 30 | 0x2800_0000 | v << 26 | mode << 23 | load << 22 | imm | b.n << 10 | base.n << 5 | a.n,

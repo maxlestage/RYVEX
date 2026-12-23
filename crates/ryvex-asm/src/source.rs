@@ -631,9 +631,6 @@ fn resolve(code: &mut Code, at: usize, fix: &Fix, base: u32, labels: &HashMap<&s
         None => Ok(None),
         Some(n) => match labels.get(n.as_str()) {
             Some(&l) => Ok(Some(i64::from(l))),
-            None if Source::is_local(n) => {
-                Err(format!("the label {} is not defined in this assembly", n.split('#').next().unwrap_or(n)))
-            }
             None => Err(String::new()),
         },
     };

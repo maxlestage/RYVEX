@@ -191,8 +191,6 @@ pub enum Imm {
     Sym(String),
 }
 
-/// A machine instruction; `Reg` operands are 32-bit general registers or
-/// XMM registers, as their names say.
 /// What [`Inst::Asm`] holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inline {
@@ -204,6 +202,8 @@ pub struct Inline {
     pub clobbers: u128,
 }
 
+/// A machine instruction; `Reg` operands are 32-bit general registers or
+/// XMM registers, as their names say.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     Mov {
