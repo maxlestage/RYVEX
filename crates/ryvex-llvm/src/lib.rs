@@ -85,6 +85,13 @@
 //! may be absent (`extern_weak`) and one whose address is in the value of
 //! another variable.
 //!
+//! Labels as values (`&&label`, `goto *p`): a `blockaddress` is a number that
+//! no other label has, and an `indirectbr` a `switch` on these numbers. It is
+//! accepted in a module that only keeps the labels, compares them for
+//! equality, takes their differences and goes to them; one that reads the
+//! memory at a label, or gives it to a function or another module, is refused
+//! (see the module `labels`).
+//!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
 //! function returns or resumes an exception; a function an exception leaves
@@ -149,6 +156,7 @@ mod consts;
 mod contract;
 mod freeze;
 mod intrinsics;
+mod labels;
 mod lexer;
 mod masked;
 mod memory;

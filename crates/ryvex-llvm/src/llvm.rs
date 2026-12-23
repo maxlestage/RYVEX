@@ -317,7 +317,9 @@ pub enum Term {
     /// last instruction of the block.
     Invoke(String, String),
     Resume(Typed),
-    /// A terminator the translation does not handle (`catchswitch`, `indirectbr`...).
+    /// `indirectbr ptr %p, [label %a, ...]` (see the module `labels`).
+    IndirectBr(Typed, Vec<String>),
+    /// A terminator the translation does not handle (`catchswitch`, `callbr`...).
     Unsupported(String),
 }
 

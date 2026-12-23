@@ -51,6 +51,8 @@ Linux, and refused elsewhere, as is the 128-bit one of LLVM IR. Inline
 assembly is refused, but for that of the headers of C and C++: barriers,
 pause, mfence, int3, cpuid, xgetbv, rdtsc and rdtscp; so is that of a module
 that does more than to say a symbol is global, weak, hidden or protected.
+Labels as values (&&label, goto *p) are numbers and a switch; a module
+that gives one to a function or reads the memory there is refused.
 The atomic operations on 16 bytes, but on AArch64 and on x86-64 with -mcx16,
 and those at an address that is not aligned are calls of libatomic, as with
 clang: a program that has them is linked with -latomic. A Windows program that unwinds or uses the C++

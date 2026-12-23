@@ -1943,6 +1943,76 @@ fn rust_program() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// What a program does with a label that its number would not do as its
+/// address is refused, in each function here, at -O0 and at -O2.
+/// `tests/c/labels.c` has what is accepted.
+#[test]
+fn the_labels_whose_address_matters_are_refused() {
+    if !works("clang", &["--version"]) {
+        eprintln!("clang is missing: skipped");
+        return;
+    }
+    let leaves = "a label that leaves the module";
+    let computes = "arithmetic on the address of a label";
+    let cases = [
+        // Given to a function, returned, stored through a pointer.
+        ("void use(void *); int f(void) { use(&&a); a: return 1; }", leaves),
+        ("void *f(void) { a: return &&a; }", leaves),
+        ("int f(void **p) { *p = &&a; a: return 1; }", leaves),
+        ("extern void *seen; int f(void) { seen = &&a; a: return 1; }", leaves),
+        ("void *seen; int f(void) { seen = &&a; a: return 1; }", leaves),
+        // In a table another module may read.
+        (
+            "void use(void *); int f(int i) { static void *t[2] = {&&a, &&b}; use(t); goto *t[i]; a: return 1; b: return 2; }",
+            leaves,
+        ),
+        (
+            "void use(void *); int f(int i) { void *t[2] = {&&a, &&b}; use(t); goto *t[i]; a: return 1; b: return 2; }",
+            leaves,
+        ),
+        (
+            "struct s { void **t; } extern *g; int f(int i) { static void *t[2] = {&&a, &&b}; g->t = t; goto *t[i]; a: return 1; b: return 2; }",
+            leaves,
+        ),
+        (
+            "void *copy(void *, const void *, long) __asm__(\"memcpy\"); int f(void *to) { static void *t[2]; t[0] = &&a; __builtin_memcpy(to, t, 16); a: return 1; }",
+            leaves,
+        ),
+        // The code between two labels, or the place of one in the code.
+        ("int f(char *to) { __builtin_memcpy(to, &&a, 16); a: return 1; }", "memory read or written"),
+        ("int f(void) { a: return *(volatile int *)&&a; }", "memory read or written"),
+        ("long f(void) { a: return (char *)&&a - (char *)f; }", computes),
+        ("int f(int i) { goto *(&&a + 8 * i); a: return 1; }", computes),
+        // An order, and a value that is no label.
+        (
+            "int f(int i) { static void *t[2] = {&&a, &&b}; if (t[i] < t[i ^ 1]) return 3; goto *t[i]; a: return 1; b: return 2; }",
+            "a comparison",
+        ),
+        (
+            "int f(int i, void *p) { static void *t[2] = {&&a, &&b}; if (t[i] == p) return 3; goto *t[i]; a: return 1; b: return 2; }",
+            "a comparison",
+        ),
+    ];
+    let dir = TempDir::new("labels");
+    let (c, ll) = (dir.path("f.c"), dir.path("f.ll"));
+    for (text, why) in cases {
+        std::fs::write(&c, text).unwrap();
+        for level in ["-O0", "-O2"] {
+            let args = [level, "-w", "-S", "-emit-llvm", c.to_str().unwrap(), "-o", ll.to_str().unwrap()];
+            run_tool("clang", &args).unwrap();
+            let ir = std::fs::read_to_string(&ll).unwrap();
+            if !ir.contains("blockaddress") {
+                eprintln!("{level}: clang left no label in: {text}");
+                continue;
+            }
+            match import(&ir, Arch::X86_64) {
+                Ok(_) => panic!("{level}: accepted: {text}"),
+                Err(e) => assert!(e.contains(why), "{level}: {text}: {e}"),
+            }
+        }
+    }
+}
+
 /// The barriers of `<arm_acle.h>` and of LoongArch, which clang writes as
 /// intrinsics with a number: the object of RYVEX has each instruction clang's
 /// has, and no other barrier.

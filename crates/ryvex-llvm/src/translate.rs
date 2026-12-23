@@ -15,6 +15,7 @@ use crate::Error;
 use crate::abi::{self, Abi, Pass, Placed, RetForm};
 use crate::abi32;
 use crate::consts::{self, Aliases, CVal, symbol};
+use crate::labels;
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
 use ryvex_codegen::{Arch, Os, Target};
@@ -397,6 +398,9 @@ fn system(os: Os) -> Os {
 pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if target.arch == Arch::Wasm32 {
         return Err(Error::new(0, "importing LLVM IR for wasm32 is not supported (its pointers have 32 bits)"));
+    }
+    if labels::needed(m) {
+        return module(&labels::numbered(m)?, target);
     }
     if let Some(t) = &m.triple
         && let Some(system) = crate::foreign_system(t)
@@ -1561,7 +1565,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let one = self.constant(&item.0, &item.1)?;
                 Ok((0..n).flat_map(|_| one.iter().copied()).collect())
             }
-            Const::BlockAddress(..) => err("blockaddress is not supported"),
+            Const::BlockAddress(..) => err("the address of a label that is not in the module is not supported"),
             Const::Expr(e) => {
                 match consts::eval(self.lay(), &self.cx.aliases, ty, c)? {
                     Some(CVal::Addr(s, off)) => {
@@ -2198,12 +2202,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                 Some(&exception) if self.ty(exception) == Type::Ptr => Term::Resume(exception),
                 _ => return err("`resume` of a value that does not start with a pointer"),
             },
+            llvm::Term::IndirectBr(..) => unreachable!("a switch, by `labels::numbered`"),
             llvm::Term::Unsupported(op) => {
                 let what = match op.as_str() {
                     "catchswitch" | "catchret" | "cleanupret" => {
                         "the exceptions of Windows (funclets); the Itanium ones (`invoke`, `landingpad`) are"
                     }
-                    _ => "indirect branches",
+                    _ => "a branch to labels of inline assembly",
                 };
                 return err(format!("`{op}` is not supported ({what})"));
             }

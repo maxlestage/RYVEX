@@ -1149,7 +1149,18 @@ impl Parser {
             }
             "unreachable" => Term::Unreachable,
             "resume" => Term::Resume(self.typed()?),
-            "catchswitch" | "catchret" | "cleanupret" | "callbr" | "indirectbr" => Term::Unsupported(op.to_string()),
+            "indirectbr" => {
+                let place = self.typed()?;
+                self.expect_punct(',')?;
+                self.expect_punct('[')?;
+                let mut to = vec![];
+                while !self.eat_punct(']') {
+                    self.eat_punct(',');
+                    to.push(self.label()?);
+                }
+                Term::IndirectBr(place, to)
+            }
+            "catchswitch" | "catchret" | "cleanupret" | "callbr" => Term::Unsupported(op.to_string()),
             _ => return Ok(None),
         }))
     }
