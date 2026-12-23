@@ -1734,6 +1734,13 @@ impl Asm {
         }
     }
 
+    /// The address of this function, `name`, to reach its table of jumps.
+    fn own_address_imm(&mut self, name: &str) {
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind: RelocKind::I386Own32, symbol: name.into(), addend: 0 });
+        self.d(0)
+    }
+
     /// `mov dword [esp + off], imm`.
     fn store_imm(&mut self, off: i32, imm: u32) {
         self.rm(&[0xc7], 0, self.base, off);
@@ -2135,9 +2142,9 @@ impl Asm {
                     Base::Start(name) => {
                         self.code.extend_from_slice(&[0x8b, 0x04 | (index << 3), 0x85 | (index << 3)]);
                         self.table_fixups.push((self.code.len(), *table, Some(self.relocs.len())));
-                        self.imm32(&Imm::Sym(name.clone()));
+                        self.own_address_imm(name);
                         self.rr(&[0x81], Alu::Add as u8, index);
-                        self.imm32(&Imm::Sym(name.clone()));
+                        self.own_address_imm(name);
                     }
                     Base::Reg(base, _) => {
                         let base = n(*base);

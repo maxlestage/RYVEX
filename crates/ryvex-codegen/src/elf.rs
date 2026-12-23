@@ -714,7 +714,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_386_32 (an address of 8 bytes in data is one of 4, the upper
         // half left zero), R_386_PC32 (calls included, but in
         // position-independent code).
-        (Arch::I686, RelocKind::Abs32 | RelocKind::Abs64) => 1,
+        (Arch::I686, RelocKind::Abs32 | RelocKind::Abs64 | RelocKind::I386Own32) => 1,
         (Arch::I686, RelocKind::PcRel32 | RelocKind::Call32) => 2,
         // R_386_GOT32X, R_386_GOTOFF, R_386_GOTPC, R_386_PLT32: those of
         // position-independent code (see `crate::pic`).
@@ -1718,11 +1718,11 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
     let range = |ok: bool| if ok { Ok(()) } else { Err(Error(format!("relocation {kind:?} out of range"))) };
     match kind {
         RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&enc.u64(target)),
-        RelocKind::Abs32 => {
+        RelocKind::Abs32 | RelocKind::I386Own32 => {
             range(u32::try_from(target).is_ok())?;
             buf[at..at + 4].copy_from_slice(&enc.u32(target as u32))
         }
-        RelocKind::PcRel32 | RelocKind::Call32 => {
+        RelocKind::PcRel32 | RelocKind::Call32 | RelocKind::I386GotPc | RelocKind::I386Plt32 => {
             range(i32::try_from(rel).is_ok())?;
             buf[at..at + 4].copy_from_slice(&enc.u32(rel as u32))
         }
@@ -1745,6 +1745,13 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             buf[at - 2] = 0x8d;
             buf[at..at + 4].copy_from_slice(&enc.u32(rel as u32))
         }
+        // i386: `target` is here the distance from the global offset table.
+        RelocKind::I386GotOff => buf[at..at + 4].copy_from_slice(&enc.u32(target as u32)),
+        // `mov r, [ebx + symbol@GOT]`: `lea r, [ebx + symbol@GOTOFF]`.
+        RelocKind::I386Got32X if at >= 2 && buf[at - 2] == 0x8b && buf[at - 1] & 0xc0 == 0x80 => {
+            buf[at - 2] = 0x8d;
+            buf[at..at + 4].copy_from_slice(&enc.u32(target as u32))
+        }
         // Addresses read from a global offset table: only the linker of
         // macOS builds one for RYVEX.
         RelocKind::GotPcRel32 | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
@@ -1756,9 +1763,6 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::PpcGot16Ha
         | RelocKind::PpcGot16LoDs
         | RelocKind::I386Got32X
-        | RelocKind::I386GotOff
-        | RelocKind::I386GotPc
-        | RelocKind::I386Plt32
         | RelocKind::ArmGotPrel
         | RelocKind::ArmMovwPrel
         | RelocKind::ArmMovtPrel
@@ -2340,6 +2344,14 @@ pub fn link_executable_with(
             }
         })
     };
+    // The place `_GLOBAL_OFFSET_TABLE_` names in position-independent code of
+    // i386: any would do, as there is no table and the code only takes
+    // distances from it.
+    let got = rw_base;
+    let resolve = |oi: usize, name: &str| match name {
+        "_GLOBAL_OFFSET_TABLE_" if arch == Arch::I686 => Ok(got),
+        _ => resolve(oi, name),
+    };
     for &(i, at) in &code_spans {
         let (oi, f) = funcs[i];
         let start = BASE + headers as u64 + at as u64;
@@ -2362,7 +2374,11 @@ pub fn link_executable_with(
             // call itself is not.
             let nothing =
                 crate::linkopt::is_call(r.kind) && objs[oi].may_be_absent(&r.symbol) && resolve(oi, &r.symbol)? == 0;
-            let target = if nothing { place } else { target };
+            let target = match r.kind {
+                _ if nothing => place,
+                RelocKind::I386GotOff | RelocKind::I386Got32X => target.wrapping_sub(got),
+                _ => target,
+            };
             apply_in(order, r.kind, &mut text, at + r.offset as usize, place, target)?;
         }
     }

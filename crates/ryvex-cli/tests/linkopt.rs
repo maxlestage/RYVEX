@@ -354,3 +354,64 @@ fn what_the_linker_of_ryvex_does_not_link_is_refused() {
     let e = refused(&["ir", "build", ir.to_str().unwrap(), "--object", "--icf", "-o", out]);
     assert!(e.contains("--object"), "{e}");
 }
+
+/// i386, at a fixed address and in position-independent code, whose global
+/// offset table the linker does without: two identical functions with tables
+/// of jumps, which name themselves, are one, two that give their own
+/// addresses are not.
+#[test]
+fn i686_with_and_without_pic() {
+    let dir = TempDir::new("i686");
+    let table = |name: &str| {
+        let cases: String =
+            (0..12).map(|k| format!("case {k}: g {}= {}; break;", "^+"[k % 2..][..1].to_owned(), 5 * k + 3)).collect();
+        format!("int {name}(int x) {{ switch (x) {{ {cases} }} return g * 3; }}\n")
+    };
+    let text = format!(
+        "int g; static int k = 5; extern int far[3]; int far[3] = {{ 1, 2, 3 }};\n\
+         {}{}void *me(void) {{ return me; }}\nvoid *you(void) {{ return you; }}\n\
+         int main(int argc, char **argv) {{\n  int s = 0;\n\
+         for (int i = 0; i < 14; i++) s = s * 7 + ta(i + argc - 1) + tb(i);\n\
+         k += argc; far[argc] += k; int *p = far;\n\
+         if (me() == you()) return 101;\n  if (p[1] + k != 14) return 102;\n\
+         return s & 63;\n}}\n",
+        table("ta"),
+        table("tb"),
+    );
+    let c = dir.write("t.c", &text);
+    let c = c.to_str().unwrap();
+    let mut seen = vec![];
+    for options in [&[][..], &["-fPIC"], &["--icf"], &["-fPIC", "--icf"], &["-fPIC", "--icf", "--gc-sections"]] {
+        for level in ["-O0", "-O2"] {
+            let exe = dir.path("t");
+            let mut args = vec!["cc", level, "-fno-inline", "--target", "i686", c, "-o", exe.to_str().unwrap()];
+            args.extend(options);
+            let report = done(&args);
+            if options.contains(&"--icf") {
+                assert_eq!(counts(&report).1, 1, "{args:?}: {report}");
+            }
+            if let Some(q) = runner("i686") {
+                seen.push((run(&q, &exe), args.join(" ")));
+            }
+        }
+    }
+    // What the program computes.
+    let (mut g, mut s) = (0i32, 0i32);
+    let mut turn = |x: i32| {
+        let n = 5 * x + 3;
+        g = if x >= 12 {
+            g
+        } else if x % 2 == 0 {
+            g ^ n
+        } else {
+            g + n
+        };
+        g * 3
+    };
+    for i in 0..14 {
+        s = s.wrapping_mul(7).wrapping_add(turn(i)).wrapping_add(turn(i));
+    }
+    for (out, args) in &seen {
+        assert_eq!(out.1, Some(s & 63), "{args}");
+    }
+}

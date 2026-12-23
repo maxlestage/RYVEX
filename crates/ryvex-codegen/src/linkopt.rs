@@ -358,7 +358,15 @@ pub fn is_call(kind: RelocKind) -> bool {
             | RelocKind::MipsCall26
             | RelocKind::S390Plt32Dbl
             | RelocKind::SparcCall30
+            | RelocKind::I386Plt32
     )
+}
+
+/// Whether a relocation keeps the address of a function, which must then
+/// differ from those of the others: neither a call does, nor a function
+/// that reaches its own table of jumps.
+fn keeps_address(kind: RelocKind) -> bool {
+    !is_call(kind) && kind != RelocKind::I386Own32
 }
 
 /// What the entry reaches: functions and data. `home` maps a function to
@@ -397,6 +405,8 @@ fn classes(funcs: &[Func], live: &[bool]) -> Vec<usize> {
     enum Target<'a> {
         Data(usize),
         Func,
+        /// The function itself, for its table of jumps.
+        Itself,
         /// A function whose address is kept: itself, not one like it.
         Address(usize),
         Missing(&'a str),
@@ -419,6 +429,7 @@ fn classes(funcs: &[Func], live: &[bool]) -> Vec<usize> {
                 .map(|(r, t)| {
                     let t = match t {
                         Some(Def::Data(d)) => Target::Data(*d),
+                        Some(Def::Func(f)) if *f == i && r.kind == RelocKind::I386Own32 => Target::Itself,
                         Some(Def::Func(f)) if !is_call(r.kind) => Target::Address(*f),
                         Some(Def::Func(_)) => Target::Func,
                         None => Target::Missing(&r.symbol),
@@ -477,7 +488,7 @@ pub(crate) fn plan(funcs: &[Func], data: &[Obj], entry: Def, options: &Options) 
         for fu in funcs.iter().enumerate().filter(|(i, _)| live[*i]).map(|(_, fu)| fu) {
             for (r, t) in fu.f.relocs.iter().zip(&fu.targets) {
                 if let Some(Def::Func(g)) = t
-                    && !is_call(r.kind)
+                    && keeps_address(r.kind)
                 {
                     taken[*g] = true;
                 }
@@ -766,6 +777,23 @@ mod tests {
                 function("f2", &[2; 4], &[(kind, "g2")]),
                 function("g1", &[3; 4], &[]),
                 function("g2", &[3; 4], &[]),
+            ];
+            let (funcs, data) = view(&fs, &[]);
+            let options = Options { icf: true, ..Options::default() };
+            let (_, report) = super::plan(&funcs, &data, Def::Func(0), &options);
+            assert_eq!(report.folded_functions, folded, "{kind:?}");
+        }
+    }
+
+    /// Two functions of i386 that name themselves for their tables of jumps
+    /// are one; two that take their own addresses are not.
+    #[test]
+    fn functions_with_tables_of_jumps_fold() {
+        for (kind, folded) in [(RelocKind::I386Own32, 1), (RelocKind::Abs32, 0)] {
+            let fs = [
+                function("start", &[1; 8], &[(RelocKind::Call32, "f"), (RelocKind::Call32, "g")]),
+                function("f", &[2; 8], &[(kind, "f"), (kind, "f")]),
+                function("g", &[2; 8], &[(kind, "g"), (kind, "g")]),
             ];
             let (funcs, data) = view(&fs, &[]);
             let options = Options { icf: true, ..Options::default() };

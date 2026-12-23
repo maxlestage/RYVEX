@@ -699,8 +699,7 @@ pub enum RelocKind {
     /// i386 `mov reg, [ebx + disp32]`: 4 bytes, the offset, from the global
     /// offset table, of the entry that holds the address of the symbol
     /// (`R_386_GOT32X`, which the linker may turn into a `lea` of
-    /// [`RelocKind::I386GotOff`]). Only written to ELF objects, as the four
-    /// that follow.
+    /// [`RelocKind::I386GotOff`], as that of RYVEX does).
     I386Got32X,
     /// i386: 4 bytes, the address of the symbol minus that of the global
     /// offset table (`R_386_GOTOFF`).
@@ -708,6 +707,12 @@ pub enum RelocKind {
     /// i386: 4 bytes, the address of the global offset table relative to
     /// the place (`R_386_GOTPC`, against `_GLOBAL_OFFSET_TABLE_`).
     I386GotPc,
+    /// i386: 4 bytes, an absolute address in the function the relocation is
+    /// in, whose symbol it names: that of its table of jumps, or what the
+    /// entries of the table count from. Written as [`RelocKind::Abs32`]; it
+    /// tells the linker that the function reaches itself only, and that its
+    /// address is not kept.
+    I386Own32,
     /// i386 `call rel32` through the PLT entry of the symbol when another
     /// module defines it (`R_386_PLT32`).
     I386Plt32,
@@ -882,7 +887,7 @@ pub enum RelocKind {
 impl RelocKind {
     /// Every kind but those of [`RelocKind::Tls`], in the order of
     /// [`RelocKind::index`].
-    pub const ALL: [RelocKind; 104] = [
+    pub const ALL: [RelocKind; 105] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -987,6 +992,7 @@ impl RelocKind {
         RelocKind::ThmMovwPrel,
         RelocKind::ThmMovtPrel,
         RelocKind::RvTlsGdHi20,
+        RelocKind::I386Own32,
     ];
 
     /// The kind of the number [`RelocKind::index`] gives.
@@ -1105,6 +1111,7 @@ impl RelocKind {
             RelocKind::ThmMovwPrel => 101,
             RelocKind::ThmMovtPrel => 102,
             RelocKind::RvTlsGdHi20 => 103,
+            RelocKind::I386Own32 => 104,
         }
     }
 
