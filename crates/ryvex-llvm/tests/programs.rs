@@ -2033,7 +2033,9 @@ fn rust_library(target: RustTarget) {
         native.0.lines().count() >= 20 && native.0.contains("30! = 265252859812191058636308480000000"),
         "{native:?}"
     );
-    for level in ["0", "2"] {
+    // With "z" the search in a `HashMap` is a function of its own, whose
+    // result is a vector of i1 in memory.
+    for level in ["0", "2", "z"] {
         let (ll, reference_o) = (dir.path(&format!("library{level}.ll")), dir.path(&format!("reference{level}.o")));
         emit(&cross, level, "--emit=llvm-ir", &ll);
         emit(&cross, level, "--emit=obj", &reference_o);

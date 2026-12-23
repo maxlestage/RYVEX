@@ -258,6 +258,26 @@ pub fn write(
     let rty = lay.resolve(ty)?;
     match c {
         Const::Zero | Const::Null | Const::Undef | Const::Poison => return Ok(()),
+        Const::Aggregate(_) | Const::Splat(_) if lay.vector_of_bits(rty)?.is_some() => {
+            let n = lay.vector_of_bits(rty)?.expect("checked");
+            let bit = |c: Option<&Const>| match c.map(|c| eval(lay, aliases, &Ty::Int(1), c)).transpose()?.flatten() {
+                Some(CVal::Int(x)) => Ok(x & 1),
+                _ => Err(Error::new(0, "an element of a vector of i1 that is not a number")),
+            };
+            // The first element is the lowest bit, or the highest one on a
+            // big-endian target.
+            let mut bits = 0i128;
+            for i in 0..n {
+                let element = match c {
+                    Const::Aggregate(items) => items.get(i as usize).map(|i| &i.1),
+                    Const::Splat(item) => Some(&item.1),
+                    _ => None,
+                };
+                let at = if lay.order == ryvex_ir::ByteOrder::Big { n - 1 - i } else { i };
+                bits |= bit(element)? << at;
+            }
+            return write(lay, aliases, own, &Ty::Int(n), &Const::Int(bits), bytes, at, relocs);
+        }
         Const::Bytes(b) => {
             bytes[at..at + b.len()].copy_from_slice(b);
             return Ok(());

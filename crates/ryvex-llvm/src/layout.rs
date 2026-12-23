@@ -184,8 +184,12 @@ impl<'m> Layout<'m> {
     }
 
     /// Refuses the values in memory whose bits RYVEX does not place: those
-    /// with a vector of integers that are not of 8, 16, 32, 64 or 128 bits.
+    /// with a vector of integers that are not of 1 (of 64 of them at most),
+    /// 8, 16, 32, 64 or 128 bits.
     pub fn in_memory(&self, ty: &Ty) -> Result<(), Error> {
+        if self.vector_of_bits(ty)?.is_some() {
+            return Ok(());
+        }
         match self.resolve(ty)? {
             Ty::Vector(_, e) => match self.resolve(e)? {
                 Ty::Int(8 | 16 | 32 | 64 | 128) => Ok(()),
@@ -196,6 +200,34 @@ impl<'m> Layout<'m> {
             Ty::Struct(fields, _) => fields.iter().try_for_each(|f| self.in_memory(f)),
             _ => Ok(()),
         }
+    }
+
+    /// The number of elements of a vector of `i1`, of 64 at most: in memory
+    /// it is the integer of as many bits, which a `bitcast` gives, and not
+    /// one byte for each of its leaves.
+    pub fn vector_of_bits(&self, ty: &Ty) -> Result<Option<u32>, Error> {
+        Ok(match self.resolve(ty)? {
+            Ty::Vector(n @ 1..=64, e) if *self.resolve(e)? == Ty::Int(1) => Some(*n as u32),
+            _ => None,
+        })
+    }
+
+    /// Whether a value of the type holds such a vector: its leaves are then
+    /// not where [`Self::leaves`] says.
+    pub fn has_vector_of_bits(&self, ty: &Ty) -> Result<bool, Error> {
+        Ok(match self.resolve(ty)? {
+            Ty::Vector(..) => self.vector_of_bits(ty)?.is_some(),
+            Ty::Array(_, e) => self.has_vector_of_bits(e)?,
+            Ty::Struct(fields, _) => {
+                for f in fields {
+                    if self.has_vector_of_bits(f)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            _ => false,
+        })
     }
 
     /// The bytes a store of the type writes: the size without the padding of

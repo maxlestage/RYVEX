@@ -797,6 +797,61 @@ fn static_constructors_and_destructors_by_system() {
     }
 }
 
+/// A vector of `i1` in memory is the integer of its bits, the first element
+/// in the lowest one: loaded, stored, alone, in a structure and in an array,
+/// with an element changed at an index known only when the program runs, and
+/// in constants, whose first element is the highest bit on a big-endian
+/// target. The bytes are those clang gives. More than 64 of them are refused.
+#[test]
+fn vectors_of_bits_in_memory() {
+    const VALUES: &str = r#"
+@v = global <12 x i1> <i1 1, i1 0, i1 1, i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 1, i1 0, i1 0>, align 2
+@s = global { i8, <3 x i1>, [2 x <9 x i1>] } { i8 5, <3 x i1> <i1 1, i1 1, i1 0>, [2 x <9 x i1>] [<9 x i1> splat (i1 1), <9 x i1> <i1 0, i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0>] }, align 2
+"#;
+    let (out, code) = run(&format!(
+        r#"{VALUES}
+@one = global i64 1
+@out = global [16 x i8] zeroinitializer
+declare i64 @write(i32, ptr, i64)
+
+define i32 @main() {{
+  %v = load <12 x i1>, ptr @v, align 2
+  store <12 x i1> %v, ptr @out, align 2
+  %i = load volatile i64, ptr @one
+  %old = extractelement <12 x i1> %v, i64 %i
+  %new = xor i1 %old, true
+  %w = insertelement <12 x i1> %v, i1 %new, i64 %i
+  %o2 = getelementptr i8, ptr @out, i64 2
+  store <12 x i1> %w, ptr %o2, align 2
+  %s = load {{ i8, <3 x i1>, [2 x <9 x i1>] }}, ptr @s, align 2
+  %t = insertvalue {{ i8, <3 x i1>, [2 x <9 x i1>] }} %s, <9 x i1> zeroinitializer, 2, 0
+  %o4 = getelementptr i8, ptr @out, i64 4
+  store {{ i8, <3 x i1>, [2 x <9 x i1>] }} %t, ptr %o4, align 2
+  %bits = bitcast <12 x i1> %w to i12
+  %wide = zext i12 %bits to i32
+  %o12 = getelementptr i8, ptr @out, i64 12
+  store i32 %wide, ptr %o12, align 4
+  %n = call i64 @write(i32 1, ptr @out, i64 16)
+  ret i32 0
+}}
+"#
+    ));
+    assert_eq!((out.as_bytes(), code), (&[13, 2, 15, 2, 5, 3, 0, 0, 2, 0, 0, 0, 15, 2, 0, 0][..], 0));
+
+    let bytes = |arch: Arch, name: &str| {
+        let m = ryvex_llvm::import(VALUES, arch).unwrap();
+        let d = m.data.iter().find(|d| d.name == name).unwrap();
+        d.bytes.clone()
+    };
+    assert_eq!(bytes(Arch::X86_64, "v"), [13, 2]);
+    assert_eq!(bytes(Arch::X86_64, "s"), [5, 3, 0xff, 1, 2, 0]);
+    assert_eq!(bytes(Arch::S390x, "v"), [0b1011, 0b0000_0100]);
+    assert_eq!(bytes(Arch::S390x, "s"), [5, 0b110, 1, 0xff, 0, 0x80]);
+
+    let e = error("define void @f(ptr %p) {\n  %v = load <65 x i1>, ptr %p\n  ret void\n}");
+    assert!(e.message.contains("vectors of i1 in memory are not supported"), "{e}");
+}
+
 /// The loads and stores under a mask, each lane on its own: a mask known
 /// only when the program runs and a constant one, the lanes passed through,
 /// the addresses of a `getelementptr` of vector indices for a gather and a
@@ -1811,17 +1866,14 @@ define i32 @main() {
 ";
     assert_eq!(value(text), 15);
     // Without padding between them in memory, as LLVM has them: refused.
-    for (ty, item) in [("<4 x i24>", "i24 1, i24 2, i24 3, i24 4"), ("<4 x i1>", "i1 1, i1 0, i1 1, i1 1")] {
-        let bits = ty[5..].trim_end_matches('>');
-        let store = format!("define internal void @t(ptr %q, {ty} %v) {{\n  store {ty} %v, ptr %q\n  ret void\n}}\n");
-        for text in [
-            store,
-            format!("@h = global {ty} <{item}>\n"),
-            format!("@h = global {{ i8, {ty} }} {{ i8 1, {ty} <{item}> }}\n"),
-        ] {
-            let e = error(&text);
-            assert!(e.message.contains(&format!("vectors of {bits} in memory are not supported")), "{e}");
-        }
+    let (ty, item) = ("<4 x i24>", "i24 1, i24 2, i24 3, i24 4");
+    for text in [
+        format!("define internal void @t(ptr %q, {ty} %v) {{\n  store {ty} %v, ptr %q\n  ret void\n}}\n"),
+        format!("@h = global {ty} <{item}>\n"),
+        format!("@h = global {{ i8, {ty} }} {{ i8 1, {ty} <{item}> }}\n"),
+    ] {
+        let e = error(&text);
+        assert!(e.message.contains("vectors of i24 in memory are not supported"), "{e}");
     }
 }
 

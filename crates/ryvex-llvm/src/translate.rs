@@ -2448,6 +2448,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                         v
                     }
                     Some(_) => v,
+                    // The bits of a vector of i1 have no address: each
+                    // element is the new one or the old one.
+                    None if matches!(self.lay().resolve(&e)?, Ty::Int(1)) => {
+                        let i = self.scalar_op(index)?;
+                        let i = self.resize(i, Type::I64);
+                        for (k, old) in v.iter_mut().enumerate() {
+                            let k = self.iconst(Type::I64, k as u64);
+                            let here = self.icmp(ICond::Eq, i, k);
+                            *old = self.select(here, x[0], *old);
+                        }
+                        v
+                    }
                     None => {
                         let s = self.spill(&vector.ty, &v)?;
                         let i = self.scalar_op(index)?;
@@ -2599,8 +2611,30 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok((start, len, cur))
     }
 
+    /// The parts of a structure or an array, each with its offset.
+    fn parts(&self, ty: &Ty) -> Result<Vec<(u64, Ty)>, Error> {
+        let n = match self.lay().resolve(ty)? {
+            Ty::Struct(fields, _) => fields.len() as u64,
+            Ty::Array(n, _) => *n,
+            _ => 0,
+        };
+        (0..n).map(|i| self.lay().element(ty, i)).collect()
+    }
+
     pub fn load_value(&mut self, ty: &Ty, p: Value) -> Result<Vec<Value>, Error> {
         self.lay().in_memory(ty)?;
+        if let Some(n) = self.lay().vector_of_bits(ty)? {
+            let v = self.load_value(&Ty::Int(n), p)?;
+            return self.convert("bitcast", &Ty::Int(n), v, ty);
+        }
+        if self.lay().has_vector_of_bits(ty)? {
+            let mut out = vec![];
+            for (offset, part) in self.parts(ty)? {
+                let at = self.ptr_add_k(p, offset as i64);
+                out.extend(self.load_value(&part, at)?);
+            }
+            return Ok(out);
+        }
         let leaves = self.leaves(ty)?;
         let mut out = vec![];
         for l in leaves {
@@ -2623,6 +2657,19 @@ impl<'a, 'm> Fx<'a, 'm> {
         let leaves = self.leaves(ty)?;
         if leaves.len() != v.len() {
             return err("a store of a value of another type");
+        }
+        if let Some(n) = self.lay().vector_of_bits(ty)? {
+            let v = self.convert("bitcast", ty, v, &Ty::Int(n))?;
+            return self.store_value(&Ty::Int(n), v, p);
+        }
+        if self.lay().has_vector_of_bits(ty)? {
+            let mut v = v.into_iter();
+            for (offset, part) in self.parts(ty)? {
+                let given = v.by_ref().take(self.leaves(&part)?.len()).collect();
+                let at = self.ptr_add_k(p, offset as i64);
+                self.store_value(&part, given, at)?;
+            }
+            return Ok(());
         }
         for (l, x) in leaves.into_iter().zip(v) {
             let off = l.offset as i64;
