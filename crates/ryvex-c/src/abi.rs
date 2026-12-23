@@ -623,7 +623,7 @@ pub fn has_long_double(t: &Type, types: &Types) -> bool {
         Type::Double(true) => true,
         Type::Array(e, _) => has_long_double(e, types),
         Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
-        Type::Volatile(t) | Type::Aligned(t, _) => has_long_double(t, types),
+        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => has_long_double(t, types),
         _ => false,
     }
 }
@@ -722,7 +722,7 @@ pub struct Sig {
 /// The type in registers of a scalar C type, for a call.
 pub fn scalar(t: &Type) -> T {
     match t {
-        Type::Int(k, _) => match k {
+        Type::Int(k, _, _) => match k {
             IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
             // One of more than 64 bits: each of its two words.
             IntKind::BitInt(n) if *n > 32 => T::I64,
@@ -748,7 +748,7 @@ fn scalar_for(t: &Type, conv: Conv) -> T {
 /// of each of the two words of an `__int128`.
 pub fn mem_type(t: &Type) -> T {
     match t {
-        Type::Int(k, _) => match k {
+        Type::Int(k, _, _) => match k {
             IntKind::Bool | IntKind::Char => T::I8,
             IntKind::Short => T::I16,
             IntKind::Int | IntKind::Long32 => T::I32,
@@ -1078,7 +1078,7 @@ pub fn even_pair(t: &Type, conv: Conv, types: &Types) -> bool {
 pub fn natural_align(t: &Type, types: &Types) -> u64 {
     match t {
         Type::Record(id) => types.record(*id).natural_align,
-        Type::Array(e, _) | Type::Volatile(e) | Type::Aligned(e, _) => natural_align(e, types),
+        Type::Array(e, _) | Type::Const(e) | Type::Volatile(e) | Type::Aligned(e, _) => natural_align(e, types),
         t => types.align(t),
     }
 }
@@ -1100,7 +1100,7 @@ pub fn stack_even(t: &Type, conv: Conv, types: &Types) -> bool {
 pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     fn count(t: &Type, types: &Types) -> Option<u64> {
         match t {
-            Type::Volatile(t) | Type::Aligned(t, _) => count(t, types),
+            Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => count(t, types),
             Type::Record(id) => {
                 let r = types.record(*id);
                 let mut n = 0;
@@ -1581,7 +1581,7 @@ fn bit_field_eightbytes(t: &Type, off: u64, types: &Types, out: &mut [bool]) {
 /// the largest, the first of equals) and integers for the bytes after it.
 fn sparc_parts(t: &Type, off: u64, types: &Types, out: &mut Vec<(u64, u64, bool)>) {
     match t {
-        Type::Volatile(t) | Type::Aligned(t, _) => sparc_parts(t, off, types, out),
+        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => sparc_parts(t, off, types, out),
         Type::Record(id) => {
             let r = types.record(*id);
             if r.union {
@@ -1979,7 +1979,7 @@ pub fn has_vector(t: &Type, types: &Types) -> bool {
     match t {
         Type::Vector(..) => true,
         Type::Record(id) => types.record(*id).fields.iter().any(|f| has_vector(&f.ty, types)),
-        Type::Array(e, _) | Type::Volatile(e) | Type::Aligned(e, _) => has_vector(e, types),
+        Type::Array(e, _) | Type::Const(e) | Type::Volatile(e) | Type::Aligned(e, _) => has_vector(e, types),
         _ => false,
     }
 }
@@ -2179,7 +2179,7 @@ pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
 fn v9_clang_places(t: &Type, types: &Types) -> usize {
     let size = types.size(t) as usize;
     match t {
-        Type::Volatile(t) | Type::Aligned(t, _) => v9_clang_places(t, types),
+        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => v9_clang_places(t, types),
         Type::Record(_) | Type::Array(..) if size > 16 => 1,
         Type::Record(_) | Type::Array(..) => size.div_ceil(8).max(1),
         t if t.is_integer() && size < 8 => 1,
@@ -3972,7 +3972,7 @@ mod tests {
     fn structures_of_vectors() {
         let mut t = Types { quad: false, ..Types::default() };
         let v2f = t.vector_of(Type::Float, 2);
-        let v4s = t.vector_of(Type::Int(IntKind::Short, true), 4);
+        let v4s = t.vector_of(Type::int(IntKind::Short, true), 4);
         let v4f = t.vector_of(Type::Float, 4);
         let one_double = t.vector_of(DOUBLE, 1);
         let pair = rec(&mut t, vec![v2f.clone(), v4s.clone()]);
@@ -4058,7 +4058,7 @@ mod tests {
     fn i386() {
         let mut t = Types { ilp32: true, align_cap: 4, ..Types::default() };
         let conv = Conv::I386;
-        let llong = Type::Int(IntKind::LongLong, true);
+        let llong = Type::int(IntKind::LongLong, true);
         // 12 bytes: three words on the stack, returned in memory.
         let mixed = rec(&mut t, vec![INT, DOUBLE]);
         assert_eq!(t.size(&mixed), 12);
@@ -4101,7 +4101,7 @@ mod tests {
     fn armv7() {
         let mut t = Types { ilp32: true, ..Types::default() };
         let conv = Conv::AapcsVfp;
-        let llong = Type::Int(IntKind::LongLong, true);
+        let llong = Type::int(IntKind::LongLong, true);
         let names = |sig: &Sig| -> Vec<String> { arm_places(sig).iter().map(|&(ty, at)| at.name(ty)).collect() };
         // A float fills the hole a double leaves; a homogeneous aggregate
         // takes consecutive registers; the integers have theirs.
@@ -4130,7 +4130,7 @@ mod tests {
         assert_eq!(sig.pads[0], [T::I32]);
         assert_eq!(sig.stack_bytes, 12);
         // At most 4 bytes, returned in r0.
-        let small = rec(&mut t, vec![Type::Int(IntKind::Short, true), Type::Int(IntKind::Char, false)]);
+        let small = rec(&mut t, vec![Type::int(IntKind::Short, true), Type::int(IntKind::Char, false)]);
         assert_eq!(classify(&small, conv, &t, Pass::Result).0, Class::Pieces(vec![(T::I32, 0)]));
         // Variable arguments: the base standard for the whole call, floats
         // as their bits in the core registers.
@@ -4390,7 +4390,7 @@ mod tests {
         let conv = Conv::Aapcs64;
         let two = rec(&mut t, vec![ld.clone(), ld.clone()]);
         let five = rec(&mut t, vec![ld.clone(); 5]);
-        let mixed = rec(&mut t, vec![Type::Int(IntKind::Char, true), ld.clone()]);
+        let mixed = rec(&mut t, vec![Type::int(IntKind::Char, true), ld.clone()]);
         let nested = rec(&mut t, vec![two.clone(), Type::Array(std::rc::Rc::new(ld.clone()), Some(2))]);
         assert_eq!((t.size(&ld), t.align(&ld)), (16, 16));
         // Homogeneous aggregates of up to four, whole in vector registers.
@@ -4603,7 +4603,7 @@ mod tests {
             Member::new(Some("a".into()), Type::char_type(true)),
             Member { width: Some(20), ..Member::new(Some("b".into()), INT) },
             Member::new(Some("c".into()), Type::char_type(true)),
-            Member { width: Some(40), ..Member::new(Some("d".into()), Type::Int(IntKind::LongLong, true)) },
+            Member { width: Some(40), ..Member::new(Some("d".into()), Type::int(IntKind::LongLong, true)) },
         ];
         t.layout(id, members, Packing { packed: true, ..Packing::default() });
         let bf = Type::Record(id);
@@ -4616,7 +4616,7 @@ mod tests {
     /// have (as clang passes each to them).
     #[test]
     fn unnamed_bit_fields_on_x86_64() {
-        let long = || Type::Int(IntKind::Long, true);
+        let long = || Type::int(IntKind::Long, true);
         let named = |ty: Type| Member::new(Some("m".into()), ty);
         let hole = |ty: Type, width: u32| Member { width: Some(width), ..Member::new(None, ty) };
         let gcc = vec![(T::I64, 0), (T::I64, 8)];
@@ -4828,7 +4828,7 @@ mod tests {
         let doubles = rec(&mut t, vec![DOUBLE, DOUBLE, DOUBLE]);
         let floats = rec(&mut t, vec![Type::Float, Type::Float]);
         let big = rec(&mut t, vec![LONG, LONG, LONG]);
-        let short = Type::Int(crate::types::IntKind::Short, true);
+        let short = Type::int(crate::types::IntKind::Short, true);
         // Nine integers: the ninth is on the stack, with its own size.
         let mut params = vec![LONG; 8];
         params.extend([short.clone(), INT, short.clone()]);

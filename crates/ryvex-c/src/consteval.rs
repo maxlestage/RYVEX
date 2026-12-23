@@ -36,7 +36,7 @@ pub fn normalize(v: u128, t: &Type, types: &Types) -> u128 {
         return v as u64 as u128;
     }
     let bits = match t {
-        Type::Int(crate::types::IntKind::BitInt(n), _) => u64::from(*n),
+        Type::Int(crate::types::IntKind::BitInt(n), _, _) => u64::from(*n),
         _ => types.size(t) * 8,
     };
     if bits >= 128 || bits == 0 {
@@ -44,6 +44,14 @@ pub fn normalize(v: u128, t: &Type, types: &Types) -> u128 {
     }
     let masked = v & ((1u128 << bits) - 1);
     if t.is_signed() { (((masked << (128 - bits)) as i128) >> (128 - bits)) as u128 } else { masked }
+}
+
+/// The length of an array an integer constant expression gives, or why it
+/// is none: whether it is negative, else above 64 bits.
+pub fn length(e: &Expr, types: &Types) -> Option<Result<u64, bool>> {
+    let Const::Int(v) = eval(e, types)? else { return None };
+    let negative = e.ty.is_signed() && (v as i128) < 0;
+    Some(u64::try_from(v).map_err(|_| negative))
 }
 
 /// The value of an integer constant expression, its low 64 bits.
@@ -195,7 +203,10 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             }
         }
         ExprKind::Addr(x) | ExprKind::Decay(x) => address(x, types),
-        ExprKind::Builtin(op, args) => int(classify(*op, args, types)? as i128 as u128),
+        ExprKind::Builtin(op, args) => {
+            let v = classify(*op, args, types).map(|v| v as i128 as u128);
+            int(v.or_else(|| on_bits(*op, args, types))?)
+        }
         _ => None,
     }
 }
@@ -240,6 +251,48 @@ fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
         }
         _ => return None,
     })
+}
+
+/// The value of a builtin on the bits of constant integers, as clang folds
+/// them: `__builtin_popcount(7)` is a constant expression, and
+/// `__builtin_clz(0)`, which has no value, is not.
+fn on_bits(op: Builtin, args: &[Expr], types: &Types) -> Option<u128> {
+    if !args.first()?.ty.is_integer() || args[0].ty.is_wide_int() {
+        return None;
+    }
+    let width = types.size(&args[0].ty) as u32 * 8;
+    let mask = u64::MAX >> (64 - width);
+    let bits = |e: &Expr| match eval(e, types)? {
+        Const::Int(v) => Some(v as u64 & mask),
+        _ => None,
+    };
+    let x = bits(&args[0])?;
+    // The sign bit and those that are the same.
+    let signed = ((x << (64 - width)) as i64) >> (64 - width);
+    let count = |n: u32| Some(u128::from(n));
+    let or_other = |n: u32| {
+        if x != 0 { count(n) } else { Some(int(args.get(1)?, types)? as i128 as u128) }
+    };
+    match op {
+        Builtin::Popcount => count(x.count_ones()),
+        Builtin::Parity => count(x.count_ones() % 2),
+        Builtin::Clz => or_other(x.leading_zeros().wrapping_sub(64 - width)),
+        Builtin::Ctz => or_other(x.trailing_zeros()),
+        Builtin::Ffs => count(if x == 0 { 0 } else { x.trailing_zeros() + 1 }),
+        Builtin::Clrsb => {
+            let differ = (signed ^ (signed >> 63)) as u64;
+            count(differ.leading_zeros() - (64 - width) - 1)
+        }
+        Builtin::Abs => Some(signed.wrapping_abs() as i128 as u128),
+        Builtin::Bswap => Some(u128::from((x << (64 - width)).swap_bytes())),
+        Builtin::Bitreverse => Some(u128::from((x << (64 - width)).reverse_bits())),
+        Builtin::Rotate { left } => {
+            let n = (bits(&args[1])? % u64::from(width)) as u32;
+            let n = if left { n } else { (width - n) % width };
+            Some(u128::from((x << n | x.checked_shr(width - n).unwrap_or(0)) & mask))
+        }
+        _ => None,
+    }
 }
 
 /// Whether an integer constant expression is true; `None` for any other

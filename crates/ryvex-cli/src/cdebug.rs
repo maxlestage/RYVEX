@@ -181,7 +181,6 @@ fn unit(
 ) -> dw::Unit {
     let mut types = TypeTable {
         c: &info.types,
-        target,
         out: vec![],
         records: HashMap::new(),
         others: vec![],
@@ -1304,7 +1303,6 @@ fn approximate_rows(
 /// The DWARF types of the C types of a unit, each written once.
 struct TypeTable<'a> {
     c: &'a Types,
-    target: Target,
     out: Vec<dw::Type>,
     /// The structures and unions, by their index in the unit.
     records: HashMap<u32, TypeId>,
@@ -1327,21 +1325,23 @@ impl TypeTable<'_> {
     }
 
     /// A type with the qualifiers of an object of it and of what it points
-    /// to ([`Qualifiers`]), with those [`CType::Volatile`] marks; none for
-    /// `void` without qualifiers.
+    /// to ([`Qualifiers`]), with those [`CType::Const`] and
+    /// [`CType::Volatile`] mark; none for `void` without qualifiers.
     fn with(&mut self, t: &CType, q: Qualifiers) -> Option<TypeId> {
-        let (t, marked) = match t {
-            CType::Volatile(t) => (&**t, true),
-            t => (t, false),
-        };
+        let cv = t.cv();
+        let mut t = t;
+        while let CType::Const(inner) | CType::Volatile(inner) = t {
+            t = inner;
+        }
         // An `_Atomic` object is described as one of the type inside.
         let t = t.value();
-        let q = Qualifiers { volatile: q.volatile | marked as u32, ..q };
+        let q =
+            Qualifiers { constant: q.constant | cv.constant as u32, volatile: q.volatile | cv.volatile as u32, ..q };
         if q.is_empty() {
             return (!t.is_void()).then(|| self.plain(t));
         }
         let key = (t.clone(), q);
-        if let Some((_, id)) = self.qualified.iter().find(|(k, _)| *k == key) {
+        if let Some((_, id)) = self.qualified.iter().find(|((c, k), _)| c.identical(&key.0) && *k == key.1) {
             return Some(*id);
         }
         // The name of a type, where the type it stands for is, with the
@@ -1413,7 +1413,7 @@ impl TypeTable<'_> {
         if let CType::Record(id) = t {
             return self.record(*id);
         }
-        if let Some((_, id)) = self.others.iter().find(|(c, _)| c == t) {
+        if let Some((_, id)) = self.others.iter().find(|(c, _)| c.identical(t)) {
             return *id;
         }
         let pointer = self.c.pointer_size() as u8;
@@ -1444,17 +1444,11 @@ impl TypeTable<'_> {
     fn base(&self, t: &CType) -> dw::Type {
         let size = self.c.size(t);
         let (name, encoding) = match t {
-            CType::Int(IntKind::Bool, _) => ("_Bool".to_string(), dw::DW_ATE_BOOLEAN),
-            CType::Int(IntKind::Char, signed) => {
-                let plain = *signed == ryvex_c::parse::char_is_signed(self.target);
-                let name = match (plain, signed) {
-                    (true, _) => "char",
-                    (false, true) => "signed char",
-                    (false, false) => "unsigned char",
-                };
-                (name.to_string(), if *signed { dw::DW_ATE_SIGNED_CHAR } else { dw::DW_ATE_UNSIGNED_CHAR })
+            CType::Int(IntKind::Bool, _, _) => ("_Bool".to_string(), dw::DW_ATE_BOOLEAN),
+            CType::Int(IntKind::Char, signed, _) => {
+                (self.c.name(t), if *signed { dw::DW_ATE_SIGNED_CHAR } else { dw::DW_ATE_UNSIGNED_CHAR })
             }
-            CType::Int(_, signed) => {
+            CType::Int(_, signed, _) => {
                 let name = self.c.name(t);
                 (name, if *signed { dw::DW_ATE_SIGNED } else { dw::DW_ATE_UNSIGNED })
             }

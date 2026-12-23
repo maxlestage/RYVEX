@@ -984,6 +984,7 @@ fn debugging_information_with_g() {
             "run",
             "info locals",
             "print a[2]",
+            "whatis a",
             "break twice",
             "delete 1",
             "continue",
@@ -1026,6 +1027,8 @@ fn debugging_information_with_g() {
     // Stopped on line 11 of sum.c, in sum, with its variables.
     assert!(text.contains("sum.c:11"), "{text}");
     assert!(text.contains("s = 0") && text.contains("i = 0"), "{text}");
+    // `const` in the type the parameter points to.
+    assert!(debugger != "gdb" || text.contains("type = const int *"), "{text}");
     // twice, on the lines of the header, called by sum, called by main.
     assert!(text.contains("util.h:3"), "{text}");
     assert!(text.contains("sum.c:13") && text.contains("main.c:13"), "{text}");
@@ -1038,6 +1041,103 @@ fn debugging_information_with_g() {
         assert!(text.contains("$1 = 3"), "a[2]: {text}");
         assert!(text.contains("unsigned int flags : 3;") && text.contains("char name[8];"), "{text}");
         assert!(text.contains("= 1\n") && text.contains("= 5\n"), "calls, total: {text}");
+    }
+}
+
+/// The text `-E` writes keeps what `#pragma weak` says: compiled again, it
+/// gives the same program, with a function that may be absent and one that
+/// has another name.
+#[test]
+fn the_preprocessed_text_keeps_the_weak_symbols() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("weak-text");
+    let source = r#"#define ABSENT nowhere
+int printf(const char *, ...);
+int nowhere(void);
+int other(void);
+int here(void) { return 41; }
+int main(void) {
+    printf("%d %d\n", nowhere ? nowhere() : 1, other());
+    return 0;
+}
+#pragma weak ABSENT
+#pragma weak other = here
+"#;
+    dir.write("weak.c", source);
+    done(&dir, &["-E", "weak.c", "-o", "again.c"]);
+    for (file, exe) in [("weak.c", "weak"), ("again.c", "again")] {
+        done(&dir, &[file, "-o", exe]);
+        assert_eq!(run(&dir, exe), (0, "1 41\n".to_string()), "{file}");
+    }
+}
+
+/// What the lexer reads otherwise from an edition of C to another, as clang
+/// does (the lines wanted are what its programs write): the trigraphs, in
+/// the editions of ISO before C23 or with `-trigraphs`, the digraphs, in all
+/// but the C89 of ISO, and `//` before a `*`, which divides in the C89 and
+/// C94 of ISO. The text of `-E`, read again in the same edition, gives the
+/// same program, with what `#pragma pack` said.
+#[test]
+fn the_lexer_of_each_edition() {
+    if !can_build() {
+        return;
+    }
+    let dir = TempDir::new("editions");
+    let source = r#"int printf(const char *, ...);
+#pragma pack(push, 2)
+struct packed { char c; int n; };
+#pragma pack(pop)
+struct plain { char c; int n; };
+int main(void) {
+    int n = 8 //* a comment, or the end of the line */ 2
+        ;
+    printf("%s %d ", "??=" "??(???)", (int)sizeof("??/n")); /* ??/ */
+    printf("%d %d %d\n", n, (int)sizeof(struct packed), (int)sizeof(struct plain));
+    return 0; // a comment of one line, in every edition
+}
+"#;
+    dir.write("lexer.c", source);
+    let digraphs = r#"%:define PASTE(a, b) a %:%: b
+%:define SPELL(x) %:x
+int printf(const char *, ...);
+int main(void) <%
+    int a<:2:> = <% 4, 5 %>, PASTE(o, ne) = a<:1:>;
+    printf("%d %s\n", one, SPELL(<: # %: :>));
+    return 0;
+%>
+"#;
+    dir.write("digraphs.c", digraphs);
+    let (gnu, iso) = ("??=??(???) 5 8 6 8\n", "#[?] 2 8 6 8\n");
+    let cases: [(&[&str], &str, bool); 10] = [
+        (&["-std=gnu89"], gnu, true),
+        (&["-ansi"], "#[?] 2 4 6 8\n", false),
+        (&["-std=iso9899:199409"], "#[?] 2 4 6 8\n", true),
+        (&["-std=c99"], iso, true),
+        (&["-std=c17"], iso, true),
+        (&[], gnu, true),
+        (&["-std=gnu17", "-trigraphs"], iso, true),
+        (&["-std=c17", "-fno-trigraphs"], gnu, true),
+        (&["-std=c23"], gnu, true),
+        (&["-std=c23", "-trigraphs"], iso, true),
+    ];
+    let with = |std: &[&'static str], more: &[&'static str]| [std, more].concat();
+    for (std, wanted, digraphs) in cases {
+        done(&dir, &with(std, &["lexer.c", "-o", "lexer"]));
+        assert_eq!(run(&dir, "lexer"), (0, wanted.to_string()), "{std:?}");
+        done(&dir, &with(std, &["-E", "lexer.c", "-o", "again.c"]));
+        done(&dir, &with(std, &["again.c", "-o", "again"]));
+        assert_eq!(run(&dir, "again"), (0, wanted.to_string()), "{std:?}, from the text of -E");
+        if digraphs {
+            done(&dir, &with(std, &["digraphs.c", "-o", "digraphs"]));
+            assert_eq!(run(&dir, "digraphs"), (0, "5 <: # %: :>\n".to_string()), "{std:?}");
+            done(&dir, &with(std, &["-E", "digraphs.c", "-o", "again.c"]));
+            done(&dir, &with(std, &["again.c", "-o", "again"]));
+            assert_eq!(run(&dir, "again"), (0, "5 <: # %: :>\n".to_string()), "{std:?}, from the text of -E");
+        } else {
+            refused(&dir, &with(std, &["-c", "digraphs.c"]));
+        }
     }
 }
 
@@ -1073,15 +1173,22 @@ fn the_probes_of_autoconf() {
          printf (\"%s %g\\n\", f (e, names, 1), half (5.0f, 2));\n  return argc < 1 || argv[0] == 0;\n}\n",
     );
     assert!(status(&["-c", "-g", "c89.c"]));
-    // A function called without a declaration is `int f()`, as GCC up to 13
-    // has it (gnulib's alloca.c calls one), not a builtin.
+    // A function called without a declaration is `int f()` in C89 or when
+    // the build allows it, and an error in the later editions, as with
+    // clang since 16 and GCC since 14; never a builtin.
     dir.write(
         "implicit.c",
         "int main(void) { return undeclared_function(2); }\nint undeclared_function(int x) { return x - 2; }\n",
     );
-    assert!(status(&["-c", "implicit.c"]));
+    assert!(!status(&["-c", "implicit.c"]));
+    assert!(status(&["-std=gnu89", "-c", "implicit.c"]) && status(&["-ansi", "-c", "implicit.c"]));
+    assert!(status(&["-Wno-implicit-function-declaration", "-c", "implicit.c"]));
+    assert!(status(&["-Wno-error=implicit-function-declaration", "-c", "implicit.c"]));
+    dir.write("int.c", "static x = 2;\nmain() { return x - 2; }\n");
+    assert!(!status(&["-c", "int.c"]));
+    assert!(status(&["-std=c89", "-c", "int.c"]) && status(&["-Wno-implicit-int", "-c", "int.c"]));
     dir.write("builtin.c", "int main(void) { return __builtin_no_such_thing(2); }\n");
-    assert!(!status(&["-c", "builtin.c"]));
+    assert!(!status(&["-std=gnu89", "-c", "builtin.c"]));
     // checking whether cc understands -c and -o together.
     dir.write("conftest.c", "int main (void) { return 0; }\n");
     assert!(status(&["-c", "conftest.c", "-o", "conftest2.o"]) && dir.path("conftest2.o").exists());

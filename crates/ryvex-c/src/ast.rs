@@ -3,7 +3,7 @@
 
 use crate::FpContract;
 use crate::diag::Loc;
-use crate::types::{Field, FuncType, NamedAlign, Qualifiers, Type, Types};
+use crate::types::{Cv, Field, FuncType, NamedAlign, Qualifiers, Type, Types};
 use ryvex_codegen::Os;
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,9 @@ pub struct Expr {
     /// An lvalue of a `volatile` object: every read and every write of it
     /// in the source is one in the program.
     pub volatile: bool,
+    /// An lvalue of a `const` object, which `&`, the elements of an array
+    /// and `typeof` tell in the types they give.
+    pub constant: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -190,15 +193,27 @@ pub enum UpdateOp {
 pub enum Builtin {
     /// Number of bits set, of an `unsigned` or `unsigned long`.
     Popcount,
-    /// Leading zero bits (the result is unspecified for 0).
+    /// Leading zero bits (the result is unspecified for 0, or the second
+    /// operand, an `int`, when there is one).
     Clz,
-    /// Trailing zero bits (the result is unspecified for 0).
+    /// Trailing zero bits (for 0, as [`Builtin::Clz`]).
     Ctz,
+    /// The bits after the sign bit of an integer that are the same as it.
+    Clrsb,
     /// One plus the index of the lowest set bit, or 0.
     Ffs,
     Parity,
     /// The bytes of a 16, 32 or 64-bit integer in the other order.
     Bswap,
+    /// The bits of an integer in the other order.
+    Bitreverse,
+    /// The bits of the first integer turned to the left or to the right by
+    /// the second, of the same type, modulo their number.
+    Rotate {
+        left: bool,
+    },
+    /// The absolute value of an integer (`abs`): of the lowest one, itself.
+    Abs,
     Fabs,
     /// True when one of two floats is a NaN.
     Unordered,
@@ -219,6 +234,14 @@ pub enum Builtin {
     /// `__builtin_add_overflow(a, b, &r)` and its siblings: the operation
     /// (add, sub or mul), the operands, and the pointer to the result.
     Overflow(BinOp),
+    /// `__builtin_addc(a, b, carry, &r)` and `__builtin_subc`: the sum or
+    /// the difference of the three, and in `r` the carry or the borrow, 1 or
+    /// 0, all of one type without a sign.
+    Carry(BinOp),
+    /// The address the function returns to, and that of its frame, without
+    /// operands. The inliner leaves such a function a function of its own.
+    ReturnAddress,
+    FrameAddress,
 }
 
 /// A class of floats, as the macros of `<math.h>` tell them.
@@ -236,11 +259,21 @@ pub enum FloatClass {
 
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
-        Expr { kind, ty, loc, volatile: false }
+        Expr { kind, ty, loc, volatile: false, constant: false }
+    }
+
+    /// The qualifiers of an lvalue.
+    pub fn cv(&self) -> Cv {
+        Cv { constant: self.constant, volatile: self.volatile }
+    }
+
+    /// The expression as an lvalue with the qualifiers `cv`.
+    pub fn qualified(self, cv: Cv) -> Expr {
+        Expr { constant: cv.constant, volatile: cv.volatile, ..self }
     }
 
     pub fn int(v: u128, ty: Type, loc: Loc) -> Expr {
-        Expr { kind: ExprKind::Int(v), ty, loc, volatile: false }
+        Expr::new(ExprKind::Int(v), ty, loc)
     }
 }
 
@@ -322,6 +355,9 @@ pub enum Stmt {
     Default(Box<Stmt>),
     Label(Rc<str>, Box<Stmt>, Loc),
     Goto(Rc<str>, Loc),
+    /// `goto *e;`: goes to the label whose number the expression gives, a
+    /// `size_t` ([`Label::number`]), from the scopes given.
+    GotoValue(Expr, Vec<Within>, Loc),
     Break,
     Continue,
     Return(Option<Expr>, Loc),
@@ -361,6 +397,8 @@ pub struct FuncDef {
     pub params: Vec<u32>,
     pub locals: Vec<Local>,
     pub body: Stmt,
+    /// Its labels, by the name each has in the function.
+    pub labels: HashMap<Rc<str>, Label>,
     pub loc: Loc,
     /// The qualifiers of what it returns, for a debugger.
     pub ret_quals: Qualifiers,
@@ -370,6 +408,44 @@ pub struct FuncDef {
     /// `#pragma STDC FENV_ACCESS ON` is in force in some of its body: its
     /// floats are computed as written ([`ryvex_ir::Function::strict_float`]).
     pub strict_float: bool,
+}
+
+/// A label of a function.
+#[derive(Clone, Debug)]
+pub struct Label {
+    /// The scopes it is in, outermost first.
+    pub within: Vec<Within>,
+    /// The value of `&&label`, for one whose address is taken. It is no
+    /// address in the code but a number, from 1 on, that no other label of
+    /// the unit has: an integer constant, so that a table of labels, or of
+    /// the differences of two labels, is plain data without a relocation, and
+    /// a function with labels can be inlined and copied as any other.
+    /// `goto *e` is a switch on these numbers.
+    pub number: Option<u32>,
+}
+
+/// A scope that a jump may leave but not enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Within {
+    /// That of an array of variable length, a local: it begins at the
+    /// declaration (C17 6.8.6.1p1).
+    Array(u32),
+    /// A statement expression, by a number of its own in the function: what
+    /// is around it is half computed.
+    Statements(u32),
+}
+
+impl Label {
+    /// Whether a jump from the scopes `from` may go to the label: it enters
+    /// none.
+    pub fn reached_from(&self, from: &[Within]) -> bool {
+        from.starts_with(&self.within)
+    }
+
+    /// How many arrays of variable length it is in the scope of.
+    pub fn arrays(&self) -> usize {
+        self.within.iter().filter(|w| matches!(w, Within::Array(_))).count()
+    }
 }
 
 /// A variable with static storage defined in the unit.
@@ -449,6 +525,10 @@ pub struct Unit {
     /// or not), by symbol: that alignment
     /// ([`crate::types::Types::named_align`]).
     pub named_aligns: HashMap<Rc<str>, NamedAlign>,
+    /// The alignment an attribute `aligned` asks for the code of a function,
+    /// by its symbol: the largest of its declarations, one after its
+    /// definition too (as GCC does; clang leaves that one out and warns).
+    pub code_aligns: HashMap<Rc<str>, u32>,
     /// The target emulates thread-local variables (Android below API level
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable

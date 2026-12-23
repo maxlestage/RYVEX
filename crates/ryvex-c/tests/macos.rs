@@ -135,7 +135,7 @@ fn import_clang(file: &[u8]) -> Object {
             relocs.push(CodeReloc { offset, kind, symbol, addend: 0 });
         }
         let linkage = if s.is_external() { Linkage::Export } else { Linkage::Local };
-        functions.push(CompiledFunction { name, linkage, code, relocs, align: 4 });
+        functions.push(CompiledFunction { name, linkage, code, relocs, align: 4, thumb: false });
     }
     Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![], symbols: Default::default() }
 }

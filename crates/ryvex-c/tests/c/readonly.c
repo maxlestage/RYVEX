@@ -29,6 +29,11 @@ const char *pointer_to_const = "abc";
 int plain = 5;
 const volatile int both = 9;
 
+/* The object of a compound literal at file scope is read-only too when its
+   type is const, and only then. */
+const int *const_literal = (const int[]){ 1, 2 };
+const int *plain_literal = (int[]){ 3, 4 };
+
 static int write_const_local(void) {
     static const long table[2] = { 10, 20 };
     *(volatile long *)&table[1] = 0;
@@ -51,13 +56,15 @@ static int run(int which) {
     case 11: pointer_to_const = "xyz"; return pointer_to_const[0];
     case 12: plain = 6; return plain;
     case 13: *(volatile int *)&both = 10; return both;
+    case 14: *(volatile int *)&const_literal[1] = 5; return const_literal[1];
+    case 15: *(volatile int *)&plain_literal[1] = 6; return plain_literal[1];
     }
     return -1;
 }
 
 int main(void) {
     fflush(stdout);
-    for (int i = 0; i <= 13; i++) {
+    for (int i = 0; i <= 15; i++) {
         pid_t child = fork();
         if (child == 0) _exit(run(i) & 0x7f);
         int status = 0;

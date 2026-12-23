@@ -10,7 +10,7 @@
 //! the conditionals of a file must close in it.
 
 use crate::diag::{Error, Loc, Result, SourceMap};
-use crate::lex::{HideSet, Kind, Token, source_text, tokenize};
+use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
 use crate::parse::WeakPragma;
 use crate::{FpContract, Options};
 use ryvex_codegen::{Abi, Arch, Os, Target};
@@ -201,6 +201,8 @@ struct Cached {
 
 pub struct Preprocessor {
     pub map: SourceMap,
+    /// How the lexer reads the files ([`Options::syntax`]).
+    syntax: Syntax,
     macros: HashMap<Rc<str>, Macro>,
     names: HashMap<Rc<str>, u32>,
     input: Vec<Token>,
@@ -223,7 +225,8 @@ pub struct Preprocessor {
     chars_unsigned: bool,
     /// The packing `#pragma pack` set (0 for none), and those `push` saved.
     pack: u64,
-    pack_stack: Vec<u64>,
+    /// With the name a `push` gave it.
+    pack_stack: Vec<(Option<Rc<str>>, u64)>,
     /// The definitions `#pragma push_macro` keeps, the last one at the end.
     pushed_macros: HashMap<Rc<str>, Vec<Option<Macro>>>,
     /// The number of tokens given to the parser so far.
@@ -1265,7 +1268,7 @@ fn va_opt(body: &[Token], present: bool, mut spelled: impl FnMut(&[Token]) -> Re
             }
             end += 1;
         }
-        if let Some(hash) = out.pop_if(|l| l.is("#")) {
+        if let Some(hash) = out.pop_if(|l| l.is_hash()) {
             let inner = &body[i + 2..end];
             let text = if present { spelled(inner)? } else { String::new() };
             out.push(Token { space: hash.space, ..string_token(&text, hash.loc) });
@@ -1282,9 +1285,9 @@ fn va_opt(body: &[Token], present: bool, mut spelled: impl FnMut(&[Token]) -> Re
             if let Some(first) = out.get_mut(start) {
                 first.space = t.space;
             }
-        } else if out.last().is_some_and(|l| l.is("##")) {
+        } else if out.last().is_some_and(|l| l.is_paste()) {
             out.pop();
-        } else if body.get(end + 1).is_some_and(|n| n.is("##")) {
+        } else if body.get(end + 1).is_some_and(|n| n.is_paste()) {
             end += 1;
         }
         i = end + 1;
@@ -1431,6 +1434,7 @@ impl Preprocessor {
         search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
         let mut pp = Preprocessor {
             map: SourceMap::default(),
+            syntax: opts.syntax(),
             macros: HashMap::new(),
             names: HashMap::new(),
             input: vec![],
@@ -1551,8 +1555,8 @@ impl Preprocessor {
         // In the current directory, for the `#include "..."` of `-include`.
         let pre = self.map.add("<built-in>".into(), Some(PathBuf::from("<built-in>")), builtin.clone().into());
         // The main file first on the stack, so that it is read second.
-        self.push_file(main, Rc::new(tokenize(&text, main)), None);
-        self.push_file(pre, Rc::new(tokenize(&builtin, pre)), None);
+        self.push_file(main, Rc::new(tokenize(&text, main, self.syntax)), None);
+        self.push_file(pre, Rc::new(tokenize(&builtin, pre, Syntax::default())), None);
         let mut out = vec![];
         loop {
             self.emitted = out.len();
@@ -1569,6 +1573,12 @@ impl Preprocessor {
         self.input.push(Token::eof(end));
         self.input.extend(tokens.iter().rev().cloned());
         self.files.push(OpenFile { file, conds: self.conds.len(), dir });
+    }
+
+    /// How the lexer reads a text made of tokens, whose trigraphs are
+    /// replaced already.
+    fn joined(&self) -> Syntax {
+        Syntax { trigraphs: false, ..self.syntax }
     }
 
     fn name_id(&mut self, name: &Rc<str>) -> u32 {
@@ -1600,12 +1610,16 @@ impl Preprocessor {
                 }
                 continue;
             }
-            if tok.bol && tok.is("#") {
+            if tok.bol && tok.is_hash() {
                 self.directive(tok)?;
                 continue;
             }
             if tok.kind == Kind::Ident {
-                if &*tok.text == "_Pragma" && self.peek_is("(") {
+                // Among the tokens expanded alone (the arguments of a macro),
+                // a `_Pragma` waits: it acts where the replacement of the
+                // macro is read again, between the tokens around it.
+                let alone = self.input.first().is_some_and(|t| t.kind == Kind::Eof && t.loc.file == SENTINEL);
+                if &*tok.text == "_Pragma" && self.peek_is("(") && !alone {
                     self.input.pop();
                     let Some(text) = self.input.pop().filter(|t| t.kind == Kind::Str && self.peek_is(")")) else {
                         return err(tok.loc, "_Pragma takes a string literal");
@@ -1613,7 +1627,7 @@ impl Preprocessor {
                     self.input.pop();
                     let inner = text.text.trim_start_matches('L').trim_matches('"');
                     let inner = String::from_utf8_lossy(&unescape(inner.as_bytes())).into_owned();
-                    self.pragma(&tokenize(&inner, tok.loc.file), tok.loc);
+                    self.pragma(&tokenize(&inner, tok.loc.file, self.joined()), tok.loc);
                     continue;
                 }
                 if self.expand(&tok)? {
@@ -1799,34 +1813,62 @@ impl Preprocessor {
         }
     }
 
-    /// `#pragma pack`: `(n)` sets the packing and `()` ends it; `(push)`
-    /// saves the one in force, `(push, n)` then sets another, `(pop)` takes
-    /// the last one saved back. A macro that is a number stands for it (the
-    /// headers of Windows have one); the names `push` and `pop` may carry
-    /// are not kept, and a number that is not a power of two up to 16
-    /// changes nothing.
+    /// `#pragma pack`, whose macros are expanded, as clang reads it: `(n)`
+    /// sets the packing and `()` ends it; `(push)` saves the one in force,
+    /// with a name in `(push, name)`; `(pop)` takes the last one saved back,
+    /// `(pop, name)` the last one of that name, with all those saved since
+    /// (nothing when there is none). `(push, n)`, `(push, name, n)`, `(pop,
+    /// n)` and `(pop, name, n)` then set another. Anything else changes
+    /// nothing, a number that is neither 0 nor a power of two up to 16 with
+    /// it.
     fn pragma_pack(&mut self, args: &[Token]) {
-        let mut pack = self.pack;
-        let mut empty = true;
-        for t in args.iter().filter(|t| t.kind != Kind::Punct) {
-            empty = false;
-            let number = match (t.kind, self.macros.get(&t.text)) {
-                (Kind::Number, _) => Some(t.text.clone()),
-                (Kind::Ident, Some(Macro::Object(body))) if body.len() == 1 && body[0].kind == Kind::Number => {
-                    Some(body[0].text.clone())
-                }
-                _ => None,
-            };
-            match (&*t.text, number.and_then(|n| parse_int(&n))) {
-                ("push", _) => self.pack_stack.push(pack),
-                ("pop", _) => pack = self.pack_stack.pop().unwrap_or(0),
-                (_, Some((0, ..))) => pack = 0,
-                (_, Some((n, ..))) if n <= 16 && n.is_power_of_two() => pack = n,
-                _ => {}
-            }
+        let Ok(args) = self.expand_all(args.to_vec()) else { return };
+        let [open, args @ .., close] = &args[..] else { return };
+        if !open.is("(") || !close.is(")") {
+            return;
         }
-        if empty {
-            pack = 0;
+        let number = |t: &Token| match parse_int(&t.text) {
+            Some((n, ..)) if t.kind == Kind::Number && (n == 0 || n <= 16 && n.is_power_of_two()) => Some(n),
+            _ => None,
+        };
+        let mut pack = self.pack;
+        match args {
+            [] => pack = 0,
+            [n] if n.kind == Kind::Number => match number(n) {
+                Some(n) => pack = n,
+                None => return,
+            },
+            [action, rest @ ..] if action.is("push") || action.is("pop") => {
+                let (name, rest) = match rest {
+                    [comma, name, rest @ ..] if comma.is(",") && name.kind == Kind::Ident => {
+                        (Some(name.text.clone()), rest)
+                    }
+                    _ => (None, rest),
+                };
+                let set = match rest {
+                    [] => None,
+                    [comma, n] if comma.is(",") => match number(n) {
+                        Some(n) => Some(n),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                let stack = &mut self.pack_stack;
+                if action.is("push") {
+                    stack.push((name, pack));
+                } else {
+                    let at = match name {
+                        Some(_) => stack.iter().rposition(|(n, _)| *n == name),
+                        None => stack.len().checked_sub(1),
+                    };
+                    if let Some(at) = at {
+                        pack = stack[at].1;
+                        stack.truncate(at);
+                    }
+                }
+                pack = set.unwrap_or(pack);
+            }
+            _ => return,
         }
         if pack != self.pack {
             self.pack = pack;
@@ -1843,7 +1885,7 @@ impl Preprocessor {
                 self.input.push(t);
                 return Ok(());
             }
-            if !(t.bol && t.is("#")) {
+            if !(t.bol && t.is_hash()) {
                 continue;
             }
             let Some(name) = self.input.last().filter(|n| !n.bol) else { continue };
@@ -2030,7 +2072,16 @@ impl Preprocessor {
             if t.kind == Kind::Eof {
                 return err(tok.loc, format!("unterminated call of the macro {}", tok.text));
             }
-            if t.bol && t.is("#") {
+            if t.bol && t.is_hash() {
+                // These act on the tokens after them, which the macro places.
+                if let [.., next, what, pragma] = &self.input[..]
+                    && pragma.is("pragma")
+                    && !what.bol
+                    && (what.is("pack") || what.is("STDC") || what.is("clang") && next.is("fp"))
+                {
+                    let text = format!("#pragma {} among the arguments of a macro (_Pragma can be there)", what.text);
+                    return err(t.loc, text);
+                }
                 self.directive(t)?;
                 continue;
             }
@@ -2087,7 +2138,7 @@ impl Preprocessor {
 
     fn paste(&self, a: &Token, b: &Token) -> Result<Token> {
         let text = format!("{}{}", a.text, b.text);
-        let toks = tokenize(&text, a.loc.file);
+        let toks = tokenize(&text, a.loc.file, self.joined());
         if toks.len() != 1 {
             return err(a.loc, format!("pasting \"{}\" and \"{}\" does not give a valid token", a.text, b.text));
         }
@@ -2121,7 +2172,7 @@ impl Preprocessor {
         let mut i = 0;
         while i < body.len() {
             let t = &body[i];
-            if t.is("#")
+            if t.is_hash()
                 && let Some(p) = body.get(i + 1).and_then(param)
             {
                 let mut s = string_token(&spell(&args[p]), t.loc);
@@ -2133,7 +2184,7 @@ impl Preprocessor {
             // GNU: `, ## __VA_ARGS__` drops the comma when there are no
             // variable arguments.
             if t.is(",")
-                && body.get(i + 1).is_some_and(|n| n.is("##"))
+                && body.get(i + 1).is_some_and(|n| n.is_paste())
                 && let Some(p) = body.get(i + 2).and_then(param)
                 && fm.variadic
                 && p + 1 == fm.params.len()
@@ -2146,7 +2197,7 @@ impl Preprocessor {
                 }
                 continue;
             }
-            if t.is("##") {
+            if t.is_paste() {
                 let Some(rhs) = body.get(i + 1) else { return err(t.loc, "'##' cannot end a macro") };
                 if out.is_empty() {
                     return err(t.loc, "'##' cannot start a macro");
@@ -2165,7 +2216,7 @@ impl Preprocessor {
                 continue;
             }
             if let Some(p) = param(t) {
-                if body.get(i + 1).is_some_and(|n| n.is("##")) {
+                if body.get(i + 1).is_some_and(|n| n.is_paste()) {
                     if args[p].is_empty() {
                         // An empty argument before `##`: the right side stays.
                         match body.get(i + 2) {
@@ -2318,7 +2369,7 @@ impl Preprocessor {
             }
         };
         let file = self.map.add(shown, path, text.clone());
-        let tokens = Rc::new(tokenize(&text, file));
+        let tokens = Rc::new(tokenize(&text, file, self.syntax));
         let guard = include_guard(&tokens);
         self.cache.insert(key, Cached { file, tokens: tokens.clone(), guard });
         self.push_file(file, tokens, dir);
@@ -2512,7 +2563,7 @@ fn contract_pragma(line: &[Token]) -> Option<Option<FpContract>> {
 
 /// The macro that guards a whole file, if it has the usual shape.
 fn include_guard(tokens: &[Token]) -> Option<Rc<str>> {
-    let dir = |i: usize, name: &str| tokens.get(i).is_some_and(|t| t.bol && t.is("#")) && tokens[i + 1].is(name);
+    let dir = |i: usize, name: &str| tokens.get(i).is_some_and(|t| t.bol && t.is_hash()) && tokens[i + 1].is(name);
     if !dir(0, "ifndef") || tokens.len() < 6 {
         return None;
     }
@@ -2523,7 +2574,7 @@ fn include_guard(tokens: &[Token]) -> Option<Rc<str>> {
     let mut depth = 0;
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].bol && tokens[i].is("#") && i + 1 < tokens.len() {
+        if tokens[i].bol && tokens[i].is_hash() && i + 1 < tokens.len() {
             match &*tokens[i + 1].text {
                 "if" | "ifdef" | "ifndef" => depth += 1,
                 "endif" => {

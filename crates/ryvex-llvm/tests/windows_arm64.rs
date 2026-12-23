@@ -70,7 +70,7 @@ const MSVC: &str = "aarch64-pc-windows-msvc";
 const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
 
 /// The programs of `tests/c` of ryvex-c that are not built for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 11] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 13] = [
     ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("int128_arith.c", "the program of clang divides __int128 with compiler-rt, which msvcrt.dll does not have"),
@@ -82,12 +82,19 @@ const NOT_FOR_WINDOWS: [(&str, &str); 11] = [
     ("vectors.c", "clang's IR has vectors the importer refuses: of 64 bytes as arguments, of i1 in memory"),
     ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("vla_jumps.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+    ("vla_labels.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+    ("vla_sizeof.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
 
 /// What the importer refuses of these programs: the file, the level, and
 /// what it says. Without optimization clang multiplies two `long long`
-/// with a check of overflow in 65 bits.
-const REFUSED: [(&str, &str, &str); 1] = [("builtins.c", "-O0", "i65")];
+/// with a check of overflow in 65 bits. A label as a value is the address
+/// of a block in its IR.
+const REFUSED: [(&str, &str, &str); 3] = [
+    ("builtins.c", "-O0", "i65"),
+    ("label_values.c", "-O0", "BlockAddress"),
+    ("label_values.c", "-O2", "BlockAddress"),
+];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
 /// own.

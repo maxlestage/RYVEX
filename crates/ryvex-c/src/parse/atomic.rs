@@ -59,7 +59,7 @@ impl Parser {
             Type::Array(..) | Type::Vla(..) => refused("array type"),
             Type::Func(_) => refused("function type"),
             t if !self.types.is_complete(t) => refused("incomplete type"),
-            Type::Int(IntKind::BitInt(_), _) => refused("integer type"),
+            Type::Int(IntKind::BitInt(_), _, _) => refused("integer type"),
             Type::Record(_) | Type::Vector(..) => {
                 err(loc, format!("an _Atomic structure, union or vector is not supported ('{name}')"))
             }
@@ -127,7 +127,7 @@ impl Parser {
             return bad("an _Atomic type");
         }
         let v = to.value();
-        let number = v.is_scalar() && !matches!(v, Type::Int(IntKind::BitInt(_), _));
+        let number = v.is_scalar() && !matches!(v, Type::Int(IntKind::BitInt(_), _, _));
         if !number && (scalar || !v.is_record() || !self.types.is_complete(v)) {
             return bad(if scalar { "an integer, a float or a pointer" } else { "a complete type" });
         }
@@ -145,7 +145,7 @@ impl Parser {
         let loc = p.loc;
         let p = self.rvalue(p);
         let of_type = |to: &Type| {
-            self.types.compatible(to, ty)
+            self.types.compatible_loosely(to, ty)
                 || to.is_integer() && ty.is_integer() && self.types.size(to) == self.types.size(ty)
                 || to.is_pointer() && ty.is_pointer()
         };
@@ -274,7 +274,7 @@ impl Parser {
                 return err(p.loc, format!("the first argument of {name} must be a pointer"));
             }
             let byte = Type::char_type(false);
-            let to = Type::ptr_to(byte.clone(), p.ty.points_to_volatile());
+            let to = Type::ptr_to(byte.clone(), p.ty.pointee_cv());
             let object = self.deref(self.cast(p, &to), loc)?;
             let e = if base == "clear" {
                 let zero = Expr::int(0, byte, loc);

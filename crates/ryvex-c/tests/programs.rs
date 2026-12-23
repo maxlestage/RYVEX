@@ -24,9 +24,10 @@
 //! The programs are those of `tests/c` and `tests/real`, and those of
 //! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
 //! from left to right): clang is their reference. Those of `tests/c23` are
-//! read as C23 (`-std=c23`), with clang's as their reference; on x86-64
-//! they are compared with GCC's too where it compiles them (`-std=c2x`:
-//! GCC 13 has no `_BitInt`, `#embed` nor `<stdckdint.h>`).
+//! read as C23 (`-std=c23`), those of `tests/c89` as C89 (`-std=gnu89`),
+//! with clang's as their reference; on x86-64 those of C23 are compared
+//! with GCC's too where it compiles them (`-std=c2x`: GCC 13 has no
+//! `_BitInt`, `#embed` nor `<stdckdint.h>`).
 //!
 //! `RYVEX_C_ONLY=name` runs only the programs whose file name contains
 //! `name`.
@@ -147,6 +148,7 @@ fn programs() -> Vec<Program> {
         (root.join("tests/c"), "", "cc", "gnu17"),
         (root.join("tests/real"), "real-", "cc", "gnu17"),
         (root.join("tests/c23"), "c23-", "clang", "c23"),
+        (root.join("tests/c89"), "c89-", "clang", "gnu89"),
         (root.join("../ryvex-llvm/tests/c"), "llvm-", "clang", "gnu17"),
     ];
     for (dir, prefix, reference, std) in dirs {
@@ -181,6 +183,9 @@ fn reference(p: &Program, dir: &TempDir) -> Result<Outcome, String> {
 /// The options of ryvex-c for a program: its edition of C.
 fn options(p: &Program, arch: Arch, level: Level) -> Options {
     let mut o = Options::new(arch, level);
+    if p.std == "gnu89" {
+        o.standard = ryvex_c::Standard::C89;
+    }
     if p.std == "c23" {
         o.standard = ryvex_c::Standard::C23;
     }

@@ -37,7 +37,10 @@
 //!   are calls the optimizer neither removes, merges nor moves across the
 //!   accesses of memory around them;
 //! - where `#pragma STDC FENV_ACCESS` is `ON`, the operations on floats are
-//!   those of the program, none computed by the compiler.
+//!   those of the program, none computed by the compiler;
+//! - a local declared without a value in a loop, or after a label, keeps
+//!   nothing from one turn to the next, so no phi carries it; one whose
+//!   address is taken is written by the program only.
 
 use ryvex_c::{Arch, FpContract, Level, Options};
 use ryvex_ir::{FmaOp, Function, Inst, Module, Value};
@@ -1110,4 +1113,78 @@ double last(void) { return 1.0 / 3.0; }
             assert_eq!((casts("narrow"), casts("exact")), (1, 0), "{what}");
         }
     }
+}
+
+/// The values the turns of a loop carry, and the constants stored.
+#[test]
+fn locals_without_a_value_begin_again() {
+    let src = "
+        int get(void);
+        void put(int), fill(int *);
+        void turns(void) { for (;;) { int x; if (get()) x = get(); if (get()) put(x); } }
+        void labels(void) { again:; int x; if (get()) x = get(); if (get()) put(x); goto again; }
+        void kept(void) { int x = 0; for (;;) { if (get()) x = get(); if (get()) put(x); } }
+        void taken(void) { for (;;) { int x; fill(&x); put(x); } }
+    ";
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O2);
+        let count = |name: &str, what: fn(&Inst) -> bool| {
+            let f = function(&m, name);
+            f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| what(f.inst(v))).count()
+        };
+        let phis = |name| count(name, |i| matches!(i, Inst::Phi(_)));
+        // `x` read or not, in one turn.
+        assert_eq!((phis("turns"), phis("labels")), (1, 1), "{}:\n{m}", arch.name());
+        assert_eq!(phis("kept"), 2, "{}:\n{m}", arch.name());
+        assert_eq!(count("taken", |i| matches!(i, Inst::Store(..))), 0, "{}:\n{m}", arch.name());
+    }
+}
+
+/// The qualifiers before a function type are of what it returns, which has
+/// none (C17 6.7.6.3p5), as GCC reads them: a pointer to such a function
+/// matches with and without them.
+#[test]
+fn qualifiers_of_a_result_are_not_of_the_function() {
+    let src = "const int g(int);
+        _Static_assert(_Generic(&g, const int (*)(int): 1, default: 0), \"\");
+        _Static_assert(_Generic(g, int (*)(int): 1, default: 0), \"\");
+        _Static_assert(__builtin_types_compatible_p(const int (int), int (int)), \"\");
+        _Static_assert(!__builtin_types_compatible_p(const int *(int), int *(int)), \"\");
+        int f(void) { return 0; }";
+    compile(src, Arch::X86_64, Level::O0);
+}
+
+/// The functions on `long double` of the C library of PowerPC64 take 128
+/// bits: where `long double` is a `double`, `__builtin_fmodl` calls `fmod`,
+/// and a function the program declares itself is the one it names.
+#[test]
+fn functions_on_a_long_double_of_64_bits_are_those_on_double() {
+    let src = "long double f(long double x, long double y) { return __builtin_fmodl(x, y); }";
+    let own = "long double fmodl(long double, long double);
+        long double f(long double x, long double y) { return __builtin_fmodl(x, y); }";
+    let calls = |src: &str, arch: Arch, name: &str| {
+        let text = compile(src, arch, Level::O0).to_string();
+        text.contains(&format!("@{name}("))
+    };
+    for arch in [Arch::Ppc64le, Arch::Ppc64] {
+        assert!(calls(src, arch, "fmod") && !calls(src, arch, "fmodl"), "{arch:?}");
+        assert!(calls(own, arch, "fmodl"), "{arch:?}");
+    }
+    assert!(calls(src, Arch::X86_64, "fmodl"));
+}
+
+/// A bit-field that ends a comma or a statement expression keeps the type of
+/// its member where nothing computes with it, as clang has it (GCC has types
+/// of the width of the bit-field), and is promoted where something does.
+#[test]
+fn bit_fields_keep_the_type_of_their_member() {
+    let src = "struct s { unsigned a : 3; unsigned long long w : 3; } s;
+        #define IS(e, t) _Static_assert(__builtin_types_compatible_p(__typeof__(e), t), #e)
+        void f(void) {
+            IS((0, s.a), unsigned); IS(({ s.a; }), unsigned); IS(({ s.w; }), unsigned long long);
+            IS((s.w, s.w), unsigned long long); IS(({ (0, s.w); }), unsigned long long);
+            IS((0, s.a) + 0, int); IS(+({ s.a; }), int); IS(({ s.w; }) - 1, int);
+            IS(1 ? ({ s.a; }) : s.a, int);
+        }";
+    compile(src, Arch::X86_64, Level::O0);
 }

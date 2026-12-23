@@ -70,7 +70,8 @@ fn arith_op(op: &str) -> Option<BinOp> {
 /// A wider one has the type of its member, and so has a `_BitInt` (C23
 /// 6.3.1.1p2). The value of an assignment to a bit-field, of `++` or `--`
 /// before one and of a comma that ends with one is promoted as it is, as
-/// with clang.
+/// with clang, and that of a statement expression, as with GCC; what is not
+/// computed with has the type of the member (`typeof((0, s.f))`).
 fn promoted_bit_field(e: &Expr) -> Option<Type> {
     let f = match &e.kind {
         ExprKind::Member(_, f) => f,
@@ -78,17 +79,27 @@ fn promoted_bit_field(e: &Expr) -> Option<Type> {
         | ExprKind::CompoundAssign(_, x, ..)
         | ExprKind::IncDec(true, _, x, _)
         | ExprKind::Comma(_, x) => return promoted_bit_field(x),
+        ExprKind::StmtExpr(stmts) => {
+            let Some(Stmt::Expr(x)) = stmts.last() else { return None };
+            return promoted_bit_field(x);
+        }
         _ => return None,
     };
-    let Type::Int(kind, signed) = &e.ty else { return None };
+    let Type::Int(kind, signed, _) = &e.ty else { return None };
     let (_, width) = f.bits?;
     let ty = match width {
         _ if *kind < IntKind::Int || matches!(kind, IntKind::BitInt(_)) => return None,
         0..32 => INT,
-        32 => Type::Int(IntKind::Int, *signed),
+        32 => Type::int(IntKind::Int, *signed),
         _ => return None,
     };
     (ty != e.ty).then_some(ty)
+}
+
+/// Whether a pointer is a null pointer constant (C17 6.3.2.3p3): an integer
+/// constant 0 cast to `void *`, without qualifiers.
+fn is_null_constant(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Int(0)) && matches!(&e.ty, Type::Ptr(t) if matches!(**t, Type::Void))
 }
 
 impl Parser {
@@ -106,12 +117,12 @@ impl Parser {
                 let (ty, loc) = ((**t).clone(), e.loc);
                 mk(ExprKind::Atomic(AtomicOp::Load, Some(bx(e)), vec![]), ty, loc)
             }
-            // The elements of a volatile array are volatile; those of an
+            // The elements of a const or volatile array are so; those of an
             // array declared with the name of a type aligned below its type
             // are pointed to as that name ([`Type::Aligned`]).
-            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile || !self.named_align_of(&e).is_none() => {
+            Type::Array(elem, _) | Type::Vla(elem, _) if e.cv() != Cv::NONE || !self.named_align_of(&e).is_none() => {
                 let below = self.types.named_below(elem, self.named_align_of(&e));
-                let ty = Type::ptr_to_aligned((**elem).clone(), e.volatile, below);
+                let ty = Type::ptr_to_aligned((**elem).clone(), e.cv(), below);
                 let loc = e.loc;
                 mk(ExprKind::Decay(bx(e)), ty, loc)
             }
@@ -124,10 +135,17 @@ impl Parser {
         }
     }
 
-    /// Converts a value to a type, folding constants.
+    /// As [`Parser::rvalue`], but a bit-field keeps the type of its member.
+    fn unpromoted(&self, e: Expr) -> Expr {
+        if promoted_bit_field(&e).is_some() { e } else { self.rvalue(e) }
+    }
+
+    /// Converts a value to a type, folding constants. Between two types that
+    /// only differ by `const` or by their enumerations, the value is the same
+    /// and has the type asked.
     pub(super) fn cast(&self, e: Expr, to: &Type) -> Expr {
         if &e.ty == to {
-            return e;
+            return Expr { ty: to.clone(), ..e };
         }
         if let ExprKind::Int(v) = e.kind
             && (to.is_integer() || to.is_pointer())
@@ -142,8 +160,8 @@ impl Parser {
         // A constant `float` made a `double`, or one rounded to a `float`,
         // as clang folds them (a NaN keeps its sign).
         if let ExprKind::Float(f) = e.kind
-            && matches!(e.ty, Type::Float | DOUBLE)
-            && matches!(*to, Type::Float | DOUBLE)
+            && matches!(e.ty, Type::Float | Type::Double(false))
+            && matches!(*to, Type::Float | Type::Double(false))
         {
             let r = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { f as f32 as f64 };
             // Where the environment of floats is accessed, a rounding is
@@ -220,7 +238,7 @@ impl Parser {
             _ if self.long32() => IntKind::LongLong,
             _ => IntKind::Long,
         };
-        self.types.vector_of(Type::Int(kind, true), n)
+        self.types.vector_of(Type::int(kind, true), n)
     }
 
     /// An operand of an operation on vectors of type `vty`: a vector of its
@@ -329,6 +347,18 @@ impl Parser {
         }
     }
 
+    /// The evaluation of an expression only its type is asked of, when it
+    /// does something: C evaluates the operands of `sizeof` and `typeof`
+    /// whose type has a variable length.
+    pub(super) fn evaluated(&mut self, e: Expr) -> Option<Expr> {
+        if !super::fortify::has_side_effects(&e) {
+            return None;
+        }
+        let loc = e.loc;
+        let e = self.rvalue(e);
+        Some(mk(ExprKind::Cast(bx(e)), Type::Void, loc))
+    }
+
     /// Evaluates the sizes of the types read since `mark` before `e`.
     pub(super) fn with_sizes(&mut self, mark: usize, e: Expr) -> Expr {
         let sizes: Vec<Expr> = self.pending_sizes.drain(mark..).collect();
@@ -364,7 +394,7 @@ impl Parser {
             let loc = self.loc();
             self.pos += 1;
             let r = self.assign_expr()?;
-            let r = self.rvalue(r);
+            let r = self.unpromoted(r);
             let ty = r.ty.clone();
             e = mk(ExprKind::Comma(bx(e), bx(r)), ty, loc);
         }
@@ -461,15 +491,14 @@ impl Parser {
             common(&a.ty, &b.ty)
         } else if a.ty.is_void() || b.ty.is_void() {
             Type::Void
-        } else if a.ty.is_pointer() && b.ty.is_pointer() && self.is_nullptr_type(&a.ty) {
-            b.ty.clone()
-        } else if a.ty.is_pointer() && b.ty.is_pointer() && self.is_nullptr_type(&b.ty) {
-            a.ty.clone()
         } else if a.ty.is_pointer() && b.ty.is_pointer() {
-            match (a.ty.pointee(), b.ty.pointee()) {
-                (Some(x), _) if x.is_void() => a.ty.clone(),
-                (_, Some(y)) if y.is_void() => b.ty.clone(),
-                _ => a.ty.clone(),
+            // A null pointer constant takes the type of the other.
+            if self.is_nullptr_type(&a.ty) || is_null_constant(&a) {
+                b.ty.clone()
+            } else if self.is_nullptr_type(&b.ty) || is_null_constant(&b) {
+                a.ty.clone()
+            } else {
+                self.types.common_pointer(&a.ty, &b.ty)
             }
         } else if a.ty.is_pointer() && b.ty.is_integer() {
             a.ty.clone()
@@ -595,7 +624,7 @@ impl Parser {
         {
             return Expr::int(v, e.ty.clone(), e.loc);
         }
-        if matches!(e.ty, Type::Float | DOUBLE)
+        if matches!(e.ty, Type::Float | Type::Double(false))
             && !self.computed_at_run()
             && let ExprKind::Binary(op, a, b) = &e.kind
             && let (ExprKind::Float(x), ExprKind::Float(y)) = (&a.kind, &b.kind)
@@ -622,10 +651,10 @@ impl Parser {
         {
             let loc = self.loc();
             self.pos += 1;
-            let (ty, named) = self.named_type_name()?;
+            let (ty, quals) = self.qualified_type_name()?;
             self.expect(")")?;
             if self.is("{") {
-                let lit = self.compound_literal(ty, named, loc)?;
+                let lit = self.compound_literal(ty, quals, loc)?;
                 return self.postfix_ops(lit);
             }
             // A cast gives a value.
@@ -658,8 +687,14 @@ impl Parser {
                 }
                 return err(loc, format!("cannot cast '{}' to '{}'", self.types.name(&e.ty), self.types.name(&ty)));
             }
+            // A cast gives a value, not the object it reads; and `(void *)`
+            // makes a null pointer constant of an integer only.
+            let pointer = e.ty.is_pointer() && matches!(e.kind, ExprKind::Int(0)) && ty == Type::ptr(Type::Void);
+            if pointer || Self::is_lvalue(&e) && e.ty == ty {
+                return Ok(mk(ExprKind::Cast(bx(e)), ty, loc));
+            }
             let mut c = self.cast(e, &ty);
-            c.loc = loc;
+            (c.loc, c.constant) = (loc, false);
             Ok(c)
         }
     }
@@ -672,8 +707,9 @@ impl Parser {
     }
 
     /// A compound literal, from its braces: an object of the type `ty`,
-    /// aligned as the name of its type says (`named`).
-    fn compound_literal(&mut self, ty: Type, named: NamedAlign, loc: Loc) -> Result<Expr> {
+    /// qualified and aligned as its type name says (`quals`).
+    fn compound_literal(&mut self, ty: Type, quals: Quals, loc: Loc) -> Result<Expr> {
+        let named = quals.align;
         if ty.is_vla() {
             return err(loc, "a compound literal of variable length");
         }
@@ -688,27 +724,28 @@ impl Parser {
                 align: 1,
                 init: Some(init),
                 loc,
-                readonly: false,
-                volatile: false,
-                quals: Qualifiers::default(),
+                readonly: quals.constant,
+                volatile: quals.volatile,
+                quals: quals.chain(),
             });
             self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
             if !named.is_none() {
                 self.unit.named_aligns.insert(sym.clone(), named);
                 self.type_aligns.insert(sym.clone(), named);
             }
-            return Ok(mk(ExprKind::Global(sym), ty, loc));
+            return Ok(mk(ExprKind::Global(sym), ty, loc).qualified(quals.cv()));
         }
-        let id = self.add_local(".compound".into(), ty.clone(), 1, false, loc);
+        let id = self.add_local(".compound".into(), ty.clone(), 1, quals.volatile, loc);
         let (init, ty) = self.initializer(ty)?;
         self.check_extent(&init, &ty, loc)?;
         let local = &mut self.fctx().locals[id as usize];
         local.ty = ty.clone();
         local.named_align = named;
+        local.quals = quals.chain();
         if !named.is_none() {
             self.fctx().type_aligns.insert(id, named);
         }
-        Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc))
+        Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc).qualified(quals.cv()))
     }
 
     fn unary(&mut self) -> Result<Expr> {
@@ -726,12 +763,12 @@ impl Parser {
                         // cast gives none.
                         let at = self.loc();
                         self.pos += 1;
-                        let (ty, named) = self.named_type_name()?;
+                        let (ty, quals) = self.qualified_type_name()?;
                         self.expect(")")?;
                         if !self.is("{") {
                             return err(at, format!("the operand of '{}' is not a modifiable lvalue", t.text));
                         }
-                        let lit = self.compound_literal(ty, named, at)?;
+                        let lit = self.compound_literal(ty, quals, at)?;
                         self.postfix_ops(lit)?
                     } else {
                         self.unary()?
@@ -775,7 +812,9 @@ impl Parser {
                     let ty = promote(&e.ty);
                     let e = self.cast(e, &ty);
                     return Ok(match &*t.text {
-                        "+" => e,
+                        // A value, not the object it reads.
+                        "+" if Self::is_lvalue(&e) => mk(ExprKind::Cast(bx(e)), ty, loc),
+                        "+" => Expr { constant: false, ..e },
                         "-" => match e.kind {
                             ExprKind::Int(v) => {
                                 Expr::int(consteval::normalize(v.wrapping_neg(), &ty, &self.types), ty, loc)
@@ -807,7 +846,7 @@ impl Parser {
                     }
                     return Ok(mk(ExprKind::Unary(UnOp::LogNot, bx(e)), INT, loc));
                 }
-                "&&" => return err(loc, "labels as values are not supported"),
+                "&&" => return self.label_address(),
                 _ => {}
             }
         }
@@ -816,18 +855,19 @@ impl Parser {
                 "sizeof" => {
                     self.pos += 1;
                     let mark = self.pending_sizes.len();
+                    let mut operand = None;
                     let ty = if self.is("(") && self.type_start_at(1) {
                         self.pos += 1;
-                        let (ty, named) = self.named_type_name()?;
+                        let (ty, quals) = self.qualified_type_name()?;
                         self.expect(")")?;
                         if self.is("{") {
-                            let lit = self.compound_literal(ty, named, loc)?;
-                            self.postfix_ops(lit)?.ty
+                            let lit = self.compound_literal(ty, quals, loc)?;
+                            operand.insert(self.postfix_ops(lit)?).ty.clone()
                         } else {
                             ty
                         }
                     } else {
-                        self.unary()?.ty
+                        operand.insert(self.unary()?).ty.clone()
                     };
                     let size = match &ty {
                         Type::Void | Type::Func(_) => 1,
@@ -835,7 +875,12 @@ impl Parser {
                             return err(loc, format!("sizeof of an incomplete type '{}'", self.types.name(t)));
                         }
                         Type::Vla(..) => {
-                            let size = self.size_expr(&ty, loc);
+                            let mut size = self.size_expr(&ty, loc);
+                            // C evaluates the operand, which may compute the
+                            // size (a cast, a statement expression).
+                            if let Some(e) = operand.and_then(|e| self.evaluated(e)) {
+                                size = mk(ExprKind::Comma(bx(e), bx(size)), self.size_type(), loc);
+                            }
                             return Ok(self.with_sizes(mark, size));
                         }
                         t => self.types.size(t),
@@ -845,15 +890,18 @@ impl Parser {
                 }
                 "_Alignof" => {
                     self.pos += 1;
+                    let mark = self.pending_sizes.len();
                     let align = if self.is("(") && self.type_start_at(1) {
                         self.pos += 1;
-                        let (ty, named) = self.named_type_name()?;
+                        let (ty, quals) = self.qualified_type_name()?;
                         self.expect(")")?;
-                        self.types.named_align(&ty, named)
+                        self.types.named_align(&ty, quals.align)
                     } else {
                         let e = self.unary()?;
                         self.align_of_expr(&e)
                     };
+                    // Nothing of the operand is evaluated.
+                    self.pending_sizes.truncate(mark);
                     return Ok(Expr::int(align as u128, self.size_type(), loc));
                 }
                 _ => {}
@@ -877,7 +925,7 @@ impl Parser {
             _ => return None,
         };
         self.pos += 1;
-        Some(e)
+        Some(Expr { constant: true, ..e })
     }
 
     fn address_of(&self, e: Expr, loc: Loc) -> Result<Expr> {
@@ -892,7 +940,7 @@ impl Parser {
         // The address of an object declared with the name of a type aligned
         // below its type is a pointer to that name ([`Type::Aligned`]).
         let below = self.types.named_below(&e.ty, self.named_align_of(&e));
-        let ty = Type::ptr_to_aligned(e.ty.clone(), e.volatile, below);
+        let ty = Type::ptr_to_aligned(e.ty.clone(), e.cv(), below);
         // `&*p` is `p`.
         if let ExprKind::Deref(p) = e.kind {
             return Ok(self.cast(*p, &ty));
@@ -905,8 +953,8 @@ impl Parser {
         let Type::Ptr(to) = &e.ty else {
             return err(loc, format!("indirection of a '{}', not a pointer", self.types.name(&e.ty)));
         };
-        let (to, volatile) = (to.unqualified().clone(), e.ty.points_to_volatile());
-        Ok(Expr { volatile, ..mk(ExprKind::Deref(bx(e)), to, loc) })
+        let (to, cv) = (to.unqualified().clone(), e.ty.pointee_cv());
+        Ok(mk(ExprKind::Deref(bx(e)), to, loc).qualified(cv))
     }
 
     fn inc_dec(&self, e: Expr, prefix: bool, inc: bool, loc: Loc) -> Result<Expr> {
@@ -957,9 +1005,9 @@ impl Parser {
                     if !i.ty.is_integer() {
                         return err(i.loc, "the subscript of a vector is not an integer");
                     }
-                    let volatile = e.volatile;
-                    let to = Type::ptr_to(elem.clone(), volatile);
-                    let addr = mk(ExprKind::Addr(bx(e.clone())), Type::ptr_to(e.ty.clone(), volatile), loc);
+                    let cv = e.cv();
+                    let to = Type::ptr_to(elem.clone(), cv);
+                    let addr = mk(ExprKind::Addr(bx(e.clone())), Type::ptr_to(e.ty.clone(), cv), loc);
                     let first = mk(ExprKind::Cast(bx(addr)), to, loc);
                     let sum = self.binary_expr("+", first, i, loc)?;
                     e = self.deref(sum, loc)?;
@@ -997,8 +1045,8 @@ impl Parser {
                 };
                 for f in path {
                     let ty = f.ty.clone();
-                    let volatile = e.volatile || f.volatile;
-                    e = Expr { volatile, ..mk(ExprKind::Member(bx(e), f), ty, nloc) };
+                    let cv = e.cv().or(Cv { constant: f.quals.constant & 1 != 0, volatile: f.volatile });
+                    e = mk(ExprKind::Member(bx(e), f), ty, nloc).qualified(cv);
                 }
                 continue;
             }
@@ -1083,8 +1131,8 @@ impl Parser {
                 let ty = match t.text.as_bytes()[0] {
                     b'L' => self.wchar_type(),
                     // `char8_t` (C23).
-                    b'u' if t.text.starts_with("u8") => Type::Int(IntKind::Char, false),
-                    b'u' => Type::Int(IntKind::Short, false),
+                    b'u' if t.text.starts_with("u8") => Type::int(IntKind::Char, false),
+                    b'u' => Type::int(IntKind::Short, false),
                     b'U' => UINT,
                     _ => INT,
                 };
@@ -1103,11 +1151,14 @@ impl Parser {
                 // `char16_t` and `U"..."` of `char32_t`, both unsigned.
                 let parts = self.toks[self.pos..].iter().take_while(|t| t.kind == Kind::Str);
                 let wide = parts.clone().any(|t| t.text.starts_with('L'));
+                let utf8 = parts.clone().any(|t| t.text.starts_with("u8"));
                 let (bytes, elem) = self.string_literal()?;
                 let ety = match elem {
+                    // `char8_t` (C23).
+                    1 if utf8 && self.c23 => Type::char_type(false),
                     1 => self.char_type(),
                     _ if wide && self.types.size(&self.wchar_type()) == elem as u64 => self.wchar_type(),
-                    2 => Type::Int(IntKind::Short, false),
+                    2 => Type::int(IntKind::Short, false),
                     _ => UINT,
                 };
                 let n = bytes.len() as u64 / elem as u64;
@@ -1169,8 +1220,11 @@ impl Parser {
                             }
                             return err(loc, format!("'{name}' is a parameter of a prototype"));
                         }
-                        let volatile = self.fctx.as_ref().is_some_and(|f| f.locals[id as usize].volatile);
-                        Ok(Expr { volatile, ..mk(ExprKind::Local(id), ty, loc) })
+                        let cv = self.fctx.as_ref().map_or(Cv::NONE, |f| {
+                            let l = &f.locals[id as usize];
+                            Cv { constant: l.quals.constant & 1 != 0, volatile: l.volatile }
+                        });
+                        Ok(mk(ExprKind::Local(id), ty, loc).qualified(cv))
                     }
                     Some(Sym::Global(sym, ty)) => {
                         if let Some(attribute) = self.missing_of.get(&sym) {
@@ -1180,15 +1234,19 @@ impl Parser {
                             );
                         }
                         self.uses_symbol(&name, &sym);
-                        let volatile = self.globals.get(&sym).is_some_and(|g| self.unit.globals[g.index].volatile);
-                        Ok(Expr { volatile, ..mk(ExprKind::Global(sym), ty, loc) })
+                        let cv = self.globals.get(&sym).map_or(Cv::NONE, |g| {
+                            let g = &self.unit.globals[g.index];
+                            Cv { constant: g.quals.constant & 1 != 0, volatile: g.volatile }
+                        });
+                        Ok(mk(ExprKind::Global(sym), ty, loc).qualified(cv))
                     }
                     Some(Sym::Enum(v, ty)) => {
                         Ok(Expr::int(consteval::normalize(v as u64 as u128, &ty, &self.types), ty, loc))
                     }
                     Some(Sym::Typedef(..)) => err(loc, format!("unexpected type name '{name}'")),
                     Some(Sym::Arg(e)) => Ok(Expr { loc, ..e }),
-                    Some(Sym::Constexpr(_, value)) => Ok(Expr { loc, ..value }),
+                    // A value that `typeof` still sees as a `const` object.
+                    Some(Sym::Constexpr(_, value)) => Ok(Expr { loc, constant: true, ..value }),
                     None => self.builtin(&name, loc),
                 }
             }
@@ -1203,9 +1261,9 @@ impl Parser {
 
     /// `wchar_t`: 16 bits on Windows, a signed int on macOS; on Linux and
     /// FreeBSD, an int that AArch64 and ARMv7 make unsigned.
-    fn wchar_type(&self) -> Type {
+    pub(super) fn wchar_type(&self) -> Type {
         match (self.os, self.arch) {
-            (Os::Windows, _) => Type::Int(IntKind::Short, false),
+            (Os::Windows, _) => Type::int(IntKind::Short, false),
             (Os::Linux | Os::Freebsd(_), Arch::Aarch64 | Arch::Armv7) => UINT,
             _ => INT,
         }
@@ -1232,7 +1290,7 @@ impl Parser {
                 let message = format!("'{text}' needs a _BitInt of more than {most} bits, which is not supported");
                 return err(t.loc, message);
             }
-            let ty = Type::Int(IntKind::BitInt(n as u8), !unsigned);
+            let ty = Type::int(IntKind::BitInt(n as u8), !unsigned);
             return Ok(Expr::int(v, ty, t.loc));
         }
         if !is_float {
@@ -1251,7 +1309,7 @@ impl Parser {
                 // a constant that is not decimal.
                 let fits = |bits: u32, signed: bool| bits - signed as u32 == 64 || v >> (bits - signed as u32) == 0;
                 let candidates = [(IntKind::Int, 32, 0), (IntKind::Long32, 32, 1), (IntKind::LongLong, 64, 2)];
-                let mut ty = Type::Int(IntKind::LongLong, false);
+                let mut ty = Type::int(IntKind::LongLong, false);
                 'found: for (kind, bits, min_longs) in candidates {
                     if longs > min_longs {
                         continue;
@@ -1261,22 +1319,22 @@ impl Parser {
                             continue;
                         }
                         if fits(bits, signed) {
-                            ty = Type::Int(kind, signed);
+                            ty = Type::int(kind, signed);
                             break 'found;
                         }
                     }
                 }
                 ty
             } else if unsigned {
-                if longs == 0 && fits_uint { UINT } else { Type::Int(long_kind, false) }
+                if longs == 0 && fits_uint { UINT } else { Type::int(long_kind, false) }
             } else if longs == 0 && fits_int {
                 INT
             } else if longs == 0 && !decimal && fits_uint {
                 UINT
             } else if fits_long {
-                Type::Int(long_kind, true)
+                Type::int(long_kind, true)
             } else {
-                Type::Int(long_kind, false)
+                Type::int(long_kind, false)
             };
             return Ok(Expr::int(consteval::normalize(v as u128, &ty, &self.types), ty, t.loc));
         }
@@ -1357,11 +1415,26 @@ impl Parser {
         if self.fctx.is_none() {
             return err(loc, "a statement expression outside a function");
         }
+        // The sizes pending belong to the expression around this one, which
+        // computes them where it is, evaluated or not.
+        let sizes = std::mem::take(&mut self.pending_sizes);
+        let ctx = self.fctx();
+        ctx.statements += 1;
+        ctx.within.push(Within::Statements(ctx.statements));
         let Stmt::Block(mut stmts) = self.compound_stmt()? else { unreachable!("a block") };
+        self.fctx().within.pop();
+        self.pending_sizes = sizes;
         self.expect(")")?;
+        // The value is that of the last statement, labeled or not.
+        while let Some(Stmt::Label(_, inner, _)) = stmts.last_mut()
+            && !matches!(**inner, Stmt::Empty)
+        {
+            let inner = std::mem::replace(&mut **inner, Stmt::Empty);
+            stmts.push(inner);
+        }
         let ty = match stmts.last_mut() {
             Some(Stmt::Expr(e)) => {
-                let v = self.rvalue(e.clone());
+                let v = self.unpromoted(e.clone());
                 *e = v;
                 e.ty.clone()
             }
@@ -1374,19 +1447,34 @@ impl Parser {
         let loc = self.expect("_Generic")?;
         self.expect("(")?;
         let c = self.assign_expr()?;
-        let c = self.rvalue(c);
+        // A bit-field has the type it is declared with, as with clang.
+        let c = self.unpromoted(c);
         let mut chosen = None;
         let mut default = None;
+        let mut before: Vec<(Type, Cv)> = vec![];
         while self.eat(",") {
-            if self.eat("default") {
+            if self.is("default") {
+                if default.is_some() {
+                    return err(self.loc(), "two default associations in one _Generic");
+                }
+                self.pos += 1;
                 self.expect(":")?;
                 default = Some(self.assign_expr()?);
                 continue;
             }
-            let ty = self.type_name()?;
+            // A value has no qualifiers of its own: a type that has some
+            // is never that of one.
+            let at = self.loc();
+            let (ty, quals) = self.qualified_type_name()?;
+            if before.iter().any(|(t, cv)| *cv == quals.cv() && self.types.compatible(t, &ty)) {
+                let name = self.types.name(&ty);
+                return err(at, format!("two associations of _Generic have compatible types, the second '{name}'"));
+            }
+            before.push((ty.clone(), quals.cv()));
+            let of_value = quals.cv() == Cv::NONE && !quals.restrict;
             self.expect(":")?;
             let e = self.assign_expr()?;
-            if chosen.is_none() && self.types.compatible(&ty, &c.ty) {
+            if chosen.is_none() && of_value && self.types.compatible(&ty, &c.ty) {
                 chosen = Some(e);
             }
         }
@@ -1407,7 +1495,9 @@ impl Parser {
                 let n = bytes.len() as u64;
                 self.unit.strings.push(StrLit { bytes, elem: 1 });
                 let id = self.unit.strings.len() as u32 - 1;
-                return Ok(mk(ExprKind::Str(id), Type::Array(Rc::new(self.char_type()), Some(n)), loc));
+                let name = mk(ExprKind::Str(id), Type::Array(Rc::new(self.char_type()), Some(n)), loc);
+                // `static const char __func__[]`.
+                return Ok(Expr { constant: true, ..name });
             }
             "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_copy" | "__builtin_va_arg" => {
                 self.expect("(")?;
@@ -1433,6 +1523,7 @@ impl Parser {
                     }
                     _ => {
                         self.expect(",")?;
+                        let mark = self.pending_sizes.len();
                         let ty = self.type_name()?.value().clone();
                         let record = ty.is_record() && self.types.is_complete(&ty);
                         if !ty.is_scalar() && !record && !ty.is_vector() {
@@ -1446,7 +1537,8 @@ impl Parser {
                         if let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types)) {
                             return err(loc, format!("va_arg of {what} is not supported"));
                         }
-                        mk(ExprKind::VaArg(bx(ap)), ty, loc)
+                        let e = mk(ExprKind::VaArg(bx(ap)), ty, loc);
+                        self.with_sizes(mark, e)
                     }
                 };
                 self.expect(")")?;
@@ -1534,18 +1626,26 @@ impl Parser {
             }
             "__builtin_expect" | "__builtin_expect_with_probability" => {
                 self.expect("(")?;
+                // `long __builtin_expect(long, long)`: the value, converted.
+                let long = Type::int(self.long_kind(), true);
                 let e = self.assign_expr()?;
+                let mut e = self.assign_conv(e, &long, "argument passing")?;
                 while self.eat(",") {
-                    self.assign_expr()?;
+                    let expected = self.assign_expr()?;
+                    if consteval::eval(&expected, &self.types).is_none() {
+                        e = mk(ExprKind::Comma(bx(self.rvalue(expected)), bx(e)), long.clone(), loc);
+                    }
                 }
                 self.expect(")")?;
-                return Ok(self.rvalue(e));
+                return Ok(e);
             }
             "__builtin_types_compatible_p" => {
                 self.expect("(")?;
+                let mark = self.pending_sizes.len();
                 let a = self.type_name()?;
                 self.expect(",")?;
                 let b = self.type_name()?;
+                self.pending_sizes.truncate(mark);
                 self.expect(")")?;
                 return Ok(Expr::int(self.types.compatible(&a, &b) as u128, INT, loc));
             }
@@ -1555,7 +1655,7 @@ impl Parser {
                 self.expect(")")?;
                 return Ok(self.constant_p(e, loc));
             }
-            "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
+            "__builtin_unreachable" | "__builtin_trap" => {
                 self.expect("(")?;
                 self.expect(")")?;
                 return Ok(mk(ExprKind::Trap, Type::Void, loc));
@@ -1615,9 +1715,12 @@ impl Parser {
                 self.expect(")")?;
                 return Ok(mk(ExprKind::SysWrite(args), LONG, loc));
             }
-            "__builtin_alloca" | "__builtin_alloca_with_align" => {
+            "__builtin_alloca"
+            | "__builtin_alloca_uninitialized"
+            | "__builtin_alloca_with_align"
+            | "__builtin_alloca_with_align_uninitialized" => {
                 self.expect("(")?;
-                return self.alloca(name.ends_with("align"), loc);
+                return self.alloca(name.contains("with_align"), loc);
             }
             "alloca" if self.is("(") => {
                 self.pos += 1;
@@ -1641,78 +1744,20 @@ impl Parser {
         if let Some(e) = self.atomic_builtin(name, loc)? {
             return Ok(e);
         }
-        if let Some(base) = name.strip_prefix("__builtin_")
-            && let Some(Sym::Global(sym, ty)) = self.lookup(base).cloned()
-            && ty.is_func()
-        {
-            return Ok(mk(ExprKind::Global(sym), ty, loc));
+        if let Some(e) = self.other_builtin(name, loc)? {
+            return Ok(e);
         }
-        // The functions of the C library that a compiler knows with no
-        // declaration (the headers of bionic call `__builtin_memmove` where
-        // `<string.h>` is not included): declared as C89 would, without a
-        // prototype, which the one of a header completes.
+        // A function of the C library, by the name of the builtin.
         if let Some(base) = name.strip_prefix("__builtin_")
-            && self.is("(")
+            && let Some(e) = self.library_function(base, loc)
         {
-            if let Some(e) = self.library_function(base, loc)? {
-                return Ok(e);
+            if !self.is("(") {
+                return err(loc, "builtin functions must be directly called");
             }
-            // The square roots, the roundings, `copysign`, `fmin`, `fmax`
-            // and `fma`, with their prototype of <math.h>: computed in place
-            // (see [`crate::sqrt`] and [`crate::rounding`]).
-            let math = |f: &str| {
-                matches!(
-                    f,
-                    "sqrt"
-                        | "floor"
-                        | "ceil"
-                        | "trunc"
-                        | "rint"
-                        | "nearbyint"
-                        | "round"
-                        | "roundeven"
-                        | "copysign"
-                        | "fmin"
-                        | "fmax"
-                        | "fma"
-                )
-            };
-            let t = if math(base) {
-                Some(DOUBLE)
-            } else if base.strip_suffix('f').is_some_and(math) {
-                Some(Type::Float)
-            } else if base.strip_suffix('l').is_some_and(math) {
-                Some(Type::Double(true))
-            } else {
-                None
-            };
-            if let Some(t) = t {
-                let two = ["copysign", "fmin", "fmax"].iter().any(|f| base.starts_with(f));
-                let three = matches!(base, "fma" | "fmaf" | "fmal");
-                let params = vec![
-                    t.clone();
-                    if three {
-                        3
-                    } else if two {
-                        2
-                    } else {
-                        1
-                    }
-                ];
-                let f = Rc::new(FuncType { ret: t, params, variadic: false, prototyped: true });
-                let name: Rc<str> = base.into();
-                self.declare_function(&name, &name, f.clone(), loc)?;
-                return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
-            }
+            return Ok(e);
         }
         if self.is("(") && !name.starts_with("__builtin_") && !self.c23 {
-            // An implicit declaration, as C89 has it and GCC up to 13
-            // accepts it: `extern int name();`, for the rest of the unit.
-            // C23 has none, as with clang.
-            let f = Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false });
-            let name: Rc<str> = name.into();
-            self.declare_function(&name, &name, f.clone(), loc)?;
-            return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
+            return self.implicit_function(name, loc);
         }
         if self.is("(") {
             return err(loc, format!("call to undeclared function '{name}'"));
@@ -1773,17 +1818,17 @@ impl Parser {
         ] {
             if let Some(kind) = int_suffix(base, f) {
                 let signed = op == Builtin::Ffs;
-                found = Some((op, vec![Type::Int(kind, !signed)], INT));
+                found = Some((op, vec![Type::int(kind, !signed)], INT));
             }
         }
         if let Some(bits) = base.strip_prefix("bswap") {
             let kind = match bits {
                 "16" => IntKind::Short,
                 "32" => IntKind::Int,
-                "64" => IntKind::Long,
+                "64" => self.int64_kind(),
                 _ => return Ok(None),
             };
-            let t = Type::Int(kind, false);
+            let t = Type::int(kind, false);
             found = Some((Builtin::Bswap, vec![t.clone()], t));
         }
         match base {

@@ -4,7 +4,9 @@
 //! and the white space before it.
 //!
 //! Lines joined by a backslash are joined before anything else; comments are
-//! white space. The lexer never fails: a stray character, or a quote that is
+//! white space. The digraphs (`<:` for `[`) keep their spelling, which `#`
+//! shows, up to the parser ([`undigraph`]); the trigraphs (`??=` for `#`)
+//! are replaced first, where the edition of C has them ([`Syntax`]). The lexer never fails: a stray character, or a quote that is
 //! not closed, becomes a token of its own, which the parser rejects if it
 //! ever sees it (a skipped `#if 0` block may hold anything).
 
@@ -47,15 +49,66 @@ impl Token {
         &*self.text == s && matches!(self.kind, Kind::Punct | Kind::Ident)
     }
 
+    /// The `#` of a directive or of a macro, or its digraph `%:`.
+    pub fn is_hash(&self) -> bool {
+        self.is("#") || self.is("%:")
+    }
+
+    /// The `##` of a macro, or its digraph `%:%:`.
+    pub fn is_paste(&self) -> bool {
+        self.is("##") || self.is("%:%:")
+    }
+
     pub fn eof(loc: Loc) -> Token {
         Token { kind: Kind::Eof, text: "".into(), loc, bol: true, space: false, hide: None }
     }
 }
 
-const PUNCTS: [&str; 24] = [
+const PUNCTS: [&str; 23] = [
     "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=",
-    "-=", "&=", "^=", "|=", "##", "%:",
+    "-=", "&=", "^=", "|=", "##",
 ];
+
+/// The digraphs, the longest first, and what each stands for.
+const DIGRAPHS: [(&str, &str); 6] = [("%:%:", "##"), ("%:", "#"), ("<:", "["), (":>", "]"), ("<%", "{"), ("%>", "}")];
+
+/// What the lexer reads otherwise in some editions of C, as clang does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Syntax {
+    /// `??=`, `??(`, `??/`... stand for `#`, `[`, `\\`... everywhere, in
+    /// strings too: in the editions of ISO before C23.
+    pub trigraphs: bool,
+    /// `<:`, `:>`, `<%`, `%>`, `%:` and `%:%:` stand for `[`, `]`, `{`, `}`,
+    /// `#` and `##`: in all but the C89 of ISO.
+    pub digraphs: bool,
+    /// `//` starts a comment whatever follows. In the C89 and C94 of ISO,
+    /// which have no such comment, it starts one but before a `*`, so that
+    /// `a //* b */ c` divides, as there.
+    pub line_comments: bool,
+}
+
+impl Default for Syntax {
+    fn default() -> Syntax {
+        Syntax { trigraphs: false, digraphs: true, line_comments: true }
+    }
+}
+
+/// The byte the trigraph `text` starts with stands for.
+fn trigraph(text: &[u8]) -> Option<u8> {
+    let [b'?', b'?', c, ..] = text else { return None };
+    let at = b"=/'()!<>-".iter().position(|x| x == c)?;
+    Some(b"#\\^[]|{}~"[at])
+}
+
+/// The tokens the preprocessor gives, as the parser reads them: the
+/// digraphs as what they stand for.
+pub fn undigraph(tokens: &mut [Token]) {
+    for t in tokens.iter_mut().filter(|t| t.kind == Kind::Punct && t.text.len() > 1) {
+        if let Some((_, plain)) = DIGRAPHS.iter().find(|(d, _)| **d == *t.text) {
+            t.text = (*plain).into();
+        }
+    }
+}
 
 pub fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
@@ -81,7 +134,7 @@ pub fn is_ident_char(c: u8) -> bool {
 
 /// Splits a text into tokens. `file` is the index of the file in the source
 /// map; every token gets its line and column.
-pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
+pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
     // Join the lines ended by a backslash, keeping the place of each byte.
     let raw = text.as_bytes();
     let mut src = Vec::with_capacity(raw.len());
@@ -90,9 +143,10 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
     let (mut line, mut col) = (1u32, 1u32);
     let mut i = 0;
     while i < raw.len() {
-        let c = raw[i];
+        let three = if syntax.trigraphs { trigraph(&raw[i..]) } else { None };
+        let (c, len) = three.map_or((raw[i], 1), |c| (c, 3));
         if c == b'\\' {
-            let mut j = i + 1;
+            let mut j = i + len;
             while j < raw.len() && (raw[j] == b' ' || raw[j] == b'\t') {
                 j += 1;
             }
@@ -117,9 +171,9 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
             line += 1;
             col = 1;
         } else {
-            col += 1;
+            col += len as u32;
         }
-        i += 1;
+        i += len;
     }
     lines.push(line);
     cols.push(col);
@@ -142,7 +196,7 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
             i += 1;
             continue;
         }
-        if c == b'/' && i + 1 < n && src[i + 1] == b'/' {
+        if c == b'/' && i + 1 < n && src[i + 1] == b'/' && (syntax.line_comments || src.get(i + 2) != Some(&b'*')) {
             while i < n && src[i] != b'\n' {
                 i += 1;
             }
@@ -211,6 +265,11 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
                 i += 1;
             }
             kind = Kind::Ident;
+        } else if let Some((d, _)) =
+            DIGRAPHS.iter().find(|(d, _)| syntax.digraphs && src[i..].starts_with(d.as_bytes()))
+        {
+            i += d.len();
+            kind = Kind::Punct;
         } else if let Some(p) = PUNCTS.iter().find(|p| src[i..].starts_with(p.as_bytes())) {
             i += p.len();
             kind = Kind::Punct;
@@ -225,10 +284,7 @@ pub fn tokenize(text: &str, file: u32) -> Vec<Token> {
             }
             kind = Kind::Other;
         }
-        let mut text: Rc<str> = String::from_utf8_lossy(&src[start..i]).into();
-        if &*text == "%:" {
-            text = "#".into();
-        }
+        let text: Rc<str> = String::from_utf8_lossy(&src[start..i]).into();
         out.push(Token { kind, text, loc: Loc { file, line: lines[start], col: cols[start] }, bol, space, hide: None });
         bol = false;
         space = false;
@@ -241,7 +297,7 @@ mod tests {
     use super::*;
 
     fn texts(s: &str) -> Vec<String> {
-        tokenize(s, 0).iter().map(|t| t.text.to_string()).collect()
+        tokenize(s, 0, Syntax::default()).iter().map(|t| t.text.to_string()).collect()
     }
 
     #[test]
@@ -250,14 +306,14 @@ mod tests {
             texts("a+=b->c...1.5e+3f 'x' L\"s\\\"t\""),
             ["a", "+=", "b", "->", "c", "...", "1.5e+3f", "'x'", "L\"s\\\"t\""]
         );
-        let t = tokenize("int\n  x; /* c\n */ y // z\n", 0);
+        let t = tokenize("int\n  x; /* c\n */ y // z\n", 0, Syntax::default());
         assert_eq!((t[1].loc.line, t[1].loc.col, t[1].bol), (2, 3, true));
         assert_eq!((t[3].text.as_ref(), t[3].loc.line, t[3].bol, t[3].space), ("y", 3, false, true));
     }
 
     #[test]
     fn spliced_lines() {
-        let t = tokenize("#define A 1 \\\n + 2\nA", 0);
+        let t = tokenize("#define A 1 \\\n + 2\nA", 0, Syntax::default());
         assert_eq!(t.iter().map(|t| t.text.to_string()).collect::<Vec<_>>(), ["#", "define", "A", "1", "+", "2", "A"]);
         assert!(!t[4].bol);
         assert!(t[6].bol);
@@ -270,7 +326,36 @@ mod tests {
     }
 
     #[test]
+    fn digraphs_and_trigraphs() {
+        let with = |s: &str, syntax| -> Vec<String> {
+            let mut t = tokenize(s, 0, syntax);
+            undigraph(&mut t);
+            t.iter().map(|t| t.text.to_string()).collect()
+        };
+        let gnu = Syntax::default();
+        assert_eq!(with("a<:1:> <%%> %:%: %:%d", gnu), ["a", "[", "1", "]", "{", "}", "##", "#", "%", "d"]);
+        assert_eq!(tokenize("%:%:", 0, gnu)[0].text.as_ref(), "%:%:");
+        assert_eq!(with("a<:1", Syntax { digraphs: false, ..gnu }), ["a", "<", ":", "1"]);
+        assert_eq!(with("\"??=\" ??(", gnu), ["\"??=\"", "?", "?", "("]);
+        let iso = Syntax { trigraphs: true, ..gnu };
+        assert_eq!(with("\"??=??/n???)\" ??(", iso), ["\"#\\n?]\"", "["]);
+        // `??/` joins two lines, in a comment too; the places are those of
+        // the source.
+        let t = tokenize("a ??/\nb // c ??/\nd\n??( e", 0, iso);
+        assert_eq!(t.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["a", "b", "[", "e"]);
+        assert_eq!((t[3].loc.line, t[3].loc.col), (4, 5));
+    }
+
+    #[test]
+    fn line_comments_of_c89() {
+        assert_eq!(texts("8 //* a */ 2\n; // b"), ["8", ";"]);
+        let old = Syntax { line_comments: false, ..Syntax::default() };
+        let t = tokenize("8 //* a */ 2\n; // b", 0, old);
+        assert_eq!(t.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["8", "/", "2", ";"]);
+    }
+
+    #[test]
     fn unclosed_quote_is_a_token() {
-        assert_eq!(tokenize("it's", 0)[1].kind, Kind::Other);
+        assert_eq!(tokenize("it's", 0, Syntax::default())[1].kind, Kind::Other);
     }
 }

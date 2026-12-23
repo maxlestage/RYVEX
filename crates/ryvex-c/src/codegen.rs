@@ -141,7 +141,7 @@ pub struct Lines {
 pub fn frame_holds(types: &Types, ty: &Type) -> Holds {
     match ty {
         Type::Array(elem, _) => {
-            let bytes = matches!(**elem, Type::Int(crate::types::IntKind::Bool | crate::types::IntKind::Char, _));
+            let bytes = matches!(**elem, Type::Int(crate::types::IntKind::Bool | crate::types::IntKind::Char, _, _));
             if bytes && types.size(ty) >= 8 { Holds::Buffers } else { Holds::Arrays }
         }
         Type::Vla(..) => Holds::Buffers,
@@ -673,21 +673,26 @@ struct FnGen<'a> {
     func: Function,
     cur: Block,
     locals: Vec<Value>,
+    /// The locals declared without a value where the code may pass several
+    /// times: the slot, the block, and the instruction before the
+    /// declaration ([`FnGen::begin_locals`]).
+    begun: Vec<(Value, Block, Option<Value>)>,
     breaks: Vec<Block>,
     conts: Vec<Block>,
     /// The stack pointer before each array of variable length whose scope
     /// the current statement is in, outermost first: what a jump out of the
     /// scope of some of them gives the stack back to.
     vlas: Vec<Value>,
-    /// How many of these arrays each label is in the scope of. Empty when
-    /// the function declares none, or has no label.
-    label_vlas: HashMap<Rc<str>, usize>,
-    /// The same for the end of each loop and `switch` around the statement
-    /// (`break`), and for the next turn of each loop (`continue`).
+    /// How many of these arrays are in scope at the end of each loop and
+    /// `switch` around the statement (`break`), and at the next turn of
+    /// each loop (`continue`).
     break_vlas: Vec<usize>,
     cont_vlas: Vec<usize>,
     switches: Vec<(Vec<Block>, Option<Block>)>,
     labels: HashMap<Rc<str>, Block>,
+    /// The switch the `goto *e` of the same scopes share ([`Label::number`]):
+    /// its block, and the slot of the number it reads.
+    dispatches: Vec<(Vec<Within>, Block, Value)>,
     sret: Option<Value>,
     ret_class: Class,
     va: Option<VaSave>,
@@ -696,6 +701,9 @@ struct FnGen<'a> {
     /// those of the registers saved right below those of the stack: where
     /// `va_start` points.
     va_words: Option<Value>,
+    /// The bytes right below its arguments on the stack where the function
+    /// saves those words ([`abi::Words::below`]).
+    below: u32,
     /// A function with variable arguments whose `va_list` is not a
     /// pointer: the address of its arguments on the stack
     /// ([`Inst::StackArgs`]).
@@ -838,18 +846,20 @@ impl<'a> FnGen<'a> {
             func: Function::new(def.name.to_string(), vec![], None),
             cur: Block(0),
             locals: vec![],
+            begun: vec![],
             breaks: vec![],
             conts: vec![],
             vlas: vec![],
-            label_vlas: HashMap::new(),
             break_vlas: vec![],
             cont_vlas: vec![],
             switches: vec![],
             labels: HashMap::new(),
+            dispatches: vec![],
             sret: None,
             ret_class: Class::Ignore,
             va: None,
             va_words: None,
+            below: 0,
             in_stack: None,
             extra_data: vec![],
             variadic: BTreeMap::new(),
@@ -1475,7 +1485,7 @@ impl<'a> FnGen<'a> {
     /// ([`crate::types::IntKind::BitInt`]), extended again from its bits:
     /// by its sign, or with zeros; any other value as it is.
     fn bitint(&mut self, v: Value, ty: &Type) -> Value {
-        let Type::Int(IntKind::BitInt(n), signed) = *ty else { return v };
+        let Type::Int(IntKind::BitInt(n), signed, _) = *ty else { return v };
         let t = vt(ty);
         let bits = t.bits();
         if u32::from(n) >= bits {
@@ -1494,7 +1504,7 @@ impl<'a> FnGen<'a> {
     /// [`FnGen::bitint`] of the two words of an integer of more than 64
     /// bits.
     fn bitint_wide(&mut self, p: Pair, ty: &Type) -> Pair {
-        let Type::Int(IntKind::BitInt(n @ 65..128), signed) = *ty else { return p };
+        let Type::Int(IntKind::BitInt(n @ 65..128), signed, _) = *ty else { return p };
         let by = self.iconst(T::I64, i64::from(128 - n));
         let up = self.bin(IrBin::Shl, p.hi, by);
         Pair::new(p.lo, self.bin(if signed { IrBin::AShr } else { IrBin::LShr }, up, by))
@@ -2439,6 +2449,7 @@ impl<'a> FnGen<'a> {
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
+        self.func.code_align = self.unit.code_aligns.get(&def.name).copied().unwrap_or(0);
         self.func.ret = sig.ir_ret;
         self.func.extra_rets = sig.extra_rets.clone();
         // Every local gets its slot first; parameters passed by address use
@@ -2574,6 +2585,7 @@ impl<'a> FnGen<'a> {
                 // The words of the registers right below the arguments on
                 // the stack, as the convention keeps them.
                 let args = self.push(Inst::StackArgs(w.below), Some(T::Ptr));
+                self.below = w.below;
                 let size = i64::from(w.word.bytes());
                 for (k, &v) in received[w.first..w.first + w.count].iter().enumerate() {
                     self.store(v, args, i64::from(w.start) + size * k as i64);
@@ -2583,9 +2595,6 @@ impl<'a> FnGen<'a> {
         }
         let body = self.new_block();
         self.jump_from_entry(body);
-        if def.locals.iter().any(|l| l.ty.is_vla()) {
-            self.find_labels(&def.body, &mut 0);
-        }
         // The outermost compound statement is the scope of the parameters.
         match &def.body {
             Stmt::Block(stmts) => self.block(stmts)?,
@@ -2593,7 +2602,53 @@ impl<'a> FnGen<'a> {
         }
         // Falling off the end: main gives 0, others an unspecified value.
         self.default_return();
+        self.begin_locals();
         Ok(())
+    }
+
+    /// Each time the code passes by the declaration of a local, the local
+    /// begins again, without a value (C17 6.2.4p6). Where it may pass
+    /// several times, a scalar without an initializer is made zero there, if
+    /// it has only loads and stores: once the optimizer has it in registers,
+    /// what one turn of a loop left in it does not live to the next, nor
+    /// through the jumps of an interpreter, whose instructions each have
+    /// variables of their own. One whose address is taken is left alone: it
+    /// stays in memory, where the zero would cost a store.
+    fn begin_locals(&mut self) {
+        if self.begun.is_empty() {
+            return;
+        }
+        // The type each of these slots is read and written with, or none
+        // for one used otherwise, or as several types.
+        let mut types: HashMap<Value, Option<Option<T>>> = self.begun.iter().map(|b| (b.0, None)).collect();
+        for &v in self.func.blocks.iter().flat_map(|b| &b.insts) {
+            let mut access = |slot: Value, ty: Option<T>| {
+                if let Some(t) = types.get_mut(&slot) {
+                    *t = Some(if t.is_none_or(|t| t == ty) { ty } else { None });
+                }
+            };
+            match self.func.inst(v) {
+                Inst::Load(a, 0) => access(*a, self.func.ty(v)),
+                Inst::Store(x, a, 0) => {
+                    access(*a, self.func.ty(*x));
+                    access(*x, None);
+                }
+                Inst::Debug(..) => {}
+                inst => inst.for_each_arg(|a| access(a, None)),
+            }
+        }
+        for (slot, block, after) in std::mem::take(&mut self.begun) {
+            let zero = match types[&slot].flatten() {
+                Some(t) if t.is_float() => Inst::Fconst(0.0),
+                Some(t) if t.is_int() || t == T::Ptr => Inst::Iconst(0),
+                _ => continue,
+            };
+            let zero = self.func.add_inst(zero, types[&slot].flatten());
+            let store = self.func.add_inst(Inst::Store(zero, slot, 0), None);
+            let insts = &mut self.func.blocks[block.index()].insts;
+            let at = after.map_or(0, |v| 1 + insts.iter().position(|&x| x == v).expect("still there"));
+            insts.splice(at..at, [zero, store]);
+        }
     }
 
     fn jump_from_entry(&mut self, body: Block) {
@@ -2839,10 +2894,62 @@ impl<'a> FnGen<'a> {
         b
     }
 
+    /// `goto *e`, `e` being the number `number`, from the scopes `within`:
+    /// a switch on the numbers of the labels whose address is taken. The
+    /// `goto`s of the same scopes share one switch, whose edges would
+    /// otherwise be as many as the `goto`s times the labels (tens of
+    /// thousands in a large interpreter); the backends that have tables of
+    /// jumps write it again at the end of each `goto`
+    /// ([`ryvex_codegen::switches`]). A number that is no label's
+    /// stops the program, as does one the `goto` cannot go to
+    /// ([`Label::reached_from`]).
+    fn dispatch(&mut self, number: Value, within: &[Within]) {
+        if let Some(&(_, block, slot)) = self.dispatches.iter().find(|d| d.0 == within) {
+            self.store(number, slot, 0);
+            return self.jump(block);
+        }
+        let t = self.ty(number);
+        let slot = self.slot(8, 8);
+        let block = self.new_block();
+        self.dispatches.push((within.to_vec(), block, slot));
+        self.store(number, slot, 0);
+        self.enter(block);
+        let number = self.load(t, slot, 0);
+        let mut targets: Vec<(u32, &'a Rc<str>, usize)> = vec![];
+        let def = self.def;
+        for (name, label) in &def.labels {
+            if let Some(n) = label.number.filter(|_| label.reached_from(within)) {
+                targets.push((n, name, label.arrays()));
+            }
+        }
+        targets.sort_unstable_by_key(|t| t.0);
+        // A label out of the scope of some arrays of variable length has a
+        // block on its way, which gives their memory back.
+        let mut cases = vec![];
+        let mut left = vec![];
+        for (n, name, arrays) in targets {
+            let label = self.label_block(name);
+            let to = if arrays < self.vlas.len() { self.new_block() } else { label };
+            cases.push((u64::from(n), to));
+            if to != label {
+                left.push((to, label, arrays));
+            }
+        }
+        let none = self.new_block();
+        self.term(Term::Switch(number, cases, none));
+        for (block, label, arrays) in left {
+            self.switch_to(block);
+            self.leave_vlas(arrays);
+            self.jump(label);
+        }
+        self.switch_to(none);
+        self.term(Term::Trap);
+    }
+
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match s {
             Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Switch(e, ..) => self.at(e.loc),
-            Stmt::Return(_, loc) | Stmt::Goto(_, loc) => self.at(*loc),
+            Stmt::Return(_, loc) | Stmt::Goto(_, loc) | Stmt::GotoValue(_, _, loc) => self.at(*loc),
             _ => {}
         }
         match s {
@@ -2873,6 +2980,11 @@ impl<'a> FnGen<'a> {
                         let p = self.push(Inst::Alloca(n, align as u32), Some(T::Ptr));
                         self.store(p, self.locals[*id as usize], 0);
                         continue;
+                    }
+                    let again = !self.conts.is_empty() || !self.def.labels.is_empty();
+                    if init.is_none() && again && !self.def.locals[*id as usize].volatile {
+                        let after = self.func.blocks[self.cur.index()].insts.last().copied();
+                        self.begun.push((self.locals[*id as usize], self.cur, after));
                     }
                     if let Some(init) = init {
                         self.at(self.def.locals[*id as usize].loc);
@@ -3026,10 +3138,14 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Goto(name, _) => {
                 let b = self.label_block(name);
-                if let Some(&n) = self.label_vlas.get(name) {
-                    self.leave_vlas(n);
+                if let Some(label) = self.def.labels.get(name) {
+                    self.leave_vlas(label.arrays());
                 }
                 self.jump(b);
+            }
+            Stmt::GotoValue(e, within, _) => {
+                let number = self.rval(e)?;
+                self.dispatch(number, within);
             }
             Stmt::Break => {
                 let b = *self.breaks.last().expect("checked by the parser");
@@ -3069,39 +3185,6 @@ impl<'a> FnGen<'a> {
     fn leave_vlas(&mut self, n: usize) {
         if let Some(&sp) = self.vlas.get(n) {
             self.push(Inst::StackRestore(sp), None);
-        }
-    }
-
-    /// How many arrays of variable length each label of a statement is in
-    /// the scope of, `n` being those declared before it, changed by those it
-    /// declares ([`FnGen::label_vlas`]).
-    fn find_labels(&mut self, s: &Stmt, n: &mut usize) {
-        let mut inner = *n;
-        match s {
-            Stmt::Decl(items) => {
-                *n += items.iter().filter(|(id, _)| self.def.locals[*id as usize].ty.is_vla()).count();
-            }
-            Stmt::Seq(v) => v.iter().for_each(|s| self.find_labels(s, n)),
-            Stmt::Label(name, s, _) => {
-                self.label_vlas.insert(name.clone(), *n);
-                self.find_labels(s, n);
-            }
-            Stmt::Case(_, s) | Stmt::Default(s) => self.find_labels(s, n),
-            Stmt::Block(v) => v.iter().for_each(|s| self.find_labels(s, &mut inner)),
-            Stmt::If(_, a, b) => {
-                self.find_labels(a, &mut inner);
-                if let Some(b) = b {
-                    self.find_labels(b, &mut inner);
-                }
-            }
-            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => self.find_labels(b, &mut inner),
-            Stmt::For(i, _, _, b) => {
-                if let Some(i) = i {
-                    self.find_labels(i, &mut inner);
-                }
-                self.find_labels(b, &mut inner);
-            }
-            _ => {}
         }
     }
 
@@ -3560,10 +3643,10 @@ impl<'a> FnGen<'a> {
     /// in a unit that names `_Atomic`.
     fn type_tag(&self, e: &Expr) -> TypeTag {
         let scalar = match e.ty {
-            Type::Int(IntKind::Bool, _) => Scalar::Bool,
-            Type::Int(IntKind::Short, _) => Scalar::I16,
-            Type::Int(IntKind::Int | IntKind::Long32, _) => Scalar::I32,
-            Type::Int(IntKind::Long | IntKind::LongLong, _) => Scalar::I64,
+            Type::Int(IntKind::Bool, _, _) => Scalar::Bool,
+            Type::Int(IntKind::Short, _, _) => Scalar::I16,
+            Type::Int(IntKind::Int | IntKind::Long32, _, _) => Scalar::I32,
+            Type::Int(IntKind::Long | IntKind::LongLong, _, _) => Scalar::I64,
             Type::Float => Scalar::F32,
             Type::Double(false) => Scalar::F64,
             Type::Ptr(_) => Scalar::Ptr,
@@ -4983,6 +5066,7 @@ impl<'a> FnGen<'a> {
     fn builtin(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
         match op {
             Builtin::Overflow(op) => return self.overflow(op, args),
+            Builtin::ReturnAddress | Builtin::FrameAddress => return self.frame(op, loc),
             Builtin::Unordered | Builtin::LessGreater | Builtin::Is(_) | Builtin::IsInfSign | Builtin::FpClassify => {
                 return self.classify(op, args, loc);
             }
@@ -5028,6 +5112,25 @@ impl<'a> FnGen<'a> {
                 let n = self.popcount(v);
                 let n = int(self, n);
                 let w = self.iconst(T::I32, t.bits() as i64);
+                let n = self.bin(IrBin::Sub, w, n);
+                self.unless_zero(x, n, vals.get(1).copied())
+            }
+            Builtin::Clrsb => {
+                // The leading zeros of the bits that differ from the sign,
+                // but the sign bit itself.
+                let top = self.iconst(t, t.bits() as i64 - 1);
+                let sign = self.bin(IrBin::AShr, x, top);
+                let mut v = self.bin(IrBin::Xor, x, sign);
+                let mut sh = 1;
+                while sh < t.bits() {
+                    let c = self.iconst(t, sh as i64);
+                    let s = self.bin(IrBin::LShr, v, c);
+                    v = self.bin(IrBin::Or, v, s);
+                    sh *= 2;
+                }
+                let n = self.popcount(v);
+                let n = int(self, n);
+                let w = self.iconst(T::I32, t.bits() as i64 - 1);
                 self.bin(IrBin::Sub, w, n)
             }
             Builtin::Ctz | Builtin::Ffs => {
@@ -5039,7 +5142,7 @@ impl<'a> FnGen<'a> {
                 let n = self.popcount(m);
                 let n = int(self, n);
                 if op == Builtin::Ctz {
-                    n
+                    self.unless_zero(x, n, vals.get(1).copied())
                 } else {
                     let one = self.iconst(T::I32, 1);
                     let n1 = self.bin(IrBin::Add, n, one);
@@ -5063,8 +5166,66 @@ impl<'a> FnGen<'a> {
                 }
                 acc
             }
+            Builtin::Bitreverse => {
+                // Halves exchanged, then the halves of each, to the bits.
+                let mut v = x;
+                let mut sh = t.bits() / 2;
+                while sh > 0 {
+                    let mut mask = (1u64 << sh) - 1;
+                    let mut w = 2 * sh;
+                    while w < t.bits() {
+                        mask |= mask << w;
+                        w *= 2;
+                    }
+                    let mask = self.iconst(t, mask as i64);
+                    let c = self.iconst(t, sh as i64);
+                    let high = self.bin(IrBin::LShr, v, c);
+                    let high = self.bin(IrBin::And, high, mask);
+                    let low = self.bin(IrBin::And, v, mask);
+                    let low = self.bin(IrBin::Shl, low, c);
+                    v = self.bin(IrBin::Or, high, low);
+                    sh /= 2;
+                }
+                v
+            }
+            Builtin::Rotate { left } => {
+                // Both counts below the number of bits: of a turn of 0, the
+                // value twice.
+                let last = self.iconst(t, t.bits() as i64 - 1);
+                let zero = self.iconst(t, 0);
+                let n = self.bin(IrBin::And, vals[1], last);
+                let back = self.bin(IrBin::Sub, zero, vals[1]);
+                let back = self.bin(IrBin::And, back, last);
+                let (l, r) = if left { (n, back) } else { (back, n) };
+                let a = self.bin(IrBin::Shl, x, l);
+                let b = self.bin(IrBin::LShr, x, r);
+                self.bin(IrBin::Or, a, b)
+            }
+            Builtin::Abs => {
+                let zero = self.iconst(t, 0);
+                let below = self.icmp(ICond::Slt, x, zero);
+                let minus = self.bin(IrBin::Sub, zero, x);
+                self.select(below, minus, x)
+            }
+            Builtin::Carry(op) => {
+                let (b, carry, out) = (vals[1], vals[2], vals[3]);
+                let ir = if op == ast::BinOp::Add { IrBin::Add } else { IrBin::Sub };
+                let one = self.bin(ir, x, b);
+                let two = self.bin(ir, one, carry);
+                let (c1, c2) = if op == ast::BinOp::Add {
+                    (self.icmp(ICond::Ult, one, x), self.icmp(ICond::Ult, two, one))
+                } else {
+                    (self.icmp(ICond::Ult, x, b), self.icmp(ICond::Ult, one, carry))
+                };
+                let c = self.bin(IrBin::Or, c1, c2);
+                let c = self.resize(c, t, false);
+                self.store(c, out, 0);
+                two
+            }
             Builtin::Fabs => self.fabs(x),
-            Builtin::Overflow(_)
+            Builtin::ReturnAddress
+            | Builtin::FrameAddress
+            | Builtin::Overflow(_)
             | Builtin::Unordered
             | Builtin::LessGreater
             | Builtin::Quiet(_)
@@ -5072,6 +5233,63 @@ impl<'a> FnGen<'a> {
             | Builtin::IsInfSign
             | Builtin::FpClassify => unreachable!("handled above"),
         })
+    }
+
+    /// `n`, or `other` when there is one and `x` is zero.
+    fn unless_zero(&mut self, x: Value, n: Value, other: Option<Value>) -> Value {
+        let Some(other) = other else { return n };
+        let zero = self.iconst(self.ty(x), 0);
+        let none = self.icmp(ICond::Eq, x, zero);
+        self.select(none, other, n)
+    }
+
+    /// The address the function returns to, or that of its frame. Every
+    /// backend saves the return address at a place it keeps from the
+    /// arguments on the stack ([`Inst::StackArgs`]), but that of SPARC64,
+    /// where it stays in a register window, and those of Windows on ARM64.
+    /// The frame is what clang gives where a chain of frames starts there
+    /// (the place of the saved frame pointer on x86, AArch64 and ARMv7, the
+    /// top of the frame on RISC-V and LoongArch64), else its top.
+    fn frame(&mut self, op: Builtin, loc: Loc) -> Result<Value> {
+        let below = i64::from(self.below);
+        let (ret, frame) = match self.conv {
+            Conv::SysV | Conv::Aapcs64 | Conv::Apple64 => (-8, -16),
+            Conv::Win64 => (-40, -48),
+            Conv::I386 => (-4, -8),
+            Conv::Lp64d | Conv::Ilp32d | Conv::La64 | Conv::N64 => {
+                let home = (below + 15) / 16 * 16;
+                (-home - 8, -home)
+            }
+            Conv::AapcsVfp => {
+                let home = (below + 7) / 8 * 8;
+                (-home - 4, -home - 8)
+            }
+            // At 16 bytes of the frame of the caller, whose area of
+            // parameters starts at 32, or 48 in ELFv1.
+            Conv::Elfv2 => (-80, -96),
+            Conv::Elfv1 => (-96, -112),
+            // `%r14` in the save area the caller gives.
+            Conv::S390x => (-48, -160),
+            Conv::V9 | Conv::WinArm64 => {
+                return err(loc, "the address of the frame or of the caller is not supported on this target");
+            }
+        };
+        if op == Builtin::FrameAddress {
+            let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
+            return Ok(self.ptr_add_const(args, frame));
+        }
+        // RYVEX calls these through a function of its own, which places the
+        // arguments: the address would be in that function.
+        let f = &self.func;
+        if self.def.ty.variadic && self.va_words.is_none() || !f.quads.is_empty() || f.quad_ret {
+            return err(
+                loc,
+                "the return address of a function with variable arguments, or with a `long double` or a vector \
+                 of 16 bytes in a vector register, is not supported on this target",
+            );
+        }
+        let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
+        Ok(self.load(T::Ptr, args, ret))
     }
 
     /// The absolute value of a float, its sign bit cleared.
@@ -5399,7 +5617,7 @@ impl<'a> FnGen<'a> {
             && matches!(irop, IrBin::Add | IrBin::Sub | IrBin::Mul)
             && t != T::Ptr
             && t.bits() == vt(ty).bits()
-            && !matches!(ty, Type::Int(IntKind::BitInt(_), _))
+            && !matches!(ty, Type::Int(IntKind::BitInt(_), _, _))
         {
             Wrap::NSW
         } else {

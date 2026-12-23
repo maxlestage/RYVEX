@@ -26,15 +26,17 @@
 //! elements one by one, and a vector is handled by address, as a
 //! structure is.
 //!
-//! `const` and `restrict` are not part of a type: they change neither the
-//! layout nor the code RYVEX generates (the parser remembers `const` for the
-//! objects with static storage, which go to read-only data). `volatile` is
-//! kept where it changes the code: on the members of a structure
-//! ([`Field::volatile`]) and on what a pointer points to
-//! ([`Type::Volatile`]); the parser keeps it for variables. The three are
+//! `volatile` and `const` are kept on what a pointer points to
+//! ([`Type::Volatile`], [`Type::Const`]); the parser keeps them for the
+//! variables and the members, and gives them to the lvalues. `volatile`
+//! changes the code; `const` changes neither the layout nor the code (but
+//! for the objects with static storage, which go to read-only data): it
+//! only tells which type is compatible with another, for `_Generic`.
+//! `restrict` is no part of a type. The three are
 //! kept apart for a debugger, on each variable and member, by the level of
 //! pointer they apply to ([`Qualifiers`]). Enumerations are their
-//! underlying integer type. The alignment a name of a type (`typedef`) of
+//! underlying integer type, with their number ([`Type::Int`]), which tells
+//! them from each other for `_Generic` too. The alignment a name of a type (`typedef`) of
 //! a scalar, a structure, a union or an array may give below that of its
 //! type is kept on what a pointer points to ([`Type::Aligned`]); the
 //! objects and the members declared with such a name are aligned as it
@@ -100,24 +102,35 @@ impl IntKind {
     }
 
     /// The rank of the usual arithmetic conversions: by width, a standard
-    /// type above a `_BitInt` of its width, `long` (of 32 bits) above `int`;
-    /// `long` and `long long`, of one width, of one rank here.
+    /// type above a `_BitInt` of its width, `long` (of 32 bits) above `int`,
+    /// `long long` above a `long` of its width.
     fn rank(self) -> (u32, u8) {
         let order = match self {
             IntKind::BitInt(_) => 0,
             IntKind::Long32 => 2,
-            IntKind::Long | IntKind::LongLong => 3,
+            IntKind::Long => 3,
+            IntKind::LongLong => 4,
             _ => 1,
         };
         (self.width(), order)
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Two types are equal (`==`) when the code that handles their values is the
+/// same: neither [`Type::Const`] nor what tells apart the integer types of
+/// the same values ([`Type::Int`]) counts.
+/// [`Types::compatible`] compares types as C does, and [`Type::identical`]
+/// all that is written in them.
+#[derive(Clone, Debug)]
 pub enum Type {
     Void,
-    /// An integer: its kind and whether it is signed. `_Bool` is unsigned.
-    Int(IntKind, bool),
+    /// An integer: its kind, whether it is signed (`_Bool` is not), and what
+    /// tells it from the types that have the same values: the number of the
+    /// enumeration it is the type of (two enumerations are not compatible
+    /// with each other, but each is with its integer type), [`PLAIN_CHAR`]
+    /// for `char`, which is neither `signed char` nor `unsigned char`, or 0.
+    /// A value computed by an operator has 0 ([`promote`]).
+    Int(IntKind, bool, u32),
     Float,
     /// `double`, and `long double` (with `true`): the same representation,
     /// or binary128 where [`Types::quad`] says so.
@@ -143,6 +156,11 @@ pub enum Type {
     /// expression has this type: reading through the pointer gives an
     /// lvalue of the type inside, marked volatile.
     Volatile(Rc<Type>),
+    /// A `const` type, as what a pointer points to and nowhere else, as
+    /// [`Type::Volatile`] is, which it may hold: `Ptr(Const(Volatile(int)))`
+    /// is `const volatile int *`. What a pointer to an array points to is a
+    /// `const` array when its elements are `const`.
+    Const(Rc<Type>),
     /// A type (a scalar, a structure, a union, an array) named by a
     /// `typedef` that gives it an alignment below its own (`typedef int u32a
     /// __attribute__((aligned(1)))`, as GCC and clang lower it), as what a
@@ -171,6 +189,24 @@ pub struct FuncType {
     pub variadic: bool,
     /// Declared with a list of parameters (`int f(void)`), not `int f()`.
     pub prototyped: bool,
+}
+
+/// The qualifiers `const` and `volatile` of an lvalue, or of what a pointer
+/// points to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cv {
+    pub constant: bool,
+    pub volatile: bool,
+}
+
+impl Cv {
+    /// No qualifier.
+    pub const NONE: Cv = Cv { constant: false, volatile: false };
+
+    /// The qualifiers of both.
+    pub fn or(self, o: Cv) -> Cv {
+        Cv { constant: self.constant || o.constant, volatile: self.volatile || o.volatile }
+    }
 }
 
 /// The qualifiers of a declared object and of what it points to, for a
@@ -370,28 +406,99 @@ pub struct Packing {
     pub pack: u64,
 }
 
-pub const INT: Type = Type::Int(IntKind::Int, true);
-pub const UINT: Type = Type::Int(IntKind::Int, false);
-pub const LONG: Type = Type::Int(IntKind::Long, true);
-pub const ULONG: Type = Type::Int(IntKind::Long, false);
-pub const BOOL: Type = Type::Int(IntKind::Bool, false);
+/// What tells `char` from the type with the same values, `signed char` or
+/// `unsigned char` ([`Type::Int`]).
+pub const PLAIN_CHAR: u32 = u32::MAX;
+
+pub const INT: Type = Type::int(IntKind::Int, true);
+pub const UINT: Type = Type::int(IntKind::Int, false);
+pub const LONG: Type = Type::int(IntKind::Long, true);
+pub const ULONG: Type = Type::int(IntKind::Long, false);
+pub const BOOL: Type = Type::int(IntKind::Bool, false);
 pub const DOUBLE: Type = Type::Double(false);
 
+impl PartialEq for Type {
+    fn eq(&self, o: &Type) -> bool {
+        self.equal(o, false)
+    }
+}
+
 impl Type {
+    /// An integer type that is not that of an enumeration.
+    pub const fn int(kind: IntKind, signed: bool) -> Type {
+        Type::Int(kind, signed, 0)
+    }
+
     pub fn ptr(to: Type) -> Type {
         Type::Ptr(Rc::new(to))
     }
 
-    /// A pointer to `to`, volatile or not.
-    pub fn ptr_to(to: Type, volatile: bool) -> Type {
-        Type::ptr(if volatile { Type::Volatile(Rc::new(to)) } else { to })
+    /// A pointer to `to`, with the qualifiers `cv`. A function has none:
+    /// those written before a declarator like `const int (*f)(void)` are
+    /// those of what it returns, a value, which has none either (C17
+    /// 6.7.6.3p5), as with GCC.
+    pub fn ptr_to(to: Type, cv: Cv) -> Type {
+        let cv = if to.is_func() { Cv::NONE } else { cv };
+        let to = if cv.volatile { Type::Volatile(Rc::new(to)) } else { to };
+        Type::ptr(if cv.constant { Type::Const(Rc::new(to)) } else { to })
     }
 
-    /// A pointer to `to`, volatile or not, aligned to `align` bytes when
-    /// that is not 0 ([`Type::Aligned`]).
-    pub fn ptr_to_aligned(to: Type, volatile: bool, align: u32) -> Type {
+    /// A pointer to `to`, with the qualifiers `cv`, aligned to `align` bytes
+    /// when that is not 0 ([`Type::Aligned`]).
+    pub fn ptr_to_aligned(to: Type, cv: Cv, align: u32) -> Type {
         let to = if align == 0 { to } else { Type::Aligned(Rc::new(to), align) };
-        Type::ptr_to(to, volatile)
+        Type::ptr_to(to, cv)
+    }
+
+    /// Whether two types are equal: all that is in them with `exact`, else
+    /// without [`Type::Const`] and the last part of [`Type::Int`].
+    fn equal(&self, o: &Type, exact: bool) -> bool {
+        match (self, o) {
+            (Type::Const(a), Type::Const(b)) => a.equal(b, exact),
+            (Type::Const(a), b) if !exact => a.equal(b, exact),
+            (a, Type::Const(b)) if !exact => a.equal(b, exact),
+            (Type::Int(a, s, e), Type::Int(b, t, f)) => a == b && s == t && (!exact || e == f),
+            (Type::Double(a), Type::Double(b)) => a == b,
+            (Type::Ptr(a), Type::Ptr(b))
+            | (Type::Volatile(a), Type::Volatile(b))
+            | (Type::Atomic(a), Type::Atomic(b)) => a.equal(b, exact),
+            (Type::Array(a, n), Type::Array(b, m)) => n == m && a.equal(b, exact),
+            (Type::Vla(a, n), Type::Vla(b, m)) => n == m && a.equal(b, exact),
+            (Type::Aligned(a, n), Type::Aligned(b, m)) => n == m && a.equal(b, exact),
+            (Type::Vector(a, n, l), Type::Vector(b, m, k)) => (n, l) == (m, k) && a.equal(b, exact),
+            (Type::Record(a), Type::Record(b)) => a == b,
+            (Type::Func(f), Type::Func(g)) => {
+                f.ret.equal(&g.ret, exact)
+                    && (f.variadic, f.prototyped, f.params.len()) == (g.variadic, g.prototyped, g.params.len())
+                    && f.params.iter().zip(&g.params).all(|(a, b)| a.equal(b, exact))
+            }
+            (Type::Void, Type::Void) | (Type::Float, Type::Float) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether two types are the same in all that is written in them, their
+    /// `const` and their enumerations too.
+    pub fn identical(&self, o: &Type) -> bool {
+        self.equal(o, true)
+    }
+
+    /// The marks [`Type::Const`] and [`Type::Volatile`] around a type that a
+    /// pointer points to.
+    pub fn cv(&self) -> Cv {
+        match self {
+            Type::Const(t) => Cv { constant: true, ..t.cv() },
+            Type::Volatile(_) => Cv { volatile: true, ..Cv::NONE },
+            _ => Cv::NONE,
+        }
+    }
+
+    /// The qualifiers of what a pointer points to.
+    pub fn pointee_cv(&self) -> Cv {
+        match self {
+            Type::Ptr(t) => t.cv(),
+            _ => Cv::NONE,
+        }
     }
 
     /// The levels of pointers, arrays and functions (what they return) the
@@ -401,7 +508,7 @@ impl Type {
         match self {
             Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => 1 + t.depth(),
             Type::Func(f) => 1 + f.ret.depth(),
-            Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => t.depth(),
+            Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => t.depth(),
             _ => 0,
         }
     }
@@ -414,11 +521,11 @@ impl Type {
         }
     }
 
-    /// The type without the marks of [`Type::Volatile`] and
-    /// [`Type::Aligned`].
+    /// The type without the marks of [`Type::Const`], [`Type::Volatile`]
+    /// and [`Type::Aligned`].
     pub fn unqualified(&self) -> &Type {
         match self {
-            Type::Volatile(t) => t.unqualified(),
+            Type::Const(t) | Type::Volatile(t) => t.unqualified(),
             Type::Aligned(t, _) => t,
             t => t,
         }
@@ -441,15 +548,24 @@ impl Type {
     /// type gave it one below that of the type ([`Type::Aligned`]).
     pub fn pointee_align(&self) -> Option<u32> {
         let Type::Ptr(t) = self else { return None };
-        let t = if let Type::Volatile(t) = &**t { t } else { t };
+        let mut t = t;
+        while let Type::Const(inner) | Type::Volatile(inner) = &**t {
+            t = inner;
+        }
         match **t {
             Type::Aligned(_, a) => Some(a),
             _ => None,
         }
     }
 
+    /// `char`, signed or not on the target.
+    pub fn plain_char(signed: bool) -> Type {
+        Type::Int(IntKind::Char, signed, PLAIN_CHAR)
+    }
+
+    /// `signed char` or `unsigned char`.
     pub fn char_type(signed: bool) -> Type {
-        Type::Int(IntKind::Char, signed)
+        Type::int(IntKind::Char, signed)
     }
 
     pub fn is_void(&self) -> bool {
@@ -492,7 +608,9 @@ impl Type {
     pub fn is_variably_modified(&self) -> bool {
         match self {
             Type::Vla(..) => true,
-            Type::Ptr(t) | Type::Array(t, _) | Type::Volatile(t) | Type::Aligned(t, _) => t.is_variably_modified(),
+            Type::Ptr(t) | Type::Array(t, _) | Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => {
+                t.is_variably_modified()
+            }
             _ => false,
         }
     }
@@ -523,21 +641,21 @@ impl Type {
     }
 
     pub fn is_bool(&self) -> bool {
-        matches!(self, Type::Int(IntKind::Bool, _))
+        matches!(self, Type::Int(IntKind::Bool, _, _))
     }
 
     pub fn is_signed(&self) -> bool {
-        matches!(self, Type::Int(_, true))
+        matches!(self, Type::Int(_, true, _))
     }
 
     /// Whether this is `__int128` or `unsigned __int128`.
     pub fn is_int128(&self) -> bool {
-        matches!(self, Type::Int(IntKind::Int128, _))
+        matches!(self, Type::Int(IntKind::Int128, _, _))
     }
 
     /// Whether this is a `_BitInt` of more than 64 bits.
     pub fn is_wide_bitint(&self) -> bool {
-        matches!(self, Type::Int(IntKind::BitInt(n), _) if *n > 64)
+        matches!(self, Type::Int(IntKind::BitInt(n), _, _) if *n > 64)
     }
 
     /// Whether this is an integer of more than 64 bits, whose values are
@@ -546,7 +664,7 @@ impl Type {
         self.is_int128() || self.is_wide_bitint()
     }
 
-    /// What a pointer or an array points to, volatile or not.
+    /// What a pointer or an array points to, without its qualifiers.
     pub fn pointee(&self) -> Option<&Type> {
         match self {
             Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => Some(t.unqualified()),
@@ -556,7 +674,7 @@ impl Type {
 
     /// Whether this is a pointer to a volatile type.
     pub fn points_to_volatile(&self) -> bool {
-        matches!(self, Type::Ptr(t) if matches!(**t, Type::Volatile(_)))
+        self.pointee_cv().volatile
     }
 
     pub fn func(&self) -> Option<&Rc<FuncType>> {
@@ -590,7 +708,7 @@ impl Type {
 
     pub fn int_kind(&self) -> Option<IntKind> {
         match self {
-            Type::Int(k, _) => Some(*k),
+            Type::Int(k, _, _) => Some(*k),
             _ => None,
         }
     }
@@ -718,7 +836,7 @@ impl Types {
     pub fn size(&self, t: &Type) -> u64 {
         match t {
             Type::Void | Type::Func(_) => 0,
-            Type::Int(k, _) => match k {
+            Type::Int(k, _, _) => match k {
                 IntKind::Bool | IntKind::Char => 1,
                 IntKind::Short => 2,
                 IntKind::Int | IntKind::Long32 => 4,
@@ -731,12 +849,33 @@ impl Types {
             Type::Double(true) if self.quad => 16,
             Type::Double(_) => 8,
             Type::Ptr(_) => self.pointer_size(),
-            Type::Array(e, n) => self.size(e) * n.unwrap_or(0),
+            Type::Array(e, n) => self.size(e).saturating_mul(n.unwrap_or(0)),
             Type::Vla(..) => 0,
             Type::Record(id) => self.record(*id).size,
             Type::Vector(e, n, _) => self.size(e) * *n as u64,
-            Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => self.size(t),
+            Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) | Type::Atomic(t) => self.size(t),
         }
+    }
+
+    /// The size no type reaches, as with clang: 2^61 bytes, whose bits a
+    /// number of 64 bits does not count, or 2^32 on the targets of 32 bits.
+    pub fn size_limit(&self) -> u64 {
+        if self.pointer_size() == 4 { 1 << 32 } else { 1 << 61 }
+    }
+
+    /// Whether a structure or union of these members reaches
+    /// [`Types::size_limit`], with a bit-field counted as its whole type.
+    pub fn too_large(&self, union: bool, members: &[Member], packing: Packing) -> bool {
+        let mut end = 0u128;
+        let mut align = packing.align.max(1);
+        for m in members {
+            let step = self.member_align(m, packing);
+            align = align.max(step);
+            let size = m.width.map_or(self.size(&m.ty), |bits| u64::from(bits).div_ceil(8));
+            let at = if union { 0 } else { end.next_multiple_of(u128::from(step.max(1))) };
+            end = end.max(at + u128::from(size));
+        }
+        end.next_multiple_of(u128::from(align)) >= u128::from(self.size_limit())
     }
 
     /// The vector of `n` elements of type `elem`, aligned as clang aligns
@@ -752,11 +891,14 @@ impl Types {
 
     pub fn align(&self, t: &Type) -> u64 {
         match t {
-            Type::Void | Type::Func(_) => 1,
+            Type::Void => 1,
+            // What clang gives every function; its code may be aligned to
+            // more ([`crate::ast::Unit::code_aligns`]).
+            Type::Func(_) => 4,
             Type::Array(e, _) | Type::Vla(e, _) => self.align(e),
             Type::Record(id) => self.record(*id).align,
             Type::Vector(_, _, a) => *a as u64,
-            Type::Volatile(t) => self.align(t),
+            Type::Const(t) | Type::Volatile(t) => self.align(t),
             Type::Aligned(t, a) => self.align(t).min(*a as u64),
             // To its size, on i686 too, as clang has it.
             Type::Atomic(t) => self.size(t).max(1),
@@ -781,7 +923,7 @@ impl Types {
             Type::Array(e, n) => n.is_some() && self.is_complete(e),
             Type::Vla(e, _) => self.is_complete(e),
             Type::Record(id) => self.record(*id).complete,
-            Type::Volatile(t) | Type::Aligned(t, _) => self.is_complete(t),
+            Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => self.is_complete(t),
             _ => true,
         }
     }
@@ -1111,11 +1253,14 @@ impl Types {
         if self.is_nullptr(t) {
             return "nullptr_t".into();
         }
+        let at = t;
         match t {
             Type::Void => "void".into(),
-            Type::Int(k, s) => {
+            Type::Int(k, s, which) => {
                 let base = match k {
                     IntKind::Bool => return "_Bool".into(),
+                    IntKind::Char if *which == PLAIN_CHAR => return "char".into(),
+                    IntKind::Char if *s => return "signed char".into(),
                     IntKind::Char => "char",
                     IntKind::Short => "short",
                     IntKind::Int => "int",
@@ -1147,7 +1292,15 @@ impl Types {
                     None => format!("{kw} <anonymous>"),
                 }
             }
-            Type::Volatile(t) => format!("volatile {}", self.name(t)),
+            // The qualifiers of a pointer and of an array of pointers come
+            // after it.
+            Type::Const(t) | Type::Volatile(t) => {
+                let word = if matches!(at, Type::Const(_)) { "const" } else { "volatile" };
+                match t.unqualified() {
+                    Type::Ptr(_) => format!("{} {word}", self.name(t)),
+                    _ => format!("{word} {}", self.name(t)),
+                }
+            }
             Type::Atomic(t) => format!("_Atomic({})", self.name(t)),
             Type::Aligned(t, a) => format!("{} __attribute__((aligned({a})))", self.name(t)),
             Type::Vector(e, n, _) => {
@@ -1167,32 +1320,90 @@ impl Types {
         v.join(", ")
     }
 
-    /// Whether two types are compatible (C17 6.2.7), loosely: qualifiers are
-    /// not compared, and an unprototyped function matches any.
+    /// Whether two types are compatible (C17 6.2.7), their own qualifiers
+    /// aside: what their pointers point to has the same qualifiers (but
+    /// `restrict`, which a type does not keep), two enumerations are not
+    /// compatible, and an unprototyped function matches any.
     pub fn compatible(&self, a: &Type, b: &Type) -> bool {
+        self.compatible_as(a, b, true)
+    }
+
+    /// As [`Types::compatible`], but neither the qualifiers nor the
+    /// enumerations are compared: what the declarations of one name are
+    /// checked with, the headers of a system and the functions the compiler
+    /// knows included.
+    pub fn compatible_loosely(&self, a: &Type, b: &Type) -> bool {
+        self.compatible_as(a, b, false)
+    }
+
+    fn compatible_as(&self, a: &Type, b: &Type, strict: bool) -> bool {
+        let compatible = |x: &Type, y: &Type| self.compatible_as(x, y, strict);
         match (a.unqualified(), b.unqualified()) {
-            (Type::Ptr(x), Type::Ptr(y)) | (Type::Atomic(x), Type::Atomic(y)) => self.compatible(x, y),
-            (Type::Array(x, n), Type::Array(y, m)) => self.compatible(x, y) && (n.is_none() || m.is_none() || n == m),
+            (Type::Ptr(x), Type::Ptr(y)) => {
+                // An enumeration and its integer type are compatible, but
+                // GCC and clang do not see it through qualifiers.
+                let same = |x: &Type, y: &Type| match (x.unqualified(), y.unqualified()) {
+                    (Type::Int(_, _, e), Type::Int(_, _, f)) => e == f || x.cv() == Cv::NONE,
+                    _ => true,
+                };
+                (!strict || x.cv() == y.cv() && same(x, y)) && compatible(x, y)
+            }
+            (Type::Atomic(x), Type::Atomic(y)) => compatible(x, y),
+            (Type::Array(x, n), Type::Array(y, m)) => compatible(x, y) && (n.is_none() || m.is_none() || n == m),
             (Type::Vla(x, _), Type::Array(y, _) | Type::Vla(y, _)) | (Type::Array(x, _), Type::Vla(y, _)) => {
-                self.compatible(x, y)
+                compatible(x, y)
             }
             (Type::Func(f), Type::Func(g)) => {
-                self.compatible(&f.ret, &g.ret)
+                compatible(&f.ret, &g.ret)
                     && (!f.prototyped
                         || !g.prototyped
                         || (f.variadic == g.variadic
                             && f.params.len() == g.params.len()
-                            && f.params.iter().zip(&g.params).all(|(x, y)| self.compatible(x, y))))
+                            && f.params.iter().zip(&g.params).all(|(x, y)| compatible(x, y))))
+            }
+            // `char` is no other type, an enumeration no other enumeration.
+            (Type::Int(_, _, e), Type::Int(_, _, f))
+                if strict && e != f && ((*e != 0 && *f != 0) || *e == PLAIN_CHAR || *f == PLAIN_CHAR) =>
+            {
+                false
             }
             (a, b) => a == b,
         }
     }
+
+    /// The type of `c ? a : b` for two pointers to `a` and to `b`, neither
+    /// of them a null pointer constant (C17 6.5.15p6): a pointer to what both
+    /// point to, with the qualifiers of both, to `void` when one of them
+    /// points to `void`, and as clang has it when they are not compatible.
+    pub fn common_pointer(&self, a: &Type, b: &Type) -> Type {
+        let (Type::Ptr(x), Type::Ptr(y)) = (a, b) else { return a.clone() };
+        let cv = x.cv().or(y.cv());
+        let (to, other) = (x.unqualified(), y.unqualified());
+        if to.is_void() || other.is_void() || !self.compatible(to, other) {
+            return Type::ptr_to(Type::Void, cv);
+        }
+        let align = [a, b].iter().filter_map(|p| p.pointee_align()).min().unwrap_or(0);
+        Type::ptr_to_aligned(self.composite(to, other), cv, align)
+    }
+
+    /// The composite type of two compatible types (C17 6.2.7p3): the array
+    /// whose size is known, the function that has a prototype.
+    fn composite(&self, a: &Type, b: &Type) -> Type {
+        match (a, b) {
+            (Type::Array(x, n), Type::Array(y, m)) => Type::Array(Rc::new(self.composite(x, y)), n.or(*m)),
+            (Type::Array(_, None), Type::Vla(..)) => b.clone(),
+            (Type::Func(f), Type::Func(g)) if !f.prototyped && g.prototyped => b.clone(),
+            _ => a.clone(),
+        }
+    }
 }
 
-/// The integer promotions: types narrower than `int` become `int`.
+/// The integer promotions: types narrower than `int` become `int`, and an
+/// enumeration its integer type.
 pub fn promote(t: &Type) -> Type {
     match t {
-        Type::Int(k, _) if *k < IntKind::Int => INT,
+        Type::Int(k, _, _) if *k < IntKind::Int => INT,
+        Type::Int(k, signed, _) => Type::int(*k, *signed),
         t => t.clone(),
     }
 }
@@ -1205,21 +1416,21 @@ pub fn common(a: &Type, b: &Type) -> Type {
         (Type::Float, _) | (_, Type::Float) => Type::Float,
         _ => {
             let (a, b) = (promote(a), promote(b));
-            let (Type::Int(ka, sa), Type::Int(kb, sb)) = (&a, &b) else { return a };
-            // long long and long have the same width: rank by width first.
+            let (Type::Int(ka, sa, _), Type::Int(kb, sb, _)) = (&a, &b) else { return a };
             let (ra, rb) = (ka.rank(), kb.rank());
             if sa == sb {
                 return if ra >= rb { a.clone() } else { b.clone() };
             }
             let (s, u, rs, ru) = if *sa { (&a, &b, ra, rb) } else { (&b, &a, rb, ra) };
-            let (Type::Int(ks, _), Type::Int(ku, _)) = (s, u) else { unreachable!("integers") };
+            let (Type::Int(ks, _, _), Type::Int(ku, _, _)) = (s, u) else { unreachable!("integers") };
             if ru >= rs {
                 u.clone()
             } else if ks.width() == ku.width() {
-                // A 32-bit long does not hold every unsigned int (nor an
-                // int every unsigned _BitInt(32)): the unsigned type of the
-                // rank of the signed one.
-                Type::Int(*ks, false)
+                // A 32-bit long does not hold every unsigned int, nor a long
+                // long every unsigned long of 64 bits (nor an int every
+                // unsigned _BitInt(32)): the unsigned type of the rank of
+                // the signed one.
+                Type::int(*ks, false)
             } else {
                 // The signed type is wider: it holds every value of the other.
                 s.clone()
@@ -1262,7 +1473,7 @@ mod tests {
     #[test]
     fn the_layout_of_i686() {
         let mut t = Types { ilp32: true, align_cap: 4, ..Types::default() };
-        let ll = Type::Int(IntKind::LongLong, true);
+        let ll = Type::int(IntKind::LongLong, true);
         let layout = |t: &mut Types, members: Vec<(&str, Type, Option<u32>)>| {
             let id = t.records.len() as u32;
             t.records.push(Record {
@@ -1317,12 +1528,12 @@ mod tests {
         let full = layout(&mut t, vec![("a", INT, Some(3)), ("b", INT, Some(30)), ("c", char(), None)]);
         assert_eq!(full, (12, 4, vec![0, 4, 8]));
         // The unit is whole even when few bits are used.
-        let wide = layout(&mut t, vec![("a", Type::Int(IntKind::LongLong, true), Some(3)), ("c", char(), None)]);
+        let wide = layout(&mut t, vec![("a", Type::int(IntKind::LongLong, true), Some(3)), ("c", char(), None)]);
         assert_eq!(wide, (16, 8, vec![0, 8]));
         // `long` has 4 bytes there.
-        assert_eq!((t.size(&Type::Int(IntKind::Long32, true)), t.align(&Type::Int(IntKind::Long32, false))), (4, 4));
+        assert_eq!((t.size(&Type::int(IntKind::Long32, true)), t.align(&Type::int(IntKind::Long32, false))), (4, 4));
         // A union is not aligned by its bit-fields.
-        let u = record(&mut t, true, vec![("a", Type::Int(IntKind::LongLong, true), Some(3)), ("b", char(), None)]);
+        let u = record(&mut t, true, vec![("a", Type::int(IntKind::LongLong, true), Some(3)), ("b", char(), None)]);
         assert_eq!((t.record(u).size, t.record(u).align), (8, 1));
     }
 
@@ -1336,7 +1547,7 @@ mod tests {
                 ("a", UINT, Some(3)),
                 ("b", UINT, Some(30)),
                 ("c", Type::char_type(true), None),
-                ("d", Type::Int(IntKind::Short, false), Some(4)),
+                ("d", Type::int(IntKind::Short, false), Some(4)),
             ],
         );
         let r = t.record(s);
@@ -1359,7 +1570,7 @@ mod tests {
                 ("a", UINT, Some(3)),
                 ("b", UINT, Some(30)),
                 ("c", Type::char_type(true), None),
-                ("d", Type::Int(IntKind::Short, false), Some(4)),
+                ("d", Type::int(IntKind::Short, false), Some(4)),
             ],
         );
         let r = t.record(s);
@@ -1377,12 +1588,13 @@ mod tests {
         assert_eq!(promote(&uc), INT);
         assert_eq!(common(&INT, &UINT), UINT);
         assert_eq!(common(&UINT, &LONG), LONG);
-        assert_eq!(common(&LONG, &Type::Int(IntKind::LongLong, false)), Type::Int(IntKind::LongLong, false));
-        assert_eq!(common(&ULONG, &Type::Int(IntKind::LongLong, true)), ULONG);
+        assert_eq!(common(&LONG, &Type::int(IntKind::LongLong, false)), Type::int(IntKind::LongLong, false));
+        assert_eq!(common(&ULONG, &Type::int(IntKind::LongLong, true)), Type::int(IntKind::LongLong, false));
+        assert_eq!(common(&LONG, &Type::int(IntKind::LongLong, true)), Type::int(IntKind::LongLong, true));
         assert_eq!(common(&Type::Float, &LONG), Type::Float);
         assert_eq!(common(&Type::Float, &DOUBLE), DOUBLE);
-        assert_eq!(common(&Type::Int(IntKind::Short, true), &uc), INT);
-        let (i128, u128) = (Type::Int(IntKind::Int128, true), Type::Int(IntKind::Int128, false));
+        assert_eq!(common(&Type::int(IntKind::Short, true), &uc), INT);
+        let (i128, u128) = (Type::int(IntKind::Int128, true), Type::int(IntKind::Int128, false));
         assert_eq!(common(&i128, &ULONG), i128);
         assert_eq!(common(&u128, &LONG), u128);
         assert_eq!(common(&i128, &u128), u128);

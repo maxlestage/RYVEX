@@ -110,7 +110,7 @@ fn compatible_sizes(from: u8, to: u8) -> bool {
 }
 
 /// Whether evaluating an expression does more than read.
-fn has_side_effects(e: &Expr) -> bool {
+pub(super) fn has_side_effects(e: &Expr) -> bool {
     use ExprKind::*;
     match &e.kind {
         Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) => false,
@@ -122,7 +122,10 @@ fn has_side_effects(e: &Expr) -> bool {
         }
         Shuffle(a, b, _) => has_side_effects(a) || has_side_effects(b),
         Cond(c, a, b) => has_side_effects(c) || has_side_effects(a) || has_side_effects(b),
-        Builtin(_, args) => args.iter().any(has_side_effects),
+        Builtin(op, args) => {
+            matches!(op, crate::ast::Builtin::Overflow(_) | crate::ast::Builtin::Carry(_))
+                || args.iter().any(has_side_effects)
+        }
         // What the parser leaves to the optimized module only reads.
         Call(callee, _, args) => {
             !matches!(&callee.kind, Decay(g) if matches!(&g.kind, Global(s) if **s == *OBJECT_SIZE || **s == *CONSTANT_P))
@@ -259,12 +262,12 @@ impl Parser {
         let sym = match asm_name {
             Some(s) => s,
             None if attrs.overloadable => {
-                let local_sym = self.mangle(name, f, &params, &pos, true);
+                let local_sym = self.mangle(name, f, &pos, true);
                 let declared = self.overloads.get(name).is_some_and(|l| l.iter().any(|o| *o.sym == *local_sym));
                 if storage == Storage::Static || declared {
                     local_sym.into()
                 } else {
-                    self.mangle(name, f, &params, &pos, false).into()
+                    self.mangle(name, f, &pos, false).into()
                 }
             }
             None => name.clone(),
@@ -292,6 +295,7 @@ impl Parser {
         if let Some(hidden) = attrs.hidden {
             self.unit.visibility.insert(sym.clone(), hidden);
         }
+        self.align_code(&sym, attrs.align, loc)?;
         if !define {
             return Ok(false);
         }
@@ -306,15 +310,14 @@ impl Parser {
     /// with the types of its parameters, those with `pass_object_size`
     /// marked as clang marks them, and an `L` for one of internal
     /// linkage.
-    fn mangle(&self, name: &str, f: &FuncType, params: &[Param], pos: &[Option<(u8, bool)>], local: bool) -> String {
+    fn mangle(&self, name: &str, f: &FuncType, pos: &[Option<(u8, bool)>], local: bool) -> String {
         let mut out = format!("_Z{}{}{name}", if local { "L" } else { "" }, name.len());
         let mut seen: Vec<String> = vec![];
         if f.params.is_empty() && !f.variadic {
             out.push('v');
         }
         for (i, t) in f.params.iter().enumerate() {
-            let quals = params.get(i).map_or(0, |p| p.quals.constant);
-            out.push_str(&self.mangled_type(t, quals, &mut seen));
+            out.push_str(&self.mangled_type(t, &mut seen));
             if let Some(Some((n, dynamic))) = pos.get(i) {
                 let q = if *dynamic { format!("pass_dynamic_object_size{n}") } else { format!("pass_object_size{n}") };
                 out.push_str(&format!("U{}{q}", q.len()));
@@ -326,21 +329,20 @@ impl Parser {
         out
     }
 
-    /// The mangling of a type, with the bits of `const` of its levels
-    /// (bit 0 the type itself, which a parameter leaves out), and the
-    /// substitutions of the types already given.
-    fn mangled_type(&self, t: &Type, constant: u32, seen: &mut Vec<String>) -> String {
+    /// The mangling of a type, with the substitutions of the types already
+    /// given.
+    fn mangled_type(&self, t: &Type, seen: &mut Vec<String>) -> String {
         let builtin = match t {
             Type::Void => Some("v"),
-            Type::Int(IntKind::Bool, _) => Some("b"),
-            Type::Int(IntKind::Char, s) if *s == self.char_signed => Some("c"),
-            Type::Int(IntKind::Char, true) => Some("a"),
-            Type::Int(IntKind::Char, false) => Some("h"),
-            Type::Int(IntKind::Short, s) => Some(if *s { "s" } else { "t" }),
-            Type::Int(IntKind::Int, s) => Some(if *s { "i" } else { "j" }),
-            Type::Int(IntKind::Long32 | IntKind::Long, s) => Some(if *s { "l" } else { "m" }),
-            Type::Int(IntKind::LongLong, s) => Some(if *s { "x" } else { "y" }),
-            Type::Int(IntKind::Int128, s) => Some(if *s { "n" } else { "o" }),
+            Type::Int(IntKind::Bool, _, _) => Some("b"),
+            Type::Int(IntKind::Char, _, PLAIN_CHAR) => Some("c"),
+            Type::Int(IntKind::Char, true, _) => Some("a"),
+            Type::Int(IntKind::Char, false, _) => Some("h"),
+            Type::Int(IntKind::Short, s, _) => Some(if *s { "s" } else { "t" }),
+            Type::Int(IntKind::Int, s, _) => Some(if *s { "i" } else { "j" }),
+            Type::Int(IntKind::Long32 | IntKind::Long, s, _) => Some(if *s { "l" } else { "m" }),
+            Type::Int(IntKind::LongLong, s, _) => Some(if *s { "x" } else { "y" }),
+            Type::Int(IntKind::Int128, s, _) => Some(if *s { "n" } else { "o" }),
             Type::Float => Some("f"),
             Type::Double(false) => Some("d"),
             Type::Double(true) => Some("e"),
@@ -359,25 +361,31 @@ impl Parser {
         match (builtin, t) {
             (Some(b), _) => b.to_string(),
             (None, Type::Ptr(to)) => {
-                let below = self.mangled_type(to, constant >> 1, seen);
-                let below = if constant & 2 != 0 { sub(format!("K{below}"), seen) } else { below };
+                let below = self.mangled_type(to, seen);
                 sub(format!("P{below}"), seen)
             }
-            (None, Type::Volatile(to)) => sub(format!("V{}", self.mangled_type(to, constant, seen)), seen),
-            (None, Type::Aligned(to, _)) => self.mangled_type(to, constant, seen),
+            // The qualifiers of a type are one part of its name, `volatile`
+            // before `const`.
+            (None, Type::Const(_) | Type::Volatile(_)) => {
+                let cv = t.cv();
+                let to = self.mangled_type(t.unqualified(), seen);
+                let (v, k) = (if cv.volatile { "V" } else { "" }, if cv.constant { "K" } else { "" });
+                sub(format!("{v}{k}{to}"), seen)
+            }
+            (None, Type::Aligned(to, _)) => self.mangled_type(to, seen),
             (None, Type::Record(id)) => match &self.types.record(*id).tag {
                 Some(tag) => sub(format!("{}{tag}", tag.len()), seen),
                 None => "v".into(),
             },
             (None, Type::Array(e, n)) => {
-                let e = self.mangled_type(e, constant, seen);
+                let e = self.mangled_type(e, seen);
                 sub(format!("A{}_{e}", n.map(|n| n.to_string()).unwrap_or_default()), seen)
             }
             (None, Type::Func(f)) => {
                 let mut s = String::from("F");
-                s.push_str(&self.mangled_type(&f.ret, 0, seen));
+                s.push_str(&self.mangled_type(&f.ret, seen));
                 for p in &f.params {
-                    s.push_str(&self.mangled_type(p, 0, seen));
+                    s.push_str(&self.mangled_type(p, seen));
                 }
                 if f.params.is_empty() {
                     s.push('v');
@@ -386,7 +394,7 @@ impl Parser {
                 sub(s, seen)
             }
             (None, Type::Vector(e, n, _)) => {
-                let e = self.mangled_type(e, 0, seen);
+                let e = self.mangled_type(e, seen);
                 sub(format!("Dv{n}_{e}"), seen)
             }
             (None, _) => "v".into(),
@@ -509,7 +517,7 @@ impl Parser {
                 (Type::Ptr(x), Type::Ptr(y)) if x.is_void() || y.is_void() => 2,
                 (Type::Ptr(_), Type::Ptr(_)) => 3,
                 (_, Type::Ptr(_)) if null => 2,
-                (Type::Int(k, _), Type::Int(IntKind::Int, true)) if *k < IntKind::Int => 1,
+                (Type::Int(k, _, _), Type::Int(IntKind::Int, true, _)) if *k < IntKind::Int => 1,
                 (Type::Float, Type::Double(false)) => 1,
                 (a, p) if a.is_arith() && p.is_arith() => 2,
                 (a, p) if a.is_vector() && self.lax_vector(a, p) => 2,
@@ -591,7 +599,7 @@ impl Parser {
                 if let Some(n) = self.literal_length(&s) {
                     return Ok(Some(Expr::int(n as u128, self.size_type(), loc)));
                 }
-                let callee = self.library_function("strlen", loc)?.expect("strlen is known");
+                let callee = self.library_function("strlen", loc).expect("strlen is known");
                 let f = callee.ty.func().cloned().expect("a function");
                 return self.finish_call(self.rvalue(callee), f, vec![s], loc).map(Some);
             }
@@ -631,7 +639,7 @@ impl Parser {
             && let (consteval::Const::Int(n), consteval::Const::Int(size)) = (n, size)
             && (n & self.size_mask()) <= (size & self.size_mask())
         {
-            let plain = self.library_function(base, loc)?.expect("known");
+            let plain = self.library_function(base, loc).expect("known");
             let pf = plain.ty.func().cloned().expect("a function");
             let args = args[..3].to_vec();
             return self.finish_call(self.rvalue(plain), pf, args, loc).map(Some);
@@ -668,32 +676,6 @@ impl Parser {
         }
     }
 
-    /// The function of the C library of that name, as declared, or as the
-    /// compiler knows it.
-    pub(super) fn library_function(&mut self, base: &str, loc: Loc) -> Result<Option<Expr>> {
-        if let Some(Sym::Global(sym, ty)) = self.lookup(base).cloned()
-            && ty.is_func()
-        {
-            return Ok(Some(Expr::new(ExprKind::Global(sym), ty, loc)));
-        }
-        let ret = match base {
-            "memcpy" | "memmove" | "memset" | "mempcpy" | "memchr" | "memrchr" | "memccpy" => {
-                Some(Type::ptr(Type::Void))
-            }
-            "strcpy" | "stpcpy" | "strncpy" | "stpncpy" | "strcat" | "strncat" | "strchr" | "strrchr" => {
-                Some(Type::ptr(self.char_type()))
-            }
-            "memcmp" | "strcmp" | "strncmp" => Some(INT),
-            "strlen" | "strlcpy" | "strlcat" => Some(self.size_type()),
-            _ => None,
-        };
-        let Some(ret) = ret else { return Ok(None) };
-        let f = Rc::new(FuncType { ret, params: vec![], variadic: false, prototyped: false });
-        let name: Rc<str> = base.into();
-        self.declare_function(&name, &name, f.clone(), loc)?;
-        Ok(Some(Expr::new(ExprKind::Global(name), Type::Func(f), loc)))
-    }
-
     /// The type of the checking function of the C library of a builtin
     /// (`__memcpy_chk` for `__builtin___memcpy_chk`).
     fn checking_function(&mut self, base: &str) -> Option<Rc<FuncType>> {
@@ -724,15 +706,21 @@ impl Parser {
         Some(Rc::new(FuncType { ret, params, variadic, prototyped: true }))
     }
 
-    /// `__builtin_constant_p(e)`: 1 for a constant of the front-end, 0 for
+    /// `__builtin_constant_p(e)`: 1 for a constant of the front-end (of the
+    /// addresses, only that of a string literal), 0 for
     /// an expression with side effects or of a type other than an integer
     /// or a pointer; else whether it is a constant once the module is
     /// optimized ([`crate::fortify`]), as clang has it from `-O1` on.
     pub(super) fn constant_p(&mut self, e: Expr, loc: Loc) -> Expr {
-        if consteval::eval(&e, &self.types).is_some() {
-            return Expr::int(1, INT, loc);
-        }
         let e = self.rvalue(e);
+        match consteval::eval(&e, &self.types) {
+            Some(consteval::Const::Addr(symbol, offset)) => {
+                let literal = offset == 0 && symbol.starts_with(".L.str.");
+                return Expr::int(literal.into(), INT, loc);
+            }
+            Some(_) => return Expr::int(1, INT, loc),
+            None => {}
+        }
         let scalar = (e.ty.is_integer() && !e.ty.is_wide_int()) || e.ty.is_pointer();
         if has_side_effects(&e) || !scalar || self.fctx.is_none() {
             return Expr::int(0, INT, loc);

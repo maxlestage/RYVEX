@@ -119,6 +119,9 @@ int main(void) {
     static_assert(sizeof local == SIZE * sizeof(int));
     constexpr int K = SIZE * 3;
     static_assert(K == 12);
+    static_assert(_Generic((typeof(K) *)0, const int *: 1, default: 0));
+    static_assert(_Generic((typeof(+K) *)0, int *: 1, default: 0));
+    static_assert(_Generic((typeof((int)SIZE) *)0, int *: 1, default: 0));
     const int *ps = &SIZE;
     line("constexpr", *ps + UC + K + (BIG >> 40) + (int)(HALF * 10));
     line("constexpr struct", ORIGIN.x * 10 + ORIGIN.y);

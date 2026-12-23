@@ -91,7 +91,7 @@ fn split_types(list: &str) -> Vec<String> {
 fn promote(t: &Type) -> Type {
     match t {
         Type::Float => Type::Double(false),
-        Type::Int(k, _) if *k < IntKind::Int => ryvex_c::types::INT,
+        Type::Int(k, _, _) if *k < IntKind::Int => ryvex_c::types::INT,
         t => t.clone(),
     }
 }

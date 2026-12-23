@@ -46,7 +46,7 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 const UCRT: &str = "ucrtbase.dll";
 
 /// The programs of `tests/c` that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 12] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 14] = [
     ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
@@ -59,6 +59,8 @@ const NOT_FOR_WINDOWS: [(&str, &str); 12] = [
     ("volatile.c", "waits for the signals of the timers of POSIX"),
     ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("vla_jumps.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+    ("vla_labels.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+    ("vla_sizeof.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its

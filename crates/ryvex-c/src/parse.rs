@@ -1,6 +1,6 @@
 //! The parser of C17 and C23, which also checks types: declarations,
 //! statements and (in [`expr`]) expressions become the typed tree of
-//! [`crate::ast`]. C23 ([`parse_packed`] with `c23`) has its words, its
+//! [`crate::ast`]. C23 ([`parse_packed`] with a [`Dialect`]) has its words, its
 //! prototypes and its `auto`; its other forms are read in every edition.
 //!
 //! The parser stops at the first error. GNU extensions the headers of the C
@@ -13,17 +13,20 @@
 //! some builtins. `#pragma pack` reaches the parser as a list of the places
 //! where the packing changes ([`parse_packed`]).
 //!
-//! Of the type qualifiers, `volatile` is followed everywhere (see
-//! [`crate::types::Type::Volatile`] and [`Expr::volatile`]) and `const` for
-//! the objects with static storage, which it sends to read-only data. All
-//! three are kept for a debugger on the variables, the members and what
+//! Of the type qualifiers, `volatile` and `const` are followed everywhere
+//! (see [`crate::types::Type::Volatile`], [`crate::types::Type::Const`],
+//! [`Expr::volatile`] and [`Expr::constant`]): `const` tells `_Generic` the
+//! types apart, and sends the objects with static storage to read-only
+//! data. All three are kept for a debugger on the variables, the members and what
 //! the functions return ([`Qualifiers`]).
 
 mod atomic;
 mod expr;
 mod fortify;
+mod library;
 mod symbols;
 
+use crate::Dialect;
 use crate::FpContract;
 use crate::ast::*;
 use crate::consteval;
@@ -184,6 +187,11 @@ impl Quals {
         top.or(self.below.above())
     }
 
+    /// `const` and `volatile` of the object itself.
+    fn cv(self) -> Cv {
+        Cv { constant: self.constant, volatile: self.volatile }
+    }
+
     fn or(self, o: Quals) -> Quals {
         Quals {
             constant: self.constant || o.constant,
@@ -230,6 +238,9 @@ enum Tag {
 struct Scope {
     syms: HashMap<Rc<str>, Sym>,
     tags: HashMap<Rc<str>, Tag>,
+    /// The labels the block declares of its own (`__label__ out;`), with
+    /// the name each has in the function.
+    labels: HashMap<Rc<str>, Rc<str>>,
 }
 
 struct SwitchCtx {
@@ -247,8 +258,20 @@ struct FnCtx {
     switches: Vec<SwitchCtx>,
     breakable: u32,
     loops: u32,
-    labels: HashSet<Rc<str>>,
-    gotos: Vec<(Rc<str>, Loc)>,
+    labels: HashMap<Rc<str>, Label>,
+    /// The scopes around the statement being parsed that no jump may enter.
+    within: Vec<Within>,
+    /// The number of statement expressions met.
+    statements: u32,
+    /// Each `goto`, with the scopes it is in.
+    gotos: Vec<(Rc<str>, Vec<Within>, Loc)>,
+    /// The labels whose address is taken, with the number it is
+    /// ([`Label::number`]) and where it is first taken.
+    addressed: HashMap<Rc<str>, (u32, Loc)>,
+    /// The first `goto *e`.
+    computed_goto: Option<Loc>,
+    /// The number of labels its blocks declared of their own.
+    local_labels: u32,
     /// The parameters with `pass_object_size(N)`: the local of the
     /// parameter, that of the size its caller passes after it, and `N`.
     sizes: Vec<(u32, u32, u8)>,
@@ -349,6 +372,20 @@ struct Param {
     /// `pass_object_size(N)` (or `pass_dynamic_object_size(N)`, with
     /// `true`): the caller passes `__builtin_object_size(arg, N)` after it.
     pos: Option<(u8, bool)>,
+    /// The token its declaration starts at.
+    start: usize,
+    /// When its type has an array of variable length, what a definition
+    /// reads again to compute the length ([`Parser::sized_param`]).
+    sized: Option<Sized>,
+}
+
+/// Where the declaration of a parameter is read again: its declarators,
+/// with the type before them and its qualifiers.
+#[derive(Clone, Debug)]
+struct Sized {
+    at: usize,
+    base: Type,
+    quals: Quals,
 }
 
 /// A declarator: the name, its place, the type, the qualifiers of the object
@@ -377,8 +414,15 @@ pub struct Parser {
     globals: HashMap<Rc<str>, GlobalState>,
     fctx: Option<FnCtx>,
     counter: u32,
+    /// How many labels had their address taken ([`Label::number`]).
+    addressed: u32,
+    /// How many enumerations have been numbered ([`Type::Int`]).
+    enums: u32,
     /// The parameters of the last function declarator parsed.
     last_params: Vec<Param>,
+    /// The scope of these parameters, with the tags and the enumerators
+    /// they declare: that of the function when this is its definition.
+    last_scope: Scope,
     char_signed: bool,
     /// The symbols of functions declared `static`.
     static_funcs: HashSet<Rc<str>>,
@@ -423,6 +467,15 @@ pub struct Parser {
     /// The depth of the lists of parameters being parsed: an array of
     /// variable length there is a pointer, its length not evaluated.
     in_params: u32,
+    /// An array of variable length was read among parameters
+    /// ([`Param::sized`]).
+    sized: bool,
+    /// The next specifiers may have no type at all, at the start of a
+    /// declaration of the file (`main() {}`, where C89 has an `int`).
+    type_may_miss: bool,
+    /// The qualifiers in the brackets of the array read last, those of the
+    /// pointer when it is a parameter (`int a[const 3]`).
+    bracket_quals: Quals,
     /// The `pass_object_size` of the parameter being declared.
     pos_attr: Option<(u8, bool)>,
     /// What the attributes of the declaration being parsed say of a
@@ -449,8 +502,11 @@ pub struct Parser {
     /// call (another name may have the same symbol: the one of the
     /// library, as glibc's `__realpath_alias`).
     gnu_copies: HashMap<Rc<str>, Rc<str>>,
+    /// The symbols of the functions declared `inline` with `gnu_inline`.
+    gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
     c23: bool,
+    dialect: Dialect,
     /// The initializer of the object being declared, read already to give
     /// it its type (`auto x = 1.5;`): what its declaration initializes it
     /// with in place of the tokens after a `=`.
@@ -533,15 +589,15 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![], vec![], vec![], vec![], false)
+    parse_packed(tokens, target, vec![], vec![], vec![], vec![], Dialect::default())
 }
 
 /// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
 /// is the index of the first token a pragma applies to and the packing it
 /// sets (0 for none), in the order of the tokens; and with the pragmas of
 /// the contraction of products and of the access to the environment of
-/// floats, by token too; and with those that make symbols weak. With
-/// `c23`, the unit is read as C23.
+/// floats, by token too; with those that make symbols weak; and in the
+/// dialect given.
 pub fn parse_packed(
     tokens: Vec<Token>,
     target: Target,
@@ -549,14 +605,15 @@ pub fn parse_packed(
     contracts: Vec<(usize, Option<FpContract>, Loc)>,
     fenvs: Vec<(usize, bool, Loc)>,
     weaks: Vec<WeakPragma>,
-    c23: bool,
+    dialect: Dialect,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
     p.contracts = contracts;
     p.fenvs = fenvs;
     p.symbols.pragmas = weaks;
-    if c23 {
+    p.dialect = dialect;
+    if dialect.c23 {
         p.c23_words();
     }
     match p.unit() {
@@ -637,7 +694,10 @@ impl Parser {
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
+            addressed: 0,
+            enums: 0,
             last_params: vec![],
+            last_scope: Scope::default(),
             char_signed: char_is_signed(target),
             static_funcs: HashSet::new(),
             external_decls: HashSet::new(),
@@ -654,6 +714,9 @@ impl Parser {
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
+            sized: false,
+            type_may_miss: false,
+            bracket_quals: Quals::default(),
             pos_attr: None,
             decl_extra: FnExtra::default(),
             missing: None,
@@ -663,7 +726,9 @@ impl Parser {
             overloads: HashMap::new(),
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
+            gnu_inline: HashSet::new(),
             c23: false,
+            dialect: Dialect::default(),
             inferred: None,
             name_attrs: Attrs::default(),
         };
@@ -671,7 +736,7 @@ impl Parser {
         // The names GCC and clang give the 128-bit integers.
         if !p.types.ilp32 {
             for (name, signed) in [("__int128_t", true), ("__uint128_t", false)] {
-                p.declare(name.into(), Sym::Typedef(Type::Int(IntKind::Int128, signed), Quals::default(), None));
+                p.declare(name.into(), Sym::Typedef(Type::int(IntKind::Int128, signed), Quals::default(), None));
             }
         }
         p
@@ -872,8 +937,15 @@ impl Parser {
     }
 
     /// The alignment `_Alignof` gives an expression: that of the object it
-    /// designates, as the name of its type may say, else that of its type.
+    /// designates, as the name of its type may say, or that its declarations
+    /// ask for the code of a function, else that of its type.
     pub(super) fn align_of_expr(&self, e: &Expr) -> u64 {
+        if let ExprKind::Global(sym) = &e.kind
+            && e.ty.is_func()
+            && let Some(&align) = self.unit.code_aligns.get(sym)
+        {
+            return align.into();
+        }
         self.types.named_align(&e.ty, self.named_align_of(e))
     }
 
@@ -905,7 +977,7 @@ impl Parser {
     }
 
     fn char_type(&self) -> Type {
-        Type::char_type(self.char_signed)
+        Type::plain_char(self.char_signed)
     }
 
     /// Whether `long` has 32 bits and pointers 64 (LLP64): Windows.
@@ -924,12 +996,23 @@ impl Parser {
         if self.long32() { IntKind::Long32 } else { IntKind::Long }
     }
 
+    /// The alignment `aligned` without a number asks: the largest that is of
+    /// use for a scalar on the target, as GCC and clang have it.
+    fn largest_align(&self) -> u64 {
+        if matches!(self.arch, Arch::Armv7 | Arch::S390x) { 8 } else { 16 }
+    }
+
+    /// `int64_t` on the target.
+    fn int64_kind(&self) -> IntKind {
+        if self.long32() || self.os == Os::Macos { IntKind::LongLong } else { IntKind::Long }
+    }
+
     /// `size_t`: the type of `sizeof`.
     fn size_type(&self) -> Type {
         if self.types.ilp32 {
             UINT
         } else if self.llp64() {
-            Type::Int(IntKind::LongLong, false)
+            Type::int(IntKind::LongLong, false)
         } else {
             ULONG
         }
@@ -940,7 +1023,7 @@ impl Parser {
         if self.types.ilp32 {
             INT
         } else if self.llp64() {
-            Type::Int(IntKind::LongLong, true)
+            Type::int(IntKind::LongLong, true)
         } else {
             LONG
         }
@@ -1075,6 +1158,7 @@ impl Parser {
         self.decl_extra = FnExtra::default();
         self.missing = None;
         self.symbol_attrs = SymbolAttrs::default();
+        self.type_may_miss = true;
         let (base, storage, attrs) = self.declspec()?;
         let spec_extra = std::mem::take(&mut self.decl_extra);
         let spec_missing = self.missing.take();
@@ -1094,7 +1178,7 @@ impl Parser {
             let symbol_attrs = spec_symbol.with(std::mem::take(&mut self.symbol_attrs));
             let mut extra = spec_extra.clone();
             extra.merge(std::mem::take(&mut self.decl_extra));
-            let attrs = attrs.with(more);
+            let mut attrs = attrs.with(more);
             let typedef_align = (storage == Storage::Typedef).then_some(attrs.align);
             d.ty = self.declared_type(d.ty, &more, typedef_align)?;
             let Some((name, loc)) = d.name.clone() else {
@@ -1146,9 +1230,17 @@ impl Parser {
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                // `inline` as GNU C89 has it: every such function of the
+                // unit with `-fgnu89-inline`, or one that a declaration
+                // gave the attribute.
+                attrs.gnu_inline |= self.dialect.gnu_inline || self.gnu_inline.contains(&sym);
+                if attrs.gnu_inline && attrs.inline {
+                    self.gnu_inline.insert(sym.clone());
+                }
                 if let Some(hidden) = attrs.hidden {
                     self.unit.visibility.insert(sym.clone(), hidden);
                 }
+                self.align_code(&sym, attrs.align, loc)?;
                 if attrs.hint != Inline::Auto {
                     self.hints.insert(sym.clone(), attrs.hint);
                 }
@@ -1173,6 +1265,7 @@ impl Parser {
                     // there to be inlined; elsewhere the external one.
                     let copy: Rc<str> = format!("{sym}.inline").into();
                     self.hints.insert(copy.clone(), attrs.hint);
+                    self.align_code(&copy, attrs.align, loc)?;
                     self.gnu_copies.insert(name.clone(), copy.clone());
                     return self.function_def(
                         name,
@@ -1358,7 +1451,7 @@ impl Parser {
         let merge = |old: &Rc<FuncType>, f: Rc<FuncType>| if old.prototyped || !f.prototyped { old.clone() } else { f };
         let ty = match self.scopes[0].syms.get(name) {
             Some(Sym::Global(_, Type::Func(old))) => {
-                if !self.types.compatible(&Type::Func(old.clone()), &Type::Func(f.clone())) {
+                if !self.types.compatible_loosely(&Type::Func(old.clone()), &Type::Func(f.clone())) {
                     return err(loc, format!("conflicting types for '{name}'"));
                 }
                 merge(old, f)
@@ -1366,7 +1459,7 @@ impl Parser {
             _ => f,
         };
         let of_symbol = match self.unit.func_types.get(sym) {
-            Some(old) if self.types.compatible(&Type::Func(old.clone()), &Type::Func(ty.clone())) => {
+            Some(old) if self.types.compatible_loosely(&Type::Func(old.clone()), &Type::Func(ty.clone())) => {
                 Some(merge(old, ty.clone()))
             }
             // The type another name gave the symbol stays.
@@ -1381,6 +1474,20 @@ impl Parser {
             self.declare(name.clone(), sym_entry.clone());
         }
         self.scopes[0].syms.insert(name.clone(), sym_entry);
+        Ok(())
+    }
+
+    /// Keeps the alignment an attribute `aligned` of a function asks for its
+    /// code, 0 for none ([`Unit::code_aligns`]).
+    pub(super) fn align_code(&mut self, sym: &Rc<str>, align: u64, loc: Loc) -> Result<()> {
+        if align == 0 {
+            return Ok(());
+        }
+        let Ok(align) = u32::try_from(align) else {
+            return err(loc, format!("an alignment of {align} bytes is not supported for a function"));
+        };
+        let kept = self.unit.code_aligns.entry(sym.clone()).or_default();
+        *kept = align.max(*kept);
         Ok(())
     }
 
@@ -1585,7 +1692,7 @@ impl Parser {
         } else if name == "constructor" || name == "destructor" {
             attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
         } else if name == "aligned" {
-            attrs.align = attrs.align.max(16);
+            attrs.align = attrs.align.max(self.largest_align());
         } else if self.missing_attribute(&name, t.loc)? {
         } else if name == "ms_struct" && !self.types.ms_layout {
             return err(t.loc, "the attribute 'ms_struct' is not supported on this target");
@@ -1695,7 +1802,8 @@ impl Parser {
     fn specifiers(&mut self) -> Result<(Type, Storage, Attrs)> {
         let mut storage = Storage::None;
         let mut attrs = Attrs::default();
-        let loc = self.loc();
+        let (start, loc) = (self.pos, self.loc());
+        let may_miss = std::mem::take(&mut self.type_may_miss);
         // Counts of the type specifiers.
         let (mut void, mut bool_, mut char_, mut short, mut int, mut long, mut float, mut double) =
             (0, 0, 0, 0, 0, 0, 0, 0);
@@ -1779,8 +1887,8 @@ impl Parser {
                     self.expect("(")?;
                     let place = self.loc();
                     let a = if self.is_type_start() {
-                        let (ty, named) = self.named_type_name()?;
-                        self.types.named_align(&ty, named)
+                        let (ty, quals) = self.qualified_type_name()?;
+                        self.types.named_align(&ty, quals.align)
                     } else {
                         let e = self.cond_expr()?;
                         match consteval::int(&e, &self.types) {
@@ -1833,16 +1941,15 @@ impl Parser {
                         "struct" | "union" => self.without_symbol(|p| p.record_spec(&*t.text == "union"))?,
                         "enum" => self.without_symbol(Parser::enum_spec)?,
                         "typeof" => {
-                            let (ty, volatile, align) = self.typeof_spec()?;
-                            attrs.quals.volatile |= volatile;
-                            attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
+                            let (ty, quals) = self.typeof_spec()?;
+                            attrs.quals = attrs.quals.or(quals);
                             ty
                         }
                         // Without its qualifiers (C23), `_Atomic` one of
                         // them.
                         "__typeof_unqual__" => {
-                            let (ty, _, align) = self.typeof_spec()?;
-                            attrs.quals = attrs.quals.or(Quals { align, ..Quals::default() });
+                            let (ty, quals) = self.typeof_spec()?;
+                            attrs.quals = attrs.quals.or(Quals { align: quals.align, ..Quals::default() });
                             ty.value().clone()
                         }
                         _ => self.va_list_type(),
@@ -1891,7 +1998,7 @@ impl Parser {
             if attrs.vector.is_some() {
                 return err(loc, "a vector of _BitInt is not supported");
             }
-            return Ok((Type::Int(IntKind::BitInt(n as u8), is_signed), storage, attrs));
+            return Ok((Type::int(IntKind::BitInt(n as u8), is_signed), storage, attrs));
         }
         // No type but `auto` in C23, or `__auto_type`: that of the
         // initializer, which the declaration reads.
@@ -1921,7 +2028,7 @@ impl Parser {
                     if int128 > 1 || counted > int128 + signed + unsigned {
                         return err(loc, "invalid combination of type specifiers");
                     }
-                    return Ok((Type::Int(IntKind::Int128, is_signed), storage, attrs));
+                    return Ok((Type::int(IntKind::Int128, is_signed), storage, attrs));
                 }
                 match (void, bool_, char_, short, int, long, float, double) {
                     (1, 0, 0, 0, 0, 0, 0, 0) if signed + unsigned == 0 => Type::Void,
@@ -1933,18 +2040,31 @@ impl Parser {
                             Type::char_type(is_signed)
                         }
                     }
-                    (0, 0, 0, 1, 0 | 1, 0, 0, 0) => Type::Int(IntKind::Short, is_signed),
+                    (0, 0, 0, 1, 0 | 1, 0, 0, 0) => Type::int(IntKind::Short, is_signed),
                     (0, 0, 0, 0, 0 | 1, 0, 0, 0) => {
                         if counted == 0 {
                             if self.at_end() {
                                 return err(loc, "expected a declaration");
                             }
-                            return err(loc, format!("unknown type name '{}'", self.peek().text));
+                            // The first of two names, or a name before a
+                            // `*`, is that of a type nothing declares; else
+                            // the type is missing, an `int` in C89.
+                            let name =
+                                self.is_ident() && self.peek_at(1).is_none_or(|t| t.kind == Kind::Ident || t.is("*"));
+                            if name || self.pos == start && !may_miss {
+                                return err(loc, format!("unknown type name '{}'", self.peek().text));
+                            }
+                            if !self.dialect.implicit_int {
+                                return err(
+                                    self.loc(),
+                                    "type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int",
+                                );
+                            }
                         }
-                        Type::Int(IntKind::Int, is_signed)
+                        Type::int(IntKind::Int, is_signed)
                     }
-                    (0, 0, 0, 0, 0 | 1, 1, 0, 0) => Type::Int(self.long_kind(), is_signed),
-                    (0, 0, 0, 0, 0 | 1, 2, 0, 0) => Type::Int(IntKind::LongLong, is_signed),
+                    (0, 0, 0, 0, 0 | 1, 1, 0, 0) => Type::int(self.long_kind(), is_signed),
+                    (0, 0, 0, 0, 0 | 1, 2, 0, 0) => Type::int(IntKind::LongLong, is_signed),
                     (0, 0, 0, 0, 0, 0, 1, 0) if signed + unsigned == 0 => Type::Float,
                     (0, 0, 0, 0, 0, 0, 0, 1) if signed + unsigned == 0 => Type::Double(false),
                     (0, 0, 0, 0, 0, 1, 0, 1) if signed + unsigned == 0 => Type::Double(true),
@@ -1966,6 +2086,7 @@ impl Parser {
         let ext = kind == VectorAttr::Ext;
         Ok(match ty {
             Type::Ptr(t) => Type::Ptr(Rc::new(self.vector_type((*t).clone(), vector)?)),
+            Type::Const(t) => Type::Const(Rc::new(self.vector_type((*t).clone(), vector)?)),
             Type::Volatile(t) => Type::Volatile(Rc::new(self.vector_type((*t).clone(), vector)?)),
             // A vector of the type inside, aligned as a vector.
             Type::Aligned(t, _) => self.vector_type((*t).clone(), vector)?,
@@ -1977,7 +2098,7 @@ impl Parser {
             old if matches!(kind, VectorAttr::Scalar(_)) => {
                 let float = kind == VectorAttr::Scalar(true);
                 match (&old, n) {
-                    (Type::Int(_, signed), _) if !float => {
+                    (Type::Int(_, signed, _), _) if !float => {
                         let kind = match n {
                             1 => IntKind::Char,
                             2 => IntKind::Short,
@@ -1987,7 +2108,7 @@ impl Parser {
                             _ if self.types.pointer_size() == 8 => IntKind::Int128,
                             _ => return err(loc, "an integer of 16 bytes is not supported on this target"),
                         };
-                        Type::Int(kind, *signed)
+                        Type::int(kind, *signed)
                     }
                     (Type::Float | Type::Double(_), 4) if float => Type::Float,
                     (Type::Float | Type::Double(_), 8) if float => Type::Double(false),
@@ -2005,7 +2126,7 @@ impl Parser {
                     VectorAttr::Mode(..) | VectorAttr::Scalar(_) => "mode",
                 };
                 let ok = match &elem {
-                    Type::Int(k, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
+                    Type::Int(k, _, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
                     Type::Float | Type::Double(false) => true,
                     Type::Double(true) => !self.types.quad,
                     _ => false,
@@ -2055,7 +2176,7 @@ impl Parser {
     /// The type of `__builtin_va_list` on the target.
     fn va_list_type(&mut self) -> Type {
         if self.va_list_is_pointer() {
-            return Type::ptr(Type::char_type(true));
+            return Type::ptr(self.char_type());
         }
         match self.arch {
             Arch::X86_64 => {
@@ -2118,20 +2239,30 @@ impl Parser {
         id
     }
 
-    /// The type of `typeof`, whether it is that of a volatile object, and
-    /// the alignment the name of a type gives it ([`Quals::align`]), kept as
-    /// GCC and clang keep it: `typeof(v)` of a variable declared `u32a v` is
-    /// `u32a`, aligned as it says ([`Parser::typeof_align`]).
-    fn typeof_spec(&mut self) -> Result<(Type, bool, NamedAlign)> {
+    /// The type of `typeof`, with its qualifiers: those of the object an
+    /// lvalue designates, and the alignment the name of a type gives it
+    /// ([`Quals::align`]), kept as GCC and clang keep it: `typeof(v)` of a
+    /// variable declared `u32a v` is `u32a`, aligned as it says
+    /// ([`Parser::typeof_align`]).
+    fn typeof_spec(&mut self) -> Result<(Type, Quals)> {
         self.expect("(")?;
         let out = if self.is_type_start() {
-            let (ty, named) = self.named_type_name()?;
-            (ty, false, named)
+            let (ty, quals) = self.qualified_type_name()?;
+            (ty, Quals { name: None, below: Qualifiers::default(), ..quals })
         } else {
             let e = self.expr()?;
             let align = self.typeof_align(&e);
             let align = if align.on(&e.ty) == 0 { NamedAlign::NONE } else { align };
-            (e.ty, e.volatile, align)
+            let quals = Quals { constant: e.constant, volatile: e.volatile, align, ..Quals::default() };
+            let ty = e.ty.clone();
+            // C evaluates the operand, which may compute the sizes.
+            if ty.is_variably_modified()
+                && self.in_params == 0
+                && let Some(e) = self.evaluated(e)
+            {
+                self.pending_sizes.push(e);
+            }
+            (ty, quals)
         };
         self.expect(")")?;
         Ok(out)
@@ -2216,7 +2347,7 @@ impl Parser {
                         return err(e.loc, format!("a bit-field of type {} is not supported", self.types.name(&ty)));
                     }
                     let bits = match ty {
-                        Type::Int(k @ IntKind::BitInt(_), _) => u64::from(k.width()),
+                        Type::Int(k @ IntKind::BitInt(_), _, _) => u64::from(k.width()),
                         _ => self.size_of(&ty) * 8,
                     };
                     if w < 0 || w as u64 > bits {
@@ -2264,7 +2395,13 @@ impl Parser {
         while self.is_attr_start() {
             self.any_attribute(&mut attrs)?;
         }
-        if !self.types.layout(id, members, Packing { packed: attrs.packed, align: attrs.align.max(1), pack }) {
+        let packing = Packing { packed: attrs.packed, align: attrs.align.max(1), pack };
+        if self.types.too_large(union, &members, packing) {
+            let limit = self.types.size_limit();
+            let kind = if union { "union" } else { "structure" };
+            return err(open, format!("the {kind} is too large: it reaches {limit} bytes"));
+        }
+        if !self.types.layout(id, members, packing) {
             return err(
                 open,
                 "a bit-field the front-end cannot read in one unit of its type is not supported \
@@ -2309,10 +2446,7 @@ impl Parser {
             let Some((name, loc)) = tag else { return err(self.loc(), "expected '{' or a tag") };
             if let Some(ty) = fixed {
                 // A declaration of the enumeration with its type, complete.
-                if !matches!(self.scopes.last().expect("scope").tags.get(&name), Some(Tag::Enum(t)) if *t == ty) {
-                    self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
-                }
-                return Ok(ty);
+                return Ok(self.enum_type(ty, Some(name)));
             }
             return match self.lookup_tag(&name) {
                 Some(Tag::Enum(t)) => Ok(t.clone()),
@@ -2321,7 +2455,10 @@ impl Parser {
                 None => Ok(INT),
             };
         }
-        self.expect("{")?;
+        let tag = tag.map(|(name, _)| name);
+        // Known by its tag to its own enumerators already.
+        let fixed = fixed.map(|ty| self.enum_type(ty, tag.clone()));
+        let open = self.expect("{")?;
         let mut values: Vec<(Rc<str>, i64, Loc)> = vec![];
         let mut next: i64 = 0;
         while !self.eat("}") {
@@ -2363,29 +2500,60 @@ impl Parser {
             for (name, v, _) in values {
                 self.declare(name, Sym::Enum(v, ty.clone()));
             }
-            if let Some((name, _)) = tag {
-                self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
-            }
             return Ok(ty);
+        } else if attrs.packed {
+            // The narrowest type that holds the values, as GCC and clang
+            // have it but for the Microsoft compiler's targets.
+            if self.os == Os::Windows {
+                return err(open, "the attribute 'packed' of an enumeration is not supported on this target");
+            }
+            let holds = |bits: u32| {
+                if min < 0 { min >= -1 << (bits - 1) && max < 1 << (bits - 1) } else { max < 1 << bits }
+            };
+            let narrow = [(8, IntKind::Char), (16, IntKind::Short), (32, IntKind::Int)];
+            Type::int(narrow.iter().find(|n| holds(n.0)).map_or(wide, |n| n.1), min < 0)
         } else if self.os == Os::Windows {
             // Always int, as the Microsoft compiler has it.
             INT
         } else if min >= 0 {
-            if max <= u32::MAX as i64 { UINT } else { Type::Int(wide, false) }
+            if max <= u32::MAX as i64 { UINT } else { Type::int(wide, false) }
         } else if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
             INT
         } else {
-            Type::Int(wide, true)
+            Type::int(wide, true)
         };
+        let ty = self.enum_type(ty, tag);
         for (name, v, _) in values {
             // The constants themselves are ints when they fit.
             let cty = if v >= i32::MIN as i64 && v <= i32::MAX as i64 { INT } else { ty.clone() };
             self.declare(name, Sym::Enum(v, cty));
         }
-        if let Some((name, _)) = tag {
-            self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
-        }
         Ok(ty)
+    }
+
+    /// The type of an enumeration whose values have the integer type `ty`,
+    /// under its tag if it has one: the one the tag has in this scope with
+    /// that type (declared before its definition), else one of a new number
+    /// ([`Type::Int`]).
+    fn enum_type(&mut self, ty: Type, tag: Option<Rc<str>>) -> Type {
+        let tags = &mut self.scopes.last_mut().expect("scope").tags;
+        if let Some(name) = &tag
+            && let Some(Tag::Enum(t)) = tags.get(name)
+            && *t == ty
+        {
+            return t.clone();
+        }
+        let ty = match ty {
+            Type::Int(kind, signed, _) => {
+                self.enums += 1;
+                Type::Int(kind, signed, self.enums)
+            }
+            ty => ty,
+        };
+        if let Some(name) = tag {
+            tags.insert(name, Tag::Enum(ty.clone()));
+        }
+        ty
     }
 
     // --- Declarators ---
@@ -2424,7 +2592,7 @@ impl Parser {
         }
         while self.eat("*") {
             let below = self.types.named_below(&ty, quals.align);
-            ty = Type::ptr_to_aligned(ty, quals.volatile, below);
+            ty = Type::ptr_to_aligned(ty, quals.cv(), below);
             let below = quals.chain();
             quals = Quals { below, ..self.qualifiers()? };
             if let Some(loc) = quals.atomic.take() {
@@ -2444,9 +2612,11 @@ impl Parser {
                 self.check_named_elements(&elem, quals.align, loc)?;
             }
             let saved_params = std::mem::take(&mut self.last_params);
+            let saved_scope = std::mem::take(&mut self.last_scope);
             let end = self.pos;
             self.pos = start + 1;
             self.last_params = saved_params;
+            self.last_scope = saved_scope;
             let d = self.declarator(ty, quals)?;
             self.expect(")")?;
             self.pos = end;
@@ -2526,15 +2696,17 @@ impl Parser {
         }
         if self.eat("[") {
             let loc = self.loc();
+            let mut quals = Quals::default();
             loop {
-                if self.eat("static") {
-                    continue;
+                if self.eat("const") {
+                    quals.constant = true;
+                } else if self.eat("volatile") {
+                    quals.volatile = true;
+                } else if self.eat("restrict") {
+                    quals.restrict = true;
+                } else if !self.eat("static") {
+                    break;
                 }
-                if self.is("const") || self.is("volatile") || self.is("restrict") {
-                    self.pos += 1;
-                    continue;
-                }
-                break;
             }
             // The length: none, a constant, or an expression evaluated
             // when the program runs (`[*]` in a prototype: unknown).
@@ -2551,16 +2723,19 @@ impl Parser {
             } else {
                 let e = self.assign_expr()?;
                 self.expect("]")?;
-                match consteval::int(&e, &self.types) {
-                    Some(n) if n >= 0 => Some(n as u64),
-                    Some(_) => return err(e.loc, "the size of an array is negative"),
+                match consteval::length(&e, &self.types) {
+                    Some(Ok(n)) => Some(n),
+                    Some(Err(true)) => return err(e.loc, "the size of an array is negative"),
+                    Some(Err(false)) => return err(loc, "array is too large"),
                     None => {
                         variable = Some(Some(e));
                         None
                     }
                 }
             };
+            let first = self.pending_sizes.len();
             let elem = self.type_suffix(ty)?;
+            self.bracket_quals = quals;
             if elem.is_func() {
                 return err(loc, "an array of functions");
             }
@@ -2573,31 +2748,60 @@ impl Parser {
                     (None, Some(n)) => Some(Expr::int(n as u128, self.size_type(), loc)),
                     (None, None) => return err(loc, "an array of unknown size of arrays of variable length"),
                 };
-                return self.variable_array(elem, len, loc);
+                return self.variable_array(elem, len, first, loc);
+            }
+            if let Some(n) = len {
+                self.check_array_size(&elem, n, loc)?;
             }
             return Ok(Type::Array(Rc::new(elem), len));
         }
         Ok(ty)
     }
 
+    /// Refuses an array of `n` elements that reaches the size no object has
+    /// ([`Types::size_limit`]), as clang does.
+    fn check_array_size(&self, elem: &Type, n: u64, loc: Loc) -> Result<()> {
+        if self.types.size(elem).checked_mul(n).is_some_and(|size| size < self.types.size_limit()) {
+            return Ok(());
+        }
+        err(loc, format!("array is too large ({n} elements)"))
+    }
+
     /// An array of variable length of `elem`, of `len` elements: in a list
-    /// of parameters, where only its elements matter, without a size; in a
-    /// function, with a hidden local for its size and the computation of
-    /// it pending ([`Parser::pending_sizes`]).
-    fn variable_array(&mut self, elem: Type, len: Option<Expr>, loc: Loc) -> Result<Type> {
+    /// of parameters, without a size, which only a definition computes
+    /// ([`Parser::sized_param`]); in a function, with a hidden local for its
+    /// size and the computation of it pending ([`Parser::pending_sizes`]).
+    /// The pending computations from `first` on are those of `elem`: the
+    /// lengths are evaluated in the order they are written, this one before
+    /// them.
+    fn variable_array(&mut self, elem: Type, len: Option<Expr>, first: usize, loc: Loc) -> Result<Type> {
+        if !self.types.is_complete(&elem) {
+            return err(loc, format!("array of incomplete type '{}'", self.types.name(&elem)));
+        }
         if self.in_params > 0 {
+            self.sized = true;
             return Ok(Type::Vla(Rc::new(elem), u32::MAX));
         }
         if self.fctx.is_none() {
             return err(loc, "an array of variable length outside a function");
         }
-        let len = len.expect("a length outside the parameters");
+        // A definition reads its parameters again.
+        let Some(len) = len else {
+            return err(loc, "variable length array must be bound in function definition");
+        };
         let len = self.rvalue(len);
         if !len.ty.is_integer() {
             return err(len.loc, "the length of an array is not an integer");
         }
         let st = self.size_type();
-        let len = self.cast(len, &st);
+        let mut len = self.cast(len, &st);
+        if self.pending_sizes.len() > first && consteval::int(&len, &self.types).is_none() {
+            let id = self.add_local(".vla.length".into(), st.clone(), 1, false, loc);
+            let local = Expr::new(ExprKind::Local(id), st.clone(), loc);
+            let assign = ExprKind::Assign(Box::new(local.clone()), Box::new(len));
+            self.pending_sizes.insert(first, Expr::new(assign, st.clone(), loc));
+            len = local;
+        }
         let elem_size = self.size_expr(&elem, loc);
         let id = self.add_local(".vla.size".into(), st.clone(), 1, false, loc);
         let total = Expr::new(ExprKind::Binary(BinOp::Mul, Box::new(len), Box::new(elem_size)), st.clone(), loc);
@@ -2620,6 +2824,7 @@ impl Parser {
         if ret.is_func() || ret.is_array() {
             return err(loc, "a function cannot return a function or an array");
         }
+        self.last_scope = Scope::default();
         // The result and the parameters are values, which no qualifier
         // changes.
         let ret = ret.value().clone();
@@ -2651,6 +2856,8 @@ impl Parser {
                     volatile: false,
                     quals: Qualifiers::default(),
                     pos: None,
+                    start: self.pos,
+                    sized: None,
                 });
                 if !self.eat(",") {
                     break;
@@ -2666,12 +2873,89 @@ impl Parser {
             let list_result = self.without_symbol(|p| p.param_list(&mut list, &mut variadic));
             self.in_params -= 1;
             list_result?;
-            self.scopes.pop();
+            self.last_scope = self.scopes.pop().unwrap_or_default();
             self.expect(")")?;
         }
         let params: Vec<Type> = list.iter().map(|p| p.ty.value().clone()).collect();
         self.last_params = list;
         Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
+    }
+
+    /// The declaration of a parameter in a list.
+    fn param(&mut self) -> Result<Param> {
+        let (loc, start) = (self.loc(), self.pos);
+        self.pos_attr = None;
+        let outer = std::mem::take(&mut self.sized);
+        let (base, _, attrs) = self.declspec()?;
+        if attrs.alignas {
+            return err(loc, "'_Alignas' cannot be applied to a parameter");
+        }
+        let again = Sized { at: self.pos, base: base.clone(), quals: attrs.quals };
+        let d = self.param_declarator(base, attrs.quals)?;
+        let sized = self.sized.then_some(again);
+        self.sized |= outer;
+        let name = d.name.as_ref().map(|n| n.0.clone());
+        let (ty, volatile, quals) = self.param_type(d, loc)?;
+        Ok(Param { name, ty, loc, volatile, quals, pos: self.pos_attr.take(), start, sized })
+    }
+
+    /// The declarator of a parameter, with the attributes after it, as
+    /// `int b __attribute__((unused))`: read and left, but a vector.
+    fn param_declarator(&mut self, base: Type, quals: Quals) -> Result<Declarator> {
+        self.bracket_quals = Quals::default();
+        let mut d = self.declarator(base, quals)?;
+        let mut more = std::mem::take(&mut self.name_attrs);
+        while self.is_attr_start() {
+            self.any_attribute(&mut more)?;
+        }
+        d.ty = self.declared_type(d.ty, &more, None)?;
+        Ok(d)
+    }
+
+    /// The type and the qualifiers of a parameter declared by `d`. An array
+    /// is a pointer to its elements, which have the qualifiers; the pointer
+    /// has those in the brackets.
+    fn param_type(&self, d: Declarator, loc: Loc) -> Result<(Type, bool, Qualifiers)> {
+        Ok(match d.ty {
+            Type::Array(e, _) | Type::Vla(e, _) => {
+                let below = self.types.named_below(&e, d.quals.align);
+                let ty = Type::ptr_to_aligned((*e).clone(), d.quals.cv(), below);
+                let quals = Quals { below: d.quals.chain(), ..self.bracket_quals };
+                (ty, quals.volatile, quals.chain())
+            }
+            t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
+            t if t.is_void() => return err(loc, "a parameter cannot be void"),
+            t => (t, d.quals.volatile, d.quals.chain()),
+        })
+    }
+
+    /// The type of a parameter of the function being defined that has an
+    /// array of variable length ([`Param::sized`]). Its declarator is read
+    /// again, where the parameters before it are locals: the computation of
+    /// the lengths is then pending ([`Parser::pending_sizes`]), that of the
+    /// parameter itself too, which is a pointer, for what it does besides
+    /// (`int a[i++]`).
+    fn sized_param(&mut self, p: &Param, Sized { at, base, quals }: Sized) -> Result<Type> {
+        let body = std::mem::replace(&mut self.pos, at);
+        let (mut base, mut quals) = (base, quals);
+        if base.is_variably_modified() {
+            // `typeof(int[n]) *p`: the type before the declarators too.
+            self.pos = p.start;
+            let (again, _, attrs) = self.declspec()?;
+            (base, quals) = (again, attrs.quals);
+        }
+        loop {
+            let mark = self.pending_sizes.len();
+            let d = self.param_declarator(base.clone(), quals)?;
+            if d.name.as_ref().map(|n| &n.0) != p.name.as_ref() {
+                // Another parameter of a declaration of the old style.
+                self.pending_sizes.truncate(mark);
+                self.expect(",")?;
+                continue;
+            }
+            self.pos = body;
+            return Ok(self.param_type(d, p.loc)?.0);
+        }
     }
 
     /// The declarations of a list of parameters, up to its `)`.
@@ -2682,47 +2966,11 @@ impl Parser {
                     *variadic = true;
                     break;
                 }
-                let ploc = self.loc();
-                self.pos_attr = None;
-                let (base, _, pattrs) = self.declspec()?;
-                if pattrs.alignas {
-                    return err(ploc, "'_Alignas' cannot be applied to a parameter");
+                let p = self.param()?;
+                if let Some(n) = &p.name {
+                    self.declare(n.clone(), Sym::Local(u32::MAX, p.ty.clone()));
                 }
-                let mut d = self.declarator(base, pattrs.quals)?;
-                // Attributes after the declarator of a parameter, as
-                // `int b __attribute__((unused))`: read and left, but a
-                // vector.
-                let mut more = std::mem::take(&mut self.name_attrs);
-                while self.is_attr_start() {
-                    self.any_attribute(&mut more)?;
-                }
-                d.ty = self.declared_type(d.ty, &more, None)?;
-                // An array is a pointer to its elements, which have the
-                // qualifiers; the parameter itself has none then.
-                let (ty, volatile, quals) = match d.ty {
-                    Type::Array(e, _) | Type::Vla(e, _) => {
-                        let below = self.types.named_below(&e, d.quals.align);
-                        let ty = Type::ptr_to_aligned((*e).clone(), d.quals.volatile, below);
-                        (ty, false, d.quals.chain().above())
-                    }
-                    t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
-                    t => (t, d.quals.volatile, d.quals.chain()),
-                };
-                if ty.is_void() {
-                    return err(ploc, "a parameter cannot be void");
-                }
-                if ty.is_variably_modified() {
-                    return err(
-                        ploc,
-                        "a parameter that points to arrays of variable length is not supported (only its first length may vary)",
-                    );
-                }
-                let name = d.name.map(|n| n.0);
-                if let Some(n) = &name {
-                    self.declare(n.clone(), Sym::Local(u32::MAX, ty.clone()));
-                }
-                let pos = self.pos_attr.take();
-                list.push(Param { name, ty, loc: ploc, volatile, quals, pos });
+                list.push(p);
                 if !self.eat(",") {
                     break;
                 }
@@ -2733,13 +2981,13 @@ impl Parser {
 
     /// A type name, as in casts and `sizeof`.
     fn type_name(&mut self) -> Result<Type> {
-        Ok(self.named_type_name()?.0)
+        Ok(self.qualified_type_name()?.0)
     }
 
-    /// A type name, with the alignment the name of a type gives it in place
-    /// of that of the type ([`Quals::align`]), for `_Alignof` and the
-    /// compound literals.
-    pub(super) fn named_type_name(&mut self) -> Result<(Type, NamedAlign)> {
+    /// A type name, with its qualifiers and the alignment the name of a
+    /// type gives it in place of that of the type ([`Quals::align`]), for
+    /// `_Generic`, `typeof`, `_Alignof` and the compound literals.
+    fn qualified_type_name(&mut self) -> Result<(Type, Quals)> {
         let (base, storage, attrs) = self.declspec()?;
         if storage != Storage::None {
             return err(self.loc(), "a storage class in a type name");
@@ -2748,7 +2996,7 @@ impl Parser {
         if let Some((n, loc)) = d.name {
             return err(loc, format!("unexpected name '{n}' in a type name"));
         }
-        Ok((d.ty, d.quals.align))
+        Ok((d.ty, d.quals))
     }
 
     // --- Global variables ---
@@ -2772,7 +3020,7 @@ impl Parser {
         let index = match self.globals.get(&sym) {
             Some(g) => {
                 let old = &self.unit.globals[g.index];
-                if !self.types.compatible(&old.ty, &ty) {
+                if !self.types.compatible_loosely(&old.ty, &ty) {
                     return err(loc, format!("conflicting types for '{name}'"));
                 }
                 if let (Type::Array(_, None), Type::Array(_, Some(_))) = (&old.ty, &ty) {
@@ -2867,51 +3115,69 @@ impl Parser {
 
     /// The declarations of the parameters of an old-style (K&R) definition,
     /// between its declarator and its body: `int f(a, s) char *s; { ... }`.
-    /// A parameter not declared is an `int`. The function takes the
+    /// A parameter not declared is an `int`, in C89. The function takes the
     /// arguments as C passes them to a function without a prototype (a
     /// `float` as a `double`, the integers narrower than `int` as an `int`),
     /// and converts each to the type of its parameter.
     fn knr_params(&mut self, f: &Rc<FuncType>, mut params: Vec<Param>) -> Result<(Rc<FuncType>, Vec<Param>)> {
+        self.scopes.push(Scope::default());
+        self.in_params += 1;
+        let declared = self.knr_declarations(&mut params);
+        self.in_params -= 1;
+        self.last_scope = self.scopes.pop().unwrap_or_default();
+        declared?;
+        let mut promoted = vec![];
+        for p in &mut params {
+            if p.ty.is_void() {
+                if !self.dialect.implicit_int {
+                    let name = p.name.clone().unwrap_or_default();
+                    return err(
+                        p.loc,
+                        format!(
+                            "parameter '{name}' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int"
+                        ),
+                    );
+                }
+                p.ty = INT;
+            }
+            promoted.push(match p.ty.value() {
+                Type::Float => DOUBLE,
+                Type::Int(k, _, _) if *k < IntKind::Int => INT,
+                t => t.clone(),
+            });
+        }
+        let ty = FuncType { ret: f.ret.clone(), params: promoted, variadic: false, prototyped: true };
+        Ok((Rc::new(ty), params))
+    }
+
+    /// The declarations of [`Parser::knr_params`], up to the body.
+    fn knr_declarations(&mut self, params: &mut [Param]) -> Result<()> {
         while !self.is("{") {
+            let start = self.pos;
             let (base, _, attrs) = self.declspec()?;
+            let again = Sized { at: self.pos, base: base.clone(), quals: attrs.quals };
             loop {
-                let d = self.declarator(base.clone(), attrs.quals)?;
-                let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a parameter") };
+                self.sized = false;
+                let d = self.param_declarator(base.clone(), attrs.quals)?;
+                let Some((name, loc)) = d.name.clone() else {
+                    return err(self.loc(), "expected the name of a parameter");
+                };
                 let Some(p) = params.iter_mut().find(|p| p.name.as_ref() == Some(&name)) else {
                     return err(loc, format!("declaration of '{name}', which is not a parameter"));
                 };
                 if !p.ty.is_void() {
                     return err(loc, format!("redefinition of the parameter '{name}'"));
                 }
-                if d.ty.is_variably_modified() {
-                    return err(loc, "an array of variable length in an old-style parameter list");
-                }
-                (p.ty, p.volatile, p.quals) = match d.ty {
-                    Type::Array(e, _) => (Type::Ptr(e), false, d.quals.chain().above()),
-                    t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
-                    t if t.is_void() => return err(loc, "a parameter cannot be void"),
-                    t => (t, d.quals.volatile, d.quals.chain()),
-                };
-                p.loc = loc;
+                (p.ty, p.volatile, p.quals) = self.param_type(d, loc)?;
+                (p.loc, p.start, p.sized) = (loc, start, self.sized.then(|| again.clone()));
+                self.declare(name, Sym::Local(u32::MAX, p.ty.clone()));
                 if !self.eat(",") {
                     break;
                 }
             }
             self.expect(";")?;
         }
-        let mut promoted = vec![];
-        for p in &mut params {
-            if p.ty.is_void() {
-                p.ty = INT;
-            }
-            promoted.push(match p.ty.value() {
-                Type::Float => DOUBLE,
-                Type::Int(k, _) if *k < IntKind::Int => INT,
-                t => t.clone(),
-            });
-        }
-        let ty = FuncType { ret: f.ret.clone(), params: promoted, variadic: false, prototyped: true };
-        Ok((Rc::new(ty), params))
+        Ok(())
     }
 
     fn function_def(
@@ -2948,23 +3214,31 @@ impl Parser {
             switches: vec![],
             breakable: 0,
             loops: 0,
-            labels: HashSet::new(),
+            labels: HashMap::new(),
+            within: vec![],
+            statements: 0,
             gotos: vec![],
+            addressed: HashMap::new(),
+            computed_goto: None,
+            local_labels: 0,
             sizes: vec![],
             type_aligns: HashMap::new(),
         });
-        self.scopes.push(Scope::default());
+        // The tags and the enumerators of the parameters; these have their
+        // locals below.
+        let mut scope = std::mem::take(&mut self.last_scope);
+        scope.syms.retain(|_, s| !matches!(s, Sym::Local(..)));
+        self.scopes.push(scope);
         let mut ids = vec![];
-        for Param { name: pname, ty: pty, loc: ploc, volatile, quals, pos } in params {
-            if !self.types.is_complete(&pty) {
-                return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
+        let mut named = vec![];
+        for p in params {
+            if !self.types.is_complete(&p.ty) {
+                return err(p.loc, format!("parameter of incomplete type '{}'", self.types.name(&p.ty)));
             }
-            let pname = pname.unwrap_or_else(|| "".into());
-            let id = self.add_local(pname.clone(), pty.clone(), 1, volatile, ploc);
-            self.fctx().locals[id as usize].quals = quals;
-            if !pname.is_empty() {
-                self.declare(pname, Sym::Local(id, pty));
-            }
+            let (ploc, pos) = (p.loc, p.pos);
+            let id = self.add_local(p.name.clone().unwrap_or_default(), p.ty.clone(), 1, p.volatile, ploc);
+            self.fctx().locals[id as usize].quals = p.quals;
+            named.push((id, p));
             ids.push(id);
             // The size of the object the caller passes after it.
             if let Some((n, _)) = pos {
@@ -2973,15 +3247,29 @@ impl Parser {
                 ids.push(hidden);
             }
         }
-        self.strict = self.fenv;
-        let body = self.compound_stmt()?;
-        self.scopes.pop();
-        let ctx = self.fctx.take().expect("in a function");
-        for (label, gloc) in &ctx.gotos {
-            if !ctx.labels.contains(label) {
-                return err(*gloc, format!("use of undeclared label '{label}'"));
+        // Their names, in the order of their declarations, each in the
+        // lengths of the next ones.
+        named.sort_by_key(|(_, p)| p.start);
+        for (id, mut p) in named {
+            if let Some(again) = p.sized.take() {
+                p.ty = self.sized_param(&p, again)?;
+                self.fctx().locals[id as usize].ty = p.ty.clone();
+            }
+            if let Some(name) = p.name {
+                self.declare(name, Sym::Local(id, p.ty));
             }
         }
+        // The lengths are computed first.
+        let mut stmts: Vec<Stmt> = self.pending_sizes.drain(..).map(Stmt::Expr).collect();
+        self.strict = self.fenv;
+        let mut body = self.compound_stmt()?;
+        if !stmts.is_empty() {
+            stmts.push(body);
+            body = Stmt::Seq(stmts);
+        }
+        self.scopes.pop();
+        let ctx = self.fctx.take().expect("in a function");
+        let labels = Self::check_labels(&ctx)?;
         let linkage = if static_ { Linkage::Local } else { Linkage::Export };
         let inline = self.hints.get(&sym).copied().unwrap_or_default();
         self.unit.functions.push(FuncDef {
@@ -2992,12 +3280,63 @@ impl Parser {
             params: ids,
             locals: ctx.locals,
             body,
+            labels,
             loc,
             ret_quals,
             contract: self.contract,
             strict_float: self.strict,
         });
         Ok(())
+    }
+
+    /// The labels of a function whose body is parsed, with the numbers of
+    /// those whose address is taken. Each label named must be there, and no
+    /// `goto` may enter the scope of an array of variable length or a
+    /// statement expression, as clang refuses it too. A `goto *e` that does
+    /// is only known when the program runs, and stops it.
+    fn check_labels(ctx: &FnCtx) -> Result<HashMap<Rc<str>, Label>> {
+        let undeclared = |label: &str, loc: Loc| {
+            let label = label.split('#').next().unwrap_or_default();
+            err(loc, format!("use of undeclared label '{label}'"))
+        };
+        for (name, from, loc) in &ctx.gotos {
+            let Some(label) = ctx.labels.get(name) else { return undeclared(name, *loc) };
+            if !label.reached_from(from) {
+                let same = label.within.iter().zip(from).take_while(|(a, b)| a == b).count();
+                let into = match label.within[same] {
+                    Within::Array(_) => "the scope of an array of variable length",
+                    Within::Statements(_) => "a statement expression",
+                };
+                return err(*loc, format!("a goto into {into}"));
+            }
+        }
+        let mut labels = ctx.labels.clone();
+        let mut addressed: Vec<_> = ctx.addressed.iter().collect();
+        addressed.sort_by_key(|(_, (number, _))| *number);
+        for (name, &(number, loc)) in addressed {
+            let Some(label) = labels.get_mut(name) else { return undeclared(name, loc) };
+            label.number = Some(number);
+        }
+        match ctx.computed_goto {
+            Some(loc) if ctx.addressed.is_empty() => {
+                err(loc, "a computed goto in a function that takes the address of no label")
+            }
+            _ => Ok(labels),
+        }
+    }
+
+    /// `&&label`: the number of the label ([`Label::number`]), a `void *`.
+    fn label_address(&mut self) -> Result<Expr> {
+        let loc = self.expect("&&")?;
+        let (name, _) = self.ident()?;
+        if self.fctx.is_none() {
+            return err(loc, "the address of a label outside a function");
+        }
+        let name = self.label_name(name);
+        let next = self.addressed + 1;
+        let (number, _) = *self.fctx().addressed.entry(name).or_insert((next, loc));
+        self.addressed = self.addressed.max(number);
+        Ok(Expr::int(number.into(), Type::ptr(Type::Void), loc))
     }
 
     fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
@@ -3016,6 +3355,8 @@ impl Parser {
     fn compound_stmt(&mut self) -> Result<Stmt> {
         self.expect("{")?;
         self.scopes.push(Scope::default());
+        let within = self.fctx().within.len();
+        self.local_labels()?;
         let mut stmts = vec![];
         if let Some(mode) = self.contract_pragmas()? {
             stmts.push(Stmt::Contract(mode));
@@ -3030,8 +3371,36 @@ impl Parser {
             stmts.push(self.block_item()?);
         }
         self.scopes.pop();
+        self.fctx().within.truncate(within);
         self.fenv = fenv;
         Ok(Stmt::Block(stmts))
+    }
+
+    /// The labels a block declares at its start (`__label__ a, b;`): each
+    /// stands for a label of the block alone, so that a macro may have some
+    /// and be used twice in a function.
+    fn local_labels(&mut self) -> Result<()> {
+        while self.eat("__label__") {
+            loop {
+                let (name, loc) = self.ident()?;
+                self.fctx().local_labels += 1;
+                let own: Rc<str> = format!("{name}#{}", self.fctx().local_labels).into();
+                let scope = self.scopes.last_mut().expect("a scope");
+                if scope.labels.insert(name.clone(), own).is_some() {
+                    return err(loc, format!("redefinition of label '{name}'"));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(";")?;
+        }
+        Ok(())
+    }
+
+    /// The name in the function of the label `name` used or defined here.
+    fn label_name(&self, name: Rc<str>) -> Rc<str> {
+        self.scopes.iter().rev().find_map(|s| s.labels.get(&name).cloned()).unwrap_or(name)
     }
 
     fn block_item(&mut self) -> Result<Stmt> {
@@ -3128,6 +3497,7 @@ impl Parser {
                 let sym = self.symbol_of(&name, asm_name);
                 self.block_symbol(&name, &sym, Storage::Extern, &symbol_attrs)?;
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                self.align_code(&sym, align, loc)?;
             } else if storage == Storage::Extern {
                 let sym = self.symbol_of(&name, asm_name);
                 self.block_symbol(&name, &sym, storage, &symbol_attrs)?;
@@ -3212,6 +3582,9 @@ impl Parser {
                     return err(loc, format!("variable has incomplete type '{}'", self.types.name(ty)));
                 }
                 items.push((id, init));
+                if d.ty.is_vla() {
+                    self.fctx().within.push(Within::Array(id));
+                }
                 if zero_vla {
                     stmts.push(Stmt::Decl(std::mem::take(&mut items)));
                     let array = Expr::new(ExprKind::Local(id), d.ty.clone(), loc);
@@ -3279,9 +3652,12 @@ impl Parser {
             while self.is_attr_start() {
                 self.any_attribute(&mut a)?;
             }
-            if !self.fctx().labels.insert(name.clone()) {
+            let label = self.label_name(name.clone());
+            let within = self.fctx().within.clone();
+            if self.fctx().labels.insert(label.clone(), Label { within, number: None }).is_some() {
                 return err(loc, format!("redefinition of label '{name}'"));
             }
+            let name = label;
             return self.labeled(|s| Stmt::Label(name, Box::new(s), loc));
         }
         let word = self.peek().text.clone();
@@ -3322,6 +3698,7 @@ impl Parser {
                 self.pos += 1;
                 self.expect("(")?;
                 self.scopes.push(Scope::default());
+                let within = self.fctx().within.len();
                 let k = self.after_std_attributes(0);
                 let init = if self.eat(";") {
                     None
@@ -3338,6 +3715,7 @@ impl Parser {
                 self.expect(")")?;
                 let body = self.loop_body()?;
                 self.scopes.pop();
+                self.fctx().within.truncate(within);
                 Ok(Stmt::For(init, cond, step, Box::new(body)))
             }
             "switch" => {
@@ -3417,12 +3795,23 @@ impl Parser {
             }
             "goto" => {
                 self.pos += 1;
-                if self.is("*") {
-                    return err(loc, "computed goto is not supported");
+                let within = self.fctx().within.clone();
+                if self.eat("*") {
+                    let e = self.expr()?;
+                    let e = self.rvalue(e);
+                    self.expect(";")?;
+                    if !e.ty.is_pointer() {
+                        let name = self.types.name(&e.ty);
+                        return err(e.loc, format!("a computed goto to a value of type '{name}', not a pointer"));
+                    }
+                    self.fctx().computed_goto.get_or_insert(loc);
+                    let e = self.cast(e, &self.size_type());
+                    return Ok(Stmt::GotoValue(e, within, loc));
                 }
                 let (name, nloc) = self.ident()?;
+                let name = self.label_name(name);
                 self.expect(";")?;
-                self.fctx().gotos.push((name.clone(), nloc));
+                self.fctx().gotos.push((name.clone(), within, nloc));
                 Ok(Stmt::Goto(name, nloc))
             }
             "return" => {
@@ -3506,6 +3895,7 @@ impl Parser {
     /// An initializer for an object of type `ty`: its parts, and the type
     /// completed (the length of an array of unknown size).
     fn initializer(&mut self, ty: Type) -> Result<(Init, Type)> {
+        let loc = self.loc();
         let mut items = InitItems::default();
         let ty = match &ty {
             Type::Array(elem, None) => {
@@ -3525,6 +3915,7 @@ impl Parser {
                 } else {
                     return err(self.loc(), "an array needs a braced initializer");
                 };
+                self.check_array_size(elem, n, loc)?;
                 Type::Array(elem.clone(), Some(n))
             }
             _ => {
@@ -3900,16 +4291,16 @@ struct InitItems {
 
 /// Whether an array of this element type may be initialized by a string.
 fn is_char_like(elem: &Type, types: &Types) -> bool {
-    matches!(elem, Type::Int(IntKind::Char, _)) || (elem.is_integer() && matches!(types.size(elem), 2 | 4))
+    matches!(elem, Type::Int(IntKind::Char, _, _)) || (elem.is_integer() && matches!(types.size(elem), 2 | 4))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lex::tokenize;
+    use crate::lex::{Syntax, tokenize};
 
     fn parse_src(src: &str) -> std::result::Result<Unit, String> {
-        parse(tokenize(src, 0), Arch::X86_64).map_err(|e| e[0].message.clone())
+        parse(tokenize(src, 0, Syntax::default()), Arch::X86_64).map_err(|e| e[0].message.clone())
     }
 
     fn global<'a>(u: &'a Unit, name: &str) -> &'a GlobalVar {
@@ -3962,7 +4353,7 @@ mod tests {
     #[test]
     fn atomic_alignment_on_i686() {
         let src = "struct s { char a; _Atomic long long b; char c; double d; } x;";
-        let u = parse(tokenize(src, 0), Arch::I686).unwrap();
+        let u = parse(tokenize(src, 0, Syntax::default()), Arch::I686).unwrap();
         let Type::Record(s) = global(&u, "x").ty else { panic!() };
         let r = u.types.record(s);
         assert_eq!((r.fields[1].offset, r.fields[3].offset, r.size, r.align), (8, 20, 32, 8));
@@ -4047,9 +4438,53 @@ mod tests {
         assert!(parse_src("int x; int x = 1; int x = 2;").unwrap_err().contains("redefinition"));
     }
 
+    /// The associations of `_Generic`: a bit-field has the type it is
+    /// declared with (as clang says, GCC giving it one of its width), a
+    /// value has no qualifiers, and two compatible types are refused, as is
+    /// a second default.
+    #[test]
+    fn choices_by_type() {
+        let int = |cond: &str| {
+            let src = format!(
+                "struct s {{ unsigned b : 3; long l : 20; }} s; enum e {{ A }}; enum f {{ B }}; const int c; \
+                 int a[{cond} ? 2 : 1];"
+            );
+            parse_src(&src).map(|u| global(&u, "a").ty.clone() == Type::Array(Rc::new(INT), Some(2)))
+        };
+        for yes in [
+            "_Generic(s.b, unsigned: 1, int: 0)",
+            "_Generic(s.l, long: 1, int: 0)",
+            "_Generic(+s.b, unsigned: 0, int: 1)",
+            "_Generic(c, const int: 0, int: 1)",
+            "_Generic(&c, int *: 0, const int *: 1)",
+            "_Generic(&c, int *: 0, default: 1, enum e *: 0)",
+            "_Generic((enum e *)0, enum f *: 0, enum e *: 1)",
+        ] {
+            assert_eq!(int(yes), Ok(true), "{yes}");
+        }
+        for twice in [
+            "_Generic(1, int: 1, signed: 0)",
+            "_Generic(1, enum e: 1, unsigned: 0, default: 0)",
+            "_Generic(1, int (*)(const int): 1, int (*)(int): 0, default: 0)",
+        ] {
+            assert!(int(twice).unwrap_err().contains("compatible types"), "{twice}");
+        }
+        assert!(int("_Generic(1, default: 1, default: 0)").unwrap_err().contains("two default"));
+        assert_eq!(int("_Generic(1, const int: 0, int: 1, volatile int: 0, enum e: 0, enum f: 0)"), Ok(true));
+    }
+
     fn parse23(src: &str) -> std::result::Result<Unit, String> {
-        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], vec![], vec![], true)
-            .map_err(|e| e[0].message.clone())
+        let dialect = Dialect { c23: true, ..Dialect::default() };
+        parse_packed(
+            tokenize(src, 0, Syntax::default()),
+            Target::new(Arch::X86_64, Os::Linux),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            dialect,
+        )
+        .map_err(|e| e[0].message.clone())
     }
 
     /// The words of C23 are words in C23 only: names before it.
@@ -4079,7 +4514,6 @@ mod tests {
         assert!(parse23("int f(); int g(void) { return f(1); }").unwrap_err().contains("arguments"));
         assert!(parse23("int f(a) int a; { return a; }").unwrap_err().contains("old style"));
         assert!(parse23("int g(void) { return h(); }").unwrap_err().contains("undeclared"));
-        assert!(parse_src("int g(void) { return h(); }").is_ok());
         assert!(parse23("int f(int, int b) { return b; }").is_ok());
     }
 
@@ -4097,8 +4531,8 @@ mod tests {
         assert!(parse23("int f(void) { constexpr int k; return 0; }").unwrap_err().contains("initializer"));
         let u =
             parse23("enum e : unsigned char { A, B = 255 }; enum e x; enum : long long { C = 1LL << 40 } y;").unwrap();
-        assert_eq!(global(&u, "x").ty, Type::Int(IntKind::Char, false));
-        assert_eq!(global(&u, "y").ty, Type::Int(IntKind::LongLong, true));
+        assert_eq!(global(&u, "x").ty, Type::int(IntKind::Char, false));
+        assert_eq!(global(&u, "y").ty, Type::int(IntKind::LongLong, true));
         assert!(parse23("enum e : unsigned char { A = 256 };").unwrap_err().contains("does not fit"));
         assert!(parse23("void f(int n) { int a[n] = {}, b[n][2] = {}; }").is_ok());
         assert!(parse23("void f(int n) { int a[n] = { 1 }; }").unwrap_err().contains("only be initialized with {}"));
@@ -4117,14 +4551,14 @@ mod tests {
             .is_ok()
         );
         let u = parse_src("unsigned _BitInt(7) a; _BitInt(40) b; struct t { _BitInt(9) f : 9; } c;").unwrap();
-        assert_eq!(global(&u, "a").ty, Type::Int(IntKind::BitInt(7), false));
+        assert_eq!(global(&u, "a").ty, Type::int(IntKind::BitInt(7), false));
         assert_eq!(u.types.size(&global(&u, "b").ty), 8);
         let u = parse_src("_BitInt(65) a; unsigned _BitInt(128) b; struct { char c; _BitInt(100) d; } s;").unwrap();
-        assert_eq!(global(&u, "a").ty, Type::Int(IntKind::BitInt(65), true));
+        assert_eq!(global(&u, "a").ty, Type::int(IntKind::BitInt(65), true));
         assert_eq!((u.types.size(&global(&u, "b").ty), u.types.align(&global(&u, "b").ty)), (16, 8));
         assert_eq!(u.types.size(&global(&u, "s").ty), 24);
         assert!(parse_src("_BitInt(129) z;").unwrap_err().contains("128 bits"));
-        let on32 = parse_for(tokenize("_BitInt(65) z;", 0), Target::new(Arch::I686, Os::Linux));
+        let on32 = parse_for(tokenize("_BitInt(65) z;", 0, Syntax::default()), Target::new(Arch::I686, Os::Linux));
         assert!(on32.unwrap_err()[0].message.contains("64 bits is not supported on this target"));
         assert!(parse_src("_BitInt(1) z;").unwrap_err().contains("at least 2"));
         assert!(parse_src("struct t { _BitInt(9) f : 10; };").unwrap_err().contains("width"));
@@ -4142,11 +4576,54 @@ mod tests {
         assert_eq!(linkage(&u, "sq"), Linkage::Export);
     }
 
+    /// A `weakref` alone leaves its target weak; a call of the target by its
+    /// name, as a builtin or without a declaration, needs it.
+    #[test]
+    fn what_a_weakref_names_and_a_builtin_calls() {
+        let weak = "static void maybe(void *) __attribute__((weakref(\"free\")));\n\
+                    void f(void *p) { if (maybe) maybe(p); }\n";
+        let is_weak = |u: Unit| u.types.weak.contains("free");
+        assert!(is_weak(parse89(weak).unwrap()));
+        for call in ["__builtin_free(p)", "free(p)"] {
+            let src = format!("{weak}void g(void *p) {{ {call}; }}");
+            assert!(!is_weak(parse89(&src).unwrap()), "{call}");
+        }
+        let declared = format!("{weak}void free(void *);\nvoid g(void *p) {{ __builtin_free(p); }}");
+        assert!(!is_weak(parse89(&declared).unwrap()));
+    }
+
+    /// A unit of C89, with its implicit declarations and its `inline`.
+    fn parse89(src: &str) -> std::result::Result<Unit, String> {
+        let dialect = Dialect { implicit_functions: true, implicit_int: true, gnu_inline: true, ..Dialect::default() };
+        parse_packed(
+            tokenize(src, 0, Syntax::default()),
+            Target::new(Arch::X86_64, Os::Linux),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            dialect,
+        )
+        .map_err(|e| e[0].message.clone())
+    }
+
+    #[test]
+    fn inline_definitions_of_gnu_c89() {
+        let linkage = |u: &Unit, name: &str| u.functions.iter().find(|f| &*f.name == name).unwrap().linkage;
+        let u = parse89("inline int a(int x) { return x; } extern inline int b(int x) { return x; }").unwrap();
+        assert_eq!((linkage(&u, "a"), linkage(&u, "b.inline")), (Linkage::Export, Linkage::Local));
+        assert!(!u.functions.iter().any(|f| &*f.name == "b"));
+        // The attribute of a first declaration holds for the definition.
+        let first = "__attribute__((gnu_inline)) extern inline int b(int);";
+        let u = parse_src(&format!("{first} extern inline int b(int x) {{ return x; }}")).unwrap();
+        assert_eq!(linkage(&u, "b.inline"), Linkage::Local);
+    }
+
     #[test]
     fn old_style_definitions() {
         let def = |u: &Unit, name: &str| u.functions.iter().find(|f| &*f.name == name).unwrap().clone();
         let u =
-            parse_src("double h(x, c, n, v, g) char c; float x; int v[]; int g(); { return x + c + n + v[0] + g(); }")
+            parse89("double h(x, c, n, v, g) char c; float x; int v[]; int g(); { return x + c + n + v[0] + g(); }")
                 .unwrap();
         let h = def(&u, "h");
         // The types of the calls: those the arguments are promoted to.
@@ -4157,6 +4634,7 @@ mod tests {
         // order of the identifier list; `n` is an int.
         let locals: Vec<String> = h.params.iter().map(|&l| u.types.name(&h.locals[l as usize].ty)).collect();
         assert_eq!(locals, ["float", "char", "int", "int *", "int (*)()"]);
+        assert!(parse_src("int f(a) { return a; }").unwrap_err().contains("parameter 'a' was not declared"));
         assert!(parse_src("int f(a) int b; { return a; }").unwrap_err().contains("not a parameter"));
         assert!(parse_src("int f(a) int a; long a; { return a; }").unwrap_err().contains("redefinition"));
         // A list of identifiers declares nothing but in a definition.
@@ -4166,11 +4644,87 @@ mod tests {
     #[test]
     fn implicit_declarations() {
         // A call of an undeclared function declares `extern int f()`, as C89
-        // and GCC up to 13 do.
-        let u = parse_src("int g(void) { return f(1, 2.5) + f(); }").unwrap();
+        // does, and one of the C library with its type there.
+        let u = parse89("int g(void) { return f(1, 2.5) + f(); }").unwrap();
         let f = &u.func_types["f"];
         assert!(!f.prototyped && f.ret == INT);
+        let u = parse89("int g(void) { return strchr(\"x\", 'x') != 0; }").unwrap();
+        assert_eq!(u.types.name(&u.func_types["strchr"].ret), "char *");
+        assert!(parse_src("int g(void) { return h(); }").unwrap_err().contains("ISO C99 and later"));
         assert!(parse_src("int g(void) { return __builtin_nothing(1); }").unwrap_err().contains("undeclared function"));
         assert!(parse_src("int g(void) { return f + 1; }").unwrap_err().contains("undeclared identifier"));
+        // A declaration without a type is an `int`, but where the name is
+        // that of a type nothing declares.
+        assert_eq!(global(&parse89("static x; f() { register i = 1; return i; }").unwrap(), "x").ty, INT);
+        assert!(parse89("foo x;").unwrap_err().contains("unknown type name 'foo'"));
+        assert!(parse89("const foo *x;").unwrap_err().contains("unknown type name 'foo'"));
+        for refused in ["static x;", "f(void) { return 0; }", "int f(void) { register i = 1; return i; }"] {
+            assert!(parse_src(refused).unwrap_err().contains("type specifier missing"), "{refused}");
+        }
+    }
+
+    /// The numbers of the labels, one count for the unit, are constants; the
+    /// scopes no jump may enter.
+    #[test]
+    fn labels_as_values() {
+        let u = parse_src(
+            "int f(int i) { static void *t[] = {&&b, &&a}; goto *t[i]; a: return 1; b: return 2; } \
+             int g(int i) { static int d[] = {&&y - &&x, &&x - &&y}; x: goto *(&&x + d[i]); y: return i; }",
+        )
+        .unwrap();
+        let numbers = |f: &FuncDef| {
+            let mut v: Vec<_> = f.labels.iter().map(|(name, l)| (name.to_string(), l.number)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(numbers(&u.functions[0]), [("a".to_string(), Some(2)), ("b".to_string(), Some(1))]);
+        assert_eq!(numbers(&u.functions[1]), [("x".to_string(), Some(4)), ("y".to_string(), Some(3))]);
+        let values = |name: &str| -> Vec<_> {
+            let init = global(&u, name).init.as_ref().unwrap();
+            let value = |i: &InitItem| match &i.kind {
+                InitKind::Scalar(e, None) => consteval::int(e, &u.types),
+                _ => None,
+            };
+            init.items.iter().map(value).collect()
+        };
+        let tables: Vec<_> = u.globals.iter().map(|g| values(&g.name)).collect();
+        assert_eq!(tables, [[Some(1), Some(2)], [Some(-1), Some(1)]]);
+        // The label of a statement expression, which no other goto reaches.
+        let u = parse_src("void f(void *p) { p = ({ __label__ h; h: &&h; }); goto *p; a: p = &&a; }").unwrap();
+        let from = |name: &str| u.functions[0].labels[name].reached_from(&[]);
+        assert!(from("a") && !from("h#1"));
+
+        let error = |src: &str| parse_src(src).map(|_| ()).unwrap_err();
+        assert_eq!(error("void *p = &&a;"), "the address of a label outside a function");
+        assert_eq!(error("void f(void) { void *p = &&a; goto *p; }"), "use of undeclared label 'a'");
+        assert_eq!(error("void f(void) { __label__ b; void *p = &&b; }"), "use of undeclared label 'b'");
+        assert_eq!(
+            error("void f(void *p) { a: goto *p; }"),
+            "a computed goto in a function that takes the address of no label"
+        );
+        assert_eq!(
+            error("void f(int i) { void *p = &&a; a: goto *i; }"),
+            "a computed goto to a value of type 'int', not a pointer"
+        );
+        assert_eq!(error("void f(void) { goto a; ({ a: 1; }); }"), "a goto into a statement expression");
+        assert_eq!(
+            error("void f(int n) { goto a; int x[n]; a:; }"),
+            "a goto into the scope of an array of variable length"
+        );
+        assert!(
+            parse_src(
+                "int f(int n) { a:; int x[n]; { int y[n]; if (n) goto b; goto a; } b: return ({ if (n) goto a; 1; }); }"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn labels_of_a_block() {
+        assert!(parse_src("void f(void) { { __label__ a; goto a; a:; } { __label__ a; a:; } }").is_ok());
+        let error = |src: &str| parse_src(src).unwrap_err();
+        assert_eq!(error("void f(void) { __label__ a; goto a; }"), "use of undeclared label 'a'");
+        assert_eq!(error("void f(void) { { __label__ a; a:; } goto a; }"), "use of undeclared label 'a'");
+        assert_eq!(error("void f(void) { __label__ a, a; a:; }"), "redefinition of label 'a'");
     }
 }

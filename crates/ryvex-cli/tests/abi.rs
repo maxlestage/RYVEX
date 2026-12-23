@@ -803,7 +803,7 @@ fn armv7_hard_float() {
     );
     has(
         &explained("armv7", MIXED, &[]),
-        &["bytes 0-3 in r2, bytes 4-7 in r3, bytes 8-11 in stack+0", "floating point: s0", "unsigned char"],
+        &["bytes 0-3 in r2, bytes 4-7 in r3, bytes 8-11 in stack+0", "floating point: s0", "p3      char"],
     );
     // Variable arguments: the base standard for the whole call.
     has(

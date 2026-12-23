@@ -254,9 +254,11 @@ pub fn resolve(m: &mut Module, variadic: &mut Vec<(String, usize)>, level: Level
     }
 }
 
-/// The calls of [`CONSTANT_P`] become 1 or 0.
+/// The calls of [`CONSTANT_P`] become 1 or 0. C does not evaluate their
+/// argument: what computed it alone, a read or a division that would stop
+/// the program too, is removed.
 fn constants(f: &mut Function) -> bool {
-    let mut changed = false;
+    let mut unused = vec![];
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].insts.len() {
             let v = f.blocks[b].insts[i];
@@ -264,12 +266,39 @@ fn constants(f: &mut Function) -> bool {
                 && name == CONSTANT_P
             {
                 let known = args.first().is_some_and(|&a| matches!(f.inst(a), Inst::Iconst(_) | Inst::Fconst(_)));
+                unused.extend(args.iter().copied());
                 *f.inst_mut(v) = Inst::Iconst(known as u64);
-                changed = true;
             }
         }
     }
-    changed
+    if unused.is_empty() {
+        return false;
+    }
+    let mut uses = vec![0usize; f.insts.len()];
+    for block in &f.blocks {
+        for &v in &block.insts {
+            f.inst(v).for_each_arg(|a| uses[a.index()] += 1);
+        }
+        if let Some(a) = block.term.arg() {
+            uses[a.index()] += 1;
+        }
+    }
+    let mut removed = vec![false; f.insts.len()];
+    while let Some(v) = unused.pop() {
+        let inst = f.inst(v);
+        if uses[v.index()] > 0 || removed[v.index()] || inst.has_side_effects() || matches!(inst, Inst::Param(_)) {
+            continue;
+        }
+        removed[v.index()] = true;
+        inst.for_each_arg(|a| {
+            uses[a.index()] -= 1;
+            unused.push(a);
+        });
+    }
+    for block in &mut f.blocks {
+        block.insts.retain(|v| !removed[v.index()]);
+    }
+    true
 }
 
 fn object_sizes(f: &mut Function, data: &HashMap<String, u64>, pointer_bits: u32) -> bool {

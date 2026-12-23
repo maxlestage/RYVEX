@@ -70,6 +70,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    default, as with clang 21. C23 (202311L): bool, true, false,
                    nullptr, constexpr, static_assert, typeof_unqual, auto, enums of a
                    fixed type, int f() a prototype, no definitions of the old style
+  -trigraphs, -fno-trigraphs   ??= for # and the like; else the editions of ISO
+                   before C23 have them (-std=c17), as with clang
   -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Os, -Oz, -Ofast   its -O2
                    (-Ofast without fast math: the results are those of -O2)
   -g, -g1...-g3, -ggdb, -gdwarf-N...
@@ -126,6 +128,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fwrapv, -fno-strict-overflow   signed arithmetic wraps: the optimizer decides
                    nothing from an overflow that C leaves undefined (the default,
                    as with GCC and clang: it does not happen, x + 1 > x holds)
+  -fgnu89-inline   inline as in GNU C89 (as -std=c89 and gnu89 have it): an inline
+                   definition is an external one, an extern inline one is only
+                   there to be inlined
+  -Wno-implicit-function-declaration, -Wno-implicit-int (or -Wno-error=...)
+                   functions called without a declaration and declarations
+                   without a type from C99 on too; else only -std=c89 and gnu89
+                   have them, as with clang
   -fno-strict-aliasing   the optimizer takes any load and store for one that may
                    reach any object; -fstrict-aliasing (the default, as with clang):
                    from -O1 on, an access of a type changes no object of another
@@ -814,6 +823,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             | "-no-integrated-as"
             | "-no-canonical-prefixes" => {}
             "-ansi" => standard = Some("c90".into()),
+            "-trigraphs" | "-ftrigraphs" => line.opts.trigraphs = Some(true),
+            "-fno-trigraphs" => line.opts.trigraphs = Some(false),
             "-P" => line.markers = false,
             "-dM" => line.dump_macros = true,
             "-nostdinc" => nostdinc = true,
@@ -934,6 +945,16 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     return Err(format!("{a}: RYVEX has no assembler to pass options to"));
                 }
             }
+            // What clang makes an error since C99 but where these ask for
+            // a warning, or for none.
+            "-Wno-implicit-function-declaration" | "-Wno-error=implicit-function-declaration" => {
+                o.implicit_functions = true;
+            }
+            "-Wno-implicit-int" | "-Wno-error=implicit-int" => o.implicit_int = true,
+            "-Wno-implicit" | "-Wno-error=implicit" => (o.implicit_functions, o.implicit_int) = (true, true),
+            "-Werror=implicit-function-declaration" => o.implicit_functions = false,
+            "-Werror=implicit-int" => o.implicit_int = false,
+            "-Werror=implicit" => (o.implicit_functions, o.implicit_int) = (false, false),
             _ if a.starts_with("-W") || a.starts_with("-pedantic") => {}
             _ if a.starts_with("-MF") => deps.file = Some(PathBuf::from(value(&mut args, "-MF", &a[3..])?)),
             _ if a.starts_with("-MT") => deps.targets.push(value(&mut args, "-MT", &a[3..])?),
@@ -1013,6 +1034,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 return Err(format!("{a}: the contraction is on, off, fast or fast-honor-pragmas"));
             }
             "-fwrapv" | "-fno-strict-overflow" => o.wrapv = true,
+            "-fgnu89-inline" => o.gnu89_inline = true,
+            "-fno-gnu89-inline" => o.gnu89_inline = false,
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
@@ -1266,7 +1289,8 @@ fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
 /// `__STDC_VERSION__` as GCC and clang set it, and `__STRICT_ANSI__` for
 /// those of ISO (`c99`, not `gnu99`). C17 without the option, as with
 /// clang 21 (GCC 15 reads `gnu23`). The editions of C before C23 are read
-/// alike but for the macro; C23 (`c23`, `gnu23`, `c2x`, `gnu2x`,
+/// alike but for the macro, and for what C89 has of its own
+/// ([`ryvex_c::Options::dialect`]); C23 (`c23`, `gnu23`, `c2x`, `gnu2x`,
 /// `iso9899:2024`) as [`ryvex_c::Standard::C23`] says. C2y is refused.
 fn apply_standard(o: &mut ryvex_c::Options, std: &str) -> Result<(), String> {
     use ryvex_c::Standard;
@@ -1284,6 +1308,7 @@ fn apply_standard(o: &mut ryvex_c::Options, std: &str) -> Result<(), String> {
         "2y" => return Err(format!("-std={std}: RYVEX's C front-end reads C up to C23, not C2y")),
         _ => return Err(format!("-std={std}: not a standard of C")),
     };
+    o.iso = !gnu;
     o.defines.retain(|(k, _)| k != "__STRICT_ANSI__");
     if !gnu {
         o.define("__STRICT_ANSI__");
@@ -1538,6 +1563,29 @@ mod tests {
         assert_eq!(std(&["-ansi", "a.c"]), (Standard::C89, true));
         assert_eq!(std(&["-std=iso9899:199409", "a.c"]), (Standard::C94, true));
         assert!(parse(args(&["-std=gnu2y", "a.c"])).unwrap_err().contains("C2y"));
+        // What the lexer reads otherwise in the editions of ISO.
+        let syntax = |a: &[&str]| {
+            let s = parse(args(a)).unwrap().opts.syntax();
+            (s.trigraphs, s.digraphs, s.line_comments)
+        };
+        assert_eq!(syntax(&["a.c"]), (false, true, true));
+        assert_eq!(syntax(&["-std=gnu89", "a.c"]), (false, true, true));
+        assert_eq!(syntax(&["-ansi", "a.c"]), (true, false, false));
+        assert_eq!(syntax(&["-std=iso9899:199409", "a.c"]), (true, true, false));
+        assert_eq!(syntax(&["-std=c17", "a.c"]), (true, true, true));
+        assert_eq!(syntax(&["-std=c23", "a.c"]), (false, true, true));
+        assert_eq!(syntax(&["-trigraphs", "-std=gnu17", "a.c"]), (true, true, true));
+        assert_eq!(syntax(&["-fno-trigraphs", "-std=c17", "a.c"]), (false, true, true));
+        // What C89 lets a unit leave out, and the options that allow it.
+        let dialect = |a: &[&str]| {
+            let d = parse(args(a)).unwrap().opts.dialect();
+            (d.implicit_functions, d.implicit_int, d.gnu_inline)
+        };
+        assert_eq!(dialect(&["a.c"]), (false, false, false));
+        assert_eq!(dialect(&["-std=gnu89", "-fno-gnu89-inline", "a.c"]), (true, true, true));
+        assert_eq!(dialect(&["-Wno-implicit-int", "-fgnu89-inline", "a.c"]), (false, true, true));
+        assert_eq!(dialect(&["-Wno-implicit-function-declaration", "a.c"]), (true, false, false));
+        assert_eq!(dialect(&["-Wno-implicit-function-declaration", "-std=c23", "a.c"]), (false, false, false));
         assert!(parse(args(&["-std=c++17", "a.c"])).is_err());
     }
 

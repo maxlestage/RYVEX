@@ -8,10 +8,27 @@
    which are aligned as the names say (structures that hold them are laid
    out so). A processor that refuses a misaligned access (SPARC64, MIPS64,
    ARM before ARMv7) stops the program where the compiler does not split
-   it. Needs no C library. */
+   it. A packed enumeration has the narrowest type that holds its values.
+   Needs no C library. */
 #include "free.h"
 
 typedef unsigned long long u64;
+
+/* The compiler of Microsoft's targets has no narrow enumerations. */
+#ifndef _WIN32
+enum __attribute__((packed)) e8 { E8 = 255 };
+enum es8 { ES8 = -1, ES8_MAX = 127 } __attribute__((__packed__));
+enum es16 { ES16 = -1, ES16_MAX = 128 } __attribute__((packed));
+enum e16 { E16 = 256 } __attribute__((packed));
+enum e32 { E32 = 65536 } __attribute__((packed));
+enum es32 { ES32 = -32769 } __attribute__((packed));
+enum e64 { E64 = 0x100000000 } __attribute__((packed));
+struct enums { enum e8 a; enum es16 b; enum es8 c; enum e8 bits : 3; };
+_Static_assert(sizeof(enum e8) == 1 && sizeof(enum es8) == 1 && sizeof(enum es16) == 2 && sizeof(enum e16) == 2, "");
+_Static_assert(sizeof(enum e32) == 4 && sizeof(enum es32) == 4 && sizeof(enum e64) == 8, "");
+_Static_assert(sizeof(struct enums) == 6 && (enum e8)-1 > 0 && (enum es8)255 == -1 && (enum es16)-1 < 0, "");
+_Static_assert(__builtin_types_compatible_p(enum e8, unsigned char), "");
+#endif
 
 struct __attribute__((packed)) odd {
     char c;

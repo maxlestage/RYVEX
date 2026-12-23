@@ -2667,6 +2667,44 @@ fn conversions_in_the_environment_of_floats_on_riscv32() {
     }
 }
 
+/// The builtins that stand for functions of the C library or count bits,
+/// `linux/library_builtins.c`, and the addresses of frames,
+/// `linux/frames.c`: what ryvex-c's programs print is what clang's do (those
+/// of x86-64 for big-endian PowerPC64, where clang 21 calls functions for
+/// another `long double` than that of the library).
+fn builtins_of_clang(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    for name in ["library_builtins.c", "frames.c"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux").join(name);
+        let want = if m.abi == Abi::Elfv1 {
+            let Some(reference) = X86_64.tools().and_then(|clang| X86_64.libc(clang)) else { return };
+            glibc_run(X86_64, &reference, &path, false, Level::O0, &[])
+        } else {
+            glibc_run(m, &libc, &path, false, Level::O0, &[])
+        };
+        assert!(want.1, "{} {name} by clang: {}", m.name(), want.2);
+        for level in [Level::O0, Level::O2] {
+            let got = glibc_run(m, &libc, &path, true, level, &[]);
+            assert!(got == want, "{} {name} at {level:?}: {} {}", m.name(), got.2, difference(&got.0, &want.0));
+        }
+    }
+    eprintln!("{}: the builtins of the library, of bits and of frames as clang's", m.name());
+}
+
+#[test]
+fn builtins_of_clang_on_x86_64_and_i686() {
+    builtins_of_clang(X86_64);
+    builtins_of_clang(I686);
+}
+
+#[test]
+fn builtins_of_clang_on_the_other_targets() {
+    for m in [AARCH64, RISCV64, LOONGARCH64, PPC64LE, PPC64_ELFV1, S390X, MIPS64EL, MIPS64, SPARC64, ARMV7_GLIBC] {
+        builtins_of_clang(m);
+    }
+}
+
 #[test]
 fn threads_and_the_environment_of_floats_on_x86_64_and_i686() {
     threads_and_the_environment_of_floats(X86_64);

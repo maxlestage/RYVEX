@@ -154,6 +154,53 @@
 //! (`_Decimal32`...), the builtins `__builtin_stdc_...` (the C library's
 //! `<stdbit.h>` calls its own functions).
 //!
+//! C89 (`-std=c89`, `-std=gnu89`): a declaration without a type is an
+//! `int`, a function called without a declaration is `int f()` (one of the
+//! C library has its own type), and `inline` is that of GNU before C99
+//! (`-fgnu89-inline`, the attribute `gnu_inline`): an `inline` definition is
+//! an external one, an `extern inline` one is only there to be inlined. The
+//! first two are errors in the later editions, as with clang since 16, but
+//! with `-Wno-implicit-int` and `-Wno-implicit-function-declaration` before
+//! C23. The C89 of ISO has no digraphs, and `//` before a `*` divides there
+//! and in C94; the editions of ISO before C23 have the trigraphs
+//! ([`lex::Syntax`]).
+//!
+//! No type reaches 2^61 bytes, or 2^32 on the targets of 32 bits, as with
+//! clang. The operands of `sizeof` and `typeof` whose type has a variable
+//! length are evaluated, as C says.
+//!
+//! The functions of the C library have their names under `__builtin_` too
+//! (`__builtin_printf`, `__builtin_malloc`...), whatever the program
+//! declares; `__label__` declares the labels of a block.
+//! `__builtin_return_address` and `__builtin_frame_address` give those of
+//! the function itself (level 0), but on SPARC64 and Windows on ARM64.
+//!
+//! Labels as values, as interpreters use them: `&&label` and `goto *e`, in
+//! tables of labels and of the differences of two labels, static or not. The
+//! value of `&&label` is not an address in the code but a number
+//! ([`ast::Label::number`]), small, never null, the same each time, that no
+//! other label of the unit has; `goto *e` is a switch on these numbers. A
+//! program may do with the value all that has a meaning: compare it, store
+//! it, take the difference of two, go to it. It is not a place in the code
+//! for a profiler or a debugger, and two units may use the same numbers. The
+//! tables are plain constants, without a relocation, and a function with
+//! labels is inlined as any other (the labels of its copies are the same,
+//! which GCC does not promise). A `goto *e` to a value that is no label of
+//! its function stops the program, as does one into a statement expression
+//! or into the scope of an array of variable length, which clang refuses for
+//! every label the function has. Out of such a scope, the memory of the
+//! array is given back, which GCC and clang do not do. The backends of
+//! x86-64 and AArch64 (but for Windows on ARM64) jump by a table, copied at
+//! the end of each `goto *` when the code before it, which the `goto`s of a
+//! scope share, is short; the others of machine code search the number in a
+//! few comparisons ([`ryvex_codegen::switches`]), and WebAssembly has its
+//! own table.
+//!
+//! A local declared without a value begins again each time the code passes
+//! by its declaration, as C has it: in a loop, or in a function with
+//! labels, one the optimizer can keep in registers is made zero there, so
+//! that nothing of it lives from one turn to the next.
+//!
 //! `_Atomic` is part of a type ([`types::Type::Atomic`]), as a qualifier and
 //! as `_Atomic(T)`: integers, `_Bool`, enumerations, pointers, `float` and
 //! `double`, in objects, members, arrays and behind pointers. Each read of
@@ -207,15 +254,13 @@
 //!
 //! Arrays of variable length take their memory from the stack where they
 //! are declared and give it back at the end of their block, at each turn
-//! of a loop around them and after a `break` out of it (not after a `goto`
-//! out of the block: the function gives it back when it returns); `sizeof`
-//! of them is computed when the program runs. `alloca`,
+//! of a loop around them and after a `break`, a `continue` or a `goto` out
+//! of it; `sizeof` of them is computed when the program runs. `alloca`,
 //! `__builtin_alloca` and `__builtin_alloca_with_align` take memory until
-//! the function returns. A parameter can be an array of variable length
-//! (a pointer, its length not evaluated), not a pointer to such arrays
-//! (`int a[n][m]`): refused, as such arrays in structures or with static
-//! storage. Only the backends of x86-64 and AArch64 (Linux and macOS)
-//! compile them.
+//! the function returns. A parameter can be an array of such arrays, in every
+//! dimension (`int a[n][m]`): the lengths are evaluated on entry. Such arrays
+//! in structures or with static storage are refused. The backends of Windows
+//! and WebAssembly do not compile them.
 //!
 //! `_FORTIFY_SOURCE` is as clang has it, with the headers of bionic, of
 //! glibc (through headers of RYVEX in front of a few of its own, which only
@@ -366,11 +411,67 @@ pub struct Options {
     /// with clang. It gives `__STDC_VERSION__`, and C23 the words, the
     /// prototypes and the rest that are its own ([`Standard::C23`]).
     pub standard: Standard,
+    /// Whether `inline` is that of GNU C89 in the editions from C99 on too
+    /// (`-fgnu89-inline`): an `inline` definition is an external one, and
+    /// an `extern inline` one is only there to be inlined.
+    pub gnu89_inline: bool,
+    /// Whether a function may be called without a declaration, in C99 and
+    /// the editions after too (`-Wno-implicit-function-declaration`, as
+    /// clang has it): C89 has it, C23 never.
+    pub implicit_functions: bool,
+    /// The same for a declaration without a type, an `int`
+    /// (`-Wno-implicit-int`).
+    pub implicit_int: bool,
+    /// Whether the edition is that of ISO (`-std=c99`) and not that of GNU
+    /// (`-std=gnu99`), which has no trigraphs, and in C89 the digraphs and
+    /// the comments of one line ([`Options::syntax`]). `__STRICT_ANSI__` is
+    /// for the driver to define.
+    pub iso: bool,
+    /// Whether there are trigraphs (`-trigraphs`, `-fno-trigraphs`), where
+    /// the edition does not say.
+    pub trigraphs: Option<bool>,
+}
+
+/// What the parser has to know of the edition of C and of the options on
+/// what a unit may leave out ([`Options::dialect`]). The default is C17.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dialect {
+    /// C23: its words, `int f()` as a prototype.
+    pub c23: bool,
+    /// [`Options::implicit_functions`], or C89.
+    pub implicit_functions: bool,
+    /// [`Options::implicit_int`], or C89.
+    pub implicit_int: bool,
+    /// [`Options::gnu89_inline`], or C89.
+    pub gnu_inline: bool,
+}
+
+impl Options {
+    /// What the parser has to know of these options.
+    pub fn dialect(&self) -> Dialect {
+        let c89 = self.standard < Standard::C99;
+        let c23 = self.standard == Standard::C23;
+        Dialect {
+            c23,
+            implicit_functions: c89 || self.implicit_functions && !c23,
+            implicit_int: c89 || self.implicit_int && !c23,
+            gnu_inline: c89 || self.gnu89_inline,
+        }
+    }
+
+    /// What the lexer has to know of these options, as clang has it.
+    pub fn syntax(&self) -> lex::Syntax {
+        lex::Syntax {
+            trigraphs: self.trigraphs.unwrap_or(self.iso && self.standard != Standard::C23),
+            digraphs: !self.iso || self.standard != Standard::C89,
+            line_comments: !self.iso || self.standard >= Standard::C99,
+        }
+    }
 }
 
 /// An edition of C (`-std=c99`, `-std=gnu23`...). The GNU editions are the
-/// same here: what tells them apart is `__STRICT_ANSI__`, which the driver
-/// defines.
+/// same here: what tells them apart is [`Options::iso`], and
+/// `__STRICT_ANSI__`, which the driver defines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Standard {
     /// C89 (and C90): no `__STDC_VERSION__`.
@@ -468,6 +569,11 @@ impl Default for Options {
             wrapv: false,
             fp_contract: FpContract::On,
             standard: Standard::C17,
+            gnu89_inline: false,
+            implicit_functions: false,
+            implicit_int: false,
+            iso: false,
+            trigraphs: None,
         }
     }
 }
@@ -615,8 +721,8 @@ pub struct Preprocessed {
     fenv: Vec<(usize, bool, diag::Loc)>,
     /// The symbols `#pragma weak` names.
     weaks: Vec<parse::WeakPragma>,
-    /// [`Options::standard`].
-    standard: Standard,
+    /// [`Options::dialect`].
+    dialect: Dialect,
 }
 
 impl Preprocessed {
@@ -630,7 +736,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 23\0");
+        out.extend_from_slice(b"ryvex-c front-end 25\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -643,9 +749,18 @@ impl Preprocessed {
             out.extend_from_slice(format!("-ffp-contract={}\0", self.fp_contract.name()).as_bytes());
         }
         // The parser reads C23 in its own way; the other editions differ
-        // only by `__STDC_VERSION__`, which the tokens say.
-        if self.standard == Standard::C23 {
-            out.extend_from_slice(b"-std=c23\0");
+        // only by `__STDC_VERSION__`, which the tokens say, and by what they
+        // let a unit leave out.
+        let d = self.dialect;
+        for (on, name) in [
+            (d.c23, &b"-std=c23\0"[..]),
+            (d.implicit_functions, b"implicit functions\0"),
+            (d.implicit_int, b"implicit int\0"),
+            (d.gnu_inline, b"-fgnu89-inline\0"),
+        ] {
+            if on {
+                out.extend_from_slice(name);
+            }
         }
         for t in &self.tokens {
             let kind = match t.kind {
@@ -704,7 +819,11 @@ impl Preprocessed {
     /// The text of the unit after the preprocessor, as `cc -E` writes it:
     /// the tokens on the lines of their source, a line marker (`# 12
     /// "file.h"`) where the file changes or lines are skipped, unless
-    /// `markers` is false (`-P`), then the lines alone.
+    /// `markers` is false (`-P`), then the lines alone. The pragmas that
+    /// change what the tokens mean (`pack`, the contraction and the
+    /// environment of floats) are written where they were, `pack` with the
+    /// packing it leaves; those that make symbols weak, which say it of the
+    /// whole unit wherever they are, before the first token.
     pub fn text(&self, markers: bool) -> String {
         let mut out = String::new();
         // The file and the line the output is at.
@@ -719,7 +838,39 @@ impl Preprocessed {
                 _ => false,
             }
         };
-        for t in &self.tokens {
+        // The pragmas, by the index of the token each is before.
+        let mut pragmas: Vec<(usize, String)> = vec![];
+        for w in &self.weaks {
+            pragmas.push((
+                0,
+                match &w.target {
+                    Some(target) => format!("weak {} = {target}", w.name),
+                    None => format!("weak {}", w.name),
+                },
+            ));
+        }
+        for &(at, pack) in &self.packs {
+            let n = if pack == 0 { String::new() } else { pack.to_string() };
+            pragmas.push((at, format!("pack({n})")));
+        }
+        for (at, mode, _) in &self.contracts {
+            pragmas.push(match mode {
+                Some(mode) => (*at, format!("clang fp contract({})", mode.name())),
+                None => (*at, "STDC FP_CONTRACT DEFAULT".into()),
+            });
+        }
+        for (at, on, _) in &self.fenv {
+            pragmas.push((*at, format!("STDC FENV_ACCESS {}", if *on { "ON" } else { "OFF" })));
+        }
+        pragmas.sort_by_key(|(at, _)| *at);
+        let mut pragmas = pragmas.into_iter().peekable();
+        for (i, t) in self.tokens.iter().enumerate() {
+            while let Some((_, pragma)) = pragmas.next_if(|(before, _)| *before <= i) {
+                if at.take().is_some() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("#pragma {pragma}\n"));
+            }
             let (file, line) = (t.loc.file, t.loc.line);
             match at {
                 Some((f, l)) if f == file && l == line => {
@@ -845,7 +996,7 @@ fn preprocess_source(
         contracts,
         fenv,
         weaks,
-        standard: options.standard,
+        dialect: options.dialect(),
     })
 }
 
@@ -860,9 +1011,9 @@ fn parse_source(
     parse_preprocessed(preprocess_source(name, path, source, options)?)
 }
 
-fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    let c23 = p.standard == Standard::C23;
-    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.weaks, c23) {
+fn parse_preprocessed(mut p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
+    lex::undigraph(&mut p.tokens);
+    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.weaks, p.dialect) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }

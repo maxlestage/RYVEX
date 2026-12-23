@@ -267,12 +267,9 @@ fn type_errors() {
     );
     check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length can only be initialized with {}");
     check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
-    check(
-        "void f(int n, int a[n][n]);\n",
-        1,
-        15,
-        "a parameter that points to arrays of variable length is not supported (only its first length may vary)",
-    );
+    check("void f(int n, int a[*]) {}\n", 1, 21, "'[*]' outside the parameters of a prototype");
+    check("struct s;\nvoid f(int n, struct s a[n]);\n", 2, 26, "array of incomplete type 'struct s'");
+    check("void f(int a[n], int n);\n", 1, 14, "use of undeclared identifier 'n'");
     check("void f(int n) { struct s { int a[n]; }; }\n", 1, 36, "a member cannot have a variable length");
 }
 
@@ -568,6 +565,111 @@ fn errors_of_c23() {
     check_as(c23(), "#embed \"no/such/file\"\n", 1, 8, "'\"no/such/file\"' resource not found");
 }
 
+/// What C99 took out of C89: a function called without a declaration, a
+/// declaration without a type. The options that allow them again say
+/// nothing in C23, as with clang.
+#[test]
+fn errors_of_c89() {
+    let implicit = "int g(void) { return h(); }\n";
+    let message = "call to undeclared function 'h'; ISO C99 and later do not support implicit function declarations";
+    check(implicit, 1, 22, message);
+    let message = "type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int";
+    check("static x = 1;\n", 1, 8, message);
+    check("f(void) { return 1; }\n", 1, 1, message);
+    let allowed = |standard| Options {
+        standard,
+        implicit_functions: true,
+        implicit_int: true,
+        ..Options::new(Arch::X86_64, Level::O0)
+    };
+    check_as(allowed(ryvex_c::Standard::C23), implicit, 1, 22, "call to undeclared function 'h'");
+    let c89 = || Options { standard: ryvex_c::Standard::C89, ..Options::new(Arch::X86_64, Level::O0) };
+    check_as(
+        c89(),
+        "int g(void) { return __builtin_nothing(); }\n",
+        1,
+        22,
+        "call to undeclared function '__builtin_nothing'",
+    );
+    check_as(c89(), "foo x;\n", 1, 1, "unknown type name 'foo'");
+}
+
+/// No object reaches 2^61 bytes, or 2^32 on the targets of 32 bits, as
+/// with clang; its size would not be the one the program computes with.
+#[test]
+fn sizes_that_reach_the_limit() {
+    let compiles = |options: Options, src: &str| {
+        if let Err(e) = ryvex_c::compile_str("t.c", src, &options) {
+            panic!("{src}: {e}");
+        }
+    };
+    let on64 = || Options::new(Arch::X86_64, Level::O0);
+    let on32 = || Options::new(Arch::I686, Level::O0);
+    check("char a[1ul << 61];\n", 1, 8, "array is too large (2305843009213693952 elements)");
+    check("extern int a[1ul << 59];\n", 1, 14, "array is too large (576460752303423488 elements)");
+    check("int a[1ul << 30][1ul << 30];\n", 1, 7, "array is too large (1073741824 elements)");
+    check("typedef char t[(__int128)1 << 64];\n", 1, 16, "array is too large");
+    check("unsigned long n = sizeof(char[~0ul]);\n", 1, 31, "array is too large (18446744073709551615 elements)");
+    check("void f(int n, char p[1ul << 62]);\n", 1, 22, "array is too large (4611686018427387904 elements)");
+    check("short a[] = {[1ul << 60] = 1};\n", 1, 13, "array is too large (1152921504606846977 elements)");
+    let half = "char a[1ul << 60], b[1ul << 60];";
+    check(
+        &format!("struct s {{ {half} }};\n"),
+        1,
+        10,
+        "the structure is too large: it reaches 2305843009213693952 bytes",
+    );
+    let least = "char a[(1ul << 61) - 1]";
+    check(&format!("union u {{ {least}; int b; }};\n"), 1, 9, "the union is too large");
+    compiles(on64(), &format!("extern {least}; extern int b[1ul << 58]; int e[1ul << 62][0];\n"));
+    compiles(on64(), &format!("union u {{ {half} }}; _Static_assert(sizeof(union u) == 1ul << 60, \"\");\n"));
+    check_as(on32(), "char a[0x100000000];\n", 1, 8, "array is too large (4294967296 elements)");
+    check_as(on32(), "int a[1 << 30];\n", 1, 7, "array is too large (1073741824 elements)");
+    let two = "struct s { char a[1u << 31], b[1u << 31]; };\n";
+    check_as(on32(), two, 1, 10, "the structure is too large: it reaches 4294967296 bytes");
+    compiles(on32(), "extern char a[0xffffffff]; struct s { char a[1u << 31]; int b; };\n");
+}
+
+/// The builtins refused: a hint out of its range, the frame of a caller,
+/// a return address RYVEX cannot give, a function of the library that is
+/// not called.
+#[test]
+fn errors_of_builtins() {
+    let in_function = |body: &str| format!("void *f(void *p, int n) {{ return {body}; }}\n");
+    check(&in_function("(__builtin_prefetch(p, 2), p)"), 1, 57, "argument value 2 is outside the valid range [0, 1]");
+    check(
+        &in_function("(__builtin_prefetch(p, n), p)"),
+        1,
+        57,
+        "argument to '__builtin_prefetch' must be a constant integer",
+    );
+    check(
+        &in_function("__builtin_return_address(1)"),
+        1,
+        59,
+        "'__builtin_return_address' of a caller (a level above 0) is not supported",
+    );
+    check(
+        &in_function("__builtin_frame_address(2)"),
+        1,
+        58,
+        "'__builtin_frame_address' of a caller (a level above 0) is not supported",
+    );
+    check(&in_function("__builtin_malloc"), 1, 34, "builtin functions must be directly called");
+    check(&in_function("__builtin_assume_aligned(p, 3)"), 1, 62, "requested alignment is not a power of 2");
+    check(
+        &in_function("__builtin_choose_expr(n, p, p)"),
+        1,
+        56,
+        "'__builtin_choose_expr' requires a constant expression",
+    );
+    let message = "the return address of a function with variable arguments";
+    check("void *f(int n, ...) { return __builtin_return_address(0); }\n", 1, 30, message);
+    let sparc = || Options::new(Arch::Sparc64, Level::O0);
+    let message = "the address of the frame or of the caller is not supported on this target";
+    check_as(sparc(), &in_function("__builtin_frame_address(0)"), 1, 34, message);
+}
+
 /// `_BitInt` goes to 128 bits on the targets of 64 bits, to 64 on those of
 /// 32, and has beyond 64 bits the limits of `__int128`; a structure of one
 /// aligned to 16 bytes does not cross a call to another module on
@@ -769,6 +871,20 @@ fn an_increment_of_a_cast_is_refused() {
 fn a_misplaced_pragma_of_the_environment_of_floats() {
     let message = "'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a compound statement";
     check("void f(void) {\n  int a;\n#pragma STDC FENV_ACCESS ON\n  a = 1;\n}\nint b;\n", 3, 2, message);
+}
+
+/// Without a narrow type for the values, a packed enumeration is refused
+/// where the Microsoft compiler sets the layout; a `#pragma pack` among the
+/// arguments of a macro has no place of its own in what the macro gives.
+#[test]
+fn packings_with_no_place_are_refused() {
+    let windows = Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O0);
+    let message = "the attribute 'packed' of an enumeration is not supported on this target";
+    check_as(windows, "enum e { A } __attribute__((packed));\n", 1, 8, message);
+    let macro_call = "#define ID(x) x\nID(\n#pragma pack(1)\nstruct s { char c; int i; };\n)\n";
+    check(macro_call, 3, 1, "#pragma pack among the arguments of a macro (_Pragma can be there)");
+    let ignored = "#define ID(x) x\nID(\n#pragma GCC poison_nothing\nint i;\n)\n";
+    ryvex_c::compile_str("t.c", ignored, &Options::new(Arch::X86_64, Level::O0)).unwrap();
 }
 
 /// Local variables that no frame holds: larger than 4 GiB, whose size would

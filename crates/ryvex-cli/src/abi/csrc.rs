@@ -59,7 +59,7 @@ impl Writer<'_> {
     fn base(&self, t: &Type) -> String {
         match t {
             Type::Void => "void".into(),
-            Type::Int(k, signed) => {
+            Type::Int(k, signed, _) => {
                 let name = match k {
                     IntKind::Bool => return "_Bool".into(),
                     IntKind::Char => return if *signed { "signed char" } else { "unsigned char" }.into(),
@@ -106,6 +106,7 @@ impl Writer<'_> {
                 }
                 self.declare(&f.ret, &format!("{inner}({})", params.join(", ")))
             }
+            Type::Const(t) => format!("const {}", self.declare(t, inner)),
             Type::Volatile(t) => format!("volatile {}", self.declare(t, inner)),
             Type::Atomic(t) if inner.is_empty() => format!("_Atomic({})", self.declare(t, "")),
             Type::Atomic(t) => format!("_Atomic({}) {inner}", self.declare(t, "")),
@@ -118,7 +119,9 @@ impl Writer<'_> {
     /// after their members' (`defined`), every one in `declared`.
     fn collect(&self, t: &Type, by_value: bool, declared: &mut Vec<u32>, defined: &mut Vec<u32>) {
         match t {
-            Type::Ptr(p) | Type::Volatile(p) | Type::Atomic(p) => self.collect(p, false, declared, defined),
+            Type::Ptr(p) | Type::Const(p) | Type::Volatile(p) | Type::Atomic(p) => {
+                self.collect(p, false, declared, defined)
+            }
             Type::Array(e, _) => self.collect(e, by_value, declared, defined),
             Type::Func(f) => {
                 self.collect(&f.ret, false, declared, defined);
@@ -280,24 +283,24 @@ impl Writer<'_> {
     fn value(&self, leaf: &Leaf, k: u64) -> String {
         let mixed = k.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995_1234_5678;
         match &leaf.ty {
-            Type::Int(IntKind::Bool, _) => "1".into(),
+            Type::Int(IntKind::Bool, _, _) => "1".into(),
             // Its two halves; negative for odd numbers when signed, the
             // highest bit set when not.
-            Type::Int(IntKind::Int128, signed) => {
+            Type::Int(IntKind::Int128, signed, _) => {
                 let low = mixed.rotate_left(17) ^ k;
                 let high = if *signed && k.is_multiple_of(2) { mixed >> 1 } else { mixed | 1 << 63 };
                 let v = format!("((unsigned __int128){high:#x}ULL << 64 | {low:#x}ULL)");
                 if *signed { format!("((__int128){v})") } else { format!("({v})") }
             }
             // The low bits of the same, in the width of the type.
-            t @ Type::Int(IntKind::BitInt(_), signed) if t.is_wide_bitint() => {
+            t @ Type::Int(IntKind::BitInt(_), signed, _) if t.is_wide_bitint() => {
                 let low = mixed.rotate_left(17) ^ k;
                 let high = if *signed && k.is_multiple_of(2) { mixed >> 1 } else { mixed | 1 << 63 };
                 let name = self.declare(t, "");
                 format!("(({name})((unsigned __int128){high:#x}ULL << 64 | {low:#x}ULL))")
             }
-            Type::Int(_, true) if leaf.width == Some(1) => "0".into(),
-            Type::Int(_, signed) => {
+            Type::Int(_, true, _) if leaf.width == Some(1) => "0".into(),
+            Type::Int(_, signed, _) => {
                 let bits = leaf.width.unwrap_or_else(|| self.types.size(&leaf.ty) as u32 * 8);
                 let suffix = if bits > 32 { "LL" } else { "" };
                 if *signed {

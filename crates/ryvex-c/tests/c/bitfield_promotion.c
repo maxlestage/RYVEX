@@ -48,6 +48,7 @@ int main(void) {
     line("wide *= -1", b.wide);
     line("small - 2 < 0", b.small - 2 < 0);
     line("sign < 0", vb.sign < 0);
+    line("(0, narrow) - 5000000 < 0", (0, b.narrow) - 5000000 < 0);
     flush();
     return (b.narrow - 300000 < 0) + 2 * (b.full - 1 < 0);
 }
