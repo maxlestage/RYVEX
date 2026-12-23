@@ -95,9 +95,10 @@ static void others(void) {
     /* Objects with their values, of every storage. */
     static double _Complex s = 2.0 - 1.0i, t = { 3, 4 }, u = { 5 }, a[3] = { 1i, { 2, 3 }, 4 };
     static struct { int i; float _Complex z; } st = { 1, 2 + 3i };
+    double _Complex once = { ({ int n = 1; more: if (n < 5) { n++; goto more; } n; }), };
     double _Complex lt = { r, 4 }, lu = { r }, la[3] = { [1] = d, 1.0i };
     SHOW_double(s); SHOW_double(t); SHOW_double(u); SHOW_double(a[0]); SHOW_double(a[1]); SHOW_double(a[2]);
-    SHOW_double(st.z); SHOW_double(lt); SHOW_double(lu); SHOW_double(la[0]); SHOW_double(la[1]); SHOW_double(la[2]);
+    SHOW_double(st.z); SHOW_double(once); SHOW_double(lt); SHOW_double(lu); SHOW_double(la[0]); SHOW_double(la[1]); SHOW_double(la[2]);
     printf("\n%d %d %d\n", (int)sizeof f, (int)sizeof d, _Alignof(double _Complex) == _Alignof(double));
 }
 

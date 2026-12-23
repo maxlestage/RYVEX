@@ -198,19 +198,19 @@ impl Parser {
         Ok(None)
     }
 
-    /// The two parts of the initializer `{re, im}` of a `_Complex` object,
-    /// after its `{`, as clang has it: none, nothing read, for one with no
-    /// value or one, which is that of a scalar.
+    /// The value of the initializer of a `_Complex` object, after its `{`:
+    /// two parts, `{re, im}`, as clang has it, or one value, as that of a
+    /// scalar. None, nothing read, when it is no expression.
     pub(super) fn complex_braces(&mut self, ty: &Type) -> Result<Option<Expr>> {
         let part = ty.complex_part().expect("a _Complex type");
         if self.is("}") || self.is("{") || self.is(".") {
             return Ok(None);
         }
-        let start = self.pos;
         let re = self.assign_expr()?;
+        // Read once: a statement expression may have a label in it.
         if !self.eat(",") || self.is("}") {
-            self.pos = start;
-            return Ok(None);
+            self.expect("}")?;
+            return Ok(Some(self.assign_conv(re, ty, "initialization")?));
         }
         let re = self.assign_conv(re, part, "initialization")?;
         let im = self.assign_expr()?;
