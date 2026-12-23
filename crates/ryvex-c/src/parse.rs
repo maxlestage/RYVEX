@@ -41,10 +41,19 @@ use fortify::{FnExtra, Overload};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 pub use symbols::WeakPragma;
 use symbols::{SymbolAttrs, Symbols};
+
+/// How many statements, expressions, declarators and initializers may be
+/// one in the other: a pair of parentheses is two, so that there may be 2048
+/// of them, as many as clang takes.
+pub const MAX_NESTING: u32 = 4096;
+
+/// The greatest height of an expression ([`Expr::height`]): the operators
+/// of a chain (`a + b + c`, `a && b && c`), one on the other.
+pub const MAX_HEIGHT: u32 = 50_000;
 
 const KEYWORDS: &[&str] = &[
     "auto",
@@ -251,6 +260,8 @@ struct Scope {
 
 struct SwitchCtx {
     cases: Vec<(u64, u64)>,
+    /// The same in the order of the type, by the lowest value of each.
+    taken: BTreeMap<u64, u64>,
     default: bool,
     ty: Type,
 }
@@ -468,6 +479,9 @@ pub struct Parser {
     strict: bool,
     /// What `peek` gives at the end.
     eof: Token,
+    /// How many statements, expressions, declarators and initializers the
+    /// one being parsed is in ([`Parser::nested`]).
+    nesting: u32,
     /// The sizes of the arrays of variable length of the types parsed and
     /// not yet computed: assignments of their hidden locals
     /// ([`Type::Vla`]), which the statement or the expression that holds
@@ -740,6 +754,7 @@ impl Parser {
             strict: false,
             next_contract: 0,
             contract: None,
+            nesting: 0,
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
@@ -826,6 +841,19 @@ impl Parser {
         let t = self.peek().clone();
         self.pos += 1;
         t
+    }
+
+    /// Parses a piece of the program that may hold others of its kind, by
+    /// `piece`, unless it is in too many of them: the parser and what reads
+    /// its trees go down as deep as the program does.
+    fn nested<T>(&mut self, piece: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
+        if self.nesting >= MAX_NESTING {
+            return err(self.loc(), "the program is nested too deeply here");
+        }
+        self.nesting += 1;
+        let r = piece(self);
+        self.nesting -= 1;
+        r
     }
 
     /// An identifier (not a keyword).
@@ -1885,6 +1913,10 @@ impl Parser {
     }
 
     fn specifiers(&mut self) -> Result<(Type, Storage, Attrs)> {
+        self.nested(|p| p.specifiers_within())
+    }
+
+    fn specifiers_within(&mut self) -> Result<(Type, Storage, Attrs)> {
         let mut storage = Storage::None;
         let mut attrs = Attrs::default();
         let (start, loc) = (self.pos, self.loc());
@@ -2704,7 +2736,11 @@ impl Parser {
     /// A declarator, with or without a name (abstract), for a base type
     /// with its qualifiers. Those the declarator ends with are the ones of
     /// the object it declares: of its elements, for an array.
-    fn declarator(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
+    fn declarator(&mut self, ty: Type, quals: Quals) -> Result<Declarator> {
+        self.nested(|p| p.declarator_within(ty, quals))
+    }
+
+    fn declarator_within(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
         if let Some(loc) = quals.atomic.take() {
@@ -2808,6 +2844,10 @@ impl Parser {
     }
 
     fn type_suffix(&mut self, ty: Type) -> Result<Type> {
+        self.nested(|p| p.type_suffix_within(ty))
+    }
+
+    fn type_suffix_within(&mut self, ty: Type) -> Result<Type> {
         if self.is("(") {
             let loc = self.loc();
             self.pos += 1;
@@ -3752,6 +3792,10 @@ impl Parser {
     }
 
     fn stmt(&mut self) -> Result<Stmt> {
+        self.nested(Parser::stmt_within)
+    }
+
+    fn stmt_within(&mut self) -> Result<Stmt> {
         let loc = self.loc();
         if self.at_end() {
             return err(loc, "expected a statement at the end of the file");
@@ -3772,20 +3816,8 @@ impl Parser {
         if attributes && self.is("{") {
             return self.compound_stmt();
         }
-        if self.is_ident() && self.is_at(1, ":") {
-            let (name, loc) = self.ident()?;
-            self.pos += 1;
-            let mut a = Attrs::default();
-            while self.is_attr_start() {
-                self.any_attribute(&mut a)?;
-            }
-            let label = self.label_name(name.clone());
-            let within = self.fctx().within.clone();
-            if self.fctx().labels.insert(label.clone(), Label { within, number: None }).is_some() {
-                return err(loc, format!("redefinition of label '{name}'"));
-            }
-            let name = label;
-            return self.labeled(|s| Stmt::Label(name, Box::new(s), loc));
+        if let Some(label) = self.label()? {
+            return self.labeled(label);
         }
         let word = self.peek().text.clone();
         if self.peek().kind != Kind::Ident {
@@ -3795,13 +3827,21 @@ impl Parser {
         }
         match &*word {
             "if" => {
-                self.pos += 1;
-                self.expect("(")?;
-                let c = self.cond_value()?;
-                self.expect(")")?;
-                let then = self.stmt()?;
-                let other = if self.eat("else") { Some(Box::new(self.stmt()?)) } else { None };
-                Ok(Stmt::If(c, Box::new(then), other))
+                // `else if`, as many as there are, without going deeper.
+                let mut arms = vec![];
+                loop {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let c = self.cond_value()?;
+                    self.expect(")")?;
+                    arms.push((c, self.stmt()?));
+                    if !self.eat("else") {
+                        return Ok(Stmt::If(arms, None));
+                    }
+                    if !self.is("if") {
+                        return Ok(Stmt::If(arms, Some(Box::new(self.stmt()?))));
+                    }
+                }
             }
             "while" => {
                 self.pos += 1;
@@ -3856,53 +3896,12 @@ impl Parser {
                 let ty = promote(&e.ty);
                 let e = self.cast(e, &ty);
                 self.expect(")")?;
-                self.fctx().switches.push(SwitchCtx { cases: vec![], default: false, ty });
+                self.fctx().switches.push(SwitchCtx { cases: vec![], taken: BTreeMap::new(), default: false, ty });
                 self.fctx().breakable += 1;
                 let body = self.stmt();
                 self.fctx().breakable -= 1;
                 let sw = self.fctx().switches.pop().expect("pushed");
                 Ok(Stmt::Switch(e, Box::new(body?), sw.cases, sw.default))
-            }
-            "case" => {
-                self.pos += 1;
-                let lo = self.case_value()?;
-                let hi = if self.eat("...") { self.case_value()? } else { lo };
-                self.expect(":")?;
-                let Some(sw) = self.fctx().switches.last_mut() else { return err(loc, "'case' outside a switch") };
-                let ty = sw.ty.clone();
-                let (lo, hi) = (
-                    consteval::normalize(lo as u128, &ty, &self.types),
-                    consteval::normalize(hi as u128, &ty, &self.types),
-                );
-                // A switch on `__int128` compares the low word of values whose
-                // high word only extends its sign.
-                // (An unsigned type of 64 bits or fewer holds them all.)
-                if self.types.size(&ty) > 8 && [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
-                    let name = self.types.name(&ty);
-                    return err(loc, format!("a case of a switch on {name} beyond 64 bits is not supported"));
-                }
-                let (lo, hi) = (lo as u64, hi as u64);
-                let signed = ty.is_signed();
-                let sw = self.fctx().switches.last_mut().expect("checked");
-                // In the order of the type: an unsigned range may cross 2^63.
-                let order = |x: u64| if signed { x ^ (1 << 63) } else { x };
-                if sw.cases.iter().any(|&(a, b)| order(lo) <= order(b) && order(a) <= order(hi)) {
-                    return err(loc, "duplicate case value");
-                }
-                sw.cases.push((lo, hi));
-                let n = sw.cases.len() - 1;
-                self.labeled(|s| Stmt::Case(n, Box::new(s)))
-            }
-            "default" => {
-                self.pos += 1;
-                self.expect(":")?;
-                let Some(sw) = self.fctx().switches.last_mut() else {
-                    return err(loc, "'default' outside a switch");
-                };
-                if std::mem::replace(&mut sw.default, true) {
-                    return err(loc, "multiple default labels in one switch");
-                }
-                self.labeled(|s| Stmt::Default(Box::new(s)))
             }
             "break" => {
                 self.pos += 1;
@@ -3971,23 +3970,105 @@ impl Parser {
         }
     }
 
-    /// What follows a label (a name, `case` or `default`): a statement,
-    /// made labeled by `label`. As C23 has it, a label may end a compound
-    /// statement or come before a declaration, which belongs to the block:
-    /// the label then marks an empty statement before it.
-    fn labeled(&mut self, label: impl FnOnce(Stmt) -> Stmt) -> Result<Stmt> {
-        if self.is("}") {
-            return Ok(label(Stmt::Empty));
+    /// The label the tokens start with, if any: a name, `case` or
+    /// `default`, up to its `:`.
+    fn label(&mut self) -> Result<Option<Stmt>> {
+        let loc = self.loc();
+        if self.is_ident() && self.is_at(1, ":") {
+            let (name, loc) = self.ident()?;
+            self.pos += 1;
+            let mut a = Attrs::default();
+            while self.is_attr_start() {
+                self.any_attribute(&mut a)?;
+            }
+            let label = self.label_name(name.clone());
+            let within = self.fctx().within.clone();
+            if self.fctx().labels.insert(label.clone(), Label { within, number: None }).is_some() {
+                return err(loc, format!("redefinition of label '{name}'"));
+            }
+            return Ok(Some(Stmt::Label(label, loc)));
         }
-        let k = self.after_std_attributes(0);
-        if self.type_start_at(k) && !self.is_at(k + 1, ":") || self.c23 && self.is_at(k, "constexpr") {
-            let decl = self.local_decl()?;
-            let mut stmts = vec![label(Stmt::Empty)];
-            stmts.extend(self.pending_sizes.drain(..).map(Stmt::Expr));
-            stmts.push(decl);
-            return Ok(Stmt::Seq(stmts));
+        if self.peek().kind != Kind::Ident {
+            return Ok(None);
         }
-        Ok(label(self.stmt()?))
+        let word = self.peek().text.clone();
+        match &*word {
+            "case" => {
+                self.pos += 1;
+                let lo = self.case_value()?;
+                let hi = if self.eat("...") { self.case_value()? } else { lo };
+                self.expect(":")?;
+                let Some(sw) = self.fctx().switches.last_mut() else { return err(loc, "'case' outside a switch") };
+                let ty = sw.ty.clone();
+                let (lo, hi) = (
+                    consteval::normalize(lo as u128, &ty, &self.types),
+                    consteval::normalize(hi as u128, &ty, &self.types),
+                );
+                // A switch on `__int128` compares the low word of values whose
+                // high word only extends its sign.
+                // (An unsigned type of 64 bits or fewer holds them all.)
+                if self.types.size(&ty) > 8 && [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
+                    let name = self.types.name(&ty);
+                    return err(loc, format!("a case of a switch on {name} beyond 64 bits is not supported"));
+                }
+                let (lo, hi) = (lo as u64, hi as u64);
+                let signed = ty.is_signed();
+                let sw = self.fctx().switches.last_mut().expect("checked");
+                // In the order of the type: an unsigned range may cross 2^63.
+                let order = |x: u64| if signed { x ^ (1 << 63) } else { x };
+                let (first, last) = (order(lo), order(hi));
+                // Those before are apart: the last of them that starts at
+                // `last` or below is the one that ends the furthest.
+                if sw.taken.range(..=last).next_back().is_some_and(|(_, &end)| end >= first) {
+                    return err(loc, "duplicate case value");
+                }
+                // A range that holds nothing meets no other.
+                if first <= last {
+                    sw.taken.insert(first, last);
+                }
+                sw.cases.push((lo, hi));
+                let n = sw.cases.len() - 1;
+                Ok(Some(Stmt::Case(n)))
+            }
+            "default" => {
+                self.pos += 1;
+                self.expect(":")?;
+                let Some(sw) = self.fctx().switches.last_mut() else {
+                    return err(loc, "'default' outside a switch");
+                };
+                if std::mem::replace(&mut sw.default, true) {
+                    return err(loc, "multiple default labels in one switch");
+                }
+                Ok(Some(Stmt::Default))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// What follows a label: more of them (a `switch` may have thousands in
+    /// a row), then a statement. As C23 has it, a label may end a compound
+    /// statement or come before a declaration, which belongs to the block.
+    fn labeled(&mut self, first: Stmt) -> Result<Stmt> {
+        let mut stmts = vec![first];
+        loop {
+            if self.is("}") {
+                return Ok(Stmt::Seq(stmts));
+            }
+            let k = self.after_std_attributes(0);
+            if self.type_start_at(k) && !self.is_at(k + 1, ":") || self.c23 && self.is_at(k, "constexpr") {
+                let decl = self.local_decl()?;
+                stmts.extend(self.pending_sizes.drain(..).map(Stmt::Expr));
+                stmts.push(decl);
+                return Ok(Stmt::Seq(stmts));
+            }
+            match self.label()? {
+                Some(label) => stmts.push(label),
+                None => {
+                    stmts.push(self.stmt()?);
+                    return Ok(Stmt::Seq(stmts));
+                }
+            }
+        }
     }
 
     fn case_value(&mut self) -> Result<i128> {
@@ -4086,6 +4167,10 @@ impl Parser {
     /// or (when `top` is false) the start of an aggregate whose braces are
     /// left out.
     fn init_elem(&mut self, ty: &Type, off: u64, out: &mut InitItems, top: bool) -> Result<()> {
+        self.nested(|p| p.init_elem_within(ty, off, out, top))
+    }
+
+    fn init_elem_within(&mut self, ty: &Type, off: u64, out: &mut InitItems, top: bool) -> Result<()> {
         if self.is("{") {
             self.pos += 1;
             return self.init_braced(ty, off, out);

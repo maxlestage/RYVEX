@@ -11,7 +11,7 @@
 
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
-use crate::parse::WeakPragma;
+use crate::parse::{MAX_NESTING, WeakPragma};
 use crate::{FpContract, Options};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
@@ -215,6 +215,8 @@ pub struct Preprocessor {
     macros: HashMap<Rc<str>, Macro>,
     names: HashMap<Rc<str>, u32>,
     input: Vec<Token>,
+    /// How many arguments of macros it is in ([`MAX_MACROS`]).
+    nesting: u32,
     conds: Vec<Cond>,
     files: Vec<OpenFile>,
     once: HashSet<PathBuf>,
@@ -1222,9 +1224,16 @@ fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
     Err(Error::new(loc, msg))
 }
 
+/// How many calls of macros may be one in the arguments of the other: each
+/// reads all the tokens of those in it.
+const MAX_MACROS: u32 = 1000;
+
 fn union(a: &HideSet, b: &HideSet) -> HideSet {
     match (a, b) {
         (None, x) | (x, None) => x.clone(),
+        // The same names over and over, in macros called in the arguments of
+        // others.
+        (Some(x), Some(y)) if y.iter().all(|n| x.contains(n)) => a.clone(),
         (Some(a), Some(b)) => {
             let mut v: Vec<u32> = a.iter().chain(b.iter()).copied().collect();
             v.sort_unstable();
@@ -1449,6 +1458,7 @@ impl Preprocessor {
             macros: HashMap::new(),
             names: HashMap::new(),
             input: vec![],
+            nesting: 0,
             conds: vec![],
             files: vec![],
             once: HashSet::new(),
@@ -1529,7 +1539,13 @@ impl Preprocessor {
         lines.into_iter().map(|(_, l)| l + "\n").collect()
     }
 
+    /// Preprocesses a unit, on a stack deep enough for macros called in the
+    /// arguments of others.
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
+        crate::stack::on_large_stack(|| self.run_here(name, path, text, opts))
+    }
+
+    fn run_here(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
         // The GNU spelling of a word that is an identifier in the dialect
@@ -2137,6 +2153,11 @@ impl Preprocessor {
 
     /// Fully expands a list of tokens, alone.
     fn expand_all(&mut self, tokens: Vec<Token>) -> Result<Vec<Token>> {
+        if self.nesting >= MAX_MACROS {
+            let loc = tokens.first().map_or(Loc { file: 0, line: 0, col: 0 }, |t| t.loc);
+            return err(loc, "macros are nested too deeply here");
+        }
+        self.nesting += 1;
         let saved = std::mem::take(&mut self.input);
         self.input.push(Token::eof(Loc { file: SENTINEL, line: 0, col: 0 }));
         self.input.extend(tokens.into_iter().rev());
@@ -2149,6 +2170,7 @@ impl Preprocessor {
             }
         };
         self.input = saved;
+        self.nesting -= 1;
         r.map(|_| out)
     }
 
@@ -2476,7 +2498,8 @@ impl Preprocessor {
             }
             let count = |pp: &mut Preprocessor, args: &[Token]| -> Result<usize> {
                 let toks = pp.expand_all(args.to_vec())?;
-                let mut x = IfExpr { toks: &toks, pos: 0, loc: pname.loc, chars_unsigned: pp.chars_unsigned };
+                let mut x =
+                    IfExpr { toks: &toks, pos: 0, loc: pname.loc, chars_unsigned: pp.chars_unsigned, nesting: 0 };
                 let v = x.expr()?;
                 if x.pos < toks.len() || v.0 < 0 {
                     return err(pname.loc, format!("the parameter {} of #embed is a count", pname.text));
@@ -2520,7 +2543,7 @@ impl Preprocessor {
                 }
             }
         }
-        let mut e = IfExpr { toks: &toks, pos: 0, loc, chars_unsigned: self.chars_unsigned };
+        let mut e = IfExpr { toks: &toks, pos: 0, loc, chars_unsigned: self.chars_unsigned, nesting: 0 };
         let v = e.expr()?;
         if e.pos < toks.len() {
             return err(toks[e.pos].loc, format!("unexpected '{}' in #if", toks[e.pos].text));
@@ -2805,6 +2828,8 @@ struct IfExpr<'a> {
     pos: usize,
     loc: Loc,
     chars_unsigned: bool,
+    /// How many operators and parentheses it is in ([`MAX_NESTING`]).
+    nesting: u32,
 }
 
 type IfVal = (i64, bool);
@@ -2835,6 +2860,16 @@ impl IfExpr<'_> {
         Ok(v)
     }
 
+    fn nested(&mut self, piece: impl FnOnce(&mut Self) -> Result<IfVal>) -> Result<IfVal> {
+        if self.nesting >= MAX_NESTING {
+            return err(self.here(), "the expression of #if is nested too deeply here");
+        }
+        self.nesting += 1;
+        let r = piece(self);
+        self.nesting -= 1;
+        r
+    }
+
     fn cond(&mut self) -> Result<IfVal> {
         let c = self.binary(1)?;
         if !self.eat("?") {
@@ -2844,7 +2879,7 @@ impl IfExpr<'_> {
         if !self.eat(":") {
             return err(self.here(), "expected ':' in #if");
         }
-        let b = self.cond()?;
+        let b = self.nested(Self::cond)?;
         let u = a.1 || b.1;
         Ok((if c.0 != 0 { a.0 } else { b.0 }, u))
     }
@@ -2918,6 +2953,10 @@ impl IfExpr<'_> {
     }
 
     fn unary(&mut self) -> Result<IfVal> {
+        self.nested(Self::unary_within)
+    }
+
+    fn unary_within(&mut self) -> Result<IfVal> {
         let Some(t) = self.peek().cloned() else { return err(self.loc, "#if expression ends too soon") };
         self.pos += 1;
         match t.kind {

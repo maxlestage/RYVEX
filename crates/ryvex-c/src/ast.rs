@@ -53,6 +53,9 @@ pub struct Expr {
     /// An lvalue of a `const` object, which `&`, the elements of an array
     /// and `typeof` tell in the types they give.
     pub constant: bool,
+    /// How many expressions there are from this one to the furthest it
+    /// holds, those of the statements in it included.
+    pub height: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -261,9 +264,34 @@ pub enum FloatClass {
     Negative,
 }
 
+impl ExprKind {
+    /// The greatest height of the expressions this one holds
+    /// ([`Expr::height`]), 0 for none.
+    fn height_within(&self) -> u32 {
+        use ExprKind::*;
+        let of = |all: &[&Expr]| all.iter().map(|e| e.height).max().unwrap_or(0);
+        let all = |list: &[Expr]| list.iter().map(|e| e.height).max().unwrap_or(0);
+        match self {
+            Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Trap => 0,
+            Unary(_, a) | IncDec(_, _, a, _) | Member(a, _) | Deref(a) | Addr(a) | Cast(a) | Decay(a) => a.height,
+            VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, _) | Splat(a) | ConvertVector(a) => a.height,
+            Complex(a, b) | Binary(_, a, b) | PtrAdd(a, b, _) | PtrDiff(a, b, _) => of(&[a, b]),
+            LogAnd(a, b) | LogOr(a, b) | Assign(a, b) | CompoundAssign(_, a, b, ..) => of(&[a, b]),
+            Comma(a, b) | VaCopy(a, b) | Shuffle(a, b, _) => of(&[a, b]),
+            Cond(c, a, b) => of(&[c, a, b]),
+            Call(f, _, args) => all(args).max(f.height),
+            SysWrite(args) | Builtin(_, args) => all(args),
+            Atomic(_, object, args) => all(args).max(object.as_ref().map_or(0, |e| e.height)),
+            CompoundLocal(_, init) => init.height(),
+            StmtExpr(stmts) => Stmt::height_of(stmts),
+        }
+    }
+}
+
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
-        Expr { kind, ty, loc, volatile: false, constant: false }
+        let height = 1 + kind.height_within();
+        Expr { kind, ty, loc, volatile: false, constant: false, height }
     }
 
     /// The qualifiers of an lvalue.
@@ -288,6 +316,15 @@ pub struct Init {
 }
 
 impl Init {
+    /// The greatest height of its expressions ([`Expr::height`]).
+    fn height(&self) -> u32 {
+        let of = |item: &InitItem| match &item.kind {
+            InitKind::Scalar(e, _) | InitKind::Copy(e) => e.height,
+            InitKind::Bytes(_) => 0,
+        };
+        self.items.iter().map(of).max().unwrap_or(0)
+    }
+
     /// The size of an object of `size` bytes with this initializer: that of
     /// its type, and of the elements given to a flexible array member, which
     /// are after it (GNU C, for objects with static storage).
@@ -345,8 +382,11 @@ pub enum Stmt {
     /// Statements in order, in the scope of the statement around: a
     /// declaration whose types have sizes computed when the program runs
     /// (those computations, then the locals).
+    /// So is a statement after its labels.
     Seq(Vec<Stmt>),
-    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    /// The conditions of an `if` and of the `else if` after it, each with
+    /// its statement, then that of the `else`.
+    If(Vec<(Expr, Stmt)>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
     For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
@@ -354,10 +394,11 @@ pub enum Stmt {
     /// cases (by case number: low and high of a GNU range) and whether it
     /// has a `default`.
     Switch(Expr, Box<Stmt>, Vec<(u64, u64)>, bool),
-    /// A case label of the innermost switch, by case number.
-    Case(usize, Box<Stmt>),
-    Default(Box<Stmt>),
-    Label(Rc<str>, Box<Stmt>, Loc),
+    /// A case label of the innermost switch, by case number: the statement
+    /// it marks comes next, as after the others.
+    Case(usize),
+    Default,
+    Label(Rc<str>, Loc),
     Goto(Rc<str>, Loc),
     /// `goto *e;`: goes to the label whose number the expression gives, a
     /// `size_t` ([`Label::number`]), from the scopes given.
@@ -370,6 +411,33 @@ pub enum Stmt {
     /// the contraction of products for the rest of it (`None`: that of the
     /// command line, `DEFAULT`).
     Contract(Option<FpContract>),
+}
+
+impl Stmt {
+    /// The greatest height of the expressions of statements
+    /// ([`Expr::height`]).
+    fn height_of(stmts: &[Stmt]) -> u32 {
+        let of = |s: &Stmt| match s {
+            Stmt::Expr(e) | Stmt::GotoValue(e, ..) | Stmt::Return(Some(e), _) => e.height,
+            Stmt::Decl(items) => items.iter().filter_map(|i| i.1.as_ref()).map(Init::height).max().unwrap_or(0),
+            Stmt::Block(v) | Stmt::Seq(v) => Stmt::height_of(v),
+            Stmt::If(arms, other) => {
+                let arms = arms.iter().map(|(c, s)| c.height.max(Stmt::height_of(std::slice::from_ref(s))));
+                arms.chain(other.as_deref().map(|s| Stmt::height_of(std::slice::from_ref(s)))).max().unwrap_or(0)
+            }
+            Stmt::While(e, s) | Stmt::DoWhile(s, e) | Stmt::Switch(e, s, ..) => {
+                e.height.max(Stmt::height_of(std::slice::from_ref(s)))
+            }
+            Stmt::For(first, cond, step, body) => {
+                let e = cond.iter().chain(step).map(|e| e.height).max().unwrap_or(0);
+                let first = first.as_deref().map_or(0, |s| Stmt::height_of(std::slice::from_ref(s)));
+                e.max(first).max(Stmt::height_of(std::slice::from_ref(body)))
+            }
+            Stmt::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|a| a.value.height).max().unwrap_or(0),
+            _ => 0,
+        };
+        stmts.iter().map(of).max().unwrap_or(0)
+    }
 }
 
 /// A local variable or parameter of a function.

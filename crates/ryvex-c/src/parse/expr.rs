@@ -421,12 +421,25 @@ impl Parser {
             let r = self.assign_expr()?;
             let r = self.unpromoted(r);
             let ty = r.ty.clone();
-            e = mk(ExprKind::Comma(bx(e), bx(r)), ty, loc);
+            e = self.within_height(mk(ExprKind::Comma(bx(e), bx(r)), ty, loc))?;
+        }
+        Ok(e)
+    }
+
+    /// The expression, unless its tree is higher than what goes down it has
+    /// the stack for: a chain of operators is as high as it is long.
+    fn within_height(&self, e: Expr) -> Result<Expr> {
+        if e.height > MAX_HEIGHT {
+            return err(e.loc, format!("an expression of more than {MAX_HEIGHT} operators in a row"));
         }
         Ok(e)
     }
 
     pub(super) fn assign_expr(&mut self) -> Result<Expr> {
+        self.nested(Parser::assign_expr_within)
+    }
+
+    fn assign_expr_within(&mut self) -> Result<Expr> {
         let lhs = self.cond_expr()?;
         if self.at_end() || self.peek().kind != Kind::Punct {
             return Ok(lhs);
@@ -500,28 +513,42 @@ impl Parser {
     }
 
     pub(super) fn cond_expr(&mut self) -> Result<Expr> {
-        let c = self.binary(1)?;
-        if !self.is("?") {
-            return Ok(c);
-        }
-        let loc = self.loc();
-        self.pos += 1;
-        let c = self.rvalue(c);
-        if !c.ty.is_scalar_or_complex() {
-            return err(c.loc, "the condition of '?:' must be a scalar");
-        }
-        // GNU `a ?: b`: `a` is evaluated once, kept in a local.
-        let (c, a) = if !self.is(":") {
-            (c, self.expr()?)
-        } else if self.fctx.is_none() || consteval::eval(&c, &self.types).is_some() {
-            (c.clone(), c)
-        } else {
-            let (ty, loc) = (c.ty.clone(), c.loc);
-            let kept = mk(ExprKind::Local(self.add_local(".cond".into(), ty.clone(), 1, false, loc)), ty.clone(), loc);
-            (mk(ExprKind::Assign(bx(kept.clone()), bx(c)), ty, loc), kept)
+        // `a ? b : c ? d : e`, as many as there are, without going deeper.
+        let mut choices = vec![];
+        let mut e = loop {
+            let c = self.binary(1)?;
+            if !self.is("?") {
+                break c;
+            }
+            let loc = self.loc();
+            self.pos += 1;
+            let c = self.rvalue(c);
+            if !c.ty.is_scalar_or_complex() {
+                return err(c.loc, "the condition of '?:' must be a scalar");
+            }
+            // GNU `a ?: b`: `a` is evaluated once, kept in a local.
+            let (c, a) = if !self.is(":") {
+                (c, self.expr()?)
+            } else if self.fctx.is_none() || consteval::eval(&c, &self.types).is_some() {
+                (c.clone(), c)
+            } else {
+                let (ty, loc) = (c.ty.clone(), c.loc);
+                let kept =
+                    mk(ExprKind::Local(self.add_local(".cond".into(), ty.clone(), 1, false, loc)), ty.clone(), loc);
+                (mk(ExprKind::Assign(bx(kept.clone()), bx(c)), ty, loc), kept)
+            };
+            self.expect(":")?;
+            choices.push((c, a, loc));
         };
-        self.expect(":")?;
-        let b = self.cond_expr()?;
+        for (c, a, loc) in choices.into_iter().rev() {
+            e = self.choice(c, a, e, loc)?;
+            e = self.within_height(e)?;
+        }
+        Ok(e)
+    }
+
+    /// `c ? a : b`.
+    fn choice(&self, c: Expr, a: Expr, b: Expr, loc: Loc) -> Result<Expr> {
         let c = self.as_condition(c);
         let (a, b) = (self.rvalue(a), self.rvalue(b));
         if a.ty != b.ty && (a.ty.is_complex() || b.ty.is_complex()) && a.ty.is_number() && b.ty.is_number() {
@@ -570,6 +597,7 @@ impl Parser {
             self.pos += 1;
             let rhs = self.binary(prec + 1)?;
             lhs = self.binary_expr(op, lhs, rhs, loc)?;
+            lhs = self.within_height(lhs)?;
         }
     }
 
@@ -686,7 +714,7 @@ impl Parser {
     fn cast_expr(&mut self) -> Result<Expr> {
         if self.is("(") && self.type_start_at(1) {
             let mark = self.pending_sizes.len();
-            let e = self.cast_expr_typed()?;
+            let e = self.nested(Parser::cast_expr_typed)?;
             return Ok(self.with_sizes(mark, e));
         }
         self.unary()
@@ -801,6 +829,10 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr> {
+        self.nested(Parser::unary_within)
+    }
+
+    fn unary_within(&mut self) -> Result<Expr> {
         let loc = self.loc();
         if self.at_end() {
             return err(loc, "expected an expression at the end of the file");
@@ -1062,6 +1094,7 @@ impl Parser {
 
     fn postfix_ops(&mut self, mut e: Expr) -> Result<Expr> {
         loop {
+            e = self.within_height(e)?;
             let loc = self.loc();
             if self.eat("[") {
                 let i = self.expr()?;
@@ -1515,11 +1548,12 @@ impl Parser {
         self.pending_sizes = sizes;
         self.expect(")")?;
         // The value is that of the last statement, labeled or not.
-        while let Some(Stmt::Label(_, inner, _)) = stmts.last_mut()
-            && !matches!(**inner, Stmt::Empty)
+        while let Some(Stmt::Seq(labeled)) = stmts.last_mut()
+            && matches!(labeled.first(), Some(Stmt::Label(..)))
         {
-            let inner = std::mem::replace(&mut **inner, Stmt::Empty);
-            stmts.push(inner);
+            let labeled = std::mem::take(labeled);
+            stmts.pop();
+            stmts.extend(labeled);
         }
         let ty = match stmts.last_mut() {
             Some(Stmt::Expr(e)) => {

@@ -1001,3 +1001,113 @@ fn local_variables_no_frame_holds_are_refused() {
     );
     ryvex_c::compile_str("t.c", &fine, &Options::new(Arch::X86_64, Level::O0)).unwrap();
 }
+
+/// Chains that are long and flat, from the parser to the object, in a thread
+/// of a small stack as that of a test: they need no more of it than one
+/// link.
+#[test]
+fn long_chains_compile() {
+    const N: usize = 3000;
+    let each = |f: &dyn Fn(usize) -> String| (0..N).map(f).collect::<String>();
+    let body = |b: String| format!("int f(int x, int y) {{ int r = 0; {b} return r; }}\n");
+    let programs = [
+        ("labels of cases", body(format!("switch (x) {{ {} r = 1; }}", each(&|i| format!("case {i}: "))))),
+        ("else if", body(format!("if (x < 0) r = 1; {}", each(&|i| format!("else if (x == {i}) r = {i} ^ y; "))))),
+        ("+", body(format!("r = x{};", each(&|i| format!(" + (y ^ {i})"))))),
+        ("&&", body(format!("r = x{};", each(&|i| format!(" && y != {i}"))))),
+        ("||", body(format!("r = x{};", each(&|i| format!(" || y == {i}"))))),
+        (",", body(format!("r = 1{};", each(&|i| format!(", x ^= {i}"))))),
+        ("?:", body(format!("r = {} 7;", each(&|i| format!("x == {i} ? y + {i} : "))))),
+        ("labels", body(format!("{} r = 1;", each(&|i| format!("l{i}: "))))),
+        ("statements", body(each(&|i| format!("r += x ^ {i}; ")))),
+        ("initializers", format!("int a[] = {{ {} }};\n", each(&|i| format!("{i} + 1, ")))),
+        ("declarators", format!("int a0{};\n", each(&|i| format!(", *b{i}, c{i}(int)")))),
+        ("strings", format!("const char *s = {};\n", each(&|i| format!("\"{i}\" ")))),
+        ("the + of a constant", format!("int a = 0{};\n", each(&|i| format!(" + {i}")))),
+        ("the + of #if", format!("#if 0{}\nint a;\n#endif\n", " + 1".repeat(N))),
+    ];
+    for (what, src) in &programs {
+        for level in [Level::O0, Level::O2] {
+            if let Err(e) = ryvex_c::compile_str("t.c", src, &Options::new(Arch::X86_64, level)) {
+                panic!("{what} at {level:?}: {}", e.to_string().chars().take(300).collect::<String>());
+            }
+        }
+    }
+}
+
+/// What is one in the other more times than the stack could hold is refused,
+/// with the place; what a program may well have is not.
+#[test]
+fn a_nesting_too_deep_is_refused() {
+    // What comes before, what opens, what is within, what closes, what comes
+    // after.
+    let shapes = [
+        ("int f(int x) { return ", "(", "x", ")", "; }"),
+        ("int f(int x) { return ", "-(", "x", ")", "; }"),
+        ("int f(int x) { return ", "!", "x", "", "; }"),
+        ("int f(int x) { return ", "(char)", "x", "", "; }"),
+        ("int f(int x) { return ", "f(", "x", ")", "; }"),
+        ("int f(int x) { return ", "x ? ", "x", " : 1", "; }"),
+        ("int f(int x) { return ", "sizeof(char[", "4", "])", "; }"),
+        ("int a[9]; int f(int x) { return ", "a[", "x", "]", "; }"),
+        ("int f(int x) { return ", "({ ", "x;", " });", " 1; }"),
+        ("int f(int x) { ", "{ ", "x = 1;", " }", " return x; }"),
+        ("int f(int x) { ", "if (x) ", "x = 1;", "", " return x; }"),
+        ("int f(int x) { ", "while (x) ", "x = 1;", "", " return x; }"),
+        ("int f(int x) { ", "x = ", "1", "", "; return x; }"),
+        ("int ", "(", "a", ")", ";"),
+        ("int *", "*", "a", "", ";"),
+        ("int a = ", "{ ", "1", " }", ";"),
+        ("", "struct { ", "int a;", " } b;", " int c;"),
+        ("#if ", "(", "1", ")", "\nint a;\n#endif"),
+        ("#define A(x) x\nint a = ", "A(", "1", ")", ";"),
+    ];
+    let compiled = |src: &str, level| ryvex_c::compile_str("t.c", src, &Options::new(Arch::X86_64, level));
+    for (before, open, inner, close, after) in shapes {
+        let nested = |n: usize| format!("{before}{}{inner}{}{after}\n", open.repeat(n), close.repeat(n));
+        let refused = |n: usize| {
+            let e = match compiled(&nested(n), Level::O0) {
+                Ok(_) => return None,
+                Err(e) => e.to_string(),
+            };
+            Some(e.lines().next().unwrap_or_default().chars().take(200).collect::<String>())
+        };
+        // One pointer to another takes nothing of the stack.
+        let flat = open == "*";
+        assert_eq!(refused(200), None, "{open} 200 times");
+        let e = refused(6000);
+        assert!(flat || e.as_ref().is_some_and(|e| e.contains("nested too deeply here")), "{open} 6000 times: {e:?}");
+    }
+    let long = format!("int f(int x) {{ return x{}; }}\n", " + x".repeat(60_000));
+    let e = compiled(&long, Level::O0).expect_err("refused").to_string();
+    assert!(e.contains("operators in a row"), "{}", &e[..200.min(e.len())]);
+}
+
+/// The values of the cases of a switch are apart, ranges and signs included.
+#[test]
+fn cases_twice() {
+    let f = |ty: &str, cases: &str| format!("int f({ty} x) {{ switch (x) {{ {cases} }} return 0; }}\n");
+    let refused = |ty: &str, cases: &str| {
+        let e = ryvex_c::compile_str("t.c", &f(ty, cases), &Options::new(Arch::X86_64, Level::O0)).err();
+        e.is_some_and(|e| e.to_string().contains("duplicate case value"))
+    };
+    for cases in [
+        "case 1: case 2: case 1:;",
+        "case 1 ... 5: case 5:;",
+        "case 1 ... 5: case 1:;",
+        "case 1 ... 5: case 3:;",
+        "case 3: case 1 ... 5:;",
+        "case 7: case 3: case 1 ... 5:;",
+        "case -1: case 0: case -3 ... -1:;",
+        "case 1 ... 5: case 8: case 4 ... 6:;",
+    ] {
+        assert!(refused("int", cases), "{cases}");
+    }
+    assert!(refused("unsigned long", "case 1 ... 0xfffffffffffffff0: case 0x8000000000000000:;"));
+    for cases in
+        ["case 1 ... 5: case 6: case 0:;", "case -5 ... -1: case 0 ... 9: case 10:;", "case 3: case 5: case 4:;"]
+    {
+        assert!(!refused("int", cases), "{cases}");
+    }
+    assert!(!refused("unsigned long", "case 0x8000000000000000: case 0x7fffffffffffffff: case 0:;"));
+}

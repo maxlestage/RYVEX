@@ -373,6 +373,7 @@ pub mod pp;
 pub mod quad;
 pub mod rounding;
 pub mod sqrt;
+mod stack;
 pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
@@ -781,15 +782,22 @@ pub fn compile_str_unit(name: &str, source: &str, options: &Options) -> Result<C
 
 /// Preprocesses and checks C source given as text, without generating
 /// code: the typed tree, with the types of the target and every function
-/// declared (what `ryvex abi` reads signatures from). `path`, when given,
-/// is where `#include "..."` looks first.
+/// declared (what `ryvex abi` reads signatures from), but not the bodies of
+/// the functions nor the initializers. `path`, when given, is where
+/// `#include "..."` looks first.
 pub fn parse_str_unit(
     name: &str,
     path: Option<PathBuf>,
     source: &str,
     options: &Options,
 ) -> Result<ast::Unit, Diagnostics> {
-    parse_source(name, path, source, options).map(|parsed| parsed.0)
+    stack::on_large_stack(|| {
+        let (mut unit, ..) = parse_source(name, path, source, options)?;
+        // Trees as high as the program is long: released on this stack.
+        unit.functions.iter_mut().for_each(|f| f.body = ast::Stmt::Empty);
+        unit.globals.iter_mut().for_each(|g| g.init = None);
+        Ok(unit)
+    })
 }
 
 /// A translation unit after the preprocessor: what the parser and the
@@ -829,7 +837,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 32\0");
+        out.extend_from_slice(b"ryvex-c front-end 33\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -1140,6 +1148,10 @@ pub fn lower_debug(p: Preprocessed) -> Result<(Compiled, debug::UnitDebug), Diag
 }
 
 fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
+    stack::on_large_stack(|| lower_here(p, marks))
+}
+
+fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
     let (unit, conv, map) = parse_preprocessed(p)?;
     let (mut module, variadic, lines) = match codegen::generate_with_marks(&unit, conv, codegen::DebugMarks(marks)) {
         Ok(m) => m,

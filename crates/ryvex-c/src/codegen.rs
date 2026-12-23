@@ -862,9 +862,10 @@ fn whole_fast(unit: &Unit, def: &FuncDef) -> bool {
         match s {
             Stmt::Contract(m) => !fast(m),
             Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|s| others(s, fast)),
-            Stmt::If(_, a, b) => others(a, fast) || b.as_ref().is_some_and(|b| others(b, fast)),
+            Stmt::If(arms, b) => {
+                arms.iter().any(|(_, a)| others(a, fast)) || b.as_ref().is_some_and(|b| others(b, fast))
+            }
             Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => others(b, fast),
-            Stmt::Case(_, b) | Stmt::Default(b) | Stmt::Label(_, b, _) => others(b, fast),
             Stmt::For(i, _, _, b) => i.as_ref().is_some_and(|i| others(i, fast)) || others(b, fast),
             _ => false,
         }
@@ -3019,7 +3020,7 @@ impl<'a> FnGen<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match s {
-            Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Switch(e, ..) => self.at(e.loc),
+            Stmt::Expr(e) | Stmt::Switch(e, ..) => self.at(e.loc),
             Stmt::Asm(a) => self.at(a.loc),
             Stmt::Return(_, loc) | Stmt::Goto(_, loc) | Stmt::GotoValue(_, _, loc) => self.at(*loc),
             _ => {}
@@ -3084,18 +3085,30 @@ impl<'a> FnGen<'a> {
                     self.stmt(s)?;
                 }
             }
-            Stmt::If(c, then, other) => {
-                let (tb, eb, end) = (self.new_block(), self.new_block(), self.new_block());
-                self.cond_branch(c, tb, if other.is_some() { eb } else { end })?;
-                self.switch_to(tb);
-                self.stmt(then)?;
-                self.jump(end);
-                if let Some(o) = other {
-                    self.switch_to(eb);
-                    self.stmt(o)?;
+            Stmt::If(arms, other) => {
+                let mut ends = vec![];
+                for (i, (c, then)) in arms.iter().enumerate() {
+                    self.at(c.loc);
+                    let (tb, eb, end) = (self.new_block(), self.new_block(), self.new_block());
+                    let more = i + 1 < arms.len() || other.is_some();
+                    self.cond_branch(c, tb, if more { eb } else { end })?;
+                    self.switch_to(tb);
+                    self.stmt(then)?;
                     self.jump(end);
+                    if more {
+                        self.switch_to(eb);
+                    }
+                    ends.push(end);
                 }
-                self.switch_to(end);
+                if let Some(o) = other {
+                    self.stmt(o)?;
+                } else if let Some(end) = ends.pop() {
+                    self.switch_to(end);
+                }
+                for end in ends.into_iter().rev() {
+                    self.jump(end);
+                    self.switch_to(end);
+                }
             }
             Stmt::While(c, body) => {
                 let (head, bb, end) = (self.new_block(), self.new_block(), self.new_block());
@@ -3196,20 +3209,17 @@ impl<'a> FnGen<'a> {
                 r?;
                 self.enter(end);
             }
-            Stmt::Case(n, s) => {
+            Stmt::Case(n) => {
                 let b = self.switches.last().expect("in a switch").0[*n];
                 self.enter(b);
-                self.stmt(s)?;
             }
-            Stmt::Default(s) => {
+            Stmt::Default => {
                 let b = self.switches.last().expect("in a switch").1.expect("has a default");
                 self.enter(b);
-                self.stmt(s)?;
             }
-            Stmt::Label(name, s, _) => {
+            Stmt::Label(name, _) => {
                 let b = self.label_block(name);
                 self.enter(b);
-                self.stmt(s)?;
             }
             Stmt::Goto(name, _) => {
                 let b = self.label_block(name);
@@ -3602,6 +3612,19 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// One of the values of a `?:`, computed in the block `at`: into the slot
+    /// `tmp`, then to `end`.
+    fn choice(&mut self, x: &Expr, at: Block, tmp: Value, end: Block) -> Result<()> {
+        self.switch_to(at);
+        let v = match self.expr(x)? {
+            RV::Val(v) | RV::Mem(v) => v,
+            RV::Wide(_) | RV::None => return err(x.loc, "internal error: no value"),
+        };
+        self.store(v, tmp, 0);
+        self.jump(end);
+        Ok(())
     }
 
     fn compare(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Value> {
@@ -4782,21 +4805,33 @@ impl<'a> FnGen<'a> {
                 let record = ty.is_aggregate_value();
                 let t = if record { T::Ptr } else { vt(ty) };
                 let tmp = self.slot(t.bytes() as u64, t.bytes() as u64);
-                for (blk, x) in [(tb, a), (fb, b)] {
-                    self.switch_to(blk);
-                    let v = match self.expr(x)? {
-                        RV::Val(v) | RV::Mem(v) => v,
-                        RV::Wide(_) | RV::None => return err(x.loc, "internal error: no value"),
-                    };
-                    self.store(v, tmp, 0);
-                    self.jump(end);
+                // `c ? a : d ? b : ...` is one choice between them all, in
+                // one slot: with one for each, those of a long chain would
+                // all be live at each of its ends.
+                let mut values = vec![];
+                let (mut then, mut a, mut other, mut b) = (tb, a, fb, b);
+                loop {
+                    values.push(a);
+                    self.choice(a, then, tmp, end)?;
+                    match &b.kind {
+                        ExprKind::Cond(c, x, y) if b.ty == *ty && self.known_truth(c).is_none() => {
+                            self.switch_to(other);
+                            (then, other) = (self.new_block(), self.new_block());
+                            self.cond_branch(c, then, other)?;
+                            (a, b) = (x, y);
+                        }
+                        _ => break,
+                    }
                 }
+                values.push(b);
+                self.choice(b, other, tmp, end)?;
                 self.switch_to(end);
                 let v = self.load(t, tmp, 0);
                 if record {
-                    // Either address, as aligned as the less aligned.
-                    self.note_alignment(a, v);
-                    self.note_alignment(b, v);
+                    // One of the addresses, as aligned as the least aligned.
+                    for x in values {
+                        self.note_alignment(x, v);
+                    }
                 }
                 if record { RV::Mem(v) } else { RV::Val(v) }
             }
