@@ -111,6 +111,61 @@ fn rust() {
     }
 }
 
+/// On AArch64, x15 holds the offset of what is far in the frame, a thing of
+/// functions with thousands of values: an operand in it is loaded after the
+/// others and stored before them.
+#[test]
+fn a_register_of_the_assembler_in_a_large_frame() {
+    let dir = TempDir::new("asm-far");
+    let Some(c) = Cross::find(&AARCH64, &dir) else { return };
+    const VALUES: usize = 5000;
+    let each = |f: &dyn Fn(usize) -> String| (0..VALUES).map(f).collect::<String>();
+    let mut text = format!(
+        "#include <stdio.h>
+unsigned long g[{VALUES}];
+__attribute__((noinline)) unsigned long f(void) {{
+    unsigned long s = 0;
+{}    asm volatile(\"\" : : : \"memory\");
+",
+        each(&|i| format!("    unsigned long a{i} = g[{i}] * {}ul;\n", i % 97 + 3))
+    );
+    // The last values are the farthest: x15 is given one of them, among
+    // others that are as far.
+    let mut wanted: Vec<u64> = (0..VALUES as u64).map(|i| (i * 7919 + 1) * (i % 97 + 3)).collect();
+    let mut sum = 0u64;
+    for k in VALUES - 10..VALUES {
+        let (x, y) = (k - 100, k - 50);
+        text += &format!(
+            "    {{ register unsigned long p asm(\"x15\") = a{k}, q asm(\"x9\") = a{x}, r asm(\"x17\") = a{y}, o;
+      asm volatile(\"add %0, %1, %2, lsl #1\\n\\tadd %0, %0, %3, lsl #2\\n\\tmov %1, %0\"
+          : \"=&r\"(o), \"+r\"(p), \"+r\"(q), \"+r\"(r));
+      s = s * 31 + o; a{k} = p; a{y} = q + r; }}
+"
+        );
+        let o = wanted[k].wrapping_add(wanted[x] << 1).wrapping_add(wanted[y] << 2);
+        sum = sum.wrapping_mul(31).wrapping_add(o);
+        (wanted[k], wanted[y]) = (o, wanted[x].wrapping_add(wanted[y]));
+    }
+    let sum = wanted.iter().zip(0..).fold(sum, |s, (&a, i)| s.wrapping_add(a.wrapping_mul(i % 13 + 1)));
+    text += &format!(
+        "{}    return s;
+}}
+int main(void) {{
+    for (int i = 0; i < {VALUES}; i++) g[i] = i * 7919ul + 1;
+    printf(\"%d bad\\n\", f() != {sum}ul);
+    return 0;
+}}
+",
+        each(&|i| format!("    s += a{i} * {};\n", i % 13 + 1))
+    );
+    std::fs::write(dir.0.join("f.c"), text).unwrap();
+    for level in ["-O0", "-O1", "-O2"] {
+        let (done, said) = ryvex(&dir, &["cc", "--target", "aarch64", level, "f.c", "-o", "f"]);
+        assert!(done, "{said}");
+        checks(&c, &dir, "f", level);
+    }
+}
+
 /// An empty statement on the targets without an assembler, where the same
 /// program prints what clang's does.
 #[test]

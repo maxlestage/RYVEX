@@ -1342,6 +1342,14 @@ impl Asm {
             self.w(mem_scaled(m, load, rt, rn, (off / size) as u32));
         } else if (-256..256).contains(&off) {
             self.w(mem_unscaled(m, load, rt, rn, off as i32));
+        } else if !load && rt == AT as u32 && matches!(m, Mem::W | Mem::X) {
+            // The value is in the register of the offset, as that of inline
+            // assembly may be: another one is saved to hold the offset.
+            let (other, below) = (IP0 as u32, if rn == SP as u32 { 16 } else { 0 });
+            self.w(0xF81F_0FE0 | other); // str x16, [sp, #-16]!
+            self.mov_imm(other, (off + below) as u64);
+            self.w(mem_reg(m, false, rt, rn, other));
+            self.w(0xF841_07E0 | other); // ldr x16, [sp], #16
         } else {
             self.mov_imm(AT as u32, off as u64);
             self.w(mem_reg(m, load, rt, rn, AT as u32));

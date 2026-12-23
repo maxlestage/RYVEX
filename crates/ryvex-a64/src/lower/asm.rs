@@ -35,14 +35,16 @@ fn physical(r: Named) -> Reg {
     }
 }
 
-/// The scratch registers, in the order the allocator takes them; 0 for the
-/// others.
+/// The scratch registers, in the order the allocator takes them, then the
+/// one of the assembler, which a load or a store far in the frame takes, that
+/// of a scratch register included; 0 for the others.
 fn scratch(r: Reg) -> u8 {
     match r.num() {
         IP0 => 1,
         IP1 => 2,
         n if n == V0 + 30 => 1,
         n if n == V0 + 31 => 2,
+        AT => 3,
         _ => 0,
     }
 }
@@ -87,9 +89,11 @@ impl Lower<'_> {
                 values.push((x, t, physical(r)));
             }
         }
-        // The scratch registers first: a copy after may use them.
+        // The scratch registers first: a copy after may use them, and that of
+        // the assembler before them all.
         values.sort_by_key(|x| match scratch(x.2) {
             0 => 3,
+            3 => 0,
             n => n,
         });
         for &(x, t, src) in &values {
