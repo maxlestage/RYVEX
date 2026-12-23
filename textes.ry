@@ -259,7 +259,7 @@ en = {
       "On AArch64, small branches that only choose a value become csel, and a && b one branch: sorting.c from 777 to 762 thousand instructions (clang 642)."
       "In C, _BitInt up to 128 bits on the 64-bit targets, signbit and the other macros of <math.h> with clang's values, a <tgmath.h>, and aligned names of arrays laid out as GCC and clang do."
       "A review by six readers of two days of changes: 26 errors confirmed, each with the program that shows it; all are fixed, with a test for each, and the two loop optimizations withdrawn are on again. C11 atomics came with it: _Atomic, <stdatomic.h>, the __atomic_ and __sync_ builtins, on every architecture that has them, and FENV_ACCESS."
-      "Real projects and the execution tests of GCC (over 1,600 programs) found what the review had not: a minimum of floats inside a maximum on x86-64, a value kept after memory took another type, bit-fields of long, initializers, the memory of variable arrays left by a goto. All fixed, each with a test; _Generic does not tell const char * from char * yet."
+      "Real projects and the execution tests of GCC (over 1,600 programs) found what the review had not: a minimum of floats inside a maximum on x86-64, a value kept after memory took another type, bit-fields of long, initializers, the memory of variable arrays left by a goto. All fixed, each with a test; _Generic then learned to tell const char * from char *."
       "The import of LLVM IR was read again against clang, and what differed corrected or refused clearly: arguments aligned to 16 bytes, vectors among variable arguments, integers of odd widths, thread-local variables; volatile and atomic accesses are kept as such, and the inline functions and templates of C++ are one in the whole program."
       "The review goes on with the older code: 17 errors confirmed so far in the x86-64 backend, the passes on memory, and what concerns RISC-V, LoongArch64 and pointers of 32 bits; 14 are fixed, each with a test. Thread-local variables of C on Linux are now each thread's own (x86-64, i686, AArch64, ARMv7, RISC-V 64), and refused elsewhere. The register allocator refuses a register that nothing wrote."
       "Runs on real Windows and macOS machines."
@@ -364,6 +364,7 @@ en = {
       "ryvex cc reads the command line of GCC and clang: make CC='ryvex cc' builds a project."
       "Shared libraries and position-independent executables on the 13 ELF targets of Linux."
       "Weak symbols, aliases and sections: the attributes weak, weakref, alias, section, used and retain, and #pragma weak, checked against clang and GCC on the same 13 targets."
+      "Labels as values (&&label, goto *e), as interpreters use them, and a switch of many cases in a few comparisons on every backend of machine code, by a table of jumps on x86-64 and AArch64."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
       "Sixteen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp without assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake and Meson work with it. busybox (inline assembly) and QuickJS (__builtin_frame_address) do not build yet."
     ] x: [
@@ -386,7 +387,7 @@ en = {
     {t: "The speed of the generated code" d: "The gap left on one step of an n-body, in instructions under QEMU: 630 against clang's 594 on x86-64, 716 against 615 on i686, 539 against 430 on AArch64 and 1152 against 548 on ARMv7; RISC-V 64 is level, 520 against 521."}
     {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
     {t: "Compilation between machines" d: "Only 127.0.0.1 has been tried: separate machines, authentication and encryption."}
-    {t: "ryvex cc" d: "Labels as values, _Complex, inline assembly, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
+    {t: "ryvex cc" d: "_Complex, inline assembly, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
     {t: "Debugging" d: "Steps and backtraces on LoongArch64, MIPS64 and SPARC64; Windows, macOS and WebAssembly."}
     {t: "Incremental builds" d: "A cache shared between machines, C files no longer preprocessed on every build, and no hashing when nothing changed."}
     {t: "Tests against LLVM" d: "The random programs of the IR through llc, more of C, and every 64-bit QEMU target in CI."}
@@ -700,7 +701,7 @@ fr = {
       "Sur AArch64, les petites branches qui ne font que choisir une valeur deviennent des csel, et a && b une seule branche : sorting.c de 777 à 762 milliers d'instructions (clang 642)."
       "En C, _BitInt jusqu'à 128 bits sur les cibles de 64 bits, signbit et les autres macros de <math.h> avec les valeurs de clang, un <tgmath.h>, et les noms de tableaux alignés disposés comme GCC et clang."
       "Une relecture à six relecteurs de deux jours de changements : 26 erreurs confirmées, chacune avec le programme qui la montre ; toutes sont corrigées, avec un test pour chacune, et les deux optimisations de boucles retirées sont de retour. Les atomiques du C11 sont venus avec : _Atomic, <stdatomic.h>, les fonctions __atomic_ et __sync_, sur toutes les architectures qui les ont, et FENV_ACCESS."
-      "De vrais projets et les tests d'exécution de GCC (plus de 1 600 programmes) ont trouvé ce que la relecture n'avait pas vu : un minimum de flottants dans un maximum sur x86-64, une valeur gardée après que la mémoire a changé de type, les champs de bits de long, les initialiseurs, la mémoire des tableaux de taille variable quittés par un goto. Tout est corrigé, avec un test pour chacun ; _Generic ne distingue pas encore const char * de char *."
+      "De vrais projets et les tests d'exécution de GCC (plus de 1 600 programmes) ont trouvé ce que la relecture n'avait pas vu : un minimum de flottants dans un maximum sur x86-64, une valeur gardée après que la mémoire a changé de type, les champs de bits de long, les initialiseurs, la mémoire des tableaux de taille variable quittés par un goto. Tout est corrigé, avec un test pour chacun ; _Generic distingue désormais const char * de char *."
       "L'import de l'IR de LLVM a été relu face à clang, et ce qui différait corrigé ou refusé clairement : arguments alignés à 16 octets, vecteurs parmi les arguments variables, entiers de largeurs inhabituelles, variables propres à un thread ; les accès volatile et atomiques sont gardés comme tels, et les fonctions inline et les patrons de C++ sont uniques dans tout le programme."
       "La relecture continue avec le code plus ancien : 17 erreurs confirmées jusqu'ici dans le backend x86-64, les passes sur la mémoire, et ce qui touche RISC-V, LoongArch64 et les pointeurs de 32 bits ; 14 sont corrigées, avec un test pour chacune. Les variables par thread du C sous Linux sont maintenant propres à chaque thread (x86-64, i686, AArch64, ARMv7, RISC-V 64), et refusées ailleurs. L'allocateur de registres refuse un registre que rien n'a écrit."
       "L'exécution sur de vraies machines Windows et macOS."
@@ -805,6 +806,7 @@ fr = {
       "ryvex cc lit la ligne de commande de GCC et de clang : make CC='ryvex cc' compile un projet."
       "Des bibliothèques partagées et des exécutables indépendants de la position sur les 13 cibles ELF de Linux."
       "Les symboles faibles, les alias et les sections : les attributs weak, weakref, alias, section, used et retain, et #pragma weak, vérifiés face à clang et GCC sur les mêmes 13 cibles."
+      "Les étiquettes comme valeurs (&&étiquette, goto *e), telles que les interpréteurs les emploient, et un switch de nombreux cas en quelques comparaisons sur tous les backends de code machine, par une table de sauts sur x86-64 et AArch64."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
       "Seize projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp sans assembleur, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc ; CMake et Meson fonctionnent avec lui. busybox (assembleur en ligne) et QuickJS (__builtin_frame_address) ne se compilent pas encore."
     ] x: [
@@ -827,7 +829,7 @@ fr = {
     {t: "La vitesse du code généré" d: "L'écart qui reste sur un pas d'un n-body, en instructions sous QEMU : 630 contre 594 pour clang sur x86-64, 716 contre 615 sur i686, 539 contre 430 sur AArch64 et 1152 contre 548 sur ARMv7 ; RISC-V 64 est à égalité, 520 contre 521."}
     {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
     {t: "La compilation entre machines" d: "Seul 127.0.0.1 a été essayé : des machines séparées, l'authentification et le chiffrement."}
-    {t: "ryvex cc" d: "Les étiquettes comme valeurs, _Complex, l'assembleur en ligne, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
+    {t: "ryvex cc" d: "_Complex, l'assembleur en ligne, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
     {t: "Le débogage" d: "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64 ; Windows, macOS et WebAssembly."}
     {t: "Les compilations incrémentales" d: "Un cache partagé entre machines, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
     {t: "Les tests face à LLVM" d: "Les programmes aléatoires de l'IR passés par llc, plus de C, et toutes les cibles QEMU 64 bits en CI."}
@@ -1141,7 +1143,7 @@ es = {
       "En AArch64, las pequeñas ramas que solo eligen un valor pasan a ser csel, y a && b una sola rama: sorting.c de 777 a 762 miles de instrucciones (clang 642)."
       "En C, _BitInt hasta 128 bits en los objetivos de 64 bits, signbit y las demás macros de <math.h> con los valores de clang, un <tgmath.h>, y los nombres de arrays alineados dispuestos como GCC y clang."
       "Una revisión por seis revisores de dos días de cambios: 26 errores confirmados, cada uno con el programa que lo muestra; todos están corregidos, con una prueba para cada uno, y las dos optimizaciones de bucles retiradas están de nuevo activas. Las operaciones atómicas de C11 llegaron con ello: _Atomic, <stdatomic.h>, las funciones __atomic_ y __sync_, en todas las arquitecturas que las tienen, y FENV_ACCESS."
-      "Proyectos reales y las pruebas de ejecución de GCC (más de 1600 programas) encontraron lo que la revisión no había visto: un mínimo de flotantes dentro de un máximo en x86-64, un valor conservado después de que la memoria cambiara de tipo, los campos de bits de long, los inicializadores, la memoria de los arrays de tamaño variable abandonados por un goto. Todo está corregido, con una prueba para cada uno; _Generic aún no distingue const char * de char *."
+      "Proyectos reales y las pruebas de ejecución de GCC (más de 1600 programas) encontraron lo que la revisión no había visto: un mínimo de flotantes dentro de un máximo en x86-64, un valor conservado después de que la memoria cambiara de tipo, los campos de bits de long, los inicializadores, la memoria de los arrays de tamaño variable abandonados por un goto. Todo está corregido, con una prueba para cada uno; _Generic ya distingue const char * de char *."
       "La importación de la IR de LLVM se revisó frente a clang, y lo que difería se corrigió o se rechaza con claridad: argumentos alineados a 16 bytes, vectores entre los argumentos variables, enteros de anchos inusuales, variables propias de un hilo; los accesos volatile y atómicos se conservan como tales, y las funciones inline y las plantillas de C++ son únicas en todo el programa."
       "La revisión sigue con el código más antiguo: 17 errores confirmados hasta ahora en el backend x86-64, los pases sobre la memoria y lo que toca a RISC-V, LoongArch64 y los punteros de 32 bits; 14 están corregidos, con una prueba para cada uno. Las variables por hilo de C en Linux son ahora propias de cada hilo (x86-64, i686, AArch64, ARMv7, RISC-V 64), y se rechazan en los demás. El asignador de registros rechaza un registro que nada escribió."
       "La ejecución en máquinas Windows y macOS reales."
@@ -1246,6 +1248,7 @@ es = {
       "ryvex cc lee la línea de comandos de GCC y clang: make CC='ryvex cc' compila un proyecto."
       "Bibliotecas compartidas y ejecutables independientes de la posición en los 13 destinos ELF de Linux."
       "Los símbolos débiles, los alias y las secciones: los atributos weak, weakref, alias, section, used y retain, y #pragma weak, comprobados frente a clang y GCC en los mismos 13 destinos."
+      "Las etiquetas como valores (&&etiqueta, goto *e), tal como las usan los intérpretes, y un switch de muchos casos en unas pocas comparaciones en todos los backends de código máquina, mediante una tabla de saltos en x86-64 y AArch64."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
       "Dieciséis proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp sin ensamblador, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake y Meson funcionan con él. busybox (ensamblador en línea) y QuickJS (__builtin_frame_address) aún no se compilan."
     ] x: [
@@ -1268,7 +1271,7 @@ es = {
     {t: "La velocidad del código generado" d: "La distancia que queda en un paso de un n-body, en instrucciones bajo QEMU: 630 frente a 594 de clang en x86-64, 716 frente a 615 en i686, 539 frente a 430 en AArch64 y 1152 frente a 548 en ARMv7; RISC-V 64 está a la par, 520 frente a 521."}
     {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
     {t: "La compilación entre máquinas" d: "Solo se ha probado 127.0.0.1: máquinas separadas, autenticación y cifrado."}
-    {t: "ryvex cc" d: "Las etiquetas como valores, _Complex, el ensamblador en línea, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
+    {t: "ryvex cc" d: "_Complex, el ensamblador en línea, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
     {t: "La depuración" d: "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64; Windows, macOS y WebAssembly."}
     {t: "Las compilaciones incrementales" d: "Una caché compartida entre máquinas, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}
     {t: "Las pruebas frente a LLVM" d: "Los programas aleatorios de la IR pasados por llc, más de C, y todos los destinos QEMU de 64 bits en CI."}
