@@ -81,9 +81,9 @@
 //! architecture but RISC-V 32, and for Android from API level 29 on, in the
 //! models clang chooses; of Windows (`_tls_index` and the section `.tls`) and
 //! of macOS (the descriptors of `__DATA,__thread_vars`) on x86-64 and ARM64.
-//! Android emulates them below. They are refused elsewhere, as are one that
-//! may be absent (`extern_weak`) and one whose address is in the value of
-//! another variable.
+//! Android emulates them below, where another name of one (an alias) is
+//! refused. They are refused elsewhere, as are one that may be absent
+//! (`extern_weak`) and one whose address is in the value of another variable.
 //!
 //! Labels as values (`&&label`, `goto *p`): a `blockaddress` is a number that
 //! no other label has, and an `indirectbr` a `switch` on these numbers. It is

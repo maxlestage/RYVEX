@@ -2247,6 +2247,31 @@ define i8 @main() {
     assert!(!main.contains("addr @"), "{main}");
 }
 
+/// Another name of a thread-local variable is that of one too, wherever the
+/// code reads it; where the library of the compiler keeps these variables, it
+/// has no such name.
+#[test]
+fn an_alias_of_a_thread_local_variable_is_that_of_the_thread() {
+    let text = r#"
+@v = thread_local global [2 x i32] [i32 1, i32 2]
+@name = thread_local alias i32, ptr @v
+@second = weak thread_local alias i32, getelementptr ([2 x i32], ptr @v, i64 0, i64 1)
+define i32 @main() {
+  store i32 5, ptr @name, align 4
+  %a = load i32, ptr @second, align 4
+  ret i32 %a
+}
+"#;
+    let main = imported(text).function("main").unwrap().to_string();
+    assert!(main.contains("call @__ryvex_tls.name()") && main.contains("call @__ryvex_tls.second()"), "{main}");
+    assert!(!main.contains("addr @"), "{main}");
+    let e = error(&format!("{text}@p = global ptr @name\n"));
+    assert!(e.message.contains("the address of the thread-local variable @name in its value"), "{e}");
+    let old = ryvex_codegen::Target::android(Arch::X86_64, 21);
+    let e = ryvex_llvm::import_for(text, old).err().unwrap();
+    assert!(e.message.contains("an alias of a thread-local variable"), "{e}");
+}
+
 #[test]
 fn what_no_object_says_of_a_symbol_is_refused() {
     let e = error("@a = alias i32, ptr @b\n@b = external global i32\n");

@@ -194,7 +194,7 @@ pub struct ModCx<'m> {
     /// through the function the backend adds ([`ryvex_codegen::tls`]).
     pub native_tls: bool,
     /// The thread-local variables of the module, those of other modules it
-    /// declares too.
+    /// declares and their other names too.
     pub thread_locals: std::collections::HashSet<String>,
     /// Whether the backend has [`ryvex_codegen::x86_insts`]: x86-64 and
     /// i686 with ELF objects.
@@ -484,6 +484,20 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         .chain(m.globals.iter().filter(|g| g.init.is_none()).map(|g| &g.name))
         .map(|n| symbol(n))
         .collect();
+    let mut thread_locals: HashSet<String> =
+        m.globals.iter().filter(|g| g.thread_local).map(|g| symbol(&g.name)).collect();
+    // Another name of such a variable is that of one too, which the code may
+    // read without `llvm.threadlocal.address`.
+    for a in &names {
+        if thread_locals.contains(&a.target) {
+            if target.emulated_tls() {
+                let line = m.aliases.iter().find(|x| symbol(&x.name) == a.name).map_or(0, |x| x.line);
+                let what = "an alias of a thread-local variable is not supported where they are emulated";
+                return Err(Error::new(line, format!("@{}: {what}", a.name)));
+            }
+            thread_locals.insert(a.name.clone());
+        }
+    }
     let cx = ModCx {
         m,
         lay,
@@ -502,7 +516,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
         native_tls: target.native_tls(),
-        thread_locals: m.globals.iter().filter(|g| g.thread_local).map(|g| symbol(&g.name)).collect(),
+        thread_locals,
         x86_insts: matches!(target.arch, Arch::X86_64 | Arch::I686) && target.os.elf(),
     };
     let mut out = Module { aliases: names, ..Default::default() };
