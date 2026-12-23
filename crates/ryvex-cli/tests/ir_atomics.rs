@@ -10,6 +10,8 @@
 mod cross;
 
 use cross::*;
+use std::path::Path;
+use std::process::Command;
 
 /// Every operation of `atomicrmw`, with what it writes of the value found
 /// and of its operand, two integers of `bits` bits.
@@ -366,5 +368,87 @@ fn what_is_refused() {
         std::fs::write(dir.0.join("p.ll"), ll).unwrap();
         let (done, said) = ir_build(&dir, &["p.ll", "--object", "-o", "p.o"]);
         assert!(!done && said.contains("atomic operation"), "{triple} {ty}: {said}");
+    }
+}
+
+/// A whole program that adds to an `i128` and to an `i32` that is not
+/// aligned.
+fn whole(triple: &str) -> String {
+    format!(
+        "target triple = \"{triple}\"\n@wide = global i128 18446744073709551615, align 16\n\
+         @bytes = global [8 x i8] c\"\\00\\07\\07\\07\\07\\00\\00\\00\"\n\
+         @text = constant [15 x i8] c\"%llu %llu %d\\0A\\00\\00\"\ndeclare i32 @printf(ptr, ...)\n\
+         define i32 @main() {{\n  %a = atomicrmw add ptr @wide, i128 3 seq_cst, align 16\n  \
+         %b = load atomic i128, ptr @wide seq_cst, align 16\n  %low = trunc i128 %b to i64\n  \
+         %s = lshr i128 %b, 64\n  %high = trunc i128 %s to i64\n  \
+         %p = getelementptr i8, ptr @bytes, i64 1\n  %c = atomicrmw add ptr %p, i32 1 seq_cst, align 1\n  \
+         %r = call i32 (ptr, ...) @printf(ptr @text, i64 %low, i64 %high, i32 %c)\n  ret i32 0\n}}\n"
+    )
+}
+
+/// `ryvex ir build` links a program that needs libatomic with it, without
+/// `-latomic` on its command line, for each kind of output.
+fn links_by_itself(m: &'static Machine, triple: &str) {
+    let dir = TempDir::new(&format!("ir-latomic-{}", m.triple));
+    let Some(cross) = Cross::find(m, &dir) else { return };
+    let gcc = cross.usr.join("lib/gcc-cross").join(m.triple);
+    if m.qemu.is_some() && !gcc.join("13/libatomic.so").exists() {
+        eprintln!("{}: skipped: no shared libatomic under {}", m.triple, cross.usr.display());
+        return;
+    }
+    std::fs::write(dir.0.join("p.ll"), whole(triple)).unwrap();
+    for output in [&["-O0"][..], &["-O2"], &["-O2", "-pie"]] {
+        let args: Vec<&str> = ["p.ll", "-o", "p"].iter().chain(output).copied().collect();
+        build(&dir, &args);
+        assert_eq!(cross.run(&dir, "p"), (Some(0), "2 1 117901063\n".into()), "{} {output:?}", m.triple);
+    }
+}
+
+#[test]
+fn a_program_is_linked_with_libatomic_by_itself() {
+    links_by_itself(&HOST, "x86_64-unknown-linux-gnu");
+    links_by_itself(&AARCH64, "aarch64-unknown-linux-gnu");
+    links_by_itself(&RISCV64, "riscv64-unknown-linux-gnu");
+    links_by_itself(&LOONGARCH64, "loongarch64-unknown-linux-gnu");
+    links_by_itself(&PPC64LE, "powerpc64le-unknown-linux-gnu");
+    links_by_itself(&MIPS64, "mips64-unknown-linux-gnuabi64");
+    links_by_itself(&S390X, "s390x-unknown-linux-gnu");
+    links_by_itself(&SPARC64, "sparc64-unknown-linux-gnu");
+}
+
+/// Where the library is not installed, the command says so and what to
+/// install, and writes no program.
+#[test]
+fn a_missing_libatomic_is_said() {
+    let dir = TempDir::new("ir-latomic-missing");
+    // Another architecture: a root with a C library and nothing else.
+    let lib = dir.0.join("root/usr/riscv64-linux-gnu/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("crti.o"), "").unwrap();
+    std::fs::write(dir.0.join("p.ll"), whole("riscv64-unknown-linux-gnu")).unwrap();
+    let said = |ll: &str, name: &str, value: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+            .args(["ir", "build", ll, "-o", "p"])
+            .env(name, value)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && !dir.0.join("p").exists());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    if cfg!(not(all(target_arch = "riscv64", target_os = "linux"))) {
+        let text = said("p.ll", "RYVEX_CROSS_ROOT", &dir.0.join("root"));
+        assert!(text.contains("libatomic for riscv64") && text.contains("install it"), "{text}");
+    }
+    // This system: a compiler that links nothing and finds nothing.
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        use std::os::unix::fs::PermissionsExt;
+        let cc = dir.0.join("cc");
+        std::fs::write(&cc, "#!/bin/sh\ncase $1 in -print-file-name=*) echo libatomic.so;; *) exit 1;; esac\n")
+            .unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.0.join("h.ll"), whole("x86_64-unknown-linux-gnu")).unwrap();
+        let text = said("h.ll", "CC", &cc);
+        assert!(text.contains("does not find libatomic") && text.contains("install it"), "{text}");
     }
 }

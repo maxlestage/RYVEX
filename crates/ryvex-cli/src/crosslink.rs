@@ -223,6 +223,31 @@ pub fn c_library(target: Target, sysroot: Option<&Path>) -> Result<(PathBuf, Pat
     }
 }
 
+/// The libatomic of GCC for a target of Linux: the one its `-latomic`
+/// finds, beside libgcc or the C library.
+fn libatomic(target: Target) -> Result<PathBuf, String> {
+    let (root, libdir) = c_library(target, None)?;
+    let dirs: Vec<PathBuf> = gcc_dir(&root.join("usr"), target).into_iter().chain([libdir]).collect();
+    let files = dirs.iter().flat_map(|d| ["libatomic.so", "libatomic.a"].map(|f| d.join(f)));
+    files.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        let shown: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        shown.join(" or ")
+    })
+}
+
+/// The options a program needs that calls libatomic (`-latomic`), or what is
+/// missing. Android and FreeBSD have its functions in the library of the
+/// compiler, which every program is linked with.
+pub fn atomic_options(target: Target) -> Result<Vec<String>, String> {
+    if target.is_android() || target.is_freebsd() {
+        return Ok(vec![]);
+    }
+    match libatomic(target) {
+        Ok(_) => Ok(vec!["-latomic".into()]),
+        Err(places) => Err(format!("libatomic for {} is not in {places}", target.name())),
+    }
+}
+
 /// Links objects, archives and options of the linker (`inputs`, in their
 /// order, as a C compiler's command line has them) for `target` into `out`;
 /// `sysroot`, the root of the system of the target the command names

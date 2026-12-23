@@ -55,9 +55,13 @@ Labels as values (&&label, goto *p) are numbers and a switch; a module
 that gives one to a function or reads the memory there is refused.
 The atomic operations on 16 bytes, but on AArch64 and on x86-64 with -mcx16,
 and those at an address that is not aligned are calls of libatomic, as with
-clang: a program that has them is linked with -latomic. A Windows program that unwinds or uses the C++
-library (and any Windows program of LLVM IR with --mingw ROOT) is linked by
-RYVEX with the run-time of a toolchain of MinGW-w64, statically, as
+clang: a program that has them is linked with -latomic by itself, and
+refused, with what to install, where that library is not. The return
+address and the frame of a function (__builtin_return_address(0)) are read,
+those of its callers are refused, as are both on SPARC64 and Windows ARM64.
+A Windows program that unwinds or uses the C++ library (and
+any Windows program of LLVM IR with --mingw ROOT) is linked by RYVEX with
+the run-time of a toolchain of MinGW-w64, statically, as
 clang++ -static links it: crt2.o, crtbegin.o, the program, libstdc++ (GCC's
 MinGW-w64: libgcc and libgcc_eh after libmingw32) or libc++ (LLVM's:
 compiler-rt and libunwind), libmoldname, libmingwex, libmsvcrt, the import
@@ -1210,6 +1214,34 @@ fn uses_cxx(m: &ryvex_ir::Module) -> bool {
     }) || m.data.iter().any(|d| d.relocs.iter().any(|r| runtime(&r.symbol)))
 }
 
+/// A function of libatomic the module calls and does not define: the atomic
+/// operations the target has no instruction for, as clang calls them.
+fn calls_libatomic(m: &ryvex_ir::Module) -> Option<&str> {
+    m.functions.iter().flat_map(|f| &f.insts).find_map(|i| match &i.inst {
+        ryvex_ir::Inst::Call(s, ..) | ryvex_ir::Inst::Addr(s) if s.starts_with("__atomic_") && !m.defines(s) => {
+            Some(s.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// Whether a compiler of this system finds libatomic, which it says by the
+/// path of the file; `true` when it cannot be asked.
+fn finds_libatomic(cc: &str) -> bool {
+    ["libatomic.so", "libatomic.a"].iter().any(|file| {
+        let asked = std::process::Command::new(cc)
+            .env(crate::driver::LINKING, "1")
+            .arg(format!("-print-file-name={file}"))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match asked {
+            Ok(o) if o.status.success() => Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_file(),
+            _ => true,
+        }
+    })
+}
+
 /// [`link_module`], for an executable of fixed address.
 pub(crate) fn link_with_cc_flags(
     m: &ryvex_ir::Module,
@@ -1230,7 +1262,9 @@ pub(crate) fn link_with_cc_flags(
 /// ([`crate::crosslink`]). The object is written in a directory destroyed at
 /// the end. `object_option` is the option of the command that writes an
 /// object instead, named when this host cannot link for the target; `extra`
-/// are more options for the system's compiler.
+/// are more options for the system's compiler. A module that calls libatomic
+/// is linked with it (`-latomic`), which is refused, with what is missing,
+/// where it is not installed.
 fn link_module(
     m: &ryvex_ir::Module,
     target: Target,
@@ -1239,6 +1273,17 @@ fn link_module(
     object_option: &str,
     extra: &[&str],
 ) -> Result<(), String> {
+    // Not where the command names the libraries itself.
+    let named = extra.iter().any(|o| *o == "-latomic" || o.starts_with("-nostdlib") || *o == "-nodefaultlibs");
+    let atomic = calls_libatomic(m).filter(|_| !named);
+    let missing = |call: &str, what: &str| {
+        format!(
+            "the module calls {call} for an atomic operation {} has no instruction for: {what}; install it \
+             (libatomic1 and the libraries of GCC in Debian, libatomic in Fedora), or use {object_option} and link \
+             the object with a library that has it",
+            target.name()
+        )
+    };
     // Android: the linker of its NDK, with bionic; FreeBSD: ld.lld, with
     // its base system; another architecture of Linux, with its C library (C
     // only: their C++ runtimes are not linked).
@@ -1258,7 +1303,10 @@ fn link_module(
             ));
         }
         let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
-        let options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        let mut options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        if let Some(call) = atomic {
+            options.extend(crate::crosslink::atomic_options(target).map_err(|what| missing(call, &what))?);
+        }
         return crate::crosslink::link_objects(target, output, &[bytes], &options, out, None);
     }
     let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
@@ -1279,8 +1327,14 @@ fn link_module(
         // CC, unless it is RYVEX (`make CC="ryvex cc"` puts it there).
         (crate::driver::system_cc(), &[output.flag(), "-lm"])
     };
-    let flags: Vec<&str> = extra.iter().chain(flags).copied().collect();
-    link_objects(&[bytes], &cc, &flags, out)
+    let mut flags: Vec<&str> = extra.iter().chain(flags).copied().collect();
+    let Some(call) = atomic else { return link_objects(&[bytes], &cc, &flags, out) };
+    flags.push("-latomic");
+    link_objects(&[bytes], &cc, &flags, out).map_err(|e| {
+        // The search of the compiler may know directories it does not say:
+        // it is asked once the link failed.
+        if finds_libatomic(&cc) { e } else { missing(call, &format!("{cc} does not find libatomic")) }
+    })
 }
 
 /// Links objects with a compiler of this system (`cc`, `c++`, `swiftc`):

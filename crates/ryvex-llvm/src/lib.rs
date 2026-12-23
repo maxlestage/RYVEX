@@ -142,7 +142,8 @@
 //! 16 bytes are instructions on AArch64, and on x86-64 when the module may
 //! use `cmpxchg16b` (`-mcx16`); there without it, on the other targets, and
 //! at an address that is not aligned, they are calls of libatomic, as
-//! clang's are: the program is linked with `-latomic`.
+//! clang's are: the program is linked with `-latomic`, which `ryvex ir build`
+//! does by itself.
 //!
 //! Values: `i1` is an `i8` holding 0 or 1; integers of other widths up to 64
 //! bits live in the next RYVEX integer, their upper bits cleared; `i128` is a
