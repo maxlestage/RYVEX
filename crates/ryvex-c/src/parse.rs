@@ -687,7 +687,7 @@ impl Parser {
             unit: Unit {
                 os,
                 emulated_tls: target.emulated_tls(),
-                elf_tls: target.elf_tls(),
+                elf_tls: target.native_tls(),
                 atomic_bytes: ryvex_codegen::threads::atomic_bytes(target),
                 ..Unit::default()
             },

@@ -1,7 +1,7 @@
 //! Windows executables (PE32+ images), linked by RYVEX itself, without any
 //! other tool.
 //!
-//! The image has up to six sections: `.text` (the functions, then one jump
+//! The image has up to seven sections: `.text` (the functions, then one jump
 //! per imported function), `.rdata` (read-only data, and how to unwind each
 //! function that says it), `.data` (writable data; the objects made of zeros
 //! only come last, in memory only; an image keeps no section a data object
@@ -9,7 +9,8 @@
 //! loader reads to bind the image to its libraries, and the addresses it
 //! writes), `.pdata` (the table of the functions that can be unwound, in the
 //! order of their addresses: the system searches it when an exception
-//! crosses them or a debugger walks the stack) and `.reloc` (where the image
+//! crosses them or a debugger walks the stack), `.tls` (the first values of
+//! the thread-local variables) and `.reloc` (where the image
 //! holds absolute addresses, for the loader to move it: the image may be
 //! loaded anywhere).
 //!
@@ -33,10 +34,16 @@
 //! has two: where the function starts, and where its information is or the
 //! packed information itself (see [`coff::PACKED_PREFIX`]).
 //!
+//! An image with thread-local variables ([`crate::tls`]) has what the C
+//! library of other linkers brings: `_tls_used`, the directory that tells the
+//! loader where their first values are, which it copies for each thread, and
+//! `_tls_index`, where the loader writes the index of the image.
+//!
 //! The image carries no debug information, no resources and no signature.
 
+use crate::tls::{self, Reloc as TlsReloc};
 use crate::{Arch, Emit, Error, Object, RelocKind, Result, coff, elf, windows};
-use ryvex_ir::Linkage;
+use ryvex_ir::{Data, Linkage};
 use std::collections::HashMap;
 
 /// A library an executable may take functions from.
@@ -104,9 +111,57 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     link_executable_with(objs, entry, &[kernel32, bcrypt])
 }
 
+/// The symbols of the start and of the end of `.tls`, which the directory of
+/// the thread-local variables names.
+const TLS_START: &str = "__ryvex_tls_start";
+const TLS_END: &str = "__ryvex_tls_end";
+/// The directory, as the C library names it.
+const TLS_USED: &str = "_tls_used";
+
+/// What the objects need besides themselves for their thread-local
+/// variables, if they have some: the index of the image and the directory
+/// (`IMAGE_TLS_DIRECTORY64`: the first values and their end, the address of
+/// the index, no functions to call, no zeros besides, the alignment).
+fn tls_object(objs: &[Object]) -> Option<Object> {
+    let first = objs.first()?;
+    let variables = || objs.iter().flat_map(|o| &o.data).filter(|d| tls::is_variable(d));
+    if variables().next().is_none() || objs.iter().flat_map(|o| &o.data).any(|d| d.name == TLS_USED) {
+        return None;
+    }
+    let align = variables().map(|d| d.align).max().unwrap_or(1).next_power_of_two().clamp(1, 8192);
+    let mut bytes = vec![0; 36];
+    bytes.extend(((align.trailing_zeros() + 1) << 20).to_le_bytes());
+    let word = |offset, symbol: &str| ryvex_ir::Reloc {
+        offset,
+        symbol: symbol.into(),
+        addend: 0,
+        form: ryvex_ir::RelocForm::Abs64,
+    };
+    let plain = |name: &str, writable, align, bytes, zeros, relocs| Data {
+        name: name.into(),
+        linkage: Linkage::Export,
+        writable,
+        align,
+        bytes,
+        zeros,
+        section: None,
+        relocs,
+    };
+    let relocs = vec![word(0, TLS_START), word(8, TLS_END), word(16, tls::INDEX)];
+    let data = vec![plain(TLS_USED, false, 8, bytes, 0, relocs), plain(tls::INDEX, true, 4, vec![], 4, vec![])];
+    Some(Object { arch: first.arch, os: first.os, functions: vec![], data, symbols: Default::default() })
+}
+
 /// Links objects into an executable that starts at `entry`; the symbols they
 /// do not define are functions of `dlls`.
 pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
+    match tls_object(objs) {
+        Some(own) => link(&[objs, &[own]].concat(), entry, dlls),
+        None => link(objs, entry, dlls),
+    }
+}
+
+fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
     if !matches!(arch, Arch::X86_64 | Arch::Aarch64) {
         return Err(Error(format!("Windows executables are not linked for {} yet", arch.name())));
@@ -121,7 +176,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let mut text = vec![];
     let mut code_spans = vec![];
     // Addresses relative to the start of their section, with the section:
-    // 0 `.text`, 1 `.rdata`, 2 `.data`, 3 `.idata`, 4 `.pdata`.
+    // 0 `.text`, 1 `.rdata`, 2 `.data`, 3 `.idata`, 4 `.pdata`, 5 `.tls`.
     let mut place: HashMap<String, (usize, u32)> = HashMap::new();
     // Of a symbol several objects define, the strong definition is taken,
     // else the first of the weak ones, then what the first object, the
@@ -177,7 +232,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     // by the names of their sections, as linkers for Windows sort them.
     let mut readonly: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
-        readonly.extend(o.data.iter().enumerate().filter(|(_, d)| !d.writable).map(|(di, _)| (oi, di)));
+        readonly.extend(
+            o.data.iter().enumerate().filter(|(_, d)| !d.writable && !tls::is_variable(d)).map(|(di, _)| (oi, di)),
+        );
     }
     readonly.sort_by_key(|&(oi, di)| objs[oi].data[di].section.as_deref().filter(|s| s.contains('$')));
     for (oi, di) in readonly {
@@ -209,7 +266,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     // section are in memory only.
     let mut writable: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
-        writable.extend(o.data.iter().enumerate().filter(|(_, d)| d.writable).map(|(di, _)| (oi, di)));
+        writable.extend(
+            o.data.iter().enumerate().filter(|(_, d)| d.writable && !tls::is_variable(d)).map(|(di, _)| (oi, di)),
+        );
     }
     writable.sort_by_key(|&(oi, di)| {
         let d = &objs[oi].data[di];
@@ -233,6 +292,22 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         }
     }
     let data_zeros = (data_end - data.len() as u64) as u32;
+    // The first values of the thread-local variables, their zeros written.
+    let mut thread = vec![];
+    for (oi, o) in objs.iter().enumerate() {
+        for (di, d) in o.data.iter().enumerate().filter(|(_, d)| tls::is_variable(d)) {
+            thread.resize(thread.len().next_multiple_of(d.align.max(1) as usize), 0);
+            data_place[oi][di] = (5, thread.len() as u32);
+            let end = (thread.len() as u64).checked_add(d.size()).filter(|&n| n <= LIMIT);
+            let end = end.ok_or_else(|| Error(format!("@{}: the image would be larger than 2 GiB", d.name)))?;
+            thread.extend_from_slice(&d.bytes);
+            thread.resize(end as usize, 0);
+        }
+    }
+    if !thread.is_empty() {
+        define(TLS_START, Linkage::Export, 0, (5, 0))?;
+        define(TLS_END, Linkage::Export, 0, (5, thread.len() as u32))?;
+    }
     for (oi, o) in objs.iter().enumerate() {
         for (di, d) in o.data.iter().enumerate() {
             let (section, at) = data_place[oi][di];
@@ -341,10 +416,11 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         (".idata", initialized | read | coff::IMAGE_SCN_MEM_WRITE, idata, 0),
         // Filled once the functions have their addresses.
         (".pdata", initialized | read, vec![0; entry_size * unwind_spans.len()], 0),
+        (".tls", initialized | read | coff::IMAGE_SCN_MEM_WRITE, thread, 0),
     ];
-    let mut section_rva = [0u32; 5];
+    let mut section_rva = [0u32; 6];
     // Where each one is among the sections of the image.
-    let mut section_index = [usize::MAX; 5];
+    let mut section_index = [usize::MAX; 6];
     let mut sections = vec![];
     let mut rva = SECTION_ALIGN;
     for (i, (name, flags, bytes, zeros)) in candidates.into_iter().enumerate() {
@@ -360,11 +436,12 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
             .checked_add(size.next_multiple_of(SECTION_ALIGN))
             .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
     }
+    let place_of = |oi: usize, name: &str| -> Result<(usize, u32)> {
+        let at = place.get(&format!("{oi}:{name}")).or_else(|| place.get(name));
+        at.copied().ok_or_else(|| Error(format!("undefined symbol: {name}")))
+    };
     let rva_of = |oi: usize, name: &str| -> Result<u32> {
-        let &(section, at) = place
-            .get(&format!("{oi}:{name}"))
-            .or_else(|| place.get(name))
-            .ok_or_else(|| Error(format!("undefined symbol: {name}")))?;
+        let (section, at) = place_of(oi, name)?;
         Ok(section_rva[section] + at)
     };
     // Whether a symbol that may be absent is: its address is 0.
@@ -424,6 +501,26 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                 // The program tests the symbol first and never makes this
                 // call: 0 is out of its reach, the call itself is not.
                 elf::apply(r.kind, &mut sections[s].data, field, place, place)?;
+                continue;
+            }
+            if let RelocKind::Tls(kind) = r.kind {
+                let at = place_of(oi, &r.symbol)?;
+                let code = &mut sections[s].data[field..field + 4];
+                let word = u32::from_le_bytes((&*code).try_into().expect("4 bytes"));
+                let (offset, addend) = match at {
+                    (5, offset) => (offset, r.addend),
+                    _ => return Err(Error(format!("{} is not a thread-local variable", r.symbol))),
+                };
+                let new = match kind {
+                    _ if addend != 0 => None,
+                    TlsReloc::WinSecRel => Some(offset),
+                    // The two parts of 24 bits.
+                    TlsReloc::WinSecRelHi12 if offset < 1 << 24 => Some(word | (offset >> 12) << 10),
+                    TlsReloc::WinSecRelLo12 => Some(word | (offset & 0xfff) << 10),
+                    _ => None,
+                };
+                let new = new.ok_or_else(|| Error(format!("{} is out of the reach of {kind:?}", r.symbol)))?;
+                code.copy_from_slice(&new.to_le_bytes());
                 continue;
             }
             let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
@@ -505,6 +602,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     }
     directories[3] = exception_dir;
     directories[5] = reloc_dir;
+    if section_index[5] != usize::MAX {
+        directories[9] = (rva_of(objs.len() - 1, TLS_USED)?, 40);
+    }
     let headers = Headers { arch, entry_rva, image_size, directories, stack_reserve: STACK_RESERVE };
     write_image(&headers, &sections)
 }
@@ -653,7 +753,6 @@ pub(crate) fn write_image(h: &Headers, sections: &[Section]) -> Result<Vec<u8>> 
 mod tests {
     use super::*;
     use crate::{CodeReloc, CompiledFunction, Os};
-    use ryvex_ir::Data;
 
     fn u16_at(b: &[u8], o: usize) -> u16 {
         u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
@@ -1107,5 +1206,42 @@ mod tests {
             (name(u32_at(d, 0)), name(u32_at(d, 20))),
             ("ExitProcess".to_string(), "BCryptGenRandom".to_string())
         );
+    }
+    /// The image of thread-local variables: their first values in `.tls`,
+    /// the directory that names them and the index, the offsets in the code.
+    #[test]
+    fn thread_local_variables() {
+        let variable = |name: &str, align, bytes: &[u8], zeros| {
+            tls::define(Data { linkage: Linkage::Export, ..object(name, true, align, bytes, zeros) }).unwrap()
+        };
+        let reloc = |offset, kind, symbol: &str, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
+        let relocs =
+            vec![reloc(0, RelocKind::Tls(TlsReloc::WinSecRel), "b", 0), reloc(4, RelocKind::PcRel32, tls::INDEX, -4)];
+        let mut o = sample();
+        o.functions[0].code = vec![0; 8];
+        o.functions[0].relocs = relocs;
+        o.functions.truncate(1);
+        o.functions[0].name = "entry".into();
+        o.data = vec![variable("a", 4, &[1, 2, 3, 4, 5], 0), variable("b", 32, &[], 40)];
+        let b = link_executable_with(&[o.clone()], "entry", &[]).unwrap();
+        let tls = sections(&b).into_iter().find(|s| s.0 == ".tls").unwrap();
+        assert_eq!(tls.1, 32 + 40);
+        assert_eq!(at_rva(&b, tls.2)[..8], [1, 2, 3, 4, 5, 0, 0, 0]);
+        let pe = u32_at(&b, 0x3c) as usize;
+        let directory = pe + 24 + 112 + 8 * 9;
+        assert_eq!(u32_at(&b, directory + 4), 40);
+        let d = at_rva(&b, u32_at(&b, directory));
+        let (start, end, index) = (u64_at(d, 0), u64_at(d, 8), u64_at(d, 16));
+        assert_eq!((start, end), (IMAGE_BASE + tls.2 as u64, IMAGE_BASE + (tls.2 + tls.1) as u64));
+        // No function to call, no zeros besides, and an alignment of 32.
+        assert_eq!((u64_at(d, 24), u32_at(d, 32), u32_at(d, 36)), (0, 0, 6 << 20));
+        let entry = u32_at(&b, pe + 24 + 16);
+        let code = at_rva(&b, entry);
+        assert_eq!(u32_at(code, 0), 32);
+        assert_eq!(IMAGE_BASE + entry as u64 + 8 + u32_at(code, 4) as u64, index);
+        // The code cannot take the offset of what is not one.
+        o.data[1] = object("b", true, 4, &[1; 4], 0);
+        let e = link_executable_with(&[o], "entry", &[]).unwrap_err();
+        assert!(e.0.contains("b is not a thread-local variable"), "{e:?}");
     }
 }

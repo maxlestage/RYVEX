@@ -66,17 +66,15 @@ pub struct Machine {
     pub flags: &'static [&'static str],
     pub link: &'static [&'static str],
     pub gnu_ld: bool,
-    /// Whether its thread-local variables are compiled.
-    pub threads: bool,
 }
 
 pub const fn machine(triple: &'static str, qemu: &'static str) -> Machine {
-    Machine { triple, qemu: Some(qemu), flags: &[], link: &[], gnu_ld: false, threads: false }
+    Machine { triple, qemu: Some(qemu), flags: &[], link: &[], gnu_ld: false }
 }
 
-pub const HOST: Machine = Machine { qemu: None, threads: true, ..machine("x86_64-linux-gnu", "") };
-pub const AARCH64: Machine = Machine { threads: true, ..machine("aarch64-linux-gnu", "qemu-aarch64") };
-pub const RISCV64: Machine = Machine { threads: true, ..machine("riscv64-linux-gnu", "qemu-riscv64") };
+pub const HOST: Machine = Machine { qemu: None, ..machine("x86_64-linux-gnu", "") };
+pub const AARCH64: Machine = machine("aarch64-linux-gnu", "qemu-aarch64");
+pub const RISCV64: Machine = machine("riscv64-linux-gnu", "qemu-riscv64");
 pub const LOONGARCH64: Machine = machine("loongarch64-linux-gnu", "qemu-loongarch64");
 pub const PPC64LE: Machine =
     Machine { link: &["-Wl,--no-power10-stubs"], ..machine("powerpc64le-linux-gnu", "qemu-ppc64le") };
@@ -86,10 +84,9 @@ pub const MIPS64EL: Machine =
 pub const MIPS64: Machine = Machine { link: &["-Wl,-z,execstack"], ..machine("mips64-linux-gnuabi64", "qemu-mips64") };
 pub const S390X: Machine = Machine { flags: &["-march=z196"], ..machine("s390x-linux-gnu", "qemu-s390x") };
 pub const SPARC64: Machine = Machine { gnu_ld: true, ..machine("sparc64-linux-gnu", "qemu-sparc64") };
-pub const I686: Machine = Machine { threads: true, ..machine("i686-linux-gnu", "qemu-i386") };
+pub const I686: Machine = machine("i686-linux-gnu", "qemu-i386");
 pub const ARMV7: Machine = Machine {
     flags: &["-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard"],
-    threads: true,
     ..machine("arm-linux-gnueabihf", "qemu-arm")
 };
 
@@ -158,7 +155,6 @@ impl Cross {
             link.push("-fuse-ld=lld".into());
         }
         code.extend(m.flags.iter().map(|f| f.to_string()));
-        code.extend(m.threads.then(|| "-DTHREADS".to_string()));
         link.extend(m.link.iter().map(|f| f.to_string()));
         Some(Cross { m, clang, usr, code, link, ld_libs })
     }

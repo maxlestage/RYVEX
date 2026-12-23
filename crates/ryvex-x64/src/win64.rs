@@ -471,6 +471,7 @@ pub fn compile(module: &Module) -> Result<Object> {
     // The atomic operations it calls: they move no register of the stack,
     // and need no unwinding information.
     functions.extend(crate::helpers::atomics_windows(&module));
+    functions.extend(crate::helpers::tls_functions_of(&module, crate::helpers::tls_access_windows));
     Ok(Object::of(&module, Arch::X86_64, Os::Windows, functions, data))
 }
 

@@ -22,6 +22,11 @@
 //!   Windows is imported and linked by RYVEX against `msvcrt.dll`, as `ryvex
 //!   ir build` does, and its object by `lld-link`: each file is read by
 //!   `llvm-readobj` and `llvm-objdump`, none is run;
+//! - thread-local variables (`linked/thread_locals.c`): the two sides by the
+//!   importer and by clang, linked by `lld-link`, and by RYVEX; the code of
+//!   these images is executed under qemu by a program of Linux
+//!   (`linked/windows_threads.c`) that places the sections of an image and
+//!   gives it threads as the loader of Windows would;
 //! - the C++ programs that throw (`tests/cpp/exceptions`), whose IR clang++
 //!   writes for `aarch64-w64-mingw32` (`invoke`, `landingpad`,
 //!   `__gxx_personality_seh0`), imported and compiled with and without the
@@ -657,6 +662,79 @@ fn objects_of_the_importer_link_with_those_of_clang() {
         let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
         let printed = read(&clang.dir.write(&format!("ryvex{level}.exe"), exe));
         assert!(printed.contains("Name: msvcrt.dll") && printed.contains("Symbol: printf"), "{printed}");
+    }
+}
+
+/// What the C library of Microsoft brings for thread-local variables: the
+/// marks around their first values, the index and the directory.
+const TLS_SUPPORT: &str = r#"
+#pragma section(".tls", read, write)
+#pragma section(".tls$ZZZ", read, write)
+unsigned _tls_index;
+__declspec(allocate(".tls")) char _tls_start;
+__declspec(allocate(".tls$ZZZ")) char _tls_end;
+const struct {
+    void *start, *end, *index, *functions;
+    unsigned zeros, flags;
+} _tls_used = {&_tls_start, &_tls_end, &_tls_index, 0, 0, 0};
+/* What `main` calls first for MinGW. */
+void __main(void) {}
+"#;
+
+/// Thread-local variables, defined and reached by both sides, in images of
+/// `lld-link` and of RYVEX: their code is executed under qemu, for three
+/// threads.
+#[test]
+fn thread_local_variables_are_those_of_clang() {
+    if !tools("thread-local variables", &["clang", "lld-link", "llvm-dlltool", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let linked = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
+    let path = linked.join("thread_locals.c");
+    let clang = Clang::new("thread-locals");
+    let loader = clang.dir.path("loader");
+    run(Command::new("clang")
+        .args(["--target=aarch64-linux-gnu", "-O1", "-ffreestanding", "-ffixed-x18", "-nostdlib", "-static"])
+        .args(["-fno-stack-protector", "-fuse-ld=lld", "-w"])
+        .arg(linked.join("windows_threads.c"))
+        .arg("-o")
+        .arg(&loader));
+    let execute = |exe: &Path| {
+        let input = std::fs::File::open(exe).unwrap();
+        let out = Command::new("qemu-aarch64").arg(&loader).stdin(input).output().unwrap();
+        assert!(out.status.success(), "{}: {:?}", exe.display(), out.status);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let link = |objects: &[PathBuf]| {
+        let exe = clang.dir.path("threads.exe");
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["/nologo", "/subsystem:console", "/entry:probe", "/nodefaultlib", "/machine:arm64"]);
+        cmd.arg(format!("/out:{}", exe.display())).args(objects);
+        run(&mut cmd);
+        execute(&exe)
+    };
+    let support = clang.dir.write("tls.c", TLS_SUPPORT);
+    let support = clang.clang(MSVC, &support, "tls.obj", &["-O1", "-c"], &[]);
+    let sides = [&["BARE", "SIDE_A"][..], &["BARE"]];
+    for triple in [MSVC, MINGW] {
+        let by_clang = [0, 1].map(|i| clang.clang(triple, &path, &format!("{i}.clang.obj"), &["-O1", "-c"], sides[i]));
+        let want = link(&[by_clang[0].clone(), by_clang[1].clone(), support.clone()]);
+        assert_eq!(want.lines().collect::<std::collections::HashSet<_>>().len(), 4, "{want}");
+        for (level, optimize) in LEVELS {
+            let objects = [0, 1].map(|i| {
+                let module = imported(&clang.ir(triple, &path, level, sides[i]), optimize);
+                object(&module.unwrap_or_else(|e| panic!("side {i} at {level}: {e}")))
+            });
+            let by_ryvex = [0, 1].map(|i| {
+                clang.dir.write(&format!("{i}{level}.obj"), ryvex_codegen::write_object(&objects[i]).unwrap())
+            });
+            for (a, b) in [(&by_ryvex, &by_clang), (&by_clang, &by_ryvex), (&by_ryvex, &by_ryvex)] {
+                let got = link(&[a[0].clone(), b[1].clone(), support.clone()]);
+                assert_eq!(got, want, "{triple} {level}: {a:?} {b:?}");
+            }
+            let exe = pe::link_executable_with(&objects, "probe", &[]).unwrap();
+            assert_eq!(execute(&clang.dir.write("ryvex.exe", exe)), want, "{triple} {level}: linked by RYVEX");
+        }
     }
 }
 

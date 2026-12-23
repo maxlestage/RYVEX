@@ -211,8 +211,8 @@ fn symbols_for_the_linker() {
 #[test]
 fn thread_local_variables_of_other_targets() {
     let message = "thread-local variables are not supported on this target";
-    check_as(Options::new(Arch::S390x, Level::O0), "static _Thread_local int x = 1;\n", 1, 26, message);
-    check_as(Options::new(Arch::S390x, Level::O0), "void f(void) { static _Thread_local int x; }\n", 1, 41, message);
+    check_as(Options::new(Arch::Riscv32, Level::O0), "static _Thread_local int x = 1;\n", 1, 26, message);
+    check_as(Options::new(Arch::Riscv32, Level::O0), "void f(void) { static _Thread_local int x; }\n", 1, 41, message);
 }
 
 /// The elements of a flexible array member: in an object of the stack, no.

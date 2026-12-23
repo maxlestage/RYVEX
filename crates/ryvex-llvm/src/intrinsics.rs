@@ -658,7 +658,7 @@ impl Fx<'_, '_> {
                 let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value else {
                     return err("thread-local variables are not supported");
                 };
-                if !self.cx.elf_tls && !self.cx.emulated_tls {
+                if !self.cx.native_tls && !self.cx.emulated_tls {
                     return err("thread-local variables are not supported");
                 }
                 Ok(vec![self.thread_local(&crate::consts::symbol(g))])

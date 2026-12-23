@@ -76,6 +76,15 @@
 //! `cleanuppad`..., which clang writes for `x86_64-pc-windows-msvc` and
 //! `aarch64-pc-windows-msvc`) are refused.
 //!
+//! Thread-local variables, defined or declared, are those of the system
+//! ([`ryvex_codegen::tls`]): of ELF for Linux and FreeBSD on every
+//! architecture but RISC-V 32, and for Android from API level 29 on, in the
+//! models clang chooses; of Windows (`_tls_index` and the section `.tls`) and
+//! of macOS (the descriptors of `__DATA,__thread_vars`) on x86-64 and ARM64.
+//! Android emulates them below. They are refused elsewhere, as are one that
+//! may be absent (`extern_weak`) and one whose address is in the value of
+//! another variable.
+//!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
 //! function returns or resumes an exception; a function an exception leaves

@@ -1,7 +1,7 @@
 //! Small functions written directly in machine code, for what the IR has no
 //! instruction for: atomic operations on memory, and the address of a
-//! thread-local variable. A frontend adds the ones it calls to the object of
-//! its module; they follow LP64D and only write registers a call may
+//! thread-local variable (in each model of ELF, [`tls_access`]). A frontend
+//! adds the ones it calls to the object of its module; they follow LP64D and only write registers a call may
 //! overwrite.
 //!
 //! The atomic operations are loops of `ll` / `sc` on 4 and 8 bytes; on 1 and
@@ -23,7 +23,7 @@ use crate::inst::{
     A0, A1, A2, A7, BREAK, FP, LoadOp, RA, SP, SYSCALL, StoreOp, T0, ZERO, enc_2r, enc_3r, enc_i12, enc_i20,
     with_offset,
 };
-use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, tls};
 use ryvex_ir::Linkage;
 
 /// An atomic operation; the address is the first argument.
@@ -290,6 +290,64 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
         RET,
     ];
     function(name.into(), &words, vec![reloc(0, RelocKind::LaTlsLeHi20), reloc(4, RelocKind::LaTlsLeLo12)])
+}
+
+/// `ld.d`, `st.d`, `pcalau12i` and `bl`.
+const LD_D: u32 = 0x28c0_0000;
+const ST_D: u32 = 0x29c0_0000;
+const PCALAU12I: u32 = 0x1a00_0000;
+const BL: u32 = 0x5400_0000;
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang: local-exec as [`tls_address`]; initial-exec, the offset read from
+/// the global offset table (`pcalau12i` and `ld.d`); the dynamic models, the
+/// entries of the table that describe the variable given to
+/// `__tls_get_addr`. The psABI reads those of local-dynamic as those of
+/// general-dynamic, with a relocation of its own.
+pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    let reloc = |offset, kind, symbol: &str| CodeReloc { offset, kind, symbol: symbol.into(), addend: 0 };
+    let entries = match model {
+        tls::Model::LocalExec => return tls_address(name, symbol),
+        tls::Model::InitialExec => {
+            let words = [
+                enc_i20(PCALAU12I, A0, 0), // pcalau12i a0, %ie_pc_hi20(symbol)
+                enc_i12(LD_D, A0, A0, 0),  // ld.d a0, a0, %ie_pc_lo12(symbol)
+                enc_3r(ADD_D, A0, A0, TP),
+                RET,
+            ];
+            let relocs = vec![
+                reloc(0, RelocKind::Tls(tls::Reloc::LaIeHi20), symbol),
+                reloc(4, RelocKind::Tls(tls::Reloc::LaIeLo12), symbol),
+            ];
+            return function(name.into(), &words, relocs);
+        }
+        tls::Model::GeneralDynamic => tls::Reloc::LaGdHi20,
+        tls::Model::LocalDynamic => tls::Reloc::LaLdHi20,
+    };
+    let words = [
+        enc_i12(ADDI_D, SP, SP, -16),
+        enc_i12(ST_D, RA, SP, 8),
+        enc_i20(PCALAU12I, A0, 0),  // pcalau12i a0, %gd_pc_hi20(symbol)
+        enc_i12(ADDI_D, A0, A0, 0), // addi.d a0, a0, %got_pc_lo12(symbol)
+        BL,                         // bl __tls_get_addr
+        enc_i12(LD_D, RA, SP, 8),
+        enc_i12(ADDI_D, SP, SP, 16),
+        RET,
+    ];
+    let relocs = vec![
+        reloc(8, RelocKind::Tls(entries), symbol),
+        reloc(12, RelocKind::LaGotLo12, symbol),
+        reloc(16, RelocKind::LaB26, "__tls_get_addr"),
+    ];
+    function(name.into(), &words, relocs)
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 const A3: u8 = A0 + 3;

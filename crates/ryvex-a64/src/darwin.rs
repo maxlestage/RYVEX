@@ -175,6 +175,7 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     // The atomic operations it calls, whose registers are those of AAPCS64.
     let mut functions = functions;
     functions.extend(crate::helpers::atomics(&module));
+    functions.extend(crate::helpers::tls_functions_of(&module, crate::helpers::tls_access_macos));
     Ok(Object::of(&module, Arch::Aarch64, Os::Macos, functions, data))
 }
 

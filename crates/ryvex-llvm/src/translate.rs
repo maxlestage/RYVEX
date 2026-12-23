@@ -189,10 +189,9 @@ pub struct ModCx<'m> {
     /// as clang compiles them there, each reached through the library of
     /// the compiler (`llvm.threadlocal.address`).
     pub emulated_tls: bool,
-    /// Android from API level 29 on: the thread-local variables are those
-    /// of ELF, in `.tdata` and `.tbss`, each reached through the function
-    /// the backend adds ([`ryvex_codegen::tls`]).
-    pub elf_tls: bool,
+    /// The thread-local variables are those of the system, each reached
+    /// through the function the backend adds ([`ryvex_codegen::tls`]).
+    pub native_tls: bool,
     /// The thread-local variables of the module, those of other modules it
     /// declares too.
     pub thread_locals: std::collections::HashSet<String>,
@@ -498,7 +497,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
-        elf_tls: target.elf_tls(),
+        native_tls: target.native_tls(),
         thread_locals: m.globals.iter().filter(|g| g.thread_local).map(|g| symbol(&g.name)).collect(),
         x86_insts: matches!(target.arch, Arch::X86_64 | Arch::I686) && target.os.elf(),
     };
@@ -556,7 +555,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.name.starts_with("llvm.") {
             continue;
         }
-        if g.thread_local && !cx.emulated_tls && !cx.elf_tls {
+        if g.thread_local && !cx.emulated_tls && !cx.native_tls {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
@@ -566,7 +565,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.linkage == llvm::Linkage::AvailableExternally && !swift {
             continue;
         }
-        if g.thread_local && cx.elf_tls {
+        if g.thread_local && cx.native_tls {
             let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
             d.section = g.section.clone();
             out.data.push(ryvex_codegen::tls::define(d).map_err(|e| Error::new(g.line, e))?);
@@ -600,6 +599,14 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
         d.section = consts::section(&g.section, target.os);
         out.data.push(d);
+    }
+    // A thread-local variable has one address per thread: none is a constant.
+    for d in &out.data {
+        if let Some(r) = d.relocs.iter().find(|r| cx.thread_locals.contains(&r.symbol)) {
+            let line = m.globals.iter().find(|g| symbol(&g.name) == d.name).map_or(0, |g| g.line);
+            let what = format!("@{}: the address of the thread-local variable @{} in its value", d.name, r.symbol);
+            return Err(Error::new(line, what));
+        }
     }
     // What each function asks of the stack protector, where one asks for
     // it: what a function that does not holds goes to the callers it is
@@ -1180,10 +1187,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// The address of a thread-local variable in the running thread: from the
-    /// function the backend adds for those of ELF, or from the library of the
-    /// compiler for the emulated ones.
+    /// function the backend adds for those of the system, or from the library
+    /// of the compiler for the emulated ones.
     pub fn thread_local(&mut self, symbol: &str) -> Value {
-        if self.cx.elf_tls {
+        if self.cx.native_tls {
             let f = ryvex_codegen::tls::address_function(symbol);
             return self.push(Inst::Call(f, vec![], false), Some(Type::Ptr));
         }

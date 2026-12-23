@@ -120,6 +120,9 @@ The toolchain is under the root --mingw names, else $RYVEX_CROSS_ROOT/usr,
 else /usr (in ROOT/TRIPLE/lib or ROOT/lib, GCC's files in
 ROOT/lib/gcc/TRIPLE/VERSION). The C files are compiled as for x86_64-windows,
 with the headers of RYVEX (a long double of 64 bits).
+`_Thread_local` gives each thread its own variable on every target but
+riscv32, where it is refused: that of ELF on Linux, that of the system on
+macOS and on Windows, whose executables get the directory of .tls.
 The headers of the C library of macOS and of Windows are part of RYVEX:
 those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
 <wchar.h>...) but <complex.h>, <threads.h> and <uchar.h>, and

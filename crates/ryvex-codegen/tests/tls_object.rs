@@ -1,7 +1,8 @@
 //! Thread-local data in relocatable ELF objects: the `.tdata` and `.tbss`
 //! sections, the type of the symbols and the numbers of the local-exec
 //! relocations of AArch64, RISC-V, LoongArch and PowerPC, and of the other
-//! models on x86-64, AArch64 and RISC-V 64 ([`ryvex_codegen::tls`]).
+//! models on x86-64, AArch64, RISC-V 64, LoongArch64 and PowerPC64
+//! ([`ryvex_codegen::tls`]).
 
 use ryvex_codegen::elf::{write_object, write_object_with};
 use ryvex_codegen::{Arch, CodeReloc, CompiledFunction, Object, Os, RelocKind};
@@ -327,7 +328,8 @@ fn thread_locals_by_their_sections() {
 #[test]
 fn the_relocations_of_each_model() {
     use RelocKind::*;
-    let cases: [(Arch, &[(RelocKind, u32)]); 3] = [
+    use ryvex_codegen::tls::Reloc::*;
+    let cases: [(Arch, &[(RelocKind, u32)]); 5] = [
         (Arch::X86_64, &[(X64TpOff32, 23), (X64GotTpOff, 22), (X64TlsGd, 19), (X64TlsLd, 20), (X64DtpOff32, 21)]),
         (
             Arch::Aarch64,
@@ -351,6 +353,23 @@ fn the_relocations_of_each_model() {
                 (RvTlsDescCall, 65),
             ],
         ),
+        (Arch::Loongarch64, &[(Tls(LaIeHi20), 87), (Tls(LaIeLo12), 88), (Tls(LaLdHi20), 95), (Tls(LaGdHi20), 97)]),
+        (
+            Arch::Ppc64le,
+            &[
+                (Tls(PpcTls), 67),
+                (Tls(PpcGdLo), 80),
+                (Tls(PpcGdHa), 82),
+                (Tls(PpcLdLo), 84),
+                (Tls(PpcLdHa), 86),
+                (Tls(PpcDtprelLo), 75),
+                (Tls(PpcDtprelHa), 77),
+                (Tls(PpcIeLo), 88),
+                (Tls(PpcIeHa), 90),
+                (Tls(PpcGdCall), 107),
+                (Tls(PpcLdCall), 108),
+            ],
+        ),
     ];
     for (arch, kinds) in cases {
         let relocs = kinds
@@ -365,7 +384,7 @@ fn the_relocations_of_each_model() {
         let f = CompiledFunction {
             name: "f".into(),
             linkage: Linkage::Local,
-            code: vec![0; 32],
+            code: vec![0; 64],
             relocs,
             align: 4,
             thumb: false,

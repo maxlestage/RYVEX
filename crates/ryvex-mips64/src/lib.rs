@@ -376,6 +376,8 @@ fn object(arch: Arch, module: &Module) -> Result<Object> {
     // The atomic operations it calls.
     let mut functions = functions;
     functions.extend(helpers::atomics(arch.byte_order(), module));
+    // And the addresses of the thread-local variables it reaches.
+    functions.extend(helpers::tls_functions(arch.byte_order(), module));
     Ok(Object::of(module, arch, ryvex_codegen::Os::Linux, functions, data))
 }
 

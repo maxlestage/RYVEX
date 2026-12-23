@@ -388,16 +388,23 @@ impl Target {
     /// Whether thread-local variables are those of ELF (`.tdata`,
     /// `.tbss`), each reached through a function of the object that
     /// computes its address in the running thread ([`tls`]): Android from
-    /// API level 29 on, as clang has it there, Linux and FreeBSD on the
-    /// architectures whose backends write that function.
+    /// API level 29 on, as clang has it there, Linux and FreeBSD on every
+    /// architecture but RISC-V 32, whose backend does not write that function.
     pub fn elf_tls(self) -> bool {
         match self.abi {
             Abi::Android(api) => api >= 29,
-            _ => {
-                matches!(self.os, Os::Linux | Os::Freebsd(_))
-                    && matches!(self.arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Armv7 | Arch::I686)
-            }
+            _ => matches!(self.os, Os::Linux | Os::Freebsd(_)) && !matches!(self.arch, Arch::Riscv32 | Arch::Wasm32),
         }
+    }
+
+    /// Whether the system itself gives each thread its copy of the
+    /// thread-local variables, and the backend writes how a program reaches
+    /// it ([`tls`]): ELF ([`Target::elf_tls`]), Windows (`_tls_index` and the
+    /// section `.tls`) and macOS (the descriptors of `__DATA,__thread_vars`),
+    /// on x86-64 and AArch64.
+    pub fn native_tls(self) -> bool {
+        self.elf_tls()
+            || (matches!(self.os, Os::Windows | Os::Macos) && matches!(self.arch, Arch::X86_64 | Arch::Aarch64))
     }
 
     /// Whether the calls pass floats in the core registers and on the stack,
@@ -866,10 +873,14 @@ pub enum RelocKind {
     /// (general-dynamic, `R_RISCV_TLS_GD_HI20`), completed by an `addi`
     /// whose [`RelocKind::RvPcrelLo12I`] names that `auipc`.
     RvTlsGdHi20,
+    /// One of the relocations of thread-local variables of LoongArch64,
+    /// PowerPC64, s390x, MIPS64 and SPARC64. Only written to ELF objects.
+    Tls(tls::Reloc),
 }
 
 impl RelocKind {
-    /// Every kind, in the order of [`RelocKind::index`].
+    /// Every kind but those of [`RelocKind::Tls`], in the order of
+    /// [`RelocKind::index`].
     pub const ALL: [RelocKind; 104] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
@@ -977,10 +988,18 @@ impl RelocKind {
         RelocKind::RvTlsGdHi20,
     ];
 
+    /// The kind of the number [`RelocKind::index`] gives.
+    pub fn of_index(index: u8) -> Option<RelocKind> {
+        let at = index as usize;
+        let tls = |n: usize| tls::Reloc::ALL.get(n).map(|&r| RelocKind::Tls(r));
+        RelocKind::ALL.get(at).copied().or_else(|| tls(at.checked_sub(RelocKind::ALL.len())?))
+    }
+
     /// A number of its own, for the machine code kept between builds (see
     /// [`reuse`]).
     pub fn index(self) -> u8 {
         match self {
+            RelocKind::Tls(r) => RelocKind::ALL.len() as u8 + r as u8,
             RelocKind::Abs64 => 0,
             RelocKind::PcRel32 => 1,
             RelocKind::GotPcRel32 => 2,
@@ -1092,6 +1111,9 @@ impl RelocKind {
     /// is then one (`STT_TLS`), but for the RISC-V ones that name an
     /// `auipc` ([`RelocKind::names_auipc`]).
     pub fn is_thread_local(self) -> bool {
+        if let RelocKind::Tls(r) = self {
+            return r.names_variable();
+        }
         matches!(
             self,
             RelocKind::A64TlsLeHi12
@@ -1361,6 +1383,9 @@ mod tests {
     fn every_kind_of_relocation_has_its_number() {
         for (i, k) in RelocKind::ALL.iter().enumerate() {
             assert_eq!(k.index() as usize, i, "{k:?}");
+        }
+        for &r in tls::Reloc::ALL {
+            assert_eq!(RelocKind::of_index(RelocKind::Tls(r).index()), Some(RelocKind::Tls(r)));
         }
     }
 

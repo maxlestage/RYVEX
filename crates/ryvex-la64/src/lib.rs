@@ -296,6 +296,8 @@ impl Backend for La64 {
         // The atomic operations it calls.
         let mut functions = functions;
         functions.extend(helpers::atomics(module));
+        // And the addresses of the thread-local variables it reaches.
+        functions.extend(helpers::tls_functions(module));
         Ok(Object::of(module, Arch::Loongarch64, ryvex_codegen::Os::Linux, functions, data))
     }
 }

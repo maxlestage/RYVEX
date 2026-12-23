@@ -169,12 +169,13 @@ impl Position {
 /// ([`Position::through_got`], the module telling what it defines and what
 /// is local to it, a definition that another module may replace not being one
 /// of its own, [`crate::weak::defined`]; the atomic operations the backend adds are local too,
-/// [`crate::threads::atomics`]).
+/// [`crate::threads::atomics`], as are the functions of [`crate::tls`]).
 pub fn through_got_of(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
     let position = current();
     let (defined, local) = (crate::weak::defined(module), crate::weak::local(module));
     move |symbol: &str| {
-        (defined.contains(symbol) || crate::threads::atomic_of_name(symbol).is_none())
+        let added = crate::threads::atomic_of_name(symbol).is_some() || crate::tls::variable_of(symbol).is_some();
+        (defined.contains(symbol) || !added)
             && position.through_got(symbol, defined.contains(symbol), local.contains(symbol))
     }
 }

@@ -748,6 +748,8 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Armv7, RelocKind::ThmMovtAbs) => 48,
         (Arch::Armv7, RelocKind::ThmMovwPrel) => 49,
         (Arch::Armv7, RelocKind::ThmMovtPrel) => 50,
+        // The models of thread-local variables, by their own table.
+        (a, RelocKind::Tls(r)) if r.elf_number(a).is_some() => r.elf_number(a).unwrap_or_default(),
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -1339,6 +1341,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             if !r.kind.names_auipc() && !defined.contains_key(r.symbol.as_str()) {
                 undefined.push(r.symbol.clone());
             }
+            // The call a relocation of the variable stands for, which GNU ld
+            // looks for among the symbols.
+            use crate::tls::Reloc::{SparcGdCall, SparcLdmCall};
+            if matches!(r.kind, RelocKind::Tls(SparcGdCall | SparcLdmCall)) {
+                undefined.push("__tls_get_addr".into());
+            }
         }
     }
     for d in &obj.data {
@@ -1442,7 +1450,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             let at = if got { at + 2 } else { at };
             // The same two bytes for an offset from the thread pointer,
             // which does not depend on where they are.
-            let tprel = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcTprel16Ha | RelocKind::PpcTprel16Lo);
+            let tprel = arch == Arch::Ppc64
+                && match r.kind {
+                    RelocKind::PpcTprel16Ha | RelocKind::PpcTprel16Lo => true,
+                    RelocKind::Tls(t) => t.is_ppc_half(),
+                    _ => false,
+                };
             let at = if tprel { at + 2 } else { at };
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
@@ -1783,7 +1796,8 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::I386TlsGotIe
         | RelocKind::I386TlsGd
         | RelocKind::I386TlsLdm
-        | RelocKind::I386TlsLdo32 => {
+        | RelocKind::I386TlsLdo32
+        | RelocKind::Tls(_) => {
             return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         RelocKind::RvCall => {

@@ -215,6 +215,48 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
     }
 }
 
+/// The same for a variable of Windows: the block of the image among those
+/// of the thread (the table at `[x18, #0x58]`, the index `_tls_index`), plus
+/// the offset of the variable in it.
+pub fn tls_access_windows(name: &str, symbol: &str) -> CompiledFunction {
+    let reloc = |offset, kind, symbol: &str| CodeReloc { offset, kind, symbol: symbol.into(), addend: 0 };
+    let words = [
+        0x9000_0008, // adrp x8, _tls_index
+        0x9100_0108, // add x8, x8, #:lo12:_tls_index
+        0xb940_0108, // ldr w8, [x8]
+        0xf940_2e49, // ldr x9, [x18, #0x58]
+        0xf868_7928, // ldr x8, [x9, x8, lsl #3]
+        0x9140_0108, // add x8, x8, #:secrel_hi12:symbol, lsl #12
+        0x9100_0100, // add x0, x8, #:secrel_lo12:symbol
+        RET,
+    ];
+    let relocs = vec![
+        reloc(0, RelocKind::A64AdrPage21, tls::INDEX),
+        reloc(4, RelocKind::A64AddLo12, tls::INDEX),
+        reloc(20, RelocKind::Tls(tls::Reloc::WinSecRelHi12), symbol),
+        reloc(24, RelocKind::Tls(tls::Reloc::WinSecRelLo12), symbol),
+    ];
+    function(name.into(), &words, relocs)
+}
+
+/// The same for a variable of macOS: the first of the words that tell how
+/// to reach it is called, with their address in x0; it keeps the other
+/// registers.
+pub fn tls_access_macos(name: &str, symbol: &str) -> CompiledFunction {
+    let reloc = |offset, kind| CodeReloc { offset, kind: RelocKind::Tls(kind), symbol: symbol.into(), addend: 0 };
+    let words = [
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0x9100_03fd, // mov x29, sp
+        0x9000_0000, // adrp x0, symbol@TLVPPAGE
+        0xf940_0000, // ldr x0, [x0, symbol@TLVPPAGEOFF]
+        0xf940_0008, // ldr x8, [x0]
+        0xd63f_0100, // blr x8
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        RET,
+    ];
+    function(name.into(), &words, vec![reloc(8, tls::Reloc::MacPage21), reloc(12, tls::Reloc::MacPageOff12)])
+}
+
 /// The canary of the stack protector in the block of the thread, where
 /// bionic keeps it (its slot `TLS_SLOT_STACK_GUARD`, 0x28 bytes above
 /// `tpidr_el0`), as clang reads it on Android:
@@ -232,6 +274,15 @@ pub fn stack_guard() -> CompiledFunction {
 /// code compiled on this thread ([`ryvex_codegen::pic`]).
 pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
     tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
+}
+
+/// The same for Windows and macOS, with `access` one of
+/// [`tls_access_windows`] and [`tls_access_macos`].
+pub fn tls_functions_of(
+    module: &ryvex_ir::Module,
+    access: fn(&str, &str) -> CompiledFunction,
+) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, _)| access(&name, &symbol)).collect()
 }
 
 /// `movz xd, #imm`.
@@ -515,5 +566,25 @@ mod tests {
             );
             assert!(f.relocs.iter().all(|r| r.symbol == "x" && r.addend == 0));
         }
+    }
+    /// The accesses of Windows and of macOS.
+    #[test]
+    fn thread_local_address_of_windows_and_macos() {
+        let kinds =
+            |f: &CompiledFunction| -> Vec<(u32, RelocKind)> { f.relocs.iter().map(|r| (r.offset, r.kind)).collect() };
+        use ryvex_codegen::tls::Reloc::*;
+        let f = tls_access_windows("a", "x");
+        assert_eq!(
+            kinds(&f),
+            [
+                (0, RelocKind::A64AdrPage21),
+                (4, RelocKind::A64AddLo12),
+                (20, RelocKind::Tls(WinSecRelHi12)),
+                (24, RelocKind::Tls(WinSecRelLo12))
+            ]
+        );
+        let f = tls_access_macos("a", "x");
+        assert_eq!(kinds(&f), [(8, RelocKind::Tls(MacPage21)), (12, RelocKind::Tls(MacPageOff12))]);
+        assert_eq!(f.code.len(), 32);
     }
 }

@@ -3,7 +3,9 @@
 //! threads of [`ryvex_codegen::threads`]. [`crate::compile_executable`]
 //! adds those a module calls to its executable. They open no window: they
 //! work in that of their caller, on `%o0` to `%o5` and `%g1` to `%g5`,
-//! which a call may overwrite, and return with `retl`.
+//! which a call may overwrite, and return with `retl`. [`tls_access`] is the
+//! address of a thread-local variable, in each model of ELF
+//! ([`ryvex_codegen::tls`]), which opens a window for its calls.
 //!
 //! The atomic operations are loops of `casx` on 8 bytes and `cas` on 4,
 //! between two `membar` of the four orders; on 1 and 2 bytes, which SPARC
@@ -23,8 +25,8 @@
 //! result in `%o0` to both threads and tells them apart in `%o1`, 1 in the
 //! new thread and 0 in the other.
 
-use crate::inst::{BIAS, MIN_FRAME, SYSCALL, TRAP};
-use ryvex_codegen::CompiledFunction;
+use crate::inst::{BIAS, GOT_SYMBOL, MIN_FRAME, SYSCALL, TRAP};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, tls};
 use ryvex_ir::Linkage;
 
 /// An atomic operation; the address is the first argument.
@@ -408,6 +410,99 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         _ => return None,
     };
     Some(function(name.into(), &words))
+}
+
+const O7: u8 = 15;
+const SP: u8 = 14;
+const L0: u8 = 16;
+const L1: u8 = 17;
+const I0: u8 = 24;
+const CALL: u32 = 0x4000_0000;
+/// `rd %pc, rd`, `save`, `restore`, `ldx [rs1 + rs2]`, `ret`.
+const RD_PC: u32 = 0x8141_4000;
+const SAVE: u32 = 0x3c;
+const RET: u32 = 0x81c7_e008;
+const RESTORE: u32 = 0x81e8_0000;
+const LDX: u32 = 0x0b;
+
+/// What fills an instruction in: a relocation, its symbol and its addend.
+type Filled<'a> = Option<(RelocKind, &'a str, i64)>;
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang, which a linker relaxes: local-exec, an offset added to the thread
+/// pointer; initial-exec, the same read from the global offset table, whose
+/// address is computed from that of an instruction; the dynamic models, the
+/// entries of the table that describe the variable, or the block of its
+/// module, given to `__tls_get_addr`, and for local-dynamic the offset in
+/// the block added.
+pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    use tls::Reloc::*;
+    let mut words: Vec<u32> = vec![];
+    let mut relocs: Vec<CodeReloc> = vec![];
+    let mut word = |w: u32, kind: Filled| {
+        let offset = 4 * words.len() as u32;
+        relocs.extend(kind.map(|(kind, symbol, addend)| CodeReloc { offset, kind, symbol: symbol.into(), addend }));
+        words.push(w);
+    };
+    let of = |r: tls::Reloc| Some((RelocKind::Tls(r), symbol, 0));
+    // The address of the global offset table in `got`, by way of `place`.
+    let table = |word: &mut dyn FnMut(u32, Filled), got: u8, place: u8| {
+        word(RD_PC | (place as u32) << 25, None);
+        word(sethi(got, 0), Some((RelocKind::SparcPc22, GOT_SYMBOL, 4)));
+        word(ri(OR, got, got, 0), Some((RelocKind::SparcPc10, GOT_SYMBOL, 8)));
+        word(rr(ADD, got, got, place), None);
+    };
+    match model {
+        tls::Model::LocalExec => {
+            word(sethi(O0, 0), of(SparcLeHix22));
+            word(ri(XOR, O0, O0, 0), of(SparcLeLox10));
+            word(RETL, None);
+            word(rr(ADD, O0, G7, O0), None);
+        }
+        tls::Model::InitialExec => {
+            table(&mut word, O0, O1);
+            word(sethi(O1, 0), of(SparcIeHi22));
+            word(ri(ADD, O1, O1, 0), of(SparcIeLo10));
+            // ldx [%o0 + %o1], %o0
+            word(mem(LDX, O0, O0) | O1 as u32, of(SparcIeLdx));
+            word(rr(ADD, O0, G7, O0), of(SparcIeAdd));
+            word(RETL, None);
+            word(NOP, None);
+        }
+        tls::Model::GeneralDynamic | tls::Model::LocalDynamic => {
+            let local = model == tls::Model::LocalDynamic;
+            let (high, low, sum, call) = if local {
+                (SparcLdmHi22, SparcLdmLo10, SparcLdmAdd, SparcLdmCall)
+            } else {
+                (SparcGdHi22, SparcGdLo10, SparcGdAdd, SparcGdCall)
+            };
+            word(ri(SAVE, SP, SP, -(MIN_FRAME as i32)), None);
+            table(&mut word, L0, O7);
+            word(sethi(L1, 0), of(high));
+            word(ri(ADD, L1, L1, 0), of(low));
+            word(rr(ADD, O0, L0, L1), of(sum));
+            word(CALL, of(call));
+            word(NOP, None);
+            if local {
+                word(sethi(L1, 0), of(SparcLdoHix22));
+                word(ri(XOR, L1, L1, 0), of(SparcLdoLox10));
+                word(rr(ADD, I0, O0, L1), of(SparcLdoAdd));
+            } else {
+                word(mov(I0, O0), None);
+            }
+            word(RET, None);
+            word(RESTORE, None);
+        }
+    }
+    CompiledFunction { relocs, ..function(name.into(), &words) }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),

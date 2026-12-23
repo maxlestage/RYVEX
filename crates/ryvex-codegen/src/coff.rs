@@ -43,9 +43,16 @@
 //! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end
 //! of its 4 bytes, so the usual addend of -4 becomes 0 there.
 //!
+//! The thread-local variables ([`crate::tls`]) are in the section `.tls$`,
+//! which linkers put between the marks the C library keeps in `.tls` and
+//! `.tls$ZZZ`; their zeros are written out. The code names them by their
+//! offsets in the section of the image (`IMAGE_REL_AMD64_SECREL`,
+//! `IMAGE_REL_ARM64_SECREL_HIGH12A` and `LOW12A`).
+//!
 //! 64-bit x86 symbols carry no prefix on Windows: the names of the IR are
 //! written as they are.
 
+use crate::tls::{self, Reloc as TlsReloc};
 use crate::{Arch, Emit, Error, Object, RelocKind, Result};
 use ryvex_ir::Linkage;
 use std::borrow::Cow;
@@ -69,6 +76,8 @@ pub const IMAGE_REL_AMD64_ADDR64: u16 = 1;
 /// 4 bytes: the address relative to the start of the image.
 pub const IMAGE_REL_AMD64_ADDR32NB: u16 = 3;
 pub const IMAGE_REL_AMD64_REL32: u16 = 4;
+/// 4 bytes: the offset of the address in its section of the image.
+pub const IMAGE_REL_AMD64_SECREL: u16 = 11;
 /// 4 bytes: the address.
 pub const IMAGE_REL_ARM64_ADDR32: u16 = 1;
 /// 4 bytes: the address relative to the start of the image.
@@ -86,9 +95,15 @@ pub const IMAGE_REL_ARM64_PAGEOFFSET_12L: u16 = 7;
 /// 4 bytes: the offset of the address in its section (debug information,
 /// thread-local variables).
 pub const IMAGE_REL_ARM64_SECREL: u16 = 8;
+/// `add`: the low 12 bits of that offset, and the 12 bits above.
+pub const IMAGE_REL_ARM64_SECREL_LOW12A: u16 = 9;
+pub const IMAGE_REL_ARM64_SECREL_HIGH12A: u16 = 10;
 pub const IMAGE_REL_ARM64_ADDR64: u16 = 14;
 /// 4 bytes: the address relative to the end of the field.
 pub const IMAGE_REL_ARM64_REL32: u16 = 17;
+
+/// The section of the thread-local variables of an object.
+pub const TLS_SECTION: &str = ".tls$";
 
 const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 const IMAGE_SYM_CLASS_STATIC: u8 = 3;
@@ -365,6 +380,9 @@ fn reloc_kind(arch: Arch, kind: RelocKind, addend: i64) -> Result<(u16, i64)> {
         (Arch::Aarch64, RelocKind::A64Call26) => (IMAGE_REL_ARM64_BRANCH26, addend),
         (Arch::Aarch64, RelocKind::A64AdrPage21) => (IMAGE_REL_ARM64_PAGEBASE_REL21, addend),
         (Arch::Aarch64, RelocKind::A64AddLo12) => (IMAGE_REL_ARM64_PAGEOFFSET_12A, addend),
+        (Arch::X86_64, RelocKind::Tls(TlsReloc::WinSecRel)) => (IMAGE_REL_AMD64_SECREL, addend),
+        (Arch::Aarch64, RelocKind::Tls(TlsReloc::WinSecRelHi12)) => (IMAGE_REL_ARM64_SECREL_HIGH12A, addend),
+        (Arch::Aarch64, RelocKind::Tls(TlsReloc::WinSecRelLo12)) => (IMAGE_REL_ARM64_SECREL_LOW12A, addend),
         (a, k) => return Err(Error(format!("no {k:?} relocation in the PE/COFF objects of {}", a.name()))),
     })
 }
@@ -399,6 +417,8 @@ fn write_addend(kind: RelocKind, buf: &mut [u8], at: usize, addend: i64) -> Resu
             range((0..4096).contains(&addend))?;
             word(buf, &|w| (w & 0xffc0_03ff) | ((addend as u32) << 10))
         }
+        // The functions that reach thread-local variables name them alone.
+        RelocKind::Tls(_) => range(addend == 0)?,
         _ => range(false)?,
     }
     Ok(())
@@ -416,6 +436,11 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let arch = obj.arch;
     let machine = machine(arch)?;
     let read = IMAGE_SCN_MEM_READ;
+    // The thread-local variables, with the names of their sections where
+    // these are COMDAT ones: GNU ld looks for the symbol there.
+    let thread = obj.data.iter().filter(|d| tls::is_variable(d));
+    let thread: HashMap<&str, String> =
+        thread.map(|d| (d.name.as_str(), format!("{TLS_SECTION}${}", d.name))).collect();
     let mut sections = vec![
         Section::new(".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | read),
         Section::new(".data", IMAGE_SCN_CNT_INITIALIZED_DATA | read | IMAGE_SCN_MEM_WRITE),
@@ -513,7 +538,12 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             sections.push(s);
             continue;
         }
-        let section = match d.section.as_deref() {
+        let named = match thread.get(d.name.as_str()) {
+            Some(own) if comdat => Some(own.as_str()),
+            Some(_) => Some(TLS_SECTION),
+            None => d.section.as_deref(),
+        };
+        let section = match named {
             Some(name) if follows.is_some() => {
                 let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read | write;
                 let k = follows.expect("checked");
@@ -1308,5 +1338,24 @@ mod tests {
         let ends: Vec<String> = [101, 200, 400, 500, 65535].map(|p| structor_section(true, p)).to_vec();
         assert_eq!(ends, [".CRT$XTA00101", ".CRT$XTC", ".CRT$XTL", ".CRT$XTT00500", ".CRT$XTX"]);
         assert!(!is_structor_section(".CRT$XIA") && !is_structor_section(".rdata"));
+    }
+    /// Thread-local variables are in `.tls$`, their zeros written, and the
+    /// code names their offsets there.
+    #[test]
+    fn thread_local_variables() {
+        let variable = |name: &str, bytes: &[u8], zeros| tls::define(object(name, true, bytes, zeros, None)).unwrap();
+        let mut obj = sample();
+        obj.functions[0].code = vec![0; 8];
+        let kind = RelocKind::Tls(TlsReloc::WinSecRel);
+        obj.functions[0].relocs = vec![CodeReloc { offset: 0, kind, symbol: "zero".into(), addend: 0 }];
+        obj.data = vec![variable("one", &[1], 0), variable("zero", &[], 24)];
+        let b = write_object(&obj).unwrap();
+        let count = u16_at(&b, 2) as usize;
+        let s = (1..=count).map(|n| section(&b, n)).find(|s| s.0 == TLS_SECTION).unwrap();
+        let write = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        assert_eq!(s.5 & !0x00f0_0000, write);
+        assert!(s.1 >= 25, "{s:?}");
+        let text = section(&b, 1);
+        assert_eq!(u16_at(&b, text.3 + 8), IMAGE_REL_AMD64_SECREL);
     }
 }

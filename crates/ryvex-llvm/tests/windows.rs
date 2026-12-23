@@ -17,6 +17,10 @@
 //!   MinGW), one imported from the IR and the other
 //!   compiled by clang to an object, in the four combinations, linked by
 //!   `lld-link`. Whatever compiles a side, the program prints the same;
+//! - thread-local variables (`linked/thread_locals.c`), in several threads:
+//!   the two sides by the importer and by clang, in the four combinations,
+//!   linked by `lld-link` with the directory a C library brings, and by
+//!   RYVEX, which writes its own; and the whole program in one module;
 //! - the triples of MinGW, whose `long double` has 80 bits: refused as soon
 //!   as a program computes with one;
 //! - what is refused, and how it is said (these need no tool).
@@ -467,6 +471,71 @@ fn both_ways(wine: &Path, abi: &Path, lines: usize, triple: &str) {
             let got = run_wine(wine, &clang.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
             let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
             assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
+        }
+    }
+}
+
+/// What the C library of Microsoft brings for thread-local variables: the
+/// marks around their first values, the index and the directory.
+const TLS_SUPPORT: &str = r#"
+#pragma section(".tls", read, write)
+#pragma section(".tls$ZZZ", read, write)
+unsigned _tls_index;
+__declspec(allocate(".tls")) char _tls_start;
+__declspec(allocate(".tls$ZZZ")) char _tls_end;
+const struct {
+    void *start, *end, *index, *functions;
+    unsigned zeros, flags;
+} _tls_used = {&_tls_start, &_tls_end, &_tls_index, 0, 0, 0};
+/* What `main` calls first for MinGW. */
+void __main(void) {}
+"#;
+
+/// Thread-local variables, defined and reached by both sides, by five
+/// threads: linked by `lld-link` and by RYVEX.
+#[test]
+fn thread_local_variables_are_those_of_clang() {
+    let Some(wine) = tools("thread-local variables", &["clang", "lld-link", "llvm-dlltool"]) else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked/thread_locals.c");
+    for triple in [MSVC, "x86_64-w64-windows-gnu"] {
+        let clang = Clang::new("thread-locals");
+        clang.for_linking();
+        let support = clang.dir.write("tls.c", TLS_SUPPORT);
+        let support = clang.clang(MSVC, &support, "tls.obj", &["-O1", "-c"], &[]);
+        let sides = [&["SIDE_A"][..], &[]];
+        let by_clang = [0, 1].map(|i| clang.clang(triple, &path, &format!("{i}.clang.obj"), &["-O1", "-c"], sides[i]));
+        let objects = [by_clang[0].clone(), by_clang[1].clone(), support.clone()];
+        let want = run_wine(&wine, &clang.link(&objects, "cc.exe"));
+        let whole = want.0.ends_with("\n0 shared, the first has 1520 27\n") && want.0.lines().count() == 6;
+        assert!(whole && want.2 == Some(3), "{want:?}");
+        for (level, optimize) in LEVELS {
+            // By the importer, then by ryvex-c, whose `long double` is that of
+            // Microsoft for both triples.
+            for importer in [true, false] {
+                let compile = |defines: &[&str]| {
+                    if !importer {
+                        let level = if optimize { ryvex_c::Level::O2 } else { ryvex_c::Level::O0 };
+                        let target = Target::new(Arch::X86_64, Os::Windows);
+                        let mut options = ryvex_c::Options::for_target(target, level);
+                        defines.iter().for_each(|d| options.define(d));
+                        return ryvex_c::compile(&path, &options).unwrap_or_else(|e| panic!("{defines:?}: {e}"));
+                    }
+                    let module = imported(&clang.ir(triple, &path, level, defines), optimize);
+                    module.unwrap_or_else(|e| panic!("{defines:?} at {level}: {e}"))
+                };
+                let by_ryvex = [0, 1].map(|i| {
+                    let object = X64.compile_for(&compile(sides[i]), Os::Windows).unwrap();
+                    clang.dir.write(&format!("{i}{level}.obj"), ryvex_codegen::write_object(&object).unwrap())
+                });
+                for (a, b) in [(&by_ryvex, &by_clang), (&by_clang, &by_ryvex), (&by_ryvex, &by_ryvex)] {
+                    let exe = clang.link(&[a[0].clone(), b[1].clone(), support.clone()], "mixed.exe");
+                    assert_eq!(run_wine(&wine, &exe), want, "{triple} {level}: {a:?} {b:?}");
+                }
+                // One module, linked by RYVEX, which has no C library to bring
+                // the directory.
+                let exe = win64::compile_c_executable(&compile(&["WHOLE"]), &[]).unwrap();
+                assert_eq!(run_wine(&wine, &clang.dir.write("whole.exe", exe)), want, "{triple} {level}: whole");
+            }
         }
     }
 }

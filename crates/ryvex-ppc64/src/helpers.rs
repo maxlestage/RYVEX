@@ -1,8 +1,9 @@
 //! Small functions written directly in machine code, for what the IR has no
 //! instruction for: atomic operations on memory, and the address of a
-//! thread-local variable. A frontend adds the ones it calls to the object of
-//! its module; they follow ELFv2, use no TOC and only write registers a call
-//! may overwrite.
+//! thread-local variable (in each model of ELF, [`tls_access`]). A frontend
+//! adds the ones it calls to the object of its module; they follow ELFv2 and
+//! only write registers a call may overwrite: r2 among them, for the models
+//! of thread-local variables that read the TOC, the others using none.
 //!
 //! The atomic operations are loops of a load that reserves and a conditional
 //! store (`lbarx` / `stbcx.` and those of 2, 4 and 8 bytes, which POWER8
@@ -24,8 +25,8 @@
 //! As the rest of the backend, each function exists for both byte orders:
 //! the one without a parameter is for `ppc64le`.
 
-use crate::inst::{R3, R4, R5, enc_d, enc_x, rldicl, with_offset};
-use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
+use crate::inst::{Abi, R3, R4, R5, enc_d, enc_x, rldicl, with_offset};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, tls};
 use ryvex_ir::{ByteOrder, Linkage};
 
 /// An atomic operation; the address is the first argument.
@@ -230,6 +231,97 @@ pub fn tls_address_in(order: ByteOrder, name: &str, symbol: &str) -> CompiledFun
         BLR,
     ];
     function(order, name.into(), &words, vec![reloc(0, RelocKind::PpcTprel16Ha), reloc(4, RelocKind::PpcTprel16Lo)])
+}
+
+/// `mflr` and `mtlr` of r0, `bcl 20, 31, .+4`, `bl`, `nop`.
+const MFLR: u32 = 0x7c08_02a6;
+const MTLR_R0: u32 = 0x7c08_03a6;
+const BCL_NEXT: u32 = 0x429f_0005;
+const BL: u32 = 0x4800_0001;
+const NOP: u32 = 0x6000_0000;
+/// The TOC pointer, and the stack pointer.
+const TOC: u8 = 2;
+const SP: u8 = 1;
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang, which the linker relaxes: local-exec as [`tls_address`];
+/// initial-exec, the offset read from the global offset table; the dynamic
+/// models, the entries of the table that describe the variable, or the
+/// block of its module, given to `__tls_get_addr`, and for local-dynamic the
+/// offset in the block added.
+///
+/// These read r2, which holds the TOC pointer at the entry in ELFv1, and
+/// which the function computes in ELFv2 from its own address: the callers
+/// keep nothing there (see [`crate::Ppc64`]).
+pub fn tls_access(order: ByteOrder, abi: Abi, name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    use tls::Reloc::*;
+    if model == tls::Model::LocalExec {
+        return tls_address_in(order, name, symbol);
+    }
+    let mut words: Vec<u32> = vec![];
+    let mut relocs: Vec<CodeReloc> = vec![];
+    let mut word = |w: u32, kinds: &[(RelocKind, &str, i64)]| {
+        let offset = 4 * words.len() as u32;
+        relocs.extend(kinds.iter().map(|&(kind, symbol, addend)| CodeReloc {
+            offset,
+            kind,
+            symbol: symbol.into(),
+            addend,
+        }));
+        words.push(w);
+    };
+    let of = |r: tls::Reloc| (RelocKind::Tls(r), symbol, 0);
+    // The return address: in r0 while the link register gives the place.
+    if abi == Abi::Elfv2 || model != tls::Model::InitialExec {
+        word(MFLR, &[]);
+    }
+    if abi == Abi::Elfv2 {
+        let toc = ryvex_codegen::elf::TOC_BASE;
+        word(BCL_NEXT, &[]);
+        word(MFLR | (TOC as u32) << 21, &[]);
+        word(enc_d(ADDIS, TOC, TOC, 0), &[(RelocKind::PpcRel16Ha, toc, 4)]);
+        word(enc_d(ADDI, TOC, TOC, 0), &[(RelocKind::PpcRel16Lo, toc, 8)]);
+    }
+    if model == tls::Model::InitialExec {
+        if abi == Abi::Elfv2 {
+            word(MTLR_R0, &[]);
+        }
+        word(enc_d(ADDIS, R3, TOC, 0), &[of(PpcIeHa)]);
+        word(ld(R3, R3, 0), &[of(PpcIeLo)]);
+        word(enc_x(ADD, R3, R3, TP), &[of(PpcTls)]);
+        word(BLR, &[]);
+        return function(order, name.into(), &words, relocs);
+    }
+    // The header of a frame and, in ELFv1, the place of eight arguments.
+    let frame = if abi == Abi::Elfv2 { 32 } else { 112 };
+    let (high, low, call) = match model {
+        tls::Model::LocalDynamic => (PpcLdHa, PpcLdLo, PpcLdCall),
+        _ => (PpcGdHa, PpcGdLo, PpcGdCall),
+    };
+    word(std(0, SP, 16), &[]);
+    word(std(SP, SP, -frame) | 1, &[]); // stdu
+    word(enc_d(ADDIS, R3, TOC, 0), &[of(high)]);
+    word(enc_d(ADDI, R3, R3, 0), &[of(low)]);
+    word(BL, &[of(call), (RelocKind::Tls(PpcCall), "__tls_get_addr", 0)]);
+    word(NOP, &[]);
+    if model == tls::Model::LocalDynamic {
+        word(enc_d(ADDIS, R3, R3, 0), &[of(PpcDtprelHa)]);
+        word(enc_d(ADDI, R3, R3, 0), &[of(PpcDtprelLo)]);
+    }
+    word(enc_d(ADDI, SP, SP, frame), &[]);
+    word(ld(0, SP, 16), &[]);
+    word(MTLR_R0, &[]);
+    word(BLR, &[]);
+    function(order, name.into(), &words, relocs)
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(order: ByteOrder, abi: Abi, module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    let needed = tls::needed(module).into_iter();
+    needed.map(|(name, symbol, model)| tls_access(order, abi, &name, &symbol, model)).collect()
 }
 
 const SC: u32 = 0x4400_0002;

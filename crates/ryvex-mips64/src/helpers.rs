@@ -3,7 +3,8 @@
 //! threads of [`ryvex_codegen::threads`]. [`crate::compile_executable`]
 //! adds those a module calls to its executable; they follow n64, need
 //! nothing in `$t9` or `$gp`, and only write registers a call may
-//! overwrite.
+//! overwrite. [`tls_access`] is the address of a thread-local variable, in
+//! each model of ELF ([`ryvex_codegen::tls`]).
 //!
 //! The atomic operations are loops of a load that links and a conditional
 //! store (`lld` / `scd` on 8 bytes, `ll` / `sc` on 4), between two `sync`;
@@ -25,8 +26,10 @@
 //! Each function exists for both byte orders: the one without a parameter
 //! is for `mips64el`.
 
-use crate::inst::{A0, A1, A2, A3, AT, FP, SP, SYSCALL, T0, T1, T2, T3, T9, V0, V1, ZERO, enc_i, enc_r, with_offset};
-use ryvex_codegen::CompiledFunction;
+use crate::inst::{
+    A0, A1, A2, A3, AT, FP, GP, RA, SP, SYSCALL, T0, T1, T2, T3, T9, V0, V1, ZERO, enc_i, enc_r, with_offset,
+};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, tls};
 use ryvex_ir::{ByteOrder, Linkage};
 
 /// An atomic operation; the address is the first argument.
@@ -416,6 +419,90 @@ pub fn helper_in(order: ByteOrder, name: &str) -> Option<CompiledFunction> {
         _ => return None,
     };
     Some(function(order, name.into(), &words))
+}
+
+/// `ld`, `sd`, `jr $t9`.
+const LD: u32 = 0x37;
+const SD: u32 = 0x3f;
+const JR_T9: u32 = 0x0320_0008;
+/// `bal` to the instruction after its delay slot, whose address `$ra` then
+/// holds.
+const BAL_NEXT: u32 = 0x0411_0001;
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the relocations of clang: local-exec, an
+/// offset added to the thread pointer; initial-exec, the same read from the
+/// global offset table; the dynamic models, the entries of the table that
+/// describe the variable, or the block of its module, given to
+/// `__tls_get_addr`, and for local-dynamic the offset in the block added.
+///
+/// The value of `$gp` is computed from the address of an instruction that a
+/// `bal` gives, not from `$t9`: the code of a fixed address calls with `jal`,
+/// which leaves nothing there.
+pub fn tls_access(order: ByteOrder, name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    use tls::Reloc::*;
+    let mut words: Vec<u32> = vec![];
+    let mut relocs: Vec<CodeReloc> = vec![];
+    let mut word = |w: u32, kind: Option<(RelocKind, &str, i64)>| {
+        let offset = 4 * words.len() as u32;
+        relocs.extend(kind.map(|(kind, symbol, addend)| CodeReloc { offset, kind, symbol: symbol.into(), addend }));
+        words.push(w);
+    };
+    let of = |r: tls::Reloc| Some((RelocKind::Tls(r), symbol, 0));
+    match model {
+        tls::Model::LocalExec => {
+            word(lui(AT, 0), of(MipsLeHi));
+            word(daddiu(AT, AT, 0), of(MipsLeLo));
+            word(RDHWR_V1_ULR, None);
+            word(JR_RA, None);
+            word(add(8, V0, V1, AT), None);
+        }
+        tls::Model::InitialExec => {
+            word(add(8, T9, RA, ZERO), None);
+            word(BAL_NEXT, None);
+            word(NOP, None);
+            // The place of the next instruction, 12 bytes from the start.
+            word(lui(AT, 0), Some((RelocKind::MipsGpHi16, name, 12)));
+            word(add(8, AT, AT, RA), None);
+            word(daddiu(AT, AT, 0), Some((RelocKind::MipsGpLo16, name, 12)));
+            word(mem(LD, AT, AT, 0), of(MipsIe));
+            word(RDHWR_V1_ULR, None);
+            word(JR_T9, None);
+            word(add(8, V0, V1, AT), None);
+        }
+        tls::Model::GeneralDynamic | tls::Model::LocalDynamic => {
+            let local = model == tls::Model::LocalDynamic;
+            word(daddiu(SP, SP, -16), None);
+            word(mem(SD, RA, SP, 8), None);
+            word(mem(SD, GP, SP, 0), None);
+            word(BAL_NEXT, None);
+            word(NOP, None);
+            word(lui(GP, 0), Some((RelocKind::MipsGpHi16, name, 20)));
+            word(add(8, GP, GP, RA), None);
+            word(daddiu(GP, GP, 0), Some((RelocKind::MipsGpLo16, name, 20)));
+            word(mem(LD, T9, GP, 0), Some((RelocKind::MipsCall16, "__tls_get_addr", 0)));
+            word(JALR_T9, None);
+            word(daddiu(A0, GP, 0), of(if local { MipsLdm } else { MipsGd }));
+            if local {
+                word(lui(AT, 0), of(MipsDtprelHi));
+                word(add(8, AT, AT, V0), None);
+                word(daddiu(V0, AT, 0), of(MipsDtprelLo));
+            }
+            word(mem(LD, GP, SP, 0), None);
+            word(mem(LD, RA, SP, 8), None);
+            word(JR_RA, None);
+            word(daddiu(SP, SP, 16), None);
+        }
+    }
+    CompiledFunction { relocs, ..function(order, name.into(), &words) }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(order: ByteOrder, module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    let needed = tls::needed(module).into_iter();
+    needed.map(|(name, symbol, model)| tls_access(order, &name, &symbol, model)).collect()
 }
 
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),

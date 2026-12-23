@@ -18,7 +18,14 @@
 //!   for the same sources need, and the importer names to the backend the
 //!   functions with variable arguments ryvex-c names, with the same number
 //!   of named arguments: the calls to them are laid out from that table.
-//!   Whether libSystem has each symbol is only known on macOS.
+//!   Whether libSystem has each symbol is only known on macOS;
+//! - thread-local variables (`linked/thread_locals.c`): the objects have the
+//!   sections, the symbols and the relocations those of clang have, and link
+//!   with them by `ld64.lld`. The code of these executables, for both
+//!   architectures, is executed on Linux by a program
+//!   (`linked/macos_threads.c`) that places their segments and gives each
+//!   variable an address for each of its threads; the function of the
+//!   loader of macOS that does it there is not at work here.
 //!
 //! The convention of x86-64 for macOS is the one of Linux, which the tests
 //! of `programs.rs` run. The tests are skipped, with a message, when the
@@ -634,6 +641,118 @@ int main(void) { return steps; }
                     let exe = support::Linked::new(exe);
                     let bound: Vec<&str> = exe.info.undefined().collect();
                     assert!(bound.contains(&"___cxa_atexit") && !bound.contains(&"___dso_handle"), "{what}: {bound:?}");
+                }
+            }
+        }
+    }
+}
+
+/// What an object says of its thread-local variables: their sections, with
+/// their types, alignments and sizes; the symbols there; the relocations of
+/// the words that tell how to reach them; and the kinds of relocations of
+/// the code that names them, by variable.
+fn thread_locals(file: &[u8]) -> Vec<String> {
+    let info = macho::read(file).unwrap();
+    let mut out = vec![];
+    for (i, s) in info.sections.iter().enumerate() {
+        if s.name.starts_with("__thread") {
+            // clang asks no alignment for the words, which it aligns as they
+            // come.
+            let align = if s.name == "__thread_vars" { 8 } else { s.align };
+            out.push(format!("{},{} {:#x} aligned {align} {}", s.segment, s.name, s.flags, s.size));
+            for y in info.symbols.iter().filter(|y| y.section as usize == i + 1 && y.name.starts_with('_')) {
+                // The place of a value among the others is the compiler's.
+                out.push(format!("{} in {} external {}", y.name, s.name, y.is_external()));
+            }
+        }
+        for r in s.relocs.iter().filter(|r| r.external) {
+            let name = &info.symbols[r.symbol as usize].name;
+            // X86_64_RELOC_TLV is ARM64_RELOC_TLVP_LOAD_PAGEOFF12.
+            let code = s.name == "__text"
+                && (r.kind == macho::X86_64_RELOC_TLV
+                    || (info.cputype == macho::CPU_TYPE_ARM64 && r.kind == macho::ARM64_RELOC_TLVP_LOAD_PAGE21));
+            if s.name == "__thread_vars" || code {
+                out.push(format!("{name} from {}: {} {} {}", s.name, r.kind, r.pcrel, r.length));
+            }
+        }
+    }
+    out.sort();
+    // The code names a variable once or many times.
+    out.dedup();
+    out
+}
+
+/// Thread-local variables, defined and reached by both sides: compared with
+/// those of clang, linked with them, and executed on Linux.
+#[test]
+fn thread_local_variables_are_those_of_clang() {
+    if !have("clang") || !support::have_linker() || !have("ld.lld") {
+        return;
+    }
+    let linked = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
+    let path = linked.join("thread_locals.c");
+    let dir = TempDir::new("thread-locals");
+    for (arch, triple, qemu) in
+        [(Arch::Aarch64, "aarch64-linux-gnu", Some(QEMU)), (Arch::X86_64, "x86_64-linux-gnu", None)]
+    {
+        let loader = dir.0.join(format!("loader-{triple}"));
+        let made = Command::new("clang")
+            .arg(format!("--target={triple}"))
+            .args(["-O1", "-ffreestanding", "-nostdlib", "-static", "-fno-stack-protector", "-fuse-ld=lld", "-w"])
+            .arg(linked.join("macos_threads.c"))
+            .arg("-o")
+            .arg(&loader)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let runs = match qemu {
+            Some(qemu) => have(qemu),
+            None => cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        };
+        let execute = |objects: &[Vec<u8>], what: &str| {
+            let exe = ryvex_codegen::ld64::link_executable(arch, objects).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let info = macho::read(&exe).unwrap();
+            assert!(info.undefined().any(|s| s == "__tlv_bootstrap"), "{what}");
+            let file = dir.0.join("program");
+            std::fs::write(&file, exe).unwrap();
+            if !runs {
+                return None;
+            }
+            let mut command = Command::new(qemu.map_or(loader.as_path(), Path::new));
+            command.args(qemu.map(|_| &loader)).stdin(std::fs::File::open(&file).unwrap());
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{what}: {:?}", out.status);
+            Some(String::from_utf8(out.stdout).unwrap())
+        };
+        let sides = [&["-DBARE", "-DSIDE_A"][..], &["-DBARE"]];
+        let by_clang = [0, 1].map(|i| clang(&dir, arch, "side.o", &path, &[&["-O1", "-c"], sides[i]].concat()));
+        let want = execute(&by_clang, "clang");
+        if let Some(want) = &want {
+            assert_eq!(want.lines().collect::<std::collections::HashSet<_>>().len(), 4, "{want}");
+        }
+        for (level, optimize) in [("-O0", false), ("-O2", true)] {
+            let what = format!("{} at {level}", arch.name());
+            // By the importer, then by ryvex-c.
+            for importer in [true, false] {
+                let by_ryvex = [0, 1].map(|i| {
+                    if !importer {
+                        let level = if optimize { ryvex_c::Level::O2 } else { ryvex_c::Level::O0 };
+                        let mut options = ryvex_c::Options::for_target(Target::new(arch, Os::Macos), level);
+                        sides[i].iter().for_each(|d| options.define(&d[2..]));
+                        let c =
+                            ryvex_c::compile_unit(&path, &options).unwrap_or_else(|e| panic!("side {i}, {what}: {e}"));
+                        return ryvex_codegen::write_object(&object(&c.module, &c.variadic, arch)).unwrap();
+                    }
+                    let ir = clang(&dir, arch, "side.ll", &path, &[&[level, "-S", "-emit-llvm"], sides[i]].concat());
+                    let m = imported(&ir, arch, optimize).unwrap_or_else(|e| panic!("side {i}, {what}: {e}"));
+                    ryvex_codegen::write_object(&object(&m.module, &m.variadic, arch)).unwrap()
+                });
+                // ryvex-c gives other names to those of a function.
+                for i in (0..2).filter(|_| importer) {
+                    assert_eq!(thread_locals(&by_ryvex[i]), thread_locals(&by_clang[i]), "side {i}, {what}");
+                }
+                for (a, b) in [(&by_ryvex, &by_clang), (&by_clang, &by_ryvex), (&by_ryvex, &by_ryvex)] {
+                    assert_eq!(execute(&[a[0].clone(), b[1].clone()], &what), want, "{what}");
                 }
             }
         }

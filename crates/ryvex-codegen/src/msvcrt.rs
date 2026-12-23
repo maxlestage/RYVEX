@@ -201,6 +201,8 @@ pub fn link_program(obj: Object, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
     defined.extend(obj.symbols.aliases.iter().map(|a| a.name.as_str()));
     let code = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
     let data = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
+    // The linker defines the index of the thread-local variables.
+    defined.insert(crate::tls::INDEX);
     for symbol in code.chain(data).filter(|s| !defined.contains(s)) {
         let (name, through_address) = match symbol.strip_prefix("__imp_") {
             Some(name) => (name, true),

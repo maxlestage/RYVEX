@@ -459,7 +459,7 @@ pub fn decode_extra(bytes: &[u8]) -> Result<(CompiledFunction, Extra)> {
     let mut relocs = Vec::with_capacity(n);
     for _ in 0..n {
         let offset = u32_of(r)?;
-        let kind = *RelocKind::ALL.get(r.u8()? as usize).ok_or_else(bad)?;
+        let kind = RelocKind::of_index(r.u8()?).ok_or_else(bad)?;
         relocs.push(crate::CodeReloc { offset, kind, symbol: r.str()?, addend: r.int()? });
     }
     let function = CompiledFunction { name, linkage, code, relocs, align, thumb };

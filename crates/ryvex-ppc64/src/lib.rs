@@ -342,7 +342,9 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
     let through = ryvex_codegen::pic::through_got_of(module);
     let defined = ryvex_codegen::weak::defined(module);
     let got = |s: &str| {
-        through(s) || abi == Abi::Elfv1 && !defined.contains(s) && ryvex_codegen::threads::atomic_of_name(s).is_none()
+        let atomic = ryvex_codegen::threads::atomic_of_name(s).is_some();
+        let added = atomic || ryvex_codegen::tls::variable_of(s).is_some();
+        through(s) || abi == Abi::Elfv1 && !defined.contains(s) && !added
     };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
     let (mut functions, unwind): (Vec<_>, Vec<_>) = module
@@ -358,11 +360,13 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
     }
     data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
     // The atomic operations it calls.
-    let mut atomics = helpers::atomics(arch.byte_order(), module);
+    let mut added = helpers::atomics(arch.byte_order(), module);
+    // And the addresses of the thread-local variables it reaches.
+    added.extend(helpers::tls_functions(arch.byte_order(), abi, module));
     if abi == Abi::Elfv1 {
-        data.extend(descriptors(&mut atomics));
+        data.extend(descriptors(&mut added));
     }
-    functions.extend(atomics);
+    functions.extend(added);
     Ok(Object::of(module, arch, ryvex_codegen::Os::Linux, functions, data))
 }
 

@@ -289,6 +289,8 @@ impl Backend for S390x {
         functions.extend(ryvex_codegen::s390x_quad::functions(module));
         // The atomic operations it calls.
         functions.extend(helpers::atomics(module));
+        // And the addresses of the thread-local variables it reaches.
+        functions.extend(helpers::tls_functions(module));
         Ok(Object::of(module, Arch::S390x, ryvex_codegen::Os::Linux, functions, data))
     }
 }

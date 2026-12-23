@@ -67,11 +67,9 @@ typedef int (Shape::*Area)() const;
 
 extern int plain_variable;
 extern const char *const table_of_names[3];
-#ifdef THREADS
 extern thread_local int per_thread;
 inline thread_local int inline_per_thread = 30;
 int bump_threads();
-#endif
 
 int hidden_answer_of_library();
 int guarded_answer();
@@ -101,11 +99,9 @@ PROTECTED int guarded() { return 6; }
 #ifdef LIBRARY
 int plain_variable = 3;
 const char *const table_of_names[3] = {"red", "green", "blue"};
-#ifdef THREADS
 thread_local int per_thread = 20;
 static thread_local int own_per_thread = 1;
 int bump_threads() { return ++per_thread + ++inline_per_thread + ++own_per_thread; }
-#endif
 Shape::~Shape() { shared_total++; }
 Failure::~Failure() {}
 int Square::area() const { return n * n; }
@@ -194,12 +190,10 @@ int main() {
             printf("program: int %d\n", i);
         }
     }
-#ifdef THREADS
     per_thread += 5;
     inline_per_thread += 6;
     int in_library = bump_threads();
     printf("threads %d %d %d\n", in_library, per_thread, inline_per_thread);
-#endif
     try {
         std::string().at(3);
     } catch (const std::out_of_range &) {

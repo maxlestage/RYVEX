@@ -66,6 +66,7 @@ pub fn compile(module: &Module) -> Result<Object> {
     let mut functions = functions;
     functions.extend(crate::helpers::sysv_calls(&module));
     functions.extend(crate::helpers::atomics(&module));
+    functions.extend(crate::helpers::tls_functions_of(&module, crate::helpers::tls_access_macos));
     Ok(Object::of(&module, Arch::X86_64, Os::Macos, functions, data))
 }
 

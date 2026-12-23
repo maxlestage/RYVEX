@@ -28,6 +28,14 @@
 //! out the copies of the weak definitions it does not take, as each symbol
 //! starts a piece of its section. An alias is a second symbol of a place.
 //!
+//! A thread-local variable ([`crate::tls`]) is three words of
+//! `__DATA,__thread_vars`, which its symbol names: the function of the loader
+//! that finds the copy of a thread (`__tlv_bootstrap` until the loader writes
+//! its own), a word for the loader, and the address of the first value of
+//! the variable, `_x$tlv$init`, which is in `__DATA,__thread_data`, or in
+//! `__DATA,__thread_bss` for zeros. The linker keeps the offset of that value
+//! among those of the image.
+//!
 //! The unwinding tables ([`crate::macho_unwind`]) are data objects in the
 //! sections clang writes them to, with the types and attributes it gives
 //! them. The linker reads `__LD,__compact_unwind` entry by entry: the object
@@ -35,8 +43,10 @@
 //! and of their language-specific data are relocations relative to their
 //! sections, as clang writes them.
 
+use crate::tls::{self, Reloc as TlsReloc};
 use crate::{Arch, Error, Object, RelocKind, Result};
-use ryvex_ir::Linkage;
+use ryvex_ir::{Data, Linkage};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -65,6 +75,12 @@ pub const S_COALESCED: u32 = 0xb;
 /// A section of the addresses of the functions the loader calls before
 /// `main` (`__DATA,__mod_init_func`).
 pub const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
+/// The first values of thread-local variables, copied for each thread.
+pub const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
+/// The same for those that are zeros, which the file does not hold.
+pub const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
+/// The three words that tell how to reach each thread-local variable.
+pub const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 /// The section of the addresses of the constructors of a program, as clang
 /// writes it: one address per function, called in their order. Its pieces
 /// carry no symbol.
@@ -111,6 +127,11 @@ pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6;
 /// 4 bytes: the address of the entry of the global offset table of the
 /// symbol, relative to the field, in data.
 pub const ARM64_RELOC_POINTER_TO_GOT: u8 = 7;
+/// `adrp` to the page of the words that tell how to reach a thread-local
+/// variable, or of what holds their address.
+pub const ARM64_RELOC_TLVP_LOAD_PAGE21: u8 = 8;
+/// `ldr` of that address.
+pub const ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u8 = 9;
 /// Carries, in the place of a symbol number, the addend of the relocation
 /// that follows it.
 pub const ARM64_RELOC_ADDEND: u8 = 10;
@@ -124,6 +145,10 @@ pub const X86_64_RELOC_GOT_LOAD: u8 = 3;
 pub const X86_64_RELOC_GOT: u8 = 4;
 /// As [`ARM64_RELOC_SUBTRACTOR`].
 pub const X86_64_RELOC_SUBTRACTOR: u8 = 5;
+
+/// `mov` of the address of the words that tell how to reach a thread-local
+/// variable, relative.
+pub const X86_64_RELOC_TLV: u8 = 9;
 
 /// The name of a symbol of the IR in a Mach-O file: as C compilers write it,
 /// with a leading underscore.
@@ -173,6 +198,9 @@ fn reloc_type(arch: Arch, kind: RelocKind) -> Result<(u8, bool, u8)> {
         (Arch::Aarch64, RelocKind::A64AddLo12) => (ARM64_RELOC_PAGEOFF12, false, 2),
         (Arch::Aarch64, RelocKind::A64GotPage21) => (ARM64_RELOC_GOT_LOAD_PAGE21, true, 2),
         (Arch::Aarch64, RelocKind::A64GotLo12) => (ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, 2),
+        (Arch::Aarch64, RelocKind::Tls(TlsReloc::MacPage21)) => (ARM64_RELOC_TLVP_LOAD_PAGE21, true, 2),
+        (Arch::Aarch64, RelocKind::Tls(TlsReloc::MacPageOff12)) => (ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false, 2),
+        (Arch::X86_64, RelocKind::Tls(TlsReloc::MacTlv)) => (X86_64_RELOC_TLV, true, 2),
         (Arch::X86_64, RelocKind::Abs64) => (X86_64_RELOC_UNSIGNED, false, 3),
         (Arch::X86_64, RelocKind::PcRel32) => (X86_64_RELOC_SIGNED, true, 2),
         (Arch::X86_64, RelocKind::Call32) => (X86_64_RELOC_BRANCH, true, 2),
@@ -186,7 +214,7 @@ fn reloc_type(arch: Arch, kind: RelocKind) -> Result<(u8, bool, u8)> {
 /// Mach-O from its end.
 fn effective_addend(kind: RelocKind, addend: i64) -> i64 {
     match kind {
-        RelocKind::PcRel32 | RelocKind::Call32 | RelocKind::GotPcRel32 => addend + 4,
+        RelocKind::PcRel32 | RelocKind::Call32 | RelocKind::GotPcRel32 | RelocKind::Tls(TlsReloc::MacTlv) => addend + 4,
         _ => addend,
     }
 }
@@ -287,6 +315,9 @@ fn section_flags(segment: &str, name: &str) -> u32 {
         ("__TEXT", "__eh_frame") => S_COALESCED | EH_FRAME_ATTRIBUTES,
         ("__LD", "__compact_unwind") => S_ATTR_DEBUG,
         ("__DATA", "__mod_init_func") => S_MOD_INIT_FUNC_POINTERS,
+        ("__DATA", "__thread_data") => S_THREAD_LOCAL_REGULAR,
+        ("__DATA", "__thread_bss") => S_THREAD_LOCAL_ZEROFILL,
+        ("__DATA", "__thread_vars") => S_THREAD_LOCAL_VARIABLES,
         _ => 0,
     }
 }
@@ -304,6 +335,49 @@ fn read_by_entries(segment: &str, name: &str) -> bool {
     (segment, name) == ("__LD", "__compact_unwind")
 }
 
+/// Whether the file holds no byte of a section of these flags.
+fn only_zeros(flags: u32) -> bool {
+    matches!(flags, S_ZEROFILL | S_THREAD_LOCAL_ZEROFILL)
+}
+
+/// The function of the loader the words of a thread-local variable name.
+const TLV_BOOTSTRAP: &str = "_tlv_bootstrap";
+
+/// The data of a module, each thread-local variable made of its first value
+/// and of the three words that tell how to reach it, which have its name.
+fn with_thread_locals(data: &[Data]) -> Cow<'_, [Data]> {
+    if !data.iter().any(tls::is_variable) {
+        return Cow::Borrowed(data);
+    }
+    let mut out = vec![];
+    for d in data {
+        if !tls::is_variable(d) {
+            out.push(d.clone());
+            continue;
+        }
+        let first = format!("{}$tlv$init", d.name);
+        let word = |offset, symbol: &str| ryvex_ir::Reloc {
+            offset,
+            symbol: symbol.into(),
+            addend: 0,
+            form: ryvex_ir::RelocForm::Abs64,
+        };
+        let words = Data {
+            section: Some("__DATA,__thread_vars".into()),
+            align: 8,
+            bytes: vec![0; 24],
+            zeros: 0,
+            relocs: vec![word(0, TLV_BOOTSTRAP), word(16, &first)],
+            ..d.clone()
+        };
+        let zeros = d.bytes.is_empty() && d.zeros > 0;
+        let section = if zeros { "__DATA,__thread_bss" } else { "__DATA,__thread_data" };
+        out.push(Data { name: first, linkage: Linkage::Local, section: Some(section.into()), ..d.clone() });
+        out.push(words);
+    }
+    Cow::Owned(out)
+}
+
 fn name16(s: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out[..s.len()].copy_from_slice(s.as_bytes());
@@ -314,6 +388,7 @@ fn name16(s: &str) -> [u8; 16] {
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let arch = obj.arch;
     let (cputype, cpusubtype) = cpu(arch)?;
+    let data = with_thread_locals(&obj.data);
     let mut sections = vec![
         Section::new("__text", "__TEXT", S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS),
         Section::new("__data", "__DATA", 0),
@@ -347,8 +422,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         defined.push(Defined { name, linkage, section, offset, size, named: true, inside: false });
     }
     // The sections objects name, in the order they first appear.
-    for d in &obj.data {
+    for d in &*data {
         if let Some((segment, name)) = named_section(d)?
+            && !only_zeros(section_flags(segment, name))
             && !sections.iter().any(|s| s.segment == segment && s.name == name)
         {
             sections.push(Section::new(name, segment, section_flags(segment, name)));
@@ -357,9 +433,15 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     // The zeros no file holds come last in the segment.
     let bss = sections.len();
     sections.push(Section::new("__bss", "__DATA", S_ZEROFILL));
-    for d in &obj.data {
+    sections.push(Section::new("__thread_bss", "__DATA", S_THREAD_LOCAL_ZEROFILL));
+    for d in &*data {
         let named = named_section(d)?;
-        if named.is_none() && d.writable && d.bytes.is_empty() && d.zeros > 0 {
+        let thread = named.is_some_and(|(segment, name)| only_zeros(section_flags(segment, name)));
+        if thread && !d.bytes.is_empty() {
+            return Err(Error(format!("@{}: a value in the section of the zeros of the threads", d.name)));
+        }
+        if thread || (named.is_none() && d.writable && d.bytes.is_empty() && d.zeros > 0) {
+            let bss = if thread { bss + 1 } else { bss };
             let sec = &mut sections[bss];
             let align = d.align.max(1).next_power_of_two();
             sec.align = sec.align.max(align);
@@ -442,7 +524,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         addr = addr.next_multiple_of(s.align as u64);
         s.addr = addr;
         addr += s.size();
-        if s.flags != S_ZEROFILL {
+        if !only_zeros(s.flags) {
             filesize = addr;
         }
     }
@@ -584,9 +666,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                     let field = i32::try_from(addend).map_err(|_| Error(format!("{}: addend too large", r.symbol)))?;
                     s.data[at..at + 4].copy_from_slice(&field.to_le_bytes())
                 }
-                RelocKind::A64GotPage21 | RelocKind::A64GotLo12 | RelocKind::GotPcRel32 => {
+                RelocKind::A64GotPage21 | RelocKind::A64GotLo12 | RelocKind::GotPcRel32 | RelocKind::Tls(_) => {
                     if addend != 0 {
-                        return Err(Error(format!("{}: an address read from the GOT takes no addend", r.symbol)));
+                        return Err(Error(format!("{}: an address the linker keeps takes no addend", r.symbol)));
                     }
                 }
                 _ => {
@@ -636,7 +718,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         out.extend_from_slice(&name16(s.segment));
         u64s(&mut out, &[s.addr, s.size()]);
         let nreloc = tables[k].len() as u32 / 8;
-        let offset = if s.flags == S_ZEROFILL { 0 } else { (contents + s.addr) as u32 };
+        let offset = if only_zeros(s.flags) { 0 } else { (contents + s.addr) as u32 };
         u32s(&mut out, &[offset, s.align.trailing_zeros(), reloffs[k], nreloc, s.flags, 0, 0, 0]);
     }
     // LC_BUILD_VERSION: for macOS, no SDK named, no tool listed.
@@ -648,7 +730,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     debug_assert_eq!(out.len() as u64, contents);
     for &i in &kept {
         let s = &sections[i];
-        if s.flags != S_ZEROFILL {
+        if !only_zeros(s.flags) {
             out.resize((contents + s.addr) as usize, 0);
             out.extend_from_slice(&s.data);
         }

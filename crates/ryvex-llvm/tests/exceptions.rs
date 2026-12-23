@@ -181,12 +181,15 @@ fn coff_unwinding(object: &Path) -> Result<Vec<(String, Option<String>)>, String
 }
 
 /// The functions of an object that the unwinding tables describe: all but
-/// those the backend adds for the atomic operations, which call nothing.
+/// those the backend adds for the atomic operations and for the addresses of
+/// thread-local variables, which no exception crosses.
 /// The index of ARM has an entry for these too, and the code of a function
 /// of ELFv1 has its name after `.L.`.
 fn described(obj: &ryvex_codegen::Object) -> usize {
     let helper = |f: &&ryvex_codegen::CompiledFunction| {
-        obj.arch != Arch::Armv7 && ryvex_codegen::threads::is_helper(f.name.strip_prefix(".L.").unwrap_or(&f.name))
+        let name = f.name.strip_prefix(".L.").unwrap_or(&f.name);
+        let added = ryvex_codegen::threads::is_helper(name) || ryvex_codegen::tls::variable_of(name).is_some();
+        obj.arch != Arch::Armv7 && added
     };
     obj.functions.len() - obj.functions.iter().filter(helper).count()
 }

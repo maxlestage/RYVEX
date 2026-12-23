@@ -2445,7 +2445,9 @@ fn thread_local_variables_of_linux() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/thread_local.c");
     let sides: [&[&str]; 2] = [&["SIDE_A"], &["SIDE_B"]];
     let mut machines = 0;
-    for m in [X86_64, I686, AARCH64, RISCV64, ARMV7] {
+    for m in
+        [X86_64, I686, AARCH64, RISCV64, LOONGARCH64, PPC64LE, PPC64_ELFV1, MIPS64EL, MIPS64, S390X, SPARC64, ARMV7]
+    {
         let Some(clang) = m.tools() else { continue };
         let Some(libc) = m.libc(clang) else { continue };
         let dir = TempDir::new(&format!("tls-{}", m.name()));

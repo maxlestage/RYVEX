@@ -18,11 +18,14 @@
 //! bytes reads the low bytes of its operands and clears the bits above its
 //! result.
 //!
+//! [`tls_access`] is the address of a thread-local variable, in each model of
+//! ELF ([`ryvex_codegen::tls`]).
+//!
 //! The thread pointer is held in the access registers `%a0` (its high 32
 //! bits) and `%a1` (its low ones), as for the threads of the C library.
 
 use ryvex_codegen::threads::{self, CLONE_FLAGS};
-use ryvex_codegen::{CompiledFunction, Error, Result};
+use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result, tls};
 use ryvex_ir::Linkage;
 
 const R0: u8 = 0;
@@ -33,6 +36,7 @@ const R4: u8 = 4;
 const R5: u8 = 5;
 const R6: u8 = 6;
 const R7: u8 = 7;
+const R12: u8 = 12;
 const RA: u8 = 14;
 const SP: u8 = 15;
 
@@ -328,6 +332,95 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
     }
     c.ret();
     Some(function(name, c))
+}
+
+/// The symbol of the global offset table.
+const GOT_SYMBOL: &str = "_GLOBAL_OFFSET_TABLE_";
+
+impl Code {
+    /// The thread pointer in `r`, from the access registers `%a0` and `%a1`.
+    fn thread_pointer(&mut self, r: u8) -> &mut Self {
+        self.rre(0xb24f, r, 0).shift(false, r, r, 0, 32).rre(0xb24f, r, 1)
+    }
+
+    /// An instruction of 6 bytes that names a place relative to itself
+    /// (`larl`, `lgrl`, `brasl`), whose 4 last bytes `at` are left to fill.
+    fn relative(&mut self, op: u8, op2: u8, r1: u8) -> usize {
+        self.0.extend([op, r1 << 4 | op2, 0, 0, 0, 0]);
+        self.0.len() - 4
+    }
+}
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the relocations of clang and the
+/// instructions a linker relaxes: local-exec, an offset added to the thread
+/// pointer; initial-exec, the same read from the global offset table; the
+/// dynamic models, what `__tls_get_offset` gives for the entries of the
+/// table that describe the variable, or the block of its module, whose
+/// offset in the table is in `%r2` and the address of the table in `%r12`.
+/// The offsets are words of 8 bytes after the code, on a multiple of 8.
+pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    use tls::Reloc::*;
+    let mut c = Code::default();
+    let mut relocs: Vec<CodeReloc> = vec![];
+    // The words after the code, and the fields that name them.
+    let mut words: Vec<(usize, tls::Reloc)> = vec![];
+    let reloc = |offset: usize, kind, symbol: &str, addend| CodeReloc {
+        offset: offset as u32,
+        kind,
+        symbol: symbol.into(),
+        addend,
+    };
+    match model {
+        tls::Model::LocalExec => {
+            c.thread_pointer(R2);
+            words.push((c.relative(0xc0, 0x0, R1), S390Le)); // larl %r1
+            c.rxy(0xe3, 0x08, R2, 0, R1, 0); // ag %r2, 0(%r1)
+        }
+        tls::Model::InitialExec => {
+            c.thread_pointer(R2);
+            let at = c.relative(0xc0, 0x0, R1); // larl %r1, symbol@INDNTPOFF
+            relocs.push(reloc(at, RelocKind::Tls(S390Ie), symbol, 2));
+            c.rxy(0xe3, 0x08, R2, 0, R1, 0); // ag %r2, 0(%r1)
+        }
+        tls::Model::GeneralDynamic | tls::Model::LocalDynamic => {
+            let local = model == tls::Model::LocalDynamic;
+            c.rxy(0xeb, 0x24, R12, SP, SP, 96); // stmg %r12, %r15, 96(%r15)
+            c.ri(0xa7, 0xb, SP, -160); // aghi %r15, -160
+            words.push((c.relative(0xc4, 0x8, R2), if local { S390Ldm } else { S390Gd })); // lgrl %r2
+            let at = c.relative(0xc0, 0x0, R12); // larl %r12, the table
+            relocs.push(reloc(at, RelocKind::S390Pc32Dbl, GOT_SYMBOL, 2));
+            let at = c.relative(0xc0, 0x5, RA); // brasl %r14, __tls_get_offset@PLT
+            relocs.push(reloc(at - 2, RelocKind::Tls(if local { S390LdCall } else { S390GdCall }), symbol, 0));
+            relocs.push(reloc(at, RelocKind::S390Plt32Dbl, "__tls_get_offset", 2));
+            if local {
+                words.push((c.relative(0xc0, 0x0, R1), S390Ldo)); // larl %r1
+                c.rxy(0xe3, 0x08, R2, 0, R1, 0); // ag %r2, 0(%r1)
+            }
+            c.thread_pointer(R0).rre(0xb908, R2, R0); // agr %r2, %r0
+            c.rxy(0xeb, 0x04, R12, SP, SP, 160 + 96); // lmg %r12, %r15, 256(%r15)
+        }
+    }
+    c.ret();
+    while !c.0.len().is_multiple_of(8) {
+        c.0.push(0x07); // bcr 0, %r7
+    }
+    for (field, kind) in words {
+        // The distance from the instruction, in halfwords.
+        let (at, from) = (c.0.len(), field - 2);
+        c.0[field..field + 4].copy_from_slice(&(((at - from) / 2) as u32).to_be_bytes());
+        c.0.extend([0; 8]);
+        relocs.push(reloc(at, RelocKind::Tls(kind), symbol, 0));
+    }
+    relocs.sort_by_key(|r| r.offset);
+    CompiledFunction { relocs, ..function(name, c) }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),

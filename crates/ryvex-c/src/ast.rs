@@ -535,12 +535,13 @@ pub struct Unit {
     /// `__emutls_v.NAME`, which a unit that defines the variable defines
     /// with its initial bytes in `__emutls_t.NAME`, as clang does.
     pub emulated_tls: bool,
-    /// The target has the thread-local variables of ELF (Android from API
-    /// level 29 on, see [`ryvex_codegen::Target::elf_tls`]): each is defined
-    /// in `.tdata` or `.tbss` and reached through the function that gives
-    /// its address ([`ryvex_codegen::tls`]), in the model clang chooses.
-    /// On the targets that have neither, `_Thread_local` is read and has
-    /// no effect: the variable is one for the whole program.
+    /// The target has thread-local variables of its own
+    /// ([`ryvex_codegen::Target::native_tls`]: those of ELF, from API level
+    /// 29 on for Android, of Windows and of macOS): each is defined in
+    /// `.tdata` or `.tbss`, which the object writers of the two others put
+    /// where their systems want it, and reached through the function that
+    /// gives its address ([`ryvex_codegen::tls`]), for ELF in the model clang
+    /// chooses. On the targets that have neither, `_Thread_local` is refused.
     pub elf_tls: bool,
     /// The unit names `_Atomic`: its loads and stores carry no type tag
     /// ([`ryvex_ir::TypeTag`]), so that the optimizer keeps in their loops

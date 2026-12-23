@@ -581,7 +581,19 @@ pub fn reloc_name(machine: u16, kind: u32) -> Option<&'static str> {
         ],
         _ => &[],
     };
-    table.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n)
+    let found = table.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n);
+    found.or_else(|| {
+        // The models of thread-local variables, by their own table.
+        let arch = match machine {
+            EM_LOONGARCH => Arch::Loongarch64,
+            EM_PPC64 => Arch::Ppc64,
+            EM_S390 => Arch::S390x,
+            EM_MIPS => Arch::Mips64,
+            EM_SPARCV9 => Arch::Sparc64,
+            _ => return None,
+        };
+        crate::tls::Reloc::ALL.iter().find(|r| r.elf_number(arch) == Some(kind)).map(|r| r.name())
+    })
 }
 
 /// Whether some assembler relocates against the section, in place of a
