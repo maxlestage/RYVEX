@@ -121,6 +121,32 @@ fn tricky_text() {
     assert_eq!(h.value_line(Value(2)), Some(26));
 }
 
+/// The instructions that may have no value, but for those of the text above.
+const WITHOUT_VALUE: &str = r#"fn @f(ptr, i64) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = stacksave
+  debug 0, line 3:7
+  debug 0, v1
+  asm volatile memory "nop; ret" [in r v1] clobber ["rcx"]
+  swiftcall @f(v0, v1)
+  swiftcall_ind v0(v1)
+  stackrestore v2
+  v3:i64 = asm "" [out i64 r, tied 0 v1]
+  ret
+}
+"#;
+
+#[test]
+fn instructions_without_a_value() {
+    let map = check("without a value", WITHOUT_VALUE);
+    let f = &map.functions[0];
+    assert_eq!(f.insts[0].len(), 10);
+    let lines: Vec<_> = (4..10).map(|v| f.value_line(Value(v))).collect();
+    assert_eq!(lines, (6..12).map(Some).collect::<Vec<_>>());
+}
+
 #[test]
 fn mismatch_is_found() {
     let text = "fn @f() -> i64 {\nb0:\n  v0:i64 = iconst 1\n  v1:i64 = add v0, v0\n  ret v1\n}\n";

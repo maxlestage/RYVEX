@@ -260,9 +260,30 @@ fn skip_number(src: &[u8], start: usize) -> usize {
 
 const TERMS: [&str; 7] = ["ret", "jump", "br", "switch", "trap", "invoke", "resume"];
 
-const OPS: [&str; 18] = [
-    "param", "iconst", "fconst", "icmp", "fcmp", "select", "load", "store", "slot", "addr", "call", "call_ind", "phi",
-    "sys", "copy", "result", "retx", "nop",
+const OPS: [&str; 23] = [
+    "param",
+    "iconst",
+    "fconst",
+    "icmp",
+    "fcmp",
+    "select",
+    "load",
+    "store",
+    "slot",
+    "addr",
+    "call",
+    "call_ind",
+    "phi",
+    "sys",
+    "copy",
+    "result",
+    "retx",
+    "nop",
+    "asm",
+    "debug",
+    "stackrestore",
+    "swiftcall",
+    "swiftcall_ind",
 ];
 
 fn is_op(w: &str) -> bool {
