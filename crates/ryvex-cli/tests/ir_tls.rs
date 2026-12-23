@@ -247,3 +247,33 @@ fn thread_locals_on_ppc64_elfv2() {
         assert_eq!(relocations("library.so"), relocations("clang.so"), "{level}");
     }
 }
+
+/// The interpreter has one thread: a thread-local variable is as any other
+/// there, one that the module does not define is refused by its own name.
+#[test]
+fn the_interpreter_has_one_thread() {
+    let dir = TempDir::new("ir-tls-run");
+    let run = |file: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "run", file]).current_dir(&dir.0).output();
+        let out = out.unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let main = "
+define i32 @main() {
+  %p = call ptr @llvm.threadlocal.address.p0(ptr @x)
+  %v = load i32, ptr %p
+  %w = add i32 %v, 2
+  store i32 %w, ptr %p
+  %q = call ptr @llvm.threadlocal.address.p0(ptr @x)
+  %r = load i32, ptr %q
+  ret i32 %r
+}
+declare ptr @llvm.threadlocal.address.p0(ptr)
+";
+    std::fs::write(dir.0.join("here.ll"), format!("@x = thread_local global i32 5{main}")).unwrap();
+    assert_eq!(run("here.ll").0, Some(7), "{}", run("here.ll").1);
+    std::fs::write(dir.0.join("away.ll"), format!("@x = external thread_local global i32{main}")).unwrap();
+    let (code, said) = run("away.ll");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("the thread-local variable @x is not defined") && !said.contains("__ryvex"), "{said}");
+}

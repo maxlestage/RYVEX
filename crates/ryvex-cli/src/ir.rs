@@ -673,7 +673,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let level = take_level(&mut args, ryvex_opt::Level::O0);
             let target = take_target(&mut args)?.unwrap_or_else(|| default_target(&file));
             let arch = target.arch;
-            let m = read_opt_for(&file, target, level)?;
+            let mut m = read_opt_for(&file, target, level)?;
+            ryvex_codegen::tls::in_one_thread(&mut m)?;
             let entry = m.function("main").ok_or("no function @main")?;
             let values: Vec<u64> = args
                 .iter()
@@ -1453,10 +1454,13 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         return Err("ryvex ir bench runs a @main without parameters".into());
     }
     let mut rows: Vec<(String, f64, f64, i64)> = vec![];
+    let mut alone = m.clone();
+    ryvex_codegen::tls::in_one_thread(&mut alone)?;
     let interp: Vec<(f64, i64)> = (0..runs)
         .map(|_| {
             let t = Instant::now();
-            let out = ryvex_ir::interp::run_in(arch.data_layout(), &m, "main", &[], u64::MAX).map_err(|e| e.message)?;
+            let out =
+                ryvex_ir::interp::run_in(arch.data_layout(), &alone, "main", &[], u64::MAX).map_err(|e| e.message)?;
             Ok((t.elapsed().as_secs_f64() * 1e3, out.code))
         })
         .collect::<Result<_, String>>()?;

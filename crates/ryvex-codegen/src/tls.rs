@@ -59,7 +59,7 @@
 
 use crate::Arch;
 use crate::pic::{Model as Code, Position};
-use ryvex_ir::{Data, Inst, Module};
+use ryvex_ir::{Data, Function, Inst, Module, Term, Type};
 
 /// The prefix of the functions that give the address of a thread-local
 /// variable.
@@ -106,6 +106,38 @@ pub fn define(d: Data) -> Result<Data, String> {
     let section = if zeros { ".tbss" } else { ".tdata" };
     let (bytes, size) = if zeros { (vec![], d.size()) } else { (d.bytes, d.zeros) };
     Ok(Data { section: Some(section.into()), writable: true, bytes, zeros: size, ..d })
+}
+
+/// Makes a module whose thread-local variables run in the interpreter, which
+/// has one thread: the functions of [`address_function`] that it calls give
+/// the address of the only copy. A variable that the module does not define
+/// is refused, by the name the program gives it.
+pub fn in_one_thread(m: &mut Module) -> Result<(), String> {
+    let mut called: Vec<String> = vec![];
+    for f in &m.functions {
+        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Call(name, ..) = f.inst(v)
+                && variable_of(name).is_some()
+                && m.function(name).is_none()
+                && !called.contains(name)
+            {
+                called.push(name.clone());
+            }
+        }
+    }
+    for name in called {
+        let variable = variable_of(&name).expect("checked").to_string();
+        if !m.data.iter().any(|d| d.name == variable) && !m.aliases.iter().any(|a| a.name == variable) {
+            return Err(format!("the thread-local variable @{variable} is not defined"));
+        }
+        let mut f = Function::new(name, vec![], Some(Type::Ptr));
+        let b = f.add_block();
+        let address = f.add_inst(Inst::Addr(variable), Some(Type::Ptr));
+        f.block_mut(b).insts.push(address);
+        f.block_mut(b).term = Term::Ret(Some(address));
+        m.functions.push(f);
+    }
+    Ok(())
 }
 
 /// Writes [`Reloc`] and what is known of each of its values: its number in
