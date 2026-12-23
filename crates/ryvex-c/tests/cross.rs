@@ -90,10 +90,15 @@
 //!   `fortify/object_size.c` prints the sizes of objects clang's prints
 //!   (`__builtin_object_size` and `__builtin_dynamic_object_size`).
 //!
+//! - the tables of jumps of a `switch` ([`ryvex_codegen::switches`]) in
+//!   code of a fixed address and in position-independent code, on every
+//!   target: `c/switches.c` at -O0, -O1 and -O2 prints what clang's prints.
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
-use ryvex_codegen::{Backend, Object, elf, linkopt};
+use ryvex_codegen::pic::{self, Model, Position};
+use ryvex_codegen::{Backend, Object, elf, linkopt, thumb};
 use ryvex_ir::{ByteOrder, Linkage, parse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2385,6 +2390,55 @@ fn constructors_of_static_executables(m: Machine) {
         }
     }
     eprintln!("{}: constructors of static executables, {programs} programs of RYVEX as clang's", m.name());
+}
+
+/// The switches of `c/switches.c` (dense or with holes, of 32 and 64 bits,
+/// from any value on, in loops, of 512 cases, in functions longer than what a
+/// branch reaches), in the code of each model: an executable, one of position
+/// and a shared library.
+fn switches_through_tables(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let libc = if m.abi == Abi::Elfv1 {
+        let Some(libc) = m.libc(clang) else { return };
+        Some(libc)
+    } else {
+        None
+    };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/switches.c");
+    let run = |name: &str, object: &[u8]| match &libc {
+        Some(libc) => m.run_with_libc(name, &[object], libc),
+        None => m.run(name, &[&m.system(), object]),
+    };
+    let want = run("switches-cc", &m.by_clang(clang, &source, &[]));
+    assert!(want.0.lines().count() > 10 && want.1 == Some(0), "{}: {want:?}", m.name());
+    for level in [Level::O0, Level::O1, Level::O2] {
+        for model in [Model::Static, Model::Pie, Model::Pic] {
+            let object = pic::with(Position::new(model, []), || {
+                thumb::with(m.flags.contains(&"-mthumb"), || m.by_ryvex(&source, level, &[]))
+            });
+            let got = run(&format!("switches-{level:?}-{model:?}"), &object);
+            assert!(got == want, "{} at {level:?}, {model:?}: {:?} {}", m.name(), got.1, difference(&got.0, &want.0));
+        }
+    }
+}
+
+#[test]
+fn switches_through_tables_on_64_bits() {
+    for m in [X86_64, AARCH64, RISCV64, LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, SPARC64] {
+        switches_through_tables(m);
+    }
+}
+
+#[test]
+fn switches_through_tables_on_32_bits() {
+    for m in [I686, RISCV32, ARMV7, ARMV7_THUMB, ARMV6] {
+        switches_through_tables(m);
+    }
+}
+
+#[test]
+fn switches_through_tables_in_elfv1() {
+    switches_through_tables(PPC64_ELFV1);
 }
 
 #[test]

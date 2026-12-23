@@ -195,11 +195,11 @@
 //! or into the scope of an array of variable length, which clang refuses for
 //! every label the function has. Out of such a scope, the memory of the
 //! array is given back, which GCC and clang do not do. The backends of
-//! x86-64 and AArch64 (but for Windows on ARM64) jump by a table, copied at
-//! the end of each `goto *` when the code before it, which the `goto`s of a
-//! scope share, is short; the others of machine code search the number in a
-//! few comparisons ([`ryvex_codegen::switches`]), and WebAssembly has its
-//! own table.
+//! machine code jump by a table when the labels are enough for it
+//! ([`ryvex_codegen::switches`]), copied at the end of each `goto *` when the
+//! code before it, which the `goto`s of a scope share, is short, and else
+//! search the number in a few comparisons (always for Windows on ARM64);
+//! WebAssembly has its own table.
 //!
 //! A local declared without a value begins again each time the code passes
 //! by its declaration, as C has it: in a loop, or in a function with

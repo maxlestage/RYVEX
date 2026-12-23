@@ -1,6 +1,7 @@
 /* Switches of every shape: dense ones, with holes, far from 0, spread out,
-   on 64 bits, at both ends of their type, with ranges, and one in a loop
-   that each case comes back to. Each is asked every value around its cases.
+   on 64 bits, at both ends of their type, with ranges, several in one
+   function, very large ones, and some in a loop that each case comes back
+   to. Each is asked every value around its cases.
    Needs no C library. */
 #include "free.h"
 
@@ -183,6 +184,127 @@ static int nested(const unsigned char *p) {
         }
 }
 
+/* Cases of 64 bits: over 2^32, below 0, and to the last of the values. */
+NOINLINE static int wide_far(unsigned long long x) {
+    switch (x) {
+    case 0xfffffffdull: return 1;
+    case 0xfffffffeull: return 2;
+    case 0xffffffffull: return 3;
+    case 0x100000000ull: return 4;
+    case 0x100000001ull: return 5;
+    case 0x100000003ull: return 6;
+    case 0x100000005ull: return 7;
+    }
+    return 0;
+}
+
+NOINLINE static int wide_ends(long long x) {
+    switch (x) {
+    case -6: return 1;
+    case -5: return 2;
+    case -4: return 3;
+    case -3: return 4;
+    case -2: return 5;
+    case -1: return 6;
+    case 0x7ffffffffffffffall: return 7;
+    case 0x7ffffffffffffffbll: return 8;
+    case 0x7ffffffffffffffcll: return 9;
+    case 0x7ffffffffffffffdll: return 10;
+    case 0x7ffffffffffffffell: return 11;
+    case 0x7fffffffffffffffll: return 12;
+    }
+    return 0;
+}
+
+/* Over the greatest of the signed integers of 32 bits. */
+NOINLINE static int over_the_top(unsigned x) {
+    switch (x) {
+    case 0x7ffffffcu: return 1;
+    case 0x7ffffffdu: return 2;
+    case 0x7ffffffeu: return 3;
+    case 0x7fffffffu: return 4;
+    case 0x80000000u: return 5;
+    case 0x80000001u: return 6;
+    case 0x80000003u: return 7;
+    }
+    return 0;
+}
+
+NOINLINE static int halves(short x) {
+    switch (x) {
+    case -32768: return 1;
+    case -32767: return 2;
+    case -32766: return 3;
+    case -32765: return 4;
+    case -32764: return 5;
+    case 32763: return 6;
+    case 32764: return 7;
+    case 32765: return 8;
+    case 32766: return 9;
+    case 32767: return 10;
+    }
+    return 0;
+}
+
+/* Several in one function, one in another. */
+NOINLINE static int several(int x, int y) {
+    int r = 1;
+    switch (x) {
+    case 1: r = 7; break;
+    case 2: r = 9; break;
+    case 3: r = 2; break;
+    case 4:
+        switch (y) {
+        case 10: r = 3; break;
+        case 11: r = 5; break;
+        case 12: r = 8; break;
+        case 13: r = 1; break;
+        case 15: r = 6; break;
+        case 16: return 77;
+        }
+        break;
+    case 5: r = 4; break;
+    case 6: r = 0; break;
+    }
+    switch (y + r) {
+    case 12: return r * 3;
+    case 13: return r - 100;
+    case 14: return r ^ 55;
+    case 15: r += 1000; /* fall through */
+    case 16: return r + 1;
+    case 17: return r << 4;
+    default: return r + 5000;
+    }
+}
+
+/* A table of a thousand entries, and more, with holes. */
+#define EACH4(m, n) m(n) m(n + 1) m(n + 2) m(n + 3)
+#define EACH16(m, n) EACH4(m, n) EACH4(m, n + 4) EACH4(m, n + 8) EACH4(m, n + 12)
+#define EACH64(m, n) EACH16(m, n) EACH16(m, n + 16) EACH16(m, n + 32) EACH16(m, n + 48)
+#define EACH256(m, n) EACH64(m, n) EACH64(m, n + 64) EACH64(m, n + 128) EACH64(m, n + 192)
+#define SMALL(n) case 3 * (n) - 500: return (n) * 7 ^ x;
+NOINLINE static int large(int x) {
+    switch (x) { EACH256(SMALL, 0) EACH256(SMALL, 256) }
+    return x ^ 1;
+}
+
+/* A function longer than the branches of many processors reach, in a loop
+   that comes back from each case. */
+#define MIX(k) h = (h ^ (h >> 13)) * 0x5bd1e995u + (k) * 77u;
+#define LONG(n) case (n): MIX(n) MIX(n + 1) MIX(n + 2) MIX(n + 3) MIX(n + 4) MIX(n + 5) MIX(n + 6) MIX(n + 7) break;
+NOINLINE static unsigned far_apart(unsigned h, int turns) {
+    while (turns-- > 0) {
+        switch (h % 263) {
+            EACH256(LONG, 0)
+        case 257: h += 5; continue;
+        case 260: return h;
+        default: h ^= 0x9e3779b9u;
+        }
+        h += h << 3;
+    }
+    return h;
+}
+
 int main(void) {
     for (int i = -20; i < 20; i++) add(dense(i));
     add(dense(1 << 30));
@@ -222,6 +344,21 @@ int main(void) {
         add(nested(program));
     }
     show("nested");
+    for (int d = -5; d < 12; d++) add(wide_far(0xfffffffdull + d)), add(wide_far(d)), add(wide_far((3ull << 32) + d));
+    show("wide_far");
+    for (int d = -12; d < 12; d++) add(wide_ends(d)), add(wide_ends(0x7fffffffffffffffll ^ (d & 15))), add(wide_ends((1ll << 32) + d));
+    show("wide_ends");
+    for (int d = -9; d < 9; d++) add(over_the_top(0x80000000u + d)), add(over_the_top(d));
+    show("over_the_top");
+    for (int i = -32768; i < 32768; i++) if (i < -32700 || (i > -40 && i < 40) || i > 32700) add(halves((short)i));
+    show("halves");
+    for (int i = -2; i < 9; i++) for (int j = 0; j < 24; j++) add(several(i, j));
+    show("several");
+    for (int i = -520; i < 1060; i++) add(large(i));
+    add(large(2147483647)), add(large(-2147483647 - 1));
+    show("large");
+    for (unsigned i = 0; i < 40; i++) add((int)far_apart(i * 2654435761u, 300));
+    show("far_apart");
     flush();
     return 0;
 }
