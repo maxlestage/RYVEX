@@ -47,6 +47,9 @@ struct Mem {
     seg: Option<u8>,
     base: Base,
     index: Option<(u8, u8)>,
+    /// The index is a register of vectors, of this class: the instructions
+    /// that gather take no other address, and nothing else takes it.
+    lanes: Option<Class>,
     disp: Expr,
     /// The bytes `dword ptr` says.
     size: Option<u8>,
@@ -406,7 +409,7 @@ impl X86 {
             None => (rest, None),
         };
         let disp = if disp.trim().is_empty() { Expr::default() } else { src.expr(disp)? };
-        let mut mem = Mem { seg, base: Base::None, index: None, disp, size: None, addr32: false };
+        let mut mem = Mem { seg, base: Base::None, index: None, lanes: None, disp, size: None, addr32: false };
         if let Some(inner) = inner {
             let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
             if parts.len() > 3 {
@@ -443,8 +446,15 @@ impl X86 {
             };
         }
         if let Some(i) = index {
-            let Some(Reg { class: class @ (Class::Q | Class::D), n }) = self.register(i) else {
-                return Err(format!("an address indexed by {i}"));
+            let (class, n) = match self.register(i) {
+                Some(Reg { class: class @ (Class::X | Class::Y), n }) if [1, 2, 4, 8].contains(&scale) => {
+                    mem.lanes = Some(class);
+                    mem.index = Some((n, scale as u8));
+                    mem.addr32 = self.long && classes.first() == Some(&Class::D);
+                    return Ok(());
+                }
+                Some(Reg { class: class @ (Class::Q | Class::D), n }) => (class, n),
+                _ => return Err(format!("an address indexed by {i}")),
             };
             if n == 4 || ![1, 2, 4, 8].contains(&scale) {
                 return Err(format!("an address indexed by {i} * {scale}"));
@@ -495,7 +505,7 @@ impl X86 {
         let Some(open) = rest.find('[') else {
             if size.is_some() || seg.is_some() {
                 let disp = src.expr(rest)?;
-                return Ok(Op::Mem(Mem { seg, base: Base::None, index: None, disp, size, addr32: false }));
+                return Ok(Op::Mem(Mem { seg, base: Base::None, index: None, lanes: None, disp, size, addr32: false }));
             }
             if let Some(sym) = lower.strip_prefix("offset ") {
                 return Ok(Op::Imm(src.expr(&text[text.len() - sym.len()..])?));
@@ -561,7 +571,7 @@ impl X86 {
             std::mem::swap(&mut base, &mut index);
         }
         let disp = if disp.is_empty() { Expr::default() } else { src.expr(&disp)? };
-        let mut mem = Mem { seg, base: Base::None, index: None, disp, size, addr32: false };
+        let mut mem = Mem { seg, base: Base::None, index: None, lanes: None, disp, size, addr32: false };
         self.address(&mut mem, base.as_deref(), index.as_deref(), scale)?;
         Ok(Op::Mem(mem))
     }
@@ -575,6 +585,8 @@ struct Writer {
     /// The prefixes of the same statement, that go after those of the
     /// address and of the size.
     prefixes: Vec<u8>,
+    /// The instruction takes an address with a vector of indices.
+    gathers: bool,
 }
 
 fn segment_prefix(n: u8) -> u8 {
@@ -606,7 +618,7 @@ impl Writer {
         let (b, x) = match rm {
             Op::Reg(r) => (r.n >> 3, 0),
             Op::Mem(m) => {
-                self.memory_prefixes(m);
+                self.memory_prefixes(m)?;
                 (if let Base::Reg(b) = m.base { b >> 3 } else { 0 }, m.index.map_or(0, |i| i.0 >> 3))
             }
             _ => return Err("an operand that is neither a register nor memory".into()),
@@ -642,13 +654,17 @@ impl Writer {
         self.bytes.append(&mut self.prefixes);
     }
 
-    fn memory_prefixes(&mut self, m: &Mem) {
+    fn memory_prefixes(&mut self, m: &Mem) -> Result<()> {
+        if m.lanes.is_some() && !self.gathers {
+            return wrong();
+        }
         if let Some(s) = m.seg {
             self.bytes.push(segment_prefix(s));
         }
         if m.addr32 {
             self.bytes.push(0x67);
         }
+        Ok(())
     }
 
     fn modrm(&mut self, reg: u8, rm: &Op, after: u8) -> Result<()> {
@@ -715,7 +731,7 @@ impl Writer {
         let (b, x) = match rm {
             Op::Reg(r) => (r.n >> 3, 0),
             Op::Mem(m) => {
-                self.memory_prefixes(m);
+                self.memory_prefixes(m)?;
                 (if let Base::Reg(b) = m.base { b >> 3 } else { 0 }, m.index.map_or(0, |i| i.0 >> 3))
             }
             _ => return Err("an operand that is neither a register nor memory".into()),
@@ -1381,7 +1397,7 @@ impl X86 {
             (Op::Reg(r), Op::Mem(m)) | (Op::Mem(m), Op::Reg(r))
                 if !self.long && r.n == 0 && r.class != Class::H && m.base == Base::None && m.index.is_none() =>
             {
-                w.memory_prefixes(m);
+                w.memory_prefixes(m)?;
                 let store = is_mem(dst) as u8 * 2;
                 self.no_modrm(sized(MAP0, 0xa0 + store, s), 0, Some((&m.disp, 4)), w)
             }
@@ -1605,7 +1621,7 @@ impl X86 {
                 // Intel: a symbol alone is where a jump goes, or memory.
                 Op::Label(e) if !jumps => {
                     let base = if self.long { Base::Rip } else { Base::None };
-                    Op::Mem(Mem { seg: None, base, index: None, disp: e, size: None, addr32: false })
+                    Op::Mem(Mem { seg: None, base, index: None, lanes: None, disp: e, size: None, addr32: false })
                 }
                 Op::Imm(e) if jumps => Op::Label(e),
                 op => op,
@@ -1651,7 +1667,7 @@ impl X86 {
         if (first.contains(&0xf0) || prefixes.contains(&0xf0)) && !locks {
             return Err("lock before an instruction that writes no memory".into());
         }
-        let mut w = Writer { long: self.long, bytes: vec![], fixes: vec![], prefixes };
+        let mut w = Writer { long: self.long, bytes: vec![], fixes: vec![], prefixes, gathers: false };
         let item = self.encode(&name, suffix, &ops, &mut w)?;
         // An instruction whose bytes are written one by one: its prefixes
         // before them.

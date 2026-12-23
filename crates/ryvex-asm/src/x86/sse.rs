@@ -2,7 +2,7 @@
 //! `xmm` registers (and the older `mm`), and their forms of AVX with a `v`
 //! before the name, on `xmm` and `ymm`. Not those of AVX-512.
 
-use super::{Class, Code, MAP1, MAP2, MAP3, Op, Reg, Size, Writer, byte, general, is_mem, wrong};
+use super::{Class, Code, MAP1, MAP2, MAP3, Mem, Op, Reg, Size, Writer, byte, general, is_mem, wrong};
 use crate::source::{Expr, Result};
 
 /// What an instruction does with its operands.
@@ -19,6 +19,9 @@ enum Kind {
     TwoImm,
     TwoImmMm,
     OneImm,
+    /// `op dst, src` whose lanes are wider than those of the source, an
+    /// `xmm` also when the destination is a `ymm`.
+    Widen,
     /// Not in AVX.
     Old,
     OldImm,
@@ -177,22 +180,22 @@ const TABLE: &[Row] = &[
     ("blendvps", P66, MAP2, 0x14, OldXmm0),
     ("blendvpd", P66, MAP2, 0x15, OldXmm0),
     ("ptest", P66, MAP2, 0x17, One),
-    ("pmovsxbw", P66, MAP2, 0x20, Old),
-    ("pmovsxbd", P66, MAP2, 0x21, Old),
-    ("pmovsxbq", P66, MAP2, 0x22, Old),
-    ("pmovsxwd", P66, MAP2, 0x23, Old),
-    ("pmovsxwq", P66, MAP2, 0x24, Old),
-    ("pmovsxdq", P66, MAP2, 0x25, Old),
+    ("pmovsxbw", P66, MAP2, 0x20, Widen),
+    ("pmovsxbd", P66, MAP2, 0x21, Widen),
+    ("pmovsxbq", P66, MAP2, 0x22, Widen),
+    ("pmovsxwd", P66, MAP2, 0x23, Widen),
+    ("pmovsxwq", P66, MAP2, 0x24, Widen),
+    ("pmovsxdq", P66, MAP2, 0x25, Widen),
     ("pmuldq", P66, MAP2, 0x28, Two),
     ("pcmpeqq", P66, MAP2, 0x29, Two),
     ("movntdqa", P66, MAP2, 0x2a, Load),
     ("packusdw", P66, MAP2, 0x2b, Two),
-    ("pmovzxbw", P66, MAP2, 0x30, Old),
-    ("pmovzxbd", P66, MAP2, 0x31, Old),
-    ("pmovzxbq", P66, MAP2, 0x32, Old),
-    ("pmovzxwd", P66, MAP2, 0x33, Old),
-    ("pmovzxwq", P66, MAP2, 0x34, Old),
-    ("pmovzxdq", P66, MAP2, 0x35, Old),
+    ("pmovzxbw", P66, MAP2, 0x30, Widen),
+    ("pmovzxbd", P66, MAP2, 0x31, Widen),
+    ("pmovzxbq", P66, MAP2, 0x32, Widen),
+    ("pmovzxwd", P66, MAP2, 0x33, Widen),
+    ("pmovzxwq", P66, MAP2, 0x34, Widen),
+    ("pmovzxdq", P66, MAP2, 0x35, Widen),
     ("pcmpgtq", P66, MAP2, 0x37, Two),
     ("pminsb", P66, MAP2, 0x38, Two),
     ("pminsd", P66, MAP2, 0x39, Two),
@@ -280,13 +283,56 @@ const SHIFTS: [(&str, u8, u8, u8); 10] = [
 
 /// Those of AVX alone, `66` prefixed, of three operands of one class: the
 /// opcode after `0F 38`, REX.W.
-const AVX3: [(&str, u8, bool); 6] = [
+const AVX3: [(&str, u8, bool); 9] = [
     ("vpsrlvd", 0x45, false),
     ("vpsrlvq", 0x45, true),
     ("vpsravd", 0x46, false),
     ("vpsllvd", 0x47, false),
     ("vpsllvq", 0x47, true),
     ("vpermd", 0x36, false),
+    ("vpermps", 0x16, false),
+    ("vpermilps", 0x0c, false),
+    ("vpermilpd", 0x0d, false),
+];
+
+/// Loads and stores of the lanes that a mask chooses: the opcodes after
+/// `0F 38` of the load and of the store, REX.W.
+const MASKED: [(&str, u8, u8, bool); 4] = [
+    ("vmaskmovps", 0x2c, 0x2e, false),
+    ("vmaskmovpd", 0x2d, 0x2f, false),
+    ("vpmaskmovd", 0x8c, 0x8e, false),
+    ("vpmaskmovq", 0x8c, 0x8e, true),
+];
+
+/// Loads of a lane for each index of a vector: the opcode after `0F 38`,
+/// REX.W, and the bytes of an index and of a lane.
+const GATHERS: [(&str, u8, bool, u8, u8); 8] = [
+    ("vpgatherdd", 0x90, false, 4, 4),
+    ("vpgatherdq", 0x90, true, 4, 8),
+    ("vpgatherqd", 0x91, false, 8, 4),
+    ("vpgatherqq", 0x91, true, 8, 8),
+    ("vgatherdps", 0x92, false, 4, 4),
+    ("vgatherdpd", 0x92, true, 4, 8),
+    ("vgatherqps", 0x93, false, 8, 4),
+    ("vgatherqpd", 0x93, true, 8, 8),
+];
+
+/// Choices of the lanes of two vectors by a third, of four operands: the
+/// opcode after `0F 3A`.
+const CHOICES: [(&str, u8); 3] = [("vblendvps", 0x4a), ("vblendvpd", 0x4b), ("vpblendvb", 0x4c)];
+
+/// The other names of AVX alone, with a form of their own in [`encode`].
+const AVX_ONLY: [&str; 10] = [
+    "vpermq",
+    "vpermpd",
+    "vpblendd",
+    "vbroadcasti128",
+    "vbroadcastf128",
+    "vbroadcastsd",
+    "vtestps",
+    "vtestpd",
+    "vcvtph2ps",
+    "vcvtps2ph",
 ];
 
 /// Copies of one element to every lane.
@@ -349,10 +395,11 @@ fn comparison(name: &str) -> Option<(u8, String)> {
     ["ps", "pd", "ss", "sd"].contains(&kind).then(|| (n as u8, format!("cmp{kind}")))
 }
 
-/// `vfmadd231pd`: the opcode and REX.W.
-fn fused(name: &str) -> Option<(u8, bool)> {
+/// `vfmadd231pd`: the opcode, REX.W and whether it is of one lane.
+fn fused(name: &str) -> Option<(u8, bool, bool)> {
     let rest = name.strip_prefix("vf")?;
-    let kinds = [("madd", 0x98), ("msub", 0x9a), ("nmadd", 0x9c), ("nmsub", 0x9e)];
+    let both = [("maddsub", 0x96), ("msubadd", 0x97)];
+    let kinds = [both[0], both[1], ("madd", 0x98), ("msub", 0x9a), ("nmadd", 0x9c), ("nmsub", 0x9e)];
     let (rest, base) = kinds.iter().find_map(|(k, b)| rest.strip_prefix(k).map(|r| (r, *b)))?;
     let (order, kind) = rest.split_at_checked(3)?;
     let order = match order {
@@ -368,7 +415,10 @@ fn fused(name: &str) -> Option<(u8, bool)> {
         "sd" => (1, true),
         _ => return None,
     };
-    Some((base + order + scalar, wide))
+    if scalar == 1 && both.iter().any(|b| b.1 == base) {
+        return None;
+    }
+    Some((base + order + scalar, wide, scalar == 1))
 }
 
 pub fn known(name: &str) -> bool {
@@ -381,9 +431,20 @@ pub fn known(name: &str) -> bool {
     plain(name)
         || AVX3.iter().any(|a| a.0 == name)
         || BROADCASTS.iter().any(|a| a.0 == name)
-        || matches!(name, "vpermq" | "vpermpd" | "vpblendd" | "vbroadcasti128" | "vbroadcastf128" | "vbroadcastsd")
+        || MASKED.iter().any(|a| a.0 == name)
+        || GATHERS.iter().any(|a| a.0 == name)
+        || CHOICES.iter().any(|a| a.0 == name)
+        || AVX_ONLY.contains(&name)
+        || of_ymm(name).is_some()
         || fused(name).is_some()
         || name.strip_prefix('v').is_some_and(plain)
+}
+
+/// `vcvtpd2psy`: the conversions to lanes half as wide, whose source in
+/// memory has the size that a letter says, `x` or `y`.
+fn of_ymm(name: &str) -> Option<(&str, bool)> {
+    let base = name.strip_suffix(['x', 'y'])?;
+    ["vcvtpd2ps", "vcvtpd2dq", "vcvttpd2dq"].contains(&base).then_some((base, name.ends_with('y')))
 }
 
 /// Whether the syntax of AT&T may say the size of its general register with
@@ -455,11 +516,14 @@ fn memory_size(name: &str, whole: u8) -> u8 {
         "pextrq" | "pinsrq" | "pbroadcastq" | "movq" | "movntq" | "cvtsd2si" | "cvttsd2si" => 8,
         "movlps" | "movlpd" | "movhps" | "movhpd" => 8,
         "cvtps2pd" | "cvtdq2pd" | "movddup" if whole == 16 => 8,
+        "cvtps2pd" | "cvtdq2pd" => 16,
+        "cvtph2ps" | "cvtps2ph" => whole / 2,
+        _ if GATHERS.iter().any(|g| g.0[1..] == *name) => GATHERS.iter().find(|g| g.0[1..] == *name).map_or(0, |g| g.4),
         "inserti128" | "insertf128" | "extracti128" | "extractf128" | "broadcasti128" | "broadcastf128" => 16,
         _ if name.starts_with("pmovsx") || name.starts_with("pmovzx") => match &name[6..] {
-            "bq" => 2,
-            "bd" | "wq" => 4,
-            _ => 8,
+            "bq" => whole / 8,
+            "bd" | "wq" => whole / 4,
+            _ => whole / 2,
         },
         _ if name.ends_with("ss") => 4,
         _ if name.ends_with("sd") => 8,
@@ -475,24 +539,28 @@ pub fn encode(name: &str, suffix: Option<Size>, ops: &[Op], w: &mut Writer) -> R
     });
     let expected = memory_size(name, whole.max().unwrap_or(16));
     // The number of `cvtsi2sd` has the size that is said.
-    if !name.contains("cvtsi2") && ops.iter().any(|o| matches!(o, Op::Mem(m) if m.size.is_some_and(|s| s != expected)))
+    if !name.contains("cvtsi2")
+        && !name.contains("pd2")
+        && ops.iter().any(|o| matches!(o, Op::Mem(m) if m.size.is_some_and(|s| s != expected)))
     {
         return wrong();
     }
-    if let Some((op, wide)) = fused(name) {
+    if let Some((op, wide, scalar)) = fused(name) {
         let [d, a, b] = ops else { return wrong() };
         let class = one_class(&[d, a, b])?;
         let (Some(d), Some(a)) = (vector(d), vector(a)) else { return wrong() };
-        if class == Class::Mm || op & 1 == 1 && class == Class::Y {
+        if class == Class::Mm || scalar && class == Class::Y {
             return wrong();
         }
         return w.vex(Code { prefix: P66, map: MAP2, op, w: wide }, class == Class::Y, d.n, Some(a.n), b, None);
     }
-    if let Some(&(_, op, wide)) = AVX3.iter().find(|a| a.0 == name) {
+    if let Some(&(_, op, wide)) = AVX3.iter().find(|a| a.0 == name)
+        && !matches!(ops, [_, _, Op::Imm(_)])
+    {
         let [d, a, b] = ops else { return wrong() };
         let class = one_class(&[d, a, b])?;
         let (Some(d), Some(a)) = (vector(d), vector(a)) else { return wrong() };
-        if class == Class::Mm || name == "vpermd" && class != Class::Y {
+        if class == Class::Mm || matches!(name, "vpermd" | "vpermps") && class != Class::Y {
             return wrong();
         }
         return w.vex(Code { prefix: P66, map: MAP2, op, w: wide }, class == Class::Y, d.n, Some(a.n), b, None);
@@ -512,7 +580,100 @@ pub fn encode(name: &str, suffix: Option<Size>, ops: &[Op], w: &mut Writer) -> R
         }
         return w.vex(Code { prefix: P66, map: MAP2, op, w: false }, y, d.n, None, src, None);
     }
+    let avx2 = |op, w| Code { prefix: P66, map: MAP2, op, w };
+    if let Some(&(_, load, store, wide)) = MASKED.iter().find(|a| a.0 == name) {
+        let (op, value, mask, place) = match ops {
+            [Op::Reg(d), Op::Reg(m), p @ Op::Mem(_)] => (load, d, m, p),
+            [p @ Op::Mem(_), Op::Reg(m), Op::Reg(s)] => (store, s, m, p),
+            _ => return wrong(),
+        };
+        if value.class != mask.class || !matches!(value.class, Class::X | Class::Y) {
+            return wrong();
+        }
+        return w.vex(avx2(op, wide), value.class == Class::Y, value.n, Some(mask.n), place, None);
+    }
+    if let Some(&(_, op, wide, index, lane)) = GATHERS.iter().find(|a| a.0 == name) {
+        let [Op::Reg(d), place @ Op::Mem(m), Op::Reg(mask)] = ops else { return wrong() };
+        // As many lanes as the smaller of the two vectors has.
+        let bytes = |c: Class| if c == Class::Y { 32 } else { 16 };
+        let Some(lanes) = m.lanes else { return wrong() };
+        let fits = match index.cmp(&lane) {
+            std::cmp::Ordering::Equal => d.class == lanes,
+            std::cmp::Ordering::Less => lanes == Class::X,
+            std::cmp::Ordering::Greater => d.class == Class::X,
+        };
+        if !fits || d.class != mask.class || !matches!(d.class, Class::X | Class::Y) {
+            return wrong();
+        }
+        w.gathers = true;
+        let y = bytes(d.class).max(bytes(lanes)) == 32;
+        return w.vex(avx2(op, wide), y, d.n, Some(mask.n), place, None);
+    }
+    if let Some(&(_, op)) = CHOICES.iter().find(|a| a.0 == name) {
+        let [d, a, b, Op::Reg(mask)] = ops else { return wrong() };
+        let class = one_class(&[d, a, b])?;
+        let (Some(d), Some(a)) = (vector(d), vector(a)) else { return wrong() };
+        if class == Class::Mm || mask.class != class {
+            return wrong();
+        }
+        let c = Code { prefix: P66, map: MAP3, op, w: false };
+        let register = Expr::number(i64::from(mask.n) << 4);
+        return w.vex(c, class == Class::Y, d.n, Some(a.n), b, Some((&register, 1)));
+    }
+    if let Some((base, y)) = of_ymm(name) {
+        let [Op::Reg(Reg { class: Class::X, n }), src] = ops else { return wrong() };
+        if !is_mem(src) && vector(src).map(|r| r.class) != Some(if y { Class::Y } else { Class::X }) {
+            return wrong();
+        }
+        let r = row(&base[1..]).expect("a row");
+        return w.vex(Code { prefix: r.1, map: r.2, op: r.3, w: false }, y, *n, None, src, None);
+    }
     match (name, ops) {
+        ("vpermilps" | "vpermilpd", [d, src, Op::Imm(e)]) => {
+            let class = one_class(&[d, src])?;
+            let Some(d) = vector(d).filter(|d| d.class != Class::Mm) else { return wrong() };
+            let c = Code { prefix: P66, map: MAP3, op: if name == "vpermilps" { 4 } else { 5 }, w: false };
+            return w.vex(c, class == Class::Y, d.n, None, src, Some((byte(e)?, 1)));
+        }
+        ("vtestps" | "vtestpd", [d, src]) => {
+            let class = one_class(&[d, src])?;
+            let Some(d) = vector(d).filter(|d| d.class != Class::Mm) else { return wrong() };
+            let c = avx2(if name == "vtestps" { 0x0e } else { 0x0f }, false);
+            return w.vex(c, class == Class::Y, d.n, None, src, None);
+        }
+        ("vcvtph2ps", [Op::Reg(d), src])
+            if matches!(d.class, Class::X | Class::Y) && (is_mem(src) || xmm(src).is_ok()) =>
+        {
+            return w.vex(avx2(0x13, false), d.class == Class::Y, d.n, None, src, None);
+        }
+        ("vcvtps2ph", [dst, Op::Reg(s), Op::Imm(e)])
+            if matches!(s.class, Class::X | Class::Y) && (is_mem(dst) || xmm(dst).is_ok()) =>
+        {
+            let c = Code { prefix: P66, map: MAP3, op: 0x1d, w: false };
+            return w.vex(c, s.class == Class::Y, s.n, None, dst, Some((byte(e)?, 1)));
+        }
+        // From an `xmm` to a `ymm`, and the other way.
+        ("vcvtps2pd" | "vcvtdq2pd", [Op::Reg(Reg { class: Class::Y, n }), src]) => {
+            if !is_mem(src) {
+                xmm(src)?;
+            }
+            let r = row(&name[1..]).expect("a row");
+            return w.vex(Code { prefix: r.1, map: r.2, op: r.3, w: false }, true, *n, None, src, None);
+        }
+        (
+            "vcvtpd2ps" | "vcvtpd2dq" | "vcvttpd2dq",
+            [Op::Reg(Reg { class: Class::X, n }), src @ Op::Reg(Reg { class: Class::Y, .. })],
+        ) => {
+            let r = row(&name[1..]).expect("a row");
+            return w.vex(Code { prefix: r.1, map: r.2, op: r.3, w: false }, true, *n, None, src, None);
+        }
+        (
+            "vcvtpd2ps" | "vcvtpd2dq" | "vcvttpd2dq",
+            [Op::Reg(Reg { class: Class::X, n }), src @ Op::Mem(Mem { size: Some(size @ (16 | 32)), .. })],
+        ) => {
+            let r = row(&name[1..]).expect("a row");
+            return w.vex(Code { prefix: r.1, map: r.2, op: r.3, w: false }, *size == 32, *n, None, src, None);
+        }
         ("vpermq" | "vpermpd", [Op::Reg(Reg { class: Class::Y, n }), src, Op::Imm(e)]) => {
             if !(is_mem(src) || vector(src).is_some_and(|r| r.class == Class::Y)) {
                 return wrong();
@@ -584,6 +745,12 @@ fn table(r: &Row, avx: bool, ops: &[Op], w: &mut Writer) -> Result<()> {
         }
         _ => (ops, None),
     };
+    if let (Widen, true, [Op::Reg(d), src]) = (kind, avx, ops) {
+        if !matches!(d.class, Class::X | Class::Y) || !(is_mem(src) || xmm(src).is_ok()) {
+            return wrong();
+        }
+        return w.vex(c, d.class == Class::Y, d.n, None, src, None);
+    }
     let class = one_class(&ops.iter().collect::<Vec<_>>())?;
     let y = class == Class::Y;
     if y && (!avx || !has_ymm(name)) {
@@ -604,11 +771,10 @@ fn table(r: &Row, avx: bool, ops: &[Op], w: &mut Writer) -> Result<()> {
     match (kind, ops) {
         (Two | TwoMm | TwoImm | TwoImmMm, [Op::Reg(d), Op::Reg(a), b]) if avx => w.vex(c, y, d.n, Some(a.n), b, imm),
         (One | OneMm | OneImm, [Op::Reg(d), src]) if avx => w.vex(c, y, d.n, None, src, imm),
-        (Two | TwoMm | TwoImm | TwoImmMm | One | OneMm | OneImm | Old | OldImm | OldXmm0, [Op::Reg(d), src])
-            if !avx =>
-        {
-            w.write(c, d.n, src, imm, &[])
-        }
+        (
+            Two | TwoMm | TwoImm | TwoImmMm | One | OneMm | OneImm | Widen | Old | OldImm | OldXmm0,
+            [Op::Reg(d), src],
+        ) if !avx => w.write(c, d.n, src, imm, &[]),
         (Move(store), [dst, src]) => {
             let (reg, rm, op) = match (dst, src) {
                 // The shorter VEX prefix, with the registers the other way.

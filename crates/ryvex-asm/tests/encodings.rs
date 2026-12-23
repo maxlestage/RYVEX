@@ -477,8 +477,8 @@ fn vectors(long: bool) -> Vec<String> {
         out.push(format!("{op} $4, %mm3"));
         out.extend(ymm.iter().map(|y| format!("v{op} $4, %ymm1, {y}")));
     }
-    let avx = "vpsrlvd vpsrlvq vpsravd vpsllvd vpsllvq vpermd";
-    let fused = ["madd", "msub", "nmadd", "nmsub"].iter().flat_map(|k| {
+    let avx = "vpsrlvd vpsrlvq vpsravd vpsllvd vpsllvq vpermd vpermps vpermilps vpermilpd";
+    let fused = ["madd", "msub", "nmadd", "nmsub", "maddsub", "msubadd"].iter().flat_map(|k| {
         ["132", "213", "231"]
             .iter()
             .flat_map(move |o| ["ps", "pd", "ss", "sd"].iter().map(move |t| format!("vf{k}{o}{t}")))
@@ -488,6 +488,48 @@ fn vectors(long: bool) -> Vec<String> {
             out.extend(pairs(regs, regs).map(|(a, b)| format!("{op} {a}, {}, {b}", regs[1])));
             out.push(format!("{op} {}, {}, {}", mem[9], regs[0], regs[1]));
         }
+    }
+    // The masks, the choices, the gathers and the conversions of AVX.
+    for op in ["vmaskmovps", "vmaskmovpd", "vpmaskmovd", "vpmaskmovq"] {
+        for regs in [xmm, ymm] {
+            for m in &mem {
+                out.push(format!("{op} {m}, {}, {}", regs[1], regs[regs.len() - 1]));
+                out.push(format!("{op} {}, {}, {m}", regs[regs.len() - 1], regs[0]));
+            }
+            out.push(format!("{op} {0}, {0}, {0}", regs[0]));
+        }
+    }
+    for op in ["vpblendvb", "vblendvps", "vblendvpd"] {
+        for regs in [xmm, ymm] {
+            out.extend(pairs(regs, regs).map(|(a, b)| format!("{op} {a}, {b}, {}, {a}", regs[1])));
+            out.extend(mem.iter().map(|m| format!("{op} {}, {m}, {}, {}", regs[1], regs[0], regs[1])));
+        }
+        out.push(format!("{op} %ymm1, %xmm1, %xmm2, %xmm3"));
+    }
+    let bases = if long { ["(%rax,", "8(%r9,", "(%rbp,", "(,"] } else { ["(%eax,", "8(%ecx,", "(%ebp,", "(,"] };
+    for op in ["dd", "dq", "qd", "qq"]
+        .map(|x| format!("vpgather{x}"))
+        .iter()
+        .chain(&["dps", "dpd", "qps", "qpd"].map(|x| format!("vgather{x}")))
+    {
+        for (b, scale) in bases.iter().zip([1, 2, 4, 8]) {
+            for i in ["%xmm4", "%ymm4", if long { "%xmm12" } else { "%xmm5" }, "%eax"] {
+                for (m, d) in [("%xmm1", "%xmm2"), ("%ymm1", "%ymm3"), ("%ymm1", "%xmm3")] {
+                    out.push(format!("{op} {m}, {b}{i},{scale}), {d}"));
+                }
+            }
+        }
+    }
+    out.push("paddb (%rax,%xmm1,2), %xmm3".into());
+    out.push("vpaddb (%rax,%xmm1,2), %xmm3, %xmm4".into());
+    for (a, b) in pairs(&["%xmm1", "%ymm2", "8(%rax)", "16(%ecx)"], &["%xmm3", "%ymm7", "(%rdx)", "(%ebx)"]) {
+        for op in ["vtestps", "vtestpd", "vcvtph2ps", "vcvtpd2psx", "vcvtpd2psy", "vcvtpd2dqx", "vcvtpd2dqy"] {
+            out.push(format!("{op} {a}, {b}"));
+        }
+        out.push(format!("vcvttpd2dqy {a}, {b}"));
+        out.push(format!("vcvtps2ph $4, {a}, {b}"));
+        out.push(format!("vpermilps $0x1b, {a}, {b}"));
+        out.push(format!("vpermilpd $5, {a}, {b}"));
     }
     for op in [
         "vbroadcastss",
@@ -532,6 +574,9 @@ fn intel() -> Vec<String> {
         stmxcsr dword ptr [rsp]|ldmxcsr [rsp + 4]|fxsave64 [rdi]|in al, dx|out dx, al|out dx, eax|in eax, dx|mov cr3, rax|mov rax, cr0|\
         mov ds, ax|mov ax, ds|prefetcht0 [rax]|clflush [rax]|rdrand rax|xgetbv|inc dword ptr [rax]|dec rcx|neg rax|not byte ptr [rcx]|\
         movabs rax, 0x123456789abcdef0|mov rax, 0x123456789abcdef0|mov r8, -1|or byte ptr [rip + 5], 1|xchg byte ptr [rax], cl|\
+        vpmovsxbw ymm1, xmmword ptr [rax]|vpmovzxbq xmm1, word ptr [rax]|vcvtdq2pd ymm1, xmmword ptr [rax]|\
+        vcvtpd2ps xmm1, ymmword ptr [rax]|vcvtpd2ps xmm1, xmmword ptr [rax]|vgatherdps ymm1, dword ptr [rax + ymm2*4], ymm3|\
+        vmaskmovps ymm1, ymm2, ymmword ptr [rax]|vpblendvb xmm1, xmm2, xmm3, xmm4|vcvtps2ph qword ptr [rax], xmm3, 0|\
         mov qword ptr [rax + rsp], rcx|mov [rbp + rax], ecx|pop qword ptr [rax]|push qword ptr [rbx]";
     let mut out: Vec<String> = list.split('|').map(|s| s.trim().to_string()).collect();
     let regs = ["rax", "ecx", "dx", "r8b", "r12", "xmm1", "ymm2", "5"];
