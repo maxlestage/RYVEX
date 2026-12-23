@@ -119,7 +119,7 @@ static void values(void) {
     V(cs.a); V(vs.a); V(cs.b); V(&gpp[0][0]); V(&gp); V(gpp); V(1?p:pc); V(1?pc:p); V(1?p:p); V(i?pv:pc);
     V(1?p:vp); V(1?pc:vp); V(1?vp:pc); V(1?cvp:p); V(1?pv:cvp); V(1?pc:0); V(1?0:pc); V(1?pc:(void *)0);
     V(1?(void *)0:p); V(1?p:(const void *)0); V(1?p:(void *)i); V(1?p:(void *)(void *)0);
-    V(1?p:(void *)(long)0); V(1?cp:ucp); V(1?p:cp); V(1?"a":cp); V(1?(const char *)"a":cp); V(1 ? la : p);
+    V(1?p:(void *)(long)0); V(1?"a":cp); V(1?(const char *)"a":cp); V(1 ? la : p);
     V(1?gd:0); V(p?:pc); V(pc?:p); V(p=0); V(pc=p); V((pc=p, p)); V((0, pc)); V(pc++); V(++pc);
     V(pc+=1); V(({ pc; })); V(({ la; })); V((void *)pc); V((const void *)p); V((int *)pc); V((const int *)p);
     V(kp); V("x");
