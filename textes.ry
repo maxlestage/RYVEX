@@ -366,7 +366,7 @@ en = {
       "Weak symbols, aliases and sections: the attributes weak, weakref, alias, section, used and retain, and #pragma weak, checked against clang and GCC on the same 13 targets."
       "Labels as values (&&label, goto *e), as interpreters use them, and a switch of many cases in a few comparisons on every backend of machine code, by a table of jumps on x86-64 and AArch64."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
-      "Sixteen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp without assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake and Meson work with it. busybox (inline assembly) and QuickJS (__builtin_frame_address) do not build yet."
+      "Seventeen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp without assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake and Meson work with it. busybox (inline assembly) does not build yet."
     ] x: [
       "Mnemonics in the assembly of -S, which writes bytes; -S on macOS, Windows and MIPS64."
       "Position-independent code and -g on macOS, Windows and WebAssembly."
@@ -808,7 +808,7 @@ fr = {
       "Les symboles faibles, les alias et les sections : les attributs weak, weakref, alias, section, used et retain, et #pragma weak, vérifiés face à clang et GCC sur les mêmes 13 cibles."
       "Les étiquettes comme valeurs (&&étiquette, goto *e), telles que les interpréteurs les emploient, et un switch de nombreux cas en quelques comparaisons sur tous les backends de code machine, par une table de sauts sur x86-64 et AArch64."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
-      "Seize projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp sans assembleur, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc ; CMake et Meson fonctionnent avec lui. busybox (assembleur en ligne) et QuickJS (__builtin_frame_address) ne se compilent pas encore."
+      "Dix-sept projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp sans assembleur, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS ; CMake et Meson fonctionnent avec lui. busybox (assembleur en ligne) ne se compile pas encore."
     ] x: [
       "Les mnémoniques dans l'assembleur de -S, qui écrit des octets ; -S sur macOS, Windows et MIPS64."
       "Le code indépendant de la position et -g sur macOS, Windows et WebAssembly."
@@ -1250,7 +1250,7 @@ es = {
       "Los símbolos débiles, los alias y las secciones: los atributos weak, weakref, alias, section, used y retain, y #pragma weak, comprobados frente a clang y GCC en los mismos 13 destinos."
       "Las etiquetas como valores (&&etiqueta, goto *e), tal como las usan los intérpretes, y un switch de muchos casos en unas pocas comparaciones en todos los backends de código máquina, mediante una tabla de saltos en x86-64 y AArch64."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
-      "Dieciséis proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp sin ensamblador, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc; CMake y Meson funcionan con él. busybox (ensamblador en línea) y QuickJS (__builtin_frame_address) aún no se compilan."
+      "Diecisiete proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp sin ensamblador, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake y Meson funcionan con él. busybox (ensamblador en línea) aún no se compila."
     ] x: [
       "Los mnemónicos en el ensamblador de -S, que escribe bytes; -S en macOS, Windows y MIPS64."
       "El código independiente de la posición y -g en macOS, Windows y WebAssembly."
