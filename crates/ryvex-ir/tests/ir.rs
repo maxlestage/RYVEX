@@ -1404,3 +1404,24 @@ b0:
     assert_eq!(Wrap::of_consts(BinOp::Sub, Type::I8, 3, 5), Wrap::NSW);
     assert_eq!(Wrap::of_consts(BinOp::And, Type::I8, 3, 5), Wrap::NONE);
 }
+
+/// Lines mean nothing to the parser: a whole function may be on one. Only a
+/// comment ends with its line, and takes the end of such a function with it.
+#[test]
+fn a_function_on_one_line() {
+    let line = "fn @main() -> i64 { b0: v0:i64 = iconst 5 v1:i64 = add v0, v0 jump b1 b1: v2:i64 = iconst 3 \
+                v3:i64 = mul v1, v2 ret v3 }";
+    let m = parse::module(line).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(interp::run(&m, "main", &[], 100).unwrap().code, 30);
+    assert_eq!(parse::module(&m.to_string()).unwrap().to_string(), m.to_string());
+    let e = parse::module("fn @main() -> i64 { b0: v0:i64 = iconst 5 ; five  ret v0 }").unwrap_err().to_string();
+    assert!(e.contains("the text ends inside @main") && e.contains("comment"), "{e}");
+    for (text, why) in [
+        ("fn @f() { b0: ret b0: ret }", "b0 is defined twice"),
+        ("fn @f() { b0: jump b1 b2: ret }", "b1 is used in @f but not defined"),
+    ] {
+        let e = parse::module(text).unwrap_err().to_string();
+        assert!(e.contains(why), "{text}: {e}");
+    }
+}

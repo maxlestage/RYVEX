@@ -567,10 +567,18 @@ impl Parser {
         f.quad_ret = quad_ret;
         f.linkage = linkage;
         self.expect('{')?;
-        let mut defined_blocks = vec![];
+        // Those that a label starts, by their numbers, and how many.
+        let mut defined: Vec<bool> = vec![];
+        let mut count = 0;
         let mut current: Option<Block> = None;
         let mut body: Vec<(Block, Option<Value>, Inst, TypeTag, u32, u32)> = vec![];
         while !self.eat_punct('}') {
+            if self.peek().is_none() {
+                return self.err(format!(
+                    "the text ends inside @{} (a `;` starts a comment, up to the end of its line)",
+                    f.name
+                ));
+            }
             // A label: `bN:`.
             if matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('b'))
                 && self.peek_at(1) == Some(&Tok::Punct(':'))
@@ -580,18 +588,19 @@ impl Parser {
                 }
                 let b = self.block()?;
                 self.expect(':')?;
-                if defined_blocks.contains(&b) {
-                    return self.err(format!("{b} is defined twice"));
-                }
-                defined_blocks.push(b);
                 while f.blocks.len() <= b.index() {
                     f.add_block();
                 }
+                defined.resize(f.blocks.len(), false);
+                if std::mem::replace(&mut defined[b.index()], true) {
+                    return self.err(format!("{b} is defined twice"));
+                }
+                count += 1;
                 current = Some(b);
                 continue;
             }
             // An inlined call, before the blocks: `inlined @g in 0 at 12:5`.
-            if current.is_none() && defined_blocks.is_empty() && self.eat_word("inlined") {
+            if current.is_none() && count == 0 && self.eat_word("inlined") {
                 let callee = self.symbol()?;
                 if !self.eat_word("in") {
                     return self.err("expected `in` and the scope of the call");
@@ -656,8 +665,8 @@ impl Parser {
         if current.is_some() {
             return self.err(format!("the last block of @{} has no terminator", f.name));
         }
-        if defined_blocks.len() != f.blocks.len() {
-            let missing = f.block_ids().find(|b| !defined_blocks.contains(b)).expect("one is missing");
+        if count != f.blocks.len() {
+            let missing = f.block_ids().find(|b| !defined[b.index()]).expect("one is missing");
             return self.err(format!("{missing} is used in @{} but not defined", f.name));
         }
         Ok(f)
