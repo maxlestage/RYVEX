@@ -305,6 +305,7 @@ NOINLINE static unsigned far_apart(unsigned h, int turns) {
     return h;
 }
 
+#ifndef _WIN32 /* No array of a variable length there. */
 /* Three values that the loops of a case read at each turn, in a function
    that moves its stack pointer: on i686, with the stack realigned, in
    position-independent code, they take every register, and the number of the
@@ -345,6 +346,7 @@ NOINLINE static unsigned crowded(unsigned a, unsigned b, unsigned c, const unsig
         }
     }
 }
+#endif
 
 int main(void) {
     for (int i = -20; i < 20; i++) add(dense(i));
@@ -400,6 +402,7 @@ int main(void) {
     show("large");
     for (unsigned i = 0; i < 40; i++) add((int)far_apart(i * 2654435761u, 300));
     show("far_apart");
+#ifndef _WIN32
     for (unsigned i = 0; i < 20; i++) {
         static const unsigned char program[] = {0, 1, 2, 3, 9, 4, 5, 6, 0, 7, 8, 9, 0, 11, 0, 9, 200, 0, 2, 10};
         add((int)crowded(i * 77 + 1000, i + 5, i ^ 65545, program, (int)i % 7 + 1));
@@ -407,6 +410,7 @@ int main(void) {
         hidden = stored[5] ^ (stored[7] + stored[0]);
     }
     show("crowded");
+#endif
     flush();
     return 0;
 }
