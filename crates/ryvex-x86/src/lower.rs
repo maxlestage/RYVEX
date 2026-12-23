@@ -2181,7 +2181,8 @@ impl Lower<'_> {
                 Base::Reg(dst, number)
             }
         };
-        self.e(Inst::TableJump { index, base, table: number, targets });
+        self.e(Inst::TableEntry { index, base, table: number, targets });
+        self.e(Inst::TableJump { to: index });
     }
 
     fn term(&mut self, b: Block) {

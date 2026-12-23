@@ -305,6 +305,47 @@ NOINLINE static unsigned far_apart(unsigned h, int turns) {
     return h;
 }
 
+/* Three values that the loops of a case read at each turn, in a function
+   that moves its stack pointer: on i686, with the stack realigned, in
+   position-independent code, they take every register, and the number of the
+   case and the address its table is counted from are both in memory. */
+static unsigned stored[8], hidden;
+#define STORE(k) stored[k] = x; stored[k + 1] = y; stored[k + 2] = z;
+#define STORES STORE(0) STORE(1) STORE(2) STORE(3) STORE(4) STORE(5) STORE(0) STORE(1)
+NOINLINE static unsigned crowded(unsigned a, unsigned b, unsigned c, const unsigned char *p, int n) {
+    volatile unsigned moved[n];
+    moved[n - 1] = a;
+    unsigned h = moved[n - 1];
+    for (;;) {
+        unsigned op = *p++;
+        unsigned x = hidden + a, y = hidden + b, z = hidden + c;
+        switch (op) {
+        case 0:
+            for (;;) {
+                for (;;) {
+                    for (;;) {
+                        STORES
+                        if (x != y) break;
+                    }
+                    if (y != z) break;
+                }
+                if (x != z) break;
+            }
+            break;
+        case 1: h += 3; break;
+        case 2: h += 5; break;
+        case 3: h ^= 9; break;
+        case 4: h *= 9; break;
+        case 5: h -= hidden; break;
+        case 6: h += 91; break;
+        case 7: h |= 9; break;
+        case 8: h &= ~9u; break;
+        case 9: h += stored[1]; break;
+        case 10: return h;
+        }
+    }
+}
+
 int main(void) {
     for (int i = -20; i < 20; i++) add(dense(i));
     add(dense(1 << 30));
@@ -359,6 +400,13 @@ int main(void) {
     show("large");
     for (unsigned i = 0; i < 40; i++) add((int)far_apart(i * 2654435761u, 300));
     show("far_apart");
+    for (unsigned i = 0; i < 20; i++) {
+        static const unsigned char program[] = {0, 1, 2, 3, 9, 4, 5, 6, 0, 7, 8, 9, 0, 11, 0, 9, 200, 0, 2, 10};
+        add((int)crowded(i * 77 + 1000, i + 5, i ^ 65545, program, (int)i % 7 + 1));
+        for (int k = 0; k < 8; k++) add((int)stored[k]);
+        hidden = stored[5] ^ (stored[7] + stored[0]);
+    }
+    show("crowded");
     flush();
     return 0;
 }

@@ -43,7 +43,9 @@
 //! instruction with more values of a class in memory than that, such as a
 //! store of x86-64 or AArch64 whose value, base and index all went there,
 //! borrows for the others registers it does not name: each is written to a
-//! slot of its own before the instruction and read back after it.
+//! slot of its own before the instruction and read back after it. So may not
+//! the instruction that ends a block, after which nothing runs: a backend
+//! whose jump could need it makes two instructions of it.
 
 use std::fmt::Debug;
 

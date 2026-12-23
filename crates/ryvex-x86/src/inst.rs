@@ -481,15 +481,23 @@ pub enum Inst {
         dst: Reg,
         number: usize,
     },
-    /// To the block of `targets` of the number `index`, through the table of
-    /// jumps `table` (see [`ryvex_codegen::switches::Tables`]), whose
-    /// entries are the distances from `base`: that of an
-    /// [`Inst::TableBase`]. The index is below the length of the table.
-    TableJump {
+    /// `index` = the address of the block of `targets` of that number, read
+    /// from the table of jumps `table` (see
+    /// [`ryvex_codegen::switches::Tables`]), whose entries are the distances
+    /// from `base`: that of an [`Inst::TableBase`]. The index is below the
+    /// length of the table. The jump is another instruction: where the two
+    /// registers are in memory and one of them is borrowed (see
+    /// [`ryvex_codegen::regalloc`]), it is given back between the two, and
+    /// nothing runs after the jump.
+    TableEntry {
         index: Reg,
         base: Base,
         table: usize,
         targets: std::sync::Arc<[usize]>,
+    },
+    /// To the address in `to`, that of an [`Inst::TableEntry`].
+    TableJump {
+        to: Reg,
     },
     Jcc {
         cc: Cc,
@@ -795,12 +803,13 @@ impl MachInst for Inst {
                 }
             }
             Inst::TableBase { dst, .. } => f(dst, Def),
-            Inst::TableJump { index, base, .. } => {
+            Inst::TableEntry { index, base, .. } => {
                 f(index, UseDef);
                 if let Base::Reg(base, _) = base {
                     f(base, Use)
                 }
             }
+            Inst::TableJump { to } => f(to, Use),
             Inst::Jmp { .. }
             | Inst::Jcc { .. }
             | Inst::Ud2
@@ -2113,9 +2122,8 @@ impl Asm {
                 // Of the `pop`, the last byte.
                 self.bases.insert(*number, self.code.len() - 1);
             }
-            // mov index, [base + index * 4 + table]; add index, base; jmp
-            // index.
-            Inst::TableJump { index, base, table, targets } => {
+            // mov index, [base + index * 4 + table]; add index, base.
+            Inst::TableEntry { index, base, table, targets } => {
                 let index = n(*index);
                 let from = if let Base::Reg(_, number) = base { self.bases[number] } else { 0 };
                 self.tables.jump(*table, targets, Some(from));
@@ -2135,8 +2143,8 @@ impl Asm {
                         self.rr(&[0x01], base, index);
                     }
                 }
-                self.rr(&[0xff], 4, index);
             }
+            Inst::TableJump { to } => self.rr(&[0xff], 4, n(*to)),
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(&[0xe9], *target)

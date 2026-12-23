@@ -98,7 +98,7 @@
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
 use ryvex_codegen::pic::{self, Model, Position};
-use ryvex_codegen::{Backend, Object, elf, linkopt, thumb};
+use ryvex_codegen::{Backend, Object, elf, linkopt, realign, thumb};
 use ryvex_ir::{ByteOrder, Linkage, parse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1969,7 +1969,6 @@ fn the_unwinder_walks_frames_that_take_stack_on_x86_64_and_i686() {
 /// walks from ebp, prints what clang's program with `-mstackrealign` prints.
 #[test]
 fn a_stack_aligned_to_4_is_realigned_on_i686() {
-    use ryvex_codegen::realign;
     let m = I686;
     let Some(clang) = m.tools() else { return };
     let Some(libc) = m.libc(clang) else { return };
@@ -2413,11 +2412,27 @@ fn switches_through_tables(m: Machine) {
     assert!(want.0.lines().count() > 10 && want.1 == Some(0), "{}: {want:?}", m.name());
     for level in [Level::O0, Level::O1, Level::O2] {
         for model in [Model::Static, Model::Pie, Model::Pic] {
-            let object = pic::with(Position::new(model, []), || {
-                thumb::with(m.flags.contains(&"-mthumb"), || m.by_ryvex(&source, level, &[]))
-            });
-            let got = run(&format!("switches-{level:?}-{model:?}"), &object);
-            assert!(got == want, "{} at {level:?}, {model:?}: {:?} {}", m.name(), got.1, difference(&got.0, &want.0));
+            // On i686, the stack realigned too: a function that also moves
+            // it has one register less for the values in memory.
+            for realigned in [false, true] {
+                if realigned && m.arch != Arch::I686 {
+                    continue;
+                }
+                let object = pic::with(Position::new(model, []), || {
+                    realign::with(realigned, || {
+                        thumb::with(m.flags.contains(&"-mthumb"), || m.by_ryvex(&source, level, &[]))
+                    })
+                });
+                let got = run(&format!("switches-{level:?}-{model:?}-{realigned}"), &object);
+                let how = if realigned { ", the stack realigned" } else { "" };
+                let name = m.name();
+                assert!(
+                    got == want,
+                    "{name} at {level:?}, {model:?}{how}: {:?} {}",
+                    got.1,
+                    difference(&got.0, &want.0)
+                );
+            }
         }
     }
 }
