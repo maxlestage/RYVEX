@@ -90,6 +90,7 @@ pub mod asm;
 pub mod binary;
 pub mod builder;
 pub mod fingerprint;
+pub mod funclets;
 pub mod interp;
 pub mod parse;
 pub mod print;
@@ -100,6 +101,7 @@ pub mod verify;
 
 pub use asm::{Asm, AsmClass, AsmOperand, AsmPlace};
 pub use builder::Builder;
+pub use funclets::{Funclet, Funclets};
 
 use std::fmt;
 
@@ -1185,6 +1187,10 @@ pub enum Clause {
     Catch(Option<String>),
     /// An exception of none of these types: an exception specification.
     Filter(Vec<String>),
+    /// No clause of a type: the call is in this state of a function with
+    /// funclets, whose tables say what stops an exception there
+    /// ([`funclets`]).
+    State(u32),
 }
 
 /// An instruction. The type of its result, if it has one, is kept beside it in
@@ -1615,8 +1621,13 @@ impl Inst {
     /// Whether the instruction may read and write memory the module does not
     /// show, as a function of another module may: a call, a request to the
     /// system, inline assembly that has effects.
+    /// So is the start of a landing block with a state: funclets ran before
+    /// it ([`funclets`]).
     pub fn is_opaque(&self) -> bool {
-        self.is_call() || matches!(self, Inst::Sys(..)) || matches!(self, Inst::Asm(asm) if asm.has_effects())
+        self.is_call()
+            || matches!(self, Inst::Sys(..))
+            || matches!(self, Inst::Asm(asm) if asm.has_effects())
+            || matches!(self, Inst::LandingPad { clauses, .. } if matches!(clauses[..], [Clause::State(_)]))
     }
 
     /// Whether the instruction may stop the program (division by zero), read
@@ -2006,6 +2017,11 @@ pub struct Function {
     /// stop (`__gxx_personality_v0` for C++); a function with landing pads
     /// has one.
     pub personality: Option<String>,
+    /// The states and the `try` blocks of a function with funclets, which
+    /// name them: see [`funclets`].
+    pub funclets: Option<Box<Funclets>>,
+    /// What the function is a funclet of.
+    pub funclet: Option<Box<Funclet>>,
     /// What the inliner is told: `noinline` or `alwaysinline` after the
     /// signature in the text format, nothing for most functions.
     pub inline: Inline,
@@ -2096,6 +2112,8 @@ impl Function {
             quad_ret: false,
             conv: Conv::C,
             personality: None,
+            funclets: None,
+            funclet: None,
             inline: Inline::Auto,
             protect: StackProtect::default(),
             strict_float: false,
@@ -2337,6 +2355,7 @@ impl Function {
                         match c {
                             Clause::Catch(t) => add(t.as_ref()),
                             Clause::Filter(list) => list.iter().for_each(|t| add(Some(t))),
+                            Clause::State(_) => {}
                         }
                     }
                 }

@@ -8,6 +8,8 @@
 //! definitions something outside may use ([`ryvex_ir::Module::used`]). A function
 //! reaches the symbols it calls or
 //! takes the address of, a data object the symbols whose addresses it holds.
+//! A function reaches its funclets, and what else its tables name
+//! ([`ryvex_ir::funclets`]).
 //! An alias reaches its target, and a name reached that is an alias keeps it.
 //! What is not reached is removed: the local symbols, those of which every
 //! module that needs them has a copy ([`ryvex_ir::Linkage::Once`]), and the names of
@@ -61,6 +63,7 @@ pub fn run(m: &mut Module) -> bool {
             types = f.catch_types();
             refs.extend(types.iter().flatten().map(|t| t.as_str()));
             refs.extend(f.personality.as_deref());
+            refs.extend(f.funclet_symbols());
         }
         if let Some(d) = data.get(name.as_str()) {
             refs.extend(d.relocs.iter().map(|r| r.symbol.as_str()));

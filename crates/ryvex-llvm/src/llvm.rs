@@ -295,6 +295,16 @@ pub enum InstKind {
         cleanup: bool,
         clauses: Vec<LandingClause>,
     },
+    /// `catchpad within %switch [args]`: the start of a catch of the
+    /// Microsoft convention. Its result names it ([`crate::funclets`]).
+    CatchPad {
+        within: String,
+        args: Vec<Typed>,
+    },
+    /// `cleanuppad within %pad []`, or `within none`.
+    CleanupPad {
+        within: Option<String>,
+    },
     /// An instruction the translation does not handle, by name.
     Unsupported(String),
 }
@@ -306,6 +316,9 @@ pub enum LandingClause {
     Catch(Const),
     /// `filter [n x ptr] [...]`: the types an exception specification lets through.
     Filter(Vec<Const>),
+    /// The state of the calls that come here, in a function whose funclets
+    /// are functions of their own ([`crate::funclets`]).
+    State(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,6 +350,24 @@ pub enum Term {
     Resume(Typed),
     /// `indirectbr ptr %p, [label %a, ...]` (see the module `labels`).
     IndirectBr(Typed, Vec<String>),
+    /// `%name = catchswitch within %pad [label %a, ...] unwind label %b`
+    /// (`within none`; `unwind to caller`).
+    CatchSwitch {
+        name: String,
+        within: Option<String>,
+        handlers: Vec<String>,
+        unwind: Option<String>,
+    },
+    /// `catchret from %pad to label %next`.
+    CatchRet {
+        from: String,
+        to: String,
+    },
+    /// `cleanupret from %pad unwind label %next` (`unwind to caller`).
+    CleanupRet {
+        from: String,
+        unwind: Option<String>,
+    },
     /// A terminator the translation does not handle (`catchswitch`, `callbr`...).
     Unsupported(String),
 }
@@ -424,6 +455,11 @@ pub struct Function {
     /// The words written after the parameters of a definition (`noinline`,
     /// `sspstrong`...; and the other words there).
     pub attr_words: Vec<String>,
+    /// The states of the function and its funclets, once these are
+    /// functions of the module ([`crate::funclets`]), or whose funclet the
+    /// function is.
+    pub funclets: Option<Box<ryvex_ir::Funclets>>,
+    pub funclet: Option<Box<ryvex_ir::Funclet>>,
 }
 
 impl Function {

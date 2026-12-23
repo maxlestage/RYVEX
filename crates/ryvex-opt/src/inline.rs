@@ -326,6 +326,8 @@ fn find_site(
             || g.blocks.is_empty()
             || !g.linkage.is_final()
             || g.inline == Inline::Never
+            || g.funclets.is_some()
+            || g.funclet.is_some()
             || facts[j].dynamic_stack
             || facts[j].stack_args
         {

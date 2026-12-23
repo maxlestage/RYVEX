@@ -113,6 +113,24 @@ impl<'a> Operands<'a> {
     }
 }
 
+/// A text in the syntax of Intel without the dollars before its numbers,
+/// which LLVM reads there as if they were not (`int $$0x29`, as the standard
+/// library of Rust stops a program of Windows).
+fn without_dollars(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let (before, dollars) = rest.split_at(at);
+        out.push_str(before);
+        rest = dollars.trim_start_matches('$');
+        let in_word = out.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.$@".contains(c));
+        if in_word || !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(&dollars[..dollars.len() - rest.len()]);
+        }
+    }
+    out + rest
+}
+
 /// A text of LLVM as the assembler of RYVEX reads it: `${0:w}` is `%w0`,
 /// `$$` a dollar, `$(` a brace, and a percent sign is written twice. The
 /// labels it may jump to come after the `count` operands.
@@ -265,6 +283,9 @@ impl Fx<'_, '_> {
         };
         if machine.is_x86() {
             text = template::dialect(&text, asm.intel).map_err(|e| Error::new(0, e))?;
+            if asm.intel {
+                text = without_dollars(&text);
+            }
         }
         let places = self.asm_places(&operands, outputs)?;
         let (mut list, mut hidden): (Vec<AsmOperand>, Vec<AsmOperand>) = (vec![], vec![]);
@@ -772,7 +793,15 @@ impl Fx<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::gnu_text;
+    use super::{gnu_text, without_dollars};
+
+    #[test]
+    fn a_number_of_intel_has_no_dollar() {
+        assert_eq!(without_dollars("int $$0x29\nmov eax, $5"), "int 0x29\nmov eax, 5");
+        for same in ["call a$1", "mov eax, $x", "nop", "$"] {
+            assert_eq!(without_dollars(same), same);
+        }
+    }
 
     #[test]
     fn a_text_of_llvm_is_one_of_gnu_c() {

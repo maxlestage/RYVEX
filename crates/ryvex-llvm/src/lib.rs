@@ -72,9 +72,20 @@
 //! personality `__gxx_personality_seh0`; `rust_eh_personality` for rustc's
 //! `*-windows-gnu*` targets): the unwinding information of a function names
 //! that handler, which reads the tables of the Itanium ABI that follow it.
+//!
 //! The funclets of the Microsoft convention (`catchswitch`, `catchpad`,
-//! `cleanuppad`..., which clang writes for `x86_64-pc-windows-msvc` and
-//! `aarch64-pc-windows-msvc`) are refused.
+//! `catchret`, `cleanuppad`, `cleanupret`, which clang writes for
+//! `x86_64-pc-windows-msvc`, and rustc for its panics) become functions of
+//! the module that share one object of the frame of their parent
+//! ([`ryvex_ir::funclets`]), on x86-64: the C++ exceptions and the panics
+//! (`__CxxFrameHandler3`), and `__try`, `__except` and `__finally`
+//! (`__C_specific_handler`). `llvm.localescape`, `llvm.localrecover` and
+//! `llvm.eh.recoverfp` go through that object. As with LLVM, a cleanup in a
+//! cleanup is left out. Refused: a `catchswitch` in a cleanup, an object
+//! caught that is aligned beyond 16 bytes, what reads the frame of the
+//! function from a funclet, the other personalities, and all of them on
+//! ARM64 (`aarch64-pc-windows-msvc`), whose backend does not write their
+//! tables.
 //!
 //! Thread-local variables, defined or declared, are those of the system
 //! ([`ryvex_codegen::tls`]): of ELF for Linux and FreeBSD on every
@@ -162,6 +173,7 @@ mod asm;
 mod consts;
 mod contract;
 mod freeze;
+mod funclets;
 mod intrinsics;
 mod labels;
 mod lexer;

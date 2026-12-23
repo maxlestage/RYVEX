@@ -15,6 +15,7 @@ use crate::Error;
 use crate::abi::{self, Abi, Pass, Placed, RetForm};
 use crate::abi32;
 use crate::consts::{self, Aliases, CVal, symbol};
+use crate::funclets;
 use crate::labels;
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
@@ -431,32 +432,23 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     // The exceptions of the Microsoft convention are said before the tables
     // of its run-time library, which clang writes with them, are read.
-    for f in &m.functions {
-        for b in &f.blocks {
-            let insts = b.insts.iter().filter_map(|i| match &i.kind {
-                InstKind::Unsupported(op) if matches!(op.as_str(), "catchpad" | "cleanuppad") => Some((op, i.line)),
-                _ => None,
-            });
-            let term = match &b.term {
-                llvm::Term::Unsupported(op) if matches!(op.as_str(), "catchswitch" | "catchret" | "cleanupret") => {
-                    Some((op, b.line))
-                }
-                _ => None,
-            };
-            if let Some((op, line)) = insts.chain(term).next() {
-                return Err(Error::new(
-                    line,
-                    format!(
-                        "@{}: `{op}` is not supported: the exceptions of Windows with funclets (those of the \
-                         Microsoft C++ library, x86_64-pc-windows-msvc and aarch64-pc-windows-msvc) are not \
-                         compiled: each funclet is a function of its own that the handler of that library calls \
-                         on the frame of its parent, from tables of its own, which the backends do not write; \
-                         those of MinGW (x86_64-w64-mingw32 and aarch64-w64-mingw32: `invoke`, `landingpad`) are",
-                        f.name
-                    ),
-                ));
-            }
+    if funclets::needed(m) {
+        if (target.arch, target.os) != (Arch::X86_64, Os::Windows) {
+            let has = |f: &&llvm::Function| funclets::has_pads(f);
+            let f = m.functions.iter().find(has).or(m.functions.first()).expect("a function");
+            return Err(Error::new(
+                f.line,
+                format!(
+                    "@{}: the exceptions of Windows with funclets (`catchpad`, `cleanuppad`: those of the Microsoft \
+                     C++ library, and `__try`) are compiled for x86-64 Windows only, not for {}: another backend \
+                     does not write the tables that the handler of that library reads; those of MinGW (`invoke`, \
+                     `landingpad`) are, on ARM64 too",
+                    f.name,
+                    target.name()
+                ),
+            ));
         }
+        return module(&funclets::outlined(m, target)?, target);
     }
     let lay = Layout::new(&m.types, target, m.datalayout.as_deref())?;
     let abi = lay.abi;
@@ -797,7 +789,8 @@ fn leave_definitions_of_others(m: &llvm::Module, out: &mut Module) {
     });
     let of_data = out.data.iter().flat_map(|d| &d.relocs).map(|r| &r.symbol);
     let taken: HashSet<String> = of_code.chain(of_data).filter(|s| copies.contains(*s)).cloned().collect();
-    out.functions.retain(|f| !taken.contains(&f.name));
+    let of_one = |f: &Function| f.funclet.as_ref().is_some_and(|c| taken.contains(&c.parent));
+    out.functions.retain(|f| !taken.contains(&f.name) && !of_one(f));
 }
 
 /// The definitions of a module of `-fsemantic-interposition` that another
@@ -1096,7 +1089,9 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
     // same), `alwaysinline`.
-    if lf.has_attr(cx.m, "alwaysinline") {
+    if lf.funclet.is_some() {
+        fx.f.inline = ryvex_ir::Inline::Never;
+    } else if lf.has_attr(cx.m, "alwaysinline") {
         fx.f.inline = ryvex_ir::Inline::Always;
     } else if lf.has_attr(cx.m, "noinline") && !lf.has_attr(cx.m, "optnone") {
         fx.f.inline = ryvex_ir::Inline::Never;
@@ -1849,6 +1844,8 @@ impl<'a, 'm> Fx<'a, 'm> {
             Some(_) => return err("a personality that is not a function"),
             None => None,
         };
+        self.f.funclets = lf.funclets.clone();
+        self.f.funclet = lf.funclet.clone();
         // An unwinding edge copies nothing, so a phi of a landing block is a
         // slot for each of its values: written before each `invoke` that
         // unwinds to the block, read after its `landingpad`.
@@ -2244,15 +2241,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 _ => return err("`resume` of a value that does not start with a pointer"),
             },
             llvm::Term::IndirectBr(..) => unreachable!("a switch, by `labels::numbered`"),
-            llvm::Term::Unsupported(op) => {
-                let what = match op.as_str() {
-                    "catchswitch" | "catchret" | "cleanupret" => {
-                        "the exceptions of Windows (funclets); the Itanium ones (`invoke`, `landingpad`) are"
-                    }
-                    _ => "a branch to labels of inline assembly",
-                };
-                return err(format!("`{op}` is not supported ({what})"));
+            llvm::Term::CatchSwitch { .. } | llvm::Term::CatchRet { .. } | llvm::Term::CleanupRet { .. } => {
+                unreachable!("functions of their own, by `funclets::outlined`")
             }
+            llvm::Term::Unsupported(op) => return err(format!("`{op}` is not supported")),
         };
         self.f.blocks[self.cur.index()].term = term;
         Ok(())
@@ -2635,6 +2627,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 vec![]
             }
             InstKind::VaArg { list, ty } => self.va_arg(list, ty)?,
+            InstKind::LandingPad { clauses, .. } if matches!(clauses[..], [llvm::LandingClause::State(_)]) => {
+                let [llvm::LandingClause::State(s)] = clauses[..] else { unreachable!("a state") };
+                let clauses = vec![ryvex_ir::Clause::State(s)];
+                vec![self.push(Inst::LandingPad { cleanup: false, clauses }, Some(Type::Ptr))]
+            }
             InstKind::LandingPad { cleanup, clauses } => {
                 let name = |c: &Const| match c {
                     Const::Global(n) => Ok(symbol(n)),
@@ -2643,6 +2640,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let mut list = vec![];
                 for c in clauses {
                     list.push(match c {
+                        llvm::LandingClause::State(_) => return err("the state of a landing block with clauses"),
                         llvm::LandingClause::Catch(Const::Null | Const::Zero) => ryvex_ir::Clause::Catch(None),
                         llvm::LandingClause::Catch(c) => ryvex_ir::Clause::Catch(Some(name(c)?)),
                         llvm::LandingClause::Filter(types) => {
@@ -2653,15 +2651,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let exception = self.push(Inst::LandingPad { cleanup: *cleanup, clauses: list }, Some(Type::Ptr));
                 vec![exception, self.push(Inst::Result(exception, 1), Some(Type::I32))]
             }
-            InstKind::Unsupported(op) => {
-                let what = match op.as_str() {
-                    "catchpad" | "cleanuppad" => {
-                        " (the exceptions of Windows, funclets; the Itanium ones, `invoke` and `landingpad`, are)"
-                    }
-                    _ => "",
-                };
-                return err(format!("the instruction `{op}` is not supported{what}"));
+            InstKind::CatchPad { .. } | InstKind::CleanupPad { .. } => {
+                unreachable!("functions of their own, by `funclets::outlined`")
             }
+            InstKind::Unsupported(op) => return err(format!("the instruction `{op}` is not supported")),
         })
     }
 

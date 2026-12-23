@@ -1031,6 +1031,8 @@ impl Parser {
             hidden,
             protected,
             dso_local,
+            funclets: None,
+            funclet: None,
         });
         Ok(())
     }
@@ -1102,7 +1104,10 @@ impl Parser {
                         let term = Term::Invoke(normal, landing);
                         blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
                         name = None;
-                    } else if let Some(term) = self.terminator(&op)? {
+                    } else if let Some(mut term) = self.terminator(&op)? {
+                        if let Term::CatchSwitch { name, .. } = &mut term {
+                            *name = result.clone().unwrap_or_default();
+                        }
                         blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
                         name = None;
                     } else {
@@ -1185,9 +1190,54 @@ impl Parser {
                 }
                 Term::IndirectBr(place, to)
             }
-            "catchswitch" | "catchret" | "cleanupret" => Term::Unsupported(op.to_string()),
+            "catchswitch" => {
+                let within = self.within()?;
+                self.expect_punct('[')?;
+                let mut handlers = vec![];
+                while !self.eat_punct(']') {
+                    handlers.push(self.label()?);
+                    self.eat_punct(',');
+                }
+                Term::CatchSwitch { name: String::new(), within, handlers, unwind: self.unwind()? }
+            }
+            "catchret" => {
+                self.expect_ident("from")?;
+                let from = self.pad()?.unwrap_or_default();
+                self.expect_ident("to")?;
+                Term::CatchRet { from, to: self.label()? }
+            }
+            "cleanupret" => {
+                self.expect_ident("from")?;
+                let from = self.pad()?.unwrap_or_default();
+                Term::CleanupRet { from, unwind: self.unwind()? }
+            }
             _ => return Ok(None),
         }))
+    }
+
+    /// The name of a pad, or `none`.
+    fn pad(&mut self) -> Result<Option<String>, Error> {
+        match self.next()? {
+            Tok::Local(n) => Ok(Some(n)),
+            Tok::Ident(w) if w == "none" => Ok(None),
+            t => self.err(format!("expected a pad, found {}", show(&t))),
+        }
+    }
+
+    /// `within %pad`, `within none`.
+    fn within(&mut self) -> Result<Option<String>, Error> {
+        self.expect_ident("within")?;
+        self.pad()
+    }
+
+    /// `unwind label %b`, `unwind to caller`.
+    fn unwind(&mut self) -> Result<Option<String>, Error> {
+        self.expect_ident("unwind")?;
+        if self.eat_ident("to") {
+            self.expect_ident("caller")?;
+            return Ok(None);
+        }
+        self.label().map(Some)
     }
 
     fn skip_flags(&mut self) {
@@ -1426,6 +1476,20 @@ impl Parser {
                     }
                 }
                 InstKind::LandingPad { cleanup, clauses }
+            }
+            "catchpad" | "cleanuppad" => {
+                let within = self.within()?;
+                self.expect_punct('[')?;
+                let mut args = vec![];
+                while !self.eat_punct(']') {
+                    args.push(self.typed()?);
+                    self.eat_punct(',');
+                }
+                match (op, within) {
+                    ("cleanuppad", within) => InstKind::CleanupPad { within },
+                    (_, Some(within)) => InstKind::CatchPad { within, args },
+                    _ => return self.err("a `catchpad` within no `catchswitch`"),
+                }
             }
             op => InstKind::Unsupported(op.to_string()),
         })

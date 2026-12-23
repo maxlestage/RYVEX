@@ -347,6 +347,8 @@ fn stub(f: &Function) -> Function {
     let mut s = f.clone();
     s.insts.clear();
     s.blocks.clear();
+    // Its funclets stay with it.
+    (s.funclets, s.funclet) = (None, None);
     if !f.blocks.is_empty() {
         let b = s.add_block();
         s.block_mut(b).term = Term::Trap;

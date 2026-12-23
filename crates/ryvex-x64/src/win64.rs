@@ -71,8 +71,33 @@
 //! return address on the first instruction of an epilogue for a frame
 //! being undone, and calls no handler there: in such a function, a call
 //! right before an epilogue is followed by a `nop`. A personality of DWARF
-//! (`__gxx_personality_v0`) is refused, as are the funclets of the Microsoft
-//! convention, by the importer.
+//! (`__gxx_personality_v0`) is refused.
+//!
+//! Those of Microsoft (`__CxxFrameHandler3`, `__C_specific_handler`) call the
+//! catches and the cleanups of a function, its funclets
+//! ([`ryvex_ir::funclets`]), as functions. [`compile_unit`] compiles them with
+//! the function, one after the other in one piece of code with one data
+//! object, in which each has its own `UNWIND_INFO`:
+//!
+//! - a funclet receives in rdx the frame of the function, which is rsp after
+//!   the first instructions of the function; it keeps it where its caller
+//!   left it room (`[rsp + 16]`), and takes the address of the record of the
+//!   function from it;
+//! - a catch gives back in rax where the function goes on: the landing block
+//!   of the call that threw, all registers lost but rsp. A function (or a
+//!   catch) with several landing blocks writes which one is its own before
+//!   each call that has one, and goes on in a few instructions that jump to
+//!   the one written last;
+//! - the function keeps a word, `UnwindHelp`, that starts at -2: the handler
+//!   writes there how far it ran the cleanups;
+//! - the tables of C++ (`FuncInfo`) say the states and what undoes each, the
+//!   `try` blocks with their handlers, and the state of each address: the
+//!   handler looks for the address a call comes back to, so a state starts
+//!   one byte after the start of its first call, and ends one byte after the
+//!   end of its last;
+//! - those of `__try` are a list of ranges of addresses, the inner ones
+//!   first, each with its filter and where the function goes on, or with its
+//!   `__finally`.
 //!
 //! The same code can be written in an ELF object
 //! (`ryvex_codegen::elf::write_object`, which does not look at the system of
@@ -86,6 +111,7 @@ use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::{
     Arch, CodeReloc, CompiledFunction, Error, Object, Os, RelocKind, Result, coff, msvcrt, pe, windows,
 };
+use ryvex_ir::funclets::{SEH, To};
 use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 
 /// What the allocator may use: the registers a call overwrites first, then
@@ -283,18 +309,50 @@ pub fn compile_function(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<
 }
 
 /// Compiles one function as [`compile_function`] does, and tells what its
-/// first instructions do to the stack.
+/// first instructions do to the stack. A function with funclets is compiled
+/// with them ([`compile_unit`]).
 pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    if f.funclets.is_some() || f.funclet.is_some() {
+        return Err(Error(format!("@{}: a function with funclets is compiled with them, not alone", f.name)));
+    }
+    let made = compile_part(f, defined, None)?;
+    Ok((made.code, made.unwind))
+}
+
+/// A function, or a funclet, compiled.
+struct Made {
+    code: CompiledFunction,
+    unwind: Unwind,
+    /// Its calls, with their landing blocks.
+    eh: ryvex_codegen::unwind::Unwind,
+    /// From the stack pointer at the end of its prologue: where its record
+    /// is, and the word where the handler of C++ keeps how far it unwound
+    /// the function (`UnwindHelp`).
+    record: u32,
+    help: u32,
+    /// And where a funclet keeps the frame of its parent.
+    parent: u32,
+    /// Where it goes on after a catch, in its code.
+    resume: u32,
+    /// Where each `__except` of it is, by number.
+    here: Vec<(u32, u32)>,
+}
+
+/// Compiles a function; a funclet, whose parent has its record at `parent`
+/// from the stack pointer of its frame.
+fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32>) -> Result<Made> {
     if f.uses_swift() {
         return Err(Error(format!(
             "@{}: the Swift convention is compiled for x86-64 Linux only, not for Windows",
             f.name
         )));
     }
+    let unit = f.funclets.is_some() || f.funclet.is_some();
     // Exceptions follow the model of MinGW: a handler of the system that
-    // reads the tables of the Itanium ABI.
+    // reads the tables of the Itanium ABI; or that of Microsoft, whose
+    // tables [`compile_unit`] writes.
     let handler = match f.personality.as_deref() {
-        _ if !f.uses_unwind() => None,
+        _ if unit || !f.uses_unwind() => None,
         Some(p) if ryvex_codegen::unwind::windows_handler(p) => Some(p),
         Some(p) => {
             return Err(Error(format!(
@@ -329,6 +387,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     lower::check_asm(&prepared.func, Conv::Win64, pointer, false)?;
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);
+    let going_on = if unit { Some(GoingOn::of(f, &prepared, &mut lowered)?) } else { None };
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
@@ -386,12 +445,18 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         frame.bias = frame.adjust as i32 + 8 * pushed as i32 - 8;
     }
 
-    let placement = crate::Placement::of(&mut lowered.code.blocks);
+    let mut placement = crate::Placement::of(&mut lowered.code.blocks);
+    let stubs = going_on.as_ref().map(|g| g.add_blocks(f, &mut lowered.code.blocks, &mut placement));
     let (mut asm, _, mut unwind) = crate::assemble(&lowered.code.blocks, &placement, &frame, |asm| {
         asm.windows = true;
-        asm.handler = handler.is_some();
+        asm.handler = handler.is_some() || unit;
         asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
         let mut unwind = Unwind::default();
+        if parent.is_some() {
+            // The frame of its parent comes in rdx: kept where the handler
+            // looks for it.
+            asm.code.extend_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x10]); // mov [rsp + 16], rdx
+        }
         if !frame.pointer {
             // Prologue: push the general registers to save; take the frame;
             // save the XMM ones.
@@ -413,6 +478,9 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
                 // Where rbp would be is `bias` above rsp.
                 unwind.save(asm.code.len(), frame.saved[n], (frame.bias + frame.saved_offset(n)) as u32);
             }
+            if let Some(g) = &going_on {
+                g.start(asm, &frame, parent);
+            }
             return unwind;
         }
         // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
@@ -433,6 +501,9 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
             // rbp is where rsp was before the frame was taken.
             unwind.save(asm.code.len(), frame.saved[n], (frame.size as i32 + frame.saved_offset(n)) as u32);
         }
+        if let Some(g) = &going_on {
+            g.start(asm, &frame, parent);
+        }
         unwind
     });
     // The calls and the landing blocks, for the handler: the data of a
@@ -444,9 +515,444 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     {
         unwind.handle(personality, ryvex_codegen::unwind::windows_lsda(&eh));
     }
+    let at = |slot: Option<u32>| slot.map_or(0, |k| (above(&frame) + frame.offset(FrameRef::Slot(k))) as u32);
+    let (record, help) = going_on.as_ref().map_or((0, 0), |g| (at(g.record), at(g.help)));
+    let taken = if frame.pointer { frame.size + 8 } else { frame.adjust + 8 * frame.pushed().count() as u32 };
+    let place = |b: usize| asm.block_at[b] as u32;
+    let (resume, here) = match &stubs {
+        Some(stubs) => (place(stubs.resume), stubs.here.iter().map(|&(n, b)| (n, place(b))).collect()),
+        None => (0, vec![]),
+    };
     let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
-    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align, thumb: false };
-    Ok((compiled, unwind))
+    let code = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align, thumb: false };
+    Ok(Made { code, unwind, eh, record, help, parent: taken + 16, resume, here })
+}
+
+/// How far the stack pointer at the end of the prologue is below where the
+/// offsets of a frame count from.
+fn above(frame: &Frame) -> i32 {
+    if frame.pointer { frame.size as i32 } else { frame.bias }
+}
+
+/// How a function with funclets, or a catch, goes on after a catch: by its
+/// landing blocks, whose values are all in its frame. When it has several,
+/// it writes before each call that may throw which one is its own.
+struct GoingOn {
+    /// The slots of the record, of `UnwindHelp` and of the number of the
+    /// landing block.
+    record: Option<u32>,
+    help: Option<u32>,
+    site: Option<u32>,
+    /// The landing blocks where it may go on.
+    landings: Vec<usize>,
+}
+
+/// The blocks where it does.
+struct Stubs {
+    resume: usize,
+    here: Vec<(u32, usize)>,
+}
+
+impl GoingOn {
+    /// Prepares the code of `f`, before its registers are allocated.
+    fn of(f: &Function, prepared: &Prepared, lowered: &mut lower::Lowered) -> Result<GoingOn> {
+        let func = &prepared.func;
+        let mut slot = |size, align| {
+            lowered.slots.push((size, align));
+            lowered.slots.len() as u32 - 1
+        };
+        let help = f.funclets.is_some().then(|| slot(8, 8));
+        // A landing block that only stops the program is one where no catch
+        // brings the function.
+        let landings: Vec<usize> = (prepared.order.iter().enumerate())
+            .filter(|&(_, &b)| {
+                let only = func.block(b).insts.len() == 1 && func.block(b).term == ryvex_ir::Term::Trap;
+                func.landing_state(b).is_some() && !only
+            })
+            .map(|(bi, _)| bi)
+            .collect();
+        let site = (landings.len() > 1).then(|| slot(8, 8));
+        let record = match func.funclet_record() {
+            Some(v) => Some(
+                lowered
+                    .slot_values
+                    .iter()
+                    .position(|&x| x == v)
+                    .ok_or_else(|| Error(format!("@{}: the record of its funclets is not a slot", f.name)))?
+                    as u32,
+            ),
+            None if f.funclets.is_some() => {
+                return Err(Error(format!("@{}: a function with funclets without a record", f.name)));
+            }
+            None => None,
+        };
+        let catch = f.funclet.as_ref().is_some_and(|c| c.within.is_some());
+        for b in &mut lowered.code.blocks {
+            let landing = b.insts.iter().find_map(|i| match i {
+                Inst::UnwindTo { block } => Some(*block as u32),
+                _ => None,
+            });
+            let call = b.insts.iter().rposition(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. }));
+            let new = match (site, landing, call, b.insts.last_mut()) {
+                (Some(slot), Some(site), Some(at), _) => Some((at, Inst::Site { slot, site })),
+                (_, _, _, Some(Inst::Ret { rets, .. })) if catch => {
+                    rets.push(regalloc::Reg::phys(RAX));
+                    Some((b.insts.len() - 1, Inst::ResumeAt))
+                }
+                _ => None,
+            };
+            if let Some((at, inst)) = new {
+                b.insts.insert(at, inst);
+                b.marks.iter_mut().filter(|m| m.0 > at as u32).for_each(|m| m.0 += 1);
+            }
+        }
+        Ok(GoingOn { record, help, site, landings })
+    }
+
+    /// Adds the blocks where it goes on, whose registers are fixed.
+    fn add_blocks(
+        &self,
+        f: &Function,
+        blocks: &mut Vec<regalloc::VBlock<Inst>>,
+        placement: &mut crate::Placement,
+    ) -> Stubs {
+        let mut add = |insts: Vec<Inst>| {
+            blocks.push(regalloc::VBlock { insts, succs: vec![], marks: vec![] });
+            placement.order.push(blocks.len() - 1);
+            placement.heads.push(false);
+            placement.skipped.push(false);
+            blocks.len() - 1
+        };
+        let resume = match (&self.landings[..], self.site) {
+            ([only], _) => *only,
+            ([.., last], Some(slot)) => {
+                let r10 = regalloc::Reg::phys(R10);
+                let at = FrameRef::Slot(slot);
+                let mut insts = vec![Inst::Resumed, Inst::LoadFrame { float: false, dst: r10, at }];
+                for &b in &self.landings[..self.landings.len() - 1] {
+                    insts.push(Inst::CmpImm { s: Size::D, a: r10, imm: b as i32 });
+                    insts.push(Inst::Jcc { cc: Cc::E, target: b });
+                }
+                insts.push(Inst::Jmp { target: *last });
+                add(insts)
+            }
+            // No catch comes back here.
+            _ => add(vec![Inst::Ud2]),
+        };
+        let handlers = f.funclets.iter().flat_map(|all| &all.tries).flat_map(|t| &t.handlers);
+        let here = handlers.filter_map(|h| match h.to {
+            To::Here(way) => {
+                let slot = self.record.expect("checked");
+                Some((way, add(vec![Inst::Resumed, Inst::Caught { slot, way }, Inst::Jmp { target: resume }])))
+            }
+            To::Funclet(_) => None,
+        });
+        Stubs { here: here.collect(), resume }
+    }
+
+    /// The end of the prologue: a function writes -2 in `UnwindHelp`, a
+    /// funclet takes the record of its parent.
+    fn start(&self, asm: &mut Asm, frame: &Frame, parent: Option<u32>) {
+        if let Some(record) = parent {
+            asm.code.extend_from_slice(&[0x48, 0x8d, 0x8a]); // lea rcx, [rdx + record]
+            asm.code.extend_from_slice(&record.to_le_bytes());
+        }
+        if let Some(slot) = self.help {
+            let (base, off) = frame.at(frame.offset(FrameRef::Slot(slot)));
+            asm.emit(&Inst::StoreImm { s: Size::Q, imm: -2, base, index: None, off }, frame, None);
+        }
+    }
+}
+
+/// Compiles a function with its funclets, one after the other in one piece
+/// of code, and their unwinding information with the tables the handler of
+/// Microsoft reads ([`ryvex_ir::funclets`]).
+pub fn compile_unit(
+    f: &Function,
+    funclet: &dyn Fn(&str) -> Option<Function>,
+    defined: &dyn Fn(&str) -> bool,
+) -> Result<(CompiledFunction, Data)> {
+    let all = f.funclets.as_deref().ok_or_else(|| Error(format!("@{}: a function without funclets", f.name)))?;
+    let parent = compile_part(f, defined, None)?;
+    let states = |m: &Made| -> Vec<(u32, u32, Option<u32>)> {
+        let state = |c: &ryvex_codegen::unwind::CallSite| match c.pad.map(|p| &m.eh.pads[p].clauses[..]) {
+            Some([ryvex_ir::Clause::State(s)]) => Some(*s),
+            _ => None,
+        };
+        m.eh.calls.iter().map(|c| (c.start, c.end, state(c))).collect()
+    };
+    // Without a call in a state, nothing runs the funclets.
+    if states(&parent).iter().all(|c| c.2.is_none()) {
+        let data = parent.unwind.data(&f.name);
+        return Ok((parent.code, data));
+    }
+    let mut code = parent.code.clone();
+    // Each part, where it is, and for a funclet its name.
+    let mut parts: Vec<(Option<&str>, u32, Made)> = vec![];
+    let mut starts = std::collections::HashMap::new();
+    let record = parent.record;
+    parts.push((None, 0, parent));
+    for name in all.names() {
+        let g = funclet(name).ok_or_else(|| Error(format!("@{}: no funclet @{name}", f.name)))?;
+        let made = compile_part(&g, defined, Some(record))?;
+        code.align = code.align.max(made.code.align);
+        code.code.resize(code.code.len().next_multiple_of(made.code.align as usize), 0xcc);
+        let at = code.code.len() as u32;
+        code.code.extend_from_slice(&made.code.code);
+        code.relocs.extend(made.code.relocs.iter().map(|r| CodeReloc { offset: at + r.offset, ..r.clone() }));
+        starts.insert(name, (at, g.funclet.as_ref().and_then(|c| c.within.clone()), parts.len()));
+        parts.push((Some(name), at, made));
+    }
+    // Where the parent of each catch goes on.
+    let resume = |name: &str| -> Result<u32> {
+        let within = starts.get(name).and_then(|s| s.1.as_deref());
+        let k = match within {
+            Some(w) if w == f.name => 0,
+            Some(w) => starts.get(w).map(|s| s.2).unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        let part = parts.get(k).ok_or_else(|| Error(format!("@{name}: a catch in no part of @{}", f.name)))?;
+        Ok(part.1 + part.2.resume)
+    };
+    let mut relocs = std::mem::take(&mut code.relocs);
+    for r in relocs.extract_if(.., |r| r.symbol == RESUME) {
+        let part = parts.iter().rev().find(|p| p.1 <= r.offset).and_then(|p| p.0);
+        let to = resume(part.ok_or_else(|| Error(format!("@{}: goes on after no catch", f.name)))?)?;
+        let rel = to.wrapping_sub(r.offset + 4);
+        code.code[r.offset as usize..r.offset as usize + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    code.relocs = relocs;
+
+    // The tables: the information of each part, then what they share.
+    let mut tables = Tables { function: &f.name, own: String::new(), bytes: vec![], relocs: vec![] };
+    tables.own = coff::parts_name(&f.name, parts.len());
+    let seh = f.personality.as_deref() == Some(SEH);
+    let personality = f.personality.as_deref().expect("checked");
+    let mut spans = vec![];
+    // Where the parts name the tables of C++.
+    let mut named = vec![];
+    // SEH: the filters are given the record as the frame of the function,
+    // by a few instructions before each.
+    let mut filters = std::collections::HashMap::new();
+    if seh {
+        for filter in all.tries.iter().flat_map(|t| &t.handlers).filter_map(|h| h.ty.as_deref()) {
+            filters.entry(filter).or_insert_with(|| {
+                let at = code.code.len() as u32;
+                code.code.extend_from_slice(&[0x48, 0x8d, 0x92]); // lea rdx, [rdx + record]
+                code.code.extend_from_slice(&record.to_le_bytes());
+                code.code.push(0xe9); // jmp filter
+                let offset = code.code.len() as u32;
+                let kind = RelocKind::Call32;
+                code.relocs.push(CodeReloc { offset, kind, symbol: filter.into(), addend: -4 });
+                code.code.extend_from_slice(&[0; 4]);
+                at
+            });
+        }
+    }
+    for (name, at, made) in &parts {
+        let handled = name.is_none_or(|n| starts[n].1.is_some());
+        let info = tables.bytes.len() as u32;
+        spans.push([*at, *at + made.code.code.len() as u32, info]);
+        let mut unwind = made.unwind.clone();
+        if !handled {
+            tables.bytes.extend(unwind.bytes());
+            continue;
+        }
+        unwind.handle(personality, (vec![], vec![]));
+        tables.bytes.extend(unwind.bytes());
+        let handler = tables.bytes.len() - 4;
+        tables.relocs.push(Reloc {
+            offset: handler as u32,
+            symbol: personality.into(),
+            addend: 0,
+            form: RelocForm::ImageRel32,
+        });
+        if !seh {
+            named.push(tables.bytes.len());
+            tables.word(0);
+            continue;
+        }
+        // The scopes of `__C_specific_handler`: for each call in a state,
+        // the `__except` and the `__finally` around it, the inner ones
+        // first.
+        let count = tables.bytes.len();
+        tables.word(0);
+        let mut n = 0u32;
+        let mut calls = states(made).into_iter().peekable();
+        while let Some((start, mut end, state)) = calls.next() {
+            while let Some(next) = calls.next_if(|c| c.2 == state) {
+                end = next.1;
+            }
+            let mut around = state;
+            while let Some(s) = around {
+                let s = s as usize;
+                let handler = all.tries.iter().find(|t| t.low as usize == s).map(|t| &t.handlers[0]);
+                let cleanup = all.states[s].cleanup.as_deref();
+                around = all.states[s].to;
+                let (what, target) = match (handler, cleanup) {
+                    (Some(h), _) => {
+                        let To::Here(way) = h.to else { unreachable!("verified") };
+                        let to = made.here.iter().find(|x| x.0 == way).expect("a block of its own").1;
+                        (h.ty.as_deref().map(|t| filters[t]), Some(to))
+                    }
+                    (None, Some(c)) => (Some(starts[c].0), None),
+                    (None, None) => continue,
+                };
+                n += 1;
+                // Past the address each call comes back to, which is the
+                // one the handler looks for, and not that of a call before.
+                tables.code(start + 1);
+                tables.code(end + 1);
+                match what {
+                    Some(at) => tables.code(at),
+                    // `EXCEPTION_EXECUTE_HANDLER`: any exception.
+                    None => tables.word(1),
+                }
+                match target {
+                    Some(at) => tables.code(at),
+                    None => tables.word(0),
+                }
+            }
+        }
+        tables.bytes[count..count + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    if !seh {
+        // `FuncInfo`, then the tables it names.
+        let info = tables.bytes.len() as u32;
+        for at in named {
+            tables.at(at, info);
+        }
+        let mut map: Vec<(u32, Option<u32>)> = vec![(0, None)];
+        for (name, at, made) in &parts {
+            let base = match name {
+                None => None,
+                Some(n) => match all.try_of(n) {
+                    Some((_, state)) => Some(state),
+                    // A cleanup has no handler, which nothing asks for a
+                    // state.
+                    None => continue,
+                },
+            };
+            if name.is_some() {
+                map.push((*at, base));
+            }
+            // The handler looks for the address a call comes back to, that
+            // of the instruction after it: a state starts after the first
+            // byte of its first call, and the calls in no state of their
+            // own start after the address the one before comes back to, as
+            // clang writes them.
+            let (mut now, mut before) = (base, *at);
+            for (start, end, state) in states(made) {
+                let state = state.or(base);
+                if state != now {
+                    map.push((if state == base { before } else { at + start } + 1, state));
+                }
+                (now, before) = (state, at + end);
+            }
+            if now != base {
+                map.push((before + 1, base));
+            }
+        }
+        let number = |s: Option<u32>| s.unwrap_or(u32::MAX);
+        tables.word(0x1993_0522);
+        tables.word(all.states.len() as u32);
+        let unwind_at = tables.pending();
+        tables.word(all.tries.len() as u32);
+        let try_at = tables.pending();
+        tables.word(map.len() as u32);
+        let map_at = tables.pending();
+        tables.word(parts[0].2.help);
+        tables.word(0);
+        // The library of C++ knows this version (`EHFlags`): only the
+        // exceptions of C++ are caught (/EHs).
+        tables.word(1);
+        tables.here(unwind_at);
+        for s in &all.states {
+            tables.word(number(s.to));
+            match &s.cleanup {
+                Some(c) => tables.code(starts[c.as_str()].0),
+                None => tables.word(0),
+            }
+        }
+        if !all.tries.is_empty() {
+            tables.here(try_at);
+        }
+        let mut lists = vec![];
+        for t in &all.tries {
+            [t.low, t.high, t.catch_high, t.handlers.len() as u32].into_iter().for_each(|x| tables.word(x));
+            lists.push(tables.pending());
+        }
+        for (t, list) in all.tries.iter().zip(lists) {
+            tables.here(list);
+            for h in &t.handlers {
+                let To::Funclet(name) = &h.to else { unreachable!("verified") };
+                let (at, _, part) = &starts[name.as_str()];
+                tables.word(h.flags);
+                match &h.ty {
+                    Some(t) => tables.symbol(t),
+                    None => tables.word(0),
+                }
+                tables.word(h.object.map_or(0, |o| record + o));
+                tables.code(*at);
+                tables.word(parts[*part].2.parent);
+            }
+        }
+        tables.here(map_at);
+        for (at, state) in map {
+            tables.code(at);
+            tables.word(number(state));
+        }
+    }
+    let data = coff::unwind_in_parts(&f.name, tables.bytes, tables.relocs, &spans);
+    Ok((code, data))
+}
+
+/// The tables of a function with funclets, being written.
+struct Tables<'a> {
+    function: &'a str,
+    /// The name of the data object they are.
+    own: String,
+    bytes: Vec<u8>,
+    relocs: Vec<Reloc>,
+}
+
+impl Tables<'_> {
+    fn word(&mut self, x: u32) {
+        self.bytes.extend_from_slice(&x.to_le_bytes());
+    }
+
+    /// The address of a symbol, relative to the image.
+    fn symbol(&mut self, symbol: &str) {
+        self.relative(symbol.to_string(), 0);
+    }
+
+    /// The address of a place of the code of the function.
+    fn code(&mut self, at: u32) {
+        self.relative(self.function.to_string(), at);
+    }
+
+    fn relative(&mut self, symbol: String, addend: u32) {
+        let offset = self.bytes.len() as u32;
+        self.relocs.push(Reloc { offset, symbol, addend: addend as i64, form: RelocForm::ImageRel32 });
+        self.word(0);
+    }
+
+    /// Room for the address of a table that comes later ([`Tables::here`]),
+    /// 0 without one.
+    fn pending(&mut self) -> usize {
+        self.word(0);
+        self.bytes.len() - 4
+    }
+
+    fn here(&mut self, pending: usize) {
+        self.at(pending, self.bytes.len() as u32);
+    }
+
+    /// The word at `at` is the address of the place `to` of the tables.
+    fn at(&mut self, at: usize, to: u32) {
+        let symbol = self.own.clone();
+        self.relocs.push(Reloc { offset: at as u32, symbol, addend: to as i64, form: RelocForm::ImageRel32 });
+    }
 }
 
 /// Compiles a module for Windows: its requests to the system become calls to
@@ -462,8 +968,15 @@ pub fn compile(module: &Module) -> Result<Object> {
     // The code of each function and its unwinding information are kept
     // between builds.
     let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-windows");
-    for f in &module.functions {
+    // The funclets are compiled with their parents.
+    let funclets: std::collections::HashMap<&str, &Function> =
+        module.functions.iter().filter(|f| f.funclet.is_some()).map(|f| (f.name.as_str(), f)).collect();
+    for f in module.functions.iter().filter(|f| f.funclet.is_none()) {
         let (compiled, info) = reuse.with_data(f, || {
+            if f.funclets.is_some() {
+                let funclet = |name: &str| funclets.get(name).map(|&g| g.clone());
+                return compile_unit(f, &funclet, &|name| defined.contains(name));
+            }
             let (compiled, unwind) = compile_function_unwind(f, &|name| defined.contains(name))?;
             Ok((compiled, unwind.data(&f.name)))
         })?;

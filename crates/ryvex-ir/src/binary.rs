@@ -221,6 +221,10 @@ fn write_clause(w: &mut Writer, c: &Clause) {
             w.uint(list.len() as u64);
             list.iter().for_each(|t| w.str(t));
         }
+        Clause::State(s) => {
+            w.u8(2);
+            w.uint(*s as u64);
+        }
     }
 }
 
@@ -231,6 +235,7 @@ fn read_clause(r: &mut Reader) -> Result<Clause> {
             let n = r.count()?;
             Ok(Clause::Filter((0..n).map(|_| r.str()).collect::<Result<_>>()?))
         }
+        2 => Ok(Clause::State(read_u32(r)?)),
         _ => Err(bad()),
     }
 }
@@ -815,9 +820,86 @@ const SECTION: u8 = 8;
 /// ([`Function::code_align`]) in the same byte: it follows the section.
 const CODE_ALIGN: u8 = 16;
 
+/// What a function says of funclets ([`crate::funclets`]).
+pub fn write_funclets(w: &mut Writer, f: &Function) {
+    use crate::funclets::To;
+    w.bool(f.funclets.is_some());
+    if let Some(all) = &f.funclets {
+        w.uint(all.states.len() as u64);
+        for s in &all.states {
+            w.uint(s.to.map_or(0, |to| to as u64 + 1));
+            w.opt_str(s.cleanup.as_deref());
+        }
+        w.uint(all.tries.len() as u64);
+        for t in &all.tries {
+            for x in [t.low, t.high, t.catch_high, t.handlers.len() as u32] {
+                w.uint(x as u64);
+            }
+            for h in &t.handlers {
+                w.uint(h.flags as u64);
+                w.opt_str(h.ty.as_deref());
+                w.uint(h.object.map_or(0, |at| at as u64 + 1));
+                match &h.to {
+                    To::Funclet(name) => {
+                        w.u8(0);
+                        w.str(name);
+                    }
+                    To::Here(n) => {
+                        w.u8(1);
+                        w.uint(*n as u64);
+                    }
+                }
+            }
+        }
+    }
+    w.bool(f.funclet.is_some());
+    if let Some(of) = &f.funclet {
+        w.str(&of.parent);
+        w.opt_str(of.within.as_deref());
+    }
+}
+
+/// Reads what [`write_funclets`] wrote.
+fn read_funclets(r: &mut Reader, f: &mut Function) -> Result<()> {
+    use crate::funclets::{Funclet, Funclets, Handler, State, To, Try};
+    // A number plus one, 0 for none.
+    let optional = |r: &mut Reader| -> Result<Option<u32>> {
+        match r.uint()? {
+            0 => Ok(None),
+            n => u32::try_from(n - 1).map(Some).map_err(|_| bad()),
+        }
+    };
+    if r.bool()? {
+        let mut all = Funclets::default();
+        for _ in 0..r.count()? {
+            all.states.push(State { to: optional(r)?, cleanup: r.opt_str()? });
+        }
+        for _ in 0..r.count()? {
+            let (low, high, catch_high) = (read_u32(r)?, read_u32(r)?, read_u32(r)?);
+            let mut handlers = vec![];
+            for _ in 0..r.count()? {
+                let (flags, ty, object) = (read_u32(r)?, r.opt_str()?, optional(r)?);
+                let to = match r.u8()? {
+                    0 => To::Funclet(r.str()?),
+                    1 => To::Here(read_u32(r)?),
+                    _ => return Err(bad()),
+                };
+                handlers.push(Handler { flags, ty, object, to });
+            }
+            all.tries.push(Try { low, high, catch_high, handlers });
+        }
+        f.funclets = Some(Box::new(all));
+    }
+    if r.bool()? {
+        f.funclet = Some(Box::new(Funclet { parent: r.str()?, within: r.opt_str()? }));
+    }
+    Ok(())
+}
+
 /// Writes a function, exactly.
 pub fn write_function(w: &mut Writer, f: &Function) {
     write_signature(w, f);
+    write_funclets(w, f);
     w.uint(f.insts.len() as u64);
     for d in &f.insts {
         w.opt_ty(d.ty);
@@ -871,6 +953,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.protect = StackProtect::from_code(r.u8()?).ok_or_else(bad)?;
     f.section = if inline & SECTION != 0 { Some(r.str()?) } else { None };
     f.code_align = if inline & CODE_ALIGN != 0 { read_u32(r)? } else { 0 };
+    read_funclets(r, &mut f)?;
     let n = r.count()?;
     f.insts.reserve(n);
     for _ in 0..n {

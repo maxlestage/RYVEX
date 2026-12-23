@@ -122,6 +122,30 @@ impl fmt::Display for Data {
     }
 }
 
+/// The states and the `try` blocks of a function ([`crate::funclets`]).
+fn funclets_text(all: &crate::Funclets) -> String {
+    use crate::funclets::To;
+    let mut parts = vec![];
+    for s in &all.states {
+        let to = s.to.map_or("none".to_string(), |to| to.to_string());
+        let cleanup = s.cleanup.as_ref().map_or(String::new(), |c| format!(" cleanup {}", sym(c)));
+        parts.push(format!("state {to}{cleanup}"));
+    }
+    for t in &all.tries {
+        parts.push(format!("try {} to {} until {}", t.low, t.high, t.catch_high));
+        for h in &t.handlers {
+            let ty = h.ty.as_ref().map_or("null".to_string(), |t| sym(t).to_string());
+            let at = h.object.map_or(String::new(), |at| format!(" at {at}"));
+            let to = match &h.to {
+                To::Funclet(name) => format!("funclet {}", sym(name)),
+                To::Here(n) => format!("here {n}"),
+            };
+            parts.push(format!("catch {} {ty}{at} {to}", h.flags));
+        }
+    }
+    parts.join(", ")
+}
+
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut params: Vec<String> = self.params.iter().map(|t| t.name().to_string()).collect();
@@ -151,6 +175,15 @@ impl fmt::Display for Function {
         }
         if let Some(p) = &self.personality {
             write!(f, " personality {}", sym(p))?;
+        }
+        if let Some(all) = &self.funclets {
+            write!(f, " funclets [{}]", funclets_text(all))?;
+        }
+        if let Some(of) = &self.funclet {
+            match &of.within {
+                Some(within) => write!(f, " funclet catch of {} in {}", sym(&of.parent), sym(within))?,
+                None => write!(f, " funclet cleanup of {}", sym(&of.parent))?,
+            }
         }
         match self.inline {
             Inline::Auto => {}
@@ -310,6 +343,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
                     Clause::Filter(types) => {
                         format!("filter [{}]", types.iter().map(|t| sym(t)).collect::<Vec<_>>().join(", "))
                     }
+                    Clause::State(s) => format!("state {s}"),
                 });
             }
             format!("landingpad {}", parts.join(", ")).trim_end().to_string()

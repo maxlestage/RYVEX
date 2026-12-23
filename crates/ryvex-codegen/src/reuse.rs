@@ -101,6 +101,7 @@ pub fn symbols(f: &Function) -> Vec<&str> {
                     match c {
                         Clause::Catch(t) => out.extend(t.as_deref()),
                         Clause::Filter(list) => out.extend(list.iter().map(String::as_str)),
+                        Clause::State(_) => {}
                     }
                 }
             }
@@ -108,6 +109,7 @@ pub fn symbols(f: &Function) -> Vec<&str> {
         }
     }
     out.extend(f.personality.as_deref());
+    out.extend(f.funclet_symbols());
     out
 }
 
@@ -139,8 +141,12 @@ impl<'m> Reuse<'m> {
         }
         let mut reuse = Reuse { cache, backend, functions, data, aliases, context, keys: HashMap::new() };
         if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
-            let wanted: Vec<(usize, String)> =
-                module.functions.iter().enumerate().map(|(i, f)| (i, reuse.key(f))).collect();
+            // A function and its funclets are compiled together, here.
+            let wanted = module.functions.iter().enumerate();
+            let wanted: Vec<(usize, String)> = wanted
+                .filter(|(_, f)| f.funclets.is_none() && f.funclet.is_none())
+                .map(|(i, f)| (i, reuse.key(f)))
+                .collect();
             cache.prefetch(module, backend, &wanted);
             for (i, key) in wanted {
                 reuse.keys.insert(&module.functions[i] as *const Function, key);
@@ -153,6 +159,12 @@ impl<'m> Reuse<'m> {
     fn key(&self, f: &Function) -> String {
         let mut w = Writer::new();
         let mut names = symbols(f);
+        // The code of a function has that of its funclets.
+        let mut code = binary::function(f);
+        for g in f.funclets.iter().flat_map(|all| all.names()).filter_map(|n| self.functions.get(n)) {
+            code.extend(binary::function(g));
+            names.extend(symbols(g));
+        }
         names.sort_unstable();
         names.dedup();
         for name in names {
@@ -183,7 +195,7 @@ impl<'m> Reuse<'m> {
         // The layout of the code: its loops aligned or not, its cold blocks
         // last or not, as the level of the build says.
         let layout = [crate::layout::current().key()];
-        let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes, &layout];
+        let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &code, &w.bytes, &layout];
         // Position-independent code, and the symbols hidden: nothing for
         // the code of a fixed address, whose keys stay those of before.
         let position = crate::pic::current().key();

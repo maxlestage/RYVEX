@@ -60,6 +60,7 @@ pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
             by_name.entry(a.name.as_str()).or_insert(f);
         }
     }
+    crate::funclets::check_module(m)?;
     let fs = &m.functions;
     if jobs <= 1 || fs.len() < 2 || fs.iter().map(Function::size).sum::<usize>() < MIN_PARALLEL {
         return fs.iter().try_for_each(|f| in_module(f, &by_name));
@@ -179,7 +180,8 @@ pub fn function(f: &Function) -> Result<()> {
             return Err(Error::new(format!("@{}: b{i} goes to {s}, which does not exist", f.name)));
         }
     }
-    Checker { f, cfg: Cfg::new(f) }.run()
+    Checker { f, cfg: Cfg::new(f) }.run()?;
+    crate::funclets::check(f)
 }
 
 struct Checker<'a> {

@@ -223,7 +223,8 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     let mut data = vec![];
     let mut data_spans = vec![];
     // The functions that say how they are unwound: (object, function, where
-    // it says so in `.rdata`, or the packed information).
+    // it starts and ends in its code, where it says so in `.rdata`, or the
+    // packed information).
     let mut unwind_spans = vec![];
     // Where each data object is: its section and its offset there.
     let mut data_place: Vec<Vec<(usize, u32)>> = objs.iter().map(|o| vec![(0, 0); o.data.len()]).collect();
@@ -248,12 +249,17 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
             if x64 || word & 3 == 0 {
                 return Err(Error(format!("@{}: not unwinding information of {}", d.name, arch.name())));
             }
-            unwind_spans.push((oi, function_of(function)?, Err(word)));
+            let f = function_of(function)?;
+            unwind_spans.push((oi, f, 0, f.code.len() as u32, Err(word)));
             continue;
         }
         rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
         if let Some(function) = coff::unwind_of(d) {
-            unwind_spans.push((oi, function_of(function)?, Ok(rdata.len() as u32)));
+            // One entry for each part: a function and its funclets.
+            let f = function_of(function)?;
+            let (_, parts) = coff::unwind_parts(d, f.code.len() as u32)?;
+            let at = rdata.len() as u32;
+            unwind_spans.extend(parts.iter().map(|p| (oi, f, p[0], p[1], Ok(at + p[2]))));
         }
         data_place[oi][di] = (1, rdata.len() as u32);
         rdata.extend_from_slice(&d.bytes);
@@ -577,13 +583,14 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     let mut exception_dir = (0, 0);
     if !unwind_spans.is_empty() {
         let mut entries = vec![];
-        for &(oi, f, info) in &unwind_spans {
-            let begin = section_rva[0] + code_place[&(oi, f.name.as_str())];
+        for &(oi, f, begin, end, info) in &unwind_spans {
+            let place = section_rva[0] + code_place[&(oi, f.name.as_str())];
+            let (begin, end) = (place + begin, place + end);
             let info = match info {
                 Ok(at) => section_rva[1] + at,
                 Err(word) => word,
             };
-            entries.push(if x64 { vec![begin, begin + f.code.len() as u32, info] } else { vec![begin, info] });
+            entries.push(if x64 { vec![begin, end, info] } else { vec![begin, info] });
         }
         entries.sort();
         let table = &mut sections[section_index[4]].data;

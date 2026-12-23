@@ -55,7 +55,14 @@ fn plain(asm: &Asm, assembler: bool) -> std::result::Result<bool, String> {
 /// ([`is_barrier`]), which a backend writes nothing for, but does not
 /// reorder what it reads and writes around. Another statement is refused,
 /// but for a backend with an `assembler`.
+///
+/// Every backend passes here first: a function with funclets
+/// ([`ryvex_ir::funclets`]), whose tables only that of Windows on x86-64
+/// writes, is refused by the others.
 pub fn barriers<'a>(f: &'a Function, target: &str, assembler: bool) -> Result<Cow<'a, Function>> {
+    if (f.funclets.is_some() || f.funclet.is_some()) && target != "x86-64 Windows" {
+        return Err(Error(format!("@{}: funclets are compiled for x86-64 Windows only, not for {target}", f.name)));
+    }
     let mut todo = vec![];
     for (b, block) in f.blocks.iter().enumerate() {
         for &v in &block.insts {

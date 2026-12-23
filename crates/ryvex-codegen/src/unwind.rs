@@ -497,6 +497,8 @@ pub(crate) fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
                     specs.push(0);
                     -(at + 1)
                 }),
+                // Refused with the function before ([`crate::asm::barriers`]).
+                Clause::State(_) => 0,
             })
             .collect();
         if pad.cleanup {

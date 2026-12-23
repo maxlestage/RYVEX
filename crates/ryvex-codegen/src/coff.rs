@@ -27,6 +27,10 @@
 //! (`IMAGE_REL_AMD64_ADDR32NB`, `IMAGE_REL_ARM64_ADDR32NB`), the types the
 //! tables catch by theirs (`IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_ARM64_ADDR64`).
 //!
+//! A function with funclets ([`ryvex_ir::funclets`]) is one piece of code
+//! with theirs after its own, and has an entry of `.pdata` for each
+//! ([`unwind_in_parts`]).
+//!
 //! The definitions that every module that needs them has
 //! ([`Linkage::Once`]) are COMDAT sections of one symbol, of which a linker
 //! keeps any (`.text$f`, `.rdata$t`); the unwinding information of such a
@@ -129,6 +133,58 @@ const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
 /// this way: what follows the `$` only orders the pieces of `.xdata`.
 pub const UNWIND_PREFIX: &str = ".xdata$";
 
+/// What starts the name of such an object when the function is made of
+/// several parts, each with its information: the function and its funclets
+/// ([`ryvex_ir::funclets`]), one after the other in its code. The name has
+/// how many there are before the `$` (`.xdata*3$f`), and for each one the
+/// object ends with three words of 32 bits: where it starts and ends in the
+/// code of the function, and where its information is in the object, which
+/// has the tables they share too. The object may name itself in its
+/// relocations.
+const PARTS_PREFIX: &str = ".xdata*";
+
+/// The data object of a function in `parts`, from its bytes without them.
+pub fn unwind_in_parts(
+    function: &str,
+    mut bytes: Vec<u8>,
+    relocs: Vec<ryvex_ir::Reloc>,
+    parts: &[[u32; 3]],
+) -> ryvex_ir::Data {
+    bytes.extend(parts.iter().flatten().flat_map(|x| x.to_le_bytes()));
+    ryvex_ir::Data {
+        name: parts_name(function, parts.len()),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 4,
+        bytes,
+        zeros: 0,
+        section: None,
+        relocs,
+    }
+}
+
+/// The name of the unwinding information of a function in `n` parts.
+pub fn parts_name(function: &str, n: usize) -> String {
+    format!("{PARTS_PREFIX}{n}${function}")
+}
+
+/// What a data object says of how a function of `length` bytes is unwound:
+/// its bytes that go in `.xdata`, and the parts of the function, each with
+/// where it starts, where it ends and where its information is in them.
+pub fn unwind_parts(d: &ryvex_ir::Data, length: u32) -> Result<(&[u8], Vec<[u32; 3]>)> {
+    let Some(rest) = d.name.strip_prefix(PARTS_PREFIX) else { return Ok((&d.bytes, vec![[0, length, 0]])) };
+    let n = rest.split_once('$').and_then(|(n, _)| n.parse::<usize>().ok());
+    let at = n.and_then(|n| n.checked_mul(12)).and_then(|n| d.bytes.len().checked_sub(n));
+    let bad = || Error(format!("@{}: not the unwinding information of a function in parts", d.name));
+    let (bytes, words) = d.bytes.split_at(at.ok_or_else(bad)?);
+    let word = |w: &[u8]| u32::from_le_bytes(w.try_into().expect("4 bytes"));
+    let parts: Vec<[u32; 3]> = words.chunks(12).map(|p| [word(&p[..4]), word(&p[4..8]), word(&p[8..])]).collect();
+    if parts.iter().any(|p| p[0] >= p[1] || p[1] > length || p[2] as usize >= bytes.len()) {
+        return Err(bad());
+    }
+    Ok((bytes, parts))
+}
+
 /// What starts the name of a read-only data object of 4 bytes that is the
 /// packed unwinding information of an AArch64 function: the second word of
 /// its entry in `.pdata`, whose two low bits are not 0.
@@ -154,7 +210,9 @@ pub fn followed(d: &ryvex_ir::Data) -> Option<&str> {
 
 /// The function a data object is the unwinding information of.
 pub fn unwind_of(d: &ryvex_ir::Data) -> Option<&str> {
-    d.name.strip_prefix(UNWIND_PREFIX)
+    d.name
+        .strip_prefix(UNWIND_PREFIX)
+        .or_else(|| d.name.strip_prefix(PARTS_PREFIX)?.split_once('$').map(|(_, function)| function))
 }
 
 /// The function a data object is the packed unwinding information of, and
@@ -168,7 +226,7 @@ pub fn packed_of(d: &ryvex_ir::Data) -> Option<(&str, u32)> {
 /// Whether a data object is no data of the program but the unwinding
 /// information of a function.
 pub fn is_unwind(d: &ryvex_ir::Data) -> bool {
-    d.name.starts_with(UNWIND_PREFIX) || d.name.starts_with(PACKED_PREFIX)
+    [UNWIND_PREFIX, PARTS_PREFIX, PACKED_PREFIX].iter().any(|p| d.name.starts_with(p))
 }
 
 /// The priority of a constructor or a destructor that says none: it runs
@@ -551,7 +609,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 sections.len() - 1
             }
             Some(name) => {
-                if name.is_empty() || [".text", ".bss", ".xdata", ".pdata"].contains(&name) {
+                // What tells the types a `throw` of Microsoft gives is in
+                // `.xdata`, with the unwinding information.
+                let not_data = [".text", ".bss", ".pdata"].contains(&name) || (name == ".xdata" && d.writable);
+                if name.is_empty() || not_data {
                     return Err(Error(format!(
                         "@{}: \"{name}\" is not a section a data object of a PE/COFF object can name",
                         d.name
@@ -687,7 +748,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let data_relocs = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
     let asked = obj.symbols.used.iter().map(|u| u.symbol.as_str());
     let named = code_relocs.chain(data_relocs).chain(asked);
-    let mut undefined: Vec<&str> = named.filter(|s| !body.index.contains_key(*s)).collect();
+    // The information of a function in parts names itself.
+    let itself: HashSet<&str> = obj.data.iter().filter(|d| is_unwind(d)).map(|d| d.name.as_str()).collect();
+    let mut undefined: Vec<&str> = named.filter(|s| !body.index.contains_key(*s) && !itself.contains(s)).collect();
     undefined.sort();
     undefined.dedup();
     for name in undefined {
@@ -730,30 +793,53 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let f = f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
         let length = u32::try_from(f.code.len()).map_err(|_| Error(format!("{function} is larger than 4 GiB")))?;
         let (xdata, pdata) = follow.get(function).copied().unwrap_or((XDATA, PDATA));
-        let entry = sections[pdata].place(4, 0)?;
         let symbol = here.get(function).copied().unwrap_or_else(|| body.index[function]);
-        let mut fields = vec![(0, symbol)];
-        if arch == Arch::X86_64 {
-            fields.push((length, symbol));
-        }
+        let mut entries: Vec<Vec<(u32, u32)>> = vec![];
         match info {
             Info::Table(d) => {
                 let info_at = sections[xdata].place(4, 0)?;
-                sections[xdata].data.extend_from_slice(&d.bytes);
+                let (bytes, parts) = unwind_parts(d, length)?;
+                sections[xdata].data.extend_from_slice(bytes);
                 for r in &d.relocs {
                     let kind = crate::elf::data_reloc_kind(r.form);
-                    relocate(&mut sections, xdata, info_at + r.offset, kind, &r.symbol, r.addend)?;
+                    let at = info_at + r.offset;
+                    // Of itself, and of the function as this object has it.
+                    let own = if r.symbol == d.name {
+                        Some((section_symbol(xdata), r.addend + info_at as i64))
+                    } else if r.symbol == function {
+                        Some((symbol, r.addend))
+                    } else {
+                        None
+                    };
+                    let Some((symbol, addend)) = own else {
+                        relocate(&mut sections, xdata, at, kind, &r.symbol, r.addend)?;
+                        continue;
+                    };
+                    let (coff_kind, addend) = reloc_kind(arch, kind, addend)?;
+                    let s = &mut sections[xdata];
+                    write_addend(kind, &mut s.data, at as usize, addend)?;
+                    s.relocs.push(Reloc { offset: at, symbol, kind: coff_kind });
                 }
-                fields.push((info_at, section_symbol(xdata)));
+                for [start, end, at] in parts {
+                    let mut fields = vec![(start, symbol)];
+                    if arch == Arch::X86_64 {
+                        fields.push((end, symbol));
+                    }
+                    fields.push((info_at + at, section_symbol(xdata)));
+                    entries.push(fields);
+                }
             }
-            Info::Packed(word) => fields.push((word, u32::MAX)),
+            Info::Packed(word) => entries.push(vec![(0, symbol), (word, u32::MAX)]),
         }
         let kind = if arch == Arch::X86_64 { IMAGE_REL_AMD64_ADDR32NB } else { IMAGE_REL_ARM64_ADDR32NB };
-        for (i, (value, symbol)) in fields.into_iter().enumerate() {
-            let offset = entry + 4 * i as u32;
-            sections[pdata].data.u32(value);
-            if symbol != u32::MAX {
-                sections[pdata].relocs.push(Reloc { offset, symbol, kind });
+        for fields in entries {
+            let entry = sections[pdata].place(4, 0)?;
+            for (i, (value, symbol)) in fields.into_iter().enumerate() {
+                let offset = entry + 4 * i as u32;
+                sections[pdata].data.u32(value);
+                if symbol != u32::MAX {
+                    sections[pdata].relocs.push(Reloc { offset, symbol, kind });
+                }
             }
         }
     }

@@ -146,6 +146,15 @@ pub trait MachInst: Clone + Debug {
     fn clobbers(&self) -> u128 {
         0
     }
+
+    /// Physical registers whose values are lost here though the function
+    /// writes nothing in them: where it goes on after another one ran in
+    /// its place (a catch of Windows). A value that lives across it is in
+    /// memory, and the registers it keeps for its caller are not saved for
+    /// it.
+    fn lost(&self) -> u128 {
+        0
+    }
     /// For an instruction that writes one register and reads none, and does
     /// nothing else (a constant, an address): the instruction to emit again
     /// wherever the register is read, rather than keeping its value in a
@@ -560,7 +569,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     None => fixed[n].push((0, use_pos)),
                 }
             }
-            let clobbers = inst.clobbers();
+            let clobbers = inst.clobbers() | inst.lost();
             for (n, ranges) in fixed.iter_mut().enumerate() {
                 if clobbers & (1 << n) != 0 || phys_defs.contains(&n) {
                     match ranges.last_mut() {
@@ -1015,7 +1024,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             // The registers the instruction names or overwrites, which a value
             // in memory may not borrow; and those borrowed, with the class and
             // the slot that keep what they held.
-            let mut taken = inst.clobbers();
+            let mut taken = inst.clobbers() | inst.lost();
             let single = |class: Class| {
                 let pool = info.scratch(class);
                 pool[0] == pool[1]

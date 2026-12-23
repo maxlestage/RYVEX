@@ -680,6 +680,25 @@ pub enum Inst {
     /// The start of a landing block: no code. The unwinder comes here with
     /// the exception in rax and the selector in rdx.
     Landing,
+    /// The start of a landing block of Windows, where the function goes on
+    /// after a catch: no register but rsp has what it had, so that every
+    /// value that lives across the call is in the frame.
+    Resumed,
+    /// Before a call that may throw, in a function that goes on after a
+    /// catch at more than one place: writes which one, `site`, in the frame.
+    Site {
+        slot: u32,
+        site: u32,
+    },
+    /// rax is where the parent of a catch goes on: a displacement from rip
+    /// that the backend of Windows writes, relocated against [`RESUME`].
+    ResumeAt,
+    /// The code of the exception a `__except` stopped (rax) and the number of
+    /// the `__except`, written at the start of the record of the function.
+    Caught {
+        slot: u32,
+        way: u32,
+    },
     /// After a call that may unwind, and the copies of its results: no
     /// code. An exception thrown through the call goes to this block.
     UnwindTo {
@@ -1363,7 +1382,14 @@ impl MachInst for Inst {
             }
             Inst::LoadFrameY { dst, .. } => f(dst, Def),
             Inst::StoreFrameY { src, .. } => f(src, Use),
-            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::UnwindTo { .. } => {}
+            Inst::Jmp { .. }
+            | Inst::Jcc { .. }
+            | Inst::Ud2
+            | Inst::UnwindTo { .. }
+            | Inst::Resumed
+            | Inst::Site { .. }
+            | Inst::Caught { .. } => {}
+            Inst::ResumeAt => f(&mut Reg::phys(RAX), Def),
             Inst::Landing => {
                 f(&mut Reg::phys(RAX), Def);
                 f(&mut Reg::phys(RDX), Def)
@@ -1540,7 +1566,19 @@ impl MachInst for Inst {
             _ => 0,
         }
     }
+
+    fn lost(&self) -> u128 {
+        match self {
+            // The general registers but rsp, and the XMM ones.
+            Inst::Resumed => 0xffff_ffff & !(1 << RSP),
+            _ => 0,
+        }
+    }
 }
+
+/// What the displacement of [`Inst::ResumeAt`] is relocated against: no
+/// symbol of a program.
+pub const RESUME: &str = "\u{1}resume";
 
 impl Inst {
     /// The base of the memory operand of a load, a store, an operation
@@ -2852,6 +2890,29 @@ impl Asm {
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
             Inst::Landing => {}
+            // rsp is that of the end of the prologue: rbp comes from it.
+            Inst::Resumed => {
+                if frame.pointer {
+                    self.rm(None, true, &[0x8d], Reg::phys(RBP), Reg::phys(RSP), frame.size as i32, false);
+                }
+            }
+            Inst::Site { slot, site } => {
+                let (base, off) = frame.at(frame.offset(FrameRef::Slot(*slot)));
+                self.rm(None, false, &[0xc7], Reg::phys(0), base, off, false);
+                self.d(*site as i32);
+            }
+            Inst::ResumeAt => {
+                self.code.extend_from_slice(&[0x48, 0x8d, 0x05]);
+                let offset = self.code.len() as u32;
+                self.relocs.push(CodeReloc { offset, kind: RelocKind::PcRel32, symbol: RESUME.into(), addend: -4 });
+                self.d(0);
+            }
+            Inst::Caught { slot, way } => {
+                let (base, off) = frame.at(frame.offset(FrameRef::Slot(*slot)));
+                self.rm(None, true, &[0x89], Reg::phys(RAX), base, off + 8, false);
+                self.rm(None, true, &[0xc7], Reg::phys(0), base, off, false);
+                self.d(*way as i32);
+            }
             Inst::UnwindTo { block } => {
                 self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }

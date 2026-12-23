@@ -21,7 +21,9 @@
 //!   calls; for a local callee, also how many calls name it and whether its
 //!   address is taken or it is one of [`Module::used`] (the inliner takes a
 //!   local function called once whatever its size). Otherwise only the signature and attributes of the
-//!   callee, whether the module defines it, and whether it is on a cycle;
+//!   callee, whether the module defines it, and whether it is on a cycle.
+//!   The funclets of a function ([`crate::funclets`]), whose code is made
+//!   with its own, count as callees inlined at every level;
 //! - each data object it names: its size, alignment, section and whether it
 //!   is writable; from `-O1`, the bytes of a read-only one, which the
 //!   optimizer reads as constants. A function and data that another module
@@ -49,7 +51,7 @@ use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 8";
+const FORMAT: &str = "ryvex-fingerprint 9";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -166,6 +168,7 @@ fn write_canonical(w: &mut Writer, f: &Function) {
         *v = crate::Value(*n);
     };
     binary::write_signature(w, f);
+    binary::write_funclets(w, f);
     w.uint(f.blocks.len() as u64);
     for b in &f.blocks {
         w.uint(b.insts.len() as u64);
@@ -204,6 +207,7 @@ fn references(f: &Function) -> (Vec<&str>, Vec<&str>) {
                         Clause::Catch(Some(t)) => others.push(t.as_str()),
                         Clause::Catch(None) => {}
                         Clause::Filter(list) => others.extend(list.iter().map(String::as_str)),
+                        Clause::State(_) => {}
                     }
                 }
             }
@@ -213,6 +217,9 @@ fn references(f: &Function) -> (Vec<&str>, Vec<&str>) {
     if let Some(p) = &f.personality {
         others.push(p.as_str());
     }
+    others.extend(f.funclet_symbols());
+    // The code of a function with funclets is made with theirs.
+    calls.extend(f.funclets.iter().flat_map(|all| all.names()));
     (calls, others)
 }
 
@@ -350,7 +357,8 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
     let has_body = |j: usize| !m.functions[j].blocks.is_empty();
     let inlinable = |j: usize| {
         let f = &m.functions[j];
-        settings.inlines() && has_body(j) && !cyclic[j] && f.inline != Inline::Never && f.linkage.is_final()
+        let inlined = settings.inlines() && f.inline != Inline::Never && f.linkage.is_final();
+        has_body(j) && !cyclic[j] && (inlined || f.funclet.is_some())
     };
 
     // The fingerprints, callees first: an inlinable callee is on no cycle,

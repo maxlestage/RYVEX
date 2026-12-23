@@ -1645,6 +1645,12 @@ impl Lower<'_> {
                 self.e(Inst::MovImm { dst: d, imm: x })
             }
             // The exception leaves rax, and the selector rdx when it is read.
+            // Windows: no value comes with a state.
+            I::LandingPad { clauses, .. } if matches!(clauses[..], [ryvex_ir::Clause::State(_)]) => {
+                self.e(Inst::Resumed);
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: d, imm: 0 })
+            }
             I::LandingPad { .. } => {
                 self.e(Inst::Landing);
                 let d = self.reg(v);
@@ -1927,6 +1933,8 @@ impl Lower<'_> {
                 let r = self.reg(level);
                 self.e(Inst::WriteSp { src: r })
             }
+            // What makes the record of the funclets known to them: no code.
+            I::Call(callee, ..) if callee == ryvex_ir::funclets::FRAME => {}
             I::Call(callee, args, _) => self.call(None, &args, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, _) => {
                 let target = self.reg(p);

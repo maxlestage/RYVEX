@@ -201,7 +201,8 @@ fn locals<'k>(kind: &'k InstKind) -> Vec<&'k str> {
         InstKind::AtomicRmw { ptr, value, .. } => [ptr, value].into_iter().for_each(|t| op(&t.value)),
         InstKind::CmpXchg { ptr, cmp, new, .. } => [ptr, cmp, new].into_iter().for_each(|t| op(&t.value)),
         InstKind::VaArg { list, .. } => op(&list.value),
-        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::Unsupported(_) => {}
+        InstKind::CatchPad { args, .. } => args.iter().for_each(|t| op(&t.value)),
+        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::CleanupPad { .. } | InstKind::Unsupported(_) => {}
     }
     out
 }

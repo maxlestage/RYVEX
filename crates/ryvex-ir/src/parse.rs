@@ -377,6 +377,50 @@ impl Parser {
         Ok(m)
     }
 
+    /// The states and the `try` blocks of a function, between brackets
+    /// ([`crate::funclets`]).
+    fn funclets(&mut self) -> Result<crate::Funclets> {
+        use crate::funclets::{Handler, State, To, Try};
+        let mut all = crate::Funclets::default();
+        self.expect('[')?;
+        while !self.eat_punct(']') {
+            if self.eat_word("state") {
+                let to = if self.eat_word("none") { None } else { Some(self.u32()?) };
+                let cleanup = if self.eat_word("cleanup") { Some(self.symbol()?) } else { None };
+                all.states.push(State { to, cleanup });
+            } else if self.eat_word("try") {
+                let low = self.u32()?;
+                if !self.eat_word("to") {
+                    return self.err("expected `to` and the last state of the try");
+                }
+                let high = self.u32()?;
+                if !self.eat_word("until") {
+                    return self.err("expected `until` and the last state of the handlers");
+                }
+                all.tries.push(Try { low, high, catch_high: self.u32()?, handlers: vec![] });
+            } else if self.eat_word("catch") {
+                let flags = self.u32()?;
+                let ty = if self.eat_word("null") { None } else { Some(self.symbol()?) };
+                let object = if self.eat_word("at") { Some(self.u32()?) } else { None };
+                let to = if self.eat_word("funclet") {
+                    To::Funclet(self.symbol()?)
+                } else if self.eat_word("here") {
+                    To::Here(self.u32()?)
+                } else {
+                    return self.err("expected `funclet` or `here`: where the handler is");
+                };
+                match all.tries.last_mut() {
+                    Some(t) => t.handlers.push(Handler { flags, ty, object, to }),
+                    None => return self.err("a `catch` before any `try`"),
+                }
+            } else {
+                return self.err(format!("expected `state`, `try` or `catch`, found {:?}", self.peek()));
+            }
+            self.eat_punct(',');
+        }
+        Ok(all)
+    }
+
     /// The section of `@name`, if it says one: `section ".init_array"`.
     fn section(&mut self, name: &str) -> Result<Option<String>> {
         if !self.eat_word("section") {
@@ -476,6 +520,21 @@ impl Parser {
         let mut f = Function::new(name, params, ret);
         if self.eat_word("personality") {
             f.personality = Some(self.symbol()?);
+        }
+        if self.eat_word("funclets") {
+            f.funclets = Some(Box::new(self.funclets()?));
+        }
+        if self.eat_word("funclet") {
+            let catch = self.eat_word("catch");
+            if !catch && !self.eat_word("cleanup") || !self.eat_word("of") {
+                return self.err("expected `catch of` or `cleanup of`, and the parent of the funclet");
+            }
+            let parent = self.symbol()?;
+            if catch && !self.eat_word("in") {
+                return self.err("expected `in` and the function that goes on after the catch");
+            }
+            let within = if catch { Some(self.symbol()?) } else { None };
+            f.funclet = Some(Box::new(crate::Funclet { parent, within }));
         }
         if self.eat_word("noinline") {
             f.inline = Inline::Never;
@@ -871,7 +930,7 @@ impl Parser {
                 let mut cleanup = false;
                 let mut clauses = vec![];
                 // A landing pad without clauses stands alone on its line.
-                let mut more = ["cleanup", "catch", "filter"].iter().any(|w| self.is_word(w));
+                let mut more = ["cleanup", "catch", "filter", "state"].iter().any(|w| self.is_word(w));
                 while more {
                     if self.eat_word("cleanup") {
                         cleanup = true;
@@ -885,6 +944,8 @@ impl Parser {
                             self.eat_punct(',');
                         }
                         clauses.push(Clause::Filter(types));
+                    } else if self.eat_word("state") {
+                        clauses.push(Clause::State(self.u32()?));
                     } else {
                         return self.err(format!("expected a clause of the landing pad, found {:?}", self.peek()));
                     }

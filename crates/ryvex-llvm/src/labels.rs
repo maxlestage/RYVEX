@@ -103,7 +103,8 @@ fn operands<'a>(k: &'a InstKind, f: &mut dyn FnMut(&'a Operand)) {
         InstKind::ShuffleVector { a, b, mask } => [a, b, mask].into_iter().for_each(|x| f(&x.value)),
         InstKind::CmpXchg { ptr, cmp, new, .. } => [ptr, cmp, new].into_iter().for_each(|x| f(&x.value)),
         InstKind::VaArg { list, .. } => f(&list.value),
-        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::Unsupported(_) => {}
+        InstKind::CatchPad { args, .. } => args.iter().for_each(|x| f(&x.value)),
+        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::CleanupPad { .. } | InstKind::Unsupported(_) => {}
     }
 }
 
@@ -428,7 +429,11 @@ impl<'m> Labels<'m> {
                 let s = self.operand(f, &value.value);
                 if self.settled { Self::cast(op, s) } else { s }
             }
-            InstKind::VaArg { .. } | InstKind::LandingPad { .. } | InstKind::Unsupported(_) => other(),
+            InstKind::VaArg { .. }
+            | InstKind::LandingPad { .. }
+            | InstKind::CatchPad { .. }
+            | InstKind::CleanupPad { .. }
+            | InstKind::Unsupported(_) => other(),
             k => {
                 let mut s = Set::new();
                 operands(k, &mut |o| s.extend(self.operand(f, o)));
