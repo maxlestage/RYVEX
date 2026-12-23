@@ -77,6 +77,44 @@ impl Fx<'_, '_> {
         self.const_int(&crate::llvm::Typed { ty: a.ty.clone(), value: a.value.clone() })
     }
 
+    /// The address the function returns to, that of its place in memory, or
+    /// that of the frame. Every backend saves the return address at a place
+    /// it keeps from the arguments on the stack ([`Inst::StackArgs`]), but
+    /// that of SPARC64, where it stays in a register window, and that of
+    /// Windows on ARM64. The frame is what clang gives where a chain of
+    /// frames starts there (the place of the saved frame pointer on x86,
+    /// AArch64 and ARMv7, the top of the frame on RISC-V and LoongArch64),
+    /// else its top.
+    fn frame(&mut self, name: &str, base: &str) -> Result<Vec<Value>, Error> {
+        // On RISC-V, LoongArch64, MIPS64 and ARMv7, the words of the
+        // registers of a function with variable arguments are above.
+        let home16 = -i64::from(self.below.next_multiple_of(16));
+        let home8 = -i64::from(self.below.next_multiple_of(8));
+        let (ret, frame) = match self.cx.abi {
+            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 => (-8, -16),
+            Abi::Win64 => (-40, -48),
+            Abi::I386 => (-4, -8),
+            Abi::Lp64d | Abi::Ilp32d | Abi::La64 | Abi::N64 => (home16 - 8, home16),
+            Abi::AapcsVfp | Abi::AapcsSoftfp => (home8 - 4, home8 - 8),
+            // At 16 bytes of the frame of the caller, whose area of
+            // parameters starts at 32, or 48 in ELFv1.
+            Abi::Elfv2 if self.cx.target.abi == ryvex_codegen::Abi::Elfv1 => (-96, -112),
+            Abi::Elfv2 => (-80, -96),
+            // `%r14` in the save area the caller gives.
+            Abi::S390x => (-48, -160),
+            Abi::V9 | Abi::WinA64 => return err(format!("the intrinsic @{name} is not supported on this target")),
+        };
+        let args = self.push(Inst::StackArgs(0), Some(Type::Ptr));
+        Ok(vec![match base {
+            "returnaddress" => self.load(Type::Ptr, args, ret),
+            "frameaddress" => self.ptr_add_k(args, frame),
+            _ if matches!(self.cx.abi, Abi::SysV | Abi::Win64 | Abi::I386 | Abi::Aapcs64 | Abi::Apple64) => {
+                self.ptr_add_k(args, ret)
+            }
+            _ => return err(format!("the intrinsic @{name} is not supported on this target")),
+        }])
+    }
+
     /// A bit for each element of the vector `arg`, set where the element, as
     /// an integer, compares so with 0, the first in the lowest bit of `ret`.
     fn signs(&mut self, name: &str, arg: &Arg, cond: &str, ret: &Ty) -> Result<Vec<Value>, Error> {
@@ -204,6 +242,13 @@ impl Fx<'_, '_> {
             // The barriers of `<arm_acle.h>`, by the instruction itself.
             "aarch64" if self.cx.target.arch == Arch::Aarch64 && matches!(parts[1..], ["isb" | "dmb" | "dsb"]) => {
                 return self.barrier(name, parts[1], a(0)?, 16);
+            }
+            "returnaddress" | "frameaddress" | "addressofreturnaddress" => {
+                let level = args.first().map(|a| self.const_arg(a));
+                if !matches!(level, None | Some(Some(0))) {
+                    return err(format!("@{name} of a caller (a level above 0) is not supported"));
+                }
+                return self.frame(name, base);
             }
             // The number a `landingpad` gives for a type it catches.
             "eh" if two == "eh.typeid" => {

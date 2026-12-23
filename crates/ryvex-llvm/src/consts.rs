@@ -266,19 +266,25 @@ pub fn write(
             };
             // The first element is the lowest bit, or the highest one on a
             // big-endian target.
-            let mut bits = 0i128;
+            let size = lay.store_size(&Ty::Int(n))? as usize;
             for i in 0..n {
                 let element = match c {
                     Const::Aggregate(items) => items.get(i as usize).map(|i| &i.1),
                     Const::Splat(item) => Some(&item.1),
                     _ => None,
                 };
-                let at = if lay.order == ryvex_ir::ByteOrder::Big { n - 1 - i } else { i };
-                bits |= bit(element)? << at;
+                let place = if lay.order == ryvex_ir::ByteOrder::Big { n - 1 - i } else { i };
+                // The byte of this bit of the integer.
+                let byte = place as usize / 8;
+                let byte = if lay.order == ryvex_ir::ByteOrder::Big { size - 1 - byte } else { byte };
+                bytes[at + byte] |= (bit(element)? as u8) << (place % 8);
             }
-            return write(lay, aliases, own, &Ty::Int(n), &Const::Int(bits), bytes, at, relocs);
+            return Ok(());
         }
         Const::Bytes(b) => {
+            if !matches!(rty, Ty::Array(n, _) if *n as usize == b.len()) {
+                return Err(Error::new(0, format!("a string of {} bytes in a constant of another size", b.len())));
+            }
             bytes[at..at + b.len()].copy_from_slice(b);
             return Ok(());
         }

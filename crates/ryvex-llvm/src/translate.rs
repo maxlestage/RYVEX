@@ -1010,6 +1010,10 @@ pub(crate) struct Fx<'a, 'm> {
     /// The list of the blocks of the `alloca`s of a size known only when
     /// the program runs, if the function has any: see [`DYNAMIC_ALLOCA`].
     pub dynamic: Option<Value>,
+    /// The bytes right below the arguments on the stack that hold those of
+    /// the registers, in a function with variable arguments whose `va_list`
+    /// is a pointer.
+    pub below: u32,
     /// The block being translated may run again: an `alloca` there is not
     /// one slot of the frame.
     repeated: bool,
@@ -1060,6 +1064,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         va: None,
         swift_error: None,
         dynamic: None,
+        below: 0,
         repeated: false,
         unwind: None,
         scratch: None,
@@ -1963,6 +1968,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             // aligned too.
             let word = self.lay().ptr_bytes as i64;
             let below = if placed.va_words.is_empty() { 0 } else { (-placed.va_start).max(0) as u32 };
+            self.below = below;
             let args = self.push(Inst::StackArgs(below), Some(Type::Ptr));
             for (k, &i) in placed.va_words.iter().enumerate() {
                 self.store(params[i], args, placed.va_start + word * k as i64);
@@ -2170,8 +2176,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if a == b { Term::Jump(a) } else { Term::Br(c, a, b) }
             }
             llvm::Term::Switch { value, default, cases } => {
-                if self.is_i128(&value.ty) {
-                    return err("switch on an i128 is not supported");
+                if self.is_i128(&value.ty) || self.is_wide(&value.ty) {
+                    let term = self.wide_switch(value, default, cases)?;
+                    self.f.blocks[self.cur.index()].term = term;
+                    return Ok(());
                 }
                 let v = self.scalar_op(value)?;
                 // An integer of an odd width (i4) is kept zero-extended in
@@ -2215,6 +2223,29 @@ impl<'a, 'm> Fx<'a, 'm> {
         };
         self.f.blocks[self.cur.index()].term = term;
         Ok(())
+    }
+
+    /// A `switch` on an integer of several words: one on the number of the
+    /// case whose words are all the same, 0 for the default.
+    fn wide_switch(&mut self, value: &Typed, default: &str, cases: &[(Const, String)]) -> Result<Term, Error> {
+        let words = self.typed(value)?;
+        let mut which = self.iconst(Type::I64, 0);
+        let mut list = vec![];
+        for (n, (c, l)) in cases.iter().enumerate() {
+            let known = match consts::eval(self.lay(), &self.cx.aliases, &value.ty, c)? {
+                Some(CVal::Int(x)) => self.constant(&value.ty, &Const::Int(x))?,
+                _ => return err("a case of a switch that is not an integer"),
+            };
+            let mut same = self.iconst(Type::I8, 1);
+            for (&x, y) in words.iter().zip(known) {
+                let equal = self.icmp(ICond::Eq, x, y);
+                same = self.bin(BinOp::And, same, equal);
+            }
+            let number = self.iconst(Type::I64, n as u64 + 1);
+            which = self.select(same, number, which);
+            list.push((n as u64 + 1, self.block_of(l)?));
+        }
+        Ok(Term::Switch(which, list, self.block_of(default)?))
     }
 
     /// Ends the current block with a trap and goes on in a new block that
@@ -2422,7 +2453,19 @@ impl<'a, 'm> Fx<'a, 'm> {
                     // A vector of i1 is not put in memory: its bits in a
                     // doubleword, shifted by the index (clang indexes its
                     // constants so, for the lanes of a comparison).
-                    None if matches!(self.lay().resolve(&e)?, Ty::Int(1)) && n <= 64 && !v.is_empty() => {
+                    // One by one past the bits of a doubleword.
+                    None if matches!(self.lay().resolve(&e)?, Ty::Int(1)) && n > 64 => {
+                        let i = self.scalar_op(index)?;
+                        let i = self.resize(i, Type::I64);
+                        let mut found = v[0];
+                        for (k, &x) in v.iter().enumerate().skip(1) {
+                            let k = self.iconst(Type::I64, k as u64);
+                            let here = self.icmp(ICond::Eq, i, k);
+                            found = self.select(here, x, found);
+                        }
+                        vec![found]
+                    }
+                    None if matches!(self.lay().resolve(&e)?, Ty::Int(1)) && !v.is_empty() => {
                         let t = self.ty(v[0]);
                         let mut word = self.iconst(Type::I64, 0);
                         for (k, &x) in v.iter().enumerate() {
@@ -2451,9 +2494,18 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::InsertElement { vector, value, index } => {
                 let mut v = self.typed(vector)?;
-                let x = self.typed(value)?;
+                let mut x = self.typed(value)?;
                 let (n, e) = self.lanes(&vector.ty)?;
                 let per = v.len() / n.max(1);
+                // clang writes the element of a vector of booleans as an
+                // integer as wide as the vector, 0 or 1.
+                if *self.lay().resolve(&e)? == Ty::Int(1)
+                    && *self.lay().resolve(&value.ty)? != Ty::Int(1)
+                    && !x.is_empty()
+                {
+                    let bit = self.resize(x[0], Type::I8);
+                    x = vec![self.bin_k(BinOp::And, bit, 1)];
+                }
                 match self.const_int(index) {
                     Some(i) if (i as usize) < n => {
                         v[i as usize * per..(i as usize + 1) * per].copy_from_slice(&x);
@@ -2490,6 +2542,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let y = self.typed(b)?;
                 let (n, e) = self.lanes(&a.ty)?;
                 let per = x.len() / n.max(1);
+                // clang writes some shuffles whose operand has another type
+                // than where it is computed (the elements of a wide vector
+                // of booleans, as wide integers).
+                let leaves = self.leaves(&a.ty)?.len();
+                if x.len() != leaves || y.len() != leaves {
+                    return err("shufflevector of a value of another type");
+                }
                 let (m, _) = self.lanes(&mask.ty)?;
                 let picks: Vec<Option<usize>> = match &mask.value {
                     Operand::Const(Const::Aggregate(items)) => items
@@ -3064,9 +3123,50 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok(out)
     }
 
+    /// A `bitcast` between a vector of more than 64 booleans and the integer
+    /// of its bits, whose words have 64 of them each, the lowest first; `None`
+    /// for another one.
+    fn wide_flags(&mut self, from: &Ty, v: &[Value], to: &Ty) -> Result<Option<Vec<Value>>, Error> {
+        let flags = |t: &Ty| Ok(self.lay().vector_of_bits(t)?.filter(|n| *n > 64));
+        let word = |t: &Ty| matches!(self.lay().resolve(t), Ok(Ty::Int(_)));
+        let (gather, n) = match (flags(from)?, flags(to)?) {
+            (Some(n), None) if word(to) => (true, n as usize),
+            (None, Some(n)) if word(from) => (false, n as usize),
+            _ => return Ok(None),
+        };
+        // The first element is the lowest bit, or the highest one on a
+        // big-endian target.
+        let big = self.lay().order == ByteOrder::Big;
+        let place = |i: usize| if big { n - 1 - i } else { i };
+        if !gather {
+            let bit = |fx: &mut Self, i: usize| {
+                let x = fx.resize(v[place(i) / 64], Type::I64);
+                let x = fx.bin_k(BinOp::LShr, x, place(i) as u64 % 64);
+                let x = fx.bin_k(BinOp::And, x, 1);
+                fx.resize(x, Type::I8)
+            };
+            return Ok(Some((0..n).map(|i| bit(self, i)).collect()));
+        }
+        let leaves = self.leaves(to)?;
+        let mut words: Vec<Value> = leaves.iter().map(|_| self.iconst(Type::I64, 0)).collect();
+        for (i, &x) in v.iter().enumerate() {
+            let x = self.resize(x, Type::I64);
+            let x = self.bin_k(BinOp::And, x, 1);
+            let x = self.bin_k(BinOp::Shl, x, place(i) as u64 % 64);
+            let word = place(i) / 64;
+            words[word] = self.bin(BinOp::Or, words[word], x);
+        }
+        Ok(Some(leaves.iter().zip(words).map(|(l, w)| self.resize(w, l.ty)).collect()))
+    }
+
     pub fn convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
         if op != "bitcast" && (self.is_fp80(from) || self.is_fp80(to)) {
             return self.x87_convert(op, from, v, to);
+        }
+        if op == "bitcast"
+            && let Some(r) = self.wide_flags(from, &v, to)?
+        {
+            return Ok(r);
         }
         let bits_of_fp80 = op == "bitcast" && (self.is_fp80(from) || self.is_fp80(to));
         if (self.is_wide(from) || self.is_wide(to)) && !bits_of_fp80 {

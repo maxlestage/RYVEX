@@ -2045,7 +2045,7 @@ fn barriers_with_a_number_are_the_instructions_of_clang() {
             continue;
         }
         let barriers = |code: &[u8]| -> Vec<u32> {
-            let words = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            let words = code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c));
             let mut found: Vec<u32> = words.filter(|w| is(*w)).collect();
             found.sort();
             found

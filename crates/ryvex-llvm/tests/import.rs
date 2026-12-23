@@ -848,8 +848,97 @@ define i32 @main() {{
     assert_eq!(bytes(Arch::S390x, "v"), [0b1011, 0b0000_0100]);
     assert_eq!(bytes(Arch::S390x, "s"), [5, 0b110, 1, 0xff, 0, 0x80]);
 
-    let e = error("define void @f(ptr %p) {\n  %v = load <65 x i1>, ptr %p\n  ret void\n}");
+    let e = error("define void @f(ptr %p) {\n  %v = load <4097 x i1>, ptr %p\n  ret void\n}");
     assert!(e.message.contains("vectors of i1 in memory are not supported"), "{e}");
+}
+
+/// Vectors of more than 64 bits, constants of both byte orders and a switch
+/// on 128 bits whose cases differ in one half only.
+#[test]
+fn wide_vectors_of_bits_and_wide_switches() {
+    const VALUES: &str = r#"
+@w = global <65 x i1> <i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 1>, align 16
+"#;
+    let bytes = |arch: Arch| ryvex_llvm::import(VALUES, arch).unwrap().data[0].bytes[..9].to_vec();
+    assert_eq!(bytes(Arch::X86_64), [1, 2, 0, 0, 0, 0, 0, 0, 1]);
+    // Element 0 is the highest bit of the integer there, as clang writes it.
+    assert_eq!(bytes(Arch::S390x), [1, 0, 0x80, 0, 0, 0, 0, 0, 1]);
+
+    let (_, code) = run(r#"
+@n = global i128 18446744073709551617
+define i32 @of(i128 %x) {
+  switch i128 %x, label %none [
+    i128 1, label %low
+    i128 18446744073709551616, label %high
+    i128 18446744073709551617, label %both
+    i128 -1, label %all
+  ]
+low:
+  ret i32 1
+high:
+  ret i32 2
+both:
+  ret i32 3
+all:
+  ret i32 4
+none:
+  ret i32 0
+}
+define i32 @main() {
+  %n = load volatile i128, ptr @n
+  %a = call i32 @of(i128 %n)
+  %low = and i128 %n, 1
+  %b = call i32 @of(i128 %low)
+  %high = sub i128 %n, 1
+  %c = call i32 @of(i128 %high)
+  %m = sub i128 0, %low
+  %d = call i32 @of(i128 %m)
+  %two = shl i128 %n, 1
+  %e = call i32 @of(i128 %two)
+  %a2 = shl i32 %a, 6
+  %b2 = shl i32 %b, 4
+  %c2 = shl i32 %c, 2
+  %s1 = or i32 %a2, %b2
+  %s2 = or i32 %s1, %c2
+  %s3 = add i32 %s2, %d
+  %s4 = sub i32 %s3, %e
+  ret i32 %s4
+}
+"#);
+    assert_eq!(code, 3 * 64 + 16 + 8 + 4);
+}
+
+/// The IR clang makes of an element written in a wide vector of booleans
+/// uses a vector of integers as one of `i1`: an error, not a panic.
+#[test]
+fn a_shuffle_of_a_value_of_another_type() {
+    let e = error(
+        "define void @f(ptr %p) {\n  %b = shufflevector <256 x i256> zeroinitializer, <256 x i256> poison, <256 x i32> \
+         zeroinitializer\n  %c = shufflevector <256 x i1> %b, <256 x i1> poison, <256 x i32> zeroinitializer\n  \
+         store <256 x i1> %c, ptr %p\n  ret void\n}",
+    );
+    assert!(e.message.contains("another type"), "{e}");
+}
+
+/// The return address and the frame of a function that called this one, and
+/// both where the backend keeps them at no fixed place.
+#[test]
+fn frames_that_are_refused() {
+    let ir = |triple: &str, what: &str, level: u32| {
+        format!(
+            "target triple = \"{triple}\"\ndeclare ptr @llvm.{what}(i32)\n\
+             define ptr @f() {{\n  %r = call ptr @llvm.{what}(i32 {level})\n  ret ptr %r\n}}\n"
+        )
+    };
+    for what in ["returnaddress", "frameaddress.p0"] {
+        assert!(ryvex_llvm::import(&ir("x86_64-unknown-linux-gnu", what, 0), Arch::X86_64).is_ok(), "{what}");
+        for (triple, arch, level) in
+            [("x86_64-unknown-linux-gnu", Arch::X86_64, 1), ("sparc64-unknown-linux-gnu", Arch::Sparc64, 0)]
+        {
+            let e = ryvex_llvm::import(&ir(triple, what, level), arch).unwrap_err();
+            assert!(e.message.contains("address"), "{triple} {what}: {e}");
+        }
+    }
 }
 
 /// The loads and stores under a mask, each lane on its own: a mask known

@@ -93,13 +93,10 @@ const NOT_FOR_WINDOWS: [(&str, &str); 13] = [
 
 /// What the importer refuses of these programs: the file, the level, and
 /// what it says. Without optimization clang multiplies two `long long`
-/// with a check of overflow in 65 bits. A label as a value is the address
-/// of a block in its IR.
-const REFUSED: [(&str, &str, &str); 3] = [
-    ("builtins.c", "-O0", "i65"),
-    ("label_values.c", "-O0", "BlockAddress"),
-    ("label_values.c", "-O2", "BlockAddress"),
-];
+/// with a check of overflow in 65 bits. Labels are stored through a
+/// parameter and given to a function.
+const REFUSED: [(&str, &str, &str); 3] =
+    [("builtins.c", "-O0", "i65"), ("label_values.c", "-O0", "of a label"), ("label_values.c", "-O2", "of a label")];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
 /// own.

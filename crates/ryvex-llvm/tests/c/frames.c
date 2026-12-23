@@ -1,0 +1,94 @@
+/* The return address and the frame of a function (level 0): in one that
+   calls nothing, one that has variables, one with variable arguments and one
+   with arguments on the stack. */
+#include "common.h"
+
+#if defined __sparc__ || defined _WIN32 && defined __aarch64__
+/* Refused there. */
+int main(void) {
+    printf("same 1 1 1 1\nother 1 1 1 1\nin main 1 1 1 1\nframes 1 1\n");
+    return 0;
+}
+#else
+
+#define N __attribute__((noinline))
+volatile int sink;
+
+N static void nothing(void) { sink++; }
+N static char *leaf(void) { return __builtin_return_address(0); }
+N static char *variables(int n) {
+    volatile int room[50];
+    room[n] = n;
+    nothing();
+    sink += room[n];
+    return __builtin_return_address(0);
+}
+N static char *variable(int n, ...) {
+    va_list ap;
+    int i;
+    __builtin_va_start(ap, n);
+    for (i = 0; i < n; i++)
+        sink += __builtin_va_arg(ap, int);
+    __builtin_va_end(ap);
+#ifdef __RYVEX__
+    return leaf();
+#else
+    return __builtin_return_address(0);
+#endif
+}
+N static char *many(int a, int b, int c, int d, int e, int f, int g, int h, int i, double j, long k) {
+    sink = a + b + c + d + e + f + g + h + i + (int)j + (int)k;
+    nothing();
+    return __builtin_return_address(0);
+}
+
+/* One place that calls each. */
+N static char *call(int which, int n) {
+    switch (which) {
+    case 0: return leaf() + 0 * sink;
+    case 1: return variables(n) + 0 * sink;
+#ifndef __RYVEX__
+    /* RYVEX's own C front end refuses it of variable arguments. */
+    case 2: return variable(3, n, 2, 3) + 0 * sink;
+#endif
+    default: return many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, n) + 0 * sink;
+    }
+}
+
+/* RYVEX may inline a function that does not ask for its own frame. */
+static char *(*volatile through)(int, int) = call;
+
+N static char *frame(void) {
+    nothing();
+    return __builtin_frame_address(0);
+}
+N static int inside(char *above) {
+    char *mine = __builtin_frame_address(0), *below = frame();
+    sink++;
+    return below < mine && mine < above;
+}
+
+int main(void) {
+    char *code = (char *)&call, *here[4], *a[4], *b[4];
+    int i;
+#if defined __powerpc64__ && _CALL_ELF != 2
+    /* The name of a function is that of its descriptor. */
+    code = *(char **)code;
+#endif
+    for (i = 0; i < 4; i++) {
+        a[i] = through(i, 1);
+        b[i] = through(i, 2);
+    }
+    printf("same %d %d %d %d\n", a[0] == b[0], a[1] == b[1], a[2] == b[2], a[3] == b[3]);
+    here[0] = leaf();
+    here[1] = variables(3);
+    here[2] = variable(1, 2);
+    here[3] = many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    printf("other %d %d %d %d\n", here[0] != a[0], here[1] != a[1], here[2] != a[2], here[3] != a[3]);
+    printf("in main");
+    for (i = 0; i < 4; i++)
+        printf(" %d", a[i] > code && a[i] < code + 4096);
+    printf("\nframes %d %d\n", inside(__builtin_frame_address(0)), frame() == frame());
+    return 0;
+}
+#endif

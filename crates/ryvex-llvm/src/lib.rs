@@ -92,6 +92,11 @@
 //! memory at a label, or gives it to a function or another module, is refused
 //! (see the module `labels`).
 //!
+//! `llvm.returnaddress` and `llvm.frameaddress` are read for the function
+//! itself (level 0), from the place where its backend keeps the address it
+//! returns to; those of its callers are refused, as is any on SPARC64 and on
+//! Windows ARM64, where that place is not fixed.
+//!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
 //! function returns or resumes an exception; a function an exception leaves

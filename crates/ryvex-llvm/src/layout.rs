@@ -184,7 +184,7 @@ impl<'m> Layout<'m> {
     }
 
     /// Refuses the values in memory whose bits RYVEX does not place: those
-    /// with a vector of integers that are not of 1 (of 64 of them at most),
+    /// with a vector of integers that are not of 1,
     /// 8, 16, 32, 64 or 128 bits.
     pub fn in_memory(&self, ty: &Ty) -> Result<(), Error> {
         if self.vector_of_bits(ty)?.is_some() {
@@ -202,12 +202,14 @@ impl<'m> Layout<'m> {
         }
     }
 
-    /// The number of elements of a vector of `i1`, of 64 at most: in memory
+    /// The number of elements of a vector of `i1`: in memory
     /// it is the integer of as many bits, which a `bitcast` gives, and not
     /// one byte for each of its leaves.
     pub fn vector_of_bits(&self, ty: &Ty) -> Result<Option<u32>, Error> {
         Ok(match self.resolve(ty)? {
-            Ty::Vector(n @ 1..=64, e) if *self.resolve(e)? == Ty::Int(1) => Some(*n as u32),
+            Ty::Vector(n, e) if (1..=MAX_LEAVES as u64).contains(n) && *self.resolve(e)? == Ty::Int(1) => {
+                Some(*n as u32)
+            }
             _ => None,
         })
     }
