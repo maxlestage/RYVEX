@@ -2455,3 +2455,45 @@ fn labels_are_followed_through_large_tables() {
         assert_eq!(run(&text).1, 2, "{count}");
     }
 }
+
+/// Labels in the constants of any instruction: compared where they are, and
+/// refused where a pointer made from a number leads them out of sight.
+#[test]
+fn labels_in_constants_and_through_numbers() {
+    let compared = |cond: &str, other: &str| {
+        run(&format!(
+            "define i32 @main() {{
+entry:
+  br i1 icmp {cond} (ptr blockaddress(@main, %a), ptr {other}), label %a, label %b
+a:
+  ret i32 1
+b:
+  ret i32 2
+}}"
+        ))
+        .1
+    };
+    assert_eq!(compared("eq", "blockaddress(@main, %a)"), 1);
+    assert_eq!(compared("eq", "blockaddress(@main, %b)"), 2);
+    assert_eq!(compared("ne", "null"), 1);
+
+    for place in ["getelementptr i8, ptr null, i64 %n", "getelementptr i8, ptr %other, i64 %n"] {
+        let e = error(&format!(
+            "define i32 @main() {{
+entry:
+  %x = alloca ptr, align 8
+  %other = alloca ptr, align 8
+  %n = ptrtoint ptr %x to i64
+  %q = {place}
+  store ptr blockaddress(@main, %a), ptr %q, align 8
+  %v = load i64, ptr %x, align 8
+  %s = lshr i64 %v, 4
+  %t = trunc i64 %s to i32
+  ret i32 %t
+a:
+  ret i32 7
+}}"
+        ));
+        assert!(e.message.contains("the address of a label"), "{e}");
+    }
+}

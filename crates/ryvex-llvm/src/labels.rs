@@ -327,13 +327,27 @@ impl<'m> Labels<'m> {
             Const::Aggregate(items) => items.iter().flat_map(|(_, c)| self.constant(c)).collect(),
             Const::Splat(item) => self.constant(&item.1),
             Const::Expr(e) => match &**e {
-                ConstExpr::Gep { base, .. } => self.constant(&base.1),
+                ConstExpr::Gep { base, indices, .. } => {
+                    let by = indices.iter().flat_map(|(_, c)| self.constant(c)).collect();
+                    self.place(self.constant(&base.1), by)
+                }
                 ConstExpr::Cast { op, value, .. } => Self::cast(op, self.constant(&value.1)),
                 ConstExpr::Bin { a, b, .. } => both(&a.1, &b.1),
                 ConstExpr::Icmp { .. } => Set::new(),
             },
             _ => Set::new(),
         }
+    }
+
+    /// Where a base moved by indices points: into the object of the base,
+    /// and into those whose addresses are among the indices. From null, it is
+    /// where the indices say.
+    fn place(&self, mut base: Set, by: Set) -> Set {
+        if !base.is_empty() {
+            base.extend(by.into_iter().filter(|a| matches!(a, Atom::Object(_))));
+            return base;
+        }
+        if self.settled { Self::cast("inttoptr", by) } else { by }
     }
 
     /// A pointer made from a number that comes from no pointer known is one
@@ -398,9 +412,10 @@ impl<'m> Labels<'m> {
                 }
                 other()
             }
-            // It points into the object its base points to, whatever the
-            // indices.
-            InstKind::Gep { base, .. } => self.operand(f, &base.value),
+            InstKind::Gep { base, indices, .. } => {
+                let by = indices.iter().flat_map(|i| self.operand(f, &i.value)).collect();
+                self.place(self.operand(f, &base.value), by)
+            }
             // The distance of two places of one object leads to no other.
             InstKind::Bin { op, a, b, .. } if op == "sub" => {
                 let (a, b) = (self.operand(f, a), self.operand(f, b));
@@ -695,7 +710,8 @@ fn constants(func: &mut Function, f: &mut dyn FnMut(&mut Const) -> Result<(), Er
                     of(b)?;
                 }
                 InstKind::Cast { value, .. } | InstKind::Freeze(value) => of(&mut value.value)?,
-                InstKind::Select { a, b, .. } | InstKind::ShuffleVector { a, b, .. } => {
+                InstKind::Select { cond: x, a, b } | InstKind::ShuffleVector { a, b, mask: x } => {
+                    of(&mut x.value)?;
                     of(&mut a.value)?;
                     of(&mut b.value)?;
                 }
@@ -730,8 +746,10 @@ fn constants(func: &mut Function, f: &mut dyn FnMut(&mut Const) -> Result<(), Er
                 _ => {}
             }
         }
-        if let Term::IndirectBr(p, _) = &mut b.term {
-            of(&mut p.value)?;
+        match &mut b.term {
+            Term::IndirectBr(v, _) | Term::CondBr(v, ..) | Term::Ret(Some(v)) | Term::Resume(v) => of(&mut v.value)?,
+            Term::Switch { value, .. } => of(&mut value.value)?,
+            _ => {}
         }
     }
     Ok(())
@@ -780,6 +798,10 @@ pub fn numbered(m: &Module) -> Result<Module, Error> {
         if used {
             f.blocks.push(BasicBlock { name: wrong, insts: vec![], term: Term::Unreachable, line: f.line });
         }
+    }
+    // A label in a place this pass does not know of.
+    if needed(&out) {
+        return Err(Error::new(0, "the address of a label is not supported where the module has it"));
     }
     Ok(out)
 }
