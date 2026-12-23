@@ -20,8 +20,10 @@
 
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
+use ryvex_ir::ByteOrder;
 
 pub const R0: u8 = 0;
 pub const R1: u8 = 1;
@@ -364,6 +366,14 @@ pub enum Inst {
     Jump {
         target: usize,
     },
+    /// To the block of `targets` of the number `index`, through the table of
+    /// jumps `table` (see [`ryvex_codegen::switches::Tables`]). The index is
+    /// below the length of the table.
+    TableJump {
+        index: Reg,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     /// To `target` if `a cond b`, else on.
     Branch {
         cond: Cond,
@@ -609,6 +619,7 @@ impl MachInst for Inst {
             }
             Inst::BranchImm { a, .. } => f(a, Use),
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::TableJump { index, .. } => f(index, UseDef),
             Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(R6), Def);
@@ -847,6 +858,22 @@ const CLGIJ: u8 = 0x7d;
 /// `xc`: "exclusive or" of bytes of memory.
 const XC: u8 = 0xd7;
 
+/// Writes the heads of loops that end in a table of jumps again at the end
+/// of the blocks that jump to them ([`ryvex_codegen::switches`]). Gives the
+/// blocks nothing reaches any more, which write no code.
+pub fn repeat_heads(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) -> Vec<bool> {
+    ryvex_codegen::switches::repeat_heads(
+        blocks,
+        |i| match i {
+            Inst::TableJump { .. } => End::Table,
+            Inst::Jump { target } => End::Jump(*target),
+            _ => End::Other,
+        },
+        |i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } | Inst::UnwindTo { .. }),
+        |i, b| matches!(i, Inst::Branch { target, .. } | Inst::BranchImm { target, .. } | Inst::Jump { target } if *target == b),
+    )
+}
+
 /// A jump to a block to place once every block has its address.
 struct Fixup {
     /// Where the instruction that jumps starts.
@@ -862,6 +889,8 @@ enum FixKind {
     Rel16,
     /// 32 bits of halfwords: ±4 GiB.
     Rel32,
+    /// The address of a table of jumps, by `larl`: ±4 GiB.
+    Table,
 }
 
 /// Machine code being written, with the jumps to fix once blocks are placed.
@@ -880,6 +909,8 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// The tables of jumps, written after the code.
+    tables: Tables,
     /// The rules of call frame information of the code, each from its
     /// offset: those of the prologue ([`Asm::prologue`]) and of the
     /// epilogues.
@@ -904,6 +935,7 @@ impl Asm {
             forms,
             first_form,
             site: 0,
+            tables: Tables::default(),
             cfi: vec![],
             calls: vec![],
         }
@@ -1384,6 +1416,17 @@ impl Asm {
                     self.svc(0)
                 }
             },
+            Inst::TableJump { index, table, targets } => {
+                // The entries are the distances of the blocks from the
+                // table: `sllg`, `larl`, `lgf`, `b`.
+                let index = r(index);
+                self.shift(AluOp::Shl, index, index, 0, 2);
+                self.tables.jump(*table, targets, None);
+                self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::Table, target: *table, site: 0 });
+                self.ril(0xc0, LARL, R1, 0);
+                self.rxy(0xe3, LGF, index, index, R1, 0);
+                self.bytes(&[0x47, 0xf0 | index, R1 << 4, 0]);
+            }
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(*target)
@@ -1606,13 +1649,22 @@ impl Asm {
     /// Places the jumps between blocks. When one does not reach its block,
     /// gives the forms to write the function again with.
     pub fn finish(&mut self) -> Result<(), Vec<u8>> {
-        let rel = |asm: &Asm, f: &Fixup| (asm.block_at[f.target] as i64 - f.at as i64) / 2;
+        let tables = self.tables.places(self.code.len());
+        let rel = |asm: &Asm, f: &Fixup| {
+            let to = if f.kind == FixKind::Table { tables[&f.target] } else { asm.block_at[f.target] };
+            (to as i64 - f.at as i64) / 2
+        };
         let mut grow = vec![];
         for f in &self.fixups {
             let rel = rel(self, f);
             let ok = match f.kind {
                 FixKind::Rel16 => fits16(rel),
                 FixKind::Rel32 => i32::try_from(rel).is_ok(),
+                // The entries have 32 bits too, and count bytes.
+                FixKind::Table => {
+                    assert!(i32::try_from(rel * 2).is_ok(), "a function of more than 2 GiB");
+                    true
+                }
             };
             if !ok {
                 grow.push(f.site);
@@ -1631,9 +1683,10 @@ impl Asm {
             let at = f.at + 2;
             match f.kind {
                 FixKind::Rel16 => self.code[at..at + 2].copy_from_slice(&(rel as i16).to_be_bytes()),
-                FixKind::Rel32 => self.code[at..at + 4].copy_from_slice(&(rel as i32).to_be_bytes()),
+                FixKind::Rel32 | FixKind::Table => self.code[at..at + 4].copy_from_slice(&(rel as i32).to_be_bytes()),
             }
         }
+        self.tables.write(&mut self.code, &self.block_at, ByteOrder::Big);
         Ok(())
     }
 }
@@ -1696,5 +1749,39 @@ mod tests {
         a.block_at[1] = a.code.len();
         a.finish().unwrap();
         assert_eq!(a.code[..6], [0xc0, 0xf4, 0, 0, 0x88, 0xb8]);
+    }
+
+    /// A jump through a table, whose entries are the distances of the
+    /// blocks from it, as llvm-mc encodes its instructions.
+    #[test]
+    fn tables_of_jumps() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            dynamic: false,
+            outgoing: 0,
+            spill_base: 0,
+            saved_floats: vec![],
+            first_saved: 6,
+            size: 0,
+            realign: false,
+        };
+        let mut a = Asm::new(2, vec![]);
+        a.emit(&Inst::TableJump { index: Reg::phys(3), table: 0, targets: [0, 1, 0].into() }, &frame, None);
+        a.block_at[1] = a.code.len();
+        a.finish().unwrap();
+        // sllg %r3, %r3, 2; larl %r1, .+18; lgf %r3, 0(%r3,%r1); b
+        // 0(%r3,%r1)
+        assert_eq!(
+            a.code[..22],
+            [
+                0xeb, 0x33, 0x00, 0x02, 0x00, 0x0d, 0xc0, 0x10, 0x00, 0x00, 0x00, 0x09, 0xe3, 0x33, 0x10, 0x00, 0x00,
+                0x14, 0x47, 0xf3, 0x10, 0x00
+            ]
+        );
+        // The table is on 4 bytes.
+        assert_eq!(a.code.len(), 24 + 12);
+        let table: Vec<i32> = a.code[24..].chunks(4).map(|w| i32::from_be_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(table, [-24, -2, -24]);
     }
 }

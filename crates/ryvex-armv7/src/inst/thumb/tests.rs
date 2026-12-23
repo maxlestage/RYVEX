@@ -238,3 +238,34 @@ fn flags_read_later() {
     let live = flags_live_after(&[add.clone(), cmp.clone(), add.clone(), mov, add]);
     assert_eq!(live, [false, true, true, false, false]);
 }
+
+/// The jump written again goes to the table of the first one, however far
+/// behind it is.
+#[test]
+fn table_jumps_written_again() {
+    for far in [0, 2000, 4070, 4080, 4082, 70_000, 1_048_600, 15_000_002] {
+        let mut asm = Asm::thumb(1, vec![]);
+        asm.t_table_jump(R0, 0, &[0, 0, 0]);
+        // lsl.w ip, r0, #2; add pc, ip; udf; three b.w
+        assert_eq!(asm.code[..8], [0x4f, 0xea, 0x80, 0x0c, 0xe7, 0x44, 0x00, 0xde]);
+        assert_eq!(asm.code.len(), 20);
+        asm.code.resize(20 + far, 0);
+        asm.t_table_jump(R0, 0, &[0, 0, 0]);
+        let again: Vec<u32> = asm.code[20 + far..].chunks(2).map(|h| u16::from_le_bytes([h[0], h[1]]) as u32).collect();
+        assert_eq!(again[again.len() - 1], 0x44e7);
+        let mut behind = 0;
+        for h in again[2..again.len() - 1].chunks(2) {
+            let imm = (h[0] >> 10 & 1) << 11 | (h[1] >> 12 & 7) << 8 | h[1] & 0xff;
+            assert_eq!(h[1] & 0x8f00, 0x0c00);
+            behind += match h[0] & 0xfbff {
+                0xf2ac => imm,
+                0xf1ac if imm < 0x100 => imm,
+                0xf1ac => (0x80 | imm & 0x7f).rotate_right(imm >> 7),
+                _ => panic!("{:#x}", h[0]),
+            };
+        }
+        // The `add` reads its address plus 4.
+        assert_eq!(asm.code.len() - 2 + 4 - behind as usize, 8, "{far}");
+        asm.finish().unwrap();
+    }
+}

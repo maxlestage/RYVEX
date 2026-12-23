@@ -28,6 +28,10 @@
 //! saved, since the unwinder takes the stack pointer of the caller from
 //! there; a landing block finds the exception in `%r6` and the selector in
 //! `%r7`, which the function saves.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, whose address `larl` gives.
 
 pub mod helpers;
 pub mod inst;
@@ -130,7 +134,7 @@ fn compile(
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
     }
     ryvex_codegen::prepare::refuse_stack_args(f, "s390x", 0)?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::S390x);
     let mut lowered = lower::lower(&prepared, signatures);
     if let Some(why) = lowered.refused {
         return Err(Error(format!("s390x: @{}: {why}", f.name)));
@@ -143,6 +147,7 @@ fn compile(
         }
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The frame (see [`Frame`]). From the frame pointer, down: the float
     // registers saved, then the spills.
     let wrote = |r: &u8| alloc.written & (1 << *r) != 0;
@@ -203,7 +208,10 @@ fn compile(
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);

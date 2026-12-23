@@ -75,6 +75,7 @@ use ryvex_codegen::int64::Helper;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
+use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -247,6 +248,8 @@ fn dphys(p: Part) -> Reg {
 struct Lower<'a> {
     p: &'a Prepared,
     code: VCode<Inst>,
+    /// The tables of jumps so far.
+    tables: usize,
     lo: Vec<Option<Reg>>,
     hi: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
@@ -292,6 +295,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
+        tables: 0,
         code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         lo: vec![None; f.insts.len()],
         hi: vec![None; f.insts.len()],
@@ -2201,6 +2205,43 @@ impl Lower<'_> {
         }
     }
 
+    /// A jump to the block of `table` of the value `x`, or to `default`: the
+    /// distance of the value from the start of the table, as an integer
+    /// without a sign, is below the length of the table for the values in it
+    /// only. For an `i64`, its high half is then 0.
+    fn jump_table(&mut self, x: Value, table: &Table, default: Block) {
+        let long = self.ty(x) == Type::I64;
+        let r = self.reg(x);
+        let mut high = if long { self.pair(x).1 } else { r };
+        let mut index = r;
+        if table.low != 0 {
+            index = self.itmp();
+            let k = self.op2_const(table.low as u32);
+            self.e(Inst::Alu { op: AluOp::Sub, s: long, dst: index, a: r, b: k });
+            if long {
+                let rest = self.itmp();
+                let k = self.op2_const((table.low >> 32) as u32);
+                self.e(Inst::Alu { op: AluOp::Sbc, s: false, dst: rest, a: high, b: k });
+                high = rest;
+            }
+        }
+        let last = self.op2_const(table.blocks.len() as u32 - 1);
+        let cond = if long {
+            // Above when the high half is not 0, else as the low one says.
+            self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: high, b: Op2::Imm(0) });
+            Cond::Eq
+        } else {
+            Cond::Al
+        };
+        self.e(Inst::Cmp { cond, neg: false, a: index, b: last });
+        let target = self.block_index(default);
+        self.e(Inst::Branch { cond: Cond::Hi, target });
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        self.e(Inst::TableJump { index, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -2286,6 +2327,9 @@ impl Lower<'_> {
             }
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
+                if let Some(table) = self.p.table(&cases, default).filter(|table| table.fits_32(t)) {
+                    return self.jump_table(x, &table, default);
+                }
                 for (k, to) in cases {
                     // A case with bits above the type never matches a value.
                     if k & !Lower::mask(t) != 0 {

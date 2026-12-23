@@ -140,6 +140,14 @@
 //! the same way. The relocations are kept with their addends; the ELF32
 //! writer puts the addends in the bytes they patch when the object is
 //! written, as it always does.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]). They are counted
+//! from the start of the function, whose address the instructions hold
+//! (`R_386_32`), or, in position-independent code and in a function another
+//! module may replace, from the address a `call` to the next instruction and
+//! a `pop` give, without a relocation: at the start of the function when the
+//! `switch` is in a loop.
 
 pub mod atomics;
 pub mod helpers;
@@ -251,7 +259,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     }
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::I686);
     let dynamic = f.uses_dynamic_stack();
     // -mstackrealign: ebp is the frame pointer, pushed first; esi the base
     // of the frame of a function that moves esp.
@@ -266,7 +274,10 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     lower::check_asm(&prepared.func, assembly)?;
     let fewest = Regs { frame_pointer: dynamic || realign, got: pic, base: false };
     let registers = (fewest.allocatable(Class::Int).len(), fewest.allocatable(Class::Float).len());
-    let mut lowered = lower::lower(&prepared, registers, &|sym| pic && got(sym), assembly);
+    // Of a function another module may give, the code that runs may not be
+    // where the symbol is.
+    let own = (!pic && matches!(f.linkage, Linkage::Export | Linkage::Local)).then_some(f.name.as_str());
+    let mut lowered = lower::lower(&prepared, registers, &|sym| pic && got(sym), own, assembly);
     let mut reads_got = false;
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         match inst {
@@ -288,6 +299,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     memory_immediates(&mut lowered.code.blocks, &regs.scratch(Class::Int));
     zeros_by_xor(&mut lowered.code.blocks);
+    let skipped = repeat_heads(&mut lowered.code.blocks);
     let saved: Vec<u8> = CALLEE_SAVED
         .iter()
         .copied()
@@ -336,7 +348,10 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     let mut map = Recorder::new();
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
         asm.block_at[bi] = asm.code.len();
-        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+        if skipped[bi] {
+            continue;
+        }
+        let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
         for (i, inst) in block.insts.iter().enumerate() {
             map.at(block, i, asm.code.len());
             asm.emit(inst, &frame, next);

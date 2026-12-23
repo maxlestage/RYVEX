@@ -136,6 +136,12 @@
 //! The relocations are kept with their addends; the ELF32 writer puts the
 //! addends in the bytes they patch when the object is written, as it always
 //! does.
+//!
+//! A `switch` of many cases close to each other adds four times its number
+//! to pc, which goes to one of the `b` that follow, one for each value
+//! ([`ryvex_codegen::switches`]): a table without a relocation, and no data
+//! among the code, which in Thumb-2 a linker or a disassembler would have to
+//! be told of. An entry reaches what any `b` does.
 
 pub mod atomics;
 pub mod inst;
@@ -308,7 +314,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
         let locs = lower::result_locs(&if soft { lower::in_core_registers(types) } else { types.to_vec() });
         locs.is_some_and(|l| profile.vfp || l.iter().flatten().all(|p| matches!(p, lower::Part::Gpr(_))))
     })?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::Armv7);
     let mut lowered = lower::lower(&prepared, soft, thumb);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -320,6 +326,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     }
     let alloc = regalloc::allocate(&Regs { thumb, twice: f.calls_returns_twice() }, &mut lowered.code);
     straightened(&mut lowered.code.blocks);
+    repeat_heads(&mut lowered.code.blocks);
     forwarded(&mut lowered.code.blocks);
     // Every register the code names: the allocator counts those it writes,
     // not the scratch registers it only reloads into (d14 and d15 are saved
@@ -520,15 +527,25 @@ fn straightened(blocks: &mut [regalloc::VBlock<Inst>]) {
                 *target = to[*target];
                 reached[*target] = true;
             }
+            Inst::TableJump { targets, .. } => {
+                *targets = targets.iter().map(|&t| to[t]).collect();
+                targets.iter().for_each(|&t| reached[t] = true);
+            }
             Inst::UnwindTo { block } => reached[*block] = true,
             _ => {}
         }
     }
+    for s in blocks.iter_mut().flat_map(|b| &mut b.succs) {
+        *s = to[*s];
+    }
     for bi in 1..blocks.len() {
-        let ends =
-            matches!(blocks[bi - 1].insts.last(), Some(Inst::Jump { .. } | Inst::Ret { .. } | Inst::Trap) | None);
+        let ends = matches!(
+            blocks[bi - 1].insts.last(),
+            Some(Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Ret { .. } | Inst::Trap) | None
+        );
         if !reached[bi] && ends && only_jump(&blocks[bi]).is_some() {
             blocks[bi].insts.clear();
+            blocks[bi].succs.clear();
         }
     }
     for bi in 0..blocks.len() {
@@ -538,6 +555,28 @@ fn straightened(blocks: &mut [regalloc::VBlock<Inst>]) {
             && *cond != Cond::Al
         {
             (*cond, *target, *far) = (cond.invert(), *far, *target);
+        }
+    }
+}
+
+/// Writes the heads of loops that end in a table of jumps again at the end
+/// of the blocks that jump to them ([`ryvex_codegen::switches`]). Those that
+/// nothing reaches any more are left empty.
+fn repeat_heads(blocks: &mut [regalloc::VBlock<Inst>]) {
+    use ryvex_codegen::switches::{self, End};
+    let skipped = switches::repeat_heads(
+        blocks,
+        |i| match i {
+            Inst::TableJump { .. } => End::Table,
+            Inst::Jump { target } => End::Jump(*target),
+            _ => End::Other,
+        },
+        |i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Svc { .. } | Inst::UnwindTo { .. }),
+        |i, b| matches!(i, Inst::Branch { target, .. } | Inst::Jump { target } if *target == b),
+    );
+    for (block, skipped) in blocks.iter_mut().zip(skipped) {
+        if skipped {
+            block.insts.clear();
         }
     }
 }

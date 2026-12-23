@@ -414,6 +414,15 @@ pub enum Inst {
     Jump {
         target: usize,
     },
+    /// To the block of `targets` of the number `index`, through the table of
+    /// jumps `table`: a `b` for each, right after the jump, over which it
+    /// adds four times the index to pc (see [`ryvex_codegen::switches`]).
+    /// The index is below the length of the table.
+    TableJump {
+        index: Reg,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     /// To `target` if the flags say `cond`, else on.
     Branch {
         cond: Cond,
@@ -672,6 +681,7 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::TableJump { index, .. } => f(index, Use),
             Inst::Jump { .. } | Inst::Branch { .. } | Inst::Trap | Inst::TrapIf { .. } | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(R0), Def);
@@ -956,6 +966,8 @@ struct Fixup {
     /// the block is ahead and near, else the `cmp` of 2 bytes and the
     /// branch, counted in `size`.
     zero: Option<u8>,
+    /// An entry of a table of jumps, of 4 bytes wherever its block is.
+    entry: bool,
 }
 
 pub struct Asm {
@@ -963,6 +975,8 @@ pub struct Asm {
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
     fixups: Vec<Fixup>,
+    /// Where each table of jumps is, once written ([`Inst::TableJump`]).
+    tables: std::collections::BTreeMap<usize, usize>,
     /// The code is Thumb-2 ([`thumb`]), not A32.
     pub thumb: bool,
     /// Thumb-2: whether the flags the instruction emitted next leaves are
@@ -998,6 +1012,7 @@ impl Asm {
             relocs: vec![],
             block_at: vec![0; blocks],
             fixups: vec![],
+            tables: Default::default(),
             thumb: false,
             flags_live: false,
             sizes: vec![],
@@ -1245,8 +1260,43 @@ impl Asm {
 
     /// `b` to a block, its offset written by [`Asm::finish`].
     fn branch_to(&mut self, cond: Cond, target: usize) {
-        self.fixups.push(Fixup { at: self.code.len(), target, cond, size: 4, zero: None });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size: 4, zero: None, entry: false });
         self.word(cond.bits() | 0x0a00_0000);
+    }
+
+    /// `add pc, pc, index, lsl #2`, then the table: pc is the address of the
+    /// instruction plus 8, over a word nothing runs. A jump written again
+    /// ([`ryvex_codegen::switches::copied_heads`]) goes to the same table,
+    /// behind it: what separates the two is taken off through ip, in as many
+    /// instructions as it has groups of 8 bits. In A32.
+    fn table_jump(&mut self, index: u8, table: usize, targets: &[usize]) {
+        let shifted = |r: u8| Op2::Shifted(Reg::phys(r), Shift::Lsl, 2);
+        let Some(&start) = self.tables.get(&table) else {
+            self.dp(AluOp::Add, false, PC, PC, shifted(index));
+            self.word(UDF);
+            self.tables.insert(table, self.code.len());
+            for &target in targets {
+                self.fixups.push(Fixup {
+                    at: self.code.len(),
+                    target,
+                    cond: Cond::Al,
+                    size: 4,
+                    zero: None,
+                    entry: true,
+                });
+                self.word(Cond::Al.bits() | 0x0a00_0000);
+            }
+            return;
+        };
+        self.word(enc_dp(Cond::Al, 13, false, 0, IP, enc_op2(shifted(index))));
+        // From the pc the last instruction reads.
+        let behind = |groups: usize| (self.code.len() + 4 * groups + 8 - start) as u32;
+        let groups = (1..4).find(|&n| behind(n) < 1 << (8 * n + 2)).expect("a table 32 MiB away at most");
+        let behind = behind(groups);
+        for shift in (0..groups as u32).map(|n| 8 * n + 2) {
+            self.dp(AluOp::Sub, false, IP, IP, Op2::Imm(behind & (0xff << shift)));
+        }
+        self.dp(AluOp::Add, false, PC, PC, Op2::Reg(Reg::phys(IP)));
     }
 
     /// The prologue: `push {r4-r10, fp, lr}` (the core registers saved, fp
@@ -1617,6 +1667,7 @@ impl Asm {
                 self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Svc { .. } => self.word(SVC0),
+            Inst::TableJump { index, table, targets } => self.table_jump(r(index), *table, targets),
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
                     self.branch_to(Cond::Al, *target)
@@ -2022,5 +2073,30 @@ mod tests {
             assert!(back.is_none() || back == Some(k), "{k:#x}");
         }
         assert!(imm_fits(0x102).is_none() && imm_fits(0xf000_000f).is_some());
+    }
+
+    /// The jump written again goes to the table of the first one, however far
+    /// behind it is.
+    #[test]
+    fn table_jumps_written_again() {
+        for far in [0, 900, 1020, 1100, 200_000, 262_100, 262_200, 30_000_000] {
+            let mut asm = Asm::new(1);
+            asm.table_jump(R0, 0, &[0, 0, 0]);
+            // add pc, pc, r0, lsl #2; udf; b; b; b
+            assert_eq!(words(&asm.code)[..3], [0xe08f_f100, UDF, 0xea00_0000]);
+            asm.code.resize(20 + far, 0);
+            asm.table_jump(R1, 0, &[0, 0, 0]);
+            let again = words(&asm.code[20 + far..]);
+            // lsl ip, r1, #2; sub ip, ip, #...; add pc, pc, ip
+            assert_eq!(again[0], 0xe1a0_c101);
+            assert_eq!(again[again.len() - 1], 0xe08f_f00c);
+            let mut behind = 0;
+            for w in &again[1..again.len() - 1] {
+                assert_eq!(w & 0xffff_f000, 0xe24c_c000);
+                behind += (w & 0xff).rotate_right(2 * ((w >> 8) & 15)) as usize;
+            }
+            assert_eq!(asm.code.len() - 4 + 8 - behind, 8, "{far}");
+            asm.finish().unwrap();
+        }
     }
 }

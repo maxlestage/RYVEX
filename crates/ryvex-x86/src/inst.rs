@@ -15,8 +15,11 @@
 
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
+use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
+use ryvex_ir::ByteOrder;
+use std::collections::BTreeMap;
 
 pub const EAX: u8 = 0;
 pub const ECX: u8 = 1;
@@ -470,6 +473,24 @@ pub enum Inst {
     Jmp {
         target: usize,
     },
+    /// The address of the `pop` of this instruction (`call` to the next one,
+    /// then `pop`: the flags are kept), from which the entries of the tables
+    /// of jumps read with it are counted: the table `number`, or all those
+    /// of the function ([`SHARED_BASE`]).
+    TableBase {
+        dst: Reg,
+        number: usize,
+    },
+    /// To the block of `targets` of the number `index`, through the table of
+    /// jumps `table` (see [`ryvex_codegen::switches::Tables`]), whose
+    /// entries are the distances from `base`: that of an
+    /// [`Inst::TableBase`]. The index is below the length of the table.
+    TableJump {
+        index: Reg,
+        base: Base,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     Jcc {
         cc: Cc,
         target: usize,
@@ -771,6 +792,13 @@ impl MachInst for Inst {
                 rets.iter_mut().for_each(|r| f(r, Use));
                 if let Some((r, _)) = x87 {
                     f(r, Use)
+                }
+            }
+            Inst::TableBase { dst, .. } => f(dst, Def),
+            Inst::TableJump { index, base, .. } => {
+                f(index, UseDef);
+                if let Base::Reg(base, _) = base {
+                    f(base, Use)
                 }
             }
             Inst::Jmp { .. }
@@ -1444,6 +1472,46 @@ impl Frame {
     }
 }
 
+/// What the entries of a table of jumps are counted from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Base {
+    /// The start of the function, whose symbol is this one: in code of
+    /// fixed address, where the instructions hold it (`R_386_32`).
+    Start(String),
+    /// The address of the [`Inst::TableBase`] of this number, in this
+    /// register.
+    Reg(Reg, usize),
+}
+
+/// The number of the [`Inst::TableBase`] at the start of a function.
+pub const SHARED_BASE: usize = usize::MAX;
+
+/// Writes the heads of loops that end in a table of jumps again at the end
+/// of the blocks that jump to them ([`ryvex_codegen::switches`]). Gives the
+/// blocks nothing reaches any more, which write no code.
+pub fn repeat_heads(blocks: &mut [VBlock<Inst>]) -> Vec<bool> {
+    ryvex_codegen::switches::repeat_heads(
+        blocks,
+        |i| match i {
+            Inst::TableJump { .. } => End::Table,
+            Inst::Jmp { target } => End::Jump(*target),
+            _ => End::Other,
+        },
+        |i| {
+            matches!(
+                i,
+                Inst::CallSym { .. }
+                    | Inst::CallReg { .. }
+                    | Inst::Int80 { .. }
+                    | Inst::Asm(_)
+                    | Inst::UnwindTo { .. }
+                    | Inst::TableBase { .. }
+            )
+        },
+        |i, b| matches!(i, Inst::Jcc { target, .. } | Inst::Jmp { target } if *target == b),
+    )
+}
+
 /// Machine code being written, with the jumps to fix once blocks are placed.
 pub struct Asm {
     pub code: Vec<u8>,
@@ -1451,6 +1519,13 @@ pub struct Asm {
     pub block_at: Vec<usize>,
     /// (position of the rel32, block)
     pub fixups: Vec<(usize, usize)>,
+    /// The tables of jumps, written after the code; and where each of their
+    /// jumps has the place of its table (disp32), the number of the table,
+    /// and the relocation there if any.
+    tables: Tables,
+    table_fixups: Vec<(usize, usize, Option<usize>)>,
+    /// The offset in the code each [`Inst::TableBase`] is the address of.
+    bases: BTreeMap<usize, usize>,
     /// The rules of call frame information of the code, each from its
     /// offset: esp is the only register the frame address is found from.
     pub cfi: Vec<(u32, Cfi)>,
@@ -1520,6 +1595,9 @@ impl Asm {
             relocs: vec![],
             block_at: vec![0; blocks],
             fixups: vec![],
+            tables: Tables::default(),
+            table_fixups: vec![],
+            bases: BTreeMap::new(),
             cfi: vec![],
             calls: vec![],
             base: ESP,
@@ -2030,6 +2108,35 @@ impl Asm {
                     self.got_pointer(frame);
                 }
             }
+            Inst::TableBase { dst, number } => {
+                self.own_address(frame, n(*dst));
+                // Of the `pop`, the last byte.
+                self.bases.insert(*number, self.code.len() - 1);
+            }
+            // mov index, [base + index * 4 + table]; add index, base; jmp
+            // index.
+            Inst::TableJump { index, base, table, targets } => {
+                let index = n(*index);
+                let from = if let Base::Reg(_, number) = base { self.bases[number] } else { 0 };
+                self.tables.jump(*table, targets, Some(from));
+                match base {
+                    Base::Start(name) => {
+                        self.code.extend_from_slice(&[0x8b, 0x04 | (index << 3), 0x85 | (index << 3)]);
+                        self.table_fixups.push((self.code.len(), *table, Some(self.relocs.len())));
+                        self.imm32(&Imm::Sym(name.clone()));
+                        self.rr(&[0x81], Alu::Add as u8, index);
+                        self.imm32(&Imm::Sym(name.clone()));
+                    }
+                    Base::Reg(base, _) => {
+                        let base = n(*base);
+                        self.code.extend_from_slice(&[0x8b, 0x84 | (index << 3), 0x80 | (index << 3) | base]);
+                        self.table_fixups.push((self.code.len(), *table, None));
+                        self.d(0);
+                        self.rr(&[0x01], base, index);
+                    }
+                }
+                self.rr(&[0xff], 4, index);
+            }
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(&[0xe9], *target)
@@ -2380,19 +2487,25 @@ impl Asm {
         }
     }
 
+    /// `reg` = the address of the `pop` this ends with: `call` to the next
+    /// instruction, `pop reg`.
+    fn own_address(&mut self, frame: &Frame, reg: u8) {
+        self.code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+        if frame.cfa_from_esp() {
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset() + 4));
+        }
+        self.b(0x58 + reg);
+        if frame.cfa_from_esp() {
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
+        }
+    }
+
     /// ebx = the address of the global offset table, as clang computes it:
     /// `call` to the next instruction, `pop ebx` (the address of the
     /// `pop`), `add ebx, _GLOBAL_OFFSET_TABLE_ + 3` (`R_386_GOTPC`, whose
     /// field is 3 bytes after the `pop`).
     fn got_pointer(&mut self, frame: &Frame) {
-        self.code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
-        if frame.cfa_from_esp() {
-            self.rule(Cfi::DefCfaOffset(frame.cfa_offset() + 4));
-        }
-        self.b(0x58 + EBX);
-        if frame.cfa_from_esp() {
-            self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
-        }
+        self.own_address(frame, EBX);
         self.rr(&[0x81], Alu::Add as u8, EBX);
         let offset = self.code.len() as u32;
         self.relocs.push(CodeReloc { offset, kind: RelocKind::I386GotPc, symbol: GOT_SYMBOL.into(), addend: 3 });
@@ -2415,6 +2528,15 @@ impl Asm {
             let rel = self.block_at[b] as i64 - (at as i64 + 4);
             self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
         }
+        let places = self.tables.places(self.code.len());
+        for &(at, table, reloc) in &self.table_fixups {
+            let off = places[&table] - self.tables.from(table);
+            match reloc {
+                Some(k) => self.relocs[k].addend = off as i64,
+                None => self.code[at..at + 4].copy_from_slice(&(off as u32).to_le_bytes()),
+            }
+        }
+        self.tables.write(&mut self.code, &self.block_at, ByteOrder::Little);
     }
 }
 

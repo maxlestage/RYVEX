@@ -29,6 +29,7 @@ use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
+use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -66,6 +67,8 @@ struct Lower<'a> {
     refused: Option<String>,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The tables of jumps so far.
+    tables: usize,
 }
 
 /// A comparison, for a branch or a flag: of two registers, or of a register
@@ -162,6 +165,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         outgoing: 0,
         refused: None,
         fused: vec![false; f.insts.len()],
+        tables: 0,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
@@ -909,6 +913,39 @@ impl Lower<'_> {
         }
     }
 
+    /// A jump to the block of `table` of the value `r` of type `t`, or to
+    /// `default`: the distance of the value from the start of the table, as
+    /// an integer without a sign, is below the length of the table for the
+    /// values in it only.
+    fn jump_table(&mut self, t: Type, r: Reg, table: &Table, default: Block) {
+        let index = self.tmp(Class::Int);
+        let low = repr(t, table.low);
+        if low == 0 {
+            self.mov_int(index, r);
+        } else if (-0x7fff_ffff..=0x7fff_ffff).contains(&low) {
+            self.e(Inst::AddImm { dst: index, src: r, imm: -low as i32 });
+        } else {
+            let tmp = self.constant(low);
+            self.alu(AluOp::Sub, index, r, tmp);
+        }
+        // An `i32` is sign-extended in its register: a table that goes over
+        // the greatest one goes on with the least.
+        if t == Type::I32 && low + table.blocks.len() as i64 - 1 > i32::MAX as i64 {
+            self.sext(index, index, 32);
+        }
+        let len = table.blocks.len() as i64;
+        let test = match u8::try_from(len) {
+            Ok(len) => Test::Imm(Cond::Geu, index, len as i16),
+            Err(_) => Test::Reg(Cond::Geu, index, self.constant(len)),
+        };
+        let target = self.block_index(default);
+        self.branch(test, target);
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        self.e(Inst::TableJump { index, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -966,6 +1003,9 @@ impl Lower<'_> {
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
+                if let Some(table) = self.p.table(&cases, default) {
+                    return self.jump_table(t, r, &table, default);
+                }
                 for (k, to) in cases {
                     // A case with bits above the type never matches a value.
                     if k & !t.mask() != 0 {

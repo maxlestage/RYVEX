@@ -512,9 +512,54 @@ impl Asm {
     fn t_branch_to(&mut self, cond: Cond, target: usize) {
         let largest = if cond == Cond::Al { 4 } else { 6 };
         let size = self.sizes.get(self.fixups.len()).copied().unwrap_or(largest);
-        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: None });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: None, entry: false });
         for _ in 0..size / 2 {
             self.t16(0);
+        }
+    }
+
+    /// `lsl.w ip, index, #2` and `add pc, ip`, then the table: pc is the
+    /// address of the `add` plus 4, over 2 bytes nothing runs, and each
+    /// entry is a `b.w`. A jump written again goes to the same table, behind
+    /// it, by one subtraction before when it is less than 4 KiB away, else
+    /// by three: no more bytes when the code before is shorter
+    /// ([`Asm::shortened`]).
+    fn t_table_jump(&mut self, index: u8, table: usize, targets: &[usize]) {
+        // lsl.w ip, index, #2
+        self.t32(0xea4f_0080 | (IP as u32) << 8 | index as u32);
+        if let Some(&start) = self.tables.get(&table) {
+            let near = self.code.len() + 4 + 4 - start;
+            // sub.w ip, ip, #k: 12 bits as they are, or 8 bits shifted.
+            let wide = 0xf2a0_0000 | (IP as u32) << 16 | (IP as u32) << 8;
+            let plain = |k: u32| wide | (k & 0x800) << 15 | (k & 0x700) << 4 | (k & 0xff);
+            if near < 1 << 12 {
+                self.t32(plain(near as u32));
+            } else {
+                let far = near as u32 + 8;
+                assert!(far < 1 << 28, "a table 16 MiB away at most");
+                for shift in [20, 12] {
+                    let k = thumb_imm(far & (0xff << shift)).expect("8 bits shifted");
+                    self.t32(0xf1a0_0000 | (IP as u32) << 16 | (IP as u32) << 8 | imm_fields(k));
+                }
+                self.t32(plain(far & 0xfff));
+            }
+        }
+        // add pc, ip
+        self.t16(0x4487 | (IP as u32) << 3);
+        if let std::collections::btree_map::Entry::Vacant(e) = self.tables.entry(table) {
+            e.insert(self.code.len() + 2);
+            self.t16(T_UDF);
+            for &target in targets {
+                self.fixups.push(Fixup {
+                    at: self.code.len(),
+                    target,
+                    cond: Cond::Al,
+                    size: 4,
+                    zero: None,
+                    entry: true,
+                });
+                self.t32(0);
+            }
         }
     }
 
@@ -524,7 +569,7 @@ impl Asm {
     pub fn t_branch_zero(&mut self, reg: u8, cond: Cond, target: usize) {
         debug_assert!(low(reg) && matches!(cond, Cond::Eq | Cond::Ne));
         let size = self.sizes.get(self.fixups.len()).copied().unwrap_or(8);
-        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: Some(reg) });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: Some(reg), entry: false });
         for _ in 0..size / 2 {
             self.t16(0);
         }
@@ -545,6 +590,9 @@ impl Asm {
         self.fixups
             .iter()
             .map(|f| {
+                if f.entry {
+                    return 4;
+                }
                 let branch = |at: usize| {
                     let rel = self.block_at[f.target] as i64 - (at as i64 + 4);
                     match f.cond {
@@ -589,7 +637,7 @@ impl Asm {
     /// function larger than that is refused.
     pub(super) fn t_finish(&mut self) -> Result<(), String> {
         for i in 0..self.fixups.len() {
-            let Fixup { at, target, cond, size, zero } = self.fixups[i];
+            let Fixup { at, target, cond, size, zero, .. } = self.fixups[i];
             let (at, size) = match zero {
                 // cbz, cbnz: 4 to 130 bytes ahead.
                 Some(reg) if size == 2 => {
@@ -874,6 +922,7 @@ impl Asm {
                 self.call_site(2);
             }
             Inst::Svc { .. } => self.t16(T_SVC0),
+            Inst::TableJump { index, table, targets } => self.t_table_jump(r(index), *table, targets),
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
                     self.t_branch_to(Cond::Al, *target)

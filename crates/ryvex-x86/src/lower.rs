@@ -40,6 +40,7 @@ use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
+use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -345,6 +346,14 @@ fn at_most(
 struct Lower<'a> {
     p: &'a Prepared,
     code: VCode<Inst>,
+    /// The tables of jumps so far.
+    tables: usize,
+    /// The symbol of the function, when its code may hold its address.
+    own: Option<&'a str>,
+    /// The address the entries of the tables of jumps are counted from
+    /// ([`Inst::TableBase`]), when one is read in a loop: computed once, at
+    /// the start of the function.
+    table_base: Option<Reg>,
     lo: Vec<Option<Reg>>,
     hi: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
@@ -389,12 +398,14 @@ fn highs_read(f: &Function) -> Vec<bool> {
 
 /// `integers` and `floats`: the registers of each the allocator has;
 /// `through_got`: whether the address of a symbol is read from the global
-/// offset table ([`Inst::LoadGot`]).
-/// `assembly`: the registers inline assembly may have.
+/// offset table ([`Inst::LoadGot`]); `own`: the symbol of the function when
+/// it is of this module alone and its address is fixed; `assembly`: the
+/// registers inline assembly may have.
 pub fn lower(
     p: &Prepared,
     (integers, floats): (usize, usize),
     through_got: &dyn Fn(&str) -> bool,
+    own: Option<&str>,
     assembly: AsmRegisters,
 ) -> Lowered {
     let f = &p.func;
@@ -402,6 +413,9 @@ pub fn lower(
         through_got,
         assembly,
         p,
+        tables: 0,
+        own,
+        table_base: None,
         code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         lo: vec![None; f.insts.len()],
         hi: vec![None; f.insts.len()],
@@ -430,6 +444,11 @@ pub fn lower(
         let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
+            if own.is_none() && p.order.iter().any(|&b| p.table_in_loop(b)) {
+                let dst = l.tmp(Class::Int);
+                l.e(Inst::TableBase { dst, number: SHARED_BASE });
+                l.table_base = Some(dst);
+            }
         }
         let data = f.block(b);
         // A comparison read by the branch of its block alone sets the
@@ -2121,6 +2140,50 @@ impl Lower<'_> {
         }
     }
 
+    /// A jump to the block of `table` of the value `x`, or to `default`: the
+    /// distance of the value from the start of the table, as an integer
+    /// without a sign, is below the length of the table for the values in it
+    /// only. For an `i64`, its high half is then 0.
+    fn jump_table(&mut self, x: Value, table: &Table, default: Block) {
+        let long = self.ty(x) == Type::I64;
+        let (r, index) = (self.reg(x), self.tmp(Class::Int));
+        self.mov(index, r);
+        let low = table.low as u32 as i32;
+        if table.low != 0 {
+            self.e(Inst::AluImm { op: Alu::Sub, dst: index, imm: low });
+        }
+        let len = table.blocks.len() as i32;
+        let target = self.block_index(default);
+        if long {
+            let high = self.tmp(Class::Int);
+            let from = self.pair(x).1;
+            self.mov(high, from);
+            if table.low != 0 {
+                self.e(Inst::AluImm { op: Alu::Sbb, dst: high, imm: (table.low >> 32) as u32 as i32 });
+            }
+            // The 64 bits less the length: a borrow when they are below.
+            self.e(Inst::AluImm { op: Alu::Cmp, dst: index, imm: len });
+            self.e(Inst::AluImm { op: Alu::Sbb, dst: high, imm: 0 });
+            self.e(Inst::Jcc { cc: Cc::Ae, target });
+        } else {
+            self.e(Inst::AluImm { op: Alu::Cmp, dst: index, imm: len - 1 });
+            self.e(Inst::Jcc { cc: Cc::A, target });
+        }
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        let base = match (self.own, self.table_base) {
+            (Some(own), _) => Base::Start(own.into()),
+            (_, Some(base)) => Base::Reg(base, SHARED_BASE),
+            _ => {
+                let dst = self.tmp(Class::Int);
+                self.e(Inst::TableBase { dst, number });
+                Base::Reg(dst, number)
+            }
+        };
+        self.e(Inst::TableJump { index, base, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -2213,6 +2276,9 @@ impl Lower<'_> {
             }
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
+                if let Some(table) = self.p.table(&cases, default).filter(|table| table.fits_32(t)) {
+                    return self.jump_table(x, &table, default);
+                }
                 for (k, to) in cases {
                     // A case with bits above the type never matches a value.
                     if k & !t.mask() != 0 || (t == Type::Ptr && k >> 32 != 0) {
