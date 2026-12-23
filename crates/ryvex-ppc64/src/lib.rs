@@ -37,6 +37,12 @@
 //! global offset table from `r2` directly. The unwinder finds the TOC
 //! pointer of a frame that called another module by the instruction after
 //! the call, `ld r2, 40(r1)`: no table says anything of `r2`.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, counted from the address `bcl 20,31` leaves in the link
+//! register: at the start of the function when the `switch` is in a loop. It
+//! is the same in ELFv1 and in ELFv2, and does not read `r2`.
 
 pub mod helpers;
 pub mod inst;
@@ -197,7 +203,7 @@ fn compile(
     }
     ryvex_codegen::results::refuse(f, "PowerPC64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "PowerPC64", 64)?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le });
     let mut lowered = lower::lower(&prepared, signatures);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -208,6 +214,7 @@ fn compile(
     }
     let reads_got = lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::LoadGot { .. }));
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The registers the code names, read or written: among those to give
     // back, the two for values in memory are only read after a reload.
     let mut named = alloc.written;
@@ -262,7 +269,10 @@ fn compile(
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);

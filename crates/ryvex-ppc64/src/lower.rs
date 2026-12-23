@@ -21,6 +21,7 @@ use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
+use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -57,6 +58,12 @@ struct Lower<'a> {
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The tables of jumps so far.
+    tables: usize,
+    /// The address the entries of the tables of jumps are counted from
+    /// ([`Inst::TableBase`]), when one is read in a loop: computed once, at
+    /// the start of the function.
+    table_base: Option<Reg>,
 }
 
 fn class(t: Type) -> Class {
@@ -134,11 +141,18 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        tables: 0,
+        table_base: None,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
+            if p.order.iter().any(|&b| p.table_in_loop(b)) {
+                let dst = l.tmp(Class::Int);
+                l.e(Inst::TableBase { dst, number: SHARED_BASE });
+                l.table_base = Some(dst);
+            }
         }
         let data = f.block(b);
         if let Term::Br(c, ..) = data.term
@@ -829,6 +843,51 @@ impl Lower<'_> {
         }
     }
 
+    /// A jump to the block of `table` of the value `r` of type `t`, or to
+    /// `default`: the distance of the value from the start of the table, as
+    /// an integer without a sign, is below the length of the table for the
+    /// values in it only.
+    fn jump_table(&mut self, t: Type, r: Reg, table: &Table, default: Block) {
+        let index = self.tmp(Class::Int);
+        let low = repr(t, table.low);
+        if low == 0 {
+            self.mov_int(index, r);
+        } else if (-0x7fff..0x8000).contains(&low) {
+            self.alu_imm(ImmOp::Addi, index, r, -low as i32);
+        } else {
+            let tmp = self.tmp(Class::Int);
+            self.e(Inst::LoadImm { dst: tmp, imm: low as u64 });
+            self.alu(AluOp::Sub, index, r, tmp);
+        }
+        // An `i32` is sign-extended in its register: a table that goes over
+        // the greatest one goes on with the least.
+        if t == Type::I32 && low + table.blocks.len() as i64 - 1 > i32::MAX as i64 {
+            self.sext(index, index, 32);
+        }
+        let len = table.blocks.len() as i64;
+        let rhs = if Cond::Geu.immediates().contains(&len) {
+            Rhs::Imm(len as i32)
+        } else {
+            let tmp = self.tmp(Class::Int);
+            self.e(Inst::LoadImm { dst: tmp, imm: len as u64 });
+            Rhs::Reg(tmp)
+        };
+        let target = self.block_index(default);
+        self.e(Inst::Branch { cond: Cond::Geu, a: index, b: rhs, target });
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        let (base, from) = match self.table_base {
+            Some(base) => (base, SHARED_BASE),
+            None => {
+                let dst = self.tmp(Class::Int);
+                self.e(Inst::TableBase { dst, number });
+                (dst, number)
+            }
+        };
+        self.e(Inst::TableJump { index, base, from, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -886,6 +945,9 @@ impl Lower<'_> {
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
+                if let Some(table) = self.p.table(&cases, default) {
+                    return self.jump_table(t, r, &table, default);
+                }
                 for (k, to) in cases {
                     // A case with bits above the type never matches a value.
                     if k & !t.mask() != 0 {

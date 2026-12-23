@@ -44,6 +44,12 @@
 //! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
 //! is `$sp` at the entry, then `$fp`; a call covers its delay slot, and a
 //! landing block finds the exception in a0 and the selector in a1.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, counted from the address `bal` gives: at the start of the
+//! function when the `switch` is in a loop, for each `bal` takes a place of
+//! the processor that guesses where the functions return.
 
 pub mod helpers;
 pub mod inst;
@@ -215,7 +221,7 @@ fn compile(
         )));
     }
     ryvex_codegen::results::refuse(f, "MIPS64", |types, _| lower::result_regs(types).is_some())?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el });
     let mut lowered = lower::lower(&prepared, known);
     // Position-independent code: what reads the global offset table.
     let mut reads_got = false;
@@ -234,6 +240,7 @@ fn compile(
             && matches!(inst, Inst::LeaSym { .. } | Inst::LoadGot { .. } | Inst::CallSym { .. } | Inst::CallGot { .. });
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The frame, below fp (the stack pointer at the entry): ra, the caller's
     // fp, saved registers ($gp first when the function sets it), slots,
     // spills; the outgoing arguments at the bottom.
@@ -301,7 +308,10 @@ fn compile(
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);

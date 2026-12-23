@@ -61,8 +61,13 @@ const LINEAR: usize = 4;
 /// 8.0 for 7.3 in the loop), for 8 faster (12.0 for 18.7, 10.5 for 15.7).
 pub fn fewest(arch: Arch) -> Option<usize> {
     match arch {
-        Arch::Riscv64 | Arch::Riscv32 => Some(8),
-        Arch::X86_64 | Arch::Aarch64 | Arch::Loongarch64 => Some(5),
+        Arch::Riscv64 | Arch::Riscv32 | Arch::Ppc64 | Arch::Ppc64le => Some(8),
+        Arch::X86_64
+        | Arch::Aarch64
+        | Arch::Loongarch64
+        | Arch::Mips64
+        | Arch::Mips64el
+        | Arch::Sparc64 => Some(5),
         _ => None,
     }
 }

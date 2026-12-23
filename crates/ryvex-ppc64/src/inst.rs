@@ -26,9 +26,11 @@
 
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
 use ryvex_ir::ByteOrder;
+use std::collections::BTreeMap;
 
 /// The integer temporary of pseudo-instructions, outside allocation.
 pub const R0: u8 = 0;
@@ -484,6 +486,24 @@ pub enum Inst {
     Jump {
         target: usize,
     },
+    /// The address after this instruction, from which the entries of the
+    /// tables of jumps read with it are counted: the table `number`, or all
+    /// those of the function ([`SHARED_BASE`]).
+    TableBase {
+        dst: Reg,
+        number: usize,
+    },
+    /// To the block of `targets` of the number `index`, through the table of
+    /// jumps `table` (see [`ryvex_codegen::switches::Tables`]), whose
+    /// entries are the distances from the [`Inst::TableBase`] `from`, in
+    /// `base`. The index is below the length of the table.
+    TableJump {
+        index: Reg,
+        base: Reg,
+        from: usize,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     /// To `target` if `a cond b`, else on.
     Branch {
         cond: Cond,
@@ -709,6 +729,11 @@ impl MachInst for Inst {
                 f(dst, Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::TableBase { dst, .. } => f(dst, Def),
+            Inst::TableJump { index, base, .. } => {
+                f(index, UseDef);
+                f(base, Use)
+            }
             Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(R3), Def);
@@ -984,6 +1009,34 @@ pub fn ha_lo(x: i64) -> (i32, i32) {
     ((ha as i16) as i32, (x as i16) as i32)
 }
 
+/// The number of the [`Inst::TableBase`] at the start of a function.
+pub const SHARED_BASE: usize = usize::MAX;
+
+/// Writes the heads of loops that end in a table of jumps again at the end
+/// of the blocks that jump to them ([`ryvex_codegen::switches`]). Gives the
+/// blocks nothing reaches any more, which write no code.
+pub fn repeat_heads(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) -> Vec<bool> {
+    ryvex_codegen::switches::repeat_heads(
+        blocks,
+        |i| match i {
+            Inst::TableJump { .. } => End::Table,
+            Inst::Jump { target } => End::Jump(*target),
+            _ => End::Other,
+        },
+        |i| {
+            matches!(
+                i,
+                Inst::CallSym { .. }
+                    | Inst::CallReg { .. }
+                    | Inst::Syscall { .. }
+                    | Inst::UnwindTo { .. }
+                    | Inst::TableBase { .. }
+            )
+        },
+        |i, b| matches!(i, Inst::Branch { target, .. } | Inst::Jump { target } if *target == b),
+    )
+}
+
 /// A jump to a block to place once every block has its address.
 struct Fixup {
     at: usize,
@@ -1000,6 +1053,10 @@ enum FixKind {
     B24,
     /// The address computed into the count register, ±2 GiB.
     Far,
+    /// The load of an entry of a table of jumps.
+    Table,
+    /// The same, after the high part of its distance.
+    FarTable,
 }
 
 /// Bytes of the far form of a jump.
@@ -1024,6 +1081,10 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// The tables of jumps, written after the code.
+    tables: Tables,
+    /// The offset in the code each [`Inst::TableBase`] is the address of.
+    bases: BTreeMap<usize, usize>,
     /// What the unwinder needs: the calls (those that may unwind with the
     /// index of their landing block in place of a landing pad) and the
     /// rules, in DWARF numbers (those of the registers here, and [`LR`]).
@@ -1048,6 +1109,8 @@ impl Asm {
             forms,
             first_form,
             site: 0,
+            tables: Tables::default(),
+            bases: BTreeMap::new(),
             unwind: Unwind::default(),
         }
     }
@@ -1521,6 +1584,31 @@ impl Asm {
                 self.word(with_offset(bc(0, UN, false), 8));
                 self.word(enc_x(NEG, R3, R3, 0));
             }
+            Inst::TableBase { dst, number } => {
+                self.word(BCL_NEXT);
+                self.bases.insert(*number, self.code.len());
+                self.word(MFLR | (n(r(dst)) << 21));
+            }
+            Inst::TableJump { index, base, from, table, targets } => {
+                // The entries and the table are counted from the base:
+                // `sldi`, `add`, `lwa`, `add`, `mtctr`, `bctr`.
+                let (index, base) = (r(index), r(base));
+                self.tables.jump(*table, targets, Some(self.bases[from]));
+                let (form, site) = self.next_form();
+                self.alu_imm(ImmOp::Sldi, index, index, 2);
+                self.alu(AluOp::Add, index, index, base);
+                let kind = if form == 0 {
+                    FixKind::Table
+                } else {
+                    self.word(enc_d(ADDIS, index, index, 0));
+                    FixKind::FarTable
+                };
+                self.fixups.push(Fixup { at: self.code.len(), kind, target: *table, site });
+                self.mem(LWA, index, index, 0);
+                self.alu(AluOp::Add, index, index, base);
+                self.word(MTCTR | (n(index) << 21));
+                self.word(BCTR);
+            }
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(*target)
@@ -1740,13 +1828,21 @@ impl Asm {
     /// Places the jumps between blocks. When one does not reach its block,
     /// gives the forms to write the function again with.
     pub fn finish(&mut self) -> Result<(), Vec<u8>> {
+        // A table is counted from the base of its entries.
+        let tables = self.tables.places(self.code.len());
+        let rel = |asm: &Asm, f: &Fixup| match f.kind {
+            FixKind::Table | FixKind::FarTable => tables[&f.target] as i64 - asm.tables.from(f.target) as i64,
+            _ => asm.block_at[f.target] as i64 - f.at as i64,
+        };
         let mut grow = vec![];
         for f in &self.fixups {
-            let rel = self.block_at[f.target] as i64 - f.at as i64;
+            let rel = rel(self, f);
             let ok = match f.kind {
                 FixKind::B14 => (-(1 << 15)..(1 << 15)).contains(&rel),
                 FixKind::B24 => (-(1 << 25)..(1 << 25)).contains(&rel),
                 FixKind::Far => (-(1i64 << 31)..(1i64 << 31) - (1 << 16)).contains(&rel),
+                FixKind::Table => (-(1 << 15)..(1 << 15)).contains(&rel),
+                FixKind::FarTable => (-(1i64 << 31)..(1i64 << 31) - (1 << 16)).contains(&rel),
             };
             if !ok {
                 grow.push(f.site);
@@ -1762,7 +1858,7 @@ impl Asm {
         for i in 0..self.fixups.len() {
             let f = &self.fixups[i];
             let (at, kind) = (f.at, f.kind);
-            let rel = self.block_at[f.target] as i64 - at as i64;
+            let rel = rel(self, f);
             match kind {
                 FixKind::B14 | FixKind::B24 => self.patch(at, with_offset(self.word_at(at), rel as i32)),
                 FixKind::Far => {
@@ -1771,8 +1867,15 @@ impl Asm {
                     self.patch(at + 8, enc_d(ADDIS, R12, R12, ha));
                     self.patch(at + 12, enc_d(ADDI, R12, R12, lo));
                 }
+                FixKind::Table => self.patch(at, self.word_at(at) | (rel as u32 & 0xfffc)),
+                FixKind::FarTable => {
+                    let (ha, lo) = ha_lo(rel);
+                    self.patch(at - 4, self.word_at(at - 4) | (ha as u32 & 0xffff));
+                    self.patch(at, self.word_at(at) | (lo as u32 & 0xfffc));
+                }
             }
         }
+        self.tables.write(&mut self.code, &self.block_at, self.order);
         Ok(())
     }
 }
@@ -2000,5 +2103,63 @@ mod tests {
                 assert_eq!(run(&asm.code), x, "{x:#x}");
             }
         }
+    }
+
+    /// A jump through a table, whose entries are the distances of the
+    /// blocks from an instruction whose address the function has, as
+    /// llvm-mc encodes its instructions; a table too far for the load.
+    #[test]
+    fn tables_of_jumps() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            abi: Abi::Elfv2,
+            toc_slot: None,
+            outgoing: 0,
+        };
+        let run = |forms: Vec<u8>, fill: usize| {
+            let (index, base) = (Reg::phys(4), Reg::phys(5));
+            let mut a = Asm::new(ByteOrder::Little, 2, forms);
+            a.emit(&Inst::TableBase { dst: base, number: 0 }, &frame, None);
+            let targets = [0, 1, 0].into();
+            a.emit(&Inst::TableJump { index, base, from: 0, table: 0, targets }, &frame, None);
+            a.block_at[1] = a.code.len();
+            for _ in 0..fill {
+                a.word(NOP);
+            }
+            a.finish()?;
+            Ok::<Vec<u32>, Vec<u8>>(a.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+        };
+        // bcl 20, 31, .+4; mflr 5; sldi 4, 4, 2; add 4, 4, 5; lwa
+        // 4, 32(4); add 4, 4, 5; mtctr 4; bctr
+        let near = run(vec![], 1).unwrap();
+        assert_eq!(
+            near[..8],
+            [0x429f_0005, 0x7ca8_02a6, 0x7884_1764, 0x7c84_2a14, 0xe884_0022, 0x7c84_2a14, 0x7c89_03a6, 0x4e80_0420]
+        );
+        assert_eq!(near[9..], [-4i32 as u32, 28, -4i32 as u32]);
+        let forms = run(vec![], 0x2800).unwrap_err();
+        assert_eq!(forms, [1]);
+        // bcl 20, 31, .+4; mflr 5; sldi 4, 4, 2; add 4, 4, 5; addis
+        // 4, 4, 1; lwa 4, -24544(4); add 4, 4, 5; mtctr 4; bctr
+        let far = run(forms, 0x2800).unwrap();
+        assert_eq!(
+            far[..9],
+            [
+                0x429f_0005,
+                0x7ca8_02a6,
+                0x7884_1764,
+                0x7c84_2a14,
+                0x3c84_0001,
+                0xe884_a022,
+                0x7c84_2a14,
+                0x7c89_03a6,
+                0x4e80_0420
+            ]
+        );
+        assert_eq!(far[10249..], [-4i32 as u32, 32, -4i32 as u32]);
     }
 }

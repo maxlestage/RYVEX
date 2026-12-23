@@ -39,6 +39,12 @@
 //! those of the window before and puts the return address in `%i7`. A call
 //! covers its delay slot, and a landing block finds the exception in `%i0`
 //! and the selector in `%i1`, as libgcc writes them into its window.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, counted from the address `rd %pc` gives: at the start of the
+//! function when the `switch` is in a loop, for it takes many cycles on some
+//! processors.
 
 pub mod helpers;
 pub mod inst;
@@ -199,13 +205,14 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }
     ryvex_codegen::prepare::refuse_stack_args(f, "SPARC64", 48)?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::Sparc64);
     let mut lowered = lower::lower(&prepared, known);
     if let Some(why) = lowered.refused {
         return Err(Error(format!("sparc64: @{}: {why}", f.name)));
     }
     let reads_got = pic && lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::LeaSym { .. }));
     let alloc = regalloc::allocate(&Regs { got: reads_got }, &mut lowered.code);
+    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The frame (see [`Frame`]). From the address of the frame, down: the
     // doubleword of the transfers, the spills, the slots. From the stack
     // pointer, up: the window, then the parameters of the callees.
@@ -248,7 +255,10 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);
