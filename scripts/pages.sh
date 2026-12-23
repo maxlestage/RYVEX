@@ -47,6 +47,13 @@ for lang in en fr es; do
   fetch "/$lang/offline" "$lang/offline.html"
   fetch "/$lang/manifest.webmanifest" "$lang/manifest.webmanifest"
 done
+# The page of an unknown address, in each language. GitHub Pages shows one only,
+# 404.html, whatever the address: the English one, which sends the visitors of
+# /fr/ and /es/ to theirs.
+for lang in en fr es; do
+  status=$(curl -sS "http://127.0.0.1:$port/$lang/__unknown__" -o "$out/$lang/404.html" -w '%{http_code}')
+  [ "$status" = 404 ] || { echo "pages: an unknown address answers $status, not 404" >&2; exit 1; }
+done
 fetch /manifest.webmanifest manifest.webmanifest
 fetch /sw.js sw.js
 fetch /robots.txt robots.txt
@@ -74,6 +81,22 @@ find "$out" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name 
 # Facile's service worker names the offline page with its route pattern.
 sed -i "s#$base/:lang/#$base/en/#g" "$out/sw.js"
 
+# The root of the site, below, is not a page of the server: the service worker
+# keeps it too, so that the short address opens without network.
+sed -i "s#^const PRECACHE = \[#&\"$base/\",#" "$out/sw.js"
+
+{
+  sed '/<head>/q' "$out/en/404.html"
+  cat <<EOF
+<script>
+  ["fr", "es"].forEach(function (lang) {
+    if (location.pathname.indexOf("$base/" + lang + "/") === 0) location.replace("$base/" + lang + "/404.html");
+  });
+</script>
+EOF
+  sed '1,/<head>/d' "$out/en/404.html"
+} >"$out/404.html"
+
 # The root chooses a language, as the server does.
 cat >"$out/index.html" <<EOF
 <!doctype html>
@@ -93,6 +116,5 @@ cat >"$out/index.html" <<EOF
 <body><a href="$base/en/">RYVEX</a></body>
 </html>
 EOF
-cp "$out/en/offline.html" "$out/404.html"
 touch "$out/.nojekyll"
 echo "pages: $(find "$out" -type f | wc -l) files in $out"

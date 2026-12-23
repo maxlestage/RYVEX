@@ -418,21 +418,28 @@ en = {
   mesure_citation: "LLVM has a considerable ecosystem: RYVEX will measure itself against it honestly, with independent benchmarks."
   famille_eyebrow: "Made in the family"
   famille_titre: "This site practices what it preaches."
-  famille_lead: "Written in Rythme and served by Facile: no JavaScript written by hand."
+  famille_lead: "Written in Rythme and served by Facile: no JavaScript written by hand in its pages."
   famille: [
     {t: "Rythme" d: "The language every page of this site is written in."}
     {t: "Facile" d: "The web framework that serves it, from the server to the WebAssembly islands."}
-    {t: "RYFORGE" d: "The buildpack of the family, for Heroku."}
+    {t: "WebAssembly" d: "The format that runs the demonstrations of this page in your browser."}
   ]
   fin_titre: "The next generation of compiler technology."
   fin_lead: "RYVEX moves forward commit by commit, measured against LLVM. Install this site as an app to keep it at hand."
   installer: "Install the app"
-  installer_aide: "On iPhone: Share → Add to Home Screen. On Android: menu → Install app."
+  installer_aide: "on iPhone, Android or a computer: the steps are at the bottom of the page."
+  installer_texte: "This site then opens like an app, full screen, even offline."
+  installer_etapes: [
+    ["iPhone and iPad" "In Safari: Share, then “Add to Home Screen”."]
+    ["Android" "In Chrome: the ⋮ menu, then “Install app”."]
+    ["Computer" "In Chrome or Edge: the install icon in the address bar."]
+  ]
   pied_texte: "Native Rust Compiler Infrastructure. A new generation of compiler technology."
-  pied_projet: "Project"
+  pied_projet: "Product"
   pied_ecosysteme: "Ecosystem"
   pied_cibles: "Targets"
-  pied_famille: "The family"
+  pied_auteur: "By the same author"
+  projets: [["Rythme" "language"] ["Facile" "web framework"] ["FERRO" "packages"] ["VYRON" "IDE"] ["HOSTRIX" "hosting"] ["RUNIX" "CI/CD"]]
   pied_ressources: "Resources"
   pied_legal: "Legal"
   pied_principes: "Principles"
@@ -441,11 +448,12 @@ en = {
   pied_rust: "The Rust language"
   pied_mentions: "Legal notice"
   pied_confidentialite: "Privacy"
-  pied_licence: "License: proprietary"
+  pied_licence: "Proprietary license"
   pied_statut: "Phase 6 · Alternative to LLVM"
   pied_fait: "Written in Rythme · served by Facile"
   pied_garanties: ["No cookie" "No tracker" "No ads" "Works offline"]
   pied_droits: "© 2026 Maxime Nathan Lestage. All rights reserved."
+  pied_independant: "RYVEX is an independent project, not affiliated with LLVM, GCC or the Rust project. The names and trademarks quoted belong to their owners."
   pied_credit: "Designed and developed by Maxime Nathan Lestage"
   haut: "Back to top"
   mentions_titre: "Legal notice"
@@ -457,9 +465,9 @@ en = {
   ]
   vie_privee_titre: "Privacy"
   vie_privee: [
-    {h: "What this site does not do" p: "No advertising, no tracker, no audience measurement, no cookie. The styles, the scripts and the fonts all come from this site: your browser contacts no other domain to show it."}
-    {h: "Server logs" p: "Like any web server, this one may write the address, the path and the time of requests in its technical logs, for security (rate limits, firewall). They serve that purpose only."}
-    {h: "Browser storage" p: "To work offline, the installed app keeps the pages and the files of the site in your browser's cache. They stay on your device, and you can delete them from the settings of your browser."}
+    {h: "What this site does not do" p: "No advertising, no tracker, no audience measurement, no cookie. The styles and the scripts come from this site, and the fonts from your device: your browser contacts no other domain to show it."}
+    {h: "The host" p: "The site is hosted by GitHub Pages. To send you a page, GitHub receives your IP address and the address of the page, like any web server, and may keep them in its logs for security. The author of this site has no access to these logs."}
+    {h: "Browser storage" p: "To work offline, the site keeps a copy of its pages and files in your browser's cache from your first visit, installed or not (service worker). It writes nothing else on your device. This copy stays there, and you can delete it from the settings of your browser."}
     {h: "Your rights" p: "You may ask for access to, correction or deletion of the data about you, in accordance with the GDPR, by writing to the publisher, Maxime Nathan Lestage:" courriel: true}
   ]
   introuvable_titre: "This page does not compile."
@@ -861,21 +869,28 @@ fr = {
   mesure_citation: "LLVM possède un écosystème considérable : RYVEX se mesurera à lui honnêtement, avec des benchmarks indépendants."
   famille_eyebrow: "Fait dans la famille"
   famille_titre: "Ce site applique ce qu'il annonce."
-  famille_lead: "Écrit en Rythme et servi par Facile : aucune ligne de JavaScript écrite à la main."
+  famille_lead: "Écrit en Rythme et servi par Facile : aucune ligne de JavaScript écrite à la main dans ses pages."
   famille: [
     {t: "Rythme" d: "Le langage dans lequel chaque page de ce site est écrite."}
     {t: "Facile" d: "Le framework web qui le sert, du serveur aux îlots WebAssembly."}
-    {t: "RYFORGE" d: "Le buildpack de la famille, pour Heroku."}
+    {t: "WebAssembly" d: "Le format qui fait tourner les démonstrations de cette page dans votre navigateur."}
   ]
   fin_titre: "La nouvelle génération de technologie de compilation."
   fin_lead: "RYVEX avance commit après commit, mesuré face à LLVM. Installez ce site comme une application pour le garder sous la main."
   installer: "Installer l'application"
-  installer_aide: "Sur iPhone : Partager → Sur l'écran d'accueil. Sur Android : menu → Installer l'application."
+  installer_aide: "sur iPhone, Android ou ordinateur : la marche à suivre est en bas de la page."
+  installer_texte: "Ce site s'ouvre alors comme une application, en plein écran, même hors ligne."
+  installer_etapes: [
+    ["iPhone et iPad" "Dans Safari : Partager, puis « Sur l'écran d'accueil »."]
+    ["Android" "Dans Chrome : le menu ⋮, puis « Installer l'application »."]
+    ["Ordinateur" "Dans Chrome ou Edge : l'icône d'installation, dans la barre d'adresse."]
+  ]
   pied_texte: "Infrastructure de compilation native en Rust. Une nouvelle génération de technologie de compilation."
-  pied_projet: "Projet"
+  pied_projet: "Produit"
   pied_ecosysteme: "Écosystème"
   pied_cibles: "Cibles"
-  pied_famille: "La famille"
+  pied_auteur: "Du même auteur"
+  projets: [["Rythme" "langage"] ["Facile" "framework web"] ["FERRO" "paquets"] ["VYRON" "IDE"] ["HOSTRIX" "hébergement"] ["RUNIX" "CI/CD"]]
   pied_ressources: "Ressources"
   pied_legal: "Légal"
   pied_principes: "Principes"
@@ -884,13 +899,14 @@ fr = {
   pied_rust: "Le langage Rust"
   pied_mentions: "Mentions légales"
   pied_confidentialite: "Confidentialité"
-  pied_licence: "Licence : propriétaire"
+  pied_licence: "Licence propriétaire"
   pied_statut: "Phase 6 · Alternative à LLVM"
   pied_fait: "Écrit en Rythme · servi par Facile"
   pied_garanties: ["Aucun cookie" "Aucun traceur" "Aucune publicité" "Fonctionne hors ligne"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Tous droits réservés."
+  pied_independant: "RYVEX est un projet indépendant, sans lien avec LLVM, GCC ou le projet Rust. Les noms et marques cités appartiennent à leurs propriétaires."
   pied_credit: "Conçu et développé par Maxime Nathan Lestage"
-  haut: "Haut de page"
+  haut: "Retour en haut de la page"
   mentions_titre: "Mentions légales"
   mentions: [
     {h: "Éditeur" p: "Ce site présente RYVEX, un projet d'infrastructure de compilation développé par Maxime Nathan Lestage, qui le publie. Courriel :" courriel: true}
@@ -900,9 +916,9 @@ fr = {
   ]
   vie_privee_titre: "Confidentialité"
   vie_privee: [
-    {h: "Ce que ce site ne fait pas" p: "Pas de publicité, pas de traceur, pas de mesure d'audience, pas de cookie. Les styles, les scripts et les polices viennent tous de ce site : votre navigateur ne contacte aucun autre domaine pour l'afficher."}
-    {h: "Les journaux du serveur" p: "Comme tout serveur web, celui-ci peut écrire dans ses journaux techniques l'adresse, le chemin et l'heure des requêtes, pour la sécurité (limite de débit, pare-feu). Ils ne servent qu'à cela."}
-    {h: "Le stockage du navigateur" p: "Pour fonctionner hors ligne, l'application installée garde les pages et les fichiers du site dans le cache de votre navigateur. Ils restent sur votre appareil, et vous pouvez les supprimer depuis les réglages de votre navigateur."}
+    {h: "Ce que ce site ne fait pas" p: "Pas de publicité, pas de traceur, pas de mesure d'audience, pas de cookie. Les styles et les scripts viennent de ce site, et les polices de votre appareil : votre navigateur ne contacte aucun autre domaine pour l'afficher."}
+    {h: "L'hébergeur" p: "Le site est hébergé par GitHub Pages. Pour vous envoyer une page, GitHub reçoit votre adresse IP et l'adresse de la page, comme tout serveur web, et peut les garder dans ses journaux, pour la sécurité. L'auteur de ce site n'a pas accès à ces journaux."}
+    {h: "Le stockage du navigateur" p: "Pour fonctionner hors ligne, le site garde une copie de ses pages et de ses fichiers dans le cache de votre navigateur dès la première visite, installé ou non (service worker). Il n'écrit rien d'autre sur votre appareil. Cette copie y reste, et vous pouvez la supprimer depuis les réglages de votre navigateur."}
     {h: "Vos droits" p: "Vous pouvez demander l'accès, la rectification ou la suppression des données qui vous concernent, conformément au RGPD, en écrivant à l'éditeur, Maxime Nathan Lestage :" courriel: true}
   ]
   introuvable_titre: "Cette page ne compile pas."
@@ -1304,21 +1320,28 @@ es = {
   mesure_citation: "LLVM tiene un ecosistema considerable: RYVEX se medirá con él honestamente, con benchmarks independientes."
   famille_eyebrow: "Hecho en la familia"
   famille_titre: "Este sitio aplica lo que anuncia."
-  famille_lead: "Escrito en Rythme y servido por Facile: ni una línea de JavaScript escrita a mano."
+  famille_lead: "Escrito en Rythme y servido por Facile: ni una línea de JavaScript escrita a mano en sus páginas."
   famille: [
     {t: "Rythme" d: "El lenguaje en el que está escrita cada página de este sitio."}
     {t: "Facile" d: "El framework web que lo sirve, del servidor a las islas WebAssembly."}
-    {t: "RYFORGE" d: "El buildpack de la familia, para Heroku."}
+    {t: "WebAssembly" d: "El formato que ejecuta las demostraciones de esta página en tu navegador."}
   ]
   fin_titre: "La nueva generación de tecnología de compilación."
   fin_lead: "RYVEX avanza commit a commit, medido frente a LLVM. Instala este sitio como una aplicación para tenerlo a mano."
   installer: "Instalar la aplicación"
-  installer_aide: "En iPhone: Compartir → Añadir a pantalla de inicio. En Android: menú → Instalar aplicación."
+  installer_aide: "en iPhone, Android u ordenador: los pasos están al final de la página."
+  installer_texte: "Este sitio se abre entonces como una aplicación, a pantalla completa, incluso sin conexión."
+  installer_etapes: [
+    ["iPhone y iPad" "En Safari: Compartir y luego «Añadir a pantalla de inicio»."]
+    ["Android" "En Chrome: el menú ⋮ y luego «Instalar aplicación»."]
+    ["Ordenador" "En Chrome o Edge: el icono de instalación, en la barra de direcciones."]
+  ]
   pied_texte: "Infraestructura de compilación nativa en Rust. Una nueva generación de tecnología de compilación."
-  pied_projet: "Proyecto"
+  pied_projet: "Producto"
   pied_ecosysteme: "Ecosistema"
   pied_cibles: "Destinos"
-  pied_famille: "La familia"
+  pied_auteur: "Del mismo autor"
+  projets: [["Rythme" "lenguaje"] ["Facile" "framework web"] ["FERRO" "paquetes"] ["VYRON" "IDE"] ["HOSTRIX" "alojamiento"] ["RUNIX" "CI/CD"]]
   pied_ressources: "Recursos"
   pied_legal: "Legal"
   pied_principes: "Principios"
@@ -1327,11 +1350,12 @@ es = {
   pied_rust: "El lenguaje Rust"
   pied_mentions: "Aviso legal"
   pied_confidentialite: "Privacidad"
-  pied_licence: "Licencia: propietaria"
+  pied_licence: "Licencia propietaria"
   pied_statut: "Fase 6 · Alternativa a LLVM"
   pied_fait: "Escrito en Rythme · servido por Facile"
   pied_garanties: ["Sin cookies" "Sin rastreadores" "Sin publicidad" "Funciona sin conexión"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Todos los derechos reservados."
+  pied_independant: "RYVEX es un proyecto independiente, sin relación con LLVM, GCC o el proyecto Rust. Los nombres y marcas citados pertenecen a sus propietarios."
   pied_credit: "Diseñado y desarrollado por Maxime Nathan Lestage"
   haut: "Volver arriba"
   mentions_titre: "Aviso legal"
@@ -1343,9 +1367,9 @@ es = {
   ]
   vie_privee_titre: "Privacidad"
   vie_privee: [
-    {h: "Lo que este sitio no hace" p: "Sin publicidad, sin rastreadores, sin medición de audiencia, sin cookies. Los estilos, los scripts y las fuentes vienen todos de este sitio: tu navegador no contacta con ningún otro dominio para mostrarlo."}
-    {h: "Registros del servidor" p: "Como cualquier servidor web, este puede escribir en sus registros técnicos la dirección, la ruta y la hora de las peticiones, por seguridad (límite de peticiones, cortafuegos). Solo sirven para eso."}
-    {h: "Almacenamiento del navegador" p: "Para funcionar sin conexión, la aplicación instalada guarda las páginas y los archivos del sitio en la caché de tu navegador. Se quedan en tu dispositivo, y puedes borrarlos desde los ajustes del navegador."}
+    {h: "Lo que este sitio no hace" p: "Sin publicidad, sin rastreadores, sin medición de audiencia, sin cookies. Los estilos y los scripts vienen de este sitio, y las fuentes de tu dispositivo: tu navegador no contacta con ningún otro dominio para mostrarlo."}
+    {h: "El alojamiento" p: "El sitio está alojado en GitHub Pages. Para enviarte una página, GitHub recibe tu dirección IP y la dirección de la página, como cualquier servidor web, y puede guardarlas en sus registros por seguridad. El autor de este sitio no tiene acceso a esos registros."}
+    {h: "Almacenamiento del navegador" p: "Para funcionar sin conexión, el sitio guarda una copia de sus páginas y archivos en la caché de tu navegador desde la primera visita, instalado o no (service worker). No escribe nada más en tu dispositivo. Esta copia se queda ahí, y puedes borrarla desde los ajustes del navegador."}
     {h: "Tus derechos" p: "Puedes pedir el acceso, la rectificación o la supresión de los datos que te conciernen, conforme al RGPD, escribiendo al editor, Maxime Nathan Lestage:" courriel: true}
   ]
   introuvable_titre: "Esta página no compila."

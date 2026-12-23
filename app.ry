@@ -1,11 +1,12 @@
 # The presentation website of RYVEX, written in Rythme and served by Facile.
 #   facile dev        http://localhost:3000
-# Published on GitHub Pages (scripts/pages.sh); app.json, the former Heroku
-# app built by RYFORGE, is no longer deployed.
+# Published on GitHub Pages (scripts/pages.sh); app.json, the former hosting,
+# is no longer deployed.
 
 use textes
 use accueil
 use pages
+use installable
 
 ## A page that exists in each language: /en/..., /fr/..., /es/...; any other
 ## first segment is a page not found.
@@ -49,24 +50,14 @@ app("RYVEX")
   |> on_get("/:lang/legal" _localisee(pages.mentions))
   |> on_get("/:lang/privacy" _localisee(pages.vie_privee))
   |> on_get("/:lang/offline" _localisee(pages.hors_ligne))
+  |> on_get("/:lang/manifest.webmanifest" _localisee(installable.manifeste))
+  |> on_get("/manifest.webmanifest" fn(req) = installable.manifeste_racine())
+  |> on_get("/sw.js" installable.travailleur)
   |> not_found(introuvable)
   |> assets("/static" "public")
-  |> pwa({
-    name: "RYVEX — Native Rust Compiler Infrastructure"
-    short_name: "RYVEX"
-    description: textes.en.description
-    start_url: "/:lang/"
-    theme_color: "#f5f3ee"
-    background_color: "#f5f3ee"
-    categories: ["developer" "education" "productivity"]
-    offline: "/:lang/offline"
-    icons: [
-      {src: "/static/icons/icon-192.png" sizes: "192x192"}
-      {src: "/static/icons/icon-512.png" sizes: "512x512"}
-      {src: "/static/icons/icon-maskable-512.png" sizes: "512x512" purpose: :maskable}
-    ]
-    precache: ["/static/css/site.css" "/static/img/favicon.svg"]
-  })
+  # The tags of the pages and the registration of the worker; the manifests and
+  # the worker themselves are the routes above (installable.ry).
+  |> pwa({name: "RYVEX" short_name: "RYVEX" theme_color: "#f5f3ee"})
   |> middleware(mw.https())
   |> middleware(mw.shield())
   |> middleware(mw.cache_control("public, max-age=300"))

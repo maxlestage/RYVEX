@@ -106,8 +106,8 @@ deuxième colonne dit ce qui existe aujourd'hui, la troisième ce qui reste à f
 - **Deux îlots interactifs** écrits en Rythme et exécutés dans le navigateur :
   l'optimiseur, qui montre une fonction traverser les passes, et le terminal `ryvex`.
 - **Une application installable (PWA)** qui fonctionne hors ligne, dans chaque langue.
-- **Un footer complet** : projet, écosystème, cibles, famille, ressources, légal,
-  langues.
+- **Un footer complet** : produit, écosystème, cibles, autres projets de l'auteur,
+  ressources, légal, langues, et comment installer l'application.
 - Aucun cookie, aucun traceur, aucune publicité.
 
 ## Organisation
@@ -117,6 +117,7 @@ app.ry            l'application : routes, redirection par langue, sitemap, PWA
 accueil.ry        la page d'accueil, section par section
 mise_en_page.ry   le document, l'en-tête, le menu mobile et le footer
 pages.ry          mentions légales, confidentialité, pages hors ligne et 404
+installable.ry    la PWA : un manifeste par langue et le service worker (sw.js)
 textes.ry         tous les textes, en anglais, français et espagnol
 icones.ry         les icônes SVG et le logo RYVEX
 client/           les îlots exécutés dans le navigateur (passes.ry, terminal.ry)

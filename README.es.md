@@ -106,8 +106,8 @@ columna dice lo que existe hoy, la tercera lo que queda por hacer.
 - **Dos islas interactivas** escritas en Rythme y ejecutadas en el navegador: el
   optimizador, que muestra una función atravesando las pasadas, y el terminal `ryvex`.
 - **Una aplicación instalable (PWA)** que funciona sin conexión, en cada idioma.
-- **Un pie de página completo**: proyecto, ecosistema, objetivos, familia, recursos,
-  legal, idiomas.
+- **Un pie de página completo**: producto, ecosistema, objetivos, otros proyectos del autor,
+  recursos, legal, idiomas, y cómo instalar la aplicación.
 - Sin cookies, sin rastreadores, sin publicidad.
 
 ## Estructura
@@ -117,6 +117,7 @@ app.ry            la aplicación: rutas, redirección por idioma, sitemap, PWA
 accueil.ry        la página de inicio, sección por sección
 mise_en_page.ry   el documento, la cabecera, el menú móvil y el pie de página
 pages.ry          aviso legal, privacidad, páginas sin conexión y 404
+installable.ry    la PWA: un manifiesto por idioma y el service worker (sw.js)
 textes.ry         todos los textos, en inglés, francés y español
 icones.ry         los iconos SVG y el logotipo de RYVEX
 client/           las islas ejecutadas en el navegador (passes.ry, terminal.ry)

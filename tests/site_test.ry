@@ -2,6 +2,7 @@
 # memory, without opening a port.
 
 use ../textes
+use ../installable
 
 test "the three languages have the same texts"
   attendus = keys(textes.en).sort
@@ -12,7 +13,7 @@ test "the three languages have the same texts"
 end
 
 test "the lists of texts have the same length in every language"
-  for champ in ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "suite" "axes" "famille" "mentions" "vie_privee" "chiffres" "feuille_chiffres" "etapes"] do
+  for champ in ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "suite" "axes" "projets" "installer_etapes" "famille" "mentions" "vie_privee" "chiffres" "feuille_chiffres" "etapes"] do
     n = len(unwrap_or(get(textes.en champ) []))
     assert_eq(len(unwrap_or(get(textes.fr champ) [])) n)
     assert_eq(len(unwrap_or(get(textes.es champ) [])) n)
@@ -68,6 +69,7 @@ test "the roadmap is a page of its own, in each language"
     assert(corps.contains("datetime=\"{textes.feuille_date}\"") "the date in {lang}")
     for id in ["phases" "ryvex-2" "etapes"] do
       assert(corps.contains("id=\"{id}\"") "the part {id} in {lang}")
+      assert(corps.contains("href=\"" + "#" + id + "\"") "the summary leads to {id} in {lang}")
     end
     assert_eq(len(t.phases) 6)
     assert_eq(len(t.suite) 10)
@@ -106,6 +108,51 @@ test "the site is an installable application, in each language"
   assert_eq(manifeste.short_name "RYVEX")
   assert_eq(client.get("/sw.js").status 200)
   assert(client.get("/es/").body.contains("/es/manifest.webmanifest") "the manifest of the page")
+  textes.langues.each(fn(lang)
+    m = client.get("/{lang}/manifest.webmanifest").json
+    assert_eq([m.id m.lang m.display m.scope] [installable.identifiant lang "standalone" "../"])
+    assert_eq(m.screenshots.map(fn(x) = x.form_factor) ["narrow" "wide"])
+    for image in m.icons + m.screenshots do assert_eq(client.get("/" + remove_prefix(image.src "../")).status 200) end
+    for raccourci in m.shortcuts do assert_eq(client.get("/" + remove_prefix(split(raccourci.url "#")[0] "../")).status 200) end
+  end)
+  assert_eq(client.get("/manifest.webmanifest").json.id installable.identifiant)
+end
+
+test "the service worker keeps the site offline, and touches no cache but its own"
+  sw = client.get("/sw.js").body
+  assert(sw.contains("const PREFIX = \"ryvex-\";") "its caches have the name of the site")
+  assert(sw.contains("name.startsWith(PREFIX) && name !== CACHE") "only these caches are deleted")
+  [_ secours] = unwrap(captures(sw "\nconst OFFLINE = (.*);"))
+  assert_eq(unwrap(parse_json(secours)) {default: "/en/offline" fr: "/fr/offline" es: "/es/offline"})
+  [_ liste] = unwrap(captures(sw "\nconst PRECACHE = (\\[.*\\]);"))
+  for chemin in unwrap(parse_json(liste)) do assert_eq([chemin client.get(chemin).status] [chemin 200]) end
+end
+
+test "the footer: independence, installation, other projects and the way to the top, on every page"
+  attendus = {
+    en: ["© 2026 Maxime Nathan Lestage. All rights reserved." "RYVEX is an independent project" "Designed and developed by Maxime Nathan Lestage" "Back to top"]
+    fr: ["© 2026 Maxime Nathan Lestage. Tous droits réservés." "RYVEX est un projet indépendant" "Conçu et développé par Maxime Nathan Lestage" "Retour en haut de la page"]
+    es: ["© 2026 Maxime Nathan Lestage. Todos los derechos reservados." "RYVEX es un proyecto independiente" "Diseñado y desarrollado por Maxime Nathan Lestage" "Volver arriba"]
+  }
+  textes.langues.each(fn(lang)
+    accueil = client.get("/{lang}/").body
+    for chemin in ["/" "/roadmap" "/legal" "/privacy" "/offline" "/nothing"] do
+      corps = client.get(textes.lien(lang chemin)).body
+      assert(not corps.contains("id=\"top\"") "no element takes the address of the top")
+      pied = corps.split("<footer")[1]
+      for texte in unwrap(get(attendus lang)) do assert(pied.contains(texte) "{texte} in {lang}{chemin}") end
+      for [nom _] in textes.textes(lang).projets do assert(pied.contains("href=\"https://maxlestage.github.io/{nom}/\"") "{nom} in {lang}{chemin}") end
+      assert(pied.contains("href=\"#top\"") and pied.contains("<summary") "the top and the installation in {lang}{chemin}")
+      for [_ id] in captures_all(pied "href=\"/{lang}/#([a-z0-9-]+)\"") do assert(accueil.contains("id=\"{id}\"") "the section {id} in {lang}") end
+    end
+  end)
+end
+
+test "no page names a hosting company that has nothing to do with the project"
+  textes.langues.each(fn(lang) = for chemin in ["/" "/roadmap" "/legal" "/privacy" "/offline"] do
+      corps = lower(client.get(textes.lien(lang chemin)).body)
+      for nom in ["heroku" "railway" "onrender" "ryforge"] do assert(not corps.contains(nom) "{nom} in {lang}{chemin}") end
+    end)
 end
 
 test "robots, sitemap and health"

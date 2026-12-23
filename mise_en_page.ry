@@ -60,9 +60,16 @@ fn menu_mobile(lang chemin) = do
   ])
 end
 
-fn _colonne(titre liens) = div({class: "footer-col"} [
+fn _colonne(titre liens) = nav({class: "footer-col" "aria-label": titre} [
   h2({class: "footer-title"} titre)
   ul(liens.map(fn([texte href]) = li(a({href} texte))))
+])
+
+## How to install the site as an application, readable without any script.
+fn _installation(t) = h("details" {class: "footer-install" id: "installation"} [
+  h("summary" [icones.telecharger span(t.installer)])
+  p(t.installer_texte)
+  dl(t.installer_etapes.flat_map(fn([appareil geste]) = [dt(appareil) dd(geste)]))
 ])
 
 fn pied(lang chemin) = do
@@ -78,8 +85,7 @@ fn pied(lang chemin) = do
           p({class: "muted"} t.pied_texte)
         ])
         div({class: "footer-cta-actions"} [
-          a({class: "btn btn-primary" href: ac("installer")} [icones.telecharger t.installer])
-          a({class: "btn btn-ghost" href: l("/roadmap")} [t.feuille_bouton icones.fleche])
+          if chemin == "/roadmap" then a({class: "btn btn-primary" href: ac("architecture")} [t.cta_architecture icones.fleche]) else a({class: "btn btn-primary" href: l("/roadmap")} [t.feuille_bouton icones.fleche])
         ])
       ])
       div({class: "footer-grid"} [
@@ -88,9 +94,6 @@ fn pied(lang chemin) = do
           p({class: "footer-sub"} t.sous_titre)
           p({class: "status-pill"} [span({class: "dot"}) t.pied_statut])
           ul({class: "guarantees"} t.pied_garanties.map(fn(g) = li([icones.coche g])))
-          div({class: "socials"} [
-            a({href: "/sitemap.xml" "aria-label": t.pied_plan} icones.livre)
-          ])
         ])
         _colonne(t.pied_projet [
           [t.nav_vision ac("vision")]
@@ -98,33 +101,42 @@ fn pied(lang chemin) = do
           [t.nav_optimiseur ac("optimiseur")]
           [t.nav_fonctions ac("fonctions")]
           [t.nav_cli ac("cli")]
-          [t.nav_feuille l("/roadmap")]
           [t.pied_principes ac("principes")]
           [t.pied_mesure ac("mesure")]
         ])
-        _colonne(t.pied_ecosysteme t.eco.map(fn(e) = [e.t ac("ecosysteme")]))
-        _colonne(t.pied_cibles t.cibles.map(fn(c) = [c.t ac("cibles")]))
-        _colonne(t.pied_famille t.famille.map(fn(f) = [f.t ac("famille")]) + [[t.pied_rust "https://www.rust-lang.org"]])
-        _colonne(t.pied_ressources [
-          [t.installer ac("installer")]
-          [t.pied_plan "/sitemap.xml"]
-        ])
-        _colonne(t.pied_legal [
-          [t.pied_mentions l("/legal")]
-          [t.pied_confidentialite l("/privacy")]
-          [t.pied_licence l("/legal") + "#licence"]
+        _colonne(t.pied_ecosysteme enumerate(t.eco).map(fn([i e]) = [e.t ac("eco-{i + 1}")]))
+        _colonne(t.pied_cibles enumerate(t.cibles).map(fn([i c]) = [c.t ac("cible-{i + 1}")]))
+        _colonne(t.pied_auteur t.projets.map(fn([nom role]) = [[nom " " small(role)] "https://maxlestage.github.io/{nom}/"]))
+        div({class: "footer-pair"} [
+          _colonne(t.pied_ressources [
+            [t.nav_feuille l("/roadmap")]
+            ["RYVEX 2.0" l("/roadmap") + "#ryvex-2"]
+            [t.etapes_titre l("/roadmap") + "#etapes"]
+            [t.pied_rust "https://www.rust-lang.org/"]
+            [t.pied_plan "/sitemap.xml"]
+          ])
+          _colonne(t.pied_legal [
+            [t.pied_mentions l("/legal")]
+            [t.pied_confidentialite l("/privacy")]
+            [t.pied_licence l("/legal") + "#licence"]
+          ])
         ])
       ])
-      div({class: "footer-langs"} [
-        span({class: "footer-langs-label"} [icones.globe t.langue])
-        div({class: "footer-langs-list"} textes.langues.map(fn(code) = a({href: textes.lien(code chemin) hreflang: code lang: code "aria-current": if code == lang then "true" else ()} textes.textes(code).nom_langue)))
+      div({class: "footer-tools"} [
+        div({class: "footer-langs"} [
+          span({class: "footer-langs-label"} [icones.globe t.langue])
+          div({class: "footer-langs-list"} textes.langues.map(fn(code) = a({href: textes.lien(code chemin) hreflang: code lang: code "aria-current": if code == lang then "true" else ()} textes.textes(code).nom_langue)))
+          p({class: "footer-made"} t.pied_fait)
+        ])
+        _installation(t)
       ])
       div({class: "footer-giant" "aria-hidden": "true"} icones.wordmark("g"))
-      div({class: "footer-bottom"} [
+      div({class: "footer-end"} [
         p(t.pied_droits)
+        # No element has this id: the browser then goes to the very top.
+        a({class: "footer-up" href: "#top" "aria-label": t.haut title: t.haut} icones.fleche_haut)
+        p({class: "footer-notice"} t.pied_independant)
         p({class: "footer-credit"} t.pied_credit)
-        p({class: "footer-made"} t.pied_fait)
-        a({class: "top-link" href: "#haut"} [t.haut icones.fleche_haut])
       ])
     ])
   ])
@@ -153,6 +165,9 @@ fn document(lang chemin r contenu) = do
     locale: t.locale
     theme_color: "#f5f3ee"
     icon: "/static/img/favicon.svg"
+    manifest: textes.lien(lang "/manifest.webmanifest")
+    # The page goes under the notch of a phone; the style sheet keeps the texts out of it.
+    head: [raw("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/static/icons/apple-touch-icon.png\">\n")]
     alternates: {en: textes.lien("en" chemin) fr: textes.lien("fr" chemin) es: textes.lien("es" chemin) "x-default": textes.lien("en" chemin)}
     css: ["/static/css/site.css"]
     base_css: false
@@ -171,7 +186,6 @@ fn document(lang chemin r contenu) = do
     }
   } [
     a({class: "skip" href: "#contenu"} t.aller_au_contenu)
-    span({id: "haut"})
     div({class: "progress" "aria-hidden": "true"})
     entete(lang chemin)
     menu_mobile(lang chemin)

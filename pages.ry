@@ -81,7 +81,7 @@ fn feuille_de_route(lang) = do
         h1({class: "page-title"} t.feuille_page_titre)
         p({class: "section-lead"} t.feuille_page_lead)
         p({class: "roadmap-date"} [icones.horloge raw("<time datetime=\"{textes.feuille_date}\">{t.feuille_maj}</time>")])
-        nav({class: "roadmap-toc" "aria-label": t.feuille_sommaire} enumerate(sommaire).map(fn([i [id titre]]) = a({href: "{id}"} [span({class: "roadmap-toc-n"} "0{i + 1}") titre])))
+        nav({class: "roadmap-toc" "aria-label": t.feuille_sommaire} enumerate(sommaire).map(fn([i [id titre]]) = a({href: "#" + id} [span({class: "roadmap-toc-n"} "0{i + 1}") titre])))
 
         h2({class: "roadmap-h" id: "phases"} t.feuille_phases_titre)
         ol({class: "roadmap-phases"} enumerate(t.phases).map(fn([i ph])

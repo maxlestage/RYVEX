@@ -1,0 +1,92 @@
+# The site as an installable application (PWA): a manifest for each language,
+# and the service worker, whose text is sw.js. `pwa` of Facile links them in
+# the pages and registers the worker; its own manifest and worker know neither
+# several languages nor the pictures shown before an installation, so these
+# routes, at the same addresses, answer in their place.
+
+use textes
+
+## What makes the application the same one for the browsers, in every language:
+## the path of the site at its public address ("/RYVEX/").
+identifiant = replace_all(textes.site_url "^https?://[^/]+" "") + "/"
+
+# The addresses of a manifest start from its own: they hold under any path. `r`
+# is the way back to the root of the site from the folder of the manifest.
+fn _icone(r taille fichier usage) = {src: "{r}static/icons/{fichier}" sizes: "{taille}x{taille}" type: "image/png" purpose: usage}
+
+fn _capture(r taille fichier forme texte) = {src: "{r}static/img/{fichier}" sizes: taille type: "image/webp" form_factor: forme label: texte}
+
+fn manifeste_de(lang r) = do
+  t = textes.textes(lang)
+  {
+    id: identifiant
+    name: "RYVEX — {t.sous_titre}"
+    short_name: "RYVEX"
+    description: t.description
+    lang: lang
+    dir: "ltr"
+    start_url: textes.lien(lang "/")
+    scope: if r == "" then "./" else r,
+    display: "standalone"
+    theme_color: "#f5f3ee"
+    background_color: "#f5f3ee"
+    categories: ["developer" "education" "productivity"]
+    icons: [
+      _icone(r 192 "icon-192.png" "any")
+      _icone(r 512 "icon-512.png" "any")
+      _icone(r 512 "icon-maskable-512.png" "maskable")
+    ]
+    screenshots: [
+      _capture(r "780x1688" "capture-mobile-{lang}.webp" "narrow" t.titre)
+      _capture(r "1280x800" "capture-large-{lang}.webp" "wide" t.titre)
+    ]
+    shortcuts: [
+      {name: t.nav_feuille url: "{r}{lang}/roadmap" icons: [_icone(r 192 "icon-192.png" "any")]}
+      {name: t.nav_architecture url: "{r}{lang}/#architecture" icons: [_icone(r 192 "icon-192.png" "any")]}
+      {name: t.nav_cli url: "{r}{lang}/#cli" icons: [_icone(r 192 "icon-192.png" "any")]}
+    ]
+  }
+end
+
+fn _reponse(m) = to_json(m)
+  |> with_header("content-type" "application/manifest+json")
+  |> with_header("cache-control" "no-cache")
+
+fn manifeste(lang) = _reponse(manifeste_de(lang "../"))
+
+## The manifest at the root of the site, which belongs to no language: English.
+fn manifeste_racine() = _reponse(manifeste_de("en" ""))
+
+# ----- the service worker -----------------------------------------------------
+
+fn _fichiers(dossier fins) = unwrap_or(list_folder(dossier) []).filter(fn(nom) = fins.any(fn(fin) = ends_with(nom fin)))
+
+## What is saved from the first visit: every page of each language, the offline
+## ones included, with all they need.
+a_garder = [
+  ..textes.langues.flat_map(fn(l) = ["/" "/roadmap" "/legal" "/privacy" "/offline" "/manifest.webmanifest"].map(fn(c) = textes.lien(l c)))
+  "/static/css/site.css"
+  "/_facile/facile.js"
+  "/_facile/facile.wasm"
+  .._fichiers("client" [".ry"]).map(fn(nom) = "/_facile/client/{nom}")
+  "/static/img/favicon.svg"
+  "/static/icons/icon-192.png"
+]
+
+## New at each publication, even when only Facile changed: the sources of the
+## site, and the hour at which it is built.
+version = do
+  sources = [["." [".ry" ".js"]] ["client" [".ry"]] ["public/css" [".css"]]].flat_map(fn([dossier fins]) = _fichiers(dossier fins).map(fn(nom) = unwrap_or(read("{dossier}/{nom}") nom)))
+  slice(hmac_sha256("ryvex" [slice(format_date(now()) 0 13) ..sources].join("\n")) 0 12)
+end
+
+fn travailleur(req) = [
+  "const PREFIX = \"ryvex-\";"
+  "const CACHE = PREFIX + \"{version}\";"
+  "const PRECACHE = [\"{a_garder.join("\",\"")}\"];"
+  "const OFFLINE = {to_json({default: "/en/offline" fr: "/fr/offline" es: "/es/offline"})};"
+  ""
+  unwrap(read("sw.js"))
+].join("\n")
+  |> with_header("content-type" "text/javascript; charset=utf-8")
+  |> with_header("cache-control" "no-cache")

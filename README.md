@@ -104,8 +104,8 @@ what exists today, the third what remains to do.
 - **Two interactive islands** written in Rythme and run in the browser: the optimizer
   that shows a function going through the passes, and the `ryvex` terminal.
 - **An installable app (PWA)** that works offline, in each language.
-- **A complete footer**: project, ecosystem, targets, family, resources, legal,
-  languages.
+- **A complete footer**: product, ecosystem, targets, the other projects of the author,
+  resources, legal, languages, and how to install the app.
 - No cookie, no tracker, no advertising.
 
 ## Layout
@@ -115,6 +115,7 @@ app.ry            the application: routes, redirection by language, sitemap, PWA
 accueil.ry        the home page, section by section
 mise_en_page.ry   the document, header, mobile menu and footer
 pages.ry          legal notice, privacy, offline and 404 pages
+installable.ry    the PWA: one manifest per language and the service worker (sw.js)
 textes.ry         every text, in English, French and Spanish
 icones.ry         the inline SVG icons and the RYVEX wordmark
 client/           the islands run in the browser (passes.ry, terminal.ry)

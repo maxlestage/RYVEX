@@ -139,7 +139,7 @@ fn niveaux(t) = section({class: "section tight", id: "niveaux"}, [
       h3(t.cibles_titre),
       table([
         thead(tr(t.cibles_colonnes.map(fn(c) = th({scope: "col"}, c)))),
-        tbody(t.cibles.map(fn(c) = tr([th({scope: "row"}, c.t), td(span({class: "tag {c.k}"}, c.s))]))),
+        tbody(enumerate(t.cibles).map(fn([i, c]) = tr({id: "cible-{i + 1}"}, [th({scope: "row"}, c.t), td(span({class: "tag {c.k}"}, c.s))]))),
       ]),
     ]),
   ]),
@@ -186,7 +186,7 @@ fn cli(t) = section({class: "section", id: "cli"}, [
 fn ecosysteme(t) = section({class: "section", id: "ecosysteme"}, [
   div({class: "wrap"}, [
     _intro(t.eco_eyebrow, t.eco_titre, t.eco_lead),
-    ul({class: "eco"}, enumerate(t.eco).map(fn([i, e]) = li({class: if i == 0 then "eco-tile core reveal" else "eco-tile reveal", style: "--i: {i}"}, [
+    ul({class: "eco"}, enumerate(t.eco).map(fn([i, e]) = li({class: if i == 0 then "eco-tile core reveal" else "eco-tile reveal", id: "eco-{i + 1}", style: "--i: {i}"}, [
         span({class: "eco-mark", "aria-hidden": "true"}, upper(take(remove_prefix(e.t, "RYVEX "), 2))),
         div([h3(e.t), p(e.d)]),
       ]))),
@@ -271,7 +271,7 @@ fn installer(t lang) = section({class: "section final", id: "installer"}, [
         a({class: "btn btn-primary", href: textes.lien(lang, "/roadmap")}, [t.feuille_bouton, icones.fleche]),
         a({class: "btn btn-ghost", href: "#architecture"}, [t.cta_architecture, icones.fleche]),
       ]),
-      p({class: "install-help"}, [icones.telecharger, span([strong(t.installer), " — ", t.installer_aide])]),
+      p({class: "install-help"}, [icones.telecharger, a({href: "#installation"}, [strong(t.installer), " — ", t.installer_aide])]),
     ]),
   ]),
 ])
