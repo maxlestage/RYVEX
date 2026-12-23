@@ -59,6 +59,46 @@ pub fn container(bits: u32) -> Type {
     }
 }
 
+/// How many types may be one in the other, the names of structures and
+/// their bodies counted apart.
+const MAX_HELD: u32 = 1024;
+
+/// How many types there are from `ty` to the furthest it holds, itself at
+/// `above` from the outermost: what reads them goes down as deep. Refused
+/// beyond [`MAX_HELD`], and so is a structure that holds itself.
+fn depth<'m>(
+    types: &'m HashMap<String, Ty>,
+    known: &mut HashMap<&'m str, u32>,
+    ty: &'m Ty,
+    above: u32,
+) -> Result<u32, Error> {
+    let below = match ty {
+        _ if above > MAX_HELD => MAX_HELD,
+        Ty::Array(_, e) | Ty::Vector(_, e) => depth(types, known, e, above + 1)?,
+        Ty::Struct(fields, _) => {
+            let mut most = 0;
+            for f in fields {
+                most = most.max(depth(types, known, f, above + 1)?);
+            }
+            most
+        }
+        Ty::Named(n) => match (known.get(n.as_str()), types.get(n)) {
+            (Some(&d), _) => d,
+            (None, Some(body)) => {
+                let d = depth(types, known, body, above + 1)?;
+                known.insert(n, d);
+                d
+            }
+            (None, None) => 0,
+        },
+        _ => 0,
+    };
+    if above + below >= MAX_HELD {
+        return Err(Error::new(0, "types nested too deep, or structures that hold themselves"));
+    }
+    Ok(below + 1)
+}
+
 impl<'m> Layout<'m> {
     pub fn new(types: &'m HashMap<String, Ty>, target: Target, datalayout: Option<&str>) -> Result<Layout<'m>, Error> {
         let arch = target.arch;
@@ -114,6 +154,8 @@ impl<'m> Layout<'m> {
                 i128_align = 8;
             }
         }
+        let mut depths = HashMap::new();
+        types.values().try_for_each(|ty| depth(types, &mut depths, ty, 0).map(|_| ()))?;
         let x87 = matches!(arch, Arch::X86_64 | Arch::I686) && target.os.elf() && !target.is_android();
         Ok(Layout { types, arch, abi, order, i128_align, vector_align, ptr_bytes, i64_align, f64_align, x87 })
     }

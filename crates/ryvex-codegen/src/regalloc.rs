@@ -1271,9 +1271,22 @@ fn fold_constants<R: RegInfo>(info: &R, code: &VCode<R::Inst>, home: &[Home], lo
         acts: code.blocks.iter().map(|b| b.insts.iter().map(|_| Fold::Keep).collect()).collect(),
         known: vec![None; nv],
     };
-    for v in 0..nv {
-        if f.konst[v].is_some() {
-            f.fold(v);
+    // The values it is copied to before each: a copy of a copy of a copy may
+    // go on as long as the function, longer than the stack.
+    let mut left: Vec<usize> = vec![];
+    for v in (0..nv).filter(|&v| f.konst[v].is_some()).collect::<Vec<_>>() {
+        left.push(v);
+        while let Some(&v) = left.last() {
+            let before = left.len();
+            if f.known[v].is_none() {
+                let to = f.reads[v].iter().filter_map(|&(bi, i)| code.blocks[bi].insts[i].as_move());
+                let to = to.map(|(d, _)| d).filter(|d| d.is_virt()).map(Reg::vindex);
+                left.extend(to.filter(|&d| f.konst[d].is_some() && f.known[d].is_none()));
+            }
+            if left.len() == before {
+                f.fold(v);
+                left.pop();
+            }
         }
     }
     let dropped = f.known.iter().map(|k| *k == Some(true)).collect();
@@ -1314,7 +1327,8 @@ impl<R: RegInfo> Folder<'_, R> {
 
     /// Whether the definition of the constant `v` goes, and then what
     /// becomes of its reads. A value is copied from one written before it:
-    /// the copies of constants make no cycle.
+    /// the copies of constants make no cycle. Those it is copied to are
+    /// known already.
     fn fold(&mut self, v: usize) -> bool {
         if let Some(known) = self.known[v] {
             return known;

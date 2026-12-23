@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 pub fn parse(text: &str) -> Result<Module, Error> {
     let toks = lex(text)?;
-    let mut p = Parser { toks, pos: 0, module: Module::default(), pairs: HashMap::new(), flags: vec![] };
+    let mut p = Parser { toks, pos: 0, module: Module::default(), pairs: HashMap::new(), flags: vec![], nesting: 0 };
     p.module()?;
     let flags = p.flags.iter().filter_map(|n| p.pairs.get(n).cloned()).collect();
     p.module.flags = flags;
@@ -32,6 +32,8 @@ struct Parser {
     pairs: HashMap<String, (String, String)>,
     /// The nodes `!llvm.module.flags` names.
     flags: Vec<String>,
+    /// How many types and constants it is in ([`MAX_NESTING`]).
+    nesting: u32,
 }
 
 /// The words that start a constant (and so end a list of attributes).
@@ -335,7 +337,22 @@ impl Parser {
 
     // --- Types -----------------------------------------------------------------
 
+    /// Reads a type or a constant, by `piece`, that others may hold.
+    fn nested<T>(&mut self, piece: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.nesting >= MAX_NESTING {
+            return self.err("types or constants nested too deep");
+        }
+        self.nesting += 1;
+        let r = piece(self);
+        self.nesting -= 1;
+        r
+    }
+
     fn ty(&mut self) -> Result<Ty, Error> {
+        self.nested(Self::ty_within)
+    }
+
+    fn ty_within(&mut self) -> Result<Ty, Error> {
         let mut ty = match self.next()? {
             Tok::Ident(w) => {
                 if let Some(n) = is_int_type(&w) {
@@ -478,6 +495,10 @@ impl Parser {
     }
 
     fn constant(&mut self, ty: &Ty) -> Result<Const, Error> {
+        self.nested(|p| p.constant_within(ty))
+    }
+
+    fn constant_within(&mut self, ty: &Ty) -> Result<Const, Error> {
         let line = self.line();
         Ok(match self.next()? {
             Tok::Int(s) => {

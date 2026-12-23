@@ -2500,3 +2500,29 @@ a:
         assert!(e.message.contains("the address of a label"), "{e}");
     }
 }
+
+/// Types and constants one in the other go as deep as a program may have
+/// them; deeper, or a structure that holds itself, is refused.
+#[test]
+fn what_is_nested_too_deep_is_refused() {
+    let main = "define i64 @main() {\n  ret i64 7\n}\n";
+    let array = |n: usize| format!("@a = global {}i32{} zeroinitializer\n{main}", "[1 x ".repeat(n), "]".repeat(n));
+    let named = |n: usize| {
+        let each: String = (0..n).map(|i| format!("%t{} = type {{ %t{i} }}\n", i + 1)).collect();
+        format!("%t0 = type {{ i32 }}\n{each}@a = global %t{n} zeroinitializer\n{main}")
+    };
+    let sum = |n: usize| format!("@a = global i64 {}1{}\n{main}", "add (i64 ".repeat(n), ", i64 1)".repeat(n));
+    assert_eq!(run(&array(100)).1, 7);
+    assert_eq!(run(&named(400)).1, 7);
+    assert_eq!(run(&sum(20)).1, 7);
+    let itself = "%t = type { %t }\n@a = global %t zeroinitializer\n".to_owned() + main;
+    let each_other =
+        "%t = type { %u, i32 }\n%u = type { [2 x %t] }\n@a = global %t zeroinitializer\n".to_owned() + main;
+    for text in [array(10_000), named(10_000), sum(10_000), itself, each_other] {
+        let e = error(&text).to_string();
+        assert!(e.contains("nested too deep"), "{e}");
+    }
+    // A pointer to itself is no structure in itself.
+    let list = "%t = type { ptr, i32 }\n@a = global %t { ptr @a, i32 1 }\n".to_owned() + main;
+    assert_eq!(run(&list).1, 7);
+}

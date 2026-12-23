@@ -637,3 +637,23 @@ define i32 @main() {
         assert_eq!(execute(&dir.0, "s", "x86_64"), Some(12));
     }
 }
+
+/// A constant copied from phi to phi all along a function: what follows its
+/// copies takes no more of the stack for it.
+#[test]
+fn a_constant_through_thousands_of_phis() {
+    const N: usize = 20_000;
+    let dir = TempDir::new("phis");
+    let mut text = String::from("export fn @main() -> i32 {\nb0:\n  v0:i32 = iconst 3\n  jump b1\n");
+    for i in 1..=N {
+        text += &format!("b{i}:\n  v{i}:i32 = phi [b{0}: v{0}]\n  jump b{1}\n", i - 1, i + 1);
+    }
+    text += &format!("b{}:\n  ret v{N}\n}}\n", N + 1);
+    std::fs::write(dir.0.join("p.ry-ir"), text).unwrap();
+    for (target, _) in TARGETS {
+        assert_eq!(ryvex(&dir.0, &["build", "p.ry-ir", "-O0", "--target", target, "-o", "p"]).1, Some(0), "{target}");
+        if let Some(code) = execute(&dir.0, "p", target) {
+            assert_eq!(code, 3, "{target}");
+        }
+    }
+}

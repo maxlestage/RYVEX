@@ -6,6 +6,10 @@
 
 use std::collections::HashMap;
 
+/// How many types, or constants, may be one in the other: the import goes
+/// down as deep.
+pub(crate) const MAX_NESTING: u32 = 256;
+
 /// A type of LLVM IR.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
