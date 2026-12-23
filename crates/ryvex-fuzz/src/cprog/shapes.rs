@@ -237,6 +237,13 @@ impl Gen {
     /// Now and then one of the shapes, after a statement.
     pub(super) fn more(&mut self, out: &mut Vec<Stmt>) {
         self.apart(|g| {
+            // Fewer inside of another: the program doubles each time.
+            let percent = [8, 2, 1][g.switches.min(2) as usize];
+            if g.depth < 3 && g.rng.chance(percent) {
+                let s = g.table();
+                out.push(s);
+                return;
+            }
             if !g.rng.chance(10) {
                 return;
             }

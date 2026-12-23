@@ -16,8 +16,9 @@
 //! `volatile` globals; pointers to scalars that move between variables (the
 //! same memory reached by two names); arrays passed to functions that also
 //! reach them by their name; `if`, `for`, `while`, `do`, `switch` with cases
-//! that fall through, `break`, `continue`, early `return`; calls with
-//! arguments of every type; and the shapes of code that miscompilations
+//! that fall through, `break`, `continue`, early `return`; switches with
+//! enough cases for a table of jumps ([`tables`]); calls with arguments of
+//! every type; and the shapes of code that miscompilations
 //! were found in (see [`shapes`]): loops that test what they just loaded,
 //! conditions of several comparisons, `if`s that only choose a value,
 //! pages that go away.
@@ -55,7 +56,9 @@ use crate::program::Rng;
 use std::fmt::Write;
 
 mod shapes;
+mod tables;
 pub use shapes::{Cond, Going, Home, Local, Side, Sum, Vanish, Walk};
+pub use tables::Table;
 
 /// The scalar types of C the programs use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +333,8 @@ pub enum Stmt {
     Walk(Box<Walk>),
     /// A page that goes away.
     Vanish(Box<Vanish>),
+    /// A `switch` of many cases.
+    Table(Box<Table>),
 }
 
 /// The shape of a variable.
@@ -1506,6 +1511,7 @@ impl Writer<'_> {
             }
             Stmt::Walk(w) => self.walk(w, out, &pad),
             Stmt::Vanish(v) => self.vanish(v, out, &pad),
+            Stmt::Table(t) => self.table(t, out, ind),
         }
     }
 
@@ -1765,6 +1771,7 @@ impl Program {
                 s += match x {
                     Stmt::Walk(w) => w.size(),
                     Stmt::Vanish(v) => v.size(),
+                    Stmt::Table(t) => t.cases.len() + t.default.is_some() as usize,
                     Stmt::Loop(_, _, _, Some(_), _) => 1,
                     _ => 0,
                 };
@@ -1808,6 +1815,11 @@ fn visit_exprs(p: &mut Program, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
                 Stmt::Loop(_, _, _, more, b) => more.as_mut().is_some_and(|m| expr(&mut m.0, f)) || stmts(b, f),
                 Stmt::Walk(w) => w.exprs(&mut |e| expr(e, f)),
                 Stmt::Vanish(v) => v.exprs(&mut |e| expr(e, f)),
+                Stmt::Table(t) => {
+                    expr(&mut t.of, f)
+                        || t.cases.iter_mut().any(|c| stmts(&mut c.1, f))
+                        || t.default.as_mut().is_some_and(|d| stmts(&mut d.0, f))
+                }
                 Stmt::Switch(e, cases, d) => expr(e, f) || cases.iter_mut().any(|c| stmts(&mut c.1, f)) || stmts(d, f),
                 Stmt::Return(e) => expr(e, f),
                 Stmt::Copy(a, b) => {
@@ -1852,6 +1864,10 @@ fn visit_blocks(p: &mut Program, f: &mut dyn FnMut(&mut Vec<Stmt>) -> bool) -> b
                 Stmt::If(_, a, c) => block(a, f) || block(c, f),
                 Stmt::Loop(_, _, _, _, b) => block(b, f),
                 Stmt::Switch(_, cases, d) => cases.iter_mut().any(|c| block(&mut c.1, f)) || block(d, f),
+                Stmt::Table(t) => {
+                    t.cases.iter_mut().any(|c| block(&mut c.1, f))
+                        || t.default.as_mut().is_some_and(|d| block(&mut d.0, f))
+                }
                 _ => false,
             };
             if done {
@@ -1942,6 +1958,7 @@ fn simplify_stmt(p: &Program, n: usize, k: usize) -> Option<Program> {
                 let forms = v.simpler().into_iter().map(|v| vec![Stmt::Vanish(Box::new(v))]);
                 std::iter::once(vec![]).chain(forms).collect()
             }
+            Stmt::Table(t) => t.simpler(),
             Stmt::Switch(e, cases, d) => {
                 let mut forms = vec![vec![], d.clone()];
                 for c in cases {
@@ -2189,6 +2206,31 @@ mod tests {
             });
         }
         assert!(bare >= 20 && pages >= 40 && vanishing >= 80 && joined >= 100, "{bare} {pages} {vanishing} {joined}");
+    }
+
+    /// Switches large enough for a table of jumps are in most programs, of
+    /// every integer type, in loops and in other switches.
+    #[test]
+    fn large_switches_are_often_there() {
+        let (mut large, mut types, mut nested, mut programs) = (0, vec![], 0, 0);
+        for seed in 0..100 {
+            let before = large;
+            let mut p = generate(seed);
+            assert!(!p.main.is_empty(), "seed {seed}: its functions cost too much to be called");
+            visit_blocks(&mut p, &mut |b| {
+                for s in b.iter() {
+                    if let Stmt::Table(t) = s {
+                        large += (t.cases.len() >= 5) as u32;
+                        types.push(t.ty);
+                        nested += t.cases.iter().any(|c| c.1.iter().any(|s| matches!(s, Stmt::Table(_)))) as u32;
+                    }
+                }
+                false
+            });
+            programs += (large > before) as u32;
+        }
+        assert!(INTS.iter().all(|t| types.contains(t)));
+        assert!(large >= 200 && programs >= 60 && nested >= 3, "{large} {programs} {nested}");
     }
 
     /// Whatever the reducer cuts, a walk ends and a page taken away is not
