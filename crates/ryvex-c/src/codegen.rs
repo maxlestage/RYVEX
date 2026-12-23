@@ -192,6 +192,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     let weak = &unit.types.weak;
     let defined: HashSet<Rc<str>> =
         unit.functions.iter().map(|f| f.name.clone()).filter(|f| !weak.contains(f)).collect();
+    let by_address = called_by_address(unit);
     for (i, s) in unit.strings.iter().enumerate() {
         module.data.push(Data {
             name: str_symbol(i as u32).to_string(),
@@ -227,7 +228,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     // compute in it too.
     let mut strict: Vec<Helper> = vec![];
     for f in &unit.functions {
-        let mut fg = FnGen::new(unit, conv, f, &defined);
+        let mut fg = FnGen::new(unit, conv, f, (&defined, &by_address));
         fg.marks = marks.0;
         fg.run()?;
         extra.append(&mut fg.extra_data);
@@ -401,6 +402,25 @@ fn int_of_bytes(bytes: &[u8], big: bool) -> u64 {
         word[..bytes.len()].copy_from_slice(bytes);
         u64::from_le_bytes(word)
     }
+}
+
+/// The functions of the unit a call reaches through their address, though it
+/// says their name. A definition with variable arguments takes every register
+/// and stack word they may be in ([`abi::variadic_params`]), but a call puts
+/// them where the C convention has them when the function may be that of
+/// another module (the definition is weak) or has another name here (an
+/// alias). So is an alias whose type is not that of its function, or has no
+/// prototype.
+fn called_by_address(unit: &Unit) -> HashSet<Rc<str>> {
+    let types: HashMap<&str, &FuncType> = unit.functions.iter().map(|f| (&*f.name, &*f.ty)).collect();
+    let weak = unit.functions.iter().filter(|f| f.ty.variadic && unit.types.weak.contains(&f.name));
+    let aliases = unit.aliases.iter().filter(|a| {
+        types.get(&*a.target).is_some_and(|of_target| {
+            let ty = unit.func_types.get(&a.name);
+            of_target.variadic || !of_target.prototyped || ty.is_none_or(|ty| **ty != **of_target)
+        })
+    });
+    weak.map(|f| f.name.clone()).chain(aliases.map(|a| a.name.clone())).collect()
 }
 
 /// The bytes of a pointer of the target.
@@ -646,7 +666,10 @@ struct FnGen<'a> {
     types: &'a Types,
     conv: Conv,
     def: &'a FuncDef,
+    /// The functions of the unit, but for those another module may replace.
     defined: &'a HashSet<Rc<str>>,
+    /// Those a call reaches through their address ([`called_by_address`]).
+    by_address: &'a HashSet<Rc<str>>,
     func: Function,
     cur: Block,
     locals: Vec<Value>,
@@ -799,13 +822,19 @@ fn vt(t: &Type) -> T {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(unit: &'a Unit, conv: Conv, def: &'a FuncDef, defined: &'a HashSet<Rc<str>>) -> FnGen<'a> {
+    fn new(
+        unit: &'a Unit,
+        conv: Conv,
+        def: &'a FuncDef,
+        (defined, by_address): (&'a HashSet<Rc<str>>, &'a HashSet<Rc<str>>),
+    ) -> FnGen<'a> {
         FnGen {
             unit,
             types: &unit.types,
             conv,
             def,
             defined,
+            by_address,
             func: Function::new(def.name.to_string(), vec![], None),
             cur: Block(0),
             locals: vec![],
@@ -5396,12 +5425,16 @@ impl<'a> FnGen<'a> {
         // A function of the unit defined without a prototype and called with
         // another number of arguments than it has: through its address, as
         // its own signature does not take them.
-        let direct = Self::direct_callee(callee).cloned().filter(|s| {
-            let ty = self.unit.func_types.get(s).filter(|t| !t.prototyped && self.defined.contains(s));
-            ty.is_none_or(|t| t.params.len() == args.len())
+        let weak = &self.unit.types.weak;
+        let symbol = Self::direct_callee(callee).cloned();
+        let direct = symbol.clone().filter(|s| {
+            let here = self.defined.contains(s) || weak.contains(s);
+            let ty = self.unit.func_types.get(s).filter(|t| !t.prototyped && here);
+            !self.by_address.contains(s) && ty.is_none_or(|t| t.params.len() == args.len())
         });
-        let fty: Rc<FuncType> = direct
+        let fty: Rc<FuncType> = symbol
             .as_ref()
+            .filter(|s| direct.is_some() || self.by_address.contains(*s))
             .and_then(|s| self.unit.func_types.get(s))
             .filter(|t| t.prototyped)
             .cloned()

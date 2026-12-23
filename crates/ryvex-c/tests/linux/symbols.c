@@ -52,6 +52,26 @@ int first_data __attribute__((__weak__)) = SIDE(3, 4);
 
 typedef void hook(void);
 
+/* Variable arguments, for definitions here that are weak or have another
+   name: the sum of `n` numbers, each an int and a double in turn, and of
+   structures. */
+struct pair {
+    int a;
+    double b;
+};
+#define SUM(name, start)                                                             \
+    int name(int n, ...) {                                                           \
+        __builtin_va_list ap;                                                        \
+        __builtin_va_start(ap, n);                                                   \
+        double sum = start;                                                          \
+        for (int i = 0; i < n; i++)                                                  \
+            sum += i % 3 == 0 ? __builtin_va_arg(ap, int)                            \
+                 : i % 3 == 1 ? __builtin_va_arg(ap, double)                         \
+                              : __builtin_va_arg(ap, struct pair).b;                 \
+        __builtin_va_end(ap);                                                        \
+        return (int)sum;                                                             \
+    }
+
 #ifndef SECOND
 RECORD(one, 1);
 RECORD(two, 20);
@@ -71,6 +91,12 @@ int pragma_default(void) { return 7; }
 int pragma_after(void);
 #pragma weak pragma_after
 int pragma_after(void) { return -4; }
+
+/* Three functions of the same code, of which the other file replaces one
+   and calls one: a linker that folds them does not fold the first. */
+__attribute__((weak, noinline)) int replaced_twin(int x) { return x * 17 + 3; }
+__attribute__((weak, noinline)) int weak_twin(int x) { return x * 17 + 3; }
+__attribute__((noinline)) int twin(int x) { return x * 17 + 3; }
 
 /* Absent, or not. */
 extern int absent(void) __attribute__((weak));
@@ -97,6 +123,12 @@ static int inner(int) __attribute__((alias("defined_late")));
 int weak_other(int) __attribute__((weak, alias("real")));
 #pragma weak pragma_other = defined_late
 int pragma_other(int);
+
+__attribute__((weak)) SUM(default_sum, 0)
+__attribute__((weak)) SUM(replaced_sum, -5)
+static SUM(real_sum, 1)
+int other_sum(int, ...) __attribute__((alias("real_sum")));
+int weak_sum(int, ...) __attribute__((weak, alias("real_sum")));
 
 /* In the arrays of the startup code by their section. */
 static int steps;
@@ -145,6 +177,9 @@ int main(void) {
     show("default by a pragma", pragma_default());
     show("replaced by a pragma", pragma_after());
 
+    show("twins", replaced_twin(2) * 10000 + weak_twin(3) * 100 + twin(4));
+    show("addresses of the twins", (weak_twin != twin) + (replaced_twin != weak_twin) * 2);
+
     show("absent function", absent ? absent() : -10);
     show("absent function, not", !absent);
     show("absent variable", &absent_data ? absent_data : -11);
@@ -165,6 +200,12 @@ int main(void) {
     show("other name, static", inner(4));
     show("other name, replaced", weak_other(2));
     show("other name by a pragma", pragma_other(6));
+
+    struct pair p = {100, 0.5};
+#define TEN 10, 1, 2.0, p, 4, 5.0, p, 7, 8.0, p, 10
+    show("variable arguments, default", default_sum(TEN) + default_sum(1, 3));
+    show("variable arguments, replaced", replaced_sum(TEN) + replaced_sum(0));
+    show("variable arguments, other name", other_sum(TEN) + weak_sum(TEN));
 
     show("steps", steps);
     show("constructed", constructed);
@@ -197,9 +238,13 @@ int kept_default(int);
 int pragma_after(void) { return 14; }
 extern int absent_data __attribute__((weak));
 
+__attribute__((noinline)) int replaced_twin(int x) { return x * 2; }
+int weak_twin(int);
+
 int present(void) { return 15 + (&absent_data != 0); }
 int present_data = 16;
 int weak_other(int x) { return x + 1000; }
+SUM(replaced_sum, 5000)
 
 extern volatile int constructed;
 __attribute__((constructor)) void constructor(void) { constructed += 7; }
@@ -210,6 +255,7 @@ int second(void) {
     show("the second file, weak function", first_wins());
     show("the second file, weak variable", first_data);
     show("the second file, default", kept_default(2));
+    show("the second file, twins", weak_twin(1) + replaced_twin(1));
     show("the second file, other names", other(1) + other_numbers[1]);
     return 9;
 }

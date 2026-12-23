@@ -215,6 +215,9 @@ pub struct ModCx<'m> {
     /// of ELF, in `.tdata` and `.tbss`, each reached through the function
     /// the backend adds ([`ryvex_codegen::tls`]).
     pub elf_tls: bool,
+    /// The thread-local variables of the module, those of other modules it
+    /// declares too.
+    pub thread_locals: std::collections::HashSet<String>,
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
@@ -278,8 +281,10 @@ fn keeps_more(convention: &str) -> bool {
 }
 
 /// Whether both sides of every direct call of a function are of this module.
+/// Those of a function `available_externally` may go to the one of another
+/// module ([`leave_definitions_of_others`]).
 fn is_ours(f: &llvm::Function) -> bool {
-    !f.is_declaration() && consts::linkage(f.linkage).is_local()
+    !f.is_declaration() && f.linkage != llvm::Linkage::AvailableExternally && consts::linkage(f.linkage).is_local()
 }
 
 /// x86-64: a function made for AVX returns a vector of 32 bytes in ymm0,
@@ -328,7 +333,7 @@ fn check_vectors<'t>(lay: &Layout, name: &str, types: impl Iterator<Item = &'t T
 fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
     if let Some(a) = &f.ret_attrs.unsupported
-        && !(keeps_more(a) && (f.is_declaration() || is_ours(f)))
+        && !(keeps_more(a) && (f.is_declaration() || is_ours(f) || f.linkage == llvm::Linkage::AvailableExternally))
     {
         return err(format!("functions `{a}` are not supported"));
     }
@@ -513,6 +518,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
         elf_tls: target.elf_tls(),
+        thread_locals: m.globals.iter().filter(|g| g.thread_local).map(|g| symbol(&g.name)).collect(),
     };
     let mut out = Module { aliases: names, ..Default::default() };
     // The symbols of `llvm.used`, which the linker keeps too, and of
@@ -566,6 +572,12 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
+        // The object is that of the module that defines it: a copy here would
+        // have another address. A program of Swift reaches those of other
+        // modules another way (see `ModCx::swift`), and keeps its copies.
+        if g.linkage == llvm::Linkage::AvailableExternally && !swift {
+            continue;
+        }
         if g.thread_local && cx.elf_tls {
             let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
             d.section = g.section.clone();
@@ -617,6 +629,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         out.functions.push(g);
     }
     crate::freeze::drop_promises(&mut out, frozen);
+    if !swift {
+        leave_definitions_of_others(m, &mut out);
+    }
     out.functions.extend(cx.accesses.take().into_values().map(crate::memory::Access::function));
     if cx.dynamic_allocas.get() {
         let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
@@ -642,6 +657,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             section: None,
             relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: s, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
         });
+    }
+    if target.os == Os::Windows {
+        keep_one_instance(m, &mut out, &mut used);
     }
     // Those the module defines: a thread-local variable that is emulated has
     // another name, and is not one.
@@ -670,6 +688,45 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Macos => macho_structors(&mut out, structors),
     }
     Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect() })
+}
+
+/// The definitions `weak_odr` (an explicit instantiation of a template, a
+/// variable `selectany`), of which every module has the same one, in objects
+/// for Windows: COMDAT sections, as those that are `linkonce_odr`, but kept
+/// when nothing names them. Of two definitions that are weak and no COMDAT
+/// section, linkers for Windows take none: the symbol is a duplicate.
+fn keep_one_instance(m: &llvm::Module, out: &mut ryvex_ir::Module, used: &mut BTreeMap<String, bool>) {
+    let functions = m.functions.iter().filter(|f| !f.is_declaration() && f.linkage == llvm::Linkage::WeakOdr);
+    let globals = m.globals.iter().filter(|g| g.linkage == llvm::Linkage::WeakOdr);
+    let names: HashSet<String> =
+        functions.map(|f| consts::symbol(&f.name)).chain(globals.map(|g| consts::symbol(&g.name))).collect();
+    let linkages = out.functions.iter_mut().map(|f| (&f.name, &mut f.linkage));
+    for (name, linkage) in linkages.chain(out.data.iter_mut().map(|d| (&d.name, &mut d.linkage))) {
+        if names.contains(name) {
+            *linkage = Linkage::Once;
+            used.entry(name.clone()).or_default();
+        }
+    }
+}
+
+/// Removes the functions `available_externally` whose address the module
+/// takes: the address is that of the function of the module that defines it,
+/// which the program may compare with the one another module takes. The
+/// others are only called, and the copy of the module is as good.
+fn leave_definitions_of_others(m: &llvm::Module, out: &mut Module) {
+    let functions = m.functions.iter().filter(|f| !f.is_declaration());
+    let copies: HashSet<String> =
+        functions.filter(|f| f.linkage == llvm::Linkage::AvailableExternally).map(|f| symbol(&f.name)).collect();
+    if copies.is_empty() {
+        return;
+    }
+    let of_code = out.functions.iter().flat_map(|f| &f.insts).filter_map(|d| match &d.inst {
+        Inst::Addr(s) => Some(s),
+        _ => None,
+    });
+    let of_data = out.data.iter().flat_map(|d| &d.relocs).map(|r| &r.symbol);
+    let taken: HashSet<String> = of_code.chain(of_data).filter(|s| copies.contains(*s)).cloned().collect();
+    out.functions.retain(|f| !taken.contains(&f.name));
 }
 
 /// The aliases of a module: those of the module of RYVEX, and those that
@@ -1010,10 +1067,15 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.push(Inst::Fconst(x), Some(ty))
     }
 
-    /// The zero of a type.
     /// The address of a symbol. In a Swift program, that of a symbol of
     /// another module is read from an object of this one (see `ModCx::swift`).
+    /// That of a thread-local variable is the one of the running thread: clang
+    /// names the guards of such variables (`__tls_guard`) without
+    /// `llvm.threadlocal.address`.
     pub fn addr(&mut self, s: String) -> Value {
+        if self.cx.thread_locals.contains(&s) {
+            return self.thread_local(&s);
+        }
         if self.cx.swift && self.cx.external.contains(&s) {
             let slot = self.push(Inst::Addr(import_slot(&s)), Some(Type::Ptr));
             self.cx.imports.borrow_mut().insert(s);
@@ -1026,6 +1088,20 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.push(Inst::Addr(s), Some(Type::Ptr))
     }
 
+    /// The address of a thread-local variable in the running thread: from the
+    /// function the backend adds for those of ELF, or from the library of the
+    /// compiler for the emulated ones.
+    pub fn thread_local(&mut self, symbol: &str) -> Value {
+        if self.cx.elf_tls {
+            let f = ryvex_codegen::tls::address_function(symbol);
+            return self.push(Inst::Call(f, vec![], false), Some(Type::Ptr));
+        }
+        let control = self.addr(ryvex_codegen::android::emutls_control(symbol));
+        let get = ryvex_codegen::android::EMUTLS_GET_ADDRESS.into();
+        self.push(Inst::Call(get, vec![control], false), Some(Type::Ptr))
+    }
+
+    /// The zero of a type.
     pub fn zero(&mut self, ty: Type) -> Value {
         if ty.is_float() { self.fconst(ty, 0.0) } else { self.iconst(ty, 0) }
     }

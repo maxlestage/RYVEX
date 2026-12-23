@@ -1936,6 +1936,29 @@ fn imported(text: &str) -> ryvex_ir::Module {
     m
 }
 
+/// An explicit instantiation is a COMDAT section on Windows, where linkers
+/// refuse two weak definitions, and stays when nothing names it.
+#[test]
+fn an_explicit_instantiation_is_one_section_on_windows() {
+    use ryvex_codegen::{Os, Target};
+    use ryvex_ir::Linkage;
+    let text = r#"
+$variable = comdat any
+$function = comdat any
+@variable = weak_odr global i32 3, comdat
+define weak_odr i32 @function(i32 %x) comdat {
+  ret i32 %x
+}
+"#;
+    for (os, linkage) in [(Os::Windows, Linkage::Once), (Os::Linux, Linkage::Weak)] {
+        let target = Target::new(ryvex_codegen::Arch::X86_64, os);
+        let mut m = ryvex_llvm::import_for(text, target).unwrap().module;
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+        let definitions: Vec<_> = m.definitions().collect();
+        assert_eq!(definitions, [("function", linkage), ("variable", linkage)], "{os:?}");
+    }
+}
+
 #[test]
 fn linkages_aliases_sections_and_symbols_that_may_be_absent() {
     use ryvex_ir::Linkage;
@@ -2016,6 +2039,61 @@ not:
     assert_eq!(m.function("f").unwrap().section.as_deref(), Some(".text.hot"));
     let parsed = ryvex_llvm::parse(text).unwrap();
     assert_eq!(ryvex_llvm::hidden(&parsed), ["elsewhere", "of_of_f", "weak_one"]);
+}
+
+/// The address of a definition `available_externally` is that of the one of
+/// another module, as this one takes it: only a function that is called and
+/// no more has a copy.
+#[test]
+fn the_address_of_a_definition_of_another_module_is_its_own() {
+    let m = imported(
+        r#"
+@table = available_externally constant [2 x i32] [i32 1, i32 2]
+@pointer = global ptr @in_data
+define available_externally i32 @called(i32 %x) {
+  ret i32 %x
+}
+define available_externally i32 @taken(i32 %x) {
+  ret i32 %x
+}
+define available_externally i32 @in_data(i32 %x) {
+  ret i32 %x
+}
+define ptr @main() {
+  %a = call i32 @called(i32 1)
+  %b = call i32 @taken(i32 1)
+  %c = load i32, ptr @table
+  ret ptr @taken
+}
+"#,
+    );
+    assert_eq!(m.function("called").unwrap().linkage, ryvex_ir::Linkage::Local);
+    assert!(!m.defines("taken") && !m.defines("in_data") && !m.defines("table"), "{m}");
+    let main = m.function("main").unwrap().to_string();
+    assert!(main.contains("call @taken(") && main.contains("addr @taken") && main.contains("addr @table"), "{main}");
+}
+
+/// Clang reads the guards of the thread-local variables of C++ by their
+/// names, without `llvm.threadlocal.address`: those of the running thread all
+/// the same.
+#[test]
+fn a_thread_local_variable_named_alone_is_that_of_the_thread() {
+    let m = imported(
+        r#"
+@__tls_guard = internal thread_local global i8 0, align 1
+@other = external thread_local global [4 x i32]
+define i8 @main() {
+  %a = load i8, ptr @__tls_guard, align 1
+  store i8 1, ptr @__tls_guard, align 1
+  store i32 1, ptr getelementptr inbounds ([4 x i32], ptr @other, i64 0, i64 2), align 4
+  ret i8 %a
+}
+"#,
+    );
+    let main = m.function("main").unwrap().to_string();
+    assert_eq!(main.matches("call @__ryvex_tls.__tls_guard()").count(), 2, "{main}");
+    assert_eq!(main.matches("call @__ryvex_tls.other()").count(), 1, "{main}");
+    assert!(!main.contains("addr @"), "{main}");
 }
 
 #[test]

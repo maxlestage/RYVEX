@@ -88,7 +88,7 @@
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
-use ryvex_codegen::{Backend, Object, elf};
+use ryvex_codegen::{Backend, Object, elf, linkopt};
 use ryvex_ir::{ByteOrder, Linkage, parse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2258,7 +2258,8 @@ fn constructors_of_static_executables_on_the_other_targets() {
 /// combination, and linked in both orders, on which the choice between two
 /// weak definitions depends: by `ld.lld` with the C library of the target
 /// or without, by GNU ld on an x86-64 host, where GCC compiles the files
-/// too, and by RYVEX alone. Every program prints what clang's does.
+/// too, and by RYVEX alone, which leaves out what nothing names, folds
+/// identical functions and links again the objects it keeps. Every program prints what clang's does.
 fn symbols_of_two_files(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/symbols.c");
@@ -2297,7 +2298,7 @@ fn symbols_of_two_files(m: Machine) {
     for (i, (text, status)) in want.iter().enumerate() {
         let first = [1, 2][i];
         assert!(text.starts_with(&format!("weak function: {first}\n")), "{}: {text}", m.name());
-        assert!(text.lines().count() == 45 && *status == Some(9), "{}: {status:?} {text}", m.name());
+        assert!(text.lines().count() == 51 && *status == Some(9), "{}: {status:?} {text}", m.name());
     }
     let mut programs = 0;
     let mut check = |what: &str, order: usize, got: (String, Option<i32>)| {
@@ -2326,9 +2327,28 @@ fn symbols_of_two_files(m: Machine) {
                     }
                 }
             }
-            let exe = m.executable_of(order.map(|half| modules[half].clone()).to_vec());
-            let got = m.run_executable(&format!("symbols-{level:?}-own"), &exe);
-            check(&format!("at {level:?}, {order:?}, linked by RYVEX"), i, got);
+            // By RYVEX, as it is, optimized while it is linked, and linked
+            // again from the objects the executable keeps.
+            let link = |options| {
+                let modules = order.map(|half| modules[half].clone()).to_vec();
+                linkopt::with(options, || m.executable_of(modules)).0
+            };
+            let kept = link(linkopt::Options { emit_relocs: true, ..Default::default() });
+            let again = linkopt::relink(&kept, &linkopt::Options::all()).unwrap().0;
+            let gc = linkopt::Options { gc: true, ..Default::default() };
+            let icf = linkopt::Options { icf: true, ..Default::default() };
+            let ways = [
+                ("as it is", link(linkopt::Options::default())),
+                ("without what nothing names", link(gc)),
+                ("identical functions folded", link(icf)),
+                ("optimized", link(linkopt::Options::all())),
+                ("with its objects", kept),
+                ("linked again", again),
+            ];
+            for (what, exe) in ways {
+                let got = m.run_executable(&format!("symbols-{level:?}-own"), &exe);
+                check(&format!("at {level:?}, {order:?}, linked by RYVEX, {what}"), i, got);
+            }
         }
     }
     eprintln!("{}: the symbols of two files, {programs} programs as clang's", m.name());
@@ -2364,6 +2384,28 @@ fn constructors_by_their_section(m: Machine) {
         assert!(ryvex_c::is_freestanding(&c.module), "{}", m.name());
         let (text, status) = m.run_executable(&format!("ctors-{level:?}"), &m.executable(&c.module));
         assert!(want(&text) && status == Some(3), "{} at {level:?}: {status:?} {text}", m.name());
+    }
+}
+
+/// The bounds of a section of the file come from the linker of RYVEX: they
+/// do not make a program need the C library. Those of a section that is not
+/// there do.
+#[test]
+fn the_bounds_of_a_section_need_no_c_library() {
+    for (section, alone) in [("rows", true), ("nothing", false)] {
+        let text = format!(
+            "static int row __attribute__((section(\"rows\"), used)) = 9;
+             extern int __start_{section}[], __stop_{section}[];
+             int main(void) {{ return __stop_{section} - __start_{section} + __start_{section}[0]; }}"
+        );
+        for m in [X86_64, AARCH64, S390X, ARMV7] {
+            let module = ryvex_c::compile_str("bounds.c", &text, &m.options(Level::O2, &[])).unwrap();
+            assert_eq!(ryvex_c::is_freestanding(&module), alone, "{}: {section}", m.name());
+            if alone && m.qemu().is_none_or(have) {
+                let (_, status) = m.run_executable("bounds", &m.executable(&module));
+                assert_eq!(status, Some(10), "{}", m.name());
+            }
+        }
     }
 }
 

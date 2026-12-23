@@ -90,11 +90,13 @@
 //! `weak_odr` and `common` are [`ryvex_ir::Linkage::Weak`]: nothing is
 //! concluded from a definition another module may replace, or, for an
 //! explicit instantiation (`weak_odr`), from one that must be kept. A
-//! definition `available_externally` is a copy of the module's own.
+//! definition `available_externally` is a copy of the module's own for a
+//! function that is only called, and a declaration otherwise (but in a program
+//! of Swift): its address is that of the definition of another module.
 //! `extern_weak` declarations are the [`ryvex_ir::Module::weak_refs`] of the
 //! module, aliases its [`ryvex_ir::Module::aliases`]. The groups of
 //! `comdat` are not read: the object has one for each symbol that is
-//! `linkonce_odr`. The section a definition names is kept, and what is
+//! `linkonce_odr`, and on Windows `weak_odr`. The section a definition names is kept, and what is
 //! `hidden` is told apart ([`Imported::hidden`]); `dso_local` is not read,
 //! the code of the backends reaches the symbols as its position asks
 //! ([`ryvex_codegen::pic`]). An `ifunc` is refused. The symbols of

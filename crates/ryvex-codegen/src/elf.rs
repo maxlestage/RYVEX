@@ -22,7 +22,8 @@
 //! ELFv1 conventions (`e_flags` 1), not those of ELFv2: its data objects
 //! there are the descriptors of its functions (symbols of functions), and
 //! their addresses of [`TOC_BASE`] are `R_PPC64_TOC`, the TOC pointer of the
-//! object. RYVEX does not link such objects itself.
+//! object. RYVEX does not link such objects itself. An object without code
+//! is of both conventions (`e_flags` 0).
 
 use crate::{Arch, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
@@ -434,6 +435,13 @@ fn write_elf(
     if arch == Arch::Ppc64 && sections.iter().any(|s| s.name == OPD) {
         // ELFv1.
         flags = 1;
+    } else if arch == Arch::Ppc64 && kind == 1 {
+        // An object without code is of both conventions, and says none: the
+        // linker would refuse it among those of ELFv1.
+        let code = |s: &Section| s.flags & SHF_EXECINSTR != 0 && !s.data.is_empty();
+        if !sections.iter().any(code) {
+            flags = 0;
+        }
     }
     if arch == Arch::Armv7 && !crate::arm::current().hard_float {
         // The soft-float convention of ARM Linux (`gnueabi`, see
@@ -875,6 +883,14 @@ fn is_table_section(section: &str) -> bool {
 fn table_name(symbol: &str) -> Option<(&str, bool)> {
     let start = symbol.strip_prefix("__start_").map(|s| (s, false));
     start.or_else(|| symbol.strip_prefix("__stop_").map(|s| (s, true)))
+}
+
+/// Whether the linker defines `symbol` for a module: it is a bound of a
+/// section ([`table_name`]) the module puts code or data in, not both.
+pub fn is_bound_of_section(module: &ryvex_ir::Module, symbol: &str) -> bool {
+    let Some((section, _)) = table_name(symbol).filter(|(s, _)| is_table_section(s)) else { return false };
+    let code = module.functions.iter().any(|f| f.section.as_deref() == Some(section));
+    code != module.data.iter().any(|d| d.section.as_deref() == Some(section))
 }
 
 /// The relocation that writes an address in a data object.
@@ -2531,6 +2547,32 @@ mod tests {
 
     fn reloc(offset: u32, kind: RelocKind, symbol: &str) -> CodeReloc {
         CodeReloc { offset, kind, symbol: symbol.into(), addend: -4 }
+    }
+
+    /// Of big-endian PowerPC64, an object of data alone says no convention,
+    /// so that a linker takes it with those of ELFv1 and of ELFv2.
+    #[test]
+    fn an_object_without_code_is_of_both_conventions_of_ppc64() {
+        let data = Data {
+            name: "x".into(),
+            linkage: Linkage::Export,
+            writable: true,
+            align: 4,
+            bytes: vec![1, 2, 3, 4],
+            zeros: 0,
+            section: None,
+            relocs: vec![],
+        };
+        let function =
+            CompiledFunction { name: "f".into(), linkage: Linkage::Export, code: vec![0; 4], relocs: vec![], align: 4 };
+        let e_flags = |arch: Arch, functions: Vec<CompiledFunction>| {
+            let os = crate::Os::Linux;
+            let obj = Object { arch, os, functions, data: vec![data.clone()], symbols: Default::default() };
+            write_object(&obj).unwrap()[0x30..0x34].to_vec()
+        };
+        assert_eq!(e_flags(Arch::Ppc64, vec![]), [0, 0, 0, 0]);
+        assert_eq!(e_flags(Arch::Ppc64, vec![function]), [0, 0, 0, 2]);
+        assert_eq!(e_flags(Arch::Ppc64le, vec![]), [2, 0, 0, 0]);
     }
 
     /// The header names FreeBSD in its objects (`ELFOSABI_FREEBSD`), as

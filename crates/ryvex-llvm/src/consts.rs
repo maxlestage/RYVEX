@@ -34,7 +34,7 @@ pub fn symbol(name: &str) -> String {
 /// another one, and `weak_odr`, an explicit instantiation of a template,
 /// must be kept when the module does not use it. A definition
 /// `available_externally` is that of another module, whose copy here is the
-/// module's own.
+/// module's own, where it has one (see the module `translate`).
 pub fn linkage(l: Linkage) -> ryvex_ir::Linkage {
     match l {
         Linkage::External | Linkage::ExternWeak => ryvex_ir::Linkage::Export,
