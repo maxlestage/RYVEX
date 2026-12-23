@@ -444,6 +444,14 @@ fn partial(f: &mut Function, cfg: &Cfg, an: &Analysis, locs: &Locations, flow: &
         }
     }
     for &(u, a, o, ty, align, hint) in &added {
+        // The root may be the integer the address was made of.
+        let a = if f.value_type(a) == Type::Ptr {
+            a
+        } else {
+            let cast = f.add_inst(Inst::Cast(CastOp::Bitcast, a), Some(Type::Ptr));
+            f.block_mut(u).insts.push(cast);
+            cast
+        };
         let load = f.add_inst(Inst::Load(a, o), Some(ty));
         f.set_align(load, align);
         f.set_hint(load, hint);

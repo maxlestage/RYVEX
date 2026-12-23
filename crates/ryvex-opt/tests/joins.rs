@@ -518,3 +518,47 @@ b3:
     assert_eq!(loads(&m), 1, "{m}");
     assert_eq!(code(&m), 8);
 }
+
+/// The address of the load to move is made in its block from an integer that
+/// comes before: where the load goes, it is made a pointer again.
+#[test]
+fn a_load_moved_reads_at_an_integer_made_a_pointer() {
+    let m = apply(&format!(
+        "{FLAG}data mut @names align 8 = \"abcdefgh7\" zeroes 15
+fn @touch() {{
+b0:
+  v0:ptr = addr @names
+  v1:i64 = iconst 9
+  store v1, v0+8
+  ret
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @flag
+  v1:i8 = load v0
+  v2:i64 = zext v1
+  v3:i64 = iconst 41
+  v4:i64 = sub v2, v3
+  v5:ptr = addr @names
+  v6:i64 = bitcast v5
+  v7:i64 = add v6, v4
+  v8:ptr = bitcast v7
+  br v1, b1, b2
+b1:
+  v9:i64 = load v8
+  v10:i64 = iconst 55
+  v11:i8 = icmp eq v9, v10
+  br v11, b3, b2
+b2:
+  call @touch()
+  jump b3
+b3:
+  v12:ptr = bitcast v7
+  v13:i64 = load v12
+  ret v13
+}}
+"
+    ));
+    assert_eq!(code(&m), 55);
+    assert_eq!(loads_by_block(&m)[3], 0, "{m}");
+}
