@@ -94,7 +94,7 @@ impl Parser {
     }
 
     /// The arguments of a builtin, after its name.
-    fn builtin_args(&mut self) -> Result<Vec<Expr>> {
+    pub(super) fn builtin_args(&mut self) -> Result<Vec<Expr>> {
         self.expect("(")?;
         let mut args = vec![];
         if self.eat(")") {

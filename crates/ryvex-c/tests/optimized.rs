@@ -911,7 +911,11 @@ v4si pass(struct pv *p) { return take(p->v); }
     for arch in ARCHS {
         let n = arch.name();
         let m = compile(src, arch, Level::O0);
-        let said = |name: &str| alignments(&m, name).into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        // (An argument or a result of AArch64 goes through its two words,
+        // aligned as they are: 8 bytes.)
+        let said = |name: &str| {
+            alignments(&m, name).into_iter().filter(|(t, x)| *x != 0 && (t != "i32x4" || *x != 8)).collect::<Vec<_>>()
+        };
         let s = |t: &str, x: u32| (t.to_string(), x);
         // A vector of the IR only where the target computes it whole.
         if function(&m, "get").to_string().contains("i32x4 = load") {
@@ -923,15 +927,16 @@ v4si pass(struct pv *p) { return take(p->v); }
             assert_eq!(said("put_half"), [s("f64", 1)], "{n}: {}", function(&m, "put_half"));
         }
         assert!(said("plain").is_empty(), "{n}: {}", function(&m, "plain"));
-        // The copy of a vector given as an argument: in two words where
-        // the processor takes them misaligned, in bytes on RISC-V.
+        // The copy of a vector given as an argument: whole or in two words
+        // where the processor takes them misaligned, in bytes on RISC-V.
         let pass = alignments(&m, "pass");
         let bytes = pass.iter().filter(|(t, _)| t == "i8").count();
         if arch == Arch::Riscv64 {
             assert_eq!(bytes, 32, "{n}: {}", function(&m, "pass"));
         } else {
             assert_eq!(bytes, 0, "{n}: {}", function(&m, "pass"));
-            assert!(pass.contains(&s("i64", 1)), "{n}: {}", function(&m, "pass"));
+            let whole = pass.contains(&s("i32x4", 1));
+            assert!(whole || pass.contains(&s("i64", 1)), "{n}: {}", function(&m, "pass"));
         }
     }
 }

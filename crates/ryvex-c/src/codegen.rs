@@ -69,6 +69,7 @@
 
 mod asm;
 mod complex;
+mod simd;
 
 use crate::FpContract;
 use crate::abi::{self, Class, Conv, Pass, Slot};
@@ -76,6 +77,7 @@ use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, IntKind, Type, Types, promote};
+use ryvex_codegen::cpu;
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
 use ryvex_codegen::stack_protector::Holds;
@@ -232,7 +234,11 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     // compute in it too.
     let mut strict: Vec<Helper> = vec![];
     for f in &unit.functions {
+        // The extensions it may use: where its vectors are passed too.
+        let build = cpu::current();
+        let _cpu = unit.targets.get(&f.name).map(|&own| cpu::scoped(own));
         let mut fg = FnGen::new(unit, conv, f, (&defined, &by_address));
+        fg.build = build;
         fg.marks = marks.0;
         fg.run()?;
         extra.append(&mut fg.extra_data);
@@ -284,6 +290,13 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         f.strict_float = strict.contains(h);
         f
     }));
+    if !unit.targets.is_empty() {
+        // Those of every function said, so that the optimizer can compare
+        // them where it inlines one in another.
+        for f in &mut module.functions {
+            f.cpu = Some(unit.targets.get(f.name.as_str()).copied().unwrap_or_else(cpu::current).names());
+        }
+    }
     Ok((module, variadic.into_iter().collect(), lines))
 }
 
@@ -720,6 +733,9 @@ struct FnGen<'a> {
     /// Those a call reaches through their address ([`called_by_address`]).
     by_address: &'a HashSet<Rc<str>>,
     func: Function,
+    /// The extensions of the processor of the command line (those of the
+    /// function are the current ones, [`cpu::current`]).
+    build: cpu::Features,
     cur: Block,
     locals: Vec<Value>,
     /// The locals declared without a value where the code may pass several
@@ -805,6 +821,12 @@ impl Emit for FnGen<'_> {
     fn type_of(&self, v: Value) -> T {
         self.ty(v)
     }
+}
+
+/// The alignment of a temporary whose pieces a convention passes: that of
+/// a word, or of a vector whole.
+fn pieces_align(pieces: &[(T, u32)]) -> u64 {
+    if pieces.iter().any(|p| p.0.is_vector()) { 16 } else { 8 }
 }
 
 fn icond(op: ast::BinOp, signed: bool) -> ICond {
@@ -894,6 +916,7 @@ impl<'a> FnGen<'a> {
             defined,
             by_address,
             func: Function::new(def.name.to_string(), vec![], None),
+            build: cpu::current(),
             cur: Block(0),
             locals: vec![],
             begun: vec![],
@@ -1426,18 +1449,19 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Copies a value of type `ty` from `src` to `dst`: a vector of 8 bytes
-    /// as the `f64` of its bits ([`FnGen::short_vector`]), which keeps the
-    /// slots it goes through promotable, aligned as [`FnGen::base_align`]
+    /// Copies a value of type `ty` from `src` to `dst`: a vector whole (one
+    /// of 8 bytes as the `f64` of its bits, [`FnGen::short_vector`]), which
+    /// keeps the slots it goes through promotable, aligned as [`FnGen::base_align`]
     /// says; anything else as [`FnGen::copy`].
     fn copy_typed(&mut self, dst: Value, src: Value, ty: &Type) {
-        if self.short_vector(ty) {
-            let d = self.load(T::F64, src, 0);
-            let align = self.base_align(src, 0);
-            self.misaligned(d, T::F64, align);
+        let whole = self.ir_vector(ty).filter(|_| self.short_vectors());
+        if let Some(t) = if self.short_vector(ty) { Some(T::F64) } else { whole } {
+            let d = self.load(t, src, 0);
+            let align = self.align_at(src, 0, self.types.align(ty));
+            self.misaligned(d, t, align);
             let s = self.store(d, dst, 0);
-            let align = self.base_align(dst, 0);
-            self.misaligned(s, T::F64, align);
+            let align = self.align_at(dst, 0, self.types.align(ty));
+            self.misaligned(s, t, align);
         } else {
             let (size, align) = (self.size(ty), self.types.align(ty));
             self.copy(dst, 0, src, 0, size, align);
@@ -2504,7 +2528,10 @@ impl<'a> FnGen<'a> {
             }
         }
         let named = (fty.variadic && all_integers).then_some(types.len());
-        let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, false);
+        let mut sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, false);
+        if !fty.variadic {
+            abi::whole_vectors(&mut sig, &types, &fty.ret, self.conv, self.types);
+        }
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
@@ -3317,7 +3344,7 @@ impl<'a> FnGen<'a> {
             Class::Pieces(ps) => {
                 let src = self.mem(e)?;
                 let size = self.size(&e.ty);
-                let tmp = self.slot(size.next_multiple_of(8), 8);
+                let tmp = self.slot(size.next_multiple_of(8), pieces_align(&ps));
                 self.copy_typed(tmp, src, &e.ty);
                 let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load_piece(t, tmp, off as i64, 0)).collect();
                 for (i, &v) in vals.iter().enumerate().skip(1) {
@@ -4916,6 +4943,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) | ExprKind::Complex(..) => {
                 return err(e.loc, "internal error: an operation not lowered");
             }
+            ExprKind::Intrinsic(row, args) => self.intrinsic(row, args, e.loc)?,
             ExprKind::Alloca(size, align) => {
                 self.holds = Holds::Buffers;
                 let n = self.rval(size)?;
@@ -4923,6 +4951,23 @@ impl<'a> FnGen<'a> {
                 RV::Val(self.push(Inst::Alloca(n, *align as u32), Some(T::Ptr)))
             }
         })
+    }
+
+    /// The bytes of an integer in the other order.
+    fn bswap(&mut self, x: Value) -> Value {
+        let t = self.ty(x);
+        let bytes = t.bits() / 8;
+        let mut acc = self.iconst(t, 0);
+        let ff = self.iconst(t, 0xff);
+        for i in 0..bytes {
+            let sh = self.iconst(t, (8 * i) as i64);
+            let b = self.bin(IrBin::LShr, x, sh);
+            let b = self.bin(IrBin::And, b, ff);
+            let sh = self.iconst(t, (8 * (bytes - 1 - i)) as i64);
+            let b = self.bin(IrBin::Shl, b, sh);
+            acc = self.bin(IrBin::Or, acc, b);
+        }
+        acc
     }
 
     /// Whether a condition is a constant expression, and true
@@ -5286,20 +5331,7 @@ impl<'a> FnGen<'a> {
                     self.select(is0, z, n1)
                 }
             }
-            Builtin::Bswap => {
-                let bytes = t.bits() / 8;
-                let mut acc = self.iconst(t, 0);
-                let ff = self.iconst(t, 0xff);
-                for i in 0..bytes {
-                    let sh = self.iconst(t, (8 * i) as i64);
-                    let b = self.bin(IrBin::LShr, x, sh);
-                    let b = self.bin(IrBin::And, b, ff);
-                    let sh = self.iconst(t, (8 * (bytes - 1 - i)) as i64);
-                    let b = self.bin(IrBin::Shl, b, sh);
-                    acc = self.bin(IrBin::Or, acc, b);
-                }
-                acc
-            }
+            Builtin::Bswap => self.bswap(x),
             Builtin::Bitreverse => {
                 // Halves exchanged, then the halves of each, to the bits.
                 let mut v = x;
@@ -5826,6 +5858,49 @@ impl<'a> FnGen<'a> {
         self.call_values(target, fty, vals, ret_ty, args, loc)
     }
 
+    /// Refuses a call of a function whose extensions of the processor (its
+    /// attribute `target`) do not go with those of the caller: one that must
+    /// be inlined and may use some the caller may not, and one that has a
+    /// vector of 32 bytes in another place, a ymm register where only one of
+    /// the two may use AVX.
+    fn check_extensions(&self, callee: &Rc<str>, fty: &FuncType, vals: &[(RV, Type, bool)], loc: Loc) -> Result<()> {
+        if self.unit.targets.is_empty() {
+            return Ok(());
+        }
+        let own = cpu::current();
+        let its = self.unit.targets.get(callee).copied().unwrap_or(self.build);
+        if own == its {
+            return Ok(());
+        }
+        let must = |f: &FuncDef| f.name == *callee && f.inline == ryvex_ir::Inline::Always;
+        if !own.has(its) && self.unit.functions.iter().any(must) {
+            let names = its.names();
+            let missing: Vec<&str> =
+                names.split(',').filter(|n| cpu::Features::named(n).is_some_and(|x| !own.has(x))).collect();
+            return err(
+                loc,
+                format!(
+                    "'{callee}' must be inlined (always_inline) in '{}', which may not use its extensions: {}",
+                    self.def.name,
+                    missing.join(", ")
+                ),
+            );
+        }
+        let avx = cpu::Features::AVX;
+        let wide = |t: &Type| self.conv == Conv::SysV && self.size(t) >= 32 && abi::has_vector(t, self.types);
+        if own.has(avx) != its.has(avx) && (wide(&fty.ret) || vals.iter().any(|v| wide(&v.1))) {
+            return err(
+                loc,
+                format!(
+                    "'{callee}' and '{}' pass a vector of 32 bytes in different places: one of them may use AVX, the \
+                     other not",
+                    self.def.name
+                ),
+            );
+        }
+        Ok(())
+    }
+
     /// A call of a function, by its symbol or its address, with the values
     /// of its arguments, the type each is passed as, and whether it is a
     /// variable one; `args`, the arguments as they were written.
@@ -5842,6 +5917,9 @@ impl<'a> FnGen<'a> {
         let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
         let (fty, vals) = self.with_apart(fty, vals, external, loc)?;
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
+        if let Some(callee) = &direct {
+            self.check_extensions(callee, &fty, &vals, loc)?;
+        }
         // Variadic functions of the module take every register and stack
         // slot of variable arguments, see [`abi::variadic_params`]. So do
         // calls through pointers: the arguments land where the C convention
@@ -5868,7 +5946,10 @@ impl<'a> FnGen<'a> {
         // parameters as it passes variable ones.
         let unknown = matches!(self.conv, Conv::Elfv2 | Conv::Elfv1) && !fty.prototyped;
         let named = if unknown { Some(0) } else { fty.variadic.then_some(fty.params.len()) };
-        let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
+        let mut sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
+        if !fty.variadic {
+            abi::whole_vectors(&mut sig, &types, &fty.ret, self.conv, self.types);
+        }
         // A function with variable arguments of another module, and a
         // structure that goes whole to the stack (it does not find all the
         // registers it wants, or x86-64 passes it in memory): the call that
@@ -6214,7 +6295,7 @@ impl<'a> FnGen<'a> {
             }
             Class::Pieces(ps) => {
                 let size = self.size(t);
-                let tmp = self.slot(size.next_multiple_of(8), 8);
+                let tmp = self.slot(size.next_multiple_of(8), pieces_align(ps));
                 match v {
                     RV::Mem(src) => self.copy_typed(tmp, *src, t),
                     // A float whose bytes travel (ELFv2).
@@ -6485,7 +6566,7 @@ impl<'a> FnGen<'a> {
             Class::Scalar(_) => RV::Val(self.resize_param(results[0], ret_ty)),
             Class::Pieces(ps) => {
                 let size = self.size(ret_ty);
-                let tmp = self.slot(size.next_multiple_of(8), 8);
+                let tmp = self.slot(size.next_multiple_of(8), pieces_align(ps));
                 for (&(_, off), v) in ps.iter().zip(results) {
                     self.store_piece(v, tmp, off as i64, 0);
                 }

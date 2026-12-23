@@ -1220,9 +1220,11 @@ pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) 
     }
     let mut at = usize::from(sig.sret);
     let mut out = vec![];
+    // A vector that is one value ([`whole_vectors`]) has no halves.
+    let whole = |c: &Class| matches!(c, Class::Pieces(ps) if ps[0].0.is_vector());
     for (i, (p, c)) in params.iter().zip(&sig.params).enumerate() {
         at += sig.pads[i].len();
-        let n = quad_members(p, conv, types);
+        let n = if whole(c) { 0 } else { quad_members(p, conv, types) };
         // Where the values are put in another order (x86-64), the place
         // of the first half there; the second follows it.
         let place = |k: usize| sig.order.get(k).copied().unwrap_or(k) as u32;
@@ -1234,7 +1236,7 @@ pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) 
             _ => 1,
         };
     }
-    (out, quad_members(ret, conv, types) > 0)
+    (out, !whole(&sig.ret) && quad_members(ret, conv, types) > 0)
 }
 
 /// Whether the C convention passes an argument of this type whole on the
@@ -2344,6 +2346,83 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     sig
 }
 
+/// Whether a value of the IR is in a register of floats and vectors.
+fn in_sse(t: T) -> bool {
+    t.is_float() || t.is_vector()
+}
+
+/// The signature of a function of x86-64 System V without variable
+/// arguments, each vector of 16 bytes one value of the IR rather than the
+/// two halves [`signature`] gives (which the functions with variable
+/// arguments receive): the backend passes it in the same register of SSE,
+/// or at the same place of the stack, and nothing takes it apart. `sig` is
+/// what [`signature`] gave; that of the other targets is left as it is.
+pub fn whole_vectors(sig: &mut Sig, params: &[Type], ret: &Type, conv: Conv, types: &Types) {
+    if conv != Conv::SysV {
+        return;
+    }
+    let halves = |t: &Type, c: &Class| {
+        matches!(c, Class::Pieces(ps) if ps.len() == 2) && has_vector(t, types) && quad_members(t, conv, types) == 1
+    };
+    if halves(ret, &sig.ret) {
+        let t = T::Vector(sse_lane(ret, types));
+        sig.ret = Class::Pieces(vec![(t, 0)]);
+        sig.ir_ret = Some(t);
+        sig.extra_rets.clear();
+    }
+    // The number of each value in the order of the parameters, and the high
+    // halves that are values no longer, by it.
+    let mut at = usize::from(sig.sret);
+    let mut gone = vec![];
+    for (i, p) in params.iter().enumerate().take(sig.params.len()) {
+        at += sig.pads[i].len();
+        if halves(p, &sig.params[i]) {
+            let t = T::Vector(sse_lane(p, types));
+            let low = sig.order.get(at).copied().unwrap_or(at);
+            sig.ir_params[low] = t;
+            sig.params[i] = Class::Pieces(vec![(t, 0)]);
+            gone.push(at + 1);
+            at += 2;
+            continue;
+        }
+        at += match &sig.params[i] {
+            Class::Ignore | Class::X87 => 0,
+            Class::Pieces(ps) => ps.len(),
+            Class::Stack(words) => *words as usize,
+            _ => 1,
+        };
+    }
+    if gone.is_empty() {
+        return;
+    }
+    // The high half is the value after the low one, wherever they are.
+    let places: Vec<usize> = gone.iter().map(|&k| sig.order.get(k).copied().unwrap_or(k)).collect();
+    let mut k = 0;
+    sig.ir_params.retain(|_| (!places.contains(&k), k += 1).0);
+    if !sig.order.is_empty() {
+        let mut k = 0;
+        sig.order.retain(|_| (!gone.contains(&k), k += 1).0);
+        for place in &mut sig.order {
+            *place -= places.iter().filter(|&&p| p < *place).count();
+        }
+    }
+    sig.named_values -= gone.len();
+}
+
+/// The lane of the vector of the IR for a vector of 16 bytes, or for the
+/// aggregate that is one: that of its elements, of 64 bits for one whose
+/// elements have no lane (a vector of three of them).
+fn sse_lane(t: &Type, types: &Types) -> ryvex_ir::Lane {
+    match t {
+        Type::Vector(e, n, _) => {
+            ryvex_ir::Lane::of(scalar(e)).filter(|l| l.count() == *n).unwrap_or(ryvex_ir::Lane::I64)
+        }
+        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) | Type::Array(t, _) => sse_lane(t, types),
+        Type::Record(id) => types.record(*id).fields.first().map_or(ryvex_ir::Lane::I64, |f| sse_lane(&f.ty, types)),
+        _ => ryvex_ir::Lane::I64,
+    }
+}
+
 fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>, fill: bool) -> Sig {
     match conv {
         Conv::Win64 => return signature_win64(params, ret, types),
@@ -2397,7 +2476,7 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
             let whole = match &c {
                 Class::Indirect => true,
                 Class::Pieces(pieces) => {
-                    let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
+                    let need_f = pieces.iter().filter(|p| in_sse(p.0)).count();
                     ni + (pieces.len() - need_f) > gprs || nf + need_f > fprs
                 }
                 _ => false,
@@ -2483,7 +2562,7 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
                 wide_on_stack = true;
             }
             Class::Pieces(pieces) => {
-                let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
+                let need_f = pieces.iter().filter(|p| in_sse(p.0)).count();
                 let need_i = pieces.len() - need_f;
                 // The registers of the kind it does not take may all be
                 // taken.
@@ -2492,8 +2571,8 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
                 split |= !fits && !none_left;
                 for (t, _) in pieces {
                     ir_params.push(*t);
-                    let n = if t.is_float() { &mut nf } else { &mut ni };
-                    if *n >= if t.is_float() { fprs } else { gprs } {
+                    let n = if in_sse(*t) { &mut nf } else { &mut ni };
+                    if *n >= if in_sse(*t) { fprs } else { gprs } {
                         ns += 1;
                     }
                     *n += 1;
@@ -2599,7 +2678,7 @@ fn sysv_order(params: &[Type], types: &Types, sig: &mut Sig) {
             continue;
         }
         for t in kinds {
-            let (n, limit) = if t.is_float() { (&mut nf, fprs) } else { (&mut ni, gprs) };
+            let (n, limit) = if in_sse(t) { (&mut nf, fprs) } else { (&mut ni, gprs) };
             if *n < limit {
                 *n += 1;
                 values.push((t, (REGISTER, 0)));

@@ -1350,7 +1350,10 @@ impl Parser {
                     Some(Sym::Arg(e)) => Ok(Expr { loc, ..e }),
                     // A value that `typeof` still sees as a `const` object.
                     Some(Sym::Constexpr(_, value)) => Ok(Expr { loc, constant: true, ..value }),
-                    None => self.builtin(&name, loc),
+                    None => match self.intrinsic(&name, loc)? {
+                        Some(e) => Ok(e),
+                        None => self.builtin(&name, loc),
+                    },
                 }
             }
             _ => {

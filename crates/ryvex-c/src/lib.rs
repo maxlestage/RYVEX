@@ -5,6 +5,9 @@
 //!   (`stddef.h`, `stdint.h`, `stdbool.h`, `stdarg.h`, `limits.h`,
 //!   `float.h`, `stdatomic.h`...) and the headers of a C library: those of the system for
 //!   Linux, RYVEX's own for Windows and macOS;
+//!   For x86-64 and i686, the headers of the vectors (`xmmintrin.h` to
+//!   `immintrin.h`, `x86intrin.h`, `intrin.h` on Windows...), short because
+//!   the compiler has their functions: see [`simd`];
 //! - [`parse`]: the parser, which also checks types and builds a typed tree
 //!   ([`ast`]), with the C types of [`types`];
 //! - [`codegen`]: the lowering of the tree to the IR, with the calling
@@ -372,6 +375,7 @@ pub mod parse;
 pub mod pp;
 pub mod quad;
 pub mod rounding;
+pub mod simd;
 pub mod sqrt;
 mod stack;
 pub mod types;

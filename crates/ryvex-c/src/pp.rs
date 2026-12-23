@@ -37,6 +37,26 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("tgmath.h", include_str!("../include/tgmath.h")),
 ];
 
+/// The headers of the vectors and of the instructions of x86, for its
+/// targets: they declare the types and the macros, the compiler knows the
+/// functions ([`crate::simd`]). `<intrin.h>` is for Windows alone.
+const X86_HEADERS: &[(&str, &str)] = &[
+    ("mmintrin.h", include_str!("../include/x86/mmintrin.h")),
+    ("xmmintrin.h", include_str!("../include/x86/xmmintrin.h")),
+    ("emmintrin.h", include_str!("../include/x86/emmintrin.h")),
+    ("pmmintrin.h", include_str!("../include/x86/pmmintrin.h")),
+    ("tmmintrin.h", include_str!("../include/x86/tmmintrin.h")),
+    ("smmintrin.h", include_str!("../include/x86/smmintrin.h")),
+    ("nmmintrin.h", include_str!("../include/x86/nmmintrin.h")),
+    ("wmmintrin.h", include_str!("../include/x86/wmmintrin.h")),
+    ("immintrin.h", include_str!("../include/x86/immintrin.h")),
+    ("x86intrin.h", include_str!("../include/x86/x86intrin.h")),
+    ("x86gprintrin.h", include_str!("../include/x86/x86gprintrin.h")),
+    ("mm_malloc.h", include_str!("../include/x86/mm_malloc.h")),
+    ("cpuid.h", include_str!("../include/x86/cpuid.h")),
+    ("intrin.h", include_str!("../include/x86/intrin.h")),
+];
+
 /// The headers RYVEX puts in front of those of the system, whatever its C
 /// library is: `<complex.h>`, whose imaginary unit and `CMPLX` some
 /// libraries give GCC or clang alone.
@@ -171,6 +191,10 @@ struct FuncMacro {
 enum SearchDir {
     Path(PathBuf),
     Builtin,
+    /// The [`X86_HEADERS`], with `<intrin.h>` for Windows.
+    X86 {
+        windows: bool,
+    },
     /// The [`COMPAT_HEADERS`].
     Compat,
     /// The headers of the C library RYVEX has for the system
@@ -1407,6 +1431,9 @@ impl Preprocessor {
         let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
         search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
+        if matches!(opts.target().arch, Arch::X86_64 | Arch::I686) {
+            search.push(SearchDir::X86 { windows: opts.os == Os::Windows });
+        }
         let mut missing_system = None;
         // FreeBSD: the header of RYVEX in front of those of its base system
         // (wherever they are), unless there are none (`-nostdinc`).
@@ -2341,6 +2368,11 @@ impl Preprocessor {
                         return Some((None, Some(i), format!("<ryvex>/{name}")));
                     }
                 }
+                SearchDir::X86 { windows } => {
+                    if X86_HEADERS.iter().any(|h| h.0 == name) && (*windows || name != "intrin.h") {
+                        return Some((None, Some(i), format!("<ryvex-x86>/{name}")));
+                    }
+                }
                 SearchDir::Compat => {
                     if COMPAT_HEADERS.iter().any(|h| h.0 == name) {
                         return Some((None, Some(i), format!("<ryvex-compat>/{name}")));
@@ -2403,6 +2435,7 @@ impl Preprocessor {
             },
             None => {
                 let table = match dir.map(|i| &self.search[i]) {
+                    Some(SearchDir::X86 { .. }) => X86_HEADERS,
                     Some(SearchDir::Compat) => COMPAT_HEADERS,
                     Some(SearchDir::Libc) => self.libc,
                     Some(SearchDir::Glibc) => GLIBC_HEADERS,

@@ -153,6 +153,9 @@ pub enum ExprKind {
     /// `__builtin_convertvector(v, type)`: each element converted to the
     /// type of the elements of the vector of the expression, as a cast does.
     ConvertVector(Box<Expr>),
+    /// A call of a function of the headers of the vectors of x86
+    /// ([`crate::simd`]), its arguments of the types of its parameters.
+    Intrinsic(&'static crate::simd::Row, Vec<Expr>),
 }
 
 /// An atomic operation: on an `_Atomic` object, or on any object with the
@@ -631,6 +634,10 @@ pub struct Unit {
     /// by its symbol: the largest of its declarations, one after its
     /// definition too (as GCC does; clang leaves that one out and warns).
     pub code_aligns: HashMap<Rc<str>, u32>,
+    /// The extensions of x86 that the functions declared with the attribute
+    /// `target` may use, by symbol, in place of those of the command line
+    /// ([`ryvex_ir::Function::cpu`]).
+    pub targets: HashMap<Rc<str>, ryvex_codegen::cpu::Features>,
     /// The target emulates thread-local variables (Android below API level
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable

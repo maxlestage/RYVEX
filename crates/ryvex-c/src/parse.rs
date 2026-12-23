@@ -27,6 +27,7 @@ mod complex;
 mod expr;
 mod fortify;
 mod library;
+mod simd;
 mod symbols;
 
 use crate::Dialect;
@@ -38,6 +39,7 @@ use crate::lex::{Kind, Token};
 use crate::quad;
 use crate::types::*;
 use fortify::{FnExtra, Overload};
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
 use std::cell::Cell;
@@ -341,6 +343,9 @@ struct Attrs {
     /// size): the base type is a vector ([`Parser::vector_type`]), and
     /// where the attribute was.
     vector: Option<(u64, VectorAttr, Loc)>,
+    /// `target("...")` on x86: the extensions of the processor the function
+    /// may use ([`Unit::targets`]).
+    target: Option<Features>,
 }
 
 /// The attribute that makes a vector.
@@ -377,6 +382,7 @@ impl Attrs {
             init: more.init.or(self.init),
             quals: self.quals,
             vector: None,
+            target: more.target.or(self.target),
         }
     }
 }
@@ -477,6 +483,8 @@ pub struct Parser {
     /// Whether it was `ON` somewhere in the body of the function being
     /// parsed ([`FuncDef::strict_float`]).
     strict: bool,
+    /// The extensions of the processor the function being parsed may use.
+    cpu: Features,
     /// What `peek` gives at the end.
     eof: Token,
     /// How many statements, expressions, declarators and initializers the
@@ -752,6 +760,7 @@ impl Parser {
             next_fenv: 0,
             fenv: false,
             strict: false,
+            cpu: cpu::current(),
             next_contract: 0,
             contract: None,
             nesting: 0,
@@ -1328,6 +1337,9 @@ impl Parser {
                     self.unit.visibility.insert(sym.clone(), hidden);
                 }
                 self.align_code(&sym, attrs.align, loc)?;
+                if let Some(cpu) = attrs.target {
+                    self.unit.targets.insert(sym.clone(), cpu);
+                }
                 if attrs.hint != Inline::Auto {
                     self.hints.insert(sym.clone(), attrs.hint);
                 }
@@ -1352,6 +1364,9 @@ impl Parser {
                     // there to be inlined; elsewhere the external one.
                     let copy: Rc<str> = format!("{sym}.inline").into();
                     self.hints.insert(copy.clone(), attrs.hint);
+                    if let Some(&cpu) = self.unit.targets.get(&sym) {
+                        self.unit.targets.insert(copy.clone(), cpu);
+                    }
                     self.align_code(&copy, attrs.align, loc)?;
                     self.gnu_copies.insert(name.clone(), copy.clone());
                     return self.function_def(
@@ -1768,6 +1783,20 @@ impl Parser {
                     return err(mode.loc, format!("the mode '{}' is not supported", mode.text));
                 };
                 attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
+                self.expect(")")?;
+            } else if name == "target" && matches!(self.arch, Arch::X86_64 | Arch::I686) {
+                self.pos += 1;
+                loop {
+                    let loc = self.loc();
+                    let (text, _) = self.string_literal()?;
+                    let text = String::from_utf8_lossy(&text[..text.len() - 1]).into_owned();
+                    let base = attrs.target.unwrap_or_else(cpu::current);
+                    attrs.target =
+                        Some(base.attribute(&text).or_else(|e| err(loc, format!("the attribute 'target': {e}")))?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
                 self.expect(")")?;
             } else if self.missing_attribute(&name, t.loc)? {
                 self.skip_parens()?;
@@ -3423,7 +3452,9 @@ impl Parser {
         // The lengths are computed first.
         let mut stmts: Vec<Stmt> = self.pending_sizes.drain(..).map(Stmt::Expr).collect();
         self.strict = self.fenv;
+        self.cpu = self.unit.targets.get(&sym).copied().unwrap_or_else(cpu::current);
         let mut body = self.compound_stmt()?;
+        self.cpu = cpu::current();
         if !stmts.is_empty() {
             stmts.push(body);
             body = Stmt::Seq(stmts);
