@@ -365,6 +365,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
+    let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64 Windows", true)?;
     // No ymm register: the convention keeps the low halves of xmm6 to
     // xmm15 only, and passes vectors by reference.
@@ -431,12 +432,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     frame.size = i32::try_from(size).map_err(|_| Error(format!("@{}: a frame of more than 2 GiB", f.name)))? as u32;
     if !pointer {
         let pushed = frame.pushed().count() as u32;
-        let leaf = !lowered
-            .code
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Asm(_)));
+        let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
         // `UWOP_SAVE_XMM128` counts from rsp by 16 bytes: rsp stays a
         // multiple of 16 where XMM registers are saved.
         let leaf = leaf && !frame.saved.iter().any(|&r| r >= XMM0);

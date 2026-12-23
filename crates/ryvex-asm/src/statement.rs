@@ -5,7 +5,7 @@ use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
 use crate::constraints;
 use crate::template::{Operand, expand};
 use crate::{Code, Machine, assemble_with};
-use ryvex_ir::{Asm, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
+use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
 
 /// What a backend says of itself.
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +276,26 @@ impl Statement {
         })
     }
 
+    /// The register of an operand, or that of its address, if it has one of
+    /// its own (not a tied operand).
+    pub fn register(&self, operand: usize) -> Option<Reg> {
+        match self.places.get(operand)? {
+            Place::Known(Operand::Int { n, .. } | Operand::Mem { base: n, .. }) => Some(Reg::Int(*n)),
+            Place::Known(Operand::Vector { n, .. }) => Some(Reg::Vector(*n)),
+            _ => None,
+        }
+    }
+
+    /// Gives another register, of the same kind, to an operand of a
+    /// statement that lets the backend choose ([`is_free`]).
+    pub fn set_register(&mut self, operand: usize, number: u8) {
+        if let Place::Known(Operand::Int { n, .. } | Operand::Mem { base: n, .. } | Operand::Vector { n, .. }) =
+            &mut self.places[operand]
+        {
+            *n = number;
+        }
+    }
+
     /// Whether nothing is written for it.
     pub fn is_empty(&self) -> bool {
         self.template.trim().is_empty()
@@ -300,6 +320,39 @@ impl Statement {
             |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
         assemble_with(self.machine, self.intel, &text, base, &known)
     }
+}
+
+/// Whether the registers of the operands may be any of their classes, which
+/// the allocator of a backend then chooses as for an instruction of its own:
+/// the statement is one instruction (which reads its operands before it
+/// writes its results: a text of several may write one too early, and programs
+/// forget to say it), or several whose results are in general registers when
+/// all they read is in those of vectors; it names no register, overwrites
+/// none, leaves the stack where it is, and wants none of the narrower classes.
+pub fn is_free(asm: &Asm) -> bool {
+    let class = |o: &AsmOperand| match o {
+        AsmOperand::Out { place: AsmPlace::Class(c), .. } => Some((true, *c)),
+        AsmOperand::In { place: AsmPlace::Class(c), .. } => Some((false, *c)),
+        AsmOperand::In { place: AsmPlace::Constant(_), .. } => None,
+        _ => Some((false, AsmClass::Int)),
+    };
+    let apart =
+        |o: &AsmOperand| class(o).is_none_or(|c| matches!(c, (true, AsmClass::Int) | (false, AsmClass::Vector)));
+    let one = !asm.template.trim().contains(['\n', ';']);
+    let stack = |line: &str| ["call", "push", "pop", "enter", "leave"].iter().any(|n| line.trim().starts_with(n));
+    let any = |p: &AsmPlace| matches!(p, AsmPlace::Class(AsmClass::Int | AsmClass::Vector));
+    asm.clobbers.is_empty()
+        && !asm.is_empty()
+        && (one || asm.operands.iter().all(apart))
+        && !asm.template.contains('{')
+        && !asm.template.split(['\n', ';']).any(stack)
+        // The second byte of a register, which few of them have.
+        && !asm.template.contains("%h")
+        && asm.operands.iter().all(|o| match o {
+            AsmOperand::Out { place, early, .. } => !early && any(place),
+            AsmOperand::In { place, .. } => matches!(place, AsmPlace::Constant(_)) || any(place),
+            AsmOperand::Tied { .. } | AsmOperand::Mem { .. } => true,
+        })
 }
 
 /// Refuses the first statement of a function that [`prepare`] does.

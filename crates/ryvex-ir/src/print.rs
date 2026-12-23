@@ -200,6 +200,9 @@ impl fmt::Display for Function {
         if self.code_align != 0 {
             write!(f, " align {}", self.code_align)?;
         }
+        if let Some(names) = &self.cpu {
+            write!(f, " cpu {}", quote(names.as_bytes()))?;
+        }
         if let Some(s) = &self.section {
             write!(f, " section {}", quote(s.as_bytes()))?;
         }

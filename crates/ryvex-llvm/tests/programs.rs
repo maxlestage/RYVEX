@@ -421,8 +421,10 @@ attributes #1 = {{ \"target-features\"=\"+avx2\" }}
     assert_eq!(cpu(sse41, "#0"), Features::BASELINE.with(Features::SSE4_1));
     // @g has nothing: the baseline for both.
     assert_eq!(cpu(sse41, ""), Features::BASELINE);
-    assert_eq!(cpu(r#""target-cpu"="haswell""#, "#0"), Features::X86_64_V3);
-    assert_eq!(cpu(r#""target-cpu"="x86-64-v3" "target-features"="-avx""#, "#0"), Features::X86_64_V2);
+    assert_eq!(cpu(r#""target-cpu"="haswell""#, "#0"), Features::of_cpu("haswell").unwrap());
+    let without_avx = cpu(r#""target-cpu"="x86-64-v3" "target-features"="-avx""#, "#0");
+    assert_eq!(without_avx, Features::X86_64_V3.without(Features::AVX));
+    assert!(without_avx.has(Features::X86_64_V2) && !without_avx.has(Features::AVX2));
     // @g asks for more than @f: what @f has.
     assert_eq!(cpu(r#""target-cpu"="x86-64-v2""#, r#""target-cpu"="x86-64-v3""#), Features::X86_64_V2);
     let aarch64 = ryvex_codegen::Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux);

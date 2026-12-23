@@ -77,6 +77,39 @@ fn ir_sample() {
     check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));
 }
 
+/// A scalar in a vector of zeros: one instruction puts it there and clears
+/// the rest, what the register held before as what the scalar had around it.
+#[test]
+fn a_scalar_with_zeros_above_it() {
+    let mut text = String::from(
+        "data @f align 8 = \"\\x00\\x00\\x80\\x3f\\xff\\xff\\xff\\xff\"\n\
+         fn @bits(i64x2) -> i64 {\nb0:\n  v0:i64x2 = param 0\n  v1:i64 = vextract v0, 0\n  v2:i64 = vextract v0, 1\n  \
+         v3:i64 = iconst 7\n  v4:i64 = mul v2, v3\n  v5:i64 = add v1, v4\n  ret v5\n}\n",
+    );
+    let zeros = |n: usize| vec!["0"; n].join(", ");
+    for (name, ty, n) in [("b", "i8", 16), ("w", "i16", 8), ("d", "i32", 4), ("q", "i64", 2)] {
+        // (No operation gives a value of its own type back.)
+        let cut = if ty == "i64" { "add v0," } else { "trunc" };
+        let whole = if ty == "i64" { "vadd v3, v2" } else { "bitcast v3" };
+        text += &format!(
+            "fn @{name}(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:{ty} = {cut} v0\n  v2:{ty}x{n} = vconst [{}]\n  \
+             v3:{ty}x{n} = vinsert v2, v1, 0\n  v4:i64x2 = {whole}\n  v5:i64 = call @bits(v4)\n  ret v5\n}}\n",
+            zeros(n)
+        );
+    }
+    // A float just loaded, and one computed in a register that has more.
+    text += "fn @s() -> i64 {\nb0:\n  v0:ptr = addr @f\n  v1:f32 = load v0\n  v2:f32x4 = vconst [0, 0, 0, 0]\n  \
+             v3:f32x4 = vinsert v2, v1, 0\n  v4:i64x2 = bitcast v3\n  v5:i64 = call @bits(v4)\n  \
+             v6:f64 = load v0\n  v7:i64 = bitcast v6\n  v8:i64x2 = vsplat v7\n  v9:f32x4 = bitcast v8\n  \
+             v10:f32 = vextract v9, 0\n  v11:f32 = fadd v10, v10\n  v12:f32x4 = vinsert v2, v11, 0\n  \
+             v13:i64x2 = bitcast v12\n  v14:i64 = call @bits(v13)\n  v15:i64 = add v5, v14\n  ret v15\n}\n";
+    text += "export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst -81985529216486896\n  v1:i64 = call @b(v0)\n  \
+             v2:i64 = call @w(v0)\n  v3:i64 = call @d(v0)\n  v4:i64 = call @q(v0)\n  v5:i64 = call @s()\n  \
+             v6:i64 = xor v1, v2\n  v7:i64 = xor v6, v3\n  v8:i64 = xor v7, v4\n  v9:i64 = xor v8, v5\n  \
+             v10:i64 = iconst 251\n  v11:i64 = urem v9, v10\n  ret v11\n}\n";
+    check("scalar_zeros", &text);
+}
+
 /// Zeros that no file holds, relative addresses in data, square roots and
 /// the requests to the system besides `write` and `exit`.
 #[test]

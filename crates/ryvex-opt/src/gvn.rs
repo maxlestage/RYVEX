@@ -41,7 +41,8 @@ use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{
-    BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, FmaOp, Function, ICond, Inst, Type, TypeTag, UnOp, Value, Wrap,
+    Asm, BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, FmaOp, Function, ICond, Inst, Type, TypeTag, UnOp, Value,
+    Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -70,6 +71,8 @@ enum Key {
     VShuffle(Value, Value, [u8; 32]),
     VHalf(Value, u8),
     VConcat(Value, Value),
+    /// Inline assembly that is a computation.
+    Asm(Box<Asm>),
 }
 
 /// The key of a pure instruction, or of a phi; `None` for other instructions.
@@ -120,6 +123,7 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
         Inst::VShuffle(a, c, picks) => Key::VShuffle(*a, *c, *picks),
         Inst::VHalf(a, n) => Key::VHalf(*a, *n),
         Inst::VConcat(a, c) => Key::VConcat(*a, *c),
+        Inst::Asm(asm) => Key::Asm(asm.clone()),
         Inst::Phi(incoming) => {
             let mut incoming = incoming.clone();
             incoming.sort();

@@ -92,3 +92,42 @@ fn the_interpreter_runs_only_empty_statements() {
     let e = e.expect_err("nop").to_string();
     assert!(e.contains("not interpreted") && e.contains("nop"), "{e}");
 }
+
+/// The extensions of the processor a function may use, in both forms and in
+/// the fingerprint.
+#[test]
+fn extensions_of_a_function() {
+    let text =
+        "fn @f(i64) -> i64 align 32 cpu \"sse3,ssse3\" section \".text.fast\" {\nb0:\n  v0:i64 = param 0\n  ret v0\n}";
+    let f = parse::function(text).unwrap();
+    assert_eq!(f.cpu.as_deref(), Some("sse3,ssse3"));
+    assert_eq!(parse::function(&f.to_string()).unwrap(), f);
+    assert_eq!(binary::read(&binary::function(&f)).unwrap(), f);
+    let mut other = f.clone();
+    other.cpu = None;
+    assert!(!other.to_string().contains("cpu"));
+    assert_eq!(binary::read(&binary::function(&other)).unwrap(), other);
+    assert_ne!(fingerprint::canonical(&f), fingerprint::canonical(&other));
+}
+
+/// Which statements are operations on values, that the optimizer may move.
+#[test]
+fn computations() {
+    let is = |asm: &str| {
+        let body = format!(
+            "fn @f(i32x4, i64) -> i64 {{\nb0:\n  v0:i32x4 = param 0\n  v1:i64 = param 1\n  v2:i64 = iconst 3\n  v3:{asm}\n  ret v1\n}}"
+        );
+        let f = parse::function(&body).unwrap();
+        f.insts.iter().any(|i| matches!(&i.inst, Inst::Asm(a) if a.is_computation()))
+    };
+    assert!(is("i32x4 = asm \"op %1, %0\" [out i32x4 x, in x v0]"));
+    assert!(is("i32x4 = asm \"op %1, %0\" [out i32x4 x, in constant v2, tied 0 v0]"));
+    assert!(is("i32 = asm \"op %1, %0\" [out i32 r, in x v0]"));
+    // Effects, an operand that may be an address, two results, a counter.
+    assert!(!is("i32x4 = asm volatile \"op %1, %0\" [out i32x4 x, in x v0]"));
+    assert!(!is("i32x4 = asm memory \"op %1, %0\" [out i32x4 x, in x v0]"));
+    assert!(!is("i32x4 = asm \"op (%1), %0\" [out i32x4 x, in r v1]"));
+    assert!(!is("i32x4 = asm \"op %2, %0, %1\" [out i32x4 x, out i32x4 x, in x v0]"));
+    assert!(!is("i64 = asm \"op %0\" [out i64 r]"));
+    assert!(!is("i32x4 = asm \"op %1, %0\" [out i32x4 x, in x v0] clobber [\"xmm3\"]"));
+}

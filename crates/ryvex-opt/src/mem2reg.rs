@@ -3,6 +3,8 @@
 //! A slot is promoted when its address is only ever the address operand of
 //! loads and stores at offset 0, all of one type whose size is the size of the
 //! slot: the slot then holds one value at a time, and nothing else can see it.
+//! Vectors of one size count as one type, whatever their lanes: the accesses
+//! of the others are casts of its value.
 //! Phis are placed on the iterated dominance frontiers of the blocks that write
 //! the slot, then a walk of the dominator tree renames: each load reads the
 //! value last written on the way down. The slot instruction itself writes
@@ -18,12 +20,15 @@
 
 use crate::util::{ConstPool, Replacements, phi_count, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{Block, DebugValue, Function, Inst, Type, Value};
+use ryvex_ir::{Block, CastOp, DebugValue, Function, Inst, Type, Value};
 
 /// A slot to promote.
 struct Candidate {
     /// The type the slot is read and written with.
     ty: Type,
+    /// Read or written as vectors of other lanes too (see
+    /// [`one_vector_type`]).
+    mixed: bool,
 }
 
 /// The slots that can be promoted, and for each value the index of the
@@ -41,10 +46,18 @@ fn candidates(f: &Function, cfg: &Cfg) -> (Vec<Candidate>, Vec<Option<usize>>) {
         }
     }
     let mut bad = vec![false; n];
+    let mut mixed = vec![false; n];
     let mut access = |slot: Value, t: Option<Type>, bad: &mut Vec<bool>| match (ty[slot.index()], t) {
         (_, None) => bad[slot.index()] = true,
         (None, Some(t)) => ty[slot.index()] = Some(t),
-        (Some(old), Some(t)) if old != t => bad[slot.index()] = true,
+        (Some(old), Some(t)) if old != t => {
+            // The same bytes as other lanes.
+            if old.is_vector() && t.is_vector() && old.bytes() == t.bytes() {
+                mixed[slot.index()] = true;
+            } else {
+                bad[slot.index()] = true;
+            }
+        }
         _ => {}
     };
     for b in f.block_ids() {
@@ -76,7 +89,7 @@ fn candidates(f: &Function, cfg: &Cfg) -> (Vec<Candidate>, Vec<Option<usize>>) {
             continue;
         }
         index[i] = Some(out.len());
-        out.push(Candidate { ty: t });
+        out.push(Candidate { ty: t, mixed: mixed[i] });
     }
     (out, index)
 }
@@ -181,6 +194,37 @@ fn frontiers(cfg: &Cfg, dom: &DomTree) -> Vec<Vec<Block>> {
     df
 }
 
+/// Makes the loads and the stores of the candidates read and written as
+/// vectors of several lanes those of one type, the others casts of the
+/// value loaded or stored.
+fn one_vector_type(f: &mut Function, cands: &[Candidate], index: &[Option<usize>]) {
+    let of = |a: Value| index.get(a.index()).copied().flatten().map(|k| &cands[k]).filter(|c| c.mixed).map(|c| c.ty);
+    for b in f.block_ids() {
+        let insts = std::mem::take(&mut f.block_mut(b).insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for v in insts {
+            match *f.inst(v) {
+                Inst::Load(a, off) if let Some(t) = of(a).filter(|&t| f.ty(v) != Some(t)) => {
+                    let whole = f.add_inst(Inst::Load(a, off), Some(t));
+                    out.push(whole);
+                    let load = &mut f.insts[v.index()];
+                    let (align, tag) = (std::mem::take(&mut load.align), std::mem::take(&mut load.tag));
+                    load.inst = Inst::Cast(CastOp::Bitcast, whole);
+                    (f.insts[whole.index()].align, f.insts[whole.index()].tag) = (align, tag);
+                }
+                Inst::Store(x, a, off) if let Some(t) = of(a).filter(|&t| f.ty(x) != Some(t)) => {
+                    let whole = f.add_inst(Inst::Cast(CastOp::Bitcast, x), Some(t));
+                    out.push(whole);
+                    *f.inst_mut(v) = Inst::Store(whole, a, off);
+                }
+                _ => {}
+            }
+            out.push(v);
+        }
+        f.block_mut(b).insts = out;
+    }
+}
+
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     let removed = remove_write_only(f);
@@ -188,6 +232,10 @@ pub fn run(f: &mut Function) -> bool {
     let (mut cands, mut index) = candidates(f, &cfg);
     if cands.is_empty() {
         return removed;
+    }
+    if cands.iter().any(|c| c.mixed) {
+        one_vector_type(f, &cands, &index);
+        index.resize(f.insts.len(), None);
     }
     let dom = DomTree::new(&cfg);
     let df = frontiers(&cfg, &dom);

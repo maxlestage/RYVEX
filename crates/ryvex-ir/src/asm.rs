@@ -159,6 +159,33 @@ impl Asm {
         self.volatile || self.memory || self.operands.iter().any(|o| matches!(o, AsmOperand::Mem { .. }))
     }
 
+    /// Whether it only computes one value from vectors and constants, as an
+    /// operation of the IR does: it may run where the program does not run
+    /// it, and once for two of the same operands. An operand in a general
+    /// register that is read may be an address, whose memory the text
+    /// reads without saying it: such a statement stays where it is.
+    pub fn is_computation(&self) -> bool {
+        let vector = |c: AsmClass| matches!(c, AsmClass::Vector | AsmClass::VectorLow | AsmClass::VectorFirst);
+        let mut read = false;
+        !self.has_effects()
+            && self.clobbers.is_empty()
+            && !self.is_empty()
+            && self.outputs().count() == 1
+            && self.operands.iter().all(|o| match o {
+                AsmOperand::Out { place: AsmPlace::Class(_), .. } | AsmOperand::Tied { .. } => true,
+                AsmOperand::In { place: AsmPlace::Class(c), .. } => {
+                    read = true;
+                    vector(*c)
+                }
+                AsmOperand::In { place: AsmPlace::Constant(_), .. } => true,
+                _ => false,
+            })
+            && match self.operands.first() {
+                Some(AsmOperand::Out { place: AsmPlace::Class(c), .. }) if vector(*c) => true,
+                _ => read && !self.operands.iter().any(|o| matches!(o, AsmOperand::Tied { .. })),
+            }
+    }
+
     /// Whether the template holds no instruction: a barrier for the
     /// compiler, whose outputs are the values tied to them.
     pub fn is_empty(&self) -> bool {

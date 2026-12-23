@@ -600,6 +600,47 @@ b2:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 0);
 }
 
+/// A slot read and written as vectors of several lanes, as the unions and the
+/// casts of C do, is one value: also around a loop, and before it is written.
+/// One of vectors of two sizes stays.
+#[test]
+fn mem2reg_takes_vectors_of_other_lanes() {
+    let m = apply(
+        "export fn @main() -> i32 {
+b0:
+  v0:i32x4 = vconst [1, 2, 3, 4]
+  v1:ptr = slot 16, 16
+  v2:ptr = slot 16, 16
+  v3:i64 = iconst 0
+  v4:i64 = iconst 5
+  v5:i64 = iconst 1
+  store v0, v1
+  v6:f64x2 = load v2
+  v7:i32x4 = bitcast v6
+  v8:i32 = vextract v7, 3
+  jump b1
+b1:
+  v10:i64 = phi [b0: v3], [b1: v11]
+  v12:i16x8 = load v1 align 1
+  v13:i16x8 = vadd v12, v12
+  store v13, v1
+  v11:i64 = add v10, v5
+  v14:i8 = icmp ult v11, v4
+  br v14, b1, b2
+b2:
+  v15:i32x4 = load v1
+  v16:i32 = vextract v15, 1
+  v17:i32 = vextract v15, 2
+  v18:i32 = add v16, v17
+  v19:i32 = add v18, v8
+  ret v19
+}
+",
+        mem2reg::run,
+    );
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Slot { .. } | Inst::Load(..) | Inst::Store(..))), 0, "{m}");
+}
+
 #[test]
 fn mem2reg_leaves_escaping_and_mixed_slots() {
     let m = apply(

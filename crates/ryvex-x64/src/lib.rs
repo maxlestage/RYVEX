@@ -123,6 +123,7 @@ fn compile_function_unwind(
     rewrite: &dyn Fn(&mut lower::Lowered),
     os: Os,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64", true)?;
     // The vectors of 32 bytes: in ymm registers with AVX, else by halves.
     let avx = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
@@ -210,12 +211,7 @@ fn compile_function_unwind(
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let pushed = if pointer { 0 } else { saved.len() as u32 };
-    let leaf = !lowered
-        .code
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Asm(_)));
+    let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
     let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, true);
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
     let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust };

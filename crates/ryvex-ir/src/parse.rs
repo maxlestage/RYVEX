@@ -560,6 +560,9 @@ impl Parser {
                 return self.err(format!("the alignment of a function is a power of two, not {}", f.code_align));
             }
         }
+        if self.eat_word("cpu") {
+            f.cpu = Some(self.text()?);
+        }
         f.section = self.section(&f.name)?;
         f.extra_rets = extra_rets;
         f.sret = sret;

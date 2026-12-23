@@ -41,6 +41,56 @@ fn equal_statements_are_not_merged_and_unused_ones_go() {
     }
 }
 
+/// A statement of vectors and constants alone is a computation: the
+/// instructions of the headers of x86 are written so.
+#[test]
+fn computations_of_vectors_are_values() {
+    let text = |place: &str| {
+        format!(
+            "export fn @f(i32x4, i64) -> i32x4 {{\nb0:\n  v0:i32x4 = param 0\n  v1:i64 = param 1\n  v2:i64 = iconst 0\n  \
+             jump b1\nb1:\n  v3:i64 = phi [b0: v2], [b2: v6]\n  v4:i32x4 = phi [b0: v0], [b2: v9]\n  \
+             v5:i8 = icmp slt v3, v1\n  br v5, b2, b3\nb2:\n  v7:i32x4 = asm {place}\"one %1, %0\" [out i32x4 x, in x v0]\n  \
+             v8:i32x4 = asm {place}\"one %1, %0\" [out i32x4 x, in x v0]\n  v10:i32x4 = vadd v4, v7\n  \
+             v9:i32x4 = vadd v10, v8\n  v11:i64 = iconst 1\n  v6:i64 = add v3, v11\n  jump b1\nb3:\n  ret v4\n}}\n"
+        )
+    };
+    let places = |out: &str| -> Vec<bool> {
+        let m = parse::function(out).unwrap();
+        let cfg = analysis::Cfg::new(&m);
+        let loops = analysis::loops(&cfg, &analysis::DomTree::new(&cfg));
+        let mut inside = vec![];
+        for (b, block) in m.blocks.iter().enumerate() {
+            let of = block.insts.iter().filter(|&&v| matches!(m.inst(v), Inst::Asm(_)));
+            inside.extend(of.map(|_| loops.iter().any(|l| l.blocks.contains(&Block(b as u32)))));
+        }
+        inside
+    };
+    let out = optimized(&text(""), Level::O2);
+    assert_eq!(places(&out), [false], "one, before the loop: {out}");
+    let out = optimized(&text("volatile "), Level::O2);
+    assert!(places(&out).len() >= 2 && places(&out).iter().any(|&x| x), "{out}");
+}
+
+/// A function that may use more instructions than its caller stays out of
+/// it, even if it must be inlined; the other way it goes.
+#[test]
+fn extensions_of_the_processor_and_inlining() {
+    let calls = |caller: &str, callee: &str, inline: &str| {
+        let text = format!(
+            "export fn @f(i64) -> i64{caller} {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = call @g(v0)\n  ret v1\n}}\n\
+             fn @g(i64) -> i64{inline}{callee} {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = mul v0, v0\n  ret v1\n}}\n"
+        );
+        times(&optimized(&text, Level::O2), "call @g")
+    };
+    let (few, more) = (" cpu \"sse3\"", " cpu \"sse3,ssse3,avx\"");
+    assert_eq!(calls("", "", ""), 0);
+    assert_eq!(calls(few, few, ""), 0);
+    assert_eq!(calls(more, few, ""), 0);
+    assert_eq!(calls(few, more, ""), 1);
+    assert_eq!(calls(" cpu \"baseline\"", few, ""), 1);
+    assert_eq!(calls(few, " cpu \"baseline\"", ""), 0);
+}
+
 #[test]
 fn a_statement_in_a_loop_stays_there() {
     // Its operand is the same at each turn, and nobody reads its output;

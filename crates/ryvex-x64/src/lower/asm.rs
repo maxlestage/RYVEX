@@ -4,7 +4,9 @@
 use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::Pool;
-use ryvex_asm::statement::{Target, prepare};
+use ryvex_asm::statement::{Statement, Target, is_free, prepare};
+use ryvex_codegen::regalloc::Access;
+use ryvex_ir::AsmOperand;
 
 /// The registers a statement may be given: those a call overwrites first.
 /// r10, r11, xmm14 and xmm15 (r10, r11, xmm4 and xmm5 for Windows), which
@@ -32,6 +34,35 @@ pub fn check(f: &ryvex_ir::Function, conv: Conv, pointer: bool, symbols: bool) -
     ryvex_asm::statement::check(&target, f).map_err(ryvex_codegen::Error)
 }
 
+/// Whether the text is an instruction known to write a register of 32 bits,
+/// which clears the 32 above, in every case: those whose results a program
+/// reads from the registers of vectors, and those of the bits.
+fn writes_whole(template: &str) -> bool {
+    const NAMES: [&str; 18] = [
+        "pmovmskb",
+        "movmsk",
+        "movd",
+        "pextr",
+        "extractps",
+        "cvt",
+        "pcmpistri",
+        "pcmpestri",
+        "crc32",
+        "popcnt",
+        "tzcnt",
+        "lzcnt",
+        "pext",
+        "pdep",
+        "bzhi",
+        "bextr",
+        "andn",
+        "bls",
+    ];
+    let name = template.trim_start();
+    let name = name.strip_prefix('v').unwrap_or(name);
+    !template.contains("%w0") && !template.contains("%b0") && NAMES.iter().any(|n| name.starts_with(n))
+}
+
 impl Lower<'_> {
     pub(super) fn asm(&mut self, v: Value, asm: &ryvex_ir::Asm) {
         // What is left of an empty statement: the order of the instructions
@@ -41,6 +72,9 @@ impl Lower<'_> {
         }
         let statement =
             prepare(&target(self.conv, &[], true), &self.p.func, asm).expect("a statement checked before lowering");
+        if is_free(asm) {
+            return self.free_asm(v, asm, statement);
+        }
         // The scratch registers last: the copies before may use them.
         let scratch = |r: Reg| match r.num() {
             R10 | 20 | 30 => 1,
@@ -56,36 +90,18 @@ impl Lower<'_> {
         for &(t, dst, src) in &inputs {
             self.mov(t, dst, src);
         }
-        let slots = statement
-            .slots()
-            .map(|s| (s, self.slot_values.iter().position(|&x| x == s).expect("a slot lowered before") as u32))
-            .collect();
+        let slots = self.asm_slots(&statement);
         let defs: Vec<Reg> = statement.outputs.iter().map(|&(_, r)| asm_reg(r)).collect();
-        let wide = asm.operands.iter().any(|o| match o {
-            ryvex_ir::AsmOperand::Out { ty, .. } => ty.is_wide(),
-            ryvex_ir::AsmOperand::In { value, .. } | ryvex_ir::AsmOperand::Tied { value, .. } => {
-                self.ty(*value).is_wide()
-            }
-            ryvex_ir::AsmOperand::Mem { .. } => false,
-        });
+        let wide = self.asm_wide(asm);
         let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << asm_reg(r).num());
         let outputs = statement.outputs.clone();
         let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
         uses.dedup();
-        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs, clobbers, wide })));
-        // The values: the statement is the first output, each of the others
-        // is read by a `result`.
-        let f = &self.p.func;
+        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs, free: None, clobbers, wide })));
         let mut values: Vec<(Value, Type, Reg)> = vec![];
-        for &x in f.blocks.iter().flat_map(|b| &b.insts) {
-            let n = match f.inst(x) {
-                _ if x == v => 0,
-                I::Result(c, n) if *c == v => *n,
-                _ => continue,
-            };
-            if let Some(&(t, r)) = outputs.get(n as usize) {
-                values.push((x, t, asm_reg(r)));
-            }
+        for (x, n) in self.asm_values(v, outputs.len()) {
+            let (t, r) = outputs[n];
+            values.push((x, t, asm_reg(r)));
         }
         // The scratch registers first: a copy after may use them.
         values.sort_by_key(|x| match scratch(x.2) {
@@ -97,12 +113,114 @@ impl Lower<'_> {
             self.mov(t, d, src);
         }
         for &(x, t, _) in &values {
-            if matches!(t, Type::I8 | Type::I16 | Type::I32) {
-                let d = self.reg(x);
-                match t {
-                    Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-                    _ => self.narrow(d, t),
+            let d = self.reg(x);
+            self.asm_narrow(d, t);
+        }
+    }
+
+    /// The numbers of the slots of the frame the text of a statement
+    /// reaches.
+    fn asm_slots(&self, statement: &Statement) -> Vec<(Value, u32)> {
+        let number = |s| self.slot_values.iter().position(|&x| x == s).expect("a slot lowered before") as u32;
+        statement.slots().map(|s| (s, number(s))).collect()
+    }
+
+    /// Whether a statement has a vector of 32 bytes.
+    fn asm_wide(&self, asm: &ryvex_ir::Asm) -> bool {
+        asm.operands.iter().any(|o| match o {
+            AsmOperand::Out { ty, .. } => ty.is_wide(),
+            AsmOperand::In { value, .. } | AsmOperand::Tied { value, .. } => self.ty(*value).is_wide(),
+            AsmOperand::Mem { .. } => false,
+        })
+    }
+
+    /// The values of a statement of `outputs` outputs that something may
+    /// read, with the number of the output of each: the statement itself is
+    /// the first, each of the others is read by a `result`.
+    fn asm_values(&self, v: Value, outputs: usize) -> Vec<(Value, usize)> {
+        let mut values = vec![];
+        if outputs > 0 {
+            values.push((v, 0));
+        }
+        if outputs > 1 {
+            let f = &self.p.func;
+            for &x in f.blocks.iter().flat_map(|b| &b.insts) {
+                if let I::Result(c, n) = f.inst(x)
+                    && *c == v
+                    && (*n as usize) < outputs
+                {
+                    values.push((x, *n as usize));
                 }
+            }
+        }
+        values
+    }
+
+    /// The bits above those of an integer that a statement wrote, which it
+    /// may leave as they were, made zero.
+    fn asm_narrow(&mut self, d: Reg, t: Type) {
+        match t {
+            Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
+            Type::I8 | Type::I16 => self.narrow(d, t),
+            _ => {}
+        }
+    }
+
+    /// A statement of one instruction whose operands may be in any
+    /// registers of their classes: the allocator gives them, as it does for
+    /// the instructions of the backend.
+    fn free_asm(&mut self, v: Value, asm: &ryvex_ir::Asm, statement: Statement) {
+        let mut results: Vec<Option<Reg>> = vec![None; statement.outputs.len()];
+        let values = self.asm_values(v, results.len());
+        for &(x, n) in &values {
+            // (Two `result`s of one output: copies after.)
+            if results[n].is_none() {
+                results[n] = Some(self.reg(x));
+            }
+        }
+        let mut operands: Vec<(usize, Reg, Access)> = vec![];
+        let mut output = 0;
+        for (i, o) in asm.operands.iter().enumerate() {
+            match o {
+                AsmOperand::Out { ty, .. } => {
+                    let d = results[output].unwrap_or_else(|| self.tmp(class(*ty)));
+                    results[output] = Some(d);
+                    output += 1;
+                    operands.push((i, d, Access::Def));
+                }
+                AsmOperand::In { place: ryvex_ir::AsmPlace::Constant(_), .. } => {}
+                AsmOperand::In { value, .. } | AsmOperand::Mem { addr: value, .. } => {
+                    // (Memory of the frame has no register.)
+                    if statement.register(i).is_some() {
+                        let r = self.reg(*value);
+                        operands.push((i, r, Access::Use));
+                    }
+                }
+                AsmOperand::Tied { value, to } => {
+                    let src = self.reg(*value);
+                    let (_, d, access) =
+                        operands.iter_mut().find(|x| x.0 == *to as usize).expect("an output before what is tied to it");
+                    *access = Access::UseDef;
+                    let d = *d;
+                    self.mov(self.ty(*value), d, src);
+                }
+            }
+        }
+        let slots = self.asm_slots(&statement);
+        let wide = self.asm_wide(asm);
+        let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
+        let inline = Inline { statement, slots, uses: vec![], defs: vec![], free: Some(operands), clobbers: 0, wide };
+        self.e(Inst::Asm(Box::new(inline)));
+        for &(x, n) in &values {
+            let (d, src) = (self.reg(x), results[n].expect("a register for each output"));
+            if d != src {
+                self.mov(types[n], d, src);
+            }
+        }
+        for &(x, n) in &values {
+            let d = self.reg(x);
+            if !(types[n] == Type::I32 && writes_whole(&asm.template)) {
+                self.asm_narrow(d, types[n]);
             }
         }
     }

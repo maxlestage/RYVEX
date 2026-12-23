@@ -362,6 +362,16 @@ impl Lower<'_> {
                 let (ra, d) = (self.reg(a), self.reg(v));
                 self.extract(d, ra, lane, k)
             }
+            // A scalar with zeros above it, which `movd` and `movq` give, as
+            // the load of a float does.
+            I::VInsert(a, x, 0) if matches!(f.inst(a), I::VConst(b) if *b == [0; 32]) && self.clears(x) => {
+                let (rx, d) = (self.reg(x), self.reg(v));
+                match self.ty(x) {
+                    Type::F32 | Type::F64 => self.e(Inst::MovF { dst: d, src: rx }),
+                    Type::I64 => self.e(Inst::MovIF { s: Size::Q, dst: d, src: rx }),
+                    _ => self.e(Inst::MovIF { s: Size::D, dst: d, src: rx }),
+                }
+            }
             I::VInsert(a, x, k) => {
                 let lane = self.ty(a).lane().expect("a vector");
                 let (ra, rx, d) = (self.reg(a), self.reg(x), self.reg(v));
@@ -457,6 +467,13 @@ impl Lower<'_> {
                 }
             }
         }
+    }
+
+    /// Whether a scalar is alone in a register of vectors once it is there,
+    /// zeros above it: an integer, whose register has none above its bits,
+    /// or a float just loaded.
+    fn clears(&self, x: Value) -> bool {
+        self.ty(x).is_int() || matches!(self.p.func.inst(x), I::Load(..))
     }
 
     /// `d` = `ra` with `rx` in its lane `k`.

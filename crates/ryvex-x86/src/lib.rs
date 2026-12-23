@@ -246,6 +246,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// go through the PLT (`R_386_PLT32`), whose entries in a module of
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "i686", true)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for: all

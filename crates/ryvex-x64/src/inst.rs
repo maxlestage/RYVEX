@@ -1070,6 +1070,10 @@ pub struct Inline {
     pub slots: Vec<(ryvex_ir::Value, u32)>,
     pub uses: Vec<Reg>,
     pub defs: Vec<Reg>,
+    /// The operands whose registers the allocator chooses, by their numbers
+    /// (see [`ryvex_asm::statement::is_free`]); `uses` and `defs` are empty
+    /// then.
+    pub free: Option<Vec<(usize, Reg, Access)>>,
     pub clobbers: u128,
     /// It has a vector of 32 bytes.
     pub wide: bool,
@@ -1105,6 +1109,16 @@ pub enum Ymm {
 }
 
 impl Inst {
+    /// Whether the frame must be complete at the instruction, rsp below all
+    /// of it: a call, or inline assembly, which may be one or push.
+    pub fn needs_frame(&self) -> bool {
+        match self {
+            Inst::CallSym { .. } | Inst::CallReg { .. } => true,
+            Inst::Asm(a) => a.free.is_none(),
+            _ => false,
+        }
+    }
+
     /// Whether the instruction writes a ymm register whole, which may leave
     /// its high half not zero.
     pub fn writes_ymm(&self) -> bool {
@@ -1359,7 +1373,8 @@ impl MachInst for Inst {
             }
             Inst::Asm(a) => {
                 a.uses.iter_mut().for_each(|r| f(r, Use));
-                a.defs.iter_mut().for_each(|r| f(r, Def))
+                a.defs.iter_mut().for_each(|r| f(r, Def));
+                a.free.iter_mut().flatten().for_each(|(_, r, access)| f(r, *access))
             }
             Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::MovY { dst, src } => {
@@ -2929,7 +2944,17 @@ impl Asm {
                     (base.num(), i64::from(off))
                 };
                 // Encoded once already, before the frame was known.
-                let code = a.statement.encode(start, &slot).expect("a statement that was checked");
+                let code = match &a.free {
+                    None => a.statement.encode(start, &slot),
+                    Some(operands) => {
+                        let mut statement = a.statement.clone();
+                        for &(i, r, _) in operands {
+                            statement.set_register(i, if r.num() < XMM0 { r.num() } else { r.num() - XMM0 });
+                        }
+                        statement.encode(start, &slot)
+                    }
+                };
+                let code = code.expect("a statement that was checked");
                 self.code.extend_from_slice(&code.bytes);
                 self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));
             }

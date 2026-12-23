@@ -174,6 +174,8 @@ struct Facts {
     /// [`Function::stack_args`]: such a callee is not inlined, it reads the
     /// arguments its caller gave it on the stack.
     stack_args: bool,
+    /// Whether it has inline assembly.
+    asm: bool,
 }
 
 impl Facts {
@@ -186,6 +188,7 @@ impl Facts {
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
             stack_args: f.stack_args().is_some(),
+            asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(_))),
         }
     }
 }
@@ -302,6 +305,21 @@ struct Graph<'a> {
     always_only: bool,
 }
 
+/// Whether the extensions of the processor ([`Function::cpu`]) let the
+/// body of `callee` go in `caller`: it may use every one the callee may.
+/// Where only the caller has AVX, a callee with inline assembly (`asm`)
+/// stays a function unless it must be inlined: its text is in the
+/// encodings of SSE, which are slow among those of VEX.
+fn may_take(caller: &Function, callee: &Function, asm: bool) -> bool {
+    if caller.cpu == callee.cpu {
+        return true;
+    }
+    let (Some(to), Some(from)) = (&caller.cpu, &callee.cpu) else { return false };
+    let has = |list: &str, name: &str| list.split(',').any(|x| x == name);
+    let all = from == "baseline" || from.split(',').all(|x| has(to, x));
+    all && (!asm || callee.inline == Inline::Always || has(to, "avx") == has(from, "avx"))
+}
+
 fn find_site(
     m: &Module,
     index: &HashMap<String, usize>,
@@ -330,6 +348,7 @@ fn find_site(
             || g.funclet.is_some()
             || facts[j].dynamic_stack
             || facts[j].stack_args
+            || !may_take(f, g, facts[j].asm)
         {
             return None;
         }

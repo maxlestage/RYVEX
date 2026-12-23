@@ -90,7 +90,10 @@ fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
 /// a system call, inline assembly, a division that may trap, an `alloca`
 /// (the stack may run out).
 pub(crate) fn may_stop(f: &Function, inst: &Inst) -> bool {
-    inst.is_opaque() || matches!(inst, Inst::Alloca(..) | Inst::Asm(_)) || division_may_trap(f, inst)
+    inst.is_opaque()
+        || matches!(inst, Inst::Alloca(..))
+        || matches!(inst, Inst::Asm(asm) if !asm.is_computation())
+        || division_may_trap(f, inst)
 }
 
 /// Whether a load of `l` at position `at` of block `b` runs on the first

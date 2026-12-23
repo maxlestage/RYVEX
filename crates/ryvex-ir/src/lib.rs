@@ -1656,6 +1656,7 @@ impl Inst {
             | Inst::VShuffle(..)
             | Inst::VHalf(..)
             | Inst::VConcat(..) => true,
+            Inst::Asm(asm) => asm.is_computation(),
             _ => false,
         }
     }
@@ -2041,6 +2042,13 @@ pub struct Function {
     /// functions: that of the backend. WebAssembly, whose code has no
     /// address, has no use for it.
     pub code_align: u32,
+    /// The extensions of the processor the code of the function may use,
+    /// where they are not those of the build (the attribute `target` of C):
+    /// the names that `Features::names` of `ryvex-codegen` gives, separated
+    /// by commas (`cpu "sse3,ssse3"` after the signature in the text
+    /// format). Such a function is inlined in one that has them all. `None`
+    /// for most functions.
+    pub cpu: Option<String>,
     /// The section of an object file the code goes to, when it must be a
     /// particular one (`section ".init.text"` after the signature in the
     /// text format). `None` for most functions: `.text`. An executable
@@ -2118,6 +2126,7 @@ impl Function {
             protect: StackProtect::default(),
             strict_float: false,
             code_align: 0,
+            cpu: None,
             section: None,
             insts: vec![],
             blocks: vec![],

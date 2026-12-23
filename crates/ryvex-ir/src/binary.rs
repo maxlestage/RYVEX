@@ -835,13 +835,17 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     };
     let section = if f.section.is_some() { SECTION } else { 0 };
     let align = if f.code_align != 0 { CODE_ALIGN } else { 0 };
-    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 } | section | align);
+    let cpu = if f.cpu.is_some() { CPU } else { 0 };
+    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 } | section | align | cpu);
     w.u8(f.protect.code());
     if let Some(s) = &f.section {
         w.str(s);
     }
     if f.code_align != 0 {
         w.uint(f.code_align as u64);
+    }
+    if let Some(names) = &f.cpu {
+        w.str(names);
     }
 }
 
@@ -856,6 +860,10 @@ const SECTION: u8 = 8;
 /// The bit of a function that asks for an alignment
 /// ([`Function::code_align`]) in the same byte: it follows the section.
 const CODE_ALIGN: u8 = 16;
+
+/// The bit of a function with extensions of its own ([`Function::cpu`]) in
+/// the same byte: their names follow the alignment.
+const CPU: u8 = 32;
 
 /// What a function says of funclets ([`crate::funclets`]).
 pub fn write_funclets(w: &mut Writer, f: &Function) {
@@ -981,7 +989,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.personality = r.opt_str()?;
     let inline = r.u8()?;
     f.strict_float = inline & STRICT_FLOAT != 0;
-    f.inline = match inline & !(STRICT_FLOAT | SECTION | CODE_ALIGN) {
+    f.inline = match inline & !(STRICT_FLOAT | SECTION | CODE_ALIGN | CPU) {
         0 => Inline::Auto,
         1 => Inline::Never,
         2 => Inline::Always,
@@ -990,6 +998,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.protect = StackProtect::from_code(r.u8()?).ok_or_else(bad)?;
     f.section = if inline & SECTION != 0 { Some(r.str()?) } else { None };
     f.code_align = if inline & CODE_ALIGN != 0 { read_u32(r)? } else { 0 };
+    f.cpu = if inline & CPU != 0 { Some(r.str()?) } else { None };
     read_funclets(r, &mut f)?;
     let n = r.count()?;
     f.insts.reserve(n);
