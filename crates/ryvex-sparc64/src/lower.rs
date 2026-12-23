@@ -153,6 +153,10 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         tables: 0,
         table_base: None,
     };
+    // A truncation stored: the store takes the wider register.
+    for x in ryvex_codegen::unaligned::stored_truncations(f, &p.uses, 64) {
+        l.fused[x.index()] = true;
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -170,10 +174,6 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
             && data.insts.contains(&c)
         {
             l.fused[c.index()] = true;
-        }
-        // A truncation stored: the store takes the wider register.
-        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 64) {
-            l.fused[x.index()] = true;
         }
         for &v in &data.insts {
             if !l.fused[v.index()] {

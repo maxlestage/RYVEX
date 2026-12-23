@@ -1637,3 +1637,33 @@ fn floats_in_memory_and_accumulated_products() {
     assert_eq!(vldr, 2 * 7, "the aligned loads");
     check("float-memory", &text);
 }
+
+/// A function of a hundred thousand instructions, half of its values in
+/// memory: the time to compile it goes with its length, in both instruction
+/// sets (it took minutes, each value looking at all the others).
+#[test]
+fn a_long_function_does_not_take_a_long_time() {
+    use ryvex_codegen::Backend;
+    use std::fmt::Write;
+    let mut text = String::from("export fn @f(ptr, ptr) {\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n");
+    let mut v = 2;
+    for k in 0..4000 {
+        // Sixteen values live at once, then a truncation of each stored.
+        for i in 0..16 {
+            writeln!(text, "  v{}:i32 = load v0+{}", v + i, 4 * i).unwrap();
+        }
+        for i in 0..16 {
+            let (x, t) = (v + i, v + 16 + i);
+            writeln!(text, "  v{t}:i8 = trunc v{x}\n  store v{t}, v1+{}", (k + i) % 256).unwrap();
+        }
+        v += 32;
+    }
+    text.push_str("  ret\n}\n");
+    let m = ryvex_ir::parse::module(&text).unwrap();
+    for thumb in [false, true] {
+        let start = std::time::Instant::now();
+        ryvex_codegen::thumb::with(thumb, || ryvex_armv7::Armv7.compile(&m)).unwrap();
+        let time = start.elapsed();
+        assert!(time < std::time::Duration::from_secs(20), "{time:?}, thumb: {thumb}");
+    }
+}

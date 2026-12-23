@@ -124,6 +124,10 @@ pub fn lower(p: &Prepared) -> Lowered {
         fused: vec![false; f.insts.len()],
         tables: 0,
     };
+    // A truncation stored: the store takes the wider register.
+    for x in ryvex_codegen::unaligned::stored_truncations(f, &p.uses, 64) {
+        l.fused[x.index()] = true;
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -140,10 +144,6 @@ pub fn lower(p: &Prepared) -> Lowered {
         // A negation of a float read once, by a multiplication-addition of
         // the block: `fmsub`, `fnmsub` or `fnmadd` negate it.
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
-            l.fused[x.index()] = true;
-        }
-        // A truncation stored: the store takes the wider register.
-        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 64) {
             l.fused[x.index()] = true;
         }
         for &v in &data.insts {

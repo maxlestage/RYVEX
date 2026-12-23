@@ -337,7 +337,7 @@ fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
         _ => return false,
     };
     let uses = f.use_counts();
-    f.blocks.iter().any(|b| ryvex_codegen::unaligned::stored_truncations(f, &b.insts, &uses, bits).contains(&v))
+    ryvex_codegen::unaligned::stored_truncations(f, &uses, bits).contains(&v)
 }
 
 /// On x86-64, instructions whose code is in the instruction that reads

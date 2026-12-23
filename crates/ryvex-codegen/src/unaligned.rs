@@ -278,31 +278,33 @@ impl Emit<'_> {
     }
 }
 
-/// The truncations a backend need not compute among the instructions
-/// `insts` of a block: a `trunc` of an integer of `bits` bits at most (one
-/// register of the target) read once, by a store of the block that writes
-/// it, and named by no mark for a debugger. The store writes the low bytes
-/// of the register of the wider integer ([`stored`]), which are those of
-/// the truncation: the pieces of the stores split above need no `and` or
-/// shifts to clear their upper bits.
-pub fn stored_truncations(f: &Function, insts: &[Value], uses: &[u32], bits: u32) -> Vec<Value> {
-    let named = |x: Value| {
-        f.blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|&d| matches!(*f.inst(d), Inst::Debug(_, DebugValue::Value(y)) if y == x))
-    };
-    insts
-        .iter()
-        .filter_map(|&v| match *f.inst(v) {
-            Inst::Store(x, a, _) if x != a && uses[x.index()] == 1 && insts.contains(&x) && !named(x) => Some(x),
-            _ => None,
-        })
-        .filter(|&x| match *f.inst(x) {
-            Inst::Cast(CastOp::Trunc, y) => f.ty(y).is_some_and(|t| t.is_int() && t != Type::Ptr && t.bits() <= bits),
-            _ => false,
-        })
-        .collect()
+/// The truncations of a function a backend need not compute: a `trunc` of an
+/// integer of `bits` bits at most (one register of the target) read once
+/// (`uses`), by a store of its block that writes it, and named by no mark for
+/// a debugger. The store writes the low bytes of the register of the wider
+/// integer ([`stored`]), which are those of the truncation: the pieces of the
+/// stores split above need no `and` or shifts to clear their upper bits.
+pub fn stored_truncations(f: &Function, uses: &[u32], bits: u32) -> Vec<Value> {
+    let mut found = vec![];
+    // The block each truncation is in, met before the stores that read it.
+    let mut block_of = vec![usize::MAX; f.insts.len()];
+    let mut named = vec![false; f.insts.len()];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for &v in &block.insts {
+            match *f.inst(v) {
+                Inst::Cast(CastOp::Trunc, y)
+                    if f.ty(y).is_some_and(|t| t.is_int() && t != Type::Ptr && t.bits() <= bits) =>
+                {
+                    block_of[v.index()] = bi;
+                }
+                Inst::Store(x, a, _) if x != a && uses[x.index()] == 1 && block_of[x.index()] == bi => found.push(x),
+                Inst::Debug(_, DebugValue::Value(x)) => named[x.index()] = true,
+                _ => {}
+            }
+        }
+    }
+    found.retain(|x| !named[x.index()]);
+    found
 }
 
 /// The value whose register a store of `x` writes from: the operand of a
@@ -435,13 +437,12 @@ b0:
 }
 ";
         let f = &parse::module(text).unwrap().functions[0];
-        let insts = &f.blocks[0].insts;
         let uses = f.use_counts();
-        let fused = stored_truncations(f, insts, &uses, 64);
+        let fused = stored_truncations(f, &uses, 64);
         // The one read twice is computed, and the one a debugger names;
         // none from an `i64` where a register has 32 bits.
         assert_eq!(fused, [Value(2), Value(3)]);
-        assert!(stored_truncations(f, insts, &uses, 32).is_empty());
+        assert!(stored_truncations(f, &uses, 32).is_empty());
         let mut flags = vec![false; f.insts.len()];
         fused.iter().for_each(|v| flags[v.index()] = true);
         assert_eq!((stored(f, Value(2), &flags), stored(f, Value(4), &flags)), (Value(0), Value(4)));

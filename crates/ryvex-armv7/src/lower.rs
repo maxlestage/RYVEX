@@ -321,16 +321,16 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
     }
     l.fold_addresses();
     l.fuse_comparisons();
+    // A truncation stored: the store takes the wider register.
+    for x in ryvex_codegen::unaligned::stored_truncations(f, &p.uses, 32) {
+        l.fused[x.index()] = true;
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
         let data = f.block(b);
-        // A truncation stored: the store takes the wider register.
-        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 32) {
-            l.fused[x.index()] = true;
-        }
         l.fuse_products(&data.insts);
         for &v in &data.insts {
             if !l.fused[v.index()] {

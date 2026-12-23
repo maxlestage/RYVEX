@@ -896,8 +896,14 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             if let Home::Reg(p) = *h
                 && let Some(i) = regs.iter().position(|&q| q == p)
             {
-                taken[i] = merged(&taken[i], &ranges[v]);
+                taken[i].extend_from_slice(&ranges[v]);
             }
+        }
+        // All of them at once: one value after the other would copy the
+        // ranges of a long function as many times as it has values.
+        for t in &mut taken {
+            t.sort_unstable();
+            *t = joined(t.iter().copied());
         }
         let mut regs: Vec<(u8, Class, Ranges)> = regs.iter().zip(taken).map(|(&p, t)| (p, class, t)).collect();
         regs.sort_by_key(|r| r.2.is_empty());
@@ -1698,9 +1704,17 @@ type Ranges = Vec<(u32, u32)>;
 /// The positions of two lists of ranges (in order, each inclusive), as one
 /// list in order.
 fn merged(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut all: Vec<(u32, u32)> = a.iter().chain(b).copied().collect();
-    all.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    let (mut a, mut b) = (a.iter().copied().peekable(), b.iter().copied().peekable());
+    joined(std::iter::from_fn(|| match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if y < x => b.next(),
+        (Some(_), _) => a.next(),
+        _ => b.next(),
+    }))
+}
+
+/// The ranges given by their starts, those that meet or touch as one.
+fn joined(all: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = vec![];
     for r in all {
         match out.last_mut() {
             Some(last) if r.0 <= last.1.saturating_add(1) => last.1 = last.1.max(r.1),
