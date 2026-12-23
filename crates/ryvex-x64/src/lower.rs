@@ -2641,7 +2641,7 @@ impl Lower<'_> {
                 let t = self.ty(x);
                 let s = op_size(t);
                 let r = self.reg(x);
-                if let Some(table) = switches::table(&cases, default) {
+                if let Some(table) = self.p.table(&cases, default) {
                     return self.jump_table(s, r, &table, default);
                 }
                 for (k, to) in cases {

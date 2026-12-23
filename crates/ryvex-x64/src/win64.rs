@@ -325,7 +325,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     // As clang, without a frame pointer unless it is asked for
     // (-fno-omit-frame-pointer): rbp is one more register.
     let pointer = ryvex_codegen::frame_pointer::current();
-    let prepared = Prepared::with_tables(f);
+    let prepared = Prepared::for_arch(f, Arch::X86_64);
     lower::check_asm(&prepared.func, Conv::Win64, pointer, false)?;
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);

@@ -110,7 +110,7 @@ fn compile_function_unwind(
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
     let f = &*ryvex_codegen::prepare::split_wide(f, "AArch64")?;
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
-    let prepared = Prepared::with_tables(f);
+    let prepared = Prepared::for_arch(f, Arch::Aarch64);
     lower::check_asm(&prepared.func, !matches!(conv, lower::Conv::Darwin { .. }))?;
     let mut lowered = lower::lower(&prepared, conv);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {

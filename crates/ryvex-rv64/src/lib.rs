@@ -1,6 +1,10 @@
 //! The RISC-V 64 backend of RYVEX (RV64IMAFD, without compressed
 //! instructions): the LP64D calling convention, machine code written word by
 //! word, ELF objects and executables without any other tool.
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, whose address is that of an `auipc` plus an offset.
 
 pub mod helpers;
 pub mod inst;
@@ -133,7 +137,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
         )));
     }
     ryvex_codegen::results::refuse(f, "RISC-V 64", |types, _| lower::result_regs(types).is_some())?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::Riscv64);
     let mut lowered = lower::lower(&prepared);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -143,6 +147,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
         }
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The frame, below s0 (the stack pointer at the entry): ra, the caller's
     // s0, saved registers, slots, spills; the outgoing arguments at the bottom.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
@@ -196,7 +201,10 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);

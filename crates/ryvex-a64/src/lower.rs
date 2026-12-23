@@ -1974,9 +1974,7 @@ impl Lower<'_> {
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
-                if self.p.tables
-                    && let Some(table) = switches::table(&cases, default)
-                {
+                if let Some(table) = self.p.table(&cases, default) {
                     return self.jump_table(wide(t), r, &table, default);
                 }
                 for (k, to) in cases {

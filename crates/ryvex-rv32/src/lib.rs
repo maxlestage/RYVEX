@@ -62,6 +62,10 @@
 //! (the sizes of the memory functions narrowed, the functions of
 //! [`ryvex_codegen::int64`] added), which every build does the same way.
 //! The relocations are kept with their addends (`Elf32_Rela` on RISC-V 32).
+//!
+//! A `switch` of many cases close to each other jumps through a table of
+//! distances after the code ([`ryvex_codegen::switches`]), without a
+//! relocation, whose address is that of an `auipc` plus an offset.
 
 pub mod atomics;
 pub mod lower;
@@ -216,7 +220,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     }
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::for_arch(f, Arch::Riscv32);
     let mut lowered = lower::lower(&prepared);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -226,6 +230,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
         }
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let skipped = repeat_heads(&mut lowered.code.blocks);
     // The frame, below s0 (the stack pointer at the entry): ra, the caller's
     // s0, saved registers, slots, spills, each in 8 bytes; the outgoing
     // arguments at the bottom.
@@ -279,7 +284,10 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            if skipped[bi] {
+                continue;
+            }
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);

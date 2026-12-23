@@ -4,12 +4,18 @@
 //! which is right for a few cases only. [`split`] leaves it no more than
 //! [`LINEAR`]: it cuts a larger switch in halves, by comparisons of its
 //! value, down to such small switches (a search in as many steps as the
-//! number of cases has bits). A backend that has tables of jumps
-//! ([`crate::prepare::Prepared::with_tables`]: x86-64 and AArch64) is also
-//! left the switches whose cases are close enough to each other ([`table`]),
-//! for which it subtracts the lowest case (if not near 0), checks the range,
-//! reads the distance of the block in a table after the code of the function
-//! (no relocation, no other section) and jumps.
+//! number of cases has bits). A backend of machine code is also left (but for
+//! Windows on ARM64) the switches whose cases are enough for its processor
+//! ([`fewest`]) and close enough to each other ([`table`]), for which it
+//! subtracts the lowest case (if not near 0), checks the range, and jumps
+//! through a table after the code of the function, in the same section.
+//!
+//! The table has no relocation and is never written: it is the same in code
+//! of a fixed address and in position-independent code, for an executable or
+//! for a shared library. Each of its entries is 4 bytes, the distance
+//! of a block from the table or from an instruction whose address the
+//! function has ([`Tables`]); on ARMv7, a `b` to the block, as data among
+//! Thumb-2 code would have to be told from it.
 //!
 //! In a loop whose head ends in such a table, as an interpreter written with
 //! a `switch` or with labels as values (`goto *next`, which the front-end of
@@ -21,14 +27,45 @@
 //! allocated: in the IR, the edges would be as many as the instructions
 //! times their successors.
 
+use crate::Arch;
 use crate::regalloc::VBlock;
-use ryvex_ir::{Block, Function, ICond, Inst, Term, Type, Value};
+use ryvex_ir::analysis::Cfg;
+use ryvex_ir::{Block, ByteOrder, Function, ICond, Inst, Term, Type, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The most cases compared one after the other.
 const LINEAR: usize = 4;
 
-/// The fewest cases a table is made for.
-const MIN_TABLE: usize = 5;
+/// The fewest cases a table is made for, in the code of an architecture;
+/// none for one that has no table.
+///
+/// Measured on a `switch` of n cases whose value is any of them, called by a
+/// loop, then in the loop itself. Of instructions run (counted by QEMU), the
+/// table and its bound check take, over the comparisons of the search:
+///
+/// |                | 5 cases     | 8 cases      | 16 cases     |
+/// |----------------|-------------|--------------|--------------|
+/// | RISC-V 64, 32  | +2.3, +1.3  | +1.4, -0.5   | -0.8, -2.2   |
+/// | LoongArch64    | +1.3, +0.3  | +0.4, -1.5   | -1.8, -3.2   |
+/// | PowerPC64      | +3.6, +0.6  | +2.9, -1.0   | +1.0, -2.5   |
+/// | s390x          | +1.8, +0.8  | +1.4, 0      | +0.5, -0.8   |
+/// | MIPS64         | +1.2, -2.8  | 0, -6.1      | -4.3, -9.2   |
+/// | SPARC64        | -0.6, -3.6  | -1.5, -6.0   | -4.5, -8.3   |
+/// | ARMv7          | -2.5, -1.5  | -3.0, -3.1   | -5.0, -4.5   |
+///
+/// One jump is to be predicted in place of two or three: a table is made
+/// from the number of cases on where it takes at most one instruction more,
+/// on average of the two. On i686, the time was measured, on an x86-64
+/// processor of Intel: for 5 cases the table is slower (14.3 ns for 11.0,
+/// 8.0 for 7.3 in the loop), for 8 faster (12.0 for 18.7, 10.5 for 15.7).
+pub fn fewest(arch: Arch) -> Option<usize> {
+    match arch {
+        Arch::Riscv64 | Arch::Riscv32 => Some(8),
+        Arch::X86_64 | Arch::Aarch64 | Arch::Loongarch64 => Some(5),
+        _ => None,
+    }
+}
 
 /// The most entries of a table for each case: the others go to the default
 /// block.
@@ -46,11 +83,20 @@ pub struct Table {
     pub blocks: Vec<Block>,
 }
 
+impl Table {
+    /// Whether the values of the table are values of the type `t` where an
+    /// address has 32 bits: a `ptr` of the IR may have cases beyond, which
+    /// are never.
+    pub fn fits_32(&self, t: Type) -> bool {
+        t != Type::Ptr || self.low.checked_add(self.blocks.len() as u64).is_some_and(|end| end <= 1 << 32)
+    }
+}
+
 /// The table of the cases of a switch, if they are enough and close enough
 /// to each other. They are in the order of their values, each once, as
-/// [`split`] leaves them.
-pub fn table(cases: &[(u64, Block)], default: Block) -> Option<Table> {
-    if !cases.is_sorted_by(|a, b| a.0 < b.0) || !dense(cases) {
+/// [`split`] leaves them. `least`: the fewest there must be ([`fewest`]).
+pub fn table(cases: &[(u64, Block)], default: Block, least: usize) -> Option<Table> {
+    if !cases.is_sorted_by(|a, b| a.0 < b.0) || !dense(cases, least) {
         return None;
     }
     let (low, high) = (cases[0].0, cases[cases.len() - 1].0);
@@ -63,14 +109,15 @@ pub fn table(cases: &[(u64, Block)], default: Block) -> Option<Table> {
     Some(Table { low, blocks })
 }
 
-fn dense(cases: &[(u64, Block)]) -> bool {
-    cases.len() >= MIN_TABLE && cases[cases.len() - 1].0 - cases[0].0 < SPARSE * cases.len() as u64
+fn dense(cases: &[(u64, Block)], least: usize) -> bool {
+    cases.len() >= least && cases[cases.len() - 1].0 - cases[0].0 < SPARSE * cases.len() as u64
 }
 
-/// Cuts the switches of many cases (see the module), `tables` for a backend
-/// that has tables of jumps. The values of the function keep their numbers.
-/// Gives the blocks added, each with the block whose switch it searches.
-pub fn split(f: &mut Function, tables: bool) -> Vec<(Block, Block)> {
+/// Cuts the switches of many cases (see the module), `tables` the fewest
+/// cases of a table for a backend that has tables of jumps. The values of the
+/// function keep their numbers. Gives the blocks added, each with the block
+/// whose switch it searches.
+pub fn split(f: &mut Function, tables: Option<usize>) -> Vec<(Block, Block)> {
     let mut all = vec![];
     for b in 0..f.blocks.len() {
         let Term::Switch(x, cases, default) = &f.blocks[b].term else { continue };
@@ -114,7 +161,7 @@ pub fn split(f: &mut Function, tables: bool) -> Vec<(Block, Block)> {
 
 /// The cases as groups in the order of their values: those a table is made
 /// for, and up to [`LINEAR`] others compared one after the other.
-fn groups(cases: &[(u64, Block)], tables: bool) -> Vec<&[(u64, Block)]> {
+fn groups(cases: &[(u64, Block)], tables: Option<usize>) -> Vec<&[(u64, Block)]> {
     let mut groups: Vec<&[(u64, Block)]> = vec![];
     // Where the cases of no table yet start.
     let mut others = 0;
@@ -122,11 +169,13 @@ fn groups(cases: &[(u64, Block)], tables: bool) -> Vec<&[(u64, Block)]> {
     let flush = |groups: &mut Vec<_>, from: usize, to: usize| {
         groups.extend(cases[from..to].chunks(LINEAR));
     };
-    while tables && i < cases.len() {
+    while let Some(least) = tables
+        && i < cases.len()
+    {
         // The longest run from `i` a table is made for.
         let left = (cases.len() - i) as u64;
         let near = cases[i..].partition_point(|c| c.0 - cases[i].0 < SPARSE * left);
-        match (i + MIN_TABLE..=i + near).rev().find(|&end| dense(&cases[i..end])) {
+        match (i + least..=i + near).rev().find(|&end| dense(&cases[i..end], least)) {
             Some(end) => {
                 flush(&mut groups, others, i);
                 groups.push(&cases[i..end]);
@@ -164,6 +213,124 @@ fn search(
     data.term = Term::Br(below, left, right);
     search(f, left, x, low, default, added);
     search(f, right, x, high, default, added);
+}
+
+/// Whether the block `b` is in a loop: the function comes back to it.
+pub fn in_loop(cfg: &Cfg, b: Block) -> bool {
+    let mut seen = vec![false; cfg.order.len()];
+    let mut left = cfg.succs[b.index()].to_vec();
+    while let Some(to) = left.pop() {
+        if to == b {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[to.index()], true) {
+            left.extend_from_slice(&cfg.succs[to.index()]);
+        }
+    }
+    false
+}
+
+/// The tables of the jumps of a function, for its assembler: they are
+/// written after its code, at a multiple of 4, one after the other, 4 bytes
+/// for each value.
+#[derive(Default)]
+pub struct Tables(BTreeMap<usize, Entries>);
+
+struct Entries {
+    /// The block of each value.
+    blocks: Arc<[usize]>,
+    /// The offset in the code the entries are the distances from; none for
+    /// the table itself.
+    from: Option<usize>,
+}
+
+impl Tables {
+    /// The jump through the table `number`, just written, to one of
+    /// `blocks`. Written again in the copy of a head ([`copied_heads`]), it
+    /// is through the same table.
+    pub fn jump(&mut self, number: usize, blocks: &Arc<[usize]>, from: Option<usize>) {
+        let entries = self.0.entry(number).or_insert_with(|| Entries { blocks: blocks.clone(), from });
+        assert!(entries.from == from && entries.blocks == *blocks, "two tables of the number {number}");
+    }
+
+    /// The offset of each table, by its number, when the code before them
+    /// has `end` bytes.
+    pub fn places(&self, end: usize) -> BTreeMap<usize, usize> {
+        let mut at = end.next_multiple_of(4);
+        self.0
+            .iter()
+            .map(|(&number, entries)| {
+                let start = at;
+                at += 4 * entries.blocks.len();
+                (number, start)
+            })
+            .collect()
+    }
+
+    /// The offset in the code the entries of the table `number` are the
+    /// distances from, when it is not the table itself.
+    pub fn from(&self, number: usize) -> usize {
+        self.0[&number].from.expect("distances from an instruction")
+    }
+
+    /// Writes the tables after `code`, whose blocks are at `block_at`:
+    /// distances of 32 bits with a sign, which the caller has checked the
+    /// code is not too long for.
+    pub fn write(&mut self, code: &mut Vec<u8>, block_at: &[usize], order: ByteOrder) {
+        let places = self.places(code.len());
+        for (number, entries) in std::mem::take(&mut self.0) {
+            code.resize(places[&number], 0);
+            let from = entries.from.unwrap_or(places[&number]) as i64;
+            for &b in entries.blocks.iter() {
+                let mut word = [0; 4];
+                let distance = i32::try_from(block_at[b] as i64 - from).expect("a distance of 32 bits");
+                order.write(distance as u32 as u64, &mut word);
+                code.extend_from_slice(&word);
+            }
+        }
+    }
+}
+
+/// How a block ends, for [`repeat_heads`].
+pub enum End {
+    /// By a jump through a table.
+    Table,
+    /// By a jump to this block, whatever comes before.
+    Jump(usize),
+    Other,
+}
+
+/// Writes again the heads of loops that end in a table of jumps at the end
+/// of each block that jumps to them (see the module), for a backend that
+/// places its blocks in their order: `end` of the last instruction of a
+/// block; `once`: whether an instruction may not be there twice (a call,
+/// whose place the unwinding tables name); `branches(i, b)` as in
+/// [`copy_heads`]. Gives the heads that nothing reaches any more, whose
+/// code is not to be written. Nothing is copied in the builds that keep
+/// their code as it comes ([`crate::layout::Layout::cold`]).
+pub fn repeat_heads<I: Clone>(
+    blocks: &mut [VBlock<I>],
+    end: impl Fn(&I) -> End,
+    once: impl Fn(&I) -> bool,
+    branches: impl Fn(&I, usize) -> bool,
+) -> Vec<bool> {
+    let mut skipped = vec![false; blocks.len()];
+    let table = |b: usize| matches!(blocks[b].insts.last().map(&end), Some(End::Table));
+    if !crate::layout::current().cold || !(0..blocks.len()).any(table) {
+        return skipped;
+    }
+    let heads = crate::layout::loop_heads(blocks.len(), |b| blocks[b].succs.clone());
+    let copies = copied_heads(
+        &heads,
+        |b| table(b) && !blocks[b].insts.iter().any(&once),
+        |b| blocks[b].insts.len(),
+        |b| match blocks[b].insts.last().map(&end) {
+            Some(End::Jump(to)) => Some(to),
+            _ => None,
+        },
+    );
+    copy_heads(blocks, &copies, &mut skipped, branches);
+    skipped
 }
 
 /// The heads of loops to write again at the end of each block that goes to
@@ -227,6 +394,34 @@ mod tests {
     use super::*;
     use ryvex_ir::interp::Interpreter;
 
+    #[test]
+    fn tables_after_the_code() {
+        let mut t = Tables::default();
+        let (one, two): (Arc<[usize]>, Arc<[usize]>) = (vec![0, 2, 1].into(), vec![2].into());
+        t.jump(0, &one, None);
+        t.jump(1, &two, Some(8));
+        // The copy of a head reads the same table.
+        t.jump(0, &one, None);
+        let mut code = vec![0xaa; 14];
+        assert_eq!(t.places(14), [(0, 16), (1, 28)].into());
+        assert_eq!(t.from(1), 8);
+        t.write(&mut code, &[0, 4, 12], ByteOrder::Big);
+        assert_eq!(code[12..16], [0xaa, 0xaa, 0, 0]);
+        let words: Vec<i32> = code[16..].chunks(4).map(|w| i32::from_be_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words, [-16, -4, -12, 4]);
+    }
+
+    #[test]
+    fn cases_beyond_an_address_of_32_bits() {
+        let of = |low| Table { low, blocks: vec![Block(1); 8] };
+        for (low, fits) in
+            [(0, true), (0xffff_fff8, true), (0xffff_fff9, false), (1 << 32, false), (u64::MAX - 7, false)]
+        {
+            assert_eq!(of(low).fits_32(Type::Ptr), fits, "{low:#x}");
+            assert!(of(low).fits_32(Type::I64));
+        }
+    }
+
     /// A switch of the cases given: each returns its place in the list from
     /// 1 on, through a phi, and the default block 0.
     fn module(ty: &str, cases: &[u64]) -> ryvex_ir::Module {
@@ -246,7 +441,7 @@ mod tests {
         ryvex_ir::parse::module(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"))
     }
 
-    fn check(ty: &str, cases: &[u64], tables: bool) -> Function {
+    fn check(ty: &str, cases: &[u64], tables: Option<usize>) -> Function {
         let before = module(ty, cases);
         let mut after = before.clone();
         split(&mut after.functions[0], tables);
@@ -260,7 +455,7 @@ mod tests {
         }
         for b in &after.functions[0].blocks {
             if let Term::Switch(_, cases, default) = &b.term {
-                assert!(cases.len() <= LINEAR || tables && table(cases, *default).is_some());
+                assert!(cases.len() <= LINEAR || tables.is_some_and(|least| table(cases, *default, least).is_some()));
             }
         }
         after.functions.remove(0)
@@ -273,7 +468,7 @@ mod tests {
         // among others.
         let scattered: Vec<u64> = (0..40u64).map(|k| (k * 7919 + 13) % 100_003).collect();
         let mixed: Vec<u64> = (97..=122).chain([1000, 5000, 9]).chain(65..=90).chain([u32::MAX as u64, 0]).collect();
-        for tables in [false, true] {
+        for tables in [None, Some(5), Some(9)] {
             for ty in ["i32", "i64"] {
                 for cases in [&all[..], &scattered, &mixed, &[3, 1, 2], &all[..5], &[]] {
                     check(ty, cases, tables);
@@ -282,10 +477,10 @@ mod tests {
             check("i64", &(0..20).map(|k| u64::MAX - k * k).collect::<Vec<_>>(), tables);
         }
         // One table, without a comparison before it.
-        let f = check("i32", &all, true);
+        let f = check("i32", &all, Some(5));
         assert!(matches!(&f.blocks[0].term, Term::Switch(_, c, _) if c.len() == 100));
         // The letters of both cases are close enough for one table.
-        let f = check("i32", &mixed, true);
+        let f = check("i32", &mixed, Some(5));
         let tables = f.blocks.iter().filter(|b| matches!(&b.term, Term::Switch(_, c, _) if c.len() > LINEAR));
         assert_eq!(tables.count(), 1);
     }
@@ -294,13 +489,14 @@ mod tests {
     fn a_table_has_the_default_block_in_its_holes() {
         let b = Block;
         let cases = [(5, b(1)), (6, b(2)), (9, b(1)), (10, b(3)), (11, b(4))];
-        let t = table(&cases, b(7)).unwrap();
+        let t = table(&cases, b(7), 5).unwrap();
         assert_eq!((t.low, t.blocks), (5, vec![b(1), b(2), b(7), b(7), b(1), b(3), b(4)]));
-        let t = table(&[(1, b(1)), (2, b(2)), (3, b(1)), (4, b(3)), (5, b(4))], b(7)).unwrap();
+        let t = table(&[(1, b(1)), (2, b(2)), (3, b(1)), (4, b(3)), (5, b(4))], b(7), 5).unwrap();
         assert_eq!((t.low, t.blocks), (0, vec![b(7), b(1), b(2), b(1), b(3), b(4)]));
-        assert!(table(&cases[..4], b(7)).is_none(), "too few");
-        assert!(table(&[(0, b(1)), (1, b(1)), (2, b(1)), (3, b(1)), (100, b(1))], b(7)).is_none(), "too far");
-        assert!(table(&[(1, b(1)), (0, b(1)), (2, b(1)), (3, b(1)), (4, b(1))], b(7)).is_none(), "out of order");
+        assert!(table(&cases[..4], b(7), 5).is_none(), "too few");
+        assert!(table(&cases, b(7), 6).is_none(), "too few");
+        assert!(table(&[(0, b(1)), (1, b(1)), (2, b(1)), (3, b(1)), (100, b(1))], b(7), 5).is_none(), "too far");
+        assert!(table(&[(1, b(1)), (0, b(1)), (2, b(1)), (3, b(1)), (4, b(1))], b(7), 5).is_none(), "out of order");
     }
 
     #[test]

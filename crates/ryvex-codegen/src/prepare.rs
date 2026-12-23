@@ -11,6 +11,7 @@
 
 use crate::regalloc::{EarlyCopies, Reg};
 use crate::srcmap::{Marks, Origin};
+use crate::switches::Table;
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
 
@@ -29,8 +30,9 @@ pub struct Prepared {
     /// copies before that branch, if one does (see [`latch_copies`]): the
     /// copies of [`Prepared::phi_moves`], made as those of a jump are.
     pub latch: Vec<Option<Block>>,
-    /// The backend has tables of jumps ([`Prepared::with_tables`]).
-    pub tables: bool,
+    /// The fewest cases of a table of jumps ([`crate::switches::fewest`]),
+    /// for a backend that has some.
+    tables: Option<usize>,
     /// The blocks added to search the cases of a switch, each with the block
     /// that ends by it.
     cut: Vec<(Block, Block)>,
@@ -40,24 +42,19 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// The preparation of the backend of an architecture.
+    /// The preparation of the backend of an architecture: it is left the
+    /// switches of [`Prepared::table`], when it has tables of jumps.
     pub fn for_arch(f: &Function, arch: crate::Arch) -> Prepared {
-        Prepared::of(f, matches!(arch, crate::Arch::X86_64 | crate::Arch::Aarch64))
+        Prepared::of(f, crate::switches::fewest(arch))
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, false)
+        Prepared::of(f, None)
     }
 
-    /// For a backend that has tables of jumps: it is left the switches of
-    /// [`crate::switches::table`].
-    pub fn with_tables(f: &Function) -> Prepared {
-        Prepared::of(f, true)
-    }
-
-    fn of(f: &Function, tables: bool) -> Prepared {
+    fn of(f: &Function, tables: Option<usize>) -> Prepared {
         let mut func = f.clone();
         let cut = crate::switches::split(&mut func, tables);
         let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
@@ -68,6 +65,20 @@ impl Prepared {
         let order = cfg.rpo.clone();
         let uses = func.use_counts();
         Prepared { func, cfg, order, uses, latch, tables, cut, written: Default::default() }
+    }
+
+    /// The table of jumps of the cases of a switch, for a backend that has
+    /// them ([`crate::switches::table`]).
+    pub fn table(&self, cases: &[(u64, Block)], default: Block) -> Option<Table> {
+        crate::switches::table(cases, default, self.tables?)
+    }
+
+    /// Whether a table of jumps is read in the block `b`, which a loop comes
+    /// back to: what does not change from one turn to the next (an address)
+    /// is better computed before.
+    pub fn table_in_loop(&self, b: Block) -> bool {
+        matches!(&self.func.block(b).term, Term::Switch(_, cases, default) if self.table(cases, *default).is_some())
+            && crate::switches::in_loop(&self.cfg, b)
     }
 
     /// Says that the copies of the phis of `to` on the edge from `b` are
