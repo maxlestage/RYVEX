@@ -2277,7 +2277,7 @@ impl Lower<'_> {
             }
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
-                if let Some(table) = self.p.table(&cases, default).filter(|table| table.fits_32(t)) {
+                if let Some(table) = self.p.table(&cases, default) {
                     return self.jump_table(x, &table, default);
                 }
                 for (k, to) in cases {

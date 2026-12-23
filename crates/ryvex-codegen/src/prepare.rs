@@ -45,18 +45,20 @@ impl Prepared {
     /// The preparation of the backend of an architecture: it is left the
     /// switches of [`Prepared::table`], when it has tables of jumps.
     pub fn for_arch(f: &Function, arch: crate::Arch) -> Prepared {
-        Prepared::of(f, crate::switches::fewest(arch))
+        let address = arch.data_layout().mask(ryvex_ir::Type::Ptr);
+        Prepared::of(f, crate::switches::fewest(arch), address)
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, None)
+        Prepared::of(f, None, u64::MAX)
     }
 
-    fn of(f: &Function, tables: Option<usize>) -> Prepared {
+    /// `address`: the greatest value of a `ptr`.
+    fn of(f: &Function, tables: Option<usize>, address: u64) -> Prepared {
         let mut func = f.clone();
-        let cut = crate::switches::split(&mut func, tables);
+        let cut = crate::switches::split(&mut func, tables, address);
         let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
         split_phi_edges(&mut func, &latch);
         let mut latch = latch;

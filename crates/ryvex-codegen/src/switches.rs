@@ -83,15 +83,6 @@ pub struct Table {
     pub blocks: Vec<Block>,
 }
 
-impl Table {
-    /// Whether the values of the table are values of the type `t` where an
-    /// address has 32 bits: a `ptr` of the IR may have cases beyond, which
-    /// are never.
-    pub fn fits_32(&self, t: Type) -> bool {
-        t != Type::Ptr || self.low.checked_add(self.blocks.len() as u64).is_some_and(|end| end <= 1 << 32)
-    }
-}
-
 /// The table of the cases of a switch, if they are enough and close enough
 /// to each other. They are in the order of their values, each once, as
 /// [`split`] leaves them. `least`: the fewest there must be ([`fewest`]).
@@ -114,10 +105,11 @@ fn dense(cases: &[(u64, Block)], least: usize) -> bool {
 }
 
 /// Cuts the switches of many cases (see the module), `tables` the fewest
-/// cases of a table for a backend that has tables of jumps. The values of the
-/// function keep their numbers. Gives the blocks added, each with the block
-/// whose switch it searches.
-pub fn split(f: &mut Function, tables: Option<usize>) -> Vec<(Block, Block)> {
+/// cases of a table for a backend that has tables of jumps, `address` the
+/// greatest value of a `ptr` of its processor. The values of the function
+/// keep their numbers. Gives the blocks added, each with the block whose
+/// switch it searches.
+pub fn split(f: &mut Function, tables: Option<usize>, address: u64) -> Vec<(Block, Block)> {
     let mut all = vec![];
     for b in 0..f.blocks.len() {
         let Term::Switch(x, cases, default) = &f.blocks[b].term else { continue };
@@ -127,8 +119,11 @@ pub fn split(f: &mut Function, tables: Option<usize>) -> Vec<(Block, Block)> {
             continue;
         }
         // The first of the cases of one value is the one taken, and a case
-        // with bits above the type is never.
-        let mut cases: Vec<(u64, Block)> = cases.iter().copied().filter(|c| c.0 & !ty.mask() == 0).collect();
+        // with bits above the type is never: nor is that of a `ptr` beyond
+        // 32 bits where an address has no more, with which the search could
+        // not compare either.
+        let mask = if ty == Type::Ptr { address } else { ty.mask() };
+        let mut cases: Vec<(u64, Block)> = cases.iter().copied().filter(|c| c.0 & !mask == 0).collect();
         cases.sort_by_key(|c| c.0);
         cases.dedup_by_key(|c| c.0);
         let groups = groups(&cases, tables);
@@ -411,14 +406,25 @@ mod tests {
         assert_eq!(words, [-16, -4, -12, 4]);
     }
 
+    /// The cases of a `ptr` beyond 32 bits are left out where an address
+    /// has 32 bits, and those of an `i64` stay.
     #[test]
     fn cases_beyond_an_address_of_32_bits() {
-        let of = |low| Table { low, blocks: vec![Block(1); 8] };
-        for (low, fits) in
-            [(0, true), (0xffff_fff8, true), (0xffff_fff9, false), (1 << 32, false), (u64::MAX - 7, false)]
+        let cases: Vec<u64> = (0..40).map(|k| 0xffff_ff00 + 13 * k).collect();
+        for (ty, address, last) in
+            [("ptr", u32::MAX as u64, 0xffff_fff7), ("ptr", u64::MAX, cases[39]), ("i64", u32::MAX as u64, cases[39])]
         {
-            assert_eq!(of(low).fits_32(Type::Ptr), fits, "{low:#x}");
-            assert!(of(low).fits_32(Type::I64));
+            for tables in [None, Some(5)] {
+                let mut f = module(ty, &cases).functions.remove(0);
+                split(&mut f, tables, address);
+                let left = f.blocks.iter().filter_map(|b| match &b.term {
+                    Term::Switch(_, cases, _) => cases.last().map(|c| c.0),
+                    _ => None,
+                });
+                assert_eq!(left.max(), Some(last), "{ty}, {address:#x}");
+                let compared = f.insts.iter().filter_map(|i| if let Inst::Iconst(k) = i.inst { Some(k) } else { None });
+                assert!(ty != "ptr" || compared.max() <= Some(address), "{address:#x}");
+            }
         }
     }
 
@@ -444,7 +450,7 @@ mod tests {
     fn check(ty: &str, cases: &[u64], tables: Option<usize>) -> Function {
         let before = module(ty, cases);
         let mut after = before.clone();
-        split(&mut after.functions[0], tables);
+        split(&mut after.functions[0], tables, u64::MAX);
         ryvex_ir::verify::module(&after).unwrap();
         let mask = if ty == "i32" { u32::MAX as u64 } else { u64::MAX };
         let near = cases.iter().flat_map(|&k| [k, k.wrapping_sub(1), k.wrapping_add(1)]);
