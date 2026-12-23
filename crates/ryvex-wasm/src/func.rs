@@ -282,7 +282,7 @@ pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Funct
     let header = out.len() as u32;
     out.extend_from_slice(&e.code);
     let relocs = e.relocs.into_iter().map(|r| CodeReloc { offset: r.offset + header, ..r }).collect();
-    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: out, relocs, align: 1 })
+    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: out, relocs, align: 1, thumb: false })
 }
 
 /// The name of a function type in a [`RelocKind::WasmType`] reference:

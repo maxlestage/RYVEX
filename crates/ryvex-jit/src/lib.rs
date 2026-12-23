@@ -37,6 +37,15 @@ const MAP_PRIVATE: i32 = 2;
 const MAP_ANONYMOUS: i32 = 0x20;
 const PAGE: usize = 4096;
 
+/// Refuses a function aligned beyond a page: the memory asked of the system
+/// starts at any page.
+fn check_align(f: &ryvex_codegen::CompiledFunction) -> Result<(), Error> {
+    if f.align as usize > PAGE {
+        return Err(Error(format!("@{}: an alignment of {} bytes is above that of a page", f.name, f.align)));
+    }
+    Ok(())
+}
+
 /// A module compiled into the memory of this process.
 pub struct Jit {
     base: *mut u8,
@@ -112,6 +121,7 @@ impl JitBuilder {
         let mut code_len = 0usize;
         let mut func_at = vec![];
         for f in &obj.functions {
+            check_align(f)?;
             code_len = code_len.next_multiple_of(f.align.max(1) as usize);
             func_at.push(code_len);
             code_len += f.code.len();

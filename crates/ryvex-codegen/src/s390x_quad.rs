@@ -245,6 +245,7 @@ pub fn functions(module: &Module) -> Vec<CompiledFunction> {
             code: code(op),
             relocs: vec![],
             align: 8,
+            thumb: false,
         })
         .collect()
 }

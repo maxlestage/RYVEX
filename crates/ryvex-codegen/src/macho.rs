@@ -835,7 +835,7 @@ mod tests {
     use ryvex_ir::{Data, Reloc};
 
     fn function(name: &str, linkage: Linkage, code: Vec<u8>, relocs: Vec<CodeReloc>) -> CompiledFunction {
-        CompiledFunction { name: name.into(), linkage, code, relocs, align: 16 }
+        CompiledFunction { name: name.into(), linkage, code, relocs, align: 16, thumb: false }
     }
 
     fn data(name: &str, linkage: Linkage, writable: bool, bytes: &[u8], relocs: Vec<Reloc>) -> Data {

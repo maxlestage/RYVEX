@@ -145,6 +145,7 @@ fn function(name: String, words: &[u32], relocs: Vec<CodeReloc>) -> CompiledFunc
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         relocs,
         align: 4,
+        thumb: false,
     }
 }
 

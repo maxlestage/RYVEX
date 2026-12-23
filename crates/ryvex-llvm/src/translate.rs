@@ -626,6 +626,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             g.protect = crate::ssp::of(&cx.lay, m, f);
         }
         g.section = consts::section(&f.section, target.os);
+        g.code_align = f.code_align;
         out.functions.push(g);
     }
     crate::freeze::drop_promises(&mut out, frozen);

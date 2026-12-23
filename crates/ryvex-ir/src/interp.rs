@@ -137,11 +137,16 @@ impl<'m> Interpreter<'m> {
             mem[base..base + d.bytes.len()].copy_from_slice(&d.bytes);
         }
         let mut funcs_by_addr = HashMap::new();
-        let func_base = if layout.wide_pointers() { FUNC_BASE } else { FUNC_BASE_32 };
+        // Each function has an address, aligned as it asks.
+        let (mut addr, end) = if layout.wide_pointers() { (FUNC_BASE, u64::MAX) } else { (FUNC_BASE_32, 1 << 32) };
         for (i, f) in module.functions.iter().enumerate() {
-            let addr = func_base + 16 * i as u64;
+            addr = addr.next_multiple_of(u64::from(f.code_align.max(16)));
+            if addr >= end {
+                return Err(Error::new(format!("@{}: no address left for the function", f.name)));
+            }
             symbols.insert(f.name.as_str(), addr);
             funcs_by_addr.insert(addr, i);
+            addr += 16;
         }
         // The other names, and the symbols nothing defines, whose address
         // is 0.

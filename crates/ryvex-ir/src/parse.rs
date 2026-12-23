@@ -495,6 +495,12 @@ impl Parser {
             }
         }
         f.strict_float = self.eat_word("strictfp");
+        if self.eat_word("align") {
+            f.code_align = self.u32()?;
+            if !f.code_align.is_power_of_two() {
+                return self.err(format!("the alignment of a function is a power of two, not {}", f.code_align));
+            }
+        }
         f.section = self.section(&f.name)?;
         f.extra_rets = extra_rets;
         f.sret = sret;

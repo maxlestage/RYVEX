@@ -414,7 +414,7 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         *fused |= again;
     }
     for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
+        let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
@@ -504,7 +504,7 @@ pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn
         {
             mark_read(&mut marks, &l.out, c);
         }
-        marks.mark(&l.out, Origin::Term(b));
+        marks.mark(&l.out, p.end(b));
         l.term(b);
         p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();

@@ -440,6 +440,7 @@ mod tests {
             code: vec![0x90; len],
             relocs: vec![],
             align: 16,
+            thumb: false,
         }
     }
 

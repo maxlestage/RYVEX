@@ -1960,6 +1960,16 @@ define weak_odr i32 @function(i32 %x) comdat {
 }
 
 #[test]
+fn the_alignment_of_a_function() {
+    let m = imported(
+        "define dso_local i32 @f() #0 align 64 {\n  ret i32 1\n}\n\ndefine i32 @g() {\n  ret i32 2\n}\n\n\
+         attributes #0 = { noinline }\n",
+    );
+    let align = |name: &str| m.function(name).unwrap().code_align;
+    assert_eq!((align("f"), align("g")), (64, 0));
+}
+
+#[test]
 fn linkages_aliases_sections_and_symbols_that_may_be_absent() {
     use ryvex_ir::Linkage;
     let text = r#"

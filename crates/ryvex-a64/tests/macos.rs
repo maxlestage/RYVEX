@@ -146,7 +146,7 @@ fn import_clang(file: &[u8]) -> Object {
                     CodeReloc { offset: r.address - at as u32, kind: RelocKind::A64Call26, symbol, addend: 0 }
                 })
                 .collect();
-            CompiledFunction { name, linkage, code, relocs, align: 4 }
+            CompiledFunction { name, linkage, code, relocs, align: 4, thumb: false }
         })
         .collect();
     Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![], symbols: Default::default() }

@@ -656,6 +656,7 @@ mod tests {
                 .map(|(i, (kind, s))| CodeReloc { offset: 4 * i as u32, kind: *kind, symbol: s.to_string(), addend: 0 })
                 .collect(),
             align: 4,
+            thumb: false,
         }
     }
 

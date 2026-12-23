@@ -109,7 +109,7 @@ fn compile_function_unwind(
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
     let f = &*ryvex_codegen::prepare::split_wide(f, "AArch64")?;
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::with_tables(f);
     let mut lowered = lower::lower(&prepared, conv);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::AddrSym { dst, sym } = inst
@@ -216,8 +216,14 @@ fn compile_function_unwind(
         }
         unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
     }
-    let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    let compiled = CompiledFunction {
+        name: f.name.clone(),
+        linkage: f.linkage,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 16,
+        thumb: false,
+    };
     Ok((compiled, unwind))
 }
 
@@ -261,8 +267,12 @@ impl Placement {
             for (b, block) in blocks.iter_mut().enumerate() {
                 skipped[b] = to[b] != b;
                 for inst in &mut block.insts {
-                    if let Inst::B { target } | Inst::BCond { target, .. } | Inst::Cb { target, .. } = inst {
-                        *target = to[*target];
+                    match inst {
+                        Inst::B { target } | Inst::BCond { target, .. } | Inst::Cb { target, .. } => {
+                            *target = to[*target]
+                        }
+                        Inst::TableBr { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                        _ => {}
                     }
                 }
                 for s in &mut block.succs {
@@ -273,6 +283,9 @@ impl Placement {
                     block.succs.clear();
                 }
             }
+        }
+        if current.cold {
+            copy_heads(blocks, &mut skipped);
         }
         let mut cold = if current.cold {
             layout::cold_blocks(
@@ -313,6 +326,34 @@ impl Placement {
         }
         Placement { order, heads, skipped }
     }
+}
+
+/// The heads of loops that end in a table of branches, written again at the
+/// end of each block that jumps to them ([`ryvex_codegen::switches`]). A
+/// head that nothing reaches any more is `skipped`.
+fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], skipped: &mut [bool]) {
+    let table = |b: usize| matches!(blocks[b].insts.last(), Some(Inst::TableBr { .. }));
+    if !(0..blocks.len()).any(table) {
+        return;
+    }
+    let heads = ryvex_codegen::layout::loop_heads(blocks.len(), |b| blocks[b].succs.clone());
+    let once =
+        |i: &Inst| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Svc { .. } | Inst::UnwindTo { .. });
+    let copies = ryvex_codegen::switches::copied_heads(
+        &heads,
+        |b| table(b) && !blocks[b].insts.iter().any(once),
+        |b| blocks[b].insts.len(),
+        |b| match blocks[b].insts.last() {
+            Some(Inst::B { target }) if !skipped[b] => Some(*target),
+            _ => None,
+        },
+    );
+    ryvex_codegen::switches::copy_heads(
+        blocks,
+        &copies,
+        skipped,
+        |i, b| matches!(i, Inst::BCond { target, .. } | Inst::Cb { target, .. } | Inst::B { target } if *target == b),
+    );
 }
 
 /// Writes the code of a function: what `prologue` writes, then its blocks
@@ -435,6 +476,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
         code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
         relocs: vec![CodeReloc { offset: call_at, kind: RelocKind::A64Call26, symbol: "main".into(), addend: 0 }],
         align: 16,
+        thumb: false,
     }
 }
 

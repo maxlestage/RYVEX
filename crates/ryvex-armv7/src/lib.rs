@@ -475,7 +475,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     // A function of Thumb code is aligned to 2 bytes, those of A32 to 4.
     let align = if thumb { 2 } else { 4 };
     let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align };
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align, thumb };
     Ok((compiled, unwind))
 }
 
@@ -901,7 +901,7 @@ fn tls_access_v7(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> 
         ),
     };
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4, thumb: false }
 }
 
 /// [`tls_access`] before ARMv7, as clang writes it there: the thread pointer
@@ -960,7 +960,7 @@ fn tls_access_v6(
         CodeReloc { offset: word_at, kind: RelocKind::ArmTlsLe32, symbol: symbol.into(), addend: 0 }
     });
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4, thumb: false }
 }
 
 /// [`tls_access`] in Thumb-2: the word after the code is read from the
@@ -1018,7 +1018,7 @@ pub fn tls_access_thumb(name: &str, symbol: &str, model: ryvex_codegen::tls::Mod
         }
     };
     asm.word(0);
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code: asm.code, relocs, align: 2 }
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code: asm.code, relocs, align: 2, thumb: true }
 }
 
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
@@ -1077,6 +1077,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
             addend: -8,
         }],
         align: 4,
+        thumb: false,
     }
 }
 

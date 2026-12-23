@@ -125,6 +125,7 @@ impl ModuleCx<'_> {
                 code: helper_code(h, size),
                 relocs: vec![],
                 align: 16,
+                thumb: false,
             });
         }
         name

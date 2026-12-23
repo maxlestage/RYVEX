@@ -172,6 +172,7 @@ fn probe_object(arch: Arch) -> Result<Vec<u8>> {
         code,
         relocs: vec![],
         align: 16,
+        thumb: false,
     };
     macho::write_object(&crate::Object {
         arch,
@@ -242,6 +243,7 @@ mod tests {
             code: vec![0x00, 0x00, 0x00, 0x94, 0xc0, 0x03, 0x5f, 0xd6],
             relocs: vec![CodeReloc { offset: 0, kind: RelocKind::A64Call26, symbol: callee.into(), addend: 0 }],
             align: 16,
+            thumb: false,
         };
         let object = |f| {
             macho::write_object(&Object {

@@ -66,6 +66,7 @@ pub mod runtime;
 pub mod s390x_quad;
 pub mod srcmap;
 pub mod stack_protector;
+pub mod switches;
 pub mod sysv;
 pub mod threads;
 pub mod thumb;
@@ -1162,15 +1163,20 @@ pub struct CompiledFunction {
     pub linkage: Linkage,
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
+    /// The alignment of the code in memory: that of the backend, or more
+    /// when the function asks for it ([`CompiledFunction::aligned_as`]).
     pub align: u32,
+    /// Whether the code is in the Thumb-2 instruction set of ARMv7
+    /// ([`thumb`]); that of the other functions of ARMv7 is in A32.
+    pub thumb: bool,
 }
 
 impl CompiledFunction {
-    /// Whether the code is in the Thumb-2 instruction set of ARMv7
-    /// ([`thumb`]): such a function is aligned to 2 bytes, one of A32 code
-    /// to 4, as their instructions are.
-    pub fn is_thumb(&self, arch: Arch) -> bool {
-        arch == Arch::Armv7 && self.align == 2
+    /// Aligns the code as the function it was compiled from asks
+    /// ([`ryvex_ir::Function::code_align`]), never below the alignment of
+    /// the backend.
+    pub fn aligned_as(&mut self, f: &ryvex_ir::Function) {
+        self.align = self.align.max(f.code_align);
     }
 }
 
@@ -1217,14 +1223,24 @@ impl Symbols {
 
 impl Object {
     /// The object of a module, once compiled: its code and its data as the
-    /// backend gives them, its weak symbols and its aliases.
+    /// backend gives them, the functions that ask for an alignment so
+    /// aligned, its weak symbols and its aliases.
     pub fn of(
         module: &ryvex_ir::Module,
         arch: Arch,
         os: Os,
-        functions: Vec<CompiledFunction>,
+        mut functions: Vec<CompiledFunction>,
         data: Vec<Data>,
     ) -> Object {
+        let asking = module.functions.iter().filter(|f| f.code_align != 0).map(|f| (f.name.as_str(), f));
+        let asking: std::collections::HashMap<&str, &ryvex_ir::Function> = asking.collect();
+        if !asking.is_empty() {
+            for code in &mut functions {
+                if let Some(f) = asking.get(code.name.as_str()) {
+                    code.aligned_as(f);
+                }
+            }
+        }
         Object { arch, os, functions, data, symbols: Symbols::of(module) }
     }
 

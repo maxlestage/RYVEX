@@ -141,7 +141,7 @@ fn compile_function_unwind(
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 (System V)", 0)?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::with_tables(f);
     let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
@@ -294,7 +294,7 @@ fn compile_function_unwind(
         unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
     }
     let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
-    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align };
+    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align, thumb: false };
     Ok((compiled, unwind))
 }
 
@@ -358,8 +358,10 @@ impl Placement {
             for (b, block) in blocks.iter_mut().enumerate() {
                 skipped[b] = to[b] != b;
                 for inst in &mut block.insts {
-                    if let Inst::Jmp { target } | Inst::Jcc { target, .. } = inst {
-                        *target = to[*target];
+                    match inst {
+                        Inst::Jmp { target } | Inst::Jcc { target, .. } => *target = to[*target],
+                        Inst::TableJmp { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                        _ => {}
                     }
                 }
                 for s in &mut block.succs {
@@ -370,6 +372,10 @@ impl Placement {
                     block.succs.clear();
                 }
             }
+        }
+        let mut heads = if current.loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
+        if current.cold && current.loops {
+            copy_heads(blocks, &heads, &mut skipped);
         }
         let mut cold = if current.cold {
             layout::cold_blocks(
@@ -385,7 +391,6 @@ impl Placement {
             *cold |= skipped;
         }
         let order = layout::hot_first(&cold);
-        let mut heads = if current.loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
         for (head, cold) in heads.iter_mut().zip(&cold) {
             *head &= !cold;
         }
@@ -407,6 +412,35 @@ impl Placement {
     fn align(&self) -> u32 {
         if self.branches { 32 } else { 16 }
     }
+}
+
+/// The heads of loops that end in a table of jumps, written again at the end
+/// of each block that jumps to them ([`ryvex_codegen::switches`]). A head
+/// that nothing reaches any more is `skipped`.
+fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], heads: &[bool], skipped: &mut [bool]) {
+    let copies = ryvex_codegen::switches::copied_heads(
+        heads,
+        |b| {
+            matches!(blocks[b].insts.last(), Some(Inst::TableJmp { .. }))
+                && !blocks[b].insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } | Inst::UnwindTo { .. }
+                    )
+                })
+        },
+        |b| blocks[b].insts.len(),
+        |b| match blocks[b].insts.last() {
+            Some(Inst::Jmp { target }) if !skipped[b] => Some(*target),
+            _ => None,
+        },
+    );
+    ryvex_codegen::switches::copy_heads(
+        blocks,
+        &copies,
+        skipped,
+        |i, b| matches!(i, Inst::Jcc { target, .. } | Inst::Jmp { target } if *target == b),
+    );
 }
 
 /// Writes the code of a function: what `prologue` writes, then its blocks
@@ -565,6 +599,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
             addend: -4,
         }],
         align: 16,
+        thumb: false,
     }
 }
 

@@ -123,6 +123,7 @@ fn object(arch: Arch, high: RelocKind, low: RelocKind) -> Object {
                 reloc(16, low, "elsewhere"),
             ],
             align: 4,
+            thumb: false,
         }],
         data: vec![data("plain", vec![1; 8]), data("counter", vec![2; 16])],
         symbols: Default::default(),
@@ -288,6 +289,7 @@ fn thread_locals_by_their_sections() {
                 reloc(26, RelocKind::Call32, "plain_function", -4),
             ],
             align: 16,
+            thumb: false,
         }],
         data: vec![data("plain", vec![0; 4], 0), seven, zero, data("zeros", vec![], 64)],
         symbols: Default::default(),
@@ -359,7 +361,14 @@ fn the_relocations_of_each_model() {
                 CodeReloc { offset: 4 * i as u32, kind, symbol: "v".into(), addend }
             })
             .collect();
-        let f = CompiledFunction { name: "f".into(), linkage: Linkage::Local, code: vec![0; 32], relocs, align: 4 };
+        let f = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Local,
+            code: vec![0; 32],
+            relocs,
+            align: 4,
+            thumb: false,
+        };
         let bytes = write_object(&Object {
             arch,
             os: Os::Linux,

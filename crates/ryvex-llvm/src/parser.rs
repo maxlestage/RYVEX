@@ -940,6 +940,7 @@ impl Parser {
         let mut blocks = vec![];
         let mut personality = None;
         let mut section = None;
+        let mut code_align = 0;
         let (mut attr_groups, mut string_attrs, mut attr_words) = (vec![], vec![], vec![]);
         if define {
             // Function attributes, section, comdat, personality... up to `{`.
@@ -950,6 +951,12 @@ impl Parser {
                     Some(Tok::Ident(w)) => {
                         if let ("section", Some(Tok::Str(s))) = (w.as_str(), self.peek_at(1)) {
                             section = Some(String::from_utf8_lossy(s).into_owned());
+                        }
+                        if let ("align", Some(Tok::Int(n))) = (w.as_str(), self.peek_at(1)) {
+                            code_align = match n.parse::<u32>() {
+                                Ok(n) if n.is_power_of_two() => n,
+                                _ => return self.err(format!("@{name}: the alignment {n} is not supported")),
+                            };
                         }
                         attr_words.push(w.clone())
                     }
@@ -992,6 +999,7 @@ impl Parser {
             string_attrs,
             attr_words,
             section,
+            code_align,
             hidden,
         });
         Ok(())

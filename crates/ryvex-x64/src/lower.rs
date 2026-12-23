@@ -13,7 +13,8 @@ use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
-use ryvex_codegen::srcmap::{Marks, Origin};
+use ryvex_codegen::srcmap::Origin;
+use ryvex_codegen::switches;
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, Lane, SysOp, Term, Type, UnOp, Value};
 use std::collections::HashMap;
 
@@ -268,6 +269,8 @@ struct Lower<'a> {
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
     slot_values: Vec<Value>,
+    /// The number of tables of jumps ([`Inst::TableJmp`]).
+    tables: usize,
     out: Vec<Inst>,
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
@@ -572,6 +575,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         vregs: vec![None; f.insts.len()],
         slots: vec![],
         slot_values: vec![],
+        tables: 0,
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
@@ -623,7 +627,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         }
     }
     for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
+        let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
@@ -845,7 +849,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, Origin::Term(b));
+        marks.mark(&l.out, p.end(b));
         l.term(b);
         p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
@@ -2501,6 +2505,37 @@ impl Lower<'_> {
         }
     }
 
+    /// A jump by a table ([`ryvex_codegen::switches`]) to the block of the
+    /// value `r`, or to `default`: the distance of the value from the start
+    /// of the table, as an integer without a sign, is below the length of
+    /// the table for the values in it only.
+    fn jump_table(&mut self, s: Size, r: Reg, table: &switches::Table, default: Block) {
+        let index = self.tmp(Class::Int);
+        // Of 32 bits, the copy clears the high half.
+        self.e(Inst::Mov { s, dst: index, src: r });
+        let low = if s == Size::D { table.low as u32 as i32 as i64 } else { table.low as i64 };
+        if let Ok(imm) = i32::try_from(low) {
+            if imm != 0 {
+                self.e(Inst::AluImm { op: Alu::Sub, s, dst: index, imm });
+            }
+        } else {
+            let tmp = self.tmp(Class::Int);
+            self.e(Inst::MovImm { dst: tmp, imm: table.low });
+            self.e(Inst::Alu { op: Alu::Sub, s, dst: index, src: tmp });
+        }
+        self.e(Inst::CmpImm { s, a: index, imm: table.blocks.len() as i32 - 1 });
+        let target = self.block_index(default);
+        self.e(Inst::Jcc { cc: Cc::A, target });
+        let (base, to) = (self.tmp(Class::Int), self.tmp(Class::Int));
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        self.e(Inst::TableAddr { dst: base, table: number });
+        self.e(Inst::TableLoad { dst: to, base, index });
+        self.e(Inst::Alu { op: Alu::Add, s: Size::Q, dst: to, src: base });
+        self.e(Inst::TableJmp { to, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -2602,6 +2637,9 @@ impl Lower<'_> {
                 let t = self.ty(x);
                 let s = op_size(t);
                 let r = self.reg(x);
+                if let Some(table) = switches::table(&cases, default) {
+                    return self.jump_table(s, r, &table, default);
+                }
                 for (k, to) in cases {
                     match i32::try_from(k as i64)
                         .ok()

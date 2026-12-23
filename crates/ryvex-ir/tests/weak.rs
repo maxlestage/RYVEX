@@ -13,7 +13,7 @@ weak alias @other = @f
 weak data mut @w align 4 = \"\\x05\\x00\\x00\\x00\"
 once data @table align 4 = \"\\x01\\x00\\x00\\x00\\x02\\x00\\x00\\x00\"
 
-once fn @f() -> i32 section \".text.special\" {
+once fn @f() -> i32 align 64 section \".text.special\" {
 b0:
   v0:i32 = iconst 7
   ret v0
@@ -70,10 +70,30 @@ fn the_text_and_the_binary_formats_keep_them() {
         use Linkage::*;
         [Weak, Once, Once, Weak, Export]
     });
-    assert_eq!(m.function("f").unwrap().section.as_deref(), Some(".text.special"));
+    let f = m.function("f").unwrap();
+    assert_eq!((f.section.as_deref(), f.code_align), (Some(".text.special"), 64));
+    assert_eq!(m.function("given").unwrap().code_align, 0);
     let text = m.to_string();
     assert_eq!(parse::module(&text).unwrap(), m, "{text}");
     assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+}
+
+/// The alignment of a function is a power of two, in the text and in the
+/// module.
+#[test]
+fn a_function_is_aligned_to_a_power_of_two() {
+    let bad = parse::module(&MODULE.replace("align 64", "align 48")).unwrap_err();
+    assert!(bad.message.contains("a power of two, not 48"), "{bad}");
+    let mut m = module();
+    // The interpreter gives such addresses too.
+    let print = "\n\nexport fn @low() -> i32 {\nb0:\n  v0:ptr = addr @f\n  v1:i32 = trunc v0\n  v2:i32 = iconst 63\n  v3:i32 = and v1, v2\n  ret v3\n}\n";
+    let text = format!("fn @first() {{\nb0:\n  ret\n}}\n\n{MODULE}{print}");
+    for pointer_bytes in [8, 4] {
+        let layout = DataLayout { pointer_bytes, ..DataLayout::from(ByteOrder::Little) };
+        assert_eq!(interp::run_in(layout, &parse::module(&text).unwrap(), "low", &[], 100).unwrap().code, 0);
+    }
+    m.functions[0].code_align = 3;
+    assert!(verify::module(&m).unwrap_err().message.contains("a power of two, not 3"));
 }
 
 #[test]

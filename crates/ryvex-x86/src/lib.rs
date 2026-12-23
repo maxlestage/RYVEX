@@ -356,8 +356,14 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     unwind.calls = std::mem::take(&mut asm.calls);
     unwind.finish(asm.code.len());
     unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
-    let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    let compiled = CompiledFunction {
+        name: f.name.clone(),
+        linkage: f.linkage,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 16,
+        thumb: false,
+    };
     Ok((compiled, unwind))
 }
 
@@ -471,7 +477,7 @@ pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) ->
             (c, relocs)
         }
     };
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 16 }
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 16, thumb: false }
 }
 
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
@@ -491,6 +497,7 @@ pub fn stack_guard() -> CompiledFunction {
         code: vec![0x65, 0xa1, 0x14, 0, 0, 0, 0xc3],
         relocs: vec![],
         align: 16,
+        thumb: false,
     }
 }
 
@@ -525,6 +532,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
             addend: -4,
         }],
         align: 16,
+        thumb: false,
     }
 }
 

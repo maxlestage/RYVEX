@@ -344,6 +344,7 @@ fn compile(
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
+                    thumb: false,
                 };
                 return Ok((compiled, unwind));
             }
@@ -422,7 +423,14 @@ pub fn start_in(order: ByteOrder, main_returns: bool) -> CompiledFunction {
     asm.li(V0, 5205); // exit_group
     asm.word(SYSCALL);
     asm.word(BREAK);
-    CompiledFunction { name: START.into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 4 }
+    CompiledFunction {
+        name: START.into(),
+        linkage: Linkage::Export,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 4,
+        thumb: false,
+    }
 }
 
 /// Compiles a module that defines `main` into a static Linux executable,

@@ -69,6 +69,7 @@ fn object(arch: Arch) -> (Object, usize) {
         code,
         relocs: vec![],
         align: 16,
+        thumb: false,
     };
     let functions = vec![function("main", main), function("framed", framed)];
     let data = macho_unwind::tables(arch, &functions, &u).unwrap();

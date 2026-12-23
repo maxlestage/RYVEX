@@ -540,8 +540,14 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         section: None,
         relocs,
     };
-    let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    let compiled = CompiledFunction {
+        name: f.name.clone(),
+        linkage: f.linkage,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 16,
+        thumb: false,
+    };
     Ok((compiled, info))
 }
 

@@ -820,6 +820,7 @@ mod tests {
             code,
             relocs,
             align: 16,
+            thumb: false,
         };
         Object {
             arch: Arch::X86_64,
@@ -1060,6 +1061,7 @@ mod tests {
             code: vec![0xe8; 5 * n as usize],
             relocs,
             align: 16,
+            thumb: false,
         };
         let obj = Object {
             arch: Arch::X86_64,
@@ -1092,6 +1094,7 @@ mod tests {
                 reloc(8, RelocKind::A64Call26, 0),
             ],
             align: 4,
+            thumb: false,
         };
         let obj = Object {
             arch: Arch::Aarch64,

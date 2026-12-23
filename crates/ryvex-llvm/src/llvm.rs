@@ -388,6 +388,8 @@ pub struct Function {
     pub string_attrs: Vec<(String, String)>,
     /// `section "name"`, of a definition.
     pub section: Option<String>,
+    /// `align N`, of a definition: 0 without it.
+    pub code_align: u32,
     /// `hidden`: no other program or shared library sees the symbol.
     pub hidden: bool,
     /// The words written after the parameters of a definition (`noinline`,

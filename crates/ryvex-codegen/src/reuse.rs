@@ -197,9 +197,9 @@ impl<'m> Reuse<'m> {
         let realign = crate::realign::key();
         let realign: &[&[u8]] = if realign.is_empty() { &[] } else { &[b"realign", &realign] };
         // Thumb-2 for ARMv7: nothing for A32, whose keys stay those of
-        // before.
+        // before. The code is kept with its mark ([`encode_parts`]).
         let thumb = crate::thumb::key();
-        let thumb: &[&[u8]] = if thumb.is_empty() { &[] } else { &[b"isa", &thumb] };
+        let thumb: &[&[u8]] = if thumb.is_empty() { &[] } else { &[b"isa marked", &thumb] };
         // The version of 32-bit ARM and its floats: nothing for ARMv7-A
         // with VFP and the hard-float convention, whose keys stay those of
         // before.
@@ -387,7 +387,8 @@ fn encode_parts(code: &CompiledFunction, unwind: Option<&Unwind>, data: Option<&
     w.str(&code.name);
     binary::write_linkage(&mut w, code.linkage);
     w.raw(&code.code);
-    w.uint(code.align as u64);
+    // The same bytes as before for the code that is not Thumb.
+    w.uint(code.align as u64 | u64::from(code.thumb) << 32);
     w.uint(code.relocs.len() as u64);
     for r in &code.relocs {
         w.uint(r.offset as u64);
@@ -452,7 +453,8 @@ pub fn decode_extra(bytes: &[u8]) -> Result<(CompiledFunction, Extra)> {
     let name = r.str()?;
     let linkage = binary::read_linkage(r)?;
     let code = r.raw()?.to_vec();
-    let align = u32_of(r)?;
+    let align = r.uint()?;
+    let (align, thumb) = (align as u32, align >> 32 != 0);
     let n = r.count()?;
     let mut relocs = Vec::with_capacity(n);
     for _ in 0..n {
@@ -460,7 +462,7 @@ pub fn decode_extra(bytes: &[u8]) -> Result<(CompiledFunction, Extra)> {
         let kind = *RelocKind::ALL.get(r.u8()? as usize).ok_or_else(bad)?;
         relocs.push(crate::CodeReloc { offset, kind, symbol: r.str()?, addend: r.int()? });
     }
-    let function = CompiledFunction { name, linkage, code, relocs, align };
+    let function = CompiledFunction { name, linkage, code, relocs, align, thumb };
     let extra = match r.u8()? {
         0 => Extra::None,
         2 => Extra::Data(binary::read_data(r)?),
@@ -517,6 +519,7 @@ mod tests {
                 CodeReloc { offset: 3, kind: RelocKind::SparcL44, symbol: "d".into(), addend: 1 << 40 },
             ],
             align: 16,
+            thumb: false,
         };
         let unwind = Unwind {
             cfi: vec![(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(6, 16)), (4, Cfi::DefCfa(7, 8)), (5, Cfi::Restore)],
@@ -530,6 +533,8 @@ mod tests {
             types: vec![None, Some("_ZTIi".into())],
         };
         assert_eq!(decode(&encode(&code, Some(&unwind))).unwrap(), (code.clone(), Some(unwind)));
+        let thumb = CompiledFunction { align: 2, thumb: true, ..code.clone() };
+        assert_eq!(decode(&encode(&thumb, None)).unwrap(), (thumb, None));
         assert_eq!(decode(&encode(&code, None)).unwrap(), (code.clone(), None));
         let bytes = encode(&code, None);
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());

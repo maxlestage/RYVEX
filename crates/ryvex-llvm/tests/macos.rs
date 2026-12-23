@@ -139,7 +139,7 @@ fn from_clang(file: &[u8]) -> Object {
             relocs.push(CodeReloc { offset, kind, symbol, addend: 0 });
         }
         let linkage = if s.is_external() { Linkage::Export } else { Linkage::Local };
-        functions.push(CompiledFunction { name, linkage, code, relocs, align: 4 });
+        functions.push(CompiledFunction { name, linkage, code, relocs, align: 4, thumb: false });
     }
     let mut data = vec![];
     if let Some(index) = info.sections.iter().position(|s| s.name == "__const" && s.segment == "__TEXT") {

@@ -246,6 +246,7 @@ fn compile(
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 8,
+                    thumb: false,
                 };
                 return Ok((compiled, unwind));
             }
@@ -307,7 +308,14 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     }
     asm.svc(248); // exit_group
     asm.emit(&Inst::Trap, &NO_FRAME, None);
-    CompiledFunction { name: "_start".into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 8 }
+    CompiledFunction {
+        name: "_start".into(),
+        linkage: Linkage::Export,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 8,
+        thumb: false,
+    }
 }
 
 const NO_FRAME: Frame = Frame {

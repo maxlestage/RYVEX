@@ -19,7 +19,7 @@ use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result, tls};
 use ryvex_ir::Linkage;
 
 fn function(name: &str, code: Vec<u8>) -> CompiledFunction {
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs: vec![], align: 16 }
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs: vec![], align: 16, thumb: false }
 }
 
 /// A function `name() -> ptr` that gives the address, in the running thread,

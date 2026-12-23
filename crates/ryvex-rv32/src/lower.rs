@@ -32,7 +32,7 @@ use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::int64::Helper;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
-use ryvex_codegen::srcmap::{Marks, Origin};
+use ryvex_codegen::srcmap::Origin;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 use ryvex_rv64::inst::*;
 
@@ -199,7 +199,7 @@ pub fn lower(p: &Prepared) -> Lowered {
         scratch: None,
     };
     for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
+        let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
@@ -226,7 +226,7 @@ pub fn lower(p: &Prepared) -> Lowered {
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, Origin::Term(b));
+        marks.mark(&l.out, p.end(b));
         l.term(b);
         p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();

@@ -557,7 +557,9 @@ impl HotJit {
         for (i, _) in &compile {
             let mut f = optimized.functions[*i].clone();
             ryvex_opt::optimize_function_for(&mut f, self.level, layout);
-            code.push(isa.compile_function(&f, &|n| defined.contains(n), &callees)?);
+            let mut compiled = isa.compile_function(&f, &|n| defined.contains(n), &callees)?;
+            compiled.aligned_as(&f);
+            code.push(compiled);
         }
         // The functions of the backend this code calls, in its own chunk
         // (where a call of short reach finds them), after the others.
@@ -604,6 +606,7 @@ impl HotJit {
         let mut code_len = 0usize;
         let mut func_at = vec![];
         for f in &code {
+            crate::check_align(f)?;
             code_len = code_len.next_multiple_of(f.align.max(1) as usize);
             func_at.push(code_len);
             code_len += f.code.len();

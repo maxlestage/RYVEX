@@ -6,9 +6,11 @@
 //! its copies may be made before the branch of the block it leaves (see
 //! [`latch_copies`]): the loop then branches back to its head itself, with no
 //! block that only jumps. Blocks are laid out in reverse postorder, without
-//! the unreachable ones.
+//! the unreachable ones. A switch of many cases is first cut in smaller ones
+//! ([`crate::switches`]).
 
 use crate::regalloc::{EarlyCopies, Reg};
+use crate::srcmap::{Marks, Origin};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
 
@@ -27,14 +29,37 @@ pub struct Prepared {
     /// copies before that branch, if one does (see [`latch_copies`]): the
     /// copies of [`Prepared::phi_moves`], made as those of a jump are.
     pub latch: Vec<Option<Block>>,
+    /// The backend has tables of jumps ([`Prepared::with_tables`]).
+    pub tables: bool,
+    /// The blocks added to search the cases of a switch, each with the block
+    /// that ends by it.
+    cut: Vec<(Block, Block)>,
     /// The phis whose copies are made, until the end of the block being
     /// lowered: none may be read any more ([`Prepared::read`]).
     written: std::cell::RefCell<Vec<Value>>,
 }
 
 impl Prepared {
+    /// The preparation of the backend of an architecture.
+    pub fn for_arch(f: &Function, arch: crate::Arch) -> Prepared {
+        Prepared::of(f, matches!(arch, crate::Arch::X86_64 | crate::Arch::Aarch64))
+    }
+
+    /// For a backend that compares the cases of a switch one after the
+    /// other.
     pub fn new(f: &Function) -> Prepared {
+        Prepared::of(f, false)
+    }
+
+    /// For a backend that has tables of jumps: it is left the switches of
+    /// [`crate::switches::table`].
+    pub fn with_tables(f: &Function) -> Prepared {
+        Prepared::of(f, true)
+    }
+
+    fn of(f: &Function, tables: bool) -> Prepared {
         let mut func = f.clone();
+        let cut = crate::switches::split(&mut func, tables);
         let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
         split_phi_edges(&mut func, &latch);
         let mut latch = latch;
@@ -42,7 +67,7 @@ impl Prepared {
         let cfg = Cfg::new(&func);
         let order = cfg.rpo.clone();
         let uses = func.use_counts();
-        Prepared { func, cfg, order, uses, latch, written: Default::default() }
+        Prepared { func, cfg, order, uses, latch, tables, cut, written: Default::default() }
     }
 
     /// Says that the copies of the phis of `to` on the edge from `b` are
@@ -77,6 +102,21 @@ impl Prepared {
     pub fn read(&self, v: Value) {
         let written = self.written.borrow().contains(&v);
         assert!(!written, "{}: v{} is read after the copies of its loop", self.func.name, v.0);
+    }
+
+    /// Where the code of the end of `b` comes from: the end of the block of
+    /// the function given, whose switch a block added may search.
+    pub fn end(&self, b: Block) -> Origin {
+        Origin::Term(self.cut.iter().find(|c| c.0 == b).map_or(b, |c| c.1))
+    }
+
+    /// The marks of the code of `b`, which start with the block itself, or
+    /// with the end of the one whose switch it searches.
+    pub fn marks(&self, b: Block) -> Marks {
+        match self.end(b) {
+            Origin::Term(from) if from != b => Marks(vec![(0, Origin::Term(from))]),
+            _ => Marks::of(b),
+        }
     }
 
     /// The copies an edge implies: for each phi of `to`, (phi, value from `from`).

@@ -5,6 +5,7 @@ use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, Error, RelocKind};
+use std::collections::BTreeMap;
 
 // General registers x0 to x30 as 0 to 30; 31 is the stack pointer or the zero
 // register, as the instruction reads it. SIMD and float registers v0 to v31
@@ -495,6 +496,27 @@ pub enum Inst {
         cond: Cond,
         target: usize,
     },
+    /// `adr`: the address of a table of branches, after the code of the
+    /// function ([`Asm::finish`]): for each value the distance of its block
+    /// from the table, 4 bytes. Beyond 1 MiB, which `adr` does not reach,
+    /// two `add`s after it, for 16 MiB.
+    TableAddr {
+        dst: Reg,
+        table: usize,
+    },
+    /// `ldrsw dst, [base, index, lsl #2]`: a distance of the table.
+    TableLoad {
+        dst: Reg,
+        base: Reg,
+        index: Reg,
+    },
+    /// `br to`: to one of the blocks `targets` of the table, in the order of
+    /// its values.
+    TableBr {
+        to: Reg,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     /// `cbz` / `cbnz`; with a bit, `tbz` / `tbnz`, which test it alone
     /// (and reach ±32 KiB only).
     Cb {
@@ -747,6 +769,7 @@ impl MachInst for Inst {
             | Inst::LoadFrame { dst, .. }
             | Inst::LoadArg { dst, .. }
             | Inst::AddrSym { dst, .. }
+            | Inst::TableAddr { dst, .. }
             | Inst::LoadFrameV { dst, .. }
             | Inst::VSplatBit { dst, .. }
             | Inst::FMovImm { dst, .. }
@@ -822,6 +845,12 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::TableLoad { dst, base, index } => {
+                f(base, Use);
+                f(index, Use);
+                f(dst, Def)
+            }
+            Inst::TableBr { to, .. } => f(to, Use),
             Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::UnwindTo { .. } | Inst::Merged => {}
             Inst::Landing => {
                 f(&mut Reg::phys(X0), Def);
@@ -1195,6 +1224,10 @@ pub struct Asm {
     pub long: Vec<bool>,
     /// The conditional branches written so far.
     conds: usize,
+    /// The tables of branches, by number, written after the code: the blocks
+    /// of each, and the addresses to patch with its place.
+    tables: BTreeMap<usize, std::sync::Arc<[usize]>>,
+    table_refs: Vec<TableRef>,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -1215,6 +1248,8 @@ impl Asm {
             fixups: vec![],
             long: vec![],
             conds: 0,
+            tables: BTreeMap::new(),
+            table_refs: vec![],
             unwind: Unwind::default(),
         }
     }
@@ -1312,6 +1347,12 @@ impl Asm {
     fn branch(&mut self, word: u32, target: usize, cond: Option<usize>, tb: bool) {
         self.fixups.push(Fixup { at: self.code.len(), block: target, cond, tb });
         self.w(word);
+    }
+
+    /// Sets bits of the instruction at `at`.
+    fn patch(&mut self, at: usize, bits: u32) {
+        let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes")) | bits;
+        self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
     }
 
     /// A conditional branch, `word`, to `target`; or, if it is one of
@@ -1571,6 +1612,24 @@ impl Asm {
                     self.branch(0x1400_0000, *target, None, false)
                 }
             }
+            Inst::TableAddr { dst, table } => {
+                let k = self.conds;
+                self.conds += 1;
+                let long = self.long.get(k).copied().unwrap_or(false);
+                self.table_refs.push(TableRef { at: self.code.len(), table: *table, branch: k, long });
+                self.w(0x1000_0000 | gpr(*dst));
+                if long {
+                    self.w(add_imm(true, false, gpr(*dst), gpr(*dst), 0, true));
+                    self.w(add_imm(true, false, gpr(*dst), gpr(*dst), 0, false));
+                }
+            }
+            Inst::TableLoad { dst, base, index } => {
+                self.w(0xb8a0_7800 | gpr(*index) << 16 | gpr(*base) << 5 | gpr(*dst))
+            }
+            Inst::TableBr { to, table, targets } => {
+                self.w(0xd61f_0000 | gpr(*to) << 5);
+                self.tables.entry(*table).or_insert_with(|| targets.clone());
+            }
             Inst::BCond { cond, target } => {
                 self.cond_branch(0x5400_0000 | *cond as u32, 0x5400_0000 | cond.invert() as u32, *target, false)
             }
@@ -1650,11 +1709,22 @@ impl Asm {
     /// the function to be written again, with that branch long too, and
     /// patches nothing. A `b` reaches ±128 MiB: a function as large is
     /// refused.
+    /// The tables of branches are written after the code.
     pub fn finish(&mut self) -> std::result::Result<(), Far> {
         let rel = |f: &Fixup| (self.block_at[f.block] as i64 - f.at as i64) >> 2;
         let reach = |f: &Fixup| if f.tb { 1 << 13 } else { 1 << 18 };
-        let far: Vec<usize> =
+        let mut far: Vec<usize> =
             (self.fixups.iter()).filter_map(|f| f.cond.filter(|_| !(-reach(f)..reach(f)).contains(&rel(f)))).collect();
+        // Where the tables go, one after the other.
+        let mut end = self.code.len();
+        let tables: BTreeMap<usize, usize> = (self.tables.iter())
+            .map(|(&number, blocks)| {
+                let start = end;
+                end += 4 * blocks.len();
+                (number, start)
+            })
+            .collect();
+        far.extend(self.table_refs.iter().filter(|r| !r.long && tables[&r.table] - r.at >= 1 << 20).map(|r| r.branch));
         if !far.is_empty() {
             let mut long = self.long.clone();
             long.resize(self.conds, false);
@@ -1666,6 +1736,9 @@ impl Asm {
         if self.fixups.iter().any(|f| !(-(1 << 25)..1 << 25).contains(&rel(f))) {
             return Err(Far::Function);
         }
+        if self.table_refs.iter().any(|r| tables[&r.table] - r.at >= 1 << 24) {
+            return Err(Far::Table);
+        }
         for f in &self.fixups {
             let w = u32::from_le_bytes(self.code[f.at..f.at + 4].try_into().expect("4 bytes"));
             let w = match f.cond {
@@ -1675,8 +1748,31 @@ impl Asm {
             };
             self.code[f.at..f.at + 4].copy_from_slice(&w.to_le_bytes());
         }
+        for r in std::mem::take(&mut self.table_refs) {
+            let rel = (tables[&r.table] - r.at) as u32;
+            if r.long {
+                self.patch(r.at + 4, (rel >> 12) << 10);
+                self.patch(r.at + 8, (rel & 0xfff) << 10);
+            } else {
+                self.patch(r.at, (rel & 3) << 29 | (rel >> 2) << 5);
+            }
+        }
+        for (number, blocks) in std::mem::take(&mut self.tables) {
+            for &b in blocks.iter() {
+                self.w((self.block_at[b] as i64 - tables[&number] as i64) as i32 as u32);
+            }
+        }
         Ok(())
     }
+}
+
+/// The address of a table of branches, to patch once it has its place.
+struct TableRef {
+    at: usize,
+    table: usize,
+    /// Its number among the conditional branches, for [`Asm::long`].
+    branch: usize,
+    long: bool,
 }
 
 /// Why [`Asm::finish`] did not patch the branches.
@@ -1687,12 +1783,19 @@ pub enum Far {
     Branches(Vec<bool>),
     /// A `b` does not reach: a function of 128 MiB or more.
     Function,
+    /// The address of a table of branches does not reach: a function of
+    /// 16 MiB or more with one.
+    Table,
 }
 
 impl Far {
     /// The error of a function that no branch reaches across.
     pub fn error(&self, function: &str) -> Error {
-        Error(format!("@{function}: a function of 128 MiB or more, which a branch does not cross"))
+        let why = match self {
+            Far::Table => "16 MiB or more, across which a table of branches is not reached",
+            _ => "128 MiB or more, which a branch does not cross",
+        };
+        Error(format!("@{function}: a function of {why}"))
     }
 }
 
@@ -1863,6 +1966,54 @@ mod tests {
         assert_eq!((word(0), word(1)), (0x5400_0041, 0x1400_0000 | (end - 1)));
         assert_eq!((word(2), word(3)), (0xb500_0043, 0x1400_0000 | (end - 3)));
         assert_eq!(word(4), 0x5400_0000 | Cond::Lt as u32 | (-4i32 as u32 & 0x7_ffff) << 5);
+    }
+
+    /// A table of branches is after the code, each entry the distance of a
+    /// block from the table; its address takes three instructions where
+    /// `adr` does not reach it, and a function that it takes more to cross is
+    /// refused.
+    #[test]
+    fn tables_of_branches() {
+        let frame = Frame::empty();
+        let body = |a: &mut Asm, fill: usize| {
+            let (x1, x2, x3) = (Reg::phys(1), Reg::phys(2), Reg::phys(3));
+            a.emit(&Inst::TableAddr { dst: x2, table: 0 }, &frame, None);
+            a.emit(&Inst::TableLoad { dst: x3, base: x2, index: x1 }, &frame, None);
+            a.emit(&Inst::TableBr { to: x3, table: 0, targets: [0, 1, 0].into() }, &frame, None);
+            a.block_at[1] = a.code.len();
+            for _ in 0..fill {
+                a.w(NOP);
+            }
+        };
+        let word = |a: &Asm, at: usize| u32::from_le_bytes(a.code[at..at + 4].try_into().unwrap());
+        let mut a = Asm::new(2);
+        body(&mut a, 1);
+        a.finish().unwrap();
+        // adr x2, #16; ldrsw x3, [x2, x1, lsl #2]; br x3; nop
+        let code: Vec<u32> = (0..4).map(|i| word(&a, 4 * i)).collect();
+        assert_eq!(code, [0x1000_0082, 0xb8a1_7843, 0xd61f_0060, NOP]);
+        let table: Vec<i32> = (4..7).map(|i| word(&a, 4 * i) as i32).collect();
+        assert_eq!(table, [-16, -4, -16]);
+        assert_eq!(a.code.len(), 28);
+
+        let mut a = Asm::new(2);
+        body(&mut a, 1 << 18);
+        let Err(Far::Branches(long)) = a.finish() else { panic!("a table beyond 1 MiB") };
+        assert_eq!(long, [true]);
+        let mut a = Asm::new(2);
+        a.long = long;
+        body(&mut a, 1 << 18);
+        let table = a.code.len();
+        a.finish().unwrap();
+        // adr x2, #0; add x2, x2, #0x100, lsl #12; add x2, x2, #0x14
+        assert_eq!(table, 0x10_0014);
+        assert_eq!([word(&a, 0), word(&a, 4), word(&a, 8)], [0x1000_0002, 0x9144_0042, 0x9100_5042]);
+        assert_eq!(word(&a, table) as i32, -0x10_0014);
+
+        let mut a = Asm::new(2);
+        a.long = vec![true];
+        body(&mut a, 1 << 22);
+        assert_eq!(a.finish(), Err(Far::Table));
     }
 
     /// The instructions of bitmask immediates, multiplication-additions of

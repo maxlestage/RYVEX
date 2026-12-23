@@ -248,6 +248,7 @@ b3:
         code: [0xd51b_d040u32, 0xd65f_03c0].iter().flat_map(|w| w.to_le_bytes()).collect(),
         relocs: vec![],
         align: 4,
+        thumb: false,
     });
     let thread_locals = ["first".to_string(), "second".to_string()].into();
     let bytes = ryvex_codegen::elf::write_object_with(&obj, &thread_locals).unwrap();

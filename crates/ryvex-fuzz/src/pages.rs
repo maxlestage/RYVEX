@@ -152,5 +152,12 @@ pub fn machine_code(arch: Arch) -> Option<CompiledFunction> {
         ),
         _ => return None,
     };
-    Some(CompiledFunction { name: PROTECT.into(), linkage: Linkage::Export, code, relocs: vec![], align: 16 })
+    Some(CompiledFunction {
+        name: PROTECT.into(),
+        linkage: Linkage::Export,
+        code,
+        relocs: vec![],
+        align: 16,
+        thumb: false,
+    })
 }

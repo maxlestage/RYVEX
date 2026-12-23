@@ -307,6 +307,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
+                    thumb: false,
                 });
             }
             Err(longer) => forms = longer,
@@ -408,6 +409,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
             addend: 0,
         }],
         align: 4,
+        thumb: false,
     }
 }
 

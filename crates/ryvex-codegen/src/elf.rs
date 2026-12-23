@@ -1181,7 +1181,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     // of Thumb code has the bit of Thumb (see `crate::thumb`).
     for f in obj.functions.iter().enumerate() {
         let (i, f) = f;
-        add(&f.name, f.linkage, func_shndx[i], func_at[i] | f.is_thumb(arch) as u64, f.code.len() as u64, 2);
+        add(&f.name, f.linkage, func_shndx[i], func_at[i] | f.thumb as u64, f.code.len() as u64, 2);
     }
     // The mapping symbols of ARM: `$t` where the code of a Thumb function
     // starts, `$a` where that of an A32 one does, `$d` where a word of data
@@ -1194,7 +1194,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     // read as data (or as Thumb).
     if arch == Arch::Armv7 {
         for (i, f) in obj.functions.iter().enumerate() {
-            let code = if f.is_thumb(arch) { "$t" } else { "$a" };
+            let code = if f.thumb { "$t" } else { "$a" };
             add(code, Linkage::Local, func_shndx[i], func_at[i], 0, 0);
             let mut words: Vec<u32> = f.relocs.iter().filter(|r| r.kind.is_word_in_code()).map(|r| r.offset).collect();
             words.sort_unstable();
@@ -1228,7 +1228,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             add(&a.name, a.linkage, data_shndx[i], data_at[i] + a.offset, size, kind);
         } else if let Some(&i) = func_index.get(a.target.as_str()) {
             let f = &obj.functions[i];
-            let value = (func_at[i] + a.offset) | f.is_thumb(arch) as u64;
+            let value = (func_at[i] + a.offset) | f.thumb as u64;
             add(&a.name, a.linkage, func_shndx[i], value, f.code.len() as u64, 2);
         } else {
             return Err(Error(format!("@{}: an alias of @{}, which the object does not define", a.name, a.target)));
@@ -1275,7 +1275,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.is_thumb(arch) || f.linkage.is_weak())
+        .filter(|(_, f)| f.thumb || f.linkage.is_weak())
         .map(|(i, f)| (f.name.as_str(), (func_shndx[i], func_at[i])))
         .collect();
     let names_code = |d: &ryvex_ir::Data, r: &ryvex_ir::Reloc| {
@@ -2188,6 +2188,9 @@ pub fn link_executable_with(
         report.text_before = text_len(&mut (0..funcs.len())) as u64;
         report.text_after = text.len() as u64;
     }
+    if let Some((_, f)) = funcs.iter().find(|(_, f)| u64::from(f.align) > BASE) {
+        return Err(Error(format!("@{}: an alignment of {} bytes is above that of the executable", f.name, f.align)));
+    }
     let page = segment_align(arch);
     // Each segment starts where the one before ends, modulo the page: these
     // ends are aligned as the most aligned data object wants, so that no
@@ -2256,7 +2259,7 @@ pub fn link_executable_with(
     }
     // The address of a function of Thumb code has the bit of Thumb, which
     // calls and pointers keep (see `crate::thumb`).
-    let thumb = |i: usize| funcs[i].1.is_thumb(arch) as u64;
+    let thumb = |i: usize| funcs[i].1.thumb as u64;
     let address = |def: Def| match def {
         Def::Func(i) => plan.home[i].map(|h| func_addr[h] | thumb(h)),
         Def::Data(i) => plan.data[i].then_some(data_addr[i]),
@@ -2348,11 +2351,11 @@ pub fn link_executable_with(
     // where the code of each function starts, `$d` at the words of data in
     // it; local, before the others.
     let mut maps = vec![];
-    if funcs.iter().any(|(_, f)| f.is_thumb(arch)) {
+    if funcs.iter().any(|(_, f)| f.thumb) {
         for &(i, at) in &code_spans {
             let f = funcs[i].1;
             let start = BASE + headers as u64 + at as u64;
-            let code = strtab.add(if f.is_thumb(arch) { "$t" } else { "$a" });
+            let code = strtab.add(if f.thumb { "$t" } else { "$a" });
             let data = strtab.add("$d");
             let map = |name, value| Sym { name, info: 0, other: 0, shndx: 1, value, size: 0 };
             maps.push(map(code, start));
@@ -2563,8 +2566,14 @@ mod tests {
             section: None,
             relocs: vec![],
         };
-        let function =
-            CompiledFunction { name: "f".into(), linkage: Linkage::Export, code: vec![0; 4], relocs: vec![], align: 4 };
+        let function = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Export,
+            code: vec![0; 4],
+            relocs: vec![],
+            align: 4,
+            thumb: false,
+        };
         let e_flags = |arch: Arch, functions: Vec<CompiledFunction>| {
             let os = crate::Os::Linux;
             let obj = Object { arch, os, functions, data: vec![data.clone()], symbols: Default::default() };
@@ -2612,6 +2621,7 @@ mod tests {
                 code,
                 relocs,
                 align: 16,
+                thumb: false,
             }],
             data: vec![Data {
                 name: "local_data".into(),
@@ -2685,6 +2695,7 @@ mod tests {
                 code: vec![0; 4],
                 relocs: vec![],
                 align: 16,
+                thumb: false,
             };
             let aligns: HashMap<String, u64> = objects.iter().map(|d| (d.name.clone(), d.align as u64)).collect();
             let obj = Object {
@@ -2832,8 +2843,14 @@ mod tests {
                 vec![Reloc { offset: 0, symbol: "f".into(), addend: 0, form: RelocForm::Abs64 }],
             )
         };
-        let f =
-            CompiledFunction { name: "f".into(), linkage: Linkage::Export, code: vec![0xc3], relocs: vec![], align: 1 };
+        let f = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Export,
+            code: vec![0xc3],
+            relocs: vec![],
+            align: 1,
+            thumb: false,
+        };
         let mut obj = Object {
             arch: Arch::X86_64,
             os: crate::Os::Linux,
@@ -2883,6 +2900,7 @@ mod tests {
                 code: vec![0xc3],
                 relocs: vec![],
                 align: 1,
+                thumb: false,
             });
         }
         let exe = link_executable(&[obj, second], "f").unwrap();
@@ -2961,6 +2979,7 @@ mod tests {
             code: vec![0; 16],
             relocs: vec![],
             align: 4,
+            thumb: false,
         };
         let functions = vec![f("f"), f("g"), f("h")];
         let data = crate::unwind::tables(Arch::Armv7, &functions, &[u.clone(), saving.clone(), saving]).unwrap();
@@ -2995,5 +3014,39 @@ mod tests {
             (0..u32_at(rel + 20) as usize / 8).map(|k| u32_at(u32_at(rel + 16) as usize + 8 * k + 4) & 0xff).collect();
         // R_ARM_PREL31 (42) and R_ARM_NONE (0).
         assert_eq!(types, [42, 0, 42, 42, 0, 42, 42, 0]);
+    }
+
+    /// Functions that ask for an alignment: their places in an object and
+    /// the alignment of its `.text`, in an executable their addresses, those
+    /// of Thumb code staying odd.
+    #[test]
+    fn functions_that_ask_for_an_alignment() {
+        let text = "export fn @a() {\nb0:\n  ret\n}\n\nexport fn @b() align 256 {\nb0:\n  ret\n}\n\n\
+                    export fn @c() align 1 {\nb0:\n  ret\n}\n";
+        let module = ryvex_ir::parse::module(text).unwrap();
+        for thumb in [false, true] {
+            let align = if thumb { 2 } else { 4 };
+            let f = |name: &str| CompiledFunction {
+                name: name.into(),
+                linkage: Linkage::Export,
+                code: vec![0; 6 + align as usize],
+                relocs: vec![],
+                align,
+                thumb,
+            };
+            let obj = Object::of(&module, Arch::Armv7, crate::Os::Linux, vec![f("a"), f("b"), f("c")], vec![]);
+            assert_eq!(obj.functions.iter().map(|f| f.align).collect::<Vec<_>>(), [align, 256, align]);
+            let bytes = write_object(&obj).unwrap();
+            let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+            // The alignment of `.text`, the first section.
+            assert_eq!(u32_at(u32_at(0x20) as usize + 40 + 32), 256);
+            let size = super::section(&bytes, ".text").unwrap().unwrap().len();
+            let len = 6 + align as usize;
+            assert_eq!(size, 256 + len.next_multiple_of(align as usize) + len);
+            let mut far = obj.clone();
+            far.functions[1].align = 1 << 30;
+            assert!(link_executable(&[far], "a").unwrap_err().0.contains("@b: an alignment of"));
+            assert!(link_executable(&[obj], "a").is_ok());
+        }
     }
 }

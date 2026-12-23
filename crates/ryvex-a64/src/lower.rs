@@ -12,8 +12,8 @@ use crate::inst::*;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
-use ryvex_codegen::srcmap::{Marks, Origin};
-use ryvex_codegen::{Os, darwin, windows};
+use ryvex_codegen::srcmap::Origin;
+use ryvex_codegen::{Os, darwin, switches, windows};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub use simd::native;
@@ -86,6 +86,8 @@ struct Lower<'a> {
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
     slot_values: Vec<(u32, Value)>,
+    /// The number of tables of branches ([`Inst::TableBr`]).
+    tables: usize,
     out: Vec<Inst>,
     outgoing: u32,
     /// Comparisons folded into the branch that reads them, and the
@@ -411,6 +413,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         vregs: vec![None; f.insts.len()],
         slots: vec![],
         slot_values: vec![],
+        tables: 0,
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
@@ -467,7 +470,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         }
     }
     for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
+        let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
@@ -611,7 +614,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, Origin::Term(b));
+        marks.mark(&l.out, p.end(b));
         l.term(b);
         p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
@@ -1842,6 +1845,42 @@ impl Lower<'_> {
         }
     }
 
+    /// A branch by a table ([`ryvex_codegen::switches`]) to the block of the
+    /// value `r`, or to `default`: the distance of the value from the start
+    /// of the table, as an integer without a sign, is below the length of
+    /// the table for the values in it only.
+    fn jump_table(&mut self, wide: bool, r: Reg, table: &switches::Table, default: Block) {
+        let index = self.tmp(Class::Int);
+        if table.low == 0 {
+            // Of 32 bits, the copy clears the high half.
+            self.e(Inst::Mov { wide, dst: index, src: r });
+        } else if arith_imm(table.low) {
+            self.e(Inst::AddImm { sub: true, wide, dst: index, a: r, imm: table.low as u32 });
+        } else {
+            let tmp = self.tmp(Class::Int);
+            self.e(Inst::MovImm { dst: tmp, imm: table.low });
+            self.e(Inst::Alu { op: AluOp::Sub, wide, dst: index, a: r, b: tmp });
+        }
+        let last = table.blocks.len() as u64 - 1;
+        if arith_imm(last) {
+            self.e(Inst::CmpImm { wide, a: index, imm: last as u32 });
+        } else {
+            let tmp = self.tmp(Class::Int);
+            self.e(Inst::MovImm { dst: tmp, imm: last });
+            self.e(Inst::Cmp { wide, a: index, b: tmp });
+        }
+        let target = self.block_index(default);
+        self.e(Inst::BCond { cond: Cond::Hi, target });
+        let (base, to) = (self.tmp(Class::Int), self.tmp(Class::Int));
+        let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
+        let number = self.tables;
+        self.tables += 1;
+        self.e(Inst::TableAddr { dst: base, table: number });
+        self.e(Inst::TableLoad { dst: to, base, index });
+        self.e(Inst::Alu { op: AluOp::Add, wide: true, dst: to, a: to, b: base });
+        self.e(Inst::TableBr { to, table: number, targets });
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -1931,6 +1970,11 @@ impl Lower<'_> {
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
+                if self.p.tables
+                    && let Some(table) = switches::table(&cases, default)
+                {
+                    return self.jump_table(wide(t), r, &table, default);
+                }
                 for (k, to) in cases {
                     if arith_imm(k) {
                         self.e(Inst::CmpImm { wide: wide(t), a: r, imm: k as u32 });

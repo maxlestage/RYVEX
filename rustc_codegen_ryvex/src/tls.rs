@@ -112,6 +112,7 @@ impl ModuleCx<'_> {
                 code,
                 relocs: vec![CodeReloc { offset: 3, kind: RelocKind::PcRel32, symbol: symbol.to_string(), addend: -4 }],
                 align: 16,
+                thumb: false,
             });
         }
         name

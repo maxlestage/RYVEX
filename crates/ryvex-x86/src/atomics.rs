@@ -221,6 +221,7 @@ pub fn atomic(name: &str) -> Option<CompiledFunction> {
         code: code.to_vec(),
         relocs: vec![],
         align: 16,
+        thumb: false,
     })
 }
 

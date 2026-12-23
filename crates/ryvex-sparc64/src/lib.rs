@@ -302,6 +302,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
+                    thumb: false,
                 };
                 return Ok((compiled, unwind));
             }
@@ -359,7 +360,14 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     asm.li(AT, SYS_EXIT_GROUP as i64);
     asm.word(SYSCALL);
     asm.word(TRAP);
-    CompiledFunction { name: "_start".into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 4 }
+    CompiledFunction {
+        name: "_start".into(),
+        linkage: Linkage::Export,
+        code: asm.code,
+        relocs: asm.relocs,
+        align: 4,
+        thumb: false,
+    }
 }
 
 /// Compiles a module that defines `main` into a static Linux executable,

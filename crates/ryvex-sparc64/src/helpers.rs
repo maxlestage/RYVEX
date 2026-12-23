@@ -211,7 +211,7 @@ fn sethi(rd: u8, x: u32) -> u32 {
 
 fn function(name: String, words: &[u32]) -> CompiledFunction {
     let code = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-    CompiledFunction { name, linkage: Linkage::Local, code, relocs: vec![], align: 4 }
+    CompiledFunction { name, linkage: Linkage::Local, code, relocs: vec![], align: 4, thumb: false }
 }
 
 /// The helper of an atomic operation on `size` bytes (1, 2, 4 or 8), named

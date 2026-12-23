@@ -28,7 +28,7 @@ use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
-use ryvex_codegen::srcmap::{Marks, Origin};
+use ryvex_codegen::srcmap::Origin;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -164,7 +164,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         fused: vec![false; f.insts.len()],
     };
     for (bi, &b) in p.order.iter().enumerate() {
-        let mut marks = Marks::of(b);
+        let mut marks = p.marks(b);
         if bi == 0 {
             l.params();
         }
@@ -187,7 +187,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, Origin::Term(b));
+        marks.mark(&l.out, p.end(b));
         l.term(b);
         p.block_done();
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();

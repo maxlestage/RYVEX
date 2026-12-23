@@ -70,6 +70,7 @@ fn effect(i: &Inst) -> Effect {
         | Inst::Svc { .. }
         | Inst::B { .. }
         | Inst::BCond { .. }
+        | Inst::TableBr { .. }
         | Inst::Cb { .. }
         | Inst::Ret { .. }
         | Inst::Brk

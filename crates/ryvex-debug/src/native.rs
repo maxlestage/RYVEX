@@ -39,6 +39,8 @@ struct Places<'f> {
     /// The function as prepared for the backends, for the blocks the
     /// preparation adds; made when one is met (most functions have none).
     prepared: Option<Prepared>,
+    /// The architecture of the code, where its backend told it.
+    arch: Option<Arch>,
 }
 
 impl Places<'_> {
@@ -57,7 +59,10 @@ impl Places<'_> {
             // A block of copies on an edge, added by the preparation: the
             // label it jumps to.
             Origin::Block(b) | Origin::Term(b) if b.index() >= f.blocks.len() => {
-                let p = self.prepared.get_or_insert_with(|| Prepared::new(f));
+                let p = self.prepared.get_or_insert_with(|| match self.arch {
+                    Some(arch) => Prepared::for_arch(f, arch),
+                    None => Prepared::new(f),
+                });
                 match p.func.blocks.get(b.index()).map(|d| &d.term) {
                     Some(Term::Jump(target)) => Some(Place::Label(*target)),
                     _ => None,
@@ -96,7 +101,7 @@ pub fn places(f: &Function, map: &FunctionMap) -> Vec<(u32, Place)> {
             block_of[v.index()] = Some(Block(b as u32));
         }
     }
-    let mut p = Places { f, block_of, prepared: None };
+    let mut p = Places { f, block_of, prepared: None, arch: map.frame.as_ref().map(|r| r.arch) };
     let mut out = vec![(0, Place::Header)];
     out.extend(map.places.iter().filter_map(|&(at, o)| p.place(o).map(|place| (at, place))));
     out

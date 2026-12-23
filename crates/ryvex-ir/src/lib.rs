@@ -1999,6 +1999,11 @@ pub struct Function {
     /// moves one of its operations. `strictfp` after the signature in the
     /// text format; false for most functions.
     pub strict_float: bool,
+    /// The least alignment of the code in memory, in bytes, a power of two
+    /// (`align 64` after the signature in the text format); 0 for most
+    /// functions: that of the backend. WebAssembly, whose code has no
+    /// address, has no use for it.
+    pub code_align: u32,
     /// The section of an object file the code goes to, when it must be a
     /// particular one (`section ".init.text"` after the signature in the
     /// text format). `None` for most functions: `.text`. An executable
@@ -2073,6 +2078,7 @@ impl Function {
             inline: Inline::Auto,
             protect: StackProtect::default(),
             strict_float: false,
+            code_align: 0,
             section: None,
             insts: vec![],
             blocks: vec![],

@@ -204,7 +204,7 @@ fn function(order: ByteOrder, name: String, words: &[u32]) -> CompiledFunction {
     for (w, bytes) in words.iter().zip(code.chunks_mut(4)) {
         order.write(*w as u64, bytes);
     }
-    CompiledFunction { name, linkage: Linkage::Local, code, relocs: vec![], align: 4 }
+    CompiledFunction { name, linkage: Linkage::Local, code, relocs: vec![], align: 4, thumb: false }
 }
 
 /// The helper of an atomic operation on `size` bytes (1, 2, 4 or 8), named

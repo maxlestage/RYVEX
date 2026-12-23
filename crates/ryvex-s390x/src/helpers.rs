@@ -146,7 +146,14 @@ impl Code {
 }
 
 fn function(name: &str, code: Code) -> CompiledFunction {
-    CompiledFunction { name: name.into(), linkage: Linkage::Local, code: code.0, relocs: vec![], align: 8 }
+    CompiledFunction {
+        name: name.into(),
+        linkage: Linkage::Local,
+        code: code.0,
+        relocs: vec![],
+        align: 8,
+        thumb: false,
+    }
 }
 
 /// An operation on 1 or 2 bytes, in the aligned word that holds them:

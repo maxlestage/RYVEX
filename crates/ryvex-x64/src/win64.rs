@@ -321,7 +321,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
     })?;
-    let prepared = Prepared::new(f);
+    let prepared = Prepared::with_tables(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);
     // As clang, without a frame pointer unless it is asked for
@@ -443,7 +443,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         unwind.handle(personality, ryvex_codegen::unwind::windows_lsda(&eh));
     }
     let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
-    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align };
+    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align, thumb: false };
     Ok((compiled, unwind))
 }
 
@@ -504,6 +504,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
         code,
         relocs: vec![call(main_at, "main"), call(exit_at, windows::EXIT_PROCESS)],
         align: 16,
+        thumb: false,
     }
 }
 

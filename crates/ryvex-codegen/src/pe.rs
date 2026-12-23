@@ -151,6 +151,12 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let mut code_place: HashMap<(usize, &str), u32> = HashMap::new();
     for (oi, o) in objs.iter().enumerate() {
         for (fi, f) in o.functions.iter().enumerate() {
+            if f.align > SECTION_ALIGN {
+                return Err(Error(format!(
+                    "@{}: an alignment of {} bytes is above that of a section",
+                    f.name, f.align
+                )));
+            }
             text.resize(text.len().next_multiple_of(f.align.max(1) as usize), pad);
             define(&f.name, f.linkage, oi, (0, text.len() as u32))?;
             code_place.insert((oi, &f.name), text.len() as u32);
@@ -703,6 +709,7 @@ mod tests {
                 code,
                 relocs: vec![call(1, "GetStdHandle"), call(6, "ExitProcess")],
                 align: 16,
+                thumb: false,
             }],
             data: vec![
                 Data {
@@ -767,6 +774,7 @@ mod tests {
             code: vec![0xc3; length],
             relocs: vec![],
             align: 16,
+            thumb: false,
         };
         // A second object, with a function named as one of the first, and
         // its information before that of the function that precedes it.
@@ -827,6 +835,7 @@ mod tests {
                 code,
                 relocs: vec![bl(0, "GetStdHandle"), bl(4, "ExitProcess")],
                 align: 16,
+                thumb: false,
             },
             CompiledFunction {
                 name: "other".into(),
@@ -834,6 +843,7 @@ mod tests {
                 code: ret.to_vec(),
                 relocs: vec![],
                 align: 16,
+                thumb: false,
             },
         ];
         let info = |prefix: &str, function: &str, bytes: &[u8]| Data {
@@ -1002,6 +1012,7 @@ mod tests {
                 code: vec![0xc3],
                 relocs: vec![],
                 align: 16,
+                thumb: false,
             }],
             data: vec![
                 pointer("c", ".CRT$XCT00500", "other"),

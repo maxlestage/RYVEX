@@ -180,7 +180,7 @@ fn mixed_executable(m: &Module) -> ryvex_codegen::Result<Vec<u8>> {
     thumb.data.clear();
     let mut a = ryvex_armv7::Armv7.compile(&arm)?;
     let t = ryvex_codegen::thumb::with(true, || ryvex_armv7::Armv7.compile(&thumb))?;
-    assert!(t.functions.iter().all(|f| f.is_thumb(ryvex_codegen::Arch::Armv7)));
+    assert!(t.functions.iter().all(|f| f.thumb));
     a.functions.insert(0, ryvex_codegen::runtime::start_calling(ryvex_armv7::start(returns), entry));
     ryvex_codegen::elf::link_executable(&[a, t], "_start")
 }

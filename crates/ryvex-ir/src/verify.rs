@@ -212,6 +212,9 @@ impl Checker<'_> {
         if f.quads.windows(2).any(|w| w[1] < w[0] + 2) {
             return self.err("quad parameters that overlap or are not in order");
         }
+        if f.code_align != 0 && !f.code_align.is_power_of_two() {
+            return self.err(format!("the alignment of a function is a power of two, not {}", f.code_align));
+        }
         // An inlined call is in the function or in an inlined call before it.
         if f.inlined.len() >= DEBUG_SCOPES as usize || f.inlined.iter().enumerate().any(|(k, c)| c.parent as usize > k)
         {

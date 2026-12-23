@@ -277,6 +277,7 @@ pub fn functions(module: &Module, bits64: bool) -> Vec<CompiledFunction> {
             code: code(op, bits64),
             relocs: vec![],
             align: 16,
+            thumb: false,
         })
         .collect()
 }

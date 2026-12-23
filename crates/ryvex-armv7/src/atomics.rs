@@ -251,6 +251,7 @@ pub fn atomic(name: &str) -> Option<CompiledFunction> {
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
         relocs: vec![],
         align: 4,
+        thumb: false,
     })
 }
 

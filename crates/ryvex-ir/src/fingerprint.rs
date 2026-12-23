@@ -743,6 +743,13 @@ b0:
     }
 
     #[test]
+    fn the_alignment_of_the_code_counts() {
+        let edited = MODULE.replace("-> i64 noinline {", "-> i64 noinline align 64 {");
+        assert_ne!(edited, MODULE);
+        assert_eq!(changed(MODULE, &edited, 0)[0], "shy");
+    }
+
+    #[test]
     fn read_only_data_is_read_from_o1() {
         let edited = MODULE.replace(r#"@table align 8 = "\x01"#, r#"@table align 8 = "\x02"#);
         assert_ne!(edited, MODULE);

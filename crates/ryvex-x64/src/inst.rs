@@ -5,6 +5,7 @@ use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
+use std::collections::BTreeMap;
 
 // General registers 0 to 15 in the order of the encoding, XMM registers 16 to 31.
 pub const RAX: u8 = 0;
@@ -649,6 +650,26 @@ pub enum Inst {
         cc: Cc,
         target: usize,
     },
+    /// `lea dst, [rip + table]`: the address of a table of jumps, after the
+    /// code of the function ([`Asm::finish`]): for each value the distance of
+    /// its block from the table, 4 bytes.
+    TableAddr {
+        dst: Reg,
+        table: usize,
+    },
+    /// `movsxd dst, dword [base + index * 4]`: a distance of the table.
+    TableLoad {
+        dst: Reg,
+        base: Reg,
+        index: Reg,
+    },
+    /// `jmp to`: to one of the blocks `targets` of the table, in the order
+    /// of its values.
+    TableJmp {
+        to: Reg,
+        table: usize,
+        targets: std::sync::Arc<[usize]>,
+    },
     /// The epilogue, then `ret`. `ymm`: what it does with the high halves
     /// of the ymm registers.
     Ret {
@@ -1163,7 +1184,14 @@ impl MachInst for Inst {
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaRounded { dst, .. }
             | Inst::LeaSym { dst, .. }
+            | Inst::TableAddr { dst, .. }
             | Inst::LoadGot { dst, .. } => f(dst, Def),
+            Inst::TableLoad { dst, base, index } => {
+                f(base, Use);
+                f(index, Use);
+                f(dst, Def)
+            }
+            Inst::TableJmp { to, .. } => f(to, Use),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::Rip { inst, .. } => inst.regs(&mut |r, a| {
                 if *r != Reg::phys(RIP) {
@@ -1717,8 +1745,10 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::CallSym { .. }
             | Inst::CallReg { .. }
             | Inst::Ret { .. } => return true,
-            Inst::Jmp { .. } => break,
-            Inst::Mov { .. }
+            Inst::Jmp { .. } | Inst::TableJmp { .. } => break,
+            Inst::TableAddr { .. }
+            | Inst::TableLoad { .. }
+            | Inst::Mov { .. }
             | Inst::MovImm { .. }
             | Inst::MovImmKeepFlags { .. }
             | Inst::Lea { .. }
@@ -1908,6 +1938,10 @@ pub struct Asm {
     pub pool: Vec<[u8; 16]>,
     /// The displacements to patch: where each is, and the constant it reads.
     pool_refs: Vec<(usize, usize)>,
+    /// The tables of jumps, by number, written after the constants: the
+    /// blocks of each, and the displacements to patch with its place.
+    tables: BTreeMap<usize, std::sync::Arc<[usize]>>,
+    table_refs: Vec<(usize, usize)>,
     /// The symbol of the memory operand of the instruction being written,
     /// in an [`Inst::Rip`]: [`Asm::modrm_mem`] writes `[rip + sym]`.
     rip: Option<String>,
@@ -1990,6 +2024,8 @@ impl Asm {
             vex: false,
             pool: vec![],
             pool_refs: vec![],
+            tables: BTreeMap::new(),
+            table_refs: vec![],
             rip: None,
             unwind: Unwind::default(),
         }
@@ -2792,6 +2828,20 @@ impl Asm {
                     self.jump_to(0xeb, &[0xe9], *target)
                 }
             }
+            Inst::TableAddr { dst, table } => {
+                self.rex(true, *dst, Reg::phys(0), false);
+                self.b(0x8d);
+                self.b((low(*dst) << 3) | 5);
+                self.table_refs.push((self.code.len(), *table));
+                self.d(0)
+            }
+            Inst::TableLoad { dst, base, index } => {
+                self.rmx(None, true, &[0x63], *dst, *base, Some((*index, 4)), 0, false)
+            }
+            Inst::TableJmp { to, table, targets } => {
+                self.rr(None, false, &[0xff], Reg::phys(4), *to, false);
+                self.tables.entry(*table).or_insert_with(|| targets.clone());
+            }
             Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),
             Inst::Ret { ymm, .. } => {
                 self.vzeroupper(*ymm);
@@ -3371,6 +3421,19 @@ impl Asm {
                 self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
             }
         }
+        // The tables of jumps, at multiples of 4.
+        for (number, blocks) in &self.tables {
+            let start = self.code.len().next_multiple_of(4);
+            self.code.resize(start, 0xcc);
+            for &b in blocks.iter() {
+                let rel = self.block_at[b] as i64 - start as i64;
+                self.code.extend_from_slice(&(rel as i32).to_le_bytes());
+            }
+            for &(at, _) in self.table_refs.iter().filter(|r| r.1 == *number) {
+                let rel = start as i64 - (at as i64 + 4);
+                self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+        }
         Ok(())
     }
 }
@@ -3394,6 +3457,36 @@ mod tests {
         };
         asm.emit(&inst, &frame, None);
         asm.code
+    }
+
+    /// A table of jumps is after the code, at a multiple of 4, each entry
+    /// the distance of a block from the table.
+    #[test]
+    fn tables_of_jumps() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
+        let mut a = Asm::new(2);
+        let (r9, r10, r11) = (Reg::phys(9), Reg::phys(10), Reg::phys(11));
+        a.emit(&Inst::TableAddr { dst: r10, table: 0 }, &frame, None);
+        a.emit(&Inst::TableLoad { dst: r11, base: r10, index: r9 }, &frame, None);
+        a.emit(&Inst::TableJmp { to: r11, table: 0, targets: [0, 1, 0].into() }, &frame, None);
+        a.block_at[1] = a.code.len();
+        a.emit(&Inst::Ud2, &frame, None);
+        a.finish().unwrap();
+        // lea r10, [rip + 9]; movsxd r11, [r10 + r9*4]; jmp r11; ud2
+        let code = [0x4c, 0x8d, 0x15, 0x09, 0, 0, 0, 0x4f, 0x63, 0x1c, 0x8a, 0x41, 0xff, 0xe3, 0x0f, 0x0b];
+        assert_eq!(a.code[..16], code);
+        let entry = |i: usize| i32::from_le_bytes(a.code[16 + 4 * i..20 + 4 * i].try_into().unwrap());
+        assert_eq!((entry(0), entry(1), entry(2)), (-16, -2, -16));
     }
 
     /// The NOPs of every length are the forms of the manuals, of 9 bytes at
