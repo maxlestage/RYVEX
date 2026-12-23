@@ -125,8 +125,21 @@ fn link(files: &[PathBuf], exe: &Path) -> Result<Linked, String> {
 
 /// Runs a Windows executable under wine, in its directory: what it prints
 /// (to a file: the server wine starts keeps the pipes it is given open) and
-/// its status. Killed after two minutes.
+/// its status. Killed after two minutes. A run that wine itself fails (`wine
+/// client error`, when the machine is loaded) is run again, up to two times.
 fn run_wine(wine: &str, exe: &Path) -> Result<(String, Option<i32>), String> {
+    let mut outcome = run_wine_once(wine, exe)?;
+    for _ in 0..2 {
+        let errors = std::fs::read(exe.with_extension("stderr")).map_err(|e| e.to_string())?;
+        if !String::from_utf8_lossy(&errors).contains("wine client error") {
+            break;
+        }
+        outcome = run_wine_once(wine, exe)?;
+    }
+    Ok(outcome)
+}
+
+fn run_wine_once(wine: &str, exe: &Path) -> Result<(String, Option<i32>), String> {
     let out = exe.with_extension("stdout");
     let file = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
     // Wine 9 stops at once when TMPDIR is set.

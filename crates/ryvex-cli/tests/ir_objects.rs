@@ -109,14 +109,28 @@ fn wine() -> Option<&'static str> {
 
 /// Runs a program under wine: what it prints, and its status. The output
 /// goes to a file: the server wine starts keeps the pipes it is given open.
+/// A run that wine itself fails (`wine client error`, when the machine is
+/// loaded) is run again, up to two times.
 fn run_wine(dir: &TempDir, wine: &str, exe: &str) -> (String, Option<i32>) {
+    let mut outcome = run_wine_once(dir, wine, exe);
+    for _ in 0..2 {
+        let errors = std::fs::read(dir.0.join("stderr")).unwrap();
+        if !String::from_utf8_lossy(&errors).contains("wine client error") {
+            break;
+        }
+        outcome = run_wine_once(dir, wine, exe);
+    }
+    outcome
+}
+
+fn run_wine_once(dir: &TempDir, wine: &str, exe: &str) -> (String, Option<i32>) {
     let out = dir.0.join("stdout");
     let status = Command::new(wine)
         .arg(dir.0.join(exe))
         .current_dir(&dir.0)
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&out).unwrap())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(dir.0.join("stderr")).unwrap())
         .env("WINEDEBUG", "-all")
         // Wine 9 stops at once when TMPDIR is set.
         .env_remove("TMPDIR")

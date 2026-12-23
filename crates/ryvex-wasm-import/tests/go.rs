@@ -276,12 +276,20 @@ fn wine() -> Option<PathBuf> {
 }
 
 /// Runs a Windows program without arguments under wine; one at a time: the
-/// first run sets wine up.
+/// first run sets wine up. A run that wine itself fails (`wine client
+/// error`, when the machine is loaded) is run again, up to two times.
 fn execute_wine(wine: &Path, exe: &Path) -> Output {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // Wine 9 stops at once when TMPDIR is set.
-    let out = Command::new(wine).arg(exe).env("WINEDEBUG", "-all").env_remove("TMPDIR").output().unwrap();
+    let run = || Command::new(wine).arg(exe).env("WINEDEBUG", "-all").env_remove("TMPDIR").output().unwrap();
+    let mut out = run();
+    for _ in 0..2 {
+        if !String::from_utf8_lossy(&out.stderr).contains("wine client error") {
+            break;
+        }
+        out = run();
+    }
     // What wine says of its own set-up on the first run is not the program's.
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stderr: String = stderr.lines().filter(|l| !l.starts_with("wine: ")).flat_map(|l| [l, "\n"]).collect();

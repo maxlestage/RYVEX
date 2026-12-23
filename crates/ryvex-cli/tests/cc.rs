@@ -252,14 +252,26 @@ int main(int argc, char **argv) {
 /// Runs a program of Windows with one argument: what it prints and its
 /// status. What it prints goes to a file: the server of wine would hold a
 /// pipe open after the program has ended. Wine 9 stops at once when TMPDIR
-/// is set.
+/// is set. A run that wine itself fails (`wine client error`, when the
+/// machine is loaded) is run again, up to two times.
 fn run_wine(wine: &str, dir: &TempDir, exe: &str) -> (String, Option<i32>) {
+    let mut outcome = run_wine_once(wine, dir, exe);
+    for _ in 0..2 {
+        if !String::from_utf8_lossy(&dir.read("errors")).contains("wine client error") {
+            break;
+        }
+        outcome = run_wine_once(wine, dir, exe);
+    }
+    outcome
+}
+
+fn run_wine_once(wine: &str, dir: &TempDir, exe: &str) -> (String, Option<i32>) {
     let printed = std::fs::File::create(dir.0.join("printed")).unwrap();
     let status = Command::new(wine)
         .args([exe, "you"])
         .current_dir(&dir.0)
         .stdout(printed)
-        .stderr(std::process::Stdio::null())
+        .stderr(std::fs::File::create(dir.0.join("errors")).unwrap())
         .env("WINEDEBUG", "-all")
         .env_remove("TMPDIR")
         .status()

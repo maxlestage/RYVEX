@@ -171,7 +171,7 @@ jobs:
         run: echo 65535 | sudo tee /proc/sys/kernel/pid_max
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - name: Destroy the target and the Kotlin compiler
         if: always()
         run: rm -rf "$CARGO_TARGET_DIR" "$RUNNER_TEMP/kotlin"
