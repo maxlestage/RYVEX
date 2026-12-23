@@ -240,6 +240,7 @@ pub fn write(
             return Ok(());
         }
         Const::Aggregate(items) => {
+            lay.in_memory(rty)?;
             match rty {
                 Ty::Struct(fields, packed) => {
                     let (offsets, _) = lay.offsets(fields, *packed)?;
@@ -258,6 +259,7 @@ pub fn write(
             return Ok(());
         }
         Const::Splat(item) => {
+            lay.in_memory(rty)?;
             if let Ty::Vector(n, e) = rty {
                 let size = lay.size(e)? as usize;
                 for i in 0..*n as usize {
@@ -286,7 +288,10 @@ pub fn write(
         Some(CVal::Int(x)) => {
             let le = x.to_le_bytes();
             let field = &mut bytes[at..at + size];
-            field.copy_from_slice(&le[..size]);
+            // Its sign above, in an integer wider than 128 bits.
+            field.fill(if x < 0 { 0xff } else { 0 });
+            let known = size.min(le.len());
+            field[..known].copy_from_slice(&le[..known]);
             if lay.order == ryvex_ir::ByteOrder::Big {
                 field.reverse();
             }

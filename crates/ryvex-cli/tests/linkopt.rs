@@ -292,6 +292,38 @@ fn the_executable_is_optimized_after_linking() {
     }
 }
 
+/// The constructors of a table of `.ctors`, which run from its last to its
+/// first, run so again however many times the executable is linked again.
+#[test]
+fn constructors_keep_their_order_when_linked_again() {
+    let dir = TempDir::new("ctors");
+    let step = |name: &str, n: u32| {
+        format!(
+            "fn @{name}() {{\nb0:\n  v0:ptr = addr @log\n  v1:i32 = load v0\n  v2:i32 = iconst 10\n  \
+             v3:i32 = mul v1, v2\n  v4:i32 = iconst {n}\n  v5:i32 = add v3, v4\n  store v5, v0\n  ret\n}}\n"
+        )
+    };
+    let text = format!(
+        "data mut @log align 4 = zeroes 4\n\
+         data mut @tab section \".ctors\" align 8 = zeroes 16 {{ 0: @a, 8: @b }}\n{}{}\
+         export fn @main() -> i32 {{\nb0:\n  v0:ptr = addr @log\n  v1:i32 = load v0\n  ret v1\n}}\n",
+        step("a", 1),
+        step("b", 2)
+    );
+    let ir = dir.write("ctors.ry-ir", &text);
+    for target in ["x86_64", "s390x"] {
+        let p = |name: &str| dir.path(&format!("{target}-{name}")).to_str().unwrap().to_string();
+        done(&["ir", "build", ir.to_str().unwrap(), "--target", target, "--emit-relocs", "-o", &p("0")]);
+        for k in 0..3 {
+            done(&["link-opt", &p(&k.to_string()), "-o", &p(&(k + 1).to_string())]);
+        }
+        let Some(runner) = runner(target) else { continue };
+        for k in 0..4 {
+            assert_eq!(run(&runner, Path::new(&p(&k.to_string()))).1, Some(21), "{target}: linked again {k} times");
+        }
+    }
+}
+
 /// The options apply where RYVEX links the executable itself.
 #[test]
 fn what_the_linker_of_ryvex_does_not_link_is_refused() {

@@ -602,6 +602,44 @@ fn shared_libraries_and_executables_of_position() {
     }
 }
 
+/// The address of a function of a shared library is one address, that the
+/// library, `dlsym` and the program see, in an executable of a fixed
+/// address too, whether it is only taken or also called; and data of the
+/// library is one object.
+#[test]
+fn a_function_of_a_shared_library_has_one_address() {
+    if !can_build() || std::env::consts::ARCH != "x86_64" {
+        eprintln!("skipped: needs the system's C compiler for x86-64");
+        return;
+    }
+    let dir = TempDir::new("addresses");
+    dir.write(
+        "lib.c",
+        "int table[4] = {1, 2, 3, 4};\nint hook(int x) { return x + 1; }\nint both(int x) { return x + 2; }\n\
+         int is_hook(int (*f)(int)) { return f == hook; }\nint is_both(int (*f)(int)) { return f == both; }\n\
+         int is_table(int *p) { return p == table && table[2] == 30; }\n",
+    );
+    dir.write(
+        "main.c",
+        "#include <dlfcn.h>\n#include <stdio.h>\nextern int table[4];\nint hook(int), both(int);\n\
+         int is_hook(int (*)(int)), is_both(int (*)(int)), is_table(int *);\n\
+         int main(void) {\n  int (*p)(const char *, ...) = printf;\n  table[2] = 30;\n  \
+         printf(\"%d %d %d %d %d\\n\", is_hook(hook), is_both(both), both(5), is_table(table),\n         \
+         (void *)p == dlsym(RTLD_DEFAULT, \"printf\"));\n  return 0;\n}\n",
+    );
+    let lib = Command::new("cc").args(["-fPIC", "-shared", "lib.c", "-o", "libone.so"]).current_dir(&dir.0).status();
+    assert!(lib.unwrap().success());
+    for level in ["-O0", "-O2"] {
+        for position in [&["-no-pie"][..], &["-pie"], &["-fPIC", "-pie"]] {
+            let mut args = vec![level, "-D_GNU_SOURCE", "main.c", "-L.", "-lone", "-ldl", "-o", "one"];
+            args.extend(position);
+            done(&dir, &args);
+            let got = run_with_libs(&dir, "one", &[]);
+            assert_eq!(got, (0, "1 1 7 1 1\n".to_string()), "{level} {position:?}");
+        }
+    }
+}
+
 /// Position-independent code for AArch64: the relocations of the global
 /// offset table, and a shared library that `ld.lld` links without
 /// relocations of the text.

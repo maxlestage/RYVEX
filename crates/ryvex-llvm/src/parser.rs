@@ -653,7 +653,12 @@ impl Parser {
                             a.align = n.parse().unwrap_or(0);
                             self.pos += 1;
                         }
-                        "cc" if matches!(self.peek(), Some(Tok::Int(_))) => self.pos += 1,
+                        "cc" if let Some(Tok::Int(n)) = self.peek() => {
+                            if n != "0" {
+                                a.unsupported = Some(format!("cc {n}"));
+                            }
+                            self.pos += 1;
+                        }
                         "byval" | "sret" | "elementtype" | "inalloca" | "preallocated" if self.is_punct('(') => {
                             self.pos += 1;
                             let ty = self.ty()?;
@@ -674,6 +679,10 @@ impl Parser {
                         // registers carry what.
                         "x86_stdcallcc" | "x86_fastcallcc" | "x86_thiscallcc" | "x86_vectorcallcc"
                         | "x86_regcallcc" | "arm_apcscc" | "arm_aapcscc" => a.unsupported = Some(w.clone()),
+                        "ccc" | "fastcc" | "coldcc" | "tailcc" => {}
+                        // Any other convention (`win64cc`, `preserve_mostcc`,
+                        // `aarch64_vector_pcs`...).
+                        w if w.ends_with("cc") || w.ends_with("_pcs") => a.unsupported = Some(w.to_string()),
                         _ => {
                             if self.is_punct('(') {
                                 self.skip_group()?;

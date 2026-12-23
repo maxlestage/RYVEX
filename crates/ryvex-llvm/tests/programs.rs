@@ -391,7 +391,7 @@ fn aarch64_structures_returned_through_x8() {
 /// what the program of clang alone prints.
 #[test]
 fn vectors_of_16_bytes_cross_calls_whole() {
-    sides_against_clang("vectors16.c", &[Arch::X86_64, Arch::Aarch64], 240);
+    sides_against_clang("vectors16.c", &[Arch::X86_64, Arch::Aarch64], 288);
 }
 
 /// The extensions of x86-64 a module allows: those of the `"target-cpu"`
@@ -1319,7 +1319,11 @@ fn calls_bare_in(bare: &Bare, file: &str, least: usize) {
     bare.compiled(cc, &support_c, "-O1", &[], &support).unwrap();
     // On SPARC64 the importer refuses a `float` and an `i32` in one
     // doubleword, which clang writes for the padding after a last float.
-    let more: &[&str] = if bare.arch == Arch::Sparc64 { &["-DPAIRED_FLOATS"] } else { &[] };
+    let more: &[&str] = match bare.arch {
+        Arch::Sparc64 => &["-DPAIRED_FLOATS"],
+        Arch::Mips64 | Arch::Mips64el => &["-DNO_VARIABLE_RECORDS"],
+        _ => &[],
+    };
     let sides = [[&["-DSIDE_A"][..], more].concat(), more.to_vec()];
     let by_clang = [dir.path("a.clang.o"), dir.path("b.clang.o")];
     for (out, defines) in by_clang.iter().zip(&sides) {
@@ -1541,6 +1545,25 @@ fn c_programs_run_on_s390x() {
 fn ryvex_and_clang_call_each_other_on_loongarch64() {
     calls_bare(&LOONGARCH64);
     wide_bare(&LOONGARCH64);
+}
+
+/// `abi/aligned_stack.c` of ryvex-c: `__int128` and structures aligned to 16
+/// bytes past the registers, with an even and an odd number of words of the
+/// stack before them, on every target of 64 bits. MIPS leaves out the
+/// structures among the variable arguments, where clang itself does not put
+/// them where its `va_arg` looks for them.
+#[test]
+fn ryvex_and_clang_align_the_stack_alike() {
+    for bare in [&X86_64, &AARCH64, &RISCV64, &LOONGARCH64] {
+        calls_bare_in(bare, "aligned_stack.c", 270);
+    }
+}
+
+#[test]
+fn ryvex_and_clang_align_the_stack_alike_on_the_other_targets() {
+    for bare in [&PPC64LE, &PPC64, &SPARC64, &MIPS64EL, &MIPS64, &S390X] {
+        calls_bare_in(bare, "aligned_stack.c", 270);
+    }
 }
 
 #[test]

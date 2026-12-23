@@ -442,8 +442,13 @@ impl Target {
     /// clang reads it (`x86_64-unknown-freebsd15.1`, `aarch64-freebsd`):
     /// its major version is kept.
     pub fn parse(s: &str) -> Option<Target> {
-        let mut parts = s.split('-');
-        let arch = Arch::from_name(parts.next()?)?;
+        // The name of the architecture with a dash is not `x86` and a vendor.
+        let (name, rest) = match s.strip_prefix("x86-64") {
+            Some(rest) if rest.is_empty() || rest.starts_with('-') => ("x86_64", rest),
+            _ => s.split_at(s.find('-').unwrap_or(s.len())),
+        };
+        let arch = Arch::from_name(name)?;
+        let parts = rest.split('-').skip(1);
         let (mut os, mut abi, mut gnu) = (None, None, false);
         for part in parts {
             // A version may follow the name of the system: macosx14.0.
@@ -1307,6 +1312,9 @@ mod tests {
         assert_eq!(t("ppc64-elfv1-linux").as_deref(), Some("ppc64-elfv1-linux"));
         assert_eq!(t("powerpc64-linux-gnu").as_deref(), Some("ppc64-elfv1-linux"));
         assert_eq!(t("powerpc64-unknown-linux-gnu").as_deref(), Some("ppc64-elfv1-linux"));
+        assert_eq!(Target::parse("x86-64"), Target::parse("x86_64"));
+        assert_eq!(Target::parse("x86-64-windows"), Target::parse("x86_64-windows"));
+        assert_eq!(Target::parse("x86-linux").map(|t| t.arch), Some(Arch::I686));
         assert_eq!(Target::parse("powerpc64-linux-gnu"), Some(Target::PPC64_ELFV1));
         assert_eq!(t("powerpc64le-linux-gnu").as_deref(), Some("ppc64le-linux"));
         assert_eq!(t("ppc64le-elfv1"), None);

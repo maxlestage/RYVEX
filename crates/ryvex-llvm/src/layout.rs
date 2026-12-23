@@ -143,7 +143,7 @@ impl<'m> Layout<'m> {
             Ty::Ptr => self.ptr_bytes,
             Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128 => 16,
             Ty::Array(_, e) => self.align(e)?,
-            Ty::Vector(n, e) => (n * self.size(e)?).next_power_of_two().clamp(1, self.vector_align.max(1)),
+            Ty::Vector(n, e) => self.vector_bytes(*n, e)?.next_power_of_two().clamp(1, self.vector_align.max(1)),
             Ty::Struct(fields, packed) => {
                 if *packed {
                     1
@@ -160,11 +160,35 @@ impl<'m> Layout<'m> {
         Ok(match self.resolve(ty)? {
             Ty::Int(b) => (*b as u64).div_ceil(8).next_multiple_of(self.align(ty)?),
             Ty::Array(n, e) => n * self.size(e)?,
-            Ty::Vector(n, e) => (n * self.size(e)?).next_multiple_of(self.align(ty)?),
+            Ty::Vector(n, e) => self.vector_bytes(*n, e)?.next_multiple_of(self.align(ty)?),
             Ty::Struct(fields, packed) => self.offsets(fields, *packed)?.1,
             Ty::Double => 8,
             _ => self.align(ty)?,
         })
+    }
+
+    /// The bytes of the elements of a vector, which has no padding between
+    /// them: `<8 x i1>` is one byte, `<4 x i24>` 12.
+    fn vector_bytes(&self, n: u64, e: &Ty) -> Result<u64, Error> {
+        Ok(match self.resolve(e)? {
+            Ty::Int(b) => (n * u64::from(*b)).div_ceil(8),
+            _ => n * self.size(e)?,
+        })
+    }
+
+    /// Refuses the values in memory whose bits RYVEX does not place: those
+    /// with a vector of integers that are not of 8, 16, 32, 64 or 128 bits.
+    pub fn in_memory(&self, ty: &Ty) -> Result<(), Error> {
+        match self.resolve(ty)? {
+            Ty::Vector(_, e) => match self.resolve(e)? {
+                Ty::Int(8 | 16 | 32 | 64 | 128) => Ok(()),
+                Ty::Int(b) => Err(Error::new(0, format!("vectors of i{b} in memory are not supported"))),
+                _ => Ok(()),
+            },
+            Ty::Array(_, e) => self.in_memory(e),
+            Ty::Struct(fields, _) => fields.iter().try_for_each(|f| self.in_memory(f)),
+            _ => Ok(()),
+        }
     }
 
     /// The bytes a store of the type writes: the size without the padding of

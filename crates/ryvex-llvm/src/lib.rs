@@ -259,12 +259,14 @@ pub fn cpu_features(module: &llvm::Module) -> ryvex_codegen::cpu::Features {
     if defined.peek().is_none() {
         return Features::BASELINE;
     }
-    defined
-        .map(|f| {
-            let cpu = f.string_attr(module, "target-cpu").and_then(Features::of_cpu).unwrap_or(Features::BASELINE);
-            cpu.apply_llvm(f.string_attr(module, "target-features").unwrap_or(""))
-        })
-        .fold(Features::X86_64_V3, Features::common)
+    defined.map(|f| features_of(module, f)).fold(Features::X86_64_V3, Features::common)
+}
+
+/// The extensions of x86-64 a function says it is made for.
+pub(crate) fn features_of(module: &llvm::Module, f: &llvm::Function) -> ryvex_codegen::cpu::Features {
+    use ryvex_codegen::cpu::Features;
+    let cpu = f.string_attr(module, "target-cpu").and_then(Features::of_cpu).unwrap_or(Features::BASELINE);
+    cpu.apply_llvm(f.string_attr(module, "target-features").unwrap_or(""))
 }
 
 /// Parses and translates: [`parse`], then [`translate_for`].

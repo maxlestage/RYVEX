@@ -14,6 +14,8 @@
 #define THEIRS(name) a_##name
 #endif
 
+#include <stdarg.h>
+
 typedef unsigned long long u64;
 typedef long long i64;
 typedef float v4f __attribute__((vector_size(16)));
@@ -80,6 +82,23 @@ HASH(ints, v4i, 4, i64)
 HASH(shorts, v8s, 8, i64)
 HASH(chars, v16c, 16, i64)
 
+/* Vectors among variable arguments, in registers and on the stack, after
+   named ones that take registers of both kinds. */
+u64 MINE(variable)(v4f first, int n, double d, ...) {
+    va_list list;
+    u64 h = hash_floats(first) + (u64)(i64)d;
+    va_start(list, d);
+    for (int i = 0; i < n; i++) {
+        h = h * 31 + hash_floats(va_arg(list, v4f));
+        h = h * 31 + (u64)(i64)va_arg(list, double);
+        h = h * 31 + (u64)va_arg(list, i64);
+        h = h * 31 + hash_longs(va_arg(list, v2l));
+    }
+    va_end(list);
+    return h;
+}
+u64 THEIRS(variable)(v4f, int, double, ...);
+
 #define CALLS(side)                                                                                      \
     do {                                                                                                 \
         v4f a = {(float)k, 1.5f, -2.0f, (float)k * 4};                                                   \
@@ -106,6 +125,13 @@ void MINE(run)(i64 k) {
     BOTH(chars);
     CALLS(THEIRS);
     CALLS(MINE);
+    v4f p = {(float)k, 2, 3, (float)k * 5};
+    v2l q = {k * 77, -k};
+#define GROUP(n) p * (float)n, (double)(k + n), k * n, q + n
+    check(THEIRS(variable)(p, 1, 4.0, GROUP(1)));
+    check(MINE(variable)(p, 1, 4.0, GROUP(1)));
+    check(THEIRS(variable)(p, 5, 6.0, GROUP(1), GROUP(2), GROUP(3), GROUP(4), GROUP(5)));
+    check(MINE(variable)(p, 5, 6.0, GROUP(1), GROUP(2), GROUP(3), GROUP(4), GROUP(5)));
     /* Through pointers. */
     v4f (*f)(i64) = k > 0 ? THEIRS(floats) : MINE(floats);
     check(hash_floats(f(k + 1)));

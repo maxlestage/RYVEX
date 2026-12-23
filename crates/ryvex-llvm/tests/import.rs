@@ -1621,9 +1621,15 @@ fn a_vector_cast_to_an_integer_keeps_its_bytes() {
         for (name, want) in [("f", &[0, 1][..]), ("g", &[0])] {
             let f = m.function(name).unwrap();
             let ryvex_ir::Term::Ret(values) = &f.blocks[0].term else { panic!("{f}") };
+            let extra = f.insts.iter().filter_map(|i| match &i.inst {
+                ryvex_ir::Inst::RetExtra(_, v) => Some(*v),
+                _ => None,
+            });
             let params: Vec<_> = values
                 .iter()
-                .map(|&v| match f.inst(v) {
+                .copied()
+                .chain(extra)
+                .map(|v| match f.inst(v) {
                     ryvex_ir::Inst::Param(n) => *n,
                     other => panic!("{arch:?} {name}: {other:?} in\n{f}"),
                 })
@@ -1672,7 +1678,7 @@ fn large_alignments_are_kept_or_refused() {
         )
     };
     let m = ryvex_llvm::import(&of(4096), Arch::X86_64).unwrap();
-    assert_eq!(m.datas.iter().find(|d| d.name == "g").unwrap().align, 65536);
+    assert_eq!(m.data.iter().find(|d| d.name == "g").unwrap().align, 65536);
     let f = m.function("f").unwrap();
     let slots: Vec<u32> = (f.blocks.iter().flat_map(|b| &b.insts))
         .filter_map(|&v| match f.inst(v) {
@@ -1683,4 +1689,242 @@ fn large_alignments_are_kept_or_refused() {
     assert_eq!(slots, [4096]);
     let e = error(&of(8192));
     assert!(e.message.contains("a stack object aligned to 8192 bytes is not supported: at most 4096"), "{e}");
+}
+
+/// Runs `main` as [`run`] and returns what it returns, after what it calls.
+fn value(text: &str) -> i64 {
+    run(text).1
+}
+
+/// What clang's programs return for operations on integers of odd widths,
+/// each given here with the value clang computes.
+#[test]
+fn integers_of_odd_widths() {
+    // The overflow of a product of 40 bits, whose operands are negative.
+    let smul = |a: &str, b: &str| {
+        value(&format!(
+            "declare {{ i40, i1 }} @llvm.smul.with.overflow.i40(i40, i40)\n\
+             define i32 @t(i40 %a, i40 %b) noinline {{\n  \
+             %r = call {{ i40, i1 }} @llvm.smul.with.overflow.i40(i40 %a, i40 %b)\n  \
+             %v = extractvalue {{ i40, i1 }} %r, 0\n  %o = extractvalue {{ i40, i1 }} %r, 1\n  \
+             %w = trunc i40 %v to i8\n  %x = zext i8 %w to i32\n  %f = zext i1 %o to i32\n  \
+             %s = shl i32 %f, 8\n  %z = or i32 %s, %x\n  ret i32 %z\n}}\n\
+             define i32 @main() {{\n  %r = call i32 @t(i40 {a}, i40 {b})\n  ret i32 %r\n}}\n"
+        ))
+    };
+    assert_eq!(smul("-1", "3"), 0xfd);
+    assert_eq!(smul("-549755813888", "1"), 0);
+    assert_eq!(smul("-549755813888", "-1"), 0x100);
+    assert_eq!(smul("1048576", "524288"), 0x100);
+    assert_eq!(smul("-1048576", "524288"), 0);
+    assert_eq!(smul("549755813887", "549755813887"), 0x101);
+    // Conversions that saturate to 24 bits, and a signed one of 40.
+    let sat = |op: &str, ty: &str, x: &str, want: &str| {
+        value(&format!(
+            "declare {ty} @llvm.{op}.sat.{ty}.f64(double)\ndefine i32 @t(double %d) noinline {{\n  \
+             %a = call {ty} @llvm.{op}.sat.{ty}.f64(double %d)\n  %b = icmp eq {ty} %a, {want}\n  \
+             %r = zext i1 %b to i32\n  ret i32 %r\n}}\n\
+             define i32 @main() {{\n  %r = call i32 @t(double {x})\n  ret i32 %r\n}}\n"
+        ))
+    };
+    for (op, ty, x, want) in [
+        ("fptosi", "i24", "1.0e9", "8388607"),
+        ("fptosi", "i24", "-1.0e9", "-8388608"),
+        ("fptosi", "i24", "1.0e30", "8388607"),
+        ("fptosi", "i24", "-5.5", "-5"),
+        ("fptosi", "i24", "0x7FF8000000000000", "0"),
+        ("fptosi", "i40", "-1.0e30", "-549755813888"),
+        ("fptoui", "i24", "1.0e9", "16777215"),
+        ("fptoui", "i24", "-3.0", "0"),
+        ("fptoui", "i24", "77.0", "77"),
+        ("fptoui", "i1", "9.0", "true"),
+        ("fptosi", "i32", "1.0e10", "2147483647"),
+    ] {
+        assert_eq!(sat(op, ty, x, want), 1, "{op} {x} to {ty}");
+    }
+    // The bytes above the 128th bit of a constant, of code and of data.
+    for (constant, at, want) in [("-1", 24, 255), ("-2", 0, 254), ("-2", 31, 255), ("7", 16, 0), ("7", 0, 7)] {
+        let text = format!(
+            "@g = global i256 {constant}\ndefine void @t(ptr %q) noinline {{\n  store i256 {constant}, ptr %q\n  \
+             ret void\n}}\ndefine i32 @main() {{\n  %q = alloca i256\n  call void @t(ptr %q)\n  \
+             %w = getelementptr i8, ptr %q, i64 {at}\n  %x = load i8, ptr %w\n  \
+             %h = getelementptr i8, ptr @g, i64 {at}\n  %y = load i8, ptr %h\n  %same = icmp eq i8 %x, %y\n  \
+             %z = zext i8 %x to i32\n  %r = select i1 %same, i32 %z, i32 1000\n  ret i32 %r\n}}\n"
+        );
+        assert_eq!(value(&text), want, "byte {at} of i256 {constant}");
+    }
+}
+
+/// Vectors: an index of an element is a number without sign, the operations
+/// that tell their overflow give a vector of flags, and one of booleans is
+/// the bits of a float.
+#[test]
+fn elements_of_vectors() {
+    let text = "define internal i32 @t(<256 x i8> %v, i8 %i) noinline {
+  %a = extractelement <256 x i8> %v, i8 %i
+  %w = insertelement <256 x i8> %v, i8 5, i8 %i
+  %b = extractelement <256 x i8> %w, i32 200
+  %c = add i8 %a, %b
+  %r = zext i8 %c to i32
+  ret i32 %r
+}
+define i32 @main() {
+  %v = insertelement <256 x i8> zeroinitializer, i8 7, i32 200
+  %r = call i32 @t(<256 x i8> %v, i8 200)
+  ret i32 %r
+}
+";
+    assert_eq!(value(text), 12);
+    let text = "declare { <2 x i32>, <2 x i1> } @llvm.uadd.with.overflow.v2i32(<2 x i32>, <2 x i32>)
+define i32 @t(i32 %x, i32 %y) noinline {
+  %a = insertelement <2 x i32> poison, i32 %x, i32 0
+  %b = insertelement <2 x i32> %a, i32 %y, i32 1
+  %r = call { <2 x i32>, <2 x i1> } @llvm.uadd.with.overflow.v2i32(<2 x i32> %b, <2 x i32> %b)
+  %v = extractvalue { <2 x i32>, <2 x i1> } %r, 0
+  %o = extractvalue { <2 x i32>, <2 x i1> } %r, 1
+  %v1 = extractelement <2 x i32> %v, i32 1
+  %o0 = extractelement <2 x i1> %o, i32 0
+  %o1 = extractelement <2 x i1> %o, i32 1
+  %z0 = zext i1 %o0 to i32
+  %z1 = select i1 %o1, i32 20, i32 0
+  %s = add i32 %z0, %z1
+  %u = add i32 %s, %v1
+  ret i32 %u
+}
+define i32 @main() {
+  %r = call i32 @t(i32 -2, i32 50)
+  ret i32 %r
+}
+";
+    assert_eq!(value(text), 101);
+    let text = "define internal float @t(<32 x i1> %v) noinline {
+  %r = bitcast <32 x i1> %v to float
+  ret float %r
+}
+define i32 @main() {
+  %b = bitcast float 1.5 to <32 x i1>
+  %f = call float @t(<32 x i1> %b)
+  %m = fmul float %f, 10.0
+  %r = fptosi float %m to i32
+  ret i32 %r
+}
+";
+    assert_eq!(value(text), 15);
+    // Without padding between them in memory, as LLVM has them: refused.
+    for (ty, item) in [("<4 x i24>", "i24 1, i24 2, i24 3, i24 4"), ("<4 x i1>", "i1 1, i1 0, i1 1, i1 1")] {
+        let bits = ty[5..].trim_end_matches('>');
+        let store = format!("define internal void @t(ptr %q, {ty} %v) {{\n  store {ty} %v, ptr %q\n  ret void\n}}\n");
+        for text in [
+            store,
+            format!("@h = global {ty} <{item}>\n"),
+            format!("@h = global {{ i8, {ty} }} {{ i8 1, {ty} <{item}> }}\n"),
+        ] {
+            let e = error(&text);
+            assert!(e.message.contains(&format!("vectors of {bits} in memory are not supported")), "{e}");
+        }
+    }
+}
+
+/// A table of distances from itself to other objects, read by an ordinary
+/// load and by `llvm.load.relative`.
+#[test]
+fn a_table_of_distances_is_kept() {
+    let text = "@s = private constant [2 x i8] c\"b\\00\"
+@u = private constant [2 x i8] c\"c\\00\"
+@t = private constant [2 x i32] [i32 trunc (i64 sub (i64 ptrtoint (ptr @s to i64), i64 ptrtoint (ptr @t to i64)) to i32), i32 trunc (i64 sub (i64 ptrtoint (ptr @u to i64), i64 ptrtoint (ptr @t to i64)) to i32)]
+declare ptr @llvm.load.relative.i64(ptr, i64)
+define i32 @plain(i64 %i) noinline {
+  %g = getelementptr i32, ptr @t, i64 %i
+  %o = load i32, ptr %g
+  %x = sext i32 %o to i64
+  %q = getelementptr i8, ptr @t, i64 %x
+  %c = load i8, ptr %q
+  %z = zext i8 %c to i32
+  ret i32 %z
+}
+define i32 @relative(i64 %i) noinline {
+  %k = shl i64 %i, 2
+  %q = call ptr @llvm.load.relative.i64(ptr @t, i64 %k)
+  %c = load i8, ptr %q
+  %z = zext i8 %c to i32
+  ret i32 %z
+}
+define i32 @main() {
+  %a = call i32 @plain(i64 0)
+  %b = call i32 @relative(i64 1)
+  %r = sub i32 %b, %a
+  %s = mul i32 %r, 100
+  %u = add i32 %s, %a
+  ret i32 %u
+}
+";
+    assert_eq!(value(text), 198);
+}
+
+/// The conventions of a call other than those of C that RYVEX has are
+/// refused, not ignored; those where the callee keeps more registers can be
+/// called, and defined where every caller is of the module.
+#[test]
+fn other_conventions_are_refused() {
+    for convention in ["win64cc", "aarch64_vector_pcs", "cc 10", "preserve_nonecc", "ghccc"] {
+        let e = error(&format!("define {convention} void @f() {{\n  ret void\n}}\n"));
+        assert!(e.message.contains(&format!("functions `{convention}` are not supported")), "{e}");
+        let call = format!(
+            "declare {convention} void @f()\ndefine void @g() {{\n  call {convention} void @f()\n  ret void\n}}\n"
+        );
+        let e = error(&call);
+        assert!(e.message.contains(&format!("calls `{convention}` are not supported")), "{e}");
+    }
+    let e = error("define preserve_mostcc void @f() {\n  ret void\n}\n");
+    assert!(e.message.contains("functions `preserve_mostcc` are not supported"), "{e}");
+    let text = "declare preserve_mostcc void @out()
+define internal preserve_mostcc i32 @f(i32 %x) noinline {
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+define fastcc i32 @h() {
+  call preserve_mostcc void @out()
+  %r = call preserve_mostcc i32 @f(i32 4)
+  ret i32 %r
+}
+";
+    ryvex_llvm::import(text, Arch::X86_64).unwrap();
+}
+
+/// Vectors that LLVM passes in vector registers and RYVEX by its elements
+/// are refused where the other side is of another module; so is a vector of
+/// 32 bytes returned by a function made for AVX in a module that is not, and
+/// a structure aligned to 32 given to another module.
+#[test]
+fn values_two_modules_would_not_pass_alike_are_refused() {
+    let linux = "target triple = \"x86_64-unknown-linux-gnu\"\n";
+    let split = |linkage: &str, ty: &str| {
+        format!(
+            "{linux}define {linkage} float @f({ty} %a, float %b) noinline {{\n  ret float %b\n}}\n\
+                 define float @g({ty} %a) {{\n  ret float 1.0\n}}\n"
+        )
+    };
+    let e = error(&split("internal", "<3 x float>"));
+    assert!(e.message.contains("@g: an argument of type <3 x float> shared with another module"), "{e}");
+    let ours = "define internal float @f(<3 x float> %a, float %b) noinline {\n  ret float %b\n}\n\
+                define float @g(float %b) {\n  %r = call float @f(<3 x float> zeroinitializer, float %b)\n  \
+                ret float %r\n}\n";
+    ryvex_llvm::import(&format!("{linux}{ours}"), Arch::X86_64).unwrap();
+    let call =
+        "declare void @o(<2 x i32>)\ndefine void @g() {\n  call void @o(<2 x i32> zeroinitializer)\n  ret void\n}\n";
+    let e = error(&format!("{linux}{call}"));
+    assert!(e.message.contains("an argument of type <2 x i32> shared with another module"), "{e}");
+    ryvex_llvm::import(&format!("{linux}{}", split("internal", "<4 x float>")), Arch::X86_64).unwrap();
+    let avx = format!(
+        "{linux}define <8 x float> @mk() #0 {{\n  ret <8 x float> zeroinitializer\n}}\n\
+         define i32 @base() {{\n  ret i32 0\n}}\nattributes #0 = {{ \"target-features\"=\"+avx\" }}\n"
+    );
+    let e = error(&avx);
+    assert!(e.message.contains("@mk: a vector of 32 bytes returned by a function made for AVX"), "{e}");
+    let over = format!(
+        "{linux}%struct.w = type {{ [4 x i64] }}\ndeclare void @o(ptr byval(%struct.w) align 32)\n\
+         define void @g(ptr %p) {{\n  call void @o(ptr byval(%struct.w) align 32 %p)\n  ret void\n}}\n"
+    );
+    let e = error(&over);
+    assert!(e.message.contains("a structure aligned to more than 16 bytes passed by value"), "{e}");
 }

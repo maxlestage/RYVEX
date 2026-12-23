@@ -152,6 +152,9 @@ fn compile_function_unwind(
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
+    if os == Os::Linux {
+        addresses_by_got(&mut lowered.code.blocks, defined);
+    }
     let wide = lowered.code.classes.contains(&Class::Wide);
     if wide || f.params.iter().any(|t| t.is_wide()) {
         vzeroupper(&mut lowered.code.blocks, f.params.iter().any(|t| t.is_wide()));
@@ -448,6 +451,24 @@ fn assemble<P>(
 /// The symbols a module defines, functions and data.
 pub fn defined_symbols(module: &Module) -> HashSet<&str> {
     module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect()
+}
+
+/// Linux: the address of a symbol the module does not define, which is not
+/// that of a load or a store but a value, read from the global offset table
+/// at any position of the code. A function of a shared library has one
+/// address in the whole program, which the library knows: that of its code.
+/// `lea r, [rip + f]` gives another in an executable of a fixed address,
+/// where GNU ld and gold put a stub of the executable in its place without
+/// telling the library. Where the symbol is of the executable, the linker
+/// makes a `lea` of the load again.
+fn addresses_by_got(blocks: &mut [regalloc::VBlock<Inst>], defined: &dyn Fn(&str) -> bool) {
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && !defined(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
 }
 
 impl Backend for X64 {

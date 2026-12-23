@@ -609,7 +609,7 @@ pub enum Inst {
     },
     /// `mov dst, [rip + sym@GOT]`: the address of a symbol of another image,
     /// read from the entry of the global offset table the linker makes for
-    /// it (macOS).
+    /// it (macOS, position-independent code, and [`addresses_by_got`]).
     LoadGot {
         dst: Reg,
         sym: String,

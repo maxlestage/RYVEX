@@ -20,9 +20,9 @@
 //! - x86-64 System V and AArch64 pass a vector of 16 bytes (`<4 x
 //!   float>`, `<16 x i8>`...) whole, in one register of SSE or of NEON, or
 //!   on the stack aligned to 16: a vector of the IR, which their backends
-//!   place so ([`Pass::Whole`], [`RetForm::Whole`]); but for a variable
-//!   argument, and on Windows on ARM64 for any argument of a function with
-//!   variable arguments. Windows on x86-64 has such a vector of the IR too,
+//!   place so ([`Pass::Whole`], [`RetForm::Whole`]), a variable one too;
+//!   but for a variable argument on macOS, and on Windows on ARM64 for any
+//!   argument of a function with variable arguments. Windows on x86-64 has such a vector of the IR too,
 //!   named or variable, which its backend passes by the address of a copy
 //!   and returns in xmm0, as the convention passes an `__m128`. On x86-64
 //!   System V a vector of 32 bytes (`<8 x float>`...) is whole in a ymm
@@ -233,8 +233,9 @@ pub enum Pass {
     /// An integer (`signext` or `zeroext`) of `bits` bits widened to `to`.
     Widened { signed: bool, bits: u32, to: Type },
     /// `byval(T)`: the `size` bytes behind the pointer, as 8-byte words: of
-    /// the stack, or (`stack` unset) placed as any other argument.
-    ByVal { size: u64, stack: bool },
+    /// the stack, or (`stack` unset) placed as any other argument. `align`
+    /// is that of the copy.
+    ByVal { size: u64, stack: bool, align: u64 },
     /// `byval(T)` where the convention passes the address of a copy of the
     /// `size` bytes, aligned to `align`.
     Copy { size: u64, align: u64 },
@@ -318,7 +319,7 @@ impl Pass {
                 .map(|l| Piece { ty: l.ty, stack: false, joined: l.ty == Type::F32 && l.offset % 8 == 4 })
                 .collect(),
             Pass::Widened { to, .. } => vec![Piece::new(*to, false)],
-            Pass::ByVal { size, stack } | Pass::Words { size, stack } => words(*size, *stack),
+            Pass::ByVal { size, stack, .. } | Pass::Words { size, stack } => words(*size, *stack),
             Pass::Copy { .. } => vec![Piece::new(Type::Ptr, false)],
             Pass::FloatAsInt(_) | Pass::Upper { .. } | Pass::Half(_) => vec![Piece::new(Type::I64, false)],
             Pass::Pair { image, .. } => vec![Piece::new(*image, false)],
@@ -575,20 +576,30 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     }
     if let Some(t) = &attrs.byval {
         let size = lay.size(t)?;
+        // What the attribute says, which may be less than the type asks.
+        let align = if attrs.align != 0 { attrs.align } else { lay.align(t)? };
         return Ok(match abi {
-            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
-            Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
+            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 | Abi::Lp64d => {
+                Pass::ByVal { size, stack: true, align }
+            }
+            Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false, align },
             Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
             Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp | Abi::AapcsSoftfp => unreachable!("see abi32"),
         });
     }
     let ty = lay.resolve(ty)?;
-    // Windows on x86-64 passes a variable one as a named one: by the
-    // address of a copy, which its backend makes.
-    if (variadic.is_none() || abi == Abi::Win64)
-        && let Some(t) = whole(lay, ty)
-    {
+    // A variable one is passed as a named one on x86-64 (Windows: by the
+    // address of a copy, which its backend makes) and on AArch64 Linux.
+    let vector = match variadic {
+        None => whole(lay, ty),
+        Some(_) if matches!(abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64) => vector16(lay, ty),
+        Some(_) => None,
+    };
+    if let Some(t) = vector {
         return Ok(Pass::Whole(t));
+    }
+    if variadic.is_some() && abi == Abi::SysV && whole(lay, ty).is_some() {
+        return Err(Error::new(0, "a vector of 32 bytes as a variable argument is not supported (x86-64)"));
     }
     if let Some(parts) = xmm_parts(lay, ty)? {
         return Ok(Pass::Vector { parts });
@@ -819,15 +830,95 @@ pub struct Settled {
     pub closed: [bool; 2],
 }
 
+/// x86-64 System V: puts whole on the stack the `i128` that finds less than
+/// two integer registers left, which later integers may still take, and
+/// aligns there the `i128` and the structures in memory (`byval`), with
+/// words before them. A structure aligned to more than 16 bytes is at the
+/// offset the convention gives it; its address is then so aligned if the
+/// caller aligned its arguments, which RYVEX does not: `caller` refuses it.
+pub fn settle_sysv(lay: &Layout, types: &[&Ty], passes: &mut [Pass], caller: bool) -> Result<(), Error> {
+    if lay.abi != Abi::SysV {
+        return Ok(());
+    }
+    // The registers taken, and the bytes of the stack.
+    let (mut ints, mut floats, mut stack) = (0, 0, 0u64);
+    for (ty, pass) in types.iter().zip(passes) {
+        let mut align = 8;
+        match pass {
+            Pass::ByVal { align: wanted, .. } => {
+                if *wanted > 16 && caller {
+                    let what = "a structure aligned to more than 16 bytes passed by value";
+                    return Err(Error::new(0, format!("{what} to a function of another module (x86-64)")));
+                }
+                align = (*wanted).max(8);
+            }
+            Pass::Leaves(l) if l.len() == 2 && *lay.resolve(ty)? == Ty::Int(128) && ints + 2 > 6 => {
+                *pass = Pass::Stack(Box::new(pass.clone()));
+                align = 16;
+            }
+            _ => {}
+        }
+        let to = stack.next_multiple_of(align);
+        while stack < to {
+            *pass = Pass::Padded(Box::new(pass.clone()));
+            stack += 8;
+        }
+        // The words before are in the pieces, and counted here.
+        stack -= 8 * padding(pass);
+        for p in pass.pieces() {
+            let taken = if in_float_reg(p.ty) { (&mut floats, 8) } else { (&mut ints, 6) };
+            if !p.stack && *taken.0 < taken.1 {
+                *taken.0 += 1;
+            } else {
+                let size = if p.ty.is_vector() { u64::from(p.ty.bytes()) } else { 8 };
+                stack = stack.next_multiple_of(size) + size;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The words before a value.
+fn padding(pass: &Pass) -> u64 {
+    match pass {
+        Pass::Padded(inner) => 1 + padding(inner),
+        _ => 0,
+    }
+}
+
+/// Whether a value has a vector that LLVM passes in vector registers and
+/// RYVEX by its elements: with a function of another module they would not
+/// meet. On x86-64 System V and PowerPC64; elsewhere clang writes none.
+pub fn split_vectors(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+    if !matches!(lay.abi, Abi::SysV | Abi::Elfv2) || whole(lay, ty).is_some() {
+        return Ok(false);
+    }
+    Ok(match lay.resolve(ty)? {
+        Ty::Vector(n, _) => *n > 1 && float_pairs(lay, ty)?.is_empty(),
+        Ty::Array(_, e) => split_vectors(lay, e)?,
+        Ty::Struct(fields, _) => {
+            for f in fields {
+                if split_vectors(lay, f)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        _ => false,
+    })
+}
+
 /// Starts the values that the convention aligns on 16 bytes at an even
 /// place, with a word before those that would start at an odd one. The
 /// places are the integer registers and then the words of the stack.
 ///
 /// - RISC-V and LoongArch: a variable argument aligned on 16 bytes (an
 ///   `i128`), which a `va_list` looks for at an address so aligned. A named
-///   one takes the next two places, whatever they are.
+///   one takes the next two places, whatever they are while a register is
+///   left, and is aligned on the stack.
 /// - ELFv2: a structure aligned on 16 bytes, which clang passes as an array
-///   (`[2 x i128]`). An `i128` alone is not aligned.
+///   (`[2 x i128]`, aligned whatever the data layout says of `i128`), or in
+///   memory (`byval`). An `i128` alone is not aligned.
 /// - SPARC64: any argument aligned on 16 bytes (an `i128`), named or
 ///   variable, as LLVM 20 and later pass it, and as the `va_arg` of their
 ///   clang looks for it. Their data layout says so (`i128:128`); before,
@@ -845,13 +936,17 @@ pub fn align(lay: &Layout, types: &[&Ty], passes: &mut [Pass], named: usize) -> 
     let (_, float_regs) = arg_regs(abi);
     let (mut places, mut floats) = (0, 0);
     for (i, (ty, pass)) in types.iter().zip(passes.iter_mut()).enumerate() {
-        let wanted = matches!(pass, Pass::Leaves(_))
-            && match abi {
-                Abi::Elfv2 => matches!(lay.resolve(ty)?, Ty::Array(..)),
-                Abi::V9 => true,
-                _ => i >= named,
-            }
-            && lay.align(ty)? == 16;
+        let wanted = match (abi, &*pass) {
+            (Abi::Elfv2, Pass::ByVal { align, .. }) => *align >= 16,
+            (Abi::Elfv2, Pass::Leaves(_)) => match lay.resolve(ty)? {
+                Ty::Array(_, e) => *lay.resolve(e)? == Ty::Int(128) || lay.align(ty)? == 16,
+                _ => false,
+            },
+            (Abi::V9, Pass::Leaves(_)) => lay.align(ty)? == 16,
+            // Past the 8 registers, a place is a word of the stack.
+            (_, Pass::Leaves(_)) => (i >= named || places >= 8) && lay.align(ty)? == 16,
+            _ => false,
+        };
         if wanted && places % 2 == 1 {
             *pass = Pass::Padded(Box::new(pass.clone()));
         }
@@ -973,8 +1068,11 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
     // arguments of such calls are all integers.
     let floats = abi != Abi::WinA64 || variadic || pieces.iter().any(|p| p.ty.is_float());
     for _ in nf..if floats { nf_max } else { nf } {
-        placed.pads.push((placed.types.len(), Type::F64));
-        placed.types.push(Type::F64);
+        // A `va_list` finds a vector register whole on these two.
+        let kept =
+            if variadic && matches!(abi, Abi::SysV | Abi::Aapcs64) { Type::Vector(Lane::F64) } else { Type::F64 };
+        placed.pads.push((placed.types.len(), kept));
+        placed.types.push(kept);
     }
     for (i, p) in pieces.iter().enumerate().filter(|(i, _)| !in_reg[*i]) {
         placed.order[i] = placed.types.len();
@@ -993,7 +1091,7 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
         // on Apple Silicon the size of its type.
         let apple = abi == Abi::Apple64;
         let stack = pieces.iter().zip(&in_reg).filter(|(_, r)| !**r).fold(0, |at: u64, (p, _)| {
-            let size = if apple { u64::from(p.ty.bytes()) } else { 8 };
+            let size = if apple || p.ty.is_vector() { u64::from(p.ty.bytes()) } else { 8 };
             at.next_multiple_of(size) + size
         });
         placed.va_start = stack.next_multiple_of(8) as i64;

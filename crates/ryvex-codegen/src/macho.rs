@@ -338,7 +338,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             (None, false, false) => DATA_CONST,
         };
         let sec = &mut sections[section];
-        let offset = sec.place(&d.bytes, d.align, &[0]);
+        // One of no size (an empty structure of C) has a byte, and so an
+        // address of its own, in a section the file keeps.
+        let bytes: &[u8] = if d.bytes.is_empty() && d.zeros == 0 { &[0] } else { &d.bytes };
+        let offset = sec.place(bytes, d.align, &[0]);
         // The zeros after the bytes of an object are written out.
         if d.zeros > MAX_ZEROS {
             return Err(Error(format!(
@@ -1132,6 +1135,22 @@ mod tests {
             assert_eq!(contents[12..16], (-2i32).to_le_bytes());
             assert_eq!(contents[16..20], (-8i32).to_le_bytes());
             assert_eq!(info.flags, MH_SUBSECTIONS_VIA_SYMBOLS);
+        }
+    }
+
+    /// Objects of no size, those of the empty structures of C, alone in
+    /// their sections: each has its address.
+    #[test]
+    fn objects_of_no_size() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            for writable in [true, false] {
+                let empty = |name: &str| data(name, Linkage::Export, writable, &[], vec![]);
+                let data = vec![empty("a"), empty("b")];
+                let file = write_object(&Object { arch, os: Os::Macos, functions: vec![], data }).unwrap();
+                let info = read(&file).unwrap();
+                let held: Vec<u64> = info.sections.iter().map(|s| s.size).filter(|&size| size > 0).collect();
+                assert!(held.len() == 1 && held[0] >= 2, "{}: {held:?}", arch.name());
+            }
         }
     }
 

@@ -21,7 +21,7 @@ use crate::Error;
 use crate::abi::Abi;
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
-use crate::translate::{Fx, Sc};
+use crate::translate::{Fx, Sc, native};
 use ryvex_codegen::int128::{self, Pair};
 use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
 
@@ -281,7 +281,24 @@ impl Fx<'_, '_> {
                 let fs = self.scalar(&fe)?;
                 let mut out = vec![];
                 for v in x {
-                    out.push(self.convert1(base, fs, ts, v)?);
+                    let Sc::Int(bits) = ts else { return err(format!("llvm.{base}.sat to {}", show(ret))) };
+                    if native(bits) {
+                        out.push(self.convert1(base, fs, ts, v)?);
+                        continue;
+                    }
+                    // Through 64 bits, then the bounds of the width.
+                    let signed = base == "fptosi";
+                    let r = self.convert1(base, fs, Sc::Int(64), v)?;
+                    let max = self.iconst(Type::I64, (1u64 << (bits - signed as u32)) - 1);
+                    let above = self.icmp(if signed { ICond::Sgt } else { ICond::Ugt }, r, max);
+                    let mut r = self.select(above, max, r);
+                    if signed {
+                        let min = self.iconst(Type::I64, (-1i64 << (bits - 1)) as u64);
+                        let below = self.icmp(ICond::Slt, r, min);
+                        r = self.select(below, min, r);
+                    }
+                    let r = self.resize(r, ts.ty());
+                    out.push(self.canon(r, bits));
                 }
                 Ok(out)
             }
@@ -436,14 +453,21 @@ impl Fx<'_, '_> {
                 if self.is_i128(ty) {
                     return self.i128_overflow(base, &x, &y);
                 }
-                let bits = self.int_bits(ty)?;
-                let (r, o) = self.overflow(base, x[0], y[0], bits);
-                Ok(vec![r, o])
+                let bits = self.word_bits(ty)?;
+                // Of vectors: every result, then every flag.
+                let (mut out, mut flags) = (vec![], vec![]);
+                for (x, y) in x.into_iter().zip(y) {
+                    let (r, o) = self.overflow(base, x, y, bits);
+                    out.push(r);
+                    flags.push(o);
+                }
+                out.extend(flags);
+                Ok(out)
             }
             "sadd" | "uadd" | "ssub" | "usub" if parts.get(1) == Some(&"sat") => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
-                let bits = self.int_bits(ty)?;
+                let bits = self.word_bits(ty)?;
                 let mut out = vec![];
                 for i in 0..x.len() {
                     let (r, o) = self.overflow(base, x[i], y[i], bits);
@@ -514,15 +538,6 @@ impl Fx<'_, '_> {
             "load" if two == "load.relative" => {
                 let p = self.arg1(a(0)?)?;
                 let off = self.arg1(a(1)?)?;
-                if let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value
-                    && self.cx.rel_tables.contains(&crate::consts::symbol(g))
-                {
-                    // A table of relative pointers kept as absolute ones,
-                    // of 8 bytes on the targets of 64 bits.
-                    let off2 = self.bin_k(BinOp::Shl, off, (self.lay().ptr_bytes == 8) as u64);
-                    let q = self.ptr_add(p, off2);
-                    return Ok(vec![self.load(Type::Ptr, q, 0)]);
-                }
                 let q = self.ptr_add(p, off);
                 let rel = self.load(Type::I32, q, 0);
                 Ok(vec![self.ptr_add(p, rel)])
@@ -654,6 +669,14 @@ impl Fx<'_, '_> {
         match self.scalar(&e)? {
             Sc::Int(b) => Ok(b),
             _ => err(format!("an integer operation on {}", show(ty))),
+        }
+    }
+
+    /// [`Self::int_bits`] of integers that one RYVEX value holds.
+    fn word_bits(&self, ty: &Ty) -> Result<u32, Error> {
+        match self.int_bits(ty)? {
+            bits @ 1..=64 => Ok(bits),
+            _ => err(format!("an operation that saturates or tells its overflow on {}", show(ty))),
         }
     }
 
@@ -919,6 +942,15 @@ impl Fx<'_, '_> {
                     let back = self.bin_k(BinOp::Shl, p, 64 - bits as u64);
                     let back = self.bin_k(BinOp::AShr, back, 64 - bits as u64);
                     self.icmp(ICond::Ne, back, p)
+                } else if bits < 64 {
+                    // The product of the two numbers in 64 bits, whether it
+                    // is right there, and whether it holds in the width.
+                    let sx = self.sext_in(x, bits);
+                    let sy = self.sext_in(y, bits);
+                    let (p, wraps) = self.overflow(base, sx, sy, 64);
+                    let kept = self.sext_in(p, bits);
+                    let wide = self.icmp(ICond::Ne, kept, p);
+                    self.bin(BinOp::Or, wraps, wide)
                 } else {
                     // y == -1: overflow iff x == MIN; else y != 0 && r / y != x.
                     let min = self.iconst(t, 1u64 << 63);

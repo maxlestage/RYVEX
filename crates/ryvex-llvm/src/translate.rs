@@ -183,10 +183,6 @@ pub struct ModCx<'m> {
     pub aliases: Aliases,
     pub funcs: HashMap<&'m str, &'m llvm::Function>,
     pub sigs: HashMap<&'m str, Result<Sig, Error>>,
-    /// Tables of relative pointers (`trunc (sub (ptrtoint @x, ptrtoint @table))`),
-    /// kept as tables of absolute addresses: RYVEX's data has no relative
-    /// relocations. `llvm.load.relative` reads them.
-    pub rel_tables: std::collections::HashSet<String>,
     /// The module comes from Swift (it has `swiftcc` functions). Its data
     /// goes to the sections it names, where the Swift runtime looks for its
     /// tables, with true relative pointers; and its code reads the
@@ -271,9 +267,65 @@ fn dynamic_alloca_functions(narrow: bool) -> [Function; 2] {
     [alloca, release]
 }
 
+/// Whether a convention is that of C where the callee keeps more registers
+/// than C asks: any function may be called so.
+fn keeps_more(convention: &str) -> bool {
+    matches!(convention, "preserve_mostcc" | "preserve_allcc")
+}
+
+/// Whether both sides of every direct call of a function are of this module.
+fn is_ours(f: &llvm::Function) -> bool {
+    !f.is_declaration() && consts::is_local(f.linkage)
+}
+
+/// x86-64: a function made for AVX returns a vector of 32 bytes in ymm0,
+/// also in a module whose other functions have no AVX, which RYVEX makes
+/// whole without: refused where the other side is not of this module.
+fn check_ymm_results(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Error> {
+    use ryvex_codegen::cpu::{self, Features};
+    if cx.lay.abi != Abi::SysV || cpu::current().has(Features::AVX) || !crate::features_of(m, f).has(Features::AVX) {
+        return Ok(());
+    }
+    let wide = |ty: &Ty| abi::vector32(&cx.lay, ty).is_some();
+    let mut refused = wide(&f.ret) && !is_ours(f);
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let InstKind::Call { ret, callee, .. } = &i.kind
+            && wide(ret)
+        {
+            refused |= match callee {
+                Operand::Const(Const::Global(n)) => {
+                    !n.starts_with("llvm.") && !cx.funcs.get(n.as_str()).is_some_and(|f| is_ours(f))
+                }
+                _ => true,
+            };
+        }
+    }
+    if refused {
+        return Err(Error::new(
+            f.line,
+            format!("@{}: a vector of 32 bytes returned by a function made for AVX in a module that is not", f.name),
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal of a vector RYVEX and LLVM do not pass alike
+/// ([`abi::split_vectors`]).
+fn check_vectors<'t>(lay: &Layout, name: &str, types: impl Iterator<Item = &'t Ty>) -> Result<(), Error> {
+    for ty in types {
+        if abi::split_vectors(lay, ty)? {
+            let what = format!("an argument of type {}", show(ty));
+            return err(format!("{name}: {what} shared with another module is not supported"));
+        }
+    }
+    Ok(())
+}
+
 fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
-    if let Some(a) = &f.ret_attrs.unsupported {
+    if let Some(a) = &f.ret_attrs.unsupported
+        && !(keeps_more(a) && (f.is_declaration() || is_ours(f)))
+    {
         return err(format!("functions `{a}` are not supported"));
     }
     if f.ret_attrs.swiftcc {
@@ -295,6 +347,10 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     }
     abi::halves(&mut passes, f.params.len())?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
+    if !f.is_declaration() && !is_ours(f) {
+        check_vectors(lay, &format!("@{}", f.name), types.iter().copied())?;
+    }
+    abi::settle_sysv(lay, &types, &mut passes, false)?;
     let settled = abi::settle(lay, &types, &mut passes, f.params.first().is_some_and(|p| p.attrs.sret.is_some()))?;
     abi::align(lay, &types, &mut passes, types.len())?;
     for pass in &passes {
@@ -427,7 +483,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         .chain(m.globals.iter().filter(|g| g.init.is_none()).map(|g| &g.name))
         .map(|n| symbol(n))
         .collect();
-    let mut cx = ModCx {
+    let cx = ModCx {
         m,
         lay,
         arch: target.arch,
@@ -435,7 +491,6 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         aliases,
         funcs,
         sigs,
-        rel_tables: Default::default(),
         swift,
         external,
         imports: Default::default(),
@@ -499,11 +554,6 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             out.data.push(d);
             continue;
         }
-        if let Some(d) = relative_table(&cx.lay, &cx.aliases, g, init)? {
-            cx.rel_tables.insert(d.name.clone());
-            out.data.push(d);
-            continue;
-        }
         out.data.push(consts::data(&cx.lay, &cx.aliases, g, init)?);
     }
     // What each function asks of the stack protector, where one asks for
@@ -512,6 +562,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     let protector = crate::ssp::wanted(m, target)?;
     let mut frozen: Vec<crate::freeze::At> = vec![];
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
+        check_ymm_results(&cx, m, f)?;
         let (mut g, values) = function(&cx, f)?;
         frozen.extend(values.into_iter().map(|v| (out.functions.len(), v)));
         if protector {
@@ -567,55 +618,6 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Macos => macho_structors(&mut out, structors),
     }
     Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect() })
-}
-
-/// A table of 32-bit offsets from itself to other symbols (written by LLVM
-/// for lookup tables in position-independent code), as a table of 8-byte
-/// addresses.
-fn relative_table(
-    lay: &Layout,
-    aliases: &Aliases,
-    g: &llvm::Global,
-    init: &Const,
-) -> Result<Option<ryvex_ir::Data>, Error> {
-    let Const::Aggregate(items) = init else { return Ok(None) };
-    if items.is_empty() {
-        return Ok(None);
-    }
-    let mut relocs = vec![];
-    // An address of the target in each entry.
-    let (word, form) = match lay.ptr_bytes {
-        4 => (4, ryvex_ir::RelocForm::Abs32),
-        _ => (8, ryvex_ir::RelocForm::Abs64),
-    };
-    for (i, (_, c)) in items.iter().enumerate() {
-        let Const::Expr(e) = c else { return Ok(None) };
-        let ConstExpr::Cast { op, value, .. } = &**e else { return Ok(None) };
-        let Const::Expr(sub) = &value.1 else { return Ok(None) };
-        let ConstExpr::Bin { op: bop, a, b } = &**sub else { return Ok(None) };
-        if op != "trunc" || bop != "sub" {
-            return Ok(None);
-        }
-        let (Some(CVal::Addr(target, o)), Some(CVal::Addr(base, k))) =
-            (consts::eval(lay, aliases, &a.0, &a.1)?, consts::eval(lay, aliases, &b.0, &b.1)?)
-        else {
-            return Ok(None);
-        };
-        if base != symbol(&g.name) {
-            return Ok(None);
-        }
-        relocs.push(ryvex_ir::Reloc { offset: word * i as u32, symbol: target, addend: o - k, form });
-    }
-    Ok(Some(ryvex_ir::Data {
-        name: symbol(&g.name),
-        linkage: if consts::is_local(g.linkage) { Linkage::Local } else { Linkage::Export },
-        writable: false,
-        align: word,
-        bytes: vec![0; word as usize * items.len()],
-        zeros: 0,
-        section: None,
-        relocs,
-    }))
 }
 
 /// The address of a constructor or a destructor, in the section the C
@@ -870,7 +872,7 @@ impl Sc {
     }
 }
 
-fn native(bits: u32) -> bool {
+pub(crate) fn native(bits: u32) -> bool {
     matches!(bits, 8 | 16 | 32 | 64)
 }
 
@@ -1233,7 +1235,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                         .iter()
                         .enumerate()
                         .map(|(i, l)| {
-                            let word = if i < 2 { (*x >> (64 * i)) as u64 } else { 0 };
+                            // Its sign above the 128 bits known.
+                            let word = (*x >> (64 * i).min(127)) as u64;
                             self.iconst(l.ty, consts::zero_ext(word as i128, l.bits) as u64)
                         })
                         .collect();
@@ -1350,27 +1353,23 @@ impl<'a, 'm> Fx<'a, 'm> {
             let n = pass.pieces().len();
             let mut mine: Vec<Value> = sig.placed.order[k..k + n].iter().map(|&i| params[i]).collect();
             k += n;
-            let pass = match pass {
-                Pass::Stack(inner) => &**inner,
-                pass => pass,
-            };
-            // The word before a value at an even place holds nothing.
-            let pass = match pass {
-                Pass::Padded(inner) => {
+            // Where it goes was chosen; the words before an aligned value
+            // hold nothing.
+            let mut pass = pass;
+            while let Pass::Stack(inner) | Pass::Padded(inner) = pass {
+                if matches!(pass, Pass::Padded(_)) {
                     mine.remove(0);
-                    &**inner
                 }
-                pass => pass,
-            };
+                pass = inner;
+            }
             let vals = match pass {
                 Pass::Leaves(_) => self.wire_back(&p.ty, mine)?,
                 Pass::Widened { bits, .. } => {
                     let v = self.resize(mine[0], container(*bits));
                     vec![self.canon(v, *bits)]
                 }
-                Pass::ByVal { size, .. } => {
-                    let align = p.attrs.byval.as_ref().map_or(Ok(8), |t| self.lay().align(t))?.max(8);
-                    let s = self.slot(size.next_multiple_of(8), align)?;
+                Pass::ByVal { size, align, .. } => {
+                    let s = self.slot(size.next_multiple_of(8), (*align).max(8))?;
                     for (j, &w) in mine.iter().enumerate() {
                         self.store(w, s, 8 * j as i64);
                     }
@@ -1403,7 +1402,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     vec![self.cast(CastOp::Bitcast, bits, *t)]
                 }
                 Pass::Slot { .. } => unreachable!("only variadic arguments"),
-                Pass::Padded(_) | Pass::Stack(_) => unreachable!("one word before a value"),
+                Pass::Padded(_) | Pass::Stack(_) => unreachable!("taken off above"),
                 Pass::ByVal32 { size, align } => {
                     let s = self.slot(size.next_multiple_of(4), *align)?;
                     for (j, &w) in mine.iter().enumerate() {
@@ -2126,6 +2125,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                         let s = self.spill(&vector.ty, &v)?;
                         let i = self.scalar_op(index)?;
                         let size = self.lay().size(&e)?;
+                        // An index is a number without sign.
+                        let i = self.resize(i, Type::I64);
                         let off = self.bin_k_any(i, size);
                         let p = self.ptr_add(s, off);
                         self.load_value(&e, p)?
@@ -2147,6 +2148,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                         let s = self.spill(&vector.ty, &v)?;
                         let i = self.scalar_op(index)?;
                         let size = self.lay().size(&e)?;
+                        // An index is a number without sign.
+                        let i = self.resize(i, Type::I64);
                         let off = self.bin_k_any(i, size);
                         let p = self.ptr_add(s, off);
                         self.store_value(&e, x, p)?;
@@ -2332,11 +2335,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn load_value(&mut self, ty: &Ty, p: Value) -> Result<Vec<Value>, Error> {
-        if let Ty::Vector(_, e) = self.lay().resolve(ty)?
-            && matches!(**e, Ty::Int(1))
-        {
-            return err("vectors of i1 in memory are not supported");
-        }
+        self.lay().in_memory(ty)?;
         let leaves = self.leaves(ty)?;
         let mut out = vec![];
         for l in leaves {
@@ -2355,11 +2354,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn store_value(&mut self, ty: &Ty, v: Vec<Value>, p: Value) -> Result<(), Error> {
-        if let Ty::Vector(_, e) = self.lay().resolve(ty)?
-            && matches!(**e, Ty::Int(1))
-        {
-            return err("vectors of i1 in memory are not supported");
-        }
+        self.lay().in_memory(ty)?;
         let leaves = self.leaves(ty)?;
         if leaves.len() != v.len() {
             return err("a store of a value of another type");
@@ -2760,10 +2755,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                     let b = self.bin_k(BinOp::Shl, b, bit(i, v.len()));
                     acc = self.bin(BinOp::Or, acc, b);
                 }
-                return Ok(vec![self.resize(acc, x.ty)]);
+                let r = self.resize(acc, abi::bits_of(x.ty));
+                return Ok(vec![if x.ty.is_float() { self.cast(CastOp::Bitcast, r, x.ty) } else { r }]);
             }
             if let ([_], true) = (fl.as_slice(), flags(&tl)) {
-                let x = self.resize(v[0], Type::I64);
+                let t = self.ty(v[0]);
+                let x = if t.is_float() { self.cast(CastOp::Bitcast, v[0], abi::bits_of(t)) } else { v[0] };
+                let x = self.resize(x, Type::I64);
                 let mut out = vec![];
                 for i in 0..tl.len() {
                     let b = self.bin_k(BinOp::LShr, x, bit(i, tl.len()));
@@ -2876,7 +2874,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             known = self.cx.funcs.get(n.as_str()).copied();
         }
-        if let Some(a) = &ret_attrs.unsupported {
+        if let Some(a) = ret_attrs.unsupported.as_ref().filter(|a| !keeps_more(a)) {
             return err(format!("calls `{a}` are not supported"));
         }
         if ret_attrs.swiftcc {
@@ -2921,7 +2919,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         swiftself: d.swiftself || a.attrs.swiftself,
                         swifterror: d.swifterror || a.attrs.swifterror,
                         swiftcc: false,
-                        align: a.attrs.align,
+                        align: a.attrs.align.max(d.align),
                         unsupported: d.unsupported.clone().or(a.attrs.unsupported.clone()),
                     }
                 }
@@ -2953,6 +2951,11 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
         }
         abi::halves(&mut passes, nfixed)?;
+        let ours = known.is_some_and(is_ours);
+        if !ours {
+            check_vectors(self.lay(), "a call", types.iter().copied())?;
+        }
+        abi::settle_sysv(self.lay(), &types, &mut passes, !ours)?;
         abi::settle(self.lay(), &types, &mut passes, sret_arg)?;
         abi::align(self.lay(), &types, &mut passes, nfixed)?;
         let mut pieces = vec![];

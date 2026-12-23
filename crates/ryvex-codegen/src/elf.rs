@@ -1381,6 +1381,14 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             word(buf, &|w| (w & 0x9f00_001f) | ((p & 3) << 29) | (((p >> 2) & 0x7ffff) << 5))
         }
         RelocKind::A64AddLo12 => word(buf, &|w| (w & 0xffc0_03ff) | (((target & 0xfff) as u32) << 10)),
+        // x86-64, `mov r, [rip + symbol@GOT]`: there is no global offset
+        // table, and the symbol is near: `lea r, [rip + symbol]`, as a
+        // system linker relaxes it.
+        RelocKind::GotPcRel32 if at >= 2 && buf[at - 2] == 0x8b => {
+            range(i32::try_from(rel).is_ok())?;
+            buf[at - 2] = 0x8d;
+            buf[at..at + 4].copy_from_slice(&enc.u32(rel as u32))
+        }
         // Addresses read from a global offset table: only the linker of
         // macOS builds one for RYVEX.
         RelocKind::GotPcRel32 | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
@@ -1978,7 +1986,18 @@ pub fn link_executable_with(
     }
     // What the linker got, not loaded, for a later optimization.
     if options.is_some_and(|o| o.emit_relocs) {
-        let kept = crate::linkopt::encode_inputs(objs, entry);
+        // As they came: the next link puts the words of `.ctors` and
+        // `.dtors` in the other order itself.
+        let mut inputs = objs.to_vec();
+        for o in &mut inputs {
+            let word = if wide(o.arch) { 8 } else { 4 };
+            for d in &mut o.data {
+                if matches!(d.section.as_deref().and_then(startup_array), Some((_, _, true))) {
+                    *d = reversed_words(d, word);
+                }
+            }
+        }
+        let kept = crate::linkopt::encode_inputs(&inputs, entry);
         sections.push(Section::new(crate::linkopt::LINK_SECTION, SHT_PROGBITS, 0, kept, 1));
     }
     // Program headers: [type, offset, vaddr, filesz, memsz, align, unused].

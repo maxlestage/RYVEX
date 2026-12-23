@@ -1019,6 +1019,14 @@ pub fn predefined(target: Target) -> String {
 #define __riscv_muldiv 1
 #define __riscv_fdiv 1
 #define __riscv_fsqrt 1
+#define __riscv_atomic 1
+#define __riscv_arch_test 1
+#define __riscv_i 2001000
+#define __riscv_m 2000000
+#define __riscv_a 2001000
+#define __riscv_f 2002000
+#define __riscv_d 2002000
+#define __riscv_zicsr 2000000
 ",
         ),
         // ARMv7-A in the A32 instruction set, with VFPv3-D16 and the
@@ -1065,8 +1073,17 @@ pub fn predefined(target: Target) -> String {
 #define __riscv_float_abi_double 1
 #define __riscv_mul 1
 #define __riscv_div 1
+#define __riscv_muldiv 1
 #define __riscv_fdiv 1
 #define __riscv_fsqrt 1
+#define __riscv_atomic 1
+#define __riscv_arch_test 1
+#define __riscv_i 2001000
+#define __riscv_m 2000000
+#define __riscv_a 2001000
+#define __riscv_f 2002000
+#define __riscv_d 2002000
+#define __riscv_zicsr 2000000
 ",
         ),
         Arch::Loongarch64 => s.push_str(
@@ -1098,6 +1115,15 @@ pub fn predefined(target: Target) -> String {
 #define __mips64 1
 #define __mips64__ 1
 #define __mips_isa_rev 2
+#define __mips_n64 1
+#define __mips_abicalls 1
+#define _mips 1
+#define _MIPS_ARCH \"mips64r2\"
+#define _MIPS_ARCH_MIPS64R2 1
+#define _MIPS_ISA _MIPS_ISA_MIPS64
+#define _MIPS_FPSET 32
+#define _MIPS_SPFPSET 32
+#define _MIPS_SZINT 32
 #define __mips_hard_float 1
 #define __mips_fpr 64
 #define _ABIO32 1
@@ -1109,9 +1135,9 @@ pub fn predefined(target: Target) -> String {
 ",
             );
             s.push_str(if arch == Arch::Mips64el {
-                "#define _MIPSEL 1\n#define __MIPSEL__ 1\n"
+                "#define _MIPSEL 1\n#define __MIPSEL 1\n#define __MIPSEL__ 1\n"
             } else {
-                "#define _MIPSEB 1\n#define __MIPSEB__ 1\n"
+                "#define _MIPSEB 1\n#define __MIPSEB 1\n#define __MIPSEB__ 1\n"
             });
             s.push_str(
                 "#define __WCHAR_TYPE__ int

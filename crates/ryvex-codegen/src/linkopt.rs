@@ -363,6 +363,8 @@ fn classes(funcs: &[Func], live: &[bool]) -> Vec<usize> {
     enum Target<'a> {
         Data(usize),
         Func,
+        /// A function whose address is kept: itself, not one like it.
+        Address(usize),
         Missing(&'a str),
     }
     let mut class = vec![0usize; funcs.len()];
@@ -383,6 +385,7 @@ fn classes(funcs: &[Func], live: &[bool]) -> Vec<usize> {
                 .map(|(r, t)| {
                     let t = match t {
                         Some(Def::Data(d)) => Target::Data(*d),
+                        Some(Def::Func(f)) if !is_call(r.kind) => Target::Address(*f),
                         Some(Def::Func(_)) => Target::Func,
                         None => Target::Missing(&r.symbol),
                     };
@@ -706,6 +709,26 @@ mod tests {
         let (plan, _) = super::plan(&funcs, &data, Def::Func(0), &Options { icf: true, ..Options::default() });
         assert_eq!(plan.order, [0, 1, 5, 7]);
         assert_eq!(plan.data, [true]);
+    }
+
+    /// Two functions that give the addresses of two others are not one, the
+    /// two others alike: each of them has an address of its own.
+    #[test]
+    fn functions_that_take_different_addresses_stay_apart() {
+        let kinds = [RelocKind::PcRel32, RelocKind::GotPcRel32, RelocKind::Call32];
+        for (kind, folded) in kinds.into_iter().zip([0, 0, 2]) {
+            let fs = [
+                function("start", &[1; 8], &[(RelocKind::Call32, "f1"), (RelocKind::Call32, "f2")]),
+                function("f1", &[2; 4], &[(kind, "g1")]),
+                function("f2", &[2; 4], &[(kind, "g2")]),
+                function("g1", &[3; 4], &[]),
+                function("g2", &[3; 4], &[]),
+            ];
+            let (funcs, data) = view(&fs, &[]);
+            let options = Options { icf: true, ..Options::default() };
+            let (_, report) = super::plan(&funcs, &data, Def::Func(0), &options);
+            assert_eq!(report.folded_functions, folded, "{kind:?}");
+        }
     }
 
     /// An executable linked with its inputs kept is linked again from them
