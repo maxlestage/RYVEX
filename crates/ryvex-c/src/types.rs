@@ -668,6 +668,11 @@ pub struct Types {
     /// its type, or a record that requires one), which neither `#pragma
     /// pack` nor `packed` lowers, as clang has it.
     pub required_aligns: std::collections::HashMap<u32, u64>,
+    /// The symbols declared weak (`__attribute__((weak))`, `#pragma weak`,
+    /// `weakref`): one the unit defines may be replaced by the definition of
+    /// another module, one it does not may be absent, its address null.
+    /// [`crate::consteval`] does not take their addresses as true.
+    pub weak: std::collections::HashSet<std::rc::Rc<str>>,
 }
 
 impl Types {

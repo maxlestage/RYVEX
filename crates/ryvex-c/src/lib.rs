@@ -226,7 +226,40 @@
 //! `diagnose_if`, `gnu_inline`; what the parser leaves is decided once the
 //! module is optimized ([`fortify`]).
 //!
-//! Not supported, with an error: `_Complex`, inline assembly; `va_arg` of
+//! What a program says of its symbols to the linker, by attributes in any
+//! of their spellings (`__attribute__((weak))`, `((__weak__))`,
+//! `[[gnu::weak]]`), is followed as by GCC and clang ([`parse`]):
+//!
+//! - `weak`, on the definition of a function or of a variable, which another
+//!   module may replace (its code is not inlined, its value not folded), or
+//!   on a declaration, whose symbol may be absent: its address is compared
+//!   with null when the program runs, and is no constant condition;
+//!   `#pragma weak name` says it of the name wherever the pragma is in the
+//!   unit, `#pragma weak name = other` makes a weak name of a definition;
+//! - `alias("target")`, another name of a function or of a variable the unit
+//!   defines, before or after it, through other aliases too; `weakref`;
+//! - `section("name")`, on functions and variables, those `static` of a
+//!   function too, with the type and the flags clang gives the section
+//!   (`.init_array`, `.fini_array`, `.preinit_array`, `.ctors`, `.dtors`,
+//!   `.bss.name`, notes): the program reads one whose name is one of C
+//!   between `__start_name` and `__stop_name`, which the linker of RYVEX
+//!   gives too;
+//! - `used`, what is kept though nothing of the unit names it, and `retain`,
+//!   what the linker keeps too when it leaves out what nothing reaches
+//!   (`SHF_GNU_RETAIN`). A `static` definition with `retain` alone is kept,
+//!   where clang drops it.
+//!
+//! Refused, with an error, besides what GCC and clang refuse: `alias` in a
+//! function, and on macOS, which has none; an alias of a thread-local
+//! variable, and a thread-local one that may be absent; a thread-local
+//! variable in a section that is not one of `.tdata` or `.tbss`; two
+//! sections for one symbol. On Windows the symbols are the weak externals of
+//! COFF, which lld-link does not look for in libraries.
+//!
+//! Not supported, with an error: `ifunc`, `cleanup`, and `ms_abi`,
+//! `sysv_abi` and the conventions of i686 where they change a call (a
+//! function that is only declared with one may stay unused);
+//! `_Complex`, inline assembly; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
 //! pointer; calls to functions of other modules whose structure arguments
 //! or result the IR cannot pass as C does (see [`abi`]). Type qualifiers but
@@ -514,7 +547,8 @@ impl Compiled {
                 .iter()
                 .filter(|f| !f.linkage.is_local() && !f.blocks.is_empty())
                 .map(|f| &f.name)
-                .chain(m.data.iter().filter(|d| !d.linkage.is_local()).map(|d| &d.name));
+                .chain(m.data.iter().filter(|d| !d.linkage.is_local()).map(|d| &d.name))
+                .chain(m.aliases.iter().filter(|a| !a.linkage.is_local()).map(|a| &a.name));
             out.extend(defined.filter(|name| !said.contains_key(name.as_str())).cloned());
         }
         out.sort();
@@ -579,6 +613,8 @@ pub struct Preprocessed {
     /// What `#pragma STDC FENV_ACCESS` says, by the index of the token it is
     /// before, with where it is: `true` for `ON`.
     fenv: Vec<(usize, bool, diag::Loc)>,
+    /// The symbols `#pragma weak` names.
+    weaks: Vec<parse::WeakPragma>,
     /// [`Options::standard`].
     standard: Standard,
 }
@@ -588,12 +624,13 @@ impl Preprocessed {
     /// the version of 32-bit ARM and the convention of its floats
     /// (`ryvex_codegen::arm`, nothing for the default), the kind and text of
     /// each token, the packing of structures, the contraction of
-    /// products (`-ffp-contract=` and its pragmas) and the access to the
-    /// environment of floats. The places of the tokens (lines, files) reach only diagnostics, and are
+    /// products (`-ffp-contract=` and its pragmas), the access to the
+    /// environment of floats and the symbols `#pragma weak` names. The
+    /// places of the tokens (lines, files) reach only diagnostics, and are
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 22\0");
+        out.extend_from_slice(b"ryvex-c front-end 23\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -640,6 +677,10 @@ impl Preprocessed {
         for (at, on, _) in &self.fenv {
             out.extend_from_slice(if *on { b"fenv on " } else { b"fenv off" });
             out.extend_from_slice(&(*at as u64).to_le_bytes());
+        }
+        for w in &self.weaks {
+            let target = w.target.as_deref().map(|t| format!(" = {t}")).unwrap_or_default();
+            out.extend_from_slice(format!("weak {}{target}\0", w.name).as_bytes());
         }
         out
     }
@@ -793,6 +834,7 @@ fn preprocess_source(
     let packs = std::mem::take(&mut pp.packs);
     let contracts = std::mem::take(&mut pp.contracts);
     let fenv = std::mem::take(&mut pp.fenv);
+    let weaks = std::mem::take(&mut pp.weaks);
     Ok(Preprocessed {
         tokens,
         packs,
@@ -802,6 +844,7 @@ fn preprocess_source(
         fp_contract: options.fp_contract,
         contracts,
         fenv,
+        weaks,
         standard: options.standard,
     })
 }
@@ -818,7 +861,8 @@ fn parse_source(
 }
 
 fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.standard == Standard::C23) {
+    let c23 = p.standard == Standard::C23;
+    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.weaks, c23) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }

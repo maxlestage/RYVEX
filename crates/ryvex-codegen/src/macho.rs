@@ -86,6 +86,9 @@ pub const N_SECT: u8 = 0x0e;
 /// In the description of an undefined symbol: it may be absent, its address
 /// is then 0.
 pub const N_WEAK_REF: u16 = 0x40;
+/// In the description of a symbol: the linker keeps it when it leaves out
+/// what nothing reaches.
+pub const N_NO_DEAD_STRIP: u16 = 0x20;
 /// In the description of a symbol: the linker takes one of the definitions
 /// of several objects, a strong one if there is one.
 pub const N_WEAK_DEF: u16 = 0x80;
@@ -473,7 +476,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     };
     for (d, kind) in locals.iter().map(|d| (d, N_SECT)).chain(external.iter().map(|d| (d, N_SECT | N_EXT))) {
         index.insert(d.name, index.len() as u32);
-        let desc = if d.linkage.is_weak() { N_WEAK_DEF } else { 0 } | if d.inside { N_ALT_ENTRY } else { 0 };
+        let kept = obj.symbols.used.iter().any(|u| u.symbol == d.name);
+        let desc = if d.linkage.is_weak() { N_WEAK_DEF } else { 0 }
+            | if d.inside { N_ALT_ENTRY } else { 0 }
+            | if kept { N_NO_DEAD_STRIP } else { 0 };
         add(d.name, kind, number(d.section), desc, sections[d.section].addr + d.offset);
     }
     for &u in &undefined {

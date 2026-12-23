@@ -110,9 +110,10 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             }
         }
     }
-    // Another name may be called from anywhere.
-    for a in &m.aliases {
-        if let Some(&j) = index.get(&a.target) {
+    // Another name may be called from anywhere, as what something outside
+    // may use.
+    for name in m.aliases.iter().map(|a| &a.target).chain(m.used.iter().map(|u| &u.symbol)) {
+        if let Some(&j) = index.get(name) {
             address_taken[j] = true;
         }
     }

@@ -2487,6 +2487,17 @@ pub struct Alias {
     pub offset: u64,
 }
 
+/// A symbol of the module that something the module does not show may use
+/// (`__attribute__((used))` of C, `llvm.used` and `llvm.compiler.used` of
+/// LLVM): it is kept when nothing of the module names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Used {
+    pub symbol: String,
+    /// The linker keeps it too, when it leaves out what nothing reaches
+    /// (`__attribute__((retain))` of C, `llvm.used`).
+    pub retain: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Module {
     pub functions: Vec<Function>,
@@ -2497,6 +2508,9 @@ pub struct Module {
     /// 0, which the program compares before it uses it.
     pub weak_refs: Vec<String>,
     pub aliases: Vec<Alias>,
+    /// The definitions of the module that are kept though nothing names
+    /// them.
+    pub used: Vec<Used>,
 }
 
 impl Module {

@@ -223,9 +223,10 @@ pub struct Unit {
     pub globals: Vec<Variable>,
     /// The functions inlined in those of the unit.
     pub abstracts: Vec<Abstract>,
-    /// The symbol at the start of the code of the unit, and its size: the
-    /// range of the unit.
-    pub code: Option<(String, u64)>,
+    /// The code of the unit: the symbol at the start of each piece, and its
+    /// size. One piece when all is in one section; the functions that are in
+    /// sections of their own are pieces of their own.
+    pub code: Vec<(String, u64)>,
 }
 
 /// What a relocation points to.
@@ -393,6 +394,7 @@ const AB_MORE_PARAMS: u64 = 50;
 const AB_ABSTRACT_BLOCK: u64 = 51;
 const AB_BLOCK_ORIGIN: u64 = 52;
 const AB_BLOCK_RANGES_ORIGIN: u64 = 53;
+const AB_UNIT_RANGES: u64 = 54;
 
 /// An abbreviation: its code, its tag, whether it has children, and its
 /// attributes with their forms.
@@ -492,6 +494,20 @@ fn abbreviations() -> Vec<Abbreviation> {
                 (DW_AT_COMP_DIR, DW_FORM_LINE_STRP),
                 (DW_AT_LOW_PC, DW_FORM_ADDR),
                 (DW_AT_HIGH_PC, DW_FORM_DATA8),
+                (DW_AT_STMT_LIST, DW_FORM_SEC_OFFSET),
+            ],
+        ),
+        (
+            AB_UNIT_RANGES,
+            DW_TAG_COMPILE_UNIT,
+            true,
+            vec![
+                (DW_AT_PRODUCER, DW_FORM_STRP),
+                (DW_AT_LANGUAGE, DW_FORM_DATA2),
+                (DW_AT_NAME, DW_FORM_LINE_STRP),
+                (DW_AT_COMP_DIR, DW_FORM_LINE_STRP),
+                (DW_AT_LOW_PC, DW_FORM_ADDR),
+                (DW_AT_RANGES, DW_FORM_SEC_OFFSET),
                 (DW_AT_STMT_LIST, DW_FORM_SEC_OFFSET),
             ],
         ),
@@ -928,26 +944,45 @@ impl Unit {
         }
         abbrev.push(0);
 
+        // The lists of ranges: of the unit whose code is in several pieces,
+        // of the scopes and the inlined calls split in several.
+        let mut rnglists = Out::new(format);
+        rnglists.u32(0);
+        rnglists.u16(5);
+        rnglists.u8(format.address_size);
+        rnglists.u8(0); // segment selector size
+        rnglists.u32(0); // no table of offsets
         let mut info = Out::new(format);
         info.u32(0);
         info.u16(5);
         info.u8(DW_UT_COMPILE);
         info.u8(format.address_size);
         info.offset_in(".debug_abbrev", 0);
-        info.uleb(AB_UNIT);
+        info.uleb(if self.code.len() > 1 { AB_UNIT_RANGES } else { AB_UNIT });
         info.offset_in(".debug_str", strs.add(&self.producer));
         info.u16(DW_LANG_C11);
         let name = self.files.first().map(String::as_str).unwrap_or("");
         info.offset_in(".debug_line_str", line_strs.add(name));
         info.offset_in(".debug_line_str", line_strs.add(&self.dir));
-        match &self.code {
-            Some((symbol, size)) => {
+        match self.code.as_slice() {
+            [(symbol, size)] => {
                 info.addr(symbol, 0);
                 info.u64(*size);
             }
-            None => {
+            [] => {
                 info.n(0, format.address_size as usize);
                 info.u64(0);
+            }
+            pieces => {
+                // Each range says its own address: 0 is that of the unit.
+                info.n(0, format.address_size as usize);
+                info.offset_in(".debug_rnglists", rnglists.bytes.len() as u32);
+                for (symbol, size) in pieces {
+                    rnglists.u8(DW_RLE_START_LENGTH);
+                    rnglists.addr(symbol, 0);
+                    rnglists.uleb(*size);
+                }
+                rnglists.u8(DW_RLE_END_OF_LIST);
             }
         }
         info.offset_in(".debug_line", 0);
@@ -1086,15 +1121,8 @@ impl Unit {
         loclists.u8(format.address_size);
         loclists.u8(0); // segment selector size
         loclists.u32(0); // no table of offsets
-        // The lists of ranges of the scopes and the inlined calls split in
-        // several.
-        let mut rnglists = Out::new(format);
-        rnglists.u32(0);
-        rnglists.u16(5);
-        rnglists.u8(format.address_size);
-        rnglists.u8(0); // segment selector size
-        rnglists.u32(0); // no table of offsets
-        let mut w = Entries { info, refs, strs, loclists, rnglists, lists: 0, ranges_lists: 0, abstracts: vec![] };
+        let ranges_lists = usize::from(self.code.len() > 1);
+        let mut w = Entries { info, refs, strs, loclists, rnglists, lists: 0, ranges_lists, abstracts: vec![] };
         for g in &self.globals {
             if matches!(g.location, Location::Expr(_) | Location::Symbol(_)) {
                 w.variable(g, AB_GLOBAL, "");
@@ -1419,9 +1447,26 @@ mod tests {
                 ..Function::default()
             }],
             globals: vec![Variable { external: true, ..var("g", 1, Location::Symbol("g".into())) }],
-            code: Some(("f".into(), 32)),
+            code: vec![("f".into(), 32)],
             abstracts: vec![],
         }
+    }
+
+    /// A unit whose functions are in several sections says the range of
+    /// each.
+    #[test]
+    fn a_unit_in_several_sections() {
+        let mut u = unit();
+        u.code.push(("g".into(), 200));
+        let sections = u.write(Format::LE64);
+        let ranges = sections.last().unwrap();
+        assert_eq!(ranges.name, ".debug_rnglists");
+        // The header of 12 bytes, then a start of 8 bytes and a length each.
+        let symbols: Vec<(u64, &Target)> = ranges.relocs.iter().map(|r| (r.offset, &r.target)).collect();
+        assert_eq!(symbols, [(13, &Target::Symbol("f".into())), (23, &Target::Symbol("g".into()))]);
+        assert_eq!((ranges.bytes[21], &ranges.bytes[31..]), (32, &[0xc8, 0x01, DW_RLE_END_OF_LIST][..]));
+        let named = sections[1].relocs.iter().any(|r| r.target == Target::Section(".debug_rnglists"));
+        assert!(named);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! Exported symbols are the roots, those another module may replace among
 //! them ([`ryvex_ir::Linkage::Weak`]), and the data objects and the functions that name
 //! their section (a runtime finds them there), but for the functions of a
-//! section of `.text`, which says where the code goes and no more; a function
+//! section of `.text`, which says where the code goes and no more. So are the
+//! definitions something outside may use ([`ryvex_ir::Module::used`]). A function
 //! reaches the symbols it calls or
 //! takes the address of, a data object the symbols whose addresses it holds.
 //! An alias reaches its target, and a name reached that is an alias keeps it.
@@ -28,6 +29,7 @@ pub fn run(m: &mut Module) -> bool {
         .map(|f| &f.name)
         .chain(m.data.iter().filter(|d| d.linkage.is_kept() || d.section.is_some()).map(|d| &d.name))
         .chain(m.aliases.iter().filter(|a| a.linkage.is_kept()).map(|a| &a.name))
+        .chain(m.used.iter().map(|u| &u.symbol))
     {
         if live.insert(name.clone()) {
             work.push(name.clone());

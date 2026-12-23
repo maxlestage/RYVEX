@@ -419,6 +419,17 @@ pub struct Unit {
     /// `false` for `default` (and `protected`). The others have the
     /// visibility of the command line (`-fvisibility=`).
     pub visibility: HashMap<Rc<str>, bool>,
+    /// The section `__attribute__((section(...)))` names for a function or a
+    /// variable, by symbol (those only declared too).
+    pub sections: HashMap<Rc<str>, Rc<str>>,
+    /// The definitions with `__attribute__((used))` or `retain`, kept when
+    /// nothing of the unit names them: `true` for those the linker keeps too
+    /// (`retain`).
+    pub used: HashMap<Rc<str>, bool>,
+    /// The other names of its definitions (`__attribute__((alias(...)))`,
+    /// `#pragma weak name = target`), in the order of their declarations.
+    /// Those that are weak are in [`Types::weak`], as the other symbols.
+    pub aliases: Vec<AliasDef>,
     /// The functions declared `__attribute__((constructor))` or
     /// `destructor`, in the order of their declarations.
     pub inits: Vec<Structor>,
@@ -458,6 +469,17 @@ pub struct Unit {
     /// The widest atomic operation of the target, in bytes: 0 where there is
     /// none ([`ryvex_codegen::threads::atomic_bytes`]).
     pub atomic_bytes: u32,
+}
+
+/// Another name of a function or a variable of the unit.
+#[derive(Clone, Debug)]
+pub struct AliasDef {
+    pub name: Rc<str>,
+    /// The function or the variable, never another alias.
+    pub target: Rc<str>,
+    /// Declared `static`.
+    pub local: bool,
+    pub loc: Loc,
 }
 
 /// A function declared `__attribute__((constructor))` or `destructor`, with

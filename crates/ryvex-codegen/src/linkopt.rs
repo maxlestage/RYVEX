@@ -206,10 +206,11 @@ pub(crate) fn record(report: Report) {
 /// ([`Options::emit_relocs`]).
 pub const LINK_SECTION: &str = ".ryvex.link";
 
-const MAGIC: &[u8] = b"RYVEX-LINK-2";
+const MAGIC: &[u8] = b"RYVEX-LINK-4";
 
 /// The bytes of [`LINK_SECTION`]: the entry, then each object, its target,
-/// its functions, its data, the symbols that may be absent and its aliases.
+/// its functions, its data, the symbols that may be absent, its aliases and
+/// the definitions something outside may use.
 pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(MAGIC);
@@ -229,6 +230,16 @@ pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
         o.symbols.weak_refs.iter().for_each(|s| w.str(s));
         w.uint(o.symbols.aliases.len() as u64);
         o.symbols.aliases.iter().for_each(|a| binary::write_alias(&mut w, a));
+        w.uint(o.symbols.sections.len() as u64);
+        for (function, section) in &o.symbols.sections {
+            w.str(function);
+            w.str(section);
+        }
+        w.uint(o.symbols.used.len() as u64);
+        for u in &o.symbols.used {
+            w.str(&u.symbol);
+            w.bool(u.retain);
+        }
     }
     w.bytes
 }
@@ -258,6 +269,13 @@ pub fn decode_inputs(bytes: &[u8]) -> Result<(Vec<Object>, String)> {
         }
         for _ in 0..r.count().map_err(bad)? {
             o.symbols.aliases.push(binary::read_alias(r).map_err(bad)?);
+        }
+        for _ in 0..r.count().map_err(bad)? {
+            o.symbols.sections.push((r.str().map_err(bad)?, r.str().map_err(bad)?));
+        }
+        for _ in 0..r.count().map_err(bad)? {
+            let symbol = r.str().map_err(bad)?;
+            o.symbols.used.push(ryvex_ir::Used { symbol, retain: r.bool().map_err(bad)? });
         }
         objs.push(o);
     }
@@ -297,12 +315,16 @@ pub(crate) enum Def {
 pub(crate) struct Func<'a> {
     pub f: &'a CompiledFunction,
     pub targets: Vec<Option<Def>>,
+    /// Kept though nothing reaches it ([`Object::retains`]).
+    pub retain: bool,
 }
 
 /// A data object, and what each of its relocations names.
 pub(crate) struct Obj<'a> {
     pub d: &'a Data,
     pub targets: Vec<Option<Def>>,
+    /// Kept though nothing reaches it, as what names a section is.
+    pub retain: bool,
 }
 
 /// Where each function goes.
@@ -345,7 +367,8 @@ fn reach(funcs: &[Func], data: &[Obj], entry: Def, home: &[usize]) -> (Vec<bool>
     let mut live_f = vec![false; funcs.len()];
     let mut live_d = vec![false; data.len()];
     let mut stack = vec![entry];
-    stack.extend(data.iter().enumerate().filter(|(_, o)| o.d.section.is_some()).map(|(i, _)| Def::Data(i)));
+    stack.extend(funcs.iter().enumerate().filter(|(_, f)| f.retain).map(|(i, _)| Def::Func(i)));
+    stack.extend(data.iter().enumerate().filter(|(_, o)| o.retain).map(|(i, _)| Def::Data(i)));
     while let Some(d) = stack.pop() {
         let targets = match d {
             Def::Func(i) => {
@@ -664,10 +687,18 @@ mod tests {
                 .map(Def::Func)
                 .or_else(|| data.iter().position(|d| d.name == s).map(Def::Data))
         };
-        let funcs =
-            fs.iter().map(|f| Func { f, targets: f.relocs.iter().map(|r| find(&r.symbol)).collect() }).collect();
-        let objs =
-            data.iter().map(|d| Obj { d, targets: d.relocs.iter().map(|r| find(&r.symbol)).collect() }).collect();
+        let funcs = fs
+            .iter()
+            .map(|f| Func { f, targets: f.relocs.iter().map(|r| find(&r.symbol)).collect(), retain: false })
+            .collect();
+        let objs = data
+            .iter()
+            .map(|d| Obj {
+                d,
+                targets: d.relocs.iter().map(|r| find(&r.symbol)).collect(),
+                retain: d.section.is_some(),
+            })
+            .collect();
         (funcs, objs)
     }
 

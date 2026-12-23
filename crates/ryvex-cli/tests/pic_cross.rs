@@ -9,7 +9,9 @@
 //! used by a program of clang and the other way round, and libraries of
 //! both opened by `dlopen` from programs of both. Then `ryvex cc` links for
 //! the target itself (`-shared`, `-pie`, and an executable of fixed
-//! address), with the linker and the C library of the target.
+//! address), with the linker and the C library of the target. The symbols
+//! of a library and of its program that the loader chooses between, those
+//! that may be absent and the other names are in `symbols_shared.c`.
 //!
 //! The C library, its headers and its dynamic loader are those of Debian's
 //! cross packages, under `/usr` or `$RYVEX_CROSS_ROOT/usr`; the tests are
@@ -508,7 +510,48 @@ fn shared_libraries_in(
     cross.ryvex(&dir, &["-O0", "plain.c", "-L.", "-lclang", "-o", "plain"]);
     assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
     assert_eq!(cross.run(&dir, "plain", &[]), (Some(0), "12 zero\n".to_string()), "{} plain", m.triple);
+    symbols_of_a_library(&cross, &dir);
     eprintln!("{}: shared libraries and programs of position run with {} {name}", m.triple, cross.clang);
+}
+
+/// The symbols of a library and of its program, `symbols_shared.c`: the
+/// library by RYVEX at -O0 and -O2 with a program of clang, one of clang
+/// with a program of position of RYVEX, and both by RYVEX, which links them;
+/// the program has what the library asks for, or not. What clang's two sides
+/// print is what each prints.
+fn symbols_of_a_library(cross: &Cross, dir: &TempDir) {
+    dir.write("sides.c", include_str!("symbols_shared.c"));
+    let library = ["-DLIBRARY", "-fPIC", "-shared", "-O2", "sides.c", "-o", "libbyclang.so"];
+    cross.clang(dir, &library);
+    for level in ["-O0", "-O2"] {
+        let object = format!("sym{level}.o");
+        cross.ryvex(dir, &["-DLIBRARY", "-fPIC", level, "-c", "sides.c", "-o", &object]);
+        cross.clang(dir, &["-shared", &object, "-o", &format!("libbyryvex{level}.so")]);
+    }
+    assert!(!readelf(dir, &["-dW", "libbyryvex-O2.so"]).contains("TEXTREL"));
+    for side in ["-DWEAK", "-DSTRONG"] {
+        cross.clang(dir, &[side, "sides.c", "-L.", "-lbyclang", "-o", "sides"]);
+        let want = cross.run(dir, "sides", &[]);
+        assert!(want.0 == Some(0) && want.1.contains("records 3: 636\nplaced 6\n"), "{}: {want:?}", cross.m.triple);
+        for library in ["byryvex-O0", "byryvex-O2"] {
+            cross.clang(dir, &[side, "sides.c", "-L.", &format!("-l{library}"), "-o", "sides"]);
+            assert_eq!(cross.run(dir, "sides", &[]), want, "{} {side} {library}", cross.m.triple);
+        }
+        for level in ["-O0", "-O2"] {
+            cross.ryvex(dir, &[side, "-fPIE", level, "-c", "sides.c", "-o", "side.o"]);
+            for library in ["byclang", "byryvex-O2"] {
+                cross.clang(dir, &["-pie", "side.o", "-L.", &format!("-l{library}"), "-o", "sides"]);
+                let what = format!("{} {side}, the program by ryvex {level}, {library}", cross.m.triple);
+                assert_eq!(cross.run(dir, "sides", &[]), want, "{what}");
+            }
+        }
+        // Of fixed address, linked by RYVEX; of position for LoongArch, where
+        // ld.lld gives the code of RYVEX for a fixed address the place of a
+        // stub instead of the variable of a library.
+        let position = if cross.m.triple.starts_with("loongarch64") { "-pie" } else { "-no-pie" };
+        cross.ryvex(dir, &["-O2", position, side, "sides.c", "-L.", "-lbyryvex-O2", "-o", "sides"]);
+        assert_eq!(cross.run(dir, "sides", &[]), want, "{} {side}, linked by ryvex", cross.m.triple);
+    }
 }
 
 #[test]

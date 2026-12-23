@@ -1179,6 +1179,7 @@ impl Parser {
                                 format!("'{name}' has the attribute '{attribute}', which is not supported"),
                             );
                         }
+                        self.uses_symbol(&name, &sym);
                         let volatile = self.globals.get(&sym).is_some_and(|g| self.unit.globals[g.index].volatile);
                         Ok(Expr { volatile, ..mk(ExprKind::Global(sym), ty, loc) })
                     }

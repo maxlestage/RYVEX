@@ -191,12 +191,14 @@ b0:
 /// adds, into a Windows executable: the symbols the object does not define
 /// are imported from `msvcrt.dll`, or from `libraries` when one of them
 /// names the symbol, and `kernel32.dll`. A symbol none of them has is an
-/// error here, not when the program is loaded; so is a variable of the
+/// error here, not when the program is loaded, unless it is one that may be
+/// absent; so is a variable of the
 /// library the program names directly, not through the address the loader
 /// writes for it (`__imp_name`, what `__declspec(dllimport)` reads).
 pub fn link_program(obj: Object, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
-    let defined: std::collections::HashSet<&str> =
+    let mut defined: std::collections::HashSet<&str> =
         obj.functions.iter().map(|f| f.name.as_str()).chain(obj.data.iter().map(|d| d.name.as_str())).collect();
+    defined.extend(obj.symbols.aliases.iter().map(|a| a.name.as_str()));
     let code = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
     let data = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
     for symbol in code.chain(data).filter(|s| !defined.contains(s)) {
@@ -209,6 +211,10 @@ pub fn link_program(obj: Object, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
             continue;
         }
         if !has_variable(name) {
+            // The address of one the program does not need is null.
+            if obj.may_be_absent(symbol) {
+                continue;
+            }
             return Err(Error(format!("undefined symbol {name}: {DLL} does not have it")));
         }
         if !through_address {

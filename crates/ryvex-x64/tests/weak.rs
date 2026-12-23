@@ -418,3 +418,78 @@ int main(void) {
         }
     }
 }
+
+/// What the module says is kept is in the program though nothing reaches
+/// it, by the linker of RYVEX and by those of the system, asked to leave out
+/// what nothing reaches; the rest is left out by those that do.
+#[test]
+fn what_is_kept_is_in_the_program() {
+    // A linker that does not know the flag of a section it keeps
+    // (`SHF_GNU_RETAIN`), as gold, is not asked.
+    let text = |k: u8| {
+        let bytes = |what: &str| format!("\"{what}-{k}-of-the-program\"");
+        format!(
+            "retain @kept
+retain @constant
+retain @named
+retain @zeros
+retain @code
+data mut @kept = {}
+data @constant = {}
+data mut @named section \"records\" = {}
+data @beside section \"records\" = {}
+data mut @zeros align 8 = \"\" zeroes 64
+fn @code() -> ptr {{ b0: v0:ptr = addr @reached ret v0 }}
+data @reached = {}
+",
+            bytes("kept"),
+            bytes("constant"),
+            bytes("named"),
+            bytes("beside"),
+            bytes("reached"),
+        )
+    };
+    // The program reads the section of its code between its two symbols.
+    let codes = "retain @in_codes
+fn @in_codes() section \"codes\" { b0: ret }
+export fn @_start() -> i8 {
+b0:
+  v0:ptr = addr @__start_codes
+  v1:ptr = addr @__stop_codes
+  v2:i8 = icmp eq v0, v1
+  ret v2
+}";
+    let start = module(&format!("{}\n{codes}", text(1)));
+    let objects = [start, module(&text(2))].map(|m| X64.compile(&m).unwrap());
+    let everything = ryvex_codegen::linkopt::Options::all();
+    let keep = ryvex_codegen::linkopt::Options { emit_relocs: true, ..Default::default() };
+    let kept = elf::link_executable_with(&objects, "_start", Some(&keep)).unwrap().0;
+    let mut linked = vec![
+        ("RYVEX", elf::link_executable_with(&objects, "_start", Some(&everything)).unwrap().0),
+        ("RYVEX, linked again", ryvex_codegen::linkopt::relink(&kept, &everything).unwrap().0),
+    ];
+    let dir = TempDir::new("kept-elf");
+    let paths: Vec<_> = (0..2).map(|i| dir.0.join(format!("{i}.o"))).collect();
+    for (path, o) in paths.iter().zip(&objects) {
+        let bytes = elf::write_object(o).unwrap();
+        // The header tells the flag is that of GNU.
+        assert_eq!(bytes[7], 3);
+        std::fs::write(path, bytes).unwrap();
+    }
+    for linker in ["ld.bfd", "ld.lld"].into_iter().filter(|l| have(l)) {
+        let exe = dir.0.join(linker);
+        let out = Command::new(linker).args(["-static", "--gc-sections", "-o"]).arg(&exe).args(&paths).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{linker}: {}", String::from_utf8_lossy(&out.stderr));
+        linked.push((linker, std::fs::read(&exe).unwrap()));
+    }
+    for (linker, file) in &linked {
+        let has = |what: &str| file.windows(what.len()).any(|w| w == what.as_bytes());
+        for k in [1, 2] {
+            for name in ["kept", "constant", "named", "reached"] {
+                assert!(has(&format!("{name}-{k}-of-the-program")), "{linker}: {name} of {k}");
+            }
+        }
+        assert!(has("in_codes"), "{linker}");
+    }
+}

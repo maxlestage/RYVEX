@@ -79,8 +79,8 @@ use ryvex_codegen::stack_protector::Holds;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
-    BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc, Scalar,
-    SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Value, Wrap,
+    Alias, BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc,
+    Scalar, SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Used, Value, Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -187,7 +187,11 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     let mut module = Module::default();
     let mut lines = vec![];
     let mut variadic = BTreeMap::new();
-    let defined: HashSet<Rc<str>> = unit.functions.iter().map(|f| f.name.clone()).collect();
+    // Those whose code is the one that runs: another module may replace a
+    // weak one, which is called as any function of another module.
+    let weak = &unit.types.weak;
+    let defined: HashSet<Rc<str>> =
+        unit.functions.iter().map(|f| f.name.clone()).filter(|f| !weak.contains(f)).collect();
     for (i, s) in unit.strings.iter().enumerate() {
         module.data.push(Data {
             name: str_symbol(i as u32).to_string(),
@@ -203,6 +207,12 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     for g in &unit.globals {
         let d = global_data(g, unit)?;
         if unit.emulated_tls && unit.thread_locals.contains(&g.name) {
+            if let Some(section) = &d.section {
+                return err(
+                    g.loc,
+                    format!("the thread-local variable '{}' cannot be placed in the section \"{section}\"", g.name),
+                );
+            }
             module.data.extend(android::emulated_tls(d, types_pointer(unit)));
         } else if unit.elf_tls && unit.thread_locals.contains(&g.name) {
             module.data.push(tls::define(d).or_else(|e| err(g.loc, e))?);
@@ -254,9 +264,14 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         l.holds = fg.holds;
         l.fast_contract = fg.fast_kept;
         lines.push(l);
+        fg.func.section = unit.sections.get(&fg.def.name).map(|s| s.to_string());
+        if weak.contains(&fg.def.name) {
+            fg.func.linkage = Linkage::Weak;
+        }
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
+    symbols(unit, &mut module);
     structors(unit, &mut module);
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| {
@@ -265,6 +280,36 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         f
     }));
     Ok((module, variadic.into_iter().collect(), lines))
+}
+
+/// What the unit says of its symbols besides their definitions: the other
+/// names, the symbols that may be absent and those that are kept.
+fn symbols(unit: &Unit, module: &mut Module) {
+    module.aliases.extend(unit.aliases.iter().map(|a| Alias {
+        name: a.name.to_string(),
+        linkage: match a.local {
+            true => Linkage::Local,
+            false if unit.types.weak.contains(&a.name) => Linkage::Weak,
+            false => Linkage::Export,
+        },
+        target: a.target.to_string(),
+        offset: 0,
+    }));
+    let defined: HashSet<&str> = module.definitions().map(|(name, _)| name).collect();
+    let weak = unit.types.weak.iter().map(|s| s.to_string());
+    // A thread-local variable that is emulated has another name, and that
+    // of its bytes is reached from it.
+    let absent = |s: &str| !defined.contains(s) && !unit.thread_locals.contains(s);
+    let mut weak_refs: Vec<String> = weak.filter(|s| absent(s)).collect();
+    let control = |s: &str| android::emutls_control(s);
+    let names = unit.used.iter().map(|(s, &retain)| match unit.emulated_tls && unit.thread_locals.contains(s) {
+        true => Used { symbol: control(s), retain },
+        false => Used { symbol: s.to_string(), retain },
+    });
+    let mut used: Vec<Used> = names.filter(|u| defined.contains(u.symbol.as_str())).collect();
+    weak_refs.sort_unstable();
+    used.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+    (module.weak_refs, module.used) = (weak_refs, used);
 }
 
 /// The constructors and destructors of a unit: their addresses, in the
@@ -456,12 +501,12 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     // `__DATA_CONST` (macOS) and `.rdata` (Windows).
     Ok(Data {
         name: g.name.to_string(),
-        linkage: g.linkage,
+        linkage: if unit.types.weak.contains(&g.name) { Linkage::Weak } else { g.linkage },
         writable: !g.readonly,
         align: align as u32,
         bytes,
         zeros: 0,
-        section: None,
+        section: unit.sections.get(&g.name).map(|s| s.to_string()),
         relocs,
     })
 }

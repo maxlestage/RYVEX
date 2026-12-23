@@ -97,10 +97,10 @@
 //! `linkonce_odr`. The section a definition names is kept, and what is
 //! `hidden` is told apart ([`Imported::hidden`]); `dso_local` is not read,
 //! the code of the backends reaches the symbols as its position asks
-//! ([`ryvex_codegen::pic`]). An `ifunc` is refused. Of the symbols of
-//! `llvm.used`, those that are `linkonce_odr` are kept; one of the module's
-//! own (`static` with `__attribute__((used))`) is kept if it names its
-//! section, and removed by the optimizer otherwise when nothing names it.
+//! ([`ryvex_codegen::pic`]). An `ifunc` is refused. The symbols of
+//! `llvm.used` and `llvm.compiler.used` are the [`ryvex_ir::Module::used`] of
+//! the module, kept when nothing names them, those of the first by the
+//! linker too.
 //!
 //! Volatile and atomic accesses are calls the optimizer leaves alone, the
 //! atomic ones sequentially consistent (see the module `memory`).

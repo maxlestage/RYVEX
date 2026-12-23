@@ -728,6 +728,13 @@ fn symbols_no_library_has_are_refused() {
     // In the initializer of a variable too.
     let pointed = link("int frobnicate(int);\nint (*f)(int) = frobnicate;\nint main(void) { return f(1); }\n");
     assert_eq!(pointed.unwrap_err(), "undefined symbol frobnicate: msvcrt.dll does not have it");
+    // One that may be absent, and another name of a function of the program.
+    link(
+        "int frobnicate(int) __attribute__((weak));\nint one(void) { return 1; }\n\
+         int other(void) __attribute__((alias(\"one\")));\n\
+         int main(void) { return frobnicate ? frobnicate(1) : other(); }\n",
+    )
+    .unwrap();
     // The functions of C99 `msvcrt.dll` lacks.
     for name in ["snprintf", "strtoll", "round"] {
         let refused = link(&format!("int {name}();\nint main(void) {{ return {name}(); }}\n")).unwrap_err();

@@ -19,8 +19,8 @@
 //!   of calls), the fingerprint of the callee, so that a change of a function
 //!   reaches every function it can be inlined into, through any number of
 //!   calls; for a local callee, also how many calls name it and whether its
-//!   address is taken (the inliner takes a local function called once
-//!   whatever its size). Otherwise only the signature and attributes of the
+//!   address is taken or it is one of [`Module::used`] (the inliner takes a
+//!   local function called once whatever its size). Otherwise only the signature and attributes of the
 //!   callee, whether the module defines it, and whether it is on a cycle;
 //! - each data object it names: its size, alignment, section and whether it
 //!   is writable; from `-O1`, the bytes of a read-only one, which the
@@ -49,7 +49,7 @@ use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 7";
+const FORMAT: &str = "ryvex-fingerprint 8";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -339,8 +339,10 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
             }
         }
     }
-    for a in &m.aliases {
-        if let Some(&j) = index.get(a.target.as_str()) {
+    // Another name is one more way to it, as what something outside may use
+    // is ([`Module::used`]).
+    for name in m.aliases.iter().map(|a| &a.target).chain(m.used.iter().map(|u| &u.symbol)) {
+        if let Some(&j) = index.get(name.as_str()) {
             address_taken[j] = true;
         }
     }

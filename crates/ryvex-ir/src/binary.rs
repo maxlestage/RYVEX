@@ -896,7 +896,8 @@ pub fn read(bytes: &[u8]) -> Result<Function> {
 }
 
 /// The bytes of a whole module: its data objects, its functions, the
-/// symbols that may be absent, then its aliases.
+/// symbols that may be absent, its aliases, then the symbols kept though
+/// nothing names them.
 pub fn module(m: &Module) -> Vec<u8> {
     let mut w = Writer::new();
     w.uint(m.data.len() as u64);
@@ -907,6 +908,11 @@ pub fn module(m: &Module) -> Vec<u8> {
     m.weak_refs.iter().for_each(|s| w.str(s));
     w.uint(m.aliases.len() as u64);
     m.aliases.iter().for_each(|a| write_alias(&mut w, a));
+    w.uint(m.used.len() as u64);
+    for u in &m.used {
+        w.str(&u.symbol);
+        w.bool(u.retain);
+    }
     w.bytes
 }
 
@@ -930,6 +936,10 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.aliases.push(read_alias(r)?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.used.push(Used { symbol: r.str()?, retain: r.bool()? });
     }
     if !r.at_end() {
         return Err(bad());

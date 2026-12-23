@@ -1947,7 +1947,10 @@ $inline = comdat any
 @instance = weak_odr global [2 x i32] [i32 3, i32 4], align 4
 @tentative = common global i32 0
 @kept = linkonce_odr global i32 8
-@llvm.used = appending global [1 x ptr] [ptr @kept], section "llvm.metadata"
+@only = internal global i32 9
+@also = internal global i32 10
+@llvm.used = appending global [2 x ptr] [ptr @kept, ptr @only], section "llvm.metadata"
+@llvm.compiler.used = appending global [2 x ptr] [ptr @only, ptr @also], section "llvm.metadata"
 @mine = internal global i32 6, section "records", align 4
 @absent_data = extern_weak global i32
 @table = global [3 x ptr] [ptr @absent, ptr @second, ptr @weak_name], section ".init_array.7"
@@ -1990,10 +1993,12 @@ not:
     assert_eq!(run(text).1, 33);
     let m = imported(text);
     let linkage = |name: &str| m.definitions().find(|d| d.0 == name).unwrap_or_else(|| panic!("{name}")).1;
-    for name in ["inline", "once"] {
+    for name in ["inline", "once", "kept"] {
         assert_eq!(linkage(name), Linkage::Once, "{name}");
     }
-    for name in ["any", "weak_one", "instance", "tentative", "kept", "weak_name"] {
+    let used: Vec<(&str, bool)> = m.used.iter().map(|u| (u.symbol.as_str(), u.retain)).collect();
+    assert_eq!(used, [("also", false), ("kept", true), ("only", true)]);
+    for name in ["any", "weak_one", "instance", "tentative", "weak_name"] {
         assert_eq!(linkage(name), Linkage::Weak, "{name}");
     }
     for name in ["table", "f", "main", "second", "of_f", "of_of_f"] {

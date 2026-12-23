@@ -22,7 +22,7 @@ use ryvex_ir::{
     BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp,
     Value, Wrap,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The name [`structors_in_main`] gives the `main` of a module with static
 /// constructors or destructors for Linux; a new `main` calls the
@@ -515,8 +515,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         elf_tls: target.elf_tls(),
     };
     let mut out = Module { aliases: names, ..Default::default() };
-    // The symbols of `llvm.used` and `llvm.compiler.used`.
-    let mut used: HashSet<String> = HashSet::new();
+    // The symbols of `llvm.used`, which the linker keeps too, and of
+    // `llvm.compiler.used`.
+    let mut used: BTreeMap<String, bool> = BTreeMap::new();
     let functions = m.functions.iter().filter(|f| f.linkage == llvm::Linkage::ExternWeak).map(|f| &f.name);
     let globals = m.globals.iter().filter(|g| g.linkage == llvm::Linkage::ExternWeak);
     if let Some(g) = globals.clone().find(|g| g.thread_local) {
@@ -552,7 +553,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         if matches!(g.name.as_str(), "llvm.used" | "llvm.compiler.used") {
             if let Some(init) = &g.init {
-                used.extend(consts::data(&cx.lay, &cx.aliases, g, init)?.relocs.into_iter().map(|r| r.symbol));
+                for r in consts::data(&cx.lay, &cx.aliases, g, init)?.relocs {
+                    *used.entry(r.symbol).or_default() |= g.name == "llvm.used";
+                }
             }
             continue;
         }
@@ -640,14 +643,11 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: s, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
         });
     }
-    // An inline function or variable marked `used` is kept when nothing of
-    // the module names it.
-    let functions = out.functions.iter_mut().map(|f| (&f.name, &mut f.linkage));
-    for (name, linkage) in functions.chain(out.data.iter_mut().map(|d| (&d.name, &mut d.linkage))) {
-        if *linkage == Linkage::Once && used.contains(name) {
-            *linkage = Linkage::Weak;
-        }
-    }
+    // Those the module defines: a thread-local variable that is emulated has
+    // another name, and is not one.
+    let defined: HashSet<&str> = out.definitions().map(|(name, _)| name).collect();
+    used.retain(|symbol, _| defined.contains(symbol.as_str()));
+    out.used = used.into_iter().map(|(symbol, retain)| ryvex_ir::Used { symbol, retain }).collect();
     // The priorities were checked to fit 16 bits.
     match target.os {
         Os::Linux | Os::Freebsd(_) => {

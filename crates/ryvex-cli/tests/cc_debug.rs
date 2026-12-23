@@ -649,6 +649,50 @@ fn check(t: &Target) {
     inlined(t, &dir.0, &start);
     typedefs(t, &dir.0, &start);
     aligned(t, &dir.0, &start);
+    sections(t, &dir.0, &start);
+}
+
+/// Functions in sections of their own, a weak one and one that is kept: the
+/// unit says the range of each, so that a debugger finds the file, the line
+/// and the parameters of all of them, and of `main` in the common section.
+const SECTIONS: &str = "\
+__attribute__((section(\"placed_here\"), noinline)) int inc(int x) {
+    int y = x + 5;
+    return y;
+}
+__attribute__((weak, noinline)) int twice(int a) {
+    int b = a * 2;
+    return b;
+}
+__attribute__((used, retain)) static int kept(int c) {
+    return c - 1;
+}
+static int counted __attribute__((section(\"counters\"), used)) = 40;
+int main(void) {
+    int r = inc(1);
+    r += twice(3);
+    r += kept(2);
+    return r + counted;
+}
+";
+
+fn sections(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("sections.c"), SECTIONS).unwrap();
+    let programs = build(t, dir, start, "sections.c", 53);
+    let commands = ["break inc", "break twice", "break kept", "info args", "bt", "print counted", "continue", "bt"];
+    let more = ["continue", "bt"];
+    let commands = [&commands[..], &more].concat();
+    let Some(out) = debug(t, &programs[0], &commands) else { return };
+    for stop in ["1, inc (x=1) at sections.c:2", "2, twice (a=3) at sections.c:6", "3, kept (c=2) at sections.c:10"] {
+        assert!(out.contains(&format!("Breakpoint {stop}\n")), "{name}: {stop}:\n{out}");
+    }
+    assert!(out.contains("\nx = 1\n") && out.contains("$1 = 40\n"), "{name}:\n{out}");
+    if t.unwinds {
+        for line in [14, 15, 16] {
+            assert!(out.contains(&format!("in main () at sections.c:{line}\n")), "{name}: line {line}:\n{out}");
+        }
+    }
 }
 
 /// A program of `dir` built at `-O0` and `-O2` for a target, its objects

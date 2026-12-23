@@ -107,7 +107,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                 (UnOp::BitNot, Const::Int(v)) => int(!v),
                 (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u128),
                 (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u128),
-                (UnOp::LogNot, Const::Addr(..)) => int(0),
+                (UnOp::LogNot, c @ Const::Addr(..)) => int(!truth(&c, types)? as u128),
                 _ => None,
             }
         }
@@ -243,7 +243,8 @@ fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
 }
 
 /// Whether an integer constant expression is true; `None` for any other
-/// expression (an address may be that of a weak symbol, null).
+/// expression (an address may be that of a weak symbol, null: see
+/// [`Types::weak`]).
 pub fn known_truth(e: &Expr, types: &Types) -> Option<bool> {
     match eval(e, types)? {
         Const::Int(v) => Some(v != 0),
@@ -271,7 +272,8 @@ fn truth(c: &Const, types: &Types) -> Option<bool> {
         Const::Int(v) => Some(*v != 0),
         Const::Float(f) => Some(*f != 0.0),
         Const::Quad(q) => Some(!quad::is_zero(*q, types.ld_format())),
-        Const::Addr(..) => Some(true),
+        // That of a weak symbol may be null.
+        Const::Addr(s, _) => (!types.weak.contains(s)).then_some(true),
     }
 }
 

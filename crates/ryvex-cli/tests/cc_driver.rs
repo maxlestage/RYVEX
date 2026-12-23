@@ -640,6 +640,74 @@ fn a_function_of_a_shared_library_has_one_address() {
     }
 }
 
+/// The symbols of a shared library and of its program, `symbols_shared.c`,
+/// each of them by RYVEX, at -O0 and -O2, or by the system's compiler or
+/// clang: weak definitions of the library the program replaces or not, what
+/// the library asks of a program that may not have it, other names, a
+/// section read between its two symbols, a constructor placed in
+/// `.init_array`.
+#[test]
+fn symbols_of_a_shared_library() {
+    if !can_build() || !installed("readelf") || std::env::consts::ARCH != "x86_64" {
+        eprintln!("skipped: needs the system's C compiler for x86-64 and readelf");
+        return;
+    }
+    let dir = TempDir::new("symbols");
+    dir.write("sides.c", include_str!("symbols_shared.c"));
+    let compilers: Vec<&str> = ["cc", "clang"].into_iter().filter(|c| installed(c)).collect();
+    let build = |compiler: &str, args: &[&str]| {
+        let out = Command::new(compiler).args(args).current_dir(&dir.0).output().unwrap();
+        assert!(out.status.success(), "{compiler} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let library = ["-DLIBRARY", "-fPIC", "-shared", "sides.c", "-o"];
+    let mut libraries = vec![];
+    for level in ["-O0", "-O2"] {
+        let name = format!("ryvex{level}");
+        done(&dir, &[&[level], &library[..], &[&format!("lib{name}.so")]].concat());
+        assert!(!readelf(&dir, &["-dW", &format!("lib{name}.so")]).contains("TEXTREL"));
+        let symbols = readelf(&dir, &["--dyn-syms", "-W", &format!("lib{name}.so")]);
+        for (symbol, bind) in [("hook", "WEAK"), ("level", "WEAK"), ("callback", "WEAK"), ("other", "GLOBAL")] {
+            let found = symbols.lines().any(|l| l.split_whitespace().nth(7) == Some(symbol) && l.contains(bind));
+            assert!(found, "{symbol} {bind}:\n{symbols}");
+        }
+        libraries.push(name);
+    }
+    for compiler in &compilers {
+        build(compiler, &[&["-O2"], &library[..], &[&format!("lib{compiler}.so")]].concat());
+        libraries.push(compiler.to_string());
+    }
+    let mut programs = 0;
+    for side in ["-DWEAK", "-DSTRONG"] {
+        let mut want = None;
+        for library in libraries.iter().rev() {
+            let link = format!("-l{library}");
+            let args = [side, "sides.c", "-L.", &link, "-o", "program"];
+            let mut check = |who: &str| {
+                let got = run_with_libs(&dir, "program", &[]);
+                let want = want.get_or_insert_with(|| got.clone());
+                assert_eq!(got, *want, "{side}, the library by {library}, the program by {who}");
+                programs += 1;
+            };
+            for compiler in &compilers {
+                build(compiler, &args);
+                check(compiler);
+            }
+            for mode in [["-O0", "-no-pie"], ["-O2", "-no-pie"], ["-O0", "-pie"], ["-O2", "-pie"]] {
+                done(&dir, &[&mode[..], &args].concat());
+                check(&format!("ryvex {mode:?}"));
+            }
+        }
+        let first = if side == "-DSTRONG" {
+            "hook 101, level 44\ncallback 1001, setting 55, weakref 1002\n"
+        } else {
+            "hook 2, level 3\ncallback -1, setting -1, weakref -1\n"
+        };
+        let (status, text) = want.unwrap();
+        assert!(status == 0 && text.starts_with(first) && text.contains("records 3: 636\nplaced 6\n"), "{text}");
+    }
+    eprintln!("the symbols of a shared library: {programs} programs print the same");
+}
+
 /// Position-independent code for AArch64: the relocations of the global
 /// offset table, and a shared library that `ld.lld` links without
 /// relocations of the text.

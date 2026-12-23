@@ -87,6 +87,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fno-pic, -fno-PIE...   code of a fixed address (the default)
   -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)
                    unless __attribute__((visibility(\"default\"))) says otherwise
+                   (the other attributes of symbols are followed too: weak, weakref,
+                   alias, section, used, retain, and #pragma weak; ifunc, and alias
+                   for macOS, are refused)
   -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
   -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,

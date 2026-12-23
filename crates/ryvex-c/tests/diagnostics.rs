@@ -45,22 +45,19 @@ fn attributes_not_supported() {
         "the attribute 'cleanup' is not supported",
     );
     check(
-        "int a = 1;\nextern int b __attribute__((__alias__(\"a\")));\n",
+        "int f(int);\nint g(int) __attribute__((ifunc(\"choose\")));\n",
         2,
-        29,
-        "the attribute 'alias' is not supported",
+        27,
+        "the attribute 'ifunc' is not supported",
     );
     // On a symbol only declared, as in <pthread.h>: refused where it is used
     // or defined.
-    let declared = "__attribute__((ms_abi)) int f(int);\nextern int w __attribute__((section(\"s\")));\n";
+    let declared = "__attribute__((ms_abi)) int f(int);\nint g(void);\n";
     ryvex_c::compile_str("t.c", declared, &Options::new(Arch::X86_64, Level::O0)).expect("declarations alone");
     let used = "'f' has the attribute 'ms_abi', which is not supported";
     check(&format!("{declared}int g(void) {{ return f(1); }}\n"), 3, 22, used);
-    check(&format!("{declared}int *g(void) {{ return &w; }}\n"), 3, 24, "'w' has the attribute 'section'");
-    check(&format!("{declared}int w = 1;\n"), 3, 5, "the attribute 'section' is not supported");
     check("__attribute__((ms_abi)) int f(int a) { return a; }\n", 1, 16, "the attribute 'ms_abi' is not supported");
     check("int (*p)(int) __attribute__((ms_abi));\n", 1, 30, "the attribute 'ms_abi' is not supported");
-    check("int t __attribute__((section(\"s\")));\n", 1, 22, "the attribute 'section' is not supported");
     check("struct s { int a; } __attribute__((ms_struct));\n", 1, 36, "the attribute 'ms_struct' is not supported");
     check(
         "struct s { int a; } __attribute__((scalar_storage_order(\"big-endian\")));\n",
@@ -70,6 +67,143 @@ fn attributes_not_supported() {
     );
     check("typedef float c __attribute__((mode(SC)));\n", 1, 37, "the mode 'SC' is not supported");
     check("typedef float c __attribute__((mode(SI)));\n", 1, 37, "the mode is not one of the type 'float'");
+}
+
+/// The convention of Windows on x86-64 Linux, and that of System V on
+/// Windows, wherever a call would follow it; where they are those of the
+/// target, or where nothing is called (the convention of i686 on another),
+/// they are left.
+#[test]
+fn conventions_of_another_system() {
+    let ms = "the attribute 'ms_abi' is not supported";
+    let sysv = "the attribute 'sysv_abi' is not supported";
+    let programs = [
+        ("int f(int a) @;\nint g(void) { return f(1); }\n", 2, 22, "'f' has the attribute '"),
+        ("int f(int) @;\nint (*p)(int) = f;\n", 2, 17, "'f' has the attribute '"),
+        ("typedef int (@ *callback)(int);\n", 1, 29, ""),
+        ("typedef int callback(int) @;\n", 1, 42, ""),
+        ("struct s { int (@ *member)(int); };\n", 1, 32, ""),
+        ("int g(int (@ *p)(int)) { return p(1); }\n", 1, 27, ""),
+        ("int g(void *p) { return ((int (@ *)(int))p)(1); }\n", 1, 47, ""),
+        ("int g(void *p) { int (@ *q)(int) = p; return q(1); }\n", 1, 38, ""),
+        ("void g(void) { int f(int) @; }\n", 1, 42, ""),
+    ];
+    let windows = || Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O0);
+    let linux = || Options::new(Arch::X86_64, Level::O0);
+    for (text, line, col, message) in programs {
+        for (attribute, all, refused, taken) in
+            [("ms_abi", ms, linux(), windows()), ("sysv_abi", sysv, windows(), linux())]
+        {
+            let text = text.replace('@', &format!("__attribute__(({attribute}))"));
+            check_as(refused, &text, line, col, if message.is_empty() { all } else { message });
+            for options in [taken, Options::new(Arch::Aarch64, Level::O0)] {
+                ryvex_c::compile_str("t.c", &text, &options).unwrap_or_else(|e| panic!("{text}{e}"));
+            }
+        }
+    }
+    check("[[gnu::ms_abi]] int f(int a) { return a; }\n", 1, 8, ms);
+}
+
+/// The attributes of symbols where GCC and clang refuse them, or where
+/// RYVEX does.
+#[test]
+fn symbols_for_the_linker() {
+    // Weak and of the unit alone.
+    let message = "'x' is weak, and cannot be static";
+    check("static int x __attribute__((weak));\n", 1, 29, message);
+    check("#pragma weak x\nstatic int x(void) { return 1; }\n", 1, 2, message);
+    check("static int x(void);\nint x(void) __attribute__((weak));\nint x(void) { return 1; }\n", 2, 28, message);
+    check("void f(void) { static int x __attribute__((weak)); }\n", 1, 44, message);
+    check(
+        "void f(void) { int x __attribute__((weak)); }\n",
+        1,
+        37,
+        "the attribute 'weak' on a variable without linkage",
+    );
+    // Sections.
+    let no_symbol = "the attribute 'section' only applies to functions and variables with static storage";
+    check("void f(void) { int x __attribute__((section(\"s\"))); }\n", 1, 37, no_symbol);
+    check("typedef int t __attribute__((section(\"s\")));\n", 1, 30, no_symbol);
+    check("struct s { int a __attribute__((section(\"s\"))); };\n", 1, 33, no_symbol);
+    check("void f(int a __attribute__((section(\"s\")))) {}\n", 1, 29, no_symbol);
+    check("int a __attribute__((section(\"\")));\n", 1, 30, "the attribute 'section' takes a string that is a name");
+    check("int a __attribute__((section));\n", 1, 22, "the attribute 'section' takes a string");
+    check(
+        "int a __attribute__((section(\"s\")));\nextern int a __attribute__((section(\"t\")));\n",
+        2,
+        29,
+        "'a' was declared in the section \"s\"",
+    );
+    check(
+        "_Thread_local int a __attribute__((section(\"s\"))) = 1;\n",
+        1,
+        19,
+        "the thread-local variable 'a' cannot be placed in the section \"s\"",
+    );
+    // Other names.
+    let unknown = "'b' is an alias of 'a', which the unit does not define";
+    check("extern int a;\nextern int b __attribute__((alias(\"a\")));\n", 2, 29, unknown);
+    check("extern int a;\n#pragma weak b = a\n", 2, 2, unknown);
+    check("int a;\nint b __attribute__((alias(\"a\")));\n", 2, 22, "'b' has the attribute 'alias'");
+    check(
+        "int a(void) { return 1; }\nint b(void) __attribute__((alias(\"a\"))) { return 2; }\n",
+        2,
+        28,
+        "'b' has the attribute 'alias'",
+    );
+    check(
+        "int a(void) { return 1; }\nint b(void) __attribute__((alias(\"a\")));\nint b(void) { return 2; }\n",
+        2,
+        28,
+        "'b' is defined, and an alias of 'a'",
+    );
+    check(
+        "int a(void) __attribute__((alias(\"b\")));\nint b(void) __attribute__((alias(\"a\")));\n",
+        1,
+        28,
+        "'a' is an alias of itself",
+    );
+    check(
+        "int a(void) { extern int b(void) __attribute__((alias(\"a\"))); return b(); }\n",
+        1,
+        49,
+        "the attribute 'alias' in a function is not supported",
+    );
+    check(
+        "_Thread_local int a;\nextern _Thread_local int b __attribute__((alias(\"a\")));\n",
+        2,
+        43,
+        "an alias of a thread-local variable ('b') is not supported",
+    );
+    check(
+        "int a(void) __attribute__((weakref(\"b\")));\n",
+        1,
+        28,
+        "'a' has the attribute 'weakref', and must be static",
+    );
+    check(
+        "static int a(void) __attribute__((weakref));\n",
+        1,
+        35,
+        "the attribute 'weakref' needs the name of its target",
+    );
+    // The address of a symbol that may be absent is no constant condition.
+    let constant = "the initializer of an object with static storage is not constant";
+    check("extern int a __attribute__((weak));\nint b = &a ? 1 : 2;\n", 2, 12, constant);
+    check("extern int a;\nint *p = &a;\nextern int a __attribute__((weak));\nint b = !&a;\n", 4, 9, constant);
+    check(
+        "extern _Thread_local int a __attribute__((weak));\nint f(void) { return &a != 0; }\n",
+        1,
+        43,
+        "a thread-local variable that may be absent ('a') is not supported",
+    );
+    // macOS has no other names, and its sections are in a segment.
+    let macos = || Options::for_target(Target::new(Arch::Aarch64, Os::Macos), Level::O0);
+    let aliases = "the attribute 'alias' is not supported on macOS";
+    check_as(macos(), "int a;\nextern int b __attribute__((alias(\"_a\")));\n", 2, 29, aliases);
+    check_as(macos(), "int a;\n#pragma weak b = a\n", 2, 2, "'#pragma weak' with another name is not supported");
+    let section = "a section of macOS is named \"segment,section\"";
+    check_as(macos(), "int a __attribute__((section(\"records\")));\n", 1, 30, section);
 }
 
 /// A variable of each thread where RYVEX does not reach one: not shared in

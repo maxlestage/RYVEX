@@ -2106,19 +2106,19 @@ impl Machine {
     }
 
     /// Modules compiled apart, linked by RYVEX into a static executable:
-    /// the entry and the startup code with the first, which defines `main`.
+    /// the entry and the startup code with the one that defines `main`.
     fn executable_of(self, modules: Vec<ryvex_ir::Module>) -> Vec<u8> {
         use ryvex_codegen::runtime;
         let mut objects = vec![];
         let mut entry = None;
-        for (i, mut m) in modules.into_iter().enumerate() {
+        for mut m in modules {
             if self.ilp32() {
                 runtime::link_into_32(&mut m).unwrap();
             } else {
                 runtime::link_into(&mut m).unwrap();
             }
             let mut start = None;
-            if i == 0 {
+            if m.function("main").is_some() {
                 let callee = runtime::add_startup(&mut m, if self.ilp32() { 4 } else { 8 }).unwrap();
                 start = Some(runtime::start_calling(self.start(), callee));
             }
@@ -2129,7 +2129,7 @@ impl Machine {
             }
             objects.push(obj);
         }
-        elf::link_executable(&objects, &entry.expect("a first module"))
+        elf::link_executable(&objects, &entry.expect("a module with main"))
             .unwrap_or_else(|e| panic!("{}: link: {e}", self.name()))
     }
 
@@ -2247,6 +2247,151 @@ fn constructors_of_static_executables_on_aarch64_and_riscv64() {
 fn constructors_of_static_executables_on_the_other_targets() {
     for m in [LOONGARCH64, PPC64LE, MIPS64EL, MIPS64, S390X, PPC64, SPARC64, RISCV32, ARMV7] {
         constructors_of_static_executables(m);
+    }
+}
+
+/// The symbols of two files of C, `linux/symbols.c`: weak definitions that
+/// the other file replaces or not, symbols that may be absent, `weakref`,
+/// other names, definitions placed in sections and read between the two
+/// symbols of the section, constructors placed in `.init_array`. Each file
+/// is compiled by ryvex-c (at -O0 and -O2) or by clang, in every
+/// combination, and linked in both orders, on which the choice between two
+/// weak definitions depends: by `ld.lld` with the C library of the target
+/// or without, by GNU ld on an x86-64 host, where GCC compiles the files
+/// too, and by RYVEX alone. Every program prints what clang's does.
+fn symbols_of_two_files(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/symbols.c");
+    // The C library of big-endian PowerPC64 is of ELFv1.
+    let libc = if m.arch == Arch::Ppc64 { None } else { m.libc(clang) };
+    let system = if libc.is_none() { m.system_with_startup() } else { vec![] };
+    let host = m.arch == Arch::X86_64 && m.qemu().is_none();
+    let run = |name: &str, objects: [&[u8]; 2]| -> Vec<(&str, (String, Option<i32>))> {
+        let mut runs = vec![(
+            "ld.lld",
+            match &libc {
+                Some(libc) => m.run_with_libc(name, &objects, libc),
+                None => m.run(name, &[&system, objects[0], objects[1]]),
+            },
+        )];
+        if host && have("cc") {
+            let dir = TempDir::new(&format!("{name}-gnu-ld"));
+            let mut cc = Command::new("cc");
+            cc.current_dir(&dir.0).arg("-no-pie");
+            for (i, o) in objects.iter().enumerate() {
+                std::fs::write(dir.0.join(format!("{i}.o")), o).unwrap();
+                cc.arg(format!("{i}.o"));
+            }
+            let out = cc.args(["-o", "program"]).output().unwrap();
+            assert!(out.status.success(), "{name}: cc: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(dir.0.join("program")).output().unwrap();
+            runs.push(("cc", (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())));
+        }
+        runs
+    };
+    let halves = [&["FIRST"][..], &["SECOND"]];
+    let of_clang = halves.map(|d| m.by_clang(clang, &source, d));
+    // The two orders of the files on the command of the linker.
+    let orders = [[0, 1], [1, 0]];
+    let want = orders.map(|[a, b]| run("symbols-cc", [&of_clang[a], &of_clang[b]]).remove(0).1);
+    for (i, (text, status)) in want.iter().enumerate() {
+        let first = [1, 2][i];
+        assert!(text.starts_with(&format!("weak function: {first}\n")), "{}: {text}", m.name());
+        assert!(text.lines().count() == 45 && *status == Some(9), "{}: {status:?} {text}", m.name());
+    }
+    let mut programs = 0;
+    let mut check = |what: &str, order: usize, got: (String, Option<i32>)| {
+        let want = &want[order];
+        assert!(got == *want, "{} {what}: {:?} {}", m.name(), got.1, difference(&got.0, &want.0));
+        programs += 1;
+    };
+    let mut others = vec![(clang.to_string(), of_clang)];
+    if host && have("gcc") {
+        others.push(("gcc".into(), halves.map(|d| m.by_clang("gcc", &source, d))));
+    }
+    for level in [Level::O0, Level::O2] {
+        let modules = halves.map(|d| {
+            ryvex_c::compile_unit(&source, &m.options(level, d)).unwrap_or_else(|e| panic!("{}: {e}", m.name())).module
+        });
+        let objects = halves.map(|d| m.by_ryvex(&source, level, d));
+        for (i, order) in orders.iter().enumerate() {
+            for (other, of_other) in &others {
+                for by_ryvex in [[true, false], [false, true], [true, true]] {
+                    let of = order.map(|half| if by_ryvex[half] { &objects[half] } else { &of_other[half] });
+                    let who = by_ryvex.map(|r| if r { "ryvex-c" } else { other });
+                    for (linker, got) in run(&format!("symbols-{level:?}"), of.map(|o| &o[..])) {
+                        let what =
+                            format!("at {level:?}, main by {}, the rest by {}, {order:?}, {linker}", who[0], who[1]);
+                        check(&what, i, got);
+                    }
+                }
+            }
+            let exe = m.executable_of(order.map(|half| modules[half].clone()).to_vec());
+            let got = m.run_executable(&format!("symbols-{level:?}-own"), &exe);
+            check(&format!("at {level:?}, {order:?}, linked by RYVEX"), i, got);
+        }
+    }
+    eprintln!("{}: the symbols of two files, {programs} programs as clang's", m.name());
+}
+
+/// `linux/ctors.c` in the static executables of RYVEX, and by clang and
+/// GCC with GNU ld on an x86-64 host: the constructors in the order of the
+/// startup code (`ld.lld` leaves `.ctors` where nothing reads it).
+fn constructors_by_their_section(m: Machine) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/ctors.c");
+    let want = |text: &str| text.replace('\0', "") == "before_all prioritized first second main end second ";
+    if m.arch == Arch::X86_64 && m.qemu().is_none() {
+        for compiler in ["clang", "gcc"].into_iter().filter(|c| have(c)) {
+            let dir = TempDir::new(&format!("ctors-{compiler}"));
+            let program = dir.0.join("program");
+            let mut command = Command::new(compiler);
+            command.args(["-w", "-no-pie", "-fuse-ld=bfd"]).arg(&source).arg("-o").arg(&program);
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{compiler}: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&program).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(want(&text) && out.status.code() == Some(3), "{compiler}: {:?} {text}", out.status);
+        }
+    }
+    if m.qemu().is_some_and(|q| !have(q)) {
+        eprintln!("no {}: skipped", m.qemu);
+        return;
+    }
+    for (level, defines) in [(Level::O0, &[][..]), (Level::O2, &[]), (Level::O0, &["ARRAYS"]), (Level::O2, &["ARRAYS"])]
+    {
+        let c = ryvex_c::compile_unit(&source, &m.options(level, defines));
+        let c = c.unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+        assert!(ryvex_c::is_freestanding(&c.module), "{}", m.name());
+        let (text, status) = m.run_executable(&format!("ctors-{level:?}"), &m.executable(&c.module));
+        assert!(want(&text) && status == Some(3), "{} at {level:?}: {status:?} {text}", m.name());
+    }
+}
+
+#[test]
+fn symbols_of_two_files_on_x86_64_and_i686() {
+    symbols_of_two_files(X86_64);
+    symbols_of_two_files(I686);
+}
+
+#[test]
+fn symbols_of_two_files_on_aarch64_and_riscv64() {
+    symbols_of_two_files(AARCH64);
+    symbols_of_two_files(RISCV64);
+}
+
+#[test]
+fn symbols_of_two_files_on_the_other_targets() {
+    for m in [LOONGARCH64, PPC64LE, MIPS64EL, MIPS64, S390X, PPC64, SPARC64, RISCV32, ARMV7] {
+        symbols_of_two_files(m);
+    }
+}
+
+#[test]
+fn constructors_by_their_section_on_every_target() {
+    for m in
+        [X86_64, I686, AARCH64, RISCV64, LOONGARCH64, PPC64LE, MIPS64EL, MIPS64, S390X, PPC64, SPARC64, RISCV32, ARMV7]
+    {
+        constructors_by_their_section(m);
     }
 }
 

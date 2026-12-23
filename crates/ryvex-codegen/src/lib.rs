@@ -76,7 +76,7 @@ pub mod weak;
 pub mod windows;
 pub mod x87;
 
-use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects};
+use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects, Used};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1198,6 +1198,9 @@ pub struct Symbols {
     /// The section of each function that names one
     /// ([`ryvex_ir::Function::section`]).
     pub sections: Vec<(String, String)>,
+    /// The definitions something outside may use
+    /// ([`ryvex_ir::Module::used`]).
+    pub used: Vec<Used>,
 }
 
 impl Symbols {
@@ -1207,6 +1210,7 @@ impl Symbols {
             weak_refs: module.weak_refs.clone(),
             aliases: module.aliases.clone(),
             sections: module.functions.iter().filter_map(|f| Some((f.name.clone(), f.section.clone()?))).collect(),
+            used: module.used.clone(),
         }
     }
 }
@@ -1229,6 +1233,17 @@ impl Object {
         self.functions.iter().any(|f| f.name == name)
             || self.data.iter().any(|d| d.name == name)
             || self.symbols.aliases.iter().any(|a| a.name == name)
+    }
+
+    /// The section the function `name` asks for, if it names one.
+    pub fn section_of(&self, name: &str) -> Option<&str> {
+        self.symbols.sections.iter().find(|(f, _)| f == name).map(|(_, s)| s.as_str())
+    }
+
+    /// Whether the linker keeps the definition `name` though nothing reaches
+    /// it.
+    pub fn retains(&self, name: &str) -> bool {
+        self.symbols.used.iter().any(|u| u.retain && u.symbol == name)
     }
 
     /// Whether `name` is a symbol that nothing may define.

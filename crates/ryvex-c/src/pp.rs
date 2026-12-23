@@ -11,6 +11,7 @@
 
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Token, source_text, tokenize};
+use crate::parse::WeakPragma;
 use crate::{FpContract, Options};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
@@ -238,6 +239,9 @@ pub struct Preprocessor {
     /// given to the parser after it, whether it says `ON` (`OFF` and
     /// `DEFAULT` say the same) and the place of the pragma.
     pub fenv: Vec<(usize, bool, Loc)>,
+    /// The symbols `#pragma weak` names, wherever it is: it says it of every
+    /// declaration of the name.
+    pub weaks: Vec<WeakPragma>,
     /// The unit is read as C23: `true` and `false` are 1 and 0 in `#if`.
     c23: bool,
 }
@@ -1319,6 +1323,12 @@ fn c_attribute(args: &[Token]) -> u32 {
                 | "constructor"
                 | "destructor"
                 | "vector_size"
+                | "weak"
+                | "weakref"
+                | "alias"
+                | "section"
+                | "used"
+                | "retain"
                 | "unused"
                 | "deprecated"
                 | "noreturn"
@@ -1441,6 +1451,7 @@ impl Preprocessor {
             packs: vec![],
             contracts: vec![],
             fenv: vec![],
+            weaks: vec![],
             c23: opts.standard == crate::Standard::C23,
         };
         for (name, m) in [
@@ -1727,8 +1738,8 @@ impl Preprocessor {
     }
 
     /// A pragma, by its tokens, at `loc`: `once`, `pack`, `push_macro`,
-    /// `pop_macro`, `STDC FP_CONTRACT`, `STDC FENV_ACCESS` and `clang fp
-    /// contract` are followed, the others left.
+    /// `pop_macro`, `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `clang fp
+    /// contract` and `weak` are followed, the others left.
     fn pragma(&mut self, line: &[Token], loc: Loc) {
         let Some(name) = line.first() else { return };
         if name.is("once") {
@@ -1739,6 +1750,8 @@ impl Preprocessor {
             self.pragma_pack(&line[1..]);
         } else if name.is("push_macro") || name.is("pop_macro") {
             self.pragma_macro(name.is("push_macro"), &line[1..]);
+        } else if name.is("weak") {
+            self.pragma_weak(&line[1..], loc);
         } else if let Some(mode) = contract_pragma(line) {
             self.contracts.push((self.emitted, mode, loc));
         } else if let [stdc, access, on] = line
@@ -1747,6 +1760,21 @@ impl Preprocessor {
             && ["ON", "OFF", "DEFAULT"].iter().any(|w| on.is(w))
         {
             self.fenv.push((self.emitted, on.is("ON"), loc));
+        }
+    }
+
+    /// `#pragma weak name`, or `#pragma weak name = target`, the macros of
+    /// the names replaced as clang does; one with anything else is left, as
+    /// GCC and clang leave it with a warning.
+    fn pragma_weak(&mut self, args: &[Token], loc: Loc) {
+        let Ok(args) = self.expand_all(args.to_vec()) else { return };
+        let (name, target) = match args.as_slice() {
+            [name] => (name, None),
+            [name, equal, target] if equal.is("=") => (name, Some(target)),
+            _ => return,
+        };
+        if [Some(name), target].into_iter().flatten().all(|t| t.kind == Kind::Ident) {
+            self.weaks.push(WeakPragma { name: name.text.clone(), target: target.map(|t| t.text.clone()), loc });
         }
     }
 

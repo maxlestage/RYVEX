@@ -335,6 +335,12 @@ impl Parser {
                 m.weak_refs.push(self.symbol()?);
                 continue;
             }
+            // A symbol kept when nothing names it: `used @f`, `retain @f`.
+            let retain = self.eat_word("retain");
+            if retain || self.eat_word("used") {
+                m.used.push(Used { symbol: self.symbol()?, retain });
+                continue;
+            }
             let linkage = if self.eat_word("export") {
                 Linkage::Export
             } else if self.eat_word("weak") {

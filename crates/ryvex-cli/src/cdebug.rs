@@ -48,7 +48,7 @@
 use ryvex_c::debug::{FunctionDebug, Place, UnitDebug};
 use ryvex_c::types::{IntKind, Qualifiers, Type as CType, Types};
 use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin, Word};
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Arch, CompiledFunction, Os, Target};
 use ryvex_debug::object::{self as dw, TypeId};
 use ryvex_ir::{DebugValue, Function, Inst};
 use std::collections::HashMap;
@@ -296,12 +296,19 @@ fn unit(
             origin: None,
         })
         .collect();
-    // The code of the unit: its functions one after the other, each aligned.
-    let mut end = 0u64;
-    for f in &obj.functions {
-        end = end.next_multiple_of(f.align.max(1) as u64) + f.code.len() as u64;
-    }
-    let code = obj.functions.first().map(|f| (f.name.clone(), end));
+    // The code of the unit: the functions of its one section, one after the
+    // other, each aligned; or each function, when one is in another section
+    // (its own, or that of what the linker keeps).
+    let apart = |f: &CompiledFunction| obj.section_of(&f.name).is_some() || obj.retains(&f.name);
+    let code = if obj.functions.iter().any(apart) {
+        obj.functions.iter().map(|f| (f.name.clone(), f.code.len() as u64)).collect()
+    } else {
+        let mut end = 0u64;
+        for f in &obj.functions {
+            end = end.next_multiple_of(f.align.max(1) as u64) + f.code.len() as u64;
+        }
+        obj.functions.first().map(|f| (f.name.clone(), end)).into_iter().collect()
+    };
     dw::Unit {
         files: info.files.iter().map(|(name, _)| name.clone()).collect(),
         dir,

@@ -5,7 +5,8 @@
 //!
 //! The parser stops at the first error. GNU extensions the headers of the C
 //! library use are accepted: `__attribute__((...))` (`aligned`, `packed`,
-//! `noinline` and `always_inline` are followed, those of the fortified
+//! `noinline` and `always_inline` are followed, those of a symbol, as
+//! `weak` and `section`, see [`symbols`], those of the fortified
 //! headers too, see [`fortify`]; the others read and left),
 //! `__asm__("name")` after a declarator (the name becomes the symbol),
 //! `__extension__`, `typeof`, statement expressions, `case a ... b:`, and
@@ -21,6 +22,7 @@
 mod atomic;
 mod expr;
 mod fortify;
+mod symbols;
 
 use crate::FpContract;
 use crate::ast::*;
@@ -34,6 +36,8 @@ use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+pub use symbols::WeakPragma;
+use symbols::{SymbolAttrs, Symbols};
 
 const KEYWORDS: &[&str] = &[
     "auto",
@@ -430,6 +434,10 @@ pub struct Parser {
     /// `<pthread.h>` has some that few programs use.
     missing: Option<(Rc<str>, Loc)>,
     missing_of: HashMap<Rc<str>, Rc<str>>,
+    /// What the attributes of the declaration being read say of its symbol,
+    /// and what those of the unit said of theirs.
+    symbol_attrs: SymbolAttrs,
+    symbols: Symbols,
     /// The functions of a name that has overloads (`overloadable`, or
     /// parameters with `pass_object_size`, or `enable_if`), by name.
     overloads: HashMap<Rc<str>, Vec<Overload>>,
@@ -525,26 +533,29 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![], vec![], vec![], false)
+    parse_packed(tokens, target, vec![], vec![], vec![], vec![], false)
 }
 
 /// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
 /// is the index of the first token a pragma applies to and the packing it
 /// sets (0 for none), in the order of the tokens; and with the pragmas of
 /// the contraction of products and of the access to the environment of
-/// floats, by token too. With `c23`, the unit is read as C23.
+/// floats, by token too; and with those that make symbols weak. With
+/// `c23`, the unit is read as C23.
 pub fn parse_packed(
     tokens: Vec<Token>,
     target: Target,
     packs: Vec<(usize, u64)>,
     contracts: Vec<(usize, Option<FpContract>, Loc)>,
     fenvs: Vec<(usize, bool, Loc)>,
+    weaks: Vec<WeakPragma>,
     c23: bool,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
     p.packs = packs;
     p.contracts = contracts;
     p.fenvs = fenvs;
+    p.symbols.pragmas = weaks;
     if c23 {
         p.c23_words();
     }
@@ -647,6 +658,8 @@ impl Parser {
             decl_extra: FnExtra::default(),
             missing: None,
             missing_of: HashMap::new(),
+            symbol_attrs: SymbolAttrs::default(),
+            symbols: Symbols::default(),
             overloads: HashMap::new(),
             fn_extra: HashMap::new(),
             gnu_copies: HashMap::new(),
@@ -992,7 +1005,7 @@ impl Parser {
             i += 1;
             keep[i - 1]
         });
-        Ok(())
+        self.finish_symbols()
     }
 
     /// The pragmas of contraction just before the token at `self.pos`: what
@@ -1061,10 +1074,13 @@ impl Parser {
     fn external_decl(&mut self) -> Result<()> {
         self.decl_extra = FnExtra::default();
         self.missing = None;
+        self.symbol_attrs = SymbolAttrs::default();
         let (base, storage, attrs) = self.declspec()?;
         let spec_extra = std::mem::take(&mut self.decl_extra);
         let spec_missing = self.missing.take();
+        let spec_symbol = std::mem::take(&mut self.symbol_attrs);
         if self.eat(";") {
+            self.no_symbol(&spec_symbol)?;
             return match spec_missing {
                 Some((name, loc)) => err(loc, format!("the attribute '{name}' is not supported")),
                 None => Ok(()),
@@ -1072,8 +1088,10 @@ impl Parser {
         }
         let mut first = true;
         loop {
+            self.symbol_attrs = SymbolAttrs::default();
             let mut d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
+            let symbol_attrs = spec_symbol.with(std::mem::take(&mut self.symbol_attrs));
             let mut extra = spec_extra.clone();
             extra.merge(std::mem::take(&mut self.decl_extra));
             let attrs = attrs.with(more);
@@ -1084,9 +1102,31 @@ impl Parser {
             };
             let missing = self.missing.take().or_else(|| spec_missing.clone());
             let sym = self.symbol_of(&name, asm_name.clone());
-            self.check_missing(sym, &d.ty, storage, missing, loc)?;
+            self.check_missing(sym.clone(), &d.ty, storage, missing, loc)?;
             if attrs.infer {
                 self.infer(&mut d, storage, loc)?;
+            }
+            let overload = matches!(&d.ty, Type::Func(_)) && self.is_overload(&attrs, &d.params, &extra);
+            let (mut asm_name, mut storage) = (asm_name, storage);
+            if storage == Storage::Typedef {
+                self.no_symbol(&symbol_attrs)?;
+            } else if overload {
+                // The symbols of these functions are those of C++.
+                if let Some((attribute, at)) = symbol_attrs.of_symbol() {
+                    return err(at, format!("the attribute '{attribute}' of an overloaded function is not supported"));
+                }
+            } else if self.is_weakref(&name) && !symbol_attrs.names_another() {
+                return err(loc, format!("'{name}' was declared with the attribute 'weakref' already"));
+            } else {
+                self.declare_symbol(&name, &sym, storage, &symbol_attrs)?;
+                if symbol_attrs.names_another() {
+                    // A symbol another definition gives: of this unit for an
+                    // alias, of another module for a `weakref`.
+                    asm_name = Some(self.other_name(&name, &sym, &d.ty, storage, &symbol_attrs)?);
+                    if !d.ty.is_func() || self.is_weakref(&name) {
+                        storage = Storage::Extern;
+                    }
+                }
             }
             self.check_alignas(&d, storage, &attrs, attrs.align, loc)?;
             if attrs.constexpr {
@@ -1096,7 +1136,7 @@ impl Parser {
                 let quals = self.typedef_quals(&d.ty, d.quals, attrs.align);
                 self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty
-                && self.is_overload(&attrs, &d.params, &extra)
+                && overload
             {
                 let define = first && self.is("{");
                 let quals = d.quals.chain();
@@ -1149,11 +1189,9 @@ impl Parser {
                     // An inline definition with no declaration that is not
                     // inline, or extern, is not an external definition (C17
                     // 6.7.4): the module keeps its own copy.
-                    let storage = if storage == Storage::None && !self.external_decls.contains(&sym) {
-                        Storage::Static
-                    } else {
-                        storage
-                    };
+                    // One that is weak is a definition all the same.
+                    let own = storage == Storage::None && !self.external_decls.contains(&sym) && !self.is_weak(&sym);
+                    let storage = if own { Storage::Static } else { storage };
                     return self.function_def(name, sym, (f, d.quals.chain()), params, storage, loc, true);
                 }
                 if storage == Storage::Static {
@@ -1357,18 +1395,7 @@ impl Parser {
                 let (bytes, _) = self.string_literal()?;
                 self.expect(")")?;
                 let s = String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned();
-                // A label is the name of the symbol itself, and the writer
-                // of Mach-O puts the underscore of C before every name.
-                let s = match self.os {
-                    Os::Macos => match s.strip_prefix('_') {
-                        Some(rest) => rest.to_string(),
-                        None => {
-                            return err(self.loc(), "a label of asm without a leading underscore on macOS");
-                        }
-                    },
-                    _ => s,
-                };
-                name = Some(s.into());
+                name = Some(self.symbol_of_label(&s, self.loc())?.into());
             } else if self.is_attr_start() {
                 self.any_attribute(&mut attrs)?;
             } else {
@@ -1379,8 +1406,9 @@ impl Parser {
 
     /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport`,
     /// `visibility`, `constructor` and `destructor` (with their priority,
-    /// 0 to 65535), what is said to the inliner, and what makes a vector
-    /// (`vector_size`, `ext_vector_type`, a vector mode).
+    /// 0 to 65535), what is said to the inliner and to the linker
+    /// ([`symbols`]), and what makes a vector (`vector_size`,
+    /// `ext_vector_type`, a vector mode).
     fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.pos += 1;
         self.expect("(")?;
@@ -1481,6 +1509,9 @@ impl Parser {
     /// One attribute of a list, its name `t` read.
     fn attribute_item(&mut self, attrs: &mut Attrs, t: &Token) -> Result<()> {
         let name = t.text.trim_matches('_').to_string();
+        if self.symbol_attribute(&name, t.loc)? {
+            return Ok(());
+        }
         if self.is("(") {
             // `__declspec(align(n))` is read as an attribute.
             if name == "aligned" || name == "align" {
@@ -1586,16 +1617,14 @@ impl Parser {
     }
 
     /// Whether a program would not do what it says without an attribute that
-    /// RYVEX does not have: what runs at the end of a scope, another name or
-    /// place for a symbol, the convention of a call where it is not the one
+    /// RYVEX does not have: what runs at the end of a scope, a function the
+    /// loader chooses, the convention of a call where it is not the one
     /// of the target (GCC and clang leave those of i686 on the others). An
     /// error, but on a symbol declared at file scope, where it is one of its
-    /// uses ([`Parser::missing`]). `weak` is read and left: a program that
-    /// needs it (two definitions, or none) does not link, which says so.
+    /// uses ([`Parser::missing`]).
     fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
         let missing = match name {
-            "cleanup" | "alias" | "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
-            "weakref" | "section" => true,
+            "cleanup" | "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
             "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
             "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
@@ -1613,7 +1642,7 @@ impl Parser {
 
     /// For a declaration at file scope of `sym`, after its declarator, with
     /// `missing` one of its attributes: an error if it defines the symbol, or
-    /// declares something else than a function or a variable defined elsewhere.
+    /// declares something else than a function defined elsewhere.
     fn check_missing(
         &mut self,
         sym: Rc<str>,
@@ -1624,9 +1653,7 @@ impl Parser {
     ) -> Result<()> {
         let missing = missing.or_else(|| self.missing_of.get(&sym).map(|name| (name.clone(), loc)));
         let Some((name, at)) = missing else { return Ok(()) };
-        let elsewhere = (self.is(";") || self.is(","))
-            && storage != Storage::Typedef
-            && (ty.is_func() || storage == Storage::Extern && &*name == "section");
+        let elsewhere = (self.is(";") || self.is(",")) && storage != Storage::Typedef && ty.is_func();
         if !elsewhere {
             return err(at, format!("the attribute '{name}' is not supported"));
         }
@@ -1803,8 +1830,8 @@ impl Parser {
                     }
                     self.pos += 1;
                     other = Some(match &*t.text {
-                        "struct" | "union" => self.record_spec(&*t.text == "union")?,
-                        "enum" => self.enum_spec()?,
+                        "struct" | "union" => self.without_symbol(|p| p.record_spec(&*t.text == "union"))?,
+                        "enum" => self.without_symbol(Parser::enum_spec)?,
                         "typeof" => {
                             let (ty, volatile, align) = self.typeof_spec()?;
                             attrs.quals.volatile |= volatile;
@@ -2636,7 +2663,7 @@ impl Parser {
             prototyped = true;
             self.scopes.push(Scope::default());
             self.in_params += 1;
-            let list_result = self.param_list(&mut list, &mut variadic);
+            let list_result = self.without_symbol(|p| p.param_list(&mut list, &mut variadic));
             self.in_params -= 1;
             list_result?;
             self.scopes.pop();
@@ -3048,17 +3075,22 @@ impl Parser {
     }
 
     fn local_decl(&mut self) -> Result<Stmt> {
+        self.symbol_attrs = SymbolAttrs::default();
         let (base, storage, attrs) = self.declspec()?;
+        let spec_symbol = std::mem::take(&mut self.symbol_attrs);
         let mut items = vec![];
         // The declarations whose types compute sizes split the list: those
         // before, the sizes, and those after.
         let mut stmts = vec![];
         if self.eat(";") {
+            self.no_symbol(&spec_symbol)?;
             return Ok(Stmt::Empty);
         }
         loop {
+            self.symbol_attrs = SymbolAttrs::default();
             let mut d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
+            let symbol_attrs = spec_symbol.with(std::mem::take(&mut self.symbol_attrs));
             let align = attrs.align.max(more.align);
             d.ty = self.declared_type(d.ty, &more, (storage == Storage::Typedef).then_some(align))?;
             let Some((name, loc)) = d.name.clone() else {
@@ -3094,9 +3126,11 @@ impl Parser {
                 self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
+                self.block_symbol(&name, &sym, Storage::Extern, &symbol_attrs)?;
                 self.declare_function(&name, &sym, f.clone(), loc)?;
             } else if storage == Storage::Extern {
                 let sym = self.symbol_of(&name, asm_name);
+                self.block_symbol(&name, &sym, storage, &symbol_attrs)?;
                 let dllimport = attrs.dllimport || more.dllimport;
                 let attrs = Attrs { align, dllimport, thread_local: attrs.thread_local, ..Attrs::default() };
                 self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
@@ -3107,6 +3141,7 @@ impl Parser {
                 if d.ty.is_void() {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
+                self.block_symbol(&name, &sym, storage, &symbol_attrs)?;
                 self.unit.globals.push(GlobalVar {
                     name: sym.clone(),
                     ty: d.ty.clone(),
@@ -3147,6 +3182,7 @@ impl Parser {
                 if d.ty.is_void() {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
+                self.no_symbol_of_block(&symbol_attrs)?;
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.fctx().locals[id as usize].quals = d.quals.chain();
                 self.fctx().locals[id as usize].named_align = self.variable_named_align(&d.ty, d.quals, align);
@@ -4012,7 +4048,7 @@ mod tests {
     }
 
     fn parse23(src: &str) -> std::result::Result<Unit, String> {
-        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], vec![], true)
+        parse_packed(tokenize(src, 0), Target::new(Arch::X86_64, Os::Linux), vec![], vec![], vec![], vec![], true)
             .map_err(|e| e[0].message.clone())
     }
 

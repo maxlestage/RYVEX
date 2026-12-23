@@ -415,3 +415,57 @@ fn c_caches_keep_the_rules_of_aliasing_apart() {
         }
     }
 }
+
+/// What a unit says of its symbols is in the keys: a function made weak (by
+/// an attribute, then by a pragma, which no token of the unit shows), placed
+/// in a section, kept or given another name, with the same body, in one
+/// cache. Each object is the one of a clean build, and none is that of the
+/// edit before; the first text again gives its object again.
+#[test]
+fn c_caches_follow_the_symbols() {
+    let dir = TempDir::new("symbols");
+    let d = &dir.0;
+    let home = d.join("home");
+    let unit = |before: &str, after: &str| {
+        format!(
+            "{before}\nint value(int x);\nint value(int x) {{ return x * 3 + 1; }}\n{after}\n\
+             static int spare(int x) {{ return x - 9; }}\nint total = 5;\n\
+             int user(int x) {{ return value(x) + value(2) + total + (value ? 1 : 2); }}\n"
+        )
+    };
+    let edits = [
+        ("plain", unit("", "")),
+        ("weak", unit("int value(int x) __attribute__((weak));", "")),
+        ("a pragma", unit("#pragma weak value", "")),
+        ("a pragma of the variable", unit("#pragma weak total", "")),
+        ("an alias by a pragma", unit("#pragma weak other = value", "")),
+        ("an alias", unit("", "int other(int) __attribute__((alias(\"value\")));")),
+        ("a section", unit("int value(int x) __attribute__((section(\"here\")));", "")),
+        ("another section", unit("int value(int x) __attribute__((section(\"there\")));", "")),
+        ("kept", unit("", "static int spare(int x) __attribute__((used));")),
+        ("kept by the linker", unit("", "static int spare(int x) __attribute__((used, retain));")),
+        ("plain", unit("", "")),
+    ];
+    for flags in [&["-O0"][..], &["-O2"], &["-O2", "-fPIC"]] {
+        let mut last = vec![];
+        let mut first = vec![];
+        for (what, text) in &edits {
+            std::fs::write(d.join("unit.c"), text).unwrap();
+            let build = |home: &Path, out: &str, more: &[&str]| {
+                ryvex(d, home, &[&["cc", "-c", "unit.c", "-o", out], flags, more].concat());
+                std::fs::read(d.join(out)).unwrap()
+            };
+            let object = build(&home, "unit.o", &["--cache", "ttl=10m"]);
+            assert!(object == build(&d.join("clean-home"), "clean.o", &[]), "{flags:?}: {what}");
+            // Again, all of it from the cache.
+            assert!(object == build(&home, "again.o", &["--cache", "ttl=10m"]), "{flags:?}: {what}, again");
+            // The pragma says what the attribute did.
+            assert_eq!(object == last, *what == "a pragma", "{flags:?}: {what}");
+            if first.is_empty() {
+                first = object.clone();
+            }
+            last = object;
+        }
+        assert!(last == first, "{flags:?}");
+    }
+}

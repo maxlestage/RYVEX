@@ -5,6 +5,8 @@ use ryvex_ir::*;
 
 const MODULE: &str = "extern weak @absent
 extern weak @given
+used @spare
+retain @w
 once alias @half = @table+4
 weak alias @other = @f
 
@@ -15,6 +17,11 @@ once fn @f() -> i32 section \".text.special\" {
 b0:
   v0:i32 = iconst 7
   ret v0
+}
+
+fn @spare() {
+b0:
+  ret
 }
 
 weak fn @given() -> i32 {
@@ -56,6 +63,8 @@ fn the_text_and_the_binary_formats_keep_them() {
     let alias =
         |name: &str, linkage, target: &str, offset| Alias { name: name.into(), linkage, target: target.into(), offset };
     assert_eq!(m.aliases, [alias("half", Linkage::Once, "table", 4), alias("other", Linkage::Weak, "f", 0)]);
+    let used = |symbol: &str, retain| Used { symbol: symbol.into(), retain };
+    assert_eq!(m.used, [used("spare", false), used("w", true)]);
     let linkage = |name: &str| m.definitions().find(|d| d.0 == name).unwrap().1;
     assert_eq!(["w", "table", "f", "given", "main"].map(linkage), {
         use Linkage::*;
@@ -98,6 +107,9 @@ fn an_alias_of_nothing_is_refused() {
     // An alias of an alias, which names no definition.
     let e = error(&|m| m.aliases[0].target = "other".into());
     assert!(e.contains("which is no function and no data"), "{e}");
+    // What is kept is of the module.
+    let e = error(&|m| m.used[0].symbol = "absent".into());
+    assert!(e.contains("@absent is kept, but the module does not define it"), "{e}");
     // A name of two things.
     error(&|m| m.aliases[0].name = "main".into());
 }
@@ -121,4 +133,7 @@ fn the_fingerprints_follow_what_may_be_replaced() {
     assert_ne!(print(&text("once ", 1)), print(&text("once ", 2)));
     assert_eq!(print(&text("weak ", 1)), print(&text("weak ", 2)));
     assert_ne!(print(&text("once ", 1)), print(&text("weak ", 1)));
+    // A local function called once is inlined whatever its size, but if
+    // something outside may use it.
+    assert_ne!(print(&text("", 1)), print(&format!("used @f\n{}", text("", 1))));
 }

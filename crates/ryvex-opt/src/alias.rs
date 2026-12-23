@@ -189,11 +189,14 @@ impl Context {
         for d in m.data.iter().filter(own).filter(|d| unique(&d.name)) {
             ctx.objects.insert(d.name.clone());
         }
+        // The callers of one that something outside may call are not all known.
+        let used: HashSet<&str> = m.used.iter().map(|u| u.symbol.as_str()).collect();
         let candidates: Vec<&Function> = m
             .functions
             .iter()
             .filter(|f| {
                 f.linkage == Linkage::Local
+                    && !used.contains(f.name.as_str())
                     && !f.blocks.is_empty()
                     && unique(&f.name)
                     && f.conv == Conv::C

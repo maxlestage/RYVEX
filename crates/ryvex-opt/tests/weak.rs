@@ -145,3 +145,23 @@ fn a_write_through_another_name_is_seen() {
     assert_eq!(main.matches("load").count(), 2, "{main}");
     assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 7);
 }
+
+/// What something outside may use stays though nothing names it, with what
+/// it names, and is neither taken as the only copy of its code nor as a
+/// function whose callers are all here.
+#[test]
+fn what_something_outside_may_use_is_kept() {
+    let text = "
+        used @kept
+        retain @table
+        data mut @table align 8 = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 0: @named }
+        data mut @gone align 4 = \"\\x01\\x00\\x00\\x00\"
+        fn @named() -> i32 { b0: v0:i32 = iconst 7 ret v0 }
+        fn @nobody() -> i32 { b0: v0:i32 = iconst 8 ret v0 }
+        fn @kept() -> i32 { b0: v0:i32 = iconst 9 ret v0 }
+        export fn @main() -> i32 { b0: v0:i32 = call @kept() ret v0 }";
+    let m = optimized(text, Level::O2);
+    let names: Vec<&str> = m.definitions().map(|d| d.0).collect();
+    assert_eq!(names, ["named", "kept", "main", "table"], "{m}");
+    assert_eq!(m.used.len(), 2);
+}
