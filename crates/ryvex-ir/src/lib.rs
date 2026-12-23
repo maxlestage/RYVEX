@@ -2495,7 +2495,9 @@ pub struct Alias {
 
 /// A symbol of the module that something the module does not show may use
 /// (`__attribute__((used))` of C, `llvm.used` and `llvm.compiler.used` of
-/// LLVM): it is kept when nothing of the module names it.
+/// LLVM): it is kept when nothing of the module names it. One the module
+/// does not define is asked of the linker, though nothing names it (the
+/// `.globl` of an assembly).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Used {
     pub symbol: String,
@@ -2514,8 +2516,8 @@ pub struct Module {
     /// 0, which the program compares before it uses it.
     pub weak_refs: Vec<String>,
     pub aliases: Vec<Alias>,
-    /// The definitions of the module that are kept though nothing names
-    /// them.
+    /// The symbols that are kept, or asked of the linker, though nothing
+    /// names them.
     pub used: Vec<Used>,
 }
 

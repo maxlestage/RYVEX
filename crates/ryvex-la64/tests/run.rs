@@ -1270,8 +1270,8 @@ b0:
 
 /// A variable and a function of a shared library, reached by an object of
 /// the backend in an executable linked by `ld.lld`: the variable by its
-/// address (the linker copies it into the executable), the function by a
-/// call (through the PLT). No loader of this architecture runs the result
+/// address, from the global offset table (the executable has no copy of it),
+/// the function by a call (through the PLT). No loader of this architecture runs the result
 /// here: `readelf` checks the dynamic relocations.
 #[test]
 fn symbols_of_a_shared_library() {
@@ -1326,7 +1326,7 @@ b0:
                 .unwrap_or_else(|| panic!("{pie}: no dynamic relocation of {sym}:\n{text}"))
                 .to_string()
         };
-        assert!(reloc("counter").ends_with("_COPY"), "{pie}:\n{text}");
+        assert!(!text.contains("_COPY") && reloc("counter").ends_with("R_LARCH_64"), "{pie}:\n{text}");
         assert!(reloc("bump").ends_with("_JUMP_SLOT"), "{pie}:\n{text}");
     }
 }

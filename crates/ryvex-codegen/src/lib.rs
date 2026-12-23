@@ -75,6 +75,7 @@ pub mod unaligned;
 pub mod unwind;
 pub mod weak;
 pub mod windows;
+pub mod x86_insts;
 pub mod x87;
 
 use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects, Used};
@@ -860,11 +861,16 @@ pub enum RelocKind {
     /// Thumb-2 `movt`: the high 16 bits of the address relative to the
     /// place (`R_ARM_THM_MOVT_PREL`).
     ThmMovtPrel,
+    /// RISC-V `auipc` to the entry of the global offset table that
+    /// describes a thread-local variable for `__tls_get_addr`
+    /// (general-dynamic, `R_RISCV_TLS_GD_HI20`), completed by an `addi`
+    /// whose [`RelocKind::RvPcrelLo12I`] names that `auipc`.
+    RvTlsGdHi20,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 103] = [
+    pub const ALL: [RelocKind; 104] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -968,6 +974,7 @@ impl RelocKind {
         RelocKind::ThmMovtAbs,
         RelocKind::ThmMovwPrel,
         RelocKind::ThmMovtPrel,
+        RelocKind::RvTlsGdHi20,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -1077,6 +1084,7 @@ impl RelocKind {
             RelocKind::ThmMovtAbs => 100,
             RelocKind::ThmMovwPrel => 101,
             RelocKind::ThmMovtPrel => 102,
+            RelocKind::RvTlsGdHi20 => 103,
         }
     }
 
@@ -1106,6 +1114,7 @@ impl RelocKind {
                 | RelocKind::A64TlsDescAddLo12
                 | RelocKind::A64TlsDescCall
                 | RelocKind::RvTlsGotHi20
+                | RelocKind::RvTlsGdHi20
                 | RelocKind::RvTlsDescHi20
                 | RelocKind::ArmTlsLe32
                 | RelocKind::ArmTlsIe32

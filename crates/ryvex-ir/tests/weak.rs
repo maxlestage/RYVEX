@@ -127,9 +127,6 @@ fn an_alias_of_nothing_is_refused() {
     // An alias of an alias, which names no definition.
     let e = error(&|m| m.aliases[0].target = "other".into());
     assert!(e.contains("which is no function and no data"), "{e}");
-    // What is kept is of the module.
-    let e = error(&|m| m.used[0].symbol = "absent".into());
-    assert!(e.contains("@absent is kept, but the module does not define it"), "{e}");
     // A name of two things.
     error(&|m| m.aliases[0].name = "main".into());
 }

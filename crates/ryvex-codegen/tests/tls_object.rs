@@ -344,6 +344,7 @@ fn the_relocations_of_each_model() {
             Arch::Riscv64,
             &[
                 (RvTlsGotHi20, 21),
+                (RvTlsGdHi20, 22),
                 (RvTlsDescHi20, 62),
                 (RvTlsDescLoadLo12, 63),
                 (RvTlsDescAddLo12, 64),

@@ -49,9 +49,6 @@ pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
             return Err(Error::new(format!("@{}: an alias past the end of @{}", a.name, a.target)));
         }
     }
-    if let Some(u) = m.used.iter().find(|u| names.binary_search(&u.symbol.as_str()).is_err()) {
-        return Err(Error::new(format!("@{} is kept, but the module does not define it", u.symbol)));
-    }
     // The functions by name (the first of a name, as `Module::function`
     // finds it), so that a large module is not searched at every call.
     let mut by_name: std::collections::HashMap<&str, &Function> = std::collections::HashMap::new();

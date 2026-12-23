@@ -152,7 +152,7 @@ fn tail() -> [u32; 5] {
 
 /// The rules each instruction of a function must have, from what its code
 /// does: the prologue (`mflr r0; std r0, 16(r1); std r31, -8(r1);
-/// mr r31, r1`, the frame by `stdu` or `stdux`, `std r2, 24(r1)` when the
+/// mr r31, r1`, the frame by `stdu` or `stdux`, r2 below r31 when the
 /// function calls others, then a store of each register it saves below
 /// r31), the body, and the epilogues (a load of each register saved, of r2,
 /// then [`tail`]).
@@ -169,24 +169,25 @@ fn expected(order: ByteOrder, code: &[u8]) -> Vec<String> {
     out.push(row(SP, &saved));
     // The frame: its size in `stdu`, or in r0 for `stdux`.
     let mut i = 4;
-    let mut r0 = 0i64;
-    let size = loop {
+    loop {
         out.push(row(FP, &saved));
         let w = words[i];
         i += 1;
         match d_form(w) {
-            (STDU, SP, SP, imm) => break -imm,
-            (ADDI, R0, 0, imm) => r0 = imm,
-            (ADDIS, R0, 0, imm) => r0 = imm << 16,
-            (ORI, R0, R0, _) => r0 |= (w & 0xffff) as i64,
-            _ if w == STDUX => break -r0,
+            (STDU, SP, SP, _) => break,
+            (ADDI, R0, 0, _) | (ADDIS, R0, 0, _) | (ORI, R0, R0, _) => {}
+            _ if w == STDUX => break,
             _ => panic!("{w:#010x} in the prologue at {:#x}", 4 * (i - 1)),
         }
+    }
+    // Not in the header of the frame, where the unwinder of libgcc writes.
+    let slot = match d_form(words[i]) {
+        (STD, TOC, FP, slot) => Some(slot),
+        _ => None,
     };
-    let calls = d_form(words[i]) == (STD, TOC, SP, 24);
-    if calls {
+    if let Some(slot) = slot {
         out.push(row(FP, &saved));
-        saved.insert(TOC, 24 - size);
+        saved.insert(TOC, slot);
         i += 1;
     }
     while let (op @ (STD | STFD), r, FP, off) = d_form(words[i]) {
@@ -199,8 +200,8 @@ fn expected(order: ByteOrder, code: &[u8]) -> Vec<String> {
         body.iter().map(|(&r, &o)| (r, o)).filter(|r| ![LR, FP, TOC].contains(&r.0)).collect();
     regs.sort_by_key(|r| -r.1);
     while i < words.len() {
-        let toc = calls && words[i] == enc(LD, TOC, SP, 24) && words[i + 1..].starts_with(&tail());
-        if toc || words[i..].starts_with(&tail()) {
+        let toc = slot.filter(|&s| words[i] == enc(LD, TOC, FP, s) && words[i + 1..].starts_with(&tail()));
+        if toc.is_some() || words[i..].starts_with(&tail()) {
             // The registers saved come back just before.
             let loads: Vec<(u8, i64)> = words[i - regs.len()..i]
                 .iter()
@@ -211,10 +212,10 @@ fn expected(order: ByteOrder, code: &[u8]) -> Vec<String> {
                 })
                 .collect();
             assert_eq!(loads, regs);
-            assert_eq!(toc, calls, "the TOC pointer at {:#x}", 4 * i);
+            assert_eq!(toc, slot, "the TOC pointer at {:#x}", 4 * i);
             let mut state = BTreeMap::from([(LR, 16), (FP, -8)]);
-            if toc {
-                state.insert(TOC, 24 - size);
+            if let Some(slot) = toc {
+                state.insert(TOC, slot);
                 out.push(row(FP, &state));
                 state.remove(&TOC);
                 i += 1;

@@ -9,6 +9,11 @@
 //! alias. A call goes further: of a target that every module has the same
 //! copy of ([`Linkage::Once`]), which copy runs changes nothing.
 //!
+//! The address of an alias that other modules see is left under its own
+//! name: the program that uses a shared library may have the entry of its
+//! PLT for the address of a function, and a copy of a variable, one for
+//! each name it reads, and the library must have the same address for each.
+//!
 //! The names stay as they are otherwise: a weak alias is what another
 //! module may define, an alias of a weak function is the one of this module
 //! whatever the linker chooses for its target, and one some bytes into an
@@ -28,7 +33,7 @@ pub fn run(m: &mut Module) -> bool {
     let mut targets: HashMap<String, (String, bool)> = HashMap::new();
     for a in m.aliases.iter().filter(|a| a.linkage.is_final() && a.offset == 0) {
         let Some(&target) = linkages.get(a.target.as_str()).filter(|l| l.is_final()) else { continue };
-        targets.insert(a.name.clone(), (a.target.clone(), !a.linkage.is_weak() && !target.is_weak()));
+        targets.insert(a.name.clone(), (a.target.clone(), a.linkage.is_local() && !target.is_weak()));
     }
     let mut changed = false;
     for f in &mut m.functions {
@@ -82,7 +87,7 @@ mod tests {
         ryvex_ir::verify::module(&m).unwrap();
         assert!(run(&mut m));
         let main = m.function("main").unwrap().to_string();
-        for want in ["call @f()", "call @two()", "call @three()", "call @o()", "addr @f", "addr @four", "addr @d\n"] {
+        for want in ["call @f()", "call @two()", "call @three()", "call @o()", "addr @f", "addr @four", "addr @d2\n"] {
             assert!(main.contains(want), "{want}: {main}");
         }
         assert!(main.contains("addr @inside"));

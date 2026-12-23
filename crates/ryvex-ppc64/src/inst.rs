@@ -137,8 +137,9 @@ impl Abi {
         }
     }
 
-    /// Where a function leaves the TOC pointer of its caller, from its
-    /// stack pointer.
+    /// The doubleword of the header of a frame that is for the TOC pointer,
+    /// from the stack pointer: the stubs of the linker write it there, and
+    /// the code of ELFv1 around a call by address.
     pub fn toc_save(self) -> i32 {
         match self {
             Abi::Elfv2 => 24,
@@ -763,16 +764,14 @@ pub struct Frame {
     /// Saved registers, at `r31 - 16 - 8 * i` (the caller's r31 is above them).
     pub saved: Vec<u8>,
     pub size: u32,
-    /// The function calls others, or sets r2 to read the global offset
-    /// table ([`Inst::LoadGot`]): r2 is saved in the header of the frame,
-    /// or at `toc_slot` from r31.
-    pub calls: bool,
     pub abi: Abi,
-    /// For a function that moves its stack pointer ([`Inst::StackAlloc`]):
-    /// where r2 is saved, from r31 (the header of the first frame is then
-    /// memory of the stack), and the bytes of the outgoing parameters above
-    /// the header, that memory above them.
+    /// Where r2 is saved, from r31, for a function of ELFv2 that calls
+    /// others, or sets r2 to read the global offset table
+    /// ([`Inst::LoadGot`]).
     pub toc_slot: Option<i32>,
+    /// For a function that moves its stack pointer ([`Inst::StackAlloc`]):
+    /// the bytes of the outgoing parameters above the header, that memory
+    /// above them.
     pub outgoing: u32,
 }
 
@@ -1206,15 +1205,14 @@ impl Asm {
 
     /// The entry of a function: the return address into the frame of the
     /// caller, r31 below it, then a frame of `size` bytes that starts with
-    /// the address of the caller's, and the TOC pointer in its header when
-    /// the function calls others.
+    /// the address of the caller's, and the registers saved, with the TOC
+    /// pointer of the caller when the function of ELFv2 calls others.
     ///
     /// The rules of the unwinder: the frame address (CFA) is r1 at the
     /// entry, then r31 until the epilogue. The return address is at
-    /// CFA + 16, r31 at CFA - 8, the TOC pointer of the caller at
-    /// CFA - size + 24 (+ 40 in ELFv1), or in its slot below r31 for a
-    /// function that moves its stack pointer, the other registers below
-    /// r31, each from the instruction after the one that writes it.
+    /// CFA + 16, r31 at CFA - 8, the other registers below r31, the TOC
+    /// pointer of the caller after them, each from the instruction after
+    /// the one that writes it.
     pub fn prologue(&mut self, frame: &Frame) {
         self.word(MFLR | (n(R0) << 21));
         self.store_w(Width::X, R0, SP, LR_SAVE);
@@ -1224,15 +1222,9 @@ impl Asm {
         self.mv(FP, SP);
         self.rule(Cfi::DefCfaRegister(FP));
         self.push_frame(frame.size);
-        if frame.calls {
-            if let Some(slot) = frame.toc_slot {
-                self.store_w(Width::X, TOC, FP, slot);
-                self.rule(Cfi::Saved(TOC, (-slot) as u32));
-            } else {
-                let at = self.abi.toc_save();
-                self.store_w(Width::X, TOC, SP, at);
-                self.rule(Cfi::Saved(TOC, frame.size - at as u32));
-            }
+        if let Some(slot) = frame.toc_slot {
+            self.store_w(Width::X, TOC, FP, slot);
+            self.rule(Cfi::Saved(TOC, (-slot) as u32));
         }
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
@@ -1263,11 +1255,8 @@ impl Asm {
         for &s in &frame.saved {
             self.rule(Cfi::Restored(s));
         }
-        if frame.calls {
-            match frame.toc_slot {
-                Some(slot) => self.load_w(Width::X, TOC, FP, slot),
-                None => self.load_w(Width::X, TOC, SP, self.abi.toc_save()),
-            }
+        if let Some(slot) = frame.toc_slot {
+            self.load_w(Width::X, TOC, FP, slot);
             self.rule(Cfi::Restored(TOC));
         }
         self.mv(SP, FP);
@@ -1500,9 +1489,10 @@ impl Asm {
             }
             Inst::CallReg { target, .. } if self.abi == Abi::Elfv1 => {
                 // Through the descriptor, in r12: the code, the TOC pointer
-                // and the environment of the callee; then our own TOC
-                // pointer, which the prologue saved.
+                // and the environment of the callee; our own TOC pointer
+                // around the call, where and as the unwinder looks for it.
                 self.mv(R12, r(target));
+                self.store_w(Width::X, TOC, SP, self.abi.toc_save());
                 self.load_w(Width::X, R0, R12, 0);
                 self.word(MTCTR | (n(R0) << 21));
                 self.load_w(Width::X, TOC, R12, 8);
@@ -1510,10 +1500,7 @@ impl Asm {
                 let at = self.code.len() as u32;
                 self.word(BCTRL);
                 self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
-                match frame.toc_slot {
-                    Some(slot) => self.load_w(Width::X, TOC, FP, slot),
-                    None => self.load_w(Width::X, TOC, SP, self.abi.toc_save()),
-                }
+                self.load_w(Width::X, TOC, SP, self.abi.toc_save());
             }
             Inst::CallReg { target, .. } => {
                 self.mv(R12, r(target));

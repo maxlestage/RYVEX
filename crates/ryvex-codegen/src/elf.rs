@@ -81,6 +81,7 @@ const MAX_GROUPS: usize = 16_000;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
 const STV_HIDDEN: u8 = 2;
+const STV_PROTECTED: u8 = 3;
 /// The section of the read-only data that holds addresses, in
 /// position-independent code (see [`crate::pic`]).
 const DATA_REL_RO: &str = ".data.rel.ro";
@@ -367,7 +368,7 @@ impl Enc {
 struct Sym {
     name: u32,
     info: u8,
-    /// The visibility: 0 (default) or 2 (`STV_HIDDEN`).
+    /// The visibility: 0 (default), 2 (`STV_HIDDEN`) or 3 (`STV_PROTECTED`).
     other: u8,
     shndx: u16,
     value: u64,
@@ -621,7 +622,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
         // R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC, R_AARCH64_TLSDESC_ADR_PAGE21,
         // R_AARCH64_TLSDESC_LD64_LO12, R_AARCH64_TLSDESC_ADD_LO12,
-        // R_AARCH64_TLSDESC_CALL; R_RISCV_TLS_GOT_HI20,
+        // R_AARCH64_TLSDESC_CALL; R_RISCV_TLS_GOT_HI20, R_RISCV_TLS_GD_HI20,
         // R_RISCV_TLSDESC_HI20, R_RISCV_TLSDESC_LOAD_LO12,
         // R_RISCV_TLSDESC_ADD_LO12, R_RISCV_TLSDESC_CALL.
         (Arch::X86_64, RelocKind::X64TpOff32) => 23,
@@ -636,6 +637,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Aarch64, RelocKind::A64TlsDescAddLo12) => 564,
         (Arch::Aarch64, RelocKind::A64TlsDescCall) => 569,
         (Arch::Riscv64, RelocKind::RvTlsGotHi20) => 21,
+        (Arch::Riscv64, RelocKind::RvTlsGdHi20) => 22,
         (Arch::Riscv64, RelocKind::RvTlsDescHi20) => 62,
         (Arch::Riscv64, RelocKind::RvTlsDescLoadLo12) => 63,
         (Arch::Riscv64, RelocKind::RvTlsDescAddLo12) => 64,
@@ -938,7 +940,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// holds absolute addresses goes to `.data.rel.ro`, the data's relative
 /// addresses of symbols the object exports (those of its unwinding tables)
 /// name local symbols at the same place, and the symbols hidden have the
-/// visibility `STV_HIDDEN`.
+/// visibility `STV_HIDDEN`, those protected `STV_PROTECTED`.
 ///
 /// The definitions the linker takes one of ([`Linkage::is_weak`]) are weak
 /// symbols, and those that every module that needs them has are in groups
@@ -989,7 +991,11 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let enc = Enc::of(arch);
     let position = crate::pic::current();
     let relocatable = position.model.is_relocatable();
-    let visibility = |name: &str| if position.hidden.contains(name) { STV_HIDDEN } else { 0 };
+    let visibility = |name: &str| match name {
+        _ if position.hidden.contains(name) => STV_HIDDEN,
+        _ if position.protected.contains(name) => STV_PROTECTED,
+        _ => 0,
+    };
     let func_index: HashMap<&str, usize> =
         obj.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     // The sections that functions and data name, and those of the groups.
@@ -1342,6 +1348,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             }
         }
     }
+    let asked = obj.symbols.used.iter().map(|u| &u.symbol);
+    undefined.extend(asked.filter(|s| !defined.contains_key(s.as_str())).cloned());
     undefined.sort();
     undefined.dedup();
     // The variables the object reaches as thread-local ones.
@@ -1716,8 +1724,6 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         }
         // Those of position-independent code, for a system linker.
         RelocKind::RvGotHi20
-        | RelocKind::LaGotHi20
-        | RelocKind::LaGotLo12
         | RelocKind::S390GotEnt
         | RelocKind::PpcGot16Ha
         | RelocKind::PpcGot16LoDs
@@ -1765,6 +1771,7 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::A64TlsDescAddLo12
         | RelocKind::A64TlsDescCall
         | RelocKind::RvTlsGotHi20
+        | RelocKind::RvTlsGdHi20
         | RelocKind::RvTlsDescHi20
         | RelocKind::RvTlsDescLoadLo12
         | RelocKind::RvTlsDescAddLo12
@@ -1805,12 +1812,15 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             let o = (rel >> 2) as u32;
             word(buf, &|w| (w & 0xfc00_0000) | ((o & 0xffff) << 10) | ((o >> 16) & 0x3ff))
         }
-        RelocKind::LaPcalaHi20 => {
+        RelocKind::LaPcalaHi20 | RelocKind::LaGotHi20 => {
             let pages = ((target.wrapping_add(0x800) & !0xfff) as i64 - (place & !0xfff) as i64) >> 12;
             range((-(1 << 19)..(1 << 19)).contains(&pages))?;
             word(buf, &|w| (w & 0xfe00_001f) | ((pages as u32 & 0xfffff) << 5))
         }
         RelocKind::LaPcalaLo12 => word(buf, &|w| (w & 0xffc0_03ff) | (((target & 0xfff) as u32) << 10)),
+        // A static program has no GOT: the code that loads an address from
+        // it computes the address instead, its `ld.d` an `addi.d`.
+        RelocKind::LaGotLo12 => word(buf, &|w| 0x02c0_0000 | (w & 0x3ff) | (((target & 0xfff) as u32) << 10)),
         RelocKind::PpcRel24 => {
             range(rel % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&rel))?;
             word(buf, &|w| (w & 0xfc00_0003) | (rel as u32 & 0x03ff_fffc))

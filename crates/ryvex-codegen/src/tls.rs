@@ -90,8 +90,8 @@ pub enum Model {
     InitialExec,
     /// The offset of the variable in the block of its module, which another
     /// module may define: through `__tls_get_addr` on x86-64 and ARMv7
-    /// (`___tls_get_addr` on i686), a descriptor (TLSDESC) on AArch64 and
-    /// RISC-V 64.
+    /// (`___tls_get_addr` on i686), a descriptor (TLSDESC) on AArch64, and
+    /// on RISC-V 64 either, as [`crate::pic::Position::tls_get_addr`] says.
     GeneralDynamic,
     /// As [`Model::GeneralDynamic`], for a variable of the module: the
     /// block of the module from `__tls_get_addr`, plus the offset of the

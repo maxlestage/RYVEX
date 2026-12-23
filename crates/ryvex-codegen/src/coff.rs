@@ -102,6 +102,9 @@ const IMAGE_SYM_ABSOLUTE: u16 = 0xffff;
 /// follows another one.
 const IMAGE_COMDAT_SELECT_ANY: u8 = 2;
 const IMAGE_COMDAT_SELECT_ASSOCIATIVE: u8 = 5;
+const IMAGE_COMDAT_SELECT_LARGEST: u8 = 6;
+const IMAGE_SCN_LNK_INFO: u32 = 0x200;
+const IMAGE_SCN_LNK_REMOVE: u32 = 0x800;
 /// The type of a symbol that is a function.
 const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
 
@@ -115,6 +118,24 @@ pub const UNWIND_PREFIX: &str = ".xdata$";
 /// packed unwinding information of an AArch64 function: the second word of
 /// its entry in `.pdata`, whose two low bits are not 0.
 pub const PACKED_PREFIX: &str = ".pdata$";
+
+/// What starts the name of a data object whose section follows that of
+/// another definition ([`following`]).
+const FOLLOWING_PREFIX: &str = ".follows$";
+
+/// The name of the `n`th data object of a module that is in the program only
+/// with the definition `symbol` of this module: the address of the
+/// initializer of an inline variable, which must run once though every
+/// module that names the variable has one. Its section is an associative
+/// COMDAT section of that of the definition.
+pub fn following(symbol: &str, n: usize) -> String {
+    format!("{FOLLOWING_PREFIX}{n}${symbol}")
+}
+
+/// The definition a data object follows.
+pub fn followed(d: &ryvex_ir::Data) -> Option<&str> {
+    d.name.strip_prefix(FOLLOWING_PREFIX)?.split_once('$').map(|(_, symbol)| symbol)
+}
 
 /// The function a data object is the unwinding information of.
 pub fn unwind_of(d: &ryvex_ir::Data) -> Option<&str> {
@@ -426,7 +447,18 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     // The definitions with a COMDAT section of their own.
     let groups = crate::elf::groups_of(obj, &|_| false);
-    let groups: HashSet<&str> = groups.iter().map(String::as_str).collect();
+    let mut groups: HashSet<&str> = groups.iter().map(String::as_str).collect();
+    // The data that only an alias names, a definition every module has: the
+    // table of the virtual functions of a class, whose name comes after the
+    // address of its RTTI. The alias leads the COMDAT section, of which the
+    // linker takes the largest: a module without RTTI has the table alone.
+    let mut led: HashMap<&str, &str> = HashMap::new();
+    for a in obj.symbols.aliases.iter().filter(|a| a.linkage == Linkage::Once) {
+        if data.iter().any(|d| d.name == a.target && d.linkage.is_local()) {
+            led.entry(&a.target).or_insert(&a.name);
+            groups.insert(&a.name);
+        }
+    }
     let named: HashMap<&str, &str> = obj.symbols.sections.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
     // Code: the functions one after the other, `int3` between them on x86-64.
     let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
@@ -462,7 +494,17 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let mut data_section = vec![];
     for d in &data {
         let write = if d.writable { IMAGE_SCN_MEM_WRITE } else { 0 };
-        let comdat = groups.contains(d.name.as_str());
+        let leader = led.get(d.name.as_str()).copied();
+        let comdat = groups.contains(d.name.as_str()) || leader.is_some();
+        let selection = if leader.is_some() { IMAGE_COMDAT_SELECT_LARGEST } else { IMAGE_COMDAT_SELECT_ANY };
+        // That of a definition before it, as the initializers of variables
+        // are after the variables.
+        let follows: Option<usize> = followed(d).and_then(|s| {
+            let of_data = data.iter().position(|d| d.name == s).and_then(|i| data_section.get(i).copied());
+            let of_code = || obj.functions.iter().position(|f| f.name == s).map(|i| func_section[i]);
+            of_data.or_else(of_code)
+        });
+        let follows = follows.filter(|&k| sections[k].comdat.is_some());
         if comdat && d.section.is_none() && d.writable && d.bytes.is_empty() && d.zeros > 0 {
             let flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | read | write;
             let mut s = Section::comdat(format!(".bss${}", d.name), flags, IMAGE_COMDAT_SELECT_ANY, 0);
@@ -472,6 +514,12 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             continue;
         }
         let section = match d.section.as_deref() {
+            Some(name) if follows.is_some() => {
+                let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read | write;
+                let k = follows.expect("checked");
+                sections.push(Section::comdat(name.into(), flags, IMAGE_COMDAT_SELECT_ASSOCIATIVE, k));
+                sections.len() - 1
+            }
             Some(name) => {
                 if name.is_empty() || [".text", ".bss", ".xdata", ".pdata"].contains(&name) {
                     return Err(Error(format!(
@@ -483,7 +531,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 let same = |s: &Section| s.name == name && s.comdat.is_none();
                 let k = sections.iter().position(same).filter(|_| !comdat).unwrap_or_else(|| {
                     sections.push(if comdat {
-                        Section::comdat(name.into(), flags, IMAGE_COMDAT_SELECT_ANY, 0)
+                        Section::comdat(name.into(), flags, selection, 0)
                     } else {
                         Section::new(name, flags)
                     });
@@ -505,9 +553,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 continue;
             }
             None if comdat => {
-                let name = format!("{}${}", if d.writable { ".data" } else { ".rdata" }, d.name);
+                let of = leader.unwrap_or(&d.name);
+                let name = format!("{}${of}", if d.writable { ".data" } else { ".rdata" });
                 let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read | write;
-                sections.push(Section::comdat(name, flags, IMAGE_COMDAT_SELECT_ANY, 0));
+                sections.push(Section::comdat(name, flags, selection, 0));
                 sections.len() - 1
             }
             None if d.writable => DATA,
@@ -546,6 +595,18 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         // Of a packed information, the first is not read.
         follow.insert(function, (sections.len() - 2, sections.len() - 1));
     }
+    // The definitions of COMDAT sections that the linker must keep though
+    // nothing names them (`llvm.used`), which lld-link and the linker of
+    // Microsoft drop with what follows them. Those for MinGW drop none, and
+    // GNU ld does not read this option: only the names of Microsoft are told.
+    let kept = obj.symbols.used.iter().filter(|u| u.retain && u.symbol.starts_with('?'));
+    let kept: String =
+        kept.filter(|u| groups.contains(u.symbol.as_str())).map(|u| format!(" /INCLUDE:\"{}\"", u.symbol)).collect();
+    if !kept.is_empty() {
+        let mut s = Section::new(".drectve", IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE);
+        s.data = kept.into_bytes();
+        sections.push(s);
+    }
     if sections.len() >= 0xff00 {
         return Err(Error("a PE/COFF object of more than 65279 sections".into()));
     }
@@ -568,6 +629,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let at = u32::try_from(at as u64 + a.offset).map_err(|_| Error(format!("@{}: past 4 GiB", a.name)))?;
         defined.push((&a.name, at, section, kind, a.linkage));
     }
+    // The name that leads a section comes before the data in it: the first
+    // symbol of a COMDAT section is the one the linker chooses by.
+    defined.sort_by_key(|d| led.get_key_value(d.0).is_some());
     // What ends the names of the defaults of the symbols that have one: a
     // name that no other object of the program defines.
     let own = defined.iter().find(|d| d.4 == Linkage::Export).or(defined.first()).map_or("", |d| d.0).to_string();
@@ -591,7 +655,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let code_relocs = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
     // The unwinding information names its handler and the types it catches.
     let data_relocs = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
-    let mut undefined: Vec<&str> = code_relocs.chain(data_relocs).filter(|s| !body.index.contains_key(*s)).collect();
+    let asked = obj.symbols.used.iter().map(|u| u.symbol.as_str());
+    let named = code_relocs.chain(data_relocs).chain(asked);
+    let mut undefined: Vec<&str> = named.filter(|s| !body.index.contains_key(*s)).collect();
     undefined.sort();
     undefined.dedup();
     for name in undefined {

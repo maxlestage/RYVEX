@@ -550,6 +550,7 @@ impl Backend for X64 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, true));
+        functions.extend(ryvex_codegen::x86_insts::functions(module, true));
         functions.extend(helpers::sysv_calls(module));
         functions.extend(helpers::atomics(module));
         // The addresses of the thread-local variables it reaches.

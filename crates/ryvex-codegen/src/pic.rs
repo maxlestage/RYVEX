@@ -66,7 +66,10 @@
 //! A symbol of [`Position::hidden`] has the visibility `STV_HIDDEN` in the
 //! ELF object: seen by the other objects of the same library or executable,
 //! never by another module (C's `__attribute__((visibility("hidden")))` and
-//! `-fvisibility=hidden`).
+//! `-fvisibility=hidden`). One of [`Position::protected`] has the
+//! visibility `STV_PROTECTED`: other modules see it, and the library that
+//! defines it reads its own, whichever the other modules define. The code
+//! still reads its address from the GOT, whose entry the linker fills.
 //!
 //! As the layout of the code ([`crate::layout`]), the choice is per thread
 //! ([`with`]); it is part of the key of the code kept by an incremental
@@ -113,11 +116,19 @@ pub struct Position {
     pub model: Model,
     /// The symbols of visibility `STV_HIDDEN`, defined by the module or not.
     pub hidden: BTreeSet<String>,
+    /// The symbols of visibility `STV_PROTECTED` the module defines.
+    pub protected: BTreeSet<String>,
+    /// On RISC-V 64, whether the code of a shared library reaches its
+    /// thread-local variables through `__tls_get_addr`, as clang writes it
+    /// for Linux and FreeBSD, and not through descriptors (TLSDESC), as it
+    /// does for Android: the dynamic linker of glibc 2.39, say,
+    /// refuses the relocation of a descriptor there.
+    pub tls_get_addr: bool,
 }
 
 impl Position {
     pub fn new(model: Model, hidden: impl IntoIterator<Item = String>) -> Position {
-        Position { model, hidden: hidden.into_iter().collect() }
+        Position { model, hidden: hidden.into_iter().collect(), protected: BTreeSet::new(), tls_get_addr: false }
     }
 
     /// Whether the address of `symbol` is read from the GOT: `local` says
@@ -142,6 +153,13 @@ impl Position {
             out.push(0);
             out.extend_from_slice(h.as_bytes());
         }
+        for p in &self.protected {
+            out.push(1);
+            out.extend_from_slice(p.as_bytes());
+        }
+        if self.tls_get_addr {
+            out.push(2);
+        }
         out
     }
 }
@@ -158,6 +176,24 @@ pub fn through_got_of(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
     move |symbol: &str| {
         (defined.contains(symbol) || crate::threads::atomic_of_name(symbol).is_none())
             && position.through_got(symbol, defined.contains(symbol), local.contains(symbol))
+    }
+}
+
+/// [`through_got_of`] on LoongArch, where code for a fixed address too reads
+/// from the GOT the address of a symbol the module does not define, unless it
+/// is hidden: a variable of a shared library may be behind it, and for
+/// `pcalau12i` and `addi.d` ld.lld copies it into the program but gives the
+/// code the place of a stub of the PLT, whose instructions the program
+/// reads. It is what clang does there.
+pub fn through_got_of_loongarch(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
+    let position = current();
+    let through = through_got_of(module);
+    move |symbol: &str| {
+        through(symbol)
+            || position.model == Model::Static
+                && !module.defines(symbol)
+                && !position.hidden.contains(symbol)
+                && !crate::threads::is_helper(symbol)
     }
 }
 
@@ -204,6 +240,17 @@ mod tests {
         assert!(!e.through_got("f", true, false) && e.through_got("ext", false, false));
         assert!(!Position::default().through_got("ext", false, false));
         assert!(Position::default().key().is_empty() && !p.key().is_empty());
+    }
+
+    #[test]
+    fn a_fixed_address_on_loongarch() {
+        let m = ryvex_ir::parse::module("fn @f() {\nb0:\n  ret\n}").unwrap();
+        let p = Position::new(Model::Static, ["h".to_string()]);
+        with(p, || {
+            let through = through_got_of_loongarch(&m);
+            assert!(through("ext") && !through("f") && !through("h") && !through("__ryvex_thread_self"));
+            assert!(!through_got_of(&m)("ext"));
+        });
     }
 
     #[test]

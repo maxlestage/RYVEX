@@ -24,13 +24,19 @@
 //! `R_PPC64_REL16_HA` and `R_PPC64_REL16_LO`) into `r2`, which the function
 //! then saves and gives back, then the entry, relative to it
 //! (`R_PPC64_GOT16_HA`, `R_PPC64_GOT16_LO_DS`): six instructions, for a GOT
-//! of up to 2 GiB. Nothing is expected in `r2` at the entry.
+//! of up to 2 GiB. Nothing is expected in `r2` at the entry. The `r2` of the
+//! caller is kept with the other registers saved, and not in the doubleword
+//! the header of a frame has for it: that one is for the stubs of the
+//! linker, and the unwinder of libgcc writes its own TOC pointer in that of
+//! the frame that calls `_Unwind_Resume`.
 //!
 //! In ELFv1, `r2` holds the TOC pointer of the module in every function, as
 //! its descriptor gives it: the code leaves it there, its calls say so to
 //! the linker (`R_PPC64_REL24`, whose stubs to another module save it, and
 //! the `nop` after the call gets it back), and an address is read from the
-//! global offset table from `r2` directly.
+//! global offset table from `r2` directly. The unwinder finds the TOC
+//! pointer of a frame that called another module by the instruction after
+//! the call, `ld r2, 40(r1)`: no table says anything of `r2`.
 
 pub mod helpers;
 pub mod inst;
@@ -220,10 +226,10 @@ fn compile(
         overalign::FRAME_LIMIT,
     )?;
     let mut off = -8 - 8 * saved.len() as i32;
-    // A function that moves its stack pointer keeps r2 below the saved
-    // registers: memory of the stack covers the header of its first frame.
+    // Below the saved registers, the r2 of the caller of a function that
+    // calls others or sets r2 to read the global offset table (ELFv2).
     let dynamic = f.uses_dynamic_stack();
-    let toc_slot = dynamic.then(|| {
+    let toc_slot = (abi == Abi::Elfv2 && (lowered.outgoing != 0 || reads_got)).then(|| {
         off -= 8;
         off
     });
@@ -243,17 +249,7 @@ fn compile(
     off -= 8 * alloc.spill_slots as i32;
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + abi.header() + outgoing).next_multiple_of(16);
-    let frame = Frame {
-        slot_offsets,
-        slot_places,
-        spill_base,
-        saved,
-        size,
-        calls: lowered.outgoing != 0 || (reads_got && abi == Abi::Elfv2),
-        abi,
-        toc_slot,
-        outgoing,
-    };
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, abi, toc_slot, outgoing };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -537,7 +533,7 @@ b4:
                 })
                 .collect();
             assert_eq!(saved, (F14..=F31).collect::<Vec<_>>());
-            assert!(u.cfi.iter().any(|&(_, c)| matches!(c, Cfi::Saved(TOC, _))));
+            assert_eq!(u.cfi.iter().any(|&(_, c)| matches!(c, Cfi::Saved(TOC, _))), abi == Abi::Elfv2);
             assert_eq!(u.calls.len(), 3);
             for c in &u.calls {
                 assert_eq!((word(c.start) & 0xfc00_0003, c.end), (0x4800_0001, c.start + 4));

@@ -306,6 +306,32 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
     }
 }
 
+/// The function of [`tls_access`] for the dynamic models without
+/// descriptors ([`ryvex_codegen::pic::Position::tls_get_addr`]): the entry
+/// of the global offset table that describes the variable (`auipc` of
+/// `%tls_gd_pcrel_hi`, `addi`) given to `__tls_get_addr`, as clang writes
+/// it for Linux.
+pub fn tls_access_by_call(name: &str, symbol: &str) -> CompiledFunction {
+    let reloc = |offset, kind, symbol: &str| CodeReloc { offset, kind, symbol: symbol.into(), addend: 8 };
+    let words = [
+        addi(SP, SP, -16),
+        sd(RA, SP, 8),
+        enc_u(0x17, A0, 0),        // auipc a0, %tls_gd_pcrel_hi(symbol)
+        addi(A0, A0, 0),           // addi a0, a0, %pcrel_lo(the auipc)
+        enc_u(0x17, RA, 0),        // auipc ra, %hi(__tls_get_addr@plt)
+        enc_i(0x67, RA, 0, RA, 0), // jalr ra, %lo(__tls_get_addr@plt)(ra)
+        ld(RA, SP, 8),
+        addi(SP, SP, 16),
+        RET,
+    ];
+    let relocs = vec![
+        CodeReloc { addend: 0, ..reloc(8, RelocKind::RvTlsGdHi20, symbol) },
+        reloc(12, RelocKind::RvPcrelLo12I, symbol),
+        CodeReloc { addend: 0, ..reloc(16, RelocKind::RvCall, "__tls_get_addr") },
+    ];
+    function(name.into(), &words, relocs)
+}
+
 /// The canary of the stack protector in the block of the thread, where
 /// bionic keeps it (its slot `TLS_SLOT_STACK_GUARD`, 0x18 bytes below
 /// `tp`), as clang reads it on Android:
@@ -318,7 +344,14 @@ pub fn stack_guard() -> CompiledFunction {
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
 /// code compiled on this thread ([`ryvex_codegen::pic`]).
 pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
-    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
+    let by_call = ryvex_codegen::pic::current().tls_get_addr;
+    tls::needed(module)
+        .into_iter()
+        .map(|(name, symbol, model)| match model {
+            tls::Model::GeneralDynamic | tls::Model::LocalDynamic if by_call => tls_access_by_call(&name, &symbol),
+            _ => tls_access(&name, &symbol, model),
+        })
+        .collect()
 }
 
 const A3: u8 = A0 + 3;
@@ -532,5 +565,18 @@ mod tests {
             assert_eq!(kinds, [(0, RvTlsDescHi20), (4, RvTlsDescLoadLo12), (8, RvTlsDescAddLo12), (12, RvTlsDescCall)]);
             assert!(f.relocs.iter().all(|r| r.symbol == "x" && r.addend == 0));
         }
+        let f = tls_access_by_call("a", "x");
+        // addi sp, sp, -16; sd ra, 8(sp); auipc a0, 0; addi a0, a0, 0; auipc ra, 0; jalr ra, 0(ra);
+        // ld ra, 8(sp); addi sp, sp, 16; ret
+        assert_eq!(
+            words(&f),
+            [
+                0xff010113, 0x00113423, 0x00000517, 0x00050513, 0x00000097, 0x000080e7, 0x00813083, 0x01010113,
+                0x00008067
+            ]
+        );
+        let relocs: Vec<(u32, RelocKind, &str, i64)> =
+            f.relocs.iter().map(|r| (r.offset, r.kind, r.symbol.as_str(), r.addend)).collect();
+        assert_eq!(relocs, [(8, RvTlsGdHi20, "x", 0), (12, RvPcrelLo12I, "x", 8), (16, RvCall, "__tls_get_addr", 0)]);
     }
 }

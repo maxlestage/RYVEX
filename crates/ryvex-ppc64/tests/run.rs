@@ -998,9 +998,10 @@ b0:
     );
 }
 
-/// A function that calls others saves the TOC pointer of its caller in the
-/// header of its frame and gives it back: a C function it calls may have
-/// replaced it with its own. One that calls nothing leaves it alone.
+/// A function that calls others saves the TOC pointer of its caller below
+/// the registers it saves and gives it back: a C function it calls may have
+/// replaced it with its own. Not in the header of the frame, where the
+/// unwinder of libgcc writes that of its own module. One that calls nothing leaves it alone.
 #[test]
 fn the_toc_pointer_is_given_back() {
     let m = parse::module(
@@ -1031,13 +1032,17 @@ b0:
 fn the_toc_pointer_is_given_back_on(t: Target, m: &Module) {
     let code =
         |name: &str| words(t, &ryvex_ppc64::compile_function_in(t.order(), m.function(name).unwrap()).unwrap().code);
-    // `std r2, 24(r1)` and `ld r2, 24(r1)`.
-    let (save, restore) = (0xf841_0018, 0xe841_0018);
+    // `std r2, N(r31)` and `ld r2, N(r31)`; `std` and `ld` of r2 from r1.
+    let save = |w: u32| w & 0xffff_0003 == 0xf85f_0000;
+    let restore = |w: u32| w & 0xffff_0003 == 0xe85f_0000;
+    let header = |w: u32| matches!(w & 0xffff_0003, 0xf841_0000 | 0xe841_0000);
     let caller = code("caller");
-    assert_eq!(caller.iter().filter(|&&w| w == save).count(), 1);
-    assert_eq!(caller.iter().filter(|&&w| w == restore).count(), 1);
-    let (saved, restored) =
-        (caller.iter().position(|&w| w == save).unwrap(), caller.iter().position(|&w| w == restore).unwrap());
+    assert_eq!(caller.iter().filter(|&&w| save(w)).count(), 1);
+    assert_eq!(caller.iter().filter(|&&w| restore(w)).count(), 1);
+    assert!(!caller.iter().any(|&w| header(w)), "{caller:08x?}");
+    let saved = caller.iter().position(|&w| save(w)).unwrap();
+    let restored = caller.iter().position(|&w| restore(w)).unwrap();
+    assert_eq!(caller[saved] & 0xffff, caller[restored] & 0xffff);
     // Around the calls: `bl`, and `bctrl` with the address in r12 too.
     let bl = caller.iter().position(|&w| w >> 26 == 18 && w & 3 == 1).unwrap();
     let bctrl = caller.iter().position(|&w| w == 0x4e80_0421).unwrap();
@@ -1045,7 +1050,7 @@ fn the_toc_pointer_is_given_back_on(t: Target, m: &Module) {
     assert_eq!(caller[bctrl - 1], 0x7d89_03a6, "mtctr r12: {caller:08x?}");
     // Nothing else names r2.
     let leaf = code("leaf");
-    assert!(!leaf.iter().any(|&w| w == save || w == restore), "{leaf:08x?}");
+    assert!(!leaf.iter().any(|&w| save(w) || restore(w) || header(w)), "{leaf:08x?}");
 }
 
 /// f30 and f31, which hold values in memory while an instruction reads or

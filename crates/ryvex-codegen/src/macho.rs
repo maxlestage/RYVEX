@@ -81,6 +81,9 @@ const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
 pub const N_EXT: u8 = 0x01;
+/// With [`N_EXT`]: the other objects of the link see the symbol, the other
+/// images do not. It is what a hidden symbol is here (`.private_extern`).
+pub const N_PEXT: u8 = 0x10;
 pub const N_UNDF: u8 = 0x00;
 pub const N_SECT: u8 = 0x0e;
 /// In the description of an undefined symbol: it may be absent, its address
@@ -456,8 +459,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     let mut external: Vec<&Defined> = defined.iter().filter(|d| !d.linkage.is_local() && d.named).collect();
     external.sort_by_key(|d| d.name);
-    let mut undefined: Vec<&str> =
-        sections.iter().flat_map(|s| &s.relocs).map(|r| r.symbol).filter(|s| !by_name.contains_key(s)).collect();
+    let asked = obj.symbols.used.iter().map(|u| u.symbol.as_str());
+    let named = sections.iter().flat_map(|s| &s.relocs).map(|r| r.symbol).chain(asked);
+    let mut undefined: Vec<&str> = named.filter(|s| !by_name.contains_key(s)).collect();
     undefined.sort();
     undefined.dedup();
     let locals: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Local && d.named).collect();
@@ -474,7 +478,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         symtab.extend_from_slice(&desc.to_le_bytes());
         symtab.extend_from_slice(&value.to_le_bytes());
     };
-    for (d, kind) in locals.iter().map(|d| (d, N_SECT)).chain(external.iter().map(|d| (d, N_SECT | N_EXT))) {
+    let position = crate::pic::current();
+    let seen = |d: &&Defined| N_SECT | N_EXT | if position.hidden.contains(d.name) { N_PEXT } else { 0 };
+    for (d, kind) in locals.iter().map(|d| (d, N_SECT)).chain(external.iter().map(|d| (d, seen(d)))) {
         index.insert(d.name, index.len() as u32);
         let kept = obj.symbols.used.iter().any(|u| u.symbol == d.name);
         let desc = if d.linkage.is_weak() { N_WEAK_DEF } else { 0 }

@@ -283,6 +283,9 @@ fn spawn(name: &str) -> CompiledFunction {
 /// AArch64 Linux, if `name` is one: the atomic operations are those of
 /// [`atomic`], the thread pointer is `tpidr_el0`.
 pub fn helper(name: &str) -> Option<CompiledFunction> {
+    if name == ryvex_codegen::threads::CAS_16 {
+        return Some(cas_16());
+    }
     if let Some((op, size)) = ryvex_codegen::threads::atomic_of_name(name) {
         let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
         return Some(atomic(op, size));
@@ -373,6 +376,28 @@ pub fn needs_aapcs64_call(module: &ryvex_ir::Module) -> bool {
         })
 }
 
+/// [`ryvex_codegen::threads::CAS_16`]: the address, the two halves expected
+/// and the two new ones in x0 to x4, the old ones in x0 and x1. The pair
+/// read is that of one moment only if a store of the same exclusive access
+/// succeeds: what it read is written back where it is not the one expected.
+fn cas_16() -> CompiledFunction {
+    let words = [
+        0xc87f_9805, // again: ldaxp x5, x6, [x0]
+        0xeb01_00bf, // cmp x5, x1
+        0xfa42_00c0, // ccmp x6, x2, #0, eq
+        0x5400_0081, // b.ne other
+        0xc827_9003, // stlxp w7, x3, x4, [x0]
+        0x35ff_ff67, // cbnz w7, again
+        0x1400_0003, // b done
+        0xc827_9805, // other: stlxp w7, x5, x6, [x0]
+        0x35ff_ff07, // cbnz w7, again
+        0xaa05_03e0, // done: mov x0, x5
+        0xaa06_03e1, // mov x1, x6
+        RET,
+    ];
+    function(ryvex_codegen::threads::CAS_16.into(), &words, vec![])
+}
+
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
 /// which its object gets.
 pub fn atomics(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
@@ -419,6 +444,9 @@ mod tests {
         // The branch of a failed comparison lands on `clrex`.
         assert_eq!(cas[3 + 6], CLREX);
         assert_eq!(words(&atomic(Atomic::Fence, 0)), [0xd5033bbf, RET]);
+        // The branches of the operation on 16 bytes, which `-O2` programs
+        // under QEMU run too: `again` from both stores.
+        assert_eq!((words(&cas_16())[5], words(&cas_16())[8]), (0x35ffff67, 0x35ffff07));
     }
 
     #[test]

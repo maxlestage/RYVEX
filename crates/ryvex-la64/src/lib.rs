@@ -273,14 +273,16 @@ impl Backend for La64 {
     /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
     /// of each symbol that another module may define from the global offset
     /// table: a `pcalau12i` to the page of its entry
-    /// (`R_LARCH_GOT_PC_HI20`) and an `ld.d` (`R_LARCH_GOT_PC_LO12`).
+    /// (`R_LARCH_GOT_PC_HI20`) and an `ld.d` (`R_LARCH_GOT_PC_LO12`); code
+    /// for a fixed address does for what the module does not define
+    /// ([`ryvex_codegen::pic::through_got_of_loongarch`]).
     /// Calls are `bl` (`R_LARCH_B26`), which the linker sends through the
     /// PLT where it must.
     fn compile(&self, module: &Module) -> Result<Object> {
         let lowered = ryvex_codegen::weak::addresses_in_memory(module);
         let module = &*lowered;
         let signatures = signatures(module);
-        let got = ryvex_codegen::pic::through_got_of(module);
+        let got = ryvex_codegen::pic::through_got_of_loongarch(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "loongarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions

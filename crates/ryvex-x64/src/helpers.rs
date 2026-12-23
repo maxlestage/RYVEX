@@ -153,8 +153,39 @@ fn atomic_windows(name: &str, op: &str, size: u32) -> CompiledFunction {
 
 /// The atomic operations `module` calls, for its object for Windows.
 pub fn atomics_windows(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
-    let of = |name: &String| threads::atomic_of_name(name).map(|(op, size)| atomic_windows(name, op, size));
+    let of = |name: &String| {
+        if name == threads::CAS_16 {
+            return Some(cas_16(true));
+        }
+        threads::atomic_of_name(name).map(|(op, size)| atomic_windows(name, op, size))
+    };
     threads::atomics(module).iter().filter_map(of).collect()
+}
+
+/// [`threads::CAS_16`]: the address, the two halves expected and the two
+/// new ones in rdi, rsi, rdx, rcx and r8, or for Windows in rcx, rdx, r8, r9
+/// and on the stack; the old ones in rax and rdx.
+fn cas_16(windows: bool) -> CompiledFunction {
+    let mut c = vec![0x49, 0x89, 0xdb]; // mov r11, rbx
+    c.extend(if windows {
+        &[
+            0x49, 0x89, 0xca, // mov r10, rcx
+            0x48, 0x89, 0xd0, // mov rax, rdx
+            0x4c, 0x89, 0xc2, // mov rdx, r8
+            0x4c, 0x89, 0xcb, // mov rbx, r9
+            0x48, 0x8b, 0x4c, 0x24, 0x28, // mov rcx, [rsp + 40]
+            0xf0, 0x49, 0x0f, 0xc7, 0x0a, // lock cmpxchg16b [r10]
+        ][..]
+    } else {
+        &[
+            0x48, 0x89, 0xf0, // mov rax, rsi
+            0x48, 0x89, 0xcb, // mov rbx, rcx
+            0x4c, 0x89, 0xc1, // mov rcx, r8
+            0xf0, 0x48, 0x0f, 0xc7, 0x0f, // lock cmpxchg16b [rdi]
+        ][..]
+    });
+    c.extend([0x4c, 0x89, 0xdb, RET]); // mov rbx, r11
+    function(threads::CAS_16, c)
 }
 
 /// The atomic operation `op` on `size` bytes: the address in rdi, the
@@ -249,6 +280,9 @@ fn spawn(name: &str) -> CompiledFunction {
 
 /// The function `name` of [`ryvex_codegen::threads`], if it is one.
 pub fn helper(name: &str) -> Option<CompiledFunction> {
+    if name == threads::CAS_16 {
+        return Some(cas_16(false));
+    }
     if let Some((op, size)) = threads::atomic_of_name(name) {
         return Some(atomic(name, op, size));
     }

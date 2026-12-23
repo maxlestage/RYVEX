@@ -112,10 +112,18 @@ pub fn atomic_bytes(target: crate::Target) -> u32 {
     }
 }
 
+/// The compare-and-exchange of 16 bytes, `cas_16(addr, expected_low,
+/// expected_high, new_low, new_high) -> (old_low, old_high)`, of x86-64
+/// (`lock cmpxchg16b`, which the first processors do not have) and of
+/// AArch64 (`ldaxp` and `stlxp`) alone. The address is a multiple of 16, and
+/// the memory is written even when the old value is not the one expected.
+/// Every other operation on 16 bytes is made of it.
+pub const CAS_16: &str = "__ryvex_atomic_cas_16";
+
 /// The atomic operations among [`needed`]: those the backend adds to every
 /// object of the module.
 pub fn atomics(module: &Module) -> Vec<String> {
-    needed(module).into_iter().filter(|name| atomic_of_name(name).is_some()).collect()
+    needed(module).into_iter().filter(|name| atomic_of_name(name).is_some() || name == CAS_16).collect()
 }
 
 /// The functions of this family that `module` calls or takes the address

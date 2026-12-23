@@ -403,6 +403,7 @@ impl Backend for I686 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, false));
+        functions.extend(ryvex_codegen::x86_insts::functions(module, false));
         // The addresses of the thread-local variables it reaches.
         functions.extend(tls_functions(module));
         // The atomic operations it calls.

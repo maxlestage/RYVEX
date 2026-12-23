@@ -73,7 +73,7 @@ impl Isa {
     /// The functions of the backend that the code of a module calls and
     /// that the module does not define, as a static build adds them to the
     /// object: on x86-64 the routines of the `long double` of x87
-    /// ([`ryvex_codegen::x87`]) and the call through an image of the
+    /// ([`ryvex_codegen::x87`]), special instructions ([`ryvex_codegen::x86_insts`]) and the call through an image of the
     /// registers ([`ryvex_codegen::sysv::CALL`]), on AArch64 that call
     /// ([`ryvex_codegen::aapcs64::CALL`]); on both the atomic operations
     /// ([`ryvex_codegen::threads::atomics`]).
@@ -81,6 +81,7 @@ impl Isa {
         match self {
             Isa::X86_64 => {
                 let mut v = ryvex_codegen::x87::functions(module, true);
+                v.extend(ryvex_codegen::x86_insts::functions(module, true));
                 v.extend(ryvex_x64::helpers::sysv_calls(module));
                 v.extend(ryvex_x64::helpers::atomics(module));
                 v
