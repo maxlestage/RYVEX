@@ -392,15 +392,18 @@ fn errors_carry_line_numbers() {
 
 #[test]
 fn reports_unsupported_constructs() {
-    // The exceptions of Windows: funclets.
+    // The exceptions of Windows, elsewhere: funclets.
     let e = error(
         "declare void @f()\ndeclare i32 @__CxxFrameHandler3(...)\n\
          define void @g() personality ptr @__CxxFrameHandler3 {\n  invoke void @f() to label %a unwind label %b\n\
          a:\n  ret void\nb:\n  %s = catchswitch within none [label %c] unwind to caller\n\
          c:\n  %p = catchpad within %s [ptr null, i32 64, ptr null]\n  catchret from %p to label %a\n}\n",
     );
-    assert!(e.message.contains("`catchswitch` is not supported") && e.message.contains("funclets"), "{e}");
-    assert_eq!(e.line, 8, "{e}");
+    assert!(
+        e.message.contains("@g: the exceptions of Windows with funclets") && e.message.contains("x86-64 Windows only"),
+        "{e}"
+    );
+    assert_eq!(e.line, 3, "{e}");
     let e = error("define void @g() {\n  call void asm sideeffect \"nop\", \"t\"(double 1.0)\n  ret void\n}\n");
     assert_eq!(e.line, 2, "{e}");
     let e = error("target triple = \"aarch64-unknown-linux-gnu\"\ndefine void @g() {\n  ret void\n}\n");

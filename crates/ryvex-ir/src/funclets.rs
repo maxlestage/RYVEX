@@ -45,7 +45,7 @@
 //!   v3:ptr = landingpad state 0
 //!   jump b1
 //! }
-//! local fn @f.catch(ptr) personality @__CxxFrameHandler3 funclet catch of @f in @f noinline {
+//! fn @f.catch(ptr) personality @__CxxFrameHandler3 funclet catch of @f in @f noinline {
 //! b0:
 //!   ret
 //! }
@@ -231,7 +231,7 @@ pub(crate) fn check(f: &Function) -> Result<()> {
         }
         let shape = f.params == [Type::Ptr] && f.ret.is_none() && f.extra_rets.is_empty() && !f.sret;
         if !shape || f.linkage != Linkage::Local || f.inline != crate::Inline::Never {
-            return err("a funclet is `local`, `noinline`, takes a ptr and gives nothing".into());
+            return err("a funclet is local, `noinline`, takes a ptr and gives nothing".into());
         }
         if funclet.parent == f.name || funclet.within.as_deref() == Some(&f.name) {
             return err("a funclet of itself".into());

@@ -1,8 +1,7 @@
 // What a program of Rust for the triples of Microsoft needs of the library
 // of C, besides the functions of ucrtbase.dll and vcruntime140.dll: its
 // start, and the directory of its thread-local variables.
-typedef unsigned long long word;
-int main(int, char **);
+int program(void);
 __declspec(dllimport) void ExitProcess(unsigned);
 
 int _fltused = 0x9875;
@@ -27,6 +26,5 @@ __declspec(allocate(".rdata$T")) const struct {
 #pragma comment(linker, "/include:_tls_used")
 
 void start(void) {
-    static char *args[] = {"program", 0};
-    ExitProcess(main(1, args));
+    ExitProcess(program());
 }

@@ -415,3 +415,76 @@ b0:
         assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, 9 + 16);
     }
 }
+
+/// A function with a catch and a cleanup of the exceptions of Microsoft, as
+/// functions that read and write its record.
+const FUNCLETS: &str = "export fn @f(i32) -> i32 personality @__CxxFrameHandler3 funclets [state none, state 0 cleanup @f.cleanup, state none, try 0 to 1 until 2, catch 64 null funclet @f.catch] noinline {
+b0:
+  v0:i32 = param 0
+  v1:ptr = slot 32, 16
+  call @__ryvex_funclet_frame(v1)
+  store v0, v1+16
+  store v0, v1+20
+  call @may_throw(v0)
+  invoke b1, b2
+b1:
+  v7:i32 = load v1+16
+  v8:i32 = load v1+20
+  v9:i32 = add v7, v8
+  ret v9
+b2:
+  v11:ptr = landingpad state 1
+  v12:i32 = load v1+16
+  v13:i32 = load v1+20
+  v14:i32 = add v12, v13
+  ret v14
+}
+fn @f.cleanup(ptr) personality @__CxxFrameHandler3 funclet cleanup of @f noinline {
+b0:
+  v0:ptr = param 0
+  v1:i32 = load v0+16
+  v2:i32 = iconst 5
+  v3:i32 = add v1, v2
+  store v3, v0+16
+  ret
+}
+fn @f.catch(ptr) personality @__CxxFrameHandler3 funclet catch of @f in @f noinline {
+b0:
+  v0:ptr = param 0
+  v1:i64 = iconst 0
+  store v1, v0
+  ret
+}
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 3
+  v1:i32 = call @f(v0)
+  ret v1
+}
+";
+
+/// What a funclet reads is written before the call, what it writes is read
+/// after it; the funclets are kept while their function is, and nothing of
+/// them goes into another one.
+#[test]
+fn funclets_stay_functions_that_share_a_record() {
+    for text in [FUNCLETS.to_string(), FUNCLETS.replacen("] noinline {", "] {", 1)] {
+        let before = parsed(&text);
+        let mut after = before.clone();
+        optimize(&mut after, Level::O2);
+        verify::module(&after).unwrap_or_else(|e| panic!("{e}\n{after}"));
+        let f = after.function("f").unwrap_or_else(|| panic!("inlined\n{after}"));
+        assert!(after.function("f.cleanup").is_some() && after.function("f.catch").is_some(), "{after}");
+        assert_eq!((f.funclets.clone(), invokes(f)), (before.function("f").unwrap().funclets.clone(), 1));
+        let record = f.funclet_record().unwrap();
+        let of_record = |i: &Inst| matches!(i, Inst::Load(base, _) if *base == record);
+        assert_eq!((count(f, of_record), count(f, |i| matches!(i, Inst::Store(..)))), (4, 2), "{after}");
+        let cleanup = after.function("f.cleanup").unwrap();
+        assert_eq!(count(cleanup, |i| matches!(i, Inst::Store(..))), 1, "{after}");
+        assert_eq!(count(after.function("main").unwrap(), |i| matches!(i, Inst::Call(..))), 1, "{after}");
+    }
+    // Nothing calls it: all of it goes.
+    let mut unused = parsed(&FUNCLETS.replacen("export fn @f(", "fn @f(", 1).replace("call @f(v0)", "copy v0"));
+    optimize(&mut unused, Level::O2);
+    assert_eq!(unused.functions.len(), 1, "{unused}");
+}

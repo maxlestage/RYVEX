@@ -55,7 +55,10 @@ fn what(e: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn main() {
+/// The program: rustc makes a library of it, which the linker finds with its
+/// start.
+#[unsafe(no_mangle)]
+pub extern "C" fn program() -> i32 {
     std::panic::set_hook(Box::new(|info| println!("hook at line {}", info.location().map_or(0, |l| l.line()))));
     let names = RefCell::new(vec![]);
     for k in 0..6 {
@@ -87,4 +90,5 @@ fn main() {
     .join();
     println!("{}", what(joined.unwrap_err()));
     println!("{:?}", names.borrow());
+    0
 }

@@ -1812,3 +1812,84 @@ fn vectors_cross_calls_by_address_and_return_in_xmm0() {
         }
     }
 }
+
+/// A function with a catch and a cleanup of the exceptions of Microsoft, and
+/// one after it.
+const FUNCLETS: &str = "fn @f(i32) -> i32 personality @__CxxFrameHandler3 funclets [state none, state 0 cleanup @f.cleanup, state none, try 0 to 1 until 2, catch 64 null funclet @f.catch] {
+b0:
+  v0:i32 = param 0
+  v1:ptr = slot 32, 16
+  call @__ryvex_funclet_frame(v1)
+  store v0, v1+16
+  call @may_throw(v0)
+  invoke b1, b2
+b1:
+  v5:i32 = load v1+16
+  ret v5
+b2:
+  v7:ptr = landingpad state 1
+  jump b1
+}
+fn @f.cleanup(ptr) personality @__CxxFrameHandler3 funclet cleanup of @f noinline {
+b0:
+  v0:ptr = param 0
+  v1:i32 = iconst 5
+  store v1, v0+16
+  ret
+}
+fn @f.catch(ptr) personality @__CxxFrameHandler3 funclet catch of @f in @f noinline {
+b0:
+  v0:ptr = param 0
+  v1:i64 = iconst 0
+  store v1, v0
+  ret
+}
+fn @after() {
+b0:
+  ret
+}
+";
+
+/// A function and its funclets are one piece of code with one data object of
+/// tables, and an entry of `.pdata` each; the code kept between two builds
+/// is not that of a function whose funclet changed.
+#[test]
+fn a_function_is_compiled_with_its_funclets() {
+    use ryvex_ir::reuse::{self, Cache, Stage};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    #[derive(Default)]
+    struct Memory(RefCell<HashMap<String, Vec<u8>>>);
+    impl Cache for Memory {
+        fn get(&self, _: Stage, _: &str, key: &str) -> Option<Vec<u8>> {
+            self.0.borrow().get(key).cloned()
+        }
+        fn put(&self, _: Stage, _: &str, key: &str, value: &[u8]) {
+            self.0.borrow_mut().insert(key.into(), value.to_vec());
+        }
+    }
+    let object = |text: &str| {
+        let m = parse::module(text).unwrap();
+        verify::module(&m).unwrap();
+        ryvex_codegen::write_object(&win64::compile(&m).unwrap()).unwrap()
+    };
+    let m = parse::module(FUNCLETS).unwrap();
+    let compiled = win64::compile(&m).unwrap();
+    let names: Vec<&str> = compiled.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["f", "after"]);
+    // The records of `.pdata`: three for the first, one for the second.
+    let bytes = object(FUNCLETS);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let sections = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    let of = (0..sections).map(|i| 20 + 40 * i).filter(|&h| bytes[h..].starts_with(b".pdata"));
+    assert_eq!(of.map(|h| u32_at(h + 16)).sum::<u32>(), 4 * 12);
+
+    let edited = FUNCLETS.replacen("iconst 5", "iconst 6", 1);
+    let (first, second) = (object(FUNCLETS), object(&edited));
+    assert_ne!(first, second);
+    let cache = Rc::new(Memory::default());
+    let kept = |text: &str| reuse::with(cache.clone(), || object(text));
+    assert_eq!((kept(FUNCLETS), kept(FUNCLETS)), (first.clone(), first));
+    let before = cache.0.borrow().len();
+    assert_eq!(kept(&edited), second);
+    assert_eq!(cache.0.borrow().len(), before + 1, "`after` is not compiled again");
+}

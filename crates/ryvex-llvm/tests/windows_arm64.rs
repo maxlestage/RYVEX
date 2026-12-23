@@ -943,7 +943,7 @@ done:
 }
 ";
     let e = imported(funclets, false).expect_err("funclets");
-    assert!(e.contains("`catchswitch` is not supported: the exceptions of Windows with funclets"), "{e}");
+    assert!(e.contains("are compiled for x86-64 Windows only, not for aarch64-windows"), "{e}");
     let itanium = "
 target triple = \"aarch64-pc-windows-msvc\"
 declare i32 @__gxx_personality_v0(...)

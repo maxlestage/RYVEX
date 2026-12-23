@@ -44,9 +44,12 @@ unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
 PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, for macOS on x86-64
 and arm64 (the tables of clang: __compact_unwind, __gcc_except_tab, with
 the personality from libc++), and for Windows on x86-64 and ARM64 with
-the triples of MinGW; they are refused elsewhere (Rust: -C panic=abort),
-as are the exceptions of the Microsoft C++ library (its classes with RTTI
-are compiled). The 80-bit long double of x86-64 and i686 is compiled for
+the triples of MinGW; they are refused elsewhere (Rust: -C panic=abort).
+Those of x86_64-pc-windows-msvc (the exceptions of the Microsoft C++
+library, the panics of Rust, __try) are compiled on x86-64, not on ARM64: a
+program of C with __try is linked with msvcrt.dll, one of C++ or of Rust
+is built with --object and linked with the libraries of its compiler (by
+lld-link or link). The 80-bit long double of x86-64 and i686 is compiled for
 Linux, and refused elsewhere, as is the 128-bit one of LLVM IR. Inline
 assembly, that of asm! of Rust too, is encoded by the assembler of RYVEX for
 x86-64, i686 and AArch64; what it does not know is refused, and so is any
@@ -1187,7 +1190,17 @@ fn llvm_program(
         (Os::Windows, Arch::X86_64 | Arch::Aarch64) if needs_mingw(m) => Err(ryvex_codegen::Error(
             "a Windows program that unwinds or uses the C++ library is linked with MinGW-w64".into(),
         )),
-        (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]),
+        (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]).map_err(|e| {
+            let microsoft = m.functions.iter().any(|f| f.personality.as_deref() == Some(ryvex_ir::funclets::CXX));
+            if microsoft {
+                ryvex_codegen::Error(format!(
+                    "{e}: a program with the exceptions of the Microsoft C++ library, or the panics of Rust for it, is \
+                     built with --object and linked with the libraries of its compiler"
+                ))
+            } else {
+                e
+            }
+        }),
         (Os::Windows, Arch::Aarch64) => ryvex_a64::windows::compile_c_executable(m, &[]),
         _ => Err(ryvex_codegen::Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
@@ -1195,9 +1208,12 @@ fn llvm_program(
 
 /// Whether a Windows program needs the run-time of MinGW-w64 rather than
 /// msvcrt.dll alone: it unwinds (the exceptions of C++, the panics of
-/// Rust), or it uses the C++ library.
+/// Rust), or it uses the C++ library. The exceptions of Microsoft are not
+/// for it.
 fn needs_mingw(m: &ryvex_ir::Module) -> bool {
-    m.functions.iter().any(|f| f.uses_unwind()) || uses_cxx(m)
+    use ryvex_ir::funclets::{CXX, SEH};
+    let microsoft = |f: &ryvex_ir::Function| matches!(f.personality.as_deref(), Some(CXX | SEH));
+    m.functions.iter().any(|f| f.uses_unwind() && !microsoft(f)) || uses_cxx(m)
 }
 
 /// Whether a module needs the C++ runtime: it names, without defining it,

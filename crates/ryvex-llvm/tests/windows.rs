@@ -596,25 +596,6 @@ fn what_is_refused_says_why() {
     let cygwin = "target triple = \"x86_64-pc-cygwin\"\n";
     let e = ryvex_llvm::import_for(cygwin, Target::new(Arch::X86_64, Os::Windows)).map(|_| ()).expect_err("cygwin");
     assert!(e.to_string().contains("LLVM IR is imported for Linux, FreeBSD, Windows and macOS, not for cygwin"), "{e}");
-    // The exceptions of the Microsoft C++ library.
-    let funclets = "
-target triple = \"x86_64-pc-windows-msvc\"
-declare i32 @__CxxFrameHandler3(...)
-declare void @may_throw()
-define i32 @main() personality ptr @__CxxFrameHandler3 {
-entry:
-  invoke void @may_throw() to label %done unwind label %dispatch
-dispatch:
-  %cs = catchswitch within none [label %handler] unwind to caller
-handler:
-  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
-  catchret from %cp to label %done
-done:
-  ret i32 0
-}
-";
-    let e = imported(funclets, false).expect_err("funclets");
-    assert!(e.contains("`catchswitch` is not supported: the exceptions of Windows with funclets"), "{e}");
     // The `long double` of MinGW.
     let wide = "
 target triple = \"x86_64-w64-windows-gnu\"

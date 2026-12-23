@@ -234,7 +234,7 @@ pub fn link_program(obj: Object, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
 
 /// The functions `msvcrt.dll` exports, in the order of their bytes.
 const FUNCTIONS: &str = "\
-    _CxxThrowException _Getdays _Getmonths _Gettnames _Strftime _XcptFilter __CppXcptFilter __CxxDetectRethrow \
+    _CxxThrowException _Getdays _Getmonths _Gettnames _Strftime _XcptFilter __C_specific_handler __CppXcptFilter __CxxDetectRethrow \
     __CxxExceptionFilter __CxxFrameHandler __CxxFrameHandler2 __CxxFrameHandler3 __CxxQueryExceptionSize \
     __CxxRegisterExceptionObject __CxxUnregisterExceptionObject __DestructExceptionObject __RTCastToVoid \
     __RTDynamicCast __RTtypeid __STRINGTOLD ___lc_codepage_func ___lc_collate_cp_func ___lc_handle_func \

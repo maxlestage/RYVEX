@@ -238,6 +238,61 @@ fn build(dir: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(said) } else { Err(said) }
 }
 
+/// The exceptions of Microsoft in LLVM IR: a program with `__try` is linked
+/// with msvcrt.dll, and runs where wine is; one of the C++ library is an
+/// object for the linker of its compiler, or refused with these words.
+#[test]
+fn llvm_ir_with_the_exceptions_of_microsoft() {
+    let dir = TempDir::new("microsoft");
+    let write = |name: &str, personality: &str, handler: &str| {
+        let text = format!(
+            "target triple = \"x86_64-pc-windows-msvc\"
+@text = private constant [7 x i8] c\"caught\\00\"
+declare i32 @puts(ptr)
+declare i32 @{personality}(...)
+define internal void @fault(ptr %p) noinline {{
+  store volatile i32 1, ptr %p
+  ret void
+}}
+define i32 @main() personality ptr @{personality} {{
+  invoke void @fault(ptr null) to label %done unwind label %s
+s:
+  %c = catchswitch within none [label %h] unwind to caller
+h:
+  %p = catchpad within %c [{handler}]
+  catchret from %p to label %caught
+caught:
+  %n = call i32 @puts(ptr @text)
+  br label %done
+done:
+  %r = phi i32 [ 1, %0 ], [ 0, %caught ]
+  ret i32 %r
+}}
+"
+        );
+        std::fs::write(dir.0.join(name), text).unwrap();
+    };
+    write("try.ll", "__C_specific_handler", "ptr null");
+    let said = build(&dir.0, &["try.ll"]).unwrap();
+    assert!(said.contains("try.exe (x86_64-windows, linked by RYVEX with msvcrt.dll)"), "{said}");
+    match Command::new("wine").arg("try.exe").current_dir(&dir.0).env("WINEDEBUG", "-all").env_remove("TMPDIR").output()
+    {
+        Ok(out) => {
+            assert_eq!((String::from_utf8_lossy(&out.stdout).trim(), out.status.code()), ("caught", Some(0)), "{out:?}")
+        }
+        Err(e) => eprintln!("no wine ({e}): the program is not run"),
+    }
+    write("cpp.ll", "__CxxFrameHandler3", "ptr null, i32 64, ptr null");
+    build(&dir.0, &["cpp.ll", "--object"]).unwrap();
+    std::fs::write(
+        dir.0.join("throw.ll"),
+        std::fs::read_to_string(dir.0.join("cpp.ll")).unwrap().replace("@puts", "@__std_terminate"),
+    )
+    .unwrap();
+    let refused = build(&dir.0, &["throw.ll"]).unwrap_err();
+    assert!(refused.contains("__std_terminate") && refused.contains("is built with --object"), "{refused}");
+}
+
 /// LLVM IR is built for the system its triple names, or the one `--target`
 /// names: a Windows program is linked by RYVEX with msvcrt.dll, objects are
 /// written for macOS (and programs where `ld64.lld` is installed), and
