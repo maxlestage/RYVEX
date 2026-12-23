@@ -1943,6 +1943,54 @@ fn rust_program() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// The barriers of `<arm_acle.h>` and of LoongArch, which clang writes as
+/// intrinsics with a number: the object of RYVEX has each instruction clang's
+/// has, and no other barrier.
+#[test]
+fn barriers_with_a_number_are_the_instructions_of_clang() {
+    let arm = "void f(volatile int *p) {\n  *p = 1; __builtin_arm_dmb(11); *p = 2; __builtin_arm_dmb(9);\n  \
+               __builtin_arm_dmb(10); __builtin_arm_dsb(15); __builtin_arm_dsb(1); __builtin_arm_isb(15);\n}\n";
+    let loongarch = "void f(volatile int *p) {\n  *p = 1; __builtin_loongarch_dbar(0x700); *p = 2;\n  \
+                     __builtin_loongarch_dbar(20); __builtin_loongarch_ibar(0);\n}\n";
+    // The bits of a barrier but its number: `dsb`, `dmb` and `isb`; `dbar`
+    // and `ibar`.
+    let is_arm = |w: u32| w & 0xffff_f0ff & !0x60 == 0xd503_309f && w & 0x60 != 0x60;
+    let is_loongarch = |w: u32| w & 0xffff_0000 == 0x3872_0000;
+    type Case<'a> = (&'a str, &'a str, Arch, &'a dyn Backend, &'a dyn Fn(u32) -> bool, usize);
+    let cases: [Case; 2] = [
+        ("aarch64-linux-gnu", arm, Arch::Aarch64, &ryvex_a64::A64, &is_arm, 6),
+        ("loongarch64-linux-gnu", loongarch, Arch::Loongarch64, &ryvex_la64::La64, &is_loongarch, 3),
+    ];
+    let dir = TempDir::new("barriers");
+    for (triple, text, arch, backend, is, count) in cases {
+        let (c, ll, o) = (dir.path("f.c"), dir.path("f.ll"), dir.path("f.o"));
+        std::fs::write(&c, text).unwrap();
+        let target = format!("--target={triple}");
+        let compile = |how: &[&str], out: &Path| {
+            let args = [&[target.as_str(), "-O1", c.to_str().unwrap(), "-o", out.to_str().unwrap()], how].concat();
+            ["clang", "clang-18"].iter().any(|cc| works(cc, &["--version"]) && run_tool(cc, &args).is_ok())
+        };
+        if !compile(&["-S", "-emit-llvm"], &ll) || !compile(&["-c"], &o) {
+            eprintln!("{triple}: no clang that compiles for it: skipped");
+            continue;
+        }
+        let barriers = |code: &[u8]| -> Vec<u32> {
+            let words = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            let mut found: Vec<u32> = words.filter(|w| is(*w)).collect();
+            found.sort();
+            found
+        };
+        // The sections of the object of clang are aligned to 4 bytes.
+        let want = barriers(&std::fs::read(&o).unwrap());
+        assert_eq!(want.len(), count, "{triple}: {want:x?}");
+        let (plain, opt) = import(&std::fs::read_to_string(&ll).unwrap(), arch).unwrap();
+        for m in [&plain, &opt] {
+            let code: Vec<u8> = backend.compile(m).unwrap().functions.into_iter().flat_map(|f| f.code).collect();
+            assert_eq!(barriers(&code), want, "{triple}");
+        }
+    }
+}
+
 /// Where a Rust library is built for and how it runs there: the triple of
 /// rustc (the host without one), the architecture, its backend, its emulator.
 type RustTarget<'a> = (Option<&'a str>, Arch, &'a dyn Backend, Option<&'a str>);

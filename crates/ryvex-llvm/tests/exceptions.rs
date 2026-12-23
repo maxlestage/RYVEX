@@ -524,11 +524,26 @@ type Target<'a> = (Option<&'a str>, Arch, &'a dyn Backend, Option<&'a str>);
 
 /// `tests/rust/unwind.rs`: a Rust library built with `panic=unwind`, whose
 /// panics are caught by `catch_unwind` after the destructors of the frames
-/// they cross. rustc writes its LLVM IR, RYVEX compiles it, rustc links the
-/// object with `unwind_main.rs` and the standard library, whose unwinder
-/// and personality (`rust_eh_personality`) read the tables of RYVEX. What
-/// the program prints is compared with the same library compiled by rustc.
+/// they cross.
 fn rust_panics(target: Target) {
+    rust_library(target, "unwind", &["0", "2"], "outer: string failed at 1", 10);
+}
+
+/// `tests/rust/threads.rs`: threads, `thread_local!`, channels, locks,
+/// atomics, `HashMap` with its random keys, a panic in a thread, from the
+/// standard library of the target. With "z" the search in a `HashMap` is a
+/// function of its own. Not on RISC-V 64, where the wait of a channel is
+/// inline assembly.
+fn rust_threads(target: Target) {
+    rust_library(target, "threads", &["0", "2", "z"], "joined: Some(\"index out of bounds", 0);
+}
+
+/// A Rust library built with `panic=unwind`. rustc writes its LLVM IR, RYVEX
+/// compiles it, rustc links the object with its `_main.rs` and the standard
+/// library, whose unwinder and personality (`rust_eh_personality`) read the
+/// tables of RYVEX. What the program prints, `line` among it, and its exit
+/// code are compared with the same library compiled by rustc.
+fn rust_library(target: Target, name: &str, levels: &[&str], line: &str, code: i32) {
     let (triple, arch, backend, emulator) = target;
     if !works("rustc", &["--version"]) {
         eprintln!("rustc is missing: skipped");
@@ -543,9 +558,13 @@ fn rust_panics(target: Target) {
             return;
         }
         cross.extend(["--target", t, "-C", "linker=rust-lld"]);
-        if arch == Arch::Riscv64 {
-            // This target links to a shared C library unless told otherwise.
-            cross.extend(["-C", "target-feature=+crt-static"]);
+        match arch {
+            // These targets link to a shared C library unless told
+            // otherwise.
+            Arch::Riscv64 | Arch::Loongarch64 => cross.extend(["-C", "target-feature=+crt-static"]),
+            // No stub of POWER10: the emulator may be an older machine.
+            Arch::Ppc64le => cross.extend(["-C", "link-arg=--no-power10-stubs"]),
+            _ => {}
         }
     }
     if let Some(e) = emulator
@@ -555,8 +574,8 @@ fn rust_panics(target: Target) {
         return;
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rust");
-    let (library, main) = (src.join("unwind.rs"), src.join("unwind_main.rs"));
-    let dir = TempDir::new(&format!("rust-{}", arch.name()));
+    let (library, main) = (src.join(format!("{name}.rs")), src.join(format!("{name}_main.rs")));
+    let dir = TempDir::new(&format!("rust-{name}-{}", arch.name()));
     let run = |exe: &Path| -> Outcome {
         match emulator {
             Some(e) => {
@@ -570,7 +589,7 @@ fn rust_panics(target: Target) {
             None => run_exe(exe).unwrap(),
         }
     };
-    for level in ["0", "2"] {
+    for level in levels {
         let opt_level = format!("opt-level={level}");
         let mut common = vec!["--edition", "2024", "-C", "panic=unwind", "-C", &opt_level, "-C", "codegen-units=1"];
         common.extend(&cross);
@@ -587,13 +606,13 @@ fn rust_panics(target: Target) {
             args.extend(["-o", exe.to_str().unwrap()]);
             run_tool("rustc", &args).unwrap();
         };
-        let (ll, reference_o) = (dir.path(&format!("unwind{level}.ll")), dir.path(&format!("reference{level}.o")));
+        let (ll, reference_o) = (dir.path(&format!("library{level}.ll")), dir.path(&format!("reference{level}.o")));
         emit("--emit=llvm-ir", &ll);
         emit("--emit=obj", &reference_o);
         let reference = dir.path(&format!("reference{level}"));
         link(&reference_o, &reference);
         let want = run(&reference);
-        assert!(want.stdout.contains("outer: string failed at 1") && want.code == Some(10), "the reference: {want:?}");
+        assert!(want.stdout.contains(line) && want.code == Some(code), "the reference: {want:?}");
         let text = std::fs::read_to_string(&ll).unwrap();
         let plain = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("import: {e}"));
         verify::module(&plain).unwrap();
@@ -602,10 +621,10 @@ fn rust_panics(target: Target) {
         verify::module(&opt).unwrap();
         for (what, m) in [("", &plain), ("-opt", &opt)] {
             let obj = backend.compile(m).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
-            let o = dir.path(&format!("unwind{level}{what}.o"));
+            let o = dir.path(&format!("library{level}{what}.o"));
             std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
-            check_tables(&o, m.functions.len()).unwrap();
-            let exe = dir.path(&format!("unwind{level}{what}"));
+            check_tables(&o, described(&obj)).unwrap();
+            let exe = dir.path(&format!("library{level}{what}"));
             link(&o, &exe);
             assert_eq!(run(&exe), want, "{}: opt-level={level}, RYVEX{what}", arch.name());
         }
@@ -628,6 +647,46 @@ fn rust_panics_that_unwind_on_aarch64() {
 #[test]
 fn rust_panics_that_unwind_on_riscv64() {
     rust_panics((Some("riscv64gc-unknown-linux-musl"), Arch::Riscv64, &ryvex_rv64::Rv64, Some("qemu-riscv64")));
+}
+
+#[test]
+fn rust_panics_that_unwind_on_loongarch64() {
+    rust_panics((
+        Some("loongarch64-unknown-linux-musl"),
+        Arch::Loongarch64,
+        &ryvex_la64::La64,
+        Some("qemu-loongarch64"),
+    ));
+}
+
+#[test]
+fn rust_panics_that_unwind_on_ppc64le() {
+    rust_panics((Some("powerpc64le-unknown-linux-musl"), Arch::Ppc64le, &ryvex_ppc64::Ppc64, Some("qemu-ppc64le")));
+}
+
+#[test]
+fn rust_threads_with_the_standard_library() {
+    rust_threads((None, Arch::X86_64, &ryvex_x64::X64, None));
+}
+
+#[test]
+fn rust_threads_with_the_standard_library_on_aarch64() {
+    rust_threads((Some("aarch64-unknown-linux-musl"), Arch::Aarch64, &ryvex_a64::A64, Some("qemu-aarch64")));
+}
+
+#[test]
+fn rust_threads_with_the_standard_library_on_loongarch64() {
+    rust_threads((
+        Some("loongarch64-unknown-linux-musl"),
+        Arch::Loongarch64,
+        &ryvex_la64::La64,
+        Some("qemu-loongarch64"),
+    ));
+}
+
+#[test]
+fn rust_threads_with_the_standard_library_on_ppc64le() {
+    rust_threads((Some("powerpc64le-unknown-linux-musl"), Arch::Ppc64le, &ryvex_ppc64::Ppc64, Some("qemu-ppc64le")));
 }
 
 /// What `llvm-dwarfdump --eh-frame` says of an object: the rules every
@@ -671,7 +730,7 @@ fn arm_summary(object: &Path) -> (Vec<String>, usize) {
 /// PowerPC64 (little-endian, and big-endian in ELFv2 and in ELFv1), s390x,
 /// MIPS64 (both byte orders), SPARC64, i686 and ARMv7, without running it
 /// (the same file runs on x86-64 with the other programs;
-/// `rust_panics_that_unwind_on_*` run AArch64 and RISC-V under qemu,
+/// `rust_panics_that_unwind_on_*` run four other targets under qemu,
 /// `cpp_programs_with_exceptions_on_*` the others where their C++ library
 /// is installed): the IR of clang++ is
 /// imported and compiled, the tools read the tables without a complaint and

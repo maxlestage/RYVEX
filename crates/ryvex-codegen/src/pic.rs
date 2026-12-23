@@ -174,7 +174,7 @@ pub fn through_got_of(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
     let position = current();
     let (defined, local) = (crate::weak::defined(module), crate::weak::local(module));
     move |symbol: &str| {
-        let added = crate::threads::atomic_of_name(symbol).is_some() || crate::tls::variable_of(symbol).is_some();
+        let added = crate::threads::is_atomic(symbol) || crate::tls::variable_of(symbol).is_some();
         (defined.contains(symbol) || !added)
             && position.through_got(symbol, defined.contains(symbol), local.contains(symbol))
     }

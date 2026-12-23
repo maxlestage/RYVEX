@@ -22,6 +22,7 @@ use crate::abi::Abi;
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc, native};
+use ryvex_codegen::Arch;
 use ryvex_codegen::int128::{self, Pair};
 use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
 
@@ -76,6 +77,87 @@ impl Fx<'_, '_> {
         self.const_int(&crate::llvm::Typed { ty: a.ty.clone(), value: a.value.clone() })
     }
 
+    /// A bit for each element of the vector `arg`, set where the element, as
+    /// an integer, compares so with 0, the first in the lowest bit of `ret`.
+    fn signs(&mut self, name: &str, arg: &Arg, cond: &str, ret: &Ty) -> Result<Vec<Value>, Error> {
+        let v = self.arg(arg)?;
+        let Ty::Vector(n, of) = self.lay().resolve(&arg.ty)?.clone() else {
+            return err(format!("@{name} of what is not a vector"));
+        };
+        let bits = match self.lay().resolve(&of)? {
+            Ty::Double => 64,
+            Ty::Float => 32,
+            Ty::Int(bits) => *bits,
+            _ => return err(format!("@{name} of {}", show(&arg.ty))),
+        };
+        let ints = Ty::Vector(n, Box::new(Ty::Int(bits)));
+        let v = match self.vector_convert("bitcast", &arg.ty, &v, &ints) {
+            Some(v) => v,
+            None => self.convert("bitcast", &arg.ty, v, &ints)?,
+        };
+        let zeros = self.operand(&ints, &Operand::Const(Const::Zero))?;
+        let signs = self.icmp_op(cond, &ints, v, zeros)?;
+        let all = Ty::Int(n as u32);
+        let mask = self.convert("bitcast", &Ty::Vector(n, Box::new(Ty::Int(1))), signs, &all)?;
+        self.convert("zext", &all, mask, ret)
+    }
+
+    /// The intrinsics of LoongArch64 that the standard library of Rust uses:
+    /// the barriers (`ibar`, the hint of a loop that waits), and what its hash
+    /// tables ask of the vectors of LSX (`vmskltz`, `vmskgez` and `vmsknz`, a
+    /// bit for each element in a vector of zeros; `vori`, `vandi` and `vxori`
+    /// with a constant byte).
+    fn loongarch(&mut self, name: &str, ret: &Ty, args: &[Arg]) -> Result<Vec<Value>, Error> {
+        let unknown = || err(format!("the intrinsic @{name} is not supported"));
+        if self.cx.target.arch != Arch::Loongarch64 {
+            return unknown();
+        }
+        let whole = Ty::Int(128);
+        let op = name.strip_prefix("llvm.loongarch.").unwrap_or(name);
+        match (op, args) {
+            ("ibar" | "dbar", [hint]) => self.barrier(name, op, hint, 1 << 15),
+            (
+                "lsx.vmskltz.b" | "lsx.vmskltz.h" | "lsx.vmskltz.w" | "lsx.vmskltz.d" | "lsx.vmskgez.b"
+                | "lsx.vmsknz.b",
+                [v],
+            ) => {
+                let cond = match op {
+                    "lsx.vmskgez.b" => "sge",
+                    "lsx.vmsknz.b" => "ne",
+                    _ => "slt",
+                };
+                let bits = self.signs(name, v, cond, &whole)?;
+                self.convert("bitcast", &whole, bits, ret)
+            }
+            ("lsx.vori.b" | "lsx.vandi.b" | "lsx.vxori.b", [v, byte]) => {
+                let Some(byte) = self.const_arg(byte) else {
+                    return err(format!("@{name} with a number that is not a constant"));
+                };
+                let op = op.trim_start_matches("lsx.v").trim_end_matches("i.b");
+                let x = self.arg(v)?;
+                let byte = Const::Splat(Box::new((Ty::Int(8), Const::Int(byte & 255))));
+                let y = self.operand(&v.ty, &Operand::Const(byte))?;
+                match self.vector_bin(op, &v.ty, &x, &y) {
+                    Some(r) => Ok(r),
+                    None => self.binop(op, &v.ty, x, y),
+                }
+            }
+            _ => unknown(),
+        }
+    }
+
+    /// One barrier instruction of the processor, with its number, below `end`
+    /// ([`ryvex_codegen::threads::barrier_of_name`]).
+    fn barrier(&mut self, name: &str, op: &str, number: &Arg, end: i128) -> Result<Vec<Value>, Error> {
+        match self.const_arg(number) {
+            Some(n) if (0..end).contains(&n) => {
+                self.push(Inst::Call(format!("__ryvex_barrier_{op}_{n}"), vec![], false), None);
+                Ok(vec![])
+            }
+            _ => err(format!("@{name} with a number that is not a constant below {end}")),
+        }
+    }
+
     /// A call to an intrinsic: `name` is the whole name, `llvm.` included.
     pub fn intrinsic(&mut self, name: &str, ret: &Ty, args: &[Arg]) -> Result<Vec<Value>, Error> {
         let parts: Vec<&str> = name.split('.').skip(1).collect();
@@ -116,26 +198,12 @@ impl Fx<'_, '_> {
                     ["sse2" | "avx2", "pmovmskb", ..] | ["sse" | "sse2" | "avx", "movmsk", ..]
                 ) =>
             {
-                let arg = a(0)?;
-                let v = self.arg(arg)?;
-                let Ty::Vector(n, of) = self.lay().resolve(&arg.ty)?.clone() else {
-                    return err(format!("@{name} of what is not a vector"));
-                };
-                let bits = match self.lay().resolve(&of)? {
-                    Ty::Double => 64,
-                    Ty::Float => 32,
-                    _ => 8,
-                };
-                let ints = Ty::Vector(n, Box::new(Ty::Int(bits)));
-                let v = match self.vector_convert("bitcast", &arg.ty, &v, &ints) {
-                    Some(v) => v,
-                    None => self.convert("bitcast", &arg.ty, v, &ints)?,
-                };
-                let zeros = self.operand(&ints, &Operand::Const(Const::Zero))?;
-                let signs = self.icmp_op("slt", &ints, v, zeros)?;
-                let all = Ty::Int(n as u32);
-                let mask = self.convert("bitcast", &Ty::Vector(n, Box::new(Ty::Int(1))), signs, &all)?;
-                return self.convert("zext", &all, mask, ret);
+                return self.signs(name, a(0)?, "slt", ret);
+            }
+            "loongarch" => return self.loongarch(name, ret, args),
+            // The barriers of `<arm_acle.h>`, by the instruction itself.
+            "aarch64" if self.cx.target.arch == Arch::Aarch64 && matches!(parts[1..], ["isb" | "dmb" | "dsb"]) => {
+                return self.barrier(name, parts[1], a(0)?, 16);
             }
             // The number a `landingpad` gives for a type it catches.
             "eh" if two == "eh.typeid" => {

@@ -407,6 +407,14 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
         return Some(atomic(op, size));
     }
+    if let Some((op, hint)) = ryvex_codegen::threads::barrier_of_name(name) {
+        let word = match op {
+            "dbar" => DBAR | hint,
+            "ibar" => DBAR | 1 << 15 | hint,
+            _ => return None,
+        };
+        return Some(function(name.into(), &[word, RET], vec![]));
+    }
     Some(match name.strip_prefix("__ryvex_thread_")? {
         "self" => function(name.into(), &[mv(A0, TP), RET], vec![]),
         "set_self" => function(name.into(), &[mv(TP, A0), mv(A0, ZERO), RET], vec![]),
@@ -491,6 +499,15 @@ mod tests {
         assert_eq!(words(&atomic(Atomic::Swap, 2))[..5], [0x03400c8c, 0x00810004, 0x00410d8c, 0x140001ed, 0x03bffdad]);
         // sll.w t1, t1, t0; nor t4, t1, zero
         assert_eq!(words(&atomic(Atomic::Swap, 1))[4..6], [0x001731ad, 0x001401b0]);
+    }
+
+    #[test]
+    fn barriers() {
+        let w = |name: &str| words(&helper(name).unwrap());
+        // ibar 0; ret; dbar 0x700; ret
+        assert_eq!(w("__ryvex_barrier_ibar_0"), [0x38728000, 0x4c000020]);
+        assert_eq!(w("__ryvex_barrier_dbar_1792"), [0x38720700, 0x4c000020]);
+        assert!(helper("__ryvex_barrier_isb_15").is_none());
     }
 
     /// The words an assembler gives for the functions of threads.

@@ -28,6 +28,10 @@
 //!   1, 2, 4, 8; `written`, a second result, is 1 if it wrote `new`),
 //!   and `__ryvex_atomic_fence()`: sequentially consistent, whatever
 //!   order a program asks for.
+//! - `__ryvex_barrier_NAME_K()`: one barrier instruction of the processor,
+//!   with the number `K` ([`barrier_of_name`]): on AArch64 `isb`, `dmb` and
+//!   `dsb`, on LoongArch64 `ibar` and `dbar`. The return that follows it in
+//!   the function undoes nothing of what it orders.
 //! - `__ryvex_thread_self() -> ptr`: the thread pointer, the address the
 //!   thread was started with (`fs:0` on x86-64, whose first word must hold
 //!   that address; `tpidr_el0` on AArch64, `tp` on RISC-V and LoongArch,
@@ -60,7 +64,7 @@
 use ryvex_ir::{Inst, Module};
 
 /// The prefixes of the names of these functions.
-pub const PREFIXES: [&str; 2] = ["__ryvex_atomic_", "__ryvex_thread_"];
+pub const PREFIXES: [&str; 3] = ["__ryvex_atomic_", "__ryvex_thread_", "__ryvex_barrier_"];
 
 /// The flags of `clone` for a thread of the process, as POSIX threads
 /// have them: the memory, the files, the handlers of signals and the
@@ -120,10 +124,15 @@ pub fn atomic_bytes(target: crate::Target) -> u32 {
 /// Every other operation on 16 bytes is made of it.
 pub const CAS_16: &str = "__ryvex_atomic_cas_16";
 
-/// The atomic operations among [`needed`]: those the backend adds to every
-/// object of the module.
+/// The atomic operations and the barriers among [`needed`]: those the
+/// backend adds to every object of the module.
 pub fn atomics(module: &Module) -> Vec<String> {
-    needed(module).into_iter().filter(|name| atomic_of_name(name).is_some() || name == CAS_16).collect()
+    needed(module).into_iter().filter(|name| is_atomic(name)).collect()
+}
+
+/// Whether `name` is one of the functions of [`atomics`].
+pub fn is_atomic(name: &str) -> bool {
+    atomic_of_name(name).is_some() || barrier_of_name(name).is_some() || name == CAS_16
 }
 
 /// The functions of this family that `module` calls or takes the address
@@ -182,6 +191,19 @@ pub fn atomic_of_name(name: &str) -> Option<(&str, u32)> {
     (matches!(op, "load" | "store" | "swap" | "add" | "cas") && matches!(size, 1 | 2 | 4 | 8)).then_some((op, size))
 }
 
+/// Reads the name of a barrier: its instruction and the number there, below
+/// 16 on AArch64 and 32768 on LoongArch64.
+pub fn barrier_of_name(name: &str) -> Option<(&str, u32)> {
+    let (op, number) = name.strip_prefix(PREFIXES[2])?.rsplit_once('_')?;
+    let number: u32 = number.parse().ok()?;
+    let end = match op {
+        "isb" | "dmb" | "dsb" => 16,
+        "ibar" | "dbar" => 1 << 15,
+        _ => return None,
+    };
+    (number < end).then_some((op, number))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +214,9 @@ mod tests {
         assert_eq!(atomic_of_name("__ryvex_atomic_fence"), Some(("fence", 0)));
         assert_eq!(atomic_of_name("__ryvex_atomic_cas_3"), None);
         assert_eq!(atomic_of_name("__ryvex_thread_self"), None);
+        assert_eq!(barrier_of_name("__ryvex_barrier_dmb_11"), Some(("dmb", 11)));
+        assert_eq!(barrier_of_name("__ryvex_barrier_dmb_16"), None);
+        assert_eq!(barrier_of_name("__ryvex_barrier_dbar_1792"), Some(("dbar", 1792)));
         assert_eq!(CLONE_FLAGS, 0x2d_0f00);
     }
 

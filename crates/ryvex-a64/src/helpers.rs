@@ -341,6 +341,15 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
         return Some(atomic(op, size));
     }
+    if let Some((op, option)) = ryvex_codegen::threads::barrier_of_name(name) {
+        let word = match op {
+            "dsb" => 0xd503_309f,
+            "dmb" => 0xd503_30bf,
+            "isb" => 0xd503_30df,
+            _ => return None,
+        };
+        return Some(function(name.into(), &[word | option << 8, RET], vec![]));
+    }
     Some(match name.strip_prefix("__ryvex_thread_")? {
         "self" => function(name.into(), &[MRS_X0_TPIDR_EL0, RET], vec![]),
         "set_self" => function(name.into(), &[MSR_TPIDR_EL0_X0, movz(0, 0), RET], vec![]),
@@ -474,6 +483,18 @@ mod tests {
 
     fn words(f: &CompiledFunction) -> Vec<u32> {
         f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn barriers() {
+        let w = |name: &str| words(&helper(name).unwrap())[0];
+        // isb; dmb ish; dmb ishst; dsb sy; dsb oshld
+        assert_eq!(w("__ryvex_barrier_isb_15"), 0xd503_3fdf);
+        assert_eq!(w("__ryvex_barrier_dmb_11"), 0xd503_3bbf);
+        assert_eq!(w("__ryvex_barrier_dmb_10"), DMB_ISHST);
+        assert_eq!(w("__ryvex_barrier_dsb_15"), 0xd503_3f9f);
+        assert_eq!(w("__ryvex_barrier_dsb_1"), 0xd503_319f);
+        assert!(helper("__ryvex_barrier_dbar_0").is_none());
     }
 
     /// The words an assembler gives for the same instructions.
