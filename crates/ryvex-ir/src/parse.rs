@@ -1056,13 +1056,46 @@ impl Parser {
         Ok(Inst::Asm(Box::new(Asm { template, intel, volatile, memory, operands, clobbers })))
     }
 
+    /// The constants an operand takes, after `constant`.
+    fn asm_constants(&mut self) -> Result<Vec<AsmConstant>> {
+        if !self.eat_punct('(') {
+            return Ok(AsmConstant::ANY.into());
+        }
+        let mut takes = vec![];
+        while !self.eat_punct(')') {
+            let bits = |p: &mut Parser| {
+                let bits = p.u32()?;
+                u8::try_from(bits).or_else(|_| p.err(format!("{bits} bits is out of range")))
+            };
+            takes.push(if self.eat_word("symbol") {
+                AsmConstant::Symbol
+            } else if self.eat_word("logical") {
+                AsmConstant::Logical(bits(self)?)
+            } else if self.eat_word("move") {
+                AsmConstant::Move(bits(self)?)
+            } else {
+                let end = |p: &mut Parser| {
+                    let i = p.int()?;
+                    i64::try_from(i).or_else(|_| p.err(format!("{i} is out of range")))
+                };
+                let min = end(self)?;
+                if !self.eat_word("to") {
+                    return self.err("expected the end of the range of a constant: to N");
+                }
+                AsmConstant::Range(min, end(self)?)
+            });
+            self.eat_punct(',');
+        }
+        Ok(takes)
+    }
+
     fn asm_place(&mut self) -> Result<AsmPlace> {
         if matches!(self.peek(), Some(Tok::Str(_))) {
             return Ok(AsmPlace::Fixed(self.text()?));
         }
         let w = self.word()?;
         if w == "constant" {
-            return Ok(AsmPlace::Constant);
+            return Ok(AsmPlace::Constant(self.asm_constants()?));
         }
         AsmClass::from_name(&w).map(AsmPlace::Class).map_or_else(|| self.err(format!("unknown class {w}")), Ok)
     }

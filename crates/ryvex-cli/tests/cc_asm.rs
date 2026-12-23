@@ -304,3 +304,62 @@ unsigned once(unsigned x) { unsigned unused; asm("bsf %1, %0" : "=r"(unused) : "
         code.lines().filter_map(|l| l.split('\t').nth(1)?.split(' ').next()).filter(|w| names.contains(w)).collect();
     assert_eq!(found, ["cli", "out", "mfence", "out", "sti"], "{code}");
 }
+
+/// A constant that is known only once its function is inlined is held to the
+/// range of its constraint, as one the program writes: `imulq` would take
+/// the low bits of a number that does not fit, or the assembler another
+/// form.
+#[test]
+fn the_ranges_of_constants_after_inlining() {
+    let dir = TempDir::new("asm-ranges");
+    // The target, the constraint, an instruction, what it takes, what it
+    // does not.
+    let sum = "add %w0, %w0, %1";
+    let and = "and %w0, %w0, %1";
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [i64], &'a [i64]);
+    let cases: [Case; 18] = [
+        ("x86_64", "I", "shll %1, %0", &[0, 31], &[32, -1]),
+        ("x86_64", "J", "shlq %1, %q0", &[0, 63], &[64, -1]),
+        ("x86_64", "K", "addl %1, %0", &[-128, 127], &[128, -129]),
+        ("x86_64", "L", "andl %1, %0", &[255, 65535], &[254, 65536]),
+        ("x86_64", "M", "shll %1, %0", &[0, 3], &[4, -1]),
+        ("x86_64", "N", "addl %1, %0", &[0, 255], &[256, -1]),
+        ("x86_64", "O", "addl %1, %0", &[0, 127], &[128, -1]),
+        ("x86_64", "e", "addq %1, %q0", &[-2147483648, 2147483647], &[2147483648, -2147483649]),
+        ("x86_64", "Z", "movl %1, %0", &[0, 4294967295], &[4294967296, -1]),
+        ("i686", "I", "shll %1, %0", &[0, 31], &[32, -1]),
+        ("i686", "K", "addl %1, %0", &[-128, 127], &[128, -129]),
+        ("i686", "N", "addl %1, %0", &[0, 255], &[256, -1]),
+        ("aarch64", "I", sum, &[0, 4095], &[4097, -1]),
+        ("aarch64", "J", "add %w0, %w0, #%n1", &[-1, -4095], &[1, -4097]),
+        ("aarch64", "K", and, &[1, 0xff, 0x55555555], &[0, 5]),
+        ("aarch64", "L", "and %x0, %x0, %1", &[1, 0xff, 0x5555555555555555], &[0, 5]),
+        ("aarch64", "M", "mov %w0, %1", &[0, 0xffff, 0xffff0000], &[0x12345678]),
+        ("aarch64", "N", "mov %x0, %1", &[0, 0xffff00000000, -1], &[0x12345678]),
+    ];
+    for (target, constraint, text, good, bad) in cases {
+        let compile = |level: &str, k: i64| {
+            let source = format!(
+                "static inline __attribute__((always_inline)) int f(int x, long long k) {{\n  \
+                 asm(\"{text}\" : \"+r\"(x) : \"{constraint}\"(k));\n  return x;\n}}\n\
+                 int g(int x) {{ return f(x, {k}ll); }}\n"
+            );
+            std::fs::write(dir.0.join("k.c"), source).unwrap();
+            ryvex(&dir, &["cc", "--target", target, level, "-c", "k.c", "-o", "k.o"])
+        };
+        for level in ["-O1", "-O2"] {
+            for &k in good {
+                let (done, said) = compile(level, k);
+                assert!(done, "{target} {level} {constraint} {k}: {said}");
+            }
+            for &k in bad {
+                let (done, said) = compile(level, k);
+                assert!(!done, "{target} {level} {constraint} {k}: accepted");
+                assert!(
+                    said.contains(&k.to_string()) || said.contains("constant"),
+                    "{target} {constraint} {k}: {said}"
+                );
+            }
+        }
+    }
+}

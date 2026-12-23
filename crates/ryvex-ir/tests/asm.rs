@@ -13,6 +13,9 @@ fn asm_comes_back_from_both_forms() {
     let first = "asm volatile memory \"xaddl %0, %1\\n\\t# %% \\\"%k2\\\"\" [out early i32 r, mem v0+4, in q v1, \
                  in \"rax\" v1, in constant v3, tied 0 v3] clobber [\"rcx\", \"xmm3\"]";
     assert!(text.contains(first), "{text}");
+    let ranges = "[in constant (0 to 31) v3, in constant (-128 to -1, symbol, 5 to 12) v3, \
+                  in constant (logical 32, move 64) v3]";
+    assert!(text.contains(ranges), "{text}");
     assert_eq!(parse::module(&text).unwrap(), m);
     assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
     let f = &m.functions[0];
@@ -35,6 +38,9 @@ fn the_verifier_refuses_bad_statements() {
         ("  v2:i64 = asm \"\" [in r v1]", "not its first output"),
         ("  asm \"\" [in r v1]", "not volatile"),
         ("  v2:i64 = asm \"\" [out i64 constant]", "output is a constant"),
+        ("  asm volatile \"\" [in constant () v1]", "no constant can be"),
+        ("  asm volatile \"\" [in constant (1 to 0) v1]", "no constant can be"),
+        ("  asm volatile \"\" [in constant (0 to 1, logical 16) v1]", "no constant can be"),
         ("  v2:i64 = asm \"\" [out i64 r, tied 1 v1]", "no output"),
         ("  v2:i64 = asm \"\" [out i64 r, tied 0 v1, tied 0 v1]", "two operands tied"),
         ("  v2:f64 = asm \"\" [out f64 x, tied 0 v1]", "another kind of registers"),
@@ -62,6 +68,9 @@ fn the_fingerprint_covers_the_statement() {
         ("asm intel", "asm"),
         ("out early i32 r", "out i32 r"),
         ("in q v1", "in r v1"),
+        ("0 to 31", "0 to 63"),
+        ("(-128 to -1, symbol", "(-128 to -1"),
+        ("logical 32", "logical 64"),
     ] {
         assert!(ASM.contains(from), "{from}");
         assert!(print(&ASM.replacen(from, to, 1)) != whole, "{from}");

@@ -2,9 +2,10 @@
 //! operands as the text has them, and its bytes once the frame is known.
 
 use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
+use crate::constraints;
 use crate::template::{Operand, expand};
 use crate::{Code, Machine, assemble_with};
-use ryvex_ir::{Asm, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
+use ryvex_ir::{Asm, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
 
 /// What a backend says of itself.
 #[derive(Clone, Copy, Debug)]
@@ -170,9 +171,21 @@ pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, St
                 out.outputs.push((*ty, r));
                 Place::Known(operand(r, *ty))
             }
-            AsmOperand::In { place: AsmPlace::Constant, value } => {
+            AsmOperand::In { place: AsmPlace::Constant(takes), value } => {
                 let (number, symbol) = constant(f, *value)
                     .ok_or("an operand of the assembly must be a constant, and is not one after the optimizations")?;
+                let number = match &symbol {
+                    Some(_) if takes.contains(&AsmConstant::Symbol) => number,
+                    Some(s) => {
+                        return Err(format!("the address of {s} is not one of the constants its constraint takes"));
+                    }
+                    None => {
+                        let bits = ty(*value).bits();
+                        takes.iter().find_map(|c| constraints::takes(c, number, bits)).ok_or_else(|| {
+                            format!("the number {number} is not one of the constants its constraint takes")
+                        })?
+                    }
+                };
                 if symbol.is_some() && !target.symbols {
                     return Err("the address of a symbol in inline assembly is not supported there".into());
                 }

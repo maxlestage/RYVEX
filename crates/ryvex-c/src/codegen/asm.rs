@@ -8,9 +8,9 @@
 use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{self, Clobber};
-use ryvex_asm::constraints::{Choice, Constraint, gnu};
+use ryvex_asm::constraints::{self, Choice, Constraint, gnu};
 use ryvex_asm::template;
-use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Lane};
+use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, Lane};
 
 /// Where an operand is.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,7 +18,8 @@ enum At {
     /// In a register: a general one, or one of vectors.
     Register(AsmPlace, Bank),
     Memory,
-    Constant,
+    /// One of these constants.
+    Constant(Vec<AsmConstant>),
     /// The place of the output of this number.
     Tied(usize),
     /// A condition of the flags after the statement.
@@ -116,7 +117,7 @@ impl FnGen<'_> {
         } else if letters().all(|c| "moV<>QRTS".contains(c)) {
             choice.memory = true;
         } else if letters().all(|c| "insIJKLMNOP".contains(c)) {
-            choice.constants.push(ryvex_asm::constraints::Range { min: i64::MIN, max: i64::MAX, symbol: true });
+            choice.constants.extend(AsmConstant::ANY);
         } else {
             choice.register = Some(AsmPlace::Class(AsmClass::Int));
             choice.memory = letters().any(|c| "mg".contains(c));
@@ -187,11 +188,14 @@ impl FnGen<'_> {
         // Whether the constant is one the constraint takes, where it is
         // known already.
         let fits = match consteval::eval(&arg.value, self.types) {
-            Some(consteval::Const::Int(v)) if !output => Some(c.constants.iter().any(|r| r.has(v as i64))),
+            Some(consteval::Const::Int(v)) if !output => {
+                let bits = 8 * self.size(ty).min(8) as u32;
+                Some(c.constants.iter().any(|r| constraints::has(r, v as i64, bits)))
+            }
             _ => None,
         };
         if fits == Some(true) && (ty.is_integer() || ty.is_pointer()) {
-            return Some(At::Constant);
+            return Some(At::Constant(c.constants.clone()));
         }
         if c.pair && self.size(ty) == 2 * self.word() && ty.is_integer() {
             return Some(At::Pair);
@@ -216,7 +220,7 @@ impl FnGen<'_> {
             return Some(At::Memory);
         }
         // Known once the function is optimized, where it is not yet.
-        (!output && c.register.is_none() && !ty.is_float() && fits.is_none()).then_some(At::Constant)
+        (!output && c.register.is_none() && !ty.is_float() && fits.is_none()).then(|| At::Constant(c.constants.clone()))
     }
 
     /// The value inside the conversions that keep its bits: the variable
@@ -568,7 +572,7 @@ impl FnGen<'_> {
                     flags += &template::flag(machine, cc, i);
                     results.push((i, lv, ty, Written::Flag));
                 }
-                At::Constant | At::Tied(_) => {
+                At::Constant(_) | At::Tied(_) => {
                     return err(
                         arg.value.loc,
                         "the constraint of an output of inline assembly is not one of an output",
@@ -588,9 +592,9 @@ impl FnGen<'_> {
                     let lv = self.asm_memory(e)?;
                     operands.push(self.asm_place(lv, e.loc)?);
                 }
-                At::Constant => {
+                At::Constant(takes) => {
                     let value = self.asm_constant(e)?;
-                    operands.push(AsmOperand::In { value, place: AsmPlace::Constant });
+                    operands.push(AsmOperand::In { value, place: AsmPlace::Constant(takes.clone()) });
                 }
                 At::Register(place, bank) => {
                     let t = self.in_bank(ty, *bank).expect("checked");

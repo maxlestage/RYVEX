@@ -376,7 +376,19 @@ fn asm_text(asm: &Asm) -> String {
     let place = |p: &AsmPlace| match p {
         AsmPlace::Class(c) => c.name().to_string(),
         AsmPlace::Fixed(r) => quote(r.as_bytes()),
-        AsmPlace::Constant => "constant".into(),
+        AsmPlace::Constant(takes) if **takes == AsmConstant::ANY => "constant".into(),
+        AsmPlace::Constant(takes) => {
+            let takes: Vec<String> = takes
+                .iter()
+                .map(|c| match c {
+                    AsmConstant::Range(min, max) => format!("{min} to {max}"),
+                    AsmConstant::Symbol => "symbol".into(),
+                    AsmConstant::Logical(bits) => format!("logical {bits}"),
+                    AsmConstant::Move(bits) => format!("move {bits}"),
+                })
+                .collect();
+            format!("constant ({})", takes.join(", "))
+        }
     };
     let operands: Vec<String> = asm
         .operands

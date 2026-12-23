@@ -263,7 +263,28 @@ fn write_place(w: &mut Writer, p: &AsmPlace) {
             w.u8(1);
             w.str(r);
         }
-        AsmPlace::Constant => w.u8(2),
+        AsmPlace::Constant(takes) => {
+            w.u8(2);
+            w.uint(takes.len() as u64);
+            for c in takes {
+                match c {
+                    AsmConstant::Range(min, max) => {
+                        w.u8(0);
+                        w.int(*min);
+                        w.int(*max);
+                    }
+                    AsmConstant::Symbol => w.u8(1),
+                    AsmConstant::Logical(bits) => {
+                        w.u8(2);
+                        w.u8(*bits);
+                    }
+                    AsmConstant::Move(bits) => {
+                        w.u8(3);
+                        w.u8(*bits);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -271,7 +292,19 @@ fn read_place(r: &mut Reader) -> Result<AsmPlace> {
     match r.u8()? {
         0 => Ok(AsmPlace::Class(r.named(AsmClass::ALL)?)),
         1 => Ok(AsmPlace::Fixed(r.str()?)),
-        2 => Ok(AsmPlace::Constant),
+        2 => {
+            let n = r.count()?;
+            let takes = (0..n).map(|_| {
+                Ok(match r.u8()? {
+                    0 => AsmConstant::Range(r.int()?, r.int()?),
+                    1 => AsmConstant::Symbol,
+                    2 => AsmConstant::Logical(r.u8()?),
+                    3 => AsmConstant::Move(r.u8()?),
+                    _ => return Err(bad()),
+                })
+            });
+            Ok(AsmPlace::Constant(takes.collect::<Result<_>>()?))
+        }
         _ => Err(bad()),
     }
 }

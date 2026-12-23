@@ -2,22 +2,37 @@
 //! `"0"`, `"cI"`), and those LLVM writes (`"=&{ax}"`, `"=*m"`, `"imr"`).
 
 use crate::Machine;
-use ryvex_ir::{AsmClass, AsmPlace};
+use ryvex_ir::{AsmClass, AsmConstant, AsmPlace};
 
-/// The numbers a constraint takes for a constant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Range {
-    pub min: i64,
-    pub max: i64,
-    /// The address of a symbol too.
-    pub symbol: bool,
+/// Any number, but no symbol.
+const NUMBER: AsmConstant = AsmConstant::Range(i64::MIN, i64::MAX);
+
+/// Whether the number `n`, of a type of so many bits, is one of `constant`.
+pub fn has(constant: &AsmConstant, n: i64, bits: u32) -> bool {
+    match *constant {
+        AsmConstant::Range(min, max) => (min..=max).contains(&n),
+        _ => takes(constant, n, bits).is_some(),
+    }
 }
 
-impl Range {
-    const ANY: Range = Range { min: i64::MIN, max: i64::MAX, symbol: true };
-
-    pub fn has(&self, n: i64) -> bool {
-        (self.min..=self.max).contains(&n)
+/// The number to write for `n`, the bits of a value read as signed, whose
+/// type does not say more: `n`, or those bits without a sign, whichever is
+/// one of `constant`.
+pub fn takes(constant: &AsmConstant, n: i64, bits: u32) -> Option<i64> {
+    let unsigned = if bits < 64 { n & ((1 << bits) - 1) } else { n };
+    let u = unsigned as u64;
+    let half = |bits: u8| bits == 64 || u >> 32 == 0;
+    match *constant {
+        AsmConstant::Range(min, max) => [n, unsigned].into_iter().find(|n| (min..=max).contains(n)),
+        AsmConstant::Symbol => None,
+        AsmConstant::Logical(size) => (half(size) && crate::a64::is_logical(u, size)).then_some(unsigned),
+        AsmConstant::Move(size) => {
+            // `movz`, `movn` and `orr`: 16 bits in place, or all the others.
+            let mask = if size == 32 { u64::from(u32::MAX) } else { u64::MAX };
+            let one = |u: u64| (0..4).any(|k| u & !(0xffff << (16 * k)) == 0);
+            let moved = one(u) || one(!u & mask) || crate::a64::is_logical(u, size);
+            (half(size) && moved).then_some(unsigned)
+        }
     }
 }
 
@@ -26,7 +41,7 @@ impl Range {
 pub struct Choice {
     pub register: Option<AsmPlace>,
     pub memory: bool,
-    pub constants: Vec<Range>,
+    pub constants: Vec<AsmConstant>,
     /// The register, or the place, of the output of this number.
     pub tied: Option<u32>,
     /// An output that is a condition of the flags after the statement
@@ -111,14 +126,12 @@ fn read(machine: Machine, text: &str, comma: char) -> Result<Constraint, String>
                 rest = "";
             }
             'm' | 'o' | 'V' | '<' | '>' => choice.memory = true,
-            'i' | 'n' | 's' => {
-                let symbol = ch != 'n';
-                choice.constants.push(Range { symbol, ..Range::ANY });
-            }
+            'n' => choice.constants.push(NUMBER),
+            'i' | 's' => choice.constants.extend(AsmConstant::ANY),
             'g' | 'X' => {
                 place(&mut choice, AsmPlace::Class(AsmClass::Int));
                 choice.memory = true;
-                choice.constants.push(Range::ANY);
+                choice.constants.extend(AsmConstant::ANY);
             }
             'r' | 'p' => place(&mut choice, AsmPlace::Class(AsmClass::Int)),
             _ => {
@@ -144,7 +157,7 @@ fn read(machine: Machine, text: &str, comma: char) -> Result<Constraint, String>
 /// The letters of x86 at the start of a text: how many are used.
 fn x86(machine: Machine, text: &str, c: &mut Choice) -> Option<usize> {
     let fixed = |n: &str| Some(AsmPlace::Fixed(n.into()));
-    let range = |min, max| Some(Range { min, max, symbol: false });
+    let range = |min, max| Some(AsmConstant::Range(min, max));
     let first = text.chars().next()?;
     let (place, constant) = match first {
         'a' => (fixed("eax"), None),
@@ -175,7 +188,17 @@ fn x86(machine: Machine, text: &str, c: &mut Choice) -> Option<usize> {
         'M' => (None, range(0, 3)),
         'N' => (None, range(0, 255)),
         'O' => (None, range(0, 127)),
-        'e' => (None, Some(Range { min: i64::from(i32::MIN), max: i64::from(i32::MAX), symbol: true })),
+        'e' => {
+            c.constants.push(AsmConstant::Symbol);
+            (None, range(i64::from(i32::MIN), i64::from(i32::MAX)))
+        }
+        // The masks of the instructions that clear the bits above.
+        'L' => {
+            let masks = [0xff, 0xffff, 0xffff_ffff];
+            let taken = if machine == Machine::I686 { 2 } else { 3 };
+            c.constants.extend(masks[..taken].iter().map(|&m| AsmConstant::Range(m, m)));
+            return Some(1);
+        }
         'Z' => (None, range(0, i64::from(u32::MAX))),
         'A' => {
             c.pair = true;
@@ -196,7 +219,7 @@ fn x86(machine: Machine, text: &str, c: &mut Choice) -> Option<usize> {
 /// The letters of AArch64.
 fn a64(text: &str, c: &mut Choice) -> Option<usize> {
     let class = |c: AsmClass| Some(AsmPlace::Class(c));
-    let range = |min, max| Some(Range { min, max, symbol: false });
+    let range = |min, max| Some(AsmConstant::Range(min, max));
     let (place, constant) = match text.chars().next()? {
         'w' => (class(AsmClass::Vector), None),
         'x' => (class(AsmClass::VectorLow), None),
@@ -212,16 +235,12 @@ fn a64(text: &str, c: &mut Choice) -> Option<usize> {
         'I' => (None, range(0, 4095)),
         'J' => (None, range(-4095, -1)),
         'Z' => (None, range(0, 0)),
-        'S' => (None, Some(Range { min: 0, max: -1, symbol: true })),
-        // The immediates of the logical instructions and of `mov`: which
-        // numbers they are is a rule, not a range, so that a register is
-        // taken where there is a choice.
-        'K' | 'L' | 'M' | 'N' => {
-            if c.register.is_none() && !text[1..].contains('r') {
-                c.constants.push(Range { symbol: false, ..Range::ANY });
-            }
-            return Some(1);
-        }
+        'S' => (None, Some(AsmConstant::Symbol)),
+        // The immediates of the logical instructions and of `mov`.
+        'K' => (None, Some(AsmConstant::Logical(32))),
+        'L' => (None, Some(AsmConstant::Logical(64))),
+        'M' => (None, Some(AsmConstant::Move(32))),
+        'N' => (None, Some(AsmConstant::Move(64))),
         _ => return None,
     };
     if c.register.is_none() {

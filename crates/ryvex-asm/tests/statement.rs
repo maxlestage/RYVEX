@@ -7,7 +7,7 @@ use ryvex_asm::assign::{Clobber, Pool, Reg, clobber};
 use ryvex_asm::statement::{Statement, Target, prepare};
 use ryvex_asm::template::{Operand, dialect, expand};
 use ryvex_asm::{assemble, constraints};
-use ryvex_ir::{AsmClass, AsmPlace, Inst, parse, verify};
+use ryvex_ir::{AsmClass, AsmConstant, AsmPlace, Inst, parse, verify};
 
 /// Four registers of each kind, so that the tests run out of them.
 fn target(machine: Machine) -> Target<'static> {
@@ -103,6 +103,9 @@ fn what_cannot_be_done_is_refused() {
     refused(Aarch64, "asm volatile \"nop\" [] clobber [\"x29\"]", "x29");
     refused(X86_64, "v7:i32 = asm \"nop\" [out i32 \"rsp\"]", "rsp");
     refused(X86_64, "asm volatile \"nop\" [in constant v1]", "must be a constant");
+    refused(X86_64, "asm volatile \"nop\" [in constant (0 to 31) v1]", "must be a constant");
+    refused(X86_64, "asm volatile \"nop\" [in constant (0 to 31, symbol) v3]", "the number -7 is not one");
+    refused(X86_64, "asm volatile \"nop\" [in constant (0 to 31) v5]", "the address of word is not one");
     refused(X86_64, "asm volatile \"incl %1\" [in r v1]", "operand 1");
     refused(X86_64, "asm volatile \"incl %Z0\" [in r v1]", "%Z0");
     refused(X86_64, "asm volatile \"frob %0\" [in r v1]", "frob");
@@ -124,18 +127,67 @@ fn constraints_of_gnu_c_and_of_llvm() {
     assert!(c.output && c.read);
     assert_eq!(c.choices[0].register, Some(AsmPlace::Fixed("eax".into())));
     let c = constraints::gnu(X86_64, "cN").unwrap();
-    assert!(c.choices[0].constants[0].has(255) && !c.choices[0].constants[0].has(256));
+    assert_eq!(c.choices[0].constants, [AsmConstant::Range(0, 255)]);
     assert_eq!(constraints::gnu(X86_64, "%12").unwrap().choices[0].tied, Some(12));
     assert_eq!(constraints::gnu(Aarch64, "=@cceq").unwrap().choices[0].flag.as_deref(), Some("eq"));
     assert_eq!(constraints::gnu(I686, "q").unwrap().choices[0].register, Some(AsmPlace::Class(AsmClass::Byte)));
     let c = constraints::llvm(X86_64, "=*m").unwrap();
     assert!(c.output && c.indirect && c.choices[0].memory);
     let c = constraints::llvm(X86_64, "imr").unwrap();
-    assert!(c.choices[0].memory && c.choices[0].register.is_some() && c.choices[0].constants.len() == 1);
+    assert!(c.choices[0].memory && c.choices[0].register.is_some() && c.choices[0].constants == AsmConstant::ANY);
     assert_eq!(constraints::llvm(Aarch64, "{x3}").unwrap().choices[0].register, Some(AsmPlace::Fixed("x3".into())));
     for bad in ["", "=", "=t", "=u", "f", "y", "{r99}", "r,", "é"] {
         assert!(constraints::gnu(X86_64, bad).is_err(), "{bad:?}");
     }
+}
+
+/// The numbers each letter for a constant takes, as clang 21 has them, with
+/// what is written for them, and the nearest that it does not.
+#[test]
+fn constraints_take_their_constants_only() {
+    const HALF: i64 = i32::MIN as i64;
+    const WORD: i64 = u32::MAX as i64;
+    let takes = |machine, letter: &str, n: i64, bits: u32| {
+        let c = constraints::gnu(machine, letter).unwrap();
+        c.choices[0].constants.iter().find_map(|c| constraints::takes(c, n, bits))
+    };
+    // The letter, the bits of the type, the numbers taken, those that are not.
+    type Case<'a> = (Machine, &'a str, u32, &'a [i64], &'a [i64]);
+    let cases: [Case; 20] = [
+        (X86_64, "I", 32, &[0, 31], &[-1, 32]),
+        (X86_64, "J", 32, &[0, 63], &[-1, 64]),
+        (X86_64, "K", 32, &[-128, 127], &[-129, 128]),
+        (X86_64, "L", 64, &[0xff, 0xffff, WORD], &[0, 0xfe, -1]),
+        (I686, "L", 32, &[0xff, 0xffff], &[0, -1]),
+        (X86_64, "M", 32, &[0, 3], &[-1, 4]),
+        (X86_64, "N", 32, &[0, 255], &[-1, 256]),
+        (X86_64, "O", 32, &[0, 127], &[-1, 128]),
+        (X86_64, "e", 64, &[HALF, -HALF - 1], &[HALF - 1, -HALF]),
+        (X86_64, "Z", 64, &[0, WORD], &[-1, WORD + 1]),
+        (X86_64, "IN", 32, &[0, 255], &[-1, 256]),
+        (X86_64, "n", 64, &[i64::MIN, 0, i64::MAX], &[]),
+        (Aarch64, "I", 32, &[0, 4095], &[-1, 4096]),
+        (Aarch64, "J", 32, &[-4095, -1], &[-4096, 0]),
+        (Aarch64, "K", 64, &[0xff, 0xf000_000f, 0x5555_5555], &[0, WORD, 5, -2]),
+        (Aarch64, "L", 64, &[0xff, -2, WORD], &[0, -1, 5, 0x5555_5555]),
+        (Aarch64, "M", 64, &[0, 0x1234_0000, 0xffff_1234, 0x5555_5555, WORD], &[-1, 0x12345]),
+        (Aarch64, "N", 64, &[0, -1, 0x1234 << 48, !0x1234_0000, 0xf_ffff], &[0x12345, 0x1_0000_0001 * 5]),
+        (Aarch64, "Z", 32, &[0], &[1, -1]),
+        (Aarch64, "S", 64, &[], &[0, 1]),
+    ];
+    for (machine, letter, bits, good, bad) in cases {
+        for &n in good {
+            assert_eq!(takes(machine, letter, n, bits), Some(n), "{machine:?} {letter} {n}");
+        }
+        for &n in bad {
+            assert_eq!(takes(machine, letter, n, bits), None, "{machine:?} {letter} {n}");
+        }
+    }
+    // 32 bits all set, of a type that may have no sign.
+    assert_eq!(takes(X86_64, "Z", -1, 32), Some(WORD));
+    assert_eq!(takes(X86_64, "K", -1, 32), Some(-1));
+    assert_eq!(takes(Aarch64, "K", -2, 32), Some(WORD - 1));
+    assert_eq!(takes(X86_64, "i", -1, 32), Some(-1));
 }
 
 #[test]

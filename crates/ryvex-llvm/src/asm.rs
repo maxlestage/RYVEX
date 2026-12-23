@@ -24,9 +24,9 @@ use crate::memory::Access;
 use crate::translate::{Fx, err};
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{self, Clobber};
-use ryvex_asm::constraints::{Choice, Constraint};
+use ryvex_asm::constraints::{Choice, Constraint, takes};
 use ryvex_asm::template;
-use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, CastOp, Inst, Lane, Type, Value};
+use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, CastOp, Inst, Lane, Type, Value};
 
 /// The two kinds of registers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,7 +194,8 @@ fn gnu_text(text: &str, count: usize) -> Option<String> {
 enum At {
     Register(AsmPlace),
     Memory,
-    Constant,
+    /// One of these constants.
+    Constant(Vec<AsmConstant>),
     Tied(usize),
     Flag(String),
     /// Two registers of x86, eax and edx.
@@ -345,10 +346,10 @@ impl Fx<'_, '_> {
                     results.push((i, None, address));
                     flags += &template::flag(machine, cc, i);
                 }
-                At::Constant if !output => {
+                At::Constant(takes) if !output => {
                     let value = self.asm_input(op, address)?;
                     let [value] = value[..] else { return err("inline assembly with a constant that is no scalar") };
-                    list.push(AsmOperand::In { value, place: AsmPlace::Constant });
+                    list.push(AsmOperand::In { value, place: AsmPlace::Constant(takes.clone()) });
                 }
                 At::Register(place) => {
                     let ty = self.asm_type(&op.ty, bank(machine, place))?.expect("checked");
@@ -409,7 +410,7 @@ impl Fx<'_, '_> {
                     }
                 }
                 At::Flag(_) => return err("inline assembly with the flags as an input"),
-                At::Constant => return err("inline assembly with a constant as an output"),
+                At::Constant(_) => return err("inline assembly with a constant as an output"),
             }
         }
         list.append(&mut hidden);
@@ -580,17 +581,18 @@ impl Fx<'_, '_> {
             // One in a register or in memory of LLVM may be a constant too.
             Some(a) if !output && !op.constraint.indirect && !c.constants.is_empty() => {
                 let ty = self.lay().resolve(&a.ty)?;
+                let bits = if let Ty::Int(bits @ 2..64) = ty { *bits } else { 64 };
                 match (&a.value, self.const_int(&Typed { ty: a.ty.clone(), value: a.value.clone() })) {
-                    (_, Some(x)) => c.constants.iter().any(|r| r.has(signed(ty, x))),
+                    (_, Some(x)) => c.constants.iter().any(|r| takes(r, signed(ty, x), bits).is_some()),
                     (Operand::Const(Const::Undef | Const::Poison), _) => false,
-                    (Operand::Const(_), None) => *ty == Ty::Ptr && c.constants.iter().any(|r| r.symbol),
+                    (Operand::Const(_), None) => *ty == Ty::Ptr && c.constants.contains(&AsmConstant::Symbol),
                     _ => false,
                 }
             }
             _ => false,
         };
         if constant {
-            return Ok(Some(At::Constant));
+            return Ok(Some(At::Constant(c.constants.clone())));
         }
         let size = self.lay().size(&op.ty)?;
         let machine = Machine::of(self.cx.target.arch).expect("one with an assembler");

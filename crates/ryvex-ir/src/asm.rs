@@ -19,6 +19,11 @@
 //! The first output is the value of the instruction, the output `n` after
 //! it `result v, n`, as for a call with several results. An output nobody
 //! reads may have no `result`, whatever the others.
+//!
+//! `in constant v2` is an operand that must be a constant; what the
+//! instruction takes, if not any, comes after the word: `in constant (0 to
+//! 31) v2`, `in constant (-2147483648 to 2147483647, symbol) v2`, and for
+//! AArch64 `logical 32`, `move 64`.
 
 use crate::{Type, Value};
 use std::fmt;
@@ -50,10 +55,30 @@ pub enum AsmPlace {
     /// This register, by the name of its whole (`rax`, `xmm3`, `x8`, `v0`),
     /// or `eax` on i686.
     Fixed(String),
-    /// No register: a constant of the code, a number or the address of a
-    /// symbol plus a number, which the value must be when the code is
-    /// generated (the optimizer may have made it one).
-    Constant,
+    /// No register: a constant of the code, one of these at least, which the
+    /// value must be when the code is generated (the optimizer may have made
+    /// it one).
+    Constant(Vec<AsmConstant>),
+}
+
+/// Constants an operand takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmConstant {
+    /// The numbers from the first to the second, included.
+    Range(i64, i64),
+    /// The address of a symbol, plus a number.
+    Symbol,
+    /// The numbers that a logical instruction of AArch64 on so many bits (32
+    /// or 64) takes.
+    Logical(u8),
+    /// The numbers that one `mov` of AArch64 writes in a register of so many
+    /// bits (32 or 64).
+    Move(u8),
+}
+
+impl AsmConstant {
+    /// Any constant.
+    pub const ANY: [AsmConstant; 2] = [AsmConstant::Range(i64::MIN, i64::MAX), AsmConstant::Symbol];
 }
 
 /// An operand, by its number in the template.
@@ -154,8 +179,18 @@ impl Asm {
         let mut tied = vec![];
         for o in &self.operands {
             match o {
-                AsmOperand::Out { place: AsmPlace::Constant, .. } => {
+                AsmOperand::Out { place: AsmPlace::Constant(_), .. } => {
                     return Err("asm whose output is a constant".into());
+                }
+                AsmOperand::In { place: AsmPlace::Constant(takes), .. } => {
+                    let good = |c: &AsmConstant| match c {
+                        AsmConstant::Range(min, max) => min <= max,
+                        AsmConstant::Symbol => true,
+                        AsmConstant::Logical(bits) | AsmConstant::Move(bits) => matches!(bits, 32 | 64),
+                    };
+                    if takes.is_empty() || !takes.iter().all(good) {
+                        return Err("asm with an operand that no constant can be".into());
+                    }
                 }
                 AsmOperand::Tied { value, to } => {
                     let Some(AsmOperand::Out { ty: out, .. }) = self.operands.get(*to as usize) else {

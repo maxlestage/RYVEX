@@ -99,7 +99,7 @@ pub mod sha256;
 pub mod vector;
 pub mod verify;
 
-pub use asm::{Asm, AsmClass, AsmOperand, AsmPlace};
+pub use asm::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace};
 pub use builder::Builder;
 pub use funclets::{Funclet, Funclets};
 

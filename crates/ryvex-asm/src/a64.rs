@@ -337,6 +337,11 @@ fn up_to(op: &Op, max: u32) -> Result<u32> {
     u32::try_from(n).ok().filter(|n| *n <= max).ok_or_else(|| format!("the number {n} is not from 0 to {max}"))
 }
 
+/// Whether a logical instruction on `size` bits (32 or 64) takes `value`.
+pub(crate) fn is_logical(value: u64, size: u8) -> bool {
+    bitmask(value, (size == 64) as u32).is_some()
+}
+
 /// The fields `N:immr:imms` of an immediate of the logical instructions.
 fn bitmask(value: u64, sf: u32) -> Option<u32> {
     let value = if sf == 0 { value & 0xffff_ffff | value << 32 } else { value };

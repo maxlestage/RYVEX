@@ -187,7 +187,7 @@ fn assign_with(
                 _ => continue,
             };
             let turn = match place {
-                AsmPlace::Constant => continue,
+                AsmPlace::Constant(_) => continue,
                 AsmPlace::Fixed(_) => 0,
                 AsmPlace::Class(AsmClass::Int | AsmClass::Vector) => 2,
                 AsmPlace::Class(_) => 1,
@@ -229,7 +229,7 @@ fn assign_with(
                         list.iter().map(|&n| (n, of(n))).find(|&(n, r)| n < max && gone & r.bit() == 0 && free(r));
                     found.ok_or("the assembly has more operands than there are registers for them")?.1
                 }
-                AsmPlace::Constant => unreachable!("skipped"),
+                AsmPlace::Constant(_) => unreachable!("skipped"),
             };
             if int != matches!(reg, Reg::Int(_)) || int && size > word {
                 return Err(format!("a value of type {own} is not one for the register the assembly wants"));
