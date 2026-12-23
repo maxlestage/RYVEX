@@ -395,6 +395,14 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
             Android { target, ndk: Ndk { target, ..a.ndk.clone() }, qemu: a.qemu, flags: a.flags, older: a.older };
         return check_program(&at_level, path, dir);
     }
+    // Setting an element of a vector of 128 booleans in memory, the clang of
+    // the NDK for RISC-V loses the others when it uses the vector
+    // instructions, and only then: what it gives without them is right.
+    if stem == "bits128" && a.target.arch == Arch::Riscv64 && a.flags.is_empty() {
+        let flags: &[&str] = &["-march=rv64gc"];
+        let scalar = Android { target: a.target, ndk: a.ndk.clone(), qemu: a.qemu, flags, older: a.older };
+        return check_program(&scalar, path, dir);
+    }
     let parent = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
     let name = format!("{parent}-{stem}");
     let reference = dir.path(&format!("{name}.ref"));
