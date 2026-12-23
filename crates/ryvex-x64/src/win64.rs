@@ -453,6 +453,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
 pub fn compile(module: &Module) -> Result<Object> {
     let mut module = module.clone();
     windows::lower_sys(&mut module);
+    let module = ryvex_codegen::weak::addresses_in_memory(&module);
     let defined = crate::defined_symbols(&module);
     let mut functions = vec![];
     let mut data = module.data.clone();
@@ -470,7 +471,7 @@ pub fn compile(module: &Module) -> Result<Object> {
     // The atomic operations it calls: they move no register of the stack,
     // and need no unwinding information.
     functions.extend(crate::helpers::atomics_windows(&module));
-    Ok(Object { arch: Arch::X86_64, os: Os::Windows, functions, data })
+    Ok(Object::of(&module, Arch::X86_64, Os::Windows, functions, data))
 }
 
 /// The name of the entry of an executable.

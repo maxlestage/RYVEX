@@ -5,7 +5,9 @@
 //! dead, for `globaldce`). A function says otherwise with
 //! [`Function::inline`]: one marked `noinline` is never inlined, so that
 //! each call of it stays a call, and one marked `alwaysinline` is inlined
-//! whatever its size. Functions that can reach themselves through direct
+//! whatever its size. A function that another module may replace
+//! ([`Linkage::Weak`]) is never inlined: another one may run in its place.
+//! Functions that can reach themselves through direct
 //! calls are never inlined, so the process ends; nor are those that call
 //! `setjmp` or compute their floats as written, in which nothing is inlined
 //! either (see [`crate::left_alone`]). Callers are visited callees
@@ -106,6 +108,12 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             if let Some(&j) = index.get(&r.symbol) {
                 address_taken[j] = true;
             }
+        }
+    }
+    // Another name may be called from anywhere.
+    for a in &m.aliases {
+        if let Some(&j) = index.get(&a.target) {
+            address_taken[j] = true;
         }
     }
     // A function that calls `setjmp`, or whose floats are computed as
@@ -315,6 +323,7 @@ fn find_site(
         if j == i
             || recursive[j]
             || g.blocks.is_empty()
+            || !g.linkage.is_final()
             || g.inline == Inline::Never
             || facts[j].dynamic_stack
             || facts[j].stack_args

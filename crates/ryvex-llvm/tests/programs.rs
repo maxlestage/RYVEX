@@ -1099,8 +1099,14 @@ int main(void) {
     /// compiler-rt or libgcc; on ARMv7, those of the run-time ABI of ARM)
     /// are written in the IR.
     fn system(&self, out: &Path) -> Result<(), String> {
+        let bytes = ryvex_codegen::elf::write_object(&self.system_object()?).map_err(|e| format!("object: {e}"))?;
+        std::fs::write(out, bytes).map_err(|e| e.to_string())
+    }
+
+    /// The object of [`Bare::system`], for the linker of RYVEX.
+    fn system_object(&self) -> Result<ryvex_codegen::Object, String> {
         if self.ilp32() {
-            return self.system32(out);
+            return self.system32();
         }
         let text = r#"
 export fn @write(i32, ptr, i64) -> i64 {
@@ -1126,11 +1132,10 @@ b0:
         }
         let mut obj = self.backend().compile(&m).map_err(|e| format!("{}: {e}", self.arch.name()))?;
         obj.functions.insert(0, self.start());
-        let bytes = ryvex_codegen::elf::write_object(&obj).map_err(|e| format!("object: {e}"))?;
-        std::fs::write(out, bytes).map_err(|e| e.to_string())
+        Ok(obj)
     }
 
-    fn system32(&self, out: &Path) -> Result<(), String> {
+    fn system32(&self) -> Result<ryvex_codegen::Object, String> {
         let mut text = String::from(
             "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
              v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  \
@@ -1174,8 +1179,7 @@ b0:
             f.linkage = ryvex_ir::Linkage::Export;
         }
         obj.functions.insert(0, self.start());
-        let bytes = ryvex_codegen::elf::write_object(&obj).map_err(|e| format!("object: {e}"))?;
-        std::fs::write(out, bytes).map_err(|e| e.to_string())
+        Ok(obj)
     }
 
     fn link(&self, objects: &[&Path], exe: &Path) -> Result<(), String> {
@@ -1427,6 +1431,118 @@ fn wide_bare(bare: &Bare) {
     }
 }
 
+/// The symbols the linker chooses, between RYVEX and clang: the two sides
+/// of `tests/linked/weak.cpp`, one imported from clang's IR and compiled by
+/// RYVEX, the other compiled by clang, then both by RYVEX, linked in both
+/// orders (the first weak definition is taken when none is strong) by
+/// `ld.lld`, by GNU ld and gold for the targets the ones of this machine
+/// link, and, when both are of RYVEX, by its own linker. The program prints
+/// what the one of clang prints in the same order.
+fn weak_bare(bare: &Bare) {
+    let dir = TempDir::new(&format!("weak-{}", bare.arch.name()));
+    let Some(cc) = bare.tools("the symbols the linker chooses", &dir) else { return };
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (weak, support_c) = (tests.join("linked/weak.cpp"), tests.join("../../ryvex-c/tests/abi/bare_support.c"));
+    let (system, support) = (dir.path("system.o"), dir.path("support.o"));
+    bare.system(&system).unwrap();
+    bare.compiled(cc, &support_c, "-O1", &[], &support).unwrap();
+    let (support_module, _) = bare.imported(cc, &support_c, "-O1", &[], &dir.path("support.ll")).unwrap();
+    let compile = |m: &Module| bare.backend().compile(m).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()));
+    let around = [compile(&support_module), bare.system_object().unwrap()];
+    let cpp = ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"];
+    let sides = [[&["-DSIDE_A"][..], &cpp].concat(), cpp.to_vec()];
+    let emulation = match bare.arch {
+        Arch::X86_64 => Some("elf_x86_64"),
+        Arch::I686 => Some("elf_i386"),
+        _ => None,
+    };
+    let mut linkers = vec!["ld.lld"];
+    linkers.extend(["ld.bfd", "ld.gold"].iter().filter(|l| emulation.is_some() && works(l, &["--version"])));
+    let run = |first: &Path, second: &Path, name: &str, linker: &str| {
+        let exe = dir.path(&format!("{name}-{linker}"));
+        let objects = [&support, first, second, &system];
+        match emulation {
+            Some(m) if linker != "ld.lld" => {
+                let entry = bare.start().name;
+                let mut args = vec!["-m", m, "-static", "-e", entry.as_str()];
+                args.extend(objects.iter().map(|o| o.to_str().unwrap()));
+                args.extend(["-o", exe.to_str().unwrap()]);
+                run_tool(linker, &args).unwrap();
+            }
+            _ => bare.link(&objects, &exe).unwrap(),
+        }
+        bare.run(&exe).unwrap()
+    };
+    for level in ["-O0", "-O2"] {
+        let by_clang = ["a", "b"].map(|n| dir.path(&format!("{n}{level}.clang.o")));
+        for (out, flags) in by_clang.iter().zip(&sides) {
+            bare.compiled(cc, &weak, level, flags, out).unwrap();
+        }
+        // By order: A then B, B then A.
+        let want = [
+            run(&by_clang[0], &by_clang[1], &format!("cc{level}-ab"), "ld.lld"),
+            run(&by_clang[1], &by_clang[0], &format!("cc{level}-ba"), "ld.lld"),
+        ];
+        for w in &want {
+            assert!(w.0.lines().count() > 90, "{}: the program of clang: {w:?}", bare.arch.name());
+        }
+        assert!(want[0] != want[1], "the order of link changes nothing");
+        let modules = [0, 1].map(|i| {
+            let ll = dir.path(&format!("{}{level}.ll", ["a", "b"][i]));
+            bare.imported(cc, &weak, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
+        });
+        for (what, optimized) in [("", false), ("-opt", true)] {
+            let objects = [0, 1].map(|i| compile(if optimized { &modules[i].1 } else { &modules[i].0 }));
+            let by_ryvex = [0, 1].map(|i| {
+                let o = dir.path(&format!("{}{level}{what}.o", ["a", "b"][i]));
+                std::fs::write(&o, ryvex_codegen::elf::write_object(&objects[i]).unwrap()).unwrap();
+                o
+            });
+            let check = |got: (String, i32), order: usize, who: &str, linker: &str| {
+                assert!(
+                    got == want[order],
+                    "{} {level}{what}: {who}, {} first, linked by {linker}: status {} for {}: {}",
+                    bare.arch.name(),
+                    ["A", "B"][order],
+                    got.1,
+                    want[order].1,
+                    first_difference(&got.0, &want[order].0)
+                );
+            };
+            for (a, b) in [(true, false), (false, true), (true, true)] {
+                let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+                let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
+                let who = format!("side A by {}, side B by {}", who(a), who(b));
+                let name = format!("{}{}{level}{what}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+                for linker in &linkers {
+                    check(run(pick(a, 0), pick(b, 1), &format!("{name}-ab"), linker), 0, &who, linker);
+                    check(run(pick(b, 1), pick(a, 0), &format!("{name}-ba"), linker), 1, &who, linker);
+                }
+            }
+            for order in [0, 1] {
+                let program = [&around[0], &objects[order], &objects[1 - order], &around[1]]
+                    .map(|o: &ryvex_codegen::Object| o.clone());
+                let entry = bare.start().name;
+                // As the objects are, and without what the entry does not
+                // reach (the copies of the inline functions not taken).
+                for (name, options) in [("own", None), ("own-gc", Some(ryvex_codegen::linkopt::Options::all()))] {
+                    let linked = ryvex_codegen::elf::link_executable_with(&program, &entry, options.as_ref());
+                    let exe = dir.path(&format!("{name}{level}{what}-{order}"));
+                    write_program(&exe, &linked.unwrap().0);
+                    check(bare.run(&exe).unwrap(), order, "both sides by RYVEX", name);
+                }
+            }
+        }
+    }
+}
+
+/// Writes an executable file.
+fn write_program(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// The first line two outputs differ at, with the lines around.
 fn first_difference(got: &str, want: &str) -> String {
     let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
@@ -1655,6 +1771,71 @@ fn ryvex_and_clang_call_each_other_on_riscv32() {
 #[test]
 fn ryvex_and_clang_call_each_other_on_armv7() {
     calls_bare_32(&ARMV7);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_x86_64() {
+    weak_bare(&X86_64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_aarch64() {
+    weak_bare(&AARCH64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_riscv64() {
+    weak_bare(&RISCV64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_loongarch64() {
+    weak_bare(&LOONGARCH64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_ppc64le() {
+    weak_bare(&PPC64LE);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_ppc64() {
+    weak_bare(&PPC64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_sparc64() {
+    weak_bare(&SPARC64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_mips64el() {
+    weak_bare(&MIPS64EL);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_mips64() {
+    weak_bare(&MIPS64);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_s390x() {
+    weak_bare(&S390X);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_i686() {
+    weak_bare(&I686);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_riscv32() {
+    weak_bare(&RISCV32);
+}
+
+#[test]
+fn the_linker_chooses_the_symbols_on_armv7() {
+    weak_bare(&ARMV7);
 }
 
 #[test]

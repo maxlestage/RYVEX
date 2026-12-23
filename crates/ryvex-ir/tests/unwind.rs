@@ -54,7 +54,7 @@ fn the_interpreter_runs_what_does_not_unwind() {
     assert_eq!(out.code, 42);
     // A landing block entered some other way is an error, not a guess.
     let f = "fn @main() -> i64 personality @p {\nb0:\n  v0:ptr = iconst 0\n  resume v0\n}";
-    let m = Module { functions: vec![parse::function(f).unwrap()], data: vec![] };
+    let m = Module { functions: vec![parse::function(f).unwrap()], ..Default::default() };
     verify::module(&m).unwrap();
     let err = interp::run(&m, "main", &[], 1000).unwrap_err();
     assert!(err.to_string().contains("unwinding is not interpreted"), "{err}");

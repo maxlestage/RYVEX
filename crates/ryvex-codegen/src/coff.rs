@@ -27,6 +27,18 @@
 //! (`IMAGE_REL_AMD64_ADDR32NB`, `IMAGE_REL_ARM64_ADDR32NB`), the types the
 //! tables catch by theirs (`IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_ARM64_ADDR64`).
 //!
+//! The definitions that every module that needs them has
+//! ([`Linkage::Once`]) are COMDAT sections of one symbol, of which a linker
+//! keeps any (`.text$f`, `.rdata$t`); the unwinding information of such a
+//! function is in sections of its own that follow it (associative ones).
+//! PE/COFF has no weak symbols, but symbols with a default (weak externals):
+//! a definition that another module may replace ([`Linkage::Weak`]) is one
+//! whose default is the definition of the object, `.weak.f.default.X` with
+//! `X` a name of the object, as clang names it; a symbol that may be absent
+//! is one whose default is the address 0. Of two modules that both have such
+//! a definition of a name, the linkers of MinGW (`lld-link /lldmingw`) and
+//! that of RYVEX take the first; `link.exe` refuses the second.
+//!
 //! A COFF relocation has no addend of its own: the addend is in the bytes
 //! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end
 //! of its 4 bytes, so the usual addend of -4 becomes 0 there.
@@ -36,7 +48,8 @@
 
 use crate::{Arch, Emit, Error, Object, RelocKind, Result};
 use ryvex_ir::Linkage;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
@@ -44,6 +57,8 @@ pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 pub const IMAGE_SCN_CNT_CODE: u32 = 0x20;
 pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x40;
 pub const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x80;
+/// A section of which the linker keeps one among those of the same symbol.
+pub const IMAGE_SCN_LNK_COMDAT: u32 = 0x1000;
 pub const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
 pub const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -77,6 +92,16 @@ pub const IMAGE_REL_ARM64_REL32: u16 = 17;
 
 const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+/// A symbol with a default, for when no object defines it.
+const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+/// The default is another name of the symbol: archives are not searched.
+const IMAGE_WEAK_EXTERN_SEARCH_ALIAS: u32 = 3;
+/// The section of a symbol that is a number, not an address.
+const IMAGE_SYM_ABSOLUTE: u16 = 0xffff;
+/// The linker keeps any of the COMDAT sections of a symbol, or the section
+/// follows another one.
+const IMAGE_COMDAT_SELECT_ANY: u8 = 2;
+const IMAGE_COMDAT_SELECT_ASSOCIATIVE: u8 = 5;
 /// The type of a symbol that is a function.
 const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
 
@@ -183,18 +208,26 @@ struct Reloc {
 }
 
 struct Section<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     flags: u32,
     align: u32,
     data: Vec<u8>,
     /// The size of a section of zeros the file does not hold (`.bss`).
     zeros: u64,
     relocs: Vec<Reloc>,
+    /// Of a COMDAT section, how the linker chooses it, and the section it
+    /// follows (from 0) when it follows one.
+    comdat: Option<(u8, usize)>,
 }
 
 impl<'a> Section<'a> {
-    fn new(name: &'a str, flags: u32) -> Section<'a> {
-        Section { name, flags, align: 1, data: vec![], zeros: 0, relocs: vec![] }
+    fn new(name: impl Into<Cow<'a, str>>, flags: u32) -> Section<'a> {
+        Section { name: name.into(), flags, align: 1, data: vec![], zeros: 0, relocs: vec![], comdat: None }
+    }
+
+    /// A COMDAT section.
+    fn comdat(name: String, flags: u32, selection: u8, follows: usize) -> Section<'a> {
+        Section { comdat: Some((selection, follows)), ..Section::new(name, flags | IMAGE_SCN_LNK_COMDAT) }
     }
 
     fn size(&self) -> u64 {
@@ -267,6 +300,17 @@ impl Symbols {
         self.count - 1
     }
 
+    /// Adds a symbol whose default is the symbol `default`.
+    fn add_weak(&mut self, name: &str, kind: u16, default: u32) -> u32 {
+        let n = self.add(name, 0, 0, kind, IMAGE_SYM_CLASS_WEAK_EXTERNAL);
+        *self.records.last_mut().expect("a record") = 1;
+        self.records.u32(default);
+        self.records.u32(IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
+        self.records.extend_from_slice(&[0; 10]);
+        self.count += 1;
+        n
+    }
+
     /// The symbol of a section, whose name is already a field, with the
     /// record that describes it.
     fn section(&mut self, field: [u8; 8], number: u16, s: &Section) {
@@ -279,9 +323,11 @@ impl Symbols {
         self.records.u32(s.size() as u32);
         self.records.u16(s.relocs.len().min(0xffff) as u16);
         self.records.u16(0);
-        self.records.u32(0); // no checksum: the section is not a COMDAT
-        self.records.u16(number);
-        self.records.extend_from_slice(&[0; 4]);
+        self.records.u32(0); // no checksum: no linker asks for it
+        let (selection, follows) = s.comdat.unwrap_or((0, 0));
+        self.records.u16(if selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE { follows as u16 + 1 } else { number });
+        self.records.u8(selection);
+        self.records.extend_from_slice(&[0; 3]);
         self.count += 2;
     }
 }
@@ -378,12 +424,36 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         sections.push(Section::new(".xdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read));
         sections.push(Section::new(".pdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read));
     }
+    // The definitions with a COMDAT section of their own.
+    let groups = crate::elf::groups_of(obj, &|_| false);
+    let groups: HashSet<&str> = groups.iter().map(String::as_str).collect();
+    let named: HashMap<&str, &str> = obj.symbols.sections.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
     // Code: the functions one after the other, `int3` between them on x86-64.
     let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
     let mut func_at = vec![];
+    let mut func_section = vec![];
     for f in &obj.functions {
-        func_at.push(sections[TEXT].place(f.align, pad)?);
-        sections[TEXT].data.extend_from_slice(&f.code);
+        let flags = sections[TEXT].flags;
+        let own = named.get(f.name.as_str()).copied().filter(|&s| s != ".text");
+        let k = if groups.contains(f.name.as_str()) {
+            let name = own.map_or_else(|| format!(".text${}", f.name), str::to_string);
+            sections.push(Section::comdat(name, flags, IMAGE_COMDAT_SELECT_ANY, 0));
+            sections.len() - 1
+        } else if let Some(name) = own {
+            let same = |s: &Section| s.name == name && s.comdat.is_none();
+            if name.is_empty() || sections.iter().any(|s| same(s) && s.flags & IMAGE_SCN_CNT_CODE == 0) {
+                return Err(Error(format!("@{}: \"{name}\" is not a section of code", f.name)));
+            }
+            sections.iter().position(same).unwrap_or_else(|| {
+                sections.push(Section::new(name, flags));
+                sections.len() - 1
+            })
+        } else {
+            TEXT
+        };
+        func_at.push(sections[k].place(f.align, pad)?);
+        sections[k].data.extend_from_slice(&f.code);
+        func_section.push(k);
     }
     // Data: `.data` or `.rdata`; `.bss` for the writable objects made of
     // zeros only; the section an object names. The zeros after the bytes of
@@ -392,6 +462,15 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let mut data_section = vec![];
     for d in &data {
         let write = if d.writable { IMAGE_SCN_MEM_WRITE } else { 0 };
+        let comdat = groups.contains(d.name.as_str());
+        if comdat && d.section.is_none() && d.writable && d.bytes.is_empty() && d.zeros > 0 {
+            let flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | read | write;
+            let mut s = Section::comdat(format!(".bss${}", d.name), flags, IMAGE_COMDAT_SELECT_ANY, 0);
+            data_at.push(s.reserve(d.align, d.zeros)?);
+            data_section.push(sections.len());
+            sections.push(s);
+            continue;
+        }
         let section = match d.section.as_deref() {
             Some(name) => {
                 if name.is_empty() || [".text", ".bss", ".xdata", ".pdata"].contains(&name) {
@@ -400,8 +479,14 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                         d.name
                     )));
                 }
-                let k = sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
-                    sections.push(Section::new(name, IMAGE_SCN_CNT_INITIALIZED_DATA | read));
+                let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read;
+                let same = |s: &Section| s.name == name && s.comdat.is_none();
+                let k = sections.iter().position(same).filter(|_| !comdat).unwrap_or_else(|| {
+                    sections.push(if comdat {
+                        Section::comdat(name.into(), flags, IMAGE_COMDAT_SELECT_ANY, 0)
+                    } else {
+                        Section::new(name, flags)
+                    });
                     sections.len() - 1
                 });
                 if k > RDATA {
@@ -418,6 +503,12 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 data_at.push(sections[k].reserve(d.align, d.zeros)?);
                 data_section.push(k);
                 continue;
+            }
+            None if comdat => {
+                let name = format!("{}${}", if d.writable { ".data" } else { ".rdata" }, d.name);
+                let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read | write;
+                sections.push(Section::comdat(name, flags, IMAGE_COMDAT_SELECT_ANY, 0));
+                sections.len() - 1
             }
             None if d.writable => DATA,
             None => RDATA,
@@ -438,20 +529,61 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         };
         s.data.resize(s.data.len() + zeros, 0);
     }
+    // The sections of the unwinding information of the functions of COMDAT
+    // sections, which follow them: (`.xdata`, `.pdata`) by function.
+    let mut follow: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (function, info) in &unwind {
+        let Some(i) = obj.functions.iter().position(|f| f.name == *function) else { continue };
+        if sections[func_section[i]].comdat.is_none() {
+            continue;
+        }
+        let flags = IMAGE_SCN_CNT_INITIALIZED_DATA | read;
+        let (selection, follows) = (IMAGE_COMDAT_SELECT_ASSOCIATIVE, func_section[i]);
+        if matches!(info, Info::Table(_)) {
+            sections.push(Section::comdat(format!(".xdata${function}"), flags, selection, follows));
+        }
+        sections.push(Section::comdat(format!(".pdata${function}"), flags, selection, follows));
+        // Of a packed information, the first is not read.
+        follow.insert(function, (sections.len() - 2, sections.len() - 1));
+    }
+    if sections.len() >= 0xff00 {
+        return Err(Error("a PE/COFF object of more than 65279 sections".into()));
+    }
     // The relocations name symbols by their number: the sections take two
     // records each, then come the symbols of the object, then the others.
     let section_symbol = |section: usize| 2 * section as u32;
     let mut body = Symbols::new(2 * sections.len() as u32);
-    let class = |l: Linkage| if l == Linkage::Export { IMAGE_SYM_CLASS_EXTERNAL } else { IMAGE_SYM_CLASS_STATIC };
     let mut defined = vec![];
     for (i, f) in obj.functions.iter().enumerate() {
-        defined.push((f.name.as_str(), func_at[i], TEXT, IMAGE_SYM_DTYPE_FUNCTION, class(f.linkage)));
+        defined.push((f.name.as_str(), func_at[i], func_section[i], IMAGE_SYM_DTYPE_FUNCTION, f.linkage));
     }
     for (i, d) in data.iter().enumerate() {
-        defined.push((d.name.as_str(), data_at[i], data_section[i], 0, class(d.linkage)));
+        defined.push((d.name.as_str(), data_at[i], data_section[i], 0, d.linkage));
     }
-    for (name, value, section, kind, class) in defined {
-        let n = body.add(name, value, section as u16 + 1, kind, class);
+    for a in &obj.symbols.aliases {
+        let target = defined.iter().find(|d| d.0 == a.target).copied();
+        let Some((_, at, section, kind, _)) = target else {
+            return Err(Error(format!("@{}: an alias of @{}, which the object does not define", a.name, a.target)));
+        };
+        let at = u32::try_from(at as u64 + a.offset).map_err(|_| Error(format!("@{}: past 4 GiB", a.name)))?;
+        defined.push((&a.name, at, section, kind, a.linkage));
+    }
+    // What ends the names of the defaults of the symbols that have one: a
+    // name that no other object of the program defines.
+    let own = defined.iter().find(|d| d.4 == Linkage::Export).or(defined.first()).map_or("", |d| d.0).to_string();
+    // The definitions of the object that others may replace: the unwinding
+    // information names those here.
+    let mut here: HashMap<&str, u32> = HashMap::new();
+    for (name, value, section, kind, linkage) in defined {
+        let class = if linkage.is_local() { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL };
+        let n = if linkage.is_weak() && !groups.contains(name) {
+            let default = format!(".weak.{name}.default.{own}");
+            let default = body.add(&default, value, section as u16 + 1, kind, class);
+            here.insert(name, default);
+            body.add_weak(name, kind, default)
+        } else {
+            body.add(name, value, section as u16 + 1, kind, class)
+        };
         if body.index.insert(name.to_string(), n).is_some() {
             return Err(Error(format!("{name} is defined twice")));
         }
@@ -463,7 +595,13 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     undefined.sort();
     undefined.dedup();
     for name in undefined {
-        let n = body.add(name, 0, 0, 0, IMAGE_SYM_CLASS_EXTERNAL);
+        let n = if obj.may_be_absent(name) {
+            let default = format!(".weak.{name}.default.{own}");
+            let default = body.add(&default, 0, IMAGE_SYM_ABSOLUTE, 0, IMAGE_SYM_CLASS_EXTERNAL);
+            body.add_weak(name, 0, default)
+        } else {
+            body.add(name, 0, 0, 0, IMAGE_SYM_CLASS_EXTERNAL)
+        };
         body.index.insert(name.to_string(), n);
     }
     // The relocations, and their addends in the sections.
@@ -478,7 +616,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         };
     for (i, f) in obj.functions.iter().enumerate() {
         for r in &f.relocs {
-            relocate(&mut sections, TEXT, func_at[i] + r.offset, r.kind, &r.symbol, r.addend)?;
+            relocate(&mut sections, func_section[i], func_at[i] + r.offset, r.kind, &r.symbol, r.addend)?;
         }
     }
     for (i, d) in data.iter().enumerate() {
@@ -495,30 +633,31 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let f = obj.functions.iter().find(|f| f.name == function);
         let f = f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
         let length = u32::try_from(f.code.len()).map_err(|_| Error(format!("{function} is larger than 4 GiB")))?;
-        let entry = sections[PDATA].place(4, 0)?;
-        let symbol = body.index[function];
+        let (xdata, pdata) = follow.get(function).copied().unwrap_or((XDATA, PDATA));
+        let entry = sections[pdata].place(4, 0)?;
+        let symbol = here.get(function).copied().unwrap_or_else(|| body.index[function]);
         let mut fields = vec![(0, symbol)];
         if arch == Arch::X86_64 {
             fields.push((length, symbol));
         }
         match info {
             Info::Table(d) => {
-                let info_at = sections[XDATA].place(4, 0)?;
-                sections[XDATA].data.extend_from_slice(&d.bytes);
+                let info_at = sections[xdata].place(4, 0)?;
+                sections[xdata].data.extend_from_slice(&d.bytes);
                 for r in &d.relocs {
                     let kind = crate::elf::data_reloc_kind(r.form);
-                    relocate(&mut sections, XDATA, info_at + r.offset, kind, &r.symbol, r.addend)?;
+                    relocate(&mut sections, xdata, info_at + r.offset, kind, &r.symbol, r.addend)?;
                 }
-                fields.push((info_at, section_symbol(XDATA)));
+                fields.push((info_at, section_symbol(xdata)));
             }
             Info::Packed(word) => fields.push((word, u32::MAX)),
         }
         let kind = if arch == Arch::X86_64 { IMAGE_REL_AMD64_ADDR32NB } else { IMAGE_REL_ARM64_ADDR32NB };
         for (i, (value, symbol)) in fields.into_iter().enumerate() {
             let offset = entry + 4 * i as u32;
-            sections[PDATA].data.u32(value);
+            sections[pdata].data.u32(value);
             if symbol != u32::MAX {
-                sections[PDATA].relocs.push(Reloc { offset, symbol, kind });
+                sections[pdata].relocs.push(Reloc { offset, symbol, kind });
             }
         }
     }
@@ -528,7 +667,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     // The symbols of the sections, now that their relocations are counted.
     // The string table is the one of the other symbols: the names that do
     // not fit the 8 bytes of a record go there.
-    let fields: Vec<[u8; 8]> = sections.iter().map(|s| body.name(s.name)).collect();
+    let fields: Vec<[u8; 8]> = sections.iter().map(|s| body.name(&s.name)).collect();
     let mut symbols = Symbols::new(0);
     for (i, s) in sections.iter().enumerate() {
         symbols.section(fields[i], i as u16 + 1, s);
@@ -724,6 +863,7 @@ mod tests {
                     ],
                 },
             ],
+            symbols: Default::default(),
         }
     }
 
@@ -921,7 +1061,13 @@ mod tests {
             relocs,
             align: 16,
         };
-        let obj = Object { arch: Arch::X86_64, os: Os::Windows, functions: vec![f], data: vec![] };
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+            functions: vec![f],
+            data: vec![],
+            symbols: Default::default(),
+        };
         let b = write_object(&obj).unwrap();
         let (_, size, data, relocs, count, flags) = section(&b, 1);
         assert_eq!(count, 0xffff);
@@ -947,7 +1093,13 @@ mod tests {
             ],
             align: 4,
         };
-        let obj = Object { arch: Arch::Aarch64, os: Os::Windows, functions: vec![f], data: vec![] };
+        let obj = Object {
+            arch: Arch::Aarch64,
+            os: Os::Windows,
+            functions: vec![f],
+            data: vec![],
+            symbols: Default::default(),
+        };
         let b = write_object(&obj).unwrap();
         assert_eq!(u16_at(&b, 0), IMAGE_FILE_MACHINE_ARM64);
         let (_, _, data, relocs, count, flags) = section(&b, 1);
@@ -958,7 +1110,13 @@ mod tests {
         // immediate of the `add`.
         assert_eq!(u32_at(&b, data), 0x9000_0000 | (1 << 29) | (2 << 5));
         assert_eq!(u32_at(&b, data + 4), 0x9100_0000 | (9 << 10));
-        let riscv = Object { arch: Arch::Riscv64, os: Os::Windows, functions: vec![], data: vec![] };
+        let riscv = Object {
+            arch: Arch::Riscv64,
+            os: Os::Windows,
+            functions: vec![],
+            data: vec![],
+            symbols: Default::default(),
+        };
         assert!(write_object(&riscv).is_err());
     }
 

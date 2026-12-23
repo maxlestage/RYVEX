@@ -10,8 +10,9 @@
 //! slot or an `alloca` of the function, or a symbol of the module
 //! ([`Context`]): a function, or a data object of its own section (a data
 //! object placed in a named section may be walked from a symbol the linker
-//! gives that section, and one of no bytes may share its address with the
-//! next). Each value gets the objects it may point into, and whether it may
+//! gives that section, one of no bytes may share its address with the
+//! next, one with an alias has two names, and one that another module may
+//! replace may be any object of that module). Each value gets the objects it may point into, and whether it may
 //! point anywhere else: memory the function does not know, which may be
 //! any object whose address escaped, and any memory outside the objects
 //! ([`Pts`]). Every operation on values gives the objects of its operands
@@ -175,11 +176,17 @@ impl Context {
         for d in &m.data {
             *names.entry(d.name.as_str()).or_default() += 1;
         }
+        // Neither a target of an alias, which has two names, nor what another
+        // module may replace, by another name of the same object perhaps.
+        for a in &m.aliases {
+            *names.entry(a.target.as_str()).or_default() += 1;
+        }
         let unique = |n: &str| names.get(n) == Some(&1);
-        for f in m.functions.iter().filter(|f| unique(&f.name)) {
+        for f in m.functions.iter().filter(|f| unique(&f.name) && f.linkage.is_final()) {
             ctx.objects.insert(f.name.clone());
         }
-        for d in m.data.iter().filter(|d| unique(&d.name) && d.section.is_none() && d.size() > 0) {
+        let own = |d: &&ryvex_ir::Data| d.linkage.is_final() && d.section.is_none() && d.size() > 0;
+        for d in m.data.iter().filter(own).filter(|d| unique(&d.name)) {
             ctx.objects.insert(d.name.clone());
         }
         let candidates: Vec<&Function> = m

@@ -85,6 +85,7 @@
 //! ran.
 
 pub mod alias;
+pub mod aliases;
 pub mod bounds;
 pub mod compact;
 pub mod constload;
@@ -627,6 +628,9 @@ pub fn optimize_for_jobs(m: &mut Module, level: Level, layout: impl Into<DataLay
 
 fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize) {
     let constload = |m: &mut Module| constload::run_for(m, layout.order);
+    if level != Level::O0 {
+        aliases::run(m);
+    }
     match level {
         Level::O0 => {}
         Level::O1 => {
@@ -784,6 +788,7 @@ fn run_plan(
         })
         .collect();
     let check = cfg!(debug_assertions) && verify::module(m).is_ok();
+    aliases::run(m);
     // As at `O2`: the functions a stretch left settled, as they were then,
     // which it would leave as they are.
     let mut settled: HashMap<(usize, String), Function> = HashMap::new();

@@ -123,6 +123,8 @@ pub mod consts {
     // ryvex_linkage_t
     pub const RYVEX_LINKAGE_EXPORT: u32 = 0;
     pub const RYVEX_LINKAGE_LOCAL: u32 = 1;
+    pub const RYVEX_LINKAGE_WEAK: u32 = 2;
+    pub const RYVEX_LINKAGE_ONCE: u32 = 3;
     // ryvex_arch_t
     pub const RYVEX_ARCH_X86_64: u32 = 0;
     pub const RYVEX_ARCH_AARCH64: u32 = 1;

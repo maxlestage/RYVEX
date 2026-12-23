@@ -448,9 +448,9 @@ fn assemble<P>(
     }
 }
 
-/// The symbols a module defines, functions and data.
+/// The symbols a module defines, functions, data and other names.
 pub fn defined_symbols(module: &Module) -> HashSet<&str> {
-    module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect()
+    module.definitions().map(|(name, _)| name).collect()
 }
 
 /// Linux: the address of a symbol the module does not define, which is not
@@ -485,15 +485,10 @@ impl Backend for X64 {
     /// of each symbol that another module may define from the global offset
     /// table: a `lea` of it becomes a `mov` from its entry.
     fn compile(&self, module: &Module) -> Result<Object> {
-        let defined = defined_symbols(module);
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let position = ryvex_codegen::pic::current();
-        let local: HashSet<&str> = module
-            .functions
-            .iter()
-            .filter(|f| f.linkage == Linkage::Local)
-            .map(|f| f.name.as_str())
-            .chain(module.data.iter().filter(|d| d.linkage == Linkage::Local).map(|d| d.name.as_str()))
-            .collect();
+        let (defined, local) = (ryvex_codegen::weak::defined(module), ryvex_codegen::weak::local(module));
         let through_got = |lowered: &mut lower::Lowered| {
             for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
                 if let Inst::LeaSym { dst, sym } = inst
@@ -529,7 +524,7 @@ impl Backend for X64 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(helpers::stack_guard());
         }
-        Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::X86_64, ryvex_codegen::Os::Linux, functions, data))
     }
 
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {

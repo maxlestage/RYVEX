@@ -31,16 +31,16 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
 
-    // Each item once; exported if any unit exports it.
+    // Each item once, seen as the unit that shows it most.
     let mut items: Vec<(MonoItem<'_>, Linkage)> = vec![];
-    let mut index = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<MonoItem<'_>, usize> = std::collections::HashMap::new();
     for cgu in codegen_units {
         for (item, data) in cgu.items_in_deterministic_order(tcx) {
-            let linkage = if data.linkage == RustLinkage::Internal { Linkage::Local } else { Linkage::Export };
+            let linkage = linkage_of(data.linkage);
             match index.get(&item) {
                 Some(&i) => {
-                    if linkage == Linkage::Export {
-                        items[i] = (item, Linkage::Export);
+                    if seen(linkage) > seen(items[i].1) {
+                        items[i] = (item, linkage);
                     }
                 }
                 None => {
@@ -104,6 +104,29 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         compiled(name, ModuleKind::Allocator, object)
     });
     CompiledModules { modules, allocator_module }
+}
+
+/// The linkage of an item (`#[linkage = "weak"]`, or the one the compiler
+/// chose): the definitions another crate or a C file may replace are weak,
+/// those of which every object has the same copy are not concluded from less
+/// than the others.
+fn linkage_of(linkage: RustLinkage) -> Linkage {
+    match linkage {
+        RustLinkage::Internal | RustLinkage::AvailableExternally => Linkage::Local,
+        RustLinkage::LinkOnceODR => Linkage::Once,
+        RustLinkage::LinkOnceAny | RustLinkage::WeakAny | RustLinkage::WeakODR => Linkage::Weak,
+        RustLinkage::External | RustLinkage::ExternalWeak => Linkage::Export,
+    }
+}
+
+/// How much of an item the other objects see.
+fn seen(linkage: Linkage) -> u8 {
+    match linkage {
+        Linkage::Local => 0,
+        Linkage::Once => 1,
+        Linkage::Weak => 2,
+        Linkage::Export => 3,
+    }
 }
 
 /// The level of RYVEX's optimizer for `-C opt-level`: 0 → O0, 1 and the

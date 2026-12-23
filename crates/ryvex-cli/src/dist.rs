@@ -362,7 +362,20 @@ pub fn prune(module: &Module, chosen: &[usize]) -> Module {
     for &i in chosen {
         named.extend(ryvex_codegen::reuse::symbols(&module.functions[i]));
     }
-    let mut out = Module::default();
+    // What another name stands for goes with it.
+    let mut out = Module {
+        aliases: module.aliases.iter().filter(|a| named.contains(a.name.as_str())).cloned().collect(),
+        weak_refs: module.weak_refs.iter().filter(|w| named.contains(w.as_str())).cloned().collect(),
+        ..Default::default()
+    };
+    named.extend(
+        module
+            .aliases
+            .iter()
+            .filter(|a| named.contains(a.name.as_str()))
+            .map(|a| a.target.as_str())
+            .collect::<Vec<_>>(),
+    );
     // The first function of a name is the one keys read.
     let mut seen: HashSet<&str> = HashSet::new();
     for (i, f) in module.functions.iter().enumerate() {

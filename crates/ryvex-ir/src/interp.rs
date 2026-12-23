@@ -143,6 +143,17 @@ impl<'m> Interpreter<'m> {
             symbols.insert(f.name.as_str(), addr);
             funcs_by_addr.insert(addr, i);
         }
+        // The other names, and the symbols nothing defines, whose address
+        // is 0.
+        for a in &module.aliases {
+            let Some(&target) = symbols.get(a.target.as_str()) else {
+                return Err(Error::new(format!("@{}: @{} is not defined", a.name, a.target)));
+            };
+            symbols.insert(a.name.as_str(), target + a.offset);
+        }
+        for w in &module.weak_refs {
+            symbols.entry(w.as_str()).or_insert(0);
+        }
         for d in &module.data {
             let base = symbols[d.name.as_str()];
             for r in &d.relocs {
@@ -464,7 +475,11 @@ impl<'m> Interpreter<'m> {
                     },
                     Inst::Call(callee, call_args, _) | Inst::SwiftCall(Callee::Symbol(callee), call_args, _) => {
                         let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
-                        match self.module.functions.iter().position(|g| g.name == *callee) {
+                        let found = match self.module.alias(callee) {
+                            Some(alias) => &alias.target,
+                            None => callee,
+                        };
+                        match self.module.functions.iter().position(|g| g.name == *found) {
                             Some(i) => {
                                 let (r, more) = self.call(i, &a, &[])?;
                                 results.insert(v, more);

@@ -84,6 +84,13 @@ pub enum ConstExpr {
         a: (Ty, Const),
         b: (Ty, Const),
     },
+    /// `icmp ne (ptr @f, ptr null)`: whether a symbol that may be absent is
+    /// there.
+    Icmp {
+        cond: String,
+        a: (Ty, Const),
+        b: (Ty, Const),
+    },
 }
 
 /// An operand: a local value or a constant.
@@ -193,12 +200,14 @@ pub enum InstKind {
         ty: Ty,
         ptr: Typed,
         atomic: bool,
+        volatile: bool,
         align: u64,
     },
     Store {
         value: Typed,
         ptr: Typed,
         atomic: bool,
+        volatile: bool,
         align: u64,
     },
     /// `nusw` is also what `inbounds` promises; both promise that the
@@ -251,11 +260,13 @@ pub enum InstKind {
         op: String,
         ptr: Typed,
         value: Typed,
+        align: u64,
     },
     CmpXchg {
         ptr: Typed,
         cmp: Typed,
         new: Typed,
+        align: u64,
     },
     Fence,
     VaArg {
@@ -375,6 +386,10 @@ pub struct Function {
     /// The attributes of a definition of the form `"key"="value"` written
     /// after its parameters (`"key"` alone: an empty value).
     pub string_attrs: Vec<(String, String)>,
+    /// `section "name"`, of a definition.
+    pub section: Option<String>,
+    /// `hidden`: no other program or shared library sees the symbol.
+    pub hidden: bool,
     /// The words written after the parameters of a definition (`noinline`,
     /// `sspstrong`...; and the other words there).
     pub attr_words: Vec<String>,
@@ -414,6 +429,8 @@ pub struct Global {
     /// `section "name"`.
     pub section: Option<String>,
     pub thread_local: bool,
+    /// See [`Function::hidden`].
+    pub hidden: bool,
     /// `dllimport`: a variable of another library of a Windows program.
     pub dllimport: bool,
     pub line: u32,
@@ -425,6 +442,8 @@ pub struct Alias {
     pub linkage: Linkage,
     pub ty: Ty,
     pub aliasee: (Ty, Const),
+    /// See [`Function::hidden`].
+    pub hidden: bool,
     pub line: u32,
 }
 

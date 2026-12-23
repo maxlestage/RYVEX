@@ -1347,8 +1347,13 @@ fn long_forms_of_jumps_on(t: Target) {
             for f in &m.functions {
                 functions.push(ryvex_mips64::compile_function_with_jumps_in(t.order(), f, 1).unwrap());
             }
-            let obj =
-                ryvex_codegen::Object { arch: t.arch, os: ryvex_codegen::Os::Linux, functions, data: m.data.clone() };
+            let obj = ryvex_codegen::Object {
+                arch: t.arch,
+                os: ryvex_codegen::Os::Linux,
+                functions,
+                data: m.data.clone(),
+                symbols: Default::default(),
+            };
             ryvex_codegen::elf::link_executable(&[obj], ryvex_mips64::START).unwrap()
         });
         let pairs: usize = m

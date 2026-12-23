@@ -206,10 +206,10 @@ pub(crate) fn record(report: Report) {
 /// ([`Options::emit_relocs`]).
 pub const LINK_SECTION: &str = ".ryvex.link";
 
-const MAGIC: &[u8] = b"RYVEX-LINK-1";
+const MAGIC: &[u8] = b"RYVEX-LINK-2";
 
 /// The bytes of [`LINK_SECTION`]: the entry, then each object, its target,
-/// its functions and its data.
+/// its functions, its data, the symbols that may be absent and its aliases.
 pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(MAGIC);
@@ -225,6 +225,10 @@ pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
         for d in &o.data {
             binary::write_data(&mut w, d);
         }
+        w.uint(o.symbols.weak_refs.len() as u64);
+        o.symbols.weak_refs.iter().for_each(|s| w.str(s));
+        w.uint(o.symbols.aliases.len() as u64);
+        o.symbols.aliases.iter().for_each(|a| binary::write_alias(&mut w, a));
     }
     w.bytes
 }
@@ -241,12 +245,19 @@ pub fn decode_inputs(bytes: &[u8]) -> Result<(Vec<Object>, String)> {
     for _ in 0..r.count().map_err(bad)? {
         let name = r.str().map_err(bad)?;
         let target = crate::Target::parse(&name).ok_or_else(|| Error(format!("unknown target {name}")))?;
-        let mut o = Object { arch: target.arch, os: target.os, functions: vec![], data: vec![] };
+        let mut o =
+            Object { arch: target.arch, os: target.os, functions: vec![], data: vec![], symbols: Default::default() };
         for _ in 0..r.count().map_err(bad)? {
             o.functions.push(crate::reuse::decode(r.raw().map_err(bad)?)?.0);
         }
         for _ in 0..r.count().map_err(bad)? {
             o.data.push(binary::read_data(r).map_err(bad)?);
+        }
+        for _ in 0..r.count().map_err(bad)? {
+            o.symbols.weak_refs.push(r.str().map_err(bad)?);
+        }
+        for _ in 0..r.count().map_err(bad)? {
+            o.symbols.aliases.push(binary::read_alias(r).map_err(bad)?);
         }
         objs.push(o);
     }
@@ -736,7 +747,13 @@ mod tests {
     /// byte order; one without them is refused.
     #[test]
     fn an_executable_is_linked_again_from_what_it_kept() {
-        let obj = Object { arch: crate::Arch::X86_64, os: crate::Os::Linux, functions: program(), data: vec![table()] };
+        let obj = Object {
+            arch: crate::Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: program(),
+            data: vec![table()],
+            symbols: Default::default(),
+        };
         let keep = Options { emit_relocs: true, ..Options::default() };
         let (exe, _) = crate::elf::link_executable_with(std::slice::from_ref(&obj), "start", Some(&keep)).unwrap();
         let (again, report) = relink(&exe, &Options::all()).unwrap();
@@ -756,7 +773,8 @@ mod tests {
             crate::Arch::Aarch64,
         ] {
             let functions = vec![function("start", &[0; 8], &[]), function("unused", &[0; 8], &[])];
-            let obj = Object { arch, os: crate::Os::Linux, functions, data: vec![table()] };
+            let obj =
+                Object { arch, os: crate::Os::Linux, functions, data: vec![table()], symbols: Default::default() };
             let (exe, _) = crate::elf::link_executable_with(&[obj], "start", Some(&keep)).unwrap();
             let (_, report) = relink(&exe, &Options::all()).unwrap();
             assert_eq!((report.removed_functions, report.removed_data), (1, 1), "{}", arch.name());

@@ -29,7 +29,7 @@ use ryvex_codegen::Arch;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin, Word};
 use ryvex_codegen::unwind::{self, Cfi};
-use ryvex_ir::{Block, ByteOrder, Function, Inst as I, Linkage, Module, Term, Type};
+use ryvex_ir::{Block, ByteOrder, Function, Inst as I, Module, Term, Type};
 
 /// What turns the origins of the code of a function into places of its text.
 struct Places<'f> {
@@ -245,7 +245,7 @@ pub fn unit(
         }
         functions.push(Subprogram {
             name: f.name.clone(),
-            external: f.linkage == Linkage::Export,
+            external: !f.linkage.is_local(),
             line: fl.line,
             low_pc: sym.value,
             high_pc: sym.value + sym.size,

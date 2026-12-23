@@ -627,10 +627,10 @@ fn unit_model(
 
 /// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
 /// the code compiled on this thread until it is dropped.
-struct Positioned(std::rc::Rc<ryvex_codegen::pic::Position>);
+pub(crate) struct Positioned(std::rc::Rc<ryvex_codegen::pic::Position>);
 
 impl Positioned {
-    fn new(position: ryvex_codegen::pic::Position) -> Positioned {
+    pub(crate) fn new(position: ryvex_codegen::pic::Position) -> Positioned {
         let before = ryvex_codegen::pic::current();
         ryvex_codegen::pic::set(position);
         Positioned(before)

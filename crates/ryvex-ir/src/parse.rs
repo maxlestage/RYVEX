@@ -327,7 +327,23 @@ impl Parser {
     fn module(&mut self) -> Result<Module> {
         let mut m = Module::default();
         while self.peek().is_some() {
-            let linkage = if self.eat_word("export") { Linkage::Export } else { Linkage::Local };
+            // A symbol that may be absent: `extern weak @f`.
+            if self.eat_word("extern") {
+                if !self.eat_word("weak") {
+                    return self.err(format!("expected `weak` after `extern`, found {:?}", self.peek()));
+                }
+                m.weak_refs.push(self.symbol()?);
+                continue;
+            }
+            let linkage = if self.eat_word("export") {
+                Linkage::Export
+            } else if self.eat_word("weak") {
+                Linkage::Weak
+            } else if self.eat_word("once") {
+                Linkage::Once
+            } else {
+                Linkage::Local
+            };
             if self.eat_word("fn") {
                 m.functions.push(self.function(linkage)?);
             } else if self.eat_word("swift") {
@@ -339,24 +355,37 @@ impl Parser {
                 m.functions.push(f);
             } else if self.eat_word("data") {
                 m.data.push(self.data(linkage)?);
+            } else if self.eat_word("alias") {
+                let name = self.symbol()?;
+                self.expect('=')?;
+                let target = self.symbol()?;
+                let offset = self.offset()?;
+                let Ok(offset) = u64::try_from(offset) else {
+                    return self.err(format!("@{name}: {offset} bytes from the start of @{target}"));
+                };
+                m.aliases.push(Alias { name, linkage, target, offset });
             } else {
-                return self.err(format!("expected `fn` or `data`, found {:?}", self.peek()));
+                return self.err(format!("expected `fn`, `data` or `alias`, found {:?}", self.peek()));
             }
         }
         Ok(m)
     }
 
+    /// The section of `@name`, if it says one: `section ".init_array"`.
+    fn section(&mut self, name: &str) -> Result<Option<String>> {
+        if !self.eat_word("section") {
+            return Ok(None);
+        }
+        match self.next()?.clone() {
+            Tok::Str(s) if std::str::from_utf8(&s).is_ok() => Ok(Some(String::from_utf8_lossy(&s).into_owned())),
+            t => self.err(format!("@{name}: expected the name of its section, found {t:?}")),
+        }
+    }
+
     fn data(&mut self, linkage: Linkage) -> Result<Data> {
         let writable = self.eat_word("mut");
         let name = self.symbol()?;
-        let section = if self.eat_word("section") {
-            match self.next()?.clone() {
-                Tok::Str(s) if std::str::from_utf8(&s).is_ok() => Some(String::from_utf8_lossy(&s).into_owned()),
-                t => return self.err(format!("@{name}: expected the name of its section, found {t:?}")),
-            }
-        } else {
-            None
-        };
+        let section = self.section(&name)?;
         let align = if self.eat_word("align") { self.u32()? } else { 1 };
         self.expect('=')?;
         let bytes = match self.next()? {
@@ -460,6 +489,7 @@ impl Parser {
             }
         }
         f.strict_float = self.eat_word("strictfp");
+        f.section = self.section(&f.name)?;
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.quads = quads;

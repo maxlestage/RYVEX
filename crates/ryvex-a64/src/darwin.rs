@@ -152,9 +152,13 @@ pub fn saved_registers(written: &[u8]) -> Vec<u8> {
 /// arguments it calls; those the module defines itself are called as the IR
 /// declares them.
 pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
-    let module = ryvex_codegen::darwin::prepare(module)?;
-    let defined: HashSet<&str> =
-        module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
+    let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+    let module = ryvex_codegen::darwin::prepare(&lowered)?;
+    let defined: HashSet<&str> = module.definitions().map(|(name, _)| name).collect();
+    // The definitions the linker takes one of, whose address is read from
+    // the global offset table: that of another image of the process may be
+    // the one of the program.
+    let shared = ryvex_codegen::weak::shared(&module);
     let conv = Conv::Darwin { defined: &|name| defined.contains(name), variadic: &|name| variadic.named(name) };
     // The code of each function is kept between builds, under a key that
     // includes the table of the functions with variable arguments.
@@ -162,7 +166,7 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.unwinding(f, || compile_function_unwind(f, conv, &|_| false)))
+        .map(|f| reuse.unwinding(f, || compile_function_unwind(f, conv, &|s| shared.contains(s))))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
@@ -171,7 +175,7 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     // The atomic operations it calls, whose registers are those of AAPCS64.
     let mut functions = functions;
     functions.extend(crate::helpers::atomics(&module));
-    Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data })
+    Ok(Object::of(&module, Arch::Aarch64, Os::Macos, functions, data))
 }
 
 /// Compiles a module that defines `main` into an executable for macOS on

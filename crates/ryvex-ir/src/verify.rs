@@ -19,6 +19,7 @@ const MIN_PARALLEL: usize = 4096;
 pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
     let mut names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
     names.extend(m.data.iter().map(|d| d.name.as_str()));
+    names.extend(m.aliases.iter().map(|a| a.name.as_str()));
     names.sort_unstable();
     if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
         return Err(Error::new(format!("@{} is defined twice", w[0])));
@@ -33,11 +34,31 @@ pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
             }
         }
     }
+    for a in &m.aliases {
+        let size = match (m.function(&a.target), m.data_object(&a.target)) {
+            (Some(_), _) => 0,
+            (None, Some(d)) => d.size(),
+            (None, None) => {
+                return Err(Error::new(format!(
+                    "@{}: an alias of @{}, which is no function and no data of the module",
+                    a.name, a.target
+                )));
+            }
+        };
+        if a.offset > size {
+            return Err(Error::new(format!("@{}: an alias past the end of @{}", a.name, a.target)));
+        }
+    }
     // The functions by name (the first of a name, as `Module::function`
     // finds it), so that a large module is not searched at every call.
     let mut by_name: std::collections::HashMap<&str, &Function> = std::collections::HashMap::new();
     for f in &m.functions {
         by_name.entry(f.name.as_str()).or_insert(f);
+    }
+    for a in &m.aliases {
+        if let Some(f) = by_name.get(a.target.as_str()).copied() {
+            by_name.entry(a.name.as_str()).or_insert(f);
+        }
     }
     let fs = &m.functions;
     if jobs <= 1 || fs.len() < 2 || fs.iter().map(Function::size).sum::<usize>() < MIN_PARALLEL {

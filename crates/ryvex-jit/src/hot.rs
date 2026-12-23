@@ -374,6 +374,9 @@ impl HotJit {
         {
             return Some(s.stub);
         }
+        if let Some(a) = self.module.alias(name) {
+            return self.address(&a.target).map(|at| at + a.offset as usize);
+        }
         self.data.get(name).copied()
     }
 
@@ -411,6 +414,7 @@ impl HotJit {
         let mut m = new.clone();
         ryvex_codegen::runtime::link_into(&mut m)?;
         ryvex_ir::verify::module(&m).map_err(|e| Error(e.message))?;
+        let m = ryvex_codegen::weak::alone(&m, &|name| self.external(name).is_some()).into_owned();
         let old = &self.module.clone();
         let has_body = |m: &Module, name: &str| m.function(name).is_some_and(|f| !f.blocks.is_empty());
         for f in m.functions.iter().filter(|f| !f.blocks.is_empty()) {

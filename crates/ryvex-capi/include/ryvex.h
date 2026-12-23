@@ -233,10 +233,17 @@ typedef enum ryvex_sysop {
     RYVEX_SYS_RANDOM = 5
 } ryvex_sysop_t;
 
-/* Whether a symbol is seen from other modules. */
+/* Whether a symbol is seen from other modules, and which definition the
+ * linker takes when several modules have one:
+ *   WEAK: this one unless another module has one that is not weak; nothing is
+ *     concluded from its contents
+ *   ONCE: any, every module that needs it has the same (an inline function of
+ *     C++); left out of a module that does not use it */
 typedef enum ryvex_linkage {
     RYVEX_LINKAGE_EXPORT = 0,
-    RYVEX_LINKAGE_LOCAL = 1
+    RYVEX_LINKAGE_LOCAL = 1,
+    RYVEX_LINKAGE_WEAK = 2,
+    RYVEX_LINKAGE_ONCE = 3
 } ryvex_linkage_t;
 
 /* The instruction sets RYVEX generates code for. */
@@ -388,6 +395,16 @@ ryvex_status_t ryvex_module_function_count(const ryvex_module_t *m, size_t *out)
 /* The function of this name; RYVEX_ERR_NOT_FOUND if there is none. */
 ryvex_status_t ryvex_module_get_function(const ryvex_module_t *m, const char *name, ryvex_function_t *out);
 
+/* Says that no module may define `symbol`, which this one names (a weak
+ * declaration of C): its address is then 0, and the program compares it with
+ * 0 before it uses it. */
+ryvex_status_t ryvex_module_add_weak_ref(ryvex_module_t *m, const char *symbol);
+
+/* Gives another name to `target`, a function or a data object of the module:
+ * a symbol `offset` bytes from its start (0 for a function). */
+ryvex_status_t ryvex_module_add_alias(ryvex_module_t *m, const char *name, ryvex_linkage_t linkage,
+                                      const char *target, uint64_t offset);
+
 /* ------------------------------------------------------------------------ */
 /* Data objects.                                                            */
 /* ------------------------------------------------------------------------ */
@@ -401,6 +418,10 @@ ryvex_status_t ryvex_module_add_data(ryvex_module_t *m, const char *name, ryvex_
  * function or a data object) plus `addend`, when the module is loaded. */
 ryvex_status_t ryvex_data_add_reloc(ryvex_module_t *m, ryvex_data_t data, uint32_t offset, const char *symbol,
                                     int64_t addend);
+
+/* The section of the object file a data object is in; NULL for the common
+ * ones. */
+ryvex_status_t ryvex_data_set_section(ryvex_module_t *m, ryvex_data_t data, const char *section);
 
 /* ------------------------------------------------------------------------ */
 /* Functions.                                                               */
@@ -418,6 +439,10 @@ ryvex_status_t ryvex_data_add_reloc(ryvex_module_t *m, ryvex_data_t data, uint32
 ryvex_status_t ryvex_module_add_function(ryvex_module_t *m, const char *name, ryvex_linkage_t linkage,
                                          const ryvex_type_t *params, size_t nparams, const ryvex_type_t *results,
                                          size_t nresults, ryvex_function_t *out);
+
+/* The section of the object file a function is in; NULL for the common
+ * one. A function of a section is kept when nothing names it. */
+ryvex_status_t ryvex_function_set_section(ryvex_module_t *m, ryvex_function_t f, const char *section);
 
 /* The name of a function; free *out with ryvex_string_free. */
 ryvex_status_t ryvex_function_name(const ryvex_module_t *m, ryvex_function_t f, char **out);

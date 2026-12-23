@@ -1928,3 +1928,160 @@ fn values_two_modules_would_not_pass_alike_are_refused() {
     let e = error(&over);
     assert!(e.message.contains("a structure aligned to more than 16 bytes passed by value"), "{e}");
 }
+
+/// The module and the text of its function `name`.
+fn imported(text: &str) -> ryvex_ir::Module {
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap_or_else(|e| panic!("import: {e}"));
+    verify::module(&m).unwrap_or_else(|e| panic!("verify: {e}\n{m}"));
+    m
+}
+
+#[test]
+fn linkages_aliases_sections_and_symbols_that_may_be_absent() {
+    use ryvex_ir::Linkage;
+    let text = r#"
+$inline = comdat any
+@inline = linkonce_odr dso_local constant i32 5, comdat, align 4
+@any = linkonce global i32 1
+@weak_one = weak hidden global i32 2
+@instance = weak_odr global [2 x i32] [i32 3, i32 4], align 4
+@tentative = common global i32 0
+@kept = linkonce_odr global i32 8
+@llvm.used = appending global [1 x ptr] [ptr @kept], section "llvm.metadata"
+@mine = internal global i32 6, section "records", align 4
+@absent_data = extern_weak global i32
+@table = global [3 x ptr] [ptr @absent, ptr @second, ptr @weak_name], section ".init_array.7"
+
+@second = alias i32, getelementptr inbounds ([2 x i32], ptr @instance, i64 0, i64 1)
+@of_f = alias i32 (i32), ptr @f
+@of_of_f = hidden alias i32 (i32), ptr @of_f
+@weak_name = weak alias i32 (i32), ptr @f
+
+declare extern_weak i32 @absent(i32)
+declare hidden i32 @elsewhere()
+
+define i32 @f(i32 %x) section ".text.hot" {
+  %r = mul i32 %x, 3
+  ret i32 %r
+}
+define linkonce_odr i32 @once(i32 %x) comdat {
+  ret i32 %x
+}
+define i32 @main() {
+  %a = call i32 @of_of_f(i32 4)
+  %b = call i32 @weak_name(i32 5)
+  br i1 icmp ne (ptr @absent, ptr null), label %there, label %not
+there:
+  %c = call i32 @absent(i32 1)
+  br label %not
+not:
+  %d = phi i32 [ 1, %0 ], [ %c, %there ]
+  %e = load i32, ptr @second
+  %n = icmp eq ptr @absent_data, null
+  %z = zext i1 %n to i32
+  %s = add i32 %a, %b
+  %t = add i32 %s, %d
+  %u = add i32 %t, %e
+  %v = add i32 %u, %z
+  ret i32 %v
+}
+"#;
+    // 12 + 15 + 1 + 4 + 1.
+    assert_eq!(run(text).1, 33);
+    let m = imported(text);
+    let linkage = |name: &str| m.definitions().find(|d| d.0 == name).unwrap_or_else(|| panic!("{name}")).1;
+    for name in ["inline", "once"] {
+        assert_eq!(linkage(name), Linkage::Once, "{name}");
+    }
+    for name in ["any", "weak_one", "instance", "tentative", "kept", "weak_name"] {
+        assert_eq!(linkage(name), Linkage::Weak, "{name}");
+    }
+    for name in ["table", "f", "main", "second", "of_f", "of_of_f"] {
+        assert_eq!(linkage(name), Linkage::Export, "{name}");
+    }
+    assert_eq!(linkage("mine"), Linkage::Local);
+    let target = |name: &str| m.alias(name).map(|a| (a.target.as_str(), a.offset)).unwrap();
+    assert_eq!(target("second"), ("instance", 4));
+    for name in ["of_f", "of_of_f", "weak_name"] {
+        assert_eq!(target(name), ("f", 0), "{name}");
+    }
+    assert_eq!(m.weak_refs, ["absent", "absent_data"]);
+    let section = |name: &str| m.data_object(name).unwrap().section.as_deref();
+    assert_eq!((section("mine"), section("table")), (Some("records"), Some(".init_array.7")));
+    assert_eq!(m.function("f").unwrap().section.as_deref(), Some(".text.hot"));
+    let parsed = ryvex_llvm::parse(text).unwrap();
+    assert_eq!(ryvex_llvm::hidden(&parsed), ["elsewhere", "of_of_f", "weak_one"]);
+}
+
+#[test]
+fn what_no_object_says_of_a_symbol_is_refused() {
+    let e = error("@a = alias i32, ptr @b\n@b = external global i32\n");
+    assert!(e.message.contains("an alias of what the module does not define"), "{e}");
+    let e = error("@t = extern_weak thread_local global i32\n");
+    assert!(e.message.contains("thread-local variable that may be absent"), "{e}");
+    let e = error("@i = ifunc i32 (), ptr @r\ndefine ptr @r() {\n  ret ptr null\n}\n");
+    assert!(e.message.contains("ifunc"), "{e}");
+}
+
+/// A volatile access is a call that the optimizer keeps, each time it is
+/// written.
+#[test]
+fn volatile_accesses_stay() {
+    let text = r#"
+@v = global i32 1
+@w = global i128 0
+define i32 @main() {
+  store volatile i32 5, ptr @v
+  store volatile i32 6, ptr @v
+  %a = load volatile i32, ptr @v
+  %b = load volatile i32, ptr @v
+  store volatile i128 7, ptr @w
+  %c = load volatile i32, ptr @v, align 1
+  call void @llvm.memset.p0.i64(ptr @v, i8 1, i64 4, i1 true)
+  %d = load i32, ptr @v
+  %s = add i32 %a, %c
+  %t = add i32 %s, %d
+  ret i32 %t
+}
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+"#;
+    assert_eq!(run(text).1, 0x0101_0101 + 12);
+    let mut m = imported(text);
+    ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+    let main = m.function("main").unwrap().to_string();
+    assert_eq!(main.matches("@volatile.store.i32(").count(), 2, "{main}");
+    // The `memset`, of an address nothing says the alignment of.
+    assert_eq!(main.matches("@volatile.store.i32.align1(").count(), 1, "{main}");
+    assert_eq!(main.matches("@volatile.store.i64(").count(), 2, "{main}");
+    assert_eq!(main.matches("@volatile.load.i32(").count(), 2, "{main}");
+    assert_eq!(main.matches("@volatile.load.i32.align1(").count(), 1, "{main}");
+}
+
+/// Atomic operations are those of the backends, and what they have no
+/// function for is refused.
+#[test]
+fn atomic_operations_are_calls() {
+    let text = r#"
+define i32 @f(ptr %p, i32 %x, ptr %q, i16 %h) {
+  %a = load atomic i32, ptr %p acquire, align 4
+  store atomic i32 %x, ptr %p release, align 4
+  %b = atomicrmw add ptr %p, i32 %x monotonic, align 4
+  %c = atomicrmw umax ptr %q, i16 %h seq_cst, align 2
+  %d = cmpxchg weak ptr %p, i32 %a, i32 %x acq_rel monotonic, align 4
+  fence syncscope("singlethread") seq_cst
+  %e = extractvalue { i32, i1 } %d, 0
+  ret i32 %e
+}
+"#;
+    let f = imported(text).function("f").unwrap().to_string();
+    for op in ["load_4", "store_4", "add_4", "load_2", "cas_2", "cas_4", "fence"] {
+        assert!(f.contains(&format!("@__ryvex_atomic_{op}(")), "{op}: {f}");
+    }
+    let body = |inst: &str| format!("define void @f(ptr %p) {{\n  {inst}\n  ret void\n}}\n");
+    let e = error(&body("%a = load atomic i128, ptr %p seq_cst, align 16"));
+    assert!(e.message.contains("atomic operations on 16 bytes"), "{e}");
+    let e = error(&body("%a = load atomic i32, ptr %p seq_cst, align 2"));
+    assert!(e.message.contains("aligned to 2"), "{e}");
+    let e = error(&body("%a = atomicrmw uinc_wrap ptr %p, i32 1 seq_cst, align 4"));
+    assert!(e.message.contains("uinc_wrap"), "{e}");
+}

@@ -374,6 +374,8 @@ impl Backend for I686 {
     /// (see [`ryvex_codegen::unwind`]), and after its functions those of
     /// [`ryvex_codegen::x87`] it calls, for the `long double` of C.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
         let module = narrowed.as_ref().unwrap_or(module);
         let with = helpers::with_helpers(module);
@@ -403,7 +405,7 @@ impl Backend for I686 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(stack_guard());
         }
-        Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::I686, ryvex_codegen::Os::Linux, functions, data))
     }
 }
 

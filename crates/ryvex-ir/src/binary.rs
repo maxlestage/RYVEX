@@ -670,6 +670,8 @@ pub fn write_linkage(w: &mut Writer, l: Linkage) {
     w.u8(match l {
         Linkage::Export => 0,
         Linkage::Local => 1,
+        Linkage::Weak => 2,
+        Linkage::Once => 3,
     });
 }
 
@@ -677,6 +679,8 @@ pub fn read_linkage(r: &mut Reader) -> Result<Linkage> {
     match r.u8()? {
         0 => Ok(Linkage::Export),
         1 => Ok(Linkage::Local),
+        2 => Ok(Linkage::Weak),
+        3 => Ok(Linkage::Once),
         _ => Err(bad()),
     }
 }
@@ -704,13 +708,21 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
         Inline::Never => 1,
         Inline::Always => 2,
     };
-    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 });
+    let section = if f.section.is_some() { SECTION } else { 0 };
+    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 } | section);
     w.u8(f.protect.code());
+    if let Some(s) = &f.section {
+        w.str(s);
+    }
 }
 
 /// The bit of [`Function::strict_float`] in the byte of
 /// [`Function::inline`]: the functions without it are written as before.
 const STRICT_FLOAT: u8 = 4;
+
+/// The bit of a function that names its section ([`Function::section`]) in
+/// the same byte: the name follows the attributes.
+const SECTION: u8 = 8;
 
 /// Writes a function, exactly.
 pub fn write_function(w: &mut Writer, f: &Function) {
@@ -759,13 +771,14 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.personality = r.opt_str()?;
     let inline = r.u8()?;
     f.strict_float = inline & STRICT_FLOAT != 0;
-    f.inline = match inline & !STRICT_FLOAT {
+    f.inline = match inline & !(STRICT_FLOAT | SECTION) {
         0 => Inline::Auto,
         1 => Inline::Never,
         2 => Inline::Always,
         _ => return Err(bad()),
     };
     f.protect = StackProtect::from_code(r.u8()?).ok_or_else(bad)?;
+    f.section = if inline & SECTION != 0 { Some(r.str()?) } else { None };
     let n = r.count()?;
     f.insts.reserve(n);
     for _ in 0..n {
@@ -852,6 +865,19 @@ pub fn read_data(r: &mut Reader) -> Result<Data> {
     Ok(Data { name, linkage, writable, align, bytes, zeros, section, relocs })
 }
 
+/// Writes an alias.
+pub fn write_alias(w: &mut Writer, a: &Alias) {
+    w.str(&a.name);
+    write_linkage(w, a.linkage);
+    w.str(&a.target);
+    w.uint(a.offset);
+}
+
+/// Reads an alias [`write_alias`] wrote.
+pub fn read_alias(r: &mut Reader) -> Result<Alias> {
+    Ok(Alias { name: r.str()?, linkage: read_linkage(r)?, target: r.str()?, offset: r.uint()? })
+}
+
 /// The bytes of a function in the form.
 pub fn function(f: &Function) -> Vec<u8> {
     let mut w = Writer::new();
@@ -869,13 +895,18 @@ pub fn read(bytes: &[u8]) -> Result<Function> {
     Ok(f)
 }
 
-/// The bytes of a whole module: its data objects, then its functions.
+/// The bytes of a whole module: its data objects, its functions, the
+/// symbols that may be absent, then its aliases.
 pub fn module(m: &Module) -> Vec<u8> {
     let mut w = Writer::new();
     w.uint(m.data.len() as u64);
     m.data.iter().for_each(|d| write_data(&mut w, d));
     w.uint(m.functions.len() as u64);
     m.functions.iter().for_each(|f| write_function(&mut w, f));
+    w.uint(m.weak_refs.len() as u64);
+    m.weak_refs.iter().for_each(|s| w.str(s));
+    w.uint(m.aliases.len() as u64);
+    m.aliases.iter().for_each(|a| write_alias(&mut w, a));
     w.bytes
 }
 
@@ -891,6 +922,14 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.functions.push(read_function(r)?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.weak_refs.push(r.str()?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.aliases.push(read_alias(r)?);
     }
     if !r.at_end() {
         return Err(bad());

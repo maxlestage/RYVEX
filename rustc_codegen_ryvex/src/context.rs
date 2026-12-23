@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rustc_abi::{HasDataLayout, TargetDataLayout};
+use rustc_attr_ir::Linkage as RustLinkage;
 use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc};
 use rustc_middle::ty::layout::{
     FnAbiError, FnAbiOfHelpers, FnAbiRequest, HasTyCtxt, HasTypingEnv, LayoutError, LayoutOfHelpers, TyAndLayout,
@@ -137,6 +138,30 @@ impl<'tcx> ModuleCx<'tcx> {
         }
     }
 
+    /// What a static of an `extern` block with `#[linkage = "..."]` is: an
+    /// object of this crate that holds the address of the symbol, 0 when
+    /// nothing defines one that is `extern_weak`.
+    fn imported_address(&mut self, symbol: String, may_be_absent: bool) -> String {
+        let name = format!("_ryvex_extern_with_linkage.{symbol}");
+        if self.content_data.insert(name.clone()) {
+            if may_be_absent {
+                self.module.weak_refs.push(symbol.clone());
+            }
+            self.module.data.push(Data {
+                name: name.clone(),
+                linkage: Linkage::Local,
+                // As any object that holds an address (see `alloc_to_data`).
+                writable: true,
+                align: 8,
+                bytes: vec![0; 8],
+                zeros: 0,
+                section: None,
+                relocs: vec![Reloc { offset: 0, symbol, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
+            });
+        }
+        name
+    }
+
     /// The symbol of the memory behind an allocation: a function, a static,
     /// or a data object made here from a constant allocation.
     pub fn alloc_symbol(&mut self, id: AllocId) -> String {
@@ -151,7 +176,10 @@ impl<'tcx> ModuleCx<'tcx> {
                 s
             }
             GlobalAlloc::Static(def_id) => {
-                let s = self.symbol(Instance::mono(tcx, def_id));
+                let mut s = self.symbol(Instance::mono(tcx, def_id));
+                if let Some(linkage) = tcx.codegen_fn_attrs(def_id).import_linkage {
+                    s = self.imported_address(s, linkage == RustLinkage::ExternalWeak);
+                }
                 self.alloc_symbols.insert(id, s.clone());
                 s
             }

@@ -826,7 +826,7 @@ fn bad_input_gives_errors_not_crashes() {
             RYVEX_ERR_INVALID
         );
         assert_eq!(
-            ryvex_module_add_function(m.0, c("g").as_ptr(), 2, null(), 0, null(), 0, null_mut()),
+            ryvex_module_add_function(m.0, c("g").as_ptr(), 4, null(), 0, null(), 0, null_mut()),
             RYVEX_ERR_INVALID
         );
         assert_eq!(
@@ -838,6 +838,31 @@ fn bad_input_gives_errors_not_crashes() {
         ok!(ryvex_module_add_data(m.0, c("d").as_ptr(), 0, 0, 8, [0u8; 4].as_ptr(), 4, &mut d));
         assert_eq!(ryvex_data_add_reloc(m.0, d, 0, c("fact").as_ptr(), 0), RYVEX_ERR_INVALID, "8 bytes past 4");
         assert_eq!(ryvex_data_add_reloc(m.0, 99, 0, c("fact").as_ptr(), 0), RYVEX_ERR_INVALID);
+
+        // Weak symbols, other names, sections.
+        ok!(ryvex_module_add_weak_ref(m.0, c("hook").as_ptr()));
+        ok!(ryvex_module_add_weak_ref(m.0, c("hook").as_ptr()));
+        ok!(ryvex_module_add_alias(m.0, c("fact2").as_ptr(), RYVEX_LINKAGE_WEAK, c("fact").as_ptr(), 0));
+        ok!(ryvex_module_add_alias(m.0, c("d2").as_ptr(), RYVEX_LINKAGE_ONCE, c("d").as_ptr(), 2));
+        assert_eq!(
+            ryvex_module_add_alias(m.0, c("d3").as_ptr(), RYVEX_LINKAGE_ONCE, c("d").as_ptr(), 5),
+            RYVEX_ERR_INVALID
+        );
+        assert_eq!(ryvex_module_add_alias(m.0, c("d2").as_ptr(), 0, c("d").as_ptr(), 0), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_module_add_alias(m.0, c("x").as_ptr(), 0, c("nope").as_ptr(), 0), RYVEX_ERR_NOT_FOUND);
+        ok!(ryvex_data_set_section(m.0, d, c(".mine").as_ptr()));
+        assert_eq!(ryvex_data_set_section(m.0, d, c("").as_ptr()), RYVEX_ERR_INVALID);
+        ok!(ryvex_function_set_section(m.0, 0, c(".text.mine").as_ptr()));
+        let mut printed = null_mut();
+        ok!(ryvex_module_print(m.0, &mut printed));
+        let text = std::ffi::CStr::from_ptr(printed).to_str().unwrap().to_string();
+        ryvex_string_free(printed);
+        for want in
+            ["extern weak @hook", "weak alias @fact2 = @fact", "once alias @d2 = @d+2", "\".mine\"", "\".text.mine\""]
+        {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        ok!(ryvex_function_set_section(m.0, 0, null()));
 
         // Text that does not parse, modules that do not verify.
         assert_eq!(ryvex_module_parse(c("fn @f( {").as_ptr(), &mut out), RYVEX_ERR_PARSE);

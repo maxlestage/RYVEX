@@ -83,6 +83,7 @@ impl JitBuilder {
         let mut module = module.clone();
         ryvex_codegen::runtime::link_into(&mut module)?;
         ryvex_ir::verify::module(&module).map_err(|e| Error(e.message))?;
+        let module = ryvex_codegen::weak::alone(&module, &|name| self.externals.contains_key(name));
         let mut obj = isa.compile(&module)?;
         // No unwinder knows the code: its unwinding tables are not mapped.
         obj.data.retain(|d| !ryvex_codegen::unwind::is_table(d));
@@ -140,6 +141,11 @@ impl JitBuilder {
         }
         for (d, &at) in obj.data.iter().zip(&data_at) {
             jit.symbols.insert(d.name.clone(), addr(at));
+        }
+        for a in &module.aliases {
+            if let Some(&at) = jit.symbols.get(&a.target) {
+                jit.symbols.insert(a.name.clone(), at + a.offset as usize);
+            }
         }
         for (i, name) in stubs.iter().enumerate() {
             jit.symbols.insert(name.clone(), addr(stub_at + FAR_STUB * i));

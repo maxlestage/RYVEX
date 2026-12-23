@@ -374,20 +374,10 @@ impl Backend for A64 {
     /// of each symbol that another module may define from the global offset
     /// table: an `adrp` and an `ldr` of its entry.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let position = ryvex_codegen::pic::current();
-        let defined: std::collections::HashSet<&str> = module
-            .functions
-            .iter()
-            .map(|f| f.name.as_str())
-            .chain(module.data.iter().map(|d| d.name.as_str()))
-            .collect();
-        let local: std::collections::HashSet<&str> = module
-            .functions
-            .iter()
-            .filter(|f| f.linkage == Linkage::Local)
-            .map(|f| f.name.as_str())
-            .chain(module.data.iter().filter(|d| d.linkage == Linkage::Local).map(|d| d.name.as_str()))
-            .collect();
+        let (defined, local) = (ryvex_codegen::weak::defined(module), ryvex_codegen::weak::local(module));
         let got = |sym: &str| position.through_got(sym, defined.contains(sym), local.contains(sym));
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "aarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
@@ -410,7 +400,7 @@ impl Backend for A64 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(helpers::stack_guard());
         }
-        Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::Aarch64, Os::Linux, functions, data))
     }
 
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {

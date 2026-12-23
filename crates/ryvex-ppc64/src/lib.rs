@@ -330,6 +330,8 @@ fn compile(
 /// module, the descriptors of its functions in ELFv1, then the unwinding
 /// tables of its functions (see [`ryvex_codegen::unwind`]).
 fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
+    let lowered = ryvex_codegen::weak::uses_in_memory(module);
+    let module = &*lowered;
     let signatures = signatures(module);
     let backend = match (arch, abi) {
         (Arch::Ppc64, Abi::Elfv1) => "ppc64-elfv1-linux",
@@ -341,8 +343,7 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
     // a shared library, which the linker does not copy into the program for
     // the relocations of an address by its distance (`stdout`).
     let through = ryvex_codegen::pic::through_got_of(module);
-    let defined: std::collections::HashSet<&str> =
-        module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
+    let defined = ryvex_codegen::weak::defined(module);
     let got = |s: &str| {
         through(s) || abi == Abi::Elfv1 && !defined.contains(s) && ryvex_codegen::threads::atomic_of_name(s).is_none()
     };
@@ -365,7 +366,7 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
         data.extend(descriptors(&mut atomics));
     }
     functions.extend(atomics);
-    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
+    Ok(Object::of(module, arch, ryvex_codegen::Os::Linux, functions, data))
 }
 
 /// The descriptors of ELFv1, one per function, in `.opd`: the address of

@@ -273,6 +273,43 @@ fn ir_sample() {
     check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));
 }
 
+/// WebAssembly has no linker here: the definitions of the module are those
+/// of the program, and a symbol that nothing defines is at the address 0.
+#[test]
+fn weak_symbols_and_other_names() {
+    check(
+        "weak",
+        "extern weak @absent
+export alias @other = @answer
+alias @inside = @words+8
+once data mut @words align 8 = \"\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x00\\x00\\x00\\x00\\x00\\x00\"
+
+weak fn @answer() -> i64 {
+b0:
+  v0:i64 = iconst 40
+  ret v0
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @absent
+  v1:ptr = iconst 0
+  v2:i8 = icmp ne v0, v1
+  br v2, b1, b2
+b1:
+  v3:i64 = call @absent()
+  ret v3
+b2:
+  v4:i64 = call @other()
+  v5:ptr = addr @inside
+  v6:i64 = load v5
+  v7:i64 = add v4, v6
+  ret v7
+}
+",
+    );
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir"));

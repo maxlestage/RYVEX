@@ -28,22 +28,38 @@ pub fn symbol(name: &str) -> String {
     }
 }
 
-/// Whether a symbol of this linkage is local to the module. `linkonce` and
-/// `linkonce_odr` definitions (inline functions, templates, vtables of C++)
-/// are defined by every module that uses them: each keeps its own copy.
-pub fn is_local(l: Linkage) -> bool {
-    matches!(
-        l,
-        Linkage::Private
-            | Linkage::Internal
-            | Linkage::LinkOnce
-            | Linkage::LinkOnceOdr
-            | Linkage::AvailableExternally
-            | Linkage::Appending
-    )
+/// The linkage of a definition in the IR of RYVEX. Only `linkonce_odr`
+/// promises that every module has the same definition: `linkonce`, `weak`
+/// and `common` (the `int x;` of C with `-fcommon`) may be replaced by
+/// another one, and `weak_odr`, an explicit instantiation of a template,
+/// must be kept when the module does not use it. A definition
+/// `available_externally` is that of another module, whose copy here is the
+/// module's own.
+pub fn linkage(l: Linkage) -> ryvex_ir::Linkage {
+    match l {
+        Linkage::External | Linkage::ExternWeak => ryvex_ir::Linkage::Export,
+        Linkage::Private | Linkage::Internal | Linkage::AvailableExternally | Linkage::Appending => {
+            ryvex_ir::Linkage::Local
+        }
+        Linkage::LinkOnceOdr => ryvex_ir::Linkage::Once,
+        Linkage::LinkOnce | Linkage::Weak | Linkage::WeakOdr | Linkage::Common => ryvex_ir::Linkage::Weak,
+    }
 }
 
-/// Resolves the aliases of a module: an alias names its aliasee.
+/// The section a definition names, as the objects of a system write it: the
+/// type and the attributes that follow the name of a section of Mach-O
+/// (`__TEXT,__StaticInit,regular,pure_instructions`) are those RYVEX gives it.
+pub fn section(name: &Option<String>, os: ryvex_codegen::Os) -> Option<String> {
+    let name = name.as_deref()?;
+    if os != ryvex_codegen::Os::Macos {
+        return Some(name.to_string());
+    }
+    let parts: Vec<&str> = name.split(',').take(2).map(str::trim).collect();
+    Some(parts.join(","))
+}
+
+/// The aliases of a module that name the same definition as their aliasee
+/// wherever they are read, which takes their place.
 pub type Aliases = std::collections::HashMap<String, (Ty, Const)>;
 
 /// The offset of `getelementptr source, base, indices` from `base`, with
@@ -174,6 +190,13 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
                     _ => None,
                 }
             }
+            // The address of a symbol is known when the program is linked.
+            ConstExpr::Icmp { cond, a, b } => match (ev(&a.0, &a.1)?, ev(&b.0, &b.1)?) {
+                (Some(CVal::Int(x)), Some(CVal::Int(y))) if matches!(cond.as_str(), "eq" | "ne") => {
+                    Some(CVal::Int(((x == y) == (cond == "eq")) as i128))
+                }
+                _ => None,
+            },
         },
         _ => None,
     })
@@ -209,7 +232,7 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
         .map_err(|_| Error::new(g.line, format!("@{}: an alignment of 4 GiB or more", g.name)))?;
     Ok(Data {
         name: symbol(&g.name),
-        linkage: if is_local(g.linkage) { ryvex_ir::Linkage::Local } else { ryvex_ir::Linkage::Export },
+        linkage: linkage(g.linkage),
         writable: !g.constant,
         align,
         bytes,

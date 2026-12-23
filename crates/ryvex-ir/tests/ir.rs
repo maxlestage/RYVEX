@@ -342,7 +342,7 @@ fn builder_makes_valid_code() {
         inc.push((body, acc2));
     }
     verify::function(&f).unwrap();
-    let m = Module { functions: vec![f], data: vec![] };
+    let m = Module { functions: vec![f], data: vec![], ..Default::default() };
     assert_eq!(interp::run(&m, "sum", &[100], 10_000).unwrap().code, 5050);
 }
 
@@ -998,7 +998,7 @@ fn roundings_of_floats_and_vectors() {
     let want = want_bytes
         .chunks(8)
         .fold(0u64, |h, w| h.wrapping_mul(3).wrapping_add(u64::from_le_bytes(w.try_into().unwrap())));
-    let m = Module { functions: vec![f], data: vec![] };
+    let m = Module { functions: vec![f], data: vec![], ..Default::default() };
     verify::module(&m).unwrap();
     let text = m.to_string();
     for op in ["ffloor", "fceil", "ftrunc", "fnearest", "fround"] {

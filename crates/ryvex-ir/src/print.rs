@@ -6,8 +6,16 @@ use std::fmt::{self, Write};
 impl fmt::Display for Module {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut first = true;
+        for w in &self.weak_refs {
+            writeln!(f, "extern weak {}", sym(w))?;
+            first = false;
+        }
         for d in &self.data {
             write!(f, "{d}")?;
+            first = false;
+        }
+        for a in &self.aliases {
+            write!(f, "{a}")?;
             first = false;
         }
         for func in &self.functions {
@@ -25,6 +33,8 @@ fn linkage(l: Linkage) -> &'static str {
     match l {
         Linkage::Export => "export ",
         Linkage::Local => "",
+        Linkage::Weak => "weak ",
+        Linkage::Once => "once ",
     }
 }
 
@@ -55,6 +65,16 @@ pub fn quote(bytes: &[u8]) -> String {
     }
     s.push('"');
     s
+}
+
+impl fmt::Display for Alias {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}alias {} = {}", linkage(self.linkage), sym(&self.name), sym(&self.target))?;
+        match self.offset {
+            0 => writeln!(f),
+            n => writeln!(f, "+{n}"),
+        }
+    }
 }
 
 impl fmt::Display for Data {
@@ -139,6 +159,9 @@ impl fmt::Display for Function {
         }
         if self.strict_float {
             write!(f, " strictfp")?;
+        }
+        if let Some(s) = &self.section {
+            write!(f, " section {}", quote(s.as_bytes()))?;
         }
         writeln!(f, " {{")?;
         for c in &self.inlined {

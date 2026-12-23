@@ -1898,11 +1898,53 @@ pub struct BlockData {
     pub term: Term,
 }
 
-/// Whether a symbol is seen from other modules.
+/// Whether a symbol is seen from other modules, and what the definitions of
+/// other modules may do to this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Linkage {
+    /// Seen from other modules, and defined by this one alone.
     Export,
+    /// Not seen from other modules, and removed when nothing names it.
     Local,
+    /// A definition that another module may replace (`weak` and `weak_odr`
+    /// of LLVM, `__attribute__((weak))` of C): it is kept, and nothing is
+    /// concluded from it, neither its body, nor its bytes, nor what it does
+    /// with its parameters, for those that run may be another's. The code
+    /// reaches it as it does a symbol of another module.
+    Weak,
+    /// A definition that every module that needs it has, all of them the
+    /// same (`linkonce_odr` of LLVM: the inline functions, the inline
+    /// variables and the templates of C++). One of them stays in the
+    /// program, so its address is the same everywhere, and its writable
+    /// data is that of every module. Its body and its constant data may be
+    /// read, since the one that stays is the same, and it is removed when
+    /// nothing of the module names it: a module that needs it has its own.
+    Once,
+}
+
+impl Linkage {
+    /// Whether the symbol is of this module only.
+    pub fn is_local(self) -> bool {
+        self == Linkage::Local
+    }
+
+    /// Whether what the module holds of the symbol is what the program has:
+    /// its code may be inlined and its constant bytes read. Not that of a
+    /// [`Linkage::Weak`] definition.
+    pub fn is_final(self) -> bool {
+        self != Linkage::Weak
+    }
+
+    /// Whether the symbol is kept when nothing of the module names it.
+    pub fn is_kept(self) -> bool {
+        matches!(self, Linkage::Export | Linkage::Weak)
+    }
+
+    /// Whether the linker takes one of the definitions of several modules,
+    /// instead of refusing the second: a weak symbol of an object file.
+    pub fn is_weak(self) -> bool {
+        matches!(self, Linkage::Weak | Linkage::Once)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1957,6 +1999,11 @@ pub struct Function {
     /// moves one of its operations. `strictfp` after the signature in the
     /// text format; false for most functions.
     pub strict_float: bool,
+    /// The section of an object file the code goes to, when it must be a
+    /// particular one (`section ".init.text"` after the signature in the
+    /// text format). `None` for most functions: `.text`. An executable
+    /// linked by RYVEX places it as any other.
+    pub section: Option<String>,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -2026,6 +2073,7 @@ impl Function {
             inline: Inline::Auto,
             protect: StackProtect::default(),
             strict_float: false,
+            section: None,
             insts: vec![],
             blocks: vec![],
             inlined: vec![],
@@ -2422,10 +2470,33 @@ pub struct Reloc {
     pub form: RelocForm,
 }
 
+/// Another name of a function or of a data object of the module: a symbol
+/// at the same address, or at some bytes into the object. It keeps its
+/// target, and what is written through one name is read through the other.
+///
+/// The target is the definition of this module, whatever another module
+/// defines: the alias of a [`Linkage::Weak`] function is still this one when
+/// a strong definition of another module takes the name of the function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    pub name: String,
+    pub linkage: Linkage,
+    /// The function or the data object, never another alias.
+    pub target: String,
+    /// The bytes from the start of the target; 0 for a function.
+    pub offset: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Module {
     pub functions: Vec<Function>,
     pub data: Vec<Data>,
+    /// The symbols the module names without defining them, that no other
+    /// module may define either (`extern_weak` of LLVM, a declaration of C
+    /// with `__attribute__((weak))`): the address of such a symbol is then
+    /// 0, which the program compares before it uses it.
+    pub weak_refs: Vec<String>,
+    pub aliases: Vec<Alias>,
 }
 
 impl Module {
@@ -2437,9 +2508,39 @@ impl Module {
         self.data.iter().find(|d| d.name == name)
     }
 
-    /// Whether `name` is defined in the module, as a function or as data.
+    pub fn alias(&self, name: &str) -> Option<&Alias> {
+        self.aliases.iter().find(|a| a.name == name)
+    }
+
+    /// The definition of the module a use of `name` reaches: the target of
+    /// an alias that no other module may replace, `name` itself otherwise.
+    /// The bytes from the start of the target come with it.
+    pub fn resolve<'a>(&'a self, name: &'a str) -> (&'a str, u64) {
+        match self.alias(name) {
+            Some(a) if a.linkage.is_final() => (&a.target, a.offset),
+            _ => (name, 0),
+        }
+    }
+
+    /// Whether `name` is defined in the module, as a function, as data or as
+    /// another name of one.
     pub fn defines(&self, name: &str) -> bool {
-        self.function(name).is_some() || self.data_object(name).is_some()
+        self.function(name).is_some() || self.data_object(name).is_some() || self.alias(name).is_some()
+    }
+
+    /// Whether `name` may be a symbol that no module defines, whose address
+    /// is then 0 ([`Module::weak_refs`]).
+    pub fn may_be_absent(&self, name: &str) -> bool {
+        self.weak_refs.iter().any(|w| w == name) && !self.defines(name)
+    }
+
+    /// The names the module defines, each with its linkage: its functions,
+    /// its data, its aliases.
+    pub fn definitions(&self) -> impl Iterator<Item = (&str, Linkage)> {
+        let functions = self.functions.iter().map(|f| (f.name.as_str(), f.linkage));
+        let data = self.data.iter().map(|d| (d.name.as_str(), d.linkage));
+        let aliases = self.aliases.iter().map(|a| (a.name.as_str(), a.linkage));
+        functions.chain(data).chain(aliases)
     }
 }
 

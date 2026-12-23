@@ -49,7 +49,7 @@ fn sum_squares() -> Function {
 
 fn main() -> Result<(), Error> {
     let n: u64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(10);
-    let module = Module { functions: vec![sum_squares()], data: vec![] };
+    let module = Module { functions: vec![sum_squares()], data: vec![], ..Default::default() };
     ryvex_sdk::verify(&module)?;
     println!("as built:\n{module}");
 

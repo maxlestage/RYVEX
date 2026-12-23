@@ -207,7 +207,7 @@ fn narrow(t: Type) -> bool {
 /// module it holds (written by [`crate::resolve`]). `defined` holds the
 /// functions of the module, by name.
 pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Function) -> Result<CompiledFunction> {
-    let exported = f.linkage == Linkage::Export || f.name == "main";
+    let exported = !f.linkage.is_local() || f.name == "main";
     ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "WebAssembly")?;
     if f.stack_args().is_some() {

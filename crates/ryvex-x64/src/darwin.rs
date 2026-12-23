@@ -25,8 +25,13 @@ pub fn compile(module: &Module) -> Result<Object> {
             f.name
         )));
     }
-    let module = ryvex_codegen::darwin::prepare(module)?;
+    let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+    let module = ryvex_codegen::darwin::prepare(&lowered)?;
     let defined = defined_symbols(&module);
+    // The definitions the linker takes one of, whose address is read from
+    // the global offset table: that of another image of the process may be
+    // the one of the program.
+    let shared = ryvex_codegen::weak::shared(&module);
     // The code of each function is kept between builds, with what the
     // unwinder needs of it.
     let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-macos");
@@ -43,7 +48,7 @@ pub fn compile(module: &Module) -> Result<Object> {
                     &|lowered| {
                         for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
                             if let Inst::LeaSym { dst, sym } = inst
-                                && !defined.contains(sym.as_str())
+                                && (!defined.contains(sym.as_str()) || shared.contains(sym.as_str()))
                             {
                                 *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
                             }
@@ -61,7 +66,7 @@ pub fn compile(module: &Module) -> Result<Object> {
     let mut functions = functions;
     functions.extend(crate::helpers::sysv_calls(&module));
     functions.extend(crate::helpers::atomics(&module));
-    Ok(Object { arch: Arch::X86_64, os: Os::Macos, functions, data })
+    Ok(Object::of(&module, Arch::X86_64, Os::Macos, functions, data))
 }
 
 /// Compiles a module that defines `main` into an executable for macOS on

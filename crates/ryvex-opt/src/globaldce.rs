@@ -1,24 +1,33 @@
 //! Removal of the local functions and data objects that nothing exported
 //! reaches.
 //!
-//! Exported symbols are the roots, and the data objects that name their
-//! section (a runtime finds them there); a function reaches the symbols it calls or
+//! Exported symbols are the roots, those another module may replace among
+//! them ([`ryvex_ir::Linkage::Weak`]), and the data objects and the functions that name
+//! their section (a runtime finds them there), but for the functions of a
+//! section of `.text`, which says where the code goes and no more; a function
+//! reaches the symbols it calls or
 //! takes the address of, a data object the symbols whose addresses it holds.
-//! Local symbols that are not reached are removed.
+//! An alias reaches its target, and a name reached that is an alias keeps it.
+//! What is not reached is removed: the local symbols, those of which every
+//! module that needs them has a copy ([`ryvex_ir::Linkage::Once`]), and the names of
+//! symbols that may be absent when nothing names them any more.
 
-use ryvex_ir::{Inst, Linkage, Module};
+use ryvex_ir::{Inst, Module};
 use std::collections::{HashMap, HashSet};
 
 /// Runs the pass on a module. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
+    let found_by_section =
+        |f: &ryvex_ir::Function| f.section.as_deref().is_some_and(|s| s != ".text" && !s.starts_with(".text."));
     let mut live: HashSet<String> = HashSet::new();
     let mut work: Vec<String> = vec![];
     for name in m
         .functions
         .iter()
-        .filter(|f| f.linkage == Linkage::Export)
+        .filter(|f| f.linkage.is_kept() || found_by_section(f))
         .map(|f| &f.name)
-        .chain(m.data.iter().filter(|d| d.linkage == Linkage::Export || d.section.is_some()).map(|d| &d.name))
+        .chain(m.data.iter().filter(|d| d.linkage.is_kept() || d.section.is_some()).map(|d| &d.name))
+        .chain(m.aliases.iter().filter(|a| a.linkage.is_kept()).map(|a| &a.name))
     {
         if live.insert(name.clone()) {
             work.push(name.clone());
@@ -34,6 +43,7 @@ pub fn run(m: &mut Module) -> bool {
     for d in &m.data {
         data.entry(d.name.as_str()).or_insert(d);
     }
+    let aliases: HashMap<&str, &str> = m.aliases.iter().map(|a| (a.name.as_str(), a.target.as_str())).collect();
     while let Some(name) = work.pop() {
         let types: Vec<Option<String>>;
         let mut refs: Vec<&str> = vec![];
@@ -53,6 +63,7 @@ pub fn run(m: &mut Module) -> bool {
         if let Some(d) = data.get(name.as_str()) {
             refs.extend(d.relocs.iter().map(|r| r.symbol.as_str()));
         }
+        refs.extend(aliases.get(name.as_str()));
         for r in refs {
             if !live.contains(r) {
                 live.insert(r.to_string());
@@ -60,8 +71,11 @@ pub fn run(m: &mut Module) -> bool {
             }
         }
     }
-    let (nf, nd) = (m.functions.len(), m.data.len());
-    m.functions.retain(|f| f.linkage == Linkage::Export || live.contains(&f.name));
-    m.data.retain(|d| d.linkage == Linkage::Export || live.contains(&d.name));
-    nf != m.functions.len() || nd != m.data.len()
+    let count = |m: &Module| (m.functions.len(), m.data.len(), m.aliases.len(), m.weak_refs.len());
+    let before = count(m);
+    m.functions.retain(|f| live.contains(&f.name));
+    m.data.retain(|d| live.contains(&d.name));
+    m.aliases.retain(|a| live.contains(&a.name));
+    m.weak_refs.retain(|w| live.contains(w));
+    before != count(m)
 }

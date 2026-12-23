@@ -62,7 +62,7 @@ fn accesses(
     let mask = b.iconst(Type::I64, 0x7f);
     let r = b.bin(BinOp::And, s, mask);
     b.ret(Some(r));
-    Module { functions: vec![main], data: vec![buffer] }
+    Module { functions: vec![main], data: vec![buffer], ..Default::default() }
 }
 
 /// What [`module`] gives on a processor of that byte order.

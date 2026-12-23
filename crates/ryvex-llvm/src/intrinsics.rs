@@ -691,6 +691,8 @@ impl Fx<'_, '_> {
         let d = self.arg1(&args[0])?;
         let x = self.arg1(&args[1])?;
         let n = self.const_arg(&args[2]);
+        // The last argument: whether the accesses are volatile.
+        self.volatile = args.get(3).and_then(|a| self.const_arg(a)) == Some(1);
         if let Some(n) = n.filter(|&n| (0..=INLINE_MEM as i128).contains(&n)) {
             let n = n as u64;
             let aligns = [&args[0], &args[1]].map(|a| a.attrs.align.max(1));
@@ -702,8 +704,10 @@ impl Fx<'_, '_> {
             } else {
                 self.copy_inline(d, x, n, base == "memmove", aligns);
             }
+            self.volatile = false;
             return Ok(());
         }
+        self.volatile = false;
         let len = self.arg1(&args[2])?;
         let len = self.resize(len, self.size_type());
         let x = if base == "memset" { self.resize(x, Type::I32) } else { x };

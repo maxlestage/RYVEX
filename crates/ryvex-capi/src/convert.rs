@@ -93,7 +93,7 @@ pub(crate) const SYSOPS: [SysOp; 6] =
     [SysOp::Write, SysOp::Exit, SysOp::Read, SysOp::Clock, SysOp::Sleep, SysOp::Random];
 
 /// `ryvex_linkage_t`.
-pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];
+pub(crate) const LINKAGES: [Linkage; 4] = [Linkage::Export, Linkage::Local, Linkage::Weak, Linkage::Once];
 
 /// `ryvex_arch_t`: the architectures in their Linux convention, then
 /// big-endian PowerPC64 in the ELFv1 of glibc.

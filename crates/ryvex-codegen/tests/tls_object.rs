@@ -125,6 +125,7 @@ fn object(arch: Arch, high: RelocKind, low: RelocKind) -> Object {
             align: 4,
         }],
         data: vec![data("plain", vec![1; 8]), data("counter", vec![2; 16])],
+        symbols: Default::default(),
     }
 }
 
@@ -289,6 +290,7 @@ fn thread_locals_by_their_sections() {
             align: 16,
         }],
         data: vec![data("plain", vec![0; 4], 0), seven, zero, data("zeros", vec![], 64)],
+        symbols: Default::default(),
     };
     let bytes = write_object(&obj).unwrap();
     let elf = Elf::new(&bytes);
@@ -358,7 +360,14 @@ fn the_relocations_of_each_model() {
             })
             .collect();
         let f = CompiledFunction { name: "f".into(), linkage: Linkage::Local, code: vec![0; 32], relocs, align: 4 };
-        let bytes = write_object(&Object { arch, os: Os::Linux, functions: vec![f], data: vec![] }).unwrap();
+        let bytes = write_object(&Object {
+            arch,
+            os: Os::Linux,
+            functions: vec![f],
+            data: vec![],
+            symbols: Default::default(),
+        })
+        .unwrap();
         let elf = Elf::new(&bytes);
         let got: Vec<(u32, String)> = elf.text_relocs().into_iter().map(|r| (r.1, r.2)).collect();
         let want: Vec<(u32, String)> = kinds

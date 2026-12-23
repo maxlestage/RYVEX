@@ -72,7 +72,7 @@ fn object(arch: Arch) -> (Object, usize) {
     };
     let functions = vec![function("main", main), function("framed", framed)];
     let data = macho_unwind::tables(arch, &functions, &u).unwrap();
-    (Object { arch, os: Os::Macos, functions, data }, length)
+    (Object { arch, os: Os::Macos, functions, data, symbols: Default::default() }, length)
 }
 
 /// What `llvm-dwarfdump --eh-frame` reads in a file.

@@ -362,6 +362,8 @@ impl Backend for Rv32 {
     /// The memory functions of the C library are called with the size of
     /// 32 bits it takes ([`ryvex_codegen::runtime::narrow_sizes`]).
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
         let module = narrowed.as_ref().unwrap_or(module);
         let with = with_helpers(module);
@@ -374,7 +376,7 @@ impl Backend for Rv32 {
             module.functions.iter().map(|f| reuse.plain(f, || compile(f, &got))).collect::<Result<Vec<_>>>()?;
         // The atomic operations it calls.
         functions.extend(atomics::atomics(module));
-        Ok(Object { arch: Arch::Riscv32, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        Ok(Object::of(module, Arch::Riscv32, ryvex_codegen::Os::Linux, functions, module.data.clone()))
     }
 }
 

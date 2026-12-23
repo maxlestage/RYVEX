@@ -31,6 +31,8 @@ use std::collections::{HashMap, HashSet};
 const SHT_PROGBITS: u32 = 1;
 const SHT_INIT_ARRAY: u32 = 14;
 const SHT_FINI_ARRAY: u32 = 15;
+const SHT_PREINIT_ARRAY: u32 = 16;
+const SHT_NOTE: u32 = 7;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
@@ -56,6 +58,16 @@ const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const SHF_INFO_LINK: u64 = 0x40;
 const SHF_LINK_ORDER: u64 = 0x80;
+const SHF_GROUP: u64 = 0x200;
+/// A group of sections, which the linker keeps or leaves out whole.
+const SHT_GROUP: u32 = 17;
+/// The first word of a group of which the linker keeps one among those of
+/// the same signature.
+const GRP_COMDAT: u32 = 1;
+/// The most definitions of an object that have a group of their own: beyond,
+/// the numbers of the sections would not fit in the 16 bits of a symbol, and
+/// they are weak symbols of the common sections.
+const MAX_GROUPS: usize = 16_000;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
 const STV_HIDDEN: u8 = 2;
@@ -736,14 +748,108 @@ fn only_zeros(d: &ryvex_ir::Data) -> bool {
     d.writable && d.bytes.is_empty() && d.zeros > 0
 }
 
-/// A section a data object names ([`ryvex_ir::Data::section`]): the objects
-/// of the same name one after the other.
+/// A section a data object or a function names ([`ryvex_ir::Data::section`],
+/// [`ryvex_ir::Function::section`]): those of the same name one after the
+/// other. Or the section of one definition that every module that needs it
+/// has ([`Linkage::Once`]), alone in a group that has its name, so that the
+/// linker keeps that of one module.
+#[derive(Default)]
 struct NamedSection {
     name: String,
     bytes: Vec<u8>,
+    /// The size of a section of zeros that the file does not hold.
+    zeros: u64,
     writable: bool,
+    code: bool,
     align: u64,
     rela: Vec<u8>,
+    /// The number of its group, from 0.
+    group: Option<usize>,
+    /// The section whose order it follows (`SHF_LINK_ORDER`), 0 for none.
+    follows: u16,
+}
+
+/// The index of the section `name` among `named`, added when it is not
+/// there; one of a group is always a new one, of one definition.
+fn named_section(named: &mut Vec<NamedSection>, name: &str, code: bool, group: Option<usize>) -> usize {
+    let same = |s: &NamedSection| s.group.is_none() && s.code == code && s.name == name;
+    let found = if group.is_none() { named.iter().position(same) } else { None };
+    found.unwrap_or_else(|| {
+        named.push(NamedSection { name: name.into(), code, group, align: 1, ..Default::default() });
+        named.len() - 1
+    })
+}
+
+/// The definitions of an object that each have a group: those that every
+/// module that needs them has, and that have no other name. An alias is a
+/// symbol of the section of its target, and another object may have a group
+/// of the same signature without that name: the linker would then drop the
+/// only definition of it. These stay in the common sections, as weak
+/// symbols, and the copies the linker does not choose stay in the program,
+/// where nothing reaches them.
+pub(crate) fn groups_of(obj: &Object, is_tls: &dyn Fn(&str) -> bool) -> Vec<String> {
+    if elfv1(obj.arch, &obj.data) {
+        // The code and its descriptor are in two sections.
+        return vec![];
+    }
+    let named: HashSet<&str> = obj.symbols.aliases.iter().map(|a| a.target.as_str()).collect();
+    let functions = obj.functions.iter().filter(|f| f.linkage == Linkage::Once).map(|f| f.name.as_str());
+    let data = obj.data.iter().filter(|d| d.linkage == Linkage::Once && !is_tls(&d.name)).map(|d| d.name.as_str());
+    let groups: Vec<String> = functions.chain(data).filter(|n| !named.contains(n)).map(str::to_string).collect();
+    if groups.len() > MAX_GROUPS { vec![] } else { groups }
+}
+
+/// The index of the unwinding tables of ARM cut by the sections of the code:
+/// the entries of the functions of `.text`, and, for each function of
+/// another section, its entry in an object of its own, which follows the
+/// order of that section (the linker sorts the indices by the code they are
+/// about). `None` when all the code is in `.text`.
+fn cut_index(data: &[Data], moved: &HashSet<&str>) -> Option<Vec<Data>> {
+    let is_index = |d: &Data| d.section.as_deref() == Some(crate::unwind::ARM_EXIDX);
+    if moved.is_empty() || !data.iter().any(is_index) {
+        return None;
+    }
+    let mut out = vec![];
+    for d in data {
+        if !is_index(d) {
+            out.push(d.clone());
+            continue;
+        }
+        let mut common = Data { bytes: vec![], relocs: vec![], ..d.clone() };
+        for (i, entry) in d.bytes.chunks(8).enumerate() {
+            let at = 8 * i as u32;
+            let relocs = d.relocs.iter().filter(|r| (at..at + 8).contains(&r.offset));
+            let function = relocs.clone().find(|r| r.offset == at && r.form == ryvex_ir::RelocForm::Prel31);
+            let own = function.filter(|r| moved.contains(r.symbol.as_str()));
+            let mut one = Data { name: format!("{}.{i}", d.name), bytes: vec![], relocs: vec![], ..d.clone() };
+            let to = if own.is_some() { &mut one } else { &mut common };
+            let start = to.bytes.len() as u32;
+            to.relocs.extend(relocs.map(|r| ryvex_ir::Reloc { offset: r.offset - at + start, ..r.clone() }));
+            to.bytes.extend_from_slice(entry);
+            if own.is_some() {
+                out.push(one);
+            }
+        }
+        out.push(common);
+    }
+    Some(out)
+}
+
+/// Whether the linkers define the symbols of [`table_name`] for a section:
+/// its name is one of C.
+fn is_table_section(section: &str) -> bool {
+    !section.starts_with(|c: char| c.is_ascii_digit())
+        && !section.is_empty()
+        && section.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The section a symbol `__start_NAME` (false) or `__stop_NAME` (true) is a
+/// bound of. The linkers define them for the sections whose name is one of
+/// C, so that a program reads as one table what each of its files puts in
+/// the section.
+fn table_name(symbol: &str) -> Option<(&str, bool)> {
+    let start = symbol.strip_prefix("__start_").map(|s| (s, false));
+    start.or_else(|| symbol.strip_prefix("__stop_").map(|s| (s, true)))
 }
 
 /// The relocation that writes an address in a data object.
@@ -792,21 +898,70 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// addresses of symbols the object exports (those of its unwinding tables)
 /// name local symbols at the same place, and the symbols hidden have the
 /// visibility `STV_HIDDEN`.
+///
+/// The definitions the linker takes one of ([`Linkage::is_weak`]) are weak
+/// symbols, and those that every module that needs them has are in groups
+/// ([`groups_of`]). The unwinding tables and the debugging information name
+/// the code of such a function by a local symbol: it is about the code of
+/// this object, whichever the linker chooses.
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
     let arch = obj.arch;
+    // The groups, and the section each function goes to besides `.text`.
+    let tls_names: HashSet<String> = thread_locals
+        .iter()
+        .cloned()
+        .chain(obj.data.iter().filter(|d| crate::tls::is_variable(d)).map(|d| d.name.clone()))
+        .collect();
+    let is_tls = |name: &str| tls_names.contains(name);
+    let groups = groups_of(obj, &is_tls);
+    let group_of: HashMap<&str, usize> = groups.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+    let sections: HashMap<&str, &str> =
+        obj.symbols.sections.iter().map(|(f, s)| (f.as_str(), s.as_str())).filter(|&(_, s)| s != ".text").collect();
+    // The code of a function of ELFv1 has another name than its descriptor.
+    let code_section = |f: &CompiledFunction| {
+        let name = f.name.strip_prefix(".L.").filter(|_| arch == Arch::Ppc64).unwrap_or(&f.name);
+        match (sections.get(name), group_of.get(f.name.as_str())) {
+            (Some(s), group) => Some((s.to_string(), group.copied())),
+            (None, Some(&g)) => Some((format!(".text.{}", f.name), Some(g))),
+            (None, None) => None,
+        }
+    };
+    let cut = if arch == Arch::Armv7 {
+        let moved = obj.functions.iter().filter(|f| code_section(f).is_some()).map(|f| f.name.as_str()).collect();
+        cut_index(&obj.data, &moved)
+    } else {
+        None
+    };
+    let cut = cut.map(|data| Object { data, ..obj.clone() });
+    let obj = cut.as_ref().unwrap_or(obj);
     let enc = Enc::of(arch);
     let position = crate::pic::current();
     let relocatable = position.model.is_relocatable();
     let visibility = |name: &str| if position.hidden.contains(name) { STV_HIDDEN } else { 0 };
-    // Code: the functions one after the other.
+    let func_index: HashMap<&str, usize> =
+        obj.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    // The sections that functions and data name, and those of the groups.
+    let mut named: Vec<NamedSection> = vec![];
+    // Code: the functions one after the other. The index in `named` of the
+    // section of each, `None` for `.text`.
     let mut text = vec![];
     let mut func_at = vec![];
+    let mut func_named: Vec<Option<usize>> = vec![];
     for f in &obj.functions {
         let align = f.align.max(1) as usize;
         let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
-        text.resize(text.len().next_multiple_of(align), pad);
-        func_at.push(text.len() as u64);
-        text.extend_from_slice(&f.code);
+        let own = code_section(f).map(|(name, group)| named_section(&mut named, &name, true, group));
+        let code = match own {
+            Some(k) => {
+                named[k].align = named[k].align.max(align as u64);
+                &mut named[k].bytes
+            }
+            None => &mut text,
+        };
+        code.resize(code.len().next_multiple_of(align), pad);
+        func_at.push(code.len() as u64);
+        code.extend_from_slice(&f.code);
+        func_named.push(own);
     }
     // Data: read-only, writable, and the writable objects that are only
     // zeros, which take no room in the file (`.bss`). The zeros after the
@@ -815,12 +970,6 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut rodata = vec![];
     let mut data = vec![];
     let mut tdata = vec![];
-    let tls_names: HashSet<&str> = thread_locals
-        .iter()
-        .map(String::as_str)
-        .chain(obj.data.iter().filter(|d| crate::tls::is_variable(d)).map(|d| d.name.as_str()))
-        .collect();
-    let is_tls = |name: &str| tls_names.contains(name);
     // The section a thread-local object names, `.tdata` or `.tbss`, is the
     // one of its kind.
     let section_of = |d: &ryvex_ir::Data| d.section.clone().filter(|s| !(is_tls(&d.name) && crate::tls::is_section(s)));
@@ -835,16 +984,25 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     debug_assert_eq!(TDATA, FIXED_SECTIONS);
     let bss_shndx = FIXED_SECTIONS + if has_tls { 2 } else { 0 };
     let tbss_shndx = bss_shndx + has_bss as u16;
-    let first_named = tbss_shndx + has_tbss as u16;
+    let first_group = tbss_shndx + has_tbss as u16;
+    let first_named = first_group + groups.len() as u16;
+    let func_shndx: Vec<u16> = func_named.iter().map(|k| k.map_or(1, |k| first_named + k as u16)).collect();
     let mut bss_len = 0u64;
     let mut tbss_len = 0u64;
     let mut data_at = vec![];
     // The sections that objects name come after `.bss`; the section of each
     // object.
-    let mut named: Vec<NamedSection> = vec![];
     let mut data_shndx = vec![];
     for d in &obj.data {
         let align = data_align_of(arch, d);
+        // Of a group, zeros have a section of their own too.
+        if let Some(&g) = group_of.get(d.name.as_str()).filter(|_| in_bss(d)) {
+            let k = named_section(&mut named, &format!(".bss.{}", d.name), false, Some(g));
+            (named[k].writable, named[k].align, named[k].zeros) = (true, align, d.zeros);
+            data_at.push(0);
+            data_shndx.push(first_named + k as u16);
+            continue;
+        }
         if in_bss(d) {
             bss_len = bss_len.next_multiple_of(align);
             data_at.push(bss_len);
@@ -860,13 +1018,38 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             continue;
         }
         // Addresses the dynamic linker writes, in data that is read-only
-        // once it has: no relocation of text.
-        let relro = relocatable
-            && section_of(d).is_none()
-            && !d.writable
+        // once it has: no relocation of text. The address of a symbol that
+        // may be absent is one everywhere: a shared library may have it.
+        let absolute = |r: &ryvex_ir::Reloc| matches!(r.form, ryvex_ir::RelocForm::Abs64 | ryvex_ir::RelocForm::Abs32);
+        let written = !d.writable
             && !is_tls(&d.name)
-            && d.relocs.iter().any(|r| matches!(r.form, ryvex_ir::RelocForm::Abs64 | ryvex_ir::RelocForm::Abs32));
-        let section = if relro { Some(DATA_REL_RO.to_string()) } else { section_of(d) };
+            && d.relocs.iter().any(|r| absolute(r) && (relocatable || obj.may_be_absent(&r.symbol)));
+        let relro = written && section_of(d).is_none();
+        let group = group_of.get(d.name.as_str()).copied();
+        let section = match group {
+            _ if section_of(d).is_some() => section_of(d),
+            Some(_) if relro => Some(format!("{DATA_REL_RO}.{}", d.name)),
+            Some(_) if d.writable => Some(format!(".data.{}", d.name)),
+            Some(_) => Some(format!(".rodata.{}", d.name)),
+            None => relro.then(|| DATA_REL_RO.to_string()),
+        };
+        // The entry of a function of a section of its own in the index of
+        // the unwinding tables of ARM.
+        let index_of = (d.section.as_deref() == Some(crate::unwind::ARM_EXIDX))
+            .then(|| d.relocs.first().and_then(|r| func_index.get(r.symbol.as_str()).copied()))
+            .flatten()
+            .filter(|&f| func_named[f].is_some());
+        if let Some(f) = index_of {
+            let code = &named[func_named[f].expect("a section of its own")];
+            let (name, group) = (format!("{}{}", crate::unwind::ARM_EXIDX, code.name), code.group);
+            let k = named_section(&mut named, &name, false, group);
+            named[k].follows = func_shndx[f];
+            named[k].align = align;
+            data_shndx.push(first_named + k as u16);
+            data_at.push(named[k].bytes.len() as u64);
+            named[k].bytes.extend_from_slice(&d.bytes);
+            continue;
+        }
         let sec = match &section {
             // The block of a thread is one section: `.tdata`.
             Some(name) if is_tls(&d.name) => {
@@ -876,17 +1059,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 )));
             }
             Some(name) => {
-                let k = named.iter().position(|s| s.name == *name).unwrap_or_else(|| {
-                    named.push(NamedSection {
-                        name: name.clone(),
-                        bytes: vec![],
-                        writable: false,
-                        align: 1,
-                        rela: vec![],
-                    });
-                    named.len() - 1
-                });
-                named[k].writable |= d.writable || relro;
+                let k = named_section(&mut named, name, false, group);
+                named[k].writable |= d.writable || written;
                 named[k].align = named[k].align.max(align);
                 data_shndx.push(first_named + k as u16);
                 &mut named[k].bytes
@@ -922,16 +1096,21 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut index: HashMap<String, usize> = HashMap::new();
     // `kind`: 1 for data, 2 for a function, `STT_TLS` for a thread-local.
     let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, kind: u8| {
-        let info = (if linkage == Linkage::Export { 1 << 4 } else { 0 }) | kind;
-        let other = if linkage == Linkage::Export { visibility(name) } else { 0 };
-        let s = Sym { name: strtab.add(name), info, other, shndx, value, size };
-        if linkage == Linkage::Export { globals.push(s) } else { locals.push(s) }
+        // STB_LOCAL, STB_GLOBAL or STB_WEAK.
+        let bind = match linkage {
+            Linkage::Local => 0,
+            Linkage::Export => 1,
+            Linkage::Weak | Linkage::Once => 2,
+        };
+        let other = if linkage.is_local() { 0 } else { visibility(name) };
+        let s = Sym { name: strtab.add(name), info: bind << 4 | kind, other, shndx, value, size };
+        if linkage.is_local() { locals.push(s) } else { globals.push(s) }
     };
     // Section symbols first, to keep them local. The symbol of a function
     // of Thumb code has the bit of Thumb (see `crate::thumb`).
     for f in obj.functions.iter().enumerate() {
         let (i, f) = f;
-        add(&f.name, f.linkage, 1, func_at[i] | f.is_thumb(arch) as u64, f.code.len() as u64, 2);
+        add(&f.name, f.linkage, func_shndx[i], func_at[i] | f.is_thumb(arch) as u64, f.code.len() as u64, 2);
     }
     // The mapping symbols of ARM: `$t` where the code of a Thumb function
     // starts, `$a` where that of an A32 one does, `$d` where a word of data
@@ -945,13 +1124,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     if arch == Arch::Armv7 {
         for (i, f) in obj.functions.iter().enumerate() {
             let code = if f.is_thumb(arch) { "$t" } else { "$a" };
-            add(code, Linkage::Local, 1, func_at[i], 0, 0);
+            add(code, Linkage::Local, func_shndx[i], func_at[i], 0, 0);
             let mut words: Vec<u32> = f.relocs.iter().filter(|r| r.kind.is_word_in_code()).map(|r| r.offset).collect();
             words.sort_unstable();
             for at in words {
-                add("$d", Linkage::Local, 1, func_at[i] + at as u64, 0, 0);
+                add("$d", Linkage::Local, func_shndx[i], func_at[i] + at as u64, 0, 0);
                 if (at as usize + 4) < f.code.len() {
-                    add(code, Linkage::Local, 1, func_at[i] + at as u64 + 4, 0, 0);
+                    add(code, Linkage::Local, func_shndx[i], func_at[i] + at as u64 + 4, 0, 0);
                 }
             }
         }
@@ -968,6 +1147,22 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         };
         add(&d.name, d.linkage, data_shndx[i], data_at[i], d.size(), kind);
     }
+    // The other names, at the place of their targets: a descriptor of ELFv1
+    // before the code of the same function.
+    for a in &obj.symbols.aliases {
+        if let Some(i) = obj.data.iter().position(|d| d.name == a.target) {
+            let d = &obj.data[i];
+            let kind = if is_tls(&d.name) { STT_TLS } else { 1 + descriptor(arch, d) as u8 };
+            let size = d.size().saturating_sub(a.offset);
+            add(&a.name, a.linkage, data_shndx[i], data_at[i] + a.offset, size, kind);
+        } else if let Some(&i) = func_index.get(a.target.as_str()) {
+            let f = &obj.functions[i];
+            let value = (func_at[i] + a.offset) | f.is_thumb(arch) as u64;
+            add(&a.name, a.linkage, func_shndx[i], value, f.code.len() as u64, 2);
+        } else {
+            return Err(Error(format!("@{}: an alias of @{}, which the object does not define", a.name, a.target)));
+        }
+    }
     // Position-independent code: a local symbol at the place of each
     // exported one that data names by a relative address (the unwinding
     // tables name the code that way), which no other module can take the
@@ -979,7 +1174,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             .iter()
             .enumerate()
             .filter(|(_, f)| f.linkage == Linkage::Export)
-            .map(|(i, f)| (f.name.as_str(), (1, func_at[i])))
+            .map(|(i, f)| (f.name.as_str(), (func_shndx[i], func_at[i])))
             .chain(
                 obj.data
                     .iter()
@@ -1002,23 +1197,26 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     // The unwinding tables and the debugging information name the code of
     // a Thumb function, not the function to call: through a local symbol
     // at its place that is not a function, as assemblers name the section,
-    // so that the linker adds no bit of Thumb to those addresses.
-    let thumb_code: HashMap<&str, u64> = obj
+    // so that the linker adds no bit of Thumb to those addresses. The same
+    // for a function the linker may take from another object, whose symbol
+    // is then that of other code.
+    let own_code: HashMap<&str, (u16, u64)> = obj
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.is_thumb(arch))
-        .map(|(i, f)| (f.name.as_str(), func_at[i]))
+        .filter(|(_, f)| f.is_thumb(arch) || f.linkage.is_weak())
+        .map(|(i, f)| (f.name.as_str(), (func_shndx[i], func_at[i])))
         .collect();
     let names_code = |d: &ryvex_ir::Data, r: &ryvex_ir::Reloc| {
-        thumb_code.contains_key(r.symbol.as_str())
+        own_code.contains_key(r.symbol.as_str())
             && (crate::unwind::is_table(d) || d.section.as_deref().is_some_and(|s| s.starts_with(".debug_")))
     };
     for d in &obj.data {
         for r in d.relocs.iter().filter(|r| names_code(d, r)) {
             if !local_alias.contains_key(&r.symbol) {
                 let name = format!(".L{}$local", r.symbol);
-                add(&name, Linkage::Local, 1, thumb_code[r.symbol.as_str()], 0, 0);
+                let (shndx, value) = own_code[r.symbol.as_str()];
+                add(&name, Linkage::Local, shndx, value, 0, 0);
                 local_alias.insert(r.symbol.clone(), name);
             }
         }
@@ -1031,7 +1229,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             if r.kind.names_auipc() && !pcrel_labels.contains_key(&(i, r.addend as u32)) {
                 let at = r.addend as u32;
                 let name = format!(".Lpcrel_{i}_{at}");
-                add(&name, Linkage::Local, 1, func_at[i] + at as u64, 0, 0);
+                add(&name, Linkage::Local, func_shndx[i], func_at[i] + at as u64, 0, 0);
                 pcrel_labels.insert((i, at), name);
             }
         }
@@ -1045,6 +1243,10 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         .iter()
         .map(|f| (f.name.as_str(), true))
         .chain(obj.data.iter().map(|d| (d.name.as_str(), false)))
+        .chain(obj.symbols.aliases.iter().map(|a| {
+            // The descriptor of a function of ELFv1 is data here.
+            (a.name.as_str(), func_index.contains_key(a.target.as_str()))
+        }))
         .collect();
     let called: HashSet<&str> = obj
         .functions
@@ -1082,7 +1284,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     for u in &undefined {
         let kind = if is_tls(u) || tls_reached.contains(u.as_str()) { STT_TLS } else { 0 };
         let other = visibility(u);
-        globals.push(Sym { name: strtab.add(u), info: 1 << 4 | kind, other, shndx: 0, value: 0, size: 0 });
+        let bind = if obj.may_be_absent(u) { 2 } else { 1 };
+        globals.push(Sym { name: strtab.add(u), info: bind << 4 | kind, other, shndx: 0, value: 0, size: 0 });
     }
     let first_global = locals.len() as u32 + 1;
     let all: Vec<Sym> = locals.into_iter().chain(globals).collect();
@@ -1137,10 +1340,17 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     };
     let mut rela_text = vec![];
     for (i, f) in obj.functions.iter().enumerate() {
+        let (rela_text, text) = match func_named[i] {
+            Some(k) => {
+                let s = &mut named[k];
+                (&mut s.rela, &mut s.bytes)
+            }
+            None => (&mut rela_text, &mut text),
+        };
         for r in &f.relocs {
             let at = func_at[i] + r.offset as u64;
             if r.kind.names_auipc() {
-                rela(&mut rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
+                rela(rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
                 continue;
             }
             // The 16 bits of a PowerPC instruction a linker fills are the
@@ -1157,9 +1367,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             let at = if tprel { at + 2 } else { at };
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
-            rela(&mut rela_text, at, r.kind, &r.symbol, addend)?;
+            rela(rela_text, at, r.kind, &r.symbol, addend)?;
             if implicit_addends(arch) {
-                implicit_addend(&mut text, at as usize, r.kind, addend);
+                implicit_addend(text, at as usize, r.kind, addend);
             }
         }
     }
@@ -1249,16 +1459,49 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         tbss.nobits = tbss_len;
         sections.push(tbss);
     }
-    // The named sections, then the relocations of those that have some.
-    let relas: Vec<(String, u32, Vec<u8>)> = named
+    // The named sections, then the relocations of those that have some,
+    // their groups before them.
+    let relas: Vec<(String, u32, Vec<u8>, Option<usize>)> = named
         .iter_mut()
         .enumerate()
         .filter(|(_, s)| !s.rela.is_empty())
-        .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela)))
+        .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela), s.group))
         .collect();
+    let mut members: Vec<Vec<u32>> = vec![vec![GRP_COMDAT]; groups.len()];
+    let first_rela = first_named as u32 + named.len() as u32;
+    let own = named.iter().enumerate().map(|(k, s)| (s.group, first_named as u32 + k as u32));
+    for (group, shndx) in own.chain(relas.iter().enumerate().map(|(k, r)| (r.3, first_rela + k as u32))) {
+        if let Some(g) = group {
+            members[g].push(shndx);
+        }
+    }
+    for (g, words) in groups.iter().zip(&members) {
+        let bytes = words.iter().flat_map(|&w| enc.u32(w)).collect();
+        let mut s = Section::new(".group", SHT_GROUP, 0, bytes, 4);
+        s.link = 4;
+        s.info = index[g] as u32;
+        s.entsize = 4;
+        sections.push(s);
+    }
+    debug_assert_eq!(sections.len() + 1, first_named as usize);
     for s in named {
         // The debugging information is not loaded with the program.
         let flags = if s.name.starts_with(".debug_") { 0 } else { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } };
+        let flags = flags | if s.code { SHF_EXECINSTR } else { 0 } | if s.group.is_some() { SHF_GROUP } else { 0 };
+        if s.zeros > 0 {
+            let mut bss = Section::new(&s.name, SHT_NOBITS, flags, vec![], s.align);
+            bss.nobits = s.zeros;
+            sections.push(bss);
+            continue;
+        }
+        if s.follows != 0 {
+            // The entries of the unwinding tables of ARM of one section of
+            // code, as those of `.text` below.
+            let mut exidx = Section::new(&s.name, SHT_ARM_EXIDX, flags | SHF_LINK_ORDER, s.bytes, s.align);
+            exidx.link = s.follows as u32;
+            sections.push(exidx);
+            continue;
+        }
         if arch == Arch::Armv7 && s.name == ARM_ATTRIBUTES {
             sections.push(Section::new(&s.name, SHT_ARM_ATTRIBUTES, 0, s.bytes, 1));
             continue;
@@ -1277,12 +1520,16 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let kind = match structors_of_section(&s.name) {
             Some((false, _)) => SHT_INIT_ARRAY,
             Some((true, _)) => SHT_FINI_ARRAY,
+            None if s.name == ".preinit_array" => SHT_PREINIT_ARRAY,
+            None if s.name.starts_with(".note") => SHT_NOTE,
             None => SHT_PROGBITS,
         };
         sections.push(Section::new(&s.name, kind, flags, s.bytes, s.align));
     }
-    for (name, target, bytes) in relas {
-        sections.push(reloc_section(arch, &name, target, bytes));
+    for (name, target, bytes, group) in relas {
+        let mut s = reloc_section(arch, &name, target, bytes);
+        s.flags |= if group.is_some() { SHF_GROUP } else { 0 };
+        sections.push(s);
     }
     write_elf(1, arch, osabi(obj.os), 0, &[], &[], &sections)
 }
@@ -1624,14 +1871,91 @@ fn data_align_of(arch: Arch, d: &Data) -> u64 {
     (d.align.max(1) as u64).max(least_data_align(arch))
 }
 
+/// The symbols of the objects of an executable, each with the definition
+/// that has it in the program and the bytes from its start.
+struct Names<'a> {
+    /// Those that all the objects see.
+    global: HashMap<&'a str, (crate::linkopt::Def, u64)>,
+    /// Those of one object, by its number.
+    local: HashMap<(usize, &'a str), (crate::linkopt::Def, u64)>,
+}
+
+impl<'a> Names<'a> {
+    /// One definition is kept of each symbol that all see: the strong one
+    /// ([`Linkage::Export`]), of which there is one, else the first of the
+    /// weak ones, in the order of the objects. The functions of the first
+    /// object are seen by the others, when nothing else has the name: it is
+    /// the startup code.
+    fn of(objs: &'a [Object], funcs: &[(usize, &'a CompiledFunction)], datas: &[(usize, &'a Data)]) -> Result<Self> {
+        use crate::linkopt::Def;
+        let mut names = Names { global: HashMap::new(), local: HashMap::new() };
+        // What each name was taken by: a local function of the first object,
+        // a weak definition, a strong one.
+        let mut rank: HashMap<&str, u8> = HashMap::new();
+        // Where the target of an alias is, by its object and its name.
+        let mut own: HashMap<(usize, &str), Def> = HashMap::new();
+        let mut add = |oi: usize, name: &'a str, linkage: Linkage, at: (Def, u64), function: bool| -> Result<()> {
+            let new = match linkage {
+                Linkage::Local => {
+                    names.local.insert((oi, name), at);
+                    if oi != 0 || !function {
+                        return Ok(());
+                    }
+                    1
+                }
+                Linkage::Weak | Linkage::Once => 2,
+                Linkage::Export => 3,
+            };
+            let old = rank.get(name).copied().unwrap_or(0);
+            if old == 3 && new == 3 {
+                return Err(Error(format!("{name} is defined twice")));
+            }
+            if new > old {
+                rank.insert(name, new);
+                names.global.insert(name, at);
+            }
+            Ok(())
+        };
+        for (i, &(oi, f)) in funcs.iter().enumerate() {
+            own.insert((oi, &f.name), Def::Func(i));
+            add(oi, &f.name, f.linkage, (Def::Func(i), 0), true)?;
+        }
+        for (i, &(oi, d)) in datas.iter().enumerate() {
+            own.insert((oi, &d.name), Def::Data(i));
+            add(oi, &d.name, d.linkage, (Def::Data(i), 0), false)?;
+        }
+        for (oi, o) in objs.iter().enumerate() {
+            for a in &o.symbols.aliases {
+                let Some(&def) = own.get(&(oi, a.target.as_str())) else {
+                    return Err(Error(format!("@{}: an alias of @{}, not defined with it", a.name, a.target)));
+                };
+                add(oi, &a.name, a.linkage, (def, a.offset), matches!(def, Def::Func(_)))?;
+            }
+        }
+        Ok(names)
+    }
+
+    /// What `name` is for the object `oi`.
+    fn find(&self, oi: usize, name: &str) -> Option<(crate::linkopt::Def, u64)> {
+        self.local.get(&(oi, name)).or_else(|| self.global.get(name)).copied()
+    }
+}
+
 /// Links objects into a static executable that starts at `entry`.
+///
+/// Of a symbol several objects define, the strong definition is taken, else
+/// the first of the weak ones ([`Linkage::is_weak`]); the others stay in the
+/// executable where nothing reaches them, unless dead code is left out
+/// ([`crate::linkopt`]). A symbol that may be absent
+/// ([`crate::Symbols::weak_refs`]) and that no object defines is at 0.
 ///
 /// The executable has no unwinder, so the unwinding tables of the objects
 /// ([`crate::unwind`]) are left out. The addresses of the constructors and
 /// destructors of the objects ([`startup_array`]) are put together, sorted
 /// as GNU ld sorts them, at the end of the read-only data, between the
 /// symbols the startup code reads them from (`__init_array_start` and the
-/// others, [`StartupArray::bounds`]), which the linker defines for every
+/// others, [`StartupArray::bounds`]) and those of the sections whose name is
+/// one of C (`__start_NAME`, `__stop_NAME`), which the linker defines for every
 /// executable, as GNU ld does, if no object does: an entry that calls them
 /// is the startup code of the program ([`crate::runtime::add_startup`]).
 /// When options of [`crate::linkopt`] are installed on this thread, the
@@ -1671,6 +1995,7 @@ pub fn link_executable_with(
                     _ => d.clone(),
                 })
                 .collect(),
+            symbols: o.symbols.clone(),
         })
         .collect();
     let objs = &kept[..];
@@ -1700,38 +2025,26 @@ pub fn link_executable_with(
     let array_of = |i: usize| datas[i].1.section.as_deref().and_then(startup_array);
     let mut arrays: Vec<usize> = (0..datas.len()).filter(|&i| array_of(i).is_some()).collect();
     arrays.sort_by_key(|&i| array_of(i).map(|(array, place, _)| (array, place)));
-    let read_only: Vec<usize> = (0..datas.len()).filter(|&i| !datas[i].1.writable && array_of(i).is_none()).collect();
-    let mut writable: Vec<usize> = (0..datas.len()).filter(|&i| datas[i].1.writable && array_of(i).is_none()).collect();
+    // The data that name a section whose name is one of C, one section after
+    // the other: the program finds the pieces of a section between two
+    // symbols ([`table_name`]). Those of a section are writable if one is.
+    let table_of = |i: usize| datas[i].1.section.as_deref().filter(|s| is_table_section(s));
+    let written: HashSet<&str> = (0..datas.len()).filter(|&i| datas[i].1.writable).filter_map(table_of).collect();
+    let is_written = |i: usize| datas[i].1.writable || table_of(i).is_some_and(|s| written.contains(s));
+    let mut read_only: Vec<usize> = (0..datas.len()).filter(|&i| !is_written(i) && array_of(i).is_none()).collect();
+    read_only.sort_by_key(|&i| table_of(i));
+    let mut writable: Vec<usize> = (0..datas.len()).filter(|&i| is_written(i) && array_of(i).is_none()).collect();
     writable.sort_by_key(|&i| {
         let d = datas[i].1;
         match (d.zeros, d.bytes.is_empty()) {
-            (0, _) => (0, 0),
-            (z, false) => (1, z),
-            (_, true) => (2, 0),
+            _ if table_of(i).is_some() => (0, 0, table_of(i)),
+            (0, _) => (1, 0, None),
+            (z, false) => (2, z, None),
+            (_, true) => (3, 0, None),
         }
     });
-    // The names: `OBJECT:NAME` for every definition, `NAME` for the
-    // exported ones and the functions of the first object.
-    let mut names: HashMap<String, Def> = HashMap::new();
-    for (i, &(oi, f)) in funcs.iter().enumerate() {
-        if (f.linkage == Linkage::Export || oi == 0)
-            && names.insert(f.name.clone(), Def::Func(i)).is_some()
-            && f.linkage == Linkage::Export
-        {
-            return Err(Error(format!("{} is defined twice", f.name)));
-        }
-        names.insert(format!("{oi}:{}", f.name), Def::Func(i));
-    }
-    for &i in read_only.iter().chain(&writable).chain(&arrays) {
-        let (oi, d) = datas[i];
-        names.insert(format!("{oi}:{}", d.name), Def::Data(i));
-        if d.linkage == Linkage::Export {
-            names.insert(d.name.clone(), Def::Data(i));
-        }
-    }
-    let resolve = |oi: usize, name: &str| -> Option<Def> {
-        names.get(&format!("{oi}:{name}")).or_else(|| names.get(name)).copied()
-    };
+    let names = Names::of(objs, &funcs, &datas)?;
+    let resolve = |oi: usize, name: &str| names.find(oi, name).map(|(def, _)| def);
     let entry_def = resolve(0, entry).ok_or_else(|| Error(format!("undefined symbol: {entry}")))?;
     let (plan, mut report) = match options {
         Some(options) => {
@@ -1848,8 +2161,24 @@ pub fn link_executable_with(
         Def::Func(i) => plan.home[i].map(|h| func_addr[h] | thumb(h)),
         Def::Data(i) => plan.data[i].then_some(data_addr[i]),
     };
+    // Where the pieces of each section of [`table_name`] start and end.
+    let mut tables: HashMap<&str, (u64, u64)> = HashMap::new();
+    for i in (0..datas.len()).filter(|&i| plan.data[i]) {
+        if let Some(s) = table_of(i) {
+            let (from, to) = (data_addr[i], data_addr[i] + datas[i].1.size());
+            let t = tables.entry(s).or_insert((from, to));
+            *t = (t.0.min(from), t.1.max(to));
+        }
+    }
+    let table = |name: &str| {
+        let (section, end) = table_name(name)?;
+        tables.get(section).map(|t| if end { t.1 } else { t.0 })
+    };
     let resolve = |oi: usize, name: &str| -> Result<u64> {
-        resolve(oi, name).and_then(address).or_else(|| bounds.get(name).copied()).ok_or_else(|| {
+        let found = names.find(oi, name).and_then(|(def, offset)| Some(address(def)? + offset));
+        // A symbol that may be absent, and is: its address is 0.
+        let absent = || objs[oi].may_be_absent(name).then_some(0);
+        found.or_else(|| bounds.get(name).copied()).or_else(|| table(name)).or_else(absent).ok_or_else(|| {
             if crate::threads::is_helper(name) {
                 crate::threads::unsupported(name, arch.name())
             } else {
@@ -1874,6 +2203,12 @@ pub fn link_executable_with(
             } else {
                 resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64)
             };
+            // The call of a symbol that nothing defines, which the program
+            // tests first and never makes: 0 may be out of its reach, the
+            // call itself is not.
+            let nothing =
+                crate::linkopt::is_call(r.kind) && objs[oi].may_be_absent(&r.symbol) && resolve(oi, &r.symbol)? == 0;
+            let target = if nothing { place } else { target };
             apply_in(order, r.kind, &mut text, at + r.offset as usize, place, target)?;
         }
     }
@@ -1946,10 +2281,21 @@ pub fn link_executable_with(
             size: d.size(),
         });
     }
+    // The other names of those.
+    for (oi, a) in objs.iter().enumerate().flat_map(|(oi, o)| o.symbols.aliases.iter().map(move |a| (oi, a))) {
+        let Some((def, offset)) = names.find(oi, &a.name) else { continue };
+        let Some(value) = address(def) else { continue };
+        let (kind, shndx, size) = match def {
+            Def::Func(i) => (2, 1, funcs[i].1.code.len() as u64),
+            Def::Data(i) => (1, if value >= rw_base { 3 } else { 2 }, datas[i].1.size() - offset),
+        };
+        let value = value + offset;
+        syms.push(Sym { name: strtab.add(&a.name), info: (1 << 4) | kind, other: 0, shndx, value, size });
+    }
     // The bounds of the arrays the linker defined, hidden as GNU ld makes
     // them.
     let mut defined_bounds: Vec<(&str, u64)> =
-        bounds.iter().filter(|(name, _)| !names.contains_key(**name)).map(|(&n, &a)| (n, a)).collect();
+        bounds.iter().filter(|(name, _)| names.find(0, name).is_none()).map(|(&n, &a)| (n, a)).collect();
     defined_bounds.sort();
     for (name, value) in defined_bounds {
         syms.push(Sym { name: strtab.add(name), info: 1 << 4, other: STV_HIDDEN, shndx: 2, value, size: 0 });
@@ -2096,7 +2442,7 @@ mod tests {
     #[test]
     fn the_system_in_the_header() {
         for (os, want) in [(crate::Os::Linux, 0), (crate::Os::Freebsd(15), 9), (crate::Os::Freebsd(0), 9)] {
-            let obj = Object { arch: Arch::Aarch64, os, functions: vec![], data: vec![] };
+            let obj = Object { arch: Arch::Aarch64, os, functions: vec![], data: vec![], symbols: Default::default() };
             let bytes = write_object(&obj).unwrap();
             assert_eq!(bytes[7], want, "{os:?}");
             assert_eq!(osabi(os), want);
@@ -2139,6 +2485,7 @@ mod tests {
                 section: None,
                 relocs: vec![],
             }],
+            symbols: Default::default(),
         };
         let got = text_relocs(&write_object(&obj).unwrap());
         let want = [
@@ -2202,7 +2549,13 @@ mod tests {
                 align: 16,
             };
             let aligns: HashMap<String, u64> = objects.iter().map(|d| (d.name.clone(), d.align as u64)).collect();
-            let obj = Object { arch, os: crate::Os::Linux, functions: vec![start], data: objects };
+            let obj = Object {
+                arch,
+                os: crate::Os::Linux,
+                functions: vec![start],
+                data: objects,
+                symbols: Default::default(),
+            };
             let exe = link_executable(&[obj], "_start").unwrap();
             let (symtab, strtab) = (section_of(&exe, ".symtab"), section_of(&exe, ".strtab"));
             let (w, order) = (wide(arch), arch.byte_order());
@@ -2254,6 +2607,7 @@ mod tests {
                         ],
                     ),
                 ],
+                symbols: Default::default(),
             };
             let bytes = write_object(&obj).unwrap();
             assert!(bytes.len() < 4096, "{}: {} bytes", arch.name(), bytes.len());
@@ -2272,6 +2626,7 @@ mod tests {
             os: crate::Os::Linux,
             functions: vec![],
             data: vec![data("mixed", true, b"abc", 1 << 32, vec![])],
+            symbols: Default::default(),
         };
         assert!(write_object(&obj).unwrap_err().0.contains("do not fit in an object file"));
     }
@@ -2298,6 +2653,7 @@ mod tests {
                 named("words", "swift5_reflstr", false, vec![]),
                 named("counters", "my_counters", true, vec![]),
             ],
+            symbols: Default::default(),
         };
         let bytes = write_object(&obj).unwrap();
         // Type 1 is SHT_PROGBITS, 4 SHT_RELA.
@@ -2350,6 +2706,7 @@ mod tests {
                 address("c", structor_section(false, crate::coff::DEFAULT_PRIORITY)),
                 address("d", structor_section(true, 300)),
             ],
+            symbols: Default::default(),
         };
         let bytes = write_object(&obj).unwrap();
         // Type 14 is SHT_INIT_ARRAY, 15 SHT_FINI_ARRAY: one section of each
@@ -2368,7 +2725,13 @@ mod tests {
         ctors.relocs.push(Reloc { offset: 8, symbol: "m".into(), addend: 0, form: RelocForm::Abs64 });
         ctors.relocs[0].symbol = "l".into();
         obj.data.push(ctors);
-        let mut second = Object { arch: Arch::X86_64, os: crate::Os::Linux, functions: vec![], data: vec![] };
+        let mut second = Object {
+            arch: Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: vec![],
+            data: vec![],
+            symbols: Default::default(),
+        };
         second.data.push(address("a", structor_section(false, 50)));
         second.data[0].relocs[0].symbol = "k".into();
         second.data.push(address("b", ".ctors.65434".into()));
@@ -2463,7 +2826,7 @@ mod tests {
         };
         let functions = vec![f("f"), f("g"), f("h")];
         let data = crate::unwind::tables(Arch::Armv7, &functions, &[u.clone(), saving.clone(), saving]).unwrap();
-        let obj = Object { arch: Arch::Armv7, os: crate::Os::Linux, functions, data };
+        let obj = Object { arch: Arch::Armv7, os: crate::Os::Linux, functions, data, symbols: Default::default() };
         let bytes = write_object(&obj).unwrap();
         let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());

@@ -107,3 +107,59 @@ b3:
     let f: extern "C" fn(i64) -> i64 = unsafe { jit.get("sum_squares") }.unwrap();
     assert_eq!(f(10), 385);
 }
+
+/// Weak and shared definitions are the module's own, another name is its
+/// target, and a symbol that nothing gives has the address 0.
+#[test]
+fn weak_symbols_and_other_names() {
+    if !runs_here() {
+        return;
+    }
+    let text = r#"
+extern weak @square
+extern weak @given
+export alias @other = @answer
+export alias @inside = @words+8
+export data mut @words align 8 = "\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
+
+weak fn @answer() -> i64 {
+b0:
+  v0:i64 = iconst 40
+  ret v0
+}
+once fn @two() -> i64 {
+b0:
+  v0:ptr = addr @inside
+  v1:i64 = load v0
+  ret v1
+}
+export fn @sum() -> i64 {
+b0:
+  v0:ptr = addr @square
+  v1:ptr = iconst 0
+  v2:i8 = icmp ne v0, v1
+  v3:i64 = call @other()
+  v4:i64 = call @two()
+  v5:i64 = add v3, v4
+  br v2, b1, b2
+b1:
+  v6:i64 = call @square(v5)
+  ret v6
+b2:
+  ret v5
+}
+"#;
+    let m = parse::module(text).unwrap();
+    ryvex_ir::verify::module(&m).unwrap();
+    let alone = Jit::new(&m).unwrap();
+    // SAFETY: the signatures match the IR.
+    let sum: extern "C" fn() -> i64 = unsafe { alone.get("sum") }.unwrap();
+    assert_eq!(sum(), 42);
+    let other: extern "C" fn() -> i64 = unsafe { alone.get("other") }.unwrap();
+    assert_eq!(other(), 40);
+    let given =
+        JitBuilder::new().define("square", host_square as extern "C" fn(i64) -> i64 as usize).compile(&m).unwrap();
+    // SAFETY: as above.
+    let sum: extern "C" fn() -> i64 = unsafe { given.get("sum") }.unwrap();
+    assert_eq!(sum(), 42 * 42);
+}

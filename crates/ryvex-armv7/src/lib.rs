@@ -705,6 +705,8 @@ fn divides_32(f: &Function) -> bool {
 /// come the unwinding tables of its functions (see
 /// [`ryvex_codegen::unwind`]). `soft`: the convention of soft float.
 fn compile_module(module: &Module, soft: bool) -> Result<Object> {
+    let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+    let module = &*lowered;
     let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
     let module = narrowed.as_ref().unwrap_or(module);
     let with = with_helpers(module);
@@ -734,7 +736,7 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
     data.push(attributes(soft));
-    Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
+    Ok(Object::of(module, Arch::Armv7, ryvex_codegen::Os::Linux, functions, data))
 }
 
 /// The build attributes of the objects (`.ARM.attributes`), those clang

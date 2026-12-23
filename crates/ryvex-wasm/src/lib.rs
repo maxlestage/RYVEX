@@ -338,6 +338,16 @@ fn prepare(m: &Module) -> Result<Module> {
     let mut module = m.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
     ryvex_ir::verify::module(&module)?;
+    // Nothing links the module with others: its definitions are those of
+    // the program, and what may be absent is, but for what the host gives.
+    let mut module = ryvex_codegen::weak::alone(&module, &|_| false).into_owned();
+    // The host calls a function exported under another name too: it is not
+    // one of this module alone.
+    for a in module.aliases.iter().filter(|a| a.linkage.is_kept()) {
+        if let Some(f) = module.functions.iter_mut().find(|f| f.name == a.target && f.linkage.is_local()) {
+            f.linkage = Linkage::Once;
+        }
+    }
     for f in &mut module.functions {
         if let std::borrow::Cow::Owned(g) = ryvex_codegen::prepare::without_vectors(f)? {
             *f = g;
@@ -487,7 +497,7 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
     };
     let import_types: Vec<u32> = cx.imports.clone().into_iter().map(|i| cx.type_index(i.ty)).collect();
     let mut func_types: Vec<u32> = m.functions.iter().map(|f| cx.type_index(signature(f))).collect();
-    let exported = |f: &Function| f.linkage == Linkage::Export || f.name == "main";
+    let exported = |f: &Function| f.linkage.is_kept() || f.name == "main";
     let mut bodies = bodies.iter().map(|b| resolve(&mut cx, b)).collect::<Result<Vec<_>>>()?;
     // The functions the table holds for those with several results, after
     // the functions of the module; the table entry of each function.
@@ -602,6 +612,13 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
     for (i, f) in m.functions.iter().enumerate() {
         if exported(f) && !exports.iter().any(|e| e.0 == f.name) {
             exports.push((&f.name, 0, nimports + i as u32));
+        }
+    }
+    for a in m.aliases.iter().filter(|a| a.linkage.is_kept()) {
+        if let Some(&index) = cx.functions.get(a.target.as_str())
+            && !exports.iter().any(|e| e.0 == a.name)
+        {
+            exports.push((&a.name, 0, index));
         }
     }
     let mut s = vec![];

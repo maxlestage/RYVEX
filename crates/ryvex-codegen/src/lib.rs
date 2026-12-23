@@ -72,10 +72,11 @@ pub mod thumb;
 pub mod tls;
 pub mod unaligned;
 pub mod unwind;
+pub mod weak;
 pub mod windows;
 pub mod x87;
 
-use ryvex_ir::{Addressing, ByteOrder, Data, DataLayout, Linkage, Selects};
+use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1181,9 +1182,60 @@ pub struct Object {
     pub os: Os,
     pub functions: Vec<CompiledFunction>,
     pub data: Vec<Data>,
+    /// What the module says of its symbols besides.
+    pub symbols: Symbols,
+}
+
+/// What a module says of its symbols besides their code and their data: most
+/// say nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Symbols {
+    /// The symbols the object names that no other may define
+    /// ([`ryvex_ir::Module::weak_refs`]).
+    pub weak_refs: Vec<String>,
+    /// The other names of its functions and of its data.
+    pub aliases: Vec<Alias>,
+    /// The section of each function that names one
+    /// ([`ryvex_ir::Function::section`]).
+    pub sections: Vec<(String, String)>,
+}
+
+impl Symbols {
+    /// Those of a module.
+    pub fn of(module: &ryvex_ir::Module) -> Symbols {
+        Symbols {
+            weak_refs: module.weak_refs.clone(),
+            aliases: module.aliases.clone(),
+            sections: module.functions.iter().filter_map(|f| Some((f.name.clone(), f.section.clone()?))).collect(),
+        }
+    }
 }
 
 impl Object {
+    /// The object of a module, once compiled: its code and its data as the
+    /// backend gives them, its weak symbols and its aliases.
+    pub fn of(
+        module: &ryvex_ir::Module,
+        arch: Arch,
+        os: Os,
+        functions: Vec<CompiledFunction>,
+        data: Vec<Data>,
+    ) -> Object {
+        Object { arch, os, functions, data, symbols: Symbols::of(module) }
+    }
+
+    /// Whether `name` is defined in the object, in one way or another.
+    pub fn defines(&self, name: &str) -> bool {
+        self.functions.iter().any(|f| f.name == name)
+            || self.data.iter().any(|d| d.name == name)
+            || self.symbols.aliases.iter().any(|a| a.name == name)
+    }
+
+    /// Whether `name` is a symbol that nothing may define.
+    pub fn may_be_absent(&self, name: &str) -> bool {
+        self.symbols.weak_refs.iter().any(|w| w == name)
+    }
+
     pub fn code_size(&self) -> usize {
         self.functions.iter().map(|f| f.code.len()).sum()
     }

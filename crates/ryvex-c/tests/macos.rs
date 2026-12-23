@@ -137,7 +137,7 @@ fn import_clang(file: &[u8]) -> Object {
         let linkage = if s.is_external() { Linkage::Export } else { Linkage::Local };
         functions.push(CompiledFunction { name, linkage, code, relocs, align: 4 });
     }
-    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![] }
+    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![], symbols: Default::default() }
 }
 
 /// An object of RYVEX for macOS without its reads of the global offset

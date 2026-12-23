@@ -820,6 +820,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // What the code generation for macOS is told about the calls of a module
     // of LLVM IR.
     let mut variadic = vec![];
+    // The symbols LLVM IR says are hidden.
+    let mut hidden = vec![];
     if arch != ryvex_codegen::Arch::Wasm32 {
         refuse_import(file, arch)?;
     }
@@ -840,6 +842,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     } else if is_llvm(file) {
         let imported = read_llvm(file, target)?;
         variadic = imported.variadic;
+        hidden = imported.hidden;
         if cpu_options.is_empty() {
             cpu = imported.cpu;
         }
@@ -861,6 +864,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let _android = target.is_android().then(|| ryvex_codegen::opt_goal::scoped(None));
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
     let _thumb = ryvex_codegen::thumb::scoped(thumb && arch == ryvex_codegen::Arch::Armv7);
+    let position = ryvex_codegen::pic::current();
+    let _position = crate::cc::Positioned::new(ryvex_codegen::pic::Position {
+        hidden: hidden.into_iter().collect(),
+        ..(*position).clone()
+    });
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && arch == ryvex_codegen::Arch::X86_64);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).

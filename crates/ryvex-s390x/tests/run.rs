@@ -1240,6 +1240,7 @@ fn long_forms_of_jumps() {
                 os: ryvex_codegen::Os::Linux,
                 functions,
                 data: m.data.clone(),
+                symbols: Default::default(),
             };
             ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap()
         });

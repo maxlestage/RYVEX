@@ -276,6 +276,8 @@ impl Backend for La64 {
     /// Calls are `bl` (`R_LARCH_B26`), which the linker sends through the
     /// PLT where it must.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let signatures = signatures(module);
         let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "loongarch64-linux");
@@ -291,7 +293,7 @@ impl Backend for La64 {
         // The atomic operations it calls.
         let mut functions = functions;
         functions.extend(helpers::atomics(module));
-        Ok(Object { arch: Arch::Loongarch64, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::Loongarch64, ryvex_codegen::Os::Linux, functions, data))
     }
 }
 

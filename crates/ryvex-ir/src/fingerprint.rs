@@ -24,7 +24,11 @@
 //!   callee, whether the module defines it, and whether it is on a cycle;
 //! - each data object it names: its size, alignment, section and whether it
 //!   is writable; from `-O1`, the bytes of a read-only one, which the
-//!   optimizer reads as constants.
+//!   optimizer reads as constants. A function and data that another module
+//!   may replace ([`crate::Linkage::Weak`]) are neither inlined nor read;
+//! - for a name that is an alias, its linkage and its target, which counts
+//!   as named itself; for a symbol that no module may define
+//!   ([`Module::weak_refs`]), that it is one.
 //!
 //! A change of a function changes its fingerprint and those of the
 //! functions it can be inlined into, and nothing else.
@@ -41,11 +45,11 @@
 
 use crate::binary::{self, Reader, Writer};
 use crate::sha256::{Sha256, to_hex};
-use crate::{Clause, Data, Function, Inline, Inst, Linkage, Module, Result};
+use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result};
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 6";
+const FORMAT: &str = "ryvex-fingerprint 7";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -270,7 +274,7 @@ fn on_cycles(callees: &[Vec<usize>]) -> Vec<bool> {
 /// What a data object is to the code that names it.
 fn data_digest(d: &Data, contents: bool) -> String {
     let mut w = Writer::new();
-    if contents && !d.writable {
+    if contents && !d.writable && d.linkage.is_final() {
         binary::write_data(&mut w, d);
     } else {
         w.str(&d.name);
@@ -294,7 +298,22 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
         data.entry(d.name.as_str()).or_insert(d);
     }
     let n = m.functions.len();
-    let refs: Vec<(Vec<&str>, Vec<&str>)> = m.functions.iter().map(references).collect();
+    let aliases: HashMap<&str, &Alias> = m.aliases.iter().map(|a| (a.name.as_str(), a)).collect();
+    let weak_refs: HashSet<&str> = m.weak_refs.iter().map(String::as_str).collect();
+    // What an alias names is named too.
+    let refs: Vec<(Vec<&str>, Vec<&str>)> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let (mut calls, mut others) = references(f);
+            for list in [&mut calls, &mut others] {
+                let targets: Vec<&str> =
+                    list.iter().filter_map(|s| aliases.get(s)).map(|a| a.target.as_str()).collect();
+                list.extend(targets);
+            }
+            (calls, others)
+        })
+        .collect();
     let mut callees: Vec<Vec<usize>> = vec![vec![]; n];
     let mut calls = vec![0usize; n];
     let mut address_taken = vec![false; n];
@@ -320,10 +339,17 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
             }
         }
     }
+    for a in &m.aliases {
+        if let Some(&j) = index.get(a.target.as_str()) {
+            address_taken[j] = true;
+        }
+    }
     let cyclic = on_cycles(&callees);
     let has_body = |j: usize| !m.functions[j].blocks.is_empty();
-    let inlinable =
-        |j: usize| settings.inlines() && has_body(j) && !cyclic[j] && m.functions[j].inline != Inline::Never;
+    let inlinable = |j: usize| {
+        let f = &m.functions[j];
+        settings.inlines() && has_body(j) && !cyclic[j] && f.inline != Inline::Never && f.linkage.is_final()
+    };
 
     // The fingerprints, callees first: an inlinable callee is on no cycle,
     // so the functions a fingerprint reads form no cycle either.
@@ -383,8 +409,20 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
                 }
                 (None, None) => {
                     let mut w = Writer::new();
-                    w.str("undefined");
-                    w.str(s);
+                    match aliases.get(s) {
+                        Some(a) => {
+                            w.str("alias");
+                            binary::write_alias(&mut w, a);
+                        }
+                        None if weak_refs.contains(s) => {
+                            w.str("weak");
+                            w.str(s);
+                        }
+                        None => {
+                            w.str("undefined");
+                            w.str(s);
+                        }
+                    }
                     Dep { kind: DepKind::Called, name: s.into(), digest: digest(&w) }
                 }
             };

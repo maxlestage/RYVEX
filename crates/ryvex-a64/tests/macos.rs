@@ -149,7 +149,7 @@ fn import_clang(file: &[u8]) -> Object {
             CompiledFunction { name, linkage, code, relocs, align: 4 }
         })
         .collect();
-    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![] }
+    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![], symbols: Default::default() }
 }
 
 fn have_qemu() -> bool {
@@ -347,7 +347,7 @@ fn call_with_stack_arguments(callee: &str, types: &[Type], sret: bool, ret: Opti
 }
 
 fn module(functions: Vec<Function>) -> Module {
-    let m = Module { functions, data: vec![] };
+    let m = Module { functions, data: vec![], ..Default::default() };
     verify::module(&m).unwrap();
     m
 }

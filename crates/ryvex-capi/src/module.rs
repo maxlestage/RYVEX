@@ -3,7 +3,7 @@
 use crate::convert::{LEVELS, LINKAGES, arch_code, pick, type_code, value_type};
 use crate::status::*;
 use ryvex_sdk::codegen::Arch;
-use ryvex_sdk::ir::{Block, Builder, Data, Function, Inst, Module, Reloc, Type, Value};
+use ryvex_sdk::ir::{Alias, Block, Builder, Data, Function, Inst, Module, Reloc, Type, Value};
 use std::ffi::{CStr, CString, c_char, c_int};
 
 /// `ryvex_module_t`: a module of the IR.
@@ -306,6 +306,87 @@ pub unsafe extern "C" fn ryvex_data_add_reloc(
             return invalid(format!("@{}: an address at {offset} runs past its {} bytes", d.name, d.bytes.len()));
         }
         d.relocs.push(Reloc { offset, symbol: symbol.to_string(), addend, form: ryvex_sdk::ir::RelocForm::Abs64 });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_data_set_section(m: *mut ModuleHandle, data: u32, section: *const c_char) -> Status {
+    guard(|| {
+        // SAFETY: the caller gives null or a valid module and string.
+        let (m, section) = unsafe { (object_mut(m, "m")?, maybe_section(section)?) };
+        let n = m.module.data.len();
+        let Some(d) = m.module.data.get_mut(data as usize) else {
+            return invalid(format!("the module has no data object {data} (it has {n})"));
+        };
+        d.section = section;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_function_set_section(m: *mut ModuleHandle, f: u32, section: *const c_char) -> Status {
+    guard(|| {
+        // SAFETY: the caller gives null or a valid module and string.
+        let (m, section) = unsafe { (object_mut(m, "m")?, maybe_section(section)?) };
+        let n = m.module.functions.len();
+        let Some(f) = m.module.functions.get_mut(f as usize) else {
+            return invalid(format!("the module has no function {f} (it has {n})"));
+        };
+        f.section = section;
+        Ok(())
+    })
+}
+
+/// The name of a section, `None` for null.
+///
+/// # Safety
+/// `section` is null or a valid string.
+unsafe fn maybe_section(section: *const c_char) -> Res<Option<String>> {
+    if section.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the caller promises a valid string.
+    match unsafe { text(section, "section") }? {
+        "" => invalid("the name of a section is empty"),
+        s => Ok(Some(s.to_string())),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_module_add_weak_ref(m: *mut ModuleHandle, symbol: *const c_char) -> Status {
+    guard(|| {
+        // SAFETY: the caller gives null or a valid module and string.
+        let (m, symbol) = unsafe { (object_mut(m, "m")?, text(symbol, "symbol")?) };
+        if !m.module.weak_refs.iter().any(|w| w == symbol) {
+            m.module.weak_refs.push(symbol.to_string());
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_module_add_alias(
+    m: *mut ModuleHandle,
+    name: *const c_char,
+    linkage: u32,
+    target: *const c_char,
+    offset: u64,
+) -> Status {
+    guard(|| {
+        // SAFETY: the caller gives null or a valid module and strings.
+        let (m, name, target) = unsafe { (object_mut(m, "m")?, text(name, "name")?, text(target, "target")?) };
+        let linkage = pick(&LINKAGES, linkage, "ryvex_linkage_t")?;
+        check_new_name(&m.module, name)?;
+        let size = match (m.module.function(target), m.module.data_object(target)) {
+            (Some(_), _) => 0,
+            (_, Some(d)) => d.size(),
+            _ => return fail(RYVEX_ERR_NOT_FOUND, format!("the module has no function or data @{target}")),
+        };
+        if offset > size {
+            return invalid(format!("@{name}: {offset} bytes into @{target}, which has {size}"));
+        }
+        m.module.aliases.push(Alias { name: name.to_string(), linkage, target: target.to_string(), offset });
         Ok(())
     })
 }

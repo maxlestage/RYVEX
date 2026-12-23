@@ -180,6 +180,17 @@ fn coff_unwinding(object: &Path) -> Result<Vec<(String, Option<String>)>, String
     Ok(functions)
 }
 
+/// The functions of an object that the unwinding tables describe: all but
+/// those the backend adds for the atomic operations, which call nothing.
+/// The index of ARM has an entry for these too, and the code of a function
+/// of ELFv1 has its name after `.L.`.
+fn described(obj: &ryvex_codegen::Object) -> usize {
+    let helper = |f: &&ryvex_codegen::CompiledFunction| {
+        obj.arch != Arch::Armv7 && ryvex_codegen::threads::is_helper(f.name.strip_prefix(".L.").unwrap_or(&f.name))
+    };
+    obj.functions.len() - obj.functions.iter().filter(helper).count()
+}
+
 /// The unwinding information of a COFF object of RYVEX, as llvm-readobj
 /// reads it: an entry per function; a handler, `__gxx_personality_seh0`,
 /// for each function of the module with landing pads and for no other.
@@ -188,8 +199,8 @@ fn check_coff_tables(object: &Path, obj: &ryvex_codegen::Object, m: &Module) -> 
         return Ok(());
     }
     let functions = coff_unwinding(object)?;
-    if functions.len() != obj.functions.len() {
-        let n = obj.functions.len();
+    let n = described(obj);
+    if functions.len() != n {
         return Err(format!("{}: {} entries for {n} functions", object.display(), functions.len()));
     }
     let landing = |f: &&ryvex_ir::Function| f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Invoke(..)));
@@ -1212,7 +1223,7 @@ fn cpp_programs_on(target: &Cross) {
                     if target.os == Os::Windows {
                         check_coff_tables(&o, &obj, m)?;
                     } else {
-                        check_tables(&o, obj.functions.len())?;
+                        check_tables(&o, described(&obj))?;
                     }
                     let exe = dir.path(&target.exe(&format!("{name}{level}{what}")));
                     cross_link(&tc, &[&o], &exe)?;

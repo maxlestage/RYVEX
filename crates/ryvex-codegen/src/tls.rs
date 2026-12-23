@@ -137,9 +137,10 @@ pub fn needed(module: &Module) -> Vec<(String, String, Model)> {
         .into_iter()
         .map(|name| {
             let symbol = variable_of(name).unwrap_or_default();
-            let data = module.data_object(symbol);
-            let local = data.is_some_and(|d| d.linkage == ryvex_ir::Linkage::Local);
-            (name.to_string(), symbol.to_string(), model(&position, symbol, data.is_some(), local))
+            // The variable, or another name of one.
+            let linkage = module.definitions().find(|&(n, _)| n == symbol).map(|(_, linkage)| linkage);
+            let local = linkage.is_some_and(|l| l.is_local());
+            (name.to_string(), symbol.to_string(), model(&position, symbol, linkage.is_some(), local))
         })
         .collect()
 }

@@ -159,7 +159,8 @@ pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -
 fn known(module: &Module) -> Known<'_> {
     Known {
         signatures: module.functions.iter().map(|f| (f.name.as_str(), f.extra_rets.as_slice())).collect(),
-        data_align: module.data.iter().map(|d| (d.name.as_str(), d.align)).collect(),
+        // That of another definition may be less.
+        data_align: module.data.iter().filter(|d| d.linkage.is_final()).map(|d| (d.name.as_str(), d.align)).collect(),
     }
 }
 
@@ -355,6 +356,8 @@ fn compile(
 /// the module, the unwinding tables of its functions (see
 /// [`ryvex_codegen::unwind`]).
 fn object(arch: Arch, module: &Module) -> Result<Object> {
+    let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+    let module = &*lowered;
     let known = known(module);
     let backend = if arch == Arch::Mips64 { "mips64-linux" } else { "mips64el-linux" };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
@@ -372,7 +375,7 @@ fn object(arch: Arch, module: &Module) -> Result<Object> {
     // The atomic operations it calls.
     let mut functions = functions;
     functions.extend(helpers::atomics(arch.byte_order(), module));
-    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
+    Ok(Object::of(module, arch, ryvex_codegen::Os::Linux, functions, data))
 }
 
 impl Backend for Mips64el {

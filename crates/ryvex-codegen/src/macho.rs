@@ -22,6 +22,12 @@
 //! symbols, each address an `UNSIGNED` relocation that names its function,
 //! as clang writes them.
 //!
+//! The definitions of which the linker takes one among those of several
+//! modules ([`Linkage::is_weak`]) are symbols described as `N_WEAK_DEF`, and
+//! the symbols that may be absent as `N_WEAK_REF`; the linker of macOS leaves
+//! out the copies of the weak definitions it does not take, as each symbol
+//! starts a piece of its section. An alias is a second symbol of a place.
+//!
 //! The unwinding tables ([`crate::macho_unwind`]) are data objects in the
 //! sections clang writes them to, with the types and attributes it gives
 //! them. The linker reads `__LD,__compact_unwind` entry by entry: the object
@@ -77,6 +83,15 @@ const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 pub const N_EXT: u8 = 0x01;
 pub const N_UNDF: u8 = 0x00;
 pub const N_SECT: u8 = 0x0e;
+/// In the description of an undefined symbol: it may be absent, its address
+/// is then 0.
+pub const N_WEAK_REF: u16 = 0x40;
+/// In the description of a symbol: the linker takes one of the definitions
+/// of several objects, a strong one if there is one.
+pub const N_WEAK_DEF: u16 = 0x80;
+/// In the description of a symbol: it does not start a piece of its section,
+/// it is a name inside one.
+pub const N_ALT_ENTRY: u16 = 0x200;
 
 pub const ARM64_RELOC_UNSIGNED: u8 = 0;
 /// Subtracts the address of its symbol from what the `UNSIGNED` relocation
@@ -231,13 +246,17 @@ const MAX_ZEROS: u64 = 1 << 31;
 /// The segment and the section a data object names: `__DATA,__mine`, each
 /// name of 1 to 16 bytes.
 fn named_section(d: &ryvex_ir::Data) -> Result<Option<(&str, &str)>> {
-    let Some(name) = &d.section else { return Ok(None) };
+    d.section.as_deref().map(|name| split_section(&d.name, name)).transpose()
+}
+
+/// The segment and the section that `name`, the section `of` names, says.
+fn split_section<'a>(of: &str, name: &'a str) -> Result<(&'a str, &'a str)> {
     let ok = |s: &str| (1..=16).contains(&s.len()) && !s.contains(',');
     match name.split_once(',') {
-        Some((segment, section)) if ok(segment) && ok(section) => Ok(Some((segment, section))),
+        Some((segment, section)) if ok(segment) && ok(section) => Ok((segment, section)),
         _ => Err(Error(format!(
             "@{}: a section of a Mach-O object is named \"segment,section\" (16 bytes each at most), not \"{name}\"",
-            d.name
+            of
         ))),
     }
 }
@@ -250,6 +269,8 @@ struct Defined<'a> {
     size: u64,
     /// Whether the symbol table names it.
     named: bool,
+    /// Whether it is a name inside another definition.
+    inside: bool,
 }
 
 /// The type and attributes of a section a data object names: those clang
@@ -296,15 +317,28 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     // Between functions: `nop` on arm64, `int3` on x86-64.
     let pad: &[u8] = if arch == Arch::Aarch64 { &[0x1f, 0x20, 0x03, 0xd5] } else { &[0xcc] };
     let mut defined = vec![];
+    let own: HashMap<&str, &str> = obj.symbols.sections.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
     for f in &obj.functions {
-        let text = &mut sections[TEXT];
+        // The section it names, of code as `__text` is.
+        let section = match own.get(f.name.as_str()) {
+            Some(name) => {
+                let (segment, name) = split_section(&f.name, name)?;
+                sections.iter().position(|s| s.segment == segment && s.name == name).unwrap_or_else(|| {
+                    sections.push(Section::new(name, segment, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS));
+                    sections.len() - 1
+                })
+            }
+            None => TEXT,
+        };
+        let text = &mut sections[section];
         let offset = text.place(&f.code, f.align, pad);
         for r in &f.relocs {
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
             text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend, from: None, got: false });
         }
         let size = f.code.len() as u64;
-        defined.push(Defined { name: &f.name, linkage: f.linkage, section: TEXT, offset, size, named: true });
+        let (name, linkage) = (f.name.as_str(), f.linkage);
+        defined.push(Defined { name, linkage, section, offset, size, named: true, inside: false });
     }
     // The sections objects name, in the order they first appear.
     for d in &obj.data {
@@ -326,7 +360,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             let offset = sec.zeros.next_multiple_of(align as u64);
             sec.zeros = offset + d.zeros;
             let size = d.zeros;
-            defined.push(Defined { name: &d.name, linkage: d.linkage, section: bss, offset, size, named: true });
+            let (name, linkage) = (d.name.as_str(), d.linkage);
+            defined.push(Defined { name, linkage, section: bss, offset, size, named: true, inside: false });
             continue;
         }
         let section = match (named, d.writable, d.relocs.is_empty()) {
@@ -375,7 +410,19 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from, got });
         }
         let named = !without_symbols(sec.segment, sec.name);
-        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size: d.size(), named });
+        let (name, linkage, size) = (d.name.as_str(), d.linkage, d.size());
+        defined.push(Defined { name, linkage, section, offset, size, named, inside: false });
+    }
+    // The other names, at the place of their targets.
+    let places: HashMap<&str, usize> = defined.iter().enumerate().map(|(i, d)| (d.name, i)).collect();
+    for a in &obj.symbols.aliases {
+        let Some(&i) = places.get(a.target.as_str()) else {
+            return Err(Error(format!("@{}: an alias of @{}, which the object does not define", a.name, a.target)));
+        };
+        let t = &defined[i];
+        let (section, offset) = (t.section, t.offset + a.offset);
+        let (size, inside) = (t.size.saturating_sub(a.offset), a.offset != 0);
+        defined.push(Defined { name: &a.name, linkage: a.linkage, section, offset, size, named: true, inside });
     }
 
     // The sections of the file: the code always, the others when they hold
@@ -404,7 +451,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let twice = defined.iter().find(|d| !std::ptr::eq(by_name[d.name], *d)).expect("a name defined twice");
         return Err(Error(format!("{} is defined twice", twice.name)));
     }
-    let mut external: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Export && d.named).collect();
+    let mut external: Vec<&Defined> = defined.iter().filter(|d| !d.linkage.is_local() && d.named).collect();
     external.sort_by_key(|d| d.name);
     let mut undefined: Vec<&str> =
         sections.iter().flat_map(|s| &s.relocs).map(|r| r.symbol).filter(|s| !by_name.contains_key(s)).collect();
@@ -414,23 +461,24 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let mut strtab = vec![0u8];
     let mut symtab = vec![];
     let mut index: HashMap<&str, u32> = HashMap::new();
-    let mut add = |name: &'_ str, kind: u8, sect: u8, value: u64| {
+    let mut add = |name: &'_ str, kind: u8, sect: u8, desc: u16, value: u64| {
         let strx = strtab.len() as u32;
         strtab.extend_from_slice(symbol_name(name).as_bytes());
         strtab.push(0);
         symtab.extend_from_slice(&strx.to_le_bytes());
         symtab.push(kind);
         symtab.push(sect);
-        symtab.extend_from_slice(&0u16.to_le_bytes());
+        symtab.extend_from_slice(&desc.to_le_bytes());
         symtab.extend_from_slice(&value.to_le_bytes());
     };
     for (d, kind) in locals.iter().map(|d| (d, N_SECT)).chain(external.iter().map(|d| (d, N_SECT | N_EXT))) {
         index.insert(d.name, index.len() as u32);
-        add(d.name, kind, number(d.section), sections[d.section].addr + d.offset);
+        let desc = if d.linkage.is_weak() { N_WEAK_DEF } else { 0 } | if d.inside { N_ALT_ENTRY } else { 0 };
+        add(d.name, kind, number(d.section), desc, sections[d.section].addr + d.offset);
     }
     for &u in &undefined {
         index.insert(u, index.len() as u32);
-        add(u, N_UNDF | N_EXT, 0, 0);
+        add(u, N_UNDF | N_EXT, 0, if obj.may_be_absent(u) { N_WEAK_REF } else { 0 }, 0);
     }
     let nsyms = index.len() as u32;
     strtab.resize(strtab.len().next_multiple_of(8), 0);
@@ -641,6 +689,8 @@ pub struct SymbolInfo {
     pub kind: u8,
     /// The number of its section, from 1; 0 when it is not defined.
     pub section: u8,
+    /// Its description: [`N_WEAK_DEF`], [`N_WEAK_REF`]...
+    pub desc: u16,
     pub value: u64,
 }
 
@@ -747,11 +797,12 @@ pub fn read(file: &[u8]) -> Result<Info> {
                 let (symoff, nsyms, stroff) = (u32_at(at + 8)? as usize, u32_at(at + 12)?, u32_at(at + 16)? as usize);
                 for k in 0..nsyms as usize {
                     let s = symoff + 16 * k;
-                    let b = file.get(s + 4..s + 6).ok_or_else(bad)?;
+                    let b = file.get(s + 4..s + 8).ok_or_else(bad)?;
                     info.symbols.push(SymbolInfo {
                         name: text(stroff + u32_at(s)? as usize, usize::MAX)?,
                         kind: b[0],
                         section: b[1],
+                        desc: u16::from_le_bytes([b[2], b[3]]),
                         value: u64_at(s + 8)?,
                     });
                 }
@@ -837,6 +888,7 @@ mod tests {
                 data("text", Linkage::Local, false, b"hello\0", vec![]),
                 data("table", Linkage::Export, false, &[0xaa; 16], table_relocs),
             ],
+            symbols: Default::default(),
         }
     }
 
@@ -853,13 +905,15 @@ mod tests {
         let sizeofcmds = u32::from_le_bytes(file[20..24].try_into().unwrap());
         assert_eq!(sizeofcmds as usize, 72 + 80 * 4 + 24 + 24 + 80);
         assert_eq!(info.sections[0].offset, 32 + sizeofcmds);
-        let x64 = Object { arch: Arch::X86_64, os: Os::Macos, functions: vec![], data: vec![] };
+        let x64 =
+            Object { arch: Arch::X86_64, os: Os::Macos, functions: vec![], data: vec![], symbols: Default::default() };
         let info = read(&write_object(&x64).unwrap()).unwrap();
         assert_eq!(info.cputype, CPU_TYPE_X86_64);
         // The code section is there even when it is empty.
         assert_eq!(info.sections.len(), 1);
         assert_eq!((info.sections[0].name.as_str(), info.sections[0].size), ("__text", 0));
-        let rv = Object { arch: Arch::Riscv64, os: Os::Macos, functions: vec![], data: vec![] };
+        let rv =
+            Object { arch: Arch::Riscv64, os: Os::Macos, functions: vec![], data: vec![], symbols: Default::default() };
         assert!(write_object(&rv).is_err());
     }
 
@@ -953,7 +1007,13 @@ mod tests {
     fn arm64_addends_are_checked() {
         let with = |kind, addend| {
             let f = function("f", Linkage::Export, words(&[0x9000_0000, RET]), vec![reloc(0, kind, "far", addend)]);
-            write_object(&Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f], data: vec![] })
+            write_object(&Object {
+                arch: Arch::Aarch64,
+                os: Os::Macos,
+                functions: vec![f],
+                data: vec![],
+                symbols: Default::default(),
+            })
         };
         // A negative addend, in the 24 bits of the entry.
         let info = read(&with(RelocKind::A64AdrPage21, -8).unwrap()).unwrap();
@@ -991,6 +1051,7 @@ mod tests {
             os: Os::Macos,
             functions: vec![function("main", Linkage::Export, code, relocs)],
             data: vec![counter],
+            symbols: Default::default(),
         };
         let file = write_object(&obj).unwrap();
         let info = read(&file).unwrap();
@@ -1027,7 +1088,16 @@ mod tests {
             vec![0x48, 0x8b, 0x05, 0, 0, 0, 0],
             vec![reloc(3, RelocKind::GotPcRel32, "stdout", 0)],
         );
-        assert!(write_object(&Object { arch: Arch::X86_64, os: Os::Macos, functions: vec![f], data: vec![] }).is_err());
+        assert!(
+            write_object(&Object {
+                arch: Arch::X86_64,
+                os: Os::Macos,
+                functions: vec![f],
+                data: vec![],
+                symbols: Default::default()
+            })
+            .is_err()
+        );
     }
 
     /// The linker may move every symbol alone only if no address is computed
@@ -1043,7 +1113,13 @@ mod tests {
                 &[0; 8],
                 vec![Reloc { offset: 0, symbol: "first".into(), addend, form: ryvex_ir::RelocForm::Abs64 }],
             );
-            let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![], data: vec![first, second] };
+            let obj = Object {
+                arch: Arch::Aarch64,
+                os: Os::Macos,
+                functions: vec![],
+                data: vec![first, second],
+                symbols: Default::default(),
+            };
             read(&write_object(&obj).unwrap()).unwrap().flags
         };
         assert_eq!(object(0), MH_SUBSECTIONS_VIA_SYMBOLS);
@@ -1056,7 +1132,13 @@ mod tests {
     #[test]
     fn a_name_defined_twice_is_refused() {
         let f = || function("twice", Linkage::Export, words(&[RET]), vec![]);
-        let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f(), f()], data: vec![] };
+        let obj = Object {
+            arch: Arch::Aarch64,
+            os: Os::Macos,
+            functions: vec![f(), f()],
+            data: vec![],
+            symbols: Default::default(),
+        };
         assert!(write_object(&obj).unwrap_err().0.contains("twice"));
     }
 
@@ -1083,7 +1165,9 @@ mod tests {
                 offsets,
                 object("more", true, &[], 3, None),
             ];
-            let file = write_object(&Object { arch, os: Os::Macos, functions: vec![], data }).unwrap();
+            let file =
+                write_object(&Object { arch, os: Os::Macos, functions: vec![], data, symbols: Default::default() })
+                    .unwrap();
             let info = read(&file).unwrap();
             let names: Vec<(&str, &str)> =
                 info.sections.iter().map(|s| (s.segment.as_str(), s.name.as_str())).collect();
@@ -1146,7 +1230,9 @@ mod tests {
             for writable in [true, false] {
                 let empty = |name: &str| data(name, Linkage::Export, writable, &[], vec![]);
                 let data = vec![empty("a"), empty("b")];
-                let file = write_object(&Object { arch, os: Os::Macos, functions: vec![], data }).unwrap();
+                let file =
+                    write_object(&Object { arch, os: Os::Macos, functions: vec![], data, symbols: Default::default() })
+                        .unwrap();
                 let info = read(&file).unwrap();
                 let held: Vec<u64> = info.sections.iter().map(|s| s.size).filter(|&size| size > 0).collect();
                 assert!(held.len() == 1 && held[0] >= 2, "{}: {held:?}", arch.name());
@@ -1161,6 +1247,7 @@ mod tests {
             os: Os::Macos,
             functions: vec![],
             data: vec![Data { zeros, section: Some(section.into()), ..data("x", Linkage::Local, true, &[1], vec![]) }],
+            symbols: Default::default(),
         };
         for name in ["relative_pointers", "__DATA,", ",__mine", "__DATA,__a_name_too_long", "__DATA,__a,__b"] {
             let e = write_object(&object(name, 0)).unwrap_err();
@@ -1215,7 +1302,8 @@ mod tests {
                 function("odd", Linkage::Local, vec![0; 16], vec![]),
             ];
             let data = macho_unwind::tables(arch, &functions, &[guarded(frame), guarded(odd)]).unwrap();
-            let file = write_object(&Object { arch, os: Os::Macos, functions, data }).unwrap();
+            let file =
+                write_object(&Object { arch, os: Os::Macos, functions, data, symbols: Default::default() }).unwrap();
             let info = read(&file).unwrap();
             let section = |name: &str| info.sections.iter().position(|s| s.name == name).unwrap();
             let names: Vec<(&str, u32, u32)> =
@@ -1306,6 +1394,7 @@ mod tests {
                     function("second", Linkage::Export, ret, vec![]),
                 ],
                 data: vec![pointer("init.0", "first"), pointer("init.1", "second")],
+                symbols: Default::default(),
             };
             let info = read(&write_object(&object).unwrap()).unwrap();
             let s = info.sections.iter().find(|s| s.name == "__mod_init_func").unwrap();

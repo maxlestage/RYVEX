@@ -123,20 +123,37 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     // Addresses relative to the start of their section, with the section:
     // 0 `.text`, 1 `.rdata`, 2 `.data`, 3 `.idata`, 4 `.pdata`.
     let mut place: HashMap<String, (usize, u32)> = HashMap::new();
+    // Of a symbol several objects define, the strong definition is taken,
+    // else the first of the weak ones, then what the first object, the
+    // startup code, keeps for itself: 3, 2 and 1.
+    let mut rank: HashMap<String, u8> = HashMap::new();
     let mut define = |name: &str, linkage: Linkage, oi: usize, at: (usize, u32)| -> Result<()> {
-        if (linkage == Linkage::Export || oi == 0)
-            && place.insert(name.to_string(), at).is_some()
-            && linkage == Linkage::Export
-        {
+        let new = match linkage {
+            Linkage::Export => 3,
+            Linkage::Weak | Linkage::Once => 2,
+            Linkage::Local => {
+                place.insert(format!("{oi}:{name}"), at);
+                (oi == 0) as u8
+            }
+        };
+        let old = rank.get(name).copied().unwrap_or(0);
+        if old == 3 && new == 3 {
             return Err(Error(format!("{name} is defined twice")));
         }
-        place.insert(format!("{oi}:{name}"), at);
+        if new > old {
+            rank.insert(name.to_string(), new);
+            place.insert(name.to_string(), at);
+        }
         Ok(())
     };
+    // The code of each function, by its place, for the unwinding tables: the
+    // symbol may be that of another object.
+    let mut code_place: HashMap<(usize, &str), u32> = HashMap::new();
     for (oi, o) in objs.iter().enumerate() {
         for (fi, f) in o.functions.iter().enumerate() {
             text.resize(text.len().next_multiple_of(f.align.max(1) as usize), pad);
             define(&f.name, f.linkage, oi, (0, text.len() as u32))?;
+            code_place.insert((oi, &f.name), text.len() as u32);
             code_spans.push((oi, fi, text.len()));
             text.extend_from_slice(&f.code);
         }
@@ -216,6 +233,13 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
             define(&d.name, d.linkage, oi, (section, at))?;
             data_spans.push((oi, di, section, at as usize));
         }
+        for a in &o.symbols.aliases {
+            let data = o.data.iter().position(|d| d.name == a.target).map(|di| data_place[oi][di]);
+            let at = data.or_else(|| code_place.get(&(oi, a.target.as_str())).map(|&at| (0, at)));
+            let (section, at) =
+                at.ok_or_else(|| Error(format!("@{}: an alias of @{}, not defined with it", a.name, a.target)))?;
+            define(&a.name, a.linkage, oi, (section, at + a.offset as u32))?;
+        }
     }
     // The symbols nobody defines: functions of the libraries. `name` is a
     // jump through the address the loader writes; `__imp_name` that address.
@@ -228,10 +252,12 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                 continue;
             }
             let function = symbol.strip_prefix("__imp_").unwrap_or(symbol);
-            let dll = dlls
-                .iter()
-                .position(|d| d.functions.contains(&function))
-                .ok_or_else(|| Error(format!("undefined symbol: {symbol}")))?;
+            let Some(dll) = dlls.iter().position(|d| d.functions.contains(&function)) else {
+                if o.may_be_absent(symbol) {
+                    continue;
+                }
+                return Err(Error(format!("undefined symbol: {symbol}")));
+            };
             if !imports[dll].contains(&function) {
                 imports[dll].push(function);
             }
@@ -335,6 +361,10 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
             .ok_or_else(|| Error(format!("undefined symbol: {name}")))?;
         Ok(section_rva[section] + at)
     };
+    // Whether a symbol that may be absent is: its address is 0.
+    let absent = |oi: usize, name: &str| {
+        objs[oi].may_be_absent(name) && !place.contains_key(name) && !place.contains_key(&format!("{oi}:{name}"))
+    };
     // The import tables hold addresses relative to the image.
     if !used.is_empty() {
         let base = section_rva[3];
@@ -384,6 +414,12 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         for r in &f.relocs {
             let field = at + r.offset as usize;
             let place = IMAGE_BASE + section_rva[0] as u64 + field as u64;
+            if absent(oi, &r.symbol) && crate::linkopt::is_call(r.kind) {
+                // The program tests the symbol first and never makes this
+                // call: 0 is out of its reach, the call itself is not.
+                elf::apply(r.kind, &mut sections[s].data, field, place, place)?;
+                continue;
+            }
             let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
             elf::apply(r.kind, &mut sections[s].data, field, place, target)?;
             if r.kind == RelocKind::Abs64 {
@@ -396,6 +432,11 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         let s = section_index[section];
         for r in &d.relocs {
             let field = at + r.offset as usize;
+            if absent(oi, &r.symbol) && r.form == ryvex_ir::RelocForm::Abs64 {
+                // Not an address of the image: the loader does not move it.
+                sections[s].data[field..field + 8].copy_from_slice(&r.addend.to_le_bytes());
+                continue;
+            }
             let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
             match r.form {
                 ryvex_ir::RelocForm::Abs64 => {
@@ -434,7 +475,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     if !unwind_spans.is_empty() {
         let mut entries = vec![];
         for &(oi, f, info) in &unwind_spans {
-            let begin = rva_of(oi, &f.name)?;
+            let begin = section_rva[0] + code_place[&(oi, f.name.as_str())];
             let info = match info {
                 Ok(at) => section_rva[1] + at,
                 Err(word) => word,
@@ -704,6 +745,7 @@ mod tests {
                     relocs: vec![],
                 },
             ],
+            symbols: Default::default(),
         }
     }
 
@@ -966,6 +1008,7 @@ mod tests {
                 pointer("d", ".CRT$XCA00101", "other"),
                 pointer("e", ".CRT$XCU", "other"),
             ],
+            symbols: Default::default(),
         };
         let b = link_executable(&[first, second], "entry").unwrap();
         let secs = sections(&b);

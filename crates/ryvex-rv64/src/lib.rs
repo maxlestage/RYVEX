@@ -258,6 +258,8 @@ impl Backend for Rv64 {
     /// table: an `auipc` to its entry (`R_RISCV_GOT_HI20`) and an `ld`.
     /// Calls are `R_RISCV_CALL_PLT` in every model.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
@@ -278,7 +280,7 @@ impl Backend for Rv64 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(helpers::stack_guard());
         }
-        Ok(Object { arch: Arch::Riscv64, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::Riscv64, ryvex_codegen::Os::Linux, functions, data))
     }
 }
 

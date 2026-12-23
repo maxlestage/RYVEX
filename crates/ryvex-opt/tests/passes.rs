@@ -1324,7 +1324,7 @@ fn gvn_reads_parts_in_the_byte_order_of_the_target() {
             assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?} {level:?}\n{o}");
             let mut f = m.functions[0].clone();
             optimize_function_for(&mut f, level, order);
-            let o = Module { functions: vec![f], data: vec![] };
+            let o = Module { functions: vec![f], data: vec![], ..Default::default() };
             assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?} {level:?}\n{o}");
         }
     }

@@ -473,3 +473,44 @@ fn a_c_program_calls_a_variadic_function_through_a_pointer() {
         assert_eq!(std::str::from_utf8(text).unwrap(), "mix = 53730.25", "{level:?}");
     }
 }
+
+/// A function replaced is replaced for the callers of its other name too,
+/// and a weak definition is one as the others.
+#[test]
+fn another_name_goes_through_the_slot_of_its_target() {
+    if !native() {
+        return;
+    }
+    let module = |k: i64| {
+        let text = format!(
+            "extern weak @absent
+export alias @other = @step
+weak fn @step() -> i64 {{
+b0:
+  v0:i64 = iconst {k}
+  ret v0
+}}
+export fn @twice() -> i64 {{
+b0:
+  v0:ptr = addr @absent
+  v1:ptr = iconst 0
+  v2:i8 = icmp ne v0, v1
+  v3:i64 = call @other()
+  v4:i64 = call @step()
+  v5:i64 = add v3, v4
+  v7:i64 = zext v2
+  v6:i64 = add v5, v7
+  ret v6
+}}
+"
+        );
+        parse::module(&text).unwrap()
+    };
+    let (mut jit, _) = HotBuilder::new().load(&module(4)).unwrap();
+    // SAFETY: the signatures match the IR.
+    let twice: extern "C" fn() -> i64 = unsafe { jit.get("twice") }.unwrap();
+    let other: extern "C" fn() -> i64 = unsafe { jit.get("other") }.unwrap();
+    assert_eq!((twice(), other()), (8, 4));
+    jit.reload(&module(5)).unwrap();
+    assert_eq!((twice(), other()), (10, 5));
+}

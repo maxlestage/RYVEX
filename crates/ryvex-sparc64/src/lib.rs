@@ -151,7 +151,8 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 fn known(module: &Module) -> Known<'_> {
     Known {
         signatures: module.functions.iter().map(|f| (f.name.as_str(), f.extra_rets.as_slice())).collect(),
-        data_align: module.data.iter().map(|d| (d.name.as_str(), d.align)).collect(),
+        // That of another definition may be less.
+        data_align: module.data.iter().filter(|d| d.linkage.is_final()).map(|d| (d.name.as_str(), d.align)).collect(),
     }
 }
 
@@ -317,6 +318,8 @@ impl Backend for Sparc64 {
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let known = known(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "sparc64-linux");
         let pic = ryvex_codegen::pic::current().model.is_relocatable();
@@ -332,7 +335,7 @@ impl Backend for Sparc64 {
         // The atomic operations it calls.
         let mut functions = functions;
         functions.extend(helpers::atomics(module));
-        Ok(Object { arch: Arch::Sparc64, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::Sparc64, ryvex_codegen::Os::Linux, functions, data))
     }
 }
 

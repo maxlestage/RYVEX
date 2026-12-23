@@ -1185,7 +1185,7 @@ impl<'w> World<'w> {
         functions.sort_by(|a, b| (a.name != "main").cmp(&(b.name != "main")).then_with(|| a.name.cmp(&b.name)));
         let mut data = self.data.into_inner();
         data.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Module { functions, data })
+        Ok(Module { functions, data, ..Default::default() })
     }
 
     fn class_data(&self, c: &Rc<ClassInfo>, class_class: bool) -> Result<(), Error> {

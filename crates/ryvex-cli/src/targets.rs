@@ -49,9 +49,13 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
         return ryvex_ppc64::Ppc64Elfv1.compile(m);
     }
     match (os, arch) {
-        (_, Arch::Wasm32) => {
-            Ok(ryvex_codegen::Object { arch, os, functions: ryvex_wasm::compile_functions(m)?, data: vec![] })
-        }
+        (_, Arch::Wasm32) => Ok(ryvex_codegen::Object {
+            arch,
+            os,
+            functions: ryvex_wasm::compile_functions(m)?,
+            data: vec![],
+            symbols: Default::default(),
+        }),
         (Os::Macos | Os::Windows | Os::Freebsd(_), Arch::X86_64) => ryvex_x64::X64.compile_for(m, os),
         (Os::Macos | Os::Windows | Os::Freebsd(_), Arch::Aarch64) => ryvex_a64::A64.compile_for(m, os),
         (Os::Freebsd(_), Arch::Riscv64) => ryvex_rv64::Rv64.compile_for(m, os),

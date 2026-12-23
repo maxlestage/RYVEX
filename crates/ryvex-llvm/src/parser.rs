@@ -576,6 +576,15 @@ impl Parser {
                     self.expect_punct(')')?;
                     Const::Expr(Box::new(ConstExpr::Bin { op: w.to_string(), a, b }))
                 }
+                "icmp" => {
+                    let Tok::Ident(cond) = self.next()? else { return self.unexpected("a condition") };
+                    self.expect_punct('(')?;
+                    let a = self.typed_const()?;
+                    self.expect_punct(',')?;
+                    let b = self.typed_const()?;
+                    self.expect_punct(')')?;
+                    Const::Expr(Box::new(ConstExpr::Icmp { cond, a, b }))
+                }
                 w => return self.err(format!("unsupported constant `{w}`")),
             },
             Tok::Local(n) => return self.err(format!("%{n} where a constant is expected")),
@@ -706,6 +715,7 @@ impl Parser {
         let mut explicit_external = false;
         let mut thread_local = false;
         let mut dllimport = false;
+        let mut hidden = false;
         let kind = loop {
             match self.next()? {
                 Tok::Ident(w) => match w.as_str() {
@@ -718,6 +728,7 @@ impl Parser {
                     }
                     "addrspace" | "partition" => self.skip_group()?,
                     "dllimport" => dllimport = true,
+                    "hidden" => hidden = true,
                     w => {
                         if let Some(l) = Linkage::from_name(w) {
                             linkage = l;
@@ -738,7 +749,7 @@ impl Parser {
                     Some(Tok::Ident(w)) if !is_type_word(w) => (Ty::Ptr, self.constant(&Ty::Ptr)?),
                     _ => self.typed_const()?,
                 };
-                self.module.aliases.push(Alias { name, linkage, ty, aliasee, line });
+                self.module.aliases.push(Alias { name, linkage, ty, aliasee, hidden, line });
             }
             _ => {
                 let ty = self.ty()?;
@@ -765,6 +776,7 @@ impl Parser {
                     align,
                     section,
                     thread_local,
+                    hidden,
                     dllimport,
                     line,
                 });
@@ -860,6 +872,9 @@ impl Parser {
     fn function(&mut self, define: bool) -> Result<(), Error> {
         let line = self.line();
         self.pos += 1;
+        // The words before the name.
+        let before = self.toks[self.pos..].iter().take_while(|t| t.line == line && !matches!(t.tok, Tok::Global(_)));
+        let hidden = before.clone().any(|t| matches!(&t.tok, Tok::Ident(w) if w == "hidden"));
         let mut linkage = Linkage::External;
         let mut ret_attrs = ParamAttrs::default();
         // Linkage, visibility, calling convention and attributes of the result.
@@ -924,6 +939,7 @@ impl Parser {
         }
         let mut blocks = vec![];
         let mut personality = None;
+        let mut section = None;
         let (mut attr_groups, mut string_attrs, mut attr_words) = (vec![], vec![], vec![]);
         if define {
             // Function attributes, section, comdat, personality... up to `{`.
@@ -931,7 +947,12 @@ impl Parser {
                 match self.peek() {
                     None => return self.err(format!("@{name}: no body")),
                     Some(Tok::Hash(n)) => attr_groups.push(n.clone()),
-                    Some(Tok::Ident(w)) => attr_words.push(w.clone()),
+                    Some(Tok::Ident(w)) => {
+                        if let ("section", Some(Tok::Str(s))) = (w.as_str(), self.peek_at(1)) {
+                            section = Some(String::from_utf8_lossy(s).into_owned());
+                        }
+                        attr_words.push(w.clone())
+                    }
                     Some(Tok::Str(k)) => {
                         let k = String::from_utf8_lossy(k).into_owned();
                         if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek_at(1), self.peek_at(2)) {
@@ -970,6 +991,8 @@ impl Parser {
             attr_groups,
             string_attrs,
             attr_words,
+            section,
+            hidden,
         });
         Ok(())
     }
@@ -1175,19 +1198,19 @@ impl Parser {
             }
             "load" => {
                 let atomic = self.eat_ident("atomic");
-                self.eat_ident("volatile");
+                let volatile = self.eat_ident("volatile");
                 let ty = self.ty()?;
                 self.expect_punct(',')?;
                 let ptr = self.typed()?;
-                InstKind::Load { ty, ptr, atomic, align: self.access_align() }
+                InstKind::Load { ty, ptr, atomic, volatile, align: self.access_align() }
             }
             "store" => {
                 let atomic = self.eat_ident("atomic");
-                self.eat_ident("volatile");
+                let volatile = self.eat_ident("volatile");
                 let value = self.typed()?;
                 self.expect_punct(',')?;
                 let ptr = self.typed()?;
-                InstKind::Store { value, ptr, atomic, align: self.access_align() }
+                InstKind::Store { value, ptr, atomic, volatile, align: self.access_align() }
             }
             "getelementptr" => {
                 let (nusw, nuw) = self.gep_flags()?;
@@ -1289,7 +1312,7 @@ impl Parser {
                 let ptr = self.typed()?;
                 self.expect_punct(',')?;
                 let value = self.typed()?;
-                InstKind::AtomicRmw { op, ptr, value }
+                InstKind::AtomicRmw { op, ptr, value, align: self.access_align() }
             }
             "cmpxchg" => {
                 self.eat_ident("weak");
@@ -1299,7 +1322,7 @@ impl Parser {
                 let cmp = self.typed()?;
                 self.expect_punct(',')?;
                 let new = self.typed()?;
-                InstKind::CmpXchg { ptr, cmp, new }
+                InstKind::CmpXchg { ptr, cmp, new, align: self.access_align() }
             }
             "fence" => InstKind::Fence,
             "va_arg" => {

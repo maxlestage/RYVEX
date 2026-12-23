@@ -512,9 +512,9 @@ impl Compiled {
             let defined = m
                 .functions
                 .iter()
-                .filter(|f| f.linkage == ryvex_ir::Linkage::Export && !f.blocks.is_empty())
+                .filter(|f| !f.linkage.is_local() && !f.blocks.is_empty())
                 .map(|f| &f.name)
-                .chain(m.data.iter().filter(|d| d.linkage == ryvex_ir::Linkage::Export).map(|d| &d.name));
+                .chain(m.data.iter().filter(|d| !d.linkage.is_local()).map(|d| &d.name));
             out.extend(defined.filter(|name| !said.contains_key(name.as_str())).cloned());
         }
         out.sort();

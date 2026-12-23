@@ -85,6 +85,26 @@
 //! let module = ryvex_llvm::import(&text, ryvex_llvm::Arch::X86_64).unwrap();
 //! ```
 //!
+//! Symbols: `linkonce_odr` (the inline functions, the templates and the
+//! vtables of C++) is [`ryvex_ir::Linkage::Once`]; `linkonce`, `weak`,
+//! `weak_odr` and `common` are [`ryvex_ir::Linkage::Weak`]: nothing is
+//! concluded from a definition another module may replace, or, for an
+//! explicit instantiation (`weak_odr`), from one that must be kept. A
+//! definition `available_externally` is a copy of the module's own.
+//! `extern_weak` declarations are the [`ryvex_ir::Module::weak_refs`] of the
+//! module, aliases its [`ryvex_ir::Module::aliases`]. The groups of
+//! `comdat` are not read: the object has one for each symbol that is
+//! `linkonce_odr`. The section a definition names is kept, and what is
+//! `hidden` is told apart ([`Imported::hidden`]); `dso_local` is not read,
+//! the code of the backends reaches the symbols as its position asks
+//! ([`ryvex_codegen::pic`]). An `ifunc` is refused. Of the symbols of
+//! `llvm.used`, those that are `linkonce_odr` are kept; one of the module's
+//! own (`static` with `__attribute__((used))`) is kept if it names its
+//! section, and removed by the optimizer otherwise when nothing names it.
+//!
+//! Volatile and atomic accesses are calls the optimizer leaves alone, the
+//! atomic ones sequentially consistent (see the module `memory`).
+//!
 //! Values: `i1` is an `i8` holding 0 or 1; integers of other widths up to 64
 //! bits live in the next RYVEX integer, their upper bits cleared; `i128` is a
 //! pair of `i64`. Aggregates and vectors are taken apart into their scalar
@@ -103,6 +123,7 @@ mod freeze;
 mod intrinsics;
 mod lexer;
 mod masked;
+mod memory;
 mod parser;
 mod ssp;
 mod vectors;
@@ -158,6 +179,10 @@ pub struct Imported {
     pub stack_realign: bool,
     /// For ARMv7: whether the module is Thumb-2 code ([`thumb_mode`]).
     pub thumb: bool,
+    /// The symbols of the module that are `hidden` (those of inline
+    /// functions with `-fvisibility-inlines-hidden`, of a unit compiled with
+    /// `-fvisibility=hidden`), for [`ryvex_codegen::pic::Position::hidden`].
+    pub hidden: Vec<String>,
     /// Whether a function the module defines asks for a frame pointer
     /// ([`frame_pointer`]).
     pub frame_pointer: bool,
@@ -192,8 +217,20 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         cpu,
         stack_realign: stack_realign(module),
         thumb,
+        hidden: hidden(module),
         frame_pointer: frame_pointer(module),
     })
+}
+
+/// The symbols of a module that are `hidden`, those it defines and those it
+/// declares, sorted.
+pub fn hidden(module: &llvm::Module) -> Vec<String> {
+    let functions = module.functions.iter().filter(|f| f.hidden && !f.name.starts_with("llvm.")).map(|f| &f.name);
+    let globals = module.globals.iter().filter(|g| g.hidden).map(|g| &g.name);
+    let aliases = module.aliases.iter().filter(|a| a.hidden).map(|a| &a.name);
+    let mut out: Vec<String> = functions.chain(globals).chain(aliases).map(|n| consts::symbol(n)).collect();
+    out.sort();
+    out
 }
 
 /// Whether the module of ARMv7 is Thumb-2 code, as clang `-mthumb` writes

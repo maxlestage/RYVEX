@@ -163,7 +163,7 @@ fn from_clang(file: &[u8]) -> Object {
             });
         }
     }
-    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data }
+    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data, symbols: Default::default() }
 }
 
 /// An object of RYVEX for macOS without its reads of the global offset

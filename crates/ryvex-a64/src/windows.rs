@@ -553,8 +553,8 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
 pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     let mut module = module.clone();
     system::lower_sys(&mut module);
-    let defined: HashSet<&str> =
-        module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
+    let module = ryvex_codegen::weak::addresses_in_memory(&module);
+    let defined: HashSet<&str> = module.definitions().map(|(name, _)| name).collect();
     let conv = Conv::Windows { defined: &|name| defined.contains(name), variadic: &|name| variadic.named(name) };
     let mut functions = vec![];
     let mut data = module.data.clone();
@@ -570,7 +570,7 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     // The atomic operations it calls, whose registers are those of AAPCS64;
     // they move no register of the stack, and need no unwinding information.
     functions.extend(crate::helpers::atomics(&module));
-    Ok(Object { arch: Arch::Aarch64, os: Os::Windows, functions, data })
+    Ok(Object::of(&module, Arch::Aarch64, Os::Windows, functions, data))
 }
 
 /// The name of the entry of an executable.

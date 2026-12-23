@@ -173,7 +173,13 @@ fn probe_object(arch: Arch) -> Result<Vec<u8>> {
         relocs: vec![],
         align: 16,
     };
-    macho::write_object(&crate::Object { arch, os: crate::Os::Macos, functions: vec![main], data: vec![] })
+    macho::write_object(&crate::Object {
+        arch,
+        os: crate::Os::Macos,
+        functions: vec![main],
+        data: vec![],
+        symbols: Default::default(),
+    })
 }
 
 /// The linker: `ld64.lld`, or with the version in its name as some systems
@@ -238,8 +244,14 @@ mod tests {
             align: 16,
         };
         let object = |f| {
-            macho::write_object(&Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f], data: vec![] })
-                .unwrap()
+            macho::write_object(&Object {
+                arch: Arch::Aarch64,
+                os: Os::Macos,
+                functions: vec![f],
+                data: vec![],
+                symbols: Default::default(),
+            })
+            .unwrap()
         };
         let objects = [object(function("main", "helper")), object(function("helper", "puts"))];
         assert_eq!(needed_symbols(&objects).unwrap(), ["_puts"]);

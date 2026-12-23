@@ -269,6 +269,8 @@ impl Backend for S390x {
     /// table, by an `lgrl` (`R_390_GOTENT`). Calls are `brasl`
     /// (`R_390_PLT32DBL`) in every model.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let lowered = ryvex_codegen::weak::addresses_in_memory(module);
+        let module = &*lowered;
         let signatures = signatures(module);
         let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "s390x-linux");
@@ -286,7 +288,7 @@ impl Backend for S390x {
         functions.extend(ryvex_codegen::s390x_quad::functions(module));
         // The atomic operations it calls.
         functions.extend(helpers::atomics(module));
-        Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data })
+        Ok(Object::of(module, Arch::S390x, ryvex_codegen::Os::Linux, functions, data))
     }
 }
 

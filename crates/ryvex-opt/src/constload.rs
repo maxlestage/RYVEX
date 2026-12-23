@@ -1,7 +1,8 @@
 //! Loads from read-only data at known offsets become constants.
 //!
 //! A `load` whose address is `addr @d` (the offset in the instruction), where
-//! `@d` is data of the module that is not writable, reads bytes known now: the
+//! `@d` is data of the module that is not writable, and that no other module
+//! may replace ([`ryvex_ir::Linkage::Weak`]), reads bytes known now: the
 //! load is replaced by an integer, float or vector constant of those bytes (in the
 //! byte order of the target: little-endian for [`run`], the one given to
 //! [`run_for`]), unless the bytes hold a relocation (an address, known only at
@@ -21,7 +22,8 @@ pub fn run(m: &mut Module) -> bool {
 
 /// [`run`], for a target of the byte order given.
 pub fn run_for(m: &mut Module, order: ByteOrder) -> bool {
-    let data: HashMap<&str, &Data> = m.data.iter().filter(|d| !d.writable).map(|d| (d.name.as_str(), d)).collect();
+    let constant = |d: &&Data| !d.writable && d.linkage.is_final();
+    let data: HashMap<&str, &Data> = m.data.iter().filter(constant).map(|d| (d.name.as_str(), d)).collect();
     if data.is_empty() {
         return false;
     }

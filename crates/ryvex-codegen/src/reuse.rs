@@ -53,7 +53,7 @@ use crate::unwind::{CallSite, Cfi, Pad, Unwind};
 use crate::{CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::binary::{self, Reader, Writer};
 use ryvex_ir::reuse::{self, Cache, Stage};
-use ryvex_ir::{Callee, Clause, Data, Function, Inst, Module};
+use ryvex_ir::{Alias, Callee, Clause, Data, Function, Inst, Module};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -78,6 +78,7 @@ pub struct Reuse<'m> {
     backend: &'static str,
     functions: HashMap<&'m str, &'m Function>,
     data: HashMap<&'m str, &'m Data>,
+    aliases: HashMap<&'m str, &'m Alias>,
     /// What else than the module the code of every function reads
     /// ([`Reuse::with_context`]).
     context: Vec<u8>,
@@ -124,7 +125,7 @@ impl<'m> Reuse<'m> {
     pub fn with_context(module: &'m Module, backend: &'static str, context: Vec<u8>) -> Reuse<'m> {
         // The map a debugger needs is made with the code: not kept.
         let cache = reuse::active().filter(|_| !crate::srcmap::active());
-        let (mut functions, mut data) = (HashMap::new(), HashMap::new());
+        let (mut functions, mut data, mut aliases) = (HashMap::new(), HashMap::new(), HashMap::new());
         if cache.is_some() {
             for f in &module.functions {
                 functions.entry(f.name.as_str()).or_insert(f);
@@ -132,8 +133,11 @@ impl<'m> Reuse<'m> {
             for d in &module.data {
                 data.entry(d.name.as_str()).or_insert(d);
             }
+            for a in &module.aliases {
+                aliases.entry(a.name.as_str()).or_insert(a);
+            }
         }
-        let mut reuse = Reuse { cache, backend, functions, data, context, keys: HashMap::new() };
+        let mut reuse = Reuse { cache, backend, functions, data, aliases, context, keys: HashMap::new() };
         if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
             let wanted: Vec<(usize, String)> =
                 module.functions.iter().enumerate().map(|(i, f)| (i, reuse.key(f))).collect();
@@ -167,7 +171,13 @@ impl<'m> Reuse<'m> {
                     w.uint(d.size());
                     w.opt_str(d.section.as_deref());
                 }
-                (None, None) => w.u8(b'U'),
+                (None, None) => match self.aliases.get(name) {
+                    Some(a) => {
+                        w.u8(b'A');
+                        binary::write_linkage(&mut w, a.linkage);
+                    }
+                    None => w.u8(b'U'),
+                },
             }
         }
         // The layout of the code: its loops aligned or not, its cold blocks

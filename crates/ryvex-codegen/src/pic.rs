@@ -149,16 +149,12 @@ impl Position {
 /// For the functions of a module: whether the code reads the address of a
 /// symbol from the GOT, in the model of the code compiled on this thread
 /// ([`Position::through_got`], the module telling what it defines and what
-/// is local to it; the atomic operations the backend adds are local too,
+/// is local to it, a definition that another module may replace not being one
+/// of its own, [`crate::weak::defined`]; the atomic operations the backend adds are local too,
 /// [`crate::threads::atomics`]).
 pub fn through_got_of(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
-    use ryvex_ir::Linkage;
     let position = current();
-    let functions = module.functions.iter().map(|f| (f.name.as_str(), f.linkage));
-    let all: Vec<(&str, Linkage)> = functions.chain(module.data.iter().map(|d| (d.name.as_str(), d.linkage))).collect();
-    let defined: std::collections::HashSet<&str> = all.iter().map(|&(name, _)| name).collect();
-    let local: std::collections::HashSet<&str> =
-        all.iter().filter(|&&(_, linkage)| linkage == Linkage::Local).map(|&(name, _)| name).collect();
+    let (defined, local) = (crate::weak::defined(module), crate::weak::local(module));
     move |symbol: &str| {
         (defined.contains(symbol) || crate::threads::atomic_of_name(symbol).is_none())
             && position.through_got(symbol, defined.contains(symbol), local.contains(symbol))

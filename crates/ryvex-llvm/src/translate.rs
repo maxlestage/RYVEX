@@ -189,6 +189,10 @@ pub struct ModCx<'m> {
     /// addresses of the symbols of other modules, which are those of the
     /// shared libraries of Swift, from objects of its own (`imports`).
     pub swift: bool,
+    pub target: Target,
+    /// The volatile accesses the functions make, by the name of the
+    /// function that does each ([`crate::memory`]).
+    pub accesses: std::cell::RefCell<std::collections::BTreeMap<String, crate::memory::Access>>,
     /// The symbols the module does not define.
     pub external: std::collections::HashSet<String>,
     /// The symbols of other modules whose address the code reads.
@@ -275,7 +279,7 @@ fn keeps_more(convention: &str) -> bool {
 
 /// Whether both sides of every direct call of a function are of this module.
 fn is_ours(f: &llvm::Function) -> bool {
-    !f.is_declaration() && consts::is_local(f.linkage)
+    !f.is_declaration() && consts::linkage(f.linkage).is_local()
 }
 
 /// x86-64: a function made for AVX returns a vector of 32 bytes in ymm0,
@@ -467,8 +471,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     let lay = Layout::new(&m.types, target, m.datalayout.as_deref())?;
     let abi = lay.abi;
-    let aliases: Aliases = m.aliases.iter().map(|a| (a.name.clone(), a.aliasee.clone())).collect();
-    let funcs: HashMap<&str, &llvm::Function> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let (names, aliases) = other_names(m, &lay)?;
+    let mut funcs: HashMap<&str, &llvm::Function> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    // A call by another name is that of the function.
+    let by_symbol: HashMap<String, &llvm::Function> =
+        m.functions.iter().filter(|f| !f.is_declaration()).map(|f| (symbol(&f.name), f)).collect();
+    for a in &m.aliases {
+        if let Some(&f) = names.iter().find(|n| n.name == symbol(&a.name)).and_then(|n| by_symbol.get(&n.target)) {
+            funcs.insert(&a.name, f);
+        }
+    }
     let sigs = m
         .functions
         .iter()
@@ -492,6 +504,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         funcs,
         sigs,
         swift,
+        target,
+        accesses: Default::default(),
         external,
         imports: Default::default(),
         dynamic_allocas: Default::default(),
@@ -500,7 +514,18 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         emulated_tls: target.emulated_tls(),
         elf_tls: target.elf_tls(),
     };
-    let mut out = Module::default();
+    let mut out = Module { aliases: names, ..Default::default() };
+    // The symbols of `llvm.used` and `llvm.compiler.used`.
+    let mut used: HashSet<String> = HashSet::new();
+    let functions = m.functions.iter().filter(|f| f.linkage == llvm::Linkage::ExternWeak).map(|f| &f.name);
+    let globals = m.globals.iter().filter(|g| g.linkage == llvm::Linkage::ExternWeak);
+    if let Some(g) = globals.clone().find(|g| g.thread_local) {
+        return Err(Error::new(
+            g.line,
+            format!("@{}: a thread-local variable that may be absent (extern_weak) is not supported", g.name),
+        ));
+    }
+    out.weak_refs = functions.chain(globals.map(|g| &g.name)).map(|n| symbol(n)).collect();
     // The static constructors and destructors: (destructor, priority,
     // function), in their order in the module.
     let mut structors: Vec<(bool, i128, String)> = vec![];
@@ -525,6 +550,12 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             }
             continue;
         }
+        if matches!(g.name.as_str(), "llvm.used" | "llvm.compiler.used") {
+            if let Some(init) = &g.init {
+                used.extend(consts::data(&cx.lay, &cx.aliases, g, init)?.relocs.into_iter().map(|r| r.symbol));
+            }
+            continue;
+        }
         if g.name.starts_with("llvm.") {
             continue;
         }
@@ -540,6 +571,15 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         if g.thread_local {
             let d = consts::data(&cx.lay, &cx.aliases, g, init)?;
+            if let Some(a) = out.aliases.iter().find(|a| a.target == d.name) {
+                return Err(Error::new(
+                    g.line,
+                    format!(
+                        "@{}: another name of a thread-local variable (@{}) is not supported there",
+                        a.name, g.name
+                    ),
+                ));
+            }
             out.data.extend(ryvex_codegen::android::emulated_tls(d, cx.lay.ptr_bytes as u32));
             continue;
         }
@@ -554,7 +594,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             out.data.push(d);
             continue;
         }
-        out.data.push(consts::data(&cx.lay, &cx.aliases, g, init)?);
+        let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
+        d.section = consts::section(&g.section, target.os);
+        out.data.push(d);
     }
     // What each function asks of the stack protector, where one asks for
     // it: what a function that does not holds goes to the callers it is
@@ -568,9 +610,11 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if protector {
             g.protect = crate::ssp::of(&cx.lay, m, f);
         }
+        g.section = consts::section(&f.section, target.os);
         out.functions.push(g);
     }
     crate::freeze::drop_promises(&mut out, frozen);
+    out.functions.extend(cx.accesses.take().into_values().map(crate::memory::Access::function));
     if cx.dynamic_allocas.get() {
         let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
         // A function with such an `alloca` is protected by every level, as
@@ -596,6 +640,14 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: s, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
         });
     }
+    // An inline function or variable marked `used` is kept when nothing of
+    // the module names it.
+    let functions = out.functions.iter_mut().map(|f| (&f.name, &mut f.linkage));
+    for (name, linkage) in functions.chain(out.data.iter_mut().map(|d| (&d.name, &mut d.linkage))) {
+        if *linkage == Linkage::Once && used.contains(name) {
+            *linkage = Linkage::Weak;
+        }
+    }
     // The priorities were checked to fit 16 bits.
     match target.os {
         Os::Linux | Os::Freebsd(_) => {
@@ -618,6 +670,42 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Macos => macho_structors(&mut out, structors),
     }
     Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect() })
+}
+
+/// The aliases of a module: those of the module of RYVEX, and those that
+/// name their aliasee wherever they are read, whatever the linker chooses
+/// (the others are read by their own name).
+fn other_names(m: &llvm::Module, lay: &Layout) -> Result<(Vec<ryvex_ir::Alias>, Aliases), Error> {
+    if m.aliases.is_empty() {
+        return Ok(Default::default());
+    }
+    let all: Aliases = m.aliases.iter().map(|a| (a.name.clone(), a.aliasee.clone())).collect();
+    let functions = m.functions.iter().filter(|f| !f.is_declaration()).map(|f| (symbol(&f.name), f.linkage));
+    let globals = m.globals.iter().filter(|g| g.init.is_some()).map(|g| (symbol(&g.name), g.linkage));
+    let defined: HashMap<String, llvm::Linkage> = functions.chain(globals).collect();
+    let (mut names, mut plain) = (vec![], Aliases::new());
+    for a in &m.aliases {
+        let target = consts::eval(lay, &all, &a.aliasee.0, &a.aliasee.1).map_err(|e| Error::new(a.line, e.message))?;
+        let target = match target {
+            Some(CVal::Addr(s, offset)) => defined.get(&s).map(|&l| (s, offset, consts::linkage(l))),
+            _ => None,
+        };
+        let Some((target, offset, of)) = target.filter(|t| t.1 >= 0) else {
+            return Err(Error::new(a.line, format!("@{}: an alias of what the module does not define", a.name)));
+        };
+        let linkage = consts::linkage(a.linkage);
+        if linkage.is_final() && !linkage.is_weak() && !of.is_weak() {
+            plain.insert(a.name.clone(), a.aliasee.clone());
+        }
+        names.push(ryvex_ir::Alias { name: symbol(&a.name), linkage, target, offset: offset as u64 });
+    }
+    // An alias of an alias that is read by its name is so too.
+    let all_plain = |c: &(Ty, Const)| match &c.1 {
+        Const::Global(n) => !all.contains_key(n) || plain.contains_key(n),
+        _ => true,
+    };
+    let plain = plain.iter().filter(|(_, c)| all_plain(c)).map(|(n, c)| (n.clone(), c.clone())).collect();
+    Ok((names, plain))
 }
 
 /// The address of a constructor or a destructor, in the section the C
@@ -785,6 +873,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// of its loads or its stores (`load i32, ptr %p, align 1`), 0 for
     /// none: [`Fx::load`] and [`Fx::store`] say it of those below it.
     pub access_align: u64,
+    /// The instruction being translated is `volatile`: [`Fx::load`] and
+    /// [`Fx::store`] make volatile accesses.
+    pub volatile: bool,
     /// The values of the `fmul`, `fadd` and `fsub` marked `contract`
     /// ([`crate::contract`]).
     pub contract: Vec<Value>,
@@ -820,6 +911,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         unwind: None,
         scratch: None,
         access_align: 0,
+        volatile: false,
         contract: vec![],
         wrap: Wrap::NONE,
         frozen: vec![],
@@ -848,7 +940,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
     Ok((fx.f, fx.frozen))
 }
 
-fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
+pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
 }
 
@@ -1047,6 +1139,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn load(&mut self, ty: Type, p: Value, off: i64) -> Value {
+        if self.volatile {
+            let (at, align) = (self.ptr_add_k(p, off), self.below(ty, off));
+            return self.volatile_load(ty, at, align);
+        }
         let (base, o) = self.ptr_parts(p);
         let total = o.wrapping_add(off);
         let v = match i32::try_from(total) {
@@ -1061,6 +1157,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn store(&mut self, v: Value, p: Value, off: i64) {
+        if self.volatile {
+            let (at, align) = (self.ptr_add_k(p, off), self.below(self.ty(v), off));
+            return self.volatile_store(v, at, align);
+        }
         let (base, o) = self.ptr_parts(p);
         let total = o.wrapping_add(off);
         let s = match i32::try_from(total) {
@@ -1079,17 +1179,23 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// says of that address ([`Fx::access_align`]) leaves it below the
     /// bytes the access takes (see [`ryvex_ir::Function::align`]).
     fn misaligned(&mut self, v: Value, ty: Type, off: i64) {
+        let at = self.below(ty, off);
+        if at != 0 {
+            self.f.set_align(v, at);
+        }
+    }
+
+    /// The alignment of [`Fx::misaligned`], 0 when it is that of the access.
+    fn below(&self, ty: Type, off: i64) -> u32 {
         if self.access_align == 0 {
-            return;
+            return 0;
         }
         let at = match off {
             0 => self.access_align,
             off => self.access_align.min(1 << off.trailing_zeros()),
         };
         let bytes = if ty == Type::Ptr && self.size_type() == Type::I32 { 4 } else { ty.bytes() as u64 };
-        if at < bytes {
-            self.f.set_align(v, at as u32);
-        }
+        if at < bytes { at as u32 } else { 0 }
     }
 
     /// Reads `n` bytes (1 to 8) as an unsigned integer of the RYVEX type that
@@ -1319,6 +1425,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                         let y = self.constant(&b.0, &b.1)?;
                         self.binop(op, &a.0, x, y)
                     }
+                    ConstExpr::Icmp { cond, a, b } => {
+                        let x = self.constant(&a.0, &a.1)?;
+                        let y = self.constant(&b.0, &b.1)?;
+                        self.icmp_op(cond, &a.0, x, y)
+                    }
                 }
             }
         }
@@ -1340,7 +1451,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         if sig.swift.is_some() {
             self.f.conv = Conv::Swift;
         }
-        self.f.linkage = if consts::is_local(lf.linkage) { Linkage::Local } else { Linkage::Export };
+        self.f.linkage = consts::linkage(lf.linkage);
         self.entry = self.f.add_block();
         self.cur = self.entry;
         let params: Vec<Value> =
@@ -2024,26 +2135,37 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 vec![self.slot(size, align)?]
             }
-            InstKind::Load { ty, ptr, align, .. } => {
+            InstKind::Load { ty, ptr, atomic: true, align, .. } => {
                 let p = self.scalar_op(ptr)?;
-                self.access_align = *align;
-                let r = match self.vector_load(ty, p) {
+                self.atomic_load(ty, p, *align)?
+            }
+            InstKind::Store { value, ptr, atomic: true, align, .. } => {
+                let v = self.typed(value)?;
+                let p = self.scalar_op(ptr)?;
+                self.atomic_store(&value.ty, &v, p, *align)?;
+                vec![]
+            }
+            InstKind::Load { ty, ptr, volatile, align, .. } => {
+                let p = self.scalar_op(ptr)?;
+                (self.access_align, self.volatile) = (*align, *volatile);
+                let r = match self.vector_load(ty, p).filter(|_| !*volatile) {
                     Some(r) => Ok(r),
                     None => self.load_value(ty, p),
                 };
-                self.access_align = 0;
+                (self.access_align, self.volatile) = (0, false);
                 r?
             }
-            InstKind::Store { value, ptr, align, .. } => {
+            InstKind::Store { value, ptr, volatile, align, .. } => {
                 let v = self.typed(value)?;
                 let p = self.scalar_op(ptr)?;
-                self.access_align = *align;
-                let r = match self.vector_store(&value.ty, &v, p) {
+                (self.access_align, self.volatile) = (*align, *volatile);
+                let whole = if *volatile { Ok(false) } else { self.vector_store(&value.ty, &v, p) };
+                let r = match whole {
                     Ok(true) => Ok(()),
                     Ok(false) => self.store_value(&value.ty, v, p),
                     Err(e) => Err(e),
                 };
-                self.access_align = 0;
+                (self.access_align, self.volatile) = (0, false);
                 r?;
                 vec![]
             }
@@ -2208,51 +2330,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 r
             }
-            InstKind::AtomicRmw { op, ptr, value } => {
-                // Atomics are plain memory operations: correct for programs
-                // of one thread only.
-                let p = self.scalar_op(ptr)?;
-                let x = self.typed(value)?;
-                let old = self.load_value(&value.ty, p)?;
-                let new = match op.as_str() {
-                    "xchg" => x,
-                    "add" | "sub" | "and" | "or" | "xor" | "fadd" | "fsub" => {
-                        self.binop(op, &value.ty, old.clone(), x)?
-                    }
-                    "nand" => {
-                        let a = self.binop("and", &value.ty, old.clone(), x)?;
-                        a.into_iter()
-                            .map(|v| self.push(Inst::Unary(UnOp::Not, v), Some(self.f.value_type(v))))
-                            .collect()
-                    }
-                    "max" | "min" | "umax" | "umin" => {
-                        let cond = match op.as_str() {
-                            "max" => "sgt",
-                            "min" => "slt",
-                            "umax" => "ugt",
-                            _ => "ult",
-                        };
-                        let c = self.icmp_op(cond, &value.ty, old.clone(), x.clone())?;
-                        vec![self.select(c[0], old[0], x[0])]
-                    }
-                    o => return err(format!("atomicrmw {o} is not supported")),
-                };
-                self.store_value(&value.ty, new, p)?;
-                old
+            InstKind::AtomicRmw { op, ptr, value, align } => self.atomic_update(op, ptr, value, *align)?,
+            InstKind::CmpXchg { ptr, cmp, new, align } => self.atomic_exchange(ptr, cmp, new, *align)?,
+            InstKind::Fence => {
+                self.atomic_fence()?;
+                vec![]
             }
-            InstKind::CmpXchg { ptr, cmp, new } => {
-                let p = self.scalar_op(ptr)?;
-                let c = self.typed(cmp)?;
-                let n = self.typed(new)?;
-                let old = self.load_value(&cmp.ty, p)?;
-                let eq = self.icmp_op("eq", &cmp.ty, old.clone(), c)?;
-                let v: Vec<Value> = old.iter().zip(&n).map(|(&o, &x)| self.select(eq[0], x, o)).collect();
-                self.store_value(&cmp.ty, v, p)?;
-                let mut r = old;
-                r.push(eq[0]);
-                r
-            }
-            InstKind::Fence => vec![],
             InstKind::VaArg { list, ty } => self.va_arg(list, ty)?,
             InstKind::LandingPad { cleanup, clauses } => {
                 let name = |c: &Const| match c {
@@ -2898,7 +2981,8 @@ impl<'a, 'm> Fx<'a, 'm> {
         });
         // The callee, then the arguments.
         let target = match (direct, callee) {
-            (Some(f), _) if !(f.varargs && !f.is_declaration()) => Err(symbol(&f.name)),
+            // By the name the call has, which may be another one of `f`.
+            (Some(f), Operand::Const(Const::Global(n))) if !f.varargs || f.is_declaration() => Err(symbol(n)),
             _ => Ok(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
         };
         // Apple Silicon: the backend puts the variable arguments of a call
@@ -3386,9 +3470,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                 || matches!(self.cx.sigs.get(f.name.as_str()), Some(Ok(s))
                     if s.placed.types == types && s.extra == extra && s.sret == sret)
         });
-        let target = match by_name {
-            Some(f) => Callee::Symbol(symbol(&f.name)),
-            None => Callee::Value(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
+        let target = match (by_name, callee) {
+            (Some(_), Operand::Const(Const::Global(n))) => Callee::Symbol(symbol(n)),
+            _ => Callee::Value(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
         };
         let call = self.push(Inst::SwiftCall(target, call_args, sret), Some(Type::Ptr));
         let out: Vec<Value> =

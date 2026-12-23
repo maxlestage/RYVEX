@@ -1,0 +1,124 @@
+//! Weak symbols, those that may be absent and other names in the text and
+//! the binary formats, the verifier and the interpreter.
+
+use ryvex_ir::*;
+
+const MODULE: &str = "extern weak @absent
+extern weak @given
+once alias @half = @table+4
+weak alias @other = @f
+
+weak data mut @w align 4 = \"\\x05\\x00\\x00\\x00\"
+once data @table align 4 = \"\\x01\\x00\\x00\\x00\\x02\\x00\\x00\\x00\"
+
+once fn @f() -> i32 section \".text.special\" {
+b0:
+  v0:i32 = iconst 7
+  ret v0
+}
+
+weak fn @given() -> i32 {
+b0:
+  v0:ptr = addr @half
+  v1:i32 = load v0
+  ret v1
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @absent
+  v1:ptr = iconst 0
+  v2:i8 = icmp ne v0, v1
+  br v2, b1, b2
+b1:
+  v3:i32 = call @absent()
+  ret v3
+b2:
+  v4:i32 = call @other()
+  v5:i32 = call @given()
+  v6:i32 = iconst 10
+  v7:i32 = mul v4, v6
+  v8:i32 = add v7, v5
+  ret v8
+}
+";
+
+fn module() -> Module {
+    let m = parse::module(MODULE).unwrap_or_else(|e| panic!("{e}"));
+    verify::module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    m
+}
+
+#[test]
+fn the_text_and_the_binary_formats_keep_them() {
+    let m = module();
+    assert_eq!(m.weak_refs, ["absent", "given"]);
+    let alias =
+        |name: &str, linkage, target: &str, offset| Alias { name: name.into(), linkage, target: target.into(), offset };
+    assert_eq!(m.aliases, [alias("half", Linkage::Once, "table", 4), alias("other", Linkage::Weak, "f", 0)]);
+    let linkage = |name: &str| m.definitions().find(|d| d.0 == name).unwrap().1;
+    assert_eq!(["w", "table", "f", "given", "main"].map(linkage), {
+        use Linkage::*;
+        [Weak, Once, Once, Weak, Export]
+    });
+    assert_eq!(m.function("f").unwrap().section.as_deref(), Some(".text.special"));
+    let text = m.to_string();
+    assert_eq!(parse::module(&text).unwrap(), m, "{text}");
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+}
+
+#[test]
+fn a_name_is_what_it_stands_for_when_no_module_replaces_it() {
+    let m = module();
+    assert_eq!(m.resolve("half"), ("table", 4));
+    assert_eq!(m.resolve("other"), ("other", 0), "another module may define it");
+    assert_eq!(m.resolve("f"), ("f", 0));
+    assert!(m.may_be_absent("absent") && !m.may_be_absent("given"));
+    assert!(m.defines("other") && !m.defines("absent"));
+}
+
+#[test]
+fn the_interpreter_gives_an_absent_symbol_the_address_0() {
+    assert_eq!(interp::run(&module(), "main", &[], 1000).unwrap().code, 72);
+}
+
+#[test]
+fn an_alias_of_nothing_is_refused() {
+    let error = |change: &dyn Fn(&mut Module)| {
+        let mut m = module();
+        change(&mut m);
+        verify::module(&m).unwrap_err().to_string()
+    };
+    let e = error(&|m| m.aliases[1].target = "nothing".into());
+    assert!(e.contains("which is no function and no data"), "{e}");
+    let e = error(&|m| m.aliases[0].offset = 9);
+    assert!(e.contains("past the end"), "{e}");
+    let e = error(&|m| m.aliases[0].offset = 4 + (1 << 40));
+    assert!(e.contains("past the end"), "{e}");
+    // An alias of an alias, which names no definition.
+    let e = error(&|m| m.aliases[0].target = "other".into());
+    assert!(e.contains("which is no function and no data"), "{e}");
+    // A name of two things.
+    error(&|m| m.aliases[0].name = "main".into());
+}
+
+/// What the linkage changes of a function's fingerprint: a function that
+/// inlines another reads its body only if no other module replaces it.
+#[test]
+fn the_fingerprints_follow_what_may_be_replaced() {
+    use fingerprint::Settings;
+    let text = |linkage: &str, k: i32| {
+        format!(
+            "{linkage}fn @f() -> i32 {{\nb0:\n  v0:i32 = iconst {k}\n  ret v0\n}}\n\
+             export fn @main() -> i32 {{\nb0:\n  v0:i32 = call @f()\n  ret v0\n}}\n"
+        )
+    };
+    let print = |text: &str| {
+        let m = parse::module(text).unwrap();
+        let prints = fingerprint::module(&m, &Settings::new("x86_64-linux", 2));
+        prints.functions.iter().find(|p| p.name == "main").unwrap().digest.clone()
+    };
+    assert_ne!(print(&text("once ", 1)), print(&text("once ", 2)));
+    assert_eq!(print(&text("weak ", 1)), print(&text("weak ", 2)));
+    assert_ne!(print(&text("once ", 1)), print(&text("weak ", 1)));
+}

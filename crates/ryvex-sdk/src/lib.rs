@@ -41,7 +41,7 @@
 //! let r = b.call("times7", vec![six], Some(Type::I64));
 //! b.ret(Some(r));
 //!
-//! let module = Module { functions: vec![times7, main], data: vec![] };
+//! let module = Module { functions: vec![times7, main], data: vec![], ..Default::default() };
 //! ryvex_sdk::verify(&module)?;
 //! assert_eq!(ryvex_sdk::interpret(&module, "main", &[])?.code, 42);
 //!
@@ -70,8 +70,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// and the tools on them.
 pub mod ir {
     pub use ryvex_ir::{
-        BinOp, Block, BlockData, Builder, CastOp, Data, Error, FCond, FmaOp, Function, ICond, Inst, InstData, Linkage,
-        Module, Reloc, RelocForm, Result, SysOp, Term, Type, UnOp, Value, Wrap,
+        Alias, BinOp, Block, BlockData, Builder, CastOp, Data, Error, FCond, FmaOp, Function, ICond, Inst, InstData,
+        Linkage, Module, Reloc, RelocForm, Result, SysOp, Term, Type, UnOp, Value, Wrap,
     };
     pub use ryvex_ir::{analysis, builder, interp, parse, print, verify};
 }
@@ -81,7 +81,9 @@ pub mod opt {
     pub use ryvex_opt::{
         FUNCTION_PASSES, Level, Pass as FunctionPass, optimize, optimize_for, optimize_function, optimize_function_for,
     };
-    pub use ryvex_opt::{compact, dce, fold, globaldce, gvn, inline, licm, mem2reg, sccp, simplify_cfg, unroll};
+    pub use ryvex_opt::{
+        aliases, compact, dce, fold, globaldce, gvn, inline, licm, mem2reg, sccp, simplify_cfg, unroll,
+    };
 }
 
 /// What the backends share: architectures, the object model, ELF files.
