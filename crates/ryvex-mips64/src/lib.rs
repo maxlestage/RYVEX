@@ -202,6 +202,7 @@ fn compile(
     pic: bool,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "MIPS64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);

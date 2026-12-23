@@ -134,8 +134,9 @@
 //! linker too. Module-level inline assembly is read when it only says
 //! something of symbols (`.globl`, `.weak`, `.hidden`, `.protected`:
 //! `<iostream>` of libstdc++ asks for its initialization so), and refused
-//! otherwise. The inline assembly of a function is refused but for what the
-//! headers of C and C++ have (see the module `asm`).
+//! otherwise. The inline assembly of a function, `asm!` of Rust too, is
+//! encoded by the assembler of RYVEX on x86-64, i686 and AArch64; the other
+//! targets take an empty statement only (see the module `asm`).
 //!
 //! Volatile and atomic accesses are calls the optimizer leaves alone, the
 //! atomic ones sequentially consistent (see the module `memory`). Those of

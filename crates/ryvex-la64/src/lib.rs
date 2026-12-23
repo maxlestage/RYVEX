@@ -130,6 +130,7 @@ fn compile(
     first_form: u8,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "LoongArch64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (`frint`
     // rounds in the mode of the processor: `fnearest` in the default one).

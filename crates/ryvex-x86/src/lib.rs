@@ -238,6 +238,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// go through the PLT (`R_386_PLT32`), whose entries in a module of
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "i686", true)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for: all
     // in SSE2, `fround` with SSE4.1 (`roundsd` has no mode for it).
@@ -261,9 +262,11 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The registers of integers the allocator has, at the fewest: ebx
     // holds the address of the global offset table in position-independent
     // code that reaches a symbol.
+    let assembly = lower::AsmRegisters { pic, pointer: dynamic || realign, base: dynamic && realign };
+    lower::check_asm(&prepared.func, assembly)?;
     let fewest = Regs { frame_pointer: dynamic || realign, got: pic, base: false };
     let registers = (fewest.allocatable(Class::Int).len(), fewest.allocatable(Class::Float).len());
-    let mut lowered = lower::lower(&prepared, registers, &|sym| pic && got(sym));
+    let mut lowered = lower::lower(&prepared, registers, &|sym| pic && got(sym), assembly);
     let mut reads_got = false;
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         match inst {
@@ -409,7 +412,7 @@ impl Backend for I686 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, false));
-        functions.extend(ryvex_codegen::x86_insts::functions(module, false));
+        functions.extend(ryvex_codegen::x86_insts::functions(module));
         // The addresses of the thread-local variables it reaches.
         functions.extend(tls_functions(module));
         // The atomic operations it calls.

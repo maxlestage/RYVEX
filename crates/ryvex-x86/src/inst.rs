@@ -193,6 +193,17 @@ pub enum Imm {
 
 /// A machine instruction; `Reg` operands are 32-bit general registers or
 /// XMM registers, as their names say.
+/// What [`Inst::Asm`] holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inline {
+    pub statement: ryvex_asm::statement::Statement,
+    /// The numbers of the slots of the frame its text reaches.
+    pub slots: Vec<(ryvex_ir::Value, u32)>,
+    pub uses: Vec<Reg>,
+    pub defs: Vec<Reg>,
+    pub clobbers: u128,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     Mov {
@@ -448,6 +459,9 @@ pub enum Inst {
         pop: u32,
         x87: Option<bool>,
     },
+    /// A statement of inline assembly: its operands are in the registers it
+    /// names, and in the slots of the frame it reaches.
+    Asm(Box<Inline>),
     /// `int 0x80`; esi is cleared first when `clear_esi`.
     Int80 {
         args: Vec<Reg>,
@@ -468,6 +482,10 @@ pub enum Inst {
         pop: u16,
     },
     Ud2,
+    /// After inline assembly that wrote ebx, once its outputs are read: ebx
+    /// is the address of the global offset table again, in a function that
+    /// reads it; no code in another.
+    GotAgain,
     /// The start of a landing block: no code. The unwinder comes here with
     /// the exception in eax and the selector in edx.
     Landing,
@@ -741,6 +759,10 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
             }
+            Inst::Asm(a) => {
+                a.uses.iter_mut().for_each(|r| f(r, Use));
+                a.defs.iter_mut().for_each(|r| f(r, Def))
+            }
             Inst::Int80 { args, .. } => {
                 args.iter_mut().for_each(|r| f(r, Use));
                 f(&mut Reg::phys(EAX), Def)
@@ -751,7 +773,12 @@ impl MachInst for Inst {
                     f(r, Use)
                 }
             }
-            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::TrapIf { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Jmp { .. }
+            | Inst::Jcc { .. }
+            | Inst::Ud2
+            | Inst::GotAgain
+            | Inst::TrapIf { .. }
+            | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(EAX), Def);
                 f(&mut Reg::phys(EDX), Def)
@@ -837,6 +864,7 @@ impl MachInst for Inst {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
             Inst::Int80 { clear_esi: true, .. } => 1 << ESI,
+            Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
     }
@@ -1146,6 +1174,8 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::UcomiMem { .. }
             | Inst::CallSym { .. }
             | Inst::CallReg { .. }
+            | Inst::Asm(_)
+            | Inst::GotAgain
             | Inst::Ret { .. } => return true,
             Inst::Jmp { .. } => break,
             Inst::Mov { .. }
@@ -1964,9 +1994,21 @@ impl Asm {
                 self.calls.push(CallSite { start: at, end: self.code.len() as u32, pad: None });
                 self.after_call(*pop, *x87, frame);
             }
-            Inst::Landing => {}
+            Inst::GotAgain if frame.got => self.got_pointer(frame),
+            Inst::Landing | Inst::GotAgain => {}
             Inst::UnwindTo { block } => {
                 self.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
+            Inst::Asm(a) => {
+                let start = self.code.len() as u32;
+                let slot = |v| {
+                    let k = a.slots.iter().find(|s| s.0 == v).expect("a slot of the statement").1;
+                    (self.base, i64::from(frame.offset(FrameRef::Slot(k))))
+                };
+                // Encoded once already, before the frame was known.
+                let code = a.statement.encode(start, &slot).expect("a statement that was checked");
+                self.code.extend_from_slice(&code.bytes);
+                self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));
             }
             Inst::Int80 { clear_esi, .. } => {
                 // esi is the base of the frame of a function that moves

@@ -100,8 +100,22 @@ pub enum Operand {
     Const(Const),
     /// A `metadata` operand (of `llvm.dbg.*` and a few intrinsics), skipped.
     Metadata,
-    /// Inline assembly: the text of the assembly and its constraints.
-    Asm(String, String),
+    /// Inline assembly.
+    Asm(Box<InlineAsm>),
+}
+
+/// `asm sideeffect inteldialect "text", "constraints"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineAsm {
+    pub text: String,
+    pub constraints: String,
+    /// `sideeffect`: it does something its outputs do not say.
+    pub volatile: bool,
+    pub intel: bool,
+    /// An exception may leave it.
+    pub unwind: bool,
+    /// How many labels it may jump to ([`Term::CallBr`]).
+    pub labels: usize,
 }
 
 /// An operand with its type.
@@ -316,6 +330,10 @@ pub enum Term {
     /// `invoke ... to label %normal unwind label %landing`: the call is the
     /// last instruction of the block.
     Invoke(String, String),
+    /// `callbr ... to label %next [label %a, label %b]`: the inline assembly
+    /// that is the last instruction of the block goes on at the first block
+    /// or jumps to one of the others.
+    CallBr(String, Vec<String>),
     Resume(Typed),
     /// `indirectbr ptr %p, [label %a, ...]` (see the module `labels`).
     IndirectBr(Typed, Vec<String>),

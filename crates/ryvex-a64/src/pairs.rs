@@ -68,6 +68,7 @@ fn effect(i: &Inst) -> Effect {
         | Inst::CallSym { .. }
         | Inst::CallReg { .. }
         | Inst::Svc { .. }
+        | Inst::Asm(_)
         | Inst::B { .. }
         | Inst::BCond { .. }
         | Inst::TableBr { .. }

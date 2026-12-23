@@ -119,6 +119,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// The address of a symbol for which `got` is true is read from the global
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The accesses the IR knows to be misaligned, split as clang splits
     // them without `+unaligned-scalar-mem` (Linux emulates them, slowly).

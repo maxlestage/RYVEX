@@ -30,6 +30,10 @@
 //! in xmm0, xmm1... for floats. A function that returns its result through
 //! an address (`sret`) takes it off the stack itself (`ret 4`).
 
+mod asm;
+
+pub use asm::{AsmRegisters, check as check_asm};
+
 use crate::inst::*;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Op};
@@ -357,6 +361,8 @@ struct Lower<'a> {
     /// Whether the address of a symbol is read from the global offset
     /// table.
     through_got: &'a dyn Fn(&str) -> bool,
+    /// The registers inline assembly may have.
+    assembly: AsmRegisters,
     /// Whether the high half of each value is read ([`highs_read`]).
     high_read: Vec<bool>,
 }
@@ -384,10 +390,17 @@ fn highs_read(f: &Function) -> Vec<bool> {
 /// `integers` and `floats`: the registers of each the allocator has;
 /// `through_got`: whether the address of a symbol is read from the global
 /// offset table ([`Inst::LoadGot`]).
-pub fn lower(p: &Prepared, (integers, floats): (usize, usize), through_got: &dyn Fn(&str) -> bool) -> Lowered {
+/// `assembly`: the registers inline assembly may have.
+pub fn lower(
+    p: &Prepared,
+    (integers, floats): (usize, usize),
+    through_got: &dyn Fn(&str) -> bool,
+    assembly: AsmRegisters,
+) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         through_got,
+        assembly,
         p,
         code: VCode { blocks: vec![], classes: vec![], early: vec![] },
         lo: vec![None; f.insts.len()],
@@ -1382,6 +1395,7 @@ impl Lower<'_> {
                 let results = self.call_results(v, t);
                 self.call(words, sret, Err(target), &results)
             }
+            I::Asm(asm) => self.asm(v, &asm),
             I::Sys(op, args) => self.sys(v, op, &args),
         }
     }

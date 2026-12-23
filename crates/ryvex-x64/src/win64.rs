@@ -307,6 +307,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
+    let f = &*ryvex_codegen::asm::barriers(f, "x86-64 Windows", true)?;
     // No ymm register: the convention keeps the low halves of xmm6 to
     // xmm15 only, and passes vectors by reference.
     let f = &*ryvex_codegen::prepare::split_wide(f, "x86-64 Windows")?;
@@ -321,12 +322,13 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
     })?;
-    let prepared = Prepared::with_tables(f);
-    let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
-    rip_operands(&mut lowered.code.blocks, true);
     // As clang, without a frame pointer unless it is asked for
     // (-fno-omit-frame-pointer): rbp is one more register.
     let pointer = ryvex_codegen::frame_pointer::current();
+    let prepared = Prepared::with_tables(f);
+    lower::check_asm(&prepared.func, Conv::Win64, pointer, false)?;
+    let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
+    rip_operands(&mut lowered.code.blocks, true);
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
@@ -375,7 +377,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. }));
+            .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Asm(_)));
         // `UWOP_SAVE_XMM128` counts from rsp by 16 bytes: rsp stays a
         // multiple of 16 where XMM registers are saved.
         let leaf = leaf && !frame.saved.iter().any(|&r| r >= XMM0);

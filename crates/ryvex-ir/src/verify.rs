@@ -639,6 +639,24 @@ impl Checker<'_> {
                 )
             }
             Inst::Copy(a) => want(Some(self.ty(*a)?) == ty, "copy of another type"),
+            Inst::Asm(asm) => {
+                asm.args().try_for_each(|a| self.ty(a).map(|_| ()))?;
+                asm.check(ty, &|a| f.ty(a)).or_else(|e| self.err(format!("{v}: {e}")))
+            }
+            // Each output says its own type and register: any may be left
+            // out, and they are read in any order.
+            Inst::Result(c, n) if let Inst::Asm(asm) = f.inst(*c) => {
+                want(*n >= 1 && asm.outputs().nth(*n as usize) == ty && ty.is_some(), "not an output of the asm")?;
+                let (Some((bc, ic)), Some((bv, iv))) = (pos[c.index()], pos[v.index()]) else {
+                    return self.err(format!("{v}: result of an asm in no block"));
+                };
+                let between = &f.block(bv).insts[ic + 1..iv.max(ic + 1)];
+                want(
+                    bc == bv && iv > ic && between.iter().all(|&x| matches!(f.inst(x), Inst::Result(cc, _) if cc == c)),
+                    "a result is not right after its asm",
+                )?;
+                want(!between.iter().any(|&x| matches!(f.inst(x), Inst::Result(_, m) if m == n)), "a result read twice")
+            }
             Inst::Result(c, 1) if matches!(f.inst(*c), Inst::LandingPad { .. }) => want(
                 ty == Some(Type::I32) && pos[c.index()].is_some_and(|(b, i)| pos[v.index()] == Some((b, i + 1))),
                 "the selector of a landing pad is an i32, read right after it",

@@ -1,0 +1,300 @@
+//! A statement of the IR made ready for a backend: its registers, the
+//! operands as the text has them, and its bytes once the frame is known.
+
+use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
+use crate::template::{Operand, expand};
+use crate::{Code, Machine, assemble};
+use ryvex_ir::{Asm, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
+
+/// What a backend says of itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    pub machine: Machine,
+    pub pool: Pool<'a>,
+    /// Registers a statement may read but not change: the frame pointer,
+    /// where the function has one.
+    pub reserved: &'a [u8],
+    /// Memory of the frame is reached from its base, without a register.
+    pub frame: bool,
+    /// The text may name symbols (an object of ELF).
+    pub symbols: bool,
+}
+
+/// An operand as the text will have it.
+#[derive(Clone, Debug, PartialEq)]
+enum Place {
+    Known(Operand),
+    /// The memory of a slot of the frame plus an offset.
+    Slot(Value, i64),
+    /// A tied operand: that of the output.
+    Same(usize),
+}
+
+/// A statement with its registers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Statement {
+    machine: Machine,
+    intel: bool,
+    template: String,
+    places: Vec<Place>,
+    /// What to put in registers before: the value and its register.
+    pub inputs: Vec<(Value, Reg)>,
+    /// The registers of the outputs, in their order, and their types.
+    pub outputs: Vec<(Type, Reg)>,
+    /// The other registers it overwrites.
+    pub clobbers: Vec<Reg>,
+}
+
+/// The constant a value is, if it is one: a number, plus the address of a
+/// symbol.
+fn constant(f: &Function, v: Value) -> Option<(i64, Option<String>)> {
+    match f.inst(v) {
+        Inst::Iconst(x) => {
+            // As a signed number of its type.
+            let bits = f.value_type(v).bits();
+            Some((((*x as i64) << (64 - bits)) >> (64 - bits), None))
+        }
+        Inst::Addr(name) => Some((0, Some(name.clone()))),
+        Inst::Copy(x) => constant(f, *x),
+        Inst::Cast(CastOp::Bitcast, x) if f.value_type(*x).is_int() => constant(f, *x),
+        Inst::Cast(op @ (CastOp::Trunc | CastOp::Zext | CastOp::Sext), x) => {
+            let (n, symbol) = constant(f, *x)?;
+            let (from, to) = (f.value_type(*x).bits(), f.value_type(v).bits());
+            if symbol.is_some() {
+                // The whole address, on a target of 32 bits.
+                return (from.min(to) >= 32).then_some((n, symbol));
+            }
+            let n = match op {
+                CastOp::Zext if from < 64 => n & ((1 << from) - 1),
+                _ => n,
+            };
+            Some(((n << (64 - to)) >> (64 - to), None))
+        }
+        Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) => {
+            let ((x, s), (y, t)) = (constant(f, *a)?, constant(f, *b)?);
+            match (op, s, t) {
+                (BinOp::Add, s, None) => Some((x.wrapping_add(y), s)),
+                (BinOp::Add, None, t) => Some((x.wrapping_add(y), t)),
+                (_, s, None) => Some((x.wrapping_sub(y), s)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The slot an address is in, with the offset from it.
+fn slot(f: &Function, mut v: Value) -> Option<(Value, i64)> {
+    let mut offset = 0i64;
+    for _ in 0..16 {
+        match f.inst(v) {
+            Inst::Slot { align, .. } => return (*align <= 16).then_some((v, offset)),
+            Inst::Copy(x) => v = *x,
+            Inst::Bin(BinOp::Add, a, b, _) => {
+                let (n, None) = constant(f, *b)? else { return None };
+                offset = offset.checked_add(n)?;
+                v = *a;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a value is the stack pointer, read by an empty statement.
+fn is_stack_pointer(machine: Machine, f: &Function, v: Value) -> bool {
+    match f.inst(v) {
+        Inst::Copy(x) | Inst::Cast(CastOp::Bitcast, x) => is_stack_pointer(machine, f, *x),
+        Inst::Asm(asm) if asm.is_empty() => match &asm.operands[..] {
+            [AsmOperand::Out { place: AsmPlace::Fixed(name), .. }] => register(machine, name) == Some(stack(machine)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reads a statement of `f` for a backend, and checks that its text can be
+/// encoded.
+pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, String> {
+    let machine = target.machine;
+    let ty = |v: Value| f.value_type(v);
+    let in_frame = |i: usize| match &asm.operands[i] {
+        AsmOperand::Mem { addr, offset } if target.frame => {
+            slot(f, *addr).map(|(v, n)| (v, n + i64::from(*offset))).filter(|(_, n)| i32::try_from(*n).is_ok())
+        }
+        _ => None,
+    };
+    // A stack pointer that is read and written says only that the statement
+    // calls something: it is not one of the operands to move.
+    let sp = stack(machine);
+    let Assigned { regs, clobbers } = assign(machine, asm, &ty, &|i| in_frame(i).is_none(), &target.pool)?;
+    let empty = asm.is_empty();
+    let mut out = Statement {
+        machine,
+        intel: asm.intel,
+        template: asm.template.clone(),
+        places: vec![],
+        inputs: vec![],
+        outputs: vec![],
+        // No value is ever in xmm16 to xmm31.
+        clobbers: clobbers
+            .into_iter()
+            .filter(|r| *r != sp && !(machine.is_x86() && matches!(r, Reg::Vector(16..))))
+            .collect(),
+    };
+    let word = if machine == Machine::I686 { 4 } else { 8 };
+    let size = |t: Type| if t == Type::Ptr { word } else { t.bytes() as u8 };
+    let operand = |r: Reg, t: Type| match r {
+        Reg::Int(n) => Operand::Int { n, size: size(t) },
+        Reg::Vector(n) => Operand::Vector { n, size: size(t) },
+    };
+    let reserved = |r: Reg| matches!(r, Reg::Int(n) if target.reserved.contains(&n));
+    let kept = |r: Reg| {
+        Err(format!("inline assembly that changes the register {}, which the function needs", name(machine, r)))
+    };
+    if let Some(&r) = out.clobbers.iter().find(|r| reserved(**r)) {
+        return kept(r);
+    }
+    for (i, op) in asm.operands.iter().enumerate() {
+        let reg = || match regs[i] {
+            Some(Reg::Vector(16..)) if machine.is_x86() => Err("the registers xmm16 to xmm31 are not supported"),
+            r => r.ok_or("an operand of the assembly has no register"),
+        };
+        out.places.push(match op {
+            AsmOperand::Out { ty, .. } => {
+                let r = reg()?;
+                let read = asm.tied_to(i as u32).is_some_and(|v| r == sp && is_stack_pointer(machine, f, v));
+                if (r == sp && !read || reserved(r)) && !empty {
+                    return kept(r);
+                }
+                out.outputs.push((*ty, r));
+                Place::Known(operand(r, *ty))
+            }
+            AsmOperand::In { place: AsmPlace::Constant, value } => {
+                let (number, symbol) = constant(f, *value)
+                    .ok_or("an operand of the assembly must be a constant, and is not one after the optimizations")?;
+                if symbol.is_some() && !target.symbols {
+                    return Err("the address of a symbol in inline assembly is not supported there".into());
+                }
+                Place::Known(Operand::Const { number, symbol })
+            }
+            AsmOperand::In { value, .. } => {
+                let r = reg()?;
+                if r == sp && is_stack_pointer(machine, f, *value) {
+                    out.places.push(Place::Known(operand(r, ty(*value))));
+                    continue;
+                }
+                if r == sp || reserved(r) {
+                    return kept(r);
+                }
+                // The same value may be asked for twice in one register.
+                out.inputs.push((*value, r));
+                Place::Known(operand(r, ty(*value)))
+            }
+            AsmOperand::Tied { value, to } => {
+                let r = reg()?;
+                if r == sp {
+                    if !is_stack_pointer(machine, f, *value) {
+                        return kept(r);
+                    }
+                } else if reserved(r) {
+                    return kept(r);
+                } else {
+                    let AsmOperand::Out { ty: out_ty, .. } = &asm.operands[*to as usize] else {
+                        return Err("an operand tied to no output".into());
+                    };
+                    let from = ty(*value);
+                    if size(from).max(size(*out_ty)) > word && matches!(r, Reg::Int(_)) {
+                        return Err(format!("a value of type {from} is not one for the register the assembly wants"));
+                    }
+                    out.inputs.push((*value, r));
+                }
+                // The text has the register by the size of the type of the
+                // value; both are the same register.
+                if matches!(r, Reg::Vector(_)) {
+                    Place::Same(*to as usize)
+                } else {
+                    Place::Known(operand(r, ty(*value)))
+                }
+            }
+            AsmOperand::Mem { addr, offset } => match in_frame(i) {
+                Some((slot, offset)) => Place::Slot(slot, offset),
+                None => {
+                    let Reg::Int(base) = reg()? else { return Err("an address in a vector register".into()) };
+                    out.inputs.push((*addr, Reg::Int(base)));
+                    Place::Known(Operand::Mem { base, offset: i64::from(*offset) })
+                }
+            },
+        });
+    }
+    // The text, with the longest displacements the frame may give.
+    let code = out.encode(0, &|_| (if machine.is_x86() { 4 } else { 31 }, 0x1000))?;
+    if !target.symbols && !code.relocs.is_empty() {
+        return Err("a symbol named in inline assembly is not supported there".into());
+    }
+    if let Some((label, _)) = code.labels.first() {
+        return Err(format!(
+            "the label {label} in inline assembly inside a function is not supported (`.L{label}` or `1:` are)"
+        ));
+    }
+    Ok(out)
+}
+
+/// The name of a register for a message.
+fn name(machine: Machine, r: Reg) -> String {
+    const LOW: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
+    match (machine, r) {
+        (Machine::Aarch64, Reg::Int(31)) => "sp".into(),
+        (Machine::Aarch64, Reg::Int(n)) => format!("x{n}"),
+        (Machine::Aarch64, Reg::Vector(n)) => format!("v{n}"),
+        (_, Reg::Vector(n)) => format!("xmm{n}"),
+        (Machine::I686, Reg::Int(n @ 0..8)) => format!("e{}", LOW[n as usize]),
+        (_, Reg::Int(n @ 0..8)) => format!("r{}", LOW[n as usize]),
+        (_, Reg::Int(n)) => format!("r{n}"),
+    }
+}
+
+impl Statement {
+    /// The slots of the frame its text reaches.
+    pub fn slots(&self) -> impl Iterator<Item = Value> {
+        self.places.iter().filter_map(|p| match p {
+            Place::Slot(v, _) => Some(*v),
+            _ => None,
+        })
+    }
+
+    /// Whether nothing is written for it.
+    pub fn is_empty(&self) -> bool {
+        self.template.trim().is_empty()
+    }
+
+    /// The bytes, at the offset `base` of the function; `slot` gives the
+    /// base register of a slot of the frame and its offset from it.
+    pub fn encode(&self, base: u32, slot: &dyn Fn(Value) -> (u8, i64)) -> Result<Code, String> {
+        let mut operands: Vec<Operand> = Vec::with_capacity(self.places.len());
+        for p in &self.places {
+            operands.push(match p {
+                Place::Known(o) => o.clone(),
+                Place::Slot(v, offset) => {
+                    let (base, at) = slot(*v);
+                    Operand::Mem { base, offset: at + offset }
+                }
+                Place::Same(n) => operands[*n].clone(),
+            });
+        }
+        let text = expand(self.machine, self.intel, &self.template, &operands)?;
+        assemble(self.machine, self.intel, &text, base)
+    }
+}
+
+/// Refuses the first statement of a function that [`prepare`] does.
+pub fn check(target: &Target, f: &Function) -> Result<(), String> {
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::Asm(asm) = f.inst(v)
+            && !ryvex_codegen::asm::is_barrier(asm)
+        {
+            prepare(target, f, asm).map_err(|e| format!("@{}: inline assembly: {e}", f.name))?;
+        }
+    }
+    Ok(())
+}

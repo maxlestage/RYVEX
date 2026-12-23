@@ -978,9 +978,9 @@ define i32 @main() {
 }
 
 /// `__fastfail` in inline assembly, as the standard library of Rust writes
-/// it for Windows on ARM64, is its instruction, the code in w0; other
-/// inline assembly is still refused, and so is `brk 0xF003` for another
-/// system.
+/// it for Windows on ARM64, is its instruction, the code in w0; so is
+/// another `brk`, that the assembler of RYVEX encodes, and this one for
+/// another system.
 #[test]
 fn fastfail_is_its_instruction() {
     let abort = |triple: &str, asm: &str, constraints: &str| {
@@ -1004,13 +1004,17 @@ define void @abort_now() {{
         assert!(has_word(code, FASTFAIL_WORD), "{code:x?}");
         assert!(obj.functions.iter().all(|f| f.relocs.iter().all(|r| r.symbol != "__fastfail")));
     }
-    for (asm, constraints) in [("brk 0xF000", "{w0}"), ("brk 0xF003", "{w1}"), ("udf 0", "")] {
-        let e = imported(&abort(gnullvm, asm, constraints), false).expect_err(asm);
-        assert!(e.contains("inline assembly is not supported"), "{e}");
+    for (asm, constraints, word) in [("brk 0xF000", "{w0}", 0xd43e_0000), ("brk 0xF003", "{w1}", FASTFAIL_WORD)] {
+        let m = imported(&abort(gnullvm, asm, constraints), false).unwrap();
+        assert!(calls(&m, "abort_now", ryvex_codegen::windows::FASTFAIL).is_empty());
+        let obj = object(&m);
+        assert!(has_word(&obj.functions[0].code, word), "{asm}: {:x?}", obj.functions[0].code);
     }
+    let e = imported(&abort(gnullvm, "udf 0", ""), false).expect_err("an argument for no constraint");
+    assert!(e.contains("inline assembly is not supported"), "{e}");
     let linux = abort("aarch64-unknown-linux-gnu", "brk 0xF003", "{w0}");
-    let e = ryvex_llvm::import_for(&linux, Target::new(Arch::Aarch64, Os::Linux)).map(|_| ()).expect_err("Linux");
-    assert!(e.to_string().contains("inline assembly is not supported"), "{e}");
+    let m = ryvex_llvm::import_for(&linux, Target::new(Arch::Aarch64, Os::Linux)).unwrap().module;
+    assert!(calls(&m, "abort_now", ryvex_codegen::windows::FASTFAIL).is_empty());
 }
 
 /// The triple of MinGW for ARM64.

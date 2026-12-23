@@ -518,8 +518,8 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                     }
                     continue;
                 }
-                Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
-                    let args = f.inst(v).args();
+                ref inst if inst.is_opaque() => {
+                    let args = inst.args();
                     memory.call(&an, &args);
                     continue;
                 }

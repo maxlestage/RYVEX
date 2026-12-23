@@ -1034,6 +1034,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// The landing block of the `invoke` being translated: its call ends
     /// its block.
     pub unwind: Option<Block>,
+    /// Where the last inline assembly that may jump went
+    /// ([`ryvex_asm::template::goto_end`]).
+    pub asm_went: Option<Value>,
     /// The slot that the lanes left out of a load or a store under a mask
     /// read and write, once one needs it: see [`crate::masked`].
     pub scratch: Option<Value>,
@@ -1081,6 +1084,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         below: 0,
         repeated: false,
         unwind: None,
+        asm_went: None,
         scratch: None,
         access_align: 0,
         volatile: false,
@@ -1771,6 +1775,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                     v
                 }
                 llvm::Term::Invoke(next, landing) => vec![next.as_str(), landing.as_str()],
+                llvm::Term::CallBr(next, labels) => {
+                    let mut v = vec![next.as_str()];
+                    v.extend(labels.iter().map(|l| l.as_str()));
+                    v
+                }
                 _ => vec![],
             }
         }
@@ -2219,6 +2228,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             llvm::Term::Invoke(next, _) => {
                 self.unwind = None;
                 Term::Jump(self.block_of(next)?)
+            }
+            llvm::Term::CallBr(next, labels) => {
+                let Some(went) = self.asm_went.take() else {
+                    return err("`callbr` of inline assembly that is not supported");
+                };
+                let mut list = vec![];
+                for (n, l) in labels.iter().enumerate() {
+                    list.push((n as u64 + 1, self.block_of(l)?));
+                }
+                Term::Switch(went, list, self.block_of(next)?)
             }
             llvm::Term::Resume(v) => match self.typed(v)?.first() {
                 Some(&exception) if self.ty(exception) == Type::Ptr => Term::Resume(exception),
@@ -3309,8 +3328,8 @@ impl<'a, 'm> Fx<'a, 'm> {
         callee: &Operand,
         args: &[Arg],
     ) -> Result<Vec<Value>, Error> {
-        if let Operand::Asm(text, constraints) = callee {
-            return self.inline_asm(ret, text, constraints, args);
+        if let Operand::Asm(asm) = callee {
+            return self.inline_asm(ret, asm, args);
         }
         let mut known = None;
         if let Operand::Const(Const::Global(n)) = callee {

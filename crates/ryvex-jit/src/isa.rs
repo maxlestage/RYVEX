@@ -81,7 +81,7 @@ impl Isa {
         match self {
             Isa::X86_64 => {
                 let mut v = ryvex_codegen::x87::functions(module, true);
-                v.extend(ryvex_codegen::x86_insts::functions(module, true));
+                v.extend(ryvex_codegen::x86_insts::functions(module));
                 v.extend(ryvex_x64::helpers::sysv_calls(module));
                 v.extend(ryvex_x64::helpers::atomics(module));
                 v

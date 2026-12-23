@@ -185,6 +185,7 @@ fn compile(
     abi: Abi,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "PowerPC64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (`frim`, `frip`, `friz`, `frin`; none to the nearest even).
     let f = &*ryvex_codegen::rounding::expand(f, &|op, _| inst::frint(op).is_some());

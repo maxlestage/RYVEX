@@ -298,6 +298,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         }
         Inst::Sys(op, args) => format!("sys {op}({})", list(args)),
         Inst::Copy(a) => format!("copy {a}"),
+        Inst::Asm(asm) => asm_text(asm),
         Inst::Result(c, n) => format!("result {c}, {n}"),
         Inst::RetExtra(n, v) => format!("retx {n}, {v}"),
         Inst::LandingPad { cleanup, clauses } => {
@@ -329,6 +330,38 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
             DebugValue::Line(line, column) => format!("debug {var}, line {line}:{column}"),
         },
     }
+}
+
+fn asm_text(asm: &Asm) -> String {
+    let mut text = "asm".to_string();
+    for (said, word) in [(asm.volatile, " volatile"), (asm.memory, " memory"), (asm.intel, " intel")] {
+        if said {
+            text.push_str(word);
+        }
+    }
+    let place = |p: &AsmPlace| match p {
+        AsmPlace::Class(c) => c.name().to_string(),
+        AsmPlace::Fixed(r) => quote(r.as_bytes()),
+        AsmPlace::Constant => "constant".into(),
+    };
+    let operands: Vec<String> = asm
+        .operands
+        .iter()
+        .map(|o| match o {
+            AsmOperand::Out { ty, place: p, early } => {
+                format!("out {}{ty} {}", if *early { "early " } else { "" }, place(p))
+            }
+            AsmOperand::In { value, place: p } => format!("in {} {value}", place(p)),
+            AsmOperand::Tied { value, to } => format!("tied {to} {value}"),
+            AsmOperand::Mem { addr, offset: o } => format!("mem {addr}{}", offset(*o)),
+        })
+        .collect();
+    text.push_str(&format!(" {} [{}]", quote(asm.template.as_bytes()), operands.join(", ")));
+    if !asm.clobbers.is_empty() {
+        let names: Vec<String> = asm.clobbers.iter().map(|c| quote(c.as_bytes())).collect();
+        text.push_str(&format!(" clobber [{}]", names.join(", ")));
+    }
+    text
 }
 
 pub fn term_text(t: &Term) -> String {

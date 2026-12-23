@@ -278,6 +278,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             profile.level.name()
         )));
     }
+    let f = &*ryvex_codegen::asm::barriers(f, "ARMv7", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // Before ARMv7, no word or halfword at a misaligned address (clang's
     // `+strict-align` on Linux): those the IR knows of, and those whose

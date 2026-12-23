@@ -774,6 +774,8 @@ impl Emitter<'_, '_> {
                 unreachable!("vectors are scalarized before")
             }
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop | Inst::Debug(..) => return,
+            // Only what is left of an empty statement: the others are refused.
+            Inst::Asm(_) => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
             Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) | Inst::StackArgs(_) => unreachable!("refused"),
             Inst::Iconst(x) => match valtype(t) {

@@ -452,11 +452,13 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "Windows on ARM64")?;
+    let f = &*ryvex_codegen::asm::barriers(f, "Windows on ARM64", true)?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     refuse_variable_vectors(f, conv)?;
     let f = &*ryvex_codegen::prepare::split_wide(f, "Windows on ARM64")?;
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let prepared = Prepared::new(f);
+    lower::check_asm(&prepared.func, false)?;
     let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     pairs::merge(&mut lowered.code.blocks);

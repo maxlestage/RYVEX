@@ -285,11 +285,11 @@ impl Locations {
                     (None, _) => {}
                 }
             }
-            Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
+            ref inst if inst.is_opaque() => {
                 or(kill, &self.any);
                 or(kill, &self.unknown);
                 or(kill, &self.escaped);
-                f.inst(v).for_each_arg(|a| {
+                inst.for_each_arg(|a| {
                     let p = an.pts(a);
                     // An argument that names no object reaches none.
                     if !p.objects().is_empty() || p.is_any() {

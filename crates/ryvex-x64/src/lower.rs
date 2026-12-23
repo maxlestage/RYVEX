@@ -5,8 +5,11 @@
 //! operations that could set the upper bits (add, sub, mul, shl, neg, not on
 //! `i8` and `i16`) clear them after.
 
+mod asm;
 mod avx;
 mod simd;
+
+pub use asm::check as check_asm;
 
 use crate::inst::*;
 use ryvex_codegen::cpu::Features;
@@ -1944,6 +1947,7 @@ impl Lower<'_> {
                 let target = self.reg(p);
                 self.call(Some(sret), &args, t, Err(target), t.map(|_| v))
             }
+            I::Asm(asm) => self.asm(v, &asm),
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
                 // Linux: the number in rax; `zeroed` are arguments of the

@@ -6,7 +6,10 @@
 //! clear the upper half; those that could set bits above an `i8` or an `i16`
 //! (add, sub, mul, shl, neg, not, signed division) clear them after.
 
+mod asm;
 mod simd;
+
+pub use asm::check as check_asm;
 
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Plan};
@@ -1236,6 +1239,7 @@ impl Lower<'_> {
                 self.call(&args, sret, t, Err(target), t.map(|_| v))
             }
             // macOS: the function of libSystem; it never returns from `exit`.
+            I::Asm(asm) => self.asm(v, &asm),
             I::Sys(op, args) if self.conv.os() == Os::Macos => {
                 self.call(&args, false, t, Ok(darwin::sys_function(op).into()), t.map(|_| v));
                 if op == SysOp::Exit {

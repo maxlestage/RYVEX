@@ -248,6 +248,84 @@ pub fn read_clauses(r: &mut Reader) -> Result<Vec<Clause>> {
     (0..n).map(|_| read_clause(r)).collect()
 }
 
+fn write_place(w: &mut Writer, p: &AsmPlace) {
+    match p {
+        AsmPlace::Class(c) => {
+            w.u8(0);
+            w.u8(index_of(AsmClass::ALL, c));
+        }
+        AsmPlace::Fixed(r) => {
+            w.u8(1);
+            w.str(r);
+        }
+        AsmPlace::Constant => w.u8(2),
+    }
+}
+
+fn read_place(r: &mut Reader) -> Result<AsmPlace> {
+    match r.u8()? {
+        0 => Ok(AsmPlace::Class(r.named(AsmClass::ALL)?)),
+        1 => Ok(AsmPlace::Fixed(r.str()?)),
+        2 => Ok(AsmPlace::Constant),
+        _ => Err(bad()),
+    }
+}
+
+fn write_asm(w: &mut Writer, asm: &Asm) {
+    w.str(&asm.template);
+    w.u8(asm.intel as u8 | (asm.volatile as u8) << 1 | (asm.memory as u8) << 2);
+    w.uint(asm.operands.len() as u64);
+    for o in &asm.operands {
+        match o {
+            AsmOperand::Out { ty, place, early } => {
+                w.u8(if *early { 1 } else { 0 });
+                w.ty(*ty);
+                write_place(w, place);
+            }
+            AsmOperand::In { value, place } => {
+                w.u8(2);
+                w.value(*value);
+                write_place(w, place);
+            }
+            AsmOperand::Tied { value, to } => {
+                w.u8(3);
+                w.value(*value);
+                w.uint(*to as u64);
+            }
+            AsmOperand::Mem { addr, offset } => {
+                w.u8(4);
+                w.value(*addr);
+                w.int(*offset as i64);
+            }
+        }
+    }
+    w.uint(asm.clobbers.len() as u64);
+    asm.clobbers.iter().for_each(|c| w.str(c));
+}
+
+fn read_asm(r: &mut Reader) -> Result<Asm> {
+    let template = r.str()?;
+    let flags = r.u8()?;
+    if flags > 7 {
+        return Err(bad());
+    }
+    let n = r.count()?;
+    let mut operands = vec![];
+    for _ in 0..n {
+        operands.push(match r.u8()? {
+            early @ (0 | 1) => AsmOperand::Out { ty: r.ty()?, place: read_place(r)?, early: early == 1 },
+            2 => AsmOperand::In { value: r.value()?, place: read_place(r)? },
+            3 => AsmOperand::Tied { value: r.value()?, to: read_u32(r)? },
+            4 => AsmOperand::Mem { addr: r.value()?, offset: read_i32(r)? },
+            _ => return Err(bad()),
+        });
+    }
+    let n = r.count()?;
+    let clobbers = (0..n).map(|_| r.str()).collect::<Result<_>>()?;
+    let (intel, volatile, memory) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+    Ok(Asm { template, intel, volatile, memory, operands, clobbers })
+}
+
 /// Writes an instruction (its operands as they are).
 pub fn write_inst(w: &mut Writer, inst: &Inst) {
     match inst {
@@ -461,6 +539,10 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.value(*b);
             w.value(*c);
         }
+        Inst::Asm(asm) => {
+            w.u8(41);
+            write_asm(w, asm);
+        }
         Inst::Debug(var, what) => {
             w.u8(27);
             w.uint(*var as u64);
@@ -576,6 +658,7 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         36 => Inst::VShuffle(r.value()?, r.value()?, read_vector_bytes(r)?),
         37 => Inst::VHalf(r.value()?, r.u8()?),
         38 => Inst::VConcat(r.value()?, r.value()?),
+        41 => Inst::Asm(Box::new(read_asm(r)?)),
         39 => Inst::Fma(r.named(FmaOp::ALL)?, r.value()?, r.value()?, r.value()?),
         _ => return Err(bad()),
     })

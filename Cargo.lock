@@ -6,6 +6,7 @@ version = 4
 name = "ryvex-a64"
 version = "0.6.0"
 dependencies = [
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
 ]
@@ -20,11 +21,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryvex-asm"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
 name = "ryvex-c"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
  "ryvex-armv7",
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-la64",
@@ -180,6 +190,7 @@ version = "0.6.0"
 dependencies = [
  "ryvex-a64",
  "ryvex-armv7",
+ "ryvex-asm",
  "ryvex-c",
  "ryvex-codegen",
  "ryvex-ir",
@@ -315,6 +326,7 @@ dependencies = [
 name = "ryvex-x64"
 version = "0.6.0"
 dependencies = [
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
 ]
@@ -323,6 +335,7 @@ dependencies = [
 name = "ryvex-x86"
 version = "0.6.0"
 dependencies = [
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-opt",

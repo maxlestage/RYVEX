@@ -1073,16 +1073,28 @@ impl Parser {
                         Tok::Ident(w) => w,
                         t => return self.err(format!("expected an instruction, found {}", show(&t))),
                     };
-                    if op == "invoke" {
+                    if op == "callbr" {
+                        let mut kind = self.call()?;
+                        self.skip_to_label(&op)?;
+                        let next = self.label()?;
+                        self.expect_punct('[')?;
+                        let mut labels = vec![];
+                        while !self.eat_punct(']') {
+                            labels.push(self.label()?);
+                            self.eat_punct(',');
+                        }
+                        let InstKind::Call { callee: Operand::Asm(asm), .. } = &mut kind else {
+                            return self.err("a `callbr` that is not one of inline assembly is not supported");
+                        };
+                        asm.labels = labels.len();
+                        insts.push(Inst { name: result, kind, line });
+                        let term = Term::CallBr(next, labels);
+                        blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
+                        name = None;
+                    } else if op == "invoke" {
                         // A call, the attributes of the callee, then the two blocks.
                         let kind = self.call()?;
-                        while !(self.is_ident("to") && self.peek_at(1) == Some(&Tok::Ident("label".into()))) {
-                            if matches!(self.peek(), None | Some(Tok::Punct('}'))) {
-                                return self.err("an `invoke` without `to label`");
-                            }
-                            self.pos += 1;
-                        }
-                        self.pos += 1;
+                        self.skip_to_label(&op)?;
                         let normal = self.label()?;
                         self.expect_ident("unwind")?;
                         let landing = self.label()?;
@@ -1103,6 +1115,19 @@ impl Parser {
                 }
             }
         }
+    }
+
+    /// Skips the attributes of the callee of `invoke` or `callbr`, up to the
+    /// blocks.
+    fn skip_to_label(&mut self, op: &str) -> Result<(), Error> {
+        while !(self.is_ident("to") && self.peek_at(1) == Some(&Tok::Ident("label".into()))) {
+            if matches!(self.peek(), None | Some(Tok::Punct('}'))) {
+                return self.err(format!("an `{op}` without `to label`"));
+            }
+            self.pos += 1;
+        }
+        self.pos += 1;
+        Ok(())
     }
 
     fn label(&mut self) -> Result<String, Error> {
@@ -1160,7 +1185,7 @@ impl Parser {
                 }
                 Term::IndirectBr(place, to)
             }
-            "catchswitch" | "catchret" | "cleanupret" | "callbr" => Term::Unsupported(op.to_string()),
+            "catchswitch" | "catchret" | "cleanupret" => Term::Unsupported(op.to_string()),
             _ => return Ok(None),
         }))
     }
@@ -1418,7 +1443,16 @@ impl Parser {
             t => (t, None),
         };
         let callee = if self.eat_ident("asm") {
-            while self.ident().is_some() {
+            let (mut volatile, mut intel, mut unwind) = (false, false, false);
+            while let Some(word) = self.ident() {
+                match word {
+                    "sideeffect" => volatile = true,
+                    "inteldialect" => intel = true,
+                    "unwind" => unwind = true,
+                    // `alignstack`: the stack always is, where a function
+                    // has inline assembly.
+                    _ => {}
+                }
                 self.pos += 1;
             }
             let text = match self.next()? {
@@ -1430,7 +1464,7 @@ impl Parser {
                 Tok::Str(s) => String::from_utf8_lossy(&s).into_owned(),
                 _ => return self.err("expected the constraints of the inline assembly"),
             };
-            Operand::Asm(text, constraints)
+            Operand::Asm(Box::new(InlineAsm { text, constraints, volatile, intel, unwind, labels: 0 }))
         } else {
             self.operand(&Ty::Ptr)?
         };

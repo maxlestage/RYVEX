@@ -78,6 +78,7 @@ fn copyable(inst: &Inst) -> bool {
                 | Inst::StackSave
                 | Inst::StackRestore(_)
                 | Inst::LandingPad { .. }
+                | Inst::Asm(_)
         )
 }
 

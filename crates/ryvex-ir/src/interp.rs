@@ -519,6 +519,26 @@ impl<'m> Interpreter<'m> {
                         self.sys_other(*op, &a)?
                     }
                     Inst::Copy(a) => g(*a),
+                    // The interpreter has no machine: only an empty
+                    // statement, whose outputs are the values tied to them.
+                    Inst::Asm(asm) if asm.is_empty() => {
+                        let mut outs = vec![];
+                        for (i, o) in asm.operands.iter().enumerate() {
+                            let AsmOperand::Out { ty, .. } = o else { continue };
+                            let x = asm.tied_to(i as u32).map_or([0, 0], |x| vals[x.index()]);
+                            outs.push(if ty.is_vector() { x } else { [x[0] & self.layout.mask(*ty) as u128, 0] });
+                        }
+                        let first = if outs.is_empty() { None } else { Some(outs.remove(0)) };
+                        results.insert(v, outs);
+                        wide = first;
+                        first.map_or(0, |x| x[0] as u64)
+                    }
+                    Inst::Asm(asm) => {
+                        return fail(format!(
+                            "@{}: {v}: inline assembly is not interpreted: {:?}",
+                            f.name, asm.template
+                        ));
+                    }
                     Inst::Result(c, n) => match results.get(c).and_then(|r| r.get(*n as usize - 1)) {
                         Some(&x) => {
                             wide = Some(x);

@@ -1,0 +1,84 @@
+//! Inline assembly in the IR: its text and binary forms, what the verifier
+//! refuses, its place in the fingerprints, and the interpreter.
+
+use ryvex_ir::*;
+
+const ASM: &str = include_str!("asm.ry-ir");
+
+#[test]
+fn asm_comes_back_from_both_forms() {
+    let m = parse::module(ASM).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    let first = "asm volatile memory \"xaddl %0, %1\\n\\t# %% \\\"%k2\\\"\" [out early i32 r, mem v0+4, in q v1, \
+                 in \"rax\" v1, in constant v3, tied 0 v3] clobber [\"rcx\", \"xmm3\"]";
+    assert!(text.contains(first), "{text}");
+    assert_eq!(parse::module(&text).unwrap(), m);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    let f = &m.functions[0];
+    let bytes = binary::function(f);
+    assert_eq!(&binary::read(&bytes).unwrap(), f);
+    for cut in 0..bytes.len() {
+        assert!(binary::read(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+}
+
+#[test]
+fn the_verifier_refuses_bad_statements() {
+    let body = |asm: &str| {
+        format!("fn @f(ptr, i64) -> i64 {{\nb0:\n  v0:ptr = param 0\n  v1:i64 = param 1\n{asm}\n  ret v1\n}}")
+    };
+    let check = |asm: &str| verify::function(&parse::function(&body(asm)).unwrap()).map_err(|e| e.message);
+    check("  v2:i64 = asm \"\" [out i64 r, out i64 r]\n  v3:i64 = result v2, 1").unwrap();
+    for (asm, why) in [
+        ("  v2:i32 = asm \"\" [out i64 r]", "not its first output"),
+        ("  v2:i64 = asm \"\" [in r v1]", "not its first output"),
+        ("  asm \"\" [in r v1]", "not volatile"),
+        ("  v2:i64 = asm \"\" [out i64 constant]", "output is a constant"),
+        ("  v2:i64 = asm \"\" [out i64 r, tied 1 v1]", "no output"),
+        ("  v2:i64 = asm \"\" [out i64 r, tied 0 v1, tied 0 v1]", "two operands tied"),
+        ("  v2:f64 = asm \"\" [out f64 x, tied 0 v1]", "another kind of registers"),
+        ("  asm volatile \"\" [mem v1]", "not a ptr"),
+        ("  v2:i64 = asm \"\" [out i64 r, in r v3]\n  v3:i64 = iconst 1", "v3"),
+        ("  v2:i64 = asm \"\" [out i64 r]\n  v3:i64 = result v2, 1", "not an output"),
+        ("  v2:i64 = asm \"\" [out i64 r, out i64 r]\n  v3:i32 = result v2, 1", "not an output"),
+        ("  v2:i64 = asm \"\" [out i64 r, out i64 r]\n  v4:i64 = iconst 1\n  v3:i64 = result v2, 1", "right after"),
+        ("  v2:i64 = asm \"\" [out i64 r, out i64 r]\n  v3:i64 = result v2, 1\n  v4:i64 = result v2, 1", "read twice"),
+    ] {
+        let e = check(asm).expect_err(asm);
+        assert!(e.contains(why), "{asm}: {e:?} should say {why:?}");
+    }
+}
+
+/// Another text, constraint or clobber is another function for the caches.
+#[test]
+fn the_fingerprint_covers_the_statement() {
+    let print = |text: &str| fingerprint::canonical(&parse::module(text).unwrap().functions[0]);
+    let whole = print(ASM);
+    for (from, to) in [
+        ("xaddl", "xaddq"),
+        ("clobber [\"rcx\"", "clobber [\"rdx\""),
+        ("volatile memory \"x", "volatile \"x"),
+        ("asm intel", "asm"),
+        ("out early i32 r", "out i32 r"),
+        ("in q v1", "in r v1"),
+    ] {
+        assert!(ASM.contains(from), "{from}");
+        assert!(print(&ASM.replacen(from, to, 1)) != whole, "{from}");
+    }
+}
+
+#[test]
+fn the_interpreter_runs_only_empty_statements() {
+    let m = parse::module(ASM).unwrap();
+    // 7, the low half of 2^32 + 7, and 2 from 2.5.
+    assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 9);
+    let e = interp::run(
+        &parse::module(&ASM.replace("volatile memory \"\"", "volatile \"nop\"")).unwrap(),
+        "main",
+        &[],
+        1000,
+    );
+    let e = e.expect_err("nop").to_string();
+    assert!(e.contains("not interpreted") && e.contains("nop"), "{e}");
+}

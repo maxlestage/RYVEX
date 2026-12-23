@@ -59,7 +59,34 @@
 //! }
 //! ```
 
+macro_rules! named_enum {
+    ($(#[$m:meta])* $name:ident { $($(#[$v:meta])* $variant:ident = $text:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($(#[$v])* $variant),* }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$($name::$variant),*];
+
+            pub fn name(self) -> &'static str {
+                match self { $($name::$variant => $text),* }
+            }
+
+            pub fn from_name(s: &str) -> Option<$name> {
+                Self::ALL.iter().copied().find(|x| x.name() == s)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+    };
+}
+
 pub mod analysis;
+pub mod asm;
 pub mod binary;
 pub mod builder;
 pub mod fingerprint;
@@ -71,6 +98,7 @@ pub mod sha256;
 pub mod vector;
 pub mod verify;
 
+pub use asm::{Asm, AsmClass, AsmOperand, AsmPlace};
 pub use builder::Builder;
 
 use std::fmt;
@@ -550,32 +578,6 @@ impl fmt::Display for Block {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "b{}", self.0)
     }
-}
-
-macro_rules! named_enum {
-    ($(#[$m:meta])* $name:ident { $($variant:ident = $text:literal),* $(,)? }) => {
-        $(#[$m])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum $name { $($variant),* }
-
-        impl $name {
-            pub const ALL: &[$name] = &[$($name::$variant),*];
-
-            pub fn name(self) -> &'static str {
-                match self { $($name::$variant => $text),* }
-            }
-
-            pub fn from_name(s: &str) -> Option<$name> {
-                Self::ALL.iter().copied().find(|x| x.name() == s)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str(self.name())
-            }
-        }
-    };
 }
 
 named_enum! {
@@ -1317,10 +1319,17 @@ pub enum Inst {
     /// The value coming from each predecessor; only at the start of a block.
     Phi(Vec<(Block, Value)>),
     Sys(SysOp, Vec<Value>),
+    /// Inline assembly ([`Asm`]): opaque to every pass. One that has
+    /// effects ([`Asm::has_effects`]) is to them the call of a function
+    /// nothing is known of; another may go when nobody reads its outputs.
+    /// None is moved, merged with another or run a second time. Its value is
+    /// its first output, [`Inst::Result`] reads the others.
+    Asm(Box<Asm>),
     Copy(Value),
     /// The result number `n` (from 1) of the call that defines `call`, for
     /// functions with several results; placed right after the call, in the
-    /// same block. The first result is the value of the call itself.
+    /// same block. The first result is the value of the call itself. Or the
+    /// output `n` (from 0) of an [`Inst::Asm`], whose others may be left out.
     Result(Value, u32),
     /// Sets the result number `n` (from 1) of the function; each block that
     /// ends with `ret` sets every extra result before it.
@@ -1496,6 +1505,7 @@ impl Inst {
             }
             Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter().copied().for_each(f),
             Inst::Phi(incoming) => incoming.iter().for_each(|&(_, v)| f(v)),
+            Inst::Asm(asm) => asm.args().for_each(f),
         }
     }
 
@@ -1558,6 +1568,7 @@ impl Inst {
             }
             Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter_mut().for_each(f),
             Inst::Phi(incoming) => incoming.iter_mut().for_each(|(_, v)| f(v)),
+            Inst::Asm(asm) => asm.args_mut().for_each(f),
         }
     }
 
@@ -1572,6 +1583,9 @@ impl Inst {
     /// the stack (`alloca`, `stacksave`, `stackrestore`) move the stack
     /// pointer: none is moved across another, nor taken out of a loop.
     pub fn has_side_effects(&self) -> bool {
+        if let Inst::Asm(asm) = self {
+            return asm.has_effects();
+        }
         matches!(
             self,
             Inst::Debug(..)
@@ -1596,6 +1610,13 @@ impl Inst {
     /// Whether the instruction calls a function, of any convention.
     pub fn is_call(&self) -> bool {
         matches!(self, Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..))
+    }
+
+    /// Whether the instruction may read and write memory the module does not
+    /// show, as a function of another module may: a call, a request to the
+    /// system, inline assembly that has effects.
+    pub fn is_opaque(&self) -> bool {
+        self.is_call() || matches!(self, Inst::Sys(..)) || matches!(self, Inst::Asm(asm) if asm.has_effects())
     }
 
     /// Whether the instruction may stop the program (division by zero), read

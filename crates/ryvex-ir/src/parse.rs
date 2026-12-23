@@ -856,6 +856,7 @@ impl Parser {
                 Inst::Sys(s, self.values(')')?)
             }
             "copy" => Inst::Copy(self.value()?),
+            "asm" => self.asm()?,
             "result" => {
                 let c = self.value()?;
                 self.expect(',')?;
@@ -928,6 +929,81 @@ impl Parser {
             }
             _ => return self.err(format!("unknown instruction {op}")),
         })
+    }
+}
+
+impl Parser {
+    /// A string of UTF-8.
+    fn text(&mut self) -> Result<String> {
+        match self.next()? {
+            Tok::Str(s) => String::from_utf8(s).or_else(|_| self.err("a string that is not UTF-8")),
+            t => self.err(format!("expected a string, found {t:?}")),
+        }
+    }
+
+    /// What follows `asm`.
+    fn asm(&mut self) -> Result<Inst> {
+        let (mut volatile, mut memory, mut intel) = (false, false, false);
+        loop {
+            if self.eat_word("volatile") {
+                volatile = true;
+            } else if self.eat_word("memory") {
+                memory = true;
+            } else if self.eat_word("intel") {
+                intel = true;
+            } else {
+                break;
+            }
+        }
+        let template = self.text()?;
+        self.expect('[')?;
+        let mut operands = vec![];
+        while !self.eat_punct(']') {
+            let word = self.word()?;
+            operands.push(match word.as_str() {
+                "out" => {
+                    let early = self.eat_word("early");
+                    let ty = self.ty()?;
+                    AsmOperand::Out { ty, place: self.asm_place()?, early }
+                }
+                "in" => {
+                    let place = self.asm_place()?;
+                    AsmOperand::In { value: self.value()?, place }
+                }
+                "tied" => {
+                    let to = self.u32()?;
+                    AsmOperand::Tied { value: self.value()?, to }
+                }
+                "mem" => {
+                    let addr = self.value()?;
+                    let o = self.offset()?;
+                    let offset = i32::try_from(o).or_else(|_| self.err(format!("offset {o} is out of range")))?;
+                    AsmOperand::Mem { addr, offset }
+                }
+                w => return self.err(format!("unknown operand of asm {w}")),
+            });
+            self.eat_punct(',');
+        }
+        let mut clobbers = vec![];
+        if self.eat_word("clobber") {
+            self.expect('[')?;
+            while !self.eat_punct(']') {
+                clobbers.push(self.text()?);
+                self.eat_punct(',');
+            }
+        }
+        Ok(Inst::Asm(Box::new(Asm { template, intel, volatile, memory, operands, clobbers })))
+    }
+
+    fn asm_place(&mut self) -> Result<AsmPlace> {
+        if matches!(self.peek(), Some(Tok::Str(_))) {
+            return Ok(AsmPlace::Fixed(self.text()?));
+        }
+        let w = self.word()?;
+        if w == "constant" {
+            return Ok(AsmPlace::Constant);
+        }
+        AsmClass::from_name(&w).map(AsmPlace::Class).map_or_else(|| self.err(format!("unknown class {w}")), Ok)
     }
 }
 

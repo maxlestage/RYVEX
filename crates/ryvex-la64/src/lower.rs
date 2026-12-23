@@ -374,6 +374,8 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            // Only what is left of an empty statement: the others are refused.
+            I::Asm(_) => {}
             // The exception leaves a0, and the selector a1 when it is read.
             I::Alloca(size, align) => {
                 let (s, tmp) = (self.reg(size), self.tmp(Class::Int));

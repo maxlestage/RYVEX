@@ -105,11 +105,13 @@ fn compile_function_unwind(
             f.name
         )));
     }
+    let f = &*ryvex_codegen::asm::barriers(f, "AArch64", true)?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
     let f = &*ryvex_codegen::prepare::split_wide(f, "AArch64")?;
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let prepared = Prepared::with_tables(f);
+    lower::check_asm(&prepared.func, !matches!(conv, lower::Conv::Darwin { .. }))?;
     let mut lowered = lower::lower(&prepared, conv);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::AddrSym { dst, sym } = inst
@@ -337,8 +339,12 @@ fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], skipped: &mut [bool]) {
         return;
     }
     let heads = ryvex_codegen::layout::loop_heads(blocks.len(), |b| blocks[b].succs.clone());
-    let once =
-        |i: &Inst| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Svc { .. } | Inst::UnwindTo { .. });
+    let once = |i: &Inst| {
+        matches!(
+            i,
+            Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Svc { .. } | Inst::Asm(_) | Inst::UnwindTo { .. }
+        )
+    };
     let copies = ryvex_codegen::switches::copied_heads(
         &heads,
         |b| table(b) && !blocks[b].insts.iter().any(once),

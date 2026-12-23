@@ -87,10 +87,10 @@ fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
 }
 
 /// Whether an instruction may stop the program, or not come back: a call,
-/// a system call, a division that may trap, an `alloca` (the stack may run
-/// out).
+/// a system call, inline assembly, a division that may trap, an `alloca`
+/// (the stack may run out).
 pub(crate) fn may_stop(f: &Function, inst: &Inst) -> bool {
-    inst.is_call() || matches!(inst, Inst::Sys(..) | Inst::Alloca(..)) || division_may_trap(f, inst)
+    inst.is_opaque() || matches!(inst, Inst::Alloca(..) | Inst::Asm(_)) || division_may_trap(f, inst)
 }
 
 /// Whether a load of `l` at position `at` of block `b` runs on the first
@@ -162,10 +162,9 @@ fn hoist(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], a
     for &b in &blocks {
         for &v in &f.block(b).insts {
             match f.inst(v) {
-                Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
-                    writers.push(v)
-                }
+                Inst::Store(..) => writers.push(v),
                 Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) => loads = false,
+                inst if inst.is_opaque() => writers.push(v),
                 _ => {}
             }
         }

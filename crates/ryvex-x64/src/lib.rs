@@ -123,6 +123,7 @@ fn compile_function_unwind(
     rewrite: &dyn Fn(&mut lower::Lowered),
     os: Os,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "x86-64", true)?;
     // The vectors of 32 bytes: in ymm registers with AVX, else by halves.
     let avx = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
     let f = &*if avx {
@@ -141,10 +142,6 @@ fn compile_function_unwind(
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 (System V)", 0)?;
-    let prepared = Prepared::with_tables(f);
-    let mut lowered = lower::lower_in(&prepared, defined, callees);
-    rewrite(&mut lowered);
-    rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     // rbp is the frame pointer on macOS, as clang keeps it there, where it
     // is asked for (-fno-omit-frame-pointer), in a function that moves rsp,
     // and in one that reaches the arguments of its caller
@@ -153,6 +150,11 @@ fn compile_function_unwind(
     // register.
     let kept = ryvex_codegen::frame_pointer::current() || f.stack_args().is_some();
     let pointer = os == Os::Macos || kept || f.uses_dynamic_stack();
+    let prepared = Prepared::with_tables(f);
+    lower::check_asm(&prepared.func, lower::Conv::SysV, pointer, os != Os::Macos)?;
+    let mut lowered = lower::lower_in(&prepared, defined, callees);
+    rewrite(&mut lowered);
+    rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
@@ -213,7 +215,7 @@ fn compile_function_unwind(
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. }));
+        .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Asm(_)));
     let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, true);
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
     let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust };
@@ -429,7 +431,11 @@ fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], heads: &[bool], skipped: &m
                 && !blocks[b].insts.iter().any(|i| {
                     matches!(
                         i,
-                        Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } | Inst::UnwindTo { .. }
+                        Inst::CallSym { .. }
+                            | Inst::CallReg { .. }
+                            | Inst::Syscall { .. }
+                            | Inst::Asm(_)
+                            | Inst::UnwindTo { .. }
                     )
                 })
         },
@@ -554,7 +560,7 @@ impl Backend for X64 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, true));
-        functions.extend(ryvex_codegen::x86_insts::functions(module, true));
+        functions.extend(ryvex_codegen::x86_insts::functions(module));
         functions.extend(helpers::sysv_calls(module));
         functions.extend(helpers::atomics(module));
         // The addresses of the thread-local variables it reaches.

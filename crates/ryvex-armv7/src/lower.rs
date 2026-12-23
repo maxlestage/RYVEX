@@ -1099,6 +1099,8 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            // Only what is left of an empty statement: the others are refused.
+            I::Asm(_) => {}
             I::SwiftCall(..) => unreachable!("refused before lowering"),
             // The exception leaves r0, and the selector r1 when it is read.
             I::Alloca(size, align) => {

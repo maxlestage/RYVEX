@@ -401,7 +401,7 @@ fn reports_unsupported_constructs() {
     );
     assert!(e.message.contains("`catchswitch` is not supported") && e.message.contains("funclets"), "{e}");
     assert_eq!(e.line, 8, "{e}");
-    let e = error("define void @g() {\n  call void asm sideeffect \"nop\", \"\"()\n  ret void\n}\n");
+    let e = error("define void @g() {\n  call void asm sideeffect \"nop\", \"t\"(double 1.0)\n  ret void\n}\n");
     assert_eq!(e.line, 2, "{e}");
     let e = error("target triple = \"aarch64-unknown-linux-gnu\"\ndefine void @g() {\n  ret void\n}\n");
     assert!(e.message.contains("aarch64"), "{e}");

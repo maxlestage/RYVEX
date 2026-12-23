@@ -1,0 +1,17 @@
+[package]
+name = "ryvex-asm"
+description = "The assembler of RYVEX for the inline assembly of programs, on x86 and AArch64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+
+[lints]
+workspace = true

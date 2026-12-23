@@ -402,6 +402,7 @@ impl Analysis {
                 | Inst::Result(..)
                 | Inst::CallInd(..)
                 | Inst::SwiftCall(..)
+                | Inst::Asm(_)
                 | Inst::Sys(..) => Pts::unknown(),
                 Inst::Iconst(_)
                 | Inst::Fconst(_)
@@ -508,6 +509,7 @@ impl Analysis {
                     Inst::CallInd(..)
                     | Inst::SwiftCall(..)
                     | Inst::Sys(..)
+                    | Inst::Asm(_)
                     | Inst::RetExtra(..)
                     | Inst::StackRestore(_)
                     | Inst::Alloca(..) => inst.for_each_arg(|a| keep(&pts[a.index()], &mut escaped, KEPT)),
@@ -643,12 +645,12 @@ impl Analysis {
     }
 
     /// Whether an instruction may write the bytes of an access: a store
-    /// that may touch them, or a call or a system call that may reach
-    /// them. The instructions of the stack are left to the passes.
+    /// that may touch them, or a call, a system call or an inline assembly
+    /// that may reach them. The instructions of the stack are left to the passes.
     pub fn may_write(&self, f: &Function, v: Value, access: Access) -> bool {
         match f.inst(v) {
             Inst::Store(..) => Access::of(f, v).is_none_or(|s| self.may_alias(f, s, access)),
-            inst @ (Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..)) => {
+            inst if inst.is_opaque() => {
                 let at = self.address(access.addr);
                 if !self.private(&at) {
                     return true;

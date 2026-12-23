@@ -194,6 +194,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// and an `lw`, as on RISC-V 64. The other addresses are relative to the
 /// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
+    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 32", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The accesses the IR knows to be misaligned, split as clang splits
     // them without `+unaligned-scalar-mem` (Linux emulates them, slowly):

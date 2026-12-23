@@ -1,30 +1,67 @@
-//! Inline assembly. RYVEX has no assembler for the statements of a program:
-//! those read here are the few that real programs have in their headers and
-//! that need none.
+//! Inline assembly.
 //!
-//! - An empty statement, a barrier for the compiler. An output tied to an
-//!   input is the value of the input (`asm("" : "+r"(x))` keeps the
-//!   optimizer from knowing `x`), written to its place when the output is
-//!   in memory (`"+rm"`), and `memory` among what it changes is a call that
-//!   no optimization looks into. An output in a register it names, tied to
-//!   nothing, reads that register (`rsp`, the thread pointer): refused.
-//! - The hint of a loop that waits (`pause`, `yield`), as an empty one, and
-//!   the fence of the memory (`mfence`, `dmb ish`).
-//! - On x86-64 and i686: `int3`, and `cpuid`, `xgetbv`, `rdtsc` and `rdtscp`
-//!   with their operands in their own registers
-//!   ([`ryvex_codegen::x86_insts`]).
+//! - An empty statement is a barrier for the compiler, on every target. An
+//!   output tied to an input is the value of the input (`asm("" :
+//!   "+r"(x))` keeps the optimizer from knowing `x`), written to its place
+//!   when the output is in memory (`"+rm"`), and `memory` among what it
+//!   changes is a call that no optimization looks into. An output in a
+//!   register it names, tied to nothing, reads that register (`rsp`, the
+//!   thread pointer): only the targets below do it.
+//! - On x86-64, i686 and AArch64, any other statement is one of the IR
+//!   ([`ryvex_ir::Asm`]), which the assembler of RYVEX (`ryvex-asm`)
+//!   encodes: the constraints of LLVM say where its operands are, and its
+//!   text is written as that of GNU C ([`gnu_text`]). `asm!` of Rust comes
+//!   as such a statement too, in the syntax of Intel on x86.
 //! - Windows on ARM64: the `brk 0xF003` of `__fastfail`, as the standard
-//!   library of Rust writes it.
+//!   library of Rust writes it, is the call the backend has for it.
 //!
 //! Anything else is refused, with its text.
 
 use crate::Error;
-use crate::abi::Abi;
-use crate::llvm::{Arg, Const, Ty};
+use crate::abi::{self, Abi};
+use crate::llvm::{Arg, Const, InlineAsm, Operand, Ty, Typed};
 use crate::memory::Access;
 use crate::translate::{Fx, err};
-use ryvex_codegen::{Arch, x86_insts};
-use ryvex_ir::{Inst, Type, Value};
+use ryvex_asm::Machine;
+use ryvex_asm::assign::{self, Clobber};
+use ryvex_asm::constraints::{Choice, Constraint};
+use ryvex_asm::template;
+use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, CastOp, Inst, Lane, Type, Value};
+
+/// The two kinds of registers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bank {
+    Int,
+    Vector,
+}
+
+fn bank(machine: Machine, place: &AsmPlace) -> Bank {
+    match place {
+        AsmPlace::Class(AsmClass::Vector | AsmClass::VectorLow | AsmClass::VectorFirst) => Bank::Vector,
+        AsmPlace::Fixed(n) if matches!(assign::register(machine, n), Some(assign::Reg::Vector(_))) => Bank::Vector,
+        _ => Bank::Int,
+    }
+}
+
+/// Whether a register, in braces or not, is the stack pointer.
+fn is_stack(machine: Machine, name: &str) -> bool {
+    let name = name.trim_start_matches('{').trim_end_matches('}');
+    assign::register(machine, name) == Some(assign::stack(machine))
+}
+
+/// A number of an integer type by its sign, as a constraint reads it.
+fn signed(ty: &Ty, x: i128) -> i64 {
+    match ty {
+        Ty::Int(bits @ 2..64) => ((x << (128 - bits)) >> (128 - bits)) as i64,
+        _ => x as i64,
+    }
+}
+
+/// The constraints of a statement, apart: a register in braces may have a
+/// comma in no name.
+fn split(constraints: &str) -> impl Iterator<Item = &str> {
+    constraints.split(',').filter(|c| !c.is_empty())
+}
 
 /// The operands of a statement: what the constraints of LLVM say, in their
 /// order.
@@ -43,7 +80,7 @@ struct Operands<'a> {
 impl<'a> Operands<'a> {
     fn read(constraints: &'a str) -> Operands<'a> {
         let mut o = Operands::default();
-        for c in constraints.split(',').filter(|c| !c.is_empty()) {
+        for c in split(constraints).filter(|c| !c.starts_with('!')) {
             if let Some(changed) = c.strip_prefix('~') {
                 o.memory |= changed == "{memory}";
             } else if let Some(out) = c.strip_prefix('=') {
@@ -76,38 +113,84 @@ impl<'a> Operands<'a> {
     }
 }
 
-/// The text of a statement in the syntax of AT&T: the first of the two of
-/// each `$(...$|...$)`, which headers for both syntaxes have.
-fn at_and_t(text: &str) -> String {
+/// A text of LLVM as the assembler of RYVEX reads it: `${0:w}` is `%w0`,
+/// `$$` a dollar, `$(` a brace, and a percent sign is written twice. The
+/// labels it may jump to come after the `count` operands.
+fn gnu_text(text: &str, count: usize) -> Option<String> {
     let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        let (before, mark) = rest.split_at(at);
-        out.push_str(before);
-        rest = match mark.as_bytes().get(1) {
-            Some(b'(' | b')') => &mark[2..],
-            Some(b'|') => mark.find("$)").map_or("", |end| &mark[end..]),
-            // A dollar itself.
-            Some(b'$') => {
-                out.push('$');
-                &mark[2..]
-            }
-            _ => {
-                out.push('$');
-                &mark[1..]
-            }
-        };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => out.push_str("%%"),
+            '{' | '|' | '}' => out.extend(['%', c]),
+            '$' => match chars.next()? {
+                '$' => out.push('$'),
+                '(' => out.push('{'),
+                '|' => out.push('|'),
+                ')' => out.push('}'),
+                '{' => {
+                    let mut inside = String::new();
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            c => inside.push(c),
+                        }
+                    }
+                    let (number, modifier) = inside.split_once(':').unwrap_or((&inside, ""));
+                    if inside == ":uid" {
+                        out.push_str("%=");
+                        continue;
+                    }
+                    let n: usize = number.parse().ok()?;
+                    if n >= count {
+                        out.push_str(&template::goto_label(n - count));
+                        continue;
+                    }
+                    let modifier = match modifier {
+                        // A vector of AArch64 as `asm!` of Rust names it,
+                        // which is how one is written without a letter.
+                        "" | "v" => "",
+                        m if m.len() == 1 && m.as_bytes()[0].is_ascii_alphabetic() => m,
+                        _ => return None,
+                    };
+                    out.push('%');
+                    out.push_str(modifier);
+                    out.push_str(number);
+                }
+                d if d.is_ascii_digit() => {
+                    out.extend(['%', d]);
+                    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                        out.push(d);
+                    }
+                }
+                _ => return None,
+            },
+            c => out.push(c),
+        }
     }
-    out + rest
+    Some(out)
 }
 
-/// The instructions of a statement, each with one space between its words.
-fn instructions(text: &str) -> Vec<String> {
-    at_and_t(text)
-        .split(['\n', ';'])
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
-        .filter(|line| !line.is_empty())
-        .collect()
+/// Where an operand of the assembler of RYVEX is.
+#[derive(Clone, Debug, PartialEq)]
+enum At {
+    Register(AsmPlace),
+    Memory,
+    Constant,
+    Tied(usize),
+    Flag(String),
+    /// Two registers of x86, eax and edx.
+    Pair,
+}
+
+/// An operand of a statement, in the order of the constraints.
+struct AsmArg<'a> {
+    constraint: Constraint,
+    /// An input, or the address of an output.
+    arg: Option<&'a Arg>,
+    /// The type of the value: that of the memory for one given by its
+    /// address.
+    ty: Ty,
 }
 
 /// `__fastfail` for Windows on ARM64: `brk 0xF003` (or `brk #0xF003`), its
@@ -130,71 +213,484 @@ fn is_fastfail(instruction: &str, constraints: &str, args: &[Arg]) -> bool {
 }
 
 impl Fx<'_, '_> {
-    pub(crate) fn inline_asm(
-        &mut self,
-        ret: &Ty,
-        text: &str,
-        constraints: &str,
-        args: &[Arg],
-    ) -> Result<Vec<Value>, Error> {
-        let refused = || err(format!("inline assembly is not supported: {text:?}"));
-        let operands = Operands::read(constraints);
-        if operands.inputs.len() != args.len() {
+    pub(crate) fn inline_asm(&mut self, ret: &Ty, asm: &InlineAsm, args: &[Arg]) -> Result<Vec<Value>, Error> {
+        let refused = || err(format!("inline assembly is not supported: {:?}", asm.text));
+        let operands = Operands::read(&asm.constraints);
+        if operands.inputs.len() != args.len() || asm.unwind {
             return refused();
         }
-        let instructions = instructions(text);
-        let words: Vec<&str> = instructions.iter().map(|i| i.as_str()).collect();
-        let arch = self.cx.target.arch;
-        let x86 = matches!(arch, Arch::X86_64 | Arch::I686);
-        match words[..] {
-            [] => return self.asm_barrier(ret, &operands, args),
-            ["pause"] | ["rep nop"] | ["rep", "nop"] if x86 && *ret == Ty::Void => {
-                return self.asm_barrier(ret, &operands, args);
-            }
-            ["yield"] if arch == Arch::Aarch64 && *ret == Ty::Void => {
-                return self.asm_barrier(ret, &operands, args);
-            }
-            ["mfence"] if x86 && *ret == Ty::Void => {
-                self.atomic_fence()?;
-                return self.asm_barrier(ret, &operands, args);
-            }
-            ["dmb ish" | "dmb ishld" | "dmb ishst"] if arch == Arch::Aarch64 && *ret == Ty::Void => {
-                self.atomic_fence()?;
-                return self.asm_barrier(ret, &operands, args);
-            }
-            ["int3" | "int $3" | "int 3"] if self.cx.x86_insts && *ret == Ty::Void => {
-                self.breakpoint();
-                return Ok(vec![]);
-            }
-            [brk] if self.cx.abi == Abi::WinA64 && *ret == Ty::Void && is_fastfail(brk, constraints, args) => {
-                // The backend writes the `brk #0xF003` of the call it
-                // becomes.
-                let code = self.operand(&args[0].ty, &args[0].value)?[0];
-                self.push(Inst::Call(ryvex_codegen::windows::FASTFAIL.into(), vec![code], false), None);
-                return Ok(vec![]);
-            }
-            _ => {}
+        let machine = Machine::of(self.cx.target.arch);
+        let text = asm.text.trim();
+        // An empty statement is its values, for every target; one that
+        // reads a register as it is needs to be one of the backend.
+        let reads = |at: usize| {
+            let n = operands.outputs_in_memory[..at].iter().filter(|m| !**m).count();
+            !operands.outputs_in_memory[at]
+                && operands.outputs[n].starts_with('{')
+                && (operands.tied(at).is_none() || machine.is_some_and(|m| is_stack(m, operands.outputs[n])))
+        };
+        if text.is_empty()
+            && asm.labels == 0
+            && (machine.is_none() || !(0..operands.outputs_in_memory.len()).any(reads))
+        {
+            return self.asm_barrier(ret, &operands, args);
         }
-        if self.cx.x86_insts {
-            // clang keeps the rbx of the function around `cpuid` in the
-            // register of the second output, which has its result then.
-            let (name, ebx) = match words[..] {
-                ["xchgq %rbx,${1:q}" | "xchgq %rbx, ${1:q}", cpuid, "xchgq %rbx,${1:q}" | "xchgq %rbx, ${1:q}"]
-                    if operands.outputs_in_memory.first() == Some(&false) =>
-                {
-                    (cpuid, Some(1))
-                }
-                [one] => (one, None),
-                _ => return refused(),
+        if self.cx.abi == Abi::WinA64
+            && *ret == Ty::Void
+            && is_fastfail(&text.to_ascii_lowercase(), &asm.constraints, args)
+        {
+            // The backend writes the `brk #0xF003` of the call it becomes.
+            let code = self.operand(&args[0].ty, &args[0].value)?[0];
+            self.push(Inst::Call(ryvex_codegen::windows::FASTFAIL.into(), vec![code], false), None);
+            return Ok(vec![]);
+        }
+        match machine {
+            Some(m) => self.asm_statement(m, ret, asm, args),
+            None => refused(),
+        }
+    }
+
+    /// A statement for the assembler of RYVEX, whose operands LLVM has
+    /// written as constraints.
+    fn asm_statement(
+        &mut self,
+        machine: Machine,
+        ret: &Ty,
+        asm: &InlineAsm,
+        args: &[Arg],
+    ) -> Result<Vec<Value>, Error> {
+        let (operands, clobbers, memory, outputs) = self.asm_operands(machine, ret, asm, args)?;
+        let Some(mut text) = gnu_text(&asm.text, operands.len()) else {
+            return err(format!("inline assembly whose text is not known: {:?}", asm.text));
+        };
+        if machine.is_x86() {
+            text = template::dialect(&text, asm.intel).map_err(|e| Error::new(0, e))?;
+        }
+        let places = self.asm_places(&operands, outputs)?;
+        let (mut list, mut hidden): (Vec<AsmOperand>, Vec<AsmOperand>) = (vec![], vec![]);
+        let fixed = |n: &str| AsmPlace::Fixed(n.into());
+        let count = operands.len();
+        let word = self.lay().ptr_bytes;
+        let half = if word == 4 { Type::I32 } else { Type::I64 };
+        // The outputs: the operand, its second register, and the place in
+        // memory of one that LLVM gives by its address.
+        let mut results: Vec<(usize, Option<usize>, Option<Value>)> = vec![];
+        let mut flags = String::new();
+        for (i, (op, at)) in operands.iter().zip(&places).enumerate() {
+            // The memory of an operand given by its address.
+            let address = match op.arg {
+                Some(a) if op.constraint.indirect => Some(self.arg1(a)?),
+                _ => None,
             };
-            let special = x86_insts::Special::ALL.into_iter().find(|s| s.mnemonic() == name);
-            if let Some(special) = special
-                && let Some(values) = self.asm_special(ret, &operands, args, special, ebx)?
-            {
-                return Ok(values);
+            let output = i < outputs;
+            let early = op.constraint.early;
+            match at {
+                At::Memory => {
+                    let addr = match (address, op.arg) {
+                        (Some(p), _) => p,
+                        (None, Some(a)) => {
+                            let v = self.operand(&a.ty, &a.value)?;
+                            self.asm_spill(&op.ty, v)?
+                        }
+                        (None, None) => {
+                            // An output that is a value of the result.
+                            let (size, align) = (self.lay().size(&op.ty)?, self.lay().align(&op.ty)?);
+                            let slot = self.slot(size, align)?;
+                            results.push((i, None, Some(slot)));
+                            slot
+                        }
+                    };
+                    list.push(AsmOperand::Mem { addr, offset: 0 });
+                }
+                At::Register(place) if output => {
+                    let ty = self.asm_type(&op.ty, bank(machine, place))?.expect("checked");
+                    list.push(AsmOperand::Out { ty, place: place.clone(), early });
+                    results.push((i, None, address));
+                }
+                At::Pair if output => {
+                    list.push(AsmOperand::Out { ty: half, place: fixed("eax"), early });
+                    results.push((i, Some(count + hidden.len()), address));
+                    hidden.push(AsmOperand::Out { ty: half, place: fixed("edx"), early });
+                }
+                At::Flag(cc) if output => {
+                    if !ryvex_asm::is_condition(machine, cc) {
+                        return err(format!(
+                            "inline assembly with the condition {cc:?} of the flags, which is not known"
+                        ));
+                    }
+                    let (ty, class) =
+                        if machine.is_x86() { (Type::I8, AsmClass::Byte) } else { (Type::I32, AsmClass::Int) };
+                    list.push(AsmOperand::Out { ty, place: AsmPlace::Class(class), early: false });
+                    results.push((i, None, address));
+                    flags += &template::flag(machine, cc, i);
+                }
+                At::Constant if !output => {
+                    let value = self.asm_input(op, address)?;
+                    let [value] = value[..] else { return err("inline assembly with a constant that is no scalar") };
+                    list.push(AsmOperand::In { value, place: AsmPlace::Constant });
+                }
+                At::Register(place) => {
+                    let ty = self.asm_type(&op.ty, bank(machine, place))?.expect("checked");
+                    let value = match place {
+                        // The stack pointer is given as it is: a program
+                        // names it in a variable that it gives no value
+                        // (`register long sp asm("rsp")`).
+                        AsmPlace::Fixed(name) if is_stack(machine, name) => self.asm_stack(name, ty),
+                        _ => {
+                            let v = self.asm_input(op, address)?;
+                            self.asm_to(&op.ty, v, ty)?
+                        }
+                    };
+                    list.push(AsmOperand::In { value, place: place.clone() });
+                }
+                At::Pair => {
+                    let (lo, hi) = self.asm_halves(op, address, half)?;
+                    list.push(AsmOperand::In { value: lo, place: fixed("eax") });
+                    hidden.push(AsmOperand::In { value: hi, place: fixed("edx") });
+                }
+                At::Tied(n) => {
+                    let to = &operands[*n];
+                    match &places[*n] {
+                        At::Memory => {
+                            let AsmOperand::Mem { addr, offset } = list[*n] else { unreachable!("in memory") };
+                            if self.lay().size(&op.ty)? != self.lay().size(&to.ty)? {
+                                return err("inline assembly with an input tied to an output of another size");
+                            }
+                            let v = self.asm_input(op, address)?;
+                            self.store_value(&op.ty, v, addr)?;
+                            list.push(AsmOperand::Mem { addr, offset });
+                        }
+                        At::Register(place) => {
+                            let bank = bank(machine, place);
+                            let Some(own) = self.asm_type(&op.ty, bank)? else {
+                                return err("inline assembly with an input that does not fit the output it is tied to");
+                            };
+                            let mut value = match place {
+                                AsmPlace::Fixed(name) if is_stack(machine, name) => self.asm_stack(name, own),
+                                _ => {
+                                    let v = self.asm_input(op, address)?;
+                                    self.asm_to(&op.ty, v, own)?
+                                }
+                            };
+                            let out = self.asm_type(&to.ty, bank)?.expect("checked");
+                            if own.is_int() && out.is_int() && own.bytes() < out.bytes() {
+                                value = self.resize(value, out);
+                            }
+                            list.push(AsmOperand::Tied { value, to: *n as u32 });
+                        }
+                        At::Pair => {
+                            let second = results.iter().find(|r| r.0 == *n).and_then(|r| r.1).expect("a pair");
+                            let (lo, hi) = self.asm_halves(op, address, half)?;
+                            list.push(AsmOperand::Tied { value: lo, to: *n as u32 });
+                            hidden.push(AsmOperand::Tied { value: hi, to: second as u32 });
+                        }
+                        _ => return err("inline assembly with an input tied to an output that is not a place"),
+                    }
+                }
+                At::Flag(_) => return err("inline assembly with the flags as an input"),
+                At::Constant => return err("inline assembly with a constant as an output"),
             }
         }
-        refused()
+        list.append(&mut hidden);
+        text += &flags;
+        if asm.labels > 0 {
+            // A register says where the statement went.
+            let selector = list.len();
+            text += &template::goto_end(machine, asm.intel, selector, asm.labels);
+            list.push(AsmOperand::Out { ty: Type::I32, place: AsmPlace::Class(AsmClass::Int), early: false });
+        }
+        // One without an output is there for what it does.
+        let volatile = asm.volatile || !list.iter().any(|o| matches!(o, AsmOperand::Out { .. }));
+        let whole = Asm { template: text, intel: asm.intel, volatile, memory, operands: list, clobbers };
+        self.asm_push(whole, &operands, results, asm.labels > 0)
+    }
+
+    /// The stack pointer, as an empty statement reads it.
+    fn asm_stack(&mut self, name: &str, ty: Type) -> Value {
+        let out = AsmOperand::Out { ty, place: AsmPlace::Fixed(name.into()), early: false };
+        let asm = Asm {
+            template: String::new(),
+            intel: false,
+            volatile: false,
+            memory: false,
+            operands: vec![out],
+            clobbers: vec![],
+        };
+        self.push(Inst::Asm(Box::new(asm)), Some(ty))
+    }
+
+    /// Writes the statement, and gives the outputs that are parts of its
+    /// result, in their order.
+    fn asm_push(
+        &mut self,
+        asm: Asm,
+        operands: &[AsmArg],
+        results: Vec<(usize, Option<usize>, Option<Value>)>,
+        jumps: bool,
+    ) -> Result<Vec<Value>, Error> {
+        let types: Vec<Type> = asm.outputs().collect();
+        let outputs: Vec<usize> =
+            (0..asm.operands.len()).filter(|&i| matches!(asm.operands[i], AsmOperand::Out { .. })).collect();
+        let whole = self.push(Inst::Asm(Box::new(asm)), types.first().copied());
+        // The results follow the statement, before what reads them.
+        let values: Vec<Value> = (0..types.len())
+            .map(|n| if n == 0 { whole } else { self.push(Inst::Result(whole, n as u32), Some(types[n])) })
+            .collect();
+        let value = |i: usize| outputs.iter().position(|&o| o == i).map(|n| values[n]);
+        if jumps {
+            // The last output, which the terminator of the block reads.
+            self.asm_went = values.last().copied();
+        }
+        let mut out = vec![];
+        for (i, second, address) in results {
+            let op = &operands[i];
+            let parts = match (value(i), second) {
+                (Some(lo), Some(second)) => {
+                    let hi = value(second).expect("a register");
+                    let slot = self.slot(2 * u64::from(self.ty(lo).bytes()), 8)?;
+                    self.store(lo, slot, 0);
+                    self.store(hi, slot, self.ty(lo).bytes().into());
+                    self.load_value(&op.ty, slot)?
+                }
+                (Some(v), None) => self.asm_from(&op.ty, v)?,
+                // One in memory: its value is there now.
+                (None, _) => {
+                    let slot = address.expect("a slot");
+                    out.extend(self.load_value(&op.ty, slot)?);
+                    continue;
+                }
+            };
+            match address {
+                Some(p) => self.store_value(&op.ty, parts, p)?,
+                None => out.extend(parts),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The operands of a statement, its clobbers, whether it clobbers the
+    /// memory, and how many of the operands are outputs.
+    #[allow(clippy::type_complexity)]
+    fn asm_operands<'a>(
+        &mut self,
+        machine: Machine,
+        ret: &Ty,
+        asm: &InlineAsm,
+        args: &'a [Arg],
+    ) -> Result<(Vec<AsmArg<'a>>, Vec<String>, bool, usize), Error> {
+        let mut parts = self.asm_results(ret, &Operands::read(&asm.constraints))?.into_iter();
+        let mut args = args.iter();
+        let (mut operands, mut clobbers, mut memory, mut outputs) = (vec![], vec![], false, 0);
+        // The labels it may jump to come after all the operands.
+        for c in split(&asm.constraints).filter(|c| !c.starts_with('!')) {
+            if let Some(name) = c.strip_prefix('~') {
+                let name = name.trim_start_matches('{').trim_end_matches('}');
+                match assign::clobber(machine, name) {
+                    Some(Clobber::Memory) => memory = true,
+                    Some(Clobber::Nothing) => {}
+                    Some(Clobber::Reg(_)) => clobbers.push(name.to_string()),
+                    None => return err(format!("inline assembly clobbers {name:?}, which is no known register")),
+                }
+                continue;
+            }
+            let constraint = ryvex_asm::constraints::llvm(machine, c).map_err(|e| Error::new(0, e))?;
+            let arg = if constraint.output && !constraint.indirect { None } else { args.next() };
+            let ty = match arg {
+                None => parts.next(),
+                Some(a) if constraint.indirect => a.attrs.elementtype.clone(),
+                Some(a) => Some(a.ty.clone()),
+            };
+            let Some(ty) = ty else { return err("inline assembly with an operand of no type") };
+            outputs += constraint.output as usize;
+            operands.push(AsmArg { constraint, arg, ty });
+        }
+        // An output written early starts with the value of the input in the
+        // same register, as if they were tied; so does the stack pointer,
+        // which no statement may change.
+        for i in outputs..operands.len() {
+            let named = |c: &Constraint| match &c.choices[..] {
+                [c] => match &c.register {
+                    Some(AsmPlace::Fixed(n)) => assign::register(machine, n),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let tied = |n: usize| operands.iter().any(|o| o.constraint.choices[0].tied == Some(n as u32));
+            if let Some(r) = named(&operands[i].constraint)
+                && let Some(n) = (0..outputs).find(|&n| {
+                    let c = &operands[n].constraint;
+                    (c.early || r == assign::stack(machine)) && named(c) == Some(r) && !tied(n)
+                })
+            {
+                operands[i].constraint.choices = vec![Choice { tied: Some(n as u32), ..Choice::default() }];
+            }
+        }
+        Ok((operands, clobbers, memory, outputs))
+    }
+
+    /// Where the operands are: the first alternative that all may take.
+    fn asm_places(&self, operands: &[AsmArg], outputs: usize) -> Result<Vec<At>, Error> {
+        let most = operands.iter().map(|o| o.constraint.choices.len()).max().unwrap_or(1);
+        for n in 0..most {
+            let mut places = vec![];
+            for (i, op) in operands.iter().enumerate() {
+                let choices = &op.constraint.choices;
+                let Some(c) = (if choices.len() == 1 { choices.first() } else { choices.get(n) }) else { break };
+                match self.asm_place(op, c, i < outputs, outputs)? {
+                    Some(at) => places.push(at),
+                    None => break,
+                }
+            }
+            if places.len() == operands.len() {
+                return Ok(places);
+            }
+        }
+        err("inline assembly with an operand whose type is not one of its constraint")
+    }
+
+    fn asm_place(&self, op: &AsmArg, c: &Choice, output: bool, outputs: usize) -> Result<Option<At>, Error> {
+        if let Some(cc) = &c.flag {
+            return Ok(Some(At::Flag(cc.clone())));
+        }
+        if let Some(n) = c.tied {
+            return Ok((!output && (n as usize) < outputs).then_some(At::Tied(n as usize)));
+        }
+        let constant = match op.arg {
+            // One in a register or in memory of LLVM may be a constant too.
+            Some(a) if !output && !op.constraint.indirect && !c.constants.is_empty() => {
+                let ty = self.lay().resolve(&a.ty)?;
+                match (&a.value, self.const_int(&Typed { ty: a.ty.clone(), value: a.value.clone() })) {
+                    (_, Some(x)) => c.constants.iter().any(|r| r.has(signed(ty, x))),
+                    (Operand::Const(Const::Undef | Const::Poison), _) => false,
+                    (Operand::Const(_), None) => *ty == Ty::Ptr && c.constants.iter().any(|r| r.symbol),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if constant {
+            return Ok(Some(At::Constant));
+        }
+        let size = self.lay().size(&op.ty)?;
+        let machine = Machine::of(self.cx.target.arch).expect("one with an assembler");
+        if c.pair && size == 2 * self.lay().ptr_bytes && matches!(self.lay().resolve(&op.ty)?, Ty::Int(_)) {
+            return Ok(Some(At::Pair));
+        }
+        let place = if c.pair { Some(AsmPlace::Fixed("eax".into())) } else { c.register.clone() };
+        if let Some(place) = place
+            && self.asm_type(&op.ty, bank(machine, &place))?.is_some()
+        {
+            return Ok(Some(At::Register(place)));
+        }
+        Ok(c.memory.then_some(At::Memory))
+    }
+
+    /// The value of an input, that of the memory for one given by its
+    /// address.
+    fn asm_input(&mut self, op: &AsmArg, address: Option<Value>) -> Result<Vec<Value>, Error> {
+        match (address, op.arg) {
+            (Some(p), _) => self.load_value(&op.ty, p),
+            (None, Some(a)) => self.operand(&a.ty, &a.value),
+            (None, None) => err("inline assembly with an input without a value"),
+        }
+    }
+
+    /// The type of the IR for a value of type `ty` in a register, none when
+    /// it does not fit.
+    fn asm_type(&self, ty: &Ty, bank: Bank) -> Result<Option<Type>, Error> {
+        let size = self.lay().size(ty)?;
+        let scalar = match &self.leaves(ty)?[..] {
+            [one] if !matches!(self.lay().resolve(ty)?, Ty::Vector(..) | Ty::X86Fp80) => Some(one.ty),
+            _ => None,
+        };
+        Ok(match (bank, scalar) {
+            (Bank::Int, Some(Type::Ptr)) => Some(Type::Ptr),
+            (Bank::Int, _) if size > self.lay().ptr_bytes => None,
+            (Bank::Int, Some(t)) if t.is_float() => Some(if t == Type::F32 { Type::I32 } else { Type::I64 }),
+            (Bank::Int, t) => t,
+            (Bank::Vector, Some(t)) if t.is_float() => Some(t),
+            (Bank::Vector, _) => match size {
+                1..=4 => Some(Type::F32),
+                8 => Some(Type::F64),
+                16 => Some(abi::vector16(self.lay(), ty).unwrap_or(Type::Vector(Lane::I64))),
+                32 => Some(abi::vector32(self.lay(), ty).unwrap_or(Type::Wide(Lane::I64))),
+                _ => None,
+            },
+        })
+    }
+
+    /// The parts `v` of a value of type `ty` as the type `t` of a register
+    /// ([`Fx::asm_type`]).
+    fn asm_to(&mut self, ty: &Ty, v: Vec<Value>, t: Type) -> Result<Value, Error> {
+        if let [x] = v[..]
+            && !t.is_vector()
+        {
+            let from = self.ty(x);
+            return Ok(match (from.is_float(), t.is_float()) {
+                _ if from == t => x,
+                (true, false) => self.cast(CastOp::Bitcast, x, t),
+                (false, true) => {
+                    let int = if t == Type::F32 { Type::I32 } else { Type::I64 };
+                    let x = self.resize(x, int);
+                    self.cast(CastOp::Bitcast, x, t)
+                }
+                _ => self.resize(x, t),
+            });
+        }
+        if t.is_vector() && self.vector_lanes(ty) == Some((t, v.len())) {
+            return Ok(self.pack(t, &v));
+        }
+        let slot = self.asm_spill(ty, v)?;
+        Ok(self.load(t, slot, 0))
+    }
+
+    /// The parts of a value of type `ty` that a statement left in a
+    /// register as `v`.
+    fn asm_from(&mut self, ty: &Ty, v: Value) -> Result<Vec<Value>, Error> {
+        let t = self.ty(v);
+        let leaves = self.leaves(ty)?;
+        if let [leaf] = &leaves[..]
+            && !t.is_vector()
+        {
+            let (to, bits) = (leaf.ty, leaf.bits);
+            let x = match (t.is_float(), to.is_float()) {
+                _ if t == to => v,
+                (false, true) => {
+                    let v = self.resize(v, if to == Type::F32 { Type::I32 } else { Type::I64 });
+                    self.cast(CastOp::Bitcast, v, to)
+                }
+                (true, false) => {
+                    let v = self.cast(CastOp::Bitcast, v, if t == Type::F32 { Type::I32 } else { Type::I64 });
+                    self.resize(v, to)
+                }
+                _ => self.resize(v, to),
+            };
+            // The statement may leave anything above the bits of the type.
+            let whole = !to.is_int() || to == Type::Ptr;
+            return Ok(vec![if whole { x } else { self.canon(x, bits) }]);
+        }
+        if t.is_vector() && self.vector_lanes(ty) == Some((t, leaves.len())) {
+            return Ok(self.unpack(v));
+        }
+        let size = u64::from(t.bytes()).max(self.lay().size(ty)?);
+        let slot = self.slot(size, size.next_power_of_two().min(32))?;
+        self.store(v, slot, 0);
+        self.load_value(ty, slot)
+    }
+
+    /// A value in memory of its own, whole for the widest register it may
+    /// be read into.
+    fn asm_spill(&mut self, ty: &Ty, v: Vec<Value>) -> Result<Value, Error> {
+        let size = self.lay().size(ty)?.max(1).next_power_of_two();
+        let slot = self.slot(size.max(8), size.clamp(8, 32))?;
+        self.store_value(ty, v, slot)?;
+        Ok(slot)
+    }
+
+    fn asm_halves(&mut self, op: &AsmArg, address: Option<Value>, half: Type) -> Result<(Value, Value), Error> {
+        let v = self.asm_input(op, address)?;
+        let slot = self.asm_spill(&op.ty, v)?;
+        Ok((self.load(half, slot, 0), self.load(half, slot, half.bytes().into())))
     }
 
     /// A statement that does nothing: its outputs.
@@ -272,69 +768,26 @@ impl Fx<'_, '_> {
         };
         Ok(parts)
     }
+}
 
-    /// One of the instructions with registers of their own; nothing if its
-    /// operands are not in those. `ebx`: the output that has the ebx of
-    /// `cpuid`, whatever its register.
-    fn asm_special(
-        &mut self,
-        ret: &Ty,
-        o: &Operands,
-        args: &[Arg],
-        special: x86_insts::Special,
-        ebx: Option<usize>,
-    ) -> Result<Option<Vec<Value>>, Error> {
-        let register = |c: &str| {
-            let name = c.strip_prefix('{')?.strip_suffix('}')?;
-            ["a", "b", "c", "d"].iter().position(|r| {
-                let r = |s: &str| name == format!("{s}{r}x");
-                r("") || r("e") || r("r")
-            })
-        };
-        let word = |fx: &Self, ty: &Ty| matches!(fx.lay().resolve(ty), Ok(Ty::Int(32 | 64)));
-        let parts = self.asm_results(ret, o)?;
-        // An output in memory has no register.
-        if o.outputs_in_memory.contains(&true) || !parts.iter().all(|t| word(self, t)) {
-            return Ok(None);
+#[cfg(test)]
+mod tests {
+    use super::gnu_text;
+
+    #[test]
+    fn a_text_of_llvm_is_one_of_gnu_c() {
+        for (text, count, wanted) in [
+            ("addl $1, ${0:k}\n", 2, Some("addl %1, %k0\n")),
+            ("movl $$5, %eax", 0, Some("movl $5, %%eax")),
+            ("$(a$|b$) {c|d}", 0, Some("{a|b} %{c%|d%}")),
+            ("fmov ${0:v}.2d, $12", 13, Some("fmov %0.2d, %12")),
+            ("jmp ${1:l}; x${:uid}", 1, Some("jmp .Lryvex_goto0; x%=")),
+            ("$", 0, None),
+            ("${0:xy}", 1, None),
+            ("${0", 1, None),
+            ("$a", 1, None),
+        ] {
+            assert_eq!(gnu_text(text, count).as_deref(), wanted, "{text}");
         }
-        let mut places = vec![];
-        for (n, c) in o.outputs.iter().enumerate() {
-            let place = if ebx == Some(n) { Some(1) } else { register(c) };
-            match place {
-                Some(r) if special.uses()[r].1 || special.uses()[r].0 => places.push(r),
-                _ => return Ok(None),
-            }
-        }
-        let mut given = [None; 4];
-        for (c, a) in o.inputs.iter().zip(args) {
-            let r = match c.parse::<usize>() {
-                Ok(n) => places.get(n).copied(),
-                Err(_) => register(c),
-            };
-            match r {
-                Some(r) if given[r].is_none() && word(self, &a.ty) => {
-                    let v = self.operand(&a.ty, &a.value)?[0];
-                    given[r] = Some(self.resize(v, Type::I32));
-                }
-                _ => return Ok(None),
-            }
-        }
-        // A `cpuid` whose ecx is not given takes any: 0 here.
-        let slot = self.slot(16, 8)?;
-        for (r, v) in given.into_iter().enumerate() {
-            let v = v.unwrap_or_else(|| self.iconst(Type::I32, 0));
-            self.store(v, slot, 4 * r as i64);
-        }
-        self.push(Inst::Call(special.function().into(), vec![slot], false), None);
-        if o.memory {
-            self.access(Access::Barrier, vec![], None);
-        }
-        let mut out = vec![];
-        for (ty, r) in parts.iter().zip(places) {
-            let v = self.load(Type::I32, slot, 4 * r as i64);
-            let to = self.scalar(ty)?.ty();
-            out.push(self.resize(v, to));
-        }
-        Ok(Some(out))
     }
 }

@@ -349,6 +349,10 @@ fn prepare(m: &Module) -> Result<Module> {
         }
     }
     for f in &mut module.functions {
+        // Before the vectors, which an empty statement may have.
+        if let std::borrow::Cow::Owned(g) = ryvex_codegen::asm::barriers(f, "WebAssembly", false)? {
+            *f = g;
+        }
         if let std::borrow::Cow::Owned(g) = ryvex_codegen::prepare::without_vectors(f)? {
             *f = g;
         }

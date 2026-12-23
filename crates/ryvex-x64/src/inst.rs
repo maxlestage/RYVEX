@@ -1038,6 +1038,30 @@ pub enum Inst {
         src: Reg,
         at: FrameRef,
     },
+    /// A statement of inline assembly: its operands are in the registers it
+    /// names, and in the slots of the frame it reaches.
+    Asm(Box<Inline>),
+}
+
+/// What [`Inst::Asm`] holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inline {
+    pub statement: ryvex_asm::statement::Statement,
+    /// The numbers of the slots of the frame its text reaches.
+    pub slots: Vec<(ryvex_ir::Value, u32)>,
+    pub uses: Vec<Reg>,
+    pub defs: Vec<Reg>,
+    pub clobbers: u128,
+    /// It has a vector of 32 bytes.
+    pub wide: bool,
+}
+
+/// The register of the allocator a register of inline assembly is.
+pub fn asm_reg(r: ryvex_asm::assign::Reg) -> Reg {
+    match r {
+        ryvex_asm::assign::Reg::Int(n) => Reg::phys(n),
+        ryvex_asm::assign::Reg::Vector(n) => Reg::phys(XMM0 + n),
+    }
 }
 
 /// What a call, or a return, does with the high halves of the ymm
@@ -1067,6 +1091,9 @@ impl Inst {
     pub fn writes_ymm(&self) -> bool {
         if let Inst::Rip { inst, .. } = self {
             return inst.writes_ymm();
+        }
+        if let Inst::Asm(a) = self {
+            return a.wide;
         }
         matches!(
             self,
@@ -1307,6 +1334,10 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 f(&mut Reg::phys(RAX), Def)
             }
+            Inst::Asm(a) => {
+                a.uses.iter_mut().for_each(|r| f(r, Use));
+                a.defs.iter_mut().for_each(|r| f(r, Def))
+            }
             Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::MovY { dst, src } => {
                 f(src, Use);
@@ -1505,6 +1536,7 @@ impl MachInst for Inst {
         match self {
             Inst::CallSym { clobbers, .. } | Inst::CallReg { clobbers, .. } => *clobbers,
             Inst::Syscall { .. } => (1 << RCX) | (1 << R11),
+            Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
     }
@@ -1744,6 +1776,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::LeaRounded { .. }
             | Inst::CallSym { .. }
             | Inst::CallReg { .. }
+            | Inst::Asm(_)
             | Inst::Ret { .. } => return true,
             Inst::Jmp { .. } | Inst::TableJmp { .. } => break,
             Inst::TableAddr { .. }
@@ -2823,6 +2856,18 @@ impl Asm {
                 self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Syscall { .. } => self.code.extend_from_slice(&[0x0f, 0x05]),
+            Inst::Asm(a) => {
+                let start = self.code.len() as u32;
+                let slot = |v| {
+                    let k = a.slots.iter().find(|s| s.0 == v).expect("a slot of the statement").1;
+                    let (base, off) = frame.at(frame.offset(FrameRef::Slot(k)));
+                    (base.num(), i64::from(off))
+                };
+                // Encoded once already, before the frame was known.
+                let code = a.statement.encode(start, &slot).expect("a statement that was checked");
+                self.code.extend_from_slice(&code.bytes);
+                self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));
+            }
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(0xeb, &[0xe9], *target)

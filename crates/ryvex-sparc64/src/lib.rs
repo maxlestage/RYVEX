@@ -175,6 +175,7 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// the function keeps in `%l7`, computed after the `save`
 /// ([`Asm::got_pointer`]); calls go through the PLT (`R_SPARC_WPLT30`).
 fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "SPARC64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The accesses the IR knows to be misaligned, in pieces of the
     // alignment known, as clang writes them; those that hint their

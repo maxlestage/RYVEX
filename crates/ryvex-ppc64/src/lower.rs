@@ -361,6 +361,8 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            // Only what is left of an empty statement: the others are refused.
+            I::Asm(_) => {}
             // The exception leaves r3, and the selector r4 when it is read.
             // r2 is not read here, whatever the unwinder left in it: the
             // epilogue takes back the caller's from the frame.

@@ -154,7 +154,7 @@ fn cheap(f: &Function, from: Block, v: Value) -> bool {
             // A call or a system call after that access may have freed the
             // memory (`free`, `munmap`), and the condition say it did: only
             // a slot is still there.
-            let frees = |u: Value| f.inst(u).is_call() || matches!(f.inst(u), Inst::Sys(..) | Inst::StackRestore(_));
+            let frees = |u: Value| f.inst(u).is_opaque() || matches!(f.inst(u), Inst::StackRestore(_));
             let kept = insts.iter().rev().take_while(|&&u| !frees(u)).any(|&u| touches(u));
             kept && !f.tag(v).is_none() || insts.iter().any(|&u| touches(u)) && in_slot(f, a, o, bytes)
         }

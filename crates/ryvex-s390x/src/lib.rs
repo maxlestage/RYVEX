@@ -122,6 +122,7 @@ fn compile(
     first_form: u8,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::asm::barriers(f, "s390x", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (`fidbr` and `fiebr`, of every mode).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| true);

@@ -1,0 +1,38 @@
+; Inline assembly: every kind of operand, in the text and the binary form.
+; The statements with an empty text run in the interpreter, which gives an
+; output the value tied to it.
+
+data mut @word align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
+
+fn @kinds(ptr, i64, f64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:f64 = param 2
+  v3:i64 = iconst 12
+  v4:i32 = asm volatile memory "xaddl %0, %1\n\t# %% \"%k2\"" [out early i32 r, mem v0+4, in q v1, in "rax" v1, in constant v3, tied 0 v3] clobber ["rcx", "xmm3"]
+  v5:f64 = asm intel "movsd %0, %1" [out f64 x, in xlow v2]
+  v6:ptr = addr @word
+  asm volatile "" [mem v6-8, in legacy v1, in xfirst v5]
+  v7:i64 = asm "cpuid" [out i64 "rax", out i64 "rbx", out early i32 "rcx", tied 0 v1]
+  v8:i32 = result v7, 2
+  v9:i64 = zext v8
+  v10:i64 = add v7, v9
+  ret v10
+}
+
+fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 4294967303
+  v1:f64 = fconst 2.5
+  v2:i32 = asm "" [out i32 r, out f64 x, out i64 r, tied 2 v0, tied 1 v1, tied 0 v0]
+  v3:f64 = result v2, 1
+  v4:i64 = result v2, 2
+  asm volatile memory "" []
+  v5:i64 = fptosi v3
+  v6:i64 = zext v2
+  v7:i64 = sub v4, v0
+  v8:i64 = add v5, v6
+  v9:i64 = add v7, v8
+  ret v9
+}

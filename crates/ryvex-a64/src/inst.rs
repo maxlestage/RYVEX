@@ -218,6 +218,17 @@ pub enum FrameRef {
     Spill(u32),
 }
 
+/// What [`Inst::Asm`] holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inline {
+    /// None: an empty one, which only keeps the order of the loads and the
+    /// stores around it.
+    pub statement: Option<ryvex_asm::statement::Statement>,
+    pub uses: Vec<Reg>,
+    pub defs: Vec<Reg>,
+    pub clobbers: u128,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     /// `mov`: 64 bits, or 32 clearing the upper half.
@@ -489,6 +500,9 @@ pub enum Inst {
     Svc {
         args: Vec<Reg>,
     },
+    /// A statement of inline assembly, its operands in the registers it
+    /// names.
+    Asm(Box<Inline>),
     B {
         target: usize,
     },
@@ -840,6 +854,10 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
             }
+            Inst::Asm(a) => {
+                a.uses.iter_mut().for_each(|r| f(r, Use));
+                a.defs.iter_mut().for_each(|r| f(r, Def))
+            }
             Inst::Svc { args } => {
                 args.iter_mut().for_each(|r| f(r, Use));
                 f(&mut Reg::phys(X0), Def)
@@ -907,6 +925,7 @@ impl MachInst for Inst {
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
     }
@@ -1607,6 +1626,16 @@ impl Asm {
                 self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Svc { .. } => self.w(SVC0),
+            Inst::Asm(a) => {
+                let start = self.code.len() as u32;
+                if let Some(statement) = &a.statement {
+                    // Encoded once already, before the lowering.
+                    let slot = |_| unreachable!("an address is in a register");
+                    let code = statement.encode(start, &slot).expect("a statement that was checked");
+                    self.code.extend_from_slice(&code.bytes);
+                    self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));
+                }
+            }
             Inst::B { target } => {
                 if next_block != Some(*target) {
                     self.branch(0x1400_0000, *target, None, false)
