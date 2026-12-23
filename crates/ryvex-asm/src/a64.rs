@@ -4,6 +4,7 @@
 
 mod memory;
 mod neon;
+mod single;
 mod system;
 
 use crate::source::{Expr, Fix, FixKind, Result, Source, Syntax, split_operands};
@@ -58,6 +59,8 @@ enum Op {
     Vec(u32, Lanes),
     /// One lane: the register, the logarithm of its bytes, its number.
     Lane(u32, u32, u32),
+    /// Four bytes of a vector, `v2.4b[1]`.
+    Four(u32, u32),
     /// The first register of a list, how many, and the lane of each.
     List(u32, u32, Lanes, Option<u32>),
     Imm(Expr),
@@ -141,6 +144,9 @@ fn vector(text: &str) -> Option<Op> {
         None => (rest, None),
     };
     if let Some(i) = index {
+        if lanes == "4b" {
+            return (i < 4).then_some(Op::Four(n, i));
+        }
         let size =
             ["b", "h", "s", "d"].iter().position(|s| lanes.trim_start_matches(|c: char| c.is_ascii_digit()) == *s)?;
         return (i < 16 >> size).then_some(Op::Lane(n, size as u32, i));
@@ -528,7 +534,7 @@ fn integer(name: &str, ops: &[Op]) -> Result<Option<u32>> {
             all.extend_from_slice(ops);
             add((name == "cmp") as u32, 1, &all)?
         }
-        "neg" | "negs" => {
+        "neg" | "negs" if !matches!(ops.first(), Some(Op::Vec(..) | Op::Reg(Reg { width: Width::D, .. }))) => {
             let [d, rest @ ..] = ops else { return wrong() };
             let Some(Op::Reg(_)) = rest.first() else { return wrong() };
             let mut all = vec![d.clone(), zero_like(d)];
@@ -879,7 +885,11 @@ fn add_other(sub: u32, flags: u32, ops: &[Op]) -> Result<u32> {
     if flags == 1 {
         return wrong();
     }
-    neon::three(if sub == 1 { "sub" } else { "add" }, ops)?.map_or_else(wrong, Ok)
+    let name = if sub == 1 { "sub" } else { "add" };
+    match neon::three(name, ops)? {
+        Some(word) => Ok(word),
+        None => single::encode(name, ops)?.map_or_else(wrong, Ok),
+    }
 }
 
 fn logical(name: &str, ops: &[Op]) -> Result<u32> {

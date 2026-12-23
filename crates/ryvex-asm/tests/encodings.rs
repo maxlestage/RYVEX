@@ -97,7 +97,7 @@ fn compare(name: &str, machine: Machine, intel: bool, lines: &[String], tools: &
         head += ".intel_syntax noprefix\n";
     }
     if !x86 {
-        head += ".arch armv8.5-a+crypto+sha3+crc+lse+rng+fp16\n";
+        head += ".arch armv8.6-a+crypto+sha3+crc+lse+rng+fp16+i8mm\n";
     }
     let (mut ours, mut taken, mut refused) = (vec![], vec![], vec![]);
     for line in lines {
@@ -982,6 +982,122 @@ fn arm() -> Vec<String> {
         sha256su1 v1.4s, v2.4s, v3.4s|uxtw x1, w2";
     out.extend(more.split('|').map(|s| s.trim().to_string()));
     out
+}
+
+/// The vector instructions of one lane and those beyond ARMv8.0.
+fn arm_more() -> Vec<String> {
+    let mut out = vec![];
+    let lanes = ["8b", "16b", "4h", "8h", "2s", "4s", "2d", "1d"];
+    let scalars = ["b", "h", "s", "d"];
+    let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let three = words(
+        "sqadd uqadd sqsub uqsub sqshl uqshl sqrshl uqrshl sshl ushl srshl urshl add sub cmgt cmge cmhi cmhs cmeq cmtst \
+         sqdmulh sqrdmulh sqrdmlah sqrdmlsh fmulx frecps frsqrts fabd fcmeq fcmge fcmgt facge facgt fmaxnm fminnm \
+         fmaxnmp fminnmp fmaxp fminp faddp fmla fmls fmul",
+    );
+    for op in &three {
+        out.extend(lanes.iter().map(|l| format!("{op} v1.{l}, v30.{l}, v7.{l}")));
+        out.extend(scalars.iter().map(|t| format!("{op} {t}1, {t}30, {t}7")));
+        for t in ["h[7]", "h[2]", "s[3]", "s[0]", "d[1]"] {
+            out.extend(lanes.iter().map(|l| format!("{op} v1.{l}, v30.{l}, v7.{t}")));
+            out.extend(scalars.iter().map(|w| format!("{op} {w}1, {w}30, v7.{t}")));
+        }
+    }
+    let two = words(
+        "suqadd usqadd sqabs sqneg abs neg frecpe frsqrte frecpx urecpe ursqrte scvtf ucvtf fcvtns fcvtnu fcvtms fcvtmu \
+         fcvtas fcvtau fcvtps fcvtpu fcvtzs fcvtzu frintn frintp frintm frintz frinta frintx frinti frint32z frint32x \
+         frint64z frint64x",
+    );
+    for op in &two {
+        out.extend(lanes.iter().map(|l| format!("{op} v1.{l}, v30.{l}")));
+        out.extend(scalars.iter().map(|t| format!("{op} {t}1, {t}30")));
+        out.extend(["s", "d"].iter().map(|t| format!("{op} w1, {t}30")));
+    }
+    for op in ["cmgt", "cmge", "cmeq", "cmle", "cmlt", "fcmgt", "fcmge", "fcmeq", "fcmle", "fcmlt"] {
+        for z in ["#0", "#0.0"] {
+            out.extend(lanes.iter().map(|l| format!("{op} v1.{l}, v30.{l}, {z}")));
+            out.extend(scalars.iter().map(|t| format!("{op} {t}1, {t}30, {z}")));
+        }
+    }
+    for op in words("fmaxv fminv fmaxnmv fminnmv faddp fmaxp fminp fmaxnmp fminnmp addp") {
+        for t in scalars {
+            out.extend(lanes.iter().map(|l| format!("{op} {t}1, v2.{l}")));
+        }
+    }
+    for op in words("saddlp uaddlp sadalp uadalp") {
+        for d in lanes {
+            out.extend(lanes.iter().map(|l| format!("{op} v1.{d}, v2.{l}")));
+        }
+    }
+    let shifts =
+        words("sshr ushr ssra usra srshr urshr srsra ursra sri shl sli sqshlu sqshl uqshl scvtf ucvtf fcvtzs fcvtzu");
+    for op in &shifts {
+        for k in [0, 1, 7, 8, 15, 16, 31, 32, 33, 64] {
+            out.extend(scalars.iter().map(|t| format!("{op} {t}1, {t}2, #{k}")));
+            out.extend(lanes.iter().map(|l| format!("{op} v1.{l}, v2.{l}, #{k}")));
+        }
+    }
+    for (thin, wide) in [("b", "h"), ("h", "s"), ("s", "d")] {
+        for op in ["sqxtn", "uqxtn", "sqxtun", "fcvtxn"] {
+            out.push(format!("{op} {thin}1, {wide}2"));
+        }
+        for op in ["sqshrun", "sqshrn", "uqshrn", "sqrshrn", "uqrshrn", "sqrshrun"] {
+            out.extend([0, 1, 8, 16, 32].iter().map(|k| format!("{op} {thin}1, {wide}2, #{k}")));
+        }
+        for op in ["sqdmull", "sqdmlal", "sqdmlsl"] {
+            for m in ["h3", "s3", "v3.h[7]", "v3.h[2]", "v3.s[3]"] {
+                out.push(format!("{op} {wide}1, {thin}2, {m}"));
+            }
+        }
+    }
+    let narrow = [
+        ("8b", "8h", ""),
+        ("16b", "8h", "2"),
+        ("4h", "4s", ""),
+        ("8h", "4s", "2"),
+        ("2s", "2d", ""),
+        ("4s", "2d", "2"),
+    ];
+    for (n, wide, high) in narrow {
+        for op in ["addhn", "raddhn", "subhn", "rsubhn"] {
+            out.push(format!("{op}{high} v1.{n}, v2.{wide}, v3.{wide}"));
+        }
+        for op in ["sqdmull", "sqdmlal", "sqdmlsl"] {
+            for m in [format!("v3.{n}"), "v3.h[7]".into(), "v3.h[2]".into(), "v3.s[3]".into()] {
+                out.push(format!("{op}{high} v1.{wide}, v2.{n}, {m}"));
+            }
+        }
+        out.push(format!("fcvtl{high} v1.{wide}, v2.{n}"));
+        out.push(format!("fcvtn{high} v1.{n}, v2.{wide}"));
+        out.push(format!("fcvtxn{high} v1.{n}, v2.{wide}"));
+        out.extend([8, 16, 32].iter().map(|k| format!("shll{high} v1.{wide}, v2.{n}, #{k}")));
+        out.extend([0, 1, 8, 16, 32].iter().map(|k| format!("sqrshrun{high} v1.{n}, v2.{wide}, #{k}")));
+    }
+    for (d, n) in [("2s", "8b"), ("4s", "16b"), ("4s", "8b")] {
+        for op in ["sdot", "udot", "usdot", "sudot", "smmla", "ummla", "usmmla"] {
+            for m in [format!("v3.{n}"), "v3.4b[0]".into(), "v17.4b[3]".into()] {
+                out.push(format!("{op} v1.{d}, v2.{n}, {m}"));
+            }
+        }
+    }
+    for l in lanes {
+        for by in [0, 90, 180, 270] {
+            out.push(format!("fcadd v1.{l}, v2.{l}, v3.{l}, #{by}"));
+            out.push(format!("fcmla v1.{l}, v2.{l}, v3.{l}, #{by}"));
+            out.push(format!("fcmla v1.{l}, v2.{l}, v3.s[1], #{by}"));
+        }
+    }
+    let more = "sha512h q1, q2, v3.2d|sha512h2 q1, q2, v3.2d|sha512su0 v1.2d, v2.2d|sha512su1 v1.2d, v2.2d, v3.2d|\
+        rax1 v1.2d, v2.2d, v3.2d|xar v1.2d, v2.2d, v3.2d, #0|xar v1.2d, v2.2d, v3.2d, #63|fjcvtzs w1, d2|\
+        crc32b w1, w2, w3|crc32h w1, w2, w3|crc32w w1, w2, w3|crc32x w1, w2, x3|crc32cb w1, w2, w3|crc32ch w1, w2, w3|\
+        crc32cw w1, w2, w3|crc32cx w1, w2, x3|dmb #11|dsb #7|isb #15|prfm #0, [x1]|prfm #17, [x1]|prfm #13, [x1]";
+    out.extend(more.split('|').map(|s| s.trim().to_string()));
+    out
+}
+
+#[test]
+fn aarch64_single_lanes_and_later() {
+    compare("a64-more", Machine::Aarch64, false, &arm_more(), &ARM, 1800);
 }
 
 #[test]

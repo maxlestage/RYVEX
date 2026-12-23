@@ -45,7 +45,7 @@ fn imm8(x: f64) -> Result<u32> {
 }
 
 /// A float written, as `#1.0` or as a whole number.
-fn float_of(op: &Op) -> Option<f64> {
+pub fn float_of(op: &Op) -> Option<f64> {
     match op {
         Op::Float(x) => Some(*x),
         Op::Imm(e) => e.constant().map(|n| n as f64),
@@ -56,7 +56,7 @@ fn float_of(op: &Op) -> Option<f64> {
 /// The scalar floating-point instructions.
 pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
     const TWO: [&str; 9] = ["fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul"];
-    const ONE: [(&str, u32); 11] = [
+    const ONE: [(&str, u32); 15] = [
         ("fmov", 0),
         ("fabs", 1),
         ("fneg", 2),
@@ -68,11 +68,18 @@ pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         ("frinta", 12),
         ("frintx", 14),
         ("frinti", 15),
+        ("frint32z", 16),
+        ("frint32x", 17),
+        ("frint64z", 18),
+        ("frint64x", 19),
     ];
     if let (Some(k), Some(([d, n, m], t))) = (TWO.iter().position(|x| *x == name), floats(ops)) {
         return Ok(Some(0x1e20_0800 | t << 22 | m << 16 | (k as u32) << 12 | n << 5 | d));
     }
     if let (Some(&(_, k)), Some(([d, n], t))) = (ONE.iter().find(|x| x.0 == name), floats(ops)) {
+        if k >= 16 && t > 1 {
+            return wrong();
+        }
         return Ok(Some(0x1e20_4000 | t << 22 | k << 15 | n << 5 | d));
     }
     Ok(Some(match (name, ops) {
@@ -129,6 +136,10 @@ pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
             }
             0x1e20_1000 | t << 22 | imm8(x)? << 13 | d.n
         }
+        ("fjcvtzs", [d, Op::Reg(n)]) if n.width == Width::D => match general(d)? {
+            (d, 0) => 0x1e7e_0000 | n.n << 5 | d,
+            _ => return wrong(),
+        },
         ("scvtf" | "ucvtf", [Op::Reg(d), n]) if general(n).is_ok() => {
             let (Some(t), (n, sf)) = (kind(d), general(n)?) else { return wrong() };
             0x1e22_0000 | sf << 31 | t << 22 | ((name == "ucvtf") as u32) << 16 | n << 5 | d.n
@@ -156,7 +167,7 @@ pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
 
 /// Which lanes an instruction takes.
 #[derive(Clone, Copy, PartialEq)]
-enum Fit {
+pub enum Fit {
     /// Of 1, 2, 4 and 8 bytes (never one lane of 8).
     All,
     /// Not of 8 bytes.
@@ -167,9 +178,11 @@ enum Fit {
     Bytes,
     /// Floats of 4 or 8 bytes: the bit added to the size field.
     Float(u32),
+    /// Of 4 bytes, with the bit of floats.
+    Four,
 }
 
-fn fits(fit: Fit, l: Lanes) -> Option<u32> {
+pub fn fits(fit: Fit, l: Lanes) -> Option<u32> {
     if l.size == 3 && !l.full || l.size > 3 {
         return None;
     }
@@ -178,13 +191,14 @@ fn fits(fit: Fit, l: Lanes) -> Option<u32> {
         Fit::Small => (l.size < 3).then_some(l.size),
         Fit::Middle => (l.size == 1 || l.size == 2).then_some(l.size),
         Fit::Bytes => (l.size == 0).then_some(0),
+        Fit::Four => (l.size == 2).then_some(2),
         Fit::Float(bit) => (l.size >= 2).then(|| (l.size - 2) | (bit << 1)),
     }
 }
 
 /// Three vectors of the same lanes: the bit `U`, the opcode, the size of
 /// those that are of bytes alone.
-const SAME: [(&str, u32, u32, Fit, u32); 65] = [
+pub const SAME: [(&str, u32, u32, Fit, u32); 77] = [
     ("shadd", 0, 0x00, Fit::Small, 0),
     ("uhadd", 1, 0x00, Fit::Small, 0),
     ("sqadd", 0, 0x01, Fit::All, 0),
@@ -213,6 +227,8 @@ const SAME: [(&str, u32, u32, Fit, u32); 65] = [
     ("uqshl", 1, 0x09, Fit::All, 0),
     ("srshl", 0, 0x0a, Fit::All, 0),
     ("urshl", 1, 0x0a, Fit::All, 0),
+    ("sqrshl", 0, 0x0b, Fit::All, 0),
+    ("uqrshl", 1, 0x0b, Fit::All, 0),
     ("smax", 0, 0x0c, Fit::Small, 0),
     ("umax", 1, 0x0c, Fit::Small, 0),
     ("smin", 0, 0x0d, Fit::Small, 0),
@@ -250,6 +266,16 @@ const SAME: [(&str, u32, u32, Fit, u32); 65] = [
     ("fmin", 0, 0x1e, Fit::Float(1), 0),
     ("fmaxnm", 0, 0x18, Fit::Float(0), 0),
     ("fdiv", 1, 0x1f, Fit::Float(0), 0),
+    ("fminnm", 0, 0x18, Fit::Float(1), 0),
+    ("fmaxnmp", 1, 0x18, Fit::Float(0), 0),
+    ("fminnmp", 1, 0x18, Fit::Float(1), 0),
+    ("fmulx", 0, 0x1b, Fit::Float(0), 0),
+    ("facge", 1, 0x1d, Fit::Float(0), 0),
+    ("facgt", 1, 0x1d, Fit::Float(1), 0),
+    ("fmaxp", 1, 0x1e, Fit::Float(0), 0),
+    ("fminp", 1, 0x1e, Fit::Float(1), 0),
+    ("frecps", 0, 0x1f, Fit::Float(0), 0),
+    ("frsqrts", 0, 0x1f, Fit::Float(1), 0),
 ];
 
 /// Three vectors of the same lanes.
@@ -265,12 +291,12 @@ pub fn three(name: &str, ops: &[Op]) -> Result<Option<u32>> {
     }
 }
 
-fn q(l: Lanes) -> u32 {
+pub fn q(l: Lanes) -> u32 {
     (l.full as u32) << 30
 }
 
 /// Two vectors: `U`, the opcode, the lanes, the size of those of bytes.
-const MISC: [(&str, u32, u32, Fit, u32); 17] = [
+pub const MISC: [(&str, u32, u32, Fit, u32); 44] = [
     ("rev64", 0, 0x00, Fit::Small, 0),
     ("rev16", 0, 0x01, Fit::Bytes, 0),
     ("cls", 0, 0x04, Fit::Small, 0),
@@ -288,10 +314,37 @@ const MISC: [(&str, u32, u32, Fit, u32); 17] = [
     ("ucvtf", 1, 0x1d, Fit::Float(0), 0),
     ("fcvtzs", 0, 0x1b, Fit::Float(1), 0),
     ("fcvtzu", 1, 0x1b, Fit::Float(1), 0),
+    ("fcvtns", 0, 0x1a, Fit::Float(0), 0),
+    ("fcvtnu", 1, 0x1a, Fit::Float(0), 0),
+    ("fcvtps", 0, 0x1a, Fit::Float(1), 0),
+    ("fcvtpu", 1, 0x1a, Fit::Float(1), 0),
+    ("fcvtms", 0, 0x1b, Fit::Float(0), 0),
+    ("fcvtmu", 1, 0x1b, Fit::Float(0), 0),
+    ("fcvtas", 0, 0x1c, Fit::Float(0), 0),
+    ("fcvtau", 1, 0x1c, Fit::Float(0), 0),
+    ("frecpe", 0, 0x1d, Fit::Float(1), 0),
+    ("frsqrte", 1, 0x1d, Fit::Float(1), 0),
+    ("frintn", 0, 0x18, Fit::Float(0), 0),
+    ("frintp", 0, 0x18, Fit::Float(1), 0),
+    ("frintm", 0, 0x19, Fit::Float(0), 0),
+    ("frintz", 0, 0x19, Fit::Float(1), 0),
+    ("frinta", 1, 0x18, Fit::Float(0), 0),
+    ("frintx", 1, 0x19, Fit::Float(0), 0),
+    ("frinti", 1, 0x19, Fit::Float(1), 0),
+    ("frint32z", 0, 0x1e, Fit::Float(0), 0),
+    ("frint32x", 1, 0x1e, Fit::Float(0), 0),
+    ("frint64z", 0, 0x1f, Fit::Float(0), 0),
+    ("frint64x", 1, 0x1f, Fit::Float(0), 0),
+    ("urecpe", 0, 0x1c, Fit::Four, 0),
+    ("ursqrte", 1, 0x1c, Fit::Four, 0),
+    ("suqadd", 0, 0x03, Fit::All, 0),
+    ("usqadd", 1, 0x03, Fit::All, 0),
+    ("sqabs", 0, 0x07, Fit::All, 0),
+    ("sqneg", 1, 0x07, Fit::All, 0),
 ];
 
 /// Comparisons with zero: `U`, the opcode.
-const ZERO: [(&str, u32, u32); 5] =
+pub const ZERO: [(&str, u32, u32); 5] =
     [("cmgt", 0, 0x08), ("cmge", 1, 0x08), ("cmeq", 0, 0x09), ("cmle", 1, 0x09), ("cmlt", 0, 0x0a)];
 
 /// Of all the lanes to one: `U`, the opcode, whether the result is wider.
@@ -320,7 +373,7 @@ const LONG: [(&str, u32, bool); 9] = [
 ];
 
 /// Shifts by a number, to the right or to the left: `U`, the opcode.
-const BY: [(&str, u32, u32, bool); 14] = [
+const BY: [(&str, u32, u32, bool); 18] = [
     ("sshr", 0, 0x00, true),
     ("ushr", 1, 0x00, true),
     ("ssra", 0, 0x02, true),
@@ -335,13 +388,19 @@ const BY: [(&str, u32, u32, bool); 14] = [
     ("sqshlu", 1, 0x0c, false),
     ("sqshl", 0, 0x0e, false),
     ("uqshl", 1, 0x0e, false),
+    // Between floats and numbers with bits after the point.
+    ("scvtf", 0, 0x1c, true),
+    ("ucvtf", 1, 0x1c, true),
+    ("fcvtzs", 0, 0x1f, true),
+    ("fcvtzu", 1, 0x1f, true),
 ];
 
 /// Shifts to the right into lanes half as wide.
-const NARROW: [(&str, u32, u32); 7] = [
+pub const NARROW: [(&str, u32, u32); 8] = [
     ("shrn", 0, 0x10),
     ("rshrn", 0, 0x11),
     ("sqshrun", 1, 0x10),
+    ("sqrshrun", 1, 0x11),
     ("sqshrn", 0, 0x12),
     ("uqshrn", 1, 0x12),
     ("sqrshrn", 0, 0x13),
@@ -351,13 +410,18 @@ const NARROW: [(&str, u32, u32); 7] = [
 const PERMUTE: [(&str, u32); 6] = [("uzp1", 1), ("trn1", 2), ("zip1", 3), ("uzp2", 5), ("trn2", 6), ("zip2", 7)];
 
 /// By one lane of a vector: `U`, the opcode, whether of floats.
-const BY_LANE: [(&str, u32, u32, bool); 6] = [
+pub const BY_LANE: [(&str, u32, u32, bool); 11] = [
     ("mul", 0, 0x8, false),
     ("mla", 1, 0x0, false),
     ("mls", 1, 0x4, false),
     ("fmla", 0, 0x1, true),
     ("fmls", 0, 0x5, true),
     ("fmul", 0, 0x9, true),
+    ("fmulx", 1, 0x9, true),
+    ("sqdmulh", 0, 0xc, false),
+    ("sqrdmulh", 0, 0xd, false),
+    ("sqrdmlah", 1, 0xd, false),
+    ("sqrdmlsh", 1, 0xf, false),
 ];
 
 /// AES and SHA of two vector registers: the word, the names of the lanes.
@@ -372,7 +436,7 @@ const CRYPTO: [(&str, u32, u32); 7] = [
 ];
 
 /// The scalar register of `size`, the logarithm of its bytes.
-fn scalar(op: &Op, size: u32) -> Option<u32> {
+pub fn scalar(op: &Op, size: u32) -> Option<u32> {
     let width = [Width::B, Width::H, Width::S, Width::D, Width::Q][size as usize];
     match op {
         Op::Reg(r) if r.width == width => Some(r.n),
@@ -381,6 +445,12 @@ fn scalar(op: &Op, size: u32) -> Option<u32> {
 }
 
 pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
+    if let Some(word) = super::single::encode(name, ops)? {
+        return Ok(Some(word));
+    }
+    if let Some(word) = super::single::more(name, ops)? {
+        return Ok(Some(word));
+    }
     if let Some(word) = three(name, ops)? {
         return Ok(Some(word));
     }
@@ -440,6 +510,9 @@ pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
                 _ => return wrong(),
             },
         };
+        if op >= 0x1c && size < 2 {
+            return wrong();
+        }
         let bits = 8 << size;
         let k = up_to(by, bits)?;
         if right && k == 0 || !right && k == bits {
@@ -487,7 +560,7 @@ pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
 }
 
 /// The fields of a lane in the instructions by one lane.
-fn lane(m: u32, size: u32, i: u32) -> Result<u32> {
+pub fn lane(m: u32, size: u32, i: u32) -> Result<u32> {
     match size {
         1 if m < 16 => Ok((i & 1) << 20 | (i >> 1 & 1) << 21 | (i >> 2) << 11 | m << 16),
         2 => Ok((i & 1) << 21 | (i >> 1) << 11 | m << 16),
