@@ -3846,6 +3846,11 @@ impl Slots {
         None
     }
 
+    /// Leaves no float register to the arguments that follow.
+    pub fn no_more_floats(&mut self) {
+        self.fprs = arg_regs(self.conv).1;
+    }
+
     /// The places of the two doublewords of an `__int128`: two integer
     /// registers, an even pair on AArch64; else 16 bytes of the stack at a
     /// multiple of 16, and on AArch64 no later argument takes an integer

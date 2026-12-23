@@ -239,6 +239,19 @@ u64 MINE(after_floats)(double a, double b, double c, double d, double e, double 
     return h * 31 + hash_s16d(p) + 3 * hash_s8ff(q) + 5 * hash_s16di(r);
 }
 
+/* Six floats: `p` finds two float registers where it wants three, as many
+   as it has doublewords on AArch64: it is on the stack all the same, and
+   `z` after it. */
+u64 MINE(after_few)(double a, double b, double c, double d, double e, double f, struct s12f p, double z, u64 kinds,
+                    ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    u64 h = walk(kinds, ap);
+    va_end(ap);
+    h = h * 31 + (u64)(i64)((a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * z) * 4);
+    return h * 31 + hash_s12f(p);
+}
+
 /* A structure for a result, and structures read by another function. */
 struct s16id MINE(sum)(int count, ...) {
     struct s16id total = {0, 0};
@@ -300,6 +313,7 @@ u64 THEIRS(after_integers)(i64, i64, i64, i64, i64, struct s16, i64, struct s16i
 u64 THEIRS(after_seven)(i64, i64, i64, i64, i64, i64, i64, struct s16, i64, struct s12f, struct s8if, u64, ...);
 u64 THEIRS(after_floats)(double, double, double, double, double, double, double, struct s16d, double, struct s8ff,
                          struct s16di, u64, ...);
+u64 THEIRS(after_few)(double, double, double, double, double, double, struct s12f, double, u64, ...);
 struct s16id THEIRS(sum)(int, ...);
 struct wide THEIRS(wide)(int, ...);
 u64 THEIRS(forward)(u64, ...);
@@ -408,7 +422,9 @@ void MINE(run)(i64 k) {
                               make_s8if(k + 2), 0x9b3a1, (int)k, make_s16(k + 3), half, make_s16d(k + 4),
                               make_s12f(k + 5)));
     check(THEIRS(after_floats)(half, half + 1, half + 2, half + 3, half + 4, half + 5, half + 6, make_s16d(k),
-                               half + 7, make_s8ff(k + 1), make_s16di(k + 2), 0));
+                               half + 7, make_s8ff(k + 1), make_s16di(k + 2), 0) +
+          THEIRS(after_few)(half, half + 1, half + 2, half + 3, half + 4, half + 5, make_s12f(k), half + 6, 0x631,
+                            (int)k, half + 7, make_s8ff(k + 1)));
     check(THEIRS(after_floats)(half, half + 1, half + 2, half + 3, half + 4, half + 5, half + 6, make_s16d(k),
                                half + 7, make_s8ff(k + 1), make_s16di(k + 2), 0xc6b35, make_s4f(k + 3), half + 8,
                                make_s16d(k + 4), make_s8ff(k + 5), make_s16id(k + 6)));

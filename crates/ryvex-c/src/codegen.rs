@@ -2784,6 +2784,13 @@ impl<'a> FnGen<'a> {
             let local = def.params[pi] as usize;
             let lty = def.locals[local].ty.value().clone();
             let slot = self.locals[local];
+            // AArch64: an aggregate of floats that found too few registers
+            // is on the stack, and no later float takes those left. Its
+            // class has the doublewords of its bytes, which may be few
+            // enough for them.
+            if self.conv == Conv::Aapcs64 && sig.pads[pi].contains(&T::F64) {
+                slots.no_more_floats();
+            }
             match class {
                 Class::Ignore => {}
                 Class::Scalar(t) => {
