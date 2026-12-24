@@ -620,7 +620,6 @@ _rotr uui :rotate r
 __rdtsc U :rdtsc
 __rdtscp UP :rdtscp
 __rdpmc Ui :rdpmc
-_xgetbv Uu :xgetbv
 __pause v ~pause
 _mm_empty v ~emms
 _m_empty v ~emms
@@ -633,6 +632,9 @@ __bsrq il ~bsrq
 __bswapq ll :bswap
 __rolq UUt :rotate l
 __rorq UUt :rotate r
+[xsave]
+_xgetbv Uu :xgetbv
+_xsetbv vuU :xsetbv
 [avx]
 _mm256_add_ps FFF :fadd f32
 _mm256_add_pd DDD :fadd f64
@@ -1059,6 +1061,8 @@ _mm256_fmaddsub_pd DDDD vfmaddsub213pd!
 _mm256_fmsubadd_ps FFFF vfmsubadd213ps!
 _mm256_fmsubadd_pd DDDD vfmsubadd213pd!
 [windows]
+_xgetbv Uu :xgetbv
+_xsetbv vuU :xsetbv
 __cpuid vPi :cpuid
 __cpuidex vPii :cpuid
 _BitScanForward tPu :scan bsfl

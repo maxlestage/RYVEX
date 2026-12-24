@@ -12,7 +12,9 @@ impl Parser {
         if !name.starts_with('_') || self.lookup(simd::MARKER).is_none() {
             return Ok(None);
         }
-        let windows = self.lookup(simd::WINDOWS_MARKER).is_some();
+        // (The compilers of Windows ask no extension for these two.)
+        let always = self.os == Os::Windows && matches!(name, "_xgetbv" | "_xsetbv");
+        let windows = always || self.lookup(simd::WINDOWS_MARKER).is_some();
         self.known_function(name, windows, loc)
     }
 

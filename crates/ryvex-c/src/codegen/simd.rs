@@ -1213,6 +1213,15 @@ impl FnGen<'_> {
                 self.general_asm("", &[], &[], (true, true));
                 Arg::None
             }
+            "xsetbv" => {
+                let (n, x) = (self.scalar_as(args[0], T::I32), self.scalar_as(args[1], T::I64));
+                let by = self.iconst(T::I64, 32);
+                let high = self.bin(IrBin::LShr, x, by);
+                let (low, high) = (self.resize(x, T::I32, false), self.resize(high, T::I32, false));
+                let ins = [(n, Some("cx")), (low, Some("ax")), (high, Some("dx"))];
+                self.general_asm("xsetbv", &[], &ins, (true, true));
+                Arg::None
+            }
             "cpuid" => {
                 let leaf = self.scalar_as(args[1], T::I32);
                 let sub = self.scalar_as(args.get(2).copied().unwrap_or(Arg::Imm(0)), T::I32);

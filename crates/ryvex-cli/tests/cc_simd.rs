@@ -44,7 +44,7 @@ fn left_out(row: &Row) -> bool {
         || row.extension == "fsgsbase"
         || ["_mm_getcsr", "_mm_setcsr", "_mm_monitor", "_mm_mwait", "_mm256_zeroall", "_mm256_zeroupper"]
             .contains(&name)
-        || ["_mm_empty", "_m_empty", "__rdtsc", "__rdtscp", "__rdpmc", "_xgetbv"].contains(&name)
+        || ["_mm_empty", "_m_empty", "__rdtsc", "__rdtscp", "__rdpmc", "_xgetbv", "_xsetbv"].contains(&name)
         || name.starts_with("_rdrand")
         || name.starts_with("_rdseed")
 }
@@ -617,6 +617,20 @@ fn what_is_refused() {
     accepted(x64, &[], &format!("__attribute__((target(\"sse4.1\"))) {shuffle}"));
     refused(x64, &["-mavx2"], &format!("__attribute__((target(\"no-ssse3\"))) {shuffle}"), "needs ssse3");
     refused(x64, &[], "__attribute__((target(\"avx9\"))) int f(void) { return 0; }", "avx9");
+    // What the system keeps, with XSAVE, which AVX comes with.
+    let kept = "unsigned long long f(void) { _xsetbv(0, 7); return _xgetbv(0); }";
+    for target in [x64, "i686"] {
+        refused(target, &[], kept, "'_xsetbv' needs xsave");
+        refused(target, &[], &kept.replace("_xsetbv(0, 7);", ""), "'_xgetbv' needs xsave");
+        refused(target, &["-msse4.2"], kept, "needs xsave");
+        refused(target, &["-mavx", "-mno-xsave"], kept, "needs xsave");
+        accepted(target, &["-mxsave"], kept);
+        accepted(target, &["-mavx"], kept);
+        accepted(target, &["-march=haswell"], kept);
+        accepted(target, &[], &format!("__attribute__((target(\"xsave\"))) {kept}"));
+        accepted(target, &[], &format!("__attribute__((target(\"avx\"))) {kept}"));
+    }
+    accepted("x86_64-windows", &[], kept);
     // A function that must be put in its caller, which may not use its
     // instructions.
     let always = "__attribute__((always_inline, target(\"avx2\"))) static inline int g(int a) { return a; }";

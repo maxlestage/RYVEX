@@ -172,7 +172,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    the functions below. No effect on the other architectures but AArch64
                    and 32-bit ARM
   -mfma, -mf16c, -maes, -mpclmul, -msha, -mbmi, -mbmi2, -mlzcnt, -mabm, -mmovbe, -mcrc32,
-  -mrdrnd, -mrdseed, -madx, -mfsgsbase, -mno-...
+  -mrdrnd, -mrdseed, -madx, -mfsgsbase, -mxsave, -mno-...
                    x86-64 and i686: the same, for the functions of <xmmintrin.h>,
                    <emmintrin.h>, <pmmintrin.h>, <tmmintrin.h>, <smmintrin.h>,
                    <nmmintrin.h>, <wmmintrin.h>, <immintrin.h>, <x86intrin.h> and, for

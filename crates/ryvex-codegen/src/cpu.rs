@@ -45,7 +45,7 @@ pub struct Features(u64);
 /// each implies (as LLVM has them). The backend chooses its instructions by
 /// the first eight; the others are those a C program may use by the
 /// functions of `<immintrin.h>`.
-const KNOWN: [(&str, Features, &str, Features); 21] = [
+const KNOWN: [(&str, Features, &str, Features); 22] = [
     ("sse3", Features::SSE3, "__SSE3__", Features(0)),
     ("ssse3", Features::SSSE3, "__SSSE3__", Features::SSE3),
     ("sse4.1", Features::SSE4_1, "__SSE4_1__", Features::SSSE3),
@@ -67,12 +67,13 @@ const KNOWN: [(&str, Features, &str, Features); 21] = [
     ("adx", Features::ADX, "__ADX__", Features(0)),
     ("fsgsbase", Features::FSGSBASE, "__FSGSBASE__", Features(0)),
     ("crc32", Features::CRC32, "__CRC32__", Features(0)),
+    ("xsave", Features::XSAVE, "__XSAVE__", Features(0)),
 ];
 
 /// Extensions of x86 that a function may name in its attribute `target` and
 /// RYVEX has no use for: every x86-64 has the first ones; no code of RYVEX
 /// needs the others, nor does it have their functions of `<immintrin.h>`.
-const UNUSED: [&str; 40] = [
+const UNUSED: [&str; 39] = [
     "sse",
     "sse2",
     "mmx",
@@ -88,7 +89,6 @@ const UNUSED: [&str; 40] = [
     "xop",
     "tbm",
     "lwp",
-    "xsave",
     "xsavec",
     "xsaveopt",
     "xsaves",
@@ -120,8 +120,9 @@ const UNUSED: [&str; 40] = [
 const NEHALEM: u64 = Features::X86_64_V2.0;
 const WESTMERE: u64 = NEHALEM | Features::PCLMUL.0;
 const SILVERMONT: u64 = WESTMERE | Features::MOVBE.0 | Features::RDRND.0;
-const GOLDMONT: u64 = SILVERMONT | Features::AES.0 | Features::FSGSBASE.0 | Features::RDSEED.0 | Features::SHA.0;
-const SANDYBRIDGE: u64 = WESTMERE | Features::AVX.0;
+const GOLDMONT: u64 = SILVERMONT | Features::AES.0 | Features::FSGSBASE.0 | Features::RDSEED.0 | GOLDMONT_MORE;
+const GOLDMONT_MORE: u64 = Features::SHA.0 | Features::XSAVE.0;
+const SANDYBRIDGE: u64 = WESTMERE | Features::AVX.0 | Features::XSAVE.0;
 const IVYBRIDGE: u64 = SANDYBRIDGE | Features::F16C.0 | Features::FSGSBASE.0 | Features::RDRND.0;
 const HASWELL: u64 = IVYBRIDGE | Features::X86_64_V3.0;
 const BROADWELL: u64 = HASWELL | Features::ADX.0 | Features::RDSEED.0;
@@ -225,13 +226,16 @@ impl Features {
     pub const ADX: Features = Features(1 << 18);
     pub const FSGSBASE: Features = Features(1 << 19);
     pub const CRC32: Features = Features(1 << 20);
+    /// `xgetbv`, which says what registers the system saves. With AVX, as
+    /// gcc and clang have it, unless it is taken away after.
+    pub const XSAVE: Features = Features(1 << 21);
     /// `-march=x86-64-v2`: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT (and the
     /// `crc32` of SSE4.2).
     pub const X86_64_V2: Features = Features(1 | 2 | 4 | 8 | 16 | 1 << 20);
     /// `-march=x86-64-v3`: the level 2, AVX, AVX2, FMA, F16C, BMI, BMI2,
-    /// LZCNT and MOVBE.
+    /// LZCNT, MOVBE and XSAVE.
     pub const X86_64_V3: Features =
-        Features(Features::X86_64_V2.0 | 32 | 64 | 128 | 1 << 8 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15);
+        Features(Features::X86_64_V2.0 | 32 | 64 | 128 | 1 << 8 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 21);
 
     /// Whether every extension of `f` is there.
     pub fn has(self, f: Features) -> bool {
@@ -239,8 +243,15 @@ impl Features {
     }
 
     /// With `f` and what it implies (AVX2 and FMA imply AVX, which
-    /// implies SSE4.2, then SSE4.1, SSSE3 and SSE3).
+    /// implies SSE4.2, then SSE4.1, SSSE3 and SSE3). AVX comes with XSAVE
+    /// the first time, though it does not need it.
     pub fn with(self, f: Features) -> Features {
+        let out = self.and(f);
+        if out.has(Features::AVX) && !self.has(Features::AVX) { Features(out.0 | Features::XSAVE.0) } else { out }
+    }
+
+    /// With `f` and what it needs alone.
+    fn and(self, f: Features) -> Features {
         let mut out = Features(self.0 | f.0);
         loop {
             let more = KNOWN.iter().filter(|k| out.has(k.1)).fold(out.0, |m, k| m | k.3.0);
@@ -291,7 +302,7 @@ impl Features {
                 _ => return f,
             };
             match Features::named(name) {
-                Some(x) if plus => f.with(x),
+                Some(x) if plus => f.and(x),
                 Some(x) => f.without(x),
                 None => f,
             }
@@ -325,6 +336,7 @@ impl Features {
                 (std::arch::is_x86_feature_detected!("rdrand"), Features::RDRND),
                 (std::arch::is_x86_feature_detected!("rdseed"), Features::RDSEED),
                 (std::arch::is_x86_feature_detected!("adx"), Features::ADX),
+                (std::arch::is_x86_feature_detected!("xsave"), Features::XSAVE),
                 // (The system must allow `rdfsbase` too, which the standard
                 // library does not say: FSGSBASE is left out.)
                 (std::arch::is_x86_feature_detected!("sse4.2"), Features::CRC32),
@@ -374,6 +386,8 @@ impl Features {
                 "abm" => Some(Features(Features::LZCNT.0 | Features::POPCNT.0)),
                 "bmi1" => Some(Features::BMI),
                 "rdrand" => Some(Features::RDRND),
+                // They are more than it, of which RYVEX has no function.
+                "xsavec" | "xsaveopt" | "xsaves" if on => Some(Features::XSAVE),
                 _ => Features::named(name),
             };
             if let Some(x) = named {
@@ -415,7 +429,7 @@ impl Features {
             return Some(Features::BASELINE);
         }
         s.split(',').try_fold(Features::BASELINE, |f, name| {
-            Some(f.with(match name.strip_prefix('+') {
+            Some(f.and(match name.strip_prefix('+') {
                 Some(name) => Features::named_aarch64(name)?,
                 None => Features::named(name)?,
             }))
@@ -526,16 +540,25 @@ mod tests {
         let v3 = "avx2,fma,f16c,bmi,bmi2,lzcnt,movbe".split(',');
         assert_eq!(v3.fold(avx2, |f, x| f.with(Features::named(x).unwrap())), Features::X86_64_V3);
         assert!(!avx2.has(Features::FMA));
-        assert_eq!(Features::BASELINE.with(Features::FMA).names(), "sse3,ssse3,sse4.1,sse4.2,popcnt,avx,fma,crc32");
+        assert_eq!(
+            Features::BASELINE.with(Features::FMA).names(),
+            "sse3,ssse3,sse4.1,sse4.2,popcnt,avx,fma,crc32,xsave"
+        );
         assert!(!Features::X86_64_V3.without(Features::AVX).has(Features::FMA));
         assert_eq!(Features::BASELINE.with(Features::SSE4_2), Features::X86_64_V2);
         assert_eq!(
             Features::X86_64_V3.without(Features::SSE4_1).names(),
-            "sse3,ssse3,popcnt,bmi,bmi2,lzcnt,movbe,crc32"
+            "sse3,ssse3,popcnt,bmi,bmi2,lzcnt,movbe,crc32,xsave"
         );
         assert_eq!(Features::BASELINE.with(Features::SSE4_1).names(), "sse3,ssse3,sse4.1");
         assert_eq!(Features::BASELINE.names(), "baseline");
         assert_eq!(Features::parse_names("sse3,ssse3,sse4.1"), Some(Features::BASELINE.with(Features::SSE4_1)));
+        let avx = Features::BASELINE.with(Features::AVX);
+        assert!(avx.has(Features::XSAVE) && avx.without(Features::AVX).has(Features::XSAVE));
+        let alone = avx.without(Features::XSAVE);
+        assert!(alone.has(Features::AVX) && !alone.with(Features::AVX2).has(Features::XSAVE));
+        assert_eq!(Features::parse_names(&alone.names()), Some(alone));
+        assert_eq!(Features::parse_names(&avx.names()), Some(avx));
         assert_eq!(Features::parse_names("baseline"), Some(Features::BASELINE));
         assert_eq!(Features::parse_names("avx512f"), None);
         assert!(Features::BASELINE.key().is_empty());
@@ -545,13 +568,14 @@ mod tests {
 
     #[test]
     fn llvm_features_and_processors() {
-        let clang = "+avx,+avx2,+bmi,+cmov,+crc32,+cx8,+fma,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87";
+        let clang =
+            "+avx,+avx2,+bmi,+cmov,+crc32,+cx8,+fma,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87,+xsave";
         let bmi_fma = Features::BASELINE.with(Features::AVX2).with(Features::BMI).with(Features::FMA);
         assert_eq!(Features::BASELINE.apply_llvm(clang), bmi_fma);
         assert_eq!(Features::BASELINE.apply_llvm("+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87"), Features::BASELINE);
-        assert_eq!(bmi_fma.apply_llvm("-avx,-bmi"), Features::X86_64_V2);
+        assert_eq!(bmi_fma.apply_llvm("-avx,-bmi,-xsave"), Features::X86_64_V2);
         assert_eq!(bmi_fma.apply_llvm("-fma,-bmi"), Features::BASELINE.with(Features::AVX2));
-        assert_eq!(Features::BASELINE.apply_llvm("+avx2"), Features::BASELINE.with(Features::AVX2));
+        assert_eq!(Features::BASELINE.apply_llvm("+avx2,+xsave"), Features::BASELINE.with(Features::AVX2));
         let of = |name| Features::of_cpu(name).unwrap();
         assert!(of("bdver2").has(Features::FMA) && !of("bdver2").has(Features::AVX2));
         assert!(of("haswell").has(Features::X86_64_V3) && !of("haswell").has(Features::AES));
@@ -565,7 +589,8 @@ mod tests {
         let b = Features::BASELINE;
         assert_eq!(b.option("-msse4.1"), Some(Ok(b.with(Features::SSE4_1))));
         let sse41 = b.with(Features::SSE4_1).with(Features::POPCNT);
-        assert_eq!(b.option("-mavx").unwrap().unwrap().option("-mno-sse4.2"), Some(Ok(sse41.with(Features::CRC32))));
+        let without = sse41.with(Features::CRC32).with(Features::XSAVE);
+        assert_eq!(b.option("-mavx").unwrap().unwrap().option("-mno-sse4.2"), Some(Ok(without)));
         assert_eq!(b.option("-msse4"), Some(Ok(Features::X86_64_V2)));
         assert_eq!(b.option("-march=x86-64-v3"), Some(Ok(Features::X86_64_V3)));
         assert!(!b.option("-mavx2").unwrap().unwrap().has(Features::FMA));
@@ -580,7 +605,7 @@ mod tests {
         assert_eq!(b.option("-m64"), None);
         assert_eq!(
             b.with(Features::AVX).macros(),
-            ["__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__", "__POPCNT__", "__AVX__", "__CRC32__"]
+            ["__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__", "__POPCNT__", "__AVX__", "__CRC32__", "__XSAVE__"]
         );
     }
 

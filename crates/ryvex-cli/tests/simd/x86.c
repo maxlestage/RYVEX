@@ -89,6 +89,9 @@ __attribute__((target("sse4.2,pclmul"))) static uint32_t crc(uint32_t c, const c
 
 __attribute__((noinline)) static float quarter(volatile float x) { return x / 4; }
 
+/* The registers that the system keeps: only code that may use XSAVE asks. */
+__attribute__((target("xsave"))) static unsigned long long kept(void) { return _xgetbv(0); }
+
 int main(void) {
     any a;
     for (int k = 0; k < 16; k++) a.b[k] = (uint8_t)(k * 17);
@@ -165,7 +168,7 @@ int main(void) {
         CHECK(((unsigned char *)&r)[0] == 15 && ((unsigned char *)&r)[15] == 0);
     }
     if (ecx & bit_SSE4_2) CHECK(~crc(~0u, "123456789") == 0xe3069283);
-    int system = (ecx & bit_OSXSAVE) && (_xgetbv(0) & 6) == 6;
+    int system = (ecx & bit_OSXSAVE) && (kept() & 6) == 6;
     if (system && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2)) {
 #if defined __OPTIMIZE__ && !defined __clang__
         int numbers[16];
