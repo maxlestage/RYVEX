@@ -1084,3 +1084,42 @@ fn conditional_selections_and_comparisons() {
     assert!(has(0x7f80_001f, 0x7200_001f), "tst");
     check("choices", &text);
 }
+
+/// The accesses of volatile objects are made in place, in their order, and
+/// never two at once: no `ldp`, no `stp`, no call.
+#[test]
+fn volatile_accesses_are_not_paired() {
+    use ryvex_codegen::Backend;
+    let text = "fn @volatile.load.i64(ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = load v0
+  ret v1
+}
+
+export fn @f(ptr, i64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = iconst 8
+  v3:ptr = add v0, v2
+  v4:i64 = call @volatile.load.i64(v0)
+  v5:i64 = call @volatile.load.i64(v3)
+  v6:i64 = load v0+16
+  v7:i64 = load v0+24
+  v8:i64 = add v4, v5
+  v9:i64 = add v6, v7
+  v10:i64 = add v8, v9
+  store v1, v0
+  ret v10
+}
+";
+    let m = ryvex_ir::parse::module(text).unwrap();
+    let object = ryvex_a64::A64.compile(&m).unwrap();
+    let code = &object.functions.iter().find(|f| f.name == "f").unwrap().code;
+    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    // ldr x, [x, #0]: two; ldp x, x, [x, #16]: the others; bl: none.
+    assert_eq!(words.iter().filter(|&&w| w & 0xffff_fc00 == 0xf940_0000).count(), 2, "{words:x?}");
+    assert_eq!(words.iter().filter(|&&w| w & 0xffff_8000 == 0xa941_0000).count(), 1, "{words:x?}");
+    assert!(words.iter().all(|&w| w >> 26 != 0b100101), "{words:x?}");
+}

@@ -66,6 +66,7 @@ fn effect(i: &Inst) -> Effect {
         Inst::Asm(a) if a.computation => Effect::None,
         Inst::LoadWb { .. }
         | Inst::StoreWb { .. }
+        | Inst::Volatile { .. }
         | Inst::CallSym { .. }
         | Inst::CallReg { .. }
         | Inst::Svc { .. }

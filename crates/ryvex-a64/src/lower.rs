@@ -610,6 +610,7 @@ impl Lower<'_> {
             i,
             Inst::Load { .. }
                 | Inst::Store { .. }
+                | Inst::Volatile { .. }
                 | Inst::Mov { .. }
                 | Inst::MovImm { .. }
                 | Inst::AddImm { .. }
@@ -1005,7 +1006,16 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v);
         let vector = |x: Value| f.ty(x).is_some_and(Type::is_vector);
-        match f.inst(v).clone() {
+        match ryvex_codegen::prepare::made(f, v) {
+            // Of a volatile object.
+            I::Load(a, _) if matches!(f.inst(v), I::Call(..)) => {
+                let (base, reg) = (self.reg(a), self.reg(v));
+                self.e(Inst::Volatile { store: false, m: mem_kind(t.expect("typed")), reg, base })
+            }
+            I::Store(x, a, _) if matches!(f.inst(v), I::Call(..)) => {
+                let (base, reg) = (self.reg(a), self.reg(x));
+                self.e(Inst::Volatile { store: true, m: mem_kind(self.ty(x)), reg, base })
+            }
             I::VConst(_)
             | I::VBin(..)
             | I::VIcmp(..)

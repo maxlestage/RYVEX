@@ -267,6 +267,27 @@ fn fold_offsets(f: &mut Function) {
     }
 }
 
+/// The instruction a backend makes of `v`: its own, but for an access of a
+/// volatile object, which the C front-end and the importer of LLVM IR write
+/// as a call to a function that makes it (`volatile.load.i32`,
+/// `volatile.store.i32`), so that no pass merges it, moves it or drops it.
+/// Nothing is left to do that here: it is the load or the store itself, of
+/// the alignment of its type (another one stays a call).
+pub fn made(f: &Function, v: Value) -> Inst {
+    let inst = f.inst(v);
+    let Inst::Call(callee, args, _) = inst else { return inst.clone() };
+    let named = |what: &str, t: Type| {
+        let name =
+            callee.strip_prefix("volatile.").and_then(|c| c.strip_prefix(what)).and_then(|c| c.strip_prefix('.'));
+        !t.is_vector() && !t.is_wide() && name.is_some_and(|name| name == t.to_string())
+    };
+    match (&args[..], f.ty(v)) {
+        (&[a], Some(t)) if named("load", t) => Inst::Load(a, 0),
+        (&[x, a], None) if named("store", f.value_type(x)) => Inst::Store(x, a, 0),
+        _ => inst.clone(),
+    }
+}
+
 /// The function without vectors, for a backend that has no vector
 /// registers: each vector value becomes its lanes and each operation on
 /// vectors one operation per lane ([`ryvex_ir::vector::scalarize`]). A
@@ -1170,5 +1191,31 @@ b2:
         ryvex_ir::verify::function(&p.func).unwrap();
         assert_eq!(p.latch[1], None);
         assert!(matches!(p.func.block(Block(1)).term, Term::Br(Value(6), ..)), "{}", p.func);
+    }
+
+    #[test]
+    fn a_volatile_access_is_one_of_the_backend() {
+        let f = parse::function(
+            "fn @f(ptr, i32) {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = call @volatile.load.i32(v0)
+  call @volatile.store.i32(v1, v0)
+  v4:i32 = call @volatile.load.i32.align1(v0)
+  call @volatile.store.i64(v1, v0)
+  ret
+}
+",
+        )
+        .unwrap();
+        let (a, x) = (Value(0), Value(1));
+        let insts = &f.blocks[0].insts;
+        assert_eq!(made(&f, insts[2]), Inst::Load(a, 0));
+        assert_eq!(made(&f, insts[3]), Inst::Store(x, a, 0));
+        // Of another alignment, or not of its type.
+        for &v in &insts[4..] {
+            assert_eq!(made(&f, v), *f.inst(v));
+        }
     }
 }

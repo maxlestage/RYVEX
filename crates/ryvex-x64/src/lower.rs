@@ -1645,7 +1645,7 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v);
         let vector = |x: Value| f.ty(x).is_some_and(Type::is_vector);
-        match f.inst(v).clone() {
+        match ryvex_codegen::prepare::made(f, v) {
             I::VConst(_)
             | I::VBin(..)
             | I::VIcmp(..)

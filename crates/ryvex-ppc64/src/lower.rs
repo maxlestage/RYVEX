@@ -360,7 +360,7 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
-        match f.inst(v).clone() {
+        match ryvex_codegen::prepare::made(f, v) {
             I::VConst(_)
             | I::VBin(..)
             | I::VIcmp(..)

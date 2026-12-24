@@ -427,6 +427,15 @@ pub enum Inst {
         index: Option<Index>,
         off: i32,
     },
+    /// An access of a volatile object, at `[base]`: one that is not paired
+    /// with another, and that nothing which touches memory goes past
+    /// ([`crate::pairs`]).
+    Volatile {
+        store: bool,
+        m: Mem,
+        reg: Reg,
+        base: Reg,
+    },
     /// `ldp`: `a` from `[base + off]`, `b` from the bytes after, once
     /// registers are allocated (see [`crate::pairs`]).
     LoadPair {
@@ -803,6 +812,11 @@ impl MachInst for Inst {
                     f(&mut i.reg, Use);
                 }
                 f(dst, Def)
+            }
+            Inst::Volatile { store, reg, base, .. } => {
+                let access = if *store { Use } else { Def };
+                f(base, Use);
+                f(reg, access)
             }
             Inst::LoadPair { a, b, base, .. } => {
                 f(base, Use);
@@ -1586,6 +1600,7 @@ impl Asm {
             Inst::Store { m, src, base, index, off } => {
                 self.mem_at(*m, false, Asm::reg_num(*src), gpr(*base), *index, *off)
             }
+            Inst::Volatile { store, m, reg, base } => self.mem_at(*m, !*store, Asm::reg_num(*reg), gpr(*base), None, 0),
             Inst::LoadPair { m, a, b, base, off } => {
                 self.w(mem_pair(*m, true, Asm::reg_num(*a), Asm::reg_num(*b), gpr(*base), *off))
             }

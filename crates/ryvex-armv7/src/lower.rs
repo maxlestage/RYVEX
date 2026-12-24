@@ -1078,7 +1078,7 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
-        let inst = match f.inst(v).clone() {
+        let inst = match ryvex_codegen::prepare::made(f, v) {
             I::Load(a, off) => {
                 let (a, off) = self.reached(a, off);
                 I::Load(a, off)
