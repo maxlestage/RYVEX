@@ -183,6 +183,9 @@ pub struct ModCx<'m> {
     /// Whether a function has an `alloca` of a size known only when the
     /// program runs: the module gets the functions that serve them.
     pub dynamic_allocas: std::cell::Cell<bool>,
+    /// The functions that fill an array with a value, by their names
+    /// ([`fill_function`]).
+    pub fills: std::cell::RefCell<std::collections::BTreeMap<String, Function>>,
     /// The functions of [`ryvex_codegen::half`] the module calls.
     pub halves: std::cell::RefCell<std::collections::BTreeSet<ryvex_codegen::half::Helper>>,
     /// Windows: the variables of other libraries (`dllimport`), whose
@@ -271,6 +274,44 @@ fn dynamic_alloca_functions(narrow: bool) -> [Function; 2] {
     b.switch_to(done);
     b.ret(None);
     [alloca, release]
+}
+
+/// Fills an array with a value (`llvm.experimental.memset.pattern`), which
+/// clang writes for macOS where another target keeps the loop of the
+/// program: `(ptr, leaves of the value, count)`. An element takes `stride`
+/// bytes, aligned on `align`.
+pub(crate) fn fill_function(name: &str, leaves: &[Leaf], stride: u64, align: u32) -> Function {
+    let mut params = vec![Type::Ptr];
+    params.extend(leaves.iter().map(|l| l.ty));
+    params.push(Type::I64);
+    let mut fill = Function::new(name, params, None);
+    fill.linkage = Linkage::Local;
+    let mut b = ryvex_ir::Builder::new(&mut fill);
+    let params = b.params();
+    let (start, count) = (params[0], params[params.len() - 1]);
+    let next = b.slot(8, 8);
+    b.store(start, next, 0);
+    let size = b.iconst(Type::I64, stride as i64);
+    let bytes = b.bin(BinOp::Mul, count, size);
+    let bytes = b.cast(CastOp::Bitcast, bytes, Type::Ptr);
+    let end = b.bin(BinOp::Add, start, bytes);
+    let (head, one, done) = (b.new_block(), b.new_block(), b.new_block());
+    b.jump(head);
+    b.switch_to(head);
+    let at = b.load(Type::Ptr, next, 0);
+    let more = b.icmp(ICond::Ne, at, end);
+    b.br(more, one, done);
+    b.switch_to(one);
+    for (l, &v) in leaves.iter().zip(&params[1..]) {
+        b.store_aligned(v, at, l.offset as i32, align);
+    }
+    let size = b.iconst(Type::Ptr, stride as i64);
+    let after = b.bin(BinOp::Add, at, size);
+    b.store(after, next, 0);
+    b.jump(head);
+    b.switch_to(done);
+    b.ret(None);
+    fill
 }
 
 /// Whether a convention is that of C where the callee keeps more registers
@@ -539,6 +580,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         external,
         imports: Default::default(),
         dynamic_allocas: Default::default(),
+        fills: Default::default(),
         halves: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
@@ -688,6 +730,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     out.functions.extend(cx.halves.take().into_iter().map(|h| h.function(false)));
     out.functions.extend(cx.accesses.take().into_values().map(crate::memory::Access::function));
+    out.functions.extend(cx.fills.take().into_values());
     if cx.dynamic_allocas.get() {
         let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
         // A function with such an `alloca` is protected by every level, as

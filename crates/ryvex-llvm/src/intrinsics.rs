@@ -781,6 +781,33 @@ impl Fx<'_, '_> {
                     None => err(format!("the intrinsic @{name} is not supported")),
                 }
             }
+            "experimental" if name.starts_with("llvm.experimental.memset.pattern.") && args.len() == 4 => {
+                let ty = &args[1].ty;
+                let whole = self.lay().store_size(ty)? == self.lay().size(ty)?;
+                if self.const_arg(&args[3]) != Some(0) || !whole {
+                    return err(format!(
+                        "the intrinsic @{name} of {}, volatile or with gaps, is not supported",
+                        show(ty)
+                    ));
+                }
+                let (leaves, stride) = (self.leaves(ty)?, self.lay().size(ty)?);
+                let align = args[0].attrs.align.clamp(1, self.lay().align(ty)?) as u32;
+                let mut called = format!("__ryvex_fill_{stride}_{align}");
+                for l in &leaves {
+                    called += &format!("_{:?}_{}", l.ty, l.offset);
+                }
+                let mut values = vec![self.arg1(&args[0])?];
+                values.extend(self.operand(ty, &args[1].value)?);
+                let count = self.arg1(&args[2])?;
+                values.push(self.resize(count, Type::I64));
+                let mut fills = self.cx.fills.borrow_mut();
+                fills
+                    .entry(called.clone())
+                    .or_insert_with(|| crate::translate::fill_function(&called, &leaves, stride, align));
+                drop(fills);
+                self.push(Inst::Call(called, values, false), None);
+                Ok(vec![])
+            }
             "experimental" if two == "experimental.cttz" => {
                 // The index of the first element that is not zero, or the count.
                 let x = self.arg(a(0)?)?;

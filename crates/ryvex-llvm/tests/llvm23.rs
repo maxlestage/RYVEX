@@ -223,6 +223,42 @@ fn intrinsics_on_elements() {
     }
 }
 
+/// `llvm.experimental.memset.pattern`, the loop that fills an array, which
+/// clang writes so for macOS: whole elements, none of them, and no byte
+/// after the last.
+#[test]
+fn fills_of_an_array() {
+    let fill = |ty: &str, x: &str, n: u32| {
+        let name = format!("@llvm.experimental.memset.pattern.p0.{}.i64", if ty == "double" { "f64" } else { ty });
+        value(&format!(
+            "declare void {name}(ptr, {ty}, i64, i1)\n\
+             define void @fill(ptr %p, i64 %n) noinline {{\n  \
+             call void {name}(ptr align 4 %p, {ty} {x}, i64 %n, i1 false)\n  ret void\n}}\n\
+             define i32 @main() {{\nstart:\n  %a = alloca [16 x i32], align 16\n  \
+             call void @llvm.memset.p0.i64(ptr %a, i8 0, i64 64, i1 false)\n  %b = getelementptr i8, ptr %a, i64 4\n  \
+             call void @fill(ptr %b, i64 {n})\n  br label %loop\nloop:\n  \
+             %i = phi i64 [ 0, %start ], [ %j, %loop ]\n  %s = phi i32 [ 0, %start ], [ %t, %loop ]\n  \
+             %q = getelementptr i32, ptr %a, i64 %i\n  %x = load i32, ptr %q\n  %m = mul i32 %s, 3\n  \
+             %t = add i32 %m, %x\n  %j = add i64 %i, 1\n  %c = icmp eq i64 %j, 16\n  \
+             br i1 %c, label %end, label %loop\nend:\n  ret i32 %t\n}}\n\
+             declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+        ))
+    };
+    let want = |words: &[u32], n: usize| {
+        let mut a = [0u32; 16];
+        for (i, x) in a[1..].iter_mut().take(n * words.len()).enumerate() {
+            *x = words[i % words.len()];
+        }
+        i64::from(a.iter().fold(0u32, |s, x| s.wrapping_mul(3).wrapping_add(*x)) as i32)
+    };
+    for n in [0, 1, 7] {
+        assert_eq!(fill("i32", "305419896", n), want(&[0x1234_5678], n as usize));
+        assert_eq!(fill("double", "1.5", n), want(&[0, 0x3ff8_0000], n as usize));
+        assert_eq!(fill("i64", "4294967298", n), want(&[2, 1], n as usize));
+    }
+    assert_eq!(fill("i128", "36893488147419103233", 3), want(&[1, 0, 2, 0], 3));
+}
+
 /// Inline assembly of comments alone, which Rust writes to hide a value from
 /// the optimizer, and the hint of a loop that waits, on the targets whose
 /// assembler RYVEX does not have; another instruction there is refused.
