@@ -371,11 +371,13 @@ impl Analysis {
         let n = f.insts.len();
         let mut objects: Vec<Object> = vec![];
         let mut symbols: HashMap<String, u32> = HashMap::new();
-        let mut base: Vec<Option<Pts>> = vec![None; n];
+        let mut pts: Vec<Pts> = vec![Pts::default(); n];
+        // Those whose objects are not computed from the operands.
+        let mut fixed = vec![false; n];
         let placed: Vec<Value> = f.blocks.iter().flat_map(|b| b.insts.iter().copied()).collect();
         // The values that name an object, or none, whatever their operands.
         for &v in &placed {
-            let pts = match f.inst(v) {
+            let own = match f.inst(v) {
                 Inst::Slot { .. } | Inst::Alloca(..) => {
                     objects.push(Object::Local(v));
                     Pts::object(objects.len() as u32 - 1)
@@ -435,17 +437,28 @@ impl Analysis {
                 | Inst::Copy(_)
                 | Inst::Phi(_) => continue,
             };
-            base[v.index()] = Some(pts);
+            pts[v.index()] = own;
+            fixed[v.index()] = true;
         }
         // The others, from their operands, until nothing changes.
-        let mut pts: Vec<Pts> = base.iter().map(|p| p.clone().unwrap_or_default()).collect();
-        let mut users: Vec<Vec<Value>> = vec![vec![]; n];
-        for &v in &placed {
-            if base[v.index()].is_none() {
-                f.inst(v).for_each_arg(|a| users[a.index()].push(v));
-            }
+        // Their readers, those of the value `i` from `start[i]` to
+        // `start[i + 1]`.
+        let mut start = vec![0u32; n + 1];
+        for &v in placed.iter().filter(|v| !fixed[v.index()]) {
+            f.inst(v).for_each_arg(|a| start[a.index() + 1] += 1);
         }
-        let mut work: Vec<Value> = placed.iter().rev().copied().filter(|v| base[v.index()].is_none()).collect();
+        for i in 0..n {
+            start[i + 1] += start[i];
+        }
+        let mut next = start.clone();
+        let mut users = vec![Value(0); start[n] as usize];
+        for &v in placed.iter().filter(|v| !fixed[v.index()]) {
+            f.inst(v).for_each_arg(|a| {
+                users[next[a.index()] as usize] = v;
+                next[a.index()] += 1;
+            });
+        }
+        let mut work: Vec<Value> = placed.iter().rev().copied().filter(|v| !fixed[v.index()]).collect();
         let mut queued = vec![false; n];
         for &v in &work {
             queued[v.index()] = true;
@@ -466,7 +479,7 @@ impl Analysis {
             }
             if p != pts[v.index()] {
                 pts[v.index()] = p;
-                for &u in &users[v.index()] {
+                for &u in &users[start[v.index()] as usize..start[v.index() + 1] as usize] {
                     if !queued[u.index()] {
                         queued[u.index()] = true;
                         work.push(u);
