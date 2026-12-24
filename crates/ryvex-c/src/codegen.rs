@@ -3865,7 +3865,7 @@ impl<'a> FnGen<'a> {
             Type::Ptr(_) => Scalar::Ptr,
             _ => return TypeTag::NONE,
         };
-        if self.unit.atomics || vt(&e.ty) != scalar.ty() {
+        if self.unit.atomics || self.unit.may_alias || vt(&e.ty) != scalar.ty() {
             return TypeTag::NONE;
         }
         let narrow = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);

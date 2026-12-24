@@ -1826,6 +1826,7 @@ impl Parser {
         if self.symbol_attribute(&name, t.loc)? {
             return Ok(());
         }
+        self.unit.may_alias |= name == "may_alias";
         if self.is("(") {
             // `__declspec(align(n))` is read as an attribute.
             if name == "aligned" || name == "align" {

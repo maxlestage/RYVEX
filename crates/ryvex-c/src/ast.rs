@@ -662,6 +662,10 @@ pub struct Unit {
     /// ([`ryvex_ir::TypeTag`]), so that the optimizer keeps in their loops
     /// the plain accesses of a program that shares memory between threads.
     pub atomics: bool,
+    /// The unit has a type of the attribute `may_alias`, whose accesses reach
+    /// objects of any type: its loads and stores carry no type tag either,
+    /// those of its other types included.
+    pub may_alias: bool,
     /// The widest atomic operation of the target, in bytes: 0 where there is
     /// none ([`ryvex_codegen::threads::atomic_bytes`]).
     pub atomic_bytes: u32,

@@ -11,7 +11,7 @@
 //! - the rules of C on types (`-fstrict-aliasing`, the default): a read
 //!   that only stores of another type or to other members of its structure
 //!   follow leaves its loop, not one through a union, a character type or
-//!   in a unit that names `_Atomic`, nor any with `-fno-strict-aliasing`;
+//!   in a unit that names `_Atomic` or `may_alias`, nor any with `-fno-strict-aliasing`;
 //! - attributes and labels of asm where the headers of the GNU C library put
 //!   them, and those headers with `_FILE_OFFSET_BITS=64`, whose functions
 //!   are then renamed by labels of asm;
@@ -413,6 +413,9 @@ fn type_based_aliasing_moves_reads_out_of_loops() {
     }
     // A unit that names `_Atomic` has no tags.
     let m = compile(&format!("_Atomic int flag;\n{ALIASING}"), Arch::X86_64, Level::O2);
+    assert_eq!(loads_in_loops(&m, "count"), 2, "{m}");
+    // Nor one with a type that may reach any object.
+    let m = compile(&format!("typedef int __attribute__((__may_alias__)) any;\n{ALIASING}"), Arch::X86_64, Level::O2);
     assert_eq!(loads_in_loops(&m, "count"), 2, "{m}");
 }
 
