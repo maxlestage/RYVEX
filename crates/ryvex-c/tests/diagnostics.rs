@@ -1025,6 +1025,9 @@ fn long_chains_compile() {
         ("strings", format!("const char *s = {};\n", each(&|i| format!("\"{i}\" ")))),
         ("the + of a constant", format!("int a = 0{};\n", each(&|i| format!(" + {i}")))),
         ("the + of #if", format!("#if 0{}\nint a;\n#endif\n", " + 1".repeat(N))),
+        // What reads the member of a structure an element is in goes through
+        // each dimension once.
+        ("dimensions", format!("int a{}; int f(void) {{ return a{}; }}\n", "[1]".repeat(60), "[0]".repeat(60))),
     ];
     for (what, src) in &programs {
         for level in [Level::O0, Level::O2] {

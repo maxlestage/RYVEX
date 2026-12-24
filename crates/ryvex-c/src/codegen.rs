@@ -3805,7 +3805,8 @@ impl<'a> FnGen<'a> {
                 if !matches!(array.ty, Type::Array(..)) {
                     return Path::Plain;
                 }
-                let Path::Member { record, from, to, exact } = self.path(array) else { return self.path(array) };
+                let within = self.path(array);
+                let Path::Member { record, from, to, exact } = within else { return within };
                 let k = match i.kind {
                     ExprKind::Int(k) => u64::try_from(k as i128).ok(),
                     _ => None,
