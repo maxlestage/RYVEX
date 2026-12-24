@@ -1606,10 +1606,17 @@ impl Asm {
                 self.w(bfm(false, true, n, n, 4, 63)); // lsr n, n, #4
                 self.w(bfm(false, true, n, n, 60, 59)); // lsl n, n, #4
                 // Windows, which alone has one epilogue.
-                if frame.epilogue.is_some() {
+                let windows = frame.epilogue.is_some();
+                if windows {
                     self.probe_down(n);
                 }
                 self.w(add_ext(true, SP as u32, SP as u32, n)); // sub sp, sp, n
+                if windows {
+                    // A call writes nothing at sp here: a function called
+                    // next, whose frame of less than a page is not read
+                    // first, may touch no more than the page below this.
+                    self.w(mem_scaled(Mem::X, true, ZR as u32, SP as u32, 0)); // ldr xzr, [sp]
+                }
                 self.add_any(false, d, SP as u32, frame.outgoing as u64);
                 if *align > 16 {
                     let k = align.trailing_zeros();

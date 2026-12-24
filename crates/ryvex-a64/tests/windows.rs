@@ -140,7 +140,6 @@ b0:
 }
 "#;
 
-/// The programs, by name.
 /// Memory of the stack taken while a function runs, more than a page of it
 /// at a time, in a loop, below values kept over calls and a slot: the frame
 /// is found from x29, and every piece keeps what is written at its ends.
@@ -206,6 +205,7 @@ b0:
 }
 "#;
 
+/// The programs, by name.
 fn programs() -> Vec<(&'static str, String)> {
     vec![
         ("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir").to_string()),

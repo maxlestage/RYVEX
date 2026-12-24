@@ -838,4 +838,21 @@ mod tests {
         // A page less 16 bytes needs no probe.
         assert!(Shape { locals: 4080, ..shape }.packed(64).is_some());
     }
+
+    /// Memory taken while a function runs: every page is read on the way
+    /// down, then the address where sp ends, which may be almost a page below
+    /// the last one read. Without it, a frame of a page less 16 bytes, not
+    /// probed, could go past the page the system waits for.
+    #[test]
+    fn memory_taken_later_is_read_to_its_end() {
+        let text = "fn @f(i64) -> ptr {\nb0:\n  v0:i64 = param 0\n  v1:ptr = alloca v0, 16\n  ret v1\n}\n";
+        let m = ryvex_ir::parse::module(text).unwrap();
+        let obj = ryvex_codegen::Backend::compile_for(&crate::A64, &m, ryvex_codegen::Os::Windows).unwrap();
+        let f = &obj.functions[0];
+        let w: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // sub sp, sp, xn
+        let taken = w.iter().position(|w| w & 0xffe0_ffff == 0xcb20_63ff).unwrap();
+        let read = 0xf940_03ff; // ldr xzr, [sp]
+        assert_eq!((w[taken + 1], w[..taken].iter().filter(|&&w| w == read).count()), (read, 1), "{w:08x?}");
+    }
 }
