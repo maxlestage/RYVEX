@@ -63,6 +63,31 @@ __declspec(noinline) int grows(int n) {
     return total;
 }
 
+// An exception leaves a function that took memory: it is given back, so that
+// each call finds it at the same place.
+static long long places;
+__declspec(noinline) int leaves(int n) {
+    char *p = (char *)__builtin_alloca(n);
+    p[0] = 1, p[n - 1] = 2;
+    long long place = (long long)p;
+    if (places == 0) places = place;
+    if (place != places) printf("moved by %lld\n", places - place);
+    Trace t{p[0] + p[n - 1]};
+    fail(p[0], n, 1);
+    return p[n - 1];
+}
+__declspec(noinline) int left(int times) {
+    int caught = 0;
+    for (int i = 0; i < times; i++) {
+        try {
+            leaves(100000);
+        } catch (int k) {
+            caught += k;
+        }
+    }
+    return caught;
+}
+
 // More values live over the calls than registers.
 __declspec(noinline) double floats(int k, double a, double b, double c, double d, double e, double f, int g, int h) {
     double r = 1;
@@ -140,6 +165,7 @@ int program() {
     for (int k = 0; k < 4; k++) printf("large %d\n", large(k));
     printf("grows %d\n", grows(10));
     printf("grows %d\n", grows(3000));
+    printf("left %d\n", left(40));
     printf("keeps %d\n", keeps(12));
     printf("keeps %d\n", keeps(-5));
     printf("vector %d\n", vector(6));

@@ -901,7 +901,9 @@ pub enum Inst {
     /// overwrites), aligned to `align`: rsp goes down by the size rounded to
     /// 16 bytes (and more for an alignment above 16), and `dst` is the
     /// address above the outgoing arguments, which stay at rsp. The frame
-    /// of the function is reached through rbp, which does not move.
+    /// of the function is reached through rbp, which does not move. On
+    /// Windows, every page is read on the way down
+    /// ([`Asm::probe_down`]).
     StackAlloc {
         size: Reg,
         align: u32,
@@ -1925,6 +1927,10 @@ pub struct Frame {
     pub bias: i32,
     /// Without a frame pointer: the bytes rsp goes down by after the pushes.
     pub adjust: u32,
+    /// Windows, without a frame pointer, in a function that moves rsp
+    /// ([`Inst::StackAlloc`]): rbp is this many bytes above where rsp is
+    /// after the prologue, and the frame is reached from it.
+    pub fixed: Option<u32>,
 }
 
 impl Frame {
@@ -1966,7 +1972,11 @@ impl Frame {
     /// The base and the displacement of the place `off` bytes from rbp, or
     /// from where it would be.
     pub fn at(&self, off: i32) -> (Reg, i32) {
-        if self.pointer { (Reg::phys(RBP), off) } else { (Reg::phys(RSP), off + self.bias) }
+        match self.fixed {
+            _ if self.pointer => (Reg::phys(RBP), off),
+            Some(above) => (Reg::phys(RBP), off + self.bias - above as i32),
+            None => (Reg::phys(RSP), off + self.bias),
+        }
     }
 
     /// The bytes the saved registers take below rbp, or where it would be.
@@ -2660,6 +2670,27 @@ impl Asm {
         self.alu_imm(Alu::Sub as u8, Size::Q, Reg::phys(RSP), size as i32);
     }
 
+    /// Takes the whole pages of `size` bytes of stack, a size known when the
+    /// program runs, and leaves in `size` what is left to take, less than a
+    /// page. The page below the last one read is read before rsp goes down
+    /// to it, as [`Asm::probe_stack`] says; the first one is where rsp is,
+    /// which nothing may have read since the prologue took it. rbp says
+    /// where the frame is to who walks the stack meanwhile.
+    pub fn probe_down(&mut self, size: Reg) {
+        const TEST: [u8; 3] = [0x85, 0x04, 0x24]; // test [rsp], eax
+        self.code.extend_from_slice(&TEST);
+        let top = self.code.len();
+        self.alu_imm(Alu::Cmp as u8, Size::Q, size, 4096);
+        let done = self.jcc8(Cc::B);
+        self.code.extend_from_slice(&[0x85, 0x84, 0x24]); // test [rsp - 4096], eax
+        self.d(-4096);
+        self.alu_imm(Alu::Sub as u8, Size::Q, Reg::phys(RSP), 4096);
+        self.alu_imm(Alu::Sub as u8, Size::Q, size, 4096);
+        let back = top as i32 - (self.code.len() as i32 + 2);
+        self.code.extend_from_slice(&[0xeb, back as i8 as u8]); // jmp top
+        self.here8(done);
+    }
+
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         if let Inst::Rip { sym, inst } = inst {
             self.rip = Some(sym.clone());
@@ -2909,7 +2940,9 @@ impl Asm {
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
             Inst::Landing => {}
-            // rsp is that of the end of the prologue: rbp comes from it.
+            // rsp is that of the end of the prologue: rbp comes from it. In
+            // a function that moves rsp, rbp is what says where the frame
+            // is, for the system too, which gives it back.
             Inst::Resumed => {
                 if frame.pointer {
                     self.rm(None, true, &[0x8d], Reg::phys(RBP), Reg::phys(RSP), frame.size as i32, false);
@@ -3016,7 +3049,11 @@ impl Asm {
                             asm.unwind.cfi.push((at, Cfi::Restored(dwarf(r))));
                         }
                     };
-                    if frame.adjust > 0 {
+                    if let Some(above) = frame.fixed {
+                        // lea rsp, [rbp + n]: the other way Windows knows.
+                        let (rsp, rbp) = (Reg::phys(RSP), Reg::phys(RBP));
+                        self.rm(None, true, &[0x8d], rsp, rbp, (frame.adjust - above) as i32, false);
+                    } else if frame.adjust > 0 {
                         self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.adjust as i32);
                         cfa -= frame.adjust;
                         rule(self, cfa, None);
@@ -3054,6 +3091,9 @@ impl Asm {
                 let extra = (*align).max(16) as i32 - 16;
                 self.alu_imm(Alu::Add as u8, Size::Q, *size, 15 + extra);
                 self.alu_imm(Alu::And as u8, Size::Q, *size, -16);
+                if self.windows {
+                    self.probe_down(*size);
+                }
                 // sub rsp, size
                 self.rr(None, true, &[0x29], *size, Reg::phys(RSP), false);
                 self.lea(Size::Q, *dst, Reg::phys(RSP), None, frame.outgoing as i32);
@@ -3589,6 +3629,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         asm.emit(&inst, &frame, None);
         asm.code
@@ -3608,6 +3649,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let mut a = Asm::new(2);
         let (r9, r10, r11) = (Reg::phys(9), Reg::phys(10), Reg::phys(11));
@@ -3670,6 +3712,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let r = Reg::phys;
         let pair = [Inst::Cmp { s: Size::Q, a: r(R8), b: r(RCX) }, Inst::Jcc { cc: Cc::B, target: 0 }];
@@ -3715,6 +3758,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         // Block 0: `jmp` to block 2 (forward), block 1: `gap` bytes of NOPs,
         // then `jne` back to block 0; block 2: `ret`.
@@ -4071,6 +4115,7 @@ mod tests {
                 pointer: true,
                 bias: 0,
                 adjust: 0,
+                fixed: None,
             };
             asm.emit(&inst, &frame, None);
             asm.code
@@ -4105,6 +4150,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let vex = |inst| {
             let mut asm = Asm::new(0);
@@ -4235,6 +4281,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let code = |vex: bool, insts: &[Inst]| {
             let mut asm = Asm::new(0);
@@ -4324,6 +4371,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let code = |vex: bool, inst: Inst| {
             let mut asm = Asm::new(0);
@@ -4439,6 +4487,7 @@ mod tests {
             pointer: true,
             bias: 0,
             adjust: 0,
+            fixed: None,
         };
         let one = |vex: bool, sym: &str, inst: Inst| {
             let mut asm = Asm::new(0);

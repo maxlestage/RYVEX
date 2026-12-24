@@ -50,6 +50,11 @@
 //! epilogue ends the function, so its codes are named in the header of the
 //! `.xdata` record (the `E` bit), as clang writes them for such a function.
 //!
+//! A function that takes memory of the stack while it runs (`alloca`, the
+//! arrays of variable length of C) moves sp after the prologue, page by
+//! page, and reaches its frame from x29: the codes already say that sp comes
+//! back from it (`set_fp`). It always has the `.xdata` form.
+//!
 //! Exceptions follow the model of GCC, that of MinGW-w64, as on x86-64 (see
 //! `ryvex-x64`, module `win64`): the IR clang writes for
 //! `aarch64-w64-mingw32` (`invoke`, `landingpad`, the personality
@@ -451,7 +456,6 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         }
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "Windows on ARM64")?;
     let f = &*ryvex_codegen::asm::barriers(f, "Windows on ARM64", true)?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     refuse_variable_vectors(f, conv)?;
@@ -469,6 +473,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         n => n,
     };
     // From sp up: outgoing arguments, x29 and x30, spills, slots.
+    let dynamic = f.uses_dynamic_stack();
     let outgoing = lowered.outgoing.next_multiple_of(16);
     let spill_base = outgoing + 16;
     // sp is aligned to 16: a slot aligned beyond has its address rounded in
@@ -494,10 +499,12 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         spill_base,
         saved: vec![],
         save_base: 0,
-        size: locals,
+        // A function that moves sp reaches its frame from x29, which is
+        // above the outgoing arguments.
+        size: if dynamic { outgoing } else { locals },
         args_at: shape.locals + shape.saved + shape.home,
         epilogue: Some(blocks),
-        fp_based: false,
+        fp_based: dynamic,
         outgoing,
     };
     let (prologue, epilogue) = shape.steps().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
@@ -524,7 +531,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         let (data, relocs) = ryvex_codegen::unwind::windows_lsda(&eh);
         Handler { personality, data, relocs }
     });
-    let (prefix, bytes, relocs) = match shape.packed(length).filter(|_| handler.is_none()) {
+    let (prefix, bytes, relocs) = match shape.packed(length).filter(|_| handler.is_none() && !dynamic) {
         Some(word) => (coff::PACKED_PREFIX, word.to_le_bytes().to_vec(), vec![]),
         None => {
             let (bytes, relocs) = xdata(length, epilogue_at, &prologue, &epilogue, handler.as_ref())

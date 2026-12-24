@@ -214,7 +214,8 @@ fn compile_function_unwind(
     let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
     let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, true);
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust };
+    let frame =
+        Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust, fixed: None };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {

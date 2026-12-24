@@ -111,8 +111,8 @@
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
 //! function returns or resumes an exception; a function an exception leaves
-//! without a landing pad does not give it back, nor does one it leaves on
-//! `x86_64-pc-windows-msvc`, whatever its cleanups are.
+//! without a landing pad does not give it back. On Windows it takes it from
+//! the stack: whatever leaves the function gives it back.
 //!
 //! ```no_run
 //! let text = std::fs::read_to_string("prog.ll").unwrap();

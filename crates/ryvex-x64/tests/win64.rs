@@ -408,7 +408,21 @@ fn fixed_functions(m: &mut Module) {
     // Nine integers and twelve floats computed before a call and read after
     // it: more than the registers a call keeps. `huge_frame` does the same
     // above more than a megabyte: the registers it saves are far from rsp.
-    let keep = |b: &mut Builder, p: &[Value], frame: Option<u32>| {
+    // `moving_frame` does it below two pieces of memory taken while it runs.
+    let keep = |b: &mut Builder, p: &[Value], frame: Option<u32>, moving: bool| {
+        let pieces = moving.then(|| {
+            let more = b.iconst(I64, 9000);
+            let size = b.bin(BinOp::Add, p[1], more);
+            [16, 64].map(|align| {
+                let low = b.push(Inst::Alloca(size, align), Some(Ptr));
+                let end = b.push(Inst::Cast(CastOp::Bitcast, low), Some(I64));
+                let end = b.bin(BinOp::Add, end, size);
+                let end = b.push(Inst::Cast(CastOp::Bitcast, end), Some(Ptr));
+                b.store(p[1], low, 0);
+                b.store(p[1], end, -8);
+                (low, end)
+            })
+        });
         let slot = frame.map(|size| {
             let s = b.slot(size, 16);
             b.store(p[1], s, 0);
@@ -435,6 +449,11 @@ fn fixed_functions(m: &mut Module) {
             let none = b.bin(BinOp::Sub, low, high);
             r = b.bin(BinOp::Add, r, none);
         }
+        for (low, end) in pieces.into_iter().flatten() {
+            let (low, high) = (b.load(I64, low, 0), b.load(I64, end, -8));
+            let none = b.bin(BinOp::Sub, low, high);
+            r = b.bin(BinOp::Add, r, none);
+        }
         let mut int_sum = b.iconst(I64, 0);
         for (k, &x) in ints.iter().enumerate() {
             let k = b.iconst(I64, k as i64 + 1);
@@ -451,8 +470,9 @@ fn fixed_functions(m: &mut Module) {
         let sum = b.bin(BinOp::FAdd, sum, int_sum);
         b.ret(Some(sum));
     };
-    m.functions.push(function("keep", &[Ptr, I64, F64], Some(F64), |b, p| keep(b, p, None)));
-    m.functions.push(function("huge_frame", &[Ptr, I64, F64], Some(F64), |b, p| keep(b, p, Some(HUGE_FRAME))));
+    m.functions.push(function("keep", &[Ptr, I64, F64], Some(F64), |b, p| keep(b, p, None, false)));
+    m.functions.push(function("huge_frame", &[Ptr, I64, F64], Some(F64), |b, p| keep(b, p, Some(HUGE_FRAME), false)));
+    m.functions.push(function("moving_frame", &[Ptr, I64, F64], Some(F64), |b, p| keep(b, p, Some(40), true)));
 
     m.functions.push(function("big_frame", &[Ptr, I64, F64], Some(F64), |b, p| {
         let s = b.slot(70000, 16);

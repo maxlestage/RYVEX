@@ -44,8 +44,7 @@ const MSVC: &str = "x86_64-pc-windows-msvc";
 const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
 
 /// The programs of `tests/c` and `tests/libc` of ryvex-c that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 16] = [
-    ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+const NOT_FOR_WINDOWS: [(&str, &str); 10] = [
     (
         "complex_h.c",
         "the program of clang multiplies _Complex numbers with compiler-rt, which msvcrt.dll does not have",
@@ -55,23 +54,24 @@ const NOT_FOR_WINDOWS: [(&str, &str); 16] = [
     ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
     ("int128_arith.c", "the program of clang divides __int128 with compiler-rt, which msvcrt.dll does not have"),
     ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
-    ("overaligned.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
     ("rounding.c", "the program of clang calls trunc, round, roundeven and copysign, which msvcrt.dll does not have"),
     ("volatile.c", "waits for the signals of the timers of POSIX"),
     ("vectors.c", "clang's IR has vectors the importer refuses: of 64 bytes as arguments, of i1 in memory"),
-    ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_jumps.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_labels.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_sizeof.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
 
 /// What the importer refuses of these programs: the file, the level, and
 /// what it says. Without optimization clang multiplies two `long long`
 /// with a check of overflow in 65 bits. Labels are stored through a
-/// parameter and given to a function.
-const REFUSED: [(&str, &str, &str); 3] =
-    [("builtins.c", "-O0", "i65"), ("label_values.c", "-O0", "of a label"), ("label_values.c", "-O2", "of a label")];
+/// parameter and given to a function. The IR of clang without optimization
+/// for one conditional expression of `vla_sizeof.c` reads in both cases the
+/// length computed in one of them.
+const REFUSED: [(&str, &str, &str); 4] = [
+    ("builtins.c", "-O0", "i65"),
+    ("label_values.c", "-O0", "of a label"),
+    ("label_values.c", "-O2", "of a label"),
+    ("vla_sizeof.c", "-O0", "where it is not defined on every path"),
+];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
 /// own. `_fltused` is what the objects of the Microsoft convention name

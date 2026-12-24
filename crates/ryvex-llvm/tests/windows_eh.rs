@@ -251,6 +251,51 @@ fn frames() {
     same_as_clang("frames", "frames.cpp", &[], 60);
 }
 
+/// Memory of the stack taken in the block of a `catch`. The function clang
+/// makes of such a block adds a constant to rsp at its end, where it does
+/// not find what it saved: what is expected is what the same program prints
+/// on Linux.
+#[test]
+fn memory_taken_in_a_catch() {
+    let Some(wine) = tools("memory in a catch", &TOOLS) else { return };
+    let build = Build::new("catch-memory");
+    for (of_clang, level) in LEVELS {
+        let object = build.by_ryvex("catch_memory.cpp", "ryvex.obj", &[of_clang], level);
+        let got = run_wine(&wine, &build.link(&[object], "r.exe"));
+        assert_eq!(got, ("-1029675472\n".to_string(), Some(0)), "clang {of_clang}, then RYVEX {level:?}");
+    }
+}
+
+/// On Windows an `alloca` of a size known when the program runs is memory of
+/// the stack, on both processors: nothing calls `malloc`, whose block an
+/// exception would leave behind. Elsewhere it is still a block of `malloc`.
+#[test]
+fn an_alloca_of_any_size_is_on_the_stack() {
+    let text = "declare void @use(ptr)
+declare ptr @llvm.stacksave.p0()
+declare void @llvm.stackrestore.p0(ptr)
+define void @f(i64 %n) {
+  %s = call ptr @llvm.stacksave.p0()
+  %a = alloca i32, i64 %n, align 64
+  call void @use(ptr %a)
+  call void @llvm.stackrestore.p0(ptr %s)
+  %b = alloca i8, i64 %n, align 1
+  call void @use(ptr %b)
+  ret void
+}";
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let import = |os| ryvex_llvm::import_for(text, Target::new(arch, os)).unwrap().module.to_string();
+        let windows = import(Os::Windows);
+        assert!(!windows.contains("malloc") && !windows.contains("__ryvex_alloca"), "{windows}");
+        assert_eq!(windows.matches(" = alloca ").count(), 2, "{windows}");
+        assert!(windows.contains(" = stacksave") && windows.contains("stackrestore "), "{windows}");
+        assert!(import(Os::Linux).contains("call @malloc("));
+        let wide = text.replace("align 64", "align 8192");
+        let e = ryvex_llvm::import_for(&wide, Target::new(arch, Os::Windows)).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("an alloca aligned beyond 4096 bytes"), "{e}");
+    }
+}
+
 /// `__try`, `__except`, `__finally`. Under wine, `_exception_code()` in the
 /// block of an `__except` is 0 for clang too.
 #[test]

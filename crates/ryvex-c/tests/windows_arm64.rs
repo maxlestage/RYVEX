@@ -28,18 +28,7 @@ use std::process::Command;
 const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 
 /// The programs of `tests/c` that are not compiled for Windows.
-const NOT_FOR_WINDOWS: [&str; 10] = [
-    "alloca.c",
-    "externs.c",
-    "gnu_attributes.c",
-    "overaligned.c",
-    "readonly.c",
-    "volatile.c",
-    "vla.c",
-    "vla_jumps.c",
-    "vla_labels.c",
-    "vla_sizeof.c",
-];
+const NOT_FOR_WINDOWS: [&str; 4] = ["externs.c", "gnu_attributes.c", "readonly.c", "volatile.c"];
 
 struct TempDir(PathBuf);
 
@@ -189,12 +178,14 @@ b0:
     elf::write_object(&obj).unwrap()
 }
 
-/// One side of a file by clang for Windows on ARM64, as an ELF object.
+/// One side of a file by clang for Windows on ARM64, as an ELF object. The
+/// pages of the memory it takes are not touched by a function of a library
+/// of Windows (`__chkstk`), which Linux does not need.
 fn by_clang(dir: &TempDir, path: &Path, name: &str, defines: &[&str]) -> Vec<u8> {
     let s = dir.path(&format!("{name}.s"));
     run(Command::new("clang")
         .args(["--target=aarch64-pc-windows-msvc", "-O1", "-ffreestanding", "-fno-stack-protector"])
-        .args(["-fno-jump-tables", "-w", "-S"])
+        .args(["-fno-jump-tables", "-mno-stack-arg-probe", "-w", "-S"])
         .args(defines.iter().map(|d| format!("-D{d}")))
         .arg(path)
         .arg("-o")
@@ -325,6 +316,18 @@ fn ryvex_c_and_clang_pass_many_variable_arguments_with_the_convention_of_windows
     }
     let checks = both_ways("many_variable.c", 52);
     eprintln!("{checks} checks of many variable arguments, each in both directions at -O0 and -O2");
+}
+
+/// Functions that take memory of the stack while they run
+/// (`abi/moving_stack.c`): the arguments of their calls at the stack
+/// pointer, floats kept over the calls, results in memory.
+#[test]
+fn ryvex_c_and_clang_call_each_other_above_a_stack_that_moves_on_arm64() {
+    if !tools("a stack that moves, between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("moving_stack.c", 370);
+    eprintln!("{checks} checks of memory of the stack, each in both directions at -O0 and -O2");
 }
 
 /// A structure among variable arguments that finds one integer register

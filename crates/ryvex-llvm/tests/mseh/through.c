@@ -10,11 +10,22 @@ static int deep(int n, double x, int *list) {
     return r + a + b * c - d + e + here[n & 63] + (int)(p * q);
 }
 
+/* Memory whose size is known here only, larger than a page: the frame is
+   found from the register that holds it, with the stack pointer below. */
+static int moves(int n, double x, int *list) {
+    int a = n * 7, b = n - 9;
+    double p = x + n;
+    int more[n + 3000];
+    for (int i = 0; i < n + 3000; i++) more[i] = list[i % 8] ^ i;
+    int r = deep(n, x, more);
+    return r + a * b + (int)p + more[n + 2000];
+}
+
 int through(int n, double x) {
     char large[12000];
     int list[8];
     for (int i = 0; i < 12000; i++) large[i] = (char)(i * n);
     for (int i = 0; i < 8; i++) list[i] = n + i;
-    int r = deep(n, x, list);
+    int r = deep(n, x, list) + moves(n, x, list);
     return r + large[n + 100];
 }

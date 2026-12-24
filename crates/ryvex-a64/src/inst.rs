@@ -1301,6 +1301,27 @@ impl Asm {
         }
     }
 
+    /// Takes the whole pages of `n` bytes of stack (a register), and leaves
+    /// in it what is left to take, less than a page, as Windows wants it:
+    /// the system gives a stack its memory only as the page right below the
+    /// used ones is touched. Each page is read before sp goes down to it,
+    /// the first one where sp is, which nothing may have read since the
+    /// prologue took it.
+    fn probe_down(&mut self, n: u32) {
+        let (sp, x15) = (SP as u32, 15);
+        let page = |sub_flags: bool, rd: u32, rn: u32| {
+            add_imm(true, true, rd, rn, 1, true) | if sub_flags { 0x2000_0000 } else { 0 }
+        };
+        self.w(mem_scaled(Mem::X, true, ZR as u32, sp, 0)); // ldr xzr, [sp]
+        self.w(page(true, ZR as u32, n)); // cmp n, #1, lsl #12
+        self.w(0x5400_0000 | 6 << 5 | Cond::Lo as u32); // b.lo, past the loop
+        self.w(page(false, x15, sp)); // sub x15, sp, #1, lsl #12
+        self.w(mem_scaled(Mem::X, true, ZR as u32, x15, 0)); // ldr xzr, [x15]
+        self.w(add_imm(true, false, sp, x15, 0, false)); // mov sp, x15
+        self.w(page(false, n, n)); // sub n, n, #1, lsl #12
+        self.w(0x1400_0000 | (-6i32 as u32 & 0x3ff_ffff)); // b, to the cmp
+    }
+
     fn call_site(&mut self) {
         let end = self.code.len() as u32;
         self.unwind.calls.push(CallSite { start: end - 4, end, pad: None });
@@ -1569,6 +1590,10 @@ impl Asm {
                 self.add_any(false, n, n, 15 + extra);
                 self.w(bfm(false, true, n, n, 4, 63)); // lsr n, n, #4
                 self.w(bfm(false, true, n, n, 60, 59)); // lsl n, n, #4
+                // Windows, which alone has one epilogue.
+                if frame.epilogue.is_some() {
+                    self.probe_down(n);
+                }
                 self.w(add_ext(true, SP as u32, SP as u32, n)); // sub sp, sp, n
                 self.add_any(false, d, SP as u32, frame.outgoing as u64);
                 if *align > 16 {

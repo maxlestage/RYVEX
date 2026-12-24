@@ -21,7 +21,7 @@ use crate::Error;
 use crate::abi::Abi;
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
-use crate::translate::{Fx, Sc, native};
+use crate::translate::{Fx, Late, Sc, native};
 use ryvex_codegen::Arch;
 use ryvex_codegen::int128::{self, Pair};
 use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
@@ -280,17 +280,23 @@ impl Fx<'_, '_> {
                 return Ok(vec![]);
             }
             // The stack of a function is the list of its blocks of a size
-            // known only when the program runs, when it has some.
+            // known only when the program runs, when it has some, or the
+            // stack itself on Windows.
             "stacksave" => {
                 return Ok(vec![match self.dynamic {
-                    Some(list) => self.load(Type::Ptr, list, 0),
+                    Some(Late::List(list)) => self.load(Type::Ptr, list, 0),
+                    Some(Late::Stack) => self.push(Inst::StackSave, Some(Type::Ptr)),
                     None => self.iconst(Type::Ptr, 0),
                 }]);
             }
             "stackrestore" => {
-                if let Some(list) = self.dynamic {
+                if let Some(late) = self.dynamic {
                     let to = self.arg1(a(0)?)?;
-                    self.push(Inst::Call(crate::translate::DYNAMIC_RELEASE.into(), vec![list, to], false), None);
+                    let give_back = match late {
+                        Late::List(list) => Inst::Call(crate::translate::DYNAMIC_RELEASE.into(), vec![list, to], false),
+                        Late::Stack => Inst::StackRestore(to),
+                    };
+                    self.push(give_back, None);
                 }
                 return Ok(vec![]);
             }

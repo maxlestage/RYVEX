@@ -47,12 +47,25 @@
 //! mov rbp, rsp`, the frame below it, the registers to keep saved by `mov`
 //! and reached from rbp.
 //!
+//! A function that takes memory of the stack while it runs (`alloca`, the
+//! arrays of variable length of C) keeps the first form, rbp among the
+//! registers it pushes, then sets rbp a little above rsp (`lea rbp, [rsp +
+//! n]`, at most 128, for short displacements): rsp goes down later, page by
+//! page ([`Asm::probe_down`]), the arguments of the calls and their 32
+//! bytes stay at rsp, and the frame is reached from rbp. The unwinding
+//! information says it (`UWOP_SET_FPREG`): the system then finds the frame
+//! from rbp, and gives the handlers and the funclets the address rsp had
+//! after the first instructions, as for any other function. The memory goes
+//! away with the frame: when the function returns, or when an exception or
+//! a `longjmp` leaves it.
+//!
 //! Windows walks the stack with tables, not with rbp: for exceptions, for
 //! `longjmp`, for debuggers. Each function comes with its unwinding
 //! information ([`Unwind`]): what its first instructions push, take and
 //! save. For that, rsp only moves in those first instructions, once for the
-//! whole frame, and a function ends the way Windows recognizes: `add rsp`,
-//! the pops (or `pop rbp`), `ret`. The information travels with the object as a read-only
+//! whole frame (but for the functions above), and a function ends the way
+//! Windows recognizes: `add rsp` (or `lea rsp, [rbp + n]`), the pops (or
+//! `pop rbp`), `ret`. The information travels with the object as a read-only
 //! data object named after the function (see
 //! [`ryvex_codegen::coff::UNWIND_PREFIX`]), which the writers of PE/COFF
 //! files turn into `.xdata` and `.pdata`.
@@ -84,7 +97,8 @@
 //!   left it room (`[rsp + 16]`), and takes the address of the record of the
 //!   function from it;
 //! - a catch gives back in rax where the function goes on: the landing block
-//!   of the call that threw, all registers lost but rsp. A function (or a
+//!   of the call that threw, all registers lost but rsp (and rbp, where it
+//!   is the frame register: the system finds the frame by it). A function (or a
 //!   catch) with several landing blocks writes which one is its own before
 //!   each call that has one, and goes on in a few instructions that jump to
 //!   the one written last;
@@ -169,16 +183,22 @@ impl RegInfo for Regs {
 /// writes its return address 8 bytes below the frame.
 pub const PROBED_FRAME: u32 = 4096;
 
+/// How far above rsp the frame register is set, at most: the places of a
+/// frame on both sides of it have displacements of one byte.
+const FRAME_REGISTER: u32 = 128;
+
 /// What the first instructions of a function do to the stack, for who walks
-/// it: `UNWIND_INFO`, version 1, without a frame register (rsp does not move
-/// after those instructions); for a function with landing pads, with the
-/// handler of the exceptions that go through it.
+/// it: `UNWIND_INFO`, version 1, with a frame register where rsp moves after
+/// those instructions; for a function with landing pads, with the handler of
+/// the exceptions that go through it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unwind {
     /// The length of the first instructions.
     prolog: u8,
     /// The 16-bit codes, in the order of the instructions.
     codes: Vec<Vec<u16>>,
+    /// The frame register, and how far above rsp it is set, by 16 bytes.
+    frame: Option<(u8, u8)>,
     handler: Option<Handler>,
 }
 
@@ -194,6 +214,7 @@ struct Handler {
 const UWOP_PUSH_NONVOL: u16 = 0;
 const UWOP_ALLOC_LARGE: u16 = 1;
 const UWOP_ALLOC_SMALL: u16 = 2;
+const UWOP_SET_FPREG: u16 = 3;
 const UWOP_SAVE_NONVOL: u16 = 4;
 const UWOP_SAVE_NONVOL_FAR: u16 = 5;
 const UWOP_SAVE_XMM128: u16 = 8;
@@ -225,6 +246,15 @@ impl Unwind {
             ..=0x7_fff8 => self.code(end, UWOP_ALLOC_LARGE, 0, &[(size / 8) as u16]),
             _ => self.code(end, UWOP_ALLOC_LARGE, 1, &[size as u16, (size >> 16) as u16]),
         }
+    }
+
+    /// `lea reg, [rsp + above]`: the register says where the frame is from
+    /// there on, whatever rsp becomes. `above`: a multiple of 16, 240 at
+    /// most.
+    pub fn frame_register(&mut self, end: usize, reg: u8, above: u32) {
+        debug_assert!(above.is_multiple_of(16) && above <= 240);
+        self.code(end, UWOP_SET_FPREG, 0, &[]);
+        self.frame = Some((reg, (above / 16) as u8));
     }
 
     /// A register saved in the frame, `at` bytes above rsp: a general
@@ -264,7 +294,8 @@ impl Unwind {
         let words: Vec<u16> = self.codes.iter().rev().flatten().copied().collect();
         let count = u8::try_from(words.len()).expect("a short prologue");
         let flags = if self.handler.is_some() { UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER } else { 0 };
-        let mut out = vec![1 | flags << 3, self.prolog, count, 0];
+        let register = self.frame.map_or(0, |(reg, above)| reg | above << 4);
+        let mut out = vec![1 | flags << 3, self.prolog, count, register];
         for w in &words {
             out.extend_from_slice(&w.to_le_bytes());
         }
@@ -364,7 +395,6 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
         }
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64 Windows", true)?;
     // No ymm register: the convention keeps the low halves of xmm6 to
@@ -383,13 +413,16 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     })?;
     // As clang, without a frame pointer unless it is asked for
     // (-fno-omit-frame-pointer): rbp is one more register.
-    let pointer = ryvex_codegen::frame_pointer::current();
+    // A function that moves rsp has its frame reached from rbp, asked for or
+    // not.
+    let dynamic = f.uses_dynamic_stack();
+    let pointer = ryvex_codegen::frame_pointer::current() && !dynamic;
     let prepared = Prepared::for_arch(f, Arch::X86_64);
-    lower::check_asm(&prepared.func, Conv::Win64, pointer, false)?;
+    lower::check_asm(&prepared.func, Conv::Win64, pointer || dynamic, false)?;
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);
     let going_on = if unit { Some(GoingOn::of(f, &prepared, &mut lowered)?) } else { None };
-    let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { rbp: !pointer && !dynamic }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     // The frame, below rbp (or where it would be): saved registers, slots,
@@ -400,18 +433,22 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
         .chain(&[RBP])
         .chain(&WIN64_CALLEE_SAVED[7..])
         .copied()
-        .filter(|&r| alloc.written & (1 << r) != 0)
+        .filter(|&r| alloc.written & (1 << r) != 0 || dynamic && r == RBP)
         .collect();
+    // The memory the function takes while it runs is above its outgoing
+    // arguments: 16 bytes of them at a time.
+    let outgoing = if dynamic { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let mut frame = Frame {
         slot_offsets: vec![],
         slot_places: vec![],
         spill_base: 0,
         saved,
         size: 0,
-        outgoing: lowered.outgoing,
+        outgoing,
         pointer,
         bias: 0,
         adjust: 0,
+        fixed: None,
     };
     // rbp is aligned to 16: a slot aligned beyond has its address rounded in
     // the bytes it keeps.
@@ -427,7 +464,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     off &= !7;
     frame.spill_base = off as i32;
     off -= 8 * alloc.spill_slots as i64;
-    let size = (-off + lowered.outgoing as i64 + 15) & !15;
+    let size = (-off + outgoing as i64 + 15) & !15;
     // Every place of the frame is at a 32-bit distance of rbp.
     frame.size = i32::try_from(size).map_err(|_| Error(format!("@{}: a frame of more than 2 GiB", f.name)))? as u32;
     if !pointer {
@@ -435,10 +472,11 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
         let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
         // `UWOP_SAVE_XMM128` counts from rsp by 16 bytes: rsp stays a
         // multiple of 16 where XMM registers are saved.
-        let leaf = leaf && !frame.saved.iter().any(|&r| r >= XMM0);
+        let leaf = leaf && !dynamic && !frame.saved.iter().any(|&r| r >= XMM0);
         let lowest = (off < top).then_some(off as i32);
         frame.adjust = crate::without_pointer(frame.size, pushed, lowest, leaf, false);
         frame.bias = frame.adjust as i32 + 8 * pushed as i32 - 8;
+        frame.fixed = dynamic.then(|| (frame.adjust & !15).min(FRAME_REGISTER));
     }
 
     let mut placement = crate::Placement::of(&mut lowered.code.blocks);
@@ -468,6 +506,11 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
             }
             if frame.adjust > 0 {
                 unwind.alloc(asm.code.len(), frame.adjust);
+            }
+            if let Some(above) = frame.fixed {
+                let (dst, rsp) = (regalloc::Reg::phys(RBP), regalloc::Reg::phys(RSP));
+                asm.emit(&Inst::Lea { s: Size::Q, dst, base: rsp, index: None, disp: above as i32 }, &frame, None);
+                unwind.frame_register(asm.code.len(), RBP, above);
             }
             for n in (0..frame.saved.len()).filter(|&n| frame.saved[n] >= XMM0) {
                 asm.saved_reg(false, &frame, n);
@@ -1200,6 +1243,31 @@ b2:
         );
         assert!(!f.code.windows(4).any(|w| w == [0x55, 0x48, 0x89, 0xe5]), "{:02x?}", f.code);
         assert!(u.bytes()[2] > 0, "{:02x?}", u.bytes());
+    }
+
+    /// A function that takes memory of the stack while it runs: `push rbx;
+    /// push rbp; sub rsp, n; lea rbp, [rsp + m]`, told as the frame register,
+    /// with or without `-fno-omit-frame-pointer`; at the end, rsp comes from
+    /// rbp.
+    #[test]
+    fn a_frame_kept_by_rbp() {
+        let text = "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:ptr = alloca v0, 16\n  \
+                    v2:i64 = call @g(v1)\n  v3:i64 = add v2, v0\n  ret v3\n}\n";
+        for pointer in [false, true] {
+            let (f, u) = ryvex_codegen::frame_pointer::with(pointer, || compiled(text));
+            let bytes = u.bytes();
+            // `sub rsp, 40`: the 32 bytes of the callee, rsp a multiple of
+            // 16; rbp 32 bytes above.
+            assert_eq!(f.code[..6], [0x53, 0x55, 0x48, 0x83, 0xec, 40], "{:02x?}", f.code);
+            assert_eq!(f.code[6..11], [0x48, 0x8d, 0x6c, 0x24, 32], "{:02x?}", f.code);
+            assert_eq!(bytes[..4], [1, 11, 4, 5 | 2 << 4], "{bytes:02x?}");
+            assert_eq!(words(&u), [0x030b, 0x4206, 0x5002, 0x3001]);
+            // `lea rsp, [rbp + 8]; pop rbp; pop rbx; ret`.
+            assert_eq!(f.code[f.code.len() - 7..], [0x48, 0x8d, 0x65, 8, 0x5d, 0x5b, 0xc3], "{:02x?}", f.code);
+            // The pages are touched one at a time: no `sub rsp` by a register
+            // without a loop before it.
+            assert!(f.code.windows(3).any(|w| w == [0x48, 0x81, 0xec] || w[1..] == [0x81, 0xec]), "{:02x?}", f.code);
+        }
     }
 
     fn frames_with_a_pointer() {

@@ -169,6 +169,8 @@ MS double keep(void *callback, i64 x, double y);
 MS double big_frame(void *callback, i64 x, double y);
 /* keep, in a frame of more than a megabyte. */
 MS double huge_frame(void *callback, i64 x, double y);
+/* keep, below memory taken while the function runs: x + 9000 bytes, twice. */
+MS double moving_frame(void *callback, i64 x, double y);
 MS double call_variadic(i64 x, double y);
 MS double call_variadic_ind(void *f, i64 x, double y);
 MS double call_vfirst(double y);
@@ -289,6 +291,7 @@ static void walk_tests(void) {
   walk_test("walking out of keep", (void *)keep, keep_expected(6, 1.5));
   walk_test("walking out of big_frame", (void *)big_frame, 6 + 1.5 + 13);
   walk_test("walking out of huge_frame", (void *)huge_frame, keep_expected(6, 1.5));
+  walk_test("walking out of moving_frame", (void *)moving_frame, keep_expected(6, 1.5));
 }
 #endif
 
@@ -313,6 +316,8 @@ static void stack_fault(int sig, siginfo_t *info, void *context) {
 struct stack_run {
   int far;
   double result;
+  int faults;
+  double moving;
 };
 
 static void *on_guarded_stack(void *arg) {
@@ -338,6 +343,8 @@ static void *on_guarded_stack(void *arg) {
     *far = 1;
   } else {
     run->result = big_frame((void *)scramble, 7, 1.5);
+    run->faults = stack_faults;
+    run->moving = moving_frame((void *)scramble, 100000, 1.5);
   }
   sigaction(SIGSEGV, &old, 0);
   return 0;
@@ -357,15 +364,17 @@ static void run_on_guarded_stack(struct stack_run *run) {
 }
 
 static void stack_tests(void) {
-  struct stack_run run = {1, 0};
+  struct stack_run run = {1, 0, 0, 0};
   /* The test itself: a far touch is seen. */
   run_on_guarded_stack(&run);
   check("guarded stack: a far touch is seen", stack_skipped == 1);
   run.far = 0;
   run_on_guarded_stack(&run);
   check_d("big_frame on a guarded stack", run.result, 7 + 1.5 + 15);
-  check_i("big_frame: pages touched out of order", stack_skipped, 0);
-  check("big_frame: its 70000 bytes were asked for page by page", stack_faults >= 17);
+  check_i("the pages touched out of order", stack_skipped, 0);
+  check("big_frame: its 70000 bytes were asked for page by page", run.faults >= 17);
+  check_d("moving_frame on a guarded stack", run.moving, keep_expected(100000, 1.5));
+  check("moving_frame: its 218000 bytes were asked for page by page", stack_faults >= 52);
 }
 #endif
 
@@ -393,6 +402,12 @@ static void fixed_tests(void) {
   changed = check_saved((void *)huge_frame, (void *)scramble, -4, 0.125, &result);
   check_d("huge_frame", result, keep_expected(-4, 0.125));
   check_i("huge_frame: registers changed", changed, 0);
+  changed = check_saved((void *)moving_frame, (void *)scramble, -4, 0.125, &result);
+  check_d("moving_frame", result, keep_expected(-4, 0.125));
+  check_i("moving_frame: registers changed", changed, 0);
+  changed = check_saved((void *)moving_frame, (void *)scramble, 200000, 0.5, &result);
+  check_d("moving_frame, larger", result, keep_expected(200000, 0.5));
+  check_i("moving_frame, larger: registers changed", changed, 0);
   /* The watch itself: a function that changes registers is seen. */
   changed = check_saved((void *)breaks_saved, (void *)0, 0, 0, &result);
   check_i("check_saved sees rdi and xmm7 change", changed, (1 << 2) | (1 << 8));

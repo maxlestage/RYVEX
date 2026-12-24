@@ -203,13 +203,25 @@ pub struct ModCx<'m> {
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
-/// `(list, size, alignment) -> ptr`. RYVEX's frames have a fixed size, so
-/// the memory comes from `malloc`; the blocks of a function are chained from
-/// `list`, a slot of its frame, the last one first.
+/// `(list, size, alignment) -> ptr`. The memory comes from `malloc`; the
+/// blocks of a function are chained from `list`, a slot of its frame, the
+/// last one first. On Windows it is the stack itself: see [`Late::Stack`].
 const DYNAMIC_ALLOCA: &str = "__ryvex_alloca";
 /// Frees the blocks of a list down to the one given (null for all of them):
 /// at `llvm.stackrestore`, and when the function returns.
 pub(crate) const DYNAMIC_RELEASE: &str = "__ryvex_alloca_release";
+
+/// Where the `alloca`s of a size known only when the program runs take their
+/// memory.
+#[derive(Clone, Copy)]
+pub enum Late {
+    /// From `malloc`: the slot of the list of their blocks
+    /// ([`DYNAMIC_ALLOCA`]).
+    List(Value),
+    /// From the stack ([`Inst::Alloca`]), on Windows: what leaves the
+    /// function, an exception and `longjmp` too, gives it back.
+    Stack,
+}
 
 /// `narrow`: `malloc` takes a size of 32 bits (the targets of 32 bits).
 fn dynamic_alloca_functions(narrow: bool) -> [Function; 2] {
@@ -1014,9 +1026,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// slot its `swifterror` parameter stands for (`Ok`), or the value it
     /// received when it has no such parameter (`Err`).
     swift_error: Option<std::result::Result<Value, Value>>,
-    /// The list of the blocks of the `alloca`s of a size known only when
-    /// the program runs, if the function has any: see [`DYNAMIC_ALLOCA`].
-    pub dynamic: Option<Value>,
+    /// The memory of the `alloca`s of a size known only when the program
+    /// runs, if the function has any.
+    pub dynamic: Option<Late>,
     /// The bytes right below the arguments on the stack that hold those of
     /// the registers, in a function with variable arguments whose `va_list`
     /// is a pointer.
@@ -1802,11 +1814,15 @@ impl<'a, 'm> Fx<'a, 'm> {
             .collect();
         let sized_late = |i: &llvm::Inst| matches!(&i.kind, InstKind::Alloca { count: Some(c), .. } if !matches!(c.value, Operand::Const(_)));
         if !repeated.is_empty() || lf.blocks.iter().flat_map(|b| &b.insts).any(sized_late) {
-            let list = self.slot(8, 8)?;
-            let null = self.zero(Type::Ptr);
-            self.store(null, list, 0);
-            self.dynamic = Some(list);
-            self.cx.dynamic_allocas.set(true);
+            self.dynamic = Some(if self.cx.target.os == Os::Windows {
+                Late::Stack
+            } else {
+                let list = self.slot(8, 8)?;
+                let null = self.zero(Type::Ptr);
+                self.store(null, list, 0);
+                self.cx.dynamic_allocas.set(true);
+                Late::List(list)
+            });
         }
         if lf.varargs {
             self.va_area(&sig.placed, &params, sig.settled)?;
@@ -2151,7 +2167,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     fn term(&mut self, t: &llvm::Term) -> Result<(), Error> {
-        if let (llvm::Term::Ret(_) | llvm::Term::Resume(_), Some(list)) = (t, self.dynamic) {
+        if let (llvm::Term::Ret(_) | llvm::Term::Resume(_), Some(Late::List(list))) = (t, self.dynamic) {
             let null = self.zero(Type::Ptr);
             self.push(Inst::Call(DYNAMIC_RELEASE.into(), vec![list, null], false), None);
         }
@@ -2850,10 +2866,18 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// An `alloca` made when the program reaches it, of a size in an `i64`
-    /// ([`DYNAMIC_ALLOCA`]).
+    /// ([`Late`]).
     fn late_alloca(&mut self, size: Value, align: u64) -> Result<Vec<Value>, Error> {
-        let Some(list) = self.dynamic else {
-            return err("an alloca whose size is neither a constant nor a value");
+        let list = match self.dynamic {
+            Some(Late::List(list)) => list,
+            Some(Late::Stack) => {
+                let align = match u32::try_from(align.max(1)) {
+                    Ok(align) if align <= 4096 => align,
+                    _ => return err("an alloca aligned beyond 4096 bytes, of a size known when the program runs"),
+                };
+                return Ok(vec![self.push(Inst::Alloca(size, align), Some(Type::Ptr))]);
+            }
+            None => return err("an alloca whose size is neither a constant nor a value"),
         };
         let align = self.iconst(Type::I64, align.max(1));
         Ok(vec![self.push(Inst::Call(DYNAMIC_ALLOCA.into(), vec![list, size, align], false), Some(Type::Ptr))])

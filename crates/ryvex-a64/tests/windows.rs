@@ -141,6 +141,71 @@ b0:
 "#;
 
 /// The programs, by name.
+/// Memory of the stack taken while a function runs, more than a page of it
+/// at a time, in a loop, below values kept over calls and a slot: the frame
+/// is found from x29, and every piece keeps what is written at its ends.
+const MOVING: &str = r#"
+fn @ends(ptr, i64, i64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v7:i64 = bitcast v0
+  v8:i64 = add v7, v1
+  v3:ptr = bitcast v8
+  store v2, v0
+  store v2, v3-8
+  v4:i64 = load v0
+  v5:i64 = load v3-8
+  v6:i64 = add v4, v5
+  ret v6
+}
+
+fn @moving(i64, f64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:f64 = param 1
+  v2:ptr = slot 200, 16
+  store v0, v2+192
+  v3:i64 = iconst 0
+  v4:i64 = iconst 1
+  v5:i64 = iconst 2700
+  jump b1
+b1:
+  v6:i64 = phi [b0: v3], [b1: v17]
+  v7:i64 = phi [b0: v3], [b1: v16]
+  v8:i64 = mul v6, v5
+  v9:i64 = iconst 16
+  v10:i64 = add v8, v9
+  v11:ptr = alloca v10, 16
+  v12:i64 = add v6, v0
+  v13:i64 = call @ends(v11, v10, v12)
+  v14:i64 = add v7, v13
+  v15:i64 = load v11
+  v16:i64 = add v14, v15
+  v17:i64 = add v6, v4
+  v18:i64 = iconst 6
+  v19:i8 = icmp slt v17, v18
+  br v19, b1, b2
+b2:
+  v20:i64 = load v2+192
+  v21:i64 = add v16, v20
+  v22:i64 = fptosi v1
+  v23:i64 = add v21, v22
+  ret v23
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 1000
+  v1:f64 = fconst 7.5
+  v2:i64 = call @moving(v0, v1)
+  call @print(v2)
+  v3:i32 = iconst 0
+  ret v3
+}
+"#;
+
 fn programs() -> Vec<(&'static str, String)> {
     vec![
         ("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir").to_string()),
@@ -150,6 +215,7 @@ fn programs() -> Vec<(&'static str, String)> {
         ("recursion", with_print(include_str!("recursion.ry-ir"))),
         ("narrow", with_print(include_str!("narrow.ry-ir"))),
         ("large", with_print(LARGE)),
+        ("moving", with_print(MOVING)),
     ]
 }
 
@@ -334,8 +400,8 @@ fn objects_and_executables_are_read_and_linked_by_llvm() {
 /// instructions by the simulator: from the prologue, the body (where it
 /// calls) and the epilogue, sp, x19 to x30 and d8 to d15 come back as they
 /// were at the entry. The frames of a page and more, whose prologue probes
-/// the pages first, are among them, and those that save the registers of
-/// the arguments.
+/// the pages first, are among them, those that save the registers of the
+/// arguments, and one that takes memory of the stack while it runs.
 #[test]
 fn every_frame_unwinds_at_every_instruction() {
     let (mut functions, mut instructions, mut packed) = (0, 0, 0);

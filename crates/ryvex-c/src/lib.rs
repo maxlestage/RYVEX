@@ -268,8 +268,8 @@
 //! `__builtin_alloca` and `__builtin_alloca_with_align` take memory until
 //! the function returns. A parameter can be an array of such arrays, in every
 //! dimension (`int a[n][m]`): the lengths are evaluated on entry. Such arrays
-//! in structures or with static storage are refused. The backends of Windows
-//! and WebAssembly do not compile them.
+//! in structures or with static storage are refused. The backend of
+//! WebAssembly does not compile them.
 //!
 //! `_FORTIFY_SOURCE` is as clang has it, with the headers of bionic, of
 //! glibc (through headers of RYVEX in front of a few of its own, which only

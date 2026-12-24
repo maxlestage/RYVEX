@@ -11,8 +11,8 @@
 //!   directory of headers, and compiled by clang with the same headers
 //!   written to a directory;
 //! - the calling convention between ryvex-c and clang: the two sides of
-//!   `abi/abi.c`, of `abi/int128.c`, of `abi/vectors.c` and of
-//!   `abi/complex.c`, compiled by
+//!   `abi/abi.c`, of `abi/int128.c`, of `abi/vectors.c`, of
+//!   `abi/complex.c` and of `abi/moving_stack.c`, compiled by
 //!   one and the other in the four combinations, linked by `lld-link`,
 //!   and both by ryvex-c linked by RYVEX. Whatever compiles a side, the program prints the same;
 //! - constructors and destructors of several priorities
@@ -47,21 +47,15 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 const UCRT: &str = "ucrtbase.dll";
 
 /// The programs of `tests/c` that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 14] = [
-    ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
+const NOT_FOR_WINDOWS: [(&str, &str); 8] = [
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
     ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
     ("int128_arith.c", "the program of clang divides __int128 with compiler-rt, which msvcrt.dll does not have"),
     ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
-    ("overaligned.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
     ("rounding.c", "the program of clang calls trunc, round, roundeven and copysign, which msvcrt.dll does not have"),
     ("volatile.c", "waits for the signals of the timers of POSIX"),
-    ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_jumps.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_labels.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
-    ("vla_sizeof.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
@@ -293,11 +287,13 @@ impl Reference {
         out
     }
 
-    /// Links objects into a program, with the entry and the C library.
+    /// Links objects into a program, with the entry and the C library. Its
+    /// stack is as large as the one RYVEX gives, and all there from the
+    /// start: what clang compiled above does not touch its pages in order.
     fn link(&self, objects: &[PathBuf], out: &str) -> PathBuf {
         let out = self.dir.path(out);
         let mut cmd = Command::new("lld-link");
-        cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib"]);
+        cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib", "/stack:8388608,8388608"]);
         cmd.arg(format!("/out:{}", out.display())).args(objects);
         cmd.args(["start.obj", "complex.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
         run(&mut cmd);
@@ -415,6 +411,29 @@ fn the_headers_of_the_c_library_serve_clang() {
     assert!(failures.is_empty(), "{} programs differ:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Memory of the stack taken when the program runs (`windows/stack.c`): every
+/// page is touched in its order, as the system wants, so that the lowest one
+/// may be the first the program writes; `longjmp` leaves such functions and
+/// comes back to one; and what does not fit is an overflow of the stack,
+/// not an access anywhere.
+#[test]
+fn memory_of_the_stack_is_taken_page_by_page() {
+    let Some(wine) = wine() else {
+        eprintln!("memory of the stack: no wine: skipped");
+        return;
+    };
+    let dir = TempDir::new("stack");
+    let source = root().join("windows/stack.c");
+    for level in LEVELS {
+        let system = ["AddVectoredExceptionHandler", "ExitProcess", "GetStdHandle", "WriteFile"];
+        let kernel32 = pe::Dll { name: windows::KERNEL32, functions: &system };
+        let exe = win64::compile_c_executable(&compiled(&source, level, &[]), &[kernel32]).unwrap();
+        let (printed, errors, status) = run_wine(&wine, &dir.write(&format!("stack-{level:?}.exe"), exe));
+        let want = "pages 180 180 180\nafter a large frame 7\njumps 190 45\nback 6 with 12 34 56\noverflow c00000fd\n";
+        assert_eq!((printed.as_str(), status), (want, Some(9)), "{level:?}: {errors}");
+    }
+}
+
 /// An assertion that fails tells where on the error stream, and the program
 /// ends as `abort` ends it; with `NDEBUG` it is not even computed.
 #[test]
@@ -506,6 +525,15 @@ fn ryvex_c_and_clang_pass_complex_numbers_with_the_convention_of_windows() {
 fn ryvex_c_and_clang_pass_many_variable_arguments_with_the_convention_of_windows() {
     let Some(wine) = tools("many variable arguments between ryvex-c and clang") else { return };
     both_ways(&wine, "many_variable", 50);
+}
+
+/// Functions that take memory of the stack while they run, between ryvex-c
+/// and clang in both directions and at both levels (`abi/moving_stack.c`):
+/// arguments on the stack, floats kept over the calls, results in memory.
+#[test]
+fn ryvex_c_and_clang_call_each_other_above_a_stack_that_moves() {
+    let Some(wine) = tools("a stack that moves, between ryvex-c and clang") else { return };
+    both_ways(&wine, "moving_stack", 370);
 }
 
 /// The two sides of `abi/{name}.c`, compiled by ryvex-c and by clang in
