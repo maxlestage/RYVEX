@@ -1020,6 +1020,58 @@ b0:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
 }
 
+/// The limits that keep a caller from growing are not those of `alwaysinline`:
+/// such a function may hold an instruction whose constant is its parameter,
+/// and is inlined in a loop with its slots, into a large caller, and more
+/// times than the others are.
+#[test]
+fn inline_has_wide_limits_for_what_is_always_inlined() {
+    let text = |mark: &str, calls: usize| {
+        let mut out = format!(
+            "fn @lanes(i64) -> i64{mark} {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 128, 8
+  store v0, v1+64
+  v2:i64 = load v1+64
+  ret v2
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = iconst 3
+  jump b1
+b1:
+  v2:i64 = phi [b0: v0], [b1: v{}]
+",
+            calls + 3
+        );
+        for k in 0..calls {
+            out += &format!("  v{}:i64 = call @lanes(v{})\n", k + 3, k + 2);
+        }
+        let next = calls + 3;
+        out += &format!(
+            "  v{next}:i64 = add v{}, v0
+  v{}:i8 = icmp slt v{next}, v1
+  br v{}, b1, b2
+b2:
+  ret v{next}
+}}
+",
+            next - 1,
+            next + 1,
+            next + 1
+        );
+        out
+    };
+    let calls = |m: &Module| count(main_of(m), |i| matches!(i, Inst::Call(..)));
+    assert_eq!(calls(&apply_module(&text("", 3), inline::run)), 3);
+    assert_eq!(calls(&apply_module(&text(" alwaysinline", 3), inline::run)), 0);
+    let m = apply_module(&text(" alwaysinline", 2000), inline::run);
+    assert_eq!(calls(&m), 0);
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, 3);
+}
+
 /// What a function asks of the stack protector goes to the callers it is
 /// inlined in, as LLVM's inliner merges `ssp`: the caller's frame holds
 /// the buffer of the callee, and it gets the stronger level of the two; a

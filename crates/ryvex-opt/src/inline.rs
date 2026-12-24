@@ -61,6 +61,14 @@ const CALLER_LIMIT: usize = 5_000;
 const LOOP_SLOT_BYTES: u32 = 64;
 /// Inlined calls per caller, at most, in one run.
 const MAX_PER_CALLER: usize = 200;
+/// The same three limits for the callees marked `alwaysinline`, far above
+/// what a program writes: the code of such a function may only have a sense
+/// in its callers (a constant of an instruction that is its parameter, as
+/// the functions made of those of `<immintrin.h>` have), and gcc and clang
+/// inline it whatever its size.
+const ALWAYS_CALLER_LIMIT: usize = 200_000;
+const ALWAYS_LOOP_SLOT_BYTES: u32 = 4096;
+const ALWAYS_PER_CALLER: usize = 5_000;
 
 /// Runs the pass on a module. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
@@ -134,8 +142,9 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
         if alone[i] {
             continue;
         }
-        let mut count = 0;
-        while count < MAX_PER_CALLER {
+        // Those of the callees marked `alwaysinline`, and all of them.
+        let (mut always, mut count) = (0, 0);
+        while count - always < MAX_PER_CALLER && always < ALWAYS_PER_CALLER {
             let graph = Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only };
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
                 break;
@@ -153,6 +162,7 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             facts[i] = Facts::of(&m.functions[i]);
             changed = true;
             count += 1;
+            always += usize::from(callee.inline == Inline::Always);
         }
     }
     changed
@@ -330,7 +340,7 @@ fn find_site(
     let Graph { recursive, calls, address_taken, always_only } = *graph;
     let f = &m.functions[i];
     let size = facts[i].size;
-    if size >= CALLER_LIMIT {
+    if size >= ALWAYS_CALLER_LIMIT {
         return None;
     }
     // The callee of the call `v` of block `b`, if it is to be inlined
@@ -363,13 +373,13 @@ fn find_site(
         {
             return None;
         }
+        let whole = size + facts[j].size;
+        if g.inline == Inline::Always {
+            return (whole <= ALWAYS_CALLER_LIMIT).then_some(j);
+        }
         let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
-        let wanted = if always_only {
-            g.inline == Inline::Always
-        } else {
-            facts[j].size <= SMALL || once || g.inline == Inline::Always
-        };
-        (wanted && size + facts[j].size <= CALLER_LIMIT).then_some(j)
+        let wanted = !always_only && (facts[j].size <= SMALL || once);
+        (wanted && whole <= CALLER_LIMIT).then_some(j)
     };
     // Most searches find nothing: they are told so without the graph.
     let any = f.block_ids().any(|b| f.block(b).insts.iter().any(|&v| wanted(b, v).is_some()));
@@ -394,7 +404,11 @@ fn find_site(
                     }
                     flags
                 })[b.index()];
-            if (looped || recursive[i]) && facts[j].slot_bytes > LOOP_SLOT_BYTES {
+            let most = match m.functions[j].inline {
+                Inline::Always => ALWAYS_LOOP_SLOT_BYTES,
+                _ => LOOP_SLOT_BYTES,
+            };
+            if (looped || recursive[i]) && facts[j].slot_bytes > most {
                 continue;
             }
             return Some((b, at, j, looped));
