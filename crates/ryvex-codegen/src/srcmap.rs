@@ -334,7 +334,8 @@ impl Recorder {
             let Some(r) = r.filter(|r| r.is_virt()) else { continue };
             let Some(Some(home)) = homes.places.get(r.vindex()) else { continue };
             let value = Value(v as u32);
-            let Some(loc) = loc(value, *home) else { continue };
+            // A block may hold it in another place.
+            let there = |b: usize| loc(value, *homes.moved.get(&(r.vindex(), b)).unwrap_or(home));
             for &(s, e) in &homes.ranges[r.vindex()] {
                 // Live out of a block: to the read of the first instruction
                 // of the next one, which may be elsewhere in the code, and
@@ -384,12 +385,13 @@ impl Recorder {
                 // the other in the code too: each run is a range.
                 let mut run = sb;
                 for b in sb..=eb {
-                    if b < eb && assembled(b).zip(assembled(b + 1)).is_some_and(|(x, y)| x + 1 == y) {
+                    let next = |(x, y)| x + 1 == y && there(b) == there(b + 1);
+                    if b < eb && assembled(b).zip(assembled(b + 1)).is_some_and(next) {
                         continue;
                     }
                     let start = if run == sb { Some(from) } else { whole(run).map(|w| w.0) };
                     let end = if b == eb { Some(to) } else { whole(b).map(|w| w.1) };
-                    if let (Some(start), Some(end)) = (start, end)
+                    if let (Some(start), Some(end), Some(loc)) = (start, end, there(b))
                         && start < end
                     {
                         out.push(ValueRange { value, from: start, to: end, loc });

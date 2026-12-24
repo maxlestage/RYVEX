@@ -23,8 +23,9 @@
 //!    register that its next value, live across a call, may keep: the
 //!    copies on the edge back come to nothing); when none is free, the
 //!    interval that is cheapest to keep in memory goes there: the one with
-//!    the fewest reads and writes for its length, those in loops counting
-//!    ten times more per level of nesting (a value carried around a loop and
+//!    the fewest reads and writes for its length, each counting as many
+//!    times as its block runs (ten turns for a loop, a branch half of the
+//!    times on each side, see `frequencies`: a value carried around a loop and
 //!    read at each turn stays in a register), a constant of one instruction
 //!    counting half as much (computed again where it is read, it takes no
 //!    store), one of several as much as any value (two instructions where
@@ -32,7 +33,10 @@
 //!    only copied takes no register: each copy is the constant itself; the
 //!    same constant of several instructions computed twice in the first
 //!    block (as `i32` and as `i64`) is one value;
-//! 6. rewrites the code: registers in place of virtual ones, and for those in
+//! 6. gives a value in memory a register in the blocks where one is left
+//!    that saves more reads than it costs on the ways into them (the hot
+//!    path of a loop whose slow path needs them all): see `in_blocks`;
+//! 7. rewrites the code: registers in place of virtual ones, and for those in
 //!    memory, a reload into a scratch register before the instruction and a
 //!    spill after it; a copy of a constant is the constant itself, computed
 //!    in the place of the copy, where it is then computed nowhere else (see
@@ -351,6 +355,9 @@ pub struct Homes {
     /// instruction of the block.
     pub live_in: Vec<Vec<u64>>,
     pub live_out: Vec<Vec<u64>>,
+    /// The other place of a virtual register in memory in a block where it
+    /// has a register (see [`in_blocks`]), by the two.
+    pub moved: HashMap<(usize, usize), Location>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -507,11 +514,11 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     check_early(&code.early, &mut code.blocks, &live_in);
     let swaps = commute(code, &block_start, &live_out);
     let loops = loop_heads(&code.blocks);
-    let depth: Vec<u32> = loops.iter().map(|l| l.len() as u32).collect();
+    let runs = frequencies(&code.blocks, &loops);
     // How much each virtual register is read and written, by loop depth.
     let mut weight = vec![0f64; nv];
     for (bi, b) in code.blocks.iter_mut().enumerate() {
-        let w = 10f64.powi(depth[bi].min(6) as i32);
+        let w = runs[bi];
         for inst in b.insts.iter_mut() {
             inst.regs(&mut |r, _| {
                 if r.is_virt() {
@@ -544,7 +551,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         hints[d.vindex()].push(s.vindex());
                         hints[s.vindex()].push(d.vindex());
                         copies.push(VCopy {
-                            weight: 10f64.powi(depth[bi].min(6) as i32),
+                            weight: runs[bi],
                             d: d.vindex(),
                             s: s.vindex(),
                             at: def_pos,
@@ -863,7 +870,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         replace(&mut op[0], b, a);
     }
 
-    let folds = fold_constants(info, code, &home, &loops);
+    let held = in_blocks(info, code, &home, &ranges, &fixed, &webs, &runs, &live_in);
+    let folds = fold_constants(info, code, &home, &held.over, &loops);
     let mut homes = crate::srcmap::active().then(|| Homes {
         places: home
             .iter()
@@ -879,11 +887,17 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         starts: vec![],
         live_in: live_in.clone(),
         live_out: live_out.clone(),
+        moved: held
+            .over
+            .iter()
+            .enumerate()
+            .flat_map(|(b, over)| over.iter().map(move |o| ((o.vreg, b), Location::Reg(o.reg))))
+            .collect(),
     });
     // Rewriting.
     let mut written: u128 = 0;
     // A reload: from the spill slot, or the constant computed again.
-    let reload = |v: usize, r: u8| match home[v] {
+    let reload = |home: &[Home], v: usize, r: u8| match home[v] {
         Home::Slot(k) => info.reload(r, code.classes[v], k),
         Home::Remat => {
             let mut again = remat[v].clone().expect("a constant");
@@ -909,6 +923,22 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 taken[i].extend_from_slice(&ranges[v]);
             }
         }
+        for (b, over) in held.over.iter().enumerate() {
+            for o in over {
+                if let Some(i) = regs.iter().position(|&q| q == o.reg) {
+                    let end = block_start[b] + code.blocks[b].insts.len() as u32;
+                    taken[i].push((2 * block_start[b], 2 * end));
+                }
+            }
+            for (_, p) in &held.after[b] {
+                if let Some(i) = regs.iter().position(|q| q == p) {
+                    let insts = &code.blocks[b].insts;
+                    let last = insts.iter().rev().take_while(|i| i.leaves()).count() as u32;
+                    let end = block_start[b] + insts.len() as u32;
+                    taken[i].push((2 * (end - last), 2 * end));
+                }
+            }
+        }
         // All of them at once: one value after the other would copy the
         // ranges of a long function as many times as it has values.
         for t in &mut taken {
@@ -923,13 +953,38 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     // the values in memory, the same ones for each instruction when the
     // slots are shared.
     let spill_top = slots;
+    for o in held.over.iter().flatten() {
+        written |= 1u128 << o.reg;
+    }
     for (bi, b) in code.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut b.insts);
         let mut out = Vec::with_capacity(old.len());
         // Where each instruction of before starts now, reloads included.
         let mut starts = Vec::with_capacity(old.len() + 1);
+        // The values in memory with a register in this block (see
+        // [`in_blocks`]).
+        let edge = |out: &mut Vec<R::Inst>, home: &[Home], reads: &[(usize, u8)]| {
+            out.extend(reads.iter().map(|&(v, p)| reload(home, v, p)));
+        };
+        edge(&mut out, &home, &held.before[bi]);
+        let b_len = old.len();
+        let last = old.iter().rposition(|i| !i.leaves()).map_or(0, |i| i + 1);
+        let own: Vec<(usize, Home)> =
+            held.over[bi].iter().map(|o| (o.vreg, std::mem::replace(&mut home[o.vreg], Home::Reg(o.reg)))).collect();
+        // The slot written too, of one that something may read there.
+        let through = |r: Reg| {
+            let o = held.over[bi].iter().find(|o| o.through && r == Reg::virt(o.vreg as u32))?;
+            let k = own.iter().find_map(|(v, h)| match h {
+                Home::Slot(k) if *v == o.vreg => Some(*k),
+                _ => None,
+            })?;
+            Some(info.spill(o.reg, code.classes[o.vreg], k))
+        };
         for (i, mut inst) in old.into_iter().enumerate() {
             let gpos = block_start[bi] + i as u32;
+            if i == last {
+                edge(&mut out, &home, &held.after[bi]);
+            }
             starts.push(out.len() as u32);
             // A copy of a constant: the constant itself, or nothing (see
             // [`fold_constants`]).
@@ -944,6 +999,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         }
                     });
                     out.push(again);
+                    out.extend(inst.as_move().and_then(|(d, _)| through(d)));
                     continue;
                 }
             }
@@ -994,10 +1050,14 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 };
                 if let (Some(to), Some(from), Some(class)) = (place(d), place(s), class) {
                     match (to, from) {
-                        (Ok(p), Ok(q)) if p == q => continue,
+                        (Ok(p), Ok(q)) if p == q => {
+                            out.extend(through(d));
+                            continue;
+                        }
                         (Ok(p), Err(v)) => {
                             written |= 1u128 << p;
-                            out.push(reload(v, p));
+                            out.push(reload(&home, v, p));
+                            out.extend(through(d));
                             continue;
                         }
                         (Err(v), Ok(q)) if let Some(k) = slot(v) => {
@@ -1015,7 +1075,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         (Err(v), Err(j)) if let Some(k) = slot(v) => {
                             let r = info.scratch(class.bank())[0];
                             written |= 1u128 << r;
-                            out.push(reload(j, r));
+                            out.push(reload(&home, j, r));
                             out.push(info.spill(r, class, k));
                             continue;
                         }
@@ -1146,12 +1206,16 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     // a function gives back those the convention says it
                     // keeps (esi and edi, the scratch registers of i686).
                     written |= 1u128 << r;
-                    out.push(reload(v, r));
+                    out.push(reload(&home, v, r));
                 }
             }
+            let mut stores = vec![];
             inst.regs(&mut |r, a| {
                 if r.is_virt() {
                     let v = r.vindex();
+                    if a != Access::Use {
+                        stores.extend(through(*r));
+                    }
                     *r = match home[v] {
                         Home::Reg(p) => Reg::phys(p),
                         Home::Slot(_) | Home::Remat => {
@@ -1172,6 +1236,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 "{inst:?} needs an instruction after it"
             );
             out.push(inst);
+            out.append(&mut stores);
             for &(v, a) in &mem {
                 if a != Access::Use {
                     let Home::Slot(s) = home[v] else { unreachable!() };
@@ -1183,6 +1248,12 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 out.push(info.reload(r, kept, k));
             }
         }
+        if last == b_len {
+            edge(&mut out, &home, &held.after[bi]);
+        }
+        for (v, h) in own {
+            home[v] = h;
+        }
         starts.push(out.len() as u32);
         for m in &mut b.marks {
             m.0 = starts[(m.0 as usize).min(starts.len() - 1)];
@@ -1193,6 +1264,327 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
     }
     Allocation { written, spill_slots: slots, spilled, homes }
+}
+
+/// A value kept in memory that has a register in a block.
+struct Over {
+    vreg: usize,
+    reg: u8,
+    /// Its slot is written with the register: something may read it before
+    /// the value is written again.
+    through: bool,
+}
+
+/// The values of [`in_blocks`], for each block: those with a register
+/// there, and the ones read from memory to their register at its start, and
+/// before what ends it.
+struct InBlocks {
+    over: Vec<Vec<Over>>,
+    before: Vec<Vec<(usize, u8)>>,
+    after: Vec<Vec<(usize, u8)>>,
+}
+
+/// Once registers are given: a value that went to memory for its whole
+/// life, as too many others lived somewhere along it, has a register in the
+/// blocks where one is left: the hot path of a loop whose slow path needs
+/// them all, the most read values first.
+///
+/// The value is read from memory (or computed again, a constant) on the ways
+/// into these blocks from the others: at the end of a block that goes
+/// there alone, else at the start of the one it goes to. Its slot is
+/// written each time the value is, where something may still read it, so
+/// that nothing is to be done on the ways out. The register is the one
+/// that saves the most reads, by how many times each block runs
+/// ([`frequencies`]).
+///
+/// A function where registers are lost ([`MachInst::lost`]) has none of it:
+/// its handlers read the memory.
+#[allow(clippy::too_many_arguments)]
+fn in_blocks<R: RegInfo>(
+    info: &R,
+    code: &mut VCode<R::Inst>,
+    home: &[Home],
+    ranges: &[Ranges],
+    fixed: &[Vec<(u32, u32)>],
+    webs: &Webs,
+    runs: &[f64],
+    live_in: &[Vec<u64>],
+) -> InBlocks {
+    let nb = code.blocks.len();
+    let mut out = InBlocks {
+        over: (0..nb).map(|_| vec![]).collect(),
+        before: (0..nb).map(|_| vec![]).collect(),
+        after: (0..nb).map(|_| vec![]).collect(),
+    };
+    let in_memory: Vec<bool> = (0..home.len())
+        .map(|v| matches!(code.classes[v], Class::Int | Class::Float) && matches!(home[v], Home::Slot(_) | Home::Remat))
+        .collect();
+    if nb < 2 || !in_memory.contains(&true) {
+        return out;
+    }
+    // The edges, each once.
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
+    let mut succs: Vec<Vec<usize>> = code.blocks.iter().map(|b| b.succs.clone()).collect();
+    for (b, succs) in succs.iter_mut().enumerate() {
+        succs.sort_unstable();
+        succs.dedup();
+        succs.iter().for_each(|&s| preds[s].push(b));
+    }
+    let bit = |v: usize| match home[v] {
+        Home::Reg(p) => 1u128 << p,
+        _ => 0,
+    };
+    // For each block, the registers its code names or overwrites and those
+    // that hold a value where it starts; those its last instructions name;
+    // and what it does with the values in memory: how much their reads are
+    // worth, whether it reads one, whether it writes it.
+    let mut busy = vec![0u128; nb];
+    let mut at_end = vec![0u128; nb];
+    let mut used: Vec<Vec<(usize, f64, bool, bool)>> = vec![vec![]; nb];
+    let mut position = 0u32;
+    for b in 0..nb {
+        for (w, word) in live_in[b].iter().enumerate() {
+            let mut word = *word;
+            while word != 0 {
+                busy[b] |= bit(64 * w + word.trailing_zeros() as usize);
+                word &= word - 1;
+            }
+        }
+        let insts = code.blocks[b].insts.len();
+        for inst in &mut code.blocks[b].insts {
+            if inst.lost() != 0 {
+                return out;
+            }
+            busy[b] |= inst.clobbers();
+            let leaves = inst.leaves();
+            at_end[b] = if leaves { at_end[b] | inst.clobbers() } else { 0 };
+            // A copy is only half saved: it stays one of registers; one of
+            // a constant is the constant, as before.
+            let from = inst.as_move().map(|(_, s)| s).filter(|s| s.is_virt());
+            let one = match from.map(|s| &home[s.vindex()]) {
+                Some(Home::Remat) => 0.0,
+                _ if inst.as_move().is_some() => 0.5,
+                _ => 1.0,
+            };
+            inst.regs(&mut |r, a| {
+                let mask = if r.is_virt() { bit(r.vindex()) } else { 1u128 << r.num() };
+                busy[b] |= mask;
+                if leaves {
+                    at_end[b] |= mask;
+                }
+                if r.is_virt() && in_memory[r.vindex()] {
+                    let (v, read, write) = (r.vindex(), a != Access::Def, a != Access::Use);
+                    let worth = if read { one * runs[b] } else { 0.0 };
+                    match used[b].iter_mut().find(|u| u.0 == v) {
+                        // Read after it is written there: from its slot too.
+                        Some(u) => *u = (v, u.1 + worth, u.2 || read, u.3 || write),
+                        None => used[b].push((v, worth, read, write)),
+                    }
+                }
+            });
+        }
+        let (start, end) = (2 * position, 2 * (position + insts as u32));
+        for (p, f) in fixed.iter().enumerate() {
+            let i = f.partition_point(|r| r.1 < start);
+            if f.get(i).is_some_and(|r| r.0 < end) {
+                busy[b] |= 1u128 << p;
+            }
+        }
+        position += insts as u32;
+    }
+    let mut anywhere = busy.iter().fold(0, |all, n| all | n);
+    let live = |b: usize, v: usize| live_in[b][v / 64] >> (v % 64) & 1 == 1;
+    // The values in memory, the most read first, with the blocks that name
+    // each.
+    let mut blocks_of: HashMap<usize, Vec<(usize, f64, bool, bool)>> = HashMap::new();
+    for (b, used) in used.iter().enumerate() {
+        for &(v, worth, read, write) in used {
+            blocks_of.entry(v).or_default().push((b, worth, read, write));
+        }
+    }
+    // Where each of them lives.
+    let mut lives: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut words = vec![0u64; home.len().div_ceil(64)];
+    blocks_of.keys().for_each(|v| words[v / 64] |= 1 << (v % 64));
+    for (b, live) in live_in.iter().enumerate() {
+        for (w, (word, ours)) in live.iter().zip(&words).enumerate() {
+            let mut word = word & ours;
+            while word != 0 {
+                lives.entry(64 * w + word.trailing_zeros() as usize).or_default().push(b);
+                word &= word - 1;
+            }
+        }
+    }
+    let mut order: Vec<(f64, usize)> =
+        blocks_of.iter().map(|(&v, bs)| (bs.iter().map(|b| b.1).sum::<f64>(), v)).filter(|x| x.0 > 0.0).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Where the value looked at has the register looked at, by block; how
+    // much its reads there are worth.
+    let mut inside = vec![false; nb];
+    let mut worth = vec![0f64; nb];
+    // A long function has many values in memory that live long: the work is
+    // bounded by its size.
+    let mut work = 64 * position as usize + 100_000;
+    for (_, v) in order {
+        let class = code.classes[v];
+        let named = &blocks_of[&v];
+        for n in named {
+            worth[n.0] = n.1;
+        }
+        let mut around = lives.remove(&v).unwrap_or_default();
+        around.extend(named.iter().filter(|n| n.1 > 0.0 && !live(n.0, v)).map(|n| n.0));
+        // Whether `v` may have `p` in a block: nothing else does, or values
+        // of its web that may share it.
+        let free = |out: &InBlocks, b: usize, p: u8| {
+            busy[b] & 1 << p == 0
+                && out.after[b].iter().all(|r| r.1 != p)
+                && out.over[b].iter().all(|o| {
+                    o.reg != p
+                        || webs.root[o.vreg] == webs.root[v]
+                            && (webs.equal(o.vreg, v) || !meets(&ranges[o.vreg], &ranges[v]))
+                })
+        };
+        // Whether the end of `u` may read it to `p`: it goes to `b` alone,
+        // and its last instructions want nothing else there.
+        let alone = |out: &InBlocks, u: usize, b: usize, p: u8| {
+            succs[u] == [b] && at_end[u] & 1 << p == 0 && out.over[u].iter().all(|o| o.reg != p)
+        };
+        let mut best: Option<(f64, u8, Vec<usize>)> = None;
+        // The registers by the reads they could save at most; the first few
+        // are enough.
+        let most = |p: u8| named.iter().filter(|n| free(&out, n.0, p)).map(|n| n.1).sum::<f64>();
+        let mut regs: Vec<(f64, u8)> =
+            info.allocatable(class).iter().map(|&p| (most(p), p)).filter(|x| x.0 > 0.0).collect();
+        regs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (most, p) in regs.into_iter().take(4) {
+            work = work.saturating_sub(4 * around.len());
+            if work == 0 || best.as_ref().map_or(0.0, |b| b.0) >= most {
+                break;
+            }
+            let mut blocks: Vec<usize> = around.iter().copied().filter(|&b| free(&out, b, p)).collect();
+            blocks.iter().for_each(|&b| inside[b] = true);
+            // How much reading `v` on the ways into `b` costs.
+            let entry = |inside: &[bool], b: usize| {
+                if !live(b, v) || b != 0 && preds[b].iter().all(|&u| inside[u]) {
+                    return 0.0;
+                }
+                if preds[b].iter().all(|&u| inside[u] || alone(&out, u, b, p)) {
+                    preds[b].iter().filter(|&&u| !inside[u]).map(|&u| runs[u]).sum()
+                } else {
+                    runs[b]
+                }
+            };
+            // The blocks at the edges that read nothing: those that carry
+            // the value nowhere, and those that would only read it sooner.
+            let mut todo: Vec<usize> = blocks.iter().copied().filter(|&b| worth[b] == 0.0).collect();
+            while let Some(b) = todo.pop() {
+                if !inside[b] || b != 0 && succs[b].iter().chain(&preds[b]).all(|&c| inside[c]) {
+                    continue;
+                }
+                let to = |inside: &[bool]| -> f64 {
+                    succs[b].iter().filter(|&&s| s != b && inside[s]).map(|&s| entry(inside, s)).sum()
+                };
+                let carries = succs[b].iter().any(|&s| s != b && inside[s] && live(s, v));
+                let with = entry(&inside, b) + to(&inside);
+                inside[b] = false;
+                if carries && with <= to(&inside) {
+                    inside[b] = true;
+                } else {
+                    todo.extend(succs[b].iter().chain(&preds[b]).filter(|&&c| inside[c] && worth[c] == 0.0));
+                }
+            }
+            blocks.retain(|&b| inside[b]);
+            // Each part of what is left on its own.
+            let mut group: HashMap<usize, usize> = HashMap::new();
+            let mut gains = vec![];
+            for &b in &blocks {
+                if group.contains_key(&b) {
+                    continue;
+                }
+                let mut gain = 0.0;
+                let mut todo = vec![b];
+                group.insert(b, gains.len());
+                while let Some(b) = todo.pop() {
+                    gain += worth[b] - 1.25 * entry(&inside, b);
+                    for &c in succs[b].iter().chain(&preds[b]) {
+                        if inside[c]
+                            && let Entry::Vacant(e) = group.entry(c)
+                        {
+                            e.insert(gains.len());
+                            todo.push(c);
+                        }
+                    }
+                }
+                gains.push(gain);
+            }
+            for &b in &blocks {
+                inside[b] = false;
+            }
+            blocks.retain(|b| gains[group[b]] > 0.0);
+            // A register the function does not write yet may be one it has
+            // to keep for its caller.
+            let new = if anywhere & 1 << p == 0 { 2.0 } else { 0.0 };
+            let gain: f64 = gains.iter().filter(|&&g| g > 0.0).sum::<f64>() - new;
+            if gain > best.as_ref().map_or(0.0, |b| b.0) {
+                best = Some((gain, p, blocks));
+            }
+        }
+        if let Some((_, p, blocks)) = best {
+            anywhere |= 1 << p;
+            blocks.iter().for_each(|&b| inside[b] = true);
+            let mut at_start: Vec<usize> = vec![];
+            let mut at_last: Vec<usize> = vec![];
+            for &b in blocks.iter().filter(|&&b| live(b, v)) {
+                if b != 0 && preds[b].iter().all(|&u| inside[u]) {
+                    continue;
+                }
+                if preds[b].iter().any(|&u| inside[u]) && preds[b].iter().all(|&u| inside[u] || alone(&out, u, b, p)) {
+                    at_last.extend(preds[b].iter().copied().filter(|&u| !inside[u]));
+                } else {
+                    at_start.push(b);
+                }
+            }
+            // The blocks where something may read the slot after them.
+            let mut read_in = vec![false; nb];
+            let mut read_out = vec![false; nb];
+            at_start.iter().for_each(|&b| read_in[b] = true);
+            at_last.iter().for_each(|&b| read_out[b] = true);
+            let mut writes = vec![false; nb];
+            for &(b, _, read, write) in named {
+                writes[b] = write;
+                read_in[b] |= read && !inside[b] && live(b, v);
+            }
+            let mut todo: Vec<usize> = around.clone();
+            todo.extend(&at_last);
+            todo.extend(named.iter().map(|n| n.0));
+            while let Some(b) = todo.pop() {
+                read_out[b] |= succs[b].iter().any(|&s| read_in[s]);
+                if read_out[b] && !writes[b] && !read_in[b] {
+                    read_in[b] = true;
+                }
+                if read_in[b] {
+                    todo.extend(preds[b].iter().copied().filter(|&u| !read_out[u]));
+                }
+            }
+            for &b in &at_start {
+                out.before[b].push((v, p));
+            }
+            for &b in &at_last {
+                out.after[b].push((v, p));
+            }
+            for &b in &blocks {
+                inside[b] = false;
+                out.over[b].push(Over { vreg: v, reg: p, through: writes[b] && read_out[b] });
+            }
+        }
+        for n in named {
+            worth[n.0] = 0.0;
+        }
+        if work == 0 {
+            break;
+        }
+    }
+    out
 }
 
 /// What becomes of an instruction once registers are given (see
@@ -1233,7 +1625,13 @@ struct Folds<I> {
 /// is not computed where it is written. Each copy stays one instruction,
 /// and the definitions go: the code never has more instructions, nor runs
 /// more, and the registers given do not change.
-fn fold_constants<R: RegInfo>(info: &R, code: &VCode<R::Inst>, home: &[Home], loops: &[Vec<usize>]) -> Folds<R::Inst> {
+fn fold_constants<R: RegInfo>(
+    info: &R,
+    code: &VCode<R::Inst>,
+    home: &[Home],
+    over: &[Vec<Over>],
+    loops: &[Vec<usize>],
+) -> Folds<R::Inst> {
     let nv = code.classes.len();
     // Where each virtual register is written, and where it is read: (block,
     // index), in order.
@@ -1279,6 +1677,7 @@ fn fold_constants<R: RegInfo>(info: &R, code: &VCode<R::Inst>, home: &[Home], lo
         info,
         code,
         home,
+        over,
         loops,
         konst,
         defs,
@@ -1318,6 +1717,7 @@ struct Folder<'a, R: RegInfo> {
     info: &'a R,
     code: &'a VCode<R::Inst>,
     home: &'a [Home],
+    over: &'a [Vec<Over>],
     loops: &'a [Vec<usize>],
     konst: Vec<Option<R::Inst>>,
     defs: Vec<Vec<(usize, usize)>>,
@@ -1328,10 +1728,13 @@ struct Folder<'a, R: RegInfo> {
 }
 
 impl<R: RegInfo> Folder<'_, R> {
-    /// The register or the spill slot of a register.
-    fn place(&self, r: Reg) -> Option<Result<u8, u32>> {
+    /// The register or the spill slot of a register in a block.
+    fn place(&self, block: usize, r: Reg) -> Option<Result<u8, u32>> {
         if !r.is_virt() {
             return Some(Ok(r.num()));
+        }
+        if let Some(o) = self.over[block].iter().find(|o| o.vreg == r.vindex()) {
+            return Some(Ok(o.reg));
         }
         match self.home[r.vindex()] {
             Home::Reg(p) => Some(Ok(p)),
@@ -1386,7 +1789,7 @@ impl<R: RegInfo> Folder<'_, R> {
             if !k.remat_single() {
                 return None;
             }
-            let (to, from) = (self.place(d)?, self.place(s));
+            let (to, from) = (self.place(at.0, d)?, self.place(at.0, s));
             let write = match to {
                 Ok(p) => {
                     if Some(to) == from {
@@ -1836,6 +2239,64 @@ fn live_ranges<I: MachInst>(code: &mut VCode<I>, block_start: &[u32], live_out: 
 #[cfg(test)]
 fn loop_depth<I>(blocks: &[VBlock<I>]) -> Vec<u32> {
     loop_heads(blocks).iter().map(|l| l.len() as u32).collect()
+}
+
+/// How many times each block runs, about, for each run of the function: a
+/// loop turns ten times for each way into it, the ways out of it share what
+/// goes in, and a branch goes as often one way as the other. A loop behind
+/// a test then counts less than the code of every turn around it.
+fn frequencies<I>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
+    let n = blocks.len();
+    // The order in which every block comes after those that go to it, but
+    // for the edges back to a header.
+    let mut order = vec![];
+    let mut seen = vec![false; n];
+    if n > 0 {
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let b = top.0;
+            if let Some(&s) = blocks[b].succs.get(top.1) {
+                top.1 += 1;
+                if !std::mem::replace(&mut seen[s], true) {
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(b);
+                stack.pop();
+            }
+        }
+        order.reverse();
+    }
+    // The ways out of each loop, by its header.
+    let mut ways = vec![0u32; n];
+    let left = |b: usize, s: usize| loops[b].iter().copied().filter(move |h| !loops[s].contains(h));
+    for &b in &order {
+        for &s in &blocks[b].succs {
+            left(b, s).for_each(|h| ways[h] += 1);
+        }
+    }
+    let mut into = vec![0f64; n];
+    if n > 0 {
+        into[0] = 1.0;
+    }
+    let mut runs = vec![0f64; n];
+    // What went into each loop.
+    let mut entered = vec![0f64; n];
+    for &b in &order {
+        entered[b] = into[b];
+        let turns = if loops[b].contains(&b) { 10.0 } else { 1.0 };
+        runs[b] = (into[b] * turns).clamp(1e-3, 1e6);
+        let out = |s: usize| left(b, s).max_by(|&x, &y| loops[y].len().cmp(&loops[x].len()));
+        let stay = blocks[b].succs.iter().filter(|&&s| out(s).is_none()).count();
+        for &s in &blocks[b].succs {
+            into[s] += match out(s) {
+                Some(h) => entered[h] / f64::from(ways[h]),
+                None => runs[b] / stay as f64,
+            };
+        }
+    }
+    runs
 }
 
 /// The headers of the loops each block is in. A loop is a header and the
@@ -2327,15 +2788,24 @@ mod tests {
 
     #[test]
     fn random_code_keeps_its_values() {
-        random_code(&Toy);
+        random_code(&Toy, 1000, 9, 6);
+    }
+
+    /// Many values in many blocks: most are in memory, with a register in
+    /// some of the blocks.
+    #[test]
+    fn random_code_of_many_blocks_keeps_its_values() {
+        random_code(&Toy, 3000, 16, 16);
+        random_code(&OneScratch, 1000, 16, 16);
     }
 
     #[test]
     fn random_code_keeps_its_values_with_one_scratch() {
-        random_code(&OneScratch);
+        random_code(&OneScratch, 1000, 9, 6);
     }
 
-    fn random_code(info: &impl RegInfo<Inst = T>) {
+    /// `rounds` functions of up to `values` values and `most` blocks.
+    fn random_code(info: &impl RegInfo<Inst = T>, rounds: usize, values: usize, most: usize) {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -2343,11 +2813,11 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        for _ in 0..1000 {
-            let nv = 2 + next(9);
+        for _ in 0..rounds {
+            let nv = 2 + next(values);
             // Constants after them, written once, read anywhere (some never).
             let nc = next(5);
-            let nb = 1 + next(6);
+            let nb = 1 + next(most);
             let v = |i: usize| Reg::virt(i as u32);
             // The entry block gives every register a value; the others read
             // and write them in any order, and jump anywhere.
@@ -2359,7 +2829,7 @@ mod tests {
             }));
             let mut blocks = vec![VBlock { insts: entry, succs: vec![1 % (nb + 1)], marks: vec![] }];
             for b in 1..=nb {
-                let insts = (0..next(8))
+                let mut insts: Vec<T> = (0..next(8))
                     .flat_map(|_| match next(12) {
                         0..=2 => vec![T::Op(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)))],
                         10 => vec![T::Op3(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)), v(next(nv + nc)))],
@@ -2374,7 +2844,21 @@ mod tests {
                         _ => vec![T::Use(v(next(nv + nc)))],
                     })
                     .collect();
-                let succs = if b == nb { vec![] } else { vec![1 + next(nb), b + 1] };
+                let succs = match next(8) {
+                    _ if b == nb => vec![],
+                    0 if most > 6 => vec![b + 1],
+                    _ => vec![1 + next(nb), b + 1],
+                };
+                // A jump that reads a register, or a register of the
+                // machine written and read.
+                match next(12) {
+                    0 if most > 6 && b != nb => insts.push(T::Leave(v(next(nv)), false)),
+                    1 if most > 6 => {
+                        let p = Reg::phys(next(4) as u8);
+                        insts.extend([T::Mov(p, v(next(nv))), T::Use(p)]);
+                    }
+                    _ => {}
+                }
                 blocks.push(VBlock { insts, succs, marks: vec![] });
             }
             // Every register is read at the end, so all are live throughout.
@@ -2395,6 +2879,49 @@ mod tests {
             allocate(info, &mut c);
             assert_eq!(run(&c, &path, false), want, "{before:?}\n{c:?}\npath {path:?}");
         }
+    }
+
+    /// A loop whose slow path reads more values than there are registers:
+    /// its hot path reads its own from registers all the same.
+    #[test]
+    fn the_hot_path_of_a_loop_keeps_its_values_in_registers() {
+        let v = Reg::virt;
+        let block = |insts, succs| VBlock { insts, succs, marks: vec![] };
+        // 0: two values; 1: the hot path reads them; 2: the slow one makes
+        // four more and reads these many times; 3: back to 1, or out.
+        let mut slow: Vec<T> = (2..6).map(|i| T::Def(v(i))).collect();
+        for _ in 0..8 {
+            slow.extend((2..6).map(|i| T::Use(v(i))));
+        }
+        let mut c = VCode {
+            blocks: vec![
+                block(vec![T::Def(v(0)), T::Def(v(1))], vec![1]),
+                block(vec![T::Use(v(0)), T::Use(v(1)), T::Op(v(0), v(0), v(1)), T::Use(v(0))], vec![2, 3]),
+                block(slow, vec![3]),
+                block(vec![T::Use(v(1))], vec![1, 4]),
+                block(vec![T::Use(v(0)), T::Use(v(1))], vec![]),
+            ],
+            classes: vec![Class::Int; 6],
+            early: vec![],
+        };
+        let paths = [vec![0, 1, 3, 1, 3, 4], vec![0, 1, 2, 3, 1, 3, 1, 2, 3, 4]];
+        let want = paths.clone().map(|p| run(&c, &p, true));
+        allocate(&Toy, &mut c);
+        assert_eq!(paths.map(|p| run(&c, &p, false)), want, "{c:?}");
+        // Something went to memory, but the turn of the hot path reads it
+        // once at most.
+        assert!(c.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, T::Reload(..))), "{c:?}");
+        let reads = |b: usize| c.blocks[b].insts.iter().filter(|i| matches!(i, T::Reload(..))).count();
+        assert!(reads(1) + reads(3) <= 1, "{c:?}");
+    }
+
+    #[test]
+    fn frequencies_follow_the_ways_of_the_code() {
+        // 0 -> 1; 1 -> 2 | 5; 2 -> 3 | 4; 3 -> 3 | 4; 4 -> 1.
+        let b = blocks(&[&[1], &[2, 5], &[3, 4], &[3, 4], &[1], &[]]);
+        let f = frequencies(&b, &loop_heads(&b));
+        // The loop of 3 is behind a test: it is entered every other turn.
+        assert_eq!(f, [1.0, 10.0, 10.0, 50.0, 10.0, 1.0]);
     }
 
     #[test]
