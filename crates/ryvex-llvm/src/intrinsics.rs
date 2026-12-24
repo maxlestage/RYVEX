@@ -480,6 +480,9 @@ impl Fx<'_, '_> {
                 Ok(out)
             }
             "fptosi" | "fptoui" if parts.get(1) == Some(&"sat") => {
+                if self.is_i128(ret) {
+                    return self.i128_from_float(base == "fptosi", ty, a(0)?);
+                }
                 // RYVEX's conversions saturate, NaN giving 0.
                 let x = self.arg(a(0)?)?;
                 let (_, te) = self.lanes(ret)?;
@@ -1490,6 +1493,43 @@ impl Fx<'_, '_> {
         };
         let mut out = r;
         out.push(o);
+        Ok(out)
+    }
+
+    /// `llvm.fptosi.sat` and `llvm.fptoui.sat` to `i128`: the conversion,
+    /// then the bounds of the type past them, and 0 of a NaN. What the
+    /// function of the library gives past the bounds is not looked at.
+    fn i128_from_float(&mut self, signed: bool, from: &Ty, x: &Arg) -> Result<Vec<Value>, Error> {
+        let x = self.arg1(x)?;
+        let t = self.ty(x);
+        if !matches!(t, Type::F32 | Type::F64) || !matches!(self.lay().resolve(from)?, Ty::Float | Ty::Double) {
+            return err(format!("a conversion that saturates from {} to i128 is not supported", show(from)));
+        }
+        let op = if signed { "fptosi" } else { "fptoui" };
+        let r = self.i128_convert(op, from, vec![x], &Ty::Int(128))?;
+        let (low, high) = if signed { (i128::MIN, i128::MAX) } else { (0, u128::MAX as i128) };
+        let words = |v: i128| [v as u64, (v >> 64) as u64];
+        // The first float past the greatest integer, a power of two.
+        let end = if signed { 2f64.powi(127) } else { 2f64.powi(128) };
+        // `f32` has no 2^128: every finite one is below, and infinity is not.
+        let above = if t == Type::F32 && !signed {
+            let greatest = self.fconst(t, f64::from(f32::MAX));
+            self.fcmp(FCond::Gt, x, greatest)
+        } else {
+            let end = self.fconst(t, end);
+            self.fcmp(FCond::Ge, x, end)
+        };
+        let start = self.fconst(t, if signed { -end } else { 0.0 });
+        let below = self.fcmp(FCond::Lt, x, start);
+        let ordered = self.fcmp(FCond::Eq, x, x);
+        let zero = self.iconst(Type::I64, 0);
+        let mut out = vec![];
+        for (i, v) in r.into_iter().enumerate() {
+            let (max, min) = (self.iconst(Type::I64, words(high)[i]), self.iconst(Type::I64, words(low)[i]));
+            let v = self.select(above, max, v);
+            let v = self.select(below, min, v);
+            out.push(self.select(ordered, v, zero));
+        }
         Ok(out)
     }
 

@@ -897,6 +897,63 @@ fn intrinsics_of_x86() {
     }
 }
 
+/// `llvm.fptosi.sat` and `llvm.fptoui.sat` to `i128`: the bounds past them,
+/// and 0 of a NaN.
+#[test]
+fn floats_to_i128_that_saturate() {
+    if !works("cc", &["--version"]) || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: not an x86-64, or cc is missing");
+        return;
+    }
+    let (min, max) = (i128::MIN, i128::MAX);
+    // 0xFFFFFF00 in the high word of the greatest `float`.
+    let greatest = -(1i128 << 104);
+    let cases: &[(&str, &str, i128, i128)] = &[
+        ("double", "-1.5", -1, 0),
+        ("double", "1.0e30", 1e30 as i128, 1e30 as i128),
+        ("double", "0x47E0000000000000", max, min),
+        ("double", "0xC7E0000000000000", min, 0),
+        ("double", "0xC7F0000000000000", min, 0),
+        ("double", "0x47F0000000000000", max, -1),
+        ("double", "0x7FF0000000000000", max, -1),
+        ("double", "0xFFF0000000000000", min, 0),
+        ("double", "0x7FF8000000000000", 0, 0),
+        ("float", "7.0", 7, 7),
+        ("float", "0x47EFFFFFE0000000", max, greatest),
+        ("float", "0x7FF0000000000000", max, -1),
+        ("float", "0xFFF0000000000000", min, 0),
+        ("float", "0x7FF8000000000000", 0, 0),
+    ];
+    let (mut functions, mut body, mut n) = (String::new(), String::new(), 0);
+    for &(ty, x, signed, unsigned) in cases {
+        let bits = if ty == "float" { 32 } else { 64 };
+        for (op, want) in [("fptosi", signed), ("fptoui", unsigned)] {
+            functions += &format!(
+                "define i32 @f{n}({ty} %x) noinline {{\n  %v = call i128 @llvm.{op}.sat.i128.f{bits}({ty} %x)\n  \
+                 %c = icmp ne i128 %v, {want}\n  %r = zext i1 %c to i32\n  ret i32 %r\n}}\n"
+            );
+            // The number of the last case that is wrong, from 1.
+            let before = if n == 0 { "0".to_string() } else { format!("%s{}", n - 1) };
+            body += &format!(
+                "  %r{n} = call i32 @f{n}({ty} {x})\n  %w{n} = icmp ne i32 %r{n}, 0\n  \
+                 %s{n} = select i1 %w{n}, i32 {}, i32 {before}\n",
+                n + 1
+            );
+            n += 1;
+        }
+    }
+    let text = format!("{functions}define i32 @main() {{\n{body}  ret i32 %s{}\n}}\n", n - 1);
+    let dir = TempDir::new("saturate");
+    let (plain, optimized) = import(&text, Arch::X86_64).unwrap();
+    for (name, m) in [("plain", &plain), ("optimized", &optimized)] {
+        let (o, exe) = (dir.path(&format!("{name}.o")), dir.path(name));
+        let obj = ryvex_x64::X64.compile(m).unwrap();
+        std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+        run_tool("cc", &[o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie"]).unwrap();
+        assert_eq!(run_exe(&exe).unwrap().1, 0, "{name}: {text}");
+    }
+}
+
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
 /// bytes in `d` registers then in 8 bytes of the stack, homogeneous
 /// aggregates of vectors of 8 and of 16 bytes in vector registers in a row
