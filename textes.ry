@@ -270,6 +270,7 @@ en = {
       "The exceptions of Microsoft on x86-64 Windows, from LLVM IR: C++ read by clang, Rust for the msvc target, and __try. Tried under Wine, in modules mixed with those of clang; ARM64 is still refused."
       "The functions of <immintrin.h> and of the headers before it (SSE to AVX2, FMA, AES, SHA) in C on x86-64 and i686, and those of <arm_neon.h> and <arm_acle.h> on AArch64: each gives what it gives with GCC or clang, run on x86-64, under Wine and, for AArch64, under QEMU. AVX-512, SVE and floats of 16 bits are not there."
       "Long programs written by programs: thousands of cases, of else if or of operators in a row compile, and what is nested too deep is refused with its place, without a crash. For the Thumb code of ARMv7, a long function takes as long as in A32."
+      "On Windows, arrays of variable size and alloca, on x86-64 and ARM64, crossed by the exceptions of C++ on x86-64; the functions the system calls when a thread starts and ends. Thread-local variables on RISC-V 32 too, which makes every target of Linux. In C, _Atomic _Complex numbers, and __builtin_setjmp and __builtin_longjmp on x86-64 and AArch64."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -729,6 +730,7 @@ fr = {
       "Les exceptions de Microsoft sur Windows x86-64, depuis LLVM IR : le C++ lu par clang, Rust pour la cible msvc, et __try. Essayées sous Wine, dans des modules mêlés à ceux de clang ; ARM64 est encore refusé."
       "Les fonctions de <immintrin.h> et des en-têtes d'avant (de SSE à AVX2, FMA, AES, SHA) en C sur x86-64 et i686, et celles de <arm_neon.h> et <arm_acle.h> sur AArch64 : chacune donne ce qu'elle donne avec GCC ou clang, exécutée sur x86-64, sous Wine et, pour AArch64, sous QEMU. AVX-512, SVE et les flottants de 16 bits n'y sont pas."
       "Les longs programmes écrits par des programmes : des milliers de case, de else if ou d'opérateurs à la suite se compilent, et ce qui est trop imbriqué est refusé avec sa place, sans plantage. Pour le code Thumb d'ARMv7, une longue fonction prend le même temps qu'en A32."
+      "Sur Windows, les tableaux de taille variable et alloca, sur x86-64 et ARM64, traversés par les exceptions de C++ sur x86-64 ; les fonctions que le système appelle au début et à la fin d'un thread. Les variables propres à chaque thread sur RISC-V 32 aussi, donc sur toutes les cibles Linux. En C, les nombres _Atomic _Complex, et __builtin_setjmp et __builtin_longjmp sur x86-64 et AArch64."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1188,6 +1190,7 @@ es = {
       "Las excepciones de Microsoft en Windows x86-64, desde LLVM IR: el C++ leído por clang, Rust para el destino msvc, y __try. Probadas bajo Wine, en módulos mezclados con los de clang; ARM64 todavía se rechaza."
       "Las funciones de <immintrin.h> y de las cabeceras anteriores (de SSE a AVX2, FMA, AES, SHA) en C en x86-64 e i686, y las de <arm_neon.h> y <arm_acle.h> en AArch64: cada una da lo que da con GCC o clang, ejecutada en x86-64, bajo Wine y, para AArch64, bajo QEMU. AVX-512, SVE y los flotantes de 16 bits no están."
       "Los programas largos escritos por programas: miles de case, de else if o de operadores seguidos se compilan, y lo que está anidado con demasiada profundidad se rechaza con su lugar, sin fallos. Para el código Thumb de ARMv7, una función larga tarda lo mismo que en A32."
+      "En Windows, los arrays de tamaño variable y alloca, en x86-64 y ARM64, atravesados por las excepciones de C++ en x86-64; las funciones que el sistema llama al empezar y al terminar un hilo. Las variables propias de cada hilo también en RISC-V 32, o sea en todos los destinos de Linux. En C, los números _Atomic _Complex, y __builtin_setjmp y __builtin_longjmp en x86-64 y AArch64."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
