@@ -30,6 +30,7 @@ mod library;
 mod neon;
 mod simd;
 mod symbols;
+mod windows;
 
 use crate::Dialect;
 use crate::FpContract;
@@ -549,6 +550,9 @@ pub struct Parser {
     /// Whether it asks the processor what it has, by the functions of
     /// [`crate::cpuid`].
     cpu_functions: bool,
+    /// The functions of the compiler of Windows that the program declared,
+    /// called as such.
+    known_calls: HashSet<Rc<str>>,
     /// The symbols of the functions declared `inline` with `gnu_inline`.
     gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
@@ -800,6 +804,7 @@ impl Parser {
             inline_copies: vec![],
             complex_functions: Cell::default(),
             cpu_functions: false,
+            known_calls: HashSet::new(),
             gnu_inline: HashSet::new(),
             c23: false,
             dialect: Dialect::default(),
@@ -1160,6 +1165,7 @@ impl Parser {
             }
             self.external_decl()?;
         }
+        self.define_windows_functions()?;
         self.define_complex_functions()?;
         if self.cpu_functions {
             self.define(&crate::cpuid::own_functions())?;
@@ -3432,6 +3438,9 @@ impl Parser {
     ) -> Result<()> {
         if self.unit.functions.iter().any(|d| d.name == sym) {
             return err(loc, format!("redefinition of '{name}'"));
+        }
+        if bind && self.known_calls.contains(&sym) {
+            return err(loc, format!("'{name}' is a function of the compiler, called as such before this definition"));
         }
         let static_ = storage == Storage::Static || self.is_static_function(&sym);
         let ty = self.unit.func_types.get(&sym).cloned().unwrap_or(f.clone());

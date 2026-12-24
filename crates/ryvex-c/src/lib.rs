@@ -408,6 +408,7 @@ pub mod cpuid;
 pub mod debug;
 pub mod diag;
 pub mod fortify;
+pub mod interlocked;
 pub mod lex;
 pub mod parse;
 pub mod pp;

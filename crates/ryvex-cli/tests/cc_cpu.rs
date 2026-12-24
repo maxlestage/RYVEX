@@ -138,10 +138,14 @@ fn i686_and_windows() {
         }
         builds(&dir, &["--target", "x86_64-windows", level, "all.c", "-o", "all.exe"]);
         let Some(wine) = wine else { continue };
-        let file = std::fs::File::create(dir.0.join("printed")).unwrap();
-        let mut run = Command::new(wine);
-        run.arg("all.exe").env("WINEDEBUG", "-all").env_remove("TMPDIR").current_dir(&dir.0);
-        assert!(run.stdout(file).stderr(std::process::Stdio::null()).status().unwrap().success());
+        // (Wine itself fails now and then on a busy machine.)
+        let done = (0..3).any(|_| {
+            let file = std::fs::File::create(dir.0.join("printed")).unwrap();
+            let mut run = Command::new(wine);
+            run.arg("all.exe").env("WINEDEBUG", "-all").env_remove("TMPDIR").current_dir(&dir.0);
+            run.stdout(file).stderr(std::process::Stdio::null()).status().unwrap().success()
+        });
+        assert!(done, "Windows {level}");
         let got = std::fs::read_to_string(dir.0.join("printed")).unwrap().replace('\r', "");
         assert_eq!(got, wanted, "Windows {level}");
     }

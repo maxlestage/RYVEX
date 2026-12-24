@@ -128,15 +128,19 @@ impl Parser {
 
     /// Reads declarations of RYVEX, in C, after those of the unit.
     pub(super) fn define(&mut self, source: &str) -> Result<()> {
-        let loc = self.loc();
-        let mut tokens = crate::lex::tokenize(source, loc.file, crate::lex::Syntax::default());
-        tokens.iter_mut().for_each(|t| t.loc = loc);
-        self.toks = tokens;
-        self.pos = 0;
+        self.read_from(source, self.loc());
         while !self.at_end() {
             self.external_decl()?;
         }
         Ok(())
+    }
+
+    /// Reads the tokens of `source` from here on, all at `loc`.
+    pub(super) fn read_from(&mut self, source: &str, loc: Loc) {
+        let mut tokens = crate::lex::tokenize(source, loc.file, crate::lex::Syntax::default());
+        tokens.iter_mut().for_each(|t| t.loc = loc);
+        self.toks = tokens;
+        self.pos = 0;
     }
 
     /// The unary operators `+`, `-`, `~` (the conjugate, of GNU C) and `!`

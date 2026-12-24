@@ -13,6 +13,11 @@ impl Parser {
             return Ok(None);
         }
         let windows = self.lookup(simd::WINDOWS_MARKER).is_some();
+        self.known_function(name, windows, loc)
+    }
+
+    /// The function `name` of the table, whatever the program declared.
+    pub(super) fn known_function(&mut self, name: &str, windows: bool, loc: Loc) -> Result<Option<Expr>> {
         let Some(row) = simd::find(name, windows) else { return Ok(None) };
         if !self.is("(") {
             return err(

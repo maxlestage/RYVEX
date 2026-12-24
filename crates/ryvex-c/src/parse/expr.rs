@@ -1381,6 +1381,9 @@ impl Parser {
                         Ok(mk(ExprKind::Local(id), ty, loc).qualified(cv))
                     }
                     Some(Sym::Global(sym, ty)) => {
+                        if let Some(e) = self.declared_function(&name, &sym, loc)? {
+                            return Ok(e);
+                        }
                         if let Some(attribute) = self.missing_of.get(&sym) {
                             return err(
                                 loc,
@@ -1403,6 +1406,9 @@ impl Parser {
                     Some(Sym::Constexpr(_, value)) => Ok(Expr { loc, constant: true, ..value }),
                     None => {
                         if let Some(e) = self.intrinsic(&name, loc)? {
+                            return Ok(e);
+                        }
+                        if let Some(e) = self.windows_function(&name, loc)? {
                             return Ok(e);
                         }
                         match self.neon(&name, loc)? {

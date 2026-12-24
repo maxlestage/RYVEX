@@ -513,6 +513,7 @@ fn every_function_on_windows() {
 /// The programs that check themselves.
 const SELF: &str = include_str!("simd/x86.c");
 const INTRIN: &str = include_str!("simd/intrin.c");
+const INTERLOCKED: &str = include_str!("simd/interlocked.c");
 
 #[test]
 fn what_programs_do_with_the_headers() {
@@ -534,6 +535,47 @@ fn what_programs_do_with_the_headers() {
             }
         }
     }
+}
+
+/// Those of Windows are functions: a program declares them, with a header or
+/// without, takes their address, or has its own.
+#[test]
+fn the_functions_of_windows_a_program_declares() {
+    let dir = TempDir::new("simd-interlocked");
+    std::fs::write(dir.0.join("p.c"), INTERLOCKED).unwrap();
+    let wine = wine();
+    for (level, header) in [("-O0", "-UHEADER"), ("-O2", "-UHEADER"), ("-O0", "-DHEADER"), ("-O2", "-DHEADER")] {
+        for target in ["x86_64-windows", "x86_64-w64-mingw32"] {
+            // (The run-time of MinGW may not be there: an object alone.)
+            let whole = target == "x86_64-windows";
+            let out: &[&str] = if whole { &["-o", "p.exe"] } else { &["-c", "-o", "p.o"] };
+            builds(&dir, &[&["--target", target, level, header, "p.c"], out].concat());
+            if let (Some(wine), true) = (wine, whole) {
+                assert_eq!(run_wine(&dir, wine, "p.exe"), "0 bad\n", "{level} {header}");
+            }
+        }
+    }
+    // ARM64 has the same, those with an order in their name, and the sum.
+    let code = "long _InterlockedAdd_acq(long volatile *, long);
+unsigned char _InterlockedCompareExchange128(__int64 volatile *, __int64, __int64, __int64 *);
+long f(long *p) { return _InterlockedAdd_acq(p, 3); }
+int g(__int64 *p, __int64 *old) { return _InterlockedCompareExchange128(p, 1, 2, old); }\n";
+    std::fs::write(dir.0.join("arm.c"), code).unwrap();
+    builds(&dir, &["--target", "aarch64-windows", "-O2", "-c", "arm.c", "-o", "arm.o"]);
+    let object = std::fs::read(dir.0.join("arm.o")).unwrap();
+    assert!(!object.windows(12).any(|w| w == b"_Interlocked"), "a function of ARM64 is left to another module");
+    // On Linux they are functions like any other.
+    std::fs::write(dir.0.join("linux.c"), code.replace("__int64", "long long")).unwrap();
+    builds(&dir, &["--target", "x86_64", "-c", "linux.c", "-o", "linux.o"]);
+    let object = std::fs::read(dir.0.join("linux.o")).unwrap();
+    assert!(object.windows(12).any(|w| w == b"_Interlocked"));
+    // A definition after a call that had the compiler's.
+    let code = "unsigned char _BitScanForward(unsigned long *, unsigned long);
+int f(unsigned long *n) { return _BitScanForward(n, 3); }
+unsigned char _BitScanForward(unsigned long *n, unsigned long x) { return 7; }\n";
+    std::fs::write(dir.0.join("late.c"), code).unwrap();
+    let (done, said) = ryvex(&dir, &["--target", "x86_64-windows", "-c", "late.c", "-o", "late.o"]);
+    assert!(!done && said.contains("is a function of the compiler, called as such before this definition"), "{said}");
 }
 
 /// What a program is told when it uses a function it may not, or in a way

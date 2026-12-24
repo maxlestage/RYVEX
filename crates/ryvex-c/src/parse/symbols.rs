@@ -310,6 +310,11 @@ impl Parser {
         }
     }
 
+    /// Whether an expression uses the symbol, which no alias defines.
+    pub(super) fn is_used(&self, sym: &Rc<str>) -> bool {
+        self.symbols.direct.contains(sym) && !self.symbols.aliases.iter().any(|a| a.0 == *sym)
+    }
+
     /// At the end of the unit, what its symbols are: the aliases with the
     /// definition each names, and the symbols that are weak, defined or not.
     pub(super) fn finish_symbols(&mut self) -> Result<()> {
