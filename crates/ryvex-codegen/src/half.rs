@@ -81,7 +81,7 @@ pub enum Native {
     F16c,
 }
 
-/// A conversion by one instruction, on registers of floats.
+/// A conversion by the instructions of the processor, on registers of floats.
 fn instruction(template: &str, value: Value, from: Type, to: Type, strict: bool) -> Asm {
     let place = || AsmPlace::Class(AsmClass::Vector);
     debug_assert!(from.is_float());
@@ -107,7 +107,10 @@ pub fn from_float(native: Option<Native>, value: Value, from: Type, strict: bool
     let template = match (native?, from) {
         (Native::Aarch64, Type::F32) => "fcvt %h0, %s1",
         (Native::Aarch64, Type::F64) => "fcvt %h0, %d1",
-        // The mode of rounding of the processor.
+        // In the mode of rounding of the processor. It converts the four
+        // floats of the register: where the exceptions are read, the three
+        // that are not of the program are made zeros before.
+        (Native::F16c, Type::F32) if strict => "vinsertps $14, %1, %1, %0\n\tvcvtps2ph $4, %0, %0",
         (Native::F16c, Type::F32) => "vcvtps2ph $4, %1, %0",
         _ => return None,
     };
@@ -120,6 +123,8 @@ pub fn to_float(native: Option<Native>, value: Value, to: Type, strict: bool) ->
     let template = match (native?, to) {
         (Native::Aarch64, Type::F32) => "fcvt %s0, %h1",
         (Native::Aarch64, Type::F64) => "fcvt %d0, %h1",
+        // The low four, as above.
+        (Native::F16c, Type::F32) if strict => "vpsllq $48, %1, %0\n\tvpsrlq $48, %0, %0\n\tvcvtph2ps %0, %0",
         (Native::F16c, Type::F32) => "vcvtph2ps %1, %0",
         _ => return None,
     };

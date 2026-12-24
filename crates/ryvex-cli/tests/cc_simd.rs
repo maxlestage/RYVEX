@@ -549,6 +549,21 @@ fn what_programs_do_with_the_headers() {
     }
 }
 
+/// F16C converts four floats: the three that are not of the program raise no
+/// exception where they are read.
+#[test]
+fn a_float_of_16_bits_alone_raises_exceptions() {
+    let dir = TempDir::new("simd-half");
+    std::fs::write(dir.0.join("half.c"), include_str!("simd/half_strict.c")).unwrap();
+    for (target, c) in [("x86_64", Cross::find(&HOST, &dir)), ("i686", Cross::find(&I686, &dir))] {
+        let Some(c) = c else { continue };
+        for level in ["-O0", "-O2"] {
+            builds(&dir, &["--target", target, "-mf16c", level, "half.c", "-o", "half", "-lm"]);
+            assert_eq!(c.run(&dir, "half"), (Some(0), "0 errors\n".into()), "{target} {level}");
+        }
+    }
+}
+
 /// Those of Windows are functions: a program declares them, with a header or
 /// without, takes their address, or has its own.
 #[test]
