@@ -438,6 +438,17 @@ fn the_importer_and_clang_pass_vectors_with_the_convention_of_windows() {
     }
 }
 
+/// `half` between the importer and clang (`abi/half.c`), and the values and
+/// the operations of `abi/half_values.c`.
+#[test]
+fn the_importer_and_clang_have_the_floats_of_16_bits_of_windows() {
+    let Some(wine) = tools("half between the importer and clang", &["clang", "lld-link", "llvm-dlltool"]) else {
+        return;
+    };
+    both_ways(&wine, &c_tests().join("abi/half.c"), 527, MSVC);
+    both_ways(&wine, &c_tests().join("abi/half_values.c"), 19, MSVC);
+}
+
 /// The two sides of a C file written as `abi/abi.c` of ryvex-c, one
 /// imported from the IR of clang for `triple` and the other compiled by
 /// clang to an object, in the four combinations, linked by `lld-link` with
@@ -454,8 +465,17 @@ fn both_ways(wine: &Path, abi: &Path, lines: usize, triple: &str) {
         clang.clang(triple, &abi, "b.clang.obj", &object, sides[1]),
     ];
     let around = clang.clang(MSVC, &c_tests().join("abi/windows_support.c"), "support.obj", &object, &[]);
+    // The conversions of `half` that the code of clang calls.
+    let halves = abi.file_name().unwrap().to_string_lossy().starts_with("half").then(|| {
+        let module = imported(&clang.ir(triple, &c_tests().join("abi/half_support.c"), "-O2", &[]), true).unwrap();
+        let object = X64.compile_for(&module, Os::Windows).unwrap();
+        clang.dir.write("halves.obj", ryvex_codegen::write_object(&object).unwrap())
+    });
+    let link = |objects: [PathBuf; 3], name: &str| {
+        clang.link(&objects.into_iter().chain(halves.clone()).collect::<Vec<_>>(), name)
+    };
     // Both sides by clang: what the others must print.
-    let want = run_wine(wine, &clang.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
+    let want = run_wine(wine, &link([by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
     let printed = want.0.lines().count();
     assert!(printed > lines, "{printed} lines: {want:?}");
     assert_eq!(want.2, Some((printed % 100 + 1) as i32));
@@ -469,7 +489,7 @@ fn both_ways(wine: &Path, abi: &Path, lines: usize, triple: &str) {
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
             let name = format!("{}{}{level}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
-            let got = run_wine(wine, &clang.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
+            let got = run_wine(wine, &link([pick(a, 0), pick(b, 1), around.clone()], &name));
             let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
             assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
         }

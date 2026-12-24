@@ -1323,11 +1323,20 @@ fn calls_bare_in(bare: &Bare, file: &str, least: usize) {
     let (system, support) = (dir.path("system.o"), dir.path("support.o"));
     bare.system(&system).unwrap();
     bare.compiled(cc, &support_c, "-O1", &[], &support).unwrap();
+    // The conversions of `half` that the code of clang calls.
+    let halves = file.starts_with("half").then(|| {
+        let (ll, o) = (dir.path("half_support.ll"), dir.path("half_support.o"));
+        let (_, m) = bare.imported(cc, &tests.join("half_support.c"), "-O2", &[], &ll).unwrap();
+        bare.object(&m, &o).unwrap();
+        o
+    });
     // On SPARC64 the importer refuses a `float` and an `i32` in one
     // doubleword, which clang writes for the padding after a last float.
     let more: &[&str] = match bare.arch {
         Arch::Sparc64 => &["-DPAIRED_FLOATS"],
         Arch::Mips64 | Arch::Mips64el => &["-DNO_VARIABLE_RECORDS"],
+        // Without the integers of 128 bits, whose conversions clang calls.
+        _ if file == "half_values.c" => &["-DWIDE=double"],
         _ => &[],
     };
     let sides = [[&["-DSIDE_A"][..], more].concat(), more.to_vec()];
@@ -1337,7 +1346,9 @@ fn calls_bare_in(bare: &Bare, file: &str, least: usize) {
     }
     let run = |a: &Path, b: &Path, name: &str| {
         let exe = dir.path(name);
-        bare.link(&[&support, a, b, &system], &exe).unwrap();
+        let mut objects = vec![&*support, a, b, &system];
+        objects.extend(halves.as_deref());
+        bare.link(&objects, &exe).unwrap();
         bare.run(&exe).unwrap()
     };
     // Both sides by clang: what the others must print.
@@ -1674,6 +1685,76 @@ fn ryvex_and_clang_call_each_other_on_loongarch64() {
 fn ryvex_and_clang_align_the_stack_alike() {
     for bare in [&X86_64, &AARCH64, &RISCV64, &LOONGARCH64] {
         calls_bare_in(bare, "aligned_stack.c", 270);
+    }
+}
+
+/// `abi/half.c` and `abi/half_values.c` of ryvex-c: `half`s in the calls of
+/// clang (alone, in structures, in vectors of 2 to 8 on x86-64), each of
+/// their 65,536 values made each of the wider floats and back, and the
+/// roundings of the ties.
+fn halves_bare(bare: &Bare) {
+    calls_bare_in(bare, "half.c", 500);
+    calls_bare_in(bare, "half_values.c", 15);
+}
+
+#[test]
+fn floats_of_16_bits_of_x86() {
+    halves_bare(&X86_64);
+    halves_bare(&I686);
+}
+
+#[test]
+fn floats_of_16_bits_of_arm() {
+    halves_bare(&AARCH64);
+    halves_bare(&ARMV7);
+}
+
+#[test]
+fn floats_of_16_bits_of_riscv_and_loongarch64() {
+    halves_bare(&RISCV64);
+    halves_bare(&RISCV32);
+    halves_bare(&LOONGARCH64);
+}
+
+/// `float16.c` of ryvex-c and `tests/linked/half_x87.c`, which check
+/// themselves: from the IR of clang at each level, for x86-64 with the
+/// functions of RYVEX and with F16C.
+#[test]
+fn programs_with_floats_of_16_bits() {
+    use ryvex_codegen::cpu::{self, Features};
+    let native = Features::native().filter(|_| Arch::host() == Some(Arch::X86_64));
+    let (Some(native), true, true) = (native, works("clang", &["--version"]), works("cc", &["--version"])) else {
+        eprintln!("skipped: not an x86-64, or clang or cc is missing");
+        return;
+    };
+    let x64 = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources = [here.join("../ryvex-c/tests/c/float16.c"), here.join("tests/linked/half_x87.c")];
+    let levels = ["-O0", "-O1", "-O2"];
+    let dir = TempDir::new("float16");
+    let (ll, o, exe) = (dir.path("p.ll"), dir.path("p.o"), dir.path("p"));
+    for (flag, features) in [("-march=x86-64", Features::BASELINE), ("-march=x86-64-v3", Features::X86_64_V3)] {
+        if !native.has(features) {
+            eprintln!("{flag}: this processor does not have it");
+            continue;
+        }
+        for (src, level) in sources.iter().flat_map(|s| levels.map(|l| (s, l))) {
+            let (src, ll) = (src.to_str().unwrap(), ll.to_str().unwrap());
+            run_tool("clang", &[flag, level, "-w", "-S", "-emit-llvm", src, "-o", ll]).unwrap();
+            let text = std::fs::read_to_string(ll).unwrap();
+            assert!(text.contains("half"));
+            let imported = ryvex_llvm::import_for(&text, x64).unwrap();
+            verify::module(&imported.module).unwrap();
+            let mut opt = imported.module.clone();
+            ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, Arch::X86_64.data_layout());
+            for m in [&imported.module, &opt] {
+                let obj = cpu::with(imported.cpu, || ryvex_x64::X64.compile(m)).unwrap();
+                std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+                run_tool("cc", &[o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie", "-lm"]).unwrap();
+                let (got, status) = run_exe(&exe).unwrap();
+                assert!(got.ends_with("0 errors\n") && status == 0, "{src} {flag} {level}: {got} {status}");
+            }
+        }
     }
 }
 

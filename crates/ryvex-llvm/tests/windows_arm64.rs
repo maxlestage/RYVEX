@@ -228,6 +228,12 @@ fn assembly_for_linux(text: &str) -> String {
             out.push_str("\t.section\t.rodata,\"a\"\n");
             continue;
         }
+        // Zeros of this object alone, with their alignment.
+        if let Some(zeros) = t.strip_prefix(".lcomm") {
+            let name = zeros.trim_start().split(',').next().unwrap_or_default();
+            out.push_str(&format!("\t.local\t{name}\n\t.comm{zeros}\n"));
+            continue;
+        }
         let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
         // The symbol that tells the linker of Windows what the object has.
         if coff || t.contains("@feat.00") {
@@ -483,6 +489,19 @@ fn the_importer_and_clang_call_each_other_on_windows_on_arm64() {
     let abi = c_tests().join("abi");
     let checks = both_ways(&abi.join("abi.c"), 600) + both_ways(&abi.join("registers.c"), 640);
     eprintln!("{checks} checks, each in both directions at -O0 and -O2");
+}
+
+/// `half` between the importer and clang (`abi/half.c`, but the variable
+/// ones, on which clang 21 stops for this target), and the values and the
+/// operations of `abi/half_values.c`.
+#[test]
+fn the_importer_and_clang_have_the_floats_of_16_bits_of_windows_on_arm64() {
+    if !tools("half between the importer and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let abi = c_tests().join("abi");
+    let checks = both_ways(&abi.join("half.c"), 500) + both_ways(&abi.join("half_values.c"), 20);
+    eprintln!("{checks} checks of half, each in both directions at -O0 and -O2");
 }
 
 /// Vectors of 8 bytes in `d` registers and homogeneous aggregates of

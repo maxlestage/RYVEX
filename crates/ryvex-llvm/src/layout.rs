@@ -318,8 +318,46 @@ impl<'m> Layout<'m> {
     /// The scalar elements of a value of the type, in order.
     pub fn leaves(&self, ty: &Ty) -> Result<Vec<Leaf>, Error> {
         let mut out = vec![];
-        self.add_leaves(ty, 0, &mut out)?;
+        self.add_leaves(ty, 0, false, &mut out)?;
         Ok(out)
+    }
+
+    /// The leaves of a value that crosses a call: those of [`Layout::leaves`],
+    /// but a `half` alone or in an aggregate, which travels in the low half
+    /// of the register of a `float`, is an `f32` of 16 bits
+    /// ([`crate::half`]). In a vector it stays what it is in memory. An error
+    /// where RYVEX does not know the register: clang has no `_Float16` there,
+    /// or not in that half; or a vector that does not fill a register, or
+    /// more than one, which LLVM cuts in its own way for each target.
+    pub fn crossing(&self, ty: &Ty) -> Result<Vec<Leaf>, Error> {
+        use crate::abi::Abi;
+        if matches!(self.abi, Abi::Elfv2 | Abi::N64 | Abi::V9 | Abi::S390x) && self.floated(ty)?.is_some() {
+            return Err(Error::new(
+                0,
+                format!("a value of type {} in a call is not supported on this target", show(ty)),
+            ));
+        }
+        let mut out = vec![];
+        self.add_leaves(ty, 0, true, &mut out)?;
+        Ok(out)
+    }
+
+    /// The type with a `float` for each `half` in it, `None` when it has
+    /// none: the leaves of both correspond one to one.
+    pub fn floated(&self, ty: &Ty) -> Result<Option<Ty>, Error> {
+        let of = |e: &Ty| Ok::<_, Error>(self.floated(e)?.map(Box::new));
+        Ok(match self.resolve(ty)? {
+            Ty::Half => Some(Ty::Float),
+            Ty::Array(n, e) => of(e)?.map(|e| Ty::Array(*n, e)),
+            Ty::Vector(n, e) => of(e)?.map(|e| Ty::Vector(*n, e)),
+            Ty::Struct(fields, packed) => {
+                let of: Vec<Option<Ty>> = fields.iter().map(|f| self.floated(f)).collect::<Result<_, _>>()?;
+                let any = of.iter().any(|f| f.is_some());
+                let of = of.into_iter().zip(fields).map(|(f, was)| f.unwrap_or_else(|| was.clone())).collect();
+                any.then_some(Ty::Struct(of, *packed))
+            }
+            _ => None,
+        })
     }
 
     /// The order in which the leaves of a value cross a call: that of their
@@ -333,7 +371,7 @@ impl<'m> Layout<'m> {
         order
     }
 
-    fn add_leaves(&self, ty: &Ty, base: u64, out: &mut Vec<Leaf>) -> Result<(), Error> {
+    fn add_leaves(&self, ty: &Ty, base: u64, call: bool, out: &mut Vec<Leaf>) -> Result<(), Error> {
         if out.len() > MAX_LEAVES {
             return Err(Error::new(0, format!("a value with more than {MAX_LEAVES} scalars")));
         }
@@ -360,28 +398,45 @@ impl<'m> Layout<'m> {
                     out.push(Leaf { ty: container(bits), bits, offset: base + offset });
                 }
             }
+            // Its bits, as those of an integer.
+            Ty::Half => out.push(Leaf { ty: if call { Type::F32 } else { Type::I16 }, bits: 16, offset: base }),
             Ty::Float => out.push(Leaf { ty: Type::F32, bits: 0, offset: base }),
             Ty::Double => out.push(Leaf { ty: Type::F64, bits: 0, offset: base }),
             Ty::Ptr => out.push(Leaf { ty: Type::Ptr, bits: 0, offset: base }),
             Ty::Struct(fields, packed) => {
                 let (offsets, _) = self.offsets(fields, *packed)?;
                 for (f, o) in fields.iter().zip(offsets) {
-                    self.add_leaves(f, base + o, out)?;
+                    self.add_leaves(f, base + o, call, out)?;
                 }
             }
             // The bits of the significand, then those of the sign and the
             // exponent.
-            Ty::X86Fp80 if self.x87 => self.add_leaves(&Ty::Int(80), base, out)?,
+            Ty::X86Fp80 if self.x87 => self.add_leaves(&Ty::Int(80), base, call, out)?,
             t @ Ty::Vector(_, e) if *self.resolve(e)? == Ty::X86Fp80 => {
                 return Err(Error::new(0, format!("values of type {} are not supported", show(t))));
             }
-            Ty::Array(n, e) | Ty::Vector(n, e) => {
+            t @ (Ty::Array(n, e) | Ty::Vector(n, e)) => {
+                if call && matches!(t, Ty::Vector(..)) && *self.resolve(e)? == Ty::Half {
+                    use crate::abi::Abi;
+                    let known = match self.abi {
+                        Abi::SysV => matches!(n, 1..=4 | 8),
+                        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => matches!(n, 4 | 8),
+                        _ => false,
+                    };
+                    if !known {
+                        return Err(Error::new(
+                            0,
+                            format!("a value of type {} in a call is not supported on this target", show(t)),
+                        ));
+                    }
+                }
+                let call = call && matches!(t, Ty::Array(..));
                 if *n as usize > MAX_LEAVES {
                     return Err(Error::new(0, format!("a value with more than {MAX_LEAVES} scalars")));
                 }
                 let size = self.size(e)?;
                 for i in 0..*n {
-                    self.add_leaves(e, base + i * size, out)?;
+                    self.add_leaves(e, base + i * size, call, out)?;
                 }
             }
             t => {

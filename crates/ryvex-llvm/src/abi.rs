@@ -239,7 +239,8 @@ pub enum Pass {
     /// `byval(T)` where the convention passes the address of a copy of the
     /// `size` bytes, aligned to `align`.
     Copy { size: u64, align: u64 },
-    /// A variadic float passed in an integer register (RISC-V).
+    /// A variadic float passed in an integer register (RISC-V); a `half`
+    /// as an `i16`.
     FloatAsInt(Type),
     /// A variadic value passed as the 8-byte words of its `size` bytes of
     /// memory; with `stack`, they must go to the stack.
@@ -276,9 +277,9 @@ pub enum Pass {
     /// integers of their bits (a variable argument of RISC-V 32, any
     /// argument of a function with variable arguments of ARMv7).
     Bits(Vec<Type>),
-    /// x86-64 System V: a `<2 x float>`, in one register of SSE, as the
-    /// `f64` of the bits of its two floats, the first in the low half (see
-    /// [`float_pairs`]).
+    /// x86-64 System V: a `<2 x float>`, or a vector of 1 to 4 `half`s, in
+    /// one register of SSE, as the `f64` of its bits, the first float in the
+    /// low half (see [`float_pairs`]).
     FloatPair,
     /// Windows on x86-64: a vector of SSE (see [`xmm_parts`]), its `parts`
     /// pieces of 16 bytes each in a copy aligned to 16 that the caller
@@ -344,14 +345,16 @@ impl Pass {
     }
 }
 
-/// x86-64 System V: the offsets of the `<2 x float>` in a value of type
-/// `ty`. The backend of LLVM passes and returns such a vector in one
+/// x86-64 System V: the `<2 x float>` in a value of type `ty`, the offset
+/// and the number of floats of each. The backend of LLVM passes and returns such a vector in one
 /// register of SSE, its first float in the low half, and that is how clang
 /// writes an eightbyte of a structure that holds two floats: `<2 x float>`
 /// alone, `{ <2 x float>, double }`, `{ double, <2 x float> }`,
-/// `{ <2 x float>, <2 x float> }`, `{ <2 x float>, float }`... Empty for
-/// the other conventions, where it is two floats.
-pub fn float_pairs(lay: &Layout, ty: &Ty) -> Result<Vec<u64>, Error> {
+/// `{ <2 x float>, <2 x float> }`, `{ <2 x float>, float }`... So are its
+/// eightbytes of floats of 16 bits: `<2 x half>`, `<4 x half>` (with a
+/// `float` in them too), of which LLVM makes a vector of 8 `half`s in the
+/// same register. Empty for the other conventions, where they are floats.
+pub fn float_pairs(lay: &Layout, ty: &Ty) -> Result<Vec<(u64, usize)>, Error> {
     let mut out = vec![];
     if lay.abi == Abi::SysV {
         add_float_pairs(lay, ty, 0, &mut out)?;
@@ -359,9 +362,10 @@ pub fn float_pairs(lay: &Layout, ty: &Ty) -> Result<Vec<u64>, Error> {
     Ok(out)
 }
 
-fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<u64>) -> Result<(), Error> {
+fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<(u64, usize)>) -> Result<(), Error> {
     match lay.resolve(ty)? {
-        Ty::Vector(2, e) if *lay.resolve(e)? == Ty::Float => out.push(base),
+        Ty::Vector(2, e) if *lay.resolve(e)? == Ty::Float => out.push((base, 2)),
+        Ty::Vector(n @ 1..=4, e) if *lay.resolve(e)? == Ty::Half => out.push((base, *n as usize)),
         Ty::Struct(fields, packed) => {
             let (offsets, _) = lay.offsets(fields, *packed)?;
             for (f, o) in fields.iter().zip(offsets) {
@@ -380,19 +384,35 @@ fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<u64>) -> Resu
 }
 
 /// The values a result of type `ty` crosses a call as, on x86-64 System
-/// V: for each, the indices of the leaves it holds, one, or the two floats
-/// of a `<2 x float>` ([`float_pairs`]) in one `f64`.
-pub fn sse_values(lay: &Layout, ty: &Ty) -> Result<Vec<Vec<usize>>, Error> {
+/// V: for each, the indices of the leaves it holds, one, or the floats of a
+/// vector of [`float_pairs`], and its type, `f64` for such a vector.
+pub fn sse_values(lay: &Layout, ty: &Ty) -> Result<Vec<(Vec<usize>, Type)>, Error> {
     let pairs = float_pairs(lay, ty)?;
-    let leaves = lay.leaves(ty)?;
+    let leaves = lay.crossing(ty)?;
     let mut out = vec![];
     let mut i = 0;
     while i < leaves.len() {
-        let paired = leaves[i].ty == Type::F32 && pairs.contains(&leaves[i].offset) && i + 1 < leaves.len();
-        out.push(if paired { vec![i, i + 1] } else { vec![i] });
-        i += 1 + paired as usize;
+        match pairs.iter().find(|p| p.0 == leaves[i].offset) {
+            Some(&(_, n)) => {
+                out.push(((i..i + n).collect(), Type::F64));
+                i += n;
+            }
+            None => {
+                out.push((vec![i], leaves[i].ty));
+                i += 1;
+            }
+        }
     }
     Ok(out)
+}
+
+/// A vector of `half`s as the integers of their bits, the form its elements
+/// have here: it crosses a call as a vector of `i16` does.
+fn halves_as_integers(lay: &Layout, ty: &Ty) -> Option<Ty> {
+    match lay.resolve(ty) {
+        Ok(Ty::Vector(n, e)) if matches!(lay.resolve(e), Ok(Ty::Half)) => Some(Ty::Vector(*n, Box::new(Ty::Int(16)))),
+        _ => None,
+    }
 }
 
 /// A vector type of LLVM of integers of 8 to 64 bits or of floats: the
@@ -484,6 +504,8 @@ pub fn neon(lay: &Layout, ty: &Ty) -> Option<Vec<Neon>> {
     fn members(lay: &Layout, ty: &Ty, out: &mut Vec<Neon>) -> Option<()> {
         match lay.resolve(ty).ok()? {
             Ty::Vector(..) => {
+                let integers = halves_as_integers(lay, ty);
+                let ty = integers.as_ref().unwrap_or(ty);
                 let member = match vector16(lay, ty) {
                     Some(vt) => Neon { vt, n: vt.lane()?.count() as usize, short: false },
                     None => vector8(lay, ty).map(|(vt, n)| Neon { vt, n, short: true })?,
@@ -530,6 +552,8 @@ pub fn whole(lay: &Layout, ty: &Ty) -> Option<Type> {
     if !matches!(lay.abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64) {
         return None;
     }
+    let integers = halves_as_integers(lay, ty);
+    let ty = integers.as_ref().unwrap_or(ty);
     let ymm = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
     vector16(lay, ty).or_else(|| ymm.then(|| vector32(lay, ty)).flatten())
 }
@@ -598,7 +622,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     // address of a copy, which its backend makes) and on AArch64 Linux.
     let vector = match variadic {
         None => whole(lay, ty),
-        Some(_) if matches!(abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64) => vector16(lay, ty),
+        Some(_) if matches!(abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64) => whole(lay, ty).filter(|t| t.bytes() == 16),
         Some(_) => None,
     };
     if let Some(t) = vector {
@@ -636,10 +660,14 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
             format!("an argument of type {} (an aggregate with a <2 x float> in it) is not supported", show(ty)),
         ));
     }
-    let leaves = lay.leaves(ty)?;
+    let leaves = lay.crossing(ty)?;
     if let Some(told) = variadic {
         let floats = leaves.iter().any(|l| l.ty.is_float());
         if abi == Abi::Apple64 {
+            // clang makes a `double` of one.
+            if leaves.iter().any(is_half_float) {
+                return Err(Error::new(0, "a half as a variable argument is not supported (Apple Silicon)"));
+            }
             let stack = !told;
             return Ok(match leaves.as_slice() {
                 [l] if l.ty.is_float() => Pass::Slot { ty: Type::F64, stack },
@@ -650,7 +678,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         }
         if abi.variable_floats_as_ints() && floats {
             return Ok(match leaves.as_slice() {
-                [l] => Pass::FloatAsInt(l.ty),
+                [l] => Pass::FloatAsInt(if is_half_float(l) { Type::I16 } else { l.ty }),
                 // The RISC-V front-ends never write such an argument.
                 _ if abi == Abi::Lp64d => Pass::Leaves(leaves),
                 // LLVM passes a vector of floats in a float register, which
@@ -812,6 +840,9 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
                 forced |= taken[kind] < 8;
                 landed.push(*p);
             }
+        }
+        if !landed.is_empty() && apple && matches!(pass, Pass::Leaves(l) if l.iter().any(is_half_float)) {
+            return Err(Error::new(0, "a half on the stack as an argument is not supported (Apple Silicon)"));
         }
         if !landed.is_empty()
             && apple
@@ -1206,8 +1237,11 @@ pub enum RetForm {
     /// are d0), the last one alone as a `float`.
     FloatPairs,
     /// x86-64 System V: a value with a `<2 x float>` in it, whose two
-    /// floats are one `f64` of their bits (see [`sse_values`]).
+    /// floats are one `f64` of their bits, or a vector of 1 to 4 `half`s
+    /// (see [`sse_values`]).
     FloatVectors,
+    /// i686: a `half`, in the low half of xmm0.
+    HalfXmm,
     /// Windows on x86-64: a vector, whole in xmm0 (16 bytes at most), or
     /// in xmm0 and xmm1 (32 bytes): see [`xmm_parts`]. The results are the
     /// `f64` of the bits of its quadwords, two for each register, the low
@@ -1359,7 +1393,12 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
             return Err(Error::new(0, format!("a result of type {} is not supported on Windows", show(resolved))));
         }
     }
-    let leaves = lay.leaves(ty)?;
+    let leaves = lay.crossing(ty)?;
+    // i686: in xmm0, the second result of the IR there, where a float alone
+    // is in st0.
+    if form == Some(RetForm::HalfXmm) {
+        return Ok((Some(Type::I32), vec![Type::F32]));
+    }
     if form == Some(RetForm::Bits) {
         let mut types = leaves.iter().map(|l| bits_of(l.ty));
         let first = types.next();
@@ -1372,8 +1411,7 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
         return Ok((first, types.collect()));
     }
     if form == Some(RetForm::FloatVectors) {
-        let types: Vec<Type> =
-            sse_values(lay, ty)?.iter().map(|v| if v.len() == 2 { Type::F64 } else { leaves[v[0]].ty }).collect();
+        let types: Vec<Type> = sse_values(lay, ty)?.iter().map(|v| v.1).collect();
         let ints = types.iter().filter(|t| !t.is_float()).count();
         if ints > 2 || types.len() - ints > 2 {
             return Err(Error::new(0, "a result of more scalars than result registers".to_string()));
@@ -1440,6 +1478,11 @@ fn mixed_doubleword(what: &str) -> Error {
              `struct {{ float f; int i; }}` from a `float` and its padding"
         ),
     )
+}
+
+/// Whether a leaf that crosses a call is a `half` ([`Layout::crossing`]).
+pub fn is_half_float(l: &Leaf) -> bool {
+    l.ty == Type::F32 && l.bits == 16
 }
 
 /// Whether a scalar takes half a doubleword: an `i32` or a `float`.

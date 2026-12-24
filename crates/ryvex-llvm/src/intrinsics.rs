@@ -18,7 +18,7 @@
 //! library, which the system linker adds (`-lm`).
 
 use crate::Error;
-use crate::abi::Abi;
+use crate::abi::{self, Abi};
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Late, Sc, native};
@@ -322,6 +322,9 @@ impl Fx<'_, '_> {
         if self.is_fp80(ty) || self.is_fp80(ret) {
             return self.x87_intrinsic(name, ret, args);
         }
+        if let Some(r) = self.half_intrinsic(name, ret, args)? {
+            return Ok(r);
+        }
         const ON_I128: [&str; 20] = [
             "abs",
             "fshl",
@@ -425,7 +428,7 @@ impl Fx<'_, '_> {
                 let mut out = vec![];
                 for (i, v) in x.into_iter().enumerate() {
                     let t = self.ty(v);
-                    let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
+                    let it = abi::bits_of(t);
                     let sign = 1u64 << (it.bits() - 1);
                     if let Some(y) = &y {
                         out.push(self.copysign(v, y[i]));
@@ -789,6 +792,12 @@ impl Fx<'_, '_> {
     /// `llvm.maxnum` (`max`) or `llvm.minnum` of two floats (see
     /// [`Fx::intrinsic`]).
     pub(crate) fn minmax(&mut self, max: bool, x: Value, y: Value) -> Value {
+        // Two `half`s, by their bits.
+        if self.ty(x) == Type::I16 {
+            let (x, y) = (self.widened_half(x), self.widened_half(y));
+            let r = self.minmax(max, x, y);
+            return self.rounded_half(r);
+        }
         let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, y, x);
         let m = self.select(c, y, x);
         let nan = self.fcmp(FCond::Ne, x, x);
@@ -798,6 +807,11 @@ impl Fx<'_, '_> {
     /// `llvm.maximum` (`max`) or `llvm.minimum` of two floats: a NaN when
     /// one is, and of two zeros -0 the smaller.
     pub(crate) fn minimum(&mut self, max: bool, x: Value, y: Value) -> Value {
+        if self.ty(x) == Type::I16 {
+            let (x, y) = (self.widened_half(x), self.widened_half(y));
+            let r = self.minimum(max, x, y);
+            return self.rounded_half(r);
+        }
         let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, x, y);
         // `y` when it is a NaN.
         let m = self.select(c, x, y);
@@ -811,7 +825,7 @@ impl Fx<'_, '_> {
     /// zeros of different signs -0 (+0).
     fn order_zeros(&mut self, max: bool, x: Value, y: Value, m: Value) -> Value {
         let t = self.ty(x);
-        let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
+        let it = abi::bits_of(t);
         let (bx, by) = (self.cast(CastOp::Bitcast, x, it), self.cast(CastOp::Bitcast, y, it));
         let both = self.bin(if max { BinOp::And } else { BinOp::Or }, bx, by);
         let both = self.cast(CastOp::Bitcast, both, t);
@@ -822,7 +836,7 @@ impl Fx<'_, '_> {
     /// The magnitude of `x` with the sign of `y`, from their bits.
     fn copysign(&mut self, x: Value, y: Value) -> Value {
         let t = self.ty(x);
-        let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
+        let it = abi::bits_of(t);
         let sign = 1u64 << (it.bits() - 1);
         let bits = self.cast(CastOp::Bitcast, x, it);
         let magnitude = self.bin_k(BinOp::And, bits, !sign & it.mask());
@@ -839,10 +853,11 @@ impl Fx<'_, '_> {
     /// comparison of floats, which a signaling NaN would disturb.
     fn fpclass(&mut self, v: Value, mask: u32) -> Value {
         let t = self.ty(v);
-        let (it, inf, quiet, least_normal) = if t == Type::F32 {
-            (Type::I32, 0x7f80_0000u64, 0x0040_0000u64, 0x0080_0000u64)
-        } else {
-            (Type::I64, 0x7ff0u64 << 48, 1u64 << 51, 1u64 << 52)
+        let (it, inf, quiet, least_normal) = match t {
+            // The bits of a `half`.
+            Type::I16 => (Type::I16, 0x7c00u64, 0x0200u64, 0x0400u64),
+            Type::F32 => (Type::I32, 0x7f80_0000, 0x0040_0000, 0x0080_0000),
+            _ => (Type::I64, 0x7ff0 << 48, 1 << 51, 1 << 52),
         };
         let sign = 1u64 << (it.bits() - 1);
         let bits = self.cast(CastOp::Bitcast, v, it);

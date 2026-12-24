@@ -242,6 +242,20 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
     })
 }
 
+/// The bits of a constant of type `half`: written in hexadecimal (`0xH3C00`,
+/// or `f0x3C00` since LLVM 22), or a decimal number, which it holds exactly.
+pub fn half_bits(c: &Const) -> Option<u16> {
+    match c {
+        Const::OtherFloat(s) => {
+            let digits = s.strip_prefix("0xH").or_else(|| s.strip_prefix("f0x"))?;
+            u16::from_str_radix(digits, 16).ok()
+        }
+        Const::Float(x) => Some(ryvex_codegen::half::from_f64(*x)),
+        Const::Int(x) => Some(ryvex_codegen::half::from_f64(*x as f64)),
+        _ => None,
+    }
+}
+
 /// Writes constant `c` of type `ty` at `at` in `bytes`, the bytes of the
 /// object named `own`.
 #[allow(clippy::too_many_arguments)]
@@ -317,6 +331,11 @@ pub fn write(
                 return Ok(());
             }
             return Err(Error::new(0, "splat of a type that is not a vector"));
+        }
+        Const::Int(_) | Const::Float(_) | Const::OtherFloat(_) if *rty == Ty::Half => {
+            let bits = half_bits(c).ok_or_else(|| Error::new(0, format!("a half written {c:?}")))?;
+            lay.order.write(bits.into(), &mut bytes[at..at + 2]);
+            return Ok(());
         }
         Const::Float(x) => {
             match rty {

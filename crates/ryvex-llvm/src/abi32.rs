@@ -66,6 +66,11 @@ fn refused(lay: &Layout, ty: &Ty) -> Result<(), Error> {
     if matches!(t, Ty::Vector(..)) {
         return err(format!("a vector argument or result ({}) on a target of 32 bits is not supported", show(t)));
     }
+    // clang gives a structure of `half`s as integers there, and RISC-V 32 as
+    // its two scalars.
+    if lay.abi != Abi::Ilp32d && matches!(t, Ty::Struct(..) | Ty::Array(..)) && lay.floated(t)?.is_some() {
+        return err(format!("an aggregate with a half as an argument or a result ({}) is not supported", show(t)));
+    }
     if lay.leaves(t)?.iter().any(|l| l.bits > 64) {
         return err(format!(
             "an integer of more than 64 bits as an argument or a result ({}) on a target of 32 bits is not supported",
@@ -100,7 +105,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variable: bool, base: boo
     {
         return Ok(Pass::Widened { signed: attrs.signext, bits: *b, to });
     }
-    let leaves = lay.leaves(ty)?;
+    let leaves = lay.crossing(ty)?;
     let as_bits = match abi {
         Abi::Ilp32d => variable,
         Abi::AapcsVfp | Abi::AapcsSoftfp => base,
@@ -130,10 +135,13 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
     {
         return Ok(Some(RetForm::Widened { signed: attrs.signext, bits: *b, to }));
     }
+    if lay.abi == Abi::I386 && *t == Ty::Half {
+        return Ok(Some(RetForm::HalfXmm));
+    }
     if !matches!(lay.abi, Abi::AapcsVfp | Abi::AapcsSoftfp) {
         return Ok(None);
     }
-    let leaves = lay.leaves(t)?;
+    let leaves = lay.crossing(t)?;
     if base {
         return Ok(leaves.iter().any(|l| l.ty.is_float()).then_some(RetForm::Bits));
     }

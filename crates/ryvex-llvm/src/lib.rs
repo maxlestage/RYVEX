@@ -175,6 +175,7 @@ mod consts;
 mod contract;
 mod freeze;
 mod funclets;
+mod half;
 mod intrinsics;
 mod labels;
 mod lexer;

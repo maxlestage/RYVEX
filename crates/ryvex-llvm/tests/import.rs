@@ -2529,3 +2529,181 @@ fn what_is_nested_too_deep_is_refused() {
     let list = "%t = type { ptr, i32 }\n@a = global %t { ptr @a, i32 1 }\n".to_owned() + main;
     assert_eq!(run(&list).1, 7);
 }
+
+/// What a function of two `half`s gives, both read from memory so that the
+/// importer cannot know them: `body` computes `%r` from `%a` and `%b`.
+fn half(a: u16, b: u16, declares: &str, body: &str) -> u16 {
+    let text = format!(
+        "@a = global i16 {a}\n@b = global i16 {b}\n{declares}\ndefine i32 @main() {{\n  \
+         %a = load volatile half, ptr @a\n  %b = load volatile half, ptr @b\n  {body}\n  \
+         %bits = bitcast half %r to i16\n  %w = zext i16 %bits to i32\n  ret i32 %w\n}}\n"
+    );
+    value(&text) as u16
+}
+
+/// `half`: its constants in their three forms, arithmetic rounded to 16
+/// bits after each operation, comparisons, conversions rounded once, and
+/// what is done on the bits alone.
+#[test]
+fn floats_of_16_bits() {
+    let op = |a, b, op: &str| half(a, b, "", &format!("%r = {op}"));
+    // 1, 2, 1 / 3, the largest, the smallest.
+    assert_eq!(op(0x3c00, 0x4000, "fadd half %a, %b"), 0x4200);
+    assert_eq!(op(0x3c00, 0x4200, "fdiv half %a, %b"), 0x3555);
+    assert_eq!(op(0x7bff, 0x4000, "fmul half %a, %b"), 0x7c00);
+    assert_eq!(op(0x7bff, 0x5000, "fadd half %a, %b"), 0x7c00);
+    assert_eq!(op(0x7bff, 0x4bff, "fadd half %a, %b"), 0x7bff);
+    assert_eq!(op(0x0001, 0x3800, "fmul half %a, %b"), 0);
+    assert_eq!(op(0x0003, 0x3800, "fmul half %a, %b"), 2);
+    // 5 % 3, by the `fmodf` of the C library, here one for this alone.
+    let fmodf = "define float @fmodf(float %x, float %y) {\n  %z = fsub float %x, %y\n  ret float %z\n}";
+    assert_eq!(half(0x4500, 0x4200, fmodf, "%r = frem half %a, %b"), 0x4000);
+    assert_eq!(op(0x3c00, 0x3c00, "fsub half %a, %b"), 0);
+    // A signaling NaN is left as it is by what only changes the sign.
+    assert_eq!(op(0x7d01, 0, "fneg half %a"), 0xfd01);
+    assert_eq!(op(0x4000, 0, "fadd half %a, 0xH3C00"), 0x4200);
+    assert_eq!(op(0x4000, 0, "fadd half %a, f0x3C00"), 0x4200);
+    assert_eq!(op(0x4000, 0, "fadd half %a, 1.0"), 0x4200);
+    assert_eq!(op(0x4000, 0, "fadd half %a, 1.500000e+00"), 0x4300);
+    let to = |a, b, body: &str| half(a, b, "", body);
+    // -0 and 0 are equal, a NaN is not itself.
+    let equal = "%c = fcmp oeq half %a, %b\n  %r = select i1 %c, half 0xH0001, half 0xH0002";
+    assert_eq!([(0x8000, 0), (0x7e00, 0x7e00), (0x3c01, 0x3c00)].map(|(a, b)| to(a, b, equal)), [1, 2, 2]);
+    let less = "%c = fcmp olt half %a, %b\n  %r = select i1 %c, half 0xH0001, half 0xH0002";
+    assert_eq!([(0xc000, 0x3c00), (0x3c00, 0xc000), (0xc000, 0xbc00)].map(|(a, b)| to(a, b, less)), [1, 2, 1]);
+    // 2049 / 2048 + 2^-40: through a `float` it would be a tie, rounded to
+    // the even one.
+    let once = "%d = fpext half %a to double\n  %e = fadd double %d, 0x3F50040000000000\n  \
+                %f = fadd double %e, 0x3D70000000000000\n  %r = fptrunc double %f to half";
+    assert_eq!(to(0x3c00, 0, once), 0x3c01);
+    assert_eq!(to(0xc500, 0, "%i = fptosi half %a to i32\n  %r = sitofp i32 %i to half"), 0xc500);
+    assert_eq!(to(0x7bff, 0, "%i = fptoui half %a to i64\n  %r = uitofp i64 %i to half"), 0x7bff);
+    let integer = |n: &str| {
+        to(
+            0,
+            0,
+            &format!(
+                "%i = bitcast half %a to i16\n  %w = zext i16 %i to i32\n  \
+                                               %n = add i32 %w, {n}\n  %r = sitofp i32 %n to half"
+            ),
+        )
+    };
+    // The integers around the ties of 2049, 2051 and 65520.
+    assert_eq!(
+        ["2049", "2050", "2051", "65519", "65520", "-65520"].map(integer),
+        [0x6800, 0x6801, 0x6802, 0x7bff, 0x7c00, 0xfc00]
+    );
+    // In aggregates and in vectors.
+    let pair = "%s = insertvalue { half, i8, half } undef, half %a, 2\n  %r = extractvalue { half, i8, half } %s, 2";
+    assert_eq!(to(0x1234, 0, pair), 0x1234);
+    let vector = "%v = insertelement <4 x half> <half 0xH3C00, half 2.0, half 0xH4200, half 0xH4400>, half %a, i32 3\n  \
+                  %w = fadd <4 x half> %v, splat (half 0xH3C00)\n  %n = fneg <4 x half> %w\n  \
+                  %d = fpext <4 x half> %n to <4 x double>\n  %h = fptrunc <4 x double> %d to <4 x half>\n  \
+                  %x = extractelement <4 x half> %h, i32 1\n  %y = extractelement <4 x half> %h, i32 3\n  \
+                  %r = fmul half %x, %y";
+    assert_eq!(to(0x4400, 0, vector), 0x4b80);
+}
+
+/// The intrinsics of `half`: those of its bits, a fused multiplication and
+/// addition rounded once, and the others as they are for `float`.
+#[test]
+fn intrinsics_of_floats_of_16_bits() {
+    let one = |name: &str, a| {
+        let declare = format!("declare half @llvm.{name}.f16(half)");
+        half(a, 0, &declare, &format!("%r = call half @llvm.{name}.f16(half %a)"))
+    };
+    let two = |name: &str, a, b| {
+        let declare = format!("declare half @llvm.{name}.f16(half, half)");
+        half(a, b, &declare, &format!("%r = call half @llvm.{name}.f16(half %a, half %b)"))
+    };
+    assert_eq!(one("fabs", 0xfd01), 0x7d01);
+    assert_eq!(one("floor", 0xc100), 0xc200);
+    assert_eq!(one("ceil", 0xc100), 0xc000);
+    assert_eq!(one("trunc", 0xc100), 0xc000);
+    assert_eq!(one("roundeven", 0x4100), 0x4000);
+    assert_eq!(two("copysign", 0x3c00, 0xfe00), 0xbc00);
+    assert_eq!(two("maxnum", 0x3c00, 0x7e00), 0x3c00);
+    assert_eq!(two("minnum", 0x3c00, 0xc000), 0xc000);
+    assert_eq!(two("maximum", 0x8000, 0x0000), 0x0000);
+    // 1.0009765625^2 = 1 + 2^-9 + 2^-20: less what it is rounded to.
+    let three = |name: &str| {
+        let declare = format!("declare half @llvm.{name}.f16(half, half, half)");
+        half(0x3c01, 0xbc02, &declare, &format!("%r = call half @llvm.{name}.f16(half %a, half %a, half %b)"))
+    };
+    assert_eq!((three("fma"), three("fmuladd")), (0x0010, 0));
+    let class = |a, mask| {
+        let body = format!(
+            "%c = call i1 @llvm.is.fpclass.f16(half %a, i32 {mask})\n  \
+                            %r = select i1 %c, half 0xH0001, half 0xH0000"
+        );
+        half(a, 0, "declare i1 @llvm.is.fpclass.f16(half, i32)", &body)
+    };
+    // Signaling, quiet, -infinity, a positive denormal, a normal number.
+    let values = [0x7d01, 0x7e00, 0xfc00, 0x0001, 0x3c00];
+    for (i, mask) in [1, 2, 4, 128, 256].into_iter().enumerate() {
+        for (j, a) in values.into_iter().enumerate() {
+            assert_eq!(class(a, mask), (i == j) as u16, "{a:x} {mask}");
+        }
+    }
+    let sum = "%v = insertelement <4 x half> splat (half 0xH3C00), half %a, i32 2\n  \
+               %r = call half @llvm.vector.reduce.fadd.v4f16(half 0xH8000, <4 x half> %v)";
+    // 1 + 1 + 2048 is 2050, and one more 2051, which is a tie.
+    assert_eq!(half(0x6800, 0, "declare half @llvm.vector.reduce.fadd.v4f16(half, <4 x half>)", sum), 0x6802);
+    let old = "%f = fpext half %a to double\n  %i = call i16 @llvm.convert.to.fp16.f64(double %f)\n  \
+               %g = call float @llvm.convert.from.fp16.f32(i16 %i)\n  %r = fptrunc float %g to half";
+    let declares = "declare i16 @llvm.convert.to.fp16.f64(double)\ndeclare float @llvm.convert.from.fp16.f32(i16)";
+    assert_eq!(half(0x3c01, 0, declares, old), 0x3c01);
+}
+
+/// Where RYVEX does not know how a `half` is passed as LLVM does.
+#[test]
+fn halves_that_are_refused() {
+    let error = |triple: &str, arch, text: &str| {
+        let text = format!("target triple = \"{triple}\"\n{text}\n");
+        ryvex_llvm::import(&text, arch).err().map(|e| e.message).unwrap_or_default()
+    };
+    let identity = "define half @f(half %x) {\n  ret half %x\n}";
+    for (triple, arch) in [
+        ("s390x-unknown-linux-gnu", Arch::S390x),
+        ("powerpc64le-unknown-linux-gnu", Arch::Ppc64le),
+        ("sparc64-unknown-linux-gnu", Arch::Sparc64),
+        ("mips64el-unknown-linux-gnuabi64", Arch::Mips64el),
+    ] {
+        let e = error(triple, arch, identity);
+        assert!(e.contains("half"), "{triple}: {e:?}");
+    }
+    for (triple, arch) in [("i686-unknown-linux-gnu", Arch::I686), ("armv7-unknown-linux-gnueabihf", Arch::Armv7)] {
+        assert_eq!(error(triple, arch, identity), "", "{triple}");
+        let e = error(triple, arch, "define void @f({ half, half } %x) {\n  ret void\n}");
+        assert!(e.contains("half"), "{triple}: {e:?}");
+    }
+    let x64 = "x86_64-unknown-linux-gnu";
+    // The vectors that LLVM cuts in pieces.
+    let vector = |n: usize| format!("define <{n} x half> @f(<{n} x half> %x) {{\n  ret <{n} x half> %x\n}}");
+    for (triple, arch, known) in [
+        (x64, Arch::X86_64, &[1, 2, 3, 4, 8][..]),
+        ("aarch64-unknown-linux-gnu", Arch::Aarch64, &[4, 8]),
+        ("riscv64-unknown-linux-gnu", Arch::Riscv64, &[]),
+        ("loongarch64-unknown-linux-gnu", Arch::Loongarch64, &[]),
+    ] {
+        for n in 1..=16 {
+            assert_eq!(error(triple, arch, &vector(n)).contains("half"), !known.contains(&n), "{triple}: {n}");
+        }
+    }
+    // clang makes a `double` of a variable one, and gives 2 bytes of the stack
+    // to one past the registers.
+    let mac = ryvex_codegen::Target::new(Arch::Aarch64, ryvex_codegen::Os::Macos);
+    let stack = "declare void @g([8 x double], half)\ndefine void @f(half %x) {\n  \
+                 call void @g([8 x double] zeroinitializer, half %x)\n  ret void\n}\n";
+    for text in
+        ["declare void @g(...)\ndefine void @f(half %x) {\n  call void (...) @g(half %x)\n  ret void\n}\n", stack]
+    {
+        let text = format!("target triple = \"arm64-apple-macosx14.0.0\"\n{text}");
+        let e = ryvex_llvm::import_for(&text, mac).map(|_| ()).expect_err("refused").message;
+        assert!(e.contains("half") && e.contains("Apple"), "{e:?}");
+    }
+    let e = error(x64, Arch::X86_64, "define bfloat @f(bfloat %x) {\n  ret bfloat %x\n}");
+    assert!(e.contains("bfloat"), "{e:?}");
+    let e = error(x64, Arch::X86_64, "define swiftcc half @f(half %x) {\n  ret half %x\n}");
+    assert!(e.contains("half"), "{e:?}");
+}

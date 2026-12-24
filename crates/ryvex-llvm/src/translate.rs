@@ -78,6 +78,9 @@ fn swift_results(lay: &Layout, ty: &Ty) -> Result<Vec<Type>, Error> {
     if *ty == Ty::Void {
         return Ok(vec![]);
     }
+    if lay.floated(ty)?.is_some() {
+        return err("a result with a half in the Swift convention is not supported");
+    }
     let types: Vec<Type> = lay.leaves(ty)?.iter().map(|l| l.ty).collect();
     let floats = types.iter().filter(|t| t.is_float()).count();
     if floats > 4 || types.len() - floats > 4 {
@@ -180,6 +183,8 @@ pub struct ModCx<'m> {
     /// Whether a function has an `alloca` of a size known only when the
     /// program runs: the module gets the functions that serve them.
     pub dynamic_allocas: std::cell::Cell<bool>,
+    /// The functions of [`ryvex_codegen::half`] the module calls.
+    pub halves: std::cell::RefCell<std::collections::BTreeSet<ryvex_codegen::half::Helper>>,
     /// Windows: the variables of other libraries (`dllimport`), whose
     /// address is read where the loader writes it (`__imp_name`).
     pub dllimport: std::collections::HashSet<String>,
@@ -516,6 +521,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         external,
         imports: Default::default(),
         dynamic_allocas: Default::default(),
+        halves: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
@@ -654,6 +660,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if !swift {
         leave_definitions_of_others(m, &mut out);
     }
+    out.functions.extend(cx.halves.take().into_iter().map(|h| h.function(false)));
     out.functions.extend(cx.accesses.take().into_values().map(crate::memory::Access::function));
     if cx.dynamic_allocas.get() {
         let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
@@ -1136,6 +1143,8 @@ pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sc {
     Int(u32),
+    /// A float of 16 bits, by its bits (see [`crate::half`]).
+    Half,
     F32,
     F64,
     Ptr,
@@ -1145,6 +1154,7 @@ impl Sc {
     pub fn ty(self) -> Type {
         match self {
             Sc::Int(b) => container(b),
+            Sc::Half => Type::I16,
             Sc::F32 => Type::F32,
             Sc::F64 => Type::F64,
             Sc::Ptr => Type::Ptr,
@@ -1263,6 +1273,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn cast(&mut self, op: CastOp, a: Value, to: Type) -> Value {
+        // The bits of a `half` are an integer already.
+        if op == CastOp::Bitcast && to == Type::I16 && self.ty(a) == to {
+            return a;
+        }
         self.push(Inst::Cast(op, a), Some(to))
     }
 
@@ -1474,6 +1488,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     pub fn scalar(&self, ty: &Ty) -> Result<Sc, Error> {
         Ok(match self.lay().resolve(ty)? {
             Ty::Int(b) if *b <= 64 => Sc::Int(*b),
+            Ty::Half => Sc::Half,
             Ty::Float => Sc::F32,
             Ty::Double => Sc::F64,
             Ty::Ptr => Sc::Ptr,
@@ -1541,6 +1556,10 @@ impl<'a, 'm> Fx<'a, 'm> {
     pub fn constant(&mut self, ty: &Ty, c: &Const) -> Result<Vec<Value>, Error> {
         let rty = self.lay().resolve(ty)?.clone();
         match c {
+            Const::Int(_) | Const::Float(_) | Const::OtherFloat(_) if rty == Ty::Half => {
+                let bits = consts::half_bits(c).ok_or_else(|| Error::new(0, format!("a half written {c:?}")))?;
+                Ok(vec![self.iconst(Type::I16, bits.into())])
+            }
             Const::Int(x) => {
                 if rty == Ty::Int(128) {
                     let lo = self.iconst(Type::I64, *x as u64);
@@ -1687,6 +1706,8 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             let vals = match pass {
                 Pass::Leaves(_) => self.wire_back(&p.ty, mine)?,
+                // A `half`.
+                Pass::FloatAsInt(Type::I16) => vec![self.resize(mine[0], Type::I16)],
                 Pass::Widened { bits, .. } => {
                     let v = self.resize(mine[0], container(*bits));
                     vec![self.canon(v, *bits)]
@@ -1738,9 +1759,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                     for (&v, &t) in mine.iter().zip(types) {
                         vals.push(if t.is_float() { self.cast(CastOp::Bitcast, v, t) } else { v });
                     }
-                    vals
+                    self.halves_received(&p.ty, vals)?
                 }
-                Pass::FloatPair => self.float_halves(mine[0]).to_vec(),
+                Pass::FloatPair => self.sse_elements(&p.ty, mine[0])?,
                 Pass::Whole(_) => self.unpack(mine[0]),
                 Pass::Neon(members) => self.neon_elements(members, &mine),
                 // The caller's copy of each 16 bytes, gathered in one.
@@ -2142,7 +2163,8 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     /// The values of the leaves of a value of type `ty`, in the order they
     /// cross a call ([`Layout::wire`]).
-    fn to_wire(&self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
+    fn wired(&mut self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let vals = self.halves_sent(ty, vals)?;
         if self.lay().order == ByteOrder::Little || vals.len() < 2 {
             return Ok(vals);
         }
@@ -2150,8 +2172,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok(self.lay().wire(&leaves).into_iter().map(|i| vals[i]).collect())
     }
 
-    /// The opposite of [`Fx::to_wire`].
-    fn wire_back(&self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
+    /// The opposite of [`Fx::wired`].
+    fn wire_back(&mut self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let vals = self.halves_received(ty, vals)?;
         if self.lay().order == ByteOrder::Little || vals.len() < 2 {
             return Ok(vals);
         }
@@ -2195,7 +2218,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             llvm::Term::Ret(None) => Term::Ret(self.sret),
             llvm::Term::Ret(Some(v)) => {
                 let vals = self.typed(v)?;
-                let vals = self.to_wire(&v.ty, vals)?;
+                let vals = self.wired(&v.ty, vals)?;
                 let vals = match self.ret_form {
                     Some(RetForm::X87) => {
                         self.x87_return(&vals)?;
@@ -2339,6 +2362,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if self.is_fp80(ty) {
                     return Ok(self.x87_neg(&x));
                 }
+                if self.is_half(ty)? {
+                    return Ok(x.into_iter().map(|v| self.bin_k(BinOp::Xor, v, 0x8000)).collect());
+                }
                 if let Some(r) = self.vector_fneg(ty, &x) {
                     return Ok(r);
                 }
@@ -2355,8 +2381,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if self.is_fp80(ty) {
                     return Ok(vec![self.x87_cmp(cond, &x, &y)?]);
                 }
+                let half = self.is_half(ty)?;
                 let mut out = vec![];
                 for (p, q) in x.into_iter().zip(y) {
+                    let (p, q) = if half { (self.widened_half(p), self.widened_half(q)) } else { (p, q) };
                     out.push(self.fcmp_op(cond, p, q)?);
                 }
                 out
@@ -3040,6 +3068,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             };
             return Ok(self.canon(r, bits));
         }
+        // Done in `float`, and rounded.
+        if sc == Sc::Half {
+            let (x, y) = (self.widened_half(x), self.widened_half(y));
+            let r = self.bin1(op, Sc::F32, x, y)?;
+            return Ok(self.rounded_half(r));
+        }
         let t = sc.ty();
         if !t.is_float() {
             return err(format!("{op} on pointers"));
@@ -3214,6 +3248,9 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub fn convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
+        if op != "bitcast" && (self.is_half(from)? || self.is_half(to)?) {
+            return self.half_convert(op, from, v, to);
+        }
         if op != "bitcast" && (self.is_fp80(from) || self.is_fp80(to)) {
             return self.x87_convert(op, from, v, to);
         }
@@ -3614,12 +3651,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 self.neon_registers(&members, &vals)
             }
             RetForm::FloatVectors => {
+                let vectors = abi::float_pairs(self.lay(), ty)?;
+                let leaves = self.leaves(ty)?;
                 let groups = abi::sse_values(self.lay(), ty)?;
                 groups
                     .iter()
-                    .map(|g| if g.len() == 2 { self.float_pair(&[vals[g[0]], vals[g[1]]]) } else { vals[g[0]] })
+                    .map(|(g, _)| match vectors.iter().any(|v| v.0 == leaves[g[0]].offset) {
+                        true => self.sse_register(&vals[g[0]..g[0] + g.len()]),
+                        false => vals[g[0]],
+                    })
                     .collect()
             }
+            RetForm::HalfXmm => vec![self.iconst(Type::I32, 0), vals[0]],
             RetForm::Xmm { parts } => {
                 let leaves = self.leaves(ty)?;
                 let mut out = vec![];
@@ -3653,7 +3696,7 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     /// The two `float`s of the bits of a `double`, the one of its low half
     /// first: the opposite of [`Fx::float_pair`].
-    fn float_halves(&mut self, v: Value) -> [Value; 2] {
+    pub(crate) fn float_halves(&mut self, v: Value) -> [Value; 2] {
         let w = self.cast(CastOp::Bitcast, v, Type::I64);
         let h = self.bin_k(BinOp::LShr, w, 32);
         [w, h].map(|x| {
@@ -3665,7 +3708,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// Two `float`s as the `double` of their bits, the first in its low
     /// half (s0 and s1 in d0; the low half of an xmm register); one alone
     /// as itself.
-    fn float_pair(&mut self, c: &[Value]) -> Value {
+    pub(crate) fn float_pair(&mut self, c: &[Value]) -> Value {
         let [lo, hi] = c[..] else { return c[0] };
         let bits = |s: &mut Self, v: Value| {
             let i = s.cast(CastOp::Bitcast, v, Type::I32);
@@ -3739,16 +3782,19 @@ impl<'a, 'm> Fx<'a, 'm> {
                 self.neon_elements(&members, &vals)
             }
             RetForm::FloatVectors => {
+                let vectors = abi::float_pairs(self.lay(), ty)?;
+                let leaves = self.leaves(ty)?;
                 let mut out = vec![];
-                for (g, &v) in abi::sse_values(self.lay(), ty)?.iter().zip(&vals) {
-                    if g.len() == 2 {
-                        out.extend(self.float_halves(v));
+                for ((g, _), &v) in abi::sse_values(self.lay(), ty)?.iter().zip(&vals) {
+                    if vectors.iter().any(|v| v.0 == leaves[g[0]].offset) {
+                        out.extend(self.sse_lanes(leaves[g[0]].ty, g.len(), v));
                     } else {
                         out.push(v);
                     }
                 }
                 out
             }
+            RetForm::HalfXmm => vec![vals[1]],
             RetForm::Xmm { .. } => {
                 let mut out = vec![];
                 for l in self.leaves(ty)? {
@@ -3899,7 +3945,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// The RYVEX arguments of an argument of type `ty` passed as `pass`.
     fn lower_arg(&mut self, pass: &Pass, ty: &Ty, vs: Vec<Value>) -> Result<Vec<Value>, Error> {
         Ok(match pass {
-            Pass::Leaves(_) => self.to_wire(ty, vs)?,
+            Pass::Leaves(_) => self.wired(ty, vs)?,
             Pass::Widened { signed, bits, to } => vec![self.widen(vs[0], *signed, *bits, *to)],
             Pass::ByVal { size, .. } => self.words_at(vs[0], *size),
             Pass::Copy { size, align } => {
@@ -3947,20 +3993,25 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 words
             }
-            Pass::Bits(_) => vs
+            Pass::Bits(_) => self
+                .halves_sent(ty, vs)?
                 .into_iter()
                 .map(|v| {
                     let t = self.ty(v);
                     if t.is_float() { self.cast(CastOp::Bitcast, v, abi::bits_of(t)) } else { v }
                 })
                 .collect(),
-            Pass::FloatPair => vec![self.float_pair(&vs)],
+            Pass::FloatPair => vec![self.sse_register(&vs)],
             Pass::Whole(t) => vec![self.pack(*t, &vs)],
             Pass::Neon(members) => self.neon_registers(members, &vs),
             Pass::Vector { parts } => {
                 let copy = self.slot(16 * parts, 16)?;
                 self.store_value(ty, vs, copy)?;
                 (0..*parts).map(|j| self.ptr_add_k(copy, 16 * j as i64)).collect()
+            }
+            Pass::FloatAsInt(Type::I16) => {
+                let bits = self.half_register(vs[0]);
+                vec![self.resize(bits, Type::I64)]
             }
             Pass::FloatAsInt(t) => {
                 let v = vs[0];
