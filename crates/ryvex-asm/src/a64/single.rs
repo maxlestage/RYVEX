@@ -12,6 +12,8 @@ const ALL: u32 = 15;
 const MIDDLE: u32 = 6;
 const LONG: u32 = 8;
 const FLOATS: u32 = 12;
+/// Those of 16 bits too, by a number: the others are in [`super::half`].
+const HALVES: u32 = 14;
 
 /// The instructions of three and two vectors that have a form of one lane.
 const ONE: [(&str, u32); 73] = [
@@ -60,8 +62,8 @@ const ONE: [(&str, u32); 73] = [
     ("neg", LONG),
     ("frecpe", FLOATS),
     ("frsqrte", FLOATS),
-    ("scvtf", FLOATS),
-    ("ucvtf", FLOATS),
+    ("scvtf", HALVES),
+    ("ucvtf", HALVES),
     ("fcvtns", FLOATS),
     ("fcvtnu", FLOATS),
     ("fcvtms", FLOATS),
@@ -70,8 +72,8 @@ const ONE: [(&str, u32); 73] = [
     ("fcvtau", FLOATS),
     ("fcvtps", FLOATS),
     ("fcvtpu", FLOATS),
-    ("fcvtzs", FLOATS),
-    ("fcvtzu", FLOATS),
+    ("fcvtzs", HALVES),
+    ("fcvtzu", HALVES),
     // By one lane of a vector.
     ("fmla", FLOATS),
     ("fmls", FLOATS),
@@ -381,7 +383,7 @@ fn complex(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         _ => return Ok(None),
     };
     let [Op::Vec(d, l), Op::Vec(n, a), m] = turned else { return wrong() };
-    let good = l == a && (l.size == 2 || l.size == 3 && l.full);
+    let good = l == a && (l.size == 1 || l.size == 2 || l.size == 3 && l.full);
     let start = q(*l) | l.size << 22 | n << 5 | d;
     Ok(Some(match (name, m, by) {
         ("fcadd", Op::Vec(m, b), 90 | 270) if good && b == a => {

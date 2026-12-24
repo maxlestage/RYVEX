@@ -2,6 +2,7 @@
 //! write in inline assembly. An instruction it does not know, an operand it
 //! is not sure of, are refused.
 
+mod half;
 mod memory;
 mod neon;
 mod single;

@@ -144,6 +144,15 @@ pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
             let (Some(t), (n, sf)) = (kind(d), general(n)?) else { return wrong() };
             0x1e22_0000 | sf << 31 | t << 22 | ((name == "ucvtf") as u32) << 16 | n << 5 | d.n
         }
+        // Of fixed point: `#n` bits after the point.
+        ("scvtf" | "ucvtf", [Op::Reg(d), n, bits @ Op::Imm(_)]) if general(n).is_ok() => {
+            let (Some(t), (n, sf)) = (kind(d), general(n)?) else { return wrong() };
+            0x1e02_0000 | sf << 31 | t << 22 | ((name == "ucvtf") as u32) << 16 | after(bits, sf)? | n << 5 | d.n
+        }
+        ("fcvtzs" | "fcvtzu", [d, Op::Reg(n), bits @ Op::Imm(_)]) if general(d).is_ok() => {
+            let (Some(t), (d, sf)) = (kind(n), general(d)?) else { return wrong() };
+            0x1e18_0000 | sf << 31 | t << 22 | ((name == "fcvtzu") as u32) << 16 | after(bits, sf)? | n.n << 5 | d
+        }
         (_, [d, Op::Reg(n)]) if name.len() == 6 && name.starts_with("fcvt") && general(d).is_ok() => {
             let (Some(t), (d, sf)) = (kind(n), general(d)?) else { return wrong() };
             let unsigned = match name.as_bytes()[5] {
@@ -163,6 +172,14 @@ pub fn float(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         }
         _ => return Ok(None),
     }))
+}
+
+/// The field of the bits after the point of an integer of 32 bits, or of 64.
+fn after(bits: &Op, sf: u32) -> Result<u32> {
+    match up_to(bits, 32 << sf)? {
+        0 => wrong(),
+        n => Ok((64 - n) << 10),
+    }
 }
 
 /// Which lanes an instruction takes.
@@ -435,6 +452,17 @@ const CRYPTO: [(&str, u32, u32); 7] = [
     ("sha512su0", 0xcec0_8000, 3),
 ];
 
+/// Whether an instruction computes with floats and has a form of 16 bits
+/// that is as the others.
+pub fn neon_float(name: &str) -> bool {
+    let of = |fit: Fit| matches!(fit, Fit::Float(_));
+    let (same, two) = (SAME.iter().find(|s| s.0 == name), MISC.iter().find(|m| m.0 == name));
+    let last = !name.starts_with("frint32") && !name.starts_with("frint64");
+    last && (same.is_some_and(|s| of(s.3))
+        || two.is_some_and(|m| of(m.3))
+        || matches!(name, "frecpx" | "fcmle" | "fcmlt" | "fmaxnmv" | "fminnmv" | "fmaxv" | "fminv"))
+}
+
 /// The scalar register of `size`, the logarithm of its bytes.
 pub fn scalar(op: &Op, size: u32) -> Option<u32> {
     let width = [Width::B, Width::H, Width::S, Width::D, Width::Q][size as usize];
@@ -445,6 +473,9 @@ pub fn scalar(op: &Op, size: u32) -> Option<u32> {
 }
 
 pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
+    if let Some(word) = super::half::encode(name, ops)? {
+        return Ok(Some(word));
+    }
     if let Some(word) = super::single::encode(name, ops)? {
         return Ok(Some(word));
     }
@@ -510,7 +541,7 @@ pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
                 _ => return wrong(),
             },
         };
-        if op >= 0x1c && size < 2 {
+        if op >= 0x1c && size < 1 {
             return wrong();
         }
         let bits = 8 << size;
@@ -777,6 +808,11 @@ fn copies(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         ("movi", [d, imm]) if let Some(d) = scalar(d, 3) => {
             let imm = bytes(number(imm)? as u64)?;
             0x2f00_e400 | (imm >> 5) << 16 | (imm & 31) << 5 | d
+        }
+        ("fmov", [Op::Vec(d, l), imm]) if l.size == 1 => {
+            let Some(x) = float_of(imm) else { return wrong() };
+            let imm = imm8(x)?;
+            q(*l) | 0x0f00_fc00 | (imm >> 5) << 16 | (imm & 31) << 5 | d
         }
         ("fmov", [Op::Vec(d, l), imm]) if l.size == 2 || l.size == 3 && l.full => {
             let Some(x) = float_of(imm) else { return wrong() };

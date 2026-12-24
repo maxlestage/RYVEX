@@ -10,7 +10,7 @@ use super::Features;
 
 /// The extensions: their names after a `+`, the macros of the ACLE (the C
 /// extensions of Arm) for each, those each implies.
-const KNOWN: [(&str, Features, &[&str], Features); 12] = [
+const KNOWN: [(&str, Features, &[&str], Features); 13] = [
     ("crc", Features::CRC, &["__ARM_FEATURE_CRC32"], Features(0)),
     ("aes", Features::A64_AES, &["__ARM_FEATURE_AES"], Features(0)),
     ("sha2", Features::SHA2, &["__ARM_FEATURE_SHA2"], Features(0)),
@@ -22,17 +22,21 @@ const KNOWN: [(&str, Features, &[&str], Features); 12] = [
     ("dotprod", Features::DOTPROD, &["__ARM_FEATURE_DOTPROD"], Features(0)),
     ("frint", Features::FRINT, &["__ARM_FEATURE_FRINT"], Features(0)),
     ("i8mm", Features::I8MM, &["__ARM_FEATURE_MATMUL_INT8"], Features(0)),
+    (
+        "fp16",
+        Features::FP16,
+        &["__ARM_FEATURE_FP16_SCALAR_ARITHMETIC", "__ARM_FEATURE_FP16_VECTOR_ARITHMETIC"],
+        Features(0),
+    ),
     // The version 9 of the architecture, for `__ARM_ARCH`.
     ("v9", Features::V9, &[], Features(0)),
 ];
 
 /// Extensions that programs name and RYVEX has no function for: they change
 /// nothing, and their macros are not defined.
-const UNUSED: [&str; 62] = [
+const UNUSED: [&str; 60] = [
     "fp",
     "simd",
-    "fp16",
-    "fp16fml",
     "bf16",
     "sve",
     "sve2",
@@ -100,18 +104,21 @@ const V8_4: u64 = V8_3 | Features::DOTPROD.0;
 const V8_5: u64 = V8_4 | Features::FRINT.0;
 const V8_6: u64 = V8_5 | Features::I8MM.0;
 
+/// ARMv9 has the operations on floats of 16 bits.
+const V9: u64 = Features::V9.0 | Features::FP16.0;
+
 const CRYPTO: u64 = Features::A64_AES.0 | Features::SHA2.0;
 /// Those of the processors of [`CPUS`] that have the same.
 const CORTEX_A53: u64 = Features::CRC.0 | CRYPTO;
-const CORTEX_A76: u64 = V8_1 | CRYPTO | Features::DOTPROD.0;
-const APPLE_A12: u64 = V8_3 | CRYPTO;
-const APPLE_M1: u64 = V8_4 | CRYPTO | Features::SHA3.0;
+const CORTEX_A76: u64 = V8_1 | CRYPTO | Features::DOTPROD.0 | Features::FP16.0;
+const APPLE_A12: u64 = V8_3 | CRYPTO | Features::FP16.0;
+const APPLE_M1: u64 = V8_4 | CRYPTO | Features::SHA3.0 | Features::FP16.0;
 const APPLE_M2: u64 = APPLE_M1 | V8_6;
 const NEOVERSE_V1: u64 = APPLE_M1 | Features::I8MM.0;
-const CORTEX_X2: u64 = V8_6 | Features::V9.0;
+const CORTEX_X2: u64 = V8_6 | V9;
 
 /// The processors `-mcpu=` names, with the extensions clang gives them.
-const CPUS: [(&[&str], u64); 11] = [
+const CPUS: [(&[&str], u64); 14] = [
     (&["generic"], 0),
     (&["apple-a7", "apple-a8", "apple-a9", "cyclone"], CRYPTO),
     (
@@ -133,7 +140,8 @@ const CPUS: [(&[&str], u64); 11] = [
         ],
         CORTEX_A53,
     ),
-    (&["a64fx", "apple-a11", "carmel", "thunderx2t99"], V8_1 | CRYPTO),
+    (&["thunderx2t99"], V8_1 | CRYPTO),
+    (&["a64fx", "apple-a11", "carmel"], V8_1 | CRYPTO | Features::FP16.0),
     (
         &[
             "cortex-a55",
@@ -156,7 +164,8 @@ const CPUS: [(&[&str], u64); 11] = [
         ],
         CORTEX_A76,
     ),
-    (&["apple-a12", "apple-s4", "apple-s5", "thunderx3t110"], APPLE_A12),
+    (&["thunderx3t110"], V8_3 | CRYPTO),
+    (&["apple-a12", "apple-s4", "apple-s5"], APPLE_A12),
     (&["apple-a13", "apple-a14", "apple-m1", "apple-s6", "apple-s7", "apple-s8"], APPLE_M1),
     (
         &[
@@ -172,10 +181,10 @@ const CPUS: [(&[&str], u64); 11] = [
             "ampere1",
             "ampere1a",
             "ampere1b",
-            "oryon-1",
         ],
         APPLE_M2,
     ),
+    (&["oryon-1"], APPLE_M2 & !Features::FP16.0),
     (&["neoverse-v1", "neoverse-512tvb"], NEOVERSE_V1),
     (
         &[
@@ -221,6 +230,8 @@ impl Features {
     pub const FRINT: Features = Features(1 << 41);
     /// The products of matrices of bytes.
     pub const I8MM: Features = Features(1 << 42);
+    /// Operations on floats of 16 bits.
+    pub const FP16: Features = Features(1 << 44);
     /// ARMv9.
     pub const V9: Features = Features(1 << 43);
 
@@ -282,6 +293,9 @@ impl Features {
             "pmull" => Some(Features::A64_AES),
             "sha1" | "sha256" => Some(Features::SHA2),
             "sha512" => Some(Features::SHA3),
+            // Its own functions are not there.
+            "fp16fml" if on => Some(Features::FP16),
+            "fp16fml" => Some(Features(0)),
             "v9" => None,
             _ => Features::named_aarch64(plain),
         };
@@ -314,8 +328,8 @@ impl Features {
             "8.4" => V8_4,
             "8.5" => V8_5,
             "8.6" | "8.7" | "8.8" | "8.9" => V8_6,
-            "9" | "9.0" => V8_5 | Features::V9.0,
-            "9.1" | "9.2" | "9.3" | "9.4" | "9.5" | "9.6" => V8_6 | Features::V9.0,
+            "9" | "9.0" => V8_5 | V9,
+            "9.1" | "9.2" | "9.3" | "9.4" | "9.5" | "9.6" => V8_6 | V9,
             _ if name == "native" => Features::aarch64(os).0,
             _ => return Err(format!("{name:?} is not a version of AArch64 that RYVEX knows (armv8-a to armv9.6-a)")),
         };
@@ -373,7 +387,11 @@ mod tests {
         assert_eq!(names("armv8-a+sha3"), "+sha2,+sha3");
         assert_eq!(names("armv8-a+sha3+nosha2"), "baseline");
         assert_eq!(names("armv8.1-a"), "+crc,+lse,+rdm");
-        assert_eq!(names("armv8.2-a+crypto+nolse+fp16"), "+crc,+aes,+sha2,+rdm");
+        assert_eq!(names("armv8.2-a+crypto+nolse+bf16"), "+crc,+aes,+sha2,+rdm");
+        assert_eq!(names("armv8-a+fp16"), "+fp16");
+        assert_eq!(names("armv8-a+fp16fml"), "+fp16");
+        assert_eq!(names("armv8-a+nofp16fml"), "baseline");
+        assert!(march("armv9-a").unwrap().has(Features::FP16));
         assert_eq!(names("armv8.4-a+crypto"), "+crc,+aes,+sha2,+sha3,+lse,+rdm,+fcma,+jscvt,+dotprod");
         assert_eq!(march("armv9-a").unwrap().version_aarch64(), 9);
         for refused in ["armv7-a", "armv8-a+foo", "armv8-a+nosimd", "x86-64", ""] {

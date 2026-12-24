@@ -1087,6 +1087,73 @@ fn arm_more() -> Vec<String> {
             out.push(format!("fcmla v1.{l}, v2.{l}, v3.s[1], #{by}"));
         }
     }
+    // The floats of 16 bits.
+    for (l, k) in [("4h", 4), ("8h", 8)] {
+        for op in ["fadd", "fsub", "fmul", "fdiv", "fabd", "fmulx", "fmla", "fmls", "fcmeq", "fcmge", "fcmgt", "facge"]
+            .iter()
+            .chain(&["facgt", "fmax", "fmin", "fmaxnm", "fminnm", "fmaxp", "fminp", "fmaxnmp", "fminnmp", "faddp"])
+            .chain(&["frecps", "frsqrts"])
+        {
+            for m in [format!("v29.{l}"), "v3.h[0]".into(), "v15.h[7]".into(), "v6.h[2]".into(), "v16.h[1]".into()] {
+                out.push(format!("{op} v1.{l}, v30.{l}, {m}"));
+            }
+            out.push(format!("{op} v1.{l}, v2.{l}, v3.4s"));
+        }
+        for op in ["fneg", "fabs", "fsqrt", "frecpe", "frsqrte", "frintz", "frinta", "frinti", "frintm", "frintn"]
+            .iter()
+            .chain(&["frintp", "frintx", "scvtf", "ucvtf", "fcvtzs", "fcvtzu", "fcvtas", "fcvtau", "fcvtms", "fcvtmu"])
+            .chain(&["fcvtns", "fcvtnu", "fcvtps", "fcvtpu", "frint32x", "frint64z", "frecpx"])
+        {
+            out.push(format!("{op} v1.{l}, v30.{l}"));
+            out.extend([1, 7, 16, 17].iter().map(|n| format!("{op} v1.{l}, v30.{l}, #{n}")));
+        }
+        for op in ["fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt"] {
+            out.push(format!("{op} v1.{l}, v30.{l}, #0.0"));
+        }
+        for op in ["fmaxv", "fminv", "fmaxnmv", "fminnmv"] {
+            out.push(format!("{op} h1, v30.{l}"));
+        }
+        for by in [0, 90, 180, 270] {
+            out.push(format!("fcadd v1.{l}, v2.{l}, v30.{l}, #{by}"));
+            out.push(format!("fcmla v1.{l}, v2.{l}, v30.{l}, #{by}"));
+            for i in 0..k / 2 {
+                out.push(format!("fcmla v1.{l}, v2.{l}, v3.h[{i}], #{by}"));
+            }
+        }
+        out.push(format!("fmov v1.{l}, #1.5"));
+        out.push(format!("fmov v1.{l}, #-0.125"));
+    }
+    for op in
+        ["fabd", "fmulx", "fmul", "fmla", "fmls", "fcmeq", "fcmge", "fcmgt", "facge", "facgt", "frecps", "frsqrts"]
+    {
+        for m in ["h29", "v3.h[0]", "v15.h[7]"] {
+            out.push(format!("{op} h1, h30, {m}"));
+        }
+    }
+    for op in ["frecpe", "frsqrte", "frecpx", "scvtf", "ucvtf", "fcvtzs", "fcvtzu", "fcvtas", "fcvtau", "fcvtms"]
+        .iter()
+        .chain(&["fcvtmu", "fcvtns", "fcvtnu", "fcvtps", "fcvtpu"])
+    {
+        out.push(format!("{op} h1, h30"));
+        for r in ["w7", "x7"] {
+            out.push(format!("{op} {r}, h30"));
+            out.push(format!("{op} h30, {r}"));
+            for n in [1, 16, 32, 64] {
+                out.push(format!("{op} {r}, h30, #{n}"));
+                out.push(format!("{op} h30, {r}, #{n}"));
+            }
+        }
+        out.extend([1, 7, 16, 17].iter().map(|n| format!("{op} h1, h30, #{n}")));
+    }
+    for (r, n) in [("w7", 1), ("w7", 32), ("w7", 33), ("x7", 1), ("x7", 64), ("x7", 65), ("x7", 0)] {
+        for f in ["s30", "d30"] {
+            out.extend(["scvtf", "ucvtf"].map(|op| format!("{op} {f}, {r}, #{n}")));
+            out.extend(["fcvtzs", "fcvtzu"].map(|op| format!("{op} {r}, {f}, #{n}")));
+        }
+    }
+    for op in ["fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt"] {
+        out.push(format!("{op} h1, h30, #0.0"));
+    }
     let more = "sha512h q1, q2, v3.2d|sha512h2 q1, q2, v3.2d|sha512su0 v1.2d, v2.2d|sha512su1 v1.2d, v2.2d, v3.2d|\
         rax1 v1.2d, v2.2d, v3.2d|xar v1.2d, v2.2d, v3.2d, #0|xar v1.2d, v2.2d, v3.2d, #63|fjcvtzs w1, d2|\
         crc32b w1, w2, w3|crc32h w1, w2, w3|crc32w w1, w2, w3|crc32x w1, w2, x3|crc32cb w1, w2, w3|crc32ch w1, w2, w3|\
@@ -1097,7 +1164,7 @@ fn arm_more() -> Vec<String> {
 
 #[test]
 fn aarch64_single_lanes_and_later() {
-    compare("a64-more", Machine::Aarch64, false, &arm_more(), &ARM, 1800);
+    compare("a64-more", Machine::Aarch64, false, &arm_more(), &ARM, 2200);
 }
 
 #[test]
