@@ -592,6 +592,86 @@ unsigned char _BitScanForward(unsigned long *n, unsigned long x) { return 7; }\n
 
 /// What a program is told when it uses a function it may not, or in a way
 /// that would give something else than the instruction.
+/// `#pragma GCC target`, `push_options`, `pop_options` and `reset_options`,
+/// from the source and from the text of `-E`; and what is refused.
+#[test]
+fn the_pragmas_of_the_extensions() {
+    let dir = TempDir::new("simd-pragma");
+    std::fs::write(dir.0.join("pragma.c"), include_str!("simd/pragma.c")).unwrap();
+    // Printed by the program of gcc 14.
+    let wanted = (Some(0), "20384 77 30 5 16 128023199 5\n".to_string());
+    if let Some(c) = Cross::find(&HOST, &dir) {
+        for level in ["-O0", "-O2"] {
+            builds(&dir, &["--target", "x86_64", level, "-o", "p", "pragma.c"]);
+            assert_eq!(c.run(&dir, "p"), wanted, "{level}");
+            builds(&dir, &["--target", "x86_64", level, "-E", "-o", "p.i", "pragma.c"]);
+            builds(&dir, &["--target", "x86_64", level, "-o", "q", "p.i"]);
+            assert_eq!(c.run(&dir, "q"), wanted, "{level}, from the text of -E");
+        }
+    }
+    let said = |target: &str, code: &str| {
+        std::fs::write(dir.0.join("r.c"), code).unwrap();
+        ryvex(&dir, &["--target", target, "-c", "r.c", "-o", "r.o"])
+    };
+    let refused = |target: &str, code: &str, why: &str| {
+        let (done, text) = said(target, code);
+        assert!(!done && text.contains(why), "{target}: {code}\n{why}: {text}");
+    };
+    let accepted = |target: &str, code: &str| {
+        let (done, text) = said(target, code);
+        assert!(done, "{target}: {code}\n{text}");
+    };
+    let head = "#include <immintrin.h>\n";
+    let avx = "__m256i f(__m256i a) { return _mm256_add_epi32(a, a); }";
+    for target in ["x86_64", "i686", "x86_64-windows"] {
+        // Those of Windows ask for nothing.
+        if target != "x86_64-windows" {
+            refused(target, &format!("{head}{avx}"), "needs avx2");
+            refused(
+                target,
+                &format!(
+                    "{head}#pragma GCC push_options\n#pragma GCC target(\"avx2\")\n#pragma GCC pop_options\n{avx}"
+                ),
+                "needs avx2",
+            );
+            refused(
+                target,
+                &format!(
+                    "{head}#pragma clang attribute push(__attribute__((target(\"avx2\"))), apply_to=function)\n#pragma clang attribute pop\n{avx}"
+                ),
+                "needs avx2",
+            );
+        }
+        accepted(target, &format!("{head}#pragma GCC target(\"avx2\")\n{avx}"));
+        accepted(target, &format!("{head}#pragma GCC target(\"arch=haswell\")\n{avx}"));
+        // That of clang, which leaves the macros as they are.
+        accepted(
+            target,
+            &format!(
+                "{head}#pragma clang attribute push(__attribute__((target(\"avx2\"))), apply_to = function)\n#ifdef __AVX2__\n#error\n#endif\n{avx}\n#pragma clang attribute pop\n"
+            ),
+        );
+        refused(target, "#pragma GCC target(\"avx9\")\nint x;", "avx9");
+        refused(target, "void f(void) {\n#pragma GCC target(\"avx2\")\n}", "between the declarations of the file");
+    }
+    // A function with the extensions is not put in one without.
+    refused(
+        "x86_64",
+        "#pragma GCC push_options\n#pragma GCC target(\"avx2\")\nstatic inline __attribute__((always_inline)) int g(int a) { return a; }\n#pragma GCC pop_options\nint f(int a) { return g(a); }",
+        "avx2",
+    );
+    // The strings of AArch64.
+    let crc = "unsigned f(unsigned a) { return __crc32w(a, a); }";
+    let arm = "#include <arm_acle.h>\n";
+    accepted(
+        "aarch64",
+        &format!("#pragma GCC target(\"+crc\")\n#ifndef __ARM_FEATURE_CRC32\n#error\n#endif\n{arm}{crc}"),
+    );
+    refused("aarch64", "#pragma GCC target(\"avx2\")\nint x;", "avx2");
+    // Another processor has none of these.
+    accepted("riscv64", "#pragma GCC target(\"anything\")\nint x;");
+}
+
 #[test]
 fn what_is_refused() {
     let dir = TempDir::new("simd-refused");

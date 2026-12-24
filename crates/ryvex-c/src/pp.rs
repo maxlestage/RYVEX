@@ -11,8 +11,9 @@
 
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
-use crate::parse::{MAX_NESTING, WeakPragma};
+use crate::parse::{MAX_NESTING, TargetPragma, WeakPragma};
 use crate::{FpContract, Options};
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -291,6 +292,14 @@ pub struct Preprocessor {
     /// The symbols `#pragma weak` names, wherever it is: it says it of every
     /// declaration of the name.
     pub weaks: Vec<WeakPragma>,
+    /// The pragmas that say which extensions of the processor the functions
+    /// after them may use.
+    pub targets: Vec<TargetPragma>,
+    /// What `#pragma GCC push_options` saved, and `#pragma clang attribute
+    /// push`.
+    saved_targets: [Vec<Features>; 2],
+    /// What the target is, for those extensions.
+    machine: Target,
     /// The unit is read as C23: `true` and `false` are 1 and 0 in `#if`.
     c23: bool,
 }
@@ -1567,6 +1576,9 @@ impl Preprocessor {
             contracts: vec![],
             fenv: vec![],
             weaks: vec![],
+            targets: vec![],
+            saved_targets: Default::default(),
+            machine: opts.target(),
             c23: opts.standard == crate::Standard::C23,
         };
         for (name, m) in [
@@ -1749,7 +1761,7 @@ impl Preprocessor {
                     self.input.pop();
                     let inner = text.text.trim_start_matches('L').trim_matches('"');
                     let inner = String::from_utf8_lossy(&unescape(inner.as_bytes())).into_owned();
-                    self.pragma(&tokenize(&inner, tok.loc.file, self.joined()), tok.loc);
+                    self.pragma(&tokenize(&inner, tok.loc.file, self.joined()), tok.loc)?;
                     continue;
                 }
                 if self.expand(&tok)? {
@@ -1865,19 +1877,17 @@ impl Preprocessor {
             "error" => err(loc, format!("#error {}", spell(&line[1..]))),
             "embed" => self.embed(&line, loc),
             "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
-            "pragma" => {
-                self.pragma(&line[1..], loc);
-                Ok(())
-            }
+            "pragma" => self.pragma(&line[1..], loc),
             _ => err(loc, format!("invalid preprocessing directive #{}", name.text)),
         }
     }
 
     /// A pragma, by its tokens, at `loc`: `once`, `pack`, `push_macro`,
     /// `pop_macro`, `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `clang fp
-    /// contract` and `weak` are followed, the others left.
-    fn pragma(&mut self, line: &[Token], loc: Loc) {
-        let Some(name) = line.first() else { return };
+    /// contract`, `weak`, and those of the extensions of the processor
+    /// ([`Preprocessor::target_pragma`]) are followed, the others left.
+    fn pragma(&mut self, line: &[Token], loc: Loc) -> Result<()> {
+        let Some(name) = line.first() else { return Ok(()) };
         if name.is("once") {
             if let Some(p) = &self.map.files[self.current_file() as usize].path {
                 self.once.insert(p.clone());
@@ -1896,7 +1906,111 @@ impl Preprocessor {
             && ["ON", "OFF", "DEFAULT"].iter().any(|w| on.is(w))
         {
             self.fenv.push((self.emitted, on.is("ON"), loc));
+        } else if name.is("GCC") || name.is("clang") {
+            return self.target_pragma(line, loc);
         }
+        Ok(())
+    }
+
+    /// `#pragma GCC target("avx2", "fma")` (or `"avx2"` without the
+    /// parentheses): the functions after it may use these extensions, as
+    /// with the attribute `target`, besides those of before, and their
+    /// macros are defined, as GCC does. `push_options` saves what they may
+    /// use, `pop_options` gives back the last saved, `reset_options` what
+    /// the command line says. `#pragma clang attribute
+    /// push(__attribute__((target("avx2"))), apply_to = function)` and `pop`
+    /// do the same without the macros, as clang does; another attribute
+    /// there changes nothing. One that is not written so is left, as GCC
+    /// leaves it with a warning; an extension that RYVEX does not know is an
+    /// error.
+    fn target_pragma(&mut self, line: &[Token], loc: Loc) -> Result<()> {
+        if !matches!(self.machine.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) {
+            return Ok(());
+        }
+        let words: Vec<&str> = line.iter().map(|t| &*t.text).collect();
+        let now = self.targets.last().map_or_else(cpu::current, |t| t.cpu);
+        // The texts of the strings between commas.
+        let strings = |tokens: &[Token]| -> Option<Vec<String>> {
+            let text = |t: &Token| {
+                let inside = t.text.strip_prefix('"')?.strip_suffix('"')?;
+                (t.kind == Kind::Str && !inside.is_empty()).then(|| inside.to_string())
+            };
+            let parts = tokens.split(|t| t.is(","));
+            parts.map(|p| if let [t] = p { text(t) } else { None }).collect()
+        };
+        let (texts, clang) = match words[..] {
+            ["GCC", "push_options"] => {
+                self.saved_targets[0].push(now);
+                (vec![], false)
+            }
+            ["GCC", "pop_options"] => {
+                let Some(before) = self.saved_targets[0].pop() else { return Ok(()) };
+                return self.set_target(line, before, false, loc);
+            }
+            ["GCC", "reset_options"] => return self.set_target(line, cpu::current(), false, loc),
+            ["GCC", "target", "(", .., ")"] => match strings(&line[3..line.len() - 1]) {
+                Some(texts) => (texts, false),
+                None => return Ok(()),
+            },
+            ["GCC", "target", _] => match strings(&line[2..]) {
+                Some(texts) => (texts, false),
+                None => return Ok(()),
+            },
+            ["clang", "attribute", "push", ..] => {
+                self.saved_targets[1].push(now);
+                let ["(", "__attribute__", "(", "(", "target", "(", _, ")", ")", ")", ",", "apply_to", "=", on @ ..] =
+                    &words[3..]
+                else {
+                    return self.set_target(line, now, true, loc);
+                };
+                match strings(&line[9..10]) {
+                    Some(texts) if on.contains(&"function") => (texts, true),
+                    _ => (vec![], true),
+                }
+            }
+            ["clang", "attribute", "pop"] => {
+                let Some(before) = self.saved_targets[1].pop() else { return Ok(()) };
+                return self.set_target(line, before, true, loc);
+            }
+            _ => return Ok(()),
+        };
+        let mut cpu = now;
+        for text in texts {
+            let with = match self.machine.arch {
+                Arch::Aarch64 => cpu.attribute_aarch64(&text, self.machine.os),
+                _ => cpu.attribute(&text),
+            };
+            cpu = with.or_else(|e| err(loc, format!("'#pragma {} {}': {e}", words[0], words[1])))?;
+        }
+        self.set_target(line, cpu, clang, loc)
+    }
+
+    /// The functions from here on may use the extensions `cpu`.
+    fn set_target(&mut self, line: &[Token], cpu: Features, clang: bool, loc: Loc) -> Result<()> {
+        if !clang {
+            // The macros of GCC are those in force: a pragma of clang
+            // changed none.
+            let macros = |f: Features| match self.machine.arch {
+                Arch::Aarch64 => {
+                    let version = ("__ARM_ARCH", f.version_aarch64().to_string());
+                    let others = f.macros_aarch64().into_iter().map(|m| (m, "1".to_string()));
+                    others.chain([version]).collect::<Vec<_>>()
+                }
+                _ => f.macros().into_iter().map(|m| (m, "1".to_string())).collect(),
+            };
+            let old = self.targets.iter().rev().find(|t| !t.clang).map_or_else(cpu::current, |t| t.cpu);
+            let (old, new) = (macros(old), macros(cpu));
+            for (name, _) in old.iter().filter(|m| !new.contains(m)) {
+                self.macros.remove(*name);
+            }
+            for (name, value) in new.iter().filter(|m| !old.contains(m)) {
+                let mut value = tokenize(value, loc.file, Syntax::default());
+                value.retain(|t| t.kind != Kind::Eof);
+                self.macros.insert((*name).into(), Macro::Object(Rc::new(value)));
+            }
+        }
+        self.targets.push(TargetPragma { at: self.emitted, cpu, clang, text: spell(line), loc });
+        Ok(())
     }
 
     /// `#pragma weak name`, or `#pragma weak name = target`, the macros of

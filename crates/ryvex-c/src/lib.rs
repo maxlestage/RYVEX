@@ -850,21 +850,14 @@ pub fn parse_str_unit(
 /// them: a build can keep what the front-end makes of one under that key.
 pub struct Preprocessed {
     tokens: Vec<lex::Token>,
-    /// What `#pragma pack` says, by the index of the token it is before.
-    packs: Vec<(usize, u64)>,
+    /// Those of `#pragma STDC FP_CONTRACT` and `FENV_ACCESS` with where they
+    /// are, `None` for `DEFAULT`, `true` for `ON`.
+    pragmas: parse::Pragmas,
     map: diag::SourceMap,
     target: Target,
     conv: abi::Conv,
     /// [`Options::fp_contract`].
     fp_contract: FpContract,
-    /// What `#pragma STDC FP_CONTRACT` says, by the index of the token it
-    /// is before, with where it is: `None` for `DEFAULT`.
-    contracts: Vec<(usize, Option<FpContract>, diag::Loc)>,
-    /// What `#pragma STDC FENV_ACCESS` says, by the index of the token it is
-    /// before, with where it is: `true` for `ON`.
-    fenv: Vec<(usize, bool, diag::Loc)>,
-    /// The symbols `#pragma weak` names.
-    weaks: Vec<parse::WeakPragma>,
     /// [`Options::dialect`].
     dialect: Dialect,
 }
@@ -875,7 +868,8 @@ impl Preprocessed {
     /// (`ryvex_codegen::arm`, nothing for the default), the kind and text of
     /// each token, the packing of structures, the contraction of
     /// products (`-ffp-contract=` and its pragmas), the access to the
-    /// environment of floats and the symbols `#pragma weak` names. The
+    /// environment of floats, the symbols `#pragma weak` names and the
+    /// extensions of the processor that pragmas give to functions. The
     /// places of the tokens (lines, files) reach only diagnostics, and are
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
@@ -927,25 +921,28 @@ impl Preprocessed {
             out.extend_from_slice(t.text.as_bytes());
         }
         out.push(0);
-        for (at, pack) in &self.packs {
+        for (at, pack) in &self.pragmas.packs {
             out.extend_from_slice(&(*at as u64).to_le_bytes());
             out.extend_from_slice(&pack.to_le_bytes());
         }
         // The pragmas of contraction (a misplaced one is an error, never
         // kept).
-        out.extend_from_slice(&(self.contracts.len() as u64).to_le_bytes());
-        for (at, mode, _) in &self.contracts {
+        out.extend_from_slice(&(self.pragmas.contracts.len() as u64).to_le_bytes());
+        for (at, mode, _) in &self.pragmas.contracts {
             out.extend_from_slice(&(*at as u64).to_le_bytes());
             out.extend_from_slice(mode.map_or("default", |m| m.name()).as_bytes());
             out.push(0);
         }
-        for (at, on, _) in &self.fenv {
+        for (at, on, _) in &self.pragmas.fenvs {
             out.extend_from_slice(if *on { b"fenv on " } else { b"fenv off" });
             out.extend_from_slice(&(*at as u64).to_le_bytes());
         }
-        for w in &self.weaks {
+        for w in &self.pragmas.weaks {
             let target = w.target.as_deref().map(|t| format!(" = {t}")).unwrap_or_default();
             out.extend_from_slice(format!("weak {}{target}\0", w.name).as_bytes());
+        }
+        for t in &self.pragmas.targets {
+            out.extend_from_slice(format!("target {} {}\0", t.at, t.cpu.names()).as_bytes());
         }
         out
     }
@@ -971,7 +968,7 @@ impl Preprocessed {
     /// "file.h"`) where the file changes or lines are skipped, unless
     /// `markers` is false (`-P`), then the lines alone. The pragmas that
     /// change what the tokens mean (`pack`, the contraction and the
-    /// environment of floats) are written where they were, `pack` with the
+    /// environment of floats, the extensions of the processor) are written where they were, `pack` with the
     /// packing it leaves; those that make symbols weak, which say it of the
     /// whole unit wherever they are, before the first token.
     pub fn text(&self, markers: bool) -> String {
@@ -990,7 +987,7 @@ impl Preprocessed {
         };
         // The pragmas, by the index of the token each is before.
         let mut pragmas: Vec<(usize, String)> = vec![];
-        for w in &self.weaks {
+        for w in &self.pragmas.weaks {
             pragmas.push((
                 0,
                 match &w.target {
@@ -999,18 +996,21 @@ impl Preprocessed {
                 },
             ));
         }
-        for &(at, pack) in &self.packs {
+        for &(at, pack) in &self.pragmas.packs {
             let n = if pack == 0 { String::new() } else { pack.to_string() };
             pragmas.push((at, format!("pack({n})")));
         }
-        for (at, mode, _) in &self.contracts {
+        for (at, mode, _) in &self.pragmas.contracts {
             pragmas.push(match mode {
                 Some(mode) => (*at, format!("clang fp contract({})", mode.name())),
                 None => (*at, "STDC FP_CONTRACT DEFAULT".into()),
             });
         }
-        for (at, on, _) in &self.fenv {
+        for (at, on, _) in &self.pragmas.fenvs {
             pragmas.push((*at, format!("STDC FENV_ACCESS {}", if *on { "ON" } else { "OFF" })));
+        }
+        for t in &self.pragmas.targets {
+            pragmas.push((t.at, t.text.clone()));
         }
         pragmas.sort_by_key(|(at, _)| *at);
         let mut pragmas = pragmas.into_iter().peekable();
@@ -1132,20 +1132,20 @@ fn preprocess_source(
         Ok(t) => t,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
-    let packs = std::mem::take(&mut pp.packs);
-    let contracts = std::mem::take(&mut pp.contracts);
-    let fenv = std::mem::take(&mut pp.fenv);
-    let weaks = std::mem::take(&mut pp.weaks);
+    let pragmas = parse::Pragmas {
+        packs: std::mem::take(&mut pp.packs),
+        contracts: std::mem::take(&mut pp.contracts),
+        fenvs: std::mem::take(&mut pp.fenv),
+        weaks: std::mem::take(&mut pp.weaks),
+        targets: std::mem::take(&mut pp.targets),
+    };
     Ok(Preprocessed {
         tokens,
-        packs,
+        pragmas,
         map: pp.map,
         target,
         conv,
         fp_contract: options.fp_contract,
-        contracts,
-        fenv,
-        weaks,
         dialect: options.dialect(),
     })
 }
@@ -1163,7 +1163,7 @@ fn parse_source(
 
 fn parse_preprocessed(mut p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
     lex::undigraph(&mut p.tokens);
-    match parse::parse_packed(p.tokens, p.target, p.packs, p.contracts, p.fenv, p.weaks, p.dialect) {
+    match parse::parse_packed(p.tokens, p.target, p.pragmas, p.dialect) {
         Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }

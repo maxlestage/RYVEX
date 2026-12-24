@@ -45,7 +45,7 @@ use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Os, Target, half};
 use ryvex_ir::{Inline, Linkage};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 pub use symbols::WeakPragma;
 use symbols::{SymbolAttrs, Symbols};
@@ -483,6 +483,10 @@ pub struct Parser {
     /// first not yet met.
     fenvs: Vec<(usize, bool, Loc)>,
     next_fenv: usize,
+    /// The pragmas of the extensions of the processor to come, and what the
+    /// last one read says of the functions declared from here on.
+    target_pragmas: VecDeque<TargetPragma>,
+    target_said: Option<Features>,
     /// Whether it is `ON` here: for the rest of the compound statement it
     /// began, or of the unit at file scope.
     fenv: bool,
@@ -641,22 +645,45 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
-    parse_packed(tokens, target, vec![], vec![], vec![], vec![], Dialect::default())
+    parse_packed(tokens, target, Pragmas::default(), Dialect::default())
 }
 
-/// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
-/// is the index of the first token a pragma applies to and the packing it
-/// sets (0 for none), in the order of the tokens; and with the pragmas of
-/// the contraction of products and of the access to the environment of
-/// floats, by token too; with those that make symbols weak; and in the
+/// A pragma that says which extensions of the processor the functions after
+/// it may use (`#pragma GCC target`, `pop_options`...).
+#[derive(Clone, Debug)]
+pub struct TargetPragma {
+    /// The index of the first token after it.
+    pub at: usize,
+    pub cpu: Features,
+    /// `#pragma clang attribute`.
+    pub clang: bool,
+    /// Its text, after `#pragma`.
+    pub text: String,
+    pub loc: Loc,
+}
+
+/// What the pragmas of a unit say, each by the index of the first token it
+/// applies to, in their order.
+#[derive(Default)]
+pub struct Pragmas {
+    /// `#pragma pack`: the packing it sets (0 for none).
+    pub packs: Vec<(usize, u64)>,
+    /// The contraction of products.
+    pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
+    /// The access to the environment of floats.
+    pub fenvs: Vec<(usize, bool, Loc)>,
+    /// Those that make symbols weak, of the whole unit.
+    pub weaks: Vec<WeakPragma>,
+    /// Those of the extensions of the processor.
+    pub targets: Vec<TargetPragma>,
+}
+
+/// Parses as [`parse_for`] does, with what the pragmas said, and in the
 /// dialect given.
 pub fn parse_packed(
     mut tokens: Vec<Token>,
     target: Target,
-    packs: Vec<(usize, u64)>,
-    contracts: Vec<(usize, Option<FpContract>, Loc)>,
-    fenvs: Vec<(usize, bool, Loc)>,
-    weaks: Vec<WeakPragma>,
+    pragmas: Pragmas,
     dialect: Dialect,
 ) -> std::result::Result<Unit, Vec<Error>> {
     let plain: Vec<&str> = dialect.plain_words().collect();
@@ -666,10 +693,11 @@ pub fn parse_packed(
         }
     }
     let mut p = Parser::new(tokens, target);
-    p.packs = packs;
-    p.contracts = contracts;
-    p.fenvs = fenvs;
-    p.symbols.pragmas = weaks;
+    p.packs = pragmas.packs;
+    p.contracts = pragmas.contracts;
+    p.fenvs = pragmas.fenvs;
+    p.symbols.pragmas = pragmas.weaks;
+    p.target_pragmas = pragmas.targets.into();
     p.dialect = dialect;
     if dialect.c23 {
         p.c23_words();
@@ -780,6 +808,8 @@ impl Parser {
             contracts: vec![],
             fenvs: vec![],
             next_fenv: 0,
+            target_pragmas: VecDeque::new(),
+            target_said: None,
             fenv: false,
             strict: false,
             cpu: cpu::current(),
@@ -1144,6 +1174,7 @@ impl Parser {
                 self.contract = mode;
             }
             self.fenv_pragmas()?;
+            self.target_pragmas()?;
             if self.at_end() {
                 break;
             }
@@ -1165,6 +1196,8 @@ impl Parser {
             }
             self.external_decl()?;
         }
+        // RYVEX's own functions are of the build.
+        self.target_said = None;
         self.define_windows_functions()?;
         self.define_complex_functions()?;
         if self.cpu_functions {
@@ -1256,6 +1289,23 @@ impl Parser {
         Ok(())
     }
 
+    /// The pragmas of the extensions of the processor just before the
+    /// declaration at `self.pos`. One left behind that changes them is an
+    /// error, as with GCC, which has none in a function.
+    fn target_pragmas(&mut self) -> Result<()> {
+        while let Some(p) = self.target_pragmas.pop_front_if(|p| p.at <= self.pos) {
+            let now = self.target_said.unwrap_or_else(cpu::current);
+            if p.at < self.pos && p.cpu != now {
+                return err(
+                    p.loc,
+                    format!("'#pragma {}' can only appear between the declarations of the file", p.text),
+                );
+            }
+            self.target_said = (p.cpu != cpu::current()).then_some(p.cpu);
+        }
+        Ok(())
+    }
+
     fn static_assert(&mut self) -> Result<()> {
         let loc = self.expect("_Static_assert")?;
         self.expect("(")?;
@@ -1337,6 +1387,9 @@ impl Parser {
                 }
             }
             self.check_alignas(&d, storage, &attrs, attrs.align, loc)?;
+            if d.ty.is_func() && attrs.target.is_none() {
+                attrs.target = self.target_said;
+            }
             if attrs.constexpr {
                 let sym = self.symbol_of(&name, asm_name);
                 self.constexpr_global(name, sym, d, storage, attrs, loc)?;
@@ -1818,7 +1871,7 @@ impl Parser {
                     let loc = self.loc();
                     let (text, _) = self.string_literal()?;
                     let text = String::from_utf8_lossy(&text[..text.len() - 1]).into_owned();
-                    let base = attrs.target.unwrap_or_else(cpu::current);
+                    let base = attrs.target.or(self.target_said).unwrap_or_else(cpu::current);
                     let own = match self.arch {
                         Arch::Aarch64 => base.attribute_aarch64(&text, self.os),
                         _ => base.attribute(&text),
@@ -4806,10 +4859,7 @@ mod tests {
         parse_packed(
             tokenize(src, 0, Syntax::default()),
             Target::new(Arch::X86_64, Os::Linux),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
+            Pragmas::default(),
             dialect,
         )
         .map_err(|e| e[0].message.clone())
@@ -4932,10 +4982,7 @@ mod tests {
         parse_packed(
             tokenize(src, 0, Syntax::default()),
             Target::new(Arch::X86_64, Os::Linux),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
+            Pragmas::default(),
             dialect,
         )
         .map_err(|e| e[0].message.clone())

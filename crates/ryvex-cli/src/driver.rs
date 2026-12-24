@@ -178,8 +178,10 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    <nmmintrin.h>, <wmmintrin.h>, <immintrin.h>, <x86intrin.h> and, for
                    Windows, <intrin.h>. A function that needs an extension is refused in
                    code that may not use it, unless the function of the program has
-                   __attribute__((target(\"avx2,fma\"))) (or no-avx2, arch=haswell...). Not
-                   there: the functions of MMX registers, of AVX-512 and of AMD alone
+                   __attribute__((target(\"avx2,fma\"))) (or no-avx2, arch=haswell...) or
+                   follows #pragma GCC target(\"avx2,fma\") (with push_options, pop_options
+                   and reset_options, as gcc reads them). Not there: the functions of MMX
+                   registers, of AVX-512 and of AMD alone
   -mstackrealign   i686: every function aligns the stack to 16 bytes itself (push ebp;
                    mov ebp, esp; and esp, -16, as clang does), for code called with a
                    stack aligned to 4 only (old i386 code, callbacks of Android); its
@@ -205,8 +207,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    neoverse-n1, apple-m1: the default for macOS...), with the same after it; another is
                    ARMv8.0, native too (on macOS the M1). A function that needs an
                    extension is refused in code that may not use it, unless the function of
-                   the program has __attribute__((target(\"+crc\"))). Not there: the
-                   functions of BF16, FP16FML, SM3, SM4 and SVE
+                   the program has __attribute__((target(\"+crc\"))) or follows
+                   #pragma GCC target(\"+crc\"). Not there: the functions of BF16, FP16FML,
+                   SM3, SM4 and SVE
   -march=, -mcpu=, -mfpu=, -mfloat-abi=
                    32-bit ARM: the version and the floats, as clang reads them after the
                    triple. clang reads arm-linux-gnueabi and arm-linux-androideabi as
