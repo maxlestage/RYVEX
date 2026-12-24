@@ -1396,42 +1396,52 @@ fn in_blocks<R: RegInfo>(
     let live = |b: usize, v: usize| live_in[b][v / 64] >> (v % 64) & 1 == 1;
     // The values in memory, the most read first, with the blocks that name
     // each.
-    let mut blocks_of: HashMap<usize, Vec<(usize, f64, bool, bool)>> = HashMap::new();
+    let mut blocks_of: Vec<Vec<(usize, f64, bool, bool)>> = vec![vec![]; home.len()];
     for (b, used) in used.iter().enumerate() {
         for &(v, worth, read, write) in used {
-            blocks_of.entry(v).or_default().push((b, worth, read, write));
+            blocks_of[v].push((b, worth, read, write));
         }
     }
     // Where each of them lives.
-    let mut lives: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut lives: Vec<Vec<usize>> = vec![vec![]; home.len()];
     let mut words = vec![0u64; home.len().div_ceil(64)];
-    blocks_of.keys().for_each(|v| words[v / 64] |= 1 << (v % 64));
+    for (v, bs) in blocks_of.iter().enumerate() {
+        if bs.iter().any(|b| b.1 > 0.0) {
+            words[v / 64] |= 1 << (v % 64);
+        }
+    }
     for (b, live) in live_in.iter().enumerate() {
         for (w, (word, ours)) in live.iter().zip(&words).enumerate() {
             let mut word = word & ours;
             while word != 0 {
-                lives.entry(64 * w + word.trailing_zeros() as usize).or_default().push(b);
+                lives[64 * w + word.trailing_zeros() as usize].push(b);
                 word &= word - 1;
             }
         }
     }
-    let mut order: Vec<(f64, usize)> =
-        blocks_of.iter().map(|(&v, bs)| (bs.iter().map(|b| b.1).sum::<f64>(), v)).filter(|x| x.0 > 0.0).collect();
+    let mut order: Vec<(f64, usize)> = blocks_of
+        .iter()
+        .enumerate()
+        .map(|(v, bs)| (bs.iter().map(|b| b.1).sum::<f64>(), v))
+        .filter(|x| x.0 > 0.0)
+        .collect();
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     // Where the value looked at has the register looked at, by block; how
     // much its reads there are worth.
     let mut inside = vec![false; nb];
     let mut worth = vec![0f64; nb];
+    // The part of the blocks that have it each of them is of.
+    let mut group = vec![usize::MAX; nb];
     // A long function has many values in memory that live long: the work is
     // bounded by its size.
     let mut work = 64 * position as usize + 100_000;
     for (_, v) in order {
         let class = code.classes[v];
-        let named = &blocks_of[&v];
+        let named = &blocks_of[v];
         for n in named {
             worth[n.0] = n.1;
         }
-        let mut around = lives.remove(&v).unwrap_or_default();
+        let mut around = std::mem::take(&mut lives[v]);
         around.extend(named.iter().filter(|n| n.1 > 0.0 && !live(n.0, v)).map(|n| n.0));
         // Whether `v` may have `p` in a block: nothing else does, or values
         // of its web that may share it.
@@ -1495,22 +1505,19 @@ fn in_blocks<R: RegInfo>(
             }
             blocks.retain(|&b| inside[b]);
             // Each part of what is left on its own.
-            let mut group: HashMap<usize, usize> = HashMap::new();
             let mut gains = vec![];
             for &b in &blocks {
-                if group.contains_key(&b) {
+                if group[b] != usize::MAX {
                     continue;
                 }
                 let mut gain = 0.0;
                 let mut todo = vec![b];
-                group.insert(b, gains.len());
+                group[b] = gains.len();
                 while let Some(b) = todo.pop() {
                     gain += worth[b] - 1.25 * entry(&inside, b);
                     for &c in succs[b].iter().chain(&preds[b]) {
-                        if inside[c]
-                            && let Entry::Vacant(e) = group.entry(c)
-                        {
-                            e.insert(gains.len());
+                        if inside[c] && group[c] == usize::MAX {
+                            group[c] = gains.len();
                             todo.push(c);
                         }
                     }
@@ -1520,7 +1527,7 @@ fn in_blocks<R: RegInfo>(
             for &b in &blocks {
                 inside[b] = false;
             }
-            blocks.retain(|b| gains[group[b]] > 0.0);
+            blocks.retain(|&b| gains[std::mem::replace(&mut group[b], usize::MAX)] > 0.0);
             // A register the function does not write yet may be one it has
             // to keep for its caller.
             let new = if anywhere & 1 << p == 0 { 2.0 } else { 0.0 };
