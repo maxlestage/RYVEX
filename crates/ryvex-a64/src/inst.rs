@@ -226,6 +226,13 @@ pub struct Inline {
     pub statement: Option<ryvex_asm::statement::Statement>,
     pub uses: Vec<Reg>,
     pub defs: Vec<Reg>,
+    /// The operands of a statement whose registers the allocator chooses
+    /// (see [`ryvex_asm::statement::is_free`]), by their numbers; `uses` and
+    /// `defs` are empty then.
+    pub free: Vec<(usize, Reg, Access)>,
+    /// It gives a value from its operands and nothing else
+    /// ([`ryvex_ir::Asm::is_computation`]).
+    pub computation: bool,
     pub clobbers: u128,
 }
 
@@ -869,6 +876,7 @@ impl MachInst for Inst {
             }
             Inst::Asm(a) => {
                 a.uses.iter_mut().for_each(|r| f(r, Use));
+                a.free.iter_mut().for_each(|(_, r, access)| f(r, *access));
                 a.defs.iter_mut().for_each(|r| f(r, Def))
             }
             Inst::Svc { args } => {
@@ -1652,6 +1660,10 @@ impl Asm {
                 if let Some(statement) = &a.statement {
                     // Encoded once already, before the lowering.
                     let slot = |_| unreachable!("an address is in a register");
+                    let mut statement = std::borrow::Cow::Borrowed(statement);
+                    for &(i, r, _) in &a.free {
+                        statement.to_mut().set_register(i, r.num() - if r.num() < V0 { 0 } else { V0 });
+                    }
                     let code = statement.encode(start, &slot).expect("a statement that was checked");
                     self.code.extend_from_slice(&code.bytes);
                     self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));

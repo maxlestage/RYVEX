@@ -329,7 +329,9 @@ impl Statement {
 /// forget to say it), or several whose results are in general registers when
 /// all they read is in those of vectors; it names no register, overwrites
 /// none, leaves the stack where it is, and wants none of the narrower classes.
-pub fn is_free(asm: &Asm) -> bool {
+/// On AArch64 it writes no list of several registers, which must follow each
+/// other.
+pub fn is_free(machine: Machine, asm: &Asm) -> bool {
     let class = |o: &AsmOperand| match o {
         AsmOperand::Out { place: AsmPlace::Class(c), .. } => Some((true, *c)),
         AsmOperand::In { place: AsmPlace::Class(c), .. } => Some((false, *c)),
@@ -341,13 +343,19 @@ pub fn is_free(asm: &Asm) -> bool {
     let one = !asm.template.trim().contains(['\n', ';']);
     let stack = |line: &str| ["call", "push", "pop", "enter", "leave"].iter().any(|n| line.trim().starts_with(n));
     let any = |p: &AsmPlace| matches!(p, AsmPlace::Class(AsmClass::Int | AsmClass::Vector));
+    let t = &asm.template;
+    let special = if machine == Machine::Aarch64 {
+        t.split('{').skip(1).any(|l| l.split('}').next().is_some_and(|l| !l.contains('%') || l.contains([',', '-'])))
+    } else {
+        // Two dialects, or the second byte of a register, which few of them
+        // have.
+        t.contains('{') || t.contains("%h")
+    };
     asm.clobbers.is_empty()
         && !asm.is_empty()
         && (one || asm.operands.iter().all(apart))
-        && !asm.template.contains('{')
-        && !asm.template.split(['\n', ';']).any(stack)
-        // The second byte of a register, which few of them have.
-        && !asm.template.contains("%h")
+        && !special
+        && !t.split(['\n', ';']).any(stack)
         && asm.operands.iter().all(|o| match o {
             AsmOperand::Out { place, early, .. } => !early && any(place),
             AsmOperand::In { place, .. } => matches!(place, AsmPlace::Constant(_)) || any(place),

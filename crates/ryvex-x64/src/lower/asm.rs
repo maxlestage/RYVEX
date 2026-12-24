@@ -72,7 +72,7 @@ impl Lower<'_> {
         }
         let statement =
             prepare(&target(self.conv, &[], true), &self.p.func, asm).expect("a statement checked before lowering");
-        if is_free(asm) {
+        if is_free(Machine::X86_64, asm) {
             return self.free_asm(v, asm, statement);
         }
         // The scratch registers last: the copies before may use them.

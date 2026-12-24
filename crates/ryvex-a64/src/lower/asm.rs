@@ -1,10 +1,15 @@
 //! Inline assembly: its operands go to the registers chosen for them before
-//! the statement, and leave them after, as those of a call.
+//! the statement, and leave them after, as those of a call. Those of a
+//! statement of one instruction are in the registers the allocator gives
+//! them ([`is_free`]), as those of the instructions of the backend: the
+//! functions of `<arm_neon.h>` are such statements.
 
 use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{Pool, Reg as Named};
-use ryvex_asm::statement::{Target, prepare};
+use ryvex_asm::statement::{Statement, Target, is_free, prepare};
+use ryvex_codegen::regalloc::Access;
+use ryvex_ir::{AsmOperand, AsmPlace};
 
 /// The registers a statement may be given: those a call overwrites first.
 /// x16, x17, v30 and v31, which hold for an instruction the values that are
@@ -54,10 +59,14 @@ impl Lower<'_> {
         // What is left of an empty statement keeps the loads and the stores
         // around it in their order.
         if ryvex_codegen::asm::is_barrier(asm) {
-            let empty = Inline { statement: None, uses: vec![], defs: vec![], clobbers: 0 };
+            let empty =
+                Inline { statement: None, uses: vec![], defs: vec![], free: vec![], computation: false, clobbers: 0 };
             return self.e(Inst::Asm(Box::new(empty)));
         }
         let statement = prepare(&target(true), &self.p.func, asm).expect("a statement checked before lowering");
+        if is_free(Machine::Aarch64, asm) {
+            return self.free_asm(v, asm, statement);
+        }
         let mut inputs: Vec<(Type, Reg, Reg)> = vec![];
         for &(x, r) in &statement.inputs {
             let src = self.reg(x);
@@ -74,21 +83,17 @@ impl Lower<'_> {
         let outputs = statement.outputs.clone();
         let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
         uses.dedup();
-        self.e(Inst::Asm(Box::new(Inline { statement: Some(statement), uses, defs, clobbers })));
-        // The values: the statement is the first output, each of the others
-        // is read by a `result`.
-        let f = &self.p.func;
-        let mut values: Vec<(Value, Type, Reg)> = vec![];
-        for &x in f.blocks.iter().flat_map(|b| &b.insts) {
-            let n = match f.inst(x) {
-                _ if x == v => 0,
-                I::Result(c, n) if *c == v => *n,
-                _ => continue,
-            };
-            if let Some(&(t, r)) = outputs.get(n as usize) {
-                values.push((x, t, physical(r)));
-            }
-        }
+        self.e(Inst::Asm(Box::new(Inline {
+            statement: Some(statement),
+            uses,
+            defs,
+            free: vec![],
+            computation: false,
+            clobbers,
+        })));
+        let values = self.asm_values(v, outputs.len()).into_iter();
+        let mut values: Vec<(Value, Type, Reg)> =
+            values.map(|(x, n)| (x, outputs[n].0, physical(outputs[n].1))).collect();
         // The scratch registers first: a copy after may use them, and that of
         // the assembler before them all.
         values.sort_by_key(|x| match scratch(x.2) {
@@ -107,6 +112,78 @@ impl Lower<'_> {
         for &(x, t, _) in &values {
             let d = self.reg(x);
             self.canonical(d, t);
+        }
+    }
+
+    /// The values of a statement of `outputs` outputs that something may
+    /// read, with the number of the output of each: the statement itself is
+    /// the first, each of the others is read by a `result`.
+    fn asm_values(&self, v: Value, outputs: usize) -> Vec<(Value, usize)> {
+        let mut values: Vec<(Value, usize)> = (outputs > 0).then_some((v, 0)).into_iter().collect();
+        if outputs > 1 {
+            let f = &self.p.func;
+            for &x in f.blocks.iter().flat_map(|b| &b.insts) {
+                if let I::Result(c, n) = f.inst(x)
+                    && *c == v
+                    && (*n as usize) < outputs
+                {
+                    values.push((x, *n as usize));
+                }
+            }
+        }
+        values
+    }
+
+    /// A statement whose operands may be in any registers of their classes.
+    fn free_asm(&mut self, v: Value, asm: &ryvex_ir::Asm, statement: Statement) {
+        let mut results: Vec<Option<Reg>> = vec![None; statement.outputs.len()];
+        let values = self.asm_values(v, results.len());
+        for &(x, n) in &values {
+            // (Two `result`s of one output: copies after.)
+            if results[n].is_none() {
+                results[n] = Some(self.reg(x));
+            }
+        }
+        let mut free: Vec<(usize, Reg, Access)> = vec![];
+        let mut output = 0;
+        for (i, o) in asm.operands.iter().enumerate() {
+            match o {
+                AsmOperand::Out { ty, .. } => {
+                    let d = results[output].unwrap_or_else(|| self.tmp(class(*ty)));
+                    results[output] = Some(d);
+                    output += 1;
+                    free.push((i, d, Access::Def));
+                }
+                AsmOperand::In { place: AsmPlace::Constant, .. } => {}
+                AsmOperand::In { value, .. } | AsmOperand::Mem { addr: value, .. } => {
+                    if statement.register(i).is_some() {
+                        let r = self.reg(*value);
+                        free.push((i, r, Access::Use));
+                    }
+                }
+                AsmOperand::Tied { value, to } => {
+                    let src = self.reg(*value);
+                    let (_, d, access) =
+                        free.iter_mut().find(|x| x.0 == *to as usize).expect("an output before what is tied to it");
+                    *access = Access::UseDef;
+                    let d = *d;
+                    self.mov(self.ty(*value), d, src);
+                }
+            }
+        }
+        let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
+        let (uses, defs, computation) = (vec![], vec![], asm.is_computation());
+        let inline = Inline { statement: Some(statement), uses, defs, free, computation, clobbers: 0 };
+        self.e(Inst::Asm(Box::new(inline)));
+        for &(x, n) in &values {
+            let (d, src) = (self.reg(x), results[n].expect("a register for each output"));
+            if d != src {
+                self.mov(types[n], d, src);
+            }
+        }
+        for &(x, n) in &values {
+            let d = self.reg(x);
+            self.canonical(d, types[n]);
         }
     }
 }

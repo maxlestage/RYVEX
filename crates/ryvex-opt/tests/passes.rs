@@ -1894,6 +1894,40 @@ b0:
 }
 
 #[test]
+fn sroa_takes_vectors_of_other_lanes() {
+    // A structure of two vectors, written as vectors of `i64` and read by
+    // the lanes its members have.
+    let text = "export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 32, 16
+  v1:i64 = iconst 4294967298
+  v2:i64 = iconst 12884901892
+  v3:i64x2 = vsplat v1
+  v4:i64x2 = vsplat v2
+  store v3, v0
+  store v4, v0+16
+  v5:i32x4 = load v0
+  v6:i32x4 = load v0+16
+  v7:i32x4 = vadd v5, v6
+  store v7, v0
+  v8:i64x2 = load v0
+  v9:i64 = vextract v8, 1
+  v10:i64 = iconst 34
+  v11:i64 = lshr v9, v10
+  v12:i32 = trunc v11
+  ret v12
+}
+";
+    let mut m = parse::module(text).unwrap();
+    for f in &mut m.functions {
+        sroa::run(f);
+        mem2reg::run(f);
+    }
+    check_same(&parse::module(text).unwrap(), &m);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Slot { .. } | Inst::Load(..) | Inst::Store(..))), 0);
+}
+
+#[test]
 fn sroa_leaves_overlapping_and_escaping_slots() {
     let m = apply(
         "fn @use(ptr) -> i64 {

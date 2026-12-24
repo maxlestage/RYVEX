@@ -63,6 +63,7 @@ fn effect(i: &Inst) -> Effect {
         | Inst::StoreFrame { .. }
         | Inst::StoreArg { .. }
         | Inst::StoreFrameV { .. } => Effect::Write(None),
+        Inst::Asm(a) if a.computation => Effect::None,
         Inst::LoadWb { .. }
         | Inst::StoreWb { .. }
         | Inst::CallSym { .. }

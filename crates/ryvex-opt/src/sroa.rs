@@ -130,6 +130,13 @@ impl Uses {
     }
 }
 
+/// Whether two accesses are of one field: of one type, or both of vectors of
+/// one size, whatever their lanes, which `mem2reg` reads and writes as
+/// vectors of one type.
+fn one_field(a: Type, b: Type) -> bool {
+    a == b || a.is_vector() && b.is_vector() && a.bytes() == b.bytes()
+}
+
 /// How a slot is accessed: the distinct (offset, type) pairs, or `None` when
 /// it cannot be split. `users` are the instructions that use the slot, in
 /// the order of the function; `in_term`, whether a terminator uses it.
@@ -143,7 +150,7 @@ fn fields(f: &Function, slot: Value, size: u32, users: &[Value], in_term: bool) 
         if off < 0 || end > size as i64 {
             return false;
         }
-        if fields.contains(&(off, ty)) {
+        if fields.iter().any(|&(o, t)| o == off && one_field(t, ty)) {
             return true;
         }
         // Any other field must not overlap this one.
@@ -220,7 +227,7 @@ pub fn run(f: &mut Function) -> bool {
                 f.add_inst(Inst::Slot { size: t.bytes(), align: a }, Some(Type::Ptr))
             })
             .collect();
-        let at = |o: i32, t: Type| new[fields.iter().position(|&x| x == (o, t)).expect("a field")];
+        let at = |o: i32, t: Type| new[fields.iter().position(|&x| x.0 == o && one_field(x.1, t)).expect("a field")];
         for &v in users {
             let replaced = match f.inst(v) {
                 Inst::Load(a, off) if *a == slot => Some(Inst::Load(at(*off, f.value_type(v)), 0)),
