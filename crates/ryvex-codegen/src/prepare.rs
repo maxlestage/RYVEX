@@ -13,7 +13,7 @@ use crate::regalloc::{EarlyCopies, Reg};
 use crate::srcmap::{Marks, Origin};
 use crate::switches::Table;
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
 
 /// Whether the copies of an edge back to the head of a loop are made
 /// before the branch that takes it, where they may be ([`latch_copies`]).
@@ -60,7 +60,7 @@ impl Prepared {
         let mut func = f.clone();
         fold_offsets(&mut func);
         let cut = crate::switches::split(&mut func, tables, address);
-        let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
+        let latch = if LATCH_COPIES { latches(&mut func, address) } else { vec![None; func.blocks.len()] };
         split_phi_edges(&mut func, &latch);
         let mut latch = latch;
         latch.resize(func.blocks.len(), None);
@@ -409,6 +409,202 @@ pub fn refuse_stack_args(f: &Function, target: &str, room: u32) -> crate::Result
         ))),
         _ => Ok(()),
     }
+}
+
+/// [`latch_copies`], once the values of the next turn are computed as late
+/// as they may be. `while (n--) s += *p++` computes `p + 1` before it reads
+/// `p`, and `n - 1` before the branch looks at `n`: both values then live
+/// at once, and each turn copies one to the other on a block of its own,
+/// which jumps back.
+///
+/// - The next value of a phi, itself plus a constant, that the block goes
+///   on to compute before a read of the phi, goes after it: before what
+///   reads that value first, or to the end of the block.
+/// - A branch back that compares the phi with a constant compares the next
+///   value, with that constant and the step (`n - 1 != -1` for `n != 0`,
+///   whatever the wrap), when nothing else reads the phi after: kept only
+///   where the copies then go before the branch.
+fn latches(f: &mut Function, address: u64) -> Vec<Option<Block>> {
+    let cfg = Cfg::new(f);
+    let dom = DomTree::new(&cfg);
+    let mut pos: Option<Vec<Option<(Block, usize)>>> = None;
+    // The blocks whose branch is changed, as they were.
+    let mut changed: Vec<(Block, Vec<Value>, Term)> = vec![];
+    for b in f.block_ids() {
+        if !cfg.reachable(b) {
+            continue;
+        }
+        let Some(s) = f.block(b).term.successors().into_iter().find(|&s| dom.dominates(s, b)) else { continue };
+        let received: Vec<(Value, Value)> = f
+            .block(s)
+            .insts
+            .iter()
+            .map_while(|&v| match f.inst(v) {
+                Inst::Phi(incoming) => Some(incoming.iter().find(|x| x.0 == b).map(|x| (v, x.1))),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (p, x) in received {
+            let pos = pos.get_or_insert_with(|| ryvex_ir::analysis::positions(f));
+            let Some((at, _)) = pos[x.index()] else { continue };
+            if !dom.dominates(s, at) {
+                continue;
+            }
+            let Some((chain, step)) = next_value(f, p, x) else { continue };
+            // All in one block, whose positions may be old: a move keeps
+            // each value in its block.
+            if chain.iter().any(|v| pos[v.index()].is_none_or(|(c, _)| c != at)) {
+                continue;
+            }
+            sink(f, at, p, &chain);
+            if at == b
+                && let Some(term) = branch_on_next(f, b, p, x, step, address, &dom)
+            {
+                changed.push((b, f.block(b).insts.clone(), f.block(b).term.clone()));
+                let (cond, k, old) = term;
+                let t = f.value_type(x);
+                let k = f.add_inst(Inst::Iconst(k), Some(t));
+                f.blocks[0].insts.push(k);
+                let c = f.add_inst(Inst::Icmp(cond, x, k), Some(Type::I8));
+                let block = f.block_mut(b);
+                block.insts.retain(|&v| Some(v) != old);
+                block.insts.push(c);
+                if let Term::Br(on, ..) = &mut block.term {
+                    *on = c;
+                }
+                pos.resize(f.insts.len(), None);
+            }
+        }
+    }
+    let latch = latch_copies(f);
+    let mut back = false;
+    for (b, insts, term) in changed {
+        if latch[b.index()].is_none() {
+            let block = f.block_mut(b);
+            (block.insts, block.term) = (insts, term);
+            back = true;
+        }
+    }
+    // What a block reads at its end counts for the others.
+    if back { latch_copies(f) } else { latch }
+}
+
+/// For a phi `p` whose next value is `x`, itself plus a constant: what
+/// computes `x` from it, in order (with the copies of bits between a `ptr`
+/// and an integer), and the constant.
+fn next_value(f: &Function, p: Value, x: Value) -> Option<(Vec<Value>, u64)> {
+    let mut chain = vec![];
+    let mut step = None;
+    let mut v = x;
+    while v != p {
+        chain.push(v);
+        v = match *f.inst(v) {
+            Inst::Cast(CastOp::Bitcast, y) if f.ty(y).is_some_and(|t| t.is_int() || t == Type::Ptr) => y,
+            Inst::Bin(op @ (BinOp::Add | BinOp::Sub), y, k, _) if step.is_none() => {
+                let Inst::Iconst(k) = *f.inst(k) else { return None };
+                step = Some(if op == BinOp::Add { k } else { k.wrapping_neg() });
+                y
+            }
+            _ => return None,
+        };
+        if chain.len() > 3 {
+            return None;
+        }
+    }
+    chain.reverse();
+    Some((chain, step?))
+}
+
+/// Moves `chain`, which computes the next value of a phi `p` in the block
+/// `b`, after the reads of `p` that come later there, if none of its values
+/// is read before (see [`latches`]).
+fn sink(f: &mut Function, b: Block, p: Value, chain: &[Value]) {
+    let insts = &f.block(b).insts;
+    let Some(first) = insts.iter().position(|&v| v == chain[0]) else { return };
+    let reads = |v: Value, of: &dyn Fn(Value) -> bool| {
+        let mut found = false;
+        f.inst(v).for_each_arg(|a| found |= of(a));
+        found
+    };
+    let after = || insts.iter().enumerate().skip(first).filter(|(_, v)| !chain.contains(v));
+    // A copy of the bits of the phi is the phi.
+    let mut same = vec![p];
+    let mut last = None;
+    for (i, &v) in after() {
+        if reads(v, &|a| same.contains(&a)) {
+            last = Some(i);
+            if matches!(f.inst(v), Inst::Cast(CastOp::Bitcast, _)) {
+                same.push(v);
+            }
+        }
+    }
+    let to = after().find(|&(_, &v)| reads(v, &|a| chain.contains(&a))).map_or(insts.len(), |(i, _)| i);
+    if last.is_none_or(|last| last >= to) {
+        return;
+    }
+    let (head, tail) = insts.split_at(to);
+    let kept = head.iter().filter(|v| !chain.contains(v)).chain(chain);
+    let moved = kept.chain(tail.iter().filter(|v| !chain.contains(v))).copied().collect();
+    f.block_mut(b).insts = moved;
+}
+
+/// For a block `b` that goes back to the head of a loop when the phi `p`
+/// differs from a constant, or equals it, and computes `x`, that phi plus
+/// `step`: the condition on `x`, the constant it is compared with, and the
+/// comparison it replaces, if the phi has no reader after `x` but the
+/// branch (see [`latches`]).
+fn branch_on_next(
+    f: &Function,
+    b: Block,
+    p: Value,
+    x: Value,
+    step: u64,
+    address: u64,
+    dom: &DomTree,
+) -> Option<(ICond, u64, Option<Value>)> {
+    let t = f.ty(p)?;
+    if !matches!(t, Type::I32 | Type::I64) || f.ty(x) != Some(t) || t.bits() == 64 && address >> 32 == 0 {
+        return None;
+    }
+    let block = f.block(b);
+    let Term::Br(c, ..) = block.term else { return None };
+    let (cond, k, old) = match *f.inst(c) {
+        _ if c == p => (ICond::Ne, 0, None),
+        Inst::Icmp(cond @ (ICond::Eq | ICond::Ne), y, k) if y == p => match *f.inst(k) {
+            Inst::Iconst(k) => (cond, k, Some(c)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // Every instruction that compares has room for the constant.
+    let k = k.wrapping_add(step) & t.mask();
+    if !(-256..256).contains(&t.sext(k)) {
+        return None;
+    }
+    // No other reader of the phi after `x`, nor of the comparison.
+    let made = block.insts.iter().position(|&v| v == x)?;
+    let mut reads = 0;
+    for (u, i) in f.block_ids().flat_map(|u| f.block(u).insts.iter().map(move |&i| (u, i))) {
+        let mut found = false;
+        f.inst(i).for_each_arg(|a| {
+            found |= a == p;
+            reads += u32::from(Some(a) == old);
+        });
+        if !found || Some(i) == old {
+            continue;
+        }
+        let before = if u == b {
+            block.insts.iter().position(|&v| v == i).is_some_and(|at| at <= made)
+        } else {
+            dom.dominates(u, b) && !matches!(f.inst(i), Inst::Phi(_))
+        };
+        if !before {
+            return None;
+        }
+    }
+    let elsewhere = f.block_ids().any(|u| u != b && f.block(u).term.arg().is_some_and(|a| a == p || Some(a) == old));
+    (!elsewhere && reads == 0).then_some((cond, k, old))
 }
 
 /// The edges back to the head of a loop whose copies are made before the
@@ -895,5 +1091,84 @@ b3:
             let f = prepared(&format!("{head}  v2:ptr = iconst {k}\n  v3:ptr = add v0, v2\n{end}"));
             assert!(f.contains("v3:ptr = add v0, v2"), "{f}");
         }
+    }
+
+    /// `while (n--) sum += *p++`, whose exit reads `exit`.
+    fn counted_down(exit: &str) -> Function {
+        parse::function(&format!(
+            "fn @f(ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  jump b1
+b1:
+  v4:i64 = phi [b0: v2], [b1: v12]
+  v5:ptr = phi [b0: v0], [b1: v9]
+  v6:i64 = phi [b0: v1], [b1: v13]
+  v7:i64 = bitcast v5
+  v8:i64 = add v7, v3
+  v9:ptr = bitcast v8
+  v10:i8 = load v5
+  v11:i64 = zext v10
+  v12:i64 = add v4, v11
+  v13:i64 = sub v6, v3
+  br v6, b1, b2
+b2:
+  ret {exit}
+}}
+"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_loop_that_counts_down_copies_before_its_branch() {
+        let p = Prepared::new(&counted_down("v12"));
+        ryvex_ir::verify::function(&p.func).unwrap();
+        assert_eq!((p.latch[1], p.func.blocks.len()), (Some(Block(1)), 3), "{}", p.func);
+        // The pointer goes on after its read, the branch looks at n - 1.
+        let insts = &p.func.block(Block(1)).insts;
+        let at = |v: u32| insts.iter().position(|&x| x == Value(v)).unwrap();
+        assert!(at(10) < at(7) && at(7) < at(8) && at(8) < at(9), "{}", p.func);
+        let Term::Br(c, ..) = p.func.block(Block(1)).term else { panic!("{}", p.func) };
+        let Inst::Icmp(ICond::Ne, Value(13), k) = *p.func.inst(c) else { panic!("{}", p.func) };
+        assert!(matches!(p.func.inst(k), Inst::Iconst(u64::MAX)), "{}", p.func);
+    }
+
+    /// What the phi held is read after the loop, or the copies stay: the
+    /// branch is as it was.
+    #[test]
+    fn a_loop_whose_count_is_read_after_keeps_its_branch() {
+        let p = Prepared::new(&counted_down("v6"));
+        ryvex_ir::verify::function(&p.func).unwrap();
+        assert_eq!(p.latch[1], None);
+        assert!(matches!(p.func.block(Block(1)).term, Term::Br(Value(6), ..)), "{}", p.func);
+        // Two values that trade places: no copies before the branch.
+        let f = parse::function(
+            "fn @f(i64, i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = iconst 1
+  jump b1
+b1:
+  v4:i64 = phi [b0: v0], [b1: v5]
+  v5:i64 = phi [b0: v1], [b1: v4]
+  v6:i64 = phi [b0: v2], [b1: v7]
+  v7:i64 = sub v6, v3
+  br v6, b1, b2
+b2:
+  ret v4
+}
+",
+        )
+        .unwrap();
+        let p = Prepared::new(&f);
+        ryvex_ir::verify::function(&p.func).unwrap();
+        assert_eq!(p.latch[1], None);
+        assert!(matches!(p.func.block(Block(1)).term, Term::Br(Value(6), ..)), "{}", p.func);
     }
 }
