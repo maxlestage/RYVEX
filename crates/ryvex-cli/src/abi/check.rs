@@ -18,7 +18,7 @@ use ryvex_c::types::Types;
 use ryvex_codegen::{Abi, Arch, Backend, Os, Target, elf};
 use ryvex_ir::Linkage;
 use ryvex_opt::Level;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -290,10 +290,15 @@ fn runner(target: Target) -> Result<Runner, String> {
 /// Runs a program, at most `seconds`: its status, `None` when a signal
 /// ended it.
 fn run(cmd: &mut Command, seconds: u64) -> Result<Option<i32>, String> {
+    run_with(cmd, seconds, Stdio::null())
+}
+
+/// As [`run`], with its output for errors.
+fn run_with(cmd: &mut Command, seconds: u64, errors: Stdio) -> Result<Option<i32>, String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn()
         .map_err(|e| format!("cannot run {cmd:?}: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -308,6 +313,33 @@ fn run(cmd: &mut Command, seconds: u64) -> Result<Option<i32>, String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// What wine says when it loses its server, which happens on a loaded
+/// machine: the program did not run, or not to its end.
+const WINE_LOST: &str = "wine client error";
+
+/// Runs a Windows program under wine, in its directory, at most `seconds`.
+/// A run that wine itself fails ([`WINE_LOST`]) is run again, up to two
+/// times, and is an error after that: its status is not one the program
+/// gave. Any other failure is told as it is, the first time.
+fn run_wine(wine: &str, exe: &Path, seconds: u64) -> Result<Option<i32>, String> {
+    let dir = exe.parent().ok_or("a program without a directory")?;
+    // To a file: the server wine starts on its first run holds a pipe open.
+    let errors = exe.with_extension("stderr");
+    for _ in 0..3 {
+        let file = std::fs::File::create(&errors).map_err(|e| format!("{}: {e}", errors.display()))?;
+        // Wine 9 stops at once when TMPDIR is set; its first run sets up its
+        // prefix, which takes a while.
+        let mut cmd = Command::new(wine);
+        cmd.arg(exe).current_dir(dir).env("WINEDEBUG", "-all").env_remove("TMPDIR");
+        let status = run_with(&mut cmd, seconds, file.into())?;
+        let said = std::fs::read(&errors).map_err(|e| format!("{}: {e}", errors.display()))?;
+        if status == Some(0) || !String::from_utf8_lossy(&said).contains(WINE_LOST) {
+            return Ok(status);
+        }
+    }
+    Err(format!("wine lost its server three times ({WINE_LOST})"))
 }
 
 /// Who compiles a side.
@@ -549,13 +581,7 @@ fn link_and_run(
                     .arg(format!("/out:{}", exe.display()))
                     .args(&files),
             )?;
-            Ok(wine.as_ref().map(|wine| {
-                // Wine 9 stops at once when TMPDIR is set; its first run sets
-                // up its prefix, which takes a while.
-                let mut cmd = Command::new(wine);
-                cmd.arg(&exe).current_dir(&dir.0).env("WINEDEBUG", "-all").env_remove("TMPDIR");
-                run(&mut cmd, 180)
-            }))
+            Ok(wine.as_ref().map(|wine| run_wine(wine, &exe, 180)))
         }
         Runner::Macos => {
             let objects: Vec<Vec<u8>> = objects.iter().map(|o| o.to_vec()).collect();
@@ -564,5 +590,50 @@ fn link_and_run(
             dir.write(name, exe_bytes)?;
             Ok(None)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A program in the place of wine, which writes a line at each run: what
+    /// it does is `body`, where `$n` is the number of the run. What
+    /// [`run_wine`] says, and how many runs it took.
+    fn with(name: &str, body: &str) -> (Result<Option<i32>, String>, usize) {
+        let dir = std::env::temp_dir().join(format!("ryvex-abi-wine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wine = dir.join("wine");
+        let runs = dir.join("runs");
+        let text = format!("#!/bin/sh\necho >> '{0}'\nn=$(wc -l < '{0}')\n{body}\n", runs.display());
+        std::fs::write(&wine, text).unwrap();
+        std::fs::set_permissions(&wine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test may fork while the file is still open for writing:
+        // running it then fails for a moment (ETXTBSY).
+        let mut got = run_wine(wine.to_str().unwrap(), &dir.join("a.exe"), 60);
+        while matches!(&got, Err(e) if e.contains("Text file busy")) {
+            std::thread::sleep(Duration::from_millis(5));
+            got = run_wine(wine.to_str().unwrap(), &dir.join("a.exe"), 60);
+        }
+        let count = std::fs::read(&runs).unwrap().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        (got, count)
+    }
+
+    /// Only a run that wine itself fails is run again.
+    #[test]
+    fn a_lost_server_of_wine_is_no_failure_of_the_program() {
+        let lost = "echo 'wine client error:0: sendmsg: Broken pipe' >&2; exit 1";
+        assert_eq!(with("first", &format!("[ $n = 1 ] && {{ {lost}; }}\nexit 0")), (Ok(Some(0)), 2));
+        // The status of the program is told, after a lost server too.
+        assert_eq!(with("then", &format!("[ $n = 1 ] && {{ {lost}; }}\nexit 3")), (Ok(Some(3)), 2));
+        let (got, runs) = with("always", lost);
+        assert!(got.unwrap_err().contains("wine lost its server"));
+        assert_eq!(runs, 3);
+        // Another failure is not run again, whatever is said of it.
+        assert_eq!(with("fails", "echo 'wine: Unhandled page fault' >&2; exit 5"), (Ok(Some(5)), 1));
+        assert_eq!(with("killed", "kill -9 $$"), (Ok(None), 1));
     }
 }
