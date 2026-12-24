@@ -27,7 +27,7 @@ impl Fx<'_, '_> {
     }
 
     /// The bits of a constant scalar, if the value is one.
-    fn constant_bits(&self, v: Value) -> Option<u64> {
+    pub(crate) fn constant_bits(&self, v: Value) -> Option<u64> {
         match *self.f.inst(v) {
             Inst::Iconst(x) => Some(x),
             Inst::Fconst(x) if self.ty(v) == Type::F32 => Some((x as f32).to_bits() as u64),

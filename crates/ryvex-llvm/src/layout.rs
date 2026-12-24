@@ -384,8 +384,7 @@ impl<'m> Layout<'m> {
                 out.push(Leaf { ty: Type::I64, bits: 64, offset: base + high });
             }
             // A wider integer: words of 64 bits, the lowest first, the last
-            // one as wide as what is left. It is only read, written,
-            // widened and cut.
+            // one as wide as what is left (see `crate::wide`).
             Ty::Int(b) if *b > 64 => {
                 let bytes = (*b as u64).div_ceil(8);
                 for i in 0..b.div_ceil(64) {

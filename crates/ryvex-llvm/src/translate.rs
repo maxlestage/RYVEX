@@ -3056,6 +3056,17 @@ impl<'a, 'm> Fx<'a, 'm> {
         if let Some(bits) = self.two_words(ty) {
             return self.two_words_bin(op, bits, &a, &b);
         }
+        if let Some(bits) = self.many_words(ty) {
+            return self.many_words_bin(op, ty, bits, &a, &b);
+        }
+        // A vector of integers of several words, each on its own.
+        if let Some((e, words)) = self.wide_lanes(ty)? {
+            let mut out = vec![];
+            for (x, y) in a.chunks(words).zip(b.chunks(words)) {
+                out.extend(self.binop(op, &e, x.to_vec(), y.to_vec())?);
+            }
+            return Ok(out);
+        }
         let (n, e) = self.lanes(ty)?;
         let sc = self.scalar(&e)?;
         if a.len() != n || b.len() != n {
@@ -3131,6 +3142,16 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         if let Some(bits) = self.two_words(ty) {
             return Ok(vec![self.two_words_cmp(cond, bits, &a, &b)?]);
+        }
+        if let Some(bits) = self.many_words(ty) {
+            return Ok(vec![self.many_words_cmp(cond, bits, &a, &b)?]);
+        }
+        if let Some((e, words)) = self.wide_lanes(ty)? {
+            let mut out = vec![];
+            for (x, y) in a.chunks(words).zip(b.chunks(words)) {
+                out.extend(self.icmp_op(cond, &e, x.to_vec(), y.to_vec())?);
+            }
+            return Ok(out);
         }
         let (_, e) = self.lanes(ty)?;
         let sc = self.scalar(&e)?;
@@ -3293,8 +3314,13 @@ impl<'a, 'm> Fx<'a, 'm> {
         {
             return Ok(r);
         }
-        let bits_of_fp80 = op == "bitcast" && (self.is_fp80(from) || self.is_fp80(to));
-        if (self.is_wide(from) || self.is_wide(to)) && !bits_of_fp80 {
+        // The bits of a wide integer as another type of this size: through
+        // memory, where it fills its bytes.
+        let words = |t: &Ty| !matches!(self.lay().resolve(t), Ok(Ty::Int(b)) if b % 8 != 0);
+        let same_size = |s: &Self| Ok::<_, Error>(s.lay().store_size(from)? == s.lay().store_size(to)?);
+        let fp80 = self.is_fp80(from) || self.is_fp80(to);
+        let bits_of = op == "bitcast" && (fp80 || words(from) && words(to) && same_size(self)?);
+        if (self.is_wide(from) || self.is_wide(to)) && !bits_of {
             return self.wide_convert(op, from, v, to);
         }
         if op == "bitcast" || op == "addrspacecast" {
@@ -3347,6 +3373,16 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         if self.is_i128(from) || self.is_i128(to) {
             return self.i128_convert(op, from, v, to);
+        }
+        // Vectors of integers of several words, each on its own.
+        let (n, fe) = self.lanes(from)?;
+        let (m, te) = self.lanes(to)?;
+        if n == m && (self.wide_lanes(from)?.is_some() || self.wide_lanes(to)?.is_some()) {
+            let mut out = vec![];
+            for x in v.chunks(self.leaves(&fe)?.len()) {
+                out.extend(self.convert(op, &fe, x.to_vec(), &te)?);
+            }
+            return Ok(out);
         }
         let (n, fe) = self.lanes(from)?;
         let (_, te) = self.lanes(to)?;

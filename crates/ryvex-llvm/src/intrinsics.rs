@@ -701,6 +701,9 @@ impl Fx<'_, '_> {
             "sadd" | "uadd" | "ssub" | "usub" if parts.get(1) == Some(&"sat") => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
+                if self.is_i128(ty) {
+                    return self.i128_saturated(base, &x, &y);
+                }
                 let bits = self.word_bits(ty)?;
                 let mut out = vec![];
                 for i in 0..x.len() {
@@ -1458,5 +1461,22 @@ impl Fx<'_, '_> {
         let mut out = r;
         out.push(o);
         Ok(out)
+    }
+
+    /// `llvm.uadd.sat` and the others on `i128`: the result, or the bound
+    /// it went past.
+    fn i128_saturated(&mut self, base: &str, x: &[Value], y: &[Value]) -> Result<Vec<Value>, Error> {
+        let r = self.i128_overflow(base, x, y)?;
+        let bound = match base {
+            "uadd" => [self.iconst(Type::I64, u64::MAX); 2],
+            "usub" => [self.iconst(Type::I64, 0); 2],
+            // On the side of the sign of `x`: what is added has the same,
+            // what is subtracted the opposite.
+            _ => {
+                let sign = self.bin_k(BinOp::AShr, x[1], 63);
+                [self.bin_k(BinOp::Xor, sign, u64::MAX), self.bin_k(BinOp::Xor, sign, u64::MAX >> 1)]
+            }
+        };
+        Ok((0..2).map(|i| self.select(r[2], bound[i], r[i])).collect())
     }
 }

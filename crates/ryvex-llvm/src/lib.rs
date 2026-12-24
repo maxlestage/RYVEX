@@ -185,6 +185,7 @@ mod module_asm;
 mod parser;
 mod ssp;
 mod vectors;
+mod wide;
 mod x87;
 
 pub use ryvex_codegen::{Arch, Os, Target};
