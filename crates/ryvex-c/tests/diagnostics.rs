@@ -275,12 +275,6 @@ fn symbols_for_the_linker() {
     let constant = "the initializer of an object with static storage is not constant";
     check("extern int a __attribute__((weak));\nint b = &a ? 1 : 2;\n", 2, 12, constant);
     check("extern int a;\nint *p = &a;\nextern int a __attribute__((weak));\nint b = !&a;\n", 4, 9, constant);
-    check(
-        "extern _Thread_local int a __attribute__((weak));\nint f(void) { return &a != 0; }\n",
-        1,
-        43,
-        "a thread-local variable that may be absent ('a') is not supported",
-    );
     // macOS has no other names, and its sections are in a segment.
     let macos = || Options::for_target(Target::new(Arch::Aarch64, Os::Macos), Level::O0);
     let aliases = "the attribute 'alias' is not supported on macOS";
@@ -290,7 +284,37 @@ fn symbols_for_the_linker() {
     check_as(macos(), "int a __attribute__((section(\"records\")));\n", 1, 30, section);
 }
 
-/// `__builtin_setjmp` where its backend writes it, with the buffer of GCC;
+/// A thread-local variable that may be absent is refused, however the unit
+/// says it is weak: where no object defines it, clang compiles `&a` to the
+/// address of other data of the thread, and `if (&a)` is true. One the unit
+/// defines may be weak.
+#[test]
+fn a_thread_local_variable_that_may_be_absent_is_refused() {
+    let refused = [
+        ("extern _Thread_local int a __attribute__((weak));\nint f(void) { return &a != 0; }\n", 1, 43),
+        (
+            "extern _Thread_local int a;\nextern _Thread_local int a __attribute__((weak));\nint *f(void) { return &a; }\n",
+            2,
+            43,
+        ),
+        ("extern _Thread_local int a;\nint f(void) { return a; }\n#pragma weak a\n", 3, 2),
+        ("int f(void) { extern _Thread_local int a __attribute__((weak)); return a; }\n", 1, 57),
+    ];
+    let message = "a thread-local variable that may be absent ('a') is not supported";
+    let native = format!("{message}: its address would not be null then");
+    for arch in Arch::ALL.into_iter().filter(|&a| a != Arch::Wasm32) {
+        for (source, line, column) in refused {
+            check_as(Options::new(arch, Level::O0), source, line, column, &native);
+        }
+        let defined = "extern _Thread_local int a __attribute__((weak));\n_Thread_local int a = 3;\nint f(void) { return &a != 0; }\n";
+        ryvex_c::compile_str("t.c", defined, &Options::new(arch, Level::O0)).unwrap();
+    }
+    for target in [Target::new(Arch::X86_64, Os::Windows), Target::new(Arch::Aarch64, Os::Macos)] {
+        check_as(Options::for_target(target, Level::O0), refused[0].0, 1, 43, message);
+    }
+}
+
+/// `__builtin_setjmp` where its backend writes it, with the buffer of clang;
 /// elsewhere a refusal, not a call of a function that is not there.
 #[test]
 fn builtin_setjmp_of_the_other_targets() {

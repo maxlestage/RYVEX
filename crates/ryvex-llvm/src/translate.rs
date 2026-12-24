@@ -530,9 +530,13 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     let functions = m.functions.iter().filter(|f| f.linkage == llvm::Linkage::ExternWeak).map(|f| &f.name);
     let globals = m.globals.iter().filter(|g| g.linkage == llvm::Linkage::ExternWeak);
     if let Some(g) = globals.clone().find(|g| g.thread_local) {
+        // Its place is an offset in the memory of the thread: the address the
+        // program compares with null is that of other data where no object
+        // defines it, with the code of clang too.
+        let why = if target.native_tls() { ": its address would not be null then" } else { "" };
         return Err(Error::new(
             g.line,
-            format!("@{}: a thread-local variable that may be absent (extern_weak) is not supported", g.name),
+            format!("@{}: a thread-local variable that may be absent (extern_weak) is not supported{why}", g.name),
         ));
     }
     out.weak_refs = functions.chain(globals.map(|g| &g.name)).map(|n| symbol(n)).collect();

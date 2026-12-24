@@ -373,7 +373,14 @@ impl Parser {
                 return err(*loc, format!("'{sym}' is weak, and cannot be static"));
             }
             if !defined.contains(sym) && self.unit.thread_locals.contains(sym) {
-                return err(*loc, format!("a thread-local variable that may be absent ('{sym}') is not supported"));
+                // Its place is an offset in the memory of the thread: with
+                // every linker and every `ld.so` of the targets, `&sym` is
+                // that of other data where no object defines it.
+                let why = if self.unit.elf_tls { ": its address would not be null then" } else { "" };
+                return err(
+                    *loc,
+                    format!("a thread-local variable that may be absent ('{sym}') is not supported{why}"),
+                );
             }
         }
         // What a declaration alone says of a symbol of another module.

@@ -2280,7 +2280,10 @@ fn what_no_object_says_of_a_symbol_is_refused() {
     let e = error("@a = alias i32, ptr @b\n@b = external global i32\n");
     assert!(e.message.contains("an alias of what the module does not define"), "{e}");
     let e = error("@t = extern_weak thread_local global i32\n");
-    assert!(e.message.contains("thread-local variable that may be absent"), "{e}");
+    assert!(
+        e.message.ends_with("may be absent (extern_weak) is not supported: its address would not be null then"),
+        "{e}"
+    );
     let e = error("@i = ifunc i32 (), ptr @r\ndefine ptr @r() {\n  ret ptr null\n}\n");
     assert!(e.message.contains("ifunc"), "{e}");
 }
