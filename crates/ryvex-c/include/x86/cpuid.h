@@ -89,21 +89,19 @@ static __inline unsigned int __get_cpuid_max(unsigned int __leaf, unsigned int *
     return __a;
 }
 
-/* What the processor answers for a leaf: 0 if it has none. */
-static __inline int __get_cpuid(unsigned int __leaf, unsigned int *__a, unsigned int *__b, unsigned int *__c,
-                                unsigned int *__d) {
-    unsigned int __max = __get_cpuid_max(__leaf & 0x80000000u, 0);
-    if (__max == 0 || __max < __leaf) return 0;
-    __cpuid(__leaf, *__a, *__b, *__c, *__d);
-    return 1;
-}
-
+/* What the processor answers for a part of a leaf: 0, and nothing written, if
+   the range of the leaf ends before it. */
 static __inline int __get_cpuid_count(unsigned int __leaf, unsigned int __count, unsigned int *__a, unsigned int *__b,
                                       unsigned int *__c, unsigned int *__d) {
-    unsigned int __max = __get_cpuid_max(__leaf & 0x80000000u, 0);
-    if (__max == 0 || __max < __leaf) return 0;
-    __cpuid_count(__leaf, __count, *__a, *__b, *__c, *__d);
-    return 1;
+    const int __there = __leaf <= __get_cpuid_max(__leaf & 0x80000000u, 0);
+    if (__there) __cpuid_count(__leaf, __count, *__a, *__b, *__c, *__d);
+    return __there;
+}
+
+/* The same for a leaf that has no parts, or for its first part. */
+static __inline int __get_cpuid(unsigned int __leaf, unsigned int *__a, unsigned int *__b, unsigned int *__c,
+                                unsigned int *__d) {
+    return __get_cpuid_count(__leaf, 0, __a, __b, __c, __d);
 }
 
 #endif
