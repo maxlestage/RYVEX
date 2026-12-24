@@ -546,6 +546,9 @@ pub struct Parser {
     /// Whether the unit needs the functions of [`crate::complex`] for the
     /// numbers of `double`, and for those of `float`.
     complex_functions: Cell<(bool, bool)>,
+    /// Whether it asks the processor what it has, by the functions of
+    /// [`crate::cpuid`].
+    cpu_functions: bool,
     /// The symbols of the functions declared `inline` with `gnu_inline`.
     gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
@@ -796,6 +799,7 @@ impl Parser {
             gnu_copies: HashMap::new(),
             inline_copies: vec![],
             complex_functions: Cell::default(),
+            cpu_functions: false,
             gnu_inline: HashSet::new(),
             c23: false,
             dialect: Dialect::default(),
@@ -1157,6 +1161,9 @@ impl Parser {
             self.external_decl()?;
         }
         self.define_complex_functions()?;
+        if self.cpu_functions {
+            self.define(&crate::cpuid::own_functions())?;
+        }
         // Tentative definitions of arrays of unknown size have one element.
         for g in &mut self.unit.globals {
             if let Type::Array(e, None) = &g.ty {

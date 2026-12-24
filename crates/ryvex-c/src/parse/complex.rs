@@ -119,18 +119,23 @@ impl Parser {
             if !needed {
                 continue;
             }
-            let loc = self.loc();
-            let source = crate::complex::own_functions(float);
-            let mut tokens = crate::lex::tokenize(&source, loc.file, crate::lex::Syntax::default());
-            tokens.iter_mut().for_each(|t| t.loc = loc);
-            self.toks = tokens;
-            self.pos = 0;
-            while !self.at_end() {
-                self.external_decl()?;
-            }
+            self.define(&crate::complex::own_functions(float))?;
         }
         // What the functions themselves compute needs no others.
         self.complex_functions.take();
+        Ok(())
+    }
+
+    /// Reads declarations of RYVEX, in C, after those of the unit.
+    pub(super) fn define(&mut self, source: &str) -> Result<()> {
+        let loc = self.loc();
+        let mut tokens = crate::lex::tokenize(source, loc.file, crate::lex::Syntax::default());
+        tokens.iter_mut().for_each(|t| t.loc = loc);
+        self.toks = tokens;
+        self.pos = 0;
+        while !self.at_end() {
+            self.external_decl()?;
+        }
         Ok(())
     }
 

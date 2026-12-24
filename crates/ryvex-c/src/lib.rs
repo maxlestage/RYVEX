@@ -366,6 +366,10 @@
 //! `.p2align`, the registers of x87, MMX and AVX-512. The other targets
 //! take an empty statement only, a barrier for the optimizer.
 //!
+//! `__builtin_cpu_supports("avx2")`, `__builtin_cpu_is("haswell")` and
+//! `__builtin_cpu_init` ask the processor of x86 what it has, by functions
+//! of the unit's own ([`cpuid`]); they are refused on the others.
+//!
 //! `_Complex` numbers ([`complex`]) of `float`, `double` and `long double`,
 //! and those of integers of GNU C, are passed and returned as clang does on
 //! each target ([`abi`]), with the constants (`1.0i`, `2.0fj`), `__real__`,
@@ -400,6 +404,7 @@ pub mod codegen;
 pub mod complex;
 pub mod consteval;
 pub mod contract;
+pub mod cpuid;
 pub mod debug;
 pub mod diag;
 pub mod fortify;

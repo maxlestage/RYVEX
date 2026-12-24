@@ -12,11 +12,14 @@
 //! - `__builtin_choose_expr`, `__builtin_classify_type`,
 //!   `__builtin_prefetch`, `__builtin_assume`, `__builtin_assume_aligned`,
 //!   the alignments (`__builtin_align_up`...), and the addresses of the
-//!   frame of the function and of what it returns to, at level 0 only.
+//!   frame of the function and of what it returns to, at level 0 only;
+//! - what the processor of x86 has (`__builtin_cpu_supports`...), see
+//!   [`crate::cpuid`].
 
 use super::expr::{bx, mk};
 use super::fortify::has_side_effects;
 use super::*;
+use crate::cpuid;
 
 /// Functions of the C library by prototype: the result, `:`, then the
 /// parameters. `v` is `void`, `i` `int`, `l` `long`, `L` `long long`, `z`
@@ -300,6 +303,7 @@ impl Parser {
                 let call = self.finish_call(self.rvalue(callee), f, args, loc)?;
                 mk(ExprKind::Comma(bx(call), bx(mk(ExprKind::Trap, Type::Void, loc))), Type::Void, loc)
             }
+            "cpu_init" | "cpu_supports" | "cpu_is" if self.is("(") => return self.cpu_builtin(base, loc).map(Some),
             // The operand chosen by a constant, as it is written: its type
             // and what it refers to are those of the whole.
             "choose_expr" => {
@@ -422,6 +426,55 @@ impl Parser {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// `__builtin_cpu_init`, `__builtin_cpu_supports` and
+    /// `__builtin_cpu_is`: 1 or 0, by the functions of [`cpuid`].
+    fn cpu_builtin(&mut self, base: &str, loc: Loc) -> Result<Expr> {
+        if !matches!(self.arch, Arch::X86_64 | Arch::I686) {
+            return err(loc, format!("'__builtin_{base}' is there on x86 only: ask the system what the processor has"));
+        }
+        self.cpu_functions = true;
+        self.expect("(")?;
+        if base == "cpu_init" {
+            self.expect(")")?;
+            return self.cpu_call("__ryvex_cpu_init", &[], loc);
+        }
+        let at = self.loc();
+        if self.peek().kind != Kind::Str {
+            return err(at, format!("the argument of '__builtin_{base}' is a string literal"));
+        }
+        let (text, _) = self.string_literal()?;
+        self.expect(")")?;
+        let name = String::from_utf8_lossy(&text[..text.len() - 1]).into_owned();
+        if base == "cpu_is" {
+            let Some((word, first, last)) = cpuid::is(&name) else {
+                return err(at, format!("{name:?} is not a processor of x86 that '__builtin_cpu_is' knows"));
+            };
+            return self.cpu_call("__ryvex_cpu_is", &[word as u32, first, last], loc);
+        }
+        let Some(words) = cpuid::supports(&name) else {
+            return err(at, format!("{name:?} is not an extension of x86 that '__builtin_cpu_supports' knows"));
+        };
+        let mut all = None;
+        for (word, bits) in words {
+            let has = self.cpu_call("__ryvex_cpu_has", &[word as u32, bits], loc)?;
+            all = Some(match all {
+                Some(before) => self.binary_expr("&", before, has, loc)?,
+                None => has,
+            });
+        }
+        Ok(all.expect("a word at least"))
+    }
+
+    /// A call of a function of [`cpuid`], which gives an `int`.
+    fn cpu_call(&mut self, name: &str, args: &[u32], loc: Loc) -> Result<Expr> {
+        let word = Type::int(IntKind::Int, false);
+        let params = vec![word.clone(); args.len()];
+        let f = Rc::new(FuncType { ret: INT, params, variadic: false, prototyped: true });
+        let args = args.iter().map(|&n| Expr::int(n.into(), word.clone(), loc)).collect();
+        let callee = mk(ExprKind::Global(name.into()), Type::Func(f.clone()), loc);
+        self.finish_call(self.rvalue(callee), f, args, loc)
     }
 
     /// `__builtin_is_aligned(p, n)`, `__builtin_align_up` and
