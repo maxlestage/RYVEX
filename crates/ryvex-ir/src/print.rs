@@ -371,7 +371,9 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
 
 fn asm_text(asm: &Asm) -> String {
     let mut text = "asm".to_string();
-    for (said, word) in [(asm.volatile, " volatile"), (asm.memory, " memory"), (asm.intel, " intel")] {
+    let words =
+        [(asm.volatile, " volatile"), (asm.memory, " memory"), (asm.intel, " intel"), (asm.anywhere, " anywhere")];
+    for (said, word) in words {
         if said {
             text.push_str(word);
         }

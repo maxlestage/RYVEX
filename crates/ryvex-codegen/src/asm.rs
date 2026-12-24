@@ -88,6 +88,7 @@ pub fn barriers<'a>(f: &'a Function, target: &str, assembler: bool) -> Result<Co
                 intel: false,
                 volatile: true,
                 memory: true,
+                anywhere: false,
                 operands: vec![],
                 clobbers: vec![],
             };

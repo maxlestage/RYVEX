@@ -186,6 +186,73 @@ int main(void) {{
     }
 }
 
+/// An instruction by one lane of 16 bits takes it from `v0` to `v15` alone,
+/// which `w` does not say: compilers give it one of these while there are.
+#[test]
+fn one_lane_of_16_bits_with_many_vectors() {
+    let dir = TempDir::new("asm-lane");
+    let Some(c) = Cross::find(&AARCH64, &dir) else { return };
+    let all = |f: &dyn Fn(usize) -> String| (0..24).map(f).collect::<String>();
+    let text = format!(
+        "#include <stdio.h>
+typedef short v8 __attribute__((vector_size(16)));
+v8 p[24];
+__attribute__((noinline)) v8 f(void) {{
+    v8 r = p[0];
+{}{}    return r;
+}}
+int main(void) {{
+    short wanted = 3;
+    for (int i = 0; i < 24; i++) for (int k = 0; k < 8; k++) p[i][k] = k ? 1000 : 2 * i + 3;
+    for (int i = 0; i < 24; i++) wanted *= 2 * i + 3;
+    for (int i = 0; i < 24; i++) wanted += 2 * i + 3;
+    printf(\"%d bad\\n\", f()[0] != wanted);
+    return 0;
+}}
+",
+        all(&|i| format!("    v8 a{i} = p[{i}];\n"))
+            + &all(&|i| format!("    asm(\"mul %0.8h, %1.8h, %2.h[0]\" : \"=w\"(r) : \"w\"(r), \"w\"(a{i}));\n")),
+        all(&|i| format!("    r += a{i};\n"))
+    );
+    std::fs::write(dir.0.join("f.c"), text).unwrap();
+    for level in ["-O0", "-O1", "-O2"] {
+        let (done, said) = ryvex(&dir, &["cc", "--target", "aarch64", level, "f.c", "-o", "f"]);
+        assert!(done, "{said}");
+        checks(&c, &dir, "f", level);
+    }
+}
+
+/// A statement behind a test of the processor runs only where the test is
+/// passed, even in a loop where it gives the same at each turn.
+#[test]
+fn a_statement_behind_a_test() {
+    let dir = TempDir::new("asm-test");
+    let Some(c) = Cross::find(&HOST, &dir) else { return };
+    let text = "#include <stdio.h>
+typedef int v4 __attribute__((vector_size(16)));
+__attribute__((noinline)) v4 f(v4 a, int has, int n) {
+    v4 s = {0};
+    for (int i = 0; i < n; i++) {
+        v4 r = a;
+        if (has) asm(\"ud2\" : \"=x\"(r) : \"x\"(a));
+        s += r;
+    }
+    return s;
+}
+int main(void) {
+    v4 s = f((v4){1, 2, 3, 4}, 0, 10);
+    printf(\"%d bad\\n\", s[0] != 10 || s[3] != 40);
+    return 0;
+}
+";
+    std::fs::write(dir.0.join("f.c"), text).unwrap();
+    for level in ["-O0", "-O1", "-O2"] {
+        let (done, said) = ryvex(&dir, &["cc", level, "f.c", "-o", "f"]);
+        assert!(done, "{said}");
+        checks(&c, &dir, "f", level);
+    }
+}
+
 /// An empty statement on the targets without an assembler, where the same
 /// program prints what clang's does.
 #[test]

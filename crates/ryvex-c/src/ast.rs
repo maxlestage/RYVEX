@@ -285,7 +285,7 @@ impl ExprKind {
             Comma(a, b) | VaCopy(a, b) | Shuffle(a, b, _) => of(&[a, b]),
             Cond(c, a, b) => of(&[c, a, b]),
             Call(f, _, args) => all(args).max(f.height),
-            SysWrite(args) | Builtin(_, args) => all(args),
+            SysWrite(args) | Builtin(_, args) | Intrinsic(_, args) | Neon(_, args) => all(args),
             Atomic(_, object, args) => all(args).max(object.as_ref().map_or(0, |e| e.height)),
             CompoundLocal(_, init) => init.height(),
             StmtExpr(stmts) => Stmt::height_of(stmts),

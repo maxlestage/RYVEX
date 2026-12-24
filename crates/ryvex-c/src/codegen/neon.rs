@@ -218,6 +218,7 @@ impl FnGen<'_> {
             intel: false,
             volatile: outs.is_empty(),
             memory: false,
+            anywhere: true,
             operands: operands.0,
             clobbers: vec![],
         };

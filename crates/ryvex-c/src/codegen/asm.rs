@@ -68,6 +68,7 @@ impl FnGen<'_> {
             intel: false,
             volatile: false,
             memory: false,
+            anywhere: false,
             operands: vec![out],
             clobbers: vec![],
         };
@@ -663,7 +664,7 @@ impl FnGen<'_> {
         }
         // One whose outputs are all in memory has none in the IR, and writes.
         let volatile = a.volatile || !operands.iter().any(|o| matches!(o, AsmOperand::Out { .. }));
-        let asm = Asm { template: text, intel: false, volatile, memory, operands, clobbers };
+        let asm = Asm { template: text, intel: false, volatile, memory, anywhere: false, operands, clobbers };
         // The number of each output among those in registers.
         let numbers: HashMap<usize, u32> = asm
             .operands

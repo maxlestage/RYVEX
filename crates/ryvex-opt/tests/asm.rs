@@ -71,6 +71,29 @@ fn computations_of_vectors_are_values() {
     assert!(places(&out).len() >= 2 && places(&out).iter().any(|&x| x), "{out}");
 }
 
+/// One the program wrote behind a test in a loop stays behind it: the test
+/// may be of the processor. One that may run anywhere leaves the loop.
+#[test]
+fn computations_behind_a_test() {
+    let places = |word: &str| -> usize {
+        let text = format!(
+            "export fn @f(i32x4, i64, i8) -> i32x4 {{\nb0:\n  v0:i32x4 = param 0\n  v1:i64 = param 1\n  \
+             v2:i8 = param 2\n  v3:i64 = iconst 0\n  v4:i64 = iconst 1\n  jump b1\nb1:\n  \
+             v5:i64 = phi [b0: v3], [b4: v11]\n  v6:i32x4 = phi [b0: v0], [b4: v10]\n  \
+             v7:i8 = icmp slt v5, v1\n  br v7, b2, b5\nb2:\n  br v2, b3, b4\nb3:\n  \
+             v8:i32x4 = asm {word}\"one %1, %0\" [out i32x4 x, in x v0]\n  v9:i32x4 = vadd v6, v8\n  jump b4\nb4:\n  \
+             v10:i32x4 = phi [b2: v6], [b3: v9]\n  v11:i64 = add v5, v4\n  jump b1\nb5:\n  ret v6\n}}\n"
+        );
+        let mut m = parse::module(&text).unwrap();
+        ryvex_ir::verify::module(&m).unwrap();
+        ryvex_opt::licm::run(&mut m.functions[0]);
+        let f = &m.functions[0];
+        let of = |b: &Block| f.block(*b).insts.iter().any(|&v| matches!(f.inst(v), Inst::Asm(_)));
+        (0..f.blocks.len() as u32).map(Block).find(of).expect("the statement").index()
+    };
+    assert_eq!((places(""), places("anywhere ")), (3, 0));
+}
+
 /// A function that may use more instructions than its caller stays out of
 /// it, even if it must be inlined; the other way it goes.
 #[test]
@@ -176,6 +199,7 @@ fn random_programs_with_statements_keep_what_they_do() {
                         intel: false,
                         volatile: rng.below(2) == 0,
                         memory: rng.below(2) == 0,
+                        anywhere: false,
                         operands: vec![
                             AsmOperand::Out { ty, place, early: false },
                             AsmOperand::Tied { value: moved, to: 0 },

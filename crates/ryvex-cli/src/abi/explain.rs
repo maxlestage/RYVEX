@@ -515,8 +515,9 @@ impl Banks {
         )
     }
 
-    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in the next vector register (xmm or q), else whole on the stack at a
-    /// multiple of 16 bytes.
+    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in the next
+    /// vector register (xmm or q), else whole on the stack at a multiple of
+    /// 16 bytes.
     fn vector16(&mut self, t: &Type, types: &Types) -> Out {
         let size = types.size(t);
         if let Some(reg) = self.fpr.take(T::F64) {

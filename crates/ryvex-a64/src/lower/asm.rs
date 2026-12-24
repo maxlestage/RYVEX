@@ -154,7 +154,7 @@ impl Lower<'_> {
                     output += 1;
                     free.push((i, d, Access::Def));
                 }
-                AsmOperand::In { place: AsmPlace::Constant, .. } => {}
+                AsmOperand::In { place: AsmPlace::Constant(_), .. } => {}
                 AsmOperand::In { value, .. } | AsmOperand::Mem { addr: value, .. } => {
                     if statement.register(i).is_some() {
                         let r = self.reg(*value);

@@ -423,7 +423,8 @@ impl Fx<'_, '_> {
         }
         // One without an output is there for what it does.
         let volatile = asm.volatile || !list.iter().any(|o| matches!(o, AsmOperand::Out { .. }));
-        let whole = Asm { template: text, intel: asm.intel, volatile, memory, operands: list, clobbers };
+        let whole =
+            Asm { template: text, intel: asm.intel, volatile, memory, anywhere: false, operands: list, clobbers };
         self.asm_push(whole, &operands, results, asm.labels > 0)
     }
 
@@ -435,6 +436,7 @@ impl Fx<'_, '_> {
             intel: false,
             volatile: false,
             memory: false,
+            anywhere: false,
             operands: vec![out],
             clobbers: vec![],
         };

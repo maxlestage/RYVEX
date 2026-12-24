@@ -315,7 +315,7 @@ fn read_place(r: &mut Reader) -> Result<AsmPlace> {
 
 fn write_asm(w: &mut Writer, asm: &Asm) {
     w.str(&asm.template);
-    w.u8(asm.intel as u8 | (asm.volatile as u8) << 1 | (asm.memory as u8) << 2);
+    w.u8(asm.intel as u8 | (asm.volatile as u8) << 1 | (asm.memory as u8) << 2 | (asm.anywhere as u8) << 3);
     w.uint(asm.operands.len() as u64);
     for o in &asm.operands {
         match o {
@@ -348,7 +348,7 @@ fn write_asm(w: &mut Writer, asm: &Asm) {
 fn read_asm(r: &mut Reader) -> Result<Asm> {
     let template = r.str()?;
     let flags = r.u8()?;
-    if flags > 7 {
+    if flags > 15 {
         return Err(bad());
     }
     let n = r.count()?;
@@ -364,8 +364,8 @@ fn read_asm(r: &mut Reader) -> Result<Asm> {
     }
     let n = r.count()?;
     let clobbers = (0..n).map(|_| r.str()).collect::<Result<_>>()?;
-    let (intel, volatile, memory) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
-    Ok(Asm { template, intel, volatile, memory, operands, clobbers })
+    let (intel, volatile, memory, anywhere) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
+    Ok(Asm { template, intel, volatile, memory, anywhere, operands, clobbers })
 }
 
 /// Writes an instruction (its operands as they are).

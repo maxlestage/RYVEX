@@ -25,6 +25,13 @@
 //! of the loop that may reach the bytes are told apart by their tags (`b->x`
 //! leaves the loop that writes `b->vx` and `c->vx`). A loop that moves the
 //! stack (`alloca`, `stacksave`, `stackrestore`) keeps its loads.
+//!
+//! A statement of inline assembly that only computes
+//! ([`ryvex_ir::Asm::is_computation`]) moves as a pure instruction when it
+//! may run anywhere ([`ryvex_ir::Asm::anywhere`]: those of the headers of
+//! vectors). One the program wrote may be behind a test of the processor
+//! (`if (has_avx2) asm(...)`): it moves when it runs on the first turn of
+//! every entry, as a load does.
 
 use crate::alias::{Access, Analysis, Root};
 use crate::util::{division_may_trap, phis};
@@ -71,8 +78,15 @@ pub fn run(f: &mut Function) -> bool {
 fn movable(f: &Function, inst: &Inst) -> bool {
     match inst {
         Inst::Bin(..) if !inst.is_pure() => !division_may_trap(f, inst),
+        Inst::Asm(asm) => asm.anywhere && asm.is_computation(),
         _ => inst.is_pure(),
     }
+}
+
+/// Whether an instruction gives the same at each turn, but may only run
+/// where the program runs it: a computation the program wrote in assembly.
+fn where_it_runs(inst: &Inst) -> bool {
+    matches!(inst, Inst::Asm(asm) if !asm.anywhere && asm.is_computation())
 }
 
 /// The blocks of the loops inside `l`, by index.
@@ -177,13 +191,17 @@ fn hoist(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], a
         for (at, &v) in f.block(b).insts.iter().enumerate() {
             let inst = f.inst(v);
             let load = matches!(inst, Inst::Load(..));
-            if matches!(inst, Inst::Phi(_)) || !(movable(f, inst) || load && loads) {
+            let there = where_it_runs(inst);
+            if matches!(inst, Inst::Phi(_)) || !(movable(f, inst) || there || load && loads) {
                 continue;
             }
             let mut invariant = true;
             inst.for_each_arg(|a| invariant &= !in_loop[a.index()]);
             if invariant && load {
                 invariant = movable_load(f, cfg, dom, l, inner, an, &writers, (b, at, v));
+            }
+            if invariant && there {
+                invariant = runs_first(f, cfg, dom, l, inner, b, at);
             }
             if invariant {
                 in_loop[v.index()] = false;

@@ -12,7 +12,7 @@
 use super::*;
 use crate::simd::{self, How, Instruction, Kind, Row};
 use ryvex_codegen::cpu::{self, Features};
-use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Lane};
+use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, Lane};
 
 /// The value of an argument, or of a result.
 #[derive(Clone, Copy, Debug)]
@@ -257,7 +257,7 @@ impl FnGen<'_> {
             (Kind::Constant(_), Arg::Imm(n)) => format!("${n}"),
             (Kind::Constant(_), a) => {
                 let value = self.scalar_as(a, T::I32);
-                format!("%{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant }))
+                format!("%{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(AsmConstant::ANY.to_vec()) }))
             }
             (Kind::Pointer { .. }, a) => {
                 let addr = self.address_of(a);
@@ -340,6 +340,7 @@ impl FnGen<'_> {
             intel: false,
             volatile: t.volatile || first.is_none(),
             memory: t.memory,
+            anywhere: true,
             operands: t.operands,
             clobbers: t.clobbers,
         };
@@ -567,7 +568,8 @@ impl FnGen<'_> {
             format!("{name} %2, %0")
         };
         operands.push(AsmOperand::In { value: b, place: class });
-        let asm = Asm { template, intel: false, volatile: false, memory: false, operands, clobbers: vec![] };
+        let asm =
+            Asm { template, intel: false, volatile: false, memory: false, anywhere: true, operands, clobbers: vec![] };
         self.push(Inst::Asm(Box::new(asm)), Some(ty))
     }
 

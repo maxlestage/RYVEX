@@ -1016,7 +1016,7 @@ impl Parser {
 
     /// What follows `asm`.
     fn asm(&mut self) -> Result<Inst> {
-        let (mut volatile, mut memory, mut intel) = (false, false, false);
+        let (mut volatile, mut memory, mut intel, mut anywhere) = (false, false, false, false);
         loop {
             if self.eat_word("volatile") {
                 volatile = true;
@@ -1024,6 +1024,8 @@ impl Parser {
                 memory = true;
             } else if self.eat_word("intel") {
                 intel = true;
+            } else if self.eat_word("anywhere") {
+                anywhere = true;
             } else {
                 break;
             }
@@ -1065,7 +1067,7 @@ impl Parser {
                 self.eat_punct(',');
             }
         }
-        Ok(Inst::Asm(Box::new(Asm { template, intel, volatile, memory, operands, clobbers })))
+        Ok(Inst::Asm(Box::new(Asm { template, intel, volatile, memory, anywhere, operands, clobbers })))
     }
 
     /// The constants an operand takes, after `constant`.

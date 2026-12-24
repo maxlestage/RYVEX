@@ -18,7 +18,9 @@
 //!
 //! The first output is the value of the instruction, the output `n` after
 //! it `result v, n`, as for a call with several results. An output nobody
-//! reads may have no `result`, whatever the others.
+//! reads may have no `result`, whatever the others. `anywhere` after `asm`
+//! says that the statement may run where the program does not run it
+//! ([`Asm::anywhere`]).
 //!
 //! `in constant v2` is an operand that must be a constant; what the
 //! instruction takes, if not any, comes after the word: `in constant (0 to
@@ -117,6 +119,11 @@ pub struct Asm {
     /// It reads and writes memory beyond its operands (the clobber
     /// `memory`).
     pub memory: bool,
+    /// It may run where the program does not run it: a front end wrote it
+    /// for an operation of the program, of instructions that every processor
+    /// the function runs on has. One the program wrote itself may be behind a
+    /// test of the processor.
+    pub anywhere: bool,
     pub operands: Vec<AsmOperand>,
     /// The registers it overwrites besides those of its outputs, by the
     /// names of [`AsmPlace::Fixed`]. The flags are always overwritten.
@@ -160,8 +167,8 @@ impl Asm {
     }
 
     /// Whether it only computes one value from vectors and constants, as an
-    /// operation of the IR does: it may run where the program does not run
-    /// it, and once for two of the same operands. An operand in a general
+    /// operation of the IR does: once for two of the same operands, and where
+    /// the program does not run it if it says so ([`Asm::anywhere`]). An operand in a general
     /// register that is read may be an address, whose memory the text
     /// reads without saying it: such a statement stays where it is.
     pub fn is_computation(&self) -> bool {

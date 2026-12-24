@@ -2448,8 +2448,8 @@ pub fn whole_vectors(sig: &mut Sig, params: &[Type], ret: &Type, conv: Conv, typ
 }
 
 /// The lane of the vector of the IR for a vector of 16 bytes, or for the
-/// aggregate that is one, or several on AArch64: that of its elements, of 64 bits for one whose
-/// elements have no lane (a vector of three of them).
+/// aggregate that is one, or several on AArch64: that of its elements, of 64
+/// bits for one whose elements have no lane (a vector of three of them).
 fn vector_lane(t: &Type, types: &Types) -> ryvex_ir::Lane {
     match t {
         Type::Vector(e, n, _) => {

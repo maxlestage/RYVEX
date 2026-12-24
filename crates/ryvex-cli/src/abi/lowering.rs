@@ -333,9 +333,8 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// itself has the address of a copy, and a result in memory (`sret`). The 80 bits of x87
 /// are one `x86_fp80`, which the backend puts on the stack, and returns in
 /// st0. A vector the IR keeps a vector is in a vector register on x86-64
-/// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`, or as a vector on macOS and
-/// Windows), and passed by
-/// the address of a copy on Windows on x86-64.
+/// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`, or as a vector
+/// on macOS and Windows), and passed by the address of a copy on Windows on x86-64.
 pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
     let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
     let quad = if matches!(conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) { Kind::Float } else { Kind::Int };

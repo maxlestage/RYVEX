@@ -330,7 +330,9 @@ impl Statement {
 /// all they read is in those of vectors; it names no register, overwrites
 /// none, leaves the stack where it is, and wants none of the narrower classes.
 /// On AArch64 it writes no list of several registers, which must follow each
-/// other.
+/// other, and is of no instruction that takes some of the registers only: by
+/// one lane of 16 bits (`mul v0.8h, v1.8h, v2.h[0]`, from `v0` to `v15`), or
+/// a store that says whether it was done (`stxr`, in a register of its own).
 pub fn is_free(machine: Machine, asm: &Asm) -> bool {
     let class = |o: &AsmOperand| match o {
         AsmOperand::Out { place: AsmPlace::Class(c), .. } => Some((true, *c)),
@@ -344,8 +346,17 @@ pub fn is_free(machine: Machine, asm: &Asm) -> bool {
     let stack = |line: &str| ["call", "push", "pop", "enter", "leave"].iter().any(|n| line.trim().starts_with(n));
     let any = |p: &AsmPlace| matches!(p, AsmPlace::Class(AsmClass::Int | AsmClass::Vector));
     let t = &asm.template;
+    let some = |line: &str| {
+        let name = line.split_whitespace().next().unwrap_or("");
+        let lanes = matches!(name, "ins" | "mov" | "umov" | "smov" | "dup");
+        let stores = |word: &str| word.starts_with("stx") || word.starts_with("stlx");
+        line.contains(".h[") && !lanes || line.split_whitespace().any(stores)
+    };
     let special = if machine == Machine::Aarch64 {
-        t.split('{').skip(1).any(|l| l.split('}').next().is_some_and(|l| !l.contains('%') || l.contains([',', '-'])))
+        t.split(['\n', ';']).any(some)
+            || t.split('{')
+                .skip(1)
+                .any(|l| l.split('}').next().is_some_and(|l| !l.contains('%') || l.contains([',', '-'])))
     } else {
         // Two dialects, or the second byte of a register, which few of them
         // have.

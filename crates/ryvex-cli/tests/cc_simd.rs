@@ -20,6 +20,8 @@ use ryvex_c::simd::{How, Kind, Row, all};
 use ryvex_codegen::cpu::Features;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::fs::File;
+use std::path::Path;
 use std::process::Command;
 
 /// The extensions of the programs of SSE and of AVX2, as options that the
@@ -468,10 +470,24 @@ fn wine() -> Option<&'static str> {
     found
 }
 
+/// Runs a program of Windows: what it prints, which goes to a file: the
+/// server of wine would hold a pipe open after the program has ended. Wine 9
+/// stops at once when TMPDIR is set. A run that wine itself fails (`wine
+/// client error`, when the machine is loaded) is run again, up to two times.
 fn run_wine(dir: &TempDir, wine: &str, exe: &str) -> String {
-    let out = Command::new(wine).arg(exe).env("WINEDEBUG", "-all").current_dir(&dir.0).output().unwrap();
-    assert!(out.status.success(), "{exe}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).replace('\r', "")
+    let (printed, errors) = (dir.0.join("printed"), dir.0.join("errors"));
+    let read = |p: &Path| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+    for left in (0..3).rev() {
+        let mut run = Command::new(wine);
+        run.arg(exe).env("WINEDEBUG", "-all").env_remove("TMPDIR").current_dir(&dir.0);
+        run.stdout(File::create(&printed).unwrap()).stderr(File::create(&errors).unwrap());
+        if run.status().unwrap().success() {
+            break;
+        }
+        let said = read(&errors);
+        assert!(left > 0 && said.contains("wine client error"), "{exe}: {said}");
+    }
+    read(&printed).replace('\r', "")
 }
 
 #[test]

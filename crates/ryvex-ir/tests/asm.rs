@@ -65,6 +65,7 @@ fn the_fingerprint_covers_the_statement() {
         ("xaddl", "xaddq"),
         ("clobber [\"rcx\"", "clobber [\"rdx\""),
         ("volatile memory \"x", "volatile \"x"),
+        ("volatile memory \"x", "volatile memory anywhere \"x"),
         ("asm intel", "asm"),
         ("out early i32 r", "out i32 r"),
         ("in q v1", "in r v1"),
@@ -74,7 +75,11 @@ fn the_fingerprint_covers_the_statement() {
         ("(add, sub)", "(sub, add)"),
     ] {
         assert!(ASM.contains(from), "{from}");
-        assert!(print(&ASM.replacen(from, to, 1)) != whole, "{from}");
+        let other = ASM.replacen(from, to, 1);
+        assert!(print(&other) != whole, "{from}");
+        let m = parse::module(&other).unwrap();
+        assert_eq!(parse::module(&m.to_string()).unwrap(), m, "{to}");
+        assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m, "{to}");
     }
 }
 
