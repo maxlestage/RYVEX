@@ -49,11 +49,14 @@ impl Parser {
             let to = self.neon_type(row, kind, loc)?;
             let e = self.assign_conv(e, &to, "argument passing")?;
             if let Some((low, high)) = range {
-                let part = format!("the argument {} of '{name}' is a constant from {low} to {high}", i + 1);
-                match consteval::int(&e, &self.types) {
-                    Some(n) if (i64::from(low)..=i64::from(high)).contains(&n) => {}
-                    Some(n) => return err(at, format!("{part}, not {n}")),
-                    None => return err(at, format!("{part}, and this is no constant expression")),
+                // Another expression may be the parameter of a function that
+                // becomes a part of its callers: the generator of code asks
+                // that it be a constant then.
+                if let Some(n) = consteval::int(&e, &self.types)
+                    && !(i64::from(low)..=i64::from(high)).contains(&n)
+                {
+                    let part = format!("the argument {} of '{name}' is a constant from {low} to {high}", i + 1);
+                    return err(at, format!("{part}, not {n}"));
                 }
             }
             given.push(e);

@@ -183,6 +183,18 @@ fn part(row: &Row, out: &mut String) {
         at = 1;
     }
     let (lane, low) = nans(row);
+    // Its constant the parameter of a function that becomes a part of this
+    // one, with `LATER`.
+    let mut name = row.name.to_string();
+    if constant.is_some() {
+        name = format!("later{name}");
+        let params: Vec<String> = row.params.iter().enumerate().map(|(k, &p)| format!("{} a{k}", c_type(p))).collect();
+        let given: Vec<String> = (0..params.len()).map(|k| format!("a{k}")).collect();
+        let (ret, params, given) = (c_type(row.ret), params.join(", "), given.join(", "));
+        let give = if row.ret == Kind::Void { "" } else { "return " };
+        writeln!(out, "#ifdef LATER\nstatic inline __attribute__((always_inline)) {ret} {name}({params}) {{").unwrap();
+        writeln!(out, "    {give}{}({given});\n}}\n#else\n#define {name} {}\n#endif", row.name, row.name).unwrap();
+    }
     writeln!(out, "static void t{}(void) {{", row.name).unwrap();
     for (c, &call) in calls.iter().enumerate() {
         // Fewer pairs of values for each of many constants.
@@ -209,7 +221,7 @@ fn part(row: &Row, out: &mut String) {
         if written {
             write!(out, " memset(written, 0xa5, sizeof written);").unwrap();
         }
-        let call = format!("{}({})", row.name, given.join(", "));
+        let call = format!("{name}({})", given.join(", "));
         if row.ret == Kind::Void {
             write!(out, " {call};").unwrap();
         } else {
@@ -411,14 +423,14 @@ fn every_function_on_x86_64() {
     for options in kinds() {
         let wanted = references(&dir, &options);
         std::fs::write(dir.0.join("p.c"), program(&rows(&options, false))).unwrap();
-        for level in ["-O0", "-O2"] {
-            let mut args = vec!["--target", "x86_64", level, "p.c", "-o", "p"];
+        for (level, later) in [("-O0", "-ULATER"), ("-O2", "-ULATER"), ("-O2", "-DLATER")] {
+            let mut args = vec!["--target", "x86_64", level, later, "p.c", "-o", "p"];
             args.extend(split(&options));
             builds(&dir, &args);
             let (status, out) = c.run(&dir, "p");
-            assert_eq!(status, Some(0), "{level} {options}");
+            assert_eq!(status, Some(0), "{level} {later} {options}");
             for (compiler, wanted) in &wanted {
-                differ(&format!("{level} {options}, against {compiler}"), &out, wanted, &[]);
+                differ(&format!("{level} {later} {options}, against {compiler}"), &out, wanted, &[]);
             }
         }
     }
@@ -432,7 +444,7 @@ fn every_function_on_i686() {
         let wanted = references(&dir, &options);
         std::fs::write(dir.0.join("p.c"), program(&rows(&options, true))).unwrap();
         // Code of any position has a register less.
-        for (level, place) in [("-O0", "-fPIC"), ("-O2", "-fno-pic"), ("-O2", "-fPIC")] {
+        for (level, place) in [("-O0", "-fPIC"), ("-O2", "-fno-pic"), ("-O2", "-DLATER")] {
             let mut args = vec!["--target", "i686", level, place, "p.c", "-o", "p"];
             args.extend(split(&options));
             builds(&dir, &args);
@@ -627,8 +639,34 @@ fn what_is_refused() {
              return _mm_i32gather_epi32(p, i, n);
          }
          __m128i f(int *p, __m128i i) { return g(p, i, 3); }",
-        "indexed by",
+        "is not one of the constants",
     );
+    // A lane that is a parameter is not masked in silence.
+    let inline = "static inline __attribute__((always_inline))";
+    for (call, good, bad) in [
+        ("_mm_extract_epi8(_mm256_castsi256_si128(a), n)", 15, 16),
+        ("_mm_extract_epi16(_mm256_castsi256_si128(a), n)", 7, 8),
+        ("_mm_extract_epi32(_mm256_castsi256_si128(a), n)", 3, 4),
+        ("_mm_extract_epi64(_mm256_castsi256_si128(a), n)", 1, 2),
+        ("_mm_cvtsi128_si32(_mm_insert_epi8(_mm256_castsi256_si128(a), 1, n))", 0, 16),
+        ("_mm256_extract_epi8(a, n)", 31, 32),
+        ("_mm256_extract_epi16(a, n)", 15, 16),
+        ("_mm256_extract_epi32(a, n)", 7, 8),
+        ("_mm256_extract_epi64(a, n)", 3, -1),
+        ("_mm256_extract_epi8(_mm256_insert_epi8(a, 1, n), 0)", 31, 32),
+        ("_mm256_extract_epi8(_mm256_insert_epi64(a, 1, n), 0)", 3, 4),
+        ("(_mm_prefetch(&a, n), 0)", 3, 8),
+        ("_mm_cvtsi128_si32(_mm_shuffle_epi32(_mm256_castsi256_si128(a), n))", 255, 256),
+    ] {
+        let code = |n: &str| {
+            format!(
+                "{inline} int g(__m256i a, int n) {{ return {call}; }} int f(__m256i a, int k) {{ return g(a, {n}); }}"
+            )
+        };
+        accepted(x64, &["-O2", "-mavx2"], &code(&good.to_string()));
+        refused(x64, &["-O2", "-mavx2"], &code(&bad.to_string()), "is not one of the constants");
+        refused(x64, &["-O2", "-mavx2"], &code("k"), "must be a constant");
+    }
     // The bits that the instruction does not read may be set.
     accepted(x64, &["-msse4.1"], "__m128i f(__m128i a) { return _mm_mpsadbw_epu8(a, a, 0xf7); }");
     accepted(

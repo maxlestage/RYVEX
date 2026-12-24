@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::simd::neon::{Elem, How, Kind, Row};
-use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Lane};
+use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, Lane};
 
 /// The value of an argument.
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +19,16 @@ enum Arg {
     /// The address of a vector, of a structure of them, or of 128 bits.
     Mem(Value),
     Val(Value),
-    Imm(i64),
+    Num(Number),
+}
+
+/// The number of a lane, or another that an instruction holds.
+#[derive(Clone, Copy, Debug)]
+enum Number {
+    Known(i64),
+    /// What the optimizer must make a constant, between these two, once the
+    /// function is a part of its callers: refused otherwise.
+    Later(Value, i64, i64),
 }
 
 /// The registers that hold lists of vectors, which follow each other: those
@@ -86,6 +95,17 @@ impl Operands {
         self.push(AsmOperand::Out { ty, place: AsmPlace::Class(class), early: false })
     }
 
+    /// A number, as the text has it.
+    fn number(&mut self, n: Number) -> String {
+        match n {
+            Number::Known(n) => n.to_string(),
+            Number::Later(value, low, high) => {
+                let place = AsmPlace::Constant(vec![AsmConstant::Range(low, high)]);
+                format!("%c{}", self.push(AsmOperand::In { value, place }))
+            }
+        }
+    }
+
     /// A value in a register of vectors.
     fn vector(&mut self, value: Value) -> usize {
         self.push(AsmOperand::In { value, place: AsmPlace::Class(AsmClass::Vector) })
@@ -99,9 +119,17 @@ impl FnGen<'_> {
         for (kind, e) in row.params.iter().zip(args) {
             values.push(match kind {
                 Kind::Vector(..) | Kind::Several(..) | Kind::Scalar(Elem { bits: 128, .. }) => Arg::Mem(self.mem(e)?),
-                Kind::Lane(_) | Kind::Constant(..) => {
-                    Arg::Imm(consteval::int(e, self.types).expect("a constant the parser found"))
-                }
+                Kind::Lane(_) | Kind::Constant(..) => Arg::Num(match consteval::int(e, self.types) {
+                    Some(n) => Number::Known(n),
+                    None => {
+                        let (low, high) = match *kind {
+                            Kind::Constant(low, high) => (low, high),
+                            Kind::Lane(n) => (0, n - 1),
+                            _ => unreachable!("a number"),
+                        };
+                        Number::Later(self.rval(e)?, low.into(), high.into())
+                    }
+                }),
                 _ => Arg::Val(self.rval(e)?),
             });
         }
@@ -118,7 +146,7 @@ impl FnGen<'_> {
             None => RV::None,
             Some(Arg::Mem(a)) => RV::Mem(a),
             Some(Arg::Val(v)) => RV::Val(v),
-            Some(Arg::Imm(_)) => unreachable!("no constant is a result"),
+            Some(Arg::Num(_)) => unreachable!("no constant is a result"),
         })
     }
 
@@ -194,9 +222,17 @@ impl FnGen<'_> {
     }
 
     /// Lane `lane` of a vector in every lane of one of 16 bytes.
-    fn neon_every(&mut self, e: Elem, whole: bool, addr: Value, lane: i64) -> Value {
+    fn neon_every(&mut self, e: Elem, whole: bool, addr: Value, lane: Number) -> Value {
         let t = T::Vector(lane_of(e));
         let v = self.neon_load(e, whole, addr, 0);
+        let Number::Known(lane) = lane else {
+            let mut o = Operands::default();
+            o.output(t);
+            o.vector(v);
+            let lane = o.number(lane);
+            let (s, c) = (shape(e.bits, true), letter(e.bits));
+            return self.neon_statement(format!("dup %0.{s}, %1.{c}[{lane}]"), o)[0];
+        };
         let v = if whole { v } else { self.short_of_bits(t, v) };
         let mut picks = [0u8; 32];
         picks[..lane_of(e).count() as usize].fill(lane as u8);
@@ -260,7 +296,7 @@ impl FnGen<'_> {
         // matter.
         if matches!(name, "fmla" | "fmls")
             && matches!(ret, Kind::Scalar(e) if !e.in_float())
-            && let (&[_, _, from, Kind::Lane(_)], &[_, _, Arg::Mem(v), Arg::Imm(k)]) = (kinds, args)
+            && let (&[_, _, from, Kind::Lane(_)], &[_, _, Arg::Mem(v), Arg::Num(k)]) = (kinds, args)
         {
             let name = if name == "fmla" { "fmadd" } else { "fmsub" };
             let x = Arg::Val(self.neon_get(from, v, k));
@@ -297,19 +333,19 @@ impl FnGen<'_> {
             let before = kinds[..i].last().copied();
             match (kind, kinds.get(i + 1), args.get(i + 1)) {
                 // Four bytes of a vector, by their number.
-                (Kind::Vector(..), Some(Kind::Constant(..)), Some(&Arg::Imm(k))) if name.contains("dot") => {
+                (Kind::Vector(..), Some(Kind::Constant(..)), Some(&Arg::Num(k))) if name.contains("dot") => {
                     let v = self.neon_register(kind, a);
-                    words.push(format!("%{}.4b[{k}]", o.vector(v)));
+                    words.push(format!("%{}.4b[{}]", o.vector(v), o.number(k)));
                     break;
                 }
                 // One lane of a vector: named by the instruction, but those
                 // of 16 bits, which it takes from half of the registers
                 // alone.
-                (Kind::Vector(e, _), Some(Kind::Lane(_)), Some(&Arg::Imm(k))) if e.bits >= 32 => {
+                (Kind::Vector(e, _), Some(Kind::Lane(_)), Some(&Arg::Num(k))) if e.bits >= 32 => {
                     let v = self.neon_register(kind, a);
-                    words.push(format!("%{}.{}[{k}]", o.vector(v), letter(e.bits)));
+                    words.push(format!("%{}.{}[{}]", o.vector(v), letter(e.bits), o.number(k)));
                 }
-                (Kind::Vector(e, whole), Some(Kind::Lane(_)), Some(&Arg::Imm(k))) => {
+                (Kind::Vector(e, whole), Some(Kind::Lane(_)), Some(&Arg::Num(k))) => {
                     let Arg::Mem(addr) = a else { unreachable!("a vector") };
                     let v = self.neon_every(e, whole, addr, k);
                     let n = o.vector(v);
@@ -337,8 +373,8 @@ impl FnGen<'_> {
                     words.push(write(o.vector(v), e, None));
                 }
                 (Kind::Constant(..), ..) => {
-                    let Arg::Imm(k) = a else { unreachable!("a constant") };
-                    words.push(format!("#{k}"));
+                    let Arg::Num(k) = a else { unreachable!("a constant") };
+                    words.push(format!("#{}", o.number(k)));
                 }
                 (Kind::Lane(_), ..) => {}
                 _ => unreachable!("no operand of an instruction: {kind:?}"),
@@ -401,7 +437,7 @@ impl FnGen<'_> {
             _ => unreachable!("the argument {i} of {} is no scalar", row.name),
         };
         let number = |i: usize| match args[i] {
-            Arg::Imm(k) => k,
+            Arg::Num(k) => k,
             _ => unreachable!("the argument {i} of {} is no constant", row.name),
         };
         Some(match verb {
@@ -450,7 +486,16 @@ impl FnGen<'_> {
                 o.output(self.neon_register_type(ret));
                 o.vector(a);
                 o.vector(b);
-                let (s, at) = (shape(8, whole), number(2) * i64::from(e.bits / 8));
+                let bytes = i64::from(e.bits / 8);
+                let at = match number(2) {
+                    Number::Known(n) => Number::Known(n * bytes),
+                    Number::Later(n, low, high) => {
+                        // A lane the vector does not have stays one of those.
+                        let (n, by) = (self.resize(n, T::I64, true), self.iconst(T::I64, bytes));
+                        Number::Later(self.bin(IrBin::Mul, n, by), low * bytes, high * bytes)
+                    }
+                };
+                let (s, at) = (shape(8, whole), o.number(at));
                 let r = self.neon_statement(format!("ext %0.{s}, %1.{s}, %2.{s}, #{at}"), o)[0];
                 self.neon_result(ret, r)
             }
@@ -500,8 +545,8 @@ impl FnGen<'_> {
                 let out = o.output(self.neon_register_type(ret));
                 o.push(AsmOperand::Tied { value: a, to: out as u32 });
                 o.vector(b);
-                let c = letter(e.bits);
-                let r = self.neon_statement(format!("ins %0.{c}[{}], %2.{c}[{}]", number(1), number(3)), o)[0];
+                let (c, to, from) = (letter(e.bits), o.number(number(1)), o.number(number(3)));
+                let r = self.neon_statement(format!("ins %0.{c}[{to}], %2.{c}[{from}]"), o)[0];
                 self.neon_result(ret, r)
             }
             "dup" => self.neon_dup(ret, val(0)),
@@ -578,7 +623,7 @@ impl FnGen<'_> {
                 for i in first..first + 2 {
                     let v = match (args.get(i + 1), row.params[i]) {
                         // One number of a vector of them: two lanes.
-                        (Some(&Arg::Imm(k)), Kind::Vector(_, from)) => {
+                        (Some(&Arg::Num(k)), Kind::Vector(_, from)) => {
                             self.neon_every(Elem { kind: 'u', bits: 2 * e.bits }, from, mem(i), k)
                         }
                         (_, kind) => self.neon_register(kind, args[i]),
@@ -611,8 +656,8 @@ impl FnGen<'_> {
                 let mut text = words.to_string();
                 for (i, &a) in args.iter().enumerate() {
                     let value = match (a, row.params[i]) {
-                        (Arg::Imm(k), _) => {
-                            text.push_str(&format!(", #{k}"));
+                        (Arg::Num(k), _) => {
+                            text.push_str(&format!(", #{}", o.number(k)));
                             continue;
                         }
                         (_, kind @ Kind::Scalar(e)) if e.is_float() => self.neon_register(kind, a),
@@ -644,43 +689,48 @@ impl FnGen<'_> {
     }
 
     /// One lane, as a value of its type.
-    fn neon_get(&mut self, kind: Kind, addr: Value, lane: i64) -> Value {
+    fn neon_get(&mut self, kind: Kind, addr: Value, lane: Number) -> Value {
         let Kind::Vector(e, whole) = kind else { unreachable!("a vector") };
         let (t, v) = (lane_of(e).ty(), self.neon_load(e, whole, addr, 0));
-        if whole {
-            return self.push(Inst::VExtract(v, lane as u8), Some(t));
-        }
-        if e.bits == 64 {
-            return self.cast_ir(CastOp::Bitcast, v, t);
+        match lane {
+            Number::Known(lane) if whole => return self.push(Inst::VExtract(v, lane as u8), Some(t)),
+            Number::Known(_) if e.bits == 64 => return self.cast_ir(CastOp::Bitcast, v, t),
+            _ => {}
         }
         let mut o = Operands::default();
         o.output(t);
         o.vector(v);
-        let c = letter(e.bits);
-        let text = if e.in_float() { format!("dup %s0, %1.s[{lane}]") } else { format!("umov %w0, %1.{c}[{lane}]") };
+        let (c, lane) = (letter(e.bits), o.number(lane));
+        let text = match (e.in_float(), e.bits) {
+            (true, _) => format!("dup %{c}0, %1.{c}[{lane}]"),
+            (_, 64) => format!("umov %x0, %1.d[{lane}]"),
+            _ => format!("umov %w0, %1.{c}[{lane}]"),
+        };
         self.neon_statement(text, o)[0]
     }
 
     /// A vector with a scalar in one lane.
-    fn neon_set(&mut self, kind: Kind, x: Value, addr: Value, lane: i64) -> Arg {
+    fn neon_set(&mut self, kind: Kind, x: Value, addr: Value, lane: Number) -> Arg {
         let Kind::Vector(e, whole) = kind else { unreachable!("a vector") };
-        if e.count(whole) == 1 {
+        if e.count(whole) == 1 && matches!(lane, Number::Known(_)) {
             return self.neon_dup(kind, x);
         }
         let v = self.neon_load(e, whole, addr, 0);
-        let r = if whole {
-            let t = self.ty(v);
+        let t = self.ty(v);
+        let r = if let (Number::Known(lane), true) = (lane, whole) {
             self.push(Inst::VInsert(v, x, lane as u8), Some(t))
         } else {
             let c = letter(e.bits);
             let mut o = Operands::default();
-            let out = o.output(T::F64);
+            let out = o.output(t);
             o.push(AsmOperand::Tied { value: v, to: out as u32 });
             let from = if e.in_float() {
-                format!("%{}.s[0]", o.vector(x))
+                format!("%{}.{c}[0]", o.vector(x))
             } else {
-                format!("%w{}", o.push(AsmOperand::In { value: x, place: AsmPlace::Class(AsmClass::Int) }))
+                let n = o.push(AsmOperand::In { value: x, place: AsmPlace::Class(AsmClass::Int) });
+                format!("%{}{n}", if e.bits == 64 { 'x' } else { 'w' })
             };
+            let lane = o.number(lane);
             self.neon_statement(format!("ins %0.{c}[{lane}], {from}"), o)[0]
         };
         self.neon_result(kind, r)
@@ -713,19 +763,20 @@ impl FnGen<'_> {
     }
 
     /// Lane `lane` of a vector in every lane of the result.
-    fn neon_splat(&mut self, ret: Kind, e: Elem, from: bool, addr: Value, lane: i64) -> Arg {
+    fn neon_splat(&mut self, ret: Kind, e: Elem, from: bool, addr: Value, lane: Number) -> Arg {
         let Kind::Vector(_, whole) = ret else { unreachable!("a vector") };
         if whole {
             let v = self.neon_every(e, from, addr, lane);
             return self.neon_result(ret, v);
         }
         let v = self.neon_load(e, from, addr, 0);
-        if e.bits == 64 && !from {
+        if e.bits == 64 && !from && matches!(lane, Number::Known(_)) {
             return self.neon_result(ret, v);
         }
         let mut o = Operands::default();
         o.output(T::F64);
         o.vector(v);
+        let lane = o.number(lane);
         let to = if e.bits == 64 { "%d0".to_string() } else { format!("%0.{}", shape(e.bits, false)) };
         let r = self.neon_statement(format!("dup {to}, %1.{}[{lane}]", letter(e.bits)), o)[0];
         self.neon_result(ret, r)
@@ -803,7 +854,7 @@ impl FnGen<'_> {
 
     /// The registers of a list of `n` vectors, and how it is written; `one`,
     /// of one lane of each.
-    fn neon_list(name: &str, e: Elem, whole: bool, n: usize, lane: Option<i64>) -> (String, String) {
+    fn neon_list(name: &str, e: Elem, whole: bool, n: usize, lane: Option<String>) -> (String, String) {
         let single = e.bits == 64 && !whole;
         // Vectors of one lane are not interleaved.
         let name =
@@ -819,11 +870,6 @@ impl FnGen<'_> {
     fn neon_read(&mut self, row: &Row, name: &str, p: Value, args: &[Arg]) -> Arg {
         let Kind::Several(e, whole, n) = row.ret else { unreachable!("several vectors") };
         let n = usize::from(n);
-        let lane = args.get(2).map(|a| match a {
-            Arg::Imm(k) => *k,
-            _ => unreachable!("a lane"),
-        });
-        let (name, list) = Self::neon_list(name, e, whole, n, lane);
         let (t, bytes) = (vector_type(e, whole), if whole { 16 } else { 8 });
         let mut o = Operands::default();
         for r in &LISTS[..n] {
@@ -836,6 +882,11 @@ impl FnGen<'_> {
             }
         }
         let from = o.push(AsmOperand::Mem { addr: p, offset: 0 });
+        let lane = args.get(2).map(|a| match a {
+            Arg::Num(k) => o.number(*k),
+            _ => unreachable!("a lane"),
+        });
+        let (name, list) = Self::neon_list(name, e, whole, n, lane);
         let values = self.neon_statement(format!("{name} {list}, %{from}"), o);
         let out = self.slot(bytes as u64 * n as u64, bytes as u64);
         for (k, v) in values.into_iter().enumerate() {
@@ -850,11 +901,6 @@ impl FnGen<'_> {
             unreachable!("several vectors")
         };
         let n = usize::from(n);
-        let lane = args.get(2).map(|a| match a {
-            Arg::Imm(k) => *k,
-            _ => unreachable!("a lane"),
-        });
-        let (name, list) = Self::neon_list(name, e, whole, n, lane);
         let bytes = if whole { 16 } else { 8 };
         let mut o = Operands::default();
         for (k, r) in LISTS[..n].iter().enumerate() {
@@ -862,6 +908,11 @@ impl FnGen<'_> {
             o.push(AsmOperand::In { value, place: AsmPlace::Fixed(r.to_string()) });
         }
         let to = o.push(AsmOperand::Mem { addr: p, offset: 0 });
+        let lane = args.get(2).map(|a| match a {
+            Arg::Num(k) => o.number(*k),
+            _ => unreachable!("a lane"),
+        });
+        let (name, list) = Self::neon_list(name, e, whole, n, lane);
         self.neon_statement(format!("{name} {list}, %{to}"), o);
     }
 }

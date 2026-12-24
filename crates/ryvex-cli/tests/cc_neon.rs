@@ -93,6 +93,18 @@ fn part(row: &Row, out: &mut String) {
     for (k, tried) in &constants {
         calls = calls.iter().flat_map(|c| tried.iter().map(move |&n| [&c[..], &[(*k, n)]].concat())).collect();
     }
+    // Its constants the parameters of a function that becomes a part of this
+    // one, with `LATER`.
+    let mut name = row.name.clone();
+    if !constants.is_empty() {
+        name = format!("later_{name}");
+        let params: Vec<String> = row.params.iter().enumerate().map(|(k, &p)| format!("{} a{k}", c_type(p))).collect();
+        let given: Vec<String> = (0..params.len()).map(|k| format!("a{k}")).collect();
+        let (ret, params, given) = (c_type(row.ret), params.join(", "), given.join(", "));
+        let give = if row.ret == Kind::Void { "" } else { "return " };
+        writeln!(out, "#ifdef LATER\nstatic inline __attribute__((always_inline)) {ret} {name}({params}) {{").unwrap();
+        writeln!(out, "    {give}{}({given});\n}}\n#else\n#define {name} {}\n#endif", row.name, row.name).unwrap();
+    }
     writeln!(out, "static void t{}(void) {{", row.name).unwrap();
     for (c, call) in calls.iter().enumerate() {
         // Fewer pairs of values for each of many constants.
@@ -121,7 +133,7 @@ fn part(row: &Row, out: &mut String) {
         if written {
             write!(out, " memset(written, 0xa5, sizeof written);").unwrap();
         }
-        let call = format!("{}({})", row.name, given.join(", "));
+        let call = format!("{name}({})", given.join(", "));
         if row.ret == Kind::Void {
             write!(out, " {call};").unwrap();
         } else {
@@ -292,11 +304,11 @@ fn every_function(n: usize) {
     builds(&dir, &["--target", "aarch64", "reference.o", "-o", "reference"]);
     let (status, wanted) = c.run(&dir, "reference");
     assert_eq!(status, Some(0), "clang");
-    for level in ["-O0", "-O2"] {
-        builds(&dir, &["--target", "aarch64", MARCH, level, "-ffp-contract=off", "p.c", "-o", "p"]);
+    for (level, later) in [("-O0", "-ULATER"), ("-O2", "-ULATER"), ("-O1", "-DLATER"), ("-O2", "-DLATER")] {
+        builds(&dir, &["--target", "aarch64", MARCH, level, later, "-ffp-contract=off", "p.c", "-o", "p"]);
         let (status, out) = c.run(&dir, "p");
-        assert_eq!(status, Some(0), "{level}");
-        differ(&format!("{name} {level}, against clang"), &out, &wanted, rows.len());
+        assert_eq!(status, Some(0), "{level} {later}");
+        differ(&format!("{name} {level} {later}, against clang"), &out, &wanted, rows.len());
     }
 }
 
@@ -440,8 +452,32 @@ fn what_is_refused() {
     accepted(a64, &["-march=armv8-a+crc"], &format!("{always} int f(int a) {{ return g(a); }}"));
     // Operands that the instruction holds.
     refused(a64, &[], "int f(int32x4_t a) { return vgetq_lane_s32(a, 4); }", "from 0 to 3, not 4");
-    refused(a64, &[], "int f(int32x4_t a, int n) { return vgetq_lane_s32(a, n); }", "no constant expression");
+    refused(a64, &[], "int f(int32x4_t a, int n) { return vgetq_lane_s32(a, n); }", "must be a constant");
     refused(a64, &[], "int32x4_t f(int32x4_t a) { return vshrq_n_s32(a, 0); }", "from 1 to 32, not 0");
+    // The same for a parameter, once the function is a part of its callers.
+    let inline = "static inline __attribute__((always_inline))";
+    for (call, good, bad) in [
+        ("vgetq_lane_s32(a, n)", 3, 4),
+        ("vgetq_lane_s32(a, n)", 0, -1),
+        ("vget_lane_s32(vget_low_s32(a), n)", 1, 2),
+        ("vshrq_n_s32(a, n)[0]", 32, 33),
+        ("vshrq_n_s32(a, n)[0]", 1, 0),
+        ("vextq_s32(a, a, n)[0]", 3, 4),
+        ("vmulq_laneq_s32(a, a, n)[0]", 2, 5),
+        ("vsetq_lane_s32(7, a, n)[0]", 3, 4),
+        ("vdupq_laneq_s32(a, n)[0]", 3, 4),
+        ("vcopyq_laneq_s32(a, 1, a, n)[0]", 3, 4),
+        ("vst1q_lane_s32(&x, a, n), x", 3, 4),
+    ] {
+        let code = |n: i32| {
+            format!(
+                "{inline} int g(int32x4_t a, int n) {{ int x; return {call}; }} int f(int32x4_t a) {{ return g(a, {n}); }}"
+            )
+        };
+        accepted(a64, &["-O2"], &code(good));
+        refused(a64, &["-O2"], &code(bad), "is not one of the constants");
+        refused(a64, &["-O2"], &code(good).replace(&format!("g(a, {good})"), "g(a, a[0])"), "must be a constant");
+    }
     // They are not functions of a library.
     refused(a64, &[], "int32x4_t (*f)(int32x4_t, int32x4_t) = vaddq_s32;", "it can only be called");
     refused(a64, &[], "int32x4_t f(int32x4_t a) { return vaddq_s32(a); }", "takes 2 arguments, not 1");

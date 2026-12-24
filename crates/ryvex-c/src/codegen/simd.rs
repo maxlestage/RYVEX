@@ -257,9 +257,12 @@ impl FnGen<'_> {
                 format!("%{}", t.push(AsmOperand::In { value, place: AsmPlace::Class(AsmClass::Vector) }))
             }
             (Kind::Constant(_), Arg::Imm(n)) => format!("${n}"),
-            (Kind::Constant(_), a) => {
+            (Kind::Constant(most), a) => {
                 let value = self.scalar_as(a, T::I32);
-                format!("%{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(AsmConstant::ANY.to_vec()) }))
+                // A byte that the program has as a `char`.
+                let least = if most == 255 { -128 } else { 0 };
+                let takes = vec![AsmConstant::Range(least, i64::from(most))];
+                format!("%{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(takes) }))
             }
             (Kind::Pointer { .. }, a) => {
                 let addr = self.address_of(a);
@@ -486,15 +489,6 @@ impl FnGen<'_> {
     }
 
     // --- Operations ---
-
-    /// The value of a constant argument, or a refusal: what is made of it
-    /// here has no instruction that waits for the optimizer.
-    fn constant(&self, row: &Row, a: Arg, loc: Loc) -> Result<i64> {
-        match a {
-            Arg::Imm(n) => Ok(n),
-            _ => err(loc, format!("an argument of '{}' must be a constant expression", row.name)),
-        }
-    }
 
     /// The vector of scalars, the first in the lowest lane.
     fn vector_of_lanes(&mut self, lane: Lane, values: &[Value]) -> Value {
@@ -847,17 +841,37 @@ impl FnGen<'_> {
             }
             "prefetch" => {
                 // The hints of `<xmmintrin.h>`: to write for those from 4.
-                let hint = match self.constant(row, arg(1), loc)? {
-                    3 => "prefetcht0",
-                    2 => "prefetcht1",
-                    1 => "prefetcht2",
-                    0 => "prefetchnta",
-                    _ => "prefetchw",
+                const HINTS: [&str; 5] = ["prefetchnta", "prefetcht2", "prefetcht1", "prefetcht0", "prefetchw"];
+                let prefetch = |f: &mut Self, name: &str| {
+                    let mut t = Text { volatile: true, ..Text::default() };
+                    let place = f.read(&mut t, arg(0), param(0), false);
+                    t.lines.push(format!("{name} {place}"));
+                    // The hint is the instruction, not a number in it: an
+                    // operand that the text does not name asks that it be
+                    // one of the constants.
+                    f.read(&mut t, arg(1), param(1), false);
+                    f.finish(t, &[]);
                 };
-                let mut t = Text { volatile: true, ..Text::default() };
-                let place = self.read(&mut t, arg(0), param(0), false);
-                t.lines.push(format!("{hint} {place}"));
-                self.finish(t, &[]);
+                if let Arg::Imm(n) = arg(1) {
+                    prefetch(self, HINTS[(n as usize).min(4)]);
+                    return Ok(Arg::None);
+                }
+                // One that the optimizer must find is chosen among all.
+                let hint = self.scalar_as(arg(1), T::I32);
+                let end = self.new_block();
+                for (n, name) in HINTS.iter().enumerate().take(4) {
+                    let (this, others) = (self.new_block(), self.new_block());
+                    let n = self.iconst(T::I32, n as i64);
+                    let c = self.icmp(ICond::Eq, hint, n);
+                    self.term(Term::Br(c, this, others));
+                    self.cur = this;
+                    prefetch(self, name);
+                    self.jump(end);
+                    self.cur = others;
+                }
+                prefetch(self, HINTS[4]);
+                self.jump(end);
+                self.cur = end;
                 Arg::None
             }
             "getcsr" => {
@@ -910,7 +924,8 @@ impl FnGen<'_> {
     }
 
     /// The half of a vector of 32 bytes that holds lane `n`, and the number
-    /// of the lane there: constants once the optimizer has found `n`.
+    /// of the lane there: constants once the optimizer has found `n`. The
+    /// first is refused for a lane the vector does not have.
     fn half_and_lane(&mut self, lane: Lane, n: Arg) -> (Arg, Arg) {
         let n = self.scalar_as(n, T::I32);
         let bits = self.iconst(T::I32, i64::from(lane.count().trailing_zeros()));
@@ -1100,10 +1115,11 @@ impl FnGen<'_> {
         let i = self.read(&mut t, index.0, index.1, memory);
         let scale = match scale {
             Arg::Imm(n) => n.to_string(),
-            // The optimizer may still find it: the assembler refuses another.
+            // The optimizer may still find it.
             n => {
                 let value = self.scalar_as(n, T::I32);
-                format!("%c{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(AsmConstant::ANY.to_vec()) }))
+                let takes = [1, 2, 4, 8].map(|n| AsmConstant::Range(n, n)).to_vec();
+                format!("%c{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(takes) }))
             }
         };
         t.lines.push(format!("{name} {m}, (%{base},{i},{scale}), {d}"));
