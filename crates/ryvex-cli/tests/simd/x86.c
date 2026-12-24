@@ -19,6 +19,36 @@ static inline __attribute__((always_inline)) __m128i turned(__m128i x, const int
    inlined: at -O0 it is refused, as gcc does (clang does it always). */
 #if defined __OPTIMIZE__ && !defined __clang__
 static inline __attribute__((always_inline)) __m128i moved(__m128i x, const int n) { return _mm_srli_si128(x, n); }
+/* Vectors of 32 bytes, whose lanes are in two halves, in a loop: the function
+   has more bytes of variables than what else is inlined in loops. */
+static inline __attribute__((always_inline, target("avx2"))) __m256i lanes(__m256i a, __m256i b, const int n) {
+    __m256i c = _mm256_blend_epi32(a, b, n), d = _mm256_add_epi32(c, b);
+    d = _mm256_insert_epi32(d, _mm256_extract_epi32(a, n), 7 - n);
+    d = _mm256_insert_epi8(d, _mm256_extract_epi8(b, 31 - n), 16 + n);
+    return _mm256_insert_epi16(d, _mm256_extract_epi16(a, n + 6), n >> 2);
+}
+static inline __attribute__((always_inline, target("avx2"))) __m128i gathered(const int *p, __m128i i, const int by) {
+    return _mm_i32gather_epi32(p, i, by);
+}
+__attribute__((target("avx2"), noinline)) static int in_a_loop(const int *p, int count) {
+    int bad = 0;
+    for (int k = 0; k < count; k++) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)(p + k)), b = _mm256_loadu_si256((const __m256i *)(p + 8 - k));
+        int x[8], y[8], z[8];
+        _mm256_storeu_si256((__m256i *)x, a);
+        _mm256_storeu_si256((__m256i *)y, b);
+        _mm256_storeu_si256((__m256i *)z, lanes(a, b, 5));
+        int t[8];
+        for (int i = 0; i < 8; i++) t[i] = (5 >> i & 1 ? y[i] : x[i]) + y[i];
+        t[2] = x[5];
+        ((char *)t)[21] = ((char *)y)[26];
+        ((short *)t)[1] = ((short *)x)[11];
+        bad += memcmp(t, z, 32) != 0;
+        _mm_storeu_si128((__m128i *)z, gathered(p, _mm_setr_epi32(0, 4, 8, 2 * k), 2));
+        bad += z[0] != p[0] || z[1] != p[2] || z[2] != p[4] || z[3] != p[k];
+    }
+    return bad;
+}
 #endif
 
 /* Memory of any type, aligned or not. */
@@ -67,6 +97,8 @@ int main(void) {
 #if defined __OPTIMIZE__ && !defined __clang__
     CHECK(_mm_cvtsi128_si32(moved(a.v, 4)) == a.i[1]);
 #endif
+    /* A byte written as a negative `char`. */
+    CHECK(equal(_mm_shuffle_epi32(a.v, (char)0x9c), _mm_shuffle_epi32(a.v, 0x9c)));
 
     _Alignas(16) uint32_t words[4] = {1, 2, 3, 4};
     CHECK(alias(words, (__m128i *)words) == 6);
@@ -135,6 +167,11 @@ int main(void) {
     if (ecx & bit_SSE4_2) CHECK(~crc(~0u, "123456789") == 0xe3069283);
     int system = (ecx & bit_OSXSAVE) && (_xgetbv(0) & 6) == 6;
     if (system && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2)) {
+#if defined __OPTIMIZE__ && !defined __clang__
+        int numbers[16];
+        for (int k = 0; k < 16; k++) numbers[k] = k * 0x01234567 - 0x09000000;
+        CHECK(in_a_loop(numbers, 8) == 0);
+#endif
         int eight[8] = {1, 2, 3, 4, 5, 6, 7, 8};
         CHECK(with_avx2(eight) == 60);
     }

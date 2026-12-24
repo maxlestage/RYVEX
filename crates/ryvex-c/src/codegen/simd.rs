@@ -80,6 +80,8 @@ impl FnGen<'_> {
             values.push(match kind {
                 Kind::Vector { .. } | Kind::Mmx => Arg::Mem(self.mem(e)?),
                 Kind::Int { .. } | Kind::Constant(_) if e.ty.is_integer() => match consteval::int(e, self.types) {
+                    // A byte, which the program may have as a negative `char`.
+                    Some(n) if matches!(kind, Kind::Constant(255)) => Arg::Imm(n & 255),
                     Some(n) => Arg::Imm(n),
                     None => Arg::Val(self.rval(e)?),
                 },
@@ -716,7 +718,11 @@ impl FnGen<'_> {
                     let i = Instruction { name: extractor(lane), sources: vec![0, 1], tied: false, legacy: false };
                     self.instruction(row, &i, &[arg(0), n])
                 }
-                n => Arg::Imm(self.constant(row, n, loc)?),
+                n => {
+                    let (half, n) = self.half_and_lane(lane, n);
+                    let half = self.wide_row("_mm256_extractf128_si256", &[arg(0), half], loc)?;
+                    self.wide_row(&format!("_mm_extract_epi{}", scalar.bits()), &[half, n], loc)?
+                }
             },
             "insert" => match arg(2) {
                 Arg::Imm(n) => {
@@ -740,7 +746,12 @@ impl FnGen<'_> {
                     };
                     self.instruction(row, &i, &[arg(0), int, n])
                 }
-                n => Arg::Imm(self.constant(row, n, loc)?),
+                n => {
+                    let (at, n) = self.half_and_lane(lane, n);
+                    let half = self.wide_row("_mm256_extractf128_si256", &[arg(0), at], loc)?;
+                    let half = self.wide_row(&format!("_mm_insert_epi{}", scalar.bits()), &[half, arg(1), n], loc)?;
+                    self.wide_row("_mm256_insertf128_si256", &[arg(0), half, at], loc)?
+                }
             },
             "load" | "loadu" => {
                 let p = self.address_of(arg(0));
@@ -893,6 +904,20 @@ impl FnGen<'_> {
         })
     }
 
+    /// Another function of the table, on values.
+    fn wide_row(&mut self, name: &str, args: &[Arg], loc: Loc) -> Result<Arg> {
+        self.intrinsic_row(simd::find(name, false).expect("a function of the table"), args, loc)
+    }
+
+    /// The half of a vector of 32 bytes that holds lane `n`, and the number
+    /// of the lane there: constants once the optimizer has found `n`.
+    fn half_and_lane(&mut self, lane: Lane, n: Arg) -> (Arg, Arg) {
+        let n = self.scalar_as(n, T::I32);
+        let bits = self.iconst(T::I32, i64::from(lane.count().trailing_zeros()));
+        let last = self.iconst(T::I32, i64::from(lane.count()) - 1);
+        (Arg::Val(self.bin(IrBin::LShr, n, bits)), Arg::Val(self.bin(IrBin::And, n, last)))
+    }
+
     /// The name of an instruction for the encoding of the function.
     fn vex(&self, name: &str) -> String {
         if cpu::current().has(Features::AVX) && !name.starts_with('v') { format!("v{name}") } else { name.into() }
@@ -1039,8 +1064,8 @@ impl FnGen<'_> {
         let masked = args.len() == 5;
         let kind = row.ret;
         let (base, index, scale) = if masked { (1, 2, 4) } else { (0, 1, 2) };
-        let scale = self.constant(row, args[scale], loc)?;
-        if !matches!(scale, 1 | 2 | 4 | 8) {
+        let scale = args[scale];
+        if matches!(scale, Arg::Imm(n) if !matches!(n, 1 | 2 | 4 | 8)) {
             return err(loc, format!("the scale of '{}' is 1, 2, 4 or 8", row.name));
         }
         // (Without a mask, a value of its own cuts the dependence.)
@@ -1073,6 +1098,14 @@ impl FnGen<'_> {
         let base = self.address_of(args[base]);
         let base = t.push(AsmOperand::In { value: base, place: AsmPlace::Class(AsmClass::Int) });
         let i = self.read(&mut t, index.0, index.1, memory);
+        let scale = match scale {
+            Arg::Imm(n) => n.to_string(),
+            // The optimizer may still find it: the assembler refuses another.
+            n => {
+                let value = self.scalar_as(n, T::I32);
+                format!("%c{}", t.push(AsmOperand::In { value, place: AsmPlace::Constant(AsmConstant::ANY.to_vec()) }))
+            }
+        };
         t.lines.push(format!("{name} {m}, (%{base},{i},{scale}), {d}"));
         Ok(self.finish(t, &[out])[0])
     }

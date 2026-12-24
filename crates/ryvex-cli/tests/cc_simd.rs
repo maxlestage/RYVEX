@@ -571,6 +571,29 @@ fn what_is_refused() {
     // Operands that the instruction holds.
     refused(x64, &[], "__m128i f(__m128i a) { return _mm_shuffle_epi32(a, 256); }", "from 0 to 255, not 256");
     refused(x64, &[], "__m128i f(__m128i a, int n) { return _mm_shuffle_epi32(a, n); }", "must be a constant");
+    refused(x64, &[], "__m128i f(__m128i a) { return _mm_shuffle_epi32(a, -129); }", "from 0 to 255, not -129");
+    refused(
+        x64,
+        &["-mavx2"],
+        "__m128i f(int *p, __m128i i) { return _mm_i32gather_epi32(p, i, 3); }",
+        "is 1, 2, 4 or 8",
+    );
+    refused(
+        x64,
+        &["-O2", "-mavx2"],
+        "static inline __attribute__((always_inline)) __m128i g(int *p, __m128i i, int n) {
+             return _mm_i32gather_epi32(p, i, n);
+         }
+         __m128i f(int *p, __m128i i) { return g(p, i, 3); }",
+        "indexed by",
+    );
+    // The bits that the instruction does not read may be set.
+    accepted(x64, &["-msse4.1"], "__m128i f(__m128i a) { return _mm_mpsadbw_epu8(a, a, 0xf7); }");
+    accepted(
+        x64,
+        &["-mf16c"],
+        "__m128i f(__m256 a) { return _mm256_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); }",
+    );
     // They are not functions of a library.
     refused(x64, &[], "__m128 (*f)(__m128, __m128) = _mm_add_ps;", "it can only be called");
     refused(x64, &[], "__m128 f(__m128 a) { return _mm_add_ps(a); }", "takes 2 arguments, not 1");

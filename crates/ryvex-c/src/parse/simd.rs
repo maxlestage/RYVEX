@@ -32,10 +32,10 @@ impl Parser {
             let e = self.assign_conv(e, &to, "argument passing")?;
             if let Kind::Constant(most) = kind
                 && let Some(n) = consteval::int(&e, &self.types)
-                && !(0..=i128::from(most)).contains(&(n as i128))
+                && !(0..=i64::from(most)).contains(&n)
+                // A byte that the program has as a `char`.
+                && !(most == 255 && (-128..0).contains(&n))
             {
-                // The macros of the hints and of the shuffles may give a
-                // number that is negative as a `char`.
                 return err(at, format!("the argument {} of '{name}' is a constant from 0 to {most}, not {n}", i + 1));
             }
             given.push(e);

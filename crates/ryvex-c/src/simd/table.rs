@@ -12,7 +12,9 @@
 //! `unsigned long long`; `s`, `w` `short`, `unsigned short`; `c`, `t`
 //! `char`, `unsigned char`; `g`, `h` `float`, `double`; `z` `size_t`; `p`,
 //! `P` a pointer to memory that is read, or written; `n7` a constant from 0
-//! to 7 (`n` alone from 0 to 255).
+//! to 7 (`n` alone from 0 to 255: every byte that the instruction takes, whose
+//! bits without a meaning programs set too, as `_MM_FROUND_NO_EXC` for
+//! `_mm_cvtps_ph`).
 //!
 //! What computes it is one of:
 //!
@@ -451,7 +453,7 @@ _mm_min_epi32 xxx pminsd
 _mm_min_epu16 xxx pminuw
 _mm_min_epu32 xxx pminud
 _mm_minpos_epu16 xx phminposuw
-_mm_mpsadbw_epu8 xxxn7 mpsadbw
+_mm_mpsadbw_epu8 xxxn mpsadbw
 _mm_mul_epi32 xxx pmuldq
 _mm_mullo_epi32 xxx :mul i32
 _mm_packus_epi32 xxx packusdw
@@ -827,10 +829,10 @@ _mm256_insert_epi64 XXln3 :insert i64
 [f16c]
 _mm_cvtph_ps fx vcvtph2ps
 _mm256_cvtph_ps Fx vcvtph2ps
-_mm_cvtps_ph xfn7 vcvtps2ph
-_mm256_cvtps_ph xFn7 vcvtps2ph
+_mm_cvtps_ph xfn vcvtps2ph
+_mm256_cvtps_ph xFn vcvtps2ph
 _cvtsh_ss gw =_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(a)))
-_cvtss_sh wgn7 =_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(a),b),0)
+_cvtss_sh wgn =_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(a),b),0)
 [avx2]
 _mm256_abs_epi8 XX vpabsb
 _mm256_abs_epi16 XX vpabsw
