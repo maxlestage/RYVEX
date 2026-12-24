@@ -1117,7 +1117,7 @@ b0:
     let m = ryvex_ir::parse::module(text).unwrap();
     let object = ryvex_a64::A64.compile(&m).unwrap();
     let code = &object.functions.iter().find(|f| f.name == "f").unwrap().code;
-    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     // ldr x, [x, #0]: two; ldp x, x, [x, #16]: the others; bl: none.
     assert_eq!(words.iter().filter(|&&w| w & 0xffff_fc00 == 0xf940_0000).count(), 2, "{words:x?}");
     assert_eq!(words.iter().filter(|&&w| w & 0xffff_8000 == 0xa941_0000).count(), 1, "{words:x?}");

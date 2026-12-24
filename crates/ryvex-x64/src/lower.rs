@@ -3,7 +3,9 @@
 //!
 //! Integers narrower than 64 bits are kept zero-extended in their registers:
 //! operations that could set the upper bits (add, sub, mul, shl, neg, not on
-//! `i8` and `i16`) clear them after.
+//! `i8` and `i16`) clear them after. An `i32` whose high half nothing reads
+//! ([`ryvex_codegen::bits::low_halves`]) may have anything there: a
+//! truncation, a parameter or the result of a call is then not cleared.
 
 mod asm;
 mod avx;

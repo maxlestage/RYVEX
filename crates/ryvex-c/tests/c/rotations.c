@@ -45,12 +45,13 @@ struct pair { long v; unsigned char t; };
 typedef uint16_t __attribute__((may_alias)) any16;
 typedef int __attribute__((may_alias)) any32;
 
-/* Reads and writes before and after a pointer. */
+/* Reads and writes before and after a pointer, the same in both byte
+   orders. */
 static void around(struct pair *p, unsigned char *s, long i) {
     p[-1] = p[i];
     s[-1] = s[3];
-    *(any16 *)(s + 2 * i) = (uint16_t)(*(any16 *)(s - 2) + *(any16 *)(s + 4));
-    *(any32 *)((uintptr_t)s + 8) = *(signed char *)((uintptr_t)s - 1);
+    *(any16 *)(s + 2 * i) = (uint16_t)(*(any16 *)(s - 2) ^ *(any16 *)(s + 4));
+    *(any32 *)((uintptr_t)s + 8) = *(signed char *)((uintptr_t)s - 1) >> 7;
 }
 
 /* Called through memory: GCC 14 loses the write of p[-1] otherwise. */

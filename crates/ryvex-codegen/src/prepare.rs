@@ -5,9 +5,15 @@
 //! that holds the copies, but for the edge back to the head of a loop when
 //! its copies may be made before the branch of the block it leaves (see
 //! [`latch_copies`]): the loop then branches back to its head itself, with no
-//! block that only jumps. Blocks are laid out in reverse postorder, without
-//! the unreachable ones. A switch of many cases is first cut in smaller ones
-//! ([`crate::switches`]).
+//! block that only jumps; the next value of a counter or of a pointer is
+//! computed as late as that asks for ([`latches`]). Blocks are laid out in
+//! reverse postorder, without the unreachable ones. A switch of many cases is
+//! first cut in smaller ones ([`crate::switches`]).
+//!
+//! Two things more are done here for every backend with registers: a constant
+//! added to an address goes to the offsets of the loads and the stores that
+//! read it ([`fold_offsets`]), and an access of a volatile object, a call in
+//! the IR, is given to them as the load or the store it is ([`made`]).
 
 use crate::regalloc::{EarlyCopies, Reg};
 use crate::srcmap::{Marks, Origin};
