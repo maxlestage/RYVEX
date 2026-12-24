@@ -5527,6 +5527,11 @@ impl<'a> FnGen<'a> {
                 two
             }
             Builtin::Fabs => self.fabs(x),
+            Builtin::HalfCopysign => {
+                let (rest, sign) = (self.iconst(t, 0x7fff), self.iconst(t, 0x8000));
+                let (rest, sign) = (self.bin(IrBin::And, x, rest), self.bin(IrBin::And, vals[1], sign));
+                self.bin(IrBin::Or, rest, sign)
+            }
             Builtin::HalfIn
             | Builtin::HalfOf
             | Builtin::ReturnAddress

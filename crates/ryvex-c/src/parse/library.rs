@@ -265,6 +265,14 @@ impl Parser {
             return err(loc, "builtin functions must be directly called");
         }
         let mut args = self.some_arguments(base, on.params.len(), on.params.len(), loc)?;
+        // On the bits: as a `float`, a NaN may lose its payload, and on RISC-V
+        // the sign it is given.
+        if base == "copysign" {
+            for a in &mut args {
+                *a = self.assign_conv(a.clone(), &HALF, "argument passing")?;
+            }
+            return Ok(Some(mk(ExprKind::Builtin(Builtin::HalfCopysign, args), HALF, loc)));
+        }
         for (a, to) in args.iter_mut().zip(&on.params) {
             let own = if *to == Type::Float { HALF } else { to.clone() };
             *a = self.cast(self.assign_conv(a.clone(), &own, "argument passing")?, to);

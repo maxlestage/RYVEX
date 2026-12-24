@@ -92,6 +92,12 @@ static void near(double d) {
 static void values(void) {
     for (unsigned b = 0; b < 65536; b++) {
         H h = half(b);
+        /* The payload of a NaN too; gcc makes a signalling one quiet. */
+        unsigned quiet = (b & 0x7fff) > 0x7c00 ? 0x200 : 0, size = (b & 0x7fff) | quiet;
+        check((bits(__builtin_copysignf16(h, -1)) | quiet) == (size | 0x8000), "copysign", b);
+        check((bits(__builtin_copysignf16(h, 1)) | quiet) == size, "copysign", b);
+        check((bits(__builtin_fabsf16(h)) | quiet) == size, "fabs", b);
+        check(bits(__builtin_copysignf16(1, h)) == (0x3c00 | (b & 0x8000)), "copysign", b);
         if ((b & 0x7fff) > 0x7c00) {
             check(h != h && to_double(h) != to_double(h) && to_float(h) != to_float(h), "nan", b);
             check((bits(from_double(to_double(h))) & 0x7c00) == 0x7c00, "nan", b);

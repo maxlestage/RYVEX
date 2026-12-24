@@ -228,6 +228,8 @@ pub enum Builtin {
     /// The absolute value of an integer (`abs`): of the lowest one, itself.
     Abs,
     Fabs,
+    /// A `_Float16` with the sign of another.
+    HalfCopysign,
     /// The `float` an operation on `_Float16` was done in, rounded to one.
     HalfOf,
     /// A `_Float16` as the `float` it is in an operation: where the
