@@ -268,6 +268,8 @@ en = {
       "Thread-local variables on every 64-bit Linux target, i686, ARMv7, macOS and Windows; Rust programs with threads, from LLVM IR, on LoongArch64 and PowerPC64 too; labels as values (blockaddress, indirectbr) in LLVM IR."
       "Tables of jumps for a dense switch on every architecture of machine code but Windows on ARM64: on i686, an interpreter of 16 operations takes 0.18 s instead of 0.43."
       "The exceptions of Microsoft on x86-64 Windows, from LLVM IR: C++ read by clang, Rust for the msvc target, and __try. Tried under Wine, in modules mixed with those of clang; ARM64 is still refused."
+      "The functions of <immintrin.h> and of the headers before it (SSE to AVX2, FMA, AES, SHA) in C on x86-64 and i686, and those of <arm_neon.h> and <arm_acle.h> on AArch64: each gives what it gives with GCC or clang, run on x86-64, under Wine and, for AArch64, under QEMU. AVX-512, SVE and floats of 16 bits are not there."
+      "Long programs written by programs: thousands of cases, of else if or of operators in a row compile, and what is nested too deep is refused with its place, without a crash. For the Thumb code of ARMv7, a long function takes as long as in A32."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -372,6 +374,7 @@ en = {
       "Weak symbols, aliases and sections: the attributes weak, weakref, alias, section, used and retain, and #pragma weak, checked against clang and GCC on the same 13 targets."
       "Labels as values (&&label, goto *e), as interpreters use them, and a switch of many cases in a few comparisons on every backend of machine code, by a table of jumps on x86-64 and AArch64."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
+      "The headers of vectors: <immintrin.h> and those before it, <arm_neon.h> and <arm_acle.h>."
       "Seventeen C projects build at -O2 on x86-64 and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp with its inline assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake and Meson work with it. busybox builds too and passes the same checks as with GCC."
     ] x: [
       "Mnemonics in the assembly of -S, which writes bytes; -S on macOS, Windows and MIPS64."
@@ -724,6 +727,8 @@ fr = {
       "Les variables par thread sur toutes les cibles Linux de 64 bits, i686, ARMv7, macOS et Windows ; des programmes Rust à plusieurs threads, depuis LLVM IR, sur LoongArch64 et PowerPC64 aussi ; les étiquettes comme valeurs (blockaddress, indirectbr) en LLVM IR."
       "Des tables de sauts pour un switch dense sur toutes les architectures de code machine, sauf Windows sur ARM64 : sur i686, un interpréteur de 16 opérations prend 0,18 s au lieu de 0,43."
       "Les exceptions de Microsoft sur Windows x86-64, depuis LLVM IR : le C++ lu par clang, Rust pour la cible msvc, et __try. Essayées sous Wine, dans des modules mêlés à ceux de clang ; ARM64 est encore refusé."
+      "Les fonctions de <immintrin.h> et des en-têtes d'avant (de SSE à AVX2, FMA, AES, SHA) en C sur x86-64 et i686, et celles de <arm_neon.h> et <arm_acle.h> sur AArch64 : chacune donne ce qu'elle donne avec GCC ou clang, exécutée sur x86-64, sous Wine et, pour AArch64, sous QEMU. AVX-512, SVE et les flottants de 16 bits n'y sont pas."
+      "Les longs programmes écrits par des programmes : des milliers de case, de else if ou d'opérateurs à la suite se compilent, et ce qui est trop imbriqué est refusé avec sa place, sans plantage. Pour le code Thumb d'ARMv7, une longue fonction prend le même temps qu'en A32."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -828,6 +833,7 @@ fr = {
       "Les symboles faibles, les alias et les sections : les attributs weak, weakref, alias, section, used et retain, et #pragma weak, vérifiés face à clang et GCC sur les mêmes 13 cibles."
       "Les étiquettes comme valeurs (&&étiquette, goto *e), telles que les interpréteurs les emploient, et un switch de nombreux cas en quelques comparaisons sur tous les backends de code machine, par une table de sauts sur x86-64 et AArch64."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
+      "Les en-têtes de vecteurs : <immintrin.h> et ceux d'avant, <arm_neon.h> et <arm_acle.h>."
       "Dix-sept projets C se compilent à -O2 sur x86-64 et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp avec son assembleur en ligne, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS ; CMake et Meson fonctionnent avec lui. busybox se compile aussi et passe les mêmes contrôles qu'avec GCC."
     ] x: [
       "Les mnémoniques dans l'assembleur de -S, qui écrit des octets ; -S sur macOS, Windows et MIPS64."
@@ -1180,6 +1186,8 @@ es = {
       "Las variables por hilo en todos los destinos Linux de 64 bits, i686, ARMv7, macOS y Windows; programas de Rust con hilos, desde LLVM IR, también en LoongArch64 y PowerPC64; las etiquetas como valores (blockaddress, indirectbr) en LLVM IR."
       "Tablas de saltos para un switch denso en todas las arquitecturas de código máquina, salvo Windows en ARM64: en i686, un intérprete de 16 operaciones tarda 0,18 s en lugar de 0,43."
       "Las excepciones de Microsoft en Windows x86-64, desde LLVM IR: el C++ leído por clang, Rust para el destino msvc, y __try. Probadas bajo Wine, en módulos mezclados con los de clang; ARM64 todavía se rechaza."
+      "Las funciones de <immintrin.h> y de las cabeceras anteriores (de SSE a AVX2, FMA, AES, SHA) en C en x86-64 e i686, y las de <arm_neon.h> y <arm_acle.h> en AArch64: cada una da lo que da con GCC o clang, ejecutada en x86-64, bajo Wine y, para AArch64, bajo QEMU. AVX-512, SVE y los flotantes de 16 bits no están."
+      "Los programas largos escritos por programas: miles de case, de else if o de operadores seguidos se compilan, y lo que está anidado con demasiada profundidad se rechaza con su lugar, sin fallos. Para el código Thumb de ARMv7, una función larga tarda lo mismo que en A32."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
@@ -1284,6 +1292,7 @@ es = {
       "Los símbolos débiles, los alias y las secciones: los atributos weak, weakref, alias, section, used y retain, y #pragma weak, comprobados frente a clang y GCC en los mismos 13 destinos."
       "Las etiquetas como valores (&&etiqueta, goto *e), tal como las usan los intérpretes, y un switch de muchos casos en unas pocas comparaciones en todos los backends de código máquina, mediante una tabla de saltos en x86-64 y AArch64."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
+      "Las cabeceras de vectores: <immintrin.h> y las anteriores, <arm_neon.h> y <arm_acle.h>."
       "Diecisiete proyectos de C se compilan con -O2 en x86-64 y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp con su ensamblador en línea, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS; CMake y Meson funcionan con él. busybox también se compila y pasa las mismas comprobaciones que con GCC."
     ] x: [
       "Los mnemónicos en el ensamblador de -S, que escribe bytes; -S en macOS, Windows y MIPS64."
