@@ -21,7 +21,7 @@ use std::fmt::Write;
 use std::process::Command;
 
 /// The extensions of the programs: every one that the functions need.
-const MARCH: &str = "-march=armv8.6-a+aes+sha2+sha3";
+const MARCH: &str = "-march=armv8.6-a+aes+sha2+sha3+fp16";
 
 /// A program: its name, and whether a function is in it.
 type Part = (&'static str, fn(&str) -> bool);
@@ -140,6 +140,7 @@ fn program(rows: &[&Row]) -> String {
     let mut out = String::from(
         r#"#include <arm_neon.h>
 #include <arm_acle.h>
+#include <arm_fp16.h>
 #include <stdio.h>
 #include <string.h>
 #define N 24
@@ -153,9 +154,11 @@ static __attribute__((noinline)) void add(const void *p, int size, int lane) {
     unsigned char b[128];
     memcpy(b, p, size);
     for (int i = 0; lane && i < size; i += lane) {
-        float f; double d;
-        memcpy(&f, b + i, 4);
-        if (lane == 8) memcpy(&d, b + i, 8); else d = f;
+        __fp16 h; float f; double d;
+        memcpy(&h, b + i, 2);
+        if (lane == 2) d = h;
+        else if (memcpy(&f, b + i, 4), lane == 8) memcpy(&d, b + i, 8);
+        else d = f;
         if (d != d) memset(b + i, 0x7f, lane);
     }
     for (int i = 0; i < size; i++) {
@@ -173,6 +176,8 @@ static void values(void) {
         0x4004000000000000, 0x41dfffffffc00000, 0xc1e0000000000000, 0x3fb999999999999a, 0x7ff4000000000001,
         0x47efffffe0000000, 0x47efffffffffffff, 0x3690000000000000, 0xc059000000000000, 0x3ff0000000000001,
         0x4330000000000001, 0x43e0000000000000};
+    static const unsigned short h[] = {0, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x7e01, 0xfd23, 0x7bff, 0xfbff, 1, 0x8001,
+        0x3ff, 0x400, 0x3800, 0x4100, 0xc300, 0x2e66, 0x7800, 0xf800, 0x5640, 0x37ff, 0x7801, 0x4500};
     static const u64 n[] = {0, 1, ~0ull, 0x8000000000000000, 0x7fffffffffffffff, 0x80000000, 0x7fffffff, 0xffffffff,
         2, 3, 5, 8, 15, 16, 17, 31, 32, 63, 64, 0xdeadbeefcafebabe, 0x0123456789abcdef, 0x8080, 0xff01, 0xfffffffffffffff0};
     u64 r = 88172645463325252ull;
@@ -191,6 +196,7 @@ static void values(void) {
         V[18][k] = k * 7 % 32, V[19][k] = k * 5 % 66, V[20][k] = k % 4 ? 0 : k + 1, V[21][k] = k % 8 ? 0 : 3 * k;
         V[22][k] = -(k % 9), V[23][k] = k % 2 ? 0 : k + 3;
     }
+    memcpy(V[21], h, 32), memcpy(V[22], h + 8, 32), memcpy(V[23] + 16, h, 16);
 }
 "#,
     );
@@ -242,10 +248,28 @@ fn builds(dir: &TempDir, args: &[&str]) {
     assert!(done, "ryvex cc {args:?}: {said}");
 }
 
+/// The functions clang makes otherwise than the documents of Arm:
+/// `simd/neon_fp16.c` is on them.
+const NOT_AS_CLANG: [&str; 13] = [
+    "vcvtah_s16_f16",
+    "vcvth_n_f16_s32",
+    "vcvth_n_f16_s64",
+    "vcvth_n_f16_u32",
+    "vcvth_n_f16_u64",
+    "vcvth_n_s32_f16",
+    "vcvth_n_s64_f16",
+    "vcvth_n_u32_f16",
+    "vcvth_n_u64_f16",
+    "vcvth_s16_f16",
+    "vcvtmh_s16_f16",
+    "vcvtnh_s16_f16",
+    "vcvtph_s16_f16",
+];
+
 /// The rows of the program `n` of [`PARTS`].
 fn rows(n: usize) -> Vec<&'static Row> {
     let of = |name: &str| PARTS.iter().position(|p| p.1(name)) == Some(n);
-    all().into_iter().filter(|r| of(&r.name)).collect()
+    all().into_iter().filter(|r| of(&r.name) && !NOT_AS_CLANG.contains(&&*r.name)).collect()
 }
 
 fn every_function(n: usize) {
@@ -317,6 +341,20 @@ fn what_programs_do_with_the_headers() {
     for level in ["-O0", "-O1", "-O2"] {
         builds(&dir, &["--target", "aarch64", "-march=armv8-a+crc", level, "neon.c", "-o", "self"]);
         assert_eq!(c.run(&dir, "self"), (Some(0), "0 bad\n".into()), "{level}");
+    }
+}
+
+#[test]
+fn what_the_documents_say_of_a_float_of_16_bits() {
+    let dir = TempDir::new("neon-fp16");
+    std::fs::write(dir.0.join("fp16.c"), include_str!("simd/neon_fp16.c")).unwrap();
+    let options = ["--target", "aarch64", "-march=armv8.2-a+fp16"];
+    let Some(c) = Cross::find(&AARCH64, &dir) else {
+        return builds(&dir, &[&options[..], &["-ffreestanding", "-c", "fp16.c", "-o", "fp16.o"]].concat());
+    };
+    for level in ["-O0", "-O2"] {
+        builds(&dir, &[&options[..], &[level, "fp16.c", "-o", "fp16"]].concat());
+        assert_eq!(c.run(&dir, "fp16"), (Some(0), "good\n".into()), "{level}");
     }
 }
 
@@ -408,6 +446,16 @@ fn what_is_refused() {
     refused(a64, &[], "int32x4_t (*f)(int32x4_t, int32x4_t) = vaddq_s32;", "it can only be called");
     refused(a64, &[], "int32x4_t f(int32x4_t a) { return vaddq_s32(a); }", "takes 2 arguments, not 1");
     refused(a64, &[], "int32x4_t f(int32x4_t a) { return vaddq_s32(a, 3); }", "argument passing");
+    // The operations on floats of 16 bits; their moves need nothing.
+    let half = "float16x4_t f(float16x4_t a, float16x4_t b) { return vadd_f16(a, b); }";
+    refused(a64, &[], half, "'vadd_f16' needs fp16");
+    accepted(a64, &["-march=armv8.2-a+fp16"], half);
+    accepted(a64, &["-march=armv9-a"], half);
+    accepted("aarch64-macos", &[], half);
+    let turned = "float16x4_t f(float16x4_t a, float16x4_t b) { return vcadd_rot90_f16(a, b); }";
+    refused(a64, &["-march=armv8.2-a+fp16"], turned, "'vcadd_rot90_f16' needs fp16+fcma");
+    accepted(a64, &["-march=armv8.3-a+fp16"], turned);
+    accepted(a64, &[], "float16x4_t f(float32x4_t a) { return vrev64_f16(vcvt_f16_f32(a)); }");
     // Those that RYVEX does not have.
     refused(a64, &["-march=armv8.6-a+bf16"], "void f(void) { vbfdotq_f32(); }", "vbfdotq_f32");
     // The headers are those of AArch64.
@@ -416,12 +464,25 @@ fn what_is_refused() {
     accepted(a64, &[], "static int __crc32b(int x) { return x; } int f(void) { return __crc32b(3); }");
     // The macros.
     let has = |name: &str, yes: bool| format!("#if{}def {name}\n#error {name}\n#endif\n", if yes { "n" } else { "" });
-    let all = ["CRC32", "AES", "SHA2", "CRYPTO", "SHA3", "DOTPROD", "MATMUL_INT8", "QRDMX", "ATOMICS", "COMPLEX"];
+    let all = [
+        "CRC32",
+        "AES",
+        "SHA2",
+        "CRYPTO",
+        "SHA3",
+        "DOTPROD",
+        "MATMUL_INT8",
+        "QRDMX",
+        "ATOMICS",
+        "COMPLEX",
+        "FP16_VECTOR_ARITHMETIC",
+    ];
     for (target, options, on) in [
         (a64, "", &[][..]),
         (a64, "-march=armv8-a+crc", &["CRC32"]),
         (a64, "-march=armv8-a+crypto", &["AES", "SHA2", "CRYPTO"]),
         (a64, "-march=armv8.1-a", &["CRC32", "QRDMX", "ATOMICS"]),
+        (a64, "-march=armv8-a+fp16", &["FP16_VECTOR_ARITHMETIC"]),
         (a64, "-march=armv8.2-a+dotprod+i8mm", &["CRC32", "QRDMX", "ATOMICS", "DOTPROD", "MATMUL_INT8"]),
     ] {
         let mut code = has("__ARM_NEON", true);
@@ -438,7 +499,7 @@ fn what_is_refused() {
 fn the_other_systems_have_them() {
     let dir = TempDir::new("neon-systems");
     let all = all();
-    let mut code = String::from("#include <arm_neon.h>\n#include <arm_acle.h>\n");
+    let mut code = String::from("#include <arm_neon.h>\n#include <arm_acle.h>\n#include <arm_fp16.h>\n");
     for (i, row) in all.iter().enumerate().step_by(11) {
         let mut params = vec![];
         let mut given = vec![];

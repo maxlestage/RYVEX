@@ -4252,6 +4252,10 @@ impl<'a> FnGen<'a> {
     fn vector_whole(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type, rty: &Type) -> Option<Value> {
         let (vty, rvty) = (self.ir_vector(ty)?, self.ir_vector(rty)?);
         let elem = ty.vector()?.0;
+        // The IR has no floats of 16 bits.
+        if elem.is_half() {
+            return None;
+        }
         let float = elem.is_float();
         let bin = |op: IrBin| Some(op);
         let inst = |a, b| -> Option<Inst> {
@@ -4352,6 +4356,15 @@ impl<'a> FnGen<'a> {
     /// comparison gives -1 or 0 in the type `mask` of the elements of its
     /// result.
     fn vector_element(&mut self, op: ast::BinOp, x: Value, y: Value, elem: &Type, mask: &Type) -> Value {
+        // As a scalar of the type: in `float`, then rounded.
+        if elem.is_half() {
+            let (x, y) = (self.widened_half(x, T::F32), self.widened_half(y, T::F32));
+            if op.is_comparison() {
+                return self.vector_element(op, x, y, &Type::Float, mask);
+            }
+            let r = self.arith(op, x, y, &Type::Float);
+            return self.rounded_half(r);
+        }
         if op.is_comparison() {
             let c = if elem.is_float() {
                 self.fcmp(fcond(op), x, y)
@@ -4479,7 +4492,11 @@ impl<'a> FnGen<'a> {
                 let lane = vty.lane().expect("a vector");
                 let x = self.mem(a)?;
                 let v = self.load_vector(vty, ty, x, 0);
-                let r = if lane.is_float() {
+                let r = if ty.vector().is_some_and(|(e, _)| e.is_half()) {
+                    let signs = ryvex_ir::vector::constant(lane, (0..vty.lanes()).map(|_| 0x8000));
+                    let signs = self.push(signs, Some(vty));
+                    self.push(Inst::VBin(IrBin::Xor, v, signs), Some(vty))
+                } else if lane.is_float() {
                     self.vector_fneg(v)
                 } else if *op == UnOp::Neg {
                     let zero = self.push(Inst::VConst([0; 32]), Some(vty));
@@ -4502,6 +4519,10 @@ impl<'a> FnGen<'a> {
                 for i in 0..n as i64 {
                     let v = self.load(t, x, i * size);
                     let r = match op {
+                        UnOp::Neg if elem.is_half() => {
+                            let sign = self.iconst(t, 0x8000);
+                            self.bin(IrBin::Xor, v, sign)
+                        }
                         UnOp::Neg if elem.is_float() => self.push(Inst::Unary(IrUn::FNeg, v), Some(t)),
                         _ => {
                             let p = promote(&elem);
@@ -4567,6 +4588,7 @@ impl<'a> FnGen<'a> {
             // by one where the exceptions are read ([`FnGen::check_range`]).
             ExprKind::ConvertVector(a)
                 if !self.def.strict_float
+                    && ![&a.ty, ty].iter().any(|t| t.vector().is_some_and(|(e, _)| e.is_half()))
                     && let (Some(from), Some(to)) = (self.ir_vector(&a.ty), self.ir_vector(ty))
                     && from.lane().map(|l| l.bytes()) == to.lane().map(|l| l.bytes()) =>
             {

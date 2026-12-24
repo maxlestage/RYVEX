@@ -3,7 +3,7 @@
 //!
 //! A line has its names, the types of its elements, its result with its
 //! parameters, and what computes it, between `|`; a last column is the
-//! extension of the processor it needs.
+//! extension of the processor it needs, or two with a `+` between them.
 //!
 //! In a name, `*` is nothing for vectors of 8 bytes and `q` for those of
 //! 16; `.` is `_` and the type; `%` the letter of a scalar of the size of the
@@ -281,12 +281,12 @@ vorr*. | i8-64 | v v v | orr
 veor*. | i8-64 | v v v | eor
 vbic*. | i8-64 | v v v | bic
 vorn*. | i8-64 | v v v | orn
-vbsl*. | i8-64 p8 p16 p64 f32 f64 | v uv v v | bsl*
+vbsl*. | i8-64 p8 p16 p64 f16 f32 f64 | v uv v v | bsl*
 vcls*. | i8-32 | sv v | cls
 vclz*. | i8-32 | v v | clz
 vcnt*. | i8 p8 | v v | cnt
 vrbit*. | i8 p8 | v v | rbit
-vrev64*. | i8-32 p8 p16 f32 | v v | rev64
+vrev64*. | i8-32 p8 p16 f16 f32 | v v | rev64
 vrev32*. | i8-16 p8 p16 | v v | rev32
 vrev16*. | i8 p8 | v v | rev16
 
@@ -350,26 +350,29 @@ vcvt%_n._f64 | i64 | t ft #1:B | fcvtz~
 vcvt+_f64. | f32 | wq h | fcvtl
 vcvt_f32. | f64 | nd q | fcvtn
 vcvt_high_f32. | f64 | nq nd q | fcvtn*
+vcvt+_f32. | f16 | wq h | fcvtl
+vcvt_f16. | f32 | nd q | fcvtn
+vcvt_high_f16. | f32 | nq nd q | fcvtn*
 vcvtx_f32. | f64 | nd q | fcvtxn
 vcvtx_high_f32. | f64 | nq nd q | fcvtxn*
 vcvtxd_f32. | f64 | nt t | fcvtxn
 
-vext*. | i8-64 p8 p16 p64 f32 f64 | v v v #0:N-1 | @ext
-vzip1*. | i8-32 p8 p16 f32 | v v v | zip1
-vzip2*. | i8-32 p8 p16 f32 | v v v | zip2
-vuzp1*. | i8-32 p8 p16 f32 | v v v | uzp1
-vuzp2*. | i8-32 p8 p16 f32 | v v v | uzp2
-vtrn1*. | i8-32 p8 p16 f32 | v v v | trn1
-vtrn2*. | i8-32 p8 p16 f32 | v v v | trn2
+vext*. | i8-64 p8 p16 p64 f16 f32 f64 | v v v #0:N-1 | @ext
+vzip1*. | i8-32 p8 p16 f16 f32 | v v v | zip1
+vzip2*. | i8-32 p8 p16 f16 f32 | v v v | zip2
+vuzp1*. | i8-32 p8 p16 f16 f32 | v v v | uzp1
+vuzp2*. | i8-32 p8 p16 f16 f32 | v v v | uzp2
+vtrn1*. | i8-32 p8 p16 f16 f32 | v v v | trn1
+vtrn2*. | i8-32 p8 p16 f16 f32 | v v v | trn2
 vzip1q. | i64 p64 f64 | q q q | zip1
 vzip2q. | i64 p64 f64 | q q q | zip2
 vuzp1q. | i64 p64 f64 | q q q | uzp1
 vuzp2q. | i64 p64 f64 | q q q | uzp2
 vtrn1q. | i64 p64 f64 | q q q | trn1
 vtrn2q. | i64 p64 f64 | q q q | trn2
-vzip*. | i8-32 p8 p16 f32 | v2 v v | @both zip
-vuzp*. | i8-32 p8 p16 f32 | v2 v v | @both uzp
-vtrn*. | i8-32 p8 p16 f32 | v2 v v | @both trn
+vzip*. | i8-32 p8 p16 f16 f32 | v2 v v | @both zip
+vuzp*. | i8-32 p8 p16 f16 f32 | v2 v v | @both uzp
+vtrn*. | i8-32 p8 p16 f16 f32 | v2 v v | @both trn
 vtbl1. | i8 | d d d | @tbl
 vtbl2. | i8 | d d2 d | @tbl
 vtbl3. | i8 | d d3 d | @tbl
@@ -394,50 +397,50 @@ vqtbx1*. | i8 p8 | v v q uv | @tbx
 vqtbx2*. | i8 p8 | v v q2 uv | @tbx
 vqtbx3*. | i8 p8 | v v q3 uv | @tbx
 vqtbx4*. | i8 p8 | v v q4 uv | @tbx
-vcombine. | i8-64 p8 p16 p64 f32 f64 | q d d | @combine
-vget_low. | i8-64 p8 p16 p64 f32 f64 | d q | @half 0
-vget_high. | i8-64 p8 p16 p64 f32 f64 | d q | @half 1
-vget*_lane. | i8-64 p8 p16 p64 f32 f64 | t v l | @get
-vset*_lane. | i8-64 p8 p16 p64 f32 f64 | v t v l | @set
+vcombine. | i8-64 p8 p16 p64 f16 f32 f64 | q d d | @combine
+vget_low. | i8-64 p8 p16 p64 f16 f32 f64 | d q | @half 0
+vget_high. | i8-64 p8 p16 p64 f16 f32 f64 | d q | @half 1
+vget*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | t v l | @get
+vset*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v t v l | @set
 vcopy*_lane. | i8-64 p8 p16 p64 f32 f64 | v v l d l | @copy
 vcopy*_laneq. | i8-64 p8 p16 p64 f32 f64 | v v l q l | @copy
-vdup*_n. | i8-64 p8 p16 p64 f32 f64 | v t | @dup
-vmov*_n. | i8-64 p8 p16 p64 f32 f64 | v t | @dup
-vdup*_lane. | i8-64 p8 p16 p64 f32 f64 | v d l | @splat
-vdup*_laneq. | i8-64 p8 p16 p64 f32 f64 | v q l | @splat
-vdup%_lane. | i8-64 p8 p16 f32 f64 | t d l | @get
-vdup%_laneq. | i8-64 p8 p16 f32 f64 | t q l | @get
-vcreate. | i8-64 p8 p16 p64 f32 f64 | d =u64t | @cast
+vdup*_n. | i8-64 p8 p16 p64 f16 f32 f64 | v t | @dup
+vmov*_n. | i8-64 p8 p16 p64 f16 f32 f64 | v t | @dup
+vdup*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v d l | @splat
+vdup*_laneq. | i8-64 p8 p16 p64 f16 f32 f64 | v q l | @splat
+vdup%_lane. | i8-64 p8 p16 f16 f32 f64 | t d l | @get
+vdup%_laneq. | i8-64 p8 p16 f16 f32 f64 | t q l | @get
+vcreate. | i8-64 p8 p16 p64 f16 f32 f64 | d =u64t | @cast
 
-vld1*. | i8-64 p8 p16 p64 f32 f64 | v &t | @load
-vst1*. | i8-64 p8 p16 p64 f32 f64 | - *t v | @store
+vld1*. | i8-64 p8 p16 p64 f16 f32 f64 | v &t | @load
+vst1*. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v | @store
 vaddq. | p128 | t t t | @text eor %0.16b, %1.16b, %2.16b
 vldrq. | p128 | t &t | @load
 vstrq. | p128 | - *t t | @store
-vld1*._x2 | i8-64 p8 p16 p64 f32 f64 | v2 &t | @read ld1
-vld1*._x3 | i8-64 p8 p16 p64 f32 f64 | v3 &t | @read ld1
-vld1*._x4 | i8-64 p8 p16 p64 f32 f64 | v4 &t | @read ld1
-vld2*. | i8-64 p8 p16 p64 f32 f64 | v2 &t | @read ld2
-vld3*. | i8-64 p8 p16 p64 f32 f64 | v3 &t | @read ld3
-vld4*. | i8-64 p8 p16 p64 f32 f64 | v4 &t | @read ld4
-vst1*._x2 | i8-64 p8 p16 p64 f32 f64 | - *t v2 | @write st1
-vst1*._x3 | i8-64 p8 p16 p64 f32 f64 | - *t v3 | @write st1
-vst1*._x4 | i8-64 p8 p16 p64 f32 f64 | - *t v4 | @write st1
-vst2*. | i8-64 p8 p16 p64 f32 f64 | - *t v2 | @write st2
-vst3*. | i8-64 p8 p16 p64 f32 f64 | - *t v3 | @write st3
-vst4*. | i8-64 p8 p16 p64 f32 f64 | - *t v4 | @write st4
-vld1*_dup. | i8-64 p8 p16 p64 f32 f64 | v &t | @load1
-vld2*_dup. | i8-64 p8 p16 p64 f32 f64 | v2 &t | @read ld2r
-vld3*_dup. | i8-64 p8 p16 p64 f32 f64 | v3 &t | @read ld3r
-vld4*_dup. | i8-64 p8 p16 p64 f32 f64 | v4 &t | @read ld4r
-vld1*_lane. | i8-64 p8 p16 p64 f32 f64 | v &t v l | @loadlane
-vst1*_lane. | i8-64 p8 p16 p64 f32 f64 | - *t v l | @storelane
-vld2*_lane. | i8-64 p8 p16 p64 f32 f64 | v2 &t v2 l | @read ld2
-vld3*_lane. | i8-64 p8 p16 p64 f32 f64 | v3 &t v3 l | @read ld3
-vld4*_lane. | i8-64 p8 p16 p64 f32 f64 | v4 &t v4 l | @read ld4
-vst2*_lane. | i8-64 p8 p16 p64 f32 f64 | - *t v2 l | @write st2
-vst3*_lane. | i8-64 p8 p16 p64 f32 f64 | - *t v3 l | @write st3
-vst4*_lane. | i8-64 p8 p16 p64 f32 f64 | - *t v4 l | @write st4
+vld1*._x2 | i8-64 p8 p16 p64 f16 f32 f64 | v2 &t | @read ld1
+vld1*._x3 | i8-64 p8 p16 p64 f16 f32 f64 | v3 &t | @read ld1
+vld1*._x4 | i8-64 p8 p16 p64 f16 f32 f64 | v4 &t | @read ld1
+vld2*. | i8-64 p8 p16 p64 f16 f32 f64 | v2 &t | @read ld2
+vld3*. | i8-64 p8 p16 p64 f16 f32 f64 | v3 &t | @read ld3
+vld4*. | i8-64 p8 p16 p64 f16 f32 f64 | v4 &t | @read ld4
+vst1*._x2 | i8-64 p8 p16 p64 f16 f32 f64 | - *t v2 | @write st1
+vst1*._x3 | i8-64 p8 p16 p64 f16 f32 f64 | - *t v3 | @write st1
+vst1*._x4 | i8-64 p8 p16 p64 f16 f32 f64 | - *t v4 | @write st1
+vst2*. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v2 | @write st2
+vst3*. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v3 | @write st3
+vst4*. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v4 | @write st4
+vld1*_dup. | i8-64 p8 p16 p64 f16 f32 f64 | v &t | @load1
+vld2*_dup. | i8-64 p8 p16 p64 f16 f32 f64 | v2 &t | @read ld2r
+vld3*_dup. | i8-64 p8 p16 p64 f16 f32 f64 | v3 &t | @read ld3r
+vld4*_dup. | i8-64 p8 p16 p64 f16 f32 f64 | v4 &t | @read ld4r
+vld1*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v &t v l | @loadlane
+vst1*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v l | @storelane
+vld2*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v2 &t v2 l | @read ld2
+vld3*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v3 &t v3 l | @read ld3
+vld4*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | v4 &t v4 l | @read ld4
+vst2*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v2 l | @write st2
+vst3*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v3 l | @write st3
+vst4*_lane. | i8-64 p8 p16 p64 f16 f32 f64 | - *t v4 l | @write st4
 
 vdot*. | i32 | v v nnv nnv | ~dot* | dotprod
 vdot*_lane. | i32 | v v nnv nnd #0:1 | ~dot* | dotprod
@@ -469,6 +472,151 @@ vcmla*_laneq. | f32 | v v v q #0:1 | @turn fcmla 0 | fcma
 vcmla*_rot90_laneq. | f32 | v v v q #0:1 | @turn fcmla 90 | fcma
 vcmla*_rot180_laneq. | f32 | v v v q #0:1 | @turn fcmla 180 | fcma
 vcmla*_rot270_laneq. | f32 | v v v q #0:1 | @turn fcmla 270 | fcma
+
+vadd*. | f16 | v v v | fadd | fp16
+vsub*. | f16 | v v v | fsub | fp16
+vmul*. | f16 | v v v | fmul | fp16
+vdiv*. | f16 | v v v | fdiv | fp16
+vneg*. | f16 | v v | fneg | fp16
+vabs*. | f16 | v v | fabs | fp16
+vabd*. | f16 | v v v | fabd | fp16
+vmul*[n]. | f16 | v v [n] | fmul | fp16
+vmulx*. | f16 | v v v | fmulx | fp16
+vmulx*[n]. | f16 | v v [n] | fmulx | fp16
+vfma*. | f16 | v v v v | fmla* | fp16
+vfms*. | f16 | v v v v | fmls* | fp16
+vfma*[n]. | f16 | v v v [n] | fmla* | fp16
+vfms*[n]. | f16 | v v v [n] | fmls* | fp16
+vceq*. | f16 | uv v v | ?eq | fp16
+vceqz*. | f16 | uv v | ?eq0 | fp16
+vcge*. | f16 | uv v v | ?ge | fp16
+vcgt*. | f16 | uv v v | ?gt | fp16
+vcle*. | f16 | uv v v | ?ge< | fp16
+vclt*. | f16 | uv v v | ?gt< | fp16
+vcgez*. | f16 | uv v | ?ge0 | fp16
+vcgtz*. | f16 | uv v | ?gt0 | fp16
+vclez*. | f16 | uv v | ?le0 | fp16
+vcltz*. | f16 | uv v | ?lt0 | fp16
+vcage*. | f16 | uv v v | facge | fp16
+vcagt*. | f16 | uv v v | facgt | fp16
+vcale*. | f16 | uv v v | facge< | fp16
+vcalt*. | f16 | uv v v | facgt< | fp16
+vmax*. | f16 | v v v | fmax | fp16
+vmin*. | f16 | v v v | fmin | fp16
+vmaxnm*. | f16 | v v v | fmaxnm | fp16
+vminnm*. | f16 | v v v | fminnm | fp16
+vpmax*. | f16 | v v v | fmaxp | fp16
+vpmin*. | f16 | v v v | fminp | fp16
+vpmaxnm*. | f16 | v v v | fmaxnmp | fp16
+vpminnm*. | f16 | v v v | fminnmp | fp16
+vpadd*. | f16 | v v v | faddp | fp16
+vmaxv*. | f16 | t v | fmaxv | fp16
+vminv*. | f16 | t v | fminv | fp16
+vmaxnmv*. | f16 | t v | fmaxnmv | fp16
+vminnmv*. | f16 | t v | fminnmv | fp16
+vrecpe*. | f16 | v v | frecpe | fp16
+vrecps*. | f16 | v v v | frecps | fp16
+vrsqrte*. | f16 | v v | frsqrte | fp16
+vrsqrts*. | f16 | v v v | frsqrts | fp16
+vsqrt*. | f16 | v v | fsqrt | fp16
+vrnd*. | f16 | v v | frintz | fp16
+vrnda*. | f16 | v v | frinta | fp16
+vrndi*. | f16 | v v | frinti | fp16
+vrndm*. | f16 | v v | frintm | fp16
+vrndn*. | f16 | v v | frintn | fp16
+vrndp*. | f16 | v v | frintp | fp16
+vrndx*. | f16 | v v | frintx | fp16
+vcvt*_f16. | i16 | fv v | ~cvtf | fp16
+vcvt*._f16 | i16 | v fv | fcvtz~ | fp16
+vcvta*._f16 | i16 | v fv | fcvta~ | fp16
+vcvtm*._f16 | i16 | v fv | fcvtm~ | fp16
+vcvtn*._f16 | i16 | v fv | fcvtn~ | fp16
+vcvtp*._f16 | i16 | v fv | fcvtp~ | fp16
+vcvt*_n_f16. | i16 | fv v #1:B | ~cvtf | fp16
+vcvt*_n._f16 | i16 | v fv #1:B | fcvtz~ | fp16
+vcadd*_rot90. | f16 | v v v | @turn fcadd 90 | fp16+fcma
+vcadd*_rot270. | f16 | v v v | @turn fcadd 270 | fp16+fcma
+vcmla*. | f16 | v v v v | @turn fcmla 0 | fp16+fcma
+vcmla*_lane. | f16 | v v v d #0:1 | @turn fcmla 0 | fp16+fcma
+vcmla*_laneq. | f16 | v v v q #0:3 | @turn fcmla 0 | fp16+fcma
+vcmla*_rot90. | f16 | v v v v | @turn fcmla 90 | fp16+fcma
+vcmla*_rot90_lane. | f16 | v v v d #0:1 | @turn fcmla 90 | fp16+fcma
+vcmla*_rot90_laneq. | f16 | v v v q #0:3 | @turn fcmla 90 | fp16+fcma
+vcmla*_rot180. | f16 | v v v v | @turn fcmla 180 | fp16+fcma
+vcmla*_rot180_lane. | f16 | v v v d #0:1 | @turn fcmla 180 | fp16+fcma
+vcmla*_rot180_laneq. | f16 | v v v q #0:3 | @turn fcmla 180 | fp16+fcma
+vcmla*_rot270. | f16 | v v v v | @turn fcmla 270 | fp16+fcma
+vcmla*_rot270_lane. | f16 | v v v d #0:1 | @turn fcmla 270 | fp16+fcma
+vcmla*_rot270_laneq. | f16 | v v v q #0:3 | @turn fcmla 270 | fp16+fcma
+vadd%. | f16 | t t t | fadd | fp16
+vsub%. | f16 | t t t | fsub | fp16
+vmul%. | f16 | t t t | fmul | fp16
+vdiv%. | f16 | t t t | fdiv | fp16
+vneg%. | f16 | t t | fneg | fp16
+vabs%. | f16 | t t | fabs | fp16
+vabd%. | f16 | t t t | fabd | fp16
+vmul%[l]. | f16 | t t [l] | fmul | fp16
+vmulx%. | f16 | t t t | fmulx | fp16
+vmulx%[l]. | f16 | t t [l] | fmulx | fp16
+vfma%. | f16 | t t t t | @text fmadd %h0, %h2, %h3, %h1 | fp16
+vfms%. | f16 | t t t t | @text fmsub %h0, %h2, %h3, %h1 | fp16
+vfma%[l]. | f16 | t t t [l] | fmla* | fp16
+vfms%[l]. | f16 | t t t [l] | fmls* | fp16
+vceq%. | f16 | ut t t | ?eq | fp16
+vceqz%. | f16 | ut t | ?eq0 | fp16
+vcge%. | f16 | ut t t | ?ge | fp16
+vcgt%. | f16 | ut t t | ?gt | fp16
+vcle%. | f16 | ut t t | ?ge< | fp16
+vclt%. | f16 | ut t t | ?gt< | fp16
+vcgez%. | f16 | ut t | ?ge0 | fp16
+vcgtz%. | f16 | ut t | ?gt0 | fp16
+vclez%. | f16 | ut t | ?le0 | fp16
+vcltz%. | f16 | ut t | ?lt0 | fp16
+vcage%. | f16 | ut t t | facge | fp16
+vcagt%. | f16 | ut t t | facgt | fp16
+vcale%. | f16 | ut t t | facge< | fp16
+vcalt%. | f16 | ut t t | facgt< | fp16
+vmax%. | f16 | t t t | fmax | fp16
+vmin%. | f16 | t t t | fmin | fp16
+vmaxnm%. | f16 | t t t | fmaxnm | fp16
+vminnm%. | f16 | t t t | fminnm | fp16
+vrecpe%. | f16 | t t | frecpe | fp16
+vrecps%. | f16 | t t t | frecps | fp16
+vrecpx%. | f16 | t t | frecpx | fp16
+vrsqrte%. | f16 | t t | frsqrte | fp16
+vrsqrts%. | f16 | t t t | frsqrts | fp16
+vsqrt%. | f16 | t t | fsqrt | fp16
+vrnd%. | f16 | t t | frintz | fp16
+vrnda%. | f16 | t t | frinta | fp16
+vrndi%. | f16 | t t | frinti | fp16
+vrndm%. | f16 | t t | frintm | fp16
+vrndn%. | f16 | t t | frintn | fp16
+vrndp%. | f16 | t t | frintp | fp16
+vrndx%. | f16 | t t | frintx | fp16
+vcvt%_f16. | i16 | ft t | ~cvtf | fp16
+vcvth_f16. | i32 | =f16t t | @general ~cvtf %h0, %w1 | fp16
+vcvth_f16. | i64 | =f16t t | @general ~cvtf %h0, %x1 | fp16
+vcvt%_n_f16. | i16 | ft t #1:B | ~cvtf | fp16
+vcvth_n_f16. | i32 | =f16t t #1:16 | @general ~cvtf %h0, %w1 | fp16
+vcvth_n_f16. | i64 | =f16t t #1:16 | @general ~cvtf %h0, %x1 | fp16
+vcvt%_n._f16 | i16 | t ft #1:B | fcvtz~ | fp16
+vcvth_n._f16 | i32 | t =f16t #1:16 | @general fcvtz~ %w0, %h1 | fp16
+vcvth_n._f16 | i64 | t =f16t #1:16 | @general fcvtz~ %x0, %h1 | fp16
+vcvt%._f16 | i16 | t ft | fcvtz~ | fp16
+vcvth._f16 | i32 | t =f16t | @general fcvtz~ %w0, %h1 | fp16
+vcvth._f16 | i64 | t =f16t | @general fcvtz~ %x0, %h1 | fp16
+vcvta%._f16 | i16 | t ft | fcvta~ | fp16
+vcvtah._f16 | i32 | t =f16t | @general fcvta~ %w0, %h1 | fp16
+vcvtah._f16 | i64 | t =f16t | @general fcvta~ %x0, %h1 | fp16
+vcvtm%._f16 | i16 | t ft | fcvtm~ | fp16
+vcvtmh._f16 | i32 | t =f16t | @general fcvtm~ %w0, %h1 | fp16
+vcvtmh._f16 | i64 | t =f16t | @general fcvtm~ %x0, %h1 | fp16
+vcvtn%._f16 | i16 | t ft | fcvtn~ | fp16
+vcvtnh._f16 | i32 | t =f16t | @general fcvtn~ %w0, %h1 | fp16
+vcvtnh._f16 | i64 | t =f16t | @general fcvtn~ %x0, %h1 | fp16
+vcvtp%._f16 | i16 | t ft | fcvtp~ | fp16
+vcvtph._f16 | i32 | t =f16t | @general fcvtp~ %w0, %h1 | fp16
+vcvtph._f16 | i64 | t =f16t | @general fcvtp~ %x0, %h1 | fp16
 
 vaeseq. | u8 | q q q | aese* | aes
 vaesdq. | u8 | q q q | aesd* | aes

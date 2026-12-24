@@ -158,6 +158,74 @@ static void operators(void) {
     check(vaddvq_f64(c) == 1, "operators of double");
 }
 
+/* The vectors of floats of 16 bits: each operation of C on them gives what
+   it gives on their elements. */
+static const float16x4_t fixed = {0.5f, -1, 65504, 0x1p-24f};
+static const float16x8x2_t pairs = {{{1, 2, 3}, {4, 5, 6, 7, 8, 9, 10, 11}}};
+
+static int same(const void *a, float16_t b) {
+    float16_t x;
+    memcpy(&x, a, 2);
+    return x != x && b != b || !memcmp(a, &b, 2);
+}
+
+static void halves(void) {
+    uint16_t bits[16];
+    uint32_t r = 12345;
+    int good = 1;
+    for (int n = 0; n < 4000; n++) {
+        for (int i = 0; i < 16; i++) {
+            r = r * 1103515245 + 12345;
+            bits[i] = (uint16_t)(r >> 13);
+            /* Often of one size, for the roundings. */
+            if (n & 1) bits[i] = (uint16_t)((bits[i] & 0x87ff) | 0x3800);
+        }
+        float16x8_t a, b;
+        memcpy(&a, bits, 16), memcpy(&b, bits + 8, 16);
+        float16x4_t c = vget_low_f16(a), d = vget_high_f16(b);
+        float16x8_t sum = a + b, less = a - b, times = a * b, over = a / b, minus = -a, by = a * 3 - 1;
+        float16x4_t low = c + d, turned = -c;
+        int16x8_t under = a < b, equal = a == b;
+        int16x4_t above = c >= d;
+        by += b;
+        for (int i = 0; i < 8; i++) {
+            float16_t x = a[i], y = b[i], z = x * 3;
+            z = z - 1, z = z + y;
+            good &= same((char *)&sum + 2 * i, x + y) && same((char *)&less + 2 * i, x - y);
+            good &= same((char *)&times + 2 * i, x * y) && same((char *)&over + 2 * i, x / y);
+            good &= same((char *)&by + 2 * i, z) && under[i] == -(x < y) && equal[i] == -(x == y);
+            good &= vgetq_lane_u16(vreinterpretq_u16_f16(minus), 0) == (bits[0] ^ 0x8000);
+        }
+        for (int i = 0; i < 4; i++) {
+            good &= same((char *)&low + 2 * i, c[i] + d[i]) && above[i] == -(c[i] >= d[i]);
+            good &= same((char *)&turned + 2 * i, -c[i]);
+        }
+        float32x4_t wide = __builtin_convertvector(c, float32x4_t);
+        float16x4_t back = __builtin_convertvector(wide * 1.0009765625f, float16x4_t);
+        int16x4_t whole = __builtin_convertvector(vbsl_f16(vdup_n_u16(0x3fff), c, d), int16x4_t);
+        for (int i = 0; i < 4; i++) {
+            float16_t x = c[i];
+            uint16_t of = (uint16_t)((bits[i] & 0x3fff) | (bits[12 + i] & 0xc000));
+            memcpy(&x, &of, 2);
+            good &= same((char *)&back + 2 * i, (float)c[i] * 1.0009765625f);
+            if (x > -30000 && x < 30000) good &= whole[i] == (int16_t)x;
+        }
+    }
+    check(good, "operators of floats of 16 bits");
+    float16x4_t v = vset_lane_f16(2.5f, fixed, 3);
+    v[1] *= 4;
+    v[0]++;
+    check(v[0] == 1.5f && v[1] == -4 && v[2] == 65504 && vget_lane_f16(v, 3) == 2.5f, "lanes of 16 bits");
+    check(pairs.val[0][2] == 3 && pairs.val[0][3] == 0 && vduph_laneq_f16(pairs.val[1], 7) == 11, "structures of them");
+    float32x4_t f = vcvt_f32_f16(fixed);
+    check(f[3] == 0x1p-24f && vcvt_high_f16_f32(v, f)[4] == 0.5f && sizeof(float16x4x3_t) == 24, "conversions of them");
+    const float16_t many[3] = {1, 2, 3};
+    float16x8x3_t all = vld3q_dup_f16(many);
+    check(all.val[2][5] == 3 && vcreate_f16(0x3c00c00000004000)[2] == -2, "loads of them");
+    v = vdup_n_f16(65519), v = v + (float16_t)0;
+    check(v[2] == 65504, "one rounded");
+}
+
 static uint32_t crc(uint32_t c, const unsigned char *p, int n, uint32_t poly) {
     for (; n--; p++)
         for (int k = 0; k < 8; k++) c = c >> 1 ^ (-((c ^ *p >> k) & 1) & poly);
@@ -224,6 +292,7 @@ int main(void) {
     structures();
     loops();
     operators();
+    halves();
     integers();
     hints();
     printf("%d bad\n", bad);

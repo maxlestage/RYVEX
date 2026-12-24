@@ -46,6 +46,12 @@ impl Elem {
         self.kind == 'f'
     }
 
+    /// Whether a value of it is a float of the IR: one of 16 bits is an
+    /// integer, that of its bits.
+    pub fn in_float(self) -> bool {
+        self.is_float() && self.bits != 16
+    }
+
     /// Its elements in a vector of 8 or 16 bytes.
     pub fn count(self, whole: bool) -> u32 {
         if whole { 128 / self.bits } else { 64 / self.bits }
@@ -162,7 +168,9 @@ fn family(line: &'static str) -> Vec<Row> {
     let extension = columns.get(4).copied().unwrap_or("");
     let needs = match extension {
         "" => Features::BASELINE,
-        e => Features::named_aarch64(e).expect("an extension of the table"),
+        e => e.split('+').fold(Features::BASELINE, |all, e| {
+            all.with(Features::named_aarch64(e).expect("an extension of the table"))
+        }),
     };
     // The vector and its lane, or the scalar.
     let by: &[(&str, &str, &str)] = if names.contains("[n]") {
@@ -321,7 +329,7 @@ fn way(text: &'static str, elem: Elem, high: bool) -> How {
 
 /// `vreinterpret_u8_s16` and the others: the same bits as other elements.
 fn reinterpretations() -> Vec<Row> {
-    let elems: Vec<Elem> = "i8-64 p8 p16 p64 p128 f32 f64".split_whitespace().flat_map(elements).collect();
+    let elems: Vec<Elem> = "i8-64 p8 p16 p64 p128 f16 f32 f64".split_whitespace().flat_map(elements).collect();
     let mut out = vec![];
     for whole in [false, true] {
         // One of 128 bits is a scalar.
@@ -362,6 +370,12 @@ mod tests {
         assert!(types("vld3q_lane_p16").contains("poly16x8x3_t (poly16_t, poly16x8x3_t, Lane(8))"));
         assert!(types("vdotq_laneq_u32").contains("(uint32x4_t, uint8x16_t, uint8x16_t, Constant(0, 3))"));
         assert!(types("vreinterpretq_p128_f64").contains("poly128_t (float64x2_t)"));
+        assert!(types("vcvt_high_f16_f32").contains("float16x8_t (float16x4_t, float32x4_t) Instruction"));
+        assert!(types("vcvth_n_u64_f16").contains("uint64_t (float16_t, Constant(1, 16))"));
+        assert_eq!(find("vaddh_f16").unwrap().extension, "fp16");
+        assert_eq!(find("vcmlaq_f16").unwrap().extension, "fp16+fcma");
+        assert_eq!(find("vget_lane_f16").unwrap().extension, "");
+        assert!(find("vadd_n_f16").is_none());
         assert_eq!(find("__crc32d").unwrap().extension, "crc");
         assert!(find("vadd_n_s8").is_none());
         assert!(all().len() > 3500, "{}", all().len());

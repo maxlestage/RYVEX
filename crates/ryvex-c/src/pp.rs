@@ -60,6 +60,7 @@ const X86_HEADERS: &[(&str, &str)] = &[
 /// The headers of NEON and of the C extensions of Arm for AArch64, as those
 /// of x86 above. `<arm64_neon.h>` is for Windows alone.
 const AARCH64_HEADERS: &[(&str, &str)] = &[
+    ("arm_fp16.h", include_str!("../include/aarch64/arm_fp16.h")),
     ("arm_neon.h", include_str!("../include/aarch64/arm_neon.h")),
     ("arm_acle.h", include_str!("../include/aarch64/arm_acle.h")),
     ("arm64_neon.h", include_str!("../include/aarch64/arm64_neon.h")),

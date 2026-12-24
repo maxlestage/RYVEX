@@ -2351,6 +2351,8 @@ impl Parser {
                     Type::Int(k, _, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
                     Type::Float | Type::Double(false) => true,
                     Type::Double(true) => !self.types.quad,
+                    // Those of `<arm_neon.h>`.
+                    Type::Half(_) => self.arch == Arch::Aarch64,
                     _ => false,
                 };
                 if !ok {

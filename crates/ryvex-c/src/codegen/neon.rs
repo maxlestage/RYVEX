@@ -30,7 +30,7 @@ const HALVES: T = T::Vector(Lane::F64);
 
 /// The lane of the IR for an element.
 fn lane_of(e: Elem) -> Lane {
-    match (e.is_float(), e.bits) {
+    match (e.in_float(), e.bits) {
         (true, 32) => Lane::F32,
         (true, _) => Lane::F64,
         (_, 8) => Lane::I8,
@@ -183,7 +183,7 @@ impl FnGen<'_> {
                 }
                 Arg::Mem(out)
             }
-            Kind::Scalar(e) if e.is_float() => Arg::Val(v),
+            Kind::Scalar(e) if e.in_float() => Arg::Val(v),
             Kind::Scalar(e) => {
                 let wide = if e.bits == 64 { T::I64 } else { T::I32 };
                 let x = self.cast_ir(CastOp::Bitcast, v, wide);
@@ -255,6 +255,17 @@ impl FnGen<'_> {
             let (kinds, args) = ([kinds[1], kinds[2], kinds[0]], [args[1], args[2], args[0]]);
             return self.neon_instruction(name, ret, &kinds, &args, false, false);
         }
+        // Of scalars of 16 bits, by a lane: only the registers below v16 have
+        // one the instruction names, those of the scalar instruction do not
+        // matter.
+        if matches!(name, "fmla" | "fmls")
+            && matches!(ret, Kind::Scalar(e) if !e.in_float())
+            && let (&[_, _, from, Kind::Lane(_)], &[_, _, Arg::Mem(v), Arg::Imm(k)]) = (kinds, args)
+        {
+            let name = if name == "fmla" { "fmadd" } else { "fmsub" };
+            let x = Arg::Val(self.neon_get(from, v, k));
+            return self.neon_instruction(name, ret, &[ret; 3], &[args[1], x, args[0]], false, false);
+        }
         let write = |n: usize, elem: Elem, whole: Option<bool>| match whole {
             // Of the bytes of a vector, whatever its lanes.
             Some(whole) if of_bits(name) => format!("%{n}.{}", shape(8, whole)),
@@ -310,7 +321,7 @@ impl FnGen<'_> {
                 // A scalar by every lane of the vector before it.
                 (Kind::Scalar(e), ..) if let Some(Kind::Vector(_, whole)) = before => {
                     let Arg::Val(x) = a else { unreachable!("a scalar") };
-                    if e.is_float() {
+                    if e.in_float() {
                         words.push(format!("%{}.{}[0]", o.vector(x), letter(e.bits)));
                     } else {
                         let v = self.push(Inst::VSplat(x), Some(T::Vector(lane_of(e))));
@@ -356,6 +367,10 @@ impl FnGen<'_> {
             "fdiv" => IrBin::FDiv,
             _ => return None,
         };
+        // The IR has no floats of 16 bits.
+        if matches!(ret, Kind::Vector(e, _) if e.is_float() && !e.in_float()) {
+            return None;
+        }
         let ([a, b], true) = (kinds, kinds.iter().all(|k| *k == ret)) else { return None };
         if !matches!(ret, Kind::Vector(_, true)) && ret != Kind::Scalar(Elem { kind: 's', bits: 64 }) {
             return None;
@@ -562,9 +577,9 @@ impl FnGen<'_> {
                 let mut text = format!("{name} %{out}.{s}");
                 for i in first..first + 2 {
                     let v = match (args.get(i + 1), row.params[i]) {
-                        // One number of a vector of them: 64 bits.
+                        // One number of a vector of them: two lanes.
                         (Some(&Arg::Imm(k)), Kind::Vector(_, from)) => {
-                            self.neon_every(Elem { kind: 'f', bits: 64 }, from, mem(i), k)
+                            self.neon_every(Elem { kind: 'u', bits: 2 * e.bits }, from, mem(i), k)
                         }
                         (_, kind) => self.neon_register(kind, args[i]),
                     };
@@ -592,13 +607,22 @@ impl FnGen<'_> {
             "general" => {
                 let Kind::Scalar(e) = ret else { unreachable!("a scalar") };
                 let mut o = Operands::default();
-                o.output(lane_of(e).ty());
-                for i in 0..args.len() {
-                    let value = val(i);
+                o.output(if e.is_float() { self.neon_register_type(ret) } else { lane_of(e).ty() });
+                let mut text = words.to_string();
+                for (i, &a) in args.iter().enumerate() {
+                    let value = match (a, row.params[i]) {
+                        (Arg::Imm(k), _) => {
+                            text.push_str(&format!(", #{k}"));
+                            continue;
+                        }
+                        (_, kind @ Kind::Scalar(e)) if e.is_float() => self.neon_register(kind, a),
+                        _ => val(i),
+                    };
                     let class = if self.ty(value).is_float() { AsmClass::Vector } else { AsmClass::Int };
                     o.push(AsmOperand::In { value, place: AsmPlace::Class(class) });
                 }
-                Arg::Val(self.neon_statement(words.into(), o)[0])
+                let r = self.neon_statement(text, o)[0];
+                if e.is_float() { self.neon_result(ret, r) } else { Arg::Val(r) }
             }
             _ => unreachable!("no verb of the table: {verb}"),
         })
@@ -633,7 +657,7 @@ impl FnGen<'_> {
         o.output(t);
         o.vector(v);
         let c = letter(e.bits);
-        let text = if e.is_float() { format!("dup %s0, %1.s[{lane}]") } else { format!("umov %w0, %1.{c}[{lane}]") };
+        let text = if e.in_float() { format!("dup %s0, %1.s[{lane}]") } else { format!("umov %w0, %1.{c}[{lane}]") };
         self.neon_statement(text, o)[0]
     }
 
@@ -652,7 +676,7 @@ impl FnGen<'_> {
             let mut o = Operands::default();
             let out = o.output(T::F64);
             o.push(AsmOperand::Tied { value: v, to: out as u32 });
-            let from = if e.is_float() {
+            let from = if e.in_float() {
                 format!("%{}.s[0]", o.vector(x))
             } else {
                 format!("%w{}", o.push(AsmOperand::In { value: x, place: AsmPlace::Class(AsmClass::Int) }))
@@ -678,7 +702,7 @@ impl FnGen<'_> {
         } else {
             let mut o = Operands::default();
             o.output(T::F64);
-            let from = if e.is_float() {
+            let from = if e.in_float() {
                 format!("%{}.s[0]", o.vector(x))
             } else {
                 format!("%w{}", o.push(AsmOperand::In { value: x, place: AsmPlace::Class(AsmClass::Int) }))

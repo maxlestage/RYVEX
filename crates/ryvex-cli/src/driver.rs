@@ -200,13 +200,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    use beyond those of ARMv8.0, and their macros (__ARM_FEATURE_CRC32...);
                    the instructions RYVEX chooses by itself stay those of ARMv8.0.
                    -march=armv8-a (the default) to armv9.6-a, with +crc, +aes, +sha2,
-                   +crypto, +sha3, +rdm, +dotprod, +fcma, +i8mm, +frintts, +jscvt, +lse (or
-                   +nocrc...); -mcpu= a processor of Arm or Apple (cortex-a53, neoverse-n1,
-                   apple-m1: the default for macOS...), with the same after it; another is
+                   +crypto, +sha3, +rdm, +dotprod, +fp16, +fcma, +i8mm, +frintts, +jscvt,
+                   +lse (or +nocrc...); -mcpu= a processor of Arm or Apple (cortex-a53,
+                   neoverse-n1, apple-m1: the default for macOS...), with the same after it; another is
                    ARMv8.0, native too (on macOS the M1). A function that needs an
                    extension is refused in code that may not use it, unless the function of
                    the program has __attribute__((target(\"+crc\"))). Not there: the
-                   functions of floats of 16 bits, of BF16, SM3, SM4 and SVE
+                   functions of BF16, FP16FML, SM3, SM4 and SVE
   -march=, -mcpu=, -mfpu=, -mfloat-abi=
                    32-bit ARM: the version and the floats, as clang reads them after the
                    triple. clang reads arm-linux-gnueabi and arm-linux-androideabi as

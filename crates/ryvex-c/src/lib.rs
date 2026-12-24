@@ -88,9 +88,10 @@
 //! A conversion is rounded once, from whatever type: by the instruction of
 //! AArch64, by F16C where the options give it, else by functions RYVEX
 //! writes ([`ryvex_codegen::half`]), not those of libgcc or compiler-rt. Not
-//! supported, with an error: `_Complex _Float16`, vectors of it but those of
-//! `<arm_neon.h>`, its signaling NaNs, and on Apple Silicon a call that
-//! gives one on the stack to a function of another module.
+//! supported, with an error: `_Complex _Float16`, vectors of it but on
+//! AArch64, where each element is computed as a scalar, its signaling NaNs,
+//! and on Apple Silicon a call that gives one on the stack to a function of
+//! another module.
 //!
 //! `__int128` and `unsigned __int128` (and `__int128_t`, `__uint128_t`) are
 //! there on the targets of 64 bits, 16 bytes aligned to 16 (to 8 on s390x),

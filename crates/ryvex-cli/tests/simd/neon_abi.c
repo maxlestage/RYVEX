@@ -18,6 +18,8 @@ float64x2x4_t past(float32x4_t a, float64x2x4_t b, int32x2x4_t c, float64x2_t d,
 int32x2x2_t halves(int32x2x2_t a, int32x2x4_t b, int32x2x4_t c);
 int32x2x4_t one(float64x1_t a, int32x2_t b, int32x2x4_t c, poly64x1_t d);
 mixed mix(mixed a, int8x16_t b);
+float16x8_t small(float16x4_t a, float16_t x, float16x8_t b, float16x8x2_t c, float16x4x3_t d, double e, float16x4_t f, float16_t y);
+float16x4x3_t smaller(float16x8x2_t a, float16x4x3_t b);
 nested nest(int k, nested a, either b);
 float32x4_t rest(int n, ...);
 float32x4x2_t structures(int n, ...);
@@ -54,6 +56,15 @@ int32x2x2_t halves(int32x2x2_t a, int32x2x4_t b, int32x2x4_t c) {
 int32x2x4_t one(float64x1_t a, int32x2_t b, int32x2x4_t c, poly64x1_t d) {
     c.val[3] += b, c.val[1][1] += (int)vget_lane_f64(a, 0), c.val[0][0] ^= (int)vget_lane_p64(d, 0);
     return c;
+}
+float16x8_t small(float16x4_t a, float16_t x, float16x8_t b, float16x8x2_t c, float16x4x3_t d, double e, float16x4_t f, float16_t y) {
+    float16x8_t r = vcombine_f16(vext_f16(a, d.val[1], 3), vzip1_f16(f, d.val[2]));
+    r[0] = x, r[5] = y, r[7] = (float16_t)e;
+    return vbslq_f16(vdupq_n_u16(0x0ff0), r + b, vuzp2q_f16(c.val[0], c.val[1]));
+}
+float16x4x3_t smaller(float16x8x2_t a, float16x4x3_t b) {
+    b.val[0] += vget_high_f16(a.val[1]), b.val[2] = vrev64_f16(b.val[1]), b.val[1][3] = a.val[0][6];
+    return b;
 }
 mixed mix(mixed a, int8x16_t b) { a.a += b, a.x *= b[1]; return a; }
 nested nest(int k, nested a, either b) { a.a += b.f, a.b[1] *= a.b[0] + (float)k; return a; }
@@ -106,6 +117,10 @@ int main(void) {
     nested k = {x, {y, x + y}};
     either f = {.f = y};
     float32x4x2_t g = {{x, y}};
+    float16x4_t i = {1, 2.5f, -3, 0x1p-20f};
+    float16x8_t j = {4, 5, 6, 7, -8, 9, 100, 65504};
+    float16x8x2_t l = {{j, j + 1}};
+    float16x4x3_t h3 = {{i, i + 1, i * 2}};
     SHOW(whole(a, 7, b));
     SHOW(many(1.5, x, 2.5f, y, d, p, x + 1, x + 2, x + 3, 9, x + 4, 11, x + 5));
     SHOW(two(m, a));
@@ -114,6 +129,8 @@ int main(void) {
     SHOW(past(x, r, t, q, 1, 2, 3, 4, 5, 6, 7, 8, 9, vreinterpretq_u8_s8(a)));
     SHOW(halves(v, t, u));
     SHOW(one(z, d, t, vcreate_p64(77)));
+    SHOW(small(i, 7, j, l, h3, 1.0 / 3, i - 1, 9));
+    SHOW(smaller(l, h3));
     w = mix(w, b);
     SHOW(w.a);
     SHOW(w.x);
