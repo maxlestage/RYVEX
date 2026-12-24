@@ -267,6 +267,7 @@ en = {
       "The complex numbers of C (_Complex, <complex.h>), passed to functions as clang passes them on every target."
       "Thread-local variables on every 64-bit Linux target, i686, ARMv7, macOS and Windows; Rust programs with threads, from LLVM IR, on LoongArch64 and PowerPC64 too; labels as values (blockaddress, indirectbr) in LLVM IR."
       "Tables of jumps for a dense switch on every architecture of machine code but Windows on ARM64: on i686, an interpreter of 16 operations takes 0.18 s instead of 0.43."
+      "The exceptions of Microsoft on x86-64 Windows, from LLVM IR: C++ read by clang, Rust for the msvc target, and __try. Tried under Wine, in modules mixed with those of clang; ARM64 is still refused."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -722,6 +723,7 @@ fr = {
       "Les nombres complexes du C (_Complex, <complex.h>), passés aux fonctions comme clang les passe sur chaque cible."
       "Les variables par thread sur toutes les cibles Linux de 64 bits, i686, ARMv7, macOS et Windows ; des programmes Rust à plusieurs threads, depuis LLVM IR, sur LoongArch64 et PowerPC64 aussi ; les étiquettes comme valeurs (blockaddress, indirectbr) en LLVM IR."
       "Des tables de sauts pour un switch dense sur toutes les architectures de code machine, sauf Windows sur ARM64 : sur i686, un interpréteur de 16 opérations prend 0,18 s au lieu de 0,43."
+      "Les exceptions de Microsoft sur Windows x86-64, depuis LLVM IR : le C++ lu par clang, Rust pour la cible msvc, et __try. Essayées sous Wine, dans des modules mêlés à ceux de clang ; ARM64 est encore refusé."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1177,6 +1179,7 @@ es = {
       "Los números complejos de C (_Complex, <complex.h>), pasados a las funciones como clang los pasa en cada destino."
       "Las variables por hilo en todos los destinos Linux de 64 bits, i686, ARMv7, macOS y Windows; programas de Rust con hilos, desde LLVM IR, también en LoongArch64 y PowerPC64; las etiquetas como valores (blockaddress, indirectbr) en LLVM IR."
       "Tablas de saltos para un switch denso en todas las arquitecturas de código máquina, salvo Windows en ARM64: en i686, un intérprete de 16 operaciones tarda 0,18 s en lugar de 0,43."
+      "Las excepciones de Microsoft en Windows x86-64, desde LLVM IR: el C++ leído por clang, Rust para el destino msvc, y __try. Probadas bajo Wine, en módulos mezclados con los de clang; ARM64 todavía se rechaza."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]
