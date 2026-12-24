@@ -2,6 +2,7 @@
 //! conversions of C made explicit.
 
 use super::*;
+use crate::consteval::Const;
 use crate::pp::unescape_wide;
 
 pub(super) fn mk(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
@@ -269,7 +270,8 @@ impl Parser {
     /// size whose elements differ from its own by their sign at most (taken
     /// as `vty`), or a scalar converted to the type of its elements and
     /// given to every element ([`ExprKind::Splat`]). A float does not
-    /// become an integer element.
+    /// become an integer element, and a scalar whose value may not be one of
+    /// the elements' type is refused, but for the count of a shift.
     fn vector_operand(&self, e: Expr, vty: &Type, op: &str) -> Result<Expr> {
         let (elem, n) = vty.vector().expect("a vector");
         let bad = |e: &Expr| {
@@ -285,9 +287,56 @@ impl Parser {
         if !e.ty.is_arith() || e.ty.is_float() && elem.is_integer() {
             return bad(&e);
         }
+        if !matches!(op, "<<" | ">>" | "<<=" | ">>=") && !self.keeps_value(&e, elem) {
+            let (from, to) = (self.types.name(&e.ty), self.types.name(elem));
+            return err(
+                e.loc,
+                format!(
+                    "a '{from}' as every element of a '{}' may lose a part of its value: convert it to '{to}'",
+                    self.types.name(vty)
+                ),
+            );
+        }
         let loc = e.loc;
         let s = self.cast(e, elem);
         Ok(mk(ExprKind::Splat(bx(s)), vty.clone(), loc))
+    }
+
+    /// Whether a scalar is one of the values of `elem`, the type of the
+    /// elements of a vector: a constant by its value, another by its type,
+    /// as GCC and clang have it. What one of the two alone takes is taken:
+    /// an `unsigned` for elements that are `int`, a `long double`.
+    fn keeps_value(&self, e: &Expr, elem: &Type) -> bool {
+        let bits = |t: &Type| 8 * self.types.size(t);
+        // What an integer of the type of the elements, or of its bits, holds.
+        let digits = match elem {
+            Type::Half(_) => 11,
+            Type::Float => 24,
+            Type::Double(_) => 53,
+            t => bits(t),
+        };
+        let Some(value) = consteval::eval(e, &self.types) else {
+            return if e.ty.is_integer() {
+                let sign = u64::from(elem.is_float() && e.ty.is_signed());
+                e.ty.is_bool() || bits(&e.ty) - sign <= digits
+            } else {
+                self.types.is_quad(&e.ty) || bits(&e.ty) <= bits(elem)
+            };
+        };
+        let kept = |to: &Type, from: &Type| {
+            let there = consteval::cast(value.clone(), from, to, &self.types);
+            there.and_then(|v| consteval::cast(v, to, from, &self.types)).is_some_and(|v| same(&v, &value))
+        };
+        if kept(elem, &e.ty) {
+            return true;
+        }
+        // An element of the other sign holds it: 200 where they are `char`.
+        match value {
+            Const::Int(v) if elem.is_integer() && (e.ty.is_signed() || v >> 127 == 0) => {
+                (-(1i128 << (bits(elem) - 1))..1i128 << bits(elem)).contains(&(v as i128))
+            }
+            _ => false,
+        }
     }
 
     /// An operation on vectors, one of the operands at least being one:
@@ -2187,4 +2236,12 @@ fn nan_payload(text: &str) -> u128 {
         .chars()
         .map_while(|c| c.to_digit(radix))
         .fold(0u128, |v, d| v.wrapping_mul(u128::from(radix)).wrapping_add(u128::from(d)))
+}
+
+/// Whether two constants of one type are the same number, or both no number.
+fn same(a: &Const, b: &Const) -> bool {
+    match (a, b) {
+        (Const::Float(x), Const::Float(y)) => x == y || x.is_nan() && y.is_nan(),
+        _ => a == b,
+    }
 }

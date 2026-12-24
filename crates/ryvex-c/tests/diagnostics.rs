@@ -450,6 +450,56 @@ fn type_errors() {
     check("void f(int n) { struct s { int a[n]; }; }\n", 1, 36, "a member cannot have a variable length");
 }
 
+/// A scalar that becomes every element of a vector: refused where a part of
+/// its value may be lost, as by GCC and clang; what one of them alone takes
+/// is taken.
+#[test]
+fn scalars_of_vectors() {
+    let of = |vector: &str, code: &str| {
+        let src = format!(
+            "typedef {vector} v __attribute__((vector_size(16)));
+char c; short s; int i; unsigned u; long l; unsigned long ul; float f; double d; long double ld; _Bool b;
+void g(v x) {{ {code}; }}"
+        );
+        let opts = Options::new(Arch::X86_64, Level::O0);
+        ryvex_c::compile_str("t.c", &src, &opts).map(|_| ()).map_err(|e| e.to_string())
+    };
+    for (vector, kept, lost) in [
+        (
+            "float",
+            "c s f ld b 3 16777216 5000000000 3u 'a' 1.0 0.1f 2.5 1.0L (float)i (1+2) (int)3.5",
+            "i u l ul d 16777217 2147483647 4294967295u 0.1 1e40 1e-50",
+        ),
+        ("double", "c s i u f d ld b 2147483647 4294967295u 5000000000 0.1 0.1f", "l ul 9007199254740993"),
+        ("signed char", "c b 3 -1 'a' 128 255", "s i u l ul f d 256 300 -129 1.0f 2.5"),
+        ("unsigned char", "c b 3 -1 255", "s i l 256 300"),
+        ("short", "c s 300 65535", "i l 65536 70000 f"),
+        ("int", "c s i u 2147483647 4294967295u", "l ul 5000000000 d f 2.5"),
+        ("long", "c i u l ul 5000000000", "d f"),
+    ] {
+        for scalar in kept.split(' ') {
+            for code in
+                [format!("x + {scalar}"), format!("x == {scalar}"), format!("{scalar} - x"), format!("x *= {scalar}")]
+            {
+                let done = of(vector, &code);
+                assert!(done.is_ok(), "{vector}: {code}: {done:?}");
+            }
+        }
+        for scalar in lost.split(' ') {
+            for code in [format!("x + {scalar}"), format!("{scalar} < x"), format!("x -= {scalar}")] {
+                assert!(of(vector, &code).is_err(), "{vector}: {code}");
+            }
+        }
+    }
+    // The count of a shift is any integer.
+    for code in ["x << l", "x >>= i", "x << 300", "l << x"] {
+        let done = of("signed char", code);
+        assert!(done.is_ok(), "{code}: {done:?}");
+    }
+    let src = "typedef float v __attribute__((vector_size(16)));\nv f(v x, int i) { return x + i; }\n";
+    check(src, 2, 30, "a 'int' as every element of a 'float __attribute__((vector_size(16)))' may lose a part");
+}
+
 #[test]
 fn errors_in_headers_name_the_header() {
     let dir = std::env::temp_dir().join(format!("ryvex-c-diag-{}", std::process::id()));
