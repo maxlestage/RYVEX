@@ -244,6 +244,7 @@ impl Fx<'_, '_> {
             "aarch64" if self.cx.target.arch == Arch::Aarch64 && matches!(parts[1..], ["isb" | "dmb" | "dsb"]) => {
                 return self.barrier(name, parts[1], a(0)?, 16);
             }
+            "aarch64" if self.cx.target.arch == Arch::Aarch64 => return self.arm_intrinsic(name, ret, args),
             "returnaddress" | "frameaddress" | "addressofreturnaddress" => {
                 let level = args.first().map(|a| self.const_arg(a));
                 if !matches!(level, None | Some(Some(0))) {

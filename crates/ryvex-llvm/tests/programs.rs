@@ -897,6 +897,53 @@ fn intrinsics_of_x86() {
     }
 }
 
+/// The functions of `<arm_neon.h>` and `<arm_acle.h>` that clang has an
+/// intrinsic of the processor for, `tests/processor/aarch64.c`, as
+/// `x86.c` above, under QEMU.
+#[test]
+fn intrinsics_of_aarch64() {
+    let tools = ["clang", "ld.lld", "qemu-aarch64"];
+    if tools.iter().any(|t| !works(t, &["--version"])) {
+        eprintln!("clang, ld.lld or qemu-aarch64 is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (src, support) = (src.join("processor/aarch64.c"), src.join("linked/vectors16_support.c"));
+    let dir = TempDir::new("processor_a64");
+    let clang = |file: &Path, out: &str, args: &[&str]| -> PathBuf {
+        let out = dir.path(out);
+        let mut all = vec!["--target=aarch64-linux-gnu", "-march=armv8.6-a+crypto+sha3", "-ffreestanding"];
+        all.extend(["-fno-stack-protector", "-w", file.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        all.extend(args);
+        run_tool("clang", &all).unwrap();
+        out
+    };
+    let around = clang(&support, "support.o", &["-O1", "-c"]);
+    let printed = |object: &Path, name: &str| -> String {
+        let exe = dir.path(name);
+        let args = [object, &around].map(|o| o.to_str().unwrap());
+        run_tool("ld.lld", &[args[0], args[1], "-o", exe.to_str().unwrap(), "-static", "-e", "_start"]).unwrap();
+        let out = Command::new("qemu-aarch64").args(["-cpu", "max"]).arg(&exe).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for level in ["-O0", "-O2"] {
+        let want = printed(&clang(&src, &format!("ref{level}.o"), &[level, "-c"]), &format!("ref{level}"));
+        assert!(want.lines().count() > 2000, "{}", want.lines().count());
+        let ll = clang(&src, &format!("a{level}.ll"), &[level, "-S", "-emit-llvm"]);
+        let text = std::fs::read_to_string(&ll).unwrap();
+        assert!(text.contains("@llvm.aarch64."), "no intrinsic of the processor");
+        let (plain, opt) = import(&text, Arch::Aarch64).unwrap();
+        for (what, m) in [("", &plain), ("-opt", &opt)] {
+            let o = dir.path(&format!("a{level}{what}.o"));
+            let obj = ryvex_a64::A64.compile(m).unwrap();
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            let got = printed(&o, &format!("a{level}{what}"));
+            assert!(got == want, "{level}{what}: {}", first_difference(&got, &want));
+        }
+    }
+}
+
 /// `llvm.fptosi.sat` and `llvm.fptoui.sat` to `i128`: the bounds past them,
 /// and 0 of a NaN.
 #[test]

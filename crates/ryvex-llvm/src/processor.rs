@@ -304,16 +304,16 @@ enum Thing {
 
 /// A statement of assembly being written.
 #[derive(Default)]
-struct Text {
-    lines: Vec<String>,
-    operands: Vec<AsmOperand>,
-    clobbers: Vec<String>,
-    volatile: bool,
-    memory: bool,
+pub(crate) struct Text {
+    pub lines: Vec<String>,
+    pub operands: Vec<AsmOperand>,
+    pub clobbers: Vec<String>,
+    pub volatile: bool,
+    pub memory: bool,
 }
 
 impl Text {
-    fn push(&mut self, o: AsmOperand) -> usize {
+    pub fn push(&mut self, o: AsmOperand) -> usize {
         self.operands.push(o);
         self.operands.len() - 1
     }
@@ -386,7 +386,7 @@ impl Fx<'_, '_> {
     }
 
     /// Ends a statement: the values of its outputs, in order.
-    fn statement(&mut self, t: Text) -> Vec<Value> {
+    pub(crate) fn statement(&mut self, t: Text) -> Vec<Value> {
         let outs: Vec<Type> = t
             .operands
             .iter()

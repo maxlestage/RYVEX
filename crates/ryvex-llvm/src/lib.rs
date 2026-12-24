@@ -170,6 +170,7 @@ pub mod translate;
 
 mod abi;
 mod abi32;
+mod arm;
 mod asm;
 mod consts;
 mod contract;
