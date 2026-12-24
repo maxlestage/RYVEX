@@ -774,7 +774,8 @@ impl Lower<'_> {
         let d = self.reg(v);
         match op {
             CastOp::Zext => {
-                if from == Type::I32 && to.bits() == 64 {
+                // One that is not negative has zeros above.
+                if from == Type::I32 && to.bits() == 64 && !ryvex_codegen::bits::not_negative(&self.p.func, a) {
                     self.zext(d, ra, 32)
                 } else {
                     self.mov_int(d, ra)
@@ -786,6 +787,7 @@ impl Lower<'_> {
                     self.zext(d, d, to.bits())
                 }
             }
+            CastOp::Trunc if ryvex_codegen::bits::fits(&self.p.func, a, to.bits().min(31)) => self.mov_int(d, ra),
             CastOp::Trunc => match to {
                 Type::I32 => self.sext(d, ra, 32),
                 _ => self.zext(d, ra, to.bits()),

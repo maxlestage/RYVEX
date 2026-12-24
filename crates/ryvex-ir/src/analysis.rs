@@ -1,7 +1,7 @@
 //! Facts about the control flow of a function: predecessors, reverse
 //! postorder, dominators, loops.
 
-use crate::{Block, Function, Value};
+use crate::{BinOp, Block, CastOp, Function, Inst, Type, UnOp, Value};
 
 /// A list of blocks for each block (its successors, or its predecessors),
 /// all in one vector: `lists[b.index()]` is the list of `b`. Made in two
@@ -345,6 +345,42 @@ pub fn loops(cfg: &Cfg, dom: &DomTree) -> Vec<Loop> {
     }
     out.sort_by_key(|l| l.depth);
     out
+}
+
+/// The bits `v` may have set: a clear bit is known to be 0. `depth`: how
+/// many instructions to look through.
+pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
+    let Some(ty) = f.ty(v) else { return u64::MAX };
+    let all = ty.mask();
+    if depth == 0 || !ty.is_int() {
+        return all;
+    }
+    let shift = |k: Value| match f.inst(k) {
+        Inst::Iconst(k) => Some(*k),
+        _ => None,
+    };
+    let p = |x: Value| possible_bits(f, x, depth - 1);
+    let r = match *f.inst(v) {
+        Inst::Iconst(c) => c,
+        Inst::Icmp(..) | Inst::Fcmp(..) => 1,
+        Inst::Cast(CastOp::Zext, x) => p(x) & f.ty(x).map_or(all, Type::mask),
+        Inst::Cast(CastOp::Trunc, x) => p(x),
+        Inst::Bin(BinOp::And, a, b, _) => p(a) & p(b),
+        Inst::Bin(BinOp::Or | BinOp::Xor, a, b, _) => p(a) | p(b),
+        Inst::Bin(BinOp::LShr, a, k, _) => match shift(k) {
+            Some(k) if k < ty.bits() as u64 => p(a) >> k,
+            _ => all,
+        },
+        Inst::Bin(BinOp::Shl, a, k, _) => match shift(k) {
+            Some(k) if k < ty.bits() as u64 => p(a) << k,
+            _ => all,
+        },
+        Inst::Select(_, a, b) => p(a) | p(b),
+        // At most the number of bits.
+        Inst::Unary(UnOp::Ctz | UnOp::Clz, _) => 2 * u64::from(ty.bits()) - 1,
+        _ => all,
+    };
+    r & all
 }
 
 /// Where each placed instruction is: its block and its index in it.

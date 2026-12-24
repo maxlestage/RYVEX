@@ -2865,7 +2865,7 @@ impl Asm {
             }
             Inst::Bswap { s, dst } => {
                 self.rex(*s == Size::Q, Reg::phys(0), *dst, false);
-                self.code.extend_from_slice(&[0x0f, 0xc8 + (dst.num() & 7) as u8]);
+                self.code.extend_from_slice(&[0x0f, 0xc8 + (dst.num() & 7)]);
             }
             Inst::Ext { signed, from, dst, src } => match (signed, from) {
                 (false, Size::B) => self.rr(None, false, &[0x0f, 0xb6], *dst, *src, true),

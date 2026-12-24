@@ -105,70 +105,11 @@ struct Lower<'a> {
     rotations: std::collections::HashMap<Value, (Value, u8)>,
     /// The truncations of an `i64` to an `i32` that only read the low 32
     /// bits of their register: the register of the `i64` (see
-    /// [`low_halves`]).
+    /// [`ryvex_codegen::bits::low_halves`]).
     low_halves: Vec<bool>,
     /// The condition whose flags the last comparison set, and what to test,
     /// while nothing emitted since changed them.
     flags_now: Option<(Value, Cond)>,
-}
-
-/// The truncations of an `i64` to an `i32` whose every reader reads only
-/// the low 32 bits of the register (operations of 32 bits, comparisons,
-/// stores of 4 bytes, extensions of the sign, conversions to floats,
-/// branches): those need not clear the high half, which the registers of
-/// the other `i32` have clear.
-fn low_halves(f: &ryvex_ir::Function) -> Vec<bool> {
-    let mut ok: Vec<bool> = f
-        .insts
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            matches!(d.inst, I::Cast(CastOp::Trunc, a) if f.ty(a) == Some(Type::I64))
-                && f.ty(Value(i as u32)) == Some(Type::I32)
-        })
-        .collect();
-    if !ok.contains(&true) {
-        return ok;
-    }
-    for b in &f.blocks {
-        for &u in &b.insts {
-            let inst = f.inst(u);
-            let low = match *inst {
-                I::Bin(op, _, y, _) => {
-                    let t = f.ty(u);
-                    let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
-                    let div = matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem);
-                    // Of 32 bits, or the count of a shift.
-                    Some((t == Some(Type::I32) && !div, shift.then_some(y)))
-                }
-                I::Icmp(_, x, _) => Some((f.ty(x) == Some(Type::I32), None)),
-                I::Cast(CastOp::Sext | CastOp::Trunc | CastOp::SIToF | CastOp::UIToF | CastOp::Bitcast, _) => {
-                    Some((true, None))
-                }
-                I::Debug(..) => Some((true, None)),
-                _ => None,
-            };
-            let stored = match *inst {
-                I::Store(x, a, _) if x != a => Some(x),
-                _ => None,
-            };
-            for a in inst.args() {
-                let fine = match low {
-                    Some((all, count)) => all || count == Some(a),
-                    None => stored == Some(a),
-                };
-                if !fine {
-                    ok[a.index()] = false;
-                }
-            }
-        }
-        match b.term {
-            Term::Br(..) | Term::Switch(..) => {}
-            Term::Ret(Some(v)) | Term::Resume(v) => ok[v.index()] = false,
-            _ => {}
-        }
-    }
-    ok
 }
 
 fn class(t: Type) -> Class {
@@ -425,7 +366,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         fused: vec![false; f.insts.len()],
         addresses: std::collections::HashMap::new(),
         rotations: std::collections::HashMap::new(),
-        low_halves: low_halves(f),
+        low_halves: ryvex_codegen::bits::low_halves(f, true),
         flags_now: None,
     };
     // The 8 bytes of a vector loaded and splat into both halves of a
@@ -989,7 +930,9 @@ impl Lower<'_> {
                 ArgLoc::Stack { off, m } => self.e(Inst::LoadArg { m, dst: d, off }),
                 ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
-            self.canonical(d, t);
+            if !self.low_halves[v.index()] {
+                self.canonical(d, t);
+            }
         }
     }
 
@@ -1052,7 +995,9 @@ impl Lower<'_> {
         for ((v, t), r) in results.into_iter().zip(rets) {
             let d = self.reg(v);
             self.mov(t, d, r);
-            self.canonical(d, t);
+            if !self.low_halves[v.index()] {
+                self.canonical(d, t);
+            }
         }
     }
 
@@ -1816,7 +1761,7 @@ impl Lower<'_> {
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
         // The register of the `i64`, whose high half nothing reads.
-        if self.low_halves[v.index()] && self.vregs[v.index()].is_none() {
+        if op == CastOp::Trunc && self.low_halves[v.index()] && self.vregs[v.index()].is_none() {
             self.vregs[v.index()] = Some(self.reg(a));
             return;
         }
@@ -1825,6 +1770,10 @@ impl Lower<'_> {
         let d = self.reg(v);
         match op {
             CastOp::Zext => self.e(Inst::Mov { wide: true, dst: d, src: ra }),
+            // Not negative: the same with zeros above, as registers have it.
+            CastOp::Sext if !self.low_halves[a.index()] && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
+                self.e(Inst::Mov { wide: true, dst: d, src: ra })
+            }
             CastOp::Sext => {
                 let imms = from.bits() as u8 - 1;
                 self.e(Inst::Bfm { signed: true, wide: wide(to), dst: d, src: ra, immr: 0, imms });

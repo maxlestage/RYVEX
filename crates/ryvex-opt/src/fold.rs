@@ -29,7 +29,7 @@
 //! of sums read by the comparison alone).
 
 use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remove_marked};
-use ryvex_ir::analysis::Cfg;
+use ryvex_ir::analysis::{Cfg, possible_bits};
 use ryvex_ir::interp::cast;
 use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
 
@@ -562,37 +562,6 @@ fn rebuilt(f: &Function, v: Value) -> Option<Value> {
             _ => return set.iter().all(|&s| s).then_some(source?),
         }
     }
-}
-
-/// The bits `v` may have set: a clear bit is known to be 0.
-fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
-    let Some(ty) = f.ty(v) else { return u64::MAX };
-    let all = crate::util::mask(ty);
-    if depth == 0 || !ty.is_int() {
-        return all;
-    }
-    let p = |x: Value| possible_bits(f, x, depth - 1);
-    let r = match *f.inst(v) {
-        Inst::Iconst(c) => c,
-        Inst::Icmp(..) | Inst::Fcmp(..) => 1,
-        Inst::Cast(CastOp::Zext, x) => p(x) & f.ty(x).map_or(all, Type::mask),
-        Inst::Cast(CastOp::Trunc, x) => p(x),
-        Inst::Bin(BinOp::And, a, b, _) => p(a) & p(b),
-        Inst::Bin(BinOp::Or | BinOp::Xor, a, b, _) => p(a) | p(b),
-        Inst::Bin(BinOp::LShr, a, k, _) => match int_const(f, k) {
-            Some(k) if k < ty.bits() as u64 => p(a) >> k,
-            _ => all,
-        },
-        Inst::Bin(BinOp::Shl, a, k, _) => match int_const(f, k) {
-            Some(k) if k < ty.bits() as u64 => p(a) << k,
-            _ => all,
-        },
-        Inst::Select(_, a, b) => p(a) | p(b),
-        // At most the number of bits.
-        Inst::Unary(UnOp::Ctz | UnOp::Clz, _) => 2 * u64::from(ty.bits()) - 1,
-        _ => all,
-    };
-    r & all
 }
 
 /// Whether `v` is a comparison or another value that is 0 or 1.

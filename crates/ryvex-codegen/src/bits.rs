@@ -2,8 +2,8 @@
 //! [`UnOp::Bswap`]) that a backend has no instruction for, written with the
 //! shifts, masks and additions that every backend has (see [`expand`]).
 
-use ryvex_ir::analysis::{Cfg, DomTree, loops};
-use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Type, UnOp, Value, Wrap};
+use ryvex_ir::analysis::{Cfg, DomTree, loops, possible_bits};
+use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
 
 /// The function with each operation on bits for which `native` is false
 /// replaced by what computes it (the values keep their numbers). A function
@@ -62,6 +62,104 @@ pub fn expand<'a>(
     }
     g.blocks[0].insts.extend(masks);
     std::borrow::Cow::Owned(g)
+}
+
+/// Whether an integer is known to have a sign bit of 0: its extension with
+/// its sign is the one with zeros.
+pub fn not_negative(f: &Function, v: Value) -> bool {
+    f.ty(v).is_some_and(|t| t.is_int() && possible_bits(f, v, 4) >> (t.bits() - 1) & 1 == 0)
+}
+
+/// Whether an integer of 64 bits is known to be below 2^`bits`.
+pub fn fits(f: &Function, v: Value, bits: u32) -> bool {
+    f.ty(v).is_some_and(Type::is_int) && possible_bits(f, v, 4) >> bits == 0
+}
+
+/// The `i32` whose every reader reads only the low 32 bits of its register
+/// (operations of 32 bits, comparisons, stores of 4 bytes, extensions of
+/// the sign, conversions to floats, branches), for a backend whose other
+/// registers have the high half of an `i32` clear: one that is a truncation
+/// of an `i64`, or that comes from a caller or a callee, need not clear it.
+/// A phi whose readers are such may take one. Every other `i32` is false.
+/// `unsigned_floats`: whether a
+/// conversion of an integer without a sign to a float reads 32 bits.
+pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
+    let mut ok: Vec<bool> = f.insts.iter().map(|d| d.ty == Some(Type::I32)).collect();
+    let made = |v: Value| {
+        matches!(f.inst(v), Inst::Cast(CastOp::Trunc, _) | Inst::Param(_) | Inst::Call(..) | Inst::CallInd(..))
+    };
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(|&v| ok[v.index()] && made(v)) {
+        ok.fill(false);
+        return ok;
+    }
+    let mut phis = vec![];
+    for b in &f.blocks {
+        for &u in &b.insts {
+            let inst = f.inst(u);
+            let low = match *inst {
+                Inst::Phi(_) if ok[u.index()] || f.ty(u) == Some(Type::I32) => {
+                    phis.push(u);
+                    Some((true, None))
+                }
+                Inst::Bin(op, _, y, _) => {
+                    let t = f.ty(u);
+                    let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
+                    let div = matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem);
+                    // Of 32 bits, or the count of a shift.
+                    Some((t == Some(Type::I32) && !div, shift.then_some(y)))
+                }
+                Inst::Icmp(_, x, _) => Some((f.ty(x) == Some(Type::I32), None)),
+                Inst::Cast(CastOp::UIToF, _) => Some((unsigned_floats, None)),
+                Inst::Cast(CastOp::Bitcast, _) => Some((f.ty(u).is_some_and(Type::is_float), None)),
+                Inst::Cast(CastOp::Sext | CastOp::Trunc | CastOp::SIToF, _) | Inst::Debug(..) => Some((true, None)),
+                _ => None,
+            };
+            let stored = match *inst {
+                Inst::Store(x, a, _) if x != a => Some(x),
+                _ => None,
+            };
+            inst.for_each_arg(|a| {
+                let fine = match low {
+                    Some((all, count)) => all || count == Some(a),
+                    None => stored == Some(a),
+                };
+                if !fine {
+                    ok[a.index()] = false;
+                }
+            });
+        }
+        match b.term {
+            Term::Br(..) | Term::Switch(..) => {}
+            _ => {
+                if let Some(v) = b.term.arg() {
+                    ok[v.index()] = false;
+                }
+            }
+        }
+    }
+    // What a phi with another reader takes.
+    let mut wide: Vec<Value> = phis.iter().copied().filter(|p| !ok[p.index()]).collect();
+    while let Some(p) = wide.pop() {
+        f.inst(p).for_each_arg(|x| {
+            if std::mem::replace(&mut ok[x.index()], false) && matches!(f.inst(x), Inst::Phi(_)) {
+                wide.push(x);
+            }
+        });
+    }
+    // The others are made with a high half of 0.
+    let mut left: Vec<bool> = ok.iter().enumerate().map(|(v, &ok)| ok && made(Value(v as u32))).collect();
+    loop {
+        let before = phis.len();
+        phis.retain(|p| {
+            let mut takes = false;
+            f.inst(*p).for_each_arg(|x| takes |= left[x.index()]);
+            left[p.index()] = ok[p.index()] && takes;
+            !takes
+        });
+        if phis.len() == before {
+            return left;
+        }
+    }
 }
 
 /// The rotations of integers of 32 and 64 bits by a constant: `x << k | x >>
@@ -244,6 +342,8 @@ mod tests {
     use super::*;
     use ryvex_ir::{Module, Term, interp, verify};
 
+    type Native<'a> = &'a dyn Fn(UnOp, Type) -> bool;
+
     /// Every operation, expanded as each kind of target asks, gives what it
     /// says it does, 0 included.
     #[test]
@@ -260,7 +360,7 @@ mod tests {
                 let r = f.add_inst(Inst::Unary(op, x), Some(t));
                 f.block_mut(b).insts = vec![x, r];
                 f.block_mut(b).term = Term::Ret(Some(r));
-                let ways: [(bool, &dyn Fn(UnOp, Type) -> bool); 5] = [
+                let ways: [(bool, Native); 5] = [
                     (false, &|_, _| false),
                     (true, &|_, _| false),
                     (false, &clz_only),
@@ -346,5 +446,63 @@ b2:
         assert_eq!(turns("i32", "shl v0, v2", "lshr v1, v3", "or v4, v5"), None);
         assert_eq!(turns("i32", "shl v0, v2", "ashr v0, v3", "or v4, v5"), None);
         assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v4"), None);
+    }
+
+    #[test]
+    fn an_i32_whose_readers_take_32_bits_has_a_free_high_half() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i64, i32, i32) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:i32 = trunc v0
+  v4:i32 = add v3, v1
+  v5:i32 = iconst 0
+  jump b1
+b1:
+  v6:i32 = phi [b0: v3], [b1: v7]
+  v7:i32 = add v6, v4
+  v8:i8 = icmp ult v7, v1
+  br v8, b1, b2
+b2:
+  v9:i32 = phi [b1: v2]
+  v10:i64 = zext v9
+  v11:i64 = sext v6
+  v12:i64 = add v10, v11
+  ret v12
+}
+",
+        )
+        .unwrap();
+        let low = low_halves(&f, true);
+        let free: Vec<usize> = (0..low.len()).filter(|&v| low[v]).collect();
+        // Not the parameter that a phi takes whose reader reads all of it,
+        // nor what an operation makes.
+        assert_eq!(free, [1, 3, 6]);
+    }
+
+    #[test]
+    fn what_is_known_of_the_bits() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i32, i64) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i64 = param 1
+  v2:i32 = iconst 7
+  v3:i32 = iconst 255
+  v4:i32 = lshr v0, v2
+  v5:i32 = and v0, v3
+  v6:i64 = zext v5
+  v7:i32 = shl v5, v2
+  ret v7
+}
+",
+        )
+        .unwrap();
+        let v = Value;
+        assert!([v(4), v(5), v(6), v(7)].iter().all(|&x| not_negative(&f, x)));
+        assert!(!not_negative(&f, v(0)) && !not_negative(&f, v(1)));
+        assert!(fits(&f, v(6), 8) && !fits(&f, v(6), 7) && fits(&f, v(4), 25) && !fits(&f, v(1), 32));
     }
 }

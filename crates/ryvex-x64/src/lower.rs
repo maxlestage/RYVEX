@@ -288,6 +288,9 @@ struct Lower<'a> {
     /// The load each multiplication-addition reads from memory itself
     /// ([`Inst::FmaMem`]).
     fma_mem: HashMap<Value, Value>,
+    /// The `i32` of which nothing reads the high half of their register,
+    /// which may be anything ([`ryvex_codegen::bits::low_halves`]).
+    low_halves: Vec<bool>,
     /// The rotations: the value turned, and by how many bits to the left
     /// ([`ryvex_codegen::bits::rotation`]).
     rotations: HashMap<Value, (Value, u8)>,
@@ -588,6 +591,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         rmw: vec![false; f.insts.len()],
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
+        low_halves: ryvex_codegen::bits::low_halves(f, false),
         rotations: HashMap::new(),
         reread: vec![],
         sret: None,
@@ -1489,6 +1493,7 @@ impl Lower<'_> {
                 ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
             match t {
+                Type::I32 if self.low_halves[v.index()] => {}
                 Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
                 _ => self.narrow(d, t),
             }
@@ -1629,6 +1634,7 @@ impl Lower<'_> {
             }
             self.mov(t, d, r);
             match t {
+                Type::I32 if self.low_halves[v.index()] => {}
                 Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
                 _ => self.narrow(d, t),
             }
@@ -2274,7 +2280,8 @@ impl Lower<'_> {
                     self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
                 }
                 match count {
-                    Some(0) => {}
+                    // The copy, but of 32 bits.
+                    Some(0) => self.e(Inst::Mov { s, dst: d, src: d }),
                     Some(imm) => self.e(Inst::ShiftImm { op: sh, s, dst: d, imm }),
                     None => self.e(Inst::Shift { op: sh, s, dst: d }),
                 }
@@ -2503,6 +2510,10 @@ impl Lower<'_> {
         let narrow_size = |t: Type| if t == Type::I8 { Size::B } else { Size::W };
         match op {
             CastOp::Zext => self.e(Inst::Mov { s: Size::Q, dst: d, src: ra }),
+            // Not negative: the same with zeros above, as registers have it.
+            CastOp::Sext if !self.low_halves[a.index()] && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
+                self.e(Inst::Mov { s: Size::Q, dst: d, src: ra })
+            }
             CastOp::Sext => {
                 let from_size = mem_size(from);
                 if from_size == Size::D {
@@ -2515,6 +2526,12 @@ impl Lower<'_> {
                     Type::I16 => self.narrow(d, to),
                     _ => {}
                 }
+            }
+            CastOp::Trunc
+                if to == Type::I32 && self.low_halves[v.index()]
+                    || !self.low_halves[a.index()] && ryvex_codegen::bits::fits(&self.p.func, a, to.bits()) =>
+            {
+                self.e(Inst::Mov { s: Size::Q, dst: d, src: ra })
             }
             CastOp::Trunc => match to {
                 Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: ra }),
