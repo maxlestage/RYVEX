@@ -286,6 +286,15 @@ pub fn link(
         args.extend(["-z".into(), "execstack".into()]);
     }
     let dynamic = !r.statically;
+    // On big-endian MIPS64, ld.lld writes in the 8 bytes of an entry of
+    // `.got.plt` the address of the PLT in the first 4, as in a file of 32
+    // bits: the first call of a function of a library, from code of a fixed
+    // address, would go to that address times 2^32 (seen with ld.lld 18 to 21
+    // and objects of clang only). The dynamic linker writes the right one
+    // there before the program starts when it does not wait for the call. It
+    // is said after the options of the command, whose `-z lazy` gives a
+    // program that stops at its first call.
+    let bound_at_start = lld && dynamic && target.arch == Arch::Mips64;
     match output {
         Output::Shared => args.push("-shared".into()),
         Output::Pie if dynamic => args.push("-pie".into()),
@@ -315,6 +324,9 @@ pub fn link(
     args.extend(gcc.iter().filter(|g| **g != libdir).map(|g| format!("-L{}", g.display()).into()));
     args.push(format!("-L{}", libdir.display()).into());
     args.extend(r.args.iter().cloned());
+    if bound_at_start {
+        args.extend(["-z".into(), "now".into()]);
+    }
     if r.libraries {
         // What RYVEX's code may call of the C library's mathematics, then
         // the C library between two of libgcc, as GCC links them.

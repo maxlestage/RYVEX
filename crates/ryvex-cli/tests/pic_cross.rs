@@ -510,6 +510,16 @@ fn shared_libraries_in(
     cross.ryvex(&dir, &["-O0", "plain.c", "-L.", "-lclang", "-o", "plain"]);
     assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
     assert_eq!(cross.run(&dir, "plain", &[]), (Some(0), "12 zero\n".to_string()), "{} plain", m.triple);
+    // The same from an object made before the link, whose code is of a fixed
+    // address on every target: it calls the functions of the libraries
+    // through the PLT, each bound when it is first called.
+    for level in ["-O0", "-O2"] {
+        cross.ryvex(&dir, &[level, "-c", "plain.c", "-o", "plain.o"]);
+        cross.ryvex(&dir, &["plain.o", "-L.", "-lclang", "-o", "plain"]);
+        assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
+        let got = cross.run(&dir, "plain", &[]);
+        assert_eq!(got, (Some(0), "12 zero\n".to_string()), "{} plain object {level}", m.triple);
+    }
     symbols_of_a_library(&cross, &dir);
     eprintln!("{}: shared libraries and programs of position run with {} {name}", m.triple, cross.clang);
 }
