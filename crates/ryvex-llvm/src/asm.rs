@@ -6,7 +6,9 @@
 //!   when the output is in memory (`"+rm"`), and `memory` among what it
 //!   changes is a call that no optimization looks into. An output in a
 //!   register it names, tied to nothing, reads that register (`rsp`, the
-//!   thread pointer): only the targets below do it.
+//!   thread pointer): only the targets below do it. A statement of comments
+//!   alone is empty, and so is, on RISC-V, the hint `pause` of a loop that
+//!   waits.
 //! - On x86-64, i686 and AArch64, any other statement is one of the IR
 //!   ([`ryvex_ir::Asm`]), which the assembler of RYVEX (`ryvex-asm`)
 //!   encodes: the constraints of LLVM say where its operands are, and its
@@ -26,6 +28,7 @@ use ryvex_asm::Machine;
 use ryvex_asm::assign::{self, Clobber};
 use ryvex_asm::constraints::{Choice, Constraint, takes};
 use ryvex_asm::template;
+use ryvex_codegen::Arch;
 use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, CastOp, Inst, Lane, Type, Value};
 
 /// The two kinds of registers.
@@ -212,6 +215,30 @@ struct AsmArg<'a> {
     ty: Ty,
 }
 
+/// Whether a text holds comments alone, for a target whose assembler is not
+/// that of RYVEX: `asm!("/* {} */", in(reg) p)` of Rust keeps the optimizer
+/// from knowing what is at `p`. All of them take `#` at the start of a line.
+fn only_comments(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start();
+        text = if let Some(rest) = text.strip_prefix("/*") {
+            let Some((_, rest)) = rest.split_once("*/") else { return false };
+            rest
+        } else if text.starts_with('#') {
+            text.split_once('\n').map_or("", |t| t.1)
+        } else {
+            return text.is_empty();
+        }
+    }
+}
+
+/// `pause` of RISC-V, a hint that changes nothing, as
+/// `std::hint::spin_loop` writes it.
+fn is_pause(arch: Arch, text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(".option "));
+    matches!(arch, Arch::Riscv64 | Arch::Riscv32) && lines.next() == Some("pause") && lines.next().is_none()
+}
+
 /// `__fastfail` for Windows on ARM64: `brk 0xF003` (or `brk #0xF003`), its
 /// code given in w0 or x0 and nothing else (`"brk 0xF003",
 /// "{w0},~{cc},~{memory}"`).
@@ -239,7 +266,10 @@ impl Fx<'_, '_> {
             return refused();
         }
         let machine = Machine::of(self.cx.target.arch);
-        let text = asm.text.trim();
+        let mut text = asm.text.trim();
+        if machine.is_none() && (only_comments(text) || is_pause(self.cx.target.arch, text)) {
+            text = "";
+        }
         // An empty statement is its values, for every target; one that
         // reads a register as it is needs to be one of the backend.
         let reads = |at: usize| {

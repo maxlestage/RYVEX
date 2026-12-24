@@ -75,14 +75,9 @@ fn numbers() {
     is("i64", "s0xFFFFFFFFFFFFFFFE", "i64", "-2");
     is("i128", "u0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "i128", "-1");
     is("i128", "340282366920938463463374607431768211455", "i128", "-1");
-    for bad in [
-        "float 0x1.8",
-        "float 0x1.p",
-        "i32 u0x",
-        "i32 s0xG",
-        "i32 0x10",
-        "i128 u0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-    ] {
+    for bad in
+        ["float 0x1.8", "float 0x1.p", "i32 u0x", "i32 s0xG", "i32 0x10", "i128 u0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"]
+    {
         error(&format!("@g = global {bad}\ndefine i32 @main() {{\n  ret i32 0\n}}\n"));
     }
 }
@@ -225,5 +220,32 @@ fn intrinsics_on_elements() {
             4,
             want,
         );
+    }
+}
+
+/// Inline assembly of comments alone, which Rust writes to hide a value from
+/// the optimizer, and the hint of a loop that waits, on the targets whose
+/// assembler RYVEX does not have; another instruction there is refused.
+#[test]
+fn comments_in_inline_assembly() {
+    let text = "
+define i64 @f(i64 %x, ptr %p) {
+  call void asm sideeffect \"# ${0}\", \"r,~{memory}\"(ptr %p)
+  call void asm sideeffect alignstack \"/* ${0} */ # nop\\0A/* a */\\0A# nop\", \"r,~{memory}\"(i64 %x)
+  %r = call i64 asm \"/* ${0} */\", \"=r,0\"(i64 %x)
+  call void asm sideeffect \"TEXT\", \"\"()
+  ret i64 %r
+}
+";
+    let pause = ".option push\\0A.option arch, +zihintpause\\0Apause\\0A.option pop";
+    let import = |text: &str, with: &str, arch| ryvex_llvm::import(&text.replace("TEXT", with), arch);
+    for arch in [Arch::Riscv64, Arch::Riscv32, Arch::Loongarch64, Arch::Ppc64le, Arch::S390x] {
+        import(text, "", arch).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        let riscv = matches!(arch, Arch::Riscv64 | Arch::Riscv32);
+        assert_eq!(import(text, pause, arch).is_ok(), riscv, "{arch:?}");
+        for bad in ["nop", "/* a */ nop", "# a\\0A  nop", "/* a"] {
+            let e = import(text, bad, arch).expect_err(bad).to_string();
+            assert!(e.contains("inline assembly is not supported"), "{e}");
+        }
     }
 }
