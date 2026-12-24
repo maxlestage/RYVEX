@@ -532,6 +532,7 @@ impl<'m> Interpreter<'m> {
                         wide = first;
                         first.map_or(0, |x| x[0] as u64)
                     }
+                    Inst::Asm(asm) if asm.is_hint() => 0,
                     Inst::Asm(asm) => {
                         return fail(format!(
                             "@{}: {v}: inline assembly is not interpreted: {:?}",

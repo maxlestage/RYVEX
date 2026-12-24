@@ -5515,6 +5515,10 @@ impl<'a> FnGen<'a> {
                 two
             }
             Builtin::Fabs => self.fabs(x),
+            Builtin::Prefetch { write, level } => {
+                let arm = matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64);
+                self.push(Inst::Asm(Box::new(ryvex_codegen::asm::prefetch(arm, x, write, level))), None)
+            }
             Builtin::HalfCopysign => {
                 let (rest, sign) = (self.iconst(t, 0x7fff), self.iconst(t, 0x8000));
                 let (rest, sign) = (self.bin(IrBin::And, x, rest), self.bin(IrBin::And, vals[1], sign));

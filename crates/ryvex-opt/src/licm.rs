@@ -106,7 +106,7 @@ fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
 pub(crate) fn may_stop(f: &Function, inst: &Inst) -> bool {
     inst.is_opaque()
         || matches!(inst, Inst::Alloca(..))
-        || matches!(inst, Inst::Asm(asm) if !asm.is_computation())
+        || matches!(inst, Inst::Asm(asm) if !asm.is_computation() && !asm.is_hint())
         || division_may_trap(f, inst)
 }
 

@@ -50,6 +50,29 @@ fn plain(asm: &Asm, assembler: bool) -> std::result::Result<bool, String> {
     Ok(true)
 }
 
+/// The hint that the memory at `addr` is wanted soon, on AArch64 (`arm`) or
+/// on x86: to be written, or only read, kept in every cache at the `level`
+/// 3, in none but what the loads fill at 0. The baseline of x86 has no
+/// instruction for a write: the memory is brought as for a read.
+pub fn prefetch(arm: bool, addr: Value, write: bool, level: u8) -> Asm {
+    let level = usize::from(level.min(3));
+    let template = if arm {
+        let what = if write { "pst" } else { "pld" };
+        format!("prfm {what}{}, %0", ["l1strm", "l3keep", "l2keep", "l1keep"][level])
+    } else {
+        format!("prefetch{} %0", ["nta", "t2", "t1", "t0"][level])
+    };
+    Asm {
+        template,
+        intel: false,
+        volatile: true,
+        memory: false,
+        anywhere: true,
+        operands: vec![AsmOperand::Mem { addr, offset: 0 }],
+        clobbers: vec![],
+    }
+}
+
 /// The function with its empty statements replaced by their values. What is
 /// left of one that has effects is an [`Inst::Asm`] without operands
 /// ([`is_barrier`]), which a backend writes nothing for, but does not

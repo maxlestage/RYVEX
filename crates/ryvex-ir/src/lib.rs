@@ -1647,13 +1647,14 @@ impl Inst {
 
     /// Whether the instruction may read and write memory the module does not
     /// show, as a function of another module may: a call, a request to the
-    /// system, inline assembly that has effects.
+    /// system, inline assembly that has effects (but a hint,
+    /// [`Asm::is_hint`]).
     /// So is the start of a landing block with a state: funclets ran before
     /// it ([`funclets`]).
     pub fn is_opaque(&self) -> bool {
         self.is_call()
             || matches!(self, Inst::Sys(..))
-            || matches!(self, Inst::Asm(asm) if asm.has_effects())
+            || matches!(self, Inst::Asm(asm) if asm.has_effects() && !asm.is_hint())
             || matches!(self, Inst::LandingPad { clauses, .. } if matches!(clauses[..], [Clause::State(_)]))
     }
 

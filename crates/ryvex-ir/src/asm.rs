@@ -193,6 +193,20 @@ impl Asm {
             }
     }
 
+    /// Whether it only asks the processor to bring memory closer (`prefetcht0`
+    /// of x86, `prfm` of AArch64), written by a front end for a hint of the
+    /// program: it stays where it is, as what has effects, but neither reads
+    /// nor writes for the program, keeps no address, and stops nothing.
+    pub fn is_hint(&self) -> bool {
+        self.volatile
+            && self.anywhere
+            && !self.memory
+            && self.clobbers.is_empty()
+            && ["prefetch", "prfm "].iter().any(|w| self.template.starts_with(w))
+            && !self.template.contains(['\n', ';'])
+            && self.operands.iter().all(|o| matches!(o, AsmOperand::Mem { .. }))
+    }
+
     /// Whether the template holds no instruction: a barrier for the
     /// compiler, whose outputs are the values tied to them.
     pub fn is_empty(&self) -> bool {

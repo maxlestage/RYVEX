@@ -206,7 +206,7 @@ impl Facts {
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
             stack_args: f.stack_args().is_some(),
-            asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(_))),
+            asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(a) if !a.is_hint())),
         }
     }
 }

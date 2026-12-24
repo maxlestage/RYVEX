@@ -222,3 +222,25 @@ fn random_programs_with_statements_keep_what_they_do() {
         }
     }
 }
+
+/// A hint of a front end that memory is wanted soon stays, but does not
+/// stop what the other statements stop: what was read or stored before it
+/// is known after it.
+#[test]
+fn a_hint_stops_nothing() {
+    let text = |asm: &str| {
+        format!(
+            "export fn @f(ptr) -> i64 {{\nb0:\n  v0:ptr = param 0\n  v1:i64 = load v0+0\n  {asm} [mem v0+8]\n  \
+             v2:i64 = load v0+0\n  v3:i64 = sub v1, v2\n  ret v3\n}}\n"
+        )
+    };
+    for hint in ["asm volatile anywhere \"prefetcht0 %0\"", "asm volatile anywhere \"prfm pldl1keep, %0\""] {
+        let f = optimized(&text(hint), Level::O2);
+        assert_eq!((times(&f, "asm volatile anywhere"), times(&f, "load")), (1, 0), "{f}");
+    }
+    // One the program wrote, or one that does more, stops them.
+    for other in ["asm volatile \"prefetcht0 %0\"", "asm volatile anywhere \"clflush %0\""] {
+        let f = optimized(&text(other), Level::O2);
+        assert_eq!(times(&f, "load"), 2, "{f}");
+    }
+}

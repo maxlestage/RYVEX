@@ -351,16 +351,22 @@ impl Parser {
                 };
                 Expr::int(class, INT, loc)
             }
-            // A hint, which RYVEX does not pass on: the address is computed
-            // for what that does.
+            // A hint, passed on to the processors that have a baseline
+            // instruction for it, one that never faults.
             "prefetch" => {
                 let args = self.some_arguments(name, 1, 3, loc)?;
-                self.assign_conv(args[0].clone(), &pointer, "argument passing")?;
-                for (a, most) in args[1..].iter().zip([1, 3]) {
-                    self.level(name, a, most)?;
+                let place = self.assign_conv(args[0].clone(), &pointer, "argument passing")?;
+                let mut levels = [0, 3];
+                for ((a, most), level) in args[1..].iter().zip([1, 3]).zip(&mut levels) {
+                    *level = self.level(name, a, most)?;
                 }
-                let e = nothing(self);
-                self.after(args, e)
+                if matches!(self.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) {
+                    let op = Builtin::Prefetch { write: levels[0] == 1, level: levels[1] as u8 };
+                    mk(ExprKind::Builtin(op, vec![place]), Type::Void, loc)
+                } else {
+                    let e = nothing(self);
+                    self.after(args, e)
+                }
             }
             // What the program promises; nothing is evaluated, as with
             // clang.

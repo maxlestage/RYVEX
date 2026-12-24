@@ -123,8 +123,10 @@ pub(super) fn has_side_effects(e: &Expr) -> bool {
         Shuffle(a, b, _) | Complex(a, b) => has_side_effects(a) || has_side_effects(b),
         Cond(c, a, b) => has_side_effects(c) || has_side_effects(a) || has_side_effects(b),
         Builtin(op, args) => {
-            matches!(op, crate::ast::Builtin::Overflow(_) | crate::ast::Builtin::Carry(_))
-                || args.iter().any(has_side_effects)
+            matches!(
+                op,
+                crate::ast::Builtin::Overflow(_) | crate::ast::Builtin::Carry(_) | crate::ast::Builtin::Prefetch { .. }
+            ) || args.iter().any(has_side_effects)
         }
         // What the parser leaves to the optimized module only reads.
         Call(callee, _, args) => {

@@ -497,6 +497,7 @@ impl Analysis {
             for &v in &b.insts {
                 let inst = f.inst(v);
                 match inst {
+                    Inst::Asm(asm) if asm.is_hint() => {}
                     Inst::Store(x, _, _) => keep(&pts[x.index()], &mut escaped, KEPT),
                     Inst::Call(_, args, _) => {
                         for (k, &a) in args.iter().enumerate() {

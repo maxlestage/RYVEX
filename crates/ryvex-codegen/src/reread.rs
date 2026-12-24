@@ -199,6 +199,7 @@ fn may_write(f: &Function, y: Value, x: Value) -> bool {
             let apart = a == at && (o as i64 + bytes <= off as i64 || off as i64 + size <= o as i64);
             !apart && !f.tag(y).other_member(f.tag(x))
         }
+        Inst::Asm(ref asm) if asm.is_hint() => false,
         ref inst => inst.has_side_effects() && !matches!(inst, Inst::Debug(..) | Inst::RetExtra(..)),
     }
 }

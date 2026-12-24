@@ -205,6 +205,12 @@ pub enum UpdateOp {
 /// The builtin functions computed without a call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Builtin {
+    /// The memory at an address is wanted soon, to be written or only read,
+    /// and kept close from 0 (not) to 3 (the most).
+    Prefetch {
+        write: bool,
+        level: u8,
+    },
     /// Number of bits set, of an `unsigned` or `unsigned long`.
     Popcount,
     /// Leading zero bits (the result is unspecified for 0, or the second

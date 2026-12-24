@@ -206,8 +206,8 @@ impl Fx<'_, '_> {
         };
         match base {
             // Hints, debug information, lifetimes: nothing to do.
-            "dbg" | "lifetime" | "invariant" | "assume" | "sideeffect" | "prefetch" | "donothing" | "pseudoprobe"
-            | "var" | "codeview" | "experimental"
+            "dbg" | "lifetime" | "invariant" | "assume" | "sideeffect" | "donothing" | "pseudoprobe" | "var"
+            | "codeview" | "experimental"
                 if base != "experimental" || two == "experimental.noalias" =>
             {
                 return Ok(vec![]);
@@ -222,6 +222,20 @@ impl Fx<'_, '_> {
                     return err(format!("the intrinsic @{name} is not supported{hint}"));
                 }
                 return self.arg(a(0)?);
+            }
+            // Memory wanted soon: the address, whether to write it, how close
+            // to keep it, and whether it is data. The same instruction as
+            // `ryvex cc` asks for, on the processors it does.
+            "prefetch" => {
+                let level = |i: usize| Ok::<_, Error>(self.const_arg(a(i)?).unwrap_or(0));
+                let (write, near, data) = (level(1)? == 1, level(2)?, level(3)? == 1);
+                let arm = self.cx.arch == Arch::Aarch64;
+                if data && (arm || matches!(self.cx.arch, Arch::X86_64 | Arch::I686)) {
+                    let addr = self.arg(a(0)?)?[0];
+                    let hint = ryvex_codegen::asm::prefetch(arm, addr, write, near.clamp(0, 3) as u8);
+                    self.push(Inst::Asm(Box::new(hint)), None);
+                }
+                return Ok(vec![]);
             }
             // The hint of a loop that waits (`std::hint::spin_loop` of Rust):
             // nothing to do, as for the one of inline assembly.
