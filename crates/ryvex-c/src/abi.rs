@@ -729,10 +729,30 @@ pub fn scalar(t: &Type) -> T {
             IntKind::BitInt(n) if *n > 32 => T::I64,
             _ => T::I32,
         },
-        Type::Float => T::F32,
+        // One of 16 bits in the low half.
+        Type::Half(_) | Type::Float => T::F32,
         Type::Double(_) => T::F64,
         _ => T::Ptr,
     }
+}
+
+/// The results of a function of i686 that returns a float of 16 bits.
+pub const HALF_IN_XMM0: [(T, u32); 2] = [(T::I32, 0), (T::F32, 0)];
+
+/// The type in registers of a float that is a member of an aggregate passed
+/// by its members: that of the scalar, a float of 16 bits in the low half of
+/// an `f32` (see [`half_at`]).
+fn member_type(t: &Type) -> T {
+    if t.is_half() { T::F32 } else { mem_type(t) }
+}
+
+/// Whether the scalar at `off` bytes in an aggregate is a float of 16 bits:
+/// an `f32` that is a piece of the aggregate there ([`Class::Pieces`]) holds
+/// it in its low half, since no convention has two in one `f32`.
+pub fn half_at(t: &Type, off: u32, types: &Types) -> bool {
+    let mut ls = vec![];
+    let _ = scalars(t, 0, types, false, &mut ls);
+    ls.iter().any(|(t, o)| *o == u64::from(off) && t.is_half())
 }
 
 /// The same for a target: PowerPC, s390x and SPARC want every integer
@@ -761,6 +781,7 @@ pub fn mem_type(t: &Type) -> T {
                 _ => T::I64,
             },
         },
+        Type::Half(_) => T::I16,
         Type::Float => T::F32,
         Type::Double(_) => T::F64,
         Type::Atomic(t) => mem_type(t),
@@ -844,7 +865,7 @@ fn homogeneous(t: &Type, types: &Types) -> Option<(T, u64)> {
                 Some(n)
             }
             Type::Array(e, len) => Some(count(e, types, base)? * (*len)?),
-            Type::Float | Type::Double(_) => {
+            Type::Half(_) | Type::Float | Type::Double(_) => {
                 let m = mem_type(t);
                 if base.is_some_and(|b| b != m) {
                     return None;
@@ -998,9 +1019,11 @@ fn is_hfa(ls: &[(Type, u64)]) -> bool {
 fn hfa_a64(t: &Type, types: &Types, ls: &[(Type, u64)], packed: bool) -> Option<Vec<(T, u32)>> {
     if has_union(t, types) {
         let (base, n) = homogeneous(t, types).filter(|h| h.1 <= 4)?;
-        return Some((0..n as u32).map(|i| (base, i * base.bytes())).collect());
+        // One of integers has no such base: this is of floats of 16 bits.
+        let register = if base == T::I16 { T::F32 } else { base };
+        return Some((0..n as u32).map(|i| (register, i * base.bytes())).collect());
     }
-    (!packed && is_hfa(ls)).then(|| ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect())
+    (!packed && is_hfa(ls)).then(|| ls.iter().map(|(t, o)| (member_type(t), *o as u32)).collect())
 }
 
 /// Whether a structure read with `va_arg` is found through the address its
@@ -1390,7 +1413,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 }
                 let pieces = ls
                     .iter()
-                    .map(|(t, o)| (if t.is_float() { mem_type(t) } else { mem_int(t, types) }, *o as u32))
+                    .map(|(t, o)| (if t.is_float() { member_type(t) } else { mem_int(t, types) }, *o as u32))
                     .collect();
                 return (Class::Pieces(pieces), aligned());
             }
@@ -1713,7 +1736,7 @@ fn ilp32d_floats(t: &Type, types: &Types) -> Option<(Class, Option<String>)> {
             Some("a structure of a float and a bit-field passed by value".into()),
         ));
     }
-    let pieces = ls.iter().map(|(t, o)| (if t.is_float() { mem_type(t) } else { T::I32 }, *o as u32)).collect();
+    let pieces = ls.iter().map(|(t, o)| (if t.is_float() { member_type(t) } else { T::I32 }, *o as u32)).collect();
     Some((Class::Pieces(pieces), None))
 }
 
@@ -1749,6 +1772,12 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
         },
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
         t if t.is_wide_int() => int128(t, conv, pass),
+        // i686 returns one in xmm0, where the others are in st0: that is the
+        // second result of a function of the IR. The first, in eax, which a
+        // callee may write as it wants, says nothing.
+        t if t.is_half() && conv == Conv::I386 => {
+            (if pass == Pass::Result { Class::Pieces(HALF_IN_XMM0.to_vec()) } else { Class::Scalar(T::I32) }, None)
+        }
         t if types.is_x87(t) => x87(conv, pass),
         t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
@@ -3282,6 +3311,7 @@ pub fn arm_hfa(t: &Type, types: &Types) -> Option<(T, u32)> {
     let packed = leaves(t, 0, types, &mut ls).is_none();
     let members = hfa_a64(t, types, &ls, packed)?;
     let (base, n) = (members[0].0, members.len() as u32);
+    // Floats of 16 bits make none: their size is not that of `f32`s.
     (types.size(t) == u64::from(n * base.bytes())).then_some((base, n))
 }
 
@@ -3802,6 +3832,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
     // The bytes of the stack taken, and those the named parameters take.
     let mut stack = 0u32;
     let mut named_stack = None;
+    let mut c_abi = None;
     for (i, p) in params.iter().enumerate() {
         let mut pad = vec![];
         if named == Some(i) {
@@ -3860,6 +3891,13 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
             }
         }
         if !in_regs {
+            // Two bytes of the stack there, which no value of the IR has.
+            if !variable
+                && c != Class::Ignore
+                && (p.is_half() || matches!(&c, Class::Pieces(ps) if ps.iter().any(|x| half_at(p, x.1, types))))
+            {
+                c_abi = Some("a float of 16 bits on the stack".into());
+            }
             // An `__int128` on the stack is at a multiple of 16 bytes.
             if as_int128(p, conv) && stack.next_multiple_of(8) % 16 == 8 {
                 pad.push(T::I64);
@@ -3895,7 +3933,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         ir_params,
         ir_ret,
         extra_rets,
-        c_abi: None,
+        c_abi,
         pads,
         named_values,
         regs_used,

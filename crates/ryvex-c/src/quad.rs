@@ -27,6 +27,8 @@ pub const QUAD: Format = Format { mant: 113, ebits: 15 };
 pub const DOUBLE: Format = Format { mant: 53, ebits: 11 };
 /// binary32, `float`.
 pub const SINGLE: Format = Format { mant: 24, ebits: 8 };
+/// `_Float16`, in the 16 low bits.
+pub const HALF: Format = Format { mant: 11, ebits: 5 };
 /// The extended format of x87, the `long double` of x86-64 and i686 Linux:
 /// 64 bits of significand, 15 of exponent. The functions here see its
 /// integer bit as implicit, as in the formats of IEEE 754 (79 bits, the

@@ -73,6 +73,25 @@
 //! compiled, so that the type-generic macros of the C library, which name
 //! the functions of every floating type, do not call the others.
 //!
+//! `_Float16` is there where clang has it, but on s390x: x86-64, i686,
+//! AArch64, ARM, RISC-V and LoongArch64, with its literals (`1.5f16`),
+//! `__FLT16_MAX__` and the like, and `FLT16_MAX` of `<float.h>` where
+//! `__STDC_WANT_IEC_60559_TYPES_EXT__` is defined; `__fp16`, a type of
+//! storage that every operation makes a `float`, on AArch64 and ARM. The IR
+//! has no float of 16 bits: a value is an `i16` of its bits, in the low half
+//! of an `f32` in a call, and its arithmetic is done in `f32` ([`codegen`]).
+//! That rounds as an operation of 16 bits would, since 24 bits hold twice 11
+//! and 2 more; the fused multiplication and addition, for which that is not
+//! so, is done in `f64`. On AArch64 each operation is rounded; elsewhere an
+//! expression is computed in `float` and its assignments, its casts and its
+//! arguments are rounded, as clang does (`-ffloat16-excess-precision=standard`).
+//! A conversion is rounded once, from whatever type: by the instruction of
+//! AArch64, by F16C where the options give it, else by functions RYVEX
+//! writes ([`ryvex_codegen::half`]), not those of libgcc or compiler-rt. Not
+//! supported, with an error: `_Complex _Float16`, vectors of it but those of
+//! `<arm_neon.h>`, its signaling NaNs, and on Apple Silicon a call that
+//! gives one on the stack to a function of another module.
+//!
 //! `__int128` and `unsigned __int128` (and `__int128_t`, `__uint128_t`) are
 //! there on the targets of 64 bits, 16 bytes aligned to 16 (to 8 on s390x),
 //! with `__SIZEOF_INT128__`; the IR has no such integer, so [`codegen`]
@@ -854,7 +873,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 34\0");
+        out.extend_from_slice(b"ryvex-c front-end 35\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();

@@ -377,6 +377,26 @@ const QUAD_MACROS: [(&str, &str); 13] = [
     ("__DECIMAL_DIG__", "36"),
 ];
 
+/// The macros of `_Float16`, where the target has it, with the values clang
+/// gives.
+const HALF_MACROS: [(&str, &str); 15] = [
+    ("__FLT16_MANT_DIG__", "11"),
+    ("__FLT16_DIG__", "3"),
+    ("__FLT16_DECIMAL_DIG__", "5"),
+    ("__FLT16_MIN_EXP__", "(-13)"),
+    ("__FLT16_MAX_EXP__", "16"),
+    ("__FLT16_MIN_10_EXP__", "(-4)"),
+    ("__FLT16_MAX_10_EXP__", "4"),
+    ("__FLT16_MAX__", "6.5504e+4F16"),
+    ("__FLT16_NORM_MAX__", "6.5504e+4F16"),
+    ("__FLT16_MIN__", "6.103515625e-5F16"),
+    ("__FLT16_EPSILON__", "9.765625e-4F16"),
+    ("__FLT16_DENORM_MIN__", "5.9604644775390625e-8F16"),
+    ("__FLT16_HAS_DENORM__", "1"),
+    ("__FLT16_HAS_INFINITY__", "1"),
+    ("__FLT16_HAS_QUIET_NAN__", "1"),
+];
+
 /// The macros defined before any file, for a target, and on x86-64 and
 /// i686 for the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
@@ -725,6 +745,11 @@ pub fn predefined(target: Target) -> String {
     if !ilp32 {
         s.push_str("#define __SIZEOF_INT128__ 16\n");
     }
+    if crate::types::has_half(arch) {
+        for (name, value) in HALF_MACROS {
+            s.push_str(&format!("#define {name} {value}\n"));
+        }
+    }
     let widest = if ilp32 { crate::types::BITINT_MAXWIDTH_ILP32 } else { crate::types::BITINT_MAXWIDTH };
     s.push_str(&format!("#define __BITINT_MAXWIDTH__ {widest}\n"));
     if ilp32 {
@@ -1035,8 +1060,10 @@ pub fn predefined(target: Target) -> String {
 #define __ARM_ARCH_PROFILE 'A'
 #define __ARM_PCS_AAPCS64 1
 #define __ARM_NEON 1
-#define __ARM_NEON_FP 0xC
-#define __ARM_FP 0xC
+#define __ARM_NEON_FP 0xE
+#define __ARM_FP 0xE
+#define __ARM_FP16_ARGS 1
+#define __ARM_FP16_FORMAT_IEEE 1
 #define __ARM_FEATURE_CLZ 1
 #define __ARM_FEATURE_DIRECTED_ROUNDING 1
 #define __ARM_FEATURE_DIV 1
@@ -1051,7 +1078,7 @@ pub fn predefined(target: Target) -> String {
             );
             // Those of the extensions the program may use the functions of
             // (`-march=armv8-a+crc`): `__ARM_FEATURE_CRC32`... What has no
-            // function in RYVEX (floats of 16 bits, SVE) has no macro.
+            // function in RYVEX (SVE) has no macro.
             let cpu = ryvex_codegen::cpu::current();
             s.push_str(&format!("#define __ARM_ARCH {}\n", cpu.version_aarch64()));
             s.push_str(&format!("#define __ARM_SIZEOF_WCHAR_T {}\n", if os == Os::Windows { 2 } else { 4 }));
@@ -1123,6 +1150,8 @@ pub fn predefined(target: Target) -> String {
 #define __ARM_EABI__ 1
 #define __APCS_32__ 1
 #define __ARM_PCS 1
+#define __ARM_FP16_ARGS 1
+#define __ARM_FP16_FORMAT_IEEE 1
 ",
             );
             if !target.softfp() {

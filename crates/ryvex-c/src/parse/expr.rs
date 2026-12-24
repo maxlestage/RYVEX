@@ -160,10 +160,10 @@ impl Parser {
         // A constant `float` made a `double`, or one rounded to a `float`,
         // as clang folds them (a NaN keeps its sign).
         if let ExprKind::Float(f) = e.kind
-            && matches!(e.ty, Type::Float | Type::Double(false))
-            && matches!(*to, Type::Float | Type::Double(false))
+            && matches!(e.ty, Type::Float | Type::Double(false) | Type::Half(_))
+            && matches!(*to, Type::Float | Type::Double(false) | Type::Half(_))
         {
-            let r = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { f as f32 as f64 };
+            let r = if f.is_nan() || (e.ty == DOUBLE && *to == DOUBLE) { f } else { consteval::rounded(f, to) };
             // Where the environment of floats is accessed, a rounding is
             // done when the program runs.
             if r == f || f.is_nan() || !self.computed_at_run() {
@@ -172,6 +172,23 @@ impl Parser {
         }
         let loc = e.loc;
         mk(ExprKind::Cast(bx(e)), to.clone(), loc)
+    }
+
+    /// A value of type `_Float16` in an operation: a `float`
+    /// ([`Builtin::HalfIn`]).
+    fn half_in(&self, e: Expr) -> Expr {
+        let loc = e.loc;
+        match e.kind {
+            ExprKind::Float(_) => self.cast(e, &Type::Float),
+            _ => mk(ExprKind::Builtin(Builtin::HalfIn, vec![e]), Type::Float, loc),
+        }
+    }
+
+    /// The operands and the type an operation of arithmetic on `ty` is done
+    /// in: `float` for `_Float16`.
+    fn operands(&self, a: Expr, b: Expr, ty: &Type) -> (Expr, Expr) {
+        let (a, b) = (self.cast(a, ty), self.cast(b, ty));
+        if ty.is_half() { (self.half_in(a), self.half_in(b)) } else { (a, b) }
     }
 
     /// The conversion of an assignment (and of arguments, returns and
@@ -297,7 +314,8 @@ impl Parser {
     pub(super) fn promote_arg(&self, e: Expr) -> Expr {
         let e = self.rvalue(e);
         match &e.ty {
-            Type::Float => self.cast(e, &DOUBLE),
+            // clang passes a `_Float16` as it is.
+            Type::Float | Type::Half(true) => self.cast(e, &DOUBLE),
             t if t.is_integer() => {
                 let p = promote(t);
                 self.cast(e, &p)
@@ -496,6 +514,7 @@ impl Parser {
         let value_ty = promoted_bit_field(&lhs).unwrap_or_else(|| ty.clone());
         let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&value_ty) } else { common(&value_ty, &rhs.ty) };
         let rhs = self.cast(rhs, &comp);
+        let (rhs, comp) = if comp.is_half() { (self.half_in(rhs), Type::Float) } else { (rhs, comp) };
         Ok(Self::updated(op, lhs, rhs, (comp, 0), false, loc))
     }
 
@@ -552,7 +571,9 @@ impl Parser {
         let c = self.as_condition(c);
         let (a, b) = (self.rvalue(a), self.rvalue(b));
         if a.ty != b.ty && (a.ty.is_complex() || b.ty.is_complex()) && a.ty.is_number() && b.ty.is_number() {
-            let ty = common_complex(&a.ty, &b.ty);
+            let Some(ty) = common_complex(&a.ty, &b.ty) else {
+                return err(loc, "_Complex _Float16 is not supported");
+            };
             let (a, b) = (self.cast_complex(a, &ty), self.cast_complex(b, &ty));
             return Ok(mk(ExprKind::Cond(bx(c), bx(a), bx(b)), ty, loc));
         }
@@ -677,6 +698,17 @@ impl Parser {
             return Ok(self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), ty, loc)));
         }
         let ty = common(&a.ty, &b.ty);
+        if ty.is_half() {
+            // Compared as they are once rounded.
+            if bop.is_comparison() {
+                let (a, b) = (self.cast(a, &ty), self.cast(b, &ty));
+                let (a, b) = (self.cast(a, &Type::Float), self.cast(b, &Type::Float));
+                return Ok(self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), INT, loc)));
+            }
+            let (a, b) = self.operands(a, b, &ty);
+            let r = self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), Type::Float, loc));
+            return Ok(mk(ExprKind::Builtin(Builtin::HalfOf, vec![r]), ty, loc));
+        }
         let a = self.cast(a, &ty);
         let b = self.cast(b, &ty);
         let rty = if bop.is_comparison() { INT } else { ty };
@@ -770,7 +802,9 @@ impl Parser {
             // A cast gives a value, not the object it reads; and `(void *)`
             // makes a null pointer constant of an integer only.
             let pointer = e.ty.is_pointer() && matches!(e.kind, ExprKind::Int(0)) && ty == Type::ptr(Type::Void);
-            if pointer || Self::is_lvalue(&e) && e.ty == ty {
+            // One to `_Float16` rounds to it.
+            let rounded = matches!(e.kind, ExprKind::Builtin(Builtin::HalfOf, _));
+            if pointer || (Self::is_lvalue(&e) || rounded) && e.ty == ty {
                 return Ok(mk(ExprKind::Cast(bx(e)), ty, loc));
             }
             let mut c = self.cast(e, &ty);
@@ -896,8 +930,22 @@ impl Parser {
                     if !ok {
                         return err(loc, format!("invalid operand to unary '{}'", t.text));
                     }
-                    let ty = promote(&e.ty);
+                    let ty = if e.ty == Type::Half(true) { Type::Float } else { promote(&e.ty) };
                     let e = self.cast(e, &ty);
+                    if ty.is_half() && !matches!(e.kind, ExprKind::Float(_)) {
+                        // A value, not the object it reads; what an operation
+                        // computes beyond 16 bits is kept.
+                        if &*t.text == "+" {
+                            return Ok(if Self::is_lvalue(&e) {
+                                mk(ExprKind::Cast(bx(e)), ty, loc)
+                            } else {
+                                Expr { constant: false, ..e }
+                            });
+                        }
+                        let x = self.half_in(e);
+                        let minus = mk(ExprKind::Unary(UnOp::Neg, bx(x)), Type::Float, loc);
+                        return Ok(mk(ExprKind::Builtin(Builtin::HalfOf, vec![minus]), ty, loc));
+                    }
                     return Ok(match &*t.text {
                         // A value, not the object it reads.
                         "+" if Self::is_lvalue(&e) => mk(ExprKind::Cast(bx(e)), ty, loc),
@@ -1203,7 +1251,10 @@ impl Parser {
             match f.params.get(i).filter(|_| f.prototyped) {
                 Some(p) => conv.push(self.assign_conv(a, p, "argument passing")?),
                 None => {
-                    let a = self.promote_arg(a);
+                    let mut a = self.promote_arg(a);
+                    if a.ty.is_half() && f.variadic && self.types.half_varargs_double {
+                        a = self.cast(a, &DOUBLE);
+                    }
                     if a.ty.is_void() {
                         return err(a.loc, "a void value as an argument");
                     }
@@ -1468,7 +1519,15 @@ impl Parser {
             };
             return Ok(Expr::int(consteval::normalize(v as u128, &ty, &self.types), ty, t.loc));
         }
-        let (body, ty) = if let Some(b) = lower.strip_suffix('f') {
+        let (body, ty) = if let Some(b) = lower.strip_suffix("f16") {
+            if !self.types.half {
+                return err(
+                    t.loc,
+                    format!("invalid suffix 'f16' on floating constant '{text}': no _Float16 on this target"),
+                );
+            }
+            (b, HALF)
+        } else if let Some(b) = lower.strip_suffix('f') {
             (b, Type::Float)
         } else if let Some(b) = lower.strip_suffix('l') {
             (b, Type::Double(true))
@@ -1481,6 +1540,12 @@ impl Parser {
                 return err(t.loc, format!("invalid floating constant '{text}'"));
             };
             return Ok(mk(ExprKind::Quad(q), ty, t.loc));
+        }
+        if ty == HALF {
+            let Some(bits) = quad::parse(body, quad::HALF) else {
+                return err(t.loc, format!("invalid floating constant '{text}'"));
+            };
+            return Ok(mk(ExprKind::Float(half::to_f64(bits as u16)), ty, t.loc));
         }
         // Rounded once to the type: a hexadecimal one exactly, denormal
         // numbers too.
@@ -1668,7 +1733,11 @@ impl Parser {
                         if let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types)) {
                             return err(loc, format!("va_arg of {what} is not supported"));
                         }
-                        let e = mk(ExprKind::VaArg(bx(ap)), ty, loc);
+                        let e = if ty == HALF && self.types.half_varargs_double {
+                            self.cast(mk(ExprKind::VaArg(bx(ap)), DOUBLE, loc), &HALF)
+                        } else {
+                            mk(ExprKind::VaArg(bx(ap)), ty, loc)
+                        };
                         self.with_sizes(mark, e)
                     }
                 };
@@ -1797,7 +1866,11 @@ impl Parser {
             | "__builtin_inff"
             | "__builtin_huge_vall"
             | "__builtin_infl"
+            | "__builtin_inff16"
+            | "__builtin_huge_valf16"
             | "__builtin_nan"
+            | "__builtin_nanf16"
+            | "__builtin_nansf16"
             | "__builtin_nanf"
             | "__builtin_nanl"
             | "__builtin_nans"
@@ -1819,9 +1892,15 @@ impl Parser {
                 // as `__builtin_nan`; their names end in `f` and `l` too.
                 let ty = match name {
                     "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" | "__builtin_nans" => DOUBLE,
+                    _ if name.ends_with("f16") && self.types.half => HALF,
+                    _ if name.ends_with("f16") => return err(loc, "no _Float16 on this target"),
                     _ if name.ends_with('f') => Type::Float,
                     _ => Type::Double(true),
                 };
+                if name == "__builtin_nansf16" {
+                    // As `__builtin_nansf`, which is not there either.
+                    return err(loc, "a signaling NaN of type _Float16 is not supported");
+                }
                 if !name.contains("nan") {
                     return Ok(mk(ExprKind::Float(f64::INFINITY), ty, loc));
                 }
@@ -1838,7 +1917,9 @@ impl Parser {
                     let v = f64::from_bits(quad::signaling_nan(payload, quad::DOUBLE) as u64);
                     return Ok(mk(ExprKind::Float(v), ty, loc));
                 }
-                let v = if ty == Type::Float {
+                let v = if ty.is_half() {
+                    half::to_f64(0x7e00 | (payload as u16 & 0x1ff))
+                } else if ty == Type::Float {
                     f64::from(f32::from_bits(0x7fc0_0000 | (payload as u32 & 0x3f_ffff)))
                 } else {
                     f64::from_bits(0x7ff8_0000_0000_0000 | (payload as u64 & 0x7_ffff_ffff_ffff))
@@ -1978,6 +2059,7 @@ impl Parser {
             "fabs" => found = Some((Builtin::Fabs, vec![DOUBLE], DOUBLE)),
             "fabsl" => found = Some((Builtin::Fabs, vec![Type::Double(true)], Type::Double(true))),
             "fabsf" => found = Some((Builtin::Fabs, vec![Type::Float], Type::Float)),
+            "fabsf16" if self.types.half => found = Some((Builtin::Fabs, vec![HALF], HALF)),
             _ => {}
         }
         if let Some((op, params, ret)) = found {
@@ -2056,7 +2138,13 @@ impl Parser {
                 classes.push(self.assign_conv(a, &INT, "argument passing")?);
             }
         }
-        let mut ty = args.iter().fold(Type::Float, |t, a| common(&t, &a.ty));
+        // Those of `_Float16` alone tell its classes; any other is a `float` at
+        // least.
+        let half = args.iter().all(|a| a.ty.is_half());
+        let mut ty = args.iter().fold(if half { HALF } else { Type::Float }, |t, a| common(&t, &a.ty));
+        if quiet.is_some() || matches!(op, Builtin::LessGreater | Builtin::Unordered) {
+            ty = common(&ty, &Type::Float);
+        }
         ty = match base {
             "signbitf" => Type::Float,
             "signbitl" => Type::Double(true),

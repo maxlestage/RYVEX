@@ -73,7 +73,7 @@ impl Parser {
         if !a.ty.is_number() || !b.ty.is_number() {
             return None;
         }
-        let ty = common_complex(&a.ty, &b.ty);
+        let ty = common_complex(&a.ty, &b.ty)?;
         let rty = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => ty.clone(),
             BinOp::Eq | BinOp::Ne => INT,
@@ -91,7 +91,9 @@ impl Parser {
         if !arithmetic || !ty.is_number() || !rhs.ty.is_number() {
             return err(loc, "invalid operands of an assignment of a _Complex number");
         }
-        let comp = common_complex(&ty, &rhs.ty);
+        let Some(comp) = common_complex(&ty, &rhs.ty) else {
+            return err(loc, "_Complex _Float16 is not supported");
+        };
         self.needs_functions(op, ty.is_complex(), rhs.ty.is_complex(), &comp);
         let rhs = self.complex_operand(rhs, &comp);
         Ok(Self::updated(op, lhs, rhs, (comp, 0), false, loc))

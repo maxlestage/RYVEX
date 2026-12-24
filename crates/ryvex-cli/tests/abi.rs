@@ -571,6 +571,51 @@ fn ryvex_c_and_clang_agree_on_vectors() {
     }
 }
 
+/// `_Float16`: the low part of a float register, or two bytes of memory.
+const HALVES: &str = "struct h { _Float16 a; }; struct h3 { _Float16 a[3]; }; struct hf { _Float16 a; float b; }; \
+                      struct h7 { _Float16 a[7]; }; struct ih { int i; _Float16 a; };
+                      _Float16 f(_Float16, struct h, struct h3, int, struct hf, _Float16, struct h7, struct ih, _Float16);";
+
+#[test]
+fn floats_of_16_bits() {
+    has(
+        &explained("x86_64", HALVES, &[]),
+        &[
+            "p1      _Float16   2 bytes, align 2   floating point: xmm0",
+            "aggregate in registers: bytes 0-5 in xmm2",
+            "aggregate in registers: bytes 0-7 in xmm5, bytes 8-13 in xmm6",
+            "result  _Float16   2 bytes, align 2   floating point: xmm0",
+        ],
+    );
+    // The members of a homogeneous aggregate, one in each register.
+    has(
+        &explained("aarch64", HALVES, &[]),
+        &["homogeneous float aggregate in registers: bytes 0-1 in s2, bytes 2-3 in s3, bytes 4-5 in s4"],
+    );
+    // i686 returns it in a register of SSE, not in that of x87.
+    has(
+        &explained("i686", HALVES, &[]),
+        &["6 bytes at stack+8", "result  _Float16   2 bytes, align 2   floating point: xmm0"],
+    );
+    has(&explained("riscv64", HALVES, &[]), &["floating point: fa0", "bytes 0-3 in fa2, bytes 4-7 in fa3"]);
+    let (_, err, code) = abi(&["--target", "mips64", "-e", "_Float16 f(void);"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("_Float16"), "{err}");
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_floats_of_16_bits() {
+    let result = "struct hf { _Float16 a; float b; }; struct hf f(struct hf, _Float16, _Float16);";
+    for target in ["x86_64", "i686", "aarch64", "riscv64", "riscv32", "armv7", "loongarch64", "x86_64-windows"] {
+        for source in [HALVES, result] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+        }
+    }
+}
+
 #[test]
 fn what_is_refused() {
     let (_, err, code) = abi(&["--target", "i686", "-e", "__int128 f(__int128 a);"]);

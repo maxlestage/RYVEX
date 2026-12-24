@@ -119,6 +119,40 @@ void f(const int par) { ";
     }
 }
 
+/// The errors on `_Float16`: the targets where clang has none, and what
+/// RYVEX leaves out of it.
+#[test]
+fn floats_of_16_bits() {
+    let on = |arch| Options::new(arch, Level::O0);
+    for arch in [Arch::Ppc64le, Arch::Mips64, Arch::Sparc64, Arch::S390x] {
+        check_as(on(arch), "_Float16 a;\n", 1, 1, "_Float16 is not supported on this target");
+        check_as(on(arch), "float a = 1.0f16;\n", 1, 11, "invalid suffix 'f16' on floating constant '1.0f16'");
+        ryvex_c::compile_str("t.c", "#ifdef __FLT16_MANT_DIG__\n#error\n#endif\n", &on(arch)).unwrap();
+    }
+    for arch in [Arch::Aarch64, Arch::Armv7] {
+        ryvex_c::compile_str("t.c", "__fp16 a = 1.5f16; _Float16 b = 0.1;\n", &on(arch)).unwrap();
+        check_as(on(arch), "extern _Float16 a; extern __fp16 a;\n", 1, 34, "conflicting types for 'a'");
+    }
+    check("__fp16 a;\n", 1, 1, "__fp16 is not supported on this target");
+    let head = "_Float16 h; int *p; _Complex int c;\n";
+    for (line, col, message) in [
+        ("_Float16 _Complex z;", 1, "_Complex _Float16 is not supported"),
+        ("typedef _Float16 v __attribute__((vector_size(8)));", 35, "vector_size on '_Float16'"),
+        ("long _Float16 z;", 1, "invalid combination of type specifiers"),
+        ("struct s { _Float16 a : 3; };", 25, "a bit-field must have an integer type"),
+        ("int f(void) { return h % 2; }", 24, "invalid operands to '%' ('_Float16' and 'int')"),
+        ("int f(void) { return h << 2; }", 24, "invalid operands to '<<' ('_Float16' and 'int')"),
+        ("int f(void) { return ~h; }", 22, "invalid operand to unary '~'"),
+        ("int f(void) { return p[h]; }", 23, "invalid operands to '+' ('int *' and '_Float16')"),
+        ("int f(void) { return !(c + h); }", 26, "invalid operands to '+' ('_Complex int' and '_Float16')"),
+        ("void *f(void) { return (void *)h; }", 24, "cannot cast '_Float16' to 'void *'"),
+        ("int f(void) { return __builtin_nansf16(\"\") > 1; }", 22, "a signaling NaN of type _Float16"),
+        ("float x = 1.0f17;", 11, "invalid floating constant '1.0f17'"),
+    ] {
+        check(&format!("{head}{line}\n"), 2, col, message);
+    }
+}
+
 /// The errors on `_Complex` numbers: what has no meaning for them, as with
 /// GCC and clang, and what RYVEX does not have.
 #[test]

@@ -245,6 +245,37 @@ impl Parser {
         })
     }
 
+    /// Those of `<math.h>` on `_Float16`, `__builtin_sqrtf16` and the others
+    /// clang has: the function on `float`, whose result is rounded. The one
+    /// that rounds once what it computes with two operations is done in
+    /// `double`, where the product is exact and enough of the sum is kept.
+    /// Their type is `_Float16`, as GCC has them; clang 21 has `__fp16`.
+    fn half_builtin(&mut self, base: &str, loc: Loc) -> Result<Option<Expr>> {
+        const NAMES: &str = "acos asin atan cos cosh exp exp10 exp2 log log10 log2 sin sinh sqrt tan tanh ceil floor \
+                             rint round roundeven trunc atan2 copysign fmax fmaximum_num fmin fminimum_num fmod pow \
+                             ldexp frexp fma";
+        let known = |n: &&str| self.types.half && NAMES.split_whitespace().any(|k| k == *n);
+        let Some(base) = base.strip_suffix("f16").filter(known) else { return Ok(None) };
+        let f = self.library_function(&format!("{base}f"), loc).expect("a function of the library");
+        let on = f.ty.func().cloned().expect("a function");
+        if !self.is("(") {
+            return err(loc, "builtin functions must be directly called");
+        }
+        let mut args = self.some_arguments(base, on.params.len(), on.params.len(), loc)?;
+        for (a, to) in args.iter_mut().zip(&on.params) {
+            let own = if *to == Type::Float { HALF } else { to.clone() };
+            *a = self.cast(self.assign_conv(a.clone(), &own, "argument passing")?, to);
+        }
+        let r = if base == "fma" {
+            let wide: Vec<Expr> = args.iter().map(|a| self.cast(a.clone(), &DOUBLE)).collect();
+            let [a, b, c] = wide.try_into().expect("three of them");
+            self.binary_expr("+", self.binary_expr("*", a, b, loc)?, c, loc)?
+        } else {
+            self.finish_call(self.rvalue(f), on, args, loc)?
+        };
+        Ok(Some(self.cast(r, &HALF)))
+    }
+
     /// The other builtins of this module; `None` for other names.
     pub(super) fn other_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
         let Some(base) = name.strip_prefix("__builtin_") else { return Ok(None) };
@@ -252,6 +283,9 @@ impl Parser {
             return Ok(Some(e));
         }
         if let Some(e) = self.complex_builtin(base, loc)? {
+            return Ok(Some(e));
+        }
+        if let Some(e) = self.half_builtin(base, loc)? {
             return Ok(Some(e));
         }
         let nothing = |p: &Parser| p.cast(Expr::int(0, INT, loc), &Type::Void);

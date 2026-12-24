@@ -47,6 +47,7 @@
 //! array, of what a pointer points to. Its values are those of the type
 //! inside.
 
+use ryvex_codegen::Arch;
 use std::rc::Rc;
 
 /// The integer types, by rank.
@@ -131,6 +132,10 @@ pub enum Type {
     /// for `char`, which is neither `signed char` nor `unsigned char`, or 0.
     /// A value computed by an operator has 0 ([`promote`]).
     Int(IntKind, bool, u32),
+    /// A float of 16 bits, whose value is its bits in an `i16` of the IR:
+    /// `_Float16`, or with `true` `__fp16`, a type of storage, a `float` in
+    /// every operation.
+    Half(bool),
     Float,
     /// `double`, and `long double` (with `true`): the same representation,
     /// or binary128 where [`Types::quad`] says so.
@@ -434,6 +439,7 @@ pub const LONG: Type = Type::int(IntKind::Long, true);
 pub const ULONG: Type = Type::int(IntKind::Long, false);
 pub const BOOL: Type = Type::int(IntKind::Bool, false);
 pub const DOUBLE: Type = Type::Double(false);
+pub const HALF: Type = Type::Half(false);
 
 /// The types of the parts of the `_Complex` types: the floating types, as C
 /// has them, and the integers, as GNU C does.
@@ -501,7 +507,7 @@ impl Type {
             (Type::Const(a), b) if !exact => a.equal(b, exact),
             (a, Type::Const(b)) if !exact => a.equal(b, exact),
             (Type::Int(a, s, e), Type::Int(b, t, f)) => a == b && s == t && (!exact || e == f),
-            (Type::Double(a), Type::Double(b)) => a == b,
+            (Type::Double(a), Type::Double(b)) | (Type::Half(a), Type::Half(b)) => a == b,
             (Type::Ptr(a), Type::Ptr(b))
             | (Type::Volatile(a), Type::Volatile(b))
             | (Type::Atomic(a), Type::Atomic(b)) => a.equal(b, exact),
@@ -620,7 +626,12 @@ impl Type {
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::Float | Type::Double(_))
+        matches!(self, Type::Half(_) | Type::Float | Type::Double(_))
+    }
+
+    /// A float of 16 bits, `_Float16` or `__fp16`.
+    pub fn is_half(&self) -> bool {
+        matches!(self, Type::Half(_))
     }
 
     pub fn is_arith(&self) -> bool {
@@ -835,6 +846,19 @@ pub struct Types {
     /// the high one; the bits above are padding, which nothing reads. 16
     /// bytes aligned to 16, or 12 aligned to 4 on i686.
     pub x87: bool,
+    /// The target has `_Float16` ([`has_half`]).
+    pub half: bool,
+    /// The target has `__fp16`, a type of storage: ARM.
+    pub fp16: bool,
+    /// The operations on `_Float16` within an expression are done in
+    /// `float`, and what is assigned, cast, passed or compared alone is
+    /// rounded to 16 bits, as clang has it on every target but AArch64, where
+    /// each operation is rounded.
+    pub half_excess: bool,
+    /// macOS on Apple Silicon: a `_Float16` among variable arguments is a
+    /// `double`, which `va_arg` rounds again; it is passed as it is
+    /// elsewhere.
+    pub half_varargs_double: bool,
     /// x86-64 System V on macOS and FreeBSD: a vector of one `long long`
     /// crosses calls as that integer, alone or in an aggregate, where Linux
     /// and Android have it in a register of SSE (as clang has them).
@@ -872,6 +896,14 @@ pub struct Types {
     /// another module, one it does not may be absent, its address null.
     /// [`crate::consteval`] does not take their addresses as true.
     pub weak: std::collections::HashSet<std::rc::Rc<str>>,
+}
+
+/// Whether an architecture has `_Float16`: clang refuses it on the others, but
+/// s390x, which holds one at the top of a register of floats and which RYVEX
+/// leaves out.
+pub fn has_half(arch: Arch) -> bool {
+    use Arch::*;
+    matches!(arch, X86_64 | I686 | Aarch64 | Armv7 | Riscv64 | Riscv32 | Loongarch64)
 }
 
 impl Types {
@@ -956,6 +988,7 @@ impl Types {
                 IntKind::Int128 => 16,
                 IntKind::BitInt(n) => (*n as u64).div_ceil(8).next_power_of_two(),
             },
+            Type::Half(_) => 2,
             Type::Float => 4,
             Type::Double(true) if self.x87 && self.ilp32 => 12,
             Type::Double(true) if self.quad => 16,
@@ -1401,6 +1434,8 @@ impl Types {
                 };
                 if *s { base.into() } else { format!("unsigned {base}") }
             }
+            Type::Half(false) => "_Float16".into(),
+            Type::Half(true) => "__fp16".into(),
             Type::Float => "float".into(),
             Type::Double(false) => "double".into(),
             Type::Double(true) => "long double".into(),
@@ -1542,8 +1577,9 @@ pub fn promote(t: &Type) -> Type {
 /// The type of an operation on two numbers of which one at least is
 /// `_Complex`: the parts have the common type of the parts of both, where
 /// clang does not promote the parts of a `_Complex` integer, but the
-/// other operand when it is a real one.
-pub fn common_complex(a: &Type, b: &Type) -> Type {
+/// other operand when it is a real one. None for a `_Complex` integer and a
+/// `_Float16`, whose type is a `_Complex _Float16`.
+pub fn common_complex(a: &Type, b: &Type) -> Option<Type> {
     let part = |t: &Type| t.complex_part().cloned().unwrap_or_else(|| promote(t));
     let (pa, pb) = (part(a), part(b));
     let common = match (&pa, &pb) {
@@ -1559,7 +1595,7 @@ pub fn common_complex(a: &Type, b: &Type) -> Type {
         }
         _ => pa,
     };
-    Type::complex(&common).unwrap_or_else(|| a.clone())
+    Type::complex(&common)
 }
 
 /// The common type of the usual arithmetic conversions.
@@ -1568,6 +1604,9 @@ pub fn common(a: &Type, b: &Type) -> Type {
         (Type::Double(x), Type::Double(y)) => Type::Double(*x || *y),
         (Type::Double(x), _) | (_, Type::Double(x)) => Type::Double(*x),
         (Type::Float, _) | (_, Type::Float) => Type::Float,
+        // `__fp16` is a `float` in every operation.
+        (Type::Half(true), _) | (_, Type::Half(true)) => Type::Float,
+        (Type::Half(false), _) | (_, Type::Half(false)) => HALF,
         _ => {
             let (a, b) = (promote(a), promote(b));
             let (Type::Int(ka, sa, _), Type::Int(kb, sb, _)) = (&a, &b) else { return a };

@@ -75,6 +75,8 @@ impl Writer<'_> {
                 if *signed { name.into() } else { format!("unsigned {name}") }
             }
             Type::Float => "float".into(),
+            Type::Half(true) => "__fp16".into(),
+            Type::Half(false) => "_Float16".into(),
             // `long double` is the `double` of ryvex-c but on the targets
             // where it is the binary128 of IEEE 754.
             Type::Double(true) if self.types.quad => "long double".into(),
@@ -270,7 +272,7 @@ impl Writer<'_> {
                     out.push(Leaf { path: format!("{path}[{i}]"), ty: (**e).clone(), width: None });
                 }
             }
-            Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_) => {
+            Type::Int(..) | Type::Half(_) | Type::Float | Type::Double(_) | Type::Ptr(_) => {
                 out.push(Leaf { path: path.to_string(), ty: t.clone(), width: None })
             }
             _ => {}
@@ -320,6 +322,8 @@ impl Writer<'_> {
                     format!("{v:#x}U{suffix}")
                 }
             }
+            // Exact up to 1024 values.
+            Type::Half(_) => format!("{:?}", ((k % 1024) as f64 + 1.0) * if k % 2 == 1 { -1.25 } else { 1.25 }),
             Type::Float => format!("{:?}f", (k as f64 + 1.0) * if k % 2 == 1 { -1.25 } else { 1.25 }),
             Type::Double(long) => {
                 let suffix = if *long && self.types.quad { "L" } else { "" };
@@ -330,10 +334,10 @@ impl Writer<'_> {
     }
 }
 
-/// Whether two values of 16 bytes differ, byte by byte.
-const ABI_DIFFERS: &str = "\nstatic int abi_differs(const void *a, const void *b) {
+/// Whether two values of `n` bytes differ, byte by byte.
+const ABI_DIFFERS: &str = "\nstatic int abi_differs(const void *a, const void *b, int n) {
     const unsigned char *x = a, *y = b;
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < n; i++)
         if (x[i] != y[i]) return 1;
     return 0;
 }
@@ -348,23 +352,24 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     let all: Vec<&Type> = sig.params.iter().chain(&sig.extra).collect();
     let returns = !sig.ret.is_void();
     let mut k = 0u64;
-    // The values of each argument and of the result: (path, value, whether
-    // it is a `long double` of 128 bits, not that of x87).
-    let mut values = |t: &Type, name: &str| -> Vec<(String, String, bool)> {
+    // The values of each argument and of the result: (path, value, and its
+    // type where it is compared byte by byte).
+    let bytes = |t: &Type| (types.is_quad(t) && !types.x87 || t.is_half()).then(|| w.declare(t, ""));
+    let mut values = |t: &Type, name: &str| -> Vec<(String, String, Option<String>)> {
         let mut leaves = vec![];
         w.leaves(t, name, &mut leaves);
         leaves
             .iter()
             .map(|l| {
                 k += 1;
-                (l.path.clone(), w.value(l, k), types.is_quad(&l.ty) && !types.x87)
+                (l.path.clone(), w.value(l, k), bytes(&l.ty))
             })
             .collect()
     };
-    let args: Vec<Vec<(String, String, bool)>> =
+    let args: Vec<Vec<(String, String, Option<String>)>> =
         all.iter().enumerate().map(|(i, t)| values(t, &format!("a{}", i + 1))).collect();
     let result = values(&sig.ret, "r");
-    let any_quad = args.iter().chain([&result]).flatten().any(|v| v.2);
+    let any_bytes = args.iter().chain([&result]).flatten().any(|v| v.2.is_some());
     let params: Vec<String> =
         sig.params.iter().enumerate().map(|(i, t)| w.declare(t, &format!("a{}", i + 1))).collect();
     let mut list = params.clone();
@@ -374,23 +379,23 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
         list.push("void".into());
     }
     let head = w.declare(&sig.ret, &format!("abi_callee({})", list.join(", ")));
-    // A `long double` of 128 bits is compared byte by byte: its comparison
-    // is a function of the compiler's library, which the programs of the
-    // check are not linked with.
+    // A `long double` of 128 bits and a float of 16 bits are compared byte
+    // by byte: their comparisons call functions of the compiler's library,
+    // which the programs of the check are not linked with.
     // That of x87 is compared with `!=`, which the machine does.
-    let compare = |text: &mut String, values: &[(String, String, bool)], index: usize| {
-        for (path, value, quad) in values {
-            if *quad {
+    let compare = |text: &mut String, values: &[(String, String, Option<String>)], index: usize| {
+        for (path, value, bytes) in values {
+            if let Some(name) = bytes {
                 let _ = writeln!(
                     text,
-                    "    {{ long double abi_v = {value}; if (abi_differs(&{path}, &abi_v)) abi_seen({index}); }}"
+                    "    {{ {name} abi_v = {value}; if (abi_differs(&{path}, &abi_v, sizeof abi_v)) abi_seen({index}); }}"
                 );
             } else {
                 let _ = writeln!(text, "    if ({path} != {value}) abi_seen({index});");
             }
         }
     };
-    let set = |text: &mut String, values: &[(String, String, bool)]| {
+    let set = |text: &mut String, values: &[(String, String, Option<String>)]| {
         for (path, value, _) in values {
             let _ = writeln!(text, "    {path} = {value};");
         }
@@ -402,7 +407,7 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     }
     callee += &declarations;
     callee += "void abi_seen(int which);\n";
-    callee += if any_quad { ABI_DIFFERS } else { "\n" };
+    callee += if any_bytes { ABI_DIFFERS } else { "\n" };
     let _ = writeln!(callee, "{head} {{");
     if sig.variadic && !sig.extra.is_empty() {
         let _ = writeln!(callee, "    va_list ap;\n    va_start(ap, a{});", sig.params.len());
@@ -425,7 +430,7 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     let mut caller =
         String::from("/* The caller of a check of `ryvex abi`: main returns the arguments that differ. */\n");
     caller += &declarations;
-    if any_quad {
+    if any_bytes {
         caller += ABI_DIFFERS;
     }
     let _ = writeln!(caller, "{head};\n");

@@ -71,6 +71,7 @@
 mod asm;
 mod atomic;
 mod complex;
+mod half;
 mod neon;
 mod simd;
 
@@ -233,6 +234,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     let mut extra = vec![];
     let mut accesses: Vec<Access> = vec![];
     let mut helpers: Vec<Helper> = vec![];
+    // Those of the floats of 16 bits, and whether a function that reads the
+    // environment of floats calls one.
+    let (mut half_helpers, mut half_strict) = (vec![], false);
     // Those that functions that read the environment of floats call: they
     // compute in it too.
     let mut strict: Vec<Helper> = vec![];
@@ -249,6 +253,12 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         for a in fg.accesses {
             if !accesses.contains(&a) {
                 accesses.push(a);
+            }
+        }
+        half_strict |= f.strict_float && !fg.half_helpers.is_empty();
+        for h in fg.half_helpers {
+            if !half_helpers.contains(&h) {
+                half_helpers.push(h);
             }
         }
         for h in fg.helpers.iter().flat_map(|h| std::iter::once(h).chain(h.calls())) {
@@ -293,6 +303,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         f.strict_float = strict.contains(h);
         f
     }));
+    module.functions.extend(half_helpers.iter().map(|h| h.function(half_strict)));
     if !unit.targets.is_empty() {
         // Those of every function said, so that the optimizer can compare
         // them where it inlines one in another.
@@ -519,11 +530,8 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             bytes[off..off + n].copy_from_slice(&int_bytes(q, n, big));
                         }
                         Const::Float(f) => {
-                            if e.ty == Type::Float {
-                                bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u128, 4, big));
-                            } else {
-                                bytes[off..off + 8].copy_from_slice(&int_bytes(f.to_bits() as u128, 8, big));
-                            }
+                            let (v, _) = consteval::float_bits(f, &e.ty);
+                            bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big));
                         }
                         Const::Addr(sym, addend) => {
                             if unit.thread_locals.contains(&sym) {
@@ -789,6 +797,8 @@ struct FnGen<'a> {
     misaligned_bases: HashMap<Value, u64>,
     /// The functions for `__int128` it calls.
     helpers: Vec<Helper>,
+    /// The functions of [`ryvex_codegen::half`] it calls.
+    half_helpers: Vec<ryvex_codegen::half::Helper>,
     /// The line of the statement being lowered, in the file of the
     /// function (0: none yet).
     line: u32,
@@ -944,6 +954,7 @@ impl<'a> FnGen<'a> {
             accesses: vec![],
             misaligned_bases: HashMap::new(),
             helpers: vec![],
+            half_helpers: vec![],
             line: 0,
             lines: Lines { parents: vec![0], ..Lines::default() },
             scope: 0,
@@ -1596,6 +1607,9 @@ impl<'a> FnGen<'a> {
         if to.is_void() || from == to {
             return v;
         }
+        if from.is_half() || to.is_half() {
+            return self.conv_half(v, from, to);
+        }
         let (ft, tt) = (self.ty(v), vt(to));
         if to.is_bool() {
             let c = if from.is_float() {
@@ -1797,6 +1811,7 @@ impl<'a> FnGen<'a> {
             (false, true) => {
                 let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
                 if from.is_float() {
+                    let x = if from.is_half() { self.widened_half(x, T::F64) } else { x };
                     let x = if self.def.strict_float { self.check_range(x, 128, to.is_signed()) } else { x };
                     let x = self.cast_ir(CastOp::FExt, x, T::F64);
                     let unsigned = self.iconst(T::I32, i64::from(!to.is_signed()));
@@ -1816,7 +1831,8 @@ impl<'a> FnGen<'a> {
                 if to.is_float() {
                     let unsigned = self.iconst(T::I32, i64::from(!from.is_signed()));
                     let (h, t) = if vt(to) == T::F32 { (Helper::ToF32, T::F32) } else { (Helper::ToF64, T::F64) };
-                    return Ok(RV::Val(self.call_helper(h, vec![p.lo, p.hi, unsigned], t)));
+                    let f = self.call_helper(h, vec![p.lo, p.hi, unsigned], t);
+                    return Ok(RV::Val(if to.is_half() { self.rounded_half(f) } else { f }));
                 }
                 let x = self.resize(p.lo, vt(to), false);
                 Ok(RV::Val(self.bitint(x, to)))
@@ -2126,15 +2142,20 @@ impl<'a> FnGen<'a> {
     }
 
     /// Whether a float is of a class: an `i8`.
-    fn float_is(&mut self, x: &RV, class: FloatClass, loc: Loc) -> Result<Value> {
+    fn float_is(&mut self, x: &RV, half: bool, class: FloatClass, loc: Loc) -> Result<Value> {
         let x = match *x {
             RV::Val(x) => x,
             RV::Wide(p) => return Ok(self.quad_is(p, class)),
             _ => return err(loc, "internal error: expected a scalar value"),
         };
         let t = self.ty(x);
-        // The least normal number of the type.
-        let least = if t == T::F32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
+        // The least normal number of the type; that of `_Float16`, whose value
+        // is in a `float`, is 2^-14.
+        let least = match t {
+            _ if half => 2f64.powi(-14),
+            T::F32 => f32::MIN_POSITIVE as f64,
+            _ => f64::MIN_POSITIVE,
+        };
         Ok(match class {
             FloatClass::Nan => self.fcmp(FCond::Ne, x, x),
             FloatClass::Infinite | FloatClass::Finite => {
@@ -2175,13 +2196,20 @@ impl<'a> FnGen<'a> {
     /// an `int`.
     fn classify(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
         let mut vals = vec![];
+        let half = args[0].ty.is_half();
         for a in args {
             vals.push(if self.types.is_quad(&a.ty) { RV::Wide(self.wide(a)?) } else { RV::Val(self.rval(a)?) });
         }
+        if half {
+            for (v, a) in vals.iter_mut().zip(args).filter(|(_, a)| a.ty.is_half()) {
+                let RV::Val(x) = *v else { return err(a.loc, "internal error: expected a scalar value") };
+                *v = RV::Val(self.widened_half(x, T::F32));
+            }
+        }
         let c = match op {
             Builtin::Unordered => {
-                let a = self.float_is(&vals[0], FloatClass::Nan, loc)?;
-                let b = self.float_is(&vals[1], FloatClass::Nan, loc)?;
+                let a = self.float_is(&vals[0], half, FloatClass::Nan, loc)?;
+                let b = self.float_is(&vals[1], half, FloatClass::Nan, loc)?;
                 self.bin(IrBin::Or, a, b)
             }
             Builtin::LessGreater => {
@@ -2201,10 +2229,10 @@ impl<'a> FnGen<'a> {
                 };
                 self.bin(IrBin::Or, below, above)
             }
-            Builtin::Is(class) => self.float_is(&vals[0], class, loc)?,
+            Builtin::Is(class) => self.float_is(&vals[0], half, class, loc)?,
             Builtin::IsInfSign => {
-                let inf = self.float_is(&vals[0], FloatClass::Infinite, loc)?;
-                let neg = self.float_is(&vals[0], FloatClass::Negative, loc)?;
+                let inf = self.float_is(&vals[0], half, FloatClass::Infinite, loc)?;
+                let neg = self.float_is(&vals[0], half, FloatClass::Negative, loc)?;
                 let (one, minus, zero) = (self.iconst(T::I32, 1), self.iconst(T::I32, -1), self.iconst(T::I32, 0));
                 let sign = self.select(neg, minus, one);
                 return Ok(self.select(inf, sign, zero));
@@ -2223,7 +2251,7 @@ impl<'a> FnGen<'a> {
                     (FloatClass::Infinite, inf),
                     (FloatClass::Nan, nan),
                 ] {
-                    let c = self.float_is(&vals[0], class, loc)?;
+                    let c = self.float_is(&vals[0], half, class, loc)?;
                     out = self.select(c, v, out);
                 }
                 return Ok(out);
@@ -2238,6 +2266,18 @@ impl<'a> FnGen<'a> {
         let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
         if fq && tq {
             return Ok(RV::Wide(self.as_wide(v, from, loc)?));
+        }
+        // A float of 16 bits is a `double`; and one is made of a `double` that
+        // keeps on which side of every middle the value is.
+        if from.is_half() {
+            let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
+            let x = self.widened_half(x, T::F64);
+            return self.convert_quad(RV::Val(x), &Type::Double(false), to, loc);
+        }
+        if to.is_half() {
+            let p = self.as_wide(v, from, loc)?;
+            let x = self.quad_to_odd(p);
+            return Ok(RV::Val(self.rounded_half(x)));
         }
         if self.types.x87 {
             return self.convert_x87(v, from, to, loc);
@@ -2650,7 +2690,7 @@ impl<'a> FnGen<'a> {
                     }
                     Class::Pieces(ps) => {
                         for (_, off) in ps {
-                            self.store_piece(incoming[k], slot, at + *off as i64, 0);
+                            self.store_member(incoming[k], &lty, slot, at, *off);
                             k += 1;
                         }
                     }
@@ -2758,6 +2798,7 @@ impl<'a> FnGen<'a> {
         let want = vt(ty);
         match self.ty(v) {
             t if t == want => v,
+            _ if ty.is_half() => self.half_received(v),
             T::I64 if want == T::Ptr => self.cast_ir(CastOp::Bitcast, v, T::Ptr),
             T::F64 if want == T::F32 => {
                 let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
@@ -2865,7 +2906,7 @@ impl<'a> FnGen<'a> {
                     if let Some(places) = places {
                         for (&(t, off), s) in ps.iter().zip(places) {
                             let v = self.received(incoming, s, t, def.loc)?;
-                            self.store_piece(v, slot, off as i64, 0);
+                            self.store_member(v, &lty, slot, 0, off);
                         }
                     } else {
                         self.locals[local] = self.received_whole(incoming, &mut slots, &lty, def.loc)?;
@@ -3348,12 +3389,20 @@ impl<'a> FnGen<'a> {
                 let v = self.widen_arg(v, &e.ty, t);
                 self.term(Term::Ret(Some(v)));
             }
+            // In xmm0 ([`abi::HALF_IN_XMM0`]).
+            Class::Pieces(_) if e.ty.is_half() => {
+                let v = self.rval(e)?;
+                let v = self.half_register(v, T::F32);
+                let none = self.iconst(T::I32, 0);
+                self.push(Inst::RetExtra(1, v), None);
+                self.term(Term::Ret(Some(none)));
+            }
             Class::Pieces(ps) => {
                 let src = self.mem(e)?;
                 let size = self.size(&e.ty);
                 let tmp = self.slot(size.next_multiple_of(8), pieces_align(&ps));
                 self.copy_typed(tmp, src, &e.ty);
-                let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load_piece(t, tmp, off as i64, 0)).collect();
+                let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load_member(t, &e.ty, tmp, off, 0)).collect();
                 for (i, &v) in vals.iter().enumerate().skip(1) {
                     self.push(Inst::RetExtra(i as u32, v), None);
                 }
@@ -3387,6 +3436,9 @@ impl<'a> FnGen<'a> {
         let have = self.ty(v);
         if have == want {
             return v;
+        }
+        if ty.is_half() {
+            return self.half_register(v, want);
         }
         if have.is_float() || want.is_float() {
             // A float as its bits (ARMv7: on the stack, and in the base
@@ -3656,7 +3708,7 @@ impl<'a> FnGen<'a> {
                     int128::nonzero(self, p)
                 } else {
                     let v = self.rval(e)?;
-                    self.truth(v)
+                    if e.ty.is_half() { self.half_nonzero(v) } else { self.truth(v) }
                 };
                 self.term(Term::Br(c, t, f));
                 Ok(())
@@ -3806,6 +3858,8 @@ impl<'a> FnGen<'a> {
             Type::Int(IntKind::Short, _, _) => Scalar::I16,
             Type::Int(IntKind::Int | IntKind::Long32, _, _) => Scalar::I32,
             Type::Int(IntKind::Long | IntKind::LongLong, _, _) => Scalar::I64,
+            // Of one's own bits alone.
+            Type::Half(_) => return TypeTag::NONE,
             Type::Float => Scalar::F32,
             Type::Double(false) => Scalar::F64,
             Type::Ptr(_) => Scalar::Ptr,
@@ -4633,6 +4687,10 @@ impl<'a> FnGen<'a> {
         let ty = &e.ty;
         Ok(match &e.kind {
             ExprKind::Int(v) => RV::Val(self.iconst(vt(ty), *v as i64)),
+            ExprKind::Float(f) if ty.is_half() => {
+                let bits = ryvex_codegen::half::from_f64(*f);
+                RV::Val(self.iconst(T::I16, bits.into()))
+            }
             ExprKind::Float(f) => RV::Val(self.fconst(vt(ty), *f)),
             ExprKind::Quad(_) => return err(e.loc, "internal error: a long double of 128 bits as a scalar"),
             // An element of a vector of the IR at a constant place: its
@@ -4707,7 +4765,7 @@ impl<'a> FnGen<'a> {
                         self.bitint(n, ty)
                     }
                     UnOp::LogNot => {
-                        let c = self.truth(v);
+                        let c = if x.ty.is_half() { self.half_nonzero(v) } else { self.truth(v) };
                         let one = self.iconst(T::I8, 1);
                         let n = self.bin(IrBin::Xor, c, one);
                         self.resize(n, T::I32, false)
@@ -4838,9 +4896,11 @@ impl<'a> FnGen<'a> {
                 let new = if ty.is_pointer() {
                     self.ptr_add_const(old, if *inc { *step as i64 } else { -(*step as i64) })
                 } else if ty.is_float() {
-                    let t = self.ty(old);
+                    let f = if ty.is_half() { self.widened_half(old, T::F32) } else { old };
+                    let t = self.ty(f);
                     let one = self.fconst(t, 1.0);
-                    self.bin(if *inc { IrBin::FAdd } else { IrBin::FSub }, old, one)
+                    let r = self.bin(if *inc { IrBin::FAdd } else { IrBin::FSub }, f, one);
+                    if ty.is_half() { self.rounded_half(r) } else { r }
                 } else {
                     let p = promote(ty);
                     let o = self.conv(old, ty, &p);
@@ -4982,6 +5042,8 @@ impl<'a> FnGen<'a> {
                 self.term(Term::Trap);
                 RV::None
             }
+            ExprKind::Builtin(Builtin::HalfIn, args) => RV::Val(self.half_operand(&args[0])?),
+            ExprKind::Builtin(Builtin::HalfOf, args) => RV::Val(self.half_result(&args[0])?),
             ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, e.loc)?),
             ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) | ExprKind::Complex(..) => {
                 return err(e.loc, "internal error: an operation not lowered");
@@ -5167,7 +5229,14 @@ impl<'a> FnGen<'a> {
                 Ok(RV::Val(wrote))
             }
             AtomicOp::Update { op, comp, scale, old } => {
-                let by = self.expr(&args[0])?;
+                let mut by = self.expr(&args[0])?;
+                // That of a `_Float16` is done in `float`, as the others.
+                let comp = if comp.is_half() {
+                    by = self.convert(by, comp, &Type::Float, loc)?;
+                    &Type::Float
+                } else {
+                    comp
+                };
                 let sum = matches!(op, UpdateOp::Arith(ast::BinOp::Add | ast::BinOp::Sub));
                 if sum && (of.is_pointer() || of.is_integer() && !of.is_bool() && comp.is_integer()) {
                     // Modulo the size of the object, whatever type the sum
@@ -5436,7 +5505,9 @@ impl<'a> FnGen<'a> {
                 two
             }
             Builtin::Fabs => self.fabs(x),
-            Builtin::ReturnAddress
+            Builtin::HalfIn
+            | Builtin::HalfOf
+            | Builtin::ReturnAddress
             | Builtin::FrameAddress
             | Builtin::Overflow(_)
             | Builtin::Unordered
@@ -5508,6 +5579,11 @@ impl<'a> FnGen<'a> {
     /// The absolute value of a float, its sign bit cleared.
     fn fabs(&mut self, x: Value) -> Value {
         let t = self.ty(x);
+        if t == T::I16 {
+            // The bits of a `_Float16`.
+            let m = self.iconst(t, 0x7fff);
+            return self.bin(IrBin::And, x, m);
+        }
         let it = if t == T::F32 { T::I32 } else { T::I64 };
         let i = self.cast_ir(CastOp::Bitcast, x, it);
         let m = self.iconst(it, (it.mask() >> 1) as i64);
@@ -5717,8 +5793,9 @@ impl<'a> FnGen<'a> {
         if off || e.ty != *ty {
             return None;
         }
+        let e = self.through_half(e);
         let (p, neg) = match &e.kind {
-            ExprKind::Unary(UnOp::Neg, p) => (&**p, true),
+            ExprKind::Unary(UnOp::Neg, p) => (self.through_half(p), true),
             _ => (e, false),
         };
         let ExprKind::Binary(ast::BinOp::Mul, x, y) = &p.kind else { return None };
@@ -6334,7 +6411,10 @@ impl<'a> FnGen<'a> {
                 let mut x = self.widen_arg(*x, t, *want);
                 if float_as_int && *want == T::F32 {
                     x = self.cast_ir(CastOp::Bitcast, x, T::I32);
-                    x = self.cast_ir(CastOp::Zext, x, T::I64);
+                    // One of 16 bits takes one word on the targets of 32.
+                    if !self.types.ilp32 {
+                        x = self.cast_ir(CastOp::Zext, x, T::I64);
+                    }
                 } else if float_as_int && want.is_float() {
                     x = self.cast_ir(CastOp::Bitcast, x, T::I64);
                 }
@@ -6352,7 +6432,7 @@ impl<'a> FnGen<'a> {
                     RV::Wide(_) | RV::None => return err(loc, "internal error: a structure argument"),
                 }
                 for &(pt, off) in ps {
-                    let mut x = self.load_piece(pt, tmp, off as i64, 0);
+                    let mut x = self.load_member(pt, t, tmp, off, 0);
                     if float_as_int && pt.is_float() {
                         x = self.cast_ir(CastOp::Bitcast, x, if pt == T::F32 { T::I32 } else { T::I64 });
                     }
@@ -6611,11 +6691,12 @@ impl<'a> FnGen<'a> {
                 }
             }
             Class::Scalar(_) => RV::Val(self.resize_param(results[0], ret_ty)),
+            Class::Pieces(_) if ret_ty.is_half() => RV::Val(self.half_received(results[1])),
             Class::Pieces(ps) => {
                 let size = self.size(ret_ty);
                 let tmp = self.slot(size.next_multiple_of(8), pieces_align(ps));
                 for (&(_, off), v) in ps.iter().zip(results) {
-                    self.store_piece(v, tmp, off as i64, 0);
+                    self.store_member(v, ret_ty, tmp, 0, off);
                 }
                 RV::Mem(tmp)
             }
@@ -6714,7 +6795,7 @@ impl<'a> FnGen<'a> {
                     };
                     if let Some(places) = places {
                         for ((pt, off), s) in ps.into_iter().zip(places) {
-                            let x = self.load_piece(pt, tmp, off as i64, 0);
+                            let x = self.load_member(pt, t, tmp, off, 0);
                             placed.push((x, s));
                         }
                     } else {
@@ -7349,6 +7430,7 @@ impl<'a> FnGen<'a> {
         let o64 = self.resize(offs, T::I64, true);
         let p = self.ptr_add(base, o64);
         for (k, &(t, off)) in pieces.iter().enumerate() {
+            let t = self.piece_in_memory(t, ty, off);
             let v = self.load(t, p, step * k as i64);
             self.store(v, whole, off as i64);
         }

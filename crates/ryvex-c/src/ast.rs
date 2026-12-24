@@ -228,6 +228,13 @@ pub enum Builtin {
     /// The absolute value of an integer (`abs`): of the lowest one, itself.
     Abs,
     Fabs,
+    /// The `float` an operation on `_Float16` was done in, rounded to one.
+    HalfOf,
+    /// A `_Float16` as the `float` it is in an operation: where the
+    /// operations of an expression keep what they compute beyond 16 bits
+    /// ([`crate::types::Types::half_excess`]), the operand of a
+    /// [`Builtin::HalfOf`] itself.
+    HalfIn,
     /// True when one of two floats is a NaN.
     Unordered,
     /// True when one of two floats is below the other (`islessgreater`).

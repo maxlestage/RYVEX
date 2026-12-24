@@ -150,6 +150,8 @@ impl FnGen<'_> {
                 _ => None,
             },
             Bank::Vector => match size {
+                // It is marked in the bits above there.
+                _ if ty.is_half() && matches!(self.conv, Conv::Lp64d | Conv::Ilp32d | Conv::La64) => None,
                 1 | 2 | 4 if whole => Some(T::F32),
                 4 if ty.is_vector() => Some(T::F32),
                 8 if whole || ty.is_vector() => Some(T::F64),
@@ -287,6 +289,11 @@ impl FnGen<'_> {
             return v;
         }
         match (from.is_float(), t.is_float()) {
+            // The two bytes of one narrower, its low half.
+            (true, false) if t.bytes() < from.bytes() => {
+                let v = self.cast_ir(CastOp::Bitcast, v, if from == T::F32 { T::I32 } else { T::I64 });
+                self.resize(v, t, false)
+            }
             (true, false) => self.cast_ir(CastOp::Bitcast, v, t),
             (false, true) => {
                 let int = if t == T::F32 { T::I32 } else { T::I64 };

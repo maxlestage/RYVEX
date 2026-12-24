@@ -243,7 +243,10 @@ impl Out {
             .iter()
             .zip(&places)
             .map(|((t, off), place)| {
-                let (start, end) = (u64::from(*off), (u64::from(*off) + u64::from(t.bytes())).min(size));
+                // A float of 16 bits is in the low half of an `f32`: its
+                // bytes stop where the next piece starts.
+                let next = pieces.iter().map(|p| p.1).filter(|next| next > off).min().map_or(size, u64::from);
+                let (start, end) = (u64::from(*off), (u64::from(*off) + u64::from(t.bytes())).min(size).min(next));
                 format!("bytes {start}-{} in {place}", end.max(start + 1) - 1)
             })
             .collect();
@@ -744,7 +747,7 @@ fn aggregate(t: &Type) -> &'static str {
 
 fn scalar_kind(t: &Type) -> String {
     match t {
-        Type::Float | Type::Double(_) => "floating point".into(),
+        Type::Half(_) | Type::Float | Type::Double(_) => "floating point".into(),
         Type::Ptr(_) => "pointer".into(),
         Type::Int(..) => "integer".into(),
         _ => "scalar".into(),
@@ -993,6 +996,8 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 Class::X87 => x87_result(&sig.ret, types),
                 Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec![fp.into()]),
                 Class::Scalar(T::I64) => Out::new(scalar_kind(&sig.ret), vec![wide.into()]),
+                // i686: the only float in a register of SSE.
+                Class::Pieces(_) if sig.ret.is_half() => Out::new(scalar_kind(&sig.ret), vec!["xmm0".into()]),
                 Class::Pieces(p) => {
                     let (mut f, mut r) = (0, 0);
                     let places = p

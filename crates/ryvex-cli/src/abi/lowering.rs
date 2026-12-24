@@ -551,6 +551,10 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
             if conv == Conv::I386 && t.is_record() && *c != Class::Ignore {
                 return Shape::StackCopy;
             }
+            // A word of the stack of the IR, a `half` of clang there.
+            if conv == Conv::I386 && t.is_half() {
+                return Shape::Values(vec![Kind::Float]);
+            }
             // The 80 bits of x87 are on the stack, whatever registers are
             // left.
             if types.is_x87(t) {
@@ -607,6 +611,8 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
         .collect();
     let result = match &mapped.ret {
         Class::Indirect => Shape::Memory,
+        // i686: in xmm0, the second value of the result.
+        _ if conv == Conv::I386 && sig.ret.is_half() => Shape::Values(vec![Kind::Float]),
         c => shape_of(c),
     };
     Some((params, result))

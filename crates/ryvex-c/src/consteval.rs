@@ -6,6 +6,7 @@
 use crate::ast::{BinOp, Builtin, Expr, ExprKind, FloatClass, UnOp};
 use crate::quad;
 use crate::types::{Type, Types};
+use ryvex_codegen::half;
 use std::rc::Rc;
 
 /// The value of a constant expression.
@@ -94,6 +95,26 @@ pub fn arith_float(op: BinOp, x: f64, y: f64, single: bool) -> Option<f64> {
     Some(if single { r as f32 as f64 } else { r })
 }
 
+/// A `double` rounded once to the type `to`, `_Float16`, `float` or
+/// `double`.
+pub fn rounded(f: f64, to: &Type) -> f64 {
+    match to {
+        Type::Half(_) => half::to_f64(half::from_f64(f)),
+        Type::Float => f as f32 as f64,
+        _ => f,
+    }
+}
+
+/// The bits of a constant of a type other than a `long double` of 80 or 128
+/// bits, and their format.
+pub fn float_bits(f: f64, ty: &Type) -> (u128, quad::Format) {
+    match ty {
+        Type::Half(_) => (half::from_f64(f).into(), quad::HALF),
+        Type::Float => ((f as f32).to_bits().into(), quad::SINGLE),
+        _ => (f.to_bits().into(), quad::DOUBLE),
+    }
+}
+
 pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
     let ld = types.ld_format();
@@ -102,7 +123,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
         ExprKind::Float(f) if types.is_quad(&e.ty) => {
             Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, types.ld_format())))
         }
-        ExprKind::Float(f) => Some(Const::Float(if e.ty == Type::Float { *f as f32 as f64 } else { *f })),
+        ExprKind::Float(f) => Some(Const::Float(rounded(*f, &e.ty))),
         ExprKind::Quad(q) => Some(Const::Quad(*q)),
         ExprKind::Cast(x) => cast(eval(x, types)?, &x.ty, &e.ty, types),
         ExprKind::Unary(op, x) => {
@@ -212,6 +233,11 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             }
         }
         ExprKind::Addr(x) | ExprKind::Decay(x) => address(x, types),
+        // Rounded after each operation, whatever the target computes beyond.
+        ExprKind::Builtin(Builtin::HalfOf | Builtin::HalfIn, args) => match eval(&args[0], types)? {
+            Const::Float(f) => Some(Const::Float(rounded(f, &e.ty))),
+            _ => None,
+        },
         ExprKind::Builtin(op, args) => {
             let v = classify(*op, args, types).map(|v| v as i128 as u128);
             int(v.or_else(|| on_bits(*op, args, types))?)
@@ -225,8 +251,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
 fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
     // The bits of an operand, and their format.
     let bits = |e: &Expr| match eval(e, types)? {
-        Const::Float(f) if e.ty == Type::Float => Some((u128::from((f as f32).to_bits()), quad::SINGLE)),
-        Const::Float(f) => Some((u128::from(f.to_bits()), quad::DOUBLE)),
+        Const::Float(f) => Some(float_bits(f, &e.ty)),
         Const::Quad(q) => Some((q, types.ld_format())),
         _ => None,
     };
@@ -424,10 +449,10 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
     match c {
         Const::Quad(q) => {
             if to.is_float() {
-                let f = if *to == Type::Float {
-                    f32::from_bits(quad::convert(q, ld, quad::SINGLE) as u32) as f64
-                } else {
-                    f64::from_bits(quad::convert(q, ld, quad::DOUBLE) as u64)
+                let f = match to {
+                    Type::Half(_) => half::to_f64(quad::convert(q, ld, quad::HALF) as u16),
+                    Type::Float => f32::from_bits(quad::convert(q, ld, quad::SINGLE) as u32) as f64,
+                    _ => f64::from_bits(quad::convert(q, ld, quad::DOUBLE) as u64),
                 };
                 Some(Const::Float(f))
             } else {
@@ -439,6 +464,11 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
                 // Rounded once, to the type asked: through a `double`, an
                 // integer above 2^53 would be rounded twice.
                 let signed = from.is_signed() || from.is_pointer();
+                if to.is_half() {
+                    // Every integer below its largest number is a `double`.
+                    let f = if signed { v as i128 as f64 } else { v as f64 };
+                    return Some(Const::Float(rounded(f, to)));
+                }
                 Some(Const::Float(match (*to == Type::Float, signed) {
                     (true, true) => v as i128 as f32 as f64,
                     (true, false) => v as f32 as f64,
@@ -451,7 +481,7 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
         }
         Const::Float(f) => {
             if to.is_float() {
-                Some(Const::Float(if *to == Type::Float { f as f32 as f64 } else { f }))
+                Some(Const::Float(rounded(f, to)))
             } else if to.is_signed() {
                 Some(Const::Int(normalize(f as i128 as u128, to, types)))
             } else {

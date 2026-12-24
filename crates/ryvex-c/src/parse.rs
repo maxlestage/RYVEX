@@ -41,7 +41,7 @@ use crate::quad;
 use crate::types::*;
 use fortify::{FnExtra, Overload};
 use ryvex_codegen::cpu::{self, Features};
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Arch, Os, Target, half};
 use ryvex_ir::{Inline, Linkage};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,6 +114,8 @@ const KEYWORDS: &[&str] = &[
     "__typeof_unqual__",
     "__auto_type",
     "_BitInt",
+    "_Float16",
+    "__fp16",
     "__real__",
     "__imag__",
 ];
@@ -162,6 +164,8 @@ const DECL_START: &[&str] = &[
     "__typeof_unqual__",
     "__auto_type",
     "_BitInt",
+    "_Float16",
+    "__fp16",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,6 +589,7 @@ fn scalar_mode(name: &str, types: &Types) -> Option<(u64, bool)> {
         "DI" => (8, false),
         "TI" => (16, false),
         "word" | "pointer" | "unwind_word" => (types.pointer_size(), false),
+        "HF" if types.half => (2, true),
         "SF" => (4, true),
         "DF" => (8, true),
         "XF" if types.size(&Type::Double(true)) != 8 && !types.quad => (types.size(&Type::Double(true)), true),
@@ -736,6 +741,10 @@ impl Parser {
                     && (matches!(os, Os::Macos | Os::Freebsd(_)) || target.is_android()),
                 long_double_refused: crate::abi::long_double_refused(target),
                 soft_float: target.softfp(),
+                half: crate::types::has_half(arch),
+                fp16: matches!(arch, Arch::Aarch64 | Arch::Armv7),
+                half_excess: arch != Arch::Aarch64,
+                half_varargs_double: arch == Arch::Aarch64 && os == Os::Macos,
                 ..Types::default()
             }
             .with_complex(),
@@ -1887,6 +1896,7 @@ impl Parser {
             "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
+            "pcs" => self.arch == Arch::Armv7,
             _ => false,
         };
         if missing && self.fctx.is_some() {
@@ -1973,6 +1983,8 @@ impl Parser {
         let (mut auto, mut auto_type) = (false, false);
         // `_BitInt(N)`: its width, and where it was.
         let mut bitint: Option<(u32, Loc)> = None;
+        // A float of 16 bits, whether it is `__fp16`.
+        let mut half: Option<bool> = None;
         loop {
             if self.at_end() {
                 break;
@@ -2071,6 +2083,15 @@ impl Parser {
                 "long" => long += 1,
                 "float" => float += 1,
                 "double" => double += 1,
+                "_Float16" | "__fp16" => {
+                    let there = if &*t.text == "__fp16" { self.types.fp16 } else { self.types.half };
+                    if !there {
+                        return err(t.loc, format!("{} is not supported on this target", t.text));
+                    }
+                    if half.replace(&*t.text == "__fp16").is_some() {
+                        return err(t.loc, "invalid combination of type specifiers");
+                    }
+                }
                 "signed" => signed += 1,
                 "unsigned" => unsigned += 1,
                 "_Complex" => complex += 1,
@@ -2129,6 +2150,7 @@ impl Parser {
                         + int128
                         + complex;
                     if counted == 0
+                        && half.is_none()
                         && other.is_none()
                         && let Some(Sym::Typedef(ty, quals, id)) = self.lookup(&t.text)
                     {
@@ -2146,6 +2168,15 @@ impl Parser {
         let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
         if complex > 0 && (complex > 1 || other.is_some() || int128 > 0 || bitint.is_some()) {
             return err(loc, "invalid combination of type specifiers with _Complex");
+        }
+        if let Some(storage_only) = half {
+            if complex > 0 {
+                return err(loc, "_Complex _Float16 is not supported");
+            }
+            if counted > 0 || other.is_some() || bitint.is_some() {
+                return err(loc, "invalid combination of type specifiers");
+            }
+            other = Some(Type::Half(storage_only));
         }
         // `_Complex` alone, as GCC and clang have it.
         if complex > 0 && counted == 0 {
@@ -2300,6 +2331,7 @@ impl Parser {
                         };
                         Type::int(kind, *signed)
                     }
+                    (Type::Float | Type::Double(_), 2) if float => HALF,
                     (Type::Float | Type::Double(_), 4) if float => Type::Float,
                     (Type::Float | Type::Double(_), 8) if float => Type::Double(false),
                     (Type::Float | Type::Double(_), _) if float => Type::Double(true),
@@ -3340,7 +3372,7 @@ impl Parser {
                 p.ty = INT;
             }
             promoted.push(match p.ty.value() {
-                Type::Float => DOUBLE,
+                Type::Float | Type::Half(true) => DOUBLE,
                 Type::Int(k, _, _) if *k < IntKind::Int => INT,
                 t => t.clone(),
             });

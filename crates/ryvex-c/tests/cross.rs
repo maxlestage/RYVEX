@@ -55,8 +55,8 @@
 //!   printing what clang's program prints;
 //! - atomic operations between threads and the floats of a program that
 //!   accesses their environment (`linux/threads.c`, `linux/fenv_access.c`,
-//!   `linux/fenv_integers.c`), with the C library of each target that has
-//!   one here; the last without one on RISC-V 32.
+//!   `linux/fenv_half.c`, `linux/fenv_integers.c`), with the C library of
+//!   each target that has one here; the last without one on RISC-V 32.
 //!
 //! `long double` is left out of the other programs (`-DWIDE=double`) but on
 //! s390x, whose processor computes with it: elsewhere a binary128 one
@@ -853,9 +853,15 @@ fn both_ways_defined(
     let system = if libc.is_none() { m.system() } else { vec![] };
     let support = |level| m.by_ryvex(&source("bare_support.c"), level, &[]);
     let by_clang: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_clang(clang, &path, defines)).collect();
-    let run = |name: &str, objects: [&[u8]; 4]| match libc {
-        Some(libc) => m.run_with_libc(name, &objects[1..], libc),
-        None => m.run(name, &objects),
+    // The conversions of floats of 16 bits, which the code of clang calls.
+    let halves = file.starts_with("half").then(|| m.by_ryvex(&source("half_support.c"), Level::O2, &[]));
+    let run = |name: &str, objects: [&[u8]; 4]| {
+        let mut objects = objects.to_vec();
+        objects.extend(halves.as_deref());
+        match libc {
+            Some(libc) => m.run_with_libc(name, &objects[1..], libc),
+            None => m.run(name, &objects),
+        }
     };
     // Both sides by clang: what the others must print.
     // Each file has its own programs: the tests of a target run at once.
@@ -1041,6 +1047,21 @@ fn many_variable_arguments(m: Machine) {
         "{}: {checks} checks of many variable arguments, each in both directions at -O0 and -O2, against {clang}",
         m.name()
     );
+}
+
+/// `_Float16`, on the targets where clang and RYVEX have it, and `__fp16` on
+/// those of ARM: the calls of `abi/half.c` and the values of
+/// `abi/half_values.c`: every float of 16 bits made each of the wider ones
+/// and back, the middles between two of them, operations, integers,
+/// constants. With the C library of the target, where there is one, those of
+/// its `long double` too.
+fn floats_of_16_bits(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let mut checks = both_ways(m, clang, "half.c", 528) + both_ways(m, clang, "half_values.c", 20);
+    if let Some(libc) = m.libc(clang) {
+        checks += both_ways_defined(m, clang, "half_values.c", 20, Some(&libc), &[]);
+    }
+    eprintln!("{}: {checks} checks of _Float16, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
 /// `__int128` on the targets of 64 bits: named and variable arguments at
@@ -1865,6 +1886,28 @@ fn ryvex_c_and_clang_call_each_other_on_ppc64_elfv1() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_sparc64() {
     calling_convention(SPARC64);
+}
+
+#[test]
+fn floats_of_16_bits_are_those_of_clang_on_x86() {
+    floats_of_16_bits(X86_64);
+    floats_of_16_bits(X86_64_AVX2);
+    floats_of_16_bits(I686);
+}
+
+#[test]
+fn floats_of_16_bits_are_those_of_clang_on_arm() {
+    floats_of_16_bits(AARCH64);
+    for m in [ARMV7, ARMV7_THUMB, ARMV5TE, ARMV6_SOFTFP] {
+        floats_of_16_bits(m);
+    }
+}
+
+#[test]
+fn floats_of_16_bits_are_those_of_clang_on_riscv_and_loongarch64() {
+    floats_of_16_bits(RISCV64);
+    floats_of_16_bits(RISCV32);
+    floats_of_16_bits(LOONGARCH64);
 }
 
 #[test]
@@ -2836,12 +2879,13 @@ const THREADS: &str =
     "byte 1 1\nshort 1\nint 1\nwide 1\nfloat 1\npointer 1 1\nproduct 1\nsync 1\nlocked 1\norder 0\nmessages 1\n";
 
 /// Atomic operations between the threads of a program, `linux/threads.c`,
-/// and the operations on floats of `linux/fenv_access.c` and
-/// `linux/fenv_integers.c`, where `#pragma STDC FENV_ACCESS` is `ON`,
-/// linked with the C library of the target, at -O0 and -O2. The second
+/// and the operations on floats of `linux/fenv_access.c`,
+/// `linux/fenv_integers.c` and `linux/fenv_half.c`, where
+/// `#pragma STDC FENV_ACCESS` is `ON`, linked with the C library of the
+/// target, at -O0 and -O2. The second
 /// prints what clang's program prints on x86-64: for several targets
 /// (LoongArch64, MIPS64, SPARC64, ARMv7) clang does not follow the pragma,
-/// and says so. The third checks itself, as neither clang nor GCC raises
+/// and says so. The others check themselves, as neither clang nor GCC raises
 /// every exception of these conversions.
 fn threads_and_the_environment_of_floats(m: Machine) {
     let Some(clang) = m.tools() else { return };
@@ -2870,9 +2914,12 @@ fn threads_and_the_environment_of_floats(m: Machine) {
         let got = glibc_run(m, &libc, &floats, true, level, long);
         assert!(got.1, "{} floats at {level:?}: {}", m.name(), got.2);
         assert!(got.0 == want.0, "{} floats at {level:?}: {}", m.name(), difference(&got.0, &want.0));
-        let got = glibc_run(m, &libc, &dir.join("fenv_integers.c"), true, level, &[]);
-        let errors: String = got.0.lines().take(20).map(|l| format!("{l}\n")).collect();
-        assert!(got.1 && got.0.starts_with("0 errors\n"), "{} integers at {level:?}: {errors}{}", m.name(), got.2);
+        for checks in ["fenv_integers.c", "fenv_half.c"] {
+            let got = glibc_run(m, &libc, &dir.join(checks), true, level, &[]);
+            let errors: String =
+                got.0.lines().filter(|l| *l != "0 errors").take(20).map(|l| format!("{l}\n")).collect();
+            assert!(got.1 && got.0.starts_with("0 errors\n"), "{} {checks} at {level:?}: {errors}{}", m.name(), got.2);
+        }
     }
 }
 

@@ -267,6 +267,9 @@ impl Reference {
         let text = [false, true].map(ryvex_c::complex::own_functions).concat();
         let functions = reference.dir.write("complex.c", text.replace("static ", "").replace("c3(", "c3_(") + CALLED);
         reference.clang(&functions, "complex.obj", "-O1", &[]);
+        // The conversions of floats of 16 bits, which it calls too.
+        let halves = compiled(&root().join("abi/half_support.c"), Level::O2, &[]);
+        reference.dir.write("halves.obj", ryvex_codegen::write_object(&object(&halves)).unwrap());
         reference
     }
 
@@ -295,7 +298,7 @@ impl Reference {
         let mut cmd = Command::new("lld-link");
         cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib", "/stack:8388608,8388608"]);
         cmd.arg(format!("/out:{}", out.display())).args(objects);
-        cmd.args(["start.obj", "complex.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
+        cmd.args(["start.obj", "complex.obj", "halves.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
         run(&mut cmd);
         out
     }
@@ -618,6 +621,16 @@ fn builtin_setjmp_comes_back_on_windows() {
         let got = run_wine(&wine, &reference.dir.write(&format!("{one:?}-{other:?}.exe"), exe));
         assert_eq!(got, want, "side A at {one:?}, side B at {other:?}");
     }
+}
+
+/// `_Float16` between ryvex-c and clang (`abi/half.c`): a variable one in the
+/// register of floats and in that of integers, and the values and the
+/// operations of `abi/half_values.c`.
+#[test]
+fn ryvex_c_and_clang_have_the_floats_of_16_bits_of_windows() {
+    let Some(wine) = tools("_Float16 between ryvex-c and clang") else { return };
+    both_ways(&wine, "half", 527);
+    both_ways(&wine, "half_values", 19);
 }
 
 /// The two sides of `abi/{name}.c`, compiled by ryvex-c and by clang in

@@ -87,10 +87,12 @@ fn split_types(list: &str) -> Vec<String> {
     out.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
-/// The default argument promotions of C.
-fn promote(t: &Type) -> Type {
+/// The default argument promotions of C, and that of `_Float16` on the
+/// targets of Apple where it is a `double` too.
+fn promote(t: &Type, types: &ryvex_c::types::Types) -> Type {
     match t {
-        Type::Float => Type::Double(false),
+        Type::Half(false) if !types.half_varargs_double => t.clone(),
+        Type::Half(_) | Type::Float => Type::Double(false),
         Type::Int(k, _, _) if *k < IntKind::Int => ryvex_c::types::INT,
         t => t.clone(),
     }
@@ -196,7 +198,7 @@ fn signature(unit: &ryvex_c::ast::Unit, name: &str, check: bool) -> Result<Signa
         return Err(format!("{name} is declared without a prototype: its parameters are not known"));
     }
     let mut extra: Vec<Type> = match unit.func_types.get(VA_PROBE) {
-        Some(probe) => probe.params.iter().map(promote).collect(),
+        Some(probe) => probe.params.iter().map(|t| promote(t, &unit.types)).collect(),
         None => vec![],
     };
     if !fty.variadic {
