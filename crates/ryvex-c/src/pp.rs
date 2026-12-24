@@ -57,6 +57,14 @@ const X86_HEADERS: &[(&str, &str)] = &[
     ("intrin.h", include_str!("../include/x86/intrin.h")),
 ];
 
+/// The headers of NEON and of the C extensions of Arm for AArch64, as those
+/// of x86 above. `<arm64_neon.h>` is for Windows alone.
+const AARCH64_HEADERS: &[(&str, &str)] = &[
+    ("arm_neon.h", include_str!("../include/aarch64/arm_neon.h")),
+    ("arm_acle.h", include_str!("../include/aarch64/arm_acle.h")),
+    ("arm64_neon.h", include_str!("../include/aarch64/arm64_neon.h")),
+];
+
 /// The headers RYVEX puts in front of those of the system, whatever its C
 /// library is: `<complex.h>`, whose imaginary unit and `CMPLX` some
 /// libraries give GCC or clang alone.
@@ -191,8 +199,10 @@ struct FuncMacro {
 enum SearchDir {
     Path(PathBuf),
     Builtin,
-    /// The [`X86_HEADERS`], with `<intrin.h>` for Windows.
-    X86 {
+    /// The [`X86_HEADERS`], or the [`AARCH64_HEADERS`], those of Windows
+    /// too.
+    Processor {
+        x86: bool,
         windows: bool,
     },
     /// The [`COMPAT_HEADERS`].
@@ -1021,12 +1031,35 @@ pub fn predefined(target: Target) -> String {
                 "#define __aarch64__ 1
 #define __AARCH64EL__ 1
 #define __ARM_64BIT_STATE 1
-#define __ARM_ARCH 8
+#define __ARM_ARCH_ISA_A64 1
+#define __ARM_ARCH_PROFILE 'A'
 #define __ARM_PCS_AAPCS64 1
+#define __ARM_NEON 1
+#define __ARM_NEON_FP 0xC
+#define __ARM_FP 0xC
+#define __ARM_FEATURE_CLZ 1
+#define __ARM_FEATURE_DIRECTED_ROUNDING 1
+#define __ARM_FEATURE_DIV 1
+#define __ARM_FEATURE_FMA 1
+#define __ARM_FEATURE_IDIV 1
+#define __ARM_FEATURE_LDREX 0xF
+#define __ARM_FEATURE_NUMERIC_MAXMIN 1
+#define __ARM_FEATURE_UNALIGNED 1
+#define __ARM_ALIGN_MAX_STACK_PWR 4
+#define __ARM_SIZEOF_MINIMAL_ENUM 4
 ",
             );
+            // Those of the extensions the program may use the functions of
+            // (`-march=armv8-a+crc`): `__ARM_FEATURE_CRC32`... What has no
+            // function in RYVEX (floats of 16 bits, SVE) has no macro.
+            let cpu = ryvex_codegen::cpu::current();
+            s.push_str(&format!("#define __ARM_ARCH {}\n", cpu.version_aarch64()));
+            s.push_str(&format!("#define __ARM_SIZEOF_WCHAR_T {}\n", if os == Os::Windows { 2 } else { 4 }));
+            for m in cpu.macros_aarch64() {
+                s.push_str(&format!("#define {m} 1\n"));
+            }
             if os == Os::Macos {
-                s.push_str("#define __arm64__ 1\n#define __arm64 1\n");
+                s.push_str("#define __arm64__ 1\n#define __arm64 1\n#define __ARM_NEON__ 1\n");
             }
             if os == Os::Windows {
                 s.push_str("#define _M_ARM64 1\n");
@@ -1431,8 +1464,8 @@ impl Preprocessor {
         let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
         search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
-        if matches!(opts.target().arch, Arch::X86_64 | Arch::I686) {
-            search.push(SearchDir::X86 { windows: opts.os == Os::Windows });
+        if let arch @ (Arch::X86_64 | Arch::I686 | Arch::Aarch64) = opts.target().arch {
+            search.push(SearchDir::Processor { x86: arch != Arch::Aarch64, windows: opts.os == Os::Windows });
         }
         let mut missing_system = None;
         // FreeBSD: the header of RYVEX in front of those of its base system
@@ -2368,9 +2401,11 @@ impl Preprocessor {
                         return Some((None, Some(i), format!("<ryvex>/{name}")));
                     }
                 }
-                SearchDir::X86 { windows } => {
-                    if X86_HEADERS.iter().any(|h| h.0 == name) && (*windows || name != "intrin.h") {
-                        return Some((None, Some(i), format!("<ryvex-x86>/{name}")));
+                SearchDir::Processor { x86, windows } => {
+                    let (table, dir) = if *x86 { (X86_HEADERS, "x86") } else { (AARCH64_HEADERS, "aarch64") };
+                    let own = matches!(name, "intrin.h" | "arm64_neon.h");
+                    if table.iter().any(|h| h.0 == name) && (*windows || !own) {
+                        return Some((None, Some(i), format!("<ryvex-{dir}>/{name}")));
                     }
                 }
                 SearchDir::Compat => {
@@ -2435,7 +2470,8 @@ impl Preprocessor {
             },
             None => {
                 let table = match dir.map(|i| &self.search[i]) {
-                    Some(SearchDir::X86 { .. }) => X86_HEADERS,
+                    Some(SearchDir::Processor { x86: true, .. }) => X86_HEADERS,
+                    Some(SearchDir::Processor { .. }) => AARCH64_HEADERS,
                     Some(SearchDir::Compat) => COMPAT_HEADERS,
                     Some(SearchDir::Libc) => self.libc,
                     Some(SearchDir::Glibc) => GLIBC_HEADERS,

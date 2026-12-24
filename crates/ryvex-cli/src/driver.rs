@@ -169,7 +169,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (nehalem, sandybridge, haswell, znver4...), or native: that of this
                    machine, read by cpuid; another CPU is the baseline. For i686: the
                    roundings and the multiplication-additions of floats, the macros and
-                   the functions below. No effect on the other architectures but 32-bit ARM
+                   the functions below. No effect on the other architectures but AArch64
+                   and 32-bit ARM
   -mfma, -mf16c, -maes, -mpclmul, -msha, -mbmi, -mbmi2, -mlzcnt, -mabm, -mmovbe, -mcrc32,
   -mrdrnd, -mrdseed, -madx, -mfsgsbase, -mno-...
                    x86-64 and i686: the same, for the functions of <xmmintrin.h>,
@@ -194,6 +195,18 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    LOCAL_ARM_MODE are thumb by default) and nothing for arm, which is then
                    the A32 of the triple. Objects of both kinds, and of clang, link
                    together (blx). Accepted with no effect on the other targets
+  -march=armv8-a+crc..., -mcpu=cortex-a72...
+                   AArch64: the functions of <arm_neon.h> and <arm_acle.h> the program may
+                   use beyond those of ARMv8.0, and their macros (__ARM_FEATURE_CRC32...);
+                   the instructions RYVEX chooses by itself stay those of ARMv8.0.
+                   -march=armv8-a (the default) to armv9.6-a, with +crc, +aes, +sha2,
+                   +crypto, +sha3, +rdm, +dotprod, +fcma, +i8mm, +frintts, +jscvt, +lse (or
+                   +nocrc...); -mcpu= a processor of Arm or Apple (cortex-a53, neoverse-n1,
+                   apple-m1: the default for macOS...), with the same after it; another is
+                   ARMv8.0, native too (on macOS the M1). A function that needs an
+                   extension is refused in code that may not use it, unless the function of
+                   the program has __attribute__((target(\"+crc\"))). Not there: the
+                   functions of floats of 16 bits, of BF16, SM3, SM4 and SVE
   -march=, -mcpu=, -mfpu=, -mfloat-abi=
                    32-bit ARM: the version and the floats, as clang reads them after the
                    triple. clang reads arm-linux-gnueabi and arm-linux-androideabi as
@@ -1141,7 +1154,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
-    line.cpu = cpu_of(&mut line.opts, &cpu_options)?;
+    line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     let target = line.opts.target();
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
@@ -1208,11 +1221,22 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
 /// clang defines for them (`__SSE4_1__`, `__AVX__`...) for the processor of
 /// the thread ([`ryvex_c::pp::predefined`]), before the `-D` and `-U`. The
 /// backend of i686 uses SSE4.1 and FMA for its floats (it computes the
-/// vectors lane by lane). For the other architectures `-march=` is
+/// vectors lane by lane). For AArch64, `-march=armv8.2-a+crypto` or
+/// `-mcpu=cortex-a72` say which functions of `<arm_neon.h>` and
+/// `<arm_acle.h>` a program may use: the last `-march=`, which counts more
+/// than `-mcpu=`, as with clang. For the other architectures `-march=` is
 /// accepted (32-bit ARM reads it for its version, [`arm_profile`]), and the
 /// extensions of x86 refused.
-fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, String> {
+fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> Result<Features, String> {
     let mut cpu = Features::BASELINE;
+    if o.arch == Arch::Aarch64 {
+        let march = options.iter().rev().find_map(|a| a.strip_prefix("-march="));
+        cpu = match (march, mcpu) {
+            (Some(name), _) => Features::march_aarch64(name, o.os).map_err(|e| format!("-march={name}: {e}"))?,
+            (None, Some(name)) => Features::mcpu_aarch64(name, o.os).map_err(|e| format!("-mcpu={name}: {e}"))?,
+            _ => Features::aarch64(o.os),
+        };
+    }
     for a in options {
         match o.arch {
             Arch::X86_64 | Arch::I686 => cpu = cpu.option(a).expect("an option about the processor")?,
@@ -1660,7 +1684,19 @@ mod tests {
             assert_eq!(parse(args(&target(&["-march=native"]))).unwrap().cpu, native);
         }
         let arm = ["--target=aarch64-linux-gnu", "-c", "a.c"];
-        assert_eq!(parse(args(&[&arm[..], &["-march=armv8.2-a"]].concat())).unwrap().cpu, Features::BASELINE);
+        let arm64 = |more: &[&'static str]| parse(args(&[&arm[..], more].concat())).map(|l| l.cpu);
+        assert_eq!(arm64(&[]), Ok(Features::BASELINE));
+        assert_eq!(arm64(&["-march=armv8-a+crc"]), Ok(Features::CRC));
+        assert!(arm64(&["-march=armv8.2-a", "-mcpu=apple-m1"]).unwrap().has(Features::RDM));
+        assert!(!arm64(&["-march=armv8.2-a", "-mcpu=apple-m1"]).unwrap().has(Features::SHA3));
+        assert!(arm64(&["-mcpu=cortex-a72"]).unwrap().has(Features::A64_AES));
+        assert!(arm64(&["-march=armv8-a+avx"]).unwrap_err().contains("avx"));
+        let l = parse(args(&[&arm[..], &["-march=armv8-a+crc"]].concat())).unwrap();
+        assert!(predefined(&l).contains("#define __ARM_FEATURE_CRC32 1"));
+        assert!(!predefined(&l).contains("__ARM_FEATURE_AES"));
+        // Every Mac of Apple has what the M1 has.
+        let mac = parse(args(&["--target=arm64-apple-macos", "-c", "a.c"])).unwrap();
+        assert!(mac.cpu.has(Features::SHA3) && predefined(&mac).contains("#define __ARM_FEATURE_DOTPROD 1"));
         assert!(parse(args(&[&arm[..], &["-mavx"]].concat())).unwrap_err().contains("x86-64"));
         // i686 as x86-64: SSE4.1 and FMA for its floats, the macros of clang.
         let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();

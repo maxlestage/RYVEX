@@ -333,7 +333,8 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// itself has the address of a copy, and a result in memory (`sret`). The 80 bits of x87
 /// are one `x86_fp80`, which the backend puts on the stack, and returns in
 /// st0. A vector the IR keeps a vector is in a vector register on x86-64
-/// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`), and passed by
+/// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`, or as a vector on macOS and
+/// Windows), and passed by
 /// the address of a copy on Windows on x86-64.
 pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
     let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
@@ -499,8 +500,14 @@ fn vector_values(t: &LType, named: &HashMap<String, LType>) -> Shape {
     Shape::Values(vec![Kind::Float; size.div_ceil(8) as usize])
 }
 
+/// A vector of the IR is two values, as [`vector_values`] counts it.
 fn kinds(values: impl Iterator<Item = T>) -> Shape {
-    Shape::Values(values.map(|t| if t.is_float() { Kind::Float } else { Kind::Int }).collect())
+    let of = |t: T| match t {
+        T::Vector(_) => vec![Kind::Float; 2],
+        t if t.is_float() => vec![Kind::Float],
+        _ => vec![Kind::Int],
+    };
+    Shape::Values(values.flat_map(of).collect())
 }
 
 fn shape_of(c: &Class) -> Shape {

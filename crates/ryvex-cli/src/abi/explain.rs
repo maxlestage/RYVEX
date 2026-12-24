@@ -271,6 +271,7 @@ fn fpr_v(i: usize, t: T) -> String {
     match t {
         T::F32 => format!("s{i}"),
         T::F64 => format!("d{i}"),
+        T::Vector(_) => format!("q{i}"),
         _ => format!("v{i}"),
     }
 }
@@ -418,6 +419,8 @@ impl Banks {
             {
                 self.int128(pieces, what(t, types), variable)
             }
+            // macOS and Windows on ARM64: whole vectors from the start.
+            Class::Pieces(pieces) if t.is_vector() && pieces[0].0.is_vector() => self.vector16(t, types),
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
             Class::Narrow(_) | Class::Right(_) => Out::pieces(
                 format!("{} as the integer its bytes make", aggregate(t)),
@@ -512,8 +515,7 @@ impl Banks {
         )
     }
 
-    /// x86-64 System V and AArch64 Linux: a vector of 16 bytes, whole in
-    /// the next vector register (xmm or q), else whole on the stack at a
+    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in the next vector register (xmm or q), else whole on the stack at a
     /// multiple of 16 bytes.
     fn vector16(&mut self, t: &Type, types: &Types) -> Out {
         let size = types.size(t);
@@ -533,12 +535,12 @@ impl Banks {
 
     fn aggregate(&mut self, pieces: &[(T, u32)], t: &Type, types: &Types, variable: bool) -> Out {
         let size = types.size(t);
-        let floats = pieces.iter().filter(|p| p.0.is_float()).count();
+        let floats = pieces.iter().filter(|p| in_float_register(p.0)).count();
         let ints = pieces.len() - floats;
         let what = if t.is_vector() {
             "vector"
         } else if floats == pieces.len() && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64) {
-            "homogeneous float aggregate"
+            homogeneous(pieces)
         } else {
             "aggregate"
         };
@@ -556,7 +558,9 @@ impl Banks {
         if self.gpr.left() >= ints && self.fpr.left() >= floats {
             let places = pieces
                 .iter()
-                .map(|(ir, _)| if ir.is_float() { self.fpr.take(*ir) } else { self.gpr.take(*ir) }.unwrap_or_default())
+                .map(|(ir, _)| {
+                    if in_float_register(*ir) { self.fpr.take(*ir) } else { self.gpr.take(*ir) }.unwrap_or_default()
+                })
                 .collect();
             return Out::pieces(format!("{what} in registers"), size, pieces, places);
         }
@@ -627,17 +631,22 @@ impl Banks {
                 let places = pieces
                     .iter()
                     .map(|(t, _)| {
-                        let (n, name) = if t.is_float() { (&mut f, self.ret_fpr) } else { (&mut i, self.ret_gpr) };
+                        let (n, name) =
+                            if in_float_register(*t) { (&mut f, self.ret_fpr) } else { (&mut i, self.ret_gpr) };
                         *n += 1;
                         name(*n - 1, *t)
                     })
                     .collect();
-                let hfa = pieces.iter().all(|p| p.0.is_float())
+                let hfa = pieces.iter().all(|p| in_float_register(p.0))
                     && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64);
+                if ret.is_vector() && pieces[0].0.is_vector() {
+                    let class = format!("vector of {size} bytes, whole in a vector register");
+                    return (Out::new(class, places), false);
+                }
                 let class = if ret.is_vector() {
                     "vector in registers".to_string()
                 } else if hfa {
-                    "homogeneous float aggregate in registers".to_string()
+                    format!("{} in registers", homogeneous(&pieces))
                 } else {
                     format!("{} in registers", what(ret, types))
                 };
@@ -656,6 +665,20 @@ impl Banks {
                 (in_memory(&reg, back), true)
             }
         }
+    }
+}
+
+/// Whether a value of the IR is in a register of floats or of vectors.
+fn in_float_register(t: T) -> bool {
+    t.is_float() || t.is_vector()
+}
+
+/// What AArch64 calls an aggregate whose pieces are all in such registers.
+fn homogeneous(pieces: &[(T, u32)]) -> &'static str {
+    if pieces.iter().all(|p| p.0.is_vector()) {
+        "homogeneous aggregate of vectors"
+    } else {
+        "homogeneous float aggregate"
     }
 }
 

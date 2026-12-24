@@ -69,6 +69,7 @@
 
 mod asm;
 mod complex;
+mod neon;
 mod simd;
 
 use crate::FpContract;
@@ -1450,18 +1451,20 @@ impl<'a> FnGen<'a> {
     }
 
     /// Copies a value of type `ty` from `src` to `dst`: a vector whole (one
-    /// of 8 bytes as the `f64` of its bits, [`FnGen::short_vector`]), which
-    /// keeps the slots it goes through promotable, aligned as [`FnGen::base_align`]
+    /// of 8 bytes as the `f64` of its bits, [`FnGen::short_vector`]), and the
+    /// vectors of a structure of one to four of them so, which keeps the
+    /// slots it goes through promotable, aligned as [`FnGen::base_align`]
     /// says; anything else as [`FnGen::copy`].
     fn copy_typed(&mut self, dst: Value, src: Value, ty: &Type) {
-        let whole = self.ir_vector(ty).filter(|_| self.short_vectors());
-        if let Some(t) = if self.short_vector(ty) { Some(T::F64) } else { whole } {
-            let d = self.load(t, src, 0);
-            let align = self.align_at(src, 0, self.types.align(ty));
-            self.misaligned(d, t, align);
-            let s = self.store(d, dst, 0);
-            let align = self.align_at(dst, 0, self.types.align(ty));
-            self.misaligned(s, t, align);
+        if let Some((t, n)) = self.whole_vectors(ty).filter(|_| self.short_vectors()) {
+            for off in (0..n).map(|k| k * i64::from(t.bytes())) {
+                let d = self.load(t, src, off);
+                let align = self.align_at(src, off, self.types.align(ty));
+                self.misaligned(d, t, align);
+                let s = self.store(d, dst, off);
+                let align = self.align_at(dst, off, self.types.align(ty));
+                self.misaligned(s, t, align);
+            }
         } else {
             let (size, align) = (self.size(ty), self.types.align(ty));
             self.copy(dst, 0, src, 0, size, align);
@@ -3360,9 +3363,7 @@ impl<'a> FnGen<'a> {
             Class::Indirect | Class::Narrow(_) | Class::Stack(_) => {
                 let src = self.mem(e)?;
                 let dst = self.sret.expect("a hidden pointer");
-                let size = self.size(&e.ty);
-                let align = self.types.align(&e.ty);
-                self.copy(dst, 0, src, 0, size, align);
+                self.copy_typed(dst, src, &e.ty);
                 self.term(Term::Ret(Some(dst)));
             }
             // In st0, loaded last: nothing comes between that and the
@@ -3471,7 +3472,18 @@ impl<'a> FnGen<'a> {
                 InitKind::Bytes(b) => b.len() as u64 == size,
                 _ => false,
             };
-        if !whole {
+        // Vectors that follow each other to the end (`{{a, b}}` for an
+        // `int8x16x2_t`): no byte is left to zero, on the targets that
+        // compute them in vector registers.
+        let mut end = 0;
+        let vectors = init.items.iter().all(|item| match &item.kind {
+            InitKind::Copy(e) if item.offset == end && self.short_vectors() && self.whole_vectors(&e.ty).is_some() => {
+                end += self.size(&e.ty);
+                true
+            }
+            _ => false,
+        });
+        if !whole && !(vectors && end == size) {
             self.zero(base, 0, size, align);
         }
         // The alignment of `base + off`.
@@ -3495,8 +3507,15 @@ impl<'a> FnGen<'a> {
                 InitKind::Copy(e) => {
                     let src = self.mem(e)?;
                     let n = self.size(&e.ty);
-                    let a = self.types.align(&e.ty).min(at(off));
-                    self.copy(base, off, src, 0, n, a);
+                    let from = match self.base_align(src, 0) {
+                        u64::MAX => 0,
+                        a => a,
+                    };
+                    let from = LV { base: src, off: 0, align: from, ..place };
+                    if !self.short_vectors() || !self.copy_vector(place, from, &e.ty) {
+                        let a = self.types.align(&e.ty).min(at(off));
+                        self.copy(base, off, src, 0, n, a);
+                    }
                 }
                 InitKind::Bytes(b) => {
                     if b.len() > 256 {
@@ -4234,19 +4253,39 @@ impl<'a> FnGen<'a> {
         Ok(Some(out))
     }
 
-    /// The value of a vector of the IR copied whole from `src` to `dst`
-    /// (`false`: a vector of another type, or a volatile place).
+    /// How an object of this type is copied by whole vectors: the type of
+    /// each and their number. A vector of 8 bytes is the `f64` of its bits,
+    /// as everywhere else; a structure of one to four vectors and nothing
+    /// else (`uint8x16x3_t`) is copied as they are, so that the slots it
+    /// goes through become registers.
+    fn whole_vectors(&self, ty: &Type) -> Option<(T, i64)> {
+        if self.short_vector(ty) {
+            return Some((T::F64, 1));
+        }
+        if let Some(t) = self.ir_vector(ty) {
+            return Some((t, 1));
+        }
+        let (bytes, n) = abi::vectors_of(ty, self.types).filter(|_| self.short_vectors())?;
+        Some((if bytes == 8 { T::F64 } else { T::Vector(ryvex_ir::Lane::I64) }, n as i64))
+    }
+
+    /// The value of a vector of the IR, or of a structure of them, copied
+    /// whole from `src` to `dst` (`false`: a value of another type, or a
+    /// volatile place).
     fn copy_vector(&mut self, dst: LV, src: LV, ty: &Type) -> bool {
-        let Some(vty) = self.ir_vector(ty) else { return false };
+        let Some((t, n)) = self.whole_vectors(ty) else { return false };
         if dst.volatile || src.volatile || dst.bits.is_some() || src.bits.is_some() {
             return false;
         }
-        // Of 8 bytes, the `f64` of its bits, as everywhere else.
-        let t = if self.short_vector(ty) { T::F64 } else { vty };
-        let v = self.load(t, src.base, src.off);
-        self.misaligned(v, t, src.align);
-        let s = self.store(v, dst.base, dst.off);
-        self.misaligned(s, t, dst.align);
+        // The alignment `off` bytes further, 0 where it is that of the type.
+        let further =
+            |align: u64, off: i64| if off == 0 || align == 0 { align } else { align.min(1 << off.trailing_zeros()) };
+        for off in (0..n).map(|k| k * i64::from(t.bytes())) {
+            let v = self.load(t, src.base, src.off + off);
+            self.misaligned(v, t, further(src.align, off));
+            let s = self.store(v, dst.base, dst.off + off);
+            self.misaligned(s, t, further(dst.align, off));
+        }
         true
     }
 
@@ -4944,6 +4983,7 @@ impl<'a> FnGen<'a> {
                 return err(e.loc, "internal error: an operation not lowered");
             }
             ExprKind::Intrinsic(row, args) => self.intrinsic(row, args, e.loc)?,
+            ExprKind::Neon(row, args) => self.neon(row, args)?,
             ExprKind::Alloca(size, align) => {
                 self.holds = Holds::Buffers;
                 let n = self.rval(size)?;
@@ -6339,7 +6379,7 @@ impl<'a> FnGen<'a> {
                 // Windows on x86-64 reads a vector with an aligned load of
                 // 16 bytes.
                 let tmp = if t.is_vector() { self.slot(size.max(16), align.max(16)) } else { self.slot(size, align) };
-                self.copy(tmp, 0, *src, 0, size, align);
+                self.copy_typed(tmp, *src, t);
                 ir_args.push(tmp);
             }
         }

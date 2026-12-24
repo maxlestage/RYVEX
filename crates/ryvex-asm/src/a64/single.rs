@@ -181,16 +181,16 @@ fn narrow(name: &str, d: u32, size: u32, ops: &[Op]) -> Result<Option<u32>> {
         let Some(n) = scalar(n, size + 1) else { return wrong() };
         return Ok(Some(0x5e20_0800 | u << 29 | size << 22 | op << 12 | n << 5 | d));
     }
-    if name.starts_with("sq") || name.starts_with("uq") {
-        if let Some(&(_, u, op)) = NARROW.iter().find(|m| m.0 == name) {
-            let ([n, by], true) = (ops, size < 3) else { return wrong() };
-            let (Some(n), bits) = (scalar(n, size + 1), 8 << size) else { return wrong() };
-            let k = up_to(by, bits)?;
-            if k == 0 {
-                return wrong();
-            }
-            return Ok(Some(0x5f00_0400 | u << 29 | (2 * bits - k) << 16 | op << 11 | n << 5 | d));
+    if (name.starts_with("sq") || name.starts_with("uq"))
+        && let Some(&(_, u, op)) = NARROW.iter().find(|m| m.0 == name)
+    {
+        let ([n, by], true) = (ops, size < 3) else { return wrong() };
+        let (Some(n), bits) = (scalar(n, size + 1), 8 << size) else { return wrong() };
+        let k = up_to(by, bits)?;
+        if k == 0 {
+            return wrong();
         }
+        return Ok(Some(0x5f00_0400 | u << 29 | (2 * bits - k) << 16 | op << 11 | n << 5 | d));
     }
     Ok(None)
 }

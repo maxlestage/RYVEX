@@ -22,17 +22,23 @@
 //! floats by `roundsd` with SSE4.1 and the multiplication-additions by
 //! `vfmadd231sd` with FMA; its vectors are computed lane by lane.
 //!
+//! The code of AArch64 is that of ARMv8.0; what its programs may use beyond
+//! by name is in [`mod@aarch64`].
+//!
 //! What a processor has is per thread ([`with`], [`scoped`]), as the layout
 //! of the code ([`crate::layout`]) and its position ([`crate::pic`]) are;
 //! [`Features::key`] is part of the key of the code kept by an incremental
 //! build ([`crate::reuse`]): nothing for the baseline, whose keys stay those
 //! of before.
 
+mod aarch64;
+
 use std::cell::Cell;
 
-/// Extensions of x86-64 beyond SSE2.
+/// Extensions of x86-64 beyond SSE2; those of AArch64 beyond ARMv8.0 are
+/// other bits (see [`mod@aarch64`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Features(u32);
+pub struct Features(u64);
 
 /// The extensions RYVEX knows: their names in LLVM and in the options of
 /// clang (`-msse4.1`), the macro clang defines for each, the extensions
@@ -111,18 +117,18 @@ const UNUSED: [&str; 40] = [
 
 /// The extensions of the processors [`CPUS`] names, each more than one
 /// before it.
-const NEHALEM: u32 = Features::X86_64_V2.0;
-const WESTMERE: u32 = NEHALEM | Features::PCLMUL.0;
-const SILVERMONT: u32 = WESTMERE | Features::MOVBE.0 | Features::RDRND.0;
-const GOLDMONT: u32 = SILVERMONT | Features::AES.0 | Features::FSGSBASE.0 | Features::RDSEED.0 | Features::SHA.0;
-const SANDYBRIDGE: u32 = WESTMERE | Features::AVX.0;
-const IVYBRIDGE: u32 = SANDYBRIDGE | Features::F16C.0 | Features::FSGSBASE.0 | Features::RDRND.0;
-const HASWELL: u32 = IVYBRIDGE | Features::X86_64_V3.0;
-const BROADWELL: u32 = HASWELL | Features::ADX.0 | Features::RDSEED.0;
-const SKYLAKE: u32 = BROADWELL | Features::AES.0;
-const CANNONLAKE: u32 = SKYLAKE | Features::SHA.0;
-const BULLDOZER: u32 = SANDYBRIDGE | Features::AES.0 | Features::LZCNT.0;
-const PILEDRIVER: u32 = BULLDOZER | Features::BMI.0 | Features::F16C.0 | Features::FMA.0;
+const NEHALEM: u64 = Features::X86_64_V2.0;
+const WESTMERE: u64 = NEHALEM | Features::PCLMUL.0;
+const SILVERMONT: u64 = WESTMERE | Features::MOVBE.0 | Features::RDRND.0;
+const GOLDMONT: u64 = SILVERMONT | Features::AES.0 | Features::FSGSBASE.0 | Features::RDSEED.0 | Features::SHA.0;
+const SANDYBRIDGE: u64 = WESTMERE | Features::AVX.0;
+const IVYBRIDGE: u64 = SANDYBRIDGE | Features::F16C.0 | Features::FSGSBASE.0 | Features::RDRND.0;
+const HASWELL: u64 = IVYBRIDGE | Features::X86_64_V3.0;
+const BROADWELL: u64 = HASWELL | Features::ADX.0 | Features::RDSEED.0;
+const SKYLAKE: u64 = BROADWELL | Features::AES.0;
+const CANNONLAKE: u64 = SKYLAKE | Features::SHA.0;
+const BULLDOZER: u64 = SANDYBRIDGE | Features::AES.0 | Features::LZCNT.0;
+const PILEDRIVER: u64 = BULLDOZER | Features::BMI.0 | Features::F16C.0 | Features::FMA.0;
 
 /// The processors named by `-march=` and `"target-cpu"` whose extensions
 /// RYVEX knows: the generic levels of x86-64 (v4 has AVX-512 too, which
@@ -238,6 +244,7 @@ impl Features {
         let mut out = Features(self.0 | f.0);
         loop {
             let more = KNOWN.iter().filter(|k| out.has(k.1)).fold(out.0, |m, k| m | k.3.0);
+            let more = more | out.implied_aarch64();
             if more == out.0 {
                 return out;
             }
@@ -391,13 +398,14 @@ impl Features {
         KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.2).collect()
     }
 
-    /// Their names, separated by commas (`sse3,ssse3,sse4.1`); `baseline`
-    /// for none.
+    /// Their names, separated by commas (`sse3,ssse3,sse4.1`; `+crc,+aes`
+    /// for those of AArch64); `baseline` for none.
     pub fn names(self) -> String {
         if self == Features::BASELINE {
             return "baseline".into();
         }
-        KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0).collect::<Vec<_>>().join(",")
+        let x86 = KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
+        x86.chain(self.names_aarch64()).collect::<Vec<_>>().join(",")
     }
 
     /// The extensions a list of [`Features::names`] gives (`baseline`, or
@@ -406,13 +414,22 @@ impl Features {
         if s == "baseline" {
             return Some(Features::BASELINE);
         }
-        s.split(',').try_fold(Features::BASELINE, |f, name| Some(f.with(Features::named(name)?)))
+        s.split(',').try_fold(Features::BASELINE, |f, name| {
+            Some(f.with(match name.strip_prefix('+') {
+                Some(name) => Features::named_aarch64(name)?,
+                None => Features::named(name)?,
+            }))
+        })
     }
 
     /// Bytes for the keys of the code kept: none for the baseline, the code
     /// of every build before this option.
     pub fn key(self) -> Vec<u8> {
-        if self == Features::BASELINE { vec![] } else { self.0.to_le_bytes().to_vec() }
+        match self.0 {
+            0 => vec![],
+            n if n >> 32 == 0 => (n as u32).to_le_bytes().to_vec(),
+            n => n.to_le_bytes().to_vec(),
+        }
     }
 
     /// Reads an option of clang about the processor (`-march=NAME`,

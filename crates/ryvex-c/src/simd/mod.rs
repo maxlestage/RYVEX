@@ -9,7 +9,10 @@
 //! being compiled may use the extensions it needs, as GCC and clang do; the
 //! code generator makes operations of the IR of it, or one instruction of
 //! inline assembly.
+//!
+//! Those of `<arm_neon.h>` and of `<arm_acle.h>` are made so too: [`neon`].
 
+pub mod neon;
 mod table;
 
 use ryvex_codegen::cpu::Features;

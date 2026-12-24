@@ -6,8 +6,9 @@
 //!   `float.h`, `stdatomic.h`...) and the headers of a C library: those of the system for
 //!   Linux, RYVEX's own for Windows and macOS;
 //!   For x86-64 and i686, the headers of the vectors (`xmmintrin.h` to
-//!   `immintrin.h`, `x86intrin.h`, `intrin.h` on Windows...), short because
-//!   the compiler has their functions: see [`simd`];
+//!   `immintrin.h`, `x86intrin.h`, `intrin.h` on Windows...), and for
+//!   AArch64 `arm_neon.h` and `arm_acle.h`, short because the compiler has
+//!   their functions: see [`simd`];
 //! - [`parse`]: the parser, which also checks types and builds a typed tree
 //!   ([`ast`]), with the C types of [`types`];
 //! - [`codegen`]: the lowering of the tree to the IR, with the calling

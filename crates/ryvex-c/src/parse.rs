@@ -27,6 +27,7 @@ mod complex;
 mod expr;
 mod fortify;
 mod library;
+mod neon;
 mod simd;
 mod symbols;
 
@@ -343,8 +344,8 @@ struct Attrs {
     /// size): the base type is a vector ([`Parser::vector_type`]), and
     /// where the attribute was.
     vector: Option<(u64, VectorAttr, Loc)>,
-    /// `target("...")` on x86: the extensions of the processor the function
-    /// may use ([`Unit::targets`]).
+    /// `target("...")` on x86 and AArch64: the extensions of the processor
+    /// the function may use ([`Unit::targets`]).
     target: Option<Features>,
 }
 
@@ -1784,15 +1785,18 @@ impl Parser {
                 };
                 attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
                 self.expect(")")?;
-            } else if name == "target" && matches!(self.arch, Arch::X86_64 | Arch::I686) {
+            } else if name == "target" && matches!(self.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) {
                 self.pos += 1;
                 loop {
                     let loc = self.loc();
                     let (text, _) = self.string_literal()?;
                     let text = String::from_utf8_lossy(&text[..text.len() - 1]).into_owned();
                     let base = attrs.target.unwrap_or_else(cpu::current);
-                    attrs.target =
-                        Some(base.attribute(&text).or_else(|e| err(loc, format!("the attribute 'target': {e}")))?);
+                    let own = match self.arch {
+                        Arch::Aarch64 => base.attribute_aarch64(&text, self.os),
+                        _ => base.attribute(&text),
+                    };
+                    attrs.target = Some(own.or_else(|e| err(loc, format!("the attribute 'target': {e}")))?);
                     if !self.eat(",") {
                         break;
                     }

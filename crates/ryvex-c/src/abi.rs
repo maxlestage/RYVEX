@@ -89,9 +89,8 @@
 //! registers on AArch64, the integers of its words elsewhere. On i686,
 //! RISC-V 32 and ARMv7, where some go to registers of SSE or floats, and
 //! where a vector of 16 bytes or more would go to a vector register
-//! (PowerPC64, macOS and Windows on ARM64), RYVEX has its own convention
-//! for it, by the address of a copy, which it refuses with a function of
-//! another module.
+//! (PowerPC64), RYVEX has its own convention for it, by the address of a
+//! copy, which it refuses with a function of another module.
 //!
 //! # Windows on x86-64
 //!
@@ -1865,8 +1864,8 @@ const VECTOR_MEMBER: &str = "a structure or union with a vector member passed by
 ///   (from an even doubleword on MIPS64; on SPARC64 named only, from an
 ///   even place as clang 20 and later count them, [`v9_clang_places`]).
 ///
-/// Members out of their alignment and the homogeneous aggregates of
-/// vectors of 16 bytes of macOS and Windows on ARM64 are left out.
+/// Members out of their alignment are left out, and the homogeneous
+/// aggregates of vectors of 16 bytes among the variable arguments of macOS.
 fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<Class> {
     if matches!(conv, Conv::I386 | Conv::Ilp32d | Conv::AapcsVfp) || types.size(t) == 0 {
         return None;
@@ -1937,7 +1936,12 @@ fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<C
             Some((16, n)) if conv == Conv::Aapcs64 => {
                 Some(Class::Pieces((0..2 * n as u32).map(|k| (T::F64, 8 * k)).collect()))
             }
-            _ => None,
+            // Among the variable arguments of macOS.
+            Some(_) if pass == Pass::Variable => None,
+            Some((_, n)) => {
+                let t = T::Vector(vector_lane(t, types));
+                Some(Class::Pieces((0..n as u32).map(|k| (t, 16 * k)).collect()))
+            }
         },
     }
 }
@@ -2090,6 +2094,12 @@ fn vector_ha(t: &Type, types: &Types, most: u64) -> Option<(u64, usize)> {
     ((1..=most).contains(&n) && types.size(t) == n * base).then_some((base, n as usize))
 }
 
+/// The size of the vectors (8 or 16 bytes) of a structure of one to four of
+/// them and nothing else, and their number: `uint8x16x3_t`.
+pub fn vectors_of(t: &Type, types: &Types) -> Option<(u64, usize)> {
+    if t.is_record() && has_vector(t, types) { vector_ha(t, types, 4) } else { None }
+}
+
 /// Whether a vector of GCC is among the members of an aggregate, at any
 /// depth.
 pub fn has_vector(t: &Type, types: &Types) -> bool {
@@ -2109,8 +2119,8 @@ pub fn has_vector(t: &Type, types: &Types) -> bool {
 /// and macOS; PowerPC64 passes those of 16 bytes
 /// in the vector registers of Altivec, i686, ARMv7 and SPARC64 vectors
 /// in registers of SSE, NEON and of floats; macOS and Windows on ARM64
-/// one of 16 bytes whole in a vector register, which their backend does
-/// not place; AArch64 returns one of fewer than 8 bytes (but a `float`
+/// put one of 16 bytes among variable arguments where RYVEX does not look
+/// for it; AArch64 returns one of fewer than 8 bytes (but a `float`
 /// alone) widened, each element in a larger one of a vector register.
 ///
 /// A build for AVX passes and returns one of 32 bytes in a ymm register on
@@ -2140,7 +2150,9 @@ pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option
         Conv::Elfv2 | Conv::Elfv1 if size == 16 => {
             Some("a vector of 16 bytes passed by value (PowerPC64 passes it in a vector register of Altivec)")
         }
-        Conv::Apple64 | Conv::WinArm64 if size == 16 => Some("a vector of 16 bytes passed by value"),
+        Conv::Apple64 | Conv::WinArm64 if size == 16 && pass == Pass::Variable => {
+            Some("a vector of 16 bytes among variable arguments")
+        }
         Conv::I386 | Conv::AapcsVfp | Conv::V9 => Some("a vector passed by value"),
         _ => None,
     }
@@ -2155,8 +2167,9 @@ pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option
 ///   ([`quads`]: two `f64`, the halves), 32 whole in a ymm register in a
 ///   build for AVX (a vector of 32 bytes of the IR);
 /// - AArch64: up to 4 bytes in an integer register, 8 in a `d` register,
-///   16 whole in a `q` register ([`quads`]), more by the address of a copy
-///   and in memory;
+///   16 whole in a `q` register (one vector of the IR, [`whole_vectors`],
+///   two halves for the functions with variable arguments of Linux,
+///   [`quads`]), more by the address of a copy and in memory;
 /// - RISC-V 64 and LoongArch: in the integer registers of their
 ///   doublewords up to 16 bytes, as an `__int128` (at an even place
 ///   among variable arguments); more by the address of a copy and in
@@ -2195,6 +2208,9 @@ fn vector(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<Str
                 Class::Pieces(vec![(T::I64, 0)])
             }
             8 => Class::Pieces(vec![(T::F64, 0)]),
+            16 if matches!(conv, Conv::Apple64 | Conv::WinArm64) && pass != Pass::Variable => {
+                Class::Pieces(vec![(T::Vector(vector_lane(t, types)), 0)])
+            }
             16 => Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]),
             // A build for AVX: whole in a ymm register.
             32 if conv == Conv::SysV && pass != Pass::Variable && ymm() => {
@@ -2330,7 +2346,17 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     if sig.c_abi.is_none()
         && let Some(w) = params
             .iter()
-            .map(|t| vector_refused(t, conv, types, Pass::Named))
+            .enumerate()
+            .map(|(i, t)| {
+                // Windows on ARM64: the named ones of a function with
+                // variable arguments too.
+                let variable = match conv {
+                    Conv::Apple64 => named.is_some_and(|n| i >= n),
+                    Conv::WinArm64 => named.is_some(),
+                    _ => false,
+                };
+                vector_refused(t, conv, types, if variable { Pass::Variable } else { Pass::Named })
+            })
             .chain([vector_refused(ret, conv, types, Pass::Result)])
             .flatten()
             .next()
@@ -2351,24 +2377,33 @@ fn in_sse(t: T) -> bool {
     t.is_float() || t.is_vector()
 }
 
-/// The signature of a function of x86-64 System V without variable
-/// arguments, each vector of 16 bytes one value of the IR rather than the
-/// two halves [`signature`] gives (which the functions with variable
-/// arguments receive): the backend passes it in the same register of SSE,
-/// or at the same place of the stack, and nothing takes it apart. `sig` is
-/// what [`signature`] gave; that of the other targets is left as it is.
+/// The signature of a function of x86-64 System V or of AArch64 Linux
+/// without variable arguments, each vector of 16 bytes one value of the IR
+/// rather than the two halves [`signature`] gives (which the functions with
+/// variable arguments receive), those of a homogeneous aggregate on AArch64
+/// too: the backend passes it in the same register, or at the same place of
+/// the stack, and nothing takes it apart. `sig` is what [`signature`] gave;
+/// that of the other targets is left as it is (macOS and Windows on ARM64
+/// have whole vectors from the start).
 pub fn whole_vectors(sig: &mut Sig, params: &[Type], ret: &Type, conv: Conv, types: &Types) {
-    if conv != Conv::SysV {
+    if !matches!(conv, Conv::SysV | Conv::Aapcs64) {
         return;
     }
-    let halves = |t: &Type, c: &Class| {
-        matches!(c, Class::Pieces(ps) if ps.len() == 2) && has_vector(t, types) && quad_members(t, conv, types) == 1
+    // The vectors a class holds the halves of.
+    let count = |t: &Type, c: &Class| match c {
+        Class::Pieces(ps) if has_vector(t, types) => {
+            let n = quad_members(t, conv, types);
+            if ps.len() == 2 * n { n } else { 0 }
+        }
+        _ => 0,
     };
-    if halves(ret, &sig.ret) {
-        let t = T::Vector(sse_lane(ret, types));
-        sig.ret = Class::Pieces(vec![(t, 0)]);
+    let whole = |t: T, n: usize| Class::Pieces((0..n as u32).map(|k| (t, 16 * k)).collect());
+    let n = count(ret, &sig.ret);
+    if n > 0 {
+        let t = T::Vector(vector_lane(ret, types));
+        sig.ret = whole(t, n);
         sig.ir_ret = Some(t);
-        sig.extra_rets.clear();
+        sig.extra_rets = vec![t; n - 1];
     }
     // The number of each value in the order of the parameters, and the high
     // halves that are values no longer, by it.
@@ -2376,13 +2411,16 @@ pub fn whole_vectors(sig: &mut Sig, params: &[Type], ret: &Type, conv: Conv, typ
     let mut gone = vec![];
     for (i, p) in params.iter().enumerate().take(sig.params.len()) {
         at += sig.pads[i].len();
-        if halves(p, &sig.params[i]) {
-            let t = T::Vector(sse_lane(p, types));
-            let low = sig.order.get(at).copied().unwrap_or(at);
-            sig.ir_params[low] = t;
-            sig.params[i] = Class::Pieces(vec![(t, 0)]);
-            gone.push(at + 1);
-            at += 2;
+        let n = count(p, &sig.params[i]);
+        if n > 0 {
+            let t = T::Vector(vector_lane(p, types));
+            for _ in 0..n {
+                let low = sig.order.get(at).copied().unwrap_or(at);
+                sig.ir_params[low] = t;
+                gone.push(at + 1);
+                at += 2;
+            }
+            sig.params[i] = whole(t, n);
             continue;
         }
         at += match &sig.params[i] {
@@ -2410,15 +2448,15 @@ pub fn whole_vectors(sig: &mut Sig, params: &[Type], ret: &Type, conv: Conv, typ
 }
 
 /// The lane of the vector of the IR for a vector of 16 bytes, or for the
-/// aggregate that is one: that of its elements, of 64 bits for one whose
+/// aggregate that is one, or several on AArch64: that of its elements, of 64 bits for one whose
 /// elements have no lane (a vector of three of them).
-fn sse_lane(t: &Type, types: &Types) -> ryvex_ir::Lane {
+fn vector_lane(t: &Type, types: &Types) -> ryvex_ir::Lane {
     match t {
         Type::Vector(e, n, _) => {
             ryvex_ir::Lane::of(scalar(e)).filter(|l| l.count() == *n).unwrap_or(ryvex_ir::Lane::I64)
         }
-        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) | Type::Array(t, _) => sse_lane(t, types),
-        Type::Record(id) => types.record(*id).fields.first().map_or(ryvex_ir::Lane::I64, |f| sse_lane(&f.ty, types)),
+        Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) | Type::Array(t, _) => vector_lane(t, types),
+        Type::Record(id) => types.record(*id).fields.first().map_or(ryvex_ir::Lane::I64, |f| vector_lane(&f.ty, types)),
         _ => ryvex_ir::Lane::I64,
     }
 }
@@ -2495,7 +2533,11 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         // are left, it goes to the stack at a multiple of 16 bytes (the
         // backend aligns it) and no later float takes a register: values
         // the callee ignores fill those left.
-        let q = quad_members(p, conv, types);
+        let q = match &c {
+            // Windows on ARM64: a vector of 16 bytes, whole.
+            Class::Pieces(pieces) if conv == Conv::WinArm64 && pieces[0].0.is_vector() => pieces.len(),
+            _ => quad_members(p, conv, types),
+        };
         if q > 0 {
             if nf + q > fprs {
                 pad.extend(std::iter::repeat_n(T::F64, fprs.saturating_sub(nf)));
@@ -3800,7 +3842,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                 }
             }
             Class::Pieces(pieces) => {
-                let float = pieces[0].0.is_float();
+                let float = in_sse(pieces[0].0);
                 let n = if float { &mut nf } else { &mut ni };
                 if *n + pieces.len() <= 8 {
                     *n += pieces.len();
@@ -4271,7 +4313,11 @@ mod tests {
         assert_eq!(named(&two, Conv::Aapcs64), (f64s(&[0, 8, 16, 24]), None));
         assert_eq!(quad_members(&two, Conv::Aapcs64, &t), 2);
         assert_eq!(named(&five, Conv::Aapcs64), (Class::Indirect, None));
-        assert!(named(&two, Conv::WinArm64).1.is_some());
+        // Windows on ARM64 and macOS: whole vectors from the start.
+        let wholes = |t: T, n: u32| (Class::Pieces((0..n).map(|k| (t, 16 * k)).collect()), None);
+        assert_eq!(named(&two, Conv::WinArm64), wholes(T::Vector(ryvex_ir::Lane::F32), 2));
+        assert_eq!(named(&two, Conv::Apple64), wholes(T::Vector(ryvex_ir::Lane::F32), 2));
+        assert!(classify(&two, Conv::Apple64, &t, Pass::Variable).1.is_some());
         // Windows on x86-64: by the size alone.
         assert_eq!(named(&whole, Conv::Win64), (Class::Indirect, None));
         // A vector of one double: of the class MEMORY on x86-64, a vector
@@ -4311,7 +4357,7 @@ mod tests {
         assert_eq!(named(&split, Conv::Aapcs64), (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None));
         assert!(even_pair(&split, Conv::Aapcs64, &t));
         assert_eq!(named(&eights, Conv::Aapcs64), (f64s(&[0]), None));
-        assert!(named(&quads, Conv::Apple64).1.is_some());
+        assert_eq!(named(&quads, Conv::Apple64), wholes(T::Vector(ryvex_ir::Lane::F32), 1));
         // RISC-V 64 and LoongArch64: integers by size, by reference beyond
         // 16 bytes; PowerPC64: refused with a vector of 16 bytes as an
         // argument, as integers otherwise.

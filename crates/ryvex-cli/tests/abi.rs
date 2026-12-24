@@ -526,8 +526,15 @@ fn vectors_travel_as_clang_passes_them() {
             "vector of 16 bytes, whole on the stack at a multiple of 16 bytes: too few vector registers left",
         ],
     );
-    let out = explained("aarch64", VECTORS, &[]);
-    has(&out, &["vector of 16 bytes, whole in a vector register: q0", "vector in registers: bytes 0-7 in d1"]);
+    for target in ["aarch64", "aarch64-macos", "aarch64-windows"] {
+        let out = explained(target, VECTORS, &[]);
+        has(&out, &["vector of 16 bytes, whole in a vector register: q0", "vector in registers: bytes 0-7 in d1"]);
+        assert!(!out.contains("note: RYVEX does not pass"), "{target}:\n{out}");
+    }
+    let pairs =
+        "typedef float v4f __attribute__((vector_size(16))); struct p { v4f a, b; }; struct p f(struct p, struct p);";
+    let out = explained("aarch64-macos", pairs, &[]);
+    has(&out, &["homogeneous aggregate of vectors in registers: bytes 0-15 in q2, bytes 16-31 in q3"]);
     let out = explained("x86_64-windows", VECTORS, &[]);
     has(
         &out,
@@ -536,7 +543,7 @@ fn vectors_travel_as_clang_passes_them() {
     let out = explained("riscv64", VECTORS, &[]);
     has(&out, &["vector in registers: bytes 0-7 in a0, bytes 8-15 in a1"]);
     // Where clang wants vector registers RYVEX does not use: a note.
-    for target in ["i686", "ppc64le", "aarch64-macos"] {
+    for target in ["i686", "ppc64le"] {
         let out = explained(target, VECTORS, &[]);
         has(&out, &["note: RYVEX does not pass this signature as the C convention does (a vector"]);
     }
@@ -556,7 +563,7 @@ fn vectors_travel_as_clang_passes_them() {
 
 #[test]
 fn ryvex_c_and_clang_agree_on_vectors() {
-    for target in ["x86_64", "aarch64", "riscv64", "x86_64-windows"] {
+    for target in ["x86_64", "aarch64", "riscv64", "x86_64-windows", "aarch64-macos", "aarch64-windows"] {
         let Some((out, code)) = check(target, VECTORS) else { continue };
         assert_eq!(code, Some(0), "{target}:\n{out}");
         has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);

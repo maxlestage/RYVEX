@@ -156,6 +156,8 @@ pub enum ExprKind {
     /// A call of a function of the headers of the vectors of x86
     /// ([`crate::simd`]), its arguments of the types of its parameters.
     Intrinsic(&'static crate::simd::Row, Vec<Expr>),
+    /// The same for those of `<arm_neon.h>` ([`crate::simd::neon`]).
+    Neon(&'static crate::simd::neon::Row, Vec<Expr>),
 }
 
 /// An atomic operation: on an `_Atomic` object, or on any object with the
