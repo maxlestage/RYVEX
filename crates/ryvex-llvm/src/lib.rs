@@ -178,6 +178,7 @@ mod funclets;
 mod half;
 mod intrinsics;
 mod labels;
+mod lanes;
 mod lexer;
 mod masked;
 mod memory;

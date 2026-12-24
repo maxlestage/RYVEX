@@ -123,7 +123,7 @@ impl Fx<'_, '_> {
     }
 
     /// The bits of a mask of `n` lanes, one value of 0 or 1 for each.
-    fn mask_bits(&mut self, mask: &Arg, n: usize) -> Result<Vec<Value>, Error> {
+    pub(crate) fn mask_bits(&mut self, mask: &Arg, n: usize) -> Result<Vec<Value>, Error> {
         match self.lay().resolve(&mask.ty)? {
             Ty::Vector(m, e) if *m as usize == n && matches!(**e, Ty::Int(1)) => {}
             t => return err(format!("a mask of type {} for {n} lanes", show(t))),

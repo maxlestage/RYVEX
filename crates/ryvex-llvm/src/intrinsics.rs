@@ -73,7 +73,7 @@ impl Fx<'_, '_> {
         }
     }
 
-    fn const_arg(&self, a: &Arg) -> Option<i128> {
+    pub(crate) fn const_arg(&self, a: &Arg) -> Option<i128> {
         self.const_int(&crate::llvm::Typed { ty: a.ty.clone(), value: a.value.clone() })
     }
 
@@ -270,12 +270,18 @@ impl Fx<'_, '_> {
                 let t = self.scalar(ret)?.ty();
                 return Ok(vec![self.iconst(t, if min { 0 } else { u64::MAX })]);
             }
+            // Copied by elements that no thread sees half written.
+            "memcpy" | "memmove" | "memset" if parts.get(1) == Some(&"element") => {
+                return err(format!("the intrinsic @{name} is not supported"));
+            }
             "memcpy" | "memmove" | "memset" => return self.mem(base, args).map(|_| vec![]),
             "debugtrap" if self.cx.x86_insts => {
                 self.breakpoint();
                 return Ok(vec![]);
             }
-            "trap" | "debugtrap" | "ubsantrap" => {
+            // `llvm.fake.use`: a value that a debugger may look at.
+            "fake" => return Ok(vec![]),
+            "trap" | "debugtrap" | "ubsantrap" | "looptrap" => {
                 self.trap();
                 return Ok(vec![]);
             }
@@ -306,6 +312,10 @@ impl Fx<'_, '_> {
                 return Ok(vec![]);
             }
             "va_end" => return Ok(vec![]),
+            "masked" if matches!(parts.get(1), Some(&("udiv" | "sdiv" | "urem" | "srem"))) => {
+                return self.masked_division(name, parts[1], ret, args);
+            }
+            "get" if name.starts_with("llvm.get.active.lane.mask.") => return self.active_lanes(ret, args),
             "masked" => return self.masked(name, parts.get(1).copied().unwrap_or(""), ret, args),
             "va_copy" => {
                 let (d, s) = (self.arg1(a(0)?)?, self.arg1(a(1)?)?);
@@ -593,13 +603,7 @@ impl Fx<'_, '_> {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
                 let max = base == "maximumnum";
-                Ok(x.into_iter()
-                    .zip(y)
-                    .map(|(x, y)| {
-                        let m = self.minmax(max, x, y);
-                        self.order_zeros(max, x, y, m)
-                    })
-                    .collect())
+                Ok(x.into_iter().zip(y).map(|(x, y)| self.minimum_number(max, x, y)).collect())
             }
             b if libm(b).is_some() => {
                 let f = libm(b).expect("checked");
@@ -754,10 +758,22 @@ impl Fx<'_, '_> {
                         }
                         "fmax" | "fmin" => self.minmax(op == "fmax", acc, x),
                         "fmaximum" | "fminimum" => self.minimum(op == "fmaximum", acc, x),
+                        "fmaximumnum" | "fminimumnum" => self.minimum_number(op == "fmaximumnum", acc, x),
                         o => return err(format!("the reduction {o} is not supported")),
                     };
                 }
                 Ok(vec![acc])
+            }
+            "vector" => match self.vector_intrinsic(name, &parts[1..], ret, args)? {
+                Some(r) => Ok(r),
+                None => err(format!("the intrinsic @{name} is not supported")),
+            },
+            // The name of LLVM 21 for `llvm.vector.partial.reduce.add`.
+            "experimental" if name.starts_with("llvm.experimental.vector.partial.reduce.add.") => {
+                match self.vector_intrinsic(name, &parts[2..], ret, args)? {
+                    Some(r) => Ok(r),
+                    None => err(format!("the intrinsic @{name} is not supported")),
+                }
             }
             "experimental" if two == "experimental.cttz" => {
                 // The index of the first element that is not zero, or the count.
@@ -820,6 +836,18 @@ impl Fx<'_, '_> {
         let m = self.select(c, x, y);
         let nan = self.fcmp(FCond::Ne, x, x);
         let m = self.select(nan, x, m);
+        self.order_zeros(max, x, y, m)
+    }
+
+    /// `llvm.maximumnum` (`max`) or `llvm.minimumnum`: the other when one is
+    /// a NaN, and of two zeros -0 the smaller.
+    fn minimum_number(&mut self, max: bool, x: Value, y: Value) -> Value {
+        if self.ty(x) == Type::I16 {
+            let (x, y) = (self.widened_half(x), self.widened_half(y));
+            let r = self.minimum_number(max, x, y);
+            return self.rounded_half(r);
+        }
+        let m = self.minmax(max, x, y);
         self.order_zeros(max, x, y, m)
     }
 

@@ -167,3 +167,63 @@ fn atomic_operations_on_each_element_are_refused() {
         error(&text);
     }
 }
+
+/// The intrinsics that move the elements of vectors, and divisions under a
+/// mask.
+#[test]
+fn intrinsics_on_elements() {
+    // Each gives a vector, whose elements are the digits of the result.
+    let digits = |call: &str, n: usize, want: i64| {
+        let mut text = String::from(
+            "@a = global <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n@b = global <4 x i32> <i32 5, i32 6, i32 7, i32 8>\n\
+             @m = global [4 x i8] c\"\\01\\00\\01\\01\"\ndefine i32 @main() {\n  %a = load volatile <4 x i32>, ptr @a\n  \
+             %b = load volatile <4 x i32>, ptr @b\n  %m8 = load volatile <4 x i8>, ptr @m\n  \
+             %m = trunc <4 x i8> %m8 to <4 x i1>\n",
+        );
+        text += &format!("  {call}\n  %s0 = add i32 0, 0\n");
+        for i in 0..n {
+            text += &format!("  %e{i} = extractelement <{n} x i32> %v, i32 {i}\n  %t{i} = mul i32 %s{i}, 10\n");
+            text += &format!("  %s{} = add i32 %t{i}, %e{i}\n", i + 1);
+        }
+        text += &format!("  ret i32 %s{n}\n}}\n");
+        assert_eq!(value(&text), want, "{call}");
+    };
+    let v4 = "<4 x i32>";
+    digits(&format!("%v = call {v4} @llvm.vector.reverse.v4i32({v4} %a)"), 4, 4321);
+    digits(&format!("%v = call {v4} @llvm.vector.splice.left.v4i32({v4} %a, {v4} %b, i32 1)"), 4, 2345);
+    digits(&format!("%v = call {v4} @llvm.vector.splice.right.v4i32({v4} %a, {v4} %b, i32 1)"), 4, 4567);
+    digits(
+        &format!("%v = call {v4} @llvm.vector.insert.v4i32.v2i32({v4} %a, <2 x i32> <i32 8, i32 9>, i64 2)"),
+        4,
+        1289,
+    );
+    digits(&format!("%v = call <2 x i32> @llvm.vector.extract.v2i32.v4i32({v4} %a, i64 2)"), 2, 34);
+    digits(&format!("%v = call <8 x i32> @llvm.vector.interleave2.v8i32({v4} %a, {v4} %b)"), 8, 15263748);
+    let two = format!("%w = call {{ <2 x i32>, <2 x i32> }} @llvm.vector.deinterleave2.v4i32({v4} %a)");
+    digits(&format!("{two}\n  %v = extractvalue {{ <2 x i32>, <2 x i32> }} %w, 1"), 2, 24);
+    let sum = "@llvm.vector.partial.reduce.add.v2i32.v2i32.v4i32";
+    digits(
+        &format!(
+            "%w = call <2 x i32> {sum}(<2 x i32> <i32 1, i32 0>, {v4} %a)\n  %x = call i32 @llvm.vector.reduce.add.v2i32(<2 x i32> %w)\n  %v = insertelement <1 x i32> poison, i32 %x, i32 0"
+        ),
+        1,
+        11,
+    );
+    // An element that is not of the mask would divide by zero.
+    digits(
+        &format!(
+            "%w = call {v4} @llvm.masked.udiv.v4i32({v4} %b, {v4} <i32 1, i32 0, i32 2, i32 4>, <4 x i1> %m)\n  %v = shufflevector {v4} %w, {v4} poison, <3 x i32> <i32 0, i32 2, i32 3>"
+        ),
+        3,
+        532,
+    );
+    for (base, end, want) in [("0", "2", 1100), ("3", "9", 1111), ("9", "3", 0), ("-2", "-1", 1000), ("-2", "1", 0)] {
+        digits(
+            &format!(
+                "%w = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i32(i32 {base}, i32 {end})\n  %v = zext <4 x i1> %w to {v4}"
+            ),
+            4,
+            want,
+        );
+    }
+}
