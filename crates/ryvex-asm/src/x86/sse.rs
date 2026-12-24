@@ -321,6 +321,10 @@ const GATHERS: [(&str, u8, bool, u8, u8); 8] = [
 /// opcode after `0F 3A`.
 const CHOICES: [(&str, u8); 3] = [("vblendvps", 0x4a), ("vblendvpd", 0x4b), ("vpblendvb", 0x4c)];
 
+/// The multiplication and addition of one lane of FMA4, of some processors
+/// of AMD, whose four operands are apart: the opcode after `0F 3A`.
+const FMA4: [(&str, u8); 2] = [("vfmaddss", 0x6a), ("vfmaddsd", 0x6b)];
+
 /// The other names of AVX alone, with a form of their own in [`encode`].
 const AVX_ONLY: [&str; 10] = [
     "vpermq",
@@ -434,6 +438,7 @@ pub fn known(name: &str) -> bool {
         || MASKED.iter().any(|a| a.0 == name)
         || GATHERS.iter().any(|a| a.0 == name)
         || CHOICES.iter().any(|a| a.0 == name)
+        || FMA4.iter().any(|a| a.0 == name)
         || AVX_ONLY.contains(&name)
         || of_ymm(name).is_some()
         || fused(name).is_some()
@@ -619,6 +624,20 @@ pub fn encode(name: &str, suffix: Option<Size>, ops: &[Op], w: &mut Writer) -> R
         let c = Code { prefix: P66, map: MAP3, op, w: false };
         let register = Expr::number(i64::from(mask.n) << 4);
         return w.vex(c, class == Class::Y, d.n, Some(a.n), b, Some((&register, 1)));
+    }
+    if let Some(&(_, op)) = FMA4.iter().find(|a| a.0 == name) {
+        // One of the two last operands may be in memory: W says which one is
+        // in the place that may.
+        let [Op::Reg(d), Op::Reg(a), b, c] = ops else { return wrong() };
+        let (place, last, w1) = if is_mem(b) { (b, c, false) } else { (c, b, true) };
+        let Op::Reg(last) = last else { return wrong() };
+        let other = matches!(place, Op::Reg(r) if r.class != Class::X);
+        if other || [d, a, last].iter().any(|r| r.class != Class::X) {
+            return wrong();
+        }
+        let c = Code { prefix: P66, map: MAP3, op, w: w1 };
+        let register = Expr::number(i64::from(last.n) << 4);
+        return w.vex(c, false, d.n, Some(a.n), place, Some((&register, 1)));
     }
     if let Some((base, y)) = of_ymm(name) {
         let [Op::Reg(Reg { class: Class::X, n }), src] = ops else { return wrong() };

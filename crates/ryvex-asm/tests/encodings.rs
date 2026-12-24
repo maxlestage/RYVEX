@@ -506,6 +506,12 @@ fn vectors(long: bool) -> Vec<String> {
         }
         out.push(format!("{op} %ymm1, %xmm1, %xmm2, %xmm3"));
     }
+    for op in ["vfmaddss", "vfmaddsd"] {
+        out.extend(pairs(xmm, xmm).map(|(a, b)| format!("{op} {a}, {b}, {}, {a}", xmm[1])));
+        out.extend(mem.iter().map(|m| format!("{op} {}, {m}, {}, {}", xmm[1], xmm[0], xmm[1])));
+        out.extend(mem.iter().map(|m| format!("{op} {m}, {}, {}, {}", xmm[1], xmm[0], xmm[1])));
+        out.push(format!("{op} %xmm1, %ymm1, %xmm2, %xmm3"));
+    }
     let bases = if long { ["(%rax,", "8(%r9,", "(%rbp,", "(,"] } else { ["(%eax,", "8(%ecx,", "(%ebp,", "(,"] };
     for op in ["dd", "dq", "qd", "qq"]
         .map(|x| format!("vpgather{x}"))
