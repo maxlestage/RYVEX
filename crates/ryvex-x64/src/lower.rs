@@ -288,6 +288,9 @@ struct Lower<'a> {
     /// The load each multiplication-addition reads from memory itself
     /// ([`Inst::FmaMem`]).
     fma_mem: HashMap<Value, Value>,
+    /// The rotations: the value turned, and by how many bits to the left
+    /// ([`ryvex_codegen::bits::rotation`]).
+    rotations: HashMap<Value, (Value, u8)>,
     /// The loads of another block that the operations reading them read
     /// again from memory (see [`ryvex_codegen::reread`]): not made where
     /// they are.
@@ -585,6 +588,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         rmw: vec![false; f.insts.len()],
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
+        rotations: HashMap::new(),
         reread: vec![],
         sret: None,
         wide: false,
@@ -602,6 +606,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 && l.float_select(v).is_some()
             {
                 seen.chosen[c.index()] = true;
+            }
+        }
+    }
+    // Two shifts of a value put together are a rotation of it.
+    for &b in &p.order {
+        let insts = &f.block(b).insts;
+        for &v in insts {
+            if let Some(r) = ryvex_codegen::bits::rotation(f, v, insts, &p.uses) {
+                r.shifts.iter().for_each(|s| l.fused[s.index()] = true);
+                l.rotations.insert(v, (r.value, r.left));
             }
         }
     }
@@ -2121,6 +2135,11 @@ impl Lower<'_> {
             }
             _ => (a, b),
         };
+        if let Some(&(x, left)) = self.rotations.get(&v) {
+            let (d, x) = (self.reg(v), self.reg(x));
+            self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
+            return self.e(Inst::ShiftImm { op: Shift::Rol, s, dst: d, imm: left });
+        }
         // A load folded into the operation ([`Lower::foldable_load`]) is
         // its second operand; one of another block read again here
         // ([`Lower::reads_again`]) too, unless it is the first operand of an

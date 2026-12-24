@@ -64,6 +64,45 @@ pub fn expand<'a>(
     std::borrow::Cow::Owned(g)
 }
 
+/// The rotations of integers of 32 and 64 bits by a constant: `x << k | x >>
+/// (bits - k)` of one value, whose two shifts are read there alone.
+pub struct Rotation {
+    pub value: Value,
+    /// To the left, from 1 to the width less 1.
+    pub left: u8,
+    pub shifts: [Value; 2],
+}
+
+/// What a backend with an instruction for it makes of `v`, one of the
+/// instructions `insts` of a block with the two shifts (`uses`: how many
+/// times each value is read).
+pub fn rotation(f: &Function, v: Value, insts: &[Value], uses: &[u32]) -> Option<Rotation> {
+    let Inst::Bin(BinOp::Or | BinOp::Xor, p, q, _) = *f.inst(v) else { return None };
+    let bits = match f.ty(v) {
+        Some(Type::I32) => 32,
+        Some(Type::I64) => 64,
+        _ => return None,
+    };
+    // Which way, of what, by how many bits.
+    let shift = |s: Value| {
+        let Inst::Bin(op @ (BinOp::Shl | BinOp::LShr), x, k, _) = *f.inst(s) else { return None };
+        let Inst::Iconst(k) = *f.inst(k) else { return None };
+        (uses[s.index()] == 1).then_some((op, x, k))
+    };
+    let (p_shift, q_shift) = (shift(p)?, shift(q)?);
+    let (left, right) = if p_shift.0 == BinOp::Shl { (p_shift, q_shift) } else { (q_shift, p_shift) };
+    let turns = left.0 == BinOp::Shl
+        && right.0 == BinOp::LShr
+        && left.1 == right.1
+        && (1..bits).contains(&left.2)
+        && right.2 == bits - left.2;
+    (turns && insts.contains(&p) && insts.contains(&q)).then_some(Rotation {
+        value: left.1,
+        left: left.2 as u8,
+        shifts: [p, q],
+    })
+}
+
 struct Emit<'f> {
     f: &'f mut Function,
     out: &'f mut Vec<Value>,
@@ -287,5 +326,25 @@ b2:
             let run = |m: &Module| interp::run(m, "f", &[x], 100_000).expect("runs").code;
             assert_eq!(run(&m), run(&n), "{x}");
         }
+    }
+
+    #[test]
+    fn two_shifts_of_a_value_are_a_rotation() {
+        let turns = |ty: &str, first: &str, second: &str, both: &str| {
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @f({ty}, {ty}) -> {ty} {{\nb0:\n  v0:{ty} = param 0\n  v1:{ty} = param 1\n  \
+                 v2:{ty} = iconst 7\n  v3:{ty} = iconst 25\n  v4:{ty} = {first}\n  v5:{ty} = {second}\n  \
+                 v6:{ty} = {both}\n  ret v6\n}}\n"
+            ))
+            .unwrap();
+            rotation(&f, Value(6), &f.blocks[0].insts, &f.use_counts()).map(|r| (r.value.0, r.left))
+        };
+        assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v5"), Some((0, 7)));
+        assert_eq!(turns("i32", "lshr v1, v2", "shl v1, v3", "xor v4, v5"), Some((1, 25)));
+        // Of another width, of two values, of the sign, one read twice.
+        assert_eq!(turns("i64", "shl v0, v2", "lshr v0, v3", "or v4, v5"), None);
+        assert_eq!(turns("i32", "shl v0, v2", "lshr v1, v3", "or v4, v5"), None);
+        assert_eq!(turns("i32", "shl v0, v2", "ashr v0, v3", "or v4, v5"), None);
+        assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v4"), None);
     }
 }

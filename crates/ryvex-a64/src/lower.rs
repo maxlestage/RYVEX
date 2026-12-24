@@ -100,6 +100,9 @@ struct Lower<'a> {
     /// lowered read, at no offset: the log2 of the size of what they move,
     /// or `None` when it differs from one to the other.
     addresses: std::collections::HashMap<Value, Option<u32>>,
+    /// The rotations: the value turned, and by how many bits to the left
+    /// ([`ryvex_codegen::bits::rotation`]).
+    rotations: std::collections::HashMap<Value, (Value, u8)>,
     /// The truncations of an `i64` to an `i32` that only read the low 32
     /// bits of their register: the register of the `i64` (see
     /// [`low_halves`]).
@@ -421,6 +424,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         addresses: std::collections::HashMap::new(),
+        rotations: std::collections::HashMap::new(),
         low_halves: low_halves(f),
         flags_now: None,
     };
@@ -580,6 +584,13 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 made.iter().for_each(|m| l.fused[m.index()] = true);
             }
         }
+        // Two shifts of a value put together are a rotation of it.
+        for &v in &data.insts {
+            if let Some(r) = ryvex_codegen::bits::rotation(f, v, &data.insts, &p.uses) {
+                r.shifts.iter().for_each(|s| l.fused[s.index()] = true);
+                l.rotations.insert(v, (r.value, r.left));
+            }
+        }
         // A shift that only an addition or a subtraction of the block reads
         // is the shifted operand of that instruction.
         for &v in &data.insts {
@@ -669,6 +680,7 @@ impl Lower<'_> {
                 | Inst::Neg { .. }
                 | Inst::Not { .. }
                 | Inst::Bits { .. }
+                | Inst::Ror { .. }
                 | Inst::Csel { .. }
                 | Inst::Csx { .. }
                 | Inst::Cset { .. }
@@ -1514,6 +1526,10 @@ impl Lower<'_> {
         let t = self.ty(v);
         let w = wide(t);
         let d = self.reg(v);
+        if let Some(&(x, left)) = self.rotations.get(&v) {
+            let src = self.reg(x);
+            return self.e(Inst::Ror { wide: w, dst: d, src, imm: t.bits() as u8 - left });
+        }
         let ra = self.reg(a);
         if t.is_float() {
             let rb = self.reg(b);

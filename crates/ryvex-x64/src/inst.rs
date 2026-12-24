@@ -133,6 +133,8 @@ pub enum Alu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shift {
+    /// A rotation to the left.
+    Rol = 0,
     Shl = 4,
     Shr = 5,
     Sar = 7,

@@ -296,6 +296,13 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `ror` by a constant.
+    Ror {
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
     /// `mvn`.
     Not {
         wide: bool,
@@ -772,6 +779,7 @@ impl MachInst for Inst {
             | Inst::Neg { dst, src, .. }
             | Inst::Not { dst, src, .. }
             | Inst::Bits { dst, src, .. }
+            | Inst::Ror { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::MovHigh { dst, src }
             | Inst::FNeg { dst, src, .. }
@@ -1516,6 +1524,11 @@ impl Asm {
             }
             Inst::Neg { wide, dst, src } => self.w(sf(*wide) | 0x4b00_03e0 | gpr(*src) << 16 | gpr(*dst)),
             Inst::Bits { word, wide, dst, src } => self.w(sf(*wide) | word | gpr(*src) << 5 | gpr(*dst)),
+            // `extr` of a register and itself.
+            Inst::Ror { wide, dst, src, imm } => {
+                let n = if *wide { 0x8040_0000 } else { 0 };
+                self.w(n | 0x1380_0000 | gpr(*src) << 16 | u32::from(*imm) << 10 | gpr(*src) << 5 | gpr(*dst))
+            }
             Inst::Not { wide, dst, src } => self.w(sf(*wide) | 0x2a20_03e0 | gpr(*src) << 16 | gpr(*dst)),
             Inst::Cmp { wide, a, b } => self.w(sf(*wide) | 0x6b00_001f | gpr(*b) << 16 | gpr(*a) << 5),
             Inst::CmpSext { from, a, b } => {
@@ -2051,6 +2064,9 @@ mod tests {
         // uxtb w0, w1 / sxtw x0, w1
         assert_eq!(one(Inst::Bfm { signed: false, wide: false, dst: x(0), src: x(1), immr: 0, imms: 7 }), [0x53001c20]);
         assert_eq!(one(Inst::Bfm { signed: true, wide: true, dst: x(0), src: x(1), immr: 0, imms: 31 }), [0x93407c20]);
+        // ror w0, w1, #25; ror x0, x1, #51
+        assert_eq!(one(Inst::Ror { wide: false, dst: x(0), src: x(1), imm: 25 }), [0x13816420]);
+        assert_eq!(one(Inst::Ror { wide: true, dst: x(0), src: x(1), imm: 51 }), [0x93c1cc20]);
         // fadd d0, d1, d2
         assert_eq!(one(Inst::FAlu { op: FOp::Add, double: true, dst: v(0), a: v(1), b: v(2) }), [0x1e622820]);
         // fmadd d0, d1, d2, d3 / fmsub s4, s5, s6, s7 / fnmsub d8, d9, d10, d11 / fnmadd s1, s2, s3, s4
