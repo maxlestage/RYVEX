@@ -2055,9 +2055,9 @@ fn values_two_modules_would_not_pass_alike_are_refused() {
                 ret float %r\n}\n";
     ryvex_llvm::import(&format!("{linux}{ours}"), Arch::X86_64).unwrap();
     let call =
-        "declare void @o(<2 x i32>)\ndefine void @g() {\n  call void @o(<2 x i32> zeroinitializer)\n  ret void\n}\n";
+        "declare void @o(<3 x i32>)\ndefine void @g() {\n  call void @o(<3 x i32> zeroinitializer)\n  ret void\n}\n";
     let e = error(&format!("{linux}{call}"));
-    assert!(e.message.contains("an argument of type <2 x i32> shared with another module"), "{e}");
+    assert!(e.message.contains("an argument of type <3 x i32> shared with another module"), "{e}");
     ryvex_llvm::import(&format!("{linux}{}", split("internal", "<4 x float>")), Arch::X86_64).unwrap();
     let avx = format!(
         "{linux}define <8 x float> @mk() #0 {{\n  ret <8 x float> zeroinitializer\n}}\n\

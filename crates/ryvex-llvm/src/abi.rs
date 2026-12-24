@@ -353,7 +353,10 @@ impl Pass {
 /// `{ <2 x float>, <2 x float> }`, `{ <2 x float>, float }`... So are its
 /// eightbytes of floats of 16 bits: `<2 x half>`, `<4 x half>` (with a
 /// `float` in them too), of which LLVM makes a vector of 8 `half`s in the
-/// same register. Empty for the other conventions, where they are floats.
+/// same register. A vector of integers of 8 bytes or less
+/// ([`small_integers`]) is in the low bytes of such a register too: rustc
+/// passes a `u8x8` so. Empty for the other conventions, where the elements
+/// cross one by one.
 pub fn float_pairs(lay: &Layout, ty: &Ty) -> Result<Vec<(u64, usize)>, Error> {
     let mut out = vec![];
     if lay.abi == Abi::SysV {
@@ -366,6 +369,7 @@ fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<(u64, usize)>
     match lay.resolve(ty)? {
         Ty::Vector(2, e) if *lay.resolve(e)? == Ty::Float => out.push((base, 2)),
         Ty::Vector(n @ 1..=4, e) if *lay.resolve(e)? == Ty::Half => out.push((base, *n as usize)),
+        Ty::Vector(n, _) if small_integers(lay, ty)? => out.push((base, *n as usize)),
         Ty::Struct(fields, packed) => {
             let (offsets, _) = lay.offsets(fields, *packed)?;
             for (f, o) in fields.iter().zip(offsets) {
@@ -381,6 +385,15 @@ fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<(u64, usize)>
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a type is a vector of integers that fill 8 bytes or less, as many
+/// as a power of two: LLVM adds elements to fill a register of SSE. (One of
+/// one element is that element.)
+fn small_integers(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+    let Ty::Vector(n, e) = lay.resolve(ty)? else { return Ok(false) };
+    let Ty::Int(bits @ (8 | 16 | 32)) = lay.resolve(e)? else { return Ok(false) };
+    Ok(*n > 1 && n.is_power_of_two() && *n * u64::from(*bits) <= 64)
 }
 
 /// The values a result of type `ty` crosses a call as, on x86-64 System
@@ -654,6 +667,10 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     if !float_pairs(lay, ty)?.is_empty() {
         if matches!(ty, Ty::Vector(..)) {
             return Ok(Pass::FloatPair);
+        }
+        if !float_pairs(lay, ty)?.is_empty() && split_vectors(lay, ty)? {
+            // Never with a function of another module.
+            return Ok(Pass::Leaves(lay.crossing(ty)?));
         }
         return Err(Error::new(
             0,
@@ -933,10 +950,10 @@ pub fn split_vectors(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
     }
     Ok(match lay.resolve(ty)? {
         Ty::Vector(n, _) => *n > 1 && float_pairs(lay, ty)?.is_empty(),
-        Ty::Array(_, e) => split_vectors(lay, e)?,
+        Ty::Array(_, e) => split_vectors(lay, e)? || small_integers(lay, e)?,
         Ty::Struct(fields, _) => {
             for f in fields {
-                if split_vectors(lay, f)? {
+                if split_vectors(lay, f)? || small_integers(lay, f)? {
                     return Ok(true);
                 }
             }

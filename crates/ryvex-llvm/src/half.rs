@@ -133,13 +133,15 @@ impl Fx<'_, '_> {
     /// x86-64: the `f64` of the low 8 bytes of the register of SSE that a
     /// vector of [`crate::abi::float_pairs`] is in.
     pub(crate) fn sse_register(&mut self, elements: &[Value]) -> Value {
-        if self.ty(elements[0]) != Type::I16 {
+        let t = self.ty(elements[0]);
+        if t.is_float() {
             return self.float_pair(elements);
         }
+        let width = 8 * u64::from(t.bytes());
         let mut word = self.iconst(Type::I64, 0);
         for (i, &e) in elements.iter().enumerate() {
             let e = self.resize(e, Type::I64);
-            let e = if i == 0 { e } else { self.bin_k(BinOp::Shl, e, 16 * i as u64) };
+            let e = if i == 0 { e } else { self.bin_k(BinOp::Shl, e, width * i as u64) };
             word = self.bin(BinOp::Or, word, e);
         }
         self.cast(CastOp::Bitcast, word, Type::F64)
@@ -147,13 +149,14 @@ impl Fx<'_, '_> {
 
     /// The `n` elements of type `of` of such a vector.
     pub(crate) fn sse_lanes(&mut self, of: Type, n: usize, v: Value) -> Vec<Value> {
-        if of != Type::I16 {
+        if of.is_float() {
             return self.float_halves(v).to_vec();
         }
+        let width = 8 * u64::from(of.bytes());
         let word = self.cast(CastOp::Bitcast, v, Type::I64);
         let element = |i: usize| {
-            let e = if i == 0 { word } else { self.bin_k(BinOp::LShr, word, 16 * i as u64) };
-            self.resize(e, Type::I16)
+            let e = if i == 0 { word } else { self.bin_k(BinOp::LShr, word, width * i as u64) };
+            self.resize(e, of)
         };
         (0..n).map(element).collect()
     }

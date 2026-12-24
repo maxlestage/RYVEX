@@ -954,6 +954,76 @@ fn floats_to_i128_that_saturate() {
     }
 }
 
+/// x86-64: vectors of integers of 8 bytes or less between a module RYVEX
+/// makes and one clang makes, as arguments, results and members of a result,
+/// in the low bytes of a register of SSE: rustc passes the masks of
+/// `core::simd` so.
+#[test]
+fn small_vectors_of_integers_cross_calls_in_sse_registers() {
+    if !works("clang", &["--version"]) || !works("cc", &["--version"]) || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: not an x86-64, or clang or cc is missing");
+        return;
+    }
+    let types = ["<8 x i8>", "<4 x i8>", "<2 x i8>", "<4 x i16>", "<2 x i16>", "<2 x i32>"];
+    let triple = "target triple = \"x86_64-unknown-linux-gnu\"\n";
+    let (mut callee, mut caller, mut body) = (triple.to_string(), triple.to_string(), String::new());
+    for (i, ty) in types.iter().enumerate() {
+        let head = format!("{ty} @f{i}({ty} %a, i32 %n, {ty} %b, double %d)");
+        let pair = format!("{{ {ty}, {ty} }} @g{i}({ty} %a, {ty} %b)");
+        callee += &format!(
+            "define {head} {{\n  %s = shl {ty} %b, splat ({0} 1)\n  %r = sub {ty} %a, %s\n  ret {ty} %r\n}}\n\
+             define {pair} {{\n  %x = insertvalue {{ {ty}, {ty} }} poison, {ty} %b, 0\n  \
+             %y = insertvalue {{ {ty}, {ty} }} %x, {ty} %a, 1\n  ret {{ {ty}, {ty} }} %y\n}}\n",
+            &ty[5..ty.len() - 1],
+        );
+        caller += &format!("declare {head}\ndeclare {pair}\n@v{i} = global {ty} zeroinitializer\n");
+        let n = ty[1..2].parse::<u32>().unwrap();
+        let e = &ty[5..ty.len() - 1];
+        let list = |from: u32| (0..n).map(|k| format!("{e} {}", 7 * k + from)).collect::<Vec<_>>().join(", ");
+        body += &format!(
+            "  store volatile {ty} <{}>, ptr @v{i}\n  %a{i} = load volatile {ty}, ptr @v{i}\n  \
+             %r{i} = call {ty} @f{i}({ty} %a{i}, i32 1, {ty} <{}>, double 1.0)\n  \
+             %p{i} = call {{ {ty}, {ty} }} @g{i}({ty} %r{i}, {ty} %a{i})\n  \
+             %x{i} = extractvalue {{ {ty}, {ty} }} %p{i}, 0\n  %y{i} = extractvalue {{ {ty}, {ty} }} %p{i}, 1\n  \
+             %z{i} = xor {ty} %x{i}, %y{i}\n",
+            list(3),
+            list(90),
+        );
+        for k in 0..n {
+            body += &format!(
+                "  %e{i}.{k} = extractelement {ty} %z{i}, i32 {k}\n  %w{i}.{k} = sext {e} %e{i}.{k} to i64\n  \
+                 call i32 (ptr, ...) @printf(ptr @text, i64 %w{i}.{k})\n"
+            );
+        }
+    }
+    caller += "@text = constant [5 x i8] c\"%ld\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\n";
+    caller += &format!("define i32 @main() {{\n{body}  ret i32 0\n}}\n");
+    let dir = TempDir::new("small_vectors");
+    let mut objects = vec![];
+    for (name, text) in [("callee", &callee), ("caller", &caller)] {
+        let ll = dir.path(&format!("{name}.ll"));
+        std::fs::write(&ll, text).unwrap();
+        let theirs = dir.path(&format!("{name}-clang.o"));
+        run_tool("clang", &["-O1", "-w", "-c", ll.to_str().unwrap(), "-o", theirs.to_str().unwrap()]).unwrap();
+        let (plain, _) = import(text, Arch::X86_64).unwrap();
+        let ours = dir.path(&format!("{name}.o"));
+        let obj = ryvex_x64::X64.compile(&plain).unwrap();
+        std::fs::write(&ours, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+        objects.push([theirs, ours]);
+    }
+    let run = |i: usize, j: usize| {
+        let exe = dir.path(&format!("{i}{j}"));
+        let (a, b) = (objects[0][i].to_str().unwrap(), objects[1][j].to_str().unwrap());
+        run_tool("cc", &[a, b, "-o", exe.to_str().unwrap(), "-no-pie"]).unwrap();
+        run_exe(&exe).unwrap()
+    };
+    let want = run(0, 0);
+    assert_eq!(want.0.lines().count(), 22);
+    for (i, j) in [(0, 1), (1, 0), (1, 1)] {
+        assert_eq!(run(i, j), want, "{i} {j}");
+    }
+}
+
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
 /// bytes in `d` registers then in 8 bytes of the stack, homogeneous
 /// aggregates of vectors of 8 and of 16 bytes in vector registers in a row
