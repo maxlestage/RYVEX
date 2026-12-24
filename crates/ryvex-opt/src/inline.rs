@@ -142,9 +142,11 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
         if alone[i] {
             continue;
         }
-        // Those of the callees marked `alwaysinline`, and all of them.
-        let (mut always, mut count) = (0, 0);
-        while count - always < MAX_PER_CALLER && always < ALWAYS_PER_CALLER {
+        // Those of the callees marked `alwaysinline`, and the others: once
+        // these are too many, only the first are inlined.
+        let (mut always, mut others) = (0, 0);
+        while always < ALWAYS_PER_CALLER {
+            let always_only = always_only || others >= MAX_PER_CALLER;
             let graph = Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only };
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
                 break;
@@ -159,10 +161,16 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             }
             calls[j] -= 1;
             inline_call(&mut m.functions[i], b, at, &callee, in_loop);
+            // (The search reads only the size of the function it is in.)
+            facts[i].size = m.functions[i].size();
+            match callee.inline {
+                Inline::Always => always += 1,
+                _ => others += 1,
+            }
+        }
+        if always + others > 0 {
             facts[i] = Facts::of(&m.functions[i]);
             changed = true;
-            count += 1;
-            always += usize::from(callee.inline == Inline::Always);
         }
     }
     changed

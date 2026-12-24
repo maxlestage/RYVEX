@@ -1070,6 +1070,31 @@ b2:
     let m = apply_module(&text(" alwaysinline", 2000), inline::run);
     assert_eq!(calls(&m), 0);
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, 3);
+    // The others keep theirs, and do not take the place of what must be
+    // inlined after them.
+    let small =
+        text("", 300).replace("  v1:ptr = slot 128, 8\n  store v0, v1+64\n  v2:i64 = load v1+64\n  ret v2", "  ret v0");
+    let both = small.replace("add v302, v0", "call @last(v302)")
+        + "fn @last(i64) -> i64 alwaysinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = add v0, v1
+  ret v2
+}
+";
+    let m = apply_module(&both, inline::run);
+    let left: Vec<String> = main_of(&m)
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match main_of(&m).inst(v) {
+            Inst::Call(name, ..) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((left.len(), left.contains(&"last".to_string())), (100, false));
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, 3);
 }
 
 /// What a function asks of the stack protector goes to the callers it is
