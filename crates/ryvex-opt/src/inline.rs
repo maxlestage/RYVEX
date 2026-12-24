@@ -2,7 +2,10 @@
 //!
 //! A call is inlined when the callee is small, or when it is a local function
 //! called from a single place whose address is never taken (it then becomes
-//! dead, for `globaldce`). A function says otherwise with
+//! dead, for `globaldce`), or when the constants this call gives decide
+//! branches of the callee and little is left of it ([`small_with`]: a
+//! function that reads a word of either byte order, called with one of them).
+//! A function says otherwise with
 //! [`Function::inline`]: one marked `noinline` is never inlined, so that
 //! each call of it stays a call, and one marked `alwaysinline` is inlined
 //! whatever its size. A function that another module may replace
@@ -44,17 +47,26 @@
 //! same one, which the caller then has; its `resume`s go on unwinding out of
 //! the caller, as they did out of the callee.
 
-use crate::util::{insert_in_entry, rename_phi_pred, unique_succs};
+use crate::fold::eval;
+use crate::util::{const_bits, insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
 use ryvex_ir::{
     Block, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline, InlinedCall, Inst, Linkage,
     Module, Term, Type, Value, debug_var, debug_var_parts,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// A callee at most this big (instructions and terminators) is inlined
 /// everywhere.
 const SMALL: usize = 40;
+/// A callee of which the constants of a call leave at most this much is
+/// inlined there: about what the call takes itself, so that the caller does
+/// not grow (with [`SMALL`], the loop of an interpreter took in five times
+/// its code of slow paths, and ran at half its speed).
+const LEFT: usize = 15;
+/// A callee bigger than this is not looked at for that.
+const DECIDED: usize = 400;
 /// A caller is not made bigger than this by inlining.
 const CALLER_LIMIT: usize = 5_000;
 /// The slots of a callee inlined in a loop take at most this many bytes.
@@ -137,6 +149,10 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
     // would be quadratic in a caller of many calls).
     let mut facts: Vec<Facts> = m.functions.iter().map(Facts::of).collect();
 
+    // What [`small_with`] said of a callee and constants: a callee does not
+    // change any more once its callers are looked at.
+    let left = RefCell::new(HashMap::new());
+
     let mut changed = false;
     for i in callees_first(&callees) {
         if alone[i] {
@@ -147,7 +163,8 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
         let (mut always, mut others) = (0, 0);
         while always < ALWAYS_PER_CALLER {
             let always_only = always_only || others >= MAX_PER_CALLER;
-            let graph = Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only };
+            let graph =
+                Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only, left: &left };
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
                 break;
             };
@@ -194,19 +211,24 @@ struct Facts {
     stack_args: bool,
     /// Whether it has inline assembly.
     asm: bool,
+    /// [`decides`].
+    decides: u64,
 }
 
 impl Facts {
     fn of(f: &Function) -> Facts {
+        let size = f.size();
         let slots = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. }));
         Facts {
-            size: f.size(),
+            size,
             uses_unwind: f.uses_unwind(),
             slot_bytes: slot_bytes(f),
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
             stack_args: f.stack_args().is_some(),
             asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(a) if !a.is_hint())),
+            // The small ones are inlined without a look at it.
+            decides: if (SMALL + 1..=DECIDED).contains(&size) && f.inline != Inline::Never { decides(f) } else { 0 },
         }
     }
 }
@@ -298,6 +320,84 @@ fn callees_first(callees: &[Vec<usize>]) -> Vec<usize> {
     out
 }
 
+/// The bit of a parameter in [`decides`].
+fn param_bit(n: usize) -> u64 {
+    if n < 64 { 1 << n } else { 0 }
+}
+
+/// The parameters (a bit each, of the first 64) that decide branches of a
+/// function by themselves or with constants, no load nor phi between.
+fn decides(f: &Function) -> u64 {
+    if f.params.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Term::Br(..) | Term::Switch(..))) {
+        return 0;
+    }
+    // Of each value computed from parameters and constants alone, these
+    // parameters. A block may come before the one that computes what it
+    // reads: that value is then not known, and nothing is lost but a call
+    // that stays.
+    let mut from: Vec<Option<u64>> = vec![None; f.insts.len()];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        from[v.index()] = match f.inst(v) {
+            Inst::Param(n) => Some(param_bit(*n as usize)),
+            Inst::Iconst(_) => Some(0),
+            Inst::Cast(_, a) => from[a.index()],
+            Inst::Bin(_, a, b, _) | Inst::Icmp(_, a, b) => from[a.index()].and_then(|x| Some(x | from[b.index()]?)),
+            _ => None,
+        };
+    }
+    let term = |b: &ryvex_ir::BlockData| match &b.term {
+        Term::Br(c, ..) | Term::Switch(c, ..) => from[c.index()].unwrap_or(0),
+        _ => 0,
+    };
+    f.blocks.iter().map(term).fold(0, |a, b| a | b)
+}
+
+/// Whether at most [`LEFT`] instructions and terminators are left of a
+/// function once its parameters are these constants (those that are known):
+/// what they compute alone is done, and the blocks they do not go to are
+/// not there.
+fn small_with(f: &Function, given: &[Option<u64>]) -> bool {
+    let mut known: Vec<Option<u64>> = vec![None; f.insts.len()];
+    let mut reached = vec![false; f.blocks.len()];
+    let mut todo = vec![f.entry()];
+    let mut left = 0;
+    // A block is looked at after those that dominate it, where what it
+    // reads is computed.
+    while let Some(b) = todo.pop() {
+        if std::mem::replace(&mut reached[b.index()], true) {
+            continue;
+        }
+        for &v in &f.block(b).insts {
+            let x = match f.inst(v) {
+                Inst::Param(n) => given.get(*n as usize).copied().flatten(),
+                inst => eval(f, inst, f.ty(v), |a| known[a.index()]),
+            };
+            known[v.index()] = x;
+            if x.is_none() && !matches!(f.inst(v), Inst::Param(_)) && !f.inst(v).is_debug() {
+                left += 1;
+            }
+        }
+        let decided = match &f.block(b).term {
+            Term::Br(c, yes, no) => known[c.index()].map(|x| if x != 0 { *yes } else { *no }),
+            Term::Switch(c, cases, default) => {
+                known[c.index()].map(|x| cases.iter().find(|case| case.0 == x).map_or(*default, |case| case.1))
+            }
+            _ => None,
+        };
+        match decided {
+            Some(to) => todo.push(to),
+            None => {
+                left += 1;
+                todo.extend(f.block(b).term.successors());
+            }
+        }
+        if left > LEFT {
+            return false;
+        }
+    }
+    true
+}
+
 /// The bytes of the slots of a function.
 fn slot_bytes(f: &Function) -> u32 {
     f.blocks
@@ -321,7 +421,11 @@ struct Graph<'a> {
     calls: &'a [usize],
     address_taken: &'a [bool],
     always_only: bool,
+    left: &'a RefCell<HashMap<Given, bool>>,
 }
+
+/// A callee and the parameters of it that a call gives as constants.
+type Given = (usize, Vec<Option<u64>>);
 
 /// Whether the extensions of the processor ([`Function::cpu`]) let the
 /// body of `callee` go in `caller`: it may use every one the callee may.
@@ -345,7 +449,7 @@ fn find_site(
     graph: &Graph,
     facts: &[Facts],
 ) -> Option<(Block, usize, usize, bool)> {
-    let Graph { recursive, calls, address_taken, always_only } = *graph;
+    let Graph { recursive, calls, address_taken, always_only, left } = *graph;
     let f = &m.functions[i];
     let size = facts[i].size;
     if size >= ALWAYS_CALLER_LIMIT {
@@ -386,7 +490,17 @@ fn find_site(
             return (whole <= ALWAYS_CALLER_LIMIT).then_some(j);
         }
         let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
-        let wanted = !always_only && (facts[j].size <= SMALL || once);
+        let decided = || {
+            if facts[j].decides == 0 {
+                return false;
+            }
+            // Only the constants that decide something.
+            let given = |(n, &a): (usize, &Value)| const_bits(f, a).filter(|_| facts[j].decides & param_bit(n) != 0);
+            let given: Vec<Option<u64>> = args.iter().enumerate().map(given).collect();
+            given.iter().any(|x| x.is_some())
+                && *left.borrow_mut().entry((j, given)).or_insert_with_key(|(_, given)| small_with(g, given))
+        };
+        let wanted = !always_only && (facts[j].size <= SMALL || once || decided());
         (wanted && whole <= CALLER_LIMIT).then_some(j)
     };
     // Most searches find nothing: they are told so without the graph.

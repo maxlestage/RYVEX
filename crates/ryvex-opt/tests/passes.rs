@@ -1009,6 +1009,63 @@ b0:
     }
 }
 
+/// A callee too big to be inlined everywhere is, where the constants of the
+/// call leave little of it; where they are not known, it stays a call.
+#[test]
+fn inline_looks_at_what_constants_leave() {
+    let mut long = String::new();
+    for i in 0..50 {
+        let from = if i == 0 { 5 } else { 9 + i };
+        long += &format!("  v{}:i64 = mul v{from}, v{from}\n", 10 + i);
+    }
+    let text = format!(
+        "fn @word(ptr, i32) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = iconst 1
+  v3:i8 = icmp eq v1, v2
+  br v3, b1, b2
+b1:
+  v4:i64 = load v0
+  ret v4
+b2:
+  v5:i64 = load v0
+{long}  ret v59
+}}
+export fn @little(ptr) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i32 = iconst 1
+  v2:i64 = call @word(v0, v1)
+  ret v2
+}}
+export fn @big(ptr) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i32 = iconst 2
+  v2:i64 = call @word(v0, v1)
+  ret v2
+}}
+export fn @any(ptr, i32) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i64 = call @word(v0, v1)
+  ret v2
+}}
+"
+    );
+    let mut m = parse::module(&text).unwrap();
+    assert!(ryvex_opt::inline::run(&mut m));
+    ryvex_ir::verify::module(&m).unwrap();
+    let calls = |name: &str| {
+        let f = m.functions.iter().find(|f| f.name == name).unwrap();
+        f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Call(..))).count()
+    };
+    assert_eq!((calls("little"), calls("big"), calls("any")), (0, 1, 1), "{m}");
+}
+
 /// A function says whether it may be inlined: `noinline` keeps every call
 /// of a small function, at every round of `optimize`; `alwaysinline` has a
 /// large one inlined where its size alone would keep the calls.
