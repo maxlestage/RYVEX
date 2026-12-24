@@ -37,7 +37,7 @@ can use libc; one from C++ with c++, for the C++ runtime; one from Swift
 (swiftc -emit-ir, x86-64) with swiftc, for the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
 library imported from msvcrt.dll, and a macOS one by ld64.lld with
 libSystem, as ryvex cc links them. Thread-local variables are those of the
-system, in the models clang chooses, on Linux and FreeBSD (but on riscv32),
+system, in the models clang chooses, on Linux and FreeBSD,
 Windows (_tls_index and .tls, which RYVEX gives the image) and macOS (the
 descriptors of __thread_vars). Exceptions of C++ and panics of Rust
 unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,

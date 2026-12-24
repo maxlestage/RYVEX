@@ -733,6 +733,12 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv32, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv32, RelocKind::RvTprelLo12I) => 30,
         (Arch::Riscv32, RelocKind::RvGotHi20) => 20,
+        (Arch::Riscv32, RelocKind::RvTlsGotHi20) => 21,
+        (Arch::Riscv32, RelocKind::RvTlsGdHi20) => 22,
+        (Arch::Riscv32, RelocKind::RvTlsDescHi20) => 62,
+        (Arch::Riscv32, RelocKind::RvTlsDescLoadLo12) => 63,
+        (Arch::Riscv32, RelocKind::RvTlsDescAddLo12) => 64,
+        (Arch::Riscv32, RelocKind::RvTlsDescCall) => 65,
         // ARMv7: R_ARM_ABS32 (an address of 8 bytes in data is one of 4),
         // R_ARM_REL32, R_ARM_CALL, R_ARM_MOVW_ABS_NC, R_ARM_MOVT_ABS.
         (Arch::Armv7, RelocKind::Abs32 | RelocKind::Abs64) => 2,

@@ -779,6 +779,6 @@ fn the_triples_of_android() {
     assert!(
         Target::android(Arch::Aarch64, 0).emulated_tls()
             && Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux).elf_tls()
-            && !Target::new(Arch::Riscv32, ryvex_codegen::Os::Linux).elf_tls()
+            && Target::new(Arch::Riscv32, ryvex_codegen::Os::Linux).elf_tls()
     );
 }

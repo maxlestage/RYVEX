@@ -120,8 +120,8 @@ The toolchain is under the root --mingw names, else $RYVEX_CROSS_ROOT/usr,
 else /usr (in ROOT/TRIPLE/lib or ROOT/lib, GCC's files in
 ROOT/lib/gcc/TRIPLE/VERSION). The C files are compiled as for x86_64-windows,
 with the headers of RYVEX (a long double of 64 bits).
-`_Thread_local` gives each thread its own variable on every target but
-riscv32, where it is refused: that of ELF on Linux, that of the system on
+`_Thread_local` gives each thread its own variable on every target:
+that of ELF on Linux, that of the system on
 macOS and on Windows, whose executables get the directory of .tls.
 The headers of the C library of macOS and of Windows are part of RYVEX:
 those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
@@ -633,12 +633,12 @@ fn unit_model(
 
 /// The position of the code with what the dynamic linker of the target
 /// asks: only that of Android knows the descriptors of the thread-local
-/// variables of RISC-V 64 in every version. The code of an executable has
+/// variables of RISC-V in every version. The code of an executable has
 /// neither them nor the calls, and stays that of the workers of a
 /// distributed build, which know no position.
 pub(crate) fn for_the_system(position: ryvex_codegen::pic::Position, target: Target) -> ryvex_codegen::pic::Position {
     let library = position.model == ryvex_codegen::pic::Model::Pic;
-    let tls_get_addr = library && target.arch == Arch::Riscv64 && !target.is_android();
+    let tls_get_addr = library && matches!(target.arch, Arch::Riscv64 | Arch::Riscv32) && !target.is_android();
     ryvex_codegen::pic::Position { tls_get_addr, ..position }
 }
 

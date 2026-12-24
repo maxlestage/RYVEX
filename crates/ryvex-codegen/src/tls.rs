@@ -10,13 +10,14 @@
 //! the running thread, whether it defines the variable or not, by calling
 //! the function [`address_function`] names (`__ryvex_tls.NAME`), with no
 //! argument, which returns its address. The module does not define that
-//! function: the backend (AArch64, x86-64, RISC-V 64, ARMv7, i686) adds it
+//! function: the backend (AArch64, x86-64, RISC-V, ARMv7, i686) adds it
 //! to the object, written in machine code as clang writes the access, in
 //! the model clang chooses ([`model`]), with the relocations of that model,
 //! which the linker relaxes as it does those of clang. It is the helper
 //! `tls_access` of `ryvex_a64`, `ryvex_x64`, `ryvex_rv64`, `ryvex_armv7`,
 //! `ryvex_x86`, `ryvex_la64`, `ryvex_ppc64`, `ryvex_s390x`, `ryvex_mips64` and
-//! `ryvex_sparc64`, as `rustc_codegen_ryvex` uses that of local-exec.
+//! `ryvex_sparc64`, as `rustc_codegen_ryvex` uses that of local-exec;
+//! `ryvex_rv32` has that of `ryvex_rv64` with loads of 4 bytes.
 //!
 //! On ARMv7 the offsets are words of the code that the instructions read
 //! (`R_ARM_TLS_LE32`, `R_ARM_TLS_IE32`, `R_ARM_TLS_GD32`), and both
@@ -352,7 +353,7 @@ pub enum Model {
     InitialExec,
     /// The offset of the variable in the block of its module, which another
     /// module may define: a descriptor (TLSDESC) on AArch64, that or
-    /// `__tls_get_addr` on RISC-V 64, as [`crate::pic::Position::tls_get_addr`]
+    /// `__tls_get_addr` on RISC-V, as [`crate::pic::Position::tls_get_addr`]
     /// says, and that function elsewhere (`___tls_get_addr` on i686,
     /// `__tls_get_offset` on s390x).
     GeneralDynamic,

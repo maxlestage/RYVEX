@@ -52,6 +52,10 @@
 //! `R_RISCV_GOT_HI20`, then `lw`); the others are relative to the
 //! instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 //!
+//! The thread-local variables ([`ryvex_codegen::tls`]) are reached in the
+//! models of RISC-V 64, whose functions do it
+//! ([`ryvex_rv64::helpers::tls_functions_of`]) with `lw` where it has `ld`.
+//!
 //! Neither the Swift convention nor unwinding is compiled for RISC-V 32.
 //!
 //! # Builds that reuse
@@ -384,6 +388,8 @@ impl Backend for Rv32 {
         let got = ryvex_codegen::pic::through_got_of(module);
         let mut functions =
             module.functions.iter().map(|f| reuse.plain(f, || compile(f, &got))).collect::<Result<Vec<_>>>()?;
+        // The addresses of the thread-local variables it reaches.
+        functions.extend(ryvex_rv64::helpers::tls_functions_of(module, 4));
         // The atomic operations it calls.
         functions.extend(atomics::atomics(module));
         Ok(Object::of(module, Arch::Riscv32, ryvex_codegen::Os::Linux, functions, module.data.clone()))

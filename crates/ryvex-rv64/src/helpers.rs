@@ -270,13 +270,19 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
 /// every other register). The linker relaxes the last two, as those of
 /// clang, when it links an executable.
 pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    tls_access_of(name, symbol, model, 8)
+}
+
+/// [`tls_access`] with pointers of `ptr` bytes: those of RISC-V 32 (4) are
+/// loaded by `lw`, and nothing else differs.
+fn tls_access_of(name: &str, symbol: &str, model: tls::Model, ptr: u32) -> CompiledFunction {
     let reloc = |offset, kind, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
     match model {
         tls::Model::LocalExec => tls_address(name, symbol),
         tls::Model::InitialExec => {
             let words = [
-                enc_u(0x17, A0, 0), // auipc a0, %tls_ie_pcrel_hi(symbol)
-                ld(A0, A0, 0),      // ld a0, %pcrel_lo(the auipc)(a0)
+                enc_u(0x17, A0, 0),                 // auipc a0, %tls_ie_pcrel_hi(symbol)
+                enc_i(0x03, A0, width(ptr), A0, 0), // ld a0, %pcrel_lo(the auipc)(a0)
                 add(A0, A0, TP),
                 RET,
             ];
@@ -288,10 +294,10 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
         }
         tls::Model::GeneralDynamic | tls::Model::LocalDynamic => {
             let words = [
-                enc_u(0x17, A0, 0),        // auipc a0, %tlsdesc_hi(symbol)
-                ld(A1, A0, 0),             // ld a1, %tlsdesc_load_lo(the auipc)(a0)
-                addi(A0, A0, 0),           // addi a0, a0, %tlsdesc_add_lo(the auipc)
-                enc_i(0x67, T0, 0, A1, 0), // jalr t0, 0(a1), %tlsdesc_call(the auipc)
+                enc_u(0x17, A0, 0),                 // auipc a0, %tlsdesc_hi(symbol)
+                enc_i(0x03, A1, width(ptr), A0, 0), // ld a1, %tlsdesc_load_lo(the auipc)(a0)
+                addi(A0, A0, 0),                    // addi a0, a0, %tlsdesc_add_lo(the auipc)
+                enc_i(0x67, T0, 0, A1, 0),          // jalr t0, 0(a1), %tlsdesc_call(the auipc)
                 add(A0, A0, TP),
                 RET,
             ];
@@ -312,15 +318,21 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
 /// `%tls_gd_pcrel_hi`, `addi`) given to `__tls_get_addr`, as clang writes
 /// it for Linux.
 pub fn tls_access_by_call(name: &str, symbol: &str) -> CompiledFunction {
+    tls_access_by_call_of(name, symbol, 8)
+}
+
+/// [`tls_access_by_call`] with pointers of `ptr` bytes: `sw` and `lw` keep
+/// the return address on RISC-V 32.
+fn tls_access_by_call_of(name: &str, symbol: &str, ptr: u32) -> CompiledFunction {
     let reloc = |offset, kind, symbol: &str| CodeReloc { offset, kind, symbol: symbol.into(), addend: 8 };
     let words = [
         addi(SP, SP, -16),
-        sd(RA, SP, 8),
-        enc_u(0x17, A0, 0),        // auipc a0, %tls_gd_pcrel_hi(symbol)
-        addi(A0, A0, 0),           // addi a0, a0, %pcrel_lo(the auipc)
-        enc_u(0x17, RA, 0),        // auipc ra, %hi(__tls_get_addr@plt)
-        enc_i(0x67, RA, 0, RA, 0), // jalr ra, %lo(__tls_get_addr@plt)(ra)
-        ld(RA, SP, 8),
+        enc_s(0x23, width(ptr), SP, RA, 8), // sd ra, 8(sp)
+        enc_u(0x17, A0, 0),                 // auipc a0, %tls_gd_pcrel_hi(symbol)
+        addi(A0, A0, 0),                    // addi a0, a0, %pcrel_lo(the auipc)
+        enc_u(0x17, RA, 0),                 // auipc ra, %hi(__tls_get_addr@plt)
+        enc_i(0x67, RA, 0, RA, 0),          // jalr ra, %lo(__tls_get_addr@plt)(ra)
+        enc_i(0x03, RA, width(ptr), SP, 8), // ld ra, 8(sp)
         addi(SP, SP, 16),
         RET,
     ];
@@ -344,12 +356,20 @@ pub fn stack_guard() -> CompiledFunction {
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
 /// code compiled on this thread ([`ryvex_codegen::pic`]).
 pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls_functions_of(module, 8)
+}
+
+/// [`tls_functions`] with pointers of `ptr` bytes: 8, or 4 for the backend
+/// of RISC-V 32.
+pub fn tls_functions_of(module: &ryvex_ir::Module, ptr: u32) -> Vec<CompiledFunction> {
     let by_call = ryvex_codegen::pic::current().tls_get_addr;
     tls::needed(module)
         .into_iter()
         .map(|(name, symbol, model)| match model {
-            tls::Model::GeneralDynamic | tls::Model::LocalDynamic if by_call => tls_access_by_call(&name, &symbol),
-            _ => tls_access(&name, &symbol, model),
+            tls::Model::GeneralDynamic | tls::Model::LocalDynamic if by_call => {
+                tls_access_by_call_of(&name, &symbol, ptr)
+            }
+            _ => tls_access_of(&name, &symbol, model, ptr),
         })
         .collect()
 }
@@ -578,5 +598,22 @@ mod tests {
         let relocs: Vec<(u32, RelocKind, &str, i64)> =
             f.relocs.iter().map(|r| (r.offset, r.kind, r.symbol.as_str(), r.addend)).collect();
         assert_eq!(relocs, [(8, RvTlsGdHi20, "x", 0), (12, RvPcrelLo12I, "x", 8), (16, RvCall, "__tls_get_addr", 0)]);
+    }
+
+    /// On RISC-V 32, `lw` and `sw` in the place of `ld` and `sd`, with the
+    /// same relocations.
+    #[test]
+    fn thread_local_address_of_32_bits() {
+        let of = |model| tls_access_of("a", "x", model, 4);
+        assert_eq!(of(tls::Model::LocalExec), tls_address("a", "x"));
+        let f = of(tls::Model::InitialExec);
+        assert_eq!(words(&f), [0x00000517, 0x00052503, 0x00450533, 0x00008067]);
+        assert_eq!(f.relocs, tls_access("a", "x", tls::Model::InitialExec).relocs);
+        let f = of(tls::Model::GeneralDynamic);
+        assert_eq!(words(&f), [0x00000517, 0x00052583, 0x00050513, 0x000582e7, 0x00450533, 0x00008067]);
+        assert_eq!(f.relocs, tls_access("a", "x", tls::Model::GeneralDynamic).relocs);
+        let (f, wide) = (tls_access_by_call_of("a", "x", 4), tls_access_by_call("a", "x"));
+        assert_eq!((words(&f)[1], words(&f)[6]), (0x00112423, 0x00812083));
+        assert_eq!((words(&f).len(), &f.relocs), (words(&wide).len(), &wide.relocs));
     }
 }

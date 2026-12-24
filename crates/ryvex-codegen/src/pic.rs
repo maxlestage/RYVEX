@@ -118,7 +118,7 @@ pub struct Position {
     pub hidden: BTreeSet<String>,
     /// The symbols of visibility `STV_PROTECTED` the module defines.
     pub protected: BTreeSet<String>,
-    /// On RISC-V 64, whether the code of a shared library reaches its
+    /// On RISC-V, whether the code of a shared library reaches its
     /// thread-local variables through `__tls_get_addr`, as clang writes it
     /// for Linux and FreeBSD, and not through descriptors (TLSDESC), as it
     /// does for Android: the dynamic linker of glibc 2.39, say,

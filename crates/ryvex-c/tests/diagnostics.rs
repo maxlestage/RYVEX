@@ -290,13 +290,20 @@ fn symbols_for_the_linker() {
     check_as(macos(), "int a __attribute__((section(\"records\")));\n", 1, 30, section);
 }
 
-/// A variable of each thread where RYVEX does not reach one: not shared in
-/// silence.
+/// Every target of C has variables of each thread: none is shared in
+/// silence, each is reached by the function the backend adds.
 #[test]
-fn thread_local_variables_of_other_targets() {
-    let message = "thread-local variables are not supported on this target";
-    check_as(Options::new(Arch::Riscv32, Level::O0), "static _Thread_local int x = 1;\n", 1, 26, message);
-    check_as(Options::new(Arch::Riscv32, Level::O0), "void f(void) { static _Thread_local int x; }\n", 1, 41, message);
+fn thread_local_variables_of_every_target() {
+    let text = "static _Thread_local int x = 1;\nint *f(void) { static _Thread_local int y; return x ? &x : &y; }\n";
+    let linux = Arch::ALL.into_iter().filter(|&a| a != Arch::Wasm32).map(|a| Target::new(a, Os::Linux));
+    let others = [Os::Windows, Os::Macos].into_iter().flat_map(|o| [Arch::X86_64, Arch::Aarch64].map(|a| (a, o)));
+    for target in linux.chain(others.map(|(a, o)| Target::new(a, o))) {
+        let options = Options::for_target(target, Level::O0);
+        let m = ryvex_c::compile_str("t.c", text, &options).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
+        assert_eq!(m.data.iter().filter(|d| ryvex_codegen::tls::is_variable(d)).count(), 2, "{}", target.name());
+        let f = m.function("f").unwrap().to_string();
+        assert!(f.contains("call @__ryvex_tls.x") && !f.contains("addr @x"), "{}: {f}", target.name());
+    }
 }
 
 /// The elements of a flexible array member: in an object of the stack, no.

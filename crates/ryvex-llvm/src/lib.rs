@@ -89,7 +89,7 @@
 //!
 //! Thread-local variables, defined or declared, are those of the system
 //! ([`ryvex_codegen::tls`]): of ELF for Linux and FreeBSD on every
-//! architecture but RISC-V 32, and for Android from API level 29 on, in the
+//! architecture, and for Android from API level 29 on, in the
 //! models clang chooses; of Windows (`_tls_index` and the section `.tls`) and
 //! of macOS (the descriptors of `__DATA,__thread_vars`) on x86-64 and ARM64.
 //! Android emulates them below, where another name of one (an alias) is

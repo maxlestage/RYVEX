@@ -390,11 +390,11 @@ impl Target {
     /// `.tbss`), each reached through a function of the object that
     /// computes its address in the running thread ([`tls`]): Android from
     /// API level 29 on, as clang has it there, Linux and FreeBSD on every
-    /// architecture but RISC-V 32, whose backend does not write that function.
+    /// architecture.
     pub fn elf_tls(self) -> bool {
         match self.abi {
             Abi::Android(api) => api >= 29,
-            _ => matches!(self.os, Os::Linux | Os::Freebsd(_)) && !matches!(self.arch, Arch::Riscv32 | Arch::Wasm32),
+            _ => matches!(self.os, Os::Linux | Os::Freebsd(_)) && self.arch != Arch::Wasm32,
         }
     }
 

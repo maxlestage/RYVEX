@@ -168,7 +168,7 @@ int library_side(int x) {
 }
 #elif defined(PROGRAM)
 _Thread_local int in_program = 21;
-static _Thread_local char own[3] = "ab";
+static _Thread_local volatile char own[3] = "ab";
 int main(void) {
     int r = 0;
     if (library_side(2) != 494 || library_side(4) != 695) r |= 1;
@@ -178,6 +178,35 @@ int main(void) {
     if (zeros[1] != 5 || own[1] != 'b' || own[2] != 0) r |= 4;
     return 42 + r;
 }
+#elif defined(__riscv)
+/* Two threads, one after the other: main sees the first values in each. */
+extern const char __ehdr_start[];
+static char blocks[2][4096] __attribute__((aligned(128)));
+int main(void);
+/* The blocks of a static program are all of its module, 1; the offsets
+   the linker writes are from 0x800 bytes into the block. */
+void *__tls_get_addr(unsigned long *variable) {
+    char *pointer;
+    __asm__("mv %0, tp" : "=r"(pointer));
+    if (variable[0] != 1) __builtin_trap();
+    return pointer + variable[1] + 0x800;
+}
+int start(void) {
+    /* The program headers of 32 bits, of which one (type 7) is the block. */
+    const char *header = __ehdr_start + *(const int *)(__ehdr_start + 28);
+    while (*(const int *)header != 7)
+        header += 32;
+    const char *first = *(const char *const *)(header + 8);
+    int said[2];
+    for (int thread = 0; thread < 2; thread++) {
+        for (int i = 0; i < *(const int *)(header + 16); i++)
+            ((volatile char *)blocks[thread])[i] = first[i];
+        __asm__ volatile("mv tp, %0" : : "r"(blocks[thread]) : "memory");
+        said[thread] = main();
+    }
+    return said[0] == said[1] ? said[0] : 1;
+}
+__asm__(".globl _start\n_start:\n call start\n li a7, 93\n ecall\n");
 #else
 extern const char __ehdr_start[];
 static char block[4096] __attribute__((aligned(128)));
@@ -276,4 +305,82 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
     let (code, said) = run("away.ll");
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("the thread-local variable @x is not defined") && !said.contains("__ryvex"), "{said}");
+}
+
+/// RISC-V 32, which has no C library here either, from C (`ryvex cc`) and
+/// from LLVM IR: the library and the program in an executable without a
+/// system, whose two threads each have their variables, `__tls_get_addr`
+/// being its own; the same library shared, and the program of position linked
+/// to it (initial-exec), with the relocations of those of clang.
+#[test]
+fn thread_locals_on_riscv32() {
+    let dir = TempDir::new("ir-tls-rv32");
+    let flags = ["--target=riscv32-unknown-linux-gnu", "-march=rv32imafd", "-mabi=ilp32d", "-mno-relax"];
+    let have = works("qemu-riscv32", &["--version"]) && works("ld.lld", &["--version"]);
+    let (true, Some(cc)) = (have && works("readelf", &["--version"]), clang_for(&flags, &dir)) else {
+        eprintln!("skipped: no qemu-riscv32, ld.lld, readelf or clang for it");
+        return;
+    };
+    std::fs::write(dir.0.join("bare.c"), BARE).unwrap();
+    let clang = |args: &[&str]| {
+        let common = ["-ffreestanding", "-w", "-x", "c", "bare.c"];
+        tool(&dir, Command::new(cc).args(flags).args(args).args(common));
+    };
+    let lld = |args: &[&str]| tool(&dir, Command::new("ld.lld").args(args));
+    // The kinds and the symbols of the relocations, in the objects (those of
+    // thread-local variables, each once: an access is a function here) and in
+    // what is linked from them.
+    let relocations = |file: &str| -> Vec<String> {
+        let said = readelf(&dir, &["-rW", file]);
+        let tls = said.lines().filter(|l| l.contains("R_RISCV_") && (l.contains("TLS") || l.contains("TPREL")));
+        // A variable without a name outside has only its offset there.
+        let mut all: Vec<String> = tls.map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join(" ")).collect();
+        all.sort();
+        all.dedup();
+        all
+    };
+    let models = |file: &str| readelf(&dir, &["-rW", file]);
+    let sides: [(&str, &[&str]); 2] = [("library", &["-fPIC", "-DLIBRARY"]), ("program", &["-fPIE", "-DPROGRAM"])];
+    clang(&["-O1", "-fno-pic", "-c", "-o", "start.o"]);
+    for (side, options) in sides {
+        clang(&[&["-O1"], options, &["-c", "-o", &format!("{side}-clang.o")]].concat());
+    }
+    clang(&["-O1", "-fPIE", "-DLIBRARY", "-c", "-o", "inside-clang.o"]);
+    lld(&["-shared", "library-clang.o", "-o", "clang.so"]);
+    lld(&["-pie", "--allow-shlib-undefined", "program-clang.o", "clang.so", "-o", "clang.pie"]);
+    for level in ["-O0", "-O2"] {
+        for (side, options) in sides {
+            let ll = format!("{side}.ll");
+            clang(&[&[level], options, &["-S", "-emit-llvm", "-o", &ll]].concat());
+            build(&dir, &[&ll, "--target", "riscv32", level, "--object", "-o", &format!("{side}-ir.o")]);
+            let c = ["cc", "--target=riscv32", level, "-c", "bare.c", "-o"];
+            let mut ryvex = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+            tool(&dir, ryvex.args(c).arg(format!("{side}-c.o")).args(options));
+        }
+        for side in ["ir", "c"] {
+            let (library, program) = (format!("library-{side}.o"), format!("program-{side}.o"));
+            // Through `__tls_get_addr` in the library, from the table of
+            // offsets in the program and from tp for its own.
+            let said = models(&library);
+            assert!(said.contains("R_RISCV_TLS_GD_HI20") && said.contains("__tls_get_addr"), "{side}:\n{said}");
+            let said = models(&program);
+            for (kind, name) in [("TLS_GOT_HI20", "in_library"), ("TPREL_HI20", "in_program"), ("TPREL_LO12_I", "own")]
+            {
+                assert!(said.lines().any(|l| l.contains(kind) && l.contains(name)), "{side}: {kind} {name}\n{said}");
+            }
+            for (l, p) in [(&library[..], &program[..]), ("library-clang.o", &program), (&library, "program-clang.o")] {
+                lld(&["-static", "start.o", p, l, "-o", "program"]);
+                let status = Command::new("qemu-riscv32").arg(dir.0.join("program")).status().unwrap();
+                assert_eq!(status.code(), Some(42), "{level} {l} {p}");
+            }
+            lld(&["-static", "start.o", &program, "inside-clang.o", "-o", "program"]);
+            let status = Command::new("qemu-riscv32").arg(dir.0.join("program")).status().unwrap();
+            assert_eq!(status.code(), Some(42), "{level} {side}: in one program");
+            lld(&["-shared", &library, "-o", "library.so"]);
+            assert_eq!(relocations("library.so"), relocations("clang.so"), "{level} {side}");
+            lld(&["-pie", "--allow-shlib-undefined", &program, "library.so", "-o", "program.pie"]);
+            assert_eq!(relocations("program.pie"), relocations("clang.pie"), "{level} {side}");
+            assert!(!relocations("program.pie").is_empty() && !relocations("library.so").is_empty());
+        }
+    }
 }
