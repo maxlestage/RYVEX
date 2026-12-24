@@ -187,6 +187,15 @@ b0:
     Ok(())
 }
 
+/// Whether a function is one of those `<complex.h>` of `ryvex-c` declares
+/// for Windows and does not define: the trigonometric and hyperbolic ones and
+/// their inverses.
+pub fn complex_of_mingw(name: &str) -> bool {
+    let name = name.strip_suffix('f').unwrap_or(name);
+    let name = name.strip_suffix('h').unwrap_or(name);
+    ["csin", "ccos", "ctan", "casin", "cacos", "catan"].contains(&name)
+}
+
 /// Links the object of a C program, compiled with the entry [`add_start`]
 /// adds, into a Windows executable: the symbols the object does not define
 /// are imported from `msvcrt.dll`, or from `libraries` when one of them
@@ -217,7 +226,12 @@ pub fn link_program(obj: Object, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
             if obj.may_be_absent(symbol) {
                 continue;
             }
-            return Err(Error(format!("undefined symbol {name}: {DLL} does not have it")));
+            let mingw = if complex_of_mingw(name) {
+                ", which has no function on complex numbers; the libraries of MinGW-w64 do (ryvex cc --mingw ROOT)"
+            } else {
+                ""
+            };
+            return Err(Error(format!("undefined symbol {name}: {DLL} does not have it{mingw}")));
         }
         if !through_address {
             return Err(Error(format!(
@@ -366,6 +380,16 @@ mod tests {
             assert!(!has_function(name), "{name}");
         }
         assert!(has_variable("_iob") && has_variable("_environ") && !has_variable("printf"));
+    }
+
+    #[test]
+    fn the_functions_on_complex_numbers_of_mingw() {
+        for name in ["csin", "casinhf", "ctanh", "cacosf"] {
+            assert!(complex_of_mingw(name) && !has_function(name), "{name}");
+        }
+        for name in ["cexp", "cosh", "cabs", "csinl", "fcsin"] {
+            assert!(!complex_of_mingw(name), "{name}");
+        }
     }
 
     #[test]

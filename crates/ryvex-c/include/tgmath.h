@@ -79,7 +79,6 @@ long double _Complex cpowl(long double _Complex, long double _Complex);
 #undef __ryvex_declare_real
 #endif
 
-#if !defined _WIN32 || defined __MINGW64_VERSION_MAJOR
 #define acos(x) __ryvex_pick(__ryvex_tg(x), acos, cacos)(x)
 #define asin(x) __ryvex_pick(__ryvex_tg(x), asin, casin)(x)
 #define atan(x) __ryvex_pick(__ryvex_tg(x), atan, catan)(x)
@@ -92,21 +91,6 @@ long double _Complex cpowl(long double _Complex, long double _Complex);
 #define cosh(x) __ryvex_pick(__ryvex_tg(x), cosh, ccosh)(x)
 #define sinh(x) __ryvex_pick(__ryvex_tg(x), sinh, csinh)(x)
 #define tanh(x) __ryvex_pick(__ryvex_tg(x), tanh, ctanh)(x)
-#else
-/* Not on complex numbers: <complex.h> has none of them for Windows. */
-#define acos(x) __ryvex_tg1(x, acos)(x)
-#define asin(x) __ryvex_tg1(x, asin)(x)
-#define atan(x) __ryvex_tg1(x, atan)(x)
-#define acosh(x) __ryvex_tg1(x, acosh)(x)
-#define asinh(x) __ryvex_tg1(x, asinh)(x)
-#define atanh(x) __ryvex_tg1(x, atanh)(x)
-#define cos(x) __ryvex_tg1(x, cos)(x)
-#define sin(x) __ryvex_tg1(x, sin)(x)
-#define tan(x) __ryvex_tg1(x, tan)(x)
-#define cosh(x) __ryvex_tg1(x, cosh)(x)
-#define sinh(x) __ryvex_tg1(x, sinh)(x)
-#define tanh(x) __ryvex_tg1(x, tanh)(x)
-#endif
 #define exp(x) __ryvex_pick(__ryvex_tg(x), exp, cexp)(x)
 #define log(x) __ryvex_pick(__ryvex_tg(x), log, clog)(x)
 #define sqrt(x) __ryvex_pick(__ryvex_tg(x), sqrt, csqrt)(x)

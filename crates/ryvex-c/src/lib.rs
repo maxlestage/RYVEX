@@ -120,13 +120,15 @@
 //!   functions for `float` and `long double`, `swprintf` with a size,
 //!   `asctime` as C writes it, `<fenv.h>` over `_controlfp`... Left out:
 //!   `fma`, `erf`, `erfc`, `lgamma`, `tgamma`, `vscanf` and its family,
-//!   `aligned_alloc`, `quick_exit`, and of `<complex.h>`, which is all
-//!   written in C, the trigonometric and hyperbolic functions and their
-//!   inverses. Its `printf` is the one of the system:
-//!   every version reads `%I64d` and `%Iu`, old ones do not read `%lld` or
-//!   `%zu`, none reads `%F`, an infinity is written `1.#INF`, and a number in
-//!   the middle of two texts is rounded away from zero. `setjmp` gives
-//!   `_setjmp` no frame, so that `longjmp` only puts the registers back;
+//!   `aligned_alloc` and `quick_exit`. `<complex.h>` is all written in C,
+//!   but for the trigonometric and hyperbolic functions and their inverses,
+//!   which it declares: they are in the libraries of MinGW-w64, and the link
+//!   of a program that calls one with `msvcrt.dll` alone is refused.
+//!   Its `printf` is the one of the system: every version reads `%I64d` and
+//!   `%Iu`, old ones do not read `%lld` or `%zu`, none reads `%F`, an
+//!   infinity is written `1.#INF`, and a number in the middle of two texts is
+//!   rounded away from zero. `setjmp` gives `_setjmp` no frame, so that
+//!   `longjmp` only puts the registers back;
 //! - macOS on x86-64 and Apple Silicon: the functions of C17 as libSystem
 //!   names them (`FILE` only by its address, `errno` through `__error`...),
 //!   but `quick_exit`. On x86-64 the functions for `long double` are defined
@@ -842,7 +844,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 33\0");
+        out.extend_from_slice(b"ryvex-c front-end 34\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();

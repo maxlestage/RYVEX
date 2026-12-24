@@ -6,7 +6,8 @@
    double, over them: the parts, the conjugate, the projection, the modulus,
    the argument, the exponential, the logarithm, the square root and the
    power. The trigonometric and hyperbolic functions and their inverses are
-   not here. */
+   those of the libraries of MinGW-w64 (libmingwex), declared here: a program
+   that calls one links with them, and not with msvcrt.dll alone. */
 #ifndef _COMPLEX_H
 #define _COMPLEX_H
 
@@ -115,5 +116,25 @@ static inline double _Complex cpow(double _Complex z, double _Complex power) { r
 __RYVEX_COMPLEX(float, f)
 __RYVEX_COMPLEX(long double, l)
 #undef __RYVEX_COMPLEX
+
+/* The long double of those libraries has 80 bits: not called, but the
+   function on double, which is the long double here. */
+#define __RYVEX_MINGW(name) \
+    double _Complex name(double _Complex); \
+    float _Complex name##f(float _Complex); \
+    static inline long double _Complex name##l(long double _Complex z) { return name(z); }
+__RYVEX_MINGW(cacos)
+__RYVEX_MINGW(cacosh)
+__RYVEX_MINGW(casin)
+__RYVEX_MINGW(casinh)
+__RYVEX_MINGW(catan)
+__RYVEX_MINGW(catanh)
+__RYVEX_MINGW(ccos)
+__RYVEX_MINGW(ccosh)
+__RYVEX_MINGW(csin)
+__RYVEX_MINGW(csinh)
+__RYVEX_MINGW(ctan)
+__RYVEX_MINGW(ctanh)
+#undef __RYVEX_MINGW
 
 #endif

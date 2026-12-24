@@ -128,9 +128,12 @@ those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
 <wchar.h>...) but <threads.h> and <uchar.h>, and none of the system itself
 (<windows.h>, <unistd.h>). For Windows they declare what msvcrt.dll has and
 define the functions of C99 it lacks that C can express (snprintf, strtoll,
-round, log2..., and of <complex.h> all but the trigonometric and hyperbolic
-ones); fma, erf, lgamma, tgamma and vscanf are missing, and its printf does not read %zu or %lld on old
-versions of Windows (%Iu and %I64d are read by all).";
+round, log2..., and those of <complex.h>, but the trigonometric and hyperbolic
+ones, which are in the libraries of MinGW-w64 alone: a program that calls them
+is linked with --mingw ROOT or for the triples of MinGW-w64, and refused
+without); fma, erf, lgamma, tgamma and vscanf are missing, and its printf does
+not read %zu or %lld on old versions of Windows (%Iu and %I64d are read by
+all).";
 
 /// `NAME.dll:f,g`: a library and the functions a program takes from it.
 pub(crate) fn import(spec: &str) -> Result<(String, Vec<String>), String> {

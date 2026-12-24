@@ -163,8 +163,10 @@ fn declared(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 
 /// Every function a header of Windows declares and does not define is one
 /// `msvcrt.dll` exports, and so is every variable: no program that compiles
-/// with these headers names what the library lacks. Each header alone, then
-/// all together.
+/// with these headers names what the library lacks, but for the 24 functions
+/// on complex numbers of MinGW-w64, which the linker refuses with the reason
+/// when the libraries of MinGW-w64 are not there. Each header alone, then all
+/// together.
 #[test]
 fn the_headers_of_windows_declare_only_what_the_library_exports() {
     let headers = names(Os::Windows);
@@ -176,8 +178,10 @@ fn the_headers_of_windows_declare_only_what_the_library_exports() {
         functions.extend(f);
         variables.extend(v);
     }
-    let missing: Vec<&String> = functions.iter().filter(|f| !msvcrt::has_function(f)).collect();
+    let (of_mingw, missing): (Vec<&String>, Vec<&String>) =
+        functions.iter().filter(|f| !msvcrt::has_function(f)).partition(|f| msvcrt::complex_of_mingw(f));
     assert!(missing.is_empty(), "declared and not exported by msvcrt.dll: {missing:?}");
+    assert_eq!(of_mingw.len(), 24, "{of_mingw:?}");
     // The check does check: a function of C99 the library lacks is seen.
     let (lacking, _) = declared("double fma(double, double, double);\nint used(void) { return 0; }\n");
     assert_eq!(lacking.iter().collect::<Vec<_>>(), ["fma"]);

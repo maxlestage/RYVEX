@@ -464,6 +464,84 @@ fn c_programs_of_ryvex_cc_for_mingw() {
     assert_eq!(run_wine(wine, &dir.path("a.exe")).unwrap(), ("one\r\n".to_string(), Some(3)));
 }
 
+/// The trigonometric and hyperbolic functions of `<complex.h>` and their
+/// inverses, on the three types, by their names and by `<tgmath.h>`: those
+/// of libmingwex, with the values of the mathematical functions at 0.6 -
+/// 1.3i (computed apart, by Python).
+const COMPLEX_C: &str = r#"
+#include <complex.h>
+#include <stdio.h>
+#include <tgmath.h>
+static double far(double _Complex a, double _Complex b) { return cabs(a - b); }
+#define SHOW(name) { \
+    double _Complex r = (name)(z); \
+    float _Complex f = name##f(CMPLXF(0.6f, -1.3f)); \
+    long double _Complex l = name##l(CMPLXL(0.6, -1.3)); \
+    printf(#name " %.9f %.9f\n", creal(r), cimag(r)); \
+    if (far(r, f) > 1e-5 || far(r, l) > 1e-14) printf("another value on another type\n"); }
+int main(void) {
+    volatile double re = 0.6, im = -1.3;
+    double _Complex z = CMPLX(re, im);
+    SHOW(csin)
+    SHOW(ccos)
+    SHOW(ctan)
+    SHOW(casin)
+    SHOW(cacos)
+    SHOW(catan)
+    SHOW(csinh)
+    SHOW(ccosh)
+    SHOW(ctanh)
+    SHOW(casinh)
+    SHOW(cacosh)
+    SHOW(catanh)
+    if ((sin(z)) != (csin)(z) || (atanh(z)) != (catanh)(z)) printf("not the function on complex numbers\n");
+    return 0;
+}
+"#;
+
+const COMPLEX_VALUES: &str = "\
+csin 1.112861886 -1.401735513
+ccos 1.626665708 0.958978860
+ctan 0.130695775 -0.938773093
+casin 0.358321549 -1.131084927
+cacos 1.212474778 1.131084927
+catan 1.144813163 -0.632540810
+csinh 0.170304087 -1.142264715
+ccosh 0.317110557 -0.613452770
+ctanh 1.582631450 -0.540489944
+casinh 0.983497945 -1.021852770
+cacosh 1.131084927 -1.212474778
+catanh 0.207933336 -0.977306975
+";
+
+/// They are not in msvcrt.dll: a program that calls one is refused without
+/// the libraries of MinGW-w64, with the reason, for both processors; one
+/// that only includes the headers is linked.
+#[test]
+fn the_functions_on_complex_numbers_of_mingw() {
+    let test = "<complex.h> with the libraries of MinGW-w64";
+    let dir = TempDir::new("complex");
+    dir.write("complex.c", COMPLEX_C);
+    dir.write("none.c", "#include <complex.h>\n#include <tgmath.h>\nint main(void) { return (int)sqrt(1764.0); }\n");
+    for target in ["x86_64-windows", "aarch64-windows"] {
+        let e = refused(&dir.0, &["cc", "--target", target, "complex.c", "-o", "refused.exe"]);
+        assert!(e.contains(": msvcrt.dll does not have it, which has no function on complex numbers"), "{e}");
+        assert!(e.contains("undefined symbol c") && e.contains("--mingw ROOT"), "{e}");
+        assert!(!dir.path("refused.exe").exists());
+        ryvex_ok(&dir.0, &["cc", "--target", target, "none.c", "-o", "none.exe"]).unwrap();
+    }
+    if let Err(why) = gcc_mingw() {
+        return skip(test, &why);
+    }
+    for level in ["-O0", "-O2"] {
+        let exe = format!("complex{level}.exe");
+        ryvex_ok(&dir.0, &["cc", "--target", "x86_64-w64-mingw32", level, "complex.c", "-o", &exe]).unwrap();
+        let Some(wine) = wine() else { return skip(test, "no wine: the program is linked, not run") };
+        let want = COMPLEX_VALUES.replace('\n', "\r\n");
+        assert_eq!(run_wine(wine, &dir.path(&exe)).unwrap(), (want, Some(0)), "{level}");
+    }
+}
+
 /// The functions the loader calls for each thread, those of a C program in
 /// its sections `.CRT$XL...` among those of the run-time of MinGW: the
 /// table and the directory are those of its library.
