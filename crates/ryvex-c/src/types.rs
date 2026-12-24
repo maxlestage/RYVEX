@@ -1056,6 +1056,19 @@ impl Types {
         }
     }
 
+    /// Whether an object of the type is or holds an `_Atomic` number of 16
+    /// bytes: where its operations are made of a compare-and-exchange, one
+    /// that reads it writes it too, so that it may not be in read-only
+    /// memory, `const` or not.
+    pub fn holds_atomic_pair(&self, t: &Type) -> bool {
+        match t.unqualified() {
+            Type::Atomic(_) => self.size(t) == 16,
+            Type::Array(e, _) => self.holds_atomic_pair(e),
+            Type::Record(id) => self.record(*id).fields.iter().any(|f| self.holds_atomic_pair(&f.ty)),
+            _ => false,
+        }
+    }
+
     /// Finds a member by name, in anonymous members too: the fields to go
     /// through, outermost first, and the member.
     pub fn find_field(&self, rec: u32, name: &str) -> Option<Vec<Field>> {

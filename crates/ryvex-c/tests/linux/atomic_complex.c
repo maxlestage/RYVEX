@@ -184,7 +184,20 @@ TYPES(CHECK)
     printf(#type ": sum %d, halved %ld\n", right, torn); \
 } while (0);
 
+/* Read by an instruction that writes, on AArch64 and on Windows. (The program
+   of clang stops there on AArch64: it has the number in read-only memory.) */
+#if defined(__aarch64__) && !defined(__RYVEX__)
+#define FIXED
+#else
+#define FIXED const
+#endif
+static FIXED _Atomic cdouble fixed = 1 + 2i;
+FIXED struct { char before; _Atomic cdouble z[2]; } fixed_in = {1, {3, 4 - 5i}};
+
 int main(void) {
+    show("const", fixed);
+    show("const", fixed_in.z[calls]);
+    show("const", fixed_in.z[calls + 1]);
 #define RUN(type, part) check_##type();
     TYPES(RUN)
     /* A real object and a _Complex operand: the real part is kept. */

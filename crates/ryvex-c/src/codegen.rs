@@ -583,11 +583,13 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     // A constant object goes to read-only data, as with GCC and clang, the
     // addresses it holds included: the linker writes them in a program
     // that is not position-independent (on Linux), the loader in
-    // `__DATA_CONST` (macOS) and `.rdata` (Windows).
+    // `__DATA_CONST` (macOS) and `.rdata` (Windows). But for one that an
+    // atomic operation that reads would write.
+    let written = unit.atomic_pair && types.holds_atomic_pair(&g.ty);
     Ok(Data {
         name: g.name.to_string(),
         linkage: if weak { Linkage::Weak } else { g.linkage },
-        writable: !g.readonly,
+        writable: !g.readonly || written,
         align: align as u32,
         bytes,
         zeros: 0,

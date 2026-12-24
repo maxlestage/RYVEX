@@ -1010,6 +1010,18 @@ fn atomic_operations_a_target_lacks_are_refused() {
             check_as(Options::for_target(target, Level::O0), plain, 2, 16, message);
         }
     }
+    // A constant that an instruction which writes reads is not in read-only
+    // memory; the others are.
+    let fixed = "const _Atomic _Complex double z = 1;\nconst struct { int a; _Atomic _Complex double z[2]; } s = {1};\n\
+                 const _Atomic _Complex float f = 1;\nconst _Complex double plain = 1;\n";
+    let written = |target| {
+        let m = ryvex_c::compile_str("t.c", fixed, &Options::for_target(target, Level::O0)).unwrap();
+        m.data.iter().filter(|d| d.writable).map(|d| d.name.clone()).collect::<Vec<_>>()
+    };
+    for (arch, os) in [(Arch::X86_64, Os::Windows), (Arch::X86_64, Os::Macos), (Arch::Aarch64, Os::Linux)] {
+        assert_eq!(written(Target::new(arch, os)), ["z", "s"], "{} {os:?}", arch.name());
+    }
+    assert!(written(Target::new(Arch::X86_64, Os::Linux)).is_empty());
     let fine = "_Atomic long long unused;\n_Atomic int x;\nint f(void) { return x++; }\n";
     ryvex_c::compile_str("t.c", fine, &rv32()).unwrap();
     // The processors of ARM before ARMv7 have none, and say it.
