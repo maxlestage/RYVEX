@@ -13,7 +13,7 @@ use crate::regalloc::{EarlyCopies, Reg};
 use crate::srcmap::{Marks, Origin};
 use crate::switches::Table;
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Term, Type, Value};
 
 /// Whether the copies of an edge back to the head of a loop are made
 /// before the branch that takes it, where they may be ([`latch_copies`]).
@@ -58,6 +58,7 @@ impl Prepared {
     /// `address`: the greatest value of a `ptr`.
     fn of(f: &Function, tables: Option<usize>, address: u64) -> Prepared {
         let mut func = f.clone();
+        fold_offsets(&mut func);
         let cut = crate::switches::split(&mut func, tables, address);
         let latch = if LATCH_COPIES { latch_copies(&func) } else { vec![None; func.blocks.len()] };
         split_phi_edges(&mut func, &latch);
@@ -150,6 +151,119 @@ impl Prepared {
     pub fn next_block(&self, b: Block) -> Option<Block> {
         let i = self.cfg.order[b.index()];
         self.order.get(i + 1).copied()
+    }
+}
+
+/// The offsets that the loads and the stores of every target with registers
+/// have room for.
+const NEAR: std::ops::RangeInclusive<i64> = -256..=2047;
+
+/// An addition of a constant that is only the address of loads and stores
+/// goes to their offsets (`*(p - 1)` is `load p-1`), when all of them stay
+/// [`NEAR`]: the instructions have room for it, and the constant and the
+/// sum take no register. One that something else reads too (the next value
+/// of a pointer that a loop carries) is computed anyway and stays the
+/// address.
+fn fold_offsets(f: &mut Function) {
+    // The address read by an access, but not one that stores itself.
+    let access = |f: &Function, v: Value| match *f.inst(v) {
+        Inst::Load(a, off) => Some((a, off)),
+        Inst::Store(x, a, off) if x != a => Some((a, off)),
+        _ => None,
+    };
+    let constant = |f: &Function, v: Value| match *f.inst(v) {
+        Inst::Iconst(k) => Some(k),
+        Inst::Cast(CastOp::Bitcast, x) => match *f.inst(x) {
+            Inst::Iconst(k) => Some(k),
+            _ => None,
+        },
+        _ => None,
+    };
+    // An address as another one and a constant, whether the sum is one of
+    // `ptr` or of the bits of one. With no other address, but the bits of
+    // one (a sum: base, index and constant), the address becomes these.
+    let uses = f.use_counts();
+    let split = |f: &Function, a: Value| {
+        let sum = match *f.inst(a) {
+            Inst::Cast(CastOp::Bitcast, x) if f.ty(x).is_some_and(|t| t.is_int()) => x,
+            _ => a,
+        };
+        let Inst::Bin(BinOp::Add, x, k, _) = *f.inst(sum) else { return None };
+        let bits = f.ty(sum)?.bits();
+        let k = constant(f, k)?;
+        // Of the 32 bits of an address, or 64.
+        let k = if bits == 32 { i64::from(k as u32 as i32) } else { k as i64 };
+        let base = match *f.inst(x) {
+            _ if f.ty(x) == Some(Type::Ptr) => x,
+            Inst::Cast(CastOp::Bitcast, p) if f.ty(p) == Some(Type::Ptr) => p,
+            _ if uses[sum.index()] == 1 && f.ty(sum) != Some(Type::Ptr) => x,
+            _ => return None,
+        };
+        Some((base, k))
+    };
+    // For each address split, how many accesses it is that of, and whether
+    // their offsets are near.
+    let mut sums: Vec<(Value, (Value, i64), u32, bool)> = vec![];
+    let mut of = std::collections::HashMap::new();
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let Some((a, off)) = access(f, v) else { continue };
+        let i = *of.entry(a).or_insert_with(|| {
+            split(f, a).map(|s| {
+                sums.push((a, s, 0, true));
+                sums.len() - 1
+            })
+        });
+        if let Some(i) = i {
+            let sum = &mut sums[i];
+            sum.2 += 1;
+            sum.3 &= NEAR.contains(&(sum.1.1 + i64::from(off)));
+        }
+    }
+    if sums.is_empty() {
+        return;
+    }
+    sums.retain(|(a, _, n, near)| *near && uses[a.index()] == *n);
+    let sums: std::collections::HashMap<Value, (Value, i64)> = sums.into_iter().map(|s| (s.0, s.1)).collect();
+    if sums.is_empty() {
+        return;
+    }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i];
+            let Some(&(base, k)) = access(f, v).and_then(|(a, _)| sums.get(&a)) else { continue };
+            let address = f.ty(base) == Some(Type::Ptr);
+            if let Inst::Load(a, off) | Inst::Store(_, a, off) = f.inst_mut(v) {
+                if address {
+                    *a = base;
+                }
+                *off += k as i32;
+            }
+        }
+    }
+    // The sums, and what only they read, are computed no more.
+    let mut gone = vec![];
+    for (a, (base, _)) in sums {
+        if f.ty(base) == Some(Type::Ptr) {
+            gone.push(a);
+        } else if let Inst::Cast(_, x) = f.inst_mut(a) {
+            gone.push(std::mem::replace(x, base));
+        }
+    }
+    let mut uses = f.use_counts();
+    let mut i = 0;
+    while let Some(&v) = gone.get(i) {
+        i += 1;
+        f.inst(v).for_each_arg(|x| {
+            uses[x.index()] -= 1;
+            if uses[x.index()] == 0 && matches!(f.inst(x), Inst::Cast(..) | Inst::Bin(BinOp::Add, ..) | Inst::Iconst(_))
+            {
+                gone.push(x);
+            }
+        });
+    }
+    let gone: std::collections::HashSet<Value> = gone.into_iter().collect();
+    for b in &mut f.blocks {
+        b.insts.retain(|v| !gone.contains(v));
     }
 }
 
@@ -733,6 +847,53 @@ b3:
             ("  v11:i64 = load v0\n  v12:i8 = icmp slt v11, v3", "  v13:i64 = select v12, v2, v11\n  ret v13"),
         ] {
             assert_eq!(loop_then(made, after), Some(Block(1)), "{made}\n{after}");
+        }
+    }
+
+    /// The instructions of a function once prepared.
+    fn prepared(body: &str) -> String {
+        let m = ryvex_ir::parse::module(&format!("export fn @f(ptr, i64) -> i64 {{\nb0:\n{body}\n}}\n")).unwrap();
+        let mut m2 = m.clone();
+        m2.functions[0] = Prepared::new(&m.functions[0]).func;
+        ryvex_ir::verify::module(&m2).unwrap();
+        m2.functions[0].to_string()
+    }
+
+    #[test]
+    fn a_constant_added_to_an_address_goes_to_the_offset() {
+        let head = "  v0:ptr = param 0\n  v1:i64 = param 1\n";
+        // On the bits of the address, two accesses.
+        let f = prepared(&format!(
+            "{head}  v2:i64 = iconst -8\n  v3:i64 = bitcast v0\n  v4:i64 = add v3, v2\n  v5:ptr = bitcast v4\n  \
+             store v1, v5\n  v7:i64 = load v5+16\n  ret v7"
+        ));
+        assert!(f.contains("store v1, v0-8") && f.contains("= load v0+8"), "{f}");
+        assert!(!f.contains("add") && !f.contains("bitcast") && !f.contains("iconst"), "{f}");
+        // Of a base and an index: their sum is the address.
+        let f = prepared(&format!(
+            "{head}  v2:i64 = iconst -1\n  v3:i64 = bitcast v0\n  v4:i64 = add v3, v1\n  v5:i64 = add v4, v2\n  \
+             v6:ptr = bitcast v5\n  v7:i64 = load v6\n  ret v7"
+        ));
+        assert!(f.contains("v6:ptr = bitcast v4") && f.contains("load v6-1"), "{f}");
+        assert!(!f.contains("v5:") && !f.contains("iconst"), "{f}");
+        // Of a pointer.
+        let f = prepared(&format!("{head}  v2:ptr = iconst 24\n  v3:ptr = add v0, v2\n  v4:i64 = load v3\n  ret v4"));
+        assert!(f.contains("load v0+24") && !f.contains("add"), "{f}");
+    }
+
+    #[test]
+    fn an_address_read_elsewhere_or_far_stays() {
+        let head = "  v0:ptr = param 0\n  v1:i64 = param 1\n";
+        for (k, end) in [
+            // Given back, and stored: something else reads the sum.
+            ("8", "  v4:i64 = load v3\n  v5:i64 = bitcast v3\n  v6:i64 = add v4, v5\n  ret v6"),
+            ("8", "  store v3, v3\n  ret v1"),
+            // One of its accesses is out of the room of the instructions.
+            ("2040", "  v4:i64 = load v3\n  store v4, v3+8\n  ret v4"),
+            ("-257", "  v4:i64 = load v3\n  ret v4"),
+        ] {
+            let f = prepared(&format!("{head}  v2:ptr = iconst {k}\n  v3:ptr = add v0, v2\n{end}"));
+            assert!(f.contains("v3:ptr = add v0, v2"), "{f}");
         }
     }
 }
