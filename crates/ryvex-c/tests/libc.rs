@@ -391,6 +391,32 @@ fn library_programs() -> Vec<(String, PathBuf, String)> {
     found.into_iter().map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), p.clone(), text(&p))).collect()
 }
 
+/// A command whose program finds every signal of C as C says it is when a
+/// program starts: a shell without job control runs a job in the background
+/// (`cargo test &` in a script) with SIGINT ignored, which each program it
+/// starts inherits, and `signal(SIGINT, f)` gives `SIG_IGN` there.
+fn with_default_signals(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn signal(number: i32, handler: usize) -> usize;
+        }
+        // SIGINT, SIGILL, SIGABRT, SIGFPE, SIGSEGV and SIGTERM.
+        let reset = || {
+            for number in [2, 4, 6, 8, 11, 15] {
+                // SAFETY: SIG_DFL is 0, and `signal` may be called between
+                // `fork` and `exec`.
+                unsafe { signal(number, 0) };
+            }
+            Ok(())
+        };
+        // SAFETY: the closure only calls `signal`.
+        unsafe { command.pre_exec(reset) };
+    }
+    command
+}
+
 /// The texts the programs must print are not those of one C library: on
 /// Linux, with the headers and the library of the system, the programs
 /// compiled by ryvex-c print them too.
@@ -415,7 +441,9 @@ fn the_programs_print_the_same_on_linux() {
             let linked =
                 Command::new("cc").arg("-no-pie").arg(&object).arg("-o").arg(&exe).arg("-lm").output().unwrap();
             assert!(linked.status.success(), "{what}: {}", String::from_utf8_lossy(&linked.stderr));
-            let out = Command::new(&exe).args(["one", "two words"]).current_dir(&dir.0).output().unwrap();
+            let mut program = Command::new(&exe);
+            program.args(["one", "two words"]).current_dir(&dir.0);
+            let out = with_default_signals(&mut program).output().unwrap();
             runs += 1;
             let printed = String::from_utf8_lossy(&out.stdout);
             if printed != want || out.status.code() != Some(0) {
