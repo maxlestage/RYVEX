@@ -541,8 +541,11 @@ impl<'m> Labels<'m> {
             Ty::Ptr => true,
             _ => false,
         };
-        let ok =
-            whole && matches!(op, "ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast" | "trunc" | "zext" | "sext");
+        let ok = whole
+            && matches!(
+                op,
+                "ptrtoint" | "ptrtoaddr" | "inttoptr" | "bitcast" | "addrspacecast" | "trunc" | "zext" | "sext"
+            );
         if ok { Ok(()) } else { Err(COMPUTES.into()) }
     }
 

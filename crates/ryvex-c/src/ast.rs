@@ -5,6 +5,7 @@ use crate::FpContract;
 use crate::diag::Loc;
 use crate::types::{Cv, Field, FuncType, NamedAlign, Qualifiers, Type, Types};
 use ryvex_codegen::Os;
+pub use ryvex_codegen::quad::FloatClass;
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -264,19 +265,6 @@ pub enum Builtin {
     /// operands. The inliner leaves such a function a function of its own.
     ReturnAddress,
     FrameAddress,
-}
-
-/// A class of floats, as the macros of `<math.h>` tell them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FloatClass {
-    Nan,
-    Infinite,
-    Finite,
-    Normal,
-    Subnormal,
-    Zero,
-    /// The sign bit set, of a zero or a NaN too (`signbit`).
-    Negative,
 }
 
 impl ExprKind {

@@ -412,12 +412,13 @@ pub mod interlocked;
 pub mod lex;
 pub mod parse;
 pub mod pp;
-pub mod quad;
 pub mod rounding;
 pub mod simd;
 pub mod sqrt;
 mod stack;
 pub mod types;
+
+pub use ryvex_codegen::quad;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
 pub use pp::{builtin_headers, libc_headers};

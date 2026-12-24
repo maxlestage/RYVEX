@@ -18,9 +18,10 @@ pub enum Tok {
     Ident(String),
     /// `name:` at the start of a block.
     Label(String),
-    /// A decimal integer, as written.
+    /// An integer, as written: decimal, or `u0x...` and `s0x...`, in
+    /// hexadecimal, without or with a sign.
     Int(String),
-    /// A decimal float, as written.
+    /// A float, as written: decimal, or `0x1.8p3`, in the hexadecimal of C.
     Float(String),
     /// `0x...`, `0xK...`, `0xL...`, `0xH...`, `f0x...`: a float written in
     /// hexadecimal; and those that are no number, written with their sign
@@ -92,6 +93,31 @@ fn name(s: &[u8], i: usize, line: u32) -> Result<(String, usize), Error> {
     Ok((String::from_utf8_lossy(&s[i..end]).into_owned(), end))
 }
 
+/// The length of a float in the hexadecimal of C at the start of `s`: a sign
+/// or none, `0x`, digits, a point, digits or none, `p` and the exponent.
+fn c_float(s: &[u8]) -> Option<usize> {
+    let mut at = usize::from(matches!(s.first(), Some(b'-' | b'+')));
+    if s.get(at..at + 2) != Some(b"0x") {
+        return None;
+    }
+    at += 2;
+    let digits = |from: usize, hex: bool| {
+        let digit = |c: &&u8| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() };
+        from + s[from.min(s.len())..].iter().take_while(digit).count()
+    };
+    let point = digits(at, true);
+    if point == at || s.get(point) != Some(&b'.') {
+        return None;
+    }
+    let p = digits(point + 1, true);
+    if s.get(p) != Some(&b'p') {
+        return None;
+    }
+    let exponent = p + 1 + usize::from(matches!(s.get(p + 1), Some(b'-' | b'+')));
+    let end = digits(exponent, false);
+    (end > exponent).then_some(end)
+}
+
 pub fn lex(text: &str) -> Result<Vec<Token>, Error> {
     let s = text.as_bytes();
     let mut out = vec![];
@@ -110,6 +136,20 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Error> {
                 while i < s.len() && s[i] != b'\n' {
                     i += 1;
                 }
+            }
+            // `/* (nan inf) */`, which LLVM writes after some arguments.
+            b'/' if s.get(i + 1) == Some(&b'*') => {
+                let opened = line;
+                i += 2;
+                while !s[i.min(s.len())..].starts_with(b"*/") {
+                    match s.get(i) {
+                        None => return Err(Error::new(opened, "a comment without an end")),
+                        Some(b'\n') => line += 1,
+                        Some(_) => {}
+                    }
+                    i += 1;
+                }
+                i += 2;
             }
             b'%' | b'@' | b'$' => {
                 let (n, end) = name(s, i + 1, line)?;
@@ -161,9 +201,24 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Error> {
                 push(&mut out, Tok::HexFloat(String::from_utf8_lossy(&s[i..end]).into_owned()));
                 i = end;
             }
+            // `0x1.8p3`, `-0x1.8p3`, `+0x1.8p3`.
+            _ if c_float(&s[i..]).is_some() => {
+                let end = i + c_float(&s[i..]).unwrap_or_default();
+                push(&mut out, Tok::Float(String::from_utf8_lossy(&s[i..end]).into_owned()));
+                i = end;
+            }
+            b'u' | b's' if s[i + 1..].starts_with(b"0x") && s.get(i + 3).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                let mut end = i + 3;
+                while end < s.len() && s[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                push(&mut out, Tok::Int(String::from_utf8_lossy(&s[i..end]).into_owned()));
+                i = end;
+            }
             b'0' if s.get(i + 1) == Some(&b'x') => {
+                // With the point of one that is not whole, refused later.
                 let mut end = i + 2;
-                while end < s.len() && s[end].is_ascii_alphanumeric() {
+                while end < s.len() && (s[end].is_ascii_alphanumeric() || s[end] == b'.') {
                     end += 1;
                 }
                 push(&mut out, Tok::HexFloat(String::from_utf8_lossy(&s[i..end]).into_owned()));

@@ -45,6 +45,9 @@ pub enum Ty {
 pub enum Const {
     /// An integer, as written; `true` is 1. Its width is that of its type.
     Int(i128),
+    /// An integer that 128 bits do not hold: its words, the lowest first,
+    /// the last one with its sign.
+    Words(Vec<u64>),
     /// A float, as a double (floats are written as the double of their value).
     Float(f64),
     /// A float of another kind (`0xK...`, `0xL...`, `0xH...`), as written.

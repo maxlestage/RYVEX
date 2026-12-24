@@ -1,0 +1,169 @@
+//! What LLVM 22 and 23 write that the versions before them did not, in
+//! hand-written LLVM IR: read and run by the interpreter, or refused.
+
+use ryvex_ir::{interp, verify};
+use ryvex_llvm::Arch;
+
+/// What `main` returns, the same before and after the optimizer.
+fn value(text: &str) -> i64 {
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap_or_else(|e| panic!("import: {e}\n{text}"));
+    verify::module(&m).unwrap_or_else(|e| panic!("verify: {e}"));
+    let mut opt = m.clone();
+    ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+    let [a, b] =
+        [&m, &opt].map(|m| interp::run(m, "main", &[], 10_000_000).unwrap_or_else(|e| panic!("run: {e}")).code);
+    assert_eq!(a, b, "the optimizer changed the result");
+    a
+}
+
+fn error(text: &str) -> String {
+    ryvex_llvm::import(text, Arch::X86_64).err().unwrap_or_else(|| panic!("taken:\n{text}")).to_string()
+}
+
+/// `ptrtoaddr`, the address of a pointer as an integer, as an instruction
+/// and in a constant.
+#[test]
+fn addresses_of_pointers() {
+    let text = "
+@a = global [4 x i32] zeroinitializer
+@at = global i64 ptrtoaddr (ptr getelementptr (i8, ptr @a, i64 8) to i64)
+define i64 @f(ptr %p) noinline {
+  %x = ptrtoaddr ptr %p to i64
+  %y = load i64, ptr @at
+  %d = sub i64 %y, %x
+  %e = add i64 %d, sub (i64 ptrtoaddr (ptr getelementptr (i8, ptr @a, i64 1) to i64), i64 ptrtoaddr (ptr @a to i64))
+  ret i64 %e
+}
+define i32 @main() {
+  %r = call i64 @f(ptr @a)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+";
+    assert_eq!(value(text), 9);
+}
+
+/// The numbers written in hexadecimal, and the shortest decimal text that
+/// gives a `float` back.
+#[test]
+fn numbers() {
+    let is = |ty: &str, x: &str, bits: &str, want: &str| {
+        let text = format!(
+            "@g = global {ty} {x}\ndefine {bits} @f({ty} %x) noinline {{\n  %b = bitcast {ty} %x to {bits}\n  \
+             ret {bits} %b\n}}\ndefine i32 @main() {{\n  %a = call {bits} @f({ty} {x})\n  \
+             %b = load volatile {bits}, ptr @g\n  %c = icmp eq {bits} %a, {want}\n  \
+             %d = icmp eq {bits} %b, {want}\n  %e = and i1 %c, %d\n  %r = zext i1 %e to i32\n  ret i32 %r\n}}\n"
+        );
+        assert_eq!(value(&text), 1, "{ty} {x} is not {want}");
+    };
+    is("float", "1.000000e-01", "i32", "1036831949");
+    is("float", "0x1.8p3", "i32", "1094713344");
+    is("float", "-0x1.fp-13", "i32", "-1183318016");
+    // Nearer to one `float` than to the other, but for the `double` between.
+    is("float", "0x1.00000100000000001p0", "i32", "1065353217");
+    is("double", "+0x1.fffffffffffffp1023", "i64", "9218868437227405311");
+    is("double", "0x0.0p0", "i64", "0");
+    is("double", "1.000000e-01", "i64", "4591870180066957722");
+    is("half", "1.000000e-01", "i16", "11878");
+    is("half", "0x1.8p1", "i16", "16896");
+    is("x86_fp80", "1.000000e+00", "i80", "302222231531620438900736");
+    is("x86_fp80", "-0x1.8p0", "i80", "-302236066589675721064448");
+    is("x86_fp80", "1.000000e-01", "i80", "302153978578547713559757");
+    is("i32", "u0x8000", "i32", "32768");
+    is("i32", "s0x8000", "i32", "-32768");
+    is("i32", "s0x0", "i32", "0");
+    is("i64", "s0xFFFFFFFFFFFFFFFE", "i64", "-2");
+    is("i128", "u0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "i128", "-1");
+    is("i128", "340282366920938463463374607431768211455", "i128", "-1");
+    for bad in [
+        "float 0x1.8",
+        "float 0x1.p",
+        "i32 u0x",
+        "i32 s0xG",
+        "i32 0x10",
+        "i128 u0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ] {
+        error(&format!("@g = global {bad}\ndefine i32 @main() {{\n  ret i32 0\n}}\n"));
+    }
+}
+
+/// The types of bytes, which may hold a pointer, and the texts between
+/// `/*` and `*/`.
+#[test]
+fn bytes_and_comments() {
+    let text = "
+@g = global b8 3
+define i32 @main() {
+  %p = alloca i64 /* a slot
+     of two lines */
+  %b = bitcast ptr %p to b64
+  store b64 %b, ptr %p
+  %q = load ptr, ptr %p
+  %same = icmp eq ptr %p, %q
+  %x = load b8, ptr @g
+  %y = bitcast b8 %x to i8
+  %z = zext i8 %y to i32
+  %n = call i1 @llvm.is.fpclass.f64(double -0.0, /* (nzero) */ i32 32)
+  %a = select i1 %same, i32 %z, i32 100
+  %r = select i1 %n, i32 %a, i32 200
+  ret i32 %r
+}
+";
+    assert_eq!(value(text), 3);
+    assert!(error("define void @f() { /* ret void\n}\n").contains("without an end"));
+}
+
+/// The text of `module asm`, which LLVM 23 writes on lines of its own, with
+/// the processor it is for before: all of it is read.
+#[test]
+fn assembly_of_the_module() {
+    for text in [
+        "module asm\n    \".globl f\"\n    \".globl g\"\n",
+        "module asm(target_features: \"+avx\", target_cpu: \"x86-64\")\n    \".globl f\"\n    \"frobnicate\"\n",
+    ] {
+        let of = |arch| ryvex_llvm::import(&format!("{text}define void @f() {{\n  ret void\n}}\n"), arch);
+        let (m, wrong) = (of(Arch::X86_64), text.contains("frobnicate"));
+        match m {
+            Ok(m) => assert!(!wrong && m.functions[0].linkage == ryvex_ir::Linkage::Export),
+            Err(e) => assert!(wrong && e.to_string().contains("module-level inline assembly"), "{e}"),
+        }
+    }
+    error("module asm(target_cpu: \"x86-64\")\ndefine void @f() {\n  ret void\n}\n");
+}
+
+/// What a call does more than call is refused, not left out; a promise is
+/// nothing to do.
+#[test]
+fn bundles_of_calls() {
+    let of = |bundle: &str| {
+        ryvex_llvm::import(
+            &format!(
+                "declare void @g()\ndefine void @f(ptr %p) {{\n  call void %p() #1 [ {bundle} ]\n  ret void\n}}\n"
+            ),
+            Arch::X86_64,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    assert_eq!(of("\"deopt\"(i32 1)"), Ok(()));
+    for tag in ["kcfi", "ptrauth", "clang.arc.attachedcall", "deactivation-symbol"] {
+        for bundle in [format!("\"{tag}\"(i32 1)"), format!("\"deopt\"(), \"{tag}\"(i32 1)")] {
+            let e = of(&bundle).expect_err("taken");
+            assert!(e.contains(tag), "{e}");
+        }
+    }
+    let text =
+        "define i32 @main() {\n  call void @llvm.assume(i1 true) [ \"align\"(ptr null, i64 8) ]\n  ret i32 4\n}\n";
+    assert_eq!(value(text), 4);
+}
+
+#[test]
+fn atomic_operations_on_each_element_are_refused() {
+    for op in ["elementwise add", "volatile elementwise add", "fmax"] {
+        let text = format!(
+            "define void @f(ptr %p) {{\n  %r = atomicrmw {op} ptr %p, <2 x float> zeroinitializer seq_cst, align 8\n  \
+             ret void\n}}\n"
+        );
+        error(&text);
+    }
+}

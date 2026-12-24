@@ -1614,6 +1614,14 @@ impl<'a, 'm> Fx<'a, 'm> {
                     _ => err(format!("an integer constant of type {}", show(&rty))),
                 }
             }
+            Const::Words(words) => {
+                if !matches!(rty, Ty::Int(_)) {
+                    return err(format!("an integer constant of type {}", show(&rty)));
+                }
+                let cut = |(i, l): (usize, Leaf)| (l.ty, consts::zero_ext(consts::word(words, i).into(), l.bits));
+                let leaves: Vec<(Type, i128)> = self.leaves(&rty)?.into_iter().enumerate().map(cut).collect();
+                Ok(leaves.into_iter().map(|(t, x)| self.iconst(t, x as u64)).collect())
+            }
             Const::Float(x) => match self.scalar(&rty)? {
                 Sc::F32 => Ok(vec![self.fconst(Type::F32, *x)]),
                 Sc::F64 => Ok(vec![self.fconst(Type::F64, *x)]),
@@ -3389,7 +3397,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let s = if fb == 1 { self.resize(x, Type::I32) } else { x };
                 self.cast(CastOp::UIToF, s, tt)
             }
-            ("ptrtoint", Sc::Ptr, Sc::Int(tb)) => {
+            ("ptrtoint" | "ptrtoaddr", Sc::Ptr, Sc::Int(tb)) => {
                 let i = self.cast(CastOp::Bitcast, x, Type::I64);
                 let r = self.resize(i, tt);
                 self.canon(r, tb)

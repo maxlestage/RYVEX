@@ -1,7 +1,8 @@
 //! The constants of a `long double` of 128 bits (IEEE 754 binary128): the
 //! exact conversion of its literals, decimal and hexadecimal, and the
 //! arithmetic of constant expressions, rounded to nearest, ties to even, as
-//! a program does it when it runs.
+//! a program does it when it runs. The front-end of C and that of LLVM IR
+//! read their constants with it.
 //!
 //! Every operation is done exactly, on integers as large as it takes
 //! ([`Big`]), and rounded once ([`round`]): a decimal literal is the
@@ -10,7 +11,6 @@
 //! serve the formats of `double` and `float` ([`Format`]), which is how
 //! they are tested against the arithmetic of the machine.
 
-use crate::ast::FloatClass;
 use std::cmp::Ordering;
 
 /// An IEEE 754 binary format: the bits of its significand, the implicit
@@ -428,6 +428,19 @@ pub fn to_int(bits: u128, signed: bool, f: Format) -> u128 {
             _ => i128::MIN as u128,
         },
     }
+}
+
+/// A class of floats, as the macros of `<math.h>` tell them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatClass {
+    Nan,
+    Infinite,
+    Finite,
+    Normal,
+    Subnormal,
+    Zero,
+    /// The sign bit set, of a zero or a NaN too (`signbit`).
+    Negative,
 }
 
 /// Whether a number is of a class.

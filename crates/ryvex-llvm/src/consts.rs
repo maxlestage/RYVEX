@@ -4,6 +4,7 @@
 use crate::Error;
 use crate::layout::{Layout, show};
 use crate::llvm::{Const, ConstExpr, Global, Linkage, Ty};
+use ryvex_codegen::quad;
 use ryvex_ir::{Data, Reloc};
 
 /// The value of a scalar constant known without running code.
@@ -134,14 +135,15 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
                     _ => return Ok(None),
                 };
                 match (op.as_str(), v) {
-                    ("ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast", Some(CVal::Addr(s, o)))
+                    ("ptrtoint" | "ptrtoaddr" | "inttoptr" | "bitcast" | "addrspacecast", Some(CVal::Addr(s, o)))
                         if to_bits >= ptr_bits =>
                     {
                         Some(CVal::Addr(s, o))
                     }
-                    ("ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast" | "zext" | "trunc", Some(CVal::Int(i))) => {
-                        Some(CVal::Int(truncate(zero_ext(i, from_bits), to_bits)))
-                    }
+                    (
+                        "ptrtoint" | "ptrtoaddr" | "inttoptr" | "bitcast" | "addrspacecast" | "zext" | "trunc",
+                        Some(CVal::Int(i)),
+                    ) => Some(CVal::Int(truncate(zero_ext(i, from_bits), to_bits))),
                     ("sext", Some(CVal::Int(i))) => Some(CVal::Int(truncate(sign_ext(i, from_bits), to_bits))),
                     // A distance cut to 32 bits: the linker checks that it fits.
                     ("trunc", Some(CVal::Diff(a, b))) if to_bits >= 32 => Some(CVal::Diff(a, b)),
@@ -239,6 +241,87 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
         zeros: 0,
         section: None,
         relocs,
+    })
+}
+
+/// The value of an integer as LLVM writes it: decimal, or in hexadecimal
+/// `u0x8000`, and `s0x8000`, whose highest bit set is its sign.
+pub fn integer(text: &str) -> Option<Const> {
+    let (digits, base, negative) = match (text.strip_prefix("u0x"), text.strip_prefix("s0x"), text.strip_prefix('-')) {
+        (Some(digits), ..) | (_, Some(digits), _) => (digits, 16, false),
+        (.., Some(digits)) => (digits, 10, true),
+        _ => (text, 10, false),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut words = vec![0u64];
+    for c in digits.chars() {
+        let mut carry = u128::from(c.to_digit(base)?);
+        for w in &mut words {
+            carry += u128::from(*w) * u128::from(base);
+            *w = carry as u64;
+            carry >>= 64;
+        }
+        if carry != 0 {
+            words.push(carry as u64);
+        }
+    }
+    // A word of sign above.
+    words.push(0);
+    if text.starts_with('s') {
+        let last = words.iter().rposition(|&w| w != 0);
+        if let Some(last) = last {
+            words[last] |= u64::MAX.checked_shl(64 - words[last].leading_zeros()).unwrap_or(0);
+            words[last + 1..].fill(u64::MAX);
+        }
+    }
+    if negative {
+        let mut carry = true;
+        for w in &mut words {
+            (*w, carry) = (!*w).overflowing_add(carry.into());
+        }
+    }
+    // As few words as hold it with its sign.
+    while let [.., before, last] = words[..]
+        && last == ((before as i64) >> 63) as u64
+    {
+        words.pop();
+    }
+    Some(match words[..] {
+        [lo] => Const::Int((lo as i64).into()),
+        [lo, hi] => Const::Int((u128::from(hi) << 64 | u128::from(lo)) as i128),
+        _ => Const::Words(words),
+    })
+}
+
+/// The word `i` of an integer of words, its sign above the last one.
+pub fn word(words: &[u64], i: usize) -> u64 {
+    let sign = words.last().map_or(0, |&w| ((w as i64) >> 63) as u64);
+    words.get(i).copied().unwrap_or(sign)
+}
+
+/// The value of a float of type `ty` written in decimal, or in the
+/// hexadecimal of C (`0x1.8p3`, which LLVM 23 reads): rounded once, to the
+/// format of the type. LLVM 23 writes the shortest text that gives a number
+/// back, `1.000000e-01` for the `float` next to 0.1, and the versions before
+/// it only the numbers this text is exactly.
+pub fn float(text: &str, ty: &Ty) -> Option<Const> {
+    let (negative, digits) = match text.split_at_checked(1)? {
+        ("-", digits) => (true, digits),
+        ("+", digits) => (false, digits),
+        _ => (false, text),
+    };
+    let bits = |f: quad::Format| {
+        let bits = quad::parse(digits, f)?;
+        Some(if negative { quad::neg(bits, f) } else { bits })
+    };
+    Some(match ty {
+        Ty::Float => Const::Float(float_as_double(bits(quad::SINGLE)? as u32)),
+        Ty::Half => Const::OtherFloat(format!("f0x{:04X}", bits(quad::HALF)?)),
+        Ty::X86Fp80 => Const::Int(quad::x87_memory(bits(quad::X87)?) as i128),
+        Ty::BFloat | Ty::Fp128 | Ty::PpcFp128 => Const::OtherFloat(text.into()),
+        _ => Const::Float(f64::from_bits(bits(quad::DOUBLE)? as u64)),
     })
 }
 
@@ -379,6 +462,16 @@ pub fn write(
                 Ty::Float => lay.order.write(float_bits(*x).into(), &mut bytes[at..at + 4]),
                 Ty::Double => lay.order.write(x.to_bits(), &mut bytes[at..at + 8]),
                 t => return Err(Error::new(0, format!("constants of type {} are not supported", show(t)))),
+            }
+            return Ok(());
+        }
+        Const::Words(words) => {
+            let field = &mut bytes[at..at + lay.store_size(rty)? as usize];
+            for (i, b) in field.iter_mut().enumerate() {
+                *b = (word(words, i / 8) >> (i % 8 * 8)) as u8;
+            }
+            if lay.order == ryvex_ir::ByteOrder::Big {
+                field.reverse();
             }
             return Ok(());
         }

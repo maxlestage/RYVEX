@@ -1,4 +1,4 @@
-//! The parser of textual LLVM IR, as LLVM 18 to 21 print it.
+//! The parser of textual LLVM IR, as LLVM 18 to 23 print it.
 //!
 //! Lines the translation has no use for are skipped whole: metadata
 //! (`!0 = ...`) but the flags of the module, comdats, debug records
@@ -61,6 +61,7 @@ const VALUE_WORDS: &[&str] = &[
     "uitofp",
     "sitofp",
     "ptrtoint",
+    "ptrtoaddr",
     "inttoptr",
     "bitcast",
     "addrspacecast",
@@ -93,6 +94,7 @@ const CAST_OPS: &[&str] = &[
     "uitofp",
     "sitofp",
     "ptrtoint",
+    "ptrtoaddr",
     "inttoptr",
     "bitcast",
     "addrspacecast",
@@ -120,8 +122,12 @@ struct Flags {
     nuw: bool,
 }
 
+/// The width of an integer type, `iN`, or of a type of bytes of LLVM 23,
+/// `bN`: those may hold parts of a pointer, which is an integer here.
 fn is_int_type(s: &str) -> Option<u32> {
-    s.strip_prefix('i').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse().ok())
+    s.strip_prefix(['i', 'b'])
+        .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|r| r.parse().ok())
 }
 
 fn is_type_word(s: &str) -> bool {
@@ -266,9 +272,10 @@ impl Parser {
 
     fn int(&mut self) -> Result<i128, Error> {
         match self.next()? {
-            Tok::Int(s) => {
-                s.parse::<i128>().or_else(|_| s.parse::<u128>().map(|u| u as i128)).or(self.err("bad integer"))
-            }
+            Tok::Int(s) => match crate::consts::integer(&s) {
+                Some(Const::Int(n)) => Ok(n),
+                _ => self.err("bad integer"),
+            },
             t => self.err(format!("expected an integer, found {}", show(&t))),
         }
     }
@@ -294,14 +301,22 @@ impl Parser {
                 }
                 Tok::Ident(w) if w == "module" => {
                     self.pos += 1;
-                    if self.eat_ident("asm")
-                        && let Some(Tok::Str(s)) = self.peek()
-                        && !s.is_empty()
-                    {
-                        let s = String::from_utf8_lossy(s).into_owned();
-                        self.module.module_asm.push(s);
+                    self.expect_ident("asm")?;
+                    // `(target_features: "+avx", ...)`, since LLVM 23: what
+                    // its assembler may read there. That of RYVEX reads all
+                    // it knows.
+                    if self.is_punct('(') {
+                        self.skip_group()?;
                     }
-                    self.skip_line();
+                    // One string for each line of the text, since LLVM 23.
+                    let Some(Tok::Str(_)) = self.peek() else { return self.unexpected("the text of `module asm`") };
+                    while let Some(Tok::Str(s)) = self.peek() {
+                        if !s.is_empty() {
+                            let s = String::from_utf8_lossy(s).into_owned();
+                            self.module.module_asm.push(s);
+                        }
+                        self.pos += 1;
+                    }
                 }
                 Tok::Ident(w) if w == "define" || w == "declare" => self.function(w == "define")?,
                 Tok::Ident(w) if w == "attributes" && matches!(self.peek_at(1), Some(Tok::Hash(_))) => {
@@ -502,13 +517,20 @@ impl Parser {
         let line = self.line();
         Ok(match self.next()? {
             Tok::Int(s) => {
-                let x = s
-                    .parse::<i128>()
-                    .or_else(|_| s.parse::<u128>().map(|u| u as i128))
-                    .map_err(|_| Error::new(line, "bad integer"))?;
-                if matches!(ty, Ty::Float | Ty::Double | Ty::Half) { Const::Float(x as f64) } else { Const::Int(x) }
+                let x = crate::consts::integer(&s).ok_or_else(|| Error::new(line, "bad integer"))?;
+                match (x, ty) {
+                    (Const::Int(x), Ty::Float | Ty::Double | Ty::Half) => Const::Float(x as f64),
+                    // A number of 128 bits written without its sign.
+                    (Const::Words(w), Ty::Int(..=128)) => match w[..] {
+                        [lo, hi, 0] => Const::Int((u128::from(hi) << 64 | u128::from(lo)) as i128),
+                        _ => return Err(Error::new(line, "bad integer")),
+                    },
+                    (x, _) => x,
+                }
             }
-            Tok::Float(s) => Const::Float(s.parse().map_err(|_| Error::new(line, format!("bad float `{s}`")))?),
+            Tok::Float(s) => {
+                crate::consts::float(&s, ty).ok_or_else(|| Error::new(line, format!("bad float `{s}`")))?
+            }
             // `f0x...`: the bits of a float in the format of its own type;
             // `+inf`, `-nan(0x12)`: those of what is no number.
             Tok::HexFloat(s) if s.starts_with(['f', '+', '-']) => {
@@ -1457,6 +1479,8 @@ impl Parser {
             "atomicrmw" => {
                 self.eat_ident("volatile");
                 let op = match self.next()? {
+                    // Each element of a vector on its own, since LLVM 23.
+                    Tok::Ident(o) if o == "elementwise" => return self.err("`atomicrmw elementwise` is not supported"),
                     Tok::Ident(o) => o,
                     t => return self.err(format!("expected an operation, found {}", show(&t))),
                 };
@@ -1591,7 +1615,28 @@ impl Parser {
                 break;
             }
         }
+        let assume = matches!(&callee, Operand::Const(Const::Global(n)) if n == "llvm.assume");
+        self.bundles(assume)?;
         Ok(InstKind::Call { ret, ret_attrs, sig, callee, args })
+    }
+
+    /// Looks at the bundles that may follow the arguments of a call on its
+    /// line (`[ "funclet"(token %pad) ]`): those that say what the call
+    /// does more (a signature checked, a function of Objective-C called
+    /// after it...) are refused. Those of `llvm.assume` are promises.
+    fn bundles(&self, assume: bool) -> Result<(), Error> {
+        let Some(line) = self.pos.checked_sub(1).and_then(|p| self.toks.get(p)).map(|t| t.line) else { return Ok(()) };
+        let rest: Vec<&Tok> = self.toks[self.pos..].iter().take_while(|t| t.line == line).map(|t| &t.tok).collect();
+        for w in rest.windows(3) {
+            if let [Tok::Punct('[' | ','), Tok::Str(tag), Tok::Punct('(')] = w
+                && !assume
+                && !matches!(&tag[..], b"deopt" | b"funclet" | b"convergencectrl")
+            {
+                let tag = String::from_utf8_lossy(tag);
+                return self.err(format!("the operand bundle \"{tag}\" of a call is not supported"));
+            }
+        }
+        Ok(())
     }
 }
 
