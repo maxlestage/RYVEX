@@ -569,6 +569,27 @@ fn ryvex_c_and_clang_call_each_other_above_a_stack_that_moves() {
     both_ways(&wine, "moving_stack", 370);
 }
 
+/// `_Atomic _Complex` numbers of 16 bytes at most
+/// (`linux/atomic_complex.c`), those of 16 by the instruction of the
+/// processor: the program prints what the one clang compiles for Linux does.
+#[test]
+fn atomic_complex_numbers_on_windows() {
+    let Some(wine) = tools("atomic _Complex numbers") else { return };
+    let source = root().join("linux/atomic_complex.c");
+    let dir = TempDir::new("atomic-complex");
+    let reference = dir.path("reference");
+    let mut clang = Command::new("clang");
+    clang.args(["-std=gnu17", "-w", "-O1", "-DALONE"]).arg(&source).arg("-o").arg(&reference);
+    run(clang.args(["-latomic", "-lm"]));
+    let want = String::from_utf8(Command::new(&reference).output().unwrap().stdout).unwrap();
+    assert!(want.lines().count() > 220, "{want}");
+    for level in LEVELS {
+        let exe = win64::compile_c_executable(&compiled(&source, level, &["ALONE"]), &[]).unwrap();
+        let (printed, errors, status) = run_wine(&wine, &dir.write(&format!("{level:?}.exe"), exe));
+        assert_eq!((printed.as_str(), status), (want.as_str(), Some(0)), "{level:?}: {errors}");
+    }
+}
+
 /// `__builtin_setjmp` and `__builtin_longjmp` (`abi/builtin_setjmp.c`), in
 /// functions that keep xmm6 to xmm15 for their callers too: at both levels,
 /// the program prints what it does compiled by clang with `setjmp` and

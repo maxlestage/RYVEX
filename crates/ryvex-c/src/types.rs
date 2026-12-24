@@ -175,7 +175,8 @@ pub enum Type {
     /// ([`Member::named_align`], [`Types::named_align`]).
     Aligned(Rc<Type>, u32),
     /// An `_Atomic` type: an integer, a floating type or a pointer of 1, 2,
-    /// 4 or 8 bytes, aligned to its size. Lvalues have it, and what a
+    /// 4 or 8 bytes, aligned to its size, or a `_Complex` one of any
+    /// ([`Types::atomic_align8`]). Lvalues have it, and what a
     /// pointer points to; no value has it: the lvalue conversion gives a
     /// value of the type inside ([`Type::value`]), read by one atomic
     /// operation, and an assignment writes one ([`crate::ast::AtomicOp`]).
@@ -814,6 +815,10 @@ pub struct Types {
     /// A `_BitInt` of more than 64 bits is aligned to 16 bytes, as clang has
     /// it on AArch64 and LoongArch64; to 8 elsewhere.
     pub bitint_align16: bool,
+    /// An `_Atomic` number of 16 bytes is aligned as one that is not, and
+    /// only those of 8 bytes or less to their size, as clang has it on
+    /// LoongArch64, MIPS64, SPARC64, ARMv7 and i686; to 16 bytes elsewhere.
+    pub atomic_align8: bool,
     /// The least alignment of an array of 16 bytes or more with static
     /// storage, 0 for none: 16 on x86-64 but on Windows, as its System V
     /// ABI has it, which clang and GCC follow (code that reaches the array
@@ -1007,8 +1012,13 @@ impl Types {
             Type::Vector(_, _, a) => *a as u64,
             Type::Const(t) | Type::Volatile(t) => self.align(t),
             Type::Aligned(t, a) => self.align(t).min(*a as u64),
-            // To its size, on i686 too, as clang has it.
-            Type::Atomic(t) => self.size(t).max(1),
+            // To its size, on i686 too, as clang has it; the `_Complex`
+            // numbers of more bytes than an atomic operation of the target
+            // may have, as others.
+            Type::Atomic(t) => match self.size(t).max(1) {
+                n if n <= 8 || n == 16 && !self.atomic_align8 => n,
+                _ => self.align(t),
+            },
             t if t.is_wide_bitint() => {
                 if self.bitint_align16 {
                     16

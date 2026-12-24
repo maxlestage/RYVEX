@@ -3055,6 +3055,70 @@ fn setjmp_returns_twice(m: Machine) {
     assert_eq!(out.status.code(), Some(0), "{}: values across setjmp", m.name());
 }
 
+/// `_Atomic _Complex` numbers of 2 to 32 bytes (`linux/atomic_complex.c`):
+/// every operation prints what it does compiled by clang, and threads of
+/// both compilers, 2 of each, change the same objects, by the instructions
+/// of the target or by libatomic, without losing a sum nor seeing a number
+/// half written.
+fn atomic_complex(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/atomic_complex.c");
+    let dir = TempDir::new(&format!("atomic-complex-{}", m.name()));
+    let (peer, reference) = (dir.0.join("peer.o"), dir.0.join("reference.o"));
+    for (object, defines) in [(&peer, &["-DPEER"][..]), (&reference, &[])] {
+        let mut cc = Command::new(clang);
+        cc.args(&libc.flags).args(m.flags).args(["-std=gnu17", "-w", "-O1", "-c"]).args(defines);
+        let out = cc.arg(&source).arg("-o").arg(object).output().unwrap();
+        assert!(out.status.success(), "{}: {}", m.name(), String::from_utf8_lossy(&out.stderr));
+    }
+    let run = |main: &Path, name: &str| {
+        let program = dir.0.join(name);
+        let mut link = Command::new(clang);
+        link.args(&libc.flags).envs(libc.env.iter().map(|(k, v)| (k, v))).arg(main).arg(&peer);
+        let out = link.arg("-latomic").args(&libc.math).args(["-lpthread", "-o"]).arg(&program).output().unwrap();
+        assert!(out.status.success(), "{} {name}: {}", m.name(), String::from_utf8_lossy(&out.stderr));
+        let out = m.command(&program).output().unwrap();
+        assert!(out.status.success(), "{} {name}: {:?}", m.name(), out);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let want = run(&reference, "clang");
+    assert!(want.ends_with("clongdouble: sum 1, halved 0\n") && want.lines().count() > 270, "{}: {want}", m.name());
+    for level in [Level::O0, Level::O1, Level::O2] {
+        let mut options = m.options(level, &[]);
+        let include = cross_usr().join(m.triple).join("include");
+        if include.is_dir() {
+            options.system_include_dirs = Some(vec![include]);
+        }
+        let c = ryvex_c::compile_unit(&source, &options).unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+        let object = dir.0.join(format!("{level:?}.o"));
+        std::fs::write(&object, elf::write_object(&m.backend(&c.module)).unwrap()).unwrap();
+        let got = run(&object, &format!("{level:?}"));
+        assert!(got == want, "{} at {level:?}: {}", m.name(), difference(&got, &want));
+    }
+}
+
+#[test]
+fn atomic_complex_numbers_on_every_target() {
+    for m in [
+        X86_64,
+        I686,
+        AARCH64,
+        RISCV64,
+        LOONGARCH64,
+        PPC64LE,
+        PPC64_ELFV1,
+        S390X,
+        MIPS64EL,
+        MIPS64,
+        SPARC64,
+        ARMV7_GLIBC,
+        ARMV7_GLIBC_THUMB,
+    ] {
+        atomic_complex(m);
+    }
+}
+
 /// `__builtin_setjmp` and `__builtin_longjmp` between ryvex-c and clang, in
 /// both directions and at both levels (`abi/builtin_setjmp.c`); on AArch64,
 /// where clang has neither, the same instructions written in the program.

@@ -164,7 +164,8 @@ pub enum ExprKind {
 /// builtins `__atomic_...` and `__sync_...`; sequentially consistent,
 /// whatever order the program asks for. The object has 1, 2, 4 or 8 bytes:
 /// a scalar, or with the generic forms of the builtins a structure or a
-/// union, whose bytes are read and written as an integer.
+/// union, whose bytes are read and written as an integer; or it is a
+/// `_Complex` number, of any size.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AtomicOp {
     /// The value of the object.
@@ -661,6 +662,11 @@ pub struct Unit {
     /// The widest atomic operation of the target, in bytes: 0 where there is
     /// none ([`ryvex_codegen::threads::atomic_bytes`]).
     pub atomic_bytes: u32,
+    /// The operations on 16 bytes are made of the instruction of the target
+    /// ([`ryvex_codegen::threads::CAS_16`]), as clang has it: on AArch64, on
+    /// x86-64 for macOS, and for Windows too, where clang calls libatomic,
+    /// which has the same instruction.
+    pub atomic_pair: bool,
     /// The inline definitions that a later declaration made the external
     /// ones: the symbol the calls before it have, and that of the function.
     pub external_inlines: HashMap<Rc<str>, Rc<str>>,

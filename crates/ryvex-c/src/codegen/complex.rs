@@ -158,8 +158,8 @@ impl FnGen<'_> {
         let wide = self.types.is_pair(ty);
         let old = if wide { RV::Wide(self.load_wide_of(lv, ty)) } else { RV::Val(self.load_lv(lv, ty)) };
         let old = self.convert(old, ty, part, loc)?;
-        let [re, _] = self.complex_arith(op, (old, None), y, comp, loc)?;
-        Ok(match self.convert(re, part, ty, loc)? {
+        let new = self.complex_arith(op, (old, None), y, comp, loc)?;
+        Ok(match self.real_of(new, part, ty, loc)? {
             RV::Wide(p) => {
                 self.store_wide(p, lv);
                 RV::Wide(p)
@@ -172,6 +172,18 @@ impl FnGen<'_> {
         })
     }
 
+    /// A `_Complex` number converted to the real type `ty`: its real part,
+    /// or for `_Bool` whether one of the two is not zero.
+    pub(super) fn real_of(&mut self, [re, im]: Parts, part: &Type, ty: &Type, loc: Loc) -> Result<RV> {
+        let re = self.convert(re, part, ty, loc)?;
+        if !ty.is_bool() {
+            return Ok(re);
+        }
+        let im = self.convert(im, part, ty, loc)?;
+        let (re, im) = (self.rv_scalar(re, loc)?, self.rv_scalar(im, loc)?);
+        Ok(RV::Val(self.bin(IrBin::Or, re, im)))
+    }
+
     // --- The parts ---
 
     /// A scalar, a `long double` of 128 bits as its two words.
@@ -181,7 +193,7 @@ impl FnGen<'_> {
 
     /// An operand of an operation: the real part, and the imaginary one but
     /// for a real number.
-    fn operand(&mut self, e: &Expr) -> Result<(RV, Option<RV>)> {
+    pub(super) fn operand(&mut self, e: &Expr) -> Result<(RV, Option<RV>)> {
         if e.ty.is_complex() {
             let [re, im] = self.parts(e)?;
             return Ok((re, Some(im)));
@@ -198,7 +210,7 @@ impl FnGen<'_> {
         v.map_or_else(|| self.zero_part(part, loc), Ok)
     }
 
-    fn convert_parts(&mut self, [re, im]: Parts, from: &Type, to: &Type, loc: Loc) -> Result<Parts> {
+    pub(super) fn convert_parts(&mut self, [re, im]: Parts, from: &Type, to: &Type, loc: Loc) -> Result<Parts> {
         if from == to {
             return Ok([re, im]);
         }
@@ -271,7 +283,7 @@ impl FnGen<'_> {
 
     /// `x op y`, the parts of the operands being of the type of those of
     /// `ty`.
-    fn complex_arith(
+    pub(super) fn complex_arith(
         &mut self,
         op: ast::BinOp,
         (a, b): (RV, Option<RV>),
@@ -476,7 +488,7 @@ impl FnGen<'_> {
 }
 
 /// The place at an address.
-fn plain(base: Value) -> LV {
+pub(super) fn plain(base: Value) -> LV {
     LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 }
 }
 

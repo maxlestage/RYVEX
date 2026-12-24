@@ -86,10 +86,7 @@ impl Parser {
 
     /// `lhs op= rhs`, one of them at least a `_Complex` number.
     pub(super) fn complex_assign(&self, op: BinOp, lhs: Expr, rhs: Expr, loc: Loc) -> Result<Expr> {
-        let ty = lhs.ty.clone();
-        if ty.is_atomic() {
-            return err(loc, "a _Complex operation on an _Atomic object is not supported");
-        }
+        let ty = lhs.ty.value().clone();
         let arithmetic = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
         if !arithmetic || !ty.is_number() || !rhs.ty.is_number() {
             return err(loc, "invalid operands of an assignment of a _Complex number");
@@ -97,7 +94,7 @@ impl Parser {
         let comp = common_complex(&ty, &rhs.ty);
         self.needs_functions(op, ty.is_complex(), rhs.ty.is_complex(), &comp);
         let rhs = self.complex_operand(rhs, &comp);
-        Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, 0), ty, loc))
+        Ok(Self::updated(op, lhs, rhs, (comp, 0), false, loc))
     }
 
     /// Remembers which functions of [`crate::complex::own_functions`] the
@@ -150,6 +147,8 @@ impl Parser {
     /// `__real__ e` and `__imag__ e`: a part, an object when `e` is one. A
     /// real number is its own real part, and has the imaginary part zero.
     pub(super) fn part_of(&self, e: Expr, imaginary: bool, loc: Loc) -> Result<Expr> {
+        // One of an `_Atomic` number is a value: the number is read whole.
+        let e = if e.ty.is_atomic() && e.ty.value().is_complex() { self.rvalue(e) } else { e };
         if e.ty.is_complex() {
             return Ok(Expr { loc, ..self.part(e, imaginary) });
         }

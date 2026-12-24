@@ -4,9 +4,12 @@
 //! `<stdatomic.h>` calls) and `__sync_...`.
 //!
 //! The memory orders are evaluated and not followed: every operation is
-//! sequentially consistent, which every other order allows. An operation the target does not have, or that would not be
-//! atomic (an object of another size than 1, 2, 4 or 8 bytes, or aligned to
-//! less than its size), is an error, never a plain access.
+//! sequentially consistent, which every other order allows. An operation the
+//! target does not have, or that would not be atomic (an object of another
+//! size than 1, 2, 4 or 8 bytes, or aligned to less than its size), is an
+//! error, never a plain access; those on `_Complex` numbers, of any size,
+//! are calls of libatomic then, where there is one (the module `atomic` of
+//! [`crate::codegen`]).
 
 use super::expr::{bx, mk};
 use super::*;
@@ -50,7 +53,7 @@ impl Parser {
     }
 
     /// The type `ty` qualified `_Atomic` ([`Type::Atomic`]): an integer, a
-    /// floating type or a pointer of 8 bytes at most.
+    /// floating type or a pointer of 8 bytes at most, or a `_Complex` number.
     pub(super) fn atomic_type(&self, ty: Type, loc: Loc) -> Result<Type> {
         let name = self.types.name(&ty);
         let refused = |what: &str| err(loc, format!("_Atomic cannot be applied to {what} '{name}'"));
@@ -60,7 +63,7 @@ impl Parser {
             Type::Func(_) => refused("function type"),
             t if !self.types.is_complete(t) => refused("incomplete type"),
             Type::Int(IntKind::BitInt(_), _, _) => refused("integer type"),
-            t if t.is_complex() => err(loc, format!("an _Atomic number of the type '{name}' is not supported")),
+            t if t.is_complex() => Ok(Type::Atomic(Rc::new(ty))),
             Type::Record(_) | Type::Vector(..) => {
                 err(loc, format!("an _Atomic structure, union or vector is not supported ('{name}')"))
             }
@@ -84,6 +87,10 @@ impl Parser {
             }
             let index = self.ptrdiff_type();
             (Expr::int(1, index.clone(), loc), index, self.elem_size(&ty))
+        } else if let Some(part) = ty.complex_part() {
+            // One more or one less of the real part.
+            let one = if part.is_float() { ExprKind::Float(1.0) } else { ExprKind::Int(1) };
+            (mk(one, part.clone(), loc), ty, 0)
         } else if ty.is_float() {
             (mk(ExprKind::Float(1.0), ty.clone(), loc), ty, 0)
         } else {
@@ -129,6 +136,9 @@ impl Parser {
         }
         let v = to.value();
         let number = v.is_scalar() && !matches!(v, Type::Int(IntKind::BitInt(_), _, _));
+        if v.is_complex() && (c11 || !scalar) {
+            return self.deref(p, loc);
+        }
         if !number && (scalar || !v.is_record() || !self.types.is_complete(v)) {
             return bad(if scalar { "an integer, a float or a pointer" } else { "a complete type" });
         }
@@ -198,6 +208,9 @@ impl Parser {
         let ty = object.ty.value().clone();
         let add = matches!(op, UpdateOp::Arith(BinOp::Add | BinOp::Sub));
         let ordered = matches!(op, UpdateOp::Min | UpdateOp::Max);
+        if ty.is_complex() {
+            return err(loc, format!("invalid atomic operation on '{}'", self.types.name(&ty)));
+        }
         let v = self.rvalue(v);
         let (v, comp, scale) = if ty.is_pointer() {
             if !add || !(v.ty.is_integer() || v.ty.is_pointer() && !scaled) {

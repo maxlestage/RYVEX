@@ -235,9 +235,16 @@
 //! `_BitInt` and types of 16 bytes (`long double` where it is wider than
 //! `double`); an operation on an object aligned to less than its size (a
 //! member of a packed structure); structures with atomic members passed by
-//! value, which GCC and clang pass in two ways. The parameters and the
-//! result of a function are values: `void f(_Atomic int)` declares the
-//! same function as `void f(int)`.
+//! value, which GCC and clang pass in two ways. The `_Complex` numbers may
+//! be atomic whatever their size, with the same operations (a compound
+//! assignment is one operation, which clang does in two): those the target
+//! has no instruction for (`_Complex double` but on AArch64, Windows and
+//! macOS, `_Complex long double` where it has 32 bytes, an object aligned to
+//! less than its size) are calls of libatomic, as with clang and GCC, and
+//! the program is linked with `-latomic`. Windows and macOS have no
+//! libatomic, and an object that is not aligned is refused there. The
+//! parameters and the result of a function are values: `void f(_Atomic
+//! int)` declares the same function as `void f(int)`.
 //!
 //! `#pragma STDC FENV_ACCESS ON`, to the end of the compound statement it
 //! begins or of the unit at file scope: the operations on `float` and
@@ -1336,7 +1343,7 @@ pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
     let calls = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL, ryvex_codegen::sysv::CALL_YMM];
     let backend = [&calls[..], &[ryvex_ir::SETJMP, ryvex_ir::LONGJMP]].concat();
-    let atomic = |s: &str| ryvex_codegen::threads::atomic_of_name(s).is_some();
+    let atomic = ryvex_codegen::threads::is_atomic;
     let bound = |s: &str| ryvex_codegen::elf::is_bound_of_section(m, s);
     let given = |s: &String| rt.function(s).is_some() || backend.contains(&s.as_str()) || atomic(s) || bound(s);
     external_symbols(m).iter().all(given)

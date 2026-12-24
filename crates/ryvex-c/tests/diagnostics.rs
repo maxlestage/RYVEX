@@ -139,7 +139,7 @@ extern int *p; extern struct s st; void f(void) { ";
         ("__imag__ d = 1;", 1, "the operand of an assignment is not a modifiable lvalue"),
         ("&__real__ (z + w);", 1, "cannot take the address of an rvalue"),
         ("d ? z : p;", 3, "the operands of '?:' have incompatible types"),
-        ("_Atomic _Complex double a;", 1, "an _Atomic number of the type '_Complex double' is not supported"),
+        ("_Atomic _Complex float a; a |= 1;", 29, "invalid operands of an assignment of a _Complex number"),
         ("_Complex _Bool b;", 1, "'_Complex _Bool' is invalid"),
         ("_Complex struct s b;", 1, "invalid combination of type specifiers with _Complex"),
         ("static _Complex double b = z;", 28, "the initializer of an object with static storage is not constant"),
@@ -905,6 +905,11 @@ fn atomic_types_and_operations_are_refused() {
     check("_Atomic __int128 x;\n", 1, 1, "an _Atomic object of 16 bytes is not supported ('__int128')");
     check("_Atomic _BitInt(32) x;\n", 1, 1, "_Atomic cannot be applied to integer type '_BitInt(32)'");
     check("struct s { _Atomic int a : 3; };\n", 1, 28, "a bit-field must have an integer type");
+    let complex = "_Atomic _Complex double z;\nvoid f(void) { __c11_atomic_fetch_add(&z, 1, 5); }\n";
+    check(complex, 2, 16, "invalid atomic operation on '_Complex double'");
+    let number = "the first argument of __atomic_load_n must be a pointer to an integer, a float or a pointer, not \
+                  '_Complex float *'";
+    check("_Complex float z;\nvoid f(void) { __atomic_load_n(&z, 5); }\n", 2, 32, number);
     // By value, GCC and clang do not agree.
     check(
         "struct s { _Atomic int a; };\nint f(struct s v) { return 1; }\n",
@@ -975,6 +980,36 @@ fn atomic_operations_a_target_lacks_are_refused() {
     check_as(rv32(), "_Atomic long long x;\nlong long f(void) { return x; }\n", 2, 28, message);
     check_as(rv32(), "_Atomic long long x;\nvoid f(void) { x++; }\n", 2, 17, message);
     check_as(rv32(), "_Atomic double x;\nvoid f(void) { x = 1; }\n", 2, 18, message);
+    // The `_Complex` numbers have libatomic, but on Windows and macOS, where
+    // one that is not aligned to its size is refused.
+    let wide = "_Atomic _Complex double z;\nvoid f(void) { z += 1; }\n";
+    let plain = "_Complex double z, v;\nvoid f(void) { __atomic_load(&z, &v, 5); }\n";
+    let called = |source: &str, target: Target| {
+        let m = ryvex_c::compile_str("t.c", source, &Options::for_target(target, Level::O0)).unwrap();
+        let mut called = ryvex_c::external_symbols(&m);
+        called.retain(|s| s.contains("atomic"));
+        called
+    };
+    for arch in Arch::ALL.into_iter().filter(|&a| a != Arch::Wasm32) {
+        let linux = Target::new(arch, Os::Linux);
+        if arch == Arch::Aarch64 {
+            assert_eq!(called(wide, linux), ["__ryvex_atomic_cas_16"]);
+            // The backend has it: a program with it alone needs no library.
+            let m = ryvex_c::compile_str("t.c", wide, &Options::for_target(linux, Level::O0)).unwrap();
+            assert!(ryvex_c::is_freestanding(&m));
+        } else {
+            assert_eq!(called(wide, linux), ["__atomic_compare_exchange", "__atomic_load"], "{}", arch.name());
+        }
+        assert_eq!(called(plain, linux), ["__atomic_load"], "{}", arch.name());
+    }
+    let message = "an atomic operation on 16 bytes at an address aligned to 8 is not supported";
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        for os in [Os::Windows, Os::Macos] {
+            let target = Target::new(arch, os);
+            assert_eq!(called(wide, target), ["__ryvex_atomic_cas_16"], "{}", target.name());
+            check_as(Options::for_target(target, Level::O0), plain, 2, 16, message);
+        }
+    }
     let fine = "_Atomic long long unused;\n_Atomic int x;\nint f(void) { return x++; }\n";
     ryvex_c::compile_str("t.c", fine, &rv32()).unwrap();
     // The processors of ARM before ARMv7 have none, and say it.

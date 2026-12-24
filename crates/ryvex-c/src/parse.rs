@@ -725,6 +725,10 @@ impl Parser {
                 },
                 large_array_align: if arch == Arch::X86_64 && os != Os::Windows { 16 } else { 0 },
                 bitint_align16: matches!(arch, Arch::Aarch64 | Arch::Loongarch64),
+                atomic_align8: matches!(
+                    arch,
+                    Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64 | Arch::Armv7 | Arch::I686
+                ),
                 quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 mmx_integer: arch == Arch::X86_64 && matches!(os, Os::Macos | Os::Freebsd(_)),
@@ -741,6 +745,7 @@ impl Parser {
                 emulated_tls: target.emulated_tls(),
                 elf_tls: target.native_tls(),
                 atomic_bytes: ryvex_codegen::threads::atomic_bytes(target),
+                atomic_pair: arch == Arch::Aarch64 || arch == Arch::X86_64 && !os.elf(),
                 ..Unit::default()
             },
             globals: HashMap::new(),
@@ -4206,6 +4211,9 @@ impl Parser {
     }
 
     fn init_elem_within(&mut self, ty: &Type, off: u64, out: &mut InitItems, top: bool) -> Result<()> {
+        // An `_Atomic` number of two parts has the initializers of a plain
+        // one.
+        let ty = if ty.value().is_complex() { ty.value() } else { ty };
         if self.is("{") {
             self.pos += 1;
             return self.init_braced(ty, off, out);
@@ -4275,6 +4283,7 @@ impl Parser {
 
     /// After `{`: the members or elements, up to the `}`.
     fn init_braced(&mut self, ty: &Type, off: u64, out: &mut InitItems) -> Result<()> {
+        let ty = if ty.value().is_complex() { ty.value() } else { ty };
         if !ty.is_scalar() {
             self.init_again(ty, off, out);
         }

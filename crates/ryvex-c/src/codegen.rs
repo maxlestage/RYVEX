@@ -59,7 +59,8 @@
 //! backend adds to the object ([`ryvex_codegen::threads`]), which the
 //! optimizer knows nothing of either: `__ryvex_atomic_add_4` and the like,
 //! and a loop of compare-and-exchange for the operations they do not have
-//! ([`FnGen::atomic`]).
+//! ([`FnGen::atomic`]). Those on `_Complex` numbers are in the module
+//! `atomic`, some by the functions of libatomic.
 //!
 //! In a function where `#pragma STDC FENV_ACCESS` is `ON`, which the
 //! optimizer leaves as it is ([`Function::strict_float`]), the result of
@@ -68,6 +69,7 @@
 //! program reads the result or not.
 
 mod asm;
+mod atomic;
 mod complex;
 mod neon;
 mod simd;
@@ -5105,6 +5107,9 @@ impl<'a> FnGen<'a> {
             return Ok(RV::None);
         };
         let of = object.ty.value();
+        if of.is_complex() || matches!(op, AtomicOp::Update { comp, .. } if comp.is_complex()) {
+            return self.atomic_complex(op, object, args, ty, loc);
+        }
         match op {
             AtomicOp::Load => {
                 let (p, size) = self.atomic_place(object, loc)?;
