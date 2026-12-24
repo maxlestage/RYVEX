@@ -425,6 +425,60 @@ b2:
     assert!(t.contains("icmp sge v0, v1"), "{t}");
 }
 
+#[test]
+fn fold_looks_through_the_extensions_of_a_test() {
+    // __builtin_expect((a > b) != 0, 0), in C: the comparison goes through
+    // an int and a long. Then an extension that keeps a sign, and a choice.
+    let m = apply(
+        "fn @f(i32, i32) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i8 = icmp sgt v0, v1
+  v3:i32 = zext v2
+  v4:i32 = iconst 0
+  v5:i8 = icmp ne v3, v4
+  v6:i64 = zext v5
+  br v6, b1, b2
+b1:
+  v7:i64 = sext v0
+  v8:i64 = iconst 0
+  v9:i8 = icmp eq v7, v8
+  v10:i32 = zext v9
+  v11:i64 = iconst 5
+  v12:i64 = iconst 6
+  v13:i64 = select v10, v11, v12
+  ret v13
+b2:
+  v14:i64 = iconst 7
+  ret v14
+}
+export fn @main() -> i64 {
+b0:
+  v0:i32 = iconst 0
+  v1:i32 = iconst -1
+  v2:i64 = call @f(v0, v1)
+  v3:i64 = call @f(v1, v0)
+  v4:i32 = iconst 9
+  v5:i64 = call @f(v4, v0)
+  v6:i64 = iconst 10
+  v7:i64 = mul v2, v6
+  v8:i64 = add v7, v3
+  v9:i64 = mul v8, v6
+  v10:i64 = add v9, v5
+  ret v10
+}",
+        |f| {
+            fold::run(f);
+            fold::run(f);
+            dce::run(f)
+        },
+    );
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Cast(..))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Icmp(..))), 2, "{f}");
+}
+
 // --- sccp ---
 
 #[test]

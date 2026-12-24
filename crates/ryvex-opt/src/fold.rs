@@ -15,6 +15,10 @@
 //! The sign bit of a negated comparison, `lshr (zext (neg c)), w - 1`, is the
 //! comparison itself: front-ends make that from vector masks.
 //!
+//! An extension is zero when what it extends is, so a branch, a choice or a
+//! comparison with 0 looks through it: `(a > b) != 0` that C computes in an
+//! `int`, then in a `long` (`__builtin_expect`), is `a > b` again.
+//!
 //! The promises of `nsw` and `nuw` ([`ryvex_ir::Wrap`]) are kept where the
 //! rewrite keeps them (operands exchanged; `x * 2^k` as `x << k`; `x - c`
 //! as `x + -c`; constants that meet, when both operations promised and the
@@ -238,9 +242,14 @@ fn vector_phis(f: &mut Function) -> bool {
 }
 
 /// `br (icmp ne x, 0)` is `br x`; `br (icmp eq x, 0)` is `br x` with the
-/// targets exchanged.
+/// targets exchanged. An extension is zero when what it extends is: `br
+/// (zext x)` is `br x`.
 fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
     let Term::Br(c, t, e) = f.block(b).term else { return false };
+    if let Inst::Cast(CastOp::Zext | CastOp::Sext, x) = *f.inst(c) {
+        f.block_mut(b).term = Term::Br(x, t, e);
+        return true;
+    }
     let Inst::Icmp(cond @ (ICond::Ne | ICond::Eq), x, z) = *f.inst(c) else { return false };
     if int_const(f, z) != Some(0) {
         return false;
@@ -276,7 +285,14 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             if a == b {
                 return Some(Simple::Value(a));
             }
-            int_const(f, c).map(|x| Simple::Value(if x != 0 { a } else { b }))
+            if let Some(x) = int_const(f, c) {
+                return Some(Simple::Value(if x != 0 { a } else { b }));
+            }
+            // A choice by an extension is one by what it extends.
+            match *f.inst(c) {
+                Inst::Cast(CastOp::Zext | CastOp::Sext, x) => Some(Simple::Inst(Inst::Select(x, a, b))),
+                _ => None,
+            }
         }
         Inst::Cast(op, a) => simplify_cast(f, op, a, ty),
         Inst::VExtract(a, k) => simplify_extract(f, a, k, ty),
@@ -796,6 +812,15 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
         (ICond::Ugt, Some(m)) if m == ty.mask() => return Some(Simple::Const(0)),
         (ICond::Ule, Some(m)) if m == ty.mask() => return Some(Simple::Const(1)),
         _ => {}
+    }
+    // An extension is zero when what it extends is.
+    if cb == Some(0)
+        && matches!(c, ICond::Ne | ICond::Eq)
+        && let Inst::Cast(CastOp::Zext | CastOp::Sext, x) = *f.inst(a)
+    {
+        let tx = f.ty(x)?;
+        let zero = pool.int(f, tx, 0);
+        return Some(Simple::Inst(Inst::Icmp(c, x, zero)));
     }
     // A comparison of a comparison (0 or 1) with 0.
     if cb == Some(0)
