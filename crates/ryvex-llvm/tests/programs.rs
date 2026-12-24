@@ -850,6 +850,53 @@ fn loads_and_stores_under_a_mask_of_the_vectorizer() {
     eprintln!("{checked} programs");
 }
 
+/// The functions of `<immintrin.h>` that clang has an intrinsic of the
+/// processor for (`@llvm.x86.ssse3.pshuf.b.128`), `tests/processor/x86.c`:
+/// with SSE alone, in the encodings of VEX for AVX2, and with the extensions
+/// that x86-64-v3 leaves out. What each gives is what clang's program gives.
+#[test]
+fn intrinsics_of_x86() {
+    use ryvex_codegen::cpu;
+    if !runs_here("-mavx2") || !works("clang", &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("skipped: not an x86-64 with AVX2, or clang or cc is missing");
+        return;
+    }
+    let dir = TempDir::new("processor");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/processor/x86.c");
+    let src = src.to_str().unwrap();
+    let x64 = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    for (n, flags) in [&["-mssse3"][..], &["-march=x86-64-v3", "-maes", "-mpclmul", "-mxsave"]].iter().enumerate() {
+        for level in ["-O0", "-O2"] {
+            let stem = format!("{n}{level}");
+            let (ll, reference) = (dir.path(&format!("{stem}.ll")), dir.path(&format!("{stem}-ref")));
+            let mut args = flags.to_vec();
+            args.extend([level, "-fno-stack-protector", src, "-o"]);
+            let common = args.clone();
+            args.extend([ll.to_str().unwrap(), "-S", "-emit-llvm"]);
+            run_tool("clang", &args).unwrap();
+            let mut args = common;
+            args.push(reference.to_str().unwrap());
+            run_tool("clang", &args).unwrap();
+            let want = run_exe(&reference).unwrap();
+            let text = std::fs::read_to_string(&ll).unwrap();
+            assert!(text.contains("@llvm.x86."), "no intrinsic of the processor");
+            let imported = ryvex_llvm::import_for(&text, x64).unwrap_or_else(|e| panic!("{stem}: {e}"));
+            verify::module(&imported.module).unwrap();
+            let mut opt = imported.module.clone();
+            ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, Arch::X86_64.data_layout());
+            for (what, m) in [("", &imported.module), ("-opt", &opt)] {
+                let obj = cpu::with(imported.cpu, || ryvex_x64::X64.compile(m)).unwrap();
+                let o = dir.path(&format!("{stem}{what}.o"));
+                std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+                let exe = dir.path(&format!("{stem}{what}"));
+                run_tool("cc", &[o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie"]).unwrap();
+                let got = run_exe(&exe).unwrap();
+                assert!(got == want, "{stem}{what}: {}", first_difference(&got.0, &want.0));
+            }
+        }
+    }
+}
+
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
 /// bytes in `d` registers then in 8 bytes of the stack, homogeneous
 /// aggregates of vectors of 8 and of 16 bytes in vector registers in a row

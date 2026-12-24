@@ -184,6 +184,7 @@ mod masked;
 mod memory;
 mod module_asm;
 mod parser;
+mod processor;
 mod ssp;
 mod vectors;
 mod wide;

@@ -2410,8 +2410,8 @@ fn variable_arguments_given_on_are_refused() {
 /// its name.
 #[test]
 fn an_intrinsic_without_an_argument_is_refused_by_its_name() {
-    let e = error("define i64 @f() {\n  %r = call i64 @llvm.x86.rdtsc()\n  ret i64 %r\n}\n");
-    assert!(e.message.contains("the intrinsic @llvm.x86.rdtsc is not supported"), "{}", e.message);
+    let e = error("define i32 @f() {\n  %r = call i32 @llvm.x86.xtest()\n  ret i32 %r\n}\n");
+    assert!(e.message.contains("the intrinsic @llvm.x86.xtest is not supported"), "{}", e.message);
 }
 
 /// A module with a table of `count` objects local to it, the last of which

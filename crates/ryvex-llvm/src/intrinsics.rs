@@ -238,6 +238,7 @@ impl Fx<'_, '_> {
             {
                 return self.signs(name, a(0)?, "slt", ret);
             }
+            "x86" => return self.x86_intrinsic(name, ret, args),
             "loongarch" => return self.loongarch(name, ret, args),
             // The barriers of `<arm_acle.h>`, by the instruction itself.
             "aarch64" if self.cx.target.arch == Arch::Aarch64 && matches!(parts[1..], ["isb" | "dmb" | "dsb"]) => {
@@ -316,6 +317,7 @@ impl Fx<'_, '_> {
                 return self.masked_division(name, parts[1], ret, args);
             }
             "get" if name.starts_with("llvm.get.active.lane.mask.") => return self.active_lanes(ret, args),
+            "pext" | "pdep" => return self.bits_of_mask(name, base, ret, args),
             "masked" => return self.masked(name, parts.get(1).copied().unwrap_or(""), ret, args),
             "va_copy" => {
                 let (d, s) = (self.arg1(a(0)?)?, self.arg1(a(1)?)?);
