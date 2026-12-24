@@ -464,6 +464,31 @@ fn c_programs_of_ryvex_cc_for_mingw() {
     assert_eq!(run_wine(wine, &dir.path("a.exe")).unwrap(), ("one\r\n".to_string(), Some(3)));
 }
 
+/// The functions the loader calls for each thread, those of a C program in
+/// its sections `.CRT$XL...` among those of the run-time of MinGW: the
+/// table and the directory are those of its library.
+#[test]
+fn functions_the_loader_calls_beside_those_of_mingw() {
+    let test = "functions of the threads with MinGW-w64";
+    if let Err(why) = gcc_mingw() {
+        return skip(test, &why);
+    }
+    let dir = TempDir::new("calls");
+    dir.write("calls.c", include_str!("../../ryvex-c/tests/windows/thread_calls.c"));
+    for level in ["-O0", "-O2"] {
+        let exe = format!("calls{level}.exe");
+        ryvex_ok(&dir.0, &["cc", "--target", "x86_64-w64-mingw32", level, "calls.c", "-o", &exe]).unwrap();
+        let Some(wine) = wine() else { return skip(test, "no wine: the program is linked, not run") };
+        let want = "b1 c1 d1 main 1\nb2 c2 d2 thread 5\nb3:105 c3 d3 b2 c2 d2 thread 6\n\
+                    b3:106 c3 d3 ends\n";
+        let (printed, status) = run_wine(wine, &dir.path(&exe)).unwrap();
+        // The last calls, at the end of the program: Windows makes them,
+        // Wine 9 does not, for an executable.
+        let printed = printed.strip_suffix("b0:0 c0 d0 \n").unwrap_or(&printed);
+        assert_eq!((printed, status), (want, Some(0)), "{level}");
+    }
+}
+
 #[test]
 fn c_programs_of_ryvex_cc_for_mingw_on_arm64() {
     let test = "ryvex cc for MinGW-w64 on ARM64";

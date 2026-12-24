@@ -18,7 +18,10 @@
 //! `.rdata`, sorted by the names of their sections as the linkers of
 //! Windows sort them: the addresses of the constructors and destructors of
 //! C (`.CRT$XCU`, `.CRT$XTX`, see [`coff::structor_section`]) between the
-//! marks the entry of [`crate::msvcrt`] puts around them.
+//! marks the entry of [`crate::msvcrt`] puts around them. The pieces of
+//! `.CRT$...` a program declares writable are among them, as those linkers
+//! have one `.CRT`; the other writable pieces with a `$` are sorted so too,
+//! together in `.data`.
 //!
 //! A symbol no object defines must be a function of one of the libraries
 //! given to the linker: a call to `name` goes through a jump to the address
@@ -37,7 +40,13 @@
 //! An image with thread-local variables ([`crate::tls`]) has what the C
 //! library of other linkers brings: `_tls_used`, the directory that tells the
 //! loader where their first values are, which it copies for each thread, and
-//! `_tls_index`, where the loader writes the index of the image.
+//! `_tls_index`, where the loader writes the index of the image. The
+//! directory names the functions the loader calls when the program and each
+//! of its threads start and end, a table in the sections `.CRT$XLA` to
+//! `.CRT$XLZ`: what runs the destructors of the `thread_local` variables of
+//! Rust, and of C++. An image with such functions has the directory, with or
+//! without variables. The marks that start and end the table are added,
+//! but by an object that defines `_tls_used` itself.
 //!
 //! The image carries no debug information, no resources and no signature.
 
@@ -117,15 +126,37 @@ const TLS_START: &str = "__ryvex_tls_start";
 const TLS_END: &str = "__ryvex_tls_end";
 /// The directory, as the C library names it.
 const TLS_USED: &str = "_tls_used";
+/// The null pointers before and after the functions the loader calls.
+const CALLS_START: &str = "__ryvex_xl_a";
+const CALLS_END: &str = "__ryvex_xl_z";
+
+/// Whether an object of data is a piece of the table of the functions the
+/// loader calls (see the module).
+fn is_thread_call(d: &Data) -> bool {
+    d.section.as_deref().is_some_and(|s| s.starts_with(".CRT$XL"))
+}
+
+/// Whether an object of data goes in `.rdata`.
+fn is_readonly(d: &Data) -> bool {
+    !tls::is_variable(d) && (!d.writable || d.section.as_deref().is_some_and(|s| s.starts_with(".CRT$")))
+}
+
+/// The section of a piece that is sorted by its name.
+fn sorted_section(d: &Data) -> Option<&str> {
+    d.section.as_deref().filter(|s| s.contains('$'))
+}
 
 /// What the objects need besides themselves for their thread-local
-/// variables, if they have some: the index of the image and the directory
+/// variables, if they have some, or for the functions the loader calls for
+/// each thread: the index of the image and the directory
 /// (`IMAGE_TLS_DIRECTORY64`: the first values and their end, the address of
-/// the index, no functions to call, no zeros besides, the alignment).
+/// the index, that of the functions, no zeros besides, the alignment).
 fn tls_object(objs: &[Object]) -> Option<Object> {
     let first = objs.first()?;
-    let variables = || objs.iter().flat_map(|o| &o.data).filter(|d| tls::is_variable(d));
-    if variables().next().is_none() || objs.iter().flat_map(|o| &o.data).any(|d| d.name == TLS_USED) {
+    let all = || objs.iter().flat_map(|o| &o.data);
+    let variables = || all().filter(|d| tls::is_variable(d));
+    let (some, calls) = (variables().next().is_some(), all().any(is_thread_call));
+    if !(some || calls) || all().any(|d| d.name == TLS_USED) {
         return None;
     }
     let align = variables().map(|d| d.align).max().unwrap_or(1).next_power_of_two().clamp(1, 8192);
@@ -147,8 +178,19 @@ fn tls_object(objs: &[Object]) -> Option<Object> {
         section: None,
         relocs,
     };
-    let relocs = vec![word(0, TLS_START), word(8, TLS_END), word(16, tls::INDEX)];
-    let data = vec![plain(TLS_USED, false, 8, bytes, 0, relocs), plain(tls::INDEX, true, 4, vec![], 4, vec![])];
+    let mut relocs = vec![word(16, tls::INDEX)];
+    if some {
+        relocs.extend([word(0, TLS_START), word(8, TLS_END)]);
+    }
+    let mut data = vec![];
+    if calls {
+        for (name, section) in [(CALLS_START, ".CRT$XLA"), (CALLS_END, ".CRT$XLZ")] {
+            data.push(Data { section: Some(section.into()), ..plain(name, false, 8, vec![0; 8], 0, vec![]) });
+        }
+        // After the null pointer before them: the loader stops at the next.
+        relocs.push(ryvex_ir::Reloc { addend: 8, ..word(24, CALLS_START) });
+    }
+    data.extend([plain(TLS_USED, false, 8, bytes, 0, relocs), plain(tls::INDEX, true, 4, vec![], 4, vec![])]);
     Some(Object { arch: first.arch, os: first.os, functions: vec![], data, symbols: Default::default() })
 }
 
@@ -233,11 +275,9 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     // by the names of their sections, as linkers for Windows sort them.
     let mut readonly: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
-        readonly.extend(
-            o.data.iter().enumerate().filter(|(_, d)| !d.writable && !tls::is_variable(d)).map(|(di, _)| (oi, di)),
-        );
+        readonly.extend(o.data.iter().enumerate().filter(|(_, d)| is_readonly(d)).map(|(di, _)| (oi, di)));
     }
-    readonly.sort_by_key(|&(oi, di)| objs[oi].data[di].section.as_deref().filter(|s| s.contains('$')));
+    readonly.sort_by_key(|&(oi, di)| sorted_section(&objs[oi].data[di]));
     for (oi, di) in readonly {
         let o = &objs[oi];
         let d = &o.data[di];
@@ -253,7 +293,10 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
             unwind_spans.push((oi, f, 0, f.code.len() as u32, Err(word)));
             continue;
         }
-        rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
+        // The loader takes the zeros between two functions of its table for
+        // its end: nothing is there, whatever the alignment asked.
+        let align = if is_thread_call(d) { d.align.min(8) } else { d.align };
+        rdata.resize(rdata.len().next_multiple_of(align.max(1) as usize), 0);
         if let Some(function) = coff::unwind_of(d) {
             // One entry for each part: a function and its funclets.
             let f = function_of(function)?;
@@ -273,15 +316,16 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     let mut writable: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
         writable.extend(
-            o.data.iter().enumerate().filter(|(_, d)| d.writable && !tls::is_variable(d)).map(|(di, _)| (oi, di)),
+            o.data.iter().enumerate().filter(|(_, d)| !is_readonly(d) && !tls::is_variable(d)).map(|(di, _)| (oi, di)),
         );
     }
     writable.sort_by_key(|&(oi, di)| {
         let d = &objs[oi].data[di];
-        match (d.zeros, d.bytes.is_empty()) {
-            (0, _) => (0, 0),
-            (z, false) => (1, z),
-            (_, true) => (2, 0),
+        match (sorted_section(d), d.zeros, d.bytes.is_empty()) {
+            (Some(section), ..) => (0, 1, Some(section)),
+            (None, 0, _) => (0, 0, None),
+            (None, z, false) => (1, z, None),
+            (None, _, true) => (2, 0, None),
         }
     });
     // Where the section ends in memory; `data` holds what the file has of it.
@@ -609,7 +653,7 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     }
     directories[3] = exception_dir;
     directories[5] = reloc_dir;
-    if section_index[5] != usize::MAX {
+    if section_index[5] != usize::MAX || place.contains_key(TLS_USED) {
         directories[9] = (rva_of(objs.len() - 1, TLS_USED)?, 40);
     }
     let headers = Headers { arch, entry_rva, image_size, directories, stack_reserve: STACK_RESERVE };
@@ -1214,6 +1258,65 @@ mod tests {
             ("ExitProcess".to_string(), "BCryptGenRandom".to_string())
         );
     }
+
+    /// The functions the loader calls when a thread starts and ends: a table
+    /// that starts after the null pointer of `.CRT$XLA`, in the order of the
+    /// names of the sections, writable or not, without a hole, and named by
+    /// the directory without a thread-local variable too. The writable
+    /// pieces of the other sections with a `$` are sorted too.
+    #[test]
+    fn functions_the_loader_calls() {
+        let pointer = |name: &str, section: &str, target: &str, writable, align| Data {
+            section: Some(section.into()),
+            relocs: vec![ryvex_ir::Reloc {
+                offset: 0,
+                symbol: target.into(),
+                addend: 0,
+                form: ryvex_ir::RelocForm::Abs64,
+            }],
+            ..object(name, writable, align, &[0; 8], 0)
+        };
+        let piece = |name: &str, section: &str, byte: u8| Data {
+            section: Some(section.into()),
+            ..object(name, true, 1, &[byte], 0)
+        };
+        let mut o = sample();
+        o.data.push(pointer("d", ".CRT$XLD", "entry", true, 16));
+        o.data.push(pointer("u", ".CRT$XCU", "entry", true, 8));
+        o.data.push(pointer("c", ".CRT$XLC", "print", false, 32));
+        o.data.push(pointer("b", ".CRT$XLB", "entry", true, 8));
+        o.data.extend([piece("z", ".mine$z", 3), piece("a", ".mine$a", 1), piece("m", ".mine$m", 2)]);
+        let print = CompiledFunction { name: "print".into(), relocs: vec![], ..o.functions[0].clone() };
+        o.functions.push(print);
+        let variable =
+            tls::define(Data { linkage: Linkage::Export, ..object("v", true, 4, &[1, 2, 3, 4], 0) }).unwrap();
+        for with_variable in [false, true] {
+            let mut o = o.clone();
+            if with_variable {
+                o.data.push(variable.clone());
+            }
+            let b = link_executable(&[o], "entry").unwrap();
+            let secs = sections(&b);
+            assert_eq!(secs.iter().any(|s| s.0 == ".tls"), with_variable);
+            let directory = u32_at(&b, 0x3c) as usize + 24 + 112 + 8 * 9;
+            assert_eq!(u32_at(&b, directory + 4), 40);
+            let d = at_rva(&b, u32_at(&b, directory));
+            assert_eq!((u64_at(d, 0) != 0, u64_at(d, 8) != 0), (with_variable, with_variable));
+            assert!(u64_at(d, 16) > IMAGE_BASE, "the index");
+            let table = at_rva(&b, (u64_at(d, 24) - IMAGE_BASE) as u32);
+            let called: Vec<u64> = (0..4).map(|i| u64_at(table, 8 * i)).collect();
+            let entry = IMAGE_BASE + secs[0].2 as u64;
+            assert_eq!((called[0], called[2], called[3]), (entry, entry, 0));
+            assert!(called[1] > entry, "print is not the entry");
+            // Above them, the first null pointer, and the constructor.
+            let before = at_rva(&b, (u64_at(d, 24) - IMAGE_BASE) as u32 - 16);
+            assert_eq!((u64_at(before, 0), u64_at(before, 8)), (entry, 0));
+            let data = secs.iter().find(|s| s.0 == ".data").unwrap();
+            let data = &at_rva(&b, data.2)[..data.1 as usize];
+            assert!(data.windows(3).any(|w| w == [1, 2, 3]), "{data:?}");
+        }
+    }
+
     /// The image of thread-local variables: their first values in `.tls`,
     /// the directory that names them and the index, the offsets in the code.
     #[test]

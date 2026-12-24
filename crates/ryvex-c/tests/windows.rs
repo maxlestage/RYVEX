@@ -434,6 +434,39 @@ fn memory_of_the_stack_is_taken_page_by_page() {
     }
 }
 
+/// The functions the loader calls when the program and its threads start and
+/// end (`windows/thread_calls.c`), in the order of their sections
+/// (`.CRT$XLB` before `.CRT$XLC`), whatever that of the program: they read
+/// the variables of the thread that ends, as the destructors of the
+/// `thread_local` variables of Rust do.
+#[test]
+fn the_loader_calls_the_functions_of_the_threads() {
+    let Some(wine) = wine() else {
+        eprintln!("functions of the threads: no wine: skipped");
+        return;
+    };
+    let dir = TempDir::new("threads");
+    let source = root().join("windows/thread_calls.c");
+    let system = ["CloseHandle", "CreateThread", "GetStdHandle", "WaitForSingleObject", "WriteFile"];
+    let kernel32 = pe::Dll { name: windows::KERNEL32, functions: &system };
+    // The reasons: 1 the program starts, 2 a thread starts, 3 a thread ends,
+    // 0 the program ends; and the variable of the thread that ends. Wine 9
+    // does not call those of an executable when the program ends (seen with
+    // one of clang and lld-link too), Windows does.
+    let calls = |first: i32, second: i32| {
+        format!("b1 c1 d1 main 1\nb2 c2 d2 thread 5\nb3:{first} c3 d3 b2 c2 d2 thread 6\nb3:{second} c3 d3 ends\n")
+    };
+    for level in LEVELS {
+        for (defines, want) in [(&[][..], calls(105, 106)), (&["NO_VARIABLE"][..], calls(0, 0))] {
+            let exe = win64::compile_c_executable(&compiled(&source, level, defines), &[kernel32]).unwrap();
+            let name = format!("threads-{level:?}-{}.exe", defines.len());
+            let (printed, errors, status) = run_wine(&wine, &dir.write(&name, exe));
+            let printed = printed.strip_suffix("b0:0 c0 d0 \n").unwrap_or(&printed).to_string();
+            assert_eq!((printed, status), (want, Some(0)), "{level:?} {defines:?}: {errors}");
+        }
+    }
+}
+
 /// An assertion that fails tells where on the error stream, and the program
 /// ends as `abort` ends it; with `NDEBUG` it is not even computed.
 #[test]
