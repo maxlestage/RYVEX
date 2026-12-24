@@ -242,6 +242,43 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
     })
 }
 
+/// The bits of an infinity (`+inf`) or of a NaN of type `ty`, as LLVM writes
+/// them since version 23: `-qnan` is the NaN of the processors with its
+/// sign, `+nan(0x12)` a quiet one with these bits below the highest of the
+/// significand, `+snan(0x12)` one that signals, whose highest bit is clear.
+/// `None` for another text, another type or bits that do not fit.
+pub fn no_number(text: &str, ty: &Ty) -> Option<u128> {
+    // The bits of the exponent, and those of the significand that are
+    // stored; the first one of x87, always set, is counted apart.
+    let (exponent, significand, whole) = match ty {
+        Ty::Half => (5, 10, 0),
+        Ty::BFloat => (8, 7, 0),
+        Ty::Float => (8, 23, 0),
+        Ty::Double => (11, 52, 0),
+        Ty::X86Fp80 => (15, 63, 1),
+        Ty::Fp128 => (15, 112, 0),
+        _ => return None,
+    };
+    let (sign, kind) = match text.split_at_checked(1)? {
+        ("+", kind) => (0u128, kind),
+        ("-", kind) => (1, kind),
+        _ => return None,
+    };
+    let quiet = 1u128 << (significand - 1);
+    let payload = |kind: &str, name: &str| {
+        let digits = kind.strip_prefix(name)?.strip_prefix("(0x")?.strip_suffix(')')?;
+        u128::from_str_radix(digits, 16).ok().filter(|&p| p < quiet)
+    };
+    let low = match kind {
+        "inf" => 0,
+        "qnan" => quiet,
+        _ if kind.starts_with('s') => payload(kind, "snan").filter(|&p| p != 0)?,
+        _ => quiet | payload(kind, "nan")?,
+    };
+    let top = sign << exponent | ((1 << exponent) - 1);
+    Some((top << whole | whole as u128) << significand | low)
+}
+
 /// The bits of a constant of type `half`: written in hexadecimal (`0xH3C00`,
 /// or `f0x3C00` since LLVM 22), or a decimal number, which it holds exactly.
 pub fn half_bits(c: &Const) -> Option<u16> {

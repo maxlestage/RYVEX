@@ -509,13 +509,19 @@ impl Parser {
                 if matches!(ty, Ty::Float | Ty::Double | Ty::Half) { Const::Float(x as f64) } else { Const::Int(x) }
             }
             Tok::Float(s) => Const::Float(s.parse().map_err(|_| Error::new(line, format!("bad float `{s}`")))?),
-            // `f0x...`: the bits of a float in the format of its own type.
-            Tok::HexFloat(s) if s.starts_with('f') => {
-                let bits = u128::from_str_radix(&s[3..], 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
+            // `f0x...`: the bits of a float in the format of its own type;
+            // `+inf`, `-nan(0x12)`: those of what is no number.
+            Tok::HexFloat(s) if s.starts_with(['f', '+', '-']) => {
+                let bits = match s.strip_prefix("f0x") {
+                    Some(digits) => u128::from_str_radix(digits, 16).ok(),
+                    None => crate::consts::no_number(&s, ty),
+                };
+                let bits = bits.ok_or_else(|| Error::new(line, format!("bad `{s}`")))?;
                 match ty {
                     Ty::Float => Const::Float(crate::consts::float_as_double(bits as u32)),
                     Ty::Double => Const::Float(f64::from_bits(bits as u64)),
                     Ty::X86Fp80 => Const::Int(bits as i128),
+                    Ty::Half | Ty::BFloat => Const::OtherFloat(format!("f0x{bits:04X}")),
                     _ => Const::OtherFloat(s),
                 }
             }

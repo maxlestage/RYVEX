@@ -23,7 +23,8 @@ pub enum Tok {
     /// A decimal float, as written.
     Float(String),
     /// `0x...`, `0xK...`, `0xL...`, `0xH...`, `f0x...`: a float written in
-    /// hexadecimal.
+    /// hexadecimal; and those that are no number, written with their sign
+    /// (`+inf`, `-qnan`, `+nan(0x12)`, `-snan(0x1)`).
     HexFloat(String),
     /// `"..."`, unescaped.
     Str(Vec<u8>),
@@ -164,6 +165,21 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Error> {
                 let mut end = i + 2;
                 while end < s.len() && s[end].is_ascii_alphanumeric() {
                     end += 1;
+                }
+                push(&mut out, Tok::HexFloat(String::from_utf8_lossy(&s[i..end]).into_owned()));
+                i = end;
+            }
+            b'-' | b'+' if s.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) => {
+                let mut end = i + 1;
+                while end < s.len() && s[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                if s[end..].starts_with(b"(0x") {
+                    end += 3;
+                    while end < s.len() && s[end].is_ascii_hexdigit() {
+                        end += 1;
+                    }
+                    end += usize::from(s.get(end) == Some(&b')'));
                 }
                 push(&mut out, Tok::HexFloat(String::from_utf8_lossy(&s[i..end]).into_owned()));
                 i = end;

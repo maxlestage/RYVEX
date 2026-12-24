@@ -2564,6 +2564,8 @@ fn floats_of_16_bits() {
     assert_eq!(op(0x4000, 0, "fadd half %a, 0xH3C00"), 0x4200);
     assert_eq!(op(0x4000, 0, "fadd half %a, f0x3C00"), 0x4200);
     assert_eq!(op(0x4000, 0, "fadd half %a, 1.0"), 0x4200);
+    let choice = "%c = fcmp oeq half %a, %b\n  %r = select i1 %c, half -inf, half +snan(0x12)";
+    assert_eq!([half(0, 0, "", choice), half(0, 0x3c00, "", choice)], [0xfc00, 0x7c12]);
     assert_eq!(op(0x4000, 0, "fadd half %a, 1.500000e+00"), 0x4300);
     let to = |a, b, body: &str| half(a, b, "", body);
     // -0 and 0 are equal, a NaN is not itself.
@@ -2706,4 +2708,55 @@ fn halves_that_are_refused() {
     assert!(e.contains("bfloat"), "{e:?}");
     let e = error(x64, Arch::X86_64, "define swiftcc half @f(half %x) {\n  ret half %x\n}");
     assert!(e.contains("half"), "{e:?}");
+}
+
+/// The infinities and the NaNs as LLVM 23 writes them, in the constants of
+/// each type and as operands, with those bits; what is no such constant is
+/// refused.
+#[test]
+fn infinities_and_nans_by_their_names() {
+    let forms = ["+inf", "-inf", "+qnan", "-qnan", "+nan(0x1234)", "-nan(0xABCDE)", "+snan(0x1)", "-snan(0x12345)"];
+    let floats: [u32; 8] =
+        [0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffc0_0000, 0x7fc0_1234, 0xffca_bcde, 0x7f80_0001, 0xff81_2345];
+    let doubles: [u64; 8] = [
+        0x7ff0 << 48,
+        0xfff0 << 48,
+        0x7ff8 << 48,
+        0xfff8 << 48,
+        0x7ff8_0000_0000_1234,
+        0xfff8_0000_000a_bcde,
+        0x7ff0_0000_0000_0001,
+        0xfff0_0000_0001_2345,
+    ];
+    let mut text = String::from("define i32 @main() {\n");
+    let mut last = "0".to_string();
+    let mut globals = String::new();
+    for (i, form) in forms.iter().enumerate() {
+        globals += &format!("@f{i} = global float {form}\n@d{i} = global {{ i8, double }} {{ i8 1, double {form} }}\n");
+        let ways = [
+            ("a", format!("load volatile i32, ptr @f{i}"), "i32", floats[i] as u64),
+            ("b", format!("bitcast float {form} to i32"), "i32", floats[i] as u64),
+            ("c", format!("load volatile i64, ptr getelementptr (i8, ptr @d{i}, i64 8)"), "i64", doubles[i]),
+            ("d", format!("bitcast double {form} to i64"), "i64", doubles[i]),
+        ];
+        for (k, (name, inst, ty, want)) in ways.into_iter().enumerate() {
+            let bit = 4 * i + k;
+            text += &format!("  %{name}{i} = {inst}\n  %{name}e{i} = icmp ne {ty} %{name}{i}, {want}\n");
+            text += &format!("  %{name}z{i} = zext i1 %{name}e{i} to i32\n");
+            text += &format!("  %{name}s{i} = shl i32 %{name}z{i}, {bit}\n");
+            text += &format!("  %{name}o{i} = or i32 {last}, %{name}s{i}\n");
+            last = format!("%{name}o{i}");
+        }
+    }
+    text += &format!("  ret i32 {last}\n}}\n");
+    assert_eq!(value(&(globals + &text)), 0, "the bits set are those of the constants that are wrong");
+    for bad in ["+nan", "+snan(0x0)", "+snan(0x400000)", "+nan(0x400000)", "-infinity", "+nan(0x1", "+qnan(0x1)", "+x"]
+    {
+        let text = format!("@f = global float {bad}\ndefine i32 @main() {{\n  ret i32 0\n}}\n");
+        let said =
+            ryvex_llvm::import(&text, Arch::X86_64).err().unwrap_or_else(|| panic!("{bad} is taken")).to_string();
+        assert!(said.contains("bad `"), "{bad}: {said}");
+    }
+    let text = "@f = global i32 +inf\ndefine i32 @main() {\n  ret i32 0\n}\n";
+    assert!(ryvex_llvm::import(text, Arch::X86_64).is_err());
 }
