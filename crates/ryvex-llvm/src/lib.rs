@@ -275,7 +275,14 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
     } else {
         ryvex_codegen::cpu::Features::BASELINE
     };
-    let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
+    let mut t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
+    if t.module.functions.iter().any(|f| f.cpu.is_some()) {
+        // Those of every function said, so that the optimizer can compare
+        // them where it inlines one in another.
+        for f in t.module.functions.iter_mut().filter(|f| f.cpu.is_none()) {
+            f.cpu = Some(cpu.names());
+        }
+    }
     let thumb = target.arch == Arch::Armv7 && thumb_mode(module);
     Ok(Imported {
         module: t.module,
@@ -380,15 +387,13 @@ pub fn frame_pointer(module: &llvm::Module) -> bool {
 /// (`+sse4.1,+avx...`), as clang and rustc write them; then those all have
 /// in common. A function made for a better processor than the others
 /// (`__attribute__((target("avx2")))`) does not give the others what it
-/// has: its code is made as theirs. A module without those attributes is
-/// for the baseline.
+/// has: it says itself what it may use ([`ryvex_ir::Function::cpu`]), and
+/// only its vectors of 32 bytes cross calls as theirs. A module without
+/// those attributes is for the baseline.
 pub fn cpu_features(module: &llvm::Module) -> ryvex_codegen::cpu::Features {
     use ryvex_codegen::cpu::Features;
-    let mut defined = module.functions.iter().filter(|f| !f.is_declaration()).peekable();
-    if defined.peek().is_none() {
-        return Features::BASELINE;
-    }
-    defined.map(|f| features_of(module, f)).fold(Features::X86_64_V3, Features::common)
+    let defined = module.functions.iter().filter(|f| !f.is_declaration());
+    defined.map(|f| features_of(module, f)).reduce(Features::common).unwrap_or(Features::BASELINE)
 }
 
 /// The extensions of x86-64 a function says it is made for.

@@ -287,32 +287,50 @@ fn is_ours(f: &llvm::Function) -> bool {
 }
 
 /// x86-64: a function made for AVX returns a vector of 32 bytes in ymm0,
-/// also in a module whose other functions have no AVX, which RYVEX makes
-/// whole without: refused where the other side is not of this module.
-fn check_ymm_results(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Error> {
+/// also in a module whose other functions have no AVX, where RYVEX returns
+/// it by halves: refused where the other side is not of this module. So it
+/// is on Windows in every module, whose vectors RYVEX passes by halves
+/// ([`abi::xmm_parts`]), as LLVM does without AVX only; the arguments too,
+/// each the address of one copy with AVX.
+fn check_ymm(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Error> {
     use ryvex_codegen::cpu::{self, Features};
-    if cx.lay.abi != Abi::SysV || cpu::current().has(Features::AVX) || !crate::features_of(m, f).has(Features::AVX) {
+    let windows = cx.lay.abi == Abi::Win64;
+    let whole = cx.lay.abi == Abi::SysV && cpu::current().has(Features::AVX);
+    if whole || !(windows || cx.lay.abi == Abi::SysV) || !crate::features_of(m, f).has(Features::AVX) {
         return Ok(());
     }
-    let wide = |ty: &Ty| abi::vector32(&cx.lay, ty).is_some();
-    let mut refused = wide(&f.ret) && !is_ours(f);
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let InstKind::Call { ret, callee, .. } = &i.kind
-            && wide(ret)
-        {
-            refused |= match callee {
-                Operand::Const(Const::Global(n)) => {
-                    !n.starts_with("llvm.") && !cx.funcs.get(n.as_str()).is_some_and(|f| is_ours(f))
-                }
-                _ => true,
-            };
+    let wide = |ty: &Ty| match windows {
+        true => matches!(abi::xmm_parts(&cx.lay, ty), Ok(Some(2))),
+        false => abi::vector32(&cx.lay, ty).is_some(),
+    };
+    let refuse = |line, what| {
+        let module = if windows { "on Windows" } else { "in a module that is not" };
+        Err(Error::new(line, format!("@{}: a vector of 32 bytes {what} a function made for AVX {module}", f.name)))
+    };
+    if !is_ours(f) {
+        if wide(&f.ret) {
+            return refuse(f.line, "returned by");
+        }
+        if windows && f.params.iter().any(|p| wide(&p.ty)) {
+            return refuse(f.line, "taken by");
         }
     }
-    if refused {
-        return Err(Error::new(
-            f.line,
-            format!("@{}: a vector of 32 bytes returned by a function made for AVX in a module that is not", f.name),
-        ));
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        let InstKind::Call { ret, callee, args, .. } = &i.kind else { continue };
+        let ours = match callee {
+            Operand::Const(Const::Global(n)) => {
+                n.starts_with("llvm.") || cx.funcs.get(n.as_str()).is_some_and(|f| is_ours(f))
+            }
+            // Its operands are in registers it names, or in memory.
+            Operand::Asm(..) => true,
+            _ => false,
+        };
+        if !ours && wide(ret) {
+            return refuse(f.line, "returned by");
+        }
+        if !ours && windows && args.iter().any(|a| wide(&a.ty)) {
+            return refuse(f.line, "given to another by");
+        }
     }
     Ok(())
 }
@@ -645,8 +663,10 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     // inlined in.
     let protector = crate::ssp::wanted(m, target)?;
     let mut frozen: Vec<crate::freeze::At> = vec![];
+    let x86 = matches!(target.arch, Arch::X86_64 | Arch::I686);
+    let common = ryvex_codegen::cpu::current();
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
-        check_ymm_results(&cx, m, f)?;
+        check_ymm(&cx, m, f)?;
         let (mut g, values) = function(&cx, f)?;
         frozen.extend(values.into_iter().map(|v| (out.functions.len(), v)));
         if protector {
@@ -654,6 +674,12 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         g.section = consts::section(&f.section, target.os);
         g.code_align = f.code_align;
+        // The extensions it is made for, where they are more than those of
+        // the module: its vectors cross calls as those of the module.
+        let own = crate::features_of(m, f);
+        if x86 && own != common && own.common(common) == common {
+            g.cpu = Some(own.names());
+        }
         out.functions.push(g);
     }
     crate::freeze::drop_promises(&mut out, frozen);

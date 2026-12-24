@@ -211,10 +211,10 @@ Options of build:
   --mingw ROOT     Windows: link with the toolchain of MinGW-w64 under ROOT (above)
   -march=CPU, -msse4.1, -msse4.2, -mavx, -mavx2, -mno-...
                    x86-64: the extensions the vectors of 16 bytes may use (as ryvex cc
-                   --help says: x86-64, x86-64-v2, x86-64-v3, haswell..., native); without
-                   them, those every function of LLVM IR allows (\"target-cpu\" and
-                   \"target-features\", as clang -msse4.1 or -march= writes them), else
-                   the baseline (SSE2)
+                   --help says: x86-64, x86-64-v2, x86-64-v3, haswell..., native), in
+                   every function; without them, those each function of LLVM IR allows
+                   (\"target-cpu\" and \"target-features\", as clang -msse4.1, -march= or
+                   the attribute target write them), else the baseline (SSE2)
   -mstackrealign, -mno-stackrealign
                    i686: every function aligns the stack to 16 bytes itself (as ryvex cc
                    --help says), or not; without them, as LLVM IR asks (the attribute
@@ -911,7 +911,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
-        let imported = read_llvm(file, target)?;
+        let mut imported = read_llvm(file, target)?;
         variadic = imported.variadic;
         (hidden, protected) = (imported.hidden, imported.protected);
         // The programs of Swift are linked at a fixed address.
@@ -920,6 +920,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         if cpu_options.is_empty() {
             cpu = imported.cpu;
+        } else {
+            imported.module.functions.iter_mut().for_each(|f| f.cpu = None);
         }
         if realign_option.is_none() {
             realign = imported.stack_realign;

@@ -421,7 +421,8 @@ attributes #1 = {{ \"target-features\"=\"+avx2\" }}
     assert_eq!(cpu(sse41, "#0"), Features::BASELINE.with(Features::SSE4_1));
     // @g has nothing: the baseline for both.
     assert_eq!(cpu(sse41, ""), Features::BASELINE);
-    assert_eq!(cpu(r#""target-cpu"="haswell""#, "#0"), Features::X86_64_V3);
+    let haswell = cpu(r#""target-cpu"="haswell""#, "#0");
+    assert!(haswell == Features::of_cpu("haswell").unwrap() && haswell.has(Features::X86_64_V3));
     let without_avx = cpu(r#""target-cpu"="x86-64-v3" "target-features"="-avx""#, "#0");
     assert_eq!(without_avx, Features::X86_64_V3.without(Features::AVX));
     assert!(without_avx.has(Features::X86_64_V2) && !without_avx.has(Features::AVX2));
@@ -430,6 +431,63 @@ attributes #1 = {{ \"target-features\"=\"+avx2\" }}
     let aarch64 = ryvex_codegen::Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux);
     let text = module(r#""target-cpu"="haswell""#, "#0").replace("x86_64-unknown", "aarch64-unknown");
     assert_eq!(ryvex_llvm::import_for(&text, aarch64).unwrap().cpu, Features::BASELINE);
+}
+
+/// A function that asks for more than the others of its module says so in
+/// the IR, and the others say what they have: one with AVX2 is not put in
+/// one without, the other way it is. The vectors of 32 bytes that such a
+/// function and another module would not pass alike are refused.
+#[test]
+fn a_function_for_a_better_processor_says_so() {
+    use ryvex_codegen::{Os, Target};
+    let text = "define i32 @plain(i32 %x) {
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+define i32 @better(i32 %x) #0 {
+  %r = call i32 @plain(i32 %x)
+  ret i32 %r
+}
+define i32 @calls(i32 %x) {
+  %r = call i32 @better(i32 %x)
+  ret i32 %r
+}
+attributes #0 = { \"target-features\"=\"+avx2,+sse4.2,+avx512f\" }
+";
+    for arch in [Arch::X86_64, Arch::I686] {
+        let imported = ryvex_llvm::import_for(text, Target::new(arch, Os::Linux)).unwrap();
+        assert_eq!(imported.cpu.names(), "baseline");
+        let mut m = imported.module;
+        let cpu = |m: &ryvex_ir::Module, name: &str| m.functions.iter().find(|f| f.name == name).unwrap().cpu.clone();
+        assert_eq!(cpu(&m, "plain").as_deref(), Some("baseline"));
+        assert_eq!(cpu(&m, "better").as_deref(), Some("sse3,ssse3,sse4.1,sse4.2,popcnt,avx,avx2,crc32"));
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+        let code = |name: &str| m.functions.iter().find(|f| f.name == name).unwrap().to_string();
+        assert!(!code("better").contains("call") && code("calls").contains("call"), "{m}");
+    }
+    // Where all have the same, the module says it, not the functions.
+    let same = text.replace(") {", ") #0 {");
+    let imported = ryvex_llvm::import_for(&same, Target::new(Arch::X86_64, Os::Linux)).unwrap();
+    assert!(imported.module.functions.iter().all(|f| f.cpu.is_none()));
+    assert!(imported.cpu.has(ryvex_codegen::cpu::Features::AVX2));
+    // Windows, where RYVEX passes such a vector by halves.
+    let windows = Target::new(Arch::X86_64, Os::Windows);
+    let shared = [
+        "define <8 x float> @f() #0 {\n  ret <8 x float> zeroinitializer\n}",
+        "define void @f(<4 x double> %x) #0 {\n  ret void\n}",
+        "declare <8 x i32> @o()\ndefine void @f() #0 {\n  %r = call <8 x i32> @o()\n  ret void\n}",
+        "declare void @o(...)\ndefine void @f() #0 {\n  call void (...) @o(<8 x i32> zeroinitializer)\n  ret void\n}",
+    ];
+    for text in shared {
+        let avx = format!("{text}\nattributes #0 = {{ \"target-features\"=\"+avx\" }}\n");
+        let e = ryvex_llvm::import_for(&avx, windows).unwrap_err();
+        assert!(e.message.contains("a function made for AVX on Windows"), "{text}: {e}");
+        ryvex_llvm::import_for(&avx.replace("+avx", "+sse4.2"), windows).unwrap();
+        let ours = avx.replace("define", "define internal").replace("declare", "define internal");
+        if !ours.contains("@o") {
+            ryvex_llvm::import_for(&ours, windows).unwrap();
+        }
+    }
 }
 
 /// `"stackrealign"`, which clang `-mstackrealign` writes in the groups of
