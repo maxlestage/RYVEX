@@ -488,6 +488,10 @@ impl Lower<'_> {
                         Type::I8 | Type::I16 => self.e(Inst::XorImm { dst: d, src: ra, imm: t.mask() as u32 }),
                         _ => self.e(Inst::Not { dst: d, src: ra }),
                     },
+                    UnOp::Bswap => {
+                        self.e(Inst::Bswap { wide: t == Type::I64, dst: d, src: ra });
+                        self.normalize(d, t)
+                    }
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
                     op => {

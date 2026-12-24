@@ -272,6 +272,16 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `bsf` (`bsr` when `high`): the number of the lowest (highest) bit
+    /// set of `src`; for 0, `dst` is unknown and the flag Z set.
+    BitScan {
+        high: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    Bswap {
+        dst: Reg,
+    },
     /// The count is in `cl`.
     Shift {
         op: Shift,
@@ -763,8 +773,14 @@ impl MachInst for Inst {
                 f(lo, UseDef);
                 f(hi, UseDef)
             }
-            Inst::ShiftImm { dst, .. } | Inst::Neg { dst } | Inst::Not { dst } | Inst::ShiftUp32 { dst } => {
-                f(dst, UseDef)
+            Inst::ShiftImm { dst, .. }
+            | Inst::Neg { dst }
+            | Inst::Not { dst }
+            | Inst::Bswap { dst }
+            | Inst::ShiftUp32 { dst } => f(dst, UseDef),
+            Inst::BitScan { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def)
             }
             Inst::Cdq => {
                 f(&mut Reg::phys(EAX), Use);
@@ -1207,6 +1223,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::TestImm { .. }
             | Inst::Imul { .. }
             | Inst::ImulImm { .. }
+            | Inst::BitScan { .. }
             | Inst::Neg { .. }
             | Inst::Mul { .. }
             | Inst::Div { .. }
@@ -1249,6 +1266,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::Shift { .. }
             | Inst::ShiftImm { .. }
             | Inst::ShldImm { .. }
+            | Inst::Bswap { .. }
             | Inst::Not { .. } => {}
             _ => return false,
         }
@@ -1905,6 +1923,11 @@ impl Asm {
                 }
             }
             Inst::Cmov { cc, dst, src } => self.rr(&[0x0f, 0x40 + *cc as u8], n(*dst), n(*src)),
+            Inst::BitScan { high, dst, src } => self.rr(&[0x0f, 0xbc + *high as u8], n(*dst), n(*src)),
+            Inst::Bswap { dst } => {
+                self.b(0x0f);
+                self.b(0xc8 + n(*dst))
+            }
             Inst::Shift { op, dst } => self.rr(&[0xd3], *op as u8, n(*dst)),
             Inst::ShiftImm { op, dst, imm } => {
                 if *imm != 0 {

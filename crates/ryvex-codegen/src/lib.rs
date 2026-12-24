@@ -34,6 +34,7 @@ pub mod android;
 pub mod archive;
 pub mod arm;
 pub mod asm;
+pub mod bits;
 pub mod coff;
 pub mod cpu;
 pub mod darwin;

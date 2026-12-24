@@ -518,6 +518,27 @@ pub enum Inst {
         s: Size,
         dst: Reg,
     },
+    /// `bsf` written as `tzcnt` (`bsr` when `high`): the number of the
+    /// lowest (highest) bit set of `src`. For 0, `dst` stays as it was, or
+    /// is the number of bits where the processor has BMI, and runs `tzcnt`.
+    BitScan {
+        high: bool,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `tzcnt` (`lzcnt` when `high`) of the processors that have BMI
+    /// (LZCNT): the number of bits for 0.
+    CountZeros {
+        high: bool,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    Bswap {
+        s: Size,
+        dst: Reg,
+    },
     /// `movzx` / `movsx` from `from` to 64 bits (32 for a zero extension).
     Ext {
         signed: bool,
@@ -1240,6 +1261,7 @@ impl MachInst for Inst {
         match self {
             Inst::Mov { dst, src, .. }
             | Inst::Ext { dst, src, .. }
+            | Inst::CountZeros { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFI { dst, src, .. }
@@ -1282,6 +1304,7 @@ impl MachInst for Inst {
             Inst::Alu { dst, src, .. }
             | Inst::Imul { dst, src, .. }
             | Inst::Cmov { dst, src, .. }
+            | Inst::BitScan { dst, src, .. }
             | Inst::CmovF { dst, src, .. }
             | Inst::FAlu { dst, src, .. } => {
                 f(src, Use);
@@ -1324,7 +1347,9 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RCX), Use);
                 f(dst, UseDef)
             }
-            Inst::ShiftImm { dst, .. } | Inst::Neg { dst, .. } | Inst::Not { dst, .. } => f(dst, UseDef),
+            Inst::ShiftImm { dst, .. } | Inst::Neg { dst, .. } | Inst::Not { dst, .. } | Inst::Bswap { dst, .. } => {
+                f(dst, UseDef)
+            }
             Inst::SignRax { .. } => {
                 f(&mut Reg::phys(RAX), Use);
                 f(&mut Reg::phys(RDX), Def)
@@ -2828,6 +2853,17 @@ impl Asm {
                 let (p, w) = Asm::size_prefix(*s);
                 let ext = if matches!(inst, Inst::Neg { .. }) { 3 } else { 2 };
                 self.rr(p, w, &[0xf7], Reg::phys(ext), *dst, false)
+            }
+            Inst::BitScan { high, s, dst, src } => {
+                let (prefix, code) = if *high { (None, 0xbd) } else { (Some(0xf3), 0xbc) };
+                self.rr(prefix, *s == Size::Q, &[0x0f, code], *dst, *src, false)
+            }
+            Inst::CountZeros { high, s, dst, src } => {
+                self.rr(Some(0xf3), *s == Size::Q, &[0x0f, 0xbc + *high as u8], *dst, *src, false)
+            }
+            Inst::Bswap { s, dst } => {
+                self.rex(*s == Size::Q, Reg::phys(0), *dst, false);
+                self.code.extend_from_slice(&[0x0f, 0xc8 + (dst.num() & 7) as u8]);
             }
             Inst::Ext { signed, from, dst, src } => match (signed, from) {
                 (false, Size::B) => self.rr(None, false, &[0x0f, 0xb6], *dst, *src, true),

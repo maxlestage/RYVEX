@@ -574,6 +574,12 @@ pub enum Inst {
         b: Reg,
         c: Reg,
     },
+    /// `cntlzw` or `cntlzd`.
+    Cntlz {
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
     FNeg {
         dst: Reg,
         src: Reg,
@@ -675,6 +681,7 @@ impl MachInst for Inst {
             Inst::AluImm { dst, src, .. }
             | Inst::Neg { dst, src }
             | Inst::Not { dst, src }
+            | Inst::Cntlz { dst, src, .. }
             | Inst::Mov { dst, src }
             | Inst::Zext { dst, src, .. }
             | Inst::Sext { dst, src, .. }
@@ -948,6 +955,8 @@ const FDIVS: u32 = 0xec00_0024;
 const FMADDS: u32 = 0xec00_003a;
 const FMSUBS: u32 = 0xec00_0038;
 const DOUBLE: u32 = 0x1000_0000;
+const CNTLZW: u32 = 0x7c00_0034;
+const CNTLZD: u32 = 0x7c00_0074;
 const FNEG: u32 = 0xfc00_0050;
 const FSQRTS: u32 = 0xec00_002c;
 const FMR: u32 = 0xfc00_0090;
@@ -1684,6 +1693,7 @@ impl Asm {
                 // The second factor is in the field of the product.
                 self.word(enc_x(op, r(dst), r(a), r(c)) | (n(r(b)) << 6))
             }
+            Inst::Cntlz { wide, dst, src } => self.word(enc_x(if *wide { CNTLZD } else { CNTLZW }, r(src), r(dst), 0)),
             Inst::FNeg { dst, src } => self.word(enc_x(FNEG, r(dst), 0, r(src))),
             Inst::FSqrt { double, dst, src } => {
                 self.word(enc_x(FSQRTS | if *double { DOUBLE } else { 0 }, r(dst), 0, r(src)))

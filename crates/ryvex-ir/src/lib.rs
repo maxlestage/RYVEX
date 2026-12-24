@@ -620,10 +620,17 @@ named_enum! {
     /// numbers and NaNs: in the default mode, to the nearest with ties to
     /// even, as `fnearest`, which is what the interpreter and the folding of
     /// constants (of integers only) know.
+    ///
+    /// Of an `i32` or an `i64`: `ctz` counts the zeros below the lowest bit
+    /// set, `clz` those above the highest one, and both give the number of
+    /// bits of the type for 0; `bswap` gives the bytes in the other order. A
+    /// backend whose target has no instruction for one computes it with
+    /// shifts and masks.
     UnOp {
         Neg = "neg", Not = "not", FNeg = "fneg", FSqrt = "fsqrt",
         FFloor = "ffloor", FCeil = "fceil", FTrunc = "ftrunc", FNearest = "fnearest", FRound = "fround",
         FRint = "frint",
+        Ctz = "ctz", Clz = "clz", Bswap = "bswap",
     }
 }
 
@@ -634,7 +641,27 @@ impl UnOp {
 
     /// Whether the operation is of floats.
     pub fn is_float(self) -> bool {
-        !matches!(self, UnOp::Neg | UnOp::Not)
+        !matches!(self, UnOp::Neg | UnOp::Not) && !self.is_bits()
+    }
+
+    /// Whether the operation counts or moves the bits of an `i32` or an
+    /// `i64` ([`UnOp::Ctz`], [`UnOp::Clz`], [`UnOp::Bswap`]).
+    pub fn is_bits(self) -> bool {
+        matches!(self, UnOp::Ctz | UnOp::Clz | UnOp::Bswap)
+    }
+
+    /// What an operation on integers gives of `x`, of type `ty`, the bits
+    /// above its width clear in both. `None` for an operation of floats.
+    pub fn eval_int(self, ty: Type, x: u64) -> Option<u64> {
+        let bits = ty.bits();
+        Some(match self {
+            UnOp::Neg => x.wrapping_neg() & ty.mask(),
+            UnOp::Not => !x & ty.mask(),
+            UnOp::Ctz => u64::from(x.trailing_zeros().min(bits)),
+            UnOp::Clz => u64::from(x.leading_zeros() + bits - 64),
+            UnOp::Bswap => x.swap_bytes() >> (64 - bits),
+            _ => return None,
+        })
     }
 
     /// Whether the operation is a rounding to an integer, which floats

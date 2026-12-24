@@ -640,6 +640,15 @@ b0:
     assert_eq!(e.to_string(), "@eighth: stackargs 48: x86-64 Windows has 32 bytes below the arguments on the stack");
 }
 
+/// `ctz`, `clz` and `bswap` on edge values and in a loop.
+#[test]
+fn operations_on_bits() {
+    use ryvex_codegen::cpu::Features;
+    let text = include_str!("../../ryvex-ir/tests/bits.ry-ir");
+    check_for("bits", text, Features::BASELINE);
+    check_for("bits-bmi", text, Features::X86_64_V3);
+}
+
 /// The roundings of floats to integers on edge values, of `f64` and `f32`,
 /// scalar and in vectors, and the bits of floats put together as
 /// `copysign` and `fabs` are written: without SSE4.1 (computed by

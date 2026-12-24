@@ -128,6 +128,8 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     // The accesses the IR knows to be misaligned, split as clang splits
     // them without `+unaligned-scalar-mem` (Linux emulates them, slowly).
     let f = &*ryvex_codegen::unaligned::expand(f, UNALIGNED);
+    // The operations on bits, which the base processor has no instruction for.
+    let f = &*ryvex_codegen::bits::expand(f, false, &|_, _| false);
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {

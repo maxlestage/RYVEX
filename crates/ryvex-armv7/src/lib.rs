@@ -298,6 +298,17 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             unaligned::Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4, hints: true },
         )
     };
+    // `clz` from ARMv5T on, `rev` from ARMv6, `rbit` (for `ctz`) from
+    // ARMv7: elsewhere shifts and masks.
+    let level = profile.level;
+    let f = &*ryvex_codegen::bits::expand(f, true, &|op, t| {
+        t == ryvex_ir::Type::I32
+            && match op {
+                ryvex_ir::UnOp::Clz => level.has_blx(),
+                ryvex_ir::UnOp::Bswap => level.has_v6(),
+                _ => level.has_v7(),
+            }
+    });
     // The roundings of floats the processor has no instruction for (none in VFPv3).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // No fused multiplication-addition in VFPv3: `fma` is called.

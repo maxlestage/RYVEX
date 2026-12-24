@@ -771,6 +771,15 @@ impl Asm {
                     Op2::Shifted(m, sh, k) => self.t_dp_reg(op, true, PC, a, m.num(), sh, k),
                 }
             }
+            Inst::Bits { op, dst, src } => {
+                let word = match op {
+                    BitOp::Clz => 0xfab0_f080,
+                    BitOp::Rbit => 0xfa90_f0a0,
+                    BitOp::Rev => 0xfa90_f080,
+                };
+                let m = n(r(src));
+                self.t32(word | (m << 16) | (n(r(dst)) << 8) | m)
+            }
             Inst::Mul { dst, a, b } => {
                 let (d, a, b) = (r(dst), r(a), r(b));
                 if flags && low(d) && low(a) && low(b) && (d == a || d == b) {

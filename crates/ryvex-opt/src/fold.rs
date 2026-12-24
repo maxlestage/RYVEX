@@ -49,8 +49,7 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
         // A promise broken gives no defined result: the bits it wraps to
         // are as good as any.
         Inst::Bin(op, a, b, _) => op.eval_int(t, get(*a)?, get(*b)?)?,
-        Inst::Unary(UnOp::Neg, a) => get(*a)?.wrapping_neg(),
-        Inst::Unary(UnOp::Not, a) => !get(*a)?,
+        Inst::Unary(op, a) if !op.is_float() => op.eval_int(t, get(*a)?)?,
         Inst::Unary(UnOp::FNeg, a) => crate::util::bits_of_float(t, -float_of(t, get(*a)?)),
         Inst::Unary(UnOp::FSqrt, a) => crate::util::bits_of_float(t, ryvex_ir::interp::sqrt(t, float_of(t, get(*a)?))),
         Inst::Unary(op, a) if op.is_rounding() && t.is_float() => {
@@ -279,6 +278,11 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             _ => None,
         },
         Inst::Unary(op, a) if op.is_rounding() => simplify_rounding(f, op, a, ty),
+        // The bytes in the other order, twice.
+        Inst::Unary(UnOp::Bswap, a) => match *f.inst(a) {
+            Inst::Unary(UnOp::Bswap, x) => Some(Simple::Value(x)),
+            _ => None,
+        },
         Inst::Fma(op, a, b, c) if ty.is_vector() => simplify_vector_fma(f, op, [a, b, c], ty),
         Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b, pool, uses),
         Inst::Select(c, a, b) => {
@@ -287,6 +291,9 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             }
             if let Some(x) = int_const(f, c) {
                 return Some(Simple::Value(if x != 0 { a } else { b }));
+            }
+            if let Some(n) = zeros_or_width(f, c, a, b) {
+                return Some(Simple::Value(n));
             }
             // A choice by an extension is one by what it extends.
             match *f.inst(c) {
@@ -409,6 +416,20 @@ fn simplify_vector_fma(f: &Function, op: FmaOp, operands: [Value; 3], ty: Type) 
         return None;
     }
     Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(r))))
+}
+
+/// `x == 0 ? bits : ctz x`, in either order, and the same of `clz`: the
+/// count alone, which gives the number of bits for 0.
+fn zeros_or_width(f: &Function, c: Value, a: Value, b: Value) -> Option<Value> {
+    let Inst::Icmp(cond @ (ICond::Eq | ICond::Ne), x, z) = *f.inst(c) else { return None };
+    let (none, count) = if cond == ICond::Eq { (a, b) } else { (b, a) };
+    let counted = match *f.inst(count) {
+        Inst::Cast(CastOp::Trunc, n) => n,
+        _ => count,
+    };
+    let Inst::Unary(UnOp::Ctz | UnOp::Clz, y) = *f.inst(counted) else { return None };
+    (x == y && int_const(f, z) == Some(0) && int_const(f, none) == f.ty(x).map(|t| u64::from(t.bits())))
+        .then_some(count)
 }
 
 /// A lane of a vector known where it is made: the value put there, that
@@ -567,6 +588,8 @@ fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
             _ => all,
         },
         Inst::Select(_, a, b) => p(a) | p(b),
+        // At most the number of bits.
+        Inst::Unary(UnOp::Ctz | UnOp::Clz, _) => 2 * u64::from(ty.bits()) - 1,
         _ => all,
     };
     r & all

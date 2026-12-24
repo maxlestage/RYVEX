@@ -487,6 +487,19 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// `clz` or `dclz`.
+    Clz {
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    /// The bytes in the other order: `wsbh` then `rotr` by 16, or `dsbh`
+    /// then `dshd`.
+    Bswap {
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -577,6 +590,8 @@ impl MachInst for Inst {
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src, .. }
             | Inst::FNeg { dst, src, .. }
+            | Inst::Clz { dst, src, .. }
+            | Inst::Bswap { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
@@ -843,6 +858,12 @@ const MUL: u32 = 0x7000_0002;
 /// `dext rt, rs, 0, 32`, without its registers.
 const DEXT_32: u32 = 0x7c00_f803;
 /// `seb rd, rt` and `seh rd, rt`, without their registers.
+const CLZ: u32 = 0x7000_0020;
+const DCLZ: u32 = 0x7000_0024;
+const WSBH: u32 = 0x7c00_00a0;
+const DSBH: u32 = 0x7c00_00a4;
+const DSHD: u32 = 0x7c00_0164;
+const ROTR: u32 = 0x0020_0002;
 const SEB: u32 = 0x7c00_0420;
 const SEH: u32 = 0x7c00_0620;
 /// `bltz`, `bgez` and `bal` (`bgezal $zero`) in the register field of `REGIMM`.
@@ -1612,6 +1633,16 @@ impl Asm {
                 self.word(enc_r(from, 0, 0, r(dst), 0));
             }
             Inst::FAlu { op, double, dst, a, b } => self.word(enc_f(fmt_of(*double), r(b), r(a), r(dst), *op as u32)),
+            // Both fields of the result, `rt` and `rd`, are its register.
+            Inst::Clz { wide, dst, src } => self.word(enc_r(if *wide { DCLZ } else { CLZ }, r(src), r(dst), r(dst), 0)),
+            Inst::Bswap { wide: false, dst, src } => {
+                self.word(enc_r(WSBH, 0, r(src), r(dst), 0));
+                self.word(enc_r(ROTR, 0, r(dst), r(dst), 16))
+            }
+            Inst::Bswap { wide: true, dst, src } => {
+                self.word(enc_r(DSBH, 0, r(src), r(dst), 0));
+                self.word(enc_r(DSHD, 0, r(dst), r(dst), 0))
+            }
             Inst::FNeg { double, dst, src } => self.word(enc_f(fmt_of(*double), 0, r(src), r(dst), F_NEG)),
             Inst::FSqrt { double, dst, src } => self.word(enc_f(fmt_of(*double), 0, r(src), r(dst), F_SQRT)),
             Inst::FMov { double, dst, src } => self.fmov(*double, r(dst), r(src)),

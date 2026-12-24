@@ -416,7 +416,12 @@ impl Gen<'_, '_> {
     fn int_unary(&mut self) {
         let ty = self.int_ty();
         let a = self.value(ty);
-        let op = self.rng.pick(&[UnOp::Neg, UnOp::Not]);
+        let words = matches!(ty, Type::I32 | Type::I64);
+        let op = if words && self.rng.chance(40) {
+            self.rng.pick(&[UnOp::Ctz, UnOp::Clz, UnOp::Bswap])
+        } else {
+            self.rng.pick(&[UnOp::Neg, UnOp::Not])
+        };
         let v = self.b.unary(op, a);
         self.push(v);
         self.spend(1);

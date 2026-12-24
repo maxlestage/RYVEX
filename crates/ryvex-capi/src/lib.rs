@@ -81,6 +81,9 @@ pub mod consts {
     pub const RYVEX_UNOP_FNEAREST: u32 = 7;
     pub const RYVEX_UNOP_FROUND: u32 = 8;
     pub const RYVEX_UNOP_FRINT: u32 = 9;
+    pub const RYVEX_UNOP_CTZ: u32 = 10;
+    pub const RYVEX_UNOP_CLZ: u32 = 11;
+    pub const RYVEX_UNOP_BSWAP: u32 = 12;
     // ryvex_fma_t
     pub const RYVEX_FMA_FMA: u32 = 0;
     pub const RYVEX_FMA_FMULADD: u32 = 1;

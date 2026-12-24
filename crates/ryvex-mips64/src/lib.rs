@@ -210,6 +210,8 @@ fn compile(
 ) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::asm::barriers(f, "MIPS64", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The operations on bits the processor has no instruction for (`ctz`).
+    let f = &*ryvex_codegen::bits::expand(f, false, &|op, _| op != ryvex_ir::UnOp::Ctz);
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // `madd.d` of MIPS64 Release 2 rounds the product: `fma` is called.

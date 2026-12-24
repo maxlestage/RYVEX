@@ -490,6 +490,8 @@ impl Lower<'_> {
                         Type::I16 => self.alu_imm(ImmOp::Xori, d, ra, 0xffff),
                         _ => self.alu(AluOp::Nor, d, ra, zero()),
                     },
+                    UnOp::Clz => self.e(Inst::Clz { wide: t == Type::I64, dst: d, src: ra }),
+                    UnOp::Bswap => self.e(Inst::Bswap { wide: t == Type::I64, dst: d, src: ra }),
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
                     _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),

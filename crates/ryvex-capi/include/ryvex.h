@@ -149,7 +149,10 @@ typedef enum ryvex_binop {
  * integer between two) and FROUND (away from zero between two) round a
  * float, or each lane of a vector of floats, to an integer, exactly, the
  * sign of the operand kept (ceil(-0.5) is -0.0); FRINT in the rounding
- * mode of the processor when it runs (C's rint). */
+ * mode of the processor when it runs (C's rint). Of an i32 or an i64: CTZ
+ * and CLZ count the zeros below the lowest bit set and above the highest
+ * one (the number of bits of the type for 0), BSWAP gives the bytes in the
+ * other order. */
 typedef enum ryvex_unop {
     RYVEX_UNOP_NEG = 0,
     RYVEX_UNOP_NOT = 1,
@@ -160,7 +163,10 @@ typedef enum ryvex_unop {
     RYVEX_UNOP_FTRUNC = 6,
     RYVEX_UNOP_FNEAREST = 7,
     RYVEX_UNOP_FROUND = 8,
-    RYVEX_UNOP_FRINT = 9
+    RYVEX_UNOP_FRINT = 9,
+    RYVEX_UNOP_CTZ = 10,
+    RYVEX_UNOP_CLZ = 11,
+    RYVEX_UNOP_BSWAP = 12
 } ryvex_unop_t;
 
 /* The multiplication-additions a * b + c of three floats of one type (f32 or

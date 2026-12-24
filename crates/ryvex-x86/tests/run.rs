@@ -1468,6 +1468,12 @@ fn check_tables(obj: &ryvex_codegen::Object, slot: usize, relative: &str, absolu
     assert_eq!(seen, obj.functions.len() + 1 + 2 + 2 + 3, "{text}");
 }
 
+/// `ctz`, `clz` and `bswap` on edge values and in a loop.
+#[test]
+fn operations_on_bits() {
+    check("bits", include_str!("../../ryvex-ir/tests/bits.ry-ir"));
+}
+
 /// The roundings of floats to integers on edge values, of `f64` and `f32`,
 /// scalar and in vectors, and the bits of floats put together as
 /// `copysign` and `fabs` are written.

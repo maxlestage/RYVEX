@@ -456,6 +456,12 @@ pub enum Inst {
         b: Reg,
         c: Reg,
     },
+    /// `lrvr` or `lrvgr`: the bytes in the other order.
+    Bswap {
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -582,6 +588,7 @@ impl MachInst for Inst {
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
+            | Inst::Bswap { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
             | Inst::FRint { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
@@ -1520,6 +1527,7 @@ impl Asm {
                 self.fmov(dst, to)
             }
             Inst::FMadd { sub, double, dst, a, b, c } => self.fmadd(*sub, *double, r(dst), r(a), r(b), r(c)),
+            Inst::Bswap { wide, dst, src } => self.rre(if *wide { 0xb90f } else { 0xb91f }, r(dst), r(src)),
             Inst::FNeg { double, dst, src } => self.rre(if *double { LCDBR } else { LCEBR }, fr(r(dst)), fr(r(src))),
             Inst::FSqrt { double, dst, src } => self.rre(if *double { SQDBR } else { SQEBR }, fr(r(dst)), fr(r(src))),
             Inst::FRint { double, m3, dst, src } => {

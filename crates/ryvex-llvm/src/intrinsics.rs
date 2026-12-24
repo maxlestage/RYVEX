@@ -1078,50 +1078,40 @@ impl Fx<'_, '_> {
         self.resize(x, t)
     }
 
-    /// Leading zeros: `bits` minus the bits of `v` once every bit below the
-    /// highest set is set too.
+    /// Leading zeros, `bits` for 0: those of the word that holds the
+    /// integer, but the ones above it.
     fn ctlz(&mut self, v: Value, bits: u32) -> Value {
         let t = self.ty(v);
-        let mut x = self.resize(v, Type::I64);
-        for s in [1u64, 2, 4, 8, 16, 32] {
-            let y = self.bin_k(BinOp::LShr, x, s);
-            x = self.bin(BinOp::Or, x, y);
-        }
-        let n = self.popcount(x);
-        let n = self.resize(n, Type::I64);
-        let w = self.iconst(Type::I64, bits as u64);
-        let r = self.bin(BinOp::Sub, w, n);
-        self.resize(r, t)
-    }
-
-    /// Trailing zeros: the bits of `(v & -v) - 1`, `bits` for 0.
-    fn cttz(&mut self, v: Value, bits: u32) -> Value {
-        let t = self.ty(v);
-        let x = self.resize(v, Type::I64);
-        let z = self.iconst(Type::I64, 0);
-        let neg = self.bin(BinOp::Sub, z, x);
-        let low = self.bin(BinOp::And, x, neg);
-        let m = self.bin_k(BinOp::Sub, low, 1);
-        let m = if bits < 64 { self.bin_k(BinOp::And, m, (1u64 << bits) - 1) } else { m };
-        let n = self.popcount(m);
+        let w = if bits > 32 { Type::I64 } else { Type::I32 };
+        let x = self.resize(v, w);
+        let n = self.push(Inst::Unary(UnOp::Clz, x), Some(w));
+        let n = if bits < w.bits() { self.bin_k(BinOp::Sub, n, u64::from(w.bits() - bits)) } else { n };
         self.resize(n, t)
     }
 
+    /// Trailing zeros, `bits` for 0: a bit set above the integer stops the
+    /// count there.
+    fn cttz(&mut self, v: Value, bits: u32) -> Value {
+        let t = self.ty(v);
+        let w = if bits > 32 { Type::I64 } else { Type::I32 };
+        let x = self.resize(v, w);
+        let x = if bits < w.bits() { self.bin_k(BinOp::Or, x, 1 << bits) } else { x };
+        let n = self.push(Inst::Unary(UnOp::Ctz, x), Some(w));
+        self.resize(n, t)
+    }
+
+    /// The bytes in the other order: those of the word that holds the
+    /// integer, which come to its top, moved down.
     fn bswap(&mut self, v: Value, bits: u32) -> Result<Value, Error> {
         if !bits.is_multiple_of(16) {
             return err(format!("bswap of an i{bits}"));
         }
         let t = self.ty(v);
-        let x = self.resize(v, Type::I64);
-        let mut acc = self.iconst(Type::I64, 0);
-        let n = bits / 8;
-        for i in 0..n {
-            let byte = self.bin_k(BinOp::LShr, x, 8 * i as u64);
-            let byte = self.bin_k(BinOp::And, byte, 0xff);
-            let byte = self.bin_k(BinOp::Shl, byte, 8 * (n - 1 - i) as u64);
-            acc = self.bin(BinOp::Or, acc, byte);
-        }
-        Ok(self.resize(acc, t))
+        let w = if bits > 32 { Type::I64 } else { Type::I32 };
+        let x = self.resize(v, w);
+        let r = self.push(Inst::Unary(UnOp::Bswap, x), Some(w));
+        let r = if bits < w.bits() { self.bin_k(BinOp::LShr, r, u64::from(w.bits() - bits)) } else { r };
+        Ok(self.resize(r, t))
     }
 
     fn bitreverse(&mut self, v: Value, bits: u32) -> Value {

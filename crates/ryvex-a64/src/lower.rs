@@ -668,6 +668,7 @@ impl Lower<'_> {
                 | Inst::Bfm { .. }
                 | Inst::Neg { .. }
                 | Inst::Not { .. }
+                | Inst::Bits { .. }
                 | Inst::Csel { .. }
                 | Inst::Csx { .. }
                 | Inst::Cset { .. }
@@ -1107,6 +1108,20 @@ impl Lower<'_> {
                 let double = t == Some(Type::F64);
                 let (ra, rb, rc, d) = (self.reg(a), self.reg(b), self.reg(c), self.reg(v));
                 self.e(Inst::FMadd { word, double, dst: d, a: ra, b: rb, c: rc })
+            }
+            // `ctz` is `clz` of the bits in the other order.
+            I::Unary(op, a) if op.is_bits() => {
+                let wide = wide(t.expect("typed"));
+                let (d, ra) = (self.reg(v), self.reg(a));
+                let word = match op {
+                    UnOp::Ctz => crate::inst::RBIT,
+                    UnOp::Clz => crate::inst::CLZ,
+                    _ => crate::inst::rev(wide),
+                };
+                self.e(Inst::Bits { word, wide, dst: d, src: ra });
+                if op == UnOp::Ctz {
+                    self.e(Inst::Bits { word: crate::inst::CLZ, wide, dst: d, src: d })
+                }
             }
             I::Unary(op, a) => {
                 let t = t.expect("typed");

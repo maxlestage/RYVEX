@@ -356,6 +356,10 @@ fn prepare(m: &Module) -> Result<Module> {
         if let std::borrow::Cow::Owned(g) = ryvex_codegen::prepare::without_vectors(f)? {
             *f = g;
         }
+        if let std::borrow::Cow::Owned(g) = ryvex_codegen::bits::expand(f, false, &|op, _| op != ryvex_ir::UnOp::Bswap)
+        {
+            *f = g;
+        }
         // `fround` (the others are `f64.floor`, `f64.ceil`, `f64.trunc`,
         // `f64.nearest`, which is `frint` too: WebAssembly has no other
         // rounding mode).

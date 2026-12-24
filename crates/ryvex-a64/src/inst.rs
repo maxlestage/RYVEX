@@ -288,6 +288,14 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `clz`, `rbit` or `rev`: the word of the instruction on x0 and x0
+    /// ([`CLZ`], [`RBIT`], [`rev`]).
+    Bits {
+        word: u32,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
     /// `mvn`.
     Not {
         wide: bool,
@@ -763,6 +771,7 @@ impl MachInst for Inst {
             | Inst::Bfm { dst, src, .. }
             | Inst::Neg { dst, src, .. }
             | Inst::Not { dst, src, .. }
+            | Inst::Bits { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::MovHigh { dst, src }
             | Inst::FNeg { dst, src, .. }
@@ -1145,6 +1154,15 @@ pub fn frint(op: ryvex_ir::UnOp) -> Option<(u32, u32)> {
     })
 }
 
+/// `rbit`, which exchanges the bits of a register of 32 bits (64 with `sf`).
+pub const RBIT: u32 = 0x5ac0_0000;
+pub const CLZ: u32 = 0x5ac0_1000;
+
+/// `rev`: the bytes of a register in the other order.
+pub fn rev(wide: bool) -> u32 {
+    if wide { 0x5ac0_0c00 } else { 0x5ac0_0800 }
+}
+
 /// `ftype` of the float instructions: 0 for single, 1 for double.
 fn ftype(double: bool) -> u32 {
     (double as u32) << 22
@@ -1497,6 +1515,7 @@ impl Asm {
                 self.w(bfm(*signed, *wide, gpr(*dst), gpr(*src), *immr as u32, *imms as u32))
             }
             Inst::Neg { wide, dst, src } => self.w(sf(*wide) | 0x4b00_03e0 | gpr(*src) << 16 | gpr(*dst)),
+            Inst::Bits { word, wide, dst, src } => self.w(sf(*wide) | word | gpr(*src) << 5 | gpr(*dst)),
             Inst::Not { wide, dst, src } => self.w(sf(*wide) | 0x2a20_03e0 | gpr(*src) << 16 | gpr(*dst)),
             Inst::Cmp { wide, a, b } => self.w(sf(*wide) | 0x6b00_001f | gpr(*b) << 16 | gpr(*a) << 5),
             Inst::CmpSext { from, a, b } => {

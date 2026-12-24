@@ -840,6 +840,18 @@ impl Emitter<'_, '_> {
                     self.mask(t);
                 }
             }
+            // The number of bits for 0, as the operations say. `bswap` is
+            // computed before (`ryvex_codegen::bits`).
+            Inst::Unary(o @ (UnOp::Ctz | UnOp::Clz | UnOp::Bswap), a) => {
+                self.get(*a);
+                self.op(match (o, t == Type::I64) {
+                    (UnOp::Ctz, false) => op::I32_CTZ,
+                    (UnOp::Ctz, true) => op::I64_CTZ,
+                    (UnOp::Clz, false) => op::I32_CLZ,
+                    (UnOp::Clz, true) => op::I64_CLZ,
+                    _ => unreachable!("bswap is computed before"),
+                });
+            }
             Inst::Unary(UnOp::Not, a) => {
                 self.get(*a);
                 if valtype(t) == ValType::I64 {

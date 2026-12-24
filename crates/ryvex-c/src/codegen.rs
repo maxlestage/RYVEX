@@ -5084,18 +5084,32 @@ impl<'a> FnGen<'a> {
     /// The bytes of an integer in the other order.
     fn bswap(&mut self, x: Value) -> Value {
         let t = self.ty(x);
-        let bytes = t.bits() / 8;
-        let mut acc = self.iconst(t, 0);
-        let ff = self.iconst(t, 0xff);
-        for i in 0..bytes {
-            let sh = self.iconst(t, (8 * i) as i64);
-            let b = self.bin(IrBin::LShr, x, sh);
-            let b = self.bin(IrBin::And, b, ff);
-            let sh = self.iconst(t, (8 * (bytes - 1 - i)) as i64);
-            let b = self.bin(IrBin::Shl, b, sh);
-            acc = self.bin(IrBin::Or, acc, b);
+        if t.bits() > 16 {
+            return self.push(Inst::Unary(IrUn::Bswap, x), Some(t));
         }
-        acc
+        let eight = self.iconst(t, 8);
+        let (a, b) = (self.bin(IrBin::Shl, x, eight), self.bin(IrBin::LShr, x, eight));
+        self.bin(IrBin::Or, a, b)
+    }
+
+    /// The zeros below the lowest bit set of an integer, or above the
+    /// highest one: an `int`, the number of bits of its type for 0.
+    fn zeros(&mut self, op: IrUn, x: Value) -> Value {
+        let t = self.ty(x);
+        if t.bits() >= 32 {
+            let n = self.push(Inst::Unary(op, x), Some(t));
+            return self.resize(n, T::I32, false);
+        }
+        let x = self.resize(x, T::I32, false);
+        if op == IrUn::Ctz {
+            // A bit above the last one stops the count.
+            let end = self.iconst(T::I32, 1 << t.bits());
+            let x = self.bin(IrBin::Or, x, end);
+            return self.push(Inst::Unary(op, x), Some(T::I32));
+        }
+        let n = self.push(Inst::Unary(op, x), Some(T::I32));
+        let above = self.iconst(T::I32, i64::from(32 - t.bits()));
+        self.bin(IrBin::Sub, n, above)
     }
 
     /// Whether a condition is a constant expression, and true
@@ -5417,19 +5431,7 @@ impl<'a> FnGen<'a> {
                 self.bin(IrBin::And, n, one)
             }
             Builtin::Clz => {
-                // Every bit below the highest set one set, then counted.
-                let mut v = x;
-                let mut sh = 1;
-                while sh < t.bits() {
-                    let c = self.iconst(t, sh as i64);
-                    let s = self.bin(IrBin::LShr, v, c);
-                    v = self.bin(IrBin::Or, v, s);
-                    sh *= 2;
-                }
-                let n = self.popcount(v);
-                let n = int(self, n);
-                let w = self.iconst(T::I32, t.bits() as i64);
-                let n = self.bin(IrBin::Sub, w, n);
+                let n = self.zeros(IrUn::Clz, x);
                 self.unless_zero(x, n, vals.get(1).copied())
             }
             Builtin::Clrsb => {
@@ -5437,37 +5439,23 @@ impl<'a> FnGen<'a> {
                 // but the sign bit itself.
                 let top = self.iconst(t, t.bits() as i64 - 1);
                 let sign = self.bin(IrBin::AShr, x, top);
-                let mut v = self.bin(IrBin::Xor, x, sign);
-                let mut sh = 1;
-                while sh < t.bits() {
-                    let c = self.iconst(t, sh as i64);
-                    let s = self.bin(IrBin::LShr, v, c);
-                    v = self.bin(IrBin::Or, v, s);
-                    sh *= 2;
-                }
-                let n = self.popcount(v);
-                let n = int(self, n);
-                let w = self.iconst(T::I32, t.bits() as i64 - 1);
-                self.bin(IrBin::Sub, w, n)
+                let v = self.bin(IrBin::Xor, x, sign);
+                let n = self.zeros(IrUn::Clz, v);
+                let one = self.iconst(T::I32, 1);
+                self.bin(IrBin::Sub, n, one)
             }
-            Builtin::Ctz | Builtin::Ffs => {
-                // The bits below the lowest set one, counted.
-                let one = self.iconst(t, 1);
-                let below = self.bin(IrBin::Sub, x, one);
-                let not = self.push(Inst::Unary(IrUn::Not, x), Some(t));
-                let m = self.bin(IrBin::And, below, not);
-                let n = self.popcount(m);
-                let n = int(self, n);
-                if op == Builtin::Ctz {
-                    self.unless_zero(x, n, vals.get(1).copied())
-                } else {
-                    let one = self.iconst(T::I32, 1);
-                    let n1 = self.bin(IrBin::Add, n, one);
-                    let zero = self.iconst(t, 0);
-                    let is0 = self.icmp(ICond::Eq, x, zero);
-                    let z = self.iconst(T::I32, 0);
-                    self.select(is0, z, n1)
-                }
+            Builtin::Ctz => {
+                let n = self.zeros(IrUn::Ctz, x);
+                self.unless_zero(x, n, vals.get(1).copied())
+            }
+            Builtin::Ffs => {
+                let n = self.zeros(IrUn::Ctz, x);
+                let one = self.iconst(T::I32, 1);
+                let n1 = self.bin(IrBin::Add, n, one);
+                let zero = self.iconst(t, 0);
+                let is0 = self.icmp(ICond::Eq, x, zero);
+                let z = self.iconst(T::I32, 0);
+                self.select(is0, z, n1)
             }
             Builtin::Bswap => self.bswap(x),
             Builtin::Bitreverse => {

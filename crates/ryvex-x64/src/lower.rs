@@ -1717,6 +1717,7 @@ impl Lower<'_> {
                 }
                 self.e(Inst::Sse { op: op_, dst: d, src: ra, imm: Some(imm) })
             }
+            I::Unary(op, a) if op.is_bits() => self.bits(v, op, a),
             I::Unary(op, a) => {
                 let t = t.expect("typed");
                 let (d, ra) = (self.reg(v), self.reg(a));
@@ -2067,6 +2068,37 @@ impl Lower<'_> {
             _ => {
                 let rb = self.reg(b);
                 self.e(Inst::Cmp { s, a: ra, b: rb })
+            }
+        }
+    }
+
+    /// `ctz`, `clz` and `bswap` of an `i32` or an `i64`.
+    ///
+    /// `bsf` and `bsr` leave their result as it was for 0, on every
+    /// processor of x86-64: it is made what the operation gives of 0
+    /// before (for `clz`, before the `xor` that counts from the top). `bsf`
+    /// is written `tzcnt`, which the processors with BMI run faster. A
+    /// build for them, or for those with LZCNT, has the number of bits for 0
+    /// by `tzcnt` and `lzcnt` alone.
+    fn bits(&mut self, v: Value, op: UnOp, a: Value) {
+        let t = self.p.func.value_type(v);
+        let (d, ra) = (self.reg(v), self.reg(a));
+        let (s, bits) = (op_size(t), t.bits() as i32);
+        match op {
+            UnOp::Bswap => {
+                self.mov(t, d, ra);
+                self.e(Inst::Bswap { s, dst: d })
+            }
+            UnOp::Ctz if self.has(Features::BMI) => self.e(Inst::CountZeros { high: false, s, dst: d, src: ra }),
+            UnOp::Clz if self.has(Features::LZCNT) => self.e(Inst::CountZeros { high: true, s, dst: d, src: ra }),
+            UnOp::Ctz => {
+                self.e(Inst::MovImm { dst: d, imm: bits as u64 });
+                self.e(Inst::BitScan { high: false, s, dst: d, src: ra })
+            }
+            _ => {
+                self.e(Inst::MovImm { dst: d, imm: 2 * bits as u64 - 1 });
+                self.e(Inst::BitScan { high: true, s, dst: d, src: ra });
+                self.e(Inst::AluImm { op: Alu::Xor, s, dst: d, imm: bits - 1 })
             }
         }
     }

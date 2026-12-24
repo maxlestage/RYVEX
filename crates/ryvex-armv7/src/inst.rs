@@ -195,6 +195,17 @@ pub enum MulAcc {
     SubFrom,
 }
 
+/// Operations on the bits of one register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitOp {
+    /// The zeros above the highest bit set (ARMv5T).
+    Clz,
+    /// The bits in the other order (ARMv6T2).
+    Rbit,
+    /// The bytes in the other order (ARMv6).
+    Rev,
+}
+
 /// Float operations on one register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FUnOp {
@@ -266,6 +277,12 @@ pub enum Inst {
         not: bool,
         dst: Reg,
         src: Op2,
+    },
+    /// `clz`, `rbit` or `rev`.
+    Bits {
+        op: BitOp,
+        dst: Reg,
+        src: Reg,
     },
     /// `dst = src` when the condition holds, else `dst` as it was.
     MovCond {
@@ -587,6 +604,10 @@ impl MachInst for Inst {
             }
             Inst::MovOp { dst, src, .. } => {
                 op2_regs(src, f);
+                f(dst, Def)
+            }
+            Inst::Bits { dst, src, .. } => {
+                f(src, Use);
                 f(dst, Def)
             }
             Inst::MovCond { dst, src, .. } => {
@@ -1474,6 +1495,14 @@ impl Asm {
             Inst::Mov { dst, src } => self.mov(r(dst), r(src)),
             Inst::MovOp { not, dst, src } => {
                 self.word(enc_dp(Cond::Al, if *not { 15 } else { 13 }, false, 0, r(dst), enc_op2(*src)))
+            }
+            Inst::Bits { op, dst, src } => {
+                let word = match op {
+                    BitOp::Clz => 0xe16f_0f10,
+                    BitOp::Rbit => 0xe6ff_0f30,
+                    BitOp::Rev => 0xe6bf_0f30,
+                };
+                self.word(word | (n(r(dst)) << 12) | n(r(src)))
             }
             Inst::MovCond { cond, dst, src } => self.word(enc_dp(*cond, 13, false, 0, r(dst), enc_op2(*src))),
             Inst::SetCond { cond, dst } => {

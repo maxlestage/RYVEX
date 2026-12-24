@@ -477,6 +477,12 @@ impl Checker<'_> {
             Inst::Unary(op, a) => {
                 let (ta, t) = (self.ty(*a)?, self.ty(v)?);
                 // The roundings also of vectors of floats, lane by lane.
+                if op.is_bits() {
+                    return want(
+                        ta == t && matches!(t, Type::I32 | Type::I64),
+                        &format!("{op} is of an i32 or an i64"),
+                    );
+                }
                 let float = t.is_float() || (op.is_rounding() && t.lane().is_some_and(Lane::is_float));
                 want(ta == t && (!t.is_vector() || op.is_rounding()) && op.is_float() == float, "bad unary operation")
             }

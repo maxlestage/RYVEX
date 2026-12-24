@@ -168,6 +168,10 @@ pub mod op {
     pub const I64_XOR: u8 = 0x85;
     pub const I32_SHR_S: u8 = 0x75;
 
+    pub const I32_CLZ: u8 = 0x67;
+    pub const I32_CTZ: u8 = 0x68;
+    pub const I64_CLZ: u8 = 0x79;
+    pub const I64_CTZ: u8 = 0x7a;
     pub const F32_NEG: u8 = 0x8c;
     pub const F32_SQRT: u8 = 0x91;
     /// `f32.add`; then sub, mul, div.

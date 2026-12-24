@@ -1581,6 +1581,23 @@ impl Lower<'_> {
                 self.e(if op == UnOp::Neg { Inst::Neg { dst: d } } else { Inst::Not { dst: d } });
                 self.narrow(d, t)
             }
+            UnOp::Bswap => {
+                self.mov(d, ra);
+                self.e(Inst::Bswap { dst: d })
+            }
+            // The number of the bit, or what the operation gives of 0, for
+            // which `bsf` and `bsr` set the flag Z (for `clz`, before the
+            // `xor` that counts from the top).
+            UnOp::Ctz | UnOp::Clz => {
+                let high = op == UnOp::Clz;
+                let none = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: none, imm: if high { 63 } else { 32 } });
+                self.e(Inst::BitScan { high, dst: d, src: ra });
+                self.e(Inst::Cmov { cc: Cc::E, dst: d, src: none });
+                if high {
+                    self.e(Inst::AluImm { op: Alu::Xor, dst: d, imm: 31 })
+                }
+            }
             // `xorps` with the sign bit, made from nothing.
             UnOp::FNeg => {
                 self.e(Inst::MovF { dst: d, src: ra });

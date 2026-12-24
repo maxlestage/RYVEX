@@ -453,6 +453,7 @@ impl Lower<'_> {
                         Type::I8 | Type::I16 => self.alu_imm(ImmOp::Xori, d, ra, t.mask() as i32),
                         _ => self.e(Inst::Not { dst: d, src: ra }),
                     },
+                    UnOp::Clz => self.e(Inst::Cntlz { wide: t == Type::I64, dst: d, src: ra }),
                     UnOp::FNeg => self.e(Inst::FNeg { dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
                     op => {

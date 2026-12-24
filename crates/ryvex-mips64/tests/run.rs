@@ -2246,6 +2246,12 @@ fn too_many_results_are_refused() {
     }
 }
 
+/// `ctz`, `clz` and `bswap` on edge values and in a loop.
+#[test]
+fn operations_on_bits() {
+    check("bits", include_str!("../../ryvex-ir/tests/bits.ry-ir"));
+}
+
 /// The roundings of floats to integers on edge values, of `f64` and `f32`,
 /// scalar and in vectors, and the bits of floats put together as
 /// `copysign` and `fabs` are written.

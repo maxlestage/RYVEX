@@ -379,6 +379,7 @@ fn pure(inst: &Inst) -> bool {
         Inst::Alu { s: false, .. }
             | Inst::Mov { .. }
             | Inst::MovOp { .. }
+            | Inst::Bits { .. }
             | Inst::LoadImm { .. }
             | Inst::SetCond { .. }
             | Inst::Mul { .. }
@@ -1603,6 +1604,13 @@ impl Lower<'_> {
                     self.narrow(d, t);
                 }
             }
+            // `ctz` is `clz` of the bits in the other order.
+            UnOp::Ctz => {
+                self.e(Inst::Bits { op: BitOp::Rbit, dst: d, src: ra });
+                self.e(Inst::Bits { op: BitOp::Clz, dst: d, src: d })
+            }
+            UnOp::Clz => self.e(Inst::Bits { op: BitOp::Clz, dst: d, src: ra }),
+            UnOp::Bswap => self.e(Inst::Bits { op: BitOp::Rev, dst: d, src: ra }),
             UnOp::FNeg => self.e(Inst::FUn { op: FUnOp::Neg, double, dst: d, src: ra }),
             UnOp::FSqrt => self.e(Inst::FUn { op: FUnOp::Sqrt, double, dst: d, src: ra }),
             _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),

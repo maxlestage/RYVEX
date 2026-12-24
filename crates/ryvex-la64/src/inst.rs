@@ -496,6 +496,12 @@ pub enum Inst {
         b: Reg,
         c: Reg,
     },
+    /// `ctz`, `clz` or `revb`, by the word of the instruction.
+    Bits {
+        word: u32,
+        dst: Reg,
+        src: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -598,6 +604,7 @@ impl MachInst for Inst {
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
+            | Inst::Bits { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
             | Inst::FRint { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
@@ -812,6 +819,13 @@ const PCALAU12I: u32 = 0x1a00_0000;
 const PCADDU18I: u32 = 0x1e00_0000;
 const BSTRPICK_D: u32 = 0x00c0_0000;
 const EXT_W_H: u32 = 0x0000_5800;
+pub const CLZ_W: u32 = 0x0000_1400;
+pub const CLZ_D: u32 = 0x0000_2400;
+pub const CTZ_W: u32 = 0x0000_1c00;
+pub const CTZ_D: u32 = 0x0000_2c00;
+/// The bytes of each half of 32 bits in the other order.
+pub const REVB_2W: u32 = 0x0000_3800;
+pub const REVB_D: u32 = 0x0000_3c00;
 const EXT_W_B: u32 = 0x0000_5c00;
 const ANDN: u32 = 0x0016_8000;
 const FNEG_S: u32 = 0x0114_1400;
@@ -1300,6 +1314,7 @@ impl Asm {
                 };
                 self.word(enc_4r(op, r(dst), r(a), r(b), r(c)))
             }
+            Inst::Bits { word, dst, src } => self.word(enc_2r(*word, r(dst), r(src))),
             Inst::FNeg { double, dst, src } => self.word(enc_2r(if *double { FNEG_D } else { FNEG_S }, r(dst), r(src))),
             Inst::FSqrt { double, dst, src } => {
                 self.word(enc_2r(if *double { FSQRT_D } else { FSQRT_S }, r(dst), r(src)))

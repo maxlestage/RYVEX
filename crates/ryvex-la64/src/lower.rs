@@ -464,6 +464,19 @@ impl Lower<'_> {
                         }
                         _ => self.alu(AluOp::Nor, d, ra, zero()),
                     },
+                    UnOp::Ctz | UnOp::Clz | UnOp::Bswap => {
+                        use crate::inst::*;
+                        let wide = t == Type::I64;
+                        let word = match op {
+                            UnOp::Ctz => [CTZ_W, CTZ_D],
+                            UnOp::Clz => [CLZ_W, CLZ_D],
+                            _ => [REVB_2W, REVB_D],
+                        }[wide as usize];
+                        self.e(Inst::Bits { word, dst: d, src: ra });
+                        if op == UnOp::Bswap {
+                            self.normalize(d, t)
+                        }
+                    }
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FNearest | UnOp::FRint => self.e(Inst::FRint { double: t == Type::F64, dst: d, src: ra }),

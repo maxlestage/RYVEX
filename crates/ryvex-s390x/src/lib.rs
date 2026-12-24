@@ -128,6 +128,8 @@ fn compile(
 ) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::asm::barriers(f, "s390x", false)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The operations on bits the processor has no instruction for (all but the swap of bytes).
+    let f = &*ryvex_codegen::bits::expand(f, false, &|op, _| op == ryvex_ir::UnOp::Bswap);
     // The roundings of floats the processor has no instruction for (`fidbr` and `fiebr`, of every mode).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| true);
     if f.uses_swift() {

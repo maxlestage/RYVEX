@@ -41,7 +41,7 @@ pub(crate) const BINOPS: [BinOp; 17] = [
 ];
 
 /// `ryvex_unop_t`.
-pub(crate) const UNOPS: [UnOp; 10] = [
+pub(crate) const UNOPS: [UnOp; 13] = [
     UnOp::Neg,
     UnOp::Not,
     UnOp::FNeg,
@@ -52,6 +52,9 @@ pub(crate) const UNOPS: [UnOp; 10] = [
     UnOp::FNearest,
     UnOp::FRound,
     UnOp::FRint,
+    UnOp::Ctz,
+    UnOp::Clz,
+    UnOp::Bswap,
 ];
 
 /// `ryvex_fma_t`.
