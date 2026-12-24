@@ -1078,6 +1078,10 @@ impl Parser {
             };
             takes.push(if self.eat_word("symbol") {
                 AsmConstant::Symbol
+            } else if self.eat_word("add") {
+                AsmConstant::Add
+            } else if self.eat_word("sub") {
+                AsmConstant::Sub
             } else if self.eat_word("logical") {
                 AsmConstant::Logical(bits(self)?)
             } else if self.eat_word("move") {

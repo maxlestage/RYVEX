@@ -282,6 +282,8 @@ fn write_place(w: &mut Writer, p: &AsmPlace) {
                         w.u8(3);
                         w.u8(*bits);
                     }
+                    AsmConstant::Add => w.u8(4),
+                    AsmConstant::Sub => w.u8(5),
                 }
             }
         }
@@ -300,6 +302,8 @@ fn read_place(r: &mut Reader) -> Result<AsmPlace> {
                     1 => AsmConstant::Symbol,
                     2 => AsmConstant::Logical(r.u8()?),
                     3 => AsmConstant::Move(r.u8()?),
+                    4 => AsmConstant::Add,
+                    5 => AsmConstant::Sub,
                     _ => return Err(bad()),
                 })
             });

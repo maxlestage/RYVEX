@@ -11,8 +11,15 @@ const NUMBER: AsmConstant = AsmConstant::Range(i64::MIN, i64::MAX);
 pub fn has(constant: &AsmConstant, n: i64, bits: u32) -> bool {
     match *constant {
         AsmConstant::Range(min, max) => (min..=max).contains(&n),
+        AsmConstant::Add => is_sum(n),
+        AsmConstant::Sub => is_sum(n.wrapping_neg()),
         _ => takes(constant, n, bits).is_some(),
     }
+}
+
+/// Whether `add` of AArch64 takes `n`: 12 bits, or 12 bits then 12 zeros.
+fn is_sum(n: i64) -> bool {
+    n & !0xfff == 0 || n & !0xff_f000 == 0
 }
 
 /// The number to write for `n`, the bits of a value read as signed, whose
@@ -25,6 +32,8 @@ pub fn takes(constant: &AsmConstant, n: i64, bits: u32) -> Option<i64> {
     match *constant {
         AsmConstant::Range(min, max) => [n, unsigned].into_iter().find(|n| (min..=max).contains(n)),
         AsmConstant::Symbol => None,
+        AsmConstant::Add => is_sum(unsigned).then_some(unsigned),
+        AsmConstant::Sub => is_sum(n.wrapping_neg()).then_some(n),
         AsmConstant::Logical(size) => (half(size) && crate::a64::is_logical(u, size)).then_some(unsigned),
         AsmConstant::Move(size) => {
             // `movz`, `movn` and `orr`: 16 bits in place, or all the others.
@@ -232,8 +241,8 @@ fn a64(text: &str, c: &mut Choice) -> Option<usize> {
             c.memory = true;
             return Some(3);
         }
-        'I' => (None, range(0, 4095)),
-        'J' => (None, range(-4095, -1)),
+        'I' => (None, Some(AsmConstant::Add)),
+        'J' => (None, Some(AsmConstant::Sub)),
         'Z' => (None, range(0, 0)),
         'S' => (None, Some(AsmConstant::Symbol)),
         // The immediates of the logical instructions and of `mov`.

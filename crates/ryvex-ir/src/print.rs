@@ -383,6 +383,8 @@ fn asm_text(asm: &Asm) -> String {
                 .map(|c| match c {
                     AsmConstant::Range(min, max) => format!("{min} to {max}"),
                     AsmConstant::Symbol => "symbol".into(),
+                    AsmConstant::Add => "add".into(),
+                    AsmConstant::Sub => "sub".into(),
                     AsmConstant::Logical(bits) => format!("logical {bits}"),
                     AsmConstant::Move(bits) => format!("move {bits}"),
                 })

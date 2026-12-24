@@ -14,7 +14,7 @@ fn asm_comes_back_from_both_forms() {
                  in \"rax\" v1, in constant v3, tied 0 v3] clobber [\"rcx\", \"xmm3\"]";
     assert!(text.contains(first), "{text}");
     let ranges = "[in constant (0 to 31) v3, in constant (-128 to -1, symbol, 5 to 12) v3, \
-                  in constant (logical 32, move 64) v3]";
+                  in constant (logical 32, move 64) v3, in constant (add, sub) v3]";
     assert!(text.contains(ranges), "{text}");
     assert_eq!(parse::module(&text).unwrap(), m);
     assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
@@ -71,6 +71,7 @@ fn the_fingerprint_covers_the_statement() {
         ("0 to 31", "0 to 63"),
         ("(-128 to -1, symbol", "(-128 to -1"),
         ("logical 32", "logical 64"),
+        ("(add, sub)", "(sub, add)"),
     ] {
         assert!(ASM.contains(from), "{from}");
         assert!(print(&ASM.replacen(from, to, 1)) != whole, "{from}");

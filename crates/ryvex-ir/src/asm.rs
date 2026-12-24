@@ -23,7 +23,7 @@
 //! `in constant v2` is an operand that must be a constant; what the
 //! instruction takes, if not any, comes after the word: `in constant (0 to
 //! 31) v2`, `in constant (-2147483648 to 2147483647, symbol) v2`, and for
-//! AArch64 `logical 32`, `move 64`.
+//! AArch64 `add`, `sub`, `logical 32`, `move 64`.
 
 use crate::{Type, Value};
 use std::fmt;
@@ -68,6 +68,12 @@ pub enum AsmConstant {
     Range(i64, i64),
     /// The address of a symbol, plus a number.
     Symbol,
+    /// The numbers that `add` of AArch64 takes: 12 bits, or 12 bits then 12
+    /// zeros.
+    Add,
+    /// Those that `sub` takes in the place of an `add` of the number: the
+    /// opposites of [`AsmConstant::Add`].
+    Sub,
     /// The numbers that a logical instruction of AArch64 on so many bits (32
     /// or 64) takes.
     Logical(u8),
@@ -185,7 +191,7 @@ impl Asm {
                 AsmOperand::In { place: AsmPlace::Constant(takes), .. } => {
                     let good = |c: &AsmConstant| match c {
                         AsmConstant::Range(min, max) => min <= max,
-                        AsmConstant::Symbol => true,
+                        AsmConstant::Symbol | AsmConstant::Add | AsmConstant::Sub => true,
                         AsmConstant::Logical(bits) | AsmConstant::Move(bits) => matches!(bits, 32 | 64),
                     };
                     if takes.is_empty() || !takes.iter().all(good) {
