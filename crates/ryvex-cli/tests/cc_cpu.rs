@@ -63,7 +63,8 @@ fn printed(dir: &TempDir, program: &str, cpu: Option<&str>) -> String {
 #[test]
 fn the_processors_of_gcc_and_clang() {
     let dir = TempDir::new("cpu");
-    if Cross::find(&HOST, &dir).is_none() || !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    let Some(host) = Cross::find(&HOST, &dir) else { return };
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
         return;
     }
     let (supports, is): (Vec<&str>, Vec<&str>) = (SUPPORTS.split(' ').collect(), IS.split(' ').collect());
@@ -92,6 +93,21 @@ fn the_processors_of_gcc_and_clang() {
             ["qemu64", "Conroe", "Penryn", "Nehalem", "SandyBridge", "Haswell", "Skylake-Client", "EPYC", "max"]
                 .map(Some),
         );
+        // The C library of a system may be made for later processors than
+        // those (Ubuntu has one for x86-64-v3): no program that is linked to
+        // it runs on them, whatever compiler made it.
+        std::fs::write(dir.0.join("empty.c"), "int main(void) { return 0; }\n").unwrap();
+        host.clang(&dir, &["empty.c", "-o", "empty"]);
+        let empty = dir.0.join("empty");
+        processors.retain(|cpu| {
+            let Some(cpu) = cpu else { return true };
+            let runs = Command::new("qemu-x86_64").args(["-cpu", cpu]).arg(&empty).output().unwrap().status.success();
+            if !runs {
+                eprintln!("{cpu}: skipped: the C library of this system does not run on it");
+            }
+            runs
+        });
+        assert!(processors.contains(&Some("max")), "nothing runs on the processor of QEMU that has everything");
     }
     for cpu in processors {
         let ours = printed(&dir, "ryvex-O2", cpu);
