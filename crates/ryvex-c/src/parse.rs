@@ -41,6 +41,7 @@ use crate::lex::{Kind, Token};
 use crate::quad;
 use crate::types::*;
 use fortify::{FnExtra, Overload};
+pub(crate) use library::{HALF_NAMES, library_name};
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Os, Target, half};
 use ryvex_ir::{Inline, Linkage};

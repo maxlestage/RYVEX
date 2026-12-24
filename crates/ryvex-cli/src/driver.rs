@@ -19,9 +19,14 @@
 //!
 //! RYVEX does not define `__GNUC__` (nor `__clang__`): a compiler that
 //! defines it is expected to have the extensions of GNU C, and the headers
-//! of the C library and of projects then use those RYVEX lacks (inline
-//! assembly, `__builtin_alloca`, variable length arrays...), where they
-//! keep a path of standard C for the other compilers. The checks of an
+//! of the C library and of projects then use those RYVEX lacks (nested
+//! functions, `__builtin_va_arg_pack`, variable length arrays...), where
+//! they keep a path of standard C for the other compilers.
+//! `-fgnuc-version=4.2.1`, the option and the version of clang, defines it:
+//! many programs only then ask for the hints and the builtins that make
+//! them fast (`__builtin_expect`, `__builtin_ctz`, `__builtin_prefetch`,
+//! computed `goto`), which those that ask `__has_builtin` have without
+//! it. The checks of an
 //! autoconf `configure` therefore see a C89 compiler that is not GCC (C99
 //! and C11 "unsupported": their programs have a variable length array; no
 //! `alloca`), and CMake a compiler it does not identify, whose checks and
@@ -242,8 +247,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   --version, -v, -dumpmachine, -dumpversion
   -print-...       asked of the system C compiler (the files of the link are its own)
 
-Any other option is refused with its name. __GNUC__ is not defined: RYVEX
-lacks some extensions of GNU C.
+  -fgnuc-version=V defines __GNUC__ and the like as that version of GCC has them
+                   (4.2.1, as clang): many programs then use the builtins and the
+                   hints that make them faster
+
+Any other option is refused with its name. __GNUC__ is not defined without
+-fgnuc-version: RYVEX lacks some extensions of GNU C.
 
 Inline assembly (asm, asm goto) is encoded by the assembler of RYVEX on x86-64,
 i686 and AArch64. Refused: the instructions it does not know, the registers of
@@ -1074,6 +1083,17 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fwrapv" | "-fno-strict-overflow" => o.wrapv = true,
             "-fgnu89-inline" => o.gnu89_inline = true,
             "-fno-gnu89-inline" => o.gnu89_inline = false,
+            // The option of clang, whose own version is 4.2.1; 0 is none.
+            _ if a.starts_with("-fgnuc-version=") => {
+                let mut version = [0; 3];
+                let words: Vec<&str> = a["-fgnuc-version=".len()..].split('.').collect();
+                let numbers: Option<Vec<u32>> = words.iter().map(|w| w.parse().ok().filter(|&n| n < 100)).collect();
+                match numbers {
+                    Some(n) if n.len() <= 3 => version[..n.len()].copy_from_slice(&n),
+                    _ => return Err(format!("{a}: a version is as 4.2.1")),
+                }
+                o.gnuc_version = (version[0] != 0).then_some(version);
+            }
             "-fcommon" => o.common = true,
             "-fno-common" => o.common = false,
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,

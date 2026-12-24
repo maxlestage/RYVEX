@@ -12,7 +12,7 @@
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
 use crate::parse::{MAX_NESTING, TargetPragma, WeakPragma};
-use crate::{FpContract, Options};
+use crate::{FpContract, Options, has};
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
@@ -158,8 +158,8 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
 /// what they only give GCC and clang: the checks of `_FORTIFY_SOURCE`
 /// (see `include/glibc/cdefs.h`), the macros of `<math.h>` that tell the
 /// class of a float, `register_t`, `strdupa`. RYVEX does not define
-/// `__GNUC__`, which would promise what it does not have: inline assembly,
-/// `_Float128`, `__builtin_va_arg_pack`...
+/// `__GNUC__` by itself ([`Options::gnuc_version`]), which would promise
+/// what it does not have: `_Float128`, `__builtin_va_arg_pack`...
 const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
     ("math.h", include_str!("../include/glibc/math.h")),
@@ -179,7 +179,11 @@ enum Macro {
     IncludeLevel,
     /// `__has_include` and `__has_include_next`.
     HasInclude(bool),
-    /// `__has_attribute`, `__has_builtin`...: always 0.
+    /// `__has_attribute` ([`has::attribute`]).
+    HasAttribute,
+    /// `__has_builtin` ([`has::builtin`]).
+    HasBuiltin,
+    /// `__has_feature`, `__has_extension`...: always 0.
     HasNothing,
     /// `__has_c_attribute`: the attributes of C23 RYVEX reads
     /// ([`c_attribute`]).
@@ -246,6 +250,8 @@ struct Cached {
 
 pub struct Preprocessor {
     pub map: SourceMap,
+    /// What the unit is compiled for.
+    target: Target,
     /// How the lexer reads the files ([`Options::syntax`]).
     syntax: Syntax,
     macros: HashMap<Rc<str>, Macro>,
@@ -1420,7 +1426,7 @@ struct Embedded {
 /// What `__has_c_attribute` gives for the tokens of its parentheses: the
 /// version of C23 of each of its attributes, 1 for those of GNU that RYVEX
 /// follows or that change nothing it does, 0 for the others.
-fn c_attribute(args: &[Token]) -> u32 {
+fn c_attribute(args: &[Token], target: Target) -> u32 {
     let words: Vec<&str> = args.iter().map(|t| t.text.trim_matches('_')).collect();
     match words.as_slice() {
         ["deprecated"] | ["maybe_unused"] => 201904,
@@ -1428,40 +1434,7 @@ fn c_attribute(args: &[Token]) -> u32 {
         ["nodiscard"] => 202003,
         ["noreturn"] | ["Noreturn"] => 202202,
         ["unsequenced"] | ["reproducible"] => 202207,
-        ["gnu", ":", ":", name] => matches!(
-            *name,
-            "aligned"
-                | "packed"
-                | "noinline"
-                | "always_inline"
-                | "gnu_inline"
-                | "visibility"
-                | "constructor"
-                | "destructor"
-                | "vector_size"
-                | "weak"
-                | "weakref"
-                | "alias"
-                | "section"
-                | "used"
-                | "retain"
-                | "unused"
-                | "deprecated"
-                | "noreturn"
-                | "cold"
-                | "hot"
-                | "const"
-                | "pure"
-                | "nonnull"
-                | "returns_nonnull"
-                | "warn_unused_result"
-                | "format"
-                | "malloc"
-                | "nothrow"
-                | "leaf"
-                | "sentinel"
-                | "fallthrough"
-        ) as u32,
+        ["gnu", ":", ":", name] => has::attribute(name, target) as u32,
         _ => 0,
     }
 }
@@ -1553,6 +1526,7 @@ impl Preprocessor {
         search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
         let mut pp = Preprocessor {
             map: SourceMap::default(),
+            target: opts.target(),
             syntax: opts.syntax(),
             macros: HashMap::new(),
             names: HashMap::new(),
@@ -1588,8 +1562,8 @@ impl Preprocessor {
             ("__INCLUDE_LEVEL__", Macro::IncludeLevel),
             ("__has_include", Macro::HasInclude(false)),
             ("__has_include_next", Macro::HasInclude(true)),
-            ("__has_attribute", Macro::HasNothing),
-            ("__has_builtin", Macro::HasNothing),
+            ("__has_attribute", Macro::HasAttribute),
+            ("__has_builtin", Macro::HasBuiltin),
             ("__has_feature", Macro::HasNothing),
             ("__has_extension", Macro::HasNothing),
             ("__has_c_attribute", Macro::HasCAttribute),
@@ -1657,6 +1631,16 @@ impl Preprocessor {
         }
         if let Some(version) = opts.standard.version() {
             builtin.push_str(&format!("#define __STDC_VERSION__ {version}\n"));
+        }
+        if let Some([major, minor, patch]) = opts.gnuc_version {
+            let inline = if opts.dialect().gnu_inline { "GNU" } else { "STDC" };
+            builtin.push_str(&format!(
+                "#define __GNUC__ {major}\n#define __GNUC_MINOR__ {minor}\n#define __GNUC_PATCHLEVEL__ {patch}\n\
+                 #define __GNUC_{inline}_INLINE__ 1\n"
+            ));
+            if opts.opt == ryvex_opt::Level::O0 {
+                builtin.push_str("#define __NO_INLINE__ 1\n");
+            }
         }
         // The `char8_t` of C23, atomic as another character.
         if opts.standard == crate::Standard::C23 {
@@ -2247,9 +2231,21 @@ impl Preprocessor {
                 self.raw_parens(tok)?;
                 vec![number("0".into(), tok.loc)]
             }
+            Macro::HasAttribute | Macro::HasBuiltin => {
+                if !self.peek_is("(") {
+                    return Ok(false);
+                }
+                let args = self.raw_parens(tok)?;
+                let has = match &args[..] {
+                    [name] if matches!(m, Macro::HasBuiltin) => has::builtin(&name.text, self.target),
+                    [name] => has::attribute(&name.text, self.target),
+                    _ => false,
+                };
+                vec![number((has as u32).to_string(), tok.loc)]
+            }
             Macro::HasCAttribute => {
                 let args = self.raw_parens(tok)?;
-                vec![number(c_attribute(&args).to_string(), tok.loc)]
+                vec![number(c_attribute(&args, self.target).to_string(), tok.loc)]
             }
             Macro::HasEmbed => {
                 let args = self.raw_parens(tok)?;

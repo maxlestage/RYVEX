@@ -1248,6 +1248,19 @@ fn the_probes_of_autoconf() {
         "{macros}"
     );
     assert!(!macros.contains("__GNUC__") && !macros.contains("__clang__"), "{macros}");
+    // Those of GCC when they are asked for, the last version given.
+    let macros = done(&dir, &["-dM", "-E", "-O1", "-fgnuc-version=9", "-fgnuc-version=4.2.1", "conftest.c"]);
+    for (name, value) in
+        [("__GNUC__", 4), ("__GNUC_MINOR__", 2), ("__GNUC_PATCHLEVEL__", 1), ("__GNUC_STDC_INLINE__", 1)]
+    {
+        assert!(macros.contains(&format!("#define {name} {value}\n")), "{macros}");
+    }
+    assert!(!macros.contains("__NO_INLINE__") && !macros.contains("__GNUC_GNU_INLINE__"), "{macros}");
+    let macros = done(&dir, &["-dM", "-E", "-std=gnu89", "-fgnuc-version=4.2", "conftest.c"]);
+    assert!(macros.contains("__NO_INLINE__ 1") && macros.contains("__GNUC_GNU_INLINE__ 1"), "{macros}");
+    let macros = done(&dir, &["-dM", "-E", "-fgnuc-version=4.2.1", "-fgnuc-version=0", "conftest.c"]);
+    assert!(!macros.contains("__GNUC"), "{macros}");
+    assert!(!status(&["-fgnuc-version=new", "-c", "conftest.c"]));
     let macros = done(&dir, &["-dM", "-E", "-DWANTED=2", "-std=c99", "conftest.c"]);
     assert!(macros.contains("#define WANTED 2\n") && macros.contains("#define __STDC_VERSION__ 199901L\n"), "{macros}");
     if !can_build() {

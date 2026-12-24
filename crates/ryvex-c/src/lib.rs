@@ -121,7 +121,7 @@
 //! `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`): enough for the
 //! types and the macros of the standard headers, not for the structures of
 //! the system the host lays out in its own way. RYVEX does not define
-//! `__GNUC__`; what the headers of glibc then leave out or do otherwise,
+//! `__GNUC__`, unless it is asked to ([`Options::gnuc_version`]); what the headers of glibc then leave out or do otherwise,
 //! headers of RYVEX in front of a few of them put back: the macros of
 //! `<math.h>` that tell the class of a float are the builtins (`signbit` is
 //! 1 as with clang, and a constant of a constant), `register_t` is the
@@ -408,6 +408,7 @@ pub mod cpuid;
 pub mod debug;
 pub mod diag;
 pub mod fortify;
+pub mod has;
 pub mod interlocked;
 pub mod lex;
 pub mod parse;
@@ -508,6 +509,13 @@ pub struct Options {
     /// (`-fgnu89-inline`): an `inline` definition is an external one, and
     /// an `extern inline` one is only there to be inlined.
     pub gnu89_inline: bool,
+    /// The version of GCC the unit is told of (`-fgnuc-version=4.2.1`, the
+    /// one clang claims): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
+    /// the macro that names the rule of its `inline` functions, and
+    /// `__NO_INLINE__` at `-O0`. None by default: the headers and the
+    /// programs then take the paths of standard C they have, or ask
+    /// `__has_builtin` and `__has_attribute` ([`has`]).
+    pub gnuc_version: Option<[u32; 3]>,
     /// Whether a variable defined without a value (`int x;` at file scope)
     /// is a common symbol (`-fcommon`): the linker makes one variable of
     /// those of the same name of several objects, or keeps the definition
@@ -706,6 +714,7 @@ impl Default for Options {
             fp_contract: FpContract::On,
             standard: Standard::C17,
             gnu89_inline: false,
+            gnuc_version: None,
             common: false,
             limited_range: false,
             implicit_functions: false,

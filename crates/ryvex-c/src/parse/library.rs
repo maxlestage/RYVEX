@@ -109,6 +109,19 @@ fn prototype(table: &[(&'static str, &str)], name: &str) -> Option<&'static str>
     table.iter().find(|(_, names)| names.split(' ').any(|n| n == name)).map(|p| p.0)
 }
 
+/// The functions of `<math.h>` that have a builtin on `_Float16`, whose name
+/// ends in `f16`.
+pub(crate) const HALF_NAMES: &str = "acos asin atan cos cosh exp exp10 exp2 log log10 log2 sin sinh sqrt tan tanh \
+     ceil floor rint round roundeven trunc atan2 copysign fmax fmaximum_num fmin fminimum_num fmod pow ldexp frexp fma";
+
+/// Whether `name` is a function of the C library the compiler knows, that
+/// `__builtin_` in front of it names too.
+pub(crate) fn library_name(name: &str) -> bool {
+    prototype(PLAIN, name).is_some()
+        || prototype(MATH, name).is_some()
+        || name.strip_suffix(['f', 'l']).is_some_and(|n| prototype(MATH, n).is_some())
+}
+
 impl Parser {
     /// The type of the function `name` of the C library, for one the
     /// compiler knows.
@@ -254,10 +267,7 @@ impl Parser {
     /// `double`, where the product is exact and enough of the sum is kept.
     /// Their type is `_Float16`, as GCC has them; clang 21 has `__fp16`.
     fn half_builtin(&mut self, base: &str, loc: Loc) -> Result<Option<Expr>> {
-        const NAMES: &str = "acos asin atan cos cosh exp exp10 exp2 log log10 log2 sin sinh sqrt tan tanh ceil floor \
-                             rint round roundeven trunc atan2 copysign fmax fmaximum_num fmin fminimum_num fmod pow \
-                             ldexp frexp fma";
-        let known = |n: &&str| self.types.half && NAMES.split_whitespace().any(|k| k == *n);
+        let known = |n: &&str| self.types.half && HALF_NAMES.split_whitespace().any(|k| k == *n);
         let Some(base) = base.strip_suffix("f16").filter(known) else { return Ok(None) };
         let f = self.library_function(&format!("{base}f"), loc).expect("a function of the library");
         let on = f.ty.func().cloned().expect("a function");
