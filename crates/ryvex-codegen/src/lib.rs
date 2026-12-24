@@ -42,6 +42,7 @@ pub mod elf;
 pub mod fma;
 pub mod frame_pointer;
 pub mod freebsd;
+pub mod half;
 pub mod int128;
 pub mod int64;
 pub mod layout;
