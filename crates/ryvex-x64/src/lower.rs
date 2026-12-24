@@ -1935,6 +1935,21 @@ impl Lower<'_> {
             }
             // What makes the record of the funclets known to them: no code.
             I::Call(callee, ..) if callee == ryvex_ir::funclets::FRAME => {}
+            // `__builtin_setjmp` and `__builtin_longjmp`, the buffer in rcx.
+            I::Call(callee, args, _) if callee == ryvex_ir::SETJMP && args.len() == 1 => {
+                let buffer = self.reg(args[0]);
+                self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: buffer });
+                self.e(Inst::SetJmp);
+                if t.is_some() {
+                    let d = self.reg(v);
+                    self.e(Inst::Mov { s: Size::D, dst: d, src: Reg::phys(RAX) });
+                }
+            }
+            I::Call(callee, args, _) if callee == ryvex_ir::LONGJMP && args.len() == 1 => {
+                let buffer = self.reg(args[0]);
+                self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: buffer });
+                self.e(Inst::LongJmp);
+            }
             I::Call(callee, args, _) => self.call(None, &args, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, _) => {
                 let target = self.reg(p);

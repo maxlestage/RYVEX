@@ -557,6 +557,15 @@ pub enum Inst {
     FastFail {
         code: Reg,
     },
+    /// [`ryvex_ir::SETJMP`], the buffer in x1: writes x29 there, the address
+    /// after the first return, and sp; w0 is 0, and 1 where a jump to that
+    /// address goes on. Of the other registers none has then what it had:
+    /// a value that lives across it is in memory, and those the function
+    /// keeps for its caller are saved.
+    SetJmp,
+    /// [`ryvex_ir::LONGJMP`], the buffer in x1: takes x29 and sp from it and
+    /// jumps where it says.
+    LongJmp,
     /// Memory of the stack of `size` bytes (a register the instruction
     /// overwrites), aligned to `align`: sp goes down by the size rounded to
     /// 16 bytes (and more for an alignment above 16), and `dst` is the
@@ -895,6 +904,11 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def);
                 f(&mut Reg::phys(X1), Def)
             }
+            Inst::SetJmp => {
+                f(&mut Reg::phys(X1), Use);
+                f(&mut Reg::phys(X0), Def)
+            }
+            Inst::LongJmp => f(&mut Reg::phys(X1), Use),
             Inst::StackAlloc { size, dst, .. } => {
                 f(size, UseDef);
                 f(dst, Def)
@@ -946,6 +960,7 @@ impl MachInst for Inst {
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::SetJmp => CALLEE_SAVED.iter().fold(CALLER_SAVED, |all, &r| all | 1 << r),
             Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
@@ -1742,6 +1757,23 @@ impl Asm {
             },
             Inst::Brk => self.w(BRK),
             Inst::FastFail { .. } => self.w(BRK | 0xf003 << 5),
+            Inst::SetJmp => {
+                self.w(0xf900_003d); // str x29, [x1]
+                self.w(0x1000_00c0); // adr x0, the last instruction
+                self.w(0xf900_0420); // str x0, [x1, #8]
+                self.w(0x9100_03e0); // mov x0, sp
+                self.w(0xf900_0820); // str x0, [x1, #16]
+                self.w(0x5280_0000); // mov w0, #0
+                self.w(0x1400_0002); // b, after the next
+                self.w(0x5280_0020); // mov w0, #1
+            }
+            Inst::LongJmp => {
+                self.w(0xf940_003d); // ldr x29, [x1]
+                self.w(0xf940_0420); // ldr x0, [x1, #8]
+                self.w(0xf940_0821); // ldr x1, [x1, #16]
+                self.w(0x9100_003f); // mov sp, x1
+                self.w(0xd61f_0000); // br x0
+            }
             Inst::MovF { dst, src } => {
                 if dst != src {
                     self.w(0x1e60_4000 | fpr(*src) << 5 | fpr(*dst))

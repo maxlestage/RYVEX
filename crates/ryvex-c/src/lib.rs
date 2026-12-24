@@ -185,6 +185,9 @@
 //! declares; `__label__` declares the labels of a block.
 //! `__builtin_return_address` and `__builtin_frame_address` give those of
 //! the function itself (level 0), but on SPARC64 and Windows on ARM64.
+//! `__builtin_setjmp` and `__builtin_longjmp` are compiled on x86-64 and
+//! AArch64, with the buffer of clang ([`ryvex_ir::SETJMP`]), and refused
+//! elsewhere.
 //!
 //! Labels as values, as interpreters use them: `&&label` and `goto *e`, in
 //! tables of labels and of the differences of two labels, static or not. The
@@ -1323,15 +1326,16 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
 /// every symbol it uses is defined in it or by the runtime of RYVEX
 /// (`memcpy`, `memmove`, `memset`, `memcmp`) or by its backend (the calls
 /// through an image of the registers, [`ryvex_codegen::aapcs64`] and
-/// [`ryvex_codegen::sysv`], and the atomic operations of
-/// [`ryvex_codegen::threads`]) or by its linker (the bounds of the sections
+/// [`ryvex_codegen::sysv`], `__builtin_setjmp` and `__builtin_longjmp`, and
+/// the atomic operations of [`ryvex_codegen::threads`]) or by its linker (the bounds of the sections
 /// of the module, `__start_NAME` and `__stop_NAME`). Its constructors and destructors, if it has
 /// some, are those of Linux: the startup code of the executable runs them
 /// ([`ryvex_codegen::runtime::add_startup`]); those of macOS and Windows
 /// are run by their C library.
 pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
-    let backend = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL, ryvex_codegen::sysv::CALL_YMM];
+    let calls = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL, ryvex_codegen::sysv::CALL_YMM];
+    let backend = [&calls[..], &[ryvex_ir::SETJMP, ryvex_ir::LONGJMP]].concat();
     let atomic = |s: &str| ryvex_codegen::threads::atomic_of_name(s).is_some();
     let bound = |s: &str| ryvex_codegen::elf::is_bound_of_section(m, s);
     let given = |s: &String| rt.function(s).is_some() || backend.contains(&s.as_str()) || atomic(s) || bound(s);

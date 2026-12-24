@@ -432,6 +432,7 @@ fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], heads: &[bool], skipped: &m
                             | Inst::CallReg { .. }
                             | Inst::Syscall { .. }
                             | Inst::Asm(_)
+                            | Inst::SetJmp
                             | Inst::UnwindTo { .. }
                     )
                 })

@@ -290,6 +290,34 @@ fn symbols_for_the_linker() {
     check_as(macos(), "int a __attribute__((section(\"records\")));\n", 1, 30, section);
 }
 
+/// `__builtin_setjmp` where its backend writes it, with the buffer of GCC;
+/// elsewhere a refusal, not a call of a function that is not there.
+#[test]
+fn builtin_setjmp_of_the_other_targets() {
+    let set = "void *b[5];\nint f(void) { return __builtin_setjmp(b); }\n";
+    let jump = "void *b[5];\nvoid f(void) { __builtin_longjmp(b, 1); }\n";
+    for arch in Arch::ALL.into_iter().filter(|&a| a != Arch::Wasm32) {
+        let options = || Options::new(arch, Level::O0);
+        if matches!(arch, Arch::X86_64 | Arch::Aarch64) {
+            ryvex_c::compile_str("t.c", set, &options()).unwrap();
+            ryvex_c::compile_str("t.c", jump, &options()).unwrap();
+        } else {
+            let of = |name| format!("'{name}' is not supported on this target (x86-64 and AArch64 have it)");
+            check_as(options(), set, 2, 22, &of("__builtin_setjmp"));
+            check_as(options(), jump, 2, 16, &of("__builtin_longjmp"));
+        }
+    }
+    let one = "the second argument of '__builtin_longjmp' must be the constant 1";
+    check("void *b[5];\nvoid f(int x) { __builtin_longjmp(b, x); }\n", 2, 38, one);
+    check("void *b[5];\nvoid f(int x) { __builtin_longjmp(b, 2); }\n", 2, 38, one);
+    check(
+        "void *b[5];\nint f(void) { return __builtin_setjmp(b, 1); }\n",
+        2,
+        22,
+        "too many arguments to '__builtin_setjmp'",
+    );
+}
+
 /// Every target of C has variables of each thread: none is shared in
 /// silence, each is reached by the function the backend adds.
 #[test]

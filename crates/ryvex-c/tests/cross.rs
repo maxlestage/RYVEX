@@ -3055,6 +3055,30 @@ fn setjmp_returns_twice(m: Machine) {
     assert_eq!(out.status.code(), Some(0), "{}: values across setjmp", m.name());
 }
 
+/// `__builtin_setjmp` and `__builtin_longjmp` between ryvex-c and clang, in
+/// both directions and at both levels (`abi/builtin_setjmp.c`); on AArch64,
+/// where clang has neither, the same instructions written in the program.
+fn builtin_setjmp(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "builtin_setjmp.c", 240);
+    eprintln!("{}: {checks} checks of __builtin_setjmp, each in both directions, against {clang}", m.name());
+}
+
+#[test]
+fn ryvex_c_and_clang_come_back_to_each_other_on_x86_64() {
+    builtin_setjmp(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_come_back_to_each_other_on_x86_64_with_avx2() {
+    builtin_setjmp(X86_64_AVX2);
+}
+
+#[test]
+fn ryvex_c_and_clang_come_back_to_each_other_on_aarch64() {
+    builtin_setjmp(AARCH64);
+}
+
 #[test]
 fn setjmp_returns_twice_on_every_target() {
     for m in [

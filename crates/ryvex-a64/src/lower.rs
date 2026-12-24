@@ -1233,6 +1233,21 @@ impl Lower<'_> {
                 self.mov(Type::I64, Reg::phys(X0), code);
                 self.e(Inst::FastFail { code: Reg::phys(X0) })
             }
+            // `__builtin_setjmp` and `__builtin_longjmp`, the buffer in x1.
+            I::Call(callee, args, _) if callee == ryvex_ir::SETJMP && args.len() == 1 => {
+                let buffer = self.reg(args[0]);
+                self.mov(Type::Ptr, Reg::phys(X0 + 1), buffer);
+                self.e(Inst::SetJmp);
+                if t.is_some() {
+                    let d = self.reg(v);
+                    self.mov(Type::I32, d, Reg::phys(X0));
+                }
+            }
+            I::Call(callee, args, _) if callee == ryvex_ir::LONGJMP && args.len() == 1 => {
+                let buffer = self.reg(args[0]);
+                self.mov(Type::Ptr, Reg::phys(X0 + 1), buffer);
+                self.e(Inst::LongJmp);
+            }
             I::Call(callee, args, sret) => self.call(&args, sret, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, sret) => {
                 let target = self.reg(p);

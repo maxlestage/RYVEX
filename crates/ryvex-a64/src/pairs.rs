@@ -77,6 +77,8 @@ fn effect(i: &Inst) -> Effect {
         | Inst::Ret { .. }
         | Inst::Brk
         | Inst::FastFail { .. }
+        | Inst::SetJmp
+        | Inst::LongJmp
         | Inst::TrapIfZero { .. }
         | Inst::Landing
         | Inst::UnwindTo { .. }

@@ -569,6 +569,36 @@ fn ryvex_c_and_clang_call_each_other_above_a_stack_that_moves() {
     both_ways(&wine, "moving_stack", 370);
 }
 
+/// `__builtin_setjmp` and `__builtin_longjmp` (`abi/builtin_setjmp.c`), in
+/// functions that keep xmm6 to xmm15 for their callers too: at both levels,
+/// the program prints what it does compiled by clang with `setjmp` and
+/// `longjmp`. (Those builtins of clang lose the frame on this target.)
+#[test]
+fn builtin_setjmp_comes_back_on_windows() {
+    let Some(wine) = tools("__builtin_setjmp") else { return };
+    let reference = Reference::new("builtin_setjmp");
+    let abi = root().join("abi/builtin_setjmp.c");
+    let support = root().join("abi/windows_support.c");
+    let by_clang = [("a.obj", &["PLAIN", "SIDE_A"][..]), ("b.obj", &["PLAIN"])]
+        .map(|(name, defines)| reference.clang(&abi, name, "-O1", defines));
+    let around = reference.clang(&support, "support.obj", "-O1", &[]);
+    let [a, b] = by_clang;
+    let want = run_wine(&wine, &reference.link(&[a, b, around], "cc.exe"));
+    let printed = want.0.lines().count();
+    assert!(printed > 240, "{printed} lines: {want:?}");
+    for (one, other) in [(Level::O0, Level::O0), (Level::O2, Level::O2), (Level::O0, Level::O2)] {
+        let mut program = compiled(&support, one, &[]);
+        msvcrt::add_start(&mut program).unwrap();
+        let sides = [compiled(&abi, one, &["SIDE_A"]), compiled(&abi, other, &[])];
+        let objects = [object(&program), object(&sides[0]), object(&sides[1])];
+        let exports: Vec<&str> = msvcrt::functions().collect();
+        let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
+        let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
+        let got = run_wine(&wine, &reference.dir.write(&format!("{one:?}-{other:?}.exe"), exe));
+        assert_eq!(got, want, "side A at {one:?}, side B at {other:?}");
+    }
+}
+
 /// The two sides of `abi/{name}.c`, compiled by ryvex-c and by clang in
 /// the four combinations, linked by `lld-link`, and both by ryvex-c linked
 /// by RYVEX: what each prints, more than `lines` lines, must be the same.

@@ -684,6 +684,15 @@ pub enum Inst {
     /// after a catch: no register but rsp has what it had, so that every
     /// value that lives across the call is in the frame.
     Resumed,
+    /// [`ryvex_ir::SETJMP`], the buffer in rcx: writes rbp there, the address
+    /// after the first return, and rsp; eax is 0, and 1 where a jump to that
+    /// address goes on. Of the other registers none has then what it had:
+    /// a value that lives across it is in memory, and those the function
+    /// keeps for its caller are saved.
+    SetJmp,
+    /// [`ryvex_ir::LONGJMP`], the buffer in rcx: takes rbp and rsp from it and
+    /// jumps where it says.
+    LongJmp,
     /// Before a call that may throw, in a function that goes on after a
     /// catch at more than one place: writes which one, `site`, in the frame.
     Site {
@@ -1112,10 +1121,11 @@ pub enum Ymm {
 
 impl Inst {
     /// Whether the frame must be complete at the instruction, rsp below all
-    /// of it: a call, or inline assembly, which may be one or push.
+    /// of it: a call, inline assembly, which may be one or push, or the
+    /// place `__builtin_longjmp` comes back to.
     pub fn needs_frame(&self) -> bool {
         match self {
-            Inst::CallSym { .. } | Inst::CallReg { .. } => true,
+            Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::SetJmp => true,
             Inst::Asm(a) => a.free.is_none(),
             _ => false,
         }
@@ -1411,6 +1421,11 @@ impl MachInst for Inst {
             | Inst::Site { .. }
             | Inst::Caught { .. } => {}
             Inst::ResumeAt => f(&mut Reg::phys(RAX), Def),
+            Inst::SetJmp => {
+                f(&mut Reg::phys(RCX), Use);
+                f(&mut Reg::phys(RAX), Def)
+            }
+            Inst::LongJmp => f(&mut Reg::phys(RCX), Use),
             Inst::Landing => {
                 f(&mut Reg::phys(RAX), Def);
                 f(&mut Reg::phys(RDX), Def)
@@ -1583,6 +1598,9 @@ impl MachInst for Inst {
         match self {
             Inst::CallSym { clobbers, .. } | Inst::CallReg { clobbers, .. } => *clobbers,
             Inst::Syscall { .. } => (1 << RCX) | (1 << R11),
+            // The general registers but rsp and rbp, which come back, and
+            // the XMM ones.
+            Inst::SetJmp => 0xffff_ffff & !(1 << RSP | 1 << RBP),
             Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
@@ -2948,6 +2966,27 @@ impl Asm {
                     self.rm(None, true, &[0x8d], Reg::phys(RBP), Reg::phys(RSP), frame.size as i32, false);
                 }
             }
+            Inst::SetJmp => {
+                #[rustfmt::skip]
+                self.code.extend_from_slice(&[
+                    0x48, 0x89, 0x29, // mov [rcx], rbp
+                    0x48, 0x8d, 0x05, 15, 0, 0, 0, // lea rax, [rip + 15]: the last instruction
+                    0x48, 0x89, 0x41, 0x08, // mov [rcx + 8], rax
+                    0x48, 0x89, 0x61, 0x10, // mov [rcx + 16], rsp
+                    0xb8, 0, 0, 0, 0, // mov eax, 0
+                    0xeb, 5, // jmp, after the next
+                    0xb8, 1, 0, 0, 0, // mov eax, 1
+                ]);
+            }
+            Inst::LongJmp => {
+                #[rustfmt::skip]
+                self.code.extend_from_slice(&[
+                    0x48, 0x8b, 0x29, // mov rbp, [rcx]
+                    0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx + 8]
+                    0x48, 0x8b, 0x61, 0x10, // mov rsp, [rcx + 16]
+                    0xff, 0xe0, // jmp rax
+                ]);
+            }
             Inst::Site { slot, site } => {
                 let (base, off) = frame.at(frame.offset(FrameRef::Slot(*slot)));
                 self.rm(None, false, &[0xc7], Reg::phys(0), base, off, false);
@@ -4306,6 +4345,11 @@ mod tests {
         assert_eq!(avx.len(), 32);
         // Without a mask, no pool.
         assert_eq!(code(true, &[Inst::Ud2]), [0x0f, 0x0b]);
+        // The address `__builtin_setjmp` keeps is that of `mov eax, 1`, the
+        // last 5 bytes, 15 after the end of the `lea`; the jump goes past it.
+        let set = code(true, &[Inst::SetJmp]);
+        assert_eq!((set.len(), &set[set.len() - 5..], set[set.len() - 6]), (30, &[0xb8, 1, 0, 0, 0][..], 5));
+        assert_eq!(10 + set[6] as usize, set.len() - 5);
         let mem = |op, double, dst, a, base, index, off| Inst::VFAluMem { op, double, dst, a, base, index, off };
         // vaddsd xmm1, xmm2, [rax + rcx*8 + 16] / vmulsd xmm9, xmm14, [r12 + 48] /
         // vdivss xmm3, xmm10, [r13 + r9*4 + 8] / vsubsd xmm1, xmm0, [rbp - 8] /

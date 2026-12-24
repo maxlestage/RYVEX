@@ -330,6 +330,17 @@ fn ryvex_c_and_clang_call_each_other_above_a_stack_that_moves_on_arm64() {
     eprintln!("{checks} checks of memory of the stack, each in both directions at -O0 and -O2");
 }
 
+/// `__builtin_setjmp` and `__builtin_longjmp` through frames of the shape of
+/// Windows (`abi/builtin_setjmp.c`).
+#[test]
+fn ryvex_c_and_clang_come_back_to_each_other_on_arm64() {
+    if !tools("__builtin_setjmp between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("builtin_setjmp.c", 240);
+    eprintln!("{checks} checks of __builtin_setjmp, each in both directions at -O0 and -O2");
+}
+
 /// A structure among variable arguments that finds one integer register
 /// left: its first half goes in x7, the other on the stack, where the
 /// function reads it with `va_arg` as clang compiles it. clang passes it

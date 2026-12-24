@@ -2065,9 +2065,22 @@ pub struct Function {
 
 /// The functions that return a second time when `longjmp` (or the like) is
 /// called: `setjmp` under the names the C libraries give it, `getcontext`
-/// and `vfork`.
-pub const RETURNS_TWICE: [&str; 7] =
-    ["setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "__sigsetjmp", "getcontext", "vfork"];
+/// and `vfork`, and [`SETJMP`].
+pub const RETURNS_TWICE: [&str; 8] =
+    ["setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "__sigsetjmp", "getcontext", "vfork", SETJMP];
+
+/// `__builtin_setjmp` of GCC: `call @__ryvex_setjmp(buffer) -> i32`, which
+/// the backends of x86-64 and AArch64 write in the place of the call. It
+/// writes in the buffer, of five words, the frame register, the address
+/// where the second return goes on and the stack pointer, as clang does on
+/// x86-64 (GCC has another frame address in the first: a jump of one does
+/// not come back to a function of the other), and gives 0; then 1, when
+/// [`LONGJMP`] comes back. No other register has then what it had.
+pub const SETJMP: &str = "__ryvex_setjmp";
+
+/// `__builtin_longjmp(buffer, 1)`: `call @__ryvex_longjmp(buffer)`, which
+/// does not return.
+pub const LONGJMP: &str = "__ryvex_longjmp";
 
 impl Function {
     /// Whether the function calls, by name, one that may return twice

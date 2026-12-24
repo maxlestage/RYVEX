@@ -342,7 +342,12 @@ fn copy_heads(blocks: &mut [regalloc::VBlock<Inst>], skipped: &mut [bool]) {
     let once = |i: &Inst| {
         matches!(
             i,
-            Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Svc { .. } | Inst::Asm(_) | Inst::UnwindTo { .. }
+            Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Svc { .. }
+                | Inst::Asm(_)
+                | Inst::SetJmp
+                | Inst::UnwindTo { .. }
         )
     };
     let copies = ryvex_codegen::switches::copied_heads(

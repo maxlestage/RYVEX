@@ -347,6 +347,30 @@ impl Parser {
                 let op = if base == "return_address" { Builtin::ReturnAddress } else { Builtin::FrameAddress };
                 mk(ExprKind::Builtin(op, vec![]), pointer, loc)
             }
+            "setjmp" | "longjmp" => {
+                // The backends of these two write them in the place of the
+                // call ([`ryvex_ir::SETJMP`]).
+                if !matches!(self.arch, Arch::X86_64 | Arch::Aarch64) {
+                    return err(loc, format!("'{name}' is not supported on this target (x86-64 and AArch64 have it)"));
+                }
+                let set = base == "setjmp";
+                let n = if set { 1 } else { 2 };
+                let mut args = self.some_arguments(name, n, n, loc)?;
+                if !set && consteval::int(&args[1], &self.types) != Some(1) {
+                    return err(args[1].loc, format!("the second argument of '{name}' must be the constant 1"));
+                }
+                args.truncate(1);
+                let (sym, ret) = if set { (ryvex_ir::SETJMP, INT) } else { (ryvex_ir::LONGJMP, Type::Void) };
+                let f = Rc::new(FuncType { ret, params: vec![pointer], variadic: false, prototyped: true });
+                self.unit.func_types.entry(sym.into()).or_insert_with(|| f.clone());
+                let callee = mk(ExprKind::Global(sym.into()), Type::Func(f.clone()), loc);
+                let call = self.finish_call(self.rvalue(callee), f, args, loc)?;
+                if set {
+                    call
+                } else {
+                    mk(ExprKind::Comma(bx(call), bx(mk(ExprKind::Trap, Type::Void, loc))), Type::Void, loc)
+                }
+            }
             "powi" | "powif" | "powil" => {
                 // Computed by the library of the compiler (libgcc).
                 let (t, sym) = match base {
