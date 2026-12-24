@@ -1639,8 +1639,9 @@ fn floats_in_memory_and_accumulated_products() {
 }
 
 /// A function of a hundred thousand instructions, half of its values in
-/// memory: the time to compile it goes with its length, in both instruction
-/// sets (it took minutes, each value looking at all the others).
+/// memory, and one of as many constants: the time to compile them goes with
+/// their length, in both instruction sets (it took minutes, each value
+/// looking at all the others).
 #[test]
 fn a_long_function_does_not_take_a_long_time() {
     use ryvex_codegen::Backend;
@@ -1659,6 +1660,14 @@ fn a_long_function_does_not_take_a_long_time() {
         v += 32;
     }
     text.push_str("  ret\n}\n");
+    // As many constants of two instructions, each another number.
+    text.push_str("export fn @g(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n");
+    for k in 0..60_000u32 {
+        let (c, sum) = (2 * k + 1, 2 * k + 2);
+        let n = (k + 1).wrapping_mul(0x9e37_79b1) as i32;
+        writeln!(text, "  v{c}:i32 = iconst {n}\n  v{sum}:i32 = xor v{}, v{c}", 2 * k).unwrap();
+    }
+    text.push_str("  ret v120000\n}\n");
     let m = ryvex_ir::parse::module(&text).unwrap();
     for thumb in [false, true] {
         let start = std::time::Instant::now();

@@ -47,6 +47,8 @@
 //! the instruction that ends a block, after which nothing runs: a backend
 //! whose jump could need it makes two instructions of it.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 
 /// A register: physical below [`VIRT`], virtual from it.
@@ -605,7 +607,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     // which one register may hold.
     let mut twin: Vec<Option<usize>> = vec![None; nv];
     {
-        let mut seen: Vec<(String, usize, u32)> = vec![];
+        let mut seen: HashMap<(String, Class), usize> = HashMap::new();
         let first = code.blocks.first().map_or(0, |b| b.insts.len());
         for (i, inst) in code.blocks.first().map_or(&[][..], |b| &b.insts[..]).iter().enumerate() {
             let Some(v) = only_def(inst).filter(|&v| remat[v].as_ref().is_some_and(|k| !k.remat_single())) else {
@@ -613,14 +615,16 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             };
             let mut k = remat[v].clone().expect("a constant");
             k.regs(&mut |r, _| *r = Reg::phys(0));
-            let key = format!("{k:?}");
             let at = 2 * i as u32 + 1;
-            match seen.iter().find(|x| x.0 == key && code.classes[x.1] == code.classes[v]) {
-                Some(&(_, s, _)) => {
+            match seen.entry((format!("{k:?}"), code.classes[v])) {
+                Entry::Occupied(s) => {
+                    let s = *s.get();
                     twin[v] = Some(s);
                     copies.push(VCopy { weight: 1.0, d: v, s, at, start: 0, end: 2 * first as u32 - 1, twin: true });
                 }
-                None => seen.push((key, v, at)),
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
             }
         }
     }
