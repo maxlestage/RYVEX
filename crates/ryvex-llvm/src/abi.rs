@@ -1267,6 +1267,12 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
     let resolved = lay.resolve(ty)?;
     let mut all = vec![];
     add_scalars(lay, ty, &mut all)?;
+    // The last word of such an integer is at no multiple of 8 of its memory on
+    // the big-endian targets, two of which load no such word.
+    let cut = |s: &Scalar| !s.float && s.bits > 64 && s.bits % 64 != 0;
+    if matches!(abi, Abi::N64 | Abi::V9) && lay.order == ByteOrder::Big && all.iter().any(cut) {
+        return Ok(true);
+    }
     let floats = all.iter().filter(|s| s.float).count();
     if result {
         if through_memory(lay, ty, base)? {
@@ -1304,7 +1310,8 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
         Abi::S390x | Abi::Ilp32d => by_address(lay, ty).is_none() && all.iter().any(|s| !s.float && s.bits > 64),
         Abi::Elfv2 => {
             let words = |s: &Scalar| s.float || s.bits == 64;
-            matches!(resolved, Ty::Array(..)) && all.len() > 1 && element != Some(128) && !all.iter().all(words)
+            let array = matches!(resolved, Ty::Array(..));
+            array && (all.iter().any(cut) || all.len() > 1 && element != Some(128) && !all.iter().all(words))
         }
         Abi::I386 => matches!(bits, 97..=127) || bits == 128 && lay.align(ty)? != 16,
         Abi::AapcsVfp | Abi::AapcsSoftfp => bits > 64 && bits != 128 || element.is_some_and(|b| !matches!(b, 32 | 64)),

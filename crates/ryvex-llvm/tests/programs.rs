@@ -1148,7 +1148,8 @@ fn small_vectors_cross_calls_on_the_stack() {
 
 /// The vectors RYVEX passes by their elements and LLVM otherwise are refused
 /// between two modules, as arguments and as results, alone and in an
-/// aggregate; within a module they are not.
+/// aggregate; within a module they are not. Those of an aggregate that is an
+/// argument are passed as they are alone, whole on x86-64 and AArch64.
 #[test]
 fn vectors_passed_otherwise_than_llvm_are_refused() {
     let cases: &[(&str, &[Arch])] = &[
@@ -1191,7 +1192,10 @@ fn vectors_passed_otherwise_than_llvm_are_refused() {
             ] {
                 let got = ryvex_llvm::import(&text, arch);
                 // A target of 32 bits takes no vector in a call at all.
-                let words32 = arch == Arch::I686 && ty.starts_with('<');
+                let words32 = arch == Arch::I686 && (ty.starts_with('<') || what == "an argument");
+                let whole =
+                    what == "an argument" && ty.starts_with('{') && matches!(arch, Arch::X86_64 | Arch::Aarch64);
+                let given = given && !whole;
                 match got {
                     Err(e) => assert!(given && e.message.contains(what) || words32, "{}: {text}{e}", arch.name()),
                     Ok(_) => assert!(!given, "{} takes {text}", arch.name()),

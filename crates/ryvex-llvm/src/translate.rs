@@ -2160,7 +2160,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                 for (&v, &t) in mine.iter().zip(types) {
                     vals.push(if t.is_float() { self.cast(CastOp::Bitcast, v, t) } else { v });
                 }
-                self.halves_received(ty, vals)?
+                let vals = self.halves_received(ty, vals)?;
+                self.clear_above(ty, vals)?
             }
             Pass::FloatPair => self.sse_elements(ty, mine[0])?,
             Pass::PairOnStack => {
@@ -2361,14 +2362,23 @@ impl<'a, 'm> Fx<'a, 'm> {
     fn wire_back(&mut self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
         let vals = self.halves_received(ty, vals)?;
         if self.lay().order == ByteOrder::Little || vals.len() < 2 {
-            return Ok(vals);
+            return self.clear_above(ty, vals);
         }
         let leaves = self.leaves(ty)?;
         let mut out = vals.clone();
         for (place, i) in self.lay().wire(&leaves).into_iter().enumerate() {
             out[i] = vals[place];
         }
-        Ok(out)
+        self.clear_above(ty, out)
+    }
+
+    /// Clears what another module left above the integers of a value it gave
+    /// (an `i1` of a pair, an `i24`): without `zeroext` or `signext`, LLVM
+    /// says nothing of the rest of their register.
+    fn clear_above(&mut self, ty: &Ty, vals: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let leaves = self.leaves(ty)?;
+        let cleared = |(v, l): (Value, &Leaf)| if l.bits == 0 { v } else { self.canon(v, l.bits) };
+        Ok(vals.into_iter().zip(&leaves).map(cleared).collect())
     }
 
     fn block_of(&self, name: &str) -> Result<Block, Error> {
@@ -3866,6 +3876,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         if !sret_ret && !out.is_empty() {
             if let Some(form) = form {
                 out = self.unform_result(ret, form, out)?;
+                if matches!(form, RetForm::Widened { .. }) {
+                    return Ok(out);
+                }
             }
             out = self.wire_back(ret, out)?;
         }

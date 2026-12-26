@@ -235,6 +235,30 @@ fn arithmetic(header: &str, name: &str) -> String {
     format!("{globals}define i32 @{name}() {{\n{body}  ret i32 %n{at}\n}}\n")
 }
 
+/// Two modules that give each other an `i1` and an `i24` in registers whose
+/// other bits are set: LLVM clears nothing above an integer of an aggregate.
+fn unclean(header: &str, name: &str) -> (String, String) {
+    let from = "  %b = trunc i64 %x to i1\n  %c = trunc i64 %x to i24\n";
+    let caller = format!(
+        "{header}@bits = global i64 -1152921504606846974\ndeclare {{ i64, i1 }} @f(i64, {{ i64, i1 }}, {{ i8, i24 }})\n\
+         define i32 @{name}() {{\n  %x = load volatile i64, ptr @bits\n{from}  \
+         %p = insertvalue {{ i64, i1 }} zeroinitializer, i1 %b, 1\n  \
+         %q = insertvalue {{ i8, i24 }} zeroinitializer, i24 %c, 1\n  \
+         %r = call {{ i64, i1 }} @f(i64 %x, {{ i64, i1 }} %p, {{ i8, i24 }} %q)\n  \
+         %s = extractvalue {{ i64, i1 }} %r, 0\n  %t = extractvalue {{ i64, i1 }} %r, 1\n  \
+         %u = trunc i64 %s to i32\n  %v = zext i1 %t to i32\n  %w = add i32 %u, %v\n  ret i32 %w\n}}\n"
+    );
+    // Zero in all: the `i1`s are 0 and the `i24` is 2.
+    let callee = format!(
+        "{header}define {{ i64, i1 }} @f(i64 %x, {{ i64, i1 }} %p, {{ i8, i24 }} %q) {{\n{from}  \
+         %d = extractvalue {{ i64, i1 }} %p, 1\n  %e = zext i1 %d to i64\n  \
+         %g = extractvalue {{ i8, i24 }} %q, 1\n  %h = zext i24 %g to i64\n  %i = icmp ne i64 %h, 2\n  \
+         %j = zext i1 %i to i64\n  %k = add i64 %e, %j\n  %l = insertvalue {{ i64, i1 }} zeroinitializer, i64 %k, 0\n  \
+         %m = insertvalue {{ i64, i1 }} %l, i1 %b, 1\n  ret {{ i64, i1 }} %m\n}}\n"
+    );
+    (caller, callee)
+}
+
 /// The results of three or four floats, of which x86-64 has some in st0 and
 /// st1: they are refused.
 const THREE_FLOATS: [&str; 1] = ["{ double, double, double }"];
@@ -300,6 +324,10 @@ fn on(m: &'static Machine, signatures: &[Signature]) {
         cross.clang(&dir, &["-no-pie", a, b, "-o", "p"]);
         cross.run(&dir, "p").0
     });
+    four_ways(&dir, m.triple, unclean(&header, "main"), &[], &clang, &|a, b| {
+        cross.clang(&dir, &["-no-pie", a, b, "-o", "p"]);
+        cross.run(&dir, "p").0
+    });
     divides(&dir, m.triple, &arithmetic(&header, "main"), &|a| {
         cross.clang(&dir, &["-no-pie", "-static-libgcc", a, "-o", "p"]);
         cross.run(&dir, "p").0
@@ -334,6 +362,7 @@ fn bare(triple: &str, flags: &[&str], qemu: &str, start: &str, signatures: &[Sig
     let (callers, callees) = modules(&header, signatures, "main");
     let two = (with_floats(callers), with_floats(callees));
     four_ways(&dir, triple, two, signatures, &clang, &|a, b| run(&[a, b]));
+    four_ways(&dir, triple, unclean(&header, "main"), &[], &clang, &|a, b| run(&[a, b]));
     divides(&dir, triple, &arithmetic(&header, "main"), &|a| run(&[a]));
 }
 
@@ -439,5 +468,8 @@ fn values_on_windows() {
     let (callers, callees) = modules(&header, &signatures, "entry");
     let callees = callees.replace("@_fltused = global i32 0", "");
     four_ways(&dir, "x86_64-windows", (callers, callees), &signatures, &clang, &|a, b| run(&[a, b]));
+    let (callers, callees) = unclean(&header, "entry");
+    let callees = callees.replace("@_fltused = global i32 0", "");
+    four_ways(&dir, "x86_64-windows", (callers, callees), &[], &clang, &|a, b| run(&[a, b]));
     divides(&dir, "x86_64-windows", &arithmetic(&header, "entry"), &|a| run(&[a]));
 }
