@@ -1156,9 +1156,21 @@ fn the_probes_of_autoconf() {
     // checking for C compiler version: each is run, its output logged.
     assert!(status(&["--version"]) && status(&["-v"]));
     assert!(!status(&["-V"]) && !status(&["-qversion"]));
-    // checking whether the compiler supports GNU C: RYVEX is not GCC.
+    // checking whether the compiler supports GNU C: as clang does, since
+    // RYVEX has __GNUC__ by default; not when it is asked to leave it out,
+    // nor for the Windows of the Microsoft compiler.
     dir.write("gnu.c", "int main(void) {\n#ifndef __GNUC__\n       choke me\n#endif\n  return 0;\n}\n");
-    assert!(!status(&["-c", "gnu.c"]));
+    assert!(status(&["-c", "gnu.c"]) && !status(&["-fgnuc-version=0", "-c", "gnu.c"]));
+    let gnu = ["x86_64-linux-gnu", "aarch64-linux-android30", "aarch64-apple-darwin", "x86_64-unknown-freebsd14"];
+    for (target, has) in gnu.map(|t| (t, true)).into_iter().chain([
+        ("x86_64-w64-mingw32", true),
+        ("aarch64-pc-windows-gnullvm", true),
+        ("x86_64-windows", false),
+        ("aarch64-pc-windows-msvc", false),
+    ]) {
+        assert_eq!(status(&["--target", target, "-c", "gnu.c"]), has, "{target}");
+    }
+    assert!(status(&["--target", "x86_64-windows", "-fgnuc-version=4.2.1", "-c", "gnu.c"]));
     // The C89 program of autoconf 2.71, in part: an old-style definition,
     // with a parameter of a type that arguments are promoted from.
     dir.write(
@@ -1241,13 +1253,13 @@ fn the_probes_of_autoconf() {
     };
     let size_of_long = if cfg!(target_pointer_width = "64") { 8 } else { 4 };
     assert!(fits(size_of_long) && !fits(size_of_long - 1));
-    // The macros: those of C17, not those of GCC.
+    // The macros: those of C17, and __GNUC__ as clang has it.
     let macros = done(&dir, &["-dM", "-E", "conftest.c"]);
     assert!(
         macros.contains("#define __STDC_VERSION__ 201710L\n") && macros.contains("#define __STDC__ 1\n"),
         "{macros}"
     );
-    assert!(!macros.contains("__GNUC__") && !macros.contains("__clang__"), "{macros}");
+    assert!(macros.contains("#define __GNUC__ 4\n") && !macros.contains("__clang__"), "{macros}");
     // Those of GCC when they are asked for, the last version given.
     let macros = done(&dir, &["-dM", "-E", "-O1", "-fgnuc-version=9", "-fgnuc-version=4.2.1", "conftest.c"]);
     for (name, value) in
@@ -1319,7 +1331,7 @@ fn installed(prog: &str) -> bool {
 /// configured with CC="ryvex cc" and with the system's compiler (out of
 /// the tree), built and tested (`make check`): the same `config.h`, the
 /// same output. RYVEX passes the checks of `AC_PROG_CC` as a compiler of
-/// C89 that is not GCC, the dependency style is `gcc3`.
+/// GNU C (it defines `__GNUC__`), the dependency style is `gcc3`.
 #[test]
 fn an_autoconf_project() {
     if !can_build() || !installed("autoreconf") || !installed("automake") {
@@ -1339,7 +1351,7 @@ fn an_autoconf_project() {
         assert!(ok, "{name}: {log}");
         if name == "ryvex" {
             // The words of autoconf 2.70 and later, then those of 2.69.
-            let gnu = ["whether the compiler supports GNU C... no", "whether we are using the GNU C compiler... no"];
+            let gnu = ["whether the compiler supports GNU C... yes", "whether we are using the GNU C compiler... yes"];
             assert!(gnu.iter().any(|g| log.contains(g)), "{log}");
             assert!(log.contains("dependency style of ") && log.contains("... gcc3"), "{log}");
             assert!(log.contains("understands -c and -o together... yes"), "{log}");
@@ -1364,7 +1376,9 @@ fn an_autoconf_project() {
 /// CC="ryvex cc" and with the system's compiler, built and tested
 /// (`ctest`): the same `config.h`, the same output. CMake compiles its
 /// source of identification and finds no compiler it knows (RYVEX does not
-/// define `__GNUC__`): "unknown", whose checks and try-compile work.
+/// define `__GNUC__` there, where it would be taken for GCC 4.2.1, a
+/// compiler without C11): "unknown", whose checks and try-compile work.
+/// The project requires C11.
 #[test]
 fn a_cmake_project() {
     if !can_build() || !installed("cmake") || !installed("ctest") {

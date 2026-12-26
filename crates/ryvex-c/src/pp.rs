@@ -157,9 +157,9 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
 /// The headers RYVEX puts in front of those of the GNU C library, for
 /// what they only give GCC and clang: the checks of `_FORTIFY_SOURCE`
 /// (see `include/glibc/cdefs.h`), the macros of `<math.h>` that tell the
-/// class of a float, `register_t`, `strdupa`. RYVEX does not define
-/// `__GNUC__` by itself ([`Options::gnuc_version`]), which would promise
-/// what it does not have: `_Float128`, `__builtin_va_arg_pack`...
+/// class of a float, `register_t`, `strdupa`. With `__GNUC__`
+/// ([`Options::gnuc_version`]) too: they know GCC 4.2.1 as too old for a
+/// part of these, and clang by its own name.
 const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
     ("math.h", include_str!("../include/glibc/math.h")),

@@ -17,21 +17,20 @@
 //! `-shared` and `-pie` link into a shared library and an executable of
 //! position.
 //!
-//! RYVEX does not define `__GNUC__` (nor `__clang__`): a compiler that
-//! defines it is expected to have the extensions of GNU C, and the headers
-//! of the C library and of projects then use those RYVEX lacks (nested
-//! functions, `__builtin_va_arg_pack`, variable length arrays...), where
-//! they keep a path of standard C for the other compilers.
-//! `-fgnuc-version=4.2.1`, the option and the version of clang, defines it:
-//! many programs only then ask for the hints and the builtins that make
-//! them fast (`__builtin_expect`, `__builtin_ctz`, `__builtin_prefetch`,
-//! computed `goto`), which those that ask `__has_builtin` have without
-//! it. The checks of an
-//! autoconf `configure` therefore see a C89 compiler that is not GCC (C99
-//! and C11 "unsupported": their programs have a variable length array; no
-//! `alloca`), and CMake a compiler it does not identify, whose checks and
-//! try-compile work but that has no compile features (`C_STANDARD` passes
-//! no option, `target_compile_features` is refused by CMake).
+//! RYVEX defines `__GNUC__` as clang does (GCC 4.2.1, `-fgnuc-version=`),
+//! and not `__clang__`: many programs only then ask for the hints and the
+//! builtins that make them fast (`__builtin_expect`, `__builtin_ctz`,
+//! `__builtin_prefetch`, computed `goto`), and some refuse a compiler
+//! without it. `-fgnuc-version=0` leaves it out: the headers of the C
+//! library and of projects then keep to the path of standard C they have
+//! for the other compilers. What GNU C has and RYVEX lacks (nested
+//! functions, `__builtin_va_arg_pack`, `ifunc`, code in assembly at file
+//! scope...) is refused, by its name. For Windows it is only defined with
+//! MinGW-w64: the Microsoft compiler does not. The checks of an autoconf
+//! `configure` see a compiler of GNU C; CMake does not identify RYVEX
+//! ([`gnuc_of`]): its checks and try-compile work, but it has no compile
+//! features (`C_STANDARD` passes no option, `target_compile_features` is
+//! refused by CMake).
 //!
 //! `__OPTIMIZE__` is defined from `-O1` on, as clang defines it: with
 //! `-D_FORTIFY_SOURCE=N` the headers of glibc then have their checks, as
@@ -249,17 +248,18 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   --version, -v, -dumpmachine, -dumpversion
   -print-...       asked of the system C compiler (the files of the link are its own)
 
-  -fgnuc-version=V defines __GNUC__ and the like as that version of GCC has them
-                   (4.2.1, as clang): many programs then use the builtins and the
-                   hints that make them faster
+  -fgnuc-version=V defines __GNUC__ and the like as that version of GCC has them:
+                   4.2.1 by default, as clang, but for Windows without MinGW-w64,
+                   where it is 0, none of them. Many programs then use the
+                   builtins and the hints that make them faster
 
-Any other option is refused with its name. __GNUC__ is not defined without
--fgnuc-version: RYVEX lacks some extensions of GNU C.
+Any other option is refused with its name.
 
 Inline assembly (asm, asm goto) is encoded by the assembler of RYVEX on x86-64,
 i686 and AArch64. Refused: the instructions it does not know, the registers of
-x87, MMX and AVX-512, .section and the like, asm outside of the functions; on
-the other architectures, any statement but an empty one, a barrier.";
+x87, MMX and AVX-512, .section and the like, asm outside of the functions (but
+.symver and .ident); on the other architectures, any statement but an empty
+one, a barrier.";
 
 /// A C translation unit to compile.
 #[derive(Clone, Debug)]
@@ -592,6 +592,18 @@ pub fn triple(target: Target) -> String {
     }
 }
 
+/// The version of GCC the program sees without `-fgnuc-version`: that of
+/// clang, where clang has one, which is everywhere but for Windows without
+/// MinGW-w64. None for the source CMake compiles to know the compiler: it
+/// would take RYVEX for GCC 4.2.1, which has no C11, and refuse a project
+/// with `C_STANDARD 11` and `C_STANDARD_REQUIRED`; it goes on asking what an
+/// unknown compiler has.
+fn gnuc_of(line: &Line, target: Target) -> Option<[u32; 3]> {
+    let cmake = |s: &Source| matches!(s, Source::File(p) if p.file_name().is_some_and(|n| n == "CMakeCCompilerId.c"));
+    let none = target.os == Os::Windows && !line.mingw || line.sources().any(cmake);
+    (!none).then_some([4, 2, 1])
+}
+
 /// Whether a target is named by a triple of MinGW-w64 (`x86_64-w64-mingw32`,
 /// `x86_64-pc-windows-gnu`, `aarch64-pc-windows-gnullvm`).
 fn mingw_triple(name: &str) -> bool {
@@ -825,6 +837,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     let mut freestanding = false;
     // -mthumb, -marm: the last one.
     let mut thumb = false;
+    // `-fgnuc-version`, where it is given.
+    let mut gnuc: Option<Option<[u32; 3]>> = None;
     // The triple of the last --target, and -mcpu=, -march=, -mfpu=,
     // -mfloat-abi= (the last of each), read for 32-bit ARM once the target
     // is known.
@@ -1092,7 +1106,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     Some(n) if n.len() <= 3 => version[..n.len()].copy_from_slice(&n),
                     _ => return Err(format!("{a}: a version is as 4.2.1")),
                 }
-                o.gnuc_version = (version[0] != 0).then_some(version);
+                gnuc = Some((version[0] != 0).then_some(version));
             }
             // Nothing but the refusal of the attribute `cleanup`.
             "-fexceptions" => o.exceptions = true,
@@ -1210,6 +1224,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         }
         line.mingw = true;
     }
+    line.opts.gnuc_version = gnuc.unwrap_or_else(|| gnuc_of(&line, target));
     if line.opts.common && !target.os.elf() {
         return Err(format!("-fcommon: RYVEX writes the common symbols of ELF only, not for {}", target.name()));
     }

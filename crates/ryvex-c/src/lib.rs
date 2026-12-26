@@ -120,8 +120,9 @@
 //! few that depend on the architecture (`bits/wordsize.h`,
 //! `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`): enough for the
 //! types and the macros of the standard headers, not for the structures of
-//! the system the host lays out in its own way. RYVEX does not define
-//! `__GNUC__`, unless it is asked to ([`Options::gnuc_version`]); what the headers of glibc then leave out or do otherwise,
+//! the system the host lays out in its own way. `__GNUC__` is only defined
+//! when it is asked for ([`Options::gnuc_version`], which `ryvex cc` sets
+//! where clang defines it); what the headers of glibc leave out without it,
 //! headers of RYVEX in front of a few of them put back: the macros of
 //! `<math.h>` that tell the class of a float are the builtins (`signbit` is
 //! 1 as with clang, and a constant of a constant), `register_t` is the
@@ -517,9 +518,9 @@ pub struct Options {
     /// The version of GCC the unit is told of (`-fgnuc-version=4.2.1`, the
     /// one clang claims): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
     /// the macro that names the rule of its `inline` functions, and
-    /// `__NO_INLINE__` at `-O0`. None by default: the headers and the
-    /// programs then take the paths of standard C they have, or ask
-    /// `__has_builtin` and `__has_attribute` ([`has`]).
+    /// `__NO_INLINE__` at `-O0`. None here, where `ryvex cc` has 4.2.1 by
+    /// default: the headers and the programs then take the paths of standard
+    /// C they have, or ask `__has_builtin` and `__has_attribute` ([`has`]).
     pub gnuc_version: Option<[u32; 3]>,
     /// Whether a variable defined without a value (`int x;` at file scope)
     /// is a common symbol (`-fcommon`): the linker makes one variable of
@@ -893,7 +894,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 37\0");
+        out.extend_from_slice(b"ryvex-c front-end 38\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();

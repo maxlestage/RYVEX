@@ -7,6 +7,10 @@
 cmake_minimum_required(VERSION 3.10)
 project(ryvex_probe VERSION 1.0 LANGUAGES C)
 
+# Refused to a compiler that is known not to have it, as GCC 4.2.1.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
 include(CheckIncludeFile)
 include(CheckSymbolExists)
 include(CheckFunctionExists)
