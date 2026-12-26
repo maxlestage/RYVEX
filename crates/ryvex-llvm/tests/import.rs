@@ -2760,3 +2760,28 @@ fn infinities_and_nans_by_their_names() {
     let text = "@f = global i32 +inf\ndefine i32 @main() {\n  ret i32 0\n}\n";
     assert!(ryvex_llvm::import(text, Arch::X86_64).is_err());
 }
+
+/// The bytes of a constant, on a target.
+fn bytes(constant: &str, arch: Arch, layout: &str) -> Vec<u8> {
+    let text = format!("target datalayout = \"{layout}\"\n@x = global {constant}\n");
+    let m = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("import: {e}"));
+    let x = m.data.iter().find(|d| d.name == "x").expect("@x");
+    [x.bytes.clone(), vec![0; x.zeros as usize]].concat()
+}
+
+/// The bits of the last byte that an integer does not have are zero, also in
+/// a negative one: a load, of LLVM or of RYVEX, counts on it.
+#[test]
+fn negative_constants_of_odd_widths() {
+    let (little, big) = ("e-i64:64-i128:128", "E-i64:64-i128:128");
+    let x86 = |c: &str| bytes(c, Arch::X86_64, little);
+    assert_eq!(x86("i13 -2047"), [0x01, 0x18]);
+    assert_eq!(x86("{ i3, i8 } { i3 -1, i8 -1 }"), [7, 0xff]);
+    assert_eq!(x86("i33 -1"), [0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0]);
+    assert_eq!(x86("i24 -2"), [0xfe, 0xff, 0xff, 0]);
+    assert_eq!(x86("i100 -1")[12..], [0x0f, 0, 0, 0]);
+    assert_eq!(x86("i132 -1")[15..18], [0xff, 0x0f, 0]);
+    let s390x = |c: &str| bytes(c, Arch::S390x, big);
+    assert_eq!(s390x("i13 -2047"), [0x18, 0x01]);
+    assert_eq!(s390x("i33 -1"), [1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0]);
+}

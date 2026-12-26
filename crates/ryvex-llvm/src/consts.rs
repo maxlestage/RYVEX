@@ -376,6 +376,17 @@ pub fn half_bits(c: &Const) -> Option<u16> {
     }
 }
 
+/// Clears the bits of the last byte that an integer of type `ty` does not
+/// have: LLVM writes them zero, and a load counts on it. `field` has the
+/// lowest byte first.
+fn clear_above(ty: &Ty, field: &mut [u8]) {
+    if let (Ty::Int(bits), Some(last)) = (ty, field.last_mut())
+        && bits % 8 != 0
+    {
+        *last &= (1 << (bits % 8)) - 1;
+    }
+}
+
 /// Writes constant `c` of type `ty` at `at` in `bytes`, the bytes of the
 /// object named `own`.
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +481,7 @@ pub fn write(
             for (i, b) in field.iter_mut().enumerate() {
                 *b = (word(words, i / 8) >> (i % 8 * 8)) as u8;
             }
+            clear_above(rty, field);
             if lay.order == ryvex_ir::ByteOrder::Big {
                 field.reverse();
             }
@@ -490,6 +502,7 @@ pub fn write(
             field.fill(if x < 0 { 0xff } else { 0 });
             let known = size.min(le.len());
             field[..known].copy_from_slice(&le[..known]);
+            clear_above(rty, field);
             if lay.order == ryvex_ir::ByteOrder::Big {
                 field.reverse();
             }
