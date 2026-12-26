@@ -2353,6 +2353,25 @@ define i32 @f(ptr %p, i32 %x, ptr %q, i16 %h) {
     calls("%a = atomicrmw uinc_wrap ptr %p, i32 1 seq_cst, align 4", "__ryvex_atomic_cas_4");
 }
 
+/// The hint of a loop that waits on ARM, and `nop`: nothing to do. Those
+/// that wait for an event or send one are refused.
+#[test]
+fn the_hints_of_arm() {
+    for (arch, name) in [(Arch::Armv7, "arm"), (Arch::Aarch64, "aarch64")] {
+        let import = |hint: u32| {
+            let text = format!(
+                "declare void @llvm.{name}.hint(i32)\ndefine void @f() {{\n  \
+                 call void @llvm.{name}.hint(i32 {hint})\n  ret void\n}}\n"
+            );
+            ryvex_llvm::import(&text, arch).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!((import(0), import(1)), (Ok(()), Ok(())), "{name}");
+        for hint in [2, 3, 4, 5] {
+            assert!(import(hint).unwrap_err().contains(&format!("llvm.{name}.hint")), "{name} {hint}");
+        }
+    }
+}
+
 /// The intrinsics of funnel shifts, extremes and comparisons on integers of
 /// two words, and the hint of a loop that waits, as rustc writes them.
 #[test]

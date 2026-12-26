@@ -254,6 +254,11 @@ impl Fx<'_, '_> {
             // The hint of a loop that waits (`std::hint::spin_loop` of Rust):
             // nothing to do, as for the one of inline assembly.
             "x86" if name == "llvm.x86.sse2.pause" => return Ok(vec![]),
+            // That of ARM is `yield` (1), and `nop` is 0. The others wait for
+            // an event or send one, which is something to do.
+            "arm" | "aarch64" if parts[1..] == ["hint"] && matches!(self.const_arg(a(0)?), Some(0 | 1)) => {
+                return Ok(vec![]);
+            }
             // The signs of the elements of a vector, as bits: what the hash
             // tables of C++ and Rust look at (`_mm_movemask_epi8`). clang
             // writes them so when it does not optimize, and as a comparison
