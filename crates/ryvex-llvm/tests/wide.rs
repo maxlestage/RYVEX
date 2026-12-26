@@ -199,6 +199,30 @@ define i32 @main() {
     assert_eq!(value(text), 1);
 }
 
+/// The smaller and the greater of each element, by one comparison for its
+/// two words.
+#[test]
+fn smallest_and_greatest_of_vectors_of_i128() {
+    // The first elements differ by their high words, the second ones by the
+    // low ones, and not the same way.
+    let (x, y) = ("<i128 -36893488147419103232, i128 7>", "<i128 5, i128 6>");
+    for (op, first, second) in [
+        ("smin", "-36893488147419103232", "6"),
+        ("smax", "5", "7"),
+        ("umin", "5", "6"),
+        ("umax", "-36893488147419103232", "7"),
+    ] {
+        let body = format!("  %r = call <2 x i128> @llvm.{op}.v2i128(<2 x i128> %x, <2 x i128> %y)\n");
+        let text = format!(
+            "define i32 @t(<2 x i128> %x, <2 x i128> %y) noinline {{\n{body}  \
+             %c = icmp eq <2 x i128> %r, <i128 {first}, i128 {second}>\n  %b = bitcast <2 x i1> %c to i2\n  \
+             %z = zext i2 %b to i32\n  ret i32 %z\n}}\n\
+             define i32 @main() {{\n  %r = call i32 @t(<2 x i128> {x}, <2 x i128> {y})\n  ret i32 %r\n}}\n"
+        );
+        assert_eq!(value(&text), 3, "{op}");
+    }
+}
+
 /// What a sum or a difference of two `i128` is when it is past a bound.
 #[test]
 fn saturated_sums_of_i128() {

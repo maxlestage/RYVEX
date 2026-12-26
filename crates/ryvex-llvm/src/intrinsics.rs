@@ -412,9 +412,10 @@ impl Fx<'_, '_> {
                     _ => "ult",
                 };
                 let c = self.icmp_op(cond, ty, x.clone(), y.clone())?;
-                // One comparison for the two words of an integer wider than
-                // 64 bits.
-                Ok((0..x.len()).map(|i| self.select(c[i.min(c.len() - 1)], x[i], y[i])).collect())
+                // One comparison for the words of an integer wider than 64
+                // bits, which each element of a vector may be.
+                let words = x.len() / c.len();
+                Ok((0..x.len()).map(|i| self.select(c[i / words], x[i], y[i])).collect())
             }
             "scmp" | "ucmp" => {
                 let x = self.arg(a(0)?)?;
