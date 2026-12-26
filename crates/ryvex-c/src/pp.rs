@@ -1641,6 +1641,24 @@ impl Preprocessor {
             if opts.opt == ryvex_opt::Level::O0 {
                 builtin.push_str("#define __NO_INLINE__ 1\n");
             }
+            // What programs use where `__GNUC__` is defined, without another
+            // test: the text of the compiler for a message, the ABI of C++
+            // GCC and clang have had since GCC 3.4, the alignment of
+            // `malloc`, and the conditions as outputs of inline assembly,
+            // where there is one.
+            let align = match opts.arch {
+                Arch::Armv7 | Arch::S390x => 8,
+                Arch::Aarch64 if opts.os == Os::Macos => 8,
+                _ => 16,
+            };
+            builtin.push_str(&format!(
+                "#define __VERSION__ \"{major}.{minor}.{patch} Compatible RYVEX {}\"\n\
+                 #define __GXX_ABI_VERSION 1002\n#define __BIGGEST_ALIGNMENT__ {align}\n",
+                env!("CARGO_PKG_VERSION")
+            ));
+            if matches!(opts.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) {
+                builtin.push_str("#define __GCC_ASM_FLAG_OUTPUTS__ 1\n");
+            }
         }
         // The `char8_t` of C23, atomic as another character.
         if opts.standard == crate::Standard::C23 {
@@ -3293,6 +3311,27 @@ mod tests {
         }
         assert_eq!(pp("#define D defined\n#define X Y Z\n#if D X && D(X)\nyes\n#endif").unwrap(), "yes");
         assert!(pp("#define D defined\n#if D(1)\n#endif").unwrap_err().contains("defined(NAME)"));
+    }
+
+    /// The macros of GNU C with [`Options::gnuc_version`], and none of them
+    /// without.
+    #[test]
+    fn the_macros_of_gnu_c() {
+        let names = "__GNUC__ __GNUC_MINOR__ __GNUC_PATCHLEVEL__ __GNUC_STDC_INLINE__ __GXX_ABI_VERSION \
+                     __GCC_ASM_FLAG_OUTPUTS__";
+        assert_eq!(pp(names).unwrap(), names);
+        let with = |target: Target, src: &str| {
+            let opts = Options { gnuc_version: Some([4, 2, 1]), ..Options::for_target(target, ryvex_opt::Level::O2) };
+            let mut p = Preprocessor::new(&opts);
+            spell(&p.run("t.c", None, src.into(), &opts).unwrap_or_else(|e| panic!("{}", e.message)))
+        };
+        let linux = |arch| Target::new(arch, Os::Linux);
+        assert_eq!(with(linux(Arch::X86_64), names), "4 2 1 1 1002 1");
+        assert_eq!(with(linux(Arch::Riscv64), "__GCC_ASM_FLAG_OUTPUTS__"), "__GCC_ASM_FLAG_OUTPUTS__");
+        for (arch, align) in [(Arch::X86_64, "16"), (Arch::I686, "16"), (Arch::Armv7, "8"), (Arch::S390x, "8")] {
+            assert_eq!(with(linux(arch), "__BIGGEST_ALIGNMENT__"), align);
+        }
+        assert!(with(linux(Arch::X86_64), "__VERSION__").starts_with("\"4.2.1 Compatible RYVEX "));
     }
 
     fn pp23(src: &str) -> std::result::Result<String, String> {
