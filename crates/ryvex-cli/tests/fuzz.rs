@@ -76,6 +76,23 @@ fn against_the_interpreter() {
     assert!(text.contains("3 programs, 0 skipped, 0 failing"), "{text}");
 }
 
+/// `--time` ends the run against the interpreter too, and the options that
+/// this mode does not have are refused, not left aside.
+#[test]
+fn the_time_of_a_run_against_the_interpreter() {
+    let seeds = ["fuzz", "--seeds", "0..1000000", "--batch", "2", "--target", "x86_64", "--levels", "2"];
+    let out = ryvex().args(seeds).args(["--time", "0"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let programs: u64 = text.split(' ').next().unwrap().parse().expect("the number of programs");
+    assert!(programs <= 2, "{text}");
+    for option in [&["--out", "there"][..], &["--budget", "3"], &["--no-import"], &["--file", "a.c"]] {
+        let out = ryvex().args(["fuzz", "--seeds", "0..1"]).args(option).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && text.contains("is for --against llvm"), "{option:?}: {text}");
+    }
+}
+
 /// Against LLVM: a few seeds, then one file, on x86-64.
 #[test]
 fn against_llvm() {

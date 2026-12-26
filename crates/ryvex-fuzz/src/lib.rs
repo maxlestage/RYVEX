@@ -263,6 +263,8 @@ pub struct Options {
     pub jobs: usize,
     /// How long an executable may run.
     pub limit: Duration,
+    /// No batch starts after this time.
+    pub time: Option<Duration>,
 }
 
 impl Options {
@@ -312,6 +314,7 @@ impl Options {
             reduce: var("RYVEX_FUZZ_REDUCE").is_none_or(|v| v != "0"),
             jobs: num("RYVEX_FUZZ_JOBS").map_or(jobs, |j| j.max(1) as usize),
             limit: Duration::from_secs(60),
+            time: None,
         }
     }
 
@@ -403,7 +406,7 @@ pub fn reduce_for(m: &Module, stage: Stage, limit: Duration) -> Module {
     reduce::reduce(m, fails, budget)
 }
 
-/// Checks the programs of `opts.seeds`.
+/// Checks the programs of `opts.seeds`, those the time leaves room for.
 pub fn fuzz(opts: &Options) -> Report {
     let mut report = Report::default();
     let stages = opts.stages();
@@ -422,7 +425,11 @@ pub fn fuzz(opts: &Options) -> Report {
     }
     let layout_index = |layout: DataLayout| layouts.iter().position(|&l| l == layout).expect("a layout of a stage");
     let seeds: Vec<u64> = opts.seeds.clone().collect();
+    let started = std::time::Instant::now();
     for chunk in seeds.chunks(opts.batch) {
+        if opts.time.is_some_and(|t| started.elapsed() > t) {
+            break;
+        }
         let mut batch: Vec<(u64, Module)> = vec![];
         for &seed in chunk {
             let m = generate(seed);

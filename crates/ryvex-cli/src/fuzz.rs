@@ -152,8 +152,15 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             Ok(if report.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         "interpreter" | "interp" => {
-            if file.is_some() {
-                return Err("--file is for --against llvm".into());
+            for (given, flag) in [
+                (file.is_some(), "--file"),
+                (out.is_some(), "--out"),
+                (budget.is_some(), "--budget"),
+                (!import, "--no-import"),
+            ] {
+                if given {
+                    return Err(format!("{flag} is for --against llvm"));
+                }
             }
             let range = range.unwrap_or(0..100);
             let mut opts = ryvex_fuzz::Options::from_env(range.end - range.start);
@@ -178,6 +185,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             }
             opts.batch = batch.unwrap_or(opts.batch);
             opts.jobs = jobs.unwrap_or(opts.jobs);
+            opts.time = time;
             opts.reduce = reduce;
             let report = ryvex_fuzz::fuzz(&opts);
             print!("{report}");
