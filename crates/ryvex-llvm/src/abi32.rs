@@ -13,7 +13,10 @@
 //!   `sret` flag of the IR), and gives back in eax. A function with variable
 //!   arguments reads them after its named parameters, as many as it was
 //!   given: `va_list` is a pointer that walks the words of the stack.
-//!   `inreg` (the `regparm` of GCC) is refused.
+//!   `inreg` (the `regparm` of GCC) is refused. An `i128` starts at a
+//!   multiple of 16, but not one that was in an aggregate. A result that
+//!   goes through memory is as a `sret` one; rustc returns an `f32` or an
+//!   `f64` as a vector of its bytes, in xmm0 ([`RetForm::LowXmm`]).
 //! - **RISC-V 32.** Integers in a0 to a7, floats in fa0 to fa7 then in the
 //!   integer registers left, then the stack, an `i64` or a `double` in two
 //!   registers (one and a word of the stack when only a7 is left), or at a
@@ -21,7 +24,8 @@
 //!   as its bits; one of 8 bytes aligned to 8 takes an even pair of
 //!   registers, after a value that fills an odd one. A function with
 //!   variable arguments receives the integer registers its named
-//!   parameters leave, then reads the stack.
+//!   parameters leave, then reads the stack. An `i128` goes by the address
+//!   of a copy.
 //! - **ARMv7.** Integers in r0 to r3, an `i64` in an even pair, never split,
 //!   then the stack in words of 4 bytes (8 at a multiple of 8 for an `i64`
 //!   or a `double`); a `float` in the lowest free of s0 to s15, a `double`
@@ -35,11 +39,13 @@
 //!   whole on the stack, the float registers closed then; `byval` as an
 //!   array of integers. The values are given to the backend in another
 //!   order, values the callee ignores in the holes, so that it puts each
-//!   where LLVM does. A function with variable arguments, and every call
+//!   where LLVM does. The first word of an `i128` is in an even register or
+//!   at a multiple of 8 of the stack, the others in the next places, which
+//!   may be registers and then the stack ([`Pass::FourWords`]). A function with variable arguments, and every call
 //!   of one, follows the base standard: no float register, a float as its
 //!   bits, an array element by element; such a function receives the core
 //!   registers its named parameters leave, then reads the stack. A
-//!   homogeneous aggregate of `float`s is returned in s0 to s3, which the
+//!   homogeneous aggregate of `float`s is returned in s0 to s15, which the
 //!   backend returns two by two as `double`s ([`RetForm::FloatPairs`]).
 //!
 //! On the three, `va_list` is a pointer, and a function with variable
@@ -51,7 +57,7 @@
 //! as a caller gives.
 
 use crate::Error;
-use crate::abi::{Abi, Pass, Placed, RetForm, bits_of, widened};
+use crate::abi::{Abi, Pass, Placed, RetForm, bits_of, by_address, low_xmm, widened};
 use crate::layout::{Layout, show};
 use crate::llvm::{ParamAttrs, Ty};
 use ryvex_ir::Type;
@@ -105,6 +111,12 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variable: bool, base: boo
     {
         return Ok(Pass::Widened { signed: attrs.signext, bits: *b, to });
     }
+    if let Some(size) = by_address(lay, ty) {
+        return Ok(Pass::Indirect { size });
+    }
+    if matches!(abi, Abi::AapcsVfp | Abi::AapcsSoftfp) && *lay.resolve(ty)? == Ty::Int(128) {
+        return Ok(Pass::FourWords);
+    }
     let leaves = lay.crossing(ty)?;
     let as_bits = match abi {
         Abi::Ilp32d => variable,
@@ -125,6 +137,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
     if *ty == Ty::Void {
         return Ok(None);
     }
+    if low_xmm(lay, ty)? {
+        return Ok(Some(RetForm::LowXmm));
+    }
     refused(lay, ty)?;
     if crate::abi::in_st0(lay, ty)? {
         return Ok(Some(RetForm::X87));
@@ -138,15 +153,19 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
     if lay.abi == Abi::I386 && *t == Ty::Half {
         return Ok(Some(RetForm::HalfXmm));
     }
-    if !matches!(lay.abi, Abi::AapcsVfp | Abi::AapcsSoftfp) {
+    if lay.abi == Abi::Ilp32d {
         return Ok(None);
     }
     let leaves = lay.crossing(t)?;
     if base {
         return Ok(leaves.iter().any(|l| l.ty.is_float()).then_some(RetForm::Bits));
     }
+    if lay.abi == Abi::I386 {
+        let after = leaves.iter().filter(|l| l.ty.is_float()).count() == 1 && !leaves[0].ty.is_float();
+        return Ok(after.then_some(RetForm::FloatFirst));
+    }
     let aggregate = matches!(t, Ty::Struct(..) | Ty::Array(..));
-    let floats = (2..=4).contains(&leaves.len()) && leaves.iter().all(|l| l.ty == Type::F32);
+    let floats = (2..=16).contains(&leaves.len()) && leaves.iter().all(|l| l.ty == Type::F32);
     Ok((aggregate && floats).then_some(RetForm::FloatPairs))
 }
 
@@ -165,7 +184,7 @@ pub fn place(
     variadic: bool,
 ) -> Result<Placed, Error> {
     match lay.abi {
-        Abi::I386 => Ok(place_i386(passes, variadic)),
+        Abi::I386 => place_i386(lay, types, passes, variadic),
         Abi::Ilp32d => place_ilp32d(lay, types, passes, named, variadic),
         _ => place_arm(lay, types, passes, base, variadic),
     }
@@ -176,16 +195,21 @@ fn i386_bytes(t: Type) -> u64 {
     if matches!(t, Type::I64 | Type::F64) { 8 } else { 4 }
 }
 
-fn place_i386(passes: &[Pass], variadic: bool) -> Placed {
+fn place_i386(lay: &Layout, types: &[&Ty], passes: &[Pass], variadic: bool) -> Result<Placed, Error> {
     let mut placed = Placed::default();
     let mut off = 0;
-    for pass in passes {
-        if let Pass::ByVal32 { align, .. } = pass {
-            while off % align != 0 {
-                placed.pads.push((placed.types.len(), Type::I32));
-                placed.types.push(Type::I32);
-                off += 4;
-            }
+    for (ty, pass) in types.iter().zip(passes) {
+        // An `i128` is aligned as its type is, but not one that was in an
+        // aggregate ([`crate::abi::parts`]).
+        let align = match pass {
+            Pass::ByVal32 { align, .. } => *align,
+            _ if *lay.resolve(ty)? == Ty::Int(128) => lay.align(ty)?,
+            _ => 4,
+        };
+        while off % align != 0 {
+            placed.pads.push((placed.types.len(), Type::I32));
+            placed.types.push(Type::I32);
+            off += 4;
         }
         for piece in pass.pieces() {
             placed.order.push(placed.types.len());
@@ -196,7 +220,7 @@ fn place_i386(passes: &[Pass], variadic: bool) -> Placed {
     if variadic {
         placed.va_start = off as i64;
     }
-    placed
+    Ok(placed)
 }
 
 /// Where the RISC-V 32 backend puts the values of a list, as ILP32D does
@@ -357,6 +381,15 @@ fn arm_locs(lay: &Layout, ty: &Ty, pass: &Pass, base: bool, at: &mut Arm) -> Res
     Ok(match pass {
         Pass::ByVal32 { size, align } => at.words(size.div_ceil(4) as u32, *align >= 8),
         Pass::Widened { .. } => vec![at.integer(Type::I32)],
+        // The first from an even register or a multiple of 8 of the stack,
+        // each of the others at the next place, a register while one is left.
+        Pass::FourWords => {
+            at.ncrn = at.ncrn.next_multiple_of(2).min(4);
+            if at.ncrn == 4 {
+                at.nsaa = at.nsaa.next_multiple_of(8);
+            }
+            (0..4).map(|_| at.integer(Type::I32)).collect()
+        }
         Pass::Bits(types) => types.iter().map(|&t| at.integer(bits_of(t))).collect(),
         Pass::Leaves(leaves) => {
             let t = lay.resolve(ty)?;

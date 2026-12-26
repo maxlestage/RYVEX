@@ -2676,7 +2676,9 @@ fn halves_that_are_refused() {
     }
     for (triple, arch) in [("i686-unknown-linux-gnu", Arch::I686), ("armv7-unknown-linux-gnueabihf", Arch::Armv7)] {
         assert_eq!(error(triple, arch, identity), "", "{triple}");
-        let e = error(triple, arch, "define void @f({ half, half } %x) {\n  ret void\n}");
+        // Each is an argument of its own; not so among results.
+        assert_eq!(error(triple, arch, "define void @f({ half, i32 } %x) {\n  ret void\n}"), "", "{triple}");
+        let e = error(triple, arch, "define { half, i32 } @f() {\n  ret { half, i32 } zeroinitializer\n}");
         assert!(e.contains("half"), "{triple}: {e:?}");
     }
     let x64 = "x86_64-unknown-linux-gnu";
@@ -2803,9 +2805,9 @@ fn vectors_wider_than_128_bits_in_memory() {
     assert_eq!(bytes(fields, Arch::Riscv64, "e-i64:64-i128:128").len(), 32);
 }
 
-/// Values that LLVM passes by their address or in other registers than
-/// RYVEX are refused between two modules, and taken within one; those both
-/// pass alike are taken.
+/// Values that LLVM passes in registers RYVEX does not know, or that its
+/// callers and its callees do not pass alike, are refused between two
+/// modules, and taken within one; the others are taken.
 #[test]
 fn values_passed_otherwise_than_llvm_are_refused() {
     use Arch::*;
@@ -2822,20 +2824,13 @@ fn values_passed_otherwise_than_llvm_are_refused() {
         )
     };
     let refused: &[(bool, &str, &[Arch])] = &[
-        (true, "{ i64, i128 }", &[Riscv64, Loongarch64, Mips64el, S390x, I686]),
-        (true, "{ i64, i64, i64 }", &[Riscv64, Loongarch64, Mips64el, I686]),
-        (true, "[3 x double]", &[Riscv64, Loongarch64, Mips64el, I686]),
-        (true, "{ i64, double, double }", &[Riscv64, Loongarch64]),
-        (true, "i192", &[Riscv64, Loongarch64, Mips64el, S390x, I686]),
-        (true, "i128", &[S390x, I686]),
-        (true, "[5 x i64]", &[Ppc64le]),
-        (true, "{ float, float }", &[Sparc64, I686]),
-        (true, "{ i32, float }", &[I686]),
-        (false, "i192", &[Riscv64, Loongarch64, S390x, Aarch64]),
-        (false, "i128", &[S390x, I686]),
-        (false, "{ i64, i128 }", &[Riscv64, Loongarch64, S390x, Aarch64, Sparc64]),
-        (false, "[2 x i32]", &[Aarch64, Ppc64le]),
-        (false, "{ float, float }", &[Ppc64le]),
+        (true, "{ double, double }", &[I686]),
+        (true, "{ float, float }", &[I686]),
+        (true, "{ float, i32, float }", &[I686, Armv7]),
+        (true, "i192", &[S390x]),
+        (false, "i192", &[Aarch64, S390x, Armv7]),
+        (false, "{ i64, i128 }", &[S390x, Riscv32]),
+        (false, "[3 x i16]", &[Ppc64le, Armv7]),
     ];
     for (of, ty, archs) in refused {
         for &arch in *archs {
@@ -2846,17 +2841,27 @@ fn values_passed_otherwise_than_llvm_are_refused() {
             ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name()));
         }
     }
-    let every = [X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, S390x, Sparc64, I686];
+    let every =
+        [I686, Armv7, S390x, Riscv32, X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, Mips64, Sparc64];
     let taken: &[(bool, &str, &[Arch])] = &[
         (true, "{ i32, i32 }", &every),
         (true, "{ i8, i64 }", &every),
-        (true, "i128", &[X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, Sparc64]),
-        (true, "{ i64, i64 }", &every[..8]),
-        (true, "{ double, double }", &every[..8]),
-        (true, "{ i64, i128 }", &[Aarch64, Ppc64le, Sparc64]),
-        (false, "i128", &[X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, Sparc64]),
+        (true, "{ i32, float }", &every),
+        (true, "i128", &every),
+        (true, "{ i64, i64 }", &every),
+        (true, "{ i64, i128 }", &every),
+        (true, "{ i64, i64, i64 }", &every),
+        (true, "[9 x i64]", &every),
+        (true, "[9 x double]", &every[..11]),
+        (true, "{ i64, double, double }", &every[1..]),
+        (true, "{ double, double }", &every[1..]),
+        (true, "{ float, float }", &every[1..]),
+        (false, "i128", &every),
+        (false, "i256", &[Riscv64, Loongarch64]),
+        (false, "{ i64, i128 }", &every[4..]),
         (false, "[2 x i64]", &every),
-        (false, "[4 x float]", &[Aarch64, Ppc64le, Riscv64]),
+        (false, "[2 x i32]", &[Aarch64, Riscv64, S390x, Armv7]),
+        (false, "[4 x float]", &every),
         (false, "{ i64, double }", &every),
     ];
     for (of, ty, archs) in taken {
@@ -2866,8 +2871,42 @@ fn values_passed_otherwise_than_llvm_are_refused() {
         }
     }
     let windows = ryvex_codegen::Target::new(X86_64, ryvex_codegen::Os::Windows);
-    assert!(ryvex_llvm::import_for(&result("{ double, double }", ""), windows).is_err());
-    for ty in ["{ float, float }", "<2 x double>", "<4 x double>"] {
+    for ty in ["{ double, double }", "{ float, float }", "<2 x double>", "<4 x double>"] {
         ryvex_llvm::import_for(&result(ty, ""), windows).unwrap();
+    }
+}
+
+/// The signatures of the values that LLVM passes by their address, or
+/// returns through memory that the caller gives: the same for a function of
+/// the module and for one it shares.
+#[test]
+fn values_through_memory_have_their_address_in_the_signature() {
+    use Arch::*;
+    use ryvex_ir::Type::{self, F64, I32, I64, Ptr};
+    let signature = |result: &str, arguments: &str, linkage: &str, arch| {
+        let text = format!(
+            "define {linkage} {result} @g({arguments}) {{\n  ret {result} zeroinitializer\n}}\n\
+             define ptr @f() {{\n  ret ptr @g\n}}\n"
+        );
+        let m = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name()));
+        let g = m.function("g").unwrap();
+        let results: Vec<Type> = g.ret.iter().chain(&g.extra_rets).copied().collect();
+        (results, g.params.clone(), g.sret)
+    };
+    type Case<'a> = (Arch, &'a str, &'a str, &'a [Type], &'a [Type], bool);
+    let cases: &[Case] = &[
+        (S390x, "i128", "i128 %x, i64 %y", &[], &[Ptr, Ptr, I64], false),
+        (Riscv64, "{ i64, i64, i64 }", "i192 %x, double %y", &[], &[Ptr, Ptr, F64], false),
+        (Riscv64, "{ i64, i64 }", "i128 %x", &[I64, I64], &[I64, I64], false),
+        (Aarch64, "[9 x i64]", "double %y", &[], &[Ptr, F64], true),
+        (X86_64, "{ i64, i64, i64, i64 }", "i32 %y", &[Ptr], &[Ptr, I32], false),
+        (I686, "i128", "i32 %y", &[Ptr], &[Ptr, I32], true),
+        (Riscv32, "i128", "i128 %x", &[], &[Ptr, Ptr], false),
+    ];
+    for &(arch, result, arguments, results, params, sret) in cases {
+        for linkage in ["", "internal"] {
+            let got = signature(result, arguments, linkage, arch);
+            assert_eq!(got, (results.to_vec(), params.to_vec(), sret), "{} {linkage} {result}", arch.name());
+        }
     }
 }

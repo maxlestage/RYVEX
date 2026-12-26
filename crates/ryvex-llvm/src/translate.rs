@@ -42,6 +42,10 @@ enum GepIndex<'t> {
 /// How a function is called in RYVEX.
 #[derive(Clone, Debug)]
 pub struct Sig {
+    /// The types of the values LLVM divides each parameter into
+    /// ([`abi::parts`]), first that of the address of a result returned
+    /// through memory (`demoted`), and how each value is passed.
+    pub parts: Vec<Vec<Ty>>,
     pub passes: Vec<Pass>,
     pub placed: Placed,
     pub ret: Option<Type>,
@@ -49,6 +53,9 @@ pub struct Sig {
     /// On x86-64 and MIPS64, a function with a `sret` parameter returns its
     /// address.
     pub sret_ret: bool,
+    /// The result goes through memory ([`abi::through_memory`]): its address
+    /// is the first parameter, as that of a `sret` result.
+    pub demoted: bool,
     /// How the result is brought to the form the convention gives it.
     pub ret_form: Option<RetForm>,
     /// On AArch64, the first parameter is `sret`: the IR flag of the
@@ -136,11 +143,13 @@ fn swift_signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     }
     let error = f.params.iter().any(|p| p.attrs.swifterror);
     Ok(Sig {
+        parts: f.params.iter().map(|p| vec![p.ty.clone()]).collect(),
         passes,
         placed,
         ret: Some(Type::Ptr),
         extra: swift_results(lay, &f.ret)?,
         sret_ret: false,
+        demoted: false,
         ret_form: None,
         sret,
         swift: Some(error),
@@ -186,6 +195,9 @@ pub struct ModCx<'m> {
     /// The functions that fill an array with a value, by their names
     /// ([`fill_function`]).
     pub fills: std::cell::RefCell<std::collections::BTreeMap<String, Function>>,
+    /// The functions on `i128` the module needs, where it takes none of a
+    /// library ([`Fx::wide_helper`]).
+    pub wide_helpers: std::cell::RefCell<Vec<ryvex_codegen::int128::Helper>>,
     /// The functions of [`ryvex_codegen::half`] the module calls.
     pub halves: std::cell::RefCell<std::collections::BTreeSet<ryvex_codegen::half::Helper>>,
     /// Windows: the variables of other libraries (`dllimport`), whose
@@ -377,22 +389,29 @@ fn check_ymm(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Err
 }
 
 /// The refusal of a value RYVEX and LLVM do not pass alike
-/// ([`abi::split_vectors`], [`abi::unlike_llvm`]); `inreg` is that of the
-/// result.
+/// ([`abi::split_vectors`], [`abi::unlike_llvm`]). `types` are those of the
+/// [`abi::parts`] of the arguments.
 fn check_shared<'t>(
     lay: &Layout,
     name: &str,
     types: impl Iterator<Item = &'t Ty>,
     result: &'t Ty,
-    inreg: bool,
+    base: bool,
 ) -> Result<(), Error> {
     for (ty, what) in types.map(|t| (t, "an argument")).chain([(result, "a result")]) {
         let of = what == "a result";
-        if *ty != Ty::Void && (abi::split_vectors(lay, ty, of)? || abi::unlike_llvm(lay, ty, of, inreg)?) {
+        if *ty != Ty::Void && (abi::split_vectors(lay, ty, of)? || abi::unlike_llvm(lay, ty, of, base)?) {
             return err(format!("{name}: {what} of type {} shared with another module is not supported", show(ty)));
         }
     }
     Ok(())
+}
+
+/// What the caller of a function gives before its arguments when its result
+/// goes through memory: the address of it, as that of a `sret` result.
+fn result_address(ty: &Ty) -> llvm::Param {
+    let attrs = ParamAttrs { sret: Some(ty.clone()), ..ParamAttrs::default() };
+    llvm::Param { name: None, ty: Ty::Ptr, attrs }
 }
 
 fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
@@ -416,21 +435,30 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     // Windows on ARM64 passes every argument of a function with variable
     // arguments as a variable one.
     let variable = (f.varargs && abi == Abi::WinA64).then_some(false);
-    for p in &f.params {
-        passes.push(abi::pass(lay, &p.ty, &p.attrs, variable)?);
+    let demoted = abi::through_memory(lay, &f.ret, false)?;
+    let address = demoted.then(|| result_address(&f.ret));
+    let mut parts = vec![];
+    for p in address.iter().chain(&f.params) {
+        let of = abi::parts(lay, &p.ty, false)?;
+        for ty in &of {
+            passes.push(abi::pass(lay, ty, &p.attrs, variable)?);
+        }
+        parts.push(of);
     }
-    abi::halves(&mut passes, f.params.len())?;
-    let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
+    let named = passes.len();
+    abi::halves(&mut passes, named)?;
+    let types: Vec<&Ty> = parts.iter().flatten().collect();
     if !f.is_declaration() && !is_ours(f) {
-        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, f.ret_attrs.inreg)?;
+        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, false)?;
     }
     abi::settle_sysv(lay, &types, &mut passes, false)?;
-    let settled = abi::settle(lay, &types, &mut passes, f.params.first().is_some_and(|p| p.attrs.sret.is_some()))?;
+    let first = address.iter().chain(&f.params).next().map(|p| &p.attrs);
+    let settled = abi::settle(lay, &types, &mut passes, first.is_some_and(|a| a.sret.is_some()))?;
     abi::align(lay, &types, &mut passes, types.len())?;
     for pass in &passes {
         pieces.extend(pass.pieces());
     }
-    let sret = sret_first(abi, f.params.first().map(|p| &p.attrs), &pieces);
+    let sret = sret_first(abi, first, &pieces);
     let defined = f.varargs && !f.is_declaration();
     if defined && abi == Abi::Elfv2 && pieces.iter().any(|p| p.joined) {
         return err("a variadic function with a structure of floats among its named parameters (PowerPC64)");
@@ -443,28 +471,51 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     if defined && !placed.va_words.is_empty() && pieces.iter().any(|p| p.stack) {
         return err("a variadic function with a `byval` parameter on the stack and integer registers left (RISC-V)");
     }
-    let sret_ret = abi.returns_sret() && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
-    let ret_form = abi::ret_form(lay, &f.ret, &f.ret_attrs)?;
-    let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret, ret_form)? };
-    Ok(Sig { passes, placed, ret, extra, sret_ret, ret_form, sret, swift: None, settled })
+    let ret_form = if demoted { None } else { abi::ret_form(lay, &f.ret, &f.ret_attrs)? };
+    let (sret_ret, ret, extra) = signature_results(lay, f, demoted, ret_form)?;
+    Ok(Sig { parts, passes, placed, ret, extra, sret_ret, demoted, ret_form, sret, swift: None, settled })
+}
+
+/// The results of a function: whether it returns the address of its result,
+/// the first and the others.
+fn signature_results(
+    lay: &Layout,
+    f: &llvm::Function,
+    demoted: bool,
+    form: Option<RetForm>,
+) -> Result<(bool, Option<Type>, Vec<Type>), Error> {
+    let sret = demoted || f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
+    if sret && lay.abi.returns_sret() {
+        return Ok((true, Some(Type::Ptr), vec![]));
+    }
+    let (ret, extra) = if demoted { (None, vec![]) } else { abi::results(lay, &f.ret, form)? };
+    Ok((false, ret, extra))
 }
 
 /// [`signature`] on the targets of 32 bits: see [`crate::abi32`].
 fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
     let base = abi.arm_base(f.varargs);
-    let passes =
-        f.params.iter().map(|p| abi32::pass(lay, &p.ty, &p.attrs, false, base)).collect::<Result<Vec<_>, _>>()?;
-    let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
+    let demoted = abi::through_memory(lay, &f.ret, base)?;
+    let address = demoted.then(|| result_address(&f.ret));
+    let (mut parts, mut passes) = (vec![], vec![]);
+    for p in address.iter().chain(&f.params) {
+        let of = abi::parts(lay, &p.ty, base)?;
+        for ty in &of {
+            passes.push(abi32::pass(lay, ty, &p.attrs, false, base)?);
+        }
+        parts.push(of);
+    }
+    let types: Vec<&Ty> = parts.iter().flatten().collect();
     if !f.is_declaration() && !is_ours(f) {
-        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, f.ret_attrs.inreg)?;
+        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, base)?;
     }
     let placed = abi32::place(lay, &types, &passes, types.len(), base, f.varargs && !f.is_declaration())?;
-    let sret = abi == Abi::I386 && f.params.first().is_some_and(|p| p.attrs.sret.is_some());
-    let sret_ret = abi.returns_sret() && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
-    let ret_form = abi32::ret_form(lay, &f.ret, &f.ret_attrs, base)?;
-    let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret, ret_form)? };
-    Ok(Sig { passes, placed, ret, extra, sret_ret, ret_form, sret, swift: None, settled: abi::Settled::default() })
+    let sret = abi == Abi::I386 && (demoted || f.params.first().is_some_and(|p| p.attrs.sret.is_some()));
+    let ret_form = if demoted { None } else { abi32::ret_form(lay, &f.ret, &f.ret_attrs, base)? };
+    let (sret_ret, ret, extra) = signature_results(lay, f, demoted, ret_form)?;
+    let settled = abi::Settled::default();
+    Ok(Sig { parts, passes, placed, ret, extra, sret_ret, demoted, ret_form, sret, swift: None, settled })
 }
 
 /// What the translation of a module gives: see [`crate::Imported`].
@@ -592,6 +643,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         dynamic_allocas: Default::default(),
         fills: Default::default(),
         halves: Default::default(),
+        wide_helpers: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
@@ -738,6 +790,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if !swift {
         leave_definitions_of_others(m, &mut out);
     }
+    let helper_name = crate::intrinsics::helper_name;
+    out.functions.extend(cx.wide_helpers.take().into_iter().map(|h| h.function(&helper_name(h), helper_name)));
     out.functions.extend(cx.halves.take().into_iter().map(|h| h.function(false)));
     out.functions.extend(cx.accesses.take().into_values().map(crate::memory::Access::function));
     out.functions.extend(cx.fills.take().into_values());
@@ -1109,6 +1163,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// Pointers known as another pointer plus a constant.
     offs: HashMap<Value, (Value, i64)>,
     sret: Option<Value>,
+    /// Where the function writes its result, when it goes through memory
+    /// ([`Sig::demoted`]).
+    demoted: Option<Value>,
     /// The form the convention gives the result of the function.
     ret_form: Option<RetForm>,
     va: Option<VaArea>,
@@ -1172,6 +1229,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         vphis: vec![],
         offs: HashMap::new(),
         sret: None,
+        demoted: None,
         ret_form: None,
         va: None,
         swift_error: None,
@@ -1778,96 +1836,24 @@ impl<'a, 'm> Fx<'a, 'm> {
         // The second half of the doubleword of a pair, for the parameter
         // after it.
         let mut joined = None;
-        for (p, pass) in lf.params.iter().zip(&sig.passes) {
-            let n = pass.pieces().len();
-            let mut mine: Vec<Value> = sig.placed.order[k..k + n].iter().map(|&i| params[i]).collect();
-            k += n;
-            // Where it goes was chosen; the words before an aligned value
-            // hold nothing.
-            let mut pass = pass;
-            while let Pass::Stack(inner) | Pass::Padded(inner) = pass {
-                if matches!(pass, Pass::Padded(_)) {
-                    mine.remove(0);
-                }
-                pass = inner;
+        let mut parts = &sig.parts[..];
+        let mut passes = sig.passes.iter();
+        if sig.demoted {
+            let address = params[sig.placed.order[0]];
+            self.demoted = Some(address);
+            self.sret = sig.sret_ret.then_some(address);
+            parts = &parts[1..];
+            passes.next();
+            k = 1;
+        }
+        for (p, of) in lf.params.iter().zip(parts) {
+            let mut vals = vec![];
+            for (ty, pass) in of.iter().zip(passes.by_ref()) {
+                let n = pass.pieces().len();
+                let mine: Vec<Value> = sig.placed.order[k..k + n].iter().map(|&i| params[i]).collect();
+                k += n;
+                vals.extend(self.received(pass, ty, mine, &mut joined)?);
             }
-            let vals = match pass {
-                Pass::Leaves(_) => self.wire_back(&p.ty, mine)?,
-                // A `half`.
-                Pass::FloatAsInt(Type::I16) => vec![self.resize(mine[0], Type::I16)],
-                Pass::Widened { bits, .. } => {
-                    let v = self.resize(mine[0], container(*bits));
-                    vec![self.canon(v, *bits)]
-                }
-                Pass::ByVal { size, align, .. } => {
-                    let s = self.slot(size.next_multiple_of(8), (*align).max(8))?;
-                    for (j, &w) in mine.iter().enumerate() {
-                        self.store(w, s, 8 * j as i64);
-                    }
-                    vec![s]
-                }
-                // The copy is the callee's to change.
-                Pass::Copy { .. } => mine,
-                Pass::Upper { bits } => {
-                    let v = self.bin_k(BinOp::LShr, mine[0], 64 - *bits as u64);
-                    vec![self.resize(v, container(*bits))]
-                }
-                Pass::Pair { first, second, .. } => {
-                    let (hi, lo) = self.unpair(mine[0], *first, *second);
-                    joined = lo;
-                    vec![hi]
-                }
-                Pass::Joined => vec![joined.take().expect("the first half before")],
-                Pass::Half(_) => unreachable!("paired"),
-                Pass::Words { size, .. } => {
-                    let s = self.slot(size.next_multiple_of(8), 8)?;
-                    for (j, &w) in mine.iter().enumerate() {
-                        self.store(w, s, 8 * j as i64);
-                    }
-                    self.load_value(&p.ty, s)?
-                }
-                // A named float of a function with variable arguments of
-                // Windows on ARM64.
-                Pass::FloatAsInt(t) => {
-                    let bits = if *t == Type::F32 { self.resize(mine[0], Type::I32) } else { mine[0] };
-                    vec![self.cast(CastOp::Bitcast, bits, *t)]
-                }
-                Pass::Slot { .. } => unreachable!("only variadic arguments"),
-                Pass::Padded(_) | Pass::Stack(_) => unreachable!("taken off above"),
-                Pass::ByVal32 { size, align } => {
-                    let s = self.slot(size.next_multiple_of(4), *align)?;
-                    for (j, &w) in mine.iter().enumerate() {
-                        self.store(w, s, 4 * j as i64);
-                    }
-                    vec![s]
-                }
-                Pass::Bits(types) => {
-                    let mut vals = vec![];
-                    for (&v, &t) in mine.iter().zip(types) {
-                        vals.push(if t.is_float() { self.cast(CastOp::Bitcast, v, t) } else { v });
-                    }
-                    self.halves_received(&p.ty, vals)?
-                }
-                Pass::FloatPair => self.sse_elements(&p.ty, mine[0])?,
-                Pass::PairOnStack => {
-                    let low = self.unpack(mine[0])[0];
-                    self.sse_elements(&p.ty, low)?
-                }
-                Pass::Whole(_) => self.unpack(mine[0]),
-                Pass::Neon(members) => self.neon_elements(members, &mine),
-                // The caller's copy of each 16 bytes, gathered in one.
-                Pass::Vector { parts } => match mine[..] {
-                    [one] => self.load_value(&p.ty, one)?,
-                    _ => {
-                        let s = self.slot(16 * parts, 16)?;
-                        for (j, &part) in mine.iter().enumerate() {
-                            let to = self.ptr_add_k(s, 16 * j as i64);
-                            self.copy_inline(to, part, 16, false, [0, 0]);
-                        }
-                        self.load_value(&p.ty, s)?
-                    }
-                },
-            };
             if p.attrs.sret.is_some() && sig.sret_ret {
                 self.sret = Some(vals[0]);
             }
@@ -2100,6 +2086,114 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok(())
     }
 
+    /// The values of a parameter of type `ty`, one of [`abi::parts`], passed
+    /// as `pass`, from the parameters of the RYVEX function that hold it.
+    /// `joined` is the second half of the doubleword of a pair, for the
+    /// parameter after it.
+    fn received(
+        &mut self,
+        mut pass: &Pass,
+        ty: &Ty,
+        mut mine: Vec<Value>,
+        joined: &mut Option<Value>,
+    ) -> Result<Vec<Value>, Error> {
+        // Where it goes was chosen; the words before an aligned value
+        // hold nothing.
+        while let Pass::Stack(inner) | Pass::Padded(inner) = pass {
+            if matches!(pass, Pass::Padded(_)) {
+                mine.remove(0);
+            }
+            pass = inner;
+        }
+        Ok(match pass {
+            Pass::Leaves(_) => self.wire_back(ty, mine)?,
+            // A `half`.
+            Pass::FloatAsInt(Type::I16) => vec![self.resize(mine[0], Type::I16)],
+            Pass::Widened { bits, .. } => {
+                let v = self.resize(mine[0], container(*bits));
+                vec![self.canon(v, *bits)]
+            }
+            Pass::ByVal { size, align, .. } => {
+                let s = self.slot(size.next_multiple_of(8), (*align).max(8))?;
+                for (j, &w) in mine.iter().enumerate() {
+                    self.store(w, s, 8 * j as i64);
+                }
+                vec![s]
+            }
+            // The copy is the callee's to change.
+            Pass::Copy { .. } => mine,
+            Pass::Upper { bits } => {
+                let v = self.bin_k(BinOp::LShr, mine[0], 64 - *bits as u64);
+                vec![self.resize(v, container(*bits))]
+            }
+            Pass::Pair { first, second, .. } => {
+                let (hi, lo) = self.unpair(mine[0], *first, *second);
+                *joined = lo;
+                vec![hi]
+            }
+            Pass::Joined => vec![joined.take().expect("the first half before")],
+            Pass::Half(_) => unreachable!("paired"),
+            Pass::Words { size, .. } => {
+                let s = self.slot(size.next_multiple_of(8), 8)?;
+                for (j, &w) in mine.iter().enumerate() {
+                    self.store(w, s, 8 * j as i64);
+                }
+                self.load_value(ty, s)?
+            }
+            // A named float of a function with variable arguments of
+            // Windows on ARM64.
+            Pass::FloatAsInt(t) => {
+                let bits = if *t == Type::F32 { self.resize(mine[0], Type::I32) } else { mine[0] };
+                vec![self.cast(CastOp::Bitcast, bits, *t)]
+            }
+            Pass::Slot { .. } => unreachable!("only variadic arguments"),
+            Pass::Padded(_) | Pass::Stack(_) => unreachable!("taken off above"),
+            Pass::ByVal32 { size, align } => {
+                let s = self.slot(size.next_multiple_of(4), *align)?;
+                for (j, &w) in mine.iter().enumerate() {
+                    self.store(w, s, 4 * j as i64);
+                }
+                vec![s]
+            }
+            Pass::Bits(types) => {
+                let mut vals = vec![];
+                for (&v, &t) in mine.iter().zip(types) {
+                    vals.push(if t.is_float() { self.cast(CastOp::Bitcast, v, t) } else { v });
+                }
+                self.halves_received(ty, vals)?
+            }
+            Pass::FloatPair => self.sse_elements(ty, mine[0])?,
+            Pass::PairOnStack => {
+                let low = self.unpack(mine[0])[0];
+                self.sse_elements(ty, low)?
+            }
+            Pass::Whole(_) => self.unpack(mine[0]),
+            Pass::Indirect { .. } => self.load_value(ty, mine[0])?,
+            Pass::FourWords => {
+                let mut vals = vec![];
+                for half in mine.chunks(2) {
+                    let [lo, hi] = [half[0], half[1]].map(|w| self.resize(w, Type::I64));
+                    let hi = self.bin_k(BinOp::Shl, hi, 32);
+                    vals.push(self.bin(BinOp::Or, lo, hi));
+                }
+                vals
+            }
+            Pass::Neon(members) => self.neon_elements(members, &mine),
+            // The caller's copy of each 16 bytes, gathered in one.
+            Pass::Vector { parts } => match mine[..] {
+                [one] => self.load_value(ty, one)?,
+                _ => {
+                    let s = self.slot(16 * parts, 16)?;
+                    for (j, &part) in mine.iter().enumerate() {
+                        let to = self.ptr_add_k(s, 16 * j as i64);
+                        self.copy_inline(to, part, 16, false, [0, 0]);
+                    }
+                    self.load_value(ty, s)?
+                }
+            },
+        })
+    }
+
     /// Keeps the arguments of a variadic function where `va_start` finds
     /// them: those of the registers it received, and the address of those
     /// on the stack ([`Inst::StackArgs`]), as many as its caller gave.
@@ -2309,6 +2403,11 @@ impl<'a, 'm> Fx<'a, 'm> {
             llvm::Term::Ret(None) => Term::Ret(self.sret),
             llvm::Term::Ret(Some(v)) => {
                 let vals = self.typed(v)?;
+                if let Some(address) = self.demoted {
+                    self.store_value(&v.ty, vals, address)?;
+                    self.f.blocks[self.cur.index()].term = Term::Ret(self.sret);
+                    return Ok(());
+                }
                 let vals = self.wired(&v.ty, vals)?;
                 let vals = match self.ret_form {
                     Some(RetForm::X87) => {
@@ -3554,8 +3653,22 @@ impl<'a, 'm> Fx<'a, 'm> {
         // Apple Silicon: the backend puts the variable arguments of a call
         // by name to a function of another module on the stack itself.
         let mut told = matches!((&target, direct), (Err(_), Some(f)) if f.is_declaration() && f.varargs);
+        // The address of a result that goes through memory comes first.
+        let demoted = abi::through_memory(self.lay(), ret, base)?;
+        let mut types: Vec<Ty> = vec![];
         let mut passes = vec![];
         let mut first_attrs = None;
+        if demoted {
+            let address = result_address(ret);
+            types.push(address.ty);
+            passes.push(Pass::Leaves(self.leaves(&Ty::Ptr)?));
+            first_attrs = Some(address.attrs);
+        }
+        // For each argument, how many values LLVM divides it into; how many
+        // are not among the variable ones; the attributes of each.
+        let mut counts = vec![];
+        let mut fixed = passes.len();
+        let mut all_attrs = vec![ParamAttrs::default(); passes.len()];
         for (i, a) in args.iter().enumerate() {
             let attrs = match direct {
                 Some(f) if i < f.params.len() => {
@@ -3577,16 +3690,25 @@ impl<'a, 'm> Fx<'a, 'm> {
                 _ => a.attrs.clone(),
             };
             let variable = i >= nfixed || (variadic && abi == Abi::WinA64);
-            passes.push(if abi.words32() {
-                abi32::pass(self.lay(), &a.ty, &attrs, i >= nfixed, base)?
-            } else {
-                abi::pass(self.lay(), &a.ty, &attrs, variable.then_some(told))?
-            });
-            if i == 0 {
+            let of = abi::parts(self.lay(), &a.ty, base)?;
+            for ty in &of {
+                passes.push(if abi.words32() {
+                    abi32::pass(self.lay(), ty, &attrs, i >= nfixed, base)?
+                } else {
+                    abi::pass(self.lay(), ty, &attrs, variable.then_some(told))?
+                });
+                all_attrs.push(attrs.clone());
+            }
+            if i < nfixed {
+                fixed = passes.len();
+            }
+            counts.push(of.len());
+            types.extend(of);
+            if first_attrs.is_none() {
                 first_attrs = Some(attrs);
             }
         }
-        let types: Vec<&Ty> = args.iter().map(|a| &a.ty).collect();
+        let types: Vec<&Ty> = types.iter().collect();
         let sret_arg = first_attrs.as_ref().is_some_and(|a| a.sret.is_some());
         // The backend counts the named arguments from the first: not when
         // one of them is kept out of the registers left, which dummy
@@ -3596,26 +3718,44 @@ impl<'a, 'm> Fx<'a, 'm> {
             abi::settle(self.lay(), &types, &mut trial, sret_arg)?;
             if trial.iter().any(|p| matches!(p, Pass::Stack(_))) {
                 told = false;
-                for (a, pass) in args.iter().zip(&mut passes).skip(nfixed) {
-                    *pass = abi::pass(self.lay(), &a.ty, &a.attrs, Some(false))?;
+                for ((ty, attrs), pass) in types.iter().zip(&all_attrs).zip(&mut passes).skip(fixed) {
+                    *pass = abi::pass(self.lay(), ty, attrs, Some(false))?;
                 }
             }
         }
-        abi::halves(&mut passes, nfixed)?;
+        abi::halves(&mut passes, fixed)?;
         let ours = known.is_some_and(is_ours);
         if !ours {
-            check_shared(self.lay(), "a call", types.iter().copied(), ret, ret_attrs.inreg)?;
+            check_shared(self.lay(), "a call", types.iter().copied(), ret, base)?;
         }
         abi::settle_sysv(self.lay(), &types, &mut passes, !ours)?;
         abi::settle(self.lay(), &types, &mut passes, sret_arg)?;
-        abi::align(self.lay(), &types, &mut passes, nfixed)?;
+        abi::align(self.lay(), &types, &mut passes, fixed)?;
         let mut pieces = vec![];
         let mut values = vec![];
         let mut named = 0;
         // The first half of the doubleword of a pair, until the second.
         let mut half: Option<(Type, Value)> = None;
-        for (i, (a, pass)) in args.iter().zip(&passes).enumerate() {
-            let vs = self.operand(&a.ty, &a.value)?;
+        // The values of the arguments, one list for each of `types`.
+        let mut given = vec![];
+        let result = match demoted {
+            true => {
+                let (size, align) = (self.lay().size(ret)?, self.lay().align(ret)?);
+                let to = self.slot(size, align.max(8))?;
+                given.push(vec![to]);
+                Some(to)
+            }
+            false => None,
+        };
+        for (a, &count) in args.iter().zip(&counts) {
+            let mut vs = self.operand(&a.ty, &a.value)?.into_iter();
+            let first = given.len();
+            for ty in &types[first..first + count] {
+                let n = if count == 1 { vs.len() } else { self.leaves(ty)?.len() };
+                given.push(vs.by_ref().take(n).collect());
+            }
+        }
+        for (i, ((ty, vs), pass)) in types.iter().zip(given).zip(&passes).enumerate() {
             match pass {
                 Pass::Pair { image, second: Some(_), .. } => half = Some((*image, vs[0])),
                 Pass::Pair { image, second: None, .. } => values.push(self.doubleword(*image, vs[0], None)),
@@ -3623,10 +3763,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                     let (image, hi) = half.take().expect("the first half before");
                     values.push(self.doubleword(image, hi, Some(vs[0])));
                 }
-                _ => values.extend(self.lower_arg(pass, &a.ty, vs)?),
+                _ => values.extend(self.lower_arg(pass, ty, vs)?),
             }
             pieces.extend(pass.pieces());
-            if i < nfixed {
+            if i < fixed {
                 named = pieces.len();
             }
         }
@@ -3639,7 +3779,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.cx.variadic.borrow_mut().insert(name, named - sret as usize);
         }
         let placed = match abi.words32() {
-            true => abi32::place(self.lay(), &types, &passes, nfixed, base, false)?,
+            true => abi32::place(self.lay(), &types, &passes, fixed, base, false)?,
             false => {
                 abi::check_packed(abi, &pieces)?;
                 abi::place(abi, &pieces, false, sret)
@@ -3653,7 +3793,8 @@ impl<'a, 'm> Fx<'a, 'm> {
             call_args[i] = Some(self.zero(t));
         }
         let call_args: Vec<Value> = call_args.into_iter().map(|v| v.expect("every argument placed")).collect();
-        let sret_ret = abi.returns_sret() && *ret == Ty::Void && args.iter().any(|a| a.attrs.sret.is_some());
+        let sret_ret =
+            abi.returns_sret() && (demoted || *ret == Ty::Void && args.iter().any(|a| a.attrs.sret.is_some()));
         let form = {
             let d = direct.map(|f| &f.ret_attrs);
             let attrs = ParamAttrs {
@@ -3663,11 +3804,16 @@ impl<'a, 'm> Fx<'a, 'm> {
                 ..ParamAttrs::default()
             };
             match abi.words32() {
+                _ if demoted => None,
                 true => abi32::ret_form(self.lay(), ret, &attrs, base)?,
                 false => abi::ret_form(self.lay(), ret, &attrs)?,
             }
         };
-        let (rt, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(self.lay(), ret, form)? };
+        let (rt, extra) = match demoted {
+            _ if sret_ret => (Some(Type::Ptr), vec![]),
+            true => (None, vec![]),
+            false => abi::results(self.lay(), ret, form)?,
+        };
         // A direct call to a function of the module passes what it takes.
         let target = match target {
             Err(name) => match direct.and_then(|f| self.cx.sigs.get(f.name.as_str())) {
@@ -3711,6 +3857,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.f.blocks[self.cur.index()].term = Term::Invoke(next, landing);
             self.cur = next;
         }
+        if let Some(from) = result {
+            return self.load_value(ret, from);
+        }
         if form == Some(RetForm::X87) {
             return self.x87_result();
         }
@@ -3744,12 +3893,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
-            RetForm::Packed => {
+            RetForm::Packed { inreg } => {
                 let mut out = vec![];
-                for (image, places) in abi::packed(self.lay(), ty)? {
+                for (image, places) in abi::packed(self.lay(), ty, inreg)? {
                     out.push(match places[..] {
                         [a, b] => self.doubleword(image, vals[a], Some(vals[b])),
-                        [a] if self.ty(vals[a]).bits() == 32 => self.doubleword(image, vals[a], None),
+                        [a] if self.ty(vals[a]).bits() < image.bits() => self.doubleword(image, vals[a], None),
                         [a] => vals[a],
                         _ => unreachable!("a doubleword of one or two values"),
                     });
@@ -3790,6 +3939,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                     .collect()
             }
             RetForm::HalfXmm => vec![self.iconst(Type::I32, 0), vals[0]],
+            RetForm::LowXmm => vec![self.iconst(Type::I32, 0), self.sse_register(&vals)],
+            RetForm::Separate => {
+                let mut out = vals;
+                out.insert(1, self.fconst(Type::F64, 0.0));
+                out
+            }
+            RetForm::FloatFirst => {
+                let mut out = vals;
+                let float = out.iter().position(|&v| self.ty(v).is_float()).expect("a float");
+                out[..=float].rotate_right(1);
+                out
+            }
             RetForm::Xmm { parts } => {
                 let leaves = self.leaves(ty)?;
                 let mut out = vec![];
@@ -3872,18 +4033,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
-            RetForm::Packed => {
+            RetForm::Packed { inreg } => {
                 let leaves = self.leaves(ty)?;
                 let mut out = vec![None; leaves.len()];
                 let wire: Vec<Type> = self.lay().wire(&leaves).into_iter().map(|i| leaves[i].ty).collect();
-                for ((_, places), &w) in abi::packed(self.lay(), ty)?.iter().zip(&vals) {
+                for ((image, places), &w) in abi::packed(self.lay(), ty, inreg)?.iter().zip(&vals) {
                     match places[..] {
                         [a, b] => {
                             let (hi, lo) = self.unpair(w, wire[a], Some(wire[b]));
                             out[a] = Some(hi);
                             out[b] = lo;
                         }
-                        [a] if wire[a].bits() == 32 => out[a] = Some(self.unpair(w, wire[a], None).0),
+                        [a] if wire[a].bits() < image.bits() => out[a] = Some(self.unpair(w, wire[a], None).0),
                         [a] => out[a] = Some(w),
                         _ => unreachable!("a doubleword of one or two values"),
                     }
@@ -3922,6 +4083,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 out
             }
             RetForm::HalfXmm => vec![vals[1]],
+            RetForm::LowXmm => self.sse_elements(ty, vals[1])?,
+            RetForm::Separate => {
+                let mut out = vals;
+                out.remove(1);
+                out
+            }
+            RetForm::FloatFirst => {
+                let mut out = vals;
+                let float = self.leaves(ty)?.iter().position(|l| l.ty.is_float()).expect("a float");
+                out[..=float].rotate_left(1);
+                out
+            }
             RetForm::Xmm { .. } => {
                 let mut out = vec![];
                 for l in self.leaves(ty)? {
@@ -4135,6 +4308,19 @@ impl<'a, 'm> Fx<'a, 'm> {
                 vec![self.pack(Type::Vector(Lane::F64), &[low, zero])]
             }
             Pass::Whole(t) => vec![self.pack(*t, &vs)],
+            Pass::Indirect { size } => {
+                let copy = self.slot(*size, 16)?;
+                self.store_value(ty, vs, copy)?;
+                vec![copy]
+            }
+            Pass::FourWords => {
+                let mut words = vec![];
+                for v in vs {
+                    let high = self.bin_k(BinOp::LShr, v, 32);
+                    words.extend([v, high].map(|w| self.resize(w, Type::I32)));
+                }
+                words
+            }
             Pass::Neon(members) => self.neon_registers(members, &vs),
             Pass::Vector { parts } => {
                 let copy = self.slot(16 * parts, 16)?;

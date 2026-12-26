@@ -23,8 +23,22 @@ use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Late, Sc, native};
 use ryvex_codegen::Arch;
-use ryvex_codegen::int128::{self, Pair};
+use ryvex_codegen::int128::{self, Helper, Pair};
 use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
+
+/// The name of a function on `i128` the module adds, local to it.
+pub(crate) fn helper_name(helper: Helper) -> String {
+    format!(
+        "__ryvex_i128_{}",
+        match helper {
+            Helper::UDivMod => "udivmod",
+            Helper::SDivMod => "sdivmod",
+            Helper::ToF64 => "to_f64",
+            Helper::ToF32 => "to_f32",
+            Helper::FromF64 => "from_f64",
+        }
+    )
+}
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
@@ -1316,6 +1330,12 @@ impl Fx<'_, '_> {
                     "urem" => "__umodti3",
                     _ => "__modti3",
                 };
+                if self.wide_helpers() {
+                    let helper = if op.starts_with('u') { Helper::UDivMod } else { Helper::SDivMod };
+                    let rem = self.iconst(Type::I32, op.ends_with("rem") as u64);
+                    let args = vec![al, ah, bl, bh, rem];
+                    return Ok(self.wide_helper(helper, args, Type::I64));
+                }
                 let mut args = vec![];
                 self.wide_arg(al, ah, &mut args)?;
                 self.wide_arg(bl, bh, &mut args)?;
@@ -1325,18 +1345,28 @@ impl Fx<'_, '_> {
         })
     }
 
-    /// Refuses a function of the compiler's library on `i128` where the
-    /// program has none: on Windows (x86-64 and ARM64) it is linked with
-    /// `msvcrt.dll` alone, and on x86-64 the library of clang takes and
-    /// returns its `i128`s in another way there (through addresses, and in
-    /// xmm0).
-    fn wide_library(&self, f: &str) -> Result<(), Error> {
-        if self.cx.abi.windows() {
-            return err(format!(
-                "this operation on i128 calls @{f} of a compiler's library, which a Windows program does not have"
-            ));
+    /// Whether the divisions of `i128` and its conversions from and to floats
+    /// are functions the module adds ([`Helper`]), not those of the library
+    /// of a compiler: on Windows, where a program is linked with `msvcrt.dll`
+    /// alone, and on the targets of 32 bits, whose library in C has none.
+    fn wide_helpers(&self) -> bool {
+        self.cx.abi.windows() || self.cx.abi.words32()
+    }
+
+    /// Calls such a function, whose first result has the type `ret`.
+    fn wide_helper(&mut self, helper: Helper, args: Vec<Value>, ret: Type) -> Vec<Value> {
+        let mut added = self.cx.wide_helpers.borrow_mut();
+        for h in std::iter::once(&helper).chain(helper.calls()) {
+            if !added.contains(h) {
+                added.push(*h);
+            }
         }
-        Ok(())
+        drop(added);
+        let first = self.push(Inst::Call(helper_name(helper), args, false), Some(ret));
+        match ret {
+            Type::I64 => vec![first, self.push(Inst::Result(first, 1), Some(Type::I64))],
+            _ => vec![first],
+        }
     }
 
     /// An `i128` among the arguments of a function of the compiler's
@@ -1361,7 +1391,6 @@ impl Fx<'_, '_> {
     /// its two words, the low one first. They come back in two registers,
     /// or where the address given before the arguments says (s390x).
     fn wide_call(&mut self, f: &str, mut args: Vec<Value>) -> Result<Vec<Value>, Error> {
-        self.wide_library(f)?;
         Ok(match (self.cx.abi, self.lay().order) {
             (Abi::S390x, _) => {
                 let to = self.slot(16, 8)?;
@@ -1424,14 +1453,23 @@ impl Fx<'_, '_> {
                     ("uitofp", Type::F32) => "__floatuntisf",
                     _ => "__floatuntidf",
                 };
-                self.wide_library(f)?;
                 let (lo, hi) = Self::pair(&v)?;
+                if self.wide_helpers() {
+                    let helper = if t == Type::F32 { Helper::ToF32 } else { Helper::ToF64 };
+                    let unsigned = self.iconst(Type::I32, (op == "uitofp") as u64);
+                    return Ok(self.wide_helper(helper, vec![lo, hi, unsigned], t));
+                }
                 let mut args = vec![];
                 self.wide_arg(lo, hi, &mut args)?;
                 Ok(vec![self.push(Inst::Call(f.into(), args, false), Some(t))])
             }
             ("fptosi" | "fptoui", false, true) => {
                 let t = self.ty(v[0]);
+                if self.wide_helpers() {
+                    let x = if t == Type::F32 { self.cast(CastOp::FExt, v[0], Type::F64) } else { v[0] };
+                    let unsigned = self.iconst(Type::I32, (op == "fptoui") as u64);
+                    return Ok(self.wide_helper(Helper::FromF64, vec![x, unsigned], Type::I64));
+                }
                 let f = match (op, t) {
                     ("fptosi", Type::F32) => "__fixsfti",
                     ("fptosi", _) => "__fixdfti",

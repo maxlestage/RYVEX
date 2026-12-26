@@ -15,6 +15,19 @@
 //! first, then dummy parameters filling the registers left, then the words of
 //! the stack in order.
 //!
+//! The values that no front-end of C writes follow what LLVM does, the same
+//! way for every function and every call, so that those of a module, those
+//! of another and a pointer to either agree:
+//!
+//! - an aggregate is its scalars, each passed as an argument of its own
+//!   ([`parts`]), but for the types a convention keeps together;
+//! - a result of more parts than the convention has registers goes through
+//!   memory, whose address the caller gives first ([`through_memory`]);
+//! - an integer too wide for two registers goes by its address on RISC-V,
+//!   LoongArch and s390x ([`by_address`]);
+//! - what LLVM does otherwise, or not the same way in a caller and in a
+//!   callee, is refused between two modules ([`unlike_llvm`]).
+//!
 //! What each convention adds ([`Abi`]):
 //!
 //! - x86-64 System V and AArch64 pass a vector of 16 bytes (`<4 x
@@ -295,6 +308,13 @@ pub enum Pass {
     /// AArch64: a vector of 8 bytes in a `d` register, or the vectors of a
     /// homogeneous aggregate in vector registers in a row (see [`neon`]).
     Neon(Vec<Neon>),
+    /// An integer too wide for the registers a convention gives one, by the
+    /// address of a copy of its `size` bytes that the caller makes (see
+    /// [`by_address`]).
+    Indirect { size: u64 },
+    /// ARMv7: an `i128` as its four words, each with a place of its own
+    /// after the first (see [`crate::abi32`]).
+    FourWords,
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -345,8 +365,117 @@ impl Pass {
             Pass::Vector { parts } => vec![Piece::new(Type::Ptr, false); *parts as usize],
             Pass::Whole(t) => vec![Piece::new(*t, false)],
             Pass::Neon(members) => members.iter().map(|m| Piece::new(m.ty(), false)).collect(),
+            Pass::Indirect { .. } => vec![Piece::new(Type::Ptr, false)],
+            Pass::FourWords => vec![Piece::new(Type::I32, false); 4],
         }
     }
+}
+
+/// The values LLVM divides an argument or a parameter of type `ty` into, in
+/// the order of their leaves: each is passed as an argument of its own type
+/// would be, with the attributes of the whole. Rust's own convention writes
+/// such aggregates (a pair of two scalars), and so do the front-ends that
+/// have another one than that of C.
+///
+/// Only a type that LLVM keeps together, in registers in a row or whole on
+/// the stack, is one value here, and a type that is not an aggregate:
+///
+/// - on AArch64 and PowerPC64, an array, not a structure; on AArch64 one of
+///   words, of floats of one type or of vectors, since one of smaller
+///   integers has no registers of its size and is divided;
+/// - on ARMv7, for a function whose floats are in float registers, an array
+///   of integers and a homogeneous aggregate of floats (`base`: the function
+///   follows the base standard).
+pub fn parts(lay: &Layout, ty: &Ty, base: bool) -> Result<Vec<Ty>, Error> {
+    let mut out = vec![];
+    if kept_together(lay, ty, base)? {
+        out.push(ty.clone());
+        return Ok(out);
+    }
+    match lay.resolve(ty)? {
+        Ty::Struct(fields, _) => {
+            for f in fields {
+                add_values(lay, f, &mut out)?;
+            }
+        }
+        Ty::Array(n, e) => {
+            for _ in 0..*n {
+                add_values(lay, e, &mut out)?;
+            }
+        }
+        _ => out.push(ty.clone()),
+    }
+    Ok(out)
+}
+
+/// The scalars and the vectors of a value, in order.
+fn add_values(lay: &Layout, ty: &Ty, out: &mut Vec<Ty>) -> Result<(), Error> {
+    if out.len() > crate::layout::MAX_LEAVES {
+        return Err(Error::new(0, "an argument of too many scalars"));
+    }
+    match lay.resolve(ty)? {
+        Ty::Struct(fields, _) => fields.iter().try_for_each(|f| add_values(lay, f, out)),
+        Ty::Array(n, e) => (0..*n).try_for_each(|_| add_values(lay, e, out)),
+        t => {
+            // An integer of several words alone and one of an aggregate have
+            // other places on some targets, so the second stays in an
+            // aggregate here. LLVM aligns an `i128` alone on 16 bytes of the
+            // stack on i686 and x86-64, where it does not divide it between
+            // a register and the stack. Where one alone goes by its address,
+            // LLVM as a caller and LLVM as a callee do not agree on one of
+            // an aggregate, which `unlike_llvm` refuses.
+            let inside = matches!(lay.abi, Abi::I386 | Abi::SysV) && *t == Ty::Int(128) || by_address(lay, t).is_some();
+            out.push(if inside { Ty::Struct(vec![t.clone()], false) } else { t.clone() });
+            Ok(())
+        }
+    }
+}
+
+/// Whether LLVM keeps the values of an aggregate together: see [`parts`].
+fn kept_together(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> {
+    let resolved = lay.resolve(ty)?;
+    let array = matches!(resolved, Ty::Array(..));
+    if !array && !matches!(resolved, Ty::Struct(..)) {
+        return Ok(true);
+    }
+    match lay.abi {
+        Abi::Elfv2 => Ok(array),
+        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 if array => {
+            let mut all = vec![];
+            add_values(lay, ty, &mut all)?;
+            // A `ptr` is a word like another.
+            let kind = |t: &Ty| if *t == Ty::Ptr { Ty::Int(64) } else { t.clone() };
+            let Some(first) = all.first().map(kind) else { return Ok(false) };
+            Ok(!matches!(first, Ty::Int(b) if b < 64) && all.iter().all(|t| kind(t) == first))
+        }
+        Abi::AapcsVfp if !base => {
+            if let Ty::Array(_, e) = resolved
+                && matches!(lay.resolve(e)?, Ty::Int(_))
+            {
+                return Ok(true);
+            }
+            let leaves = lay.crossing(ty)?;
+            let first = leaves.first().map(|l| l.ty);
+            Ok(leaves.len() <= 4 && first.is_some_and(Type::is_float) && leaves.iter().all(|l| Some(l.ty) == first))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The bytes of an integer that LLVM passes by the address of a copy: one of
+/// more than two registers on RISC-V and LoongArch, an `i128` on s390x.
+/// Those whose bits do not fill their words are refused by [`unlike_llvm`],
+/// and so are the wider ones of s390x, whose copy has another size on the
+/// processors with registers of vectors.
+pub fn by_address(lay: &Layout, ty: &Ty) -> Option<u64> {
+    let Ok(Ty::Int(bits)) = lay.resolve(ty) else { return None };
+    let wide = match lay.abi {
+        Abi::Lp64d | Abi::La64 => *bits > 128,
+        Abi::Ilp32d => *bits > 64,
+        Abi::S390x => *bits == 128,
+        _ => false,
+    };
+    (wide && bits.is_multiple_of(64)).then(|| u64::from(bits / 8))
 }
 
 /// x86-64 System V: the `<2 x float>` in a value of type `ty`, the offset
@@ -667,6 +796,9 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         if let Some(to) = widened(abi, *b, attrs) {
             return Ok(Pass::Widened { signed: attrs.signext, bits: *b, to });
         }
+        if let Some(size) = by_address(lay, ty) {
+            return Ok(Pass::Indirect { size });
+        }
     }
     if !float_pairs(lay, ty)?.is_empty() {
         if matches!(ty, Ty::Vector(..)) {
@@ -963,11 +1095,20 @@ pub fn split_vectors(lay: &Layout, ty: &Ty, result: bool) -> Result<bool, Error>
         return Ok(false);
     }
     let ty = lay.resolve(ty)?;
-    if xmm_parts(lay, ty)?.is_some() {
+    if xmm_parts(lay, ty)?.is_some() || result && low_xmm(lay, ty)? {
         return Ok(false);
     }
     // An argument that is an aggregate with a small vector is taken apart.
     has_vector(lay, ty, result || matches!(ty, Ty::Vector(..)))
+}
+
+/// Whether a result is in the low half of xmm0 on i686: a vector of 4 or 8
+/// bytes, as which rustc returns an `f32` or an `f64` of its own convention.
+pub fn low_xmm(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+    Ok(match lay.resolve(ty)? {
+        Ty::Vector(4 | 8, e) if lay.abi == Abi::I386 => *lay.resolve(e)? == Ty::Int(8),
+        _ => false,
+    })
 }
 
 /// Whether a type is or has a vector; on x86-64 not one of one element, nor
@@ -994,27 +1135,29 @@ fn has_vector(lay: &Layout, ty: &Ty, small: bool) -> Result<bool, Error> {
 struct Scalar {
     float: bool,
     bits: u64,
-    offset: u64,
 }
 
 /// The scalars of a value, in order; those of a vector are its elements.
-fn add_scalars(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<Scalar>) -> Result<(), Error> {
-    let mut one = |float, bits| out.push(Scalar { float, bits, offset: base });
+fn add_scalars(lay: &Layout, ty: &Ty, out: &mut Vec<Scalar>) -> Result<(), Error> {
+    if out.len() > crate::layout::MAX_LEAVES {
+        return Err(Error::new(0, "a value of too many scalars"));
+    }
+    let mut one = |float, bits| out.push(Scalar { float, bits });
     match lay.resolve(ty)? {
         Ty::Int(b) => one(false, u64::from(*b)),
         Ty::Ptr => one(false, 8 * lay.ptr_bytes),
         Ty::Half | Ty::BFloat => one(true, 16),
         Ty::Float => one(true, 32),
         Ty::Double => one(true, 64),
+        Ty::X86Fp80 => one(true, 80),
         Ty::Array(n, e) | Ty::Vector(n, e) => {
-            let size = lay.size(e)?;
-            for i in 0..*n {
-                add_scalars(lay, e, base + i * size, out)?;
+            for _ in 0..*n {
+                add_scalars(lay, e, out)?;
             }
         }
-        Ty::Struct(fields, packed) => {
-            for (f, at) in fields.iter().zip(lay.offsets(fields, *packed)?.0) {
-                add_scalars(lay, f, base + at, out)?;
+        Ty::Struct(fields, _) => {
+            for f in fields {
+                add_scalars(lay, f, out)?;
             }
         }
         _ => {}
@@ -1022,66 +1165,149 @@ fn add_scalars(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<Scalar>) -> Resul
     Ok(())
 }
 
+/// Whether LLVM returns a value of a type through memory: it has more parts
+/// than the registers the convention gives to results. The caller gives the
+/// address where they go before the other arguments, as that of a `sret`
+/// result, and each scalar is there at its offset in the type.
+///
+/// What a result has, for each convention, integers and floats: three and
+/// four on x86-64 (the last two floats in st0 and st1), three words and two
+/// floats on i686, eight and eight on AArch64, two of any kind on RISC-V and
+/// LoongArch, two of 64 bits or four narrower ones and two floats on MIPS64,
+/// four and eight on PowerPC64, four and four on s390x, where any `i128` is
+/// in memory, the first six positions for integers and sixteen for floats on
+/// SPARC64, four words and the sixteen `s` registers on ARMv7, or four words
+/// in all in a function that follows the base standard (`base`).
+///
+/// No front-end returns so what the convention of C has in a structure,
+/// which is a `sret` parameter in the IR: these are the results of Rust's own
+/// convention and of the languages that write several results as an
+/// aggregate.
+pub fn through_memory(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> {
+    // Those with a vector are for `split_vectors` to say.
+    if *ty == Ty::Void || has_vector(lay, ty, false)? {
+        return Ok(false);
+    }
+    let mut all = vec![];
+    add_scalars(lay, ty, &mut all)?;
+    let floats = all.iter().filter(|s| s.float).count();
+    let word = 8 * lay.ptr_bytes;
+    let words_of = |s: &Scalar| if s.float { 0 } else { s.bits.div_ceil(word) as usize };
+    let words: usize = all.iter().map(words_of).sum();
+    // The registers of these on x86 are those of no other float.
+    if matches!(lay.abi, Abi::SysV | Abi::Win64 | Abi::I386) && all.iter().any(|s| s.float && matches!(s.bits, 16 | 80))
+    {
+        return Ok(false);
+    }
+    Ok(match lay.abi {
+        Abi::SysV | Abi::Win64 => words > 3 || floats > 4,
+        Abi::I386 => words > 3 || floats > 2,
+        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => words > 8 || floats > 8,
+        Abi::Lp64d | Abi::La64 | Abi::Ilp32d => words + floats > 2,
+        Abi::N64 => {
+            let mut taken = 0;
+            let short = all.iter().filter(|s| !s.float).any(|s| {
+                taken += words_of(s);
+                taken > if s.bits <= 32 { 4 } else { 2 }
+            });
+            short || floats > 2
+        }
+        Abi::Elfv2 => words > 4 || floats > 8,
+        // An integer of another width above 64 bits is there or not by the
+        // processor: refused.
+        Abi::S390x if all.iter().any(|s| !s.float && s.bits > 64 && s.bits != 128) => false,
+        Abi::S390x => all.iter().any(|s| !s.float && s.bits == 128) || words > 4 || floats > 4,
+        Abi::V9 => {
+            // The bytes of the results before each, a `float` taking four.
+            let mut at = 0usize;
+            all.iter().any(|s| {
+                if s.float && s.bits == 32 {
+                    at += 4;
+                    return at > 128;
+                }
+                at = at.next_multiple_of(8) + if s.float { 8 } else { 8 * words_of(s) };
+                at > if s.float { 128 } else { 48 }
+            })
+        }
+        Abi::AapcsVfp if !base => {
+            let singles = all.iter().filter(|s| s.float && s.bits < 64).count();
+            words > 4 || singles + 2 * (floats - singles) > 16
+        }
+        Abi::AapcsVfp | Abi::AapcsSoftfp => {
+            let bits: usize = all.iter().filter(|s| s.float).map(|s| s.bits.div_ceil(32) as usize).sum();
+            words + bits > 4
+        }
+    })
+}
+
 /// Whether LLVM passes a value of a type without a vector otherwise than
-/// RYVEX does, by its address or in other places: with a function of another
-/// module they would not meet.
+/// RYVEX does: with a function of another module they would not meet. The
+/// arguments are one of [`parts`]; a result that goes through memory
+/// ([`through_memory`]) is as LLVM's.
 ///
-/// A front-end that follows the convention of C writes none of these, but
-/// for a result of Rust's own convention, a pair of two scalars.
+/// A front-end that follows the convention of C writes none of these.
 ///
-/// - Results: LLVM returns through memory those that have more parts than
-///   the registers it gives to results, two of any kind on RISC-V and
-///   LoongArch, two integers and two floats on MIPS64, four integers on
-///   PowerPC64 and s390x, three on i686, where the floats are in st0 and
-///   st1. RYVEX goes on in the next registers.
-/// - An integer wider than two words, and any one wider than a word on
-///   s390x, is passed by its address on RISC-V, LoongArch and s390x.
-/// - One wider than a word in an aggregate starts at an even register, or
-///   not, as it does alone; and so do the words of a wider one on AArch64.
-/// - An array of small integers is not divided between the registers and the
-///   stack on AArch64 and PowerPC64, where each takes its size.
-pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, inreg: bool) -> Result<bool, Error> {
+/// - Results: two floats on i686 are in st0 and st1, more than two on x86-64
+///   in xmm0, xmm1, st0 and st1; on ARMv7 a `float` takes the free half of
+///   the register of another, which RYVEX does for floats alone, and in a
+///   function that follows the base standard (`base`) a `double` starts at an
+///   even register.
+/// - An integer whose bits do not fill its words has any bits above them, on
+///   the targets where it goes by its address or in words that are not two;
+///   an integer of more than two words starts at an even register on
+///   AArch64.
+/// - An array of `i128` is kept together on AArch64, and one of small integers
+///   shares registers on PowerPC64 and ARMv7.
+pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bool, Error> {
     let abi = lay.abi;
-    let resolved = lay.resolve(ty)?;
     // Those are for `split_vectors` to say.
     if has_vector(lay, ty, false)? {
         return Ok(false);
     }
+    let resolved = lay.resolve(ty)?;
     let mut all = vec![];
-    if lay.size(ty)? <= 256 {
-        add_scalars(lay, ty, 0, &mut all)?;
-    }
+    add_scalars(lay, ty, &mut all)?;
     let floats = all.iter().filter(|s| s.float).count();
-    let word = 8 * lay.ptr_bytes;
-    let words: u64 = all.iter().filter(|s| !s.float).map(|s| s.bits.div_ceil(word)).sum();
-    let widest = all.iter().filter(|s| !s.float).map(|s| s.bits).max().unwrap_or(0);
-    let of = |bits: u64| all.iter().filter(|s| s.float && s.bits == bits).count();
     if result {
+        if through_memory(lay, ty, base)? {
+            return Ok(false);
+        }
+        let singles = all.iter().filter(|s| s.float && s.bits == 32).count();
         return Ok(match abi {
-            Abi::Lp64d | Abi::La64 => words + floats as u64 > 2,
-            Abi::N64 => words > 2 || floats > 2,
-            Abi::S390x => widest > 64 || words > 4 || floats > 4,
-            Abi::Elfv2 => words > 4,
-            Abi::V9 => !inreg && of(32) > 1,
-            Abi::I386 => words > 3 || floats > 1 || floats == 1 && !all[0].float,
-            Abi::Win64 => of(64) > 1,
+            Abi::I386 => floats > 1,
+            Abi::S390x => all.iter().any(|s| s.bits > 64),
+            Abi::AapcsVfp if !base => singles > 1 && singles < all.len(),
+            Abi::AapcsVfp | Abi::AapcsSoftfp => {
+                let mut words = 0;
+                all.iter().any(|s| {
+                    let odd = s.float && s.bits == 64 && words % 2 == 1;
+                    words += s.bits.div_ceil(32);
+                    odd
+                })
+            }
             _ => false,
         });
     }
-    let aggregate = matches!(resolved, Ty::Struct(..) | Ty::Array(..));
-    let wide_inside = all.iter().any(|s| aggregate && !s.float && s.bits > 64 && s.offset > 0);
-    let small_array =
-        matches!(resolved, Ty::Array(n, e) if *n > 1 && matches!(lay.resolve(e), Ok(Ty::Int(b)) if *b < 64));
+    let element = match resolved {
+        Ty::Array(n, e) if *n > 1 => match lay.resolve(e)? {
+            Ty::Int(b) => Some(*b),
+            _ => None,
+        },
+        _ => None,
+    };
+    let bits = if let Ty::Int(b) = resolved { *b } else { 0 };
     Ok(match abi {
-        Abi::Lp64d | Abi::La64 => widest > 128 || wide_inside,
-        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => widest > 128 || aggregate && widest > 64 || small_array,
-        Abi::S390x => widest > 64,
-        Abi::Elfv2 => {
-            let second = |s: &Scalar| s.float && s.bits == 32 && s.offset % 8 == 4;
-            small_array || matches!(resolved, Ty::Struct(..)) && all.iter().any(second)
+        Abi::Lp64d | Abi::La64 => by_address(lay, ty).is_none() && all.iter().any(|s| s.bits > 128),
+        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => {
+            bits > 128 || all.len() > 1 && all.iter().any(|s| !s.float && s.bits > 64)
         }
-        Abi::V9 => wide_inside,
-        Abi::I386 => !aggregate && matches!(widest, 97..=128),
+        Abi::S390x | Abi::Ilp32d => by_address(lay, ty).is_none() && all.iter().any(|s| !s.float && s.bits > 64),
+        Abi::Elfv2 => {
+            let words = |s: &Scalar| s.float || s.bits == 64;
+            matches!(resolved, Ty::Array(..)) && all.len() > 1 && element != Some(128) && !all.iter().all(words)
+        }
+        Abi::I386 => matches!(bits, 97..=127) || bits == 128 && lay.align(ty)? != 16,
+        Abi::AapcsVfp | Abi::AapcsSoftfp => bits > 64 && bits != 128 || element.is_some_and(|b| !matches!(b, 32 | 64)),
         _ => false,
     })
 }
@@ -1366,13 +1592,14 @@ pub enum RetForm {
     /// The integers narrower than a doubleword among the results (`inreg`,
     /// big-endian MIPS) are in the upper bits of theirs.
     Upper,
-    /// The results of 32 bits (`inreg`, SPARC64) share doublewords, as
-    /// among the parameters: see [`packed`].
-    Packed,
+    /// The results of 32 bits on SPARC64 share doublewords: those of a
+    /// structure of C (`inreg`), as among the parameters, else the `float`s
+    /// alone: see [`packed`].
+    Packed { inreg: bool },
     /// ARMv7, a function with variable arguments: the floats among the
     /// results are the integers of their bits, in r0 and r1.
     Bits,
-    /// ARMv7: a homogeneous aggregate of `float`s, in s0 to s3, which the
+    /// ARMv7: a homogeneous aggregate of `float`s, in s0 to s15, which the
     /// backend returns two by two as the `double` of their bits (s0 and s1
     /// are d0), the last one alone as a `float`.
     FloatPairs,
@@ -1382,6 +1609,17 @@ pub enum RetForm {
     FloatVectors,
     /// i686: a `half`, in the low half of xmm0.
     HalfXmm,
+    /// i686: a vector of 4 or 8 bytes in the low half of xmm0, as the `f64`
+    /// of its bits (see [`low_xmm`]).
+    LowXmm,
+    /// Windows on x86-64: results that begin with two `double`s, each in a
+    /// register of its own, xmm0 and xmm1. Two `f64` first are the halves of
+    /// xmm0 for the backend (see [`RetForm::Xmm`]), so a zero is between
+    /// them.
+    Separate,
+    /// i686: a float after an integer, in st0, where the backend puts a
+    /// float that is the first result.
+    FloatFirst,
     /// Windows on x86-64: a vector, whole in xmm0 (16 bytes at most), or
     /// in xmm0 and xmm1 (32 bytes): see [`xmm_parts`]. The results are the
     /// `f64` of the bits of its quadwords, two for each register, the low
@@ -1490,7 +1728,13 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     }
     if attrs.inreg && abi == Abi::V9 {
         let halves = lay.leaves(ty)?.iter().any(|l| is_half(l.ty));
-        return Ok(halves.then_some(RetForm::Packed));
+        return Ok(halves.then_some(RetForm::Packed { inreg: true }));
+    }
+    if abi == Abi::V9 && lay.leaves(ty)?.iter().filter(|l| l.ty == Type::F32).count() > 1 {
+        return Ok(Some(RetForm::Packed { inreg: false }));
+    }
+    if abi == Abi::Win64 && matches!(&lay.leaves(ty)?[..], [a, b, ..] if a.ty == Type::F64 && b.ty == Type::F64) {
+        return Ok(Some(RetForm::Separate));
     }
     if attrs.inreg && abi == Abi::N64 && lay.order == ByteOrder::Big {
         let narrow = lay.leaves(ty)?.iter().any(|l| l.ty.is_int() && l.ty != Type::Ptr && l.bits < 64);
@@ -1539,6 +1783,9 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     if form == Some(RetForm::HalfXmm) {
         return Ok((Some(Type::I32), vec![Type::F32]));
     }
+    if form == Some(RetForm::LowXmm) {
+        return Ok((Some(Type::I32), vec![Type::F64]));
+    }
     if form == Some(RetForm::Bits) {
         let mut types = leaves.iter().map(|l| bits_of(l.ty));
         let first = types.next();
@@ -1560,12 +1807,24 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     }
     let ints = leaves.iter().filter(|l| !l.ty.is_float()).count();
     let floats = leaves.len() - ints;
-    let max = if lay.arch == Arch::X86_64 { 2 } else { 8 };
-    if ints > max || floats > max {
+    // Those of x86-64 and i686 past them are in st0 and st1.
+    let (most_ints, most_floats) = match lay.abi {
+        Abi::SysV | Abi::Win64 => (3, 2),
+        Abi::AapcsVfp => (8, 16),
+        _ => (8, 8),
+    };
+    if ints > most_ints || floats > most_floats {
         return Err(Error::new(0, "a result of more scalars than result registers".to_string()));
     }
-    if form == Some(RetForm::Packed) {
-        let mut types = packed(lay, ty)?.into_iter().map(|(t, _)| t);
+    if form == Some(RetForm::Separate) {
+        return Ok((Some(Type::F64), std::iter::once(Type::F64).chain(leaves[1..].iter().map(|l| l.ty)).collect()));
+    }
+    if form == Some(RetForm::FloatFirst) {
+        let (float, ints): (Vec<&Leaf>, Vec<&Leaf>) = leaves.iter().partition(|l| l.ty.is_float());
+        return Ok((Some(float[0].ty), ints.iter().map(|l| l.ty).collect()));
+    }
+    if let Some(RetForm::Packed { inreg }) = form {
+        let mut types = packed(lay, ty, inreg)?.into_iter().map(|(t, _)| t);
         let first = types.next();
         return Ok((first, types.collect()));
     }
@@ -1580,10 +1839,26 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
 /// ([`RetForm::Packed`]): for each, its type and the places of its leaves
 /// in the order of [`Layout::wire`]. Two leaves of 32 bits in one
 /// doubleword are one value, as [`halves`] pairs parameters.
-pub fn packed(lay: &Layout, ty: &Ty) -> Result<Vec<(Type, Vec<usize>)>, Error> {
+///
+/// Those of an `inreg` result are where they are in memory. In any other,
+/// each value takes the next doubleword, but for a `float`, which takes the
+/// next 4 bytes: `{ float, float }` is in f0 and f1.
+pub fn packed(lay: &Layout, ty: &Ty, inreg: bool) -> Result<Vec<(Type, Vec<usize>)>, Error> {
     let leaves = lay.leaves(ty)?;
     let wire: Vec<Leaf> = lay.wire(&leaves).into_iter().map(|i| leaves[i]).collect();
     let mut out: Vec<(Type, Vec<usize>)> = vec![];
+    if !inreg {
+        for (place, l) in wire.iter().enumerate() {
+            match out.last_mut() {
+                Some((t @ Type::F32, places)) if l.ty == Type::F32 => {
+                    *t = Type::F64;
+                    places.push(place);
+                }
+                _ => out.push((l.ty, vec![place])),
+            }
+        }
+        return Ok(out);
+    }
     for (place, l) in wire.iter().enumerate() {
         if !is_half(l.ty) {
             out.push((l.ty, vec![place]));

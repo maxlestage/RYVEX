@@ -911,7 +911,7 @@ define void @caller(ptr %s, double %d, float %f) {
 fn what_is_refused_says_why() {
     // Division of an `i128`, and its conversions to floats, are functions
     // of a compiler's library, which a program linked with msvcrt.dll does
-    // not have.
+    // not have: the module has its own.
     let division = "
 target triple = \"aarch64-pc-windows-msvc\"
 define i64 @third(ptr %x) {
@@ -921,8 +921,7 @@ define i64 @third(ptr %x) {
   ret i64 %r
 }
 ";
-    let e = imported(division, false).expect_err("__divti3");
-    assert!(e.contains("calls @__divti3 of a compiler's library, which a Windows program does not have"), "{e}");
+    assert!(imported(division, false).unwrap().function("__ryvex_i128_sdivmod").is_some());
     let float = "
 target triple = \"aarch64-pc-windows-msvc\"
 define double @wide(i128 %x) {
@@ -930,8 +929,7 @@ define double @wide(i128 %x) {
   ret double %f
 }
 ";
-    let e = imported(float, false).expect_err("__floattidf");
-    assert!(e.contains("calls @__floattidf of a compiler's library"), "{e}");
+    assert!(imported(float, false).unwrap().function("__ryvex_i128_to_f64").is_some());
     // An `i128` alone is in two registers, as clang passes it.
     let pair = "
 target triple = \"aarch64-pc-windows-msvc\"

@@ -627,7 +627,7 @@ define x86_fp80 @twice(x86_fp80 %x) {
     let e = imported(wide, false).expect_err("x86_fp80");
     assert!(e.contains("x86_fp80 (the `long double` of C for this target) is not supported"), "{e}");
     // The division of an `i128` is a function of a compiler's library,
-    // which msvcrt.dll does not have.
+    // which msvcrt.dll does not have: the module has its own.
     let division = "
 target triple = \"x86_64-pc-windows-msvc\"
 define i64 @third(ptr %x) {
@@ -637,7 +637,8 @@ define i64 @third(ptr %x) {
   ret i64 %r
 }
 ";
-    let e = imported(division, false).expect_err("__divti3");
+    let m = imported(division, false).unwrap();
+    assert!(m.function("__ryvex_i128_sdivmod").is_some_and(|f| f.linkage == ryvex_ir::Linkage::Local));
     // A vector of 16 bytes comes back whole in xmm0, as clang returns an
     // `__int128`, a smaller one too, and one of 32 bytes in xmm0 and xmm1;
     // an `i128` of the IR itself in rax and rdx, as the backend of LLVM
@@ -692,7 +693,6 @@ define i64 @third(ptr %x) {
     let refusal = imported(wider, false).expect_err("a vector of 64 bytes");
     let why = "a vector of 64 bytes (<16 x float>) on Windows is not supported: 32 bytes at most";
     assert!(refusal.contains(why), "{refusal}");
-    assert!(e.contains("calls @__divti3 of a compiler's library, which a Windows program does not have"), "{e}");
     // A module is imported for the system it was compiled for.
     let small = "
 target triple = \"x86_64-pc-windows-msvc\"
