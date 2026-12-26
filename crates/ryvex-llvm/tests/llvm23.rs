@@ -320,3 +320,55 @@ define i64 @f(i64 %x, ptr %p) {
         }
     }
 }
+
+/// An intrinsic of an extension of AArch64 is taken in a function made for
+/// it, by its name, by one that brings it or by a version of the
+/// architecture, and refused elsewhere, where LLVM has no instruction for it.
+#[test]
+fn intrinsics_of_extensions_of_aarch64() {
+    let vector = |ty: &str| (ty.to_string(), ty.to_string());
+    let sum = ("<4 x i32>".to_string(), "<16 x i8>".to_string());
+    // The intrinsic, its result and first argument, the others, how many of
+    // them, then what has it and what does not.
+    let cases = [
+        ("crc32x", ("i32".into(), "i64".into()), 1, "+crc +v8.1a +v9a", "+v8a,+sha3 +v8.1a,-crc"),
+        ("crypto.aese", vector("<16 x i8>"), 1, "+aes +crypto", "+sha3 +v8.6a +aes,-aes"),
+        ("crypto.sha256h", vector("<4 x i32>"), 2, "+sha2 +sha3 +crypto", "+aes +v9.2a"),
+        ("crypto.sha512h", vector("<2 x i64>"), 2, "+sha3", "+sha2 +crypto +v8.6a"),
+        ("crypto.rax1", vector("<2 x i64>"), 1, "+sha3 -sha3,+sha3", "+sha2 +v8.6a"),
+        ("crypto.eor3u.v16i8", vector("<16 x i8>"), 2, "+sha3", "+sha2 -sha3"),
+        ("neon.sdot.v4i32.v16i8", sum.clone(), 2, "+dotprod +v8.4a", "+v8.3a +i8mm"),
+        ("neon.usdot.v4i32.v16i8", sum, 2, "+i8mm +v8.6a +v9.1a", "+dotprod +v8.5a +v9a"),
+        ("neon.sqrdmlah.v4i32", vector("<4 x i32>"), 2, "+rdm +v8.1a", "+v8a"),
+        ("neon.vcadd.rot90.v4f32", vector("<4 x float>"), 1, "+complxnum +v8.3a", "+v8.2a"),
+        ("neon.frint32x.v4f32", vector("<4 x float>"), 0, "+fptoint +v8.5a", "+v8.4a"),
+    ];
+    for (name, (ret, other), more, with, without) in cases {
+        let taken = |attributes: &str| {
+            let types: Vec<&str> = std::iter::once(ret.as_str()).chain((0..more).map(|_| other.as_str())).collect();
+            let named: Vec<String> = types.iter().enumerate().map(|(i, t)| format!("{t} %x{i}")).collect();
+            let named = named.join(", ");
+            let text = format!(
+                "declare {ret} @llvm.aarch64.{name}({})\ndefine internal {ret} @f({named}) #0 {{\n  \
+                 %r = call {ret} @llvm.aarch64.{name}({named})\n  ret {ret} %r\n}}\nattributes #0 = {{ {attributes} }}\n",
+                types.join(", ")
+            );
+            match ryvex_llvm::import(&text, Arch::Aarch64) {
+                Ok(_) => true,
+                Err(e) => {
+                    assert!(e.message.contains("is not made for the extension"), "{text}{e}");
+                    false
+                }
+            }
+        };
+        for f in with.split(' ') {
+            assert!(taken(&format!("\"target-cpu\"=\"generic\" \"target-features\"=\"+neon,{f}\"")), "{name} {f}");
+        }
+        for f in without.split(' ') {
+            assert!(!taken(&format!("\"target-cpu\"=\"generic\" \"target-features\"=\"+neon,{f}\"")), "{name} {f}");
+        }
+        assert!(!taken("nounwind"), "{name}");
+        // Which extensions a processor has, LLVM alone knows.
+        assert!(taken("\"target-cpu\"=\"apple-m1\""), "{name}");
+    }
+}

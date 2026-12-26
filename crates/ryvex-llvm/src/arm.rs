@@ -96,6 +96,47 @@ fn find(own: &str) -> Option<(Form, &'static str)> {
     None
 }
 
+/// The extension of the processor an intrinsic needs, as LLVM names it, the
+/// others that bring it, and the version 8.x of the architecture it is part
+/// of, if any: none for those of NEON alone. LLVM has no instruction for the
+/// intrinsic in a function without it.
+fn extension(own: &str) -> Option<(&'static str, &'static [&'static str], Option<u32>)> {
+    let starts = |names: &[&str]| names.iter().any(|n| own.starts_with(n));
+    Some(if starts(&["crc32"]) {
+        ("crc", &["v8r"], Some(1))
+    } else if starts(&["crypto.aes", "neon.pmull64"]) {
+        ("aes", &["crypto"], None)
+    } else if starts(&["crypto.sha1", "crypto.sha256"]) {
+        ("sha2", &["crypto", "sha3"], None)
+    } else if starts(&["crypto."]) {
+        ("sha3", &[], None)
+    } else if starts(&["neon.sqrdmlah", "neon.sqrdmlsh"]) {
+        ("rdm", &[], Some(1))
+    } else if starts(&["neon.vcadd.", "neon.vcmla."]) {
+        ("complxnum", &[], Some(3))
+    } else if starts(&["neon.sdot", "neon.udot"]) {
+        ("dotprod", &[], Some(4))
+    } else if starts(&["neon.frint32", "neon.frint64"]) {
+        ("fptoint", &[], Some(5))
+    } else if starts(&["neon.usdot", "neon.smmla", "neon.ummla", "neon.usmmla"]) {
+        ("i8mm", &[], Some(6))
+    } else {
+        return None;
+    })
+}
+
+/// Whether a word of `"target-features"` is a version of the architecture
+/// that has what came with 8.`minor`: 9.x has what 8.(x + 5) has.
+fn version_has(word: &str, minor: u32) -> bool {
+    let (word, more) = match word.strip_prefix("v9") {
+        Some(rest) => (rest, 5),
+        None => (word.strip_prefix("v8").unwrap_or(""), 0),
+    };
+    let own =
+        word.strip_suffix('a').and_then(|x| if x.is_empty() { Some(0) } else { x.strip_prefix('.')?.parse().ok() });
+    own.is_some_and(|x: u32| x + more >= minor)
+}
+
 /// The registers of a list of vectors, which must follow each other: those
 /// a call overwrites and that carry no argument.
 const LIST: [&str; 4] = ["v16", "v17", "v18", "v19"];
@@ -177,6 +218,11 @@ impl Fx<'_, '_> {
     /// An intrinsic of AArch64: `name` is the whole name.
     pub(crate) fn arm_intrinsic(&mut self, name: &str, ret: &Ty, args: &[Arg]) -> Result<Vec<Value>, Error> {
         let own = name.strip_prefix("llvm.aarch64.").unwrap_or(name);
+        if let Some((extension, others, version)) = extension(own)
+            && !self.arm_has(extension, others, version)
+        {
+            return err(format!("the intrinsic @{name} in a function that is not made for the extension {extension}"));
+        }
         if let Some((form, instruction)) = find(own) {
             return self.arm_instruction(name, instruction, form, ret, args);
         }
@@ -222,6 +268,20 @@ impl Fx<'_, '_> {
             ["neon", op, ..] if args.len() == 1 && (op.ends_with('v')) => self.arm_across(name, op, ret, &args[0]),
             _ => err(format!("the intrinsic @{name} is not supported")),
         }
+    }
+
+    /// Whether the function may use an extension (see [`extension`]): the
+    /// last word that tells wins. A processor with a name may have any,
+    /// which only LLVM knows, but for those the words take away.
+    fn arm_has(&self, extension: &str, others: &[&str], version: Option<u32>) -> bool {
+        let text = self.lf.string_attr(self.cx.m, "target-features").unwrap_or("");
+        let told = text.split(',').rev().find_map(|word| {
+            let (on, name) = (word.starts_with('+'), word.get(1..)?);
+            let brings = others.contains(&name) || version.is_some_and(|v| version_has(name, v));
+            (name == extension || on && brings).then_some(on)
+        });
+        let cpu = self.lf.string_attr(self.cx.m, "target-cpu").unwrap_or("");
+        told.unwrap_or(!matches!(cpu, "" | "generic"))
     }
 
     /// A statement on general registers: the result, then the operands.
