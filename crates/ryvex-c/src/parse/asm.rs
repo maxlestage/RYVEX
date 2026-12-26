@@ -92,6 +92,81 @@ impl Parser {
         }
     }
 
+    /// The assembly of the file scope. It has no code in RYVEX: only what
+    /// says something of symbols, or nothing of the program, is read:
+    ///
+    /// - `.symver name, other@VERSION` of ELF, for a symbol of another module;
+    /// - `.ident "text"`, a comment of the object, which RYVEX leaves out as
+    ///   it does `#ident`;
+    /// - an empty text.
+    pub(super) fn top_asm(&mut self) -> Result<()> {
+        let loc = self.loc();
+        self.pos += 1;
+        while self.eat("volatile") || self.eat("__volatile__") || self.eat("__volatile") {}
+        self.expect("(")?;
+        let text = self.asm_string()?;
+        self.expect(")")?;
+        self.expect(";")?;
+        // A `;` in the text of an `.ident` ends no statement; nor is it one
+        // of the names of `.symver`.
+        for line in text.split('\n').map(str::trim) {
+            if let Some(text) = line.strip_prefix(".ident").map(str::trim)
+                && let Some(inside) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'))
+                && !inside.contains(['"', '\\'])
+            {
+                continue;
+            }
+            for statement in line.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((name, version)) = self.symver(statement) else {
+                    return err(loc, format!("top-level asm is not supported there: '{statement}'"));
+                };
+                self.symbols.versions.push((name.into(), version.into(), loc));
+            }
+        }
+        Ok(())
+    }
+
+    /// The two names of `.symver name, other@VERSION`, on ELF.
+    fn symver<'a>(&self, statement: &'a str) -> Option<(&'a str, &'a str)> {
+        if matches!(self.os, Os::Windows | Os::Macos) {
+            return None;
+        }
+        let (name, version) = statement.strip_prefix(".symver")?.strip_prefix([' ', '\t'])?.split_once(',')?;
+        let plain = |s: &str| {
+            !s.starts_with(|c: char| c.is_ascii_digit())
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
+                && !s.is_empty()
+        };
+        let (name, version) = (name.trim(), version.trim());
+        // `@@@` is `@` for a symbol the unit does not define; `@@` is of a
+        // definition.
+        let (other, of) = version.split_once('@')?;
+        (plain(name) && plain(other) && plain(of)).then_some((name, version))
+    }
+
+    /// Declares `name`, a variable of file scope that is a register. Only
+    /// one the compiler never gives to a value can be one, as with clang:
+    /// the stack pointer, and `x18` where the system keeps it for its own
+    /// use. It is only read.
+    pub(super) fn global_register(&mut self, name: Rc<str>, ty: Type, register: &str, loc: Loc) -> Result<()> {
+        let register = register.trim_start_matches('%');
+        let kept = match self.arch {
+            Arch::X86_64 => register == "rsp",
+            Arch::I686 => register == "esp",
+            Arch::Aarch64 => register == "sp" || register == "x18" && matches!(self.os, Os::Windows | Os::Macos),
+            _ => false,
+        };
+        if !kept {
+            return err(loc, format!("'{name}': the register '{register}' for the whole program is not supported"));
+        }
+        let whole = (ty.is_pointer() || ty.is_integer()) && self.types.size(&ty) == self.types.pointer_size();
+        if !whole || !(self.is(",") || self.is(";")) {
+            return err(loc, format!("'{name}' is a register: it has the size of one, and no value of its own"));
+        }
+        self.declare(name, Sym::Register(register.into(), ty));
+        Ok(())
+    }
+
     /// A statement of inline assembly.
     pub(super) fn asm_stmt(&mut self) -> Result<Stmt> {
         let loc = self.loc();

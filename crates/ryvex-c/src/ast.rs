@@ -118,6 +118,9 @@ pub enum ExprKind {
     /// A compound literal of a function: the local it lives in, initialized
     /// where it appears.
     CompoundLocal(u32, Box<Init>),
+    /// What a register of the target holds where it is read, by its name: a
+    /// variable of file scope that is one (`register void *sp asm("rsp")`).
+    Register(Rc<str>),
     /// `__builtin_va_start(ap)`: the `va_list` lvalue.
     VaStart(Box<Expr>),
     /// `__builtin_va_arg(ap, type)`, the type being that of the expression.
@@ -281,7 +284,7 @@ impl ExprKind {
         let of = |all: &[&Expr]| all.iter().map(|e| e.height).max().unwrap_or(0);
         let all = |list: &[Expr]| list.iter().map(|e| e.height).max().unwrap_or(0);
         match self {
-            Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Trap => 0,
+            Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Register(_) | Trap => 0,
             Unary(_, a) | IncDec(_, _, a, _) | Member(a, _) | Deref(a) | Addr(a) | Cast(a) | Decay(a) => a.height,
             VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, _) | Splat(a) | ConvertVector(a) => a.height,
             Complex(a, b) | Binary(_, a, b) | PtrAdd(a, b, _) | PtrDiff(a, b, _) => of(&[a, b]),
@@ -617,6 +620,9 @@ pub struct Unit {
     /// `#pragma weak name = target`), in the order of their declarations.
     /// Those that are weak are in [`Types::weak`], as the other symbols.
     pub aliases: Vec<AliasDef>,
+    /// The versions that `.symver` gives to symbols of other modules
+    /// (`name@VERSION`), by symbol: what the object names in place of it.
+    pub versions: HashMap<Rc<str>, Rc<str>>,
     /// The functions declared `__attribute__((constructor))` or
     /// `destructor`, in the order of their declarations.
     pub inits: Vec<Structor>,

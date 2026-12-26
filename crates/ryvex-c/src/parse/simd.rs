@@ -9,6 +9,13 @@ impl Parser {
     /// The call of a function of the headers of the vectors, its name read,
     /// when a header that has them was included.
     pub(super) fn intrinsic(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
+        // The names of GCC and clang for what waits, which programs and the
+        // headers of MinGW-w64 call without a header.
+        if let Some(wait @ ("pause" | "sfence" | "lfence" | "mfence")) = name.strip_prefix("__builtin_ia32_")
+            && matches!(self.arch, Arch::X86_64 | Arch::I686)
+        {
+            return self.known_function(&format!("_mm_{wait}"), false, loc);
+        }
         if !name.starts_with('_') || self.lookup(simd::MARKER).is_none() {
             return Ok(None);
         }

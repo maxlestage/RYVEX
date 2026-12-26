@@ -77,7 +77,9 @@ pub fn builtin(name: &str, target: Target) -> bool {
         }
         return match base {
             "setjmp" | "longjmp" => matches!(target.arch, Arch::X86_64 | Arch::Aarch64),
-            "cpu_init" | "cpu_is" | "cpu_supports" => matches!(target.arch, Arch::X86_64 | Arch::I686),
+            "cpu_init" | "cpu_is" | "cpu_supports" | "ia32_pause" | "ia32_sfence" | "ia32_lfence" | "ia32_mfence" => {
+                matches!(target.arch, Arch::X86_64 | Arch::I686)
+            }
             _ => of(BUILTINS, base) || library_name(base) || has_half(target.arch) && half(base),
         };
     }
@@ -108,7 +110,7 @@ mod tests {
          __builtin_apply __builtin_debugtrap __builtin_nansf __builtin_bswap128 __builtin_bswap8 __builtin_clzb \
          __builtin_popcounts __builtin_rotateleft __builtin_rotateleft128 __builtin_saddb_overflow __builtin_FILE \
          __builtin_LINE __builtin_tgmath __builtin_speculation_safe_value __builtin_bit_cast __builtin_memcpy_inline \
-         __builtin_eh_return __builtin_ia32_pause __builtin_fabsf128 __builtin_ffsg __builtin_has_attribute \
+         __builtin_eh_return __builtin_fabsf128 __builtin_ffsg __builtin_has_attribute \
          __builtin_stack_save __builtin_unwind_init __builtin_nothing __builtin___memchr_chk __builtin___chk \
          __builtin_reduce_add __builtin_elementwise_abs __atomic_fetch_mul __atomic_init __atomic_fetch __c11_atomic_clear \
          __c11_atomic_add_fetch __sync_fetch_and_mul __sync_lock_release_3 __sync_add __scoped_atomic_load __builtin_";

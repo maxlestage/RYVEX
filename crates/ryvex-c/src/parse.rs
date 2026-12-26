@@ -242,6 +242,8 @@ enum Sym {
     /// A variable or function with static storage, by symbol.
     Global(Rc<str>, Type),
     Enum(i64, Type),
+    /// A variable of file scope that is a register of the target.
+    Register(Rc<str>, Type),
     /// A parameter of a function in the condition of its `enable_if` or
     /// `diagnose_if`, read again at a call: the argument of the call.
     Arg(Expr),
@@ -1193,7 +1195,8 @@ impl Parser {
                 continue;
             }
             if self.is_asm() {
-                return err(self.loc(), "top-level asm is not supported");
+                self.top_asm()?;
+                continue;
             }
             self.external_decl()?;
         }
@@ -1225,7 +1228,8 @@ impl Parser {
             keep[i - 1]
         });
         self.finish_inline();
-        self.finish_symbols()
+        self.finish_symbols()?;
+        self.finish_versions()
     }
 
     /// The inline definitions that a declaration after them, without
@@ -1356,8 +1360,13 @@ impl Parser {
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
-            if attrs.register && asm_name.is_some() {
-                return err(loc, format!("'{name}': a register for the whole program is not supported"));
+            if let Some(register) = asm_name.as_ref().filter(|_| attrs.register) {
+                self.global_register(name, d.ty, register, loc)?;
+                if self.eat(",") {
+                    continue;
+                }
+                self.expect(";")?;
+                return Ok(());
             }
             let missing = self.missing.take().or_else(|| spec_missing.clone());
             let sym = self.symbol_of(&name, asm_name.clone());

@@ -61,7 +61,7 @@ impl FnGen<'_> {
     }
 
     /// What an empty statement finds in a register.
-    fn read_register(&mut self, register: &str, t: T) -> Value {
+    pub(super) fn read_register(&mut self, register: &str, t: T) -> Value {
         let out = AsmOperand::Out { ty: t, place: AsmPlace::Fixed(register.into()), early: false };
         let asm = Asm {
             template: String::new(),

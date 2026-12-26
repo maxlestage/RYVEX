@@ -338,7 +338,13 @@ fn what_is_out_of_reach_is_refused() {
     }
     for (text, why) in [
         ("asm(\".globl a\");", "top-level asm"),
-        ("register long sp asm(\"rsp\"); int main(void) { return 0; }", "register"),
+        ("asm(\".ident \\\"a\\\"; .globl a\");", "top-level asm"),
+        ("void f(void) {} asm(\".symver f, g@V1\");", "'f', which the unit defines"),
+        ("void *memcpy(void *, const void *, long); asm(\".symver memcpy, memcpy@V1\");", "a function RYVEX knows"),
+        ("register long r asm(\"r12\"); int main(void) { return 0; }", "'r12' for the whole program"),
+        ("register int r asm(\"rsp\"); int main(void) { return 0; }", "the size of one"),
+        ("register long r asm(\"rsp\"); int main(void) { r = 1; }", "lvalue"),
+        ("register long r asm(\"rsp\"); long *f(void) { return &r; }", "rvalue"),
         ("__attribute__((naked)) void f(void) { asm(\"ret\"); }", "naked"),
     ] {
         std::fs::write(dir.0.join("top.c"), text).unwrap();
@@ -428,5 +434,54 @@ fn the_ranges_of_constants_after_inlining() {
                 );
             }
         }
+    }
+}
+
+/// What programs and headers have at file scope that says something of
+/// symbols (`.symver`, as <stdlib.h> of FreeBSD), of the object (`.ident`,
+/// as `__FBSDID`) or of a register.
+#[test]
+fn assembly_at_file_scope() {
+    let stack = |register: &str| {
+        format!(
+            "int puts(const char *);\n__asm__(\".ident\\t\\\"$A: b.c; d $\\\"\");\n__asm__(\"\");\n\
+             void unused(void);\n__asm__(\".symver unused, other@V_1.0\");\n\
+             register const char *stack __asm__(\"{register}\");\n\
+             __attribute__((noinline)) static long below(int n) {{\n    volatile char room[256];\n    \
+             room[n] = 1;\n    return (const char *)room - stack;\n}}\n\
+             int main(void) {{\n    long far = below(3);\n    puts(far >= 0 && far < 4096 ? \"0 bad\" : \"1 bad\");\n    \
+             return 0;\n}}\n"
+        )
+    };
+    for (machine, target, register) in [(&HOST, "x86_64", "rsp"), (&I686, "i686", "%esp"), (&AARCH64, "aarch64", "sp")]
+    {
+        let dir = TempDir::new(&format!("asm-top-{target}"));
+        let Some(c) = Cross::find(machine, &dir) else { continue };
+        std::fs::write(dir.0.join("top.c"), stack(register)).unwrap();
+        for level in ["-O0", "-O2"] {
+            let (done, said) = ryvex(&dir, &["cc", "--target", target, level, "top.c", "-o", "p"]);
+            assert!(done, "{target}: {said}");
+            checks(&c, &dir, "p", &format!("{target} {level}"));
+        }
+    }
+    // The `realpath` of glibc 2.0 refuses a null second argument, which
+    // that of glibc 2.3 takes.
+    let dir = TempDir::new("asm-symver");
+    let glibc = Cross::find(&HOST, &dir).is_some() && cfg!(all(target_arch = "x86_64", target_env = "gnu"));
+    if !glibc {
+        eprintln!("skipping: the old version of a function of glibc for x86-64");
+        return;
+    }
+    let text = "int puts(const char *);\nchar *realpath(const char *, char *);\n\
+                char *old(const char *, char *);\n__asm__(\".symver old, realpath@GLIBC_2.2.5\");\n\
+                char *(*const table[])(const char *, char *) = {realpath, old};\n\
+                int main(void) {\n    int good = realpath(\"/\", 0) && !old(\"/\", 0) && table[0](\"/\", 0) && \
+                !table[1](\"/\", 0);\n    puts(good ? \"0 bad\" : \"1 bad\");\n    return 0;\n}\n";
+    std::fs::write(dir.0.join("old.c"), text).unwrap();
+    for level in ["-O0", "-O2"] {
+        let (done, said) = ryvex(&dir, &["cc", level, "old.c", "-o", "p"]);
+        assert!(done, "{said}");
+        let out = Command::new(dir.0.join("p")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0 bad", "{level}");
     }
 }

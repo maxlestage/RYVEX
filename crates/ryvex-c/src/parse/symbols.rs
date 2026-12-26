@@ -88,6 +88,8 @@ pub(super) struct Symbols {
     targets: HashMap<Rc<str>, Loc>,
     /// The symbols expressions use by another name than a `weakref`.
     direct: HashSet<Rc<str>>,
+    /// The versions of `.symver`, and where each is.
+    pub versions: Vec<(Rc<str>, Rc<str>, Loc)>,
     /// The aliases, in the order of their declarations: the place of the
     /// attribute, whether the declaration is `static`.
     aliases: Vec<(Rc<str>, Rc<str>, Loc, bool)>,
@@ -313,6 +315,29 @@ impl Parser {
     /// Whether an expression uses the symbol, which no alias defines.
     pub(super) fn is_used(&self, sym: &Rc<str>) -> bool {
         self.symbols.direct.contains(sym) && !self.symbols.aliases.iter().any(|a| a.0 == *sym)
+    }
+
+    /// Keeps the versions `.symver` gives to the symbols the unit uses
+    /// ([`Unit::versions`]). It says nothing of one that is not used.
+    pub(super) fn finish_versions(&mut self) -> Result<()> {
+        for (sym, version, loc) in std::mem::take(&mut self.symbols.versions) {
+            let defined = self.unit.functions.iter().any(|f| f.name == sym)
+                || self.unit.globals.iter().any(|g| g.name == sym)
+                || self.unit.aliases.iter().any(|a| a.name == sym);
+            if defined {
+                return err(loc, format!("the version of '{sym}', which the unit defines, is not supported"));
+            }
+            // The compiler may call such a function where the program does
+            // not, or do without it.
+            if library_name(&sym) {
+                return err(loc, format!("the version of '{sym}', a function RYVEX knows, is not supported"));
+            }
+            if self.unit.versions.get(&sym).is_some_and(|v| *v != version) {
+                return err(loc, format!("another version of '{sym}'"));
+            }
+            self.unit.versions.insert(sym, version);
+        }
+        Ok(())
     }
 
     /// At the end of the unit, what its symbols are: the aliases with the

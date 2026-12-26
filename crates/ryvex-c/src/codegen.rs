@@ -297,6 +297,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     module.data.extend(extra);
     symbols(unit, &mut module);
     structors(unit, &mut module);
+    versions(unit, &mut module);
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| {
         let mut f = h.function(&helper_name(*h), helper_name);
@@ -342,6 +343,30 @@ fn symbols(unit: &Unit, module: &mut Module) {
     weak_refs.sort_unstable();
     used.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
     (module.weak_refs, module.used) = (weak_refs, used);
+}
+
+/// Names the symbols of other modules with the versions the unit asks for
+/// ([`ast::Unit::versions`]).
+fn versions(unit: &Unit, module: &mut Module) {
+    if unit.versions.is_empty() {
+        return;
+    }
+    let version = |s: &mut String| {
+        if let Some(v) = unit.versions.get(s.as_str()) {
+            *s = v.to_string();
+        }
+    };
+    for f in &mut module.functions {
+        for d in &mut f.insts {
+            if let Inst::Call(s, ..) | Inst::Addr(s) = &mut d.inst {
+                version(s);
+            }
+        }
+    }
+    for d in &mut module.data {
+        d.relocs.iter_mut().for_each(|r| version(&mut r.symbol));
+    }
+    module.weak_refs.iter_mut().for_each(version);
 }
 
 /// The constructors and destructors of a unit: their addresses, in the
@@ -5028,6 +5053,7 @@ impl<'a> FnGen<'a> {
                 }
                 RV::None
             }
+            ExprKind::Register(name) => RV::Val(self.read_register(name, vt(ty))),
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
                 let contract = self.contract;

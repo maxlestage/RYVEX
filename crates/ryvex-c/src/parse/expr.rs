@@ -1446,6 +1446,7 @@ impl Parser {
                         });
                         Ok(mk(ExprKind::Global(sym), ty, loc).qualified(cv))
                     }
+                    Some(Sym::Register(register, ty)) => Ok(mk(ExprKind::Register(register), ty, loc)),
                     Some(Sym::Enum(v, ty)) => {
                         Ok(Expr::int(consteval::normalize(v as u64 as u128, &ty, &self.types), ty, loc))
                     }
