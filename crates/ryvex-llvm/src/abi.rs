@@ -423,8 +423,14 @@ fn add_values(lay: &Layout, ty: &Ty, out: &mut Vec<Ty>) -> Result<(), Error> {
             // stack on i686 and x86-64, where it does not divide it between
             // a register and the stack. Where one alone goes by its address,
             // LLVM as a caller and LLVM as a callee do not agree on one of
-            // an aggregate, which `unlike_llvm` refuses.
-            let inside = matches!(lay.abi, Abi::I386 | Abi::SysV) && *t == Ty::Int(128) || by_address(lay, t).is_some();
+            // an aggregate, which `unlike_llvm` refuses; nor do they with and
+            // without optimization, on Apple Silicon, on the bytes of the
+            // stack that a narrow one of an aggregate takes.
+            let inside = match lay.abi {
+                Abi::I386 | Abi::SysV => *t == Ty::Int(128),
+                Abi::Apple64 => matches!(t, Ty::Int(..32)),
+                _ => by_address(lay, t).is_some(),
+            };
             out.push(if inside { Ty::Struct(vec![t.clone()], false) } else { t.clone() });
             Ok(())
         }
@@ -444,7 +450,11 @@ fn kept_together(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> {
             let mut all = vec![];
             add_values(lay, ty, &mut all)?;
             // A `ptr` is a word like another.
-            let kind = |t: &Ty| if *t == Ty::Ptr { Ty::Int(64) } else { t.clone() };
+            let kind = |t: &Ty| match t {
+                Ty::Ptr => Ty::Int(64),
+                Ty::Struct(one, _) => one[0].clone(),
+                t => t.clone(),
+            };
             let Some(first) = all.first().map(kind) else { return Ok(false) };
             Ok(!matches!(first, Ty::Int(b) if b < 64) && all.iter().all(|t| kind(t) == first))
         }
@@ -1256,6 +1266,7 @@ pub fn through_memory(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> 
 ///   the targets where it goes by its address or in words that are not two;
 ///   an integer of more than two words starts at an even register on
 ///   AArch64.
+/// - The narrow integers of an aggregate on Apple Silicon: see [`parts`].
 /// - An array of `i128` is kept together on AArch64, and one of small integers
 ///   shares registers on PowerPC64 and ARMv7.
 pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bool, Error> {
@@ -1305,7 +1316,9 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
     Ok(match abi {
         Abi::Lp64d | Abi::La64 => by_address(lay, ty).is_none() && all.iter().any(|s| s.bits > 128),
         Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => {
-            bits > 128 || all.len() > 1 && all.iter().any(|s| !s.float && s.bits > 64)
+            let array = matches!(resolved, Ty::Array(..));
+            let narrow = abi == Abi::Apple64 && matches!(resolved, Ty::Struct(..)) && all.iter().any(|s| s.bits < 32);
+            bits > 128 || array && all.iter().any(|s| !s.float && s.bits > 64) || narrow
         }
         Abi::S390x | Abi::Ilp32d => by_address(lay, ty).is_none() && all.iter().any(|s| !s.float && s.bits > 64),
         Abi::Elfv2 => {

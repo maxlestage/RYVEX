@@ -2830,6 +2830,7 @@ fn values_passed_otherwise_than_llvm_are_refused() {
         (true, "i192", &[S390x]),
         (false, "i192", &[Aarch64, S390x, Armv7]),
         (false, "{ i64, i128 }", &[S390x, Riscv32]),
+        (false, "[1 x i128]", &[Aarch64]),
         (false, "[3 x i16]", &[Ppc64le, Armv7]),
     ];
     for (of, ty, archs) in refused {
@@ -2873,6 +2874,17 @@ fn values_passed_otherwise_than_llvm_are_refused() {
     let windows = ryvex_codegen::Target::new(X86_64, ryvex_codegen::Os::Windows);
     for ty in ["{ double, double }", "{ float, float }", "<2 x double>", "<4 x double>"] {
         ryvex_llvm::import_for(&result(ty, ""), windows).unwrap();
+    }
+    // LLVM gives a narrow integer of an aggregate 1 byte of the stack on
+    // Apple Silicon without optimization, and 4 with it.
+    let apple = ryvex_codegen::Target::new(Aarch64, ryvex_codegen::Os::Macos);
+    for ty in ["{ i64, i8 }", "[3 x i16]", "{ { double, i1 }, i64 }"] {
+        assert!(ryvex_llvm::import_for(&argument(ty, ""), apple).is_err(), "{ty}");
+        ryvex_llvm::import_for(&argument(ty, "internal"), apple).unwrap();
+        ryvex_llvm::import_for(&result(ty, ""), apple).unwrap();
+    }
+    for ty in ["i8", "{ i64, i32 }", "{ i64, i128 }", "[2 x i64]", "[4 x float]"] {
+        ryvex_llvm::import_for(&argument(ty, ""), apple).unwrap();
     }
 }
 
