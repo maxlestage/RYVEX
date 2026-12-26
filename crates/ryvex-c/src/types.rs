@@ -48,6 +48,7 @@
 //! inside.
 
 use ryvex_codegen::Arch;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// The integer types, by rank.
@@ -803,6 +804,10 @@ impl Type {
 #[derive(Clone, Debug, Default)]
 pub struct Types {
     pub records: Vec<Record>,
+    /// The unions with the attribute `transparent_union`, by index: an
+    /// argument of the type of any of their members is one of a parameter
+    /// of such a type, passed as the first member is.
+    pub transparent: HashSet<u32>,
     /// The `_Complex` types as structures of two members, their parts, in
     /// the order of [`Type::complex`] ([`Types::with_complex`]).
     pub complex: Vec<Record>,
@@ -1525,7 +1530,11 @@ impl Types {
                         || !g.prototyped
                         || (f.variadic == g.variadic
                             && f.params.len() == g.params.len()
-                            && f.params.iter().zip(&g.params).all(|(x, y)| compatible(x, y))))
+                            && f.params.iter().zip(&g.params).all(|(x, y)| {
+                                compatible(x, y)
+                                    || self.through_member(x, y, strict)
+                                    || self.through_member(y, x, strict)
+                            })))
             }
             // `char` is no other type, an enumeration no other enumeration.
             (Type::Int(_, _, e), Type::Int(_, _, f))
@@ -1535,6 +1544,14 @@ impl Types {
             }
             (a, b) => a == b,
         }
+    }
+
+    /// Whether `x`, the type of a parameter, is a transparent union with a
+    /// member of the type `y`: a function may be declared with either, as
+    /// with GCC and clang.
+    fn through_member(&self, x: &Type, y: &Type, strict: bool) -> bool {
+        let Type::Record(id) = x.unqualified() else { return false };
+        self.transparent.contains(id) && self.record(*id).fields.iter().any(|f| self.compatible_as(&f.ty, y, strict))
     }
 
     /// The type of `c ? a : b` for two pointers to `a` and to `b`, neither

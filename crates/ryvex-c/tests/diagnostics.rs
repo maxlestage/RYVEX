@@ -35,6 +35,27 @@ fn lexical_and_preprocessor_errors() {
     check("#ifdef X\nint a;\n", 1, 1, "unterminated conditional directive");
 }
 
+/// The unions of GNU C a parameter takes the members of.
+#[test]
+fn transparent_unions() {
+    let u = "typedef union { int *i; const char *c; } u __attribute__((transparent_union));\nvoid f(u);\n";
+    let refused = |code: &str, col: u32, message: &str| check(&format!("{u}{code}\n"), 3, col, message);
+    refused("void g(long *p) { f(p); }", 21, "incompatible types in argument passing: 'long *' to 'union <anonymous>'");
+    refused(
+        "void g(const int *p) { f(p); }",
+        26,
+        "incompatible types in argument passing: 'const int *' to 'union <anonymous>'",
+    );
+    refused("void g(int *p) { u x = p; }", 24, "cannot initialize 'union <anonymous>' with this expression");
+    refused("void f(long *);", 6, "conflicting types for 'f'");
+    check(
+        "typedef union { struct { long a, b; } s; } u __attribute__((transparent_union));\n",
+        1,
+        61,
+        "the attribute 'transparent_union' on a union of these members is not supported",
+    );
+}
+
 /// The attributes a program does not do what it says without.
 #[test]
 fn attributes_not_supported() {
@@ -380,7 +401,7 @@ fn builtin_setjmp_of_the_other_targets() {
 /// silence, each is reached by the function the backend adds.
 #[test]
 fn thread_local_variables_of_every_target() {
-    let text = "static _Thread_local int x = 1;\nint *f(void) { static _Thread_local int y; return x ? &x : &y; }\n";
+    let text = "static _Thread_local int x = 1;\nint *f(void) { static __thread int y; return x ? &x : &y; }\n";
     let linux = Arch::ALL.into_iter().filter(|&a| a != Arch::Wasm32).map(|a| Target::new(a, Os::Linux));
     let others = [Os::Windows, Os::Macos].into_iter().flat_map(|o| [Arch::X86_64, Arch::Aarch64].map(|a| (a, o)));
     for target in linux.chain(others.map(|(a, o)| Target::new(a, o))) {

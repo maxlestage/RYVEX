@@ -103,6 +103,9 @@ fn is_null_constant(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Int(0)) && matches!(&e.ty, Type::Ptr(t) if matches!(**t, Type::Void))
 }
 
+/// What [`Parser::assign_conv`] is told of for the arguments of a call.
+const ARGUMENT: &str = "argument passing";
+
 impl Parser {
     // --- Conversions ---
 
@@ -212,6 +215,9 @@ impl Parser {
             }
             Type::Record(id) => match &e.ty {
                 Type::Record(eid) if eid == id => Ok(e),
+                _ if what == ARGUMENT && self.types.transparent.contains(id) => {
+                    self.transparent_argument(e.clone(), to, *id).map_or_else(bad, Ok)
+                }
                 _ => bad(),
             },
             Type::Vector(..) => {
@@ -237,6 +243,36 @@ impl Parser {
             }
             _ => bad(),
         }
+    }
+
+    /// The argument `e` of a parameter of the type `to`, a transparent
+    /// union, by the first member it may be assigned to: a pointer to `void`
+    /// and a null pointer constant to any pointer, another to one that
+    /// points to a compatible type, `const` or not, or to `void`, as clang
+    /// has it. None where there is no such member.
+    fn transparent_argument(&self, e: Expr, to: &Type, id: u32) -> Option<Expr> {
+        let null = matches!(e.kind, ExprKind::Int(0)) && (e.ty.is_integer() || is_null_constant(&e));
+        let takes = |f: &Field| match (f.ty.unqualified(), e.ty.unqualified()) {
+            (Type::Ptr(_), _) if null => true,
+            (Type::Ptr(x), Type::Ptr(y)) => {
+                let (to, from) = (x.unqualified(), y.unqualified());
+                from.is_void()
+                    || (x.cv().or(y.cv()) == x.cv())
+                        && (to.is_void() && !from.is_func() || self.types.compatible(to, from))
+            }
+            (t, of) => t.is_arith() && of.is_arith(),
+        };
+        let member = self.types.record(id).fields.iter().find(|f| takes(f))?;
+        let ty = member.ty.value().clone();
+        Some(self.union_of(self.cast(e, &ty), to))
+    }
+
+    /// The value of the union `ty` whose member of the type of `e` is `e`.
+    fn union_of(&self, e: Expr, ty: &Type) -> Expr {
+        let loc = e.loc;
+        let whole = e.ty.is_aggregate_value();
+        let kind = if whole { InitKind::Copy(e) } else { InitKind::Scalar(e, None) };
+        mk(ExprKind::Union(Box::new(Init { items: vec![InitItem { offset: 0, kind }] })), ty.clone(), loc)
     }
 
     /// Whether a value of type `from` becomes a vector of type `to` without
@@ -846,6 +882,15 @@ impl Parser {
                 if ty.is_record() && e.ty == ty {
                     return Ok(e);
                 }
+                // The cast to a union of GNU C, of the type of a member.
+                if let Type::Record(id) = ty
+                    && self.types.record(id).union
+                {
+                    let of = |f: &Field| f.bits.is_none() && self.types.compatible(f.ty.value(), &e.ty);
+                    if self.types.record(id).fields.iter().any(of) {
+                        return Ok(Expr { loc, ..self.union_of(e, &ty) });
+                    }
+                }
                 return err(loc, format!("cannot cast '{}' to '{}'", self.types.name(&e.ty), self.types.name(&ty)));
             }
             // A cast gives a value, not the object it reads; and `(void *)`
@@ -1298,7 +1343,7 @@ impl Parser {
         let mut conv = vec![];
         for (i, a) in args.into_iter().enumerate() {
             match f.params.get(i).filter(|_| f.prototyped) {
-                Some(p) => conv.push(self.assign_conv(a, p, "argument passing")?),
+                Some(p) => conv.push(self.assign_conv(a, p, ARGUMENT)?),
                 None => {
                     let mut a = self.promote_arg(a);
                     if a.ty.is_half() && f.variadic && self.types.half_varargs_double {

@@ -105,6 +105,7 @@ const KEYWORDS: &[&str] = &[
     "_Noreturn",
     "_Static_assert",
     "_Thread_local",
+    "__thread",
     "typeof",
     "asm",
     "__asm__",
@@ -157,6 +158,7 @@ const DECL_START: &[&str] = &[
     "inline",
     "_Noreturn",
     "_Thread_local",
+    "__thread",
     "_Alignas",
     "typeof",
     "__attribute__",
@@ -355,6 +357,9 @@ struct Attrs {
     /// `target("...")` on x86 and AArch64: the extensions of the processor
     /// the function may use ([`Unit::targets`]).
     target: Option<Features>,
+    /// `transparent_union`, on a union or on a name of its type: where it
+    /// was ([`Parser::transparent_union`]).
+    transparent: Option<Loc>,
 }
 
 /// The attribute that makes a vector.
@@ -392,6 +397,7 @@ impl Attrs {
             quals: self.quals,
             vector: None,
             target: more.target.or(self.target),
+            transparent: more.transparent.or(self.transparent),
         }
     }
 }
@@ -1378,6 +1384,9 @@ impl Parser {
             let (mut asm_name, mut storage) = (asm_name, storage);
             if storage == Storage::Typedef {
                 self.no_symbol(&symbol_attrs)?;
+                if let Some(at) = attrs.transparent {
+                    self.transparent_union(&d.ty, at)?;
+                }
             } else if overload {
                 // The symbols of these functions are those of C++.
                 if let Some((attribute, at)) = symbol_attrs.of_symbol() {
@@ -1943,6 +1952,8 @@ impl Parser {
             attrs.hint = Inline::Always;
         } else if name == "gnu_inline" {
             attrs.gnu_inline = true;
+        } else if name == "transparent_union" {
+            attrs.transparent = Some(t.loc);
         } else if name == "unavailable" {
             self.decl_extra.unavailable = Some(String::new());
         }
@@ -2088,7 +2099,8 @@ impl Parser {
                 "typedef" => set_storage(Storage::Typedef, &mut storage)?,
                 "extern" => set_storage(Storage::Extern, &mut storage)?,
                 "static" => set_storage(Storage::Static, &mut storage)?,
-                "_Thread_local" => attrs.thread_local = true,
+                // The word of GNU C, older than that of C11.
+                "_Thread_local" | "__thread" => attrs.thread_local = true,
                 "auto" => auto = true,
                 "__auto_type" => auto_type = true,
                 "constexpr" if self.c23 => {
@@ -2709,7 +2721,40 @@ impl Parser {
                  (packed, taking more bytes than its type has, or a `long long` one at the end of a structure on i686)",
             );
         }
+        if let Some(loc) = attrs.transparent {
+            self.transparent_union(&Type::Record(id), loc)?;
+        }
         Ok(Type::Record(id))
+    }
+
+    /// The attribute `transparent_union` on the type `ty`, or on a name of
+    /// it. As with clang, it says nothing of another type than a complete
+    /// union whose first member is no float nor vector and whose members all
+    /// have its size and its alignment (GCC and clang warn of the others).
+    /// An argument is passed as the first member is: RYVEX passes the union,
+    /// which is the same thing for pointers and integers of the size of a
+    /// pointer, and for the smaller ones where the lowest byte comes first.
+    fn transparent_union(&mut self, ty: &Type, loc: Loc) -> Result<()> {
+        let Type::Record(id) = ty else { return Ok(()) };
+        let r = self.types.record(*id);
+        if !r.union || !r.complete || ty.is_complex() {
+            return Ok(());
+        }
+        let layout = |f: &Field| (self.types.size(&f.ty), self.types.align(&f.ty));
+        let Some(first) = r.fields.first() else { return Ok(()) };
+        if first.ty.is_float() || first.ty.is_vector() || r.fields.iter().any(|f| layout(f) != layout(first)) {
+            return Ok(());
+        }
+        let plain = |t: &Type| t.value().is_pointer() || t.value().is_integer();
+        let word = self.types.pointer_size();
+        if !r.fields.iter().all(|f| plain(&f.ty) && f.bits.is_none())
+            || r.size > word
+            || r.size < word && self.types.big_endian
+        {
+            return err(loc, "the attribute 'transparent_union' on a union of these members is not supported");
+        }
+        self.types.transparent.insert(*id);
+        Ok(())
     }
 
     fn new_record(&mut self, tag: Option<Rc<str>>, union: bool) -> u32 {
@@ -3806,6 +3851,9 @@ impl Parser {
                 return err(loc, format!("'{name}' has a variable length and static storage"));
             }
             if storage == Storage::Typedef {
+                if let Some(at) = attrs.with(more).transparent {
+                    self.transparent_union(&d.ty, at)?;
+                }
                 let quals = self.typedef_quals(&d.ty, d.quals, align);
                 self.declare_typedef(name, (d.ty, quals), loc);
             } else if let Type::Func(f) = &d.ty {
@@ -4375,7 +4423,15 @@ impl Parser {
                 if let Type::Record(eid) = e.ty
                     && eid == *id
                 {
-                    self.init_put(out, off, InitKind::Copy(e));
+                    // A cast to a union, a constant where its value is one.
+                    if let ExprKind::Union(init) = e.kind {
+                        self.init_again(ty, off, out);
+                        for item in init.items {
+                            self.init_put(out, off + item.offset, item.kind);
+                        }
+                    } else {
+                        self.init_put(out, off, InitKind::Copy(e));
+                    }
                     return Ok(());
                 }
                 if top {
@@ -4531,6 +4587,12 @@ impl Parser {
         Ok(max)
     }
 
+    /// Whether a member is designated here as GNU C did before C99:
+    /// `{ x: 1 }`. No expression starts with a name and a `:`.
+    fn is_old_designator(&self) -> bool {
+        self.is_ident() && self.is_at(1, ":")
+    }
+
     /// What follows a designator: more designators, then `=` and the value.
     fn designated(&mut self, ty: &Type, off: u64, out: &mut InitItems) -> Result<()> {
         if self.is("[") {
@@ -4549,10 +4611,13 @@ impl Parser {
             let esize = self.size_of(&elem);
             return self.designated(&elem, off + k as u64 * esize, out);
         }
-        if self.is(".") {
+        if self.is(".") || self.is_old_designator() && ty.is_record() {
             let Type::Record(id) = ty else { return err(self.loc(), "field designator for a non-structure") };
-            self.pos += 1;
+            let old = !self.eat(".");
             let (name, loc) = self.ident()?;
+            if old {
+                self.expect(":")?;
+            }
             let Some(path) = self.types.find_field(*id, &name) else {
                 return err(loc, format!("no member named '{name}' in '{}'", self.types.name(ty)));
             };
@@ -4602,9 +4667,9 @@ impl Parser {
                 }
             }
             first = false;
-            if braced && self.is(".") {
+            if braced && (self.is(".") || self.is_old_designator()) {
                 let save = self.pos;
-                self.pos += 1;
+                self.eat(".");
                 let (name, loc) = self.ident()?;
                 self.pos = save;
                 // The member that follows is the one after the designated.

@@ -121,6 +121,11 @@ pub enum ExprKind {
     /// What a register of the target holds where it is read, by its name: a
     /// variable of file scope that is one (`register void *sp asm("rsp")`).
     Register(Rc<str>),
+    /// A value of the union the expression has the type of, made of that of
+    /// one of its members: the cast to a union of GNU C, and the argument
+    /// of a parameter whose type is a transparent union
+    /// ([`crate::types::Types::transparent`]).
+    Union(Box<Init>),
     /// `__builtin_va_start(ap)`: the `va_list` lvalue.
     VaStart(Box<Expr>),
     /// `__builtin_va_arg(ap, type)`, the type being that of the expression.
@@ -294,7 +299,7 @@ impl ExprKind {
             Call(f, _, args) => all(args).max(f.height),
             SysWrite(args) | Builtin(_, args) | Intrinsic(_, args) | Neon(_, args) => all(args),
             Atomic(_, object, args) => all(args).max(object.as_ref().map_or(0, |e| e.height)),
-            CompoundLocal(_, init) => init.height(),
+            CompoundLocal(_, init) | Union(init) => init.height(),
             StmtExpr(stmts) => Stmt::height_of(stmts),
         }
     }

@@ -5054,6 +5054,11 @@ impl<'a> FnGen<'a> {
                 RV::None
             }
             ExprKind::Register(name) => RV::Val(self.read_register(name, vt(ty))),
+            ExprKind::Union(init) => {
+                let place = self.slot(self.size(ty).next_multiple_of(8), self.types.align(ty));
+                self.init_object(place, ty, init)?;
+                RV::Mem(place)
+            }
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
                 let contract = self.contract;
