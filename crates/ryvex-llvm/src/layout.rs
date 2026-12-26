@@ -37,7 +37,7 @@ pub struct Layout<'m> {
     pub order: ByteOrder,
     /// The alignment of `i128`: 16 since LLVM 18 (`i128:128`), 8 before.
     i128_align: u64,
-    /// The most a vector is aligned to (`v128:64` on s390x: 8 bytes).
+    /// The alignment of a vector of 128 bits, 8 on s390x and ARM (`v128:64`).
     vector_align: u64,
     /// The size and alignment of a `ptr`: 8, or 4 on the targets of 32 bits.
     pub ptr_bytes: u64,
@@ -107,7 +107,7 @@ impl<'m> Layout<'m> {
         };
         let order = arch.byte_order();
         let mut i128_align = 16;
-        let mut vector_align = u64::MAX;
+        let mut vector_align = 16;
         let ptr_bytes = arch.pointer_bits() as u64 / 8;
         // What LLVM takes without a specification: `i64:32:64` on the
         // targets of 32 bits, whose data layouts but i686's say `i64:64`.
@@ -127,8 +127,7 @@ impl<'m> Layout<'m> {
                     ));
                 }
                 if let Some(rest) = spec.strip_prefix("v128:") {
-                    vector_align =
-                        rest.split(':').next().and_then(|a| a.parse::<u64>().ok()).map_or(u64::MAX, |a| a / 8);
+                    vector_align = rest.split(':').next().and_then(|a| a.parse::<u64>().ok()).map_or(16, |a| a / 8);
                 }
                 if let Some(rest) = spec.strip_prefix("p:") {
                     let size = rest.split(':').next().unwrap_or("64");
@@ -191,7 +190,11 @@ impl<'m> Layout<'m> {
             Ty::X86Fp80 if self.arch == Arch::I686 => 4,
             Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128 => 16,
             Ty::Array(_, e) => self.align(e)?,
-            Ty::Vector(n, e) => self.vector_bytes(*n, e)?.next_power_of_two().clamp(1, self.vector_align.max(1)),
+            // Of 128 bits, what the module says; of others, their own size.
+            Ty::Vector(n, e) => match self.vector_bytes(*n, e)? {
+                16 if self.vector_align != 0 => self.vector_align,
+                bytes => bytes.next_power_of_two(),
+            },
             Ty::Struct(fields, packed) => {
                 if *packed {
                     1

@@ -2785,3 +2785,20 @@ fn negative_constants_of_odd_widths() {
     assert_eq!(s390x("i13 -2047"), [0x18, 0x01]);
     assert_eq!(s390x("i33 -1"), [1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0]);
 }
+
+/// `v128:64`, of s390x and of ARM, is the alignment of the vectors of 128
+/// bits alone: one of 192 bits takes 32 bytes there too.
+#[test]
+fn vectors_wider_than_128_bits_in_memory() {
+    let elements = "<double 1.0, double 1.0, double 1.0>, <3 x double> <double 2.0, double 2.0, double 2.0>";
+    let array = format!("[2 x <3 x double>] [<3 x double> {elements}]");
+    for (layout, arch) in [("E-i64:64-f128:64-v128:64", Arch::S390x), ("e-i64:64-i128:128", Arch::Riscv64)] {
+        let array = bytes(&array, arch, layout);
+        assert_eq!(array.len(), 64, "{}", arch.name());
+        assert_eq!(array[24..32], [0; 8], "{}", arch.name());
+        assert_ne!(array[32..40], [0; 8], "{}", arch.name());
+    }
+    let fields = "{ i8, <2 x i64> } { i8 1, <2 x i64> splat (i64 1) }";
+    assert_eq!(bytes(fields, Arch::S390x, "E-i64:64-f128:64-v128:64").len(), 24);
+    assert_eq!(bytes(fields, Arch::Riscv64, "e-i64:64-i128:128").len(), 32);
+}
