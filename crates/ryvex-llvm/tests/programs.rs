@@ -552,6 +552,42 @@ fn the_ir_of_the_older_arm_is_refused() {
     }
 }
 
+/// rustc writes a triple `arm-...` for its targets of ARMv7-A, and the
+/// version in the `"target-features"` of each function; those of its
+/// targets of ARMv6 have the same triple and are refused, as is a module
+/// where one function says another version, or none says one.
+#[test]
+fn the_arm_of_a_module_is_that_of_its_functions() {
+    let says = |features: &str| match features {
+        "" => "nounwind".to_string(),
+        _ => format!("\"target-features\"=\"{features}\""),
+    };
+    let import = |triple: &str, f: &str, g: &str| {
+        let text = format!(
+            "target triple = \"{triple}\"\ndefine i32 @f() #0 {{\n  ret i32 1\n}}\ndefine i32 @g() #1 {{\n  ret i32 1\n}}\n\
+             declare void @h()\nattributes #0 = {{ {} }}\nattributes #1 = {{ {} }}\n",
+            says(f),
+            says(g)
+        );
+        let target = ryvex_llvm::module_target(triple).unwrap_or_else(|| panic!("{triple}: no target"));
+        assert_eq!(target.arch, Arch::Armv7, "{triple}");
+        ryvex_llvm::import_for(&text, target).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let (v7, v6) = ("+v7,+db,+dsp,+aclass,+perfmon,+vfp3d16,+thumb2", "+strict-align,+v6,+vfp2");
+    for triple in ["arm-unknown-linux-gnueabihf", "arm-unknown-linux-musleabihf", "arm-none-linux-android"] {
+        assert_eq!(import(triple, v7, v7), Ok(()), "{triple}");
+        assert_eq!(import(triple, v7, ""), Ok(()), "{triple}");
+        for (f, g) in [(v6, v6), (v7, v6), ("", ""), (v6, ""), (v7, "+v7,+rclass"), (v7, "+v7,+aclass,-v7")] {
+            let e = import(triple, f, g).expect_err(triple);
+            assert!(e.contains("RYVEX imports the LLVM IR of 32-bit ARM for ARMv7-A"), "{triple}: {e}");
+        }
+    }
+    // The convention without registers of floats is still refused.
+    for triple in ["arm-unknown-linux-gnueabi", "armv6-unknown-linux-gnueabihf", "arm-none-eabi"] {
+        assert_eq!(ryvex_llvm::module_target(triple), None, "{triple}");
+    }
+}
+
 /// Thumb-2 as clang `-mthumb` says it: a triple `thumbv7...` and
 /// `+thumb-mode` among the `"target-features"` of the functions (which say
 /// it alone with another triple, and `-thumb-mode` for A32); the triple

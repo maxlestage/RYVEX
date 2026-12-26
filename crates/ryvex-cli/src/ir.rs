@@ -421,7 +421,7 @@ pub(crate) fn default_target(path: &str) -> Target {
     }
     let Ok(text) = std::fs::read_to_string(path) else { return host };
     let quoted = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = \"")?.split('"').next());
-    let Some(mut target) = quoted("target triple").and_then(ryvex_llvm::triple_target) else { return host };
+    let Some(mut target) = quoted("target triple").and_then(ryvex_llvm::module_target) else { return host };
     let elfv1 = quoted("target datalayout").is_some_and(|layout| layout.split('-').any(|spec| spec == "Fi64"));
     if elfv1 && target == Target::new(ryvex_codegen::Arch::Ppc64, ryvex_codegen::Os::Linux) {
         target = Target::PPC64_ELFV1;

@@ -551,6 +551,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         ));
     }
     if let Some(t) = &m.triple
+        && !crate::says_armv7(m, t)
         && let Some(why) = crate::refused_arm(t)
     {
         return Err(Error::new(0, format!("the module is for {t}: {why}")));
@@ -558,7 +559,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     // The triple does not tell ELFv1 from ELFv2 on big-endian PowerPC64,
     // whose IR is imported alike (the data layout does: see the crate).
     if let Some(t) = &m.triple
-        && let Some(theirs) = crate::triple_target(t)
+        && let Some(theirs) = crate::module_target(t)
         && (theirs.arch, system(theirs.os)) != (target.arch, system(target.os))
     {
         let what = if theirs.arch != target.arch { target.arch.name().to_string() } else { target.name() };

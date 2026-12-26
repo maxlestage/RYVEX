@@ -444,11 +444,12 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
 /// (`arm-linux-gnueabi` is ARMv4T for clang, see
 /// [`ryvex_codegen::arm`]), or the soft-float convention of Linux
 /// (`armv7a-linux-gnueabi`), whose floats cross calls in the core
-/// registers; `None` for the others (ARMv7-A with `gnueabihf`, Android).
+/// registers; `None` for the others (ARMv7-A with `gnueabihf` or
+/// `musleabihf`, Android).
 pub fn refused_arm(triple: &str) -> Option<String> {
     let arch = triple.split('-').next()?;
     let words: Vec<&str> = system_words(triple).collect();
-    let hard = words.contains(&"gnueabihf");
+    let hard = words.iter().any(|w| matches!(*w, "gnueabihf" | "musleabihf"));
     let android = words.iter().any(|w| matches!(*w, "android" | "androideabi"));
     let level = match ryvex_codegen::arm::Level::of_triple(arch, hard)? {
         Ok(level) => level,
@@ -466,6 +467,38 @@ pub fn refused_arm(triple: &str) -> Option<String> {
          hard-float convention (gnueabihf), and ryvex cc compiles C with the other"
             .to_string()
     })
+}
+
+/// Whether a module whose triple names no version of ARM
+/// (`arm-unknown-linux-gnueabihf`) is ARMv7-A by the `"target-features"` of
+/// its functions, `+v7` and `+aclass`: so rustc writes its targets
+/// `armv7-unknown-linux-gnueabihf`, `-musleabihf` and
+/// `armv7-linux-androideabi`. One that says no features (`__rust_try` of
+/// rustc) is of the version of the others. The convention is still that of
+/// the triple ([`refused_arm`]).
+pub(crate) fn says_armv7(module: &llvm::Module, triple: &str) -> bool {
+    let is_v7 = |features: &str| {
+        let has =
+            |name| features.split(',').rev().find(|x| x.get(1..) == Some(name)).is_some_and(|x| x.starts_with('+'));
+        has("v7") && has("aclass")
+    };
+    let mut defined = module.functions.iter().filter(|f| !f.is_declaration()).peekable();
+    let none = defined.peek().is_none();
+    let said: Vec<bool> = defined.filter_map(|f| f.string_attr(module, "target-features")).map(is_v7).collect();
+    armv7_named(triple).is_some_and(|t| refused_arm(&t).is_none())
+        && (none || !said.is_empty() && !said.contains(&false))
+}
+
+/// A triple `arm-...` with the name of ARMv7 for that of its architecture.
+fn armv7_named(triple: &str) -> Option<String> {
+    Some(format!("armv7-{}", triple.strip_prefix("arm-")?))
+}
+
+/// The target of a module from its triple alone, before it is read: that of
+/// [`triple_target`], and ARMv7-A for a triple `arm-...`, whose functions
+/// say the version. The translation refuses a module where they do not.
+pub fn module_target(triple: &str) -> Option<Target> {
+    triple_target(triple).or_else(|| triple_target(&armv7_named(triple)?))
 }
 
 /// The words of the system of a triple, without their versions.
