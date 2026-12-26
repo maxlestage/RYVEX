@@ -1268,7 +1268,8 @@ pub fn through_memory(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> 
 ///   AArch64.
 /// - The narrow integers of an aggregate on Apple Silicon: see [`parts`].
 /// - An array of `i128` is kept together on AArch64, and one of small integers
-///   shares registers on PowerPC64 and ARMv7.
+///   shares registers on PowerPC64 and ARMv7, as two `float`s in a row of an
+///   array of structures do on PowerPC64.
 pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bool, Error> {
     let abi = lay.abi;
     // Those are for `split_vectors` to say.
@@ -1322,7 +1323,9 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
         }
         Abi::S390x | Abi::Ilp32d => by_address(lay, ty).is_none() && all.iter().any(|s| !s.float && s.bits > 64),
         Abi::Elfv2 => {
-            let words = |s: &Scalar| s.float || s.bits == 64;
+            // Of words, or of floats of one type.
+            let alike = |s: &Scalar| s.float == all[0].float && s.bits == all[0].bits;
+            let words = |s: &Scalar| alike(s) && (s.float || s.bits == 64);
             let array = matches!(resolved, Ty::Array(..));
             array && (all.iter().any(cut) || all.len() > 1 && element != Some(128) && !all.iter().all(words))
         }

@@ -2832,6 +2832,7 @@ fn values_passed_otherwise_than_llvm_are_refused() {
         (false, "{ i64, i128 }", &[S390x, Riscv32]),
         (false, "[1 x i128]", &[Aarch64]),
         (false, "[3 x i16]", &[Ppc64le, Armv7]),
+        (false, "[2 x { float, i64, float }]", &[Ppc64le]),
     ];
     for (of, ty, archs) in refused {
         for &arch in *archs {
