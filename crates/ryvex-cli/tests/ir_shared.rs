@@ -371,6 +371,22 @@ fn values_here() {
     on(&HOST, &without(&THREE_FLOATS, &[], &[]));
 }
 
+/// A `Bool` of Swift is an `i1` that nothing extends.
+#[test]
+fn a_bool_in_the_convention_of_swift_here() {
+    let dir = TempDir::new("ir-shared-swift");
+    let Some(cross) = Cross::find(&HOST, &dir) else { return };
+    let clang = |args: &[&str]| cross.clang(&dir, args);
+    let (caller, callee) = unclean(&header(&dir, &clang), "main");
+    let caller = caller.replace("declare {", "declare swiftcc {").replace("call {", "call swiftcc {");
+    let callee = callee.replace("define {", "define swiftcc {");
+    assert!(caller.matches("swiftcc").count() == 2 && callee.contains("swiftcc"));
+    four_ways(&dir, "swiftcc", (caller, callee), &[], &clang, &|a, b| {
+        cross.clang(&dir, &["-no-pie", a, b, "-o", "p"]);
+        cross.run(&dir, "p").0
+    });
+}
+
 #[test]
 fn values_on_aarch64() {
     on(&AARCH64, EVERY);

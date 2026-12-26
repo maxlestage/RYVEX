@@ -4247,7 +4247,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         if let Some(p) = error {
             self.store(call, p, 0);
         }
-        Ok(out)
+        if out.is_empty() { Ok(out) } else { self.clear_above(ret, out) }
     }
 
     /// The `size` bytes at `p` as 8-byte words of memory.

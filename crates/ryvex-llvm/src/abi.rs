@@ -1281,7 +1281,7 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
     add_scalars(lay, ty, &mut all)?;
     // The last word of such an integer is at no multiple of 8 of its memory on
     // the big-endian targets, two of which load no such word.
-    let cut = |s: &Scalar| !s.float && s.bits > 64 && s.bits % 64 != 0;
+    let cut = |s: &Scalar| !s.float && s.bits > 64 && !s.bits.is_multiple_of(64);
     if matches!(abi, Abi::N64 | Abi::V9) && lay.order == ByteOrder::Big && all.iter().any(cut) {
         return Ok(true);
     }
