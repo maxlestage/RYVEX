@@ -540,6 +540,14 @@ fn what_programs_do_with_the_headers() {
             builds(&dir, &["--target", target, level, "x86.c", "-o", "self"]);
             assert_eq!(c.run(&dir, "self"), (Some(0), "0 bad\n".into()), "{target} {level}");
         }
+        // <xmmintrin.h> alone has the functions of SSE2, as with GCC and
+        // clang, unless the processor has none.
+        std::fs::write(
+            dir.0.join("sse.c"),
+            "#include <xmmintrin.h>\n__m128i f(void) { return _mm_setzero_si128(); }\n",
+        )
+        .unwrap();
+        builds(&dir, &["--target", "x86_64", level, "-c", "sse.c", "-o", "sse.o"]);
         for source in ["x86.c", "intrin.c"] {
             builds(&dir, &["--target", "x86_64-windows", level, source, "-o", "self.exe"]);
             if let Some(wine) = wine {

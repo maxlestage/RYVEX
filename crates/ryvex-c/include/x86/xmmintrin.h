@@ -66,4 +66,10 @@ typedef float __v4sf __attribute__((__vector_size__(16)));
         (row3) = _mm_shuffle_ps(__up_right, __down_right, _MM_SHUFFLE(3, 1, 3, 1));                             \
     } while (0)
 
+/* Those of GCC and clang have the functions of SSE2 too, which programs
+   that include this header alone use. */
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 #endif

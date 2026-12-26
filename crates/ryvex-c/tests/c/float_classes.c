@@ -118,6 +118,15 @@ int main(void) {
         put_hex((unsigned long)(nans[i].bits >> 32));
         put_hex((unsigned long)(nans[i].bits & 0xffffffff));
     }
+    static const union { float f; unsigned bits; } singles[] = {{__builtin_nansf("")}, {.f = __builtin_nansf("5")}};
+    static const float single = __builtin_nansf("");
+    union { float f; unsigned bits; } local = {.f = __builtin_nansf("7")};
+    float quiet = __builtin_nansf("") + 1;
+    put_hex(singles[0].bits);
+    put_hex(singles[1].bits);
+    put_hex(local.bits);
+    put_hex(*(const unsigned *)&single);
+    put_long(isnan(quiet) + isnan(__builtin_nansf("")));
     static const long double big = __builtin_nansl("1");
     put_long(isnan(big) != 0);
     put_char('\n');

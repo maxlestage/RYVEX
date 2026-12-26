@@ -124,7 +124,8 @@ pub enum ExprKind {
     /// A value of the union the expression has the type of, made of that of
     /// one of its members: the cast to a union of GNU C, and the argument
     /// of a parameter whose type is a transparent union
-    /// ([`crate::types::Types::transparent`]).
+    /// ([`crate::types::Types::transparent`]). Or a `float` made of its
+    /// bits: a signaling NaN, which a constant of the tree cannot be.
     Union(Box<Init>),
     /// `__builtin_va_start(ap)`: the `va_list` lvalue.
     VaStart(Box<Expr>),

@@ -5092,7 +5092,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Union(init) => {
                 let place = self.slot(self.size(ty).next_multiple_of(8), self.types.align(ty));
                 self.init_object(place, ty, init)?;
-                RV::Mem(place)
+                if ty.is_scalar() { RV::Val(self.load(vt(ty), place, 0)) } else { RV::Mem(place) }
             }
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };

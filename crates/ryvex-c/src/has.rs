@@ -36,7 +36,7 @@ const BUILTINS: &str = "abort abs add_overflow addc addcb addcl addcll addcs ali
      clzg clzl clzll clzs complex conj conjf conjl constant_p convertvector creal crealf creall ctz ctzg ctzl ctzll ctzs dynamic_object_size exit expect \
      expect_with_probability fabs fabsf fabsl ffs ffsl ffsll fpclassify frame_address huge_val huge_valf huge_vall inf \
      inff infl is_aligned isfinite isgreater isgreaterequal isinf isinf_sign isless islessequal islessgreater isnan \
-     isnormal issubnormal isunordered iszero labs llabs mul_overflow nan nanf nanl nans nansl object_size offsetof \
+     isnormal issubnormal isunordered iszero labs llabs mul_overflow nan nanf nanl nans nansf nansl object_size offsetof \
      parity parityl parityll popcount popcountg popcountl popcountll powi powif powil prefetch return_address \
      rotateleft16 rotateleft32 rotateleft64 rotateleft8 rotateright16 rotateright32 rotateright64 rotateright8 \
      sadd_overflow saddl_overflow saddll_overflow shufflevector signbit signbitf signbitl smul_overflow smull_overflow \
@@ -107,7 +107,7 @@ mod tests {
     /// Names of GCC and clang that RYVEX does not have, and what looks like
     /// one of its own.
     const OTHERS: &str = "__builtin_va_arg_pack __builtin_va_arg_pack_len __builtin_cpu_count __builtin_nansf16 __builtin_cbrtf16 \
-         __builtin_apply __builtin_debugtrap __builtin_nansf __builtin_bswap128 __builtin_bswap8 __builtin_clzb \
+         __builtin_apply __builtin_debugtrap __builtin_bswap128 __builtin_bswap8 __builtin_clzb \
          __builtin_popcounts __builtin_rotateleft __builtin_rotateleft128 __builtin_saddb_overflow __builtin_FILE \
          __builtin_LINE __builtin_tgmath __builtin_speculation_safe_value __builtin_bit_cast __builtin_memcpy_inline \
          __builtin_eh_return __builtin_fabsf128 __builtin_ffsg __builtin_has_attribute \

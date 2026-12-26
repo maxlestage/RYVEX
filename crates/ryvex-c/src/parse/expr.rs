@@ -1975,6 +1975,7 @@ impl Parser {
             | "__builtin_nanf"
             | "__builtin_nanl"
             | "__builtin_nans"
+            | "__builtin_nansf"
             | "__builtin_nansl" => {
                 self.expect("(")?;
                 // The payload of a NaN: the integer of its string, as
@@ -1999,16 +2000,19 @@ impl Parser {
                     _ => Type::Double(true),
                 };
                 if name == "__builtin_nansf16" {
-                    // As `__builtin_nansf`, which is not there either.
                     return err(loc, "a signaling NaN of type _Float16 is not supported");
                 }
                 if !name.contains("nan") {
                     return Ok(mk(ExprKind::Float(f64::INFINITY), ty, loc));
                 }
-                // There is no `__builtin_nansf`: the tree has the constants
-                // of `float` as a `double`, and to convert a signaling NaN
-                // makes it quiet.
                 let signaling = name.starts_with("__builtin_nans");
+                // The tree has the constants of `float` as a `double`, and to
+                // convert a signaling NaN makes it quiet: its bits.
+                if signaling && ty == Type::Float {
+                    let bits = Expr::int(quad::signaling_nan(payload, quad::SINGLE), UINT, loc);
+                    let items = vec![InitItem { offset: 0, kind: InitKind::Scalar(bits, None) }];
+                    return Ok(mk(ExprKind::Union(Box::new(Init { items })), ty, loc));
+                }
                 if self.types.is_quad(&ty) {
                     let f = self.types.ld_format();
                     let v = if signaling { quad::signaling_nan(payload, f) } else { quad::nan(payload, f) };

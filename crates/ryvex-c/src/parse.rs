@@ -4549,7 +4549,15 @@ impl Parser {
                 let e = self.assign_expr()?;
                 let e = self.assign_conv(e, ty, "initialization")?;
                 let _ = loc;
-                self.init_put(out, off, InitKind::Scalar(e, None));
+                match e.kind {
+                    // The bits of a signaling NaN of type `float`.
+                    ExprKind::Union(init) => {
+                        for item in init.items {
+                            self.init_put(out, off + item.offset, item.kind);
+                        }
+                    }
+                    _ => self.init_put(out, off, InitKind::Scalar(e, None)),
+                }
                 Ok(())
             }
         }
