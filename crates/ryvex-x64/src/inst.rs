@@ -1850,7 +1850,8 @@ pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
 /// first instruction after it that touches them writes them without
 /// reading them, or the function returns, through the blocks that follow
 /// (`depth` of them at most). Those known not to read them are passed
-/// over, whether they write them or not (a shift by `cl`); any other may
+/// over, whether they write them or not (a shift by `cl`, a rotation, which
+/// writes the carry and the overflow only); any other may
 /// read them.
 fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> bool {
     for inst in &blocks[b].insts[from.min(blocks[b].insts.len())..] {
@@ -1873,7 +1874,8 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::Neg { .. }
             | Inst::MulWide { .. }
             | Inst::Div { .. }
-            | Inst::ShiftImm { imm: 1.., .. }
+            // Not a rotation, which leaves all but two of them.
+            | Inst::ShiftImm { op: Shift::Shl | Shift::Shr | Shift::Sar, imm: 1.., .. }
             | Inst::Ucomi { .. }
             | Inst::UcomiMem { .. }
             | Inst::MovImm { imm: 0, .. }
@@ -3710,6 +3712,23 @@ mod tests {
         };
         asm.emit(&inst, &frame, None);
         asm.code
+    }
+
+    /// A zero before a rotation keeps the flags that a jump reads after it:
+    /// `rol` writes two of them only, where a shift writes all.
+    #[test]
+    fn a_rotation_leaves_the_flags_alive() {
+        let r = Reg::phys(0);
+        for (op, dies) in [(Shift::Rol, false), (Shift::Shl, true), (Shift::Shr, true), (Shift::Sar, true)] {
+            let insts = vec![
+                Inst::CmpImm { s: Size::D, a: r, imm: 3 },
+                Inst::MovImmKeepFlags { dst: r, imm: 0 },
+                Inst::ShiftImm { op, s: Size::D, dst: r, imm: 7 },
+            ];
+            let mut blocks = vec![VBlock { insts, succs: vec![], marks: vec![] }];
+            zeros_by_xor(&mut blocks);
+            assert_eq!(matches!(blocks[0].insts[1], Inst::MovImm { imm: 0, .. }), dies, "{op:?}");
+        }
     }
 
     /// A table of jumps is after the code, at a multiple of 4, each entry
