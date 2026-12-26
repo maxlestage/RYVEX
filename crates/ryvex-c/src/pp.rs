@@ -2353,6 +2353,14 @@ impl Preprocessor {
 
     /// Fully expands a list of tokens, alone.
     fn expand_all(&mut self, tokens: Vec<Token>) -> Result<Vec<Token>> {
+        self.expand_alone(tokens, false)
+    }
+
+    /// The same, in the condition of an `#if` when `condition`: the name that
+    /// a `defined` a macro gives asks for is not expanded, as with GCC and
+    /// clang (C17 6.10.1p4 leaves it undefined; the headers of MinGW-w64
+    /// count on it).
+    fn expand_alone(&mut self, tokens: Vec<Token>, condition: bool) -> Result<Vec<Token>> {
         if self.nesting >= MAX_MACROS {
             let loc = tokens.first().map_or(Loc { file: 0, line: 0, col: 0 }, |t| t.loc);
             return err(loc, "macros are nested too deeply here");
@@ -2365,7 +2373,14 @@ impl Preprocessor {
         let r = loop {
             match self.next() {
                 Ok(t) if t.kind == Kind::Eof => break Ok(()),
-                Ok(t) => out.push(t),
+                Ok(t) => {
+                    let defined = condition && t.kind == Kind::Ident && &*t.text == "defined";
+                    out.push(t);
+                    if defined {
+                        out.extend(self.input.pop_if(|t| t.is("(")));
+                        out.extend(self.input.pop_if(|t| t.kind == Kind::Ident));
+                    }
+                }
                 Err(e) => break Err(e),
             }
         };
@@ -2742,7 +2757,7 @@ impl Preprocessor {
             return err(loc, "#if with no expression");
         }
         let toks = self.replace_defined(line)?;
-        let toks = self.expand_all(toks)?;
+        let toks = self.expand_alone(toks, true)?;
         let mut toks = self.replace_defined(&toks)?;
         // C23: `true` and `false` are words of the language, 1 and 0 here.
         if self.c23 {
@@ -3265,6 +3280,19 @@ mod tests {
         assert_eq!(pp("#include <stdbool.h>\nbool b = true;").unwrap(), "_Bool b = 1;");
         assert_eq!(pp("#if __has_include(<stddef.h>) && !__has_include(\"nope.h\")\nok\n#endif").unwrap(), "ok");
         assert_eq!(pp("__STDC_VERSION__ __x86_64__ __LP64__").unwrap(), "201710L 1 1");
+    }
+
+    /// A `defined` that a macro gives asks for the name it has, not for what
+    /// this name expands to: `<windows.h>` of MinGW-w64 counts on it.
+    #[test]
+    fn a_defined_of_a_macro() {
+        let macros = "#define ASKED(name) !defined(HAS_ ## name) && (!defined (ONLY) || defined ONLY)\n\
+                      #define HAS_a\n#define HAS_b HAS_c\n#define HAS_d 1\n";
+        for (name, want) in [("a", ""), ("b", ""), ("d", ""), ("e", "yes")] {
+            assert_eq!(pp(&format!("{macros}#if ASKED({name})\nyes\n#endif")).unwrap(), want, "{name}");
+        }
+        assert_eq!(pp("#define D defined\n#define X Y Z\n#if D X && D(X)\nyes\n#endif").unwrap(), "yes");
+        assert!(pp("#define D defined\n#if D(1)\n#endif").unwrap_err().contains("defined(NAME)"));
     }
 
     fn pp23(src: &str) -> std::result::Result<String, String> {
