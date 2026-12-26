@@ -2367,11 +2367,19 @@ impl Lower<'_> {
                 let target = self.block_index(to);
                 self.e(Inst::Jump { target })
             }
-            // As clang does on ARM: `__cxa_end_cleanup` takes the exception
-            // back from the C++ library (which kept it when the cleanup
-            // started) and goes on unwinding; it does not return.
-            Term::Resume(_) => {
-                self.call(vec![], Ok("__cxa_end_cleanup".into()), &[]);
+            // In C++ `__cxa_end_cleanup` takes the exception back from the
+            // library (whose personality kept it when the cleanup started)
+            // and goes on unwinding, as clang does on ARM; the other
+            // languages (Rust, `__attribute__((cleanup))` in C) have no such
+            // library, and `_Unwind_Resume` takes the exception. Neither
+            // returns.
+            Term::Resume(v) => {
+                if self.p.func.personality.as_deref() == Some("__gxx_personality_v0") {
+                    self.call(vec![], Ok("__cxa_end_cleanup".into()), &[]);
+                } else {
+                    let exception = Opnd::Word(self.reg(v));
+                    self.call(vec![exception], Ok("_Unwind_Resume".into()), &[]);
+                }
                 self.e(Inst::Trap)
             }
         }

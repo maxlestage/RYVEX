@@ -10,7 +10,7 @@
 
 mod cross;
 
-use cross::{TempDir, tool};
+use cross::{AARCH64, ARMV7, Cross, HOST, I686, RISCV64, TempDir, build, tool};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -354,4 +354,40 @@ int main() {
 #[test]
 fn the_bits_of_nans() {
     same("ir-nans", NANS, here(), &[&[]]);
+}
+
+/// An exception of C++ that goes through a function of C with a variable to
+/// clean up (`__attribute__((cleanup))`): on ARM its cleanup ends by
+/// `_Unwind_Resume`, not by the function of the C++ library, whose
+/// personality did not see the exception. The cleanups of Rust end so too.
+#[test]
+fn an_exception_goes_through_the_cleanups_of_c() {
+    const C: &str = "extern int log_of; void raise(int);
+static void clean(int *p) { log_of = log_of * 10 + *p; }
+void through(int n) {
+  int a __attribute__((cleanup(clean))) = n;
+  { int b __attribute__((cleanup(clean))) = n + 1; raise(n); }
+  if (n < 3) through(n + 1);
+}\n";
+    const CXX: &str = "#include <cstdio>
+extern \"C\" { int log_of = 0; void through(int); void raise(int n) { if (n == 3) throw n * 5; } }
+int main() {
+  try { through(1); } catch (int e) { std::printf(\"%d %d\\n\", e, log_of); return 0; }
+  return 1;
+}\n";
+    for m in [&HOST, &AARCH64, &ARMV7, &RISCV64, &I686] {
+        let dir = TempDir::new(&format!("ir-cleanups-{}", m.triple));
+        let Some(cross) = Cross::find(m, &dir) else { continue };
+        std::fs::write(dir.0.join("c.c"), C).unwrap();
+        std::fs::write(dir.0.join("main.cpp"), CXX).unwrap();
+        cross.clang(&dir, &["-c", "-O1", "main.cpp", "-o", "main.o"]);
+        for level in ["-O0", "-O2"] {
+            // The options of the machines are those of C++.
+            cross.clang(&dir, &["-x", "c", "-std=c17", "-fexceptions", level, "-S", "-emit-llvm", "c.c", "-o", "c.ll"]);
+            build(&dir, &["c.ll", level, "--object", "-o", "c.o"]);
+            cross.clang(&dir, &["main.o", "c.o", "-o", "p"]);
+            let got = cross.run(&dir, "p");
+            assert_eq!(got, (Some(0), "15 234321\n".to_string()), "{} {level}", m.triple);
+        }
+    }
 }

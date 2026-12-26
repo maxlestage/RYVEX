@@ -123,7 +123,8 @@
 //! the index itself). A
 //! function that calls nothing is never unwound from. A landing block finds
 //! the exception in r0 and the selector in r1; `resume` calls
-//! `__cxa_end_cleanup`, as clang does on ARM.
+//! `__cxa_end_cleanup` in C++, as clang does on ARM, `_Unwind_Resume` in the
+//! other languages.
 //!
 //! # Builds that reuse
 //!
@@ -1283,7 +1284,7 @@ b4:
 
     /// What the unwinder is told of a function, checked against its code:
     /// each call is a `bl`, the first one unwinds to the landing block,
-    /// `resume` calls `__cxa_end_cleanup`; the frame address is `fp + 8`
+    /// `resume` calls `__cxa_end_cleanup` in C++; the frame address is `fp + 8`
     /// at every call.
     #[test]
     fn calls_and_landing_blocks() {
@@ -1297,6 +1298,10 @@ b4:
         }
         let called: Vec<&str> = compiled.relocs.iter().map(|r| r.symbol.as_str()).collect();
         assert_eq!(called, ["first", "second", "__cxa_end_cleanup"]);
+        let f = ryvex_ir::parse::function(&GUARDED.replace("__gxx_personality_v0", "rust_eh_personality")).unwrap();
+        let (compiled, _) = compile(&f, false, &|_| false, false).unwrap();
+        let called: Vec<&str> = compiled.relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(called, ["first", "second", "_Unwind_Resume"]);
         assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
         assert_eq!(u.pads.len(), 1);
         assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
