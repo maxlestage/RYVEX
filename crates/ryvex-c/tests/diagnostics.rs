@@ -35,6 +35,34 @@ fn lexical_and_preprocessor_errors() {
     check("#ifdef X\nint a;\n", 1, 1, "unterminated conditional directive");
 }
 
+/// The attribute `cleanup`: what it names, and the ways into and out of the
+/// scope of its variable that call nothing.
+#[test]
+fn cleanups() {
+    let clean = "void f(int *);\n#define C __attribute__((cleanup(f)))\n";
+    let refused = |code: &str, col: u32, message: &str| check(&format!("{clean}{code}\n"), 3, col, message);
+    refused("void g(void) { int x __attribute__((cleanup(h))); }", 45, "use of undeclared identifier 'h'");
+    refused(
+        "int v; void g(void) { int x __attribute__((cleanup(v))); }",
+        52,
+        "'v', the argument of the attribute 'cleanup', is not a function",
+    );
+    let scope = "the scope of a variable with the attribute 'cleanup'";
+    refused("void g(void) { goto in; { int x C = 1; in: x++; } }", 21, &format!("a goto into {scope}"));
+    refused("void g(int n) { switch (n) { int x C; case 1: x = 1; } }", 39, &format!("a switch into {scope}"));
+    refused("void g(int n) { switch (n) { int x C; default: x = 1; } }", 39, &format!("a switch into {scope}"));
+    let out = "a computed goto or an 'asm goto' out of the scope of a variable with the attribute 'cleanup'";
+    refused("void g(void) { void *p = &&out; { int x C = 1; goto *p; } out:; }", 48, out);
+    refused("void g(void) { { int x C = 1; asm goto(\"\" : : : : out); } out:; }", 51, out);
+    // A `case` in the scope of one the whole `switch` is in.
+    let around = format!("{clean}void g(int n) {{ int x C = n; switch (n) {{ case 1: x++; default:; }} }}\n");
+    ryvex_c::compile_str("t.c", &around, &Options::new(Arch::X86_64, Level::O0)).expect("a switch in the scope");
+    // Nothing is called when an exception passes.
+    let opts = Options { exceptions: true, ..Options::new(Arch::X86_64, Level::O0) };
+    let src = "void f(int *);\nvoid g(void) { int x __attribute__((cleanup(f))); }\n";
+    check_as(opts, src, 2, 45, "the attribute 'cleanup' is not supported with -fexceptions");
+}
+
 /// The unions of GNU C a parameter takes the members of.
 #[test]
 fn transparent_unions() {
@@ -59,12 +87,6 @@ fn transparent_unions() {
 /// The attributes a program does not do what it says without.
 #[test]
 fn attributes_not_supported() {
-    check(
-        "void f(int *);\nvoid g(void) { int x __attribute__((cleanup(f))) = 1; }\n",
-        2,
-        37,
-        "the attribute 'cleanup' is not supported",
-    );
     check(
         "int f(int);\nint g(int) __attribute__((ifunc(\"choose\")));\n",
         2,
@@ -467,6 +489,12 @@ fn type_errors() {
     check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
     check("void f(int n, int a[*]) {}\n", 1, 21, "'[*]' outside the parameters of a prototype");
     check("struct s;\nvoid f(int n, struct s a[n]);\n", 2, 26, "array of incomplete type 'struct s'");
+    check(
+        "void f(int n) { switch (n) { int a[n]; case 1:; } }\n",
+        1,
+        40,
+        "a switch into the scope of an array of variable length",
+    );
     check("void f(int a[n], int n);\n", 1, 14, "use of undeclared identifier 'n'");
     check("void f(int n) { struct s { int a[n]; }; }\n", 1, 36, "a member cannot have a variable length");
 }

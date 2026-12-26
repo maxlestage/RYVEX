@@ -643,6 +643,16 @@ fn helper_name(h: Helper) -> String {
     format!("int128.{name}")
 }
 
+/// What is done when a scope is left ([`FnGen::scoped`]).
+#[derive(Clone, Debug)]
+enum Scoped {
+    /// That of an array of variable length: the stack pointer before it,
+    /// which gives its memory back.
+    Array(Value),
+    /// That of a variable with the attribute `cleanup`: the call to make.
+    Cleanup(Rc<Expr>),
+}
+
 /// A value computed by an expression.
 #[derive(Clone, Copy, Debug)]
 enum RV {
@@ -782,15 +792,14 @@ struct FnGen<'a> {
     begun: Vec<(Value, Block, Option<Value>)>,
     breaks: Vec<Block>,
     conts: Vec<Block>,
-    /// The stack pointer before each array of variable length whose scope
-    /// the current statement is in, outermost first: what a jump out of the
-    /// scope of some of them gives the stack back to.
-    vlas: Vec<Value>,
-    /// How many of these arrays are in scope at the end of each loop and
-    /// `switch` around the statement (`break`), and at the next turn of
-    /// each loop (`continue`).
-    break_vlas: Vec<usize>,
-    cont_vlas: Vec<usize>,
+    /// The scopes the current statement is in that something is done for when
+    /// they are left, by their end or by a jump, outermost first.
+    scoped: Vec<Scoped>,
+    /// How many of these scopes are around the end of each loop and
+    /// `switch` around the statement (`break`), and the next turn of each
+    /// loop (`continue`).
+    break_scoped: Vec<usize>,
+    cont_scoped: Vec<usize>,
     switches: Vec<(Vec<Block>, Option<Block>)>,
     labels: HashMap<Rc<str>, Block>,
     /// The switch the `goto *e` of the same scopes share ([`Label::number`]):
@@ -962,9 +971,9 @@ impl<'a> FnGen<'a> {
             begun: vec![],
             breaks: vec![],
             conts: vec![],
-            vlas: vec![],
-            break_vlas: vec![],
-            cont_vlas: vec![],
+            scoped: vec![],
+            break_scoped: vec![],
+            cont_scoped: vec![],
             switches: vec![],
             labels: HashMap::new(),
             dispatches: vec![],
@@ -3075,10 +3084,11 @@ impl<'a> FnGen<'a> {
     /// ([`ryvex_codegen::switches`]). A number that is no label's
     /// stops the program, as does one the `goto` cannot go to
     /// ([`Label::reached_from`]).
-    fn dispatch(&mut self, number: Value, within: &[Within]) {
+    fn dispatch(&mut self, number: Value, within: &[Within]) -> Result<()> {
         if let Some(&(_, block, slot)) = self.dispatches.iter().find(|d| d.0 == within) {
             self.store(number, slot, 0);
-            return self.jump(block);
+            self.jump(block);
+            return Ok(());
         }
         let t = self.ty(number);
         let slot = self.slot(8, 8);
@@ -3091,31 +3101,32 @@ impl<'a> FnGen<'a> {
         let def = self.def;
         for (name, label) in &def.labels {
             if let Some(n) = label.number.filter(|_| label.reached_from(within)) {
-                targets.push((n, name, label.arrays()));
+                targets.push((n, name, label.left()));
             }
         }
         targets.sort_unstable_by_key(|t| t.0);
-        // A label out of the scope of some arrays of variable length has a
-        // block on its way, which gives their memory back.
+        // A label out of some of the scopes ([`FnGen::scoped`]) has a block
+        // on its way, which leaves them.
         let mut cases = vec![];
         let mut left = vec![];
-        for (n, name, arrays) in targets {
+        for (n, name, around) in targets {
             let label = self.label_block(name);
-            let to = if arrays < self.vlas.len() { self.new_block() } else { label };
+            let to = if around < self.scoped.len() { self.new_block() } else { label };
             cases.push((u64::from(n), to));
             if to != label {
-                left.push((to, label, arrays));
+                left.push((to, label, around));
             }
         }
         let none = self.new_block();
         self.term(Term::Switch(number, cases, none));
-        for (block, label, arrays) in left {
+        for (block, label, around) in left {
             self.switch_to(block);
-            self.leave_vlas(arrays);
+            self.leave(around)?;
             self.jump(label);
         }
         self.switch_to(none);
         self.term(Term::Trap);
+        Ok(())
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
@@ -3149,7 +3160,7 @@ impl<'a> FnGen<'a> {
                         let n = self.load(t, self.locals[*size as usize], 0);
                         let n = if t == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
                         let sp = self.push(Inst::StackSave, Some(T::Ptr));
-                        self.vlas.push(sp);
+                        self.scoped.push(Scoped::Array(sp));
                         let p = self.push(Inst::Alloca(n, align as u32), Some(T::Ptr));
                         self.store(p, self.locals[*id as usize], 0);
                         continue;
@@ -3232,7 +3243,7 @@ impl<'a> FnGen<'a> {
             Stmt::For(init, c, step, body) => {
                 // Its declarations are in a scope of their own.
                 let outer = init.is_some().then(|| self.open_scope());
-                let vlas = self.vlas.len();
+                let scoped = self.scoped.len();
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
@@ -3256,8 +3267,8 @@ impl<'a> FnGen<'a> {
                 }
                 self.jump(head);
                 self.switch_to(end);
-                self.leave_vlas(vlas);
-                self.vlas.truncate(vlas);
+                self.leave(scoped)?;
+                self.scoped.truncate(scoped);
                 if let Some(outer) = outer {
                     self.close_scope(outer);
                 }
@@ -3301,10 +3312,10 @@ impl<'a> FnGen<'a> {
                 self.term(Term::Switch(v, list, default.unwrap_or(end)));
                 self.switches.push((blocks, default));
                 self.breaks.push(end);
-                self.break_vlas.push(self.vlas.len());
+                self.break_scoped.push(self.scoped.len());
                 let r = self.stmt(body);
                 self.breaks.pop();
-                self.break_vlas.pop();
+                self.break_scoped.pop();
                 self.switches.pop();
                 r?;
                 self.enter(end);
@@ -3324,26 +3335,32 @@ impl<'a> FnGen<'a> {
             Stmt::Goto(name, _) => {
                 let b = self.label_block(name);
                 if let Some(label) = self.def.labels.get(name) {
-                    self.leave_vlas(label.arrays());
+                    self.leave(label.left())?;
                 }
                 self.jump(b);
             }
             Stmt::GotoValue(e, within, _) => {
                 let number = self.rval(e)?;
-                self.dispatch(number, within);
+                self.dispatch(number, within)?;
             }
             Stmt::Break => {
                 let b = *self.breaks.last().expect("checked by the parser");
-                self.leave_vlas(*self.break_vlas.last().expect("as many"));
+                self.leave(*self.break_scoped.last().expect("as many"))?;
                 self.jump(b);
             }
             Stmt::Continue => {
                 let b = *self.conts.last().expect("checked by the parser");
-                self.leave_vlas(*self.cont_vlas.last().expect("as many"));
+                self.leave(*self.cont_scoped.last().expect("as many"))?;
                 self.jump(b);
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
             Stmt::Asm(a) => self.asm(a)?,
+            Stmt::Cleanup(call) => self.scoped.push(Scoped::Cleanup(call.clone())),
+            Stmt::Leave => {
+                for k in (0..self.scoped.len()).rev() {
+                    self.clean(k)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3351,39 +3368,57 @@ impl<'a> FnGen<'a> {
     /// The statements of a compound statement, in the current scope.
     fn block(&mut self, stmts: &[Stmt]) -> Result<()> {
         // The arrays of variable length of the block give back their
-        // memory at its end.
-        let outer = self.vlas.len();
+        // memory at its end, its variables with `cleanup` are cleaned.
+        let outer = self.scoped.len();
         // A pragma of contraction holds to the end of the block.
         let contract = self.contract;
         for s in stmts {
             self.stmt(s)?;
         }
-        self.leave_vlas(outer);
-        self.vlas.truncate(outer);
+        self.leave(outer)?;
+        self.scoped.truncate(outer);
         self.contract = contract;
         Ok(())
     }
 
-    /// Gives back the memory of the arrays of variable length declared after
-    /// the first `n` whose scope the statement is in: a jump leaves their
-    /// scope. C has no jump into the scope of one (C17 6.8.6.1p1), so that
-    /// every way here has passed by their declarations.
-    fn leave_vlas(&mut self, n: usize) {
-        if let Some(&sp) = self.vlas.get(n) {
-            self.push(Inst::StackRestore(sp), None);
+    /// Leaves the scopes the statement is in but the first `n`, the innermost
+    /// first: gives back the memory of an array of variable length, calls
+    /// the function of a `cleanup`. C has no jump into the scope of such an
+    /// array (C17 6.8.6.1p1) and the parser refuses one into that of a
+    /// `cleanup`, so that every way here has passed by their declarations.
+    fn leave(&mut self, n: usize) -> Result<()> {
+        for k in (n..self.scoped.len()).rev() {
+            match self.scoped[k] {
+                // That of the array before gives back more.
+                Scoped::Array(_) if k > n && matches!(self.scoped[k - 1], Scoped::Array(_)) => {}
+                Scoped::Array(sp) => {
+                    self.push(Inst::StackRestore(sp), None);
+                }
+                Scoped::Cleanup(_) => self.clean(k)?,
+            }
         }
+        Ok(())
+    }
+
+    /// The call of the scope `k` of [`FnGen::scoped`], if it has one.
+    fn clean(&mut self, k: usize) -> Result<()> {
+        if let Scoped::Cleanup(call) = &self.scoped[k] {
+            let call = call.clone();
+            self.expr(&call)?;
+        }
+        Ok(())
     }
 
     fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
         self.breaks.push(brk);
         self.conts.push(cont);
-        self.break_vlas.push(self.vlas.len());
-        self.cont_vlas.push(self.vlas.len());
+        self.break_scoped.push(self.scoped.len());
+        self.cont_scoped.push(self.scoped.len());
         let r = self.stmt(body);
         self.breaks.pop();
         self.conts.pop();
-        self.break_vlas.pop();
-        self.cont_vlas.pop();
+        self.break_scoped.pop();
+        self.cont_scoped.pop();
         r
     }
 
@@ -5062,7 +5097,7 @@ impl<'a> FnGen<'a> {
             ExprKind::StmtExpr(stmts) => {
                 let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
                 let contract = self.contract;
-                let outer = self.vlas.len();
+                let outer = self.scoped.len();
                 for s in rest {
                     self.stmt(s)?;
                 }
@@ -5074,11 +5109,21 @@ impl<'a> FnGen<'a> {
                     }
                 };
                 // Its arrays of variable length give back their memory, unless
-                // the value is still read there.
-                if !matches!(v, RV::Mem(..)) {
-                    self.leave_vlas(outer);
+                // the value is still read there; what a `cleanup` changes is
+                // not the value.
+                let cleaned = self.scoped[outer..].iter().any(|s| matches!(s, Scoped::Cleanup(_)));
+                let v = match v {
+                    RV::Mem(at) if cleaned => {
+                        let place = self.slot(self.size(ty).next_multiple_of(8), self.types.align(ty));
+                        self.copy_typed(place, at, ty);
+                        RV::Mem(place)
+                    }
+                    v => v,
+                };
+                if cleaned || !matches!(v, RV::Mem(..)) {
+                    self.leave(outer)?;
                 }
-                self.vlas.truncate(outer);
+                self.scoped.truncate(outer);
                 self.contract = contract;
                 v
             }

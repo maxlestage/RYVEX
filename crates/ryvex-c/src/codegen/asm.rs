@@ -709,15 +709,15 @@ impl FnGen<'_> {
             for (n, (_, label)) in a.labels.iter().enumerate() {
                 let next = self.new_block();
                 let to = self.label_block(label);
-                let arrays = self.def.labels.get(label).map(|l| l.arrays());
-                let leaves = arrays.is_some_and(|n| n < self.vlas.len());
+                let arrays = self.def.labels.get(label).map(|l| l.left());
+                let leaves = arrays.is_some_and(|n| n < self.scoped.len());
                 let way = if leaves { self.new_block() } else { to };
                 let k = self.iconst(T::I32, n as i64 + 1);
                 let c = self.icmp(ICond::Eq, gone, k);
                 self.term(Term::Br(c, way, next));
                 if let Some(arrays) = arrays.filter(|_| leaves) {
                     self.switch_to(way);
-                    self.leave_vlas(arrays);
+                    self.leave(arrays)?;
                     self.jump(to);
                 }
                 self.switch_to(next);

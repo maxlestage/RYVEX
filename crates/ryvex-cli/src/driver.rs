@@ -103,9 +103,11 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    default: each is a definition of its own
   -ffunction-sections, -fdata-sections,
   -fcf-protection...,
-  -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,
+  -fstack-clash-protection, -fno-plt, -flto, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=...
                    accepted with no effect (no CET, no LTO)
+  -fexceptions     refuses the attribute cleanup, whose functions would not be
+                   called when an exception passes; nothing else
   -fno-omit-frame-pointer, -fomit-frame-pointer   x86-64: rbp kept as the frame
                    pointer of every function, or not, as clang: kept at -O0 on Linux
                    and FreeBSD, left out otherwise (rbp is one more register), always
@@ -715,8 +717,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-function-sections",
     "data-sections",
     "no-data-sections",
-    "exceptions",
-    "no-exceptions",
     "asynchronous-unwind-tables",
     "no-asynchronous-unwind-tables",
     "unwind-tables",
@@ -1094,6 +1094,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 }
                 o.gnuc_version = (version[0] != 0).then_some(version);
             }
+            // Nothing but the refusal of the attribute `cleanup`.
+            "-fexceptions" => o.exceptions = true,
+            "-fno-exceptions" => o.exceptions = false,
             "-fcommon" => o.common = true,
             "-fno-common" => o.common = false,
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,

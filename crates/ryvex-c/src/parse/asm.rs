@@ -215,6 +215,7 @@ impl Parser {
                             let (name, nloc) = self.ident()?;
                             let label = self.label_name(name.clone());
                             let within = self.fctx().within.clone();
+                            self.fctx().asm_gotos.push((label.clone(), within.clone(), nloc));
                             self.fctx().gotos.push((label.clone(), within, nloc));
                             stmt.labels.push((name, label));
                             if !self.eat(",") {

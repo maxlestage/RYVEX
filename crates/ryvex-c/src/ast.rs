@@ -428,6 +428,13 @@ pub enum Stmt {
     /// the contraction of products for the rest of it (`None`: that of the
     /// command line, `DEFAULT`).
     Contract(Option<FpContract>),
+    /// The call of the function of the attribute `cleanup` of the variable
+    /// just declared: made when its scope is left, by its end or by a jump,
+    /// after those of the variables declared after it.
+    Cleanup(Rc<Expr>),
+    /// The calls of every [`Stmt::Cleanup`] whose scope the statement is in,
+    /// innermost first: comes before the `return`, whose value is computed.
+    Leave,
 }
 
 impl Stmt {
@@ -450,6 +457,7 @@ impl Stmt {
                 let first = first.as_deref().map_or(0, |s| Stmt::height_of(std::slice::from_ref(s)));
                 e.max(first).max(Stmt::height_of(std::slice::from_ref(body)))
             }
+            Stmt::Cleanup(e) => e.height,
             Stmt::Asm(a) => a.outputs.iter().chain(&a.inputs).map(|a| a.value.height).max().unwrap_or(0),
             _ => 0,
         };
@@ -549,9 +557,23 @@ pub enum Within {
     /// That of an array of variable length, a local: it begins at the
     /// declaration (C17 6.8.6.1p1).
     Array(u32),
+    /// That of a variable with the attribute `cleanup`, a local: it begins
+    /// once it is initialized.
+    Cleanup(u32),
     /// A statement expression, by a number of its own in the function: what
     /// is around it is half computed.
     Statements(u32),
+}
+
+impl Within {
+    /// What it is, for a message.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Within::Array(_) => "the scope of an array of variable length",
+            Within::Cleanup(_) => "the scope of a variable with the attribute 'cleanup'",
+            Within::Statements(_) => "a statement expression",
+        }
+    }
 }
 
 impl Label {
@@ -561,9 +583,10 @@ impl Label {
         from.starts_with(&self.within)
     }
 
-    /// How many arrays of variable length it is in the scope of.
-    pub fn arrays(&self) -> usize {
-        self.within.iter().filter(|w| matches!(w, Within::Array(_))).count()
+    /// How many scopes to do something for when they are left it is in: those
+    /// of arrays of variable length and of variables with `cleanup`.
+    pub fn left(&self) -> usize {
+        self.within.iter().filter(|w| !matches!(w, Within::Statements(_))).count()
     }
 }
 

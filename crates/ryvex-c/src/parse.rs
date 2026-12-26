@@ -272,6 +272,8 @@ struct Scope {
 }
 
 struct SwitchCtx {
+    /// How many scopes that no jump may enter are around it.
+    within: usize,
     cases: Vec<(u64, u64)>,
     /// The same in the order of the type, by the lowest value of each.
     taken: BTreeMap<u64, u64>,
@@ -298,8 +300,10 @@ struct FnCtx {
     /// The labels whose address is taken, with the number it is
     /// ([`Label::number`]) and where it is first taken.
     addressed: HashMap<Rc<str>, (u32, Loc)>,
-    /// The first `goto *e`.
-    computed_goto: Option<Loc>,
+    /// Each `goto *e`, with the scopes it is in.
+    computed_gotos: Vec<(Vec<Within>, Loc)>,
+    /// The same for the labels of `asm goto`, which are in `gotos` too.
+    asm_gotos: Vec<(Rc<str>, Vec<Within>, Loc)>,
     /// The number of labels its blocks declared of their own.
     local_labels: u32,
     /// The parameters with `pass_object_size(N)`: the local of the
@@ -360,6 +364,9 @@ struct Attrs {
     /// `transparent_union`, on a union or on a name of its type: where it
     /// was ([`Parser::transparent_union`]).
     transparent: Option<Loc>,
+    /// `cleanup(f)`: the token of the name of the function
+    /// ([`Parser::cleanup`]).
+    cleanup: Option<usize>,
 }
 
 /// The attribute that makes a vector.
@@ -398,6 +405,7 @@ impl Attrs {
             vector: None,
             target: more.target.or(self.target),
             transparent: more.transparent.or(self.transparent),
+            cleanup: more.cleanup.or(self.cleanup),
         }
     }
 }
@@ -1922,6 +1930,11 @@ impl Parser {
                     _ => return err(loc, "the visibility is default, hidden, internal or protected"),
                 });
                 self.expect(")")?;
+            } else if name == "cleanup" {
+                self.pos += 1;
+                attrs.cleanup = Some(self.pos);
+                self.ident()?;
+                self.expect(")")?;
             } else if name == "constructor" || name == "destructor" {
                 self.pos += 1;
                 let e = self.cond_expr()?;
@@ -1970,14 +1983,13 @@ impl Parser {
     }
 
     /// Whether a program would not do what it says without an attribute that
-    /// RYVEX does not have: what runs at the end of a scope, a function the
-    /// loader chooses, the convention of a call where it is not the one
-    /// of the target (GCC and clang leave those of i686 on the others). An
-    /// error, but on a symbol declared at file scope, where it is one of its
-    /// uses ([`Parser::missing`]).
+    /// RYVEX does not have: a function the loader chooses, the convention of
+    /// a call where it is not the one of the target (GCC and clang leave those
+    /// of i686 on the others). An error, but on a symbol declared at file
+    /// scope, where it is one of its uses ([`Parser::missing`]).
     fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
         let missing = match name {
-            "cleanup" | "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
+            "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
             // Its body is all of its code.
             "naked" => true,
             "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
@@ -3577,7 +3589,8 @@ impl Parser {
             statements: 0,
             gotos: vec![],
             addressed: HashMap::new(),
-            computed_goto: None,
+            computed_gotos: vec![],
+            asm_gotos: vec![],
             local_labels: 0,
             sizes: vec![],
             type_aligns: HashMap::new(),
@@ -3651,9 +3664,10 @@ impl Parser {
 
     /// The labels of a function whose body is parsed, with the numbers of
     /// those whose address is taken. Each label named must be there, and no
-    /// `goto` may enter the scope of an array of variable length or a
-    /// statement expression, as clang refuses it too. A `goto *e` that does
-    /// is only known when the program runs, and stops it.
+    /// `goto` may enter the scope of an array of variable length, that of a
+    /// variable with `cleanup` or a statement expression, as clang refuses it
+    /// too. A `goto *e` that does is only known when the program runs, and
+    /// stops it.
     fn check_labels(ctx: &FnCtx) -> Result<HashMap<Rc<str>, Label>> {
         let undeclared = |label: &str, loc: Loc| {
             let label = label.split('#').next().unwrap_or_default();
@@ -3663,11 +3677,25 @@ impl Parser {
             let Some(label) = ctx.labels.get(name) else { return undeclared(name, *loc) };
             if !label.reached_from(from) {
                 let same = label.within.iter().zip(from).take_while(|(a, b)| a == b).count();
-                let into = match label.within[same] {
-                    Within::Array(_) => "the scope of an array of variable length",
-                    Within::Statements(_) => "a statement expression",
-                };
-                return err(*loc, format!("a goto into {into}"));
+                return err(*loc, format!("a goto into {}", label.within[same].name()));
+            }
+        }
+        // As clang has it. GCC takes both and calls nothing on the way.
+        let uncleaned = |label: &Label, from: &[Within], loc: Loc| {
+            if from.iter().any(|w| matches!(w, Within::Cleanup(_)) && !label.within.contains(w)) {
+                return err(
+                    loc,
+                    "a computed goto or an 'asm goto' out of the scope of a variable with the attribute 'cleanup'",
+                );
+            }
+            Ok(())
+        };
+        for (name, from, loc) in &ctx.asm_gotos {
+            uncleaned(&ctx.labels[name], from, *loc)?;
+        }
+        for (from, loc) in &ctx.computed_gotos {
+            for name in ctx.addressed.keys() {
+                ctx.labels.get(name).map_or(Ok(()), |label| uncleaned(label, from, *loc))?;
             }
         }
         let mut labels = ctx.labels.clone();
@@ -3677,9 +3705,9 @@ impl Parser {
             let Some(label) = labels.get_mut(name) else { return undeclared(name, loc) };
             label.number = Some(number);
         }
-        match ctx.computed_goto {
-            Some(loc) if ctx.addressed.is_empty() => {
-                err(loc, "a computed goto in a function that takes the address of no label")
+        match ctx.computed_gotos.first() {
+            Some((_, loc)) if ctx.addressed.is_empty() => {
+                err(*loc, "a computed goto in a function that takes the address of no label")
             }
             _ => Ok(labels),
         }
@@ -3959,6 +3987,14 @@ impl Parser {
                     let array = Expr::new(ExprKind::Local(id), d.ty.clone(), loc);
                     stmts.push(Stmt::Expr(self.memset_zero(array, loc)));
                 }
+                if let Some(function) = attrs.with(more).cleanup {
+                    let call = self.cleanup(function, id, loc)?;
+                    if !items.is_empty() {
+                        stmts.push(Stmt::Decl(std::mem::take(&mut items)));
+                    }
+                    stmts.push(Stmt::Cleanup(Rc::new(call)));
+                    self.fctx().within.push(Within::Cleanup(id));
+                }
             }
             if !self.eat(",") {
                 break;
@@ -3972,6 +4008,49 @@ impl Parser {
             stmts.push(Stmt::Decl(items));
         }
         Ok(Stmt::Seq(stmts))
+    }
+
+    /// The call that the attribute `cleanup` of the local `id` makes when its
+    /// scope is left, that of a function on the address of the variable; the
+    /// name of the function is the token at `function`. GCC and clang leave
+    /// the attribute, with a warning, on what is not a variable of a block
+    /// with automatic storage, and so does RYVEX.
+    fn cleanup(&mut self, function: usize, id: u32, loc: Loc) -> Result<Expr> {
+        let after = std::mem::replace(&mut self.pos, function);
+        let at = self.loc();
+        if self.dialect.exceptions {
+            return err(at, "the attribute 'cleanup' is not supported with -fexceptions");
+        }
+        let name = self.peek().text.clone();
+        let mut callee = self.primary()?;
+        self.pos = after;
+        // The copy of the unit of an inline function, as in another call.
+        if let Some(copy) = self.gnu_copies.get(&name)
+            && matches!(callee.kind, ExprKind::Global(_))
+        {
+            callee.kind = ExprKind::Global(copy.clone());
+        }
+        let callee = self.rvalue(callee);
+        let Some(f) = callee.ty.func().cloned() else {
+            return err(at, format!("'{name}', the argument of the attribute 'cleanup', is not a function"));
+        };
+        let ty = self.fctx().locals[id as usize].ty.clone();
+        let l = &self.fctx().locals[id as usize];
+        let cv = Cv { constant: l.quals.constant & 1 != 0, volatile: l.volatile };
+        let address = self.address_of(Expr::new(ExprKind::Local(id), ty, loc).qualified(cv), loc)?;
+        self.finish_call(callee, f, vec![address], at)
+    }
+
+    /// `return e;` (`e` of the type of the result), which leaves scopes of
+    /// variables with `cleanup`: the value is computed, then they are
+    /// cleaned.
+    fn return_after(&mut self, e: Expr, loc: Loc) -> Stmt {
+        let ty = e.ty.value().clone();
+        let id = self.add_local(".return".into(), ty.clone(), 1, false, loc);
+        let kind = if ty.is_aggregate_value() { InitKind::Copy(e) } else { InitKind::Scalar(e, None) };
+        let init = Init { items: vec![InitItem { offset: 0, kind }] };
+        let value = Expr::new(ExprKind::Local(id), ty, loc);
+        Stmt::Seq(vec![Stmt::Decl(vec![(id, Some(init))]), Stmt::Leave, Stmt::Return(Some(value), loc)])
     }
 
     /// `memset(&object, 0, sizeof object)`, for an array of variable
@@ -4098,7 +4177,9 @@ impl Parser {
                 let ty = promote(&e.ty);
                 let e = self.cast(e, &ty);
                 self.expect(")")?;
-                self.fctx().switches.push(SwitchCtx { cases: vec![], taken: BTreeMap::new(), default: false, ty });
+                let within = self.fctx().within.len();
+                let (cases, taken) = (vec![], BTreeMap::new());
+                self.fctx().switches.push(SwitchCtx { within, cases, taken, default: false, ty });
                 self.fctx().breakable += 1;
                 let body = self.stmt();
                 self.fctx().breakable -= 1;
@@ -4132,7 +4213,7 @@ impl Parser {
                         let name = self.types.name(&e.ty);
                         return err(e.loc, format!("a computed goto to a value of type '{name}', not a pointer"));
                     }
-                    self.fctx().computed_goto.get_or_insert(loc);
+                    self.fctx().computed_gotos.push((within.clone(), loc));
                     let e = self.cast(e, &self.size_type());
                     return Ok(Stmt::GotoValue(e, within, loc));
                 }
@@ -4145,9 +4226,13 @@ impl Parser {
             "return" => {
                 self.pos += 1;
                 let ret = self.fctx().ret.clone();
+                let cleaned = self.fctx().within.iter().any(|w| matches!(w, Within::Cleanup(_)));
                 if self.eat(";") {
                     if !ret.is_void() && self.fctx().name.as_ref() != "main" {
                         // Allowed by C for a caller that ignores the value.
+                    }
+                    if cleaned {
+                        return Ok(Stmt::Seq(vec![Stmt::Leave, Stmt::Return(None, loc)]));
                     }
                     return Ok(Stmt::Return(None, loc));
                 }
@@ -4156,11 +4241,18 @@ impl Parser {
                 if ret.is_void() {
                     // `return f();` in a void function, with f void.
                     if e.ty.is_void() {
-                        return Ok(Stmt::Block(vec![Stmt::Expr(e), Stmt::Return(None, loc)]));
+                        let mut stmts = vec![Stmt::Expr(e), Stmt::Return(None, loc)];
+                        if cleaned {
+                            stmts.insert(1, Stmt::Leave);
+                        }
+                        return Ok(Stmt::Block(stmts));
                     }
                     return err(e.loc, "a void function returns a value");
                 }
                 let e = self.assign_conv(e, &ret, "return")?;
+                if cleaned {
+                    return Ok(self.return_after(e, loc));
+                }
                 Ok(Stmt::Return(Some(e), loc))
             }
             "asm" | "__asm__" | "__asm" => self.asm_stmt(),
@@ -4200,6 +4292,7 @@ impl Parser {
                 let lo = self.case_value()?;
                 let hi = if self.eat("...") { self.case_value()? } else { lo };
                 self.expect(":")?;
+                self.reached_by_switch(loc)?;
                 let Some(sw) = self.fctx().switches.last_mut() else { return err(loc, "'case' outside a switch") };
                 let ty = sw.ty.clone();
                 let (lo, hi) = (
@@ -4235,6 +4328,7 @@ impl Parser {
             "default" => {
                 self.pos += 1;
                 self.expect(":")?;
+                self.reached_by_switch(loc)?;
                 let Some(sw) = self.fctx().switches.last_mut() else {
                     return err(loc, "'default' outside a switch");
                 };
@@ -4244,6 +4338,16 @@ impl Parser {
                 Ok(Some(Stmt::Default))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Refuses a label of a `switch`, at `loc`, in a scope that begins after
+    /// the start of the `switch` and that no jump may enter.
+    fn reached_by_switch(&mut self, loc: Loc) -> Result<()> {
+        let ctx = self.fctx();
+        match ctx.switches.last().and_then(|sw| ctx.within.get(sw.within)) {
+            Some(scope) => err(loc, format!("a switch into {}", scope.name())),
+            None => Ok(()),
         }
     }
 

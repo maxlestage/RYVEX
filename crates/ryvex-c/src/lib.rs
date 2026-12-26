@@ -509,6 +509,11 @@ pub struct Options {
     /// (`-fgnu89-inline`): an `inline` definition is an external one, and
     /// an `extern inline` one is only there to be inlined.
     pub gnu89_inline: bool,
+    /// `-fexceptions`: an exception of C++ may go through the functions of
+    /// the unit, where a variable with the attribute `cleanup` would have to
+    /// be cleaned on its way, which RYVEX does not do: the attribute is
+    /// then refused.
+    pub exceptions: bool,
     /// The version of GCC the unit is told of (`-fgnuc-version=4.2.1`, the
     /// one clang claims): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
     /// the macro that names the rule of its `inline` functions, and
@@ -567,6 +572,8 @@ pub struct Dialect {
     pub common: bool,
     /// [`Options::limited_range`].
     pub limited_range: bool,
+    /// [`Options::exceptions`].
+    pub exceptions: bool,
 }
 
 impl Dialect {
@@ -600,6 +607,7 @@ impl Options {
             no_restrict: c89,
             common: self.common,
             limited_range: self.limited_range,
+            exceptions: self.exceptions,
         }
     }
 
@@ -714,6 +722,7 @@ impl Default for Options {
             fp_contract: FpContract::On,
             standard: Standard::C17,
             gnu89_inline: false,
+            exceptions: false,
             gnuc_version: None,
             common: false,
             limited_range: false,
@@ -911,6 +920,7 @@ impl Preprocessed {
             (d.no_restrict, b"no restrict\0"),
             (d.common, b"-fcommon\0"),
             (d.limited_range, b"-fcx-limited-range\0"),
+            (d.exceptions, b"-fexceptions\0"),
         ] {
             if on {
                 out.extend_from_slice(name);

@@ -1165,7 +1165,7 @@ impl Parser {
         Some(Expr { constant: true, ..e })
     }
 
-    fn address_of(&self, e: Expr, loc: Loc) -> Result<Expr> {
+    pub(super) fn address_of(&self, e: Expr, loc: Loc) -> Result<Expr> {
         if let ExprKind::Member(_, f) = &e.kind
             && f.bits.is_some()
         {
@@ -1365,7 +1365,7 @@ impl Parser {
 
     // --- Primary expressions ---
 
-    fn primary(&mut self) -> Result<Expr> {
+    pub(super) fn primary(&mut self) -> Result<Expr> {
         let loc = self.loc();
         let t = self.peek().clone();
         match t.kind {
