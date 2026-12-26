@@ -446,7 +446,8 @@ pub fn refuse_stack_args(f: &Function, target: &str, room: u32) -> crate::Result
 ///
 /// - The next value of a phi, itself plus a constant, that the block goes
 ///   on to compute before a read of the phi, goes after it: before what
-///   reads that value first, or to the end of the block.
+///   reads that value first, or to the end of the block (before the call of
+///   an `invoke`).
 /// - A branch back that compares the phi with a constant compares the next
 ///   value, with that constant and the step (`n - 1 != -1` for `n != 0`,
 ///   whatever the wrap), when nothing else reads the phi after: kept only
@@ -492,7 +493,8 @@ fn latches(f: &mut Function, address: u64) -> Vec<Option<Block>> {
                 let (cond, k, old) = term;
                 let t = f.value_type(x);
                 let k = f.add_inst(Inst::Iconst(k), Some(t));
-                f.blocks[0].insts.push(k);
+                let end = room_at_end(f, Block(0));
+                f.blocks[0].insts.insert(end, k);
                 let c = f.add_inst(Inst::Icmp(cond, x, k), Some(Type::I8));
                 let block = f.block_mut(b);
                 block.insts.retain(|&v| Some(v) != old);
@@ -543,6 +545,17 @@ fn next_value(f: &Function, p: Value, x: Value) -> Option<(Vec<Value>, u64)> {
     Some((chain, step?))
 }
 
+/// Where an instruction may go last in a block: at its end, but before the
+/// call that an `invoke` ends it with, which has to stay the last (and what
+/// is after it does not run when it unwinds).
+pub(crate) fn room_at_end(f: &Function, b: Block) -> usize {
+    let insts = &f.block(b).insts;
+    match f.block(b).term {
+        Term::Invoke(..) => insts.iter().rposition(|&v| f.inst(v).is_call()).unwrap_or(insts.len()),
+        _ => insts.len(),
+    }
+}
+
 /// Moves `chain`, which computes the next value of a phi `p` in the block
 /// `b`, after the reads of `p` that come later there, if none of its values
 /// is read before (see [`latches`]).
@@ -566,7 +579,7 @@ fn sink(f: &mut Function, b: Block, p: Value, chain: &[Value]) {
             }
         }
     }
-    let to = after().find(|&(_, &v)| reads(v, &|a| chain.contains(&a))).map_or(insts.len(), |(i, _)| i);
+    let to = after().find(|&(_, &v)| reads(v, &|a| chain.contains(&a))).map_or(room_at_end(f, b), |(i, _)| i);
     if last.is_none_or(|last| last >= to) {
         return;
     }
@@ -1162,6 +1175,71 @@ b2:
         let Term::Br(c, ..) = p.func.block(Block(1)).term else { panic!("{}", p.func) };
         let Inst::Icmp(ICond::Ne, Value(13), k) = *p.func.inst(c) else { panic!("{}", p.func) };
         assert!(matches!(p.func.inst(k), Inst::Iconst(u64::MAX)), "{}", p.func);
+    }
+
+    /// The call of an `invoke` stays the last of its block: what would go to
+    /// the end of the block goes before it, as it would not run when the
+    /// call unwinds. The constant of a branch, in an entry block that ends
+    /// with an `invoke`, too.
+    #[test]
+    fn nothing_moves_after_the_call_of_an_invoke() {
+        // The step of `v4`, read again by the call: it goes past `v6`.
+        let p = Prepared::new(
+            &parse::function(
+                "fn @f(i64) -> i64 personality @p {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 9
+  jump b1
+b1:
+  v4:i64 = phi [b0: v0], [b3: v5]
+  v5:i64 = add v4, v1
+  v6:i64 = mul v4, v2
+  call @g(v6)
+  invoke b3, b2
+b2:
+  v8:ptr = landingpad catch null
+  jump b3
+b3:
+  v9:i8 = icmp ne v5, v2
+  br v9, b1, b4
+b4:
+  ret v5
+}
+",
+            )
+            .unwrap(),
+        );
+        ryvex_ir::verify::function(&p.func).unwrap();
+        assert_eq!(p.func.block(Block(1)).insts[..3], [4, 6, 5].map(Value), "{}", p.func);
+        // The constant that the branch of `b1` compares with.
+        let p = Prepared::new(
+            &parse::function(
+                "fn @f(i64) personality @p {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst -1
+  call @g(v0)
+  invoke b1, b3
+b1:
+  v3:i64 = phi [b0: v0], [b1: v4]
+  v4:i64 = add v3, v1
+  call @g(v3)
+  br v3, b1, b2
+b2:
+  ret
+b3:
+  v6:ptr = landingpad catch null
+  ret
+}
+",
+            )
+            .unwrap(),
+        );
+        ryvex_ir::verify::function(&p.func).unwrap();
+        let Term::Br(c, ..) = p.func.block(Block(1)).term else { panic!("{}", p.func) };
+        assert!(matches!(p.func.inst(c), Inst::Icmp(ICond::Ne, Value(4), _)), "{}", p.func);
     }
 
     /// What the phi held is read after the loop, or the copies stay: the

@@ -3,7 +3,7 @@
 //! shifts, masks and additions that every backend has (see [`expand`]).
 
 use ryvex_ir::analysis::{Cfg, DomTree, loops, possible_bits};
-use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
 
 /// The function with each operation on bits for which `native` is false
 /// replaced by what computes it (the values keep their numbers). A function
@@ -24,7 +24,8 @@ use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wr
 /// is one.
 ///
 /// In a loop, a mask that takes several instructions on many processors is
-/// computed once, at the end of the entry block.
+/// computed once, at the end of the entry block (before the call of an
+/// `invoke`).
 pub fn expand<'a>(
     f: &'a Function,
     narrow: bool,
@@ -60,7 +61,8 @@ pub fn expand<'a>(
         }
         g.blocks[b].insts = out;
     }
-    g.blocks[0].insts.extend(masks);
+    let end = crate::prepare::room_at_end(&g, Block(0));
+    g.blocks[0].insts.splice(end..end, masks);
     std::borrow::Cow::Owned(g)
 }
 
@@ -426,6 +428,35 @@ b2:
             let run = |m: &Module| interp::run(m, "f", &[x], 100_000).expect("runs").code;
             assert_eq!(run(&m), run(&n), "{x}");
         }
+    }
+
+    /// Also when the entry block ends with an `invoke`: the masks go before
+    /// its call, as the loop may be reached by unwinding.
+    #[test]
+    fn the_masks_of_a_loop_go_before_the_call_of_an_invoke() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i64) -> i64 personality @p {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 40
+  call @g(v0)
+  invoke b2, b1
+b1:
+  v3:ptr = landingpad catch null
+  jump b2
+b2:
+  v4:i64 = phi [b0: v0], [b1: v1], [b2: v5]
+  v5:i64 = ctz v4
+  br v5, b2, b3
+b3:
+  ret v5
+}
+",
+        )
+        .unwrap();
+        let g = expand(&f, false, &|_, _| false).into_owned();
+        verify::function(&g).unwrap();
+        assert!(g.blocks[0].insts.len() > f.blocks[0].insts.len(), "{g}");
     }
 
     #[test]
