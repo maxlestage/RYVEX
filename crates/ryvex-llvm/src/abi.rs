@@ -989,6 +989,103 @@ fn has_vector(lay: &Layout, ty: &Ty, small: bool) -> Result<bool, Error> {
     })
 }
 
+/// A scalar of a value as LLVM counts them: an integer whole whatever its
+/// width, a pointer as one.
+struct Scalar {
+    float: bool,
+    bits: u64,
+    offset: u64,
+}
+
+/// The scalars of a value, in order; those of a vector are its elements.
+fn add_scalars(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<Scalar>) -> Result<(), Error> {
+    let mut one = |float, bits| out.push(Scalar { float, bits, offset: base });
+    match lay.resolve(ty)? {
+        Ty::Int(b) => one(false, u64::from(*b)),
+        Ty::Ptr => one(false, 8 * lay.ptr_bytes),
+        Ty::Half | Ty::BFloat => one(true, 16),
+        Ty::Float => one(true, 32),
+        Ty::Double => one(true, 64),
+        Ty::Array(n, e) | Ty::Vector(n, e) => {
+            let size = lay.size(e)?;
+            for i in 0..*n {
+                add_scalars(lay, e, base + i * size, out)?;
+            }
+        }
+        Ty::Struct(fields, packed) => {
+            for (f, at) in fields.iter().zip(lay.offsets(fields, *packed)?.0) {
+                add_scalars(lay, f, base + at, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether LLVM passes a value of a type without a vector otherwise than
+/// RYVEX does, by its address or in other places: with a function of another
+/// module they would not meet.
+///
+/// A front-end that follows the convention of C writes none of these, but
+/// for a result of Rust's own convention, a pair of two scalars.
+///
+/// - Results: LLVM returns through memory those that have more parts than
+///   the registers it gives to results, two of any kind on RISC-V and
+///   LoongArch, two integers and two floats on MIPS64, four integers on
+///   PowerPC64 and s390x, three on i686, where the floats are in st0 and
+///   st1. RYVEX goes on in the next registers.
+/// - An integer wider than two words, and any one wider than a word on
+///   s390x, is passed by its address on RISC-V, LoongArch and s390x.
+/// - One wider than a word in an aggregate starts at an even register, or
+///   not, as it does alone; and so do the words of a wider one on AArch64.
+/// - An array of small integers is not divided between the registers and the
+///   stack on AArch64 and PowerPC64, where each takes its size.
+pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, inreg: bool) -> Result<bool, Error> {
+    let abi = lay.abi;
+    let resolved = lay.resolve(ty)?;
+    // Those are for `split_vectors` to say.
+    if has_vector(lay, ty, false)? {
+        return Ok(false);
+    }
+    let mut all = vec![];
+    if lay.size(ty)? <= 256 {
+        add_scalars(lay, ty, 0, &mut all)?;
+    }
+    let floats = all.iter().filter(|s| s.float).count();
+    let word = 8 * lay.ptr_bytes;
+    let words: u64 = all.iter().filter(|s| !s.float).map(|s| s.bits.div_ceil(word)).sum();
+    let widest = all.iter().filter(|s| !s.float).map(|s| s.bits).max().unwrap_or(0);
+    let of = |bits: u64| all.iter().filter(|s| s.float && s.bits == bits).count();
+    if result {
+        return Ok(match abi {
+            Abi::Lp64d | Abi::La64 => words + floats as u64 > 2,
+            Abi::N64 => words > 2 || floats > 2,
+            Abi::S390x => widest > 64 || words > 4 || floats > 4,
+            Abi::Elfv2 => words > 4,
+            Abi::V9 => !inreg && of(32) > 1,
+            Abi::I386 => words > 3 || floats > 1 || floats == 1 && !all[0].float,
+            Abi::Win64 => of(64) > 1,
+            _ => false,
+        });
+    }
+    let aggregate = matches!(resolved, Ty::Struct(..) | Ty::Array(..));
+    let wide_inside = all.iter().any(|s| aggregate && !s.float && s.bits > 64 && s.offset > 0);
+    let small_array =
+        matches!(resolved, Ty::Array(n, e) if *n > 1 && matches!(lay.resolve(e), Ok(Ty::Int(b)) if *b < 64));
+    Ok(match abi {
+        Abi::Lp64d | Abi::La64 => widest > 128 || wide_inside,
+        Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => widest > 128 || aggregate && widest > 64 || small_array,
+        Abi::S390x => widest > 64,
+        Abi::Elfv2 => {
+            let second = |s: &Scalar| s.float && s.bits == 32 && s.offset % 8 == 4;
+            small_array || matches!(resolved, Ty::Struct(..)) && all.iter().any(second)
+        }
+        Abi::V9 => wide_inside,
+        Abi::I386 => !aggregate && matches!(widest, 97..=128),
+        _ => false,
+    })
+}
+
 /// Starts the values that the convention aligns on 16 bytes at an even
 /// place, with a word before those that would start at an odd one. The
 /// places are the integer registers and then the words of the stack.

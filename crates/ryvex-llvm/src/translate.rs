@@ -376,16 +376,19 @@ fn check_ymm(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Err
     Ok(())
 }
 
-/// The refusal of a vector RYVEX and LLVM do not pass alike
-/// ([`abi::split_vectors`]).
-fn check_vectors<'t>(
+/// The refusal of a value RYVEX and LLVM do not pass alike
+/// ([`abi::split_vectors`], [`abi::unlike_llvm`]); `inreg` is that of the
+/// result.
+fn check_shared<'t>(
     lay: &Layout,
     name: &str,
     types: impl Iterator<Item = &'t Ty>,
     result: &'t Ty,
+    inreg: bool,
 ) -> Result<(), Error> {
     for (ty, what) in types.map(|t| (t, "an argument")).chain([(result, "a result")]) {
-        if *ty != Ty::Void && abi::split_vectors(lay, ty, what == "a result")? {
+        let of = what == "a result";
+        if *ty != Ty::Void && (abi::split_vectors(lay, ty, of)? || abi::unlike_llvm(lay, ty, of, inreg)?) {
             return err(format!("{name}: {what} of type {} shared with another module is not supported", show(ty)));
         }
     }
@@ -419,7 +422,7 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     abi::halves(&mut passes, f.params.len())?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
     if !f.is_declaration() && !is_ours(f) {
-        check_vectors(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret)?;
+        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, f.ret_attrs.inreg)?;
     }
     abi::settle_sysv(lay, &types, &mut passes, false)?;
     let settled = abi::settle(lay, &types, &mut passes, f.params.first().is_some_and(|p| p.attrs.sret.is_some()))?;
@@ -454,7 +457,7 @@ fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
         f.params.iter().map(|p| abi32::pass(lay, &p.ty, &p.attrs, false, base)).collect::<Result<Vec<_>, _>>()?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
     if !f.is_declaration() && !is_ours(f) {
-        check_vectors(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret)?;
+        check_shared(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret, f.ret_attrs.inreg)?;
     }
     let placed = abi32::place(lay, &types, &passes, types.len(), base, f.varargs && !f.is_declaration())?;
     let sret = abi == Abi::I386 && f.params.first().is_some_and(|p| p.attrs.sret.is_some());
@@ -3601,7 +3604,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         abi::halves(&mut passes, nfixed)?;
         let ours = known.is_some_and(is_ours);
         if !ours {
-            check_vectors(self.lay(), "a call", types.iter().copied(), ret)?;
+            check_shared(self.lay(), "a call", types.iter().copied(), ret, ret_attrs.inreg)?;
         }
         abi::settle_sysv(self.lay(), &types, &mut passes, !ours)?;
         abi::settle(self.lay(), &types, &mut passes, sret_arg)?;

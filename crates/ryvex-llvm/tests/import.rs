@@ -2802,3 +2802,72 @@ fn vectors_wider_than_128_bits_in_memory() {
     assert_eq!(bytes(fields, Arch::S390x, "E-i64:64-f128:64-v128:64").len(), 24);
     assert_eq!(bytes(fields, Arch::Riscv64, "e-i64:64-i128:128").len(), 32);
 }
+
+/// Values that LLVM passes by their address or in other registers than
+/// RYVEX are refused between two modules, and taken within one; those both
+/// pass alike are taken.
+#[test]
+fn values_passed_otherwise_than_llvm_are_refused() {
+    use Arch::*;
+    let result = |ty: &str, linkage: &str| {
+        format!(
+            "define {linkage} {ty} @g(ptr %p) {{\n  %x = load {ty}, ptr %p\n  ret {ty} %x\n}}\n\
+             define void @f(ptr %p) {{\n  %x = call {ty} @g(ptr %p)\n  store {ty} %x, ptr %p\n  ret void\n}}\n"
+        )
+    };
+    let argument = |ty: &str, linkage: &str| {
+        format!(
+            "define {linkage} void @g(ptr %p, {ty} %x) {{\n  store {ty} %x, ptr %p\n  ret void\n}}\n\
+             define void @f(ptr %p) {{\n  %x = load {ty}, ptr %p\n  call void @g(ptr %p, {ty} %x)\n  ret void\n}}\n"
+        )
+    };
+    let refused: &[(bool, &str, &[Arch])] = &[
+        (true, "{ i64, i128 }", &[Riscv64, Loongarch64, Mips64el, S390x, I686]),
+        (true, "{ i64, i64, i64 }", &[Riscv64, Loongarch64, Mips64el, I686]),
+        (true, "[3 x double]", &[Riscv64, Loongarch64, Mips64el, I686]),
+        (true, "{ i64, double, double }", &[Riscv64, Loongarch64]),
+        (true, "i192", &[Riscv64, Loongarch64, Mips64el, S390x, I686]),
+        (true, "i128", &[S390x, I686]),
+        (true, "[5 x i64]", &[Ppc64le]),
+        (true, "{ float, float }", &[Sparc64, I686]),
+        (true, "{ i32, float }", &[I686]),
+        (false, "i192", &[Riscv64, Loongarch64, S390x, Aarch64]),
+        (false, "i128", &[S390x, I686]),
+        (false, "{ i64, i128 }", &[Riscv64, Loongarch64, S390x, Aarch64, Sparc64]),
+        (false, "[2 x i32]", &[Aarch64, Ppc64le]),
+        (false, "{ float, float }", &[Ppc64le]),
+    ];
+    for (of, ty, archs) in refused {
+        for &arch in *archs {
+            let text = if *of { result(ty, "") } else { argument(ty, "") };
+            let e = ryvex_llvm::import(&text, arch).err().unwrap_or_else(|| panic!("{} takes {text}", arch.name()));
+            assert!(e.message.contains("shared with another module"), "{e}");
+            let text = if *of { result(ty, "internal") } else { argument(ty, "internal") };
+            ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name()));
+        }
+    }
+    let every = [X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, S390x, Sparc64, I686];
+    let taken: &[(bool, &str, &[Arch])] = &[
+        (true, "{ i32, i32 }", &every),
+        (true, "{ i8, i64 }", &every),
+        (true, "i128", &[X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, Sparc64]),
+        (true, "{ i64, i64 }", &every[..8]),
+        (true, "{ double, double }", &every[..8]),
+        (true, "{ i64, i128 }", &[Aarch64, Ppc64le, Sparc64]),
+        (false, "i128", &[X86_64, Aarch64, Riscv64, Loongarch64, Ppc64le, Mips64el, Sparc64]),
+        (false, "[2 x i64]", &every),
+        (false, "[4 x float]", &[Aarch64, Ppc64le, Riscv64]),
+        (false, "{ i64, double }", &every),
+    ];
+    for (of, ty, archs) in taken {
+        for &arch in *archs {
+            let text = if *of { result(ty, "") } else { argument(ty, "") };
+            ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name()));
+        }
+    }
+    let windows = ryvex_codegen::Target::new(X86_64, ryvex_codegen::Os::Windows);
+    assert!(ryvex_llvm::import_for(&result("{ double, double }", ""), windows).is_err());
+    for ty in ["{ float, float }", "<2 x double>", "<4 x double>"] {
+        ryvex_llvm::import_for(&result(ty, ""), windows).unwrap();
+    }
+}
