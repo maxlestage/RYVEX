@@ -281,6 +281,9 @@ pub enum Pass {
     /// one register of SSE, as the `f64` of its bits, the first float in the
     /// low half (see [`float_pairs`]).
     FloatPair,
+    /// Such a vector once the registers of SSE are taken: LLVM makes one of
+    /// 16 bytes of it, which takes 16 bytes of the stack, aligned.
+    PairOnStack,
     /// Windows on x86-64: a vector of SSE (see [`xmm_parts`]), its `parts`
     /// pieces of 16 bytes each in a copy aligned to 16 that the caller
     /// makes, and passed by their addresses, one position each.
@@ -338,6 +341,7 @@ impl Pass {
             Pass::ByVal32 { size, .. } => vec![Piece::new(Type::I32, false); size.div_ceil(4) as usize],
             Pass::Bits(types) => types.iter().map(|&t| Piece::new(bits_of(t), false)).collect(),
             Pass::FloatPair => vec![Piece::new(Type::F64, false)],
+            Pass::PairOnStack => vec![Piece::new(Type::Vector(Lane::F64), false)],
             Pass::Vector { parts } => vec![Piece::new(Type::Ptr, false); *parts as usize],
             Pass::Whole(t) => vec![Piece::new(*t, false)],
             Pass::Neon(members) => members.iter().map(|m| Piece::new(m.ty(), false)).collect(),
@@ -668,7 +672,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         if matches!(ty, Ty::Vector(..)) {
             return Ok(Pass::FloatPair);
         }
-        if !float_pairs(lay, ty)?.is_empty() && split_vectors(lay, ty)? {
+        if split_vectors(lay, ty, false)? {
             // Never with a function of another module.
             return Ok(Pass::Leaves(lay.crossing(ty)?));
         }
@@ -911,6 +915,8 @@ pub fn settle_sysv(lay: &Layout, types: &[&Ty], passes: &mut [Pass], caller: boo
                 align = 16;
             }
             Pass::Words { .. } if *lay.resolve(ty)? == Ty::X86Fp80 => align = 16,
+            // Placed below, as the vector of 16 bytes it becomes.
+            Pass::FloatPair if floats == 8 => *pass = Pass::PairOnStack,
             _ => {}
         }
         let to = stack.next_multiple_of(align);
@@ -941,19 +947,39 @@ fn padding(pass: &Pass) -> u64 {
     }
 }
 
-/// Whether a value has a vector that LLVM passes in vector registers and
-/// RYVEX by its elements: with a function of another module they would not
-/// meet. On x86-64 System V and PowerPC64; elsewhere clang writes none.
-pub fn split_vectors(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
-    if !matches!(lay.abi, Abi::SysV | Abi::Elfv2) || whole(lay, ty).is_some() {
+/// Whether a value has a vector that LLVM passes in vector registers, or
+/// by its address, and RYVEX by its elements: with a function of another
+/// module they would not meet. Those they pass alike are [`whole`], those of
+/// [`neon`] and of [`xmm_parts`], on x86-64 a vector of one element, which is
+/// that element, and on System V the small ones ([`float_pairs`]) and as a
+/// `result` one of 32 bytes ([`RetForm::Halves`]).
+///
+/// What LLVM does with another goes by the target and the extensions of the
+/// function: AArch64 widens the elements of the `<4 x i8>` that clang writes
+/// as a result, s390x and LoongArch have registers of vectors, RISC-V and
+/// SPARC64 pass some by their address.
+pub fn split_vectors(lay: &Layout, ty: &Ty, result: bool) -> Result<bool, Error> {
+    if whole(lay, ty).is_some() || neon(lay, ty).is_some() || result && vector32(lay, ty).is_some() {
         return Ok(false);
     }
+    let ty = lay.resolve(ty)?;
+    if xmm_parts(lay, ty)?.is_some() {
+        return Ok(false);
+    }
+    // An argument that is an aggregate with a small vector is taken apart.
+    has_vector(lay, ty, result || matches!(ty, Ty::Vector(..)))
+}
+
+/// Whether a type is or has a vector; on x86-64 not one of one element, nor
+/// on System V a small one where they are passed as such (`small`).
+fn has_vector(lay: &Layout, ty: &Ty, small: bool) -> Result<bool, Error> {
     Ok(match lay.resolve(ty)? {
-        Ty::Vector(n, _) => *n > 1 && float_pairs(lay, ty)?.is_empty(),
-        Ty::Array(_, e) => split_vectors(lay, e)? || small_integers(lay, e)?,
+        Ty::Vector(n, _) if lay.arch == Arch::X86_64 => *n > 1 && !(small && !float_pairs(lay, ty)?.is_empty()),
+        Ty::Vector(..) => true,
+        Ty::Array(_, e) => has_vector(lay, e, small)?,
         Ty::Struct(fields, _) => {
             for f in fields {
-                if split_vectors(lay, f)? || small_integers(lay, f)? {
+                if has_vector(lay, f, small)? {
                     return Ok(true);
                 }
             }

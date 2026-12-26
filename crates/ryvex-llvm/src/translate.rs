@@ -21,8 +21,8 @@ use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
-    BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp,
-    Value, Wrap,
+    BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Lane, Linkage, Module, Term, Type,
+    UnOp, Value, Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -378,11 +378,15 @@ fn check_ymm(cx: &ModCx, m: &llvm::Module, f: &llvm::Function) -> Result<(), Err
 
 /// The refusal of a vector RYVEX and LLVM do not pass alike
 /// ([`abi::split_vectors`]).
-fn check_vectors<'t>(lay: &Layout, name: &str, types: impl Iterator<Item = &'t Ty>) -> Result<(), Error> {
-    for ty in types {
-        if abi::split_vectors(lay, ty)? {
-            let what = format!("an argument of type {}", show(ty));
-            return err(format!("{name}: {what} shared with another module is not supported"));
+fn check_vectors<'t>(
+    lay: &Layout,
+    name: &str,
+    types: impl Iterator<Item = &'t Ty>,
+    result: &'t Ty,
+) -> Result<(), Error> {
+    for (ty, what) in types.map(|t| (t, "an argument")).chain([(result, "a result")]) {
+        if *ty != Ty::Void && abi::split_vectors(lay, ty, what == "a result")? {
+            return err(format!("{name}: {what} of type {} shared with another module is not supported", show(ty)));
         }
     }
     Ok(())
@@ -415,7 +419,7 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     abi::halves(&mut passes, f.params.len())?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
     if !f.is_declaration() && !is_ours(f) {
-        check_vectors(lay, &format!("@{}", f.name), types.iter().copied())?;
+        check_vectors(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret)?;
     }
     abi::settle_sysv(lay, &types, &mut passes, false)?;
     let settled = abi::settle(lay, &types, &mut passes, f.params.first().is_some_and(|p| p.attrs.sret.is_some()))?;
@@ -449,6 +453,9 @@ fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let passes =
         f.params.iter().map(|p| abi32::pass(lay, &p.ty, &p.attrs, false, base)).collect::<Result<Vec<_>, _>>()?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
+    if !f.is_declaration() && !is_ours(f) {
+        check_vectors(lay, &format!("@{}", f.name), types.iter().copied(), &f.ret)?;
+    }
     let placed = abi32::place(lay, &types, &passes, types.len(), base, f.varargs && !f.is_declaration())?;
     let sret = abi == Abi::I386 && f.params.first().is_some_and(|p| p.attrs.sret.is_some());
     let sret_ret = abi.returns_sret() && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
@@ -1839,6 +1846,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                     self.halves_received(&p.ty, vals)?
                 }
                 Pass::FloatPair => self.sse_elements(&p.ty, mine[0])?,
+                Pass::PairOnStack => {
+                    let low = self.unpack(mine[0])[0];
+                    self.sse_elements(&p.ty, low)?
+                }
                 Pass::Whole(_) => self.unpack(mine[0]),
                 Pass::Neon(members) => self.neon_elements(members, &mine),
                 // The caller's copy of each 16 bytes, gathered in one.
@@ -3590,7 +3601,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         abi::halves(&mut passes, nfixed)?;
         let ours = known.is_some_and(is_ours);
         if !ours {
-            check_vectors(self.lay(), "a call", types.iter().copied())?;
+            check_vectors(self.lay(), "a call", types.iter().copied(), ret)?;
         }
         abi::settle_sysv(self.lay(), &types, &mut passes, !ours)?;
         abi::settle(self.lay(), &types, &mut passes, sret_arg)?;
@@ -4115,6 +4126,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             Pass::FloatPair => vec![self.sse_register(&vs)],
+            Pass::PairOnStack => {
+                let low = self.sse_register(&vs);
+                let zero = self.fconst(Type::F64, 0.0);
+                vec![self.pack(Type::Vector(Lane::F64), &[low, zero])]
+            }
             Pass::Whole(t) => vec![self.pack(*t, &vs)],
             Pass::Neon(members) => self.neon_registers(members, &vs),
             Pass::Vector { parts } => {

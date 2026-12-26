@@ -214,7 +214,7 @@ fn smallest_and_greatest_of_vectors_of_i128() {
     ] {
         let body = format!("  %r = call <2 x i128> @llvm.{op}.v2i128(<2 x i128> %x, <2 x i128> %y)\n");
         let text = format!(
-            "define i32 @t(<2 x i128> %x, <2 x i128> %y) noinline {{\n{body}  \
+            "define internal i32 @t(<2 x i128> %x, <2 x i128> %y) noinline {{\n{body}  \
              %c = icmp eq <2 x i128> %r, <i128 {first}, i128 {second}>\n  %b = bitcast <2 x i1> %c to i2\n  \
              %z = zext i2 %b to i32\n  ret i32 %z\n}}\n\
              define i32 @main() {{\n  %r = call i32 @t(<2 x i128> {x}, <2 x i128> {y})\n  ret i32 %r\n}}\n"

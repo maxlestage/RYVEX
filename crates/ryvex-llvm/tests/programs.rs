@@ -1045,18 +1045,29 @@ fn small_vectors_of_integers_cross_calls_in_sse_registers() {
     }
     caller += "@text = constant [5 x i8] c\"%ld\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\n";
     caller += &format!("define i32 @main() {{\n{body}  ret i32 0\n}}\n");
-    let dir = TempDir::new("small_vectors");
+    calls_of_clang("small_vectors", &callee, &caller, 22);
+}
+
+/// x86-64: two modules, `caller` that has `main` and `callee`, each compiled
+/// by clang and by RYVEX: every pair prints the `lines` lines of the one
+/// clang compiles alone.
+fn calls_of_clang(name: &str, callee: &str, caller: &str, lines: usize) {
+    let dir = TempDir::new(name);
     let mut objects = vec![];
-    for (name, text) in [("callee", &callee), ("caller", &caller)] {
+    for (name, text) in [("callee", callee), ("caller", caller)] {
         let ll = dir.path(&format!("{name}.ll"));
         std::fs::write(&ll, text).unwrap();
         let theirs = dir.path(&format!("{name}-clang.o"));
         run_tool("clang", &["-O1", "-w", "-c", ll.to_str().unwrap(), "-o", theirs.to_str().unwrap()]).unwrap();
-        let (plain, _) = import(text, Arch::X86_64).unwrap();
-        let ours = dir.path(&format!("{name}.o"));
-        let obj = ryvex_x64::X64.compile(&plain).unwrap();
-        std::fs::write(&ours, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
-        objects.push([theirs, ours]);
+        let (plain, optimized) = import(text, Arch::X86_64).unwrap();
+        let mut all = vec![theirs];
+        for (level, m) in [("plain", &plain), ("optimized", &optimized)] {
+            let ours = dir.path(&format!("{name}-{level}.o"));
+            let obj = ryvex_x64::X64.compile(m).unwrap();
+            std::fs::write(&ours, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            all.push(ours);
+        }
+        objects.push(all);
     }
     let run = |i: usize, j: usize| {
         let exe = dir.path(&format!("{i}{j}"));
@@ -1065,10 +1076,134 @@ fn small_vectors_of_integers_cross_calls_in_sse_registers() {
         run_exe(&exe).unwrap()
     };
     let want = run(0, 0);
-    assert_eq!(want.0.lines().count(), 22);
-    for (i, j) in [(0, 1), (1, 0), (1, 1)] {
+    assert_eq!(want.0.lines().count(), lines);
+    for (i, j) in [(0, 1), (0, 2), (1, 0), (2, 0), (1, 1), (2, 2)] {
         assert_eq!(run(i, j), want, "{i} {j}");
     }
+}
+
+/// x86-64: the vectors of 8 bytes or less that find no register of SSE left
+/// take 16 bytes of the stack each, aligned, as LLVM passes them: named and
+/// variable, among values of 8 bytes.
+#[test]
+fn small_vectors_cross_calls_on_the_stack() {
+    if !works("clang", &["--version"]) || !works("cc", &["--version"]) || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: not an x86-64, or clang or cc is missing");
+        return;
+    }
+    let types = [("<2 x float>", 8), ("<8 x i8>", 8), ("<4 x i8>", 4), ("<2 x i32>", 8), ("<2 x half>", 4)];
+    let triple = "target triple = \"x86_64-unknown-linux-gnu\"\n";
+    let (mut callee, mut caller, mut body) = (triple.to_string(), triple.to_string(), String::new());
+    caller += "@text = constant [6 x i8] c\"%llx\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\n";
+    caller += "@bits = global i64 u0x4142434445464748\n";
+    let doubles = |name: &str| (0..7).map(|k| format!("double {name}{k}")).collect::<Vec<_>>().join(", ");
+    for (i, (ty, size)) in types.iter().enumerate() {
+        for (kind, rest) in [("n", ""), ("v", ", ...")] {
+            // The last register, then the stack: `a` is in xmm7.
+            callee += &format!(
+                "define void @{kind}{i}(ptr %to, {}, {ty} %a, {ty} %b, i64 %n, double %d, {ty} %c{rest}) {{\n",
+                doubles("%x")
+            );
+            for (k, x) in [("a", ty.to_string()), ("b", ty.to_string()), ("c", ty.to_string()), ("d", "double".into())]
+                .into_iter()
+                .enumerate()
+                .map(|(k, (x, t))| (k, format!("{t} %{x}")))
+            {
+                callee += &format!("  %p{k} = getelementptr i64, ptr %to, i64 {k}\n  store {x}, ptr %p{k}, align 1\n");
+            }
+            callee += "  ret void\n}\n";
+            caller += &format!(
+                "declare void @{kind}{i}(ptr, {}, {ty}, {ty}, i64, double, {ty}{rest})\n",
+                ["double"; 7].join(", ")
+            );
+            let t = format!("{kind}{i}");
+            let signature = if rest.is_empty() {
+                "void".to_string()
+            } else {
+                format!("void (ptr, {}, {ty}, {ty}, i64, double, {ty}, ...)", ["double"; 7].join(", "))
+            };
+            body += &format!("  %to{t} = alloca [4 x i64]\n  store [4 x i64] zeroinitializer, ptr %to{t}\n");
+            for (x, by) in [("a", 1u64), ("b", 3), ("c", 7)] {
+                body += &format!(
+                    "  %w{x}{t} = load volatile i{0}, ptr @bits\n  %m{x}{t} = mul i{0} %w{x}{t}, {by}\n  \
+                     %{x}{t} = bitcast i{0} %m{x}{t} to {ty}\n",
+                    8 * size
+                );
+            }
+            body += &format!(
+                "  call {signature} @{t}(ptr %to{t}, {}, {ty} %a{t}, {ty} %b{t}, i64 5, double 2.5, {ty} %c{t})\n",
+                (0..7).map(|k| format!("double {k}.0")).collect::<Vec<_>>().join(", ")
+            );
+            for k in 0..4 {
+                body += &format!(
+                    "  %q{k}{t} = getelementptr i64, ptr %to{t}, i64 {k}\n  %r{k}{t} = load i64, ptr %q{k}{t}\n  \
+                     call i32 (ptr, ...) @printf(ptr @text, i64 %r{k}{t})\n"
+                );
+            }
+        }
+    }
+    caller += &format!("define i32 @main() {{\n{body}  ret i32 0\n}}\n");
+    calls_of_clang("stack_vectors", &callee, &caller, 4 * 2 * types.len());
+}
+
+/// The vectors RYVEX passes by their elements and LLVM otherwise are refused
+/// between two modules, as arguments and as results, alone and in an
+/// aggregate; within a module they are not.
+#[test]
+fn vectors_passed_otherwise_than_llvm_are_refused() {
+    let cases: &[(&str, &[Arch])] = &[
+        (
+            "<4 x i8>",
+            &[
+                Arch::Aarch64,
+                Arch::Riscv64,
+                Arch::S390x,
+                Arch::Loongarch64,
+                Arch::Mips64el,
+                Arch::Sparc64,
+                Arch::Ppc64le,
+            ],
+        ),
+        ("<2 x i64>", &[Arch::Riscv64, Arch::S390x, Arch::Loongarch64, Arch::Mips64el, Arch::Sparc64, Arch::Ppc64le]),
+        ("<1 x i32>", &[Arch::Aarch64, Arch::S390x]),
+        ("{ <2 x i64> }", &[Arch::X86_64, Arch::S390x, Arch::I686]),
+        ("{ float, <2 x i64> }", &[Arch::X86_64, Arch::Aarch64]),
+        ("{ <2 x float>, i32 }", &[Arch::Aarch64, Arch::I686]),
+    ];
+    for (ty, archs) in cases {
+        for &arch in *archs {
+            for (what, given, text) in [
+                ("a result", true, format!("define {ty} @f(ptr %p) {{\n  %x = load {ty}, ptr %p\n  ret {ty} %x\n}}\n")),
+                ("an argument", true, format!("define void @f({ty} %x) {{\n  ret void\n}}\n")),
+                (
+                    "a result",
+                    true,
+                    format!("declare {ty} @g()\ndefine void @f(ptr %p) {{\n  %x = call {ty} @g()\n  ret void\n}}\n"),
+                ),
+                (
+                    "",
+                    false,
+                    format!(
+                        "define internal {ty} @g(ptr %p) {{\n  %x = load {ty}, ptr %p\n  ret {ty} %x\n}}\n\
+                         define void @f(ptr %p) {{\n  %x = call {ty} @g(ptr %p)\n  store {ty} %x, ptr %p\n  ret void\n}}\n"
+                    ),
+                ),
+            ] {
+                let got = ryvex_llvm::import(&text, arch);
+                // A target of 32 bits takes no vector in a call at all.
+                let words32 = arch == Arch::I686 && ty.starts_with('<');
+                match got {
+                    Err(e) => assert!(given && e.message.contains(what) || words32, "{}: {text}{e}", arch.name()),
+                    Ok(_) => assert!(!given, "{} takes {text}", arch.name()),
+                }
+            }
+        }
+    }
+    let windows = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Windows);
+    let text =
+        "define { <2 x float> } @f(ptr %p) {\n  %x = load { <2 x float> }, ptr %p\n  ret { <2 x float> } %x\n}\n";
+    let e = ryvex_llvm::import_for(text, windows).expect_err("refused");
+    assert!(e.message.contains("a result of type"), "{e}");
 }
 
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
