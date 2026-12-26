@@ -1549,13 +1549,16 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// The alignment of [`Fx::misaligned`], 0 when it is that of the access.
+    /// An instruction that says none has that of its type, and so has what
+    /// the translation keeps on the stack, but a part of the value may be
+    /// at any byte of it: the low word of an `i100` in big-endian memory, a
+    /// field of a packed structure.
     fn below(&self, ty: Type, off: i64) -> u32 {
-        if self.access_align == 0 {
-            return 0;
-        }
-        let at = match off {
-            0 => self.access_align,
-            off => self.access_align.min(1 << off.trailing_zeros()),
+        let at = match (self.access_align, off) {
+            (0, 0) => return 0,
+            (0, off) => 1 << off.trailing_zeros().min(4),
+            (align, 0) => align,
+            (align, off) => align.min(1 << off.trailing_zeros()),
         };
         let bytes = if ty == Type::Ptr && self.size_type() == Type::I32 { 4 } else { ty.bytes() as u64 };
         if at < bytes { at as u32 } else { 0 }

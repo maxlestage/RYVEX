@@ -259,6 +259,42 @@ fn unclean(header: &str, name: &str) -> (String, String) {
     (caller, callee)
 }
 
+/// Two modules that write and read in each other's memory an integer whose
+/// bits do not fill its words, alone, in an array and in a packed structure:
+/// in big-endian memory its low word is at no multiple of 8. No instruction
+/// says its alignment.
+fn in_memory(header: &str) -> (String, String) {
+    let [a, b] = ["77371252455336267181195265", "-316912650057057350374175801344"];
+    let check = |x: &str, y: &str| {
+        format!(
+            "  %a = load volatile i100, ptr {x}\n  %b = load i100, ptr {y}\n  %c = icmp ne i100 %a, {a}\n  \
+             %d = icmp ne i100 %b, {b}\n  %e = or i1 %c, %d\n  %r = zext i1 %e to i32\n"
+        )
+    };
+    let write = |x: &str, y: &str| {
+        format!(
+            "  %s = alloca i100\n  store volatile i100 {a}, ptr %s\n  %t = load volatile i100, ptr %s\n  \
+             store i100 %t, ptr {x}\n  store volatile i100 {b}, ptr {y}\n"
+        )
+    };
+    let field = "getelementptr (<{ i8, i100 }>, ptr @p, i32 0, i32 1)";
+    let second = "getelementptr ([2 x i100], ptr @w, i32 0, i32 1)";
+    let packed = |access: &str| access.replace(&format!("ptr {field}"), &format!("ptr {field}, align 1"));
+    let caller = format!(
+        "{header}@w = global [2 x i100] zeroinitializer\n@p = global <{{ i8, i100 }}> zeroinitializer\n\
+         declare i32 @f()\ndefine i32 @main() {{\n{}  %f = call i32 @f()\n{}  %z = or i32 %f, %r\n  ret i32 %z\n}}\n",
+        packed(&write(second, field)),
+        packed(&check("@w", field)),
+    );
+    let callee = format!(
+        "{header}@w = external global [2 x i100]\n@p = external global <{{ i8, i100 }}>\n\
+         define i32 @f() {{\n{}{}  ret i32 %r\n}}\n",
+        packed(&check(second, field)),
+        packed(&write("@w", field)),
+    );
+    (caller, callee)
+}
+
 /// The results of three or four floats, of which x86-64 has some in st0 and
 /// st1: they are refused.
 const THREE_FLOATS: [&str; 1] = ["{ double, double, double }"];
@@ -325,6 +361,10 @@ fn on(m: &'static Machine, signatures: &[Signature]) {
         cross.run(&dir, "p").0
     });
     four_ways(&dir, m.triple, unclean(&header, "main"), &[], &clang, &|a, b| {
+        cross.clang(&dir, &["-no-pie", a, b, "-o", "p"]);
+        cross.run(&dir, "p").0
+    });
+    four_ways(&dir, m.triple, in_memory(&header), &[], &clang, &|a, b| {
         cross.clang(&dir, &["-no-pie", a, b, "-o", "p"]);
         cross.run(&dir, "p").0
     });
