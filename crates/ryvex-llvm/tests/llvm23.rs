@@ -259,6 +259,41 @@ fn fills_of_an_array() {
     assert_eq!(fill("i128", "36893488147419103233", 3), want(&[1, 0, 2, 0], 3));
 }
 
+/// The intrinsics that move or write halves keep their bits, those of a NaN
+/// that signals too, and write no more than 2 bytes for each.
+#[test]
+fn halves_are_moved_by_their_bits() {
+    let v4 = "<4 x half>";
+    for (call, want) in [
+        (format!("%v = call {v4} @llvm.vector.reverse.v4f16({v4} %a)"), "4, i16 3, i16 2, i16 31745"),
+        (
+            format!("%v = call {v4} @llvm.vector.splice.left.v4f16({v4} %a, {v4} %a, i32 3)"),
+            "4, i16 31745, i16 2, i16 3",
+        ),
+        (
+            format!("%v = call {v4} @llvm.vector.insert.v4f16.v2f16({v4} %a, <2 x half> %l, i64 2)"),
+            "31745, i16 2, i16 31745, i16 2",
+        ),
+        (
+            "call void @llvm.experimental.memset.pattern.p0.f16.i64(ptr %q, half %e, i64 2, i1 false)\n  \
+             %v = load <4 x half>, ptr %p"
+                .into(),
+            "9, i16 31745, i16 31745, i16 9",
+        ),
+    ] {
+        let text = format!(
+            "@a = global <4 x i16> <i16 31745, i16 2, i16 3, i16 4>\ndefine i32 @main() {{\n  \
+             %i = load volatile <4 x i16>, ptr @a\n  %a = bitcast <4 x i16> %i to {v4}\n  \
+             %l = shufflevector {v4} %a, {v4} poison, <2 x i32> <i32 0, i32 1>\n  \
+             %e = extractelement {v4} %a, i32 0\n  %p = alloca <4 x i16>\n  \
+             store <4 x i16> splat (i16 9), ptr %p\n  %q = getelementptr i16, ptr %p, i64 1\n  {call}\n  \
+             %b = bitcast {v4} %v to <4 x i16>\n  %c = icmp eq <4 x i16> %b, <i16 {want}>\n  \
+             %d = bitcast <4 x i1> %c to i4\n  %r = zext i4 %d to i32\n  ret i32 %r\n}}\n"
+        );
+        assert_eq!(value(&text), 15, "{call}");
+    }
+}
+
 /// Inline assembly of comments alone, which Rust writes to hide a value from
 /// the optimizer, and the hint of a loop that waits, on the targets whose
 /// assembler RYVEX does not have; another instruction there is refused.

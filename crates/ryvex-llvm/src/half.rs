@@ -257,10 +257,17 @@ impl Fx<'_, '_> {
             return Ok(None);
         }
         // The bits alone (`fabs`, `copysign`, `is.fpclass`), or a sum or a
-        // product whose every step is rounded.
-        if matches!(parts[..], ["fabs" | "copysign", ..] | ["is", "fpclass", ..])
-            || matches!(parts[..], ["vector", "reduce", "fadd" | "fmul", ..])
-        {
+        // product whose every step is rounded. So are those that only move
+        // elements (`llvm.vector.reverse`...) or write them (the pattern of
+        // a fill): through a `float` a NaN would change, and the pattern
+        // would be of another size.
+        let bits_alone = match parts[..] {
+            ["fabs" | "copysign", ..] | ["is", "fpclass", ..] | ["experimental", "memset", ..] => true,
+            ["vector", "reduce", op, ..] => matches!(op, "fadd" | "fmul"),
+            ["vector", ..] => true,
+            _ => false,
+        };
+        if bits_alone {
             return Ok(None);
         }
         let mut lists = vec![];
