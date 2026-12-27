@@ -2744,11 +2744,17 @@ impl Preprocessor {
         if self.once.contains(&key) {
             return Ok(());
         }
+        // What a header of the system includes is of the system too, wherever
+        // it is, as with GCC and clang.
+        let system = self.map.files.get(self.current_file() as usize).is_some_and(|f| f.system)
+            || dir.is_some_and(|d| self.is_system(d));
         if let Some(c) = self.cache.get(&key) {
             if c.guard.as_ref().is_some_and(|g| self.macros.contains_key(g)) {
                 return Ok(());
             }
             let (file, tokens) = (c.file, c.tokens.clone());
+            // Read by the program too, it is of the program.
+            self.map.files[file as usize].system &= system;
             self.push_file(file, tokens, dir);
             return Ok(());
         }
@@ -2771,7 +2777,7 @@ impl Preprocessor {
             }
         };
         let file = self.map.add(shown, path, text.clone());
-        self.map.files[file as usize].system = dir.is_some_and(|d| self.is_system(d));
+        self.map.files[file as usize].system = system;
         let tokens = Rc::new(tokenize(&text, file, self.syntax));
         let guard = include_guard(&tokens);
         self.cache.insert(key, Cached { file, tokens: tokens.clone(), guard });

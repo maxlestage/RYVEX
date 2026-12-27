@@ -499,6 +499,27 @@ fn the_warnings_are_said_again() {
     write("inc/h.h", "#pragma GCC system_header\nstatic inline int *h(char *p) { return p; }\n");
     let said = cc(&["-Iinc"]);
     assert!(!said.contains("warning"), "{said}");
+    // What a header of the system includes is of the system, found by -I,
+    // beside it or by its whole name; read by the program too, before or
+    // after, it is of the program.
+    let text = |f: &str| format!("static inline int *{f}(const int *p) {{ return p; }}\n");
+    write("inc/plain.h", &text("F"));
+    write("inc/beside.h", &text("beside"));
+    write("inc/whole.h", &text("whole"));
+    let includes = "#define F plain\n#include <plain.h>\n#undef F\n#include \"beside.h\"\n";
+    let whole = root.join("inc/whole.h");
+    let marked = format!("#pragma GCC system_header\n{includes}#include \"{}\"\n", whole.display());
+    write("inc/h.h", &marked);
+    write("a.c", "#include <h.h>\n");
+    let said = cc(&["-Iinc"]);
+    assert!(!said.contains("warning"), "{said}");
+    let own = "#define F own\n#include <plain.h>\n#undef F\n";
+    for unit in [format!("{own}#include <h.h>\n"), format!("#include <h.h>\n{own}")] {
+        write("a.c", &unit);
+        let said = cc(&["-Iinc"]);
+        assert!(said.contains("inc/plain.h:1:") && said.contains("[-Wdiscarded-qualifiers]"), "{said}");
+        assert!(!said.contains("beside.h") && !said.contains("whole.h"), "{said}");
+    }
     // The text of -E keeps the pragmas that count.
     write(
         "a.c",
