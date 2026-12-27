@@ -10,9 +10,13 @@
 //! extensions of `i1`, the logic of vectors of `i1`, their shuffles, their
 //! elements read and written, their reductions, the integers of their bits,
 //! the loads and stores under them, the least and the greatest, and loops
-//! whose phis are vectors, of `i1` too. Nothing it does is undefined or
-//! poison; the inputs have equal lanes, the ends of each type, NaNs,
-//! infinities and zeros of both signs.
+//! whose phis are vectors, of `i1` too. On the numbers, the arithmetic, the
+//! shifts by one count, the conversions between all the types, `bitcast`s,
+//! shuffles, among them those that widen a vector and take it back,
+//! reductions, elements, calls that pass them, and branches on one lane
+//! after the other. Nothing it gives is
+//! undefined or poison; the inputs have equal lanes, the ends of each type,
+//! NaNs, infinities and zeros of both signs.
 //!
 //! The module calls each function on every set of inputs and writes a hash
 //! of what it gives. The references are the objects clang makes of it at
@@ -37,7 +41,7 @@ const SETS: usize = 8;
 const VECTORS: usize = 3;
 /// The bytes of a set, and those of the results of a function.
 const SET: usize = VECTORS * 32 * (1 + 2 + 4 + 8 + 4 + 8);
-const RESULTS: usize = 1024;
+const RESULTS: usize = 1536;
 
 const ICONDS: [&str; 10] = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"];
 const FCONDS: [&str; 16] =
@@ -66,9 +70,17 @@ struct Writer {
     words: Vec<String>,
     /// The inputs of this turn of the loop.
     input: String,
+    /// The name of the block being written.
+    block: String,
     declared: std::collections::BTreeSet<String>,
     /// The bytes of the results written.
     written: usize,
+    /// Whether the processor rounds and whether it fuses a multiplication
+    /// and an addition: else clang calls the C library, which is not there.
+    rounds: bool,
+    fuses: bool,
+    /// The bits of the vectors RYVEX has functions give back.
+    passed: usize,
 }
 
 impl Writer {
@@ -368,10 +380,268 @@ impl Writer {
         self.vectors[t].push(v);
     }
 
+    /// A vector of floats without NaNs: the bits of one that an operation
+    /// makes are not said.
+    fn numbers(&mut self, t: usize, v: &str) -> String {
+        let (ty, flags) = (self.ty(t), self.flags());
+        let nan = self.def(&format!("fcmp uno {ty} {v}, {v}"));
+        self.def(&format!("select {flags} {nan}, {ty} splat ({} 1.0), {ty} {v}", TYPES[t].0))
+    }
+
+    /// One more vector of numbers, computed from others.
+    fn arithmetic(&mut self) {
+        let t = self.type_of_lanes();
+        let (n, ty, one, bits) = (self.n, self.ty(t), TYPES[t].0, 8 * TYPES[t].1);
+        let v = match self.rng.below(8) {
+            0..=3 if is_float(t) => {
+                let (a, b) = (self.vector(t), self.vector(t));
+                let op = self.rng.pick(&["fadd", "fsub", "fmul", "fdiv", "fneg", "fma", "round"]);
+                let name = format!("v{n}f{bits}");
+                let r = match op {
+                    "fma" | "round" if op == "fma" && !self.fuses || !self.rounds => {
+                        self.def(&format!("fadd {ty} {a}, {b}"))
+                    }
+                    "fma" => {
+                        let args = [&a, &b, &a].map(|x| (ty.clone(), x.clone()));
+                        self.call(&ty, &format!("llvm.fma.{name}"), &args)
+                    }
+                    "round" => {
+                        let op = self.rng.pick(&["floor", "ceil", "trunc", "rint", "nearbyint"]);
+                        self.call(&ty, &format!("llvm.{op}.{name}"), &[(ty.clone(), a)])
+                    }
+                    "fneg" => self.def(&format!("fneg {ty} {a}")),
+                    _ => self.def(&format!("{op} {ty} {a}, {b}")),
+                };
+                self.numbers(t, &r)
+            }
+            0 | 1 => {
+                let (a, b) = (self.vector(t), self.vector(t));
+                let op = self.rng.pick(&["add", "sub", "mul", "and", "or", "xor"]);
+                self.def(&format!("{op} {ty} {a}, {b}"))
+            }
+            2 | 3 => {
+                let (a, k) = (self.vector(t), self.rng.below(bits as u64));
+                let op = self.rng.pick(&["shl", "lshr", "ashr"]);
+                self.def(&format!("{op} {ty} {a}, splat ({one} {k})"))
+            }
+            4 | 5 => {
+                let (a, b) = (self.vector(t), self.vector(t));
+                self.shuffle(&ty, &a, &b)
+            }
+            6 => {
+                // Read and written, at an index known or not.
+                let (a, b) = (self.vector(t), self.vector(t));
+                let index = |w: &mut Self| {
+                    if w.rng.chance(75) {
+                        return format!("i32 {}", w.rng.below(n as u64));
+                    }
+                    let i = w.word();
+                    format!("i64 {}", w.def(&format!("and i64 {i}, {}", n - 1)))
+                };
+                let (from, to) = (index(self), index(self));
+                let x = self.def(&format!("extractelement {ty} {a}, {from}"));
+                self.def(&format!("insertelement {ty} {b}, {one} {x}, {to}"))
+            }
+            _ if n * bits > self.passed => return,
+            _ => {
+                // Through a function.
+                let (a, b) = (self.vector(t), self.vector(t));
+                let name = format!("second.v{n}{one}");
+                self.declared.insert(format!(
+                    "define internal {ty} @{name}({ty} %x, {ty} %y) noinline #0 {{\n  ret {ty} %y\n}}"
+                ));
+                self.def(&format!("call {ty} @{name}({ty} {a}, {ty} {b})"))
+            }
+        };
+        self.vectors[t].push(v);
+    }
+
+    /// The lanes of two vectors, in one of as many or by one of twice or
+    /// half as many.
+    fn shuffle(&mut self, ty: &str, a: &str, b: &str) -> String {
+        let n = self.n;
+        let list = |picks: Vec<Option<usize>>| {
+            let each = picks.iter().map(|p| p.map_or("i32 poison".into(), |p| format!("i32 {p}")));
+            format!("<{} x i32> <{}>", picks.len(), each.collect::<Vec<_>>().join(", "))
+        };
+        let kind = self.rng.below(9);
+        let k = self.rng.below(n as u64) as usize;
+        let picks = match kind {
+            0 => list((0..n).map(|i| Some(n - 1 - i)).collect()),
+            1 => list((0..n).map(|i| Some(i + k)).collect()),
+            2 => list(vec![Some(k); n]),
+            3 => list((0..n).map(|i| Some(2 * i)).collect()),
+            4 => list((0..n).map(|i| Some(i / 2 + if i % 2 == 0 { 0 } else { n })).collect()),
+            5 => list((0..n).map(|_| Some(self.rng.below(2 * n as u64) as usize)).collect()),
+            6 => {
+                // Twice as many, the others undefined, then back.
+                let wide = list((0..2 * n).map(|i| (i < n).then_some(i)).collect());
+                let x = self.def(&format!("shufflevector {ty} {a}, {ty} poison, {wide}"));
+                let y = self.def(&format!("shufflevector {ty} {b}, {ty} poison, {wide}"));
+                let ty = ty.replacen(&format!("<{n} "), &format!("<{} ", 2 * n), 1);
+                let back = list((0..n).map(|i| Some(if i < k { i } else { 2 * n + i })).collect());
+                return self.def(&format!("shufflevector {ty} {x}, {ty} {y}, {back}"));
+            }
+            7 => {
+                // Both in one, then lanes of it.
+                let x =
+                    self.def(&format!("shufflevector {ty} {a}, {ty} {b}, {}", list((0..2 * n).map(Some).collect())));
+                let ty = ty.replacen(&format!("<{n} "), &format!("<{} ", 2 * n), 1);
+                let from = self.rng.pick(&[0, n / 2, n]);
+                let back = list((0..n).map(|i| Some(i + from)).collect());
+                return self.def(&format!("shufflevector {ty} {x}, {ty} poison, {back}"));
+            }
+            _ if n > 2 => {
+                // The two halves the other way round.
+                let half = |from: usize| list((0..n / 2).map(|i| Some(i + from)).collect());
+                let (lo, hi) = (half(0), half(n / 2));
+                let x = self.def(&format!("shufflevector {ty} {a}, {ty} poison, {hi}"));
+                let y = self.def(&format!("shufflevector {ty} {b}, {ty} poison, {lo}"));
+                let ty = ty.replacen(&format!("<{n} "), &format!("<{} ", n / 2), 1);
+                let both = list((0..n).map(Some).collect());
+                return self.def(&format!("shufflevector {ty} {x}, {ty} {y}, {both}"));
+            }
+            _ => list(vec![Some(1), Some(2)]),
+        };
+        self.def(&format!("shufflevector {ty} {a}, {ty} {b}, {picks}"))
+    }
+
+    /// One more vector of numbers, from one of another type.
+    fn converted(&mut self) {
+        let (from, to) = (self.type_of_lanes(), self.type_of_lanes());
+        let (n, x) = (self.n, self.vector(from));
+        let (fty, tty) = (self.ty(from), self.ty(to));
+        let (fb, tb) = (TYPES[from].1, TYPES[to].1);
+        let v = match (is_float(from), is_float(to)) {
+            // The bits as other lanes, computed on, and back.
+            _ if from == to || self.rng.chance(25) => {
+                let e = self.rng.below(4) as usize;
+                let bytes = n * fb;
+                if bytes <= TYPES[e].1 {
+                    return;
+                }
+                let other = format!("<{} x {}>", bytes / TYPES[e].1, TYPES[e].0);
+                let k = self.rng.pick(&[1, 3, 85]);
+                let y = self.def(&format!("bitcast {fty} {x} to {other}"));
+                let op = self.rng.pick(&["add", "xor", "sub"]);
+                let y = self.def(&format!("{op} {other} {y}, splat ({} {k})", TYPES[e].0));
+                let y = self.def(&format!("bitcast {other} {y} to {fty}"));
+                self.vectors[from].push(y);
+                return;
+            }
+            (false, false) if fb == tb => return,
+            (false, false) if fb < tb => {
+                let op = self.rng.pick(&["zext", "sext"]);
+                self.def(&format!("{op} {fty} {x} to {tty}"))
+            }
+            (false, false) => match self.rng.below(4) {
+                0 => {
+                    let k = self.rng.pick(&[1u64, 127, 255]);
+                    let x = self.def(&format!("and {fty} {x}, splat ({} {})", TYPES[from].0, k as i64));
+                    self.def(&format!("trunc nuw {fty} {x} to {tty}"))
+                }
+                1 => {
+                    let k = 8 * (fb - tb);
+                    let x = self.def(&format!("ashr {fty} {x}, splat ({} {k})", TYPES[from].0));
+                    self.def(&format!("trunc nsw {fty} {x} to {tty}"))
+                }
+                _ => self.def(&format!("trunc {fty} {x} to {tty}")),
+            },
+            (false, true) => {
+                let op = self.rng.pick(&["uitofp", "sitofp"]);
+                self.def(&format!("{op} {fty} {x} to {tty}"))
+            }
+            (true, false) => {
+                // Those the type holds alone.
+                let (op, least) = self.rng.pick(&[("fptosi", "-100.0"), ("fptoui", "0.0")]);
+                let (flags, one) = (self.flags(), TYPES[from].0);
+                let a = self.def(&format!("fcmp oge {fty} {x}, splat ({one} {least})"));
+                let b = self.def(&format!("fcmp ole {fty} {x}, splat ({one} 100.0)"));
+                let c = self.def(&format!("and {flags} {a}, {b}"));
+                let x = self.def(&format!("select {flags} {c}, {fty} {x}, {fty} splat ({one} 7.5)"));
+                self.def(&format!("{op} {fty} {x} to {tty}"))
+            }
+            (true, true) => {
+                let x = self.numbers(from, &x);
+                let op = if fb < tb { "fpext" } else { "fptrunc" };
+                self.def(&format!("{op} {fty} {x} to {tty}"))
+            }
+        };
+        self.vectors[to].push(v);
+    }
+
+    /// An `i64` of a vector of numbers: a reduction, or its bits when they
+    /// fill an integer.
+    fn gather(&mut self) {
+        let t = self.int_type();
+        let (n, ty, one, x) = (self.n, self.ty(t), TYPES[t].0, self.vector(t));
+        let bits = 8 * n * TYPES[t].1;
+        let (r, bits) = if bits <= 128 && self.rng.chance(35) {
+            let r = self.def(&format!("bitcast {ty} {x} to i{bits}"));
+            if self.rng.chance(40) {
+                // And back.
+                let r = self.def(&format!("add i{bits} {r}, 3"));
+                let v = self.def(&format!("bitcast i{bits} {r} to {ty}"));
+                self.vectors[t].push(v);
+            }
+            (r, bits)
+        } else {
+            let op = self.rng.pick(&["add", "add", "add", "and", "or", "xor", "smin", "smax", "umin", "umax", "mul"]);
+            (self.call(one, &format!("llvm.vector.reduce.{op}.v{n}{one}"), &[(ty, x)]), 8 * TYPES[t].1)
+        };
+        let r = match bits {
+            64 => r,
+            128 => {
+                let high = self.def(&format!("lshr i128 {r}, 61"));
+                let r = self.def(&format!("xor i128 {r}, {high}"));
+                self.def(&format!("trunc i128 {r} to i64"))
+            }
+            _ => self.def(&format!("zext i{bits} {r} to i64")),
+        };
+        self.words.push(r);
+    }
+
+    /// Some lanes tested one by one, each with a block of its own that reads
+    /// the same lane of a vector, as LLVM does for a loop that stores some
+    /// of them.
+    fn tested(&mut self) {
+        let t = self.type_of_lanes();
+        let (ty, flags) = (self.ty(t), self.flags());
+        let (v, m) = (self.vector(t), self.mask());
+        let start = self.rng.below(self.n as u64) as usize;
+        let lanes: Vec<usize> = (0..self.n.min(6)).map(|k| (start + k) % self.n).collect();
+        let bits = 8 * TYPES[t].1;
+        let element = |w: &mut Self, k: usize| {
+            let e = w.def(&format!("extractelement {ty} {v}, i64 {k}"));
+            let e = if is_float(t) { w.def(&format!("bitcast {} {e} to i{bits}", TYPES[t].0)) } else { e };
+            let e = if bits < 64 { w.def(&format!("zext i{bits} {e} to i64")) } else { e };
+            w.def(&format!("mul i64 {e}, {}", 2 * k + 3))
+        };
+        let early = self.rng.chance(50);
+        let before: Vec<String> =
+            if early { lanes.iter().map(|&k| element(self, k)).collect() } else { Default::default() };
+        let mut sum = "0".to_string();
+        for (i, &k) in lanes.iter().enumerate() {
+            let e = self.def(&format!("extractelement {flags} {m}, i64 {k}"));
+            let id = self.next;
+            writeln!(self.text, "  br i1 {e}, label %held{id}, label %next{id}\nheld{id}:").unwrap();
+            let x = if early { before[i].clone() } else { element(self, k) };
+            let more = self.def(&format!("xor i64 {sum}, {x}"));
+            writeln!(self.text, "  br label %next{id}\nnext{id}:").unwrap();
+            let from = std::mem::replace(&mut self.block, format!("next{id}"));
+            sum = self.def(&format!("phi i64 [ {sum}, %{from} ], [ {more}, %held{id} ]"));
+        }
+        self.words.push(sum);
+    }
+
     fn step(&mut self) {
-        match self.rng.below(10) {
+        match self.rng.below(17) {
+            16 => self.tested(),
             0..=3 => self.more_masks(),
             4..=8 => self.more_vectors(),
+            9..=11 => self.arithmetic(),
+            12 | 13 => self.converted(),
+            14 => self.gather(),
             _ => {
                 self.reduce();
             }
@@ -385,7 +655,8 @@ impl Writer {
         }
         let p = self.def(&format!("getelementptr i8, ptr %out, i64 {}", self.written));
         writeln!(self.text, "  store {ty} {v}, ptr {p}, align 1").unwrap();
-        self.written += bytes;
+        // Bytes that must stay as they are after some.
+        self.written += bytes + self.rng.pick(&[0, 0, 1, 4]);
     }
 
     /// Writes what was computed last.
@@ -421,10 +692,14 @@ impl Writer {
 
 /// The function of a seed, `@f(ptr %in, ptr %out)`, and the intrinsics it
 /// calls.
-fn function(seed: u64, name: &str) -> (String, std::collections::BTreeSet<String>) {
+fn function(
+    seed: u64,
+    name: &str,
+    (rounds, fuses, passed): (bool, bool, usize),
+) -> (String, std::collections::BTreeSet<String>) {
     let mut rng = Rng::new(seed);
     let n = rng.pick(&LANES);
-    let steps = 3 + rng.below(10);
+    let steps = 3 + rng.below(12);
     let turns = rng.chance(35);
     let mut w = Writer {
         rng,
@@ -435,8 +710,12 @@ fn function(seed: u64, name: &str) -> (String, std::collections::BTreeSet<String
         masks: vec![],
         words: vec![],
         input: "%in".into(),
+        block: "entry".into(),
         declared: Default::default(),
         written: 0,
+        rounds,
+        fuses,
+        passed,
     };
     if !turns {
         (0..steps).for_each(|_| w.step());
@@ -453,6 +732,7 @@ fn function(seed: u64, name: &str) -> (String, std::collections::BTreeSet<String
     let first = if w.rng.chance(60) { "zeroinitializer".to_string() } else { w.mask() };
     let (start, ty) = (w.vector(t), w.ty(t));
     let head = std::mem::take(&mut w.text);
+    let entry = std::mem::replace(&mut w.block, "loop".into());
     let from = w.words.clone();
     w.masks.push("%pm".into());
     w.vectors[t].push("%pv".into());
@@ -462,6 +742,7 @@ fn function(seed: u64, name: &str) -> (String, std::collections::BTreeSet<String
     let (m, v, x) = (w.mask(), w.vector(t), w.word());
     let m = if w.rng.chance(60) { w.def(&format!("or {flags} %pm, {m}")) } else { m };
     let body = std::mem::take(&mut w.text);
+    let last = std::mem::take(&mut w.block);
     // What is computed in the loop is read after it: its block is before
     // the last one.
     w.results();
@@ -469,10 +750,10 @@ fn function(seed: u64, name: &str) -> (String, std::collections::BTreeSet<String
     let word = from.first().map_or("0", String::as_str);
     let text = format!(
         "{head}  br label %loop\nloop:\n  \
-         %i = phi i64 [ 0, %entry ], [ %more, %loop ]\n  \
-         %pm = phi {flags} [ {first}, %entry ], [ {m}, %loop ]\n  \
-         %pv = phi {ty} [ {start}, %entry ], [ {v}, %loop ]\n  \
-         %pw = phi i64 [ {word}, %entry ], [ {x}, %loop ]\n  \
+         %i = phi i64 [ 0, %{entry} ], [ %more, %{last} ]\n  \
+         %pm = phi {flags} [ {first}, %{entry} ], [ {m}, %{last} ]\n  \
+         %pv = phi {ty} [ {start}, %{entry} ], [ {v}, %{last} ]\n  \
+         %pw = phi i64 [ {word}, %{entry} ], [ {x}, %{last} ]\n  \
          %off = mul i64 %i, {SET}\n  %at = getelementptr i8, ptr %in, i64 %off\n{body}  \
          %more = add i64 %i, 1\n  %on = icmp ult i64 %more, 3\n  br i1 %on, label %loop, label %end\nend:\n{tail}  \
          ret void\n}}\n"
@@ -519,6 +800,13 @@ fn inputs() -> Vec<u8> {
     out
 }
 
+/// Whether the functions may round and fuse, and the bits of the vectors
+/// they pass: see [`Writer::rounds`].
+fn able(triple: &str, attributes: &str) -> (bool, bool, usize) {
+    let (arm, last) = (triple.starts_with("aarch64"), attributes.contains("x86-64-v3"));
+    (arm || last || attributes.contains("x86-64-v2"), arm || last, if arm { 128 } else { 256 })
+}
+
 /// The module of the functions of some seeds, for a machine, with the
 /// attributes given to the functions (`"target-cpu"="x86-64-v3"`); `main`
 /// has them too or not.
@@ -534,7 +822,7 @@ pub fn module(seeds: &[u64], triple: &str, attributes: &str) -> String {
     writeln!(text, "{}]", names.join(", ")).unwrap();
     let mut declared = std::collections::BTreeSet::new();
     for &s in seeds {
-        let (f, d) = function(s, &format!("f{s}"));
+        let (f, d) = function(s, &format!("f{s}"), able(triple, attributes));
         text += &f;
         declared.extend(d);
     }
@@ -728,7 +1016,7 @@ fn compare(tools: &Tools, m: &'static Machine, attributes: &str, seeds: &[u64], 
                 for (k, &s) in seeds.iter().enumerate().filter(|&(k, _)| clear[k]) {
                     *r.functions.entry(way.name()).or_default() += 1;
                     if of(&out, k) != of(&o0, k) {
-                        r.wrong.push((way.name(), s, function(s, &format!("f{s}")).0));
+                        r.wrong.push((way.name(), s, function(s, &format!("f{s}"), able(m.triple, attributes)).0));
                     }
                 }
             }
