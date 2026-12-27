@@ -516,9 +516,10 @@ b0:
         let exe = format!("p{level}");
         assert_eq!(ryvex(&dir.0, &["build", "p.ry-ir", "--target", "riscv32", level, "-o", &exe]).1, Some(0));
         let bytes = std::fs::read(dir.0.join(&exe)).unwrap();
-        // ELFCLASS32, EM_RISCV, the double-float ABI.
+        // ELFCLASS32, EM_RISCV, the double-float ABI and the instructions of
+        // 16 bits.
         assert_eq!((bytes[4], u16::from_le_bytes([bytes[18], bytes[19]])), (1, 243));
-        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 5);
         if qemu {
             let out = Command::new("qemu-riscv32").arg(dir.0.join(&exe)).output().unwrap();
             assert_eq!(out.status.code(), Some(7), "built at {level}");
