@@ -560,7 +560,9 @@ fn gdb_shows_the_lines() {
     // The breakpoint on the first instruction after the argument: the
     // constant, or the copies of the phis on `jump b1`, which compute it
     // when they are all that reads it; `next` goes to those copies, or to
-    // the branch of b1; `finish` back to the instruction after the call.
+    // the branch of b1; `finish` back to the instruction after the call: the
+    // address of the slot, or the store to it, where the address is a part
+    // of the store.
     let constant = fact.value_line(Value(1)).unwrap();
     let jump = fact.term_line(ryvex_ir::Block(0)).unwrap();
     let (first, source) = if text.contains(&format!("file sample.ry-ir, line {constant}.")) {
@@ -568,14 +570,19 @@ fn gdb_shows_the_lines() {
     } else {
         (jump, "jump b1")
     };
-    let after = map.function("main").unwrap().value_line(Value(6)).unwrap();
+    let slot = map.function("main").unwrap().value_line(Value(6)).unwrap();
+    let (after, then) = if text.contains(&format!("main () at sample.ry-ir:{slot}\n")) {
+        (slot, "v6:ptr = slot 16, 8")
+    } else {
+        (slot + 1, "store v5, v6+8")
+    };
     for want in [
         format!("file sample.ry-ir, line {first}."),
         format!("fact () at sample.ry-ir:{first}"),
         format!("{first}\t  {source}"),
         format!("in main () at sample.ry-ir:{call}"),
         format!("main () at sample.ry-ir:{after}"),
-        format!("{after}\t  v6:ptr = slot 16, 8"),
+        format!("{after}\t  {then}"),
     ] {
         assert!(text.contains(&want), "gdb printed no {want:?}:\n{text}");
     }
