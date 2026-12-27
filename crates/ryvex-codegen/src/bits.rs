@@ -87,9 +87,7 @@ pub fn fits(f: &Function, v: Value, bits: u32) -> bool {
 /// conversion of an integer without a sign to a float reads 32 bits.
 pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
     let mut ok: Vec<bool> = f.insts.iter().map(|d| d.ty == Some(Type::I32)).collect();
-    let made = |v: Value| {
-        matches!(f.inst(v), Inst::Cast(CastOp::Trunc, _) | Inst::Param(_) | Inst::Call(..) | Inst::CallInd(..))
-    };
+    let made = |v: Value| matches!(f.inst(v), Inst::Cast(CastOp::Trunc, _) | Inst::Param(_)) || f.inst(v).is_call();
     if !f.blocks.iter().flat_map(|b| &b.insts).any(|&v| ok[v.index()] && made(v)) {
         ok.fill(false);
         return ok;

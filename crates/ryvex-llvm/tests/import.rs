@@ -2010,7 +2010,7 @@ define i32 @main() {
 /// called, and defined where every caller is of the module.
 #[test]
 fn other_conventions_are_refused() {
-    for convention in ["win64cc", "aarch64_vector_pcs", "cc 10", "preserve_nonecc", "ghccc"] {
+    for convention in ["x86_vectorcallcc", "aarch64_vector_pcs", "cc 10", "preserve_nonecc", "ghccc"] {
         let e = error(&format!("define {convention} void @f() {{\n  ret void\n}}\n"));
         assert!(e.message.contains(&format!("functions `{convention}` are not supported")), "{e}");
         let call = format!(
@@ -2033,6 +2033,47 @@ define fastcc i32 @h() {
 }
 ";
     ryvex_llvm::import(text, Arch::X86_64).unwrap();
+}
+
+/// `win64cc` and `x86_64_sysvcc` on x86-64: the convention of the function and
+/// of the call in the IR where all that is passed is a scalar, else refused.
+#[test]
+fn the_two_conventions_of_x86_64() {
+    let text = "define internal win64cc i64 @w(i32 %a, double %b, ptr %c) noinline {
+  %x = sext i32 %a to i64
+  %y = fptosi double %b to i64
+  %r = add i64 %x, %y
+  ret i64 %r
+}
+define internal x86_64_sysvcc i32 @s(i32 %a) noinline {
+  ret i32 %a
+}
+define i32 @main() {
+  %r = call win64cc i64 @w(i32 4, double 2.0, ptr null)
+  %p = select i1 true, ptr @w, ptr null
+  %q = call win64cc i64 %p(i32 5, double 3.0, ptr null)
+  %s = call x86_64_sysvcc i32 @s(i32 7)
+  %t = add i64 %r, %q
+  %u = trunc i64 %t to i32
+  %v = add i32 %u, %s
+  ret i32 %v
+}
+";
+    assert_eq!(value(text), 21);
+    let ir = ryvex_llvm::import(text, Arch::X86_64).unwrap().to_string();
+    assert!(ir.contains("win64 fn @w(") && ir.contains(" = win64call @w(") && ir.contains(" = win64call_ind "), "{ir}");
+    assert!(!ir.contains("sysv"), "the convention of the target is that of C: {ir}");
+    for (params, ret) in
+        [("<4 x i32> %a", "void"), ("", "i128"), ("ptr byval(i64) %a", "void"), ("i32 %a, ...", "void")]
+    {
+        let zero = if ret == "void" { "" } else { " 0" };
+        let e = error(&format!("define win64cc {ret} @f({params}) {{\n  ret {ret}{zero}\n}}\n"));
+        assert!(e.message.contains("functions `win64cc`"), "{e}");
+    }
+    let e = error(
+        "define void @f(<4 x i32> %a) {\n  call win64cc void @g(<4 x i32> %a)\n  ret void\n}\ndeclare void @g(<4 x i32>)\n",
+    );
+    assert!(e.message.contains("calls `win64cc` are not supported"), "{e}");
 }
 
 /// Vectors that LLVM passes in vector registers and RYVEX by its elements

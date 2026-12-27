@@ -484,7 +484,13 @@ mod tests {
     fn declarators() {
         let types = Types::default();
         let w = Writer { types: &types, llp64: false };
-        let f = Type::Func(Rc::new(FuncType { ret: INT, params: vec![DOUBLE], variadic: true, prototyped: true }));
+        let f = Type::Func(Rc::new(FuncType {
+            ret: INT,
+            params: vec![DOUBLE],
+            variadic: true,
+            prototyped: true,
+            conv: ryvex_ir::Conv::C,
+        }));
         assert_eq!(w.declare(&Type::ptr(f), "p"), "int (*p)(double, ...)");
         assert_eq!(w.declare(&Type::Array(Rc::new(LONG), Some(3)), "a"), "long a[3]");
         assert_eq!(w.declare(&Type::ptr(Type::Array(Rc::new(INT), Some(2))), ""), "int (*)[2]");

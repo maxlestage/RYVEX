@@ -25,6 +25,7 @@ pub fn attribute(name: &str, target: Target) -> bool {
     match name {
         "alias" => target.os != Os::Macos,
         "target" => matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64),
+        "ms_abi" | "sysv_abi" => target.arch == Arch::X86_64 && target.os != Os::Macos,
         _ => ATTRIBUTES.split_ascii_whitespace().any(|a| a == name),
     }
 }
@@ -79,6 +80,10 @@ pub fn builtin(name: &str, target: Target) -> bool {
             "setjmp" | "longjmp" => matches!(target.arch, Arch::X86_64 | Arch::Aarch64),
             "cpu_init" | "cpu_is" | "cpu_supports" | "ia32_pause" | "ia32_sfence" | "ia32_lfence" | "ia32_mfence" => {
                 matches!(target.arch, Arch::X86_64 | Arch::I686)
+            }
+            "ms_va_start" | "ms_va_end" | "ms_va_copy" => target.arch == Arch::X86_64 && target.os != Os::Macos,
+            "sysv_va_start" | "sysv_va_end" | "sysv_va_copy" => {
+                target.arch == Arch::X86_64 && !matches!(target.os, Os::Macos | Os::Windows)
             }
             _ => of(BUILTINS, base) || library_name(base) || has_half(target.arch) && half(base),
         };

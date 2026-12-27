@@ -439,7 +439,7 @@ pub unsafe extern "C" fn ryvex_build_result(
     unsafe {
         build(b, out, |bld| {
             let (call, ty) = (value(bld.func, call)?, value_type(ty)?);
-            if !matches!(bld.func.inst(call), Inst::Call(..) | Inst::CallInd(..)) {
+            if !bld.func.inst(call).is_call() {
                 return invalid(format!("{call} is not a call"));
             }
             if n == 0 {

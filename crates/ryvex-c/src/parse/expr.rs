@@ -1796,26 +1796,79 @@ impl Parser {
                 // `static const char __func__[]`.
                 return Ok(Expr { constant: true, ..name });
             }
-            "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_copy" | "__builtin_va_arg" => {
+            "__builtin_ms_va_start"
+            | "__builtin_ms_va_end"
+            | "__builtin_ms_va_copy"
+            | "__builtin_sysv_va_start"
+            | "__builtin_sysv_va_end"
+            | "__builtin_sysv_va_copy"
+                if self.arch != Arch::X86_64
+                    || self.os == Os::Macos
+                    || self.os == Os::Windows && name.starts_with("__builtin_sysv") =>
+            {
+                return err(loc, format!("'{name}' is not supported on this target"));
+            }
+            "__builtin_va_start"
+            | "__builtin_va_end"
+            | "__builtin_va_copy"
+            | "__builtin_va_arg"
+            | "__builtin_ms_va_start"
+            | "__builtin_ms_va_end"
+            | "__builtin_ms_va_copy"
+            | "__builtin_sysv_va_start"
+            | "__builtin_sysv_va_end"
+            | "__builtin_sysv_va_copy" => {
                 self.expect("(")?;
                 let ap = self.assign_expr()?;
-                let out = match name {
-                    "__builtin_va_start" => {
+                // The list of the convention of Windows in the code of a
+                // system that has another: a `char *`
+                // (`__builtin_ms_va_list`).
+                let ms_list = self.is_ms_list(&ap.ty);
+                let operation = match name.strip_prefix("__builtin_").unwrap_or(name) {
+                    n if n.starts_with("ms_") || n.starts_with("sysv_") => {
+                        let (convention, operation) = n.split_once('_').expect("found");
+                        // Every list of a target of Windows is one of its
+                        // convention.
+                        let ms = convention == "ms";
+                        if ms && self.os != Os::Windows && !ms_list || !ms && ms_list {
+                            let name = if ms { "__builtin_ms_va_list" } else { "__builtin_sysv_va_list" };
+                            return err(ap.loc, format!("a list of the type '{name}' is expected"));
+                        }
+                        operation
+                    }
+                    n => n,
+                };
+                let out = match operation {
+                    "va_start" => {
                         if self.eat(",") {
                             self.assign_expr()?;
                         }
                         if !self.fctx.as_ref().is_some_and(|f| f.variadic) {
                             return err(loc, "va_start in a function without variable arguments");
                         }
+                        let ms = self.fctx.as_ref().is_some_and(|f| f.conv == ryvex_ir::Conv::Win64);
+                        if ms != ms_list {
+                            return err(
+                                ap.loc,
+                                if ms {
+                                    "a function 'ms_abi' starts a '__builtin_ms_va_list', not a 'va_list'"
+                                } else {
+                                    "a '__builtin_ms_va_list' is started in a function 'ms_abi' only"
+                                },
+                            );
+                        }
                         mk(ExprKind::VaStart(bx(ap)), Type::Void, loc)
                     }
-                    "__builtin_va_end" => {
+                    "va_end" => {
                         let ap = self.rvalue(ap);
                         mk(ExprKind::Cast(bx(ap)), Type::Void, loc)
                     }
-                    "__builtin_va_copy" => {
+                    "va_copy" => {
                         self.expect(",")?;
                         let src = self.assign_expr()?;
+                        if self.is_ms_list(&src.ty) != ms_list {
+                            return err(src.loc, "va_copy between the lists of two conventions");
+                        }
                         mk(ExprKind::VaCopy(bx(ap), bx(src)), Type::Void, loc)
                     }
                     _ => {
@@ -1830,7 +1883,11 @@ impl Parser {
                         // convention has them by value cannot be read, nor a
                         // `long double` where C has another type for it, nor
                         // a vector.
-                        let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
+                        let conv = if ms_list {
+                            Some(crate::abi::Conv::Win64)
+                        } else {
+                            crate::abi::Conv::of(Target::new(self.arch, self.os))
+                        };
                         if let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types)) {
                             return err(loc, format!("va_arg of {what} is not supported"));
                         }

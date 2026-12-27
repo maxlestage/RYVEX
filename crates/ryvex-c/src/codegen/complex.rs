@@ -363,7 +363,13 @@ impl FnGen<'_> {
         let part = ty.complex_part().expect("a _Complex type");
         let own = crate::complex::own_name(op, part);
         let name = if self.defined.contains(&*own) { own } else { crate::complex::library_name(op, part, self.types) };
-        let fty = FuncType { ret: ty.clone(), params: vec![part.clone(); 4], variadic: false, prototyped: true };
+        let fty = FuncType {
+            ret: ty.clone(),
+            params: vec![part.clone(); 4],
+            variadic: false,
+            prototyped: true,
+            conv: ryvex_ir::Conv::C,
+        };
         let vals = operands.map(|v| (v, part.clone(), false)).to_vec();
         match self.call_values(Ok(name.into()), Rc::new(fty), vals, ty, &[], loc)? {
             RV::Mem(base) => Ok(self.load_parts(plain(base), part)),

@@ -139,7 +139,7 @@ impl Parser {
         let variadic = list.ends_with('.');
         let ret = self.letter_type(ret.chars().next()?, &x);
         let params = list.trim_end_matches('.').chars().map(|c| self.letter_type(c, &x)).collect();
-        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true }))
+        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: ryvex_ir::Conv::C }))
     }
 
     /// The type a letter of [`PLAIN`] or [`MATH`] stands for.
@@ -210,8 +210,9 @@ impl Parser {
         // The streams of <stdio.h> have a type of their own there.
         let stream = prototype(PLAIN, name).is_some_and(|s| s.contains('F'));
         let known = self.library_type(name).filter(|_| !stream);
-        let f =
-            known.unwrap_or_else(|| Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false }));
+        let f = known.unwrap_or_else(|| {
+            Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false, conv: ryvex_ir::Conv::C })
+        });
         let name: Rc<str> = name.into();
         self.declare_function(&name, &name, f.clone(), loc)?;
         self.uses_symbol(&name, &name);
@@ -423,7 +424,13 @@ impl Parser {
                 }
                 args.truncate(1);
                 let (sym, ret) = if set { (ryvex_ir::SETJMP, INT) } else { (ryvex_ir::LONGJMP, Type::Void) };
-                let f = Rc::new(FuncType { ret, params: vec![pointer], variadic: false, prototyped: true });
+                let f = Rc::new(FuncType {
+                    ret,
+                    params: vec![pointer],
+                    variadic: false,
+                    prototyped: true,
+                    conv: ryvex_ir::Conv::C,
+                });
                 self.unit.func_types.entry(sym.into()).or_insert_with(|| f.clone());
                 let callee = mk(ExprKind::Global(sym.into()), Type::Func(f.clone()), loc);
                 let call = self.finish_call(self.rvalue(callee), f, args, loc)?;
@@ -444,7 +451,13 @@ impl Parser {
                         _ => (Type::Double(true), "__powitf2"),
                     },
                 };
-                let f = Rc::new(FuncType { ret: t.clone(), params: vec![t, INT], variadic: false, prototyped: true });
+                let f = Rc::new(FuncType {
+                    ret: t.clone(),
+                    params: vec![t, INT],
+                    variadic: false,
+                    prototyped: true,
+                    conv: ryvex_ir::Conv::C,
+                });
                 self.unit.func_types.entry(sym.into()).or_insert_with(|| f.clone());
                 mk(ExprKind::Global(sym.into()), Type::Func(f), loc)
             }
@@ -495,7 +508,7 @@ impl Parser {
     fn cpu_call(&mut self, name: &str, args: &[u32], loc: Loc) -> Result<Expr> {
         let word = Type::int(IntKind::Int, false);
         let params = vec![word.clone(); args.len()];
-        let f = Rc::new(FuncType { ret: INT, params, variadic: false, prototyped: true });
+        let f = Rc::new(FuncType { ret: INT, params, variadic: false, prototyped: true, conv: ryvex_ir::Conv::C });
         let args = args.iter().map(|&n| Expr::int(n.into(), word.clone(), loc)).collect();
         let callee = mk(ExprKind::Global(name.into()), Type::Func(f.clone()), loc);
         self.finish_call(self.rvalue(callee), f, args, loc)

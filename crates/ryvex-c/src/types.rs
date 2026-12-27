@@ -198,6 +198,10 @@ pub struct FuncType {
     pub variadic: bool,
     /// Declared with a list of parameters (`int f(void)`), not `int f()`.
     pub prototyped: bool,
+    /// The convention the function has when it is not that of the target:
+    /// `ms_abi` on the Unix systems of x86-64, `sysv_abi` on Windows. The
+    /// types of two functions of different conventions are not compatible.
+    pub conv: ryvex_ir::Conv,
 }
 
 /// The qualifiers `const` and `volatile` of an lvalue, or of what a pointer
@@ -520,6 +524,7 @@ impl Type {
             (Type::Func(f), Type::Func(g)) => {
                 f.ret.equal(&g.ret, exact)
                     && (f.variadic, f.prototyped, f.params.len()) == (g.variadic, g.prototyped, g.params.len())
+                    && f.conv == g.conv
                     && f.params.iter().zip(&g.params).all(|(a, b)| a.equal(b, exact))
             }
             (Type::Void, Type::Void) | (Type::Float, Type::Float) => true,
@@ -1453,7 +1458,14 @@ impl Types {
                 None => format!("{}[]", self.name(e)),
             },
             Type::Vla(e, _) => format!("{}[*]", self.name(e)),
-            Type::Func(f) => format!("{} ({})", self.name(&f.ret), self.params(f)),
+            Type::Func(f) => {
+                let conv = match f.conv {
+                    ryvex_ir::Conv::Win64 => " __attribute__((ms_abi))",
+                    ryvex_ir::Conv::SysV => " __attribute__((sysv_abi))",
+                    _ => "",
+                };
+                format!("{} ({}){conv}", self.name(&f.ret), self.params(f))
+            }
             Type::Record(_) if let Some(part) = t.complex_part() => format!("_Complex {}", self.name(part)),
             Type::Record(id) => {
                 let r = self.record(*id);
@@ -1525,7 +1537,8 @@ impl Types {
                 compatible(x, y)
             }
             (Type::Func(f), Type::Func(g)) => {
-                compatible(&f.ret, &g.ret)
+                f.conv == g.conv
+                    && compatible(&f.ret, &g.ret)
                     && (!f.prototyped
                         || !g.prototyped
                         || (f.variadic == g.variadic

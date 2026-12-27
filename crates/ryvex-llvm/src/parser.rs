@@ -754,7 +754,7 @@ impl Parser {
                         "x86_stdcallcc" | "x86_fastcallcc" | "x86_thiscallcc" | "x86_vectorcallcc"
                         | "x86_regcallcc" | "arm_apcscc" | "arm_aapcscc" => a.unsupported = Some(w.clone()),
                         "ccc" | "fastcc" | "coldcc" | "tailcc" => {}
-                        // Any other convention (`win64cc`, `preserve_mostcc`,
+                        // Any other convention (`preserve_mostcc`, `win64cc`,
                         // `aarch64_vector_pcs`...).
                         w if w.ends_with("cc") || w.ends_with("_pcs") => a.unsupported = Some(w.to_string()),
                         _ => {

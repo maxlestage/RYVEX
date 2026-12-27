@@ -1243,8 +1243,8 @@ fn approximate_rows(
     file_of: impl Fn(u32) -> Option<u32>,
 ) -> Vec<Row> {
     let callee = |v: ryvex_ir::Value| match f.inst(v) {
-        Inst::Call(name, ..) => Some(Some(name.as_str())),
-        Inst::CallInd(..) => Some(None),
+        Inst::Call(name, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..) => Some(Some(name.as_str())),
+        Inst::CallInd(..) | Inst::CallAs(..) => Some(None),
         _ => None,
     };
     let order: HashMap<ryvex_ir::Value, usize> =

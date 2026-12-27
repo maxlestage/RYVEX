@@ -243,8 +243,8 @@ fn calls(f: &ryvex_ir::Function, lines: &crate::codegen::Lines) -> Vec<(Option<S
     for b in &f.blocks {
         for &v in &b.insts {
             let callee = match f.inst(v) {
-                Inst::Call(name, ..) => Some(name.to_string()),
-                Inst::CallInd(..) => None,
+                Inst::Call(name, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..) => Some(name.to_string()),
+                Inst::CallInd(..) | Inst::CallAs(..) => None,
                 _ => continue,
             };
             if let Some(&line) = lines.insts.get(v.index()).filter(|&&l| l > 0) {

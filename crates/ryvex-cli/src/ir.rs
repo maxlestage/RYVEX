@@ -1229,7 +1229,9 @@ fn uses_cxx(m: &ryvex_ir::Module) -> bool {
     m.functions.iter().any(|f| {
         f.personality.as_deref().is_some_and(runtime)
             || f.insts.iter().any(|i| match &i.inst {
-                ryvex_ir::Inst::Call(s, ..) | ryvex_ir::Inst::Addr(s) => runtime(s),
+                ryvex_ir::Inst::Call(s, ..)
+                | ryvex_ir::Inst::Addr(s)
+                | ryvex_ir::Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) => runtime(s),
                 _ => false,
             })
     }) || m.data.iter().any(|d| d.relocs.iter().any(|r| runtime(&r.symbol)))

@@ -57,6 +57,13 @@
 //! object links with `swiftc prog.o -Xclang-linker -no-pie`. Asynchronous
 //! functions (`swifttailcc`, `swiftasync`) are refused.
 //!
+//! On x86-64, functions and calls `win64cc` and `x86_64_sysvcc` (`ms_abi` and
+//! `sysv_abi` of clang) become those of these conventions in the IR, where
+//! they pass integers of 64 bits at most, pointers, `float` and `double`
+//! only (what clang writes of most C signatures in the convention of
+//! Windows); others, and the definitions with variable arguments, are
+//! refused.
+//!
 //! Exceptions (C++, Rust with `panic=unwind`): `invoke`, `landingpad`,
 //! `resume`, the `personality` of a function and `llvm.eh.typeid.for` become
 //! the calls that may unwind of the IR ([`ryvex_ir::Term::Invoke`],

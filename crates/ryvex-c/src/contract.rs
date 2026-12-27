@@ -33,7 +33,9 @@ pub fn fast_functions(m: &Module, unit: &[(String, bool)]) -> Vec<(String, bool)
         let insts = f.blocks.iter().flat_map(|b| &b.insts).map(|&v| f.inst(v));
         insts
             .filter_map(|i| match i {
-                Inst::Call(name, ..) | Inst::Addr(name) => Some(name.as_str()),
+                Inst::Call(name, ..) | Inst::Addr(name) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..) => {
+                    Some(name.as_str())
+                }
                 _ => None,
             })
             .collect()

@@ -343,9 +343,15 @@
 //! sections for one symbol. On Windows the symbols are the weak externals of
 //! COFF, which lld-link does not look for in libraries.
 //!
-//! Not supported, with an error: `ifunc`, `cleanup`, and `ms_abi`,
-//! `sysv_abi` and the conventions of i686 where they change a call (a
-//! function that is only declared with one may stay unused);
+//! On x86-64 but macOS, a function may have the convention of Windows
+//! (`ms_abi`) or that of System V (`sysv_abi`), whichever the target has: it
+//! is a part of its type. `__builtin_ms_va_list` is the list of the variable
+//! arguments of the first. On Windows the functions `sysv_abi` with variable
+//! arguments are refused.
+//!
+//! Not supported, with an error: `ifunc`, `cleanup`, and the conventions of
+//! i686, and `ms_abi` on macOS, where they change a call (a function that is
+//! only declared with one may stay unused);
 //! `_Imaginary`; `asm` outside of the functions, the functions of assembly
 //! alone (`naked`) and the global variables in a register; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
@@ -930,7 +936,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 39\0");
+        out.extend_from_slice(b"ryvex-c front-end 40\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -1442,7 +1448,9 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
         for b in &f.blocks {
             for &v in &b.insts {
                 match f.inst(v) {
-                    ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) => add(name),
+                    ryvex_ir::Inst::Call(name, ..)
+                    | ryvex_ir::Inst::Addr(name)
+                    | ryvex_ir::Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..) => add(name),
                     // Called where the target has no fused instruction.
                     ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) => {
                         let t = f.value_type(v);

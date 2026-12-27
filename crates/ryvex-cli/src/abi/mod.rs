@@ -197,6 +197,11 @@ fn signature(unit: &ryvex_c::ast::Unit, name: &str, check: bool) -> Result<Signa
     if !fty.prototyped {
         return Err(format!("{name} is declared without a prototype: its parameters are not known"));
     }
+    if fty.conv != ryvex_ir::Conv::C {
+        return Err(format!(
+            "{name} has another convention than that of the target, which ryvex abi does not describe"
+        ));
+    }
     let mut extra: Vec<Type> = match unit.func_types.get(VA_PROBE) {
         Some(probe) => probe.params.iter().map(|t| promote(t, &unit.types)).collect(),
         None => vec![],

@@ -65,6 +65,8 @@ pub struct Sig {
     /// The function is of the Swift convention (`swiftcc`): whether it has
     /// a `swifterror` parameter.
     pub swift: Option<bool>,
+    /// The convention of the function in the IR.
+    pub conv: Conv,
     /// On AArch64, whether a named parameter that went whole to the stack
     /// closed the registers left, of integers and of floats, and the bytes
     /// of the stack the named parameters take.
@@ -153,6 +155,7 @@ fn swift_signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
         ret_form: None,
         sret,
         swift: Some(error),
+        conv: Conv::Swift,
         settled: abi::Settled::default(),
     })
 }
@@ -332,6 +335,31 @@ fn keeps_more(convention: &str) -> bool {
     matches!(convention, "preserve_mostcc" | "preserve_allcc")
 }
 
+/// The convention of the IR for `win64cc` and `x86_64_sysvcc`, those of the
+/// functions `ms_abi` and `sysv_abi` of clang, on x86-64: where a function
+/// passes nothing but integers of 64 bits at most, pointers, `float` and
+/// `double`, for which RYVEX has the same signature in both. `None` for
+/// another convention, or another type.
+fn other_convention<'t>(
+    lay: &Layout,
+    convention: &str,
+    ret: &'t Ty,
+    params: impl Iterator<Item = (&'t Ty, &'t ParamAttrs)>,
+) -> Option<Conv> {
+    let conv = match (convention, lay.abi) {
+        ("win64cc", Abi::SysV) => Conv::Win64,
+        ("x86_64_sysvcc", Abi::Win64) => Conv::SysV,
+        ("win64cc", Abi::Win64) | ("x86_64_sysvcc", Abi::SysV) => Conv::C,
+        _ => return None,
+    };
+    let scalar = |t: &Ty| matches!(t, Ty::Int(1..=64) | Ty::Float | Ty::Double | Ty::Ptr);
+    let plain = (*ret == Ty::Void || scalar(ret)) && {
+        let mut params = params;
+        params.all(|(t, a)| scalar(t) && a.byval.is_none() && a.unsupported.is_none())
+    };
+    (plain || conv == Conv::C).then_some(conv)
+}
+
 /// Whether both sides of every direct call of a function are of this module.
 /// Those of a function `available_externally` may go to the one of another
 /// module ([`leave_definitions_of_others`]).
@@ -417,6 +445,16 @@ fn result_address(ty: &Ty) -> llvm::Param {
 fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
     if let Some(a) = &f.ret_attrs.unsupported
+        && let Some(conv) = other_convention(lay, a, &f.ret, f.params.iter().map(|p| (&p.ty, &p.attrs)))
+    {
+        if conv != Conv::C && f.varargs && !f.is_declaration() {
+            return err(format!("functions `{a}` with variable arguments are not supported"));
+        }
+        let mut plain = f.clone();
+        plain.ret_attrs.unsupported = None;
+        return Ok(Sig { conv, ..signature(lay, &plain)? });
+    }
+    if let Some(a) = &f.ret_attrs.unsupported
         && !(keeps_more(a) && (f.is_declaration() || is_ours(f) || f.linkage == llvm::Linkage::AvailableExternally))
     {
         return err(format!("functions `{a}` are not supported"));
@@ -473,7 +511,20 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     }
     let ret_form = if demoted { None } else { abi::ret_form(lay, &f.ret, &f.ret_attrs)? };
     let (sret_ret, ret, extra) = signature_results(lay, f, demoted, ret_form)?;
-    Ok(Sig { parts, passes, placed, ret, extra, sret_ret, demoted, ret_form, sret, swift: None, settled })
+    Ok(Sig {
+        parts,
+        passes,
+        placed,
+        ret,
+        extra,
+        sret_ret,
+        demoted,
+        ret_form,
+        sret,
+        swift: None,
+        conv: Conv::C,
+        settled,
+    })
 }
 
 /// The results of a function: whether it returns the address of its result,
@@ -515,7 +566,20 @@ fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let ret_form = if demoted { None } else { abi32::ret_form(lay, &f.ret, &f.ret_attrs, base)? };
     let (sret_ret, ret, extra) = signature_results(lay, f, demoted, ret_form)?;
     let settled = abi::Settled::default();
-    Ok(Sig { parts, passes, placed, ret, extra, sret_ret, demoted, ret_form, sret, swift: None, settled })
+    Ok(Sig {
+        parts,
+        passes,
+        placed,
+        ret,
+        extra,
+        sret_ret,
+        demoted,
+        ret_form,
+        sret,
+        swift: None,
+        conv: Conv::C,
+        settled,
+    })
 }
 
 /// What the translation of a module gives: see [`crate::Imported`].
@@ -1835,9 +1899,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.f.extra_rets = sig.extra.clone();
         self.f.sret = sig.sret;
         self.ret_form = sig.ret_form;
-        if sig.swift.is_some() {
-            self.f.conv = Conv::Swift;
-        }
+        self.f.conv = sig.conv;
         self.f.linkage = consts::linkage(lf.linkage);
         self.entry = self.f.add_block();
         self.cur = self.entry;
@@ -3676,8 +3738,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             known = self.cx.funcs.get(n.as_str()).copied();
         }
+        let mut conv = Conv::C;
         if let Some(a) = ret_attrs.unsupported.as_ref().filter(|a| !keeps_more(a)) {
-            return err(format!("calls `{a}` are not supported"));
+            match other_convention(self.lay(), a, ret, args.iter().map(|a| (&a.ty, &a.attrs))) {
+                Some(c) => conv = c,
+                None => return err(format!("calls `{a}` are not supported")),
+            }
         }
         if ret_attrs.swiftcc {
             return self.swift_call(ret, known, callee, args);
@@ -3868,8 +3934,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             true => (None, vec![]),
             false => abi::results(self.lay(), ret, form)?,
         };
-        // A direct call to a function of the module passes what it takes.
+        // A direct call to a function of the module passes what it takes, in
+        // its convention.
         let target = match target {
+            Err(name) if conv != direct.map_or(conv, |f| self.convention_of(f)) => {
+                Ok(self.push(Inst::Addr(name), Some(Type::Ptr)))
+            }
             Err(name) => match direct.and_then(|f| self.cx.sigs.get(f.name.as_str())) {
                 Some(Ok(s)) if !direct.is_some_and(|f| f.is_declaration()) => {
                     if s.placed.types == placed.types && s.ret == rt && s.extra == extra && s.sret == sret {
@@ -3882,9 +3952,11 @@ impl<'a, 'm> Fx<'a, 'm> {
             },
             t => t,
         };
-        let call = match target {
-            Err(name) => self.push(Inst::Call(name, call_args, sret), rt),
-            Ok(p) => self.push(Inst::CallInd(p, call_args, sret), rt),
+        let call = match (conv, target) {
+            (Conv::C, Err(name)) => self.push(Inst::Call(name, call_args, sret), rt),
+            (Conv::C, Ok(p)) => self.push(Inst::CallInd(p, call_args, sret), rt),
+            (conv, Err(name)) => self.push(Inst::CallAs(conv, Callee::Symbol(name), call_args, sret), rt),
+            (conv, Ok(p)) => self.push(Inst::CallAs(conv, Callee::Value(p), call_args, sret), rt),
         };
         // A call of memcpy, memmove or memset by name says what the `align`
         // of its pointers tells of their addresses, as the expansion of
@@ -4226,6 +4298,13 @@ impl<'a, 'm> Fx<'a, 'm> {
         } else {
             self.resize(v, to)
         }
+    }
+
+    /// The convention of a function of the module, or declared there.
+    fn convention_of(&self, f: &llvm::Function) -> Conv {
+        let said = f.ret_attrs.unsupported.as_ref();
+        said.and_then(|a| other_convention(self.lay(), a, &f.ret, f.params.iter().map(|p| (&p.ty, &p.attrs))))
+            .unwrap_or(Conv::C)
     }
 
     /// A call in the Swift convention: see [`swift_signature`].

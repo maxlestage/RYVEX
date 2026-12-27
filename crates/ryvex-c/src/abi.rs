@@ -493,6 +493,16 @@ impl Conv {
         }
     }
 
+    /// The convention of a function whose type says `conv`, on a target
+    /// whose own convention is `self`.
+    pub fn of_function(self, conv: ryvex_ir::Conv) -> Conv {
+        match conv {
+            ryvex_ir::Conv::Win64 => Conv::Win64,
+            ryvex_ir::Conv::SysV => Conv::SysV,
+            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift => self,
+        }
+    }
+
     /// Whether `va_list` is a pointer to the variable arguments in order:
     /// 8-byte words on Windows, macOS on Apple Silicon, RISC-V 64,
     /// LoongArch, PowerPC, MIPS and SPARC; 4-byte words on i686,
@@ -1030,6 +1040,12 @@ fn hfa_a64(t: &Type, types: &Types, ls: &[(Type, u64)], packed: bool) -> Option<
 /// word holds, on the targets whose `va_list` is a pointer.
 pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
     matches!(classify(t, conv, types, Pass::Variable).0, Class::Indirect)
+}
+
+/// Whether the type of a list of variable arguments is that of the
+/// convention of Windows, `char *`, where a `va_list` is a structure.
+pub fn is_ms_list(t: &Type) -> bool {
+    matches!(t.unqualified(), Type::Ptr(p) if matches!(p.unqualified(), Type::Int(IntKind::Char, ..)))
 }
 
 /// Why `va_arg` does not read a value of this type, if it does not: the
@@ -2274,6 +2290,10 @@ fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
     if matches!(conv, Conv::Ilp32d | Conv::S390x) {
         return (Class::Indirect, None);
     }
+    // (A function `ms_abi` of Android on x86-64.)
+    if conv == Conv::Win64 {
+        return (Class::Indirect, Some("a `long double` of 128 bits in the convention of Windows".into()));
+    }
     let floats =
         matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || matches!(conv, Conv::Aapcs64 | Conv::SysV);
     let t = if floats { T::F64 } else { T::I64 };
@@ -2284,9 +2304,13 @@ fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// argument the 10 bytes of its value and the padding after them, in two
 /// `i64` on x86-64 (where [`signature`] puts them on the stack at a
 /// multiple of 16 bytes), in an `i64` and an `i32` on i686 (12 bytes of
-/// the stack).
+/// the stack). The functions of the convention of Windows (`ms_abi`, whose
+/// own `long double` is a `double`) have it as any value of 16 bytes, by the
+/// address of a copy and returned in memory, as GCC does it (clang passes
+/// and returns it in the stack of x87).
 fn x87(conv: Conv, pass: Pass) -> (Class, Option<String>) {
     match (conv, pass) {
+        (Conv::Win64, _) => (Class::Indirect, None),
         (_, Pass::Result) => (Class::X87, None),
         (Conv::I386, _) => (Class::Pieces(vec![(T::I64, 0), (T::I32, 8)]), None),
         _ => (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None),

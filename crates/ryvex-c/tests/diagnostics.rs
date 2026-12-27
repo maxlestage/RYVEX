@@ -94,13 +94,16 @@ fn attributes_not_supported() {
         "the attribute 'ifunc' is not supported",
     );
     // On a symbol only declared, as in <pthread.h>: refused where it is used
-    // or defined.
+    // or defined. (On macOS alone: elsewhere the backend has both
+    // conventions.)
+    let macos = || Options::for_target(Target::new(Arch::X86_64, Os::Macos), Level::O0);
+    let ms = "the attribute 'ms_abi' is not supported";
     let declared = "__attribute__((ms_abi)) int f(int);\nint g(void);\n";
-    ryvex_c::compile_str("t.c", declared, &Options::new(Arch::X86_64, Level::O0)).expect("declarations alone");
+    ryvex_c::compile_str("t.c", declared, &macos()).expect("declarations alone");
     let used = "'f' has the attribute 'ms_abi', which is not supported";
-    check(&format!("{declared}int g(void) {{ return f(1); }}\n"), 3, 22, used);
-    check("__attribute__((ms_abi)) int f(int a) { return a; }\n", 1, 16, "the attribute 'ms_abi' is not supported");
-    check("int (*p)(int) __attribute__((ms_abi));\n", 1, 30, "the attribute 'ms_abi' is not supported");
+    check_as(macos(), &format!("{declared}int g(void) {{ return f(1); }}\n"), 3, 22, used);
+    check_as(macos(), "__attribute__((ms_abi)) int f(int a) { return a; }\n", 1, 16, ms);
+    check_as(macos(), "int (*p)(int) __attribute__((ms_abi));\n", 1, 30, ms);
     check("struct s { int a; } __attribute__((ms_struct));\n", 1, 36, "the attribute 'ms_struct' is not supported");
     check(
         "struct s { int a; } __attribute__((scalar_storage_order(\"big-endian\")));\n",
@@ -230,39 +233,63 @@ extern int *p; extern struct s st; void f(void) { ";
     }
 }
 
-/// The convention of Windows on x86-64 Linux, and that of System V on
-/// Windows, wherever a call would follow it; where they are those of the
-/// target, or where nothing is called (the convention of i686 on another),
-/// they are left.
+/// The conventions of Windows and of System V on x86-64: taken wherever a
+/// type may say one, a part of the type; without effect on another processor.
 #[test]
 fn conventions_of_another_system() {
-    let ms = "the attribute 'ms_abi' is not supported";
-    let sysv = "the attribute 'sysv_abi' is not supported";
     let programs = [
-        ("int f(int a) @;\nint g(void) { return f(1); }\n", 2, 22, "'f' has the attribute '"),
-        ("int f(int) @;\nint (*p)(int) = f;\n", 2, 17, "'f' has the attribute '"),
-        ("typedef int (@ *callback)(int);\n", 1, 29, ""),
-        ("typedef int callback(int) @;\n", 1, 42, ""),
-        ("struct s { int (@ *member)(int); };\n", 1, 32, ""),
-        ("int g(int (@ *p)(int)) { return p(1); }\n", 1, 27, ""),
-        ("int g(void *p) { return ((int (@ *)(int))p)(1); }\n", 1, 47, ""),
-        ("int g(void *p) { int (@ *q)(int) = p; return q(1); }\n", 1, 38, ""),
-        ("void g(void) { int f(int) @; }\n", 1, 42, ""),
+        "int f(int a) @;\nint g(void) { return f(1); }\n",
+        "int f(int) @;\nint (@ *p)(int) = f;\n",
+        "typedef int (@ *callback)(int);\ncallback p;\nint g(void) { return p(1); }\n",
+        "typedef int callback(int) @;\ncallback f;\ncallback *p = f;\n",
+        "struct s { int (@ *member)(int); };\nint g(struct s *p) { return p->member(1); }\n",
+        "int g(int (@ *p)(int)) { return p(1); }\n",
+        "int g(void *p) { return ((int (@ *)(int))p)(1); }\n",
+        "int g(void *p) { int (@ *q)(int) = p; return q(1); }\n",
+        "int g(void) { int f(int) @; return f(1); }\n",
+        "int @ f(int a) { return a; }\n",
+        "void *@ f(int a) { return 0; }\n",
+        "[[gnu::ms_abi]] int f(int a) { return a; }\n",
+        // Warned of and left by GCC and clang.
+        "@ int x;\n",
     ];
     let windows = || Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O0);
     let linux = || Options::new(Arch::X86_64, Level::O0);
-    for (text, line, col, message) in programs {
-        for (attribute, all, refused, taken) in
-            [("ms_abi", ms, linux(), windows()), ("sysv_abi", sysv, windows(), linux())]
-        {
+    for text in programs {
+        for attribute in ["ms_abi", "sysv_abi"] {
             let text = text.replace('@', &format!("__attribute__(({attribute}))"));
-            check_as(refused, &text, line, col, if message.is_empty() { all } else { message });
-            for options in [taken, Options::new(Arch::Aarch64, Level::O0)] {
+            for options in [linux(), windows(), Options::new(Arch::Aarch64, Level::O0)] {
                 ryvex_c::compile_str("t.c", &text, &options).unwrap_or_else(|e| panic!("{text}{e}"));
             }
         }
     }
-    check("[[gnu::ms_abi]] int f(int a) { return a; }\n", 1, 8, ms);
+    let ms = "#define MS __attribute__((ms_abi))\n#define SYSV __attribute__((sysv_abi))\n";
+    let refused = |line: &str, col: u32, message: &str| check(&format!("{ms}{line}\n"), 3, col, message);
+    refused("MS SYSV int f(int);", 4, "the attributes 'ms_abi' and 'sysv_abi' are not compatible");
+    let deep = "the attribute 'ms_abi' only applies to a function or a pointer to one, which this is not";
+    refused("int (MS *table[4])(int);", 6, deep);
+    let other = |text: &str| {
+        let e = ryvex_c::compile_str("t.c", &format!("{ms}{text}"), &linux()).err();
+        e.unwrap_or_else(|| panic!("compiled without an error: {text}")).to_string()
+    };
+    for text in [
+        "MS int f(int);\nint (*p)(int) = f;\n",
+        "int f(int);\nMS int f(int);\n",
+        "MS int f(int);\nint f(int a) { return a; }\n",
+        "int f(int);\nint (MS *p)(int) = f;\n",
+    ] {
+        let e = other(text);
+        assert!(e.contains("t.c:4:"), "{e}");
+    }
+    // Two types, and a list of arguments of each.
+    let list = "a function 'ms_abi' starts a '__builtin_ms_va_list', not a 'va_list'";
+    refused("MS void f(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); }", 66, list);
+    let list = "a '__builtin_ms_va_list' is started in a function 'ms_abi' only";
+    refused("void f(int n, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, n); }", 69, list);
+    // On Windows, the functions with variable arguments of the other one.
+    let text = "__attribute__((sysv_abi)) int f(int n, ...) { return n; }\n";
+    let e = ryvex_c::compile_str("t.c", text, &windows()).err().expect("refused").to_string();
+    assert!(e.contains("sysv_abi"), "{e}");
 }
 
 /// The attributes of symbols where GCC and clang refuse them, or where

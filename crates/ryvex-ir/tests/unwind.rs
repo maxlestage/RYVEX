@@ -36,6 +36,11 @@ fn what_a_function_says_of_its_unwinding() {
     assert_eq!(f.invoke_call(Block(0)), Some(Value(1)));
     assert_eq!(f.invoke_call(Block(1)), f.block(Block(1)).insts.last().copied());
     assert_eq!(f.invoke_call(Block(3)), None);
+    // One in the convention of another system too.
+    let text = "fn @f() personality @p {\nb0:\n  win64call @g()\n  invoke b1, b2\nb1:\n  ret\nb2:\n  \
+                v1:ptr = landingpad cleanup\n  resume v1\n}";
+    let other = parse::function(text).unwrap();
+    assert_eq!(other.invoke_call(Block(0)), other.block(Block(0)).insts.last().copied());
     assert!(f.is_landing(Block(2)) && f.is_landing(Block(4)) && !f.is_landing(Block(1)));
     assert_eq!(f.block(Block(0)).term.successors(), [Block(1), Block(2)]);
     assert!(f.block(Block(4)).term.successors().is_empty());

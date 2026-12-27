@@ -2445,7 +2445,7 @@ impl Function {
             return None;
         }
         let v = *data.insts.iter().rev().find(|&&v| !matches!(self.inst(v), Inst::Result(..) | Inst::Debug(..)))?;
-        matches!(self.inst(v), Inst::Call(..) | Inst::CallInd(..)).then_some(v)
+        self.inst(v).is_call().then_some(v)
     }
 
     /// Whether a block is a landing block: it starts with a landing pad.

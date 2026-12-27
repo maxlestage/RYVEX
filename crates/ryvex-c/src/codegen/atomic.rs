@@ -308,7 +308,7 @@ impl FnGen<'_> {
         vals.extend((0..orders).map(|_| int(self, &crate::types::INT, 5)));
         let ret = if orders == 2 { crate::types::BOOL } else { Type::Void };
         let params = vals.iter().map(|v| v.1.clone()).collect();
-        let fty = FuncType { ret: ret.clone(), params, variadic: false, prototyped: true };
+        let fty = FuncType { ret: ret.clone(), params, variadic: false, prototyped: true, conv: ryvex_ir::Conv::C };
         self.call_values(Ok(format!("__atomic_{op}").into()), Rc::new(fty), vals, &ret, &[], loc)
     }
 

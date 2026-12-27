@@ -358,7 +358,7 @@ fn versions(unit: &Unit, module: &mut Module) {
     };
     for f in &mut module.functions {
         for d in &mut f.insts {
-            if let Inst::Call(s, ..) | Inst::Addr(s) = &mut d.inst {
+            if let Inst::Call(s, ..) | Inst::Addr(s) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) = &mut d.inst {
                 version(s);
             }
         }
@@ -774,7 +774,14 @@ struct VaSave {
 struct FnGen<'a> {
     unit: &'a Unit,
     types: &'a Types,
+    /// The convention of the target; while a call is lowered
+    /// ([`FnGen::call_values`]), that of its callee.
     conv: Conv,
+    /// The convention of the function.
+    own: Conv,
+    /// What the type of the callee says of its convention, while a call is
+    /// lowered.
+    callee: ryvex_ir::Conv,
     def: &'a FuncDef,
     /// The functions of the unit, but for those another module may replace.
     defined: &'a HashSet<Rc<str>>,
@@ -961,6 +968,8 @@ impl<'a> FnGen<'a> {
             unit,
             types: &unit.types,
             conv,
+            own: conv.of_function(def.ty.conv),
+            callee: ryvex_ir::Conv::C,
             def,
             defined,
             by_address,
@@ -1062,7 +1071,7 @@ impl<'a> FnGen<'a> {
     // --- Building blocks ---
 
     fn push(&mut self, inst: Inst, ty: Option<T>) -> Value {
-        if self.marks && matches!(inst, Inst::Call(..) | Inst::CallInd(..)) {
+        if self.marks && matches!(inst, Inst::Call(..) | Inst::CallInd(..) | Inst::CallAs(..)) {
             // The place of the call, for a debugger: that of the call of
             // the source when it is in the file of the function, else the
             // line of the statement.
@@ -2597,7 +2606,7 @@ impl<'a> FnGen<'a> {
         self.at(def.loc);
         // Windows on ARM64 and ARMv7 pass the named parameters of a function
         // with variable arguments otherwise than those of the others.
-        let all_integers = self.conv.variadic_all_integers() || self.conv.variadic_base();
+        let all_integers = self.own.variadic_all_integers() || self.own.variadic_base();
         let types = self.params_apart(&fty.params);
         // Which parameter each value of these types is, or is a part of,
         // and at which byte.
@@ -2609,11 +2618,12 @@ impl<'a> FnGen<'a> {
             }
         }
         let named = (fty.variadic && all_integers).then_some(types.len());
-        let mut sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, false);
+        let mut sig = abi::signature(&types, &fty.ret, self.own, self.types, named, false);
         if !fty.variadic {
-            abi::whole_vectors(&mut sig, &types, &fty.ret, self.conv, self.types);
+            abi::whole_vectors(&mut sig, &types, &fty.ret, self.own, self.types);
         }
         self.ret_class = sig.ret.clone();
+        self.func.conv = fty.conv;
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
@@ -2636,12 +2646,12 @@ impl<'a> FnGen<'a> {
         // Where `va_list` is a pointer, the named parameters are received as
         // those of any function, and the variable arguments as words after
         // them.
-        let words = (fty.variadic && self.conv.va_list_is_pointer()).then(|| abi::variadic_words(self.conv, &sig));
+        let words = (fty.variadic && self.own.va_list_is_pointer()).then(|| abi::variadic_words(self.own, &sig));
         // AArch64 has the hidden pointer in x8, before every register.
-        let x8 = fty.variadic && words.is_none() && sig.sret && self.conv == Conv::Aapcs64;
+        let x8 = fty.variadic && words.is_none() && sig.sret && self.own == Conv::Aapcs64;
         self.func.params = match &words {
             Some(w) => w.params.clone(),
-            None if fty.variadic => x8.then_some(T::Ptr).into_iter().chain(abi::variadic_params(self.conv)).collect(),
+            None if fty.variadic => x8.then_some(T::Ptr).into_iter().chain(abi::variadic_params(self.own)).collect(),
             None => sig.ir_params.clone(),
         };
         // Elsewhere a variadic function receives the hidden pointer in its
@@ -2651,16 +2661,25 @@ impl<'a> FnGen<'a> {
         // each whole in a vector register (a vector of 16 bytes too, on
         // AArch64 and x86-64), and every vector register whole for a
         // function with variable arguments, whose `va_list` may meet one.
-        let (quads, quad_ret) = abi::quads(&fty.params, &fty.ret, &sig, self.conv, self.types);
+        let (quads, quad_ret) = abi::quads(&fty.params, &fty.ret, &sig, self.own, self.types);
         self.func.quad_ret = quad_ret;
         self.func.quads = match &words {
-            None if fty.variadic && abi::fpr_halves(self.conv) == 2 => {
-                let first = usize::from(x8) + abi::gpr_count(self.conv);
-                (0..abi::fpr_count(self.conv)).map(|j| (first + 2 * j) as u32).collect()
+            None if fty.variadic && abi::fpr_halves(self.own) == 2 => {
+                let first = usize::from(x8) + abi::gpr_count(self.own);
+                (0..abi::fpr_count(self.own)).map(|j| (first + 2 * j) as u32).collect()
             }
             None if !fty.variadic => quads,
             _ => vec![],
         };
+        if (self.own, self.conv) == (Conv::SysV, Conv::Win64)
+            && (fty.variadic || !self.func.quads.is_empty() || quad_ret)
+        {
+            return err(
+                def.loc,
+                "a function 'sysv_abi' with variable arguments, or with a vector of 16 bytes among its floats, is not \
+                 supported on Windows",
+            );
+        }
         let received: Vec<Value> = (0..self.func.params.len() as u32)
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
@@ -5076,7 +5095,7 @@ impl<'a> FnGen<'a> {
             ExprKind::VaCopy(d, s) => {
                 let dst = self.va_list_addr(d)?;
                 match self.conv {
-                    Conv::SysV | Conv::Aapcs64 | Conv::S390x => {
+                    Conv::SysV | Conv::Aapcs64 | Conv::S390x if !self.is_ms_list(d) => {
                         let src = self.va_list_addr(s)?;
                         let n = if self.conv == Conv::SysV { 24 } else { 32 };
                         self.copy(dst, 0, src, 0, n, 8);
@@ -5631,7 +5650,7 @@ impl<'a> FnGen<'a> {
     /// top of the frame on RISC-V and LoongArch64), else its top.
     fn frame(&mut self, op: Builtin, loc: Loc) -> Result<Value> {
         let below = i64::from(self.below);
-        let (ret, frame) = match self.conv {
+        let (ret, frame) = match self.own {
             Conv::SysV | Conv::Aapcs64 | Conv::Apple64 => (-8, -16),
             Conv::Win64 => (-40, -48),
             Conv::I386 => (-4, -8),
@@ -6122,8 +6141,41 @@ impl<'a> FnGen<'a> {
 
     /// A call of a function, by its symbol or its address, with the values
     /// of its arguments, the type each is passed as, and whether it is a
-    /// variable one; `args`, the arguments as they were written.
+    /// variable one; `args`, the arguments as they were written. All of it
+    /// is of the convention of the function.
     fn call_values(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        fty: Rc<FuncType>,
+        vals: Vec<(RV, Type, bool)>,
+        ret_ty: &Type,
+        args: &[Expr],
+        loc: Loc,
+    ) -> Result<RV> {
+        let (conv, callee) = (self.conv, self.callee);
+        self.callee = fty.conv;
+        self.conv = conv.of_function(fty.conv);
+        let out = if (self.conv, conv) == (Conv::SysV, Conv::Win64) && fty.variadic {
+            err(loc, "a call of a function 'sysv_abi' with variable arguments is not supported on Windows")
+        } else {
+            self.call_values_of(target, fty, vals, ret_ty, args, loc)
+        };
+        (self.conv, self.callee) = (conv, callee);
+        out
+    }
+
+    /// The instruction of a call in the convention of the callee.
+    fn call_inst(&self, target: std::result::Result<Rc<str>, Value>, args: Vec<Value>, sret: bool) -> Inst {
+        match (self.callee, target) {
+            (ryvex_ir::Conv::C, Ok(s)) => Inst::Call(s.to_string(), args, sret),
+            (ryvex_ir::Conv::C, Err(p)) => Inst::CallInd(p, args, sret),
+            (conv, Ok(s)) => Inst::CallAs(conv, ryvex_ir::Callee::Symbol(s.to_string()), args, sret),
+            (conv, Err(p)) => Inst::CallAs(conv, ryvex_ir::Callee::Value(p), args, sret),
+        }
+    }
+
+    /// [`Self::call_values`], once the convention is that of the callee.
+    fn call_values_of(
         &mut self,
         target: std::result::Result<Rc<str>, Value>,
         fty: Rc<FuncType>,
@@ -6235,6 +6287,13 @@ impl<'a> FnGen<'a> {
                 Err(p) => p,
             };
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
+            if self.callee != ryvex_ir::Conv::C {
+                return err(
+                    loc,
+                    "a call of a function 'sysv_abi' with a vector of 16 bytes among its floats is not supported on \
+                     Windows",
+                );
+            }
             let results = if self.conv == Conv::SysV {
                 let Some(results) = self.call_image_sysv(function, &ir_args, &quads, &rets, quad_ret) else {
                     return err(
@@ -6249,10 +6308,7 @@ impl<'a> FnGen<'a> {
             };
             return self.results(results, &sig, ret_ty, sret_slot);
         }
-        let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), ir_args, sig.sret),
-            Err(p) => Inst::CallInd(p, ir_args, sig.sret),
-        };
+        let inst = self.call_inst(target, ir_args, sig.sret);
         let call = self.push(inst, sig.ir_ret);
         if let Some(align) = self.memory_call_align(direct.as_deref(), args) {
             self.func.set_align(call, align);
@@ -6673,12 +6729,12 @@ impl<'a> FnGen<'a> {
     ) -> Value {
         let fits = args.len() == params.len() && args.iter().zip(params).all(|(&a, &t)| self.ty(a) == t);
         let inst = match target {
-            Ok(s) if fits || !self.defined.contains(&s) => Inst::Call(s.to_string(), args, sret),
+            Ok(s) if fits || !self.defined.contains(&s) => self.call_inst(Ok(s), args, sret),
             Ok(s) => {
                 let p = self.push(Inst::Addr(s.to_string()), Some(T::Ptr));
-                Inst::CallInd(p, args, sret)
+                self.call_inst(Err(p), args, sret)
             }
-            Err(p) => Inst::CallInd(p, args, sret),
+            Err(p) => self.call_inst(Err(p), args, sret),
         };
         self.push(inst, ret)
     }
@@ -7085,7 +7141,7 @@ impl<'a> FnGen<'a> {
     /// parameter), a structure on AArch64 Linux, a pointer variable
     /// elsewhere.
     fn va_list_addr(&mut self, ap: &Expr) -> Result<Value> {
-        if matches!(self.conv, Conv::SysV | Conv::S390x) && ap.ty.is_pointer() {
+        if matches!(self.conv, Conv::SysV | Conv::S390x) && ap.ty.is_pointer() && !self.is_ms_list(ap) {
             return self.rval(ap);
         }
         if let ExprKind::Decay(x) = &ap.kind {
@@ -7094,6 +7150,12 @@ impl<'a> FnGen<'a> {
         }
         let lv = self.lvalue(ap)?;
         Ok(self.lv_addr(lv))
+    }
+
+    /// Whether `ap` is a list of the convention of Windows where that of the
+    /// target is another ([`abi::is_ms_list`]).
+    fn is_ms_list(&self, ap: &Expr) -> bool {
+        self.conv == Conv::SysV && abi::is_ms_list(&ap.ty)
     }
 
     fn va_start(&mut self, ap: &Expr) -> Result<()> {
@@ -7243,6 +7305,12 @@ impl<'a> FnGen<'a> {
 
     fn va_arg(&mut self, ap: &Expr, ty: &Type) -> Result<RV> {
         let addr = self.va_list_addr(ap)?;
+        if self.is_ms_list(ap) {
+            let conv = std::mem::replace(&mut self.conv, Conv::Win64);
+            let v = self.va_arg_words(addr, ty);
+            self.conv = conv;
+            return Ok(v);
+        }
         if self.conv.words32() {
             return Ok(self.va_arg_words32(addr, ty));
         }

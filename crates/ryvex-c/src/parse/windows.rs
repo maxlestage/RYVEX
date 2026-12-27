@@ -21,7 +21,13 @@ impl Parser {
         }
         let Some(known) = interlocked::find(name, self.arch) else { return Ok(None) };
         let params = known.params.iter().map(|&k| self.interlocked_type(k)).collect();
-        let f = Rc::new(FuncType { ret: self.interlocked_type(known.ret), params, variadic: false, prototyped: true });
+        let f = Rc::new(FuncType {
+            ret: self.interlocked_type(known.ret),
+            params,
+            variadic: false,
+            prototyped: true,
+            conv: ryvex_ir::Conv::C,
+        });
         let name: Rc<str> = name.into();
         self.declare_function(&name, &name, f.clone(), loc)?;
         self.uses_symbol(&name, &name);

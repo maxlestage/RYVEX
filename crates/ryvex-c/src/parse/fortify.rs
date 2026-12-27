@@ -709,7 +709,7 @@ impl Parser {
             "vfprintf" => (INT, vec![p, INT, s, va], false),
             _ => return None,
         };
-        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true }))
+        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: ryvex_ir::Conv::C }))
     }
 
     /// `__builtin_constant_p(e)`: 1 for a constant of the front-end (of the
@@ -734,7 +734,13 @@ impl Parser {
         if has_side_effects(&e) || !scalar || self.fctx.is_none() {
             return Expr::int(0, INT, loc);
         }
-        let f = Rc::new(FuncType { ret: INT, params: vec![e.ty.clone()], variadic: false, prototyped: true });
+        let f = Rc::new(FuncType {
+            ret: INT,
+            params: vec![e.ty.clone()],
+            variadic: false,
+            prototyped: true,
+            conv: ryvex_ir::Conv::C,
+        });
         let callee = self.rvalue(Expr::new(ExprKind::Global(CONSTANT_P.into()), Type::Func(f.clone()), loc));
         Expr::new(ExprKind::Call(Box::new(callee), f, vec![e]), INT, loc)
     }
@@ -772,6 +778,7 @@ impl Parser {
             params: vec![Type::ptr(Type::Void), INT],
             variadic: false,
             prototyped: true,
+            conv: ryvex_ir::Conv::C,
         });
         self.unit.func_types.entry(OBJECT_SIZE.into()).or_insert_with(|| f.clone());
         let callee = self.rvalue(Expr::new(ExprKind::Global(OBJECT_SIZE.into()), Type::Func(f.clone()), loc));

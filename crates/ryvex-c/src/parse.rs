@@ -113,6 +113,8 @@ const KEYWORDS: &[&str] = &[
     "__attribute__",
     "__attribute",
     "__builtin_va_list",
+    "__builtin_ms_va_list",
+    "__builtin_sysv_va_list",
     "__int128",
     "__typeof_unqual__",
     "__auto_type",
@@ -164,6 +166,8 @@ const DECL_START: &[&str] = &[
     "__attribute__",
     "__attribute",
     "__builtin_va_list",
+    "__builtin_ms_va_list",
+    "__builtin_sysv_va_list",
     "__int128",
     "__typeof_unqual__",
     "__auto_type",
@@ -199,7 +203,16 @@ struct Quals {
     /// ([`Types::named_align`]), and a pointer to it says it when it is
     /// below ([`Type::Aligned`]).
     align: NamedAlign,
+    /// `ms_abi` or `sysv_abi` among those of the level of the type being
+    /// declared, until it is applied ([`Parser::convention`]).
+    convention: Option<Convention>,
+    /// The same among the specifiers: of the type declared in the end.
+    of_all: Option<Convention>,
 }
+
+/// The attribute `ms_abi` (`Win64`) or `sysv_abi` (`SysV`) on x86-64, and
+/// where it was.
+type Convention = (ryvex_ir::Conv, Loc);
 
 impl Quals {
     /// All of them, by level ([`Qualifiers`]).
@@ -226,6 +239,8 @@ impl Quals {
             atomic: self.atomic.or(o.atomic),
             below: self.below.or(o.below),
             name: self.name.or(o.name),
+            convention: self.convention.or(o.convention),
+            of_all: self.of_all.or(o.of_all),
             align: match (self.align, o.align) {
                 (NamedAlign::NONE, a) | (a, NamedAlign::NONE) => a,
                 (a, b) if a.align <= b.align => a,
@@ -287,6 +302,8 @@ struct FnCtx {
     ret: Type,
     locals: Vec<Local>,
     variadic: bool,
+    /// The convention its type says ([`FuncType::conv`]).
+    conv: ryvex_ir::Conv,
     switches: Vec<SwitchCtx>,
     breakable: u32,
     loops: u32,
@@ -367,6 +384,8 @@ struct Attrs {
     /// `cleanup(f)`: the token of the name of the function
     /// ([`Parser::cleanup`]).
     cleanup: Option<usize>,
+    /// `ms_abi` or `sysv_abi`, on x86-64.
+    convention: Option<Convention>,
 }
 
 /// The attribute that makes a vector.
@@ -406,8 +425,16 @@ impl Attrs {
             target: more.target.or(self.target),
             transparent: more.transparent.or(self.transparent),
             cleanup: more.cleanup.or(self.cleanup),
+            convention: None,
         }
     }
+}
+
+/// `ms_abi` or `sysv_abi` where the type it is written after is neither a
+/// function nor a pointer to one, nor made one next.
+fn misplaced_convention<T>((conv, loc): Convention) -> Result<T> {
+    let name = if conv == ryvex_ir::Conv::Win64 { "ms_abi" } else { "sysv_abi" };
+    err(loc, format!("the attribute '{name}' only applies to a function or a pointer to one, which this is not"))
 }
 
 /// A parameter of a function declarator.
@@ -1179,6 +1206,13 @@ impl Parser {
         crate::abi::Conv::of(Target::new(self.arch, self.os)).is_some_and(|c| c.va_list_is_pointer())
     }
 
+    /// Whether `t` is the type of a list of variable arguments of the
+    /// convention of Windows (`__builtin_ms_va_list`, a `char *`) on the
+    /// systems of x86-64 that have another.
+    fn is_ms_list(&self, t: &Type) -> bool {
+        self.arch == Arch::X86_64 && !self.va_list_is_pointer() && crate::abi::is_ms_list(t)
+    }
+
     fn size_of(&self, t: &Type) -> u64 {
         self.types.size(t)
     }
@@ -1853,6 +1887,9 @@ impl Parser {
         if self.symbol_attribute(&name, t.loc)? {
             return Ok(());
         }
+        if self.convention_attribute(&name, attrs, t.loc)? {
+            return Ok(());
+        }
         self.unit.may_alias |= name == "may_alias";
         if self.is("(") {
             // `__declspec(align(n))` is read as an attribute.
@@ -1973,6 +2010,76 @@ impl Parser {
         Ok(())
     }
 
+    /// Reads `ms_abi` and `sysv_abi` where a function may have either
+    /// convention: on x86-64, but macOS.
+    fn convention_attribute(&mut self, name: &str, attrs: &mut Attrs, loc: Loc) -> Result<bool> {
+        let conv = match name {
+            "ms_abi" => ryvex_ir::Conv::Win64,
+            "sysv_abi" => ryvex_ir::Conv::SysV,
+            _ => return Ok(false),
+        };
+        if self.arch != Arch::X86_64 || self.os == Os::Macos {
+            return Ok(false);
+        }
+        if attrs.convention.is_some_and(|(c, _)| c != conv) {
+            return err(loc, "the attributes 'ms_abi' and 'sysv_abi' are not compatible");
+        }
+        attrs.convention = Some((conv, loc));
+        Ok(true)
+    }
+
+    /// The type `ty`, a function or a pointer to one, of the convention an
+    /// attribute says; none for another type.
+    fn convention(&self, ty: &Type, (conv, loc): Convention) -> Result<Option<Type>> {
+        let of = |f: &Rc<FuncType>| -> Result<Type> {
+            let native = if self.os == Os::Windows { ryvex_ir::Conv::Win64 } else { ryvex_ir::Conv::SysV };
+            let conv = if conv == native { ryvex_ir::Conv::C } else { conv };
+            if conv == ryvex_ir::Conv::C && f.conv != conv {
+                return err(loc, "the attributes 'ms_abi' and 'sysv_abi' are not compatible");
+            }
+            Ok(Type::Func(Rc::new(FuncType { conv, ..(**f).clone() })))
+        };
+        Ok(Some(match ty {
+            Type::Func(f) => of(f)?,
+            Type::Ptr(t) => match &**t {
+                Type::Func(f) => Type::ptr(of(f)?),
+                _ => return Ok(None),
+            },
+            Type::Const(t) => match self.convention(t, (conv, loc))? {
+                Some(t) => Type::Const(Rc::new(t)),
+                None => return Ok(None),
+            },
+            Type::Volatile(t) => match self.convention(t, (conv, loc))? {
+                Some(t) => Type::Volatile(Rc::new(t)),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The type a declaration gives in the end, with the convention an
+    /// attribute among its specifiers or after its declarator says. GCC and
+    /// clang warn of one on a type that is neither a function nor a
+    /// pointer to one, and leave it aside; but where the type has a function
+    /// deeper (`int ms_abi (*table[4])(int)`), GCC leaves its convention as
+    /// it is and clang changes it: an error.
+    fn declared_convention(&self, ty: Type, said: Option<Convention>) -> Result<Type> {
+        fn has_function(t: &Type) -> bool {
+            match t {
+                Type::Func(_) => true,
+                Type::Ptr(t) | Type::Const(t) | Type::Volatile(t) | Type::Atomic(t) => has_function(t),
+                Type::Array(t, _) | Type::Vla(t, _) | Type::Aligned(t, _) => has_function(t),
+                _ => false,
+            }
+        }
+        let Some(said) = said else { return Ok(ty) };
+        match self.convention(&ty, said)? {
+            Some(ty) => Ok(ty),
+            None if has_function(&ty) => misplaced_convention(said),
+            None => Ok(ty),
+        }
+    }
+
     /// Refuses a thread-local variable where each thread would not have its
     /// own: on the systems and the architectures RYVEX does not reach them on.
     fn has_thread_locals(&self, loc: Loc) -> Result<()> {
@@ -1992,8 +2099,8 @@ impl Parser {
             "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
             // Its body is all of its code.
             "naked" => true,
-            "ms_abi" => self.arch == Arch::X86_64 && self.os != Os::Windows,
-            "sysv_abi" => self.arch == Arch::X86_64 && self.os == Os::Windows,
+            // (Elsewhere on x86-64: [`Parser::convention_attribute`].)
+            "ms_abi" => self.arch == Arch::X86_64 && self.os == Os::Macos,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
             "pcs" => self.arch == Arch::Armv7,
@@ -2053,6 +2160,7 @@ impl Parser {
     /// qualifier `_Atomic` among them, the storage class and the rest.
     fn declspec(&mut self) -> Result<(Type, Storage, Attrs)> {
         let (ty, storage, mut attrs) = self.specifiers()?;
+        attrs.quals.of_all = attrs.convention.take().or(attrs.quals.of_all);
         let Some(loc) = attrs.atomic.take() else { return Ok((ty, storage, attrs)) };
         if attrs.infer {
             return err(loc, "'_Atomic' on an object whose type is inferred is not supported");
@@ -2213,7 +2321,14 @@ impl Parser {
                     bitint = Some((n.min(u32::MAX as i64) as u32, e.loc));
                     continue;
                 }
-                "struct" | "union" | "enum" | "typeof" | "__typeof_unqual__" | "__builtin_va_list" => {
+                "struct"
+                | "union"
+                | "enum"
+                | "typeof"
+                | "__typeof_unqual__"
+                | "__builtin_va_list"
+                | "__builtin_ms_va_list"
+                | "__builtin_sysv_va_list" => {
                     if other.is_some() {
                         return err(t.loc, "two types in one declaration");
                     }
@@ -2232,6 +2347,15 @@ impl Parser {
                             let (ty, quals) = self.typeof_spec()?;
                             attrs.quals = attrs.quals.or(Quals { align: quals.align, ..Quals::default() });
                             ty.value().clone()
+                        }
+                        "__builtin_va_list" => self.va_list_type(),
+                        // On x86-64 but macOS, whichever convention it is of.
+                        _ if self.arch != Arch::X86_64 || self.os == Os::Macos => {
+                            return err(t.loc, format!("'{}' is not supported on this target", t.text));
+                        }
+                        "__builtin_ms_va_list" => Type::ptr(self.char_type()),
+                        _ if self.os == Os::Windows => {
+                            return err(t.loc, "'__builtin_sysv_va_list' is not supported on Windows");
                         }
                         _ => self.va_list_type(),
                     });
@@ -2490,6 +2614,7 @@ impl Parser {
     /// asked of a vector, which may lower it, as GCC and clang have it.
     fn declared_type(&self, ty: Type, more: &Attrs, typedef: Option<u64>) -> Result<Type> {
         let ty = self.vector_type(ty, more.vector)?;
+        let ty = self.declared_convention(ty, more.convention)?;
         Ok(match ty {
             Type::Vector(e, n, _) if typedef.is_some_and(|a| a > 0) => {
                 Type::Vector(e, n, typedef.expect("some") as u32)
@@ -2933,6 +3058,7 @@ impl Parser {
             } else if self.is_attr_start() {
                 let mut a = Attrs::default();
                 self.any_attribute(&mut a)?;
+                quals.convention = a.convention.or(quals.convention);
             } else {
                 return Ok(quals);
             }
@@ -2946,13 +3072,32 @@ impl Parser {
         self.nested(|p| p.declarator_within(ty, quals))
     }
 
-    fn declarator_within(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
+    fn declarator_within(&mut self, mut ty: Type, mut quals: Quals) -> Result<Declarator> {
+        let of_all = quals.of_all.take();
         let more = self.qualifiers()?;
         let mut quals = quals.or(more);
         if let Some(loc) = quals.atomic.take() {
             ty = self.atomic_type(ty, loc)?;
         }
+        // The convention is that of the type before it, a function or a
+        // pointer to one, or of the function the declarator makes next
+        // (`void *ms_abi f(int)`).
+        let mut convention = quals.convention.take();
+        let applied = |p: &Self, ty: Type, convention: &mut Option<Convention>| -> Result<Type> {
+            let Some(said) = *convention else { return Ok(ty) };
+            let Some(new) = p.convention(&ty, said)? else { return Ok(ty) };
+            *convention = None;
+            Ok(new)
+        };
+        let function = |p: &Self, ty: Type, convention: Option<Convention>| -> Result<Type> {
+            let Some(said) = convention else { return Ok(ty) };
+            if ty.is_func() { Ok(p.convention(&ty, said)?.expect("a function")) } else { misplaced_convention(said) }
+        };
+        ty = applied(self, ty, &mut convention)?;
         while self.eat("*") {
+            if let Some(said) = convention {
+                return misplaced_convention(said);
+            }
             let below = self.types.named_below(&ty, quals.align);
             ty = Type::ptr_to_aligned(ty, quals.cv(), below);
             let below = quals.chain();
@@ -2960,6 +3105,8 @@ impl Parser {
             if let Some(loc) = quals.atomic.take() {
                 ty = self.atomic_type(ty, loc)?;
             }
+            convention = quals.convention.take();
+            ty = applied(self, ty, &mut convention)?;
         }
         if self.is("(") && self.nested_declarator() {
             // The inside applies to the type built by what follows it.
@@ -2973,15 +3120,17 @@ impl Parser {
             {
                 self.check_named_elements(&elem, quals.align, loc)?;
             }
+            let ty = function(self, ty, convention)?;
             let saved_params = std::mem::take(&mut self.last_params);
             let saved_scope = std::mem::take(&mut self.last_scope);
             let end = self.pos;
             self.pos = start + 1;
             self.last_params = saved_params;
             self.last_scope = saved_scope;
-            let d = self.declarator(ty, quals)?;
+            let mut d = self.declarator(ty, quals)?;
             self.expect(")")?;
             self.pos = end;
+            d.ty = self.declared_convention(d.ty, of_all)?;
             return Ok(d);
         }
         let name = if self.is_ident() { Some(self.ident()?) } else { None };
@@ -2997,6 +3146,8 @@ impl Parser {
         {
             self.check_named_elements(&elem, quals.align, loc)?;
         }
+        let ty = function(self, ty, convention)?;
+        let ty = self.declared_convention(ty, of_all)?;
         let params = std::mem::take(&mut self.last_params);
         self.name_attrs = name_attrs;
         Ok(Declarator { name, ty, quals, params })
@@ -3231,7 +3382,13 @@ impl Parser {
             }
             self.expect(")")?;
             self.last_params = list;
-            return Ok(Type::Func(Rc::new(FuncType { ret, params: vec![], variadic: false, prototyped: false })));
+            return Ok(Type::Func(Rc::new(FuncType {
+                ret,
+                params: vec![],
+                variadic: false,
+                prototyped: false,
+                conv: ryvex_ir::Conv::C,
+            })));
         } else {
             prototyped = true;
             self.scopes.push(Scope::default());
@@ -3244,7 +3401,7 @@ impl Parser {
         }
         let params: Vec<Type> = list.iter().map(|p| p.ty.value().clone()).collect();
         self.last_params = list;
-        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
+        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped, conv: ryvex_ir::Conv::C })))
     }
 
     /// The declaration of a parameter in a list.
@@ -3513,7 +3670,7 @@ impl Parser {
                 t => t.clone(),
             });
         }
-        let ty = FuncType { ret: f.ret.clone(), params: promoted, variadic: false, prototyped: true };
+        let ty = FuncType { ret: f.ret.clone(), params: promoted, variadic: false, prototyped: true, conv: f.conv };
         Ok((Rc::new(ty), params))
     }
 
@@ -3581,6 +3738,7 @@ impl Parser {
             ret: f.ret.clone(),
             locals: vec![],
             variadic: f.variadic,
+            conv: f.conv,
             switches: vec![],
             breakable: 0,
             loops: 0,
@@ -4064,6 +4222,7 @@ impl Parser {
             params: vec![void_ptr.clone(), INT, self.size_type()],
             variadic: false,
             prototyped: true,
+            conv: ryvex_ir::Conv::C,
         });
         let function = Expr::new(ExprKind::Global("memset".into()), Type::Func(fty.clone()), loc);
         let callee = Expr::new(ExprKind::Decay(Box::new(function)), Type::ptr(Type::Func(fty.clone())), loc);
