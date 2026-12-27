@@ -3,7 +3,7 @@
 //! zeros. A backend that has an instruction for it, or for the least or the
 //! greatest of two integers, uses that one in place of the four.
 
-use ryvex_ir::{BinOp, Function, ICond, Inst, Lane, Value};
+use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Lane, Value, vector};
 
 /// `mask ? a : b` on each bit, in the instruction found, and what it is made
 /// of: the exclusive or, then the `and`.
@@ -113,6 +113,72 @@ pub fn saturated_left_out(
         }
     }
     out
+}
+
+/// The difference without its sign (`uabd`): two subtractions that stop at
+/// 0, of which one is 0. The two numbers, and all it is made of.
+pub fn apart(f: &Function, v: Value) -> Option<(Lane, [Value; 2], Vec<Value>)> {
+    let Inst::VBin(BinOp::Or, p, q) = *f.inst(v) else { return None };
+    let (x, y) = (saturated(f, p)?, saturated(f, q)?);
+    let made = [p, q].into_iter().chain(x.made).chain(y.made).collect();
+    ((x.a, x.b) == (y.b, y.a)).then_some((x.lane, [x.a, x.b], made))
+}
+
+/// Half the sum of two unsigned numbers, or of the sum and 1 (`pavgb`,
+/// `uhadd`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mean {
+    pub lane: Lane,
+    pub up: bool,
+    pub a: Value,
+    pub b: Value,
+    pub made: Vec<Value>,
+}
+
+/// The mean that an operation ends: `(a | b) - ((a ^ b) >> 1)` or
+/// `(a & b) + ((a ^ b) >> 1)`. The shift is one of lanes of 16 bits: the
+/// bits that would go from a byte to the one below are cleared before it.
+pub fn mean(f: &Function, v: Value) -> Option<Mean> {
+    let (up, both, half) = match *f.inst(v) {
+        Inst::VBin(BinOp::Sub, both, half) => (true, both, half),
+        Inst::VBin(BinOp::Add, both, half) => (false, both, half),
+        _ => return None,
+    };
+    let lane = f.ty(v)?.lane()?;
+    let mut made = vec![both, half];
+    let mut under = |x: Value| match *f.inst(x) {
+        Inst::Cast(CastOp::Bitcast, y) => {
+            made.push(y);
+            y
+        }
+        _ => x,
+    };
+    let Inst::VBin(BinOp::LShr, x, k) = *f.inst(under(half)) else { return None };
+    if f.ty(x)?.lane()? != Lane::I16 || !matches!(f.inst(k), Inst::Iconst(1)) {
+        return None;
+    }
+    let mut xor = x;
+    if lane == Lane::I8 {
+        let cleared = under(x);
+        made.push(x);
+        let Inst::VBin(BinOp::And, y, m) = *f.inst(cleared) else { return None };
+        let high = vector::from_lanes(lane, (0..lane.count()).map(|_| 0xfe));
+        if !matches!(f.inst(m), Inst::VConst(c) if *c == vector::to_bytes(high)) {
+            return None;
+        }
+        xor = y;
+    }
+    let Inst::VBin(BinOp::Xor, a, b) = *f.inst(xor) else { return None };
+    made.push(xor);
+    if f.ty(a)?.lane()? != lane {
+        return None;
+    }
+    match *f.inst(both) {
+        Inst::VBin(BinOp::Or, p, q) if up && [(p, q), (q, p)].contains(&(a, b)) => {}
+        Inst::VBin(BinOp::And, p, q) if !up && [(p, q), (q, p)].contains(&(a, b)) => {}
+        _ => return None,
+    }
+    matches!(lane, Lane::I8 | Lane::I16).then_some(Mean { lane, up, a, b, made })
 }
 
 /// The instructions of a block that a choice which `taken` says the
@@ -256,6 +322,23 @@ b0:
         assert_eq!([of("uge", false), of("ugt", false)], [2, 2]);
         assert_eq!(of("uge", true), 0);
         assert!(["ule", "ult", "sge", "sgt", "eq"].iter().all(|c| of(c, false) == 0));
+    }
+
+    /// The means and the differences without their signs of the sample
+    /// program of [`crate::pairs`].
+    #[test]
+    fn means_and_differences() {
+        let m = ryvex_ir::parse::module(&crate::pairs::sample_program()).expect("the text");
+        let f = &m.functions[0];
+        let insts = &f.blocks[0].insts;
+        let of = |lane: Lane, up: bool| {
+            insts.iter().filter_map(|&v| mean(f, v)).filter(|m| (m.lane, m.up) == (lane, up)).count()
+        };
+        assert_eq!([of(Lane::I8, true), of(Lane::I8, false)], [8, 8]);
+        assert_eq!([of(Lane::I16, true), of(Lane::I16, false)], [8, 8]);
+        let apart = insts.iter().filter_map(|&v| apart(f, v)).filter(|a| a.0 == Lane::I16).count();
+        assert_eq!(apart, 8);
+        assert_eq!(insts.iter().filter_map(|&v| crate::pairs::bytes(f, v)).count(), 16);
     }
 
     /// `v7 ^ v8 & (v7 ^ v5)`, whose `v7 ^ v5` is a choice too when `v5`

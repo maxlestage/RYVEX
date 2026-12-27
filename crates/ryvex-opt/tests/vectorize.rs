@@ -411,6 +411,66 @@ fn narrow_lanes() {
     check(&bytes("v33:i32 = sub v31, v32\n  v34:i8 = icmp eq v33, v17\n  v40:i32 = select v34, v31, v32"), 16);
 }
 
+/// Sums of numbers narrower than they are, of their products and of their
+/// differences, and the means, in lanes as narrow as the elements.
+#[test]
+fn operations_that_widen() {
+    let sum = |ty: &str, shift: u32, to: &str, op: &str| {
+        let body = format!(
+            "  v21:i64 = shl v10, v20
+  v22:i64 = add v7, v21
+  v23:ptr = bitcast v22
+  v24:{ty} = load v23
+  v25:i64 = add v8, v21
+  v26:ptr = bitcast v25
+  v27:{ty} = load v26
+{op}"
+        );
+        let entry =
+            format!("  v20:i64 = iconst {shift}\n  v19:{to} = iconst 5\n  v18:i32 = iconst 0\n  v17:i32 = iconst 1");
+        let phi = format!("  v13:{to} = phi [b0: v19], [b1: v14]");
+        let out = format!("  v15:{to} = phi [b0: v19], [b1: v14]");
+        let last = match to {
+            "i64" => "  ret v15",
+            _ => "  v16:i64 = zext v15\n  ret v16",
+        };
+        a_loop(&entry, &phi, &body, &format!("{out}\n{last}"))
+    };
+    let both = |ext: &str| format!("  v50:i32 = {ext} v24\n  v51:i32 = {ext} v27\n");
+    for (ty, shift, ext, lanes) in [("i8", 0, "zext", 16), ("i8", 0, "sext", 16), ("i16", 1, "sext", 16)] {
+        let one = both(ext) + "  v14:i32 = add v13, v50";
+        check(&sum(ty, shift, "i32", &one), lanes);
+        let product = both(ext) + "  v52:i32 = mul v50, v51\n  v14:i32 = sub v13, v52";
+        check(&sum(ty, shift, "i32", &product), lanes);
+    }
+    check(&sum("i8", 0, "i64", "  v50:i64 = zext v24\n  v14:i64 = add v13, v50"), 16);
+    check(&sum("i8", 0, "i16", "  v50:i16 = zext v24\n  v14:i16 = sub v13, v50"), 16);
+    let apart = "  v52:i32 = sub v50, v51\n  v53:i8 = icmp slt v52, v18\n  v54:i32 = neg v52
+  v55:i32 = select v53, v54, v52\n";
+    check(&sum("i8", 0, "i32", &(both("zext") + apart + "  v14:i32 = add v13, v55")), 16);
+    let whole = |ty: &str, shift: u32, op: &str| {
+        let text = elements(ty, shift, &format!("{}{op}\n  v28:{ty} = trunc v55", both("zext")));
+        text.replace("  v20:i64 = iconst", "  v18:i32 = iconst 0\n  v17:i32 = iconst 1\n  v20:i64 = iconst")
+    };
+    for (ty, shift) in [("i8", 0), ("i16", 1)] {
+        check(&whole(ty, shift, apart), 16);
+        let up = "  v52:i32 = add v50, v17\n  v53:i32 = add v51, v52\n  v55:i32 = ashr v53, v17";
+        check(&whole(ty, shift, up), 16);
+    }
+    check(&whole("i8", 0, "  v53:i32 = add v51, v50\n  v55:i32 = lshr v53, v17"), 16);
+    // The 1 of a mean, made of two numbers of 64 bits.
+    let mean = "  v50:i64 = zext v24\n  v51:i64 = zext v27\n  v52:i64 = add v50, v60\n  v53:i64 = add v52, v51
+  v54:i64 = add v53, v61\n  v55:i64 = lshr v54, v62\n  v28:i8 = trunc v55";
+    let text = elements("i8", 0, mean);
+    let constants = "  v60:i64 = iconst -1\n  v61:i64 = iconst 2\n  v62:i64 = iconst 1\n  v20:i64 = iconst";
+    check(&text.replace("  v20:i64 = iconst", constants), 16);
+    // Products as wide as they are.
+    let product = both("sext") + "  v28:i32 = mul v50, v51";
+    let text =
+        elements("i16", 1, &product).replace("v29:i64 = add v6, v21", "v36:i64 = shl v21, v5\n  v29:i64 = add v6, v36");
+    check(&text, 8);
+}
+
 #[test]
 fn a_sum_of_floats_keeps_its_order() {
     let body = "  v21:i64 = shl v10, v20

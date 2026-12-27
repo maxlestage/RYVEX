@@ -837,6 +837,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         for (_, made) in ryvex_codegen::blend::left_out(f, &data.insts, &p.uses, &taken) {
             made.iter().for_each(|m| l.fused[m.index()] = true);
         }
+        // What one instruction computes of vectors (see [`Lower::whole`]).
+        for &v in data.insts.iter().rev() {
+            if !l.fused[v.index()] && matches!(f.inst(v), I::VBin(..)) && !f.ty(v).is_some_and(Type::is_wide) {
+                let whole = l.whole(v);
+                let alone = |made: &[Value]| ryvex_codegen::pairs::alone(f, &data.insts, &p.uses, v, made);
+                if let Some(w) = whole.iter().find(|w| alone(&w.3)) {
+                    w.3.iter().for_each(|m| l.fused[m.index()] = true);
+                }
+            }
+        }
         // A subtraction that stops at 0: `psubusb`, `psubusw`.
         let taken = |s| l.saturated(s).is_some();
         for m in ryvex_codegen::blend::saturated_left_out(f, &data.insts, &p.uses, &taken) {

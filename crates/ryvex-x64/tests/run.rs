@@ -174,6 +174,33 @@ fn choices_on_vectors() {
     assert!(count(sse4, &[0x0f, 0x38, 0x39]) >= 4, "pminsd");
 }
 
+/// What one instruction computes of vectors: `psubusb`, `pavgb`, `pmaddwd`,
+/// `psadbw`, and what they leave out only when nothing else reads it.
+#[test]
+fn sums_and_means_of_vectors() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::cpu::Features;
+    let text = ryvex_codegen::pairs::sample_program();
+    check_for("sums", &text, Features::BASELINE);
+    if std::arch::is_x86_feature_detected!("avx2") {
+        check_for("sums", &text, Features::X86_64_V3);
+    }
+    let m = parse::module(&text).unwrap();
+    let obj = ryvex_codegen::cpu::with(Features::BASELINE, || ryvex_x64::X64.compile(&m)).unwrap();
+    let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+    for (op, name, least) in [
+        (0xd8, "psubusb", 24),
+        (0xd9, "psubusw", 24),
+        (0xe0, "pavgb", 4),
+        (0xe3, "pavgw", 4),
+        (0xf5, "pmaddwd", 8),
+        (0xf6, "psadbw", 8),
+    ] {
+        let count = main.code.windows(2).filter(|w| *w == [0x0f, op]).count();
+        assert!(count >= least, "{name}: {count}");
+    }
+}
+
 /// Slots aligned beyond the stack, in frames that move it.
 #[test]
 fn slots_aligned_beyond_the_stack() {

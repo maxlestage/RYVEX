@@ -159,6 +159,32 @@ fn choices_on_vectors() {
     assert_eq!(count(0xffe0_fc00, 0x6e60_1c00), 3 * 4 + 2 * 10 + 4 * 2);
 }
 
+/// What one instruction computes of vectors: `uqsub`, `uabd`, `urhadd`,
+/// `uaddlp`, and `smull` with `addp`, and what they leave out only when
+/// nothing else reads it.
+#[test]
+fn sums_and_means_of_vectors() {
+    use ryvex_codegen::Backend;
+    let text = ryvex_codegen::pairs::sample_program();
+    check("sums", &text);
+    let obj = ryvex_a64::A64.compile(&parse::module(&text).unwrap()).unwrap();
+    let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+    let words: Vec<u32> = main.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    for (word, name, least) in [
+        (0x6e20_2c00, "uqsub", 3 * 4 * 4),
+        (0x6e20_7400, "uabd", 3 * 4),
+        (0x6e20_1400, "urhadd", 2 * 4),
+        (0x6e20_0400, "uhadd", 2 * 4),
+        (0x6e20_2800, "uaddlp", 3 * 4),
+        (0x4e20_2800, "saddlp", 3 * 4),
+        (0x0e20_c000, "smull", 4),
+        (0x4e20_bc00, "addp", 4),
+    ] {
+        let count = words.iter().filter(|&&w| w & 0xff20_fc00 == word).count();
+        assert!(count >= least, "{name}: {count}");
+    }
+}
+
 /// Slots aligned beyond the stack, in frames that move it.
 #[test]
 fn slots_aligned_beyond_the_stack() {

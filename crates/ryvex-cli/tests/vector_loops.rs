@@ -309,7 +309,18 @@ impl Gen {
                 let t = self.rng.pick(&INTS);
                 let k = self.rng.pick(&["0", "k", "1"]);
                 let _ = writeln!(before, "    {} s{s} = {k};", t.0);
-                let x = self.value(t);
+                // Often a number of the arrays or a product of two, in lanes
+                // narrower than the sum.
+                let x = match self.rng.below(8) {
+                    0 if !a.2 => format!("({})({})", t.0, self.element('a')),
+                    1 if !a.2 && !b.2 => format!("({})({} * {})", t.0, self.element('a'), self.element('b')),
+                    2 if !a.2 => format!("({})({} * k)", t.0, self.element('a')),
+                    3 if !a.2 => {
+                        let (x, y) = (self.element('a'), if b.2 { "k".into() } else { self.element('b') });
+                        format!("({0})({x} < {y} ? {y} - {x} : {x} - {y})", t.0)
+                    }
+                    _ => self.value(t),
+                };
                 let _ = match self.rng.below(8) {
                     0 | 1 => writeln!(body, "        s{s} += {x};"),
                     2 => writeln!(body, "        s{s} -= {x};"),

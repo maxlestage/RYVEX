@@ -4,7 +4,7 @@
 use super::deps::Access;
 use super::reduce::{Kind, unsigned};
 use super::trip::strict;
-use super::widths::{Held, shifts};
+use super::widths::{Held, Pairs, Whole, shifts};
 use super::{Choice, Plan, int_lane, lane_type};
 use crate::fold::eval;
 use crate::util::{Replacements, const_bits, const_inst, int_const, mask, rename_phi_pred};
@@ -573,7 +573,8 @@ impl Emit<'_, '_> {
                 Kind::And => self.constant(l, u64::MAX),
                 _ => self.constant(l, 0),
             };
-            let parts: Vec<Value> = (0..self.parts(bits))
+            let from = p.widths.pairs.get(&r).map_or(bits, |p| p.from);
+            let parts: Vec<Value> = (0..self.parts(from))
                 .map(|_| {
                     let phi = self.f.add_inst(Inst::Phi(vec![]), Some(Type::Vector(l)));
                     self.phis.push((phi, init, phi));
@@ -597,8 +598,23 @@ impl Emit<'_, '_> {
         }
         let mut out = HashMap::new();
         for &r in p.reductions.keys() {
-            let next = p.s.incoming(self.f, r).1;
-            let next = self.get(next, p.widths.of[&r].0);
+            let next = match p.widths.pairs.get(&r) {
+                Some(&pairs) => {
+                    let a = self.get(pairs.a, pairs.from);
+                    let b = pairs.b.map(|b| self.get(b, pairs.from));
+                    let op = if pairs.minus { BinOp::Sub } else { BinOp::Add };
+                    let sums = self.values[&r].clone();
+                    let add = |(i, s)| {
+                        let x = self.pairs(pairs, a[i], b.as_ref().map(|b| b[i]));
+                        self.vbin(op, s, x)
+                    };
+                    sums.into_iter().enumerate().map(add).collect()
+                }
+                None => {
+                    let next = p.s.incoming(self.f, r).1;
+                    self.get(next, p.widths.of[&r].0)
+                }
+            };
             for (&phi, &x) in self.values[&r].iter().zip(&next) {
                 self.phis.iter_mut().find(|q| q.0 == phi).expect("its phi").2 = x;
             }
@@ -988,6 +1004,73 @@ impl Emit<'_, '_> {
         self.vbin(BinOp::And, m, d)
     }
 
+    /// Half of `a + b`, or of `a + b + 1`, whose sum no lane holds: what
+    /// both have, and half of what one has (`ryvex_codegen::blend::mean`).
+    /// The shift is one of words, that every target has.
+    fn mean(&mut self, a: Value, b: Value, up: bool) -> Value {
+        let l = self.f.value_type(a).lane().expect("a vector");
+        let one = self.vbin(BinOp::Xor, a, b);
+        let mut words = one;
+        if l == Lane::I8 {
+            let high = self.constant(l, 0xfe);
+            let half = self.vbin(BinOp::And, one, high);
+            words = self.lanes_of(half, Lane::I16);
+        }
+        let by = self.int(Type::I32, 1);
+        let half = self.vbin(BinOp::LShr, words, by);
+        let half = self.lanes_of(half, l);
+        if up {
+            let both = self.vbin(BinOp::Or, a, b);
+            return self.vbin(BinOp::Sub, both, half);
+        }
+        let both = self.vbin(BinOp::And, a, b);
+        self.vbin(BinOp::Add, both, half)
+    }
+
+    /// The low half, or the high one, of each lane of a vector, extended to
+    /// the lane.
+    fn half(&mut self, x: Value, high: bool, signed: bool) -> Value {
+        let l = self.f.value_type(x).lane().expect("a vector");
+        let k = self.int(Type::I32, l.bits() as u64 / 2);
+        let x = if high { x } else { self.vbin(BinOp::Shl, x, k) };
+        self.vbin(if signed { BinOp::AShr } else { BinOp::LShr }, x, k)
+    }
+
+    /// The sums of the lanes of `a`, or of their products with those of
+    /// `b`, by two and as many times as the lanes of the sum ask for
+    /// (`ryvex_codegen::pairs`).
+    fn pairs(&mut self, p: Pairs, a: Value, b: Option<Value>) -> Value {
+        // SSE2 has only the products: those with 1.
+        let b = match b {
+            None if p.signed && self.p.widths.vectors == Vectors::Sse2 => Some(self.constant(Lane::I16, 1)),
+            b => b,
+        };
+        let mut bits = 2 * p.from;
+        let mut x = self.lanes_of(a, int_lane(bits));
+        x = match b {
+            Some(b) => {
+                let b = self.lanes_of(b, int_lane(bits));
+                let [low, high] = [false, true].map(|high| {
+                    let (x, y) = (self.half(x, high, true), self.half(b, high, true));
+                    self.vbin(BinOp::Mul, x, y)
+                });
+                self.vbin(BinOp::Add, low, high)
+            }
+            None => self.pair(x, p.signed),
+        };
+        while bits < p.to {
+            bits *= 2;
+            x = self.lanes_of(x, int_lane(bits));
+            x = self.pair(x, p.signed);
+        }
+        x
+    }
+
+    fn pair(&mut self, x: Value, signed: bool) -> Value {
+        let (low, high) = (self.half(x, false, signed), self.half(x, true, signed));
+        self.vbin(BinOp::Add, low, high)
+    }
+
     /// `m ? a : b` on each lane.
     fn choose(&mut self, m: Value, a: Value, b: Value) -> Value {
         let l = self.f.value_type(a).lane().expect("a vector");
@@ -1027,9 +1110,19 @@ impl Emit<'_, '_> {
             Inst::Phi(_) => Some(self.p.s.choices[&v].clone()),
             _ => None,
         };
-        if let Some(&(x, y)) = self.p.widths.saturated.get(&v) {
-            let (a, b) = (self.get(x, bits), self.at_most(y, l));
-            return a.into_iter().zip(b).map(|(a, b)| self.less(a, b)).collect();
+        if let Some(&whole) = self.p.widths.whole.get(&v) {
+            let [x, y] = whole.args();
+            let a = self.get(x, bits);
+            let b = if let Whole::Less(..) = whole { self.at_most(y, l) } else { self.get(y, bits) };
+            let of = |(a, b)| match whole {
+                Whole::Less(..) => self.less(a, b),
+                Whole::Apart(..) => {
+                    let (x, y) = (self.less(a, b), self.less(b, a));
+                    self.vbin(BinOp::Or, x, y)
+                }
+                Whole::Mean(_, _, up) => self.mean(a, b, up),
+            };
+            return a.into_iter().zip(b).map(of).collect();
         }
         if let Some(choice) = choice {
             return self.chosen(&choice, bits);
@@ -1053,6 +1146,18 @@ impl Emit<'_, '_> {
                 self.at = at;
                 let op = if self.p.widths.logical.contains(&v) { BinOp::LShr } else { op };
                 self.get(a, bits).into_iter().map(|x| self.vbin(op, x, count)).collect()
+            }
+            // Of numbers of 16 bits, `pmaddwd`, the high halves of the ones
+            // without their signs (`ryvex_codegen::pairs::product`).
+            Inst::Bin(BinOp::Mul, a, b, _) if self.p.widths.short.contains(&v) => {
+                let (a, b) = (self.get(a, bits), self.get(b, bits));
+                let of = |(a, b)| {
+                    let low = self.constant(Lane::I32, 0xffff);
+                    let a = self.vbin(BinOp::And, a, low);
+                    let (a, b) = (self.half(a, false, true), self.half(b, false, true));
+                    self.vbin(BinOp::Mul, a, b)
+                };
+                a.into_iter().zip(b).map(of).collect()
             }
             Inst::Bin(BinOp::Mul, a, b, _)
                 if l == Lane::I32
@@ -1162,8 +1267,12 @@ impl Emit<'_, '_> {
             half /= 2;
         }
         let x = self.put(Inst::VExtract(x, 0), l.ty());
-        let op = if exact == Some(true) { CastOp::Sext } else { CastOp::Zext };
-        let x = self.cast(op, x, self.f.value_type(r));
+        let t = self.f.value_type(r);
+        let x = match exact {
+            _ if t.bits() < l.bits() => self.resize(x, t),
+            Some(true) => self.cast(CastOp::Sext, x, t),
+            _ => self.cast(CastOp::Zext, x, t),
+        };
         match kind {
             // In every lane from the start.
             Kind::Best(_) if exact.is_none() || self.start_in_lanes(r).is_some() => x,

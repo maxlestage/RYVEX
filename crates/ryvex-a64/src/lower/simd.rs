@@ -4,7 +4,7 @@
 //! [`ryvex_ir::vector::expand`]).
 
 use super::*;
-use ryvex_codegen::blend;
+use ryvex_codegen::{blend, pairs};
 use ryvex_ir::{Function, Lane};
 
 /// Whether an operation on vectors is lowered as it is.
@@ -74,6 +74,17 @@ const UMOV: u32 = 0x0e00_3c00;
 const INS_GENERAL: u32 = 0x4e00_1c00;
 const INS_ELEMENT: u32 = 0x6e00_0400;
 const EXT: u32 = 0x6e00_0000;
+/// The sums of pairs of lanes, extended, and those of the lanes as they are;
+/// the products of the low halves, and of the high ones, extended.
+const SADDLP: u32 = 0x4e20_2800;
+const UADDLP: u32 = 0x6e20_2800;
+const ADDP: u32 = 0x4e20_bc00;
+const SMULL: u32 = 0x0e20_c000;
+const SMULL2: u32 = 0x4e20_c000;
+/// The means, with 1 added or not, and the difference without its sign.
+const URHADD: u32 = 0x6e20_1400;
+const UHADD: u32 = 0x6e20_0400;
+const UABD: u32 = 0x6e20_7400;
 const REV64: u32 = 0x4e20_0800;
 /// The difference of unsigned lanes, 0 where it would be negative.
 const UQSUB: u32 = 0x6e20_2c00;
@@ -100,6 +111,16 @@ fn size(lane: Lane) -> u32 {
 fn imm5(lane: Lane, k: u8) -> u32 {
     let s = lane.bytes().trailing_zeros();
     ((k as u32) << (s + 1) | 1 << s) << 16
+}
+
+/// What [`Lower::whole`] finds: words with their operands, the size of the
+/// lanes in them.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Whole {
+    Pairs(u32, Value),
+    Of(u32, Value, Value),
+    /// The size of the lanes multiplied alone.
+    Products(u32, Value, Value),
 }
 
 /// How a shuffle is made; the operands are 0 (the first) and 1.
@@ -364,8 +385,53 @@ impl Lower<'_> {
         Some(word | size(m.lane))
     }
 
+    /// What one instruction or a few compute of what `v` ends, and what they
+    /// leave out: the sums of pairs of lanes or of their products, the mean,
+    /// the difference without its sign.
+    pub(super) fn whole(&self, v: Value) -> Option<(Whole, Vec<Value>)> {
+        let f = &self.p.func;
+        if let Some(p) = pairs::pairs(f, v) {
+            return match p.b {
+                None => Some((Whole::Pairs(if p.signed { SADDLP } else { UADDLP } | size(p.from), p.a), p.made)),
+                Some(b) if p.from != Lane::I32 => Some((Whole::Products(size(p.from), p.a, b), p.made)),
+                _ => None,
+            };
+        }
+        if let Some(m) = blend::mean(f, v) {
+            let word = if m.up { URHADD } else { UHADD };
+            return Some((Whole::Of(word | size(m.lane), m.a, m.b), m.made));
+        }
+        let (lane, [a, b], made) = blend::apart(f, v)?;
+        (lane != Lane::I64).then_some((Whole::Of(UABD | size(lane), a, b), made))
+    }
+
     fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        if let Some((whole, made)) = self.whole(v)
+            && made.iter().all(|m| self.fused[m.index()])
+        {
+            let d = self.reg(v);
+            match whole {
+                Whole::Pairs(word, a) => {
+                    let ra = self.reg(a);
+                    self.neon2(word, d, ra)
+                }
+                Whole::Of(word, a, b) => {
+                    let (ra, rb) = (self.reg(a), self.reg(b));
+                    self.neon3(word, d, ra, rb)
+                }
+                // The products of the low halves and of the high ones, then
+                // the sums of those next to one another.
+                Whole::Products(from, a, b) => {
+                    let (ra, rb) = (self.reg(a), self.reg(b));
+                    let (low, high) = (self.vtmp(), self.vtmp());
+                    self.neon3(SMULL | from, low, ra, rb);
+                    self.neon3(SMULL2 | from, high, ra, rb);
+                    self.neon3(ADDP | size(lane), d, low, high)
+                }
+            }
+            return;
+        }
         // Every lane has it.
         if let Some(s) = blend::saturated(&self.p.func, v)
             && self.fused[s.made[0].index()]

@@ -57,6 +57,7 @@ pub mod mingw;
 pub mod msvcrt;
 pub mod opt_goal;
 pub mod overalign;
+pub mod pairs;
 pub mod pe;
 pub mod pic;
 pub mod prepare;

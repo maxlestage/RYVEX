@@ -11,8 +11,14 @@
 //!
 //! A value whose numbers all fit lanes narrower than what is read of it,
 //! and is computed from such values, is computed there and extended where
-//! it is read: `s += abs(a[i] - b[i])` of bytes takes lanes of 16 bits
-//! until the sum ([`Widen::natural`]).
+//! it is read: `d[i] = a[i] + b[i]` of bytes into `int`s takes lanes of 16
+//! bits until the store ([`Widen::natural`]).
+//!
+//! What codecs and checksums do has instructions on the narrow lanes
+//! themselves, where the numbers are never negative ([`Whole`]): a
+//! difference that stops at 0, one without its sign, the mean of two. A sum
+//! wider than what it adds takes it by pairs of lanes, or their products
+//! ([`Pairs`]): the order of the additions does not change it.
 
 use super::reduce::{Kind, Reduction};
 use super::{Choice, Steps, lane_type};
@@ -44,6 +50,40 @@ pub(super) enum Held {
     Mask,
 }
 
+/// An operation on two numbers that are never negative and fit their lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Whole {
+    /// `x - y` where `x` is the greater, 0 elsewhere. A `y` that does not
+    /// change may be above the numbers of the lanes: the greatest of them
+    /// then.
+    Less(Value, Value),
+    /// The difference without its sign.
+    Apart(Value, Value),
+    /// Half the sum, or of the sum and 1.
+    Mean(Value, Value, bool),
+}
+
+impl Whole {
+    pub(super) fn args(self) -> [Value; 2] {
+        match self {
+            Whole::Less(x, y) | Whole::Apart(x, y) | Whole::Mean(x, y, _) => [x, y],
+        }
+    }
+}
+
+/// What a sum adds at each turn, or takes away: a number, or a product.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pairs {
+    pub a: Value,
+    pub b: Option<Value>,
+    pub minus: bool,
+    /// The bits of the lanes added, whether they have a sign, and those of
+    /// the lanes of the sum.
+    pub from: u32,
+    pub signed: bool,
+    pub to: u32,
+}
+
 pub(super) struct Widths {
     /// The turns of the loop made at each turn of the vector loop.
     pub lanes: u32,
@@ -62,11 +102,15 @@ pub(super) struct Widths {
     /// The shifts right of numbers that are never negative: with zeros or
     /// with the sign, the same.
     pub logical: Vec<Value>,
-    /// The choices that are `x - y` where `x` is the greater and 0
-    /// elsewhere, of numbers never negative that their lanes hold: `x` and
-    /// `y`, the greatest number of the lanes for a `y` above it that does
-    /// not change.
-    pub saturated: HashMap<Value, (Value, Value)>,
+    /// The values that are one operation of the targets with what they are
+    /// computed from.
+    pub whole: HashMap<Value, Whole>,
+    /// The products of SSE2 of numbers of 16 bits with their signs, in lanes
+    /// of 32.
+    pub short: Vec<Value>,
+    /// The sums made by pairs of lanes. Their lanes in `of` are those of the
+    /// sum.
+    pub pairs: HashMap<Value, Pairs>,
     /// The counters read as numbers by the vectors.
     pub counters: Vec<Value>,
     /// The instructions of a turn of the vector loop, and those of a turn
@@ -147,7 +191,9 @@ impl Widths {
             compared: HashMap::new(),
             tested: HashMap::new(),
             logical: vec![],
-            saturated: HashMap::new(),
+            whole: HashMap::new(),
+            short: vec![],
+            pairs: HashMap::new(),
             counters: vec![],
             costs: (0, 0),
         };
@@ -166,6 +212,15 @@ impl Widths {
         }
         let (f, s) = (st.f, st.s);
         for (&p, r) in reductions {
+            if let Some(pairs) = w.pairs(p, r) {
+                w.read.insert(p, pairs.to);
+                w.out.of.insert(p, (pairs.to, Held::Number));
+                w.out.pairs.insert(p, pairs);
+                for x in [Some(pairs.a), pairs.b].into_iter().flatten() {
+                    w.need(x, pairs.from)?;
+                }
+                continue;
+            }
             let bits = w.reduced(p, r);
             w.read.insert(p, bits);
             w.out.of.insert(p, (bits, Held::Number));
@@ -269,8 +324,9 @@ impl Widen<'_, '_> {
         let Some(t) = f.ty(v).filter(|t| t.is_int()) else { return full(64) };
         let all = full(self.bits(v));
         let r = |x: Value| self.range(x);
-        if let Some((x, ..)) = self.saturated(v) {
-            return (0, r(x).1);
+        if let Some((whole, _)) = self.whole(v) {
+            let [x, y] = whole.args();
+            return (0, if let Whole::Less(..) = whole { r(x).1 } else { r(x).1.max(r(y).1) });
         }
         let corners = |a: Range, b: Range, op: fn(i128, i128) -> i128| {
             let c = [op(a.0, b.0), op(a.0, b.1), op(a.1, b.0), op(a.1, b.1)];
@@ -343,10 +399,10 @@ impl Widen<'_, '_> {
         }
     }
 
-    /// The numbers of a choice `x > y ? x - y : 0`, and the lanes that hold
-    /// both, of up to 16 bits: the targets have this operation, and a `y`
-    /// that does not change may be any number (see [`Widths::saturated`]).
-    fn saturated(&self, v: Value) -> Option<(Value, Value, u32)> {
+    /// The operation that a value is with those it is computed from, of
+    /// numbers that are never negative, and the lanes of up to 16 bits that
+    /// hold them: the targets have an instruction for it.
+    fn whole(&self, v: Value) -> Option<(Whole, u32)> {
         let (f, s) = (self.st.f, self.st.s);
         let (c, a, b) = match (f.inst(v), s.choices.get(&v)) {
             (&Inst::Select(c, a, b), _) => (c, a, b),
@@ -354,40 +410,156 @@ impl Widen<'_, '_> {
                 (&Choice::Of(a), &Choice::Of(b)) => (*c, a, b),
                 _ => return None,
             },
-            _ => return None,
+            _ => return self.mean(v),
         };
         let Inst::Icmp(p, x, y) = *f.inst(c) else { return None };
-        let (p, a) = match (int_const(f, a), int_const(f, b)) {
-            (_, Some(0)) => (p, a),
-            (Some(0), _) => (p.invert(), b),
-            _ => return None,
-        };
-        let (p, x, y) =
-            if matches!(p, ICond::Ult | ICond::Ule | ICond::Slt | ICond::Sle) { (p.swap(), y, x) } else { (p, x, y) };
-        let signed = matches!(p, ICond::Sgt | ICond::Sge);
-        if !signed && !matches!(p, ICond::Ugt | ICond::Uge) || !s.has(c) || !s.has(a) {
+        if !s.has(c) {
             return None;
         }
-        match *f.inst(a) {
-            Inst::Bin(BinOp::Sub, m, n, _) if (m, n) == (x, y) => {}
-            Inst::Bin(BinOp::Add, m, n, _)
-                if m == x
-                    && let (Some(j), Some(k)) = (int_const(f, n), int_const(f, y))
-                    && j.wrapping_add(k) & mask(f.ty(y)?) == 0 => {}
-            _ => return None,
+        // `x > y ? a : b`, or `x >= y`.
+        let (p, a, b) =
+            if matches!(p, ICond::Ult | ICond::Ule | ICond::Slt | ICond::Sle) { (p.invert(), b, a) } else { (p, a, b) };
+        let signed = matches!(p, ICond::Sgt | ICond::Sge);
+        if !signed && !matches!(p, ICond::Ugt | ICond::Uge) {
+            return None;
         }
+        // `a - b`, the subtraction of a constant too.
+        let less = |v: Value| match *f.inst(v) {
+            Inst::Bin(BinOp::Sub, m, n, _) => Some((m, n)),
+            _ => None,
+        };
+        let is_less = |v: Value, x: Value, y: Value| match *f.inst(v) {
+            Inst::Bin(BinOp::Add, m, n, _) => {
+                m == x
+                    && matches!((int_const(f, n), int_const(f, y)), (Some(j), Some(k))
+                        if j.wrapping_add(k) & mask(f.value_type(v)) == 0)
+            }
+            _ => less(v) == Some((x, y)),
+        };
+        // `d >= 0 ? d : -d` of a difference: -1 or 0 is less than it.
+        let sign = matches!((p, int_const(f, y)), (ICond::Sge, Some(0)))
+            || p == ICond::Sgt && int_const(f, y).is_some_and(|k| matches!(f.value_type(y).sext(k), -1 | 0));
+        let negated = |v: Value, d: Value| match *f.inst(v) {
+            Inst::Unary(UnOp::Neg, x) => x == d,
+            Inst::Bin(BinOp::Sub, z, x, _) => x == d && int_const(f, z) == Some(0),
+            _ => false,
+        };
+        let (whole, x, y) = if int_const(f, b) == Some(0) && is_less(a, x, y) {
+            (Whole::Less(x, y), x, y)
+        } else if is_less(a, x, y) && less(b) == Some((y, x)) {
+            (Whole::Apart(x, y), x, y)
+        } else if sign && a == x && negated(b, x) {
+            let (x, y) = less(x)?;
+            (Whole::Apart(x, y), x, y)
+        } else {
+            return None;
+        };
+        let changes = |x: Value| s.has(x) && self.st.step(x).is_none();
         let ry = self.range(y);
-        if self.range(x).0 < 0 || signed && ry.0 < 0 || !s.has(x) || self.st.step(x).is_some() {
+        // The order of the numbers, whatever the comparison.
+        if !changes(x) || self.range(x).0 < 0 || (signed || sign) && ry.0 < 0 {
             return None;
         }
         let mut w = fits(self.range(x), false);
-        if s.has(y) && self.st.step(y) != Some(0) {
-            if ry.0 < 0 || self.st.step(y).is_some() {
+        // A `y` that does not change may be any number where it is the
+        // greater: the result is 0.
+        if changes(y) || !matches!(whole, Whole::Less(..)) {
+            if !changes(y) && s.has(y) && self.st.step(y) != Some(0) || ry.0 < 0 {
                 return None;
             }
             w = w.max(fits(ry, false));
+        } else if s.has(y) && self.st.step(y) != Some(0) {
+            return None;
         }
-        (w <= 16 && w <= self.bits(v)).then_some((x, y, w))
+        (w <= 16 && w <= self.bits(v)).then_some((whole, w))
+    }
+
+    /// `(x + y + 1) >> 1`, or without the 1.
+    fn mean(&self, v: Value) -> Option<(Whole, u32)> {
+        let f = self.st.f;
+        let (Inst::Bin(op, sum, k, _), Some(t)) = (f.inst(v), f.ty(v)) else { return None };
+        let by = match op {
+            BinOp::LShr | BinOp::AShr => 1,
+            BinOp::UDiv | BinOp::SDiv => 2,
+            _ => return None,
+        };
+        if int_const(f, *k) != Some(by) {
+            return None;
+        }
+        let mut one = 0u64;
+        let mut list = vec![];
+        let mut left = vec![*sum];
+        while let Some(x) = left.pop() {
+            match *f.inst(x) {
+                _ if let Some(k) = int_const(f, x) => one = one.wrapping_add(k),
+                Inst::Bin(BinOp::Add, a, b, _) if self.st.s.has(x) && list.len() < 2 && left.len() < 4 => {
+                    left.extend([a, b])
+                }
+                _ => list.push(x),
+            }
+        }
+        let [x, y] = list[..] else { return None };
+        let r = |x: Value| self.range(x);
+        let inside = |x: Value| self.st.s.has(x) && self.st.step(x).is_none();
+        if one > 1 || r(x).0 < 0 || r(y).0 < 0 || !inside(x) || !inside(y) {
+            return None;
+        }
+        // The sum of numbers of 16 bits is one of 32.
+        let w = fits(r(x), false).max(fits(r(y), false));
+        (w <= 16 && t.bits() >= 32).then_some((Whole::Mean(x, y, one == 1), w))
+    }
+
+    /// The sum that a reduction makes by pairs of lanes, when the numbers
+    /// added are narrower than it: each lane of the sum takes two of them, or
+    /// more, extended by the addition itself.
+    fn pairs(&self, p: Value, r: &Reduction) -> Option<Pairs> {
+        let f = self.st.f;
+        if r.kind != Kind::Add {
+            return None;
+        }
+        let (x, minus) = match *f.inst(self.st.s.incoming(f, p).1) {
+            Inst::Bin(BinOp::Add, a, b, _) if a == p => (b, false),
+            Inst::Bin(BinOp::Add, a, b, _) if b == p => (a, false),
+            Inst::Bin(BinOp::Sub, a, b, _) if a == p => (b, true),
+            _ => return None,
+        };
+        let changes = |x: Value| self.st.s.has(x) && self.st.step(x).is_none();
+        if !changes(x) || self.is_mask(x) {
+            return None;
+        }
+        let bits = self.bits(p);
+        let sse = self.vectors == Vectors::Sse2;
+        let short = |x: Value| fits(self.range(x), true) <= 16;
+        // The product under the extensions, computed with no fewer bits.
+        let mut m = x;
+        while let Inst::Cast(CastOp::Bitcast | CastOp::Trunc, a) | Inst::Copy(a) = *f.inst(m)
+            && self.st.s.has(a)
+            && f.value_type(a).is_int()
+        {
+            m = a;
+        }
+        if let Inst::Bin(BinOp::Mul, a, b, _) = *f.inst(m)
+            && bits == 32
+            && short(a)
+            && short(b)
+            && self.natural(m) > 8
+        {
+            let fixed = |x: Value| changes(x) || self.st.step(x) == Some(0);
+            if fixed(a) && fixed(b) {
+                return Some(Pairs { a, b: Some(b), minus, from: 16, to: 32, signed: true });
+            }
+        }
+        let r = self.range(x);
+        let from = self.natural(x);
+        let of = |from: u32, to: u32, signed: bool| {
+            (from < bits).then_some(Pairs { a: x, b: None, minus, from, to, signed })
+        };
+        match (sse, from) {
+            (true, 8) if r.0 >= 0 => of(8, 64, false),
+            (true, 8 | 16) if short(x) && bits == 32 => of(16, 32, true),
+            (true, _) | (false, 64) => None,
+            (false, _) => of(from, bits.max(2 * from), r.0 < 0),
+        }
     }
 
     fn natural_of(&self, v: Value) -> u32 {
@@ -397,7 +569,7 @@ impl Widen<'_, '_> {
         if !t.is_int() || self.st.step(v).is_some() {
             return bits;
         }
-        if let Some((_, _, w)) = self.saturated(v) {
+        if let Some((_, w)) = self.whole(v) {
             return w;
         }
         let of = |list: &[Value]| list.iter().map(|&a| self.natural(a)).max().unwrap_or(8);
@@ -530,10 +702,11 @@ impl Widen<'_, '_> {
         let e = round(d).min(bits).min(n);
         let exact = e < round(d);
         let mut held = e;
-        if let Some((x, y, w)) = self.saturated(v) {
-            self.need(x, w)?;
-            self.need(y, w)?;
-            self.out.saturated.insert(v, (x, y));
+        if let Some((whole, w)) = self.whole(v) {
+            for x in whole.args() {
+                self.need(x, w)?;
+            }
+            self.out.whole.insert(v, whole);
             self.out.of.insert(v, (w, Held::Number));
             if w < round(d) {
                 self.out.exact.insert(v, false);
@@ -582,6 +755,10 @@ impl Widen<'_, '_> {
                 };
                 if held > bits {
                     return Err(ERR);
+                }
+                let short = |x: Value| fits(self.range(x), true) <= 16;
+                if op == BinOp::Mul && held == 32 && self.vectors == Vectors::Sse2 && short(a) && short(b) {
+                    self.out.short.push(v);
                 }
                 self.need(a, held)?;
                 if !matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
@@ -675,7 +852,9 @@ impl Widen<'_, '_> {
     /// instructions than the turns of the loop it stands for.
     fn lanes(&mut self) -> Result<(), &'static str> {
         let f = self.st.f;
-        let mut bits: Vec<u32> = self.out.of.values().map(|h| h.0).collect();
+        let pairs = |v: &Value| self.out.pairs.get(v);
+        let of = &self.out.of;
+        let mut bits: Vec<u32> = of.iter().map(|(v, h)| pairs(v).map_or(h.0, |p| p.from)).collect();
         for &v in &self.st.s.body {
             if let Inst::Store(x, ..) = *f.inst(v) {
                 bits.push(f.value_type(x).bits());
@@ -691,7 +870,8 @@ impl Widen<'_, '_> {
         // The registers live from a turn to the next, and those of the
         // widest values and what is made of them.
         let held = |(p, r): (&Value, &Reduction)| {
-            lanes * self.out.of[p].0 / 128 * if matches!(r.kind, Kind::Best(_)) { 3 } else { 1 }
+            lanes * pairs(p).map_or(self.out.of[p].0, |p| p.from) / 128
+                * if matches!(r.kind, Kind::Best(_)) { 3 } else { 1 }
         };
         let live = self.reductions.iter().map(held).sum::<u32>() + lanes * most / 128;
         if live > if self.vectors == Vectors::Sse2 { 16 } else { 32 } {
@@ -730,6 +910,16 @@ impl Widen<'_, '_> {
             }
             n + if held == Held::Mask && !mask { parts(bits) } else { 0 }
         };
+        for p in self.out.pairs.values() {
+            let each = match (p.b.is_some(), sse) {
+                (_, true) => 1,
+                (true, _) => 3,
+                _ => (p.to / p.from).trailing_zeros(),
+            };
+            let more: u32 = [Some(p.a), p.b].into_iter().flatten().map(|x| read(x, p.from, false)).sum();
+            vector += parts(p.from) * (1 + each) + more;
+            scalar += 1 + 2 * p.b.is_some() as u32;
+        }
         for &v in &self.st.s.body {
             let inst = f.inst(v);
             if let Inst::Store(x, ..) = *inst {
@@ -745,7 +935,14 @@ impl Widen<'_, '_> {
                 list.iter().map(|&a| read(a, bits, is_mask && !matches!(inst, Inst::Icmp(..)))).sum::<u32>()
             };
             let (each, more, one) = match *inst {
-                _ if let Some(&(x, y)) = self.out.saturated.get(&v) => (1, args(&[x, y]), 3),
+                _ if let Some(whole) = self.out.whole.get(&v) => {
+                    let each = match whole {
+                        Whole::Apart(..) if sse => 3,
+                        Whole::Mean(_, _, false) if sse => 5,
+                        _ => 1,
+                    };
+                    (each, args(&whole.args()), 3)
+                }
                 Inst::Load(..) => (1, 0, 1),
                 Inst::Icmp(_, a, b) => {
                     let c = self.out.compared[&v];
@@ -764,6 +961,7 @@ impl Widen<'_, '_> {
                     let each = match (op, bits) {
                         (BinOp::Mul, 8) if sse => return Err(ERR),
                         (BinOp::Mul, 64) => return Err(ERR),
+                        (BinOp::Mul, 32) if self.out.short.contains(&v) => 2,
                         (BinOp::Mul, 32) if sse => {
                             let k = int_const(f, b).or(int_const(f, a));
                             if k.is_some_and(|k| shifts(k).is_some()) { 3 } else { 6 }

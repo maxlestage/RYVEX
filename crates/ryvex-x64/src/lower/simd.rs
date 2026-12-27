@@ -21,8 +21,8 @@
 //! instructions, in the encoding of VEX of 32 bytes.
 
 use super::*;
-use ryvex_codegen::blend;
 use ryvex_codegen::cpu::{self, Features};
+use ryvex_codegen::{blend, pairs};
 use ryvex_ir::{FmaOp, Function, Lane};
 
 /// Whether an operation on vectors is lowered as it is.
@@ -740,8 +740,49 @@ impl Lower<'_> {
         }
     }
 
+    /// The instructions that compute what `v` ends, with their operands
+    /// (without the second, zeros) and what they leave out, the one that
+    /// leaves out the most first: the sum of eight bytes or of their
+    /// differences, the sum of two products, one product, the mean.
+    pub(super) fn whole(&self, v: Value) -> Vec<(Sse, Value, Option<Value>, Vec<Value>)> {
+        let f = &self.p.func;
+        let mut out = vec![];
+        if let Some(p) = pairs::bytes(f, v) {
+            let mut made = p.made.clone();
+            let x = pairs::bare(f, p.a, &mut made);
+            if let Some((Lane::I8, [a, b], more)) = blend::apart(f, x) {
+                made.push(x);
+                made.extend(more);
+                out.push((Sse::PSADBW, a, Some(b), made));
+            }
+            out.push((Sse::PSADBW, p.a, None, p.made));
+        } else if let Some(p) = pairs::pairs(f, v).or_else(|| pairs::product(f, v))
+            && p.from == Lane::I16
+            && let Some(b) = p.b
+        {
+            out.push((Sse::PMADDWD, p.a, Some(b), p.made));
+        } else if let Some(m) = blend::mean(f, v).filter(|m| m.up) {
+            let sse = if m.lane == Lane::I8 { Sse::PAVGB } else { Sse::PAVGW };
+            out.push((sse, m.a, Some(m.b), m.made));
+        }
+        out
+    }
+
     pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        let whole = self.whole(v).into_iter().find(|w| w.3.iter().all(|m| self.fused[m.index()]));
+        if let Some((sse, a, b, _)) = whole {
+            let (ra, d) = (self.reg(a), self.reg(v));
+            let rb = match b {
+                Some(b) => self.reg(b),
+                None => {
+                    let zero = self.vtmp();
+                    self.vconst(zero, 0);
+                    zero
+                }
+            };
+            return self.sse3(sse, d, ra, rb);
+        }
         if let Some(s) = blend::saturated(&self.p.func, v)
             && self.fused[s.made[0].index()]
             && let Some(sse) = self.saturated(s)
