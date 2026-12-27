@@ -77,7 +77,8 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
         }
     }
     let alloc = regalloc::allocate(&Regs::of(&prepared.func), &mut lowered.code);
-    let skipped = inst::repeat_heads(&mut lowered.code.blocks);
+    let mut skipped = inst::repeat_heads(&mut lowered.code.blocks);
+    inst::straighten(&mut lowered.code.blocks, &mut skipped);
     let frame =
         Frame::new(&prepared.func, "RISC-V 64", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, false)?;
 
@@ -266,10 +267,9 @@ b4:
         ryvex_ir::verify::function(&f).unwrap();
         let (compiled, u) = compile_function_unwind(&f, &|_| false).unwrap();
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
-        // Two returns, one of which ends the function: its rules hold to
-        // the end.
+        // The two returns are one, in the middle of the function.
         let count = |what: &dyn Fn(&Cfi) -> bool| u.cfi.iter().filter(|c| what(&c.1)).count();
-        assert_eq!(count(&|c| matches!(c, Cfi::DefCfaOffset(0))), 2, "{:?}", u.cfi);
+        assert_eq!(count(&|c| matches!(c, Cfi::DefCfaOffset(0))), 1, "{:?}", u.cfi);
         assert_eq!(count(&|c| matches!(c, Cfi::Remember)), 1);
         assert_eq!(count(&|c| matches!(c, Cfi::Restore)), 1);
         // The calls, in the order of the code: auipc ra; jalr ra.
@@ -308,6 +308,83 @@ b4:
         for f in [add, call, alloca] {
             assert_eq!(saved(f, true).0, [RA, S0]);
         }
+    }
+
+    /// The instructions of a function of 16 bits (or the first half of the
+    /// others), compiled alone.
+    fn code(text: &str) -> Vec<u16> {
+        let code = compile_function(&ryvex_ir::parse::function(text).unwrap()).unwrap().code;
+        let (mut out, mut at) = (vec![], 0);
+        while at < code.len() {
+            out.push(u16::from_le_bytes([code[at], code[at + 1]]));
+            at += if code[at] & 3 == 3 { 4 } else { 2 };
+        }
+        out
+    }
+
+    /// The branch of a choice goes over the copy, without a jump: the block
+    /// of an edge whose copies are of a register to itself is not written.
+    #[test]
+    fn edges_without_copies_have_no_jump() {
+        let max = "fn @f(i64, i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+                   v2:i8 = icmp sgt v0, v1\n  br v2, b1, b2\nb1:\n  jump b2\nb2:\n  \
+                   v3:i64 = phi [b1: v0], [b0: v1]\n  ret v3\n}";
+        let chosen = "fn @f(i64, i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+                      v2:i8 = icmp sgt v0, v1\n  v3:i64 = select v2, v0, v1\n  ret v3\n}";
+        for text in [max, chosen] {
+            let code = code(text);
+            assert!(code.len() <= 4, "{code:x?}");
+            assert_eq!(code[0] & 0x7f, 0x63, "a branch: {code:x?}");
+        }
+    }
+
+    /// The returns of a function that restores several registers jump to the
+    /// first one.
+    #[test]
+    fn returns_share_what_they_restore() {
+        let returns = |kept: i32| {
+            let mut text = String::from("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n");
+            (1..=kept).for_each(|i| text += &format!("  v{i}:i64 = call @g(v0)\n"));
+            text += "  v20:i64 = call @g(v0)\n";
+            for b in 0..3 {
+                text += &format!("  v{}:i8 = icmp eq v20, v{}\n  br v{0}, b{}, b{}\n", 30 + b, b % 2, 4 + b, b + 1);
+                text += &format!("b{}:\n", b + 1);
+            }
+            text += "  ret v0\n";
+            for b in 0..3 {
+                text += &format!("b{}:\n  v{}:i64 = call @g(v20)\n", 4 + b, 40 + 10 * b);
+                (1..=kept).for_each(|i| {
+                    let v = 40 + 10 * b + i;
+                    text += &format!("  v{v}:i64 = add v{}, v{i}\n", v - 1)
+                });
+                text += &format!("  ret v{}\n", 40 + 10 * b + kept);
+            }
+            text += "}";
+            code(&text).iter().filter(|&&i| i == 0x8082).count()
+        };
+        assert_eq!(returns(4), 1);
+        // Two for one that restores ra alone.
+        let small = "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  br v0, b1, b2\nb1:\n  \
+                     v1:i64 = call @g(v0)\n  ret v1\nb2:\n  ret v0\n}";
+        assert_eq!(code(small).iter().filter(|&&i| i == 0x8082).count(), 2);
+    }
+
+    /// The `i32` of C come extended, those of the others are extended here.
+    #[test]
+    fn words_of_c_are_extended_already() {
+        use ryvex_codegen::cpu::{Features, with};
+        let alone = "fn @f(i32) -> i64 {\nb0:\n  v0:i32 = param 0\n  v1:i64 = sext v0\n  ret v1\n}";
+        let result = "fn @f() -> i64 {\nb0:\n  v0:i32 = call @g()\n  v1:i64 = sext v0\n  ret v1\n}";
+        let pair =
+            "fn @f() -> i64 {\nb0:\n  v0:f32 = call @g()\n  v2:i32 = result v0, 1\n  v1:i64 = sext v2\n  ret v1\n}";
+        let apart = alone.replace("i64 {", "i64 cpu \"baseline\" {");
+        let extended = |text: &str| code(text).iter().filter(|&&i| i & 0xe003 == 0x2001).count();
+        for text in [alone, result, pair, &apart] {
+            assert_eq!(extended(text), 1, "{text}");
+        }
+        with(Features::EXTENDED_WORDS, || {
+            assert_eq!([alone, result, pair, &apart].map(extended), [0, 0, 1, 1]);
+        });
     }
 
     #[test]

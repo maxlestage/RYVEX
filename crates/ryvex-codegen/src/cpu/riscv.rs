@@ -16,6 +16,21 @@ impl Features {
     /// baseline.
     pub const NO_C: Features = Features(1 << 63);
 
+    /// Not an extension: a caller and a callee on RISC-V 64 give their
+    /// integers of 32 bits sign-extended to 64, as the convention of C says
+    /// ([`extended_words`]). For the code of `ryvex cc`: a module of another
+    /// language says nothing of it.
+    pub const EXTENDED_WORDS: Features = Features(1 << 62);
+
+    /// Without [`Features::EXTENDED_WORDS`].
+    pub fn words_as_they_come(self) -> Features {
+        Features(self.0 & !Features::EXTENDED_WORDS.0)
+    }
+
+    /// The names of these two in [`Features::names`].
+    pub(super) const RISCV: [(&str, Features); 2] =
+        [("no-c", Features::NO_C), ("extended-words", Features::EXTENDED_WORDS)];
+
     /// What `-march=` says on RISC-V of 64 bits (`wide`) or of 32: the name
     /// of an architecture (`rv64gc_zba`) or of a profile (`rva22u64`). The
     /// extensions RYVEX has no use for are passed over.
@@ -65,9 +80,34 @@ pub fn compressed() -> bool {
     !super::current().has(Features::NO_C)
 }
 
+/// Whether the `i32` parameters of `f`, and the `i32` that is the only result
+/// of a function it calls, come sign-extended to 64 bits. The integers of a
+/// structure passed in pieces do not, nor those of `_BitInt`: the module of a
+/// unit of C with one of them has functions that say so
+/// ([`ryvex_ir::Function::cpu`]).
+pub fn extended_words(f: &ryvex_ir::Function) -> bool {
+    let own = |names: &String| Features::parse_names(names).is_some_and(|f| f.has(Features::EXTENDED_WORDS));
+    super::current().has(Features::EXTENDED_WORDS) && f.cpu.as_ref().is_none_or(own)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_extended_by_the_others() {
+        let mut f = ryvex_ir::Function::new("f", vec![], None);
+        assert!(!extended_words(&f));
+        crate::cpu::with(Features::EXTENDED_WORDS.with(Features::NO_C), || {
+            let all = crate::cpu::current();
+            assert_eq!(Features::parse_names(&all.names()), Some(all));
+            assert!(extended_words(&f));
+            f.cpu = Some(all.names());
+            assert!(extended_words(&f));
+            f.cpu = Some(all.words_as_they_come().names());
+            assert!(!extended_words(&f));
+        });
+    }
 
     #[test]
     fn the_instructions_of_16_bits() {

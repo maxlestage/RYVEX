@@ -18,7 +18,7 @@ use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches::Table;
-use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -47,6 +47,9 @@ struct Lower<'a> {
     fused: Vec<bool>,
     /// The tables of jumps so far.
     tables: usize,
+    /// The `i32` of a caller or of a callee are extended already
+    /// ([`ryvex_codegen::cpu::extended_words`]).
+    extended: bool,
 }
 
 fn class(t: Type) -> Class {
@@ -111,6 +114,17 @@ pub fn result_regs(types: &[Type]) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The comparisons of integers of a block (`insts`) that a choice between two
+/// integers of the block alone reads: its branch makes them. `uses` counts the
+/// reads of each value.
+pub fn chosen(f: &Function, insts: &[Value], uses: &[u32]) -> Vec<Value> {
+    let choices = insts.iter().filter_map(|&v| match *f.inst(v) {
+        I::Select(c, ..) if !f.value_type(v).is_float() => Some(c),
+        _ => None,
+    });
+    choices.filter(|c| matches!(f.inst(*c), I::Icmp(..)) && uses[c.index()] == 1 && insts.contains(c)).collect()
+}
+
 pub fn lower(p: &Prepared) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
@@ -123,6 +137,7 @@ pub fn lower(p: &Prepared) -> Lowered {
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         tables: 0,
+        extended: ryvex_codegen::cpu::extended_words(f),
     };
     // A truncation stored: the store takes the wider register.
     for x in ryvex_codegen::unaligned::stored_truncations(f, &p.uses, 64) {
@@ -139,6 +154,9 @@ pub fn lower(p: &Prepared) -> Lowered {
             && p.uses[c.index()] == 1
             && data.insts.contains(&c)
         {
+            l.fused[c.index()] = true;
+        }
+        for c in chosen(f, &data.insts, &p.uses) {
             l.fused[c.index()] = true;
         }
         // A negation of a float read once, by a multiplication-addition of
@@ -318,7 +336,9 @@ impl Lower<'_> {
                 ArgLoc::Reg(r) => self.mov_any(t, d, Reg::phys(r), t.is_float(), r >= F0),
                 ArgLoc::Stack(k) => self.e(Inst::LoadFrame { w: Lower::width(t), dst: d, at: FrameRef::InArg(k) }),
             }
-            self.normalize(d, t);
+            if t != Type::I32 || !self.extended {
+                self.normalize(d, t);
+            }
         }
     }
 
@@ -366,10 +386,15 @@ impl Lower<'_> {
             Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone() }),
             Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone() }),
         }
+        // The integer of a structure with a float is not extended: alone, a
+        // result is one of C.
+        let extended = self.extended && results.len() == 1;
         for ((v, t), r) in results.into_iter().zip(rets) {
             let d = self.reg(v);
             self.mov(t, d, r);
-            self.normalize(d, t);
+            if t != Type::I32 || !extended {
+                self.normalize(d, t);
+            }
         }
     }
 
@@ -499,25 +524,27 @@ impl Lower<'_> {
                 }
             }
             I::Cast(op, a) => self.cast(v, op, a),
-            I::Select(c, a, b) => {
-                let t = t.expect("typed");
+            I::Select(c, a, b) if t.is_some_and(|t| t.is_float()) => {
                 let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
                 let d = self.reg(v);
-                if t.is_float() {
-                    self.e(Inst::FSelect { dst: d, cond: rc, a: ra, b: rb });
+                self.e(Inst::FSelect { dst: d, cond: rc, a: ra, b: rb })
+            }
+            I::Select(c, a, b) => {
+                let (cond, x, y) = if self.fused[c.index()] {
+                    let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
+                    self.branch_cond(cond, a, b)
                 } else {
-                    // mask = cond != 0 ? -1 : 0; d = b ^ ((a ^ b) & mask)
-                    let (mask, x) = (self.tmp(Class::Int), self.tmp(Class::Int));
-                    if matches!(f.inst(c), I::Icmp(..) | I::Fcmp(..)) {
-                        self.alu(AluOp::Sub, mask, zero(), rc);
-                    } else {
-                        self.alu_imm(ImmOp::Sltiu, mask, rc, 1);
-                        self.alu_imm(ImmOp::Addi, mask, mask, -1);
-                    }
-                    self.alu(AluOp::Xor, x, ra, rb);
-                    self.alu(AluOp::And, x, x, mask);
-                    self.alu(AluOp::Xor, d, rb, x);
-                }
+                    (Cond::Ne, self.reg(c), zero())
+                };
+                // A constant is written first, straight in the register.
+                let (cond, first, other) = match f.inst(a) {
+                    I::Iconst(_) if !matches!(f.inst(b), I::Iconst(_)) => (cond.invert(), a, b),
+                    _ => (cond, b, a),
+                };
+                let (first, other) = (self.reg(first), self.reg_or_zero(other));
+                let d = self.reg(v);
+                self.mov_int(d, first);
+                self.e(Inst::MovIf { cond, a: x, b: y, dst: d, src: other })
             }
             I::Load(a, off) => {
                 let t = t.expect("typed");
@@ -853,6 +880,8 @@ impl Lower<'_> {
                     self.mov_int(d, ra)
                 }
             }
+            // Its register is sign-extended.
+            CastOp::Sext if from == Type::I32 => self.mov_int(d, ra),
             CastOp::Sext => {
                 self.sext(d, ra, from.bits());
                 if to.bits() < 32 {

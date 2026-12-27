@@ -289,7 +289,11 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     }
     // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=),
     // and the macros of clang for them.
-    let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
+    let _cpu = ryvex_codegen::cpu::scoped(match target.arch {
+        // Every call of C gives its integers of 32 bits extended there.
+        Arch::Riscv64 => line.cpu.with(ryvex_codegen::cpu::Features::EXTENDED_WORDS),
+        _ => line.cpu,
+    });
     // The version of 32-bit ARM, its unit of floats and their convention
     // (the triple, -march=, -mcpu=, -mfpu=, -mfloat-abi=), and the macros
     // of clang for them.

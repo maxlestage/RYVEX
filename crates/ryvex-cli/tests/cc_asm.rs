@@ -108,6 +108,27 @@ fn c_on_riscv_alone() {
     }
 }
 
+/// The integers of 32 bits of RISC-V 64: a caller extends those of C, and
+/// leaves anything above those of a structure with a float and the bits of a
+/// `_BitInt`.
+#[test]
+fn words_of_the_callers_of_riscv64() {
+    let dir = TempDir::new("asm-words");
+    let Some(c) = Cross::find(&RISCV64, &dir) else { return };
+    let file = source("riscv_words.c");
+    let units = ["PIECE", "BITS", "RESULT", "CALLER"].map(|part| {
+        std::fs::write(dir.0.join(part.to_lowercase() + ".c"), format!("#define {part}\n#include \"{file}\"\n"))
+            .unwrap();
+        part.to_lowercase() + ".c"
+    });
+    for level in ["-O0", "-O2"] {
+        let units = units.each_ref().map(|u| u.as_str());
+        let (done, said) = ryvex(&dir, &[&["cc", "--target", "riscv64", level], &units[..], &["-o", "words"]].concat());
+        assert!(done, "{said}");
+        assert_eq!(c.run(&dir, "words"), (Some(0), String::new()), "{level}");
+    }
+}
+
 #[test]
 fn rust() {
     let file = source("rust.rs");

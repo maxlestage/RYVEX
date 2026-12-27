@@ -219,6 +219,9 @@ pub fn lower(p: &Prepared) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        for c in ryvex_rv64::lower::chosen(f, &data.insts, &p.uses) {
+            l.fused[c.index()] = true;
+        }
         // A negation of a float read once, by a multiplication-addition of
         // the block: `fmsub`, `fnmsub` or `fnmadd` negate it.
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
@@ -1012,6 +1015,25 @@ impl Lower<'_> {
             let (ra, rb) = (self.reg(a), self.reg(b));
             let d = self.reg(v);
             return self.e(Inst::FSelect { dst: d, cond: rc, a: ra, b: rb });
+        }
+        let fused = self.fused[c.index()];
+        if t != Type::I64 {
+            let (cond, x, y) = if fused {
+                let I::Icmp(cond, a, b) = self.p.func.inst(c).clone() else { unreachable!() };
+                self.branch_cond(cond, a, b)
+            } else {
+                (Cond::Ne, self.truth(c), zero())
+            };
+            // A constant is written first, straight in the register.
+            let constant = |v: Value| matches!(self.p.func.inst(v), I::Iconst(_));
+            let (cond, first, other) = if constant(a) && !constant(b) { (cond.invert(), a, b) } else { (cond, b, a) };
+            let (first, other) = (self.reg(first), self.reg_or_zero(other));
+            let d = self.reg(v);
+            self.mov(d, first);
+            return self.e(Inst::MovIf { cond, a: x, b: y, dst: d, src: other });
+        }
+        if fused {
+            self.inst(c);
         }
         // mask = cond != 0 ? -1 : 0; d = b ^ ((a ^ b) & mask)
         let mask = self.itmp();

@@ -730,6 +730,15 @@ pub struct Sig {
     pub stack_bytes: u32,
 }
 
+impl Sig {
+    /// Whether a parameter that is a structure has an integer of 32 bits
+    /// among its pieces: what is above it in its register may be anything.
+    pub fn words_in_pieces(&self) -> bool {
+        let pieces = self.params.iter().filter_map(|c| if let Class::Pieces(p) = c { Some(p) } else { None });
+        pieces.flatten().any(|p| p.0 == T::I32)
+    }
+}
+
 /// The type in registers of a scalar C type, for a call.
 pub fn scalar(t: &Type) -> T {
     match t {

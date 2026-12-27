@@ -298,7 +298,10 @@ fn every_backend_maps_its_code() {
                         || name == "x86-64" && x86_64_fuses(f, v)
                         || name == "i686" && i686_fuses(f, v)
                         || name == "aarch64" && aarch64_fuses(f, v)
-                        || truncation_stored(name, f, v);
+                        || truncation_stored(name, f, v)
+                        // One that the branch of a choice makes.
+                        || name.starts_with("riscv")
+                            && ryvex_rv64::lower::chosen(f, &b.insts, &f.use_counts()).contains(&v);
                     assert!(free || marked(v) || fused, "{name}: @{} {v:?}", f.name);
                 }
             }

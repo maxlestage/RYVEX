@@ -37,7 +37,7 @@
 mod aarch64;
 mod riscv;
 
-pub use riscv::compressed;
+pub use riscv::{compressed, extended_words};
 use std::cell::Cell;
 
 /// Extensions of x86-64 beyond SSE2; those of AArch64 beyond ARMv8.0 are
@@ -426,7 +426,7 @@ impl Features {
             return "baseline".into();
         }
         let x86 = KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
-        let riscv = self.has(Features::NO_C).then(|| "no-c".to_string());
+        let riscv = Features::RISCV.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
         x86.chain(self.names_aarch64()).chain(riscv).collect::<Vec<_>>().join(",")
     }
 
@@ -439,8 +439,10 @@ impl Features {
         s.split(',').try_fold(Features::BASELINE, |f, name| {
             Some(f.and(match name.strip_prefix('+') {
                 Some(name) => Features::named_aarch64(name)?,
-                None if name == "no-c" => Features::NO_C,
-                None => Features::named(name)?,
+                None => match Features::RISCV.iter().find(|k| k.0 == name) {
+                    Some(k) => k.1,
+                    None => Features::named(name)?,
+                },
             }))
         })
     }

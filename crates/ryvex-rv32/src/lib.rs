@@ -140,7 +140,8 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
         }
     }
     let alloc = regalloc::allocate(&Regs::of(&prepared.func), &mut lowered.code);
-    let skipped = repeat_heads(&mut lowered.code.blocks);
+    let mut skipped = repeat_heads(&mut lowered.code.blocks);
+    straighten(&mut lowered.code.blocks, &mut skipped);
     let frame =
         Frame::new(&prepared.func, "RISC-V 32", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, true)?;
 

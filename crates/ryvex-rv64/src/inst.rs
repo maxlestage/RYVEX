@@ -582,6 +582,15 @@ pub enum Inst {
     },
     /// A statement of inline assembly.
     Asm(Box<Inline>),
+    /// Copies `src` to `dst` if `cond` holds for `a` and `b`: over a branch,
+    /// as clang does without the extension Zicond.
+    MovIf {
+        cond: Cond,
+        a: Reg,
+        b: Reg,
+        dst: Reg,
+        src: Reg,
+    },
     /// `dst = cond != 0 ? a : b`, for floats (by branches).
     FSelect {
         dst: Reg,
@@ -673,6 +682,12 @@ impl MachInst for Inst {
                 a.uses.iter_mut().for_each(|r| f(r, Use));
                 a.free.iter_mut().for_each(|(_, r, access)| f(r, *access));
                 a.defs.iter_mut().for_each(|r| f(r, Def))
+            }
+            Inst::MovIf { a, b, dst, src, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(src, Use);
+                f(dst, UseDef)
             }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
@@ -838,6 +853,60 @@ pub fn repeat_heads(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) -> Vec
     )
 }
 
+/// Takes away the blocks of a jump alone, once the registers are known: those
+/// of the edges whose copies are all from a register to itself. What goes to
+/// one goes where it goes; it is `skipped`. A branch to the block that comes
+/// next then turns around. Nothing changes in the builds that keep their code
+/// as it comes ([`ryvex_codegen::layout::Layout::cold`]).
+pub fn straighten(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>], skipped: &mut [bool]) {
+    if !ryvex_codegen::layout::current().cold {
+        return;
+    }
+    // Where the block goes, if it is a jump alone. The first one is where the
+    // code comes from the prologue.
+    let through = |b: usize| match blocks[b].insts.split_last() {
+        Some((Inst::Jump { target }, rest))
+            if b != 0 && !skipped[b] && rest.iter().all(|i| i.as_move().is_some_and(|(d, s)| d == s)) =>
+        {
+            Some(*target)
+        }
+        _ => None,
+    };
+    // Its place in the end: itself for a loop of such blocks.
+    let to: Vec<usize> = (0..blocks.len())
+        .map(|b| {
+            let mut at = b;
+            for _ in 0..blocks.len() {
+                match through(at) {
+                    Some(next) => at = next,
+                    None => return at,
+                }
+            }
+            b
+        })
+        .collect();
+    for (b, to) in to.iter().enumerate() {
+        skipped[b] |= *to != b;
+    }
+    for b in (0..blocks.len()).filter(|&b| !skipped[b]) {
+        let next = (b + 1..skipped.len()).find(|&n| !skipped[n]);
+        let insts = &mut blocks[b].insts;
+        for inst in insts.iter_mut() {
+            match inst {
+                Inst::Jump { target } | Inst::Branch { target, .. } => *target = to[*target],
+                Inst::TableJump { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                _ => {}
+            }
+        }
+        if let [.., Inst::Branch { cond, target: near, .. }, Inst::Jump { target: far }] = &mut insts[..]
+            && Some(*near) == next
+        {
+            *cond = cond.invert();
+            std::mem::swap(near, far);
+        }
+    }
+}
+
 /// A jump to a block to place once every block has its address.
 struct Fixup {
     at: usize,
@@ -883,6 +952,10 @@ impl FixKind {
 /// `auipc` and `jalr`.
 const JUMPS: [(FixKind, u32); 3] = [(FixKind::ShortJ, 2), (FixKind::J, 4), (FixKind::Pair, 8)];
 
+/// The registers a return restores at most to be written each time: those
+/// that restore more share the first one.
+const SHARED_RETURN: usize = 2;
+
 /// Machine code being written, with the jumps to fix once blocks are placed.
 ///
 /// Jumps between blocks start in their shortest form: `c.beqz` or a branch
@@ -902,6 +975,9 @@ pub struct Asm {
     /// 0 for one of 16 bits, 1 for one instruction of 32.
     forms: Vec<u8>,
     site: usize,
+    /// A return is written ([`SHARED_RETURN`]): it is where the last entry of
+    /// [`Asm::block_at`] says, the one after those of the blocks.
+    returns: bool,
     /// The tables of jumps, written after the code.
     tables: Tables,
     /// What the unwinder needs: the calls (those that may unwind with the
@@ -926,10 +1002,11 @@ impl Asm {
         Asm {
             code: vec![],
             relocs: vec![],
-            block_at: vec![0; blocks],
+            block_at: vec![0; blocks + 1],
             fixups: vec![],
             forms,
             site: 0,
+            returns: false,
             tables: Tables::default(),
             unwind: Unwind::default(),
             align: if compressed { 2 } else { 4 },
@@ -1353,6 +1430,17 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
+            // The returns share the first one where it takes more than a
+            // jump to it.
+            Inst::Ret { .. } if frame.saved.len() > SHARED_RETURN => {
+                let shared = self.block_at.len() - 1;
+                if self.returns {
+                    return self.jump_to(shared);
+                }
+                self.returns = true;
+                self.block_at[shared] = self.code.len();
+                self.epilogue(frame)
+            }
             Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.trap(),
             Inst::Div { op, word, dst, a, b, min } => {
@@ -1419,6 +1507,13 @@ impl Asm {
             Inst::MovIF { double, dst, src } => self.word(enc_fp(0x1e, *double, r(dst), r(src), 0, 0)),
             Inst::MovFI { double, dst, src } => self.word(enc_fp(0x1c, *double, r(dst), r(src), 0, 0)),
             Inst::FToI { double, signed, bits, dst, src } => self.f_to_i(*double, *signed, *bits, r(dst), r(src)),
+            Inst::MovIf { cond, a, b, dst, src } => {
+                if r(dst) != r(src) {
+                    let over = self.branch_fwd(cond.invert(), r(a), r(b));
+                    self.mv(r(dst), r(src));
+                    self.here(over);
+                }
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 let (d, a, b) = (r(dst), r(a), r(b));
                 // The one of the two whose register it does not have is

@@ -327,6 +327,51 @@ const INT_TYPES: [(&str, u32); 4] = [("i8", 8), ("i16", 16), ("i32", 32), ("i64"
 const BIN_OPS: [&str; 12] = ["add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "and", "or", "xor", "shl", "lshr"];
 const CONDS: [&str; 10] = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"];
 
+/// Choices between two integers by a comparison they alone read, with a
+/// constant on one side, on the other or on both, and one read twice.
+#[test]
+fn choices() {
+    let mut text = String::from(PRINT);
+    for (ty, _) in INT_TYPES {
+        let mut g = Gen::new();
+        let [a, b, x, y] = [0, 1, 2, 3].map(|i| g.val(ty, &format!("param {i}")));
+        for c in CONDS {
+            let k = g.val(ty, "iconst 77");
+            let zero = g.val(ty, "iconst 0");
+            for (then, other) in
+                [(&x, &y), (&k, &y), (&x, &k), (&zero, &y), (&x, &zero), (&k, &zero), (&a, &b), (&b, &a)]
+            {
+                let r = g.val("i8", &format!("icmp {c} {a}, {b}"));
+                let s = g.val(ty, &format!("select {r}, {then}, {other}"));
+                g.print(ty, &s);
+            }
+            let r = g.val("i8", &format!("icmp {c} {a}, {k}"));
+            let s = g.val(ty, &format!("select {r}, {x}, {y}"));
+            g.print(ty, &s);
+            let s = g.val(ty, &format!("select {r}, {k}, {x}"));
+            g.print(ty, &s);
+            let r = g.val("i8", &format!("icmp {c} {a}, {zero}"));
+            let s = g.val(ty, &format!("select {r}, {y}, {x}"));
+            g.print(ty, &s);
+        }
+        let s = g.val(ty, &format!("select {a}, {x}, {y}"));
+        g.print(ty, &s);
+        g.line("ret");
+        writeln!(text, "fn @pick_{ty}({ty}, {ty}, {ty}, {ty}) {{\nb0:\n{}}}\n", g.text).unwrap();
+    }
+    let mut g = Gen::new();
+    for (ty, _) in INT_TYPES {
+        for (a, b) in [(0, 0), (3, 5), (5, 3), (-1, 1), (1, -1), (77, 77), (-128, 127), (0, 77)] {
+            let v = [a, b, 11, -12].map(|x| g.val(ty, &format!("iconst {x}")));
+            g.line(&format!("call @pick_{ty}({}, {}, {}, {})", v[0], v[1], v[2], v[3]));
+        }
+    }
+    let ret = g.val("i32", "iconst 3");
+    g.line(&format!("ret {ret}"));
+    writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
+    check("choices", &text);
+}
+
 /// Every integer operation and comparison at every width, on registers (in a
 /// function of two parameters) and on immediates (constants in `main`).
 #[test]

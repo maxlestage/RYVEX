@@ -238,6 +238,8 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     // Those of the floats of 16 bits, and whether a function that reads the
     // environment of floats calls one.
     let (mut half_helpers, mut half_strict) = (vec![], false);
+    // Whether an `i32` comes to a function with anything above it.
+    let mut apart = false;
     // Those that functions that read the environment of floats call: they
     // compute in it too.
     let mut strict: Vec<Helper> = vec![];
@@ -283,6 +285,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
                 accesses.push(a);
             }
         }
+        apart |= fg.apart;
         half_strict |= f.strict_float && !fg.half_helpers.is_empty();
         for h in fg.half_helpers {
             if !half_helpers.contains(&h) {
@@ -346,7 +349,24 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
             f.cpu = Some(unit.targets.get(copied).copied().unwrap_or_else(cpu::current).names());
         }
     }
+    if apart && cpu::current().has(cpu::Features::EXTENDED_WORDS) {
+        // All of them, so that one may still be inlined in another.
+        for f in &mut module.functions {
+            let own = f.cpu.as_deref().and_then(cpu::Features::parse_names).unwrap_or_else(cpu::current);
+            f.cpu = Some(own.words_as_they_come().names());
+        }
+    }
     Ok((module, variadic.into_iter().collect(), lines, packs))
+}
+
+/// Whether a type is a `_BitInt` that travels as an `i32`: the convention
+/// says nothing of the bits above it.
+fn bit_word(t: &Type) -> bool {
+    match t {
+        Type::Atomic(t) => bit_word(t),
+        Type::Int(IntKind::BitInt(n), ..) => (17..=32).contains(n),
+        _ => false,
+    }
 }
 
 /// Whether something of the function may be an operation on floats: a value
@@ -897,6 +917,9 @@ struct FnGen<'a> {
     /// The extensions of the processor of the command line (those of the
     /// function are the current ones, [`cpu::current`]).
     build: cpu::Features,
+    /// An `i32` it receives has only its 32 bits right, where the convention
+    /// extends the others ([`cpu::extended_words`]).
+    apart: bool,
     cur: Block,
     locals: Vec<Value>,
     /// The locals declared without a value where the code may pass several
@@ -1086,6 +1109,7 @@ impl<'a> FnGen<'a> {
             packs,
             func: Function::new(def.name.to_string(), vec![], None),
             build: cpu::current(),
+            apart: false,
             cur: Block(0),
             locals: vec![],
             begun: vec![],
@@ -2740,6 +2764,7 @@ impl<'a> FnGen<'a> {
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
         self.func.code_align = self.unit.code_aligns.get(def.origin()).copied().unwrap_or(0);
+        self.apart |= sig.words_in_pieces() || fty.params.iter().any(bit_word);
         self.func.ret = sig.ir_ret;
         self.func.extra_rets = sig.extra_rets.clone();
         // Every local gets its slot first; parameters passed by address use
@@ -7063,6 +7088,7 @@ impl<'a> FnGen<'a> {
 
     /// The value of a call as C sees it, from the values of its results.
     fn results(&mut self, results: Vec<Value>, sig: &abi::Sig, ret_ty: &Type, sret: Option<Value>) -> Result<RV> {
+        self.apart |= bit_word(ret_ty);
         if let Some(v) = self.complex_result(&results, sig, ret_ty) {
             return Ok(v);
         }
