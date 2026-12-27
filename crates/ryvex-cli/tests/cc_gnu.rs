@@ -286,3 +286,39 @@ fn variables_cleaned_by_the_end_of_a_thread_elsewhere() {
         }
     }
 }
+
+/// What GCC gives of the name of the function, where there is one or not.
+#[test]
+fn names_of_functions() {
+    let dir = TempDir::new("names");
+    let text = "extern int puts(const char *);\nconst char *a = __PRETTY_FUNCTION__, *b = __FUNCTION__;\n\
+                int f(int x) { puts(__func__); puts(__FUNCTION__); return puts(__PRETTY_FUNCTION__); }\n\
+                int main(void) { f(1); puts(a); puts(b); return sizeof __PRETTY_FUNCTION__ - 5; }\n";
+    dir.write("names.c", text);
+    if !have_gcc() {
+        return;
+    }
+    for compiler in ["gcc", "ryvex"] {
+        build(&dir, compiler, &["names.c", "-o", compiler]);
+        let out = run(&dir, compiler, &[]);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "f\nf\nf\ntop level\n\n", "{compiler}");
+    }
+}
+
+/// The macros that GCC and clang define for MinGW-w64: its headers do not.
+#[test]
+fn macros_of_mingw() {
+    let dir = TempDir::new("mingw");
+    let all = "#if !defined __MINGW32__ || !defined __MINGW64__ || !defined __WIN32__ || !defined __MSVCRT__\n#error names\n#endif\n";
+    let of_programs = "#if !defined WIN32 || !defined WIN64 || !defined WINNT\n#error names of programs\n#endif\n";
+    for target in ["x86_64-w64-mingw32", "aarch64-w64-mingw32"] {
+        accepted(&dir, &format!("{all}{of_programs}int x;\n"), &["--target", target]);
+        accepted(&dir, &format!("{all}int WIN32;\n"), &["--target", target, "-std=c17"]);
+        refused(&dir, all, &["--target", target, "-U__MINGW32__"], "names");
+    }
+    for target in ["x86_64-windows", "x86_64-linux"] {
+        refused(&dir, all, &["--target", target], "names");
+        accepted(&dir, "int WIN32, __MINGW32__;\n", &["--target", target]);
+    }
+}

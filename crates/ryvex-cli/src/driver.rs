@@ -24,9 +24,10 @@
 //! without it. `-fgnuc-version=0` leaves it out: the headers of the C
 //! library and of projects then keep to the path of standard C they have
 //! for the other compilers. What GNU C has and RYVEX lacks (nested
-//! functions, `__builtin_va_arg_pack`, `ifunc`...) is refused, by its
-//! name. For Windows it is only defined with MinGW-w64: the Microsoft compiler does not. The checks of an autoconf
-//! `configure` see a compiler of GNU C; CMake does not identify RYVEX
+//! functions, `naked`...) is refused, by its name. For Windows it is only
+//! defined with MinGW-w64, with `__MINGW32__`, `__MINGW64__` and the names
+//! of Windows of GCC: the Microsoft compiler does not. The checks of an
+//! autoconf `configure` see a compiler of GNU C; CMake does not identify RYVEX
 //! ([`gnuc_of`]): its checks and try-compile work, but it has no compile
 //! features (`C_STANDARD` passes no option, `target_compile_features` is
 //! refused by CMake).
@@ -1247,6 +1248,15 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             return Err(format!("--mingw: the root of MinGW-w64 is for the targets of Windows, not {}", target.name()));
         }
         line.mingw = true;
+    }
+    if line.mingw {
+        // What GCC and clang define there, not the headers of MinGW-w64;
+        // the names a program may have are left out of the strict editions.
+        let strict = line.opts.dialect().no_asm;
+        let of_programs = ["WIN32", "WIN64", "WINNT"].into_iter().filter(|_| !strict);
+        let names = ["__MINGW32__", "__MINGW64__", "__MSVCRT__", "__WIN32", "__WIN32__", "__WIN64", "__WIN64__"];
+        let names = names.into_iter().chain(["__WINNT", "__WINNT__"]).chain(of_programs);
+        line.opts.defines.splice(0..0, names.map(|n| (n.to_string(), None)));
     }
     line.opts.gnuc_version = gnuc.unwrap_or_else(|| gnuc_of(&line, target));
     if line.opts.common && !target.os.elf() {

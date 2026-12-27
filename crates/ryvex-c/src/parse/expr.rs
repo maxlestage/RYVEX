@@ -1791,8 +1791,9 @@ impl Parser {
     fn builtin(&mut self, name: &str, loc: Loc) -> Result<Expr> {
         match name {
             "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__" => {
-                let Some(ctx) = &self.fctx else { return err(loc, format!("'{name}' outside a function")) };
-                let mut bytes = ctx.name.as_bytes().to_vec();
+                // Out of the functions, what GCC gives.
+                let of_file = if name == "__PRETTY_FUNCTION__" { "top level" } else { "" };
+                let mut bytes = self.fctx.as_ref().map_or(of_file, |ctx| &*ctx.name).as_bytes().to_vec();
                 bytes.push(0);
                 let n = bytes.len() as u64;
                 self.unit.strings.push(StrLit { bytes, elem: 1 });
