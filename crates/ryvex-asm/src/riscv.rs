@@ -717,8 +717,8 @@ impl Riscv {
                 let one = match name {
                     "sext.b" => (names::ZBB, 0x6040_1013),
                     "sext.h" => (names::ZBB, 0x6050_1013),
-                    "zext.h" if self.rv32 => (names::ZBB, 0x0800_4033),
-                    "zext.h" => (names::ZBB, 0x0800_403b),
+                    "zext.h" if self.rv32 => (names::ZBB | names::ZBKB, 0x0800_4033),
+                    "zext.h" => (names::ZBB | names::ZBKB, 0x0800_403b),
                     _ => (names::ZBA, 0x0800_003b),
                 };
                 if self.has(one.0) {
@@ -956,11 +956,23 @@ impl Syntax for Riscv {
             return Ok(());
         }
         let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        // The name MIPS has for it, which older files have here too.
+        let name = if name == "move" { "mv" } else { name };
         let operands = split_operands(args);
         if let Some(short) = name.strip_prefix("c.") {
             return self.short(short, &operands, src);
         }
-        if self.special(name, &operands, src)? || self.named(name, &operands, src)? {
+        // `pack x, x, zero` has the bits of `zext.h`, and stays long as clang
+        // leaves it.
+        let set = self.now.set;
+        if matches!(name, "pack" | "packw") {
+            self.now.set &= !names::ZCB;
+        }
+        let done = self.special(name, &operands, src).and_then(|done| Ok(done || self.named(name, &operands, src)?));
+        if matches!(name, "pack" | "packw") {
+            self.now.set = set;
+        }
+        if done? {
             return Ok(());
         }
         if name.starts_with('v') || matches!(name, "th.vsetvli") {

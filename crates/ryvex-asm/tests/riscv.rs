@@ -261,7 +261,7 @@ const USUAL: &[(&str, &str)] = &[
     ("dm|dv", "lb lh lw ld lbu lhu lwu"),
     ("dm|dvd", "sb sh sw sd"),
     ("fm|fvd", "flw fld fsw fsd"),
-    ("dd", "mv not neg negw sext.w sext.b sext.h zext.b zext.h zext.w seqz snez sltz sgtz"),
+    ("dd", "mv move not neg negw sext.w sext.b sext.h zext.b zext.h zext.w seqz snez sltz sgtz"),
     ("ddd", "sgt sgtu"),
     ("|d|dd|ddn|dn|m|dm", "jalr"),
     ("d|m|dn", "jr"),
@@ -635,6 +635,10 @@ fn pieces() {
         "f: slli a0, a0, 2\n lla a1, .Lt\n add a0, a0, a1\n lw a0, 0(a0)\n add a0, a0, a1\n jr a0\n.Lc0: call x\n.Lc1: ret\n \
          .section .rodata,\"a\"\n .p2align 2\n.Lt: .word .Lc0 - .Lt, .Lc1 - .Lt\n .quad .Lc1\n .word .Lc1 - .\n",
         ".L1: auipc a0, 0\n .reloc .L1, R_RISCV_PCREL_HI20, x\n .reloc ., R_RISCV_PCREL_LO12_I, .L1\n lw a0, 0(a0)\n",
+        // The instructions of an extension that are those of another.
+        ".option arch, +zcb, +zbb, +zbkb\n zext.h s1, s1\n pack s1, s1, zero\n \
+         .option arch, -zbb\n zext.h s1, s1\n zext.h a0, a1\n",
+        ".option arch, +zcb, +zbkb\n pack s1, s1, zero\n zext.h s1, s1\n",
         // Another name of what is common in the file has its size.
         ".local d\n .comm d, 8, 8\n .weak a\na = d\n .globl b\nb = d + 4\n",
         // Numbers as C has them.
