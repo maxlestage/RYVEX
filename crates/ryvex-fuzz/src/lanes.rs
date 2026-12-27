@@ -13,10 +13,10 @@
 //! whose phis are vectors, of `i1` too. On the numbers, the arithmetic, the
 //! shifts by one count, the conversions between all the types, `bitcast`s,
 //! shuffles, among them those that widen a vector and take it back,
-//! reductions, elements, calls that pass them, and branches on one lane
-//! after the other. Nothing it gives is
-//! undefined or poison; the inputs have equal lanes, the ends of each type,
-//! NaNs, infinities and zeros of both signs.
+//! reductions, elements, calls that pass them, branches on one lane after
+//! the other, and atomic operations that cut a block in several. Nothing it
+//! gives is undefined or poison; the inputs have equal lanes, the ends of
+//! each type, NaNs, infinities and zeros of both signs.
 //!
 //! The module calls each function on every set of inputs and writes a hash
 //! of what it gives. The references are the objects clang makes of it at
@@ -620,23 +620,78 @@ impl Writer {
         let early = self.rng.chance(50);
         let before: Vec<String> =
             if early { lanes.iter().map(|&k| element(self, k)).collect() } else { Default::default() };
+        // The element of another mask on each of the paths, in a block that
+        // no other path crosses.
+        let other = match self.rng.below(4) {
+            0 => Some([self.mask(), self.mask()]),
+            1 => Some(self.compared_later()),
+            _ => None,
+        };
         let mut sum = "0".to_string();
         for (i, &k) in lanes.iter().enumerate() {
             let e = self.def(&format!("extractelement {flags} {m}, i64 {k}"));
             let id = self.next;
-            writeln!(self.text, "  br i1 {e}, label %held{id}, label %next{id}\nheld{id}:").unwrap();
+            let not = if other.is_some() { "free" } else { "next" };
+            writeln!(self.text, "  br i1 {e}, label %held{id}, label %{not}{id}\nheld{id}:").unwrap();
             let x = if early { before[i].clone() } else { element(self, k) };
-            let more = self.def(&format!("xor i64 {sum}, {x}"));
+            let mut more = self.def(&format!("xor i64 {sum}, {x}"));
+            let mut from = std::mem::replace(&mut self.block, format!("next{id}"));
+            let mut less = sum;
+            if let Some([m, free]) = &other {
+                let add = |w: &mut Self, m: &str, x: &str| {
+                    let e = w.def(&format!("extractelement {flags} {m}, i64 {k}"));
+                    let e = w.def(&format!("zext i1 {e} to i64"));
+                    w.def(&format!("add i64 {x}, {e}"))
+                };
+                more = add(self, m, &more);
+                writeln!(self.text, "  br label %next{id}\nfree{id}:").unwrap();
+                less = add(self, free, &less);
+                from = format!("free{id}");
+            }
             writeln!(self.text, "  br label %next{id}\nnext{id}:").unwrap();
-            let from = std::mem::replace(&mut self.block, format!("next{id}"));
-            sum = self.def(&format!("phi i64 [ {sum}, %{from} ], [ {more}, %held{id} ]"));
+            sum = self.def(&format!("phi i64 [ {less}, %{from} ], [ {more}, %held{id} ]"));
         }
         self.words.push(sum);
     }
 
+    /// Two comparisons of a vector computed at the end of a block that is
+    /// cut in several, in the block after it.
+    fn compared_later(&mut self) -> [String; 2] {
+        let t = self.int_type();
+        let (ty, v) = (self.ty(t), self.vector(t));
+        self.atomic();
+        let k = self.constant(t);
+        let v = self.def(&format!("add {ty} {v}, {k}"));
+        self.vectors[t].push(v.clone());
+        let id = self.next;
+        self.next += 1;
+        writeln!(self.text, "  br label %later{id}\nlater{id}:").unwrap();
+        self.block = format!("later{id}");
+        [0; 2].map(|_| {
+            let (cond, k) = (self.rng.pick(&ICONDS), self.constant(t));
+            self.def(&format!("icmp {cond} {ty} {v}, {k}"))
+        })
+    }
+
+    /// An atomic operation that RYVEX makes of a loop: what follows is in
+    /// another block.
+    fn atomic(&mut self) {
+        let at = self.written.next_multiple_of(4);
+        if at + 4 > RESULTS {
+            return;
+        }
+        let p = self.def(&format!("getelementptr i8, ptr %out, i64 {at}"));
+        writeln!(self.text, "  store i32 {}, ptr {p}, align 4", self.rng.below(4)).unwrap();
+        let old = self.def(&format!("atomicrmw uinc_wrap ptr {p}, i32 2 seq_cst"));
+        let old = self.def(&format!("zext i32 {old} to i64"));
+        self.words.push(old);
+        self.written = at + 4;
+    }
+
     fn step(&mut self) {
-        match self.rng.below(17) {
-            16 => self.tested(),
+        match self.rng.below(19) {
+            16 | 17 => self.tested(),
+            18 => self.atomic(),
             0..=3 => self.more_masks(),
             4..=8 => self.more_vectors(),
             9..=11 => self.arithmetic(),
@@ -919,6 +974,25 @@ fn clang(tools: &Tools, m: &Machine, level: Level, text: &str, args: &[&str], di
 /// How the message of a module that is not imported starts.
 const REFUSED: &str = "ryvex-llvm refuses it: ";
 
+/// The atomic operations that the backends make, for the interpreter, which
+/// has one thread.
+const ALONE: &str = "
+define i64 @__ryvex_atomic_load_4(ptr %p) {
+  %x = load i32, ptr %p, align 4
+  %r = zext i32 %x to i64
+  ret i64 %r
+}
+define i64 @__ryvex_atomic_cas_4(ptr %p, i64 %was, i64 %new) {
+  %r = call i64 @__ryvex_atomic_load_4(ptr %p)
+  %same = icmp eq i64 %r, %was
+  %n = trunc i64 %new to i32
+  %o = trunc i64 %r to i32
+  %x = select i1 %same, i32 %n, i32 %o
+  store i32 %x, ptr %p, align 4
+  ret i64 %r
+}
+";
+
 /// What a build of the module writes.
 fn behave(tools: &Tools, m: &Machine, text: &str, way: Way, dir: &Path, limit: Duration) -> Result<Vec<u8>, String> {
     let ended = |b: Behavior| b.status.map(|_| b.stdout);
@@ -931,7 +1005,7 @@ fn behave(tools: &Tools, m: &Machine, text: &str, way: Way, dir: &Path, limit: D
     };
     let exe = match way {
         Way::Interpreted => {
-            let i = imported(text)?;
+            let i = imported(&format!("{text}{ALONE}"))?;
             return crate::interpret(&i.module, m.arch.data_layout(), 10 * FUEL).and_then(ended);
         }
         Way::Clang(level) => {
