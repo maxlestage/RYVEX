@@ -26,7 +26,14 @@
 //! Each access is at an address that grows by the size of what it reads or
 //! writes at each turn, or lessens by it. Where most go down, the lanes hold
 //! the turns from the last to the first, as the memory does; the lanes of an
-//! access that goes the other way are turned over. What is computed is what the lanes of the vectors of the target
+//! access that goes the other way are turned over. The address may pass over
+//! two elements at each turn (`a[2 * i]`, the two halves of complex numbers,
+//! of stereo sound, of the colours of an image): two vectors hold all of
+//! them, of which one shuffle takes one or the other, and two shuffles put
+//! together the two a turn writes. A store of only one of them would write
+//! the other: the loop stays as it was.
+//!
+//! What is computed is what the lanes of the vectors of the target
 //! compute ([`widths`]); an integer is computed in lanes as narrow as what
 //! is read of it allows (C computes the sum of two bytes in an `int`, of
 //! which `p[i] = a[i] + b[i]` keeps a byte).
@@ -50,7 +57,11 @@
 //! # Why it computes the same
 //!
 //! Every turn from 0 to `m` runs in the loop as it was: the vector loop
-//! reads and writes no byte that it would not. In one turn of the vector
+//! reads and writes no byte that it would not. (Where it reads one element
+//! of two, the vectors read those between them too, never past the last: a
+//! turn at least is left to the loop as it was, whose element is after them.
+//! No page starts between two bytes that the loop reads so close to each
+//! other without having one of them.) In one turn of the vector
 //! loop, each access is made for all the lanes where the first of them
 //! would be: an access `X` then comes before an access `Y` that follows it
 //! in the body, for every pair of lanes, where the loop made `Y` of the lane
@@ -63,6 +74,8 @@
 //! ([`crate::alias`], the [`ryvex_ir::TypeTag`]s), else when the program runs; the
 //! accesses of elements of two sizes are checked by the bytes of all the
 //! turns. A store a small distance before a load leaves the loop as it was.
+//! The first of two stores written together waits for the second, past what
+//! is between them, which is then compared with it in the same turn too.
 //!
 //! The turns are counted in the bits of the counter, modulo which it wraps
 //! as the loop does: a loop that would not end, or that goes past the
@@ -84,7 +97,7 @@ mod reduce;
 mod trip;
 mod widths;
 
-use crate::util::{int_const, mask, phi_count, pointer_mask};
+use crate::util::{const_bits, int_const, mask, phi_count, pointer_mask};
 use reduce::Reduction;
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
 use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Lane, Term, Type, Value, Vectors};
@@ -431,6 +444,8 @@ struct Steps<'a> {
 impl<'a> Steps<'a> {
     fn new(f: &'a Function, s: &'a Shape) -> Steps<'a> {
         let mut counters = HashMap::new();
+        // Those that take what another phi makes: what each adds to it.
+        let mut others = vec![];
         for &p in &s.phis {
             let Some(t) = f.ty(p).filter(|t| t.is_int()) else { continue };
             let (_, mut v) = s.incoming(f, p);
@@ -443,6 +458,10 @@ impl<'a> Steps<'a> {
                     break;
                 }
                 let (next, k) = match *f.inst(v) {
+                    Inst::Phi(_) if s.phis.contains(&v) && f.ty(v) == Some(t) => {
+                        others.push((p, v, step & mask(t)));
+                        break;
+                    }
                     Inst::Copy(a) => (a, 0),
                     Inst::Cast(CastOp::Bitcast, a)
                         if f.value_type(a).bits() == t.bits() && f.value_type(a).is_int() =>
@@ -462,6 +481,14 @@ impl<'a> Steps<'a> {
                 };
                 step = step.wrapping_add(k);
                 v = next;
+            }
+        }
+        // The same counter twice.
+        for (p, q, k) in others {
+            let (x, y) = (s.incoming(f, p).0, s.incoming(f, q).0);
+            let same = x == y || const_bits(f, x).is_some_and(|x| const_bits(f, y) == Some(x));
+            if same && counters.get(&q) == Some(&k) {
+                counters.insert(p, k);
             }
         }
         Steps { f, s, counters }
@@ -502,11 +529,11 @@ impl<'a> Steps<'a> {
             Inst::Cast(CastOp::Trunc, a) => of(a)?,
             Inst::Cast(CastOp::Bitcast, a) if self.f.ty(a)?.is_int() => of(a)?,
             // Exact while the counter does not wrap: checked before the
-            // loop ([`trip`]), for the steps it can be checked for.
+            // loop ([`emit`]).
             Inst::Cast(CastOp::Zext | CastOp::Sext, a) => {
                 let at = self.f.ty(a)?;
                 match at.sext(of(a)?) {
-                    k @ -1..=1 => k as u64,
+                    k @ -16..=16 => k as u64,
                     _ => return None,
                 }
             }
@@ -573,15 +600,17 @@ impl Plan {
                 reductions.insert(p, Reduction::of(f, &s, &users, p)?);
             }
         }
-        let widths = widths::Widths::of(&steps, &reductions, vectors)?;
-        let lanes = widths.lanes;
         let mut deps = deps::Deps::of(&steps)?;
+        let widths = widths::Widths::of(&steps, &reductions, &deps, vectors)?;
+        let lanes = widths.lanes;
         if deps.accesses.is_empty() && reductions.is_empty() {
             return Err("nothing to compute");
         }
         let outs = users.outside(f, &s);
-        let leave_one =
-            outs.iter().any(|&v| steps.step(v).is_none() && !reductions.iter().any(|(&p, _)| s.incoming(f, p).1 == v));
+        let leave_one = deps.past()
+            || outs
+                .iter()
+                .any(|&v| steps.step(v).is_none() && !reductions.iter().any(|(&p, _)| s.incoming(f, p).1 == v));
         let enough = lanes as u64 + leave_one as u64;
         if trip.constant(&steps).is_some_and(|t| t < enough) {
             return Err("too few turns");
@@ -609,27 +638,21 @@ impl Plan {
             None if nested => (8, trip.cost()),
             None => (one.max(8), trip.cost()),
         };
-        let far = |&(x, y): &(usize, usize)| {
-            let (x, y) = (&deps.accesses[x], &deps.accesses[y]);
-            match (x.bytes == y.bytes && x.down == y.down, x.down as u64 + y.down as u64) {
-                (true, _) => 5,
-                (false, down) => 9 + 2 * down,
-            }
-        };
         let around = AROUND
             + tests
-            + deps.checks.iter().map(far).sum::<u64>()
+            + deps.checks.iter().map(deps::Check::cost).sum::<u64>()
             + 4 * (extensions.len() + reductions.len()) as u64;
         let (mut vector, scalar) = widths.costs;
         // The lanes turned over.
         for a in deps.accesses.iter().filter(|a| deps.turned(a)) {
-            let each = match (a.bytes, vectors) {
+            let each = match (a.step, vectors) {
+                (16, _) => 0,
                 (8, _) | (4, Vectors::Sse2) => 1,
                 (2, Vectors::Sse2) => 3,
                 (_, Vectors::Sse2) => 6,
                 _ => 2,
             };
-            vector += each * lanes * a.bytes / 16;
+            vector += each * lanes * a.step / 16;
         }
         if 10 * vector > 8 * scalar * lanes {
             return Err("no fewer instructions");

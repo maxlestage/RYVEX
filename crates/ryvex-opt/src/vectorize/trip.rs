@@ -5,6 +5,8 @@
 //! first turn, `d` being what separates the first value tested from the
 //! last: that is exact modulo the bits of the values for `!=`, when `step`
 //! divides `d`, and for `<` and the others when the first test passes too.
+//! There, a `d` that `step` does not divide makes one turn more, when the
+//! last value tested does not go past the ends of the type.
 //! When a condition does not hold (the loop then runs once, or wraps
 //! around, or never ends), the loop runs as it was.
 
@@ -141,6 +143,25 @@ impl Trip {
         })
     }
 
+    /// Whether the last value tested may be past the bound.
+    pub(super) fn may_pass(&self) -> bool {
+        self.pred != ICond::Ne && self.step.unsigned_abs() > 1
+    }
+
+    /// The bounds from which the last value tested goes past the end of the
+    /// type: above it for a positive step, below for a negative one.
+    pub(super) fn furthest(&self) -> u64 {
+        let more = self.step.unsigned_abs() - 1;
+        let top = mask(self.ty) >> 1;
+        let signed = matches!(self.pred, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+        match (signed, self.step > 0) {
+            (true, true) => top - more,
+            (true, false) => top.wrapping_add(1).wrapping_add(more) & mask(self.ty),
+            (false, true) => mask(self.ty) - more,
+            (false, false) => more,
+        }
+    }
+
     /// The instructions of the tests of the turns, about.
     pub(super) fn cost(&self) -> u64 {
         let ordered = self.pred != ICond::Ne && !self.guarded;
@@ -163,6 +184,11 @@ impl Trip {
         }
         let d = if self.step > 0 { bound.wrapping_sub(first) } else { first.wrapping_sub(bound) } & m;
         let k = self.step.unsigned_abs();
+        if self.may_pass() {
+            let end = self.furthest();
+            let passes = strict(self.pred).swap().eval(self.ty, bound, end);
+            return if passes { Some(1) } else { d.div_ceil(k).checked_add(1) };
+        }
         if !d.is_multiple_of(k) {
             return Some(1);
         }

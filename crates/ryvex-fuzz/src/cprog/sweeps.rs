@@ -2,13 +2,16 @@
 //! optimizer computes on vectors, added to the C programs between their
 //! other statements: 0 to 40 turns, up or down, what they write in the
 //! array they read a few elements away or in another place of it, and what
-//! they accumulate. All the elements are mixed after the loop.
+//! they accumulate. A turn may pass over two elements of an array. All the
+//! elements are mixed after the loop.
 
 use super::*;
 
-/// The turns of a sweep are fewer than this, and the elements of its arrays.
+/// The turns of a sweep are fewer than this, and the elements of its arrays,
+/// when a turn passes over one element and when it does over two.
 const TURNS: u32 = 41;
 const ROOM: u32 = 64;
+const ROOM_FOR_TWO: u32 = 112;
 
 /// A loop over the elements of `m`, where it reads and writes, and of `b`,
 /// in a block of its own: `x` is what a turn computes from `m[from + i]`,
@@ -27,6 +30,9 @@ pub struct Sweep {
     /// Where it reads and writes in `m`; it may only read.
     pub from: u32,
     pub to: Option<u32>,
+    /// Whether a turn passes over two elements of what it reads in `m`, of
+    /// `b` and of what it writes, both of them.
+    pub two: [bool; 3],
     pub fill: (u32, u32),
     /// A number that does not change in the loop.
     pub k: Expr,
@@ -58,6 +64,8 @@ pub enum Src {
     X,
     A,
     B,
+    /// The second element of two, in `m` or in `b`.
+    Second,
     K,
     Index,
     Int(u32),
@@ -96,12 +104,17 @@ impl Sweep {
         if self.back {
             forms.push(Sweep { back: false, ..self.clone() });
         }
+        for i in (0..3).filter(|&i| self.two[i]) {
+            let mut s = self.clone();
+            s.two[i] = false;
+            forms.push(s);
+        }
         forms
     }
 
     /// Its parts, for the size of a program.
     pub(super) fn size(&self) -> usize {
-        let ways = self.down as usize + self.back as usize;
+        let ways = self.down as usize + self.back as usize + self.two.iter().filter(|&&t| t).count();
         self.acts.len() + self.sum.is_some() as usize + self.to.is_some() as usize + ways
     }
 }
@@ -110,9 +123,10 @@ const COMPARE: [BinOp; 6] = [BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge, BinOp::
 
 impl Gen {
     fn src(&mut self) -> Src {
-        match self.rng.below(12) {
+        match self.rng.below(13) {
             0..=2 => Src::X,
             3 | 4 => Src::A,
+            12 => Src::Second,
             5..=7 => Src::B,
             8 => Src::K,
             9 => Src::Index,
@@ -151,7 +165,9 @@ impl Gen {
                 _ => Act::Choose(self.rng.pick(&COMPARE), self.src(), self.src(), self.src()),
             });
         }
-        let to = self.rng.chance(75).then(|| self.rng.below((ROOM - TURNS) as u64) as u32);
+        let two = if self.rng.chance(40) { [50, 40, 60].map(|p| self.rng.chance(p)) } else { [false; 3] };
+        let places = if two.contains(&true) { ROOM_FOR_TWO - 2 * TURNS } else { ROOM - TURNS };
+        let to = self.rng.chance(75).then(|| self.rng.below(places as u64) as u32);
         let sum = (to.is_none() || self.rng.chance(35)).then(|| {
             let t = if ty.is_float() { ty } else { self.int_type() };
             let op = match self.rng.below(8) {
@@ -171,8 +187,9 @@ impl Gen {
             down: self.rng.chance(35),
             back: self.rng.chance(15),
             turns: self.expr(I32, 1),
-            from: self.rng.below((ROOM - TURNS) as u64) as u32,
+            from: self.rng.below(places as u64) as u32,
             to,
+            two,
             fill: (1 + self.rng.below(5000) as u32, self.rng.below(1 << 16) as u32),
             k: self.expr(ty, 1),
             acts,
@@ -191,17 +208,25 @@ impl Writer<'_> {
         let mut line = |text: String| {
             let _ = writeln!(out, "{pad}{text}");
         };
+        // The element of the turn `i`, or one of two.
+        let at = |array: usize, i: &str, k: u32| match s.two[array] {
+            true => format!("2 * ({i}) + {k}"),
+            false => i.to_string(),
+        };
+        let b = if s.back { "n - 1 - i" } else { "i" };
+        let room = if s.two.contains(&true) { ROOM_FOR_TWO } else { ROOM };
         let src = |x: Src| match x {
             Src::X => "x".into(),
-            Src::A => format!("({w})a[i]"),
-            Src::B if s.back => format!("({w})b[n - 1 - i]"),
-            Src::B => format!("({w})b[i]"),
+            Src::A => format!("({w})a[{}]", at(0, "i", 0)),
+            Src::B => format!("({w})b[{}]", at(1, b, 0)),
+            Src::Second if !s.two[0] && s.two[1] => format!("({w})b[{}]", at(1, b, 1)),
+            Src::Second => format!("({w})a[{}]", at(0, "i", 1)),
             Src::K => format!("({w})k"),
             Src::Index => format!("({w})i"),
             Src::Int(k) => format!("({w}){k}"),
         };
         line("{".into());
-        line(format!("  {t} m[{ROOM}]; {u} b[{ROOM}];"));
+        line(format!("  {t} m[{room}]; {u} b[{room}];"));
         let turns = self.convert(self.expr(&s.turns), U32);
         line(format!("  unsigned int n = (unsigned int){turns} % {TURNS}u;"));
         line(format!("  {t} k = {};", self.convert(self.expr(&s.k), s.ty)));
@@ -209,7 +234,7 @@ impl Writer<'_> {
             line(format!("  {} s = {};", ty.name(), self.convert(self.expr(first), *ty)));
         }
         line(format!(
-            "  for (int j = 0; j < {ROOM}; j++) {{ m[j] = ({t})(j * {} + {}); b[j] = ({u})(j * {} - 700); }}",
+            "  for (int j = 0; j < {room}; j++) {{ m[j] = ({t})(j * {} + {}); b[j] = ({u})(j * {} - 700); }}",
             s.fill.0,
             s.fill.1,
             s.fill.0 % 97 + 1,
@@ -221,7 +246,7 @@ impl Writer<'_> {
         } else {
             format!("  for ({i} i = 0; i < ({i})n; i++) {{")
         });
-        line(format!("    {w} x = ({w})a[i];"));
+        line(format!("    {w} x = {};", src(Src::A)));
         for act in &s.acts {
             line(match *act {
                 Act::With(op, y) => format!("    x = x {} {};", op.sign(), src(y)),
@@ -243,7 +268,10 @@ impl Writer<'_> {
             });
         }
         if s.to.is_some() {
-            line(format!("    d[i] = ({t})x;"));
+            line(format!("    d[{}] = ({t})x;", at(2, "i", 0)));
+            if s.two[2] {
+                line(format!("    d[{}] = ({t})({});", at(2, "i", 1), src(Src::Second)));
+            }
         }
         if let Some((ty, op, _)) = &s.sum {
             let y = format!("({})x", ty.name());
@@ -264,7 +292,7 @@ impl Writer<'_> {
         if let Some((ty, ..)) = &s.sum {
             line(format!("  {}", mix(*ty, "s")));
         }
-        line(format!("  for (int j = 0; j < {ROOM}; j++) {}", mix(s.ty, "m[j]")));
+        line(format!("  for (int j = 0; j < {room}; j++) {}", mix(s.ty, "m[j]")));
         line("}".into());
     }
 }

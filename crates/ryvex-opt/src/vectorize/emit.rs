@@ -1,7 +1,7 @@
 //! The loop rewritten: the blocks before it, the vector loop, and what
 //! joins them to the loop as it was (see the documentation of [`super`]).
 
-use super::deps::Access;
+use super::deps::{Check, Span, Sum};
 use super::reduce::{Kind, unsigned};
 use super::trip::strict;
 use super::widths::{Held, Pairs, Whole, shifts};
@@ -40,6 +40,8 @@ pub(super) fn rewrite(f: &mut Function, p: Plan) {
         read: HashMap::new(),
         phis: vec![],
         bases: vec![],
+        twos: vec![],
+        halves: HashMap::new(),
         turns: None,
         end,
         enters: vec![],
@@ -194,6 +196,13 @@ struct Emit<'f, 'p> {
     phis: Vec<(Value, Value, Value)>,
     /// The addresses made at this turn: the access they are of.
     bases: Vec<(usize, Value)>,
+    /// The vectors read, with the elements of two at each turn, since the
+    /// last store: the address on the first turn, how much it grows, and the
+    /// bytes of an element.
+    twos: Vec<(Sum, i64, u32, Vec<Value>)>,
+    /// The values that are one element of two of these vectors, and whether
+    /// it is the high one.
+    halves: HashMap<Value, (Vec<Value>, bool)>,
     /// The counter of the vector loop, and whether it counts bytes. It goes
     /// down from 0 when the accesses do ([`super::deps::Deps::down`]).
     turns: Option<(Value, bool)>,
@@ -401,8 +410,16 @@ impl Emit<'_, '_> {
             }
         }
         let k = self.int(it, shift);
-        let more = self.bin(BinOp::LShr, d, k);
-        let more = self.resize(more, Type::I64);
+        let more = if p.trip.may_pass() {
+            // As many turns more as `d - 1` has steps, and one: `d` is not 0.
+            let d = self.add_const(d, u64::MAX);
+            let more = self.bin(BinOp::LShr, d, k);
+            let more = self.resize(more, Type::I64);
+            self.add_const(more, 1)
+        } else {
+            let more = self.bin(BinOp::LShr, d, k);
+            self.resize(more, Type::I64)
+        };
         let turns = self.add_const(more, 1);
         // Not so many that they do not end.
         if it.bits() == 64 && shift < 6 && !small {
@@ -412,7 +429,20 @@ impl Emit<'_, '_> {
             let c = self.icmp(ICond::Eq, x, zero);
             self.check(c);
         }
-        if shift > 0 {
+        if p.trip.may_pass() {
+            // The last value tested is in the type.
+            if !small {
+                let end = self.int(it, p.trip.furthest());
+                let c = match (signed, p.trip.step > 0) {
+                    (true, true) => ICond::Sle,
+                    (true, false) => ICond::Sge,
+                    (false, true) => ICond::Ule,
+                    (false, false) => ICond::Uge,
+                };
+                let c = self.icmp(c, bound, end);
+                self.check(c);
+            }
+        } else if shift > 0 {
             let low = self.int(it, (1 << shift) - 1);
             let x = self.bin(BinOp::And, d, low);
             let zero = self.int(it, 0);
@@ -422,8 +452,8 @@ impl Emit<'_, '_> {
         for &(op, a) in &p.extensions {
             self.no_wrap(op, a, more, it);
         }
-        for &(x, y) in &p.deps.checks {
-            self.apart(x, y, turns);
+        for &c in &p.deps.checks {
+            self.apart(c, turns);
         }
         self.f.block_mut(self.at).term = Term::Jump(self.start);
         turns
@@ -466,14 +496,17 @@ impl Emit<'_, '_> {
     /// `more` turns after the first.
     fn no_wrap(&mut self, op: CastOp, a: Value, more: Value, it: Type) {
         let t = self.f.value_type(a);
-        if t.bits() < it.bits() {
-            let most = self.int(Type::I64, mask(t));
+        let step = t.sext(self.p.steps[&a]);
+        // So many turns go over all the integers of the type once at most:
+        // it wraps when the last is on the other side of the first.
+        if t.bits() < it.bits() || step.unsigned_abs() > 1 {
+            let most = self.int(Type::I64, mask(t) / step.unsigned_abs());
             let c = self.icmp(ICond::Ule, more, most);
             self.check(c);
         }
         let first = self.first(a);
         let last = self.after_turns(a, more);
-        let up = self.p.steps[&a] == 1;
+        let up = step > 0;
         let c = match (op == CastOp::Zext, up) {
             (true, true) => ICond::Uge,
             (true, false) => ICond::Ule,
@@ -488,41 +521,50 @@ impl Emit<'_, '_> {
     }
 
     /// Checks that two accesses do not meet (see [`super::deps`]).
-    fn apart(&mut self, x: usize, y: usize, turns: Value) {
-        let all = &self.p.deps.accesses;
-        let (mut x, mut y) = (&all[x], &all[y]);
-        let near = x.bytes == y.bytes && x.down == y.down;
-        if near && x.down {
-            (x, y) = (y, x);
-        }
+    fn apart(&mut self, c: Check, turns: Value) {
+        let near = c.near();
+        // Where both go down, all is the same with the two exchanged.
+        let (x, y) = if near && c.x.step < 0 { (c.y, c.x) } else { (c.x, c.y) };
         // The first bytes that each reads or writes, or for `near` the bytes
         // of its first turn.
-        let mut low = |a: &Access| {
-            let at = self.first(a.addr);
+        let mut low = |s: &Span| {
+            let at = self.first(s.addr);
             let at = self.number(at);
-            if near || !a.down {
-                return (at, a.offset as i64);
+            if near || s.step > 0 {
+                return (at, s.offset);
             }
-            let all = self.times(turns, a.bytes as u64, Type::I64);
-            (self.bin(BinOp::Sub, at, all), a.offset as i64 + a.bytes as i64)
+            let step = s.step.unsigned_abs();
+            let all = self.times(turns, step, Type::I64);
+            (self.bin(BinOp::Sub, at, all), s.offset + step as i64)
         };
-        let ((xa, xo), (ya, yo)) = (low(x), low(y));
+        let ((xa, xo), (ya, yo)) = (low(&x), low(&y));
         let d = self.bin(BinOp::Sub, ya, xa);
         let more = yo.wrapping_sub(xo);
         if near {
-            let d = self.add_const(d, (more - 1) as u64);
-            let least = self.int(Type::I64, (self.p.lanes * x.bytes - 1) as u64);
-            let c = self.icmp(ICond::Uge, d, least);
+            // The distances from `least` to `most` are refused.
+            let step = x.step.abs();
+            let first = if c.same_turn { 0 } else { step };
+            let last = if c.same_turn { 0 } else { step * (self.p.lanes as i64 - 1) };
+            let (least, most) = (first - y.bytes as i64 + 1, last + x.bytes as i64 - 1);
+            let d = self.add_const(d, (more - least) as u64);
+            let count = self.int(Type::I64, (most - least + 1) as u64);
+            let c = self.icmp(ICond::Uge, d, count);
             return self.check(c);
         }
+        // The bytes of all the turns: the last one ends with those it
+        // touches.
+        let mut all = |s: &Span| {
+            let step = s.step.unsigned_abs();
+            let all = self.times(turns, step, Type::I64);
+            self.add_const(all, (s.bytes as u64).wrapping_sub(step))
+        };
+        let (xs, ys) = (all(&x), all(&y));
         let d = self.add_const(d, more as u64);
-        let all = self.times(turns, x.bytes as u64, Type::I64);
-        let c = self.icmp(ICond::Uge, d, all);
+        let c = self.icmp(ICond::Uge, d, xs);
         self.check(c);
         let zero = self.int(Type::I64, 0);
         let d = self.bin(BinOp::Sub, zero, d);
-        let all = self.times(turns, y.bytes as u64, Type::I64);
-        let c = self.icmp(ICond::Uge, d, all);
+        let c = self.icmp(ICond::Uge, d, ys);
         self.check(c);
     }
 
@@ -539,10 +581,10 @@ impl Emit<'_, '_> {
     /// last turn.
     fn body(&mut self, m: Value) -> HashMap<Value, Vec<Value>> {
         let p = self.p;
-        let bytes = p.deps.accesses.first().map_or(1, |a| a.bytes);
-        let same = p.deps.accesses.iter().all(|a| a.bytes == bytes);
+        let step = p.deps.accesses.first().map_or(1, |a| a.step);
+        let same = p.deps.accesses.iter().all(|a| a.step == step);
         // It counts down when the accesses go down.
-        let unit = if same { bytes as u64 } else { 1 };
+        let unit = if same { step as u64 } else { 1 };
         let unit = if p.deps.down { unit.wrapping_neg() } else { unit };
         let limit = self.times(m, unit, Type::I64);
         let zero = self.int(Type::I64, 0);
@@ -587,7 +629,17 @@ impl Emit<'_, '_> {
         for &v in &p.s.body {
             if let Inst::Store(x, ..) = *self.f.inst(v) {
                 self.store(v, x);
+            } else if self.is_half(v) {
+                self.half_read(v);
             } else if let Some(&(bits, held)) = p.widths.of.get(&v) {
+                // The same numbers in the same lanes.
+                if let Inst::Copy(a) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, a) = *self.f.inst(v)
+                    && let Some(twos) = self.halves.get(&a).cloned()
+                    && p.widths.of.get(&a) == Some(&(bits, held))
+                {
+                    self.halves.insert(v, twos);
+                    continue;
+                }
                 let parts = match held {
                     Held::Mask => self.compare(v, bits),
                     Held::Number => self.compute(v, bits),
@@ -759,8 +811,27 @@ impl Emit<'_, '_> {
             let mask = self.get_mask(v, bits);
             return mask.into_iter().map(|m| self.vbin(BinOp::And, m, one)).collect();
         }
-        let mut parts = self.values[&v].clone();
         let mut w = held;
+        let mut parts = match self.halves.get(&v).cloned() {
+            // Extended where they are, in the lanes of two.
+            Some((twos, high)) if w < bits && !l.is_float() => {
+                let signed = *p.widths.exact.get(&v).expect("more bits are read than are held");
+                w *= 2;
+                let of = |x| {
+                    let x = self.lanes_of(x, int_lane(w));
+                    match (high, signed) {
+                        (false, false) => {
+                            let low = self.constant(int_lane(w), (1 << (w / 2)) - 1);
+                            self.vbin(BinOp::And, x, low)
+                        }
+                        _ => self.half(x, high, signed),
+                    }
+                };
+                twos.into_iter().map(of).collect()
+            }
+            Some((twos, high)) => self.one_of_two(&twos, high),
+            None => self.values[&v].clone(),
+        };
         while w < bits {
             // Every number of it fits its lanes.
             let signed = *p.widths.exact.get(&v).expect("more bits are read than are held");
@@ -871,12 +942,11 @@ impl Emit<'_, '_> {
         let a = &all[i];
         let turned = deps.turned(a);
         // The last turn is the lowest.
-        let low = if a.down { ((self.p.lanes - 1) * a.bytes) as i32 } else { 0 };
+        let low = if a.down { ((self.p.lanes - 1) * a.step) as i32 } else { 0 } + a.before() as i32;
         for &(j, addr) in &self.bases {
             let b = &all[j];
             if let Some(d) = a.first.minus(&b.first)
-                && a.bytes == b.bytes
-                && a.down == b.down
+                && a.grows() == b.grows()
                 && d.abs() < NEAR
                 && (b.offset as i64).abs() < NEAR
             {
@@ -888,7 +958,7 @@ impl Emit<'_, '_> {
         let at = std::mem::replace(&mut self.at, self.start);
         let first = self.number(first);
         self.at = at;
-        let by = if bytes { n } else { self.times(n, a.bytes as u64, Type::I64) };
+        let by = if bytes { n } else { self.times(n, a.step as u64, Type::I64) };
         let op = if turned { BinOp::Sub } else { BinOp::Add };
         let x = self.put(Inst::Bin(op, first, by, Wrap::NONE), Type::I64);
         let addr = self.put(Inst::Cast(CastOp::Bitcast, x), Type::Ptr);
@@ -938,14 +1008,106 @@ impl Emit<'_, '_> {
 
     fn store(&mut self, v: Value, x: Value) {
         let l = lane_type(self.f.value_type(x)).expect("a scalar");
-        let mut parts = self.get(x, l.bits());
-        let (addr, offset, turned) = self.address(v);
-        if turned {
-            parts = self.turned_over(&parts);
+        let all = &self.p.deps.accesses;
+        let i = all.iter().position(|a| a.inst == v).expect("an access");
+        let mut values = vec![x];
+        if let Some(half) = all[i].half {
+            // Written with the other, once the values of both are made.
+            let other = all[i + 1..].iter().find(|a| Some(a.inst) == half.other);
+            if other.is_some() {
+                return;
+            }
+            let Some(Inst::Store(y, ..)) = half.other.map(|o| self.f.inst(o)) else { unreachable!("a pair of stores") };
+            values.insert(!half.high as usize, *y);
         }
-        for (i, &x) in parts.iter().enumerate() {
+        let (addr, offset, turned) = self.address(v);
+        let mut parts: Vec<Vec<Value>> = values.into_iter().map(|x| self.get(x, l.bits())).collect();
+        if turned {
+            parts = parts.iter().map(|p| self.turned_over(p)).collect();
+        }
+        let whole = match &parts[..] {
+            [a, b] => {
+                let n = l.count();
+                let mut both = vec![];
+                for (&a, &b) in a.iter().zip(b) {
+                    for from in [0, n / 2] {
+                        both.push(self.shuffle(a, b, |i| from + i / 2 + i % 2 * n));
+                    }
+                }
+                both
+            }
+            _ => parts.remove(0),
+        };
+        for (i, &x) in whole.iter().enumerate() {
             self.access(v, Inst::Store(x, addr, offset + 16 * i as i32), None, l.bytes());
         }
+        self.twos.clear();
+    }
+
+    /// Whether a value is a load of one element of two.
+    fn is_half(&self, v: Value) -> bool {
+        self.p.deps.accesses.iter().any(|a| a.inst == v && !a.store && a.half.is_some())
+    }
+
+    /// Reads the vectors that an element of two is in, or finds those read
+    /// for the other.
+    fn half_read(&mut self, v: Value) {
+        let a = self.p.deps.access(v);
+        let (bytes, grows, half) = (a.bytes, a.grows(), a.half.expect("one of two"));
+        let mut first = a.first.clone();
+        first.lower(a.before());
+        let known = self.twos.iter().find(|(f, g, b, _)| (*g, *b) == (grows, bytes) && f.minus(&first) == Some(0));
+        let twos = match known {
+            Some((.., twos)) => twos.clone(),
+            None => {
+                let l = lane_type(self.f.value_type(v)).expect("a scalar");
+                let (addr, offset, turned) = self.address(v);
+                let mut twos: Vec<Value> = (0..2 * self.parts(l.bits()))
+                    .map(|i| self.access(v, Inst::Load(addr, offset + 16 * i as i32), Some(Type::Vector(l)), l.bytes()))
+                    .collect();
+                if turned {
+                    // Each pair in its order.
+                    twos = twos.iter().rev().map(|&x| self.turn_pairs(x)).collect();
+                }
+                self.twos.push((first, grows, bytes, twos.clone()));
+                twos
+            }
+        };
+        self.halves.insert(v, (twos, half.high));
+    }
+
+    /// The pairs of lanes of a vector in the other order.
+    fn turn_pairs(&mut self, x: Value) -> Value {
+        let l = self.f.value_type(x).lane().expect("a vector");
+        if l.bytes() == 8 {
+            return x;
+        }
+        let x = self.lanes_of(x, int_lane(2 * l.bits()));
+        let x = self.turn_over(x);
+        self.lanes_of(x, l)
+    }
+
+    /// One lane of two, in half the vectors. SSE2 has one instruction for
+    /// the bytes and the words that fit (`packuswb`, `packssdw`).
+    fn one_of_two(&mut self, twos: &[Value], high: bool) -> Vec<Value> {
+        let l = self.f.value_type(twos[0]).lane().expect("a vector");
+        if self.p.widths.vectors == Vectors::Neon || l.bytes() > 2 {
+            return twos.chunks(2).map(|c| self.shuffle(c[0], c[1], |i| 2 * i + high as u32)).collect();
+        }
+        let wide = int_lane(2 * l.bits());
+        let of = |x| {
+            let x = self.lanes_of(x, wide);
+            match (high, l.bytes()) {
+                (false, 1) => {
+                    let low = self.constant(wide, mask(l.ty()));
+                    self.vbin(BinOp::And, x, low)
+                }
+                (false, _) => x,
+                (true, n) => self.half(x, true, n == 2),
+            }
+        };
+        let parts: Vec<Value> = twos.iter().copied().map(of).collect();
+        self.narrowed(&parts)
     }
 
     /// A comparison, or several joined.

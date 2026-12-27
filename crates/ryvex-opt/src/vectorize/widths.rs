@@ -20,10 +20,12 @@
 //! wider than what it adds takes it by pairs of lanes, or their products
 //! ([`Pairs`]): the order of the additions does not change it.
 
+use super::deps::{Access, Deps};
 use super::reduce::{Kind, Reduction};
 use super::{Choice, Steps, lane_type};
 use crate::util::{int_const, mask};
 use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value, Vectors};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// The smallest and the largest value of an integer, read as signed.
@@ -121,6 +123,7 @@ pub(super) struct Widths {
 struct Widen<'a, 'b> {
     st: &'b Steps<'a>,
     reductions: &'b HashMap<Value, Reduction>,
+    deps: &'b Deps,
     vectors: Vectors,
     ranges: HashMap<Value, Range>,
     /// The narrowest lanes each value is computed in as a number, without
@@ -181,6 +184,7 @@ impl Widths {
     pub(super) fn of(
         st: &Steps,
         reductions: &HashMap<Value, Reduction>,
+        deps: &Deps,
         vectors: Vectors,
     ) -> Result<Widths, &'static str> {
         let out = Widths {
@@ -200,6 +204,7 @@ impl Widths {
         let mut w = Widen {
             st,
             reductions,
+            deps,
             vectors,
             ranges: HashMap::new(),
             natural: HashMap::new(),
@@ -873,18 +878,32 @@ impl Widen<'_, '_> {
             lanes * pairs(p).map_or(self.out.of[p].0, |p| p.from) / 128
                 * if matches!(r.kind, Kind::Best(_)) { 3 } else { 1 }
         };
-        let live = self.reductions.iter().map(held).sum::<u32>() + lanes * most / 128;
+        let twos = self.deps.accesses.iter().any(|a| a.half.is_some());
+        let live = (self.reductions.iter().map(held).sum::<u32>() + lanes * most / 128) << twos as u32;
         if live > if self.vectors == Vectors::Sse2 { 16 } else { 32 } {
             return Err("more vectors than registers");
         }
         let (vector, scalar) = self.costs(lanes)?;
-        if 10 * vector > 8 * scalar * lanes {
-            return Err("no fewer instructions");
-        }
         let twice = least == most && 2 * lanes <= MAX_LANES && vector <= INTERLEAVED;
         self.out.lanes = if twice { 2 * lanes } else { lanes };
         self.out.costs = (if twice { 2 * vector - TURN } else { vector }, scalar);
+        // One vector of two for each turn is no gain, two may be.
+        let (n, vector) = if twos { (self.out.lanes, self.out.costs.0) } else { (lanes, vector) };
+        if 10 * vector > 8 * scalar * n {
+            return Err("no fewer instructions");
+        }
         Ok(())
+    }
+
+    /// The load of one element of two that a value is in the same lanes.
+    fn one_of_two(&self, mut v: Value) -> Option<&Access> {
+        let of = &self.out.of;
+        while let Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, a) | Inst::Copy(a) = *self.st.f.inst(v)
+            && of.get(&a).is_some_and(|h| of.get(&v) == Some(h))
+        {
+            v = a;
+        }
+        self.deps.accesses.iter().find(|a| a.inst == v && !a.store && a.half.is_some())
     }
 
     /// The instructions of a turn of the vector loop, and those of a turn
@@ -894,10 +913,24 @@ impl Widen<'_, '_> {
         let sse = self.vectors == Vectors::Sse2;
         let (mut vector, mut scalar) = (TURN, 2);
         let parts = |bits: u32| lanes * bits / 128;
+        // The elements of two read alone, not extended where they are.
+        let alone = RefCell::new(vec![]);
         // From the lanes a value is held in to those it is read in.
         let read = |v: Value, bits: u32, mask: bool| -> u32 {
             let Some(&(from, held)) = self.out.of.get(&v) else { return 0 };
             let mut n = 0;
+            if let Some(a) = self.one_of_two(v)
+                && bits <= from
+                && !alone.borrow().contains(&a.inst)
+            {
+                alone.borrow_mut().push(a.inst);
+                n += parts(from)
+                    * match (sse, a.bytes, a.before() > 0) {
+                        (true, 1, _) | (true, 2, true) => 3,
+                        (true, 2, false) => 5,
+                        _ => 1,
+                    };
+            }
             let mut w = from;
             while w > bits {
                 w /= 2;
@@ -920,11 +953,18 @@ impl Widen<'_, '_> {
             vector += parts(p.from) * (1 + each) + more;
             scalar += 1 + 2 * p.b.is_some() as u32;
         }
+        // What it takes to read or to write one element of two, for each
+        // vector of them.
+        let two = |v: Value| match self.deps.access(v) {
+            Access { half: None, .. } => 1,
+            Access { store: true, .. } => 2,
+            Access { half: Some(half), .. } => 1 + half.other.is_none() as u32,
+        };
         for &v in &self.st.s.body {
             let inst = f.inst(v);
             if let Inst::Store(x, ..) = *inst {
                 let bits = f.value_type(x).bits();
-                vector += parts(bits) + read(x, bits, false);
+                vector += two(v) * parts(bits) + read(x, bits, false);
                 scalar += 1;
                 continue;
             }
@@ -943,7 +983,7 @@ impl Widen<'_, '_> {
                     };
                     (each, args(&whole.args()), 3)
                 }
-                Inst::Load(..) => (1, 0, 1),
+                Inst::Load(..) => (two(v), 0, 1),
                 Inst::Icmp(_, a, b) => {
                     let c = self.out.compared[&v];
                     let unsigned = matches!(c, ICond::Ult | ICond::Ule | ICond::Ugt | ICond::Uge);
@@ -977,6 +1017,7 @@ impl Widen<'_, '_> {
                 Inst::Unary(op, a) => (1 + (op == UnOp::Not) as u32, args(&[a]), 1),
                 Inst::Fma(_, a, b, c) => (1 + sse as u32, args(&[a, b, c]), 2),
                 Inst::Cast(CastOp::SIToF, a) => (1, args(&[a]), 1),
+                Inst::Cast(..) | Inst::Copy(_) if self.one_of_two(v).is_some() => (0, 0, 0),
                 Inst::Cast(_, a) | Inst::Copy(a) => (0, args(&[a]), 0),
                 Inst::Select(c, a, b) => (3, args(&[a, b]) + read(c, bits, true), 1),
                 Inst::Phi(_) => {

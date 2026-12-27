@@ -6,6 +6,7 @@
 
 use ryvex_ir::*;
 use ryvex_opt::vectorize::run_why;
+use std::fmt::Write;
 
 const FUEL: u64 = 10_000_000;
 
@@ -136,25 +137,30 @@ const EACH: [Vectors; 2] = [Vectors::Sse2, Vectors::Neon];
 
 /// Checks that the loop is computed on `lanes` lanes, and what it computes.
 fn check(text: &str, lanes: u32) {
-    let whole = format!("{text}{MAIN}");
-    let before = parsed(&whole);
+    let apart = [-20, -9, -8, -7, -1, 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 20].map(|off| off * 8);
+    check_at(&format!("{text}{MAIN}"), [lanes; 2], &apart);
+}
+
+/// The same for a program with its `main`, with the bytes between what is
+/// written and what is read, for the lanes of each target.
+fn check_at(whole: &str, lanes: [u32; 2], apart: &[i64]) {
+    let before = parsed(whole);
     let run = |m: &Module| -> Vec<(u64, i64, i64)> {
         let mut out = vec![];
-        for off in [-20, -9, -8, -7, -1, 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 20] {
+        for &off in apart {
             for n in 0..=40u64 {
-                let args = [n, (off * 8) as u64];
-                let r = interp::run(m, "main", &args, FUEL).unwrap_or_else(|e| panic!("{e}\n{m}"));
-                out.push((n, off * 8, r.code));
+                let r = interp::run(m, "main", &[n, off as u64], FUEL).unwrap_or_else(|e| panic!("{e}\n{m}"));
+                out.push((n, off, r.code));
             }
         }
         out
     };
     let want = run(&before);
-    for vectors in EACH {
+    for (vectors, lanes) in EACH.into_iter().zip(lanes) {
         let mut after = before.clone();
         let mut said = vec![];
         run_why(&mut after.functions[0], vectors, &mut |_, r| said.push(r));
-        assert_eq!(said, [Ok(lanes)], "{vectors:?}\n{text}");
+        assert_eq!(said, [Ok(lanes)], "{vectors:?}\n{whole}");
         verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
         for (want, got) in want.iter().zip(run(&after)) {
             assert_eq!(*want, got, "{vectors:?} (turns, bytes apart, result)\n{after}");
@@ -308,6 +314,204 @@ fn a_store_close_after_a_load_going_down() {
     }
     for distance in [-9, -8, 0, 1, 7, 8, 9] {
         check(&along(distance), 8);
+    }
+}
+
+/// A loop whose turn makes `ops`: `x = load a k o` or `store x d k o`, at the
+/// element `k * i + o` of an array, or any instruction, whose values are
+/// named.
+fn by_two(ty: &str, shift: u32, ops: &[&str]) -> String {
+    let mut body = String::new();
+    let mut names: Vec<(String, u32)> = vec![];
+    for (i, op) in ops.iter().enumerate() {
+        let mut next = 40 + 10 * i as u32;
+        let words: Vec<&str> = op.split(' ').collect();
+        let rename = |text: &str| {
+            let of = |w: &str| match names.iter().rev().find(|n| n.0 == w.trim_end_matches(',')) {
+                Some(n) => format!("v{}{}", n.1, if w.ends_with(',') { "," } else { "" }),
+                None => w.into(),
+            };
+            text.split(' ').map(of).collect::<Vec<_>>().join(" ")
+        };
+        let mut address = |array: &str, k: &str, o: &str| {
+            let base = match array {
+                "d" => 6,
+                "a" => 7,
+                _ => 8,
+            };
+            let _ = write!(
+                body,
+                "  v{next}:i64 = iconst {k}
+  v{}:i64 = mul v10, v{next}
+  v{}:i64 = iconst {o}
+  v{}:i64 = add v{}, v{}
+  v{}:i64 = shl v{}, v20
+  v{}:i64 = add v{base}, v{}
+  v{}:ptr = bitcast v{}\n",
+                next + 1,
+                next + 2,
+                next + 3,
+                next + 1,
+                next + 2,
+                next + 4,
+                next + 3,
+                next + 5,
+                next + 4,
+                next + 6,
+                next + 5
+            );
+            next += 7;
+            next - 1
+        };
+        match words[..] {
+            [name, "=", "load", array, k, o] => {
+                let p = address(array, k, o);
+                let _ = writeln!(body, "  v{next}:{ty} = load v{p}");
+                names.push((name.into(), next));
+            }
+            ["store", x, array, k, o] => {
+                let x = rename(x);
+                let p = address(array, k, o);
+                let _ = writeln!(body, "  store {x}, v{p}");
+            }
+            _ => {
+                let (name, rest) = op.split_once(" = ").expect("a value");
+                let (name, t) = name.split_once(':').unwrap_or((name, ty));
+                let _ = writeln!(body, "  v{next}:{t} = {}", rename(rest));
+                names.push((name.into(), next));
+            }
+        }
+    }
+    a_loop(&format!("  v20:i64 = iconst {shift}\n  v19:i32 = iconst 1"), "", &body, "  ret v4")
+}
+
+/// [`check_at`], in arrays where the turns pass over two elements, with what
+/// is written from 24 elements before what is read to 24 after it.
+fn check_two(ty: &str, ops: &[&str], lanes: [u32; 2]) {
+    let shift = match ty {
+        "i8" => 0,
+        "i16" => 1,
+        "i32" | "f32" => 2,
+        _ => 3,
+    };
+    let main = MAIN.replace(" 1024", " 4096").replace("iconst 400", "iconst 1344");
+    let apart: Vec<i64> =
+        [-33, -32, -17, -16, -3, -2, -1, 0, 1, 2, 3, 15, 16, 31, 32, 64].iter().map(|k| k << shift).collect();
+    check_at(&format!("{}{main}", by_two(ty, shift, ops)), lanes, &apart);
+}
+
+/// Every other element, or both in turn: the loads.
+#[test]
+fn one_element_of_two_read() {
+    let types = [("i8", [16; 2]), ("i16", [16; 2]), ("i32", [8; 2]), ("f32", [8; 2])];
+    for (ty, lanes) in types {
+        for first in ["0", "1", "-1"] {
+            check_two(ty, &[&format!("x = load a 2 {first}"), "store x d 1 0"], lanes);
+        }
+    }
+    // Down, and towards one another.
+    for (ty, lanes) in types {
+        check_two(ty, &["x = load a -2 80", "store x d -1 40"], lanes);
+        check_two(ty, &["x = load a -2 81", "store x d 1 0"], lanes);
+    }
+    let both = ["x = load a 2 0", "y = load a 2 1"];
+    let of = |more: &[&'static str]| [&both[..], more].concat();
+    for (ty, lanes) in [("i8", [16; 2]), ("i16", [8, 16]), ("i32", [8; 2])] {
+        check_two(ty, &of(&["z = sub x, y", "store z d 1 0"]), lanes);
+        // Written apart.
+        check_two(ty, &["x = load a 2 0", "store x d 1 0", "y = load a 2 1", "store y b 1 0"], lanes);
+    }
+    check_two("i64", &of(&["z = xor x, y", "store z d 1 0"]), [4; 2]);
+    check_two("f64", &of(&["z = fsub y, x", "store z d 1 0"]), [4; 2]);
+    // Extended where they are.
+    for (ty, ext) in [("i8", "zext"), ("i8", "sext"), ("i16", "zext"), ("i16", "sext")] {
+        let ops =
+            [&format!("p:i32 = {ext} x")[..], &format!("q:i32 = {ext} y"), "r:i32 = add p, q", "s:i32 = ashr r, v19"];
+        let ops: Vec<&str> = both.iter().copied().chain(ops).chain(["z = trunc s", "store z d 1 0"]).collect();
+        // The mean of two words is one operation of NEON.
+        let lanes = match (ty, ext) {
+            ("i8", _) => [16; 2],
+            (_, "zext") => [8, 16],
+            _ => [8; 2],
+        };
+        check_two(ty, &ops, lanes);
+    }
+    // Three elements: the middle one is one of two on each side.
+    check_two("i8", &of(&["t = load a 2 2", "u = xor x, t", "z = sub u, y", "store z d 1 0"]), [16; 2]);
+}
+
+/// Both elements of two written together, the first waiting for the second.
+#[test]
+fn both_elements_of_two_written() {
+    for (ty, lanes) in [("i8", 16), ("i16", 16), ("i32", 8), ("f32", 8)] {
+        // What the second stores is read after the first.
+        check_two(ty, &["x = load a 1 0", "store x d 2 0", "y = load a 1 40", "store y d 2 1"], [lanes; 2]);
+        // The high one first, and exchanged.
+        let sse2 = if ty == "i16" { 8 } else { lanes };
+        check_two(ty, &["x = load a 2 0", "store x d 2 1", "y = load a 2 1", "store y d 2 0"], [sse2, lanes]);
+        check_two(ty, &["x = load a 1 0", "store x d 2 2", "store x d 2 1"], [lanes; 2]);
+        // Down.
+        check_two(ty, &["x = load a -1 40", "store x d -2 80", "store x d -2 81"], [lanes; 2]);
+    }
+    check_two("i8", &["x = load a 2 0", "y = load a 2 1", "z = add x, y", "store z d 2 0", "store y d 2 1"], [16; 2]);
+    check_two(
+        "f64",
+        &[
+            "x = load a 2 0",
+            "y = load a 2 1",
+            "z = fadd x, y",
+            "w = fsub x, y",
+            "u = fmul z, w",
+            "store z d 2 0",
+            "store u d 2 1",
+        ],
+        [2; 2],
+    );
+    // In place, each written before the other is read.
+    check_two(
+        "i16",
+        &["x = load d 2 0", "z = add x, x", "store z d 2 0", "y = load d 2 1", "w = sub y, x", "store w d 2 1"],
+        [8; 2],
+    );
+}
+
+#[test]
+fn one_element_of_two_written() {
+    let refuse = |ops: &[&str], why: &str| refused(&by_two("i32", 2, ops), why);
+    refuse(&["x = load a 1 0", "store x d 2 0"], "a store of one element of two");
+    refuse(&["x = load a 1 0", "store x d 2 0", "store x d 2 0", "store x d 2 1"], "a store of one element of two");
+    refuse(&["x = load a 3 0", "store x d 1 0"], "an access that does not go from an element to the next");
+    refuse(&["x = load a 2 0", "store x d -2 0", "store x d 2 1"], "a store of one element of two");
+    // The second is read once the first is written, where it is.
+    let close = "a turn reads or writes what a turn close to it writes";
+    refuse(&["x = load a 1 0", "store x d 2 0", "y = load d 2 0", "store y d 2 1"], close);
+    // What a turn writes, a turn after it reads.
+    refuse(&["x = load d 2 0", "store x d 2 2", "store x d 2 3"], close);
+    refuse(&["x = load d 2 1", "store x d 2 6", "store x d 2 7"], close);
+}
+
+/// `for (i = 0; i < n; i += 2)`, `n` odd or not: the counters of 8 bits go
+/// past the end of their type.
+#[test]
+fn counters_that_grow_by_two() {
+    let body = "  v20:i64 = add v7, v13
+  v21:ptr = bitcast v20
+  v22:i8 = load v21
+  v23:i8 = load v21+1
+  v24:i64 = add v6, v13
+  v25:ptr = bitcast v24
+  store v23, v25
+  store v22, v25+1
+  v40:i64 = add v13, v18";
+    let text = a_loop("  v18:i64 = iconst 2", "  v13:i64 = phi [b0: v4], [b1: v40]", body, "  ret v4");
+    let main = MAIN.replace(" 1024", " 4096").replace("iconst 400", "iconst 1344");
+    let apart = [-64, -3, -2, 0, 1, 2, 3, 31, 32, 64];
+    for (c, first) in [("slt", 0), ("sle", 0), ("ult", 0), ("ule", 1), ("sle", 3)] {
+        let whole = text
+            .replace("v12:i8 = icmp slt v11, v3", &format!("v12:i8 = icmp {c} v40, v3"))
+            .replace("v9:i8 = icmp sgt v3, v4", &format!("v16:i64 = iconst {first}\n  v9:i8 = icmp {c} v16, v3"))
+            .replace("v13:i64 = phi [b0: v4]", "v13:i64 = phi [b0: v16]");
+        check_at(&format!("{whole}{main}"), [16; 2], &apart);
     }
 }
 

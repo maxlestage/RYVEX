@@ -7,8 +7,9 @@
 //! - every number of turns from 0 to 40 and some above;
 //! - the elements written 20 before to 20 after those read;
 //! - loops that go up or down, elements read from the other end;
-//! - arrays that start at the first byte of a page and end at the last one
-//!   of a page, the pages around not being accessible.
+//! - arrays of which a turn reads or writes two elements, or one of two;
+//! - arrays whose first element read or written is the first of a page, and
+//!   the last one the last of a page, the pages around not being accessible.
 //!
 //! The programs run on this machine and, under QEMU, on AArch64, when its
 //! C library is under `/usr` or `$RYVEX_CROSS_ROOT/usr`.
@@ -76,7 +77,7 @@ const HEAD: &str = r#"
 typedef uint8_t u8; typedef int8_t i8; typedef uint16_t u16; typedef int16_t i16;
 typedef uint32_t u32; typedef int32_t i32; typedef uint64_t u64; typedef int64_t i64;
 #define PAGE 65536
-#define ROOM 1024
+#define ROOM 2048
 
 static u64 state;
 static u64 draw(void) {
@@ -120,6 +121,9 @@ struct test {
     /* The least number of turns, whether `d` and `a` may be the same
        memory, and whether the elements before and after are read. */
     int least, same, around;
+    /* The elements of each array that a turn passes over, and those that no
+       turn touches at its start and at its end. */
+    struct { int each, before, after; } d, a, b;
 };
 "#;
 
@@ -147,29 +151,29 @@ int main(void) {
                 char *a = room + 32 * 8, *d = x->same ? a + off * x->ds : other + 64 * 8;
                 char *b = x->same && calls % 3 == 0 ? a + (off + 7) * x->bs : other + 64 * 8;
                 if (!x->same && calls % 3 == 0) b = d + 60 * 8;
-                if (x->bf != x->af || x->bs != x->as || !x->same) b = other + 130 * 8;
+                if (x->bf != x->af || x->bs != x->as || !x->same) b = other + 260 * 8;
                 fill(room, x->as, x->af, ROOM / x->as);
-                if (!x->same) fill(d - 32, x->ds, x->df, 32 / x->ds + 48);
-                if (b >= other && b < other + sizeof other) fill(b - 32, x->bs, x->bf, 32 / x->bs + 48);
+                if (!x->same) fill(d - 32, x->ds, x->df, 32 / x->ds + 96);
+                if (b >= other && b < other + sizeof other) fill(b - 32, x->bs, x->bf, 32 / x->bs + 96);
                 see(x->run(d, a, b, n, ks[calls++ % 10]));
                 look(room, x->as, x->af, ROOM / x->as);
-                look(b, x->bs, x->bf, 48);
-                if (!x->same) look(d, x->ds, x->df, 48);
+                look(b, x->bs, x->bf, 96);
+                if (!x->same) look(d, x->ds, x->df, 96);
             }
         /* The ends of the pages. */
         for (int i = 0; !x->around && i < 41 + 8; i++)
             for (int end = 0; end < 8; end++) {
                 long n = i < 41 ? i : more[i - 41];
                 if (n < x->least) continue;
-                char *d = end & 1 ? pd + PAGE - n * x->ds : pd;
-                char *a = end & 2 ? pa + PAGE - n * x->as : pa;
-                char *b = end & 4 ? pb + PAGE - n * x->bs : pb;
-                fill(d, x->ds, x->df, n);
-                fill(a, x->as, x->af, n);
-                fill(b, x->bs, x->bf, n);
+#define AT(v, size, end) (end ? p##v + PAGE - (n * x->v.each - x->v.after) * size : p##v - x->v.before * size)
+#define ALL(f, v, size, floats) f(v + x->v.before * size, size, floats, n * x->v.each - x->v.after - x->v.before)
+                char *d = AT(d, x->ds, end & 1), *a = AT(a, x->as, end & 2), *b = AT(b, x->bs, end & 4);
+                ALL(fill, d, x->ds, x->df);
+                ALL(fill, a, x->as, x->af);
+                ALL(fill, b, x->bs, x->bf);
                 see(x->run(d, a, b, n, ks[calls++ % 10]));
-                look(d, x->ds, x->df, n);
-                look(b, x->bs, x->bf, n);
+                ALL(look, d, x->ds, x->df);
+                ALL(look, b, x->bs, x->bf);
             }
         printf("%d %016llx\n", t, (unsigned long long)hash);
     }
@@ -188,10 +192,22 @@ struct Gen {
     around: bool,
     /// Whether the elements are written by index, not by pointers.
     index: bool,
+    /// Whether the counter is that of the elements passed over by two.
+    by_two: bool,
+    /// The arrays `d`, `a` and `b`, of which a turn passes over two elements,
+    /// and which of the two are touched.
+    two: [Option<[bool; 2]>; 3],
 }
+
+const NAMES: [char; 3] = ['d', 'a', 'b'];
 
 impl Gen {
     fn element(&mut self, name: char) -> String {
+        let array = NAMES.iter().position(|&n| n == name).expect("an array");
+        if self.two[array].is_some() {
+            let high = self.rng.one_in(2);
+            return self.one_of_two(array, high);
+        }
         if !self.index {
             return format!("*{name}");
         }
@@ -204,6 +220,44 @@ impl Gen {
             return format!("{name}[(long)i + {k}]");
         }
         format!("{name}[i]")
+    }
+
+    /// One of the two elements of the turn.
+    fn one_of_two(&mut self, array: usize, high: bool) -> String {
+        let name = NAMES[array];
+        self.two[array].as_mut().expect("two elements")[high as usize] = true;
+        let k = high as i32;
+        if !self.index {
+            return format!("{name}[{k}]");
+        }
+        if self.by_two {
+            return format!("{name}[i + {k}]");
+        }
+        if self.rng.one_in(8) {
+            return format!("{name}[2 * (n - 1 - (long)i) + {k}]");
+        }
+        if self.around && self.rng.one_in(3) {
+            let k = self.rng.below(5) as i32 - 2;
+            return format!("{name}[2 * (long)i + {k}]");
+        }
+        // Computed in the type of the counter, or not.
+        if self.rng.one_in(3) { format!("{name}[2 * (long)i + {k}]") } else { format!("{name}[2 * i + {k}]") }
+    }
+
+    /// How a turn writes an array: both elements of two most of the time.
+    fn write(&mut self, body: &mut String, array: usize, x: String) {
+        let name = NAMES[array];
+        if self.two[array].is_none() || self.rng.one_in(10) {
+            let to = self.element(name);
+            let _ = writeln!(body, "        {to} = {x};");
+            return;
+        }
+        let t = [self.d, self.a, self.b][array];
+        let high = self.rng.one_in(3);
+        let to = self.one_of_two(array, high);
+        let _ = writeln!(body, "        {to} = {x};");
+        let (to, y) = (self.one_of_two(array, !high), self.value(t));
+        let _ = writeln!(body, "        {to} = {y};");
     }
 
     /// A number of the loop.
@@ -296,9 +350,12 @@ impl Gen {
         // Mostly elements of one size.
         self.a = if self.rng.one_in(3) { any(&mut self.rng) } else { self.d };
         self.b = if self.rng.one_in(3) { any(&mut self.rng) } else { self.a };
-        let style = self.rng.below(17);
-        self.index = !(4..=6).contains(&style) && style < 15;
-        self.around = self.index && self.rng.one_in(5);
+        let style = self.rng.below(20);
+        self.index = !(4..=6).contains(&style) && !(15..=16).contains(&style);
+        self.by_two = style > 16;
+        self.around = self.index && !self.by_two && self.rng.one_in(5);
+        let two = self.by_two || self.rng.one_in(2);
+        self.two = std::array::from_fn(|_| (self.by_two || two && self.rng.one_in(2)).then_some([false; 2]));
         let (d, a, b) = (self.d, self.a, self.b);
         let mut body = String::new();
         let mut before = String::new();
@@ -338,29 +395,32 @@ impl Gen {
             }
         }
         if !reduction || self.rng.one_in(3) {
-            let to = self.element('d');
             if self.rng.one_in(5) {
                 let (c, x, y) = (self.condition(1), self.value(d), self.value(d));
-                let _ = writeln!(body, "        {} x = {x};\n        if ({c}) x = {y};\n        {to} = x;", d.0);
+                let _ = writeln!(body, "        {} x = {x};\n        if ({c}) x = {y};", d.0);
+                self.write(&mut body, 0, "x".into());
             } else {
                 let x = self.value(d);
-                let _ = writeln!(body, "        {to} = {x};");
+                self.write(&mut body, 0, x);
             }
             if self.rng.one_in(4) {
-                let array = self.rng.pick(&['b', 'd']);
-                let (to, x) = (self.element(array), self.value(if array == 'b' { b } else { d }));
-                let _ = writeln!(body, "        {to} = {x};");
+                let array = self.rng.pick(&[2, 0]);
+                let x = self.value(if array == 2 { b } else { d });
+                self.write(&mut body, array, x);
             }
         }
         let mut least = 0;
+        let each = self.two.map(|t| 1 + t.is_some() as u32);
+        let [de, ae, be] = each;
+        let step = |sign: &str, end: &str| format!("d {sign}= {de}{end} a {sign}= {ae}{end} b {sign}= {be}");
         let head = match style {
             0 => "for (int i = 0; i < (int)n; i++)".into(),
             1 => "for (u32 i = 0; i < (u32)n; i++)".into(),
             2 => "for (size_t i = 0; i != (size_t)n; i++)".into(),
             3 => format!("for ({0} i = 0; i < ({0})n; i++)", self.rng.pick(&["u16", "u8", "i16", "i8", "u64"])),
             4 => "while (n--)".into(),
-            5 => "for (; d != end; d++, a++, b++)".into(),
-            6 => "for (; d < end; d++, a++, b++)".into(),
+            5 => format!("for (; d != end; {})", step("+", ",")),
+            6 => format!("for (; d < end; {})", step("+", ",")),
             7 => {
                 least = 1;
                 before += "    long i = 0;\n";
@@ -381,24 +441,28 @@ impl Gen {
             13 => format!("for ({} i = n; i-- > 0;)", self.rng.pick(&["i32", "u32", "size_t", "i16"])),
             14 => "for (int i = (int)n - 1; i != -1; i--)".into(),
             15 => {
-                before += "    d += n; a += n; b += n;\n";
+                let _ = writeln!(before, "    d += {de} * n; a += {ae} * n; b += {be} * n;");
                 "for (u32 m = n; m; m--)".into()
             }
             16 => {
                 least = 1;
-                before += "    d += n; a += n; b += n; u32 m = n;\n";
+                let _ = writeln!(before, "    d += {de} * n; a += {ae} * n; b += {be} * n; u32 m = n;");
                 "do".into()
             }
+            // Two elements at a time, the last of which may be past the end.
+            17 => format!("for ({0} i = 0; i < 2 * ({0})n; i += 2)", self.rng.pick(&["int", "u32", "size_t", "long"])),
+            18 => format!("for ({0} i = 0; i < 2 * ({0})n - 1; i += 2)", self.rng.pick(&["int", "long", "i16"])),
+            19 => format!("for ({0} i = 2 * ({0})n - 2; i >= 0; i -= 2)", self.rng.pick(&["int", "long"])),
             _ => "for (long i = 0; i < n; i++)".into(),
         };
         if style == 5 || style == 6 {
-            let _ = writeln!(before, "    {} *end = d + n;", d.0);
+            let _ = writeln!(before, "    {} *end = d + {de} * n;", d.0);
         }
         if style == 4 {
-            body += "        d++; a++; b++;\n";
+            let _ = writeln!(body, "        {};", step("+", ";"));
         }
-        if style > 14 {
-            body = format!("        d--; a--; b--;\n{body}");
+        if style == 15 || style == 16 {
+            body = format!("        {};\n{body}", step("-", ";"));
         }
         let tail = match style {
             7 => " while (++i < n);",
@@ -412,9 +476,21 @@ impl Gen {
         );
         // Not two types for the same memory.
         let same = (d == a) as u32;
+        let touched = self.two.map(|t| match t {
+            // An array of which nothing is touched too.
+            Some([low, high]) => format!("{{ 2, {}, {} }}", !low as u32, !high as u32),
+            None => "{ 1, 0, 0 }".into(),
+        });
         let entry = format!(
-            "    {{ f{n}, {}, {}, {}, {}, {}, {}, {least}, {same}, {} }},\n",
-            d.1, a.1, b.1, d.2 as u32, a.2 as u32, b.2 as u32, self.around as u32
+            "    {{ f{n}, {}, {}, {}, {}, {}, {}, {least}, {same}, {}, {} }},\n",
+            d.1,
+            a.1,
+            b.1,
+            d.2 as u32,
+            a.2 as u32,
+            b.2 as u32,
+            self.around as u32,
+            touched.join(", ")
         );
         (text, entry)
     }
@@ -422,8 +498,16 @@ impl Gen {
 
 /// The program of a seed.
 fn program(seed: u64) -> String {
-    let mut g =
-        Gen { rng: Rng(seed.wrapping_mul(1_000_003)), d: INTS[0], a: INTS[0], b: INTS[0], around: false, index: true };
+    let mut g = Gen {
+        rng: Rng(seed.wrapping_mul(1_000_003)),
+        d: INTS[0],
+        a: INTS[0],
+        b: INTS[0],
+        around: false,
+        index: true,
+        by_two: false,
+        two: [None; 3],
+    };
     let count = 24;
     let (mut text, mut table) = (String::from(HEAD), String::new());
     for n in 0..count {
