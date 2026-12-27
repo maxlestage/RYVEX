@@ -554,6 +554,12 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         for x in ryvex_codegen::fma::vector_negations(f, &data.insts, &p.uses, false) {
             l.fused[x.index()] = true;
         }
+        // A choice on the lanes of vectors: `bsl`, or `smin` and the like
+        // for the comparison and the choice by it.
+        let taken = |c| Some(l.least_or_greatest(c).is_some());
+        for (_, made) in ryvex_codegen::blend::left_out(f, &data.insts, &p.uses, &taken) {
+            made.iter().for_each(|m| l.fused[m.index()] = true);
+        }
         // A product of integers that only an addition or a subtraction of
         // the block reads: `madd`, `msub`.
         for &v in &data.insts {

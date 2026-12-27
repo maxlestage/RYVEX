@@ -793,6 +793,13 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 }
             }
         }
+        // The least or the greatest of the integers of two vectors, one
+        // instruction for a comparison and the choice by it (see
+        // [`Lower::least_or_greatest`]).
+        let taken = |c| l.least_or_greatest(c).map(|_| true);
+        for (_, made) in ryvex_codegen::blend::left_out(f, &data.insts, &p.uses, &taken) {
+            made.iter().for_each(|m| l.fused[m.index()] = true);
+        }
         // A negation of a float read once, by a multiplication-addition of
         // the block: `vfnmadd`, `vfmsub` or `vfnmsub` negate it; so is one
         // of a vector of floats (its sign bits flipped).

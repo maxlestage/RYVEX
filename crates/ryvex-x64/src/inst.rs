@@ -220,6 +220,11 @@ impl Sse {
     pub const PSRLQ: Sse = Sse::of(0x66, 0xd3);
     pub const PSRAW: Sse = Sse::of(0x66, 0xe1);
     pub const PSRAD: Sse = Sse::of(0x66, 0xe2);
+    /// The words of `dst` then those of `src` as bytes, unsigned (0 to 255
+    /// kept, the others brought to the nearest); the doublewords as words,
+    /// signed.
+    pub const PACKUSWB: Sse = Sse::of(0x66, 0x67);
+    pub const PACKSSDW: Sse = Sse::of(0x66, 0x6b);
     pub const PUNPCKLBW: Sse = Sse::of(0x66, 0x60);
     pub const PUNPCKLWD: Sse = Sse::of(0x66, 0x61);
     pub const PUNPCKLDQ: Sse = Sse::of(0x66, 0x62);
@@ -4069,6 +4074,8 @@ mod tests {
         assert_eq!(sse(Sse::PMINUD, x(1), x(2), None), [0x66, 0x0f, 0x38, 0x3b, 0xca]);
         assert_eq!(sse(Sse::PMAXSB, x(3), x(4), None), [0x66, 0x0f, 0x38, 0x3c, 0xdc]);
         assert_eq!(sse(Sse::PMINUB, x(5), x(6), None), [0x66, 0x0f, 0xda, 0xee]);
+        assert_eq!(sse(Sse::PACKUSWB, x(5), x(6), None), [0x66, 0x0f, 0x67, 0xee]);
+        assert_eq!(sse(Sse::PACKSSDW, x(5), x(6), None), [0x66, 0x0f, 0x6b, 0xee]);
         // pblendw xmm1, xmm9, 0xcc / blendps xmm2, xmm3, 5
         assert_eq!(sse(Sse::PBLENDW, x(1), x(9), Some(0xcc)), [0x66, 0x41, 0x0f, 0x3a, 0x0e, 0xc9, 0xcc]);
         assert_eq!(sse(Sse::BLENDPS, x(2), x(3), Some(5)), [0x66, 0x0f, 0x3a, 0x0c, 0xd3, 0x05]);

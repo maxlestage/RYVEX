@@ -1,0 +1,183 @@
+//! The choices made on each lane of vectors, as the vectorizer writes them:
+//! `b ^ (mask & (a ^ b))` is `a` where the mask is ones and `b` where it is
+//! zeros. A backend that has an instruction for it, or for the least or the
+//! greatest of two integers, uses that one in place of the four.
+
+use ryvex_ir::{BinOp, Function, ICond, Inst, Lane, Value};
+
+/// `mask ? a : b` on each bit, in the instruction found, and what it is made
+/// of: the exclusive or, then the `and`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blend {
+    pub mask: Value,
+    pub a: Value,
+    pub b: Value,
+    pub made: [Value; 2],
+}
+
+/// The least or the greatest of the integers of two vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinMax {
+    pub lane: Lane,
+    pub greatest: bool,
+    pub signed: bool,
+    pub a: Value,
+    pub b: Value,
+}
+
+/// The choice that an instruction makes, when it is one.
+pub fn blend(f: &Function, v: Value) -> Option<Blend> {
+    let Inst::VBin(BinOp::Xor, x, y) = *f.inst(v) else { return None };
+    let of = |b: Value, and: Value| {
+        let Inst::VBin(BinOp::And, p, q) = *f.inst(and) else { return None };
+        let with = |mask: Value, xor: Value| {
+            let Inst::VBin(BinOp::Xor, c, d) = *f.inst(xor) else { return None };
+            let a = if d == b {
+                c
+            } else if c == b {
+                d
+            } else {
+                return None;
+            };
+            Some(Blend { mask, a, b, made: [xor, and] })
+        };
+        with(p, q).or_else(|| with(q, p))
+    };
+    of(x, y).or_else(|| of(y, x))
+}
+
+/// The least or the greatest that a choice is, by the comparison that is
+/// its mask.
+pub fn min_max(f: &Function, c: Blend) -> Option<MinMax> {
+    let Inst::VIcmp(cond, x, y) = *f.inst(c.mask) else { return None };
+    let lane = f.ty(x)?.lane()?;
+    // `cond(a, b) ? a : b`.
+    let cond = match (x, y) {
+        _ if (x, y) == (c.a, c.b) => cond,
+        _ if (x, y) == (c.b, c.a) => cond.swap(),
+        _ => return None,
+    };
+    let (greatest, signed) = match cond {
+        ICond::Slt | ICond::Sle => (false, true),
+        ICond::Sgt | ICond::Sge => (true, true),
+        ICond::Ult | ICond::Ule => (false, false),
+        ICond::Ugt | ICond::Uge => (true, false),
+        ICond::Eq | ICond::Ne => return None,
+    };
+    Some(MinMax { lane, greatest, signed, a: c.a, b: c.b })
+}
+
+/// The instructions of a block that a choice which `taken` says the
+/// backend makes whole leaves out: read only there, and made in the block.
+/// `taken` says whether the comparison is left out too.
+pub fn left_out(
+    f: &Function,
+    insts: &[Value],
+    uses: &[u32],
+    taken: &dyn Fn(Blend) -> Option<bool>,
+) -> Vec<(Value, Vec<Value>)> {
+    let mut out = vec![];
+    for &v in insts {
+        let once = |x: Value| uses[x.index()] == 1 && insts.contains(&x);
+        if let Some(c) = blend(f, v)
+            && c.made.iter().all(|&m| once(m))
+            && let Some(compared) = taken(c)
+        {
+            let mut made = c.made.to_vec();
+            if compared && once(c.mask) {
+                made.push(c.mask);
+            }
+            out.push((v, made));
+        }
+    }
+    out
+}
+
+/// A program that writes the choices between two vectors by each
+/// comparison of integers, in each lane, with the operands of the choice in
+/// both orders, and by a mask that is no comparison: what a test runs and
+/// compares with the interpreter.
+#[doc(hidden)]
+pub fn sample_program() -> String {
+    use std::fmt::Write;
+    // Two vectors of 16 bytes, with the ends of each lane and equal lanes.
+    let a = "\\x00\\x80\\xff\\x7f\\x01\\x00\\x00\\x80\\xff\\xff\\xff\\xff\\x05\\x80\\x7f\\x00";
+    let b = "\\x01\\x7f\\xff\\x80\\x00\\x00\\x00\\x80\\x00\\x00\\x00\\x00\\x05\\x7f\\x80\\xff";
+    let conds = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"];
+    let mut body = String::new();
+    let (mut n, mut at) = (10, 0);
+    for (lane, x, y) in [("i8x16", 2, 3), ("i16x8", 4, 5), ("i32x4", 6, 7), ("i64x2", 8, 9)] {
+        for c in conds.iter().chain(&["none"]) {
+            for (a, b) in [(x, y), (y, x)] {
+                let mask = match *c {
+                    "none" => format!("vor v{x}, v{y}"),
+                    c => format!("vicmp {c} v{x}, v{y}"),
+                };
+                writeln!(body, "  v{n}:{lane} = {mask}").unwrap();
+                writeln!(body, "  v{}:{lane} = vxor v{a}, v{b}", n + 1).unwrap();
+                writeln!(body, "  v{}:{lane} = vand v{n}, v{}", n + 2, n + 1).unwrap();
+                writeln!(body, "  v{}:{lane} = vxor v{b}, v{}", n + 3, n + 2).unwrap();
+                writeln!(body, "  store v{}, v1+{at}", n + 3).unwrap();
+                n += 4;
+                at += 16;
+            }
+        }
+    }
+    let mut text = format!(
+        "data mut @in align 16 = \"{a}{b}\"
+data mut @out align 16 = zeroes {at}
+export fn @main() -> i32 {{
+b0:
+  v0:ptr = addr @in
+  v1:ptr = addr @out
+"
+    );
+    for (k, lane) in ["i8x16", "i16x8", "i32x4", "i64x2"].iter().enumerate() {
+        let v = 2 + 2 * k;
+        writeln!(text, "  v{v}:{lane} = load v0\n  v{}:{lane} = load v0+16", v + 1).unwrap();
+    }
+    text += &body;
+    writeln!(text, "  v{n}:i32 = iconst 1\n  v{}:i64 = iconst {at}", n + 1).unwrap();
+    writeln!(text, "  v{}:i64 = sys write(v{n}, v1, v{})", n + 2, n + 1).unwrap();
+    writeln!(text, "  v{}:i32 = iconst 0\n  ret v{}\n}}", n + 3, n + 3).unwrap();
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn found() {
+        let text = |cond: &str, last: &str| {
+            format!(
+                "export fn @f(i32x4, i32x4) -> i32x4 {{
+b0:
+  v0:i32x4 = param 0
+  v1:i32x4 = param 1
+  v2:i32x4 = vicmp {cond} v0, v1
+  v3:i32x4 = vxor v0, v1
+  v4:i32x4 = vand v2, v3
+  v5:i32x4 = vxor {last}, v4
+  ret v5
+}}
+"
+            )
+        };
+        let of = |cond: &str, last: &str| {
+            let m = ryvex_ir::parse::module(&text(cond, last)).expect("the text");
+            let f = &m.functions[0];
+            let v = f.blocks[0].insts[5];
+            let c = blend(f, v)?;
+            let taken = left_out(f, &f.blocks[0].insts, &f.use_counts(), &|_| Some(true));
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].1.len(), 3);
+            min_max(f, c).map(|m| (m.greatest, m.signed))
+        };
+        assert_eq!(of("slt", "v1"), Some((false, true)));
+        assert_eq!(of("slt", "v0"), Some((true, true)));
+        assert_eq!(of("uge", "v1"), Some((true, false)));
+        assert_eq!(of("ugt", "v0"), Some((false, false)));
+        assert_eq!(of("eq", "v0"), None);
+    }
+}

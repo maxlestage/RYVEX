@@ -4,6 +4,7 @@
 //! [`ryvex_ir::vector::expand`]).
 
 use super::*;
+use ryvex_codegen::blend;
 use ryvex_ir::{Function, Lane};
 
 /// Whether an operation on vectors is lowered as it is.
@@ -50,6 +51,10 @@ const FDIV: u32 = 0x6e20_fc00;
 /// `vd -= vn * vm`.
 const FMLA: u32 = 0x4e20_cc00;
 const FMLS: u32 = 0x4ea0_cc00;
+const SMAX: u32 = 0x4e20_6400;
+const SMIN: u32 = 0x4e20_6c00;
+const UMAX: u32 = 0x6e20_6400;
+const UMIN: u32 = 0x6e20_6c00;
 const FCMEQ: u32 = 0x4e20_e400;
 const FCMGE: u32 = 0x6e20_e400;
 const FCMGT: u32 = 0x6ea0_e400;
@@ -70,6 +75,12 @@ const INS_GENERAL: u32 = 0x4e00_1c00;
 const INS_ELEMENT: u32 = 0x6e00_0400;
 const EXT: u32 = 0x6e00_0000;
 const TBL: u32 = 0x4e00_0000;
+/// `zip1`, `zip2`: the lanes of the low, or the high, halves in turn;
+/// `uzp1`, `uzp2`: every other lane, from the first or the second.
+const ZIP1: u32 = 0x4e00_3800;
+const ZIP2: u32 = 0x4e00_7800;
+const UZP1: u32 = 0x4e00_1800;
+const UZP2: u32 = 0x4e00_5800;
 const BSL: u32 = 0x6e60_1c00;
 
 /// The field `size` (bits 22 and 23) of a lane of integers; for floats,
@@ -96,6 +107,8 @@ enum Plan {
     Dup(usize, u8),
     /// `ext`: the bytes of two operands one after the other, from byte `n`.
     Ext(usize, usize, u8),
+    /// [`ZIP1`] and the others, of two operands.
+    Zip(u32, usize, usize),
     /// `tbl` of the bytes.
     Table,
 }
@@ -119,6 +132,14 @@ fn plan(lane: Lane, picks: &[u8; 16]) -> Plan {
         && picks.iter().enumerate().all(|(i, &p)| p as usize == base + (first - base + i) % n)
     {
         return Plan::Ext(src(picks[0]), src(picks[0]), ((first - base) * lane.bytes() as usize) as u8);
+    }
+    for (word, first, step) in [(ZIP1, 0, 1), (ZIP2, n / 2, 1), (UZP1, 0, 2), (UZP2, 1, 2)] {
+        // The operand and the lane of it that lane `i` is.
+        let at = |i: usize| if step == 1 { (i % 2, first + i / 2) } else { (2 * i / n, first + 2 * i % n) };
+        let (x, y) = (src(picks[0]), src(picks[if step == 1 { 1 } else { n / 2 }]));
+        if (0..n).all(|i| picks[i] as usize == [x, y][at(i).0] * n + at(i).1) {
+            return Plan::Zip(word, x, y);
+        }
     }
     Plan::Table
 }
@@ -241,6 +262,10 @@ impl Lower<'_> {
                     Plan::Copy(s) => self.e(Inst::MovV { dst: d, src: ops[s] }),
                     Plan::Dup(s, k) => self.neon2(DUP_ELEMENT | imm5(lane, k), d, ops[s]),
                     Plan::Ext(x, y, at) => self.neon3(EXT | (at as u32) << 11, d, ops[x], ops[y]),
+                    Plan::Zip(word, x, y) => {
+                        let size = lane.bytes().trailing_zeros() << 22;
+                        self.neon3(word | size, d, ops[x], ops[y])
+                    }
                     Plan::Table => {
                         // The bytes of each lane; those of the second operand
                         // from 16, which `tbl` of the first gives as 0 (and
@@ -313,8 +338,35 @@ impl Lower<'_> {
         }
     }
 
+    /// The instruction that makes a choice whole, when it is the least or
+    /// the greatest of integers of up to 32 bits.
+    pub(super) fn least_or_greatest(&self, c: blend::Blend) -> Option<u32> {
+        let m = blend::min_max(&self.p.func, c)?;
+        if m.lane == Lane::I64 || m.lane.is_float() {
+            return None;
+        }
+        let word = match (m.greatest, m.signed) {
+            (false, true) => SMIN,
+            (true, true) => SMAX,
+            (false, false) => UMIN,
+            (true, false) => UMAX,
+        };
+        Some(word | size(m.lane))
+    }
+
     fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        if let Some(c) = blend::blend(&self.p.func, v)
+            && self.fused[c.made[1].index()]
+        {
+            let (ra, rb, d) = (self.reg(c.a), self.reg(c.b), self.reg(v));
+            if let Some(word) = self.least_or_greatest(c) {
+                return self.neon3(word, d, ra, rb);
+            }
+            let m = self.reg(c.mask);
+            self.e(Inst::MovV { dst: d, src: m });
+            return self.e(Inst::NeonTied { word: BSL, dst: d, src: ra, b: Some(rb) });
+        }
         let (ra, d) = (self.reg(a), self.reg(v));
         let word = match op {
             BinOp::Add => Some(ADD),
@@ -383,5 +435,14 @@ mod tests {
         assert_eq!(plan(Lane::I32, &picks(&[7, 0, 1, 2])), Plan::Ext(1, 0, 12));
         assert_eq!(plan(Lane::I16, &picks(&[2, 3, 4, 5, 6, 7, 0, 1])), Plan::Ext(0, 0, 4));
         assert_eq!(plan(Lane::I32, &picks(&[3, 2, 1, 0])), Plan::Table);
+        assert_eq!(plan(Lane::I32, &picks(&[0, 4, 1, 5])), Plan::Zip(ZIP1, 0, 1));
+        assert_eq!(plan(Lane::F32, &picks(&[6, 2, 7, 3])), Plan::Zip(ZIP2, 1, 0));
+        assert_eq!(plan(Lane::I16, &picks(&[0, 2, 4, 6, 8, 10, 12, 14])), Plan::Zip(UZP1, 0, 1));
+        assert_eq!(plan(Lane::I16, &picks(&[1, 3, 5, 7, 1, 3, 5, 7])), Plan::Zip(UZP2, 0, 0));
+        assert_eq!(plan(Lane::I16, &picks(&[1, 3, 5, 7, 1, 3, 5, 8])), Plan::Table);
+        assert_eq!(
+            plan(Lane::I8, &picks(&[8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15])),
+            Plan::Zip(ZIP2, 0, 0)
+        );
     }
 }

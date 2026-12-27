@@ -135,6 +135,37 @@ fn division_by_constants() {
     check("divconst", &ryvex_codegen::divconst::sample_program());
 }
 
+/// The choices on the lanes of vectors: `pminub`, `pmaxsw` and with SSE4.1
+/// the others for the least and the greatest of integers.
+#[test]
+fn choices_on_vectors() {
+    use ryvex_codegen::cpu::Features;
+    let text = ryvex_codegen::blend::sample_program();
+    check_for("blend", &text, Features::BASELINE);
+    let sse4 = Features::BASELINE.with(Features::SSE4_1);
+    let mut all = vec![sse4];
+    if std::arch::is_x86_feature_detected!("avx2") {
+        all.push(Features::X86_64_V3);
+    }
+    for features in all {
+        check_for("blend", &text, features);
+    }
+    use ryvex_codegen::Backend;
+    let m = parse::module(&text).unwrap();
+    let count = |features, op: &[u8]| {
+        let obj = ryvex_codegen::cpu::with(features, || ryvex_x64::X64.compile(&m)).unwrap();
+        let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+        main.code.windows(op.len()).filter(|w| *w == op).count()
+    };
+    // `pminub`, `pmaxub`, `pminsw`, `pmaxsw`: 2 comparisons of each kind, in
+    // both orders. The registers past the eighth have a prefix before 0f.
+    for op in [0xda, 0xde, 0xea, 0xee] {
+        assert_eq!(count(Features::BASELINE, &[0x0f, op]), 4, "{op:x}");
+    }
+    assert_eq!(count(Features::BASELINE, &[0x0f, 0x38, 0x39]), 0);
+    assert!(count(sse4, &[0x0f, 0x38, 0x39]) >= 4, "pminsd");
+}
+
 /// Slots aligned beyond the stack, in frames that move it.
 #[test]
 fn slots_aligned_beyond_the_stack() {

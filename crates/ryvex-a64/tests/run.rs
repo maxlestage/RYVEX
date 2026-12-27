@@ -140,6 +140,25 @@ fn division_by_constants() {
     check("divconst", &ryvex_codegen::divconst::sample_program());
 }
 
+/// The choices on the lanes of vectors: `smin`, `umax` and the like for
+/// the least and the greatest, `bsl` for the others.
+#[test]
+fn choices_on_vectors() {
+    use ryvex_codegen::Backend;
+    let text = ryvex_codegen::blend::sample_program();
+    check("blend", &text);
+    let obj = ryvex_a64::A64.compile(&parse::module(&text).unwrap()).unwrap();
+    let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+    let words: Vec<u32> = main.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let count = |mask: u32, word: u32| words.iter().filter(|&&w| w & mask == word).count();
+    // Of each of 3 lanes: 8 comparisons of each kind, in both orders.
+    for word in [0x4e20_6400, 0x4e20_6c00, 0x6e20_6400, 0x6e20_6c00] {
+        assert_eq!(count(0xff20_fc00, word), 3 * 4, "{word:08x}");
+    }
+    // The others: the equalities, those of `i64`, and the masks.
+    assert_eq!(count(0xffe0_fc00, 0x6e60_1c00), 3 * 4 + 2 * 10 + 4 * 2);
+}
+
 /// Slots aligned beyond the stack, in frames that move it.
 #[test]
 fn slots_aligned_beyond_the_stack() {

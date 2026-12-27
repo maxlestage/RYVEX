@@ -21,6 +21,7 @@
 //! instructions, in the encoding of VEX of 32 bytes.
 
 use super::*;
+use ryvex_codegen::blend;
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_ir::{FmaOp, Function, Lane};
 
@@ -74,6 +75,9 @@ pub(super) enum Plan {
     Words(usize, u8, u8),
     /// The low (or high) lanes of two operands, interleaved: `punpckl*`.
     Unpack(Sse, usize, usize),
+    /// The low halves of the lanes of two operands, as wide as two lanes
+    /// of the shuffle: `packuswb` or `packssdw` of these halves extended.
+    Pack(Sse, usize, usize),
     /// Each lane in its place, of the first operand or of the second:
     /// `pblendw` or `blendps` (SSE4.1) of the second into the
     /// first where the bits of the immediate are set.
@@ -115,6 +119,15 @@ fn interleaves(picks: &[u8]) -> Option<(bool, usize, usize)> {
         }
     }
     None
+}
+
+/// `[x0, x2, x4, ..., y0, y2, ...]`, every other lane of two operands:
+/// the operands.
+fn evens(picks: &[u8]) -> Option<(usize, usize)> {
+    let n = picks.len();
+    let (x, y) = (picks[0] as usize / n, picks[n / 2] as usize / n);
+    let lane = |i: usize| if i < n / 2 { x * n + 2 * i } else { y * n + 2 * i - n };
+    (0..n).all(|i| picks[i] as usize == lane(i)).then_some((x, y))
 }
 
 /// The immediate of `pshufd` or `shufps`: four fields of two bits.
@@ -222,7 +235,10 @@ fn plan_sse2(lane: Lane, picks: &[u8; 16]) -> Option<Plan> {
         if let Some((high, x, y)) = interleaves(&w) {
             return Some(Plan::Unpack(if high { Sse::PUNPCKHWD } else { Sse::PUNPCKLWD }, x, y));
         }
-        return None;
+        return evens(&w).map(|(x, y)| Plan::Pack(Sse::PACKSSDW, x, y));
+    }
+    if let Some((x, y)) = evens(picks) {
+        return Some(Plan::Pack(Sse::PACKUSWB, x, y));
     }
     let (high, x, y) = interleaves(picks)?;
     Some(Plan::Unpack(if high { Sse::PUNPCKHBW } else { Sse::PUNPCKLBW }, x, y))
@@ -577,6 +593,20 @@ impl Lower<'_> {
                 self.sse3(op, d, ops[x], ops[y])
             }
             Plan::Unpack(op, x, y) => self.sse3(op, d, ops[x], ops[y]),
+            Plan::Pack(op, x, y) => {
+                // Each lane its low half, that the instruction keeps as
+                // it is: with zeros above for bytes, its sign for words.
+                let (group, ext, half) = if op == Sse::PACKUSWB { (0x71, 2, 8) } else { (0x72, 4, 16) };
+                let mut low = |r: Reg| {
+                    let (up, t) = (self.vtmp(), self.vtmp());
+                    self.shift_imm(group, 6, up, r, half);
+                    self.shift_imm(group, ext, t, up, half);
+                    t
+                };
+                let a = low(ops[x]);
+                let b = if x == y { a } else { low(ops[y]) };
+                self.sse3(op, d, a, b)
+            }
             // `vblendps` of 32 bytes: a bit for each of the 8 floats.
             Plan::Blend(Sse::BLENDPS, imm) if self.wide => {
                 self.sse3_imm(Sse::BLENDPS, d, ops[0], ops[1], imm | imm << 4)
@@ -680,8 +710,36 @@ impl Lower<'_> {
         }
     }
 
+    /// The instruction that makes a choice whole, when it is the least or
+    /// the greatest of integers: SSE2 has those of unsigned bytes and of
+    /// signed words, SSE4.1 those of the other lanes up to 32 bits.
+    pub(super) fn least_or_greatest(&self, c: blend::Blend) -> Option<Sse> {
+        let m = blend::min_max(&self.p.func, c)?;
+        let sse2 = matches!((m.lane, m.signed), (Lane::I8, false) | (Lane::I16, true));
+        if !sse2 && !self.has(Features::SSE4_1) {
+            return None;
+        }
+        let (min, max) = match (m.lane, m.signed) {
+            (Lane::I8, false) => (Sse::PMINUB, Sse::PMAXUB),
+            (Lane::I8, true) => (Sse::PMINSB, Sse::PMAXSB),
+            (Lane::I16, false) => (Sse::PMINUW, Sse::PMAXUW),
+            (Lane::I16, true) => (Sse::PMINSW, Sse::PMAXSW),
+            (Lane::I32, false) => (Sse::PMINUD, Sse::PMAXUD),
+            (Lane::I32, true) => (Sse::PMINSD, Sse::PMAXSD),
+            _ => return None,
+        };
+        Some(if m.greatest { max } else { min })
+    }
+
     pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        if let Some(c) = blend::blend(&self.p.func, v)
+            && self.fused[c.made[1].index()]
+            && let Some(sse) = self.least_or_greatest(c)
+        {
+            let (ra, rb, d) = (self.reg(c.a), self.reg(c.b), self.reg(v));
+            return self.sse3(sse, d, ra, rb);
+        }
         if let Some(sse) = self.simple_vbin(op, lane, self.wide) {
             // A load folded into the operation ([`Lower::foldable_load`]),
             // with AVX: its second operand.
@@ -876,6 +934,10 @@ mod tests {
             Some(Plan::Unpack(Sse::PUNPCKHBW, 0, 1))
         );
         assert_eq!(plan_sse2(Lane::I8, &picks(&[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])), None);
+        let evens: Vec<u8> = (0..16).map(|i| 2 * i).collect();
+        assert_eq!(plan_sse2(Lane::I8, &picks(&evens)), Some(Plan::Pack(Sse::PACKUSWB, 0, 1)));
+        let words = Some(Plan::Pack(Sse::PACKSSDW, 1, 0));
+        assert_eq!(plan_sse2(Lane::I16, &picks(&[8, 10, 12, 14, 0, 2, 4, 6])), words);
         assert_eq!(plan_sse2(Lane::I32, &picks(&[0, 4, 2, 6])), None);
         assert_eq!(plan(Lane::I32, &picks(&[0, 4, 2, 6]), Features::BASELINE), None);
     }
