@@ -100,6 +100,7 @@ fn mistakes() {
         (".reloc 0, R_386_32, a", "the relocation R_386_32 is not known"),
         (".reloc 9, R_X86_64_32, a", "a relocation out of its section"),
         (".reloc a, R_X86_64_32, a\n.data\na:", "the place of a relocation is not in this section"),
+        ("rex64 movq %rax, %rbx", "rex64 is known alone or before a call"),
         ("vpaddq %zmm1, %zmm2, %zmm3{z}", "{z} without a mask"),
         ("vpaddq (%rax){1to4}, %zmm2, %zmm3", "{1to4} is not what this instruction reads"),
         ("vpaddq (%rax), %zmm2, %zmm3{%k0}", "{%k0} is no mask"),

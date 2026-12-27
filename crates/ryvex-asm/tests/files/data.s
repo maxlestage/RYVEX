@@ -98,3 +98,29 @@ inside:	nop
 picked:	ret
 	.size	picked, . - picked
 	jmp	picked
+	.section ".note.own", #alloc
+	.long	1
+	.section .data.own,
+	.long	2
+
+# A common symbol of the file alone, by a name that no table keeps.
+	.text
+	leaq	.Lmerged+4(%rip), %rax
+	.globl	other
+other = .Lmerged+4
+	.local	.Lmerged
+	.comm	.Lmerged,16,8
+
+# One in the whole process, and a group whose name is no symbol.
+	.weak	single
+	.type	single,@gnu_unique_object
+	.section .bss.single,"awG",@nobits,single,comdat
+single:	.zero	4
+	.section .text.made,"axG",@progbits,both,comdat
+	ret
+	.section .text.gone,"axG",@progbits,both,comdat
+	data16
+	data16
+	rex64
+	callq	__tls_get_addr@PLT
+	rex64 jmp	other@PLT

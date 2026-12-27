@@ -313,7 +313,7 @@ const MEMORY: [(&str, u8, bool, u8, u8, bool); 61] = [
 
 /// Operations between registers of the x87 whose operands are `st` and
 /// `st(i)`: the bytes, the second plus `i`.
-const STACK: [(&str, u8, u8); 14] = [
+const STACK: [(&str, u8, u8); 16] = [
     ("ffreep", 0xdf, 0xc0),
     ("fxch", 0xd9, 0xc8),
     ("fld", 0xd9, 0xc0),
@@ -326,8 +326,10 @@ const STACK: [(&str, u8, u8); 14] = [
     ("fcomp", 0xd8, 0xd8),
     ("fcomi", 0xdb, 0xf0),
     ("fcomip", 0xdf, 0xf0),
+    ("fcompi", 0xdf, 0xf0),
     ("fucomi", 0xdb, 0xe8),
     ("fucomip", 0xdf, 0xe8),
+    ("fucompi", 0xdf, 0xe8),
 ];
 
 pub struct X86 {
@@ -899,7 +901,7 @@ impl X86 {
                 [Op::Reg(Reg { class: Class::St, n })] => *n,
                 // `fcomi %st(1), %st`, `faddp %st, %st(1)`.
                 [Op::Reg(Reg { class: Class::St, n: 0 }), Op::Reg(Reg { class: Class::St, n })]
-                    if name.starts_with("fcomi") || name.starts_with("fucomi") =>
+                    if ["fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"].contains(&name) =>
                 {
                     *n
                 }
@@ -1534,6 +1536,32 @@ fn suffix_size(c: char) -> Option<Size> {
 impl X86 {
     /// The name of an instruction as [`X86::encode`] has it, and the size
     /// its suffix says.
+    /// Whether the operands of an instruction of strings are written, those
+    /// it always has: `movsb (%rsi), %es:(%rdi)`.
+    fn names_string(&self, word: &str, operands: &[&str]) -> bool {
+        let Some((base, size)) = word.split_at_checked(4).filter(|w| w.1.len() == 1 && operands.len() == 2) else {
+            return false;
+        };
+        let (from, to) = if self.long { ("(%rsi)", "(%rdi)") } else { ("(%esi)", "(%edi)") };
+        let value = match size {
+            "b" => "%al",
+            "w" => "%ax",
+            "l" => "%eax",
+            "q" if self.long => "%rax",
+            _ => return false,
+        };
+        let is_from = |o: &str| o.strip_prefix("%ds:").unwrap_or(o) == from;
+        let is_to = |o: &str| o.strip_prefix("%es:").unwrap_or(o) == to;
+        match (base, operands) {
+            ("movs", [a, b]) => is_from(a) && is_to(b),
+            ("cmps", [a, b]) => is_to(a) && is_from(b),
+            ("stos", [a, b]) => *a == value && is_to(b),
+            ("lods", [a, b]) => is_from(a) && *b == value,
+            ("scas", [a, b]) => is_to(a) && *b == value,
+            _ => false,
+        }
+    }
+
     fn name(&self, word: &str, operands: usize) -> Result<(String, Option<Size>)> {
         let cut = |n: usize| (&word[..word.len() - n], word.chars().last().and_then(suffix_size));
         // The instructions of strings, whose names those of SSE share.
@@ -1622,6 +1650,15 @@ impl Syntax for X86 {
                 "xacquire" => 0xf2,
                 "xrelease" => 0xf3,
                 "notrack" => 0x3e,
+                // Right before the instruction, which must not have such a
+                // prefix itself.
+                "rex64" if self.long && self.file => {
+                    let next = after.split_whitespace().next();
+                    if !matches!(next, None | Some("call" | "callq" | "jmp" | "jmpq")) {
+                        return Err("rex64 is known alone or before a call".into());
+                    }
+                    0x48
+                }
                 "cs" | "ds" | "es" | "ss" | "fs" | "gs" if !self.intel => {
                     let Some(Reg { n, .. }) = self.register(&lower) else { return wrong() };
                     segment_prefix(n)
@@ -1761,7 +1798,10 @@ impl X86 {
     }
 
     fn one(&mut self, word: &str, operands: &str, prefixes: Vec<u8>, src: &mut Source) -> Result<()> {
-        let texts = split_operands(operands);
+        let mut texts = split_operands(operands);
+        if !self.intel && self.names_string(word, &texts) {
+            texts.clear();
+        }
         let (name, suffix) = self.name(word, texts.len())?;
         let jumps = name == "jmp"
             || name == "call"

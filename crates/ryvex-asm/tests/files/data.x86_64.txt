@@ -1,7 +1,8 @@
-.text#0: kind 1 flags 0x6 entry 0 align 1 size 16 group None
-     0 90900000000000000000c3e900000000
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 23 group None
+     0 90900000000000000000c3e900000000488d0500000000
      2 reloc 1 old@V1 +0
      c reloc 2 picked -4
+    13 reloc 2 .bss#2 +72
 .data#1: kind 1 flags 0x3 entry 0 align 16 size 572 group None
      0 01ff7fff05610a5cff0100feffffff0300040005000700000009000000030000
     20 00030000001100000004000000040000000100000000000000ffffffff000000
@@ -21,7 +22,7 @@
    1e0 0000000000000000000000000000000000000000000000000000000000000000
    200 00000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeee
    220 eeeeee00000000000000000033333333030000001111111122222222
-.bss#2: kind 8 flags 0x3 entry 0 align 32 size 72 group None
+.bss#2: kind 8 flags 0x3 entry 0 align 32 size 88 group None
 .rodata#3: kind 1 flags 0x2 entry 0 align 1 size 8 group None
      0 0100000002000000
 .rodata.cst8#4: kind 1 flags 0x12 entry 8 align 1 size 8 group None
@@ -42,6 +43,17 @@ with-a.name#7: kind 1 flags 0x7 entry 0 align 1 size 4 group None
      0 01000000
 .text.a#12: kind 1 flags 0x6 entry 0 align 1 size 4 group None
      0 02000000
+.note.own#13: kind 7 flags 0x0 entry 0 align 1 size 4 group None
+     0 01000000
+.data.own#14: kind 1 flags 0x3 entry 0 align 1 size 4 group None
+     0 02000000
+.bss.single#15: kind 8 flags 0x3 entry 0 align 1 size 4 group Some("single")
+.text.made#16: kind 1 flags 0x6 entry 0 align 1 size 1 group Some("both")
+     0 c3
+.text.gone#17: kind 1 flags 0x6 entry 0 align 1 size 14 group Some("both")
+     0 666648e80000000048e900000000
+     4 reloc 4 __tls_get_addr -4
+     a reloc 4 other -4
 start: with-a.name#7 0x0 size 0 binding 0 kind 0 other 0
 group: .text.group#8 0x0 size 0 binding 2 kind 0 other 0
 zeros: .bss#2 0x0 size 40 binding 0 kind 1 other 0
@@ -55,4 +67,8 @@ kept: .text#0 0x0 size 0 binding 0 kind 0 other 3
 inside: .text#0 0x1 size 0 binding 0 kind 0 other 1
 old@V1: undefined 0x0 size 0 binding 1 kind 0 other 0
 picked: .text#0 0xa size 1 binding 0 kind 10 other 0
+other: .bss#2 0x4c size 0 binding 1 kind 0 other 0
+single: .bss.single#15 0x0 size 0 binding 10 kind 1 other 0
+__tls_get_addr: undefined 0x0 size 0 binding 1 kind 0 other 0
+both: group(2) 0x0 size 0 binding 0 kind 0 other 0
 called@@V2: .text#0 0x0 size 0 binding 0 kind 0 other 3

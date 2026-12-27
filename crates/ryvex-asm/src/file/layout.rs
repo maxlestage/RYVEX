@@ -46,6 +46,9 @@ struct Layout<'a> {
     sizes: Vec<Vec<Size>>,
     /// The size of each section.
     ends: Vec<u64>,
+    /// The alignment that the common symbols of this unit alone ask of
+    /// `.bss`.
+    bss_align: u64,
 }
 
 /// What a relocation is to: a symbol, a section, or a number.
@@ -99,7 +102,7 @@ impl<'a> Layout<'a> {
         }
         let sizes = items.iter().map(|s| vec![Size::default(); s.len()]).collect();
         let ends = vec![0; asm.sections.len()];
-        let mut layout = Layout { asm, labels: HashMap::new(), items, sizes, ends };
+        let mut layout = Layout { asm, labels: HashMap::new(), items, sizes, ends, bss_align: 1 };
         // The jumps are short at first, but those that only the linker
         // knows; then what does not reach grows, until all is right.
         layout.turn(true)?;
@@ -107,10 +110,27 @@ impl<'a> Layout<'a> {
         layout.turn(true)?;
         for _ in 0..500 {
             if !layout.turn(false)? {
+                layout.commons();
                 return Ok(layout);
             }
         }
         Err(vec![Fault { file: String::new(), line: 0, text: "the sizes of the file depend on each other".into() }])
+    }
+
+    /// Gives the common symbols of this unit alone their place at the end of
+    /// `.bss`.
+    fn commons(&mut self) {
+        let asm = self.asm;
+        let section = asm.bss();
+        for name in &asm.order {
+            let t = &asm.traits[name];
+            if let (Some((size, align)), Some(LOCAL)) = (t.common, t.binding) {
+                let at = self.ends[section].next_multiple_of(align);
+                self.labels.insert(name, Mark { section, at: at as i64, item: self.items[section].len(), region: 0 });
+                self.ends[section] = at + size;
+                self.bss_align = self.bss_align.max(align);
+            }
+        }
     }
 
     /// Makes long the jumps whose distance is not known here.
@@ -271,7 +291,8 @@ impl<'a> Layout<'a> {
                 return Ok((None, n.wrapping_add(number)));
             }
             let Some(e) = self.asm.equal.get(name) else {
-                if Source::is_local(name) {
+                // A common symbol gets its place at the end.
+                if Source::is_local(name) && self.asm.traits.get(name).is_none_or(|t| t.common.is_none()) {
                     let name = name.split('#').next().unwrap_or(name);
                     return Err(format!("the label {name} is not defined"));
                 }
@@ -498,8 +519,17 @@ impl<'a> Layout<'a> {
                     {
                         return write_known(&mut out.bytes, at, kind, n.wrapping_add(number), at as i64);
                     }
+                    // The distance of an instruction of AArch64 counts from
+                    // the instruction itself: it has no number added.
                     (Some(Base::Section(s)), n)
-                        if !kept && !self.keeps(name, s, e.how, relative || from_here, number) =>
+                        if !kept
+                            && !self.keeps(
+                                name,
+                                s,
+                                e.how,
+                                relative && machine != Machine::Aarch64 || from_here,
+                                number,
+                            ) =>
                     {
                         (Target::Section(s), n.wrapping_add(number))
                     }
@@ -608,10 +638,6 @@ impl<'a> Layout<'a> {
                 ..Symbol::default()
             });
         }
-        // The common symbols of this unit alone are in `.bss`.
-        let bss = asm.sections.iter().position(|s| s.name == ".bss").expect("always there");
-        let mut end = self.ends[bss];
-        let mut bss_align = 1;
         // What the relocations use.
         let mut used: HashSet<&str> = HashSet::new();
         let mut of_threads: HashSet<&str> = HashSet::new();
@@ -636,7 +662,12 @@ impl<'a> Layout<'a> {
                 names.push(name);
             }
         }
+        let is_group = |name: &str| asm.sections.iter().any(|s| s.group.as_ref().is_some_and(|g| g.0 == name));
         for name in names {
+            // `.L` names are for the file alone.
+            if Source::is_local(name) && !used.contains(name) && self.labels.contains_key(name) && !is_group(name) {
+                continue;
+            }
             let default = Traits::default();
             let t = asm.traits.get(name).unwrap_or(&default);
             let fail = |spot: Spot, e: String| vec![asm.fault_at(spot, e)];
@@ -656,19 +687,16 @@ impl<'a> Layout<'a> {
             if let Some((size, spot)) = t.size.as_ref().or(base.and_then(|b| b.size.as_ref())) {
                 symbol.size = self.number(size).map_err(|e| fail(*spot, e))? as u64;
             }
-            let group = asm.sections.iter().any(|s| s.group.as_ref().is_some_and(|g| g.0 == name));
+            let group = is_group(name);
             let plus = |s: usize| if asm.sections[s].flags & TLS != 0 { KIND_TLS } else { 0 };
             match (t.common, self.follow(name, true).map_err(|e| fail(asm.spot, e))?) {
-                (Some((size, align)), _) => {
+                (Some((size, align)), (base, n)) => {
                     symbol.size = size;
                     if symbol.kind == 0 {
                         symbol.kind = 1;
                     }
-                    if t.binding == Some(LOCAL) {
-                        end = end.next_multiple_of(align);
-                        bss_align = bss_align.max(align);
-                        (symbol.place, symbol.value) = (Place::Section(bss), end);
-                        end += size;
+                    if let Some(Base::Section(bss)) = base {
+                        (symbol.place, symbol.value) = (Place::Section(bss), n as u64);
                     } else {
                         (symbol.place, symbol.value) = (Place::Common, align);
                         symbol.binding = t.binding.unwrap_or(GLOBAL);
@@ -698,18 +726,17 @@ impl<'a> Layout<'a> {
                     }
                     symbol.binding = if t.binding == Some(WEAK) { WEAK } else { GLOBAL };
                     if group && t.binding.is_none() {
-                        // The name of a group alone is a symbol of its own.
+                        // The name of a group alone: its place is the group,
+                        // which is numbered below.
                         symbol.binding = LOCAL;
-                        symbol.place = asm
-                            .sections
-                            .iter()
-                            .position(|s| s.group.as_ref().is_some_and(|g| g.0 == name))
-                            .map_or(Place::Undefined, Place::Section);
                     }
                     if of_threads.contains(name) {
                         symbol.kind = KIND_TLS;
                     }
                 }
+            }
+            if t.unique && matches!(symbol.place, Place::Section(_) | Place::Common) {
+                symbol.binding = UNIQUE;
             }
             table.names.insert(name.to_string(), object.symbols.len());
             object.symbols.push(symbol);
@@ -731,8 +758,13 @@ impl<'a> Layout<'a> {
             }
             let group = s.group.as_ref().map(|g| {
                 groups.iter().position(|x| x.0 == g.0).unwrap_or_else(|| {
+                    let symbol = table.names[&g.0];
+                    let named = &mut object.symbols[symbol];
+                    if (named.place, named.binding) == (Place::Undefined, LOCAL) {
+                        named.place = Place::Group(groups.len());
+                    }
                     groups.push(g);
-                    object.groups.push(Group { symbol: table.names[&g.0], comdat: g.1 });
+                    object.groups.push(Group { symbol, comdat: g.1 });
                     groups.len() - 1
                 })
             });
@@ -772,8 +804,8 @@ impl<'a> Layout<'a> {
                 kind: s.kind,
                 flags: s.flags,
                 entry: s.entry,
-                align: if i == bss { s.align.max(bss_align) } else { s.align },
-                size: if i == bss { end } else { self.ends[i] },
+                align: if i == asm.bss() { s.align.max(self.bss_align) } else { s.align },
+                size: self.ends[i],
                 bytes: c.bytes,
                 relocs,
                 group,

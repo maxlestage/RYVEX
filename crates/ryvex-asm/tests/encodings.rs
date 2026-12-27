@@ -431,12 +431,21 @@ fn general(long: bool) -> Vec<String> {
     for m in &mem {
         out.extend(["fisttps", "fisttpl", "fisttpll", "fbld", "fbstp"].iter().map(|op| format!("{op} {m}")));
     }
+    let (from, to) = if long { ("(%rsi)", "(%rdi)") } else { ("(%esi)", "(%edi)") };
+    for (s, a) in [("b", "%al"), ("w", "%ax"), ("l", "%eax"), ("q", "%rax")] {
+        out.push(format!("movs{s} {from}, %es:{to}"));
+        out.push(format!("rep movs{s} {from}, {to}"));
+        out.push(format!("cmps{s} %es:{to}, {from}"));
+        out.push(format!("rep stos{s} {a}, %es:{to}"));
+        out.push(format!("lods{s} {from}, {a}"));
+        out.push(format!("repne scas{s} %es:{to}, {a}"));
+    }
     let more = "jmp *%rax|jmp *%r11|jmp *8(%rax)|call *%rbx|call *(%r12)|jmp *%eax|call *4(%ecx)|push $1|push $-129|pushq $300|\
         pushl $300|push %fs|pop %gs|push %ds|pop %es|int $0x80|int $3|in %dx, %al|in %dx, %eax|outb %al, $0x80|outb %al, %dx|\
         inb %dx, %al|outl %eax, %dx|inw %dx, %ax|movabs $0x123456789abcdef0, %rax|movabsq $-1, %r9|movq $0x123456789abc, %rdx|\
         mov $0xffffffff, %rax|mov %cr0, %rax|mov %rax, %cr3|mov %cr4, %r9|mov %cr2, %eax|mov %ecx, %cr0|mov %db7, %rax|\
         fnstsw %ax|fstsw %ax|fxch %st(1)|fld %st(3)|fstp %st(0)|fstp %st(1)|fst %st(2)|ffree %st(1)|fucomi %st(1), %st|\
-        fucomip %st(1), %st|fcomi %st(2), %st|fcomip %st(1), %st|rdfsbase %rax|wrgsbase %r9|rdgsbase %ecx|xabort $1|ret $8|\
+        fucomip %st(1), %st|fucompi %st(2), %st|fcompi %st(3), %st|fcomi %st(2), %st|fcomip %st(1), %st|rdfsbase %rax|wrgsbase %r9|rdgsbase %ecx|xabort $1|ret $8|\
         data16 nop|rep; nop|rep ret|cs nop|lock; addl $0, 0(%rsp)|lock; addl $0,0(%esp)|movq %xmm1, (%rax)|movq (%rax), %xmm3|\
         movq %mm0, %mm3|movq %mm1, (%rcx)|movd %eax, %mm1|movd %mm2, %ecx|movq %rax, %mm2|movslq %ecx, %rax|movslq (%rax), %r8|\
         xchg %eax, %eax|xchg %ax, %ax|xchg %rax, %rax|xchg %r8, %rax|xchg %r8d, %eax|testb $1, %ah|push %rsp|pushw %ax|popw %cx";

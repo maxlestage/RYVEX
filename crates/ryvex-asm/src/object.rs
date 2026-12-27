@@ -34,6 +34,7 @@ pub const EXCLUDE: u64 = 0x8000_0000;
 pub const LOCAL: u8 = 0;
 pub const GLOBAL: u8 = 1;
 pub const WEAK: u8 = 2;
+pub const UNIQUE: u8 = 10;
 
 /// The kinds of symbols.
 pub const KIND_FUNC: u8 = 2;
@@ -111,6 +112,8 @@ pub enum Place {
     /// Given a place by the linker: the value is the alignment.
     Common,
     Section(usize),
+    /// The name of a group that is no other symbol.
+    Group(usize),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -331,6 +334,7 @@ impl Object {
                 Place::Absolute => 0xfff1,
                 Place::Common => 0xfff2,
                 Place::Section(n) => numbers[n],
+                Place::Group(g) => 1 + g,
             };
             out.word(strings.add(&s.name));
             if long {
@@ -377,7 +381,11 @@ impl Object {
             out.wide(h.entry);
         }
         // The header of the file.
-        let mut head = Out { long, bytes: vec![0x7f, b'E', b'L', b'F', if long { 2 } else { 1 }, 1, 1, 0] };
+        // What only the systems with the libraries of GNU know says so.
+        let of_gnu = self.symbols.iter().any(|s| s.kind == KIND_IFUNC || s.binding == UNIQUE)
+            || self.sections.iter().any(|s| s.flags & RETAIN != 0);
+        let class = if long { 2 } else { 1 };
+        let mut head = Out { long, bytes: vec![0x7f, b'E', b'L', b'F', class, 1, 1, if of_gnu { 3 } else { 0 }] };
         head.bytes.resize(16, 0);
         head.half(1);
         head.half(elf_machine(self.machine).into());
@@ -435,11 +443,15 @@ impl Object {
             let end = bytes.iter().position(|b| *b == 0).ok_or_else(bad)?;
             Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
         };
+        let mut groups = vec![];
         // Which of the sections of the object each one of the file is.
         let mut place = vec![None; count];
         for (i, place) in place.iter_mut().enumerate().skip(1) {
             let [name, kind, flags, at, size, _, _, align, entry] = header(i)?;
             let name = string(last, name)?;
+            if kind as u32 == GROUP {
+                groups.push(i as u64);
+            }
             if matches!(kind as u32, SYMTAB | RELA | REL | GROUP) || kind as u32 == STRTAB && flags & ALLOC == 0 {
                 continue;
             }
@@ -476,7 +488,10 @@ impl Object {
                         0 => Place::Undefined,
                         0xfff1 => Place::Absolute,
                         0xfff2 => Place::Common,
-                        n => Place::Section(section(n)?),
+                        n => match groups.iter().position(|g| *g == n) {
+                            Some(g) => Place::Group(g),
+                            None => Place::Section(section(n)?),
+                        },
                     },
                     value: number(value, word)?,
                     size: number(value + word, word)?,
@@ -559,6 +574,9 @@ impl Object {
         // The symbols of sections, and how far theirs is now from its start.
         let mut moved: HashMap<usize, u64> = HashMap::new();
         for mut s in other.symbols {
+            if let Place::Group(g) = &mut s.place {
+                *g += groups;
+            }
             if let Place::Section(n) = &mut s.place {
                 let (home, from) = homes[*n];
                 *n = home;

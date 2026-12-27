@@ -152,3 +152,13 @@ framed:	.cfi_startproc
 	.variant_pcs beyond
 	.inst	0xd503201f, 0xd65f03c0
 	.section .note.GNU-stack, "", %progbits
+
+// Strings the linker shares: a place beside one names its symbol.
+	.text
+	adrp	x0, .Lshared
+	add	x0, x0, :lo12:.Lshared
+	adrp	x0, .Lshared+1
+	add	x0, x0, :lo12:.Lshared+1
+	.section .rodata.shared,"aMS",@progbits,1
+	.string	"ab"
+.Lshared:	.string	"cd"

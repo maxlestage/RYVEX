@@ -137,6 +137,8 @@ struct Draft {
 struct Traits {
     binding: Option<u8>,
     kind: u8,
+    /// The loader keeps one for the whole process.
+    unique: bool,
     /// `st_other`: the visibility, and what a machine adds.
     other: u8,
     size: Option<(Tree, Spot)>,
@@ -360,6 +362,10 @@ impl<'a> Assembler<'a> {
             self.traits.insert(name.to_string(), Traits::default());
         }
         self.traits.get_mut(name).expect("just added")
+    }
+
+    fn bss(&self) -> usize {
+        self.sections.iter().position(|s| s.name == ".bss").expect("always there")
     }
 
     fn is_defined(&self, name: &str) -> bool {

@@ -219,9 +219,16 @@ impl Assembler<'_> {
                     _ => return Err("a name and a kind are wanted".into()),
                 };
                 let kind = kind.trim().trim_matches('"').trim_start_matches(['@', '%', '#']).to_ascii_lowercase();
+                // One in the whole process, whatever the modules it is in.
+                if matches!(kind.as_str(), "gnu_unique_object" | "stb_gnu_unique") {
+                    if self.options.part {
+                        return Err(format!("{kind} is known in files of assembly alone"));
+                    }
+                    self.symbol(&name_of(name)?).unique = true;
+                }
                 let kind = match kind.as_str() {
                     "notype" | "stt_notype" => 0,
-                    "object" | "stt_object" => 1,
+                    "object" | "stt_object" | "gnu_unique_object" | "stb_gnu_unique" => 1,
                     "function" | "stt_func" => KIND_FUNC,
                     "tls_object" | "stt_tls" => KIND_TLS,
                     "common" | "stt_common" => 5,
@@ -553,7 +560,9 @@ impl Assembler<'_> {
             name.to_string()
         };
         let mut draft = by_name(self.machine, &name);
-        let mut rest = operands[1..].iter();
+        // `.section NAME, #alloc`: the rest is a comment on x86, and GNU as
+        // reads the name alone.
+        let mut rest = if let [_, ""] = operands { [].iter() } else { operands[1..].iter() };
         let said = rest.next();
         let (mut entry, mut group, mut follows) = (false, false, false);
         if let Some(flags) = said {
