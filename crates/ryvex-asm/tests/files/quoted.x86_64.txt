@@ -1,0 +1,25 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 46 group None
+     0 8b0500000000488b0d00000000488d150000000048c7c300000000e80b000000
+    20 ff14dd00000000eb02eb0190c390
+     2 reloc 2 .data#1 -4
+     9 reloc 42 operator()(int, char) -4
+    10 reloc 2 .data#1 +32
+    17 reloc 11 .data#1 +32
+    23 reloc 11 .data#1 +8
+    2b reloc 0 %rax +0
+.data#1: kind 1 flags 0x3 entry 0 align 1 size 34 group None
+     0 0e00000000000000000000000000000000000000000000000000000000000000
+    20 0102
+     8 reloc 1 .data#1 +32
+    10 reloc 1 .text#0 +1
+    18 reloc 1 say "it\" +0
+a b: .text#0 0x0 size 45 binding 1 kind 2 other 0
+h+1: .text#0 0x2b size 0 binding 0 kind 0 other 0
+12: .text#0 0x2b size 0 binding 0 kind 0 other 0
+a = b: .text#0 0x1 size 45 binding 0 kind 2 other 0
+seven: absolute 0x7 size 0 binding 0 kind 0 other 0
+semi;colon: .text#0 0x2d size 0 binding 0 kind 0 other 0
+d$x: .data#1 0x0 size 0 binding 0 kind 0 other 0
+%rax: .data#1 0x20 size 0 binding 0 kind 0 other 0
+operator()(int, char): undefined 0x0 size 0 binding 1 kind 0 other 0
+say "it\": undefined 0x0 size 0 binding 1 kind 0 other 0

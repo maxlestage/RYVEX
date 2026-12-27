@@ -1,6 +1,7 @@
 //! The statements to read: those of the files, of the macros and of the
 //! repetitions, without what the conditions leave out.
 
+use super::directives::name_of;
 use super::{Assembler, Spot, is_name};
 use crate::source::{Result, Statement, split_operands, statements, string};
 use std::collections::HashMap;
@@ -192,12 +193,7 @@ impl Assembler<'_> {
             ".ifge" => number(self)? >= 0,
             ".iflt" => number(self)? < 0,
             ".ifle" => number(self)? <= 0,
-            ".ifdef" | ".ifndef" | ".ifnotdef" => {
-                if !is_name(args) {
-                    return Err("a name is wanted".into());
-                }
-                self.is_defined(args) == (word == ".ifdef")
-            }
+            ".ifdef" | ".ifndef" | ".ifnotdef" => self.is_defined(&name_of(args)?) == (word == ".ifdef"),
             ".ifb" => args.is_empty(),
             ".ifnb" => !args.is_empty(),
             ".ifc" => two(false)?,

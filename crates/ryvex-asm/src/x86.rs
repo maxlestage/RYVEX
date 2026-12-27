@@ -488,6 +488,10 @@ impl X86 {
         if let Some(r) = self.register(&text.chars().filter(|c| !c.is_whitespace()).collect::<String>()) {
             return Ok(Op::Reg(r));
         }
+        // The address is cut at these, which a name in quotes may have.
+        if text.split('"').skip(1).step_by(2).any(|name| name.contains(['[', ']', '+', '-', '*', ':', '\\'])) {
+            return Err(format!("the name in quotes of {text} is not supported in the syntax of Intel"));
+        }
         let mut rest = text;
         let mut size = None;
         let lower = text.to_ascii_lowercase();

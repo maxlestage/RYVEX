@@ -207,6 +207,30 @@ fn units_on_i686() {
     units(&I686, "i686");
 }
 
+/// What `-S` writes is read back, with the names it puts in quotes: those of
+/// the places of functions that another module may replace.
+#[test]
+fn listings_are_read_back() {
+    let dir = TempDir::new("asm-files-listings");
+    let Some(c) = Cross::find(&HOST, &dir) else { return };
+    let text = "#include <stdio.h>\n\
+        static int seen;\n\
+        static void add(int *p) { seen += *p; }\n\
+        __attribute__((weak)) int f(int (*g)(int), int x) { int v __attribute__((cleanup(add))) = x; return g(x) + v; }\n\
+        static int twice(int x) { return 2 * x; }\n\
+        int main(void) { int r = f(twice, 5); printf(\"%d\\n0 bad\\n\", r); return r != 15 || seen != 5; }\n";
+    std::fs::write(dir.0.join("l.c"), text).unwrap();
+    for options in [&["-O0"][..], &["-O2", "-fPIC", "-fexceptions"], &["-O2", "-g"]] {
+        let of = |rest: &[&'static str]| [options, rest].concat();
+        done(&dir, &of(&["-S", "l.c", "-o", "l.s"]));
+        done(&dir, &["l.s", "-o", "l"]);
+        checks(&c, &dir, "l", &format!("{options:?}"));
+    }
+    done(&dir, &["-O2", "-fPIC", "-fexceptions", "-S", "l.c", "-o", "l.s"]);
+    let listing = std::fs::read_to_string(dir.0.join("l.s")).unwrap();
+    assert!(listing.contains("\".Lf$local\":"), "{listing}");
+}
+
 /// The versions that `.symver` gives to what a library defines.
 #[test]
 fn versions_of_a_library() {

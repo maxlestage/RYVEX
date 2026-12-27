@@ -76,7 +76,7 @@ fn check(machine: Machine, names: &[&str]) {
 
 #[test]
 fn files_of_x86_64() {
-    check(Machine::X86_64, &["avx512", "relocs", "code", "data", "macros", "frames", "nops"]);
+    check(Machine::X86_64, &["avx512", "relocs", "code", "data", "macros", "frames", "nops", "quoted"]);
 }
 
 #[test]
@@ -146,6 +146,11 @@ fn mistakes() {
         (".ascii \"no end", "string"),
         ("jecxz a\n.skip 200\na:", "a label too far away"),
         (".hidden a b", "is no name of a symbol"),
+        ("\"a#1\": nop", "the name \"a#1\" is not supported for a symbol"),
+        ("\"\": nop", "the name \"\" is not supported for a symbol"),
+        ("\"a b\": nop\n\"a b\": nop", "x.s:2: \"\\\"a b\\\": nop\": the symbol a b is defined twice"),
+        ("jmp \"a b\"@HERE", "the relocation of a b@HERE is not known"),
+        (".intel_syntax noprefix\nmov eax, [\"a--b\"]", "is not supported in the syntax of Intel"),
     ] {
         let said = object(Machine::X86_64, source, &Options::default()).err();
         let said = said.unwrap_or_else(|| "taken".into());

@@ -17,7 +17,10 @@ mod input;
 mod layout;
 
 use crate::object::{self, Object};
-use crate::source::{Expr, Item, Literal, Names, Place, Result, Source, Syntax, Tree, label_of, statements};
+use crate::source::{
+    Expr, Item, LabelName, Literal, Names, Place, Result, Source, Syntax, Tree, end_of_string, label_of, quoted_name,
+    statements,
+};
 use crate::{Machine, syntax_of};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -375,18 +378,18 @@ impl<'a> Assembler<'a> {
             || self.traits.get(name).is_some_and(|t| t.common.is_some())
     }
 
-    fn label(&mut self, name: &str) -> Result<()> {
-        let name = match name.parse::<u32>() {
-            Ok(n) => self.src.define_number(n),
-            Err(_) => {
-                if self.is_defined(name) {
+    fn label(&mut self, name: LabelName) -> Result<()> {
+        let name = match name {
+            LabelName::Number(n) => self.src.define_number(n),
+            LabelName::Name(name) => {
+                if self.is_defined(&name) {
                     return Err(format!("the symbol {name} is defined twice"));
                 }
-                self.labels.insert(name.to_string());
-                if !Source::is_local(name) {
-                    self.symbol(name);
+                self.labels.insert(name.clone());
+                if !Source::is_local(&name) {
+                    self.symbol(&name);
                 }
-                name.to_string()
+                name
             }
         };
         let place = self.part().place;
@@ -396,15 +399,12 @@ impl<'a> Assembler<'a> {
         Ok(())
     }
 
-    /// `name = value`, `.set name, value`.
+    /// `name = value`, `.set name, value`: the name, without quotes.
     fn equate(&mut self, name: &str, value: &str) -> Result<()> {
         if name == "." {
             let to = self.src.tree(value)?;
             self.src.items.push(Item::Org { to, fill: 0 });
             return Ok(());
-        }
-        if !is_name(name) {
-            return Err(format!("{name:?} is no name of a symbol"));
         }
         if self.labels.contains(name) || self.traits.get(name).is_some_and(|t| t.common.is_some()) {
             return Err(format!("the symbol {name} is defined twice"));
@@ -433,15 +433,15 @@ impl<'a> Assembler<'a> {
 
     fn statement(&mut self, text: &str) -> Result<()> {
         let mut rest = text;
-        while let Some((name, after)) = label_of(rest) {
+        while let Some((name, after)) = label_of(rest)? {
             self.label(name)?;
             rest = after.trim_start();
         }
         if rest.is_empty() {
             return Ok(());
         }
-        if let Some((name, value)) = assignment(rest) {
-            return self.piece(false, |a| a.equate(name, value));
+        if let Some((name, value)) = assignment(rest)? {
+            return self.piece(false, |a| a.equate(&name, value));
         }
         let end = rest.find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len());
         let (word, args) = (rest[..end].to_ascii_lowercase(), rest[end..].trim());
@@ -473,9 +473,16 @@ fn is_name(text: &str) -> bool {
 }
 
 /// The two sides of `name = value`.
-fn assignment(text: &str) -> Option<(&str, &str)> {
-    let (name, value) = text.split_once('=')?;
-    let name = name.trim_end();
-    let value = value.strip_prefix('=').unwrap_or(value);
-    is_name(name).then_some((name, value.trim()))
+fn assignment(text: &str) -> Result<Option<(String, &str)>> {
+    let (name, value) = if text.starts_with('"') {
+        let (name, after) = text.split_at(end_of_string(text)?);
+        let Some(value) = after.trim_start().strip_prefix('=') else { return Ok(None) };
+        (quoted_name(name)?, value)
+    } else {
+        match text.split_once('=') {
+            Some((name, value)) if is_name(name.trim_end()) => (name.trim_end().to_string(), value),
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some((name, value.strip_prefix('=').unwrap_or(value).trim())))
 }

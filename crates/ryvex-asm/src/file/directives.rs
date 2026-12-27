@@ -3,7 +3,9 @@
 use super::{Assembler, Draft, Fault, is_name};
 use crate::Machine;
 use crate::object::*;
-use crate::source::{Fix, FixKind, Item, Result, Tree, data, data_size, split_operands, string};
+use crate::source::{
+    Fix, FixKind, Item, Result, Tree, data, data_size, end_of_string, quoted_name, split_operands, string,
+};
 use ryvex_codegen::listing::reloc_name;
 use std::path::{Path, PathBuf};
 
@@ -62,9 +64,9 @@ fn pointer(machine: Machine) -> u64 {
 }
 
 /// A name of a list of a directive, that may be in quotes.
-fn name_of(text: &str) -> Result<String> {
+pub fn name_of(text: &str) -> Result<String> {
     if text.starts_with('"') {
-        return String::from_utf8(string(text)?).map_err(|_| "a name that is not text".into());
+        return quoted_name(text);
     }
     if is_name(text) { Ok(text.to_string()) } else { Err(format!("{text:?} is no name of a symbol")) }
 }
@@ -268,10 +270,11 @@ impl Assembler<'_> {
             }
             ".set" | ".equ" | ".equiv" | ".eqv" => {
                 let [name, value] = operands[..] else { return Err("a name and a value are wanted".into()) };
-                if (word == ".equiv" || word == ".eqv") && self.is_defined(name) {
+                let name = if name == "." { name.to_string() } else { name_of(name)? };
+                if (word == ".equiv" || word == ".eqv") && self.is_defined(&name) {
                     return Err(format!("the symbol {name} is defined twice"));
                 }
-                self.equate(name, value)?;
+                self.equate(&name, value)?;
             }
             ".comm" | ".common" | ".lcomm" => {
                 let [name, size, ref align @ ..] = operands[..] else {
@@ -553,7 +556,7 @@ impl Assembler<'_> {
     fn section_of(&mut self, operands: &[&str]) -> Result<usize> {
         let name = operands.first().filter(|o| !o.is_empty()).ok_or("a name is missing")?;
         let name = if name.starts_with('"') {
-            name_of(name)?
+            String::from_utf8(string(name)?).map_err(|_| "a name that is not text")?
         } else if name.contains(|c: char| c.is_whitespace() || c == '"') {
             return Err(format!("{name:?} is no name of a section"));
         } else {
@@ -682,24 +685,6 @@ impl Assembler<'_> {
         let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.enter_text(&super::text(&text), &path.display().to_string())
     }
-}
-
-/// Where the string a text starts with ends.
-fn end_of_string(text: &str) -> Result<usize> {
-    let mut chars = text.char_indices();
-    if chars.next().map(|c| c.1) != Some('"') {
-        return Err("a string is missing".into());
-    }
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '"' => return Ok(at + 1),
-            _ => {}
-        }
-    }
-    Err("a string is not closed".into())
 }
 
 /// A number of 16 bytes.

@@ -422,6 +422,24 @@ impl ExprParser<'_> {
                 }
                 Ok(Tree::Number(c.into()))
             }
+            Some(b'"') => {
+                let rest = std::str::from_utf8(&self.text[self.pos..]).expect("cut at an ASCII byte");
+                let (name, after) = rest.split_at(end_of_string(rest)?);
+                let how = after.strip_prefix('@').map(|h| &h[..h.bytes().take_while(|&c| word(c)).count()]);
+                self.pos += name.len() + how.map_or(0, |h| h.len() + 1);
+                let (name, names) = (quoted_name(name)?, self.src.names.as_ref());
+                let how = match how {
+                    None => None,
+                    Some(h) => match after_at(h).filter(|_| names.is_some()) {
+                        None => return Err(format!("the relocation of {name}@{h} is not known")),
+                        how => how,
+                    },
+                };
+                match names.filter(|_| how.is_none()).and_then(|n| n.numbers.get(&name)) {
+                    Some(n) => Ok(Tree::Number(*n)),
+                    None => Ok(Tree::Symbol(name, how)),
+                }
+            }
             Some(c) if word(c) => {
                 let from = self.pos;
                 while self.text.get(self.pos).is_some_and(|&c| word(c)) {
@@ -678,10 +696,10 @@ pub fn read(text: &str, syntax: &mut dyn Syntax) -> Result<Source> {
     for Statement { text: statement, .. } in statements(text, syntax, false)? {
         let at = |e: String| format!("{statement:?}: {e}");
         let mut rest = &statement[..];
-        while let Some((name, after)) = label_of(rest) {
-            let name = match name.parse::<u32>() {
-                Ok(n) => src.define_number(n),
-                Err(_) => name.to_string(),
+        while let Some((name, after)) = label_of(rest).map_err(at)? {
+            let name = match name {
+                LabelName::Number(n) => src.define_number(n),
+                LabelName::Name(name) => name,
             };
             if src.items.iter().any(|i| matches!(i, Item::Label(l) if *l == name)) {
                 return Err(at(format!("the label {name} is defined twice")));
@@ -702,11 +720,55 @@ pub fn read(text: &str, syntax: &mut dyn Syntax) -> Result<Source> {
     Ok(src)
 }
 
+/// The name of a label: `1:`, that may be there several times, or any other.
+pub enum LabelName {
+    Number(u32),
+    Name(String),
+}
+
 /// The label a statement begins with, and what follows its colon.
-pub fn label_of(text: &str) -> Option<(&str, &str)> {
-    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$') || !c.is_ascii()))?;
-    let after = text[end..].trim_start().strip_prefix(':')?;
-    (end > 0 && !after.starts_with(':')).then_some((&text[..end], after))
+pub fn label_of(text: &str) -> Result<Option<(LabelName, &str)>> {
+    let quoted = text.starts_with('"');
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$') || !c.is_ascii();
+    let end = if quoted { end_of_string(text)? } else { text.find(|c| !part(c)).unwrap_or(0) };
+    let (name, after) = text.split_at(end);
+    let Some(after) = after.trim_start().strip_prefix(':').filter(|a| end > 0 && !a.starts_with(':')) else {
+        return Ok(None);
+    };
+    let name = match name.parse::<u32>() {
+        Ok(n) => LabelName::Number(n),
+        Err(_) if quoted => LabelName::Name(quoted_name(name)?),
+        Err(_) => LabelName::Name(name.to_string()),
+    };
+    Ok(Some((name, after)))
+}
+
+/// Where the string a text starts with ends.
+pub fn end_of_string(text: &str) -> Result<usize> {
+    let mut chars = text.char_indices();
+    if chars.next().map(|c| c.1) != Some('"') {
+        return Err("a string is missing".into());
+    }
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return Ok(at + 1),
+            _ => {}
+        }
+    }
+    Err("a string is not closed".into())
+}
+
+/// The name of a symbol written in quotes, of any characters. `#` is for the
+/// labels that have no name of their own.
+pub fn quoted_name(text: &str) -> Result<String> {
+    let name = String::from_utf8(string(text)?).map_err(|_| "a name that is not text")?;
+    if name.is_empty() || name == "." || name.contains(['#', '\0']) {
+        return Err(format!("the name {text} is not supported for a symbol"));
+    }
+    Ok(name)
 }
 
 /// The bytes of each number of a directive of data.
