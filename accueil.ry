@@ -175,7 +175,7 @@ fn cli(t) = section({class: "section", id: "cli"}, [
       div({class: "compat reveal"}, [
         h3(t.compat_titre),
         p(t.compat_lead),
-        pre({class: "env"}, code([span({class: "env-k"}, "CC"), "=", span({class: "env-v"}, "ryvex-clang"), "\n", span({class: "env-k"}, "CXX"), "=", span({class: "env-v"}, "ryvex-clang++")])),
+        pre({class: "env"}, code([span({class: "env-k"}, "CC"), "=", span({class: "env-v"}, "\"ryvex cc\""), "\n", span({class: "env-k"}, "CXX"), "=", span({class: "env-v"}, "\"ryvex c++\"")])),
         p({class: "warning"}, [icones.bouclier, span(t.compat_note)]),
       ]),
     ]),

@@ -47,6 +47,16 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-cli` | the `ryvex` command |
 | `ryvex-fuzz` | differential testing: random programs from a seed (integers of every width, floats, memory, loops, calls with arguments on the stack, functions returning up to seven results, loops that test the memory they walk, conditions of several comparisons, pages taken away so that a load moved too early stops the program), run by the interpreter, after the optimizer at O1 and O2, and compiled by every Linux backend, natively or under QEMU, and to WebAssembly, run by Node.js; a program that differs is reduced and printed with its seed (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` for a long run). Against LLVM too: random C programs, defined by construction, built by clang and by RYVEX for the same target must print the same (`ryvex fuzz --against llvm`) |
 
+### RYVEX or LLVM: your choice
+
+You choose who compiles, RYVEX or LLVM, for Rust, C++, Swift, LLVM IR and C: `--compiler ryvex|llvm` for one
+command, `RYVEX_COMPILER` for a shell, `ryvex compiler use llvm --for swift` for a language, `ryvex compiler use
+llvm` for all; `ryvex compiler list` shows what is chosen and why, `ryvex compiler forget` goes back. Without a
+choice RYVEX compiles; only for Rust, where its backend is not installed, LLVM does, and a line says so. One never
+replaces the other in silence: if the compiler you chose refuses or is missing, the build fails and says what to do.
+`ryvex c++` and `ryvex swiftc` take the command lines of clang++ and swiftc (`make CXX="ryvex c++"`,
+`CMAKE_CXX_COMPILER`), which must be installed: they read the source and link.
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # the module at -O2

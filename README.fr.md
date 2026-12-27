@@ -47,6 +47,17 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-cli` | la commande `ryvex` |
 | `ryvex-fuzz` | les tests différentiels : des programmes aléatoires tirés d'une graine (entiers de toutes les largeurs, flottants, mémoire, boucles, appels avec des arguments sur la pile, fonctions rendant jusqu'à sept résultats, boucles qui testent la mémoire qu'elles parcourent, conditions de plusieurs comparaisons, pages retirées pour qu'une lecture faite trop tôt arrête le programme), exécutés par l'interpréteur, après l'optimiseur en O1 et O2, et compilés par chaque backend Linux, en natif ou sous QEMU, et en WebAssembly, exécuté par Node.js ; un programme qui diffère est réduit et affiché avec sa graine (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` pour une longue série). Face à LLVM aussi : des programmes C aléatoires, définis par construction, construits par clang et par RYVEX pour la même cible doivent afficher la même chose (`ryvex fuzz --against llvm`) |
 
+### RYVEX ou LLVM : à vous de choisir
+
+Vous choisissez qui compile, RYVEX ou LLVM, pour Rust, C++, Swift, le LLVM IR et C : `--compiler ryvex|llvm` pour
+une commande, `RYVEX_COMPILER` pour un terminal, `ryvex compiler use llvm --for swift` pour un langage, `ryvex
+compiler use llvm` pour tous ; `ryvex compiler list` montre ce qui est choisi et pourquoi, `ryvex compiler forget`
+l'oublie. Sans choix, RYVEX compile ; pour Rust seulement, si son backend n'est pas installé, c'est LLVM, et une
+ligne le dit. L'un ne remplace jamais l'autre en silence : si le compilateur choisi refuse ou manque, la compilation
+échoue et dit quoi faire. `ryvex c++` et `ryvex swiftc` prennent les lignes de commande de clang++ et de swiftc
+(`make CXX="ryvex c++"`, `CMAKE_CXX_COMPILER`), qui doivent être installés : ils lisent le code source et font
+l'édition de liens.
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # le module en -O2
