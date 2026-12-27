@@ -787,7 +787,11 @@ pub fn assembly(object: &[u8], title: &str) -> Result<String> {
             _ => Mode::Bytes,
         };
         let mut pos = 0u64;
-        let places: Vec<u64> = events.keys().copied().chain([sec.size]).collect();
+        let mut places: Vec<u64> = events.keys().copied().collect();
+        // The bytes after the last of them; a label may be at the end itself.
+        if places.last() != Some(&sec.size) {
+            places.push(sec.size);
+        }
         let none = vec![];
         for place in places {
             // The bytes up to here.
