@@ -4005,7 +4005,7 @@ mod tests {
     /// stored, stays.
     #[test]
     fn variables_are_reached_from_the_frame() {
-        let (p, w, x) = (Reg::virt(0), Reg::virt(1), Reg::virt(2));
+        let (p, w, x, y) = (Reg::virt(0), Reg::virt(1), Reg::virt(2), Reg::virt(3));
         let at = FrameRef::Slot(0);
         let load = |base| Inst::Load { s: Size::D, dst: x, base, index: None, off: 4 };
         let store = Inst::Store { s: Size::Q, src: p, base: p, index: Some((x, 8)), off: 8 };
@@ -4016,6 +4016,10 @@ mod tests {
             load(p),
             store,
             load(w),
+            // The address of one variable or of another.
+            Inst::LeaFrame { dst: y, at },
+            Inst::LeaFrame { dst: y, at: FrameRef::Slot(1) },
+            load(y),
         ];
         let mut blocks = vec![VBlock { insts, succs: vec![], marks: vec![] }];
         frame_operands(&mut blocks);
@@ -4033,6 +4037,7 @@ mod tests {
         read.sort();
         assert_eq!(read, [p, x]);
         assert!(matches!(insts[5], Inst::Load { base, .. } if base == w));
+        assert!(matches!(insts[8], Inst::Load { base, .. } if base == y));
     }
 
     /// A zero before a rotation keeps the flags that a jump reads after it:
