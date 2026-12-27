@@ -20,6 +20,8 @@ pub struct Sweep {
     pub other: CType,
     pub index: CType,
     pub down: bool,
+    /// Whether it reads `b` from its last element.
+    pub back: bool,
     /// How many turns, modulo [`TURNS`].
     pub turns: Expr,
     /// Where it reads and writes in `m`; it may only read.
@@ -41,6 +43,12 @@ pub enum Act {
     Shift(BinOp, u32, bool),
     /// `x = a op b ? x : c`, compared in the type of the elements.
     Choose(BinOp, Src, Src, Src),
+    /// `x > a ? x - a : 0`, compared as they are read.
+    Less(Src),
+    /// The difference without its sign.
+    Apart(Src),
+    /// The mean of the two, more than half.
+    Mean(Src),
     /// The low bits, extended as those of an integer of the type.
     Cut(CType),
 }
@@ -85,12 +93,16 @@ impl Sweep {
         if self.down {
             forms.push(Sweep { down: false, ..self.clone() });
         }
+        if self.back {
+            forms.push(Sweep { back: false, ..self.clone() });
+        }
         forms
     }
 
     /// Its parts, for the size of a program.
     pub(super) fn size(&self) -> usize {
-        self.acts.len() + self.sum.is_some() as usize + self.to.is_some() as usize + self.down as usize
+        let ways = self.down as usize + self.back as usize;
+        self.acts.len() + self.sum.is_some() as usize + self.to.is_some() as usize + ways
     }
 }
 
@@ -119,7 +131,7 @@ impl Gen {
         };
         let mut acts = vec![];
         for _ in 0..self.rng.below(5) {
-            acts.push(match self.rng.below(10) {
+            acts.push(match self.rng.below(13) {
                 _ if ty.is_float() && self.rng.chance(70) => {
                     let op = self.rng.pick(&[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div]);
                     Act::With(op, self.src())
@@ -132,6 +144,9 @@ impl Gen {
                     let op = self.rng.pick(&[BinOp::Shl, BinOp::Shr]);
                     Act::Shift(op, self.rng.below(32) as u32, self.rng.chance(50))
                 }
+                10 if !ty.is_float() => Act::Less(self.src()),
+                11 if !ty.is_float() => Act::Apart(self.src()),
+                12 if !ty.is_float() => Act::Mean(self.src()),
                 7 if !ty.is_float() => Act::Cut(self.rng.pick(&[I8, U8, I16, U16, I32, U32])),
                 _ => Act::Choose(self.rng.pick(&COMPARE), self.src(), self.src(), self.src()),
             });
@@ -153,7 +168,8 @@ impl Gen {
             ty,
             other,
             index: self.rng.pick(&[I32, I32, U32, I64, U64]),
-            down: self.rng.chance(15),
+            down: self.rng.chance(35),
+            back: self.rng.chance(15),
             turns: self.expr(I32, 1),
             from: self.rng.below((ROOM - TURNS) as u64) as u32,
             to,
@@ -178,6 +194,7 @@ impl Writer<'_> {
         let src = |x: Src| match x {
             Src::X => "x".into(),
             Src::A => format!("({w})a[i]"),
+            Src::B if s.back => format!("({w})b[n - 1 - i]"),
             Src::B => format!("({w})b[i]"),
             Src::K => format!("({w})k"),
             Src::Index => format!("({w})i"),
@@ -219,6 +236,9 @@ impl Writer<'_> {
                 Act::Choose(op, a, b, c) => {
                     format!("    x = ({t})({}) {} ({t})({}) ? x : {};", src(a), op.sign(), src(b), src(c))
                 }
+                Act::Less(y) => format!("    x = x > {0} ? x - {0} : 0;", src(y)),
+                Act::Apart(y) => format!("    x = x > {0} ? x - {0} : {0} - x;", src(y)),
+                Act::Mean(y) => format!("    x = (x + {} + 1) >> 1;", src(y)),
                 Act::Cut(to) => format!("    x = ({w})({})x;", to.name()),
             });
         }

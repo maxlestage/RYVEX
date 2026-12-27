@@ -67,6 +67,54 @@ pub fn min_max(f: &Function, c: Blend) -> Option<MinMax> {
     Some(MinMax { lane, greatest, signed, a: c.a, b: c.b })
 }
 
+/// `a - b` where `a` is the greater, 0 elsewhere, of unsigned lanes
+/// (`psubusb`, `uqsub`), and what it is made of: the difference, then the
+/// comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saturated {
+    pub lane: Lane,
+    pub a: Value,
+    pub b: Value,
+    pub made: [Value; 2],
+}
+
+/// The subtraction that stops at 0 that an instruction makes, when it is
+/// one: `(a >= b) & (a - b)`.
+pub fn saturated(f: &Function, v: Value) -> Option<Saturated> {
+    let Inst::VBin(BinOp::And, x, y) = *f.inst(v) else { return None };
+    let of = |mask: Value, sub: Value| {
+        let (Inst::VIcmp(cond, p, q), Inst::VBin(BinOp::Sub, a, b)) = (f.inst(mask), f.inst(sub)) else {
+            return None;
+        };
+        let (a, b) = (*a, *b);
+        let greater = match cond {
+            ICond::Ugt | ICond::Uge => (*p, *q) == (a, b),
+            ICond::Ult | ICond::Ule => (*p, *q) == (b, a),
+            _ => false,
+        };
+        greater.then(|| Some(Saturated { lane: f.ty(a)?.lane()?, a, b, made: [sub, mask] })).flatten()
+    };
+    of(x, y).or_else(|| of(y, x))
+}
+
+/// The instructions of a block that its subtractions that stop at 0 leave
+/// out, those that `taken` says the backend makes whole.
+pub fn saturated_left_out(
+    f: &Function,
+    insts: &[Value],
+    uses: &[u32],
+    taken: &dyn Fn(Saturated) -> bool,
+) -> Vec<Value> {
+    let mut out = vec![];
+    for s in insts.iter().filter_map(|&v| saturated(f, v)) {
+        let once = |x: Value| uses[x.index()] == 1 && insts.contains(&x);
+        if once(s.made[0]) && taken(s) {
+            out.extend(s.made.into_iter().filter(|&m| once(m)));
+        }
+    }
+    out
+}
+
 /// The instructions of a block that a choice which `taken` says the
 /// backend makes whole leaves out: read only there, and made in the block.
 /// `taken` says whether the comparison is left out too. An instruction left
@@ -182,6 +230,32 @@ b0:
         assert_eq!(of("uge", "v1"), Some((true, false)));
         assert_eq!(of("ugt", "v0"), Some((false, false)));
         assert_eq!(of("eq", "v0"), None);
+    }
+
+    #[test]
+    fn subtractions_that_stop_at_0() {
+        let of = |cond: &str, twice: bool| {
+            let text = format!(
+                "export fn @f(i16x8, i16x8) -> i16x8 {{
+b0:
+  v0:i16x8 = param 0
+  v1:i16x8 = param 1
+  v2:i16x8 = vicmp {cond} v0, v1
+  v3:i16x8 = vsub v0, v1
+  v4:i16x8 = vand v2, v3
+  v5:i16x8 = vadd v4, {}
+  ret v5
+}}
+",
+                if twice { "v3" } else { "v4" }
+            );
+            let m = ryvex_ir::parse::module(&text).expect("the text");
+            let f = &m.functions[0];
+            saturated_left_out(f, &f.blocks[0].insts, &f.use_counts(), &|_| true).len()
+        };
+        assert_eq!([of("uge", false), of("ugt", false)], [2, 2]);
+        assert_eq!(of("uge", true), 0);
+        assert!(["ule", "ult", "sge", "sgt", "eq"].iter().all(|c| of(c, false) == 0));
     }
 
     /// `v7 ^ v8 & (v7 ^ v5)`, whose `v7 ^ v5` is a choice too when `v5`

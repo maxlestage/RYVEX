@@ -74,6 +74,9 @@ const UMOV: u32 = 0x0e00_3c00;
 const INS_GENERAL: u32 = 0x4e00_1c00;
 const INS_ELEMENT: u32 = 0x6e00_0400;
 const EXT: u32 = 0x6e00_0000;
+const REV64: u32 = 0x4e20_0800;
+/// The difference of unsigned lanes, 0 where it would be negative.
+const UQSUB: u32 = 0x6e20_2c00;
 const TBL: u32 = 0x4e00_0000;
 /// `zip1`, `zip2`: the lanes of the low, or the high, halves in turn;
 /// `uzp1`, `uzp2`: every other lane, from the first or the second.
@@ -109,6 +112,8 @@ enum Plan {
     Ext(usize, usize, u8),
     /// [`ZIP1`] and the others, of two operands.
     Zip(u32, usize, usize),
+    /// The lanes of each half in the other order: `rev64`.
+    Turn(usize),
     /// `tbl` of the bytes.
     Table,
 }
@@ -132,6 +137,10 @@ fn plan(lane: Lane, picks: &[u8; 16]) -> Plan {
         && picks.iter().enumerate().all(|(i, &p)| p as usize == base + (first - base + i) % n)
     {
         return Plan::Ext(src(picks[0]), src(picks[0]), ((first - base) * lane.bytes() as usize) as u8);
+    }
+    let half = n / 2;
+    if picks.iter().enumerate().all(|(i, &p)| p as usize == base + i / half * half + half - 1 - i % half) {
+        return Plan::Turn(src(picks[0]));
     }
     for (word, first, step) in [(ZIP1, 0, 1), (ZIP2, n / 2, 1), (UZP1, 0, 2), (UZP2, 1, 2)] {
         // The operand and the lane of it that lane `i` is.
@@ -266,6 +275,7 @@ impl Lower<'_> {
                         let size = lane.bytes().trailing_zeros() << 22;
                         self.neon3(word | size, d, ops[x], ops[y])
                     }
+                    Plan::Turn(s) => self.neon2(REV64 | lane.bytes().trailing_zeros() << 22, d, ops[s]),
                     Plan::Table => {
                         // The bytes of each lane; those of the second operand
                         // from 16, which `tbl` of the first gives as 0 (and
@@ -356,6 +366,13 @@ impl Lower<'_> {
 
     fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        // Every lane has it.
+        if let Some(s) = blend::saturated(&self.p.func, v)
+            && self.fused[s.made[0].index()]
+        {
+            let (ra, rb, d) = (self.reg(s.a), self.reg(s.b), self.reg(v));
+            return self.neon3(UQSUB | size(lane), d, ra, rb);
+        }
         if let Some(c) = blend::blend(&self.p.func, v)
             && self.fused[c.made[1].index()]
         {
@@ -435,6 +452,9 @@ mod tests {
         assert_eq!(plan(Lane::I32, &picks(&[7, 0, 1, 2])), Plan::Ext(1, 0, 12));
         assert_eq!(plan(Lane::I16, &picks(&[2, 3, 4, 5, 6, 7, 0, 1])), Plan::Ext(0, 0, 4));
         assert_eq!(plan(Lane::I32, &picks(&[3, 2, 1, 0])), Plan::Table);
+        assert_eq!(plan(Lane::I32, &picks(&[1, 0, 3, 2])), Plan::Turn(0));
+        assert_eq!(plan(Lane::I16, &picks(&[11, 10, 9, 8, 15, 14, 13, 12])), Plan::Turn(1));
+        assert_eq!(plan(Lane::I64, &picks(&[1, 0])), Plan::Ext(0, 0, 8));
         assert_eq!(plan(Lane::I32, &picks(&[0, 4, 1, 5])), Plan::Zip(ZIP1, 0, 1));
         assert_eq!(plan(Lane::F32, &picks(&[6, 2, 7, 3])), Plan::Zip(ZIP2, 1, 0));
         assert_eq!(plan(Lane::I16, &picks(&[0, 2, 4, 6, 8, 10, 12, 14])), Plan::Zip(UZP1, 0, 1));

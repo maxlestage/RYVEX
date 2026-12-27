@@ -837,6 +837,11 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         for (_, made) in ryvex_codegen::blend::left_out(f, &data.insts, &p.uses, &taken) {
             made.iter().for_each(|m| l.fused[m.index()] = true);
         }
+        // A subtraction that stops at 0: `psubusb`, `psubusw`.
+        let taken = |s| l.saturated(s).is_some();
+        for m in ryvex_codegen::blend::saturated_left_out(f, &data.insts, &p.uses, &taken) {
+            l.fused[m.index()] = true;
+        }
         // A negation of a float read once, by a multiplication-addition of
         // the block: `vfnmadd`, `vfmsub` or `vfnmsub` negate it; so is one
         // of a vector of floats (its sign bits flipped).

@@ -235,6 +235,113 @@ fn a_store_close_after_a_load() {
     }
 }
 
+/// The turn `i` at the elements `n - 1 - i` of `d` and `b`, or of the
+/// arrays named: from the last to the first, or towards one another.
+fn turned(ty: &str, shift: u32, down: &str, op: &str) -> String {
+    let at = |name: char| if down.contains(name) { "v32" } else { "v21" };
+    let body = format!(
+        "  v21:i64 = shl v10, v20
+  v31:i64 = sub v19, v10
+  v32:i64 = shl v31, v20
+  v22:i64 = add v7, {}
+  v23:ptr = bitcast v22
+  v24:{ty} = load v23
+  v25:i64 = add v8, {}
+  v26:ptr = bitcast v25
+  v27:{ty} = load v26
+  {op}
+  v29:i64 = add v6, {}
+  v30:ptr = bitcast v29
+  store v28, v30",
+        at('a'),
+        at('b'),
+        at('d')
+    );
+    a_loop(&format!("  v20:i64 = iconst {shift}\n  v19:i64 = sub v3, v5"), "", &body, "  ret v4")
+}
+
+/// Accesses that go down through the memory, all of them or some.
+#[test]
+fn from_the_last_element_to_the_first() {
+    for (ty, shift, lanes, downs) in [
+        ("i8", 0, 16, &["dab", "d"][..]),
+        ("i16", 1, 16, &["ab"]),
+        ("i32", 2, 8, &["dab", "a", "db"]),
+        ("i64", 3, 4, &["d"]),
+    ] {
+        for down in downs {
+            check(&turned(ty, shift, down, &format!("v28:{ty} = sub v24, v27")), lanes);
+        }
+    }
+    check(&turned("f32", 2, "a", "v28:f32 = fsub v24, v27"), 8);
+    check(&turned("f64", 3, "dab", "v28:f64 = fsub v24, v27"), 4);
+    // The number of the turn, in the lanes of each order.
+    for down in ["dab", "b"] {
+        check(&turned("i32", 2, down, "v40:i32 = trunc v10\n  v41:i32 = xor v24, v27\n  v28:i32 = add v40, v41"), 8);
+    }
+}
+
+/// `p[-i + distance] = p[-i] + 1` of `i32`s: a store above the load is now
+/// one that a turn after it does not read.
+#[test]
+fn a_store_close_after_a_load_going_down() {
+    let along = |distance: i64| {
+        let body = format!(
+            "  v21:i64 = shl v10, v20
+  v22:i64 = sub v18, v21
+  v23:ptr = bitcast v22
+  v24:i32 = load v23
+  v28:i32 = add v24, v19
+  store v28, v23{:+}",
+            4 * distance
+        );
+        a_loop(
+            "  v20:i64 = iconst 2\n  v19:i32 = iconst 1\n  v18:i64 = add v7, v7\n  v17:i64 = sub v18, v7",
+            "",
+            &body,
+            "  ret v4",
+        )
+        .replace("v22:i64 = sub v18", "v22:i64 = sub v17")
+    };
+    for distance in 1..8 {
+        refused(&along(-distance), "a turn reads or writes what a turn close to it writes");
+    }
+    for distance in [-9, -8, 0, 1, 7, 8, 9] {
+        check(&along(distance), 8);
+    }
+}
+
+/// `d[i] = a[i] > y ? a[i] - y : 0` in lanes as wide as the elements, `y`
+/// an element of `b` or any number that does not change.
+#[test]
+fn subtractions_that_stop_at_0() {
+    let of = |ty: &str, shift: u32, y: &str, choice: &str| {
+        let op = format!(
+            "v40:i32 = zext v24
+  v41:i32 = {y}
+  {choice}
+  v28:{ty} = trunc v44"
+        );
+        let whole = elements(ty, shift, &op);
+        whole.replace(
+            "  v20:i64 = iconst",
+            "  v18:i32 = trunc v3\n  v19:i32 = iconst 0\n  v17:i32 = sub v19, v18\n  v20:i64 = iconst",
+        )
+    };
+    let greater = "v42:i8 = icmp uge v40, v41\n  v43:i32 = sub v40, v41\n  v44:i32 = select v42, v43, v19";
+    let less = "v42:i8 = icmp ule v40, v41\n  v43:i32 = sub v40, v41\n  v44:i32 = select v42, v19, v43";
+    // The number of the turns, and a number that no lane holds, which gives 0.
+    for (ty, shift, y, choice) in [
+        ("i8", 0, "zext v27", less),
+        ("i8", 0, "copy v17", greater),
+        ("i16", 1, "zext v27", greater),
+        ("i16", 1, "copy v18", less),
+        ("i16", 1, "copy v17", greater),
+    ] {
+        check(&of(ty, shift, y, choice), 16);
+    }
+}
+
 #[test]
 fn reductions() {
     let sum = |ty: &str, op: &str| {

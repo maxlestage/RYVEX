@@ -201,6 +201,8 @@ impl Sse {
     pub const PSUBW: Sse = Sse::of(0x66, 0xf9);
     pub const PSUBD: Sse = Sse::of(0x66, 0xfa);
     pub const PSUBQ: Sse = Sse::of(0x66, 0xfb);
+    pub const PSUBUSB: Sse = Sse::of(0x66, 0xd8);
+    pub const PSUBUSW: Sse = Sse::of(0x66, 0xd9);
     pub const PMULLW: Sse = Sse::of(0x66, 0xd5);
     pub const PMULUDQ: Sse = Sse::of(0x66, 0xf4);
     pub const PAND: Sse = Sse::of(0x66, 0xdb);

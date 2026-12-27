@@ -15,8 +15,8 @@
 //! until the sum ([`Widen::natural`]).
 
 use super::reduce::{Kind, Reduction};
-use super::{Steps, lane_type};
-use crate::util::int_const;
+use super::{Choice, Steps, lane_type};
+use crate::util::{int_const, mask};
 use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value, Vectors};
 use std::collections::HashMap;
 
@@ -62,6 +62,11 @@ pub(super) struct Widths {
     /// The shifts right of numbers that are never negative: with zeros or
     /// with the sign, the same.
     pub logical: Vec<Value>,
+    /// The choices that are `x - y` where `x` is the greater and 0
+    /// elsewhere, of numbers never negative that their lanes hold: `x` and
+    /// `y`, the greatest number of the lanes for a `y` above it that does
+    /// not change.
+    pub saturated: HashMap<Value, (Value, Value)>,
     /// The counters read as numbers by the vectors.
     pub counters: Vec<Value>,
     /// The instructions of a turn of the vector loop, and those of a turn
@@ -142,6 +147,7 @@ impl Widths {
             compared: HashMap::new(),
             tested: HashMap::new(),
             logical: vec![],
+            saturated: HashMap::new(),
             counters: vec![],
             costs: (0, 0),
         };
@@ -263,6 +269,9 @@ impl Widen<'_, '_> {
         let Some(t) = f.ty(v).filter(|t| t.is_int()) else { return full(64) };
         let all = full(self.bits(v));
         let r = |x: Value| self.range(x);
+        if let Some((x, ..)) = self.saturated(v) {
+            return (0, r(x).1);
+        }
         let corners = |a: Range, b: Range, op: fn(i128, i128) -> i128| {
             let c = [op(a.0, b.0), op(a.0, b.1), op(a.1, b.0), op(a.1, b.1)];
             (c.into_iter().min().expect("four"), c.into_iter().max().expect("four"))
@@ -334,12 +343,62 @@ impl Widen<'_, '_> {
         }
     }
 
+    /// The numbers of a choice `x > y ? x - y : 0`, and the lanes that hold
+    /// both, of up to 16 bits: the targets have this operation, and a `y`
+    /// that does not change may be any number (see [`Widths::saturated`]).
+    fn saturated(&self, v: Value) -> Option<(Value, Value, u32)> {
+        let (f, s) = (self.st.f, self.st.s);
+        let (c, a, b) = match (f.inst(v), s.choices.get(&v)) {
+            (&Inst::Select(c, a, b), _) => (c, a, b),
+            (Inst::Phi(_), Some(Choice::If(c, a, b))) => match (&**a, &**b) {
+                (&Choice::Of(a), &Choice::Of(b)) => (*c, a, b),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Inst::Icmp(p, x, y) = *f.inst(c) else { return None };
+        let (p, a) = match (int_const(f, a), int_const(f, b)) {
+            (_, Some(0)) => (p, a),
+            (Some(0), _) => (p.invert(), b),
+            _ => return None,
+        };
+        let (p, x, y) =
+            if matches!(p, ICond::Ult | ICond::Ule | ICond::Slt | ICond::Sle) { (p.swap(), y, x) } else { (p, x, y) };
+        let signed = matches!(p, ICond::Sgt | ICond::Sge);
+        if !signed && !matches!(p, ICond::Ugt | ICond::Uge) || !s.has(c) || !s.has(a) {
+            return None;
+        }
+        match *f.inst(a) {
+            Inst::Bin(BinOp::Sub, m, n, _) if (m, n) == (x, y) => {}
+            Inst::Bin(BinOp::Add, m, n, _)
+                if m == x
+                    && let (Some(j), Some(k)) = (int_const(f, n), int_const(f, y))
+                    && j.wrapping_add(k) & mask(f.ty(y)?) == 0 => {}
+            _ => return None,
+        }
+        let ry = self.range(y);
+        if self.range(x).0 < 0 || signed && ry.0 < 0 || !s.has(x) || self.st.step(x).is_some() {
+            return None;
+        }
+        let mut w = fits(self.range(x), false);
+        if s.has(y) && self.st.step(y) != Some(0) {
+            if ry.0 < 0 || self.st.step(y).is_some() {
+                return None;
+            }
+            w = w.max(fits(ry, false));
+        }
+        (w <= 16 && w <= self.bits(v)).then_some((x, y, w))
+    }
+
     fn natural_of(&self, v: Value) -> u32 {
         let f = self.st.f;
         let Some(t) = f.ty(v) else { return 8 };
         let bits = self.bits(v);
         if !t.is_int() || self.st.step(v).is_some() {
             return bits;
+        }
+        if let Some((_, _, w)) = self.saturated(v) {
+            return w;
         }
         let of = |list: &[Value]| list.iter().map(|&a| self.natural(a)).max().unwrap_or(8);
         let from = match *f.inst(v) {
@@ -471,6 +530,16 @@ impl Widen<'_, '_> {
         let e = round(d).min(bits).min(n);
         let exact = e < round(d);
         let mut held = e;
+        if let Some((x, y, w)) = self.saturated(v) {
+            self.need(x, w)?;
+            self.need(y, w)?;
+            self.out.saturated.insert(v, (x, y));
+            self.out.of.insert(v, (w, Held::Number));
+            if w < round(d) {
+                self.out.exact.insert(v, false);
+            }
+            return Ok(());
+        }
         // The narrowest lanes of a product or of a shift.
         let least = |w: u32| if self.vectors == Vectors::Sse2 { w.max(16) } else { w };
         match *f.inst(v) {
@@ -676,6 +745,7 @@ impl Widen<'_, '_> {
                 list.iter().map(|&a| read(a, bits, is_mask && !matches!(inst, Inst::Icmp(..)))).sum::<u32>()
             };
             let (each, more, one) = match *inst {
+                _ if let Some(&(x, y)) = self.out.saturated.get(&v) => (1, args(&[x, y]), 3),
                 Inst::Load(..) => (1, 0, 1),
                 Inst::Icmp(_, a, b) => {
                     let c = self.out.compared[&v];

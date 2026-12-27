@@ -24,7 +24,9 @@
 //! is another number, and nothing in the IR allows that.
 //!
 //! Each access is at an address that grows by the size of what it reads or
-//! writes. What is computed is what the lanes of the vectors of the target
+//! writes at each turn, or lessens by it. Where most go down, the lanes hold
+//! the turns from the last to the first, as the memory does; the lanes of an
+//! access that goes the other way are turned over. What is computed is what the lanes of the vectors of the target
 //! compute ([`widths`]); an integer is computed in lanes as narrow as what
 //! is read of it allows (C computes the sum of two bytes in an `int`, of
 //! which `p[i] = a[i] + b[i]` keeps a byte).
@@ -607,12 +609,31 @@ impl Plan {
             None if nested => (8, trip.cost()),
             None => (one.max(8), trip.cost()),
         };
-        let far = |&(x, y): &(usize, usize)| if deps.accesses[x].bytes == deps.accesses[y].bytes { 5 } else { 9 };
+        let far = |&(x, y): &(usize, usize)| {
+            let (x, y) = (&deps.accesses[x], &deps.accesses[y]);
+            match (x.bytes == y.bytes && x.down == y.down, x.down as u64 + y.down as u64) {
+                (true, _) => 5,
+                (false, down) => 9 + 2 * down,
+            }
+        };
         let around = AROUND
             + tests
             + deps.checks.iter().map(far).sum::<u64>()
             + 4 * (extensions.len() + reductions.len()) as u64;
-        let (vector, scalar) = widths.costs;
+        let (mut vector, scalar) = widths.costs;
+        // The lanes turned over.
+        for a in deps.accesses.iter().filter(|a| deps.turned(a)) {
+            let each = match (a.bytes, vectors) {
+                (8, _) | (4, Vectors::Sse2) => 1,
+                (2, Vectors::Sse2) => 3,
+                (_, Vectors::Sse2) => 6,
+                _ => 2,
+            };
+            vector += each * lanes * a.bytes / 16;
+        }
+        if 10 * vector > 8 * scalar * lanes {
+            return Err("no fewer instructions");
+        }
         let (whole, left) = (turns / lanes as u64, turns % lanes as u64);
         if around + whole * vector as u64 + left * scalar as u64 > turns * scalar as u64 * 9 / 10 {
             return Err("too much before the vectors for a few turns");

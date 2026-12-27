@@ -560,6 +560,10 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         for (_, made) in ryvex_codegen::blend::left_out(f, &data.insts, &p.uses, &taken) {
             made.iter().for_each(|m| l.fused[m.index()] = true);
         }
+        // A subtraction that stops at 0: `uqsub`.
+        for m in ryvex_codegen::blend::saturated_left_out(f, &data.insts, &p.uses, &|_| true) {
+            l.fused[m.index()] = true;
+        }
         // A product of integers that only an addition or a subtraction of
         // the block reads: `madd`, `msub`.
         for &v in &data.insts {

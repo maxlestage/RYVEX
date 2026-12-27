@@ -731,8 +731,24 @@ impl Lower<'_> {
         Some(if m.greatest { max } else { min })
     }
 
+    /// The subtraction of unsigned lanes that stops at 0.
+    pub(super) fn saturated(&self, s: blend::Saturated) -> Option<Sse> {
+        match s.lane {
+            Lane::I8 => Some(Sse::PSUBUSB),
+            Lane::I16 => Some(Sse::PSUBUSW),
+            _ => None,
+        }
+    }
+
     pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
+        if let Some(s) = blend::saturated(&self.p.func, v)
+            && self.fused[s.made[0].index()]
+            && let Some(sse) = self.saturated(s)
+        {
+            let (ra, rb, d) = (self.reg(s.a), self.reg(s.b), self.reg(v));
+            return self.sse3(sse, d, ra, rb);
+        }
         if let Some(c) = blend::blend(&self.p.func, v)
             && self.fused[c.made[1].index()]
             && let Some(sse) = self.least_or_greatest(c)

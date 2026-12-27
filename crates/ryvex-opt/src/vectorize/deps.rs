@@ -3,7 +3,9 @@
 //! See the documentation of [`super`]: the vector loop makes an access `X`
 //! of a turn `k` before an access `Y`, after `X` in the body, of a turn `j`
 //! before `k`, for the turns of one turn of the vector loop. Nothing else
-//! changes places.
+//! changes places. Where both go down through the memory, all is the same
+//! with the addresses in the other order; where one goes up and the other
+//! down, they must share no byte in all the turns.
 
 use super::{Steps, lane_type};
 use crate::alias::Analysis;
@@ -47,10 +49,19 @@ pub(super) struct Access {
     pub store: bool,
     pub addr: Value,
     pub offset: i32,
-    /// The bytes of an element, by which the address grows at each turn.
+    /// The bytes of an element, by which the address grows at each turn, or
+    /// lessens when it goes `down`.
     pub bytes: u32,
+    pub down: bool,
     pub first: Sum,
     tag: TypeTag,
+}
+
+impl Access {
+    /// How much the address grows at each turn.
+    fn step(&self) -> i32 {
+        if self.down { -(self.bytes as i32) } else { self.bytes as i32 }
+    }
 }
 
 pub(super) struct Deps {
@@ -58,12 +69,23 @@ pub(super) struct Deps {
     pub accesses: Vec<Access>,
     /// The pairs `(X, Y)` to compare before the loop, by their numbers.
     pub checks: Vec<(usize, usize)>,
+    /// Whether the lanes of the vectors hold the turns from the last to the
+    /// first, as the memory does where most accesses go down.
+    pub down: bool,
 }
 
 impl Deps {
+    /// Whether the lanes of the vectors hold the turns in the other order
+    /// than the memory does for this access: they are turned over.
+    pub(super) fn turned(&self, a: &Access) -> bool {
+        a.down != self.down
+    }
+
     pub(super) fn of(st: &Steps) -> Result<Deps, &'static str> {
         let f = st.f;
         let mut accesses = vec![];
+        // The bytes a turn accesses going up, and going down.
+        let mut ways = [0, 0];
         for &v in &st.s.body {
             let (addr, offset, t, store) = match *f.inst(v) {
                 Inst::Load(a, o) => (a, o, f.value_type(v), false),
@@ -71,14 +93,17 @@ impl Deps {
                 _ => continue,
             };
             let bytes = lane_type(t).ok_or("an access of a vector")?.bytes();
-            if st.signed(addr) != Some(bytes as i64) {
-                return Err("an access that does not go from an element to the next");
-            }
+            let down = match st.signed(addr) {
+                Some(k) if k == bytes as i64 => false,
+                Some(k) if k == -(bytes as i64) => true,
+                _ => return Err("an access that does not go from an element to the next"),
+            };
+            ways[down as usize] += bytes;
             let mut first = sum(st, addr, 12);
             first.konst = first.konst.wrapping_add(offset as i64 as u64);
-            accesses.push(Access { inst: v, store, addr, offset, bytes, first, tag: f.tag(v) });
+            accesses.push(Access { inst: v, store, addr, offset, bytes, down, first, tag: f.tag(v) });
         }
-        Ok(Deps { accesses, checks: vec![] })
+        Ok(Deps { accesses, checks: vec![], down: ways[1] > ways[0] })
     }
 
     /// Decides which pairs may meet, for a vector loop of `lanes`.
@@ -93,6 +118,12 @@ impl Deps {
                 // load before a store, or a store.
                 let apart = if y.store && !x.store { !x.tag.may_alias(y.tag) } else { x.tag.other_member(y.tag) };
                 if let Some(d) = y.first.minus(&x.first) {
+                    // Towards one another: by all their bytes.
+                    if x.down != y.down {
+                        self.checks.push((i, j));
+                        continue;
+                    }
+                    let d = if x.down { -d } else { d };
                     if x.bytes != y.bytes || (1..(lanes * x.bytes) as i64).contains(&d) {
                         return Err("a turn reads or writes what a turn close to it writes");
                     }
@@ -109,10 +140,10 @@ impl Deps {
             }
         }
         // Two accesses of the same place are compared once.
-        let mut seen: Vec<(&Sum, &Sum, u32, u32)> = vec![];
+        let mut seen: Vec<(&Sum, &Sum, i32, i32)> = vec![];
         let all = &self.accesses;
         self.checks.retain(|&(i, j)| {
-            let key = (&all[i].first, &all[j].first, all[i].bytes, all[j].bytes);
+            let key = (&all[i].first, &all[j].first, all[i].step(), all[j].step());
             let new = !seen.contains(&key);
             if new {
                 seen.push(key);

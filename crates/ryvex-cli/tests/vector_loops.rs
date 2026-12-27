@@ -6,6 +6,7 @@
 //!
 //! - every number of turns from 0 to 40 and some above;
 //! - the elements written 20 before to 20 after those read;
+//! - loops that go up or down, elements read from the other end;
 //! - arrays that start at the first byte of a page and end at the last one
 //!   of a page, the pages around not being accessible.
 //!
@@ -194,6 +195,10 @@ impl Gen {
         if !self.index {
             return format!("*{name}");
         }
+        // From the other end, where the loop does not change `n`.
+        if self.rng.one_in(8) {
+            return format!("{name}[n - 1 - (long)i]");
+        }
         if self.around && self.rng.one_in(3) {
             let k = self.rng.below(5) as i32 - 2;
             return format!("{name}[(long)i + {k}]");
@@ -225,8 +230,14 @@ impl Gen {
             return if float { format!("({x} > 1.0f)") } else { x };
         }
         let (x, y) = (self.int(depth - 1), self.int(depth - 1));
-        match self.rng.below(16) {
+        match self.rng.below(20) {
             0..=2 => format!("({x} + {y})"),
+            // What codecs do: a difference that stops at 0, one without its
+            // sign, a mean.
+            16 => format!("({x} {} {y} ? {x} - {y} : 0)", self.rng.pick(&[">", ">="])),
+            17 => format!("({x} < {y} ? 0 : {x} - {y})"),
+            18 => format!("({x} > {y} ? {x} - {y} : {y} - {x})"),
+            19 => format!("(({x} + {y} + {}) >> 1)", self.rng.below(2)),
             3 | 4 => format!("({x} - {y})"),
             5 => format!("({x} * {y})"),
             6 => format!("({x} & {y})"),
@@ -285,8 +296,8 @@ impl Gen {
         // Mostly elements of one size.
         self.a = if self.rng.one_in(3) { any(&mut self.rng) } else { self.d };
         self.b = if self.rng.one_in(3) { any(&mut self.rng) } else { self.a };
-        let style = self.rng.below(12);
-        self.index = !(4..=6).contains(&style);
+        let style = self.rng.below(17);
+        self.index = !(4..=6).contains(&style) && style < 15;
         self.around = self.index && self.rng.one_in(5);
         let (d, a, b) = (self.d, self.a, self.b);
         let mut body = String::new();
@@ -354,6 +365,19 @@ impl Gen {
                 "for (; m > 0; m--, i++)".into()
             }
             10 => "for (long i = 0; i <= n - 1; i++)".into(),
+            // From the last to the first.
+            12 => "for (long i = n - 1; i >= 0; i--)".into(),
+            13 => format!("for ({} i = n; i-- > 0;)", self.rng.pick(&["i32", "u32", "size_t", "i16"])),
+            14 => "for (int i = (int)n - 1; i != -1; i--)".into(),
+            15 => {
+                before += "    d += n; a += n; b += n;\n";
+                "for (u32 m = n; m; m--)".into()
+            }
+            16 => {
+                least = 1;
+                before += "    d += n; a += n; b += n; u32 m = n;\n";
+                "do".into()
+            }
             _ => "for (long i = 0; i < n; i++)".into(),
         };
         if style == 5 || style == 6 {
@@ -362,7 +386,14 @@ impl Gen {
         if style == 4 {
             body += "        d++; a++; b++;\n";
         }
-        let tail = if style == 7 { " while (++i < n);" } else { "" };
+        if style > 14 {
+            body = format!("        d--; a--; b--;\n{body}");
+        }
+        let tail = match style {
+            7 => " while (++i < n);",
+            16 => " while (--m);",
+            _ => "",
+        };
         let k = self.rng.pick(&["u8", "i16", "i32", "u32", "i64"]);
         let text = format!(
             "u64 f{n}(void *d_, const void *a_, void *b_, long n, long k_) {{\n    {} *d = d_; const {} *a = a_; {} *b = b_;\n    {k} k = k_; float kf = k;\n{before}    {head} {{\n{body}    }}{tail}\n    return {after};\n}}\n\n",

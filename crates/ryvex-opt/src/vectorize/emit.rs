@@ -1,6 +1,7 @@
 //! The loop rewritten: the blocks before it, the vector loop, and what
 //! joins them to the loop as it was (see the documentation of [`super`]).
 
+use super::deps::Access;
 use super::reduce::{Kind, unsigned};
 use super::trip::strict;
 use super::widths::{Held, shifts};
@@ -193,7 +194,8 @@ struct Emit<'f, 'p> {
     phis: Vec<(Value, Value, Value)>,
     /// The addresses made at this turn: the access they are of.
     bases: Vec<(usize, Value)>,
-    /// The counter of the vector loop, and whether it counts bytes.
+    /// The counter of the vector loop, and whether it counts bytes. It goes
+    /// down from 0 when the accesses do ([`super::deps::Deps::down`]).
     turns: Option<(Value, bool)>,
     end: Block,
     /// The blocks that go to the loop as it was without the vector loop,
@@ -487,12 +489,27 @@ impl Emit<'_, '_> {
 
     /// Checks that two accesses do not meet (see [`super::deps`]).
     fn apart(&mut self, x: usize, y: usize, turns: Value) {
-        let (x, y) = (&self.p.deps.accesses[x], &self.p.deps.accesses[y]);
-        let (xa, ya) = (self.first(x.addr), self.first(y.addr));
-        let (xa, ya) = (self.number(xa), self.number(ya));
+        let all = &self.p.deps.accesses;
+        let (mut x, mut y) = (&all[x], &all[y]);
+        let near = x.bytes == y.bytes && x.down == y.down;
+        if near && x.down {
+            (x, y) = (y, x);
+        }
+        // The first bytes that each reads or writes, or for `near` the bytes
+        // of its first turn.
+        let mut low = |a: &Access| {
+            let at = self.first(a.addr);
+            let at = self.number(at);
+            if near || !a.down {
+                return (at, a.offset as i64);
+            }
+            let all = self.times(turns, a.bytes as u64, Type::I64);
+            (self.bin(BinOp::Sub, at, all), a.offset as i64 + a.bytes as i64)
+        };
+        let ((xa, xo), (ya, yo)) = (low(x), low(y));
         let d = self.bin(BinOp::Sub, ya, xa);
-        let more = (y.offset as i64).wrapping_sub(x.offset as i64);
-        if x.bytes == y.bytes {
+        let more = yo.wrapping_sub(xo);
+        if near {
             let d = self.add_const(d, (more - 1) as u64);
             let least = self.int(Type::I64, (self.p.lanes * x.bytes - 1) as u64);
             let c = self.icmp(ICond::Uge, d, least);
@@ -524,7 +541,9 @@ impl Emit<'_, '_> {
         let p = self.p;
         let bytes = p.deps.accesses.first().map_or(1, |a| a.bytes);
         let same = p.deps.accesses.iter().all(|a| a.bytes == bytes);
+        // It counts down when the accesses go down.
         let unit = if same { bytes as u64 } else { 1 };
+        let unit = if p.deps.down { unit.wrapping_neg() } else { unit };
         let limit = self.times(m, unit, Type::I64);
         let zero = self.int(Type::I64, 0);
         let n = self.f.add_inst(Inst::Phi(vec![]), Some(Type::I64));
@@ -585,7 +604,7 @@ impl Emit<'_, '_> {
             }
             out.insert(r, next);
         }
-        let by = self.int(Type::I64, p.lanes as u64 * unit);
+        let by = self.int(Type::I64, (p.lanes as u64).wrapping_mul(unit));
         let next = self.put(Inst::Bin(BinOp::Add, n, by, Wrap::NONE), Type::I64);
         let c = self.put(Inst::Icmp(ICond::Ne, next, limit), Type::I8);
         self.phis.push((n, zero, next));
@@ -754,11 +773,14 @@ impl Emit<'_, '_> {
     /// The vectors of a counter: its value on each turn.
     fn counter(&mut self, v: Value, l: Lane, k: u64) -> Vec<Value> {
         let first = self.first(v);
+        // The turn of each lane.
+        let down = self.p.deps.down;
+        let turn = |i: u32| (if down { l.count() - 1 - i } else { i }) as u64;
         let t = Type::Vector(l);
         let at = std::mem::replace(&mut self.at, self.start);
-        let from = self.lanes(l, |i| k.wrapping_mul(i as u64));
+        let from = self.lanes(l, |i| k.wrapping_mul(turn(i)));
         let init = match const_bits(self.f, first) {
-            Some(x) => self.lanes(l, |i| x.wrapping_add(k.wrapping_mul(i as u64))),
+            Some(x) => self.lanes(l, |i| x.wrapping_add(k.wrapping_mul(turn(i)))),
             None => {
                 let x = self.resize(first, l.ty());
                 let x = self.put(Inst::VSplat(x), t);
@@ -776,6 +798,9 @@ impl Emit<'_, '_> {
         }
         let next = parts.pop().expect("one more");
         self.phis.push((phi, init, next));
+        if down {
+            parts.reverse();
+        }
         parts
     }
 
@@ -821,19 +846,25 @@ impl Emit<'_, '_> {
         parts
     }
 
-    /// The address of an access, on this turn, and the constant added to it.
-    fn address(&mut self, v: Value) -> (Value, i32) {
-        let all = &self.p.deps.accesses;
+    /// The lowest address of an access on this turn, the constant added to
+    /// it, and whether the lanes are to be turned over.
+    fn address(&mut self, v: Value) -> (Value, i32, bool) {
+        let deps = &self.p.deps;
+        let all = &deps.accesses;
         let i = all.iter().position(|a| a.inst == v).expect("an access");
         let a = &all[i];
+        let turned = deps.turned(a);
+        // The last turn is the lowest.
+        let low = if a.down { ((self.p.lanes - 1) * a.bytes) as i32 } else { 0 };
         for &(j, addr) in &self.bases {
             let b = &all[j];
             if let Some(d) = a.first.minus(&b.first)
                 && a.bytes == b.bytes
+                && a.down == b.down
                 && d.abs() < NEAR
                 && (b.offset as i64).abs() < NEAR
             {
-                return (addr, b.offset + d as i32);
+                return (addr, b.offset + d as i32 - low, turned);
             }
         }
         let (n, bytes) = self.turns.expect("a counter");
@@ -842,10 +873,42 @@ impl Emit<'_, '_> {
         let first = self.number(first);
         self.at = at;
         let by = if bytes { n } else { self.times(n, a.bytes as u64, Type::I64) };
-        let x = self.put(Inst::Bin(BinOp::Add, first, by, Wrap::NONE), Type::I64);
+        let op = if turned { BinOp::Sub } else { BinOp::Add };
+        let x = self.put(Inst::Bin(op, first, by, Wrap::NONE), Type::I64);
         let addr = self.put(Inst::Cast(CastOp::Bitcast, x), Type::Ptr);
         self.bases.push((i, addr));
-        (addr, a.offset)
+        (addr, a.offset - low, turned)
+    }
+
+    /// The lanes of the vectors in the other order, by shuffles that the
+    /// targets have: the halves, then what is in each; without one for
+    /// bytes, those of each word by shifts.
+    fn turned_over(&mut self, parts: &[Value]) -> Vec<Value> {
+        parts.iter().rev().map(|&x| self.turn_over(x)).collect()
+    }
+
+    fn turn_over(&mut self, x: Value) -> Value {
+        let l = self.f.value_type(x).lane().expect("a vector");
+        let bytes = l.bytes();
+        let neon = self.p.widths.vectors == Vectors::Neon;
+        if bytes == 8 || bytes == 4 && !neon {
+            return self.shuffle(x, x, |i| l.count() - 1 - i);
+        }
+        let halves = self.lanes_of(x, Lane::I64);
+        let halves = self.shuffle(halves, halves, |i| 1 - i);
+        if neon {
+            let x = self.lanes_of(halves, l);
+            return self.shuffle(x, x, |i| i ^ (8 / bytes - 1));
+        }
+        let words = self.lanes_of(halves, Lane::I16);
+        let words = self.shuffle(words, words, |i| i ^ 3);
+        if bytes == 2 {
+            return words;
+        }
+        let eight = self.int(Type::I32, 8);
+        let (up, down) = (self.vbin(BinOp::Shl, words, eight), self.vbin(BinOp::LShr, words, eight));
+        let x = self.vbin(BinOp::Or, up, down);
+        self.lanes_of(x, l)
     }
 
     fn access(&mut self, of: Value, inst: Inst, t: Option<Type>, bytes: u32) -> Value {
@@ -859,8 +922,11 @@ impl Emit<'_, '_> {
 
     fn store(&mut self, v: Value, x: Value) {
         let l = lane_type(self.f.value_type(x)).expect("a scalar");
-        let parts = self.get(x, l.bits());
-        let (addr, offset) = self.address(v);
+        let mut parts = self.get(x, l.bits());
+        let (addr, offset, turned) = self.address(v);
+        if turned {
+            parts = self.turned_over(&parts);
+        }
         for (i, &x) in parts.iter().enumerate() {
             self.access(v, Inst::Store(x, addr, offset + 16 * i as i32), None, l.bytes());
         }
@@ -888,6 +954,38 @@ impl Emit<'_, '_> {
                 self.put(inst, t)
             })
             .collect()
+    }
+
+    /// The vectors of a number of the lanes, or of one that does not change
+    /// and is never negative: the greatest of the lanes when it is above it.
+    fn at_most(&mut self, y: Value, l: Lane) -> Vec<Value> {
+        let t = self.f.value_type(y);
+        if t.bits() <= l.bits() || self.p.s.has(y) && self.p.steps.get(&y) != Some(&0) {
+            return self.get(y, l.bits());
+        }
+        let y = self.first(y);
+        let at = std::mem::replace(&mut self.at, self.start);
+        let most = self.int(t, mask(l.ty()));
+        let c = self.icmp(ICond::Ult, y, most);
+        let y = self.fold(Inst::Select(c, y, most), t);
+        let x = match const_bits(self.f, y) {
+            Some(k) => self.constant(l, k),
+            None => {
+                let y = self.resize(y, l.ty());
+                self.put(Inst::VSplat(y), Type::Vector(l))
+            }
+        };
+        self.at = at;
+        vec![x; self.parts(l.bits()) as usize]
+    }
+
+    /// `a - b` where `a` is the greater, else 0: one instruction for the
+    /// backends (`ryvex_codegen::blend::saturated`).
+    fn less(&mut self, a: Value, b: Value) -> Value {
+        let t = self.f.value_type(a);
+        let m = self.put(Inst::VIcmp(ICond::Uge, a, b), t);
+        let d = self.vbin(BinOp::Sub, a, b);
+        self.vbin(BinOp::And, m, d)
     }
 
     /// `m ? a : b` on each lane.
@@ -929,15 +1027,20 @@ impl Emit<'_, '_> {
             Inst::Phi(_) => Some(self.p.s.choices[&v].clone()),
             _ => None,
         };
+        if let Some(&(x, y)) = self.p.widths.saturated.get(&v) {
+            let (a, b) = (self.get(x, bits), self.at_most(y, l));
+            return a.into_iter().zip(b).map(|(a, b)| self.less(a, b)).collect();
+        }
         if let Some(choice) = choice {
             return self.chosen(&choice, bits);
         }
         match inst {
             Inst::Load(..) => {
-                let (addr, offset) = self.address(v);
-                (0..self.parts(bits))
+                let (addr, offset, turned) = self.address(v);
+                let parts: Vec<Value> = (0..self.parts(bits))
                     .map(|i| self.access(v, Inst::Load(addr, offset + 16 * i as i32), Some(t), l.bytes()))
-                    .collect()
+                    .collect();
+                if turned { self.turned_over(&parts) } else { parts }
             }
             Inst::Bin(op @ (BinOp::Shl | BinOp::LShr | BinOp::AShr), a, b, _) => {
                 let all = self.f.value_type(v).bits();
