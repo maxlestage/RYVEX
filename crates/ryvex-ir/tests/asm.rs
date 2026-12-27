@@ -136,3 +136,44 @@ fn computations() {
     assert!(!is("i64 = asm \"op %0\" [out i64 r]"));
     assert!(!is("i32x4 = asm \"op %1, %0\" [out i32x4 x, in x v0] clobber [\"xmm3\"]"));
 }
+
+/// The instructions a front end writes for an operation the IR does not
+/// have ([`Asm::signs`], [`Asm::packed`], [`Asm::masked`]) are interpreted.
+#[test]
+fn known_instructions_are_interpreted() {
+    let run = |body: &str| {
+        let text = format!("fn @main() -> i64 {{\nb0:\n{body}}}\n");
+        let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        verify::module(&m).unwrap();
+        interp::run(&m, "main", &[], 1000).map(|r| r.code).map_err(|e| e.message)
+    };
+    let signs = |word: &str| {
+        format!(
+            "  v0:i32x4 = vconst [-1, 1, 0x7fffff80, 0x80000000]\n  \
+             v1:i32 = asm anywhere \"{word} %1, %k0\" [out i32 r, in x v0]\n  v2:i64 = zext v1\n  ret v2\n"
+        )
+    };
+    assert_eq!(run(&signs("movmskps")), Ok(0b1001));
+    assert_eq!(run(&signs("vmovmskpd")), Ok(0b10));
+    assert_eq!(run(&signs("pmovmskb")), Ok(0b1000_0111_0000_1111));
+    assert!(run(&signs("movmskpq")).unwrap_err().contains("not interpreted"));
+    let vectors = "  v0:i32x4 = vconst [-1, 0, 70000, -5]\n  v1:i32x4 = vconst [0, -70000, 2, 3]\n";
+    let pack = format!("{vectors}  v2:i16x8 = asm anywhere \"vpackssdw %2, %1, %0\" [out i16x8 x, in x v0, in x v1]\n");
+    for (i, x) in [-1, 0, 32767, -5, 0, -32768, 2, 3].into_iter().enumerate() {
+        assert_eq!(run(&format!("{pack}  v3:i16 = vextract v2, {i}\n  v4:i64 = sext v3\n  ret v4\n")), Ok(x));
+    }
+    // Only the lanes 0 and 3 are written, then read.
+    let lanes = |load: &str| {
+        format!(
+            "{vectors}  v2:ptr = slot 16, 16\n  store v1, v2\n  \
+             asm volatile memory anywhere \"vpmaskmovd %0, %1, %2\" [in x v0, in x v0, mem v2]\n  \
+             v3:i32x4 = {load} [out i32x4 x, in x v0, mem v2]\n"
+        )
+    };
+    let load = "asm memory anywhere \"vmaskmovps %2, %1, %0\"";
+    for (i, (kept, read)) in [(-1, -1), (-70000, 0), (2, 0), (-5, -5)].into_iter().enumerate() {
+        let lane = format!("  v5:i32 = vextract v4, {i}\n  v6:i64 = sext v5\n  ret v6\n");
+        assert_eq!(run(&format!("{}  v4:i32x4 = load v2\n{lane}", lanes(load))), Ok(kept));
+        assert_eq!(run(&format!("{}  v4:i32x4 = vor v3, v3\n{lane}", lanes(load))), Ok(read));
+    }
+}

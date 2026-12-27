@@ -83,6 +83,12 @@ impl From<Error> for Stop {
 
 type Run<T> = std::result::Result<T, Stop>;
 
+/// What a statement of one known instruction gives ([`Asm::computed`]).
+fn computed(f: &Function, asm: &Asm, vals: &[Bits]) -> Option<Bits> {
+    let args: Vec<(Type, Bits)> = asm.args().map(|x| (f.value_type(x), vals[x.index()])).collect();
+    asm.computed(&args)
+}
+
 fn fail<T>(msg: impl Into<String>) -> Run<T> {
     Err(Stop::Error(Error::new(msg)))
 }
@@ -533,6 +539,29 @@ impl<'m> Interpreter<'m> {
                         first.map_or(0, |x| x[0] as u64)
                     }
                     Inst::Asm(asm) if asm.is_hint() => 0,
+                    // One that a front end writes for an operation the IR
+                    // does not have.
+                    Inst::Asm(asm) if let Some(x) = computed(f, asm, &vals) => {
+                        wide = Some(x);
+                        x[0] as u64
+                    }
+                    Inst::Asm(asm)
+                        if let Some((l, stored, mask, addr)) = asm.masked_lanes()
+                            && stored.is_none_or(|x| f.value_type(x).is_vector())
+                            && f.value_type(mask).is_vector() =>
+                    {
+                        let n = f.value_type(mask).bytes() / l.bytes();
+                        let mut loaded = [0; 2];
+                        for i in (0..n).filter(|&i| l.ty().sext(vector::lane(vals[mask.index()], l, i)) < 0) {
+                            let at = g(addr).wrapping_add(u64::from(i * l.bytes()));
+                            match stored {
+                                Some(x) => self.write(at, l.ty(), vector::lane(vals[x.index()], l, i))?,
+                                None => loaded = vector::with_lane(loaded, l, i, self.read(at, l.ty())?),
+                            }
+                        }
+                        wide = Some(loaded);
+                        0
+                    }
                     Inst::Asm(asm) => {
                         return fail(format!(
                             "@{}: {v}: inline assembly is not interpreted: {:?}",

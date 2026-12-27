@@ -27,7 +27,7 @@
 //! 31) v2`, `in constant (-2147483648 to 2147483647, symbol) v2`, and for
 //! AArch64 `add`, `sub`, `logical 32`, `move 64`.
 
-use crate::{Type, Value};
+use crate::{Lane, Type, Value, vector};
 use std::fmt;
 
 named_enum! {
@@ -205,6 +205,122 @@ impl Asm {
             && ["prefetch", "prfm "].iter().any(|w| self.template.starts_with(w))
             && !self.template.contains(['\n', ';'])
             && self.operands.iter().all(|o| matches!(o, AsmOperand::Mem { .. }))
+    }
+
+    /// The sign of each lane of `x`, a vector of type `ty`, as the bits of an
+    /// `i32`, the first lane in the lowest and zeros above: `pmovmskb`,
+    /// `movmskps` or `movmskpd` of x86-64 (of 32 bytes with AVX, those of
+    /// bytes with AVX2). For lanes of 2 bytes, the sign of each byte.
+    pub fn signs(ty: Type, x: Value, vex: bool) -> Asm {
+        let word = match ty.lane().map(Lane::bytes) {
+            Some(8) => "movmskpd",
+            Some(4) => "movmskps",
+            _ => "pmovmskb",
+        };
+        let out = AsmOperand::Out { ty: Type::I32, place: AsmPlace::Class(AsmClass::Int), early: false };
+        let from = AsmOperand::In { value: x, place: AsmPlace::Class(AsmClass::Vector) };
+        Asm::computation(format!("{}{word} %1, %k0", if vex { "v" } else { "" }), vec![out, from])
+    }
+
+    /// The lanes of two vectors of 16 bytes of type `ty` in lanes of half
+    /// the width, those of `a` first, each brought to the nearest number the
+    /// width has: `packssdw` or `packsswb` of x86-64. Lanes of zeros or of
+    /// ones stay so.
+    pub fn packed(ty: Type, a: Value, b: Value, vex: bool) -> Asm {
+        let (word, to) = if ty.lane() == Some(Lane::I32) { ("packssdw", Lane::I16) } else { ("packsswb", Lane::I8) };
+        let vector = || AsmPlace::Class(AsmClass::Vector);
+        let out = AsmOperand::Out { ty: Type::Vector(to), place: vector(), early: false };
+        let b = AsmOperand::In { value: b, place: vector() };
+        if vex {
+            let a = AsmOperand::In { value: a, place: vector() };
+            return Asm::computation(format!("v{word} %2, %1, %0"), vec![out, a, b]);
+        }
+        Asm::computation(format!("{word} %2, %0"), vec![out, AsmOperand::Tied { value: a, to: 0 }, b])
+    }
+
+    /// A load of a vector of type `ty`, or a store of `value` for one, that
+    /// reads or writes only the lanes whose sign is set in `mask`, and gives
+    /// zeros for the others, which may be outside any memory: `vmaskmovps`
+    /// and `vmaskmovpd` of AVX, or with AVX2 (`integers`) `vpmaskmovd` and
+    /// `vpmaskmovq`, on lanes of 4 or 8 bytes.
+    pub fn masked(ty: Type, mask: Value, addr: Value, value: Option<Value>, integers: bool) -> Asm {
+        let word = match (integers, ty.lane().map(Lane::bytes)) {
+            (false, Some(4)) => "vmaskmovps",
+            (false, _) => "vmaskmovpd",
+            (true, Some(4)) => "vpmaskmovd",
+            (true, _) => "vpmaskmovq",
+        };
+        let vector = || AsmPlace::Class(AsmClass::Vector);
+        let mask = AsmOperand::In { value: mask, place: vector() };
+        let (order, first) = match value {
+            Some(value) => ("%0, %1, %2", AsmOperand::In { value, place: vector() }),
+            None => ("%2, %1, %0", AsmOperand::Out { ty, place: vector(), early: false }),
+        };
+        let operands = vec![first, mask, AsmOperand::Mem { addr, offset: 0 }];
+        let asm = Asm::computation(format!("{word} {order}"), operands);
+        Asm { volatile: value.is_some(), memory: true, ..asm }
+    }
+
+    /// What a statement of [`Asm::masked`] does: the lanes it reads or
+    /// writes, the value stored, the mask and the address; `None` for
+    /// another statement.
+    pub fn masked_lanes(&self) -> Option<(Lane, Option<Value>, Value, Value)> {
+        let (name, order) = self.template.split_once(' ')?;
+        let lane = match name {
+            "vmaskmovps" | "vpmaskmovd" => Lane::I32,
+            "vmaskmovpd" | "vpmaskmovq" => Lane::I64,
+            _ => return None,
+        };
+        let (stored, mask, addr) = match (order, &self.operands[..]) {
+            ("%0, %1, %2", &[AsmOperand::In { value, .. }, ref mask, ref addr]) => (Some(value), mask, addr),
+            ("%2, %1, %0", [AsmOperand::Out { .. }, mask, addr]) => (None, mask, addr),
+            _ => return None,
+        };
+        match (mask, addr) {
+            (&AsmOperand::In { value: mask, .. }, &AsmOperand::Mem { addr, offset: 0 })
+                if !self.intel && self.clobbers.is_empty() =>
+            {
+                Some((lane, stored, mask, addr))
+            }
+            _ => None,
+        }
+    }
+
+    fn computation(template: String, operands: Vec<AsmOperand>) -> Asm {
+        Asm { template, intel: false, volatile: false, memory: false, anywhere: true, operands, clobbers: vec![] }
+    }
+
+    /// What a statement of [`Asm::signs`] or [`Asm::packed`] gives, from the
+    /// types and the bits of its operands in order; `None` for another
+    /// statement.
+    pub fn computed(&self, args: &[(Type, vector::Bits)]) -> Option<vector::Bits> {
+        let vectors = args.iter().all(|(t, _)| t.is_vector());
+        if self.intel || self.has_effects() || !self.clobbers.is_empty() || !vectors {
+            return None;
+        }
+        let text = self.template.strip_prefix('v').unwrap_or(&self.template);
+        match (text, args) {
+            ("pmovmskb %1, %k0" | "movmskps %1, %k0" | "movmskpd %1, %k0", &[(t, x)]) => {
+                let l = match text.as_bytes()[7] {
+                    b's' => Lane::I32,
+                    b'd' => Lane::I64,
+                    _ => Lane::I8,
+                };
+                let set = |i: u32| vector::lane(x, l, i) >> (l.bits() - 1);
+                Some([(0..t.bytes() / l.bytes()).fold(0, |r, i| r | (set(i) as u128) << i), 0])
+            }
+            (
+                "packssdw %2, %0" | "packssdw %2, %1, %0" | "packsswb %2, %0" | "packsswb %2, %1, %0",
+                &[(ta, a), (tb, b)],
+            ) if !ta.is_wide() && !tb.is_wide() => {
+                let (l, to) = if text.starts_with("packssdw") { (Lane::I32, Lane::I16) } else { (Lane::I16, Lane::I8) };
+                let most = (1i64 << (to.bits() - 1)) - 1;
+                let one = |x: vector::Bits, i: u32| l.ty().sext(vector::lane(x, l, i)).clamp(-most - 1, most) as u64;
+                let n = l.count();
+                Some(vector::from_lanes(to, (0..2 * n).map(|i| if i < n { one(a, i) } else { one(b, i - n) })))
+            }
+            _ => None,
+        }
     }
 
     /// Whether the template holds no instruction: a barrier for the
