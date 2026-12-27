@@ -202,7 +202,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// and an `lw`, as on RISC-V 64. The other addresses are relative to the
 /// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
-    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 32", false)?;
+    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 32", true)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The accesses the IR knows to be misaligned, split as clang splits
     // them without `+unaligned-scalar-mem` (Linux emulates them, slowly):
@@ -225,6 +225,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::for_arch(f, Arch::Riscv32);
+    ryvex_rv64::asm::check(&prepared.func, true)?;
     let mut lowered = lower::lower(&prepared);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -319,7 +320,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
-                    align: 4,
+                    align: asm.align,
                     thumb: false,
                 });
             }

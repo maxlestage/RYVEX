@@ -1,5 +1,5 @@
 //! Inline assembly: programs that check themselves (`tests/asm`), on
-//! x86-64, i686 and AArch64.
+//! x86-64, i686, AArch64 and RISC-V.
 //!
 //! - `ryvex cc` compiles them at every level, position-independent or not;
 //! - clang writes their LLVM IR, with its constraints, that `ryvex ir
@@ -80,9 +80,39 @@ fn c_on_i686() {
 }
 
 #[test]
+fn c_on_riscv64() {
+    program(&RISCV64, "riscv64", "riscv.c");
+}
+
+/// Without a C library nor a linker of the system: the program is linked by
+/// RYVEX, as the same one for 64 bits is here.
+#[test]
+fn c_on_riscv_alone() {
+    let dir = TempDir::new("asm-riscv32");
+    for bits in ["32", "64"] {
+        let (target, qemu) = (format!("riscv{bits}"), format!("qemu-riscv{bits}"));
+        if !works(&qemu, &["--version"]) {
+            eprintln!("skipped: no {qemu}");
+            continue;
+        }
+        for level in ["-O0", "-O1", "-O2"] {
+            let file = source("riscv.c");
+            let (done, said) = ryvex(&dir, &["cc", "--target", &target, "-DALONE", level, &file, "-o", "p"]);
+            assert!(done, "{target}: {said}");
+            let out = tool(&dir, Command::new(&qemu).arg("./p"));
+            assert_eq!(out.trim(), "0 bad", "{target} {level}");
+        }
+    }
+}
+
+#[test]
 fn rust() {
     let file = source("rust.rs");
-    for (m, triple) in [(&HOST, "x86_64-unknown-linux-gnu"), (&AARCH64, "aarch64-unknown-linux-musl")] {
+    for (m, triple) in [
+        (&HOST, "x86_64-unknown-linux-gnu"),
+        (&AARCH64, "aarch64-unknown-linux-musl"),
+        (&RISCV64, "riscv64gc-unknown-linux-musl"),
+    ] {
         let dir = TempDir::new(&format!("asm-rust-{triple}"));
         let Some(c) = Cross::find(m, &dir) else { continue };
         for from in ["0", "2"] {
@@ -133,11 +163,20 @@ int main(void) { printf("%d bad\n", add(3, 4) != 7); return 0; }
 
 /// On AArch64, x15 holds the offset of what is far in the frame, a thing of
 /// functions with thousands of values: an operand in it is loaded after the
-/// others and stored before them.
+/// others and stored before them. So is one in t3 on RISC-V.
 #[test]
 fn a_register_of_the_assembler_in_a_large_frame() {
-    let dir = TempDir::new("asm-far");
-    let Some(c) = Cross::find(&AARCH64, &dir) else { return };
+    let text = "add %0, %1, %2, lsl #1\\n\\tadd %0, %0, %3, lsl #2\\n\\tmov %1, %0";
+    far_operands(&AARCH64, "aarch64", ["x15", "x9", "x17"], text);
+    let text = "slli %0, %2, 1\\n\\tadd %0, %0, %1\\n\\tslli %1, %3, 2\\n\\tadd %0, %0, %1\\n\\tmv %1, %0";
+    far_operands(&RISCV64, "riscv64", ["t3", "t1", "t6"], text);
+}
+
+/// The registers `p`, `q` and `r` of a statement in a large frame, whose
+/// `text` gives `p + 2 * q + 4 * r`, and in `p` too.
+fn far_operands(m: &'static Machine, target: &str, [p, q, r]: [&str; 3], asm: &str) {
+    let dir = TempDir::new(&format!("asm-far-{target}"));
+    let Some(c) = Cross::find(m, &dir) else { return };
     const VALUES: usize = 5000;
     let each = |f: &dyn Fn(usize) -> String| (0..VALUES).map(f).collect::<String>();
     let mut text = format!(
@@ -149,15 +188,15 @@ __attribute__((noinline)) unsigned long f(void) {{
 ",
         each(&|i| format!("    unsigned long a{i} = g[{i}] * {}ul;\n", i % 97 + 3))
     );
-    // The last values are the farthest: x15 is given one of them, among
+    // The last values are the farthest: `p` is given one of them, among
     // others that are as far.
     let mut wanted: Vec<u64> = (0..VALUES as u64).map(|i| (i * 7919 + 1) * (i % 97 + 3)).collect();
     let mut sum = 0u64;
     for k in VALUES - 10..VALUES {
         let (x, y) = (k - 100, k - 50);
         text += &format!(
-            "    {{ register unsigned long p asm(\"x15\") = a{k}, q asm(\"x9\") = a{x}, r asm(\"x17\") = a{y}, o;
-      asm volatile(\"add %0, %1, %2, lsl #1\\n\\tadd %0, %0, %3, lsl #2\\n\\tmov %1, %0\"
+            "    {{ register unsigned long p asm(\"{p}\") = a{k}, q asm(\"{q}\") = a{x}, r asm(\"{r}\") = a{y}, o;
+      asm volatile(\"{asm}\"
           : \"=&r\"(o), \"+r\"(p), \"+r\"(q), \"+r\"(r));
       s = s * 31 + o; a{k} = p; a{y} = q + r; }}
 "
@@ -180,7 +219,7 @@ int main(void) {{
     );
     std::fs::write(dir.0.join("f.c"), text).unwrap();
     for level in ["-O0", "-O1", "-O2"] {
-        let (done, said) = ryvex(&dir, &["cc", "--target", "aarch64", level, "f.c", "-o", "f"]);
+        let (done, said) = ryvex(&dir, &["cc", "--target", target, level, "f.c", "-o", "f"]);
         assert!(done, "{said}");
         checks(&c, &dir, "f", level);
     }
@@ -330,7 +369,29 @@ fn what_is_out_of_reach_is_refused() {
         let said = refusal(&dir, "aarch64", body);
         assert!(said.contains(why), "{body}: {said}");
     }
-    for target in ["riscv64", "riscv32", "loongarch64", "ppc64le", "mips64", "s390x", "sparc64", "armv7"] {
+    for (body, why) in [
+        (r#"asm("frobnicate %0" : "+r"(x))"#, "frobnicate"),
+        (r#"asm("addi %0, %0, 5000" : "+r"(x))"#, "5000"),
+        (r#"asm("addi %0, %0, %1" : "+r"(x) : "i"(2048))"#, "2048"),
+        (r#"asm("addi %0, %0, %1" : "+r"(x) : "I"(2048))"#, "\"I\""),
+        (r#"asm("vadd.vv v0, v0, v0")"#, "vector"),
+        (r#"asm("nop" : "=vr"(x))"#, "constraint"),
+        (r#"asm("sh1add %0, %0, %0" : "+r"(x))"#, "zba"),
+        (r#"asm("li s0, 0" : : : "s0")"#, "s0"),
+        (r#"asm("j 1f")"#, "the label 1 is not defined"),
+        (r#"asm("nop" : : : "t9")"#, "t9"),
+        (r#"asm("nop" : "=@cceq"(x))"#, "eq"),
+        (r#"asm(".macro m\n.endm")"#, ".macro"),
+        (r#"register int r asm("zero"); asm("li %0, 1" : "=r"(r)); x = r"#, "zero"),
+    ] {
+        for target in ["riscv64", "riscv32"] {
+            let said = refusal(&dir, target, body);
+            assert!(said.contains(why), "{target}: {body}: {said}");
+        }
+    }
+    let said = refusal(&dir, "riscv32", r#"long long y; asm("li %0, 1" : "=r"(y))"#);
+    assert!(said.contains("constraint"), "{said}");
+    for target in ["loongarch64", "ppc64le", "mips64", "s390x", "sparc64", "armv7"] {
         let said = refusal(&dir, target, r#"asm("nop" : "+r"(x))"#);
         assert!(said.contains("inline assembly") && said.contains("nop"), "{target}: {said}");
         let said = refusal(&dir, target, r#"register long r asm("r5"); asm("" : "=r"(r)); x = r"#);
@@ -349,7 +410,7 @@ fn what_is_out_of_reach_is_refused() {
     ] {
         std::fs::write(dir.0.join("top.c"), text).unwrap();
         // Where there is no assembler that reads the text.
-        let target = if text.contains("asm(\".") { "riscv64" } else { "x86_64" };
+        let target = if text.contains("asm(\".") { "loongarch64" } else { "x86_64" };
         let (done, said) = ryvex(&dir, &["cc", "--target", target, "-c", "top.c", "-o", "top.o"]);
         assert!(!done && said.contains(why), "{text}: {said}");
     }
@@ -392,7 +453,7 @@ fn the_ranges_of_constants_after_inlining() {
     let sum = "add %w0, %w0, %1";
     let and = "and %w0, %w0, %1";
     type Case<'a> = (&'a str, &'a str, &'a str, &'a [i64], &'a [i64]);
-    let cases: [Case; 18] = [
+    let cases: [Case; 21] = [
         ("x86_64", "I", "shll %1, %0", &[0, 31], &[32, -1]),
         ("x86_64", "J", "shlq %1, %q0", &[0, 63], &[64, -1]),
         ("x86_64", "K", "addl %1, %0", &[-128, 127], &[128, -129]),
@@ -405,6 +466,9 @@ fn the_ranges_of_constants_after_inlining() {
         ("i686", "I", "shll %1, %0", &[0, 31], &[32, -1]),
         ("i686", "K", "addl %1, %0", &[-128, 127], &[128, -129]),
         ("i686", "N", "addl %1, %0", &[0, 255], &[256, -1]),
+        ("riscv64", "I", "addi %0, %0, %1", &[0, 2047, -2048], &[2048, -2049]),
+        ("riscv64", "J", "add %0, %0, %z1", &[0], &[1, -1]),
+        ("riscv32", "K", "csrwi fflags, %1", &[0, 31], &[32, -1]),
         ("aarch64", "I", sum, &[0, 4095, 4096, 0xfff000], &[4097, -1]),
         ("aarch64", "J", "sub %w0, %w0, #%n1", &[-1, -4095, -4096, 0], &[1, -4097]),
         ("aarch64", "K", and, &[1, 0xff, 0x55555555], &[0, 5]),
@@ -455,7 +519,8 @@ fn assembly_at_file_scope() {
              return 0;\n}}\n"
         )
     };
-    for (machine, target, register) in [(&HOST, "x86_64", "rsp"), (&I686, "i686", "%esp"), (&AARCH64, "aarch64", "sp")]
+    for (machine, target, register) in
+        [(&HOST, "x86_64", "rsp"), (&I686, "i686", "%esp"), (&AARCH64, "aarch64", "sp"), (&RISCV64, "riscv64", "sp")]
     {
         let dir = TempDir::new(&format!("asm-top-{target}"));
         let Some(c) = Cross::find(machine, &dir) else { continue };

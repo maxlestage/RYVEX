@@ -50,6 +50,9 @@ pub fn takes(constant: &AsmConstant, n: i64, bits: u32) -> Option<i64> {
 pub struct Choice {
     pub register: Option<AsmPlace>,
     pub memory: bool,
+    /// The address of the memory is a register and nothing else (`A` of
+    /// RISC-V).
+    pub alone: bool,
     pub constants: Vec<AsmConstant>,
     /// The register, or the place, of the output of this number.
     pub tied: Option<u32>,
@@ -146,8 +149,11 @@ fn read(machine: Machine, text: &str, comma: char) -> Result<Constraint, String>
             _ => {
                 // A letter that begins one of several: `Yz`, `^Yz`.
                 let letters = whole.trim_start_matches('^');
-                let used =
-                    if machine.is_x86() { x86(machine, letters, &mut choice) } else { a64(letters, &mut choice) };
+                let used = match machine {
+                    Machine::X86_64 | Machine::I686 => x86(machine, letters, &mut choice),
+                    Machine::Aarch64 => a64(letters, &mut choice),
+                    Machine::Riscv64 | Machine::Riscv32 => riscv(letters, &mut choice),
+                };
                 let used = used.ok_or_else(|| unknown(text))?;
                 rest = &letters[used..];
             }
@@ -257,4 +263,38 @@ fn a64(text: &str, c: &mut Choice) -> Option<usize> {
     }
     c.constants.extend(constant);
     Some(1)
+}
+
+/// The letters of RISC-V.
+fn riscv(text: &str, c: &mut Choice) -> Option<usize> {
+    let class = |c: AsmClass| Some(AsmPlace::Class(c));
+    let range = |min, max| Some(AsmConstant::Range(min, max));
+    let mut used = 1;
+    let (place, constant) = match text.chars().next()? {
+        'f' => (class(AsmClass::Vector), None),
+        // Those that the instructions of 16 bits name with three.
+        'c' => {
+            used = 2;
+            match text.as_bytes().get(1)? {
+                b'r' => (class(AsmClass::Byte), None),
+                b'f' => (class(AsmClass::VectorFirst), None),
+                _ => return None,
+            }
+        }
+        'A' => {
+            c.memory = true;
+            c.alone = true;
+            return Some(1);
+        }
+        'I' => (None, range(-2048, 2047)),
+        'J' => (None, range(0, 0)),
+        'K' => (None, range(0, 31)),
+        'S' => (None, Some(AsmConstant::Symbol)),
+        _ => return None,
+    };
+    if c.register.is_none() {
+        c.register = place;
+    }
+    c.constants.extend(constant);
+    Some(used)
 }

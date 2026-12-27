@@ -47,6 +47,8 @@ impl FnGen<'_> {
             Conv::SysV | Conv::Win64 => Some(Machine::X86_64),
             Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64 => Some(Machine::Aarch64),
             Conv::I386 => Some(Machine::I686),
+            Conv::Lp64d => Some(Machine::Riscv64),
+            Conv::Ilp32d => Some(Machine::Riscv32),
             _ => None,
         }
     }
@@ -271,9 +273,15 @@ impl FnGen<'_> {
         })
     }
 
-    fn asm_place(&self, lv: LV, loc: Loc) -> Result<AsmOperand> {
+    fn asm_place(&mut self, lv: LV, c: &Constraint, loc: Loc) -> Result<AsmOperand> {
         if lv.bits.is_some() {
             return err(loc, "a bit-field as an operand of inline assembly in memory");
+        }
+        // An address in a register alone, or whose offset is more than the
+        // 12 bits of the instructions of RISC-V.
+        let riscv = self.machine().is_some_and(Machine::is_riscv);
+        if riscv && lv.off != 0 && (c.choices.iter().any(|c| c.alone) || !(-2048..2032).contains(&lv.off)) {
+            return Ok(AsmOperand::Mem { addr: self.ptr_add_const(lv.base, lv.off), offset: 0 });
         }
         match i32::try_from(lv.off) {
             Ok(offset) => Ok(AsmOperand::Mem { addr: lv.base, offset }),
@@ -540,7 +548,7 @@ impl FnGen<'_> {
             let lv = if *at == At::Memory { self.asm_memory(&arg.value)? } else { self.lvalue(&arg.value)? };
             objects.push(Some(lv));
             match at {
-                At::Memory => operands.push(self.asm_place(lv, arg.value.loc)?),
+                At::Memory => operands.push(self.asm_place(lv, c, arg.value.loc)?),
                 At::Register(place, bank) => {
                     let t = self.in_bank(ty, *bank).expect("checked");
                     operands.push(AsmOperand::Out { ty: t, place: place.clone(), early: c.early });
@@ -598,7 +606,7 @@ impl FnGen<'_> {
             match &places[i] {
                 At::Memory => {
                     let lv = self.asm_memory(e)?;
-                    operands.push(self.asm_place(lv, e.loc)?);
+                    operands.push(self.asm_place(lv, &constraints[i], e.loc)?);
                 }
                 At::Constant(takes) => {
                     let value = self.asm_constant(e)?;
@@ -624,7 +632,7 @@ impl FnGen<'_> {
                         }
                         let from = self.value_in_memory(e)?;
                         starts.push((lv, from, self.size(ty), self.types.align(ty).min(self.types.align(to))));
-                        operands.push(self.asm_place(lv, e.loc)?);
+                        operands.push(self.asm_place(lv, &constraints[*n], e.loc)?);
                     }
                     At::Pair => {
                         let (lo, hi) = self.asm_input_halves(e)?;

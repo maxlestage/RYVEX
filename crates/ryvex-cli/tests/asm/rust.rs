@@ -42,6 +42,38 @@ fn all() -> u32 {
     check(w == 0x3412, 10);
     bad
 }
+#[cfg(target_arch = "riscv64")]
+fn all() -> u32 {
+    let mut bad = 0;
+    let mut check = |ok: bool, n: u32| if !ok { unsafe { printf(b"check %d\n\0".as_ptr(), n); } bad += 1 };
+    let mut x: u64 = 3;
+    unsafe { asm!("add {0}, {0}, {1}", inout(reg) x, in(reg) 4u64) };
+    check(x == 7, 1);
+    let s = b"hello\n"; let r: isize;
+    unsafe { asm!("ecall", in("a7") 64, inlateout("a0") 1isize => r, in("a1") s.as_ptr(), in("a2") s.len(), options(nostack)) };
+    check(r == 6, 2);
+    let mut f = 2.0f64;
+    unsafe { asm!("fmul.d {0}, {0}, {1}", inout(freg) f, in(freg) 1.5f64) };
+    check(f == 3.0, 3);
+    extern "C" fn twice(x: u64) -> u64 { x * 2 }
+    let t: u64;
+    unsafe { asm!("call {f}", f = sym twice, inout("a0") 21u64 => t, clobber_abi("C")) };
+    check(t == 42, 4);
+    let c: u64;
+    unsafe { asm!("rdtime {}", out(reg) c, options(nomem, nostack)) };
+    check(c != 0, 5);
+    let mut n = 0u32;
+    unsafe { asm!("2:", "addiw {0}, {0}, 1", "li {t}, {last}", "bne {0}, {t}, 2b", inout(reg) n, t = out(reg) _, last = const 10) };
+    check(n == 10, 6);
+    let mut m = [1u32, 2];
+    unsafe { asm!("amoadd.w.aqrl {0}, {1}, ({2})", out(reg) n, in(reg) 5, in(reg) &mut m[1]) };
+    check(n == 2 && m == [1, 7], 7);
+    core::hint::spin_loop();
+    let b: u8;
+    unsafe { asm!("li {}, 0x1ff", out(reg) b) };
+    check(b == 255, 8);
+    bad
+}
 #[cfg(target_arch = "aarch64")]
 fn all() -> u32 {
     let mut bad = 0;

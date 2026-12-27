@@ -255,7 +255,10 @@ impl Riscv {
     }
 
     fn has(&self, any_of: Set) -> bool {
-        any_of == 0 || self.now.set & any_of != 0
+        // `pause` is nothing for the processors that do not know it, and
+        // programs have it in their loops that wait.
+        let hint = self.place == Use::Inside && any_of == names::ZIHINTPAUSE;
+        any_of == 0 || hint || self.now.set & any_of != 0
     }
 
     /// Refuses what needs an extension that is not there.

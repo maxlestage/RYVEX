@@ -162,6 +162,28 @@ pub fn lower(p: &Prepared) -> Lowered {
     Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.vregs }
 }
 
+impl crate::asm::Selection for Lower<'_> {
+    fn function(&self) -> &ryvex_ir::Function {
+        &self.p.func
+    }
+
+    fn register(&mut self, v: Value) -> Reg {
+        self.reg(v)
+    }
+
+    fn temporary(&mut self, class: Class) -> Reg {
+        self.tmp(class)
+    }
+
+    fn emit(&mut self, inst: Inst) {
+        self.e(inst)
+    }
+
+    fn canonical(&mut self, d: Reg, t: Type) {
+        self.normalize(d, t)
+    }
+}
+
 impl Lower<'_> {
     fn ty(&self, v: Value) -> Type {
         self.p.func.value_type(v)
@@ -369,8 +391,7 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            // Only what is left of an empty statement: the others are refused.
-            I::Asm(_) => {}
+            I::Asm(asm) => crate::asm::lower(self, v, &asm, false),
             // The exception leaves a0, and the selector a1 when it is read.
             I::Alloca(size, align) => {
                 let (s, tmp) = (self.reg(size), self.tmp(Class::Int));

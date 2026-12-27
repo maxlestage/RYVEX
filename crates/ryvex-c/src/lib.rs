@@ -377,7 +377,7 @@
 //! or result the IR cannot pass as C does (see [`abi`]).
 //!
 //! Inline assembly (`asm("text" : outputs : inputs : clobbers : labels)`) is
-//! compiled for x86-64, i686 and AArch64 by the assembler of RYVEX
+//! compiled for x86-64, i686, AArch64 and RISC-V by the assembler of RYVEX
 //! (`ryvex-asm`), which knows the instructions programs write there, the
 //! system ones and those of SSE and NEON among them, local labels and the
 //! names of symbols (on Linux, Android and FreeBSD). The operands have the
@@ -388,7 +388,7 @@
 //! optimizer looks into none, and moves, merges and removes none that has
 //! an effect. What the assembler does not know is refused with its text:
 //! an instruction, a directive but `.byte` and those like it and
-//! `.p2align`, the registers of x87, MMX and AVX-512. The other targets
+//! `.p2align`, the registers of x87, MMX and AVX-512, the vectors of RISC-V. The other targets
 //! take an empty statement only, a barrier for the optimizer.
 //!
 //! `__builtin_cpu_supports("avx2")`, `__builtin_cpu_is("haswell")` and

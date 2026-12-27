@@ -313,8 +313,9 @@ fn inline_assembly_that_is_refused() {
         (x86, "asm sideeffect \"nop\", \"=*m,r\"", "inline assembly"),
         (x86, "asm sideeffect unwind \"call f\", \"=r,0\"", "not supported"),
         ("aarch64-unknown-linux-gnu", "asm sideeffect \"movl $1, $0\", \"=r,r\"", "movl"),
-        ("riscv64-unknown-linux-gnu", "asm sideeffect \"nop\", \"=r,0\"", "not supported: \"nop\""),
-        ("riscv64-unknown-linux-gnu", "asm sideeffect \"\", \"={x5},r\"", "{x5}"),
+        ("riscv64-unknown-linux-gnu", "asm sideeffect \"movl $1, $0\", \"=r,r\"", "movl"),
+        ("loongarch64-unknown-linux-gnu", "asm sideeffect \"nop\", \"=r,0\"", "not supported: \"nop\""),
+        ("loongarch64-unknown-linux-gnu", "asm sideeffect \"\", \"={$r5},r\"", "{$r5}"),
     ] {
         let ll = format!(
             "target triple = \"{triple}\"\ndefine void @f() {{\n  %x = call i32 {asm}(i32 1)\n  ret void\n}}\n"

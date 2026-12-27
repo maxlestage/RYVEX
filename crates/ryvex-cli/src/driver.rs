@@ -275,12 +275,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
 Any other option is refused with its name.
 
 Inline assembly (asm, asm goto) is encoded by the assembler of RYVEX on x86-64,
-i686 and AArch64. Refused: the instructions it does not know, the registers of
-x87, MMX and AVX-512, .section and the like; on the other architectures, any
-statement but an empty one, a barrier.
+i686, AArch64 and RISC-V (64 and 32 bits). Refused: the instructions it does not
+know, the registers of x87, MMX and AVX-512, the vectors of RISC-V, .section and
+the like; on the other architectures, any statement but an empty one, a barrier.
 Files in the syntax of GNU as (FILE.s, FILE.S which the preprocessor reads,
 -x assembler, -x assembler-with-cpp) and asm outside of the functions are
-assembled by RYVEX too, for the ELF targets of these three architectures.
+assembled by RYVEX too, for the ELF targets of these architectures.
 -Wa, takes -I, --defsym, --noexecstack and the options that change nothing
 there. An instruction, a directive or an option it does not know is refused by
 its name. On the other targets only .symver and .ident are read there.";

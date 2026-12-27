@@ -253,6 +253,7 @@ dependencies = [
 name = "ryvex-rv64"
 version = "0.6.0"
 dependencies = [
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
 ]

@@ -47,6 +47,8 @@ impl Machine {
             Arch::X86_64 => Some(Machine::X86_64),
             Arch::I686 => Some(Machine::I686),
             Arch::Aarch64 => Some(Machine::Aarch64),
+            Arch::Riscv64 => Some(Machine::Riscv64),
+            Arch::Riscv32 => Some(Machine::Riscv32),
             _ => None,
         }
     }
@@ -98,6 +100,8 @@ pub struct Code {
     /// The labels another module could name (not `.L...` nor digits), and
     /// where they are.
     pub labels: Vec<(String, u32)>,
+    /// The largest alignment it asks for, which its function must have.
+    pub align: u32,
 }
 
 /// Encodes a text without operands left in it, that will be at the offset

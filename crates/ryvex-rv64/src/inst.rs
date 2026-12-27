@@ -312,6 +312,19 @@ pub enum FrameRef {
     InArgAt(u32),
 }
 
+/// What [`Inst::Asm`] holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inline {
+    pub statement: ryvex_asm::statement::Statement,
+    pub uses: Vec<Reg>,
+    pub defs: Vec<Reg>,
+    /// The operands of a statement whose registers the allocator chooses
+    /// (see [`ryvex_asm::statement::is_free`]), by their numbers; `uses` and
+    /// `defs` are empty then.
+    pub free: Vec<(usize, Reg, Access)>,
+    pub clobbers: u128,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     Alu {
@@ -533,6 +546,8 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// A statement of inline assembly.
+    Asm(Box<Inline>),
     /// `dst = cond != 0 ? a : b`, for floats (by branches).
     FSelect {
         dst: Reg,
@@ -615,6 +630,11 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(A0), Def);
                 f(&mut Reg::phys(A1), Def)
             }
+            Inst::Asm(a) => {
+                a.uses.iter_mut().for_each(|r| f(r, Use));
+                a.free.iter_mut().for_each(|(_, r, access)| f(r, *access));
+                a.defs.iter_mut().for_each(|r| f(r, Def))
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
                 f(a, Use);
@@ -648,6 +668,7 @@ impl MachInst for Inst {
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::Asm(a) => a.clobbers,
             _ => 0,
         }
     }
@@ -827,6 +848,8 @@ pub struct Asm {
     /// index of their landing block in place of a landing pad) and the
     /// rules, in DWARF numbers (those of the registers here).
     pub unwind: Unwind,
+    /// The alignment of the function: 4, or what its inline assembly asks.
+    pub align: u32,
     /// Code for RISC-V 32: registers and constants of 32 bits.
     pub xlen32: bool,
     /// The operations on floats round as the processor is told to
@@ -846,6 +869,7 @@ impl Asm {
             site: 0,
             tables: Tables::default(),
             unwind: Unwind::default(),
+            align: 4,
             xlen32: false,
             dynamic_rounding: false,
         }
@@ -962,6 +986,19 @@ impl Asm {
             return self.word(op(base, off));
         }
         let (hi, lo) = hi_lo(off as i64);
+        // The value stored is in the register of the address, as that of
+        // inline assembly may be: another one is saved for it.
+        let word = op(base, 0);
+        if word & 0x7f == 0x23 && (word >> 20 & 31) as u8 == AT {
+            let long = i64::from(off) + if base == SP { 16 } else { 0 };
+            self.addi(SP, SP, -16);
+            self.store_w(Width::X, T5, SP, 0);
+            self.li(T5, long);
+            self.alu(AluOp::Add, T5, T5, base);
+            self.word(op(T5, 0));
+            self.load_w(Width::X, T5, SP, 0);
+            return self.addi(SP, SP, 16);
+        }
         if (-0x80000..0x80000).contains(&hi) {
             self.word(enc_u(0x37, AT, hi));
             self.alu(AluOp::Add, AT, AT, base);
@@ -1184,6 +1221,24 @@ impl Asm {
                 self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Ecall { .. } => self.word(ECALL),
+            Inst::Asm(a) => {
+                let start = self.code.len() as u32;
+                // Encoded once already, before the lowering.
+                let slot = |_| unreachable!("an address is in a register");
+                let mut statement = std::borrow::Cow::Borrowed(&a.statement);
+                for &(i, r, _) in &a.free {
+                    statement.to_mut().set_register(i, r.num() - if r.num() < F0 { 0 } else { F0 });
+                }
+                let code = statement.encode(start, &slot).expect("a statement that was checked");
+                self.align = self.align.max(code.align);
+                self.code.extend_from_slice(&code.bytes);
+                self.relocs.extend(code.relocs.into_iter().map(|r| {
+                    // The addend of these is the place of their `auipc`.
+                    let low = matches!(r.kind, RelocKind::RvPcrelLo12I | RelocKind::RvPcrelLo12S);
+                    let addend = r.addend + if low { i64::from(start) } else { 0 };
+                    CodeReloc { offset: start + r.offset, addend, ..r }
+                }));
+            }
             Inst::TableJump { index, table, targets } => {
                 // The entries are the distances of the blocks from the
                 // table, whose address is that of the `auipc` plus the

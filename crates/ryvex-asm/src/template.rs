@@ -2,6 +2,7 @@
 //! `%w1`, and `%%` for a percent sign. The registers are known by then.
 
 use crate::Machine;
+use crate::riscv::names;
 
 /// What stands for an operand in the text.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +153,25 @@ fn a64(op: &Operand, modifier: Option<char>) -> Option<String> {
     })
 }
 
+fn riscv(op: &Operand, modifier: Option<char>) -> Option<String> {
+    Some(match (op, modifier) {
+        // `add%i2`: the letter of an instruction that takes a number.
+        (Operand::Int { .. } | Operand::Vector { .. }, Some('i')) => String::new(),
+        (Operand::Const { .. }, Some('i')) => "i".into(),
+        (Operand::Int { n, .. }, None | Some('z')) => names::INTEGERS[*n as usize].into(),
+        (Operand::Vector { n, .. }, None | Some('z')) => names::of_float(*n),
+        (Operand::Int { n, .. } | Operand::Vector { n, .. }, Some('N')) => n.to_string(),
+        // The register of zeros stands for the constant 0.
+        (Operand::Const { number: 0, symbol: None }, Some('z')) => "zero".into(),
+        (Operand::Const { number, symbol: None }, None | Some('c' | 'z')) => number.to_string(),
+        (Operand::Const { number, symbol: None }, Some('n')) => number.wrapping_neg().to_string(),
+        (Operand::Const { number, symbol: Some(s) }, None | Some('c' | 'a' | 'z')) => sum(s, *number),
+        (Operand::Mem { base, offset }, None) => format!("{offset}({})", names::INTEGERS[*base as usize]),
+        (Operand::Int { n, .. }, Some('a')) => format!("0({})", names::INTEGERS[*n as usize]),
+        _ => return None,
+    })
+}
+
 /// The label in the text of a statement that stands for the one of this
 /// number among those of the program it may jump to (`asm goto`).
 pub fn goto_label(n: usize) -> String {
@@ -165,10 +185,15 @@ pub fn goto_label(n: usize) -> String {
 pub fn goto_end(machine: Machine, intel: bool, selector: usize, labels: usize) -> String {
     let set = |n: usize| match (machine, intel) {
         (Machine::Aarch64, _) => format!("\n\tmov %w{selector}, #{n}"),
+        (Machine::Riscv64 | Machine::Riscv32, _) => format!("\n\tli %{selector}, {n}"),
         (_, true) => format!("\n\tmov %k{selector}, {n}"),
         _ => format!("\n\tmovl ${n}, %k{selector}"),
     };
-    let end = if machine.is_x86() { "\n\tjmp .Lryvex_end" } else { "\n\tb .Lryvex_end" };
+    let end = match machine {
+        Machine::X86_64 | Machine::I686 => "\n\tjmp .Lryvex_end",
+        Machine::Aarch64 => "\n\tb .Lryvex_end",
+        Machine::Riscv64 | Machine::Riscv32 => "\n\tj .Lryvex_end",
+    };
     let mut text = set(0);
     for n in 0..labels {
         text += &format!("{end}\n{}:{}", goto_label(n), set(n + 1));
@@ -177,7 +202,7 @@ pub fn goto_end(machine: Machine, intel: bool, selector: usize, labels: usize) -
 }
 
 /// What follows the text of a statement whose output `n` is a condition of
-/// the flags after it (`=@ccz`).
+/// the flags after it (`=@ccz`). RISC-V has no flags, nor such an output.
 pub fn flag(machine: Machine, condition: &str, n: usize) -> String {
     if machine.is_x86() { format!("\n\tset{condition} %b{n}") } else { format!("\n\tcset %w{n}, {condition}") }
 }
@@ -236,7 +261,11 @@ pub fn expand(machine: Machine, intel: bool, template: &str, operands: &[Operand
             Piece::Operand(n, modifier) => {
                 let op =
                     operands.get(n).ok_or_else(|| format!("the assembly names the operand {n}, which is not there"))?;
-                let text = if machine.is_x86() { x86(machine, intel, op, modifier) } else { a64(op, modifier) };
+                let text = match machine {
+                    Machine::X86_64 | Machine::I686 => x86(machine, intel, op, modifier),
+                    Machine::Aarch64 => a64(op, modifier),
+                    Machine::Riscv64 | Machine::Riscv32 => riscv(op, modifier),
+                };
                 out += &text.ok_or_else(|| {
                     let m = modifier.map_or(String::new(), String::from);
                     format!("the operand %{m}{n} of the assembly cannot be written so")

@@ -3,6 +3,7 @@
 //! for the arguments and the results of a call.
 
 use crate::Machine;
+use crate::riscv::names;
 use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Type, Value};
 
 /// A register by its number in the encodings.
@@ -25,6 +26,10 @@ impl Reg {
 /// `rax`).
 pub fn register(machine: Machine, name: &str) -> Option<Reg> {
     let name = name.trim_start_matches('%').to_ascii_lowercase();
+    if machine.is_riscv() {
+        let int = names::integer(&name).map(|n| Reg::Int(n as u8));
+        return int.or_else(|| names::float(&name).map(|n| Reg::Vector(n as u8)));
+    }
     let digits = |prefix: &str| name.strip_prefix(prefix).and_then(|d| d.parse::<u8>().ok());
     if machine == Machine::Aarch64 {
         return match name.as_str() {
@@ -64,7 +69,11 @@ pub fn register(machine: Machine, name: &str) -> Option<Reg> {
 
 /// The stack pointer.
 pub fn stack(machine: Machine) -> Reg {
-    Reg::Int(if machine.is_x86() { 4 } else { 31 })
+    Reg::Int(match machine {
+        Machine::X86_64 | Machine::I686 => 4,
+        Machine::Aarch64 => 31,
+        Machine::Riscv64 | Machine::Riscv32 => 2,
+    })
 }
 
 /// What a clobber means.
@@ -73,7 +82,8 @@ pub enum Clobber {
     Memory,
     Reg(Reg),
     /// Flags, and registers no code of RYVEX keeps a value in across a
-    /// statement: those of the x87, the masks of AVX-512.
+    /// statement: those of the x87, the masks of AVX-512, the vectors of
+    /// RISC-V.
     Nothing,
 }
 
@@ -90,7 +100,10 @@ pub fn clobber(machine: Machine, name: &str) -> Option<Clobber> {
             .and_then(|d| d.trim_start_matches('(').trim_end_matches(')').parse::<u8>().ok())
             .is_some_and(|n| n < count)
     };
-    let nothing = if machine == Machine::Aarch64 {
+    let nothing = if machine.is_riscv() {
+        matches!(name.as_str(), "cc" | "fflags" | "frm" | "fcsr" | "vl" | "vtype" | "vxsat" | "vxrm")
+            || numbered("v", 32)
+    } else if machine == Machine::Aarch64 {
         matches!(name.as_str(), "cc" | "nzcv" | "fpsr" | "fpcr" | "ffr" | "vg" | "za") || numbered("p", 16)
     } else {
         // The high halves of the vectors are never kept across a statement
@@ -107,6 +120,9 @@ pub fn clobber(machine: Machine, name: &str) -> Option<Clobber> {
     };
     if nothing {
         return Some(Clobber::Nothing);
+    }
+    if machine.is_riscv() {
+        return None;
     }
     // The registers of AVX-512, and those of SVE, whose low parts are kept.
     let low = name.strip_prefix(if machine == Machine::Aarch64 { "z" } else { "zmm" })?.parse::<u8>().ok()?;
@@ -176,7 +192,7 @@ fn assign_with(
     let (mut read, mut written) = (0u64, 0u64);
     let mut regs: Vec<Option<Reg>> = vec![None; asm.operands.len()];
     let tied = |n: usize| asm.operands.iter().any(|o| matches!(o, AsmOperand::Tied { to, .. } if *to as usize == n));
-    let word = if machine == Machine::I686 { 4 } else { 8 };
+    let word = machine.word();
     // The named registers first, then the narrow classes, then the others.
     for pass in 0..3 {
         for (i, op) in asm.operands.iter().enumerate() {
@@ -216,7 +232,10 @@ fn assign_with(
                         AsmClass::Int | AsmClass::Byte | AsmClass::Legacy => (pool.ints, Reg::Int),
                         _ => (pool.vectors, Reg::Vector),
                     };
+                    // The registers that three bits name.
+                    let low = machine.is_riscv() && matches!(class, AsmClass::Byte | AsmClass::VectorFirst);
                     let max = match class {
+                        _ if low => 16,
                         // The byte of a register of i686 has a name in the
                         // first four alone.
                         AsmClass::Int if machine == Machine::I686 && size == 1 => 4,
@@ -225,8 +244,10 @@ fn assign_with(
                         AsmClass::VectorLow => 16,
                         _ => 32,
                     };
-                    let found =
-                        list.iter().map(|&n| (n, of(n))).find(|&(n, r)| n < max && gone & r.bit() == 0 && free(r));
+                    let found = list
+                        .iter()
+                        .map(|&n| (n, of(n)))
+                        .find(|&(n, r)| n < max && (!low || n >= 8) && gone & r.bit() == 0 && free(r));
                     found.ok_or("the assembly has more operands than there are registers for them")?.1
                 }
                 AsmPlace::Constant(_) => unreachable!("skipped"),

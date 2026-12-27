@@ -25,6 +25,13 @@ static void check(const char *what, long got, long wanted) {
 #define RETURN(value) "movl $" value ", %eax\n ret\n"
 #define JUMP(name) "jmp " name "\n"
 #define LOAD(name) "movl " name ", %eax\n ret\n"
+#elif defined(__riscv)
+#define POINTER ".dword"
+#define CODE "@progbits"
+#define FUNCTION "@function"
+#define RETURN(value) "li a0, " value "\n ret\n"
+#define JUMP(name) "tail " name "\n"
+#define LOAD(name) "lw a0, " name "\n ret\n"
 #else
 #define POINTER ".xword"
 #define CODE "%progbits"

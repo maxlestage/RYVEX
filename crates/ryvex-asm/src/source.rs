@@ -543,7 +543,8 @@ fn after_at(how: &str) -> Option<&'static str> {
 /// or not.
 fn number(w: &str) -> Option<i64> {
     let lower = w.to_ascii_lowercase();
-    // The suffixes of C, which macros leave.
+    // The suffixes of C, which macros leave: `U`, `L`, `UL`, `LL`, `ULL`.
+    let lower = ["ull", "ll", "ul", "l", "u"].iter().find_map(|s| lower.strip_suffix(s)).unwrap_or(&lower);
     let (digits, radix) = if let Some(h) = lower.strip_prefix("0x") {
         (h, 16)
     } else if let Some(b) = lower.strip_prefix("0b").filter(|b| !b.is_empty()) {
@@ -551,7 +552,7 @@ fn number(w: &str) -> Option<i64> {
     } else if lower.len() > 1 && lower.starts_with('0') {
         (&lower[1..], 8)
     } else {
-        (&lower[..], 10)
+        (lower, 10)
     };
     u64::from_str_radix(digits, radix).ok().map(|n| n as i64)
 }
@@ -1038,7 +1039,8 @@ fn finish(
     labels: &HashMap<&str, u32>,
     chosen: &[usize],
 ) -> Result<Code> {
-    let mut code = Code { bytes: vec![], relocs: vec![], labels: vec![] };
+    let aligned = src.items.iter().map(|i| if let Item::Align { to, .. } = i { *to } else { 1 });
+    let mut code = Code { align: aligned.max().unwrap_or(1), ..Code::default() };
     let mut j = 0;
     // The place each `auipc` of RISC-V counts from, for the instruction that
     // takes the rest of the distance.

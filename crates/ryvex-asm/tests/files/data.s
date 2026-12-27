@@ -106,10 +106,10 @@ picked:	ret
 # A common symbol of the file alone, by a name that no table keeps.
 	.text
 	leaq	.Lmerged+4(%rip), %rax
-	.globl	other
-other = .Lmerged+4
 	.local	.Lmerged
 	.comm	.Lmerged,16,8
+	.globl	other
+other = .Lmerged+4
 
 # One in the whole process, and a group whose name is no symbol.
 	.weak	single

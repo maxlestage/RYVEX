@@ -314,10 +314,15 @@ define i64 @f(i64 %x, ptr %p) {
         import(text, "", arch).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
         let riscv = matches!(arch, Arch::Riscv64 | Arch::Riscv32);
         assert_eq!(import(text, pause, arch).is_ok(), riscv, "{arch:?}");
-        for bad in ["nop", "/* a */ nop", "# a\\0A  nop", "/* a"] {
-            let e = import(text, bad, arch).expect_err(bad).to_string();
-            assert!(e.contains("inline assembly is not supported"), "{e}");
+        for with in ["nop", "/* a */ nop", "# a\\0A  nop"] {
+            // RISC-V has an assembler.
+            match import(text, with, arch) {
+                Ok(_) => assert!(riscv, "{arch:?}: {with}"),
+                Err(e) => assert!(!riscv && e.to_string().contains("inline assembly is not supported"), "{e}"),
+            }
         }
+        let open = import(text, "/* a", arch);
+        assert!(riscv || open.is_err_and(|e| e.to_string().contains("inline assembly is not supported")));
     }
 }
 

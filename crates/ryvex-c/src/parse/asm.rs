@@ -154,14 +154,16 @@ impl Parser {
 
     /// Declares `name`, a variable of file scope that is a register. Only
     /// one the compiler never gives to a value can be one, as with clang:
-    /// the stack pointer, and `x18` where the system keeps it for its own
-    /// use. It is only read.
+    /// the stack pointer, `x18` where the system keeps it for its own use,
+    /// the pointers of the data and of the thread of RISC-V. It is only
+    /// read.
     pub(super) fn global_register(&mut self, name: Rc<str>, ty: Type, register: &str, loc: Loc) -> Result<()> {
         let register = register.trim_start_matches('%');
         let kept = match self.arch {
             Arch::X86_64 => register == "rsp",
             Arch::I686 => register == "esp",
             Arch::Aarch64 => register == "sp" || register == "x18" && matches!(self.os, Os::Windows | Os::Macos),
+            Arch::Riscv64 | Arch::Riscv32 => matches!(register, "sp" | "gp" | "tp"),
             _ => false,
         };
         if !kept {

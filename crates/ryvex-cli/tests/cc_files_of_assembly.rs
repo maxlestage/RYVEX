@@ -12,7 +12,7 @@
 
 mod cross;
 
-use cross::{AARCH64, Cross, HOST, I686, Machine, TempDir};
+use cross::{AARCH64, Cross, HOST, I686, Machine, RISCV64, TempDir};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -79,6 +79,11 @@ fn programs_on_aarch64() {
 #[test]
 fn programs_on_i686() {
     programs(&I686, "i686");
+}
+
+#[test]
+fn programs_on_riscv64() {
+    programs(&RISCV64, "riscv64");
 }
 
 /// What the preprocessor does differently for the assembler, and which file
@@ -161,7 +166,7 @@ fn the_command_line() {
         (&["-Wa,--32"], "-Wa,--32"),
         (&["-Wa,-I"], "-Wa,-I needs a value"),
         (&["-Wa,--defsym,x"], "NAME=NUMBER"),
-        (&["--target", "riscv64"], "RYVEX has no assembler for riscv64-linux"),
+        (&["--target", "loongarch64"], "RYVEX has no assembler for loongarch64-linux"),
         (&["--target", "x86_64-windows"], "RYVEX has no assembler for x86_64-windows"),
         (&["-S"], "-S of a file that is assembly"),
     ] {
@@ -205,6 +210,11 @@ fn units_on_aarch64() {
 #[test]
 fn units_on_i686() {
     units(&I686, "i686");
+}
+
+#[test]
+fn units_on_riscv64() {
+    units(&RISCV64, "riscv64");
 }
 
 /// What `-S` writes is read back, with the names it puts in quotes: those of
@@ -269,7 +279,7 @@ fn mistakes_of_a_unit() {
     }
     std::fs::write(dir.0.join("u.c"), "asm(\"nop\");\n").unwrap();
     refused(&dir, &["--target", "x86_64", "-S", "-emit-ir", "u.c"], "which is not in the IR");
-    for target in ["riscv64", "x86_64-windows", "aarch64-macos"] {
+    for target in ["loongarch64", "x86_64-windows", "aarch64-macos"] {
         refused(&dir, &["--target", target, "-c", "u.c"], "top-level asm is not supported there: 'nop'");
     }
 }

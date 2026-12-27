@@ -9,7 +9,7 @@
 //!   thread pointer): only the targets below do it. A statement of comments
 //!   alone is empty, and so is, on RISC-V, the hint `pause` of a loop that
 //!   waits.
-//! - On x86-64, i686 and AArch64, any other statement is one of the IR
+//! - On x86-64, i686, AArch64 and RISC-V, any other statement is one of the IR
 //!   ([`ryvex_ir::Asm`]), which the assembler of RYVEX (`ryvex-asm`)
 //!   encodes: the constraints of LLVM say where its operands are, and its
 //!   text is written as that of GNU C ([`gnu_text`]). `asm!` of Rust comes
@@ -215,8 +215,8 @@ struct AsmArg<'a> {
     ty: Ty,
 }
 
-/// Whether a text holds comments alone, for a target whose assembler is not
-/// that of RYVEX: `asm!("/* {} */", in(reg) p)` of Rust keeps the optimizer
+/// Whether a text holds comments alone, which RISC-V and the targets without
+/// an assembler of RYVEX take as an empty statement: `asm!("/* {} */", in(reg) p)` of Rust keeps the optimizer
 /// from knowing what is at `p`. All of them take `#` at the start of a line.
 fn only_comments(mut text: &str) -> bool {
     loop {
@@ -267,7 +267,7 @@ impl Fx<'_, '_> {
         }
         let machine = Machine::of(self.cx.target.arch);
         let mut text = asm.text.trim();
-        if machine.is_none() && (only_comments(text) || is_pause(self.cx.target.arch, text)) {
+        if machine.is_none_or(Machine::is_riscv) && only_comments(text) || is_pause(self.cx.target.arch, text) {
             text = "";
         }
         // An empty statement is its values, for every target; one that

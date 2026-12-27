@@ -5,7 +5,8 @@
 //! memory, or from knowing `x`. Once it has run, all that is left of one is
 //! its values: each output is the value tied to it. A statement with
 //! instructions needs the assembler of its machine (`ryvex-asm`), which the
-//! backends of x86-64, i686 and AArch64 have; the others refuse it here.
+//! backends of x86-64, i686, AArch64 and RISC-V have; the others refuse it
+//! here.
 
 use crate::{Error, Result};
 use ryvex_ir::{Asm, AsmOperand, AsmPlace, CastOp, Function, Inst, Type, Value};

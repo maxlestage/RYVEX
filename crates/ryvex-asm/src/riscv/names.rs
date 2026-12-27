@@ -1,16 +1,18 @@
 //! The names of RISC-V: registers, control and status registers, rounding
 //! modes, extensions.
 
+/// The names of the integer registers in the calls, by their numbers.
+pub const INTEGERS: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2",
+    "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+];
+
 /// The integer register of a name: `x10` or `a0`.
 pub fn integer(name: &str) -> Option<u32> {
-    const NAMES: [&str; 32] = [
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
-        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
-    ];
     if name == "fp" {
         return Some(8);
     }
-    numbered(name, "x", 31).or_else(|| NAMES.iter().position(|n| *n == name).map(|n| n as u32))
+    numbered(name, "x", 31).or_else(|| INTEGERS.iter().position(|n| *n == name).map(|n| n as u32))
 }
 
 /// The register of numbers with a point: `f10` or `fa0`.
@@ -21,6 +23,17 @@ pub fn float(name: &str) -> Option<u32> {
         .or_else(|| numbered(name, "fs", 11).map(saved))
         .or_else(|| numbered(name, "fa", 7).map(|n| n + 10))
         .or_else(|| numbered(name, "f", 31))
+}
+
+/// The name of a register of numbers with a point: `fa0`.
+pub fn of_float(n: u8) -> String {
+    match n {
+        0..8 => format!("ft{n}"),
+        8..10 => format!("fs{}", n - 8),
+        10..18 => format!("fa{}", n - 10),
+        18..28 => format!("fs{}", n - 16),
+        _ => format!("ft{}", n - 20),
+    }
 }
 
 /// `n` of `x7`, up to `last`, written without a zero before it.

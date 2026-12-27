@@ -1,6 +1,6 @@
 [package]
 name = "ryvex-asm"
-description = "The assembler of RYVEX for the inline assembly of programs, on x86 and AArch64"
+description = "The assembler of RYVEX for the inline assembly of programs, on x86, AArch64 and RISC-V"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

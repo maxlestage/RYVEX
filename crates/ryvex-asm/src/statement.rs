@@ -3,6 +3,7 @@
 
 use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
 use crate::constraints;
+use crate::riscv::names;
 use crate::template::{Operand, expand};
 use crate::{Code, Machine, assemble_with};
 use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
@@ -143,7 +144,7 @@ pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, St
             .filter(|r| *r != sp && !(machine.is_x86() && matches!(r, Reg::Vector(16..))))
             .collect(),
     };
-    let word = if machine == Machine::I686 { 4 } else { 8 };
+    let word = machine.word() as u8;
     let size = |t: Type| if t == Type::Ptr { word } else { t.bytes() as u8 };
     let operand = |r: Reg, t: Type| match r {
         Reg::Int(n) => Operand::Int { n, size: size(t) },
@@ -242,6 +243,9 @@ pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, St
     }
     // The text, with the longest displacements the frame may give.
     let code = out.encode(0, &|_| (if machine.is_x86() { 4 } else { 31 }, 0x1000))?;
+    if machine.is_riscv() && !code.bytes.len().is_multiple_of(2) {
+        return Err("the bytes of the assembly are no whole number of instructions".into());
+    }
     if !target.symbols && !code.relocs.is_empty() {
         return Err("a symbol named in inline assembly is not supported there".into());
     }
@@ -260,6 +264,8 @@ fn name(machine: Machine, r: Reg) -> String {
         (Machine::Aarch64, Reg::Int(31)) => "sp".into(),
         (Machine::Aarch64, Reg::Int(n)) => format!("x{n}"),
         (Machine::Aarch64, Reg::Vector(n)) => format!("v{n}"),
+        (Machine::Riscv64 | Machine::Riscv32, Reg::Int(n)) => names::INTEGERS[n as usize].into(),
+        (Machine::Riscv64 | Machine::Riscv32, Reg::Vector(n)) => names::of_float(n),
         (_, Reg::Vector(n)) => format!("xmm{n}"),
         (Machine::I686, Reg::Int(n @ 0..8)) => format!("e{}", LOW[n as usize]),
         (_, Reg::Int(n @ 0..8)) => format!("r{}", LOW[n as usize]),
@@ -318,7 +324,13 @@ impl Statement {
         let text = expand(self.machine, self.intel, &self.template, &operands)?;
         let known =
             |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
-        assemble_with(self.machine, self.intel, &text, base, &known)
+        let mut code = assemble_with(self.machine, self.intel, &text, base, &known)?;
+        // What follows is written with instructions of 32 bits, at their
+        // places: a short one that does nothing after those of 16 bits.
+        if self.machine.is_riscv() && code.bytes.len() % 4 == 2 {
+            code.bytes.extend([1, 0]);
+        }
+        Ok(code)
     }
 }
 
@@ -333,6 +345,9 @@ impl Statement {
 /// other, and is of no instruction that takes some of the registers only: by
 /// one lane of 16 bits (`mul v0.8h, v1.8h, v2.h[0]`, from `v0` to `v15`), or
 /// a store that says whether it was done (`stxr`, in a register of its own).
+/// On RISC-V it is none that such a store is (`sc.w`), nor one of 16 bits,
+/// which may take the registers from x8 to x15 only, nor an `amocas`, whose
+/// registers may go by two; the address of the stack is in no text there.
 pub fn is_free(machine: Machine, asm: &Asm) -> bool {
     let class = |o: &AsmOperand| match o {
         AsmOperand::Out { place: AsmPlace::Class(c), .. } => Some((true, *c)),
@@ -357,6 +372,11 @@ pub fn is_free(machine: Machine, asm: &Asm) -> bool {
             || t.split('{')
                 .skip(1)
                 .any(|l| l.split('}').next().is_some_and(|l| !l.contains('%') || l.contains([',', '-'])))
+    } else if machine.is_riscv() {
+        t.split(['\n', ';']).any(|l| {
+            let name = l.split_whitespace().next().unwrap_or("");
+            ["sc.", "c.", "amocas", "."].iter().any(|n| name.starts_with(n)) || name.ends_with(':')
+        })
     } else {
         // Two dialects, or the second byte of a register, which few of them
         // have.

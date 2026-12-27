@@ -52,7 +52,7 @@ is built with --object and linked with the libraries of its compiler (by
 lld-link or link). The 80-bit long double of x86-64 and i686 is compiled for
 Linux, and refused elsewhere, as is the 128-bit one of LLVM IR. Inline
 assembly, that of asm! of Rust too, is encoded by the assembler of RYVEX for
-x86-64, i686 and AArch64; what it does not know is refused, and so is any
+x86-64, i686, AArch64 and RISC-V; what it does not know is refused, and so is any
 but an empty statement (a barrier) for the other architectures, and that of
 a module that does more than to say a symbol is global, weak, hidden or
 protected.

@@ -653,7 +653,12 @@ impl<'a> Layout<'a> {
             Some(Expr { plus: None, number, .. }) => (Target::None, *number),
             Some(Expr { plus: Some(name), number, .. }) => match self.symbol(name)? {
                 (None, n) => (Target::None, n.wrapping_add(*number)),
-                (Some(Base::Section(s)), n) if Source::is_local(name) || !self.labels.contains_key(&name[..]) => {
+                // RISC-V keeps the names: the lower half of a distance is to
+                // the label of its upper half.
+                (Some(Base::Section(s)), n)
+                    if Source::is_local(name) && !self.asm.machine.is_riscv()
+                        || !self.labels.contains_key(&name[..]) =>
+                {
                     (Target::Section(s), n.wrapping_add(*number))
                 }
                 (Some(Base::Symbol(other)), n) => (Target::Symbol(other.into()), n.wrapping_add(*number)),
@@ -767,10 +772,12 @@ impl<'a> Layout<'a> {
             // said of it.
             let base = asm.equal.get(name).and_then(|e| asm.traits.get(e.plus.as_ref()?));
             if symbol.kind == 0 {
-                symbol.kind = base.map_or(0, |b| b.kind);
+                symbol.kind = base.map_or(0, |b| if b.common.is_some() { b.kind.max(1) } else { b.kind });
             }
             if let Some((size, spot)) = t.size.as_ref().or(base.and_then(|b| b.size.as_ref())) {
                 symbol.size = self.number(size).map_err(|e| fail(*spot, e))? as u64;
+            } else if let Some((size, _)) = base.and_then(|b| b.common) {
+                symbol.size = size;
             }
             let group = is_group(name);
             let plus = |s: usize| if asm.sections[s].flags & TLS != 0 { KIND_TLS } else { 0 };

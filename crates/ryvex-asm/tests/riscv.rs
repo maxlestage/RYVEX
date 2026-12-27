@@ -634,6 +634,11 @@ fn pieces() {
         // Tables of jumps and their users.
         "f: slli a0, a0, 2\n lla a1, .Lt\n add a0, a0, a1\n lw a0, 0(a0)\n add a0, a0, a1\n jr a0\n.Lc0: call x\n.Lc1: ret\n \
          .section .rodata,\"a\"\n .p2align 2\n.Lt: .word .Lc0 - .Lt, .Lc1 - .Lt\n .quad .Lc1\n .word .Lc1 - .\n",
+        ".L1: auipc a0, 0\n .reloc .L1, R_RISCV_PCREL_HI20, x\n .reloc ., R_RISCV_PCREL_LO12_I, .L1\n lw a0, 0(a0)\n",
+        // Another name of what is common in the file has its size.
+        ".local d\n .comm d, 8, 8\n .weak a\na = d\n .globl b\nb = d + 4\n",
+        // Numbers as C has them.
+        ".byte 0x52U, 5L, 7ul, 010ULL\n li a0, 0x1234LL\n .if 5U != 5\n .error \"no\"\n .endif\n",
         // Threads.
         "lui a5, %tprel_hi(t)\n add a5, a5, tp, %tprel_add(t)\n lw a0, %tprel_lo(t)(a5)\n sw a0, %tprel_lo(t)(a5)\n la.tls.ie a0, t\n \
          la.tls.gd a0, t\n call __tls_get_addr@plt\n .section .tbss,\"awT\",@nobits\n .globl t\nt: .zero 4\n",

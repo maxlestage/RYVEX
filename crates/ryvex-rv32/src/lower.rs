@@ -240,6 +240,28 @@ pub fn lower(p: &Prepared) -> Lowered {
     Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.lo, high: l.hi }
 }
 
+impl ryvex_rv64::asm::Selection for Lower<'_> {
+    fn function(&self) -> &ryvex_ir::Function {
+        &self.p.func
+    }
+
+    fn register(&mut self, v: Value) -> Reg {
+        self.reg(v)
+    }
+
+    fn temporary(&mut self, class: Class) -> Reg {
+        self.tmp(class)
+    }
+
+    fn emit(&mut self, inst: Inst) {
+        self.e(inst)
+    }
+
+    fn canonical(&mut self, d: Reg, t: Type) {
+        self.narrow(d, t)
+    }
+}
+
 impl Lower<'_> {
     fn ty(&self, v: Value) -> Type {
         self.p.func.value_type(v)
@@ -649,8 +671,7 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            // Only what is left of an empty statement: the others are refused.
-            I::Asm(_) => {}
+            I::Asm(asm) => ryvex_rv64::asm::lower(self, v, &asm, true),
             I::LandingPad { .. } | I::TypeId(_) | I::CallAs(..) => unreachable!("refused before lowering"),
             // The low half of the size, copied: the instruction rounds it
             // in place.

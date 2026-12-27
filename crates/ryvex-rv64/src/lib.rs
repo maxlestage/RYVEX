@@ -6,6 +6,7 @@
 //! distances after the code ([`ryvex_codegen::switches`]), without a
 //! relocation, whose address is that of an `auipc` plus an offset.
 
+pub mod asm;
 pub mod helpers;
 pub mod inst;
 pub mod lower;
@@ -123,7 +124,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// The address of a symbol for which `got` is true is read from the global
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
-    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 64", false)?;
+    let f = &*ryvex_codegen::asm::barriers(f, "RISC-V 64", true)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The accesses the IR knows to be misaligned, split as clang splits
     // them without `+unaligned-scalar-mem` (Linux emulates them, slowly).
@@ -135,6 +136,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     ryvex_codegen::results::refuse_convs(f, "RISC-V", &[])?;
     ryvex_codegen::results::refuse(f, "RISC-V 64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::for_arch(f, Arch::Riscv64);
+    asm::check(&prepared.func, false)?;
     let mut lowered = lower::lower(&prepared);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
@@ -242,7 +244,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
-                    align: 4,
+                    align: asm.align,
                     thumb: false,
                 };
                 return Ok((compiled, unwind));

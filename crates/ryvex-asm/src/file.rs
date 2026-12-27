@@ -212,6 +212,10 @@ impl<'a> Assembler<'a> {
         for name in [".text", ".data", ".bss"] {
             a.section(directives::by_name(machine, name));
         }
+        if machine.is_riscv() {
+            // The first one, with code in it or not.
+            a.sections[0].align = 2;
+        }
         let names = a.names();
         for (name, value) in &options.symbols {
             names.numbers.insert(name.clone(), *value);

@@ -67,7 +67,7 @@ kept: .text#0 0x0 size 0 binding 0 kind 0 other 3
 inside: .text#0 0x1 size 0 binding 0 kind 0 other 1
 old@V1: undefined 0x0 size 0 binding 1 kind 0 other 0
 picked: .text#0 0xa size 1 binding 0 kind 10 other 0
-other: .bss#2 0x4c size 0 binding 1 kind 0 other 0
+other: .bss#2 0x4c size 16 binding 1 kind 1 other 0
 single: .bss.single#15 0x0 size 0 binding 10 kind 1 other 0
 __tls_get_addr: undefined 0x0 size 0 binding 1 kind 0 other 0
 both: group(2) 0x0 size 0 binding 0 kind 0 other 0
