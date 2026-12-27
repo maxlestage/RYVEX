@@ -14,6 +14,7 @@ use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
 use crate::parse::{MAX_NESTING, TargetPragma, WeakPragma};
 use crate::{FpContract, Options, has};
 use ryvex_codegen::cpu::{self, Features};
+use ryvex_codegen::pic::Model;
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -413,6 +414,18 @@ const HALF_MACROS: [(&str, &str); 15] = [
     ("__FLT16_HAS_QUIET_NAN__", "1"),
 ];
 
+/// The macros of the position of the code, as clang has them: Android loads
+/// no other executables than those of position, and all the code of Windows
+/// and macOS is of position.
+fn position_macros(target: Target, model: Model) -> &'static str {
+    match model {
+        Model::Static if matches!(target.os, Os::Windows | Os::Macos) => "#define __pic__ 2\n#define __PIC__ 2\n",
+        Model::Static if !target.is_android() => "",
+        Model::Pic => "#define __pic__ 2\n#define __PIC__ 2\n",
+        _ => "#define __pic__ 2\n#define __PIC__ 2\n#define __pie__ 2\n#define __PIE__ 2\n",
+    }
+}
+
 /// The macros defined before any file, for a target, and on x86-64 and
 /// i686 for the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
@@ -425,7 +438,6 @@ pub fn predefined(target: Target) -> String {
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
 #define __STDC_NO_THREADS__ 1
-#define __STDC_NO_VLA__ 1
 #define __RYVEX__ 1
 #define __ryvex_c__ 1
 #define __CHAR_BIT__ 8
@@ -609,8 +621,7 @@ pub fn predefined(target: Target) -> String {
     // The system: what names it, and how it names symbols. Android is a
     // Linux without the GNU C library, as clang has it: `__ANDROID__`, the
     // API level of the triple when it says one (bionic's headers then
-    // declare only what that level has), and the position-independent
-    // executables that are the only ones Android loads. `__BIONIC__` is
+    // declare only what that level has). `__BIONIC__` is
     // defined by the headers of bionic. Those headers are written for clang:
     // its words of nullability, which say nothing to RYVEX, are read as
     // nothing.
@@ -622,10 +633,6 @@ pub fn predefined(target: Target) -> String {
 #define __unix__ 1
 #define __unix 1
 #define __ANDROID__ 1
-#define __pic__ 2
-#define __PIC__ 2
-#define __pie__ 2
-#define __PIE__ 2
 #define __USER_LABEL_PREFIX__
 #define _Nonnull
 #define _Nullable
@@ -1624,6 +1631,7 @@ impl Preprocessor {
     fn run_here(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
+        builtin.push_str(position_macros(opts.target(), opts.position));
         // The GNU spelling of a word that is an identifier in the dialect
         // is not another name of it: the parser reads it as the keyword.
         for word in opts.dialect().plain_words() {
@@ -3313,6 +3321,29 @@ mod tests {
         assert!(pp("#define D defined\n#if D(1)\n#endif").unwrap_err().contains("defined(NAME)"));
     }
 
+    /// `__PIC__` and `__PIE__` say what the code is, as with clang.
+    #[test]
+    fn the_macros_of_the_position() {
+        let with = |target: Target, position: Model| {
+            let opts = Options { position, ..Options::for_target(target, ryvex_opt::Level::O2) };
+            let mut p = Preprocessor::new(&opts);
+            spell(
+                &p.run("t.c", None, "__pic__ __PIC__ __pie__ __PIE__".into(), &opts)
+                    .unwrap_or_else(|e| panic!("{}", e.message)),
+            )
+        };
+        let (none, pic, pie) = ("__pic__ __PIC__ __pie__ __PIE__", "2 2 __pie__ __PIE__", "2 2 2 2");
+        let linux = Target::new(Arch::X86_64, Os::Linux);
+        assert_eq!([Model::Static, Model::Pic, Model::Pie].map(|m| with(linux, m)), [none, pic, pie]);
+        let android = Target::android(Arch::Aarch64, 35);
+        assert_eq!([Model::Static, Model::Pic, Model::Pie].map(|m| with(android, m)), [pie, pic, pie]);
+        for os in [Os::Windows, Os::Macos] {
+            assert_eq!(with(Target::new(Arch::Aarch64, os), Model::Static), pic);
+        }
+        // Arrays of variable length are there.
+        assert_eq!(pp("__STDC_NO_VLA__ __STDC_NO_THREADS__").unwrap(), "__STDC_NO_VLA__ 1");
+    }
+
     /// The macros of GNU C with [`Options::gnuc_version`], and none of them
     /// without.
     #[test]
@@ -3426,7 +3457,6 @@ mod tests {
         assert_eq!(value(x64, "__ANDROID__").as_deref(), Some("1"));
         assert_eq!(value(x64, "__ANDROID_MIN_SDK_VERSION__").as_deref(), Some("21"));
         assert_eq!(value(x64, "__ANDROID_API__").as_deref(), Some("__ANDROID_MIN_SDK_VERSION__"));
-        assert_eq!(value(x64, "__PIE__").as_deref(), Some("2"));
         assert_eq!(value(x64, "__linux__").as_deref(), Some("1"));
         assert_eq!(value(x64, "__gnu_linux__"), None);
         assert_eq!(value(x64, "__LDBL_MANT_DIG__").as_deref(), Some("113"));

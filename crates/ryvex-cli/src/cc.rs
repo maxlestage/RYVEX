@@ -213,7 +213,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let link = crate::linkopt::take(&mut args)?;
     let explain = crate::incremental::take_explain(&mut args);
     let policy = crate::incremental::take_policy(&mut args)?;
-    let line = driver::parse(args)?;
+    let mut line = driver::parse(args)?;
     if line.help {
         println!("{USAGE}\n\n{}\n\n{}", driver::HELP, crate::linkopt::HELP);
         return Ok(ExitCode::SUCCESS);
@@ -221,6 +221,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     if let Some(query) = &line.query {
         return driver::answer(query, &line);
     }
+    // What the units are told of it; where it is refused, below.
+    line.opts.position = position_model(&line, line.opts.target()).unwrap_or_default();
     let opts = &line.opts;
     if let Some(dir) = &line.headers {
         return print_headers(dir, opts.os).map(|()| ExitCode::SUCCESS);

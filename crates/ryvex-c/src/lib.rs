@@ -532,6 +532,10 @@ pub struct Options {
     /// Annex G of C asks for infinities and NaNs, nor care for the parts
     /// whose squares overflow.
     pub limited_range: bool,
+    /// The position of the code (`-fPIC`, `-fPIE`), which the unit is told of
+    /// by `__PIC__` and `__PIE__`: the code itself is made for that of the
+    /// thread ([`ryvex_codegen::pic::current`]).
+    pub position: ryvex_codegen::pic::Model,
     /// Whether a function may be called without a declaration, in C99 and
     /// the editions after too (`-Wno-implicit-function-declaration`, as
     /// clang has it): C89 has it, C23 never.
@@ -727,6 +731,7 @@ impl Default for Options {
             gnuc_version: None,
             common: false,
             limited_range: false,
+            position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
             implicit_int: false,
             iso: false,
