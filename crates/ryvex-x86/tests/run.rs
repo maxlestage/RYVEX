@@ -1625,8 +1625,8 @@ fn bits_are_tested_without_an_and() {
         // Of the low half, of the high half.
         ("i64", "iconst 1", "ne", &[0xf6, 0xc0, 1, 0x0f, 0x95]),
         ("i64", "iconst 4294967296", "ne", &[0xf6, 0xc0, 1, 0x0f, 0x95]),
-        // test eax, ecx; setne
-        ("i32", "param 1", "ne", &[0x85, 0xc8, 0x0f, 0x95]),
+        // test ecx, eax; setne
+        ("i32", "param 1", "ne", &[0x85, 0xc1, 0x0f, 0x95]),
     ];
     for (ty, mask, cond, want) in cases {
         let code = code(ty, mask, cond);

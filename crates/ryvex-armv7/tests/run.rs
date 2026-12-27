@@ -1382,8 +1382,10 @@ fn unwinding_tables() {
     let names: Vec<&str> = obj.functions.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(to_functions, names);
     // @may_throw and @write_all call nothing: nothing is unwound from them.
-    // @half saves registers around the call of the division of `i64`: its
-    // instructions are in `.ARM.extab`, with the second compact routine.
+    // @half saves fp and lr alone around the call of the division of `i64`:
+    // its instructions fit in the index, with the first compact routine.
+    // The division saves all of them: its own are in `.ARM.extab`, with the
+    // second one.
     let word = |name: &str| {
         let i = names.iter().position(|n| *n == name).unwrap();
         u32::from_le_bytes(index[0].bytes[8 * i + 4..8 * i + 8].try_into().unwrap())
@@ -1391,7 +1393,8 @@ fn unwinding_tables() {
     assert_eq!((word("may_throw"), word("write_all")), (1, 1));
     let routines: Vec<&str> =
         index[0].relocs.iter().filter(|r| r.form == ryvex_ir::RelocForm::Needs).map(|r| r.symbol.as_str()).collect();
-    assert_eq!(routines, ["__aeabi_unwind_cpp_pr1"; 2], "@half and the division it calls");
+    let compact = ["__aeabi_unwind_cpp_pr0", "__aeabi_unwind_cpp_pr1"];
+    assert_eq!(routines, compact, "@half and the division it calls");
     let personality = extab[0].relocs.iter().filter(|r| r.symbol == "__gxx_personality_v0").count();
     assert_eq!(personality, 2, "@guarded and @main");
     let slots: Vec<_> = obj.data.iter().filter(|d| d.name.starts_with("DW.ref.")).collect();
@@ -1408,11 +1411,14 @@ fn unwinding_tables() {
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     let count = |what: &str| text.matches(what).count();
     assert_eq!(count("Entry {"), obj.functions.len(), "{text}");
-    assert_eq!((count("Model: CantUnwind"), count("Model: Generic"), count("PersonalityIndex: 1")), (3, 2, 2));
-    // @half: `vsp = fp`, down to r4, then r4, fp and lr in one mask.
-    assert!(text.contains(
-        "0x9B      ; vsp = r11\n          0x40      ; vsp = vsp - 4\n          0x84 0x81 ; pop {r4, fp, lr}"
-    ));
+    assert_eq!((count("Model: CantUnwind"), count("Model: Generic"), count("PersonalityIndex: 1")), (3, 2, 1));
+    assert_eq!(count("PersonalityIndex: 0"), 1);
+    // @half: `vsp = fp`, then fp and lr. The division: `vsp = fp`, down to
+    // r4, then all the registers in one mask.
+    assert!(text.contains("0x9B      ; vsp = r11\n          0x84 0x80 ; pop {fp, lr}"), "{text}");
+    let all = "0x84 0xFF ; pop {r4, r5, r6, r7, r8, r9, r10, fp, lr}";
+    let down = "0x9B      ; vsp = r11\n          0x46      ; vsp = vsp - 28";
+    assert!(text.contains(&format!("{down}\n          {all}")), "{text}");
     let (mut section, mut seen) = ("", 0);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Relocation section '") {
@@ -1429,10 +1435,10 @@ fn unwinding_tables() {
             seen += 1;
         }
     }
-    // Two words per function but one for those that call nothing, the
-    // routines, the personality twice, the four types of @guarded (two of
+    // Two words per function but one for those that call nothing and for
+    // @half, the routines, the personality twice, the four types of @guarded (two of
     // its lists of exception specifications), the two objects.
-    assert_eq!(seen, 2 * obj.functions.len() - 3 + 2 + 2 + 4 + 2, "{text}");
+    assert_eq!(seen, 2 * obj.functions.len() - 4 + 2 + 2 + 4 + 2, "{text}");
 }
 
 /// The programs of `bench`: with their large counts divided by 1000 against
