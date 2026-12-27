@@ -905,7 +905,7 @@ next:
 clear:
   %c = phi i64 [ 0, %next ], [ %c1, %clear ]
   %cp = getelementptr i64, ptr @out, i64 %c
-  store i64 0, ptr %cp, align 8
+  store i64 -6510615555426900571, ptr %cp, align 8
   %c1 = add i64 %c, 1
   %cc = icmp ult i64 %c1, {words}
   br i1 %cc, label %clear, label %run
