@@ -6,6 +6,7 @@
 //! The encodings are those clang and gas choose, but where one of two of
 //! the same length is as good.
 
+mod evex;
 mod sse;
 mod x87;
 
@@ -600,6 +601,8 @@ struct Writer {
     prefixes: Vec<u8>,
     /// The instruction takes an address with a vector of indices.
     gathers: bool,
+    /// The bytes that a displacement of one byte counts in (EVEX).
+    unit: u8,
 }
 
 /// How an immediate of 4 bytes is written: an operation of 64 bits extends
@@ -613,6 +616,10 @@ fn segment_prefix(n: u8) -> u8 {
 }
 
 impl Writer {
+    fn new(long: bool, file: bool, prefixes: Vec<u8>) -> Writer {
+        Writer { long, file, bytes: vec![], fixes: vec![], prefixes, gathers: false, unit: 1 }
+    }
+
     /// Writes a number or an address in `size` bytes; an immediate of an
     /// operation of 8 bytes is sign-extended from 4.
     fn value(&mut self, e: &Expr, size: u8, kind: FixKind) -> Result<()> {
@@ -735,10 +742,10 @@ impl Writer {
             }
             Base::Reg(b) => b,
         };
-        let small = m.disp.constant();
-        let (mode, size) = match small {
+        let unit = i64::from(self.unit);
+        let (mode, size) = match m.disp.constant() {
             Some(0) if base & 7 != 5 => (0, 0),
-            Some(n) if i8::try_from(n).is_ok() => (0x40, 1),
+            Some(n) if n % unit == 0 && i8::try_from(n / unit).is_ok() => (0x40, 1),
             _ => (0x80, 4),
         };
         match m.index {
@@ -746,7 +753,11 @@ impl Writer {
             None if base & 7 == 4 => self.bytes.extend([mode | reg | 4, 0x24]),
             None => self.bytes.push(mode | reg | base & 7),
         }
-        if size > 0 { self.displacement(&m.disp, size) } else { Ok(()) }
+        match (size, m.disp.constant()) {
+            (0, _) => Ok(()),
+            (1, Some(n)) => self.displacement(&Expr::number(n / unit), 1),
+            _ => self.displacement(&m.disp, size),
+        }
     }
 
     fn displacement(&mut self, e: &Expr, size: u8) -> Result<()> {
@@ -1234,11 +1245,13 @@ impl X86 {
                 }
                 w.bytes.extend([0xdf, 0xe0]);
             }
-            ("fnstsw" | "fstsw" | "fstcw", [m @ Op::Mem(_)]) => {
+            ("fnstsw" | "fstsw" | "fstcw" | "fstenv" | "fsave", [m @ Op::Mem(_)]) => {
+                // The names without `n` wait first.
                 if name != "fnstsw" {
                     w.bytes.push(0x9b);
                 }
-                w.write(code(MAP0, if name == "fstcw" { 0xd9 } else { 0xdd }), 7, m, None, &[])?;
+                let op = if matches!(name, "fstcw" | "fstenv") { 0xd9 } else { 0xdd };
+                w.write(code(MAP0, op), if matches!(name, "fstenv" | "fsave") { 6 } else { 7 }, m, None, &[])?;
             }
             ("int", [Op::Imm(e)]) => {
                 if e.constant() == Some(3) {
@@ -1488,14 +1501,14 @@ fn byte(e: &Expr) -> Result<&Expr> {
 /// Whether [`X86::encode`] knows a name as it is, so that its last letter is
 /// no suffix.
 fn known(name: &str, long: bool) -> bool {
-    const NAMES: [&str; 83] = [
+    const NAMES: [&str; 85] = [
         "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar",
         "jmp", "call", "ret", "retn", "pushf", "popf", "push", "pop", "mov", "movabs", "lea", "test", "xchg", "xadd",
         "cmpxchg", "not", "neg", "mul", "div", "idiv", "imul", "inc", "dec", "shld", "shrd", "bt", "bts", "btr", "btc",
         "bsf", "bsr", "tzcnt", "lzcnt", "popcnt", "adcx", "adox", "bswap", "movbe", "movnti", "crc32", "rdrand",
-        "rdseed", "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", "fnstsw", "fstsw", "fstcw", "int", "in", "out",
-        "movzx", "movsx", "movsxd", "xbegin", "xabort", "andn", "bextr", "bzhi", "shlx", "sarx", "shrx", "pdep",
-        "pext", "mulx", "rorx",
+        "rdseed", "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", "fnstsw", "fstsw", "fstcw", "fstenv", "fsave", "int",
+        "in", "out", "movzx", "movsx", "movsxd", "xbegin", "xabort", "andn", "bextr", "bzhi", "shlx", "sarx", "shrx",
+        "pdep", "pext", "mulx", "rorx",
     ];
     NAMES.contains(&name)
         || ["jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz", "blsr", "blsmsk", "blsi"].contains(&name)
@@ -1577,6 +1590,9 @@ impl X86 {
 
 impl Syntax for X86 {
     fn instruction(&mut self, text: &str, src: &mut Source) -> Result<()> {
+        if self.file && !self.intel && text.starts_with(['v', 'k', '{']) && evex::read(self, text, src)? {
+            return Ok(());
+        }
         let mut rest = text;
         let mut prefixes = vec![];
         loop {
@@ -1815,7 +1831,7 @@ impl X86 {
         if (first.contains(&0xf0) || prefixes.contains(&0xf0)) && !locks {
             return Err("lock before an instruction that writes no memory".into());
         }
-        let mut w = Writer { long: self.long, file: self.file, bytes: vec![], fixes: vec![], prefixes, gathers: false };
+        let mut w = Writer::new(self.long, self.file, prefixes);
         let item = self.encode(&name, suffix, &ops, &mut w)?;
         // An instruction whose bytes are written one by one: its prefixes
         // before them.

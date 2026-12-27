@@ -488,6 +488,16 @@ impl Syntax for A64 {
                 let word = 0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | ((name == "tbnz") as u32) << 24 | n;
                 return to_label(word, FixKind::Branch14, to, src);
             }
+            // A distance from the instruction.
+            ("adr", [r, Op::Imm(e)]) if let Some(n) = e.constant() => {
+                if !(-(1 << 20)..1 << 20).contains(&n) {
+                    return Err("a distance too long".into());
+                }
+                let n = n as u32;
+                let word = 0x1000_0000 | x(r)? | (n & 3) << 29 | (n >> 2 & 0x7_ffff) << 5;
+                src.bytes(word.to_le_bytes().to_vec(), vec![]);
+                return Ok(());
+            }
             ("adr", [r, to]) => return to_label(0x1000_0000 | x(r)?, FixKind::Adr, to, src),
             ("adrp", [r, to]) => return to_label(0x9000_0000 | x(r)?, FixKind::AdrPage, to, src),
             ("ldr" | "ldrsw", [Op::Reg(r), to])

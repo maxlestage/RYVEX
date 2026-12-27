@@ -76,7 +76,7 @@ fn check(machine: Machine, names: &[&str]) {
 
 #[test]
 fn files_of_x86_64() {
-    check(Machine::X86_64, &["relocs", "code", "data", "macros", "frames", "nops"]);
+    check(Machine::X86_64, &["avx512", "relocs", "code", "data", "macros", "frames", "nops"]);
 }
 
 #[test]
@@ -100,6 +100,13 @@ fn mistakes() {
         (".reloc 0, R_386_32, a", "the relocation R_386_32 is not known"),
         (".reloc 9, R_X86_64_32, a", "a relocation out of its section"),
         (".reloc a, R_X86_64_32, a\n.data\na:", "the place of a relocation is not in this section"),
+        ("vpaddq %zmm1, %zmm2, %zmm3{z}", "{z} without a mask"),
+        ("vpaddq (%rax){1to4}, %zmm2, %zmm3", "{1to4} is not what this instruction reads"),
+        ("vpaddq (%rax), %zmm2, %zmm3{%k0}", "{%k0} is no mask"),
+        ("vaesenc %zmm1, %zmm2, %zmm3{%k1}", "operands that this instruction does not take"),
+        ("vpermq $1, %xmm1, %xmm2{%k1}", "operands that this instruction does not take"),
+        ("vaddpd {rn-sae}, %zmm1, %zmm2, %zmm3", "vaddpd"),
+        ("{evex} addl %eax, %eax", "{evex} before addl"),
         (" jmp .Lnone", "x.s:1: the label .Lnone is not defined"),
         (" jmp 1f", "the label 1 is not defined"),
         ("a:\na:", "x.s:2: \"a:\": the symbol a is defined twice"),

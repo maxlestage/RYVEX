@@ -1,6 +1,6 @@
 //! The instructions of vectors: SSE to SSE4.2 with those of AES and SHA, on
 //! `xmm` registers (and the older `mm`), and their forms of AVX with a `v`
-//! before the name, on `xmm` and `ymm`. Not those of AVX-512.
+//! before the name, on `xmm` and `ymm`. AVX-512 is in [`super::evex`].
 
 use super::{Class, Code, MAP1, MAP2, MAP3, Mem, Op, Reg, Size, Writer, byte, general, is_mem, wrong};
 use crate::source::{Expr, Result};

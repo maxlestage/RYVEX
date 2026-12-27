@@ -407,7 +407,7 @@ fn general(long: bool) -> Vec<String> {
     let of_memory = "prefetchnta prefetcht0 prefetcht1 prefetcht2 prefetchw clflush clflushopt clwb ldmxcsr stmxcsr fxsave \
         fxrstor fxsave64 fxrstor64 xsave xrstor xsaveopt xsavec xsave64 xrstor64 xsaveopt64 xsavec64 cmpxchg8b cmpxchg16b \
         invlpg sgdt sidt lgdt lidt fldcw fnstcw fldenv fnstenv fnsave frstor flds fldl fldt fsts fstl fstps fstpl fstpt \
-        filds fildl fildll fists fistl fistps fistpl fistpll fadds faddl fnstsw fstsw fstcw";
+        filds fildl fildll fists fistl fistps fistpl fistpll fadds faddl fnstsw fstsw fstcw fstenv fsave";
     for (op, m) in pairs(&of_memory.split_whitespace().collect::<Vec<_>>(), &mem) {
         out.push(format!("{op} {m}"));
     }
@@ -847,7 +847,7 @@ fn arm() -> Vec<String> {
         brk #0xf003|brk 1|hlt #0xf000|udf #0|eret|paciasp|autiasp|pacibsp|autibsp|paciaz|autiaz|pacia1716|xpaclri|ret|ret x3|br x9|blr x10|\
         mrs x0, tpidr_el0|msr tpidr_el0, x1|msr nzcv, x2|msr fpcr, xzr|mrs x5, s3_3_c13_c0_2|msr s3_0_c1_c0_0, x4|msr daifset, #2|\
         msr daifclr, #15|msr spsel, #1|dc zva, x1|dc civac, x2|dc cvac, x2|dc cvau, x3|dc ivac, x3|dc isw, x3|dc cisw, x4|ic ivau, x5|ic iallu|\
-        ic ialluis|tlbi vmalle1|tlbi vmalle1is|tlbi vae1, x0|tlbi vae1is, x1|tlbi aside1is, x2|tlbi vaae1is, x2|dit|adr x0, 0";
+        ic ialluis|tlbi vmalle1|tlbi vmalle1is|tlbi vae1, x0|tlbi vae1is, x1|tlbi aside1is, x2|tlbi vaae1is, x2|dit|adr x0, 0|adr x17, #16376|adr x1, #-1|adr x30, #1048575|adr x2, #-1048576";
     out.extend(system.split('|').map(|s| s.trim().to_string()));
     let registers = "nzcv daif fpcr fpsr dit ssbs tpidr_el0 tpidrro_el0 tpidr_el1 tpidr_el2 cntfrq_el0 cntpct_el0 cntvct_el0 cntp_tval_el0 \
         cntp_ctl_el0 cntp_cval_el0 cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 ctr_el0 dczid_el0 pmccntr_el0 pmcr_el0 pmcntenset_el0 pmuserenr_el0 \
