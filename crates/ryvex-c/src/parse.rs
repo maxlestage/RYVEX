@@ -729,6 +729,9 @@ pub struct Pragmas {
     pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
     /// The access to the environment of floats.
     pub fenvs: Vec<(usize, bool, Loc)>,
+    /// Whether it is `ON` before the first of them
+    /// ([`crate::Options::rounding_math`]).
+    pub fenv: bool,
     /// Those that make symbols weak, of the whole unit.
     pub weaks: Vec<WeakPragma>,
     /// Those of the extensions of the processor.
@@ -759,6 +762,7 @@ pub fn parse_packed(
     p.packs = pragmas.packs;
     p.contracts = pragmas.contracts;
     p.fenvs = pragmas.fenvs;
+    p.fenv = pragmas.fenv;
     p.symbols.pragmas = pragmas.weaks;
     p.target_pragmas = pragmas.targets.into();
     p.diagnostics = pragmas.diagnostics;

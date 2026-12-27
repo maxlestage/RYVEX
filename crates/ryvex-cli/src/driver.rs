@@ -150,6 +150,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (double t = a * b; return t + c;), whatever the pragmas say;
                    none at -O0, as with clang on x86-64 and AArch64;
                    fast-honor-pragmas: the same where no pragma says otherwise
+  -frounding-math  the program may change the rounding mode of floats: as if the
+                   unit began with #pragma STDC FENV_ACCESS ON, the compiler folds
+                   and moves no operation on floats, but in the initializers of
+                   static objects, until a pragma says otherwise, as with clang;
+                   -fno-rounding-math (the default), -ffast-math: it folds them,
+                   rounded to nearest
   -fcx-limited-range, -ffast-math   the products and the quotients of _Complex
                    numbers are the plain formulas; -fno-cx-limited-range (the
                    default): those of Annex G of C, by the functions of libgcc or
@@ -1181,12 +1187,15 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.math_errno = Some(false);
                 o.fp_contract = FpContract::Fast;
                 o.limited_range = true;
+                o.rounding_math = false;
             }
             "-fno-fast-math" => {
                 o.math_errno = None;
                 o.fp_contract = FpContract::On;
                 o.limited_range = false;
             }
+            "-frounding-math" => o.rounding_math = true,
+            "-fno-rounding-math" => o.rounding_math = false,
             "-fcx-limited-range" => o.limited_range = true,
             "-fno-cx-limited-range" => o.limited_range = false,
             "-fbuiltin" => o.builtins = true,
@@ -1779,6 +1788,13 @@ mod tests {
         assert_eq!(contract(&["-ffast-math", "-ffp-contract=on", "a.c"]), FpContract::On);
         assert_eq!(contract(&["-ffast-math", "-fno-fast-math", "a.c"]), FpContract::On);
         assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
+        let rounding = |a: &[&str]| parse(args(a)).unwrap().opts.rounding_math;
+        assert!(!rounding(&["a.c"]));
+        assert!(rounding(&["-frounding-math", "a.c"]));
+        assert!(!rounding(&["-frounding-math", "-fno-rounding-math", "a.c"]));
+        assert!(!rounding(&["-frounding-math", "-ffast-math", "a.c"]));
+        assert!(rounding(&["-ffast-math", "-frounding-math", "a.c"]));
+        assert!(rounding(&["-frounding-math", "-fno-fast-math", "a.c"]));
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
         assert!(parse(args(&["-ftls-model=fast", "a.c"])).is_err());
     }

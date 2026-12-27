@@ -1065,6 +1065,42 @@ fn atomic_operations_stay_as_written() {
     }
 }
 
+/// With `-frounding-math`, the same from the start of the unit until a
+/// pragma, and the key of the unit says it.
+#[test]
+fn the_rounding_mode_of_the_program() {
+    let src = r#"
+double at_start = 1.0 / 3.0;
+double computed(void) { static double inner = 2.0 / 3.0; return 1.0 / 3.0 + inner; }
+double infinite(void) { return -1 / 0.0; }
+long integers(long *p) { long s = 0; for (int i = 0; i < 4; i++) s += p[i]; return s; }
+#pragma STDC FENV_ACCESS OFF
+double after(void) { return 1.0 / 3.0; }
+#pragma STDC FENV_ACCESS DEFAULT
+double last(void) { return 1.0 / 3.0; }
+"#;
+    let divisions = |f: &ryvex_ir::Function| {
+        let insts = f.blocks.iter().flat_map(|b| &b.insts);
+        insts.filter(|&&v| matches!(f.inst(v), Inst::Bin(ryvex_ir::BinOp::FDiv, ..))).count()
+    };
+    for level in [Level::O0, Level::O2] {
+        let mut options = Options::new(Arch::Riscv64, level);
+        options.system_include_dirs = Some(vec![]);
+        let without = ryvex_c::preprocess_unit_str("t.c", src, &options).unwrap().key();
+        let m = ryvex_c::compile_str("t.c", src, &options).unwrap();
+        assert_eq!(divisions(function(&m, "computed")), 0, "{level:?}:\n{m}");
+        options.rounding_math = true;
+        assert_ne!(ryvex_c::preprocess_unit_str("t.c", src, &options).unwrap().key(), without);
+        let m = ryvex_c::compile_str("t.c", src, &options).unwrap();
+        for (name, count) in [("computed", 1), ("infinite", 1), ("after", 0), ("last", 0)] {
+            let f = function(&m, name);
+            assert_eq!((divisions(f), f.strict_float), (count, count == 1), "{name} at {level:?}:\n{m}");
+        }
+        // Without floats, it is optimized as any other.
+        assert!(!function(&m, "integers").strict_float, "{level:?}:\n{m}");
+    }
+}
+
 /// Where `#pragma STDC FENV_ACCESS` is `ON`, the operations of a function
 /// are done as written, at every level, also those nothing reads; elsewhere
 /// they are computed by the compiler.

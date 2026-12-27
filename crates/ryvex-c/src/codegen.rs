@@ -316,6 +316,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         l.holds = fg.holds;
         l.fast_contract = fg.fast_kept;
         lines.push(l);
+        // `-frounding-math` says it of every function: those without floats
+        // are optimized as the others.
+        fg.func.strict_float &= may_compute_floats(&fg.func);
         fg.func.section = unit.sections.get(fg.def.origin()).map(|s| s.to_string());
         if weak.contains(&fg.def.name) {
             fg.func.linkage = Linkage::Weak;
@@ -344,6 +347,23 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         }
     }
     Ok((module, variadic.into_iter().collect(), lines, packs))
+}
+
+/// Whether something of the function may be an operation on floats: a value
+/// that is one or a vector, a comparison, inline assembly, or a function of
+/// a library of the compiler (`__addtf3`, `_Qp_add`, those of
+/// [`ryvex_codegen::x87`] and [`ryvex_codegen::half`]).
+fn may_compute_floats(f: &Function) -> bool {
+    let float = |t: &T| !t.is_int();
+    f.params.iter().chain(&f.ret).chain(&f.extra_rets).any(float)
+        || f.insts.iter().any(|d| {
+            d.ty.as_ref().is_some_and(float)
+                || match &d.inst {
+                    Inst::Fcmp(..) | Inst::Asm(_) => true,
+                    Inst::Call(name, ..) => name.starts_with('_'),
+                    _ => false,
+                }
+        })
 }
 
 /// Refuses a function that uses its variable arguments as a whole

@@ -285,8 +285,11 @@
 //! number with its sign, is inexact only when its value changes, and
 //! invalid when the integer does not hold it. Clang follows the pragma
 //! on x86-64, i686, AArch64, RISC-V, PowerPC64 and s390x; RYVEX on every
-//! target. In the other functions, the operations round to nearest and
-//! their exceptions are not kept, as C allows.
+//! target. [`Options::rounding_math`] (`-frounding-math`) says it of the
+//! whole unit, until a pragma says otherwise. In the other functions, the
+//! compiler computes what it can, rounded to nearest, and the exceptions are
+//! not kept, as C allows; what is left for the program rounds as the
+//! processor is told to.
 //!
 //! A function that calls `setjmp` is compiled without optimization, so that
 //! every variable is in memory when `longjmp` comes back to it.
@@ -532,6 +535,10 @@ pub struct Options {
     /// for the rest of the compound statement they begin, or of the unit at
     /// file scope, as with clang, but under [`FpContract::Fast`].
     pub fp_contract: FpContract,
+    /// Whether the operations on floats are done in the rounding mode in
+    /// force (`-frounding-math`): `#pragma STDC FENV_ACCESS` is `ON` from the
+    /// start of the unit, until one says otherwise.
+    pub rounding_math: bool,
     /// The edition of C the unit is read as (`-std=`): C17 unless said, as
     /// with clang. It gives `__STDC_VERSION__`, and C23 the words, the
     /// prototypes and the rest that are its own ([`Standard::C23`]).
@@ -775,6 +782,7 @@ impl Default for Options {
             wrapv: false,
             vectorize: true,
             fp_contract: FpContract::On,
+            rounding_math: false,
             standard: Standard::C17,
             gnu89_inline: false,
             exceptions: false,
@@ -990,6 +998,9 @@ impl Preprocessed {
         }
         if self.fp_contract != FpContract::On {
             out.extend_from_slice(format!("-ffp-contract={}\0", self.fp_contract.name()).as_bytes());
+        }
+        if self.pragmas.fenv {
+            out.extend_from_slice(b"-frounding-math\0");
         }
         // The parser reads C23 in its own way; the other editions differ
         // only by `__STDC_VERSION__`, which the tokens say, and by what they
@@ -1299,6 +1310,7 @@ fn preprocess_source(
         packs: std::mem::take(&mut pp.packs),
         contracts: std::mem::take(&mut pp.contracts),
         fenvs: std::mem::take(&mut pp.fenv),
+        fenv: options.rounding_math,
         weaks: std::mem::take(&mut pp.weaks),
         targets: std::mem::take(&mut pp.targets),
         diagnostics: std::mem::take(&mut pp.diagnostics.said),
