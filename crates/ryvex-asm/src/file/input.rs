@@ -106,8 +106,12 @@ impl Assembler<'_> {
                 if level.fixed.is_none() {
                     let marker = marker.trim_start();
                     let (number, name) = marker.split_at(marker.find(|c: char| !c.is_ascii_digit()).unwrap_or(0));
-                    level.shift = number.parse::<i64>().map_err(|_| "a bad line number")? - i64::from(s.line) - 1;
+                    level.shift =
+                        number.parse::<i64>().map_err(|_| format!("{text:?} is no statement"))? - i64::from(s.line) - 1;
                     let name = name.trim_start();
+                    if !name.starts_with('"') {
+                        return Err(format!("{text:?} is no statement"));
+                    }
                     let end = name[1..].find('"').map_or(name.len(), |e| e + 2);
                     let name = String::from_utf8_lossy(&string(&name[..end])?).into_owned();
                     let file = self.file(&name);

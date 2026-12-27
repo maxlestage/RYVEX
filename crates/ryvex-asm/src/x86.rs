@@ -1534,8 +1534,6 @@ fn suffix_size(c: char) -> Option<Size> {
 }
 
 impl X86 {
-    /// The name of an instruction as [`X86::encode`] has it, and the size
-    /// its suffix says.
     /// Whether the operands of an instruction of strings are written, those
     /// it always has: `movsb (%rsi), %es:(%rdi)`.
     fn names_string(&self, word: &str, operands: &[&str]) -> bool {
@@ -1562,6 +1560,8 @@ impl X86 {
         }
     }
 
+    /// The name of an instruction as [`X86::encode`] has it, and the size
+    /// its suffix says.
     fn name(&self, word: &str, operands: usize) -> Result<(String, Option<Size>)> {
         let cut = |n: usize| (&word[..word.len() - n], word.chars().last().and_then(suffix_size));
         // The instructions of strings, whose names those of SSE share.

@@ -166,6 +166,9 @@ fn mistakes() {
         ("adrp x0, :here:a", "the relocation :here:a is not known"),
         ("mov x0, #1f - 0f\n0: .skip 65536\n1:", "a number that does not fit the instruction"),
         (".unreq a", "no .req gave this name"),
+        // A comment starts with `#` at the start of a line alone.
+        ("nop; #5", "\"#5\" is no statement"),
+        ("nop; #a", "\"#a\" is no statement"),
         (".reloc 0, R_X86_64_PC32, a", "the relocation R_X86_64_PC32 is not known"),
         ("ld1b {z0.b}, p0/z, [x0]", "ld1b"),
         ("cbz x0, 1f\n.skip 1 << 20\n1:", "a label too far away"),
