@@ -33,6 +33,9 @@
 //!    only copied takes no register: each copy is the constant itself; the
 //!    same constant of several instructions computed twice in the first
 //!    block (as `i32` and as `i64`) is one value;
+//!    The values of a web that go to memory share a slot where they could
+//!    share a register, and the copies between them are nothing, for the
+//!    backends that ask for it ([`RegInfo::share_web_slots`]);
 //! 6. gives a value in memory a register in the blocks where one is left
 //!    that saves more reads than it costs on the ways into them (the hot
 //!    path of a loop whose slow path needs them all): see `in_blocks`;
@@ -60,6 +63,9 @@ use std::fmt::Debug;
 pub struct Reg(pub u32);
 
 pub const VIRT: u32 = 1 << 16;
+
+/// The values of a spill slot compared one by one with another, at most.
+const MAX_EQUAL: usize = 64;
 
 impl Reg {
     pub const fn phys(n: u8) -> Reg {
@@ -214,6 +220,15 @@ pub trait RegInfo {
     /// slot, which makes the frame smaller (none by default: each value
     /// has its own slot).
     fn share_slots(&self) -> bool {
+        false
+    }
+    /// Whether the values of a web in memory (a phi and what it receives,
+    /// see [`webs`]) may share a spill slot, as they may a register: the
+    /// copies between them are then nothing (none by default). Not in a
+    /// function that calls `setjmp`, whose second return reads what was in
+    /// the slots at the first. A function where registers are lost has its
+    /// own slots all the same: its handlers read the memory.
+    fn share_web_slots(&self) -> bool {
         false
     }
     /// Registers a value in memory may be read into, or written from, at an
@@ -533,6 +548,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     let mut phys_hint: Vec<Option<u8>> = vec![None; nv];
     // The copies between virtual registers, with the weight of their block.
     let mut copies: Vec<VCopy> = vec![];
+    // Whether an instruction loses registers on the way to a handler.
+    let mut lost = false;
     // Where each virtual register is written.
     let mut written_at: Vec<Vec<u32>> = vec![vec![]; nv];
     for (bi, b) in code.blocks.iter_mut().enumerate() {
@@ -584,6 +601,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     None => fixed[n].push((0, use_pos)),
                 }
             }
+            lost |= inst.lost() != 0;
             let clobbers = inst.clobbers() | inst.lost();
             for (n, ranges) in fixed.iter_mut().enumerate() {
                 if clobbers & (1 << n) != 0 || phys_defs.contains(&n) {
@@ -676,6 +694,10 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     // in order.
     let share = info.share_slots();
     let mut groups: Vec<(u32, u32, Ranges)> = vec![];
+    // Those of the webs (see [`RegInfo::share_web_slots`]): the slot, all
+    // the ranges it is taken for, and the values it keeps.
+    let of_webs = !share && info.share_web_slots() && !lost;
+    let mut web_slots: HashMap<usize, Vec<(u32, Ranges, Vec<usize>)>> = HashMap::new();
     let mut to_memory = |v: usize, ranges: &[Ranges], home: &mut Vec<Home>| {
         if remat[v].is_some() {
             home[v] = Home::Remat;
@@ -687,6 +709,21 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             home[v] = Home::Slot(g.0);
             g.2 = merged(&g.2, mine);
             return;
+        }
+        let web = (of_webs && webs.size[webs.root[v]] > 1).then(|| web_slots.entry(webs.root[v]).or_default());
+        if let Some(web) = web {
+            // They do not meet, or where they hold the same value.
+            let fits = |s: &&mut (u32, Ranges, Vec<usize>)| {
+                !meets(&s.1, mine)
+                    || s.2.len() <= MAX_EQUAL && s.2.iter().all(|&o| !meets(&ranges[o], mine) || webs.equal(o, v))
+            };
+            if let Some(s) = web.iter_mut().find(fits) {
+                home[v] = Home::Slot(s.0);
+                s.1 = merged(&s.1, mine);
+                s.2.push(v);
+                return;
+            }
+            web.push((classes[v].first_slot(slots), mine.clone(), vec![v]));
         }
         slots = classes[v].first_slot(slots);
         home[v] = Home::Slot(slots);
@@ -1072,6 +1109,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                             out.push(store);
                             continue;
                         }
+                        // Two values of a web, in its slot.
+                        (Err(v), Err(j)) if slot(v).is_some() && slot(v) == slot(j) => continue,
                         (Err(v), Err(j)) if let Some(k) = slot(v) => {
                             let r = info.scratch(class.bank())[0];
                             written |= 1u128 << r;
@@ -2462,6 +2501,27 @@ mod tests {
         }
     }
 
+    /// The toy machine whose webs share their slots.
+    struct Shared;
+    impl RegInfo for Shared {
+        type Inst = T;
+        fn allocatable(&self, _: Class) -> &[u8] {
+            &[0, 1, 2]
+        }
+        fn scratch(&self, _: Class) -> [u8; 2] {
+            [8, 9]
+        }
+        fn spill(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Spill(reg, slot)
+        }
+        fn reload(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Reload(reg, slot)
+        }
+        fn share_web_slots(&self) -> bool {
+            true
+        }
+    }
+
     /// The toy machine with a single scratch register.
     struct OneScratch;
     impl RegInfo for OneScratch {
@@ -2804,6 +2864,50 @@ mod tests {
     fn random_code_of_many_blocks_keeps_its_values() {
         random_code(&Toy, 3000, 16, 16);
         random_code(&OneScratch, 1000, 16, 16);
+    }
+
+    /// The values of the webs in memory share their slots.
+    #[test]
+    fn random_code_keeps_its_values_in_shared_slots() {
+        random_code(&Shared, 3000, 9, 6);
+        random_code(&Shared, 5000, 16, 16);
+    }
+
+    /// Five values carried around a loop with three registers, as phis
+    /// are: copied to temporaries, then back. Those in memory take one slot
+    /// each with their next values, and their copies are nothing.
+    #[test]
+    fn the_values_of_a_loop_in_memory_are_copied_nowhere() {
+        let v = Reg::virt;
+        let phis = 0..5u32;
+        let code = || VCode {
+            blocks: vec![
+                VBlock { insts: phis.clone().map(|i| T::Def(v(i))).collect(), succs: vec![1], marks: vec![] },
+                VBlock {
+                    insts: (phis.clone().map(|i| T::Op(v(5 + i), v(i), v(i))))
+                        .chain(phis.clone().map(|i| T::Mov(v(10 + i), v(5 + i))))
+                        .chain(phis.clone().map(|i| T::Mov(v(i), v(10 + i))))
+                        .collect(),
+                    succs: vec![1, 2],
+                    marks: vec![],
+                },
+                VBlock { insts: phis.clone().map(|i| T::Use(v(i))).collect(), succs: vec![], marks: vec![] },
+            ],
+            classes: vec![Class::Int; 15],
+            early: vec![],
+        };
+        let moved = |info: &dyn Fn(&mut VCode<T>) -> Allocation| {
+            let mut c = code();
+            let want = run(&c, &[0, 1, 1, 1, 2], true);
+            let a = info(&mut c);
+            assert_eq!(run(&c, &[0, 1, 1, 1, 2], false), want, "{c:?}");
+            (c.blocks[1].insts.len(), a.spill_slots)
+        };
+        let (own, slots) = moved(&|c| allocate(&Toy, c));
+        let (shared, fewer) = moved(&|c| allocate(&Shared, c));
+        // Each operation, with a read and a write of memory at most.
+        assert!(shared <= 15 && shared < own, "{shared} {own}");
+        assert!(fewer <= 5 && fewer < slots, "{fewer} {slots}");
     }
 
     #[test]

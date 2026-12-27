@@ -25,6 +25,9 @@ pub struct X64;
 /// (`rbp`); r10 and r11, xmm14 and xmm15 are kept for values in memory.
 struct Regs {
     rbp: bool,
+    /// Whether the function calls `setjmp`, whose second return finds the
+    /// values in memory as they are then.
+    twice: bool,
 }
 
 const INT_REGS: [u8; 13] = [RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15, RBP];
@@ -66,6 +69,10 @@ impl RegInfo for Regs {
             return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
         }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn share_web_slots(&self) -> bool {
+        !self.twice
     }
 }
 
@@ -177,7 +184,7 @@ fn compile_function_unwind(
     let alloc = if windows {
         regalloc::allocate(&win64::Regs { rbp: !pointer, last: true }, &mut lowered.code)
     } else {
-        regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code)
+        regalloc::allocate(&Regs { rbp: !pointer, twice: f.calls_returns_twice() }, &mut lowered.code)
     };
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);

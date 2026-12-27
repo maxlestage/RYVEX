@@ -462,7 +462,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     let prepared = Prepared::new(f);
     lower::check_asm(&prepared.func, false)?;
     let mut lowered = lower::lower(&prepared, conv);
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { own_slots: true }, &mut lowered.code);
     pairs::merge(&mut lowered.code.blocks);
     let written = |r: u8| alloc.written & (1 << r) != 0;
     let ints = (19..=28).rev().find(|&r| written(r)).map_or(0, |r| r as u32 - 18);

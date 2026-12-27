@@ -26,7 +26,12 @@ pub struct A64;
 /// What the allocator may use: values that live across calls go to x19 to
 /// x28 and d8 to d15. x16 and x17, v30 and v31 are kept for values in memory;
 /// x15 for the assembler; x18 is the platform's.
-pub(crate) struct Regs;
+///
+/// `own_slots`: each value in memory has a slot of its own (a function that
+/// calls `setjmp`, whose second return finds them as they are then).
+pub(crate) struct Regs {
+    pub own_slots: bool,
+}
 
 const INT_REGS: [u8; 25] = [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 /// Vectors: not v8 to v15, of which a call keeps only the low 64 bits.
@@ -66,6 +71,10 @@ impl RegInfo for Regs {
             return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
         }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn share_web_slots(&self) -> bool {
+        !self.own_slots
     }
 }
 
@@ -115,7 +124,7 @@ fn compile_function_unwind(
             *inst = Inst::AddrGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice() }, &mut lowered.code);
     pairs::merge(&mut lowered.code.blocks);
     // The frame, from sp up: outgoing arguments, spills, slots, saved
     // registers; then x29 and x30.
@@ -509,9 +518,10 @@ mod tests {
     /// are not given to values either.
     #[test]
     fn the_register_of_the_platform_is_never_used() {
-        let scratch = Regs.scratch(Class::Int);
+        let regs = Regs { own_slots: true };
+        let scratch = regs.scratch(Class::Int);
         for reserved in [18, AT, IP0, IP1, FP, LR, SP] {
-            assert!(!Regs.allocatable(Class::Int).contains(&reserved), "x{reserved}");
+            assert!(!regs.allocatable(Class::Int).contains(&reserved), "x{reserved}");
         }
         assert!(!scratch.contains(&18) && AT != 18);
         assert!(!INT_ARGS.contains(&18) && !CALLEE_SAVED.contains(&18));
