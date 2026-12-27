@@ -42,6 +42,42 @@ pub const OBJECT_SIZE: &str = "__ryvex_object_size";
 /// `llvm.is.constant`; 0 without optimization.
 pub const CONSTANT_P: &str = "__ryvex_constant_p";
 
+/// What the symbols of the calls of the functions with the attribute `error`
+/// start with.
+const REFUSED: &str = "__ryvex_refused.";
+
+/// The symbol of the call `n` of a function with the attribute `error`
+/// ([`crate::ast::Unit::refused`]).
+pub fn refused(n: usize) -> String {
+    format!("{REFUSED}{n}")
+}
+
+/// The calls of functions with the attribute `error` that are left in an
+/// optimized module, by their number, in order. Without optimization, those
+/// that no path of the program reaches (`if (0)`) are first taken out of the
+/// functions that have one, as GCC and clang leave them out.
+pub fn left(m: &mut Module, level: Level) -> Vec<usize> {
+    let calls = |f: &Function| -> Vec<usize> {
+        let of = |&v: &Value| match f.inst(v) {
+            Inst::Call(s, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) => {
+                s.strip_prefix(REFUSED)?.parse().ok()
+            }
+            _ => None,
+        };
+        f.blocks.iter().flat_map(|b| &b.insts).filter_map(of).collect()
+    };
+    if level == Level::O0 {
+        for f in m.functions.iter_mut().filter(|f| !calls(f).is_empty()) {
+            ryvex_opt::fold::run(f);
+            ryvex_opt::simplify_cfg::run(f);
+        }
+    }
+    let mut out: Vec<usize> = m.functions.iter().flat_map(calls).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The size of an object: known, or a value of the function.
 #[derive(Clone, Copy, Debug)]
 enum Size {

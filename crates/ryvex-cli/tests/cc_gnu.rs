@@ -79,6 +79,108 @@ fn accepted(dir: &TempDir, text: &str, args: &[&str]) {
     build(dir, "ryvex", &[&["-c", "accepted.c", "-o", "accepted.o"], args].concat());
 }
 
+#[test]
+fn variable_arguments_handed_whole() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("pack");
+    build(&dir, "gcc", &["-O2", &source("pack.c"), "-o", "gcc"]);
+    let want = run(&dir, "gcc", &[]);
+    assert!(want.status.success());
+    for options in [&["-O0"][..], &["-O1"], &["-O2"], &["-O2", "-g"], &["-O0", "-g"]] {
+        build(&dir, "ryvex", &[options, &[&source("pack.c"), "-o", "ryvex"]].concat());
+        let got = run(&dir, "ryvex", &[]);
+        assert_eq!(String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&want.stdout), "{options:?}");
+        assert!(got.status.success());
+    }
+}
+
+#[test]
+fn variable_arguments_handed_whole_where_they_cannot_be() {
+    let dir = TempDir::new("pack-refused");
+    let head = "int printf(const char *, ...);\nstatic inline __attribute__((always_inline)) int f(const char *s, ...)";
+    let whole = "uses its variable arguments as a whole: it can only be called, by its name";
+    let to = format!("{head} {{ return printf(s, __builtin_va_arg_pack()); }}\n");
+    refused(&dir, &format!("{to}int (*p)(const char *, ...) = f;\n"), &[], whole);
+    refused(&dir, &format!("{to}void *g(void) {{ return f; }}\n"), &[], whole);
+    let last = "'__builtin_va_arg_pack()' is only the last argument of a call, a variable one";
+    let called = |body: &str| format!("{head} {{ {body} }}\nint g(void) {{ return f(\"\", 1); }}\n");
+    refused(&dir, &called("return printf(s, __builtin_va_arg_pack(), 1);"), &[], last);
+    refused(&dir, &called("return __builtin_va_arg_pack();"), &[], last);
+    refused(&dir, &called("int h(int); return h(__builtin_va_arg_pack());"), &[], last);
+    let start = "__builtin_va_list a; __builtin_va_start(a, s); return __builtin_va_arg_pack_len();";
+    refused(&dir, &called(start), &[], "va_start in a function that uses its variable arguments as a whole");
+    refused(&dir, "int f(int a) { return __builtin_va_arg_pack_len(); }\n", &[], "without variable arguments");
+    let alone = "int f(int a, ...) { return __builtin_va_arg_pack_len(); }\n";
+    refused(&dir, alone, &[], "is for a function every call of which is inlined");
+    refused(&dir, &called("return f(s, 1, __builtin_va_arg_pack());"), &[], "too many calls of 'f'");
+    accepted(&dir, &called("return f(s, __builtin_va_arg_pack());"), &[]);
+}
+
+/// A call of a function with the attribute `error` is refused when the
+/// optimizer leaves it.
+#[test]
+fn calls_that_must_go() {
+    let dir = TempDir::new("error");
+    let head = "void bad(void) __attribute__((error(\"must go\")));\n";
+    let message = "error: call to 'bad' declared with 'error' attribute: must go";
+    let check = "static inline __attribute__((always_inline)) int check(int n) { if (n > 4) bad(); return n; }\n";
+    for level in ["-O0", "-O1", "-O2"] {
+        refused(&dir, &format!("{head}void f(void) {{ bad(); }}\n"), &[level], &format!("refused.c:2:16: {message}"));
+        accepted(&dir, &format!("{head}void f(void) {{ if (0) bad(); }}\n"), &[level]);
+        accepted(&dir, &format!("{head}void f(void) {{ if (sizeof(int) != 4) bad(); }}\n"), &[level]);
+        accepted(&dir, &format!("{head}static inline void f(void) {{ bad(); }}\n"), &[level]);
+        refused(&dir, &format!("{head}{check}int f(void) {{ return check(5); }}\n"), &[level], message);
+        refused(&dir, &format!("{head}{check}int f(int n) {{ return check(n); }}\n"), &[level], message);
+        if level != "-O0" {
+            accepted(&dir, &format!("{head}{check}int f(void) {{ return check(4); }}\n"), &[level]);
+        }
+    }
+}
+
+/// `_FORTIFY_SOURCE` with the headers of the C library of this machine: the
+/// calls within their objects do what they do, and those past them stop the
+/// program where GCC's stop it. (`stpcpy` after another: GCC follows its
+/// result, RYVEX does not.)
+#[test]
+fn fortified_calls() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("fortify");
+    let mut stopped = [0, 0];
+    for (i, define) in ["-D_FORTIFY_SOURCE=2", "-D_FORTIFY_SOURCE=3"].into_iter().enumerate() {
+        build(&dir, "gcc", &["-O2", define, &source("fortify.c"), "-o", "gcc"]);
+        for level in ["-O1", "-O2"] {
+            build(&dir, "ryvex", &[level, define, &source("fortify.c"), "-o", "ryvex"]);
+            for case in 0..16 {
+                let case = case.to_string();
+                let (want, got) = (run(&dir, "gcc", &[&case]), run(&dir, "ryvex", &[&case]));
+                assert!(want.status.success() && got.status.success(), "{define} {level}, case {case}: {got:?}");
+                assert_eq!(got.stdout, want.stdout, "{define} {level}, case {case}");
+                let (want, got) = (run(&dir, "gcc", &[&case, "past"]), run(&dir, "ryvex", &[&case, "past"]));
+                let caught = !got.status.success();
+                assert!(caught == !want.status.success() || case == "14", "{define} {level}, case {case}: {got:?}");
+                if caught {
+                    let said = String::from_utf8_lossy(&got.stderr).into_owned();
+                    assert!(said.contains("***"), "{define} {level}, case {case}: {said}");
+                    stopped[i] += 1;
+                }
+            }
+        }
+        let open = |args: &str| format!("#include <fcntl.h>\nint f(const char *p) {{ return open({args}); }}\n");
+        for level in ["-O1", "-O2"] {
+            refused(&dir, &open("p, O_CREAT"), &[level, define], "in second argument needs 3 arguments");
+            refused(&dir, &open("p, O_RDONLY, 0, 0"), &[level, define], "either with 2 or 3 arguments, not more");
+            accepted(&dir, &open("p, O_CREAT, 0600"), &[level, define]);
+            accepted(&dir, &open("p, O_RDONLY"), &[level, define]);
+        }
+    }
+    // The level 3 sees the objects whose size the program computes.
+    assert!(stopped[1] > stopped[0], "{stopped:?}");
+}
+
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.

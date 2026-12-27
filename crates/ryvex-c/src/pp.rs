@@ -168,6 +168,8 @@ const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("string.h", include_str!("../include/glibc/string.h")),
     ("strings.h", include_str!("../include/glibc/strings.h")),
     ("sys/select.h", include_str!("../include/glibc/select.h")),
+    ("fcntl.h", include_str!("../include/glibc/fcntl.h")),
+    ("mqueue.h", include_str!("../include/glibc/mqueue.h")),
 ];
 
 #[derive(Clone)]

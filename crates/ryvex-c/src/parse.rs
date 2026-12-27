@@ -302,6 +302,9 @@ struct FnCtx {
     ret: Type,
     locals: Vec<Local>,
     variadic: bool,
+    /// Where it first has `__builtin_va_arg_pack` or `_len`
+    /// ([`FuncDef::packs`]).
+    packs: Option<Loc>,
     /// The convention its type says ([`FuncType::conv`]).
     conv: ryvex_ir::Conv,
     switches: Vec<SwitchCtx>,
@@ -3738,6 +3741,7 @@ impl Parser {
             ret: f.ret.clone(),
             locals: vec![],
             variadic: f.variadic,
+            packs: None,
             conv: f.conv,
             switches: vec![],
             breakable: 0,
@@ -3816,6 +3820,8 @@ impl Parser {
             ret_quals,
             contract: self.contract,
             strict_float: self.strict,
+            packs: ctx.packs,
+            pack: None,
         });
         Ok(())
     }

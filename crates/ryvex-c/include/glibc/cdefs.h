@@ -3,8 +3,8 @@
    (provided by RYVEX, in front of the headers of the system). The level
    is that of _FORTIFY_SOURCE when the unit is optimized (__OPTIMIZE__),
    as with clang; the checks are those of clang: the macros of the printf
-   family, the inline functions of the others, but not those that need
-   __builtin_va_arg_pack (open). */
+   family, the inline functions of the others, and those of GCC for open
+   (see <fcntl.h>). */
 #include_next <sys/cdefs.h>
 
 /* Once the header of the library is read whole: it may be inside it
@@ -18,6 +18,22 @@
 #endif
 #ifndef __REDIRECT_FORTIFY_NTH
 # define __REDIRECT_FORTIFY_NTH __REDIRECT_NTH
+#endif
+
+/* What the calls of open must not be: of GCC 4.3, for the header. */
+#undef __errordecl
+#define __errordecl(name, msg) \
+  extern void name (void) __attribute__ ((__error__ (msg)))
+
+/* The header gives the level 3 to GCC 12 and clang 9 only: with __GNUC__,
+   that of GCC 4.2.1, it is the level 2. */
+#if defined _FORTIFY_SOURCE && _FORTIFY_SOURCE > 2 && __USE_FORTIFY_LEVEL == 2
+# undef __USE_FORTIFY_LEVEL
+# define __USE_FORTIFY_LEVEL 3
+# undef __glibc_objsize0
+# undef __glibc_objsize
+# define __glibc_objsize0(__o) __builtin_dynamic_object_size (__o, 0)
+# define __glibc_objsize(__o) __builtin_dynamic_object_size (__o, 1)
 #endif
 
 #if defined _FORTIFY_SOURCE && _FORTIFY_SOURCE > 0 && defined __OPTIMIZE__ \

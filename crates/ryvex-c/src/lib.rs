@@ -311,7 +311,12 @@
 //! `__builtin_constant_p`, the builtins of the checking functions, clang's
 //! overloads of C functions with `pass_object_size`, `enable_if` and
 //! `diagnose_if`, `gnu_inline`; what the parser leaves is decided once the
-//! module is optimized ([`fortify`]).
+//! module is optimized ([`fortify`]). So is a call of a function with the
+//! attribute `error`, which is refused if the optimizer leaves it. GCC's
+//! `__builtin_va_arg_pack` and `__builtin_va_arg_pack_len` hand the variable
+//! arguments of a function whole to another: the function has no code of its
+//! own, each call of it by its name compiles a copy that has the types of its
+//! arguments as parameters; its address and `va_start` in it are refused.
 //!
 //! What a program says of its symbols to the linker, by attributes in any
 //! of their spellings (`__attribute__((weak))`, `((__weak__))`,
@@ -841,6 +846,10 @@ pub struct Compiled {
     /// is to be joined to that of the module. Empty where there is none, and
     /// always without [`Options::file_assembly`].
     pub assembly: String,
+    /// The errors of the calls of functions with the attribute `error`, by
+    /// the number each has in the module: [`optimize_unit`] gives those of the
+    /// calls the optimizer leaves.
+    pub refused: Vec<Diagnostic>,
 }
 
 impl Compiled {
@@ -1315,11 +1324,13 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 }
 
 fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
-    let (unit, conv, map) = parse_preprocessed(p)?;
-    let (mut module, variadic, lines) = match codegen::generate_with_marks(&unit, conv, codegen::DebugMarks(marks)) {
-        Ok(m) => m,
-        Err(e) => return Err(Diagnostics::single(e.render(&map))),
-    };
+    let (mut unit, conv, map) = parse_preprocessed(p)?;
+    let (mut module, variadic, lines, copies) =
+        match codegen::generate_with_marks(&unit, conv, codegen::DebugMarks(marks)) {
+            Ok(m) => m,
+            Err(e) => return Err(Diagnostics::single(e.render(&map))),
+        };
+    unit.functions.extend(copies.into_iter().map(Rc::unwrap_or_clone));
     if let Err(e) = ryvex_ir::verify::module(&module) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -1342,7 +1353,8 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
     visibility.sort();
     let assembly = unit.assembly.iter().map(|(text, loc)| marker(&map, *loc) + text + "\n").collect();
-    Ok((Compiled { module, variadic, visibility, frames, fast_contract, assembly }, info))
+    let refused = unit.refused.iter().map(|(loc, m)| Diagnostic::at(Severity::Error, m, *loc, &map)).collect();
+    Ok((Compiled { module, variadic, visibility, frames, fast_contract, assembly, refused }, info))
 }
 
 /// The last step of [`compile_unit`]: the roundings of the C library in
@@ -1355,7 +1367,10 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 /// function asks for it before the optimizer, with what its frame holds,
 /// so that a function that gets arrays by inlining is protected, as clang
 /// protects it.
-pub fn optimize_unit(c: &mut Compiled, options: &Options) {
+///
+/// An error for each call of a function with the attribute `error` that is
+/// left at the end.
+pub fn optimize_unit(c: &mut Compiled, options: &Options) -> Result<(), Diagnostics> {
     let target = options.target();
     if !options.strict_aliasing {
         for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
@@ -1413,11 +1428,17 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
         sqrt::expand(&mut c.module, options.math_errno(), |f| ryvex_opt::optimize_function_for(f, level, layout));
     }
     ryvex_codegen::stack_protector::protect_module(&mut c.module, target);
+    if c.refused.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<Diagnostic> =
+        fortify::left(&mut c.module, options.opt).into_iter().filter_map(|n| c.refused.get(n).cloned()).collect();
+    if left.is_empty() { Ok(()) } else { Err(Diagnostics(left)) }
 }
 
 fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
     let mut c = lower(preprocess_source(name, path, source, options)?)?;
-    optimize_unit(&mut c, options);
+    optimize_unit(&mut c, options)?;
     Ok(c)
 }
 

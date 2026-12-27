@@ -1802,6 +1802,16 @@ impl Parser {
                 // `static const char __func__[]`.
                 return Ok(Expr { constant: true, ..name });
             }
+            "__builtin_va_arg_pack" | "__builtin_va_arg_pack_len" => {
+                self.expect("(")?;
+                self.expect(")")?;
+                match &mut self.fctx {
+                    Some(ctx) if ctx.variadic => ctx.packs = ctx.packs.or(Some(loc)),
+                    _ => return err(loc, format!("'{name}' in a function without variable arguments")),
+                }
+                let kind = if name.ends_with("_len") { ExprKind::VaArgPackLen } else { ExprKind::VaArgPack };
+                return Ok(mk(kind, INT, loc));
+            }
             "__builtin_ms_va_start"
             | "__builtin_ms_va_end"
             | "__builtin_ms_va_copy"

@@ -1510,7 +1510,7 @@ mod tests {
         let options = ryvex_c::Options::new(arch, opt);
         let p = ryvex_c::preprocess_unit_str("t.c", src, &options).unwrap();
         let (mut c, info) = ryvex_c::lower_debug(p).unwrap();
-        ryvex_c::optimize_unit(&mut c, &options);
+        ryvex_c::optimize_unit(&mut c, &options).unwrap();
         object(&c, &info, Target::new(arch, Os::Linux), opt != ryvex_c::Level::O0).unwrap()
     }
 
@@ -1618,10 +1618,10 @@ mod tests {
                     let options = ryvex_c::Options::new(arch, opt);
                     let p = ryvex_c::preprocess_unit_str("t.c", src, &options).unwrap();
                     let mut plain = ryvex_c::lower(p).unwrap();
-                    ryvex_c::optimize_unit(&mut plain, &options);
+                    ryvex_c::optimize_unit(&mut plain, &options).unwrap();
                     let p = ryvex_c::preprocess_unit_str("t.c", src, &options).unwrap();
                     let (mut marked, _) = ryvex_c::lower_debug(p).unwrap();
-                    ryvex_c::optimize_unit(&mut marked, &options);
+                    ryvex_c::optimize_unit(&mut marked, &options).unwrap();
                     assert!(marked.module.functions.iter().any(|f| f.has_debug()));
                     assert_eq!(plain.module.functions.len(), marked.module.functions.len());
                     for (a, b) in plain.module.functions.iter().zip(&marked.module.functions) {

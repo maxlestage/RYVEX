@@ -50,7 +50,8 @@ const BUILTINS: &str = "abort abs add_overflow addc addcb addcl addcll addcs ali
      sadd_overflow saddl_overflow saddll_overflow shufflevector signbit signbitf signbitl smul_overflow smull_overflow \
      smulll_overflow ssub_overflow ssubl_overflow ssubll_overflow strlen sub_overflow subc subcb subcl subcll subcs \
      trap types_compatible_p uadd_overflow uaddl_overflow uaddll_overflow umul_overflow umull_overflow umulll_overflow \
-     unreachable usub_overflow usubl_overflow usubll_overflow va_arg va_copy va_end va_start";
+     unreachable usub_overflow usubl_overflow usubll_overflow va_arg va_arg_pack va_arg_pack_len va_copy va_end \
+     va_start";
 
 /// Those on `_Float16` besides the functions of `<math.h>`
 /// ([`HALF_NAMES`]), without `f16` at the end.
@@ -118,7 +119,7 @@ mod tests {
 
     /// Names of GCC and clang that RYVEX does not have, and what looks like
     /// one of its own.
-    const OTHERS: &str = "__builtin_va_arg_pack __builtin_va_arg_pack_len __builtin_cpu_count __builtin_nansf16 __builtin_cbrtf16 \
+    const OTHERS: &str = "__builtin_cpu_count __builtin_nansf16 __builtin_cbrtf16 \
          __builtin_apply __builtin_debugtrap __builtin_bswap128 __builtin_bswap8 __builtin_clzb \
          __builtin_popcounts __builtin_rotateleft __builtin_rotateleft128 __builtin_saddb_overflow __builtin_FILE \
          __builtin_LINE __builtin_tgmath __builtin_speculation_safe_value __builtin_bit_cast __builtin_memcpy_inline \

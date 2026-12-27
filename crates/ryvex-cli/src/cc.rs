@@ -396,7 +396,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         if line.stage == Stage::Syntax {
             // Checked: nothing is written.
         } else if line.stage == Stage::Assembly {
-            optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
+            if let Err(e) = optimize(&mut compiled, key.as_deref(), opts, &mut incremental) {
+                eprintln!("{e}");
+                return Ok(ExitCode::from(1));
+            }
             let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
             if part.is_some() && line.emit_ir {
                 return Err(format!(
@@ -419,7 +422,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             }
             rule_target = out;
         } else {
-            optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
+            if let Err(e) = optimize(&mut compiled, key.as_deref(), opts, &mut incremental) {
+                eprintln!("{e}");
+                return Ok(ExitCode::from(1));
+            }
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
             // Position-independent code, and the symbols hidden, for the
             // objects of Linux.
@@ -949,7 +955,10 @@ fn front_end(
         return Ok((compiled, Some(key), None));
     }
     let compiled = ryvex_c::lower(pre)?;
-    incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &source.name());
+    // The errors the optimizer may leave say lines, which are not in the key.
+    if compiled.refused.is_empty() {
+        incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &source.name());
+    }
     incremental.front_end(false);
     Ok((compiled, Some(key), None))
 }
@@ -962,7 +971,12 @@ fn front_end(
 /// again; one that did is optimized with the work kept of each function.
 const OPTIMIZED: &str = "c-optimized";
 
-fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Options, incremental: &mut Incremental) {
+fn optimize(
+    c: &mut ryvex_c::Compiled,
+    key: Option<&[u8]>,
+    opts: &ryvex_c::Options,
+    incremental: &mut Incremental,
+) -> Result<(), ryvex_c::Diagnostics> {
     let level = [
         opts.opt as u8,
         opts.stack_protector as u8,
@@ -978,12 +992,13 @@ fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Optio
     {
         *c = optimized;
         incremental.optimized_whole();
-        return;
+        return Ok(());
     }
-    incremental.run(|| ryvex_c::optimize_unit(c, opts));
+    incremental.run(|| ryvex_c::optimize_unit(c, opts))?;
     if let Some(key) = key {
         incremental.keep(OPTIMIZED, &[key, &level], &encode_unit(c), &format!("{:?}", opts.opt));
     }
+    Ok(())
 }
 
 fn encode_unit(c: &ryvex_c::Compiled) -> Vec<u8> {
@@ -1038,7 +1053,15 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
         fast_contract.push((r.str().ok()?, r.bool().ok()?));
     }
     let assembly = r.str().ok()?;
-    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames, fast_contract, assembly })
+    r.at_end().then_some(ryvex_c::Compiled {
+        module,
+        variadic,
+        visibility,
+        frames,
+        fast_contract,
+        assembly,
+        refused: vec![],
+    })
 }
 
 /// The options of the preprocessor and the files it read for a unit, by

@@ -132,6 +132,11 @@ pub enum ExprKind {
     /// `__builtin_va_arg(ap, type)`, the type being that of the expression.
     VaArg(Box<Expr>),
     VaCopy(Box<Expr>, Box<Expr>),
+    /// `__builtin_va_arg_pack()`, an argument of a call: the variable
+    /// arguments of the call of the function it is in ([`FuncDef::pack`]).
+    VaArgPack,
+    /// `__builtin_va_arg_pack_len()`: how many they are, an `int`.
+    VaArgPackLen,
     /// A GNU statement expression: the statements, the last one an
     /// expression statement giving the value.
     StmtExpr(Vec<Stmt>),
@@ -291,6 +296,7 @@ impl ExprKind {
         let all = |list: &[Expr]| list.iter().map(|e| e.height).max().unwrap_or(0);
         match self {
             Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Register(_) | Trap => 0,
+            VaArgPack | VaArgPackLen => 0,
             Unary(_, a) | IncDec(_, _, a, _) | Member(a, _) | Deref(a) | Addr(a) | Cast(a) | Decay(a) => a.height,
             VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, _) | Splat(a) | ConvertVector(a) => a.height,
             Complex(a, b) | Binary(_, a, b) | PtrAdd(a, b, _) | PtrDiff(a, b, _) => of(&[a, b]),
@@ -536,6 +542,48 @@ pub struct FuncDef {
     /// `#pragma STDC FENV_ACCESS ON` is in force in some of its body: its
     /// floats are computed as written ([`ryvex_ir::Function::strict_float`]).
     pub strict_float: bool,
+    /// Where it uses the variable arguments of its calls as a whole
+    /// (`__builtin_va_arg_pack`, `__builtin_va_arg_pack_len`). It has no
+    /// code of its own: each call of it is one of a copy for the types of
+    /// these arguments, which are parameters of the copy.
+    pub packs: Option<Loc>,
+    /// Of such a copy: the function it is of, and how many of its last
+    /// parameters are those arguments.
+    pub pack: Option<(Rc<str>, usize)>,
+}
+
+impl FuncDef {
+    /// The function the source has: itself, or the one a copy is of.
+    pub fn origin(&self) -> &Rc<str> {
+        self.pack.as_ref().map_or(&self.name, |(of, _)| of)
+    }
+
+    /// The copy `n` of a function that uses its variable arguments as a
+    /// whole, for arguments of the types `more`.
+    pub fn with_pack(&self, n: usize, more: Vec<Type>) -> FuncDef {
+        let mut copy = self.clone();
+        copy.name = format!("{}.pack{n}", self.name).into();
+        copy.linkage = Linkage::Local;
+        copy.pack = Some((self.name.clone(), more.len()));
+        for ty in &more {
+            copy.params.push(copy.locals.len() as u32);
+            copy.locals.push(Local {
+                name: ".pack".into(),
+                ty: ty.clone(),
+                align: 0,
+                volatile: false,
+                loc: self.loc,
+                quals: Qualifiers::default(),
+                named_align: NamedAlign::NONE,
+                register: None,
+            });
+        }
+        let mut ty = (*self.ty).clone();
+        ty.params.extend(more);
+        ty.variadic = false;
+        copy.ty = Rc::new(ty);
+        copy
+    }
 }
 
 /// A label of a function.
@@ -638,6 +686,10 @@ pub struct Unit {
     /// `false` for `default` (and `protected`). The others have the
     /// visibility of the command line (`-fvisibility=`).
     pub visibility: HashMap<Rc<str>, bool>,
+    /// The calls of functions with the attribute `error`, which are refused
+    /// if the optimizer leaves them: where each is and the message, the call
+    /// `n` being one of the symbol [`crate::fortify::refused`]`(n)`.
+    pub refused: Vec<(Loc, String)>,
     /// The section `__attribute__((section(...)))` names for a function or a
     /// variable, by symbol (those only declared too).
     pub sections: HashMap<Rc<str>, Rc<str>>,

@@ -92,6 +92,7 @@ use ryvex_ir::{
     Reloc, Scalar, SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Used, Value, Wrap,
 };
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -110,7 +111,7 @@ pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
 /// name, with the number of values each call passes for the named
 /// parameters (see [`crate::Compiled::variadic`]).
 pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usize)>)> {
-    generate_with_lines(unit, conv).map(|(m, v, _)| (m, v))
+    generate_with_lines(unit, conv).map(|(m, v, ..)| (m, v))
 }
 
 /// The lines of the source of the code of a function as lowered: of each
@@ -178,7 +179,7 @@ pub struct DebugMarks(pub bool);
 
 /// What [`generate_with_lines`] gives: the module, the calls of functions
 /// with variable arguments, and the lines of each definition.
-pub type Generated = (Module, Vec<(String, usize)>, Vec<Lines>);
+pub type Generated = (Module, Vec<(String, usize)>, Vec<Lines>, Vec<Rc<FuncDef>>);
 
 /// [`generate_for`], with the [`Lines`] of the function of each definition of
 /// the unit, in their order (the first functions of the module).
@@ -240,11 +241,38 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     // Those that functions that read the environment of floats call: they
     // compute in it too.
     let mut strict: Vec<Helper> = vec![];
-    for f in &unit.functions {
+    let packs = Packs {
+        of: unit
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.packs.is_some())
+            .map(|(i, f)| (f.name.clone(), i))
+            .collect(),
+        copies: RefCell::new(vec![]),
+    };
+    let mut at = 0;
+    loop {
+        let copy;
+        let f = match unit.functions.get(at) {
+            Some(f) => f,
+            None => {
+                let next = packs.copies.borrow().get(at - unit.functions.len()).cloned();
+                let Some(f) = next else { break };
+                copy = f;
+                &*copy
+            }
+        };
+        at += 1;
+        if f.packs.is_some() && f.pack.is_none() && f.linkage == Linkage::Local {
+            // Its copies alone have code.
+            lines.push(Lines::default());
+            continue;
+        }
         // The extensions it may use: where its vectors are passed too.
         let build = cpu::current();
-        let _cpu = unit.targets.get(&f.name).map(|&own| cpu::scoped(own));
-        let mut fg = FnGen::new(unit, conv, f, (&defined, &by_address));
+        let _cpu = unit.targets.get(f.origin()).map(|&own| cpu::scoped(own));
+        let mut fg = FnGen::new(unit, conv, f, (&defined, &by_address), &packs);
         fg.build = build;
         fg.marks = marks.0;
         fg.run()?;
@@ -288,7 +316,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         l.holds = fg.holds;
         l.fast_contract = fg.fast_kept;
         lines.push(l);
-        fg.func.section = unit.sections.get(&fg.def.name).map(|s| s.to_string());
+        fg.func.section = unit.sections.get(fg.def.origin()).map(|s| s.to_string());
         if weak.contains(&fg.def.name) {
             fg.func.linkage = Linkage::Weak;
         }
@@ -297,6 +325,8 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     module.data.extend(extra);
     symbols(unit, &mut module);
     structors(unit, &mut module);
+    let packs = packs.copies.into_inner();
+    only_called(unit, &module)?;
     versions(unit, &mut module);
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| {
@@ -309,10 +339,38 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         // Those of every function said, so that the optimizer can compare
         // them where it inlines one in another.
         for f in &mut module.functions {
-            f.cpu = Some(unit.targets.get(f.name.as_str()).copied().unwrap_or_else(cpu::current).names());
+            let copied = packs.iter().find(|p| *p.name == *f.name).map_or(f.name.as_str(), |p| p.origin());
+            f.cpu = Some(unit.targets.get(copied).copied().unwrap_or_else(cpu::current).names());
         }
     }
-    Ok((module, variadic.into_iter().collect(), lines))
+    Ok((module, variadic.into_iter().collect(), lines, packs))
+}
+
+/// Refuses a function that uses its variable arguments as a whole
+/// ([`FuncDef::packs`]) and is reached otherwise than by calls of its name:
+/// it has no code for that. (GCC refuses one whose call it does not inline.)
+fn only_called(unit: &Unit, module: &Module) -> Result<()> {
+    let apart: Vec<&FuncDef> = unit.functions.iter().filter(|f| f.packs.is_some()).collect();
+    if apart.is_empty() {
+        return Ok(());
+    }
+    let of_code = module.functions.iter().flat_map(|f| f.insts.iter()).filter_map(|i| match &i.inst {
+        Inst::Addr(s) | Inst::Call(s, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) => Some(s.as_str()),
+        _ => None,
+    });
+    let of_data = module.data.iter().flat_map(|d| d.relocs.iter()).map(|r| r.symbol.as_str());
+    let of_aliases = module.aliases.iter().map(|a| a.target.as_str());
+    let used: HashSet<&str> = of_code.chain(of_data).chain(of_aliases).collect();
+    match apart.iter().find(|f| used.contains(&*f.name)) {
+        Some(f) => err(
+            f.packs.expect("filtered"),
+            format!(
+                "'{}' uses its variable arguments as a whole: it can only be called, by its name",
+                f.name.strip_suffix(".inline").unwrap_or(&f.name)
+            ),
+        ),
+        None => Ok(()),
+    }
 }
 
 /// What the unit says of its symbols besides their definitions: the other
@@ -785,6 +843,19 @@ struct VaSave {
     fixed_stack: usize,
 }
 
+/// The error of a function that uses its variable arguments as a whole and
+/// has code of its own.
+const NOT_INLINED: &str = "'__builtin_va_arg_pack' is for a function every call of which is inlined: 'static', or 'extern inline' with \
+     'gnu_inline'";
+
+/// The functions that use their variable arguments as a whole
+/// ([`FuncDef::packs`]), by their place in the unit, and the copies made of
+/// them for the calls lowered so far.
+struct Packs {
+    of: HashMap<Rc<str>, usize>,
+    copies: RefCell<Vec<Rc<FuncDef>>>,
+}
+
 struct FnGen<'a> {
     unit: &'a Unit,
     types: &'a Types,
@@ -801,6 +872,7 @@ struct FnGen<'a> {
     defined: &'a HashSet<Rc<str>>,
     /// Those a call reaches through their address ([`called_by_address`]).
     by_address: &'a HashSet<Rc<str>>,
+    packs: &'a Packs,
     func: Function,
     /// The extensions of the processor of the command line (those of the
     /// function are the current ones, [`cpu::current`]).
@@ -980,6 +1052,7 @@ impl<'a> FnGen<'a> {
         conv: Conv,
         def: &'a FuncDef,
         (defined, by_address): (&'a HashSet<Rc<str>>, &'a HashSet<Rc<str>>),
+        packs: &'a Packs,
     ) -> FnGen<'a> {
         FnGen {
             unit,
@@ -990,6 +1063,7 @@ impl<'a> FnGen<'a> {
             def,
             defined,
             by_address,
+            packs,
             func: Function::new(def.name.to_string(), vec![], None),
             build: cpu::current(),
             cur: Block(0),
@@ -2645,7 +2719,7 @@ impl<'a> FnGen<'a> {
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
-        self.func.code_align = self.unit.code_aligns.get(&def.name).copied().unwrap_or(0);
+        self.func.code_align = self.unit.code_aligns.get(def.origin()).copied().unwrap_or(0);
         self.func.ret = sig.ir_ret;
         self.func.extra_rets = sig.extra_rets.clone();
         // Every local gets its slot first; parameters passed by address use
@@ -5151,11 +5225,21 @@ impl<'a> FnGen<'a> {
                     other => other,
                 }
             }
+            ExprKind::VaStart(ap) if self.def.packs.is_some() => {
+                return err(ap.loc, "va_start in a function that uses its variable arguments as a whole");
+            }
             ExprKind::VaStart(ap) => {
                 self.va_start(ap)?;
                 RV::None
             }
             ExprKind::VaArg(ap) => self.va_arg(ap, ty)?,
+            ExprKind::VaArgPack => {
+                return err(e.loc, "'__builtin_va_arg_pack()' is only the last argument of a call, a variable one");
+            }
+            ExprKind::VaArgPackLen => match &self.def.pack {
+                Some((_, n)) => RV::Val(self.iconst(T::I32, *n as i64)),
+                None => return err(e.loc, NOT_INLINED),
+            },
             ExprKind::VaCopy(d, s) => {
                 let dst = self.va_list_addr(d)?;
                 match self.conv {
@@ -6108,12 +6192,46 @@ impl<'a> FnGen<'a> {
     }
 
     fn call(&mut self, callee: &Expr, fty: &Rc<FuncType>, args: &[Expr], ret_ty: &Type, loc: Loc) -> Result<RV> {
+        // The variable arguments of the call this copy of the function is
+        // for, in the place of `__builtin_va_arg_pack()`.
+        let whole;
+        let args = match args {
+            [named @ .., last]
+                if matches!(last.kind, ExprKind::VaArgPack) && fty.variadic && named.len() >= fty.params.len() =>
+            {
+                let Some((_, n)) = &self.def.pack else { return err(last.loc, NOT_INLINED) };
+                let own = &self.def.params[self.def.params.len() - n..];
+                let own = own
+                    .iter()
+                    .map(|&id| Expr::new(ExprKind::Local(id), self.def.locals[id as usize].ty.clone(), last.loc));
+                whole = named.iter().cloned().chain(own).collect::<Vec<Expr>>();
+                &whole[..]
+            }
+            _ => args,
+        };
         // A function of the unit defined without a prototype and called with
         // another number of arguments than it has: through its address, as
         // its own signature does not take them.
         let weak = &self.unit.types.weak;
         let symbol = Self::direct_callee(callee).cloned();
         let symbol = symbol.map(|s| self.unit.external_inlines.get(&s).cloned().unwrap_or(s));
+        if let Some(def) = symbol.as_ref().and_then(|s| self.packs.of.get(s)).map(|&i| &self.unit.functions[i])
+            && args.len() >= def.params.len()
+        {
+            let copy = self.pack_copy(def, &args[def.params.len()..], loc)?;
+            let mut vals = vec![];
+            for (a, p) in args.iter().zip(&copy.ty.params) {
+                let v = self.expr(a)?;
+                if let RV::Mem(m) = v {
+                    self.note_alignment(a, m);
+                }
+                let v =
+                    if &a.ty != p && p.is_scalar() && a.ty.is_scalar() { self.convert(v, &a.ty, p, a.loc)? } else { v };
+                vals.push((v, p.clone(), false));
+            }
+            self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
+            return self.call_values(Ok(copy.name.clone()), copy.ty.clone(), vals, ret_ty, args, loc);
+        }
         let direct = symbol.clone().filter(|s| {
             let here = self.defined.contains(s) || weak.contains(s);
             let ty = self.unit.func_types.get(s).filter(|t| !t.prototyped && here);
@@ -6158,6 +6276,31 @@ impl<'a> FnGen<'a> {
         // compilers give it.
         self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
         self.call_values(target, fty, vals, ret_ty, args, loc)
+    }
+
+    /// The copy of a function that uses its variable arguments as a whole
+    /// ([`FuncDef::packs`]) for a call with the arguments `more` after its
+    /// parameters: one for each list of types.
+    fn pack_copy(&self, def: &FuncDef, more: &[Expr], loc: Loc) -> Result<Rc<FuncDef>> {
+        let types: Vec<Type> = more.iter().map(|a| a.ty.clone()).collect();
+        let mut packs = self.packs.copies.borrow_mut();
+        let same = |c: &&Rc<FuncDef>| *c.origin() == def.name && c.ty.params[def.params.len()..] == types[..];
+        if let Some(copy) = packs.iter().find(same) {
+            return Ok(copy.clone());
+        }
+        // A function that calls itself with one argument more each time.
+        if types.len() > 1000 || packs.len() >= 10_000 {
+            return err(loc, format!("too many calls of '{}', each with other variable arguments", def.name));
+        }
+        let copy = Rc::new(def.with_pack(packs.len(), types));
+        packs.push(copy.clone());
+        Ok(copy)
+    }
+
+    /// Whether the unit defines the function `s`, and no other module may
+    /// replace it.
+    fn is_defined(&self, s: &Rc<str>) -> bool {
+        self.defined.contains(s) || self.packs.copies.borrow().iter().any(|c| c.name == *s)
     }
 
     /// Refuses a call of a function whose extensions of the processor (its
@@ -6249,7 +6392,7 @@ impl<'a> FnGen<'a> {
         loc: Loc,
     ) -> Result<RV> {
         let direct = target.as_ref().ok().cloned();
-        let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
+        let external = direct.as_ref().is_none_or(|s| !self.is_defined(s));
         let (fty, vals) = self.with_apart(fty, vals, external, loc)?;
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
         if let Some(callee) = &direct {
@@ -6264,7 +6407,7 @@ impl<'a> FnGen<'a> {
         let pointer_va = self.conv.va_list_is_pointer();
         let local_variadic = fty.variadic
             && match &direct {
-                Some(s) => self.defined.contains(s),
+                Some(s) => self.is_defined(s),
                 // Where `va_list` is a pointer, the arguments of a call
                 // through a pointer are placed by the signature below.
                 None => !pointer_va,
@@ -6794,7 +6937,7 @@ impl<'a> FnGen<'a> {
     ) -> Value {
         let fits = args.len() == params.len() && args.iter().zip(params).all(|(&a, &t)| self.ty(a) == t);
         let inst = match target {
-            Ok(s) if fits || !self.defined.contains(&s) => self.call_inst(Ok(s), args, sret),
+            Ok(s) if fits || !self.is_defined(&s) => self.call_inst(Ok(s), args, sret),
             Ok(s) => {
                 let p = self.push(Inst::Addr(s.to_string()), Some(T::Ptr));
                 self.call_inst(Err(p), args, sret)
@@ -7152,7 +7295,7 @@ impl<'a> FnGen<'a> {
         let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
         let mut params = abi::variadic_params(self.conv);
         let (_, quad_ret) = abi::quads(&fty.params, &fty.ret, sig, self.conv, self.types);
-        let own = matches!(&target, Ok(s) if self.defined.contains(s));
+        let own = matches!(&target, Ok(s) if self.is_defined(s));
         let x87 = sig.ret == Class::X87;
         if !own && (high || quad_ret || target.is_err() && !x87) {
             if x87 {

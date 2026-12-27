@@ -486,8 +486,11 @@ impl Parser {
                 return err(loc, msg.clone());
             }
         }
+        // Refused once the module is optimized, if the call is still there.
+        let mut refused = None;
         if let Some(msg) = &c.extra.error {
-            return err(loc, format!("call to '{name}' declared with 'error' attribute: {msg}"));
+            refused = Some(crate::fortify::refused(self.unit.refused.len()).into());
+            self.unit.refused.push((loc, format!("call to '{name}' declared with 'error' attribute: {msg}")));
         }
         let mut passed = vec![];
         for (i, a) in conv.into_iter().enumerate() {
@@ -497,7 +500,7 @@ impl Parser {
             passed.extend(size);
         }
         let copy = self.gnu_copies.get(name).filter(|_| Some(&c.sym) == plain_sym.as_ref()).cloned();
-        let sym = copy.unwrap_or(c.sym);
+        let sym = refused.or(copy).unwrap_or(c.sym);
         let callee = Expr::new(ExprKind::Global(sym), Type::Func(c.abi.clone()), loc);
         self.finish_call(self.rvalue(callee), c.abi, passed, loc).map(Some)
     }
