@@ -9,7 +9,7 @@
 //! integers and floats in registers across the call. Each callee calls a
 //! function of the other convention before it reads its last arguments,
 //! which leaves other values in all the registers its own convention lets
-//! it change.
+//! it change, then one with ten `double` while others are live.
 //!
 //! `RYVEX_ABI_SIGNATURES=n` draws n signatures (300 without it) and
 //! `RYVEX_ABI_SEED=s` others. A test whose tools are missing says so and is
@@ -267,8 +267,16 @@ fn sources(signatures: &[Signature], types: &[Type], defined: &str, windows: boo
     let mut head = format!(
         "#define MS __attribute__((ms_abi))\n#define SYSV __attribute__((sysv_abi))\n{defined}\
          void bad(int f, int what);\nMS int other_ms(int, double);\nSYSV int other_sysv(int, double);\n\
+         #define TEN double, double, double, double, double, double, double, double, double, double\n\
+         MS double ten_ms(TEN);\nSYSV double ten_sysv(TEN);\n\
          extern volatile long long whole[8]; extern volatile double real[8];\n"
     );
+    // A function with variable arguments of the file itself: RYVEX gives
+    // every register of arguments to a call of it, floats included.
+    if !windows {
+        head += "static double sum_sysv(int n, ...) {\n  __builtin_va_list l; __builtin_va_start(l, n); double r = 0;\n  \
+                 for (int i = 1; i <= n; i++) r += i * __builtin_va_arg(l, double);\n  __builtin_va_end(l); return r;\n}\n";
+    }
     let (mut callers, mut callees) = (String::new(), String::new());
     let list = if windows { "__builtin_va" } else { "__builtin_ms_va" };
     for (f, s) in signatures.iter().enumerate() {
@@ -289,6 +297,20 @@ fn sources(signatures: &[Signature], types: &[Type], defined: &str, windows: boo
             if i == half {
                 let (name, n) = if s.ms { ("other_sysv", 3) } else { ("other_ms", 5) };
                 writeln!(callees, "  if ({name}({f}, {n}.5) != {f} + {n}) bad({f}, 900);").unwrap();
+                let ten = if s.ms { "ten_sysv" } else { "ten_ms" };
+                for k in 0..16 {
+                    writeln!(callees, "  double e{k} = real[{}] + {k};", k % 4).unwrap();
+                }
+                writeln!(
+                    callees,
+                    "  if ({ten}(e0, e1, e2, e3, e4, e5, e6, e7, e8, e9) != 248.5) bad({f}, 901);\n  \
+                     if (e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8 + e9 + e10 + e11 + e12 + e13 + e14 + e15 != 112) bad({f}, 902);"
+                )
+                .unwrap();
+                if s.ms && !windows {
+                    writeln!(callees, "  if (sum_sysv(8, e0, e1, e2, e3, e4, e5, e6, e7) != 138) bad({f}, 903);")
+                        .unwrap();
+                }
             }
             callees += &types[t].check(&format!("a{i}"), seed(f, i), f, i);
         }
@@ -367,6 +389,10 @@ fn sources(signatures: &[Signature], types: &[Type], defined: &str, windows: boo
          G(\"rcx\") G(\"rdx\") G(\"rsi\") G(\"rdi\") G(\"r8\") G(\"r9\") G(\"r10\") G(\"r11\") ALL(X) REST(X) return k; }}\n\
          __attribute__((ms_abi)) int other_ms(int n, double d) {{ int k = n + (int)d; \
          G(\"rcx\") G(\"rdx\") G(\"r8\") G(\"r9\") G(\"r10\") G(\"r11\") ALL(X) return k; }}\n\
+         #define SUM a * 0 + b + c * 2 + d * 3 + e * 4 + f * 5 + g * 6 + h * 7 + i * 8 + j * 9\n\
+         #define TEN double a, double b, double c, double d, double e, double f, double g, double h, double i, double j\n\
+         __attribute__((ms_abi)) double ten_ms(TEN) {{ return SUM; }}\n\
+         __attribute__((sysv_abi)) double ten_sysv(TEN) {{ return SUM; }}\n\
          int main(void) {{ every_call(); printf(\"%d wrong of {}\\n\", wrong); return wrong != 0; }}\n",
         signatures.len()
     );
@@ -532,8 +558,20 @@ __attribute__((noinline)) double lands(int n) {
   try { r = through(n, a); } catch (int x) { r = x; }
   return r + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g + h * 2 + i * 3 + j * 4 + k * 5 + l * 6 + m * 7;
 }
+struct Writes {
+  double *to, a, b; long *at, g, h;
+  ~Writes() { to[0] = a; to[1] = b; at[0] = g; at[1] = h; }
+};
+// The landing block writes what was in registers before it calls anything.
+__attribute__((noinline)) double cleans(int n, double *to, long *at) {
+  Writes w = { to, real[4], real[6], at, whole[3], whole[5] };
+  return through(n, 1);
+}
 int main() {
-  double all = 91 + 140;
+  double all = 91 + 140, to[2];
+  long at[2];
+  try { cleans(5, to, at); return puts("not thrown"), 4; } catch (int) { }
+  if (to[0] != 5 || to[1] != 7 || at[0] != 4 || at[1] != 6) return puts("cleaned"), 5;
   if (lands(5) != all + 5) return puts("landed"), 1;
   if (lands(0) != all + 4 + 3) return puts("returned"), 2;
   double kept = real[7];

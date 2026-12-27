@@ -467,6 +467,19 @@ pub fn classify_win64(types: &[Type]) -> (Vec<ArgLoc>, u32) {
     (locs, types.len().max(4) as u32)
 }
 
+/// The convention whose pair of XMM registers a function of a system of the
+/// convention `system` keeps for the values that are in memory: xmm4 and
+/// xmm5 where all is as on Windows; else xmm14 and xmm15, as in System V,
+/// which passes arguments in the first two: in a function that calls one of
+/// System V, or that is one.
+pub fn scratch_convention(f: &ryvex_ir::Function, system: Conv) -> Conv {
+    let calls = |i: &I| matches!(i, I::CallAs(ryvex_ir::Conv::SysV, ..));
+    let sysv = system.of(f.conv) == Conv::SysV
+        || system == Conv::SysV
+        || f.blocks.iter().flat_map(|b| &b.insts).any(|&v| calls(f.inst(v)));
+    if sysv { Conv::SysV } else { Conv::Win64 }
+}
+
 /// Where the arguments go in a convention of the IR, on System V: for Swift,
 /// the address of the result (`sret`) in rax, the last two arguments in r13
 /// (context) and r12 (error), the others as in C.

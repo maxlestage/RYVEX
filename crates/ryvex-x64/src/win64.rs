@@ -131,13 +131,17 @@ use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 /// What the allocator may use: the registers a call overwrites first, then
 /// those it keeps, which the function saves when it writes them, rbp last
 /// in a function without a frame pointer (`rbp`). r10 and r11, xmm4 and
-/// xmm5, which a call overwrites, are kept for values in memory.
+/// xmm5, which a call overwrites, are kept for values in memory; or xmm14
+/// and xmm15 (`last`), where a function of System V is called or compiled,
+/// whose arguments go to xmm4 and xmm5 ([`lower::scratch_convention`]).
 pub(crate) struct Regs {
     pub(crate) rbp: bool,
+    pub(crate) last: bool,
 }
 
 const INT_REGS: [u8; 13] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15, RBP];
 const FLOAT_REGS: [u8; 14] = [16, 17, 18, 19, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
+const FLOAT_REGS_BUT_LAST: [u8; 14] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
 
 impl RegInfo for Regs {
     type Inst = Inst;
@@ -146,6 +150,7 @@ impl RegInfo for Regs {
         match class {
             Class::Int if self.rbp => &INT_REGS,
             Class::Int => &INT_REGS[..12],
+            Class::Float | Class::Vector | Class::Wide if self.last => &FLOAT_REGS_BUT_LAST,
             Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
@@ -153,6 +158,7 @@ impl RegInfo for Regs {
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [R10, R11],
+            Class::Float | Class::Vector | Class::Wide if self.last => [30, 31],
             Class::Float | Class::Vector | Class::Wide => [20, 21],
         }
     }
@@ -422,11 +428,12 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     let dynamic = f.uses_dynamic_stack();
     let pointer = ryvex_codegen::frame_pointer::current() && !dynamic;
     let prepared = Prepared::for_arch(f, Arch::X86_64);
-    lower::check_asm(&prepared.func, Conv::Win64, pointer || dynamic, false)?;
+    let scratch = lower::scratch_convention(&prepared.func, Conv::Win64);
+    lower::check_asm(&prepared.func, scratch, pointer || dynamic, false)?;
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);
     let going_on = if unit { Some(GoingOn::of(f, &prepared, &mut lowered)?) } else { None };
-    let alloc = regalloc::allocate(&Regs { rbp: !pointer && !dynamic }, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { rbp: !pointer && !dynamic, last: scratch == Conv::SysV }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     // The frame, below rbp (or where it would be): saved registers, slots,

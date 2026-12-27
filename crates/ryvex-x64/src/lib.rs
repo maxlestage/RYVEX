@@ -170,12 +170,12 @@ fn compile_function_unwind(
     let kept = ryvex_codegen::frame_pointer::current() || f.stack_args().is_some();
     let pointer = os == Os::Macos || kept || f.uses_dynamic_stack();
     let prepared = Prepared::for_arch(f, Arch::X86_64);
-    lower::check_asm(&prepared.func, own, pointer, os != Os::Macos)?;
+    lower::check_asm(&prepared.func, lower::Conv::SysV, pointer, os != Os::Macos)?;
     let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     let alloc = if windows {
-        regalloc::allocate(&win64::Regs { rbp: !pointer }, &mut lowered.code)
+        regalloc::allocate(&win64::Regs { rbp: !pointer, last: true }, &mut lowered.code)
     } else {
         regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code)
     };
