@@ -13,7 +13,8 @@
 use super::{Exit, Steps};
 use crate::fold::eval;
 use crate::util::{const_bits, int_const, mask};
-use ryvex_ir::{BinOp, CastOp, ICond, Inst, Term, Type, Value};
+use ryvex_ir::analysis::Cfg;
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
 
 /// The test of the turns: the loop goes on while `pred(tested, bound)`.
 pub(super) struct Trip {
@@ -196,6 +197,106 @@ impl Trip {
             return Some(1);
         }
         (d / k).checked_add(1)
+    }
+
+    /// The most turns that the loop runs, when it is known: what a loop
+    /// before it, or a test, leaves of the elements of an array, or the low
+    /// bits of a number (`n & 15`). It only serves to say whether vectors
+    /// are worth it.
+    pub(super) fn at_most(&self, st: &Steps, cfg: &Cfg) -> Option<u64> {
+        if let Some(t) = self.constant(st) {
+            return Some(t);
+        }
+        let g = Greatest { f: st.f, cfg };
+        let pre = st.s.pre;
+        let bound = self.bound.unwrap_or(self.tested);
+        let zero = self.bound.is_none().then_some(0);
+        let konst = |v: Value| start_bits(st, v, 12).map(|k| self.ty.sext(k) as i128);
+        // From the last value to the first one, or the other way.
+        let d = if self.step > 0 {
+            zero.or_else(|| g.of(bound, pre, 8))? - konst(self.tested)?
+        } else {
+            // The counter, and what is added to it before it is tested.
+            let (mut v, mut more) = (self.tested, 0);
+            while let Inst::Bin(op @ (BinOp::Add | BinOp::Sub), a, k, _) = *st.f.inst(v)
+                && let Some(k) = int_const(st.f, k)
+            {
+                let k = self.ty.sext(k) as i128;
+                more += if op == BinOp::Add { k } else { -k };
+                v = a;
+            }
+            let v = if st.counters.contains_key(&v) { st.s.incoming(st.f, v).0 } else { return None };
+            g.of(v, pre, 8)? + more - zero.or_else(|| konst(bound))?
+        };
+        let k = self.step.unsigned_abs() as i128;
+        let equal = matches!(self.pred, ICond::Sle | ICond::Ule | ICond::Sge | ICond::Uge) as i128;
+        u64::try_from(((d + equal).max(0) + k - 1) / k + 1).ok()
+    }
+}
+
+/// The greatest numbers that values may be, from what is computed and the
+/// branches that lead somewhere.
+struct Greatest<'a> {
+    f: &'a Function,
+    cfg: &'a Cfg,
+}
+
+impl Greatest<'_> {
+    /// The greatest that `v` may be in the block `at`, as a number with a
+    /// sign.
+    fn of(&self, v: Value, at: Block, depth: u32) -> Option<i128> {
+        let f = self.f;
+        let t = f.ty(v).filter(|t| t.is_int())?;
+        if let Some(k) = int_const(f, v) {
+            return Some(t.sext(k) as i128);
+        }
+        let depth = depth.checked_sub(1)?;
+        let konst = |x: Value| int_const(f, x).map(|k| t.sext(k) as i128).filter(|&k| k >= 0);
+        let computed = match *f.inst(v) {
+            Inst::Copy(a) | Inst::Cast(CastOp::Sext | CastOp::Zext, a) => self.of(a, at, depth),
+            Inst::Bin(BinOp::And, a, b, _) => konst(a).or_else(|| konst(b)),
+            Inst::Bin(BinOp::URem, _, b, _) => konst(b).filter(|&k| k > 0).map(|k| k - 1),
+            Inst::Phi(ref incoming) => {
+                let to = f.block_ids().find(|&b| f.block(b).insts.contains(&v))?;
+                let one = |&(from, x): &(Block, Value)| self.edge(x, from, to).or_else(|| self.of(x, from, depth));
+                incoming.iter().map(one).try_fold(i128::MIN, |m, x| Some(m.max(x?)))
+            }
+            _ => None,
+        };
+        // The branches that every way to the block takes.
+        let (mut b, mut tested) = (at, None);
+        for _ in 0..8 {
+            let [from] = self.cfg.preds[b.index()][..] else { break };
+            tested = self.edge(v, from, b);
+            if tested.is_some() {
+                break;
+            }
+            b = from;
+        }
+        match (computed, tested) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The greatest that a value may be when a branch goes from a block to
+    /// another.
+    fn edge(&self, v: Value, from: Block, to: Block) -> Option<i128> {
+        let Term::Br(c, t, e) = self.f.block(from).term else { return None };
+        let Inst::Icmp(p, a, b) = *self.f.inst(c) else { return None };
+        let p = if t == to { p } else { p.invert() };
+        let (p, k) = match () {
+            _ if t == e => return None,
+            _ if a == v => (p, b),
+            _ if b == v => (p.swap(), a),
+            _ => return None,
+        };
+        let k = self.f.value_type(v).sext(int_const(self.f, k)?) as i128;
+        match p {
+            ICond::Slt | ICond::Ult => Some(k - 1),
+            ICond::Sle | ICond::Ule | ICond::Eq => Some(k),
+            _ => None,
+        }
     }
 }
 

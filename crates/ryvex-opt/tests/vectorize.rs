@@ -1079,3 +1079,65 @@ fn searches_left_as_they_are() {
         assert!(matches!(vectorized(&turn, vectors).0[..], [Err(_)]), "{turn}");
     }
 }
+
+/// The turns that something before the loop bounds: too few for vectors.
+#[test]
+fn turns_left_by_others() {
+    let few = "too few turns";
+    let bytes = |entry: &str| {
+        let e = elements("i8", 0, "v28:i8 = add v24, v27");
+        e.replace("  v3:i64 = param 3\n", &format!("  v33:i64 = param 3\n  v34:i64 = iconst {entry}\n"))
+    };
+    // `n & 15`, and `n & 31`.
+    refused(&bytes("15\n  v3:i64 = and v33, v34"), few);
+    let more = bytes("31\n  v3:i64 = and v33, v34");
+    for vectors in EACH {
+        assert_eq!(vectorized(&more, vectors).0, [Ok(16)]);
+    }
+    // `while (n > 3) n -= 4; while (n > 0) { d[n] = a[n]; n--; }`: 3 turns.
+    let left = |most: i64| {
+        format!(
+            "export fn @f(ptr, ptr, ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v3:i64 = param 3
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = bitcast v0
+  v7:i64 = bitcast v1
+  v8:i64 = iconst {most}
+  v9:i64 = iconst 4
+  v10:i8 = icmp sgt v3, v8
+  br v10, b1, b2
+b1:
+  v11:i64 = phi [b0: v3], [b1: v12]
+  v12:i64 = sub v11, v9
+  v13:i8 = icmp sgt v12, v8
+  br v13, b1, b2
+b2:
+  v14:i64 = phi [b0: v3], [b1: v12]
+  v15:i8 = icmp sgt v14, v4
+  br v15, b3, b4
+b3:
+  v16:i64 = phi [b2: v14], [b3: v23]
+  v17:i64 = add v7, v16
+  v18:ptr = bitcast v17
+  v19:i8 = load v18
+  v20:i64 = add v6, v16
+  v21:ptr = bitcast v20
+  store v19, v21
+  v23:i64 = sub v16, v5
+  v24:i8 = icmp sgt v23, v4
+  br v24, b3, b4
+b4:
+  ret v4
+}}
+"
+        )
+    };
+    let said = |text: &str| vectorized(text, Vectors::Sse2).0;
+    assert_eq!(said(&left(3)).first(), Some(&Err(few)));
+    assert_eq!(said(&left(15)).first(), Some(&Err(few)));
+    assert!(matches!(said(&left(300)).first(), Some(Ok(_))));
+}

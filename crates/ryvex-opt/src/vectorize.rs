@@ -179,7 +179,7 @@ pub fn run_why(f: &mut Function, vectors: Vectors, why: &mut dyn FnMut(Block, Re
         });
         let Some(l) = all.iter().find(|l| l.header == h) else { continue };
         let nested = all.iter().any(|m| m.header != h && m.contains(h));
-        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, s, vectors, nested));
+        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, cfg, s, vectors, nested));
         why(h, r.as_ref().map(|p| p.lanes).map_err(|e| *e));
         if let Ok(plan) = r {
             emit::rewrite(f, plan);
@@ -631,7 +631,7 @@ struct Plan {
 
 impl Plan {
     /// `nested`: the loop is inside another one.
-    fn of(f: &Function, s: Shape, vectors: Vectors, nested: bool) -> Result<Plan, &'static str> {
+    fn of(f: &Function, cfg: &Cfg, s: Shape, vectors: Vectors, nested: bool) -> Result<Plan, &'static str> {
         let steps = Steps::new(f, &s);
         // One of the ways out counts the turns; the others leave before.
         let (trip, counts) = match s.exits[..] {
@@ -668,7 +668,8 @@ impl Plan {
                 .iter()
                 .any(|&v| steps.step(v).is_none() && !reductions.iter().any(|(&p, _)| s.incoming(f, p).1 == v));
         let enough = lanes as u64 + leave_one as u64;
-        if trip.constant(&steps).is_some_and(|t| t < enough) {
+        let most = trip.at_most(&steps, cfg);
+        if most.is_some_and(|t| t < enough) {
             return Err("too few turns");
         }
         deps.solve(f, lanes)?;
@@ -694,6 +695,7 @@ impl Plan {
             None if nested => (8, trip.cost()),
             None => (one.max(8), trip.cost()),
         };
+        let turns = turns.min(most.unwrap_or(u64::MAX));
         let around = AROUND
             + search.as_ref().map_or(0, |s| s.cost())
             + tests
