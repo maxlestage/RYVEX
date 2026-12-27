@@ -1235,6 +1235,50 @@ b0:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
 }
 
+/// What a callee takes is its code: with its constants and conversions it
+/// is above the limit of size, and is inlined all the same; with a loop it
+/// is not, the call is nothing next to it. A caller already large takes the
+/// callees no bigger than their call, not the others.
+#[test]
+fn inline_counts_what_makes_code() {
+    // `n` additions of constants, each of an `i32` extended.
+    let callee = |n: usize, tail: &str| {
+        let mut f = "export fn @g(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  jump b1\nb1:\n".to_string();
+        let mut last = "v0".to_string();
+        for i in 0..n {
+            let v = 1 + 4 * i;
+            f += &format!("  v{v}:i32 = trunc {last}\n  v{}:i64 = zext v{v}\n", v + 1);
+            f += &format!("  v{}:i64 = iconst {}\n  v{}:i64 = add v{}, v{}\n", v + 2, i + 5, v + 3, v + 1, v + 2);
+            last = format!("v{}", v + 3);
+        }
+        format!("{f}{}}}\n", tail.replace("LAST", &last))
+    };
+    // A caller of `more` instructions, which stay.
+    let caller = |more: usize| {
+        let mut f = "export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 3\n".to_string();
+        for i in 0..more {
+            f += &format!("  v{}:i64 = mul v{i}, v0\n", i + 1);
+        }
+        let (a, b) = (more + 1, more + 2);
+        format!("{f}  v{a}:i64 = call @g(v{more})\n  v{b}:i64 = call @g(v{a})\n  ret v{b}\n}}\n")
+    };
+    let calls = |more: usize, n: usize, tail: &str| {
+        let m = apply_module(&(caller(more) + &callee(n, tail)), inline::run);
+        m.function("main").unwrap().to_string().matches("call @g").count()
+    };
+    let ret = "  ret LAST\n";
+    // A loop on the code, which adds two instructions.
+    let turn = "  v900:i8 = icmp eq LAST, v0\n  br v900, b1, b2\nb2:\n  ret LAST\n";
+    // 83 instructions, of which 21 make code; then 45 of 179.
+    assert_eq!(calls(1, 20, ret), 0);
+    assert_eq!(calls(1, 44, ret), 2);
+    assert_eq!(calls(1, 20, turn), 2);
+    // A large caller.
+    assert_eq!(calls(6_000, 8, ret), 0);
+    assert_eq!(calls(6_000, 20, ret), 2);
+    assert_eq!(calls(41_000, 8, ret), 2);
+}
+
 /// The limits that keep a caller from growing are not those of `alwaysinline`:
 /// such a function may hold an instruction whose constant is its parameter,
 /// and is inlined in a loop with its slots, into a large caller, and more

@@ -51,8 +51,8 @@ use crate::fold::eval;
 use crate::util::{const_bits, insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
 use ryvex_ir::{
-    Block, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline, InlinedCall, Inst, Linkage,
-    Module, Term, Type, Value, debug_var, debug_var_parts,
+    Block, CastOp, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline, InlinedCall, Inst,
+    Linkage, Module, Term, Type, Value, debug_var, debug_var_parts,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -60,6 +60,13 @@ use std::collections::HashMap;
 /// A callee at most this big (instructions and terminators) is inlined
 /// everywhere.
 const SMALL: usize = 40;
+/// So is one whose code takes at most this much ([`cost`]).
+const CHEAP: usize = 30;
+/// One that takes at most this much, about what its call does, is inlined
+/// in a caller bigger than [`CALLER_LIMIT`] too, up to [`GROWN`]: the loop
+/// of an interpreter calls such functions at each turn.
+const TINY: usize = 12;
+const GROWN: usize = 40_000;
 /// A callee of which the constants of a call leave at most this much is
 /// inlined there: about what the call takes itself, so that the caller does
 /// not grow (with [`SMALL`], the loop of an interpreter took in five times
@@ -67,7 +74,7 @@ const SMALL: usize = 40;
 const LEFT: usize = 15;
 /// A callee bigger than this is not looked at for that.
 const DECIDED: usize = 400;
-/// A caller is not made bigger than this by inlining.
+/// A caller is not made bigger than this by inlining, but for [`TINY`].
 const CALLER_LIMIT: usize = 5_000;
 /// The slots of a callee inlined in a loop take at most this many bytes.
 const LOOP_SLOT_BYTES: u32 = 64;
@@ -197,6 +204,8 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
 struct Facts {
     /// [`Function::size`].
     size: usize,
+    /// [`cost`].
+    cost: usize,
     /// [`Function::uses_unwind`].
     uses_unwind: bool,
     /// [`slot_bytes`].
@@ -221,6 +230,7 @@ impl Facts {
         let slots = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. }));
         Facts {
             size,
+            cost: cost(f),
             uses_unwind: f.uses_unwind(),
             slot_bytes: slot_bytes(f),
             slots,
@@ -231,6 +241,38 @@ impl Facts {
             decides: if (SMALL + 1..=DECIDED).contains(&size) && f.inline != Inline::Never { decides(f) } else { 0 },
         }
     }
+}
+
+/// Whether a function has a loop.
+fn loops_back(f: &Function) -> bool {
+    let cfg = Cfg::new(f);
+    let of = |b: Block| cfg.order[b.index()];
+    cfg.rpo.iter().any(|&b| cfg.succs[b.index()].iter().any(|&s| of(s) <= of(b)))
+}
+
+/// What the code of a function takes, about: its instructions and its
+/// terminators, but for those most often part of another one (a constant,
+/// the address of a symbol) or no code at all (a parameter, a conversion
+/// that keeps the bits or their low part, a jump). That of a function with a
+/// loop is not known: next to its turns the call is nothing, and its values
+/// would take the registers of the caller.
+fn cost(f: &Function) -> usize {
+    let free = |v: Value| {
+        matches!(
+            f.inst(v),
+            Inst::Param(_)
+                | Inst::Iconst(_)
+                | Inst::Fconst(_)
+                | Inst::Addr(_)
+                | Inst::Cast(CastOp::Bitcast | CastOp::Trunc | CastOp::Zext, _)
+                | Inst::Debug(..)
+        )
+    };
+    let block = |b: &ryvex_ir::BlockData| {
+        b.insts.iter().filter(|&&v| !free(v)).count() + usize::from(!matches!(b.term, Term::Jump(_)))
+    };
+    let cost = f.blocks.iter().map(block).sum();
+    if cost <= CHEAP && loops_back(f) { usize::MAX } else { cost }
 }
 
 /// The functions that can reach themselves by one call or more: those of a
@@ -500,8 +542,13 @@ fn find_site(
             given.iter().any(|x| x.is_some())
                 && *left.borrow_mut().entry((j, given)).or_insert_with_key(|(_, given)| small_with(g, given))
         };
-        let wanted = !always_only && (facts[j].size <= SMALL || once || decided());
-        (wanted && whole <= CALLER_LIMIT).then_some(j)
+        let wanted = !always_only
+            && if whole <= CALLER_LIMIT {
+                facts[j].size <= SMALL || facts[j].cost <= CHEAP || once || decided()
+            } else {
+                whole <= GROWN && facts[j].cost <= TINY
+            };
+        wanted.then_some(j)
     };
     // Most searches find nothing: they are told so without the graph.
     let any = f.block_ids().any(|b| f.block(b).insts.iter().any(|&v| wanted(b, v).is_some()));
