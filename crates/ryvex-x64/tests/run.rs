@@ -201,6 +201,66 @@ fn sums_and_means_of_vectors() {
     }
 }
 
+/// The low halves of lanes packed by one instruction, what is above them
+/// cleared before it, by an operation that does it or not: a shift, a
+/// comparison, a constant, those that leave one bit too many too.
+#[test]
+fn halves_of_lanes_packed() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::cpu::Features;
+    use std::fmt::Write;
+    let ops = |lanes: u32, half: u32| {
+        let every = |k: u64| format!("vconst [{}]", vec![k.to_string(); lanes as usize].join(", "));
+        let mut all = vec![];
+        for k in [1, half - 1, half, half + 1, 2 * half - 1] {
+            all.push((format!("iconst {k}"), "vlshr v2, "));
+            all.push((format!("iconst {k}"), "vashr v2, "));
+        }
+        for k in [(1 << (half - 1)) - 1, 1 << (half - 1), (1 << half) - 1, 1 << half, (1 << half) + 1] {
+            all.push((every(k), "vand v2, "));
+        }
+        all.push((every(0), "vicmp slt v2, "));
+        all
+    };
+    let program = |ty: &str, narrow: &str, half: u32, (k, op): &(String, &str)| {
+        let n = 128 / half;
+        let picks: Vec<String> = (0..n).map(|i| (2 * i).to_string()).collect();
+        let of = if k.starts_with("iconst") { "i32" } else { ty };
+        let mut text = String::from(
+            "data mut @in align 16 = \"\\x00\\x80\\xff\\x7f\\x01\\x00\\x00\\x80\\xff\\xff\\xff\\xff\\x05\\x80\\x7f\\x00\\x01\\x7f\\xff\\x80\\x00\\x00\\x00\\x80\\x00\\x00\\x00\\x00\\x05\\x7f\\x80\\xff\"
+data mut @out align 16 = zeroes 16
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @in
+  v1:ptr = addr @out
+",
+        );
+        let _ = write!(
+            text,
+            "  v2:{ty} = load v0\n  v3:{of} = {k}\n  v4:{ty} = {op}v3\n  v5:{narrow} = bitcast v4
+  v6:{ty} = load v0+16\n  v7:{narrow} = bitcast v6\n  v8:{narrow} = vshuffle v5, v7, [{}]\n  store v8, v1
+  v9:i32 = iconst 1\n  v10:i64 = iconst 16\n  v11:i64 = sys write(v9, v1, v10)\n  v12:i32 = iconst 0\n  ret v12\n}}\n",
+            picks.join(", ")
+        );
+        text
+    };
+    for (ty, narrow, half) in [("i16x8", "i8x16", 8), ("i32x4", "i16x8", 16)] {
+        let mut whole = 0;
+        for (i, op) in ops(64 / half, half).iter().enumerate() {
+            let text = program(ty, narrow, half, op);
+            check(&format!("pack{half}-{i}"), &text);
+            let m = parse::module(&text).unwrap();
+            let obj = ryvex_codegen::cpu::with(Features::BASELINE, || ryvex_x64::X64.compile(&m)).unwrap();
+            let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+            // The shifts left of the operands: one for the second.
+            let group = if half == 8 { 0x71 } else { 0x72 };
+            let left = main.code.windows(3).filter(|w| w[..2] == [0x0f, group] && w[2] & 0xf8 == 0xf0).count();
+            whole += (left == 1) as u32;
+        }
+        assert_eq!(whole, if half == 8 { 6 } else { 7 }, "{ty}");
+    }
+}
+
 /// Slots aligned beyond the stack, in frames that move it.
 #[test]
 fn slots_aligned_beyond_the_stack() {

@@ -402,6 +402,10 @@ impl Lower<'_> {
                 let plan = plan(lane, &low16(&picks), cpu::current()).expect("shuffles refused are made lane by lane");
                 let ops = [self.reg(a), self.reg(b)];
                 let d = self.reg(v);
+                if let Plan::Pack(op, x, y) = plan {
+                    let fits = [a, b].map(|v| self.fits_half(v, op));
+                    return self.pack(d, op, [x, y].map(|x| (ops[x], fits[x])));
+                }
                 self.shuffle(d, ops, plan)
             }
             I::Cast(..) | I::Copy(_) | I::Load(..) | I::Store(..) | I::Select(..) => self.vmove(v),
@@ -593,20 +597,7 @@ impl Lower<'_> {
                 self.sse3(op, d, ops[x], ops[y])
             }
             Plan::Unpack(op, x, y) => self.sse3(op, d, ops[x], ops[y]),
-            Plan::Pack(op, x, y) => {
-                // Each lane its low half, that the instruction keeps as
-                // it is: with zeros above for bytes, its sign for words.
-                let (group, ext, half) = if op == Sse::PACKUSWB { (0x71, 2, 8) } else { (0x72, 4, 16) };
-                let mut low = |r: Reg| {
-                    let (up, t) = (self.vtmp(), self.vtmp());
-                    self.shift_imm(group, 6, up, r, half);
-                    self.shift_imm(group, ext, t, up, half);
-                    t
-                };
-                let a = low(ops[x]);
-                let b = if x == y { a } else { low(ops[y]) };
-                self.sse3(op, d, a, b)
-            }
+            Plan::Pack(op, x, y) => self.pack(d, op, [x, y].map(|x| (ops[x], false))),
             // `vblendps` of 32 bytes: a bit for each of the 8 floats.
             Plan::Blend(Sse::BLENDPS, imm) if self.wide => {
                 self.sse3_imm(Sse::BLENDPS, d, ops[0], ops[1], imm | imm << 4)
@@ -626,6 +617,58 @@ impl Lower<'_> {
                 self.sse3(Sse::PSHUFB, d, ops[0], m);
                 self.sse(Sse::POR, d, t)
             }
+        }
+    }
+
+    /// The low halves of the lanes of two vectors, by `op`, each lane given
+    /// its low half first, that the instruction keeps as it is: with zeros
+    /// above for bytes, its sign for words. A vector that `fits` has that
+    /// already.
+    fn pack(&mut self, d: Reg, op: Sse, [x, y]: [(Reg, bool); 2]) {
+        let (group, ext, half) = if op == Sse::PACKUSWB { (0x71, 2, 8) } else { (0x72, 4, 16) };
+        let mut low = |(r, fits): (Reg, bool)| {
+            if fits {
+                return r;
+            }
+            let (up, t) = (self.vtmp(), self.vtmp());
+            self.shift_imm(group, 6, up, r, half);
+            self.shift_imm(group, ext, t, up, half);
+            t
+        };
+        let a = low(x);
+        let b = if x == y { a } else { low(y) };
+        self.sse3(op, d, a, b)
+    }
+
+    /// Whether the instruction `op` that packs lanes in halves keeps those of
+    /// `v` as they are: numbers from 0 to 255 in lanes of 16 bits for
+    /// `packuswb`, from -32768 to 32767 in lanes of 32 for `packssdw`.
+    fn fits_half(&self, mut v: Value, op: Sse) -> bool {
+        let f = &self.p.func;
+        while let I::Cast(CastOp::Bitcast, x) = *f.inst(v)
+            && f.ty(x).is_some_and(Type::is_vector)
+        {
+            v = x;
+        }
+        let (lane, half) = if op == Sse::PACKUSWB { (Lane::I16, 8) } else { (Lane::I32, 16) };
+        if f.ty(v) != Some(Type::Vector(lane)) {
+            return false;
+        }
+        let words = lane == Lane::I32;
+        // The numbers of a constant that are never negative there.
+        let most = if words { 0x7fff } else { 0xff };
+        let small = |m: Value| match f.inst(m) {
+            I::VConst(bytes) => (0..lane.count()).all(|i| ryvex_ir::vector::lane_bits(bytes, lane, i) <= most),
+            _ => false,
+        };
+        let by = |k: Value| if let I::Iconst(k) = *f.inst(k) { k } else { 0 };
+        let right = |k: u64, least: u64| (least..lane.bits() as u64).contains(&k);
+        match *f.inst(v) {
+            I::VBin(BinOp::And, a, b) => small(a) || small(b),
+            I::VBin(BinOp::LShr, _, k) => right(by(k), half + words as u64),
+            I::VBin(BinOp::AShr, _, k) => words && right(by(k), half),
+            I::VIcmp(..) => words,
+            _ => false,
         }
     }
 
