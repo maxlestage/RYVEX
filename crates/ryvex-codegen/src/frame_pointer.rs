@@ -4,9 +4,10 @@
 //! mov rbp, rsp` at the entry of each function, which a profiler or a
 //! debugger can walk without the tables of unwinding.
 //!
-//! The backend of x86-64 reads it. Off by default: a function that does
+//! The backends of x86-64 and of RISC-V read it (there, s0 is the address of
+//! the top of the frame, below which ra and the s0 of the caller are). Off by default: a function that does
 //! not move its stack pointer reaches its frame from rsp, as clang does at
-//! `-O2` on Linux, FreeBSD and Windows, and rbp is one more register to
+//! `-O2` on Linux, FreeBSD and Windows, and rbp (s0) is one more register to
 //! keep values in. macOS keeps the frame pointer in every function
 //! whatever this says, as clang does there; a function that moves its
 //! stack pointer (`alloca`, an array of variable length) keeps it too.

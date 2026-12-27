@@ -33,10 +33,8 @@
 //!
 //! # The frame
 //!
-//! As on RISC-V 64: s0 holds the stack pointer of the entry; below it ra,
-//! the caller's s0 and the registers saved, then the slots and the spill
-//! slots (8 bytes each), the outgoing arguments at the bottom. The stack is
-//! aligned to 16 bytes.
+//! As on RISC-V 64 ([`ryvex_rv64::frame`]), the integer registers saved in 4
+//! bytes each. The stack is aligned to 16 bytes.
 //!
 //! # System requests
 //!
@@ -75,14 +73,14 @@ pub mod atomics;
 pub mod lower;
 
 use ryvex_codegen::int64::{Helper, Names};
-use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::regalloc;
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
-use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
+use ryvex_rv64::frame::{self, Frame};
 use ryvex_rv64::inst::*;
+use ryvex_rv64::regs::Regs;
 
 pub struct Rv32;
 
@@ -94,99 +92,6 @@ pub const NAMES: Names = Names {
     to_f32: "__ryvex_rv32_i64_to_f32",
     from_f64: "__ryvex_rv32_f64_to_i64",
 };
-
-/// What the allocator may use, as on RISC-V 64: values that live across
-/// calls go to s1 to s11 and fs0 to fs11; t5 and t6, ft10 and ft11 are kept
-/// for values in memory, t3 and t4 for pseudo-instructions and far
-/// addresses.
-struct Regs;
-
-const INT_REGS: [u8; 22] = [
-    T0,
-    T1,
-    T2,
-    A0,
-    A0 + 1,
-    A0 + 2,
-    A0 + 3,
-    A0 + 4,
-    A0 + 5,
-    A0 + 6,
-    A0 + 7,
-    S1,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    25,
-    26,
-    27,
-];
-
-/// ft0 to ft7, ft8, ft9, fa0 to fa7, then fs0 to fs11: the saved ones last.
-const FLOAT_REGS: [u8; 30] = [
-    F0,
-    F0 + 1,
-    F0 + 2,
-    F0 + 3,
-    F0 + 4,
-    F0 + 5,
-    F0 + 6,
-    F0 + 7,
-    F0 + 28,
-    F0 + 29,
-    F0 + 10,
-    F0 + 11,
-    F0 + 12,
-    F0 + 13,
-    F0 + 14,
-    F0 + 15,
-    F0 + 16,
-    F0 + 17,
-    F0 + 8,
-    F0 + 9,
-    F0 + 18,
-    F0 + 19,
-    F0 + 20,
-    F0 + 21,
-    F0 + 22,
-    F0 + 23,
-    F0 + 24,
-    F0 + 25,
-    F0 + 26,
-    F0 + 27,
-];
-
-impl RegInfo for Regs {
-    type Inst = Inst;
-
-    fn allocatable(&self, class: Class) -> &[u8] {
-        match class {
-            Class::Int => &INT_REGS,
-            Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
-        }
-    }
-
-    fn scratch(&self, class: Class) -> [u8; 2] {
-        match class {
-            Class::Int => [T5, T6],
-            Class::Float | Class::Vector | Class::Wide => [F0 + 30, F0 + 31],
-        }
-    }
-
-    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
-        let w = if class == Class::Float { Width::D } else { Width::X };
-        Inst::StoreFrame { w, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
-    }
-
-    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
-        let w = if class == Class::Float { Width::D } else { Width::X };
-        Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
-    }
-}
 
 /// Compiles one function. A division of `i64`, or a conversion between
 /// `i64` and a float, calls a function of [`ryvex_codegen::int64`], which
@@ -235,62 +140,22 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { pointer: frame::pointer(&prepared.func) }, &mut lowered.code);
     let skipped = repeat_heads(&mut lowered.code.blocks);
-    // The frame, below s0 (the stack pointer at the entry): ra, the caller's
-    // s0, saved registers, slots, spills, each in 8 bytes; the outgoing
-    // arguments at the bottom.
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    // s0 is aligned to 16 (the stack pointer of the entry, less the home of
-    // the variable arguments, a multiple of 16): a slot aligned beyond has
-    // its address rounded in the bytes it keeps.
-    overalign::check_frame(
-        "RISC-V 32",
-        &f.name,
-        &lowered.slots,
-        alloc.spill_slots,
-        lowered.outgoing,
-        overalign::FRAME_LIMIT,
-    )?;
-    let mut off = -16 - 8 * saved.len() as i32;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, align, 16);
-        off -= place.bytes as i32;
-        off &= !(place.align as i32 - 1);
-        slot_offsets.push(off);
-        slot_places.push(place);
-    }
-    off &= !7;
-    let spill_base = off;
-    off -= 8 * alloc.spill_slots as i32;
-    // Memory taken from the stack is above the outgoing arguments, which
-    // keep sp aligned to 16.
-    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
-    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home };
+    let frame =
+        Frame::new(&prepared.func, "RISC-V 32", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, true)?;
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
-        // Prologue: sw ra and s0 at the top of the frame, s0 = the entry sp.
-        // The rules of call frame information follow it as on RISC-V 64:
-        // a debugger finds the frame of the caller with them.
-        asm.enter(frame.home);
-        asm.sub_sp(frame.size as i64 - 16);
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let w = if r >= F0 { Width::D } else { Width::X };
-            asm.store_w(w, r, S0, Frame::saved_offset(i));
-            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
-        }
+        asm.prologue(&frame);
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
             let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
             if skipped[bi] {
+                (0..=block.insts.len()).for_each(|i| map.at(block, i, asm.code.len()));
                 continue;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -306,12 +171,14 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                 // s0; an `i64` in two of them.
                 map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
-                    regalloc::Location::Slot(k) => Some(Loc::Mem(S0 as u16, frame.offset(FrameRef::Spill(k)))),
+                    regalloc::Location::Slot(k) => {
+                        Some(Loc::Mem(frame.base() as u16, frame.offset(FrameRef::Spill(k))))
+                    }
                 });
-                // The slots of the IR, at their place below s0, rounded for
+                // The slots of the IR, at their place in the frame, rounded for
                 // those aligned beyond the frame.
                 map.slots(lowered.slot_values.iter().map(|&(k, v)| {
-                    Slot::new(v, S0 as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                    Slot::new(v, frame.base() as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
                 }));
                 map.frame(Arch::Riscv32, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());

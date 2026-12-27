@@ -5824,7 +5824,7 @@ impl<'a> FnGen<'a> {
             Conv::I386 => (-4, -8),
             Conv::Lp64d | Conv::Ilp32d | Conv::La64 | Conv::N64 => {
                 let home = (below + 15) / 16 * 16;
-                (-home - 8, -home)
+                (-home - if self.own == Conv::Ilp32d { 4 } else { 8 }, -home)
             }
             Conv::AapcsVfp => {
                 let home = (below + 7) / 8 * 8;

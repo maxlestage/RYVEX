@@ -389,7 +389,7 @@ pub fn stack_realign(module: &llvm::Module) -> bool {
 /// `"frame-pointer"="all"` (or `"non-leaf"`), which clang writes at `-O0` on
 /// Linux and with `-fno-omit-frame-pointer`: the code of the module is then
 /// made with a frame pointer in every function
-/// ([`ryvex_codegen::frame_pointer`], which the backend of x86-64 reads).
+/// ([`ryvex_codegen::frame_pointer`], which those of x86-64 and RISC-V read).
 pub fn frame_pointer(module: &llvm::Module) -> bool {
     module
         .functions

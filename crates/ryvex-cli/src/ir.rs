@@ -232,11 +232,11 @@ Options of build:
                    \"stackrealign\" of one of its functions, as clang -mstackrealign
                    writes it). Accepted with no effect for the other targets
   -fno-omit-frame-pointer, -fomit-frame-pointer
-                   x86-64: rbp kept as the frame pointer of every function, or not (as
-                   ryvex cc --help says); without them, as LLVM IR asks (the attribute
-                   \"frame-pointer\"=\"all\" of one of its functions, as clang writes
-                   it at -O0 on Linux), else not. Accepted with no effect for the other
-                   targets
+                   x86-64 and RISC-V: rbp (s0) kept as the frame pointer of every
+                   function, or not (as ryvex cc --help says); without them, as LLVM IR
+                   asks (the attribute \"frame-pointer\"=\"all\" of one of its functions,
+                   as clang writes it at -O0 on Linux), else not. Accepted with no effect
+                   for the other targets
   -mthumb, -marm   armv7: the code in Thumb-2 or in A32; without them, as LLVM IR
                    says (\"+thumb-mode\" in the \"target-features\" of its functions, or
                    a thumbv7 triple, as clang -mthumb writes them), else A32. Accepted
@@ -868,7 +868,7 @@ fn build_by_ryvex(
     // -mthumb, -marm: Thumb-2 or A32 on ARMv7.
     let mut thumb_option: Option<bool> = None;
     // -fno-omit-frame-pointer, -fomit-frame-pointer: rbp as the frame
-    // pointer on x86-64.
+    // pointer on x86-64, s0 on RISC-V.
     let mut frame_option: Option<bool> = None;
     // -fPIC, -fPIE, -fno-pic: how the code reaches the symbols; -shared,
     // -pie, -no-pie: what is linked.
@@ -983,7 +983,7 @@ fn build_by_ryvex(
     let mut realign = realign_option.unwrap_or(false);
     // Thumb-2 on ARMv7: as the options say, else as LLVM IR says.
     let mut thumb = thumb_option.unwrap_or(false);
-    // The frame pointer of x86-64: as the options say, else as LLVM IR
+    // The frame pointer of x86-64 and RISC-V: as the options say, else as LLVM IR
     // asks ("frame-pointer"="all").
     let mut frame_pointer = frame_option.unwrap_or(false);
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
@@ -1035,7 +1035,7 @@ fn build_by_ryvex(
         ..ryvex_codegen::pic::Position::new(model, hidden)
     };
     let _position = crate::cc::Positioned::new(crate::cc::for_the_system(position, target));
-    let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && arch == ryvex_codegen::Arch::X86_64);
+    let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && crate::driver::frame_pointer_kept(arch));
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(

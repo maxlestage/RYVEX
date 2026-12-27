@@ -21,14 +21,15 @@ const POOL: Pool<'static> = Pool {
     ],
 };
 
-/// The backend for a machine of 64 bits, or of 32.
-fn target(rv32: bool) -> Target<'static> {
+/// The backend for a machine of 64 bits, or of 32, and a function whose
+/// frame pointer is s0 (`pointer`), or not.
+fn target(rv32: bool, pointer: bool) -> Target<'static> {
     Target {
         machine: if rv32 { Machine::Riscv32 } else { Machine::Riscv64 },
         pool: POOL,
         // The zeros, the pointers of the data and of the thread, that of the
         // frame.
-        reserved: &[ZERO, 3, 4, S0],
+        reserved: if pointer { &[ZERO, 3, 4, S0] } else { &[ZERO, 3, 4] },
         // The place of a slot of the frame may be too far for the
         // instruction: its address goes to a register.
         frame: false,
@@ -38,7 +39,7 @@ fn target(rv32: bool) -> Target<'static> {
 
 /// Refuses the inline assembly of `f` that cannot be encoded.
 pub fn check(f: &Function, rv32: bool) -> ryvex_codegen::Result<()> {
-    ryvex_asm::statement::check(&target(rv32), f).map_err(ryvex_codegen::Error)
+    ryvex_asm::statement::check(&target(rv32, crate::frame::pointer(f)), f).map_err(ryvex_codegen::Error)
 }
 
 fn physical(r: Named) -> Reg {
@@ -87,7 +88,7 @@ pub fn lower(l: &mut impl Selection, v: Value, asm: &Asm, rv32: bool) {
     if ryvex_codegen::asm::is_barrier(asm) {
         return;
     }
-    let target = target(rv32);
+    let target = target(rv32, crate::frame::pointer(l.function()));
     let statement = prepare(&target, l.function(), asm).expect("a statement checked before lowering");
     if is_free(target.machine, asm) {
         return free(l, v, asm, statement);

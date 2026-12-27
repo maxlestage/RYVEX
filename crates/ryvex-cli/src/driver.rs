@@ -122,9 +122,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fexceptions     the functions of the attribute cleanup are called when an
                    exception of C++ or the end of a thread passes too (refused
                    on macOS); nothing else
-  -fno-omit-frame-pointer, -fomit-frame-pointer   x86-64: rbp kept as the frame
-                   pointer of every function, or not, as clang: kept at -O0 on Linux
-                   and FreeBSD, left out otherwise (rbp is one more register), always
+  -fno-omit-frame-pointer, -fomit-frame-pointer   x86-64 and RISC-V: rbp (s0) kept
+                   as the frame pointer of every function, or not, as clang: kept at
+                   -O0 on Linux and FreeBSD, left out otherwise (one more register), always
                    kept on macOS and in a function that moves its stack pointer
                    (alloca, arrays of variable length); no effect on the other targets
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
@@ -414,8 +414,8 @@ pub struct Line {
     pub stack_realign: bool,
     /// `-fno-omit-frame-pointer` (`Some(true)`), `-fomit-frame-pointer`
     /// (`Some(false)`): rbp kept as the frame pointer of every function of
-    /// x86-64 ([`ryvex_codegen::frame_pointer`]), or not; as clang without
-    /// either (see [`Line::keeps_frame_pointer`]).
+    /// x86-64, s0 on RISC-V ([`ryvex_codegen::frame_pointer`]), or not; as
+    /// clang without either (see [`Line::keeps_frame_pointer`]).
     pub frame_pointer: Option<bool>,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
@@ -464,13 +464,23 @@ impl Output {
     }
 }
 
+/// Whether the backend of `arch` keeps a frame pointer where it is asked
+/// ([`ryvex_codegen::frame_pointer`]).
+pub fn frame_pointer_kept(arch: Arch) -> bool {
+    matches!(arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32)
+}
+
 impl Line {
-    /// Whether rbp is the frame pointer of every function of x86-64: as
-    /// `-fno-omit-frame-pointer` and `-fomit-frame-pointer` say, the last
-    /// one counting; without them as clang, at `-O0` on Linux and FreeBSD
-    /// (`"frame-pointer"="all"` in its IR), not on Windows nor from `-O1` on.
+    /// Whether rbp is the frame pointer of every function of x86-64, s0 of
+    /// those of RISC-V: as `-fno-omit-frame-pointer` and
+    /// `-fomit-frame-pointer` say, the last one counting; without them as
+    /// clang, at `-O0` on Linux and FreeBSD (`"frame-pointer"="all"` in its
+    /// IR), not on Windows nor from `-O1` on, but for Android on RISC-V
+    /// (`"non-leaf"` at every level).
     pub fn keeps_frame_pointer(&self) -> bool {
-        self.frame_pointer.unwrap_or(self.opts.opt == ryvex_opt::Level::O0 && self.opts.target().os != Os::Windows)
+        let target = self.opts.target();
+        let android = target.is_android() && target.arch == Arch::Riscv64;
+        self.frame_pointer.unwrap_or(self.opts.opt == ryvex_opt::Level::O0 && target.os != Os::Windows || android)
     }
 
     pub fn sources(&self) -> impl Iterator<Item = &Source> {
@@ -1788,6 +1798,12 @@ mod tests {
         assert_eq!(contract(&["-ffast-math", "-ffp-contract=on", "a.c"]), FpContract::On);
         assert_eq!(contract(&["-ffast-math", "-fno-fast-math", "a.c"]), FpContract::On);
         assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
+        let pointer = |a: &[&str]| parse(args(a)).unwrap().keeps_frame_pointer();
+        assert!(pointer(&["--target=riscv64-linux-gnu", "a.c"]));
+        assert!(!pointer(&["--target=riscv64-linux-gnu", "-O2", "a.c"]));
+        assert!(pointer(&["--target=riscv64-linux-gnu", "-O2", "-fno-omit-frame-pointer", "a.c"]));
+        assert!(pointer(&["--target=riscv64-linux-android", "-O2", "a.c"]));
+        assert!(!pointer(&["--target=aarch64-linux-android", "-O2", "a.c"]));
         let rounding = |a: &[&str]| parse(args(a)).unwrap().opts.rounding_math;
         assert!(!rounding(&["a.c"]));
         assert!(rounding(&["-frounding-math", "a.c"]));

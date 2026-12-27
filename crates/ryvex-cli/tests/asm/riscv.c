@@ -79,6 +79,19 @@ static ul saved(ul a) {
                  : : : "s1", "s2", "x27", "t3", "t4", "t5", "t6", "ra", "fs0", "f27", "ft11");
     return (t ^ u) + (ul)d;
 }
+/* s0 is a register as the others where it is not the frame pointer. */
+__attribute__((noinline)) static ul frameless(ul a, ul b) {
+#ifdef __OPTIMIZE__
+    register ul s0 asm("s0") = a ^ b;
+    ul t = a * 7 + b;
+    asm volatile("addi %0, %0, 1" : "+r"(s0));
+    ul u = s0;
+    asm volatile("li s0, 0" : : : "s0");
+    return u + t;
+#else
+    return (a ^ b) + 1 + a * 7 + b;
+#endif
+}
 __attribute__((noinline)) static int callee(int x) { return x * 2 + 1; }
 #define CALLED "ra", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "memory", \
     "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11", \
@@ -162,6 +175,8 @@ int main(int argc, char **argv) {
     check(root(16.0) == 4.0 && addf(1.5f, 2.f) == 3.5f); check(length("four") == 4);
     check(jump(7) == 70 && jump(0) == 80 && jump(9) == 0);
     check(saved(argc) == ((ul)(argc * 3 + 1) ^ (ul)(argc * 5 + 2)) + (ul)(argc * 1.5));
+    ul kept = argc * 9;
+    check(frameless(argc, 4) + kept == (ul)((argc ^ 4) + 1 + argc * 7 + 4 + argc * 9));
     check(call(20) == 41); check(call_by_name(argc) == 3 * argc);
     int local; check((ul)&local - stack() < 4096);
     check(glob() == 6 && global == 6); check(bump(2) == 0); check(scratch(3, 4) == 7379);

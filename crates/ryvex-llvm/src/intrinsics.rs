@@ -108,7 +108,8 @@ impl Fx<'_, '_> {
             Abi::SysV | Abi::Aapcs64 | Abi::Apple64 => (-8, -16),
             Abi::Win64 => (-40, -48),
             Abi::I386 => (-4, -8),
-            Abi::Lp64d | Abi::Ilp32d | Abi::La64 | Abi::N64 => (home16 - 8, home16),
+            Abi::Ilp32d => (home16 - 4, home16),
+            Abi::Lp64d | Abi::La64 | Abi::N64 => (home16 - 8, home16),
             Abi::AapcsVfp | Abi::AapcsSoftfp => (home8 - 4, home8 - 8),
             // At 16 bytes of the frame of the caller, whose area of
             // parameters starts at 32, or 48 in ELFv1.

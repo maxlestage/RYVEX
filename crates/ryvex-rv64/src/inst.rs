@@ -11,6 +11,7 @@
 //! `f31`. Two integer registers, `t3` and `t4`, are never given by the
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
 
+use crate::frame::Frame;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg};
 use ryvex_codegen::switches::{End, Tables};
@@ -46,7 +47,8 @@ pub const AT2: u8 = T4;
 pub const INT_ARGS: [u8; 8] = [A0, A0 + 1, A0 + 2, A0 + 3, A0 + 4, A0 + 5, A0 + 6, A0 + 7];
 pub const FLOAT_ARGS: [u8; 8] = [FA0, FA0 + 1, FA0 + 2, FA0 + 3, FA0 + 4, FA0 + 5, FA0 + 6, FA0 + 7];
 
-/// s1 to s11, fs0 to fs11 (s0 is the frame pointer, saved apart).
+/// s1 to s11, fs0 to fs11 (s0, which may be the frame pointer, is saved
+/// before them).
 pub const CALLEE_SAVED: [u8; 23] = [
     S1,
     18,
@@ -710,42 +712,6 @@ impl MachInst for Inst {
     }
 }
 
-/// The frame, known once registers are allocated. Offsets are from s0, the
-/// address of the stack pointer at the entry, less `home`.
-pub struct Frame {
-    pub slot_offsets: Vec<i32>,
-    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
-    /// aligned beyond the 16 bytes of s0 has its address rounded.
-    pub slot_places: Vec<Place>,
-    pub spill_base: i32,
-    /// Saved registers, at `s0 - 24 - 8 * i` (ra and s0 are above them).
-    pub saved: Vec<u8>,
-    pub size: u32,
-    /// The bytes of the outgoing arguments, at the bottom of the stack:
-    /// memory taken from the stack when the program runs is above them.
-    pub outgoing: u32,
-    /// The bytes at the top of the frame, right below the arguments on the
-    /// stack, where a function with variable arguments saves the argument
-    /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16: s0
-    /// is below them.
-    pub home: u32,
-}
-
-impl Frame {
-    pub fn offset(&self, at: FrameRef) -> i32 {
-        match at {
-            FrameRef::Slot(i) => self.slot_offsets[i as usize],
-            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArg(i) => self.home as i32 + 8 * i as i32,
-            FrameRef::InArgAt(b) => (self.home + b) as i32,
-        }
-    }
-
-    pub fn saved_offset(i: usize) -> i32 {
-        -24 - 8 * i as i32
-    }
-}
-
 // Encodings of the six formats.
 
 fn n(r: u8) -> u32 {
@@ -944,22 +910,6 @@ impl Asm {
 
     fn patch(&mut self, at: usize, w: u32) {
         self.code[at..at + 4].copy_from_slice(&w.to_le_bytes())
-    }
-
-    /// The first steps of a prologue: `home` bytes kept at the top of the
-    /// frame ([`Frame::home`]), ra and s0 saved below them, s0 set to the
-    /// address above where they are, with the rules of call frame
-    /// information of each step.
-    pub fn enter(&mut self, home: u32) {
-        let top = 16 + home;
-        self.addi(SP, SP, -(top as i32));
-        self.rule(Cfi::DefCfaOffset(top));
-        self.store_w(Width::X, RA, SP, 8);
-        self.rule(Cfi::Saved(RA, 8 + home));
-        self.store_w(Width::X, S0, SP, 0);
-        self.rule(Cfi::Saved(S0, top));
-        self.addi(S0, SP, 16);
-        self.rule(Cfi::DefCfa(S0, home));
     }
 
     pub fn addi(&mut self, rd: u8, rs: u8, imm: i32) {
@@ -1195,11 +1145,11 @@ impl Asm {
                 // Rounded in what the frame keeps for it: `t3` only.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
                 let d = r(dst);
-                self.add_off(d, S0, frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.add_off(d, frame.base(), frame.offset(FrameRef::Slot(*i)) + bias as i32);
                 self.li(AT, -(round as i64));
                 self.alu(AluOp::And, d, d, AT);
             }
-            Inst::LeaFrame { dst, at } => self.add_off(r(dst), S0, frame.offset(*at)),
+            Inst::LeaFrame { dst, at } => self.add_off(r(dst), frame.base(), frame.offset(*at)),
             Inst::StackAlloc { size, align, dst } => {
                 let (n, d) = (r(size), r(dst));
                 let extra = align.saturating_sub(16) as i32;
@@ -1215,8 +1165,8 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mv(r(dst), SP),
             Inst::WriteSp { src } => self.mv(SP, r(src)),
-            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), S0, frame.offset(*at)),
-            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), S0, frame.offset(*at)),
+            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), frame.base(), frame.offset(*at)),
+            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), frame.base(), frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
@@ -1302,32 +1252,7 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
-            Inst::Ret { .. } => {
-                for (i, &s) in frame.saved.iter().enumerate() {
-                    let w = if s >= F0 { Width::D } else { Width::X };
-                    self.load_w(w, s, S0, Frame::saved_offset(i));
-                }
-                // The rules of the unwinder follow each step; the code
-                // after `ret` has the rules of before.
-                self.rule(Cfi::Remember);
-                for &s in &frame.saved {
-                    self.rule(Cfi::Restored(s));
-                }
-                self.load_w(Width::X, RA, S0, -8);
-                self.rule(Cfi::Restored(RA));
-                self.mv(AT, S0);
-                self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
-                self.load_w(Width::X, S0, AT, -16);
-                self.rule(Cfi::Restored(S0));
-                if frame.home == 0 {
-                    self.mv(SP, AT);
-                } else {
-                    self.addi(SP, AT, frame.home as i32);
-                }
-                self.rule(Cfi::DefCfa(SP, 0));
-                self.word(enc_i(0x67, ZERO, 0, RA, 0));
-                self.rule(Cfi::Restore);
-            }
+            Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(UNIMP),
             Inst::Div { op, word, dst, a, b, min } => {
                 let (a, b) = (r(a), r(b));
@@ -1509,6 +1434,8 @@ mod tests {
             size: 16,
             outgoing: 0,
             home: 0,
+            pointer: false,
+            dynamic: false,
         };
         let mode = |inst: Inst| {
             let mut asm = Asm::new(0, vec![]);
@@ -1625,6 +1552,8 @@ mod tests {
             size: 0,
             outgoing: 0,
             home: 0,
+            pointer: false,
+            dynamic: false,
         };
         let run = |fill: usize| {
             let mut a = Asm::new(2, vec![]);
