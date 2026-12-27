@@ -17,7 +17,11 @@
 //!
 //! An extension is zero when what it extends is, so a branch, a choice or a
 //! comparison with 0 looks through it: `(a > b) != 0` that C computes in an
-//! `int`, then in a `long` (`__builtin_expect`), is `a > b` again.
+//! `int`, then in a `long` (`__builtin_expect`), is `a > b` again. So is the
+//! negation of a 0-or-1 value (`xor c, 1`, the `!` of C) the inverse
+//! comparison, or the other way of what reads it. A comparison of extensions
+//! (or of one with a constant) is that of what they extend: `(int)c == 69`
+//! of a byte compares the byte, which a target may then read from memory.
 //!
 //! The promises of `nsw` and `nuw` ([`ryvex_ir::Wrap`]) are kept where the
 //! rewrite keeps them (operands exchanged; `x * 2^k` as `x << k`; `x - c`
@@ -242,11 +246,16 @@ fn vector_phis(f: &mut Function) -> bool {
 
 /// `br (icmp ne x, 0)` is `br x`; `br (icmp eq x, 0)` is `br x` with the
 /// targets exchanged. An extension is zero when what it extends is: `br
-/// (zext x)` is `br x`.
+/// (zext x)` is `br x`; and `br (xor c, 1)` of a 0-or-1 value is `br c` with
+/// the targets exchanged.
 fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
     let Term::Br(c, t, e) = f.block(b).term else { return false };
     if let Inst::Cast(CastOp::Zext | CastOp::Sext, x) = *f.inst(c) {
         f.block_mut(b).term = Term::Br(x, t, e);
+        return true;
+    }
+    if let Some(x) = negated(f, c) {
+        f.block_mut(b).term = Term::Br(x, e, t);
         return true;
     }
     let Inst::Icmp(cond @ (ICond::Ne | ICond::Eq), x, z) = *f.inst(c) else { return false };
@@ -272,6 +281,15 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
     }
     match inst {
         Inst::Copy(a) => Some(Simple::Value(a)),
+        // The negation of a comparison nothing else reads.
+        Inst::Bin(BinOp::Xor, a, one, _)
+            if ty == Type::I8
+                && int_const(f, one) == Some(1)
+                && uses.get(a.index()) == Some(&1)
+                && let Some(inverse) = inverse(f, a) =>
+        {
+            Some(Simple::Inst(inverse))
+        }
         Inst::Bin(op, a, b, wrap) if !op.is_float() => simplify_int_bin(f, op, a, b, wrap, ty, pool),
         Inst::Unary(op @ (UnOp::Neg | UnOp::Not), a) => match *f.inst(a) {
             Inst::Unary(inner, x) if inner == op => Some(Simple::Value(x)),
@@ -285,6 +303,7 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
         },
         Inst::Fma(op, a, b, c) if ty.is_vector() => simplify_vector_fma(f, op, [a, b, c], ty),
         Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b, pool, uses),
+        Inst::Select(c, a, b) if let Some(x) = negated(f, c) => Some(Simple::Inst(Inst::Select(x, b, a))),
         Inst::Select(c, a, b) => {
             if a == b {
                 return Some(Simple::Value(a));
@@ -569,6 +588,73 @@ fn is_bool(f: &Function, v: Value) -> bool {
     possible_bits(f, v, 6) & !1 == 0
 }
 
+/// The 0-or-1 value of which `v` is the negation, `xor c, 1`.
+fn negated(f: &Function, v: Value) -> Option<Value> {
+    match *f.inst(v) {
+        Inst::Bin(BinOp::Xor, c, one, _) if int_const(f, one) == Some(1) && is_bool(f, c) => Some(c),
+        _ => None,
+    }
+}
+
+/// The comparison that holds when the comparison `v` does not. Of floats,
+/// only an equality has one: neither `a < b` nor `a >= b` holds of a NaN.
+fn inverse(f: &Function, v: Value) -> Option<Inst> {
+    match *f.inst(v) {
+        Inst::Icmp(c, a, b) => Some(Inst::Icmp(c.invert(), a, b)),
+        Inst::Fcmp(ryvex_ir::FCond::Eq, a, b) => Some(Inst::Fcmp(ryvex_ir::FCond::Ne, a, b)),
+        Inst::Fcmp(ryvex_ir::FCond::Ne, a, b) => Some(Inst::Fcmp(ryvex_ir::FCond::Eq, a, b)),
+        _ => None,
+    }
+}
+
+/// A comparison of an extension with one of the same kind and type, or with
+/// a constant: that of what is extended. Zeros above make both operands
+/// positive, so that a comparison of signed numbers is one without signs;
+/// a constant that no extension gives decides the comparison.
+fn icmp_extended(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut ConstPool) -> Option<Simple> {
+    let ty = f.ty(a)?;
+    let Inst::Cast(kind @ (CastOp::Zext | CastOp::Sext), x) = *f.inst(a) else { return None };
+    let from = f.ty(x)?;
+    if ty == Type::Ptr || from == Type::Ptr {
+        return None;
+    }
+    let equality = matches!(c, ICond::Eq | ICond::Ne);
+    let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+    let unsigned = match c {
+        ICond::Slt => ICond::Ult,
+        ICond::Sle => ICond::Ule,
+        ICond::Sgt => ICond::Ugt,
+        ICond::Sge => ICond::Uge,
+        _ => c,
+    };
+    if let Inst::Cast(other, y) = *f.inst(b)
+        && other == kind
+        && f.ty(y) == Some(from)
+    {
+        let c = if kind == CastOp::Zext { unsigned } else { c };
+        return Some(Simple::Inst(Inst::Icmp(c, x, y)));
+    }
+    let k = int_const(f, b)? & ty.mask();
+    if kind == CastOp::Sext {
+        let small = k & from.mask();
+        let fits = ty.sext(k) == from.sext(small);
+        // Without signs, the extension keeps the order too.
+        return fits.then(|| {
+            let k = pool.int(f, from, small);
+            Simple::Inst(Inst::Icmp(c, x, k))
+        });
+    }
+    if signed && ty.sext(k) < 0 {
+        return Some(Simple::Const(matches!(c, ICond::Sgt | ICond::Sge) as u64));
+    }
+    if k > from.mask() {
+        let less = matches!(unsigned, ICond::Ult | ICond::Ule);
+        return Some(Simple::Const(if equality { c == ICond::Ne } else { less } as u64));
+    }
+    let k = pool.int(f, from, k);
+    Some(Simple::Inst(Inst::Icmp(unsigned, x, k)))
+}
+
 fn simplify_int_bin(
     f: &mut Function,
     op: BinOp,
@@ -695,6 +781,10 @@ fn simplify_int_bin(
     if op == Sub && ca == Some(0) {
         return Some(Simple::Inst(Inst::Unary(UnOp::Neg, b)));
     }
+    // `-1 - x` is `~x`.
+    if op == Sub && ty != Type::Ptr && ca == Some(mask) {
+        return Some(Simple::Inst(Inst::Unary(UnOp::Not, b)));
+    }
     None
 }
 
@@ -798,6 +888,17 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
         return Some(Simple::Inst(Inst::Icmp(c.swap(), b, a)));
     }
     let ty = f.ty(a)?;
+    // Without a sign, more than 0 is not 0.
+    match (c, cb) {
+        (ICond::Ugt, Some(0)) => return Some(Simple::Inst(Inst::Icmp(ICond::Ne, a, b))),
+        (ICond::Ule, Some(0)) => return Some(Simple::Inst(Inst::Icmp(ICond::Eq, a, b))),
+        (ICond::Uge | ICond::Ult, Some(1)) => {
+            let zero = pool.int(f, ty, 0);
+            let c = if c == ICond::Ult { ICond::Eq } else { ICond::Ne };
+            return Some(Simple::Inst(Inst::Icmp(c, a, zero)));
+        }
+        _ => {}
+    }
     match (c, cb) {
         (ICond::Ult, Some(0)) => return Some(Simple::Const(0)),
         (ICond::Uge, Some(0)) => return Some(Simple::Const(1)),
@@ -823,6 +924,26 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
             ICond::Eq | ICond::Ule => return Some(Simple::Inst(Inst::Icmp(inner.invert(), x, y))),
             _ => {}
         }
+    }
+    // Whether a 0-or-1 value is 1, or is not, and whether its negation is 0.
+    if let (ICond::Eq | ICond::Ne, Some(k @ (0 | 1))) = (c, cb)
+        && is_bool(f, a)
+    {
+        let set = (c == ICond::Eq) == (k == 1);
+        if let Some(x) = negated(f, a) {
+            let zero = pool.int(f, ty, 0);
+            return Some(Simple::Inst(Inst::Icmp(if set { ICond::Eq } else { ICond::Ne }, x, zero)));
+        }
+        if set && ty == Type::I8 {
+            return Some(Simple::Value(a));
+        }
+        if k == 1 {
+            let zero = pool.int(f, ty, 0);
+            return Some(Simple::Inst(Inst::Icmp(if set { ICond::Ne } else { ICond::Eq }, a, zero)));
+        }
+    }
+    if let Some(s) = icmp_extended(f, c, a, b, pool) {
+        return Some(s);
     }
     icmp_offsets(f, c, a, b, pool, uses)
 }

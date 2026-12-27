@@ -425,6 +425,110 @@ b2:
     assert!(t.contains("icmp sge v0, v1"), "{t}");
 }
 
+/// The function `f` of one parameter, as it was and folded, gives the same
+/// for each of `args`. Its text once folded.
+fn folded_as_before(text: &str, args: &[u64]) -> String {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let mut after = before.clone();
+    fold::run(&mut after.functions[0]);
+    verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    for &x in args {
+        let [a, b] = [&before, &after].map(|m| interp::run(m, "f", &[x], FUEL).unwrap().code);
+        assert_eq!(a, b, "of {x:#x}:\n{before}\n{after}");
+    }
+    after.functions[0].to_string()
+}
+
+#[test]
+fn fold_turns_the_negation_of_a_comparison_into_the_inverse_one() {
+    // !(a == 69), as C has it in an int, then `!` again, a branch on it
+    // and a choice.
+    let t = folded_as_before(
+        "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 69
+  v2:i8 = icmp eq v0, v1
+  v3:i8 = iconst 1
+  v4:i8 = xor v2, v3
+  v5:i64 = zext v4
+  v6:i64 = iconst 0
+  v7:i8 = icmp ne v5, v6
+  v8:i8 = xor v7, v3
+  v9:i64 = iconst 5
+  v10:i64 = iconst 6
+  v11:i64 = select v8, v9, v10
+  br v8, b1, b2
+b1:
+  v12:i64 = add v11, v9
+  ret v12
+b2:
+  ret v11
+}",
+        &[0, 69, 70],
+    );
+    assert!(!t.contains("xor"), "{t}");
+    // Of floats, `a < b` has no inverse: a NaN is neither below nor not.
+    let t = folded_as_before(
+        "export fn @f(i64) -> i8 {
+b0:
+  v0:i64 = param 0
+  v1:f64 = bitcast v0
+  v2:f64 = fconst 1.0
+  v3:i8 = fcmp olt v1, v2
+  v4:i8 = iconst 1
+  v5:i8 = xor v3, v4
+  v6:i8 = fcmp oeq v1, v2
+  v7:i8 = xor v6, v4
+  v8:i8 = add v5, v7
+  ret v8
+}",
+        &[0, 1f64.to_bits(), 2f64.to_bits(), f64::NAN.to_bits()],
+    );
+    assert!(t.contains("fcmp olt") && t.contains("fcmp une") && t.matches("xor").count() == 1, "{t}");
+}
+
+#[test]
+fn fold_compares_what_is_extended() {
+    let args = [0u64, 1, 2, 69, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff];
+    for cond in ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"] {
+        for ext in ["zext", "sext"] {
+            for k in [0i64, 1, 2, 69, 127, 128, 254, 255, 256, 1000, -1, -2, -128, -129, -1000, i32::MIN as i64] {
+                let text = format!(
+                    "export fn @f(i8) -> i8 {{\nb0:\n  v0:i8 = param 0\n  v1:i32 = {ext} v0\n  \
+                     v2:i32 = iconst {k}\n  v3:i8 = icmp {cond} v1, v2\n  ret v3\n}}"
+                );
+                let t = folded_as_before(&text, &args);
+                if ext == "zext" || (-128..128).contains(&k) {
+                    assert!(!t.contains(&format!("icmp {cond} v1")), "{ext} {k}: {t}");
+                }
+            }
+            // Both extended.
+            for other in ["zext", "sext"] {
+                let text = format!(
+                    "export fn @f(i8) -> i8 {{\nb0:\n  v0:i8 = param 0\n  v1:i8 = iconst 113\n  \
+                     v2:i8 = mul v0, v1\n  v3:i32 = {ext} v0\n  v4:i32 = {other} v2\n  \
+                     v5:i8 = icmp {cond} v3, v4\n  ret v5\n}}"
+                );
+                let t = folded_as_before(&text, &args);
+                assert_eq!(ext == other, t.contains("v0, v2\n"), "{t}");
+            }
+        }
+        // A value of 0 or 1.
+        for k in [0, 1, 2] {
+            for ty in ["i8", "i32"] {
+                let text = format!(
+                    "export fn @f(i32) -> i8 {{\nb0:\n  v0:i32 = param 0\n  v1:i32 = iconst 69\n  \
+                     v2:i8 = icmp ult v0, v1\n  v3:i8 = iconst 1\n  v4:i8 = xor v2, v3\n  \
+                     v5:{ty} = {}\n  v6:{ty} = iconst {k}\n  v7:i8 = icmp {cond} v5, v6\n  ret v7\n}}",
+                    if ty == "i8" { "or v4, v2" } else { "zext v4" }
+                );
+                folded_as_before(&text, &[0, 68, 69, 70, 0xffff_ffff]);
+            }
+        }
+    }
+}
+
 #[test]
 fn fold_looks_through_the_extensions_of_a_test() {
     // __builtin_expect((a > b) != 0, 0), in C: the comparison goes through
