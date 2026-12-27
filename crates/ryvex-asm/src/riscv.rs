@@ -2,7 +2,7 @@
 //! has (`rv64gc`), and the extensions that `.option arch` asks for. The
 //! vectors, and what this module does not know, are refused.
 
-mod compress;
+pub mod compress;
 mod insn;
 pub mod names;
 mod numbers;
@@ -151,9 +151,7 @@ pub fn relocation(field: Field, how: Option<&str>) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
     /// A statement in a function, or the assembly of a unit in another
-    /// language: that unit is not made for a processor with the short
-    /// instructions, so only the text may ask for them, and what is around
-    /// has counted its bytes.
+    /// language: what is around has counted its bytes.
     Inside,
     /// A whole file.
     File,
@@ -250,8 +248,12 @@ struct Made {
 impl Riscv {
     pub fn new(rv32: bool, place: Use) -> Riscv {
         let file = place == Use::File;
-        let now = State { set: names::closed(names::USUAL, rv32), short: file, loose: file, pic: true };
-        Riscv { rv32, place, now, saved: vec![], labels: 0, attributes: vec![], had_short: file }
+        // As the code of the unit it is in, or as the build says of a file.
+        let short = ryvex_codegen::cpu::compressed();
+        let set = names::usual(rv32);
+        let set = if short { set } else { names::without(set, names::C | names::ZCA) };
+        let now = State { set, short, loose: file, pic: true };
+        Riscv { rv32, place, now, saved: vec![], labels: 0, attributes: vec![], had_short: short }
     }
 
     fn has(&self, any_of: Set) -> bool {

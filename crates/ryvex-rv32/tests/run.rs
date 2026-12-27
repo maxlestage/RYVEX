@@ -3,7 +3,7 @@
 //! 32-bit pointers. Each program runs as written (-O0) and optimized for the
 //! target (-O2). The programs of `bench` run too.
 
-use ryvex_ir::{DataLayout, Module, interp, parse, verify};
+use ryvex_ir::{DataLayout, interp, parse, verify};
 use ryvex_opt::Level;
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -73,11 +73,15 @@ fn check(name: &str, text: &str) {
     let mut optimized = m.clone();
     ryvex_opt::optimize_for(&mut optimized, Level::O2, DataLayout::ILP32);
     verify::module(&optimized).unwrap_or_else(|e| panic!("{name} (-O2): {e}"));
-    let programs: [(&str, &Module); 2] = [("O0", &m), ("O2", &optimized)];
+    use ryvex_codegen::cpu::{Features, with};
+    // The last two without the instructions of 16 bits.
+    let (gc, g) = (Features::BASELINE, Features::NO_C);
+    let programs = [("O0", &m, gc), ("O2", &optimized, gc), ("O0-rv32g", &m, g), ("O2-rv32g", &optimized, g)];
     let exes: Vec<(&str, Vec<u8>)> = programs
         .iter()
-        .map(|(level, m)| {
-            (*level, ryvex_rv32::compile_executable(m).unwrap_or_else(|e| panic!("{name} -{level}: {e}")))
+        .map(|(level, m, cpu)| {
+            let exe = with(*cpu, || ryvex_rv32::compile_executable(m));
+            (*level, exe.unwrap_or_else(|e| panic!("{name} -{level}: {e}")))
         })
         .collect();
     let dir = TempDir::new(name);
@@ -103,6 +107,17 @@ fn check(name: &str, text: &str) {
             );
         }
     }
+}
+
+/// The instructions of a code without a table, of 16 or 32 bits.
+fn instructions(code: &[u8]) -> Vec<u32> {
+    let (mut out, mut at) = (vec![], 0);
+    while at < code.len() {
+        let len = if code[at] & 3 == 3 { 4 } else { 2 };
+        out.push(code[at..at + len].iter().rev().fold(0, |w, b| w << 8 | u32::from(*b)));
+        at += len;
+    }
+    out
 }
 
 /// `@print(i64)`: a signed integer in decimal and a new line.
@@ -876,8 +891,7 @@ b0:
     // `auipc t3` without a relocation: a jump of the longest form.
     let m = parse::module(&text).unwrap();
     let spin = ryvex_rv32::compile_function(m.function("spin").unwrap()).unwrap();
-    let auipc_t3 =
-        spin.code.chunks(4).filter(|w| u32::from_le_bytes((*w).try_into().unwrap()) & 0xfff == 0xe17).count();
+    let auipc_t3 = instructions(&spin.code).iter().filter(|w| *w & 0xfff == 0xe17).count();
     assert_eq!(auipc_t3 > 0, pair, "{name}");
     check(name, &text);
 }
@@ -889,6 +903,8 @@ fn branches_beyond_4_kib() {
 
 #[test]
 fn branches_beyond_1_mib() {
+    // In instructions of 32 bits, which take less of them to be that far.
+    let _cpu = ryvex_codegen::cpu::scoped(ryvex_codegen::cpu::Features::NO_C);
     far_branches("far1m", 100_000, true);
 }
 
@@ -902,7 +918,8 @@ fn object_file() {
     let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
     assert_eq!(&bytes[..6], b"\x7fELF\x01\x01");
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 243);
-    assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 4);
+    // With the instructions of 16 bits.
+    assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 5);
     assert_eq!(u16::from_le_bytes([bytes[40], bytes[41]]), 52);
     assert!(ryvex_codegen::elf::section(&bytes, ".rela.text").unwrap().is_some());
 }

@@ -28,6 +28,7 @@ mod riscv;
 mod source;
 mod x86;
 
+pub use riscv::Field as RiscvField;
 use ryvex_codegen::{Arch, CodeReloc};
 use source::{Source, Syntax};
 
@@ -65,6 +66,18 @@ impl Machine {
     pub fn word(self) -> u32 {
         if matches!(self, Machine::I686 | Machine::Riscv32) { 4 } else { 8 }
     }
+}
+
+/// The form of 16 bits of an instruction of RISC-V, if it has one, on a
+/// processor of Linux.
+pub fn riscv_short(word: u32, rv32: bool) -> Option<u16> {
+    let set = riscv::names::usual(rv32);
+    riscv::compress::forms(word, set, rv32).first().map(|f| f.1)
+}
+
+/// The form of 16 bits of a branch of RISC-V, for a distance to fill in.
+pub fn riscv_short_branch(word: u32) -> Option<u16> {
+    riscv::compress::branch(word, riscv::names::ZCA)
 }
 
 /// Whether `name` is a condition of the flags (`z` or `ae` on x86, `eq` or

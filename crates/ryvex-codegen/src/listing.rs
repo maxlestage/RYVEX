@@ -700,7 +700,10 @@ pub fn assembly(object: &[u8], title: &str) -> Result<String> {
     match machine {
         EM_ARM => out.push_str("\t.syntax unified\n"),
         // The listing gives every byte: no relaxation by the linker.
-        EM_RISCV => out.push_str("\t.option norelax\n"),
+        EM_RISCV => {
+            out.push_str("\t.option norelax\n");
+            out.push_str(if elf.flags & 1 != 0 { "\t.option rvc\n" } else { "\t.option norvc\n" });
+        }
         EM_PPC64 if elf.flags & 3 != 0 => {
             let _ = writeln!(out, "\t.abiversion {}", elf.flags & 3);
         }

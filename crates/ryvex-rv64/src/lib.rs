@@ -1,6 +1,10 @@
-//! The RISC-V 64 backend of RYVEX (RV64IMAFD, without compressed
-//! instructions): the LP64D calling convention, machine code written word by
-//! word, ELF objects and executables without any other tool.
+//! The RISC-V 64 backend of RYVEX (RV64GC): the LP64D calling convention,
+//! machine code written instruction by instruction, ELF objects and
+//! executables without any other tool.
+//!
+//! An instruction that has a form of 16 bits takes it, as clang writes the
+//! code of Linux, but for a processor without them (`-march=rv64g`,
+//! [`ryvex_codegen::cpu::compressed`]).
 //!
 //! A `switch` of many cases close to each other jumps through a table of
 //! distances after the code ([`ryvex_codegen::switches`]), without a
@@ -72,7 +76,7 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs { pointer: frame::pointer(&prepared.func) }, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs::of(&prepared.func), &mut lowered.code);
     let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     let frame =
         Frame::new(&prepared.func, "RISC-V 64", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, false)?;
@@ -191,8 +195,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     asm.word(enc_i(0x13, SP, 7, SP, -16)); // andi sp, sp, -16
     asm.addi(S0, ZERO, 0); // no caller frame
     let call_at = asm.code.len() as u32;
-    asm.word(enc_u(0x17, RA, 0)); // auipc ra, 0
-    asm.word(enc_i(0x67, RA, 0, RA, 0)); // jalr ra, 0(ra)
+    asm.far(RA, RA); // auipc ra, 0; jalr ra, 0(ra)
     if !main_returns {
         asm.addi(A0, ZERO, 0);
     }

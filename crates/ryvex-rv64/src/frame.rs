@@ -200,6 +200,7 @@ impl Asm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::cpu::Features;
 
     /// Where the frame of the caller is after the code so far: what each
     /// register holds, as a distance from the stack pointer of the entry,
@@ -280,10 +281,26 @@ mod tests {
         let f = ryvex_ir::parse::function(f).unwrap();
         let alloc = Allocation { written, spill_slots: 3 * (slots.len() as u32 / 2), spilled: 0, homes: None };
         let frame = Frame::new(&f, "RISC-V", slots, &[], outgoing, &alloc, rv32).unwrap();
-        let mut asm = if rv32 { Asm::rv32(0, vec![]) } else { Asm::new(0, vec![]) };
-        asm.prologue(&frame);
-        let body = asm.code.len();
-        asm.epilogue(&frame);
+        let both = |cpu: Features| {
+            ryvex_codegen::cpu::with(cpu, || {
+                let mut asm = if rv32 { Asm::rv32(0, vec![]) } else { Asm::new(0, vec![]) };
+                asm.prologue(&frame);
+                let body = asm.code.len();
+                asm.epilogue(&frame);
+                (asm, body)
+            })
+        };
+        let (asm, body) = both(Features::NO_C);
+        // The instructions of 16 bits: the same rules after each one.
+        let (short, short_body) = both(Features::BASELINE);
+        let mut places = vec![0];
+        while *places.last().unwrap() < short.code.len() {
+            let at = *places.last().unwrap();
+            places.push(at + if short.code[at] & 3 == 3 { 4 } else { 2 });
+        }
+        assert_eq!((places.len() - 1, places[body / 4]), (asm.code.len() / 4, short_body));
+        let moved: Vec<_> = asm.unwind.cfi.iter().map(|(at, rule)| (places[*at as usize / 4] as u32, rule)).collect();
+        assert_eq!(moved, short.unwind.cfi.iter().map(|(at, rule)| (*at, rule)).collect::<Vec<_>>());
         let entry = Machine { sp: Some(0), s0: None, at: 0, kept: !0, memory: Default::default() };
         let mut m = entry;
         let mut rules = asm.unwind.cfi.iter().peekable();

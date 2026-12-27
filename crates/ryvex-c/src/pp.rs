@@ -445,6 +445,18 @@ fn position_macros(target: Target, model: Model) -> &'static str {
     }
 }
 
+/// The macros of the instructions of 16 bits of RISC-V, where the code has
+/// them ([`ryvex_codegen::cpu::compressed`]).
+fn compressed_macros(s: &mut String, rv32: bool) {
+    if ryvex_codegen::cpu::compressed() {
+        s.push_str("#define __riscv_compressed 1\n#define __riscv_c 2000000\n");
+        s.push_str("#define __riscv_zca 1000000\n#define __riscv_zcd 1000000\n");
+        if rv32 {
+            s.push_str("#define __riscv_zcf 1000000\n");
+        }
+    }
+}
+
 /// The macros defined before any file, for a target, and on x86-64 and
 /// i686 for the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
@@ -1152,8 +1164,9 @@ pub fn predefined(target: Target) -> String {
                 s.push_str(&format!("#define {m} 1\n"));
             }
         }
-        Arch::Riscv32 => s.push_str(
-            "#define __riscv 1
+        Arch::Riscv32 => {
+            s.push_str(
+                "#define __riscv 1
 #define __riscv_xlen 32
 #define __riscv_flen 64
 #define __riscv_float_abi_double 1
@@ -1171,7 +1184,9 @@ pub fn predefined(target: Target) -> String {
 #define __riscv_d 2002000
 #define __riscv_zicsr 2000000
 ",
-        ),
+            );
+            compressed_macros(&mut s, true);
+        }
         // ARMv7-A in the A32 instruction set, with VFPv3-D16 and the
         // hard-float EABI, which the backend compiles for; Android passes
         // floats as soft float does (`armeabi-v7a`): no `__ARM_PCS_VFP`
@@ -1211,8 +1226,9 @@ pub fn predefined(target: Target) -> String {
             }
             s.push_str("#define __ARM_SIZEOF_MINIMAL_ENUM 4\n#define __ARM_SIZEOF_WCHAR_T 4\n");
         }
-        Arch::Riscv64 | Arch::Wasm32 => s.push_str(
-            "#define __riscv 1
+        Arch::Riscv64 | Arch::Wasm32 => {
+            s.push_str(
+                "#define __riscv 1
 #define __riscv_xlen 64
 #define __riscv_flen 64
 #define __riscv_float_abi_double 1
@@ -1230,7 +1246,9 @@ pub fn predefined(target: Target) -> String {
 #define __riscv_d 2002000
 #define __riscv_zicsr 2000000
 ",
-        ),
+            );
+            compressed_macros(&mut s, false);
+        }
         Arch::Loongarch64 => s.push_str(
             "#define __loongarch__ 1
 #define __loongarch64 1

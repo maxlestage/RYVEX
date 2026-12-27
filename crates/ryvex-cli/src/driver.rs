@@ -200,8 +200,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (nehalem, sandybridge, haswell, znver4...), or native: that of this
                    machine, read by cpuid; another CPU is the baseline. For i686: the
                    roundings and the multiplication-additions of floats, the macros and
-                   the functions below. No effect on the other architectures but AArch64
-                   and 32-bit ARM
+                   the functions below. No effect on the other architectures but AArch64,
+                   32-bit ARM and RISC-V
+  -march=rv64gc, -march=rv64g...
+                   RISC-V: with c, or without -march=, the code has instructions of 16
+                   bits (and __riscv_compressed is defined), as with clang; without c
+                   (rv64g, rv32imafd...), none. The other extensions change nothing. An
+                   architecture without the general set (g, or imafd) is refused
   -mfma, -mf16c, -maes, -mpclmul, -msha, -mbmi, -mbmi2, -mlzcnt, -mabm, -mmovbe, -mcrc32,
   -mrdrnd, -mrdseed, -madx, -mfsgsbase, -mxsave, -mno-...
                    x86-64 and i686: the same, for the functions of <xmmintrin.h>,
@@ -1363,7 +1368,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
 /// vectors lane by lane). For AArch64, `-march=armv8.2-a+crypto` or
 /// `-mcpu=cortex-a72` say which functions of `<arm_neon.h>` and
 /// `<arm_acle.h>` a program may use: the last `-march=`, which counts more
-/// than `-mcpu=`, as with clang. For the other architectures `-march=` is
+/// than `-mcpu=`, as with clang. For RISC-V, `-march=rv64g` says a processor
+/// without the instructions of 16 bits. For the other architectures `-march=` is
 /// accepted (32-bit ARM reads it for its version, [`arm_profile`]), and the
 /// extensions of x86 refused.
 fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> Result<Features, String> {
@@ -1379,6 +1385,10 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> R
     for a in options {
         match o.arch {
             Arch::X86_64 | Arch::I686 => cpu = cpu.option(a).expect("an option about the processor")?,
+            Arch::Riscv64 | Arch::Riscv32 if a.starts_with("-march=") => {
+                cpu = Features::march_riscv(&a["-march=".len()..], o.arch == Arch::Riscv64)
+                    .map_err(|e| format!("{a}: {e}"))?
+            }
             _ if a.starts_with("-march=") => {}
             arch => return Err(format!("{a}: an extension of x86-64, which {} does not have", arch.name())),
         }
@@ -1921,6 +1931,35 @@ mod tests {
         let i686 = parse(args(&["--target=i686-linux-gnu", "-march=pentium4", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
+    }
+
+    /// The instructions of 16 bits of RISC-V, there unless `-march=` names an
+    /// architecture without them; the macros of clang.
+    #[test]
+    fn the_architectures_of_riscv() {
+        use ryvex_codegen::cpu::Features;
+        for (bits, other) in [("64", "32"), ("32", "64")] {
+            let read = |march: Option<&str>| {
+                let mut a = vec![format!("--target=riscv{bits}-linux-gnu"), "-c".into(), "a.c".into()];
+                a.extend(march.map(|m| format!("-march={m}")));
+                parse(a).map(|l| {
+                    let text = ryvex_codegen::cpu::with(l.cpu, || ryvex_c::pp::predefined(l.opts.target()));
+                    let text =
+                        ["__riscv_compressed 1", "__riscv_c 2000000", "__riscv_zca 1000000", "__riscv_zcd 1000000"]
+                            .map(|m| text.contains(&format!("#define {m}\n")));
+                    (l.cpu, text)
+                })
+            };
+            for march in [None, Some(format!("rv{bits}gc")), Some(format!("rv{bits}imafdc_zba"))] {
+                assert_eq!(read(march.as_deref()), Ok((Features::BASELINE, [true; 4])), "{march:?}");
+            }
+            for march in [format!("rv{bits}g"), format!("rv{bits}imafd_zicsr")] {
+                assert_eq!(read(Some(&march)), Ok((Features::NO_C, [false; 4])), "{march}");
+            }
+            for march in [format!("rv{bits}imac"), format!("rv{other}gc")] {
+                assert!(read(Some(&march)).unwrap_err().contains(&march), "{march}");
+            }
+        }
     }
 
     /// The versions of 32-bit ARM as clang 21 reads their triples

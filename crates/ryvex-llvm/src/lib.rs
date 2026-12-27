@@ -286,10 +286,10 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 /// The extensions of the module ([`cpu_features`]) tell how its vectors of
 /// 32 bytes cross calls: in ymm registers with AVX.
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
-    let cpu = if matches!(target.arch, Arch::X86_64 | Arch::I686) {
-        cpu_features(module)
-    } else {
-        ryvex_codegen::cpu::Features::BASELINE
+    let cpu = match target.arch {
+        Arch::X86_64 | Arch::I686 => cpu_features(module),
+        Arch::Riscv64 | Arch::Riscv32 => riscv_features(module),
+        _ => ryvex_codegen::cpu::Features::BASELINE,
     };
     let mut t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
     if t.module.functions.iter().any(|f| f.cpu.is_some()) {
@@ -410,6 +410,15 @@ pub fn cpu_features(module: &llvm::Module) -> ryvex_codegen::cpu::Features {
     use ryvex_codegen::cpu::Features;
     let defined = module.functions.iter().filter(|f| !f.is_declaration());
     defined.map(|f| features_of(module, f)).reduce(Features::common).unwrap_or(Features::BASELINE)
+}
+
+/// What the code of RISC-V may use: the instructions of 16 bits, unless a
+/// function the module defines is for a processor without them.
+fn riscv_features(module: &llvm::Module) -> ryvex_codegen::cpu::Features {
+    use ryvex_codegen::cpu::Features;
+    let defined = module.functions.iter().filter(|f| !f.is_declaration());
+    let mut all = defined.map(|f| Features::of_llvm_riscv(f.string_attr(module, "target-features").unwrap_or("")));
+    all.find(|f| *f == Features::NO_C).unwrap_or(Features::BASELINE)
 }
 
 /// The extensions of x86-64 a function says it is made for.

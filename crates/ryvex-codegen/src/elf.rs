@@ -242,9 +242,10 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
     match arch {
         Arch::X86_64 => Ok((62, 0)),
         Arch::Aarch64 => Ok((183, 0)),
-        // Double-precision float ABI, no compressed instructions: LP64D
-        // for a file of class 64, ILP32D for one of class 32.
-        Arch::Riscv64 | Arch::Riscv32 => Ok((243, 0x4)),
+        // Double-precision float ABI: LP64D for a file of class 64, ILP32D
+        // for one of class 32; EF_RISCV_RVC, for the instructions of 16
+        // bits.
+        Arch::Riscv64 | Arch::Riscv32 => Ok((243, 0x4 | u32::from(crate::cpu::compressed()))),
         // The LP64D ABI, objects of version 1 (relocations without a stack machine).
         Arch::Loongarch64 => Ok((258, 0x43)),
         // The ELFv2 ABI, in both byte orders.

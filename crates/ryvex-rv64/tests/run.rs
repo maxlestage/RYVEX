@@ -32,7 +32,14 @@ fn have_qemu() -> bool {
     ok
 }
 
+/// The program, with the instructions of 16 bits and without.
 fn check(name: &str, text: &str) {
+    use ryvex_codegen::cpu::{Features, with};
+    check_code(name, text);
+    with(Features::NO_C, || check_code(&format!("{name}-rv64g"), text));
+}
+
+fn check_code(name: &str, text: &str) {
     let m = parse::module(text).unwrap_or_else(|e| panic!("{name}: {e}"));
     verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let want = interp::run(&m, "main", &[], 50_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -59,6 +66,17 @@ fn check(name: &str, text: &str) {
     };
     assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}: stdout");
     assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name}: exit status ({:?})", out.status);
+}
+
+/// The instructions of a code without a table, of 16 or 32 bits.
+fn instructions(code: &[u8]) -> Vec<u32> {
+    let (mut out, mut at) = (vec![], 0);
+    while at < code.len() {
+        let len = if code[at] & 3 == 3 { 4 } else { 2 };
+        out.push(code[at..at + len].iter().rev().fold(0, |w, b| w << 8 | u32::from(*b)));
+        at += len;
+    }
+    out
 }
 
 /// `@print(i64)`: a signed integer in decimal and a new line.
@@ -833,8 +851,7 @@ b0:
     // `auipc t3` without a relocation: a jump of the longest form.
     let m = parse::module(&text).unwrap();
     let spin = ryvex_rv64::compile_function(m.function("spin").unwrap()).unwrap();
-    let auipc_t3 =
-        spin.code.chunks(4).filter(|w| u32::from_le_bytes((*w).try_into().unwrap()) & 0xfff == 0xe17).count();
+    let auipc_t3 = instructions(&spin.code).iter().filter(|w| *w & 0xfff == 0xe17).count();
     assert_eq!(auipc_t3 > 0, pair, "{name}");
     check(name, &text);
 }
@@ -846,6 +863,8 @@ fn branches_beyond_4_kib() {
 
 #[test]
 fn branches_beyond_1_mib() {
+    // In instructions of 32 bits, which take less of them to be that far.
+    let _cpu = ryvex_codegen::cpu::scoped(ryvex_codegen::cpu::Features::NO_C);
     far_branches("far1m", 280_000, true);
 }
 
@@ -855,13 +874,13 @@ fn jump_forms_grow_as_needed() {
     let mut text = String::from("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 0\n");
     text.push_str("  v2:i8 = icmp eq v0, v1\n  br v2, b1, b2\nb1:\n");
     let mut last = 0;
-    for i in 0..1500 {
+    for i in 0..2500 {
         writeln!(text, "  v{}:i64 = add {}, v0", i + 3, if i == 0 { "v0".into() } else { format!("v{}", i + 2) })
             .unwrap();
         last = i + 3;
     }
     writeln!(text, "  ret v{last}\nb2:").unwrap();
-    for i in 0..1500 {
+    for i in 0..2500 {
         writeln!(
             text,
             "  v{}:i64 = sub {}, v0",
@@ -870,12 +889,12 @@ fn jump_forms_grow_as_needed() {
         )
         .unwrap();
     }
-    writeln!(text, "  ret v{}\n}}", last + 1500).unwrap();
+    writeln!(text, "  ret v{}\n}}", last + 2500).unwrap();
     let f = parse::function(&text).unwrap();
     let c = ryvex_rv64::compile_function(&f).unwrap();
     // A conditional branch over one of the two blocks: an inverted branch
     // over a `jal`.
-    let words: Vec<u32> = c.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let words = instructions(&c.code);
     let jals = words.iter().filter(|&&w| w & 0x7f == 0x6f).count();
     assert!(jals >= 1, "no jal");
     // Nothing needs `auipc` + `jalr`.
@@ -891,7 +910,13 @@ fn object_file() {
     let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
     assert_eq!(&bytes[..4], b"\x7fELF");
     assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 243);
-    assert_eq!(u32::from_le_bytes(bytes[48..52].try_into().unwrap()), 4);
+    // With the instructions of 16 bits, or without.
+    assert_eq!(u32::from_le_bytes(bytes[48..52].try_into().unwrap()), 5);
+    let whole = ryvex_codegen::cpu::with(ryvex_codegen::cpu::Features::NO_C, || {
+        ryvex_codegen::elf::write_object(&ryvex_rv64::Rv64.compile(&m).unwrap()).unwrap()
+    });
+    assert_eq!(u32::from_le_bytes(whole[48..52].try_into().unwrap()), 4);
+    assert!(whole.len() > bytes.len());
 }
 
 /// Division by zero and `min / -1` stop the program, as the IR says.

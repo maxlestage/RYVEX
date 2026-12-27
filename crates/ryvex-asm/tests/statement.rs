@@ -7,6 +7,7 @@ use ryvex_asm::assign::{Clobber, Pool, Reg, clobber};
 use ryvex_asm::statement::{Statement, Target, prepare};
 use ryvex_asm::template::{Operand, dialect, expand};
 use ryvex_asm::{assemble, constraints};
+use ryvex_codegen::cpu::{Features, with};
 use ryvex_ir::{AsmClass, AsmConstant, AsmPlace, Inst, parse, verify};
 
 /// Four registers of each kind, so that the tests run out of them.
@@ -111,12 +112,20 @@ fn operands_of_risc_v() {
         same(
             m,
             "asm volatile \".insn r 0x33, 0, 0, x%N0, x%N1, x0\" [in \"a0\" v1, in \"x17\" v2]",
-            "add a0, a7, zero",
+            ".option norvc\nadd a0, a7, zero",
         );
         same(m, "asm volatile \"la t2, %0; call %1\" [in constant v5, in constant v5]", "la t2, word; call word");
         same(m, "v7:f64 = asm \"fneg.d %0, %1\" [out f64 x, in x v6]", "fneg.d ft0, ft0");
-        // One of 16 bits is followed by one that does nothing.
-        same(m, "v7:i32 = asm \"c.li %0, 3\" [out i32 q]", ".option rvc\nc.li a0, 3\nc.nop");
+        // In a function of instructions of 16 bits, and in one of 32, where
+        // one of 16 is followed by one that does nothing.
+        same(m, "v7:i32 = asm \"add %0, %0, 3\" [out i32 q]", "c.addi a0, 3");
+        same(m, "v7:i32 = asm \"c.li %0, 3\" [out i32 q]", "c.li a0, 3");
+        with(Features::NO_C, || {
+            let whole = ".option rvc\nli a0, 3\nc.nop";
+            same(m, "v7:i32 = asm \".option rvc; c.li %0, 3\" [out i32 q]", whole);
+            same(m, "v7:i32 = asm \"add %0, %0, 3\" [out i32 q]", ".option norvc\naddi a0, a0, 3");
+            refused(m, "asm volatile \"c.nop\" []", "zca");
+        });
         refused(m, "asm volatile \"nop\" [in \"zero\" v1]", "zero");
         refused(m, "v7:i32 = asm \"nop\" [out i32 \"x8\"]", "s0");
         refused(m, "asm volatile \"nop\" [] clobber [\"tp\"]", "tp");

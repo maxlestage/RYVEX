@@ -1,7 +1,6 @@
-//! The RISC-V 32 backend of RYVEX (RV32IMAFD, without compressed
-//! instructions): the ILP32D calling convention, machine code written word
-//! by word, ELF32 objects and static Linux executables without any other
-//! tool.
+//! The RISC-V 32 backend of RYVEX (RV32GC, or RV32G): the ILP32D calling
+//! convention, machine code written instruction by instruction, ELF32
+//! objects and static Linux executables without any other tool.
 //!
 //! # What it shares with RISC-V 64
 //!
@@ -78,7 +77,7 @@ use ryvex_codegen::regalloc;
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
-use ryvex_rv64::frame::{self, Frame};
+use ryvex_rv64::frame::Frame;
 use ryvex_rv64::inst::*;
 use ryvex_rv64::regs::Regs;
 
@@ -140,7 +139,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs { pointer: frame::pointer(&prepared.func) }, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs::of(&prepared.func), &mut lowered.code);
     let skipped = repeat_heads(&mut lowered.code.blocks);
     let frame =
         Frame::new(&prepared.func, "RISC-V 32", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, true)?;
@@ -273,8 +272,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     asm.word(enc_i(0x13, SP, 7, SP, -16)); // andi sp, sp, -16
     asm.addi(S0, ZERO, 0); // no caller frame
     let call_at = asm.code.len() as u32;
-    asm.word(enc_u(0x17, RA, 0)); // auipc ra, 0
-    asm.word(enc_i(0x67, RA, 0, RA, 0)); // jalr ra, 0(ra)
+    asm.far(RA, RA); // auipc ra, 0; jalr ra, 0(ra)
     if !main_returns {
         asm.addi(A0, ZERO, 0);
     }
@@ -321,6 +319,7 @@ mod tests {
     /// constants by `lui` and `addi`, shifts of 5 bits.
     #[test]
     fn instructions_of_32_bits() {
+        let _cpu = ryvex_codegen::cpu::scoped(ryvex_codegen::cpu::Features::NO_C);
         let mut asm = Asm::rv32(0, vec![]);
         asm.load_w(Width::X, A0, SP, 0); // lw a0, 0(sp)
         asm.store_w(Width::X, RA, SP, 8); // sw ra, 8(sp)

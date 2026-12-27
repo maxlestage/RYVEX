@@ -25,6 +25,9 @@
 //! The code of AArch64 is that of ARMv8.0; what its programs may use beyond
 //! by name is in [`mod@aarch64`].
 //!
+//! The code of RISC-V is for the processors of Linux, which have the
+//! instructions of 16 bits, or for those without ([`mod@riscv`]).
+//!
 //! What a processor has is per thread ([`with`], [`scoped`]), as the layout
 //! of the code ([`crate::layout`]) and its position ([`crate::pic`]) are;
 //! [`Features::key`] is part of the key of the code kept by an incremental
@@ -32,11 +35,14 @@
 //! of before.
 
 mod aarch64;
+mod riscv;
 
+pub use riscv::compressed;
 use std::cell::Cell;
 
 /// Extensions of x86-64 beyond SSE2; those of AArch64 beyond ARMv8.0 are
-/// other bits (see [`mod@aarch64`]).
+/// other bits (see [`mod@aarch64`]), and what a processor of RISC-V may lack
+/// the last one ([`Features::NO_C`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Features(u64);
 
@@ -413,13 +419,15 @@ impl Features {
     }
 
     /// Their names, separated by commas (`sse3,ssse3,sse4.1`; `+crc,+aes`
-    /// for those of AArch64); `baseline` for none.
+    /// for those of AArch64, `no-c` for what one of RISC-V lacks);
+    /// `baseline` for none.
     pub fn names(self) -> String {
         if self == Features::BASELINE {
             return "baseline".into();
         }
         let x86 = KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
-        x86.chain(self.names_aarch64()).collect::<Vec<_>>().join(",")
+        let riscv = self.has(Features::NO_C).then(|| "no-c".to_string());
+        x86.chain(self.names_aarch64()).chain(riscv).collect::<Vec<_>>().join(",")
     }
 
     /// The extensions a list of [`Features::names`] gives (`baseline`, or
@@ -431,6 +439,7 @@ impl Features {
         s.split(',').try_fold(Features::BASELINE, |f, name| {
             Some(f.and(match name.strip_prefix('+') {
                 Some(name) => Features::named_aarch64(name)?,
+                None if name == "no-c" => Features::NO_C,
                 None => Features::named(name)?,
             }))
         })

@@ -325,9 +325,9 @@ impl Statement {
         let known =
             |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
         let mut code = assemble_with(self.machine, self.intel, &text, base, &known)?;
-        // What follows is written with instructions of 32 bits, at their
-        // places: a short one that does nothing after those of 16 bits.
-        if self.machine.is_riscv() && code.bytes.len() % 4 == 2 {
+        // Where what follows is written with instructions of 32 bits, at
+        // their places: a short one that does nothing after those of 16.
+        if self.machine.is_riscv() && code.bytes.len() % 4 == 2 && !ryvex_codegen::cpu::compressed() {
             code.bytes.extend([1, 0]);
         }
         Ok(code)

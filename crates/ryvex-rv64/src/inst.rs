@@ -1,4 +1,4 @@
-//! RISC-V 64 machine instructions (RV64IMAFD, without compressed forms), and
+//! RISC-V machine instructions (RV64IMAFD, and their forms of 16 bits), and
 //! their encoding.
 //!
 //! The RISC-V 32 backend (`ryvex-rv32`) writes its code with the same
@@ -12,6 +12,7 @@
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
 
 use crate::frame::Frame;
+use ryvex_asm::RiscvField as Field;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg};
 use ryvex_codegen::switches::{End, Tables};
@@ -757,6 +758,16 @@ pub fn enc_j(rd: u8, off: i32) -> u32 {
         | (((o >> 20) & 1) << 31)
 }
 
+/// The bits of the distance of a jump, which it reaches.
+fn distance(field: Field, distance: i64) -> u32 {
+    field.bits(distance).expect("a jump that reaches") as u32
+}
+
+/// `c.j`.
+fn short_jump(off: i64) -> u16 {
+    0xa001 | distance(Field::ShortJump, off) as u16
+}
+
 /// An instruction of the OP-FP major opcode.
 fn enc_fp(funct5: u32, double: bool, rd: u8, rs1: u8, rs2: u8, rm: u32) -> u32 {
     enc_r(0x53, rd, rm, rs1, rs2, (funct5 << 2) | double as u32)
@@ -833,12 +844,18 @@ struct Fixup {
     kind: FixKind,
     target: usize,
     site: usize,
+    /// It is a branch, or the jump an inverted branch goes over.
+    branch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixKind {
+    /// `c.beqz` or `c.bnez`, ±256 bytes.
+    ShortB,
     /// A conditional branch, ±4 KiB.
     B,
+    /// `c.j`, ±2 KiB.
+    ShortJ,
     /// `jal`, ±1 MiB.
     J,
     /// `auipc` + `jalr`, ±2 GiB.
@@ -847,18 +864,42 @@ enum FixKind {
     Table,
 }
 
+impl FixKind {
+    /// Whether it reaches a target this far.
+    fn reaches(self, distance: i64) -> bool {
+        let half = match self {
+            FixKind::ShortB => 1 << 8,
+            FixKind::B => 1 << 12,
+            FixKind::ShortJ => 1 << 11,
+            FixKind::J => 1 << 20,
+            // `auipc` and an offset of 12 bits.
+            FixKind::Pair | FixKind::Table => (1 << 31) - (1 << 11),
+        };
+        (-half..half).contains(&distance)
+    }
+}
+
+/// The forms of a jump between blocks, from the shortest: `c.j`, `jal`,
+/// `auipc` and `jalr`.
+const JUMPS: [(FixKind, u32); 3] = [(FixKind::ShortJ, 2), (FixKind::J, 4), (FixKind::Pair, 8)];
+
 /// Machine code being written, with the jumps to fix once blocks are placed.
 ///
-/// Jumps between blocks start in their shortest form: a branch alone, a
-/// `jal` alone. When one does not reach, [`Asm::finish`] says which, and the
-/// function is written again with longer forms for those: an inverted branch
-/// over a `jal`, then over `auipc` + `jalr`.
+/// Jumps between blocks start in their shortest form: `c.beqz` or a branch
+/// alone, `c.j` or `jal`. When some do not reach, [`Asm::finish`] says which,
+/// and the function is written again with longer forms for those: an inverted
+/// branch over a `jal`, then over `auipc` + `jalr`.
+///
+/// The instructions have 16 bits where they can ([`Asm::compressed`]): an
+/// instruction that a relocation or a jump to place fills in later is
+/// written whole ([`Asm::whole`]).
 pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
     fixups: Vec<Fixup>,
-    /// The form of each jump between blocks, in the order they are written.
+    /// The form of each jump between blocks, in the order they are written:
+    /// 0 for one of 16 bits, 1 for one instruction of 32.
     forms: Vec<u8>,
     site: usize,
     /// The tables of jumps, written after the code.
@@ -867,14 +908,21 @@ pub struct Asm {
     /// index of their landing block in place of a landing pad) and the
     /// rules, in DWARF numbers (those of the registers here).
     pub unwind: Unwind,
-    /// The alignment of the function: 4, or what its inline assembly asks.
+    /// The alignment of the function: that of its instructions, 4 for its
+    /// tables of jumps, or what its inline assembly asks.
     pub align: u32,
+    /// The instructions of 16 bits are written (the extension C), those that
+    /// do what one of 32 bits does.
+    pub compressed: bool,
     /// Code for RISC-V 32: registers and constants of 32 bits.
     pub xlen32: bool,
 }
 
 impl Asm {
+    /// For the processor the code of this thread is for
+    /// ([`ryvex_codegen::cpu::compressed`]).
     pub fn new(blocks: usize, forms: Vec<u8>) -> Asm {
+        let compressed = ryvex_codegen::cpu::compressed();
         Asm {
             code: vec![],
             relocs: vec![],
@@ -884,7 +932,8 @@ impl Asm {
             site: 0,
             tables: Tables::default(),
             unwind: Unwind::default(),
-            align: 4,
+            align: if compressed { 2 } else { 4 },
+            compressed,
             xlen32: false,
         }
     }
@@ -904,8 +953,33 @@ impl Asm {
         self.unwind.cfi.push((self.code.len() as u32, rule))
     }
 
+    /// An instruction, in 16 bits if it has such a form.
     pub fn word(&mut self, w: u32) {
+        match ryvex_asm::riscv_short(w, self.xlen32).filter(|_| self.compressed) {
+            Some(short) => self.half(short),
+            None => self.whole(w),
+        }
+    }
+
+    /// An instruction in 32 bits, one to fill in later.
+    fn whole(&mut self, w: u32) {
         self.code.extend_from_slice(&w.to_le_bytes())
+    }
+
+    fn half(&mut self, w: u16) {
+        self.code.extend_from_slice(&w.to_le_bytes())
+    }
+
+    /// An instruction that is none: the program stops.
+    fn trap(&mut self) {
+        if self.compressed { self.half(0) } else { self.whole(UNIMP) }
+    }
+
+    /// `auipc ra` and `jalr ra`, or the same with a register that a jump
+    /// overwrites: a relocation gives them their distance.
+    pub fn far(&mut self, link: u8, through: u8) {
+        self.whole(enc_u(0x17, through, 0));
+        self.whole(enc_i(0x67, link, 0, through, 0));
     }
 
     fn patch(&mut self, at: usize, w: u32) {
@@ -1048,63 +1122,89 @@ impl Asm {
         }
     }
 
-    fn next_form(&mut self) -> (u8, usize) {
+    /// The form of the next jump, `shortest` at least, and its number.
+    fn next_form(&mut self, shortest: u8) -> (u8, usize) {
         let site = self.site;
         self.site += 1;
         if self.forms.len() <= site {
             self.forms.push(0);
         }
+        self.forms[site] = self.forms[site].max(shortest);
         (self.forms[site], site)
     }
 
-    fn far_jump(&mut self, target: usize, site: usize) {
-        self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::Pair, target, site });
-        self.word(enc_u(0x17, AT, 0));
-        self.word(enc_i(0x67, ZERO, 0, AT, 0));
+    fn fix(&mut self, kind: FixKind, target: usize, site: usize, branch: bool) {
+        self.fixups.push(Fixup { at: self.code.len(), kind, target, site, branch });
+    }
+
+    /// A jump of the form `form` of [`JUMPS`], maybe that of a branch.
+    fn jump_of(&mut self, form: u8, target: usize, site: usize, branch: bool) {
+        let kind = JUMPS[form as usize].0;
+        self.fix(kind, target, site, branch);
+        match kind {
+            FixKind::ShortJ => self.half(short_jump(0)),
+            FixKind::J => self.whole(enc_j(ZERO, 0)),
+            _ => self.far(ZERO, AT),
+        }
     }
 
     fn jump_to(&mut self, target: usize) {
-        let (form, site) = self.next_form();
-        if form == 0 {
-            self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::J, target, site });
-            self.word(enc_j(ZERO, 0));
-        } else {
-            self.far_jump(target, site)
-        }
+        let (form, site) = self.next_form(if self.compressed { 0 } else { 1 });
+        self.jump_of(form, target, site, false);
     }
 
+    /// The form of 16 bits of a branch of distance 0, if it has one.
+    fn short_branch(&self, w: u32) -> Option<u16> {
+        ryvex_asm::riscv_short_branch(w).filter(|_| self.compressed)
+    }
+
+    /// A branch: alone, or inverted, over the jump of its form.
     fn branch_to(&mut self, cond: Cond, a: u8, b: u8, target: usize) {
-        let (form, site) = self.next_form();
-        match form {
-            0 => {
-                self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::B, target, site });
-                self.word(enc_b(cond as u32, a, b, 0));
+        let w = enc_b(cond as u32, a, b, 0);
+        let short = self.short_branch(w);
+        let (form, site) = self.next_form(if short.is_some() { 0 } else { 1 });
+        match (form, short) {
+            (0, Some(short)) => {
+                self.fix(FixKind::ShortB, target, site, true);
+                self.half(short);
             }
-            1 => {
-                self.word(enc_b(cond.invert() as u32, a, b, 8));
-                self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::J, target, site });
-                self.word(enc_j(ZERO, 0));
+            (0 | 1, _) => {
+                self.fix(FixKind::B, target, site, true);
+                self.whole(w);
             }
             _ => {
-                self.word(enc_b(cond.invert() as u32, a, b, 12));
-                self.far_jump(target, site)
+                let over = self.branch_fwd(cond.invert(), a, b);
+                self.jump_of(form - 1, target, site, true);
+                self.here_whole(over);
             }
         }
     }
 
-    /// A forward branch inside a pseudo-instruction: gives where to patch it.
+    /// A forward branch inside a pseudo-instruction: gives where it is, for
+    /// [`Asm::here`].
     fn branch_fwd(&mut self, cond: Cond, a: u8, b: u8) -> usize {
-        self.word(enc_b(cond as u32, a, b, 0));
+        self.whole(enc_b(cond as u32, a, b, 0));
         self.code.len() - 4
     }
 
-    /// The target of a forward branch is here.
+    /// The target of a forward branch is here: over instructions that
+    /// nothing fills in later, which come nearer when the branch is short.
     fn here(&mut self, at: usize) {
         let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
-        let off = (self.code.len() - at) as i32;
-        let f3 = (w >> 12) & 7;
-        let (rs1, rs2) = (((w >> 15) & 31) as u8, ((w >> 20) & 31) as u8);
-        self.patch(at, enc_b(f3, rs1, rs2, off));
+        let far = (self.code.len() - at - 2) as i64;
+        match self.short_branch(w) {
+            Some(short) if FixKind::ShortB.reaches(far) => {
+                let short = short | distance(Field::ShortBranch, far) as u16;
+                self.code.splice(at..at + 4, short.to_le_bytes());
+            }
+            _ => self.here_whole(at),
+        }
+    }
+
+    /// As [`Asm::here`], the branch in 32 bits.
+    fn here_whole(&mut self, at: usize) {
+        let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
+        self.patch(at, w | distance(Field::Branch, (self.code.len() - at) as i64));
     }
 
     /// The zero-extension of the low `bits` of `rd`.
@@ -1182,8 +1282,8 @@ impl Asm {
                     symbol: sym.clone(),
                     addend: at as i64,
                 });
-                self.word(enc_u(0x17, r(dst), 0));
-                self.addi(r(dst), r(dst), 0);
+                self.whole(enc_u(0x17, r(dst), 0));
+                self.whole(enc_i(0x13, r(dst), 0, r(dst), 0));
             }
             Inst::LoadGot { dst, sym } => {
                 let at = self.code.len() as u32;
@@ -1194,20 +1294,20 @@ impl Asm {
                     symbol: sym.clone(),
                     addend: at as i64,
                 });
-                self.word(enc_u(0x17, r(dst), 0));
-                self.load_w(Width::X, r(dst), r(dst), 0);
+                self.whole(enc_u(0x17, r(dst), 0));
+                let load = if self.xlen32 { LoadOp::Lw } else { LoadOp::Ld };
+                self.whole(enc_i(0x03, r(dst), load as u32, r(dst), 0));
             }
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::RvCall, symbol: sym.clone(), addend: 0 });
-                self.word(enc_u(0x17, RA, 0));
-                self.word(enc_i(0x67, RA, 0, RA, 0));
+                self.far(RA, RA);
                 self.unwind.calls.push(CallSite { start: at, end: at + 8, pad: None });
             }
             Inst::CallReg { target, .. } => {
                 let at = self.code.len() as u32;
                 self.word(enc_i(0x67, RA, 0, r(target), 0));
-                self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+                self.unwind.calls.push(CallSite { start: at, end: self.code.len() as u32, pad: None });
             }
             Inst::Landing => {}
             Inst::UnwindTo { block } => {
@@ -1239,12 +1339,13 @@ impl Asm {
                 // the jump, after the entry it brought.
                 self.alu_imm(ImmOp::Slli, AT, r(index), 2);
                 self.tables.jump(*table, targets, None);
-                self.fixups.push(Fixup { at: self.code.len(), kind: FixKind::Table, target: *table, site: 0 });
-                self.word(enc_u(0x17, AT2, 0));
+                self.align = self.align.max(4);
+                self.fix(FixKind::Table, *table, 0, false);
+                self.whole(enc_u(0x17, AT2, 0));
                 self.alu(AluOp::Add, AT, AT, AT2);
-                self.word(enc_i(0x03, AT, 2, AT, 0));
+                self.whole(enc_i(0x03, AT, 2, AT, 0));
                 self.alu(AluOp::Add, AT, AT, AT2);
-                self.word(enc_i(0x67, ZERO, 0, AT, 0));
+                self.whole(enc_i(0x67, ZERO, 0, AT, 0));
             }
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
@@ -1253,19 +1354,21 @@ impl Asm {
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
             Inst::Ret { .. } => self.epilogue(frame),
-            Inst::Trap => self.word(UNIMP),
+            Inst::Trap => self.trap(),
             Inst::Div { op, word, dst, a, b, min } => {
                 let (a, b) = (r(a), r(b));
                 // Division by zero.
-                self.word(enc_b(Cond::Ne as u32, b, ZERO, 8));
-                self.word(UNIMP);
+                let not_zero = self.branch_fwd(Cond::Ne, b, ZERO);
+                self.trap();
+                self.here(not_zero);
                 // The overflow of `min / -1`.
                 if let Some(min) = min {
                     self.addi(AT, b, 1);
                     let not_minus_one = self.branch_fwd(Cond::Ne, AT, ZERO);
                     self.li(AT, *min);
-                    self.word(enc_b(Cond::Ne as u32, a, AT, 8));
-                    self.word(UNIMP);
+                    let not_min = self.branch_fwd(Cond::Ne, a, AT);
+                    self.trap();
+                    self.here(not_min);
                     self.here(not_minus_one);
                 }
                 self.word(enc_r(if *word { 0x3b } else { 0x33 }, r(dst), *op as u32, a, b, 1));
@@ -1318,10 +1421,17 @@ impl Asm {
             Inst::FToI { double, signed, bits, dst, src } => self.f_to_i(*double, *signed, *bits, r(dst), r(src)),
             Inst::FSelect { dst, cond, a, b } => {
                 let (d, a, b) = (r(dst), r(a), r(b));
-                self.word(enc_b(Cond::Eq as u32, r(cond), ZERO, 12));
-                self.word(enc_fp(4, true, d, a, a, 0));
-                self.word(enc_j(ZERO, 8));
-                self.word(enc_fp(4, true, d, b, b, 0));
+                // The one of the two whose register it does not have is
+                // copied last, where it is the one chosen.
+                if d != a && d != b {
+                    self.word(enc_fp(4, true, d, a, a, 0));
+                }
+                if a != b {
+                    let (keep, other) = if d == b { (Cond::Eq, a) } else { (Cond::Ne, b) };
+                    let end = self.branch_fwd(keep, r(cond), ZERO);
+                    self.word(enc_fp(4, true, d, other, other, 0));
+                    self.here(end);
+                }
             }
         }
     }
@@ -1345,12 +1455,14 @@ impl Asm {
         if bits < 32 {
             let max = if signed { (1i64 << (bits - 1)) - 1 } else { (1i64 << bits) - 1 };
             self.li(AT2, max);
-            self.word(enc_b(if signed { Cond::Lt } else { Cond::Ltu } as u32, dst, AT2, 8));
+            let below = self.branch_fwd(if signed { Cond::Lt } else { Cond::Ltu }, dst, AT2);
             self.mv(dst, AT2);
+            self.here(below);
             if signed {
                 self.li(AT2, -(1i64 << (bits - 1)));
-                self.word(enc_b(Cond::Ge as u32, dst, AT2, 8));
+                let above = self.branch_fwd(Cond::Ge, dst, AT2);
                 self.mv(dst, AT2);
+                self.here(above);
                 self.zext(dst, bits);
             }
         }
@@ -1358,74 +1470,115 @@ impl Asm {
         self.alu(AluOp::And, dst, dst, AT);
     }
 
-    /// Places the jumps between blocks. When one does not reach its block,
+    /// Places the jumps between blocks. When some do not reach their block,
     /// gives the forms to write the function again with.
     pub fn finish(&mut self) -> Result<(), Vec<u8>> {
+        if self.lengthen() {
+            return Err(std::mem::take(&mut self.forms));
+        }
         let tables = self.tables.places(self.code.len());
-        let rel = |asm: &Asm, f: &Fixup| {
-            (if f.kind == FixKind::Table { tables[&f.target] } else { asm.block_at[f.target] }) as i64 - f.at as i64
-        };
-        let mut grow = vec![];
-        for f in &self.fixups {
-            let rel = rel(self, f);
-            let ok = match f.kind {
-                FixKind::B => (-4096..4096).contains(&rel),
-                FixKind::J => (-(1 << 20)..(1 << 20)).contains(&rel),
-                FixKind::Pair => i32::try_from(rel).is_ok(),
-                FixKind::Table => {
-                    assert!(i32::try_from(rel).is_ok(), "a function of more than 2 GiB");
-                    true
-                }
-            };
-            if !ok {
-                grow.push(f.site);
-            }
-        }
-        if !grow.is_empty() {
-            let mut forms = std::mem::take(&mut self.forms);
-            for s in grow {
-                forms[s] += 1;
-            }
-            return Err(forms);
-        }
         for i in 0..self.fixups.len() {
-            let f = &self.fixups[i];
-            let (at, kind) = (f.at, f.kind);
-            let rel = rel(self, f);
-            let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
+            let Fixup { at, kind, target, .. } = self.fixups[i];
+            let to = if kind == FixKind::Table { tables[&target] } else { self.block_at[target] };
+            let rel = to as i64 - at as i64;
+            assert!(kind.reaches(rel), "a function of more than 2 GiB");
+            let (hi, lo) = hi_lo(rel);
+            let bits = |field| distance(field, rel);
             match kind {
-                FixKind::B => {
-                    let (f3, rs1, rs2) = ((w >> 12) & 7, ((w >> 15) & 31) as u8, ((w >> 20) & 31) as u8);
-                    self.patch(at, enc_b(f3, rs1, rs2, rel as i32))
+                FixKind::ShortB | FixKind::ShortJ => {
+                    let field = if kind == FixKind::ShortB { Field::ShortBranch } else { Field::ShortJump };
+                    self.code[at] |= bits(field) as u8;
+                    self.code[at + 1] |= (bits(field) >> 8) as u8;
                 }
-                FixKind::J => self.patch(at, enc_j(ZERO, rel as i32)),
+                FixKind::B => self.fill(at, bits(Field::Branch)),
+                FixKind::J => self.fill(at, bits(Field::Jump)),
                 FixKind::Pair => {
-                    let (hi, lo) = hi_lo(rel);
-                    self.patch(at, enc_u(0x17, AT, hi));
-                    self.patch(at + 4, enc_i(0x67, ZERO, 0, AT, lo));
+                    self.fill(at, enc_u(0, 0, hi));
+                    self.fill(at + 4, enc_i(0, 0, 0, 0, lo));
                 }
                 FixKind::Table => {
-                    let (hi, lo) = hi_lo(rel);
-                    self.patch(at, enc_u(0x17, AT2, hi));
-                    self.patch(at + 8, enc_i(0x03, AT, 2, AT, lo));
-                    self.patch(at + 16, enc_i(0x67, ZERO, 0, AT, lo));
+                    // Each `add` between them has a form of 16 bits.
+                    let add = if self.compressed { 2 } else { 4 };
+                    self.fill(at, enc_u(0, 0, hi));
+                    self.fill(at + 4 + add, enc_i(0, 0, 0, 0, lo));
+                    self.fill(at + 8 + 2 * add, enc_i(0, 0, 0, 0, lo));
                 }
             }
         }
         self.tables.write(&mut self.code, &self.block_at, ByteOrder::Little);
         Ok(())
     }
+
+    /// Puts bits in an instruction that has zeros there.
+    fn fill(&mut self, at: usize, bits: u32) {
+        let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
+        self.patch(at, w | bits);
+    }
+
+    /// Chooses longer forms for the jumps that do not reach their block, and
+    /// for those that would not once these are longer. Whether there are
+    /// some.
+    fn lengthen(&mut self) -> bool {
+        // The jumps, in the order of the code: how many are before the
+        // target of each.
+        let jumps: Vec<&Fixup> = self.fixups.iter().filter(|f| f.kind != FixKind::Table).collect();
+        let before: Vec<usize> =
+            jumps.iter().map(|f| jumps.partition_point(|g| g.at < self.block_at[f.target])).collect();
+        // The bytes a branch, or a jump, takes in a form.
+        let size = |branch: bool, form: u8| match (branch, form) {
+            (true, 0) => 2,
+            (true, 1) => 4,
+            // The inverted branch, of 32 bits.
+            (true, _) => 4 + JUMPS[form as usize - 1].1 as i64,
+            (false, _) => JUMPS[form as usize].1 as i64,
+        };
+        let kind = |branch: bool, form: u8| match (branch, form) {
+            (true, 0) => FixKind::ShortB,
+            (true, 1) => FixKind::B,
+            (true, _) => JUMPS[form as usize - 1].0,
+            (false, _) => JUMPS[form as usize].0,
+        };
+        // The bytes of the inverted branch, before the jump.
+        let over = |branch: bool, form: u8| if branch && form > 1 { 4 } else { 0 };
+        let mut forms = self.forms.clone();
+        // The bytes added by the jumps before each one, then by them all.
+        let mut added = vec![0i64; jumps.len() + 1];
+        loop {
+            let mut longer = false;
+            for (i, f) in jumps.iter().enumerate() {
+                let (branch, form) = (f.branch, forms[f.site]);
+                let at = f.at as i64 - over(branch, self.forms[f.site]) + over(branch, form);
+                let rel = self.block_at[f.target] as i64 + added[before[i]] - at - added[i];
+                if !kind(branch, form).reaches(rel) {
+                    forms[f.site] += 1;
+                    longer = true;
+                }
+            }
+            if !longer {
+                break;
+            }
+            for (i, f) in jumps.iter().enumerate() {
+                let more = size(f.branch, forms[f.site]) - size(f.branch, self.forms[f.site]);
+                added[i + 1] = added[i] + more;
+            }
+        }
+        let some = forms != self.forms;
+        self.forms = forms;
+        some
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::cpu::Features;
 
     /// The operations that round do it as `frm` says; the conversions that
     /// are always exact have the mode an assembler writes for them, and
     /// those to integers the one C asks.
     #[test]
     fn rounding_modes() {
+        let _cpu = ryvex_codegen::cpu::scoped(Features::NO_C);
         let frame = Frame {
             slot_offsets: vec![],
             slot_places: vec![],
@@ -1522,6 +1675,7 @@ mod tests {
 
     #[test]
     fn constants_of_every_size() {
+        let _cpu = ryvex_codegen::cpu::scoped(Features::NO_C);
         let mut values = vec![0i64, 1, -1, 2047, -2048, 2048, -2049, 0x7fff_f800, 0x7fff_ffff, -0x8000_0000];
         values.extend([0x8000_0000, 0xffff_ffff, 0x1234_5678_9abc_def0, i64::MIN, i64::MAX, 0x0000_7fff_ffff_f800]);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -1544,6 +1698,7 @@ mod tests {
     /// blocks from it, as llvm-mc encodes its instructions.
     #[test]
     fn tables_of_jumps() {
+        let _cpu = ryvex_codegen::cpu::scoped(Features::NO_C);
         let frame = Frame {
             slot_offsets: vec![],
             slot_places: vec![],
@@ -1577,5 +1732,137 @@ mod tests {
         let far = run(0x300);
         assert_eq!(far[..6], [0x0025_1e13, 0x0000_1e97, 0x01de_0e33, 0xc14e_2e03, 0x01de_0e33, 0xc14e_0067]);
         assert_eq!(far[774..], [-0xc18i32 as u32, -0xc00i32 as u32, -0xc18i32 as u32]);
+    }
+
+    /// The same in instructions of 16 bits: the table is at a multiple of 4
+    /// from the start of a function so aligned.
+    #[test]
+    fn tables_of_jumps_after_short_instructions() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            home: 0,
+            pointer: false,
+            dynamic: false,
+        };
+        let mut a = Asm::new(2, vec![]);
+        a.emit(&Inst::TableJump { index: Reg::phys(10), table: 0, targets: [0, 1, 0].into() }, &frame, None);
+        a.block_at[1] = a.code.len();
+        a.word(0x0000_0013);
+        a.finish().unwrap();
+        // slli t3, a0, 2; auipc t4, 0; c.add t3, t4; lw t3, 20(t3);
+        // c.add t3, t4; jr 20(t3); c.nop
+        let code = [
+            0x0025_1e13u32.to_le_bytes().to_vec(),
+            0x0000_0e97u32.to_le_bytes().to_vec(),
+            0x9e76u16.to_le_bytes().to_vec(),
+            0x014e_2e03u32.to_le_bytes().to_vec(),
+            0x9e76u16.to_le_bytes().to_vec(),
+            0x014e_0067u32.to_le_bytes().to_vec(),
+            0x0001u16.to_le_bytes().to_vec(),
+        ];
+        let mut code = code.concat();
+        assert_eq!(a.code[..code.len()], code);
+        code.resize(24, 0);
+        let entries = [-24i32, -4, -24].map(i32::to_le_bytes).concat();
+        assert_eq!((a.code[24..].to_vec(), a.align), (entries, 4));
+    }
+
+    /// Where the jump at `at` goes, and the length of the instruction (or
+    /// the two of a far one).
+    fn target(code: &[u8], at: usize) -> (i64, usize) {
+        let half = u16::from_le_bytes([code[at], code[at + 1]]);
+        let bit = |from: u32, to: u32| i64::from(half >> from & 1) << to;
+        if half & 3 != 3 {
+            let off = match half >> 13 {
+                5 => {
+                    let off = bit(12, 11) + bit(11, 4) + bit(10, 9) + bit(9, 8) + bit(8, 10) + bit(7, 6) + bit(6, 7);
+                    (off + bit(5, 3) + bit(4, 2) + bit(3, 1) + bit(2, 5)) << 52 >> 52
+                }
+                6 | 7 => {
+                    let off = bit(12, 8) + bit(11, 4) + bit(10, 3) + bit(6, 7) + bit(5, 6);
+                    (off + bit(4, 2) + bit(3, 1) + bit(2, 5)) << 55 >> 55
+                }
+                _ => panic!("{half:#x}"),
+            };
+            return (at as i64 + off, 2);
+        }
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let w = word(at);
+        match w & 0x7f {
+            0x63 => (at as i64 + i64::from(b_offset(w)), 4),
+            0x6f => (at as i64 + i64::from(j_offset(w)), 4),
+            0x17 => {
+                assert_eq!(word(at + 4) & 0xf_ffff, u32::from(AT) << 15 | 0x67);
+                let hi = i64::from((w & 0xffff_f000) as i32);
+                (at as i64 + hi + i64::from(word(at + 4) as i32 >> 20), 8)
+            }
+            _ => panic!("{w:#x}"),
+        }
+    }
+
+    /// A jump and branches of each kind over every distance where a form
+    /// ends, forward and back: each goes where it should, in the shortest
+    /// form that does.
+    #[test]
+    fn jumps_reach_in_their_shortest_form() {
+        for (compressed, cpu) in [(true, Features::BASELINE), (false, Features::NO_C)] {
+            let _cpu = ryvex_codegen::cpu::scoped(cpu);
+            let limits = [1 << 8, 1 << 11, 1 << 12, 1 << 20];
+            for between in limits.iter().flat_map(|l| [-12, -10, -8, -6, -4, -2, 0, 2].map(|d| (l + d) as usize)) {
+                // Which: 0 is a jump, 1 `bnez a0`, 2 `bltu t0, a0`.
+                for (which, back) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+                    let mut forms = vec![];
+                    let asm = loop {
+                        let mut a = Asm::new(2, forms);
+                        a.code.resize(if back { between } else { 0 }, 0x13);
+                        a.block_at[1] = 0;
+                        match which {
+                            0 => a.jump_to(1),
+                            1 => a.branch_to(Cond::Ne, A0, ZERO, 1),
+                            _ => a.branch_to(Cond::Ltu, T0, A0, 1),
+                        }
+                        if !back {
+                            a.code.resize(a.code.len() + between, 0x13);
+                            a.block_at[1] = a.code.len();
+                        }
+                        match a.finish() {
+                            Ok(()) => break a,
+                            Err(longer) => forms = longer,
+                        }
+                    };
+                    let mut at = if back { between } else { 0 };
+                    let (mut to, mut len) = target(&asm.code, at);
+                    let end = if back { asm.code.len() } else { asm.code.len() - between };
+                    if at + len != end {
+                        // The inverted branch, over the jump.
+                        assert_eq!(to, end as i64);
+                        at += len;
+                        (to, len) = target(&asm.code, at);
+                        assert_eq!(at + len, end);
+                    }
+                    assert_eq!(to, asm.block_at[1] as i64, "{which} {back} {between}");
+                    // The bytes of the shortest form, by the distance there
+                    // would be.
+                    let far = |size: usize| if back { -(between as i64) } else { (between + size) as i64 };
+                    let fits = |size: usize, reach: i64| (-reach..reach).contains(&far(size));
+                    let size = match which {
+                        0 if compressed && fits(2, 1 << 11) => 2,
+                        0 if fits(4, 1 << 20) => 4,
+                        0 => 8,
+                        1 if compressed && fits(2, 1 << 8) => 2,
+                        _ if fits(4, 1 << 12) => 4,
+                        _ if if back { between + 4 <= 1 << 20 } else { fits(4, 1 << 20) } => 8,
+                        _ => 12,
+                    };
+                    let start = if back { between } else { 0 };
+                    assert_eq!(end - start, size, "{which} {back} {between}");
+                }
+            }
+        }
     }
 }

@@ -225,7 +225,9 @@ Options of build:
                    --help says: x86-64, x86-64-v2, x86-64-v3, haswell..., native), in
                    every function; without them, those each function of LLVM IR allows
                    (\"target-cpu\" and \"target-features\", as clang -msse4.1, -march= or
-                   the attribute target write them), else the baseline (SSE2)
+                   the attribute target write them), else the baseline (SSE2). RISC-V:
+                   -march=rv64g, rv32g: no instructions of 16 bits; without -march=, as
+                   the functions of LLVM IR say, else with them
   -mstackrealign, -mno-stackrealign
                    i686: every function aligns the stack to 16 bytes itself (as ryvex cc
                    --help says), or not; without them, as LLVM IR asks (the attribute
@@ -532,10 +534,18 @@ fn wasm_program_options(object: bool, arch: ryvex_codegen::Arch, os: ryvex_codeg
 
 /// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
 /// for, in their order (see [`ryvex_codegen::cpu::Features::option`]):
-/// for x86-64 and i686 only.
+/// for x86-64 and i686 only, but `-march=` of RISC-V
+/// ([`ryvex_codegen::cpu::Features::march_riscv`]).
 fn cpu_of(options: &[String], arch: ryvex_codegen::Arch) -> Result<ryvex_codegen::cpu::Features, String> {
     let mut cpu = ryvex_codegen::cpu::Features::BASELINE;
     for a in options {
+        if let (Some(name), ryvex_codegen::Arch::Riscv64 | ryvex_codegen::Arch::Riscv32) =
+            (a.strip_prefix("-march="), arch)
+        {
+            let wide = arch == ryvex_codegen::Arch::Riscv64;
+            cpu = ryvex_codegen::cpu::Features::march_riscv(name, wide).map_err(|e| format!("{a}: {e}"))?;
+            continue;
+        }
         if !matches!(arch, ryvex_codegen::Arch::X86_64 | ryvex_codegen::Arch::I686) {
             return Err(format!("{a}: the processors of x86, not of {}", arch.name()));
         }

@@ -95,12 +95,15 @@ fn c_on_riscv_alone() {
             eprintln!("skipped: no {qemu}");
             continue;
         }
-        for level in ["-O0", "-O1", "-O2"] {
+        // With the instructions of 16 bits around the statements, and
+        // without.
+        let march = ["gc", "g"].map(|set| format!("-march=rv{bits}{set}"));
+        for (level, march) in ["-O0", "-O1", "-O2"].iter().flat_map(|l| march.iter().map(move |m| (l, m))) {
             let file = source("riscv.c");
-            let (done, said) = ryvex(&dir, &["cc", "--target", &target, "-DALONE", level, &file, "-o", "p"]);
+            let (done, said) = ryvex(&dir, &["cc", "--target", &target, march, "-DALONE", level, &file, "-o", "p"]);
             assert!(done, "{target}: {said}");
             let out = tool(&dir, Command::new(&qemu).arg("./p"));
-            assert_eq!(out.trim(), "0 bad", "{target} {level}");
+            assert_eq!(out.trim(), "0 bad", "{target} {level} {march}");
         }
     }
 }

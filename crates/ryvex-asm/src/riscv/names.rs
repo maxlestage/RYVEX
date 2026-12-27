@@ -332,6 +332,12 @@ const GROUPS: [(&str, Set); 5] = [
 /// What a processor of the default target of Linux has.
 pub const USUAL: Set = M | A | F | D | C | ZICSR | ZIFENCEI;
 
+/// [`USUAL`] with all that it brings.
+pub fn usual(rv32: bool) -> Set {
+    static SETS: std::sync::OnceLock<[Set; 2]> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| [closed(USUAL, false), closed(USUAL, true)])[usize::from(rv32)]
+}
+
 /// The set with all that it brings.
 pub fn closed(mut set: Set, rv32: bool) -> Set {
     loop {
