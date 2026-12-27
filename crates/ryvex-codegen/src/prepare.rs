@@ -76,6 +76,9 @@ impl Prepared {
             share_phi_edges(&mut func, &latch);
         }
         split_phi_edges(&mut func, &latch);
+        if share {
+            split_exits(&mut func);
+        }
         let mut latch = latch;
         latch.resize(func.blocks.len(), None);
         let cfg = Cfg::new(&func);
@@ -940,6 +943,51 @@ pub fn split_phi_edges(f: &mut Function, latch: &[Option<Block>]) {
     }
 }
 
+/// Splits the edges out of a loop from a block with several successors to a
+/// block that others than the loop go to: the allocator has a place there
+/// for what it gives back on that way alone
+/// ([`crate::regalloc`], a register borrowed around the loop). A block left
+/// empty is passed over once the code is laid out
+/// ([`crate::layout::skip_jumps`]). The ways of a call that may unwind stay:
+/// an exception goes to the block that starts with the landing pad itself.
+fn split_exits(f: &mut Function) {
+    let cfg = Cfg::new(f);
+    let dom = DomTree::new(&cfg);
+    let mut inside = vec![false; f.blocks.len()];
+    let mut cut: Vec<(Block, Block)> = vec![];
+    for l in ryvex_ir::analysis::loops(&cfg, &dom) {
+        l.blocks.iter().for_each(|b| inside[b.index()] = true);
+        for &b in &l.blocks {
+            if cfg.succs[b.index()].len() < 2 || matches!(f.block(b).term, Term::Invoke(..)) {
+                continue;
+            }
+            for &s in &cfg.succs[b.index()] {
+                if !inside[s.index()]
+                    && !cut.contains(&(b, s))
+                    && cfg.preds[s.index()].iter().any(|u| !inside[u.index()])
+                {
+                    cut.push((b, s));
+                }
+            }
+        }
+        l.blocks.iter().for_each(|b| inside[b.index()] = false);
+    }
+    for (b, s) in cut {
+        // The way back to the head of another loop, whose copies are made
+        // before the branch, has phis: it stays.
+        if f.block(s).insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::Phi(_))) {
+            continue;
+        }
+        let mid = f.add_block();
+        f.block_mut(mid).term = Term::Jump(s);
+        f.block_mut(b).term.map_successors(|t| {
+            if *t == s {
+                *t = mid
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1016,77 @@ b2:
 "
         ))
         .expect("the function parses")
+    }
+
+    /// A loop left for a block that another way goes to: a block of its own
+    /// on the way out, for the targets with a vectorizer.
+    #[test]
+    fn the_way_out_of_a_loop_has_its_block() {
+        let f = parse::function(
+            "fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 1
+  v3:i8 = icmp slt v0, v1
+  br v3, b1, b3
+b1:
+  v4:i64 = phi [b0: v0], [b2: v6]
+  v5:i8 = icmp eq v4, v1
+  br v5, b3, b2
+b2:
+  v6:i64 = add v4, v2
+  v7:i8 = icmp slt v6, v0
+  br v7, b1, b4
+b3:
+  ret v0
+b4:
+  ret v1
+}
+",
+        )
+        .expect("the function parses");
+        let shared = Prepared::of(&f, None, u64::MAX, true);
+        let Term::Br(_, out, _) = shared.func.block(Block(1)).term else { panic!("a branch") };
+        assert_ne!(out, Block(3));
+        assert_eq!(shared.func.block(out).term.successors(), [Block(3)]);
+        // One that the loop alone goes to is its own.
+        let Term::Br(_, _, end) = shared.func.block(Block(2)).term else { panic!("a branch") };
+        assert_eq!(end, Block(4));
+        let plain = Prepared::of(&f, None, u64::MAX, false);
+        assert_eq!(plain.func.block(Block(1)).term.successors(), [Block(3), Block(2)]);
+    }
+
+    /// A call of a loop and one before it that unwind to the same block: an
+    /// exception goes to that block itself, which starts with the landing
+    /// pad, not to one that jumps to it.
+    #[test]
+    fn a_landing_block_stays_the_one_of_its_calls() {
+        let f = parse::function(
+            "fn @f() personality @p {
+b0:
+  call @g()
+  invoke b1, b3
+b1:
+  call @g()
+  invoke b2, b3
+b2:
+  v0:i8 = call @h()
+  br v0, b1, b4
+b3:
+  v1:ptr = landingpad cleanup
+  resume v1
+b4:
+  ret
+}
+",
+        )
+        .expect("the function parses");
+        let p = Prepared::of(&f, None, u64::MAX, true);
+        for b in [0, 1] {
+            let Term::Invoke(_, to) = p.func.block(Block(b)).term else { panic!("a call that may unwind") };
+            assert_eq!(to, Block(3));
+        }
     }
 
     /// Two tests before a loop that both leave for the same block with the
