@@ -204,7 +204,7 @@ Options of build:
                    shared library, for an executable of any position, or for a fixed
                    address (as ryvex cc --help says); without them, as LLVM IR says (its
                    flags \"PIC Level\" and \"PIE Level\", as clang -fPIC and -fPIE
-                   write them), else for a fixed address
+                   write them), else for a fixed address (MIPS64: always of position)
   -shared, -pie, -no-pie
                    Linux: link a shared library, an executable of any position or one of
                    a fixed address with the system C compiler (-fPIC and -fPIE implied)
@@ -948,8 +948,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         _ if !os.elf() || !(object || system_link) => Model::Static,
         (Model::Pic, _) | (_, Output::Shared) => Model::Pic,
         (Model::Pie, _) | (_, Output::Pie) => Model::Pie,
-        // As ryvex cc compiles for the C library of MIPS64.
-        _ if system_link && matches!(arch, ryvex_codegen::Arch::Mips64 | ryvex_codegen::Arch::Mips64el) => Model::Pie,
+        // All that another linker than RYVEX's binds, as ryvex cc has it.
+        _ if crate::cc::mips_n64(target) => Model::Pie,
         _ => Model::Static,
     };
     let position = ryvex_codegen::pic::Position {

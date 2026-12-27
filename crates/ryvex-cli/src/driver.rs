@@ -90,7 +90,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    s390x): what another module may define is reached through the
                    GOT, calls through the PLT, no relocation of text
   -fPIE, -fpie     position-independent code for an executable of position (-pie)
-  -fno-pic, -fno-PIE...   code of a fixed address (the default)
+  -fno-pic, -fno-PIE...   code of a fixed address (the default; without effect on
+                   MIPS64, whose n64 ABI has position-independent code only, as with
+                   clang)
   -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)
                    unless __attribute__((visibility(\"default\"))) says otherwise
                    (the other attributes of symbols are followed too: weak, weakref,

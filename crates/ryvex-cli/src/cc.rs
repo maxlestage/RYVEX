@@ -750,6 +750,10 @@ fn unit_files(pre: &ryvex_c::Preprocessed) -> Vec<(String, PathBuf)> {
 /// position-independent code for every architecture of Linux; elsewhere
 /// (macOS, Windows) `-fPIC` and `-fPIE` stay without effect, and a link
 /// that needs them is refused.
+///
+/// The code of MIPS64 is position-independent whatever the command says
+/// (see [`mips_n64`]), but in the executables RYVEX links alone
+/// ([`unit_model`]).
 fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Model, String> {
     use ryvex_codegen::pic::Model;
     let needed = match (line.stage, line.output) {
@@ -764,7 +768,7 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
     };
     // Android loads executables of position only: its code is always
     // position-independent, as clang makes it there (-fPIE by default).
-    if target.is_android() && model == Model::Static {
+    if (target.is_android() || mips_n64(target)) && model == Model::Static {
         return Ok(Model::Pie);
     }
     if target.os.elf() && target.arch != Arch::Wasm32 {
@@ -780,11 +784,22 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
     Ok(Model::Static)
 }
 
+/// Whether the target has the n64 ABI of MIPS, whose code is always
+/// position-independent, as GCC and clang make it (clang says that it
+/// ignores `-fno-pic`): a function finds the global offset table from its
+/// own address, which its caller leaves in `$t9`, and the linkers do not
+/// bind code of a fixed address to it surely. ld.lld gives a function of a
+/// shared library that a `jal` and a read of the table both name (`printf`,
+/// called by an object of RYVEX and one of clang) an entry of the PLT, and
+/// leaves that of the table at 0 with no relocation: the other object would
+/// jump to 0.
+pub(crate) fn mips_n64(target: Target) -> bool {
+    target.os.elf() && matches!(target.arch, Arch::Mips64 | Arch::Mips64el)
+}
+
 /// The model of the code of one C file: that of the command, but for an
-/// executable of MIPS64 that RYVEX links with the C library of the target
-/// (`with_libc`), whose code is position-independent, as GCC and clang make
-/// the code of n64 by default: the linkers bind the calls of code of fixed
-/// address to the functions of a shared library less surely there.
+/// executable of MIPS64 that RYVEX links alone, without the C library of the
+/// target (`with_libc`), which has no global offset table.
 fn unit_model(
     model: ryvex_codegen::pic::Model,
     target: Target,
@@ -792,9 +807,9 @@ fn unit_model(
     with_libc: bool,
 ) -> ryvex_codegen::pic::Model {
     use ryvex_codegen::pic::Model;
-    let mips = matches!(target.arch, Arch::Mips64 | Arch::Mips64el);
-    if mips && model == Model::Static && line.stage == Stage::Link && with_libc && crate::crosslink::applies(target) {
-        Model::Pie
+    let alone = line.stage == Stage::Link && !(with_libc && crate::crosslink::applies(target));
+    if mips_n64(target) && line.model == Model::Static && line.output == driver::Output::Executable && alone {
+        Model::Static
     } else {
         model
     }

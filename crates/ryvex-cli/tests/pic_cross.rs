@@ -511,7 +511,7 @@ fn shared_libraries_in(
     assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
     assert_eq!(cross.run(&dir, "plain", &[]), (Some(0), "12 zero\n".to_string()), "{} plain", m.triple);
     // The same from an object made before the link, whose code is of a fixed
-    // address on every target: it calls the functions of the libraries
+    // address on every target but MIPS64: it calls the functions of the libraries
     // through the PLT, each bound when it is first called.
     for level in ["-O0", "-O2"] {
         cross.ryvex(&dir, &[level, "-c", "plain.c", "-o", "plain.o"]);
@@ -520,9 +520,54 @@ fn shared_libraries_in(
         let got = cross.run(&dir, "plain", &[]);
         assert_eq!(got, (Some(0), "12 zero\n".to_string()), "{} plain object {level}", m.triple);
     }
+    objects_of_both(&cross, &dir);
     symbols_of_a_library(&cross, &dir);
     eprintln!("{}: shared libraries and programs of position run with {} {name}", m.triple, cross.clang);
 }
+
+/// Objects of RYVEX and of clang in one program of a fixed address, each
+/// compiled without a word of position: each calls the other, both read the
+/// data of the other and call the C library, by name and by address. The
+/// code of n64 is of position whatever is said, and the program may be too.
+fn objects_of_both(cross: &Cross, dir: &TempDir) {
+    dir.write("theirs.c", THEIRS);
+    dir.write("ours.c", OURS);
+    let n64 = cross.m.triple.starts_with("mips64");
+    let mut links = vec!["-no-pie"];
+    links.extend(n64.then_some("-pie"));
+    for level in ["-O0", "-O2"] {
+        // The other way round too: `main` by clang.
+        for (ryvex, clang) in [("ours", "theirs"), ("theirs", "ours")] {
+            let options: &[&str] = if n64 { &["-fexceptions"] } else { &["-fno-pic", "-fexceptions"] };
+            cross.clang(dir, &[options, &["-O2", "-c", &format!("{clang}.c"), "-o", "clang.o"]].concat());
+            for option in ["-fno-pic", "-fexceptions"] {
+                cross.ryvex(dir, &[level, option, "-c", &format!("{ryvex}.c"), "-o", "ryvex.o"]);
+                for link in &links {
+                    cross.clang(dir, &[link, "ryvex.o", "clang.o", "-o", "both"]);
+                    let got = cross.run(dir, "both", &[]);
+                    let what = format!("{} {ryvex}.c by ryvex {level} {option}, {link}", cross.m.triple);
+                    assert_eq!(got, (Some(0), "theirs 5\nours 15\n20 7\n".to_string()), "{what}");
+                }
+            }
+        }
+    }
+}
+
+const OURS: &str = r#"#include <stdio.h>
+extern int shared;
+int theirs(int);
+int own = 7;
+int (*const print)(const char *, ...) = printf;
+int ours(int x) { print("ours %d\n", x * 3); return x * 3 + shared; }
+int main(void) { int n = theirs(5); printf("%d %d\n", n, own); return fflush(stdout); }
+"#;
+
+const THEIRS: &str = r#"#include <stdio.h>
+extern int own;
+int ours(int);
+int shared = 4;
+int theirs(int x) { printf("theirs %d\n", x); return ours(x) + own / 7; }
+"#;
 
 /// The symbols of a library and of its program, `symbols_shared.c`: the
 /// library by RYVEX at -O0 and -O2 with a program of clang, one of clang
