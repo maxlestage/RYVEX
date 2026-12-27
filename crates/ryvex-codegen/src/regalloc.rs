@@ -1314,7 +1314,11 @@ fn allocate_by<R: RegInfo>(
             // and a write less.
             let changed = mem.iter().position(|m| m.1 == Access::UseDef);
             if let Some((k, there)) = changed.into_iter().chain(0..mem.len()).find_map(|k| match home[mem[k].0] {
-                Home::Slot(at) => Some((k, info.in_slot(&inst, Reg::virt(mem[k].0 as u32), at)?)),
+                // Not a vector, whose parts are at other addresses than the
+                // one of its slot in the frame.
+                Home::Slot(at) if code.classes[mem[k].0].slots() == 1 => {
+                    Some((k, info.in_slot(&inst, Reg::virt(mem[k].0 as u32), at)?))
+                }
                 _ => None,
             }) {
                 inst = there;
@@ -3996,6 +4000,23 @@ mod tests {
         let want = run(&c, &path, true);
         allocate(&Toy, &mut c);
         assert_eq!(run(&c, &path, false), want, "{c:?}");
+    }
+
+    /// An operation is done in the slot of a value that takes one slot, not
+    /// in those of a vector, of which it would read another part.
+    #[test]
+    fn nothing_is_done_in_the_slots_of_a_vector() {
+        let v = Reg::virt;
+        let mut insts: Vec<T> = (0..8).map(|i| T::Def(v(i))).collect();
+        insts.extend((0..8).flat_map(|i| [T::Add(v(i), v((i + 3) % 8)), T::Use(v(i))]));
+        let there = |class: Class| {
+            let mut c = code(insts.clone(), 8);
+            c.classes.fill(class);
+            allocate(&InSlots, &mut c);
+            c.blocks[0].insts.iter().filter(|i| matches!(i, T::AddSlot(..) | T::SlotAdd(..))).count()
+        };
+        assert!(there(Class::Int) > 0);
+        assert_eq!((there(Class::Vector), there(Class::Wide)), (0, 0));
     }
 
     /// Eight values carried around a loop, each read at its place: a web
