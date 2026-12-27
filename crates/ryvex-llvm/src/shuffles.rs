@@ -95,11 +95,19 @@ fn by_pattern(lane: Lane, picks: &[Pick], alone: bool, x86: bool) -> Option<[u8;
         };
         (0..n).all(same).then(|| std::array::from_fn(|i| if i < n { of(i) as u8 } else { 0 }))
     };
-    // The operands as they are, then the lanes of the low halves in turn,
-    // and those of the high halves.
+    // The operands as they are; on AArch64 one lane, which is not taken for
+    // the first ones of two operands; then the lanes of the low halves in
+    // turn, and those of the high halves.
     for x in [0, n] {
         if let Some(p) = fits(&|i| x + i) {
             return Some(p);
+        }
+    }
+    if !x86 {
+        for k in 0..2 * n {
+            if let Some(p) = fits(&|_| k) {
+                return Some(p);
+            }
         }
     }
     for from in [0, n / 2] {
@@ -110,12 +118,7 @@ fn by_pattern(lane: Lane, picks: &[Pick], alone: bool, x86: bool) -> Option<[u8;
         }
     }
     if !x86 {
-        // One lane; every other lane; the lanes from one on.
-        for k in 0..2 * n {
-            if let Some(p) = fits(&|_| k) {
-                return Some(p);
-            }
-        }
+        // Every other lane; the lanes from one on.
         for odd in [0, 1] {
             for (x, y) in [(0, n), (n, 0)] {
                 if let Some(p) = fits(&|i| 2 * i % n + odd + if i < n / 2 { x } else { y }) {

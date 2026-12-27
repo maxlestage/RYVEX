@@ -403,3 +403,22 @@ define i64 @__ryvex_atomic_cas_4(ptr %p, i64 %was, i64 %new) {
         assert_eq!(value(&format!("{}{alone}", text.replace("i1 C", &format!("i1 {c}")))), 1);
     }
 }
+
+/// One number in both lanes is `dup` on AArch64, not a table of the lanes.
+#[test]
+fn one_lane_everywhere_is_taken_as_such() {
+    let text = "define void @f(ptr %p, double %a) {
+  %i = insertelement <2 x double> poison, double %a, i64 0
+  %s = shufflevector <2 x double> %i, <2 x double> poison, <2 x i32> zeroinitializer
+  store <2 x double> %s, ptr %p, align 8
+  ret void
+}
+";
+    let f = function(text, Arch::Aarch64);
+    let one = |(_, i): (Value, &Inst)| match i {
+        Inst::VShuffle(_, _, k) => k[0] == k[1],
+        Inst::VSplat(_) => true,
+        _ => false,
+    };
+    assert!(insts(&f).any(one), "{f}");
+}
