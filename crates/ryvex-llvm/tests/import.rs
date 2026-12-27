@@ -2983,3 +2983,26 @@ fn values_through_memory_have_their_address_in_the_signature() {
         }
     }
 }
+
+/// What the code of a function would need and RYVEX does not do is an error,
+/// not code without it; so is an architecture that is none of its targets,
+/// whatever the target asked.
+#[test]
+fn what_would_be_left_out_is_refused() {
+    let refused = |text: &str| error(text).to_string();
+    let body = "{\n  ret void\n}\n";
+    for (attributes, what) in [("naked", "naked"), ("\"no_caller_saved_registers\"", "saves every register")] {
+        let direct = refused(&format!("define void @f() {attributes} {body}"));
+        let group = refused(&format!("define void @f() #0 {body}attributes #0 = {{ noinline {attributes} }}\n"));
+        assert!(direct.contains("@f") && direct.contains(what), "{direct}");
+        assert_eq!(direct, group);
+    }
+    let triple = |t: &str| format!("target triple = \"{t}\"\ndefine void @f() {body}");
+    for t in ["hexagon-unknown-linux-musl", "aarch64_be-linux-gnu", "nvptx64-nvidia-cuda"] {
+        let said = refused(&triple(t));
+        assert!(said.contains(t) && said.contains("does not compile for"), "{said}");
+    }
+    for t in ["", "unknown-unknown-unknown", "x86_64-pc-linux-gnu"] {
+        assert!(ryvex_llvm::import(&triple(t), Arch::X86_64).is_ok(), "{t}");
+    }
+}

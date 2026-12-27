@@ -621,6 +621,20 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     {
         return Err(Error::new(0, format!("the module is for {t}: {why}")));
     }
+    if let Some(t) = &m.triple
+        && !matches!(t.split('-').next(), Some("" | "unknown"))
+        && crate::triple_arch(t).is_none()
+        && !crate::says_armv7(m, t)
+    {
+        return Err(Error::new(0, format!("the module is for {t}, an architecture RYVEX does not compile for")));
+    }
+    if let Some((f, what)) = m.functions.iter().filter(|f| !f.is_declaration()).find_map(|f| {
+        let naked = f.has_attr(m, "naked").then_some("a naked function (its body is assembly alone)");
+        let saves = f.string_attr(m, "no_caller_saved_registers").map(|_| "a function that saves every register");
+        Some((f, naked.or(saves)?))
+    }) {
+        return Err(Error::new(f.line, format!("@{}: {what} is not supported", f.name)));
+    }
     // The triple does not tell ELFv1 from ELFv2 on big-endian PowerPC64,
     // whose IR is imported alike (the data layout does: see the crate).
     if let Some(t) = &m.triple
