@@ -878,3 +878,204 @@ fn functions_left_as_they_are() {
     let strict = text.replace("-> i64 {", "-> i64 strictfp {");
     assert!(vectorized(&strict, Vectors::Sse2).0.is_empty());
 }
+
+/// `main(n, how)`: calls `f(a, b, n)`, `a` and `b` being filled with 7, a
+/// number of bytes after a multiple of 16 that the first and the second bytes
+/// of `how` say, and gives what it gives. The elements of `a` of the turns
+/// that the third says and 3 after it are 9, those before the first one too.
+fn main_of_searches(ty: &str, shift: u32) -> String {
+    let of = if ty.starts_with('f') { "bitcast v41" } else { "trunc v40" };
+    let of = if ty == "i64" { "copy v40" } else { of };
+    let int = if ty.ends_with("32") { "  v41:i32 = trunc v40" } else { "  v41:i64 = copy v40" };
+    format!(
+        "
+export fn @main(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = slot 1024, 16
+  v3:i64 = iconst 0
+  v4:i64 = iconst 8
+  v5:i64 = iconst 1024
+  v6:i64 = iconst 506381209866536711
+  v8:i64 = bitcast v2
+  jump b1
+b1:
+  v10:i64 = phi [b0: v3], [b1: v11]
+  v11:i64 = add v10, v4
+  v15:i64 = add v8, v10
+  v16:ptr = bitcast v15
+  store v6, v16
+  v18:i8 = icmp ne v11, v5
+  br v18, b1, b2
+b2:
+  v20:i64 = iconst 255
+  v21:i64 = and v1, v20
+  v22:i64 = lshr v1, v4
+  v23:i64 = and v22, v20
+  v24:i64 = lshr v22, v4
+  v25:i64 = iconst 64
+  v26:i64 = iconst 512
+  v27:i64 = add v8, v25
+  v28:i64 = add v27, v21
+  v29:i64 = add v8, v26
+  v30:i64 = add v29, v23
+  v31:ptr = bitcast v28
+  v32:ptr = bitcast v30
+  v33:i64 = iconst {shift}
+  v34:i64 = shl v24, v33
+  v35:i64 = add v28, v34
+  v36:ptr = bitcast v35
+  v40:i64 = iconst 651061555542690057
+{int}
+  v42:{ty} = {of}
+  store v42, v36
+  store v42, v36+{}
+  store v42, v31-{}
+  v43:i64 = call @f(v31, v32, v0)
+  ret v43
+}}
+",
+        3 << shift,
+        1 << shift
+    )
+}
+
+/// A loop that goes from an element to the next of `a` and `b`, read in
+/// `v24` and `v27`, and leaves when `v30` holds, computed by `op`: gives the
+/// turn, or -1 after `n`. The turns are counted at the end of each, or at
+/// the start of it.
+fn search(ty: &str, shift: u32, op: &str, at_end: bool) -> String {
+    let second = if op.contains("v27") { format!("  v27:{ty} = load v26\n") } else { String::new() };
+    let body = format!(
+        "  v21:i64 = shl v10, v20
+  v22:i64 = add v6, v21
+  v23:ptr = bitcast v22
+  v24:{ty} = load v23
+  v25:i64 = add v7, v21
+  v26:ptr = bitcast v25
+{second}  {op}"
+    );
+    let turn = if at_end {
+        format!(
+            "  v13:i8 = icmp sgt v2, v4
+  br v13, b1, b4
+b1:
+  v10:i64 = phi [b0: v4], [b2: v11]
+{body}
+  br v30, b3, b2
+b2:
+  v11:i64 = add v10, v5
+  v12:i8 = icmp slt v11, v2
+  br v12, b1, b4"
+        )
+    } else {
+        format!(
+            "  jump b1
+b1:
+  v10:i64 = phi [b0: v4], [b2: v11]
+  v12:i8 = icmp ult v10, v2
+  br v12, b2, b4
+b2:
+{body}
+  v11:i64 = add v10, v5
+  br v30, b3, b1"
+        )
+    };
+    format!(
+        "export fn @f(ptr, ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = bitcast v0
+  v7:i64 = bitcast v1
+  v20:i64 = iconst {shift}
+{turn}
+b3:
+  ret v10
+b4:
+  v14:i64 = iconst -1
+  ret v14
+}}
+"
+    )
+}
+
+fn check_search(ty: &str, shift: u32, op: &str, at_start: bool) {
+    let mut how = vec![];
+    for first in [0, 1, 7, 15].map(|k: i64| k << shift & 15) {
+        how.extend([0, 1, 2, 7, 14, 15, 16, 17, 29, 33, 39, 41].map(|hit| hit << 16 | first << 8 | first));
+        how.push(20 << 16 | ((first + (1 << shift)) & 15) << 8 | first);
+    }
+    // Arrays between two elements.
+    if shift > 0 {
+        how.extend([5 << 16 | 0x0101, 20 << 16 | 0x0001, 20 << 16 | 0x0100, 41 << 16 | 0x0101]);
+    }
+    for at_end in [true, false].into_iter().filter(|e| *e || at_start) {
+        let whole = format!("{}{}", search(ty, shift, op, at_end), main_of_searches(ty, shift));
+        check_at(&whole, [16 >> shift; 2], &how);
+    }
+}
+
+/// Loops that leave on what they read, with a known greatest number of
+/// turns: `memchr`, `memcmp` and others.
+#[test]
+fn searches() {
+    check_search("i8", 0, "v29:i8 = iconst 9\n  v30:i8 = icmp eq v24, v29", true);
+    check_search("i8", 0, "v30:i8 = icmp ne v24, v27", true);
+    check_search("i16", 1, "v29:i16 = iconst 2100\n  v30:i8 = icmp ugt v24, v29", true);
+    check_search("i16", 1, "v30:i8 = icmp ne v24, v27", true);
+    check_search("i32", 2, "v29:i32 = iconst 151587081\n  v30:i8 = icmp eq v24, v29", false);
+    check_search("f32", 2, "v30:i8 = fcmp olt v27, v24", false);
+}
+
+/// Searches that would read what the loop does not, and loops that do more
+/// than search.
+#[test]
+fn searches_left_as_they_are() {
+    let eq = "v30:i8 = icmp eq v24, v27";
+    // `a[i] == 0 || a[i] == b[i]`: the element of `b` is not read when the
+    // first test leaves.
+    let two_tests = search("i8", 0, "v30:i8 = icmp eq v24, v4", true)
+        .replace("icmp eq v24, v4", "icmp eq v24, v28")
+        .replace("  v20:i64 = iconst 0\n", "  v20:i64 = iconst 0\n  v28:i8 = iconst 0\n")
+        .replace(
+            "  br v30, b3, b2\nb2:\n",
+            "  br v30, b3, b5\nb5:\n  v27:i8 = load v26\n  v31:i8 = icmp eq v24, v27\n  br v31, b3, b2\nb2:\n",
+        );
+    refused(&two_tests, "a load that a turn may leave before");
+    // The same element again is no other.
+    let again = two_tests.replace("v27:i8 = load v26", "v27:i8 = load v23");
+    for vectors in EACH {
+        assert_eq!(vectorized(&again, vectors).0, [Ok(16)], "{again}");
+    }
+    let beside = search("i8", 0, eq, true).replace("load v26", "load v23+1");
+    refused(&beside, "a search in elements beside one another");
+    let two = search("i8", 0, eq, true).replace("add v7, v21", "sub v7, v21");
+    refused(&two, "a search that does not go from an element to the next");
+    let wide = search("i8", 0, eq, true).replace("v27:i8 = load v26", "v28:i16 = load v26\n  v27:i8 = trunc v28");
+    refused(&wide, "an access that does not go from an element to the next");
+    refused(&search("i64", 3, "v30:i8 = icmp eq v24, v27", true), "a search in elements of 8 bytes");
+    let endless = search("i8", 0, eq, true).replace("icmp slt v11, v2", "icmp ne v24, v28");
+    let endless = endless.replace("  v20:i64", "  v28:i8 = iconst 0\n  v20:i64");
+    refused(&endless, "the number of turns is not known");
+    let writes = search("i8", 0, &format!("store v24, v26\n  {eq}"), true);
+    refused(&writes, "not one way out");
+    let counts = search("i8", 0, eq, true)
+        .replace(
+            "  v10:i64 = phi [b0: v4], [b2: v11]\n",
+            "  v10:i64 = phi [b0: v4], [b2: v11]\n  v15:i64 = phi [b0: v4], [b2: v17]\n",
+        )
+        .replace("  v11:i64 = add", "  v16:i64 = zext v24\n  v17:i64 = add v15, v16\n  v11:i64 = add")
+        .replace("ret v10", "ret v15");
+    refused(&counts, "a search that computes too");
+    // A way out by the number of the turn.
+    let turn = search("i8", 0, "v30:i8 = icmp eq v10, v7\n  v31:i8 = icmp eq v24, v27", true)
+        .replace("  br v30, b3, b2\nb2:\n", "  br v30, b3, b5\nb5:\n  br v31, b3, b2\nb2:\n");
+    for vectors in EACH {
+        assert!(matches!(vectorized(&turn, vectors).0[..], [Err(_)]), "{turn}");
+    }
+}

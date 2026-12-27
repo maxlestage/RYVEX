@@ -51,7 +51,7 @@ pub(super) struct Users {
     /// In the loop, an instruction that reads it twice twice; the phis of
     /// the header for what comes from the latch.
     inside: HashMap<Value, Vec<Value>>,
-    /// The condition of the latch. (Those of the branches inside are read
+    /// The condition of the way out. (Those of the branches inside are read
     /// by the choices they make.)
     latch: Value,
 }
@@ -73,7 +73,7 @@ impl Users {
         for &p in &s.phis {
             inside.entry(s.incoming(f, p).1).or_default().push(p);
         }
-        Users { inside, latch: s.cond }
+        Users { inside, latch: s.exits[0].cond }
     }
 
     fn of(&self, v: Value) -> &[Value] {

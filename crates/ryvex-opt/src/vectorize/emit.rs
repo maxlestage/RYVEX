@@ -3,14 +3,15 @@
 
 use super::deps::{Check, Span, Sum};
 use super::reduce::{Kind, unsigned};
+use super::search::{CHUNK, Search};
 use super::trip::strict;
 use super::widths::{Held, Pairs, Whole, shifts};
-use super::{Choice, Plan, int_lane, lane_type};
+use super::{Choice, Plan, Shape, int_lane, lane_type};
 use crate::fold::eval;
 use crate::util::{Replacements, const_bits, const_inst, int_const, mask, rename_phi_pred};
 use ryvex_ir::{
-    BinOp, Block, CastOp, DebugValue, Function, ICond, Inst, Lane, Term, Type, TypeTag, UnOp, Value, Vectors, Wrap,
-    vector,
+    Asm, BinOp, Block, CastOp, DebugValue, Function, ICond, Inst, Lane, Term, Type, TypeTag, UnOp, Value, Vectors,
+    Wrap, vector,
 };
 use std::collections::HashMap;
 
@@ -22,31 +23,16 @@ const TURNS: u64 = 1 << 58;
 const NEAR: i64 = 1 << 20;
 
 pub(super) fn rewrite(f: &mut Function, p: Plan) {
+    if p.search.is_some() {
+        return rewrite_search(f, p);
+    }
     let test = f.add_block();
     let start = f.add_block();
     let vec = f.add_block();
     let end = f.add_block();
     let rest = f.add_block();
     let after = f.add_block();
-    let mut e = Emit {
-        f,
-        p: &p,
-        at: test,
-        starts: HashMap::new(),
-        start,
-        vec,
-        rest,
-        values: HashMap::new(),
-        read: HashMap::new(),
-        phis: vec![],
-        bases: vec![],
-        twos: vec![],
-        halves: HashMap::new(),
-        turns: None,
-        end,
-        enters: vec![],
-        made: vec![test, start, vec, end, rest],
-    };
+    let mut e = Emit::new(f, &p, [test, start, vec, end, rest]);
     let turns = e.checks();
     let m = e.enter(turns);
     let next = e.body(m);
@@ -79,11 +65,17 @@ pub(super) fn rewrite(f: &mut Function, p: Plan) {
         e.f.block_mut(end).term = Term::Br(c, after, rest);
     }
     let (s, enters, made) = (&p.s, e.enters, e.made);
-    // Into the loop as it was.
-    for (&phi, &v) in s.phis.iter().zip(&resumed) {
+    resume(f, s, [test, rest], &enters, &[(end, resumed)]);
+    leave(f, &p, [after, end, vec, rest], &made, &outs);
+}
+
+/// The way into the loop as it was: `rest`, from the blocks `enters` with
+/// what the loop starts with, and from others with the values of its phis.
+fn resume(f: &mut Function, s: &Shape, [test, rest]: [Block; 2], enters: &[Block], from: &[(Block, Vec<Value>)]) {
+    for (i, &phi) in s.phis.iter().enumerate() {
         let first = s.incoming(f, phi).0;
         let mut incoming: Vec<(Block, Value)> = enters.iter().map(|&b| (b, first)).collect();
-        incoming.push((end, v));
+        incoming.extend(from.iter().map(|(b, values)| (*b, values[i])));
         let t = f.ty(phi);
         let q = f.add_inst(Inst::Phi(incoming), t);
         f.block_mut(rest).insts.push(q);
@@ -99,7 +91,59 @@ pub(super) fn rewrite(f: &mut Function, p: Plan) {
             *b = test
         }
     });
-    leave(f, &p, [after, end, vec, rest], &made, &outs);
+}
+
+/// A loop that searches ([`super::search`]): the vector loop goes to the
+/// loop as it was, at the first turn that leaves it, or at one of the last
+/// turns, one at least. All the ways out stay those of that loop, and so do
+/// the values read after it.
+///
+/// ```text
+/// before:   t = the turns; t > lanes ? start : rest
+/// start:    s = the bytes from the last multiple of 16 to the first element
+/// vector:   the bits of the lanes that leave, those of the first `s` bytes
+///           aside; none ? next : found
+/// next:     vector, or rest at a turn from t - lanes to t - 1
+/// found:    rest, at the turn of the lowest bit
+/// ```
+fn rewrite_search(f: &mut Function, p: Plan) {
+    let [test, start, vec, next, found, end, rest] = std::array::from_fn(|_| f.add_block());
+    let mut e = Emit::new(f, &p, [test, start, vec, end, rest]);
+    let turns = e.checks();
+    let (at_end, at_found) = e.search(turns, next, found);
+    let enters = e.enters;
+    resume(f, &p.s, [test, rest], &enters, &[(end, at_end), (found, at_found)]);
+    for b in [found, end] {
+        f.block_mut(b).term = Term::Jump(rest);
+    }
+    let last = marks(f, &p.s);
+    unknown(f, &last, [vec, rest]);
+}
+
+/// What the last marks for a debugger in a loop say of each variable: not
+/// known when not every turn makes it.
+fn marks(f: &Function, s: &Shape) -> Vec<(u32, DebugValue)> {
+    let mut last: Vec<(u32, DebugValue)> = vec![];
+    for &b in &s.blocks {
+        for &v in &f.block(b).insts {
+            if let Inst::Debug(var, d) = *f.inst(v) {
+                last.retain(|l| l.0 != var);
+                last.push((var, if s.always.contains(&b) { d } else { DebugValue::Unknown }));
+            }
+        }
+    }
+    last
+}
+
+/// In the vector loop and after it, what the loop changes is not known.
+fn unknown(f: &mut Function, last: &[(u32, DebugValue)], blocks: [Block; 2]) {
+    for (&(var, d), b) in last.iter().rev().flat_map(|l| blocks.map(|b| (l, b))) {
+        if !matches!(d, DebugValue::Line(..) | DebugValue::Addr(_)) {
+            let v = f.add_inst(Inst::Debug(var, DebugValue::Unknown), None);
+            let n = crate::util::phi_count(f, b);
+            f.block_mut(b).insts.insert(n, v);
+        }
+    }
 }
 
 /// The way out: `after`, where the values the loop leaves come from the
@@ -108,13 +152,14 @@ fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &
     let [after, end, vec, rest] = blocks;
     let s = &p.s;
     let both = !p.leave_one;
+    let exit = s.exits[0].to;
     f.block_mut(s.latch).term.map_successors(|b| {
-        if *b == s.exit {
+        if *b == exit {
             *b = after
         }
     });
-    rename_phi_pred(f, s.exit, s.latch, after);
-    f.block_mut(after).term = Term::Jump(s.exit);
+    rename_phi_pred(f, exit, s.latch, after);
+    f.block_mut(after).term = Term::Jump(exit);
     let mut new = Replacements::new(f);
     let mut phis = vec![];
     for &v in &p.outs {
@@ -129,15 +174,7 @@ fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &
     }
     // The marks for a debugger: what the last ones in the loop say, when
     // it is known after it.
-    let mut last: Vec<(u32, DebugValue)> = vec![];
-    for &b in &s.blocks {
-        for &v in &f.block(b).insts {
-            if let Inst::Debug(var, d) = *f.inst(v) {
-                last.retain(|l| l.0 != var);
-                last.push((var, if s.always.contains(&b) { d } else { DebugValue::Unknown }));
-            }
-        }
-    }
+    let last = marks(f, s);
     let known = |v: Value| if s.has(v) { p.outs.contains(&v).then(|| new.resolve(v)) } else { Some(v) };
     let marks: Vec<Value> = last
         .iter()
@@ -168,14 +205,7 @@ fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &
     }
     let known: Vec<Value> = phis.into_iter().chain(marks).collect();
     f.block_mut(after).insts = known;
-    // In the vector loop and after it, what the loop changes is not known.
-    for (&(var, d), b) in last.iter().rev().flat_map(|l| [(l, vec), (l, rest)]) {
-        if !matches!(d, DebugValue::Line(..) | DebugValue::Addr(_)) {
-            let v = f.add_inst(Inst::Debug(var, DebugValue::Unknown), None);
-            let n = crate::util::phi_count(f, b);
-            f.block_mut(b).insts.insert(n, v);
-        }
-    }
+    unknown(f, &last, [vec, rest]);
 }
 
 struct Emit<'f, 'p> {
@@ -207,13 +237,40 @@ struct Emit<'f, 'p> {
     /// down from 0 when the accesses do ([`super::deps::Deps::down`]).
     turns: Option<(Value, bool)>,
     end: Block,
+    /// In a search, the bytes from the last multiple of 16 to the first
+    /// element: the vector loop starts so many bytes before it.
+    early: Option<Value>,
     /// The blocks that go to the loop as it was without the vector loop,
     /// and all those made but `after`.
     enters: Vec<Block>,
     made: Vec<Block>,
 }
 
-impl Emit<'_, '_> {
+impl<'f, 'p> Emit<'f, 'p> {
+    fn new(f: &'f mut Function, p: &'p Plan, blocks: [Block; 5]) -> Emit<'f, 'p> {
+        let [test, start, vec, end, rest] = blocks;
+        Emit {
+            f,
+            p,
+            at: test,
+            starts: HashMap::new(),
+            start,
+            vec,
+            rest,
+            values: HashMap::new(),
+            read: HashMap::new(),
+            phis: vec![],
+            bases: vec![],
+            twos: vec![],
+            halves: HashMap::new(),
+            turns: None,
+            end,
+            early: None,
+            enters: vec![],
+            made: blocks.to_vec(),
+        }
+    }
+
     fn put(&mut self, inst: Inst, t: Type) -> Value {
         let v = self.f.add_inst(inst, Some(t));
         self.f.block_mut(self.at).insts.push(v);
@@ -455,8 +512,173 @@ impl Emit<'_, '_> {
         for &c in &p.deps.checks {
             self.apart(c, turns);
         }
+        if let Some(s) = &p.search {
+            self.aligned(s);
+        }
         self.f.block_mut(self.at).term = Term::Jump(self.start);
         turns
+    }
+
+    /// Checks that the arrays of a search are as far from a multiple of 16
+    /// one as the other, a number of elements, and says how far.
+    fn aligned(&mut self, s: &Search) {
+        let low = self.int(Type::I64, CHUNK as u64 - 1);
+        let zero = self.int(Type::I64, 0);
+        let mut first = None;
+        for &v in &s.arrays {
+            let a = self.p.deps.access(v);
+            let at = self.first(a.addr);
+            let at = self.number(at);
+            let at = self.add_const(at, a.offset as i64 as u64);
+            match first {
+                None => first = Some(at),
+                Some(first) => {
+                    let x = self.bin(BinOp::Xor, first, at);
+                    let x = self.bin(BinOp::And, x, low);
+                    let c = self.icmp(ICond::Eq, x, zero);
+                    self.check(c);
+                }
+            }
+        }
+        let first = first.expect("an array");
+        if s.bytes > 1 {
+            let within = self.int(Type::I64, s.bytes as u64 - 1);
+            let x = self.bin(BinOp::And, first, within);
+            let c = self.icmp(ICond::Eq, x, zero);
+            self.check(c);
+        }
+        self.early = Some(self.bin(BinOp::And, first, low));
+    }
+
+    /// The vector loop of a search. Returns the values of the phis of the
+    /// loop where it ends without a turn that leaves, and where it finds
+    /// one.
+    fn search(&mut self, turns: Value, next: Block, found: Block) -> (Vec<Value>, Vec<Value>) {
+        let p = self.p;
+        let s = p.search.as_ref().expect("a search");
+        let bytes = s.bytes as u64;
+        let sse = p.widths.vectors == Vectors::Sse2;
+        // The bits of each lane, and the type that holds those of a vector.
+        let (each, t) = match (sse, bytes) {
+            (true, 1 | 2) => (bytes, Type::I32),
+            (true, _) => (1, Type::I32),
+            (false, _) => (4 * bytes, Type::I64),
+        };
+        // Counted in bytes, from the multiple of 16: the last turn is left.
+        self.at = self.start;
+        let early = self.early.expect("where the arrays start");
+        let last = self.add_const(turns, u64::MAX);
+        let last = self.times(last, bytes, Type::I64);
+        let last = self.bin(BinOp::Add, last, early);
+        let whole = self.int(Type::I64, (CHUNK as u64).wrapping_neg());
+        let limit = self.bin(BinOp::And, last, whole);
+        let zero = self.int(Type::I64, 0);
+        let none = self.int(t, 0);
+        let ones = self.int(t, u64::MAX);
+        let before = if each >= bytes {
+            self.times(early, each / bytes, Type::I64)
+        } else {
+            let k = self.int(Type::I64, (bytes / each).trailing_zeros() as u64);
+            self.bin(BinOp::LShr, early, k)
+        };
+        let before = self.resize(before, t);
+        let before = self.bin(BinOp::Shl, ones, before);
+        let n = self.f.add_inst(Inst::Phi(vec![]), Some(Type::I64));
+        let seen = self.f.add_inst(Inst::Phi(vec![]), Some(t));
+        self.turns = Some((n, true));
+        self.at = self.vec;
+        self.turn();
+        let mut any: Option<Value> = None;
+        for &(c, when) in &s.leaves {
+            let mut m = self.get_mask(c, 8 * s.bytes)[0];
+            if !when {
+                let t = self.f.value_type(m);
+                m = match *self.f.inst(m) {
+                    Inst::VIcmp(c, x, y) => self.put(Inst::VIcmp(c.invert(), x, y), t),
+                    _ => {
+                        let ones = self.constant(t.lane().expect("a vector"), u64::MAX);
+                        self.vbin(BinOp::Xor, m, ones)
+                    }
+                };
+            }
+            any = Some(any.map_or(m, |x| self.vbin(BinOp::Or, x, m)));
+        }
+        let bits = self.bits(any.expect("a way out"), s.bytes);
+        let bits = self.put(Inst::Bin(BinOp::And, bits, seen, Wrap::NONE), t);
+        let c = self.put(Inst::Icmp(ICond::Ne, bits, none), Type::I8);
+        self.f.block_mut(self.vec).term = Term::Br(c, found, next);
+        self.at = next;
+        let by = self.int(Type::I64, CHUNK as u64);
+        let more = self.put(Inst::Bin(BinOp::Add, n, by, Wrap::NONE), Type::I64);
+        let c = self.put(Inst::Icmp(ICond::Ne, more, limit), Type::I8);
+        self.f.block_mut(next).term = Term::Br(c, self.vec, self.end);
+        *self.f.inst_mut(n) = Inst::Phi(vec![(self.start, zero), (next, more)]);
+        *self.f.inst_mut(seen) = Inst::Phi(vec![(self.start, before), (next, ones)]);
+        self.f.block_mut(self.vec).insts.splice(0..0, [n, seen]);
+        self.f.block_mut(self.start).term = Term::Jump(self.vec);
+        self.at = found;
+        let lane = self.put(Inst::Unary(UnOp::Ctz, bits), t);
+        let lane = self.resize(lane, Type::I64);
+        let at = if each >= bytes {
+            let k = self.int(Type::I64, (each / bytes).trailing_zeros() as u64);
+            self.bin(BinOp::LShr, lane, k)
+        } else {
+            self.times(lane, bytes, Type::I64)
+        };
+        let at = self.bin(BinOp::Add, n, at);
+        let at_found = self.after_bytes(at);
+        self.at = self.end;
+        (self.after_bytes(limit), at_found)
+    }
+
+    /// The phis of the loop at the turn whose element is so many bytes after
+    /// the multiple of 16 where a search starts.
+    fn after_bytes(&mut self, at: Value) -> Vec<Value> {
+        let p = self.p;
+        let early = self.early.expect("where the arrays start");
+        let passed = self.bin(BinOp::Sub, at, early);
+        let bytes = p.search.as_ref().expect("a search").bytes as u64;
+        let mut turn = None;
+        let of = |&phi: &Value| {
+            let (first, t, k) = (self.first(phi), self.f.value_type(phi), p.steps[&phi]);
+            let it = if t == Type::Ptr { Type::I64 } else { t };
+            let by = if k.is_multiple_of(bytes) {
+                self.times(passed, k / bytes, it)
+            } else {
+                let turn = *turn.get_or_insert_with(|| {
+                    let k = self.int(Type::I64, bytes.trailing_zeros() as u64);
+                    self.bin(BinOp::LShr, passed, k)
+                });
+                self.times(turn, k, it)
+            };
+            let first = self.cast(CastOp::Bitcast, first, it);
+            let x = self.bin(BinOp::Add, first, by);
+            self.cast(CastOp::Bitcast, x, t)
+        };
+        p.s.phis.iter().map(of).collect()
+    }
+
+    /// The masks of the lanes of a vector as the bits of an integer, those of
+    /// the first lane the lowest: a bit for each byte or each lane of SSE2,
+    /// 4 for each byte on NEON, which has no instruction for it.
+    fn bits(&mut self, m: Value, bytes: u32) -> Value {
+        if self.p.widths.vectors == Vectors::Sse2 {
+            let signs = Asm::signs(Type::Vector(int_lane(8 * bytes)), m, false);
+            return self.put(Inst::Asm(Box::new(signs)), Type::I32);
+        }
+        let mut x = m;
+        let mut wide = int_lane(8 * bytes);
+        if bytes == 1 {
+            // Half of each pair of bytes, in the low one.
+            wide = Lane::I16;
+            let four = self.int(Type::I32, 4);
+            x = self.lanes_of(m, wide);
+            x = self.vbin(BinOp::LShr, x, four);
+        }
+        debug_assert_eq!(self.f.value_type(x), Type::Vector(wide));
+        let x = self.narrowed(&[x, x])[0];
+        let x = self.lanes_of(x, Lane::I64);
+        self.put(Inst::VExtract(x, 0), Type::I64)
     }
 
     /// Whether `high` is above `low` by `least` or more, in one comparison
@@ -626,28 +848,7 @@ impl Emit<'_, '_> {
             self.values.insert(r, parts);
         }
         self.at = self.vec;
-        for &v in &p.s.body {
-            if let Inst::Store(x, ..) = *self.f.inst(v) {
-                self.store(v, x);
-            } else if self.is_half(v) {
-                self.half_read(v);
-            } else if let Some(&(bits, held)) = p.widths.of.get(&v) {
-                // The same numbers in the same lanes.
-                if let Inst::Copy(a) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, a) = *self.f.inst(v)
-                    && let Some(twos) = self.halves.get(&a).cloned()
-                    && p.widths.of.get(&a) == Some(&(bits, held))
-                {
-                    self.halves.insert(v, twos);
-                    continue;
-                }
-                let parts = match held {
-                    Held::Mask => self.compare(v, bits),
-                    Held::Number => self.compute(v, bits),
-                };
-                debug_assert_eq!(parts.len() as u32, self.parts(bits));
-                self.values.insert(v, parts);
-            }
-        }
+        self.turn();
         let mut out = HashMap::new();
         for &r in p.reductions.keys() {
             let next = match p.widths.pairs.get(&r) {
@@ -685,6 +886,33 @@ impl Emit<'_, '_> {
         self.f.block_mut(self.start).term = Term::Jump(self.vec);
         self.f.block_mut(self.vec).term = Term::Br(c, self.vec, self.end);
         out
+    }
+
+    /// What a turn of the vector loop computes, in the block written.
+    fn turn(&mut self) {
+        let p = self.p;
+        for &v in &p.s.body {
+            if let Inst::Store(x, ..) = *self.f.inst(v) {
+                self.store(v, x);
+            } else if self.is_half(v) {
+                self.half_read(v);
+            } else if let Some(&(bits, held)) = p.widths.of.get(&v) {
+                // The same numbers in the same lanes.
+                if let Inst::Copy(a) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, a) = *self.f.inst(v)
+                    && let Some(twos) = self.halves.get(&a).cloned()
+                    && p.widths.of.get(&a) == Some(&(bits, held))
+                {
+                    self.halves.insert(v, twos);
+                    continue;
+                }
+                let parts = match held {
+                    Held::Mask => self.compare(v, bits),
+                    Held::Number => self.compute(v, bits),
+                };
+                debug_assert_eq!(parts.len() as u32, self.parts(bits));
+                self.values.insert(v, parts);
+            }
+        }
     }
 
     /// The value a least or a greatest starts with, when it is a constant
@@ -956,7 +1184,10 @@ impl Emit<'_, '_> {
         let (n, bytes) = self.turns.expect("a counter");
         let first = self.first(a.addr);
         let at = std::mem::replace(&mut self.at, self.start);
-        let first = self.number(first);
+        let mut first = self.number(first);
+        if let Some(early) = self.early {
+            first = self.bin(BinOp::Sub, first, early);
+        }
         self.at = at;
         let by = if bytes { n } else { self.times(n, a.step as u64, Type::I64) };
         let op = if turned { BinOp::Sub } else { BinOp::Add };
@@ -998,7 +1229,7 @@ impl Emit<'_, '_> {
     }
 
     fn access(&mut self, of: Value, inst: Inst, t: Option<Type>, bytes: u32) -> Value {
-        let align = self.f.align(of).unwrap_or(bytes).max(1);
+        let align = if self.early.is_some() { CHUNK } else { self.f.align(of).unwrap_or(bytes).max(1) };
         let v = self.f.add_inst(inst, t);
         self.f.set_align(v, align);
         self.f.set_tag(v, TypeTag::NONE);

@@ -3,7 +3,8 @@
 //! other statements: 0 to 40 turns, up or down, what they write in the
 //! array they read a few elements away or in another place of it, and what
 //! they accumulate. A turn may pass over two elements of an array. All the
-//! elements are mixed after the loop.
+//! elements are mixed after the loop. Some are followed by a loop that
+//! searches what it wrote, and leaves on what it reads.
 
 use super::*;
 
@@ -12,6 +13,8 @@ use super::*;
 const TURNS: u32 = 41;
 const ROOM: u32 = 64;
 const ROOM_FOR_TWO: u32 = 112;
+/// Where a search starts at most in the array it compares with.
+const START: u32 = ROOM - TURNS;
 
 /// A loop over the elements of `m`, where it reads and writes, and of `b`,
 /// in a block of its own: `x` is what a turn computes from `m[from + i]`,
@@ -39,6 +42,18 @@ pub struct Sweep {
     pub acts: Vec<Act>,
     /// What is accumulated: its type, the operation, its first value.
     pub sum: Option<(CType, Total, Expr)>,
+    pub find: Option<Find>,
+}
+
+/// A search after a sweep: the first element of `m[from + i]` that compares
+/// with `k`, or with that of a copy of which one element was changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Find {
+    pub op: BinOp,
+    /// Where the copy starts in its array.
+    pub copy: Option<u32>,
+    /// The element changed.
+    pub at: u32,
 }
 
 /// One operation on `x`.
@@ -98,6 +113,9 @@ impl Sweep {
         if self.to.is_some() {
             forms.push(Sweep { to: None, ..self.clone() });
         }
+        if self.find.is_some() {
+            forms.push(Sweep { find: None, ..self.clone() });
+        }
         if self.down {
             forms.push(Sweep { down: false, ..self.clone() });
         }
@@ -115,6 +133,7 @@ impl Sweep {
     /// Its parts, for the size of a program.
     pub(super) fn size(&self) -> usize {
         let ways = self.down as usize + self.back as usize + self.two.iter().filter(|&&t| t).count();
+        let ways = ways + self.find.is_some() as usize;
         self.acts.len() + self.sum.is_some() as usize + self.to.is_some() as usize + ways
     }
 }
@@ -180,6 +199,11 @@ impl Gen {
             };
             (t, op, self.constant(t))
         });
+        let find = self.rng.chance(30).then(|| Find {
+            op: if self.rng.chance(60) { BinOp::Ne } else { self.rng.pick(&COMPARE) },
+            copy: self.rng.chance(70).then(|| self.rng.below(START as u64 + 1) as u32),
+            at: self.rng.below(TURNS as u64) as u32,
+        });
         Sweep {
             ty,
             other,
@@ -194,6 +218,7 @@ impl Gen {
             k: self.expr(ty, 1),
             acts,
             sum,
+            find,
         }
     }
 }
@@ -293,6 +318,17 @@ impl Writer<'_> {
             line(format!("  {}", mix(*ty, "s")));
         }
         line(format!("  for (int j = 0; j < {room}; j++) {}", mix(s.ty, "m[j]")));
+        if let Some(find) = s.find {
+            if let Some(start) = find.copy {
+                line(format!("  {t} c[{ROOM}];"));
+                line(format!("  for (int j = 0; j < {TURNS}; j++) c[{start} + j] = a[j];"));
+                line(format!("  c[{start} + {}] = k;", find.at));
+            }
+            let with = find.copy.map_or("k".into(), |start| format!("c[{start} + f]"));
+            line(format!("  {i} f = 0;"));
+            line(format!("  for (; f < ({i})n; f++) if (a[f] {} {with}) break;", find.op.sign()));
+            line("  mix((unsigned long long)f);".into());
+        }
         line("}".into());
     }
 }

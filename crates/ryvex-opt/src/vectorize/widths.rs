@@ -22,6 +22,7 @@
 
 use super::deps::{Access, Deps};
 use super::reduce::{Kind, Reduction};
+use super::search::Search;
 use super::{Choice, Steps, lane_type};
 use crate::util::{int_const, mask};
 use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value, Vectors};
@@ -124,6 +125,7 @@ struct Widen<'a, 'b> {
     st: &'b Steps<'a>,
     reductions: &'b HashMap<Value, Reduction>,
     deps: &'b Deps,
+    search: Option<&'b Search>,
     vectors: Vectors,
     ranges: HashMap<Value, Range>,
     /// The narrowest lanes each value is computed in as a number, without
@@ -185,6 +187,7 @@ impl Widths {
         st: &Steps,
         reductions: &HashMap<Value, Reduction>,
         deps: &Deps,
+        search: Option<&Search>,
         vectors: Vectors,
     ) -> Result<Widths, &'static str> {
         let out = Widths {
@@ -205,6 +208,7 @@ impl Widths {
             st,
             reductions,
             deps,
+            search,
             vectors,
             ranges: HashMap::new(),
             natural: HashMap::new(),
@@ -236,6 +240,9 @@ impl Widths {
                 let t = lane_type(f.value_type(x)).ok_or(ERR)?;
                 w.need(x, t.bits())?;
             }
+        }
+        for (c, bits) in search.iter().flat_map(|s| s.leaves.iter().map(|l| (l.0, 8 * s.bytes))) {
+            w.need_mask(c, bits)?;
         }
         for &v in s.body.iter().rev() {
             if let Some(&d) = w.read.get(&v) {
@@ -869,6 +876,14 @@ impl Widen<'_, '_> {
             return Err("nothing to compute");
         };
         let lanes = 128 / least;
+        if let Some(s) = self.search {
+            // One vector is read at each turn: no lane is narrower than what
+            // is read. The numbers of the turns are not kept.
+            let counted = self.out.counters.iter().any(|&v| self.st.step(v) != Some(0));
+            if least != 8 * s.bytes || counted {
+                return Err("a search of something else than what it reads");
+            }
+        }
         if lanes * most > 128 * MAX_PARTS {
             return Err("numbers of too many sizes");
         }
@@ -884,7 +899,7 @@ impl Widen<'_, '_> {
             return Err("more vectors than registers");
         }
         let (vector, scalar) = self.costs(lanes)?;
-        let twice = least == most && 2 * lanes <= MAX_LANES && vector <= INTERLEAVED;
+        let twice = self.search.is_none() && least == most && 2 * lanes <= MAX_LANES && vector <= INTERLEAVED;
         self.out.lanes = if twice { 2 * lanes } else { lanes };
         self.out.costs = (if twice { 2 * vector - TURN } else { vector }, scalar);
         // One vector of two for each turn is no gain, two may be.
@@ -1030,6 +1045,14 @@ impl Widen<'_, '_> {
             };
             vector += each * n + more;
             scalar += one;
+        }
+        for (s, &(c, _)) in self.search.iter().flat_map(|s| s.leaves.iter().map(move |l| (s, l))) {
+            vector += 1 + read(c, 8 * s.bytes, true);
+            scalar += 1;
+        }
+        if self.search.is_some() {
+            // The bits of the lanes, and their test.
+            vector += if sse { 3 } else { 5 };
         }
         Ok((vector, scalar))
     }

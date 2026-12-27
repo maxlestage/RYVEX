@@ -10,12 +10,12 @@
 //! When a condition does not hold (the loop then runs once, or wraps
 //! around, or never ends), the loop runs as it was.
 
-use super::Steps;
+use super::{Exit, Steps};
 use crate::fold::eval;
 use crate::util::{const_bits, int_const, mask};
 use ryvex_ir::{BinOp, CastOp, ICond, Inst, Term, Type, Value};
 
-/// The test of the latch: the loop goes on while `pred(tested, bound)`.
+/// The test of the turns: the loop goes on while `pred(tested, bound)`.
 pub(super) struct Trip {
     /// A value that grows by `step` at each turn.
     pub tested: Value,
@@ -32,16 +32,19 @@ pub(super) struct Trip {
     pub guarded: bool,
 }
 
+pub(super) const ERR: &str = "the number of turns is not known";
+
 impl Trip {
-    pub(super) fn of(st: &Steps) -> Result<Trip, &'static str> {
-        const ERR: &str = "the number of turns is not known";
+    /// The turns that a way out of the loop counts.
+    pub(super) fn of(st: &Steps, exit: &Exit) -> Result<Trip, &'static str> {
         let (f, s) = (st.f, st.s);
-        if !s.has(s.cond) {
+        let Exit { cond, stay_true, .. } = *exit;
+        if !s.has(cond) {
             return Err(ERR);
         }
-        let (tested, bound, step, pred) = match *f.inst(s.cond) {
+        let (tested, bound, step, pred) = match *f.inst(cond) {
             Inst::Icmp(p, a, b) => {
-                let p = if s.stay_true { p } else { p.invert() };
+                let p = if stay_true { p } else { p.invert() };
                 match (st.signed(a), st.signed(b)) {
                     (Some(k), Some(0)) if k != 0 => (a, Some(b), k, p),
                     (Some(0), Some(k)) if k != 0 => (b, Some(a), k, p.swap()),
@@ -49,8 +52,8 @@ impl Trip {
                 }
             }
             // `while (n--)`: the counter itself.
-            _ => match st.signed(s.cond) {
-                Some(k) if k != 0 && s.stay_true => (s.cond, None, k, ICond::Ne),
+            _ => match st.signed(cond) {
+                Some(k) if k != 0 && stay_true => (cond, None, k, ICond::Ne),
                 _ => return Err(ERR),
             },
         };

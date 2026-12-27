@@ -17,6 +17,10 @@
 //! number of turns is known on entry ([`trip`]): the branch of the latch
 //! compares a counter with a value that does not change.
 //!
+//! A loop that writes nothing and accumulates nothing may have other ways
+//! out, that every turn comes to, on what it reads: it searches
+//! ([`search`]). The number of turns may then be tested anywhere in it.
+//!
 //! The phis of the header are counters (they grow by a constant) or
 //! reductions of integers ([`reduce`]): a sum, an `and`, an `or`, a `xor`, a
 //! minimum or a maximum of the values of all the turns, that nothing else in
@@ -54,6 +58,9 @@
 //! after:    phis: what the loop leaves
 //! ```
 //!
+//! For a loop that searches, the vector loop goes to `rest` at the first
+//! turn that leaves, which the loop as it was runs again.
+//!
 //! # Why it computes the same
 //!
 //! Every turn from 0 to `m` runs in the loop as it was: the vector loop
@@ -61,7 +68,8 @@
 //! of two, the vectors read those between them too, never past the last: a
 //! turn at least is left to the loop as it was, whose element is after them.
 //! No page starts between two bytes that the loop reads so close to each
-//! other without having one of them.) In one turn of the vector
+//! other without having one of them. A search reads some, but in the same 16
+//! bytes as one that the loop reads, at a multiple of 16.) In one turn of the vector
 //! loop, each access is made for all the lanes where the first of them
 //! would be: an access `X` then comes before an access `Y` that follows it
 //! in the body, for every pair of lanes, where the loop made `Y` of the lane
@@ -94,6 +102,7 @@
 mod deps;
 mod emit;
 mod reduce;
+mod search;
 mod trip;
 mod widths;
 
@@ -107,6 +116,8 @@ use std::collections::HashMap;
 const MAX_BODY: usize = 96;
 /// The branches followed to say what a phi inside a loop holds, at most.
 const MAX_BRANCHES: u32 = 8;
+/// The ways out of a loop that searches, at most ([`search`]).
+const MAX_EXITS: usize = 4;
 /// The loops rewritten in one function, at most.
 const MAX_LOOPS: usize = 64;
 
@@ -214,6 +225,7 @@ fn candidates(
 /// What can be refused at a glance.
 fn quick(f: &Function, cfg: &Cfg, l: &Loop) -> Result<(), &'static str> {
     let mut size = 0;
+    let mut stores = false;
     let mut exits = 0;
     for &b in &l.blocks {
         exits += cfg.succs[b.index()].iter().filter(|&&s| !l.contains(s)).count();
@@ -228,16 +240,18 @@ fn quick(f: &Function, cfg: &Cfg, l: &Loop) -> Result<(), &'static str> {
             if crate::util::division_may_trap(f, inst) {
                 return Err("a division that may stop the program");
             }
+            stores |= matches!(inst, Inst::Store(..));
             size += 1;
             if size > MAX_BODY {
                 return Err("too many instructions");
             }
         }
     }
-    if exits != 1 {
-        return Err("not one way out");
+    match exits {
+        1 => Ok(()),
+        2..=MAX_EXITS if !stores => Ok(()),
+        _ => Err("not one way out"),
     }
-    Ok(())
 }
 
 /// A loop of the shape taken.
@@ -247,15 +261,12 @@ struct Shape {
     latch: Block,
     /// The single block outside that enters the loop.
     pre: Block,
-    /// Where the latch leaves the loop to.
-    exit: Block,
     /// All its blocks, in the order of the graph, and those that every turn
     /// runs.
     blocks: Vec<Block>,
     always: Vec<Block>,
-    /// The condition of that branch, and whether it stays when it is true.
-    cond: Value,
-    stay_true: bool,
+    /// The branches that leave the loop, in the order a turn runs them.
+    exits: Vec<Exit>,
     /// The phis of the header.
     phis: Vec<Value>,
     /// The other instructions in the order they run, the marks for a
@@ -265,6 +276,19 @@ struct Shape {
     choices: HashMap<Value, Choice>,
     /// Whether each value, by index, is computed in the loop.
     inside: Vec<bool>,
+    /// The ways out that a turn passes before each load, those after the
+    /// first.
+    late: HashMap<Value, usize>,
+}
+
+/// A branch that leaves a loop.
+#[derive(Clone, Copy, Debug)]
+struct Exit {
+    cond: Value,
+    /// Whether the loop goes on when the condition holds.
+    stay_true: bool,
+    /// Where it leaves the loop to.
+    to: Block,
 }
 
 impl Shape {
@@ -284,12 +308,6 @@ impl Shape {
         if !cfg.reachable(pre) {
             return Err("not one block that enters and one latch");
         }
-        let Term::Br(cond, t, e) = f.block(latch).term else { return Err("the latch does not leave the loop") };
-        let (exit, stay_true) = match (t == h, e == h) {
-            (true, false) if !l.contains(e) => (e, true),
-            (false, true) if !l.contains(t) => (t, false),
-            _ => return Err("the latch does not leave the loop"),
-        };
         let mut blocks: Vec<Block> = l.blocks.clone();
         blocks.sort_by_key(|b| cfg.order[b.index()]);
         let mut inside = vec![false; f.insts.len()];
@@ -298,14 +316,16 @@ impl Shape {
         let phis = f.block(h).insts[..nphis].to_vec();
         let mut choices = HashMap::new();
         let mut always = vec![];
+        let mut exits: Vec<Exit> = vec![];
+        let mut late = HashMap::new();
         for &b in &blocks {
-            if b != latch && !matches!(f.block(b).term, Term::Jump(_) | Term::Br(..)) {
+            if !matches!(f.block(b).term, Term::Jump(_) | Term::Br(..)) {
                 return Err("a switch in the loop");
             }
             for &p in f.block(b).insts[..phi_count(f, b)].iter().filter(|_| b != h) {
                 let Inst::Phi(incoming) = f.inst(p) else { unreachable!() };
                 let from = dom.idom[b.index()].ok_or("a block that nothing leads to")?;
-                let mut ways = Ways { f, cfg, to: b, latch, incoming, left: MAX_BRANCHES };
+                let mut ways = Ways { f, cfg, l, to: b, latch, incoming, left: MAX_BRANCHES };
                 choices.insert(p, ways.from(from)?.ok_or("a block that nothing leads to")?);
             }
             // An arm runs for some lanes only: nothing there may be seen
@@ -314,7 +334,8 @@ impl Shape {
             if each {
                 always.push(b);
             }
-            if b != latch && cfg.succs[b.index()].iter().any(|s| cfg.order[s.index()] <= cfg.order[b.index()]) {
+            let back = |s: &Block| l.contains(*s) && cfg.order[s.index()] <= cfg.order[b.index()];
+            if cfg.succs[b.index()].iter().any(|s| if b == latch { *s != h && l.contains(*s) } else { back(s) }) {
                 return Err("a way back inside the loop");
             }
             for (i, &v) in f.block(b).insts.iter().enumerate() {
@@ -326,10 +347,26 @@ impl Shape {
                 if !each && matches!(inst, Inst::Load(..) | Inst::Store(..)) {
                     return Err("an access of memory on some turns only");
                 }
+                if !exits.is_empty() && matches!(inst, Inst::Load(..)) {
+                    late.insert(v, exits.len());
+                }
                 body.push(v);
             }
+            if let Term::Br(cond, t, e) = f.block(b).term
+                && l.contains(t) != l.contains(e)
+            {
+                if !each {
+                    return Err("a way out on some turns only");
+                }
+                let stay_true = l.contains(t);
+                exits.push(Exit { cond, stay_true, to: if stay_true { e } else { t } });
+            }
         }
-        Ok(Shape { header: h, latch, pre, exit, blocks, always, cond, stay_true, phis, body, choices, inside })
+        // One way out alone is that of the latch.
+        if exits.is_empty() || exits.len() == 1 && cfg.succs[latch.index()].iter().all(|&s| l.contains(s)) {
+            return Err("the latch does not leave the loop");
+        }
+        Ok(Shape { header: h, latch, pre, blocks, always, exits, phis, body, choices, inside, late })
     }
 
     fn has(&self, v: Value) -> bool {
@@ -380,6 +417,7 @@ impl Choice {
 struct Ways<'a> {
     f: &'a Function,
     cfg: &'a Cfg,
+    l: &'a Loop,
     to: Block,
     latch: Block,
     incoming: &'a [(Block, Value)],
@@ -410,7 +448,7 @@ impl Ways<'_> {
         if b == self.to {
             return Ok(self.incoming.iter().find(|i| i.0 == from).map(|i| Choice::Of(i.1)));
         }
-        if self.cfg.order[b.index()] > self.cfg.order[self.to.index()] {
+        if !self.l.contains(b) || self.cfg.order[b.index()] > self.cfg.order[self.to.index()] {
             return Ok(None);
         }
         self.from(b)
@@ -586,28 +624,46 @@ struct Plan {
     /// Whether the last turn is always left to the loop as it was: it
     /// leaves values that the vector loop does not.
     leave_one: bool,
+    /// The other ways out of a loop that searches: none for one that counts
+    /// its turns alone.
+    search: Option<search::Search>,
 }
 
 impl Plan {
     /// `nested`: the loop is inside another one.
     fn of(f: &Function, s: Shape, vectors: Vectors, nested: bool) -> Result<Plan, &'static str> {
         let steps = Steps::new(f, &s);
-        let trip = trip::Trip::of(&steps)?;
+        // One of the ways out counts the turns; the others leave before.
+        let (trip, counts) = match s.exits[..] {
+            [e] => (trip::Trip::of(&steps, &e)?, 0),
+            ref all => {
+                let counted = |(i, e)| Some((trip::Trip::of(&steps, e).ok()?, i));
+                all.iter().enumerate().find_map(counted).ok_or(trip::ERR)?
+            }
+        };
         let users = reduce::Users::new(f, &s);
         let mut reductions = HashMap::new();
         for &p in &s.phis {
             if !steps.counters.contains_key(&p) {
+                if s.exits.len() > 1 {
+                    return Err("a search that computes too");
+                }
                 reductions.insert(p, Reduction::of(f, &s, &users, p)?);
             }
         }
         let mut deps = deps::Deps::of(&steps)?;
-        let widths = widths::Widths::of(&steps, &reductions, &deps, vectors)?;
+        let search = match s.exits.len() {
+            1 => None,
+            _ => Some(search::Search::of(&s, &deps, counts)?),
+        };
+        let widths = widths::Widths::of(&steps, &reductions, &deps, search.as_ref(), vectors)?;
         let lanes = widths.lanes;
         if deps.accesses.is_empty() && reductions.is_empty() {
             return Err("nothing to compute");
         }
         let outs = users.outside(f, &s);
-        let leave_one = deps.past()
+        let leave_one = search.is_some()
+            || deps.past()
             || outs
                 .iter()
                 .any(|&v| steps.step(v).is_none() && !reductions.iter().any(|(&p, _)| s.incoming(f, p).1 == v));
@@ -639,6 +695,7 @@ impl Plan {
             None => (one.max(8), trip.cost()),
         };
         let around = AROUND
+            + search.as_ref().map_or(0, |s| s.cost())
             + tests
             + deps.checks.iter().map(deps::Check::cost).sum::<u64>()
             + 4 * (extensions.len() + reductions.len()) as u64;
@@ -663,6 +720,6 @@ impl Plan {
         }
         let all: HashMap<Value, u64> =
             s.phis.iter().chain(&s.body).filter_map(|&v| Some((v, steps.step(v)?))).collect();
-        Ok(Plan { s, steps: all, trip, reductions, widths, deps, extensions, lanes, enough, outs, leave_one })
+        Ok(Plan { s, steps: all, trip, reductions, widths, deps, extensions, lanes, enough, outs, leave_one, search })
     }
 }

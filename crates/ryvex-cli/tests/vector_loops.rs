@@ -11,6 +11,10 @@
 //! - arrays whose first element read or written is the first of a page, and
 //!   the last one the last of a page, the pages around not being accessible.
 //!
+//! Others search: they leave on what they read, at every turn from the first
+//! to the 40th. There the last element that the loop reads is the last of a
+//! page, whatever the greatest number of turns it is given.
+//!
 //! The programs run on this machine and, under QEMU, on AArch64, when its
 //! C library is under `/usr` or `$RYVEX_CROSS_ROOT/usr`.
 //! `RYVEX_VECTOR_LOOPS` says how many programs (4 by default),
@@ -125,6 +129,14 @@ struct test {
        turn touches at its start and at its end. */
     struct { int each, before, after; } d, a, b;
 };
+/* A loop that leaves early gives 8 times the turns it ended, and a number
+   that is not 0 when it did not go through them all. */
+struct search {
+    u64 (*run)(const void *, const void *, long, long);
+    int as, bs, af, bf, least;
+    /* How many elements after that of the turn are read. */
+    int more;
+};
 "#;
 
 const TAIL: &str = r#"
@@ -134,11 +146,56 @@ static char *pages(void) {
     return p + PAGE;
 }
 
+static char *pa, *pb;
+static const long more[] = { 47, 48, 49, 63, 64, 65, 66, 100 };
+
+/* A number of a type, near `x`. */
+static void put(void *p, int size, int floats, long x) {
+    float f = x; double d = x;
+    memcpy(p, floats ? size == 4 ? (void *)&f : (void *)&d : (void *)&x, size);
+}
+
+static void look_for(const struct search *x) {
+    static _Alignas(64) char ra[4096], rb[4096];
+    static const long bases[] = { 7, 0, 97, 200, -2 };
+    /* More turns than any array has elements. */
+    static const long most[] = { 1000, 65536, 0x7fffffff, 0xffffffff, 1L << 40, 0x7fffffffffffffff, -1 };
+    int calls = 0;
+    for (int m = 0; m < 5 * 49; m++) {
+        long n = m % 49 < 41 ? m % 49 : more[m % 49 - 41], base = bases[m / 49];
+        if (n < x->least) continue;
+        for (int hits = 0; hits < 8; hits++) {
+            long ks[] = { base, base + 1, 7, 0, 1000 }, k = ks[calls % 5];
+            char *a = ra + 64, *b = rb + 64;
+            for (int i = -8; i < 120; i++) put(a + i * x->as, x->as, x->af, base), put(b + i * x->bs, x->bs, x->bf, base);
+            for (int i = draw() % 3; i >= 0; i--) {
+                u64 at = draw() % 50, what = draw();
+                long v = what & 1 ? k : what & 2 ? base + 1 : what & 4 ? base - 1 : (long)draw();
+                if (what & 8) put(a + at * x->as, x->as, x->af, v); else put(b + at * x->bs, x->bs, x->bf, v);
+            }
+            u64 r = x->run(a, b, n, k);
+            see(r);
+            /* The elements read, and no other: at the end of a page, then
+               at the start of one. */
+            long read = (r >> 3) + (r & 7 ? 1 : 0) + x->more;
+            char *ea = pa + PAGE - read * x->as, *eb = pb + PAGE - read * x->bs;
+            memcpy(ea, a, read * x->as), memcpy(eb, b, read * x->bs);
+            if (x->run(ea, eb, n, k) != r) see(1);
+            if (r & 7) see(x->run(ea, eb, most[calls % 7], k));
+            u64 by = draw();
+            char *sa = pa + by % 17 * x->as, *sb = pb + (by & 1024 ? by % 17 * x->as / x->bs : (by >> 20) % 17) * x->bs;
+            memcpy(sa, a, read * x->as), memcpy(sb, b, read * x->bs);
+            if (x->run(sa, sb, n, k) != r) see(2);
+            calls++;
+        }
+    }
+}
+
 int main(void) {
     static _Alignas(64) char room[ROOM + 64], other[2 * ROOM];
-    char *pd = pages(), *pa = pages(), *pb = pages();
+    char *pd = pages();
+    pa = pages(), pb = pages();
     if (!pd || !pa || !pb) return 1;
-    static const long more[] = { 47, 48, 49, 63, 64, 65, 66, 100 };
     static const long ks[] = { 0, 1, -1, 3, 100, 255, -128, 40000, 0x7fffffff, 0x123456789 };
     for (int t = 0; t < N; t++) {
         const struct test *x = &tests[t];
@@ -176,6 +233,12 @@ int main(void) {
                 ALL(look, b, x->bs, x->bf);
             }
         printf("%d %016llx\n", t, (unsigned long long)hash);
+    }
+    for (int t = 0; t < M; t++) {
+        hash = 14695981039346656037u;
+        state = t + 1;
+        look_for(&searches[t]);
+        printf("s%d %016llx\n", t, (unsigned long long)hash);
     }
     return 0;
 }
@@ -494,6 +557,107 @@ impl Gen {
         );
         (text, entry)
     }
+
+    /// The function `s{n}`, which leaves on what it reads, and its line in
+    /// `searches`.
+    fn search(&mut self, n: usize) -> (String, String) {
+        let r = &mut self.rng;
+        let any = |r: &mut Rng| match r.below(8) {
+            0 => r.pick(&FLOATS),
+            1..=3 => r.pick(&INTS[..2]),
+            4..=6 => r.pick(&INTS[2..6]),
+            _ => r.pick(&INTS),
+        };
+        let a = any(r);
+        let b = if r.one_in(8) { any(r) } else { a };
+        let style = r.below(10);
+        let pointers = matches!(style, 3..=6);
+        let (mut x, mut y) = if pointers { ("*p", "*q") } else { ("a[i]", "b[i]") };
+        let mut body = String::new();
+        let mut more = 0;
+        // Both read before the first test, or each where it is.
+        if style != 2 && style != 4 && r.one_in(2) {
+            let _ = writeln!(body, "        {} x = {x};", a.0);
+            x = "x";
+            if r.one_in(2) {
+                let _ = writeln!(body, "        {} y = {y};", b.0);
+                y = "y";
+            }
+        } else if !pointers && r.one_in(12) {
+            (y, more) = ("a[i + 1]", 1);
+        }
+        let test = |r: &mut Rng| {
+            let left = match r.below(8) {
+                0 if !a.2 => format!("({x} & {})", r.pick(&["7", "0xf0", "128"])),
+                1 if !a.2 => format!("({x} + 1)"),
+                2 if !a.2 => format!("({})({x} - {})", r.pick(&["u8", "u32", "i16"]), r.pick(&["'0'", "k", "1"])),
+                _ => x.to_string(),
+            };
+            let right = match r.below(8) {
+                0..=3 => y.to_string(),
+                4 | 5 => format!("({})k", a.0),
+                6 => "k".into(),
+                _ => r.pick(&["0", "7", "10", "97", "128"]).into(),
+            };
+            format!("{left} {} {right}", r.pick(&["==", "==", "!=", "!=", "!=", "<", ">="]))
+        };
+        let tests = |r: &mut Rng| {
+            let c = test(r);
+            match r.below(6) {
+                0 => format!("{c} || {}", test(r)),
+                1 => format!("{c} && {}", test(r)),
+                _ => c,
+            }
+        };
+        let many = 1 + r.one_in(3) as u32;
+        let turn = if pointers { "(u64)(p - a)" } else { "(u64)i" };
+        let conditions: Vec<String> = (0..many).map(|_| tests(r)).collect();
+        for (i, c) in conditions.iter().enumerate() {
+            if style == 5 {
+                let _ = writeln!(body, "        if ({c}) return (u64)(p - a) * 8 + {};", i + 1);
+            } else if r.one_in(2) {
+                let _ = writeln!(body, "        if ({c}) return {turn} * 8 + {};", i + 1);
+            } else {
+                let _ = writeln!(body, "        if ({c}) {{ out = {}; break; }}", i + 1);
+            }
+        }
+        if r.one_in(12) {
+            let _ = writeln!(body, "        out ^= {x} == 3 ? 8 : 0;");
+        }
+        let mut least = 0;
+        let t = r.pick(&["int", "u32", "size_t", "long", "u16", "u8", "i16"]);
+        let (head, step, tail) = match style {
+            // The way out in the condition of the loop.
+            2 => {
+                let all: Vec<String> = conditions.iter().map(|c| format!("!({c})")).collect();
+                body = "        i++;\n".into();
+                (format!("while (i < n && {})", all.join(" && ")), "", "\n    out = i < n;")
+            }
+            4 => {
+                body = "        p++, q++;\n".into();
+                (format!("while (p != e && !({}))", conditions[0]), "", "\n    out = p != e;")
+            }
+            3 => ("for (; p < e; p++, q++)".into(), "", ""),
+            5 => ("while (n--)".into(), "        p++, q++;\n", ""),
+            6 => ("for (; n > 0; n--, p++, q++)".into(), "", ""),
+            7 => {
+                least = 1;
+                ("do".into(), "", " while (++i < n);")
+            }
+            _ => (format!("for (i = 0; ({t})i < ({t})n; i++)"), "", ""),
+        };
+        let text = format!(
+            "u64 s{n}(const void *a_, const void *b_, long n, long k_) {{
+    const {0} *a = a_, *p = a, *e = a + (n & 0xffffffffff); const {1} *b = b_, *q = b;
+    {2} k = k_; long i = 0; u64 out = 0;
+    {head} {{\n{body}{step}    }}{tail}\n    return {turn} * 8 + out;\n}}\n\n",
+            a.0,
+            b.0,
+            r.pick(&["u8", "i16", "i32", "u32", "i64"]),
+        );
+        let entry = format!("    {{ s{n}, {}, {}, {}, {}, {least}, {more} }},\n", a.1, b.1, a.2 as u32, b.2 as u32);
+        (text, entry)
+    }
 }
 
 /// The program of a seed.
@@ -516,6 +680,14 @@ fn program(seed: u64) -> String {
         table += &entry;
     }
     let _ = write!(text, "#define N {count}\nstatic const struct test tests[N] = {{\n{table}}};\n");
+    let count = 16;
+    table.clear();
+    for n in 0..count {
+        let (f, entry) = g.search(n);
+        text += &f;
+        table += &entry;
+    }
+    let _ = write!(text, "#define M {count}\nstatic const struct search searches[M] = {{\n{table}}};\n");
     text + TAIL
 }
 
