@@ -381,6 +381,7 @@ en = {
       "Weak symbols, aliases and sections: the attributes weak, weakref, alias, section, used and retain, and #pragma weak, checked against clang and GCC on the same 13 targets."
       "Labels as values (&&label, goto *e), as interpreters use them, and a switch of many cases in a few comparisons on every backend of machine code, by a table of jumps on x86-64 and AArch64."
       "On x86-64 a function may have the convention of Windows or that of System V, whichever the target has, and on Linux ifunc leaves the choice of a function to the loader."
+      "A pointer converted to another type without a cast is an error where GCC 14 and clang 21 both refuse it, a warning where one of them warns; nothing was said before."
       "The vectors of GCC and clang, in the registers of SSE, AVX and NEON."
       "The headers of vectors: <immintrin.h> and those before it, <arm_neon.h> and <arm_acle.h>."
       "Twenty-two C projects build on x86-64, at -O2 or with their own options, and pass their own tests: SQLite (410,763 tests, its 30 failures those of clang), Tcl (34,679, without its network and clock tests), expat, GNU sed, gmp with its inline assembly, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS, libffi, libsodium, jemalloc, liburcu, Concurrency Kit; CMake and Meson work with it. busybox builds too and passes the same checks as with GCC."
@@ -405,7 +406,7 @@ en = {
     {t: "The speed of the generated code" d: "The gap left on one step of an n-body, in instructions under QEMU: 630 against clang's 594 on x86-64, 716 against 615 on i686, 539 against 430 on AArch64 and 1152 against 548 on ARMv7; RISC-V 64 is level, 520 against 521."}
     {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
     {t: "Compilation between machines" d: "Only 127.0.0.1 has been tried: separate machines, authentication and encryption."}
-    {t: "ryvex cc" d: "Inline assembly beyond x86-64, i686 and AArch64, the warnings of GCC, macOS and Windows as hosts, and a simple installation."}
+    {t: "ryvex cc" d: "Inline assembly beyond x86-64, i686 and AArch64, most warnings of GCC, macOS and Windows as hosts, and a simple installation."}
     {t: "Debugging" d: "Steps and backtraces on LoongArch64, MIPS64 and SPARC64; Windows, macOS and WebAssembly."}
     {t: "Incremental builds" d: "A cache shared between machines, C files no longer preprocessed on every build, and no hashing when nothing changed."}
     {t: "Tests against LLVM" d: "The random programs of the IR through llc, more of C, and every 64-bit QEMU target in CI."}
@@ -849,6 +850,7 @@ fr = {
       "Les symboles faibles, les alias et les sections : les attributs weak, weakref, alias, section, used et retain, et #pragma weak, vérifiés face à clang et GCC sur les mêmes 13 cibles."
       "Les étiquettes comme valeurs (&&étiquette, goto *e), telles que les interpréteurs les emploient, et un switch de nombreux cas en quelques comparaisons sur tous les backends de code machine, par une table de sauts sur x86-64 et AArch64."
       "Sur x86-64, une fonction peut avoir la convention de Windows ou celle de System V, quelle que soit la cible, et sur Linux ifunc laisse au chargeur le choix d'une fonction."
+      "Un pointeur converti en un autre type sans transtypage est une erreur là où GCC 14 et clang 21 le refusent tous les deux, un avertissement là où l'un d'eux avertit ; rien n'était dit avant."
       "Les vecteurs de GCC et de clang, dans les registres de SSE, d'AVX et de NEON."
       "Les en-têtes de vecteurs : <immintrin.h> et ceux d'avant, <arm_neon.h> et <arm_acle.h>."
       "Vingt-deux projets C se compilent sur x86-64, à -O2 ou avec leurs propres options, et passent leurs propres tests : SQLite (410 763 tests, ses 30 échecs étant ceux de clang), Tcl (34 679, sans ses tests de réseau et d'horloge), expat, GNU sed, gmp avec son assembleur en ligne, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS, libffi, libsodium, jemalloc, liburcu, Concurrency Kit ; CMake et Meson fonctionnent avec lui. busybox se compile aussi et passe les mêmes contrôles qu'avec GCC."
@@ -873,7 +875,7 @@ fr = {
     {t: "La vitesse du code généré" d: "L'écart qui reste sur un pas d'un n-body, en instructions sous QEMU : 630 contre 594 pour clang sur x86-64, 716 contre 615 sur i686, 539 contre 430 sur AArch64 et 1152 contre 548 sur ARMv7 ; RISC-V 64 est à égalité, 520 contre 521."}
     {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
     {t: "La compilation entre machines" d: "Seul 127.0.0.1 a été essayé : des machines séparées, l'authentification et le chiffrement."}
-    {t: "ryvex cc" d: "L'assembleur en ligne ailleurs que sur x86-64, i686 et AArch64, les avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
+    {t: "ryvex cc" d: "L'assembleur en ligne ailleurs que sur x86-64, i686 et AArch64, la plupart des avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
     {t: "Le débogage" d: "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64 ; Windows, macOS et WebAssembly."}
     {t: "Les compilations incrémentales" d: "Un cache partagé entre machines, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
     {t: "Les tests face à LLVM" d: "Les programmes aléatoires de l'IR passés par llc, plus de C, et toutes les cibles QEMU 64 bits en CI."}
@@ -1317,6 +1319,7 @@ es = {
       "Los símbolos débiles, los alias y las secciones: los atributos weak, weakref, alias, section, used y retain, y #pragma weak, comprobados frente a clang y GCC en los mismos 13 destinos."
       "Las etiquetas como valores (&&etiqueta, goto *e), tal como las usan los intérpretes, y un switch de muchos casos en unas pocas comparaciones en todos los backends de código máquina, mediante una tabla de saltos en x86-64 y AArch64."
       "En x86-64 una función puede tener la convención de Windows o la de System V, sea cual sea el destino, y en Linux ifunc deja al cargador la elección de una función."
+      "Un puntero convertido a otro tipo sin conversión explícita es un error donde GCC 14 y clang 21 lo rechazan ambos, un aviso donde uno de ellos avisa; antes no se decía nada."
       "Los vectores de GCC y clang, en los registros de SSE, AVX y NEON."
       "Las cabeceras de vectores: <immintrin.h> y las anteriores, <arm_neon.h> y <arm_acle.h>."
       "Veintidós proyectos de C se compilan en x86-64, con -O2 o con sus propias opciones, y pasan sus propias pruebas: SQLite (410 763 pruebas, sus 30 fallos son los de clang), Tcl (34 679, sin sus pruebas de red y de reloj), expat, GNU sed, gmp con su ensamblador en línea, libpng, pixman, xz, zlib, Lua, zstd, lz4, bzip2, pcre2, jansson, tcc, QuickJS, libffi, libsodium, jemalloc, liburcu, Concurrency Kit; CMake y Meson funcionan con él. busybox también se compila y pasa las mismas comprobaciones que con GCC."
@@ -1341,7 +1344,7 @@ es = {
     {t: "La velocidad del código generado" d: "La distancia que queda en un paso de un n-body, en instrucciones bajo QEMU: 630 frente a 594 de clang en x86-64, 716 frente a 615 en i686, 539 frente a 430 en AArch64 y 1152 frente a 548 en ARMv7; RISC-V 64 está a la par, 520 frente a 521."}
     {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
     {t: "La compilación entre máquinas" d: "Solo se ha probado 127.0.0.1: máquinas separadas, autenticación y cifrado."}
-    {t: "ryvex cc" d: "El ensamblador en línea fuera de x86-64, i686 y AArch64, las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
+    {t: "ryvex cc" d: "El ensamblador en línea fuera de x86-64, i686 y AArch64, la mayoría de las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
     {t: "La depuración" d: "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64; Windows, macOS y WebAssembly."}
     {t: "Las compilaciones incrementales" d: "Una caché compartida entre máquinas, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}
     {t: "Las pruebas frente a LLVM" d: "Los programas aleatorios de la IR pasados por llc, más de C, y todos los destinos QEMU de 64 bits en CI."}
