@@ -70,6 +70,12 @@ impl Fx<'_, '_> {
         // any case.
         let undefined = !store && matches!(value.value, Operand::Const(Const::Undef | Const::Poison));
         let packed = matches!(op, "expandload" | "compressstore");
+        if matches!(op, "load" | "store") {
+            // A lane passed through that is undefined is a constant 0 here.
+            if let Some(r) = self.whole_masked(&value.ty, addrs[0], &bits, &vals, store) {
+                return Ok(r);
+            }
+        }
         let scratch = match bits.iter().any(|&b| self.known(b).is_none()) {
             true => Some(self.masked_scratch()?),
             false => None,

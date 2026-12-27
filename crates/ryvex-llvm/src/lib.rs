@@ -181,6 +181,7 @@ mod intrinsics;
 mod labels;
 mod lanes;
 mod lexer;
+mod mask;
 mod masked;
 mod memory;
 mod module_asm;

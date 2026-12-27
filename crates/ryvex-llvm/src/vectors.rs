@@ -92,6 +92,20 @@ impl Fx<'_, '_> {
             .then(|| self.push(Inst::VHalf(w, k / n as u8), Some(vt)))
     }
 
+    /// Whether the elements are those of a vector already, which
+    /// [`Fx::pack`] gives without putting them in lane by lane.
+    pub(crate) fn is_packed(&self, vt: Type, elems: &[Value]) -> bool {
+        let n = vt.lanes() as usize;
+        let whole = |t: Type, e: &[Value]| self.run(e).is_some_and(|(v, k)| k == 0 && self.ty(v) == t);
+        if whole(vt, elems) {
+            return true;
+        }
+        if vt.is_wide() {
+            return elems.len() == n && elems.chunks(n / 2).all(|half| whole(vt.half(), half));
+        }
+        elems.len() == n && self.run(elems).is_some_and(|(v, _)| self.ty(v) == vt.wide())
+    }
+
     /// The elements of a vector.
     pub fn unpack(&mut self, v: Value) -> Vec<Value> {
         let n = self.ty(v).lanes();
@@ -105,13 +119,16 @@ impl Fx<'_, '_> {
     }
 
     /// Takes out of the function the lanes of vectors that nothing reads
-    /// and the vectors made only for them: unpacking a vector takes all its
+    /// and the vectors made only for them, and what was made in case it was
+    /// read ([`Fx::in_case`]): unpacking a vector takes all its
     /// elements, of which most programs read a few or none, and without
     /// the optimizer (-O0) each would cost an instruction.
     pub fn drop_unread_lanes(&mut self) {
+        let optional = self.optional();
         let f = &mut self.f;
         let pure = |f: &ryvex_ir::Function, v: Value| match f.inst(v) {
             Inst::VExtract(..) | Inst::VInsert(..) | Inst::VConst(_) | Inst::VSplat(_) | Inst::VShuffle(..) => true,
+            Inst::VBin(..) | Inst::VIcmp(..) | Inst::VFcmp(..) | Inst::VHalf(..) | Inst::VConcat(..) => true,
             Inst::Cast(_, x) => f.value_type(v).is_vector() && f.value_type(*x).is_vector(),
             _ => false,
         };
@@ -119,7 +136,7 @@ impl Fx<'_, '_> {
         let mut dropped = vec![false; f.insts.len()];
         let mut work: Vec<Value> = f.blocks.iter().flat_map(|b| &b.insts).copied().collect();
         while let Some(v) = work.pop() {
-            if dropped[v.index()] || uses[v.index()] > 0 || !pure(f, v) {
+            if dropped[v.index()] || uses[v.index()] > 0 || !(optional[v.index()] || pure(f, v)) {
                 continue;
             }
             dropped[v.index()] = true;
@@ -214,6 +231,20 @@ impl Fx<'_, '_> {
             _ => return None,
         };
         let x = self.pack(vt, a);
+        if matches!(ir, BinOp::Add | BinOp::Sub) {
+            // 1 added where a mask is ones: the mask, -1, taken away.
+            let y = self.pack(vt, b);
+            let other = if ir == BinOp::Add { BinOp::Sub } else { BinOp::Add };
+            let found = match (self.extended_mask(y), self.extended_mask(x)) {
+                (Some(m), _) => Some((x, m)),
+                (None, Some(m)) if ir == BinOp::Add => Some((y, m)),
+                _ => None,
+            };
+            if let Some((x, m)) = found {
+                let r = self.push(Inst::VBin(other, x, m), Some(vt));
+                return Some(self.unpack_n(r, n));
+            }
+        }
         let r = if matches!(ir, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
             // The same count in every element, below the bits of one (LLVM
             // gives poison beyond): the IR shifts by one count.

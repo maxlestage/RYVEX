@@ -150,7 +150,11 @@ impl Fx<'_, '_> {
         let zeros = self.operand(&ints, &Operand::Const(Const::Zero))?;
         let signs = self.icmp_op(cond, &ints, v, zeros)?;
         let all = Ty::Int(n as u32);
-        let mask = self.convert("bitcast", &Ty::Vector(n, Box::new(Ty::Int(1))), signs, &all)?;
+        let flags = Ty::Vector(n, Box::new(Ty::Int(1)));
+        let mask = match self.mask_convert("bitcast", &flags, &signs, &all) {
+            Some(mask) => mask,
+            None => self.convert("bitcast", &flags, signs, &all)?,
+        };
         self.convert("zext", &all, mask, ret)
     }
 
@@ -407,6 +411,9 @@ impl Fx<'_, '_> {
             }
             "abs" => {
                 let x = self.arg(a(0)?)?;
+                if let Some(r) = self.vector_abs(ty, &x) {
+                    return Ok(r);
+                }
                 let mut out = vec![];
                 for v in x {
                     let t = self.ty(v);
@@ -424,6 +431,9 @@ impl Fx<'_, '_> {
             "smax" | "smin" | "umax" | "umin" => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
+                if let Some(r) = self.vector_compared(base, ty, &x, &y) {
+                    return Ok(r);
+                }
                 let cond = match base {
                     "smax" => "sgt",
                     "smin" => "slt",
@@ -472,6 +482,11 @@ impl Fx<'_, '_> {
             "fabs" | "copysign" => {
                 let x = self.arg(a(0)?)?;
                 let y = if base == "copysign" { Some(self.arg(a(1)?)?) } else { None };
+                if y.is_none()
+                    && let Some(r) = self.vector_fabs(ty, &x)
+                {
+                    return Ok(r);
+                }
                 let mut out = vec![];
                 for (i, v) in x.into_iter().enumerate() {
                     let t = self.ty(v);
@@ -568,6 +583,9 @@ impl Fx<'_, '_> {
             "minnum" | "maxnum" => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
+                if let Some(r) = self.vector_minmax(base == "maxnum", ty, &x, &y) {
+                    return Ok(r);
+                }
                 Ok(x.into_iter().zip(y).map(|(x, y)| self.minmax(base == "maxnum", x, y)).collect())
             }
             // Roundings to an integral value, exact, as the C library
@@ -748,6 +766,9 @@ impl Fx<'_, '_> {
                 if self.is_i128(ty) {
                     return self.i128_saturated(base, &x, &y);
                 }
+                if let Some(r) = self.vector_compared(base, ty, &x, &y) {
+                    return Ok(r);
+                }
                 let bits = self.word_bits(ty)?;
                 let mut out = vec![];
                 for i in 0..x.len() {
@@ -776,6 +797,12 @@ impl Fx<'_, '_> {
                 let op = parts.get(2).copied().unwrap_or("");
                 let (start, vec_arg) = if matches!(op, "fadd" | "fmul") { (Some(a(0)?), a(1)?) } else { (None, a(0)?) };
                 let v = self.arg(vec_arg)?;
+                // Whether one is set, or each: of a mask held whole.
+                if matches!(op, "or" | "and")
+                    && let Some(r) = self.mask_test(&v, op == "and")
+                {
+                    return Ok(vec![r]);
+                }
                 let (_, e) = self.lanes(&vec_arg.ty)?;
                 let sc = self.scalar(&e)?;
                 let mut acc = match start {
@@ -846,6 +873,9 @@ impl Fx<'_, '_> {
                 // The index of the first element that is not zero, or the count.
                 let x = self.arg(a(0)?)?;
                 let t = self.scalar(ret)?.ty();
+                if let Some(first) = self.first_set(&x) {
+                    return Ok(vec![self.resize(first, t)]);
+                }
                 let mut r = self.iconst(t, x.len() as u64);
                 for (i, &b) in x.iter().enumerate().rev() {
                     let k = self.iconst(t, i as u64);

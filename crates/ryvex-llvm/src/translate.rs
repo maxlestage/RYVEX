@@ -1212,6 +1212,11 @@ pub(crate) struct Fx<'a, 'm> {
     /// x86-64: the function is for processors with `cmpxchg16b` (`+cx16`
     /// among its `"target-features"`).
     pub cx16: bool,
+    /// The vectors of `i1` held whole ([`crate::mask`]).
+    pub masks: crate::mask::Masks,
+    /// Their phis: the mask, its type, the number of its elements, the type
+    /// of LLVM and its incoming pairs.
+    mphis: Vec<PendingVectorPhi<'m>>,
 }
 
 /// The translation of a function, and the operands of its `freeze`s, for
@@ -1246,6 +1251,8 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         wrap: Wrap::NONE,
         frozen: vec![],
         cx16: crate::has_cx16(cx.m, lf),
+        masks: Default::default(),
+        mphis: vec![],
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -1262,7 +1269,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         let at = if e.line > 0 { e.line } else { line };
         Error::new(at, format!("in @{}: {}", lf.name, e.message))
     })?;
-    fx.drop_unread_lanes();
+    fx.settle_masks();
     let mut marked = std::mem::take(&mut fx.contract);
     // A product read through a `freeze` is not fused, as LLVM leaves it.
     if !fx.frozen.is_empty() {
@@ -2067,8 +2074,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         // The phis of vectors: the elements of each incoming value packed
         // at the end of its block.
-        let vphis = std::mem::take(&mut self.vphis);
-        for (p, vt, n, ty, incoming) in vphis {
+        let vphis = std::mem::take(&mut self.vphis).into_iter().map(|p| (p, false));
+        let mphis = std::mem::take(&mut self.mphis).into_iter().map(|p| (p, true));
+        for ((p, vt, n, ty, incoming), mask) in vphis.chain(mphis) {
             let mut list: Vec<(Block, Value)> = vec![];
             for (op, pred) in incoming {
                 let Some(&end) = self.ends.get(pred) else { continue };
@@ -2081,7 +2089,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if vals.len() != n {
                     return err("a phi of values of different types");
                 }
-                let v = self.pack(vt, &vals);
+                let v = if mask { self.mask_whole(vt, &vals) } else { self.pack(vt, &vals) };
                 self.cur = saved;
                 list.push((end, v));
             }
@@ -2539,6 +2547,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Bin { op, ty, a, b, contract, nsw, nuw } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
+                if let Some(m) = self.mask_bin(op, &x, &y) {
+                    return self.with_mask(Some(m), |fx| fx.binop(op, ty, x, y));
+                }
                 let r = match self.vector_bin(op, ty, &x, &y) {
                     Some(r) => r,
                     None => {
@@ -2577,6 +2588,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Icmp { cond, ty, a, b } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
+                if let Some(r) = self.word_test(cond, ty, &x, &y) {
+                    return Ok(vec![r]);
+                }
                 self.icmp_op(cond, ty, x, y)?
             }
             InstKind::Fcmp { cond, ty, a, b } => {
@@ -2586,15 +2600,21 @@ impl<'a, 'm> Fx<'a, 'm> {
                     return Ok(vec![self.x87_cmp(cond, &x, &y)?]);
                 }
                 let half = self.is_half(ty)?;
-                let mut out = vec![];
-                for (p, q) in x.into_iter().zip(y) {
-                    let (p, q) = if half { (self.widened_half(p), self.widened_half(q)) } else { (p, q) };
-                    out.push(self.fcmp_op(cond, p, q)?);
-                }
-                out
+                let mask = self.vector_fcmp(cond, ty, &x, &y);
+                self.with_mask(mask, |fx| {
+                    let mut out = vec![];
+                    for (p, q) in x.into_iter().zip(y) {
+                        let (p, q) = if half { (fx.widened_half(p), fx.widened_half(q)) } else { (p, q) };
+                        out.push(fx.fcmp_op(cond, p, q)?);
+                    }
+                    Ok(out)
+                })?
             }
             InstKind::Cast { op, value, to } => {
                 let v = self.typed(value)?;
+                if let Some(r) = self.mask_convert(op, &value.ty, &v, to) {
+                    return Ok(r);
+                }
                 match self.vector_convert(op, &value.ty, &v, to) {
                     Some(r) => r,
                     None => self.convert(op, &value.ty, v, to)?,
@@ -2605,15 +2625,24 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let x = self.typed(a)?;
                 let y = self.typed(b)?;
                 if c.len() == 1 {
+                    if let Some(r) = self.whole_select(c[0], &a.ty, &x, &y) {
+                        return Ok(r);
+                    }
                     x.into_iter().zip(y).map(|(p, q)| self.select(c[0], p, q)).collect()
                 } else {
-                    // A vector of conditions: element by element.
-                    let per = x.len() / c.len().max(1);
-                    let mut out = vec![];
-                    for (i, (p, q)) in x.into_iter().zip(y).enumerate() {
-                        out.push(self.select(c[i / per.max(1)], p, q));
+                    // A vector of conditions: whole, or element by element.
+                    if let Some(r) = self.vector_select(&c, &a.ty, &x, &y) {
+                        return Ok(r);
                     }
-                    out
+                    let mask = self.mask_select(&c, &a.ty, &x, &y);
+                    let per = x.len() / c.len().max(1);
+                    self.with_mask(mask, |fx| {
+                        let mut out = vec![];
+                        for (i, (p, q)) in x.into_iter().zip(y).enumerate() {
+                            out.push(fx.select(c[i / per.max(1)], p, q));
+                        }
+                        Ok(out)
+                    })?
                 }
             }
             InstKind::Alloca { ty, count, align } => {
@@ -2684,6 +2713,15 @@ impl<'a, 'm> Fx<'a, 'm> {
                 block.insts.insert(at, v);
                 self.vphis.push((v, vt, n, ty.clone(), incoming));
                 self.unpack_n(v, n)
+            }
+            InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.mask_of_phi(ty, incoming) => {
+                let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
+                let block = &mut self.f.blocks[self.cur.index()];
+                let at =
+                    block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
+                block.insts.insert(at, v);
+                self.mphis.push((v, vt, n, ty.clone(), incoming));
+                self.phi_elements(v, n)
             }
             InstKind::Phi { ty, incoming } => {
                 let leaves = self.leaves(ty)?;
@@ -2869,6 +2907,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     if let Inst::VExtract(whole, _) = *self.f.inst(v) {
                         self.frozen.push(whole);
                     }
+                    self.frozen.extend(self.mask_vector(v));
                 }
                 r
             }
@@ -3339,19 +3378,20 @@ impl<'a, 'm> Fx<'a, 'm> {
             c => return err(format!("unknown condition {c}")),
         };
         let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
-        let mut out = vec![];
-        for (x, y) in a.into_iter().zip(b) {
-            let (x, y) = match sc {
-                Sc::Int(bits) if signed && !native(bits) => (self.sext_in(x, bits), self.sext_in(y, bits)),
-                // A pointer of 32 bits is never negative in the IR.
-                Sc::Ptr if signed && self.lay().ptr_bytes == 4 => {
-                    (self.resize(x, Type::I32), self.resize(y, Type::I32))
-                }
-                _ => (x, y),
-            };
-            out.push(self.icmp(c, x, y));
-        }
-        Ok(out)
+        let mask = self.vector_icmp(c, ty, &a, &b);
+        self.with_mask(mask, |fx| {
+            let mut out = vec![];
+            for (x, y) in a.into_iter().zip(b) {
+                let (x, y) = match sc {
+                    Sc::Int(bits) if signed && !native(bits) => (fx.sext_in(x, bits), fx.sext_in(y, bits)),
+                    // A pointer of 32 bits is never negative in the IR.
+                    Sc::Ptr if signed && fx.lay().ptr_bytes == 4 => (fx.resize(x, Type::I32), fx.resize(y, Type::I32)),
+                    _ => (x, y),
+                };
+                out.push(fx.icmp(c, x, y));
+            }
+            Ok(out)
+        })
     }
 
     pub fn fcmp_op(&mut self, cond: &str, x: Value, y: Value) -> Result<Value, Error> {
