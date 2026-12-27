@@ -23,6 +23,9 @@ pub struct SourceFile {
     /// Where it was read from, if it is on disk.
     pub path: Option<PathBuf>,
     pub text: Rc<str>,
+    /// A header of the system or of RYVEX, whose conversions nothing is said
+    /// of ([`crate::conversions`]).
+    pub system: bool,
 }
 
 /// The files of one compilation, by index.
@@ -33,7 +36,7 @@ pub struct SourceMap {
 
 impl SourceMap {
     pub fn add(&mut self, name: String, path: Option<PathBuf>, text: Rc<str>) -> u32 {
-        self.files.push(SourceFile { name, path, text });
+        self.files.push(SourceFile { name, path, text, system: false });
         self.files.len() as u32 - 1
     }
 

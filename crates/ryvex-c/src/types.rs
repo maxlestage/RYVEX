@@ -1558,8 +1558,8 @@ impl Types {
             (Type::Func(f), Type::Func(g)) => {
                 f.conv == g.conv
                     && compatible(&f.ret, &g.ret)
-                    && (!f.prototyped
-                        || !g.prototyped
+                    && (!f.prototyped && (!strict || takes_promoted(g))
+                        || !g.prototyped && (!strict || takes_promoted(f))
                         || (f.variadic == g.variadic
                             && f.params.len() == g.params.len()
                             && f.params.iter().zip(&g.params).all(|(x, y)| {
@@ -1611,6 +1611,19 @@ impl Types {
             _ => a.clone(),
         }
     }
+}
+
+/// Whether a function may be called without its prototype: with a fixed
+/// number of arguments, each of a type that the default promotions leave as
+/// it is (C17 6.7.6.3p15).
+fn takes_promoted(f: &FuncType) -> bool {
+    !f.prototyped
+        || !f.variadic
+            && f.params.iter().all(|p| match p.unqualified() {
+                Type::Int(k, ..) => *k >= IntKind::Int,
+                Type::Float | Type::Half(_) => false,
+                _ => true,
+            })
 }
 
 /// The integer promotions: types narrower than `int` become `int`, and an

@@ -47,7 +47,7 @@ impl Parser {
             };
             let at = e.loc;
             let to = self.neon_type(row, kind, loc)?;
-            let e = self.assign_conv(e, &to, "argument passing")?;
+            let e = self.intrinsic_argument(e, &to)?;
             if let Some((low, high)) = range {
                 // Another expression may be the parameter of a function that
                 // becomes a part of its callers: the generator of code asks

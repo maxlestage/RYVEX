@@ -366,7 +366,7 @@ impl Parser {
             // instruction for it, one that never faults.
             "prefetch" => {
                 let args = self.some_arguments(name, 1, 3, loc)?;
-                let place = self.assign_conv(args[0].clone(), &pointer, "argument passing")?;
+                let place = self.assign_unsaid(args[0].clone(), &pointer, "argument passing")?;
                 let mut levels = [0, 3];
                 for ((a, most), level) in args[1..].iter().zip([1, 3]).zip(&mut levels) {
                     *level = self.level(name, a, most)?;
@@ -387,7 +387,7 @@ impl Parser {
             }
             "assume_aligned" => {
                 let mut args = self.some_arguments(name, 2, 3, loc)?;
-                let p = self.assign_conv(args.remove(0), &pointer, "argument passing")?;
+                let p = self.assign_unsaid(args.remove(0), &pointer, "argument passing")?;
                 match consteval::int(&args[0], &self.types) {
                     Some(n) if n > 0 && (n as u64).is_power_of_two() => {}
                     _ => return err(args[0].loc, "requested alignment is not a power of 2"),

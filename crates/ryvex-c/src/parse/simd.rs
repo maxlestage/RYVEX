@@ -43,7 +43,7 @@ impl Parser {
         for (i, (e, &kind)) in args.into_iter().zip(&row.params).enumerate() {
             let at = e.loc;
             let to = self.kind_type(kind);
-            let e = self.assign_conv(e, &to, "argument passing")?;
+            let e = self.intrinsic_argument(e, &to)?;
             if let Kind::Constant(most) = kind
                 && let Some(n) = consteval::int(&e, &self.types)
                 && !(0..=i64::from(most)).contains(&n)

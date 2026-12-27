@@ -690,6 +690,10 @@ pub struct Unit {
     /// if the optimizer leaves them: where each is and the message, the call
     /// `n` being one of the symbol [`crate::fortify::refused`]`(n)`.
     pub refused: Vec<(Loc, String)>,
+    /// The warnings, and where each is.
+    pub warnings: Vec<(Loc, String)>,
+    /// Whether there was something to say of a header of the system.
+    pub unsaid: bool,
     /// The section `__attribute__((section(...)))` names for a function or a
     /// variable, by symbol (those only declared too).
     pub sections: HashMap<Rc<str>, Rc<str>>,

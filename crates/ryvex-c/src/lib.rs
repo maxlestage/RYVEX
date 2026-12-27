@@ -197,6 +197,12 @@
 //! and in C94; the editions of ISO before C23 have the trigraphs
 //! ([`lex::Syntax`]).
 //!
+//! The conversions of pointers that C asks a cast for are errors where GCC
+//! 14 and clang 21 both refuse them (between a pointer and an integer,
+//! between functions of other types), and warnings where one of them warns
+//! ([`conversions`], [`Compiled::warnings`]): the options and the pragmas
+//! of both change that. There are no other warnings.
+//!
 //! No type reaches 2^61 bytes, or 2^32 on the targets of 32 bits, as with
 //! clang. The operands of `sizeof` and `typeof` whose type has a variable
 //! length are evaluated, as C says.
@@ -423,6 +429,7 @@ pub mod codegen;
 pub mod complex;
 pub mod consteval;
 pub mod contract;
+pub mod conversions;
 pub mod cpuid;
 pub mod debug;
 pub mod diag;
@@ -570,6 +577,8 @@ pub struct Options {
     /// The same for a declaration without a type, an `int`
     /// (`-Wno-implicit-int`).
     pub implicit_int: bool,
+    /// What the options say of the conversions of pointers without a cast.
+    pub conversions: conversions::Asked,
     /// Whether the edition is that of ISO (`-std=c99`) and not that of GNU
     /// (`-std=gnu99`), which has no trigraphs, and in C89 the digraphs and
     /// the comments of one line ([`Options::syntax`]). `__STRICT_ANSI__` is
@@ -595,6 +604,9 @@ pub struct Dialect {
     pub implicit_functions: bool,
     /// [`Options::implicit_int`], or C89.
     pub implicit_int: bool,
+    /// What is said of the conversions of pointers without a cast
+    /// ([`Options::conversions`]).
+    pub conversions: conversions::Conversions,
     /// [`Options::gnu89_inline`], or C89.
     pub gnu_inline: bool,
     /// Whether `asm` is an identifier as any other: in the editions of ISO.
@@ -639,6 +651,7 @@ impl Options {
             c23,
             implicit_functions: c89 || self.implicit_functions && !c23,
             implicit_int: c89 || self.implicit_int && !c23,
+            conversions: self.conversions.conversions(c89),
             gnu_inline: c89 || self.gnu89_inline,
             no_asm: self.iso,
             no_typeof: self.iso && !c23,
@@ -772,6 +785,7 @@ impl Default for Options {
             position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
             implicit_int: false,
+            conversions: conversions::Asked::default(),
             iso: false,
             trigraphs: None,
             assembler: false,
@@ -850,6 +864,12 @@ pub struct Compiled {
     /// the number each has in the module: [`optimize_unit`] gives those of the
     /// calls the optimizer leaves.
     pub refused: Vec<Diagnostic>,
+    /// The warnings of the unit, in their order.
+    pub warnings: Vec<Diagnostic>,
+    /// Whether something was left unsaid because it is in a header of the
+    /// system: another unit of the same tokens, in other files, may have
+    /// something to say.
+    pub unsaid: bool,
 }
 
 impl Compiled {
@@ -954,7 +974,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 40\0");
+        out.extend_from_slice(b"ryvex-c front-end 41\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -988,6 +1008,7 @@ impl Preprocessed {
                 out.extend_from_slice(name);
             }
         }
+        out.extend_from_slice(&d.conversions.key());
         for t in &self.tokens {
             let kind = match t.kind {
                 lex::Kind::Ident | lex::Kind::Name => b'i',
@@ -1022,6 +1043,11 @@ impl Preprocessed {
         for w in &self.pragmas.weaks {
             let target = w.target.as_deref().map(|t| format!(" = {t}")).unwrap_or_default();
             out.extend_from_slice(format!("weak {}{target}\0", w.name).as_bytes());
+        }
+        for (at, said, _) in &self.pragmas.diagnostics {
+            out.extend_from_slice(b"diagnostic ");
+            out.extend_from_slice(&said.key());
+            out.extend_from_slice(&(*at as u64).to_le_bytes());
         }
         for t in &self.pragmas.targets {
             out.extend_from_slice(format!("target {} {}\0", t.at, t.cpu.names()).as_bytes());
@@ -1090,6 +1116,9 @@ impl Preprocessed {
         }
         for (at, on, _) in &self.pragmas.fenvs {
             pragmas.push((*at, format!("STDC FENV_ACCESS {}", if *on { "ON" } else { "OFF" })));
+        }
+        for (at, _, text) in &self.pragmas.diagnostics {
+            pragmas.push((*at, text.clone()));
         }
         for t in &self.pragmas.targets {
             pragmas.push((t.at, t.text.clone()));
@@ -1267,6 +1296,8 @@ fn preprocess_source(
         fenvs: std::mem::take(&mut pp.fenv),
         weaks: std::mem::take(&mut pp.weaks),
         targets: std::mem::take(&mut pp.targets),
+        diagnostics: std::mem::take(&mut pp.diagnostics.said),
+        system_files: pp.map.files.iter().map(|f| f.system).collect(),
     };
     Ok(Preprocessed {
         tokens,
@@ -1354,7 +1385,19 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     visibility.sort();
     let assembly = unit.assembly.iter().map(|(text, loc)| marker(&map, *loc) + text + "\n").collect();
     let refused = unit.refused.iter().map(|(loc, m)| Diagnostic::at(Severity::Error, m, *loc, &map)).collect();
-    Ok((Compiled { module, variadic, visibility, frames, fast_contract, assembly, refused }, info))
+    let warnings = unit.warnings.iter().map(|(loc, m)| Diagnostic::at(Severity::Warning, m, *loc, &map)).collect();
+    let compiled = Compiled {
+        module,
+        variadic,
+        visibility,
+        frames,
+        fast_contract,
+        assembly,
+        refused,
+        warnings,
+        unsaid: unit.unsaid,
+    };
+    Ok((compiled, info))
 }
 
 /// The last step of [`compile_unit`]: the roundings of the C library in

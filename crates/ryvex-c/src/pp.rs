@@ -9,6 +9,7 @@
 //! The end of each file is marked by a token of kind [`Kind::Eof`], so that
 //! the conditionals of a file must close in it.
 
+use crate::conversions::{Asked, Conversions};
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Syntax, Token, source_text, tokenize};
 use crate::parse::{MAX_NESTING, TargetPragma, WeakPragma};
@@ -267,6 +268,8 @@ pub struct Preprocessor {
     once: HashSet<PathBuf>,
     cache: HashMap<PathBuf, Cached>,
     search: Vec<SearchDir>,
+    /// The first directory of `search` that is of the system.
+    first_system: usize,
     /// Where `#include "..."` looks after the directory of the file that
     /// includes, before [`Preprocessor::search`] (`-iquote`).
     quote: Vec<PathBuf>,
@@ -304,6 +307,9 @@ pub struct Preprocessor {
     /// The pragmas that say which extensions of the processor the functions
     /// after them may use.
     pub targets: Vec<TargetPragma>,
+    /// `#pragma GCC diagnostic` (or `clang diagnostic`) about what
+    /// [`crate::conversions`] says.
+    pub diagnostics: DiagnosticPragmas,
     /// What `#pragma GCC push_options` saved, and `#pragma clang attribute
     /// push`.
     saved_targets: [Vec<Features>; 2],
@@ -325,24 +331,7 @@ pub fn system_include_dirs(target: Target) -> Vec<PathBuf> {
 /// in for a target that has none.
 fn system_dirs(target: Target) -> (Vec<PathBuf>, bool) {
     let arch = target.arch;
-    let triple = match arch {
-        Arch::X86_64 => "x86_64-linux-gnu",
-        Arch::Aarch64 => "aarch64-linux-gnu",
-        Arch::Riscv64 => "riscv64-linux-gnu",
-        Arch::Loongarch64 => "loongarch64-linux-gnu",
-        Arch::Ppc64le => "powerpc64le-linux-gnu",
-        Arch::Mips64el => "mips64el-linux-gnuabi64",
-        Arch::Mips64 => "mips64-linux-gnuabi64",
-        Arch::S390x => "s390x-linux-gnu",
-        Arch::Ppc64 => "powerpc64-linux-gnu",
-        Arch::Sparc64 => "sparc64-linux-gnu",
-        Arch::I686 => "i386-linux-gnu",
-        Arch::Riscv32 => "riscv32-linux-gnu",
-        // The soft-float convention (`ryvex_codegen::arm`): Debian's armel.
-        Arch::Armv7 if !ryvex_codegen::arm::current().hard_float => "arm-linux-gnueabi",
-        Arch::Armv7 => "arm-linux-gnueabihf",
-        Arch::Wasm32 => "wasm32",
-    };
+    let triple = multiarch_name(arch);
     // The GNU C library of big-endian PowerPC64 has the headers of ELFv1
     // only: a program of ELFv2 does not compile with them.
     let ours = Arch::host() != Some(arch) && (arch != Arch::Ppc64 || target.abi == Abi::Elfv1);
@@ -376,6 +365,29 @@ fn system_dirs(target: Target) -> (Vec<PathBuf>, bool) {
     }
     dirs.push(PathBuf::from("/usr/include"));
     (dirs, false)
+}
+
+/// The name Debian gives the files of an architecture under `/usr/lib` and
+/// `/usr/include`.
+fn multiarch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "x86_64-linux-gnu",
+        Arch::Aarch64 => "aarch64-linux-gnu",
+        Arch::Riscv64 => "riscv64-linux-gnu",
+        Arch::Loongarch64 => "loongarch64-linux-gnu",
+        Arch::Ppc64le => "powerpc64le-linux-gnu",
+        Arch::Mips64el => "mips64el-linux-gnuabi64",
+        Arch::Mips64 => "mips64-linux-gnuabi64",
+        Arch::S390x => "s390x-linux-gnu",
+        Arch::Ppc64 => "powerpc64-linux-gnu",
+        Arch::Sparc64 => "sparc64-linux-gnu",
+        Arch::I686 => "i386-linux-gnu",
+        Arch::Riscv32 => "riscv32-linux-gnu",
+        // The soft-float convention (`ryvex_codegen::arm`): Debian's armel.
+        Arch::Armv7 if !ryvex_codegen::arm::current().hard_float => "arm-linux-gnueabi",
+        Arch::Armv7 => "arm-linux-gnueabihf",
+        Arch::Wasm32 => "wasm32",
+    }
 }
 
 /// The macros of a `long double` that is the binary128 of IEEE 754, with
@@ -1448,6 +1460,58 @@ fn c_attribute(args: &[Token], target: Target) -> u32 {
     }
 }
 
+/// What the pragmas `GCC diagnostic` say of the conversions of pointers
+/// ([`crate::conversions`]); those about other warnings are left.
+#[derive(Default)]
+pub struct DiagnosticPragmas {
+    /// What is said now, and whether the edition is one before C99.
+    asked: Asked,
+    c89: bool,
+    /// What `push` saved, and where each was, until one after it matters.
+    saved: Vec<(Asked, Option<usize>)>,
+    /// Those that matter: the index of the first token given to the parser
+    /// after each, what is said from there on, and its text.
+    pub said: Vec<(usize, Conversions, String)>,
+}
+
+impl DiagnosticPragmas {
+    /// The pragma `what` (`push`, `pop`, `ignored`, `warning`, `error`), with
+    /// its option, before the token `at`.
+    fn pragma(&mut self, at: usize, what: &str, option: Option<&str>) {
+        let mut asked = self.asked;
+        match (what, option.and_then(|o| o.strip_prefix("-W"))) {
+            ("push", None) => return self.saved.push((asked, Some(at))),
+            ("pop", None) => {
+                let Some((before, push)) = self.saved.pop() else { return };
+                self.asked = before;
+                if push.is_none() {
+                    self.said.push((at, before.conversions(self.c89), "GCC diagnostic pop".into()));
+                }
+                return;
+            }
+            ("ignored", Some(name)) => asked.flag(&format!("-Wno-{name}")),
+            ("warning", Some(name)) => {
+                asked.flag(&format!("-W{name}"));
+                asked.flag(&format!("-Wno-error={name}"));
+            }
+            ("error", Some(name)) => asked.flag(&format!("-Werror={name}")),
+            _ => return,
+        }
+        if asked == self.asked {
+            return;
+        }
+        // The `push` that are to be undone.
+        for (before, push) in &mut self.saved {
+            if let Some(at) = push.take() {
+                self.said.push((at, before.conversions(self.c89), "GCC diagnostic push".into()));
+            }
+        }
+        self.asked = asked;
+        let text = format!("GCC diagnostic {what} \"{}\"", option.unwrap_or_default());
+        self.said.push((at, asked.conversions(self.c89), text));
+    }
+}
+
 fn contains(h: &HideSet, id: u32) -> bool {
     h.as_ref().is_some_and(|v| v.binary_search(&id).is_ok())
 }
@@ -1483,6 +1547,7 @@ fn spell(tokens: &[Token]) -> String {
 impl Preprocessor {
     pub fn new(opts: &Options) -> Preprocessor {
         let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
+        let first_system = search.len();
         search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
         if let arch @ (Arch::X86_64 | Arch::I686 | Arch::Aarch64) = opts.target().arch {
@@ -1546,6 +1611,7 @@ impl Preprocessor {
             once: HashSet::new(),
             cache: HashMap::new(),
             search,
+            first_system,
             quote: opts.quote_dirs.clone(),
             libc: libc_headers(opts.os),
             missing_system,
@@ -1560,6 +1626,11 @@ impl Preprocessor {
             fenv: vec![],
             weaks: vec![],
             targets: vec![],
+            diagnostics: DiagnosticPragmas {
+                asked: opts.conversions,
+                c89: opts.standard < crate::Standard::C99,
+                ..DiagnosticPragmas::default()
+            },
             saved_targets: Default::default(),
             machine: opts.target(),
             c23: opts.standard == crate::Standard::C23,
@@ -1923,6 +1994,25 @@ impl Preprocessor {
         {
             self.fenv.push((self.emitted, on.is("ON"), loc));
         } else if name.is("GCC") || name.is("clang") {
+            match line {
+                [_, header] if header.is("system_header") => {
+                    // The file of the unit itself is no header, as in GCC.
+                    if self.files.len() > 1 {
+                        let file = self.current_file();
+                        self.map.files[file as usize].system = true;
+                    }
+                    return Ok(());
+                }
+                [_, diagnostic, what] if diagnostic.is("diagnostic") => {
+                    self.diagnostics.pragma(self.emitted, &what.text, None);
+                    return Ok(());
+                }
+                [_, diagnostic, what, option] if diagnostic.is("diagnostic") => {
+                    self.diagnostics.pragma(self.emitted, &what.text, Some(option.text.trim_matches('"')));
+                    return Ok(());
+                }
+                _ => {}
+            }
             return self.target_pragma(line, loc);
         }
         Ok(())
@@ -2631,6 +2721,13 @@ impl Preprocessor {
         None
     }
 
+    /// Whether a directory of `search` is one of the system: after those of
+    /// `-I`, or one of them that is there too, which GCC and clang leave out.
+    fn is_system(&self, dir: usize) -> bool {
+        let same = |a: &SearchDir, b: &SearchDir| matches!((a, b), (SearchDir::Path(a), SearchDir::Path(b)) if a == b);
+        dir >= self.first_system || self.search[self.first_system..].iter().any(|d| same(d, &self.search[dir]))
+    }
+
     fn include(&mut self, line: &[Token], next: bool) -> Result<()> {
         let loc = line[0].loc;
         let (name, quoted) = self.header_name(&line[1..], loc)?;
@@ -2674,6 +2771,7 @@ impl Preprocessor {
             }
         };
         let file = self.map.add(shown, path, text.clone());
+        self.map.files[file as usize].system = dir.is_some_and(|d| self.is_system(d));
         let tokens = Rc::new(tokenize(&text, file, self.syntax));
         let guard = include_guard(&tokens);
         self.cache.insert(key, Cached { file, tokens: tokens.clone(), guard });

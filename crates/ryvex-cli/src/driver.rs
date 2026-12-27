@@ -83,7 +83,15 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    and without the optimizer the parameters and variables of each
                    function in its frame (-O1 and above: the lines of the calls);
                    -g0 none; accepted with no effect on the other targets
-  -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
+  -w, -W..., -pedantic...  accepted: RYVEX gives errors, and warns of the
+                   conversions of pointers without a cast alone: to a pointer to a
+                   type that is not compatible, or that lacks a qualifier; to a
+                   pointer to another type of function, and between pointers and
+                   integers, they are errors, as with GCC 14 and clang 21
+  -W[no-][error=]incompatible-pointer-types, int-conversion,
+  discarded-qualifiers, -Werror, -fpermissive, -pedantic-errors, -std=gnu89
+                   what is said of these, as with GCC (the names of clang too, and
+                   the pragma GCC diagnostic)
   -pipe, -Qunused-arguments, -no-integrated-as, -no-canonical-prefixes   accepted: no effect
   -fPIC, -fpic     position-independent code for a shared library (Linux on
                    x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
@@ -890,6 +898,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             d.only |= only;
             d.system = system;
         };
+        o.conversions.flag(&a);
         match a.as_str() {
             "-c" => line.stage = line.stage.min(Stage::Object),
             "-E" => line.stage = Stage::Preprocess,
@@ -907,6 +916,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             | "-pedantic-errors"
             | "-w"
             | "-W"
+            | "-fpermissive"
+            | "-fno-permissive"
             | "-Qunused-arguments"
             | "-no-integrated-as"
             | "-no-canonical-prefixes" => {}

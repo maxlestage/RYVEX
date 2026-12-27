@@ -1391,3 +1391,122 @@ fn cases_twice() {
     }
     assert!(!refused("unsigned long", "case 0x8000000000000000: case 0x7fffffffffffffff: case 0:;"));
 }
+
+/// What is said of the conversions of pointers without a cast: errors
+/// where GCC 14 and clang 21 both refuse, warnings where one of them warns.
+#[test]
+fn conversions_of_pointers() {
+    let x64 = || Options::new(Arch::X86_64, Level::O0);
+    let said = |opts: &Options, src: &str| -> Vec<String> {
+        let unit = ryvex_c::compile_str_unit("t.c", src, opts).unwrap_or_else(|e| panic!("{src}: {e}"));
+        unit.warnings.iter().map(|w| format!("{}:{}: {}", w.line, w.col, w.message)).collect()
+    };
+    let asked = |flags: &[&str]| {
+        let mut opts = x64();
+        flags.iter().for_each(|f| opts.conversions.flag(f));
+        opts
+    };
+    // Errors.
+    check(
+        "int *f(long x) { return x; }\n",
+        1,
+        25,
+        "integer to pointer without a cast in return: 'long' to 'int *' [-Wint-conversion]",
+    );
+    check(
+        "void g(int);\nvoid f(char *p) { g(p); }\n",
+        2,
+        21,
+        "pointer to integer without a cast in argument passing: 'char *' to 'int' [-Wint-conversion]",
+    );
+    check(
+        "int f(long);\nint (*p)(int) = f;\n",
+        2,
+        17,
+        "incompatible pointer types in initialization: 'int (*)(long)' to 'int (*)(int)' [-Wincompatible-pointer-types]",
+    );
+    // A function that takes a `char` is not called without its prototype.
+    check(
+        "int f(char);\nint (*p)() = f;\n",
+        2,
+        14,
+        "incompatible pointer types in initialization: 'int (*)(char)' to 'int (*)()' [-Wincompatible-pointer-types]",
+    );
+    // Warnings.
+    let pointers = "void f(char *q) {\n  int *p = q;\n  p = q;\n}\n";
+    let text = |place: &str, what: &str| {
+        format!("{place}: incompatible pointer types in {what}: 'char *' to 'int *' [-Wincompatible-pointer-types]")
+    };
+    let both = vec![text("2:12", "initialization"), text("3:7", "assignment")];
+    assert_eq!(said(&x64(), pointers), both);
+    let qualifiers = "char *f(const char *s) { return s; }\n";
+    let discarded = "1:33: qualifiers discarded in return: 'const char *' to 'char *' [-Wdiscarded-qualifiers]";
+    assert_eq!(said(&x64(), qualifiers), [discarded]);
+    // Said once where an initializer is read twice.
+    let twice =
+        "struct s { struct { int *p; } in; }; char c;\nvoid f(void) { struct s x = { (&c, (struct s){ &c }.in) }; }\n";
+    assert_eq!(said(&x64(), twice).len(), 1);
+    // Nothing: what every program does.
+    for valid in [
+        "void *a(int *p) { return p; } int *b(void *p) { return p; } const int *c(int *p) { return p; }",
+        "int *a = 0; int *b = (void *)0; int *c = 1 - 1; enum { Z }; int *d = Z; int *e = '\\0';",
+        "unsigned char *a(char *p) { return p; } int *b(unsigned *p) { return p; } char *c = \"text\";",
+        "enum e { A } *a(unsigned *p) { return p; } unsigned *b(enum e *p) { return p; }",
+        "int f(int, char *); int (*a)() = f; int (*b)(int, char *) = f; int g(); int (*c)(char *) = g;",
+        "void *a(void (*p)(void)) { return p; } void (*b(void *p))(void) { return p; }",
+        "int x[]; int (*a)[3] = &x; int (*b)[] = &x; void f(int n, int p[n][n]) { int (*q)[3] = p; (void)q; }",
+        "_Bool f(int *p) { return p; }",
+        "typedef int near __attribute__((aligned(1))); near *f(int *p) { return p; }",
+        "typedef int v __attribute__((vector_size(16))), u __attribute__((vector_size(16), aligned(1)));\n\
+         u *f(v *p) { return p; }",
+        "typedef union { int *i; char *c; } u __attribute__((transparent_union)); void f(u);\n\
+         void g(int *i, char *c, void *v) { f(i); f(c); f(v); f(0); }",
+        "void f(int *p, long *q) { __atomic_exchange_n(&q, p, 0); __sync_lock_test_and_set(&p, q); }",
+    ] {
+        assert_eq!(said(&x64(), valid), [""; 0], "{valid}");
+    }
+    // The options, in their order.
+    let integers = "int *f(long x) { return x; }\n";
+    let functions = "int f(long);\nint (*p)(int) = f;\n";
+    let refused = |flags: &[&str], src: &str| ryvex_c::compile_str_unit("t.c", src, &asked(flags)).is_err();
+    for (flags, src, warnings) in [
+        (&["-Wno-incompatible-pointer-types"][..], pointers, Some(0)),
+        (&["-Wno-incompatible-pointer-types"], functions, Some(0)),
+        (&["-Wno-incompatible-pointer-types"], qualifiers, Some(0)),
+        (&["-Wno-incompatible-pointer-types"], integers, None),
+        (&["-Wno-incompatible-function-pointer-types"], functions, Some(0)),
+        (&["-Wno-error=incompatible-pointer-types"], functions, Some(1)),
+        (&["-Wno-error=incompatible-pointer-types", "-Werror"], functions, Some(1)),
+        (&["-Wno-int-conversion"], integers, Some(0)),
+        (&["-Wno-error=int-conversion"], integers, Some(1)),
+        (&["-Wno-int-conversion", "-Werror=int-conversion"], integers, None),
+        (&["-Wno-discarded-qualifiers"], qualifiers, Some(0)),
+        (&["-Werror"], qualifiers, None),
+        (&["-Werror", "-Wno-error"], qualifiers, Some(1)),
+        (&["-Werror=incompatible-pointer-types"], pointers, None),
+        (&["-Werror=incompatible-pointer-types"], qualifiers, Some(1)),
+        (&["-w"], pointers, Some(0)),
+        (&["-w", "-Werror"], pointers, Some(0)),
+        (&["-w"], integers, None),
+        (&["-Wno-error"], integers, None),
+        (&["-fpermissive"], integers, Some(1)),
+        (&["-fpermissive", "-w"], integers, Some(0)),
+        (&["-fpermissive", "-pedantic-errors"], integers, None),
+    ] {
+        match warnings {
+            Some(n) => assert_eq!(said(&asked(flags), src).len(), n, "{flags:?} {src}"),
+            None => assert!(refused(flags, src), "{flags:?} {src}"),
+        }
+    }
+    // The editions before C99.
+    let c89 = Options { standard: ryvex_c::Standard::C89, ..x64() };
+    assert_eq!((said(&c89, integers).len(), said(&c89, functions).len()), (1, 1));
+    // The pragmas.
+    let pragmas = "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wint-conversion\"\n\
+                   int *f(long x) { return x; }\n#pragma GCC diagnostic warning \"-Wint-conversion\"\n\
+                   int *g(long x) { return x; }\n#pragma GCC diagnostic pop\n";
+    assert_eq!(said(&x64(), pragmas).len(), 1);
+    assert!(refused(&[], &format!("{pragmas}int *h(long x) {{ return x; }}\n")));
+    let error = "#pragma clang diagnostic error \"-Wincompatible-pointer-types\"\n";
+    assert!(refused(&[], &format!("{error}{pointers}")));
+}

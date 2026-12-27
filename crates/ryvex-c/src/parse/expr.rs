@@ -198,6 +198,15 @@ impl Parser {
     /// The conversion of an assignment (and of arguments, returns and
     /// initializers).
     pub(super) fn assign_conv(&self, e: Expr, to: &Type, what: &str) -> Result<Expr> {
+        let e = self.rvalue(e);
+        self.check_conversion(&e, to.value(), what)?;
+        self.assign_unsaid(e, to, what)
+    }
+
+    /// [`Parser::assign_conv`], but nothing is said of the pointers
+    /// converted: the values of the atomic builtins of GCC, which converts
+    /// them so.
+    pub(super) fn assign_unsaid(&self, e: Expr, to: &Type, what: &str) -> Result<Expr> {
         let (e, to) = (self.rvalue(e), to.value());
         let bad = || {
             err(
@@ -248,6 +257,65 @@ impl Parser {
             }
             _ => bad(),
         }
+    }
+
+    /// The argument `e` of a function of the processor. RYVEX has the
+    /// pointers of these as pointers to `void`, whatever their headers say
+    /// they point to: no more is said of another pointer.
+    pub(super) fn intrinsic_argument(&self, e: Expr, to: &Type) -> Result<Expr> {
+        let e = self.rvalue(e);
+        if to.is_pointer() && e.ty.is_pointer() {
+            self.assign_unsaid(e, to, ARGUMENT)
+        } else {
+            self.assign_conv(e, to, ARGUMENT)
+        }
+    }
+
+    /// Says what there is to say of the conversion of the value `e` to `to`,
+    /// where one of them is a pointer ([`crate::conversions`]).
+    fn check_conversion(&self, e: &Expr, to: &Type, what: &str) -> Result<()> {
+        let kind = match (to, &e.ty) {
+            // Any pointer is true or false; `nullptr` is no integer.
+            (Type::Int(IntKind::Bool, ..), Type::Ptr(_)) => None,
+            (Type::Int(..), Type::Ptr(_)) => Some(conversions::Kind::Integers),
+            (Type::Ptr(_), Type::Int(..)) => {
+                (!matches!(e.kind, ExprKind::Int(0))).then_some(conversions::Kind::Integers)
+            }
+            (Type::Ptr(_), Type::Ptr(_)) if is_null_constant(e) || self.is_nullptr_type(&e.ty) => None,
+            (Type::Ptr(x), Type::Ptr(y)) => self.types.pointers_differ(x, y),
+            _ => None,
+        };
+        let Some(kind) = kind else { return Ok(()) };
+        // What the pragmas before the last token read say, or the options.
+        let before = self.diagnostics.partition_point(|(at, ..)| *at < self.pos);
+        let said = before.checked_sub(1).map_or(self.dialect.conversions, |i| self.diagnostics[i].1);
+        let say = said.of(kind);
+        if say == Say::Nothing {
+            return Ok(());
+        }
+        if self.system_files.get(e.loc.file as usize).copied().unwrap_or(false) {
+            self.unsaid.set(true);
+            return Ok(());
+        }
+        let problem = match kind {
+            conversions::Kind::Pointers | conversions::Kind::Functions => {
+                format!("incompatible pointer types in {what}")
+            }
+            conversions::Kind::Integers if to.is_pointer() => format!("integer to pointer without a cast in {what}"),
+            conversions::Kind::Integers => format!("pointer to integer without a cast in {what}"),
+            conversions::Kind::Qualifiers => format!("qualifiers discarded in {what}"),
+        };
+        let (from, to) = (self.types.name(&e.ty), self.types.name(to));
+        let text = format!("{problem}: '{from}' to '{to}' [{}]", kind.option());
+        if say == Say::Error {
+            return err(e.loc, text);
+        }
+        let said = (e.loc, text);
+        let mut warnings = self.warnings.borrow_mut();
+        if !warnings.contains(&said) {
+            warnings.push(said);
+        }
+        Ok(())
     }
 
     /// The argument `e` of a parameter of the type `to`, a transparent

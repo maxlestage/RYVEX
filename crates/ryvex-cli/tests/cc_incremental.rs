@@ -469,3 +469,49 @@ fn c_caches_follow_the_symbols() {
         assert!(last == first, "{flags:?}");
     }
 }
+
+/// The warnings of a unit are said each time it is compiled, as with GCC:
+/// what is kept of it does not hide them, and the headers of the system
+/// have none, whichever unit of the same text was compiled before.
+#[test]
+fn the_warnings_are_said_again() {
+    let root = std::env::temp_dir().join(format!("ryvex-cli-warnings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("inc")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    let home = root.join("home");
+    let cc =
+        |args: &[&str]| ryvex(&root, &home, &[&["cc", "-c", "a.c", "-o", "a.o", "--cache", "ttl=10m"], args].concat());
+    let warning = "incompatible pointer types in return: 'char *' to 'int *' [-Wincompatible-pointer-types]";
+    write("inc/h.h", "static inline int *h(char *p) { return p; }\n");
+    write("a.c", "#include <h.h>\nint *f(char *p) { return h(p); }\n");
+    // A header of the system, then the same one as a header of the program.
+    for _ in 0..2 {
+        let said = cc(&["-isystem", "inc"]);
+        assert!(!said.contains("warning"), "{said}");
+    }
+    for _ in 0..2 {
+        let said = cc(&["-Iinc"]);
+        assert_eq!(said.matches(&format!("inc/h.h:1:40: warning: {warning}")).count(), 1, "{said}");
+    }
+    let said = cc(&["-Iinc", "-Wno-incompatible-pointer-types"]);
+    assert!(!said.contains("warning"), "{said}");
+    write("inc/h.h", "#pragma GCC system_header\nstatic inline int *h(char *p) { return p; }\n");
+    let said = cc(&["-Iinc"]);
+    assert!(!said.contains("warning"), "{said}");
+    // The text of -E keeps the pragmas that count.
+    write(
+        "a.c",
+        "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n\
+         #pragma GCC diagnostic ignored \"-Wint-conversion\"\nint *f(long p) { return p; }\n\
+         #pragma GCC diagnostic pop\nint *g(char *p) { return p; }\n",
+    );
+    ryvex(&root, &home, &["cc", "-E", "a.c", "-o", "b.i"]);
+    let text = std::fs::read_to_string(root.join("b.i")).unwrap();
+    let pragmas: Vec<&str> = text.lines().filter(|l| l.starts_with("#pragma")).collect();
+    let want = ["push", "ignored \"-Wint-conversion\"", "pop"].map(|p| format!("#pragma GCC diagnostic {p}"));
+    assert_eq!(pragmas, want);
+    let said = ryvex(&root, &home, &["cc", "-c", "-x", "c", "b.i", "-o", "b.o"]);
+    assert_eq!(said.matches("warning").count(), 1, "{said}");
+    std::fs::remove_dir_all(&root).unwrap();
+}

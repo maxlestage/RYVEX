@@ -368,6 +368,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
         };
+        for warning in &compiled.warnings {
+            eprintln!("{warning}");
+        }
         if let Some(key) = &key {
             incremental.unit(&[key]);
         }
@@ -970,8 +973,9 @@ fn front_end(
         return Ok((compiled, Some(key), None));
     }
     let compiled = ryvex_c::lower(pre)?;
-    // The errors the optimizer may leave say lines, which are not in the key.
-    if compiled.refused.is_empty() {
+    // The errors the optimizer may leave and the warnings say lines, which
+    // are not in the key, nor whether a header is one of the system.
+    if compiled.refused.is_empty() && compiled.warnings.is_empty() && !compiled.unsaid {
         incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &source.name());
     }
     incremental.front_end(false);
@@ -1076,6 +1080,8 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
         fast_contract,
         assembly,
         refused: vec![],
+        warnings: vec![],
+        unsaid: false,
     })
 }
 

@@ -36,6 +36,7 @@ use crate::Dialect;
 use crate::FpContract;
 use crate::ast::*;
 use crate::consteval;
+use crate::conversions::{self, Conversions, Say};
 use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
 use crate::quad;
@@ -45,7 +46,7 @@ pub(crate) use library::{HALF_NAMES, library_name};
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Os, Target, half};
 use ryvex_ir::{Inline, Linkage};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 pub use symbols::WeakPragma;
@@ -503,6 +504,15 @@ pub struct Parser {
     /// they declare: that of the function when this is its definition.
     last_scope: Scope,
     char_signed: bool,
+    /// [`Pragmas::diagnostics`], and those of the options before them.
+    diagnostics: Vec<(usize, Conversions, String)>,
+    /// [`Pragmas::system_files`].
+    system_files: Vec<bool>,
+    /// [`Unit::warnings`]: a piece of the program read twice says a thing
+    /// once.
+    warnings: RefCell<Vec<(Loc, String)>>,
+    /// [`Unit::unsaid`].
+    unsaid: Cell<bool>,
     /// The symbols of functions declared `static`.
     static_funcs: HashSet<Rc<str>>,
     /// The functions with a declaration that makes their definition an
@@ -723,6 +733,12 @@ pub struct Pragmas {
     pub weaks: Vec<WeakPragma>,
     /// Those of the extensions of the processor.
     pub targets: Vec<TargetPragma>,
+    /// What is said of the conversions of pointers from a token on, and the
+    /// text of the pragma.
+    pub diagnostics: Vec<(usize, Conversions, String)>,
+    /// The files that are headers of the system, by index
+    /// ([`crate::diag::SourceFile::system`]).
+    pub system_files: Vec<bool>,
 }
 
 /// Parses as [`parse_for`] does, with what the pragmas said, and in the
@@ -745,6 +761,8 @@ pub fn parse_packed(
     p.fenvs = pragmas.fenvs;
     p.symbols.pragmas = pragmas.weaks;
     p.target_pragmas = pragmas.targets.into();
+    p.diagnostics = pragmas.diagnostics;
+    p.system_files = pragmas.system_files;
     p.dialect = dialect;
     if dialect.c23 {
         p.c23_words();
@@ -752,6 +770,8 @@ pub fn parse_packed(
     match p.unit() {
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
+            unit.warnings = p.warnings.take();
+            unit.unsaid = p.unsaid.get();
             unit.types = std::mem::take(&mut p.types);
             unit.common = dialect.common;
             unit.exceptions = dialect.exceptions;
@@ -886,6 +906,10 @@ impl Parser {
             gnu_inline: HashSet::new(),
             c23: false,
             dialect: Dialect::default(),
+            diagnostics: vec![],
+            system_files: vec![],
+            warnings: RefCell::default(),
+            unsaid: Cell::default(),
             inferred: None,
             name_attrs: Attrs::default(),
         };
@@ -1846,7 +1870,7 @@ impl Parser {
     /// clang as `__attribute__` has them; `deprecated`, `fallthrough`,
     /// `maybe_unused`, `nodiscard`, `noreturn`, `unsequenced`,
     /// `reproducible` and those of other vendors read and left, RYVEX
-    /// giving no warnings.
+    /// giving no warnings of them.
     fn std_attributes(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.expect("[")?;
         self.expect("[")?;

@@ -222,7 +222,7 @@ impl Parser {
             if ty.is_float() && !add && !ordered {
                 return err(loc, format!("invalid atomic operation on '{}'", self.types.name(&ty)));
             }
-            let v = self.assign_conv(v, &ty, "argument passing")?;
+            let v = self.assign_unsaid(v, &ty, "argument passing")?;
             let comp = promote(&ty);
             (self.cast(v, &comp), comp, 0)
         };
@@ -309,8 +309,10 @@ impl Parser {
                 let e = self.plain_object(name, e, &ty)?;
                 let e = self.rvalue(e);
                 Ok(if ty.is_record() { e } else { self.cast(e, &ty) })
-            } else {
+            } else if c11 {
                 self.assign_conv(e, &ty, "argument passing")
+            } else {
+                self.assign_unsaid(e, &ty, "argument passing")
             }
         };
         // `*place = value`, of no value.
@@ -378,7 +380,7 @@ impl Parser {
         if size != 0 && size != self.types.size(&ty) {
             return err(loc, format!("{name} on an object of {} bytes", self.types.size(&ty)));
         }
-        let mut operand = || self.assign_conv(arg(), &ty, "argument passing");
+        let mut operand = || self.assign_unsaid(arg(), &ty, "argument passing");
         let atomic = |op, args, ty| mk(ExprKind::Atomic(op, Some(bx(object.clone())), args), ty, loc);
         Ok(Some(match (base, fetch) {
             (_, Some((op, old))) => self.fetch(op, object.clone(), arg(), false, old, loc)?,
