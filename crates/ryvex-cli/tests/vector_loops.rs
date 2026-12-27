@@ -134,8 +134,9 @@ struct test {
 struct search {
     u64 (*run)(const void *, const void *, long, long);
     int as, bs, af, bf, least;
-    /* How many elements after that of the turn are read. */
-    int more;
+    /* How many elements after that of the turn are read, and whether that
+       of `b` is not when the first test leaves. */
+    int more, late;
 };
 "#;
 
@@ -182,6 +183,12 @@ static void look_for(const struct search *x) {
             memcpy(ea, a, read * x->as), memcpy(eb, b, read * x->bs);
             if (x->run(ea, eb, n, k) != r) see(1);
             if (r & 7) see(x->run(ea, eb, most[calls % 7], k));
+            /* What the last turn does not read of `b` is after the page. */
+            if (x->late && (r & 7) == 1) {
+                char *la = pa + PAGE - (read + 15) * x->as, *lb = pb + PAGE - (read - 1) * x->bs;
+                memcpy(la, a, read * x->as), memcpy(lb, b, (read - 1) * x->bs);
+                if (x->run(la, lb, n, k) != r) see(3);
+            }
             u64 by = draw();
             char *sa = pa + by % 17 * x->as, *sb = pb + (by & 1024 ? by % 17 * x->as / x->bs : (by >> 20) % 17) * x->bs;
             memcpy(sa, a, read * x->as), memcpy(sb, b, read * x->bs);
@@ -646,6 +653,7 @@ impl Gen {
             }
             _ => (format!("for (i = 0; ({t})i < ({t})n; i++)"), "", ""),
         };
+        let late = !matches!(style, 2 | 4) && more == 0 && y != "y" && !conditions[0].contains(y);
         let text = format!(
             "u64 s{n}(const void *a_, const void *b_, long n, long k_) {{
     const {0} *a = a_, *p = a, *e = a + (n & 0xffffffffff); const {1} *b = b_, *q = b;
@@ -655,7 +663,10 @@ impl Gen {
             b.0,
             r.pick(&["u8", "i16", "i32", "u32", "i64"]),
         );
-        let entry = format!("    {{ s{n}, {}, {}, {}, {}, {least}, {more} }},\n", a.1, b.1, a.2 as u32, b.2 as u32);
+        let entry = format!(
+            "    {{ s{n}, {}, {}, {}, {}, {least}, {more}, {} }},\n",
+            a.1, b.1, a.2 as u32, b.2 as u32, late as u32
+        );
         (text, entry)
     }
 }
