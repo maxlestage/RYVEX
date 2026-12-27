@@ -1811,10 +1811,22 @@ fn around_loops<R: RegInfo>(
     // The registers that what ends each block names: the moves at its end
     // come before, and may not change them.
     let mut ends = vec![0u128; nb];
+    // The registers written before a block reads any value: the unwinder has
+    // written those of a landing block when it starts, where they hold
+    // nothing to write to a slot.
+    let mut starts = vec![0u128; nb];
     let mut worth: Vec<Vec<(Place, f64)>> = vec![vec![]; nb];
     for (b, block) in code.blocks.iter_mut().enumerate() {
+        let mut first = true;
         for inst in &mut block.insts {
             names[b] |= inst.clobbers();
+            if first {
+                starts[b] |= inst.clobbers();
+                inst.regs(&mut |r, _| match r.is_virt() {
+                    true => first = false,
+                    false => starts[b] |= 1 << r.num(),
+                });
+            }
             let places = inst.as_move().map(|(d, s)| [d, s].map(|r| r.is_virt().then(|| place(r.vindex())).flatten()));
             // A copy to a register or from one stays an instruction; one
             // between values of a slot is none.
@@ -1951,6 +1963,9 @@ fn around_loops<R: RegInfo>(
         let mut best: Option<(f64, u8, Vec<usize>)> = None;
         for &p in info.allocatable(class) {
             if mask & 1 << p != 0 || into.iter().any(|&u| ends[u] & 1 << p != 0) {
+                continue;
+            }
+            if from.iter().any(|w| starts[w.0] & 1 << p != 0 && leaves(w.0)) {
                 continue;
             }
             let hs: Vec<usize> = held.iter().copied().filter(|&v| matches!(home[v], Home::Reg(q) if q == p)).collect();
@@ -3161,6 +3176,9 @@ mod tests {
         /// `[slot] += src`.
         AddSlot(Reg, u32),
         SlotAdd(u32, Reg),
+        /// The start of a landing block: the unwinder wrote registers 2
+        /// and 3 on the way to it.
+        Landing,
     }
 
     impl MachInst for T {
@@ -3190,6 +3208,10 @@ mod tests {
                 }
                 T::AddSlot(d, _) => f(d, Access::UseDef),
                 T::SlotAdd(_, s) => f(s, Access::Use),
+                T::Landing => {
+                    f(&mut Reg::phys(2), Access::Def);
+                    f(&mut Reg::phys(3), Access::Def)
+                }
                 _ => {}
             }
         }
@@ -3560,6 +3582,9 @@ mod tests {
         let mut seen = vec![];
         let mut fresh = 1u64;
         for &b in path {
+            if c.blocks[b].insts.contains(&T::Landing) {
+                regs.extend([((false, 2), 1002), ((false, 3), 1003)]);
+            }
             for inst in &c.blocks[b].insts {
                 let get = |regs: &HashMap<(bool, u32), u64>, r: Reg| *regs.get(&key(r)).unwrap_or(&0);
                 match *inst {
@@ -3592,7 +3617,7 @@ mod tests {
                         regs.insert((false, 0), u64::MAX);
                         regs.insert((false, 1), u64::MAX);
                     }
-                    T::Call => {}
+                    T::Call | T::Landing => {}
                     T::Spill(r, k) => {
                         let x = get(&regs, Reg::phys(r));
                         slots.insert(k, x);
@@ -3821,6 +3846,9 @@ mod tests {
                         _ => vec![T::Use(v(next(nv + nc)))],
                     })
                     .collect();
+                if most > 6 && next(6) == 0 {
+                    insts.splice(0..0, [T::Landing, T::Mov(v(next(nv)), Reg::phys(2))]);
+                }
                 let succs = match next(8) {
                     _ if b == nb => vec![],
                     0 if most > 6 => vec![b + 1],
@@ -3940,6 +3968,34 @@ mod tests {
         assert_eq!(run(&c, &path, false), want, "{c:?}");
         assert!(a.spilled >= 2, "{c:?}");
         assert!(!c.blocks[1].insts.iter().any(|i| matches!(i, T::Spill(..) | T::Reload(..))), "{:?}", c.blocks[1]);
+    }
+
+    /// The loop goes out to a landing block, where the unwinder has written
+    /// the only register free in the loop: a value the loop changes there
+    /// could not go back to its slot.
+    #[test]
+    fn a_landing_block_finds_the_registers_of_the_unwinder() {
+        let v = Reg::virt;
+        let block = |insts, succs| VBlock { insts, succs, marks: vec![] };
+        let read = |n: usize| (0..n).flat_map(|_| (0..4).map(|i| T::Use(v(i)))).collect::<Vec<T>>();
+        let mut before: Vec<T> = (0..6).map(|i| T::Def(v(i))).collect();
+        before.extend(read(40));
+        let turn = (0..4).flat_map(|_| [T::Op(v(5), v(5), v(4)), T::Op(v(5), v(4), v(5))]);
+        let mut landing = vec![T::Landing, T::Mov(v(4), Reg::phys(2)), T::Use(v(4)), T::Use(v(5))];
+        landing.extend(read(40));
+        let mut c = VCode {
+            blocks: vec![
+                block(before, vec![1]),
+                block([T::Call].into_iter().chain(turn).collect(), vec![1, 2]),
+                block(landing, vec![]),
+            ],
+            classes: vec![Class::Int; 6],
+            early: vec![],
+        };
+        let path = [0, 1, 1, 1, 2];
+        let want = run(&c, &path, true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &path, false), want, "{c:?}");
     }
 
     /// Eight values carried around a loop, each read at its place: a web
