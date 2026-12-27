@@ -347,3 +347,59 @@ fn elements_of_masks_by_their_bits() {
         assert_eq!(at, [100, 101, 102, 103], "{f}");
     }
 }
+
+/// An atomic operation made of a loop cuts its block in several, whose last,
+/// which computes `%v`, comes after the blocks that read its lanes. One lane
+/// is read by two comparisons, each tested on a path of its own.
+#[test]
+fn lanes_of_a_block_that_comes_after_its_readers() {
+    let text = "@b = global i32 5
+@a = global <4 x i32> <i32 2, i32 3, i32 4, i32 5>
+define internal i32 @f(ptr %p, i1 %c) #0 {
+entry:
+  br label %x
+z:
+  %m0 = extractelement <4 x i1> %m, i32 0
+  br i1 %m0, label %yes, label %no
+t:
+  %n0 = extractelement <4 x i1> %n, i32 0
+  br i1 %n0, label %no, label %yes
+yes:
+  ret i32 1
+no:
+  ret i32 2
+y:
+  %m = icmp slt <4 x i32> %v, splat (i32 9)
+  %n = icmp slt <4 x i32> %v, splat (i32 3)
+  br i1 %c, label %z, label %t
+x:
+  %w = load <4 x i32>, ptr %p, align 4
+  %k = atomicrmw uinc_wrap ptr @b, i32 7 seq_cst
+  %v = mul <4 x i32> %w, %w
+  store <4 x i32> %v, ptr %p, align 4
+  br label %y
+}
+define i32 @main() #0 {
+  %r = call i32 @f(ptr @a, i1 C)
+  ret i32 %r
+}";
+    // What the backends make of an atomic operation, for the interpreter.
+    let alone = "
+define i64 @__ryvex_atomic_load_4(ptr %p) {
+  %x = load i32, ptr %p, align 4
+  %r = zext i32 %x to i64
+  ret i64 %r
+}
+define i64 @__ryvex_atomic_cas_4(ptr %p, i64 %was, i64 %new) {
+  %r = call i64 @__ryvex_atomic_load_4(ptr %p)
+  %same = icmp eq i64 %r, %was
+  %n = trunc i64 %new to i32
+  %o = trunc i64 %r to i32
+  %x = select i1 %same, i32 %n, i32 %o
+  store i32 %x, ptr %p, align 4
+  ret i64 %r
+}";
+    for c in ["true", "false"] {
+        assert_eq!(value(&format!("{}{alone}", text.replace("i1 C", &format!("i1 {c}")))), 1);
+    }
+}

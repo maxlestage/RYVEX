@@ -8,6 +8,7 @@
 //! block alone reads it.
 
 use crate::translate::Fx;
+use ryvex_ir::analysis::Cfg;
 use ryvex_ir::{Block, Function, Inst, Term, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -134,8 +135,13 @@ impl Fx<'_, '_> {
         let cycle = cycles(f);
         let mut again: HashMap<(Block, Block), bool> = HashMap::new();
         let mut moved: Vec<bool> = vec![false; f.insts.len()];
-        // Those computed last first: what they are computed from follows.
-        let all: Vec<Value> = f.blocks.iter().rev().flat_map(|b| b.insts.iter().rev()).copied().collect();
+        // The readers of a value before it, so that their places are known.
+        // The numbers of the blocks do not say it (one cut in two ends after
+        // all the others); in reverse postorder a block comes after those
+        // that all paths to it cross. What nothing reaches stays.
+        let cfg = Cfg::new(f);
+        let all: Vec<Value> =
+            cfg.rpo.iter().rev().flat_map(|b| f.blocks[b.index()].insts.iter().rev()).copied().collect();
         for v in all {
             let (Some(list), Some(from)) = (readers.get(&v), home[v.index()]) else { continue };
             let place = |r: &Reader| match *r {
@@ -146,7 +152,8 @@ impl Fx<'_, '_> {
             // A call that may unwind ends its block.
             let end = list.iter().any(|r| matches!(r, Reader::End(_)));
             let ends = end && matches!(f.blocks[to.index()].term, Term::Invoke(..));
-            if to == from || ends || list.iter().any(|r| place(r) != Some(to)) {
+            let reached = cfg.order[to.index()] != usize::MAX;
+            if to == from || ends || !reached || list.iter().any(|r| place(r) != Some(to)) {
                 continue;
             }
             // Outside the loops, in another one, or perhaps in one more.
@@ -162,12 +169,19 @@ impl Fx<'_, '_> {
         if !moved.contains(&true) {
             return;
         }
-        fn put(f: &Function, v: Value, moved: &mut [bool], out: &mut Vec<Value>) {
-            if std::mem::take(&mut moved[v.index()]) {
-                f.inst(v).for_each_arg(|a| put(f, a, moved, out));
-                out.push(v);
+        // Puts a value in the block `b`, the one that was found for it.
+        let put = |f: &Function, v: Value, b: Block, moved: &mut [bool], out: &mut Vec<Value>| {
+            let mut work = vec![(v, false)];
+            while let Some((v, ready)) = work.pop() {
+                if ready {
+                    out.push(v);
+                } else if std::mem::take(&mut moved[v.index()]) {
+                    debug_assert_eq!(home[v.index()], Some(b), "v{} is put away from its place", v.index());
+                    work.push((v, true));
+                    f.inst(v).for_each_arg(|a| work.push((a, false)));
+                }
             }
-        }
+        };
         let gone = moved.clone();
         let mut lists: Vec<Vec<Value>> = vec![];
         // The blocks that read them, by the reader in its place: each is
@@ -177,7 +191,7 @@ impl Fx<'_, '_> {
             let mut out = Vec::with_capacity(block.insts.len());
             for &v in block.insts.iter().filter(|v| !gone[v.index()]) {
                 if !matches!(f.inst(v), Inst::Phi(_)) {
-                    f.inst(v).for_each_arg(|a| put(f, a, &mut moved, &mut out));
+                    f.inst(v).for_each_arg(|a| put(f, a, b, &mut moved, &mut out));
                 }
                 out.push(v);
             }
@@ -197,7 +211,7 @@ impl Fx<'_, '_> {
                 }
             }
             for v in late {
-                put(f, v, &mut moved, &mut lists[b.index()]);
+                put(f, v, b, &mut moved, &mut lists[b.index()]);
             }
         }
         for (b, insts) in f.blocks.iter_mut().zip(lists) {
