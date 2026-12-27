@@ -960,6 +960,11 @@ pub struct Preprocessed {
     fp_contract: FpContract,
     /// [`Options::dialect`].
     dialect: Dialect,
+    /// The first header that depends on the architecture and is that of the
+    /// host, read for another architecture whose own headers are not on
+    /// this machine: what it says of the C library (the size of `jmp_buf`,
+    /// the values of constants) may be wrong for the target.
+    pub foreign_header: Option<PathBuf>,
 }
 
 impl Preprocessed {
@@ -1307,6 +1312,7 @@ fn preprocess_source(
         conv,
         fp_contract: options.fp_contract,
         dialect: options.dialect(),
+        foreign_header: pp.foreign_header,
     })
 }
 

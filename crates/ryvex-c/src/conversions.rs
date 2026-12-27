@@ -140,6 +140,11 @@ impl Asked {
         }
     }
 
+    /// Whether there are to be no warnings (`-w`).
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     /// What is said of each kind, with `c89` in an edition before C99.
     pub fn conversions(&self, c89: bool) -> Conversions {
         let permissive = (self.permissive || c89) && !self.pedantic_errors;

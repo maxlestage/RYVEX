@@ -1578,3 +1578,44 @@ fn the_range_of_complex_numbers() {
         }
     }
 }
+
+/// The headers of the C library of this machine, read for a target that
+/// has none here: it is said once for a command, and not for a unit that
+/// reads none that depends on the architecture.
+#[test]
+fn the_headers_of_another_architecture() {
+    let triples = ["riscv64-linux-gnu", "s390x-linux-gnu", "loongarch64-linux-gnu"];
+    let here = |t: &str| {
+        [format!("/usr/include/{t}"), format!("/usr/{t}/include")].iter().any(|d| std::path::Path::new(d).is_dir())
+    };
+    let own = format!("/usr/include/{}-linux-gnu", std::env::consts::ARCH);
+    let foreign = triples.iter().find(|t| !t.starts_with(std::env::consts::ARCH) && !here(t));
+    let (Some(triple), true) = (foreign, std::path::Path::new(&own).join("bits/setjmp.h").is_file()) else {
+        eprintln!("skipped: no header of the C library in {own}, or those of the other targets are here");
+        return;
+    };
+    let dir = TempDir::new("foreign");
+    dir.write("a.c", "#include <setjmp.h>\nunsigned long a = sizeof(jmp_buf);\n");
+    dir.write("b.c", "#include <stdio.h>\nint b(void) { return puts(\"b\"); }\n");
+    let said = |args: &[&str]| -> String {
+        let root = dir.path("root");
+        let out = Command::new(RYVEX).arg("cc").args(args).env("RYVEX_CROSS_ROOT", &root).current_dir(&dir.0).output();
+        let out = out.unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        err
+    };
+    let target = format!("--target={triple}");
+    let words = format!("warning: the headers of the C library for {triple} are not on this machine: {own}/");
+    let both = said(&["-c", &target, "a.c", "b.c"]);
+    assert_eq!((both.matches(&words).count(), both.lines().count()), (1, 1), "{both}");
+    assert!(said(&["-E", &target, "a.c", "-o", "a.i"]).starts_with(&words));
+    assert_eq!(said(&["-c", "-w", &target, "a.c", "b.c"]), "");
+    assert_eq!(said(&["-c", "a.c", "b.c"]), "");
+    dir.write("d.c", "#include <stddef.h>\n#include <stdarg.h>\nsize_t d(void *p) { return sizeof p; }\n");
+    assert_eq!(said(&["-c", &target, "d.c"]), "");
+    // Those of x86-64 are those of i686.
+    if std::env::consts::ARCH == "x86_64" && !here("i386-linux-gnu") {
+        assert_eq!(said(&["-c", "--target=i686-linux-gnu", "a.c"]), "");
+    }
+}

@@ -714,6 +714,7 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
         };
+        warn_of_foreign(&pre, &opts);
         if let Some(deps) = &line.deps {
             let files = unit_files(&pre);
             let rule = driver::rule(deps, &format!("{}.o", source.stem()), &dependencies(line, deps, &files));
@@ -740,6 +741,23 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Says, once for a command and unless `-w` asks for silence, that the
+/// headers of the C library read are not those of the target.
+fn warn_of_foreign(pre: &ryvex_c::Preprocessed, opts: &ryvex_c::Options) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(header) = &pre.foreign_header else { return };
+    if opts.conversions.quiet() || SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let triple = driver::triple(opts.target());
+    eprintln!(
+        "warning: the headers of the C library for {triple} are not on this machine: {} is that of this machine, \
+         whose types and constants may differ (RYVEX_CROSS_ROOT names the root of a system that has them, as \
+         --sysroot does)",
+        header.display()
+    );
 }
 
 /// The files on disk a unit was made of: its rule of make.
@@ -946,6 +964,7 @@ fn front_end(
         Source::Assembly { .. } => unreachable!("assembled apart"),
     };
     *files = unit_files(&pre);
+    warn_of_foreign(&pre, opts);
     if debug {
         let (compiled, info) = ryvex_c::lower_debug(pre)?;
         return Ok((compiled, None, Some(info)));

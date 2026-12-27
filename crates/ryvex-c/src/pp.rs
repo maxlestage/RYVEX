@@ -275,6 +275,11 @@ pub struct Preprocessor {
     quote: Vec<PathBuf>,
     /// The headers of [`SearchDir::Libc`].
     libc: &'static [(&'static str, &'static str)],
+    /// Where the headers that depend on the architecture are, when those
+    /// searched are the host's, standing in for a target that has none.
+    foreign: Option<PathBuf>,
+    /// The first of them that was read.
+    pub foreign_header: Option<PathBuf>,
     /// Why the system has no headers here (Android without its NDK): what
     /// a header not found is told.
     missing_system: Option<String>,
@@ -1598,7 +1603,12 @@ impl Preprocessor {
         }
         search.extend(system.into_iter().map(SearchDir::Path));
         search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
+        // Those of x86-64 are those of i686 too, by `__x86_64__`.
+        let host = Arch::host().filter(|&h| (h, opts.arch) != (Arch::X86_64, Arch::I686));
+        let host = host.map(|h| Path::new("/usr/include").join(multiarch_name(h)));
         let mut pp = Preprocessor {
+            foreign: host.filter(|_| foreign),
+            foreign_header: None,
             map: SourceMap::default(),
             target: opts.target(),
             syntax: opts.syntax(),
@@ -2776,6 +2786,10 @@ impl Preprocessor {
                 table.iter().find(|h| h.0 == name).expect("found").1.into()
             }
         };
+        if self.foreign_header.is_none() {
+            let inside = |p: &&PathBuf| self.foreign.as_ref().is_some_and(|dir| p.starts_with(dir));
+            self.foreign_header = path.as_ref().filter(inside).cloned();
+        }
         let file = self.map.add(shown, path, text.clone());
         self.map.files[file as usize].system = system;
         let tokens = Rc::new(tokenize(&text, file, self.syntax));
