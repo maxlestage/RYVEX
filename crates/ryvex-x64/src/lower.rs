@@ -64,6 +64,17 @@ pub enum Conv {
 }
 
 impl Conv {
+    /// The convention a function of the IR of the convention `ir` has on a
+    /// system whose C convention is `self`. Swift adds to the one of System
+    /// V, the only one it has here.
+    pub fn of(self, ir: ryvex_ir::Conv) -> Conv {
+        match ir {
+            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift => self,
+            ryvex_ir::Conv::Win64 => Conv::Win64,
+            ryvex_ir::Conv::SysV => Conv::SysV,
+        }
+    }
+
     /// Where the arguments of a call go, and how many 8-byte words of stack
     /// the call takes for them.
     pub fn classify(self, types: &[Type]) -> (Vec<ArgLoc>, u32) {
@@ -99,7 +110,7 @@ impl<'a> Callees<'a> {
             module
                 .functions
                 .iter()
-                .filter(|f| (!f.quads.is_empty() || f.quad_ret) && f.conv == ryvex_ir::Conv::C)
+                .filter(|f| (!f.quads.is_empty() || f.quad_ret) && f.conv != ryvex_ir::Conv::Swift)
                 .map(|f| (f.name.as_str(), f))
                 .collect(),
         )
@@ -265,7 +276,15 @@ enum FloatSelect {
 
 struct Lower<'a> {
     p: &'a Prepared,
+    /// The convention of the functions of C of the system, and that of this
+    /// function.
+    system: Conv,
     conv: Conv,
+    /// Whether the call being lowered may come back to a landing block of
+    /// the unwinder of the Unix systems.
+    lands: bool,
+    /// Whether the function holds vectors of 32 bytes.
+    ymm: bool,
     /// Whether the module defines a symbol: calls to the others set `al`.
     defined: &'a dyn Fn(&str) -> bool,
     /// System V: the functions of the module with vectors of 16 bytes.
@@ -452,7 +471,7 @@ pub fn classify_win64(types: &[Type]) -> (Vec<ArgLoc>, u32) {
 /// the address of the result (`sret`) in rax, the last two arguments in r13
 /// (context) and r12 (error), the others as in C.
 pub fn classify_for(conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<ArgLoc>, u32) {
-    if conv == ryvex_ir::Conv::C {
+    if conv != ryvex_ir::Conv::Swift {
         return classify(types);
     }
     let first = sret as usize;
@@ -489,34 +508,34 @@ fn result_regs(types: &[Type], floats: u8, whole: usize) -> Option<Vec<u8>> {
 }
 
 /// How many registers of SSE the first results of a function of the
-/// convention `ir`, on a system of the convention `conv`, fill whole, two
-/// `f64` in each, the low half first: on Windows, results that begin with
+/// convention `ir`, on a system of the convention `system`, fill whole, two
+/// `f64` in each, the low half first: in the convention of Windows, results that begin with
 /// two `f64` are xmm0 whole, and four `f64` alone are xmm0 and xmm1. That
 /// is where the convention returns a value of 16 bytes (an `__int128`, a
 /// vector of SSE) or a vector of 32 bytes (in two registers, as the backend
 /// of LLVM does without AVX), which the front-ends give as the `f64` of its
-/// bits. Windows has no function of several results otherwise, so nothing
+/// bits. It has no function of several results otherwise, so nothing
 /// else is in xmm1 after xmm0 whole. A caller that reads the first result
 /// only finds it in xmm0 all the same.
-pub fn xmm_whole(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> usize {
-    if conv != Conv::Win64 || ir != ryvex_ir::Conv::C || types.len() < 2 || types[..2] != [Type::F64, Type::F64] {
+pub fn xmm_whole(ir: ryvex_ir::Conv, system: Conv, types: &[Type]) -> usize {
+    if system.of(ir) != Conv::Win64 || types.len() < 2 || types[..2] != [Type::F64, Type::F64] {
         return 0;
     }
     if types.len() == 4 && types.iter().all(|&t| t == Type::F64) { 2 } else { 1 }
 }
 
 /// The registers of the results of a function of the convention `ir`, on a
-/// system of the convention `conv`: integers in rax, rdx, rcx and r8, floats
-/// in xmm0 to xmm7, the registers of the arguments (xmm0 to xmm5 on Windows,
+/// system of the convention `system`: integers in rax, rdx, rcx and r8, floats
+/// in xmm0 to xmm7, the registers of the arguments (xmm0 to xmm5 for Windows,
 /// where a call keeps the others, and two `f64` first in xmm0 whole, see
 /// [`xmm_whole`]). For Swift, the first (the error) in r12, then up to four
 /// integers and four floats. `None` when they do not fit.
-pub fn result_regs_for(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> Option<Vec<u8>> {
+pub fn result_regs_for(ir: ryvex_ir::Conv, system: Conv, types: &[Type]) -> Option<Vec<u8>> {
     match (ir, types.split_first()) {
         (ryvex_ir::Conv::Swift, Some((_, rest))) => {
             Some(std::iter::once(R12).chain(result_regs(rest, 4, 0)?).collect())
         }
-        _ => result_regs(types, if conv == Conv::Win64 { 6 } else { 8 }, xmm_whole(ir, conv, types)),
+        _ => result_regs(types, if system.of(ir) == Conv::Win64 { 6 } else { 8 }, xmm_whole(ir, system, types)),
     }
 }
 
@@ -529,7 +548,7 @@ pub fn refuse_wide_on_stack(f: &ryvex_ir::Function) -> ryvex_codegen::Result<()>
         types.iter().zip(&locs).any(|(t, l)| t.is_wide() && matches!(l, ArgLoc::Stack(_)))
     };
     let calls = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| match f.inst(v) {
-        I::Call(_, args, _) | I::CallInd(_, args, _) | I::SwiftCall(_, args, _) => {
+        I::Call(_, args, _) | I::CallInd(_, args, _) | I::CallAs(_, _, args, _) => {
             let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
             on_stack(&types, &[])
         }
@@ -567,7 +586,8 @@ struct Seen {
     chosen: Vec<bool>,
 }
 
-/// Lowers a function that follows a calling convention, as do its calls.
+/// Lowers a function for a system of the C convention `conv`: that of the
+/// function and of its calls, but of those the IR says otherwise.
 /// With the Windows convention, the calls for which the System V one sets
 /// `al` copy each float argument held in a register to the integer register
 /// of the same position, as functions with variable arguments want there.
@@ -575,11 +595,14 @@ pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lo
     lower_with(p, defined, &Callees::default(), conv)
 }
 
-fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, conv: Conv) -> Lowered {
+fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, system: Conv) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
-        conv,
+        system,
+        conv: system.of(f.conv),
+        lands: false,
+        ymm: f.insts.iter().any(|i| i.ty.is_some_and(Type::is_wide)),
         defined,
         callees,
         code: VCode { blocks: vec![], classes: vec![], early: vec![] },
@@ -655,6 +678,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             l.params();
         }
         let data = f.block(b);
+        l.lands = system == Conv::SysV && matches!(data.term, Term::Invoke(..));
         // A comparison of floats too, but of equality: `ucomisd` and the
         // jump on one flag.
         if let Term::Br(c, ..) = data.term
@@ -1466,16 +1490,36 @@ impl Lower<'_> {
     /// convention exists on System V only: the others refuse it before.
     fn classify(&self, conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<ArgLoc>, u32) {
         match conv {
-            ryvex_ir::Conv::C => self.conv.classify(types),
             ryvex_ir::Conv::Swift => classify_for(conv, sret, types),
+            _ => self.system.of(conv).classify(types),
+        }
+    }
+
+    /// The registers a call of a function of the convention `conv` may
+    /// overwrite, for the code after it. Between the two conventions:
+    ///
+    /// - a function of System V has no duty to keep rsi, rdi and xmm6 to
+    ///   xmm15: one of Windows that calls it saves them for its own caller,
+    ///   as registers it writes;
+    /// - a function of Windows keeps the low halves of ymm6 to ymm15 only:
+    ///   nothing stays there where vectors of 32 bytes are;
+    /// - an exception that comes to a landing block through the frames of
+    ///   functions of Windows leaves there the registers System V keeps, and
+    ///   no other: the unwinders of the Unix systems give back no more.
+    fn clobbers(&self, conv: Conv) -> u128 {
+        let floats: u128 = 0x3ff << (XMM0 + 6);
+        match conv {
+            Conv::Win64 if self.lands => WIN64_CALLER_SAVED | CALLER_SAVED,
+            Conv::Win64 if self.ymm => WIN64_CALLER_SAVED | floats,
+            conv => conv.caller_saved(),
         }
     }
 
     fn params(&mut self) {
         let f = &self.p.func;
         let (locs, _) = match (self.conv, f.conv) {
-            (Conv::SysV, ryvex_ir::Conv::C) => classify_quads(&f.params, &f.quads),
-            _ => self.classify(f.conv, f.sret, &f.params),
+            (_, ryvex_ir::Conv::Swift) | (Conv::Win64, _) => self.classify(f.conv, f.sret, &f.params),
+            _ => classify_quads(&f.params, &f.quads),
         };
         if self.conv == Conv::Win64 && f.sret && f.ret.is_none() {
             let r = self.tmp(Class::Int);
@@ -1509,29 +1553,30 @@ impl Lower<'_> {
         }
     }
 
-    /// A call; `swift` is the `sret` flag of a call in the Swift convention.
+    /// A call, of its convention and with its `sret` flag.
     fn call(
         &mut self,
-        swift: Option<bool>,
+        how: (ryvex_ir::Conv, bool),
         args: &[Value],
         ret: Option<Type>,
         target: Result<String, Reg>,
         result: Option<Value>,
     ) {
-        self.call_to(swift, args, ret, target, None, result)
+        self.call_to(how, args, ret, target, None, result)
     }
 
     /// A call; `named`, the function an indirect call is known to call.
     fn call_to(
         &mut self,
-        swift: Option<bool>,
+        (conv, sret): (ryvex_ir::Conv, bool),
         args: &[Value],
         ret: Option<Type>,
         target: Result<String, Reg>,
         named: Option<&str>,
         result: Option<Value>,
     ) {
-        let conv = if swift.is_some() { ryvex_ir::Conv::Swift } else { ryvex_ir::Conv::C };
+        // The convention of the callee, on this system.
+        let its = self.system.of(conv);
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
         // A function of the module that takes or returns a vector of 16
         // bytes whole in a register of SSE.
@@ -1540,12 +1585,12 @@ impl Lower<'_> {
             Err(_) => named,
         };
         let callee = match name {
-            Some(sym) if swift.is_none() && self.conv == Conv::SysV => self.callees.of_call(sym, &types),
+            Some(sym) if conv != ryvex_ir::Conv::Swift && its == Conv::SysV => self.callees.of_call(sym, &types),
             _ => None,
         };
         let (locs, stack) = match callee {
             Some(g) => classify_quads(&types, &g.quads),
-            None => self.classify(conv, swift == Some(true), &types),
+            None => self.classify(conv, sret, &types),
         };
         self.outgoing = self.outgoing.max(stack * 8);
         let mut arg_regs = vec![];
@@ -1578,12 +1623,12 @@ impl Lower<'_> {
         // registers used. rax becomes an argument of the call, so the target
         // of an indirect call is never given rax.
         // No function of the Swift convention takes variable arguments.
-        let external = conv == ryvex_ir::Conv::C
+        let external = conv != ryvex_ir::Conv::Swift
             && match &target {
                 Ok(sym) => !(self.defined)(sym),
                 Err(_) => true,
             };
-        if external && self.conv == Conv::SysV {
+        if external && its == Conv::SysV {
             let vector = locs.iter().filter(|l| matches!(l, ArgLoc::Reg(r) if *r >= XMM0)).count();
             self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: vector as u64 });
             arg_regs.push(Reg::phys(RAX));
@@ -1591,7 +1636,7 @@ impl Lower<'_> {
         // The Windows convention: a function with variable arguments reads
         // them all as integers, so a float in one of the four registers is
         // also given in the integer register of its position.
-        if external && self.conv == Conv::Win64 {
+        if external && its == Conv::Win64 {
             for (i, loc) in locs.iter().enumerate().take(4) {
                 if matches!(loc, ArgLoc::Reg(r) if *r >= XMM0) {
                     let (int, float) = (Reg::phys(WIN64_INT_ARGS[i]), Reg::phys(XMM0 + i as u8));
@@ -1620,14 +1665,14 @@ impl Lower<'_> {
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
         // System V: a vector of 16 bytes whole in xmm0.
         let quad = callee.is_some_and(|g| g.quad_ret);
-        let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(conv, self.conv, &types) };
+        let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(conv, self.system, &types) };
         let regs = regs.expect("results refused before lowering");
-        let whole = if quad { 1 } else { xmm_whole(conv, self.conv, &types) };
+        let whole = if quad { 1 } else { xmm_whole(conv, self.system, &types) };
         let high = |i: usize| i < 2 * whole && i % 2 == 1;
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
         // A register of SSE whole is defined once, for both of its halves.
         let defined: Vec<Reg> = rets.iter().enumerate().filter(|&(i, _)| !high(i)).map(|(_, &r)| r).collect();
-        let clobbers = self.conv.caller_saved();
+        let clobbers = self.clobbers(its);
         // A vector of 32 bytes in a ymm register: the callee uses AVX.
         let wide = args.iter().map(|&a| self.ty(a)).chain(types.iter().copied()).any(Type::is_wide);
         let ymm = if wide { Ymm::Passed } else { Ymm::Kept };
@@ -1980,8 +2025,8 @@ impl Lower<'_> {
                 self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: buffer });
                 self.e(Inst::LongJmp);
             }
-            I::Call(callee, args, _) => self.call(None, &args, t, Ok(callee), t.map(|_| v)),
-            I::CallInd(p, args, _) => {
+            I::Call(callee, args, sret) => self.call((ryvex_ir::Conv::C, sret), &args, t, Ok(callee), t.map(|_| v)),
+            I::CallInd(p, args, sret) => {
                 let target = self.reg(p);
                 // The address of a function of the module, which a call that
                 // gives it more values than its parameters (the words of the
@@ -1991,14 +2036,14 @@ impl Lower<'_> {
                     I::Addr(name) => Some(name.clone()),
                     _ => None,
                 };
-                self.call_to(None, &args, t, Err(target), named.as_deref(), t.map(|_| v))
+                self.call_to((ryvex_ir::Conv::C, sret), &args, t, Err(target), named.as_deref(), t.map(|_| v))
             }
-            I::SwiftCall(Callee::Symbol(callee), args, sret) => {
-                self.call(Some(sret), &args, t, Ok(callee), t.map(|_| v))
+            I::CallAs(conv, Callee::Symbol(callee), args, sret) => {
+                self.call((conv, sret), &args, t, Ok(callee), t.map(|_| v))
             }
-            I::SwiftCall(Callee::Value(p), args, sret) => {
+            I::CallAs(conv, Callee::Value(p), args, sret) => {
                 let target = self.reg(p);
-                self.call(Some(sret), &args, t, Err(target), t.map(|_| v))
+                self.call((conv, sret), &args, t, Err(target), t.map(|_| v))
             }
             I::Asm(asm) => self.asm(v, &asm),
             I::Sys(op, args) => {
@@ -2659,10 +2704,10 @@ impl Lower<'_> {
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
                 // System V: a vector of 16 bytes whole in xmm0.
-                let quad = f.quad_ret && self.conv == Conv::SysV && f.conv == ryvex_ir::Conv::C;
-                let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(f.conv, self.conv, &types) };
+                let quad = f.quad_ret && self.conv == Conv::SysV && f.conv != ryvex_ir::Conv::Swift;
+                let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(f.conv, self.system, &types) };
                 let regs = regs.expect("results refused before lowering");
-                let whole = if quad { 1 } else { xmm_whole(f.conv, self.conv, &types) };
+                let whole = if quad { 1 } else { xmm_whole(f.conv, self.system, &types) };
                 let mut rets = vec![];
                 for (i, ((x, t), r)) in values.into_iter().zip(types.clone()).zip(regs).enumerate() {
                     let src = self.reg(x);
@@ -2775,12 +2820,12 @@ impl Lower<'_> {
             // in rcx, and the call leaves it its 32 bytes.
             Term::Resume(v) => {
                 let r = self.reg(v);
-                let first = Reg::phys(if self.conv == Conv::Win64 { RCX } else { RDI });
-                if self.conv == Conv::Win64 {
+                let first = Reg::phys(if self.system == Conv::Win64 { RCX } else { RDI });
+                if self.system == Conv::Win64 {
                     self.outgoing = self.outgoing.max(32);
                 }
                 self.e(Inst::Mov { s: Size::Q, dst: first, src: r });
-                let clobbers = self.conv.caller_saved();
+                let clobbers = self.system.caller_saved();
                 self.e(Inst::CallSym {
                     sym: "_Unwind_Resume".into(),
                     args: vec![first],

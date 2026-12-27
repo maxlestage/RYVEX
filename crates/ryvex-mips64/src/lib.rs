@@ -216,12 +216,7 @@ fn compile(
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // `madd.d` of MIPS64 Release 2 rounds the product: `fma` is called.
     let f = &*ryvex_codegen::fma::expand(f, &|_| false);
-    if f.uses_swift() {
-        return Err(ryvex_codegen::Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",
-            f.name
-        )));
-    }
+    ryvex_codegen::results::refuse_convs(f, "MIPS64", &[])?;
     ryvex_codegen::results::refuse(f, "MIPS64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::for_arch(f, if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el });
     let mut lowered = lower::lower(&prepared, known);

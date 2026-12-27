@@ -51,7 +51,7 @@ use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 12";
+const FORMAT: &str = "ryvex-fingerprint 13";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -200,7 +200,7 @@ fn references(f: &Function) -> (Vec<&str>, Vec<&str>) {
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
         match f.inst(v) {
             Inst::Call(s, ..) => calls.push(s.as_str()),
-            Inst::SwiftCall(crate::Callee::Symbol(s), ..) | Inst::Addr(s) | Inst::TypeId(s) => others.push(s.as_str()),
+            Inst::CallAs(_, crate::Callee::Symbol(s), ..) | Inst::Addr(s) | Inst::TypeId(s) => others.push(s.as_str()),
             Inst::LandingPad { clauses, .. } => {
                 for c in clauses {
                     match c {

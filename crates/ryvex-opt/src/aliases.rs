@@ -39,7 +39,7 @@ pub fn run(m: &mut Module) -> bool {
     for f in &mut m.functions {
         for d in &mut f.insts {
             let (name, call) = match &mut d.inst {
-                Inst::Call(name, ..) | Inst::SwiftCall(Callee::Symbol(name), ..) => (name, true),
+                Inst::Call(name, ..) | Inst::CallAs(_, Callee::Symbol(name), ..) => (name, true),
                 Inst::Addr(name) => (name, false),
                 _ => continue,
             };

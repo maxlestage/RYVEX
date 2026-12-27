@@ -19,11 +19,8 @@ use ryvex_ir::Module;
 
 /// Compiles a module for macOS.
 pub fn compile(module: &Module) -> Result<Object> {
-    if let Some(f) = module.functions.iter().find(|f| f.uses_swift()) {
-        return Err(Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 Linux only, not for macOS",
-            f.name
-        )));
+    for f in &module.functions {
+        ryvex_codegen::results::refuse_convs(f, "macOS", &[ryvex_ir::Conv::SysV])?;
     }
     let lowered = ryvex_codegen::weak::addresses_in_memory(module);
     let module = ryvex_codegen::darwin::prepare(&lowered)?;

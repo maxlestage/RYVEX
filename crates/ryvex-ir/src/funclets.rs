@@ -334,7 +334,8 @@ pub(crate) fn check_module(m: &Module) -> Result<()> {
             }
         }
         for v in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(name, ..) | Inst::Addr(name) = f.inst(*v)
+            if let Inst::Call(name, ..) | Inst::Addr(name) | Inst::CallAs(_, crate::Callee::Symbol(name), ..) =
+                f.inst(*v)
                 && functions.get(name.as_str()).is_some_and(|g| g.funclet.is_some())
             {
                 return err(f, format!("{v} names the funclet @{name}"));

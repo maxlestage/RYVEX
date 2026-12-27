@@ -483,7 +483,7 @@ impl<'m> Interpreter<'m> {
                         Some(&a) => a,
                         None => return fail(format!("@{}: @{s} is not defined", f.name)),
                     },
-                    Inst::Call(callee, call_args, _) | Inst::SwiftCall(Callee::Symbol(callee), call_args, _) => {
+                    Inst::Call(callee, call_args, _) | Inst::CallAs(_, Callee::Symbol(callee), call_args, _) => {
                         let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
                         let found = match self.module.alias(callee) {
                             Some(alias) => &alias.target,
@@ -502,7 +502,7 @@ impl<'m> Interpreter<'m> {
                             }
                         }
                     }
-                    Inst::CallInd(p, call_args, _) | Inst::SwiftCall(Callee::Value(p), call_args, _) => {
+                    Inst::CallInd(p, call_args, _) | Inst::CallAs(_, Callee::Value(p), call_args, _) => {
                         let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {

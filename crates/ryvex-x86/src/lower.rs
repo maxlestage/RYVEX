@@ -1188,7 +1188,7 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::CallAs(..) => unreachable!("refused before lowering"),
             // The exception leaves eax, and the selector edx when it is read.
             // The size is copied: the instruction rounds it in place.
             I::Alloca(size, align) => {

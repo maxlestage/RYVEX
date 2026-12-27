@@ -110,17 +110,17 @@ fn in_module(f: &Function, by_name: &std::collections::HashMap<&str, &Function>)
     for (v, after) in f.blocks.iter().flat_map(|b| b.insts.iter().enumerate().map(|(i, &v)| (v, &b.insts[i + 1..]))) {
         let (callee, args, sret, conv) = match f.inst(v) {
             Inst::Call(callee, args, sret) => (callee, args, sret, Conv::C),
-            Inst::SwiftCall(Callee::Symbol(callee), args, sret) => (callee, args, sret, Conv::Swift),
+            Inst::CallAs(conv, Callee::Symbol(callee), args, sret) => (callee, args, sret, *conv),
             _ => continue,
         };
         if let Some(&g) = by_name.get(callee.as_str()) {
             if conv != g.conv {
-                return Err(Error::new(format!(
-                    "@{}: {v} calls @{callee}, {}, {}",
-                    f.name,
-                    if g.conv == Conv::Swift { "a swift fn" } else { "which is not a swift fn" },
-                    if conv == Conv::Swift { "with swiftcall" } else { "with call" },
-                )));
+                let word = |c: Conv| c.word().unwrap_or("");
+                let own = match (g.conv.word(), conv.word()) {
+                    (Some(own), _) => format!("a {own} fn"),
+                    (None, called) => format!("which is not a {} fn", called.unwrap_or("")),
+                };
+                return Err(Error::new(format!("@{}: {v} calls @{callee}, {own}, with {}call", f.name, word(conv))));
             }
             if *sret != g.sret {
                 return Err(Error::new(format!(
@@ -613,14 +613,20 @@ impl Checker<'_> {
                 want(!sret || args.first().map(|&a| self.ty(a)).transpose()? == Some(Type::Ptr), SRET_ARG)?;
                 args.iter().try_for_each(|&a| self.ty(a).map(|_| ()))
             }
-            Inst::SwiftCall(callee, args, sret) => {
-                if let Callee::Value(p) = callee {
-                    want(self.ty(*p)? == Type::Ptr, "swiftcall_ind through a value that is not a ptr")?;
+            Inst::CallAs(conv, callee, args, sret) => {
+                let Some(word) = conv.word() else {
+                    return self.err(format!("{v}: a call in the C convention as one of another"));
+                };
+                if let Callee::Value(p) = callee
+                    && self.ty(*p)? != Type::Ptr
+                {
+                    return self.err(format!("{v}: {word}call_ind through a value that is not a ptr"));
                 }
                 let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect::<Result<_>>()?;
                 want(!sret || types.first() == Some(&Type::Ptr), SRET_ARG)?;
                 want(
-                    types.len() >= 2 + *sret as usize && types.ends_with(&SWIFT_LAST) && ty == Some(Type::Ptr),
+                    *conv != Conv::Swift
+                        || types.len() >= 2 + *sret as usize && types.ends_with(&SWIFT_LAST) && ty == Some(Type::Ptr),
                     SWIFT_SHAPE,
                 )
             }

@@ -58,12 +58,12 @@ impl Ways {
             for b in &f.blocks {
                 for &v in &b.insts {
                     match f.inst(v) {
-                        Inst::Call(name, ..) | Inst::SwiftCall(Callee::Symbol(name), ..) => {
+                        Inst::Call(name, ..) | Inst::CallAs(_, Callee::Symbol(name), ..) => {
                             if let Some(&g) = w.functions.get(name) {
                                 w.callers.entry(g).or_default().push((i, v));
                             }
                         }
-                        Inst::CallInd(..) | Inst::SwiftCall(Callee::Value(_), ..) => w.indirect.push((i, v)),
+                        Inst::CallInd(..) | Inst::CallAs(_, Callee::Value(_), ..) => w.indirect.push((i, v)),
                         Inst::Store(x, ..) => w.stored.push((i, *x)),
                         Inst::RetExtra(_, x) => results.push(*x),
                         _ => {}
@@ -82,7 +82,7 @@ impl Ways {
 /// The argument number `n` of a call.
 fn argument(f: &Function, call: Value, n: u32) -> Option<Value> {
     match f.inst(call) {
-        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => {
+        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::CallAs(_, _, args, _) => {
             args.get(n as usize).copied()
         }
         _ => None,
@@ -114,12 +114,12 @@ pub fn drop_promises(m: &mut Module, frozen: Vec<At>) {
                 let callers = ways.callers.get(&i).into_iter().flatten().chain(&ways.indirect);
                 work.extend(callers.filter_map(|&(j, c)| Some((j, argument(&m.functions[j], c, *n)?))));
             }
-            Inst::Call(name, ..) | Inst::SwiftCall(Callee::Symbol(name), ..) => {
+            Inst::Call(name, ..) | Inst::CallAs(_, Callee::Symbol(name), ..) => {
                 if let Some(&g) = ways.functions.get(name) {
                     work.extend(ways.results[g].iter().map(|&x| (g, x)));
                 }
             }
-            Inst::CallInd(..) | Inst::SwiftCall(Callee::Value(_), ..) => {
+            Inst::CallInd(..) | Inst::CallAs(_, Callee::Value(_), ..) => {
                 work.extend(ways.results.iter().enumerate().flat_map(|(g, r)| r.iter().map(move |&x| (g, x))));
             }
             Inst::Load(..) => {

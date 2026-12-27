@@ -132,8 +132,8 @@ use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 /// those it keeps, which the function saves when it writes them, rbp last
 /// in a function without a frame pointer (`rbp`). r10 and r11, xmm4 and
 /// xmm5, which a call overwrites, are kept for values in memory.
-struct Regs {
-    rbp: bool,
+pub(crate) struct Regs {
+    pub(crate) rbp: bool,
 }
 
 const INT_REGS: [u8; 13] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15, RBP];
@@ -372,12 +372,7 @@ struct Made {
 /// Compiles a function; a funclet, whose parent has its record at `parent`
 /// from the stack pointer of its frame.
 fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32>) -> Result<Made> {
-    if f.uses_swift() {
-        return Err(Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 Linux only, not for Windows",
-            f.name
-        )));
-    }
+    ryvex_codegen::results::refuse_convs(f, "Windows", &[ryvex_ir::Conv::Win64, ryvex_ir::Conv::SysV])?;
     let unit = f.funclets.is_some() || f.funclet.is_some();
     // Exceptions follow the model of MinGW: a handler of the system that
     // reads the tables of the Itanium ABI; or that of Microsoft, whose
@@ -397,17 +392,26 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     };
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64 Windows", true)?;
+    // The convention of the function: that of System V (`sysv fn`) has the
+    // frame of the others, but no room for its callee above it.
+    let own = Conv::Win64.of(f.conv);
+    if own == Conv::SysV && (f.quad_ret || !f.quads.is_empty()) {
+        return Err(Error(format!(
+            "@{}: a sysv fn that takes or gives a vector of 16 bytes as its halves is not compiled for Windows",
+            f.name
+        )));
+    }
     // No ymm register: the convention keeps the low halves of xmm6 to
     // xmm15 only, and passes vectors by reference.
     let f = &*ryvex_codegen::prepare::split_wide(f, "x86-64 Windows")?;
-    let f = &*ryvex_codegen::prepare::vectors_by_reference(f);
+    let f = &*ryvex_codegen::prepare::vectors_by_reference(f, &|conv| Conv::Win64.of(conv) == Conv::Win64);
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let f = &*ryvex_codegen::rounding::expand(f, &lower::native_rounding);
     let f = &*ryvex_codegen::fma::expand(f, &lower::native_fma);
     // The choices of floats of branches without a jump.
     let converted = lower::if_convert(f);
     let f = converted.as_ref().unwrap_or(f);
-    ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 Windows", 32)?;
+    ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 Windows", if own == Conv::Win64 { 32 } else { 0 })?;
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
     })?;
@@ -428,10 +432,14 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     // The frame, below rbp (or where it would be): saved registers, slots,
     // spills; at the bottom, the arguments of the calls, and the 32 bytes
     // each call leaves its callee. The general registers come first.
-    let saved: Vec<u8> = WIN64_CALLEE_SAVED[..7]
+    let (general, floats) = match own {
+        Conv::Win64 => WIN64_CALLEE_SAVED.split_at(7),
+        Conv::SysV => (&CALLEE_SAVED[..], &[][..]),
+    };
+    let saved: Vec<u8> = general
         .iter()
         .chain(&[RBP])
-        .chain(&WIN64_CALLEE_SAVED[7..])
+        .chain(floats)
         .copied()
         .filter(|&r| alloc.written & (1 << r) != 0 || dynamic && r == RBP)
         .collect();

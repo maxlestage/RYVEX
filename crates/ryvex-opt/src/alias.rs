@@ -403,7 +403,7 @@ impl Analysis {
                 | Inst::LandingPad { .. }
                 | Inst::Result(..)
                 | Inst::CallInd(..)
-                | Inst::SwiftCall(..)
+                | Inst::CallAs(..)
                 | Inst::Asm(_)
                 | Inst::Sys(..) => Pts::unknown(),
                 Inst::Iconst(_)
@@ -521,7 +521,7 @@ impl Analysis {
                         }
                     }
                     Inst::CallInd(..)
-                    | Inst::SwiftCall(..)
+                    | Inst::CallAs(..)
                     | Inst::Sys(..)
                     | Inst::Asm(_)
                     | Inst::RetExtra(..)

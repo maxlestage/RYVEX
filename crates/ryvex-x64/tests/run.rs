@@ -128,6 +128,14 @@ fn swift_convention() {
     check("swift", include_str!("../../ryvex-ir/tests/swift.ry-ir"));
 }
 
+/// Functions of the two C conventions of x86-64 that call each other.
+#[test]
+fn conventions_of_each_function() {
+    let text = include_str!("../../ryvex-ir/tests/convs.ry-ir");
+    check("convs", text);
+    check_for("convs_avx", text, ryvex_codegen::cpu::Features::AVX2);
+}
+
 /// Divisions and remainders by constants of every width, signed and
 /// unsigned: multiplications and shifts instead of divisions.
 #[test]

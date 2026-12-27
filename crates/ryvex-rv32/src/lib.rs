@@ -221,9 +221,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     let f = &*ryvex_codegen::bits::expand(f, true, &|_, _| false);
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "RISC-V 32", &[])?;
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::for_arch(f, Arch::Riscv32);

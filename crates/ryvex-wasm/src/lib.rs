@@ -239,6 +239,7 @@ fn want_import(imports: &mut Vec<Import>, field: &str, ty: FuncType, who: &str) 
 fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
     let mut imports = vec![];
     for f in &m.functions {
+        ryvex_codegen::results::refuse_convs(f, "WebAssembly", &[])?;
         let results = func::call_results(f);
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
             match f.inst(v) {
@@ -273,12 +274,6 @@ fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
                 Inst::Sys(op, _) => {
                     return Err(Error(format!(
                         "@{}: {v}: sys {op} has no host function in WebAssembly (only write and exit)",
-                        f.name
-                    )));
-                }
-                Inst::SwiftCall(..) => {
-                    return Err(Error(format!(
-                        "@{}: {v}: the Swift convention is compiled for x86-64 only, not for WebAssembly",
                         f.name
                     )));
                 }

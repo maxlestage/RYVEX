@@ -132,9 +132,7 @@ fn compile(
     let f = &*ryvex_codegen::bits::expand(f, false, &|op, _| op == ryvex_ir::UnOp::Bswap);
     // The roundings of floats the processor has no instruction for (`fidbr` and `fiebr`, of every mode).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| true);
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "s390x", &[])?;
     ryvex_codegen::prepare::refuse_stack_args(f, "s390x", 0)?;
     let prepared = Prepared::for_arch(f, Arch::S390x);
     let mut lowered = lower::lower(&prepared, signatures);

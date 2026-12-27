@@ -592,7 +592,7 @@ impl Lower<'_> {
                 let target = self.reg(p);
                 self.call(&args, t, Err(target), t.map(|_| v))
             }
-            I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::CallAs(..) => unreachable!("refused before lowering"),
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
                 // The numbers of Linux on s390x; `zeroed` are arguments of

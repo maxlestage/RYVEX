@@ -53,7 +53,7 @@ pub fn run(m: &mut Module) -> bool {
         let mut refs: Vec<&str> = vec![];
         if let Some(f) = functions.get(name.as_str()) {
             for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(s, ..) | Inst::SwiftCall(ryvex_ir::Callee::Symbol(s), ..) | Inst::Addr(s) = f.inst(v)
+                if let Inst::Call(s, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) | Inst::Addr(s) = f.inst(v)
                 {
                     refs.push(s);
                 }

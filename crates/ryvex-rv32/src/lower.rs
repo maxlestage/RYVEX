@@ -651,7 +651,7 @@ impl Lower<'_> {
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // Only what is left of an empty statement: the others are refused.
             I::Asm(_) => {}
-            I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::LandingPad { .. } | I::TypeId(_) | I::CallAs(..) => unreachable!("refused before lowering"),
             // The low half of the size, copied: the instruction rounds it
             // in place.
             I::Alloca(size, align) => {

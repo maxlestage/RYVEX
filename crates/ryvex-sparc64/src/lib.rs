@@ -203,9 +203,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // No fused multiplication-addition in SPARC V9: `fma` is called.
     let f = &*ryvex_codegen::fma::expand(f, &|_| false);
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "SPARC64", &[])?;
     ryvex_codegen::prepare::refuse_stack_args(f, "SPARC64", 48)?;
     let prepared = Prepared::for_arch(f, Arch::Sparc64);
     let mut lowered = lower::lower(&prepared, known);

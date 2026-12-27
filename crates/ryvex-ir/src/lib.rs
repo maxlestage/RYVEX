@@ -1076,8 +1076,37 @@ pub enum Conv {
     ///   xmm0 to xmm3 for floats;
     /// - with `sret`, the address of the result goes in rax.
     ///
-    /// Such a function is called with [`Inst::SwiftCall`].
+    /// Such a function is called with [`Inst::CallAs`].
     Swift,
+    /// The convention of 64-bit Windows on x86-64, whatever the system of
+    /// the module (`ms_abi` of C, `win64cc` of LLVM): the first four
+    /// arguments in rcx, rdx, r8 and r9 or xmm0 to xmm3, by position, 32
+    /// bytes left to the callee above the return address, and rsi, rdi and
+    /// xmm6 to xmm15 kept by the function too. On Windows it is [`Conv::C`]
+    /// under another name.
+    Win64,
+    /// The System V convention of x86-64, whatever the system of the module
+    /// (`sysv_abi` of C, `x86_64_sysvcc` of LLVM). On the Unix systems it
+    /// is [`Conv::C`] under another name.
+    SysV,
+}
+
+impl Conv {
+    /// The word before `fn` that names the convention in the text format,
+    /// and the start of the names of its calls; none for [`Conv::C`].
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Conv::C => None,
+            Conv::Swift => Some("swift"),
+            Conv::Win64 => Some("win64"),
+            Conv::SysV => Some("sysv"),
+        }
+    }
+
+    /// The convention of a word of the text format.
+    pub fn from_word(word: &str) -> Option<Conv> {
+        [Conv::Swift, Conv::Win64, Conv::SysV].into_iter().find(|c| c.word() == Some(word))
+    }
 }
 
 /// What the inliner is told of a function.
@@ -1373,10 +1402,11 @@ pub enum Inst {
     Call(String, Vec<Value>, bool),
     /// A call through a function address; the flag as for `Call`.
     CallInd(Value, Vec<Value>, bool),
-    /// A call of a function of the Swift convention ([`Conv::Swift`]), by
-    /// name or through an address. Its value is the first result of the
-    /// callee, the error; the flag is `sret`, as for `Call`.
-    SwiftCall(Callee, Vec<Value>, bool),
+    /// A call of a function of another convention than [`Conv::C`], by name
+    /// or through an address (`swiftcall`, `win64call_ind`... in the text
+    /// format). The flag is `sret`, as for `Call`. The value of a call in
+    /// the Swift convention is the first result of the callee, the error.
+    CallAs(Conv, Callee, Vec<Value>, bool),
     /// The value coming from each predecessor; only at the start of a block.
     Phi(Vec<(Block, Value)>),
     Sys(SysOp, Vec<Value>),
@@ -1560,11 +1590,11 @@ impl Inst {
                 f(*c)
             }
             Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter().copied().for_each(f),
-            Inst::CallInd(p, args, _) | Inst::SwiftCall(Callee::Value(p), args, _) => {
+            Inst::CallInd(p, args, _) | Inst::CallAs(_, Callee::Value(p), args, _) => {
                 f(*p);
                 args.iter().copied().for_each(f)
             }
-            Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter().copied().for_each(f),
+            Inst::CallAs(_, Callee::Symbol(_), args, _) => args.iter().copied().for_each(f),
             Inst::Phi(incoming) => incoming.iter().for_each(|&(_, v)| f(v)),
             Inst::Asm(asm) => asm.args().for_each(f),
         }
@@ -1623,11 +1653,11 @@ impl Inst {
                 f(c)
             }
             Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter_mut().for_each(f),
-            Inst::CallInd(p, args, _) | Inst::SwiftCall(Callee::Value(p), args, _) => {
+            Inst::CallInd(p, args, _) | Inst::CallAs(_, Callee::Value(p), args, _) => {
                 f(p);
                 args.iter_mut().for_each(f)
             }
-            Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter_mut().for_each(f),
+            Inst::CallAs(_, Callee::Symbol(_), args, _) => args.iter_mut().for_each(f),
             Inst::Phi(incoming) => incoming.iter_mut().for_each(|(_, v)| f(v)),
             Inst::Asm(asm) => asm.args_mut().for_each(f),
         }
@@ -1653,7 +1683,7 @@ impl Inst {
                 | Inst::Store(..)
                 | Inst::Call(..)
                 | Inst::CallInd(..)
-                | Inst::SwiftCall(..)
+                | Inst::CallAs(..)
                 | Inst::Sys(..)
                 | Inst::RetExtra(..)
                 | Inst::LandingPad { .. }
@@ -1670,7 +1700,7 @@ impl Inst {
 
     /// Whether the instruction calls a function, of any convention.
     pub fn is_call(&self) -> bool {
-        matches!(self, Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..))
+        matches!(self, Inst::Call(..) | Inst::CallInd(..) | Inst::CallAs(..))
     }
 
     /// Whether the instruction may read and write memory the module does not
@@ -2383,11 +2413,19 @@ impl Function {
         counts
     }
 
-    /// Whether the function is of the Swift convention or calls one that is:
-    /// only some targets compile it.
+    /// The conventions other than [`Conv::C`] the function has or calls
+    /// functions with, each once or more: only some targets compile them.
+    pub fn other_convs(&self) -> impl Iterator<Item = Conv> {
+        let calls = self.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match self.inst(v) {
+            Inst::CallAs(conv, ..) => Some(*conv),
+            _ => None,
+        });
+        Some(self.conv).filter(|&c| c != Conv::C).into_iter().chain(calls)
+    }
+
+    /// Whether the function is of the Swift convention or calls one that is.
     pub fn uses_swift(&self) -> bool {
-        self.conv == Conv::Swift
-            || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(self.inst(v), Inst::SwiftCall(..)))
+        self.other_convs().any(|c| c == Conv::Swift)
     }
 
     /// Whether the function has landing pads or goes on unwinding itself:

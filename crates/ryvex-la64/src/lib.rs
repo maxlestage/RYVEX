@@ -140,12 +140,7 @@ fn compile(
     // rounds in the mode of the processor: `fnearest` in the default one).
     let f =
         &*ryvex_codegen::rounding::expand(f, &|op, _| matches!(op, ryvex_ir::UnOp::FNearest | ryvex_ir::UnOp::FRint));
-    if f.uses_swift() {
-        return Err(ryvex_codegen::Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 only, not for LoongArch",
-            f.name
-        )));
-    }
+    ryvex_codegen::results::refuse_convs(f, "LoongArch", &[])?;
     ryvex_codegen::results::refuse(f, "LoongArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::for_arch(f, Arch::Loongarch64);
     let mut lowered = lower::lower(&prepared, signatures);

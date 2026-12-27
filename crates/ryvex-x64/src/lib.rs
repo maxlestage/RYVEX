@@ -116,6 +116,14 @@ fn compile_function_with(
 /// [`Frame::pointer`]), the CFA is rsp plus 8 for each push and the bytes
 /// rsp goes down by, each register saved where its push put it. `os`: the system the code is for
 /// (Linux, FreeBSD, or macOS).
+///
+/// A function of the convention of Windows (`win64 fn`, on Linux and
+/// FreeBSD) has the frame of the others, with what its convention wants: the
+/// registers of [`win64`], rsi, rdi and xmm6 to xmm15 saved when it writes
+/// them or calls a function of System V, which may; nothing below rsp. The
+/// rules of the unwinder name rsi and rdi, not the XMM registers: the
+/// unwinders of these systems give none back, and a landing block expects
+/// none ([`lower`]).
 fn compile_function_unwind(
     f: &Function,
     defined: &dyn Fn(&str) -> bool,
@@ -125,13 +133,22 @@ fn compile_function_unwind(
 ) -> Result<(CompiledFunction, Unwind)> {
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64", true)?;
+    // The convention of the function, and what the one of Windows passes by
+    // reference: once the vectors of 32 bytes are halves, or before one is
+    // looked for on the stack.
+    let own = lower::Conv::SysV.of(f.conv);
+    let windows = own == lower::Conv::Win64;
+    let of_windows = |conv| lower::Conv::SysV.of(conv) == lower::Conv::Win64;
+    let converted;
     // The vectors of 32 bytes: in ymm registers with AVX, else by halves.
     let avx = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
-    let f = &*if avx {
-        lower::refuse_wide_on_stack(f)?;
-        std::borrow::Cow::Borrowed(f)
+    let f = if avx {
+        converted = ryvex_codegen::prepare::vectors_by_reference(f, &of_windows);
+        lower::refuse_wide_on_stack(&converted)?;
+        &*converted
     } else {
-        ryvex_codegen::prepare::split_wide(f, "x86-64 without AVX (-mavx, -mavx2)")?
+        converted = ryvex_codegen::prepare::split_wide(f, "x86-64 without AVX (-mavx, -mavx2)")?;
+        &*ryvex_codegen::prepare::vectors_by_reference(&converted, &of_windows)
     };
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let f = &*ryvex_codegen::rounding::expand(f, &lower::native_rounding);
@@ -142,7 +159,8 @@ fn compile_function_unwind(
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;
-    ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 (System V)", 0)?;
+    let (convention, below) = if windows { ("x86-64 (Windows)", 32) } else { ("x86-64 (System V)", 0) };
+    ryvex_codegen::prepare::refuse_stack_args(f, convention, below)?;
     // rbp is the frame pointer on macOS, as clang keeps it there, where it
     // is asked for (-fno-omit-frame-pointer), in a function that moves rsp,
     // and in one that reaches the arguments of its caller
@@ -152,11 +170,15 @@ fn compile_function_unwind(
     let kept = ryvex_codegen::frame_pointer::current() || f.stack_args().is_some();
     let pointer = os == Os::Macos || kept || f.uses_dynamic_stack();
     let prepared = Prepared::for_arch(f, Arch::X86_64);
-    lower::check_asm(&prepared.func, lower::Conv::SysV, pointer, os != Os::Macos)?;
+    lower::check_asm(&prepared.func, own, pointer, os != Os::Macos)?;
     let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
-    let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
+    let alloc = if windows {
+        regalloc::allocate(&win64::Regs { rbp: !pointer }, &mut lowered.code)
+    } else {
+        regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code)
+    };
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     if os == Os::Linux {
@@ -169,9 +191,11 @@ fn compile_function_unwind(
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
     // A function of the Swift convention gives its error back in r12.
-    let saved: Vec<u8> = CALLEE_SAVED
+    let (general, floats) = if windows { WIN64_CALLEE_SAVED.split_at(7) } else { (&CALLEE_SAVED[..], &[][..]) };
+    let saved: Vec<u8> = general
         .iter()
         .chain(&[RBP])
+        .chain(floats)
         .copied()
         .filter(|&r| alloc.written & (1 << r) != 0 && !(f.conv == ryvex_ir::Conv::Swift && r == R12))
         .collect();
@@ -210,9 +234,12 @@ fn compile_function_unwind(
     // memory of its `alloca`s above them: 16 bytes of them at a time.
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let pushed = if pointer { 0 } else { saved.len() as u32 };
+    let pushed = if pointer { 0 } else { saved.iter().filter(|&&r| r < XMM0).count() as u32 };
     let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
-    let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, true);
+    // The convention of Windows keeps nothing below rsp, where the XMM
+    // registers saved would be too.
+    let leaf = leaf && !saved.iter().any(|&r| r >= XMM0);
+    let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, !windows);
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
     let frame =
         Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust, fixed: None };
@@ -234,6 +261,9 @@ fn compile_function_unwind(
                 let cfa = 8 + 8 * frame.pushed().count() as u32 + frame.adjust;
                 asm.unwind.cfi.push((asm.code.len() as u32, Cfi::DefCfaOffset(cfa)));
             }
+            for n in (0..frame.saved.len()).filter(|&n| frame.saved[n] >= XMM0) {
+                asm.saved_reg(false, &frame, n);
+            }
             return;
         }
         // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
@@ -248,18 +278,10 @@ fn compile_function_unwind(
             );
         }
         for (i, &r) in frame.saved.iter().enumerate() {
-            asm.emit(
-                &Inst::Store {
-                    s: Size::Q,
-                    src: regalloc::Reg::phys(r),
-                    base: regalloc::Reg::phys(RBP),
-                    index: None,
-                    off: -8 * (i as i32 + 1),
-                },
-                &frame,
-                None,
-            );
-            asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
+            asm.saved_reg(false, &frame, i);
+            if r < XMM0 {
+                asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
+            }
         }
     });
     // The values are in their registers, or in their spill slots below rbp

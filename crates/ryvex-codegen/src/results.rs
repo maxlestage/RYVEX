@@ -15,7 +15,7 @@ use ryvex_ir::{Conv, Function, Inst, Type};
 /// Refuses `f` when its own results, or those it reads of one of its calls,
 /// do not fit in the registers of `target`: `fits` tells it of the types of
 /// results in their order, with the convention of the function or of the
-/// call (`Conv::Swift` for `swiftcall`).
+/// call ([`Inst::CallAs`] says its own).
 pub fn refuse(f: &Function, target: &str, fits: impl Fn(&[Type], Conv) -> bool) -> Result<()> {
     let own: Vec<Type> = f.ret.iter().chain(&f.extra_rets).copied().collect();
     if !own.is_empty() && !fits(&own, f.conv) {
@@ -30,13 +30,26 @@ pub fn refuse(f: &Function, target: &str, fits: impl Fn(&[Type], Conv) -> bool) 
                 Inst::Result(c, _) if *c == v => f.ty(x),
                 _ => None,
             }));
-            let conv = if matches!(inst, Inst::SwiftCall(..)) { Conv::Swift } else { Conv::C };
+            let conv = if let Inst::CallAs(conv, ..) = inst { *conv } else { Conv::C };
             if !fits(&types, conv) {
                 return Err(Error(format!("@{}: {v} reads more results than the registers of {target} hold", f.name)));
             }
         }
     }
     Ok(())
+}
+
+/// Refuses `f` when it has, or calls a function with, another convention
+/// than the C one that `target` does not have: `has`, those it has.
+pub fn refuse_convs(f: &Function, target: &str, has: &[Conv]) -> Result<()> {
+    let Some(conv) = f.other_convs().find(|c| !has.contains(c)) else { return Ok(()) };
+    let system = matches!(target, "Windows" | "macOS");
+    let (what, system) = match conv {
+        Conv::Swift => ("the Swift convention", if system { " Linux" } else { "" }),
+        Conv::Win64 => ("the convention of Windows (win64)", if system { " Linux, FreeBSD and Windows" } else { "" }),
+        _ => ("the System V convention (sysv)", ""),
+    };
+    Err(Error(format!("@{}: {what} is compiled for x86-64{system} only, not for {target}", f.name)))
 }
 
 #[cfg(test)]

@@ -197,12 +197,7 @@ fn compile(
     let f = &*ryvex_codegen::bits::expand(f, false, &|op, _| op == ryvex_ir::UnOp::Clz);
     // The roundings of floats the processor has no instruction for (`frim`, `frip`, `friz`, `frin`; none to the nearest even).
     let f = &*ryvex_codegen::rounding::expand(f, &|op, _| inst::frint(op).is_some());
-    if f.uses_swift() {
-        return Err(ryvex_codegen::Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 only, not for PowerPC",
-            f.name
-        )));
-    }
+    ryvex_codegen::results::refuse_convs(f, "PowerPC", &[])?;
     ryvex_codegen::results::refuse(f, "PowerPC64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "PowerPC64", 64)?;
     let prepared = Prepared::for_arch(f, if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le });

@@ -317,9 +317,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     // Without VFP, the floats as integers and their operations as calls.
     let softened = if profile.soft_float() { Some(soft::soften(f)?) } else { None };
     let f = softened.as_deref().unwrap_or(f);
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "ARMv7", &[])?;
     // See [`lower::result_locs`]; without VFP, those in the registers of
     // VFP are refused too.
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| {

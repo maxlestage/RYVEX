@@ -93,7 +93,7 @@ pub fn symbols(f: &Function) -> Vec<&str> {
     let mut out = vec![];
     for d in &f.insts {
         match &d.inst {
-            Inst::Call(s, ..) | Inst::Addr(s) | Inst::TypeId(s) | Inst::SwiftCall(Callee::Symbol(s), ..) => {
+            Inst::Call(s, ..) | Inst::Addr(s) | Inst::TypeId(s) | Inst::CallAs(_, Callee::Symbol(s), ..) => {
                 out.push(s.as_str())
             }
             Inst::LandingPad { clauses, .. } => {

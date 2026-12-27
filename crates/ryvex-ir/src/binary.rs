@@ -247,6 +247,25 @@ pub fn write_clauses(w: &mut Writer, clauses: &[Clause]) {
     clauses.iter().for_each(|c| write_clause(w, c));
 }
 
+fn write_conv(w: &mut Writer, conv: Conv) {
+    w.u8(match conv {
+        Conv::C => 0,
+        Conv::Swift => 1,
+        Conv::Win64 => 2,
+        Conv::SysV => 3,
+    });
+}
+
+fn read_conv(r: &mut Reader) -> Result<Conv> {
+    Ok(match r.u8()? {
+        0 => Conv::C,
+        1 => Conv::Swift,
+        2 => Conv::Win64,
+        3 => Conv::SysV,
+        _ => return Err(bad()),
+    })
+}
+
 /// Reads what [`write_clauses`] wrote.
 pub fn read_clauses(r: &mut Reader) -> Result<Vec<Clause>> {
     let n = r.count()?;
@@ -455,8 +474,9 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.values(args);
             w.bool(*sret);
         }
-        Inst::SwiftCall(callee, args, sret) => {
+        Inst::CallAs(conv, callee, args, sret) => {
             w.u8(15);
+            write_conv(w, *conv);
             match callee {
                 Callee::Symbol(s) => {
                     w.u8(0);
@@ -654,12 +674,13 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         13 => Inst::Call(r.str()?, r.values()?, r.bool()?),
         14 => Inst::CallInd(r.value()?, r.values()?, r.bool()?),
         15 => {
+            let conv = read_conv(r)?;
             let callee = match r.u8()? {
                 0 => Callee::Symbol(r.str()?),
                 1 => Callee::Value(r.value()?),
                 _ => return Err(bad()),
             };
-            Inst::SwiftCall(callee, r.values()?, r.bool()?)
+            Inst::CallAs(conv, callee, r.values()?, r.bool()?)
         }
         16 => {
             let n = r.count()?;
@@ -823,10 +844,7 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
         w.uint(q as u64);
     }
     w.bool(f.quad_ret);
-    w.u8(match f.conv {
-        Conv::C => 0,
-        Conv::Swift => 1,
-    });
+    write_conv(w, f.conv);
     w.opt_str(f.personality.as_deref());
     let inline = match f.inline {
         Inline::Auto => 0,
@@ -981,11 +999,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         f.quads.push(u32::try_from(r.uint()?).map_err(|_| bad())?);
     }
     f.quad_ret = r.bool()?;
-    f.conv = match r.u8()? {
-        0 => Conv::C,
-        1 => Conv::Swift,
-        _ => return Err(bad()),
-    };
+    f.conv = read_conv(r)?;
     f.personality = r.opt_str()?;
     let inline = r.u8()?;
     f.strict_float = inline & STRICT_FLOAT != 0;
@@ -1178,6 +1192,7 @@ mod tests {
             include_str!("../tests/sample.ry-ir"),
             include_str!("../tests/unwind.ry-ir"),
             include_str!("../tests/swift.ry-ir"),
+            include_str!("../tests/convs.ry-ir"),
             include_str!("../tests/system.ry-ir"),
         ] {
             let m = parse::module(text).unwrap();

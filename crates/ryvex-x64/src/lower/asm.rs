@@ -21,7 +21,8 @@ const WIN64: Pool<'static> = Pool {
     vectors: &[0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5],
 };
 
-/// `reserved`: the registers a statement may not change.
+/// `conv`: that of the scratch registers the function has; `reserved`: the
+/// registers a statement may not change.
 fn target(conv: Conv, reserved: &'static [u8], symbols: bool) -> Target<'static> {
     let pool = if conv == Conv::Win64 { WIN64 } else { SYSV };
     Target { machine: Machine::X86_64, pool, reserved, frame: true, symbols }
@@ -64,14 +65,20 @@ fn writes_whole(template: &str) -> bool {
 }
 
 impl Lower<'_> {
+    /// The convention whose scratch registers the function has: a function
+    /// of System V compiled for Windows has those of the others there.
+    fn scratch_of(&self) -> Conv {
+        if self.system == Conv::Win64 { Conv::Win64 } else { self.conv }
+    }
+
     pub(super) fn asm(&mut self, v: Value, asm: &ryvex_ir::Asm) {
         // What is left of an empty statement: the order of the instructions
         // is already given.
         if ryvex_codegen::asm::is_barrier(asm) {
             return;
         }
-        let statement =
-            prepare(&target(self.conv, &[], true), &self.p.func, asm).expect("a statement checked before lowering");
+        let statement = prepare(&target(self.scratch_of(), &[], true), &self.p.func, asm)
+            .expect("a statement checked before lowering");
         if is_free(Machine::X86_64, asm) {
             return self.free_asm(v, asm, statement);
         }

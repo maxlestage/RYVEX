@@ -913,7 +913,7 @@ fn named(f: &Function) -> Vec<&str> {
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
         match f.inst(v) {
             Inst::Addr(s) | Inst::TypeId(s) => out.push(s.as_str()),
-            Inst::SwiftCall(ryvex_ir::Callee::Symbol(s), ..) => out.push(s.as_str()),
+            Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) => out.push(s.as_str()),
             _ => {}
         }
     }

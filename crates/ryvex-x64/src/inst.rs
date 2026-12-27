@@ -3163,7 +3163,8 @@ impl Asm {
                     self.b(0xc9); // leave
                     let at = self.code.len() as u32;
                     self.unwind.cfi.extend([(at, Cfi::Remember), (at, Cfi::DefCfa(dwarf(RSP), 8))]);
-                    let back = frame.saved.iter().map(|&r| dwarf(r)).chain([dwarf(RBP)]);
+                    let general = frame.saved.iter().filter(|&&r| r < XMM0);
+                    let back = general.map(|&r| dwarf(r)).chain([dwarf(RBP)]);
                     self.unwind.cfi.extend(back.map(|r| (at, Cfi::Restored(r))));
                     self.b(0xc3); // ret
                     self.unwind.cfi.push((at + 1, Cfi::Restore));

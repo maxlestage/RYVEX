@@ -1252,7 +1252,7 @@ impl Lower<'_> {
                     self.e(Inst::Brk)
                 }
             }
-            I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::CallAs(..) => unreachable!("refused before lowering"),
             I::Sys(..) if self.conv.os() == Os::Windows => {
                 unreachable!("rewritten into calls by ryvex_codegen::windows::lower_sys")
             }

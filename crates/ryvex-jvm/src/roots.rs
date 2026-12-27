@@ -166,7 +166,7 @@ fn analyse(f: &Function, cfg: &Cfg) -> Analysis {
                     | Inst::Load(..)
                     | Inst::Call(..)
                     | Inst::CallInd(..)
-                    | Inst::SwiftCall(..)
+                    | Inst::CallAs(..)
                     | Inst::Result(..)
                     | Inst::Sys(..) => ty == Some(Type::Ptr),
                     Inst::Phi(_) => ty == Some(Type::Ptr) || int_phi[v.index()],

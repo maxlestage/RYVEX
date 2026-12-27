@@ -4285,7 +4285,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             (Some(_), Operand::Const(Const::Global(n))) => Callee::Symbol(symbol(n)),
             _ => Callee::Value(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
         };
-        let call = self.push(Inst::SwiftCall(target, call_args, sret), Some(Type::Ptr));
+        let call = self.push(Inst::CallAs(Conv::Swift, target, call_args, sret), Some(Type::Ptr));
         let out: Vec<Value> =
             extra.iter().enumerate().map(|(n, &t)| self.push(Inst::Result(call, n as u32 + 1), Some(t))).collect();
         if let Some(p) = error {

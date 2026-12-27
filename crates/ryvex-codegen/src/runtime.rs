@@ -233,7 +233,7 @@ fn link_from(m: &mut Module, rt: &Module) -> crate::Result<()> {
                 for &v in &b.insts {
                     let name = match f.inst(v) {
                         ryvex_ir::Inst::Call(name, ..)
-                        | ryvex_ir::Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..)
+                        | ryvex_ir::Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..)
                         | ryvex_ir::Inst::Addr(name) => name.as_str(),
                         ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..)
                             if matches!(

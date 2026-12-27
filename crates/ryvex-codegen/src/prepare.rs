@@ -350,15 +350,22 @@ pub fn expand_vectors<'a>(
 /// and the call is given its address. A vector result is left to the
 /// backend, which returns it whole in xmm0. A function that passes no
 /// vector is given back as it is; the values of the others keep their
-/// numbers.
-pub fn vectors_by_reference(f: &Function) -> std::borrow::Cow<'_, Function> {
+/// numbers. `of_windows`, the conventions of the IR that are the one of
+/// Microsoft: the functions and the calls of the others are left as they
+/// are.
+pub fn vectors_by_reference<'a>(
+    f: &'a Function,
+    of_windows: &dyn Fn(ryvex_ir::Conv) -> bool,
+) -> std::borrow::Cow<'a, Function> {
     let vector = |v: &Value| f.value_type(*v).is_vector();
-    let passes = |i: &Inst| match i {
-        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => args.iter().any(vector),
-        _ => false,
+    let passed = |i: &Inst| match i {
+        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) if of_windows(ryvex_ir::Conv::C) => args.clone(),
+        Inst::CallAs(conv, _, args, _) if of_windows(*conv) => args.clone(),
+        _ => vec![],
     };
-    let calls = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| passes(f.inst(v)));
-    if !calls && !f.params.iter().any(|t| t.is_vector()) {
+    let calls = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| passed(f.inst(v)).iter().any(vector));
+    let own = of_windows(f.conv) && f.params.iter().any(|t| t.is_vector());
+    if !calls && !own {
         return std::borrow::Cow::Borrowed(f);
     }
     let mut g = f.clone();
@@ -367,6 +374,7 @@ pub fn vectors_by_reference(f: &Function) -> std::borrow::Cow<'_, Function> {
     let mut insts = vec![];
     for v in std::mem::take(&mut g.blocks[entry].insts) {
         if let Inst::Param(i) = *g.inst(v)
+            && own
             && g.value_type(v).is_vector()
         {
             let p = g.add_inst(Inst::Param(i), Some(ryvex_ir::Type::Ptr));
@@ -377,26 +385,24 @@ pub fn vectors_by_reference(f: &Function) -> std::borrow::Cow<'_, Function> {
     }
     g.blocks[entry].insts = insts;
     for t in &mut g.params {
-        if t.is_vector() {
+        if own && t.is_vector() {
             *t = ryvex_ir::Type::Ptr;
         }
     }
     // The arguments: each vector written to its slot before the call.
+    let bytes = g.insts.iter().filter_map(|i| i.ty).filter(|t| t.is_vector()).map(|t| t.bytes()).max().unwrap_or(16);
     let mut slots: Vec<Value> = vec![];
     for b in 0..g.blocks.len() {
         let mut insts = vec![];
         for v in std::mem::take(&mut g.blocks[b].insts) {
-            let mut args = match g.inst(v) {
-                Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => args.clone(),
-                _ => vec![],
-            };
+            let mut args = passed(g.inst(v));
             let mut n = 0;
             for a in &mut args {
                 if !g.value_type(*a).is_vector() {
                     continue;
                 }
                 if n == slots.len() {
-                    slots.push(g.add_inst(Inst::Slot { size: 16, align: 16 }, Some(ryvex_ir::Type::Ptr)));
+                    slots.push(g.add_inst(Inst::Slot { size: bytes, align: bytes }, Some(ryvex_ir::Type::Ptr)));
                 }
                 insts.push(g.add_inst(Inst::Store(*a, slots[n], 0), None));
                 *a = slots[n];
@@ -404,7 +410,7 @@ pub fn vectors_by_reference(f: &Function) -> std::borrow::Cow<'_, Function> {
             }
             if n > 0 {
                 match g.inst_mut(v) {
-                    Inst::Call(_, list, _) | Inst::CallInd(_, list, _) | Inst::SwiftCall(_, list, _) => *list = args,
+                    Inst::Call(_, list, _) | Inst::CallInd(_, list, _) | Inst::CallAs(_, _, list, _) => *list = args,
                     _ => unreachable!("a call"),
                 }
             }

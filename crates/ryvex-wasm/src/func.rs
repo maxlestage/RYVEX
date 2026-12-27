@@ -987,7 +987,7 @@ impl Emitter<'_, '_> {
                 }
                 return;
             }
-            Inst::SwiftCall(..) => unreachable!("refused by the module"),
+            Inst::CallAs(..) => unreachable!("refused by the module"),
             Inst::CallInd(p, args, _) => {
                 // The first result only: the table holds, for a function
                 // with several results, a function that leaves the others in

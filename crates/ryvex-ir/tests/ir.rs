@@ -142,6 +142,41 @@ fn swift_convention_and_sections() {
     }
 }
 
+/// The two C conventions of x86-64: the text keeps the one of each function
+/// and of each call, the interpreter gives the same answer whatever they
+/// are, and the verifier wants a call to say that of the function.
+#[test]
+fn conventions_of_x86_64() {
+    let text = include_str!("convs.ry-ir");
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let printed = m.to_string();
+    assert!(printed.contains("\nwin64 fn @leaf_win64(i64, ") && printed.contains("\nsysv fn @leaf_sysv("), "{printed}");
+    assert!(printed.contains(" = win64call @leaf_win64(") && printed.contains(" = sysvcall_ind v"), "{printed}");
+    assert_eq!(parse::module(&printed).unwrap(), m);
+    let mid = m.function("mid_win64").unwrap();
+    assert_eq!(mid.conv, Conv::Win64);
+    assert!(mid.other_convs().any(|c| c == Conv::SysV) && !mid.uses_swift());
+    let plain = text.replace("win64 fn", "fn").replace("sysv fn", "fn");
+    let plain = parse::module(&plain.replace("win64call", "call").replace("sysvcall", "call")).unwrap();
+    let run = |m| interp::run(m, "main", &[], 1_000_000).unwrap().code;
+    assert_eq!(run(&m), run(&plain));
+
+    let bad = [
+        (text.replace("win64call @two_win64(", "call @two_win64("), "@two_win64, a win64 fn, with call"),
+        (text.replace("win64call @two_win64(", "sysvcall @two_win64("), "@two_win64, a win64 fn, with sysvcall"),
+        (text.replace("call @two_c(", "win64call @two_c("), "which is not a win64 fn, with win64call"),
+        (text.replace("win64 fn @two_win64(", "windows fn @two_win64("), "windows"),
+    ];
+    for (text, why) in bad {
+        let err = match parse::module(&text) {
+            Ok(m) => verify::module(&m).unwrap_err().message,
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(why), "{err:?} should say {why:?}");
+    }
+}
+
 #[test]
 fn verifier_rejects_bad_requests_and_relocations() {
     let bad = [

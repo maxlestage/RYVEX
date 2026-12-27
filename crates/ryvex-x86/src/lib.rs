@@ -257,9 +257,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The fused multiplication-additions: `vfmadd231sd` with FMA, else a
     // call to `fma`.
     let f = &*ryvex_codegen::fma::expand(f, &lower::native_fma);
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "i686", &[])?;
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
     let prepared = Prepared::for_arch(f, Arch::I686);

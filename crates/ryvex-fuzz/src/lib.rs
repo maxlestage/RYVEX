@@ -186,7 +186,7 @@ fn rename(m: &Module, prefix: &str) -> Module {
         new(&mut f.name);
         f.linkage = Linkage::Local;
         for d in &mut f.insts {
-            if let Inst::Call(s, ..) | Inst::Addr(s) = &mut d.inst {
+            if let Inst::Call(s, ..) | Inst::Addr(s) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(s), ..) = &mut d.inst {
                 new(s);
             }
         }

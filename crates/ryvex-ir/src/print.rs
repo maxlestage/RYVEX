@@ -159,10 +159,7 @@ impl fmt::Display for Function {
         {
             *p = format!("sret {p}");
         }
-        let conv = match self.conv {
-            Conv::C => "",
-            Conv::Swift => "swift ",
-        };
+        let conv = self.conv.word().map(|w| format!("{w} ")).unwrap_or_default();
         write!(f, "{}{conv}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
         let quad = if self.quad_ret { "quad " } else { "" };
         match (self.ret, self.extra_rets.is_empty()) {
@@ -322,11 +319,11 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Addr(s) => format!("addr {}", sym(s)),
         Inst::Call(callee, args, sret) => format!("call {}({}{})", sym(callee), sret_mark(*sret), list(args)),
         Inst::CallInd(p, args, sret) => format!("call_ind {p}({}{})", sret_mark(*sret), list(args)),
-        Inst::SwiftCall(Callee::Symbol(callee), args, sret) => {
-            format!("swiftcall {}({}{})", sym(callee), sret_mark(*sret), list(args))
+        Inst::CallAs(conv, Callee::Symbol(callee), args, sret) => {
+            format!("{}call {}({}{})", conv.word().unwrap_or(""), sym(callee), sret_mark(*sret), list(args))
         }
-        Inst::SwiftCall(Callee::Value(p), args, sret) => {
-            format!("swiftcall_ind {p}({}{})", sret_mark(*sret), list(args))
+        Inst::CallAs(conv, Callee::Value(p), args, sret) => {
+            format!("{}call_ind {p}({}{})", conv.word().unwrap_or(""), sret_mark(*sret), list(args))
         }
         Inst::Phi(incoming) => {
             let parts: Vec<String> = incoming.iter().map(|(b, v)| format!("[{b}: {v}]")).collect();

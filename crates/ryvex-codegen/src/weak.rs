@@ -68,7 +68,7 @@ fn in_memory(module: &Module, calls: bool) -> Cow<'_, Module> {
     // The symbol an instruction needs the address of.
     let needs = |i: &Inst| match i {
         Inst::Addr(s) if absent.contains(s.as_str()) => Some(s.clone()),
-        Inst::Call(s, ..) | Inst::SwiftCall(Callee::Symbol(s), ..) if calls && absent.contains(s.as_str()) => {
+        Inst::Call(s, ..) | Inst::CallAs(_, Callee::Symbol(s), ..) if calls && absent.contains(s.as_str()) => {
             Some(s.clone())
         }
         _ => None,
@@ -95,7 +95,7 @@ fn in_memory(module: &Module, calls: bool) -> Cow<'_, Module> {
                         at += 1;
                         f.blocks[b].insts.insert(at, address);
                         match f.inst_mut(v) {
-                            Inst::SwiftCall(callee, ..) => *callee = Callee::Value(address),
+                            Inst::CallAs(_, callee, ..) => *callee = Callee::Value(address),
                             i => {
                                 if let Inst::Call(_, args, variadic) = i {
                                     *i = Inst::CallInd(address, std::mem::take(args), *variadic);
@@ -176,7 +176,7 @@ pub fn alone<'a>(module: &'a Module, has: &dyn Fn(&str) -> bool) -> Cow<'a, Modu
                             inst = Inst::CallInd(null, args, variadic);
                         }
                     }
-                    Inst::SwiftCall(callee @ Callee::Symbol(_), ..) => {
+                    Inst::CallAs(_, callee @ Callee::Symbol(_), ..) => {
                         let Callee::Symbol(name) = &mut *callee else { unreachable!("matched") };
                         if let Some(&(target, _)) = aliases.get(name.as_str()) {
                             *name = target.to_string();

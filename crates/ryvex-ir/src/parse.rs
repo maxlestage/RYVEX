@@ -352,12 +352,12 @@ impl Parser {
             };
             if self.eat_word("fn") {
                 m.functions.push(self.function(linkage)?);
-            } else if self.eat_word("swift") {
+            } else if let Some(conv) = ["swift", "win64", "sysv"].into_iter().find(|w| self.eat_word(w)) {
                 if !self.eat_word("fn") {
-                    return self.err(format!("expected `fn` after `swift`, found {:?}", self.peek()));
+                    return self.err(format!("expected `fn` after `{conv}`, found {:?}", self.peek()));
                 }
                 let mut f = self.function(linkage)?;
-                f.conv = Conv::Swift;
+                f.conv = Conv::from_word(conv).expect("a word of a convention");
                 m.functions.push(f);
             } else if self.eat_word("data") {
                 m.data.push(self.data(linkage)?);
@@ -894,17 +894,19 @@ impl Parser {
                 let sret = self.eat_word("sret");
                 Inst::CallInd(p, self.values(')')?, sret)
             }
-            "swiftcall" => {
+            "swiftcall" | "win64call" | "sysvcall" => {
+                let conv = Conv::from_word(op.trim_end_matches("call")).expect("a word of a convention");
                 let callee = self.symbol()?;
                 self.expect('(')?;
                 let sret = self.eat_word("sret");
-                Inst::SwiftCall(Callee::Symbol(callee), self.values(')')?, sret)
+                Inst::CallAs(conv, Callee::Symbol(callee), self.values(')')?, sret)
             }
-            "swiftcall_ind" => {
+            "swiftcall_ind" | "win64call_ind" | "sysvcall_ind" => {
+                let conv = Conv::from_word(op.trim_end_matches("call_ind")).expect("a word of a convention");
                 let p = self.value()?;
                 self.expect('(')?;
                 let sret = self.eat_word("sret");
-                Inst::SwiftCall(Callee::Value(p), self.values(')')?, sret)
+                Inst::CallAs(conv, Callee::Value(p), self.values(')')?, sret)
             }
             "phi" => {
                 let mut incoming = vec![];
@@ -1132,8 +1134,8 @@ const MIN_PARALLEL: usize = 1 << 20;
 /// calling one included): the same module, or the same error.
 ///
 /// No token runs past the end of its line (a string that does is an
-/// error), so a line that begins with `fn `, `export `, `swift ` or
-/// `data ` begins with a token, outside any string or comment: the text is
+/// error), so a line that begins with `fn `, `export `, `data ` or the
+/// word of a convention begins with a token, outside any string or comment: the text is
 /// cut there, near even sizes, and each piece read as a module. When every
 /// piece reads, each ended on an item it had read whole (a function ends
 /// with its `}`, and the end of a data object, at the end of a piece, is
@@ -1146,8 +1148,9 @@ pub fn module_jobs(text: &str, jobs: usize) -> Result<Module> {
         return module(text);
     }
     let bytes = text.as_bytes();
-    let starts_item =
-        |at: usize| ["fn ", "export ", "swift ", "data "].iter().any(|w| bytes[at..].starts_with(w.as_bytes()));
+    let starts_item = |at: usize| {
+        ["fn ", "export ", "swift ", "win64 ", "sysv ", "data "].iter().any(|w| bytes[at..].starts_with(w.as_bytes()))
+    };
     let pieces = (jobs * 4).min(text.len() / (MIN_PARALLEL / 4)).max(1);
     let mut cuts = vec![0];
     for k in 1..pieces {

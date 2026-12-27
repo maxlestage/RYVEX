@@ -968,6 +968,7 @@ b0:
         ("frames", with_print(include_str!("../../ryvex-a64/tests/frames.ry-ir"))),
         ("recursion", with_print(include_str!("../../ryvex-a64/tests/recursion.ry-ir"))),
         ("narrow", with_print(include_str!("../../ryvex-a64/tests/narrow.ry-ir"))),
+        ("convs", include_str!("../../ryvex-ir/tests/convs.ry-ir").to_string()),
         ("stackargs", with_print(include_str!("../../ryvex-a64/tests/stackargs.ry-ir"))),
     ]
     .into_iter()

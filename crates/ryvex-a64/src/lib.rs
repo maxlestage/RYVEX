@@ -99,12 +99,7 @@ fn compile_function_unwind(
     conv: lower::Conv,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
-    if f.uses_swift() {
-        return Err(ryvex_codegen::Error(format!(
-            "@{}: the Swift convention is compiled for x86-64 only, not for AArch64",
-            f.name
-        )));
-    }
+    ryvex_codegen::results::refuse_convs(f, "AArch64", &[])?;
     let f = &*ryvex_codegen::asm::barriers(f, "AArch64", true)?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;

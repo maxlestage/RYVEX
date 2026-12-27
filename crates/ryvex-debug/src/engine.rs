@@ -520,8 +520,8 @@ fn set(st: &mut State, frame: &mut Frame, v: Value, bits: u64) {
 /// The function of the module a call instruction calls, if it calls one.
 fn callee(prog: &Prog, frame: &Frame, inst: &Inst) -> Result<Option<usize>, String> {
     match inst {
-        Inst::Call(name, ..) | Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..) => Ok(prog.names.get(name).copied()),
-        Inst::CallInd(p, ..) | Inst::SwiftCall(ryvex_ir::Callee::Value(p), ..) => {
+        Inst::Call(name, ..) | Inst::CallAs(_, ryvex_ir::Callee::Symbol(name), ..) => Ok(prog.names.get(name).copied()),
+        Inst::CallInd(p, ..) | Inst::CallAs(_, ryvex_ir::Callee::Value(p), ..) => {
             let Some(p) = frame.get(*p) else { return Err("an indirect call through an unknown address".into()) };
             let i = p.wrapping_sub(FUNC_BASE) / 16;
             if p >= FUNC_BASE && p % 16 == 0 && (i as usize) < prog.module.functions.len() {

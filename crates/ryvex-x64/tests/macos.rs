@@ -196,6 +196,15 @@ fn swift_convention_is_refused() {
     assert!(darwin::compile_executable(&m).is_err());
 }
 
+/// So is that of Windows, function by function: not on macOS.
+#[test]
+fn convention_of_windows_is_refused() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/convs.ry-ir")).unwrap();
+    let e = X64.compile_for(&m, Os::Macos).unwrap_err();
+    let why = "the convention of Windows (win64) is compiled for x86-64 Linux, FreeBSD and Windows only, not for macOS";
+    assert!(e.0.contains(why), "{}", e.0);
+}
+
 /// A symbol the module defines is reached from rip by the instructions
 /// that read or write it (`mov rax, [rip + here]`); the address of any
 /// other is read from the global offset table (`mov`).

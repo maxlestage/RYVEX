@@ -438,9 +438,7 @@ fn refuse_variable_vectors(f: &Function, conv: Conv) -> Result<()> {
 }
 
 pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunction, Data)> {
-    if f.uses_swift() {
-        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
-    }
+    ryvex_codegen::results::refuse_convs(f, "AArch64", &[])?;
     // Exceptions follow the model of MinGW: a handler of the system that
     // reads the tables of the Itanium ABI.
     let personality = match f.personality.as_deref() {
