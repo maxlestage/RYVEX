@@ -76,6 +76,19 @@ impl RegInfo for Regs {
     fn share_web_slots(&self) -> bool {
         !self.own_slots
     }
+
+    fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
+        let scalar = |float: bool| if float { Class::Float } else { Class::Int };
+        let (spill, reg, at, class) = match *inst {
+            Inst::StoreFrame { float, src, at } => (true, src, at, scalar(float)),
+            Inst::LoadFrame { float, dst, at } => (false, dst, at, scalar(float)),
+            Inst::StoreFrameV { src, at } => (true, src, at, Class::Vector),
+            Inst::LoadFrameV { dst, at } => (false, dst, at, Class::Vector),
+            _ => return None,
+        };
+        let FrameRef::Spill(slot) = at else { return None };
+        Some(regalloc::SlotMove { spill, reg: reg.num(), class, slot })
+    }
 }
 
 /// Compiles one function, for Linux.

@@ -202,6 +202,16 @@ pub trait MachInst: Clone + Debug {
     fn leaves(&self) -> bool;
 }
 
+/// A move between a register and a spill slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotMove {
+    /// Whether it writes the slot.
+    pub spill: bool,
+    pub reg: u8,
+    pub class: Class,
+    pub slot: u32,
+}
+
 /// What the allocator needs to know of a backend.
 pub trait RegInfo {
     type Inst: MachInst;
@@ -230,6 +240,13 @@ pub trait RegInfo {
     /// own slots all the same: its handlers read the memory.
     fn share_web_slots(&self) -> bool {
         false
+    }
+    /// What an instruction that [`RegInfo::spill`] or [`RegInfo::reload`]
+    /// made moves, for a backend whose webs share their slots (none by
+    /// default): the moves of what a register or a slot already holds are
+    /// left out.
+    fn slot_move(&self, _: &Self::Inst) -> Option<SlotMove> {
+        None
     }
     /// Registers a value in memory may be read into, or written from, at an
     /// instruction where nothing lives in them, before the scratch ones, in
@@ -1294,6 +1311,9 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             home[v] = h;
         }
         starts.push(out.len() as u32);
+        if of_webs {
+            drop_repeated(info, &mut out, &mut starts);
+        }
         for m in &mut b.marks {
             m.0 = starts[(m.0 as usize).min(starts.len() - 1)];
         }
@@ -1303,6 +1323,52 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
     }
     Allocation { written, spill_slots: slots, spilled, homes }
+}
+
+/// Leaves out of a block the spills of what the slot already holds and the
+/// reloads of what the register already holds: a value read from memory at
+/// the start of the block and copied to the next of its web, which has the
+/// same slot. `starts` are positions in `out`, in order.
+fn drop_repeated<R: RegInfo>(info: &R, out: &mut Vec<R::Inst>, starts: &mut [u32]) {
+    // The registers that hold what a slot does.
+    let mut same: Vec<(u8, Class, u32)> = vec![];
+    let mut kept = vec![true; out.len()];
+    for (i, inst) in out.iter_mut().enumerate() {
+        let Some(m) = info.slot_move(inst) else {
+            if !same.is_empty() {
+                let mut lost = inst.clobbers() | inst.lost();
+                inst.regs(&mut |r, a| {
+                    if a != Access::Use {
+                        lost |= 1u128 << r.num();
+                    }
+                });
+                same.retain(|s| lost & (1u128 << s.0) == 0);
+            }
+            continue;
+        };
+        let this = (m.reg, m.class, m.slot);
+        if same.contains(&this) {
+            kept[i] = false;
+            continue;
+        }
+        let end = m.slot + m.class.slots();
+        same.retain(|s| if m.spill { s.2 + s.1.slots() <= m.slot || end <= s.2 } else { s.0 != m.reg });
+        same.push(this);
+    }
+    if kept.iter().all(|&k| k) {
+        return;
+    }
+    // The instructions kept before each position.
+    let mut n = 0;
+    let mut before = Vec::with_capacity(kept.len() + 1);
+    for &k in &kept {
+        before.push(n);
+        n += k as u32;
+    }
+    before.push(n);
+    starts.iter_mut().for_each(|s| *s = before[*s as usize]);
+    let mut each = kept.iter();
+    out.retain(|_| *each.next().expect("one for each"));
 }
 
 /// A value kept in memory that has a register in a block.
@@ -2520,6 +2586,14 @@ mod tests {
         fn share_web_slots(&self) -> bool {
             true
         }
+        fn slot_move(&self, inst: &T) -> Option<SlotMove> {
+            let (spill, reg, slot) = match *inst {
+                T::Spill(r, k) => (true, r, k),
+                T::Reload(r, k) => (false, r, k),
+                _ => return None,
+            };
+            Some(SlotMove { spill, reg, class: Class::Int, slot })
+        }
     }
 
     /// The toy machine with a single scratch register.
@@ -2908,6 +2982,42 @@ mod tests {
         // Each operation, with a read and a write of memory at most.
         assert!(shared <= 15 && shared < own, "{shared} {own}");
         assert!(fewer <= 5 && fewer < slots, "{fewer} {slots}");
+    }
+
+    /// A spill and a reload of what is there already are left out, those
+    /// after a write of the register, of the slot or a call are not, and the
+    /// positions follow.
+    #[test]
+    fn moves_of_what_is_there_are_left_out() {
+        let r = |n: u8| Reg::phys(n);
+        let mut out = vec![
+            T::Reload(0, 5),
+            T::Spill(0, 5),
+            T::Use(r(0)),
+            T::Reload(0, 5),
+            T::Spill(1, 5),
+            T::Reload(0, 5),
+            T::Def(r(0)),
+            T::Spill(0, 5),
+            T::Reload(1, 5),
+            T::Call,
+            T::Reload(0, 5),
+        ];
+        let mut starts: Vec<u32> = (0..=11).collect();
+        drop_repeated(&Shared, &mut out, &mut starts);
+        let left = [
+            T::Reload(0, 5),
+            T::Use(r(0)),
+            T::Spill(1, 5),
+            T::Reload(0, 5),
+            T::Def(r(0)),
+            T::Spill(0, 5),
+            T::Reload(1, 5),
+            T::Call,
+            T::Reload(0, 5),
+        ];
+        assert_eq!(format!("{out:?}"), format!("{left:?}"));
+        assert_eq!(starts, [0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
