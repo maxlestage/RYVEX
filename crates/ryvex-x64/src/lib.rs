@@ -79,6 +79,18 @@ impl RegInfo for Regs {
         1 << RBX | 1 << RBP | 1 << R12 | 1 << R13 | 1 << R14 | 1 << R15
     }
 
+    fn in_slot(&self, inst: &Inst, reg: regalloc::Reg, slot: u32) -> Option<Inst> {
+        in_slot(inst, reg, slot)
+    }
+
+    fn slot_named(&self, inst: &Inst) -> bool {
+        names_slot(inst)
+    }
+
+    fn slot_changed(&self, inst: &Inst) -> Option<u32> {
+        slot_changed(inst)
+    }
+
     fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
         let scalar = |float: bool| if float { Class::Float } else { Class::Int };
         let (spill, reg, at, class) = match *inst {

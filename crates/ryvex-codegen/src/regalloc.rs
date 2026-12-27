@@ -45,9 +45,10 @@
 //!    path of a loop whose slow path needs them all): see `in_blocks`;
 //! 8. rewrites the code: registers in place of virtual ones, and for those in
 //!    memory, a reload into a scratch register before the instruction and a
-//!    spill after it; a copy of a constant is the constant itself, computed
-//!    in the place of the copy, where it is then computed nowhere else (see
-//!    `fold_constants`).
+//!    spill after it, or the instruction that does it in the slot itself
+//!    where the backend has one ([`RegInfo::in_slot`]); a copy of a constant
+//!    is the constant itself, computed in the place of the copy, where it is
+//!    then computed nowhere else (see `fold_constants`).
 //!
 //! Step 5 has another way, tried first: whole webs take registers, the ones
 //! with the most reads and writes for their length first (see `by_weight`).
@@ -264,11 +265,22 @@ pub trait RegInfo {
     fn slot_move(&self, _: &Self::Inst) -> Option<SlotMove> {
         None
     }
+    /// The instruction that does what `inst` does with the value of `reg`,
+    /// one of the registers it names, in the spill slot that holds it, where
+    /// the backend has one (`add eax, [rsp + 24]`): the value goes through no
+    /// scratch register. None by default.
+    fn in_slot(&self, _inst: &Self::Inst, _reg: Reg, _slot: u32) -> Option<Self::Inst> {
+        None
+    }
     /// Whether an instruction names a spill slot: one of
-    /// [`RegInfo::spill`] or [`RegInfo::reload`]
+    /// [`RegInfo::spill`], [`RegInfo::reload`] or [`RegInfo::in_slot`]
     /// (what [`RegInfo::slot_move`] says by default).
     fn slot_named(&self, inst: &Self::Inst) -> bool {
         self.slot_move(inst).is_some()
+    }
+    /// The spill slot an instruction of [`RegInfo::in_slot`] writes.
+    fn slot_changed(&self, _: &Self::Inst) -> Option<u32> {
+        None
     }
     /// Registers a value in memory may be read into, or written from, at an
     /// instruction where nothing lives in them, before the scratch ones, in
@@ -1294,6 +1306,16 @@ fn allocate_by<R: RegInfo>(
                     }
                 }
             });
+            // One of them from its slot, first one it changes there: a read
+            // and a write less.
+            let changed = mem.iter().position(|m| m.1 == Access::UseDef);
+            if let Some((k, there)) = changed.into_iter().chain(0..mem.len()).find_map(|k| match home[mem[k].0] {
+                Home::Slot(at) => Some((k, info.in_slot(&inst, Reg::virt(mem[k].0 as u32), at)?)),
+                _ => None,
+            }) {
+                inst = there;
+                mem.remove(k);
+            }
             let mut scratch_of: Vec<(usize, u8)> = vec![];
             // The registers the instruction names or overwrites, which a value
             // in memory may not borrow; and those borrowed, with the class and
@@ -1622,6 +1644,9 @@ fn drop_repeated<R: RegInfo>(info: &R, out: &mut Vec<R::Inst>, starts: &mut [u32
     let mut kept = vec![true; out.len()];
     for (i, inst) in out.iter_mut().enumerate() {
         let Some(m) = info.slot_move(inst) else {
+            if let Some(slot) = info.slot_changed(inst) {
+                same.retain(|s| slot < s.2 || s.2 + s.1.slots() <= slot);
+            }
             if !same.is_empty() {
                 let mut lost = inst.clobbers() | inst.lost();
                 inst.regs(&mut |r, a| {
@@ -1780,6 +1805,7 @@ fn around_loops<R: RegInfo>(
                 Some(_) => MEMORY - 1.0,
                 None => MEMORY,
             };
+            let whole = inst.clone();
             if inst.leaves() {
                 ends[b] |= inst.clobbers();
                 inst.regs(&mut |r, _| {
@@ -1796,6 +1822,11 @@ fn around_loops<R: RegInfo>(
                 } else if let Home::Reg(p) = home[r.vindex()] {
                     names[b] |= 1 << p;
                 } else if let Some(at) = place(r.vindex()) {
+                    // Part of the instruction, it is no more of them.
+                    let one = match at {
+                        Place::Slot(k) if info.in_slot(&whole, *r, k).is_some() => MEMORY - 1.0,
+                        _ => one,
+                    };
                     match worth[b].iter_mut().find(|w| w.0 == at) {
                         Some(w) => w.1 += one * runs[b],
                         None => worth[b].push((at, one * runs[b])),
@@ -3123,6 +3154,10 @@ mod tests {
         /// A jump to the address in a register, which it reads, or changes
         /// too.
         Leave(Reg, bool),
+        /// `AddSlot(dst, slot)`: `dst += [slot]`; `SlotAdd(slot, src)`:
+        /// `[slot] += src`.
+        AddSlot(Reg, u32),
+        SlotAdd(u32, Reg),
     }
 
     impl MachInst for T {
@@ -3150,6 +3185,8 @@ mod tests {
                     f(s, Access::Use);
                     f(d, Access::UseDef)
                 }
+                T::AddSlot(d, _) => f(d, Access::UseDef),
+                T::SlotAdd(_, s) => f(s, Access::Use),
                 _ => {}
             }
         }
@@ -3222,11 +3259,11 @@ mod tests {
         }
     }
 
-    /// The toy machine of [`Shared`] which reads values in memory into its
-    /// other registers where they are free, and which keeps two of them for
-    /// its caller.
-    struct Keeps;
-    impl RegInfo for Keeps {
+    /// The toy machine of [`Shared`] whose additions read and write spill
+    /// slots, which reads values in memory into its other registers where
+    /// they are free, and which keeps two of them for its caller.
+    struct InSlots;
+    impl RegInfo for InSlots {
         type Inst = T;
         fn allocatable(&self, _: Class) -> &[u8] {
             &[0, 1, 2, 3]
@@ -3251,6 +3288,19 @@ mod tests {
         }
         fn slot_move(&self, inst: &T) -> Option<SlotMove> {
             Shared.slot_move(inst)
+        }
+        fn in_slot(&self, inst: &T, reg: Reg, slot: u32) -> Option<T> {
+            match *inst {
+                T::Add(d, s) if s == reg && d != reg => Some(T::AddSlot(d, slot)),
+                T::Add(d, s) if d == reg && s != reg => Some(T::SlotAdd(slot, s)),
+                _ => None,
+            }
+        }
+        fn slot_changed(&self, inst: &T) -> Option<u32> {
+            match *inst {
+                T::SlotAdd(k, _) => Some(k),
+                _ => None,
+            }
         }
     }
 
@@ -3550,6 +3600,14 @@ mod tests {
                     T::SpillConst(k, x) => {
                         slots.insert(k, x);
                     }
+                    T::AddSlot(d, k) => {
+                        let x = get(&regs, d).wrapping_add(*slots.get(&k).unwrap_or(&0));
+                        regs.insert(key(d), x);
+                    }
+                    T::SlotAdd(k, s) => {
+                        let x = slots.get(&k).unwrap_or(&0).wrapping_add(get(&regs, s));
+                        slots.insert(k, x);
+                    }
                 }
             }
         }
@@ -3635,11 +3693,11 @@ mod tests {
         random_code(&Shared, 5000, 16, 16);
     }
 
-    /// The same with registers kept for the caller.
+    /// The same with operations on the slots.
     #[test]
-    fn random_code_keeps_its_values_with_registers_of_the_caller() {
-        random_code(&Keeps, 3000, 9, 6);
-        random_code(&Keeps, 5000, 16, 16);
+    fn random_code_keeps_its_values_with_operations_on_slots() {
+        random_code(&InSlots, 3000, 9, 6);
+        random_code(&InSlots, 5000, 16, 16);
     }
 
     /// Five values carried around a loop with three registers, as phis
@@ -3908,8 +3966,8 @@ mod tests {
         let path = [0, 1, 1, 1, 2];
         let want = run(&c, &path, true);
         let mut scanned = c.clone();
-        one_way(&Keeps, &mut scanned, Way::Scan);
-        allocate(&Keeps, &mut c);
+        one_way(&InSlots, &mut scanned, Way::Scan);
+        allocate(&InSlots, &mut c);
         assert_eq!(run(&c, &path, false), want, "{c:?}");
         let turn = |c: &VCode<T>| c.blocks[1].insts.len();
         assert!(turn(&c) < turn(&scanned), "{} {}", turn(&c), turn(&scanned));
@@ -3939,7 +3997,7 @@ mod tests {
                 if info == 0 {
                     allocate(&Toy, &mut c)
                 } else {
-                    allocate(&Keeps, &mut c)
+                    allocate(&InSlots, &mut c)
                 };
                 assert_eq!(run(&c, &path, false), want, "{before} {inside}\n{c:?}");
             }

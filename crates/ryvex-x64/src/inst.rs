@@ -678,6 +678,14 @@ pub enum Inst {
         sym: String,
         inst: Box<Inst>,
     },
+    /// The same whose address is that of a place of the frame plus its
+    /// offset, `[rsp + n + index * scale + off]`: a value in memory (see
+    /// [`in_slot`]), without its value in a register first. Its base is
+    /// [`RIP`] too, until the frame is known.
+    AtFrame {
+        at: FrameRef,
+        inst: Box<Inst>,
+    },
     /// `clobbers`: the registers the calling convention lets the callee
     /// overwrite.
     /// `ymm`: what the call does with the high halves of the ymm registers.
@@ -1189,7 +1197,7 @@ impl Inst {
     /// Whether the instruction writes a ymm register whole, which may leave
     /// its high half not zero.
     pub fn writes_ymm(&self) -> bool {
-        if let Inst::Rip { inst, .. } = self {
+        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } = self {
             return inst.writes_ymm();
         }
         if let Inst::Asm(a) = self {
@@ -1213,7 +1221,7 @@ impl Inst {
     /// Whether the code of the instruction uses ymm registers: the function
     /// is written in the encoding of VEX alone (see [`Asm::vex`]).
     pub fn uses_ymm(&self) -> bool {
-        if let Inst::Rip { inst, .. } = self {
+        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } = self {
             return inst.uses_ymm();
         }
         self.writes_ymm()
@@ -1325,7 +1333,7 @@ impl MachInst for Inst {
             }
             Inst::TableJmp { to, .. } => f(to, Use),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
-            Inst::Rip { inst, .. } => inst.regs(&mut |r, a| {
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } => inst.regs(&mut |r, a| {
                 if *r != Reg::phys(RIP) {
                     f(r, a)
                 }
@@ -1714,6 +1722,97 @@ impl Inst {
     }
 }
 
+impl Inst {
+    /// The base and the offset of the memory operand of an instruction
+    /// that has one, with an index or not.
+    fn memory(&mut self) -> Option<(&mut Reg, &mut i32)> {
+        match self {
+            Inst::Load { base, off, .. }
+            | Inst::Store { base, off, .. }
+            | Inst::StoreImm { base, off, .. }
+            | Inst::LoadF { base, off, .. }
+            | Inst::StoreF { base, off, .. }
+            | Inst::VFAluMem { base, off, .. }
+            | Inst::FmaMem { base, off, .. }
+            | Inst::VexMem { base, off, .. }
+            | Inst::FAluMem { base, off, .. }
+            | Inst::UcomiMem { base, off, .. }
+            | Inst::AluMem { base, off, .. }
+            | Inst::ImulMem { base, off, .. }
+            | Inst::AluToMem { base, off, .. }
+            | Inst::AluImmToMem { base, off, .. }
+            | Inst::TestImmMem { base, off, .. }
+            | Inst::LoadV { base, off, .. }
+            | Inst::StoreV { base, off, .. }
+            | Inst::LoadY { base, off, .. }
+            | Inst::StoreY { base, off, .. }
+            | Inst::Lea { base, disp: off, .. } => Some((base, off)),
+            _ => None,
+        }
+    }
+}
+
+/// The instruction that reads, or changes, the value of the register `r` in
+/// the spill slot that holds it, where `inst` names it, if there is one
+/// ([`regalloc::RegInfo::in_slot`]). The slot has the 8 bytes of a register:
+/// an operation of 32 bits, which clears the high ones, changes it in a
+/// register only.
+pub fn in_slot(inst: &Inst, r: Reg, slot: u32) -> Option<Inst> {
+    let (base, index, off) = (Reg::phys(RIP), None, 0);
+    let wide = |s: Size| matches!(s, Size::D | Size::Q);
+    let new = match *inst {
+        Inst::Alu { op, s, dst, src } if src == r && dst != r && (wide(s) || op == Alu::Cmp) => {
+            Inst::AluMem { op, s, dst, base, index, off }
+        }
+        Inst::Alu { op, s, dst, src } if dst == r && src != r && (s == Size::Q || op == Alu::Cmp) => {
+            Inst::AluToMem { op, s, src, base, index, off }
+        }
+        Inst::Cmp { s, a, b } if b == r && a != r => Inst::AluMem { op: Alu::Cmp, s, dst: a, base, index, off },
+        Inst::Cmp { s, a, b } if a == r && b != r => Inst::AluToMem { op: Alu::Cmp, s, src: b, base, index, off },
+        Inst::AluImm { op, s, dst, imm } if dst == r && (s == Size::Q || op == Alu::Cmp && s != Size::W) => {
+            Inst::AluImmToMem { op, s, imm, base, index, off }
+        }
+        Inst::CmpImm { s, a, imm } if a == r && s != Size::W => {
+            Inst::AluImmToMem { op: Alu::Cmp, s, imm, base, index, off }
+        }
+        Inst::Test { s, a, b } if a == r && b == r && s != Size::W => {
+            Inst::AluImmToMem { op: Alu::Cmp, s, imm: 0, base, index, off }
+        }
+        Inst::TestImm { s, a, imm } if a == r && s != Size::W => Inst::TestImmMem { s, imm, base, index, off },
+        Inst::Imul { s, dst, src } if src == r && dst != r && wide(s) => Inst::ImulMem { s, dst, base, index, off },
+        Inst::FAlu { op, double, dst, src } if src == r && dst != r => {
+            Inst::FAluMem { op, double, dst, base, index, off }
+        }
+        Inst::Ucomi { double, a, b } if b == r && a != r => Inst::UcomiMem { double, a, base, index, off },
+        _ => return None,
+    };
+    Some(Inst::AtFrame { at: FrameRef::Spill(slot), inst: Box::new(new) })
+}
+
+/// Whether an instruction reads or writes a spill slot.
+pub fn names_slot(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::AtFrame { at: FrameRef::Spill(_), .. }
+            | Inst::LoadFrame { at: FrameRef::Spill(_), .. }
+            | Inst::StoreFrame { at: FrameRef::Spill(_), .. }
+            | Inst::LoadFrameV { at: FrameRef::Spill(_), .. }
+            | Inst::StoreFrameV { at: FrameRef::Spill(_), .. }
+            | Inst::LoadFrameY { at: FrameRef::Spill(_), .. }
+            | Inst::StoreFrameY { at: FrameRef::Spill(_), .. }
+    )
+}
+
+/// The spill slot an instruction of [`in_slot`] changes.
+pub fn slot_changed(inst: &Inst) -> Option<u32> {
+    let Inst::AtFrame { at: FrameRef::Spill(slot), inst } = inst else { return None };
+    let changes = match &**inst {
+        Inst::AluToMem { op, .. } | Inst::AluImmToMem { op, .. } => *op != Alu::Cmp,
+        _ => false,
+    };
+    changes.then_some(*slot)
+}
+
 /// Before allocation: the loads, stores, operations on memory and `lea`s
 /// whose base is the address of a symbol, which `lea reg, [rip + sym]`
 /// alone wrote, reach it from rip ([`Inst::Rip`]), as clang reaches a
@@ -1892,7 +1991,7 @@ pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
 fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> bool {
     for inst in &blocks[b].insts[from.min(blocks[b].insts.len())..] {
         let inst = match inst {
-            Inst::Rip { inst, .. } => &**inst,
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } => &**inst,
             inst => inst,
         };
         match inst {
@@ -2797,6 +2896,15 @@ impl Asm {
             r.addend -= (self.code.len() - r.offset as usize) as i64;
             return;
         }
+        if let Inst::AtFrame { at, inst } = inst {
+            let mut inst = (**inst).clone();
+            let (from, start) = frame.at(frame.offset(*at));
+            let (base, off) = inst.memory().expect("an operand in memory");
+            debug_assert_eq!(*base, Reg::phys(RIP));
+            *base = from;
+            *off = off.checked_add(start).expect("a place in the frame");
+            return self.emit(&inst, frame, next_block);
+        }
         if self.vex && self.emit_vex(inst, frame) {
             return;
         }
@@ -3028,7 +3136,7 @@ impl Asm {
                     self.rm(None, true, &[0x89], *src, Reg::phys(RSP), *off, false)
                 }
             }
-            Inst::Rip { .. } => unreachable!("written by its own"),
+            Inst::Rip { .. } | Inst::AtFrame { .. } => unreachable!("written by its own"),
             Inst::LeaSym { dst, sym } => {
                 self.rex(true, *dst, Reg::phys(0), false);
                 self.b(0x8d);
@@ -3792,6 +3900,60 @@ mod tests {
         };
         asm.emit(&inst, &frame, None);
         asm.code
+    }
+
+    /// The operations on a value in a spill slot, in the slot itself, are
+    /// those of the same value read into a register first; and those that
+    /// would leave the high half of the slot, or read more than it holds,
+    /// are none.
+    #[test]
+    fn operations_on_spill_slots() {
+        let (a, v) = (Reg::phys(0), Reg::virt(3));
+        let frame = Frame {
+            slot_offsets: vec![-64],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 64,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+            fixed: None,
+        };
+        let code = |inst: &Inst| {
+            let mut asm = Asm::new(0);
+            asm.emit(inst, &frame, None);
+            asm.code
+        };
+        let there = |inst: Inst| in_slot(&inst, v, 1).map(|i| (code(&i), slot_changed(&i)));
+        let (d, q) = (Size::D, Size::Q);
+        // add eax, [rbp - 16]; add [rbp - 16], rax
+        assert_eq!(there(Inst::Alu { op: Alu::Add, s: d, dst: a, src: v }), Some((vec![0x03, 0x45, 0xf0], None)));
+        let add = Inst::Alu { op: Alu::Add, s: q, dst: v, src: a };
+        assert_eq!(there(add), Some((vec![0x48, 0x01, 0x45, 0xf0], Some(1))));
+        // One of 32 bits clears the high half of a register, not of a slot.
+        assert_eq!(there(Inst::Alu { op: Alu::Add, s: d, dst: v, src: a }), None);
+        assert_eq!(there(Inst::AluImm { op: Alu::Add, s: d, dst: v, imm: 1 }), None);
+        assert_eq!(there(Inst::Alu { op: Alu::Add, s: q, dst: v, src: v }), None);
+        // add qword [rbp - 16], 1
+        let add = Inst::AluImm { op: Alu::Add, s: q, dst: v, imm: 1 };
+        assert_eq!(there(add), Some((vec![0x48, 0x83, 0x45, 0xf0, 1], Some(1))));
+        // cmp eax, [rbp - 16]; cmp [rbp - 16], eax: the order stays.
+        assert_eq!(there(Inst::Cmp { s: d, a, b: v }), Some((vec![0x3b, 0x45, 0xf0], None)));
+        assert_eq!(there(Inst::Cmp { s: d, a: v, b: a }), Some((vec![0x39, 0x45, 0xf0], None)));
+        assert_eq!(there(Inst::Cmp { s: d, a: v, b: v }), None);
+        // cmp dword [rbp - 16], 5; and with 0 for a test with itself.
+        assert_eq!(there(Inst::CmpImm { s: d, a: v, imm: 5 }), Some((vec![0x83, 0x7d, 0xf0, 5], None)));
+        assert_eq!(there(Inst::Test { s: d, a: v, b: v }), Some((vec![0x83, 0x7d, 0xf0, 0], None)));
+        assert_eq!(there(Inst::Test { s: d, a: v, b: a }), None);
+        // imul eax, [rbp - 16]
+        assert_eq!(there(Inst::Imul { s: d, dst: a, src: v }), Some((vec![0x0f, 0xaf, 0x45, 0xf0], None)));
+        // addsd xmm0, [rbp - 16]
+        let x = Reg::phys(XMM0);
+        let add = Inst::FAlu { op: FOp::Add, double: true, dst: x, src: v };
+        assert_eq!(there(add), Some((vec![0xf2, 0x0f, 0x58, 0x45, 0xf0], None)));
+        assert_eq!(there(Inst::Mov { s: q, dst: a, src: v }), None);
     }
 
     /// A zero before a rotation keeps the flags that a jump reads after it:

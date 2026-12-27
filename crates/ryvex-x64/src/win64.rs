@@ -187,6 +187,18 @@ impl RegInfo for Regs {
         let ints = 1u128 << RBX | 1 << RSI | 1 << RDI | 1 << RBP | 1 << R12 | 1 << R13 | 1 << R14 | 1 << R15;
         ints | 0x3ff << (XMM0 + 6)
     }
+
+    fn in_slot(&self, inst: &Inst, reg: regalloc::Reg, slot: u32) -> Option<Inst> {
+        in_slot(inst, reg, slot)
+    }
+
+    fn slot_named(&self, inst: &Inst) -> bool {
+        names_slot(inst)
+    }
+
+    fn slot_changed(&self, inst: &Inst) -> Option<u32> {
+        slot_changed(inst)
+    }
 }
 
 /// The size of a frame from which the stack is taken page by page: the
