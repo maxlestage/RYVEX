@@ -244,6 +244,12 @@ impl Gen {
                 out.push(s);
                 return;
             }
+            if g.total + 100 * g.mult < MAX_COST / 2 && g.rng.chance(6) {
+                g.total += 100 * g.mult;
+                let s = g.sweep();
+                out.push(Stmt::Sweep(Box::new(s)));
+                return;
+            }
             if !g.rng.chance(10) {
                 return;
             }

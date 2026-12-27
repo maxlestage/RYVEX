@@ -18,8 +18,9 @@
 //! reach them by their name; `if`, `for`, `while`, `do`, `switch` with cases
 //! that fall through, `break`, `continue`, early `return`; switches with
 //! enough cases for a table of jumps ([`tables`]); calls with arguments of
-//! every type; and the shapes of code that miscompilations
-//! were found in (see [`shapes`]): loops that test what they just loaded,
+//! every type; loops that compute arrays element by element, which the
+//! optimizer computes on vectors ([`sweeps`]); and the shapes of code that
+//! miscompilations were found in (see [`shapes`]): loops that test what they just loaded,
 //! conditions of several comparisons, `if`s that only choose a value,
 //! pages that go away.
 //!
@@ -56,8 +57,10 @@ use crate::program::Rng;
 use std::fmt::Write;
 
 mod shapes;
+mod sweeps;
 mod tables;
 pub use shapes::{Cond, Going, Home, Local, Side, Sum, Vanish, Walk};
+pub use sweeps::{Act, Src, Sweep, Total};
 pub use tables::Table;
 
 /// The scalar types of C the programs use.
@@ -335,6 +338,8 @@ pub enum Stmt {
     Vanish(Box<Vanish>),
     /// A `switch` of many cases.
     Table(Box<Table>),
+    /// A loop over arrays, element by element.
+    Sweep(Box<Sweep>),
 }
 
 /// The shape of a variable.
@@ -1511,6 +1516,7 @@ impl Writer<'_> {
             }
             Stmt::Walk(w) => self.walk(w, out, &pad),
             Stmt::Vanish(v) => self.vanish(v, out, &pad),
+            Stmt::Sweep(s) => self.sweep(s, out, &pad),
             Stmt::Table(t) => self.table(t, out, ind),
         }
     }
@@ -1771,6 +1777,7 @@ impl Program {
                 s += match x {
                     Stmt::Walk(w) => w.size(),
                     Stmt::Vanish(v) => v.size(),
+                    Stmt::Sweep(s) => s.size(),
                     Stmt::Table(t) => t.cases.len() + t.default.is_some() as usize,
                     Stmt::Loop(_, _, _, Some(_), _) => 1,
                     _ => 0,
@@ -1815,6 +1822,7 @@ fn visit_exprs(p: &mut Program, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
                 Stmt::Loop(_, _, _, more, b) => more.as_mut().is_some_and(|m| expr(&mut m.0, f)) || stmts(b, f),
                 Stmt::Walk(w) => w.exprs(&mut |e| expr(e, f)),
                 Stmt::Vanish(v) => v.exprs(&mut |e| expr(e, f)),
+                Stmt::Sweep(s) => s.exprs(&mut |e| expr(e, f)),
                 Stmt::Table(t) => {
                     expr(&mut t.of, f)
                         || t.cases.iter_mut().any(|c| stmts(&mut c.1, f))
@@ -1956,6 +1964,10 @@ fn simplify_stmt(p: &Program, n: usize, k: usize) -> Option<Program> {
             }
             Stmt::Vanish(v) => {
                 let forms = v.simpler().into_iter().map(|v| vec![Stmt::Vanish(Box::new(v))]);
+                std::iter::once(vec![]).chain(forms).collect()
+            }
+            Stmt::Sweep(s) => {
+                let forms = s.simpler().into_iter().map(|s| vec![Stmt::Sweep(Box::new(s))]);
                 std::iter::once(vec![]).chain(forms).collect()
             }
             Stmt::Table(t) => t.simpler(),
@@ -2187,7 +2199,7 @@ mod tests {
     /// that goes away, conditions of several comparisons.
     #[test]
     fn the_shapes_are_often_there() {
-        let (mut bare, mut pages, mut vanishing, mut joined) = (0, 0, 0, 0);
+        let (mut bare, mut pages, mut vanishing, mut joined, mut sweeps) = (0, 0, 0, 0, 0);
         for seed in 0..100 {
             let mut p = generate(seed);
             visit_blocks(&mut p, &mut |b| {
@@ -2198,6 +2210,7 @@ mod tests {
                             pages += (w.home == Home::Page) as u32;
                         }
                         Stmt::Vanish(_) => vanishing += 1,
+                        Stmt::Sweep(_) => sweeps += 1,
                         Stmt::If(Expr::Bin(BinOp::LAnd | BinOp::LOr, ..), ..) => joined += 1,
                         _ => {}
                     }
@@ -2206,6 +2219,7 @@ mod tests {
             });
         }
         assert!(bare >= 20 && pages >= 40 && vanishing >= 80 && joined >= 100, "{bare} {pages} {vanishing} {joined}");
+        assert!(sweeps >= 100, "{sweeps}");
     }
 
     /// Switches large enough for a table of jumps are in most programs, of
@@ -2242,7 +2256,7 @@ mod tests {
             let has = |p: &Program| {
                 let mut n = 0;
                 visit_blocks(&mut p.clone(), &mut |b| {
-                    n += b.iter().filter(|s| matches!(s, Stmt::Walk(_) | Stmt::Vanish(_))).count();
+                    n += b.iter().filter(|s| matches!(s, Stmt::Walk(_) | Stmt::Vanish(_) | Stmt::Sweep(_))).count();
                     false
                 });
                 n > 0
