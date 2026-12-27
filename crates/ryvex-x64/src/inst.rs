@@ -456,6 +456,14 @@ pub enum Inst {
         index: Option<(Reg, u8)>,
         off: i32,
     },
+    /// `test [base + index * scale + off], imm`: the bits of memory tested.
+    TestImmMem {
+        s: Size,
+        imm: i32,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
     Cmp {
         s: Size,
         a: Reg,
@@ -1358,7 +1366,7 @@ impl MachInst for Inst {
                     f(i, Use);
                 }
             }
-            Inst::AluImmToMem { base, index, .. } => {
+            Inst::AluImmToMem { base, index, .. } | Inst::TestImmMem { base, index, .. } => {
                 f(base, Use);
                 if let Some((i, _)) = index {
                     f(i, Use);
@@ -1694,7 +1702,11 @@ impl Inst {
             | Inst::LoadY { base, index: None, .. }
             | Inst::StoreY { base, index: None, .. }
             | Inst::Lea { base, index: None, .. } => Some(base),
-            Inst::StoreImm { base, index: None, .. } | Inst::AluImmToMem { base, index: None, .. } if immediates => {
+            Inst::StoreImm { base, index: None, .. }
+            | Inst::AluImmToMem { base, index: None, .. }
+            | Inst::TestImmMem { base, index: None, .. }
+                if immediates =>
+            {
                 Some(base)
             }
             _ => None,
@@ -1889,6 +1901,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::AluMem { .. }
             | Inst::AluToMem { .. }
             | Inst::AluImmToMem { .. }
+            | Inst::TestImmMem { .. }
             | Inst::Cmp { .. }
             | Inst::CmpImm { .. }
             | Inst::Test { .. }
@@ -2263,12 +2276,21 @@ impl Asm {
             return self.d(0);
         }
         let rm = low(base);
-        let (md, small) = if (-128..128).contains(&off) { (0x40, true) } else { (0x80, false) };
+        // rbp and r13 need a displacement, even of 0.
+        let md = match off {
+            0 if rm != 5 => 0,
+            -128..=127 => 0x40,
+            _ => 0x80,
+        };
         self.b(md | ((reg & 7) << 3) | rm);
         if rm == 4 {
             self.b(0x24); // SIB: base only (rsp, r12)
         }
-        if small { self.b(off as i8 as u8) } else { self.d(off) }
+        match md {
+            0 => {}
+            0x40 => self.b(off as i8 as u8),
+            _ => self.d(off),
+        }
     }
 
     /// `op reg, r/m` with registers: prefix, REX, opcode bytes, ModRM.
@@ -2797,9 +2819,12 @@ impl Asm {
                 self.rr(p, w, &[opc], *src, *dst, *s == Size::B)
             }
             Inst::AluImm { op, s, dst, imm } => self.alu_imm(*op as u8, *s, *dst, *imm),
+            // Of a byte or 16 bits, a comparison alone.
             Inst::AluMem { op, s, dst, base, index, off } => {
-                debug_assert!(matches!(s, Size::D | Size::Q));
-                self.rmx(None, *s == Size::Q, &[(*op as u8) * 8 + 3], *dst, *base, *index, *off, false)
+                debug_assert!(matches!(s, Size::D | Size::Q) || *op == Alu::Cmp);
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = (*op as u8) * 8 + if *s == Size::B { 2 } else { 3 };
+                self.rmx(p, w, &[opc], *dst, *base, *index, *off, *s == Size::B)
             }
             Inst::ImulMem { s, dst, base, index, off } => {
                 debug_assert!(matches!(s, Size::D | Size::Q));
@@ -2827,6 +2852,13 @@ impl Asm {
                         self.d(*imm);
                     }
                 }
+            }
+            Inst::TestImmMem { s, imm, base, index, off } => {
+                debug_assert!(*s != Size::W, "no immediate of 16 bits");
+                let byte = *s == Size::B;
+                let op = if byte { 0xf6 } else { 0xf7 };
+                self.rmx(None, *s == Size::Q, &[op], Reg::phys(0), *base, *index, *off, false);
+                if byte { self.b(*imm as u8) } else { self.d(*imm) }
             }
             Inst::Cmp { s, a, b } => {
                 let (p, w) = Asm::size_prefix(*s);
@@ -4022,7 +4054,7 @@ mod tests {
         assert_eq!(store(Size::Q, -5, R12, 16), [0x49, 0xc7, 0x44, 0x24, 0x10, 0xfb, 0xff, 0xff, 0xff]);
         assert_eq!(store(Size::B, 200, RSI, -1), [0xc6, 0x46, 0xff, 0xc8]);
         assert_eq!(store(Size::W, 1000, RBP, 8), [0x66, 0xc7, 0x45, 0x08, 0xe8, 0x03]);
-        assert_eq!(store(Size::D, 300_000, RAX, 0), [0xc7, 0x40, 0x00, 0xe0, 0x93, 0x04, 0x00]);
+        assert_eq!(store(Size::D, 300_000, RAX, 0), [0xc7, 0x00, 0xe0, 0x93, 0x04, 0x00]);
         // mov r10d, 0, which keeps the flags (not `xor`)
         assert_eq!(one(Inst::MovImmKeepFlags { dst: r(R10), imm: 0 }), [0x41, 0xba, 0, 0, 0, 0]);
     }
@@ -4047,7 +4079,7 @@ mod tests {
         let inst = Inst::ImulMem { s: Size::Q, dst: r(R10), base, index, off: 32 };
         assert_eq!(one(inst), [0x4c, 0x0f, 0xaf, 0x57, 0x20]);
         let (base, index) = at(RAX, None);
-        assert_eq!(one(Inst::ImulMem { s: Size::D, dst: r(RCX), base, index, off: 0 }), [0x0f, 0xaf, 0x48, 0x00]);
+        assert_eq!(one(Inst::ImulMem { s: Size::D, dst: r(RCX), base, index, off: 0 }), [0x0f, 0xaf, 0x08]);
         let to_mem = |op, s, src, (base, index), off| one(Inst::AluToMem { op, s, src: r(src), base, index, off });
         // add [r13 + rdx * 8], rsi / or [rbp - 8], r11d / xor [rax + 2], cx
         // / sub [rdi + rsi], dl / add [rsi], sil / cmp [rax], rdi
@@ -4055,8 +4087,12 @@ mod tests {
         assert_eq!(to_mem(Alu::Or, Size::D, R11, at(RBP, None), -8), [0x44, 0x09, 0x5d, 0xf8]);
         assert_eq!(to_mem(Alu::Xor, Size::W, RCX, at(RAX, None), 2), [0x66, 0x31, 0x48, 0x02]);
         assert_eq!(to_mem(Alu::Sub, Size::B, RDX, at(RDI, Some((RSI, 1))), 0), [0x28, 0x14, 0x37]);
-        assert_eq!(to_mem(Alu::Add, Size::B, RSI, at(RSI, None), 0), [0x40, 0x00, 0x76, 0x00]);
-        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(RAX, None), 0), [0x48, 0x39, 0x78, 0x00]);
+        assert_eq!(to_mem(Alu::Add, Size::B, RSI, at(RSI, None), 0), [0x40, 0x00, 0x36]);
+        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(RAX, None), 0), [0x48, 0x39, 0x38]);
+        // The same at rbp and r13, which need a displacement, and at r12.
+        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(RBP, None), 0), [0x48, 0x39, 0x7d, 0x00]);
+        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(R13, None), 0), [0x49, 0x39, 0x7d, 0x00]);
+        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(R12, None), 0), [0x49, 0x39, 0x3c, 0x24]);
         let imm_to = |op, s, imm, (base, index), off| one(Inst::AluImmToMem { op, s, imm, base, index, off });
         // add qword [rbx + 8], 5 / or dword [r12 + rcx * 4], 1000
         // / and word [rax], -2 / sub word [rax], 1000 / xor byte [rdi + 3], 200
@@ -4066,14 +4102,21 @@ mod tests {
             imm_to(Alu::Or, Size::D, 1000, at(R12, Some((RCX, 4))), 0),
             [0x41, 0x81, 0x0c, 0x8c, 0xe8, 0x03, 0x00, 0x00]
         );
-        assert_eq!(imm_to(Alu::And, Size::W, -2, at(RAX, None), 0), [0x66, 0x83, 0x60, 0x00, 0xfe]);
-        assert_eq!(imm_to(Alu::Sub, Size::W, 1000, at(RAX, None), 0), [0x66, 0x81, 0x68, 0x00, 0xe8, 0x03]);
+        assert_eq!(imm_to(Alu::And, Size::W, -2, at(RAX, None), 0), [0x66, 0x83, 0x20, 0xfe]);
+        assert_eq!(imm_to(Alu::Sub, Size::W, 1000, at(RAX, None), 0), [0x66, 0x81, 0x28, 0xe8, 0x03]);
         assert_eq!(imm_to(Alu::Xor, Size::B, 200, at(RDI, None), 3), [0x80, 0x77, 0x03, 0xc8]);
         assert_eq!(imm_to(Alu::Cmp, Size::D, 7, at(RSI, None), 4), [0x83, 0x7e, 0x04, 0x07]);
-        assert_eq!(
-            imm_to(Alu::Cmp, Size::Q, 100_000, at(RDI, None), 0),
-            [0x48, 0x81, 0x7f, 0x00, 0xa0, 0x86, 0x01, 0x00]
-        );
+        assert_eq!(imm_to(Alu::Cmp, Size::Q, 100_000, at(RDI, None), 0), [0x48, 0x81, 0x3f, 0xa0, 0x86, 0x01, 0x00]);
+        // cmp sil, [rdi + 1] / cmp cx, [r8 + rax * 2]
+        let cmp = |s, dst, (base, index), off| one(Inst::AluMem { op: Alu::Cmp, s, dst: r(dst), base, index, off });
+        assert_eq!(cmp(Size::B, RSI, at(RDI, None), 1), [0x40, 0x3a, 0x77, 0x01]);
+        assert_eq!(cmp(Size::W, RCX, at(R8, Some((RAX, 2))), 0), [0x66, 0x41, 0x3b, 0x0c, 0x40]);
+        // test byte [rsi + 3], 128 / test dword [r9 + rcx * 4], 1000
+        // / test qword [rax], -4096
+        let test = |s, imm, (base, index), off| one(Inst::TestImmMem { s, imm, base, index, off });
+        assert_eq!(test(Size::B, 128, at(RSI, None), 3), [0xf6, 0x46, 0x03, 0x80]);
+        assert_eq!(test(Size::D, 1000, at(R9, Some((RCX, 4))), 0), [0x41, 0xf7, 0x04, 0x89, 0xe8, 0x03, 0x00, 0x00]);
+        assert_eq!(test(Size::Q, -4096, at(RAX, None), 0), [0x48, 0xf7, 0x00, 0x00, 0xf0, 0xff, 0xff]);
     }
 
     /// Loads and stores at `[base + index * scale + off]`, as GNU as encodes

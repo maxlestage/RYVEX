@@ -1322,3 +1322,142 @@ fn bits_are_tested_without_an_and() {
         assert!(code.windows(want.len()).any(|w| w == want), "{ty} {mask} {cond}: {code:02x?}");
     }
 }
+
+/// The bytes of `f` of the parameters `params`, whose blocks are `body`.
+fn code_of(params: &str, ret: &str, body: &str) -> Vec<u8> {
+    let text = format!("export fn @f({params}){ret} {{\n{body}}}\n");
+    let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    ryvex_x64::compile_function(&m.functions[0]).unwrap().code
+}
+
+/// Comparisons and tests of what a load reads are made in memory, whatever
+/// its size, past other loads, but not past a store. (The bytes are those
+/// of llvm-mc.)
+#[test]
+fn comparisons_read_memory() {
+    let icmp = |ty: &str, op: &str, k: i64, cond: &str, between: &str| {
+        let made = if op.is_empty() { String::new() } else { format!("  v4:{ty} = {op}\n") };
+        let x = if op.is_empty() { "v2" } else { "v4" };
+        code_of(
+            "ptr, ptr",
+            " -> i8",
+            &format!(
+                "b0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  v2:{ty} = load v0+4\n{between}  \
+                 v3:{ty} = iconst {k}\n{made}  v5:i8 = icmp {cond} {x}, v3\n  ret v5\n"
+            ),
+        )
+    };
+    let cases: [(&str, &str, i64, &str, &[u8]); 7] = [
+        // cmp byte [rdi + 4], 69; sete
+        ("i8", "", 69, "eq", &[0x80, 0x7f, 4, 69, 0x0f, 0x94]),
+        // cmp byte [rdi + 4], -128; setl
+        ("i8", "", -128, "slt", &[0x80, 0x7f, 4, 0x80, 0x0f, 0x9c]),
+        // cmp word [rdi + 4], -1; setb
+        ("i16", "", -1, "ult", &[0x66, 0x83, 0x7f, 4, 0xff, 0x0f, 0x92]),
+        // test byte [rdi + 5], 1; setne
+        ("i32", "and v2, v6", 0, "ne", &[0xf6, 0x47, 5, 1, 0x0f, 0x95]),
+        // test dword [rdi + 4], 0x101; sete
+        ("i32", "and v2, v7", 0, "eq", &[0xf7, 0x47, 4, 1, 1, 0, 0, 0x0f, 0x94]),
+        // test byte [rdi + 9], 1; sete: a bit above 31.
+        ("i64", "and v2, v8", 0, "eq", &[0xf6, 0x47, 9, 1, 0x0f, 0x94]),
+        // test qword [rdi + 4], -4096; setne
+        ("i64", "and v2, v9", 0, "ne", &[0x48, 0xf7, 0x47, 4, 0, 0xf0, 0xff, 0xff, 0x0f, 0x95]),
+    ];
+    for (ty, op, k, cond, want) in cases {
+        let masks = match op.rsplit_once("v").and_then(|(_, n)| n.parse().ok()) {
+            Some(n @ 6..=9) => format!("  v{n}:{ty} = iconst {}\n", [256i64, 257, 1 << 40, -4096][n - 6]),
+            _ => String::new(),
+        };
+        let has = |code: &[u8]| code.windows(want.len()).any(|w| w == want);
+        let code = icmp(ty, op, k, cond, &masks);
+        assert!(has(&code), "{ty} {op} {k} {cond}: {code:02x?}");
+        // Past another load, not past a store.
+        let code = icmp(ty, op, k, cond, &format!("{masks}  v10:i64 = load v1\n  store v10, v1+8\n"));
+        assert!(!has(&code), "{ty} {op} {k} {cond}: {code:02x?}");
+    }
+    // A load that a branch reads: cmp dword [rdi], 0; jcc. And with a load
+    // between them.
+    for between in ["", "  v2:i64 = load v0+8\n"] {
+        let code = code_of(
+            "ptr",
+            " -> i32",
+            &format!(
+                "b0:\n  v0:ptr = param 0\n  v1:i32 = load v0\n{between}  v3:i32 = iconst 3\n  v4:i32 = iconst 4\n  \
+                 br v1, b1, b2\nb1:\n  ret v3\nb2:\n  ret v4\n"
+            ),
+        );
+        assert!(code.windows(3).any(|w| w == [0x83, 0x3f, 0]), "{code:02x?}");
+    }
+    // A pointer moved in memory: add qword [rdi], 16; and by a value of the
+    // other side: add [rdi], rsi.
+    for (other, want) in [("iconst 16", &[0x48u8, 0x83, 7, 16][..]), ("param 1", &[0x48, 0x01, 0x37])] {
+        let code = code_of(
+            "ptr, i64",
+            "",
+            &format!(
+                "b0:\n  v0:ptr = param 0\n  v3:i64 = {other}\n  v1:ptr = load v0\n  v2:i64 = bitcast v1\n  \
+                 v4:i64 = add v2, v3\n  v5:ptr = bitcast v4\n  store v5, v0\n  ret\n"
+            ),
+        );
+        assert!(code.windows(want.len()).any(|w| w == want), "{code:02x?}");
+    }
+}
+
+/// The same, run: each comparison of each size, of values whose bits above
+/// or below would change it.
+#[test]
+fn comparisons_in_memory_as_the_interpreter() {
+    let mut text = String::from("data mut @xs align 8 = zeroes 32\nexport fn @main() -> i32 {\nb0:\n");
+    text += "  v0:ptr = addr @xs\n  v1:i64 = iconst -9114861777597660799\n  store v1, v0\n  v2:i64 = iconst 0\n";
+    text += "  v3:i64 = iconst 31\n  jump b1\nb1:\n";
+    let (mut v, mut block) = (4, 1);
+    let mut sum = 2;
+    for (ty, bytes) in [("i8", 1), ("i16", 2), ("i32", 4), ("i64", 8)] {
+        for cond in ["eq", "ne", "slt", "sge", "sgt", "ult", "uge", "ugt"] {
+            for (k, mask) in [(1i64, 0i64), (-127, 0), (0, 0), (0, 1), (0, 0x80), (0, -128)] {
+                let off = (v as i64 * bytes) % 8;
+                text += &format!("  v{v}:{ty} = load v0+{off}\n  v{}:{ty} = iconst {k}\n", v + 1);
+                let mut x = v;
+                if mask != 0 {
+                    text += &format!("  v{}:{ty} = iconst {mask}\n  v{}:{ty} = and v{v}, v{}\n", v + 2, v + 3, v + 2);
+                    x = v + 3;
+                }
+                text += &format!("  v{}:i8 = icmp {cond} v{x}, v{}\n", v + 4, v + 1);
+                // Half of them by a branch.
+                if (v / 7) % 2 == 0 {
+                    text += &format!("  v{}:i64 = zext v{}\n", v + 5, v + 4);
+                } else {
+                    let b = block;
+                    text += &format!(
+                        "  br v{}, b{}, b{}\nb{}:\n  jump b{}\nb{}:\n  v{}:i64 = phi [b{b}: v2], [b{}: v3]\n",
+                        v + 4,
+                        b + 1,
+                        b + 2,
+                        b + 1,
+                        b + 2,
+                        b + 2,
+                        v + 5,
+                        b + 1
+                    );
+                    block += 2;
+                }
+                text += &format!("  v{}:i64 = mul v{sum}, v3\n  v{}:i64 = add v{}, v{}\n", v + 6, v + 7, v + 6, v + 5);
+                sum = v + 7;
+                v += 9;
+            }
+        }
+    }
+    text += &format!(
+        "  v{v}:i64 = lshr v{sum}, v3\n  v{}:i64 = xor v{v}, v{sum}\n  v{}:i64 = iconst 251\n  \
+         v{}:i64 = urem v{}, v{}\n  v{}:i32 = trunc v{}\n  ret v{}\n}}\n",
+        v + 1,
+        v + 2,
+        v + 3,
+        v + 1,
+        v + 2,
+        v + 4,
+        v + 3,
+        v + 4
+    );
+    check("compared-in-memory", &text);
+}

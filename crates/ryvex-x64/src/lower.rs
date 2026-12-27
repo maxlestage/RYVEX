@@ -301,7 +301,10 @@ struct Lower<'a> {
     fused: Vec<bool>,
     /// The stores that make an operation on a load of their bytes
     /// ([`Lower::read_modify_write`]).
-    rmw: Vec<bool>,
+    rmw: HashMap<Value, (BinOp, Value)>,
+    /// The `and`s of a load compared with 0, tested in memory
+    /// ([`Lower::bits_in_memory`]).
+    tested_mem: HashMap<Value, BitsInMemory>,
     /// The operand of each multiplication-addition read last there, which
     /// the instruction then writes: `vfmadd231sd` for the addend,
     /// `vfmadd213sd` for a factor ([`Lower::fma`]).
@@ -381,6 +384,18 @@ enum Tested {
     Imm { s: Size, x: Value, imm: i32 },
     /// `bt x, bit`: the bit is the carry.
     Bit { x: Value, bit: u8 },
+    /// `test [at + off], imm` ([`Lower::bits_in_memory`]).
+    Mem(BitsInMemory),
+}
+
+/// The bits of a load read only to know whether one of them is set, tested
+/// where they are: `test s [at + off], imm`.
+#[derive(Clone, Copy)]
+struct BitsInMemory {
+    s: Size,
+    at: Value,
+    off: i32,
+    imm: i32,
 }
 
 /// Where the arguments of a call go: a register, or 8 bytes on the stack;
@@ -637,7 +652,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
-        rmw: vec![false; f.insts.len()],
+        rmw: HashMap::new(),
+        tested_mem: HashMap::new(),
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
         low_halves: ryvex_codegen::bits::low_halves(f, false),
@@ -756,10 +772,9 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         // store that touches memory: one instruction, `add [mem], x` (see
         // [`Lower::read_modify_write`]).
         for (k, &v) in data.insts.iter().enumerate() {
-            if let Some((x, load)) = l.read_modify_write(v, &data.insts[..k]) {
-                l.fused[x.index()] = true;
-                l.fused[load.index()] = true;
-                l.rmw[v.index()] = true;
+            if let Some((op, y, made)) = l.read_modify_write(v, &data.insts[..k]) {
+                made.iter().for_each(|m| l.fused[m.index()] = true);
+                l.rmw.insert(v, (op, y));
             }
         }
         // An addition read only as the address of loads and stores of the
@@ -795,6 +810,31 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         for (k, &v) in data.insts.iter().enumerate() {
             if let Some(x) = l.foldable_int_load(v, &data.insts[..k], &data.insts[k + 1..], &data.term) {
                 l.fused[x.index()] = true;
+            }
+        }
+        // The bits of such a load compared with 0 (`test [mem], 4`), or the
+        // load itself by the branch of the block (`cmp [mem], 0`).
+        for (k, &v) in data.insts.iter().enumerate() {
+            let bits = match *f.inst(v) {
+                I::Icmp(ICond::Eq | ICond::Ne, a, z) if matches!(f.inst(z), I::Iconst(0)) => a,
+                I::Select(c, ..) => c,
+                _ => continue,
+            };
+            // Where the test is: at the branch, for a comparison made there,
+            // which may be that of another block.
+            let end = if !l.fused[v.index()] {
+                k
+            } else if matches!(data.term, Term::Br(c, ..) if c == v && p.uses[v.index()] == 1) {
+                data.insts.len()
+            } else {
+                continue;
+            };
+            l.test_in_memory(bits, &data.insts[..end]);
+        }
+        if let Term::Br(c, ..) = data.term {
+            l.test_in_memory(c, &data.insts);
+            if f.ty(c).is_some_and(Type::is_int) && l.load_before(c, &data.insts) {
+                l.fused[c.index()] = true;
             }
         }
         // A load of a float read once, by an operation of floats of the
@@ -1246,9 +1286,9 @@ impl Lower<'_> {
         }
     }
 
-    /// Whether an instruction neither touches memory nor stops the
-    /// program: a load may move past it. A load is none (it may be
-    /// volatile).
+    /// Whether an instruction neither writes memory nor stops the
+    /// program: a load may move past it, another load too (a volatile or
+    /// an atomic one is a call).
     fn pure(&self, x: Value) -> bool {
         matches!(
             self.p.func.inst(x),
@@ -1262,6 +1302,7 @@ impl Lower<'_> {
                 | I::Cast(..)
                 | I::Select(..)
                 | I::Copy(_)
+                | I::Load(..)
                 | I::Addr(_)
                 | I::Nop
                 | I::Debug(..)
@@ -1279,7 +1320,7 @@ impl Lower<'_> {
     }
 
     /// Whether `x` is a load read once, among the instructions `before` an
-    /// instruction of its block, with none after it that touches memory:
+    /// instruction of its block, with none after it that writes memory:
     /// that instruction may read its memory instead.
     fn load_before(&self, x: Value, before: &[Value]) -> bool {
         matches!(self.p.func.inst(x), I::Load(..))
@@ -1292,9 +1333,10 @@ impl Lower<'_> {
     /// operands that it can read from memory ([`Lower::load_before`]): the
     /// second operand, or the first of an operation whose operands commute
     /// (which [`Lower::bin`] then swaps), or either of a comparison, which
-    /// is `cmp reg, [mem]` or `cmp [mem], reg`. A comparison made at the
+    /// is `cmp reg, [mem]` or `cmp [mem], reg`, of a byte or of 16 bits
+    /// too. A comparison made at the
     /// branch of its block, `after` the instructions of the block, wants
-    /// nothing that touches memory after the load to the end of the block;
+    /// nothing that writes memory after the load to the end of the block;
     /// one the branches of other blocks make again reads no memory.
     fn foldable_int_load(&self, v: Value, before: &[Value], after: &[Value], term: &Term) -> Option<Value> {
         let f = &self.p.func;
@@ -1313,25 +1355,85 @@ impl Lower<'_> {
                     None
                 }
             }
-            I::Icmp(_, a, b) if int(a) && a != b => {
+            I::Icmp(_, a, b) if a != b && (int(a) || matches!(f.ty(a), Some(Type::I8 | Type::I16))) => {
+                // An immediate of 16 bits has a prefix that processors decode
+                // slowly: it is not read beside memory.
+                let word = f.ty(a) == Some(Type::I16);
+                let long = |x: Value| matches!(*f.inst(x), I::Iconst(k) if word && i8::try_from(k as i16).is_err());
                 let at_branch = self.fused[v.index()];
                 if at_branch && !(self.p.uses[v.index()] == 1 && matches!(*term, Term::Br(c, ..) if c == v)) {
                     return None;
                 }
                 let fits = |x: Value| {
-                    op_size(self.ty(x)) == op_size(self.ty(a))
+                    mem_size(self.ty(x)) == mem_size(self.ty(a))
                         && self.load_before(x, before)
                         && (!at_branch || after.iter().all(|&y| self.pure(y)))
                 };
                 if fits(b) && self.imm(a, op_size(self.ty(a))).is_none() {
                     Some(b)
-                } else if fits(a) {
+                } else if fits(a) && !long(b) {
                     Some(a)
                 } else {
                     None
                 }
             }
             _ => None,
+        }
+    }
+
+    /// For the bits `a = and x, imm` read only by a comparison with 0 (left
+    /// out: [`Lower::tested`]) after the instructions `before` of its
+    /// block, `x` a load read there alone, extended or truncated on its way
+    /// or not, with nothing after it that writes memory: what tests them in
+    /// memory, the one byte that holds them if there is one, and what is
+    /// not made then.
+    fn bits_in_memory(&self, a: Value, before: &[Value]) -> Option<(BitsInMemory, Vec<Value>)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, x, y, _) = *f.inst(a) else { return None };
+        let (mut x, k) = match (f.inst(x), f.inst(y)) {
+            (_, I::Iconst(k)) => (x, *k),
+            (I::Iconst(k), _) => (y, *k),
+            _ => return None,
+        };
+        let mut k = k & f.ty(a).filter(|t| t.is_int())?.mask();
+        let mut made = vec![];
+        while let I::Cast(op @ (CastOp::Zext | CastOp::Trunc | CastOp::Bitcast), y) = *f.inst(x)
+            && self.p.uses[x.index()] == 1
+        {
+            let from = f.ty(y).filter(|t| t.is_int())?;
+            if op == CastOp::Zext {
+                k &= from.mask();
+            }
+            made.push(x);
+            x = y;
+        }
+        if k == 0 || !self.load_before(x, before) {
+            return None;
+        }
+        made.push(x);
+        let I::Load(at, off) = *f.inst(x) else { unreachable!("a load") };
+        let bytes = mem_size(f.ty(x)?).bytes();
+        let first = k.trailing_zeros() / 8;
+        let (s, off, imm) = if k >> (8 * first) <= 0xff {
+            (Size::B, off.checked_add(first as i32)?, (k >> (8 * first)) as i32)
+        } else if bytes >= 4 && k >> 32 == 0 {
+            (Size::D, off, k as u32 as i32)
+        } else if bytes == 8 {
+            (Size::Q, off, i32::try_from(k as i64).ok()?)
+        } else {
+            return None;
+        };
+        Some((BitsInMemory { s, at, off, imm }, made))
+    }
+
+    /// Tests the bits `a` in memory if they may be
+    /// ([`Lower::bits_in_memory`]).
+    fn test_in_memory(&mut self, a: Value, before: &[Value]) {
+        if self.fused[a.index()]
+            && let Some((bits, made)) = self.bits_in_memory(a, before)
+        {
+            made.iter().for_each(|m| self.fused[m.index()] = true);
+            self.tested_mem.insert(a, bits);
         }
     }
 
@@ -1345,13 +1447,24 @@ impl Lower<'_> {
     /// xor) on a load of the same bytes (the same address and offset), the
     /// operation read only there and the load only by it, the load among
     /// the instructions `before` the store with none after it that touches
-    /// memory: the operation and the load, which the store makes in one
-    /// instruction (`add [mem], x`, `or qword [mem], 1`).
-    fn read_modify_write(&self, v: Value, before: &[Value]) -> Option<(Value, Value)> {
+    /// memory: the operation, its other operand and what the store makes in
+    /// one instruction (`add [mem], y`, `or qword [mem], 1`). A `ptr` that moves by an `i64` is one too: the
+    /// load, its bits, the sum and the `ptr` of it.
+    fn read_modify_write(&self, v: Value, before: &[Value]) -> Option<(BinOp, Value, Vec<Value>)> {
         let f = &self.p.func;
-        let I::Store(x, a, off) = *f.inst(v) else { return None };
-        let t = f.ty(x)?;
-        if !(t.is_int() || t == Type::Ptr) || x == a || self.p.uses[x.index()] != 1 || !before.contains(&x) {
+        let I::Store(stored, a, off) = *f.inst(v) else { return None };
+        let t = f.ty(stored)?;
+        let alone = |x: Value| x != a && self.p.uses[x.index()] == 1 && before.contains(&x);
+        if !(t.is_int() || t == Type::Ptr) || !alone(stored) {
+            return None;
+        }
+        // Through a copy of the bits of a `ptr`.
+        let bits = |x: Value| match *f.inst(x) {
+            I::Cast(CastOp::Bitcast, y) if alone(x) && mem_size(self.ty(y)) == mem_size(t) => y,
+            _ => x,
+        };
+        let x = if t == Type::Ptr { bits(stored) } else { stored };
+        if !alone(x) || !f.ty(x).is_some_and(Type::is_int) {
             return None;
         }
         let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), p, q, _) = *f.inst(x) else {
@@ -1360,15 +1473,20 @@ impl Lower<'_> {
         if self.lea_of_scaled_index(x) {
             return None;
         }
-        let same = |y: Value| *f.inst(y) == I::Load(a, off) && f.ty(y) == Some(t) && self.load_before(y, before);
-        let load = if same(p) && q != p && q != a {
-            p
+        let same = |y: Value| {
+            let y = bits(y);
+            *f.inst(y) == I::Load(a, off) && f.ty(y) == Some(t) && self.load_before(y, before)
+        };
+        let (loaded, other) = if same(p) && q != p && q != a {
+            (p, q)
         } else if op.is_commutative() && same(q) && p != q && p != a {
-            q
+            (q, p)
         } else {
             return None;
         };
-        Some((x, load))
+        let mut made = vec![x, stored, loaded, bits(loaded)];
+        made.dedup();
+        Some((op, other, made))
     }
 
     /// For `v = bitcast (and (bitcast x), m)` of a float, `m` every bit but
@@ -2004,10 +2122,7 @@ impl Lower<'_> {
                 }
                 // A store of an operation on a load of its bytes
                 // ([`Lower::read_modify_write`]): `add [mem], y`.
-                if self.rmw[v.index()]
-                    && let I::Bin(op, p, q, _) = *f.inst(x)
-                {
-                    let y = if matches!(*f.inst(p), I::Load(..)) && self.fused[p.index()] { q } else { p };
+                if let Some(&(op, y)) = self.rmw.get(&v) {
                     let op = match op {
                         BinOp::Add => Alu::Add,
                         BinOp::Sub => Alu::Sub,
@@ -2177,6 +2292,9 @@ impl Lower<'_> {
     /// immediate of 16 bits, whose prefix processors decode slowly.
     fn tested(&self, cond: ICond, a: Value) -> Option<Tested> {
         let f = &self.p.func;
+        if let Some(&bits) = self.tested_mem.get(&a) {
+            return Some(Tested::Mem(bits));
+        }
         let I::Bin(BinOp::And, x, y, _) = *f.inst(a) else { return None };
         let t = f.ty(a).filter(|&t| t.is_int() || t == Type::Ptr)?;
         let known = |v: Value| match *f.inst(v) {
@@ -2219,6 +2337,10 @@ impl Lower<'_> {
                 let a = self.reg(x);
                 self.e(Inst::Bt { a, bit })
             }
+            Tested::Mem(BitsInMemory { s, at, off, imm }) => {
+                let (base, index) = self.address(at);
+                self.e(Inst::TestImmMem { s, imm, base, index, off })
+            }
         }
     }
 
@@ -2231,6 +2353,14 @@ impl Lower<'_> {
             let cc = if matches!(t, Tested::Bit { .. }) { Cc::B } else { Cc::Ne };
             self.test(t);
             return cc;
+        }
+        if self.fused[c.index()]
+            && let I::Load(at, off) = *self.p.func.inst(c)
+        {
+            let s = mem_size(self.ty(c));
+            let (base, index) = self.address(at);
+            self.e(Inst::AluImmToMem { op: Alu::Cmp, s, imm: 0, base, index, off });
+            return Cc::Ne;
         }
         let r = self.reg(c);
         self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });
@@ -2264,7 +2394,8 @@ impl Lower<'_> {
             return self.e(Inst::AluMem { op: Alu::Cmp, s, dst: ra, base, index, off });
         }
         if let Some((at, off)) = loaded(a) {
-            let imm = self.imm(b, op_size(t));
+            // Of 16 bits, the sign the immediate of a byte is extended with.
+            let imm = self.imm(b, op_size(t)).map(|k| if s == Size::W { i32::from(k as i16) } else { k });
             let rb = if imm.is_none() { Some(self.reg(b)) } else { None };
             let (base, index) = self.address(at);
             return match (imm, rb) {
@@ -2273,6 +2404,10 @@ impl Lower<'_> {
                 (None, None) => unreachable!(),
             };
         }
+        // A narrow integer has zeros above it in its register: but for its
+        // sign, it compares as one of 32 bits.
+        let signed = matches!(cond, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+        let s = if signed { s } else { op_size(t) };
         let ra = self.reg(a);
         match self.imm(b, op_size(t)) {
             Some(imm) if s != Size::W => self.e(Inst::CmpImm { s, a: ra, imm }),
@@ -2881,7 +3016,7 @@ impl Lower<'_> {
                             self.compare(cond, x, y);
                             self.condition(cond, x, y)
                         }
-                        I::Bin(BinOp::And, ..) => self.truth(c),
+                        I::Bin(BinOp::And, ..) | I::Load(..) => self.truth(c),
                         _ => unreachable!(),
                     }
                 } else if let insts = &f.block(b).insts
