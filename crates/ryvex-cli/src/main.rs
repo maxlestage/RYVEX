@@ -2,8 +2,8 @@
 //!
 //! Every Cargo command runs in a `target` that destroys itself at the end of the
 //! command (see `ryvex-cache`); `ryvex build` copies the executables and
-//! libraries it made to `ryvex-out/` first. RYVEX's own backend replaces LLVM
-//! when it is installed (`ryvex compiler`).
+//! libraries it made to `ryvex-out/` first. RYVEX or LLVM builds, as the user
+//! chooses (`ryvex compiler`, `--compiler`).
 
 mod abi;
 mod cc;
@@ -11,6 +11,7 @@ mod cdebug;
 mod compiler;
 mod counters;
 mod crosslink;
+mod cxx;
 mod dist;
 mod driver;
 mod fuzz;
@@ -18,10 +19,14 @@ mod incremental;
 mod ir;
 mod json;
 mod linkopt;
+mod llvm_build;
 mod lsp;
 mod mingw;
 mod session;
+mod steps;
+mod swiftc;
 mod targets;
+mod tools;
 mod tune;
 mod watch;
 mod worker_cache;
@@ -55,16 +60,28 @@ Caches and targets:
   clean --rust        also empty Cargo's caches (registry, git)
   clean --targets DIR destroy the target directories found under DIR
 
-Compiler:
-  compiler list       the compilers, and which one builds
-  compiler use NAME   build with ryvex or llvm from now on
-  doctor              what RYVEX finds on this machine
+The compiler, RYVEX or LLVM (your choice; never replaced by the other in silence):
+  --compiler NAME     ryvex or llvm, for this command: the Cargo commands, ryvex c++, swiftc,
+                      cc and ir build FILE.ll
+  compiler list       which one builds each language, and where the choice comes from
+  compiler use NAME [--for LANG]
+                      build with ryvex or llvm from now on: every language, or one of
+                      rust, c++, swift, llvm-ir, c
+  compiler forget [--for LANG | --all]
+                      forget such a choice
+  doctor              what RYVEX finds on this machine, the tools of LLVM among it
   version
 
 RYVEX's own toolchain:
   cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target ARCH] [-I DIR] [-D NAME[=VALUE]]
                       compile C with RYVEX's C front-end; it reads the command line of
                       GCC and clang: make CC=\"ryvex cc\", or a link named cc (ryvex cc --help)
+  c++ FILE.cpp... [the options of clang++]
+                      compile C++: clang++ writes the LLVM IR and RYVEX the code, or clang++
+                      does it all with --compiler llvm: make CXX=\"ryvex c++\", or a link
+                      named c++, g++ or clang++ (ryvex c++ --help)
+  swiftc FILE.swift... [the options of swiftc]
+                      the same for Swift, with swiftc (ryvex swiftc --help)
   ir check|print|opt|run|jit|build|bench|tune FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
@@ -100,7 +117,10 @@ Environment:
   RYVEX_HOME          where RYVEX keeps its directories (default ~/.ryvex)
   RYVEX_JOBS          threads that read, verify and optimize the functions of a module
                       (default: the cores; the output is the same whatever the number)
-  RYVEX_COMPILER      ryvex | llvm, for one command
+  RYVEX_COMPILER      ryvex | llvm, for the commands that see it: weaker than --compiler,
+                      stronger than ryvex compiler use
+  RYVEX_CLANG, RYVEX_CLANGXX, RYVEX_SWIFTC, RYVEX_LLC
+                      the tools of LLVM, where those of the path are not the right ones
 ";
 
 fn main() -> ExitCode {
@@ -109,12 +129,22 @@ fn main() -> ExitCode {
     let argv0 = if args.is_empty() { String::new() } else { args.remove(0) };
     // Named cc, gcc, clang or ryvex-cc (a link to this executable), or a
     // target and one of those (armv7a-linux-androideabi21-clang): the C
-    // compiler of a build, for that target.
+    // compiler of a build, for that target. Named c++, g++ or clang++, its
+    // C++ compiler; named swiftc, its Swift compiler.
     if let Some(target) = driver::target_of_name(&argv0) {
         args.insert(0, format!("--target={target}"));
     }
-    let result = jobs_of_environment()
-        .and_then(|()| if driver::invoked_as_cc(&argv0) { cc::command(args) } else { dispatch(args) });
+    let result = jobs_of_environment().and_then(|()| {
+        if driver::invoked_as_cc(&argv0) {
+            cc::command(args)
+        } else if driver::invoked_as_cxx(&argv0) {
+            cxx::command(args)
+        } else if driver::invoked_as_swiftc(&argv0) {
+            swiftc::command(args)
+        } else {
+            dispatch(args)
+        }
+    });
     match result {
         Ok(code) => code,
         Err(message) => {
@@ -169,11 +199,13 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         "cache" => cache(&home, args),
         "clean" => clean(&home, args),
-        "compiler" => compiler_command(&home, args),
+        "compiler" => compiler::command(&home, args).map(|()| ExitCode::SUCCESS),
         "doctor" => doctor(&home),
         "abi" => abi::command(args),
         "fuzz" => fuzz::command(args),
         "cc" => cc::command(args),
+        "c++" => cxx::command(args),
+        "swiftc" => swiftc::command(args),
         "link-opt" => linkopt::command(args),
         "ir" => ir::command(args),
         "worker" => dist::command(args),
@@ -239,9 +271,17 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
 }
 
 fn cargo_command(home: &Home, sub: &str, mut args: Vec<String>, deliver: bool) -> Result<ExitCode, String> {
+    let given = compiler::take_option(&mut args)?;
     let opts = take_options(&mut args)?;
     let policy = Policy::from_env()?;
-    let compiler = compiler::select(home)?;
+    let (compiler, origin) = compiler::select_rust(home, given)?;
+    if origin == compiler::Origin::Default && compiler == compiler::Compiler::Llvm && !opts.quiet {
+        eprintln!(
+            "     ryvex: LLVM builds this, as RYVEX's backend of rustc is not installed and no compiler is chosen: \
+             ryvex compiler use llvm --for rust keeps it so, ryvex doctor says where the backend is looked for"
+        );
+    }
+    let by_ryvex = compiler != compiler::Compiler::Llvm;
     let workspace = workspace_root();
     let mut session = Session::start(home.clone(), policy, compiler, opts.quiet)?;
     if !opts.quiet {
@@ -287,6 +327,18 @@ fn cargo_command(home: &Home, sub: &str, mut args: Vec<String>, deliver: bool) -
         let _ = kept;
     } else {
         session.finish(status.success());
+    }
+    // Cargo itself failed (101 is its status, and that of a panic), where
+    // the compiler makes code.
+    if status.code() == Some(101) && !matches!(sub, "check" | "clippy" | "doc") {
+        if by_ryvex {
+            eprintln!(
+                "     ryvex: if it is RYVEX that refuses this code (the errors above say so):\n{}",
+                compiler::with_llvm(&format!("ryvex {sub} --compiler llvm"), compiler::Language::Rust)
+            );
+        } else if std::env::var_os("RUSTC").is_none() && !compiler::rustc_found() {
+            eprintln!("     ryvex: rustc is not installed: {}", compiler::RUSTUP);
+        }
     }
     Ok(exit_code(status))
 }
@@ -416,27 +468,6 @@ fn clean(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn compiler_command(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
-    match args.first().map(String::as_str) {
-        None | Some("list") => {
-            let current = compiler::select(home).map(|c| c.name());
-            for (name, available, what) in compiler::list(home) {
-                let mark = if current.as_deref() == Ok(name) { "*" } else { " " };
-                let state = if available { "available" } else { "missing" };
-                println!("{mark} {name:<6} {state:<10} {what}");
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Some("use") => {
-            let name = args.get(1).ok_or("ryvex compiler use <ryvex|llvm>")?;
-            compiler::set(home, name)?;
-            println!("ryvex builds with {name} from now on");
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(other) => Err(format!("ryvex compiler {other}: use list or use")),
-    }
-}
-
 fn doctor(home: &Home) -> Result<ExitCode, String> {
     println!("ryvex       {VERSION}");
     println!("home        {}", home.root.display());
@@ -459,6 +490,16 @@ fn doctor(home: &Home) -> Result<ExitCode, String> {
             .unwrap_or_else(|| "missing".into()),
         compiler::BACKEND_TOOLCHAIN
     );
+    for tool in tools::Tool::ALL {
+        let found = match tool.find() {
+            Ok(path) => {
+                let version = tools::version(&path).unwrap_or_else(|| "does not answer --version".into());
+                format!("{version} — {}", path.display())
+            }
+            Err(why) => format!("missing: {why}"),
+        };
+        println!("{:<11} {found}", tool.name());
+    }
     let policy = Policy::from_env()?;
     println!("caches      {:?}, budget {}", policy.retention, format_size(policy.max_bytes));
     Ok(ExitCode::SUCCESS)

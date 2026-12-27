@@ -133,6 +133,7 @@ take (256m by default, 1g at most; k, m and g are accepted).
                                  keeping its running value (and new memory if its size
                                  changed, which is refused otherwise)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
+               [--compiler NAME] FILE.ll: by ryvex, or by llvm (the clang of this machine)
   ryvex ir predict FILE          which functions a build would compile again, and why
                [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
@@ -171,6 +172,16 @@ stays little-endian: for a big-endian target its loads and stores reverse the
 bytes.
 
 Options of build:
+  --compiler ryvex|llvm
+                   who compiles FILE.ll; without it, RYVEX_COMPILER, then what ryvex
+                   compiler use keeps for llvm-ir or for all, then ryvex. llvm is the
+                   clang of this machine (else its llc; RYVEX_CLANG and RYVEX_LLC name
+                   others), linked as RYVEX links the same module; it takes -O0 to -O2,
+                   -o, --object, --target, -g (the debug information FILE.ll has),
+                   --mingw, -shared, -pie, -fPIC..., and the other options, which only
+                   RYVEX has, are refused. One is never replaced by the other: what
+                   RYVEX refuses is an error. Files of the RYVEX IR, of WebAssembly and
+                   of Java are not languages of LLVM: RYVEX alone builds them
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
                    i686 (32-bit x86, ELF32), riscv32 (RV32IMAFD, ELF32), armv7 (ARMv7-A,
@@ -604,6 +615,19 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     if matches!(sub.as_str(), "run" | "jit") && args.first().is_some_and(|a| a == "--watch") {
         args.rotate_left(1);
     }
+    if sub != "build"
+        && args.iter().take_while(|a| *a != "--").any(|a| a == "--compiler" || a.starts_with("--compiler="))
+    {
+        return Err(format!("--compiler is an option of ryvex ir build: ryvex ir {sub} is the work of RYVEX alone"));
+    }
+    // `ryvex ir build --compiler NAME FILE`: the option before the file.
+    let words = args.first().map_or(0, |a| match a.as_str() {
+        "--compiler" => 2,
+        a => a.starts_with("--compiler=") as usize,
+    });
+    if words < args.len() {
+        args.rotate_left(words);
+    }
     let file = if args.is_empty() { return Err(format!("ryvex ir {sub}: which file?")) } else { args.remove(0) };
     if is_java(&file) {
         take_java_options(&mut args)?;
@@ -745,7 +769,60 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     }
 }
 
+/// `ryvex ir build`, by the compiler the user chooses
+/// ([`crate::compiler`]).
 fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
+    use crate::compiler::{self, Choice, Language, Origin};
+    let given = compiler::take_option(&mut args)?;
+    let selected = compiler::choose(&ryvex_cache::Home::locate(), Language::LlvmIr, given)?;
+    if selected.choice == Choice::Llvm {
+        if is_llvm(file) {
+            return crate::llvm_build::build(file, args, selected.origin);
+        }
+        let why = crate::llvm_build::not_for_llvm(file);
+        match selected.origin {
+            Origin::Command => {
+                return Err(format!("--compiler llvm: {file} is {why}: it is built by RYVEX alone"));
+            }
+            Origin::Environment | Origin::KeptForAll => {
+                eprintln!("     ryvex: {file} is {why}: RYVEX builds it, llvm ({}) is not for it", selected.origin);
+            }
+            _ => {}
+        }
+    }
+    let mut read = false;
+    build_by_ryvex(file, args, None, &mut read).map_err(|e| {
+        // An error of the command itself is the same for both.
+        if !read || !is_llvm(file) {
+            return e;
+        }
+        format!("{e}\n{}", compiler::with_llvm(&format!("ryvex ir build {file} --compiler llvm"), Language::LlvmIr))
+    })
+}
+
+/// The object of a file of LLVM IR for a driver of another language, which
+/// says itself what it does: `name` is the source, for the store of the
+/// builds and for `--explain`.
+pub(crate) fn object_of(file: &str, name: &str, args: Vec<String>) -> Result<(), String> {
+    // A triple RYVEX does not know would be read as this host's.
+    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let triple = text.lines().find_map(|l| l.strip_prefix("target triple = \"")?.split('"').next());
+    if let Some(triple) = triple.filter(|t| ryvex_llvm::module_target(t).is_none()) {
+        return Err(format!("RYVEX does not compile for {triple}"));
+    }
+    drop(text);
+    build_by_ryvex(file, args, Some(name), &mut false).map(|_| ())
+}
+
+/// `read` is set once the command is read, when what follows is about the
+/// file. `source` names what the file comes from, and is given by the
+/// drivers that print what they do themselves.
+fn build_by_ryvex(
+    file: &str,
+    mut args: Vec<String>,
+    source: Option<&str>,
+    read: &mut bool,
+) -> Result<ExitCode, String> {
     let level_given = args.iter().any(|a| matches!(a.as_str(), "-O0" | "-O1" | "-O2"));
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
     let debug = args.iter().any(|a| a == "-g");
@@ -827,6 +904,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
+    *read = Path::new(file).is_file();
     if let Some(why) = target.is_android().then(|| ryvex_codegen::android::refused(target.arch)).flatten() {
         return Err(why);
     }
@@ -961,7 +1039,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(
-        crate::incremental::build("ir", file, target, level),
+        crate::incremental::build("ir", source.unwrap_or(file), target, level),
         &m,
         policy,
         explain,
@@ -1045,22 +1123,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }.to_string()
         } else {
             incremental.run(|| link_module(&m, target, output, &out, "--object", &[]))?;
-            if target.is_android() {
-                "the ld.lld of the NDK"
-            } else if target.is_freebsd() {
-                "ld.lld, with the base system of FreeBSD"
-            } else if crate::crosslink::applies(target) {
-                "a cross linker"
-            } else if m.functions.iter().any(|f| f.uses_swift()) {
-                "swiftc"
-            } else if uses_cxx(&m) {
-                "c++"
-            } else {
-                "cc"
-            }
-            .to_string()
+            Runtime::of(&m).linker(target).to_string()
         };
-        eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
+        eprintln!("     ryvex wrote {} ({}, linked by {linker}), by RYVEX", out.display(), target.name());
         incremental.finish();
         return Ok(ExitCode::SUCCESS);
     }
@@ -1125,7 +1190,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
     }
-    eprintln!("     ryvex wrote {} ({})", out.display(), target.name());
+    if source.is_none() {
+        eprintln!("     ryvex wrote {} ({}), by RYVEX", out.display(), target.name());
+    }
     incremental.finish();
     Ok(ExitCode::SUCCESS)
 }
@@ -1219,13 +1286,19 @@ fn needs_mingw(m: &ryvex_ir::Module) -> bool {
     m.functions.iter().any(|f| f.uses_unwind() && !microsoft(f)) || uses_cxx(m)
 }
 
-/// Whether a module needs the C++ runtime: it names, without defining it,
-/// the C++ personality or a function of the C++ library (exceptions,
-/// `new` and `delete`, `std`).
-fn uses_cxx(m: &ryvex_ir::Module) -> bool {
+/// Whether a symbol a module does not define is of the C++ runtime: the C++
+/// personality, or a function of the C++ library (exceptions, `new` and
+/// `delete`, `std`).
+fn of_cxx(symbol: &str) -> bool {
     const RUNTIME: [&str; 9] =
         ["__gxx_personality_", "__cxa_", "_ZSt", "_ZNSt", "_ZNKSt", "_Znw", "_Zna", "_Zdl", "_Zda"];
-    let runtime = |s: &str| RUNTIME.iter().any(|p| s.starts_with(p)) && !m.defines(s);
+    RUNTIME.iter().any(|p| symbol.starts_with(p))
+}
+
+/// Whether a module needs the C++ runtime: it names, without defining it,
+/// one of its symbols.
+fn uses_cxx(m: &ryvex_ir::Module) -> bool {
+    let runtime = |s: &str| of_cxx(s) && !m.defines(s);
     m.functions.iter().any(|f| {
         f.personality.as_deref().is_some_and(runtime)
             || f.insts.iter().any(|i| match &i.inst {
@@ -1246,6 +1319,51 @@ fn calls_libatomic(m: &ryvex_ir::Module) -> Option<&str> {
         }
         _ => None,
     })
+}
+
+/// The run-time libraries a program is linked with, which choose what links
+/// it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Runtime {
+    pub cxx: bool,
+    pub swift: bool,
+    /// A function of libatomic the module calls.
+    pub atomic: Option<String>,
+}
+
+impl Runtime {
+    fn of(m: &ryvex_ir::Module) -> Runtime {
+        Runtime {
+            cxx: uses_cxx(m),
+            swift: m.functions.iter().any(|f| f.uses_swift()),
+            atomic: calls_libatomic(m).map(str::to_string),
+        }
+    }
+
+    /// A symbol the module names and does not define.
+    pub fn outside(&mut self, symbol: &str) {
+        self.cxx |= of_cxx(symbol);
+        if symbol.starts_with("__atomic_") && self.atomic.is_none() {
+            self.atomic = Some(symbol.to_string());
+        }
+    }
+
+    /// What links the program, for the line that ends a build.
+    pub fn linker(&self, target: Target) -> &'static str {
+        if target.is_android() {
+            "the ld.lld of the NDK"
+        } else if target.is_freebsd() {
+            "ld.lld, with the base system of FreeBSD"
+        } else if crate::crosslink::applies(target) {
+            "a cross linker"
+        } else if self.swift {
+            "swiftc"
+        } else if self.cxx {
+            "c++"
+        } else {
+            "cc"
+        }
+    }
 }
 
 /// Whether a compiler of this system finds libatomic, which it says by the
@@ -1296,9 +1414,24 @@ fn link_module(
     object_option: &str,
     extra: &[&str],
 ) -> Result<(), String> {
+    let compile = || crate::targets::compile_for(m, target, true).map_err(|e| e.0);
+    link_object(&Runtime::of(m), target, output, out, object_option, extra, compile)
+}
+
+/// Links an object as [`link_module`] does, whoever compiled it; `compile`
+/// is called once it is known that this host links for the target.
+pub(crate) fn link_object(
+    runtime: &Runtime,
+    target: Target,
+    output: Output,
+    out: &Path,
+    object_option: &str,
+    extra: &[&str],
+    compile: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     // Not where the command names the libraries itself.
     let named = extra.iter().any(|o| *o == "-latomic" || o.starts_with("-nostdlib") || *o == "-nodefaultlibs");
-    let atomic = calls_libatomic(m).filter(|_| !named);
+    let atomic = runtime.atomic.as_deref().filter(|_| !named);
     let missing = |call: &str, what: &str| {
         format!(
             "the module calls {call} for an atomic operation {} has no instruction for: {what}; install it \
@@ -1311,7 +1444,7 @@ fn link_module(
     // its base system; another architecture of Linux, with its C library (C
     // only: their C++ runtimes are not linked).
     if crate::crosslink::applies(target) {
-        if uses_cxx(m) || m.functions.iter().any(|f| f.uses_swift()) {
+        if runtime.cxx || runtime.swift {
             let cxx = if target.is_android() {
                 "the clang++ of the NDK"
             } else if target.is_freebsd() {
@@ -1325,17 +1458,17 @@ fn link_module(
                 target.name()
             ));
         }
-        let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
+        let bytes = compile()?;
         let mut options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
         if let Some(call) = atomic {
             options.extend(crate::crosslink::atomic_options(target).map_err(|what| missing(call, &what))?);
         }
         return crate::crosslink::link_objects(target, output, &[bytes], &options, out, None);
     }
-    let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
+    let bytes = compile()?;
     // A Swift program needs the Swift runtime and its start files: the
     // Swift compiler links it.
-    let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
+    let (cc, flags): (String, &[&str]) = if runtime.swift {
         if output != Output::Executable {
             return Err(format!(
                 "{}: a module of Swift is linked into an executable of fixed address only (use {object_option} and \
@@ -1343,9 +1476,10 @@ fn link_module(
                 output.flag()
             ));
         }
-        (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
-    } else if uses_cxx(m) {
-        (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &[output.flag(), "-lm"])
+        (crate::tools::system("SWIFTC", &["swiftc"]), &["-Xclang-linker", "-no-pie", "-lm"])
+    } else if runtime.cxx {
+        // CXX, unless it is RYVEX (`make CXX="ryvex c++"` puts it there).
+        (crate::tools::system("CXX", &["c++", "g++", "clang++"]), &[output.flag(), "-lm"])
     } else {
         // CC, unless it is RYVEX (`make CC="ryvex cc"` puts it there).
         (crate::driver::system_cc(), &[output.flag(), "-lm"])

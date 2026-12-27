@@ -511,11 +511,27 @@ fn program_name(argv0: &str) -> &str {
 /// `gcc`, `clang`, `ryvex-cc`, or one of those after a target,
 /// [`target_of_name`]): it is then `ryvex cc`.
 pub fn invoked_as_cc(argv0: &str) -> bool {
-    matches!(program_name(argv0), "cc" | "gcc" | "clang" | "ryvex-cc") || target_of_name(argv0).is_some()
+    let name = program_name(argv0);
+    matches!(name, "cc" | "gcc" | "clang" | "ryvex-cc") || !name.ends_with("++") && target_of_name(argv0).is_some()
+}
+
+/// Whether the program was started under the name of a C++ compiler (`c++`,
+/// `g++`, `clang++`, `ryvex-c++`, or one of those after a target): it is then
+/// `ryvex c++`.
+pub fn invoked_as_cxx(argv0: &str) -> bool {
+    let name = program_name(argv0);
+    matches!(name, "c++" | "g++" | "clang++" | "ryvex-c++") || name.ends_with("++") && target_of_name(argv0).is_some()
+}
+
+/// Whether the program was started under the name of the Swift compiler: it
+/// is then `ryvex swiftc`.
+pub fn invoked_as_swiftc(argv0: &str) -> bool {
+    matches!(program_name(argv0), "swiftc" | "ryvex-swiftc")
 }
 
 /// The target a name of a cross compiler says, as clang and GCC read their
-/// own: what comes before `-clang`, `-gcc` or `-cc`
+/// own: what comes before `-clang`, `-gcc` or `-cc`, or `-clang++`, `-g++`
+/// or `-c++`
 /// (`armv7a-linux-androideabi21-clang`, the names of the compilers of the
 /// NDK, which build systems and the NDK's guide for them use as the C
 /// compiler; `aarch64-linux-gnu-gcc`). The program is then `ryvex cc
@@ -523,10 +539,13 @@ pub fn invoked_as_cc(argv0: &str) -> bool {
 /// the other names (`ryvex-cc` included).
 pub fn target_of_name(argv0: &str) -> Option<&str> {
     let name = program_name(argv0);
-    if name == "ryvex-cc" {
+    if matches!(name, "ryvex-cc" | "ryvex-c++") {
         return None;
     }
-    ["-clang", "-gcc", "-cc"].iter().find_map(|s| name.strip_suffix(s)).filter(|t| !t.is_empty())
+    ["-clang", "-gcc", "-cc", "-clang++", "-g++", "-c++"]
+        .iter()
+        .find_map(|s| name.strip_suffix(s))
+        .filter(|t| !t.is_empty())
 }
 
 /// Replaces each `@FILE` by the arguments written in FILE (separated by
@@ -553,7 +572,7 @@ pub fn expand_response_files(args: Vec<String>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn split_response(text: &str) -> Vec<String> {
+pub fn split_response(text: &str) -> Vec<String> {
     let mut words = vec![];
     let mut word = String::new();
     let mut in_word = false;

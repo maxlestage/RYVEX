@@ -17,6 +17,12 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                           [the options of GCC and clang, below]
        ryvex cc --print-headers DIR [--target TARGET]
 
+  --compiler ryvex|llvm
+                   who compiles: ryvex, its own C front-end, which needs no LLVM (where nobody
+                   chose), or llvm, clang with the same command line, whose output and exit status
+                   are those of the command (RYVEX_CLANG names another than that of the path);
+                   weaker, RYVEX_COMPILER, then ryvex compiler use NAME [--for c]. One is never
+                   replaced by the other: what RYVEX refuses is an error
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable;
                    with several files, one object for each
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
@@ -205,12 +211,40 @@ fn print_headers(dir: &std::path::Path, os: Os) -> Result<(), String> {
     Ok(())
 }
 
-pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
+/// `ryvex cc`, by the compiler the user chooses ([`crate::compiler`]): the C
+/// front-end of RYVEX, or clang with the same command line.
+pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
+    use crate::compiler::{self, Choice, Language};
     if std::env::var_os(driver::LINKING).is_some() {
         return Err("the system C compiler RYVEX links with is RYVEX itself (a cc of the path, or CC): \
                     name the system's in RYVEX_SYSTEM_CC (gcc, clang)"
             .into());
     }
+    let given = compiler::take_option(&mut args)?;
+    let selected = compiler::choose(&ryvex_cache::Home::locate(), Language::C, given)?;
+    let help = given.is_none() && args.iter().any(|a| a == "--help");
+    if selected.choice == Choice::Llvm && !help {
+        return crate::cxx::by_llvm("ryvex cc", crate::tools::Tool::Clang, selected.origin, args);
+    }
+    by_ryvex(args).map_err(|e| if e.starts_with("no input files") { e } else { format!("{e}\n{}", llvm_instead()) })
+}
+
+/// Prints the errors of a file. Where RYVEX lacks what the file uses, rather
+/// than the file being wrong, a line says how clang compiles it.
+fn failed(errors: &dyn std::fmt::Display) -> Result<ExitCode, String> {
+    let errors = errors.to_string();
+    eprintln!("{errors}");
+    if errors.contains("not support") {
+        eprintln!("{}", llvm_instead());
+    }
+    Ok(ExitCode::from(1))
+}
+
+fn llvm_instead() -> String {
+    crate::compiler::with_llvm("ryvex cc --compiler llvm ...", crate::compiler::Language::C)
+}
+
+fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let mut args = driver::expand_response_files(args)?;
     let link = crate::linkopt::take(&mut args)?;
     let explain = crate::incremental::take_explain(&mut args);
@@ -338,8 +372,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             let object = match assemble(&line, text, *preprocessed, &mut files) {
                 Ok(o) => o,
                 Err(diags) => {
-                    eprintln!("{diags}");
-                    return Ok(ExitCode::from(1));
+                    return failed(&diags);
                 }
             };
             let mut rule_target = PathBuf::from(format!("{}.o", source.stem()));
@@ -364,8 +397,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         let (mut compiled, key, info) = match front_end(source, opts, &mut incremental, &mut said, &mut files, debug) {
             Ok(c) => c,
             Err(diags) => {
-                eprintln!("{diags}");
-                return Ok(ExitCode::from(1));
+                return failed(&diags);
             }
         };
         for warning in &compiled.warnings {
@@ -382,8 +414,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         let part = match assemble_part(&line, &compiled.assembly, &name) {
             Ok(part) => part,
             Err(e) => {
-                eprintln!("{e}");
-                return Ok(ExitCode::from(1));
+                return failed(&e);
             }
         };
         if part.is_some() && line.stage == Stage::Link && !system_link {
@@ -400,8 +431,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             // Checked: nothing is written.
         } else if line.stage == Stage::Assembly {
             if let Err(e) = optimize(&mut compiled, key.as_deref(), opts, &mut incremental) {
-                eprintln!("{e}");
-                return Ok(ExitCode::from(1));
+                return failed(&e);
             }
             let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
             if part.is_some() && line.emit_ir {
@@ -430,8 +460,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             rule_target = out;
         } else {
             if let Err(e) = optimize(&mut compiled, key.as_deref(), opts, &mut incremental) {
-                eprintln!("{e}");
-                return Ok(ExitCode::from(1));
+                return failed(&e);
             }
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
             // Position-independent code, and the symbols hidden, for the
