@@ -1,0 +1,90 @@
+.text#0: kind 1 flags 0x6 entry 0 align 16 size 433 group None
+     0 e90b010000e806010000e800000000ebefe900000000e800000000e900000000
+    20 0f84ec000000e8000000000f8500000000ff2500000000ff1500000000488b05
+    40 000000004c030d000000008b0500000000488d0db8000000488d0d0000000048
+    60 8d1500000000488d1500000000488d15000000004c8d1d00000000c705000000
+    80 0001000000803d000000000148c7c000000000b80000000048b8000000000000
+    a0 000048b8f0feffffffffffff4805000000006800000000488b04c50000000064
+    c0 488b042500000000488b0500000000488d3d00000000488d3d00000000488db8
+    e0 00000000488d0500000000ff1048b80000000000000000b834120000c7442404
+   100 32120000488d80100100000f1f440000c39090ebfcebf9e800000000eb00e927
+   120 0100000000000000000000000000000000000000000000000000000000000000
+   140 0000000000000000000000000000000000000000000000000000000000000000
+   160 0000000000000000000000000000000000000000000000000000000000000000
+   180 0000000000000000000000000000000000000000000000000000000f856fffff
+   1a0 ffe302e200ebfeeb06909090909090ebfe
+     b reloc 4 here -4
+    12 reloc 4 away -4
+    17 reloc 4 away -4
+    1c reloc 4 soft -4
+    27 reloc 4 hidden -4
+    2d reloc 2 .text.other#3 +6
+    33 reloc 41 away -4
+    39 reloc 41 away -4
+    40 reloc 42 away -4
+    47 reloc 42 away -4
+    4d reloc 41 away +0
+    5b reloc 2 .data#1 -4
+    62 reloc 2 .data#1 +4
+    69 reloc 2 open -4
+    70 reloc 2 text -4
+    77 reloc 26 _GLOBAL_OFFSET_TABLE_ -4
+    7d reloc 2 open -8
+    87 reloc 2 .data#1 -5
+    8f reloc 11 .data#1 +0
+    94 reloc 10 .data#1 +0
+    9a reloc 1 .data#1 +0
+    ae reloc 11 .data#1 +0
+    b3 reloc 11 .data#1 +0
+    bb reloc 11 .data#1 +0
+    c4 reloc 23 slot +0
+    cb reloc 22 slot -4
+    d2 reloc 19 slot -4
+    d9 reloc 20 slot -4
+    e0 reloc 21 slot +0
+    e7 reloc 34 slot -4
+    eb reloc 35 slot +0
+    ef reloc 25 datum +0
+   118 reloc 4 also -4
+.data#1: kind 1 flags 0x3 entry 0 align 8 size 92 group None
+     0 0000000000000000000000000000000000000000000000000000000000000000
+    20 00000000dcffffff000000003412000000000000000000000000000000000000
+    40 0000000000000000000000000000000000000000488e341200000000
+     0 reloc 1 .text#0 +272
+     8 reloc 1 here +0
+    10 reloc 1 .data#1 +0
+    18 reloc 1 away +4
+    20 reloc 2 .text#0 +272
+    28 reloc 2 away +0
+    30 reloc 9 near +0
+    34 reloc 4 away +0
+    38 reloc 32 away +0
+    3c reloc 27 away +0
+    44 reloc 17 slot +0
+    4c reloc 18 slot +0
+.text.other#3: kind 1 flags 0x6 entry 0 align 1 size 11 group None
+     0 e900000000e800000000c3
+     1 reloc 2 .text#0 +268
+     6 reloc 4 hidden -4
+.rodata.str1.1#4: kind 1 flags 0x32 entry 1 align 1 size 5 group None
+     0 7465787400
+.tbss#5: kind 8 flags 0x403 entry 0 align 1 size 8 group None
+.comment#6: kind 1 flags 0x30 entry 1 align 1 size 6 group None
+     0 00636f646500
+.note.GNU-stack#7: kind 1 flags 0x0 entry 0 align 1 size 0 group None
+code.s: absolute 0x0 size 0 binding 0 kind 4 other 0
+here: .text#0 0x0 size 273 binding 1 kind 2 other 0
+both: .text#0 0x0 size 0 binding 1 kind 0 other 0
+near: .text#0 0x110 size 1 binding 0 kind 2 other 0
+soft: .text#0 0x111 size 0 binding 2 kind 0 other 0
+hidden: .text#0 0x112 size 0 binding 1 kind 0 other 2
+number: absolute 0x1234 size 0 binding 0 kind 0 other 0
+alias: .text#0 0x111 size 1 binding 0 kind 2 other 0
+also: .text#0 0x110 size 1 binding 1 kind 2 other 0
+other: .text.other#3 0xa size 0 binding 0 kind 0 other 0
+datum: .data#1 0x0 size 0 binding 0 kind 0 other 0
+open: .data#1 0x58 size 0 binding 1 kind 0 other 0
+text: .rodata.str1.1#4 0x0 size 0 binding 0 kind 0 other 0
+slot: .tbss#5 0x0 size 0 binding 0 kind 6 other 0
+away: undefined 0x0 size 0 binding 1 kind 0 other 0
+_GLOBAL_OFFSET_TABLE_: undefined 0x0 size 0 binding 1 kind 0 other 0

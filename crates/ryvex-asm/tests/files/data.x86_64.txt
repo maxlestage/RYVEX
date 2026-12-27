@@ -1,0 +1,58 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 16 group None
+     0 90900000000000000000c3e900000000
+     2 reloc 1 old@V1 +0
+     c reloc 2 picked -4
+.data#1: kind 1 flags 0x3 entry 0 align 16 size 572 group None
+     0 01ff7fff05610a5cff0100feffffff0300040005000700000009000000030000
+    20 00030000001100000004000000040000000100000000000000ffffffff000000
+    40 00ffffffff00000000ffffffff0000000001000000fdffffff01000000ffffff
+    60 fff0debc9a78563412ffffffffffffffff010000000000000077665544332211
+    80 00efcdab8967452301050000000000000000000000000000000000c03f000000
+    a0 c000007a4400002040cdcccc3d9a9999999999b93f7b14ae47e17a54bf610962
+    c0 225c41410063646f6e650074776f0023206e6f20636f6d6d656e74202f2a2068
+    e0 657265202a2f203b206f72206865726500000000000000005555555555555555
+   100 0100000001023412010000000700000004030201040302010403020104030201
+   120 0000000004030201000000000000000000aaaaaaaa0000007f8001f8acd19101
+   140 c8017f3fc00040bf7fb87e000000000000000000000000000000000000000000
+   160 0000000000000000000000000000000000000000000000000000000000000000
+   180 0000000000000000000000000000000000000000000000000000000000000000
+   1a0 0000000000000000000000000000000000000000000000000000000000000000
+   1c0 0000000000000000000000000000000000000000000000000000000000000000
+   1e0 0000000000000000000000000000000000000000000000000000000000000000
+   200 00000000000000000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeee
+   220 eeeeee00000000000000000033333333030000001111111122222222
+.bss#2: kind 8 flags 0x3 entry 0 align 32 size 72 group None
+.rodata#3: kind 1 flags 0x2 entry 0 align 1 size 8 group None
+     0 0100000002000000
+.rodata.cst8#4: kind 1 flags 0x12 entry 8 align 1 size 8 group None
+     0 0800000000000000
+.init_array#5: kind 14 flags 0x3 entry 8 align 1 size 8 group None
+     0 0000000000000000
+     0 reloc 1 with-a.name#7 +0
+.mine#6: kind 1 flags 0x0 entry 0 align 1 size 4 group None
+     0 01000000
+with-a.name#7: kind 1 flags 0x7 entry 0 align 1 size 4 group None
+     0 02000000
+.text.group#8: kind 1 flags 0x6 entry 0 align 1 size 4 group Some("group")
+     0 04000000
+.data.group#9: kind 1 flags 0x3 entry 0 align 1 size 4 group Some("group")
+     0 05000000
+.bss.zero#10: kind 8 flags 0x3 entry 0 align 1 size 100 group None
+.text.a#11: kind 1 flags 0x6 entry 0 align 1 size 4 group None
+     0 01000000
+.text.a#12: kind 1 flags 0x6 entry 0 align 1 size 4 group None
+     0 02000000
+start: with-a.name#7 0x0 size 0 binding 0 kind 0 other 0
+group: .text.group#8 0x0 size 0 binding 2 kind 0 other 0
+zeros: .bss#2 0x0 size 40 binding 0 kind 1 other 0
+room: .bss#2 0x28 size 24 binding 0 kind 1 other 0
+common: common 0x20 size 100 binding 1 kind 1 other 0
+small: common 0x4 size 4 binding 1 kind 1 other 0
+mine: .bss#2 0x40 size 8 binding 0 kind 1 other 0
+one: absolute 0x1 size 0 binding 1 kind 0 other 0
+unused: undefined 0x0 size 0 binding 1 kind 0 other 0
+kept: .text#0 0x0 size 0 binding 0 kind 0 other 3
+inside: .text#0 0x1 size 0 binding 0 kind 0 other 1
+old@V1: undefined 0x0 size 0 binding 1 kind 0 other 0
+picked: .text#0 0xa size 1 binding 0 kind 10 other 0
+called@@V2: .text#0 0x0 size 0 binding 0 kind 0 other 3

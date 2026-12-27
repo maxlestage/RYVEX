@@ -8,6 +8,8 @@
 //! - [`statement`] does it for a statement of the IR, for the backends.
 //! - [`assemble`] encodes the text: bytes, and relocations to the symbols it
 //!   names.
+//! - [`mod@file`] assembles a whole file, or the `asm("...")` that a C unit
+//!   has out of its functions, into an [`object`] of ELF.
 //!
 //! Real headers and programs use a small part of the instructions there
 //! are. Those are here, by tables; any other is refused by its name, as is
@@ -20,6 +22,8 @@ pub mod statement;
 pub mod template;
 
 mod a64;
+pub mod file;
+pub mod object;
 mod source;
 mod x86;
 
@@ -55,6 +59,15 @@ pub fn is_condition(machine: Machine, name: &str) -> bool {
     if machine.is_x86() { x86::condition(name).is_some() } else { a64::condition(name).is_some() }
 }
 
+/// Who reads the instructions of a machine: those of a whole file, or those
+/// of a statement in a function.
+fn syntax_of(machine: Machine, intel: bool, file: bool) -> Box<dyn Syntax> {
+    match machine {
+        Machine::Aarch64 => Box::new(a64::A64 { file }),
+        _ => Box::new(x86::X86::new(machine == Machine::X86_64, intel, file)),
+    }
+}
+
 /// The code of a text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Code {
@@ -82,11 +95,7 @@ pub(crate) fn assemble_with(
     base: u32,
     known: &dyn Fn(&str) -> bool,
 ) -> Result<Code, String> {
-    let mut syntax: Box<dyn Syntax> = match machine {
-        Machine::X86_64 => Box::new(x86::X86::new(true, intel)),
-        Machine::I686 => Box::new(x86::X86::new(false, intel)),
-        Machine::Aarch64 => Box::new(a64::A64),
-    };
+    let mut syntax = syntax_of(machine, intel, false);
     let src = source::read(text, &mut *syntax)?;
     let code = source::layout(&src, base, &*syntax)?;
     match code.relocs.iter().find(|r| Source::is_local(&r.symbol) && !known(&r.symbol)) {

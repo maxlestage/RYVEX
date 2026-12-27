@@ -969,6 +969,17 @@ fn special(name: &str, avx: bool, suffix: Option<Size>, ops: &[Op], w: &mut Writ
             let c = c(if mm { NP } else { prefix }, op);
             if avx { w.vex(c, y, d.n, None, &ops[1], None) } else { w.write(c, d.n, &ops[1], None, &[]) }
         }
+        ("pinsrw", [Op::Reg(Reg { class: Class::Mm, n }), src, Op::Imm(e)]) if !avx => {
+            if !is_mem(src) && general(src).is_none_or(|g| g.0.class != Class::D) {
+                return wrong();
+            }
+            put(c(NP, 0xc4), *n, None, src, Some((byte(e)?, 1)))
+        }
+        ("pextrw", [Op::Reg(d), s @ Op::Reg(Reg { class: Class::Mm, .. }), Op::Imm(e)])
+            if !avx && d.class == Class::D =>
+        {
+            put(c(NP, 0xc5), d.n, None, s, Some((byte(e)?, 1)))
+        }
         ("pinsrb" | "pinsrw" | "pinsrd" | "pinsrq", [d, rest @ .., src, Op::Imm(e)]) => {
             let first = match rest {
                 [] if !avx => None,

@@ -7,6 +7,7 @@
 //! the same length is as good.
 
 mod sse;
+mod x87;
 
 use crate::source::{Expr, Fix, FixKind, Item, Result, Source, Syntax, split_operands};
 
@@ -138,7 +139,13 @@ pub fn condition(name: &str) -> Option<u8> {
 
 /// Instructions without operands, and their bytes. A `q` or an `l` at the
 /// end of a name is part of it.
-const PLAIN: [(&str, &[u8]); 83] = [
+const PLAIN: [(&str, &[u8]); 89] = [
+    ("fcompp", &[0xde, 0xd9]),
+    ("fucompp", &[0xda, 0xe9]),
+    ("fxtract", &[0xd9, 0xf4]),
+    ("fdecstp", &[0xd9, 0xf6]),
+    ("fincstp", &[0xd9, 0xf7]),
+    ("fyl2xp1", &[0xd9, 0xf9]),
     ("nop", &[0x90]),
     ("pause", &[0xf3, 0x90]),
     ("hlt", &[0xf4]),
@@ -239,7 +246,12 @@ const PLAIN64: [(&str, &[u8]); 9] = [
 
 /// Instructions of one operand in memory: the mandatory prefix, the opcode
 /// after `0F` or alone, the digit of ModRM, REX.W.
-const MEMORY: [(&str, u8, bool, u8, u8, bool); 58] = [
+const MEMORY: [(&str, u8, bool, u8, u8, bool); 61] = [
+    ("fisttps", 0, false, 0xdf, 1, false),
+    ("fisttpl", 0, false, 0xdb, 1, false),
+    ("fisttpll", 0, false, 0xdd, 1, false),
+    ("fbld", 0, false, 0xdf, 4, false),
+    ("fbstp", 0, false, 0xdf, 6, false),
     ("prefetchnta", 0, true, 0x18, 0, false),
     ("prefetcht0", 0, true, 0x18, 1, false),
     ("prefetcht1", 0, true, 0x18, 2, false),
@@ -296,13 +308,12 @@ const MEMORY: [(&str, u8, bool, u8, u8, bool); 58] = [
     ("fistpl", 0, false, 0xdb, 3, false),
     ("fistpll", 0, false, 0xdf, 7, false),
     ("fistpq", 0, false, 0xdf, 7, false),
-    ("fadds", 0, false, 0xd8, 0, false),
-    ("faddl", 0, false, 0xdc, 0, false),
 ];
 
 /// Operations between registers of the x87 whose operands are `st` and
 /// `st(i)`: the bytes, the second plus `i`.
-const STACK: [(&str, u8, u8); 15] = [
+const STACK: [(&str, u8, u8); 14] = [
+    ("ffreep", 0xdf, 0xc0),
     ("fxch", 0xd9, 0xc8),
     ("fld", 0xd9, 0xc0),
     ("fstp", 0xdd, 0xd8),
@@ -312,8 +323,6 @@ const STACK: [(&str, u8, u8); 15] = [
     ("fucomp", 0xdd, 0xe8),
     ("fcom", 0xd8, 0xd0),
     ("fcomp", 0xd8, 0xd8),
-    ("faddp", 0xde, 0xc0),
-    ("fmulp", 0xde, 0xc8),
     ("fcomi", 0xdb, 0xf0),
     ("fcomip", 0xdf, 0xf0),
     ("fucomi", 0xdb, 0xe8),
@@ -324,13 +333,16 @@ pub struct X86 {
     /// Code of 64 bits, or of 32.
     pub long: bool,
     pub intel: bool,
+    /// The text is a file: its symbols may be anywhere, and the bytes are
+    /// those of GNU as.
+    file: bool,
     /// The prefixes written alone, for the next instruction.
     pending: Vec<u8>,
 }
 
 impl X86 {
-    pub fn new(long: bool, intel: bool) -> X86 {
-        X86 { long, intel, pending: vec![] }
+    pub fn new(long: bool, intel: bool, file: bool) -> X86 {
+        X86 { long, intel, file, pending: vec![] }
     }
 
     /// The register of a name.
@@ -580,6 +592,7 @@ impl X86 {
 /// An instruction being written.
 struct Writer {
     long: bool,
+    file: bool,
     bytes: Vec<u8>,
     fixes: Vec<Fix>,
     /// The prefixes of the same statement, that go after those of the
@@ -587,6 +600,12 @@ struct Writer {
     prefixes: Vec<u8>,
     /// The instruction takes an address with a vector of indices.
     gathers: bool,
+}
+
+/// How an immediate of 4 bytes is written: an operation of 64 bits extends
+/// it with its sign.
+fn immediate(wide: bool, size: u8) -> FixKind {
+    if wide && size == 4 { FixKind::Signed32 } else { FixKind::Abs(size) }
 }
 
 fn segment_prefix(n: u8) -> u8 {
@@ -600,10 +619,18 @@ impl Writer {
         match (e.constant(), kind) {
             (Some(n), _) => self.bytes.extend_from_slice(&n.to_le_bytes()[..size as usize]),
             (None, kind) => {
-                if self.long && matches!(kind, FixKind::Abs(4)) && e.minus.is_none() {
+                let four = matches!(kind, FixKind::Abs(4) | FixKind::Signed32);
+                if !self.file && self.long && four && e.minus.is_none() {
                     return Err("the address of a symbol in 4 bytes: write it relative to rip".into());
                 }
-                self.fixes.push(Fix { at: self.bytes.len(), kind, value: e.clone() });
+                let mut value = e.clone();
+                if matches!(kind, FixKind::Abs(_) | FixKind::Signed32) && value.minus.is_none() && of_table(e) {
+                    // `$_GLOBAL_OFFSET_TABLE_ + (. - 1b)`: the distance
+                    // counts from the instruction, and the linker counts
+                    // from these bytes.
+                    value.number += self.bytes.len() as i64;
+                }
+                self.fixes.push(Fix { at: self.bytes.len(), kind, value });
                 self.bytes.extend(std::iter::repeat_n(0, size as usize));
             }
         }
@@ -641,7 +668,7 @@ impl Writer {
         self.bytes.push(c.op);
         self.modrm(reg, rm, imm.map_or(0, |i| i.1))?;
         if let Some((e, size)) = imm {
-            self.value(e, size, FixKind::Abs(size))?;
+            self.value(e, size, immediate(c.w, size))?;
         }
         Ok(())
     }
@@ -668,6 +695,14 @@ impl Writer {
     }
 
     fn modrm(&mut self, reg: u8, rm: &Op, after: u8) -> Result<()> {
+        if let Op::Mem(m) = rm
+            && m.disp.how == Some("TLSCALL")
+        {
+            // The call through a descriptor of a variable has a mark, and
+            // no bytes for the variable.
+            self.fixes.push(Fix { at: 0, kind: FixKind::Abs(0), value: m.disp.clone() });
+            return self.modrm(reg, &Op::Mem(Mem { disp: Expr::number(0), ..m.clone() }), after);
+        }
         let reg = (reg & 7) << 3;
         let m = match rm {
             Op::Reg(r) => {
@@ -721,7 +756,11 @@ impl Writer {
                 return Err("a displacement of more than 32 bits".into());
             }
         }
-        self.value(e, size, FixKind::Abs(size))
+        if self.long && of_table(e) {
+            return Err("the distance of the table of offsets, in an address without rip".into());
+        }
+        let kind = if self.long && size == 4 { FixKind::Signed32 } else { FixKind::Abs(size) };
+        self.value(e, size, kind)
     }
 
     /// An instruction in the encoding of VEX: `pp` as the mandatory prefix,
@@ -785,6 +824,13 @@ fn is_mem(op: &Op) -> bool {
     matches!(op, Op::Mem(_))
 }
 
+/// The symbol whose relocations are the distance of the table of offsets.
+pub const TABLE_OF_OFFSETS: Option<&str> = Some("_GLOBAL_OFFSET_TABLE_");
+
+fn of_table(e: &Expr) -> bool {
+    e.plus.as_deref() == TABLE_OF_OFFSETS && e.how.is_none()
+}
+
 fn wrong<T>() -> Result<T> {
     Err("operands that this instruction does not take, or that this assembler does not know for it".into())
 }
@@ -838,22 +884,21 @@ impl X86 {
         }
         if let Some(&(_, first, second)) = STACK.iter().find(|m| m.0 == name) {
             let n = match ops {
-                [] if matches!(name, "fxch" | "faddp" | "fmulp" | "fucom" | "fucomp" | "fcom" | "fcomp") => 1,
-                [Op::Reg(Reg { class: Class::St, n })] if name != "faddp" && name != "fmulp" => *n,
+                [] if matches!(name, "fxch" | "fucom" | "fucomp" | "fcom" | "fcomp") => 1,
+                [Op::Reg(Reg { class: Class::St, n })] => *n,
                 // `fcomi %st(1), %st`, `faddp %st, %st(1)`.
                 [Op::Reg(Reg { class: Class::St, n: 0 }), Op::Reg(Reg { class: Class::St, n })]
                     if name.starts_with("fcomi") || name.starts_with("fucomi") =>
                 {
                     *n
                 }
-                [Op::Reg(Reg { class: Class::St, n }), Op::Reg(Reg { class: Class::St, n: 0 })]
-                    if name.ends_with('p') =>
-                {
-                    *n
-                }
                 _ => return wrong(),
             };
             w.bytes.extend([first, second + n]);
+            return Ok(None);
+        }
+        if x87::known(name) {
+            x87::encode(name, self.intel, ops, w)?;
             return Ok(None);
         }
         self.general(name, suffix, ops, w)
@@ -880,7 +925,7 @@ impl X86 {
                 (_, Op::Imm(e)) => {
                     let small = s > 1 && self.short_immediate(e, s);
                     let accumulator = matches!(dst, Op::Reg(r) if r.n == 0 && r.class != Class::H);
-                    check_immediate(e, s)?;
+                    self.check_immediate(e, s)?;
                     if small {
                         w.write(wide(MAP0, 0x83, s), k, dst, Some((e, 1)), &regs)?;
                     } else if accumulator {
@@ -969,7 +1014,7 @@ impl X86 {
             ("ret" | "retn", []) if suffix.is_none_or(|s| s == word) => w.bytes.push(0xc3),
             ("ret" | "retn", [Op::Imm(e)]) if suffix.is_none_or(|s| s == word) => {
                 w.bytes.push(0xc2);
-                check_immediate(e, 2)?;
+                self.check_immediate(e, 2)?;
                 w.value(e, 2, FixKind::Abs(2))?;
             }
             ("pushf", []) if suffix.is_none_or(|s| s == word) => w.bytes.push(0x9c),
@@ -987,13 +1032,13 @@ impl X86 {
                 if s != word {
                     return wrong();
                 }
-                check_immediate(e, s)?;
+                self.check_immediate(e, s)?;
                 if self.short_immediate(e, s) {
                     w.bytes.push(0x6a);
                     w.value(e, 1, FixKind::Abs(1))?;
                 } else {
                     w.bytes.push(0x68);
-                    w.value(e, 4, FixKind::Abs(4))?;
+                    w.value(e, 4, immediate(self.long, 4))?;
                 }
             }
             ("push" | "pop", [op]) => {
@@ -1023,11 +1068,11 @@ impl X86 {
                 let s = size_of(suffix, &[a, b])?;
                 match (a, b) {
                     (Op::Reg(r), Op::Imm(e)) if r.n == 0 && r.class != Class::H => {
-                        check_immediate(e, s)?;
+                        self.check_immediate(e, s)?;
                         self.no_modrm(sized(MAP0, 0xa8, s), 0, Some((e, s.min(4))), w)?
                     }
                     (_, Op::Imm(e)) => {
-                        check_immediate(e, s)?;
+                        self.check_immediate(e, s)?;
                         w.write(sized(MAP0, 0xf6, s), 0, a, Some((e, s.min(4))), &regs)?
                     }
                     (_, Op::Reg(r)) => w.write(sized(MAP0, 0x84, s), r.n, a, None, &regs)?,
@@ -1077,7 +1122,7 @@ impl X86 {
                 let src = if rest.len() == 2 { &rest[0] } else { &ops[0] };
                 let Some(Op::Imm(e)) = rest.last() else { return wrong() };
                 let s = no_bytes(size_of(suffix, &[&ops[0], src])?)?;
-                check_immediate(e, s)?;
+                self.check_immediate(e, s)?;
                 let (op, n) = if self.short_immediate(e, s) { (0x6b, 1) } else { (0x69, s.min(4)) };
                 w.write(wide(MAP0, op, s), r.n, src, Some((e, n)), &[])?;
             }
@@ -1183,7 +1228,7 @@ impl X86 {
                 let c = Code { prefix: 0xf3, map: MAP1, op: 0xae, w: s == 8 };
                 w.write(c, digit.expect("one") as u8, &ops[0], None, &[])?;
             }
-            ("fnstsw" | "fstsw", [Op::Reg(Reg { class: Class::W, n: 0 })]) => {
+            ("fnstsw" | "fstsw", [] | [Op::Reg(Reg { class: Class::W, n: 0 })]) => {
                 if name == "fstsw" {
                     w.bytes.push(0x9b);
                 }
@@ -1307,6 +1352,19 @@ impl X86 {
         Ok(None)
     }
 
+    /// Refuses an immediate wider than the operation, or than 4 bytes
+    /// sign-extended for one of 8.
+    fn check_immediate(&self, e: &Expr, s: Size) -> Result<()> {
+        match e.constant() {
+            Some(n) if s == 8 && i32::try_from(n).is_err() || !fits(n, s) => {
+                Err(format!("the immediate {n} does not fit the operation"))
+            }
+            // The distance between two labels is a number like another.
+            None if !self.file && s != 4 && e.minus.is_none() => Err("the address of a symbol as an immediate".into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether an immediate is written in one byte, sign-extended to the
     /// size of the operation.
     fn short_immediate(&self, e: &Expr, s: Size) -> bool {
@@ -1330,7 +1388,7 @@ impl X86 {
         w.bytes.extend_from_slice(c.map);
         w.bytes.push(c.op + (n & 7));
         if let Some((e, size)) = imm {
-            w.value(e, size, FixKind::Abs(size))?;
+            w.value(e, size, immediate(c.w, size))?;
         }
         Ok(())
     }
@@ -1375,27 +1433,34 @@ impl X86 {
         match (dst, src) {
             (Op::Reg(r), Op::Imm(e)) => match (s, e.constant()) {
                 (8, Some(n)) if i32::try_from(n).is_ok() => w.write(wide(MAP0, 0xc7, 8), 0, dst, Some((e, 4)), &[]),
+                // An address: 4 bytes are enough in the usual model.
+                (8, None) if self.file => w.write(wide(MAP0, 0xc7, 8), 0, dst, Some((e, 4)), &[]),
                 (8, _) => self.no_modrm(wide(MAP0, 0xb8, 8), r.n, Some((e, 8)), w),
                 (1, _) => {
-                    check_immediate(e, 1)?;
+                    self.check_immediate(e, 1)?;
                     if r.class == Class::B && r.n >= 4 && r.n < 8 {
                         w.bytes.push(0x40);
                     }
                     self.no_modrm(code(MAP0, 0xb0), r.n, Some((e, 1)), w)
                 }
                 (s, _) => {
-                    check_immediate(e, s)?;
+                    self.check_immediate(e, s)?;
                     self.no_modrm(wide(MAP0, 0xb8, s), r.n, Some((e, s)), w)
                 }
             },
             (Op::Mem(_), Op::Imm(e)) => {
-                check_immediate(e, s)?;
+                self.check_immediate(e, s)?;
                 w.write(sized(MAP0, 0xc6, s), 0, dst, Some((e, s.min(4))), &[])
             }
             // The form of the accumulator and an address alone, shorter in
-            // code of 32 bits.
+            // code of 32 bits; not for what the linker may change to `lea`.
             (Op::Reg(r), Op::Mem(m)) | (Op::Mem(m), Op::Reg(r))
-                if !self.long && r.n == 0 && r.class != Class::H && m.base == Base::None && m.index.is_none() =>
+                if !self.long
+                    && r.n == 0
+                    && r.class != Class::H
+                    && m.base == Base::None
+                    && m.index.is_none()
+                    && m.disp.how != Some("GOT") =>
             {
                 w.memory_prefixes(m)?;
                 let store = is_mem(dst) as u8 * 2;
@@ -1420,19 +1485,6 @@ fn byte(e: &Expr) -> Result<&Expr> {
     }
 }
 
-/// Refuses an immediate wider than the operation, or than 4 bytes
-/// sign-extended for one of 8.
-fn check_immediate(e: &Expr, s: Size) -> Result<()> {
-    match e.constant() {
-        Some(n) if s == 8 && i32::try_from(n).is_err() || !fits(n, s) => {
-            Err(format!("the immediate {n} does not fit the operation"))
-        }
-        // The distance between two labels is a number like another.
-        None if s != 4 && e.minus.is_none() => Err("the address of a symbol as an immediate".into()),
-        _ => Ok(()),
-    }
-}
-
 /// Whether [`X86::encode`] knows a name as it is, so that its last letter is
 /// no suffix.
 fn known(name: &str, long: bool) -> bool {
@@ -1452,6 +1504,7 @@ fn known(name: &str, long: bool) -> bool {
         || MEMORY.iter().any(|p| p.0 == name)
         || STACK.iter().any(|p| p.0 == name)
         || ["set", "cmov", "j"].iter().any(|p| name.strip_prefix(p).and_then(condition).is_some())
+        || x87::known(name)
         || sse::known(name)
 }
 
@@ -1511,6 +1564,7 @@ impl X86 {
             let takes = !(PLAIN.iter().any(|p| p.0 == base) && base != "nop")
                 && !MEMORY.iter().any(|p| p.0 == base)
                 && !STACK.iter().any(|p| p.0 == base)
+                && !x87::known(base)
                 && !word.ends_with('d')
                 && (!sse::known(base) || sse::takes_suffix(base));
             if known(base, self.long) && takes && size.is_some() {
@@ -1535,6 +1589,10 @@ impl Syntax for X86 {
             let prefix = match lower.as_str() {
                 "" if text.is_empty() && !self.pending.is_empty() => {
                     return Err("a prefix without its instruction".into());
+                }
+                "" if self.file => {
+                    src.bytes(prefixes, vec![]);
+                    return Ok(());
                 }
                 "" => {
                     // For the instruction of the next statement.
@@ -1565,7 +1623,27 @@ impl Syntax for X86 {
         rest.starts_with('#') || rest.starts_with("//")
     }
 
+    fn directive(&mut self, word: &str, args: &str, src: &mut Source) -> Result<bool> {
+        match word {
+            ".code64" if self.long && args.is_empty() => {}
+            ".code32" if !self.long && args.is_empty() => {}
+            // Which processors have the instructions: all are read.
+            ".arch" => {}
+            ".att_syntax" if matches!(args, "" | "prefix") => self.intel = false,
+            ".intel_syntax" if args == "noprefix" => self.intel = true,
+            // The mark of the call through the descriptor of a variable.
+            _ => {
+                let _ = src;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn nops(&self, mut n: usize) -> Vec<u8> {
+        if self.file {
+            return self.long_nops(n);
+        }
         const NOPS: [&[u8]; 9] = [
             &[0x90],
             &[0x66, 0x90],
@@ -1596,6 +1674,76 @@ impl Syntax for X86 {
 }
 
 impl X86 {
+    /// Marks the loads of an address from the table of offsets that the
+    /// linker may replace by the address itself.
+    fn relaxed(&self, name: &str, bytes: &[u8], fixes: &mut [Fix]) {
+        const NAMES: [&str; 11] = ["mov", "test", "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "call"];
+        for f in fixes {
+            let (opcode, modrm) = match f.at.checked_sub(2) {
+                Some(at) if NAMES.contains(&name) || name == "jmp" => (bytes[at], bytes[at + 1]),
+                _ => continue,
+            };
+            let load = opcode == 0x8b || opcode == 0x85 || opcode & !0x38 == 0x03 || opcode == 0xff;
+            if !load || f.at + 4 != bytes.len() || bytes[0] == 0x66 {
+                continue;
+            }
+            f.value.how = match (f.value.how, f.kind) {
+                (Some("GOTPCREL"), FixKind::Rel32 { .. }) if modrm & 0xc7 == 5 => {
+                    let rex = f.at >= 3 && bytes[f.at - 3] & 0xf0 == 0x40;
+                    Some(if rex { "REX_GOTPCRELX" } else { "GOTPCRELX" })
+                }
+                (Some("GOT"), FixKind::Abs(4)) if !self.long => Some("GOTX"),
+                (how, _) => how,
+            };
+        }
+    }
+
+    /// What GNU as fills code with: the longest instructions that do
+    /// nothing, jumped over when they are many.
+    fn long_nops(&self, mut n: usize) -> Vec<u8> {
+        const LONG: [&[u8]; 11] = [
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x0f, 0x1f, 0x00],
+            &[0x0f, 0x1f, 0x40, 0x00],
+            &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &[0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ];
+        // `lea 0(%esi), %esi`, for the processors without the others.
+        const OLD: [&[u8]; 8] = [
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x8d, 0x76, 0x00],
+            &[0x8d, 0x74, 0x26, 0x00],
+            &[0x2e, 0x8d, 0x74, 0x26, 0x00],
+            &[0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00],
+            &[0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00],
+            &[0x2e, 0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00],
+        ];
+        let (table, jumped): (&[&[u8]], usize) = if self.long { (&LONG, 8) } else { (&OLD, 3) };
+        let mut out = vec![];
+        if n / table.len() >= jumped {
+            if n - 2 < 128 {
+                out.extend([0xeb, n as u8 - 2]);
+            } else {
+                out.push(0xe9);
+                out.extend_from_slice(&(n as u32 - 5).to_le_bytes());
+            }
+            n -= out.len();
+        }
+        while n > 0 {
+            let k = n.min(table.len());
+            out.extend_from_slice(table[k - 1]);
+            n -= k;
+        }
+        out
+    }
+
     fn one(&mut self, word: &str, operands: &str, prefixes: Vec<u8>, src: &mut Source) -> Result<()> {
         let texts = split_operands(operands);
         let (name, suffix) = self.name(word, texts.len())?;
@@ -1627,7 +1775,7 @@ impl X86 {
                 op => op,
             });
         }
-        if ops.iter().any(|o| matches!(o, Op::Label(e) if e.constant().is_some())) {
+        if !self.file && ops.iter().any(|o| matches!(o, Op::Label(e) if e.constant().is_some())) {
             return Err("a jump to an address that is a number".into());
         }
         if !self.intel {
@@ -1667,7 +1815,7 @@ impl X86 {
         if (first.contains(&0xf0) || prefixes.contains(&0xf0)) && !locks {
             return Err("lock before an instruction that writes no memory".into());
         }
-        let mut w = Writer { long: self.long, bytes: vec![], fixes: vec![], prefixes, gathers: false };
+        let mut w = Writer { long: self.long, file: self.file, bytes: vec![], fixes: vec![], prefixes, gathers: false };
         let item = self.encode(&name, suffix, &ops, &mut w)?;
         // An instruction whose bytes are written one by one: its prefixes
         // before them.
@@ -1685,6 +1833,7 @@ impl X86 {
                     f.at += all.len();
                 }
                 all.append(&mut w.bytes);
+                self.relaxed(&name, &all, &mut w.fixes);
                 src.bytes(all, w.fixes)
             }
         }

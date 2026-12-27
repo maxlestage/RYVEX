@@ -1,0 +1,18 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 30 group None
+     0 909000000000000000000000000000000000000000000000000007000000
+     0 reloc 0 a +0
+     2 reloc 4 .text#0 +1
+     6 reloc 10 .rodata.str1.1#3 +2
+     a reloc 10 .rodata.str1.1#3 +2
+     e reloc 2 away -4
+    12 reloc 10 .text#0 +18
+    16 reloc 10 .data#1 +4
+    16 reloc 0 none +0
+    16 reloc 10 a +2
+.data#1: kind 1 flags 0x3 entry 0 align 1 size 8 group None
+     0 0000000000000000
+     0 reloc 1 .text#0 +2
+.rodata.str1.1#3: kind 1 flags 0x32 entry 1 align 1 size 4 group None
+     0 61006200
+a: .text#0 0x2 size 0 binding 0 kind 0 other 0
+away: undefined 0x0 size 0 binding 1 kind 0 other 0

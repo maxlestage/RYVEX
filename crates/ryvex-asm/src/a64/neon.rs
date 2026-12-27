@@ -786,22 +786,28 @@ fn copies(name: &str, ops: &[Op]) -> Result<Option<u32>> {
         {
             0xce00_0000 | ((name == "bcax") as u32) << 21 | m << 16 | c << 10 | n << 5 | d
         }
-        ("movi" | "mvni", [Op::Vec(d, l), imm, rest @ ..]) => {
-            let u = (name == "mvni") as u32;
+        ("movi" | "mvni" | "orr" | "bic", [Op::Vec(d, l), imm @ Op::Imm(_), rest @ ..]) => {
+            let u = matches!(name, "mvni" | "bic") as u32;
+            // On the bits that are there, for the two last ones.
+            let on = matches!(name, "orr" | "bic") as u32;
             let word = |cmode: u32, op: u32, imm: u32| {
                 q(*l) | op << 29 | 0x0f00_0400 | (imm >> 5) << 16 | cmode << 12 | (imm & 31) << 5 | d
             };
             let by = match rest {
                 [] => 0,
+                // The bits that come in are ones.
+                [Op::Shift("msl", Some(n @ (8 | 16)))] if l.size == 2 && on == 0 => {
+                    return Ok(Some(word(12 | n >> 4, u, up_to(imm, 255)?)));
+                }
                 [Op::Shift("lsl", Some(n))] if n % 8 == 0 => n / 8,
                 _ => return wrong(),
             };
             match l.size {
-                0 if u == 0 && rest.is_empty() => word(14, 0, up_to(imm, 255)?),
-                1 if by < 2 => word(8 | by << 1, u, up_to(imm, 255)?),
-                2 if by < 4 => word(by << 1, u, up_to(imm, 255)?),
+                0 if u + on == 0 && rest.is_empty() => word(14, 0, up_to(imm, 255)?),
+                1 if by < 2 => word(8 | by << 1 | on, u, up_to(imm, 255)?),
+                2 if by < 4 => word(by << 1 | on, u, up_to(imm, 255)?),
                 // Each byte is 0 or 255.
-                3 if l.full && u == 0 && rest.is_empty() => word(14, 1, bytes(number(imm)? as u64)?),
+                3 if l.full && u + on == 0 && rest.is_empty() => word(14, 1, bytes(number(imm)? as u64)?),
                 _ => return wrong(),
             }
         }

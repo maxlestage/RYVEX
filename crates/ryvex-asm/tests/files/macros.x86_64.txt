@@ -1,0 +1,7 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 86 group None
+     0 4889d84889d94889d94889d64889f84d89c101020304ebfeebfeebfeebfe0908
+    20 0809080809080850534152000001110222033304000000030000000200000001
+    40 0000000000000001ff030001020311337701020406cc
+label10: .text#0 0x16 size 0 binding 0 kind 0 other 0
+label11: .text#0 0x1a size 0 binding 0 kind 0 other 0
+i: absolute 0x4 size 0 binding 0 kind 0 other 0

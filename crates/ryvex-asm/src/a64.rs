@@ -5,10 +5,11 @@
 mod half;
 mod memory;
 mod neon;
+pub mod relocations;
 mod single;
 mod system;
 
-use crate::source::{Expr, Fix, FixKind, Result, Source, Syntax, split_operands};
+use crate::source::{Expr, Fix, FixKind, Literal, Result, Source, Syntax, split_operands};
 
 /// The width of a register: a general one of 32 or 64 bits, or the part of a
 /// vector register that a scalar instruction uses.
@@ -52,6 +53,8 @@ enum Index {
     /// A register, how it is extended (the `option` of the encodings) and
     /// shifted.
     Reg(Reg, u32, Option<u32>),
+    /// `:lo12:symbol`.
+    Low(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,10 +247,10 @@ fn operand(text: &str, src: &Source) -> Result<Op> {
         return Ok(s);
     }
     let number = text.strip_prefix('#').map(str::trim);
-    if let Some(low) = number.unwrap_or(text).strip_prefix(":lo12:") {
-        return Ok(Op::Low(src.expr(low)?));
-    }
     let t = number.unwrap_or(text);
+    if t.starts_with(':') {
+        return relocations::operand(t, src);
+    }
     if t.contains('.') && t.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit()) {
         return t.parse().map(Op::Float).map_err(|_| format!("no number {t}"));
     }
@@ -258,9 +261,6 @@ fn operand(text: &str, src: &Source) -> Result<Op> {
             Ok(e) => Ok(Op::Imm(e)),
             Err(e) => Err(e),
         };
-    }
-    if t.contains(':') {
-        return Err(format!("the relocation {t} is not known"));
     }
     Ok(Op::Name(t.to_string()))
 }
@@ -282,6 +282,7 @@ fn address(text: &str, src: &Source) -> Result<Op> {
         [] => Index::Number(0),
         [n] if register(n).is_none() => match operand(n, src)? {
             Op::Imm(e) if let Some(n) = e.constant() => Index::Number(n),
+            Op::Low(e) => Index::Low(e),
             _ => return Err(format!("no address {text}")),
         },
         [r, ..] if mode == Mode::Offset && parts.len() <= 3 => {
@@ -388,7 +389,58 @@ fn to_label(word: u32, kind: FixKind, op: &Op, src: &mut Source) -> Result<()> {
     Ok(())
 }
 
-pub struct A64;
+/// The operands with the names of `.req` replaced; nothing when there are
+/// none.
+fn renamed(text: &str, src: &Source) -> Option<String> {
+    let names = &src.names.as_ref()?.registers;
+    if names.is_empty() {
+        return None;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let end = rest.find(|next| word(next) != word(c)).unwrap_or(rest.len());
+        let (piece, after) = rest.split_at(end);
+        // What follows a point is a part of a name or the lanes of a vector.
+        let whole = word(c) && !out.ends_with('.');
+        out.push_str(names.get(piece).filter(|_| whole).map_or(piece, String::as_str));
+        rest = after;
+    }
+    Some(out)
+}
+
+/// `ldr x0, =value`: a load of the value from where the file has it.
+fn literal(name: &str, register: &str, value: &str, src: &mut Source) -> Result<()> {
+    let r = self::register(register).filter(|r| !r.sp).ok_or("a register is wanted")?;
+    let (word, size): (u32, u8) = match (name, r.width) {
+        ("ldr", Width::W) => (0x1800_0000, 4),
+        ("ldr", Width::X) => (0x5800_0000, 8),
+        ("ldr", Width::S) => (0x1c00_0000, 4),
+        ("ldr", Width::D) => (0x5c00_0000, 8),
+        ("ldrsw", Width::X) => (0x9800_0000, 4),
+        _ => return wrong(),
+    };
+    let value = src.expr(value)?;
+    let names = src.names.as_mut().expect("those of a file");
+    let label = match names.literals.iter().find(|l| l.size == size && l.value == value) {
+        Some(known) => known.label.clone(),
+        None => {
+            names.literals_seen += 1;
+            let label = format!(".#p{}", names.literals_seen);
+            names.literals.push(Literal { label: label.clone(), size, value });
+            label
+        }
+    };
+    let value = Expr { plus: Some(label), ..Expr::default() };
+    src.bytes((word | r.n).to_le_bytes().to_vec(), vec![Fix { at: 0, kind: FixKind::Literal, value }]);
+    Ok(())
+}
+
+pub struct A64 {
+    /// A whole file is read, not a statement in a function.
+    pub file: bool,
+}
 
 impl Syntax for A64 {
     fn instruction(&mut self, text: &str, src: &mut Source) -> Result<()> {
@@ -397,7 +449,25 @@ impl Syntax for A64 {
         }
         let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let name = word.to_ascii_lowercase();
-        let ops = split_operands(rest).into_iter().map(|o| operand(o, src)).collect::<Result<Vec<_>>>()?;
+        let rest = self.file.then(|| renamed(rest, src)).flatten();
+        let rest = rest.as_deref().unwrap_or(text[word.len()..].trim_start());
+        let texts = split_operands(rest);
+        if self.file {
+            if let Some(register) = rest.strip_prefix(".req").filter(|r| r.starts_with(char::is_whitespace)) {
+                let names = src.names.as_mut().expect("those of a file");
+                names.registers.insert(word.to_string(), register.trim().to_string());
+                return Ok(());
+            }
+            if let ("ldr" | "ldrsw", [register, value]) = (name.as_str(), &texts[..])
+                && let Some(value) = value.strip_prefix('=')
+            {
+                return literal(&name, register, value, src);
+            }
+        }
+        let ops = texts.into_iter().map(|o| operand(o, src)).collect::<Result<Vec<_>>>()?;
+        if relocations::encode(&name, &ops, src)? {
+            return Ok(());
+        }
         if let Some(cc) =
             name.strip_prefix("b.").or(name.strip_prefix('b').filter(|c| c.len() == 2)).and_then(condition)
         {
@@ -405,8 +475,8 @@ impl Syntax for A64 {
             return to_label(0x5400_0000 | cc, FixKind::Branch19, to, src);
         }
         match (name.as_str(), &ops[..]) {
-            ("b", [to]) => return to_label(0x1400_0000, FixKind::Branch26, to, src),
-            ("bl", [to]) => return to_label(0x9400_0000, FixKind::Branch26, to, src),
+            ("b", [to]) => return to_label(0x1400_0000, FixKind::Branch26 { call: false }, to, src),
+            ("bl", [to]) => return to_label(0x9400_0000, FixKind::Branch26 { call: true }, to, src),
             ("cbz" | "cbnz", [r, to]) => {
                 let (n, sf) = general(r)?;
                 let word = 0x3400_0000 | sf << 31 | ((name == "cbnz") as u32) << 24 | n;
@@ -435,15 +505,7 @@ impl Syntax for A64 {
                 if r.sp {
                     return wrong();
                 }
-                return to_label(word | r.n, FixKind::Branch19, to, src);
-            }
-            ("add", [Op::Reg(d), Op::Reg(n), Op::Low(e)]) if d.width == Width::X && n.width == Width::X => {
-                if zero(d) || zero(n) {
-                    return wrong();
-                }
-                let word: u32 = 0x9100_0000 | n.n << 5 | d.n;
-                src.bytes(word.to_le_bytes().to_vec(), vec![Fix { at: 0, kind: FixKind::AddLo12, value: e.clone() }]);
-                return Ok(());
+                return to_label(word | r.n, FixKind::Literal, to, src);
             }
             _ => {}
         }
@@ -455,6 +517,30 @@ impl Syntax for A64 {
             }
         }
         Err(format!("the instruction {word} is not known to the assembler of RYVEX"))
+    }
+
+    fn directive(&mut self, word: &str, args: &str, src: &mut Source) -> Result<bool> {
+        match word {
+            // Which processors have the instructions: all are read.
+            ".arch" | ".cpu" | ".arch_extension" => {}
+            ".unreq" => {
+                src.names.as_mut().and_then(|n| n.registers.remove(args)).ok_or("no .req gave this name")?;
+            }
+            // The mark of the call through the descriptor of a variable,
+            // which comes next.
+            ".tlsdesccall" => {
+                let value = Expr { how: Some("tlsdesccall"), ..src.expr(args)? };
+                src.bytes(vec![], vec![Fix { at: 0, kind: FixKind::Abs(0), value }]);
+            }
+            ".inst" => {
+                for o in split_operands(args) {
+                    let word = u32::try_from(src.number(o)?).map_err(|_| "an instruction has 32 bits")?;
+                    src.bytes(word.to_le_bytes().to_vec(), vec![]);
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn comment(&self, rest: &str, start: bool) -> bool {

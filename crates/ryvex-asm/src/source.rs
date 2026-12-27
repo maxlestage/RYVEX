@@ -4,6 +4,7 @@
 
 use crate::Code;
 use ryvex_codegen::{CodeReloc, RelocKind};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// An error, with the statement it is about.
@@ -15,6 +16,21 @@ pub struct Expr {
     pub number: i64,
     pub plus: Option<String>,
     pub minus: Option<String>,
+    /// What stands for the symbol added, when it is not its address: the
+    /// `GOTPCREL` of `x@GOTPCREL`, the `lo12` of `:lo12:x`.
+    pub how: Option<&'static str>,
+}
+
+/// An expression as it is written, computed once the places of the labels
+/// are known.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tree {
+    Number(i64),
+    /// A symbol, and what stands for it (see [`Expr::how`]).
+    Symbol(String, Option<&'static str>),
+    /// `-`, `~` or `!` before a value.
+    Unary(char, Box<Tree>),
+    Binary(&'static str, Box<Tree>, Box<Tree>),
 }
 
 impl Expr {
@@ -39,17 +55,26 @@ pub enum FixKind {
     /// x86: 1 byte, the same, at the end of the instruction.
     Rel8,
     /// AArch64: the distance in words, in 26 bits at bit 0 (`b`, `bl`).
-    Branch26,
+    Branch26 { call: bool },
     /// In 19 bits at bit 5 (`b.eq`, `cbz`, `ldr` of a literal).
     Branch19,
     /// In 14 bits at bit 5 (`tbz`).
     Branch14,
+    /// The distance of what `ldr` reads, as that of `Branch19`.
+    Literal,
     /// AArch64 `adr`: the distance in bytes.
     Adr,
     /// AArch64 `adrp`: the distance in pages.
     AdrPage,
     /// AArch64 `add`: the low 12 bits of an address.
     AddLo12,
+    /// x86-64: 4 bytes the processor extends to 8 with their sign.
+    Signed32,
+    /// AArch64 `ldr`, `str`: the low 12 bits of an address, counted in
+    /// accesses of 1 << n bytes.
+    LoadLo12(u8),
+    /// AArch64 `movz`, `movk`, `movn`: 16 bits at bit 5.
+    Move16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,12 +97,67 @@ pub enum Item {
         to: Expr,
     },
     Label(String),
-    /// Bytes up to a multiple of `to`, unless they are more than `max`.
+    /// Bytes up to a multiple of `to`, unless they are more than `max`: the
+    /// pattern `fill`, or what does nothing there, the first of its bytes
+    /// `apart` from the others where a prefix may be before it.
     Align {
         to: u32,
-        fill: Option<u8>,
+        fill: Option<Vec<u8>>,
         max: u32,
+        apart: bool,
     },
+    /// `count` times a pattern, once the count is known.
+    Space {
+        count: Tree,
+        fill: Vec<u8>,
+    },
+    /// Bytes up to the place `to` of the section.
+    Org {
+        to: Tree,
+        fill: u8,
+    },
+    /// A number of LEB128, as short as it can be.
+    Leb {
+        value: Tree,
+        signed: bool,
+    },
+}
+
+/// Where a label is among the pieces whose sizes are known: labels of the
+/// same run are at a distance known as they are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub run: u32,
+    pub offset: i64,
+}
+
+/// What a file of assembly knows of its symbols while it is read, that a
+/// statement in a function does not have.
+#[derive(Default)]
+pub struct Names {
+    /// The symbols that are numbers, by `.set`.
+    pub numbers: HashMap<String, i64>,
+    pub places: HashMap<String, Place>,
+    /// The names `.req` gives to registers.
+    pub registers: HashMap<String, String>,
+    /// The numbers and addresses that `ldr x0, =value` reads, not written
+    /// yet in this section.
+    pub literals: Vec<Literal>,
+    /// How many of them the file had.
+    pub literals_seen: u32,
+    /// Where the statement being read starts, and its number, which names
+    /// that place where the text has a `.`.
+    pub here: Place,
+    pub statement: u32,
+    pub dot: Cell<bool>,
+}
+
+/// What `ldr x0, =value` reads: its label and its bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Literal {
+    pub label: String,
+    pub size: u8,
+    pub value: Expr,
 }
 
 /// What an architecture gives to [`assemble`].
@@ -93,6 +173,11 @@ pub trait Syntax {
     fn word(&self) -> u8;
     /// Whether `.align n` counts in powers of two.
     fn align_is_power(&self) -> bool;
+    /// Does a directive of a file that only this machine has; false for one
+    /// it does not know.
+    fn directive(&mut self, _word: &str, _args: &str, _src: &mut Source) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// The text being read.
@@ -103,9 +188,41 @@ pub struct Source {
     numbered: HashMap<u32, u32>,
     /// The symbols the text makes visible to other modules.
     pub global: Vec<String>,
+    /// Those of a whole file, not of a statement in a function.
+    pub names: Option<Names>,
 }
 
+/// What `@` asks for after a symbol of x86, as [`Expr::how`] has it.
+const AFTER_AT: [&str; 21] = [
+    "PLT",
+    "GOTPCREL",
+    "GOT",
+    "GOTOFF",
+    "GOTTPOFF",
+    "TPOFF",
+    "DTPOFF",
+    "TLSGD",
+    "TLSLD",
+    "TLSLDM",
+    "TLSDESC",
+    "TLSCALL",
+    "NTPOFF",
+    "INDNTPOFF",
+    "GOTNTPOFF",
+    "LDO",
+    "SIZE",
+    "PLTOFF",
+    "GOTPLT",
+    "TPOFF32",
+    "DTPOFF32",
+];
+
 impl Source {
+    /// The empty text of a file.
+    pub fn of_file() -> Source {
+        Source { names: Some(Names::default()), ..Source::default() }
+    }
+
     pub fn bytes(&mut self, bytes: Vec<u8>, fixes: Vec<Fix>) {
         self.items.push(Item::Bytes(bytes, fixes));
     }
@@ -126,10 +243,16 @@ impl Source {
         Ok(name.to_string())
     }
 
-    /// Reads an expression: numbers, symbols, `+ - * / % << >> & | ^ ~` and
-    /// parentheses, of which at most one symbol is added and one taken
-    /// away.
-    pub fn expr(&self, text: &str) -> Result<Expr> {
+    /// The next label `n:`, as the items have it.
+    pub fn define_number(&mut self, n: u32) -> String {
+        let k = self.numbered.entry(n).or_insert(0);
+        *k += 1;
+        format!("{n}#{k}")
+    }
+
+    /// Reads an expression: numbers, symbols, the operators of GNU as and
+    /// parentheses.
+    pub fn tree(&self, text: &str) -> Result<Tree> {
         let mut p = ExprParser { src: self, text: text.as_bytes(), pos: 0 };
         let e = p.sum(0)?;
         p.space();
@@ -137,6 +260,52 @@ impl Source {
             return Err(format!("cannot read {:?}", text.trim()));
         }
         Ok(e)
+    }
+
+    /// Reads an expression that adds at most one symbol and takes away at
+    /// most one.
+    pub fn expr(&self, text: &str) -> Result<Expr> {
+        self.linear(&self.tree(text)?)
+    }
+
+    /// The distance from `b` to `a`, when nothing whose size may change is
+    /// between them.
+    fn distance(&self, a: &str, b: &str) -> Option<i64> {
+        let names = self.names.as_ref()?;
+        let place = |n: &str| if n.starts_with(".#") { Some(names.here) } else { names.places.get(n).copied() };
+        let (a, b) = (place(a)?, place(b)?);
+        (a.run == b.run).then_some(a.offset - b.offset)
+    }
+
+    /// The sum an expression comes to with what is known as it is read.
+    pub fn linear(&self, tree: &Tree) -> Result<Expr> {
+        Ok(match tree {
+            Tree::Number(n) => Expr::number(*n),
+            Tree::Symbol(name, how) => Expr { plus: Some(name.clone()), how: *how, ..Expr::default() },
+            Tree::Unary('-', a) => combine("-", Expr::default(), self.linear(a)?)?,
+            Tree::Unary(op, a) => match (self.linear(a)?.constant(), op) {
+                (Some(n), '~') => Expr::number(!n),
+                (Some(n), _) => Expr::number(i64::from(n == 0)),
+                _ => return Err(format!("{op} of an address")),
+            },
+            Tree::Binary(op, a, b) => {
+                let (mut a, mut b) = (self.linear(a)?, self.linear(b)?);
+                // Two labels at a known distance are a number.
+                if matches!(*op, "+" | "-") && a.how.is_none() && b.how.is_none() {
+                    let (plus, minus) =
+                        if *op == "+" { (&mut b.plus, &mut b.minus) } else { (&mut b.minus, &mut b.plus) };
+                    for (x, y) in [(&mut a.plus, minus), (plus, &mut a.minus)] {
+                        if let (Some(p), Some(m)) = (&x, &y)
+                            && let Some(d) = self.distance(p, m)
+                        {
+                            a.number = a.number.wrapping_add(d);
+                            (*x, *y) = (None, None);
+                        }
+                    }
+                }
+                combine(op, a, b)?
+            }
+        })
     }
 
     /// As [`Source::expr`], a number alone.
@@ -173,12 +342,33 @@ impl ExprParser<'_> {
     fn operator(&mut self) -> Option<(&'static str, u8)> {
         self.peek()?;
         let rest = &self.text[self.pos..];
-        [("<<", 3), (">>", 3), ("*", 3), ("/", 3), ("%", 3), ("|", 2), ("&", 2), ("^", 2), ("+", 1), ("-", 1)]
-            .into_iter()
-            .find(|(op, _)| rest.starts_with(op.as_bytes()))
+        const OPERATORS: [(&str, u8); 21] = [
+            ("<<", 6),
+            (">>", 6),
+            ("||", 1),
+            ("&&", 2),
+            ("==", 3),
+            ("!=", 3),
+            ("<>", 3),
+            ("<=", 3),
+            (">=", 3),
+            ("<", 3),
+            (">", 3),
+            ("*", 6),
+            ("/", 6),
+            ("%", 6),
+            ("|", 5),
+            ("&", 5),
+            ("^", 5),
+            ("!", 5),
+            ("+", 4),
+            ("-", 4),
+            ("", 0),
+        ];
+        OPERATORS.into_iter().find(|(op, _)| rest.starts_with(op.as_bytes())).filter(|o| o.1 > 0)
     }
 
-    fn sum(&mut self, level: u8) -> Result<Expr> {
+    fn sum(&mut self, level: u8) -> Result<Tree> {
         let mut a = self.unary()?;
         while let Some((op, prec)) = self.operator() {
             if prec <= level {
@@ -186,67 +376,89 @@ impl ExprParser<'_> {
             }
             self.pos += op.len();
             let b = self.sum(prec)?;
-            a = combine(op, a, b)?;
+            a = Tree::Binary(op, Box::new(a), Box::new(b));
         }
         Ok(a)
     }
 
-    fn unary(&mut self) -> Result<Expr> {
-        let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$' | b'@');
+    fn unary(&mut self) -> Result<Tree> {
+        let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$' | b'@') || !c.is_ascii();
         match self.peek() {
-            Some(b'-') => {
+            Some(c @ (b'-' | b'~' | b'!')) => {
                 self.pos += 1;
-                let e = self.unary()?;
-                combine("-", Expr::default(), e)
+                Ok(Tree::Unary(char::from(c), Box::new(self.unary()?)))
             }
             Some(b'+') => {
                 self.pos += 1;
                 self.unary()
             }
-            Some(b'~') => {
-                self.pos += 1;
-                let e = self.unary()?;
-                e.constant().map(|n| Expr::number(!n)).ok_or_else(|| "~ of an address".into())
-            }
-            Some(b'(') => {
+            Some(open @ (b'(' | b'[')) => {
                 self.pos += 1;
                 let e = self.sum(0)?;
-                if self.peek() != Some(b')') {
+                if self.peek() != Some(if open == b'(' { b')' } else { b']' }) {
                     return Err("a parenthesis is not closed".into());
                 }
                 self.pos += 1;
                 Ok(e)
             }
             Some(b'\'') => {
-                let c = self.text.get(self.pos + 1).copied().ok_or("a character is missing")?;
+                let mut c = self.text.get(self.pos + 1).copied().ok_or("a character is missing")?;
                 self.pos += 2;
+                if c == b'\\' {
+                    let e = self.text.get(self.pos).copied().ok_or("a character is missing")?;
+                    self.pos += 1;
+                    c = match e {
+                        b'n' => b'\n',
+                        b't' => b'\t',
+                        b'r' => b'\r',
+                        b'b' => 8,
+                        b'f' => 12,
+                        b'\\' | b'\'' | b'"' => e,
+                        _ => return Err("an escaped character that is not known".into()),
+                    };
+                }
                 if self.text.get(self.pos) == Some(&b'\'') {
                     self.pos += 1;
                 }
-                if c == b'\\' { Err("an escaped character".into()) } else { Ok(Expr::number(c as i64)) }
+                Ok(Tree::Number(c.into()))
             }
             Some(c) if word(c) => {
                 let from = self.pos;
                 while self.text.get(self.pos).is_some_and(|&c| word(c)) {
                     self.pos += 1;
                 }
-                let w = std::str::from_utf8(&self.text[from..self.pos]).expect("ASCII");
+                let w = std::str::from_utf8(&self.text[from..self.pos]).expect("cut at an ASCII byte");
                 if c.is_ascii_digit()
                     && let Some(n) = number(w)
                 {
-                    return Ok(Expr::number(n));
+                    return Ok(Tree::Number(n));
                 }
-                if w.contains('@') {
-                    return Err(format!("the relocation of {w} is not known"));
-                }
+                let names = self.src.names.as_ref();
+                let (w, how) = match (w.split_once('@'), names) {
+                    (None, _) => (w, None),
+                    (Some((w, how)), Some(_)) if let Some(how) = after_at(how) => (w, Some(how)),
+                    _ => return Err(format!("the relocation of {w} is not known")),
+                };
                 if w == "." || w == "$" {
-                    return Err("the address of the instruction itself is not known here".into());
+                    let Some(names) = names.filter(|_| how.is_none() && w == ".") else {
+                        return Err("the address of the instruction itself is not known here".into());
+                    };
+                    names.dot.set(true);
+                    return Ok(Tree::Symbol(format!(".#{}", names.statement), None));
                 }
-                Ok(Expr { plus: Some(self.src.label(w)?), ..Expr::default() })
+                if let Some(n) = names.filter(|_| how.is_none()).and_then(|n| n.numbers.get(w)) {
+                    return Ok(Tree::Number(*n));
+                }
+                Ok(Tree::Symbol(self.src.label(w)?, how))
             }
             _ => Err(format!("cannot read {:?}", String::from_utf8_lossy(self.text).trim())),
         }
     }
+}
+
+/// The name of [`AFTER_AT`] that is `how` in any case.
+fn after_at(how: &str) -> Option<&'static str> {
+    AFTER_AT.into_iter().find(|h| h.eq_ignore_ascii_case(how))
 }
 
 /// A number: decimal, `0x`, `0b`, octal after a `0`; up to 64 bits, signed
@@ -276,29 +488,51 @@ fn combine(op: &str, a: Expr, b: Expr) -> Result<Expr> {
                 (x, y) => Ok(x.or(y)),
             };
             let number = if op == "+" { a.number.wrapping_add(b.number) } else { a.number.wrapping_sub(b.number) };
+            // `x@GOT` is added alone.
+            if a.how.is_some() && b.how.is_some() || op == "-" && b.how.is_some() {
+                return several();
+            }
+            let how = a.how.or(b.how);
             let (plus, minus) = (one(a.plus, plus)?, one(a.minus, minus)?);
-            if plus.is_some() && plus == minus {
+            if plus.is_some() && plus == minus && how.is_none() {
                 return Ok(Expr::number(number));
             }
-            Ok(Expr { number, plus, minus })
+            Ok(Expr { number, plus, minus, how })
         }
         _ => {
             let (Some(x), Some(y)) = (a.constant(), b.constant()) else { return several() };
-            let n = match op {
-                "*" => x.wrapping_mul(y),
-                "/" | "%" if y == 0 => return Err("a division by zero".into()),
-                "/" => x.wrapping_div(y),
-                "%" => x.wrapping_rem(y),
-                "<<" if (0..64).contains(&y) => x << y,
-                ">>" if (0..64).contains(&y) => ((x as u64) >> y) as i64,
-                "<<" | ">>" => 0,
-                "|" => x | y,
-                "&" => x & y,
-                _ => x ^ y,
-            };
-            Ok(Expr::number(n))
+            Ok(Expr::number(compute(op, x, y)?))
         }
     }
+}
+
+/// The value of an operator between two numbers, as GNU as has it: what is
+/// true is -1, but for `&&` and `||`, which give 1.
+pub fn compute(op: &str, x: i64, y: i64) -> Result<i64> {
+    let truth = |b: bool| -i64::from(b);
+    Ok(match op {
+        "+" => x.wrapping_add(y),
+        "-" => x.wrapping_sub(y),
+        "*" => x.wrapping_mul(y),
+        "/" | "%" if y == 0 => return Err("a division by zero".into()),
+        "/" => x.wrapping_div(y),
+        "%" => x.wrapping_rem(y),
+        "<<" if (0..64).contains(&y) => x << y,
+        ">>" if (0..64).contains(&y) => ((x as u64) >> y) as i64,
+        "<<" | ">>" => 0,
+        "|" => x | y,
+        "&" => x & y,
+        "^" => x ^ y,
+        "!" => x | !y,
+        "==" => truth(x == y),
+        "!=" | "<>" => truth(x != y),
+        "<" => truth(x < y),
+        ">" => truth(x > y),
+        "<=" => truth(x <= y),
+        ">=" => truth(x >= y),
+        "&&" => i64::from(x != 0 && y != 0),
+        _ => i64::from(x != 0 || y != 0),
+    })
 }
 
 /// Cuts the operands of an instruction at the commas outside parentheses,
@@ -306,9 +540,21 @@ fn combine(op: &str, a: Expr, b: Expr) -> Result<Expr> {
 pub fn split_operands(text: &str) -> Vec<&str> {
     let mut out = vec![];
     let (mut depth, mut from, mut quoted) = (0i32, 0, false);
-    for (i, c) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match c {
             '"' => quoted = !quoted,
+            // What an escape or a character is does not count.
+            '\\' if quoted => {
+                chars.next();
+            }
+            '\'' if !quoted => {
+                if chars.next().is_some_and(|e| e.1 == '\\') {
+                    chars.next();
+                }
+                // The quote after a character may be left out.
+                chars.next_if(|e| e.1 == '\'');
+            }
             _ if quoted => {}
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
@@ -326,46 +572,83 @@ pub fn split_operands(text: &str) -> Vec<&str> {
     out
 }
 
+/// A statement of a text, and the line it starts at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Statement {
+    pub text: String,
+    pub line: u32,
+}
+
 /// The statements of a text, comments left out: cut at the ends of lines
-/// and at `;`.
-fn statements(text: &str, syntax: &dyn Syntax) -> Result<Vec<String>> {
+/// and at `;`. With `markers`, what a preprocessor says of the place of a
+/// line (`# 12 "file"`) is a statement too.
+pub fn statements(text: &str, syntax: &dyn Syntax, markers: bool) -> Result<Vec<Statement>> {
     let mut out = vec![];
-    let mut now = String::new();
+    let mut now = Statement { text: String::new(), line: 1 };
     let mut rest = text;
+    let mut line = 1;
     let (mut quoted, mut line_start) = (false, true);
     while let Some(c) = rest.chars().next() {
         if quoted {
-            now.push(c);
+            now.text.push(c);
             rest = &rest[c.len_utf8()..];
+            line += u32::from(c == '\n');
             if c == '\\' {
                 if let Some(e) = rest.chars().next() {
-                    now.push(e);
+                    now.text.push(e);
                     rest = &rest[e.len_utf8()..];
+                    line += u32::from(e == '\n');
                 }
             } else if c == '"' {
                 quoted = false;
             }
             continue;
         }
+        let empty = now.text.trim_start().is_empty();
+        if empty {
+            now.line = line;
+        }
         if let Some(after) = rest.strip_prefix("/*") {
             let end = after.find("*/").ok_or("a comment is not closed")?;
-            now.push(' ');
+            now.text.push(' ');
+            line += after[..end].matches('\n').count() as u32;
             rest = &after[end + 2..];
             continue;
         }
-        if syntax.comment(rest, line_start && now.trim().is_empty()) {
-            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        if syntax.comment(rest, line_start && empty) {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            if markers && line_start && empty && is_marker(&rest[..end]) {
+                now.text = rest[..end].to_string();
+            }
+            rest = &rest[end..];
             continue;
         }
         rest = &rest[c.len_utf8()..];
         match c {
             '\n' | ';' => {
-                out.push(std::mem::take(&mut now));
+                out.push(std::mem::replace(&mut now, Statement { text: String::new(), line }));
                 line_start = c == '\n';
+                line += u32::from(line_start);
+            }
+            // A character, which may be a quote or a mark of a comment.
+            '\'' => {
+                now.text.push(c);
+                let mut left = if rest.starts_with('\\') { 2 } else { 1 };
+                while left > 0
+                    && let Some(e) = rest.chars().next().filter(|e| *e != '\n')
+                {
+                    now.text.push(e);
+                    rest = &rest[e.len_utf8()..];
+                    left -= 1;
+                }
+                if let Some(after) = rest.strip_prefix('\'') {
+                    now.text.push('\'');
+                    rest = after;
+                }
             }
             _ => {
                 quoted = c == '"';
-                now.push(c);
+                now.text.push(c);
             }
         }
     }
@@ -373,22 +656,31 @@ fn statements(text: &str, syntax: &dyn Syntax) -> Result<Vec<String>> {
         return Err("a string is not closed".into());
     }
     out.push(now);
-    Ok(out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+    out.retain_mut(|s| {
+        if s.text.trim().len() != s.text.len() {
+            s.text = s.text.trim().to_string();
+        }
+        !s.text.is_empty()
+    });
+    Ok(out)
+}
+
+/// `# 12 "file"`, what a preprocessor writes.
+fn is_marker(line: &str) -> bool {
+    let rest = line[1..].trim_start();
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    line.starts_with('#') && digits > 0 && rest[digits..].trim_start().starts_with('"')
 }
 
 /// Reads a text into its items.
 pub fn read(text: &str, syntax: &mut dyn Syntax) -> Result<Source> {
     let mut src = Source::default();
-    for statement in statements(text, syntax)? {
+    for Statement { text: statement, .. } in statements(text, syntax, false)? {
         let at = |e: String| format!("{statement:?}: {e}");
         let mut rest = &statement[..];
         while let Some((name, after)) = label_of(rest) {
             let name = match name.parse::<u32>() {
-                Ok(n) => {
-                    let k = src.numbered.entry(n).or_insert(0);
-                    *k += 1;
-                    format!("{n}#{k}")
-                }
+                Ok(n) => src.define_number(n),
                 Err(_) => name.to_string(),
             };
             if src.items.iter().any(|i| matches!(i, Item::Label(l) if *l == name)) {
@@ -411,21 +703,32 @@ pub fn read(text: &str, syntax: &mut dyn Syntax) -> Result<Source> {
 }
 
 /// The label a statement begins with, and what follows its colon.
-fn label_of(text: &str) -> Option<(&str, &str)> {
-    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')))?;
+pub fn label_of(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$') || !c.is_ascii()))?;
     let after = text[end..].trim_start().strip_prefix(':')?;
     (end > 0 && !after.starts_with(':')).then_some((&text[..end], after))
+}
+
+/// The bytes of each number of a directive of data.
+pub fn data_size(word: &str, syntax: &dyn Syntax) -> Option<u8> {
+    Some(match word {
+        ".byte" => 1,
+        ".short" | ".hword" | ".2byte" | ".value" => 2,
+        ".word" => syntax.word(),
+        ".long" | ".int" | ".4byte" => 4,
+        ".inst" if syntax.word() == 4 => 4,
+        ".quad" | ".8byte" | ".xword" | ".dword" => 8,
+        _ => return None,
+    })
 }
 
 fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
     let (word, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let operands = split_operands(args);
-    let size = match word {
-        ".byte" => 1,
-        ".short" | ".hword" | ".2byte" | ".value" => 2,
-        ".word" => syntax.word(),
-        ".long" | ".int" | ".4byte" | ".inst" => 4,
-        ".quad" | ".8byte" | ".xword" | ".dword" => 8,
+    if let Some(size) = data_size(word, syntax) {
+        return data(&operands, size, src);
+    }
+    match word {
         ".p2align" | ".balign" | ".align" => {
             let n = operands.first().map_or(Ok(0), |n| src.number(n))?;
             let power = word == ".p2align" || word == ".align" && syntax.align_is_power();
@@ -440,13 +743,13 @@ fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
                 return Err("an alignment that is not a power of two up to 65536".into());
             }
             let fill = match operands.get(1).filter(|o| !o.is_empty()) {
-                Some(f) => Some(src.number(f)? as u8),
+                Some(f) => Some(vec![src.number(f)? as u8]),
                 None => None,
             };
             let max = operands.get(2).map_or(Ok(i64::from(u32::MAX)), |m| src.number(m))?;
             let max = u32::try_from(max).map_err(|_| "a bad number of bytes")?;
-            src.items.push(Item::Align { to: to as u32, fill, max });
-            return Ok(());
+            src.items.push(Item::Align { to: to as u32, fill, max, apart: false });
+            Ok(())
         }
         ".ascii" | ".asciz" | ".string" => {
             for o in &operands {
@@ -456,7 +759,7 @@ fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
                 }
                 src.bytes(bytes, vec![]);
             }
-            return Ok(());
+            Ok(())
         }
         ".skip" | ".space" | ".zero" => {
             let n = operands.first().map_or(Ok(0), |n| src.number(n))?;
@@ -465,17 +768,21 @@ fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
                 return Err("too many bytes".into());
             }
             src.bytes(vec![fill as u8; n as usize], vec![]);
-            return Ok(());
+            Ok(())
         }
         ".globl" | ".global" => {
             src.global.extend(operands.iter().map(|o| o.to_string()));
-            return Ok(());
+            Ok(())
         }
         // They say something to a debugger or to the linker of a function
         // that is one all the same.
-        ".text" if args.is_empty() => return Ok(()),
-        _ => return Err(format!("the directive {word} is not supported in inline assembly")),
-    };
+        ".text" if args.is_empty() => Ok(()),
+        _ => Err(format!("the directive {word} is not supported in inline assembly")),
+    }
+}
+
+/// Numbers of `size` bytes, one after the other.
+pub fn data(operands: &[&str], size: u8, src: &mut Source) -> Result<()> {
     if operands.is_empty() {
         return Err("a value is missing".into());
     }
@@ -498,7 +805,7 @@ fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
 }
 
 /// The bytes of a string of a directive.
-fn string(text: &str) -> Result<Vec<u8>> {
+pub fn string(text: &str) -> Result<Vec<u8>> {
     let inner = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).ok_or("a string is missing")?;
     let mut out = vec![];
     let mut bytes = inner.bytes().peekable();
@@ -511,6 +818,16 @@ fn string(text: &str) -> Result<Vec<u8>> {
             Some(b'n') => out.push(b'\n'),
             Some(b't') => out.push(b'\t'),
             Some(b'r') => out.push(b'\r'),
+            Some(b'b') => out.push(8),
+            Some(b'f') => out.push(12),
+            Some(b'x' | b'X') => {
+                let mut n = None;
+                while let Some(d) = bytes.peek().and_then(|d| char::from(*d).to_digit(16)) {
+                    bytes.next();
+                    n = Some(n.unwrap_or(0) * 16 % 256 + d);
+                }
+                out.push(n.ok_or("\\x without a digit")? as u8);
+            }
             Some(c @ (b'\\' | b'"')) => out.push(c),
             Some(c @ b'0'..=b'7') => {
                 let mut n = u32::from(c - b'0');
@@ -552,6 +869,7 @@ pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
                     let pad = at.next_multiple_of(*to) - at;
                     at += if pad > *max { 0 } else { pad };
                 }
+                Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } => unreachable!("of a file alone"),
             }
         }
         // A jump that does not reach is made long, and all is laid out
@@ -611,15 +929,16 @@ fn finish(
                     code.labels.push((name.clone(), place - base));
                 }
             }
-            Item::Align { to, fill, max } => {
+            Item::Align { to, fill, max, .. } => {
                 let pad = place.next_multiple_of(*to) - place;
                 if pad <= *max {
                     match fill {
-                        Some(x) => code.bytes.extend(std::iter::repeat_n(*x, pad as usize)),
+                        Some(x) => code.bytes.extend(x.iter().cycle().take(pad as usize)),
                         None => code.bytes.extend(syntax.nops(pad as usize)),
                     }
                 }
             }
+            Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } => unreachable!("of a file alone"),
         }
     }
     Ok(code)
@@ -644,56 +963,8 @@ fn resolve(code: &mut Code, at: usize, fix: &Fix, base: u32, labels: &HashMap<&s
         (Ok(None), Ok(None)) if matches!(fix.kind, FixKind::Abs(_)) => Some(fix.value.number),
         _ => None,
     };
-    let word = |code: &Code| u32::from_le_bytes(code.bytes[at..at + 4].try_into().expect("4 bytes"));
-    let put = |code: &mut Code, w: u32| code.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
-    // A distance in words, in `bits` bits.
-    let words = |distance: i64, bits: u32| -> Result<u32> {
-        let w = distance >> 2;
-        if distance & 3 != 0 || w < -(1 << (bits - 1)) || w >= 1 << (bits - 1) {
-            return Err("a label too far away".into());
-        }
-        Ok(w as u32 & ((1 << bits) - 1))
-    };
     if let Some(value) = known {
-        match fix.kind {
-            FixKind::Abs(n) => {
-                let n = n as usize;
-                if n < 8 && (value >> (8 * n) != 0 && value >> (8 * n - 1) != -1) {
-                    return Err(format!("a value that does not fit {n} bytes"));
-                }
-                code.bytes[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
-            }
-            FixKind::Rel32 { after, .. } => {
-                let d = i32::try_from(value - (here + 4 + i64::from(after))).map_err(|_| "a label too far away")?;
-                code.bytes[at..at + 4].copy_from_slice(&d.to_le_bytes());
-            }
-            FixKind::Rel8 => {
-                code.bytes[at] = i8::try_from(value - (here + 1)).map_err(|_| "a label too far away")? as u8;
-            }
-            FixKind::Branch26 => {
-                let w = word(code) | words(value - here, 26)?;
-                put(code, w);
-            }
-            FixKind::Branch19 => {
-                let w = word(code) | words(value - here, 19)? << 5;
-                put(code, w);
-            }
-            FixKind::Branch14 => {
-                let w = word(code) | words(value - here, 14)? << 5;
-                put(code, w);
-            }
-            FixKind::Adr => {
-                let d = value - here;
-                if !(-(1 << 20)..1 << 20).contains(&d) {
-                    return Err("a label too far away".into());
-                }
-                let d = d as u32;
-                let w = word(code) | (d & 3) << 29 | (d >> 2 & 0x7ffff) << 5;
-                put(code, w);
-            }
-            FixKind::AdrPage | FixKind::AddLo12 => return Err("the page of a label is not known here".into()),
-        }
-        return Ok(());
+        return write_known(&mut code.bytes, at, fix.kind, value, here);
     }
     // A symbol of the module or of another.
     let (Some(symbol), None) = (&fix.value.plus, &fix.value.minus) else {
@@ -707,7 +978,7 @@ fn resolve(code: &mut Code, at: usize, fix: &Fix, base: u32, labels: &HashMap<&s
         FixKind::Abs(4) => (RelocKind::Abs32, 0),
         FixKind::Rel32 { call: true, .. } => (RelocKind::Call32, -4),
         FixKind::Rel32 { after, .. } => (RelocKind::PcRel32, -4 - i64::from(after)),
-        FixKind::Branch26 => (RelocKind::A64Call26, 0),
+        FixKind::Branch26 { .. } => (RelocKind::A64Call26, 0),
         FixKind::AdrPage => (RelocKind::A64AdrPage21, 0),
         FixKind::AddLo12 => (RelocKind::A64AddLo12, 0),
         _ => return Err(format!("the address of {symbol} cannot be written there")),
@@ -718,5 +989,65 @@ fn resolve(code: &mut Code, at: usize, fix: &Fix, base: u32, labels: &HashMap<&s
         symbol: symbol.clone(),
         addend: fix.value.number.wrapping_add(addend),
     });
+    Ok(())
+}
+
+/// Writes at `at` of `bytes`, whose address is `here`, a value that is
+/// known: an address of the same section where the kind is a distance, a
+/// number elsewhere.
+pub fn write_known(bytes: &mut [u8], at: usize, kind: FixKind, value: i64, here: i64) -> Result<()> {
+    const FAR: &str = "a label too far away";
+    // A distance in words, in `bits` bits.
+    let words = |bits: u32| -> Result<u32> {
+        let (distance, w) = (value - here, (value - here) >> 2);
+        if distance & 3 != 0 || w < -(1 << (bits - 1)) || w >= 1 << (bits - 1) {
+            return Err(FAR.into());
+        }
+        Ok(w as u32 & ((1 << bits) - 1))
+    };
+    // The bits to add to the instruction.
+    let added = match kind {
+        FixKind::Abs(n) => {
+            let n = n as usize;
+            if n < 8 && (value >> (8 * n) != 0 && value >> (8 * n - 1) != -1) {
+                return Err(format!("a value that does not fit {n} bytes"));
+            }
+            bytes[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+            return Ok(());
+        }
+        FixKind::Signed32 => {
+            let n = i32::try_from(value).map_err(|_| "a value that does not fit 4 bytes with a sign")?;
+            bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            return Ok(());
+        }
+        FixKind::Rel32 { after, .. } => {
+            let d = i32::try_from(value - (here + 4 + i64::from(after))).map_err(|_| FAR)?;
+            bytes[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            return Ok(());
+        }
+        FixKind::Rel8 => {
+            bytes[at] = i8::try_from(value - (here + 1)).map_err(|_| FAR)? as u8;
+            return Ok(());
+        }
+        FixKind::Branch26 { .. } => words(26)?,
+        FixKind::Branch19 | FixKind::Literal => words(19)? << 5,
+        FixKind::Branch14 => words(14)? << 5,
+        FixKind::Adr => {
+            let d = value - here;
+            if !(-(1 << 20)..1 << 20).contains(&d) {
+                return Err(FAR.into());
+            }
+            (d as u32 & 3) << 29 | (d as u32 >> 2 & 0x7ffff) << 5
+        }
+        FixKind::AddLo12 if (0..1 << 12).contains(&value) => (value as u32) << 10,
+        FixKind::Move16 if (0..1 << 16).contains(&value) => (value as u32) << 5,
+        FixKind::AddLo12 | FixKind::Move16 => return Err("a number that does not fit the instruction".into()),
+        FixKind::LoadLo12(_) | FixKind::AdrPage => {
+            return Err("the page of a label is not known here".into());
+        }
+    };
+    for (b, a) in bytes[at..at + 4].iter_mut().zip(added.to_le_bytes()) {
+        *b |= a;
+    }
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! must be one of theirs, with the same bytes. `clang` and `as` are used
 //! where they are; without them there is nothing to compare with.
 
-use ryvex_asm::{Machine, assemble};
+use ryvex_asm::{Machine, assemble, file};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -123,6 +123,22 @@ fn compare(name: &str, machine: Machine, intel: bool, lines: &[String], tools: &
                     eprintln!("  {} takes {r} {t:02x?}", tool.name);
                 }
             }
+        }
+    }
+    if !intel {
+        // In a file too, whose lines are those the tools have.
+        let mut text = String::new();
+        for line in &taken {
+            text += &line.replace('\n', ";");
+            text += if x86 { "; .balign 16, 0xcc\n" } else { "\n" };
+        }
+        let object = file::assemble(machine, &text, name, &file::Options::default());
+        let object = object.unwrap_or_else(|e| panic!("{name}: {} refused in a file: {}", e.len(), e[0]));
+        let slot = if x86 { SLOT } else { 4 };
+        let theirs: Vec<&[u8]> = object.sections[0].bytes.chunks(slot).collect();
+        assert_eq!(theirs.len(), ours.len(), "{name}: in a file");
+        for ((line, ours), theirs) in taken.iter().zip(&ours).zip(theirs) {
+            assert_eq!(ours, theirs, "{name}: {line} in a file");
         }
     }
     let mut results = vec![];
@@ -395,6 +411,26 @@ fn general(long: bool) -> Vec<String> {
     for (op, m) in pairs(&of_memory.split_whitespace().collect::<Vec<_>>(), &mem) {
         out.push(format!("{op} {m}"));
     }
+    // The arithmetic of the x87.
+    for op in ["add", "mul", "sub", "subr", "div", "divr", "com", "comp"] {
+        for (p, s) in pairs(&["f", "fi"], &["s", "l"]) {
+            out.extend(mem.iter().map(|m| format!("{p}{op}{s} {m}")));
+        }
+        for s in ["", "p"] {
+            out.push(format!("f{op}{s}"));
+            for r in ["%st(1)", "%st(2), %st", "%st, %st(3)", "%st(5), %st(0)", "%st(0), %st(7)", "%st, %st"] {
+                out.push(format!("f{op}{s} {r}"));
+            }
+        }
+    }
+    for cc in ["b", "e", "be", "u", "nb", "ne", "nbe", "nu"] {
+        out.push(format!("fcmov{cc} %st(3), %st"));
+    }
+    out.extend("fcompp fucompp fxtract fdecstp fincstp fyl2xp1 fnstsw fstsw".split(' ').map(String::from));
+    out.push("ffreep %st(2)".into());
+    for m in &mem {
+        out.extend(["fisttps", "fisttpl", "fisttpll", "fbld", "fbstp"].iter().map(|op| format!("{op} {m}")));
+    }
     let more = "jmp *%rax|jmp *%r11|jmp *8(%rax)|call *%rbx|call *(%r12)|jmp *%eax|call *4(%ecx)|push $1|push $-129|pushq $300|\
         pushl $300|push %fs|pop %gs|push %ds|pop %es|int $0x80|int $3|in %dx, %al|in %dx, %eax|outb %al, $0x80|outb %al, %dx|\
         inb %dx, %al|outl %eax, %dx|inw %dx, %ax|movabs $0x123456789abcdef0, %rax|movabsq $-1, %r9|movq $0x123456789abc, %rdx|\
@@ -460,6 +496,9 @@ fn vectors(long: bool) -> Vec<String> {
             out.push(format!("v{op} $1, {a}, {}, {b}", xmm[1]));
         }
         out.push(format!("{op} $2, %mm1, %mm2"));
+        out.push(format!("{op} $2, %ecx, %mm2"));
+        out.push(format!("{op} $2, {}, %mm2", mem[1]));
+        out.push(format!("{op} $2, %mm3, %edx"));
         out.push(format!("v{op} $2, %ymm1, %ymm2"));
         out.push(format!("v{op} $2, %ymm1, %ymm2, %ymm3"));
         for r in ["%eax", "%edi", "%r9d", "%rcx", "%r10"] {
@@ -918,10 +957,12 @@ fn arm() -> Vec<String> {
         }
         for (n, s) in pairs(
             &["#0", "#0x5a", "#255", "#0xff00ff00ff00ff00", "#0xffffffffffffffff"],
-            &["", ", lsl #8", ", lsl #24", ", lsl #0"],
+            &["", ", lsl #8", ", lsl #24", ", lsl #0", ", msl #8", ", msl #16"],
         ) {
             out.push(format!("movi v1.{l}, {n}{s}"));
             out.push(format!("mvni v1.{l}, {n}{s}"));
+            out.push(format!("orr v1.{l}, {n}{s}"));
+            out.push(format!("bic v1.{l}, {n}{s}"));
         }
         out.push(format!("fmov v1.{l}, #1.5"));
         out.push(format!("ext v1.{l}, v2.{l}, v3.{l}, #5"));
