@@ -4531,6 +4531,16 @@ impl Parser {
             if self.is("}") {
                 return Ok(Stmt::Seq(stmts));
             }
+            // Attributes there are those of the label, or of the empty
+            // statement (`case 0: __attribute__((fallthrough));`), but
+            // where a declaration follows.
+            let start = self.pos;
+            while self.is_attr_start() {
+                self.any_attribute(&mut Attrs::default())?;
+            }
+            if self.type_start_at(0) && !self.is_at(1, ":") {
+                self.pos = start;
+            }
             let k = self.after_std_attributes(0);
             if self.type_start_at(k) && !self.is_at(k + 1, ":") || self.c23 && self.is_at(k, "constexpr") {
                 let decl = self.local_decl()?;

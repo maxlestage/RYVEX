@@ -298,7 +298,7 @@ fn conventions_of_another_system() {
     refused("void f(int n, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, n); }", 69, list);
     // On Windows, the functions with variable arguments of the other one.
     let text = "__attribute__((sysv_abi)) int f(int n, ...) { return n; }\n";
-    let e = ryvex_c::compile_str("t.c", text, &windows()).err().expect("refused").to_string();
+    let e = ryvex_c::compile_str("t.c", text, &windows()).expect_err("refused").to_string();
     assert!(e.contains("sysv_abi"), "{e}");
 }
 

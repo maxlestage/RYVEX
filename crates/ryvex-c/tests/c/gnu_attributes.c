@@ -68,6 +68,18 @@ int main(void) {
     int fd = open("/", O_RDONLY | O_DIRECTORY);
     off_t end = lseek(fd, 0, SEEK_CUR);
     close(fd);
+    /* Right after a label: its own, those of the empty statement, those of
+       a declaration. */
+    int labels = 0;
+    for (int i = 0; i < 4; i++)
+        switch (i) {
+        case 0: __attribute__((__fallthrough__));
+        case 1: __attribute__((fallthrough));
+        case 2: case 3: __attribute__((unused)) int here = i; labels = labels * 10 + here;
+        default: ;
+        }
+again: __attribute__((__unused__)); if (labels < 1000) { labels = labels * 10 + 7; goto again; }
+    print("labels %d\n", labels);
     DIR *d = opendir("/");
     struct dirent *e = d ? readdir(d) : 0;
     if (d) closedir(d);
