@@ -124,7 +124,8 @@ impl Reduction {
         let mut at = p;
         while at != next {
             let &[u] = users.of(at) else { return Err(ERR) };
-            if users.latch == at || s.phis.contains(&u) || f.value_type(u).bits() < t.bits() {
+            // A store has no value.
+            if users.latch == at || s.phis.contains(&u) || f.ty(u).is_none_or(|x| x.bits() < t.bits()) {
                 return Err(ERR);
             }
             let k = match *f.inst(u) {

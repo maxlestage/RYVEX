@@ -192,6 +192,24 @@ fn what_vectors_do_not_compute() {
     refused(&opaque, "a call or another effect");
 }
 
+/// `d[i] = last; last = a[i];`: what a turn leaves to the next one is only
+/// written, by an instruction without a value.
+#[test]
+fn the_value_of_the_turn_before() {
+    let body = "  v21:i64 = shl v10, v20
+  v22:i64 = add v7, v21
+  v23:ptr = bitcast v22
+  v24:i16 = load v23
+  v25:i64 = add v6, v21
+  v26:ptr = bitcast v25
+  store v13, v26";
+    let phi = "  v13:i16 = phi [b0: v19], [b1: v24]";
+    refused(
+        &a_loop("  v20:i64 = iconst 1\n  v19:i16 = iconst 0", phi, body, "  ret v4"),
+        "a value of the turn before that is no counter nor a reduction",
+    );
+}
+
 /// `p[i + distance] = p[i] + 1` of `i32`s.
 fn along(distance: i64) -> String {
     let body = format!(
