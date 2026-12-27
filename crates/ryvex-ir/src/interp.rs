@@ -154,6 +154,9 @@ impl<'m> Interpreter<'m> {
             funcs_by_addr.insert(addr, i);
             addr += 16;
         }
+        if let Some(i) = module.ifuncs.first() {
+            return Err(Error::new(format!("@{}: a function the loader chooses (`ifunc`) is not interpreted", i.name)));
+        }
         // The other names, and the symbols nothing defines, whose address
         // is 0.
         for a in &module.aliases {

@@ -331,6 +331,9 @@ pub fn compile_functions(m: &Module) -> Result<Vec<CompiledFunction>> {
 /// which RYVEX does not use).
 fn prepare(m: &Module) -> Result<Module> {
     let mut module = m.clone();
+    if let Some(i) = m.ifuncs.first() {
+        return Err(Error(format!("@{}: a function the loader chooses (`ifunc`) is not one of WebAssembly", i.name)));
+    }
     ryvex_codegen::runtime::link_into(&mut module)?;
     ryvex_ir::verify::module(&module)?;
     // Nothing links the module with others: its definitions are those of

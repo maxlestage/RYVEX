@@ -2649,6 +2649,23 @@ pub struct Alias {
     pub offset: u64,
 }
 
+/// A function whose code is chosen when the program is loaded: the loader
+/// calls `resolver`, a function of the module, before `main`, and takes the
+/// address it returns for that of `name` (`__attribute__((ifunc(...)))` of
+/// C, `ifunc` of LLVM). ELF alone has them (`STT_GNU_IFUNC`): the other
+/// writers of objects, the interpreter and the JIT refuse them.
+///
+/// The code of the module reaches it as a function of another module.
+/// Nothing of the module calls the resolver, so it is one of
+/// [`Module::used`], which the verifier checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ifunc {
+    pub name: String,
+    pub linkage: Linkage,
+    /// The function that returns the address, never an alias.
+    pub resolver: String,
+}
+
 /// A symbol of the module that something the module does not show may use
 /// (`__attribute__((used))` of C, `llvm.used` and `llvm.compiler.used` of
 /// LLVM): it is kept when nothing of the module names it. One the module
@@ -2672,6 +2689,7 @@ pub struct Module {
     /// 0, which the program compares before it uses it.
     pub weak_refs: Vec<String>,
     pub aliases: Vec<Alias>,
+    pub ifuncs: Vec<Ifunc>,
     /// The symbols that are kept, or asked of the linker, though nothing
     /// names them.
     pub used: Vec<Used>,
@@ -2700,10 +2718,13 @@ impl Module {
         }
     }
 
-    /// Whether `name` is defined in the module, as a function, as data or as
-    /// another name of one.
+    /// Whether `name` is defined in the module, as a function, as data, as
+    /// another name of one or as a function the loader chooses.
     pub fn defines(&self, name: &str) -> bool {
-        self.function(name).is_some() || self.data_object(name).is_some() || self.alias(name).is_some()
+        self.function(name).is_some()
+            || self.data_object(name).is_some()
+            || self.alias(name).is_some()
+            || self.ifuncs.iter().any(|i| i.name == name)
     }
 
     /// Whether `name` may be a symbol that no module defines, whose address
@@ -2713,7 +2734,8 @@ impl Module {
     }
 
     /// The names the module defines, each with its linkage: its functions,
-    /// its data, its aliases.
+    /// its data, its aliases. Not its [`Ifunc`]s, whose place no code of the
+    /// module knows.
     pub fn definitions(&self) -> impl Iterator<Item = (&str, Linkage)> {
         let functions = self.functions.iter().map(|f| (f.name.as_str(), f.linkage));
         let data = self.data.iter().map(|d| (d.name.as_str(), d.linkage));

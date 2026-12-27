@@ -386,6 +386,7 @@ fn name16(s: &str) -> [u8; 16] {
 
 /// Writes a relocatable object for the linker of macOS.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    obj.no_ifuncs("the objects of macOS")?;
     let arch = obj.arch;
     let (cputype, cpusubtype) = cpu(arch)?;
     let data = with_thread_locals(&obj.data);

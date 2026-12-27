@@ -491,6 +491,7 @@ enum Info<'a> {
 
 /// Writes a relocatable object.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    obj.no_ifuncs("the objects of Windows")?;
     let arch = obj.arch;
     let machine = machine(arch)?;
     let read = IMAGE_SCN_MEM_READ;

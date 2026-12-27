@@ -80,6 +80,10 @@ const GRP_COMDAT: u32 = 1;
 const MAX_GROUPS: usize = 16_000;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
+
+/// The type of the symbol of a function the loader chooses, at the place of
+/// the code of its resolver ([`ryvex_ir::Ifunc`]).
+const STT_GNU_IFUNC: u8 = 10;
 const STV_HIDDEN: u8 = 2;
 const STV_PROTECTED: u8 = 3;
 /// The section of the read-only data that holds addresses, in
@@ -935,6 +939,15 @@ pub fn osabi(os: crate::Os) -> u8 {
     }
 }
 
+/// Whether the C libraries and the linkers of an architecture have the
+/// functions the loader chooses ([`ryvex_ir::Ifunc`]) as RYVEX writes them.
+/// Not i686: its position-independent code calls a symbol the object keeps
+/// for itself without the address of the GOT in ebx, which the entry of the
+/// PLT of such a function reads.
+pub fn has_ifuncs(arch: Arch) -> bool {
+    matches!(arch, Arch::X86_64 | Arch::Aarch64 | Arch::Armv7 | Arch::Riscv64 | Arch::S390x)
+}
+
 /// Writes a relocatable object, for a system linker.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     write_object_with(obj, &HashSet::new())
@@ -1263,6 +1276,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             return Err(Error(format!("@{}: an alias of @{}, which the object does not define", a.name, a.target)));
         }
     }
+    for i in &obj.symbols.ifuncs {
+        let Some(&r) = func_index.get(i.resolver.as_str()).filter(|_| has_ifuncs(arch)) else {
+            return Err(Error(format!("@{}: a function the loader chooses (`ifunc`) is not supported here", i.name)));
+        };
+        let f = &obj.functions[r];
+        add(&i.name, i.linkage, func_shndx[r], func_at[r] | f.thumb as u64, f.code.len() as u64, STT_GNU_IFUNC);
+    }
     // Position-independent code: a local symbol at the place of each
     // exported one that data names by a relative address (the unwinding
     // tables name the code that way), which no other module can take the
@@ -1347,6 +1367,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // The descriptor of a function of ELFv1 is data here.
             (a.name.as_str(), func_index.contains_key(a.target.as_str()))
         }))
+        .chain(obj.symbols.ifuncs.iter().map(|i| (i.name.as_str(), true)))
         .collect();
     let called: HashSet<&str> = obj
         .functions
@@ -1645,7 +1666,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         s.flags |= if group.is_some() { SHF_GROUP } else { 0 };
         sections.push(s);
     }
-    let gnu = obj.os == crate::Os::Linux && sections.iter().any(|s| s.flags & SHF_GNU_RETAIN != 0);
+    let gnu = obj.os == crate::Os::Linux
+        && (sections.iter().any(|s| s.flags & SHF_GNU_RETAIN != 0) || !obj.symbols.ifuncs.is_empty());
     write_elf(1, arch, if gnu { ELFOSABI_GNU } else { osabi(obj.os) }, 0, &[], &[], &sections)
 }
 
@@ -2100,6 +2122,7 @@ pub fn link_executable_with(
     options: Option<&crate::linkopt::Options>,
 ) -> Result<(Vec<u8>, Option<crate::linkopt::Report>)> {
     use crate::linkopt::{Def, Func, Obj, Plan};
+    objs.iter().try_for_each(|o| o.no_ifuncs("the linker of RYVEX"))?;
     let kept: Vec<Object> = objs
         .iter()
         .map(|o| Object {

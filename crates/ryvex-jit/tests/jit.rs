@@ -163,3 +163,14 @@ b2:
     let sum: extern "C" fn() -> i64 = unsafe { given.get("sum") }.unwrap();
     assert_eq!(sum(), 42 * 42);
 }
+
+/// The functions the loader chooses are its own business: refused here.
+#[test]
+fn functions_the_loader_chooses() {
+    if !runs_here() {
+        return;
+    }
+    let text = "used @resolver\nexport ifunc @f = @resolver\n\nfn @resolver() -> ptr {\nb0:\n  v0:ptr = addr @resolver\n  ret v0\n}\n";
+    let e = JitBuilder::new().compile(&parse::module(text).unwrap()).err().expect("refused").to_string();
+    assert!(e.contains("@f") && e.contains("ifunc") && e.contains("JIT"), "{e}");
+}

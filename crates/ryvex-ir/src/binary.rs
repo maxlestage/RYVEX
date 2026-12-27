@@ -1113,6 +1113,18 @@ pub fn read_alias(r: &mut Reader) -> Result<Alias> {
     Ok(Alias { name: r.str()?, linkage: read_linkage(r)?, target: r.str()?, offset: r.uint()? })
 }
 
+/// The bytes of a function the loader chooses.
+pub fn write_ifunc(w: &mut Writer, i: &Ifunc) {
+    w.str(&i.name);
+    write_linkage(w, i.linkage);
+    w.str(&i.resolver);
+}
+
+/// Reads what [`write_ifunc`] wrote.
+pub fn read_ifunc(r: &mut Reader) -> Result<Ifunc> {
+    Ok(Ifunc { name: r.str()?, linkage: read_linkage(r)?, resolver: r.str()? })
+}
+
 /// The bytes of a function in the form.
 pub fn function(f: &Function) -> Vec<u8> {
     let mut w = Writer::new();
@@ -1131,8 +1143,8 @@ pub fn read(bytes: &[u8]) -> Result<Function> {
 }
 
 /// The bytes of a whole module: its data objects, its functions, the
-/// symbols that may be absent, its aliases, then the symbols kept though
-/// nothing names them.
+/// symbols that may be absent, its aliases, the functions the loader
+/// chooses, then the symbols kept though nothing names them.
 pub fn module(m: &Module) -> Vec<u8> {
     let mut w = Writer::new();
     w.uint(m.data.len() as u64);
@@ -1143,6 +1155,8 @@ pub fn module(m: &Module) -> Vec<u8> {
     m.weak_refs.iter().for_each(|s| w.str(s));
     w.uint(m.aliases.len() as u64);
     m.aliases.iter().for_each(|a| write_alias(&mut w, a));
+    w.uint(m.ifuncs.len() as u64);
+    m.ifuncs.iter().for_each(|i| write_ifunc(&mut w, i));
     w.uint(m.used.len() as u64);
     for u in &m.used {
         w.str(&u.symbol);
@@ -1171,6 +1185,10 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.aliases.push(read_alias(r)?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.ifuncs.push(read_ifunc(r)?);
     }
     let n = r.count()?;
     for _ in 0..n {

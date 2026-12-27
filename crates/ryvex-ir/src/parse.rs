@@ -370,8 +370,12 @@ impl Parser {
                     return self.err(format!("@{name}: {offset} bytes from the start of @{target}"));
                 };
                 m.aliases.push(Alias { name, linkage, target, offset });
+            } else if self.eat_word("ifunc") {
+                let name = self.symbol()?;
+                self.expect('=')?;
+                m.ifuncs.push(Ifunc { name, linkage, resolver: self.symbol()? });
             } else {
-                return self.err(format!("expected `fn`, `data` or `alias`, found {:?}", self.peek()));
+                return self.err(format!("expected `fn`, `data`, `alias` or `ifunc`, found {:?}", self.peek()));
             }
         }
         Ok(m)

@@ -208,6 +208,7 @@ fn link(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     if !matches!(arch, Arch::X86_64 | Arch::Aarch64) {
         return Err(Error(format!("Windows executables are not linked for {} yet", arch.name())));
     }
+    objs.iter().try_for_each(|o| o.no_ifuncs("Windows"))?;
     let x64 = arch == Arch::X86_64;
     // What fills the space between functions: `int3`, or zeros (`udf`).
     let pad = if x64 { 0xcc } else { 0 };

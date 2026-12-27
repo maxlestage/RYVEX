@@ -83,7 +83,7 @@ pub mod windows;
 pub mod x86_insts;
 pub mod x87;
 
-use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects, Used, Vectors};
+use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Ifunc, Linkage, Selects, Used, Vectors};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1257,6 +1257,8 @@ pub struct Symbols {
     pub weak_refs: Vec<String>,
     /// The other names of its functions and of its data.
     pub aliases: Vec<Alias>,
+    /// The functions the loader chooses.
+    pub ifuncs: Vec<Ifunc>,
     /// The section of each function that names one
     /// ([`ryvex_ir::Function::section`]).
     pub sections: Vec<(String, String)>,
@@ -1271,6 +1273,7 @@ impl Symbols {
         Symbols {
             weak_refs: module.weak_refs.clone(),
             aliases: module.aliases.clone(),
+            ifuncs: module.ifuncs.clone(),
             sections: module.functions.iter().filter_map(|f| Some((f.name.clone(), f.section.clone()?))).collect(),
             used: module.used.clone(),
         }
@@ -1305,6 +1308,18 @@ impl Object {
         self.functions.iter().any(|f| f.name == name)
             || self.data.iter().any(|d| d.name == name)
             || self.symbols.aliases.iter().any(|a| a.name == name)
+            || self.symbols.ifuncs.iter().any(|i| i.name == name)
+    }
+
+    /// Refuses the functions the loader chooses ([`Ifunc`]), for what writes
+    /// or links something else than the ELF objects of a system linker.
+    pub fn no_ifuncs(&self, by: &str) -> Result<()> {
+        match self.symbols.ifuncs.first() {
+            Some(i) => {
+                Err(Error(format!("@{}: a function the loader chooses (`ifunc`) is not supported by {by}", i.name)))
+            }
+            None => Ok(()),
+        }
     }
 
     /// The section the function `name` asks for, if it names one.

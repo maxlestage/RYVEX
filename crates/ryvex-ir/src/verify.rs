@@ -20,6 +20,7 @@ pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
     let mut names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
     names.extend(m.data.iter().map(|d| d.name.as_str()));
     names.extend(m.aliases.iter().map(|a| a.name.as_str()));
+    names.extend(m.ifuncs.iter().map(|i| i.name.as_str()));
     names.sort_unstable();
     if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
         return Err(Error::new(format!("@{} is defined twice", w[0])));
@@ -47,6 +48,16 @@ pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
         };
         if a.offset > size {
             return Err(Error::new(format!("@{}: an alias past the end of @{}", a.name, a.target)));
+        }
+    }
+    for i in &m.ifuncs {
+        let bad = |what: &str| Err(Error::new(format!("@{}: its resolver @{} {what}", i.name, i.resolver)));
+        match m.function(&i.resolver) {
+            Some(f) if f.blocks.is_empty() => return bad("has no body"),
+            Some(f) if f.ret != Some(Type::Ptr) => return bad("does not return an address"),
+            Some(_) if !m.used.iter().any(|u| u.symbol == i.resolver) => return bad("is not `used`"),
+            Some(_) => {}
+            None => return bad("is no function of the module"),
         }
     }
     // The functions by name (the first of a name, as `Module::function`

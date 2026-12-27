@@ -154,3 +154,35 @@ fn the_fingerprints_follow_what_may_be_replaced() {
     // something outside may use it.
     assert_ne!(print(&text("", 1)), print(&format!("used @f\n{}", text("", 1))));
 }
+
+/// The functions the loader chooses: in the two formats, defined for who
+/// asks, but reached as those of another module, and what the verifier and
+/// the interpreter say.
+#[test]
+fn functions_the_loader_chooses() {
+    let text = "used @resolver\nexport ifunc @f = @resolver\nifunc @g = @resolver\n\n\
+                fn @resolver() -> ptr {\nb0:\n  v0:ptr = addr @resolver\n  ret v0\n}\n\n\
+                export fn @main() -> i32 {\nb0:\n  v0:i32 = call @f()\n  ret v0\n}\n";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    let of = |name: &str, linkage| Ifunc { name: name.into(), linkage, resolver: "resolver".into() };
+    assert_eq!(m.ifuncs, [of("f", Linkage::Export), of("g", Linkage::Local)]);
+    assert!(m.defines("f") && m.resolve("f") == ("f", 0) && m.definitions().all(|(name, _)| name != "f"));
+    let e = interp::run(&m, "main", &[], 100).unwrap_err();
+    assert!(e.message.contains("is not interpreted"), "{e}");
+    let error = |from: &str, to: &str| {
+        let m = parse::module(&text.replacen(from, to, 1)).unwrap();
+        verify::module(&m).unwrap_err().to_string()
+    };
+    for (from, to, wanted) in [
+        ("used @resolver\n", "", "is not `used`"),
+        ("@f = @resolver", "@f = @none", "is no function of the module"),
+        ("@f = @resolver", "@f = @main", "does not return an address"),
+        ("ifunc @g", "ifunc @f", "defined twice"),
+    ] {
+        let e = error(from, to);
+        assert!(e.contains(wanted), "{e}");
+    }
+}

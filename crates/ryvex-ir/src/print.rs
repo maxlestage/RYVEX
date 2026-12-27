@@ -22,6 +22,10 @@ impl fmt::Display for Module {
             write!(f, "{a}")?;
             first = false;
         }
+        for i in &self.ifuncs {
+            writeln!(f, "{}ifunc {} = {}", linkage(i.linkage), sym(&i.name), sym(&i.resolver))?;
+            first = false;
+        }
         for func in &self.functions {
             if !first {
                 writeln!(f)?;

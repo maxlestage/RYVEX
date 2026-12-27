@@ -206,11 +206,12 @@ pub(crate) fn record(report: Report) {
 /// ([`Options::emit_relocs`]).
 pub const LINK_SECTION: &str = ".ryvex.link";
 
-const MAGIC: &[u8] = b"RYVEX-LINK-4";
+const MAGIC: &[u8] = b"RYVEX-LINK-5";
 
 /// The bytes of [`LINK_SECTION`]: the entry, then each object, its target,
-/// its functions, its data, the symbols that may be absent, its aliases and
-/// the definitions something outside may use.
+/// its functions, its data, the symbols that may be absent, its aliases, the
+/// functions the loader chooses and the definitions something outside may
+/// use.
 pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(MAGIC);
@@ -230,6 +231,8 @@ pub(crate) fn encode_inputs(objs: &[Object], entry: &str) -> Vec<u8> {
         o.symbols.weak_refs.iter().for_each(|s| w.str(s));
         w.uint(o.symbols.aliases.len() as u64);
         o.symbols.aliases.iter().for_each(|a| binary::write_alias(&mut w, a));
+        w.uint(o.symbols.ifuncs.len() as u64);
+        o.symbols.ifuncs.iter().for_each(|i| binary::write_ifunc(&mut w, i));
         w.uint(o.symbols.sections.len() as u64);
         for (function, section) in &o.symbols.sections {
             w.str(function);
@@ -269,6 +272,9 @@ pub fn decode_inputs(bytes: &[u8]) -> Result<(Vec<Object>, String)> {
         }
         for _ in 0..r.count().map_err(bad)? {
             o.symbols.aliases.push(binary::read_alias(r).map_err(bad)?);
+        }
+        for _ in 0..r.count().map_err(bad)? {
+            o.symbols.ifuncs.push(binary::read_ifunc(r).map_err(bad)?);
         }
         for _ in 0..r.count().map_err(bad)? {
             o.symbols.sections.push((r.str().map_err(bad)?, r.str().map_err(bad)?));
