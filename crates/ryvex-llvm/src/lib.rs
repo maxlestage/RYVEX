@@ -195,6 +195,7 @@ mod memory;
 mod module_asm;
 mod parser;
 mod pieces;
+mod places;
 mod processor;
 mod shuffles;
 mod ssp;

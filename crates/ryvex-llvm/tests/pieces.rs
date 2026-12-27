@@ -1,5 +1,5 @@
 //! Vectors wider or narrower than a register (`ryvex-llvm`'s `pieces`,
-//! `keep` and `shuffles`), in hand-written LLVM IR: what the IR
+//! `keep`, `shuffles` and `places`), in hand-written LLVM IR: what the IR
 //! comes to, the bytes it reads and writes, and values run by the
 //! interpreter. Random functions are compared with clang by the tests of
 //! `ryvex-fuzz` (`lanes`).
@@ -199,6 +199,33 @@ end:
     }
 }
 
+/// The lanes tested one by one are read where they are tested.
+#[test]
+fn lanes_go_where_they_are_read() {
+    let mut text = String::from(
+        "define void @f(ptr %p) {\nentry:\n  %w = load <4 x i32>, ptr %p, align 4\n  \
+         %x = mul <4 x i32> %w, %w\n  %m = icmp slt <4 x i32> %x, splat (i32 9)\n  br label %b0\n",
+    );
+    for i in 0..4 {
+        let next = i + 1;
+        text += &format!(
+            "b{i}:\n  %m{i} = extractelement <4 x i1> %m, i32 {i}\n  br i1 %m{i}, label %c{i}, label %b{next}\nc{i}:\n  \
+             %p{i} = getelementptr i32, ptr %p, i32 {i}\n  store i32 5, ptr %p{i}, align 4\n  br label %b{next}\n"
+        );
+    }
+    text += "b4:\n  ret void\n}\n";
+    for arch in BOTH {
+        let f = function(&text, arch);
+        let lanes: Vec<usize> = f
+            .blocks
+            .iter()
+            .map(|b| b.insts.iter().filter(|&&v| matches!(f.inst(v), Inst::VExtract(..))).count())
+            .filter(|&n| n > 0)
+            .collect();
+        assert!(lanes.len() >= 4 && lanes.iter().all(|&n| n == 1), "{lanes:?}\n{f}");
+    }
+}
+
 /// Values at the ends of the types through the conversions, the shuffles
 /// and the reductions.
 #[test]
@@ -246,4 +273,77 @@ fn values_through_pieces() {
                  %r = call i16 @llvm.vector.reduce.smin.v16i16(<16 x i16> %a)\n  %e = sext i16 %r to i32\n  ret i32 %e\n";
     let list: Vec<String> = (0..16).map(|i| format!("i16 {}", if i == 11 { -30001 } else { 1000 - i })).collect();
     assert_eq!(run("<16 x i16>", least, &format!("<{}>", list.join(", ")), "zeroinitializer"), -15001);
+}
+
+/// A lane that a loop within the loop reads stays outside of it.
+#[test]
+fn no_lane_goes_into_a_loop() {
+    let text = "define void @f(ptr %p, ptr %q, i64 %n) {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i1, %after ]
+  %at = getelementptr <4 x i32>, ptr %p, i64 %i
+  %w = load <4 x i32>, ptr %at, align 4
+  %x = mul <4 x i32> %w, %w
+  %e = extractelement <4 x i32> %x, i32 2
+  store <4 x i32> %x, ptr %at, align 4
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %outer ], [ %j1, %inner ]
+  %to = getelementptr i32, ptr %q, i64 %j
+  %y = load i32, ptr %to, align 4
+  %z = mul i32 %y, %e
+  store i32 %z, ptr %to, align 4
+  %j1 = add i64 %j, 1
+  %c = icmp ult i64 %j1, %n
+  br i1 %c, label %inner, label %after
+after:
+  %i1 = add i64 %i, 1
+  %d = icmp ult i64 %i1, %n
+  br i1 %d, label %outer, label %end
+end:
+  ret void
+}
+";
+    for arch in BOTH {
+        let f = function(text, arch);
+        let with = |of: &dyn Fn(&Inst) -> bool| f.blocks.iter().position(|b| b.insts.iter().any(|&v| of(f.inst(v))));
+        let lane = with(&|i| matches!(i, Inst::VExtract(..))).expect("a lane");
+        let product = with(&|i| matches!(i, Inst::VBin(..))).expect("a product");
+        assert_eq!(lane, product, "{f}");
+    }
+}
+
+/// The elements of a mask that is used whole too come from the signs of all
+/// its lanes, taken once; and what is constant in an address goes in the
+/// load.
+#[test]
+fn elements_of_masks_by_their_bits() {
+    let mut text = String::from(
+        "define i32 @f(ptr %p, i64 %i) {\n  %w = load <16 x i8>, ptr %p, align 1\n  \
+         %x = add <16 x i8> %w, %w\n  %m = icmp slt <16 x i8> %x, splat (i8 9)\n  %s0 = add i32 0, 0\n",
+    );
+    for i in 0..4 {
+        let next = i + 1;
+        text += &format!(
+            "  %m{i} = extractelement <16 x i1> %m, i32 {}\n  %a{i} = getelementptr i8, ptr %p, i64 {}\n  \
+             %b{i} = getelementptr i8, ptr %a{i}, i64 %i\n  %c{i} = load i32, ptr %b{i}, align 1\n  \
+             %d{i} = select i1 %m{i}, i32 %c{i}, i32 7\n  %s{next} = add i32 %s{i}, %d{i}\n",
+            3 * i,
+            100 + i
+        );
+    }
+    text += "  %z = zext <16 x i1> %m to <16 x i8>\n  store <16 x i8> %z, ptr %p, align 1\n  ret i32 %s4\n}\n";
+    let f = function(&text, Arch::X86_64);
+    let ir = f.to_string();
+    assert_eq!(ir.matches("pmovmskb").count(), 1, "{ir}");
+    assert!(!ir.contains("vextract"), "{ir}");
+    for arch in BOTH {
+        let f = function(&text, arch);
+        let mut at: Vec<i32> =
+            insts(&f).filter_map(|(_, i)| if let Inst::Load(_, at) = *i { Some(at) } else { None }).collect();
+        at.retain(|&x| x != 0);
+        assert_eq!(at, [100, 101, 102, 103], "{f}");
+    }
 }

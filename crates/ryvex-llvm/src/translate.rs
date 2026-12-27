@@ -1555,6 +1555,14 @@ impl<'a, 'm> Fx<'a, 'm> {
     pub fn ptr_add(&mut self, p: Value, x: Value) -> Value {
         let x = self.sresize(x, Type::I64);
         let x = self.cast(CastOp::Bitcast, x, Type::Ptr);
+        // `(q + k) + x` as `(q + x) + k`: `k` goes into the address of a load
+        // or a store, and what differs in `k` alone is added once. Where an
+        // address and its offset are added as the pointers are.
+        let (base, off) = self.ptr_parts(p);
+        if off != 0 && self.has_masks() {
+            let q = self.bin(BinOp::Add, base, x);
+            return self.ptr_add_k(q, off);
+        }
         self.bin(BinOp::Add, p, x)
     }
 

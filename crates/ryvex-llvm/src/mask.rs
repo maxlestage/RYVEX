@@ -1252,6 +1252,9 @@ impl<'m> Fx<'_, 'm> {
         }
         self.settle_loads();
         self.drop_unread_lanes();
+        if self.has_masks() {
+            self.settle_places();
+        }
     }
 
     /// Takes from their mask the elements that are still read of one there
