@@ -267,7 +267,8 @@ fn conventions_of_another_system() {
     let refused = |line: &str, col: u32, message: &str| check(&format!("{ms}{line}\n"), 3, col, message);
     refused("MS SYSV int f(int);", 4, "the attributes 'ms_abi' and 'sysv_abi' are not compatible");
     let deep = "the attribute 'ms_abi' only applies to a function or a pointer to one, which this is not";
-    refused("int (MS *table[4])(int);", 6, deep);
+    refused("MS int (*table[4])(int);", 1, deep);
+    ryvex_c::compile_str("t.c", &format!("{ms}int (MS *table[4])(int);\n"), &linux()).expect("a table of pointers");
     let other = |text: &str| {
         let e = ryvex_c::compile_str("t.c", &format!("{ms}{text}"), &linux()).err();
         e.unwrap_or_else(|| panic!("compiled without an error: {text}")).to_string()
@@ -277,10 +278,17 @@ fn conventions_of_another_system() {
         "int f(int);\nMS int f(int);\n",
         "MS int f(int);\nint f(int a) { return a; }\n",
         "int f(int);\nint (MS *p)(int) = f;\n",
+        "int (*q)(int);\nMS int f(int); void g(void) { q = f; }\n",
+        "void h(int (*)(int));\nMS int f(int); void g(void) { h(f); }\n",
+        "MS int f(int);\nint (*g(void))(int) { return f; }\n",
+        "typedef int (MS *callback)(int);\nint (**g(callback *p))(int) { return p; }\n",
+        "void h(void (*)(int (*)(int)));\nvoid f(int (MS *)(int)); void g(void) { h(f); }\n",
     ] {
         let e = other(text);
         assert!(e.contains("t.c:4:"), "{e}");
     }
+    let cast = "MS int f(int);\nint (*p)(int) = (int (*)(int))f;\nvoid *q = f; int (MS *n)(int) = 0;\n";
+    ryvex_c::compile_str("t.c", &format!("{ms}{cast}"), &linux()).expect("a cast, void * and null");
     // Two types, and a list of arguments of each.
     let list = "a function 'ms_abi' starts a '__builtin_ms_va_list', not a 'va_list'";
     refused("MS void f(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); }", 66, list);
@@ -513,6 +521,7 @@ fn type_errors() {
         "alignment of array elements is greater than element size",
     );
     check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length can only be initialized with {}");
+    check("void f(int n) { extern int (*a)[n]; }\n", 1, 30, "'a' has a variable length and static storage");
     check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
     check("void f(int n, int a[*]) {}\n", 1, 21, "'[*]' outside the parameters of a prototype");
     check("struct s;\nvoid f(int n, struct s a[n]);\n", 2, 26, "array of incomplete type 'struct s'");

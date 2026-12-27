@@ -1511,6 +1511,25 @@ impl Types {
         self.compatible_as(a, b, true)
     }
 
+    /// Whether two types, of pointers as a rule, name functions of
+    /// different conventions ([`FuncType::conv`]) at the same place.
+    pub fn differ_by_convention(&self, a: &Type, b: &Type) -> bool {
+        match (a.unqualified(), b.unqualified()) {
+            (Type::Ptr(x), Type::Ptr(y))
+            | (Type::Atomic(x), Type::Atomic(y))
+            | (Type::Array(x, _) | Type::Vla(x, _), Type::Array(y, _) | Type::Vla(y, _)) => {
+                self.differ_by_convention(x, y)
+            }
+            (Type::Func(f), Type::Func(g)) => {
+                let mut params = f.params.iter().zip(&g.params);
+                f.conv != g.conv
+                    || self.differ_by_convention(&f.ret, &g.ret)
+                    || params.any(|(x, y)| self.differ_by_convention(x, y))
+            }
+            _ => false,
+        }
+    }
+
     /// As [`Types::compatible`], but neither the qualifiers nor the
     /// enumerations are compared: what the declarations of one name are
     /// checked with, the headers of a system and the functions the compiler

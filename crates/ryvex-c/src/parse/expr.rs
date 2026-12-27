@@ -235,7 +235,12 @@ impl Parser {
                 }
             }
             Type::Ptr(_) => {
-                if e.ty.is_pointer() || e.ty.is_integer() {
+                // Other pointers are converted, as GCC did before its version
+                // 14; a call by this one would be wrong.
+                if self.types.differ_by_convention(&e.ty, to) {
+                    let functions = "one is for functions 'ms_abi', the other for functions 'sysv_abi'";
+                    err(e.loc, format!("incompatible pointers in {what}: {functions}"))
+                } else if e.ty.is_pointer() || e.ty.is_integer() {
                     Ok(self.cast(e, to))
                 } else {
                     bad()

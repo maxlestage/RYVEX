@@ -4033,7 +4033,13 @@ impl Parser {
                 }
                 stmts.extend(self.pending_sizes.drain(..).map(Stmt::Expr));
             }
-            if d.ty.is_variably_modified() && matches!(storage, Storage::Static | Storage::Extern) {
+            // A static pointer to such an array is allowed (C17 6.7.6.2p2).
+            let refused = match storage {
+                Storage::Static => d.ty.is_vla(),
+                Storage::Extern => d.ty.is_variably_modified(),
+                _ => false,
+            };
+            if refused {
                 return err(loc, format!("'{name}' has a variable length and static storage"));
             }
             if storage == Storage::Typedef {
