@@ -420,6 +420,17 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
             l.fused[m.index()] = true;
         }
     }
+    // The comparisons that a condition made of several may make again, with
+    // `ccmp`.
+    let mut chained = vec![false; f.insts.len()];
+    for &b in &p.order {
+        for &v in &f.block(b).insts {
+            if let I::Bin(BinOp::And | BinOp::Or, x, y, _) = *f.inst(v) {
+                chained[x.index()] = true;
+                chained[y.index()] = true;
+            }
+        }
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -495,8 +506,29 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                         made.iter().for_each(|m| l.fused[m.index()] = true);
                     }
                 }
+                // Other bits tested.
+                I::Bin(BinOp::And, ..) if l.tested_alone(c).is_some() => l.fused[c.index()] = true,
                 I::Bin(BinOp::And | BinOp::Or, ..) => l.fuse_chain(c, &once_here),
                 _ => {}
+            }
+        }
+        // The bits of a value (`and x, y`) that a comparison with 0 alone
+        // reads: `tst x, y` for the two, but where the comparison is the
+        // `cbz`, `cbnz`, `tbz` or `tbnz` of the branch.
+        for &v in &data.insts {
+            let I::Icmp(cond, a, z) = *f.inst(v) else { continue };
+            let at_branch = l.fused[v.index()]
+                && p.uses[v.index()] == 1
+                && matches!(data.term, Term::Br(c, ..) if c == v)
+                && matches!(cond, ICond::Eq | ICond::Ne | ICond::Slt | ICond::Sge);
+            if l.constant(z) == Some(0)
+                && !chained[v.index()]
+                && !at_branch
+                && once_here(a)
+                && !l.fused[a.index()]
+                && l.tested(cond, a).is_some()
+            {
+                l.fused[a.index()] = true;
             }
         }
         // A value plus one, inverted or negated, that a selection of
@@ -820,6 +852,45 @@ impl Lower<'_> {
         let (x, bit, mut made) = self.bit_test(a)?;
         made.push(a);
         Some((x, bit, made))
+    }
+
+    /// For the bits `a = and x, y` of integers: `x`, and the constant or the
+    /// value that `tst` takes with it to set the flags of the comparison
+    /// `cond` of `a` with 0. Not for the order of integers without a sign,
+    /// which reads the carry (`cmp` with 0 sets it, `tst` clears it), nor
+    /// for that of narrow ones, whose sign is not that of their register.
+    fn tested(&self, cond: ICond, a: Value) -> Option<(Value, Result<u64, Value>)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, x, y, _) = *f.inst(a) else { return None };
+        let t = f.ty(a).filter(|t| t.is_int())?;
+        match cond {
+            ICond::Eq | ICond::Ne => {}
+            ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge if t.bits() >= 32 => {}
+            _ => return None,
+        }
+        let (x, y) = if self.constant(x).is_some() { (y, x) } else { (x, y) };
+        let imm = self.constant(y).map(|k| k & t.mask()).filter(|&k| crate::inst::bitmask(k, wide(t)).is_some());
+        Some((x, imm.ok_or(y)))
+    }
+
+    /// The same for bits that are a condition themselves, true when they are
+    /// not 0, and no `and` of comparisons ([`Lower::chain`]).
+    fn tested_alone(&self, c: Value) -> Option<(Value, Result<u64, Value>)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, x, y, _) = *f.inst(c) else { return None };
+        let compared = |v: Value| matches!(f.inst(v), I::Icmp(..) | I::Fcmp(..));
+        if compared(x) || compared(y) { None } else { self.tested(ICond::Ne, c) }
+    }
+
+    fn tst(&mut self, t: Type, (x, y): (Value, Result<u64, Value>)) {
+        let a = self.reg(x);
+        match y {
+            Ok(imm) => self.e(Inst::TstImm { wide: wide(t), a, imm }),
+            Err(y) => {
+                let b = self.reg(y);
+                self.e(Inst::Tst { wide: wide(t), a, b })
+            }
+        }
     }
 
     /// For a shift `v` of 32 or 64 bits by a register: the count the
@@ -1309,6 +1380,13 @@ impl Lower<'_> {
     /// Compares two integers for `c`: gives the condition to test.
     fn compare(&mut self, c: ICond, a: Value, b: Value) -> Cond {
         let t = self.ty(a);
+        if self.fused[a.index()]
+            && self.constant(b) == Some(0)
+            && let Some(bits) = self.tested(c, a)
+        {
+            self.tst(t, bits);
+            return icond(c);
+        }
         let ra = self.reg(a);
         let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
         if signed && t.bits() < 32 {
@@ -1388,6 +1466,10 @@ impl Lower<'_> {
             I::Bin(BinOp::And, ..) if let Some((x, bit, _)) = self.bit_test(c) => {
                 let rx = self.reg(x);
                 self.e(Inst::TstImm { wide: bit >= 32, a: rx, imm: 1 << bit });
+                Cond::Ne
+            }
+            I::Bin(BinOp::And, ..) if let Some(bits) = self.tested_alone(c) => {
+                self.tst(self.ty(c), bits);
                 Cond::Ne
             }
             I::Fcmp(fc, x, y) => {
@@ -1974,7 +2056,7 @@ impl Lower<'_> {
                             Err((true, self.reg(x), bit >= 32, Some(bit)))
                         }
                         I::Bin(BinOp::And | BinOp::Or, ..) => Ok(self.flags(c)),
-                        I::Icmp(ic, x, y) if self.constant(y) == Some(0) => {
+                        I::Icmp(ic, x, y) if self.constant(y) == Some(0) && !self.fused[x.index()] => {
                             let t = self.ty(x);
                             match ic {
                                 ICond::Eq | ICond::Ne => Err((ic == ICond::Ne, self.reg(x), wide(t), None)),

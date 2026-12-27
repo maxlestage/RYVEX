@@ -664,14 +664,14 @@ impl Lower<'_> {
                 }
             }
             I::Select(c, a, b) => {
-                let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
+                let (ra, rb) = (self.reg(a), self.reg(b));
                 let d = self.reg(v);
                 self.vcopy(d, rb);
-                self.e(Inst::Test { s: op_size(self.ty(c)), a: rc, b: rc });
+                let cc = self.truth(c);
                 if wide {
-                    self.e(Inst::CmovY { cc: Cc::Ne, dst: d, src: ra })
+                    self.e(Inst::CmovY { cc, dst: d, src: ra })
                 } else {
-                    self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
+                    self.e(Inst::CmovF { cc, dst: d, src: ra })
                 }
             }
             i => unreachable!("not an operation on vectors: {i:?}"),

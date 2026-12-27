@@ -1223,3 +1223,42 @@ b4:
     let vucomisd = avx.windows(4).filter(|w| w[0] == 0xc5 && w[1] & 3 == 1 && w[2] == 0x2e && w[3] >> 6 != 3).count();
     assert_eq!(vucomisd, 1, "{avx:02x?}");
 }
+
+/// The bits of a value compared with 0 ([`ryvex_codegen::bits`]), as the
+/// interpreter has them.
+#[test]
+fn bits_compared_with_zero() {
+    check("tested_bits", &ryvex_codegen::bits::sample_program());
+}
+
+/// `x & mask` read only by what compares it with 0 is not made: `test`, or
+/// `bt` for a bit above 31. (The bytes are those of llvm-mc.)
+#[test]
+fn bits_are_tested_without_an_and() {
+    let code = |ty: &str, mask: &str, cond: &str| {
+        let text = format!(
+            "export fn @f({ty}, {ty}) -> i8 {{\nb0:\n  v0:{ty} = param 0\n  v1:{ty} = {mask}\n  v2:{ty} = and v0, v1\n  \
+             v3:{ty} = iconst 0\n  v4:i8 = icmp {cond} v2, v3\n  ret v4\n}}\n"
+        );
+        ryvex_x64::compile_function(&parse::module(&text).unwrap().functions[0]).unwrap().code
+    };
+    let cases: [(&str, &str, &str, &[u8]); 7] = [
+        // test dil, 4; sete
+        ("i32", "iconst 4", "eq", &[0x40, 0xf6, 0xc7, 4, 0x0f, 0x94]),
+        // test edi, 0x100; setne
+        ("i32", "iconst 256", "ne", &[0xf7, 0xc7, 0, 1, 0, 0, 0x0f, 0x95]),
+        // test edi, 0x80; setl: the sign is bit 31, not that of the byte.
+        ("i32", "iconst 128", "slt", &[0xf7, 0xc7, 0x80, 0, 0, 0, 0x0f, 0x9c]),
+        // test rdi, -4096; setg
+        ("i64", "iconst -4096", "sgt", &[0x48, 0xf7, 0xc7, 0, 0xf0, 0xff, 0xff, 0x0f, 0x9f]),
+        // bt rdi, 40; setae, setb
+        ("i64", "iconst 1099511627776", "eq", &[0x48, 0x0f, 0xba, 0xe7, 40, 0x0f, 0x93]),
+        ("i64", "iconst 1099511627776", "ne", &[0x48, 0x0f, 0xba, 0xe7, 40, 0x0f, 0x92]),
+        // test edi, esi; setne
+        ("i32", "param 1", "ne", &[0x85, 0xf7, 0x0f, 0x95]),
+    ];
+    for (ty, mask, cond, want) in cases {
+        let code = code(ty, mask, cond);
+        assert!(code.windows(want.len()).any(|w| w == want), "{ty} {mask} {cond}: {code:02x?}");
+    }
+}

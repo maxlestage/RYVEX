@@ -372,6 +372,17 @@ fn icc(c: ICond) -> Cc {
     }
 }
 
+/// What sets the flags of `x & y` compared with 0, the `and` not made (see
+/// [`Lower::tested`]).
+enum Tested {
+    /// `test x, y`.
+    Regs { s: Size, x: Value, y: Value },
+    /// `test x, imm`.
+    Imm { s: Size, x: Value, imm: i32 },
+    /// `bt x, bit`: the bit is the carry.
+    Bit { x: Value, bit: u8 },
+}
+
 /// Where the arguments of a call go: a register, or 8 bytes on the stack;
 /// the high half of a register of SSE (that of a vector of 16 bytes,
 /// see [`classify_quads`]).
@@ -684,6 +695,26 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
                 l.fused[c.index()] = true;
             }
         }
+    }
+    // The bits of a value (`and x, y`) read only by a comparison with 0, a
+    // branch or a choice: these test them, `test x, y`, and the `and` is not
+    // made, nor the copy of `x` before it.
+    for &b in &p.order {
+        let bits = |c: Value| p.uses[c.index()] == 1 && l.tested(ICond::Ne, c).is_some();
+        let mut made: Vec<Value> = vec![];
+        for &v in &f.block(b).insts {
+            match *f.inst(v) {
+                I::Icmp(_, a, z) if bits(a) && matches!(f.inst(z), I::Iconst(0)) => made.push(a),
+                I::Select(c, ..) if bits(c) => made.push(c),
+                _ => {}
+            }
+        }
+        if let Term::Br(c, ..) = f.block(b).term
+            && bits(c)
+        {
+            made.push(c);
+        }
+        made.iter().for_each(|m| l.fused[m.index()] = true);
     }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
@@ -1836,9 +1867,10 @@ impl Lower<'_> {
                 }
             }
             I::Icmp(c, a, b) => {
-                self.compare(a, b);
+                let cc = self.condition(c, a, b);
+                self.compare(c, a, b);
                 let d = self.reg(v);
-                self.e(Inst::Setcc { cc: icc(c), dst: d })
+                self.e(Inst::Setcc { cc, dst: d })
             }
             I::Fcmp(c, a, b) => {
                 let double = self.ty(a) == Type::F64;
@@ -1905,7 +1937,7 @@ impl Lower<'_> {
                 }
             }
             I::Cast(op, a) => self.cast(v, op, a),
-            I::Select(c, ..) if self.fused[c.index()] => {
+            I::Select(c, ..) if self.fused[c.index()] && self.float_select(v).is_some() => {
                 let t = t.expect("typed");
                 let double = t == Type::F64;
                 let d = self.reg(v);
@@ -1935,14 +1967,14 @@ impl Lower<'_> {
             }
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
-                let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
+                let (ra, rb) = (self.reg(a), self.reg(b));
                 let d = self.reg(v);
                 self.mov(t, d, rb);
-                self.e(Inst::Test { s: op_size(self.ty(c)), a: rc, b: rc });
+                let cc = self.truth(c);
                 if t.is_float() {
-                    self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
+                    self.e(Inst::CmovF { cc, dst: d, src: ra })
                 } else {
-                    self.e(Inst::Cmov { cc: Cc::Ne, s: op_size(t), dst: d, src: ra })
+                    self.e(Inst::Cmov { cc, s: op_size(t), dst: d, src: ra })
                 }
             }
             I::Load(a, off) => {
@@ -2139,10 +2171,87 @@ impl Lower<'_> {
         let (base, index) = self.address(at);
         self.e(Inst::UcomiMem { double, a, base, index, off })
     }
+    /// For the bits `a = and x, y` of integers, what sets the flags of a
+    /// comparison `cond` of them with 0, all of them, or for an equality the
+    /// one read ([`Lower::condition`]): the shortest there is. Not for an
+    /// immediate of 16 bits, whose prefix processors decode slowly.
+    fn tested(&self, cond: ICond, a: Value) -> Option<Tested> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, x, y, _) = *f.inst(a) else { return None };
+        let t = f.ty(a).filter(|&t| t.is_int() || t == Type::Ptr)?;
+        let known = |v: Value| match *f.inst(v) {
+            I::Iconst(k) => Some(k & t.mask()),
+            _ => None,
+        };
+        let (x, y) = if known(x).is_some() { (y, x) } else { (x, y) };
+        // A narrow integer is zero-extended in its register: only its sign
+        // wants its own size.
+        let zero = matches!(cond, ICond::Eq | ICond::Ne);
+        let s = if zero { op_size(t) } else { mem_size(t) };
+        let imm = |s: Size, k: u64| Some(Tested::Imm { s, x, imm: k as u32 as i32 });
+        match known(y) {
+            Some(k) if zero && k <= 0xff => imm(Size::B, k),
+            Some(k) if zero && k >> 32 == 0 => imm(Size::D, k),
+            Some(k) if matches!(s, Size::B | Size::D) => imm(s, k),
+            Some(k) if s == Size::Q && i32::try_from(k as i64).is_ok() => imm(s, k),
+            Some(k) if zero && k.is_power_of_two() => Some(Tested::Bit { x, bit: k.trailing_zeros() as u8 }),
+            _ => Some(Tested::Regs { s, x, y }),
+        }
+    }
+
+    /// What tests the bits `a` compared with `b`, if the comparison does it.
+    fn tested_by(&self, cond: ICond, a: Value, b: Value) -> Option<Tested> {
+        let zero = matches!(self.p.func.inst(b), I::Iconst(0));
+        if zero && self.fused[a.index()] { self.tested(cond, a) } else { None }
+    }
+
+    fn test(&mut self, t: Tested) {
+        match t {
+            Tested::Regs { s, x, y } => {
+                let (a, b) = (self.reg(x), self.reg(y));
+                self.e(Inst::Test { s, a, b })
+            }
+            Tested::Imm { s, x, imm } => {
+                let a = self.reg(x);
+                self.e(Inst::TestImm { s, a, imm })
+            }
+            Tested::Bit { x, bit } => {
+                let a = self.reg(x);
+                self.e(Inst::Bt { a, bit })
+            }
+        }
+    }
+
+    /// Sets the flags for whether the integer `c` is not 0, and gives the
+    /// condition that says it.
+    fn truth(&mut self, c: Value) -> Cc {
+        if self.fused[c.index()]
+            && let Some(t) = self.tested(ICond::Ne, c)
+        {
+            let cc = if matches!(t, Tested::Bit { .. }) { Cc::B } else { Cc::Ne };
+            self.test(t);
+            return cc;
+        }
+        let r = self.reg(c);
+        self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });
+        Cc::Ne
+    }
+
+    /// The condition that holds after [`Lower::compare`] when `cond` does.
+    fn condition(&self, cond: ICond, a: Value, b: Value) -> Cc {
+        match self.tested_by(cond, a, b) {
+            Some(Tested::Bit { .. }) if cond == ICond::Eq => Cc::Ae,
+            Some(Tested::Bit { .. }) => Cc::B,
+            _ => icc(cond),
+        }
+    }
 
     /// `cmp a, b` at the size of their type; a load folded into the
     /// comparison ([`Lower::foldable_int_load`]) is its memory operand.
-    fn compare(&mut self, a: Value, b: Value) {
+    fn compare(&mut self, cond: ICond, a: Value, b: Value) {
+        if let Some(t) = self.tested_by(cond, a, b) {
+            return self.test(t);
+        }
         let t = self.ty(a);
         let s = mem_size(t);
         let loaded = |x: Value| match *self.p.func.inst(x) {
@@ -2769,9 +2878,10 @@ impl Lower<'_> {
                     match f.inst(c).clone() {
                         I::Fcmp(cond, x, y) => self.fcompare(cond, x, y),
                         I::Icmp(cond, x, y) => {
-                            self.compare(x, y);
-                            icc(cond)
+                            self.compare(cond, x, y);
+                            self.condition(cond, x, y)
                         }
+                        I::Bin(BinOp::And, ..) => self.truth(c),
                         _ => unreachable!(),
                     }
                 } else if let insts = &f.block(b).insts
@@ -2787,19 +2897,20 @@ impl Lower<'_> {
                         // puts before the jump), or those of the `and` or
                         // `or` of a comparison of floats of equality, zero
                         // where it is false.
-                        I::Icmp(cond, ..) => Some(icc(cond)),
+                        I::Icmp(cond, x, y) => Some(self.condition(cond, x, y)),
                         I::Fcmp(cond @ (FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le), ..) => {
                             Some(if matches!(cond, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae })
                         }
                         I::Fcmp(FCond::Eq | FCond::Ne, ..) => Some(Cc::Ne),
+                        // The bits of a value, made for what else reads
+                        // them: the `and` is the last of its code.
+                        I::Bin(BinOp::And, ..) => Some(Cc::Ne),
                         _ => None,
                     }
                 {
                     cc
                 } else {
-                    let r = self.reg(c);
-                    self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });
-                    Cc::Ne
+                    self.truth(c)
                 };
                 let (ti, ei) = (self.block_index(then), self.block_index(other));
                 if next == Some(then) {

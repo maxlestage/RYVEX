@@ -337,6 +337,88 @@ impl Emit<'_> {
     }
 }
 
+/// A program that writes what the bits of a value compared with 0 give, in
+/// each integer type, with masks of one bit and of several and with a mask
+/// in a register, for each comparison and for the bits as a condition: read
+/// by a branch, by a choice, and as a result. What a test runs and compares
+/// with the interpreter.
+#[doc(hidden)]
+pub fn sample_program() -> String {
+    use std::fmt::Write;
+    let conds = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge", "itself"];
+    let mut text = String::new();
+    let mut n = 0;
+    for (ty, bits) in [("i8", 8), ("i16", 16), ("i32", 32), ("i64", 64)] {
+        let top = 1u64 << (bits - 1);
+        // The last, 0, is for the mask in a register.
+        let mut masks = vec![4, 0x80, top, top | 6, u64::MAX << 5, u64::MAX << (bits - 5), 0];
+        if bits == 64 {
+            masks.extend([1 << 31, 1 << 40, 0xff << 28, 0x1234_5678 << 8, u64::MAX << 31]);
+        }
+        for m in masks {
+            for (c, how) in conds.iter().flat_map(|c| ["branch", "choice", "result"].map(|how| (*c, how))) {
+                let mask = if m == 0 {
+                    "load v0+8".into()
+                } else {
+                    format!("iconst {}", (m << (64 - bits)) as i64 >> (64 - bits))
+                };
+                let read = if c == "itself" { "v4" } else { "v6" };
+                write!(
+                    text,
+                    "fn @f{n}(ptr, ptr) {{\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  v2:{ty} = load v0\n  \
+                     v3:{ty} = {mask}\n  v4:{ty} = and v2, v3\n  v5:{ty} = iconst 0\n"
+                )
+                .unwrap();
+                match (c, how) {
+                    ("itself", "result") => text += "  v6:i8 = icmp ne v4, v3\n",
+                    ("itself", _) => {}
+                    _ => writeln!(text, "  v6:i8 = icmp {c} v4, v5").unwrap(),
+                }
+                text += &match how {
+                    "branch" => format!(
+                        "  br {read}, b1, b2\nb1:\n  v7:i8 = iconst 3\n  store v7, v1\n  ret\n\
+                         b2:\n  v8:i8 = iconst 5\n  store v8, v1\n  ret\n}}\n"
+                    ),
+                    "choice" => format!(
+                        "  v7:i32 = load v0+16\n  v8:i32 = load v0+20\n  v9:i32 = select {read}, v7, v8\n  \
+                         v10:i8 = trunc v9\n  store v10, v1\n  ret\n}}\n"
+                    ),
+                    _ => "  store v6, v1\n  ret\n}\n".into(),
+                };
+                n += 1;
+            }
+        }
+    }
+    // The values, each with its mask and the two of the choices.
+    let values: [u64; 7] = [0, 4, 0x80, u64::MAX, 0x8080_8080_8080_8080, 1 << 40 | 1 << 31, 0x7f7f_7f7f_7f7f_7f7f];
+    text += "data @in align 8 = \"";
+    for (i, v) in values.iter().enumerate() {
+        let mask = values[(i * 3 + 2) % values.len()] | 1 << (9 * i);
+        for b in v.to_le_bytes().iter().chain(&mask.to_le_bytes()).chain(&[9, 0, 0, 0, 7, 0, 0, 0]) {
+            write!(text, "\\x{b:02x}").unwrap();
+        }
+    }
+    writeln!(text, "\"\ndata mut @out align 8 = zeroes {}", n * values.len()).unwrap();
+    text += "fn @all(ptr, ptr) {\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  v2:ptr = iconst 1\n";
+    let mut out = "v1".to_string();
+    for k in 0..n {
+        writeln!(text, "  call @f{k}(v0, {out})\n  v{}:ptr = add {out}, v2", 3 + k).unwrap();
+        out = format!("v{}", 3 + k);
+    }
+    text += "  ret\n}\nexport fn @main() -> i32 {\nb0:\n  v0:ptr = addr @in\n  v1:ptr = addr @out\n";
+    let mut v = 2;
+    for i in 0..values.len() {
+        writeln!(text, "  v{v}:ptr = iconst {}\n  v{}:ptr = add v0, v{v}", 24 * i, v + 1).unwrap();
+        writeln!(text, "  v{}:ptr = iconst {}\n  v{}:ptr = add v1, v{}", v + 2, n * i, v + 3, v + 2).unwrap();
+        writeln!(text, "  call @all(v{}, v{})", v + 1, v + 3).unwrap();
+        v += 4;
+    }
+    writeln!(text, "  v{v}:i32 = iconst 1\n  v{}:i64 = iconst {}", v + 1, n * values.len()).unwrap();
+    writeln!(text, "  v{}:i64 = sys write(v{v}, v1, v{})", v + 2, v + 1).unwrap();
+    writeln!(text, "  v{}:i32 = iconst 0\n  ret v{}\n}}", v + 3, v + 3).unwrap();
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

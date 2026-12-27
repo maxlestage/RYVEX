@@ -471,6 +471,19 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// `test a, imm`: the flags of `a & imm` (the immediate of 8 bytes is
+    /// sign-extended; there is no form of 2 bytes).
+    TestImm {
+        s: Size,
+        a: Reg,
+        imm: i32,
+    },
+    /// `bt a, bit` of 8 bytes: the carry is that bit, the other flags stay
+    /// or mean nothing.
+    Bt {
+        a: Reg,
+        bit: u8,
+    },
     Imul {
         s: Size,
         dst: Reg,
@@ -1355,7 +1368,7 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use)
             }
-            Inst::CmpImm { a, .. } => f(a, Use),
+            Inst::CmpImm { a, .. } | Inst::TestImm { a, .. } | Inst::Bt { a, .. } => f(a, Use),
             Inst::Shift { dst, .. } => {
                 f(&mut Reg::phys(RCX), Use);
                 f(dst, UseDef)
@@ -1879,6 +1892,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::Cmp { .. }
             | Inst::CmpImm { .. }
             | Inst::Test { .. }
+            | Inst::TestImm { .. }
             | Inst::Imul { .. }
             | Inst::ImulImm { .. }
             | Inst::ImulMem { .. }
@@ -2825,6 +2839,24 @@ impl Asm {
                 let opc = if *s == Size::B { 0x84 } else { 0x85 };
                 self.rr(p, w, &[opc], *b, *a, *s == Size::B)
             }
+            Inst::TestImm { s, a, imm } => {
+                let (byte, w) = (*s == Size::B, *s == Size::Q);
+                debug_assert!(*s != Size::W, "no immediate of 16 bits");
+                if a.num() == RAX {
+                    // The short form, of rax alone.
+                    if w {
+                        self.b(0x48);
+                    }
+                    self.b(if byte { 0xa8 } else { 0xa9 });
+                } else {
+                    self.rr(None, w, &[if byte { 0xf6 } else { 0xf7 }], Reg::phys(0), *a, byte);
+                }
+                if byte { self.b(*imm as u8) } else { self.d(*imm) }
+            }
+            Inst::Bt { a, bit } => {
+                self.rr(None, true, &[0x0f, 0xba], Reg::phys(4), *a, false);
+                self.b(*bit)
+            }
             Inst::Imul { s, dst, src } => {
                 let (p, w) = Asm::size_prefix(*s);
                 self.rr(p, w, &[0x0f, 0xaf], *dst, *src, false)
@@ -3629,7 +3661,11 @@ impl Asm {
     ) {
         if branches {
             let n = match &insts[i..] {
-                [Inst::Cmp { .. } | Inst::CmpImm { .. } | Inst::Test { .. }, Inst::Jcc { .. }, ..] => 2,
+                [
+                    Inst::Cmp { .. } | Inst::CmpImm { .. } | Inst::Test { .. } | Inst::TestImm { .. },
+                    Inst::Jcc { .. },
+                    ..,
+                ] => 2,
                 [Inst::Jcc { .. } | Inst::Jmp { .. }, ..] => 1,
                 _ => 0,
             };
@@ -3957,6 +3993,20 @@ mod tests {
         assert_eq!(lea(Size::D, RCX, RSP, Some((r(RAX), 1)), 0), [0x8d, 0x0c, 0x04]);
         // lea r10, [rbp - 300]
         assert_eq!(lea(Size::Q, R10, RBP, None, -300), [0x4c, 0x8d, 0x95, 0xd4, 0xfe, 0xff, 0xff]);
+        // test, bt: as llvm-mc writes them.
+        let test = |s, a, imm| one(Inst::TestImm { s, a: r(a), imm });
+        assert_eq!(test(Size::B, RAX, 8), [0xa8, 8]);
+        assert_eq!(test(Size::B, RDI, 8), [0x40, 0xf6, 0xc7, 8]);
+        assert_eq!(test(Size::B, RBX, 0x80), [0xf6, 0xc3, 0x80]);
+        assert_eq!(test(Size::B, R9, 0xff), [0x41, 0xf6, 0xc1, 0xff]);
+        assert_eq!(test(Size::D, RAX, 0x100), [0xa9, 0, 1, 0, 0]);
+        assert_eq!(test(Size::D, RDI, i32::MIN), [0xf7, 0xc7, 0, 0, 0, 0x80]);
+        assert_eq!(test(Size::D, R12, 0x12345), [0x41, 0xf7, 0xc4, 0x45, 0x23, 1, 0]);
+        assert_eq!(test(Size::Q, RAX, -4096), [0x48, 0xa9, 0, 0xf0, 0xff, 0xff]);
+        assert_eq!(test(Size::Q, RSI, i32::MIN), [0x48, 0xf7, 0xc6, 0, 0, 0, 0x80]);
+        assert_eq!(test(Size::Q, R8, i32::MAX), [0x49, 0xf7, 0xc0, 0xff, 0xff, 0xff, 0x7f]);
+        assert_eq!(one(Inst::Bt { a: r(RAX), bit: 40 }), [0x48, 0x0f, 0xba, 0xe0, 40]);
+        assert_eq!(one(Inst::Bt { a: r(R15), bit: 32 }), [0x49, 0x0f, 0xba, 0xe7, 32]);
         // imul rax, rcx, 7 / imul r11d, r9d, -1000
         assert_eq!(one(Inst::ImulImm { s: Size::Q, dst: r(RAX), src: r(RCX), imm: 7 }), [0x48, 0x6b, 0xc1, 0x07]);
         assert_eq!(

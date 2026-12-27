@@ -339,6 +339,12 @@ pub enum Inst {
         a: Reg,
         imm: u64,
     },
+    /// `tst a, b` (`ands zr, a, b`): the flags of `a & b`.
+    Tst {
+        wide: bool,
+        a: Reg,
+        b: Reg,
+    },
     /// `ccmp a, b, #nzcv, cond`: the flags of `cmp a, b` when `cond` holds
     /// on the flags before, else `nzcv`.
     Ccmp {
@@ -881,6 +887,7 @@ impl MachInst for Inst {
                 f(dst, UseDef)
             }
             Inst::Cmp { a, b, .. }
+            | Inst::Tst { a, b, .. }
             | Inst::CmpSext { a, b, .. }
             | Inst::FCmp { a, b, .. }
             | Inst::Ccmp { a, b, .. }
@@ -1563,6 +1570,7 @@ impl Asm {
                 let fields = bitmask(*imm, *wide).expect("a bitmask immediate");
                 self.w(sf(*wide) | 0x7200_001f | fields << 10 | gpr(*a) << 5)
             }
+            Inst::Tst { wide, a, b } => self.w(sf(*wide) | 0x6a00_001f | gpr(*b) << 16 | gpr(*a) << 5),
             Inst::Ccmp { cond, wide, a, b, nzcv } => {
                 self.w(sf(*wide) | 0x7a40_0000 | gpr(*b) << 16 | (*cond as u32) << 12 | gpr(*a) << 5 | *nzcv as u32)
             }
@@ -2062,6 +2070,9 @@ mod tests {
         // tst w9, #1 / tst x3, #0x100000000
         assert_eq!(one(Inst::TstImm { wide: false, a: x(9), imm: 1 }), [0x7200013f]);
         assert_eq!(one(Inst::TstImm { wide: true, a: x(3), imm: 1 << 32 }), [0xf260007f]);
+        assert_eq!(one(Inst::TstImm { wide: false, a: x(9), imm: 0xff0 }), [0x721c1d3f]);
+        assert_eq!(one(Inst::Tst { wide: false, a: x(9), b: x(10) }), [0x6a0a013f]);
+        assert_eq!(one(Inst::Tst { wide: true, a: x(3), b: x(28) }), [0xea1c007f]);
         // cmn w1, #5 / cmn x1, #5, lsl #12
         assert_eq!(one(Inst::CmnImm { wide: false, a: x(1), imm: 5 }), [0x3100143f]);
         assert_eq!(one(Inst::CmnImm { wide: true, a: x(1), imm: 5 << 12 }), [0xb140143f]);

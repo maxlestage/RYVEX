@@ -233,10 +233,12 @@ pub enum Inst {
         b: Reg,
     },
     /// `test a, imm`: the flags of `a & imm` (`test al, imm8` when the
-    /// immediate fits a byte and `a` has one).
+    /// immediate fits a byte and `a` has one). With `sign`, the sign is
+    /// read too, which is bit 31: that of the byte form is bit 7.
     TestImm {
         a: Reg,
         imm: u32,
+        sign: bool,
     },
     Imul {
         dst: Reg,
@@ -1885,8 +1887,8 @@ impl Asm {
             Inst::Alu { op, dst, src } => self.rr(&[(*op as u8) * 8 + 1], n(*src), n(*dst)),
             Inst::AluImm { op, dst, imm } => self.alu_imm(*op, n(*dst), *imm),
             Inst::Test { a, b } => self.rr(&[0x85], n(*b), n(*a)),
-            Inst::TestImm { a, imm } => {
-                if *imm <= 0xff && has_byte(n(*a)) {
+            Inst::TestImm { a, imm, sign } => {
+                if *imm <= if *sign { 0x7f } else { 0xff } && has_byte(n(*a)) {
                     self.rr(&[0xf6], 0, n(*a));
                     self.b(*imm as u8)
                 } else {
@@ -2627,9 +2629,9 @@ mod tests {
         assert_eq!(bytes(Inst::ImulImm { dst: r(EAX), src: r(ECX), imm: 7 }), [0x6b, 0xc1, 0x07]);
         assert_eq!(bytes(Inst::ImulImm { dst: r(ESI), src: r(EDI), imm: -1000 }), [0x69, 0xf7, 0x18, 0xfc, 0xff, 0xff]);
         // test cl, 1 / test esi, 1 / test edx, 0x1000
-        assert_eq!(bytes(Inst::TestImm { a: r(ECX), imm: 1 }), [0xf6, 0xc1, 0x01]);
-        assert_eq!(bytes(Inst::TestImm { a: r(ESI), imm: 1 }), [0xf7, 0xc6, 0x01, 0, 0, 0]);
-        assert_eq!(bytes(Inst::TestImm { a: r(EDX), imm: 0x1000 }), [0xf7, 0xc2, 0, 0x10, 0, 0]);
+        assert_eq!(bytes(Inst::TestImm { a: r(ECX), imm: 1, sign: false }), [0xf6, 0xc1, 0x01]);
+        assert_eq!(bytes(Inst::TestImm { a: r(ESI), imm: 1, sign: false }), [0xf7, 0xc6, 0x01, 0, 0, 0]);
+        assert_eq!(bytes(Inst::TestImm { a: r(EDX), imm: 0x1000, sign: false }), [0xf7, 0xc2, 0, 0x10, 0, 0]);
         // mov dword [esp + 8], 5
         let arg = Inst::StoreArgImm { imm: Imm::K(5), off: 8 };
         assert_eq!(bytes(arg), [0xc7, 0x44, 0x24, 0x08, 0x05, 0, 0, 0]);

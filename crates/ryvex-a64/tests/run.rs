@@ -1168,3 +1168,36 @@ b0:
     assert_eq!(words.iter().filter(|&&w| w & 0xffff_8000 == 0xa941_0000).count(), 1, "{words:x?}");
     assert!(words.iter().all(|&w| w >> 26 != 0b100101), "{words:x?}");
 }
+
+/// The bits of a value compared with 0 ([`ryvex_codegen::bits`]), as the
+/// interpreter has them.
+#[test]
+fn bits_compared_with_zero() {
+    check("tested_bits", &ryvex_codegen::bits::sample_program());
+}
+
+/// `x & mask` read only by a comparison with 0 is not made: `tst`, then what
+/// reads the flags. (The words are those of llvm-mc.)
+#[test]
+fn bits_are_tested_without_an_and() {
+    let words = |ty: &str, mask: &str, cond: &str| -> Vec<u32> {
+        let text = format!(
+            "export fn @f({ty}, {ty}) -> i8 {{\nb0:\n  v0:{ty} = param 0\n  v1:{ty} = {mask}\n  v2:{ty} = and v0, v1\n  \
+             v3:{ty} = iconst 0\n  v4:i8 = icmp {cond} v2, v3\n  ret v4\n}}\n"
+        );
+        let f = ryvex_a64::compile_function(&parse::module(&text).unwrap().functions[0]).unwrap();
+        f.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    };
+    // tst w0, #0xff0; tst x0, #0xff0; tst w0, w1; tst x0, x1
+    for (ty, mask, cond, want) in [
+        ("i32", "iconst 4080", "eq", 0x721c_1c1f),
+        ("i64", "iconst 4080", "sgt", 0xf27c_1c1f),
+        ("i32", "param 1", "ne", 0x6a01_001f),
+        ("i64", "param 1", "slt", 0xea01_001f),
+    ] {
+        assert!(words(ty, mask, cond).contains(&want), "{ty} {mask} {cond}: {:08x?}", words(ty, mask, cond));
+    }
+    // The order of integers without a sign reads the carry, which `tst`
+    // clears and a comparison with 0 sets: `and`, then `cmp`.
+    assert!(!words("i32", "param 1", "ugt").contains(&0x6a01_001f));
+}

@@ -165,6 +165,19 @@ fn unsigned(c: ICond) -> ICond {
     }
 }
 
+/// What sets the flags of `x & y` compared with 0, the `and` not made (see
+/// [`Lower::tested`]).
+enum Tested {
+    /// `test x, y`.
+    Regs(Value, Value),
+    /// `test x, imm`, and whether the sign is read.
+    Imm(Value, u32, bool),
+    /// The same of the high half of an `i64`.
+    High(Value, u32),
+    /// `test r, r`, of a register that is not 0 when the bits are not.
+    Truth(Reg),
+}
+
 /// A word of the arguments of a call.
 #[derive(Clone, Copy, Debug)]
 enum Word {
@@ -440,6 +453,26 @@ pub fn lower(
     for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
         *fused |= again;
     }
+    // The bits of a value (`and x, y`) read only by a comparison with 0, a
+    // branch or a choice: these test them, `test x, y` as clang writes it,
+    // and the `and` is not made, nor the copy of `x` before it.
+    for &b in &p.order {
+        let bits = |cond: ICond, c: Value| p.uses[c.index()] == 1 && l.tested(cond, c).is_some();
+        let mut made: Vec<Value> = vec![];
+        for &v in &f.block(b).insts {
+            match *f.inst(v) {
+                I::Icmp(cond, a, z) if l.konst(z) == Some(0) && bits(cond, a) => made.push(a),
+                I::Select(c, ..) if bits(ICond::Ne, c) && l.float_select(v).is_none() => made.push(c),
+                _ => {}
+            }
+        }
+        if let Term::Br(c, ..) = f.block(b).term
+            && bits(ICond::Ne, c)
+        {
+            made.push(c);
+        }
+        made.iter().for_each(|m| l.fused[m.index()] = true);
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -452,10 +485,9 @@ pub fn lower(
         }
         let data = f.block(b);
         // A comparison read by the branch of its block alone sets the
-        // flags of the branch; so does a mask of bits by a constant (`test
-        // x, imm`, as clang writes it).
+        // flags of the branch.
         if let Term::Br(c, ..) = data.term
-            && (matches!(f.inst(c), I::Icmp(..)) || l.tested(c).is_some())
+            && matches!(f.inst(c), I::Icmp(..))
             && p.uses[c.index()] == 1
             && data.insts.contains(&c)
         {
@@ -751,12 +783,55 @@ impl Lower<'_> {
         }
     }
 
-    /// For `c = and x, k` of 32 bits or less, `k` a constant: `x` and `k`,
-    /// which `test x, k` reads.
-    fn tested(&self, c: Value) -> Option<(Value, u32)> {
-        match *self.p.func.inst(c) {
-            I::Bin(BinOp::And, x, k, _) if self.ty(c) != Type::I64 => Some((x, self.konst(k)? as u32)),
-            _ => None,
+    /// For the bits `a = and x, y` of integers, what sets the flags of a
+    /// comparison `cond` of them with 0, if one instruction does: for the
+    /// order of a narrow integer, whose sign is not that of its register, or
+    /// for bits in both halves of an `i64`, none does.
+    fn tested(&self, cond: ICond, a: Value) -> Option<Tested> {
+        let I::Bin(BinOp::And, x, y, _) = *self.p.func.inst(a) else { return None };
+        let t = self.ty(a);
+        let zero = matches!(cond, ICond::Eq | ICond::Ne);
+        if !(t.is_int() || t == Type::Ptr) || !zero && !matches!(t, Type::I32 | Type::Ptr) {
+            return None;
+        }
+        let (x, y) = if self.konst(x).is_some() { (y, x) } else { (x, y) };
+        match self.konst(y).map(|k| k & t.mask()) {
+            Some(k) if t == Type::I64 => match (k as u32, (k >> 32) as u32) {
+                (k, 0) => Some(Tested::Imm(x, k, false)),
+                (0, k) => Some(Tested::High(x, k)),
+                _ => None,
+            },
+            Some(k) => Some(Tested::Imm(x, k as u32, !zero)),
+            None if t == Type::I64 => None,
+            None => Some(Tested::Regs(x, y)),
+        }
+    }
+
+    fn test(&mut self, t: Tested) {
+        match t {
+            Tested::Regs(x, y) => {
+                let (a, b) = (self.reg(x), self.reg(y));
+                self.e(Inst::Test { a, b })
+            }
+            Tested::Imm(x, imm, sign) => {
+                let a = self.reg(x);
+                self.e(Inst::TestImm { a, imm, sign })
+            }
+            Tested::Truth(r) => self.e(Inst::Test { a: r, b: r }),
+            Tested::High(x, imm) => {
+                let (_, a) = self.pair(x);
+                self.e(Inst::TestImm { a, imm, sign: false })
+            }
+        }
+    }
+
+    /// What tests the integer `c` against 0 with no code before it, the
+    /// flags being set by [`Lower::test`]; else the register that is not 0
+    /// when `c` is not ([`Lower::truth`]), computed here.
+    fn tested_or_truth(&mut self, c: Value) -> Tested {
+        match self.tested(ICond::Ne, c) {
+            Some(t) if self.fused[c.index()] => t,
+            _ => Tested::Truth(self.truth(c)),
         }
     }
 
@@ -1305,19 +1380,19 @@ impl Lower<'_> {
             I::Select(..) if let Some(choice) = self.float_select(v) => self.choose_float(v, choice),
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
-                let rc = self.truth(c);
+                let bits = self.tested_or_truth(c);
                 if t == Type::I64 {
                     let ((dl, dh), (al, ah), (bl, bh)) = (self.pair(v), self.pair(a), self.pair(b));
                     self.mov(dl, bl);
                     self.mov(dh, bh);
-                    self.e(Inst::Test { a: rc, b: rc });
+                    self.test(bits);
                     self.e(Inst::Cmov { cc: Cc::Ne, dst: dl, src: al });
                     self.e(Inst::Cmov { cc: Cc::Ne, dst: dh, src: ah });
                 } else {
                     let (ra, rb) = (self.reg(a), self.reg(b));
                     let d = self.reg(v);
                     self.mov_t(t, d, rb);
-                    self.e(Inst::Test { a: rc, b: rc });
+                    self.test(bits);
                     if t.is_float() {
                         self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
                     } else {
@@ -1465,6 +1540,13 @@ impl Lower<'_> {
     /// when `a c b` does.
     fn compare(&mut self, c: ICond, a: Value, b: Value) -> Cc {
         let t = self.ty(a);
+        if self.fused[a.index()]
+            && self.konst(b) == Some(0)
+            && let Some(bits) = self.tested(c, a)
+        {
+            self.test(bits);
+            return icc(if t == Type::Ptr { unsigned(c) } else { c });
+        }
         if t == Type::I64 {
             return self.compare64(c, a, b);
         }
@@ -2269,19 +2351,13 @@ impl Lower<'_> {
                     self.phi_copies(b, to);
                     self.code.early.push(self.p.copied(b, to, &[&self.lo, &self.hi]));
                 }
-                let cc = if self.fused[c.index()]
-                    && let Some((x, k)) = self.tested(c)
-                {
-                    let r = self.reg(x);
-                    self.e(Inst::TestImm { a: r, imm: k });
-                    Cc::Ne
-                } else if self.fused[c.index()] {
-                    let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
-                    self.compare(cond, a, b)
-                } else {
-                    let r = self.truth(c);
-                    self.e(Inst::Test { a: r, b: r });
-                    Cc::Ne
+                let cc = match *f.inst(c) {
+                    I::Icmp(cond, a, b) if self.fused[c.index()] => self.compare(cond, a, b),
+                    _ => {
+                        let bits = self.tested_or_truth(c);
+                        self.test(bits);
+                        Cc::Ne
+                    }
                 };
                 let (ti, ei) = (self.block_index(then), self.block_index(other));
                 if next == Some(then) {

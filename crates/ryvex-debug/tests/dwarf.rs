@@ -296,6 +296,7 @@ fn every_backend_maps_its_code() {
                     let free = matches!(f.inst(v), ryvex_ir::Inst::Phi(_) | ryvex_ir::Inst::Param(_));
                     let fused = name_fuses(f, v)
                         || name == "x86-64" && x86_64_fuses(f, v)
+                        || name == "i686" && i686_fuses(f, v)
                         || name == "aarch64" && aarch64_fuses(f, v)
                         || truncation_stored(name, f, v);
                     assert!(free || marked(v) || fused, "{name}: @{} {v:?}", f.name);
@@ -344,7 +345,8 @@ fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
 /// them, which have no mark of their own: a load read once (`add rax,
 /// [mem]`, `addsd xmm0, [mem]`, `add [mem], rax` with the store of its
 /// operation), an operation of integers only stored where it read
-/// (`add [mem], rax`), and an address read only by loads and stores, or
+/// (`add [mem], rax`), an `and` read once, by a comparison, a selection or a
+/// branch (`test rax, 4`), and an address read only by loads and stores, or
 /// made a `ptr` for them (`[rbx + rcx * 8]`).
 fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     use ryvex_ir::{BinOp, CastOp, Inst};
@@ -352,9 +354,32 @@ fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     match *f.inst(v) {
         Inst::Load(..) => users.len() == 1,
         Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
+        Inst::Bin(BinOp::And, ..) if bits_tested(f, v, &users) => true,
         Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
             matches!(users[..], [u] if matches!(*f.inst(u), Inst::Store(x, ..) if x == v))
         }
+        _ => false,
+    }
+}
+
+/// On i686, the `and` read once, by a comparison, a selection or a branch
+/// (`test eax, 4`).
+fn i686_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
+    matches!(f.inst(v), ryvex_ir::Inst::Bin(ryvex_ir::BinOp::And, ..)) && bits_tested(f, v, &users(f, v))
+}
+
+/// Whether a comparison with 0, a selection on it or a branch is all that
+/// reads `v`: they may test its bits themselves.
+fn bits_tested(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
+    use ryvex_ir::{Inst, Term};
+    let branches = f.blocks.iter().filter(|b| matches!(b.term, Term::Br(c, ..) if c == v)).count();
+    match *users {
+        [] => branches == 1,
+        [u] if branches == 0 => match *f.inst(u) {
+            Inst::Icmp(_, a, z) => a == v && matches!(f.inst(z), Inst::Iconst(0)),
+            Inst::Select(c, a, b) => c == v && a != v && b != v,
+            _ => false,
+        },
         _ => false,
     }
 }

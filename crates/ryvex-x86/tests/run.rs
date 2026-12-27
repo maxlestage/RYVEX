@@ -1598,3 +1598,38 @@ b4:
     assert_eq!(count(0xf2, 0x59), 1, "mulsd {code:02x?}");
     assert_eq!(count(0xf2, 0x58), 2, "addsd {code:02x?}");
 }
+
+/// The bits of a value compared with 0 ([`ryvex_codegen::bits`]), as the
+/// interpreter has them.
+#[test]
+fn bits_compared_with_zero() {
+    check("tested_bits", &ryvex_codegen::bits::sample_program());
+}
+
+/// `x & mask` read only by what compares it with 0 is not made: `test`. (The
+/// bytes are those of llvm-mc.)
+#[test]
+fn bits_are_tested_without_an_and() {
+    let code = |ty: &str, mask: &str, cond: &str| {
+        let text = format!(
+            "export fn @f({ty}, {ty}) -> i8 {{\nb0:\n  v0:{ty} = param 0\n  v1:{ty} = {mask}\n  v2:{ty} = and v0, v1\n  \
+             v3:{ty} = iconst 0\n  v4:i8 = icmp {cond} v2, v3\n  ret v4\n}}\n"
+        );
+        ryvex_x86::compile_function(&parse::module(&text).unwrap().functions[0]).unwrap().code
+    };
+    let cases: [(&str, &str, &str, &[u8]); 5] = [
+        // test al, 0x80; sete
+        ("i32", "iconst 128", "eq", &[0xf6, 0xc0, 0x80, 0x0f, 0x94]),
+        // test eax, 0x80; setl: the sign is bit 31, not that of the byte.
+        ("i32", "iconst 128", "slt", &[0xf7, 0xc0, 0x80, 0, 0, 0, 0x0f, 0x9c]),
+        // Of the low half, of the high half.
+        ("i64", "iconst 1", "ne", &[0xf6, 0xc0, 1, 0x0f, 0x95]),
+        ("i64", "iconst 4294967296", "ne", &[0xf6, 0xc0, 1, 0x0f, 0x95]),
+        // test eax, ecx; setne
+        ("i32", "param 1", "ne", &[0x85, 0xc8, 0x0f, 0x95]),
+    ];
+    for (ty, mask, cond, want) in cases {
+        let code = code(ty, mask, cond);
+        assert!(code.windows(want.len()).any(|w| w == want), "{ty} {mask} {cond}: {code:02x?}");
+    }
+}
