@@ -352,9 +352,13 @@
 //! arguments of the first. On Windows the functions `sysv_abi` with variable
 //! arguments are refused.
 //!
-//! Not supported, with an error: `ifunc`, `cleanup`, and the conventions of
-//! i686, and `ms_abi` on macOS, where they change a call (a function that is
-//! only declared with one may stay unused);
+//! The variables with the attribute `cleanup` are cleaned at the end of
+//! their scopes, and with [`Options::exceptions`] when an exception leaves
+//! them (but on macOS, where it is refused).
+//!
+//! Not supported, with an error: the conventions of i686, and `ms_abi` on
+//! macOS, where they change a call (a function that is only declared with
+//! one may stay unused);
 //! `_Imaginary`; `asm` outside of the functions, the functions of assembly
 //! alone (`naked`) and the global variables in a register; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
@@ -525,9 +529,10 @@ pub struct Options {
     /// an `extern inline` one is only there to be inlined.
     pub gnu89_inline: bool,
     /// `-fexceptions`: an exception of C++ may go through the functions of
-    /// the unit, where a variable with the attribute `cleanup` would have to
-    /// be cleaned on its way, which RYVEX does not do: the attribute is
-    /// then refused.
+    /// the unit (or the end of a thread, by `pthread_exit`), and cleans the
+    /// variables with the attribute `cleanup` on its way, as GCC and clang
+    /// do: their functions have the personality routine of C
+    /// (`__gcc_personality_v0`). The attribute is then refused on macOS.
     pub exceptions: bool,
     /// Whether the caller assembles the text of `asm("...")` out of the
     /// functions ([`Compiled::assembly`]); it is refused otherwise.

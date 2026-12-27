@@ -661,8 +661,10 @@ enum Scoped {
     /// That of an array of variable length: the stack pointer before it,
     /// which gives its memory back.
     Array(Value),
-    /// That of a variable with the attribute `cleanup`: the call to make.
-    Cleanup(Rc<Expr>),
+    /// That of a variable with the attribute `cleanup`: the call to make,
+    /// and the landing block of the calls it is the innermost one around,
+    /// once there is one ([`FnGen::landing`]).
+    Cleanup(Rc<Expr>, Option<Block>),
 }
 
 /// A value computed by an expression.
@@ -814,6 +816,9 @@ struct FnGen<'a> {
     /// The scopes the current statement is in that something is done for when
     /// they are left, by their end or by a jump, outermost first.
     scoped: Vec<Scoped>,
+    /// How many of them an exception has still to leave, where some are left
+    /// already ([`FnGen::clean`]); all of them elsewhere.
+    unleft: Option<usize>,
     /// How many of these scopes are around the end of each loop and
     /// `switch` around the statement (`break`), and the next turn of each
     /// loop (`continue`).
@@ -993,6 +998,7 @@ impl<'a> FnGen<'a> {
             breaks: vec![],
             conts: vec![],
             scoped: vec![],
+            unleft: None,
             break_scoped: vec![],
             cont_scoped: vec![],
             switches: vec![],
@@ -3386,7 +3392,7 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
             Stmt::Asm(a) => self.asm(a)?,
-            Stmt::Cleanup(call) => self.scoped.push(Scoped::Cleanup(call.clone())),
+            Stmt::Cleanup(call) => self.scoped.push(Scoped::Cleanup(call.clone(), None)),
             Stmt::Leave => {
                 for k in (0..self.scoped.len()).rev() {
                     self.clean(k)?;
@@ -3425,19 +3431,65 @@ impl<'a> FnGen<'a> {
                 Scoped::Array(sp) => {
                     self.push(Inst::StackRestore(sp), None);
                 }
-                Scoped::Cleanup(_) => self.clean(k)?,
+                Scoped::Cleanup(..) => self.clean(k)?,
             }
         }
         Ok(())
     }
 
-    /// The call of the scope `k` of [`FnGen::scoped`], if it has one.
+    /// The call of the scope `k` of [`FnGen::scoped`], if it has one. An
+    /// exception that this call throws leaves the scopes around `k` alone.
     fn clean(&mut self, k: usize) -> Result<()> {
-        if let Scoped::Cleanup(call) = &self.scoped[k] {
+        if let Scoped::Cleanup(call, _) = &self.scoped[k] {
             let call = call.clone();
-            self.expr(&call)?;
+            let unleft = self.unleft.replace(k);
+            let done = self.expr(&call);
+            self.unleft = unleft;
+            done?;
         }
         Ok(())
+    }
+
+    /// Refuses a call made through the image of its registers where an
+    /// exception would have to leave the scope of a `cleanup`: no unwinder
+    /// walks the code that makes such a call.
+    fn no_landing(&mut self, loc: Loc) -> Result<()> {
+        match self.landing()? {
+            Some(_) => err(
+                loc,
+                "with -fexceptions, a call that passes or returns such a type in the scope of a variable with the \
+                 attribute 'cleanup' is not supported",
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// With `-fexceptions`, where an exception thrown through a call made
+    /// here arrives, if it leaves the scope of a variable with the attribute
+    /// `cleanup`: a landing block that makes the calls of these scopes, the
+    /// innermost first, and lets the exception go on. The personality routine
+    /// is that of C, which stops no exception.
+    fn landing(&mut self) -> Result<Option<Block>> {
+        let around = self.unleft.unwrap_or(self.scoped.len());
+        let innermost = self.scoped[..around].iter().rposition(|s| matches!(s, Scoped::Cleanup(..)));
+        let Some(k) = innermost.filter(|_| self.unit.exceptions) else { return Ok(None) };
+        if let Scoped::Cleanup(_, Some(block)) = self.scoped[k] {
+            return Ok(Some(block));
+        }
+        let personality = if self.unit.os == Os::Windows { "__gcc_personality_seh0" } else { "__gcc_personality_v0" };
+        self.func.personality = Some(personality.into());
+        let block = self.new_block();
+        let from = std::mem::replace(&mut self.cur, block);
+        let exception = self.push(Inst::LandingPad { cleanup: true, clauses: vec![] }, Some(T::Ptr));
+        for k in (0..=k).rev() {
+            self.clean(k)?;
+        }
+        self.term(Term::Resume(exception));
+        self.cur = from;
+        if let Scoped::Cleanup(_, landing) = &mut self.scoped[k] {
+            *landing = Some(block);
+        }
+        Ok(Some(block))
     }
 
     fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
@@ -5142,7 +5194,7 @@ impl<'a> FnGen<'a> {
                 // Its arrays of variable length give back their memory, unless
                 // the value is still read there; what a `cleanup` changes is
                 // not the value.
-                let cleaned = self.scoped[outer..].iter().any(|s| matches!(s, Scoped::Cleanup(_)));
+                let cleaned = self.scoped[outer..].iter().any(|s| matches!(s, Scoped::Cleanup(..)));
                 let v = match v {
                     RV::Mem(at) if cleaned => {
                         let place = self.slot(self.size(ty).next_multiple_of(8), self.types.align(ty));
@@ -6318,6 +6370,7 @@ impl<'a> FnGen<'a> {
             } else {
                 self.call_image(function, &ir_args, &quads, sig.sret, &rets, quad_ret)
             };
+            self.no_landing(loc)?;
             return self.results(results, &sig, ret_ty, sret_slot);
         }
         let inst = self.call_inst(target, ir_args, sig.sret);
@@ -6837,6 +6890,11 @@ impl<'a> FnGen<'a> {
             .map(|(i, &t)| self.push(Inst::Result(call, i as u32 + 1), Some(t)))
             .collect();
         let results = std::iter::once(call).chain(extras).collect();
+        if let Some(landing) = self.landing()? {
+            let next = self.new_block();
+            self.term(Term::Invoke(next, landing));
+            self.cur = next;
+        }
         self.results(results, sig, ret_ty, sret)
     }
 
@@ -7055,6 +7113,7 @@ impl<'a> FnGen<'a> {
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
             let stack = 8 * (args.len() - ng - 2 * nf) as u32;
             let results = self.call_with_image(function, at, stack, &rets, quad_ret);
+            self.no_landing(loc)?;
             return self.results(results, &sig, ret_ty, sret_slot);
         }
         let mut params = params;
@@ -7114,6 +7173,7 @@ impl<'a> FnGen<'a> {
                     "a call that passes a vector of 32 bytes after eight vectors and floats is not supported",
                 );
             };
+            self.no_landing(loc)?;
             return self.results(results, sig, ret_ty, sret_slot);
         }
         if !own {

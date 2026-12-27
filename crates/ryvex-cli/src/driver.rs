@@ -93,8 +93,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)
                    unless __attribute__((visibility(\"default\"))) says otherwise
                    (the other attributes of symbols are followed too: weak, weakref,
-                   alias, section, used, retain, and #pragma weak; ifunc, and alias
-                   for macOS, are refused)
+                   alias, section, used, retain, and #pragma weak; ifunc on Linux
+                   for x86-64, AArch64, ARMv7, RISC-V 64 and s390x; ifunc
+                   elsewhere, and alias for macOS, are refused)
   -fcommon         the variables defined without a value are common symbols, of
                    which the linker makes one for the objects that define the same
                    (ELF only; refused for Windows and macOS); -fno-common, the
@@ -104,8 +105,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fstack-clash-protection, -fno-plt, -flto, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=...
                    accepted with no effect (no CET, no LTO)
-  -fexceptions     refuses the attribute cleanup, whose functions would not be
-                   called when an exception passes; nothing else
+  -fexceptions     the functions of the attribute cleanup are called when an
+                   exception of C++ or the end of a thread passes too (refused
+                   on macOS); nothing else
   -fno-omit-frame-pointer, -fomit-frame-pointer   x86-64: rbp kept as the frame
                    pointer of every function, or not, as clang: kept at -O0 on Linux
                    and FreeBSD, left out otherwise (rbp is one more register), always

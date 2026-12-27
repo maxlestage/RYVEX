@@ -699,6 +699,10 @@ pub struct Unit {
     /// gives its address ([`ryvex_codegen::tls`]), for ELF in the model clang
     /// chooses. On the targets that have neither, `_Thread_local` is refused.
     pub elf_tls: bool,
+    /// An exception may go through the functions of the unit
+    /// ([`crate::Options::exceptions`]), and cleans the variables with the
+    /// attribute `cleanup` on its way.
+    pub exceptions: bool,
     /// The unit names `_Atomic`: its loads and stores carry no type tag
     /// ([`ryvex_ir::TypeTag`]), so that the optimizer keeps in their loops
     /// the plain accesses of a program that shares memory between threads.

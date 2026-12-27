@@ -211,3 +211,78 @@ fn functions_the_loader_chooses_refused() {
     // Declared twice the same, weak, and by the text of the IR.
     accepted(&dir, &format!("{r}{f}{f}int f(int) __attribute__((weak));\nint g(void) {{ return f(1); }}\n"), &["-O2"]);
 }
+
+/// `cleanup` with `-fexceptions`: the exceptions of C++ that go through the
+/// functions of RYVEX, and the ends of threads, clean what those of GCC
+/// clean.
+#[test]
+fn variables_cleaned_by_exceptions() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("cleanup");
+    build(&dir, "g++", &["-O1", "-c", &source("cleanup_throws.cpp"), "-o", "throws.o"]);
+    let (cleanup, threads) = (source("cleanup.c"), source("cleanup_threads.c"));
+    let programs = |compiler: &str, options: &[&str]| {
+        build(&dir, compiler, &[options, &["-fexceptions", "-c", &cleanup, "-o", "cleanup.o"]].concat());
+        build(&dir, compiler, &[options, &["-fexceptions", "-c", &threads, "-o", "threads.o"]].concat());
+        build(&dir, "g++", &["-no-pie", "cleanup.o", "throws.o", "-o", "cleanup"]);
+        build(&dir, "gcc", &["-no-pie", "threads.o", "-o", "threads", "-lpthread"]);
+        ["cleanup", "threads"].map(|p| {
+            let out = run(&dir, p, &[]);
+            assert!(out.status.success(), "{compiler} {options:?}: {p}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        })
+    };
+    let want = programs("gcc", &["-O1"]);
+    assert!(want[0].contains("throws double 1.5") && want[1].matches("done").count() == 6, "{want:?}");
+    for options in [&["-O0"][..], &["-O1"], &["-O2"], &["-O2", "-fPIC"], &["-O2", "-g"], &["-O0", "-g"]] {
+        let got = programs("ryvex", options);
+        assert_eq!(got[0], want[0], "{options:?}");
+        assert_eq!(got[1], want[1], "{options:?}");
+    }
+    let clean = "void f(int *);\nvoid h(void);\nvoid g(void) { int x __attribute__((cleanup(f))); h(); }\n";
+    let wanted = "the attribute 'cleanup' is not supported with -fexceptions on this target";
+    refused(&dir, clean, &["-fexceptions", "--target", "aarch64-macos"], wanted);
+    // A call that gives its registers through memory, which no unwinder
+    // walks.
+    let pointer =
+        clean.replace("void h(void);", "extern int (*h)(const char *, ...);").replace("h();", "h(\"\", 1.5);");
+    let wanted = "passes or returns such a type in the scope of a variable with the attribute 'cleanup'";
+    refused(&dir, &pointer, &["-fexceptions"], wanted);
+    accepted(&dir, &pointer, &[]);
+    // Nothing is said of exceptions without the option.
+    accepted(&dir, clean, &["--target", "aarch64-macos"]);
+}
+
+/// The threads that end in the scope of a `cleanup`, under QEMU.
+#[test]
+fn variables_cleaned_by_the_end_of_a_thread_elsewhere() {
+    let dir = TempDir::new("cleanup-cross");
+    let done = "done 2\ndone 3\ndone 4\ndone 5\npushed one\ndone 1\nleft\n";
+    let want = format!("{done}pushed two\ndone 50\n1\n");
+    for (triple, qemu) in [
+        ("aarch64-linux-gnu", "qemu-aarch64"),
+        ("arm-linux-gnueabihf", "qemu-arm"),
+        ("riscv64-linux-gnu", "qemu-riscv64"),
+        ("powerpc64le-linux-gnu", "qemu-ppc64le"),
+        ("s390x-linux-gnu", "qemu-s390x"),
+        ("mips64el-linux-gnuabi64", "qemu-mips64el"),
+        ("sparc64-linux-gnu", "qemu-sparc64"),
+    ] {
+        let Some(sysroot) = cross(triple, qemu) else { continue };
+        // Those of the host stand in for them otherwise, with another
+        // buffer for pthread_cleanup_push.
+        if !sysroot.join("include/linux/limits.h").is_file() {
+            eprintln!("{triple}: skipped: its headers are not whole");
+            continue;
+        }
+        let (to, threads) = (format!("--target={triple}"), source("cleanup_threads.c"));
+        for level in ["-O0", "-O2"] {
+            build(&dir, "ryvex", &[&to, level, "-fexceptions", "-c", &threads, "-o", "threads.o"]);
+            build(&dir, "ryvex", &[&to, "-static", "threads.o", "-o", "threads"]);
+            let got = Command::new(qemu).arg("./threads").current_dir(&dir.0).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&got.stdout), want, "{triple} {level}: {got:?}");
+        }
+    }
+}

@@ -751,6 +751,7 @@ pub fn parse_packed(
             let mut unit = std::mem::take(&mut p.unit);
             unit.types = std::mem::take(&mut p.types);
             unit.common = dialect.common;
+            unit.exceptions = dialect.exceptions;
             unit.limited_range = dialect.limited_range;
             Ok(unit)
         }
@@ -4181,8 +4182,8 @@ impl Parser {
     fn cleanup(&mut self, function: usize, id: u32, loc: Loc) -> Result<Expr> {
         let after = std::mem::replace(&mut self.pos, function);
         let at = self.loc();
-        if self.dialect.exceptions {
-            return err(at, "the attribute 'cleanup' is not supported with -fexceptions");
+        if self.dialect.exceptions && (self.os == Os::Macos || self.arch == Arch::Wasm32) {
+            return err(at, "the attribute 'cleanup' is not supported with -fexceptions on this target");
         }
         let name = self.peek().text.clone();
         let mut callee = self.primary()?;

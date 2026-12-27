@@ -57,10 +57,11 @@ fn cleanups() {
     // A `case` in the scope of one the whole `switch` is in.
     let around = format!("{clean}void g(int n) {{ int x C = n; switch (n) {{ case 1: x++; default:; }} }}\n");
     ryvex_c::compile_str("t.c", &around, &Options::new(Arch::X86_64, Level::O0)).expect("a switch in the scope");
-    // Nothing is called when an exception passes.
-    let opts = Options { exceptions: true, ..Options::new(Arch::X86_64, Level::O0) };
+    // Nothing would be called there when an exception passes.
+    let macos = Options::for_target(Target::new(Arch::X86_64, Os::Macos), Level::O0);
+    let opts = Options { exceptions: true, ..macos };
     let src = "void f(int *);\nvoid g(void) { int x __attribute__((cleanup(f))); }\n";
-    check_as(opts, src, 2, 45, "the attribute 'cleanup' is not supported with -fexceptions");
+    check_as(opts, src, 2, 45, "the attribute 'cleanup' is not supported with -fexceptions on this target");
 }
 
 /// The unions of GNU C a parameter takes the members of.
