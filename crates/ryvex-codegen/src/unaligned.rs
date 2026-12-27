@@ -10,6 +10,9 @@
 //! a `ptr` through the integer of its bits. A value of 8 bytes on a target
 //! of 32-bit registers is two words, each put together alone.
 //!
+//! A value that is only copied, from one such address to another in the same
+//! block, is never put together: its pieces are read, then written.
+//!
 //! The pieces say their alignment, that of their size
 //! ([`InstData::align`]).
 //!
@@ -55,6 +58,28 @@ impl Target {
     }
 }
 
+/// The pieces of the copies of a block ([`copies`]) in registers at once.
+const COPIED: u32 = 16;
+
+/// The loads of a block whose value goes to a store of the block alone, both
+/// to split (`todo`), with the alignment of the pieces of the two.
+fn copies(f: &Function, insts: &[Value], uses: &[u32], todo: impl Fn(&Function, Value) -> bool) -> Vec<(Value, u32)> {
+    let mut found: Vec<(Value, u32)> = vec![];
+    let (mut loads, mut named) = (vec![], vec![]);
+    for &v in insts {
+        match *f.inst(v) {
+            Inst::Load(..) if uses[v.index()] == 1 && todo(f, v) => loads.push(v),
+            Inst::Store(x, a, _) if x != a && loads.contains(&x) && todo(f, v) => {
+                found.push((x, f.align(x).unwrap_or(1).min(f.align(v).unwrap_or(1))));
+            }
+            Inst::Debug(_, DebugValue::Value(x)) => named.push(x),
+            _ => {}
+        }
+    }
+    found.retain(|c| !named.contains(&c.0));
+    found
+}
+
 /// The function with each load and store that [`Function::align`] says is
 /// less aligned than the target wants made of accesses it takes (see the
 /// module's documentation). A load keeps its value; a store becomes a
@@ -76,11 +101,15 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
         return Cow::Borrowed(f);
     }
     let mut g = f.clone();
+    let uses = f.use_counts();
     for b in 0..g.blocks.len() {
         let insts = std::mem::take(&mut g.blocks[b].insts);
         let mut out = Vec::with_capacity(insts.len());
+        let copied = copies(f, &insts, &uses, todo);
+        // The pieces of those read and not yet written.
+        let mut pieces: Vec<(Value, Vec<Value>)> = vec![];
         for v in insts {
-            if !todo(&g, v) {
+            if !todo(f, v) {
                 out.push(v);
                 continue;
             }
@@ -89,6 +118,25 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
             let inst = g.inst(v).clone();
             let mut e = Emit { g: &mut g, out: &mut out, target };
             match inst {
+                Inst::Load(a, off)
+                    if let Some(&(_, align)) = copied.iter().find(|c| c.0 == v)
+                        && pieces.iter().map(|p| p.1.len() as u32).sum::<u32>()
+                            + e.target.bytes(f.value_type(v)) / align
+                            <= COPIED =>
+                {
+                    let n = e.target.bytes(e.g.value_type(v)) / align;
+                    let read = (0..n).map(|k| e.load_piece(a, off + (k * align) as i32, align)).collect();
+                    pieces.push((v, read));
+                    g.insts[v.index()] = nop();
+                }
+                Inst::Store(x, a, off) if let Some(at) = pieces.iter().position(|p| p.0 == x) => {
+                    let read = pieces.swap_remove(at).1;
+                    let n = e.target.bytes(f.value_type(x)) / read.len() as u32;
+                    for (k, y) in read.into_iter().enumerate() {
+                        e.store_piece(y, a, off + k as i32 * n as i32, n);
+                    }
+                    g.insts[v.index()] = nop();
+                }
                 Inst::Load(a, off) => {
                     let t = e.g.value_type(v);
                     let bits = e.load(e.int(t), a, off, align);
@@ -115,6 +163,16 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
 
 fn nop() -> InstData {
     InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0 }
+}
+
+/// The integer of `n` bytes.
+fn piece(n: u32) -> Type {
+    match n {
+        1 => Type::I8,
+        2 => Type::I16,
+        4 => Type::I32,
+        _ => Type::I64,
+    }
 }
 
 /// Adds instructions at the end of a block being made.
@@ -190,6 +248,19 @@ impl Emit<'_> {
         8 * at as u64
     }
 
+    /// The `n` bytes at `a + off`, aligned to `n`.
+    fn load_piece(&mut self, a: Value, off: i32, n: u32) -> Value {
+        let x = self.push(Inst::Load(a, off), Some(piece(n)));
+        self.g.set_align(x, n);
+        x
+    }
+
+    /// Writes the `n` bytes `x` at `a + off`, aligned to `n`.
+    fn store_piece(&mut self, x: Value, a: Value, off: i32, n: u32) {
+        let s = self.push(Inst::Store(x, a, off), None);
+        self.g.set_align(s, n);
+    }
+
     /// The bits of type `t` (an integer) at `a + off`, aligned to `align`.
     fn load(&mut self, t: Type, a: Value, off: i32, align: u32) -> Value {
         let size = t.bytes();
@@ -208,16 +279,10 @@ impl Emit<'_> {
             return self.bin(BinOp::Or, words[0], words[1], Type::I64);
         }
         let n = align.clamp(1, size);
-        let piece = match n {
-            1 => Type::I8,
-            2 => Type::I16,
-            4 => Type::I32,
-            _ => Type::I64,
-        };
+        let piece = piece(n);
         let mut acc: Option<Value> = None;
         for k in 0..size / n {
-            let x = self.push(Inst::Load(a, off + (k * n) as i32), Some(piece));
-            self.g.set_align(x, n);
+            let x = self.load_piece(a, off + (k * n) as i32, n);
             let x = if piece == t { x } else { self.cast(CastOp::Zext, x, t) };
             let x = match self.shift(size, n, k) {
                 0 => x,
@@ -263,17 +328,11 @@ impl Emit<'_> {
             return;
         }
         let n = align.clamp(1, size);
-        let piece = match n {
-            1 => Type::I8,
-            2 => Type::I16,
-            4 => Type::I32,
-            _ => Type::I64,
-        };
+        let piece = piece(n);
         for k in 0..size / n {
             let s = self.shift(size, n, k);
             let y = self.piece_of(x, t, s, piece);
-            let s = self.push(Inst::Store(y, a, off + (k * n) as i32), None);
-            self.g.set_align(s, n);
+            self.store_piece(y, a, off + (k * n) as i32, n);
         }
     }
 }
@@ -415,6 +474,58 @@ b0:
         let g = &split.functions[0];
         assert!(g.blocks[0].insts.iter().all(|&v| g.hint(v).is_none()), "{g}");
         assert_eq!(interp::run_in(layout, &split, "main", &[], 1000).unwrap().code, want.code);
+    }
+
+    #[test]
+    fn a_value_copied_is_not_put_together() {
+        // Two copies over each other, one read twice, five of 8 bytes at once.
+        let text = "data mut @bytes align 8 = \"\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x11\\x12\\x13\\x14\\x15\\x16\\x17\\x18\\x21\\x22\\x23\\x24\\x25\\x26\\x27\\x28\\x31\\x32\\x33\\x34\\x35\\x36\\x37\\x38\\x41\\x42\\x43\\x44\\x45\\x46\\x47\\x48\"
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @bytes
+  v1:i64 = load v0+1 align 1
+  v2:f64 = load v0+4 align 2
+  store v1, v0+3 align 1
+  store v2, v0+7 align 1
+  v3:i32 = load v0+17 align 1
+  store v3, v0+21 align 1
+  store v3, v0+13 align 1
+  v4:i64 = load v0+9 align 1
+  v5:ptr = load v0+17 align 1
+  v6:f32 = load v0+25 align 1
+  v7:i64 = load v0+30 align 2
+  store v4, v0+17 align 1
+  store v5, v0+9 align 1
+  store v6, v0+2 align 1
+  store v7, v0+26 align 2
+  v8:i64 = load v0
+  v9:i64 = load v0+8
+  v10:i64 = load v0+16
+  v11:i64 = load v0+24
+  v12:i64 = load v0+32
+  v13:i64 = mul v8, v9
+  v14:i64 = xor v13, v10
+  v15:i64 = mul v14, v11
+  v16:i64 = add v15, v12
+  ret v16
+}
+";
+        let m = parse::module(text).unwrap();
+        verify::module(&m).unwrap();
+        for (order, ptr) in [(ByteOrder::Little, 8), (ByteOrder::Big, 8), (ByteOrder::Little, 4)] {
+            let target = Target { order, ptr, int_most: ptr, float_most: ptr, hints: false };
+            let layout = DataLayout::new(order, ptr);
+            let want = interp::run_in(layout, &m, "main", &[], 1000).unwrap();
+            let mut split = m.clone();
+            split.functions[0] = expand(&m.functions[0], target).into_owned();
+            verify::module(&split).unwrap();
+            assert_eq!(interp::run_in(layout, &split, "main", &[], 1000).unwrap().code, want.code, "{target:?}");
+            let f = &split.functions[0];
+            let shifts = f.insts.iter().filter(|d| matches!(d.inst, Inst::Bin(BinOp::Shl, ..))).count();
+            // v3, which is read twice, and v7 (and v6 on 64 bits), for which
+            // no register is left.
+            assert!((3..=9).contains(&shifts), "{target:?}: {shifts} {f}");
+        }
     }
 
     #[test]
