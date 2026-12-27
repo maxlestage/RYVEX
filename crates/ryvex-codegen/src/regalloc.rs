@@ -738,7 +738,7 @@ fn allocate_by<R: RegInfo>(
                 }
             }
             let mut phys_uses = vec![];
-            let mut phys_defs = vec![];
+            let mut written = 0u128;
             inst.regs(&mut |r, a| {
                 if !r.is_virt() {
                     let n = r.num() as usize;
@@ -746,7 +746,7 @@ fn allocate_by<R: RegInfo>(
                         phys_uses.push(n);
                     }
                     if a != Access::Use {
-                        phys_defs.push(n);
+                        written |= 1 << n;
                     }
                 }
             });
@@ -757,13 +757,13 @@ fn allocate_by<R: RegInfo>(
                 }
             }
             lost |= inst.lost() != 0;
-            let clobbers = inst.clobbers() | inst.lost();
-            for (n, ranges) in fixed.iter_mut().enumerate() {
-                if clobbers & (1 << n) != 0 || phys_defs.contains(&n) {
-                    match ranges.last_mut() {
-                        Some(r) if r.1 >= def_pos.saturating_sub(1) && r.1 >= use_pos => r.1 = r.1.max(def_pos),
-                        _ => ranges.push((def_pos, def_pos)),
-                    }
+            written |= inst.clobbers() | inst.lost();
+            while written != 0 {
+                let ranges = &mut fixed[written.trailing_zeros() as usize];
+                written &= written - 1;
+                match ranges.last_mut() {
+                    Some(r) if r.1 >= def_pos.saturating_sub(1) && r.1 >= use_pos => r.1 = r.1.max(def_pos),
+                    _ => ranges.push((def_pos, def_pos)),
                 }
             }
         }
@@ -1061,9 +1061,13 @@ fn allocate_by<R: RegInfo>(
         make_swap(code, &swaps[d].expect("a swap"));
     }
 
-    let around =
-        if lost { Around::none(code.blocks.len()) } else { around_loops(info, code, &home, flow, &fixed, &mut slots) };
-    let held = in_blocks(info, code, &home, &ranges, &fixed, &webs, runs, live_in, &around);
+    let fixed_in = fixed_in(code, block_start, &fixed);
+    let around = if lost {
+        Around::none(code.blocks.len())
+    } else {
+        around_loops(info, code, &home, flow, &fixed_in, &mut slots)
+    };
+    let held = in_blocks(info, code, &home, &ranges, &fixed_in, &webs, runs, live_in, &around);
     let folds = fold_constants(info, code, &home, &held.over, loops);
     let mut homes = crate::srcmap::active().then(|| Homes {
         places: home
@@ -1737,6 +1741,21 @@ impl Around {
     }
 }
 
+/// The registers the code itself takes somewhere in each block.
+fn fixed_in<I>(code: &VCode<I>, block_start: &[u32], fixed: &[Ranges]) -> Vec<u128> {
+    let mut taken = vec![0u128; code.blocks.len()];
+    for (p, ranges) in fixed.iter().enumerate() {
+        for &(first, last) in ranges {
+            // From the first block that ends after its start.
+            let from = block_start.partition_point(|&s| 2 * s <= first).saturating_sub(1);
+            for b in (from..code.blocks.len()).take_while(|&b| 2 * block_start[b] <= last) {
+                taken[b] |= 1 << p;
+            }
+        }
+    }
+    taken
+}
+
 /// Once registers are given: a register whose value lives through a loop
 /// that does not name it is given there to a value in memory that the loop
 /// reads and writes: the first is written to a slot on the way into the
@@ -1754,7 +1773,7 @@ fn around_loops<R: RegInfo>(
     code: &mut VCode<R::Inst>,
     home: &[Home],
     flow: &Flow,
-    fixed: &[Ranges],
+    fixed_in: &[u128],
     slots: &mut u32,
 ) -> Around {
     /// What a move on a way into the loop or out of it costs, more than it
@@ -1788,12 +1807,11 @@ fn around_loops<R: RegInfo>(
         Home::Remat if scalar(v) => Some(Place::Again(v)),
         _ => None,
     };
-    let mut names = vec![0u128; nb];
+    let mut names = fixed_in.to_vec();
     // The registers that what ends each block names: the moves at its end
     // come before, and may not change them.
     let mut ends = vec![0u128; nb];
     let mut worth: Vec<Vec<(Place, f64)>> = vec![vec![]; nb];
-    let mut position = 0u32;
     for (b, block) in code.blocks.iter_mut().enumerate() {
         for inst in &mut block.insts {
             names[b] |= inst.clobbers();
@@ -1834,14 +1852,6 @@ fn around_loops<R: RegInfo>(
                 }
             });
         }
-        let (start, end) = (2 * position, 2 * (position + block.insts.len() as u32));
-        for (p, f) in fixed.iter().enumerate() {
-            let i = f.partition_point(|r| r.1 < start);
-            if f.get(i).is_some_and(|r| r.0 < end) {
-                names[b] |= 1u128 << p;
-            }
-        }
-        position += block.insts.len() as u32;
     }
     let mut of_loop: HashMap<usize, Vec<usize>> = HashMap::new();
     for (b, heads) in loops.iter().enumerate() {
@@ -2020,7 +2030,7 @@ fn in_blocks<R: RegInfo>(
     code: &mut VCode<R::Inst>,
     home: &[Home],
     ranges: &[Ranges],
-    fixed: &[Vec<(u32, u32)>],
+    fixed_in: &[u128],
     webs: &Webs,
     runs: &[f64],
     live_in: &[Vec<u64>],
@@ -2058,7 +2068,7 @@ fn in_blocks<R: RegInfo>(
     // that hold a value where it starts; those its last instructions name;
     // and what it does with the values in memory: how much their reads are
     // worth, whether it reads one, whether it writes it.
-    let mut busy = vec![0u128; nb];
+    let mut busy = fixed_in.to_vec();
     let mut at_end = vec![0u128; nb];
     let mut used: Vec<Vec<(usize, f64, bool, bool)>> = vec![vec![]; nb];
     let mut position = 0u32;
@@ -2116,13 +2126,6 @@ fn in_blocks<R: RegInfo>(
                     }
                 }
             });
-        }
-        let (start, end) = (2 * position, 2 * (position + insts as u32));
-        for (p, f) in fixed.iter().enumerate() {
-            let i = f.partition_point(|r| r.1 < start);
-            if f.get(i).is_some_and(|r| r.0 < end) {
-                busy[b] |= 1u128 << p;
-            }
         }
         position += insts as u32;
     }
