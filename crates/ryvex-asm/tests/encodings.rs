@@ -125,21 +125,19 @@ fn compare(name: &str, machine: Machine, intel: bool, lines: &[String], tools: &
             }
         }
     }
-    if !intel {
-        // In a file too, whose lines are those the tools have.
-        let mut text = String::new();
-        for line in &taken {
-            text += &line.replace('\n', ";");
-            text += if x86 { "; .balign 16, 0xcc\n" } else { "\n" };
-        }
-        let object = file::assemble(machine, &text, name, &file::Options::default());
-        let object = object.unwrap_or_else(|e| panic!("{name}: {} refused in a file: {}", e.len(), e[0]));
-        let slot = if x86 { SLOT } else { 4 };
-        let theirs: Vec<&[u8]> = object.sections[0].bytes.chunks(slot).collect();
-        assert_eq!(theirs.len(), ours.len(), "{name}: in a file");
-        for ((line, ours), theirs) in taken.iter().zip(&ours).zip(theirs) {
-            assert_eq!(ours, theirs, "{name}: {line} in a file");
-        }
+    // In a file too, whose lines are those the tools have.
+    let mut text = String::from(if intel { ".intel_syntax noprefix\n" } else { "" });
+    for line in &taken {
+        text += &line.replace('\n', ";");
+        text += if x86 { "; .balign 16, 0xcc\n" } else { "\n" };
+    }
+    let object = file::assemble(machine, &text, name, &file::Options::default());
+    let object = object.unwrap_or_else(|e| panic!("{name}: {} refused in a file: {}", e.len(), e[0]));
+    let slot = if x86 { SLOT } else { 4 };
+    let theirs: Vec<&[u8]> = object.sections[0].bytes.chunks(slot).collect();
+    assert_eq!(theirs.len(), ours.len(), "{name}: in a file");
+    for ((line, ours), theirs) in taken.iter().zip(&ours).zip(theirs) {
+        assert_eq!(ours, theirs, "{name}: {line} in a file");
     }
     let mut results = vec![];
     for tool in tools {

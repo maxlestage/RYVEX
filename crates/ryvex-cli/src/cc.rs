@@ -675,10 +675,23 @@ fn assemble(
 fn assembled(line: &Line, machine: Machine, text: &str, name: &str, part: bool) -> Result<Object, String> {
     let mut options = ryvex_asm::file::Options { part, ..line.assembler.clone() };
     options.include.extend(line.opts.include_dirs.iter().cloned());
-    ryvex_asm::file::assemble(machine, text, name, &options).map_err(|faults| {
-        let lines: Vec<String> = faults.iter().map(|f| format!("{}:{}: error: {}", f.file, f.line, f.text)).collect();
-        lines.join("\n")
-    })
+    ryvex_asm::file::assemble(machine, text, name, &options).map_err(faults)
+}
+
+fn faults(faults: Vec<ryvex_asm::file::Fault>) -> String {
+    let lines: Vec<String> = faults.iter().map(|f| format!("{}:{}: error: {}", f.file, f.line, f.text)).collect();
+    lines.join("\n")
+}
+
+/// The object of the assembly of a module of LLVM IR, to be [`joined`] to
+/// that of the module; `None` when it has none.
+pub(crate) fn assemble_module(text: &str, target: Target, name: &str) -> Result<Option<Object>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let machine = machine(target).ok_or(format!("{name}: RYVEX has no assembler for {}", target.name()))?;
+    let options = ryvex_asm::file::Options { part: true, ..Default::default() };
+    ryvex_asm::file::assemble(machine, text, &format!("{name}: module asm"), &options).map_err(faults).map(Some)
 }
 
 /// The object of the `asm("...")` a C unit has out of its functions.
@@ -693,7 +706,7 @@ fn assemble_part(line: &Line, text: &str, name: &str) -> Result<Option<Object>, 
 
 /// The object of a C unit: its part in assembly first, as if it were written
 /// before the functions, and what the compiler made of the rest.
-fn joined(part: Option<Object>, object: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn joined(part: Option<Object>, object: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
     let Some(mut part) = part else { return Ok(object) };
     Object::read(&object, part.machine)
         .and_then(|rest| part.join(rest))

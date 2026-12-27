@@ -1687,7 +1687,9 @@ impl Syntax for X86 {
             // Which processors have the instructions: all are read.
             ".arch" => {}
             ".att_syntax" if matches!(args, "" | "prefix") => self.intel = false,
-            ".intel_syntax" if args == "noprefix" => self.intel = true,
+            // Alone, as rustc writes it: clang reads the names of the
+            // registers without a `%` then too.
+            ".intel_syntax" if matches!(args, "" | "noprefix") => self.intel = true,
             // The mark of the call through the descriptor of a variable.
             _ => {
                 let _ = src;

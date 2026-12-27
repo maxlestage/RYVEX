@@ -644,8 +644,11 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         let what = if theirs.arch != target.arch { target.arch.name().to_string() } else { target.name() };
         return Err(Error::new(0, format!("the module is for {t}: its calling conventions are not those of {what}")));
     }
-    if let Some(a) = m.module_asm.first() {
-        return Err(Error::new(0, format!("module-level inline assembly is not supported: {a:?}")));
+    if let Some(a) = m.module_asm.first()
+        && (!target.os.elf() || ryvex_asm::Machine::of(target.arch).is_none())
+    {
+        let why = format!("module-level inline assembly is not supported for {}: {a:?}", target.name());
+        return Err(Error::new(0, why));
     }
     // The exceptions of the Microsoft convention are said before the tables
     // of its run-time library, which clang writes with them, are read.

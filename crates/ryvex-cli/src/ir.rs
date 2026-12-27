@@ -473,7 +473,7 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
         return read_java(path, arch.byte_order());
     }
     if is_llvm(path) {
-        let mut m = read_llvm(path, target)?.module;
+        let mut m = read_llvm(path, target)?.without_assembly().map_err(|e| format!("{path}: {e}"))?;
         ryvex_llvm::translate::structors_in_main(&mut m).map_err(|e| format!("{path}: {e}"))?;
         return Ok(m);
     }
@@ -996,12 +996,16 @@ fn build_by_ryvex(
     // The frame pointer of x86-64 and RISC-V: as the options say, else as LLVM IR
     // asks ("frame-pointer"="all").
     let mut frame_pointer = frame_option.unwrap_or(false);
+    // The assembly LLVM IR has out of its functions, as an object: its
+    // mistakes are told before anything is compiled.
+    let mut part = None;
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
         let mut imported = read_llvm(file, target)?;
         variadic = imported.variadic;
         (hidden, protected) = (imported.hidden, imported.protected);
+        part = crate::cc::assemble_module(&imported.assembly, target, file)?;
         // The programs of Swift are linked at a fixed address.
         if !imported.module.functions.iter().any(|f| f.uses_swift()) {
             model = imported.model;
@@ -1132,7 +1136,11 @@ fn build_by_ryvex(
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }.to_string()
         } else {
-            incremental.run(|| link_module(&m, target, output, &out, "--object", &[]))?;
+            let compile = || {
+                let bytes = crate::targets::compile_for(&m, target, true).map_err(|e| e.0)?;
+                crate::cc::joined(part.take(), bytes, file)
+            };
+            incremental.run(|| link_object(&Runtime::of(&m), target, output, &out, "--object", &[], compile))?;
             Runtime::of(&m).linker(target).to_string()
         };
         eprintln!("     ryvex wrote {} ({}, linked by {linker}), by RYVEX", out.display(), target.name());
@@ -1193,7 +1201,9 @@ fn build_by_ryvex(
         // the code of its functions.
         incremental.run(|| llvm_program(&m, &variadic, target, object)).map_err(|e| e.0)?
     } else {
-        linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
+        let bytes =
+            linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?;
+        crate::cc::joined(part.take(), bytes, file)?
     };
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     if !object && arch != ryvex_codegen::Arch::Wasm32 {

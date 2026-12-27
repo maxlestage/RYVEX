@@ -544,7 +544,7 @@ pub struct Module {
     pub functions: Vec<Function>,
     pub aliases: Vec<Alias>,
     /// The `module asm` lines, but those that only say something of symbols,
-    /// which the other fields then hold: nothing here can assemble them.
+    /// which the other fields then hold ([`crate::Imported::assembly`]).
     pub module_asm: Vec<String>,
     /// The symbols the module asks for by a `.globl` of its assembly and
     /// does not define, whether it uses them or not.

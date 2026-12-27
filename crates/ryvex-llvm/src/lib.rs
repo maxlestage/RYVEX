@@ -152,8 +152,9 @@
 //! the module, kept when nothing names them, those of the first by the
 //! linker too. Module-level inline assembly is read when it only says
 //! something of symbols (`.globl`, `.weak`, `.hidden`, `.protected`:
-//! `<iostream>` of libstdc++ asks for its initialization so), and refused
-//! otherwise. The inline assembly of a function, `asm!` of Rust too, is
+//! `<iostream>` of libstdc++ asks for its initialization so); any other is
+//! given apart ([`Imported::assembly`]) where RYVEX has an assembler and the
+//! objects are of ELF, and refused elsewhere. The inline assembly of a function, `asm!` of Rust too, is
 //! encoded by the assembler of RYVEX on x86-64, i686, AArch64 and RISC-V;
 //! the other targets take an empty statement only (see the module `asm`).
 //!
@@ -268,11 +269,38 @@ pub struct Imported {
     /// Whether a function the module defines asks for a frame pointer
     /// ([`frame_pointer`]).
     pub frame_pointer: bool,
+    /// The assembly of the module (`module asm`: `global_asm!` and the naked
+    /// functions of Rust, the `asm("...")` that C has out of its functions),
+    /// for `ryvex_asm::file::assemble` with its `part`: its object is to be
+    /// joined to that of [`Imported::module`], which does not hold it. Empty
+    /// when there is none, or when it only says something of symbols, which
+    /// `module` then says.
+    pub assembly: String,
+}
+
+impl Imported {
+    /// The module alone, for what has no place for its assembly: an error
+    /// when it has some.
+    pub fn without_assembly(self) -> Result<ryvex_ir::Module, Error> {
+        match self.assembly.lines().next() {
+            Some(line) => Err(in_assembly(line)),
+            None => Ok(self.module),
+        }
+    }
+}
+
+fn in_assembly(line: &str) -> Error {
+    Error::new(0, format!("module-level inline assembly, which only an object or an executable can hold: {line:?}"))
 }
 
 /// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
 pub fn translate(module: &llvm::Module, target: Arch) -> Result<ryvex_ir::Module, Error> {
-    Ok(translate::module(module, Target::new(target, Os::Linux))?.module)
+    let target = Target::new(target, Os::Linux);
+    let t = translate::module(module, target)?;
+    match module.module_asm.first() {
+        Some(a) => Err(in_assembly(a)),
+        None => Ok(t.module),
+    }
 }
 
 /// Parses and translates: [`parse`], then [`translate`].
@@ -310,6 +338,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         protected: protected(module),
         model: model(module),
         frame_pointer: frame_pointer(module),
+        assembly: module.module_asm.iter().map(|line| format!("{line}\n")).collect(),
     })
 }
 

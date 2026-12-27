@@ -312,7 +312,7 @@ impl Parser {
                     let Some(Tok::Str(_)) = self.peek() else { return self.unexpected("the text of `module asm`") };
                     while let Some(Tok::Str(s)) = self.peek() {
                         if !s.is_empty() {
-                            let s = String::from_utf8_lossy(s).into_owned();
+                            let s = ryvex_asm::file::text(s);
                             self.module.module_asm.push(s);
                         }
                         self.pos += 1;

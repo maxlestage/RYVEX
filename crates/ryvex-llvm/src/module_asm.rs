@@ -2,7 +2,8 @@
 //! symbols and holds no code: `<iostream>` of libstdc++ 13 has `.globl
 //! _ZSt21ios_base_library_initv`, which asks the linker for the object of
 //! the library that builds `std::cout`. [`apply`] reads such directives into
-//! the module; [`crate::translate`] refuses what is left.
+//! the module; what is left is given with the module, to be assembled
+//! ([`crate::Imported::assembly`]).
 
 use crate::llvm::{Linkage, Module};
 
@@ -181,7 +182,7 @@ mod tests {
     /// Code, data, versions, and what a definition contradicts are left,
     /// with all the lines beside them.
     #[test]
-    fn what_is_left_to_refuse() {
+    fn what_is_left_to_the_assembler() {
         for line in [
             "nop",
             ".globl",
@@ -200,6 +201,17 @@ mod tests {
             assert_eq!(m.module_asm, [".globl fine", line]);
             assert!(m.asked.is_empty() && !m.functions.iter().any(|f| f.hidden), "{line}");
             assert!(crate::translate(&m, crate::Arch::X86_64).unwrap_err().message.contains("module-level inline"));
+            // For Linux with an assembler, it is given with the module.
+            let of = |arch, os| crate::translate_for(&m, crate::Target::new(arch, os));
+            let given = of(crate::Arch::X86_64, crate::Os::Linux).unwrap().assembly;
+            assert_eq!(given, format!(".globl fine\n{line}\n"));
+            for (arch, os) in [
+                (crate::Arch::X86_64, crate::Os::Windows),
+                (crate::Arch::Aarch64, crate::Os::Macos),
+                (crate::Arch::S390x, crate::Os::Linux),
+            ] {
+                assert!(of(arch, os).unwrap_err().message.contains("is not supported for"), "{line}");
+            }
         }
     }
 }
