@@ -101,8 +101,10 @@ impl Trip {
         q == below && same(start, a) && same(bound, b) || q == below.swap() && same(start, b) && same(bound, a)
     }
 
-    /// Whether a test before the loop reads its bound or what its counter
-    /// starts from: a loop that may make no turn.
+    /// Whether a test before the loop compares its bound or what its
+    /// counter starts from, with one another or with a constant: a loop
+    /// that may make no turn. A comparison with something else says nothing
+    /// of the turns.
     pub(super) fn tested_before(&self, st: &Steps) -> bool {
         let (f, s) = (st.f, st.s);
         let bare = |mut v: Value| {
@@ -124,7 +126,10 @@ impl Trip {
             }
         }
         let reads = |c: Value| match *f.inst(c) {
-            Inst::Icmp(_, a, b) => read.contains(&bare(a)) || read.contains(&bare(b)),
+            Inst::Icmp(_, a, b) => {
+                let (x, y) = (read.contains(&bare(a)), read.contains(&bare(b)));
+                x && (y || const_bits(f, b).is_some()) || y && const_bits(f, a).is_some()
+            }
             _ => false,
         };
         // The branch may be some blocks before.

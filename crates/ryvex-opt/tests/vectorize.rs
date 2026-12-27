@@ -337,6 +337,63 @@ b2:
     refused(&copy("i64", 8), "too much before the vectors for a few turns");
 }
 
+/// A decoder: `for (;;) { if (op < len) do *out++ = *from++; while (--op); }`.
+/// The test says nothing of the turns, and the loop around makes the copy
+/// again and again: bytes too are not worth vectors. They are when the test
+/// is `op > 0`.
+#[test]
+fn copies_of_a_few_bytes_in_a_loop() {
+    let decoder = |test: &str| {
+        format!(
+            "export fn @f(ptr, ptr, i64, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = param 3
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = bitcast v0
+  v7:i64 = bitcast v1
+  jump b1
+b1:
+  v8:i64 = phi [b0: v3], [b4: v9]
+  v9:i64 = sub v8, v5
+  v24:i64 = add v6, v8
+  v10:ptr = bitcast v24
+  v11:i64 = load v10
+  v12:i8 = {test}
+  br v12, b2, b4
+b2:
+  jump b3
+b3:
+  v13:i64 = phi [b2: v11], [b3: v20]
+  v14:i64 = phi [b2: v6], [b3: v18]
+  v15:i64 = phi [b2: v7], [b3: v19]
+  v16:ptr = bitcast v15
+  v17:i8 = load v16
+  v21:ptr = bitcast v14
+  store v17, v21
+  v18:i64 = add v14, v5
+  v19:i64 = add v15, v5
+  v20:i64 = sub v13, v5
+  v22:i8 = icmp ne v20, v4
+  br v22, b3, b4
+b4:
+  v23:i8 = icmp ne v9, v4
+  br v23, b1, b5
+b5:
+  ret v4
+}}
+"
+        )
+    };
+    refused(&decoder("icmp ult v11, v2"), "too much before the vectors for a few turns");
+    for vectors in EACH {
+        assert_eq!(vectorized(&decoder("icmp ugt v11, v4"), vectors).0, [Ok(16)], "{vectors:?}");
+    }
+}
+
 /// The branches inside a loop, whose arms only compute.
 #[test]
 fn branches_inside() {

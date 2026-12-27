@@ -152,7 +152,8 @@ pub fn run_why(f: &mut Function, vectors: Vectors, why: &mut dyn FnMut(Block, Re
             (cfg, dom, all)
         });
         let Some(l) = all.iter().find(|l| l.header == h) else { continue };
-        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, s, vectors));
+        let nested = all.iter().any(|m| m.header != h && m.contains(h));
+        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, s, vectors, nested));
         why(h, r.as_ref().map(|p| p.lanes).map_err(|e| *e));
         if let Ok(plan) = r {
             emit::rewrite(f, plan);
@@ -559,7 +560,8 @@ struct Plan {
 }
 
 impl Plan {
-    fn of(f: &Function, s: Shape, vectors: Vectors) -> Result<Plan, &'static str> {
+    /// `nested`: the loop is inside another one.
+    fn of(f: &Function, s: Shape, vectors: Vectors, nested: bool) -> Result<Plan, &'static str> {
         let steps = Steps::new(f, &s);
         let trip = trip::Trip::of(&steps)?;
         let users = reduce::Users::new(f, &s);
@@ -595,13 +597,16 @@ impl Plan {
         }
         // The tests before the vector loop and what follows it are worth
         // their time for the turns such a loop often makes: few when it
-        // copies some bytes before it tests anything (`do ... while`).
+        // copies some bytes before it tests anything (`do ... while`),
+        // less than a vector of them when a loop around does it again and
+        // again (a decoder that copies what it has already written).
+        let one = lanes as u64;
         let (turns, tests) = match trip.constant(&steps) {
             Some(t) => (t.min(1 << 20), 0),
-            None if trip.tested_before(&steps) => (16, trip.cost()),
-            None => (8, trip.cost()),
+            None if trip.tested_before(&steps) => (one.max(16), trip.cost()),
+            None if nested => (8, trip.cost()),
+            None => (one.max(8), trip.cost()),
         };
-        let turns = turns.max(lanes as u64);
         let far = |&(x, y): &(usize, usize)| if deps.accesses[x].bytes == deps.accesses[y].bytes { 5 } else { 9 };
         let around = AROUND
             + tests
