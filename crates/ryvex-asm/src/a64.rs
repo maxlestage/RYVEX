@@ -572,6 +572,14 @@ impl Syntax for A64 {
     fn align_is_power(&self) -> bool {
         true
     }
+
+    fn has_inst(&self) -> bool {
+        true
+    }
+
+    fn code_align(&self) -> u32 {
+        4
+    }
 }
 
 /// The number of a general register of 64 bits.

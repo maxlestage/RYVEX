@@ -43,6 +43,10 @@ pub const KIND_FILE: u8 = 4;
 pub const KIND_TLS: u8 = 6;
 pub const KIND_IFUNC: u8 = 10;
 
+/// The name of the places that relocations of RISC-V are to and that the
+/// text gives no name: there may be many of them.
+pub const PLACE: &str = ".L0 ";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub machine: Machine,
@@ -67,6 +71,7 @@ pub fn elf_machine(machine: Machine) -> u16 {
         Machine::X86_64 => 62,
         Machine::I686 => 3,
         Machine::Aarch64 => 183,
+        Machine::Riscv64 | Machine::Riscv32 => 243,
     }
 }
 
@@ -215,7 +220,7 @@ impl Object {
     }
 
     fn is_long(&self) -> bool {
-        self.machine != Machine::I686
+        self.machine.word() == 8
     }
 
     /// The file.
@@ -276,6 +281,8 @@ impl Object {
             });
         }
         let word = if long { 8 } else { 4 };
+        // Whether a relocation has the number to add beside it.
+        let added = self.machine != Machine::I686;
         for (s, &n) in self.sections.iter().zip(&numbers) {
             let grouped = if s.group.is_some() { IN_GROUP } else { 0 };
             if s.kind != NOBITS {
@@ -307,18 +314,21 @@ impl Object {
                     out.wide(r.addend as u64);
                 } else {
                     out.wide(symbol << 8 | u64::from(r.kind));
+                    if added {
+                        out.wide(r.addend as u64);
+                    }
                 }
             }
             headers.push(Header {
-                name: names.add(&format!("{}{}", if long { ".rela" } else { ".rel" }, s.name)),
-                kind: if long { RELA } else { REL },
+                name: names.add(&format!("{}{}", if added { ".rela" } else { ".rel" }, s.name)),
+                kind: if added { RELA } else { REL },
                 flags: INFO_LINK | grouped,
                 at,
                 size: (out.bytes.len() - at) as u64,
                 link: symtab,
                 info: n,
                 align: word as u64,
-                entry: if long { 24 } else { 8 },
+                entry: if added { 3 * word } else { 2 * word } as u64,
             });
         }
         // The symbols.
@@ -524,7 +534,12 @@ impl Object {
                         let info = number(at + word, word)?;
                         let (symbol, kind_) =
                             if long { (info >> 32, info as u32) } else { (info >> 8, info as u32 & 255) };
-                        let addend = if kind == RELA { number(at + 2 * word, word)? as i64 } else { 0 };
+                        let addend = match number(at + 2 * word, word) {
+                            Ok(n) if kind == RELA && long => n as i64,
+                            // Of 32 bits, with their sign.
+                            Ok(n) if kind == RELA => i64::from(n as i32),
+                            _ => 0,
+                        };
                         object.sections[to].relocs.push(Reloc {
                             offset: number(at, word)?,
                             kind: kind_,
@@ -586,7 +601,7 @@ impl Object {
                     s.value += from;
                 }
             }
-            let special = s.name.is_empty() || s.kind == KIND_FILE || s.name.starts_with('$');
+            let special = s.name.is_empty() || s.kind == KIND_FILE || s.name.starts_with('$') || s.name == PLACE;
             let same = known.get(&s.name).copied().filter(|_| !special);
             if s.kind == KIND_SECTION
                 && let Some(i) = self.symbols.iter().position(|o| o.kind == KIND_SECTION && o.place == s.place)
@@ -655,7 +670,7 @@ impl Object {
                 let pad = (from - own.size) as usize;
                 let code = own.flags & EXEC != 0;
                 own.bytes.extend(if code {
-                    crate::syntax_of(self.machine, false, true).nops(pad)
+                    crate::syntax_of(self.machine, false, true, true).nops(pad)
                 } else {
                     vec![0; pad]
                 });
@@ -667,6 +682,10 @@ impl Object {
         }
         for g in other.groups {
             self.groups.push(Group { symbol: place[g.symbol], ..g });
+        }
+        if self.machine.is_riscv() {
+            // That it has instructions of 16 bits is so of the whole.
+            self.flags |= other.flags;
         }
         self.versions.extend(other.versions);
         self.equal.extend(other.equal);

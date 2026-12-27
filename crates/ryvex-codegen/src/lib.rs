@@ -897,6 +897,17 @@ pub enum RelocKind {
     /// (general-dynamic, `R_RISCV_TLS_GD_HI20`), completed by an `addi`
     /// whose [`RelocKind::RvPcrelLo12I`] names that `auipc`.
     RvTlsGdHi20,
+    /// RISC-V `jal`: 20 bits of a distance in 2 bytes (inline assembly).
+    RvJal,
+    /// RISC-V `lui`: the high 20 bits of an address below 2 GiB (inline
+    /// assembly, as those that follow).
+    RvHi20,
+    /// The low 12 bits of that address, in `addi` or a load.
+    RvLo12I,
+    /// The same, in a store.
+    RvLo12S,
+    /// RISC-V, a store after `auipc`: as [`RelocKind::RvPcrelLo12I`].
+    RvPcrelLo12S,
     /// One of the relocations of thread-local variables of LoongArch64,
     /// PowerPC64, s390x, MIPS64 and SPARC64. Only written to ELF objects.
     Tls(tls::Reloc),
@@ -905,7 +916,7 @@ pub enum RelocKind {
 impl RelocKind {
     /// Every kind but those of [`RelocKind::Tls`], in the order of
     /// [`RelocKind::index`].
-    pub const ALL: [RelocKind; 105] = [
+    pub const ALL: [RelocKind; 110] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -1011,6 +1022,11 @@ impl RelocKind {
         RelocKind::ThmMovtPrel,
         RelocKind::RvTlsGdHi20,
         RelocKind::I386Own32,
+        RelocKind::RvJal,
+        RelocKind::RvHi20,
+        RelocKind::RvLo12I,
+        RelocKind::RvLo12S,
+        RelocKind::RvPcrelLo12S,
     ];
 
     /// The kind of the number [`RelocKind::index`] gives.
@@ -1130,6 +1146,11 @@ impl RelocKind {
             RelocKind::ThmMovtPrel => 102,
             RelocKind::RvTlsGdHi20 => 103,
             RelocKind::I386Own32 => 104,
+            RelocKind::RvJal => 105,
+            RelocKind::RvHi20 => 106,
+            RelocKind::RvLo12I => 107,
+            RelocKind::RvLo12S => 108,
+            RelocKind::RvPcrelLo12S => 109,
         }
     }
 
@@ -1197,6 +1218,7 @@ impl RelocKind {
         matches!(
             self,
             RelocKind::RvPcrelLo12I
+                | RelocKind::RvPcrelLo12S
                 | RelocKind::RvTlsDescLoadLo12
                 | RelocKind::RvTlsDescAddLo12
                 | RelocKind::RvTlsDescCall

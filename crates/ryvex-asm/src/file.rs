@@ -18,8 +18,8 @@ mod layout;
 
 use crate::object::{self, Object};
 use crate::source::{
-    Expr, Item, LabelName, Literal, Names, Place, Result, Source, Syntax, Tree, end_of_string, label_of, quoted_name,
-    statements,
+    Expr, FixKind, Item, LabelName, Literal, Names, Place, Result, Source, Syntax, Tree, end_of_string, label_of,
+    quoted_name, statements,
 };
 use crate::{Machine, syntax_of};
 use std::collections::{HashMap, HashSet};
@@ -190,7 +190,7 @@ impl<'a> Assembler<'a> {
         let mut a = Assembler {
             machine,
             options,
-            syntax: syntax_of(machine, false, true),
+            syntax: syntax_of(machine, false, true, options.part),
             src: Source::of_file(),
             sections: vec![],
             now: (0, 0),
@@ -308,6 +308,9 @@ impl<'a> Assembler<'a> {
         let part = &mut self.sections[self.now.0].parts[self.now.1];
         for item in &self.src.items[part.origins.len()..] {
             let fixed = match item {
+                // What the linker may make shorter: the distances over it
+                // are not known.
+                Item::Bytes(_, f) if f.iter().any(|f| matches!(f.kind, FixKind::Riscv(_, true))) => None,
                 Item::Bytes(b, _) => Some(b.len() as i64),
                 Item::Space { count: Tree::Number(n), fill } => Some(n * fill.len() as i64),
                 Item::Label(_) => Some(0),
@@ -457,9 +460,7 @@ impl<'a> Assembler<'a> {
             }
             let section = &mut a.sections[a.now.0];
             section.data = false;
-            if a.machine == Machine::Aarch64 {
-                section.align = section.align.max(4);
-            }
+            section.align = section.align.max(a.syntax.code_align().into());
             a.syntax.instruction(rest, &mut a.src)
         })
     }

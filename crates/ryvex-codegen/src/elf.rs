@@ -600,6 +600,12 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
+        // Those of inline assembly.
+        (Arch::Riscv64, RelocKind::RvJal) => 17,
+        (Arch::Riscv64, RelocKind::RvHi20) => 26,
+        (Arch::Riscv64, RelocKind::RvLo12I) => 27,
+        (Arch::Riscv64, RelocKind::RvLo12S) => 28,
+        (Arch::Riscv64, RelocKind::RvPcrelLo12S) => 25,
         // R_RISCV_GOT_HI20: an address read from the GOT (see `crate::pic`).
         (Arch::Riscv64, RelocKind::RvGotHi20) => 20,
         (Arch::Loongarch64, RelocKind::Abs64) => 2,
@@ -734,6 +740,11 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv32, RelocKind::RvCall) => 19,
         (Arch::Riscv32, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv32, RelocKind::RvPcrelLo12I) => 24,
+        (Arch::Riscv32, RelocKind::RvJal) => 17,
+        (Arch::Riscv32, RelocKind::RvHi20) => 26,
+        (Arch::Riscv32, RelocKind::RvLo12I) => 27,
+        (Arch::Riscv32, RelocKind::RvLo12S) => 28,
+        (Arch::Riscv32, RelocKind::RvPcrelLo12S) => 25,
         (Arch::Riscv32, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv32, RelocKind::RvTprelLo12I) => 30,
         (Arch::Riscv32, RelocKind::RvGotHi20) => 20,
@@ -1786,8 +1797,7 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             return Err(Error(format!("relocation {kind:?} is only written to Mach-O objects")));
         }
         // Those of position-independent code, for a system linker.
-        RelocKind::RvGotHi20
-        | RelocKind::S390GotEnt
+        RelocKind::S390GotEnt
         | RelocKind::PpcGot16Ha
         | RelocKind::PpcGot16LoDs
         | RelocKind::I386Got32X
@@ -1856,7 +1866,9 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             let w = order.read(&buf[at..at + 4]) as u32;
             buf[at..at + 4].copy_from_slice(&enc.u32((w & 0xfffff) | (lo << 20)));
         }
-        RelocKind::RvPcrelHi20 => {
+        // A static program has no GOT: the code that loads an address from
+        // it computes the address instead, its load an `addi`.
+        RelocKind::RvPcrelHi20 | RelocKind::RvGotHi20 => {
             range(i32::try_from(rel).is_ok())?;
             let hi = ((rel + 0x800) >> 12) as u32;
             word(buf, &|w| (w & 0xfff) | (hi << 12))
@@ -1867,6 +1879,25 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             let hi = (rel + 0x800) >> 12;
             let lo = (rel - (hi << 12)) as u32;
             word(buf, &|w| (w & 0xfffff) | (lo << 20))
+        }
+        RelocKind::RvPcrelLo12S => {
+            let lo = target as u32;
+            word(buf, &|w| (w & 0x01ff_f07f) | (lo >> 5 & 0x7f) << 25 | (lo & 0x1f) << 7)
+        }
+        RelocKind::RvJal => {
+            range(rel % 2 == 0 && (-(1 << 20)..(1 << 20)).contains(&rel))?;
+            let o = rel as u32;
+            let bits = (o >> 20 & 1) << 31 | (o >> 1 & 0x3ff) << 21 | (o >> 11 & 1) << 20 | (o >> 12 & 0xff) << 12;
+            word(buf, &|w| (w & 0xfff) | bits)
+        }
+        RelocKind::RvHi20 => {
+            range(i32::try_from(target as i64).is_ok_and(|t| t < 0x7fff_f800))?;
+            word(buf, &|w| (w & 0xfff) | (target as u32).wrapping_add(0x800) & 0xffff_f000)
+        }
+        RelocKind::RvLo12I => word(buf, &|w| (w & 0xfffff) | (target as u32) << 20),
+        RelocKind::RvLo12S => {
+            let lo = target as u32;
+            word(buf, &|w| (w & 0x01ff_f07f) | (lo >> 5 & 0x7f) << 25 | (lo & 0x1f) << 7)
         }
         RelocKind::LaB26 => {
             range(rel % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&rel))?;
@@ -2386,13 +2417,25 @@ pub fn link_executable_with(
         let start = BASE + headers as u64 + at as u64;
         for r in &f.relocs {
             let place = start + r.offset as u64;
-            let target = if r.kind == RelocKind::RvPcrelLo12I {
+            let target = if matches!(r.kind, RelocKind::RvPcrelLo12I | RelocKind::RvPcrelLo12S) {
                 // The relative address of the paired `auipc`.
                 let hi: &CodeReloc = f
                     .relocs
                     .iter()
-                    .find(|h| h.offset as i64 == r.addend && h.kind == RelocKind::RvPcrelHi20)
+                    .find(|h| {
+                        h.offset as i64 == r.addend && matches!(h.kind, RelocKind::RvPcrelHi20 | RelocKind::RvGotHi20)
+                    })
                     .ok_or_else(|| Error(format!("{}: a pcrel_lo without its auipc", f.name)))?;
+                if hi.kind == RelocKind::RvGotHi20 {
+                    // `ld` or `lw` of the entry: `addi`.
+                    let load = at + r.offset as usize;
+                    let word = u16::from_le_bytes([text[load], text[load + 1]]);
+                    if !matches!(word & 0x707f, 0x3003 | 0x2003) {
+                        return Err(Error(format!("{}: an entry of the GOT that no ld or lw reads", f.name)));
+                    }
+                    text[load] = text[load] & 0x80 | 0x13;
+                    text[load + 1] &= 0x8f;
+                }
                 let hi_place = start + hi.offset as u64;
                 resolve(oi, &hi.symbol)?.wrapping_add(hi.addend as u64).wrapping_sub(hi_place)
             } else {

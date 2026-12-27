@@ -2,11 +2,13 @@
 //! of each jump, the values of the expressions and the relocations of what
 //! only the linker knows.
 
+mod riscv_relocs;
+
 use super::{Assembler, Fault, Options, Origin, Spot, Traits};
 use crate::object::*;
-use crate::source::{Expr, FixKind, Item, Result, Source, Tree, compute, write_known};
+use crate::source::{Expr, Fix, FixKind, Item, Result, Source, Tree, compute, write_known};
 use crate::x86::TABLE_OF_OFFSETS;
-use crate::{Machine, a64};
+use crate::{Machine, a64, riscv};
 use std::collections::{HashMap, HashSet};
 
 type Faults = Vec<Fault>;
@@ -25,6 +27,8 @@ enum Base<'a> {
 struct Size {
     bytes: u64,
     long: bool,
+    /// Which of the forms of a branch it has.
+    form: usize,
 }
 
 /// The place of a label.
@@ -36,6 +40,9 @@ struct Mark {
     item: usize,
     /// How many alignments are before it in the section.
     region: u32,
+    /// How many pieces before it the linker may make shorter: only two
+    /// labels with as many are at a distance that is known.
+    loose: u32,
 }
 
 struct Layout<'a> {
@@ -80,12 +87,14 @@ impl<'a> Assembler<'a> {
             self.section(super::directives::by_name(self.machine, ".note.GNU-stack"));
         }
         // The frames name places of the code: it is laid out first.
-        let marks: HashMap<String, i64> = {
+        let marks: HashMap<String, (i64, u32)> = {
             let layout = Layout::new(&self)?;
-            layout.labels.iter().filter(|l| l.0.starts_with(".#c")).map(|(n, p)| (n.to_string(), p.at)).collect()
+            let own = layout.labels.iter().filter(|l| l.0.starts_with(".#c"));
+            own.map(|(n, p)| (n.to_string(), (p.at, p.loose))).collect()
         };
         self.src.items = std::mem::take(&mut self.part().items);
-        self.write_frames(&|name| marks[name]).map_err(|(spot, e)| vec![self.fault_at(spot, e)])?;
+        self.write_frames(&|name| marks[name].0, &|name| marks[name].1)
+            .map_err(|(spot, e)| vec![self.fault_at(spot, e)])?;
         self.flush();
         let layout = Layout::new(&self)?;
         layout.object()
@@ -126,7 +135,10 @@ impl<'a> Layout<'a> {
             let t = &asm.traits[name];
             if let (Some((size, align)), Some(LOCAL)) = (t.common, t.binding) {
                 let at = self.ends[section].next_multiple_of(align);
-                self.labels.insert(name, Mark { section, at: at as i64, item: self.items[section].len(), region: 0 });
+                self.labels.insert(
+                    name,
+                    Mark { section, at: at as i64, item: self.items[section].len(), region: 0, loose: 0 },
+                );
                 self.ends[section] = at + size;
                 self.bss_align = self.bss_align.max(align);
             }
@@ -141,6 +153,9 @@ impl<'a> Layout<'a> {
                 if let Item::Jump { to, .. } = item {
                     let near = self.near(to, section).map_err(|e| vec![self.asm.fault_at(origin.spot, e)])?;
                     size.long = near.is_none();
+                } else if let Item::Branch { forms, to } = item {
+                    let near = self.near(to, section).map_err(|e| vec![self.asm.fault_at(origin.spot, e)])?;
+                    size.form = if near.is_none() { forms.len() - 1 } else { 0 };
                 }
             }
         }
@@ -153,19 +168,25 @@ impl<'a> Layout<'a> {
     /// The `first` time, there is no place yet to compute a size from.
     fn turn(&mut self, first: bool) -> std::result::Result<bool, Faults> {
         let mut changed = false;
+        // The branches of RISC-V look at the places of the turn before, of
+        // both ends, as clang does.
+        let mut before = if self.asm.machine.is_riscv() { self.labels.clone() } else { HashMap::new() };
         for section in 0..self.items.len() {
             // The place in this turn, and the one before it.
             let (mut at, mut was) = (0u64, 0u64);
-            let mut region = 0;
+            let (mut region, mut loose) = (0, 0);
             for i in 0..self.items[section].len() {
                 let (item, origin) = self.items[section][i];
                 let old = self.sizes[section][i];
                 let mut new = old;
                 let fail = |e: String| vec![self.asm.fault_at(origin.spot, e)];
                 match item {
-                    Item::Bytes(b, _) => new.bytes = b.len() as u64,
+                    Item::Bytes(b, fixes) => {
+                        new.bytes = b.len() as u64;
+                        loose += u32::from(is_loose(fixes));
+                    }
                     Item::Label(name) => {
-                        let mark = Mark { section, at: at as i64, item: i, region };
+                        let mark = Mark { section, at: at as i64, item: i, region, loose };
                         self.labels.insert(name, mark);
                     }
                     Item::Align { to, max, .. } => {
@@ -173,9 +194,18 @@ impl<'a> Layout<'a> {
                         new.bytes = if pad > (*max).into() { 0 } else { pad };
                         region += 1;
                     }
-                    Item::Jump { short, long, to } => {
+                    Item::Branch { forms, to } => {
+                        if old.form + 1 < forms.len() && !first {
+                            std::mem::swap(&mut self.labels, &mut before);
+                            let to = self.near(to, section).map_err(fail)?;
+                            std::mem::swap(&mut self.labels, &mut before);
+                            let form = &forms[old.form];
+                            new.form += usize::from(!to.is_some_and(|(l, _)| form.reaches(was as i64, l)));
+                        }
+                        new.bytes = forms[new.form].bytes.len() as u64;
+                    }
+                    Item::Jump { to, short, long } => {
                         if !old.long && !first {
-                            let from = at as i64 + short.len() as i64 + 1;
                             let to = self.near(to, section).map_err(fail)?;
                             // A label not reached in this turn is taken to
                             // move as this jump did, if no alignment may
@@ -185,7 +215,7 @@ impl<'a> Layout<'a> {
                                 let l = if moves { l + at as i64 - was as i64 } else { l };
                                 // Behind this one: it moves in the next turn.
                                 let late = label.is_some_and(|m| m.item > i) && l < at as i64;
-                                late || i8::try_from(l - from).is_ok()
+                                late || i8::try_from(l - (at as i64 + short.len() as i64 + 1)).is_ok()
                             });
                             new.long = !reaches;
                         }
@@ -193,7 +223,7 @@ impl<'a> Layout<'a> {
                     }
                     _ if first => {}
                     Item::Space { count, fill } => {
-                        let n = self.number(count).map_err(fail)?;
+                        let n = self.settled(count).map_err(fail)?;
                         if n > 1 << 40 {
                             return Err(fail("too many bytes".into()));
                         }
@@ -237,7 +267,7 @@ impl<'a> Layout<'a> {
         if !matches!(to.how, None | Some("PLT")) {
             return Ok(None);
         }
-        if self.is_replaced(name) {
+        if self.is_replaced(name) || self.asm.machine.is_riscv() && self.is_global(name) {
             return Ok(None);
         }
         Ok(match self.symbol(name)? {
@@ -374,18 +404,66 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The marks of the labels an expression names.
+    fn marks_of(&self, tree: &Tree, out: &mut Vec<Mark>) {
+        match tree {
+            Tree::Number(_) => {}
+            Tree::Symbol(name, _) => out.extend(self.mark(name)),
+            Tree::Unary(_, a) => self.marks_of(a, out),
+            Tree::Binary(_, a, b) => {
+                self.marks_of(a, out);
+                self.marks_of(b, out);
+            }
+        }
+    }
+
+    /// Whether the linker may change a number: a distance over what it may
+    /// make shorter.
+    fn may_change(&self, tree: &Tree) -> bool {
+        let mut marks = vec![];
+        if self.asm.machine.is_riscv() {
+            self.marks_of(tree, &mut marks);
+        }
+        marks.iter().any(|m| marks.iter().any(|n| m.section == n.section && m.loose != n.loose))
+    }
+
+    /// A number that the linker does not change.
+    fn settled(&self, tree: &Tree) -> Result<i64> {
+        if self.may_change(tree) {
+            return Err("a distance that the linker may change (.option norelax keeps it)".into());
+        }
+        self.number(tree)
+    }
+
     /// The bytes and the relocations of a section.
     fn content(&self, section: usize) -> std::result::Result<Content, Faults> {
         let mut faults = vec![];
         let mut out = Content::default();
-        let marked = self.asm.machine == Machine::Aarch64 && self.asm.sections[section].flags & EXEC != 0;
+        let riscv = self.asm.machine.is_riscv();
+        // How many pieces the linker may make shorter are before this one.
+        let mut loose = 0;
+        let marked = !self.asm.machine.is_x86() && self.asm.sections[section].flags & EXEC != 0;
         for ((item, origin), size) in self.items[section].iter().zip(&self.sizes[section]) {
             let from = out.bytes.len();
             let mut code = origin.code;
             let done = match item {
                 Item::Bytes(bytes, fixes) => {
                     out.bytes.extend_from_slice(bytes);
-                    fixes.iter().try_for_each(|f| self.fix(section, &mut out, from + f.at, f.kind, &f.value))
+                    let done = fixes.iter().try_for_each(|f| {
+                        if riscv {
+                            self.fix_riscv(section, &mut out, from + f.at, f.kind, &f.value, loose)
+                        } else {
+                            self.fix(section, &mut out, from + f.at, f.kind, &f.value)
+                        }
+                    });
+                    loose += u32::from(is_loose(fixes));
+                    done
+                }
+                Item::Branch { forms, to } => {
+                    let form = &forms[size.form];
+                    out.bytes.extend_from_slice(&form.bytes);
+                    let kind = FixKind::Riscv(form.field, false);
+                    self.fix_riscv(section, &mut out, from + form.at, kind, to, loose)
                 }
                 Item::Jump { short, long, to } => {
                     let (bytes, kind, n) = if size.long {
@@ -414,9 +492,7 @@ impl<'a> Layout<'a> {
                         }
                         Some(f) => Err(format!("{pad} bytes to fill with {} at a time", f.len())),
                         None => {
-                            let first = usize::from(*apart && pad > 0);
-                            out.bytes.extend(self.asm.syntax.nops(first));
-                            out.bytes.extend(self.asm.syntax.nops(pad - first));
+                            out.bytes.extend(self.asm.syntax.padding(pad, *apart));
                             Ok(())
                         }
                     }
@@ -429,13 +505,18 @@ impl<'a> Layout<'a> {
                     out.bytes.resize(from + size.bytes as usize, *fill);
                     Ok(())
                 }
+                Item::Leb { value, signed } if self.may_change(value) => {
+                    self.leb_riscv(&mut out, value, *signed, size.bytes as usize)
+                }
                 Item::Leb { value, signed } => {
                     self.number(value).map(|n| out.bytes.extend(leb(n, *signed, size.bytes as usize)))
                 }
             };
             if marked && out.bytes.len() > from {
                 // The zeros before the first `nop` are data.
-                let zeros = if let Item::Align { fill: None, .. } = item { (out.bytes.len() - from) % 4 } else { 0 };
+                let whole = if riscv { 2 } else { 4 };
+                let zeros =
+                    if let Item::Align { fill: None, .. } = item { (out.bytes.len() - from) % whole } else { 0 };
                 for (at, code) in [(from, false)].into_iter().filter(|_| zeros > 0).chain([(from + zeros, code)]) {
                     if at < out.bytes.len() && out.marks.last().is_none_or(|m| m.1 != code) {
                         out.marks.push((at as u64, code));
@@ -629,6 +710,10 @@ impl<'a> Layout<'a> {
             return Err(faults);
         }
         let mut object = Object::new(asm.machine);
+        if asm.machine.is_riscv() {
+            // The numbers with a point of 8 bytes go in their registers.
+            object.flags = 4 | u32::from(asm.syntax.has_short());
+        }
         let mut table = Table::default();
         for name in &asm.source_names {
             object.symbols.push(Symbol {
@@ -672,7 +757,7 @@ impl<'a> Layout<'a> {
             let t = asm.traits.get(name).unwrap_or(&default);
             let fail = |spot: Spot, e: String| vec![asm.fault_at(spot, e)];
             let mut symbol = Symbol {
-                name: name.to_string(),
+                name: shown(name),
                 kind: t.kind,
                 other: t.other,
                 binding: t.binding.unwrap_or(LOCAL),
@@ -812,8 +897,33 @@ impl<'a> Layout<'a> {
                 follows,
             });
         }
+        if let Some(bytes) = asm.syntax.attributes() {
+            object.sections.push(Section {
+                name: ".riscv.attributes".into(),
+                kind: riscv::ATTRIBUTES,
+                align: 1,
+                size: bytes.len() as u64,
+                bytes,
+                ..Section::default()
+            });
+        }
         Ok(object)
     }
+}
+
+/// The name in the table of a label that the text gives none of its own.
+fn shown(name: &str) -> String {
+    match name.split_once('#') {
+        None => name.to_string(),
+        Some(("pcrel", n)) => format!(".Lasm_pcrel_hi{n}"),
+        Some((".", _)) => PLACE.to_string(),
+        Some((n, k)) => format!(".Lasm_{n}_{k}"),
+    }
+}
+
+/// Whether the linker may make a piece shorter.
+fn is_loose(fixes: &[Fix]) -> bool {
+    fixes.iter().any(|f| matches!(f.kind, FixKind::Riscv(_, true)))
 }
 
 /// The numbers of the symbols of the object.
@@ -841,7 +951,15 @@ fn leb(mut n: i64, signed: bool, size: usize) -> Vec<u8> {
 impl FixKind {
     /// Whether the value is a distance from the place itself.
     fn is_relative(self) -> bool {
-        !matches!(self, FixKind::Abs(_) | FixKind::Signed32 | FixKind::AddLo12 | FixKind::LoadLo12(_) | FixKind::Move16)
+        !matches!(
+            self,
+            FixKind::Abs(_)
+                | FixKind::Signed32
+                | FixKind::AddLo12
+                | FixKind::LoadLo12(_)
+                | FixKind::Move16
+                | FixKind::Step(_)
+        )
     }
 
     /// Whether a distance in the section is enough to write it: not for a
@@ -866,6 +984,7 @@ fn relocation(
         Machine::X86_64 => x86_64(kind, how, here, named, symbol),
         Machine::I686 => i686(kind, how, here, named, symbol),
         Machine::Aarch64 => aarch64(kind, how, here),
+        Machine::Riscv64 | Machine::Riscv32 => unreachable!("they have their own"),
     }
 }
 
@@ -1008,5 +1127,6 @@ fn is_of_threads(machine: Machine, kind: u32) -> bool {
         Machine::X86_64 => matches!(kind, 16..=23 | 34..=36),
         Machine::I686 => matches!(kind, 14..=19 | 32..=34 | 39..=41),
         Machine::Aarch64 => matches!(kind, 512..=573),
+        Machine::Riscv64 | Machine::Riscv32 => matches!(kind, 21 | 22 | 29..=32 | 62),
     }
 }

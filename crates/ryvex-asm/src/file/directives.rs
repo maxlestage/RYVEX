@@ -3,8 +3,9 @@
 use super::{Assembler, Draft, Fault, is_name};
 use crate::Machine;
 use crate::object::*;
+use crate::riscv::Field;
 use crate::source::{
-    Fix, FixKind, Item, Result, Tree, data, data_size, end_of_string, quoted_name, split_operands, string,
+    Expr, Fix, FixKind, Item, Result, Tree, data, data_size, end_of_string, quoted_name, split_operands, string,
 };
 use ryvex_codegen::listing::reloc_name;
 use std::path::{Path, PathBuf};
@@ -60,7 +61,7 @@ pub fn by_name(machine: Machine, name: &str) -> Draft {
 
 /// The bytes of an address.
 fn pointer(machine: Machine) -> u64 {
-    if machine == Machine::I686 { 4 } else { 8 }
+    machine.word().into()
 }
 
 /// A name of a list of a directive, that may be in quotes.
@@ -111,7 +112,12 @@ impl Assembler<'_> {
         }
         // Those of one machine.
         let mut known = true;
-        self.piece(word == ".inst", |a| {
+        let code = matches!(word, ".inst" | ".insn");
+        self.piece(code, |a| {
+            if word == ".insn" {
+                let section = &mut a.sections[a.now.0];
+                section.align = section.align.max(a.syntax.code_align().into());
+            }
             known = a.syntax.directive(word, args, &mut a.src)?;
             Ok(())
         })?;
@@ -208,7 +214,9 @@ impl Assembler<'_> {
                 }
             }
             // Its calls do not keep the registers the others keep.
-            ".variant_pcs" if self.machine == Machine::Aarch64 => {
+            ".variant_pcs" | ".variant_cc"
+                if (word == ".variant_cc") == self.machine.is_riscv() && !self.machine.is_x86() =>
+            {
                 let symbol = self.symbol(&name_of(one()?)?);
                 symbol.listed = true;
                 symbol.other |= 0x80;
@@ -533,7 +541,7 @@ impl Assembler<'_> {
         let fill = match given(1) {
             Some(f) => match self.src.number(f)?.to_le_bytes()[..wide] {
                 // `nop` of x86 stands for longer ones.
-                [0x90] if section.flags & EXEC != 0 && self.machine != Machine::Aarch64 => None,
+                [0x90] if section.flags & EXEC != 0 && self.machine.is_x86() => None,
                 ref bytes => Some(bytes.to_vec()),
             },
             // What does nothing in code, zeros elsewhere.
@@ -546,7 +554,17 @@ impl Assembler<'_> {
         let max = given(2).map_or(Ok(0), |o| self.src.number(o))?;
         let max = if max <= 0 { u32::MAX } else { u32::try_from(max).unwrap_or(u32::MAX) };
         section.align = section.align.max(to.into());
-        let apart = section.data && self.machine != Machine::Aarch64;
+        let apart =
+            if self.machine.is_riscv() { self.syntax.code_align() == 4 } else { section.data && self.machine.is_x86() };
+        if fill.is_none()
+            && let Some(most) = self.syntax.loose_align(to)
+        {
+            // The linker takes away those it does not need.
+            let e = Expr::number(most.into());
+            let bytes = self.syntax.nops(most as usize);
+            self.src.bytes(bytes, vec![Fix { at: 0, kind: FixKind::Riscv(Field::Align, true), value: e }]);
+            return Ok(());
+        }
         self.src.items.push(Item::Align { to, fill, max, apart });
         Ok(())
     }

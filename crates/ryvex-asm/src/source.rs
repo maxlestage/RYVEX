@@ -3,6 +3,7 @@
 //! layout of the code once the size of each instruction is known.
 
 use crate::Code;
+use crate::riscv::Field;
 use ryvex_codegen::{CodeReloc, RelocKind};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -75,6 +76,12 @@ pub enum FixKind {
     LoadLo12(u8),
     /// AArch64 `movz`, `movk`, `movn`: 16 bits at bit 5.
     Move16,
+    /// RISC-V: a field of an instruction. True: the linker may then change
+    /// the code there, for a shorter one.
+    Riscv(Field, bool),
+    /// RISC-V, in `.eh_frame`: a distance that the linker writes, in 1, 2 or
+    /// 4 bytes, or in the six low bits of a byte for 0.
+    Step(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +90,22 @@ pub struct Fix {
     pub at: usize,
     pub kind: FixKind,
     pub value: Expr,
+}
+
+/// One of the forms of a branch: its bytes, and the field of the distance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Form {
+    pub bytes: Vec<u8>,
+    pub at: usize,
+    pub field: Field,
+}
+
+impl Form {
+    /// Whether this form reaches `to` when it is at `place`.
+    pub fn reaches(&self, place: i64, to: i64) -> bool {
+        let (first, past) = self.field.reach();
+        (first..past).contains(&(to - place - self.at as i64))
+    }
 }
 
 /// A piece of the code.
@@ -96,10 +119,17 @@ pub enum Item {
         long: Vec<u8>,
         to: Expr,
     },
+    /// A branch of RISC-V: the first of its forms that reaches, the last one
+    /// where the distance is not known.
+    Branch {
+        forms: Vec<Form>,
+        to: Expr,
+    },
     Label(String),
     /// Bytes up to a multiple of `to`, unless they are more than `max`: the
     /// pattern `fill`, or what does nothing there, the first of its bytes
-    /// `apart` from the others where a prefix may be before it.
+    /// `apart` from the others where a prefix may be before it (on RISC-V,
+    /// without instructions of 16 bits: [`Syntax::padding`]).
     Align {
         to: u32,
         fill: Option<Vec<u8>>,
@@ -169,6 +199,11 @@ pub trait Syntax {
     fn comment(&self, rest: &str, start_of_line: bool) -> bool;
     /// `n` bytes of instructions that do nothing.
     fn nops(&self, n: usize) -> Vec<u8>;
+    /// The `n` bytes of an alignment of the code, `apart` as it has it.
+    fn padding(&self, n: usize, apart: bool) -> Vec<u8> {
+        let first = usize::from(apart && n > 0);
+        [self.nops(first), self.nops(n - first)].concat()
+    }
     /// The bytes of `.word`.
     fn word(&self) -> u8;
     /// Whether `.align n` counts in powers of two.
@@ -177,6 +212,31 @@ pub trait Syntax {
     /// it does not know.
     fn directive(&mut self, _word: &str, _args: &str, _src: &mut Source) -> Result<bool> {
         Ok(false)
+    }
+    /// The same for a statement in a function.
+    fn directive_inside(&mut self, _word: &str, _args: &str, _src: &mut Source) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether `.inst` gives the bits of an instruction.
+    fn has_inst(&self) -> bool {
+        false
+    }
+    /// The bytes that every instruction starts at a multiple of.
+    fn code_align(&self) -> u32 {
+        1
+    }
+    /// How many bytes an alignment of the code to `to` may need, when the
+    /// linker is to choose among them: it may make the code before shorter.
+    fn loose_align(&self, _to: u32) -> Option<u32> {
+        None
+    }
+    /// What a file says of itself in a section of attributes.
+    fn attributes(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Whether the text has instructions of 16 bits (RISC-V).
+    fn has_short(&self) -> bool {
+        false
     }
 }
 
@@ -776,15 +836,16 @@ pub fn data_size(word: &str, syntax: &dyn Syntax) -> Option<u8> {
     Some(match word {
         ".byte" => 1,
         ".short" | ".hword" | ".2byte" | ".value" => 2,
+        ".half" if syntax.word() == 4 => 2,
         ".word" => syntax.word(),
         ".long" | ".int" | ".4byte" => 4,
-        ".inst" if syntax.word() == 4 => 4,
+        ".inst" if syntax.has_inst() => 4,
         ".quad" | ".8byte" | ".xword" | ".dword" => 8,
         _ => return None,
     })
 }
 
-fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
+fn directive(text: &str, syntax: &mut dyn Syntax, src: &mut Source) -> Result<()> {
     let (word, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let operands = split_operands(args);
     if let Some(size) = data_size(word, syntax) {
@@ -839,6 +900,7 @@ fn directive(text: &str, syntax: &dyn Syntax, src: &mut Source) -> Result<()> {
         // They say something to a debugger or to the linker of a function
         // that is one all the same.
         ".text" if args.is_empty() => Ok(()),
+        _ if syntax.directive_inside(word, args, src)? => Ok(()),
         _ => Err(format!("the directive {word} is not supported in inline assembly")),
     }
 }
@@ -909,8 +971,9 @@ pub fn string(text: &str) -> Result<Vec<u8>> {
 /// Lays out the items from `base`, the offset of the code in its function,
 /// and resolves what names a label.
 pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
-    let jumps = src.items.iter().filter(|i| matches!(i, Item::Jump { .. })).count();
-    let mut long = vec![false; jumps];
+    let jumps = src.items.iter().filter(|i| matches!(i, Item::Jump { .. } | Item::Branch { .. })).count();
+    // The form each jump has so far: of x86, 0 short and 1 long.
+    let mut chosen = vec![0; jumps];
     loop {
         // The place of each item, with the jumps as long as they are so far.
         let (mut at, mut j) = (base, 0);
@@ -920,8 +983,12 @@ pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
             places.push(at);
             match item {
                 Item::Bytes(b, _) => at += b.len() as u32,
-                Item::Jump { short, long: l, .. } => {
-                    at += if long[j] { l.len() + 4 } else { short.len() + 1 } as u32;
+                Item::Jump { short, long, .. } => {
+                    at += if chosen[j] > 0 { long.len() + 4 } else { short.len() + 1 } as u32;
+                    j += 1;
+                }
+                Item::Branch { forms, .. } => {
+                    at += forms[chosen[j]].bytes.len() as u32;
                     j += 1;
                 }
                 Item::Label(name) => {
@@ -938,20 +1005,27 @@ pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
         // again.
         let (mut j, mut grown) = (0, false);
         for (item, &place) in src.items.iter().zip(&places) {
-            let Item::Jump { short, to, .. } = item else { continue };
-            let to_local = to.plus.as_deref().filter(|_| to.minus.is_none()).and_then(|l| labels.get(l));
-            let reaches = to_local.is_some_and(|&l| {
-                let end = i64::from(place) + short.len() as i64 + 1;
-                i8::try_from(i64::from(l) + to.number - end).is_ok()
-            });
-            if !long[j] && !reaches {
-                long[j] = true;
+            let (Item::Jump { to, .. } | Item::Branch { to, .. }) = item else { continue };
+            let label = to.plus.as_deref().filter(|_| to.minus.is_none()).and_then(|l| labels.get(l));
+            let label = label.map(|&l| i64::from(l) + to.number);
+            let (reaches, last) = match item {
+                Item::Branch { forms, .. } => {
+                    (label.is_some_and(|l| forms[chosen[j]].reaches(place.into(), l)), forms.len() - 1)
+                }
+                Item::Jump { short, .. } => {
+                    let end = i64::from(place) + short.len() as i64 + 1;
+                    (label.is_some_and(|l| i8::try_from(l - end).is_ok()), 1)
+                }
+                _ => unreachable!("only jumps"),
+            };
+            if chosen[j] < last && !reaches {
+                chosen[j] += 1;
                 grown = true;
             }
             j += 1;
         }
         if !grown {
-            return finish(src, base, syntax, &places, &labels, &long);
+            return finish(src, base, syntax, &places, &labels, &chosen);
         }
     }
 }
@@ -962,10 +1036,20 @@ fn finish(
     syntax: &dyn Syntax,
     places: &[u32],
     labels: &HashMap<&str, u32>,
-    long: &[bool],
+    chosen: &[usize],
 ) -> Result<Code> {
     let mut code = Code { bytes: vec![], relocs: vec![], labels: vec![] };
     let mut j = 0;
+    // The place each `auipc` of RISC-V counts from, for the instruction that
+    // takes the rest of the distance.
+    let mut uppers: HashMap<u32, &Expr> = HashMap::new();
+    for (item, &place) in src.items.iter().zip(places) {
+        if let Item::Bytes(_, fixes) = item
+            && let [Fix { at: 0, kind: FixKind::Riscv(Field::High, _), value }] = &fixes[..]
+        {
+            uppers.insert(place, value);
+        }
+    }
     for (item, &place) in src.items.iter().zip(places) {
         // What an alignment left before the item.
         debug_assert_eq!(code.bytes.len() as u32 + base, place);
@@ -974,16 +1058,30 @@ fn finish(
                 let from = code.bytes.len();
                 code.bytes.extend_from_slice(bytes);
                 for fix in fixes {
-                    resolve(&mut code, from + fix.at, fix, base, labels)?;
+                    if let FixKind::Riscv(field, _) = fix.kind {
+                        resolve_riscv(&mut code, from + fix.at, field, &fix.value, base, labels, &uppers)?;
+                    } else {
+                        resolve(&mut code, from + fix.at, fix, base, labels)?;
+                    }
                 }
             }
-            Item::Jump { short, long: l, to } => {
-                let (bytes, kind, size) =
-                    if long[j] { (l, FixKind::Rel32 { after: 0, call: true }, 4) } else { (short, FixKind::Rel8, 1) };
+            Item::Jump { short, long, to } => {
+                let (bytes, kind, size) = if chosen[j] > 0 {
+                    (long, FixKind::Rel32 { after: 0, call: true }, 4)
+                } else {
+                    (short, FixKind::Rel8, 1)
+                };
                 code.bytes.extend_from_slice(bytes);
                 let at = code.bytes.len();
                 code.bytes.extend(std::iter::repeat_n(0, size));
                 resolve(&mut code, at, &Fix { at: 0, kind, value: to.clone() }, base, labels)?;
+                j += 1;
+            }
+            Item::Branch { forms, to } => {
+                let form = &forms[chosen[j]];
+                let at = code.bytes.len() + form.at;
+                code.bytes.extend_from_slice(&form.bytes);
+                resolve_riscv(&mut code, at, form.field, to, base, labels, &uppers)?;
                 j += 1;
             }
             Item::Label(name) => {
@@ -1004,6 +1102,67 @@ fn finish(
         }
     }
     Ok(code)
+}
+
+/// Writes a field of an instruction of RISC-V, or its relocation.
+fn resolve_riscv(
+    code: &mut Code,
+    at: usize,
+    field: Field,
+    value: &Expr,
+    base: u32,
+    labels: &HashMap<&str, u32>,
+    uppers: &HashMap<u32, &Expr>,
+) -> Result<()> {
+    let here = base + at as u32;
+    let (name, how) = (value.plus.as_deref(), value.how);
+    let label = name.and_then(|n| labels.get(n)).copied();
+    let unknown = |name: &str| {
+        let how = how.map_or("the address".into(), |h| format!("%{h}"));
+        Err(format!("{how} of {name} cannot be written there"))
+    };
+    let mut write =
+        |value: i64| -> Result<()> { write_known(&mut code.bytes, at, FixKind::Riscv(field, false), value, 0) };
+    let distance = |l: u32, from: u32| i64::from(l) + value.number - i64::from(from);
+    match (how, name, label) {
+        // A number alone.
+        (Some("hi" | "lo"), None, _) => return write(value.number),
+        (_, None, _) => return Err("the address of a symbol is wanted".into()),
+        (Some("pcrel_hi") | None, _, Some(l)) => return write(distance(l, here)),
+        // The rest of the distance that an `auipc` of this text has.
+        (Some("pcrel_lo"), Some(_), Some(l)) => {
+            let upper = uppers.get(&l).copied().ok_or("%pcrel_lo is not of the label of an auipc")?;
+            let to = upper.plus.as_deref().unwrap_or_default();
+            if let Some(&target) = labels.get(to).filter(|_| upper.how == Some("pcrel_hi")) {
+                return write(i64::from(target) + upper.number - i64::from(l));
+            }
+            let kind = if field == Field::Low { RelocKind::RvPcrelLo12I } else { RelocKind::RvPcrelLo12S };
+            // The relocation is to the `auipc`, that its addend tells.
+            code.relocs.push(CodeReloc { offset: at as u32, kind, symbol: to.into(), addend: i64::from(l - base) });
+            return Ok(());
+        }
+        (_, Some(name), Some(_)) => return unknown(name),
+        (_, Some(_), None) => {}
+    }
+    let name = name.expect("just seen");
+    let kind = match (field, how) {
+        (Field::Call, None) => RelocKind::RvCall,
+        (Field::Jump, None) => RelocKind::RvJal,
+        (Field::High, Some("pcrel_hi")) => RelocKind::RvPcrelHi20,
+        (Field::High, Some("got_pcrel_hi")) => RelocKind::RvGotHi20,
+        (Field::High, Some("hi")) => RelocKind::RvHi20,
+        (Field::Low, Some("lo")) => RelocKind::RvLo12I,
+        (Field::LowStore, Some("lo")) => RelocKind::RvLo12S,
+        (Field::High, Some("tprel_hi")) => RelocKind::RvTprelHi20,
+        (Field::Low, Some("tprel_lo")) => RelocKind::RvTprelLo12I,
+        (Field::High, Some("tls_ie_pcrel_hi")) => RelocKind::RvTlsGotHi20,
+        (Field::High, Some("tls_gd_pcrel_hi")) => RelocKind::RvTlsGdHi20,
+        // A mark that only a linker that changes the code reads.
+        (Field::Mark, Some("tprel_add")) => return Ok(()),
+        _ => return unknown(name),
+    };
+    code.relocs.push(CodeReloc { offset: at as u32, kind, symbol: name.into(), addend: value.number });
+    Ok(())
 }
 
 /// Writes the value of a fix, or the relocation of the symbol it names.
@@ -1106,6 +1265,15 @@ pub fn write_known(bytes: &mut [u8], at: usize, kind: FixKind, value: i64, here:
         FixKind::AddLo12 | FixKind::Move16 => return Err("a number that does not fit the instruction".into()),
         FixKind::LoadLo12(_) | FixKind::AdrPage => {
             return Err("the page of a label is not known here".into());
+        }
+        FixKind::Step(_) => return Err("a distance the linker knows is not known here".into()),
+        // The caller has counted the distance.
+        FixKind::Riscv(field, _) => {
+            let bits = field.bits(value - here)?;
+            for (b, a) in bytes[at..].iter_mut().zip(bits.to_le_bytes()).take(field.size()) {
+                *b |= a;
+            }
+            return Ok(());
         }
     };
     for (b, a) in bytes[at..at + 4].iter_mut().zip(added.to_le_bytes()) {

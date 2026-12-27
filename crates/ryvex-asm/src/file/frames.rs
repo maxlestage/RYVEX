@@ -3,6 +3,7 @@
 
 use super::{Assembler, Draft, Spot, directives};
 use crate::Machine;
+use crate::riscv::names;
 use crate::source::{Expr, FixKind, Item, Result, split_operands};
 
 /// What changes in the frame at a place.
@@ -79,6 +80,8 @@ fn columns(machine: Machine) -> Columns {
         Machine::X86_64 => Columns { returns: 16, stack: 7, offset: 8, data: -8, code: 1 },
         Machine::I686 => Columns { returns: 8, stack: 4, offset: 4, data: -4, code: 1 },
         Machine::Aarch64 => Columns { returns: 30, stack: 31, offset: 0, data: -8, code: 4 },
+        Machine::Riscv64 => Columns { returns: 1, stack: 2, offset: 0, data: -8, code: 1 },
+        Machine::Riscv32 => Columns { returns: 1, stack: 2, offset: 0, data: -4, code: 1 },
     }
 }
 
@@ -107,6 +110,7 @@ fn register(machine: Machine, name: &str) -> Option<u32> {
                 .or_else(|| numbered("w", 31))
                 .or_else(|| ["v", "d", "q", "s", "h", "b"].iter().find_map(|p| numbered(p, 32)).map(|n| n + 64)),
         },
+        Machine::Riscv64 | Machine::Riscv32 => names::integer(&name).or_else(|| names::float(&name).map(|n| n + 32)),
     }
 }
 
@@ -390,8 +394,13 @@ impl Assembler<'_> {
     }
 
     /// Writes `.eh_frame` after all the text is read, `at` the places of
-    /// the labels.
-    pub fn write_frames(&mut self, at: &dyn Fn(&str) -> i64) -> std::result::Result<(), (Spot, String)> {
+    /// the labels. The linker may change the distance of two places of
+    /// different `runs`.
+    pub fn write_frames(
+        &mut self,
+        at: &dyn Fn(&str) -> i64,
+        runs: &dyn Fn(&str) -> u32,
+    ) -> std::result::Result<(), (Spot, String)> {
         let frames = std::mem::take(&mut self.frames.done);
         if frames.is_empty() {
             return Ok(());
@@ -401,7 +410,7 @@ impl Assembler<'_> {
             Some(i) => i,
             None => self.section(Draft { ..directives::by_name(self.machine, ".eh_frame") }),
         };
-        let word: u32 = if self.machine == Machine::I686 { 4 } else { 8 };
+        let word = self.machine.word();
         self.sections[index].align = self.sections[index].align.max(word.into());
         let start = self.subsection(index, 0);
         self.go(start);
@@ -485,17 +494,40 @@ impl Assembler<'_> {
             let start = Expr { plus: Some(frame.start.clone()), ..Expr::default() };
             b.address(0x1b, &start, word);
             let size = u32::try_from(at(&frame.end) - from).map_err(|_| fail("a function too large".into()))?;
-            b.bytes.extend_from_slice(&size.to_le_bytes());
+            if runs(&frame.start) == runs(&frame.end) {
+                b.bytes.extend_from_slice(&size.to_le_bytes());
+            } else {
+                b.distance(4, FixKind::Abs(4), &frame.start, &frame.end);
+            }
             uleb(frame.data.as_ref().map_or(0, |d| encoded_size(d.0, word)) as u64, &mut b.bytes);
             if let Some((how, value)) = &frame.data {
                 b.address(*how, value, word);
             }
             let mut now = from;
+            let mut last_mark = &frame.start;
             for (mark, change) in &frame.changes[first..] {
                 let to = at(mark);
                 let steps = (to - now) as u64 / own.code;
                 now = to;
+                let loose = runs(last_mark) != runs(mark);
+                let since = std::mem::replace(&mut last_mark, mark);
                 match steps {
+                    _ if loose => {
+                        // The linker writes the number.
+                        let (code, size) = match steps {
+                            0..64 => (0x40, 0),
+                            64..256 => (2, 1),
+                            256..65536 => (3, 2),
+                            _ => (4, 4),
+                        };
+                        if size > 0 {
+                            b.bytes.push(code);
+                        }
+                        b.distance(size.max(1), FixKind::Step(size as u8), since, mark);
+                        if size == 0 {
+                            *b.bytes.last_mut().expect("just added") = code;
+                        }
+                    }
                     0 => {}
                     1..64 => b.bytes.push(0x40 | steps as u8),
                     64..256 => b.bytes.extend([2, steps as u8]),
@@ -534,7 +566,7 @@ fn encoded_size(how: u8, word: u32) -> usize {
 #[derive(Default)]
 struct Entry {
     bytes: Vec<u8>,
-    fixes: Vec<(usize, u8, Expr)>,
+    fixes: Vec<(usize, FixKind, Expr)>,
 }
 
 impl Entry {
@@ -544,7 +576,14 @@ impl Entry {
             value.minus = Some(".#here".into());
         }
         let size = encoded_size(how, word);
-        self.fixes.push((self.bytes.len(), size as u8, value));
+        self.fixes.push((self.bytes.len(), FixKind::Abs(size as u8), value));
+        self.bytes.resize(self.bytes.len() + size, 0);
+    }
+
+    /// The distance from a place to another, in `size` bytes.
+    fn distance(&mut self, size: usize, kind: FixKind, from: &str, to: &str) {
+        let value = Expr { plus: Some(to.into()), minus: Some(from.into()), ..Expr::default() };
+        self.fixes.push((self.bytes.len(), kind, value));
         self.bytes.resize(self.bytes.len() + size, 0);
     }
 
@@ -554,8 +593,7 @@ impl Entry {
         self.bytes.resize(self.bytes.len().next_multiple_of(to), 0);
         let size = self.bytes.len();
         self.bytes[..4].copy_from_slice(&(size as u32 - 4).to_le_bytes());
-        let fixes =
-            self.fixes.into_iter().map(|(at, size, value)| crate::source::Fix { at, kind: FixKind::Abs(size), value });
+        let fixes = self.fixes.into_iter().map(|(at, kind, value)| crate::source::Fix { at, kind, value });
         a.src.bytes(self.bytes, fixes.collect());
         a.settle(false);
         size

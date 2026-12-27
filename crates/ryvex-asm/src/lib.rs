@@ -1,5 +1,5 @@
 //! The assembler of RYVEX, for inline assembly: what the backends of x86-64,
-//! i686 and AArch64 make of [`ryvex_ir::Asm`].
+//! i686, AArch64 and RISC-V make of [`ryvex_ir::Asm`].
 //!
 //! - [`constraints`] reads the constraints of GNU C and those LLVM writes.
 //!   The front-ends choose with it what each operand is in the IR.
@@ -24,6 +24,7 @@ pub mod template;
 mod a64;
 pub mod file;
 pub mod object;
+mod riscv;
 mod source;
 mod x86;
 
@@ -36,6 +37,8 @@ pub enum Machine {
     X86_64,
     I686,
     Aarch64,
+    Riscv64,
+    Riscv32,
 }
 
 impl Machine {
@@ -49,21 +52,39 @@ impl Machine {
     }
 
     pub fn is_x86(self) -> bool {
-        self != Machine::Aarch64
+        matches!(self, Machine::X86_64 | Machine::I686)
+    }
+
+    pub fn is_riscv(self) -> bool {
+        matches!(self, Machine::Riscv64 | Machine::Riscv32)
+    }
+
+    /// The bytes of an address.
+    pub fn word(self) -> u32 {
+        if matches!(self, Machine::I686 | Machine::Riscv32) { 4 } else { 8 }
     }
 }
 
 /// Whether `name` is a condition of the flags (`z` or `ae` on x86, `eq` or
-/// `cs` on AArch64).
+/// `cs` on AArch64). RISC-V has none.
 pub fn is_condition(machine: Machine, name: &str) -> bool {
-    if machine.is_x86() { x86::condition(name).is_some() } else { a64::condition(name).is_some() }
+    match machine {
+        Machine::X86_64 | Machine::I686 => x86::condition(name).is_some(),
+        Machine::Aarch64 => a64::condition(name).is_some(),
+        Machine::Riscv64 | Machine::Riscv32 => false,
+    }
 }
 
 /// Who reads the instructions of a machine: those of a whole file, or those
-/// of a statement in a function.
-fn syntax_of(machine: Machine, intel: bool, file: bool) -> Box<dyn Syntax> {
+/// of a statement in a function. `part`: those of the file are a part of a
+/// unit in another language.
+fn syntax_of(machine: Machine, intel: bool, file: bool, part: bool) -> Box<dyn Syntax> {
     match machine {
         Machine::Aarch64 => Box::new(a64::A64 { file }),
+        Machine::Riscv64 | Machine::Riscv32 => {
+            let place = if file && !part { riscv::Use::File } else { riscv::Use::Inside };
+            Box::new(riscv::Riscv::new(machine == Machine::Riscv32, place))
+        }
         _ => Box::new(x86::X86::new(machine == Machine::X86_64, intel, file)),
     }
 }
@@ -95,7 +116,7 @@ pub(crate) fn assemble_with(
     base: u32,
     known: &dyn Fn(&str) -> bool,
 ) -> Result<Code, String> {
-    let mut syntax = syntax_of(machine, intel, false);
+    let mut syntax = syntax_of(machine, intel, false, false);
     let src = source::read(text, &mut *syntax)?;
     let code = source::layout(&src, base, &*syntax)?;
     match code.relocs.iter().find(|r| Source::is_local(&r.symbol) && !known(&r.symbol)) {
