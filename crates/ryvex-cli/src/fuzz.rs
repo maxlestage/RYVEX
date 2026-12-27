@@ -11,6 +11,7 @@ usage: ryvex fuzz [--against interpreter|llvm] [--seeds A..B|N] [--target T,...|
                   [--batch N] [--jobs N] [--time SECS] [--out DIR] [--no-reduce] [--budget N]
        ryvex fuzz --against llvm --file FILE.c [--target T,...|all] [--levels 0,2]
        ryvex fuzz --emit-c SEED | --emit-ir SEED | --emit-ir A..B (the programs in one module)
+       ryvex fuzz [--target T] --emit-lanes A..B (functions of LLVM IR on vectors, see ryvex-fuzz)
 
 --against interpreter (the default): random programs of the IR run by the
   interpreter, after the optimizer at -O1 and -O2, and compiled by every
@@ -101,6 +102,13 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 } else {
                     print!("{}", ryvex_fuzz::generate(number("--emit-ir", v)?));
                 }
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--emit-lanes" => {
+                let range = seeds(&value("--emit-lanes")?)?;
+                let name = targets.as_deref().unwrap_or("x86_64");
+                let m = Machine::by_name(name).ok_or_else(|| format!("--target {name}: unknown"))?;
+                print!("{}", ryvex_fuzz::lanes::module(&range.collect::<Vec<_>>(), m.triple, "nounwind"));
                 return Ok(ExitCode::SUCCESS);
             }
             "-h" | "--help" | "help" => {

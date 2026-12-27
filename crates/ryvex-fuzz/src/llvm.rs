@@ -211,7 +211,7 @@ impl Machine {
 }
 
 /// `write` and `exit` as requests to the system.
-fn system() -> Module {
+pub(crate) fn system() -> Module {
     parse::module(
         "export fn @write(i32, ptr, i64) -> i64 {\n\
          b0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  v2:i64 = param 2\n  v3:i64 = sys write(v0, v1, v2)\n  ret v3\n}\n\
@@ -298,10 +298,10 @@ impl Build {
 }
 
 /// A directory removed at the end.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new(what: &str) -> TempDir {
+    pub(crate) fn new(what: &str) -> TempDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -329,7 +329,7 @@ fn first_error(bytes: &[u8]) -> String {
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub clang: String,
-    support: Vec<u8>,
+    pub(crate) support: Vec<u8>,
 }
 
 /// The clangs tried, the newest first.
@@ -391,7 +391,7 @@ enum Built {
 }
 
 /// clang with the flags of the programs.
-fn clang_command(tools: &Tools, m: &Machine, level: Level) -> Command {
+pub(crate) fn clang_command(tools: &Tools, m: &Machine, level: Level) -> Command {
     let mut cmd = Command::new(&tools.clang);
     cmd.arg(format!("--target={}", m.triple))
         .args(m.cflags)
@@ -402,7 +402,7 @@ fn clang_command(tools: &Tools, m: &Machine, level: Level) -> Command {
     cmd
 }
 
-fn run_tool(cmd: &mut Command) -> Result<(), String> {
+pub(crate) fn run_tool(cmd: &mut Command) -> Result<(), String> {
     let out = cmd.output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     if out.status.success() { Ok(()) } else { Err(first_error(&[out.stdout, out.stderr].concat())) }
 }

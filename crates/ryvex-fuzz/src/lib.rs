@@ -13,12 +13,14 @@
 //! [`llvm`] compares RYVEX with LLVM itself: random C programs
 //! ([`cprog`]) built by clang and by RYVEX (`ryvex cc`, and clang's LLVM IR
 //! imported by `ryvex-llvm`) for the same target must print the same.
+//! [`lanes`] does so of random functions of LLVM IR on vectors.
 //!
 //! Programs are checked in batches: one module calls the `main` of each, so
 //! that one executable runs many programs. A batch that differs is taken
 //! apart to find the programs that do.
 
 pub mod cprog;
+pub mod lanes;
 pub mod llvm;
 pub mod pages;
 pub mod program;
