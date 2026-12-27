@@ -339,7 +339,11 @@ fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
     }
     let mut units: Vec<(PathBuf, String, PathBuf)> = vec![];
     if several {
-        let mut map = String::from("{\n");
+        // The first entry, for the module as a whole, is not read: without
+        // it, swiftc names each file twice to its front-end, and that of
+        // Swift 6.4.3 crashes.
+        let whole = scratch.file("module.ll");
+        let mut map = format!("{{\n\"\": {{\"llvm-ir\": {}}},\n", quoted(&whole.to_string_lossy()));
         for (i, source) in line.sources.iter().enumerate() {
             let stem = steps::stem(source);
             let ll = scratch.file(&format!("{i}-{stem}.ll"));
