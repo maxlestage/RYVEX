@@ -602,6 +602,97 @@ fn shared_libraries_and_executables_of_position() {
     }
 }
 
+/// `-ftls-model=`: the variables of a thread have that model, or the better
+/// one they would have without it.
+#[test]
+fn the_model_of_thread_local_variables() {
+    let dir = TempDir::new("tls_model");
+    dir.write(
+        "t.c",
+        "_Thread_local int g; static _Thread_local int s; extern _Thread_local int e;\n\
+         int *fg(void) { return &g; }\nint *fs(void) { return &s; }\nint *fe(void) { return &e; }\n",
+    );
+    if !installed("readelf") {
+        eprintln!("skipped: no readelf");
+        return;
+    }
+    // The model of `g`, of `s` and of `e`.
+    let models = |options: &[&str]| {
+        let mut args = vec!["-c", "-O1", "--target=x86_64-linux-gnu", "t.c", "-o", "t.o"];
+        args.extend(options);
+        done(&dir, &args);
+        let relocs = readelf(&dir, &["-rW", "t.o"]);
+        let found =
+            ["TLSGD", "TLSLD", "GOTTPOFF", "TPOFF32"].map(|k| relocs.matches(&format!("R_X86_64_{k} ")).count());
+        assert!(!relocs.contains("TLSDESC"), "{relocs}");
+        found
+    };
+    let (global, dynamic, initial, local) = (
+        "-ftls-model=global-dynamic",
+        "-ftls-model=local-dynamic",
+        "-ftls-model=initial-exec",
+        "-ftls-model=local-exec",
+    );
+    assert_eq!(models(&["-fPIC"]), [2, 1, 0, 0]);
+    assert_eq!(models(&["-fPIC", global]), [2, 1, 0, 0]);
+    assert_eq!(models(&["-fPIC", dynamic]), [0, 3, 0, 0]);
+    assert_eq!(models(&["-fPIC", initial]), [0, 0, 3, 0]);
+    assert_eq!(models(&["-fPIC", local]), [0, 0, 0, 3]);
+    assert_eq!(models(&["-fPIC", local, global]), [2, 1, 0, 0]);
+    for better in [global, dynamic, initial] {
+        assert_eq!(models(&["-fPIE", better]), [0, 0, 1, 2], "{better}");
+    }
+    assert_eq!(models(&[local]), [0, 0, 0, 3]);
+    let said = refused(&dir, &["-c", "-ftls-model=fast", "t.c"]);
+    assert!(said.contains("-ftls-model=fast") && said.contains("initial-exec"), "{said}");
+}
+
+/// `.hidden name` in the assembly of a function hides the symbol, as the
+/// attribute does, where the statement is reached.
+#[test]
+fn symbols_hidden_by_the_assembly_of_a_function() {
+    let dir = TempDir::new("asm_hidden");
+    dir.write(
+        "a.c",
+        "int seen = 1, away = 2; extern int other;\n__attribute__((visibility(\"default\"))) int both = 3;\n\
+         static inline void in(void) { __asm__ volatile(\".hidden away\"); }\n\
+         int f(int x) {\n  __asm__(\".hidden other\\n\\t.hidden both\"); in();\n  \
+         if (0) __asm__(\".hidden seen\");\n  if (x && 0) __asm__(\".hidden seen\");\n  \
+         return seen + away + other + both;\n  __asm__(\".hidden seen\");\n}\n",
+    );
+    dir.write("main.c", "int other = 4; int f(int); int main(void) { return f(1); }\n");
+    if !installed("readelf") {
+        eprintln!("skipped: no readelf");
+        return;
+    }
+    for target in ["x86_64", "i686", "aarch64", "riscv64", "s390x", "powerpc64le"] {
+        for level in ["-O0", "-O2"] {
+            let target = format!("--target={target}-linux-gnu");
+            done(&dir, &["-c", "-fPIC", level, &target, "a.c", "-o", "a.o"]);
+            let symbols = readelf(&dir, &["-sW", "a.o"]);
+            for (name, how) in
+                [("away", "HIDDEN"), ("other", "HIDDEN"), ("both", "HIDDEN"), ("seen", "DEFAULT"), ("f", "DEFAULT")]
+            {
+                let line = symbols.lines().find(|l| l.ends_with(&format!(" {name}"))).unwrap_or_default();
+                assert!(line.contains(how), "{target} {level} {name}:\n{symbols}");
+            }
+        }
+    }
+    if can_build() {
+        for level in ["-O0", "-O2"] {
+            done(&dir, &[level, "a.c", "main.c", "-o", "main"]);
+            assert_eq!(run(&dir, "main"), (10, String::new()), "{level}");
+        }
+    }
+    // What is not ELF has no such directive, and what is not a name is not
+    // guessed.
+    let said = refused(&dir, &["-c", "--target=x86_64-windows", "a.c"]);
+    assert!(said.contains(".hidden is not supported"), "{said}");
+    dir.write("b.c", "int f(int x) { __asm__(\".hidden %0\" :: \"r\"(x)); return x; }\n");
+    let said = refused(&dir, &["-c", "b.c"]);
+    assert!(said.contains(".hidden is not supported"), "{said}");
+}
+
 /// The address of a function of a shared library is one address, that the
 /// library, `dlsym` and the program see, in an executable of a fixed
 /// address too, whether it is only taken or also called; and data of the

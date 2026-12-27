@@ -124,11 +124,15 @@ pub struct Position {
     /// does for Android: the dynamic linker of glibc 2.39, say,
     /// refuses the relocation of a descriptor there.
     pub tls_get_addr: bool,
+    /// The model of the thread-local variables the command asks for
+    /// (`-ftls-model=`): each has that one, or the better one that
+    /// [`crate::tls::model`] would choose for it.
+    pub tls: Option<crate::tls::Model>,
 }
 
 impl Position {
     pub fn new(model: Model, hidden: impl IntoIterator<Item = String>) -> Position {
-        Position { model, hidden: hidden.into_iter().collect(), protected: BTreeSet::new(), tls_get_addr: false }
+        Position { model, hidden: hidden.into_iter().collect(), ..Position::default() }
     }
 
     /// Whether the address of `symbol` is read from the GOT: `local` says
@@ -159,6 +163,9 @@ impl Position {
         }
         if self.tls_get_addr {
             out.push(2);
+        }
+        if let Some(tls) = self.tls {
+            out.extend([3, tls as u8]);
         }
         out
     }
@@ -198,6 +205,34 @@ pub fn through_got_of_loongarch(module: &ryvex_ir::Module) -> impl Fn(&str) -> b
     }
 }
 
+/// The symbols that `.hidden` names in the text of a statement of assembly,
+/// taken out of it: they say what the symbols of the object are
+/// ([`Position::hidden`]), and nothing of the code. A text with strings or
+/// comments is left as it is.
+pub fn hidden_names(text: &mut String) -> Vec<String> {
+    let plain = |s: &str| {
+        let letter = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$');
+        !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(letter)
+    };
+    let mut names: Vec<String> = vec![];
+    if !text.contains(".hidden") || text.contains(['"', '#', '@', '!', '|']) || text.contains("/") {
+        return names;
+    }
+    let mut kept = vec![];
+    for statement in text.split(['\n', ';']) {
+        let of = statement.trim().strip_prefix(".hidden").filter(|rest| rest.starts_with([' ', '\t']));
+        let of: Option<Vec<&str>> = of.map(|rest| rest.split(',').map(str::trim).collect());
+        match of {
+            Some(of) if of.iter().all(|n| plain(n)) => names.extend(of.iter().map(|n| n.to_string())),
+            _ => kept.push(statement),
+        }
+    }
+    if !names.is_empty() {
+        *text = kept.join("\n");
+    }
+    names
+}
+
 thread_local! {
     static CURRENT: RefCell<Rc<Position>> = RefCell::new(Rc::new(Position::default()));
 }
@@ -231,6 +266,22 @@ pub fn with<R>(position: Position, body: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hidden_names_of_assembly() {
+        let text = |t: &str| {
+            let mut t = t.to_string();
+            let names = hidden_names(&mut t);
+            (t, names)
+        };
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(text(".hidden a"), (String::new(), names(&["a"])));
+        assert_eq!(text("nop\n\t.hidden a, b.c;nop"), ("nop\nnop".into(), names(&["a", "b.c"])));
+        // What is not only names is left as it is, for the assembler to say.
+        for kept in [".hidden", ".hidden %0", ".hidden a b", ".hiddena", ".ascii \"x;.hidden a\"", "nop # ;.hidden a"] {
+            assert_eq!(text(kept), (kept.to_string(), vec![]));
+        }
+    }
 
     #[test]
     fn what_goes_through_the_got() {

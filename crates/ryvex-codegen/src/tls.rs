@@ -373,11 +373,37 @@ pub enum Model {
 /// `local`: with no linkage outside.
 pub fn model(position: &Position, symbol: &str, defined: bool, local: bool) -> Model {
     let hidden = position.hidden.contains(symbol);
-    match position.model {
+    let known = match position.model {
         Code::Pic if (local && defined) || hidden => Model::LocalDynamic,
         Code::Pic => Model::GeneralDynamic,
         _ if defined || hidden => Model::LocalExec,
         _ => Model::InitialExec,
+    };
+    // What the command asks for, as GCC and clang take it: the best of the
+    // two.
+    position.tls.map_or(known, |asked| if asked.rank() > known.rank() { asked } else { known })
+}
+
+impl Model {
+    /// The model of this name, that of `-ftls-model=` and of the attribute
+    /// `tls_model`.
+    pub fn named(name: &str) -> Option<Model> {
+        Some(match name {
+            "global-dynamic" => Model::GeneralDynamic,
+            "local-dynamic" => Model::LocalDynamic,
+            "initial-exec" => Model::InitialExec,
+            "local-exec" => Model::LocalExec,
+            _ => return None,
+        })
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Model::GeneralDynamic => 0,
+            Model::LocalDynamic => 1,
+            Model::InitialExec => 2,
+            Model::LocalExec => 3,
+        }
     }
 }
 
@@ -426,6 +452,15 @@ mod tests {
         assert_eq!(model(&lib, "ext", false, false), Model::GeneralDynamic);
         assert_eq!(model(&lib, "s", true, true), Model::LocalDynamic);
         assert_eq!(model(&lib, "h", true, false), Model::LocalDynamic);
+        // -ftls-model: never a worse one than the variable has.
+        let asked = |p: &Position, name: &str| Position { tls: Model::named(name), ..p.clone() };
+        assert_eq!(model(&asked(&lib, "initial-exec"), "x", true, false), Model::InitialExec);
+        assert_eq!(model(&asked(&lib, "global-dynamic"), "s", true, true), Model::LocalDynamic);
+        assert_eq!(model(&asked(&lib, "local-dynamic"), "ext", false, false), Model::LocalDynamic);
+        assert_eq!(model(&asked(&exe, "initial-exec"), "x", true, false), Model::LocalExec);
+        assert_eq!(model(&asked(&exe, "local-exec"), "ext", false, false), Model::LocalExec);
+        assert!(asked(&lib, "initial-exec").key() != asked(&lib, "local-exec").key());
+        assert!(!asked(&Position::default(), "local-exec").key().is_empty());
     }
 
     #[test]

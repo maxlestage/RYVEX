@@ -413,10 +413,14 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 // The object `-c` writes, in assembly.
                 let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
                 let with_libc = part.is_some() || !ryvex_c::is_freestanding(&compiled.module);
-                let position = ryvex_codegen::pic::Position::new(
-                    unit_model(model, target, &line, with_libc),
-                    compiled.hidden(line.hidden_by_default),
-                );
+                hide_by_assembly(&mut compiled, target);
+                let position = ryvex_codegen::pic::Position {
+                    tls: line.tls,
+                    ..ryvex_codegen::pic::Position::new(
+                        unit_model(model, target, &line, with_libc),
+                        compiled.hidden(line.hidden_by_default),
+                    )
+                };
                 let _position = Positioned::new(for_the_system(position, target));
                 let object = joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?;
                 write_assembly(&out, &name, &object, target, opts.opt)?;
@@ -432,15 +436,15 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
             // Position-independent code, and the symbols hidden, for the
             // objects of Linux.
-            let position = ryvex_codegen::pic::Position::new(
-                unit_model(
-                    model,
-                    target,
-                    &line,
-                    system_link || part.is_some() || !ryvex_c::is_freestanding(&compiled.module),
-                ),
-                compiled.hidden(line.hidden_by_default),
-            );
+            hide_by_assembly(&mut compiled, target);
+            let with_libc = system_link || part.is_some() || !ryvex_c::is_freestanding(&compiled.module);
+            let position = ryvex_codegen::pic::Position {
+                tls: line.tls,
+                ..ryvex_codegen::pic::Position::new(
+                    unit_model(model, target, &line, with_libc),
+                    compiled.hidden(line.hidden_by_default),
+                )
+            };
             let _position = Positioned::new(for_the_system(position, target));
             if system_link {
                 objects.push(joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?);
@@ -834,6 +838,65 @@ fn unit_model(
     } else {
         model
     }
+}
+
+/// The symbols that the assembly of the functions says to be hidden
+/// (`asm(".hidden name")`, as configure scripts try it), on ELF: those of
+/// the statements the program may reach, as with GCC, whose assembler reads
+/// nothing of the others.
+fn hide_by_assembly(compiled: &mut ryvex_c::Compiled, target: Target) {
+    if !target.os.elf() {
+        return;
+    }
+    let mut hidden = vec![];
+    for f in &mut compiled.module.functions {
+        let mut reached = None;
+        for b in f.block_ids() {
+            for v in f.block(b).insts.clone() {
+                let ryvex_ir::Inst::Asm(asm) = f.inst_mut(v) else { continue };
+                let names = ryvex_codegen::pic::hidden_names(&mut asm.template);
+                if !names.is_empty() && reached.get_or_insert_with(|| reached_blocks(f)).contains(&b) {
+                    hidden.extend(names);
+                }
+            }
+        }
+    }
+    if !hidden.is_empty() {
+        compiled.visibility.retain(|(name, _)| !hidden.contains(name));
+        compiled.visibility.extend(hidden.into_iter().map(|n| (n, true)));
+        compiled.visibility.sort();
+        compiled.visibility.dedup();
+    }
+}
+
+/// The blocks of a function its entry leads to, but through the arm of a
+/// condition of constants that is never taken: `-O0` leaves the code of
+/// `if (0)`.
+fn reached_blocks(f: &ryvex_ir::Function) -> std::collections::HashSet<ryvex_ir::Block> {
+    use ryvex_ir::{Inst, Term};
+    let known = |v| match f.inst(v) {
+        Inst::Iconst(k) => Some(*k != 0),
+        Inst::Icmp(c, a, b) => match (f.inst(*a), f.inst(*b)) {
+            (Inst::Iconst(x), Inst::Iconst(y)) => Some(c.eval(f.ty(*a)?, *x, *y)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut reached = std::collections::HashSet::new();
+    let mut next: Vec<_> = f.block_ids().take(1).collect();
+    while let Some(b) = next.pop() {
+        if !reached.insert(b) {
+            continue;
+        }
+        match &f.block(b).term {
+            Term::Br(c, yes, no) => match known(*c) {
+                Some(taken) => next.push(if taken { *yes } else { *no }),
+                None => next.extend([*yes, *no]),
+            },
+            term => next.extend(term.successors()),
+        }
+    }
+    reached
 }
 
 /// The position of the code with what the dynamic linker of the target

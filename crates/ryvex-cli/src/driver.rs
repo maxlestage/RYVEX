@@ -107,6 +107,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    alias, section, used, retain, and #pragma weak; ifunc on Linux
                    for x86-64, AArch64, ARMv7, RISC-V 64 and s390x; ifunc
                    elsewhere, and alias for macOS, are refused)
+  -ftls-model=MODEL   the model of the thread-local variables of ELF, where the one
+                   RYVEX would choose is not better: global-dynamic,
+                   local-dynamic, initial-exec or local-exec (no effect elsewhere)
   -fcommon         the variables defined without a value are common symbols, of
                    which the linker makes one for the objects that define the same
                    (ELF only; refused for Windows and macOS); -fno-common, the
@@ -386,6 +389,8 @@ pub struct Line {
     /// `-fvisibility=hidden`: the symbols a unit defines are hidden unless
     /// it says otherwise.
     pub hidden_by_default: bool,
+    /// `-ftls-model=` ([`ryvex_codegen::pic::Position::tls`]).
+    pub tls: Option<ryvex_codegen::tls::Model>,
     /// `-emit-ir` with `-S`: the module of the IR in place of the assembly,
     /// as `-S -emit-llvm` gives that of LLVM with clang.
     pub emit_ir: bool,
@@ -846,6 +851,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         dump_macros: false,
         model: Model::Static,
         hidden_by_default: false,
+        tls: None,
         emit_ir: false,
         output: Output::Executable,
         sysroot: None,
@@ -1197,6 +1203,13 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     "default" | "protected" => false,
                     _ => return Err(format!("{a}: the visibility is default, hidden, internal or protected")),
                 }
+            }
+            _ if a.starts_with("-ftls-model=") => {
+                let name = &a["-ftls-model=".len()..];
+                line.tls =
+                    Some(ryvex_codegen::tls::Model::named(name).ok_or(format!(
+                        "{a}: the model is global-dynamic, local-dynamic, initial-exec or local-exec"
+                    ))?);
             }
             "-fsigned-char" | "-funsigned-char" | "-fno-signed-char" | "-fno-unsigned-char" => {
                 let signed = matches!(a.as_str(), "-fsigned-char" | "-fno-unsigned-char");
@@ -1748,6 +1761,7 @@ mod tests {
         assert_eq!(contract(&["-ffast-math", "-fno-fast-math", "a.c"]), FpContract::On);
         assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
+        assert!(parse(args(&["-ftls-model=fast", "a.c"])).is_err());
     }
 
     /// `-std=`: the edition of C, `__STRICT_ANSI__` for those of ISO, the
