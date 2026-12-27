@@ -182,6 +182,11 @@ impl RegInfo for Regs {
         }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
+
+    fn kept(&self) -> u128 {
+        let ints = 1u128 << RBX | 1 << RSI | 1 << RDI | 1 << RBP | 1 << R12 | 1 << R13 | 1 << R14 | 1 << R15;
+        ints | 0x3ff << (XMM0 + 6)
+    }
 }
 
 /// The size of a frame from which the stack is taken page by page: the

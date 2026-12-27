@@ -75,6 +75,10 @@ impl RegInfo for Regs {
         !self.twice
     }
 
+    fn kept(&self) -> u128 {
+        1 << RBX | 1 << RBP | 1 << R12 | 1 << R13 | 1 << R14 | 1 << R15
+    }
+
     fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
         let scalar = |float: bool| if float { Class::Float } else { Class::Int };
         let (spill, reg, at, class) = match *inst {

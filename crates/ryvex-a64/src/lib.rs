@@ -77,6 +77,11 @@ impl RegInfo for Regs {
         !self.own_slots
     }
 
+    /// x19 to x28 and v8 to v15.
+    fn kept(&self) -> u128 {
+        0x3ff << 19 | 0xff << (V0 + 8)
+    }
+
     fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
         let scalar = |float: bool| if float { Class::Float } else { Class::Int };
         let (spill, reg, at, class) = match *inst {
@@ -661,10 +666,12 @@ b0:
   v0:i64 = param 0
   v1:i64 = iconst 0
   v5:i64 = iconst 1
+  v6:i64 = add v0, v5
+  v7:i64 = mul v6, v0
   jump b1
 b1:
   v2:i64 = phi [b0: v1], [b2: v4]
-  v3:i8 = icmp slt v2, v0
+  v3:i8 = icmp slt v2, v7
   br v3, b2, b3
 b2:
   v4:i64 = add v2, v5
