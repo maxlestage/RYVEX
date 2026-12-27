@@ -2414,7 +2414,9 @@ fn frequencies<I>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
 /// The headers of the loops each block is in. A loop is a header and the
 /// blocks that reach one of its back edges (found by a depth-first search)
 /// without going through the header; the back edges of one header make one
-/// loop.
+/// loop. A loop may have a second way in, a `switch` that jumps to its
+/// middle: only the blocks the search met from the header are of it, not
+/// what comes before that other way, up to the start of the function.
 fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
     let n = blocks.len();
     let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
@@ -2426,6 +2428,10 @@ fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
     // Depth-first search: an edge to a block still on the stack goes back.
     let mut latches: Vec<Vec<usize>> = vec![vec![]; n];
     let mut state = vec![0u8; n]; // 0: unseen, 1: on the stack, 2: done
+    // When the search met each block, and how many it had met when it was
+    // done with it: those between the two were met from it.
+    let mut met = vec![(0u32, 0u32); n];
+    let mut count = 1;
     if n > 0 {
         let mut stack = vec![(0usize, 0usize)];
         state[0] = 1;
@@ -2436,6 +2442,8 @@ fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
                 match state[s] {
                     0 => {
                         state[s] = 1;
+                        met[s].0 = count;
+                        count += 1;
                         stack.push((s, 0));
                     }
                     1 => latches[s].push(b),
@@ -2443,6 +2451,7 @@ fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
                 }
             } else {
                 state[b] = 2;
+                met[b].1 = count;
                 stack.pop();
             }
         }
@@ -2462,7 +2471,8 @@ fn loop_heads<I>(blocks: &[VBlock<I>]) -> Vec<Vec<usize>> {
             }
             in_loop[b] = h;
             heads[b].push(h);
-            work.extend(preds[b].iter().copied().filter(|&p| state[p] != 0));
+            let from_head = |&p: &usize| state[p] != 0 && (met[h].0..met[h].1).contains(&met[p].0);
+            work.extend(preds[b].iter().copied().filter(from_head));
         }
     }
     heads
@@ -2624,6 +2634,19 @@ mod tests {
 
     fn blocks(succs: &[&[usize]]) -> Vec<VBlock<T>> {
         succs.iter().map(|s| VBlock { insts: vec![], succs: s.to_vec(), marks: vec![] }).collect()
+    }
+
+    /// A `switch` before a loop that also jumps to the middle of it: the
+    /// loop is its own blocks, not those before; and they run more often.
+    #[test]
+    fn a_loop_with_two_ways_in_ends_at_its_header() {
+        // 0 goes to 1 and to 3; 2, 3 and 4 turn, 5 follows.
+        let b = blocks(&[&[1, 3], &[2], &[3], &[4], &[2, 5], &[]]);
+        let heads = loop_heads(&b);
+        assert_eq!(heads, [vec![], vec![], vec![2], vec![2], vec![2], vec![]] as [Vec<usize>; 6]);
+        let runs = frequencies(&b, &heads);
+        assert!(runs[2] > runs[0] && runs[4] > runs[0], "{runs:?}");
+        assert!(runs.iter().all(|&r| r >= 0.4), "{runs:?}");
     }
 
     #[test]
