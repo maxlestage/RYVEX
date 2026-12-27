@@ -1,0 +1,195 @@
+//! How many times a loop runs, known when it is entered.
+//!
+//! The branch of the latch compares a value that grows by a constant with
+//! one that does not change. The loop goes on `d / step` times after its
+//! first turn, `d` being what separates the first value tested from the
+//! last: that is exact modulo the bits of the values for `!=`, when `step`
+//! divides `d`, and for `<` and the others when the first test passes too.
+//! When a condition does not hold (the loop then runs once, or wraps
+//! around, or never ends), the loop runs as it was.
+
+use super::Steps;
+use crate::fold::eval;
+use crate::util::{const_bits, int_const, mask};
+use ryvex_ir::{BinOp, CastOp, ICond, Inst, Term, Type, Value};
+
+/// The test of the latch: the loop goes on while `pred(tested, bound)`.
+pub(super) struct Trip {
+    /// A value that grows by `step` at each turn.
+    pub tested: Value,
+    /// What it is compared with, that does not change: 0 when `None`.
+    pub bound: Option<Value>,
+    /// Its absolute value is a power of two.
+    pub step: i64,
+    /// `ne`, or `slt` or `ult` for a positive step, `sgt` or `ugt` for a
+    /// negative one, or these with equality.
+    pub pred: ICond,
+    pub ty: Type,
+    /// Whether the way into the loop already passed the first test, or
+    /// stopped at it (`i < n` was tested for `i + 1 < n` here).
+    pub guarded: bool,
+}
+
+impl Trip {
+    pub(super) fn of(st: &Steps) -> Result<Trip, &'static str> {
+        const ERR: &str = "the number of turns is not known";
+        let (f, s) = (st.f, st.s);
+        if !s.has(s.cond) {
+            return Err(ERR);
+        }
+        let (tested, bound, step, pred) = match *f.inst(s.cond) {
+            Inst::Icmp(p, a, b) => {
+                let p = if s.stay_true { p } else { p.invert() };
+                match (st.signed(a), st.signed(b)) {
+                    (Some(k), Some(0)) if k != 0 => (a, Some(b), k, p),
+                    (Some(0), Some(k)) if k != 0 => (b, Some(a), k, p.swap()),
+                    _ => return Err(ERR),
+                }
+            }
+            // `while (n--)`: the counter itself.
+            _ => match st.signed(s.cond) {
+                Some(k) if k != 0 && s.stay_true => (s.cond, None, k, ICond::Ne),
+                _ => return Err(ERR),
+            },
+        };
+        let ends = match pred {
+            ICond::Ne => true,
+            ICond::Slt | ICond::Ult | ICond::Sle | ICond::Ule => step > 0,
+            ICond::Sgt | ICond::Ugt | ICond::Sge | ICond::Uge => step < 0,
+            ICond::Eq => false,
+        };
+        if !ends || !step.unsigned_abs().is_power_of_two() {
+            return Err(ERR);
+        }
+        let mut t = Trip { tested, bound, step, pred, ty: f.value_type(tested), guarded: false };
+        t.guarded = t.is_guarded(st);
+        Ok(t)
+    }
+
+    /// Whether the branch that enters the loop says that the counter starts
+    /// below the bound, the value tested being the counter plus 1.
+    fn is_guarded(&self, st: &Steps) -> bool {
+        let (f, s) = (st.f, st.s);
+        let (Some(bound), 1, ICond::Slt | ICond::Ult) = (self.bound, self.step, self.pred) else { return false };
+        let signed = self.pred == ICond::Slt;
+        let Inst::Bin(BinOp::Add, p, one, _) = *f.inst(self.tested) else { return false };
+        if !st.counters.contains_key(&p) || int_const(f, one) != Some(1) {
+            return false;
+        }
+        let start = s.incoming(f, p).0;
+        let Term::Br(c, t, e) = f.block(s.pre).term else { return false };
+        if t == e || s.has(bound) {
+            return false;
+        }
+        let Inst::Icmp(q, a, b) = *f.inst(c) else { return false };
+        let q = if t == s.header { q } else { q.invert() };
+        // The same number: the value, a constant of the same number, or its
+        // extension, which keeps the order.
+        let same = |x: Value, narrow: Value| {
+            x == narrow
+                || matches!((const_bits(f, x), const_bits(f, narrow)), (Some(i), Some(j)) if {
+                    let (ti, tj) = (f.value_type(x), f.value_type(narrow));
+                    if signed { ti.sext(i) == tj.sext(j) } else { i == j }
+                })
+                || match *f.inst(x) {
+                    Inst::Cast(CastOp::Sext, y) => signed && y == narrow,
+                    Inst::Cast(CastOp::Zext, y) => !signed && y == narrow,
+                    _ => false,
+                }
+        };
+        let below = if signed { ICond::Slt } else { ICond::Ult };
+        q == below && same(start, a) && same(bound, b) || q == below.swap() && same(start, b) && same(bound, a)
+    }
+
+    /// Whether a test before the loop reads its bound or what its counter
+    /// starts from: a loop that may make no turn.
+    pub(super) fn tested_before(&self, st: &Steps) -> bool {
+        let (f, s) = (st.f, st.s);
+        let bare = |mut v: Value| {
+            while let Inst::Cast(CastOp::Sext | CastOp::Zext | CastOp::Bitcast | CastOp::Trunc, x) | Inst::Copy(x) =
+                *f.inst(v)
+            {
+                v = x;
+            }
+            v
+        };
+        let mut read = vec![];
+        if let Some(b) = self.bound.filter(|&b| !s.has(b) && const_bits(f, b).is_none()) {
+            read.push(bare(b));
+        }
+        for &p in s.phis.iter().filter(|p| st.counters.contains_key(p)) {
+            let x = s.incoming(f, p).0;
+            if const_bits(f, x).is_none() {
+                read.push(bare(x));
+            }
+        }
+        let reads = |c: Value| match *f.inst(c) {
+            Inst::Icmp(_, a, b) => read.contains(&bare(a)) || read.contains(&bare(b)),
+            _ => false,
+        };
+        // The branch may be some blocks before.
+        f.block_ids().any(|b| {
+            matches!(f.block(b).term, Term::Br(c, t, e) if !s.blocks.contains(&b)
+            && t != e
+            && [t, e].iter().any(|&t| t == s.header || t == s.pre)
+            && reads(c))
+        })
+    }
+
+    /// The instructions of the tests of the turns, about.
+    pub(super) fn cost(&self) -> u64 {
+        let ordered = self.pred != ICond::Ne && !self.guarded;
+        let steps = self.step.unsigned_abs() > 1;
+        3 + 2 * ordered as u64 + 4 * (self.ty.bits() == 64 || self.ty == Type::Ptr) as u64 + 3 * steps as u64
+    }
+
+    /// The number of turns, when it is a constant.
+    pub(super) fn constant(&self, st: &Steps) -> Option<u64> {
+        let m = mask(self.ty);
+        let first = start_bits(st, self.tested, 12)?;
+        let bound = self.bound.map_or(Some(0), |b| start_bits(st, b, 12))?;
+        let bound = match self.pred {
+            ICond::Sle | ICond::Ule => bound.wrapping_add(1) & m,
+            ICond::Sge | ICond::Uge => bound.wrapping_sub(1) & m,
+            _ => bound,
+        };
+        if self.pred != ICond::Ne && !strict(self.pred).eval(self.ty, first, bound) {
+            return Some(1);
+        }
+        let d = if self.step > 0 { bound.wrapping_sub(first) } else { first.wrapping_sub(bound) } & m;
+        let k = self.step.unsigned_abs();
+        if !d.is_multiple_of(k) {
+            return Some(1);
+        }
+        (d / k).checked_add(1)
+    }
+}
+
+/// The strict comparison of the order of `pred`.
+pub(super) fn strict(pred: ICond) -> ICond {
+    match pred {
+        ICond::Sle => ICond::Slt,
+        ICond::Ule => ICond::Ult,
+        ICond::Sge => ICond::Sgt,
+        ICond::Uge => ICond::Ugt,
+        p => p,
+    }
+}
+
+/// The bits of a value of a counter's making on the first turn, when they
+/// are constant.
+fn start_bits(st: &Steps, v: Value, depth: u32) -> Option<u64> {
+    if !st.s.has(v) {
+        return const_bits(st.f, v);
+    }
+    if depth == 0 {
+        return None;
+    }
+    if st.counters.contains_key(&v) {
+        return start_bits(st, st.s.incoming(st.f, v).0, depth - 1);
+    }
+    if matches!(st.f.inst(v), Inst::Phi(_)) {
+        return None;
+    }
+    eval(st.f, st.f.inst(v), st.f.ty(v), |a| start_bits(st, a, depth - 1))
+}

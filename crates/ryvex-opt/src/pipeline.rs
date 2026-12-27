@@ -20,7 +20,7 @@
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce speculate simplify_cfg rotate inline
 //! passes globaldce
-//! finally lsr
+//! finally vectorize lsr
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
@@ -372,8 +372,8 @@ mod tests {
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
         assert_eq!(o2.passes.first(), Some(&"constload"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
-        assert_eq!(o2.finally, ["lsr"]);
-        assert!(o2.to_string().ends_with("\nfinally lsr\n"), "{o2}");
+        assert_eq!(o2.finally, ["vectorize", "lsr"]);
+        assert!(o2.to_string().ends_with("\nfinally vectorize lsr\n"), "{o2}");
         assert_eq!(Pipeline::level(Level::O1).module_rounds, 1);
         assert!(Pipeline::level(Level::O1).finally.is_empty());
     }
@@ -410,8 +410,8 @@ mod tests {
 
     #[test]
     fn refuses_what_it_does_not_know() {
-        let e = Pipeline::parse("passes fold vectorize\n").unwrap_err();
-        assert!(e.contains("line 1") && e.contains("\"vectorize\"") && e.contains("gvn"), "{e}");
+        let e = Pipeline::parse("passes fold reassociate\n").unwrap_err();
+        assert!(e.contains("line 1") && e.contains("\"reassociate\"") && e.contains("gvn"), "{e}");
         assert!(Pipeline::parse("rounds 0\npasses fold\n").unwrap_err().contains("from 1 to 16"));
         assert!(Pipeline::parse("rounds 17\npasses fold\n").is_err());
         assert!(Pipeline::parse("rounds many\npasses fold\n").is_err());
@@ -476,7 +476,7 @@ mod tests {
         assert!(e.contains("@f") && e.contains("no passes line"), "{e}");
         let e = Plan::parse("function f\npasses fold\n").unwrap_err();
         assert!(e.contains("no passes line"), "the module's pipeline comes first: {e}");
-        let e = Plan::parse(&format!("{base}function f\npasses vectorize\n")).unwrap_err();
+        let e = Plan::parse(&format!("{base}function f\npasses reassociate\n")).unwrap_err();
         assert!(e.contains("line 3") && e.contains("unknown pass"), "{e}");
     }
 }

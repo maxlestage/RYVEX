@@ -18,8 +18,10 @@
 //!   branches that only choose values made `select`s, on the targets that choose without a
 //!   jump: [`ryvex_ir::Selects`] of the [`DataLayout`]), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
-//!   changes (or a bound on the rounds is reached); then [`lsr`] runs once on each
-//!   function, the loops settled (the addresses of a loop computed from its counter
+//!   changes (or a bound on the rounds is reached); then two passes run once on each
+//!   function, the loops settled: [`vectorize`] (the loops over consecutive elements of
+//!   arrays computed on vectors of 16 bytes, on the targets that have them:
+//!   [`ryvex_ir::Vectors`] of the [`DataLayout`]), and [`lsr`] (the addresses of a loop computed from its counter
 //!   become pointers that advance, weighed by what the accesses of the target
 //!   compute: [`ryvex_ir::Addressing`] of its [`DataLayout`]).
 //!
@@ -59,7 +61,7 @@
 //! [`optimize_plan`] runs: the module passes stay those of the module, and
 //! a function's pipeline runs where the module's runs its function passes.
 //!
-//! Both end with the passes of the end of the pipeline ([`lsr`] at `O2`), then
+//! Both end with the passes of the end of the pipeline ([`vectorize`] and [`lsr`] at `O2`), then
 //! [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
@@ -109,11 +111,12 @@ pub mod sroa;
 mod timing;
 pub mod unroll;
 mod util;
+pub mod vectorize;
 pub mod widen;
 
 pub use parallel::{jobs, set_jobs};
 pub use pipeline::{Pipeline, Plan};
-use ryvex_ir::{Addressing, ByteOrder, DataLayout, Function, Module, Selects, binary, reuse, verify};
+use ryvex_ir::{Addressing, ByteOrder, DataLayout, Function, Module, Selects, Vectors, binary, reuse, verify};
 use std::collections::HashMap;
 
 /// How hard to optimize.
@@ -146,6 +149,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("bounds", bounds::run),
     ("unroll", unroll::run),
     ("rotate", rotate::run),
+    ("vectorize", vectorize::run),
     ("lsr", lsr::run),
     ("speculate", speculate::run),
     ("compact", compact::run),
@@ -183,8 +187,9 @@ const O2_PASSES: &[Pass] = &[
 ];
 
 /// What `O2` runs once on each function at the end, after the rounds:
-/// [`lsr`], which other passes would read the loops less well after.
-const O2_FINALLY: &[Pass] = &[("lsr", lsr::run)];
+/// [`vectorize`] and [`lsr`], which other passes would read the loops less
+/// well after.
+const O2_FINALLY: &[Pass] = &[("vectorize", vectorize::run), ("lsr", lsr::run)];
 
 /// Rounds of the function pipeline, at most, for one function.
 const FUNCTION_ROUNDS: usize = 4;
@@ -196,7 +201,8 @@ const MODULE_ROUNDS: usize = 6;
 /// targets, targets of 32-bit pointers, or targets whose accesses take no
 /// index ([`lsr::run_offset`]), of the passes that have one; [`speculate`]
 /// as the target chooses between values ([`DataLayout::selects`]: nothing
-/// where a `select` costs a branch).
+/// where a `select` costs a branch), and [`vectorize`] for its vectors
+/// ([`DataLayout::vectors`]: nothing where it has none).
 pub fn function_passes_for(layout: impl Into<DataLayout>) -> Vec<Pass> {
     let layout = layout.into();
     FUNCTION_PASSES.iter().map(|&p| pass_for(p, layout)).collect()
@@ -205,14 +211,24 @@ pub fn function_passes_for(layout: impl Into<DataLayout>) -> Vec<Pass> {
 /// The pass as it is run for a target of `layout`: the passes that read
 /// bytes inside values have other entries for big-endian targets and for
 /// targets of 32-bit pointers, [`lsr`] one for the targets whose accesses
-/// take no index ([`Addressing::Offset`]), and [`speculate`] one for each
-/// way of choosing between values ([`Selects`]).
+/// take no index ([`Addressing::Offset`]), [`speculate`] one for each
+/// way of choosing between values ([`Selects`]), and [`vectorize`] one for
+/// each kind of vectors ([`Vectors`]).
 fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
     if name == "speculate" {
         let run = match layout.selects {
             Selects::Branches => speculate::run_branches,
             Selects::Moves => speculate::run_moves,
             Selects::Compares => speculate::run,
+        };
+        return (name, run);
+    }
+    if name == "vectorize" {
+        let run = match layout.vectors {
+            _ if !layout.wide_pointers() || layout.order == ByteOrder::Big => vectorize::run_none,
+            Vectors::None => vectorize::run_none,
+            Vectors::Sse2 => vectorize::run,
+            Vectors::Neon => vectorize::run_neon,
         };
         return (name, run);
     }
@@ -381,7 +397,8 @@ fn sound(f: &Function) {
 /// with the byte order, the pointer width, the addressing of the accesses
 /// when they take no index (which [`lsr`] weighs), the way the target
 /// chooses between values when it does so without a jump (which
-/// [`speculate`] reads) and the function exactly as it is.
+/// [`speculate`] reads), its vectors when it has some (for [`vectorize`]) and
+/// the function exactly as it is.
 fn kept(
     f: &mut Function,
     what: &str,
@@ -428,6 +445,12 @@ fn kept_key(f: &Function, what: &str, layout: DataLayout) -> String {
         Selects::Branches => {}
         Selects::Moves => parts.push(b"moves"),
         Selects::Compares => parts.push(b"compares"),
+    }
+    // The loops vectorize writes, for the targets of vectors.
+    match layout.vectors {
+        Vectors::None => {}
+        Vectors::Sse2 => parts.push(b"sse2"),
+        Vectors::Neon => parts.push(b"neon"),
     }
     parts.extend([context.as_bytes(), &function[..]]);
     reuse::key(&parts)

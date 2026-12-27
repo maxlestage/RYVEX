@@ -83,7 +83,7 @@ pub mod windows;
 pub mod x86_insts;
 pub mod x87;
 
-use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects, Used};
+use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Linkage, Selects, Used, Vectors};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -234,14 +234,27 @@ impl Arch {
         }
     }
 
+    /// The vectors the optimizer may compute the loops with: those every
+    /// processor of the architecture has, when the backend writes their
+    /// operations as instructions (the others compute them lane by lane, or
+    /// have vectors that only some processors do).
+    pub fn vectors(self) -> Vectors {
+        match self {
+            Arch::X86_64 => Vectors::Sse2,
+            Arch::Aarch64 => Vectors::Neon,
+            _ => Vectors::None,
+        }
+    }
+
     /// What the interpreter and the optimizer are told of the memory of the
     /// architecture: its byte order, the width of a `ptr`, what its
-    /// accesses compute ([`Arch::addressing`]) and how it chooses between
-    /// values ([`Arch::selects`]).
+    /// accesses compute ([`Arch::addressing`]), how it chooses between
+    /// values ([`Arch::selects`]) and its vectors ([`Arch::vectors`]).
     pub fn data_layout(self) -> DataLayout {
         DataLayout::new(self.byte_order(), self.pointer_bits() / 8)
             .with_addressing(self.addressing())
             .with_selects(self.selects())
+            .with_vectors(self.vectors())
     }
 }
 

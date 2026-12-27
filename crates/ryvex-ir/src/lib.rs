@@ -196,6 +196,22 @@ pub struct DataLayout {
     /// optimizer turns the small branches into `select`s where the target
     /// chooses without a jump.
     pub selects: Selects,
+    /// The registers of vectors the optimizer may write loops for.
+    pub vectors: Vectors,
+}
+
+/// The vectors of 16 bytes a target computes in registers, for the
+/// optimizer to compute several turns of a loop at once
+/// (`ryvex_opt::vectorize`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Vectors {
+    /// None, or not from the optimizer: the loops are written as they are.
+    #[default]
+    None,
+    /// Those of SSE2, which every x86-64 has.
+    Sse2,
+    /// Those of Advanced SIMD, which every AArch64 has.
+    Neon,
 }
 
 /// How a target chooses between two values, as its backend writes a
@@ -247,9 +263,15 @@ impl DataLayout {
 
     /// The layout of the byte order and pointers given, whose accesses take
     /// an index ([`Addressing::Indexed`]), and which chooses between values
-    /// with branches ([`Selects::Branches`]).
+    /// with branches ([`Selects::Branches`]), without vectors.
     pub const fn new(order: ByteOrder, pointer_bytes: u32) -> DataLayout {
-        DataLayout { order, pointer_bytes, addressing: Addressing::Indexed, selects: Selects::Branches }
+        DataLayout {
+            order,
+            pointer_bytes,
+            addressing: Addressing::Indexed,
+            selects: Selects::Branches,
+            vectors: Vectors::None,
+        }
     }
 
     /// The same layout, for a target whose accesses compute `addressing`.
@@ -261,6 +283,12 @@ impl DataLayout {
     /// `selects` says.
     pub const fn with_selects(self, selects: Selects) -> DataLayout {
         DataLayout { selects, ..self }
+    }
+
+    /// The same layout, for a target whose loops may be written with
+    /// `vectors`.
+    pub const fn with_vectors(self, vectors: Vectors) -> DataLayout {
+        DataLayout { vectors, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.

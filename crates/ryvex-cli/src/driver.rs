@@ -142,6 +142,10 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fwrapv, -fno-strict-overflow   signed arithmetic wraps: the optimizer decides
                    nothing from an overflow that C leaves undefined (the default,
                    as with GCC and clang: it does not happen, x + 1 > x holds)
+  -fno-vectorize, -fno-tree-vectorize   the loops are computed one turn after the
+                   other: at -O2 and above, for x86-64 and AArch64, those over the
+                   elements of arrays compute several at once with SSE2 or NEON
+                   (-fvectorize: at -Os and -Oz too, which do not)
   -fgnu89-inline   inline as in GNU C89 (as -std=c89 and gnu89 have it): an inline
                    definition is an external one, an extern inline one is only
                    there to be inlined
@@ -851,6 +855,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     // The standard of `-std=`, applied at the end (the last one counts).
     let mut standard: Option<String> = None;
     let mut freestanding = false;
+    // -fvectorize, -fno-vectorize: the last one.
+    let mut vectorize: Option<bool> = None;
     // -mthumb, -marm: the last one.
     let mut thumb = false;
     // `-fgnuc-version`, where it is given.
@@ -1124,6 +1130,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fcommon" => o.common = true,
             "-fno-common" => o.common = false,
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,
+            "-fvectorize" | "-ftree-vectorize" | "-ftree-loop-vectorize" => vectorize = Some(true),
+            "-fno-vectorize" | "-fno-tree-vectorize" | "-fno-tree-loop-vectorize" => vectorize = Some(false),
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
             "-fno-math-errno" => o.math_errno = Some(false),
@@ -1205,6 +1213,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
+    use ryvex_codegen::opt_goal::Goal;
+    line.opts.vectorize = vectorize.unwrap_or(!matches!(line.opt_goal, Goal::Size | Goal::AggressiveSize));
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     let target = line.opts.target();
     line.opts.file_assembly = crate::cc::machine(target).is_some();
@@ -1971,6 +1981,22 @@ mod tests {
         assert!(line.thumb);
         let overridden = parse(args(&["--target=armv7a-linux-androideabi21", "--target=aarch64-linux-android29"]));
         assert_eq!(overridden.unwrap().opts.target(), Target::android(Arch::Aarch64, 29));
+    }
+
+    /// The loops are vectorized but at the levels of size, unless the last
+    /// option about it says otherwise.
+    #[test]
+    fn the_options_of_the_vectorizer() {
+        let vectorize = |more: &[&str]| {
+            let l = parse(args(&[&["--target=x86_64-linux-gnu", "-c", "a.c"][..], more].concat())).unwrap();
+            let vectors = l.opts.data_layout().vectors;
+            assert_eq!(l.opts.vectorize, vectors == ryvex_ir::Vectors::Sse2);
+            l.opts.vectorize
+        };
+        assert!(vectorize(&["-O2"]) && vectorize(&["-O3"]) && vectorize(&["-Os", "-O2"]));
+        assert!(!vectorize(&["-Os"]) && !vectorize(&["-Oz"]) && vectorize(&["-ftree-vectorize", "-Oz"]));
+        assert!(!vectorize(&["-O2", "-fno-tree-vectorize"]) && !vectorize(&["-fno-vectorize", "-O2"]));
+        assert!(vectorize(&["-O2", "-fno-vectorize", "-fvectorize"]));
     }
 
     /// What the option -O says the build optimizes for (the build

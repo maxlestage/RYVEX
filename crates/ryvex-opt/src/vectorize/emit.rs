@@ -1,0 +1,1070 @@
+//! The loop rewritten: the blocks before it, the vector loop, and what
+//! joins them to the loop as it was (see the documentation of [`super`]).
+
+use super::reduce::{Kind, unsigned};
+use super::trip::strict;
+use super::widths::{Held, shifts};
+use super::{Choice, Plan, int_lane, lane_type};
+use crate::fold::eval;
+use crate::util::{Replacements, const_bits, const_inst, int_const, mask, rename_phi_pred};
+use ryvex_ir::{
+    BinOp, Block, CastOp, DebugValue, Function, ICond, Inst, Lane, Term, Type, TypeTag, UnOp, Value, Vectors, Wrap,
+    vector,
+};
+use std::collections::HashMap;
+
+/// A loop of 64 bits that turns as many times goes past the end of the
+/// memory: it stops there as it was, and the numbers of bytes below do not
+/// wrap.
+const TURNS: u64 = 1 << 58;
+/// The accesses that share an address are at most so far from it.
+const NEAR: i64 = 1 << 20;
+
+pub(super) fn rewrite(f: &mut Function, p: Plan) {
+    let test = f.add_block();
+    let start = f.add_block();
+    let vec = f.add_block();
+    let end = f.add_block();
+    let rest = f.add_block();
+    let after = f.add_block();
+    let mut e = Emit {
+        f,
+        p: &p,
+        at: test,
+        starts: HashMap::new(),
+        start,
+        vec,
+        rest,
+        values: HashMap::new(),
+        read: HashMap::new(),
+        phis: vec![],
+        bases: vec![],
+        turns: None,
+        end,
+        enters: vec![],
+        made: vec![test, start, vec, end, rest],
+    };
+    let turns = e.checks();
+    let m = e.enter(turns);
+    let next = e.body(m);
+    e.at = end;
+    let mut outs: HashMap<Value, Value> = HashMap::new();
+    let mut resumed = vec![];
+    let done: HashMap<Value, Value> =
+        p.reductions.keys().map(|&r| (r, e.reduced(r, &next[&r]))).collect::<Vec<_>>().into_iter().collect();
+    for &phi in &p.s.phis {
+        let v = match done.get(&phi) {
+            Some(&v) => v,
+            None => e.after_turns(phi, m),
+        };
+        resumed.push(v);
+    }
+    if p.leave_one {
+        e.f.block_mut(end).term = Term::Jump(rest);
+    } else {
+        for &v in &p.outs {
+            let last = match p.s.phis.iter().find(|&&r| done.contains_key(&r) && p.s.incoming(e.f, r).1 == v) {
+                Some(r) => done[r],
+                None => {
+                    let last = e.add_const(turns, u64::MAX);
+                    e.after_turns(v, last)
+                }
+            };
+            outs.insert(v, last);
+        }
+        let c = e.icmp(ICond::Eq, turns, m);
+        e.f.block_mut(end).term = Term::Br(c, after, rest);
+    }
+    let (s, enters, made) = (&p.s, e.enters, e.made);
+    // Into the loop as it was.
+    for (&phi, &v) in s.phis.iter().zip(&resumed) {
+        let first = s.incoming(f, phi).0;
+        let mut incoming: Vec<(Block, Value)> = enters.iter().map(|&b| (b, first)).collect();
+        incoming.push((end, v));
+        let t = f.ty(phi);
+        let q = f.add_inst(Inst::Phi(incoming), t);
+        f.block_mut(rest).insts.push(q);
+        if let Inst::Phi(incoming) = f.inst_mut(phi) {
+            for i in incoming.iter_mut().filter(|i| i.0 == s.pre) {
+                *i = (rest, q);
+            }
+        }
+    }
+    f.block_mut(rest).term = Term::Jump(s.header);
+    f.block_mut(s.pre).term.map_successors(|b| {
+        if *b == s.header {
+            *b = test
+        }
+    });
+    leave(f, &p, [after, end, vec, rest], &made, &outs);
+}
+
+/// The way out: `after`, where the values the loop leaves come from the
+/// loop or from the end of the vector loop.
+fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &HashMap<Value, Value>) {
+    let [after, end, vec, rest] = blocks;
+    let s = &p.s;
+    let both = !p.leave_one;
+    f.block_mut(s.latch).term.map_successors(|b| {
+        if *b == s.exit {
+            *b = after
+        }
+    });
+    rename_phi_pred(f, s.exit, s.latch, after);
+    f.block_mut(after).term = Term::Jump(s.exit);
+    let mut new = Replacements::new(f);
+    let mut phis = vec![];
+    for &v in &p.outs {
+        let mut incoming = vec![(s.latch, v)];
+        if both {
+            incoming.push((end, outs[&v]));
+        }
+        let t = f.ty(v);
+        let q = f.add_inst(Inst::Phi(incoming), t);
+        phis.push(q);
+        new.set(v, q);
+    }
+    // The marks for a debugger: what the last ones in the loop say, when
+    // it is known after it.
+    let mut last: Vec<(u32, DebugValue)> = vec![];
+    for &b in &s.blocks {
+        for &v in &f.block(b).insts {
+            if let Inst::Debug(var, d) = *f.inst(v) {
+                last.retain(|l| l.0 != var);
+                last.push((var, if s.always.contains(&b) { d } else { DebugValue::Unknown }));
+            }
+        }
+    }
+    let known = |v: Value| if s.has(v) { p.outs.contains(&v).then(|| new.resolve(v)) } else { Some(v) };
+    let marks: Vec<Value> = last
+        .iter()
+        .filter(|(_, d)| !matches!(d, DebugValue::Line(..)))
+        .map(|&(var, d)| {
+            let d = match d {
+                DebugValue::Value(v) => known(v).map_or(DebugValue::Unknown, DebugValue::Value),
+                d => d,
+            };
+            f.add_inst(Inst::Debug(var, d), None)
+        })
+        .collect();
+    for b in f.block_ids().collect::<Vec<_>>() {
+        if s.blocks.contains(&b) || b == after || made.contains(&b) {
+            continue;
+        }
+        for i in 0..f.block(b).insts.len() {
+            let v = f.block(b).insts[i];
+            if let Inst::Debug(var, DebugValue::Value(x)) = *f.inst(v)
+                && s.has(x)
+                && !p.outs.contains(&x)
+            {
+                *f.inst_mut(v) = Inst::Debug(var, DebugValue::Unknown);
+            }
+            new.rewrite_inst(f, v);
+        }
+        f.block_mut(b).term.map_arg(|v| *v = new.resolve(*v));
+    }
+    let known: Vec<Value> = phis.into_iter().chain(marks).collect();
+    f.block_mut(after).insts = known;
+    // In the vector loop and after it, what the loop changes is not known.
+    for (&(var, d), b) in last.iter().rev().flat_map(|l| [(l, vec), (l, rest)]) {
+        if !matches!(d, DebugValue::Line(..) | DebugValue::Addr(_)) {
+            let v = f.add_inst(Inst::Debug(var, DebugValue::Unknown), None);
+            let n = crate::util::phi_count(f, b);
+            f.block_mut(b).insts.insert(n, v);
+        }
+    }
+}
+
+struct Emit<'f, 'p> {
+    f: &'f mut Function,
+    p: &'p Plan,
+    /// The block written.
+    at: Block,
+    /// The values of the loop on its first turn.
+    starts: HashMap<Value, Value>,
+    start: Block,
+    vec: Block,
+    rest: Block,
+    /// The vectors of each value of the loop, in the lanes it is held in.
+    values: HashMap<Value, Vec<Value>>,
+    /// The same as they were read: in lanes of so many bits, as a mask.
+    read: HashMap<(Value, u32, bool), Vec<Value>>,
+    /// The phis of the vector loop, with their first and next values.
+    phis: Vec<(Value, Value, Value)>,
+    /// The addresses made at this turn: the access they are of.
+    bases: Vec<(usize, Value)>,
+    /// The counter of the vector loop, and whether it counts bytes.
+    turns: Option<(Value, bool)>,
+    end: Block,
+    /// The blocks that go to the loop as it was without the vector loop,
+    /// and all those made but `after`.
+    enters: Vec<Block>,
+    made: Vec<Block>,
+}
+
+impl Emit<'_, '_> {
+    fn put(&mut self, inst: Inst, t: Type) -> Value {
+        let v = self.f.add_inst(inst, Some(t));
+        self.f.block_mut(self.at).insts.push(v);
+        v
+    }
+
+    /// An instruction, or the constant it gives.
+    fn fold(&mut self, inst: Inst, t: Type) -> Value {
+        let k = eval(self.f, &inst, Some(t), |a| const_bits(self.f, a));
+        match k.and_then(|k| const_inst(t, k)) {
+            Some(k) => self.put(k, t),
+            None => self.put(inst, t),
+        }
+    }
+
+    fn int(&mut self, t: Type, k: u64) -> Value {
+        self.put(Inst::Iconst(k & mask(t)), t)
+    }
+
+    fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        let t = self.f.value_type(a);
+        let zero = |v: Value| int_const(self.f, v) == Some(0);
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Shl | BinOp::LShr | BinOp::Or | BinOp::Xor if zero(b) => a,
+            BinOp::Add | BinOp::Or | BinOp::Xor if zero(a) => b,
+            BinOp::Sub if a == b => self.int(t, 0),
+            BinOp::Sub if int_const(self.f, b).is_some() => {
+                let k = int_const(self.f, b).expect("a constant");
+                self.add_const(a, k.wrapping_neg())
+            }
+            _ => self.fold(Inst::Bin(op, a, b, Wrap::NONE), t),
+        }
+    }
+
+    fn add_const(&mut self, a: Value, k: u64) -> Value {
+        let t = self.f.value_type(a);
+        // `x + j + k`.
+        let (a, k) = match *self.f.inst(a) {
+            Inst::Bin(BinOp::Add, x, j, _) if int_const(self.f, j).is_some() => {
+                (x, k.wrapping_add(int_const(self.f, j).expect("a constant")))
+            }
+            _ => (a, k),
+        };
+        let k = self.int(t, k);
+        self.bin(BinOp::Add, a, k)
+    }
+
+    fn icmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
+        self.fold(Inst::Icmp(c, a, b), Type::I8)
+    }
+
+    fn cast(&mut self, op: CastOp, a: Value, t: Type) -> Value {
+        if self.f.value_type(a) == t { a } else { self.fold(Inst::Cast(op, a), t) }
+    }
+
+    /// The low bits of an integer, or its bits with zeros above.
+    fn resize(&mut self, a: Value, t: Type) -> Value {
+        let (from, to) = (self.f.value_type(a).bits(), t.bits());
+        let op = match from.cmp(&to) {
+            std::cmp::Ordering::Less => CastOp::Zext,
+            std::cmp::Ordering::Equal => CastOp::Bitcast,
+            std::cmp::Ordering::Greater => CastOp::Trunc,
+        };
+        self.cast(op, a, t)
+    }
+
+    /// An address as an `i64`.
+    fn number(&mut self, a: Value) -> Value {
+        match *self.f.inst(a) {
+            Inst::Cast(CastOp::Bitcast, x) if self.f.value_type(x) == Type::I64 => x,
+            _ => self.cast(CastOp::Bitcast, a, Type::I64),
+        }
+    }
+
+    /// The value of a counter, or of what is computed from one, on the
+    /// first turn, computed before the loop.
+    fn first(&mut self, v: Value) -> Value {
+        if !self.p.s.has(v) {
+            return v;
+        }
+        if let Some(&x) = self.starts.get(&v) {
+            return x;
+        }
+        let x = if self.p.s.phis.contains(&v) {
+            self.p.s.incoming(self.f, v).0
+        } else {
+            let mut inst = self.f.inst(v).clone();
+            for a in inst.args() {
+                self.first(a);
+            }
+            inst.map_args(|a| *a = self.starts.get(a).copied().unwrap_or(*a));
+            let t = self.f.value_type(v);
+            // The blocks before the loop follow each other.
+            let before = if self.at == self.vec || self.at == self.end { self.start } else { self.at };
+            let at = std::mem::replace(&mut self.at, before);
+            let x = match inst {
+                Inst::Bin(op, a, b, _) => self.bin(op, a, b),
+                _ => self.fold(inst, t),
+            };
+            self.at = at;
+            x
+        };
+        self.starts.insert(v, x);
+        x
+    }
+
+    /// `v` after `n` turns, an `i64`: `n` times the step past the first.
+    fn after_turns(&mut self, v: Value, n: Value) -> Value {
+        let a = self.first(v);
+        let t = self.f.value_type(v);
+        let k = self.p.steps[&v];
+        if k == 0 {
+            return a;
+        }
+        // An address is computed as an integer.
+        let it = if t == Type::Ptr { Type::I64 } else { t };
+        let by = self.times(n, k, it);
+        let a = self.cast(CastOp::Bitcast, a, it);
+        let x = self.bin(BinOp::Add, a, by);
+        self.cast(CastOp::Bitcast, x, t)
+    }
+
+    /// `n * k` in the type.
+    fn times(&mut self, n: Value, k: u64, t: Type) -> Value {
+        let n = self.resize(n, t);
+        let (k, bits) = (k & mask(t), t.bits());
+        let minus = k.wrapping_neg() & mask(t);
+        if k.is_power_of_two() {
+            let s = self.int(t, k.trailing_zeros() as u64);
+            return self.bin(BinOp::Shl, n, s);
+        }
+        if minus.is_power_of_two() && minus.trailing_zeros() < bits {
+            let s = self.int(t, minus.trailing_zeros() as u64);
+            let x = self.bin(BinOp::Shl, n, s);
+            let zero = self.int(t, 0);
+            return self.fold(Inst::Bin(BinOp::Sub, zero, x, Wrap::NONE), t);
+        }
+        let k = self.int(t, k);
+        self.bin(BinOp::Mul, n, k)
+    }
+
+    /// Goes to a new block when `c` holds, else to the loop as it was.
+    fn check(&mut self, c: Value) {
+        if int_const(self.f, c).is_some_and(|k| k != 0) {
+            return;
+        }
+        let next = self.f.add_block();
+        self.f.block_mut(self.at).term = Term::Br(c, next, self.rest);
+        self.enters.push(self.at);
+        self.at = next;
+        self.made.push(next);
+    }
+
+    /// The tests before the vector loop. Returns the number of turns.
+    fn checks(&mut self) -> Value {
+        let p = self.p;
+        let tested = self.first(p.trip.tested);
+        let t = p.trip.ty;
+        let it = if t == Type::Ptr { Type::I64 } else { t };
+        let tested = self.cast(CastOp::Bitcast, tested, it);
+        let mut bound = match p.trip.bound {
+            Some(b) => {
+                let b = self.first(b);
+                self.cast(CastOp::Bitcast, b, it)
+            }
+            None => self.int(it, 0),
+        };
+        match p.trip.pred {
+            ICond::Sle | ICond::Ule => bound = self.add_const(bound, 1),
+            ICond::Sge | ICond::Uge => bound = self.add_const(bound, u64::MAX),
+            _ => {}
+        }
+        let d = if p.trip.step > 0 { self.bin(BinOp::Sub, bound, tested) } else { self.bin(BinOp::Sub, tested, bound) };
+        let shift = p.trip.step.unsigned_abs().trailing_zeros() as u64;
+        let signed = matches!(p.trip.pred, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+        let small = it.bits() == 64 && signed && self.is_small(tested) && self.is_small(bound);
+        // Enough turns, by what separates the first value from the last,
+        // which has a sign when no subtraction of them wraps.
+        let least = (p.enough - 1) << shift;
+        let ordered = p.trip.pred != ICond::Ne && !p.trip.guarded && !small;
+        let (low, high) = if p.trip.step > 0 { (tested, bound) } else { (bound, tested) };
+        if least > mask(it) {
+            let never = self.int(Type::I8, 0);
+            self.check(never);
+        } else if ordered && let Some(c) = self.far(low, high, least, signed) {
+            self.check(c);
+        } else {
+            let least = self.int(it, least);
+            let c = self.icmp(if small { ICond::Sge } else { ICond::Uge }, d, least);
+            self.check(c);
+            if ordered {
+                let c = self.icmp(strict(p.trip.pred), tested, bound);
+                self.check(c);
+            }
+        }
+        let k = self.int(it, shift);
+        let more = self.bin(BinOp::LShr, d, k);
+        let more = self.resize(more, Type::I64);
+        let turns = self.add_const(more, 1);
+        // Not so many that they do not end.
+        if it.bits() == 64 && shift < 6 && !small {
+            let most = self.int(Type::I64, TURNS.trailing_zeros() as u64);
+            let x = self.bin(BinOp::LShr, more, most);
+            let zero = self.int(Type::I64, 0);
+            let c = self.icmp(ICond::Eq, x, zero);
+            self.check(c);
+        }
+        if shift > 0 {
+            let low = self.int(it, (1 << shift) - 1);
+            let x = self.bin(BinOp::And, d, low);
+            let zero = self.int(it, 0);
+            let c = self.icmp(ICond::Eq, x, zero);
+            self.check(c);
+        }
+        for &(op, a) in &p.extensions {
+            self.no_wrap(op, a, more, it);
+        }
+        for &(x, y) in &p.deps.checks {
+            self.apart(x, y, turns);
+        }
+        self.f.block_mut(self.at).term = Term::Jump(self.start);
+        turns
+    }
+
+    /// Whether `high` is above `low` by `least` or more, in one comparison
+    /// that nothing makes wrap: one of them is a constant.
+    fn far(&mut self, low: Value, high: Value, least: u64, signed: bool) -> Option<Value> {
+        let t = self.f.value_type(low);
+        let number = |k: u64| if signed { t.sext(k) as i128 } else { (k & mask(t)) as i128 };
+        let (min, max) = match signed {
+            true => (-(1i128 << (t.bits() - 1)), (1i128 << (t.bits() - 1)) - 1),
+            false => (0, mask(t) as i128),
+        };
+        let (v, c, k) = match (int_const(self.f, low), int_const(self.f, high)) {
+            (Some(_), Some(_)) => return None,
+            (Some(k), _) => (high, if signed { ICond::Sge } else { ICond::Uge }, number(k) + least as i128),
+            (_, Some(k)) => (low, if signed { ICond::Sle } else { ICond::Ule }, number(k) - least as i128),
+            _ => return None,
+        };
+        if k < min || k > max {
+            return Some(self.int(Type::I8, 0));
+        }
+        let k = self.int(t, k as u64);
+        Some(self.icmp(c, v, k))
+    }
+
+    /// Whether a value of 64 bits, read as signed, is that of an integer of
+    /// 32, give or take a constant.
+    fn is_small(&self, v: Value) -> bool {
+        let near = |v: Value| int_const(self.f, v).is_some_and(|k| (k as i64).unsigned_abs() < 1 << 32);
+        match *self.f.inst(v) {
+            Inst::Cast(CastOp::Zext | CastOp::Sext, x) => self.f.value_type(x).bits() <= 32,
+            Inst::Bin(BinOp::Add, a, b, _) => near(b) && self.is_small(a),
+            _ => near(v),
+        }
+    }
+
+    /// Checks that `a`, a counter extended by `op`, does not wrap in the
+    /// `more` turns after the first.
+    fn no_wrap(&mut self, op: CastOp, a: Value, more: Value, it: Type) {
+        let t = self.f.value_type(a);
+        if t.bits() < it.bits() {
+            let most = self.int(Type::I64, mask(t));
+            let c = self.icmp(ICond::Ule, more, most);
+            self.check(c);
+        }
+        let first = self.first(a);
+        let last = self.after_turns(a, more);
+        let up = self.p.steps[&a] == 1;
+        let c = match (op == CastOp::Zext, up) {
+            (true, true) => ICond::Uge,
+            (true, false) => ICond::Ule,
+            (false, true) => ICond::Sge,
+            (false, false) => ICond::Sle,
+        };
+        let zero = int_const(self.f, first) == Some(0) && c == ICond::Uge;
+        if !zero {
+            let c = self.icmp(c, last, first);
+            self.check(c);
+        }
+    }
+
+    /// Checks that two accesses do not meet (see [`super::deps`]).
+    fn apart(&mut self, x: usize, y: usize, turns: Value) {
+        let (x, y) = (&self.p.deps.accesses[x], &self.p.deps.accesses[y]);
+        let (xa, ya) = (self.first(x.addr), self.first(y.addr));
+        let (xa, ya) = (self.number(xa), self.number(ya));
+        let d = self.bin(BinOp::Sub, ya, xa);
+        let more = (y.offset as i64).wrapping_sub(x.offset as i64);
+        if x.bytes == y.bytes {
+            let d = self.add_const(d, (more - 1) as u64);
+            let least = self.int(Type::I64, (self.p.lanes * x.bytes - 1) as u64);
+            let c = self.icmp(ICond::Uge, d, least);
+            return self.check(c);
+        }
+        let d = self.add_const(d, more as u64);
+        let all = self.times(turns, x.bytes as u64, Type::I64);
+        let c = self.icmp(ICond::Uge, d, all);
+        self.check(c);
+        let zero = self.int(Type::I64, 0);
+        let d = self.bin(BinOp::Sub, zero, d);
+        let all = self.times(turns, y.bytes as u64, Type::I64);
+        let c = self.icmp(ICond::Uge, d, all);
+        self.check(c);
+    }
+
+    /// The block before the vector loop. Returns the turns the vector
+    /// loop makes.
+    fn enter(&mut self, turns: Value) -> Value {
+        self.at = self.start;
+        let n = if self.p.leave_one { self.add_const(turns, u64::MAX) } else { turns };
+        let m = self.int(Type::I64, (self.p.lanes as u64).wrapping_neg());
+        self.bin(BinOp::And, n, m)
+    }
+
+    /// The vector loop. Returns the vectors each reduction takes from its
+    /// last turn.
+    fn body(&mut self, m: Value) -> HashMap<Value, Vec<Value>> {
+        let p = self.p;
+        let bytes = p.deps.accesses.first().map_or(1, |a| a.bytes);
+        let same = p.deps.accesses.iter().all(|a| a.bytes == bytes);
+        let unit = if same { bytes as u64 } else { 1 };
+        let limit = self.times(m, unit, Type::I64);
+        let zero = self.int(Type::I64, 0);
+        let n = self.f.add_inst(Inst::Phi(vec![]), Some(Type::I64));
+        self.turns = Some((n, same));
+        for (&r, red) in &p.reductions {
+            let bits = p.widths.of[&r].0;
+            let l = int_lane(bits);
+            let first = p.s.incoming(self.f, r).0;
+            self.at = self.start;
+            let init = match red.kind {
+                // The first value, when the lanes hold it.
+                Kind::Best(_) if let Some(k) = self.start_in_lanes(r) => self.constant(l, k),
+                // Lanes narrower than the type: see [`super::widths`].
+                Kind::Best(c) if let Some(&negative) = p.widths.exact.get(&r) => {
+                    let top = 1 << (bits - 1);
+                    let least = matches!(c, ICond::Slt | ICond::Sle | ICond::Ult | ICond::Ule);
+                    let signed = negative && matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+                    let k = match (least, signed) {
+                        (true, true) => top - 1,
+                        (true, false) => u64::MAX,
+                        (false, true) => top,
+                        (false, false) => 0,
+                    };
+                    self.constant(l, k)
+                }
+                Kind::Best(_) => self.put(Inst::VSplat(first), Type::Vector(l)),
+                Kind::And => self.constant(l, u64::MAX),
+                _ => self.constant(l, 0),
+            };
+            let parts: Vec<Value> = (0..self.parts(bits))
+                .map(|_| {
+                    let phi = self.f.add_inst(Inst::Phi(vec![]), Some(Type::Vector(l)));
+                    self.phis.push((phi, init, phi));
+                    phi
+                })
+                .collect();
+            self.values.insert(r, parts);
+        }
+        self.at = self.vec;
+        for &v in &p.s.body {
+            if let Inst::Store(x, ..) = *self.f.inst(v) {
+                self.store(v, x);
+            } else if let Some(&(bits, held)) = p.widths.of.get(&v) {
+                let parts = match held {
+                    Held::Mask => self.compare(v, bits),
+                    Held::Number => self.compute(v, bits),
+                };
+                debug_assert_eq!(parts.len() as u32, self.parts(bits));
+                self.values.insert(v, parts);
+            }
+        }
+        let mut out = HashMap::new();
+        for &r in p.reductions.keys() {
+            let next = p.s.incoming(self.f, r).1;
+            let next = self.get(next, p.widths.of[&r].0);
+            for (&phi, &x) in self.values[&r].iter().zip(&next) {
+                self.phis.iter_mut().find(|q| q.0 == phi).expect("its phi").2 = x;
+            }
+            out.insert(r, next);
+        }
+        let by = self.int(Type::I64, p.lanes as u64 * unit);
+        let next = self.put(Inst::Bin(BinOp::Add, n, by, Wrap::NONE), Type::I64);
+        let c = self.put(Inst::Icmp(ICond::Ne, next, limit), Type::I8);
+        self.phis.push((n, zero, next));
+        let mut phis = vec![];
+        for &(phi, first, next) in &self.phis {
+            *self.f.inst_mut(phi) = Inst::Phi(vec![(self.start, first), (self.vec, next)]);
+            phis.push(phi);
+        }
+        self.f.block_mut(self.vec).insts.splice(0..0, phis);
+        self.f.block_mut(self.start).term = Term::Jump(self.vec);
+        self.f.block_mut(self.vec).term = Term::Br(c, self.vec, self.end);
+        out
+    }
+
+    /// The value a least or a greatest starts with, when it is a constant
+    /// that lanes narrower than its type hold as they hold the others.
+    fn start_in_lanes(&self, r: Value) -> Option<u64> {
+        let negative = *self.p.widths.exact.get(&r)?;
+        let first = self.p.s.incoming(self.f, r).0;
+        let k = self.f.value_type(r).sext(int_const(self.f, first)?);
+        let bits = self.p.widths.of[&r].0;
+        let holds = if negative { (k << (64 - bits)) >> (64 - bits) == k } else { k >= 0 && k < 1 << bits };
+        holds.then_some(k as u64)
+    }
+
+    /// The vectors that hold a value in lanes of so many bits.
+    fn parts(&self, bits: u32) -> u32 {
+        self.p.lanes * bits / 128
+    }
+
+    /// A vector of the same integer in every lane, made before the loop.
+    fn constant(&mut self, l: Lane, k: u64) -> Value {
+        self.lanes(l, |_| k)
+    }
+
+    fn lanes(&mut self, l: Lane, lane: impl Fn(u32) -> u64) -> Value {
+        let bytes = vector::to_bytes(vector::from_lanes(l, (0..l.count()).map(lane)));
+        let same = |v: Value| self.f.ty(v) == Some(Type::Vector(l)) && *self.f.inst(v) == Inst::VConst(bytes);
+        if let Some(&v) = self.f.block(self.start).insts.iter().find(|&&v| same(v)) {
+            return v;
+        }
+        let at = std::mem::replace(&mut self.at, self.start);
+        let v = self.put(Inst::VConst(bytes), Type::Vector(l));
+        self.at = at;
+        v
+    }
+
+    fn vbin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        let t = self.f.value_type(a);
+        self.put(Inst::VBin(op, a, b), t)
+    }
+
+    /// A vector read as lanes of another type.
+    fn lanes_of(&mut self, a: Value, l: Lane) -> Value {
+        if self.f.value_type(a) == Type::Vector(l) {
+            return a;
+        }
+        if let Inst::Cast(CastOp::Bitcast, b) = *self.f.inst(a)
+            && self.f.value_type(b) == Type::Vector(l)
+        {
+            return b;
+        }
+        self.put(Inst::Cast(CastOp::Bitcast, a), Type::Vector(l))
+    }
+
+    fn shuffle(&mut self, a: Value, b: Value, pick: impl Fn(u32) -> u32) -> Value {
+        let t = self.f.value_type(a);
+        let mut picks = [0; 32];
+        for i in 0..t.lanes() {
+            picks[i as usize] = pick(i) as u8;
+        }
+        self.put(Inst::VShuffle(a, b, picks), t)
+    }
+
+    /// The lanes of `a` and `b` in turn: those of the low halves, and those
+    /// of the high ones, as lanes twice as wide.
+    fn interleave(&mut self, a: Value, b: Value) -> [Value; 2] {
+        let l = self.f.value_type(a).lane().expect("a vector");
+        let n = l.count();
+        let wide = int_lane(2 * l.bits());
+        [0, n / 2].map(|from| {
+            let x = self.shuffle(a, b, |i| from + i / 2 + i % 2 * n);
+            self.lanes_of(x, wide)
+        })
+    }
+
+    /// The low halves of the lanes, in half the vectors.
+    fn narrowed(&mut self, parts: &[Value]) -> Vec<Value> {
+        let l = self.f.value_type(parts[0]).lane().expect("a vector");
+        let half = int_lane(l.bits() / 2);
+        parts
+            .chunks(2)
+            .map(|c| {
+                let (a, b) = (self.lanes_of(c[0], half), self.lanes_of(c[1], half));
+                self.shuffle(a, b, |i| 2 * i)
+            })
+            .collect()
+    }
+
+    /// The vectors of a value read in lanes of so many bits: its low bits,
+    /// or a float.
+    fn get(&mut self, v: Value, bits: u32) -> Vec<Value> {
+        if let Some(x) = self.read.get(&(v, bits, false)) {
+            return x.clone();
+        }
+        let parts = self.make(v, bits);
+        self.read.insert((v, bits, false), parts.clone());
+        parts
+    }
+
+    fn make(&mut self, v: Value, bits: u32) -> Vec<Value> {
+        let p = self.p;
+        let l = match lane_type(self.f.value_type(v)) {
+            Some(l) if l.is_float() => l,
+            _ => int_lane(bits),
+        };
+        if !p.s.has(v) || p.steps.get(&v) == Some(&0) {
+            let x = self.first(v);
+            let at = std::mem::replace(&mut self.at, self.start);
+            let x = match const_bits(self.f, x) {
+                Some(k) => self.constant(l, k),
+                None => {
+                    let x = if l.is_float() { x } else { self.resize(x, l.ty()) };
+                    self.put(Inst::VSplat(x), Type::Vector(l))
+                }
+            };
+            self.at = at;
+            return vec![x; self.parts(bits) as usize];
+        }
+        if let Some(&k) = p.steps.get(&v) {
+            return self.counter(v, l, k);
+        }
+        let (held, how) = p.widths.of[&v];
+        if how == Held::Mask {
+            let one = self.constant(l, 1);
+            let mask = self.get_mask(v, bits);
+            return mask.into_iter().map(|m| self.vbin(BinOp::And, m, one)).collect();
+        }
+        let mut parts = self.values[&v].clone();
+        let mut w = held;
+        while w < bits {
+            // Every number of it fits its lanes.
+            let signed = *p.widths.exact.get(&v).expect("more bits are read than are held");
+            parts = self.extended(&parts, signed);
+            w *= 2;
+        }
+        while w > bits {
+            parts = self.narrowed(&parts);
+            w /= 2;
+        }
+        parts
+    }
+
+    /// The lanes extended to twice their bits, in twice the vectors.
+    fn extended(&mut self, parts: &[Value], signed: bool) -> Vec<Value> {
+        let t = self.f.value_type(parts[0]);
+        let zero = self.constant(t.lane().expect("a vector"), 0);
+        let mut out = vec![];
+        for &x in parts {
+            let high = if signed { self.put(Inst::VIcmp(ICond::Slt, x, zero), t) } else { zero };
+            out.extend(self.interleave(x, high));
+        }
+        out
+    }
+
+    /// The vectors of a counter: its value on each turn.
+    fn counter(&mut self, v: Value, l: Lane, k: u64) -> Vec<Value> {
+        let first = self.first(v);
+        let t = Type::Vector(l);
+        let at = std::mem::replace(&mut self.at, self.start);
+        let from = self.lanes(l, |i| k.wrapping_mul(i as u64));
+        let init = match const_bits(self.f, first) {
+            Some(x) => self.lanes(l, |i| x.wrapping_add(k.wrapping_mul(i as u64))),
+            None => {
+                let x = self.resize(first, l.ty());
+                let x = self.put(Inst::VSplat(x), t);
+                self.vbin(BinOp::Add, x, from)
+            }
+        };
+        self.at = at;
+        let phi = self.f.add_inst(Inst::Phi(vec![]), Some(t));
+        let n = self.parts(l.bits());
+        let mut parts = vec![phi];
+        let by = self.constant(l, k.wrapping_mul(l.count() as u64));
+        for i in 0..n {
+            let x = self.vbin(BinOp::Add, parts[i as usize], by);
+            parts.push(x);
+        }
+        let next = parts.pop().expect("one more");
+        self.phis.push((phi, init, next));
+        parts
+    }
+
+    /// The masks of a condition, in lanes of so many bits.
+    fn get_mask(&mut self, v: Value, bits: u32) -> Vec<Value> {
+        if let Some(x) = self.read.get(&(v, bits, true)) {
+            return x.clone();
+        }
+        let p = self.p;
+        if !p.s.has(v) || p.steps.get(&v) == Some(&0) {
+            // The same for every turn: 0 or -1 in each lane.
+            let c = self.first(v);
+            let t = int_lane(bits).ty();
+            let at = std::mem::replace(&mut self.at, self.start);
+            let zero = self.int(self.f.value_type(c), 0);
+            let c = self.icmp(ICond::Ne, c, zero);
+            let c = self.resize(c, t);
+            let zero = self.int(t, 0);
+            let c = self.fold(Inst::Bin(BinOp::Sub, zero, c, Wrap::NONE), t);
+            let x = self.put(Inst::VSplat(c), Type::Vector(int_lane(bits)));
+            self.at = at;
+            return vec![x; self.parts(bits) as usize];
+        }
+        let (mut w, how) = p.widths.of.get(&v).copied().unwrap_or((bits, Held::Number));
+        let mut parts = if how == Held::Mask {
+            self.values[&v].clone()
+        } else {
+            // A number that is not 0, in the lanes its values fit.
+            w = self.p.widths.tested[&v];
+            let zero = self.constant(int_lane(w), 0);
+            let x = self.get(v, w);
+            x.into_iter().map(|x| self.put(Inst::VIcmp(ICond::Ne, x, zero), Type::Vector(int_lane(w)))).collect()
+        };
+        while w > bits {
+            parts = self.narrowed(&parts);
+            w /= 2;
+        }
+        while w < bits {
+            parts = parts.into_iter().flat_map(|x| self.interleave(x, x)).collect();
+            w *= 2;
+        }
+        self.read.insert((v, bits, true), parts.clone());
+        parts
+    }
+
+    /// The address of an access, on this turn, and the constant added to it.
+    fn address(&mut self, v: Value) -> (Value, i32) {
+        let all = &self.p.deps.accesses;
+        let i = all.iter().position(|a| a.inst == v).expect("an access");
+        let a = &all[i];
+        for &(j, addr) in &self.bases {
+            let b = &all[j];
+            if let Some(d) = a.first.minus(&b.first)
+                && a.bytes == b.bytes
+                && d.abs() < NEAR
+                && (b.offset as i64).abs() < NEAR
+            {
+                return (addr, b.offset + d as i32);
+            }
+        }
+        let (n, bytes) = self.turns.expect("a counter");
+        let first = self.first(a.addr);
+        let at = std::mem::replace(&mut self.at, self.start);
+        let first = self.number(first);
+        self.at = at;
+        let by = if bytes { n } else { self.times(n, a.bytes as u64, Type::I64) };
+        let x = self.put(Inst::Bin(BinOp::Add, first, by, Wrap::NONE), Type::I64);
+        let addr = self.put(Inst::Cast(CastOp::Bitcast, x), Type::Ptr);
+        self.bases.push((i, addr));
+        (addr, a.offset)
+    }
+
+    fn access(&mut self, of: Value, inst: Inst, t: Option<Type>, bytes: u32) -> Value {
+        let align = self.f.align(of).unwrap_or(bytes).max(1);
+        let v = self.f.add_inst(inst, t);
+        self.f.set_align(v, align);
+        self.f.set_tag(v, TypeTag::NONE);
+        self.f.block_mut(self.at).insts.push(v);
+        v
+    }
+
+    fn store(&mut self, v: Value, x: Value) {
+        let l = lane_type(self.f.value_type(x)).expect("a scalar");
+        let parts = self.get(x, l.bits());
+        let (addr, offset) = self.address(v);
+        for (i, &x) in parts.iter().enumerate() {
+            self.access(v, Inst::Store(x, addr, offset + 16 * i as i32), None, l.bytes());
+        }
+    }
+
+    /// A comparison, or several joined.
+    fn compare(&mut self, v: Value, bits: u32) -> Vec<Value> {
+        let t = Type::Vector(int_lane(bits));
+        let inst = self.f.inst(v).clone();
+        let (Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Bin(_, a, b, _)) = inst else {
+            unreachable!("not a comparison")
+        };
+        if let Inst::Bin(op, ..) = inst {
+            let (a, b) = (self.get_mask(a, bits), self.get_mask(b, bits));
+            return a.into_iter().zip(b).map(|(x, y)| self.vbin(op, x, y)).collect();
+        }
+        let (a, b) = (self.get(a, bits), self.get(b, bits));
+        a.into_iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let inst = match inst {
+                    Inst::Fcmp(c, ..) => Inst::VFcmp(c, x, y),
+                    _ => Inst::VIcmp(self.p.widths.compared[&v], x, y),
+                };
+                self.put(inst, t)
+            })
+            .collect()
+    }
+
+    /// `m ? a : b` on each lane.
+    fn choose(&mut self, m: Value, a: Value, b: Value) -> Value {
+        let l = self.f.value_type(a).lane().expect("a vector");
+        let int = l.int();
+        let (a, b) = (self.lanes_of(a, int), self.lanes_of(b, int));
+        let zero = |v: Value| matches!(self.f.inst(v), Inst::VConst(b) if *b == [0; 32]);
+        let x = if zero(b) {
+            self.vbin(BinOp::And, m, a)
+        } else {
+            let x = self.vbin(BinOp::Xor, a, b);
+            let x = self.vbin(BinOp::And, m, x);
+            self.vbin(BinOp::Xor, b, x)
+        };
+        self.lanes_of(x, l)
+    }
+
+    fn chosen(&mut self, choice: &Choice, bits: u32) -> Vec<Value> {
+        match choice {
+            Choice::Of(v) => self.get(*v, bits),
+            Choice::If(c, a, b) => {
+                let (a, b, m) = (self.chosen(a, bits), self.chosen(b, bits), self.get_mask(*c, bits));
+                (0..m.len()).map(|i| self.choose(m[i], a[i], b[i])).collect()
+            }
+        }
+    }
+
+    /// The vectors of a value, in lanes of `bits`.
+    fn compute(&mut self, v: Value, bits: u32) -> Vec<Value> {
+        let l = match lane_type(self.f.value_type(v)).expect("a scalar") {
+            l if l.is_float() => l,
+            _ => int_lane(bits),
+        };
+        let t = Type::Vector(l);
+        let inst = self.f.inst(v).clone();
+        let choice = match inst {
+            Inst::Select(c, a, b) => Some(Choice::If(c, Box::new(Choice::Of(a)), Box::new(Choice::Of(b)))),
+            Inst::Phi(_) => Some(self.p.s.choices[&v].clone()),
+            _ => None,
+        };
+        if let Some(choice) = choice {
+            return self.chosen(&choice, bits);
+        }
+        match inst {
+            Inst::Load(..) => {
+                let (addr, offset) = self.address(v);
+                (0..self.parts(bits))
+                    .map(|i| self.access(v, Inst::Load(addr, offset + 16 * i as i32), Some(t), l.bytes()))
+                    .collect()
+            }
+            Inst::Bin(op @ (BinOp::Shl | BinOp::LShr | BinOp::AShr), a, b, _) => {
+                let all = self.f.value_type(v).bits();
+                let count = self.first(b);
+                let at = std::mem::replace(&mut self.at, self.start);
+                let count = match int_const(self.f, count) {
+                    Some(k) => self.int(Type::I32, k % all as u64),
+                    None => self.resize(count, Type::I32),
+                };
+                self.at = at;
+                let op = if self.p.widths.logical.contains(&v) { BinOp::LShr } else { op };
+                self.get(a, bits).into_iter().map(|x| self.vbin(op, x, count)).collect()
+            }
+            Inst::Bin(BinOp::Mul, a, b, _)
+                if l == Lane::I32
+                    && self.p.widths.vectors == Vectors::Sse2
+                    && let Some((x, k)) =
+                        int_const(self.f, b).map(|k| (a, k)).or(int_const(self.f, a).map(|k| (b, k)))
+                    && let Some((op, up, low)) = shifts(k) =>
+            {
+                let at = std::mem::replace(&mut self.at, self.start);
+                let (up, low) = (self.int(Type::I32, up as u64), self.int(Type::I32, low as u64));
+                self.at = at;
+                self.get(x, bits)
+                    .into_iter()
+                    .map(|x| {
+                        let y = if int_const(self.f, low) == Some(0) { x } else { self.vbin(BinOp::Shl, x, low) };
+                        let x = self.vbin(BinOp::Shl, x, up);
+                        self.vbin(op, x, y)
+                    })
+                    .collect()
+            }
+            Inst::Bin(op, a, b, _) => {
+                let (a, b) = (self.get(a, bits), self.get(b, bits));
+                a.into_iter().zip(b).map(|(x, y)| self.vbin(op, x, y)).collect()
+            }
+            Inst::Unary(UnOp::Neg, a) => {
+                let zero = self.constant(l, 0);
+                self.get(a, bits).into_iter().map(|x| self.vbin(BinOp::Sub, zero, x)).collect()
+            }
+            Inst::Unary(UnOp::Not, a) => {
+                let ones = self.constant(l, u64::MAX);
+                self.get(a, bits).into_iter().map(|x| self.vbin(BinOp::Xor, x, ones)).collect()
+            }
+            Inst::Unary(UnOp::FNeg, a) => {
+                let sign = self.constant(l.int(), 1 << (l.bits() - 1));
+                self.get(a, bits)
+                    .into_iter()
+                    .map(|x| {
+                        let x = self.lanes_of(x, l.int());
+                        let x = self.vbin(BinOp::Xor, x, sign);
+                        self.lanes_of(x, l)
+                    })
+                    .collect()
+            }
+            Inst::Unary(op, a) => self.get(a, bits).into_iter().map(|x| self.put(Inst::Unary(op, x), t)).collect(),
+            Inst::Fma(op, a, b, c) => {
+                let (a, b, c) = (self.get(a, bits), self.get(b, bits), self.get(c, bits));
+                (0..a.len()).map(|i| self.put(Inst::Fma(op, a[i], b[i], c[i]), t)).collect()
+            }
+            // What is held of an extension is what is held of the number
+            // extended.
+            Inst::Copy(a) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, a) => self.get(a, bits),
+            Inst::Cast(CastOp::Bitcast, a) => self.get(a, bits).into_iter().map(|x| self.lanes_of(x, l)).collect(),
+            Inst::Cast(CastOp::SIToF, a) => {
+                self.get(a, bits).into_iter().map(|x| self.put(Inst::Cast(CastOp::SIToF, x), t)).collect()
+            }
+            _ => unreachable!("an operation the plan does not have"),
+        }
+    }
+
+    /// One operation of a reduction on two vectors, or two scalars.
+    fn combine(&mut self, kind: Kind, a: Value, b: Value) -> Value {
+        let op = match kind {
+            Kind::Add => BinOp::Add,
+            Kind::And => BinOp::And,
+            Kind::Or => BinOp::Or,
+            Kind::Xor => BinOp::Xor,
+            Kind::Best(c) => {
+                let t = self.f.value_type(a);
+                if !t.is_vector() {
+                    let c = self.icmp(c, a, b);
+                    return self.fold(Inst::Select(c, a, b), t);
+                }
+                let m = self.put(Inst::VIcmp(c, a, b), t);
+                return self.choose(m, a, b);
+            }
+        };
+        if self.f.value_type(a).is_vector() { self.vbin(op, a, b) } else { self.bin(op, a, b) }
+    }
+
+    /// The value of a reduction after the vector loop, from the vectors of
+    /// its last turn.
+    fn reduced(&mut self, r: Value, parts: &[Value]) -> Value {
+        let all = self.p.reductions[&r].kind;
+        let exact = self.p.widths.exact.get(&r).copied();
+        let kind = match all {
+            Kind::Best(c) if exact == Some(false) => Kind::Best(unsigned(c)),
+            kind => kind,
+        };
+        let mut parts = parts.to_vec();
+        while parts.len() > 1 {
+            parts = parts.chunks(2).map(|c| self.combine(kind, c[0], c[1])).collect();
+        }
+        let l = int_lane(self.p.widths.of[&r].0);
+        // Each half with the other, down to one lane.
+        let mut x = parts[0];
+        let mut half = 64;
+        while half >= l.bits() {
+            let wide = self.lanes_of(x, Lane::I64);
+            let y = if half == 64 {
+                self.shuffle(wide, wide, |_| 1)
+            } else {
+                let by = self.int(Type::I32, half as u64);
+                self.vbin(BinOp::LShr, wide, by)
+            };
+            let y = self.lanes_of(y, l);
+            x = self.combine(kind, x, y);
+            half /= 2;
+        }
+        let x = self.put(Inst::VExtract(x, 0), l.ty());
+        let op = if exact == Some(true) { CastOp::Sext } else { CastOp::Zext };
+        let x = self.cast(op, x, self.f.value_type(r));
+        match kind {
+            // In every lane from the start.
+            Kind::Best(_) if exact.is_none() || self.start_in_lanes(r).is_some() => x,
+            _ => self.combine(all, x, self.p.s.incoming(self.f, r).0),
+        }
+    }
+}

@@ -130,10 +130,10 @@ fn bad_pipelines_and_options_are_refused() {
     let src = dir.0.join("prog.ry-ir");
     std::fs::write(&src, PROGRAM).unwrap();
     let bad = dir.0.join("bad.passes");
-    std::fs::write(&bad, "rounds 2\npasses fold vectorize\n").unwrap();
+    std::fs::write(&bad, "rounds 2\npasses fold reassociate\n").unwrap();
     let build = ryvex().args(["ir", "build"]).arg(&src).arg("--passes").arg(&bad).output().unwrap();
     let err = String::from_utf8_lossy(&build.stderr);
-    assert!(!build.status.success() && err.contains("unknown pass \"vectorize\""), "{err}");
+    assert!(!build.status.success() && err.contains("unknown pass \"reassociate\""), "{err}");
     let tune = ryvex().args(["ir", "tune"]).arg(&src).args(["--budget", "2", "--time", "1"]).output().unwrap();
     assert!(!tune.status.success() && String::from_utf8_lossy(&tune.stderr).contains("choose one"));
     let tune = ryvex().args(["ir", "tune"]).arg(&src).args(["--target", "x86_64-windows"]).output().unwrap();

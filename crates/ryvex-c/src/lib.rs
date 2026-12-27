@@ -493,6 +493,11 @@ pub struct Options {
     /// out of the module before the optimizer, which then decides nothing
     /// from an overflow that cannot happen (`x + 1 > x`).
     pub wrapv: bool,
+    /// Whether the optimizer computes several turns of a loop at once on
+    /// the vectors of the target, at `-O2` ([`ryvex_opt::vectorize`]):
+    /// not with `-fno-vectorize`, nor at `-Os` and `-Oz`, since the loop as
+    /// it was stays beside the new one.
+    pub vectorize: bool,
     /// Which products of `float` and `double` are computed with the sum or
     /// the difference they are an operand of as one multiplication-addition
     /// of the IR (`fmuladd`), rounded once where the target has the fused
@@ -736,6 +741,7 @@ impl Default for Options {
             builtins: true,
             strict_aliasing: true,
             wrapv: false,
+            vectorize: true,
             fp_contract: FpContract::On,
             standard: Standard::C17,
             gnu89_inline: false,
@@ -763,6 +769,12 @@ impl Options {
     /// The options of a compilation for a target.
     pub fn for_target(target: Target, opt: Level) -> Options {
         Options { arch: target.arch, os: target.os, abi: target.abi, opt, ..Options::default() }
+    }
+
+    /// What the optimizer is told of the target.
+    pub fn data_layout(&self) -> ryvex_ir::DataLayout {
+        let layout = self.arch.data_layout();
+        if self.vectorize { layout } else { layout.with_vectors(ryvex_ir::Vectors::None) }
     }
 
     pub fn target(&self) -> Target {
@@ -1372,16 +1384,17 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     if fast {
         contract_where(c, false);
     }
-    ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    let layout = options.data_layout();
+    ryvex_opt::optimize_for(&mut c.module, options.opt, layout);
     if fast {
         contract_where(c, true);
     }
     // The sizes of the objects `_FORTIFY_SOURCE` checks, and the checks
     // that cannot fail left out, as LLVM does once it has optimized.
-    fortify::resolve(&mut c.module, &mut c.variadic, options.opt, options.arch.data_layout(), options.builtins);
+    fortify::resolve(&mut c.module, &mut c.variadic, options.opt, layout, options.builtins);
     // The square roots in place from -O1 on, as clang does.
     if sqrt::in_place(options.arch) && options.opt != Level::O0 && options.builtins {
-        let (level, layout) = (options.opt, options.arch.data_layout());
+        let level = options.opt;
         sqrt::expand(&mut c.module, options.math_errno(), |f| ryvex_opt::optimize_function_for(f, level, layout));
     }
     ryvex_codegen::stack_protector::protect_module(&mut c.module, target);

@@ -956,7 +956,7 @@ fn front_end(
 
 /// What the optimizer made of the module of a unit: kept whole under the
 /// key of the unit, the level, the stack protector, what the square
-/// roots become and the rules of aliasing (the target is in the key), the module
+/// roots become, the rules of aliasing and whether loops are vectorized (the target is in the key), the module
 /// that the optimizer gets being the module the front-end makes of that
 /// unit for that target. A unit that did not change is not optimized
 /// again; one that did is optimized with the work kept of each function.
@@ -969,7 +969,8 @@ fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Optio
         opts.math_errno() as u8
             | (opts.builtins as u8) << 1
             | (opts.strict_aliasing as u8) << 2
-            | (opts.wrapv as u8) << 3,
+            | (opts.wrapv as u8) << 3
+            | (opts.vectorize as u8) << 4,
     ];
     if let Some(key) = key
         && let Some(bytes) = incremental.kept(OPTIMIZED, &[key, &level])
