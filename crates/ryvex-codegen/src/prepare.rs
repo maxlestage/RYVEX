@@ -20,6 +20,7 @@ use crate::srcmap::{Marks, Origin};
 use crate::switches::Table;
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
+use std::collections::HashMap;
 
 /// Whether the copies of an edge back to the head of a loop are made
 /// before the branch that takes it, where they may be ([`latch_copies`]).
@@ -52,21 +53,28 @@ impl Prepared {
     /// switches of [`Prepared::table`], when it has tables of jumps.
     pub fn for_arch(f: &Function, arch: crate::Arch) -> Prepared {
         let address = arch.data_layout().mask(ryvex_ir::Type::Ptr);
-        Prepared::of(f, crate::switches::fewest(arch), address)
+        // The targets the vectorizer writes loops for, which start by a few
+        // tests that all lead to the loop as it was.
+        let share = arch.vectors() != ryvex_ir::Vectors::None;
+        Prepared::of(f, crate::switches::fewest(arch), address, share)
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, None, u64::MAX)
+        Prepared::of(f, None, u64::MAX, false)
     }
 
-    /// `address`: the greatest value of a `ptr`.
-    fn of(f: &Function, tables: Option<usize>, address: u64) -> Prepared {
+    /// `address`: the greatest value of a `ptr`; `share`: see
+    /// [`share_phi_edges`].
+    fn of(f: &Function, tables: Option<usize>, address: u64, share: bool) -> Prepared {
         let mut func = f.clone();
         fold_offsets(&mut func);
         let cut = crate::switches::split(&mut func, tables, address);
         let latch = if LATCH_COPIES { latches(&mut func, address) } else { vec![None; func.blocks.len()] };
+        if share {
+            share_phi_edges(&mut func, &latch);
+        }
         split_phi_edges(&mut func, &latch);
         let mut latch = latch;
         latch.resize(func.blocks.len(), None);
@@ -815,6 +823,77 @@ fn read_late(f: &Function, roots: &[Value], ps: &[Value], kept: &[Value], here: 
     false
 }
 
+/// Makes the edges that go forward from blocks with several successors to a
+/// block with phis go through one block when they give its phis the same
+/// values: the copies are then made in one place for all of them.
+fn share_phi_edges(f: &mut Function, latch: &[Option<Block>]) {
+    let blocks = f.blocks.len();
+    // The edges to each block with phis that [`split_phi_edges`] will split.
+    let mut to: HashMap<Block, Vec<Block>> = HashMap::new();
+    for b in (0..blocks).map(|b| Block(b as u32)) {
+        let mut succs = f.block(b).term.successors();
+        if succs.len() < 2 {
+            continue;
+        }
+        succs.sort();
+        succs.dedup();
+        for s in succs {
+            let phi = f.block(s).insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::Phi(_)));
+            if phi && latch.get(b.index()).copied().flatten() != Some(s) {
+                to.entry(s).or_default().push(b);
+            }
+        }
+    }
+    let mut to: Vec<_> = to.into_iter().filter(|(_, from)| from.len() > 1).collect();
+    if to.is_empty() {
+        return;
+    }
+    to.sort();
+    let cfg = Cfg::new(f);
+    for (s, from) in to {
+        let phis: Vec<Value> =
+            f.block(s).insts.iter().copied().take_while(|&v| matches!(f.inst(v), Inst::Phi(_))).collect();
+        let mut given: HashMap<Block, Vec<Value>> = from
+            .into_iter()
+            .filter(|&b| cfg.reachable(b) && cfg.order[b.index()] < cfg.order[s.index()])
+            .map(|b| (b, vec![]))
+            .collect();
+        for &p in &phis {
+            if let Inst::Phi(incoming) = f.inst(p) {
+                for (b, v) in incoming {
+                    if let Some(g) = given.get_mut(b) {
+                        g.push(*v);
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<Vec<Value>, Vec<Block>> = HashMap::new();
+        for (b, values) in given {
+            groups.entry(values).or_default().push(b);
+        }
+        let mut groups: Vec<Vec<Block>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        groups.iter_mut().for_each(|g| g.sort());
+        groups.sort();
+        for from in groups {
+            let mid = f.add_block();
+            f.block_mut(mid).term = Term::Jump(s);
+            for &b in &from {
+                f.block_mut(b).term.map_successors(|t| {
+                    if *t == s {
+                        *t = mid
+                    }
+                });
+            }
+            for &p in &phis {
+                if let Inst::Phi(incoming) = f.inst_mut(p) {
+                    incoming.retain(|i| i.0 == from[0] || from.binary_search(&i.0).is_err());
+                    incoming.iter_mut().filter(|i| i.0 == from[0]).for_each(|i| i.0 = mid);
+                }
+            }
+        }
+    }
+}
+
 /// Splits every edge from a block with several successors to a block with
 /// phis, but those of `latch` (see [`latch_copies`]).
 pub fn split_phi_edges(f: &mut Function, latch: &[Option<Block>]) {
@@ -883,6 +962,42 @@ b2:
 "
         ))
         .expect("the function parses")
+    }
+
+    /// Two tests before a loop that both leave for the same block with the
+    /// same value: one block of copies, for the targets with a vectorizer.
+    #[test]
+    fn edges_that_copy_the_same_share_a_block() {
+        let f = parse::function(
+            "fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 7
+  v3:i8 = icmp slt v0, v1
+  br v3, b1, b3
+b1:
+  v4:i8 = icmp slt v0, v2
+  br v4, b2, b3
+b2:
+  v5:i64 = add v0, v1
+  v6:i8 = icmp slt v5, v2
+  br v6, b4, b3
+b3:
+  v7:i64 = phi [b0: v2], [b1: v2], [b2: v5]
+  ret v7
+b4:
+  ret v0
+}
+",
+        )
+        .expect("the function parses");
+        let blocks = |arch| Prepared::for_arch(&f, arch).func.blocks.len() - f.blocks.len();
+        assert_eq!(blocks(crate::Arch::X86_64), 2);
+        assert_eq!(blocks(crate::Arch::Riscv64), 3);
+        let p = Prepared::for_arch(&f, crate::Arch::X86_64);
+        ryvex_ir::verify::function(&p.func).expect("the function prepared");
+        assert_eq!(p.func.block(Block(0)).term.successors()[1], p.func.block(Block(1)).term.successors()[1]);
     }
 
     #[test]
