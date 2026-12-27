@@ -325,6 +325,9 @@
 //!   unit, `#pragma weak name = other` makes a weak name of a definition;
 //! - `alias("target")`, another name of a function or of a variable the unit
 //!   defines, before or after it, through other aliases too; `weakref`;
+//! - `ifunc("resolver")`, on Linux for the architectures of
+//!   [`ryvex_codegen::elf::has_ifuncs`]: a function whose address is the one
+//!   the resolver, a function of the unit, returns to the loader;
 //! - `section("name")`, on functions and variables, those `static` of a
 //!   function too, with the type and the flags clang gives the section
 //!   (`.init_array`, `.fini_array`, `.preinit_array`, `.ctors`, `.dtors`,
@@ -337,11 +340,11 @@
 //!   where clang drops it.
 //!
 //! Refused, with an error, besides what GCC and clang refuse: `alias` in a
-//! function, and on macOS, which has none; an alias of a thread-local
-//! variable, and a thread-local one that may be absent; a thread-local
-//! variable in a section that is not one of `.tdata` or `.tbss`; two
-//! sections for one symbol. On Windows the symbols are the weak externals of
-//! COFF, which lld-link does not look for in libraries.
+//! function, and on macOS, which has none; an alias of an `ifunc`; an alias
+//! of a thread-local variable, and a thread-local one that may be absent; a
+//! thread-local variable in a section that is not one of `.tdata` or
+//! `.tbss`; two sections for one symbol. On Windows the symbols are the weak
+//! externals of COFF, which lld-link does not look for in libraries.
 //!
 //! On x86-64 but macOS, a function may have the convention of Windows
 //! (`ms_abi`) or that of System V (`sysv_abi`), whichever the target has: it
@@ -853,7 +856,8 @@ impl Compiled {
                 .filter(|f| !f.linkage.is_local() && !f.blocks.is_empty())
                 .map(|f| &f.name)
                 .chain(m.data.iter().filter(|d| !d.linkage.is_local()).map(|d| &d.name))
-                .chain(m.aliases.iter().filter(|a| !a.linkage.is_local()).map(|a| &a.name));
+                .chain(m.aliases.iter().filter(|a| !a.linkage.is_local()).map(|a| &a.name))
+                .chain(m.ifuncs.iter().filter(|i| !i.linkage.is_local()).map(|i| &i.name));
             out.extend(defined.filter(|name| !said.contains_key(name.as_str())).cloned());
         }
         out.sort();

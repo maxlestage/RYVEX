@@ -10,6 +10,8 @@
 //! - `weakref("target")`, a name of the unit alone for a symbol of another
 //!   module: what uses the name uses the target, which may be absent if
 //!   nothing else of the unit uses it by its own name;
+//! - `ifunc("resolver")`, a function whose address is the one that a
+//!   function of the unit returns to the loader, before the program runs;
 //! - `section("name")`, where a definition goes;
 //! - `used` (kept when nothing of the unit names it) and `retain` (kept by
 //!   the linker too, asked to leave out what nothing reaches).
@@ -32,6 +34,8 @@ pub(super) struct SymbolAttrs {
     /// `alias("target")`, or the argument of `weakref`.
     alias: Option<(Rc<str>, Loc)>,
     weakref: Option<Loc>,
+    /// `alias` is the resolver of `ifunc`.
+    ifunc: bool,
     section: Option<(Rc<str>, Loc)>,
     used: bool,
     retain: bool,
@@ -44,6 +48,7 @@ impl SymbolAttrs {
             weak: more.weak.or(self.weak),
             alias: more.alias.or_else(|| self.alias.clone()),
             weakref: more.weakref.or(self.weakref),
+            ifunc: self.ifunc || more.ifunc,
             section: more.section.or_else(|| self.section.clone()),
             used: self.used || more.used,
             retain: self.retain || more.retain,
@@ -61,7 +66,7 @@ impl SymbolAttrs {
     pub fn of_symbol(&self) -> Option<(&'static str, Loc)> {
         let weak = self.weak.map(|loc| ("weak", loc));
         weak.or(self.weakref.map(|loc| ("weakref", loc)))
-            .or(self.alias.as_ref().map(|a| ("alias", a.1)))
+            .or(self.alias.as_ref().map(|a| (if self.ifunc { "ifunc" } else { "alias" }, a.1)))
             .or(self.section.as_ref().map(|s| ("section", s.1)))
     }
 }
@@ -97,6 +102,8 @@ pub(super) struct Symbols {
     /// The aliases, in the order of their declarations: the place of the
     /// attribute, whether the declaration is `static`.
     aliases: Vec<(Rc<str>, Rc<str>, Loc, bool)>,
+    /// Those of them that the loader chooses.
+    ifuncs: HashSet<Rc<str>>,
 }
 
 impl Parser {
@@ -115,7 +122,10 @@ impl Parser {
                     _ => self.symbol_attrs.retain = true,
                 }
             }
-            "alias" | "weakref" | "section" => {
+            "ifunc" if !crate::has::has_ifuncs(Target::new(self.arch, self.os)) => {
+                return err(loc, format!("the attribute '{name}' is not supported on this target"));
+            }
+            "alias" | "weakref" | "section" | "ifunc" => {
                 if name == "weakref" {
                     self.symbol_attrs.weakref = Some(loc);
                     if !args {
@@ -140,6 +150,10 @@ impl Parser {
                     return err(loc, "the attribute 'alias' is not supported on macOS");
                 } else {
                     let target = self.symbol_of_label(text, at)?;
+                    if self.symbol_attrs.alias.is_some() && self.symbol_attrs.ifunc != (name == "ifunc") {
+                        return err(loc, "the attributes 'alias' and 'ifunc' of one declaration");
+                    }
+                    self.symbol_attrs.ifunc = name == "ifunc";
                     self.symbol_attrs.alias = Some((target.into(), loc));
                 }
             }
@@ -268,8 +282,16 @@ impl Parser {
         let Some((target, loc)) = attrs.alias.clone() else {
             return err(attrs.weakref.unwrap_or_default(), "the attribute 'weakref' needs the name of its target");
         };
-        let what = if attrs.weakref.is_some() { "weakref" } else { "alias" };
+        let what = match attrs.weakref {
+            Some(loc) if attrs.ifunc => return err(loc, "the attributes 'weakref' and 'ifunc' of one declaration"),
+            Some(_) => "weakref",
+            None if attrs.ifunc => "ifunc",
+            None => "alias",
+        };
         let variable = !ty.is_func();
+        if variable && attrs.ifunc {
+            return err(loc, format!("the attribute 'ifunc' is for a function, which '{name}' is not"));
+        }
         if !self.is(";") && !self.is(",") || variable && storage == Storage::None && attrs.weakref.is_none() {
             return err(loc, format!("'{name}' has the attribute '{what}': its declaration cannot define it"));
         }
@@ -288,7 +310,17 @@ impl Parser {
             self.types.weak.insert(target.clone());
             return Ok(target);
         }
-        match self.symbols.aliases.iter().find(|a| a.0 == *sym) {
+        let known = self.symbols.aliases.iter().find(|a| a.0 == *sym);
+        if known.is_some() && self.symbols.ifuncs.contains(sym) != attrs.ifunc {
+            return err(loc, format!("'{name}' was declared with one of the attributes 'alias' and 'ifunc', not both"));
+        }
+        if attrs.ifunc {
+            self.symbols.ifuncs.insert(sym.clone());
+        }
+        match known {
+            Some(a) if a.1 != target && attrs.ifunc => {
+                return err(loc, format!("'{name}' was declared with the resolver '{}'", a.1));
+            }
             Some(a) if a.1 != target => {
                 return err(loc, format!("'{name}' was declared an alias of '{}'", a.1));
             }
@@ -354,7 +386,7 @@ impl Parser {
         for (sym, version, loc) in std::mem::take(&mut self.symbols.versions) {
             let defined = self.unit.functions.iter().any(|f| f.name == sym)
                 || self.unit.globals.iter().any(|g| g.name == sym)
-                || self.unit.aliases.iter().any(|a| a.name == sym);
+                || self.unit.aliases.iter().chain(&self.unit.ifuncs).any(|a| a.name == sym);
             if defined {
                 return err(loc, format!("the version of '{sym}', which the unit defines, is not supported"));
             }
@@ -404,10 +436,17 @@ impl Parser {
             }
             let (mut end, mut steps) = (target, 0);
             while let Some(next) = of.get(&**end) {
+                if self.symbols.ifuncs.contains(end) {
+                    return err(*loc, format!("'{sym}': another name of '{end}', an 'ifunc', is not supported"));
+                }
                 (end, steps) = (next, steps + 1);
                 if steps > aliases.len() {
                     return err(*loc, format!("'{sym}' is an alias of itself"));
                 }
+            }
+            let chosen = self.symbols.ifuncs.contains(sym);
+            if !defined.contains(end) && chosen {
+                return err(*loc, format!("'{end}', the resolver of '{sym}', is not a function the unit defines"));
             }
             if !defined.contains(end) {
                 return err(*loc, format!("'{sym}' is an alias of '{end}', which the unit does not define"));
@@ -415,7 +454,19 @@ impl Parser {
             if let Some(s) = [sym, end].into_iter().find(|s| self.unit.thread_locals.contains(*s)) {
                 return err(*loc, format!("an alias of a thread-local variable ('{s}') is not supported"));
             }
-            self.unit.aliases.push(AliasDef { name: sym.clone(), target: end.clone(), local: *local, loc: *loc });
+            let def = AliasDef { name: sym.clone(), target: end.clone(), local: *local, loc: *loc };
+            if !chosen {
+                self.unit.aliases.push(def);
+                continue;
+            }
+            let resolver = self.unit.functions.iter().find(|f| f.name == *end);
+            if !resolver.is_some_and(|f| matches!(f.ty.ret, Type::Ptr(..))) {
+                return err(
+                    *loc,
+                    format!("'{end}', the resolver of '{sym}', is not a function that returns a pointer"),
+                );
+            }
+            self.unit.ifuncs.push(def);
         }
         defined.extend(aliases.iter().map(|a| a.0.clone()));
         // A target a `weakref` names is weak if the unit neither defines it

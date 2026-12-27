@@ -87,11 +87,12 @@ fn transparent_unions() {
 /// The attributes a program does not do what it says without.
 #[test]
 fn attributes_not_supported() {
-    check(
+    check_as(
+        Options::for_target(Target::new(Arch::I686, Os::Linux), Level::O0),
         "int f(int);\nint g(int) __attribute__((ifunc(\"choose\")));\n",
         2,
         27,
-        "the attribute 'ifunc' is not supported",
+        "the attribute 'ifunc' is not supported on this target",
     );
     // On a symbol only declared, as in <pthread.h>: refused where it is used
     // or defined. (On macOS alone: elsewhere the backend has both

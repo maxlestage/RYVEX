@@ -1,0 +1,213 @@
+//! What GNU C has beyond the standard and clang, by `ryvex cc`: each program
+//! of `tests/gnu` prints what it prints built by GCC, at every level.
+//!
+//! A test whose tools are missing says so and is skipped, unless `CI` is
+//! set: there it fails.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-cc-gnu-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.0.join(name), text).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether this machine runs the programs of the tests, and has GCC.
+fn have_gcc() -> bool {
+    let found = cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && Command::new("gcc").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !found && std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false")) {
+        panic!("gcc is not here (CI is set: every tool must be there)");
+    }
+    if !found {
+        eprintln!("gcc: skipped: not here");
+    }
+    found
+}
+
+fn source(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/gnu").join(name).display().to_string()
+}
+
+/// `ryvex cc` with these arguments in a directory: whether it succeeds, and
+/// what it says.
+fn ryvex(dir: &TempDir, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).arg("cc").args(args).current_dir(&dir.0).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Builds with RYVEX or with GCC what must build.
+fn build(dir: &TempDir, compiler: &str, args: &[&str]) {
+    let (done, said) = if compiler == "ryvex" {
+        ryvex(dir, args)
+    } else {
+        let out = Command::new(compiler).arg("-w").args(args).current_dir(&dir.0).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert!(done, "{compiler} {args:?}: {said}");
+}
+
+fn run(dir: &TempDir, program: &str, args: &[&str]) -> Output {
+    Command::new(dir.0.join(program)).args(args).current_dir(&dir.0).output().unwrap()
+}
+
+/// Refused, with this in the message.
+fn refused(dir: &TempDir, text: &str, args: &[&str], message: &str) {
+    dir.write("refused.c", text);
+    let (done, said) = ryvex(dir, &[&["-c", "refused.c", "-o", "refused.o"], args].concat());
+    assert!(!done && said.contains(message), "{text}\nwants {message:?}, says: {said}");
+}
+
+fn accepted(dir: &TempDir, text: &str, args: &[&str]) {
+    dir.write("accepted.c", text);
+    build(dir, "ryvex", &[&["-c", "accepted.c", "-o", "accepted.o"], args].concat());
+}
+
+/// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
+/// executables of fixed address and of position, static ones, and through a
+/// shared library.
+#[test]
+fn functions_the_loader_chooses() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("ifunc");
+    let (chosen, uses) = (source("ifunc.c"), source("ifunc_uses.c"));
+    let want = "6 22 18\n6 3 11 77\n20 11 22\n1\n";
+    let mut programs = 0;
+    for level in ["-O0", "-O2"] {
+        for (position, links) in [
+            ("-fno-pic", &["-no-pie", "-static"][..]),
+            ("-fPIC", &["-pie", "-no-pie", "-static", "-static-pie", "-shared"]),
+            ("-fPIE", &["-pie", "-static"]),
+        ] {
+            for compiler in ["ryvex", "gcc"] {
+                build(&dir, compiler, &[level, position, "-c", &chosen, "-o", &format!("chosen.{compiler}.o")]);
+                build(&dir, compiler, &[level, position, "-c", &uses, "-o", &format!("uses.{compiler}.o")]);
+            }
+            for link in links {
+                for (by, from) in [("ryvex", "ryvex"), ("ryvex", "gcc"), ("gcc", "ryvex")] {
+                    let (chosen, uses) = (format!("chosen.{by}.o"), format!("uses.{from}.o"));
+                    if *link == "-shared" {
+                        build(&dir, "gcc", &["-shared", &chosen, "-o", "libchosen.so"]);
+                        build(&dir, "gcc", &[&uses, "./libchosen.so", "-Wl,-rpath,$ORIGIN", "-o", "program"]);
+                    } else {
+                        build(&dir, "gcc", &[link, &chosen, &uses, "-o", "program"]);
+                    }
+                    // The addresses GCC gives in its own object are not
+                    // always those of the others.
+                    let (args, want) = match by {
+                        "ryvex" => (&["same"][..], format!("{want}1 1 1 1\n1\n")),
+                        _ => (&[][..], want.to_string()),
+                    };
+                    let got = run(&dir, "program", args);
+                    let what = format!("{by} called by {from}, {level} {position} {link}");
+                    assert_eq!(String::from_utf8_lossy(&got.stdout), want, "{what}: {:?}", got.status);
+                    programs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(programs, 54);
+}
+
+/// The directory of the C library of a target, under `/usr` or
+/// `$RYVEX_CROSS_ROOT/usr`, where QEMU and clang are here too.
+fn cross(triple: &str, qemu: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("RYVEX_CROSS_ROOT").unwrap_or("/".into()));
+    let sysroot = root.join("usr").join(triple);
+    let works = |tool: &str| Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let here = sysroot.join("lib/libc.so.6").is_file() && works(qemu) && works("clang");
+    if !here {
+        eprintln!("{triple}: skipped: no C library, QEMU or clang");
+    }
+    here.then_some(sysroot)
+}
+
+/// The same for the other architectures that have them, under QEMU, against
+/// clang.
+#[test]
+fn functions_the_loader_chooses_elsewhere() {
+    let dir = TempDir::new("ifunc-cross");
+    let (chosen, uses) = (source("ifunc.c"), source("ifunc_uses.c"));
+    for (triple, qemu) in [
+        ("aarch64-linux-gnu", "qemu-aarch64"),
+        ("arm-linux-gnueabihf", "qemu-arm"),
+        ("riscv64-linux-gnu", "qemu-riscv64"),
+        ("s390x-linux-gnu", "qemu-s390x"),
+    ] {
+        let Some(sysroot) = cross(triple, qemu) else { continue };
+        let to = format!("--target={triple}");
+        for (level, position) in [("-O0", "-fno-pic"), ("-O2", "-fno-pic"), ("-O0", "-fPIC"), ("-O2", "-fPIC")] {
+            let options = [level, position, &to];
+            build(&dir, "ryvex", &[&options[..], &["-c", &chosen, "-o", "chosen.o"]].concat());
+            build(&dir, "ryvex", &[&options[..], &["-c", &uses, "-o", "uses.ryvex.o"]].concat());
+            build(&dir, "clang", &[&options[..], &["-c", &uses, "-o", "uses.clang.o"]].concat());
+            let links = if position == "-fPIC" {
+                &["-pie", "-no-pie", "-static", "-shared"][..]
+            } else {
+                &["-no-pie", "-static"]
+            };
+            for (link, by) in links.iter().flat_map(|l| [(l, "uses.ryvex.o"), (l, "uses.clang.o")]) {
+                if *link == "-shared" {
+                    build(&dir, "ryvex", &[&to, "-shared", "chosen.o", "-o", "libchosen.so"]);
+                    build(&dir, "ryvex", &[&to, by, "./libchosen.so", "-Wl,-rpath,$ORIGIN", "-o", "program"]);
+                } else {
+                    build(&dir, "ryvex", &[&to, link, "chosen.o", by, "-o", "program"]);
+                }
+                let mut command = Command::new(qemu);
+                let got =
+                    command.arg("-L").arg(&sysroot).args(["./program", "same"]).current_dir(&dir.0).output().unwrap();
+                let want = "6 22 18\n6 3 11 77\n20 11 22\n1\n1 1 1 1\n1\n";
+                assert_eq!(
+                    String::from_utf8_lossy(&got.stdout),
+                    want,
+                    "{triple} {level} {position} {link} {by}: {got:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn functions_the_loader_chooses_refused() {
+    let dir = TempDir::new("ifunc-refused");
+    let r = "static void *r(void) { return 0; }\n";
+    let f = "int f(int) __attribute__((ifunc(\"r\")));\n";
+    refused(&dir, f, &[], "'r', the resolver of 'f', is not a function the unit defines");
+    refused(&dir, &format!("void *r(void);\n{f}"), &[], "is not a function the unit defines");
+    refused(&dir, &format!("int r;\n{f}"), &[], "is not a function that returns a pointer");
+    refused(&dir, &format!("int r(void) {{ return 0; }}\n{f}"), &[], "is not a function that returns a pointer");
+    refused(&dir, &format!("{r}{f}int f(int x) {{ return x; }}\n"), &[], "'f' is defined, and");
+    refused(&dir, &format!("{r}int x __attribute__((ifunc(\"r\")));\n"), &[], "is for a function");
+    let two = "int f(int) __attribute__((ifunc(\"q\")));\n";
+    refused(&dir, &format!("{r}{f}{two}"), &[], "'f' was declared with the resolver 'r'");
+    refused(
+        &dir,
+        &format!("{r}{f}int g(int) __attribute__((alias(\"f\")));\n"),
+        &[],
+        "another name of 'f', an 'ifunc'",
+    );
+    for target in ["i686", "mips64el", "x86_64-windows", "x86_64-macos", "x86_64-freebsd"] {
+        let wanted = "the attribute 'ifunc' is not supported on this target";
+        refused(&dir, &format!("{r}{f}"), &["--target", target], wanted);
+    }
+    // Declared twice the same, weak, and by the text of the IR.
+    accepted(&dir, &format!("{r}{f}{f}int f(int) __attribute__((weak));\nint g(void) {{ return f(1); }}\n"), &["-O2"]);
+}

@@ -2090,13 +2090,12 @@ impl Parser {
     }
 
     /// Whether a program would not do what it says without an attribute that
-    /// RYVEX does not have: a function the loader chooses, the convention of
-    /// a call where it is not the one of the target (GCC and clang leave those
-    /// of i686 on the others). An error, but on a symbol declared at file
-    /// scope, where it is one of its uses ([`Parser::missing`]).
+    /// RYVEX does not have: the convention of a call where it is not the one
+    /// of the target (GCC and clang leave those of i686 on the others). An
+    /// error, but on a symbol declared at file scope, where it is one of its
+    /// uses ([`Parser::missing`]).
     fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
         let missing = match name {
-            "ifunc" => return err(loc, format!("the attribute '{name}' is not supported")),
             // Its body is all of its code.
             "naked" => true,
             // (Elsewhere on x86-64: [`Parser::convention_attribute`].)

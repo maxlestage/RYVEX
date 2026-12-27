@@ -88,8 +88,8 @@ use ryvex_codegen::stack_protector::Holds;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
-    Alias, BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc,
-    Scalar, SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Used, Value, Wrap,
+    Alias, BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Ifunc, Inline, Inst, Linkage, Module,
+    Reloc, Scalar, SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Used, Value, Wrap,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -318,17 +318,24 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
 /// What the unit says of its symbols besides their definitions: the other
 /// names, the symbols that may be absent and those that are kept.
 fn symbols(unit: &Unit, module: &mut Module) {
+    let linkage = |a: &AliasDef| match a.local {
+        true => Linkage::Local,
+        false if unit.types.weak.contains(&a.name) => Linkage::Weak,
+        false => Linkage::Export,
+    };
     module.aliases.extend(unit.aliases.iter().map(|a| Alias {
         name: a.name.to_string(),
-        linkage: match a.local {
-            true => Linkage::Local,
-            false if unit.types.weak.contains(&a.name) => Linkage::Weak,
-            false => Linkage::Export,
-        },
+        linkage: linkage(a),
         target: a.target.to_string(),
         offset: 0,
     }));
-    let defined: HashSet<&str> = module.definitions().map(|(name, _)| name).collect();
+    module.ifuncs.extend(unit.ifuncs.iter().map(|a| Ifunc {
+        name: a.name.to_string(),
+        linkage: linkage(a),
+        resolver: a.target.to_string(),
+    }));
+    let ifuncs = module.ifuncs.iter().map(|i| i.name.as_str());
+    let defined: HashSet<&str> = module.definitions().map(|(name, _)| name).chain(ifuncs).collect();
     let weak = unit.types.weak.iter().map(|s| s.to_string());
     // A thread-local variable that is emulated has another name, and that
     // of its bytes is reached from it.
@@ -340,6 +347,11 @@ fn symbols(unit: &Unit, module: &mut Module) {
         false => Used { symbol: s.to_string(), retain },
     });
     let mut used: Vec<Used> = names.filter(|u| defined.contains(u.symbol.as_str())).collect();
+    for i in &module.ifuncs {
+        if !used.iter().any(|u| u.symbol == i.resolver) {
+            used.push(Used { symbol: i.resolver.clone(), retain: false });
+        }
+    }
     weak_refs.sort_unstable();
     used.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
     (module.weak_refs, module.used) = (weak_refs, used);

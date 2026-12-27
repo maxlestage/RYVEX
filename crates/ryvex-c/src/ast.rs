@@ -649,6 +649,9 @@ pub struct Unit {
     /// `#pragma weak name = target`), in the order of their declarations.
     /// Those that are weak are in [`Types::weak`], as the other symbols.
     pub aliases: Vec<AliasDef>,
+    /// The functions the loader chooses (`__attribute__((ifunc(...)))`): the
+    /// target is the resolver.
+    pub ifuncs: Vec<AliasDef>,
     /// The versions that `.symver` gives to symbols of other modules
     /// (`name@VERSION`), by symbol: what the object names in place of it.
     pub versions: HashMap<Rc<str>, Rc<str>>,

@@ -24,10 +24,17 @@ pub fn attribute(name: &str, target: Target) -> bool {
     let name = name.strip_prefix("__").and_then(|n| n.strip_suffix("__")).unwrap_or(name);
     match name {
         "alias" => target.os != Os::Macos,
+        "ifunc" => has_ifuncs(target),
         "target" => matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64),
         "ms_abi" | "sysv_abi" => target.arch == Arch::X86_64 && target.os != Os::Macos,
         _ => ATTRIBUTES.split_ascii_whitespace().any(|a| a == name),
     }
+}
+
+/// Whether `target` has the functions the loader chooses
+/// (`__attribute__((ifunc("resolver")))`).
+pub fn has_ifuncs(target: Target) -> bool {
+    target.os == Os::Linux && ryvex_codegen::elf::has_ifuncs(target.arch)
 }
 
 /// The builtins of every target, without `__builtin_` in front.
@@ -173,7 +180,7 @@ mod tests {
              #error builtins\n#endif\n\
              #if !__has_attribute(always_inline) || !__has_attribute(__noinline__) || !__has_attribute(cleanup)\n\
              #error attributes\n#endif\n\
-             #if !__has_attribute(transparent_union) || __has_attribute(ifunc) || __has_attribute(naked)\n\
+             #if !__has_attribute(transparent_union) || __has_attribute(naked)\n\
              #error attributes that are not followed\n#endif\n\
              #if __has_feature(modules) || __has_extension(blocks) || !defined __has_builtin\n\
              #error features\n#endif\n\
@@ -185,5 +192,14 @@ mod tests {
         }
         assert!(attribute("target", Options::new(Arch::X86_64, Level::O0).target()));
         assert!(!attribute("target", Options::new(Arch::Riscv64, Level::O0).target()));
+        for (target, has) in [
+            ("x86_64-linux", true),
+            ("aarch64-linux", true),
+            ("x86_64-windows", false),
+            ("aarch64-macos", false),
+            ("mips64el-linux", false),
+        ] {
+            assert_eq!(attribute("ifunc", Target::parse(target).unwrap()), has, "{target}");
+        }
     }
 }
