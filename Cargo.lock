@@ -69,6 +69,7 @@ version = "0.6.0"
 dependencies = [
  "ryvex-a64",
  "ryvex-armv7",
+ "ryvex-asm",
  "ryvex-c",
  "ryvex-cache",
  "ryvex-codegen",

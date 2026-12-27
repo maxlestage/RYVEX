@@ -515,6 +515,9 @@ pub struct Options {
     /// be cleaned on its way, which RYVEX does not do: the attribute is
     /// then refused.
     pub exceptions: bool,
+    /// Whether the caller assembles the text of `asm("...")` out of the
+    /// functions ([`Compiled::assembly`]); it is refused otherwise.
+    pub file_assembly: bool,
     /// The version of GCC the unit is told of (`-fgnuc-version=4.2.1`, the
     /// one clang claims): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
     /// the macro that names the rule of its `inline` functions, and
@@ -551,6 +554,11 @@ pub struct Options {
     /// Whether there are trigraphs (`-trigraphs`, `-fno-trigraphs`), where
     /// the edition does not say.
     pub trigraphs: Option<bool>,
+    /// The unit is assembly for the preprocessor alone (`FILE.S`, `-x
+    /// assembler-with-cpp`): `__ASSEMBLER__` is defined, a `#` may start a
+    /// comment, and `##` may join what is no token of C
+    /// ([`Preprocessed::assembly`]).
+    pub assembler: bool,
 }
 
 /// What the parser has to know of the edition of C and of the options on
@@ -579,6 +587,8 @@ pub struct Dialect {
     pub limited_range: bool,
     /// [`Options::exceptions`].
     pub exceptions: bool,
+    /// [`Options::file_assembly`].
+    pub file_assembly: bool,
 }
 
 impl Dialect {
@@ -613,15 +623,17 @@ impl Options {
             common: self.common,
             limited_range: self.limited_range,
             exceptions: self.exceptions,
+            file_assembly: self.file_assembly,
         }
     }
 
     /// What the lexer has to know of these options, as clang has it.
     pub fn syntax(&self) -> lex::Syntax {
         lex::Syntax {
-            trigraphs: self.trigraphs.unwrap_or(self.iso && self.standard != Standard::C23),
-            digraphs: !self.iso || self.standard != Standard::C89,
-            line_comments: !self.iso || self.standard >= Standard::C99,
+            trigraphs: self.trigraphs.unwrap_or(self.iso && self.standard != Standard::C23) && !self.assembler,
+            digraphs: (!self.iso || self.standard != Standard::C89) && !self.assembler,
+            line_comments: !self.iso || self.standard >= Standard::C99 || self.assembler,
+            assembler: self.assembler,
         }
     }
 }
@@ -728,6 +740,7 @@ impl Default for Options {
             standard: Standard::C17,
             gnu89_inline: false,
             exceptions: false,
+            file_assembly: false,
             gnuc_version: None,
             common: false,
             limited_range: false,
@@ -736,6 +749,7 @@ impl Default for Options {
             implicit_int: false,
             iso: false,
             trigraphs: None,
+            assembler: false,
         }
     }
 }
@@ -796,6 +810,11 @@ pub struct Compiled {
     /// optimized, else before the optimizer ([`contract::fast_functions`]).
     /// Sorted by name.
     pub fast_contract: Vec<(String, bool)>,
+    /// The text in assembly of the `asm("...")` out of the functions, in
+    /// their order, with marks of their lines (`# 12 "file.c"`): its object
+    /// is to be joined to that of the module. Empty where there is none, and
+    /// always without [`Options::file_assembly`].
+    pub assembly: String,
 }
 
 impl Compiled {
@@ -899,7 +918,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 38\0");
+        out.extend_from_slice(b"ryvex-c front-end 39\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -927,6 +946,7 @@ impl Preprocessed {
             (d.common, b"-fcommon\0"),
             (d.limited_range, b"-fcx-limited-range\0"),
             (d.exceptions, b"-fexceptions\0"),
+            (d.file_assembly, b"asm of the file\0"),
         ] {
             if on {
                 out.extend_from_slice(name);
@@ -1077,6 +1097,53 @@ impl Preprocessed {
         out.push('\n');
         out
     }
+}
+
+impl Preprocessed {
+    /// The text of a unit of assembly ([`Options::assembler`]) for the
+    /// assembler: as [`Preprocessed::text`], with the spaces of the source
+    /// alone, which count there (`.` and `Lfoo` are `.Lfoo`).
+    pub fn assembly(&self, markers: bool) -> String {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let glued = |a: &lex::Token, b: &lex::Token| {
+            let Some(first) = b.text.chars().next() else { return false };
+            // Two words that the replacement of a macro puts together.
+            a.text.ends_with(word) && (word(first) || first == '.' && a.kind == lex::Kind::Number)
+        };
+        let mut out = String::new();
+        let mut last: Option<&lex::Token> = None;
+        for t in &self.tokens {
+            let (file, line) = (t.loc.file, t.loc.line);
+            match last {
+                Some(l) if l.loc.file == file && l.loc.line == line => {
+                    if t.space || glued(l, t) {
+                        out.push(' ');
+                    }
+                }
+                Some(l) if l.loc.file == file && line > l.loc.line && line - l.loc.line <= 8 => {
+                    out.extend((l.loc.line..line).map(|_| '\n'));
+                }
+                _ => {
+                    if last.is_some() {
+                        out.push('\n');
+                    }
+                    if markers {
+                        out.push_str(&marker(&self.map, t.loc));
+                    }
+                }
+            }
+            out.push_str(&t.text);
+            last = Some(t);
+        }
+        out.push('\n');
+        out
+    }
+}
+
+/// The line that says in assembly which line of a source the next one is.
+fn marker(map: &diag::SourceMap, loc: diag::Loc) -> String {
+    let name = map.files[loc.file as usize].name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("# {} \"{name}\"\n", loc.line)
 }
 
 /// Preprocesses a C file: the first half of [`compile_unit`].
@@ -1247,7 +1314,8 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     let info = debug::of_unit(&unit, &map, &module, lines);
     let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
     visibility.sort();
-    Ok((Compiled { module, variadic, visibility, frames, fast_contract }, info))
+    let assembly = unit.assembly.iter().map(|(text, loc)| marker(&map, *loc) + text + "\n").collect();
+    Ok((Compiled { module, variadic, visibility, frames, fast_contract, assembly }, info))
 }
 
 /// The last step of [`compile_unit`]: the roundings of the C library in

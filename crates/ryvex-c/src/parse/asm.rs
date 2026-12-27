@@ -92,8 +92,9 @@ impl Parser {
         }
     }
 
-    /// The assembly of the file scope. It has no code in RYVEX: only what
-    /// says something of symbols, or nothing of the program, is read:
+    /// The assembly of the file scope. The assembler reads it where the
+    /// caller has one ([`crate::Options::file_assembly`]). Without it, only
+    /// what says something of symbols, or nothing of the program, is read:
     ///
     /// - `.symver name, other@VERSION` of ELF, for a symbol of another module;
     /// - `.ident "text"`, a comment of the object, which RYVEX leaves out as
@@ -107,6 +108,9 @@ impl Parser {
         let text = self.asm_string()?;
         self.expect(")")?;
         self.expect(";")?;
+        if self.dialect.file_assembly {
+            self.symbols.assembly.push((text.clone(), loc));
+        }
         // A `;` in the text of an `.ident` ends no statement; nor is it one
         // of the names of `.symver`.
         for line in text.split('\n').map(str::trim) {
@@ -118,6 +122,10 @@ impl Parser {
             }
             for statement in line.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                 let Some((name, version)) = self.symver(statement) else {
+                    if self.dialect.file_assembly {
+                        self.symbols.assembled = true;
+                        return Ok(());
+                    }
                     return err(loc, format!("top-level asm is not supported there: '{statement}'"));
                 };
                 self.symbols.versions.push((name.into(), version.into(), loc));

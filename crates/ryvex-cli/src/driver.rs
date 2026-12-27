@@ -24,9 +24,8 @@
 //! without it. `-fgnuc-version=0` leaves it out: the headers of the C
 //! library and of projects then keep to the path of standard C they have
 //! for the other compilers. What GNU C has and RYVEX lacks (nested
-//! functions, `__builtin_va_arg_pack`, `ifunc`, code in assembly at file
-//! scope...) is refused, by its name. For Windows it is only defined with
-//! MinGW-w64: the Microsoft compiler does not. The checks of an autoconf
+//! functions, `__builtin_va_arg_pack`, `ifunc`...) is refused, by its
+//! name. For Windows it is only defined with MinGW-w64: the Microsoft compiler does not. The checks of an autoconf
 //! `configure` see a compiler of GNU C; CMake does not identify RYVEX
 //! ([`gnuc_of`]): its checks and try-compile work, but it has no compile
 //! features (`C_STANDARD` passes no option, `target_compile_features` is
@@ -257,16 +256,26 @@ Any other option is refused with its name.
 
 Inline assembly (asm, asm goto) is encoded by the assembler of RYVEX on x86-64,
 i686 and AArch64. Refused: the instructions it does not know, the registers of
-x87, MMX and AVX-512, .section and the like, asm outside of the functions (but
-.symver and .ident); on the other architectures, any statement but an empty
-one, a barrier.";
+x87, MMX and AVX-512, .section and the like; on the other architectures, any
+statement but an empty one, a barrier.
+Files in the syntax of GNU as (FILE.s, FILE.S which the preprocessor reads,
+-x assembler, -x assembler-with-cpp) and asm outside of the functions are
+assembled by RYVEX too, for the ELF targets of these three architectures.
+-Wa, takes -I, --defsym, --noexecstack and the options that change nothing
+there. An instruction, a directive or an option it does not know is refused by
+its name. On the other targets only .symver and .ident are read there.";
 
-/// A C translation unit to compile.
+/// A C translation unit to compile, or a file of assembly.
 #[derive(Clone, Debug)]
 pub enum Source {
     File(PathBuf),
     /// `-`: the text read on the standard input.
     Stdin(String),
+    /// Assembly: `FILE.S`, which the preprocessor reads first, or `FILE.s`.
+    Assembly {
+        text: Box<Source>,
+        preprocessed: bool,
+    },
 }
 
 impl Source {
@@ -275,6 +284,7 @@ impl Source {
         match self {
             Source::File(p) => p.display().to_string(),
             Source::Stdin(_) => "<stdin>".into(),
+            Source::Assembly { text, .. } => text.name(),
         }
     }
 
@@ -284,6 +294,7 @@ impl Source {
         match self {
             Source::File(p) => p.file_stem().and_then(|s| s.to_str()).unwrap_or("a").to_string(),
             Source::Stdin(_) => "-".into(),
+            Source::Assembly { text, .. } => text.stem(),
         }
     }
 }
@@ -398,6 +409,8 @@ pub struct Line {
     pub mingw: bool,
     /// `--mingw ROOT`: the root of the toolchain of MinGW-w64.
     pub mingw_root: Option<PathBuf>,
+    /// `-Wa,...`: what the assembler is told.
+    pub assembler: ryvex_asm::file::Options,
 }
 
 /// What a link makes.
@@ -827,11 +840,14 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
         mingw: false,
         mingw_root: None,
+        assembler: ryvex_asm::file::Options::default(),
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
     let mut language: Option<String> = None;
     let mut stdin_read = false;
+    // `-Wa,...`, read at the end: they depend on the target.
+    let mut assembler_words: Vec<String> = vec![];
     // The standard of `-std=`, applied at the end (the last one counts).
     let mut standard: Option<String> = None;
     let mut freestanding = false;
@@ -952,7 +968,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let mut text = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
                     .map_err(|e| format!("cannot read the standard input: {e}"))?;
-                line.inputs.push(Input::C(Source::Stdin(text)));
+                line.inputs.push(Input::C(in_language(Source::Stdin(text), language.as_deref())));
             }
             _ if a.starts_with("--target=") => {
                 let name = &a["--target=".len()..];
@@ -1001,11 +1017,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     }
                 }
             }
-            _ if a.starts_with("-Wa,") => {
-                if a[4..].split(',').any(|p| p != "--noexecstack") {
-                    return Err(format!("{a}: RYVEX has no assembler to pass options to"));
-                }
-            }
+            _ if a.starts_with("-Wa,") => assembler_words.extend(a[4..].split(',').map(str::to_string)),
+            "-Xassembler" => assembler_words.push(value(&mut args, "-Xassembler", "")?),
             // What clang makes an error since C99 but where these ask for
             // a warning, or for none.
             "-Wno-implicit-function-declaration" | "-Wno-error=implicit-function-declaration" => {
@@ -1023,12 +1036,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-x") => {
                 let lang = value(&mut args, "-x", &a[2..])?;
                 language = match lang.as_str() {
-                    "c" => Some(lang),
+                    "c" | "assembler" | "assembler-with-cpp" => Some(lang),
                     "none" => None,
                     "c-header" => return Err("-x c-header: RYVEX makes no precompiled headers".into()),
-                    "assembler" | "assembler-with-cpp" => {
-                        return Err(format!("-x {lang}: RYVEX has no assembler"));
-                    }
                     _ => return Err(format!("-x {lang}: ryvex cc compiles C only")),
                 };
             }
@@ -1191,11 +1201,13 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ => line.inputs.push(input(a, language.as_deref())?),
         }
     }
+    line.assembler = assembler_options(assembler_words, line.opts.arch)?;
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     let target = line.opts.target();
+    line.opts.file_assembly = crate::cc::machine(target).is_some();
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
     if target.arch == Arch::Armv7 {
@@ -1345,15 +1357,72 @@ fn arm_profile(
     profile.checked()
 }
 
-/// A file of the command line: C, or for the linker.
+/// A text read as `-x` says: C, or assembly.
+fn in_language(source: Source, language: Option<&str>) -> Source {
+    match language {
+        Some("assembler") => Source::Assembly { text: Box::new(source), preprocessed: false },
+        Some("assembler-with-cpp") => Source::Assembly { text: Box::new(source), preprocessed: true },
+        _ => source,
+    }
+}
+
+/// The options of GNU as (`-Wa,...`, `-Xassembler`): those that ask for what
+/// the assembler of RYVEX does are read, the others refused by their name.
+fn assembler_options(words: Vec<String>, arch: Arch) -> Result<ryvex_asm::file::Options, String> {
+    let mut to = ryvex_asm::file::Options::default();
+    let mut words = words.into_iter();
+    while let Some(w) = words.next() {
+        let mut next = |what: &str| words.next().ok_or(format!("-Wa,{what} needs a value"));
+        match w.as_str() {
+            "--noexecstack" => to.noexecstack = true,
+            "-I" => to.include.push(next("-I")?.into()),
+            "--defsym" => {
+                let def = next("--defsym")?;
+                let read = def.split_once('=').and_then(|(name, n)| {
+                    let hex = n.strip_prefix("0x").map(|h| i64::from_str_radix(h, 16));
+                    Some((name.to_string(), hex.unwrap_or_else(|| n.parse()).ok()?))
+                });
+                to.symbols.push(read.ok_or(format!("-Wa,--defsym,{def}: NAME=NUMBER is wanted"))?);
+            }
+            "--64" if arch == Arch::X86_64 => {}
+            "--32" if arch == Arch::I686 => {}
+            // What it does already, or that changes messages alone; the
+            // instructions of every processor are read; no line of the
+            // source is told to a debugger.
+            ""
+            | "--fatal-warnings"
+            | "--warn"
+            | "--no-warn"
+            | "-W"
+            | "--divide"
+            | "-mrelax-relocations=yes"
+            | "-mx86-used-note=no"
+            | "--generate-missing-build-notes=no"
+            | "--nocompress-debug-sections"
+            | "-g"
+            | "--gen-debug"
+            | "-g0" => {}
+            _ if w.starts_with("--gdwarf-") || w.starts_with("-gdwarf-") => {}
+            _ if w.starts_with("--compress-debug-sections") => {}
+            _ if ["-march=", "-mtune=", "-mcpu="].iter().any(|p| w.starts_with(p)) => {}
+            _ if w.starts_with("-I") => to.include.push(w[2..].into()),
+            _ => return Err(format!("-Wa,{w}: the assembler of RYVEX does not have this option")),
+        }
+    }
+    Ok(to)
+}
+
+/// A file of the command line: C, assembly, or for the linker.
 fn input(a: String, language: Option<&str>) -> Result<Input, String> {
-    if language == Some("c") {
-        return Ok(Input::C(Source::File(PathBuf::from(a))));
+    if language.is_some() {
+        return Ok(Input::C(in_language(Source::File(PathBuf::from(a)), language)));
     }
     let ext = Path::new(&a).extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
         "c" | "i" => Ok(Input::C(Source::File(PathBuf::from(a)))),
-        "s" | "S" | "sx" | "asm" => Err(format!("{a}: RYVEX has no assembler")),
+        "s" => Ok(Input::C(in_language(Source::File(PathBuf::from(a)), Some("assembler")))),
+        "S" | "sx" => Ok(Input::C(in_language(Source::File(PathBuf::from(a)), Some("assembler-with-cpp")))),
+        "asm" => Err(format!("{a}: RYVEX assembles the syntax of GNU as alone (FILE.s, FILE.S)")),
         "cc" | "cpp" | "cxx" | "c++" | "C" | "cp" | "ii" | "m" | "mm" | "M" => {
             Err(format!("{a}: ryvex cc compiles C only (C++ and Objective-C are not C)"))
         }

@@ -90,6 +90,10 @@ pub(super) struct Symbols {
     direct: HashSet<Rc<str>>,
     /// The versions of `.symver`, and where each is.
     pub versions: Vec<(Rc<str>, Rc<str>, Loc)>,
+    /// The `asm("...")` out of the functions, all of them, where the
+    /// assembler can read them, and whether it has to.
+    pub assembly: Vec<(Rc<str>, Loc)>,
+    pub assembled: bool,
     /// The aliases, in the order of their declarations: the place of the
     /// attribute, whether the declaration is `static`.
     aliases: Vec<(Rc<str>, Rc<str>, Loc, bool)>,
@@ -319,7 +323,34 @@ impl Parser {
 
     /// Keeps the versions `.symver` gives to the symbols the unit uses
     /// ([`Unit::versions`]). It says nothing of one that is not used.
+    ///
+    /// Where the assembler can read the text of these `asm("...")`, it reads
+    /// it all as soon as one says something else, or what is refused here.
     pub(super) fn finish_versions(&mut self) -> Result<()> {
+        match self.read_versions() {
+            Ok(()) if !self.symbols.assembled => return Ok(()),
+            Err(e) if !self.dialect.file_assembly => return Err(e),
+            _ => {}
+        }
+        self.unit.versions.clear();
+        self.unit.assembly = std::mem::take(&mut self.symbols.assembly);
+        // What the text names is kept as it is: the compiler does not see
+        // who uses it, nor how.
+        let texts = &self.unit.assembly;
+        let words: HashSet<&str> = texts
+            .iter()
+            .flat_map(|(t, _)| t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))))
+            .collect();
+        let functions = self.unit.functions.iter().map(|f| &f.name);
+        for name in functions.chain(self.unit.globals.iter().map(|g| &g.name)) {
+            if words.contains(&**name) {
+                self.unit.used.entry(name.clone()).or_insert(false);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_versions(&mut self) -> Result<()> {
         for (sym, version, loc) in std::mem::take(&mut self.symbols.versions) {
             let defined = self.unit.functions.iter().any(|f| f.name == sym)
                 || self.unit.globals.iter().any(|g| g.name == sym)

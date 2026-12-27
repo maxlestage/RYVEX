@@ -1637,7 +1637,9 @@ impl Preprocessor {
         for word in opts.dialect().plain_words() {
             builtin = builtin.replace(&format!("#define __{word}__ {word}\n#define __{word} {word}\n"), "");
         }
-        if let Some(version) = opts.standard.version() {
+        if opts.assembler {
+            builtin.push_str("#define __ASSEMBLER__ 1\n#undef __STDC_UTF_16__\n#undef __STDC_UTF_32__\n");
+        } else if let Some(version) = opts.standard.version() {
             builtin.push_str(&format!("#define __STDC_VERSION__ {version}\n"));
         }
         if let Some([major, minor, patch]) = opts.gnuc_version {
@@ -1888,6 +1890,8 @@ impl Preprocessor {
             "embed" => self.embed(&line, loc),
             "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
             "pragma" => self.pragma(&line[1..], loc),
+            // A comment of the assembler.
+            _ if self.syntax.assembler => Ok(()),
             _ => err(loc, format!("invalid preprocessing directive #{}", name.text)),
         }
     }
@@ -2415,13 +2419,18 @@ impl Preprocessor {
         r.map(|_| out)
     }
 
-    fn paste(&self, a: &Token, b: &Token) -> Result<Token> {
+    /// The two tokens around `##` as one. In assembly, those that make no
+    /// token stay two.
+    fn paste(&self, a: &Token, b: &Token) -> Result<Vec<Token>> {
         let text = format!("{}{}", a.text, b.text);
         let toks = tokenize(&text, a.loc.file, self.joined());
         if toks.len() != 1 {
+            if self.syntax.assembler {
+                return Ok(vec![a.clone(), b.clone()]);
+            }
             return err(a.loc, format!("pasting \"{}\" and \"{}\" does not give a valid token", a.text, b.text));
         }
-        Ok(Token { kind: toks[0].kind, text: toks[0].text.clone(), ..a.clone() })
+        Ok(vec![Token { kind: toks[0].kind, text: toks[0].text.clone(), ..a.clone() }])
     }
 
     /// The body of a function-like macro with its arguments in place.
@@ -2484,12 +2493,12 @@ impl Preprocessor {
                 if let Some(p) = param(rhs) {
                     if let Some((first, rest)) = args[p].split_first() {
                         let last = out.pop().expect("checked");
-                        out.push(self.paste(&last, first)?);
+                        out.extend(self.paste(&last, first)?);
                         out.extend(rest.iter().cloned());
                     }
                 } else {
                     let last = out.pop().expect("checked");
-                    out.push(self.paste(&last, rhs)?);
+                    out.extend(self.paste(&last, rhs)?);
                 }
                 i += 2;
                 continue;

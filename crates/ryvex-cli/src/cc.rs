@@ -2,6 +2,8 @@
 
 use crate::driver::{self, Input, Line, Source, Stage};
 use crate::incremental::{Incremental, Opening};
+use ryvex_asm::Machine;
+use ryvex_asm::object::Object;
 use ryvex_codegen::{Arch, Backend, Os, Target, ld64, pe};
 use ryvex_ir::binary::{Reader, Writer};
 use ryvex_ir::reuse;
@@ -271,10 +273,18 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // options of the linker, is linked by the system C compiler; so are
     // shared libraries and executables of position.
     // So are those of MinGW-w64, by RYVEX with its run-time.
-    let system_link = line.stage == Stage::Link
-        && (sources.len() > 1 || !link_args.is_empty() || line.output != driver::Output::Executable || line.mingw);
+    let assembly = sources.iter().any(|s| matches!(s, Source::Assembly { .. }));
+    let mut system_link = line.stage == Stage::Link
+        && (assembly
+            || sources.len() > 1
+            || !link_args.is_empty()
+            || line.output != driver::Output::Executable
+            || line.mingw);
     let model = position_model(&line, target)?;
-    if system_link && !line.mingw {
+    let can_link = || {
+        if line.mingw {
+            return Ok(());
+        }
         if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(&link, "the C files of a program are linked by the system C compiler")?;
         }
@@ -286,6 +296,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 target.name()
             ));
         }
+        Ok(())
+    };
+    if system_link {
+        can_link()?;
     }
     // -g: the objects get the lines and the variables of the sources, where
     // the backend tells where they are.
@@ -319,6 +333,28 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // The objects of the C files of a program the system links.
     let mut objects = vec![];
     for (i, source) in sources.iter().enumerate() {
+        if let Source::Assembly { text, preprocessed } = source {
+            let mut files = vec![];
+            let object = match assemble(&line, text, *preprocessed, &mut files) {
+                Ok(o) => o,
+                Err(diags) => {
+                    eprintln!("{diags}");
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            let mut rule_target = PathBuf::from(format!("{}.o", source.stem()));
+            match line.stage {
+                Stage::Link => objects.push(object),
+                Stage::Object => {
+                    let out = line.out.clone().unwrap_or(rule_target);
+                    std::fs::write(&out, object).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+                    rule_target = out;
+                }
+                _ => {}
+            }
+            write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
+            continue;
+        }
         let name = source.name();
         let build = crate::incremental::build("cc", &name, target, opts.opt);
         let opening = Opening { explain, summary: false, sweep: i == last, ..Opening::default() };
@@ -339,6 +375,18 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         for line in said {
             eprintln!("  {line}");
         }
+        // The assembly of the unit, out of its functions.
+        let part = match assemble_part(&line, &compiled.assembly, &name) {
+            Ok(part) => part,
+            Err(e) => {
+                eprintln!("{e}");
+                return Ok(ExitCode::from(1));
+            }
+        };
+        if part.is_some() && line.stage == Stage::Link && !system_link {
+            can_link()?;
+            system_link = true;
+        }
         let stem = source.stem();
         let object_name = match target.os {
             Os::Windows => format!("{stem}.obj"),
@@ -350,16 +398,21 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         } else if line.stage == Stage::Assembly {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
             let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
+            if part.is_some() && line.emit_ir {
+                return Err(format!(
+                    "{name}: -emit-ir of a unit with asm out of the functions, which is not in the IR"
+                ));
+            }
             if target.os.elf() && ryvex_codegen::listing::assembles(target.arch) && !line.emit_ir {
                 // The object `-c` writes, in assembly.
                 let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
-                let with_libc = !ryvex_c::is_freestanding(&compiled.module);
+                let with_libc = part.is_some() || !ryvex_c::is_freestanding(&compiled.module);
                 let position = ryvex_codegen::pic::Position::new(
                     unit_model(model, target, &line, with_libc),
                     compiled.hidden(line.hidden_by_default),
                 );
                 let _position = Positioned::new(for_the_system(position, target));
-                let object = object_of(&compiled, target, &incremental, debug)?;
+                let object = joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?;
                 write_assembly(&out, &name, &object, target, opts.opt)?;
             } else {
                 write_listing(&out, &name, &compiled.module, target, opts.opt)?;
@@ -371,12 +424,17 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             // Position-independent code, and the symbols hidden, for the
             // objects of Linux.
             let position = ryvex_codegen::pic::Position::new(
-                unit_model(model, target, &line, system_link || !ryvex_c::is_freestanding(&compiled.module)),
+                unit_model(
+                    model,
+                    target,
+                    &line,
+                    system_link || part.is_some() || !ryvex_c::is_freestanding(&compiled.module),
+                ),
                 compiled.hidden(line.hidden_by_default),
             );
             let _position = Positioned::new(for_the_system(position, target));
             if system_link {
-                objects.push(object_of(&compiled, target, &incremental, debug)?);
+                objects.push(joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?);
             } else {
                 let object = line.stage == Stage::Object;
                 let default = match (object, target.os) {
@@ -387,6 +445,13 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 let out = line.out.clone().unwrap_or_else(|| PathBuf::from(default));
                 if object {
                     rule_target = out.clone();
+                }
+                if part.is_some() {
+                    let bytes = joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?;
+                    std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+                    write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
+                    incremental.finish();
+                    continue;
                 }
                 let unit = Unit {
                     file: &name,
@@ -401,11 +466,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 unit.write(&out, &incremental)?;
             }
         }
-        if let Some(deps) = &line.deps {
-            let rule = driver::rule(deps, &rule_target.display().to_string(), &dependencies(&line, deps, &files));
-            let path = deps_file(deps, line.out.as_deref().filter(|_| sources.len() == 1), &stem);
-            std::fs::write(&path, rule).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
+        write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
         incremental.finish();
     }
     if system_link {
@@ -504,6 +565,97 @@ fn dependencies(line: &Line, deps: &driver::Deps, files: &[(String, PathBuf)]) -
     files.iter().filter(|(_, path)| !system.iter().any(|d| path.starts_with(d))).map(|(name, _)| name.clone()).collect()
 }
 
+/// Writes the rule of make of a file, if one is asked; `alone` when it is
+/// the only one of the command.
+fn write_rule(
+    line: &Line,
+    source: &Source,
+    target: &Path,
+    files: &[(String, PathBuf)],
+    alone: bool,
+) -> Result<(), String> {
+    let Some(deps) = &line.deps else { return Ok(()) };
+    let rule = driver::rule(deps, &target.display().to_string(), &dependencies(line, deps, files));
+    let path = deps_file(deps, line.out.as_deref().filter(|_| alone), &source.stem());
+    std::fs::write(&path, rule).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The machine whose assembly RYVEX reads, for a target.
+pub(crate) fn machine(target: Target) -> Option<Machine> {
+    Machine::of(target.arch).filter(|_| target.os.elf())
+}
+
+/// The options of a file of assembly, for the preprocessor.
+fn assembly_options(line: &Line) -> ryvex_c::Options {
+    ryvex_c::Options { assembler: true, ..line.opts.clone() }
+}
+
+/// The object of a file of assembly. Gives the files read, and what is
+/// wrong in them.
+fn assemble(
+    line: &Line,
+    source: &Source,
+    preprocessed: bool,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<Vec<u8>, String> {
+    let name = source.name();
+    let target = line.opts.target();
+    let machine = machine(target).ok_or(format!("{name}: RYVEX has no assembler for {}", target.name()))?;
+    if line.stage == Stage::Assembly {
+        return Err(format!("{name}: -S of a file that is assembly"));
+    }
+    let text = match source {
+        Source::File(p) if preprocessed => {
+            let pre = ryvex_c::preprocess_unit(p, &assembly_options(line)).map_err(|d| d.to_string())?;
+            *files = unit_files(&pre);
+            pre.assembly(true)
+        }
+        Source::Stdin(t) if preprocessed => {
+            let pre = ryvex_c::preprocess_unit_str("<stdin>", t, &assembly_options(line)).map_err(|d| d.to_string())?;
+            *files = unit_files(&pre);
+            pre.assembly(true)
+        }
+        Source::File(p) => {
+            files.push((name.clone(), p.clone()));
+            let bytes = std::fs::read(p).map_err(|e| format!("cannot read {name}: {e}"))?;
+            ryvex_asm::file::text(&bytes)
+        }
+        Source::Stdin(t) => t.clone(),
+        Source::Assembly { .. } => unreachable!("not in each other"),
+    };
+    assembled(line, machine, &text, &name, false)?.write().map_err(|e| format!("{name}: {e}"))
+}
+
+fn assembled(line: &Line, machine: Machine, text: &str, name: &str, part: bool) -> Result<Object, String> {
+    let mut options = ryvex_asm::file::Options { part, ..line.assembler.clone() };
+    options.include.extend(line.opts.include_dirs.iter().cloned());
+    ryvex_asm::file::assemble(machine, text, name, &options).map_err(|faults| {
+        let lines: Vec<String> = faults.iter().map(|f| format!("{}:{}: error: {}", f.file, f.line, f.text)).collect();
+        lines.join("\n")
+    })
+}
+
+/// The object of the `asm("...")` a C unit has out of its functions.
+fn assemble_part(line: &Line, text: &str, name: &str) -> Result<Option<Object>, String> {
+    match machine(line.opts.target()) {
+        Some(machine) if !text.is_empty() && line.stage != Stage::Syntax => {
+            assembled(line, machine, text, name, true).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The object of a C unit: its part in assembly first, as if it were written
+/// before the functions, and what the compiler made of the rest.
+fn joined(part: Option<Object>, object: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+    let Some(mut part) = part else { return Ok(object) };
+    Object::read(&object, part.machine)
+        .and_then(|rest| part.join(rest))
+        .and_then(|()| part.finish())
+        .and_then(|()| part.write())
+        .map_err(|e| format!("{name}: {e}"))
+}
+
 /// Where `-MD` writes the rule: `-MF`, else the output with `.d`, else the
 /// name of the C file with `.d`.
 fn deps_file(deps: &driver::Deps, out: Option<&Path>, stem: &str) -> PathBuf {
@@ -519,10 +671,18 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
     let only = line.deps.as_ref().is_some_and(|d| d.only);
     let mut text = String::new();
     for source in sources {
+        let (source, opts, assembly) = match source {
+            Source::Assembly { text, preprocessed: true } => (&**text, assembly_options(line), true),
+            Source::Assembly { .. } => {
+                return Err(format!("{}: the preprocessor does not read this file (FILE.S is read)", source.name()));
+            }
+            _ => (*source, line.opts.clone(), false),
+        };
         if line.dump_macros && !only {
             let defined = match source {
-                Source::File(p) => ryvex_c::macro_definitions(&source.name(), Some(p), &line.opts),
-                Source::Stdin(t) => ryvex_c::macro_definitions_of("<stdin>", None, t, &line.opts),
+                Source::File(p) => ryvex_c::macro_definitions(&source.name(), Some(p), &opts),
+                Source::Stdin(t) => ryvex_c::macro_definitions_of("<stdin>", None, t, &opts),
+                Source::Assembly { .. } => unreachable!("seen above"),
             };
             match defined {
                 Ok(d) => text.push_str(&d),
@@ -534,8 +694,9 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
             continue;
         }
         let pre = match source {
-            Source::File(p) => ryvex_c::preprocess_unit(p, &line.opts),
-            Source::Stdin(t) => ryvex_c::preprocess_unit_str("<stdin>", t, &line.opts),
+            Source::File(p) => ryvex_c::preprocess_unit(p, &opts),
+            Source::Stdin(t) => ryvex_c::preprocess_unit_str("<stdin>", t, &opts),
+            Source::Assembly { .. } => unreachable!("seen above"),
         };
         let pre = match pre {
             Ok(p) => p,
@@ -555,7 +716,7 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
             }
         }
         if !only {
-            text.push_str(&pre.text(line.markers));
+            text.push_str(&if assembly { pre.assembly(line.markers) } else { pre.text(line.markers) });
         }
     }
     let out = match (only, &line.deps) {
@@ -758,6 +919,7 @@ fn front_end(
     let pre = match source {
         Source::File(file) => ryvex_c::preprocess_unit(file, opts)?,
         Source::Stdin(text) => ryvex_c::preprocess_unit_str("<stdin>", text, opts)?,
+        Source::Assembly { .. } => unreachable!("assembled apart"),
     };
     *files = unit_files(&pre);
     if debug {
@@ -846,6 +1008,7 @@ fn encode_unit(c: &ryvex_c::Compiled) -> Vec<u8> {
         w.str(name);
         w.bool(*optimized);
     }
+    w.str(&c.assembly);
     w.bytes
 }
 
@@ -873,7 +1036,8 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
     for _ in 0..n {
         fast_contract.push((r.str().ok()?, r.bool().ok()?));
     }
-    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames, fast_contract })
+    let assembly = r.str().ok()?;
+    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames, fast_contract, assembly })
 }
 
 /// The options of the preprocessor and the files it read for a unit, by

@@ -89,11 +89,14 @@ pub struct Syntax {
     /// which have no such comment, it starts one but before a `*`, so that
     /// `a //* b */ c` divides, as there.
     pub line_comments: bool,
+    /// The text is assembly (`FILE.S`): `$` is a character apart, not one of
+    /// a name, and there is no separator of digits.
+    pub assembler: bool,
 }
 
 impl Default for Syntax {
     fn default() -> Syntax {
-        Syntax { trigraphs: false, digraphs: true, line_comments: true }
+        Syntax { trigraphs: false, digraphs: true, line_comments: true, assembler: false }
     }
 }
 
@@ -182,6 +185,8 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
     lines.push(line);
     cols.push(col);
 
+    let starts_name = |c: u8| is_ident_start(c) && !(syntax.assembler && c == b'$');
+    let in_name = |c: u8| starts_name(c) || c.is_ascii_digit();
     let mut out = vec![];
     let mut bol = true;
     let mut space = false;
@@ -232,10 +237,10 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
                 let d = src[i];
                 if matches!(d, b'e' | b'E' | b'p' | b'P') && i + 1 < n && matches!(src[i + 1], b'+' | b'-') {
                     i += 2;
-                } else if d == b'\'' && i + 1 < n && is_ident_char(src[i + 1]) {
+                } else if d == b'\'' && i + 1 < n && in_name(src[i + 1]) && !syntax.assembler {
                     // A separator of digits, as C23 has it: `1'000'000`.
                     i += 2;
-                } else if is_ident_char(d) || d == b'.' {
+                } else if in_name(d) || d == b'.' {
                     i += 1;
                 } else {
                     break;
@@ -261,11 +266,13 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
                 i = j + 1;
                 kind = if q == b'"' { Kind::Str } else { Kind::Char };
             } else {
-                i += prefix + 1;
+                // In assembly the rest of the line is one token: an
+                // apostrophe in a comment hides what is after it.
+                i = if syntax.assembler { j } else { i + prefix + 1 };
                 kind = Kind::Other;
             }
-        } else if is_ident_start(c) {
-            while i < n && is_ident_char(src[i]) {
+        } else if starts_name(c) {
+            while i < n && in_name(src[i]) {
                 i += 1;
             }
             kind = Kind::Ident;

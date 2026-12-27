@@ -348,7 +348,9 @@ fn what_is_out_of_reach_is_refused() {
         ("__attribute__((naked)) void f(void) { asm(\"ret\"); }", "naked"),
     ] {
         std::fs::write(dir.0.join("top.c"), text).unwrap();
-        let (done, said) = ryvex(&dir, &["cc", "--target", "x86_64", "-c", "top.c", "-o", "top.o"]);
+        // Where there is no assembler that reads the text.
+        let target = if text.contains("asm(\".") { "riscv64" } else { "x86_64" };
+        let (done, said) = ryvex(&dir, &["cc", "--target", target, "-c", "top.c", "-o", "top.o"]);
         assert!(!done && said.contains(why), "{text}: {said}");
     }
 }

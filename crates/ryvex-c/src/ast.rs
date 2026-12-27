@@ -652,6 +652,9 @@ pub struct Unit {
     /// The versions that `.symver` gives to symbols of other modules
     /// (`name@VERSION`), by symbol: what the object names in place of it.
     pub versions: HashMap<Rc<str>, Rc<str>>,
+    /// The `asm("...")` out of the functions that the assembler is to read,
+    /// and where each is.
+    pub assembly: Vec<(Rc<str>, Loc)>,
     /// The functions declared `__attribute__((constructor))` or
     /// `destructor`, in the order of their declarations.
     pub inits: Vec<Structor>,
