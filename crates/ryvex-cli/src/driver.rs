@@ -1695,9 +1695,12 @@ mod tests {
         assert_eq!(parse(args(&["-c", "-S", "a.c"])).unwrap().stage, Stage::Assembly);
         assert!(parse(args(&["-S", "-emit-ir", "a.c"])).unwrap().emit_ir);
         assert!(parse(args(&["-c", "-emit-ir", "a.c"])).unwrap_err().contains("-S"));
-        for refused in [&["-static-pie", "a.o"][..], &["-fsanitize=address"], &["-mavx512f"], &["x.s"], &["-std=c2y"]] {
+        for refused in [&["-static-pie", "a.o"][..], &["-fsanitize=address"], &["-mavx512f"], &["-std=c2y"]] {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
+        let l = parse(args(&["-c", "-Wa,--noexecstack,-Iinc", "x.s", "y.S", "-x", "assembler", "z"])).unwrap();
+        assert_eq!(l.sources().count(), 3);
+        assert!(parse(args(&["-c", "-Wa,--frobnicate", "x.s"])).unwrap_err().contains("-Wa,--frobnicate"));
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
         // The contraction of products: on by default, as with clang.
         let contract = |a: &[&str]| parse(args(a)).unwrap().opts.fp_contract;
