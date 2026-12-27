@@ -575,7 +575,7 @@ impl<'m> Labels<'m> {
         match k {
             InstKind::Bin { op, a, b, .. } => Self::arithmetic(op, &self.operand(f, a), &self.operand(f, b)),
             InstKind::Icmp { cond, ty, a, b } => self.compared(cond, ty, a, b, f),
-            InstKind::Cast { op, value, to } if label(&value.value) => Self::check_cast(op, to),
+            InstKind::Cast { op, value, to, .. } if label(&value.value) => Self::check_cast(op, to),
             InstKind::Load { ptr, .. } => not(label(&ptr.value), READS),
             // What is stored elsewhere than in an object of the module.
             InstKind::Store { value, ptr, .. } => {

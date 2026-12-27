@@ -18,10 +18,11 @@
 use crate::Error;
 use crate::abi::Abi;
 use crate::llvm::{Arg, Operand, Ty};
+use crate::pieces::Shape;
 use crate::translate::{Fx, Sc, err};
 use ryvex_codegen::half::{self, Helper, Native};
 use ryvex_codegen::{Arch, cpu};
-use ryvex_ir::{BinOp, CastOp, FmaOp, ICond, Inst, Type, Value};
+use ryvex_ir::{BinOp, CastOp, FmaOp, ICond, Inst, Lane, Type, Value};
 
 impl Fx<'_, '_> {
     /// Whether a type is `half`, or a vector of them.
@@ -134,6 +135,12 @@ impl Fx<'_, '_> {
     /// vector of [`crate::abi::float_pairs`] is in.
     pub(crate) fn sse_register(&mut self, elements: &[Value]) -> Value {
         let t = self.ty(elements[0]);
+        if let Some(s) = Self::low_shape(t, elements.len())
+            && self.found(s, &[elements])
+        {
+            let v = self.pack(s.vt, elements);
+            return self.low_scalar(v, Type::F64);
+        }
         if t.is_float() {
             return self.float_pair(elements);
         }
@@ -149,6 +156,10 @@ impl Fx<'_, '_> {
 
     /// The `n` elements of type `of` of such a vector.
     pub(crate) fn sse_lanes(&mut self, of: Type, n: usize, v: Value) -> Vec<Value> {
+        if let Some(s) = Self::low_shape(of, n) {
+            let v = self.low_lanes(v, Type::Vector(Lane::F64), s);
+            return self.unpack_n(v, n);
+        }
         if of.is_float() {
             return self.float_halves(v).to_vec();
         }
@@ -159,6 +170,14 @@ impl Fx<'_, '_> {
             self.resize(e, of)
         };
         (0..n).map(element).collect()
+    }
+
+    /// How such a vector is held in the low lanes of one of the IR
+    /// ([`crate::pieces`]).
+    fn low_shape(of: Type, n: usize) -> Option<Shape> {
+        let lane = [Lane::I8, Lane::I16, Lane::I32, Lane::F32].into_iter().find(|l| l.ty() == of)?;
+        let narrow = n >= 2 && n * of.bytes() as usize == 8;
+        narrow.then_some(Shape { vt: Type::Vector(lane), n, count: 1, plain: false })
     }
 
     /// The elements of a vector passed so.

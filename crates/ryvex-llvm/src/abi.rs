@@ -573,7 +573,7 @@ fn halves_as_integers(lay: &Layout, ty: &Ty) -> Option<Ty> {
 
 /// A vector type of LLVM of integers of 8 to 64 bits or of floats: the
 /// vector of the IR of its elements, and their number.
-fn vector_type(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
+pub(crate) fn vector_type(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
     let Ok(Ty::Vector(n, e)) = lay.resolve(ty) else { return None };
     let lane = match lay.resolve(e).ok()? {
         Ty::Int(8) => Lane::I8,
@@ -593,11 +593,16 @@ pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
     vector_type(lay, ty).and_then(|(vt, n)| (vt.lane()?.count() as usize == n).then_some(vt))
 }
 
+/// Whether vectors of 32 bytes are held in one of the IR ([`vector32`]).
+pub(crate) fn has_vector32(lay: &Layout) -> bool {
+    lay.abi == Abi::SysV
+}
+
 /// The vector of the IR of a vector type of LLVM of 32 bytes on x86-64
 /// (System V): `<8 x float>`, `<32 x i8>`... (computed in ymm registers with
 /// AVX, by halves without).
 pub fn vector32(lay: &Layout, ty: &Ty) -> Option<Type> {
-    if lay.abi != Abi::SysV {
+    if !has_vector32(lay) {
         return None;
     }
     vector_type(lay, ty).and_then(|(vt, n)| (2 * vt.lane()?.count() as usize == n).then(|| vt.wide()))

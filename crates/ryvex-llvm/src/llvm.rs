@@ -208,6 +208,9 @@ pub enum InstKind {
         op: String,
         value: Typed,
         to: Ty,
+        /// `trunc nuw` (`Some(false)`) or `trunc nsw` (`Some(true)`): the
+        /// number loses nothing, without or with a sign.
+        small: Option<bool>,
     },
     Select {
         cond: Typed,

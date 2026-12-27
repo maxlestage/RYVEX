@@ -1,0 +1,249 @@
+//! Vectors wider or narrower than a register (`ryvex-llvm`'s `pieces`,
+//! `keep` and `shuffles`), in hand-written LLVM IR: what the IR
+//! comes to, the bytes it reads and writes, and values run by the
+//! interpreter. Random functions are compared with clang by the tests of
+//! `ryvex-fuzz` (`lanes`).
+
+use ryvex_ir::{BinOp, Function, Inst, Type, Value, interp, vector, verify};
+use ryvex_llvm::Arch;
+
+/// The module of a text, for the processor its functions say.
+fn import(text: &str, arch: Arch) -> ryvex_ir::Module {
+    let target = ryvex_llvm::Target::new(arch, ryvex_llvm::Os::Linux);
+    let m = ryvex_llvm::import_for(text, target).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name())).module;
+    verify::module(&m).unwrap_or_else(|e| panic!("{}: {e}\n{text}", arch.name()));
+    m
+}
+
+/// The function `@f` of `text`.
+fn function(text: &str, arch: Arch) -> Function {
+    import(text, arch).functions.into_iter().find(|f| f.name == "f").expect("@f")
+}
+
+const BOTH: [Arch; 2] = [Arch::X86_64, Arch::Aarch64];
+
+/// The instructions of a function, in order.
+fn insts(f: &Function) -> impl Iterator<Item = (Value, &Inst)> {
+    f.blocks.iter().flat_map(|b| &b.insts).map(|&v| (v, f.inst(v)))
+}
+
+/// What `main` returns for each processor, before and after the optimizer:
+/// always the same. `text` writes `#0` where a function has attributes.
+fn value(text: &str) -> i64 {
+    let mut all = vec![];
+    for (arch, cpu) in
+        [(Arch::X86_64, "x86-64"), (Arch::X86_64, "x86-64-v2"), (Arch::X86_64, "x86-64-v3"), (Arch::Aarch64, "generic")]
+    {
+        let text = format!("{text}\nattributes #0 = {{ noinline \"target-cpu\"=\"{cpu}\" }}\n");
+        let m = import(&text, arch);
+        let mut opt = m.clone();
+        ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+        for m in [&m, &opt] {
+            all.push(interp::run(m, "main", &[], 10_000_000).unwrap_or_else(|e| panic!("{cpu}: {e}\n{text}")).code);
+        }
+    }
+    assert!(all.iter().all(|&x| x == all[0]), "{all:?}\n{text}");
+    all[0]
+}
+
+/// A narrow vector is read and written by one access of its bytes, no more.
+#[test]
+fn narrow_vectors_touch_their_bytes_alone() {
+    for (ty, op, bytes) in [
+        ("<2 x i8>", "add", 2u32),
+        ("<4 x i8>", "xor", 4),
+        ("<8 x i8>", "sub", 8),
+        ("<2 x i16>", "mul", 4),
+        ("<4 x i16>", "add", 8),
+        ("<2 x i32>", "mul", 8),
+        ("<2 x float>", "fmul", 8),
+    ] {
+        let text = format!(
+            "define void @f(ptr %p, ptr %q) {{\n  %x = load {ty}, ptr %p, align 1\n  \
+             %y = load {ty}, ptr %q, align 1\n  %z = {op} {ty} %x, %y\n  store {ty} %z, ptr %p, align 1\n  \
+             store {ty} splat ({}), ptr %q, align 1\n  ret void\n}}\n",
+            if ty.contains("float") { "float 1.0".into() } else { format!("{} 1", &ty[5..ty.len() - 1]) }
+        );
+        for arch in BOTH {
+            let f = function(&text, arch);
+            let sizes: Vec<(u32, i32)> = insts(&f)
+                .filter_map(|(v, i)| match *i {
+                    Inst::Load(_, at) => Some((f.ty(v).expect("a type").bytes(), at)),
+                    Inst::Store(x, _, at) => Some((f.ty(x).expect("a type").bytes(), at)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sizes, vec![(bytes, 0); 4], "{f}");
+            assert_eq!(insts(&f).filter(|(_, i)| matches!(i, Inst::VBin(..))).count(), 1, "{f}");
+        }
+    }
+}
+
+/// The lanes above a narrow vector of floats hold zeros where an operation
+/// reads them, and ones below a division.
+#[test]
+fn no_operation_on_floats_that_are_not_there() {
+    let text = "define void @f(ptr %p, ptr %q) {\n  %w = load <4 x float>, ptr %p, align 4\n  \
+                %x = shufflevector <4 x float> %w, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n  \
+                %y = load <2 x float>, ptr %q, align 4\n  %a = fadd <2 x float> %x, %y\n  \
+                %b = fdiv <2 x float> %a, %x\n  %c = fdiv <2 x float> %b, %y\n  \
+                store <2 x float> %c, ptr %p, align 4\n  ret void\n}\n";
+    let f = function(text, Arch::X86_64);
+    // The bits of the lanes 2 and 3 of a vector, when they are known.
+    fn above(f: &Function, v: Value) -> Option<[u64; 2]> {
+        let lane = f.ty(v)?.lane()?;
+        let of = |v: Value, i: usize| -> Option<u64> {
+            match (i, f.inst(v)) {
+                (_, Inst::VConst(k)) => Some(vector::lane_bits(k, lane, i as u32)),
+                (2 | 3, _) => above(f, v).map(|x| x[i - 2]),
+                _ => None,
+            }
+        };
+        match f.inst(v) {
+            Inst::VConst(_) => Some([of(v, 2)?, of(v, 3)?]),
+            Inst::VShuffle(a, b, k) => {
+                let pick = |i: usize| of(if k[i] < 4 { *a } else { *b }, k[i] as usize % 4);
+                Some([pick(2)?, pick(3)?])
+            }
+            Inst::Cast(_, x) => {
+                // The doubleword put in a vector of zeros.
+                let Inst::VInsert(z, _, 0) = f.inst(*x) else { return None };
+                matches!(f.inst(*z), Inst::VConst(k) if *k == [0; 32]).then_some([0, 0])
+            }
+            Inst::VBin(..) => Some([0, 0]),
+            _ => None,
+        }
+    }
+    let one = u64::from(1f32.to_bits());
+    let mut found = 0;
+    for (_, i) in insts(&f) {
+        if let Inst::VBin(op, a, b) = *i {
+            found += 1;
+            assert_eq!(above(&f, a), Some([0, 0]), "{f}");
+            assert_eq!(above(&f, b), Some(if op == BinOp::FDiv { [one; 2] } else { [0; 2] }), "{f}");
+        }
+    }
+    assert_eq!(found, 3, "{f}");
+}
+
+/// Wide vectors are computed by registers, from the loads to the end of the
+/// loop.
+#[test]
+fn wide_vectors_are_not_taken_apart() {
+    let text = "declare i32 @llvm.vector.reduce.add.v16i32(<16 x i32>)
+define i32 @f(ptr %p, ptr %o, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %s = phi <16 x i32> [ zeroinitializer, %entry ], [ %t, %loop ]
+  %at = getelementptr i8, ptr %p, i64 %i
+  %b = load <16 x i8>, ptr %at, align 1
+  %w = zext <16 x i8> %b to <16 x i32>
+  %x = shl <16 x i32> %w, splat (i32 3)
+  %c = icmp slt <16 x i32> %x, splat (i32 900)
+  %y = select <16 x i1> %c, <16 x i32> %x, <16 x i32> splat (i32 900)
+  %z = trunc <16 x i32> %y to <16 x i8>
+  store <16 x i8> %z, ptr %o, align 1
+  %m = icmp eq <16 x i8> %b, splat (i8 7)
+  %e = zext <16 x i1> %m to <16 x i32>
+  %u = add <16 x i32> %s, %e
+  %t = add <16 x i32> %u, %y
+  %j = add i64 %i, 16
+  %k = icmp ult i64 %j, %n
+  br i1 %k, label %loop, label %end
+end:
+  %r = call i32 @llvm.vector.reduce.add.v16i32(<16 x i32> %t)
+  ret i32 %r
+}
+";
+    for arch in BOTH {
+        let f = function(text, arch);
+        let count = |of: &dyn Fn(&Inst) -> bool| insts(&f).filter(|(_, i)| of(i)).count();
+        assert_eq!(count(&|i| matches!(i, Inst::VExtract(..))), 1, "{f}");
+        assert_eq!(count(&|i| matches!(i, Inst::VInsert(..))), 0, "{f}");
+        // The index, and two registers of 32 bytes or four of 16.
+        let pieces = if arch == Arch::X86_64 { 2 } else { 4 };
+        assert_eq!(count(&|i| matches!(i, Inst::Phi(_))), 1 + pieces, "{f}");
+    }
+}
+
+/// What the processor has no instruction for is computed on elements read
+/// as such, and a loop does not hold it as vectors.
+#[test]
+fn what_is_taken_apart_is_so_from_the_start() {
+    let text = "define void @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %s = phi <8 x i16> [ zeroinitializer, %entry ], [ zeroinitializer, %loop ]
+  %a = phi <4 x i8> [ zeroinitializer, %entry ], [ %d, %loop ]
+  %at = getelementptr i8, ptr %p, i64 %i
+  %b = load <4 x i8>, ptr %at, align 1
+  %c = add <4 x i8> %b, %a
+  %d = sdiv <4 x i8> %c, splat (i8 3)
+  store <4 x i8> %d, ptr %at, align 1
+  %j = add i64 %i, 4
+  %k = icmp ult i64 %j, %n
+  br i1 %k, label %loop, label %end
+end:
+  ret void
+}
+";
+    for arch in BOTH {
+        let f = function(text, arch);
+        let vectors = insts(&f).filter(|(v, i)| f.ty(*v).is_some_and(Type::is_vector) && !matches!(i, Inst::Phi(_)));
+        assert!(vectors.map(|(_, i)| i).all(|i| matches!(i, Inst::VConst(_))), "{f}");
+        assert_eq!(insts(&f).filter(|(_, i)| matches!(i, Inst::Phi(_))).count(), 6, "{f}");
+    }
+}
+
+/// Values at the ends of the types through the conversions, the shuffles
+/// and the reductions.
+#[test]
+fn values_through_pieces() {
+    // A function of two vectors, called so that nothing is known of them.
+    let run = |ty: &str, body: &str, x: &str, y: &str| {
+        let declared = "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)\n\
+                        declare i8 @llvm.vector.reduce.umax.v8i8(<8 x i8>)\n\
+                        declare i16 @llvm.vector.reduce.smin.v16i16(<16 x i16>)\n\
+                        declare i32 @llvm.vector.reduce.xor.v8i32(<8 x i32>)\n";
+        value(&format!(
+            "{declared}define internal i32 @t(ptr %p, ptr %q) #0 {{\n  %x = load {ty}, ptr %p, align 1\n  \
+             %y = load {ty}, ptr %q, align 1\n{body}}}\n@a = global {ty} {x}\n@b = global {ty} {y}\n\
+             define i32 @main() #0 {{\n  %r = call i32 @t(ptr @a, ptr @b)\n  ret i32 %r\n}}"
+        ))
+    };
+    let (x, y) = ("<i8 -1, i8 127, i8 -128, i8 3>", "<i8 1, i8 2, i8 3, i8 4>");
+    let sum = |op: &str| {
+        format!(
+            "  %w = {op} <4 x i8> %x to <4 x i32>\n  %r = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %w)\n  ret i32 %r\n"
+        )
+    };
+    assert_eq!(run("<4 x i8>", &sum("sext"), x, y), 1);
+    assert_eq!(run("<4 x i8>", &sum("zext"), x, y), 255 + 127 + 128 + 3);
+    // The end of one and the start of the other, as an integer.
+    let joined = "  %s = shufflevector <4 x i8> %x, <4 x i8> %y, <4 x i32> <i32 3, i32 4, i32 5, i32 6>\n  \
+                  %r = bitcast <4 x i8> %s to i32\n  ret i32 %r\n";
+    assert_eq!(run("<4 x i8>", joined, x, y), 0x0302_0103);
+    let most = "  %z = xor <8 x i8> %x, %y\n  %r = call i8 @llvm.vector.reduce.umax.v8i8(<8 x i8> %z)\n  \
+                %e = zext i8 %r to i32\n  ret i32 %e\n";
+    let (a, b) = ("<i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 -2, i8 8>", "zeroinitializer");
+    assert_eq!(run("<8 x i8>", most, a, b), 254);
+    // Numbers that a truncation cuts, and those it is told it does not.
+    let wide = "<i32 65535, i32 -32768, i32 40000, i32 -1, i32 7, i32 65536, i32 32768, i32 -40000>";
+    let cut = "  %t = trunc <8 x i32> %x to <8 x i16>\n  %w = sext <8 x i16> %t to <8 x i32>\n  \
+               %u = add <8 x i32> %w, %y\n  %r = call i32 @llvm.vector.reduce.xor.v8i32(<8 x i32> %u)\n  ret i32 %r\n";
+    let want = [65535i64, -32768, 40000, -1, 7, 65536, 32768, -40000].iter().fold(0, |r, &x| r ^ i64::from(x as i16));
+    assert_eq!(run("<8 x i32>", cut, wide, "zeroinitializer"), want);
+    let kept = "  %m = and <8 x i32> %x, splat (i32 65535)\n  %t = trunc nuw <8 x i32> %m to <8 x i16>\n  \
+                %w = zext <8 x i16> %t to <8 x i32>\n  \
+                %r = call i32 @llvm.vector.reduce.xor.v8i32(<8 x i32> %w)\n  ret i32 %r\n";
+    let want = [65535i64, -32768, 40000, -1, 7, 65536, 32768, -40000].iter().fold(0, |r, &x| r ^ (x & 0xffff));
+    assert_eq!(run("<8 x i32>", kept, wide, "zeroinitializer"), want);
+    let least = "  %a = ashr <16 x i16> %x, splat (i16 1)\n  \
+                 %r = call i16 @llvm.vector.reduce.smin.v16i16(<16 x i16> %a)\n  %e = sext i16 %r to i32\n  ret i32 %e\n";
+    let list: Vec<String> = (0..16).map(|i| format!("i16 {}", if i == 11 { -30001 } else { 1000 - i })).collect();
+    assert_eq!(run("<16 x i16>", least, &format!("<{}>", list.join(", ")), "zeroinitializer"), -15001);
+}

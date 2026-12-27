@@ -224,10 +224,15 @@ impl Asm {
 
     /// The lanes of two vectors of 16 bytes of type `ty` in lanes of half
     /// the width, those of `a` first, each brought to the nearest number the
-    /// width has: `packssdw` or `packsswb` of x86-64. Lanes of zeros or of
-    /// ones stay so.
-    pub fn packed(ty: Type, a: Value, b: Value, vex: bool) -> Asm {
-        let (word, to) = if ty.lane() == Some(Lane::I32) { ("packssdw", Lane::I16) } else { ("packsswb", Lane::I8) };
+    /// width has: `packssdw` or `packsswb` of x86-64, or for lanes of 2
+    /// bytes `packuswb`, to numbers without sign (`unsigned`). Lanes of
+    /// zeros or of ones stay so by the first two.
+    pub fn packed(ty: Type, a: Value, b: Value, unsigned: bool, vex: bool) -> Asm {
+        let (word, to) = match (ty.lane(), unsigned) {
+            (Some(Lane::I32), _) => ("packssdw", Lane::I16),
+            (_, true) => ("packuswb", Lane::I8),
+            _ => ("packsswb", Lane::I8),
+        };
         let vector = || AsmPlace::Class(AsmClass::Vector);
         let out = AsmOperand::Out { ty: Type::Vector(to), place: vector(), early: false };
         let b = AsmOperand::In { value: b, place: vector() };
@@ -310,12 +315,18 @@ impl Asm {
                 Some([(0..t.bytes() / l.bytes()).fold(0, |r, i| r | (set(i) as u128) << i), 0])
             }
             (
-                "packssdw %2, %0" | "packssdw %2, %1, %0" | "packsswb %2, %0" | "packsswb %2, %1, %0",
+                "packssdw %2, %0"
+                | "packssdw %2, %1, %0"
+                | "packsswb %2, %0"
+                | "packsswb %2, %1, %0"
+                | "packuswb %2, %0"
+                | "packuswb %2, %1, %0",
                 &[(ta, a), (tb, b)],
             ) if !ta.is_wide() && !tb.is_wide() => {
                 let (l, to) = if text.starts_with("packssdw") { (Lane::I32, Lane::I16) } else { (Lane::I16, Lane::I8) };
                 let most = (1i64 << (to.bits() - 1)) - 1;
-                let one = |x: vector::Bits, i: u32| l.ty().sext(vector::lane(x, l, i)).clamp(-most - 1, most) as u64;
+                let (least, most) = if text.starts_with("packus") { (0, 2 * most + 1) } else { (-most - 1, most) };
+                let one = |x: vector::Bits, i: u32| l.ty().sext(vector::lane(x, l, i)).clamp(least, most) as u64;
                 let n = l.count();
                 Some(vector::from_lanes(to, (0..2 * n).map(|i| if i < n { one(a, i) } else { one(b, i - n) })))
             }

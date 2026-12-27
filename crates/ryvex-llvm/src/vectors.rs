@@ -11,12 +11,16 @@
 //! above a vector of 8 bytes hold anything: no element is read from them,
 //! and its loads and stores take its 8 bytes alone. On x86-64 (System V),
 //! those of 32 bytes (`<8 x float>`, `<8 x i32>`...) too, as the vectors of
-//! 32 bytes of the IR, in ymm registers with AVX.
+//! 32 bytes of the IR, in ymm registers with AVX. Those of other sizes, by
+//! pieces: see [`crate::pieces`].
 
-use crate::Error;
 use crate::abi::Neon;
 use crate::llvm::Ty;
+use crate::pieces::{Form, Shape};
+use crate::shuffles::Pick;
 use crate::translate::Fx;
+use ryvex_codegen::Arch;
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_ir::{BinOp, CastOp, FmaOp, Inst, Lane, Type, UnOp, Value};
 
 impl Fx<'_, '_> {
@@ -44,6 +48,19 @@ impl Fx<'_, '_> {
         if let Some(v) = self.extracted(vt, elems) {
             return v;
         }
+        if vt.is_wide() && !self.constants(elems) {
+            // By halves, when one is not of scalars.
+            let half = vt.half();
+            let (lo, hi) = elems.split_at(elems.len() / 2);
+            let halves = 2 * lo.len() == vt.lanes() as usize;
+            if halves && [lo, hi].iter().any(|e| !matches!(self.form(half, e), Form::Scalars | Form::Constant)) {
+                let (lo, hi) = (self.pack(half, lo), self.pack(half, hi));
+                return self.push(Inst::VConcat(lo, hi), Some(vt));
+            }
+        }
+        if !vt.is_wide() && self.has_masks() {
+            return self.gathered(vt, elems);
+        }
         let bits: Option<Vec<u64>> = elems.iter().map(|&e| self.constant_bits(e)).collect();
         if let Some(bits) = bits {
             return self.push(ryvex_ir::vector::constant(lane, bits), Some(vt));
@@ -55,6 +72,13 @@ impl Fx<'_, '_> {
             }
         }
         v
+    }
+
+    /// [`Fx::pack`] for an operation on floats: zeros in the lanes above a
+    /// narrow vector (see [`crate::pieces`]).
+    pub(crate) fn pack_clean(&mut self, vt: Type, elems: &[Value]) -> Value {
+        let v = self.pack(vt, elems);
+        self.cleaned(v, elems.len())
     }
 
     /// The lanes from `k` on of the vector the elements are taken from, in
@@ -209,11 +233,14 @@ impl Fx<'_, '_> {
         if vt == both { v } else { self.cast(CastOp::Bitcast, v, vt) }
     }
 
-    /// An operation of LLVM on vectors of 16 bytes, whole: `None` for the
-    /// others (made element by element).
+    /// An operation of LLVM on vectors held whole: `None` for the others
+    /// (made element by element).
     pub fn vector_bin(&mut self, op: &str, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
-        let lane = vt.lane()?;
+        let s = self.shape(ty)?;
+        let lane = s.vt.lane()?;
+        if !s.plain && !self.cheap(op, lane) || !self.fits(s, &[a, b]) {
+            return None;
+        }
         let ir = match (op, lane.is_float()) {
             ("add", false) => BinOp::Add,
             ("sub", false) => BinOp::Sub,
@@ -230,7 +257,17 @@ impl Fx<'_, '_> {
             ("fdiv", true) => BinOp::FDiv,
             _ => return None,
         };
-        let x = self.pack(vt, a);
+        let mut out = vec![];
+        for r in s.pieces() {
+            out.extend(self.piece_bin(ir, s, &a[r.clone()], &b[r])?);
+        }
+        Some(out)
+    }
+
+    fn piece_bin(&mut self, ir: BinOp, s: Shape, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
+        let (vt, n) = (s.vt, s.n);
+        let lane = vt.lane()?;
+        let x = self.pack_clean(vt, a);
         if matches!(ir, BinOp::Add | BinOp::Sub) {
             // 1 added where a mask is ones: the mask, -1, taken away.
             let y = self.pack(vt, b);
@@ -258,68 +295,136 @@ impl Fx<'_, '_> {
             let count = self.resize(count, Type::I32);
             self.push(Inst::VBin(ir, x, count), Some(vt))
         } else {
-            let y = self.pack(vt, b);
+            let y = if ir == BinOp::FDiv {
+                let y = self.pack(vt, b);
+                self.divisor(y, n)
+            } else {
+                self.pack_clean(vt, b)
+            };
             self.push(Inst::VBin(ir, x, y), Some(vt))
         };
+        self.stays_clean(r, n);
         Some(self.unpack_n(r, n))
     }
 
     /// `llvm.fma` and `llvm.fmuladd` of vectors of floats, lane by lane.
     pub fn vector_fma(&mut self, op: FmaOp, ty: &Ty, a: &[Value], b: &[Value], c: &[Value]) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
-        if !vt.lane()?.is_float() {
+        let s = self.shape(ty)?;
+        let slow = op == FmaOp::Fused && self.cx.arch == Arch::X86_64 && !cpu::current().has(Features::FMA);
+        if !s.vt.lane()?.is_float() || !s.plain && slow || !self.fits(s, &[a, b, c]) {
             return None;
         }
-        let [x, y, z] = [a, b, c].map(|e| self.pack(vt, e));
-        let r = self.push(Inst::Fma(op, x, y, z), Some(vt));
-        Some(self.unpack_n(r, n))
+        let mut out = vec![];
+        for r in s.pieces() {
+            let [x, y, z] = [a, b, c].map(|e| self.pack_clean(s.vt, &e[r.clone()]));
+            let r = self.push(Inst::Fma(op, x, y, z), Some(s.vt));
+            self.stays_clean(r, s.n);
+            out.extend(self.unpack_n(r, s.n));
+        }
+        Some(out)
     }
 
     /// `fneg` of a vector of floats: the sign bits flipped.
     pub fn vector_fneg(&mut self, ty: &Ty, a: &[Value]) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
+        let s = self.shape(ty).filter(|&s| self.fits(s, &[a]))?;
+        let vt = s.vt;
         let lane = vt.lane()?;
         let it = vt.with_lane(lane.int());
         let sign = 1u64 << (lane.bits() - 1);
-        let x = self.pack(vt, a);
-        let mask = self.push(ryvex_ir::vector::constant(lane.int(), (0..vt.lanes()).map(|_| sign)), Some(it));
-        let bits = self.push(Inst::Cast(CastOp::Bitcast, x), Some(it));
-        let flipped = self.push(Inst::VBin(BinOp::Xor, bits, mask), Some(it));
-        let r = self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vt));
-        Some(self.unpack_n(r, n))
+        // Zeros above a narrow vector stay so.
+        let above = if s.plain { vt.lanes() as usize } else { s.n };
+        let mut out = vec![];
+        for r in s.pieces() {
+            let x = self.pack_clean(vt, &a[r]);
+            let mask = self.push(ryvex_ir::vector::constant(lane.int(), (0..above).map(|_| sign)), Some(it));
+            let bits = self.push(Inst::Cast(CastOp::Bitcast, x), Some(it));
+            let flipped = self.push(Inst::VBin(BinOp::Xor, bits, mask), Some(it));
+            let r = self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vt));
+            self.stays_clean(r, s.n);
+            out.extend(self.unpack_n(r, s.n));
+        }
+        Some(out)
     }
 
     /// A rounding of a vector of floats (`llvm.floor`...), lane by lane.
     pub fn vector_unary(&mut self, op: UnOp, ty: &Ty, a: &[Value]) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
-        if !vt.lane()?.is_float() {
+        let s = self.shape(ty)?;
+        // SSE4.1 has the instruction, but for halves away from zero.
+        let slow = self.cx.arch == Arch::X86_64 && (op == UnOp::FRound || !cpu::current().has(Features::SSE4_1));
+        if !s.vt.lane()?.is_float() || !s.plain && slow || !self.fits(s, &[a]) {
             return None;
         }
-        let x = self.pack(vt, a);
-        let r = self.push(Inst::Unary(op, x), Some(vt));
-        Some(self.unpack_n(r, n))
+        let mut out = vec![];
+        for r in s.pieces() {
+            let x = self.pack_clean(s.vt, &a[r]);
+            let r = self.push(Inst::Unary(op, x), Some(s.vt));
+            self.stays_clean(r, s.n);
+            out.extend(self.unpack_n(r, s.n));
+        }
+        Some(out)
     }
 
-    /// A conversion between vectors of 16 bytes, of 32, or of 8: `bitcast`, and
-    /// between integers and floats of the same width.
+    /// A conversion between vectors held whole: `bitcast`, and between
+    /// integers and floats of the same width, or `float`s and integers of
+    /// less.
     pub fn vector_convert(&mut self, op: &str, from: &Ty, v: &[Value], to: &Ty) -> Option<Vec<Value>> {
-        let ((ft, nf), (tt, nt)) = (self.vector_lanes(from)?, self.vector_lanes(to)?);
-        let (fl, tl) = (ft.lane()?, tt.lane()?);
-        // Both of the same size.
-        if nf * fl.bytes() as usize != nt * tl.bytes() as usize {
+        let (s, t) = (self.shape(from)?, self.shape(to)?);
+        let (fl, tl) = (s.vt.lane()?, t.vt.lane()?);
+        if !self.fits(s, &[v]) {
             return None;
         }
-        let cast = match op {
-            "bitcast" => CastOp::Bitcast,
-            "sitofp" if !fl.is_float() && tl.is_float() && fl.bytes() == tl.bytes() => CastOp::SIToF,
-            "uitofp" if !fl.is_float() && tl.is_float() && fl.bytes() == tl.bytes() => CastOp::UIToF,
-            "fptosi" if fl.is_float() && !tl.is_float() && fl.bytes() == tl.bytes() => CastOp::FToSI,
-            "fptoui" if fl.is_float() && !tl.is_float() && fl.bytes() == tl.bytes() => CastOp::FToUI,
+        let small = |l: Lane| matches!(l, Lane::I8 | Lane::I16);
+        if self.has_masks() && self.found(s, &[v]) {
+            // Through integers of 32 bits, which hold them all.
+            let words = |ty: &Ty| match ty {
+                Ty::Vector(n, _) => Some(Ty::Vector(*n, Box::new(Ty::Int(32)))),
+                _ => None,
+            };
+            match op {
+                "sitofp" | "uitofp" if small(fl) && tl == Lane::F32 => {
+                    let words = words(self.lay().resolve(to).ok()?)?;
+                    let wide =
+                        self.vector_resize(if op == "sitofp" { "sext" } else { "zext" }, from, v, &words, None)?;
+                    return self.vector_convert("sitofp", &words, &wide, to);
+                }
+                "fptosi" | "fptoui" if fl == Lane::F32 && small(tl) => {
+                    let words = words(self.lay().resolve(from).ok()?)?;
+                    let wide = self.vector_convert("fptosi", from, v, &words)?;
+                    // One the type does not hold is no value of LLVM.
+                    return self.vector_resize("trunc", &words, &wide, to, Some(op == "fptosi"));
+                }
+                _ => {}
+            }
+        }
+        // Pieces of the same size.
+        if s.n * fl.bytes() as usize != t.n * tl.bytes() as usize || s.count != t.count {
+            return None;
+        }
+        let (ints, same) = ((fl.is_float(), tl.is_float()), fl.bytes() == tl.bytes());
+        let cast = match (op, ints) {
+            ("bitcast", _) => CastOp::Bitcast,
+            ("sitofp", (false, true)) if same => CastOp::SIToF,
+            ("uitofp", (false, true)) if same => CastOp::UIToF,
+            ("fptosi", (true, false)) if same => CastOp::FToSI,
+            ("fptoui", (true, false)) if same => CastOp::FToUI,
             _ => return None,
         };
-        let x = self.pack(ft, v);
-        let r = if ft == tt { x } else { self.push(Inst::Cast(cast, x), Some(tt)) };
-        Some(self.unpack_n(r, nt))
+        if !(s.plain && t.plain) && !(self.converts(op, s, t) && self.found(s, &[v])) {
+            return None;
+        }
+        let mut out = vec![];
+        for r in s.pieces() {
+            let mut x = self.pack(s.vt, &v[r]);
+            if cast != CastOp::Bitcast {
+                x = self.zeros_above(x, s.n);
+            }
+            let r = if s.vt == t.vt { x } else { self.push(Inst::Cast(cast, x), Some(t.vt)) };
+            if cast != CastOp::Bitcast {
+                self.stays_clean(r, t.n);
+            }
+            out.extend(self.unpack_n(r, t.n));
+        }
+        Some(out)
     }
 
     /// `shufflevector` of two vectors into one of the same elements, each
@@ -349,31 +454,20 @@ impl Fx<'_, '_> {
             };
         }
         let (x, y) = (self.pack(vt, a), self.pack(vt, b));
+        if self.has_masks() && !vt.is_wide() {
+            // By the lanes left undefined, one there is an instruction for.
+            let mut wanted = vec![Pick::Any; lanes];
+            for (i, p) in picks.iter().enumerate().filter(|(_, p)| p.is_some_and(|p| p < 2 * n)) {
+                wanted[i] = p.map_or(Pick::Any, |_| Pick::Lane(k[i] as usize));
+            }
+            let of = |x: usize| wanted.iter().all(|&p| matches!(p, Pick::Lane(k) if k / lanes == x) || p == Pick::Any);
+            let (x, y, alone) = if of(0) { (x, x, true) } else { (x, y, x == y) };
+            if let Some(s) = self.arranged(vt.lane()?, &wanted, alone) {
+                let r = self.shuffled(x, y, s);
+                return Some(self.unpack_n(r, m));
+            }
+        }
         let r = self.push(Inst::VShuffle(x, y, k), Some(vt));
         Some(self.unpack_n(r, m))
-    }
-
-    /// A load of a vector, whole: of 8 bytes, those alone, in a `d`
-    /// register.
-    pub fn vector_load(&mut self, ty: &Ty, p: Value) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
-        let v = if n < vt.lanes() as usize {
-            let d = self.load(Type::F64, p, 0);
-            self.d_vector(vt, d)
-        } else {
-            self.load(vt, p, 0)
-        };
-        Some(self.unpack_n(v, n))
-    }
-
-    /// A store of a vector, whole: of 8 bytes, those alone.
-    pub fn vector_store(&mut self, ty: &Ty, v: &[Value], p: Value) -> Result<bool, Error> {
-        let Some((vt, n)) = self.vector_lanes(ty) else { return Ok(false) };
-        if v.len() != n {
-            return Err(Error::new(0, "a store of a value of another type"));
-        }
-        let x = if n < vt.lanes() as usize { self.d_of(vt, v) } else { self.pack(vt, v) };
-        self.store(x, p, 0);
-        Ok(true)
     }
 }

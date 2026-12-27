@@ -162,6 +162,11 @@ fn known_instructions_are_interpreted() {
     for (i, x) in [-1, 0, 32767, -5, 0, -32768, 2, 3].into_iter().enumerate() {
         assert_eq!(run(&format!("{pack}  v3:i16 = vextract v2, {i}\n  v4:i64 = sext v3\n  ret v4\n")), Ok(x));
     }
+    let vectors8 = "  v0:i16x8 = vconst [-1, 0, 255, 256, 7, -300, 128, 32767]\n";
+    let pack = format!("{vectors8}  v2:i8x16 = asm anywhere \"packuswb %2, %0\" [out i8x16 x, tied 0 v0, in x v0]\n");
+    for (i, x) in [0, 0, 255, 255, 7, 0, 128, 255, 0, 0].into_iter().enumerate() {
+        assert_eq!(run(&format!("{pack}  v3:i8 = vextract v2, {i}\n  v4:i64 = zext v3\n  ret v4\n")), Ok(x));
+    }
     // Only the lanes 0 and 3 are written, then read.
     let lanes = |load: &str| {
         format!(

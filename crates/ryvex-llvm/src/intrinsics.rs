@@ -803,6 +803,9 @@ impl Fx<'_, '_> {
                 {
                     return Ok(vec![r]);
                 }
+                if let Some(r) = self.vector_reduce(op, &vec_arg.ty, &v) {
+                    return Ok(vec![r]);
+                }
                 let (_, e) = self.lanes(&vec_arg.ty)?;
                 let sc = self.scalar(&e)?;
                 let mut acc = match start {

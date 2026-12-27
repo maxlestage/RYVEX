@@ -28,6 +28,8 @@
 
 use crate::Error;
 use crate::llvm::{Const, InstKind, Operand, Ty};
+use crate::pieces::{Form, Shape, int_of};
+use crate::shuffles::Pick;
 use crate::translate::Fx;
 use ryvex_codegen::Arch;
 use ryvex_codegen::cpu::{self, Features};
@@ -66,17 +68,17 @@ pub struct Masks {
     dear: HashSet<Value>,
 }
 
-/// How the elements of a value are found as one vector.
+/// What is put above each lane made twice as wide ([`Fx::spread`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    /// The lanes of a vector there is.
-    Whole,
-    Constant,
-    /// Scalars, that must be put in lane by lane.
-    Scalars,
+pub(crate) enum Fill {
+    /// The lane again.
+    Same,
+    Zeros,
+    /// Its sign in every bit.
+    Sign,
 }
 
-impl Fx<'_, '_> {
+impl<'m> Fx<'_, 'm> {
     /// Whether vectors of `i1` are held whole for this target.
     pub(crate) fn has_masks(&self) -> bool {
         matches!(self.cx.arch, Arch::X86_64 | Arch::Aarch64)
@@ -99,16 +101,24 @@ impl Fx<'_, '_> {
         all.then_some(m)
     }
 
-    /// The mask whose elements these are, to make a scalar of it: not one
-    /// that costs more than the elements.
-    fn held_cheap(&self, elems: &[Value]) -> Option<Mask> {
-        self.held(elems).filter(|m| !self.masks.dear.contains(&m.v))
+    /// The masks whose elements these are, one after the other, each whole.
+    fn held_in_turn(&self, elems: &[Value]) -> Option<Vec<Mask>> {
+        let mut out = vec![];
+        let mut at = 0;
+        while at < elems.len() {
+            let n = self.masks.lanes.get(&elems[at])?.0.n;
+            out.push(self.held(elems.get(at..at + n)?)?);
+            at += n;
+        }
+        Some(out)
     }
 
-    /// Says that the elements are those of a mask made before them.
-    fn hold(&mut self, m: Mask, elems: Vec<Value>) -> Vec<Value> {
-        for (i, &e) in elems.iter().enumerate() {
-            self.masks.lanes.insert(e, (m, i));
+    /// Says that the elements are those of masks made before them, one
+    /// after the other.
+    fn hold(&mut self, masks: &[Mask], elems: Vec<Value>) -> Vec<Value> {
+        let lanes = masks.iter().flat_map(|&m| (0..m.n).map(move |i| (m, i)));
+        for (&e, lane) in elems.iter().zip(lanes) {
+            self.masks.lanes.insert(e, lane);
         }
         elems
     }
@@ -117,7 +127,7 @@ impl Fx<'_, '_> {
     fn mask_elements(&mut self, m: Mask) -> Vec<Value> {
         let elems: Vec<Value> = self.in_case(|fx| (0..m.n).map(|i| fx.mask_element(m, i)).collect());
         self.masks.read.extend(&elems);
-        self.hold(m, elems)
+        self.hold(&[m], elems)
     }
 
     /// The element of a lane: ones and zeros as 1 and 0, or as 0 and 1.
@@ -128,53 +138,38 @@ impl Fx<'_, '_> {
         self.bin_k(if m.not { BinOp::Add } else { BinOp::And }, x, 1)
     }
 
-    /// Whether every element is a constant.
-    fn constants(&self, elems: &[Value]) -> bool {
-        elems.iter().all(|&e| self.constant_bits(e).is_some())
-    }
-
     /// The bits of the element all are, when they are one constant.
-    fn splatted(&self, elems: &[Value]) -> Option<u64> {
+    pub(crate) fn splatted(&self, elems: &[Value]) -> Option<u64> {
         let first = self.constant_bits(*elems.first()?)?;
         elems.iter().all(|&e| self.constant_bits(e) == Some(first)).then_some(first)
     }
 
-    fn form(&self, vt: Type, elems: &[Value]) -> Form {
-        if self.constants(elems) {
-            Form::Constant
-        } else if self.is_packed(vt, elems) {
-            Form::Whole
-        } else {
-            Form::Scalars
-        }
-    }
-
     /// The type of the mask of a vector of this type: integers as wide.
-    fn mask_type(vt: Type) -> Type {
+    pub(crate) fn mask_type(vt: Type) -> Type {
         vt.with_lane(vt.lane().expect("a vector").int())
     }
 
-    fn vbin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+    pub(crate) fn vbin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
         let t = self.ty(a);
         self.push(Inst::VBin(op, a, b), Some(t))
     }
 
-    fn vicmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
+    pub(crate) fn vicmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
         let t = self.ty(a);
         self.push(Inst::VIcmp(c, a, b), Some(t))
     }
 
     /// A vector of integers with the same bits in every lane.
-    fn vsplat(&mut self, vt: Type, bits: u64) -> Value {
+    pub(crate) fn vsplat(&mut self, vt: Type, bits: u64) -> Value {
         let lane = vt.lane().expect("a vector");
         self.push(vector::constant(lane, (0..vt.lanes()).map(|_| bits)), Some(vt))
     }
 
-    fn vbitcast(&mut self, v: Value, to: Type) -> Value {
+    pub(crate) fn vbitcast(&mut self, v: Value, to: Type) -> Value {
         if self.ty(v) == to { v } else { self.push(Inst::Cast(CastOp::Bitcast, v), Some(to)) }
     }
 
-    fn vshuffle(&mut self, a: Value, b: Value, pick: impl Fn(usize) -> usize) -> Value {
+    pub(crate) fn vshuffle(&mut self, a: Value, b: Value, pick: impl Fn(usize) -> usize) -> Value {
         let t = self.ty(a);
         let mut picks = [0u8; 32];
         for (i, p) in picks.iter_mut().enumerate().take(t.lanes() as usize) {
@@ -184,14 +179,14 @@ impl Fx<'_, '_> {
     }
 
     /// `!v`.
-    fn vnot(&mut self, v: Value) -> Value {
+    pub(crate) fn vnot(&mut self, v: Value) -> Value {
         let ones = self.vsplat(self.ty(v), u64::MAX);
         self.vbin(BinOp::Xor, v, ones)
     }
 
     /// The lanes of `a` where `mask` is ones and those of `b` where it is
     /// zeros, all of one type of integers.
-    fn choose(&mut self, mask: Value, a: Value, b: Value) -> Value {
+    pub(crate) fn choose(&mut self, mask: Value, a: Value, b: Value) -> Value {
         let is = |fx: &Self, v: Value, bits: u64| {
             let lane = fx.ty(v).lane().expect("a vector");
             matches!(fx.f.inst(v), Inst::VConst(k)
@@ -215,84 +210,149 @@ impl Fx<'_, '_> {
 
     // --- The lanes a mask has ----------------------------------------------------------
 
-    /// The mask of type `vt` of these elements, and whether it holds their
-    /// opposites: one there is, with its lanes made as wide as those of
-    /// `vt`, two halves joined, a half taken, or a constant; `None` when it
-    /// would have to be made of the elements.
+    /// The mask of type `vt` of these elements, in its first lanes, and
+    /// whether it holds their opposites: of those they are lanes of, made as
+    /// wide as those of `vt`, or a constant; `None` when it would have to be
+    /// made of scalars.
     fn mask_in(&mut self, vt: Type, elems: &[Value]) -> Option<(Value, bool)> {
-        if let Some(m) = self.held(elems) {
-            return Some((self.widened_mask(m, vt)?, m.not));
+        if let Some(m) = self.held(elems).filter(|m| self.ty(m.v) == vt) {
+            return Some((m.v, m.not));
         }
+        let lane = vt.lane()?;
         if self.constants(elems) {
-            let lane = vt.lane()?;
             let bits: Vec<u64> =
                 elems.iter().map(|&e| if self.constant_bits(e) == Some(0) { 0 } else { u64::MAX }).collect();
             return Some((self.push(vector::constant(lane, bits), Some(vt)), false));
         }
-        let (n, lanes) = (elems.len(), vt.lanes() as usize);
-        if vt.is_wide() && n == lanes {
-            let (lo, hi) = elems.split_at(n / 2);
-            let half = vt.half();
-            if ![lo, hi].iter().all(|e| self.can_mask_as(e, half)) {
+        if vt.is_wide() {
+            if elems.len() != vt.lanes() as usize {
                 return None;
             }
-            let ((lo, no), (hi, nh)) = (self.mask_in(half, lo)?, self.mask_in(half, hi)?);
-            let hi = if no == nh { hi } else { self.vnot(hi) };
-            return Some((self.push(Inst::VConcat(lo, hi), Some(vt)), no));
+            let (lo, hi) = elems.split_at(elems.len() / 2);
+            let (lo, hi) = (self.mask_in(vt.half(), lo)?, self.mask_in(vt.half(), hi)?);
+            let ((lo, not), hi) = (lo, self.alike(hi, lo.1));
+            return Some((self.push(Inst::VConcat(lo, hi), Some(vt)), not));
         }
-        let &(m, at) = self.masks.lanes.get(elems.first()?)?;
-        let places: Vec<usize> =
-            elems.iter().map_while(|e| self.masks.lanes.get(e).filter(|l| l.0 == m).map(|l| l.1)).collect();
-        if places.len() != n {
+        let places: Option<Vec<(Mask, usize)>> = elems.iter().map(|e| self.masks.lanes.get(e).copied()).collect();
+        let places = places?;
+        let bytes = |fx: &Self, m: Mask| fx.ty(m.v).lane().map_or(0, Lane::bytes);
+        let w = bytes(self, places[0].0);
+        if places.iter().any(|&(m, _)| bytes(self, m) > lane.bytes()) {
+            // Those of lanes twice as wide, packed.
+            let wide = Type::Vector([Lane::I16, Lane::I32, Lane::I64][lane.bytes().trailing_zeros() as usize]);
+            let mut parts = elems.chunks(wide.lanes() as usize);
+            let (lo, not) = self.mask_in(wide, parts.next()?)?;
+            let hi = match parts.next() {
+                Some(hi) => {
+                    let hi = self.mask_in(wide, hi)?;
+                    self.alike(hi, not)
+                }
+                None => lo,
+            };
+            return Some((self.narrowed(lo, hi, vt), not));
+        }
+        if places.iter().any(|&(m, _)| bytes(self, m) != w) {
             return None;
         }
-        let from = self.ty(m.v);
-        // A half of a mask of 32 bytes.
-        if from.is_wide() && m.n == 2 * n && at % n == 0 && places.iter().enumerate().all(|(i, &k)| k == at + i) {
-            let v = self.push(Inst::VHalf(m.v, (at / n) as u8), Some(from.half()));
-            return Some((self.widened_mask(Mask { v, n, not: m.not }, vt)?, m.not));
+        let (mut v, mut at, not) = self.mask_lanes(&places)?;
+        while self.ty(v) != vt {
+            (v, at) = self.spread(v, at, Fill::Same);
         }
-        // The same elements in another order.
-        if m.n == n {
-            let v = self.vshuffle(m.v, m.v, |i| places.get(i).copied().unwrap_or(0));
-            return Some((self.widened_mask(Mask { v, n, not: m.not }, vt)?, m.not));
-        }
-        None
+        Some((self.lanes_from(v, at, elems.len()), not))
     }
 
-    /// A mask with its lanes as wide as those of `vt`: twice as wide, each
-    /// lane put twice, or half as wide, one lane of two.
-    fn widened_mask(&mut self, m: Mask, vt: Type) -> Option<Value> {
-        let from = self.ty(m.v);
-        if from == vt {
-            return Some(m.v);
+    /// The lanes of masks as those of one vector of 16 bytes, from one of
+    /// its lanes on: of one mask, or picked from two.
+    fn mask_lanes(&mut self, places: &[(Mask, usize)]) -> Option<(Value, usize, bool)> {
+        let n = self.ty(places[0].0.v).lane()?.count() as usize;
+        // The halves of masks of 32 bytes apart.
+        let of = |(m, k): (Mask, usize)| ((m, k / n), k % n);
+        let (first, at) = of(places[0]);
+        let half = |fx: &mut Self, (m, k): (Mask, usize)| {
+            let t = fx.ty(m.v);
+            if t.is_wide() { fx.push(Inst::VHalf(m.v, k as u8), Some(t.half())) } else { m.v }
+        };
+        let aligned = at.is_multiple_of(places.len());
+        if aligned && places.iter().enumerate().all(|(i, &p)| of(p) == (first, at + i)) {
+            return Some((half(self, first), at, first.0.not));
         }
-        if !Self::widens(from, vt) {
-            return None;
-        }
-        let (w, to) = (from.lane()?.bytes(), vt.lane()?.bytes());
-        let half = vt.half();
-        if to > w {
-            let n = from.lanes() as usize;
-            let part = |fx: &mut Self, at: usize| {
-                let v = fx.vshuffle(m.v, m.v, |i| at + i / 2);
-                fx.vbitcast(v, half)
-            };
-            let lo = part(self, 0);
-            if !vt.is_wide() {
-                return Some(lo);
+        let second = places.iter().map(|&p| of(p).0).find(|&s| s != first).unwrap_or(first);
+        let picks: Option<Vec<Pick>> = places
+            .iter()
+            .map(|&p| match of(p) {
+                (s, k) if s == first => Some(Pick::Lane(k)),
+                (s, k) if s == second => Some(Pick::Lane(n + k)),
+                _ => None,
+            })
+            .collect();
+        let mut picks = picks?;
+        picks.resize(n, Pick::Any);
+        let s = self.arranged(self.ty(places[0].0.v).lane()?, &picks, first == second)?;
+        let (a, b) = (half(self, first), half(self, second));
+        let b = if first == second { a } else { self.alike((b, second.0.not), first.0.not) };
+        Some((self.shuffled(a, b, s), 0, first.0.not))
+    }
+
+    /// A mask as one that holds opposites or does not.
+    fn alike(&mut self, (v, not): (Value, bool), wanted: bool) -> Value {
+        if not == wanted { v } else { self.vnot(v) }
+    }
+
+    /// Half the lanes of `v`, a vector of 16 bytes, those with the lane
+    /// `at`, each in a lane twice as wide, and where that lane is then.
+    pub(crate) fn spread(&mut self, v: Value, at: usize, fill: Fill) -> (Value, usize) {
+        let t = self.ty(v);
+        let n = t.lanes() as usize;
+        let from = if at >= n / 2 { n / 2 } else { 0 };
+        let above = match fill {
+            Fill::Same => v,
+            Fill::Zeros => self.vsplat(t, 0),
+            Fill::Sign => {
+                let zeros = self.vsplat(t, 0);
+                self.vicmp(ICond::Slt, v, zeros)
             }
-            let hi = part(self, n / 2);
-            return Some(self.push(Inst::VConcat(lo, hi), Some(vt)));
+        };
+        let r = self.vshuffle(v, above, |i| from + i / 2 + if i % 2 == 0 { 0 } else { n });
+        let lane = match t.lane() {
+            Some(Lane::I8) => Lane::I16,
+            Some(Lane::I16) => Lane::I32,
+            _ => Lane::I64,
+        };
+        (self.vbitcast(r, Type::Vector(lane)), at - from)
+    }
+
+    /// The type of a mask and the number of its elements to compute by, on
+    /// vectors of `i1` that are lanes of masks or constants: that of the
+    /// one with the most elements.
+    fn grain(&self, lists: &[&[Value]]) -> Option<(Type, usize)> {
+        let len = lists[0].len();
+        let mut found: Option<Mask> = None;
+        for l in lists {
+            if l.len() != len || self.constants(l) {
+                if l.len() != len {
+                    return None;
+                }
+                continue;
+            }
+            let (m, _) = *self.masks.lanes.get(&l[0])?;
+            if found.is_none_or(|f| m.n > f.n) {
+                found = Some(m);
+            }
         }
-        let [lo, hi] = if from.is_wide() { self.mask_halves(m.v) } else { [m.v, m.v] };
-        Some(self.narrowed(lo, hi, vt))
+        let m = found?;
+        if len.is_multiple_of(m.n) { Some((self.ty(m.v), m.n)) } else { Self::sixteenth(len).map(|vt| (vt, len)) }
+    }
+
+    /// The type of the masks of 16 bytes of `n` elements.
+    fn sixteenth(n: usize) -> Option<Type> {
+        let lane = [Lane::I8, Lane::I16, Lane::I32, Lane::I64].into_iter().find(|l| l.count() as usize == n)?;
+        Some(Type::Vector(lane))
     }
 
     /// The lanes of two masks one after the other in lanes half as wide.
     fn narrowed(&mut self, lo: Value, hi: Value, vt: Type) -> Value {
         if self.cx.arch == Arch::X86_64 && vt.lane().is_some_and(|l| l.bytes() < 4) {
-            let asm = Asm::packed(self.ty(lo), lo, hi, self.has_avx());
+            let asm = Asm::packed(self.ty(lo), lo, hi, false, self.has_avx());
             return self.push(Inst::Asm(Box::new(asm)), Some(vt));
         }
         let (lo, hi) = (self.vbitcast(lo, vt), self.vbitcast(hi, vt));
@@ -307,9 +367,14 @@ impl Fx<'_, '_> {
     // --- Comparisons -------------------------------------------------------------------
 
     /// The comparison of two vectors of integers as a mask, when they are
-    /// held whole: `None` for the others.
-    pub(crate) fn vector_icmp(&mut self, c: ICond, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Mask> {
-        let (x, y, n) = self.compared(ty, a, b)?;
+    /// held whole, one a piece: `None` for the others.
+    pub(crate) fn vector_icmp(&mut self, c: ICond, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Mask>> {
+        let s = self.shape(ty).filter(|&s| self.fits(s, &[a, b]))?;
+        s.pieces().map(|r| self.piece_icmp(c, s, &a[r.clone()], &b[r])).collect()
+    }
+
+    fn piece_icmp(&mut self, c: ICond, s: Shape, a: &[Value], b: &[Value]) -> Option<Mask> {
+        let (x, y, n) = self.compared(s, a, b)?;
         let vt = self.ty(x);
         let lane = vt.lane()?;
         let x86 = self.cx.arch == Arch::X86_64;
@@ -334,24 +399,30 @@ impl Fx<'_, '_> {
     }
 
     /// `x < y` or another order of integers, as a mask.
-    fn ordered(&mut self, c: ICond, x: Value, y: Value) -> Value {
-        let halves = self.ty(x).lane() == Some(Lane::I64)
-            && self.cx.arch == Arch::X86_64
-            && !cpu::current().has(Features::SSE4_2);
-        if halves { self.order_by_halves(c, x, y) } else { self.vicmp(c, x, y) }
+    pub(crate) fn ordered(&mut self, c: ICond, x: Value, y: Value) -> Value {
+        if self.ty(x).lane().is_some_and(|l| self.orders(l)) {
+            self.vicmp(c, x, y)
+        } else {
+            self.order_by_halves(c, x, y)
+        }
     }
 
-    /// Two operands of a comparison as vectors, when one of them is held
-    /// whole, and the number of their elements.
-    fn compared(&mut self, ty: &Ty, a: &[Value], b: &[Value]) -> Option<(Value, Value, usize)> {
+    /// Whether the processor has an instruction for the order of integers.
+    pub(crate) fn orders(&self, lane: Lane) -> bool {
+        lane != Lane::I64 || self.cx.arch != Arch::X86_64 || cpu::current().has(Features::SSE4_2)
+    }
+
+    /// Two operands of a comparison, or a piece of each, as vectors, when
+    /// one of them is held whole, and the number of their elements.
+    fn compared(&mut self, s: Shape, a: &[Value], b: &[Value]) -> Option<(Value, Value, usize)> {
         if !self.has_masks() {
             return None;
         }
-        let (vt, n) = self.vector_lanes(ty)?;
-        if a.len() != n || b.len() != n || ![a, b].iter().any(|e| self.form(vt, e) == Form::Whole) {
+        let found = |e: &[Value]| matches!(self.form(s.vt, e), Form::Whole | Form::Shuffled);
+        if a.len() != s.n || b.len() != s.n || s.plain && !found(a) && !found(b) {
             return None;
         }
-        Some((self.pack(vt, a), self.pack(vt, b), n))
+        Some((self.pack_clean(s.vt, a), self.pack_clean(s.vt, b), s.n))
     }
 
     /// `x < y` or `x > y` of vectors of `i64`, without an instruction for
@@ -396,11 +467,16 @@ impl Fx<'_, '_> {
 
     /// The comparison of two vectors of floats as a mask, when they are held
     /// whole.
-    pub(crate) fn vector_fcmp(&mut self, cond: &str, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Mask> {
+    pub(crate) fn vector_fcmp(&mut self, cond: &str, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Mask>> {
         if matches!(cond, "true" | "false") {
             return None;
         }
-        let (x, y, n) = self.compared(ty, a, b)?;
+        let s = self.shape(ty).filter(|&s| self.fits(s, &[a, b]))?;
+        s.pieces().map(|r| self.piece_fcmp(cond, s, &a[r.clone()], &b[r])).collect()
+    }
+
+    fn piece_fcmp(&mut self, cond: &str, s: Shape, a: &[Value], b: &[Value]) -> Option<Mask> {
+        let (x, y, n) = self.compared(s, a, b)?;
         let vt = self.ty(x);
         if !vt.lane()?.is_float() {
             return None;
@@ -443,40 +519,47 @@ impl Fx<'_, '_> {
     }
 
     /// The elements of a comparison, computed one by one by `elements` in
-    /// case something reads them, and its mask.
+    /// case something reads them, and its masks.
     pub(crate) fn with_mask(
         &mut self,
-        mask: Option<Mask>,
+        masks: Option<Vec<Mask>>,
         elements: impl FnOnce(&mut Self) -> Result<Vec<Value>, Error>,
     ) -> Result<Vec<Value>, Error> {
-        let Some(m) = mask else { return elements(self) };
+        let Some(masks) = masks else { return elements(self) };
         let elems = self.in_case(elements)?;
-        Ok(if elems.len() == m.n { self.hold(m, elems) } else { elems })
+        Ok(if elems.len() == masks.iter().map(|m| m.n).sum() { self.hold(&masks, elems) } else { elems })
     }
 
     // --- What uses a mask --------------------------------------------------------------
 
     /// `and`, `or` and `xor` of vectors of `i1` held whole (one of them may
     /// be a constant).
-    pub(crate) fn mask_bin(&mut self, op: &str, a: &[Value], b: &[Value]) -> Option<Mask> {
+    pub(crate) fn mask_bin(&mut self, op: &str, a: &[Value], b: &[Value]) -> Option<Vec<Mask>> {
         // `not`.
         for (x, y) in [(a, b), (b, a)] {
-            if let ("xor", Some(m), Some(1)) = (op, self.held(x), self.splatted(y)) {
-                return Some(Mask { not: !m.not, ..m });
+            if op == "xor"
+                && let (Some(1), Some(masks)) = (self.splatted(y), self.held_in_turn(x))
+            {
+                return Some(Self::opposites(masks));
             }
         }
         self.mask_logic(op, a, b, false)
     }
 
+    fn opposites(masks: Vec<Mask>) -> Vec<Mask> {
+        masks.into_iter().map(|m| Mask { not: !m.not, ..m }).collect()
+    }
+
     /// [`Fx::mask_bin`], of `a` and of the opposite of `b` for `flip`.
-    fn mask_logic(&mut self, op: &str, a: &[Value], b: &[Value], flip: bool) -> Option<Mask> {
-        if !matches!(op, "and" | "or" | "xor") || a.len() != b.len() {
+    fn mask_logic(&mut self, op: &str, a: &[Value], b: &[Value], flip: bool) -> Option<Vec<Mask>> {
+        if !matches!(op, "and" | "or" | "xor") || self.masks.lanes.is_empty() {
             return None;
         }
-        let vt = self.ty(self.held(a).or_else(|| self.held(b))?.v);
-        if !(self.can_mask_as(a, vt) && self.can_mask_as(b, vt)) {
-            return None;
-        }
+        let (vt, n) = self.grain(&[a, b])?;
+        a.chunks(n).zip(b.chunks(n)).map(|(a, b)| self.piece_logic(op, vt, a, b, flip)).collect()
+    }
+
+    fn piece_logic(&mut self, op: &str, vt: Type, a: &[Value], b: &[Value], flip: bool) -> Option<Mask> {
         let ((x, nx), (y, ny)) = (self.mask_in(vt, a)?, self.mask_in(vt, b)?);
         let ny = ny != flip;
         // `x & !y`.
@@ -500,32 +583,34 @@ impl Fx<'_, '_> {
         Some(Mask { v, n: a.len(), not })
     }
 
-    /// Whether [`Fx::mask_in`] gives the elements in lanes of `vt`.
-    fn can_mask_as(&self, elems: &[Value], vt: Type) -> bool {
-        self.constants(elems) || self.held(elems).is_some_and(|m| Self::widens(self.ty(m.v), vt))
-    }
-
-    /// Whether [`Fx::widened_mask`] makes a mask of one type into the other.
-    fn widens(from: Type, to: Type) -> bool {
-        let bytes = |t: Type| t.lane().map_or(0, Lane::bytes);
-        from == to || bytes(to) == 2 * bytes(from) && !from.is_wide() || bytes(from) == 2 * bytes(to) && !to.is_wide()
-    }
-
-    /// A choice, lane by lane, between two vectors held whole, or two
-    /// vectors of `i1`.
+    /// A choice, lane by lane, between two vectors held whole.
     pub(crate) fn vector_select(&mut self, c: &[Value], ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
-        if a.len() != c.len() || b.len() != c.len() || !self.has_masks() {
+        if a.len() != c.len() || b.len() != c.len() || !self.has_masks() || self.constants(c) {
             return None;
         }
-        let (vt, n) = self.vector_lanes(ty)?;
-        let forms = [self.form(vt, a), self.form(vt, b)];
-        if n != c.len() || !forms.contains(&Form::Whole) && forms != [Form::Constant; 2] || self.constants(c) {
+        let s = self.shape(ty)?;
+        if s.n * s.count != c.len() || self.masks.lanes.is_empty() {
             return None;
         }
+        let forms: Vec<Form> = s.pieces().flat_map(|r| [&a[r.clone()], &b[r]]).map(|e| self.form(s.vt, e)).collect();
+        let any = forms.iter().any(|f| matches!(f, Form::Whole | Form::Shuffled));
+        let none = forms.contains(&Form::Scalars);
+        if !any && forms.iter().any(|&f| f != Form::Constant) || !s.plain && none {
+            return None;
+        }
+        let mut out = vec![];
+        for r in s.pieces() {
+            out.extend(self.piece_select(s, &c[r.clone()], &a[r.clone()], &b[r])?);
+        }
+        Some(out)
+    }
+
+    fn piece_select(&mut self, s: Shape, c: &[Value], a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
+        let (vt, n) = (s.vt, s.n);
         let it = Self::mask_type(vt);
         let (m, not) = self.mask_in(it, c)?;
         let (a, b) = if not { (b, a) } else { (a, b) };
-        let (x, y) = (self.pack(vt, a), self.pack(vt, b));
+        let (x, y) = (self.pack_clean(vt, a), self.pack_clean(vt, b));
         if x == y {
             return Some(self.unpack_n(x, n));
         }
@@ -536,60 +621,66 @@ impl Fx<'_, '_> {
         });
         let r = self.choose(m, x, y);
         let r = self.vbitcast(r, vt);
+        self.stays_clean(r, n);
         Some(self.unpack_n(r, n))
     }
 
     /// A choice, element by element, between two vectors of `i1`.
-    pub(crate) fn mask_select(&mut self, c: &[Value], ty: &Ty, a: &[Value], b: &[Value]) -> Option<Mask> {
+    pub(crate) fn mask_select(&mut self, c: &[Value], ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Mask>> {
         if a.len() != c.len() || b.len() != c.len() || !self.vector_of_flags(ty) {
             return None;
         }
         // `c && b`, `c || b` and their opposites, as LLVM writes them for a
         // `b` that may be poison.
-        let flipped = |m: Mask| Mask { not: !m.not, ..m };
         match (self.splatted(a), self.splatted(b)) {
             (_, Some(0)) => return self.mask_bin("and", c, a),
             (Some(1), _) => return self.mask_bin("or", c, b),
             // `!c && b` is `!(c || !b)`, `!c || a` is `!(c && !a)`.
-            (Some(0), _) => return self.mask_logic("or", c, b, true).map(flipped),
-            (_, Some(1)) => return self.mask_logic("and", c, a, true).map(flipped),
+            (Some(0), _) => return self.mask_logic("or", c, b, true).map(Self::opposites),
+            (_, Some(1)) => return self.mask_logic("and", c, a, true).map(Self::opposites),
             _ => {}
         }
-        let vt = self.ty(self.held(c)?.v);
-        if ![a, b].iter().all(|e| self.can_mask_as(e, vt)) {
-            return None;
+        let (vt, n) = self.grain(&[c, a, b])?;
+        let mut out = vec![];
+        for i in (0..c.len()).step_by(n) {
+            let [(m, not), (x, nx), y] =
+                [c, a, b].map(|e| self.mask_in(vt, &e[i..i + n])).into_iter().collect::<Option<Vec<_>>>()?[..]
+            else {
+                return None;
+            };
+            let y = self.alike(y, nx);
+            let v = if not { self.choose(m, y, x) } else { self.choose(m, x, y) };
+            out.push(Mask { v, n, not: nx });
         }
-        let ((m, not), (x, nx), (y, ny)) = (self.mask_in(vt, c)?, self.mask_in(vt, a)?, self.mask_in(vt, b)?);
-        let y = if nx == ny { y } else { self.vnot(y) };
-        let v = if not { self.choose(m, y, x) } else { self.choose(m, x, y) };
-        Some(Mask { v, n: c.len(), not: nx })
+        Some(out)
     }
 
     /// A choice between two vectors held whole by one condition, or between
     /// two masks.
     pub(crate) fn whole_select(&mut self, c: Value, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
-        if !self.has_masks() || a.len() != b.len() || a == b {
+        if !self.has_masks() || a.len() != b.len() || a == b || a.len() < 2 {
             return None;
         }
-        if let Some(m) = self.held(a).or_else(|| self.held(b)) {
-            let vt = self.ty(m.v);
-            if ![a, b].iter().all(|e| self.can_mask_as(e, vt)) {
-                return None;
+        if self.vector_of_flags(ty) {
+            let (vt, n) = self.grain(&[a, b])?;
+            let mut masks = vec![];
+            for (x, y) in a.chunks(n).zip(b.chunks(n)) {
+                let ((x, not), y) = (self.mask_in(vt, x)?, self.mask_in(vt, y)?);
+                let y = self.alike(y, not);
+                masks.push(Mask { v: self.push(Inst::Select(c, x, y), Some(vt)), n, not });
             }
-            let ((x, nx), (y, ny)) = (self.mask_in(vt, a)?, self.mask_in(vt, b)?);
-            let y = if nx == ny { y } else { self.vnot(y) };
-            let v = self.push(Inst::Select(c, x, y), Some(vt));
             let elems = self.in_case(|fx| a.iter().zip(b).map(|(&p, &q)| fx.select(c, p, q)).collect());
-            return Some(self.hold(Mask { v, n: a.len(), not: nx }, elems));
+            return Some(self.hold(&masks, elems));
         }
-        let (vt, n) = self.vector_lanes(ty)?;
-        let forms = [self.form(vt, a), self.form(vt, b)];
-        if forms.contains(&Form::Scalars) || !forms.contains(&Form::Whole) {
-            return None;
+        let s = self.shape(ty).filter(|&s| a.len() == s.n * s.count && self.found(s, &[a, b]))?;
+        let mut out = vec![];
+        for r in s.pieces() {
+            let (x, y) = (self.pack_clean(s.vt, &a[r.clone()]), self.pack_clean(s.vt, &b[r]));
+            let r = self.push(Inst::Select(c, x, y), Some(s.vt));
+            self.stays_clean(r, s.n);
+            out.extend(self.unpack_n(r, s.n));
         }
-        let (x, y) = (self.pack(vt, a), self.pack(vt, b));
-        let r = self.push(Inst::Select(c, x, y), Some(vt));
-        Some(self.unpack_n(r, n))
+        Some(out)
     }
 
     /// A conversion from or to a vector of `i1` held whole.
@@ -599,15 +690,18 @@ impl Fx<'_, '_> {
         }
         if op == "trunc" {
             // The lowest bit of each lane.
-            let (vt, n) = self.vector_lanes(from)?;
-            if !self.vector_of_flags(to) || v.len() != n || self.form(vt, v) != Form::Whole {
+            let s = self.shape(from)?;
+            if !self.vector_of_flags(to) || v.len() != s.n * s.count || !self.found(s, &[v]) {
                 return None;
             }
-            let x = self.pack(vt, v);
-            let one = self.vsplat(vt, 1);
-            let x = self.vbin(BinOp::And, x, one);
-            let zero = self.vsplat(vt, 0);
-            let clear = self.vicmp(ICond::Eq, x, zero);
+            let mut masks = vec![];
+            for r in s.pieces() {
+                let x = self.pack(s.vt, &v[r]);
+                let one = self.vsplat(s.vt, 1);
+                let x = self.vbin(BinOp::And, x, one);
+                let zero = self.vsplat(s.vt, 0);
+                masks.push(Mask { v: self.vicmp(ICond::Eq, x, zero), n: s.n, not: true });
+            }
             let elems = self.in_case(|fx| {
                 v.iter()
                     .map(|&e| {
@@ -616,29 +710,38 @@ impl Fx<'_, '_> {
                     })
                     .collect()
             });
-            return Some(self.hold(Mask { v: clear, n, not: true }, elems));
+            return Some(self.hold(&masks, elems));
         }
         if !self.vector_of_flags(from) {
             return None;
         }
         if op == "bitcast" {
             let Ok(&Ty::Int(bits)) = self.lay().resolve(to) else { return None };
-            if bits as usize != v.len() || bits > 32 {
+            if bits as usize != v.len() || bits > 64 || bits > 32 && !self.masks.lanes.contains_key(&v[0]) {
                 return None;
             }
             let t = self.leaves(to).ok()?[0].ty;
-            let m = self.held_cheap(v)?;
             let r = self.in_case(|fx| {
-                let r = fx.mask_word(m);
-                fx.resize(r, t)
-            });
+                let r = fx.word_of(v)?;
+                Some(fx.resize(r, t))
+            })?;
             self.masks.words.insert(r, v.to_vec());
             return Some(vec![r]);
         }
-        let (vt, n) = self.vector_lanes(to)?;
-        if n != v.len() || self.constants(v) {
+        let s = self.shape(to)?;
+        if s.n * s.count != v.len() || self.constants(v) || self.masks.lanes.is_empty() {
             return None;
         }
+        let mut out = vec![];
+        for r in s.pieces() {
+            out.extend(self.piece_convert(op, s, &v[r])?);
+        }
+        Some(out)
+    }
+
+    /// The elements of a mask as numbers.
+    fn piece_convert(&mut self, op: &str, s: Shape, v: &[Value]) -> Option<Vec<Value>> {
+        let (vt, n) = (s.vt, s.n);
         let lane = vt.lane()?;
         let it = Self::mask_type(vt);
         let set = match (op, lane) {
@@ -682,7 +785,7 @@ impl Fx<'_, '_> {
         self.masks.ones.get(&v).copied()
     }
 
-    fn vector_of_flags(&self, ty: &Ty) -> bool {
+    pub(crate) fn vector_of_flags(&self, ty: &Ty) -> bool {
         matches!(self.lay().resolve(ty), Ok(Ty::Vector(_, e)) if matches!(self.lay().resolve(e), Ok(Ty::Int(1))))
     }
 
@@ -692,30 +795,32 @@ impl Fx<'_, '_> {
     /// comparison and a choice: the least and the greatest, the sums and
     /// differences that saturate.
     pub(crate) fn vector_compared(&mut self, op: &str, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
-        let (x, y, n) = self.compared(ty, a, b)?;
+        let s = self.shape(ty).filter(|&s| self.fits(s, &[a, b]))?;
+        let mut out = vec![];
+        for r in s.pieces() {
+            out.extend(self.piece_compared(op, s, &a[r.clone()], &b[r])?);
+        }
+        Some(out)
+    }
+
+    fn piece_compared(&mut self, op: &str, s: Shape, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
+        let (x, y, n) = self.compared(s, a, b)?;
         let vt = self.ty(x);
         let lane = vt.lane()?;
         if lane.is_float() {
             return None;
         }
-        let greatest = |fx: &mut Self, c, x, y| {
-            let m = fx.ordered(c, x, y);
-            fx.choose(m, x, y)
-        };
         let r = match op {
-            "smax" => greatest(self, ICond::Sgt, x, y),
-            "smin" => greatest(self, ICond::Slt, x, y),
-            "umax" => greatest(self, ICond::Ugt, x, y),
-            "umin" => greatest(self, ICond::Ult, x, y),
+            "smax" | "smin" | "umax" | "umin" => self.extreme(op, x, y),
             // The greatest of both, less `y`.
             "usub" => {
-                let m = greatest(self, ICond::Ugt, x, y);
+                let m = self.extreme("umax", x, y);
                 self.vbin(BinOp::Sub, m, y)
             }
             // At most what is left above `x`, added to it.
             "uadd" if self.cx.arch == Arch::X86_64 => {
                 let left = self.vnot(x);
-                let y = greatest(self, ICond::Ult, y, left);
+                let y = self.extreme("umin", y, left);
                 self.vbin(BinOp::Add, x, y)
             }
             "uadd" => {
@@ -746,39 +851,57 @@ impl Fx<'_, '_> {
     /// The magnitude of the integers of a vector held whole: `(x ^ s) - s`,
     /// for `s` the sign in every bit.
     pub(crate) fn vector_abs(&mut self, ty: &Ty, a: &[Value]) -> Option<Vec<Value>> {
-        let zeros = vec![self.iconst(Type::I8, 0); a.len()];
-        let (x, _, n) = self.compared(ty, a, &zeros)?;
-        if self.ty(x).lane()?.is_float() {
+        let s = self.shape(ty).filter(|_| self.has_masks())?;
+        if s.vt.lane()?.is_float() || a.len() != s.n * s.count || !self.found(s, &[a]) {
             return None;
         }
-        let zero = self.vsplat(self.ty(x), 0);
-        let s = self.ordered(ICond::Slt, x, zero);
-        let r = self.vbin(BinOp::Xor, x, s);
-        let r = self.vbin(BinOp::Sub, r, s);
-        Some(self.unpack_n(r, n))
+        let mut out = vec![];
+        for r in s.pieces() {
+            let x = self.pack(s.vt, &a[r]);
+            let zero = self.vsplat(s.vt, 0);
+            let sign = self.ordered(ICond::Slt, x, zero);
+            let r = self.vbin(BinOp::Xor, x, sign);
+            let r = self.vbin(BinOp::Sub, r, sign);
+            out.extend(self.unpack_n(r, s.n));
+        }
+        Some(out)
     }
 
     /// The magnitude of the floats of a vector held whole: their signs
     /// cleared.
     pub(crate) fn vector_fabs(&mut self, ty: &Ty, a: &[Value]) -> Option<Vec<Value>> {
-        let (vt, n) = self.vector_lanes(ty)?;
-        if !self.has_masks() || self.form(vt, a) != Form::Whole {
+        let s = self.shape(ty).filter(|_| self.has_masks())?;
+        if a.len() != s.n * s.count || !self.found(s, &[a]) {
             return None;
         }
-        let x = self.pack(vt, a);
-        let it = Self::mask_type(vt);
-        let x = self.vbitcast(x, it);
-        let rest = self.vsplat(it, it.lane()?.ty().mask() >> 1);
-        let r = self.vbin(BinOp::And, x, rest);
-        let r = self.vbitcast(r, vt);
-        Some(self.unpack_n(r, n))
+        let it = Self::mask_type(s.vt);
+        let mut out = vec![];
+        for r in s.pieces() {
+            let x = self.pack_clean(s.vt, &a[r]);
+            let x = self.vbitcast(x, it);
+            let rest = self.vsplat(it, it.lane()?.ty().mask() >> 1);
+            let r = self.vbin(BinOp::And, x, rest);
+            let r = self.vbitcast(r, s.vt);
+            self.stays_clean(r, s.n);
+            out.extend(self.unpack_n(r, s.n));
+        }
+        Some(out)
     }
 
     /// `llvm.maxnum` (`max`) or `llvm.minnum` of vectors held whole, as
     /// [`Fx::minmax`] computes them: `y` where it is the one, or where `x` is
     /// a NaN.
     pub(crate) fn vector_minmax(&mut self, max: bool, ty: &Ty, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
-        let (x, y, n) = self.compared(ty, a, b)?;
+        let s = self.shape(ty).filter(|&s| self.fits(s, &[a, b]))?;
+        let mut out = vec![];
+        for r in s.pieces() {
+            out.extend(self.piece_minmax(max, s, &a[r.clone()], &b[r])?);
+        }
+        Some(out)
+    }
+
+    fn piece_minmax(&mut self, max: bool, s: Shape, a: &[Value], b: &[Value]) -> Option<Vec<Value>> {
+        let (x, y, n) = self.compared(s, a, b)?;
         let vt = self.ty(x);
         if !vt.lane()?.is_float() {
             return None;
@@ -790,6 +913,7 @@ impl Fx<'_, '_> {
         let (x, y) = (self.vbitcast(x, it), self.vbitcast(y, it));
         let r = self.choose(m, y, x);
         let r = self.vbitcast(r, vt);
+        self.stays_clean(r, n);
         Some(self.unpack_n(r, n))
     }
 
@@ -799,7 +923,38 @@ impl Fx<'_, '_> {
     /// in the lowest, zeros above.
     fn mask_word(&mut self, m: Mask) -> Value {
         let word = if self.cx.arch == Arch::X86_64 { self.x86_word(m.v) } else { self.arm_word(m) };
-        if m.not { self.bin_k(BinOp::Xor, word, (1u64 << m.n) - 1) } else { word }
+        let all = (1u64 << m.n) - 1;
+        // The lanes above those of a narrow vector hold anything.
+        let word = if m.n < self.ty(m.v).lanes() as usize { self.bin_k(BinOp::And, word, all) } else { word };
+        if m.not { self.bin_k(BinOp::Xor, word, all) } else { word }
+    }
+
+    /// The bits of a vector of `i1` in an integer, when its elements are
+    /// lanes of masks: of 32 bits, or 64 past 32 elements.
+    fn word_of(&mut self, elems: &[Value]) -> Option<Value> {
+        let n = elems.len();
+        if let Some(m) = self.held(elems) {
+            return (!self.masks.dear.contains(&m.v)).then(|| self.mask_word(m));
+        }
+        if self.constants(elems)
+            || elems.iter().any(|e| self.masks.lanes.get(e).is_none_or(|l| self.masks.dear.contains(&l.0.v)))
+        {
+            return None;
+        }
+        if n > 16 {
+            if !n.is_power_of_two() {
+                return None;
+            }
+            let (lo, hi) = elems.split_at(n / 2);
+            let (lo, hi) = (self.word_of(lo)?, self.word_of(hi)?);
+            let t = if n > 32 { Type::I64 } else { Type::I32 };
+            let (lo, hi) = (self.resize(lo, t), self.resize(hi, t));
+            let hi = self.bin_k(BinOp::Shl, hi, n as u64 / 2);
+            return Some(self.bin(BinOp::Or, lo, hi));
+        }
+        let vt = Self::sixteenth(n)?;
+        let (v, not) = self.mask_in(vt, elems)?;
+        Some(self.mask_word(Mask { v, n, not }))
     }
 
     /// The signs of the lanes ([`Asm::signs`]) of a vector.
@@ -825,7 +980,7 @@ impl Fx<'_, '_> {
         !t.is_wide() || cpu::current().has(if bytes { Features::AVX2 } else { Features::AVX })
     }
 
-    fn mask_halves(&mut self, v: Value) -> [Value; 2] {
+    pub(crate) fn mask_halves(&mut self, v: Value) -> [Value; 2] {
         let t = self.ty(v).half();
         [0, 1].map(|k| self.push(Inst::VHalf(v, k), Some(t)))
     }
@@ -905,24 +1060,54 @@ impl Fx<'_, '_> {
     /// Whether one of the elements of a vector of `i1` held whole is set, or
     /// (`all`) whether each is: an `i8` of 0 or 1.
     pub(crate) fn mask_test(&mut self, elems: &[Value], all: bool) -> Option<Value> {
-        let m = self.held_cheap(elems)?;
+        let m = match self.held(elems) {
+            Some(m) if self.masks.dear.contains(&m.v) => return None,
+            Some(m) => m,
+            None => self.gathered_test(elems, all)?,
+        };
         // Of the opposites, whether one is clear and whether each is.
         let every = all != m.not;
         let v = self.merged(m.v, every);
+        let short = m.n < self.ty(m.v).lanes() as usize;
         let r = if self.cx.arch == Arch::X86_64 {
             // Of lanes of 2 bytes, the signs of both bytes, the same.
-            let signs = if self.ty(v).lane()? == Lane::I16 { self.ty(v).bytes() } else { self.ty(v).lanes() };
+            let twice = if self.ty(v).lane()? == Lane::I16 { 2 } else { 1 };
+            let signs = twice * if short { m.n as u32 } else { self.ty(v).lanes() };
             let word = self.signs_of(v);
+            let word = if short { self.bin_k(BinOp::And, word, (1u64 << signs) - 1) } else { word };
             let k = self.iconst(Type::I32, if every { (1u64 << signs) - 1 } else { 0 });
             self.icmp(if every { ICond::Eq } else { ICond::Ne }, word, k)
         } else {
             let [lo, hi] = self.doublewords(v);
-            let short = m.n < self.ty(m.v).lanes() as usize;
             let x = if short { lo } else { self.bin(if every { BinOp::And } else { BinOp::Or }, lo, hi) };
-            let k = self.iconst(Type::I64, if every { u64::MAX } else { 0 });
+            let bytes = m.n * self.ty(m.v).lane()?.bytes() as usize;
+            let x = if short { self.resize(x, int_of(bytes)) } else { x };
+            let k = self.iconst(self.ty(x), if every { self.ty(x).mask() } else { 0 });
             self.icmp(if every { ICond::Eq } else { ICond::Ne }, x, k)
         };
         Some(if m.not { self.not1(r) } else { r })
+    }
+
+    /// The masks of a vector of `i1` as one, set in some lane where one of
+    /// them is, or (`all`) in each where they all are.
+    fn gathered_test(&mut self, elems: &[Value], all: bool) -> Option<Mask> {
+        let (vt, n) = self.grain(&[elems])?;
+        if elems.iter().any(|e| self.masks.lanes.get(e).is_some_and(|l| self.masks.dear.contains(&l.0.v))) {
+            return None;
+        }
+        let mut found: Option<(Value, bool)> = None;
+        for e in elems.chunks(n) {
+            let next = self.mask_in(vt, e)?;
+            found = Some(match found {
+                None => next,
+                Some((v, not)) => {
+                    let next = self.alike(next, not);
+                    (self.vbin(if all != not { BinOp::And } else { BinOp::Or }, v, next), not)
+                }
+            });
+        }
+        let (v, not) = found?;
+        Some(Mask { v, n, not })
     }
 
     /// A mask of 32 bytes whose signs the processor does not take at once,
@@ -943,7 +1128,7 @@ impl Fx<'_, '_> {
         let k = self.constant_bits(*y)?;
         let all = match k {
             0 => false,
-            k if k == (1u64 << bits) - 1 => true,
+            k if bits <= 64 && k == u64::MAX >> (64 - bits) => true,
             _ => return None,
         };
         let equal = match cond {
@@ -959,28 +1144,29 @@ impl Fx<'_, '_> {
     /// The number of the first element set of a mask, as an `i64`: that of
     /// its elements when none is.
     pub(crate) fn first_set(&mut self, elems: &[Value]) -> Option<Value> {
-        let m = self.held(elems)?;
-        let word = self.mask_word(m);
+        if elems.len() > 32 {
+            return None;
+        }
+        let word = match self.held(elems) {
+            Some(m) => self.mask_word(m),
+            None => self.word_of(elems)?,
+        };
         let word = self.resize(word, Type::I64);
-        let word = self.bin_k(BinOp::Or, word, 1 << m.n);
+        let word = self.bin_k(BinOp::Or, word, 1 << elems.len());
         Some(self.push(Inst::Unary(UnOp::Ctz, word), Some(Type::I64)))
     }
 
     // --- Phis --------------------------------------------------------------------------
 
-    /// The type of the mask that a phi of vectors of `i1` is held as, by the
-    /// comparisons its values come from: `None` when one of them is not a
-    /// comparison of vectors held whole, or when they have not all the same
-    /// lanes.
-    pub(crate) fn mask_of_phi(&self, ty: &Ty, incoming: &[(Operand, String)]) -> Option<(Type, usize)> {
+    /// How a phi of vectors of `i1` is held, by the comparisons its values
+    /// come from: `None` when one of them is not a comparison of vectors
+    /// held whole, or when they have not all the same lanes.
+    pub(crate) fn mask_of_phi(&mut self, ty: &Ty, incoming: &'m [(Operand, String)]) -> Option<Shape> {
         if !self.has_masks() || !self.vector_of_flags(ty) {
             return None;
         }
-        let (n, _) = self.lanes(ty).ok()?;
-        let lf = self.lf;
-        let insts = lf.blocks.iter().flat_map(|b| &b.insts);
-        let made: HashMap<&str, &InstKind> = insts.filter_map(|i| Some((i.name.as_deref()?, &i.kind))).collect();
-        let mut found = None;
+        let made = self.definitions();
+        let mut found: Option<Shape> = None;
         let mut seen: HashSet<&str> = HashSet::new();
         let mut work: Vec<&Operand> = incoming.iter().map(|(o, _)| o).collect();
         while let Some(o) = work.pop() {
@@ -994,10 +1180,15 @@ impl Fx<'_, '_> {
             if !seen.insert(name) {
                 continue;
             }
-            match made.get(name)? {
+            let kind = *made.get(name)?;
+            if self.is_apart(kind) {
+                return None;
+            }
+            match kind {
                 InstKind::Icmp { ty, .. } | InstKind::Fcmp { ty, .. } => {
-                    let vt = Self::mask_type(self.vector_lanes(ty)?.0);
-                    if *found.get_or_insert(vt) != vt {
+                    let s = self.shape(ty)?;
+                    let s = Shape { vt: Self::mask_type(s.vt), ..s };
+                    if found.get_or_insert(s).vt != s.vt {
                         return None;
                     }
                 }
@@ -1009,7 +1200,7 @@ impl Fx<'_, '_> {
                 _ => return None,
             }
         }
-        found.map(|vt| (vt, n))
+        found
     }
 
     /// The elements of a phi held as the mask `v`, whose values are given
@@ -1021,8 +1212,8 @@ impl Fx<'_, '_> {
     /// The elements of a vector of `i1` as a mask of type `vt`, made of them
     /// if there is none.
     pub(crate) fn mask_whole(&mut self, vt: Type, elems: &[Value]) -> Value {
-        if let Some((v, not)) = self.mask_in(vt, elems) {
-            return if not { self.vnot(v) } else { v };
+        if let Some(m) = self.mask_in(vt, elems) {
+            return self.alike(m, false);
         }
         let lane = vt.lane().expect("a vector").ty();
         let lanes: Vec<Value> = elems
@@ -1055,27 +1246,62 @@ impl Fx<'_, '_> {
     /// module), and drops the lanes of vectors nothing reads.
     pub(crate) fn settle_masks(&mut self) {
         self.drop_unread_lanes();
-        if self.masks.lanes.is_empty() {
-            return;
+        if !self.masks.lanes.is_empty() {
+            self.settle_elements();
+            self.drop_unread_lanes();
         }
+        self.settle_loads();
+        self.drop_unread_lanes();
+    }
+
+    /// Takes from their mask the elements that are still read of one there
+    /// is.
+    fn settle_elements(&mut self) {
         let mut there = vec![false; self.f.insts.len()];
         self.f.blocks.iter().flat_map(|b| &b.insts).for_each(|v| there[v.index()] = true);
+        // Those of a mask read more than twice, from the bits of all. (The
+        // mask is used whole too: for its elements alone, as many
+        // comparisons of scalars cost less.)
+        let mut read: HashMap<Value, usize> = HashMap::new();
+        if self.cx.arch == Arch::X86_64 {
+            for (_, (m, _)) in self.masks.lanes.iter().filter(|(e, _)| there[e.index()]) {
+                *read.entry(m.v).or_default() += usize::from(there[m.v.index()]);
+            }
+        }
+        let mut words: HashMap<Value, Value> = HashMap::new();
         for b in self.f.block_ids().collect::<Vec<_>>() {
             let insts = std::mem::take(&mut self.f.blocks[b.index()].insts);
             self.cur = b;
             for v in insts {
                 match self.masks.lanes.get(&v) {
-                    Some(&(m, i)) if there[m.v.index()] && !self.masks.read.contains(&v) => {
+                    Some(&(m, i))
+                        if there[m.v.index()] && (words.contains_key(&m.v) || !self.masks.read.contains(&v)) =>
+                    {
                         // The last instruction of the element is its value.
-                        let e = self.mask_element(m, i);
+                        let e = self.in_case(|fx| match words.get(&m.v) {
+                            Some(&w) => fx.bit(w, i, m.not),
+                            None => fx.mask_element(m, i),
+                        });
                         *self.f.inst_mut(v) = self.f.inst(e).clone();
                         *self.f.blocks[b.index()].insts.last_mut().expect("the element") = v;
                     }
-                    _ => self.f.blocks[b.index()].insts.push(v),
+                    _ => {
+                        self.f.blocks[b.index()].insts.push(v);
+                        if read.get(&v).is_some_and(|&n| n > 2) && !matches!(self.f.inst(v), Inst::Phi(_)) {
+                            let w = self.x86_word(v);
+                            words.insert(v, w);
+                        }
+                    }
                 }
             }
         }
-        self.drop_unread_lanes();
+    }
+
+    /// The bit `i` of an integer, or its opposite, as 0 or 1.
+    fn bit(&mut self, word: Value, i: usize, not: bool) -> Value {
+        let x = self.bin_k(BinOp::And, word, 1 << i);
+        let zero = self.zero(self.ty(x));
+        self.icmp(if not { ICond::Eq } else { ICond::Ne }, x, zero)
     }
 
     // --- Loads and stores under a mask -------------------------------------------------
@@ -1094,29 +1320,51 @@ impl Fx<'_, '_> {
         if self.cx.arch != Arch::X86_64 || !self.has_avx() || self.constants(mask) {
             return None;
         }
-        let (vt, n) = self.vector_lanes(ty)?;
-        let lane = vt.lane()?;
-        if n != mask.len() || lane.bytes() < 4 || self.form(vt, value) == Form::Scalars {
+        let s = self.shape(ty)?;
+        let bytes = s.vt.lane()?.bytes();
+        let narrow = s.n < s.vt.lanes() as usize;
+        if s.n * s.count != mask.len() || narrow || bytes < 4 || mask.len() != value.len() {
             return None;
         }
+        if s.pieces().any(|r| self.form(s.vt, &value[r]) == Form::Scalars) {
+            return None;
+        }
+        let its = s.pieces().map(|r| self.mask_in(Self::mask_type(s.vt), &mask[r])).collect::<Option<Vec<_>>>()?;
+        let mut out = vec![];
+        for (i, (r, m)) in s.pieces().zip(its).enumerate() {
+            let p = self.ptr_add_k(p, (i * s.bytes()) as i64);
+            out.extend(self.piece_masked(s, p, m, &value[r], store));
+        }
+        Some(out)
+    }
+
+    fn piece_masked(
+        &mut self,
+        s: Shape,
+        p: Value,
+        (m, not): (Value, bool),
+        value: &[Value],
+        store: bool,
+    ) -> Vec<Value> {
+        let (vt, n) = (s.vt, s.n);
+        let lane = vt.lane().expect("a vector");
         let it = Self::mask_type(vt);
-        let (m, not) = self.mask_in(it, mask)?;
-        let m = if not { self.vnot(m) } else { m };
+        let m = self.alike((m, not), false);
         let integers = !lane.is_float() && cpu::current().has(Features::AVX2);
         let stored = store.then(|| self.pack(vt, value));
         let asm = Asm::masked(vt, m, p, stored, integers);
         let r = self.push(Inst::Asm(Box::new(asm)), (!store).then_some(vt));
         if store {
-            return Some(vec![]);
+            return vec![];
         }
         // The lanes left out are zeros.
         if self.splatted(value) == Some(0) {
-            return Some(self.unpack_n(r, n));
+            return self.unpack_n(r, n);
         }
         let other = self.pack(vt, value);
         let (x, y) = (self.vbitcast(r, it), self.vbitcast(other, it));
         let r = self.choose(m, x, y);
         let r = self.vbitcast(r, vt);
-        Some(self.unpack_n(r, n))
+        self.unpack_n(r, n)
     }
 }

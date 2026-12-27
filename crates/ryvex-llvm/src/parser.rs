@@ -1335,11 +1335,12 @@ impl Parser {
                 if op == "icmp" { InstKind::Icmp { cond, ty, a, b } } else { InstKind::Fcmp { cond, ty, a, b } }
             }
             op if CAST_OPS.contains(&op) => {
-                self.skip_flags();
+                let flags = self.flags();
+                let small = (op == "trunc" && (flags.nsw || flags.nuw)).then_some(flags.nsw);
                 let value = self.typed()?;
                 self.expect_ident("to")?;
                 let to = self.ty()?;
-                InstKind::Cast { op: op.to_string(), value, to }
+                InstKind::Cast { op: op.to_string(), value, to, small }
             }
             "select" => {
                 self.skip_flags();

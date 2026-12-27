@@ -19,6 +19,7 @@ use crate::funclets;
 use crate::labels;
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
+use crate::pieces::Shape;
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Lane, Linkage, Module, Term, Type,
@@ -1208,10 +1209,10 @@ struct VaArea {
 /// leaves, its type and its incoming pairs.
 type PendingPhi<'m> = (Vec<Value>, Ty, &'m [(Operand, String)]);
 
-/// A phi of a vector (see [`crate::vectors`]), filled in the same way: the
-/// phi of the IR, its type, the number of elements, the type of LLVM, the
-/// incoming pairs.
-type PendingVectorPhi<'m> = (Value, Type, usize, Ty, &'m [(Operand, String)]);
+/// A phi of a vector (see [`crate::vectors`]), or of a piece of one, filled
+/// in the same way: the phi of the IR, how the vector is held, the first
+/// element of the piece, the type of LLVM, the incoming pairs.
+type PendingVectorPhi<'m> = (Value, Shape, usize, Ty, &'m [(Operand, String)]);
 
 pub(crate) struct Fx<'a, 'm> {
     pub cx: &'a ModCx<'m>,
@@ -1278,9 +1279,10 @@ pub(crate) struct Fx<'a, 'm> {
     pub cx16: bool,
     /// The vectors of `i1` held whole ([`crate::mask`]).
     pub masks: crate::mask::Masks,
-    /// Their phis: the mask, its type, the number of its elements, the type
-    /// of LLVM and its incoming pairs.
+    /// Their phis, as [`Fx::vphis`].
     mphis: Vec<PendingVectorPhi<'m>>,
+    /// The vectors held in several of the IR, or in a part of one.
+    pub pieces: crate::pieces::Pieces<'m>,
 }
 
 /// The translation of a function, and the operands of its `freeze`s, for
@@ -1317,6 +1319,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         cx16: crate::has_cx16(cx.m, lf),
         masks: Default::default(),
         mphis: vec![],
+        pieces: Default::default(),
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -1613,7 +1616,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     /// from the address of the instruction being translated, when what it
     /// says of that address ([`Fx::access_align`]) leaves it below the
     /// bytes the access takes (see [`ryvex_ir::Function::align`]).
-    fn misaligned(&mut self, v: Value, ty: Type, off: i64) {
+    pub(crate) fn misaligned(&mut self, v: Value, ty: Type, off: i64) {
         let at = self.below(ty, off);
         if at != 0 {
             self.f.set_align(v, at);
@@ -2138,7 +2141,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         // at the end of its block.
         let vphis = std::mem::take(&mut self.vphis).into_iter().map(|p| (p, false));
         let mphis = std::mem::take(&mut self.mphis).into_iter().map(|p| (p, true));
-        for ((p, vt, n, ty, incoming), mask) in vphis.chain(mphis) {
+        for ((p, shape, at, ty, incoming), mask) in vphis.chain(mphis) {
             let mut list: Vec<(Block, Value)> = vec![];
             for (op, pred) in incoming {
                 let Some(&end) = self.ends.get(pred) else { continue };
@@ -2148,10 +2151,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let saved = self.cur;
                 self.cur = end;
                 let vals = self.operand(&ty, op)?;
-                if vals.len() != n {
+                if vals.len() != shape.n * shape.count {
                     return err("a phi of values of different types");
                 }
-                let v = if mask { self.mask_whole(vt, &vals) } else { self.pack(vt, &vals) };
+                let vals = &vals[at..at + shape.n];
+                let v = if mask { self.mask_whole(shape.vt, vals) } else { self.pack_clean(shape.vt, vals) };
                 self.cur = saved;
                 list.push((end, v));
             }
@@ -2604,7 +2608,24 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     // --- Instructions --------------------------------------------------------------
 
+    /// A phi of a vector of the IR, still without its values, among those
+    /// that start the block.
+    fn vector_phi(&mut self, vt: Type) -> Value {
+        let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
+        let block = &mut self.f.blocks[self.cur.index()];
+        let at = block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
+        block.insts.insert(at, v);
+        v
+    }
+
     fn inst(&mut self, k: &'m InstKind) -> Result<Vec<Value>, Error> {
+        self.pieces.apart = self.is_apart(k);
+        let r = self.any_inst(k);
+        self.pieces.apart = false;
+        r
+    }
+
+    fn any_inst(&mut self, k: &'m InstKind) -> Result<Vec<Value>, Error> {
         Ok(match k {
             InstKind::Bin { op, ty, a, b, contract, nsw, nuw } => {
                 let x = self.operand(ty, a)?;
@@ -2672,12 +2693,19 @@ impl<'a, 'm> Fx<'a, 'm> {
                     Ok(out)
                 })?
             }
-            InstKind::Cast { op, value, to } => {
+            InstKind::Cast { op, value, to, small } => {
                 let v = self.typed(value)?;
                 if let Some(r) = self.mask_convert(op, &value.ty, &v, to) {
                     return Ok(r);
                 }
-                match self.vector_convert(op, &value.ty, &v, to) {
+                let whole = match op.as_str() {
+                    "trunc" | "zext" | "sext" => self.vector_resize(op, &value.ty, &v, to, *small),
+                    "bitcast" => {
+                        self.vector_convert(op, &value.ty, &v, to).or_else(|| self.scalar_bits(&value.ty, &v, to))
+                    }
+                    _ => self.vector_convert(op, &value.ty, &v, to),
+                };
+                match whole {
                     Some(r) => r,
                     None => self.convert(op, &value.ty, v, to)?,
                 }
@@ -2741,7 +2769,8 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Load { ty, ptr, volatile, align, .. } => {
                 let p = self.scalar_op(ptr)?;
                 (self.access_align, self.volatile) = (*align, *volatile);
-                let r = match self.vector_load(ty, p).filter(|_| !*volatile) {
+                let whole = if *volatile { None } else { self.vector_load(ty, p) };
+                let r = match whole {
                     Some(r) => Ok(r),
                     None => self.load_value(ty, p),
                 };
@@ -2767,23 +2796,24 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let wrap = nsw.join(if *nuw { Wrap::NUW } else { Wrap::NONE });
                 self.gep_values(source, base, indices, wrap)?
             }
-            InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.vector_lanes(ty) => {
-                let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
-                let block = &mut self.f.blocks[self.cur.index()];
-                let at =
-                    block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
-                block.insts.insert(at, v);
-                self.vphis.push((v, vt, n, ty.clone(), incoming));
-                self.unpack_n(v, n)
+            InstKind::Phi { ty, incoming } if let Some(s) = self.shape(ty) => {
+                let mut out = vec![];
+                for r in s.pieces() {
+                    let v = self.vector_phi(s.vt);
+                    self.stays_clean(v, s.n);
+                    self.vphis.push((v, s, r.start, ty.clone(), incoming));
+                    out.extend(self.unpack_n(v, s.n));
+                }
+                out
             }
-            InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.mask_of_phi(ty, incoming) => {
-                let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
-                let block = &mut self.f.blocks[self.cur.index()];
-                let at =
-                    block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
-                block.insts.insert(at, v);
-                self.mphis.push((v, vt, n, ty.clone(), incoming));
-                self.phi_elements(v, n)
+            InstKind::Phi { ty, incoming } if let Some(s) = self.mask_of_phi(ty, incoming) => {
+                let mut out = vec![];
+                for r in s.pieces() {
+                    let v = self.vector_phi(s.vt);
+                    self.mphis.push((v, s, r.start, ty.clone(), incoming));
+                    out.extend(self.phi_elements(v, s.n));
+                }
+                out
             }
             InstKind::Phi { ty, incoming } => {
                 let leaves = self.leaves(ty)?;
@@ -2910,7 +2940,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                         let off = self.bin_k_any(i, size);
                         let p = self.ptr_add(s, off);
                         self.store_value(&e, x, p)?;
-                        self.load_value(&vector.ty, s)?
+                        let whole = if self.has_masks() { self.vector_load(&vector.ty, s) } else { None };
+                        match whole {
+                            Some(r) => r,
+                            None => self.load_value(&vector.ty, s)?,
+                        }
                     }
                 }
             }
@@ -2927,21 +2961,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                     return err("shufflevector of a value of another type");
                 }
                 let (m, _) = self.lanes(&mask.ty)?;
-                let picks: Vec<Option<usize>> = match &mask.value {
-                    Operand::Const(Const::Aggregate(items)) => items
-                        .iter()
-                        .map(|(_, c)| match c {
-                            Const::Int(i) => Some(*i as usize),
-                            _ => None,
-                        })
-                        .collect(),
-                    Operand::Const(Const::Zero) => vec![Some(0); m],
-                    Operand::Const(Const::Undef | Const::Poison) => vec![None; m],
-                    Operand::Const(Const::Splat(item)) => match item.1 {
-                        Const::Int(i) => vec![Some(i as usize); m],
-                        _ => vec![None; m],
-                    },
-                    _ => return err("shufflevector with a mask that is not a constant"),
+                let Some(picks) = crate::keep::picks_of(&mask.value, m) else {
+                    return err("shufflevector with a mask that is not a constant");
                 };
                 let rty = Ty::Vector(m as u64, Box::new(e.clone()));
                 if let Some(r) = self.vector_shuffle(&a.ty, &rty, &x, &y, &picks) {
@@ -2954,7 +2975,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         Some(i) if i < 2 * n => out.extend_from_slice(&y[(i - n) * per..(i - n + 1) * per]),
                         _ => {
                             for l in self.leaves(&e)? {
-                                out.push(self.zero(l.ty));
+                                out.push(self.undefined(l.ty));
                             }
                         }
                     }
@@ -2962,7 +2983,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 out
             }
             InstKind::Freeze(v) => {
-                let r = self.typed(v)?;
+                let r: Vec<Value> = self.typed(v)?.into_iter().map(|e| self.settled(e)).collect();
                 // The lanes of a vector may be read through it alone.
                 for &v in &r {
                     self.frozen.push(v);
@@ -3036,7 +3057,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         let size = self.lay().size(ty)?;
         let align = self.lay().align(ty)?;
         let s = self.slot(size, align)?;
-        self.store_value(ty, v.to_vec(), s)?;
+        if !self.has_masks() || !self.vector_store(ty, v, s)? {
+            self.store_value(ty, v.to_vec(), s)?;
+        }
         Ok(s)
     }
 
