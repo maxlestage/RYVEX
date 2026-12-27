@@ -477,7 +477,7 @@ impl Lower<'_> {
                     },
                     UnOp::FNeg => self.e(Inst::FAlu { op: FOp::Sgnjn, double: t == Type::F64, dst: d, a: ra, b: ra }),
                     UnOp::FSqrt => self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, a: ra, b: ra }),
-                    _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),
+                    op => round(self, op, t == Type::F64, d, ra),
                 }
             }
             I::Icmp(c, a, b) => self.icmp(v, c, a, b),

@@ -27,13 +27,17 @@ fn below_half(t: Type) -> f64 {
 ///
 /// The others are computed on `a = |x|` (a choice of `x` and `-x`):
 ///
-/// - `n`, `a` to the nearest integer, the even one between two: the
-///   native `fnearest` if any, otherwise `(a + 2^52) - 2^52` (`2^23` for
-///   `f32`), whose sum, between `2^52` and `2^53`, where the floats are the
-///   integers, rounds `a` in the default rounding mode, and whose
-///   difference is exact. Right for `a < 2^52` only, the others kept;
-/// - `t = n > a ? n - 1 : n`, `a` toward zero;
-/// - for `fround`, `t + 1` when `a - t` (exact) is a half or more;
+/// - `n`, `a` to an integer next to it: the native `fnearest` if any,
+///   otherwise `(a + 2^52) - 2^52` (`2^23` for `f32`), whose sum, between
+///   `2^52` and `2^53`, where the floats are the integers, rounds `a` in the
+///   rounding mode of the processor, and whose difference is exact. Right
+///   for `a < 2^52` only, the others kept;
+/// - `t = n > a ? n - 1 : n`, `a` toward zero, whatever that mode is;
+/// - for `fround`, `t + 1` when `a - t` (exact) is a half or more; for
+///   `fnearest`, when it is more than a half, or a half with an odd `t`,
+///   whose half is no integer;
+/// - a zero made positive (that of a difference is negative where the
+///   processor rounds down);
 ///
 /// then the sign of `x` given back (`-m` for a negative `x`), and for
 /// `ffloor` (`fceil`) one taken off (added) when that is above (below)
@@ -154,7 +158,7 @@ impl Emit<'_> {
             self.bin(BinOp::FSub, s, big)
         };
         let one = self.k(1.0);
-        let m = if op == UnOp::FNearest {
+        let m = if op == UnOp::FNearest && native(UnOp::FNearest, t) {
             n
         } else {
             let above = self.cmp(FCond::Gt, n, a);
@@ -166,10 +170,25 @@ impl Emit<'_> {
                 let up = self.cmp(FCond::Ge, frac, half);
                 let more = self.bin(BinOp::FAdd, tr, one);
                 self.select(up, more, tr)
+            } else if op == UnOp::FNearest {
+                let frac = self.bin(BinOp::FSub, a, tr);
+                let half = self.k(0.5);
+                let above = self.cmp(FCond::Gt, frac, half);
+                let tie = self.cmp(FCond::Eq, frac, half);
+                let h = self.bin(BinOp::FMul, tr, half);
+                let s = self.bin(BinOp::FAdd, h, big);
+                let near = self.bin(BinOp::FSub, s, big);
+                let odd = self.cmp(FCond::Ne, near, h);
+                let odd_tie = self.add(Inst::Bin(BinOp::And, tie, odd, Wrap::NONE), Type::I8);
+                let up = self.add(Inst::Bin(BinOp::Or, above, odd_tie, Wrap::NONE), Type::I8);
+                let more = self.bin(BinOp::FAdd, tr, one);
+                self.select(up, more, tr)
             } else {
                 tr
             }
         };
+        let some = self.cmp(FCond::Ne, m, zero);
+        let m = self.select(some, m, zero);
         let minus_m = self.add(Inst::Unary(UnOp::FNeg, m), t);
         let mut s = self.select(neg, minus_m, m);
         if matches!(op, UnOp::FFloor | UnOp::FCeil) {

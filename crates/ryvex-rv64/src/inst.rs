@@ -12,11 +12,11 @@
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
 
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg};
 use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
-use ryvex_ir::ByteOrder;
+use ryvex_ir::{ByteOrder, UnOp};
 
 pub const ZERO: u8 = 0;
 pub const RA: u8 = 1;
@@ -248,6 +248,8 @@ pub enum FOp {
     Sgnj,
     /// Negated sign injection: with equal operands, a negation.
     Sgnjn,
+    /// Exclusive or of the signs: with equal operands, the absolute value.
+    Sgnjx,
     /// The square root of the first operand; the second is not read.
     Sqrt,
 }
@@ -255,13 +257,14 @@ pub enum FOp {
 impl FOp {
     fn code(self) -> (u32, u32) {
         match self {
-            FOp::Add => (0, RNE),
-            FOp::Sub => (1, RNE),
-            FOp::Mul => (2, RNE),
-            FOp::Div => (3, RNE),
+            FOp::Add => (0, DYN),
+            FOp::Sub => (1, DYN),
+            FOp::Mul => (2, DYN),
+            FOp::Div => (3, DYN),
             FOp::Sgnj => (4, 0),
             FOp::Sgnjn => (4, 1),
-            FOp::Sqrt => (11, RNE),
+            FOp::Sgnjx => (4, 2),
+            FOp::Sqrt => (11, DYN),
         }
     }
 }
@@ -284,12 +287,30 @@ pub enum IntKind {
     Lu = 3,
 }
 
-/// Round to nearest, ties to even.
+/// Round to nearest, ties to even: the conversions that are always exact,
+/// and those of `roundeven`.
 const RNE: u32 = 0;
-/// Round as the register `frm` says.
+/// Round as the register `frm` says: every operation that rounds, as clang
+/// has them, for a program that calls `fesetround` whatever its functions
+/// say of the environment of floats.
 const DYN: u32 = 7;
 /// Round towards zero.
 const RTZ: u32 = 1;
+
+/// The rounding mode in which a conversion to an integer computes a rounding
+/// of the IR.
+fn rounding_mode(op: UnOp) -> u32 {
+    match op {
+        UnOp::FNearest => RNE,
+        UnOp::FTrunc => RTZ,
+        // Down, up, to nearest with ties away from zero.
+        UnOp::FFloor => 2,
+        UnOp::FCeil => 3,
+        UnOp::FRound => 4,
+        UnOp::FRint => DYN,
+        _ => unreachable!("not a rounding"),
+    }
+}
 
 /// How a value of the frame is read or written: an integer register (64
 /// bits, or 32 on RISC-V 32), `f32`, `f64`.
@@ -513,7 +534,17 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
-    /// Integer to float, rounded to nearest.
+    /// The float `src` rounded to an integer by `op` where `small` is not 0
+    /// (its magnitude is below 2^52, or 2^23 for an `f32`), else itself:
+    /// see [`round`].
+    RoundInt {
+        op: UnOp,
+        double: bool,
+        dst: Reg,
+        src: Reg,
+        small: Reg,
+    },
+    /// Integer to float, rounded as `frm` says.
     CvtIF {
         double: bool,
         from: IntKind,
@@ -588,6 +619,11 @@ impl MachInst for Inst {
             | Inst::MovFI { dst, src, .. }
             | Inst::FToI { dst, src, .. } => {
                 f(src, Use);
+                f(dst, Def)
+            }
+            Inst::RoundInt { dst, src, small, .. } => {
+                f(src, Use);
+                f(small, Use);
                 f(dst, Def)
             }
             Inst::LoadImm { dst, .. }
@@ -792,6 +828,23 @@ fn fits12(x: i64) -> bool {
     (-2048..2048).contains(&x)
 }
 
+/// The float `src` of 64 bits (`double`) or 32 rounded to an integer by `op`,
+/// into `dst`, as clang computes it: by a conversion to an integer and back
+/// in the rounding mode of `op`, exact whatever that of the program, where
+/// the number may have a fraction (an integer, an infinity or a NaN is
+/// itself). One of 64 bits needs the integers of RISC-V 64.
+pub fn round(l: &mut impl crate::asm::Selection, op: UnOp, double: bool, dst: Reg, src: Reg) {
+    let (bits, magnitude, big) = (l.temporary(Class::Int), l.temporary(Class::Float), l.temporary(Class::Float));
+    let small = l.temporary(Class::Int);
+    let imm = if double { (1u64 << 52) as f64 } else { (1u64 << 23) as f64 };
+    let imm = if double { imm.to_bits() } else { u64::from((imm as f32).to_bits()) };
+    l.emit(Inst::LoadImm { dst: bits, imm });
+    l.emit(Inst::MovIF { double, dst: big, src: bits });
+    l.emit(Inst::FAlu { op: FOp::Sgnjx, double, dst: magnitude, a: src, b: src });
+    l.emit(Inst::FCmp { op: FCmpOp::Lt, double, dst: small, a: magnitude, b: big });
+    l.emit(Inst::RoundInt { op, double, dst, src, small });
+}
+
 /// Writes the heads of loops that end in a table of jumps again at the end
 /// of the blocks that jump to them ([`ryvex_codegen::switches`]). Gives the
 /// blocks nothing reaches any more, which write no code.
@@ -852,10 +905,6 @@ pub struct Asm {
     pub align: u32,
     /// Code for RISC-V 32: registers and constants of 32 bits.
     pub xlen32: bool,
-    /// The operations on floats round as the processor is told to
-    /// (`frm`), not to nearest whatever it says: for the functions that
-    /// read the environment of floats ([`ryvex_ir::Function::strict_float`]).
-    pub dynamic_rounding: bool,
 }
 
 impl Asm {
@@ -871,13 +920,7 @@ impl Asm {
             unwind: Unwind::default(),
             align: 4,
             xlen32: false,
-            dynamic_rounding: false,
         }
-    }
-
-    /// The rounding mode of an operation that would round to nearest.
-    fn rounding(&self) -> u32 {
-        if self.dynamic_rounding { DYN } else { RNE }
     }
 
     /// An assembler for RISC-V 32 (RV32IMAFD).
@@ -1304,13 +1347,12 @@ impl Asm {
             }
             Inst::FAlu { op, double, dst, a, b } => {
                 let (f5, rm) = op.code();
-                let rm = if matches!(op, FOp::Sgnj | FOp::Sgnjn) { rm } else { self.rounding() };
                 // The field of the second operand of a square root is 0.
                 let b = if *op == FOp::Sqrt { 0 } else { r(b) };
                 self.word(enc_fp(f5, *double, r(dst), r(a), b, rm))
             }
             Inst::FMadd { opcode, double, dst, a, b, c } => {
-                self.word(enc_r4(*opcode, *double, r(dst), r(a), r(b), r(c), self.rounding()))
+                self.word(enc_r4(*opcode, *double, r(dst), r(a), r(b), r(c), DYN))
             }
             Inst::FMov { dst, src } => {
                 if dst != src {
@@ -1319,10 +1361,32 @@ impl Asm {
             }
             Inst::FCmp { op, double, dst, a, b } => self.word(enc_fp(0x14, *double, r(dst), r(a), r(b), *op as u32)),
             Inst::CvtIF { double, from, dst, src } => {
-                self.word(enc_fp(0x1a, *double, r(dst), r(src), *from as u8, self.rounding()))
+                let exact = *double && matches!(from, IntKind::W | IntKind::Wu);
+                self.word(enc_fp(0x1a, *double, r(dst), r(src), *from as u8, if exact { RNE } else { DYN }))
             }
             Inst::CvtFF { to_double, dst, src } => {
-                self.word(enc_fp(0x08, *to_double, r(dst), r(src), !*to_double as u8, self.rounding()))
+                let rm = if *to_double { RNE } else { DYN };
+                self.word(enc_fp(0x08, *to_double, r(dst), r(src), !*to_double as u8, rm))
+            }
+            Inst::RoundInt { op, double, dst, src, small } => {
+                let (d, s, rm) = (r(dst), r(src), rounding_mode(*op));
+                // The conversion loses the sign of a zero, which the operand
+                // gives back: it stays until then. Of the two registers for
+                // values in memory, one is not that of the operand.
+                let through = match (d == s, s == F0 + 30) {
+                    (false, _) => d,
+                    (true, true) => F0 + 31,
+                    (true, false) => F0 + 30,
+                };
+                if d != s {
+                    self.word(enc_fp(4, true, d, s, s, 0));
+                }
+                let end = self.branch_fwd(Cond::Eq, r(small), ZERO);
+                let kind = if *double { IntKind::L } else { IntKind::W } as u8;
+                self.word(enc_fp(0x18, *double, AT, s, kind, rm));
+                self.word(enc_fp(0x1a, *double, through, AT, kind, rm));
+                self.word(enc_fp(4, *double, d, through, s, 0));
+                self.here(end);
             }
             Inst::MovIF { double, dst, src } => self.word(enc_fp(0x1e, *double, r(dst), r(src), 0, 0)),
             Inst::MovFI { double, dst, src } => self.word(enc_fp(0x1c, *double, r(dst), r(src), 0, 0)),
@@ -1431,6 +1495,42 @@ impl Asm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operations that round do it as `frm` says; the conversions that
+    /// are always exact have the mode an assembler writes for them, and
+    /// those to integers the one C asks.
+    #[test]
+    fn rounding_modes() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 16,
+            outgoing: 0,
+            home: 0,
+        };
+        let mode = |inst: Inst| {
+            let mut asm = Asm::new(0, vec![]);
+            asm.emit(&inst, &frame, None);
+            asm.code.chunks(4).map(|w| w[1] >> 4 & 7).max().unwrap() as u32
+        };
+        let (dst, a) = (Reg::phys(FA0), Reg::phys(FA0 + 1));
+        for double in [false, true] {
+            for op in [FOp::Add, FOp::Sub, FOp::Mul, FOp::Div, FOp::Sqrt] {
+                assert_eq!(mode(Inst::FAlu { op, double, dst, a, b: a }), DYN, "{op:?}");
+            }
+            assert_eq!(mode(Inst::FMadd { opcode: fmadd(false, false), double, dst, a, b: a, c: a }), DYN);
+            assert_eq!(mode(Inst::CvtIF { double, from: IntKind::L, dst, src: Reg::phys(A0) }), DYN);
+            let word = mode(Inst::CvtIF { double, from: IntKind::W, dst, src: Reg::phys(A0) });
+            assert_eq!(word, if double { RNE } else { DYN });
+            assert_eq!(mode(Inst::CvtFF { to_double: double, dst, src: a }), if double { RNE } else { DYN });
+        }
+        let mut asm = Asm::new(0, vec![]);
+        asm.emit(&Inst::FToI { double: true, signed: true, bits: 64, dst: Reg::phys(A0), src: a }, &frame, None);
+        // fcvt.l.d a0, fa1, rtz.
+        assert_eq!(asm.code[4..8], 0xc225_9553u32.to_le_bytes());
+    }
 
     #[test]
     fn known_encodings() {

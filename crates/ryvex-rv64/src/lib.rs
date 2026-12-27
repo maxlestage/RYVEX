@@ -131,8 +131,6 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     let f = &*ryvex_codegen::unaligned::expand(f, UNALIGNED);
     // The operations on bits, which the base processor has no instruction for.
     let f = &*ryvex_codegen::bits::expand(f, false, &|_, _| false);
-    // The roundings of floats the processor has no instruction for (none).
-    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     ryvex_codegen::results::refuse_convs(f, "RISC-V", &[])?;
     ryvex_codegen::results::refuse(f, "RISC-V 64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::for_arch(f, Arch::Riscv64);
@@ -187,7 +185,6 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     let mut forms = vec![];
     loop {
         let mut asm = Asm::new(lowered.code.blocks.len(), forms);
-        asm.dynamic_rounding = f.strict_float;
         asm.unwind = Unwind::of(&prepared.func);
         // Prologue.
         asm.enter(frame.home);

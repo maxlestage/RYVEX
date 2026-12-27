@@ -219,8 +219,9 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     );
     // The operations on bits, which the base processor has no instruction for.
     let f = &*ryvex_codegen::bits::expand(f, true, &|_, _| false);
-    // The roundings of floats the processor has no instruction for (none).
-    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
+    // The roundings of floats, by conversions to an integer: of 32 bits
+    // here, not enough for an `f64`.
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, t| t == Type::F32);
     ryvex_codegen::results::refuse_convs(f, "RISC-V 32", &[])?;
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
@@ -275,7 +276,6 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     let mut forms = vec![];
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
-        asm.dynamic_rounding = f.strict_float;
         // Prologue: sw ra and s0 at the top of the frame, s0 = the entry sp.
         // The rules of call frame information follow it as on RISC-V 64:
         // a debugger finds the frame of the caller with them.

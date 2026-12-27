@@ -2923,6 +2923,27 @@ fn threads_and_the_environment_of_floats(m: Machine) {
     }
 }
 
+/// Functions that say nothing of the environment of floats, called in each
+/// rounding mode (`linux/rounding_modes.c`): each target gives what clang
+/// gives on RISC-V 64, bit for bit. (Not x86-64, whose `round` is right to
+/// nearest only, as clang's with SSE4.1.)
+#[test]
+fn functions_called_in_every_rounding_mode() {
+    let Some(clang) = RISCV64.tools() else { return };
+    let Some(libc) = RISCV64.libc(clang) else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/rounding_modes.c");
+    let want = glibc_run(RISCV64, &libc, &source, false, Level::O0, &[]);
+    assert!(want.1 && want.0.lines().count() > 500, "{}", want.2);
+    for m in [RISCV64, I686, AARCH64, LOONGARCH64, PPC64LE, S390X, MIPS64EL, SPARC64, ARMV7_GLIBC] {
+        let Some(libc) = m.tools().and_then(|clang| m.libc(clang)) else { continue };
+        for level in [Level::O0, Level::O2] {
+            let got = glibc_run(m, &libc, &source, true, level, &[]);
+            assert!(got.1, "{} at {level:?}: {}", m.name(), got.2);
+            assert!(got.0 == want.0, "{} at {level:?}: {}", m.name(), difference(&got.0, &want.0));
+        }
+    }
+}
+
 /// The same conversions, `linux/fenv_integers.c`, on RISC-V 32, which has no
 /// C library here: the rounding mode and the exceptions are read and written
 /// by functions clang compiles.
