@@ -69,17 +69,20 @@ pub fn min_max(f: &Function, c: Blend) -> Option<MinMax> {
 
 /// The instructions of a block that a choice which `taken` says the
 /// backend makes whole leaves out: read only there, and made in the block.
-/// `taken` says whether the comparison is left out too.
+/// `taken` says whether the comparison is left out too. An instruction left
+/// out is no choice of its own: what it reads is made for the one that
+/// leaves it out.
 pub fn left_out(
     f: &Function,
     insts: &[Value],
     uses: &[u32],
     taken: &dyn Fn(Blend) -> Option<bool>,
 ) -> Vec<(Value, Vec<Value>)> {
-    let mut out = vec![];
-    for &v in insts {
+    let mut out: Vec<(Value, Vec<Value>)> = vec![];
+    for &v in insts.iter().rev() {
         let once = |x: Value| uses[x.index()] == 1 && insts.contains(&x);
         if let Some(c) = blend(f, v)
+            && !out.iter().any(|(_, made)| made.contains(&v))
             && c.made.iter().all(|&m| once(m))
             && let Some(compared) = taken(c)
         {
@@ -179,5 +182,31 @@ b0:
         assert_eq!(of("uge", "v1"), Some((true, false)));
         assert_eq!(of("ugt", "v0"), Some((false, false)));
         assert_eq!(of("eq", "v0"), None);
+    }
+
+    /// `v7 ^ v8 & (v7 ^ v5)`, whose `v7 ^ v5` is a choice too when `v5`
+    /// is an `and`: it is left out, and `v5` is not.
+    #[test]
+    fn a_choice_in_a_choice() {
+        let text = "export fn @f(i32x4, i32x4) -> i32x4 {
+b0:
+  v0:i32x4 = param 0
+  v1:i32x4 = param 1
+  v7:i32x4 = vadd v0, v1
+  v8:i32x4 = vsub v0, v1
+  v4:i32x4 = vxor v0, v7
+  v5:i32x4 = vand v8, v4
+  v9:i32x4 = vxor v7, v5
+  v10:i32x4 = vand v1, v9
+  v11:i32x4 = vxor v7, v10
+  ret v11
+}
+";
+        let m = ryvex_ir::parse::module(text).expect("the text");
+        let f = &m.functions[0];
+        let insts = &f.blocks[0].insts;
+        assert!(blend(f, insts[6]).is_some() && blend(f, insts[8]).is_some());
+        let taken = left_out(f, insts, &f.use_counts(), &|_| Some(false));
+        assert_eq!(taken, [(insts[8], vec![insts[6], insts[7]])]);
     }
 }
