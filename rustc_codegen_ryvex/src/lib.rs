@@ -67,6 +67,7 @@ extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
 mod abi;
+mod asm;
 mod atomics;
 mod cache;
 mod constants;

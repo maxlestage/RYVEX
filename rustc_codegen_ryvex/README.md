@@ -60,6 +60,23 @@ the general registers the frames it crosses saved, not the float ones: a
 function with a landing block keeps no value in f14 to f31 across the calls
 that unwind to it, and saves them all for its caller.
 
+## Assembly
+
+On x86-64, AArch64 and RISC-V, the assembler of RYVEX (`ryvex-asm`) takes the
+three kinds of it, in the syntax of Intel or of AT&T on x86-64:
+
+- `asm!` in a function: the operands in registers of a class or of a name
+  with their modifiers, `out`, `lateout`, `inout`, `const`, `sym`, `label`,
+  `clobber_abi` and the options. Vectors of 16 bytes are values, those of 32
+  with `-C target-feature=+avx`.
+- `global_asm!`, and the functions that are assembly alone
+  (`#[unsafe(naked)]`): an object joined to that of the crate, each of which
+  sees the symbols of the other.
+
+What the assembler does not know in `asm!` is said when the crate is
+compiled, with a warning, and traps if it is reached; in the others, it is an
+error.
+
 ## Other architectures
 
 The backend follows the target of the session. The static musl targets are the
@@ -407,7 +424,8 @@ An error stops the build: targets other than x86-64, AArch64, RISC-V 64,
 LoongArch 64 and little-endian PowerPC 64 on Linux.
 
 A warning is emitted and the construct traps if it is reached: inline and
-global assembly, unsized arguments, `f16`/`f128`, SIMD vectors across
+global assembly on LoongArch and PowerPC, `asm!` that may unwind, with values
+of 64 bytes or in `ah`, `bh`, `ch` and `dh`, unsized arguments, `f16`/`f128`, SIMD vectors across
 `extern "C"` calls, definitions of variadic functions. On PowerPC, after a
 structure of several `f32` with floats in the float registers, an argument
 whose floats are partly in the last float registers and partly not.

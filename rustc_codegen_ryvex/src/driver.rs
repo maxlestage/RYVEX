@@ -10,9 +10,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use rustc_attr_ir::Linkage as RustLinkage;
-use rustc_codegen_ssa::base::allocator_kind_for_codegen;
+use rustc_codegen_ssa::base::{allocator_kind_for_codegen, codegen_global_asm};
+use rustc_codegen_ssa::mir::naked_asm::codegen_naked_asm;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
-use rustc_middle::mono::{MonoItem, MonoItemPartitions};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mono::{MonoItem, MonoItemData, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::output::OutputType;
 use ryvex_cache::incremental::Incremental;
@@ -32,30 +34,36 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let mut cx = ModuleCx::new(tcx);
 
     // Each item once, seen as the unit that shows it most.
-    let mut items: Vec<(MonoItem<'_>, Linkage)> = vec![];
+    let mut items: Vec<(MonoItem<'_>, MonoItemData)> = vec![];
     let mut index: std::collections::HashMap<MonoItem<'_>, usize> = std::collections::HashMap::new();
     for cgu in codegen_units {
         for (item, data) in cgu.items_in_deterministic_order(tcx) {
-            let linkage = linkage_of(data.linkage);
             match index.get(&item) {
                 Some(&i) => {
-                    if seen(linkage) > seen(items[i].1) {
-                        items[i] = (item, linkage);
+                    if seen(linkage_of(data.linkage)) > seen(linkage_of(items[i].1.linkage)) {
+                        items[i] = (item, data);
                     }
                 }
                 None => {
                     index.insert(item, items.len());
-                    items.push((item, linkage));
+                    items.push((item, data));
                 }
             }
         }
     }
 
-    for (item, linkage) in items {
+    for (item, data) in items {
+        let linkage = linkage_of(data.linkage);
         match item {
             MonoItem::Fn(instance) => {
                 let name = cx.symbol(instance);
                 if !cx.defined.insert(name.clone()) {
+                    continue;
+                }
+                // A function that is assembly alone.
+                let attrs = tcx.codegen_instance_attrs(instance.def);
+                if attrs.flags.contains(CodegenFnAttrFlags::NAKED) && cx.machine().is_some() {
+                    codegen_naked_asm(&mut cx, instance, data);
                     continue;
                 }
                 let f = lower_instance(&mut cx, instance, name, linkage);
@@ -63,6 +71,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
                 cx.module.functions.push(f);
             }
             MonoItem::Static(def_id) => cx.define_static(def_id, linkage),
+            MonoItem::GlobalAsm(item) if cx.machine().is_some() => codegen_global_asm(&mut cx, item),
             MonoItem::GlobalAsm(_) => cx.unsupported("global assembly", "the crate"),
         }
     }
@@ -92,7 +101,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{}.ryvex", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE)));
     let raw = std::mem::take(&mut cx.raw_functions);
-    let object = write_module(tcx, &cx.module, raw, &cx.tls_symbols, &name, Some(&incremental));
+    let object = write_module(tcx, &cx.module, raw, &cx.tls_symbols, &cx.assembly, &name, Some(&incremental));
     incremental.finish();
     let modules = vec![compiled(name, ModuleKind::Regular, object)];
 
@@ -100,7 +109,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         let module = shims::allocator_module(tcx, kind);
         dump(&module);
         let name = format!("{}.allocator", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE));
-        let object = write_module(tcx, &module, vec![], &Default::default(), &name, None);
+        let object = write_module(tcx, &module, vec![], &Default::default(), "", &name, None);
         compiled(name, ModuleKind::Allocator, object)
     });
     CompiledModules { modules, allocator_module }
@@ -196,12 +205,14 @@ fn dump(module: &Module) {
 
 /// Compiles a module with the RYVEX backend of the target and writes its
 /// object file; with `incremental`, the backend takes the code of the
-/// functions the store holds, and keeps the code of the others.
+/// functions the store holds, and keeps the code of the others. `assembly`
+/// is that of the crate out of its functions.
 fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
     raw: Vec<ryvex_codegen::CompiledFunction>,
     tls_symbols: &std::collections::HashSet<String>,
+    assembly: &str,
     name: &str,
     incremental: Option<&Incremental<'_>>,
 ) -> PathBuf {
@@ -253,6 +264,10 @@ fn write_module(
     {
         tcx.dcx().fatal(format!("RYVEX: patching thread-local relocations failed: {e}"));
     }
+    let bytes = match crate::asm::joined(ryvex_asm::Machine::of(arch), assembly, bytes) {
+        Ok(b) => b,
+        Err(e) => tcx.dcx().fatal(format!("RYVEX: the assembly out of the functions: {e}")),
+    };
     let path = tcx.output_filenames(()).temp_path_for_cgu(OutputType::Object, name);
     if let Err(e) = std::fs::write(&path, bytes) {
         tcx.dcx().fatal(format!("RYVEX: cannot write {}: {e}", path.display()));

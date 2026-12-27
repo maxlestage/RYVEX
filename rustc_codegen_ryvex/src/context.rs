@@ -57,6 +57,8 @@ pub struct ModuleCx<'tcx> {
     /// Whether panics unwind in the crate being compiled (see
     /// [`crate::unwind`]).
     pub unwinds: bool,
+    /// The assembly of the crate out of its functions (see `asm`).
+    pub assembly: String,
     /// Constructs reported as unsupported, each once.
     reported: BTreeSet<String>,
     /// With `RYVEX_EXPLAIN`, the instance of each symbol named, as rustc
@@ -77,6 +79,7 @@ impl<'tcx> ModuleCx<'tcx> {
             writable_data: HashMap::new(),
             tls_symbols: HashSet::new(),
             unwinds: tcx.sess.panic_strategy().unwinds() && crate::unwind::arch_unwinds(&tcx.sess.target.arch),
+            assembly: String::new(),
             reported: BTreeSet::new(),
             names: crate::cache::explains().then(Default::default),
         }

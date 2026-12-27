@@ -276,6 +276,24 @@ pub fn expand(machine: Machine, intel: bool, template: &str, operands: &[Operand
     Ok(out)
 }
 
+/// A text in the syntax of Intel without the dollars before its numbers,
+/// which LLVM reads there as if they were not (`int $$0x29`, as the standard
+/// library of Rust stops a program of Windows).
+pub fn without_dollars(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let (before, dollars) = rest.split_at(at);
+        out.push_str(before);
+        rest = dollars.trim_start_matches('$');
+        let in_word = out.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.$@".contains(c));
+        if in_word || !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(&dollars[..dollars.len() - rest.len()]);
+        }
+    }
+    out + rest
+}
+
 /// The syntax of AT&T, or of Intel, of a text for x86 that has both:
 /// `{att|intel}`. The escapes `%{`, `%|` and `%}` are left as they are.
 pub fn dialect(template: &str, intel: bool) -> Result<String, String> {
@@ -302,4 +320,17 @@ pub fn dialect(template: &str, intel: bool) -> Result<String, String> {
         }
     }
     if inside.is_some() { Err("a brace of the assembly is not closed".into()) } else { Ok(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_dollars;
+
+    #[test]
+    fn a_number_of_intel_has_no_dollar() {
+        assert_eq!(without_dollars("int $$0x29\nmov eax, $5"), "int 0x29\nmov eax, 5");
+        for same in ["call a$1", "mov eax, $x", "nop", "$"] {
+            assert_eq!(without_dollars(same), same);
+        }
+    }
 }

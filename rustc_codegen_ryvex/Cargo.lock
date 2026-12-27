@@ -7,6 +7,7 @@ name = "rustc_codegen_ryvex"
 version = "0.1.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-asm",
  "ryvex-cache",
  "ryvex-codegen",
  "ryvex-ir",

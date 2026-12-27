@@ -75,16 +75,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             TerminatorKind::Yield { .. } => {
                 self.unsupported("coroutine yields");
             }
-            TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+            TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
                 // The hint of a loop that waits (`core::hint::spin_loop` on
-                // RISC-V) is the one piece of assembly RYVEX knows: nothing
-                // has to be done for it.
+                // RISC-V): nothing has to be done for it.
                 match targets.first() {
                     Some(&target) if operands.is_empty() && is_wait_hint(template) => {
                         let b = self.block(target);
                         self.jump(b);
                     }
-                    _ => self.unsupported("inline assembly"),
+                    _ => {
+                        if let Err(why) = self.lower_asm(template, operands, *options, targets) {
+                            self.unsupported(&format!("inline assembly ({why})"));
+                        }
+                    }
                 }
             }
         }
