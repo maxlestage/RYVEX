@@ -679,9 +679,10 @@ pub enum Inst {
         inst: Box<Inst>,
     },
     /// The same whose address is that of a place of the frame plus its
-    /// offset, `[rsp + n + index * scale + off]`: a value in memory (see
-    /// [`in_slot`]), without its value in a register first. Its base is
-    /// [`RIP`] too, until the frame is known.
+    /// offset, `[rsp + n + index * scale + off]`: a variable of the
+    /// function (see [`frame_operands`]) or a value in memory (see
+    /// [`in_slot`]), without its address or its value in a register first.
+    /// Its base is [`RIP`] too, until the frame is known.
     AtFrame {
         at: FrameRef,
         inst: Box<Inst>,
@@ -1748,6 +1749,49 @@ impl Inst {
             | Inst::StoreY { base, off, .. }
             | Inst::Lea { base, disp: off, .. } => Some((base, off)),
             _ => None,
+        }
+    }
+}
+
+/// Before allocation: the memory operands and the `lea`s whose base is the
+/// address of a variable in the frame, which one `lea reg, [rsp + n]`
+/// alone wrote, reach it from the frame ([`Inst::AtFrame`]): `mov eax, [rsp
+/// + 24]`, without the address in a register, nor computed again before
+/// each. The allocator takes out the `lea`s nothing reads any more.
+pub fn frame_operands(blocks: &mut [VBlock<Inst>]) {
+    use std::collections::HashMap;
+    let mut places: HashMap<Reg, Option<FrameRef>> = HashMap::new();
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaFrame { dst, at } = *inst
+            && dst.is_virt()
+        {
+            places.entry(dst).and_modify(|p| *p = None).or_insert(Some(at));
+        }
+    }
+    if places.is_empty() {
+        return;
+    }
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if matches!(inst, Inst::LeaFrame { .. }) {
+            continue;
+        }
+        inst.regs(&mut |r, a| {
+            if a != Access::Use
+                && let Some(p) = places.get_mut(r)
+            {
+                *p = None;
+            }
+        });
+    }
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        // A displacement far away stays with its register.
+        if let Some((base, off)) = inst.memory()
+            && (-1 << 20..1 << 20).contains(off)
+            && let Some(&Some(at)) = places.get(base)
+        {
+            *base = Reg::phys(RIP);
+            let inner = std::mem::replace(inst, Inst::Ud2);
+            *inst = Inst::AtFrame { at, inst: Box::new(inner) };
         }
     }
 }
@@ -3954,6 +3998,41 @@ mod tests {
         let add = Inst::FAlu { op: FOp::Add, double: true, dst: x, src: v };
         assert_eq!(there(add), Some((vec![0xf2, 0x0f, 0x58, 0x45, 0xf0], None)));
         assert_eq!(there(Inst::Mov { s: q, dst: a, src: v }), None);
+    }
+
+    /// What reads and writes a variable reaches it from the frame, with an
+    /// index too; an address that something else writes, or a value that is
+    /// stored, stays.
+    #[test]
+    fn variables_are_reached_from_the_frame() {
+        let (p, w, x) = (Reg::virt(0), Reg::virt(1), Reg::virt(2));
+        let at = FrameRef::Slot(0);
+        let load = |base| Inst::Load { s: Size::D, dst: x, base, index: None, off: 4 };
+        let store = Inst::Store { s: Size::Q, src: p, base: p, index: Some((x, 8)), off: 8 };
+        let insts = vec![
+            Inst::LeaFrame { dst: p, at },
+            Inst::LeaFrame { dst: w, at },
+            Inst::AluImm { op: Alu::Add, s: Size::Q, dst: w, imm: 8 },
+            load(p),
+            store,
+            load(w),
+        ];
+        let mut blocks = vec![VBlock { insts, succs: vec![], marks: vec![] }];
+        frame_operands(&mut blocks);
+        let insts = &mut blocks[0].insts;
+        assert!(
+            matches!(&insts[3], Inst::AtFrame { at: FrameRef::Slot(0), inst } if matches!(**inst, Inst::Load { off: 4, .. }))
+        );
+        // The address stored and the index are still read.
+        assert!(matches!(&insts[4], Inst::AtFrame { .. }));
+        let mut read = vec![];
+        insts[4].regs(&mut |r, a| {
+            assert_eq!(a, Access::Use);
+            read.push(*r)
+        });
+        read.sort();
+        assert_eq!(read, [p, x]);
+        assert!(matches!(insts[5], Inst::Load { base, .. } if base == w));
     }
 
     /// A zero before a rotation keeps the flags that a jump reads after it:

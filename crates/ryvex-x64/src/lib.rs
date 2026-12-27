@@ -212,6 +212,7 @@ fn compile_function_unwind(
     let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
+    frame_operands(&mut lowered.code.blocks);
     let alloc = if windows {
         regalloc::allocate(&win64::Regs { rbp: !pointer, last: true }, &mut lowered.code)
     } else {
@@ -877,10 +878,12 @@ b0:
         let (compiled, u) =
             compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
         assert!(u.cfi.is_empty(), "{:?}", u.cfi);
-        // lea r, [rsp + disp8] with a negative displacement.
+        // mov [rsp + disp8], r with a negative displacement, without the
+        // address of the slot in a register.
         let code = &compiled.code;
-        let lea = code.windows(5).position(|w| w[0] & 0xfb == 0x48 && w[1] == 0x8d && w[3] == 0x24).unwrap();
-        assert!((code[lea + 4] as i8) < 0, "{code:x?}");
+        let store = code.windows(5).position(|w| w[0] & 0xfb == 0x48 && w[1] == 0x89 && w[3] == 0x24).unwrap();
+        assert!((code[store + 4] as i8) < 0, "{code:x?}");
+        assert!(!code.contains(&0x8d), "{code:x?}");
         assert_eq!(code.last(), Some(&0xc3));
     }
 

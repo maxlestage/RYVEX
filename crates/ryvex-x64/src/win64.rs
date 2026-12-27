@@ -449,6 +449,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     lower::check_asm(&prepared.func, scratch, pointer || dynamic, false)?;
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     rip_operands(&mut lowered.code.blocks, true);
+    frame_operands(&mut lowered.code.blocks);
     let going_on = if unit { Some(GoingOn::of(f, &prepared, &mut lowered)?) } else { None };
     let alloc = regalloc::allocate(&Regs { rbp: !pointer && !dynamic, last: scratch == Conv::SysV }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
