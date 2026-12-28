@@ -1,14 +1,16 @@
 //! Jumps through a test whose answer is known: a block that joins several
 //! ways and branches on what they bring (`x = found ? n : 0; if (x > best)`)
-//! goes, from a way that decides the branch, always to the same side. That
+//! goes, from a way that decides the branch (or the `switch`: the variant of
+//! an `enum` of Rust that a way has just made), always to the same side. That
 //! way gets a copy of the instructions of the block, specialized by its
 //! values, that jumps there: it runs neither the test nor its operands, which
 //! the passes after this one remove from the copy. LLVM does the same
 //! (`jump-threading`).
 //!
 //! The answer is known from the constants the phis of the block take from
-//! that way, from the bits their values may have, and from the branches the
-//! way went through before (the test of `if (c) a(); if (c) b();`).
+//! that way, from the bits their values may have, and from the branches and
+//! the switches the way went through before (the test of `if (c) a(); if (c)
+//! b();`).
 //!
 //! The ways of a block that go to one side share one copy. A block is copied
 //! when it holds at most [`MAX_BLOCK`] instructions besides its phis, none of
@@ -22,7 +24,7 @@ use crate::fold::known_compare;
 use crate::rotate::copyable;
 use crate::util::{const_bits, phi_count};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value};
 use std::collections::HashMap;
 
 /// Instructions, at most, of a block to copy, its phis and the marks for a
@@ -38,7 +40,7 @@ pub fn run(f: &mut Function) -> bool {
     let mut heads: Vec<bool> = vec![];
     let mut copies = 0;
     for b in f.block_ids().collect::<Vec<_>>() {
-        if !matches!(f.block(b).term, Term::Br(..)) || !small(f, b) {
+        if !matches!(f.block(b).term, Term::Br(..) | Term::Switch(..)) || !small(f, b) {
             continue;
         }
         let (cfg, dom) = graph.get_or_insert_with(|| {
@@ -99,8 +101,12 @@ fn small(f: &Function, b: Block) -> bool {
 
 /// The ways into `b` that decide its branch, by the side they go to.
 fn known_ways(f: &Function, cfg: &Cfg, dom: &DomTree, b: Block, heads: &[bool]) -> Vec<(Block, Vec<Block>)> {
-    let Term::Br(cond, t, e) = f.block(b).term else { return vec![] };
-    if t == e || t == b || e == b {
+    let (test, sides) = match f.block(b).term {
+        Term::Br(c, t, e) => (c, vec![t, e]),
+        Term::Switch(x, ref cases, default) => (x, cases.iter().map(|c| c.1).chain([default]).collect()),
+        _ => return vec![],
+    };
+    if sides.contains(&b) || sides.iter().all(|&s| s == sides[0]) {
         return vec![];
     }
     let mut groups: Vec<(Block, Vec<Block>)> = vec![];
@@ -113,8 +119,13 @@ fn known_ways(f: &Function, cfg: &Cfg, dom: &DomTree, b: Block, heads: &[bool]) 
             continue;
         }
         let way = Way { f, cfg, dom, b, p };
-        let Some(goes) = way.truth(cond, 6) else { continue };
-        let to = if goes { t } else { e };
+        let to = match f.block(b).term {
+            Term::Switch(_, ref cases, default) => {
+                way.number(test, 6).map(|k| cases.iter().find(|c| c.0 == k).map_or(default, |c| c.1))
+            }
+            _ => way.truth(test, 6).map(|goes| sides[!goes as usize]),
+        };
+        let Some(to) = to else { continue };
         if heads[to.index()] || f.is_landing(to) {
             continue;
         }
@@ -152,6 +163,14 @@ impl Way<'_> {
         }
     }
 
+    /// The number `v`, read in the block, is on this way, if it is known.
+    fn number(&self, v: Value, depth: u32) -> Option<u64> {
+        match self.value(v, depth)? {
+            Known::Bits(k) => Some(k),
+            Known::Value(x) => self.switched(x),
+        }
+    }
+
     /// What `v`, an integer read in the block, is on this way.
     fn value(&self, v: Value, depth: u32) -> Option<Known> {
         let f = self.f;
@@ -181,8 +200,8 @@ impl Way<'_> {
                 let t = f.ty(x).filter(|&t| t.is_int() && t != Type::Ptr)?;
                 match (self.value(x, depth - 1)?, self.value(y, depth - 1)?) {
                     (Known::Bits(x), Known::Bits(y)) => c.eval(t, x, y) as u64,
-                    (Known::Value(x), Known::Bits(k)) => known_compare(f, c, x, k)? as u64,
-                    (Known::Bits(k), Known::Value(x)) => known_compare(f, c.swap(), x, k)? as u64,
+                    (Known::Value(x), Known::Bits(k)) => self.compared(c, t, x, k)? as u64,
+                    (Known::Bits(k), Known::Value(x)) => self.compared(c.swap(), t, x, k)? as u64,
                     (Known::Value(_), Known::Value(_)) => return None,
                 }
             }
@@ -199,13 +218,42 @@ impl Way<'_> {
         Some(Known::Bits(known & ty.mask()))
     }
 
+    /// `x c k`, of numbers of type `t`, if it is known on this way.
+    fn compared(&self, c: ICond, t: Type, x: Value, k: u64) -> Option<bool> {
+        known_compare(self.f, c, x, k).or_else(|| self.switched(x).map(|x| c.eval(t, x, k)))
+    }
+
     /// Whether `c` is not 0 where the way enters the block, as a branch on
     /// it that the way went through says.
     fn branched(&self, c: Value) -> Option<bool> {
-        let side = |from: Block, to: Block| match self.f.block(from).term {
+        self.went(|from, to| match self.f.block(from).term {
             Term::Br(x, t, e) if x == c && t != e => Some(t == to),
             _ => None,
-        };
+        })
+    }
+
+    /// The number `x` is where the way enters the block, as a switch on it
+    /// that the way went through says, or a branch on whether it is equal to
+    /// a constant.
+    fn switched(&self, x: Value) -> Option<u64> {
+        let f = self.f;
+        self.went(|from, to| match f.block(from).term {
+            Term::Switch(y, ref cases, default) if y == x && default != to => {
+                let mut here = cases.iter().filter(|c| c.1 == to);
+                here.next().filter(|_| here.next().is_none()).map(|c| c.0)
+            }
+            Term::Br(c, t, e) if t != e => match *f.inst(c) {
+                Inst::Icmp(ICond::Eq, y, k) if y == x && t == to => const_bits(f, k),
+                Inst::Icmp(ICond::Ne, y, k) if y == x && e == to => const_bits(f, k),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// What `side` says of the edges, given by their ends, that the way went
+    /// through: the first it says something of, from the last.
+    fn went<T>(&self, side: impl Fn(Block, Block) -> Option<T>) -> Option<T> {
         if let Some(goes) = side(self.p, self.b) {
             return Some(goes);
         }

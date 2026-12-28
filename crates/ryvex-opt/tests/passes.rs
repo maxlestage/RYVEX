@@ -5208,3 +5208,50 @@ b0:
     let m = apply(&text, promote::run);
     assert_eq!(accesses_of_loop(&m), (0, 0), "{m}");
 }
+
+/// A switch on the number that each way has just given, as the variant of an
+/// `Option` of Rust, and one on what a switch before it was on.
+#[test]
+fn a_jump_goes_through_a_switch_its_way_decides() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 1
+  v3:i64 = iconst 5
+  switch v0, [0: b1, 1: b2, 2: b3], b4
+b1:
+  jump b5
+b2:
+  v4:i64 = mul v0, v3
+  jump b5
+b3:
+  jump b5
+b4:
+  jump b5
+b5:
+  v5:i64 = phi [b1: v1], [b2: v2], [b3: v0], [b4: v0]
+  v6:i64 = phi [b1: v3], [b2: v4], [b3: v3], [b4: v2]
+  switch v5, [0: b6, 1: b7, 2: b8], b9
+b6:
+  v7:i64 = add v6, v3
+  ret v7
+b7:
+  v8:i64 = xor v6, v3
+  ret v8
+b8:
+  v9:i64 = shl v6, v3
+  ret v9
+b9:
+  v10:i64 = sub v6, v5
+  ret v10
+}
+";
+    let (m, ..) = ran_as_before(text, &[ryvex_opt::thread_jumps::run, simplify_cfg::run], &[0, 1, 2, 3, 4, !0]);
+    let f = &m.functions[0];
+    // Only the others are still to be told apart.
+    let last = f.blocks.iter().filter(|b| matches!(b.term, Term::Switch(..))).count();
+    assert_eq!(last, 2, "{m}");
+    let joined = f.block_ids().filter(|&b| matches!(f.block(b).term, Term::Switch(..))).nth(1).unwrap();
+    assert_eq!(analysis::Cfg::new(f).live_preds(joined).len(), 1, "{m}");
+}
