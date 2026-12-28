@@ -56,9 +56,9 @@ impl Bench {
     }
 
     fn tool(&self, program: &str, args: &[&str]) -> String {
-        // Whatever the language of the system: what is not ASCII is printed
-        // as the locale says by some (`É` or `?` by GLib).
-        tool(&self.dir, Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()))
+        // `CHARSET` is what GLib prints in: without it, `É` is `?` with some
+        // versions, whatever the locale.
+        tool(&self.dir, Command::new(program).args(args).env("CHARSET", "UTF-8").stdin(Stdio::null()))
     }
 
     /// The program prints the text of `tests/languages/NAME.out`.
