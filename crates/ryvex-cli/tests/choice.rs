@@ -414,8 +414,9 @@ fn options_are_not_dropped_in_silence() {
         assert!(said.contains("ryvex c++ --compiler llvm"), "{said}");
         assert!(!dir.0.join("f.o").exists());
     }
-    let o = done(&mut ryvex(&dir, &["c++", "-c", "f.cpp", "-g", "-ffunction-sections"]));
-    assert!(o.err.contains("without effect") && o.err.contains("-g -ffunction-sections"), "{}", o.err);
+    let o = done(&mut ryvex(&dir, &["c++", "-c", "f.cpp", "-g", "-gz", "-ffunction-sections"]));
+    // `-g` is honoured, and not named.
+    assert!(o.err.contains("no such thing: -gz -ffunction-sections"), "{}", o.err);
     let with_llvm = |args: &[&str]| refused(ryvex(&dir, args).args(["--compiler", "llvm"]));
     assert!(with_llvm(&["c++", "-c", "f.cpp", "--cache", "off"]).contains("--cache is an option of RYVEX"));
     write(&dir, "f.c", "int f(void) { return 1; }\n");
