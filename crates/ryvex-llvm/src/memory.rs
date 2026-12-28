@@ -114,6 +114,12 @@ impl Fx<'_, '_> {
         ret.map(|_| v)
     }
 
+    /// Whether the program has one thread, whose atomic operations are plain
+    /// ones: WebAssembly without `atomics` (see `crate::wasm`).
+    fn alone(&self) -> bool {
+        self.cx.arch == Arch::Wasm32
+    }
+
     /// How an atomic operation on a value of type `ty`, aligned to `align`
     /// bytes (0: the instruction does not say, it is aligned to its size),
     /// is done.
@@ -172,6 +178,9 @@ impl Fx<'_, '_> {
     }
 
     pub fn atomic_load(&mut self, ty: &Ty, p: Value, align: u64) -> Result<Vec<Value>, Error> {
+        if self.alone() {
+            return self.load_value(ty, p);
+        }
         match self.atomic_way(ty, align)? {
             Way::Word(t, size) => {
                 let bits = self.atomic_call("load", size, vec![p]);
@@ -190,6 +199,9 @@ impl Fx<'_, '_> {
     }
 
     pub fn atomic_store(&mut self, ty: &Ty, v: &[Value], p: Value, align: u64) -> Result<(), Error> {
+        if self.alone() {
+            return self.store_value(ty, v.to_vec(), p);
+        }
         match self.atomic_way(ty, align)? {
             Way::Word(_, size) => {
                 let bits = self.atomic_bits(v[0], size);
@@ -210,6 +222,12 @@ impl Fx<'_, '_> {
     pub fn atomic_update(&mut self, op: &str, ptr: &Typed, value: &Typed, align: u64) -> Result<Vec<Value>, Error> {
         let p = self.scalar_op(ptr)?;
         let x = self.typed(value)?;
+        if self.alone() {
+            let old = self.load_value(&value.ty, p)?;
+            let new = self.updated(op, &value.ty, &old, &x)?;
+            self.store_value(&value.ty, new, p)?;
+            return Ok(old);
+        }
         let way = self.atomic_way(&value.ty, align)?;
         if let Way::Word(t, size) = way {
             let int = container(8 * size as u32);
@@ -355,6 +373,14 @@ impl Fx<'_, '_> {
         let p = self.scalar_op(ptr)?;
         let c = self.typed(cmp)?;
         let n = self.typed(new)?;
+        if self.alone() {
+            let mut old = self.load_value(&cmp.ty, p)?;
+            let same = self.icmp_op("eq", &cmp.ty, old.clone(), c)?[0];
+            let new = old.iter().zip(&n).map(|(&o, &n)| self.select(same, n, o)).collect();
+            self.store_value(&cmp.ty, new, p)?;
+            old.push(same);
+            return Ok(old);
+        }
         Ok(match self.atomic_way(&cmp.ty, align)? {
             Way::Word(t, size) => {
                 let (c, n) = (self.atomic_bits(c[0], size), self.atomic_bits(n[0], size));

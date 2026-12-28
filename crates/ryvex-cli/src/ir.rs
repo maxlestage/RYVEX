@@ -17,7 +17,8 @@ FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. A module is built for the target its
 triple names, whose calling conventions it follows: Linux on every
-architecture below but wasm32 (ppc64 in the ELFv2 convention, or in ELFv1,
+architecture below but wasm32, which has no system of its own (ppc64 in the
+ELFv2 convention, or in ELFv1,
 linked by GNU ld, when its data layout says so; i686, riscv32 and
 armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
 x86-64 and ARM64 (the triples of MSVC and of MinGW), macOS on both of
@@ -56,6 +57,15 @@ x86-64, i686, AArch64 and RISC-V; what it does not know is refused, and so is an
 but an empty statement (a barrier) for the other architectures, and that of
 a module that does more than to say a symbol is global, weak, hidden or
 protected.
+A module for wasm32 (clang --target=wasm32, rustc --target
+wasm32-unknown-unknown) becomes a complete .wasm that RYVEX writes itself,
+without a linker: its memory, main and every function that is not hidden are
+exported, what it does not define is imported from env or from the names of
+its wasm-import-module attributes. For a WASI system (wasm32-wasip1), --object
+writes the object that wasm-ld links with the C library; ryvex c++
+--target=wasm32-wasi does both. Threads and the exceptions of WebAssembly
+(-fwasm-exceptions) are refused there; a panic of Rust and an exception of
+C++ stop the program, as with LLVM.
 Labels as values (&&label, goto *p) are numbers and a switch; a module
 that gives one to a function or reads the memory there is refused.
 The atomic operations on 16 bytes, but on AArch64 and on x86-64 with -mcx16,
@@ -177,8 +187,8 @@ Options of build:
                    compiler use keeps for llvm-ir or for all, then ryvex. llvm is the
                    clang of this machine (else its llc; RYVEX_CLANG and RYVEX_LLC name
                    others), linked as RYVEX links the same module (that of
-                   wasm32, which RYVEX does not import, by wasm-ld, or by the one
-                   RYVEX_WASM_LD names); it takes -O0 to -O2,
+                   wasm32 by wasm-ld, or by the one RYVEX_WASM_LD names, where
+                   RYVEX writes the module itself); it takes -O0 to -O2,
                    -o, --object, --target, -g (the debug information FILE.ll has),
                    --mingw, -shared, -pie, -fPIC..., and the other options, which only
                    RYVEX has, are refused. One is never replaced by the other: what
@@ -445,6 +455,13 @@ pub(crate) fn default_target(path: &str) -> Target {
         target = Target::PPC64_ELFV1;
     }
     target
+}
+
+/// The triple a file of LLVM IR names.
+fn triple_of(path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("target triple = \""))?;
+    line.split('"').next().map(str::to_string)
 }
 
 fn read(path: &str) -> Result<ryvex_ir::Module, String> {
@@ -1016,6 +1033,8 @@ fn build_by_ryvex(
     let mut part = None;
     // What the marks for a debugger in a module of LLVM IR mean.
     let mut debug_info = None;
+    // The names of a module of LLVM IR for WebAssembly for its host.
+    let mut interface = ryvex_codegen::wasm::Interface::default();
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
@@ -1030,6 +1049,7 @@ fn build_by_ryvex(
         debug = false;
         variadic = imported.variadic;
         (hidden, protected) = (imported.hidden, imported.protected);
+        interface = imported.wasm;
         part = crate::cc::assemble_module(&imported.assembly, target, file)?;
         // The programs of Swift are linked at a fixed address.
         if !imported.module.functions.iter().any(|f| f.uses_swift()) {
@@ -1056,6 +1076,19 @@ fn build_by_ryvex(
         read_for(file, target)?
     };
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
+    let c = interface.c;
+    if c && !object {
+        // The host of a module alone gives what it does not define: that of
+        // a system is linked with the C library of the system.
+        if let Some(t) = triple_of(file).filter(|t| !t.contains("-unknown-unknown")) {
+            return Err(format!(
+                "{t}: a program for that system is linked with its C library: --object, then the linker of its \
+                 compiler, or ryvex c++ --target={t}, which does both"
+            ));
+        }
+        ryvex_llvm::translate::structors_in_main(&mut m).map_err(|e| format!("{file}: {e}"))?;
+    }
+    let _wasm = ryvex_codegen::wasm::scoped(interface);
     // clang writes no goal of the build in the attributes of Android.
     let _android = target.is_android().then(|| ryvex_codegen::opt_goal::scoped(None));
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
@@ -1088,7 +1121,9 @@ fn build_by_ryvex(
         explain,
     );
     if let Some(options) = distributed {
-        if debug || debug_info.is_some() {
+        if c {
+            eprintln!("     ryvex distributed: {}: LLVM IR is compiled here", target.name());
+        } else if debug || debug_info.is_some() {
             eprintln!(
                 "     ryvex distributed: {}: compiled here with -g (the map of the code is made as it is compiled)",
                 target.name()
@@ -1100,9 +1135,12 @@ fn build_by_ryvex(
     if let Some(p) = &pipeline {
         warn_missing(p, &m);
     }
+    // The pointers of LLVM IR have 4 bytes on WebAssembly, those of the IR of
+    // RYVEX 8.
+    let layout = if c { ryvex_wasm::C_LAYOUT } else { arch.data_layout() };
     incremental.run(|| match &pipeline {
-        Some(p) => ryvex_opt::optimize_plan(&mut m, p, arch.data_layout()),
-        None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
+        Some(p) => ryvex_opt::optimize_plan(&mut m, p, layout),
+        None => ryvex_opt::optimize_for(&mut m, level, layout),
     });
     // The stack protector the functions ask for (the `ssp`, `sspstrong`
     // and `sspreq` of LLVM IR), decided once they are optimized.
@@ -1111,6 +1149,7 @@ fn build_by_ryvex(
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;
     let ext = match (arch, object) {
+        (ryvex_codegen::Arch::Wasm32, true) if c => ".o",
         (ryvex_codegen::Arch::Wasm32, _) => ".wasm",
         (_, true) if windows => ".obj",
         (_, true) => ".o",

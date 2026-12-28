@@ -294,6 +294,18 @@ impl Parser {
         }
     }
 
+    /// The group after `addrspace`: the module keeps the first number that is
+    /// not 0, or the name of one.
+    fn address_space(&mut self) -> Result<(), Error> {
+        let space = match self.peek_at(1) {
+            Some(Tok::Int(n)) if n == "0" => None,
+            Some(Tok::Int(n)) => Some(n.clone()),
+            _ => Some("?".into()),
+        };
+        self.module.address_space = self.module.address_space.take().or(space);
+        self.skip_group()
+    }
+
     fn int(&mut self) -> Result<i128, Error> {
         match self.next()? {
             Tok::Int(s) => match crate::consts::integer(&s) {
@@ -408,7 +420,7 @@ impl Parser {
                         "ppc_fp128" => Ty::PpcFp128,
                         "ptr" => {
                             if self.eat_ident("addrspace") {
-                                self.skip_group()?;
+                                self.address_space()?;
                             }
                             Ty::Ptr
                         }
@@ -815,7 +827,8 @@ impl Parser {
                             self.skip_group()?;
                         }
                     }
-                    "addrspace" | "partition" => self.skip_group()?,
+                    "addrspace" => self.address_space()?,
+                    "partition" => self.skip_group()?,
                     "dllimport" => dllimport = true,
                     "hidden" => hidden = true,
                     "protected" => protected = true,
@@ -1104,6 +1117,20 @@ impl Parser {
             let unnamed = params.iter().filter(|p| p.name.as_deref().is_some_and(|n| n.parse::<u64>().is_ok())).count();
             blocks = self.body(unnamed.to_string())?;
         } else {
+            // The attributes of a declaration: the module and the name of an
+            // import of WebAssembly.
+            while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
+                match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+                    (Some(Tok::Hash(n)), ..) => attr_groups.push(n.clone()),
+                    (Some(Tok::Str(k)), Some(Tok::Punct('=')), Some(Tok::Str(v))) => {
+                        let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
+                        string_attrs.push((text(k), text(v)));
+                        self.pos += 2;
+                    }
+                    _ => {}
+                }
+                self.pos += 1;
+            }
             self.finish_line(line);
         }
         self.module.functions.push(Function {
@@ -1500,7 +1527,7 @@ impl Parser {
                     if self.eat_ident("align") {
                         align = self.int()? as u64;
                     } else if self.eat_ident("addrspace") {
-                        self.skip_group()?;
+                        self.address_space()?;
                     } else if matches!(self.peek(), Some(Tok::Meta(_))) {
                         break;
                     } else {

@@ -506,7 +506,12 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
         return err("a variadic function with a structure of floats among its named parameters (PowerPC64)");
     }
     abi::check_packed(abi, &pieces)?;
-    let placed = abi::place(abi, &pieces, defined, sret);
+    let mut placed = abi::place(abi, &pieces, defined && abi != Abi::Wasm, sret);
+    if f.varargs && abi == Abi::Wasm {
+        // The address of the variable arguments.
+        placed.va_words = vec![placed.types.len()];
+        placed.types.push(Type::Ptr);
+    }
     // The variable arguments would come in the registers left, then on the
     // stack past the bytes: not one area. clang passes such a structure by
     // its address on RISC-V.
@@ -594,6 +599,7 @@ pub struct Translated {
     /// only calls.
     pub naked: String,
     pub debug: Option<crate::debug::DebugInfo>,
+    pub wasm: ryvex_codegen::wasm::Interface,
 }
 
 /// The system of a target, whatever version of FreeBSD it names: IR for
@@ -607,7 +613,10 @@ fn system(os: Os) -> Os {
 
 pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if target.arch == Arch::Wasm32 {
-        return Err(Error::new(0, "importing LLVM IR for wasm32 is not supported (its pointers have 32 bits)"));
+        crate::wasm::check(m)?;
+        if let Some(plain) = crate::wasm::without_unwinding(m) {
+            return module(&plain, target);
+        }
     }
     if labels::needed(m) {
         return module(&labels::numbered(m)?, target);
@@ -718,6 +727,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             thread_locals.insert(a.name.clone());
         }
     }
+    // A module of WebAssembly without threads: a thread-local variable is a
+    // variable, as LLVM has it there.
+    let wasm = target.arch == Arch::Wasm32;
     let cx = ModCx {
         m,
         lay,
@@ -737,9 +749,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         wide_helpers: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
-        emulated_tls: target.emulated_tls(),
-        native_tls: target.native_tls(),
-        thread_locals,
+        emulated_tls: target.emulated_tls() && !wasm,
+        native_tls: target.native_tls() && !wasm,
+        thread_locals: if wasm { HashSet::new() } else { thread_locals },
         x86_insts: matches!(target.arch, Arch::X86_64 | Arch::I686) && target.os.elf(),
         debug: m.debug.clone().map(|d| crate::debug::DebugInfo::new(d).into()),
     };
@@ -801,7 +813,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.name.starts_with("llvm.") {
             continue;
         }
-        if g.thread_local && !cx.emulated_tls && !cx.native_tls {
+        if g.thread_local && !cx.emulated_tls && !cx.native_tls && !wasm {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
@@ -817,7 +829,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             out.data.push(ryvex_codegen::tls::define(d).map_err(|e| Error::new(g.line, e))?);
             continue;
         }
-        if g.thread_local {
+        if g.thread_local && !wasm {
             let d = consts::data(&cx.lay, &cx.aliases, g, init)?;
             if let Some(a) = out.aliases.iter().find(|a| a.target == d.name) {
                 return Err(Error::new(
@@ -965,8 +977,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Macos => macho_structors(&mut out, structors),
     }
     let naked = take_naked(m, &mut out, target)?;
+    let mut interface = Default::default();
+    if wasm {
+        crate::wasm::narrow_pointers(&mut out);
+        interface = crate::wasm::interface(m, |name| {
+            let sig = cx.sigs.get(name)?.as_ref().ok()?;
+            Some((sig.placed.types.clone(), sig.ret.into_iter().chain(sig.extra.iter().copied()).collect()))
+        });
+    }
     let variadic = cx.variadic.take().into_iter().collect();
-    Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()) })
+    Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()), wasm: interface })
 }
 
 /// Whether a part in assembly may be joined to the objects of a target.
@@ -1240,7 +1260,11 @@ fn macho_structors(out: &mut Module, structors: Vec<(bool, i128, String)>) {
 /// it is.
 pub fn structors_in_main(m: &mut Module) -> Result<(), Error> {
     let of = |d: &ryvex_ir::Data| d.section.as_deref().and_then(ryvex_codegen::elf::structors_of_section);
-    if m.function("main").is_none() || !m.data.iter().any(|d| of(d).is_some()) {
+    // That of C with arguments has a name of its own on WebAssembly.
+    let Some(name) = ["main", "__main_argc_argv"].into_iter().find(|n| m.function(n).is_some()) else {
+        return Ok(());
+    };
+    if !m.data.iter().any(|d| of(d).is_some()) {
         return Ok(());
     }
     let mut ctors: Vec<(u16, String)> = vec![];
@@ -1255,14 +1279,14 @@ pub fn structors_in_main(m: &mut Module) -> Result<(), Error> {
     m.data.retain(|d| of(d).is_none());
     ctors.sort_by_key(|c| c.0);
     dtors.sort_by_key(|c| c.0);
-    let main = m.functions.iter_mut().find(|f| f.name == "main").expect("main");
+    let main = m.functions.iter_mut().find(|f| f.name == name).expect("main");
     main.name = MAIN_AFTER_CTORS.into();
     main.linkage = Linkage::Local;
     let (params, ret, extra) = (main.params.clone(), main.ret, main.extra_rets.clone());
     if !extra.is_empty() {
         return Err(Error::new(0, "main returns several values"));
     }
-    let mut f = Function::new("main", params, ret);
+    let mut f = Function::new(name, params, ret);
     let mut b = ryvex_ir::Builder::new(&mut f);
     let args = b.params();
     for (_, c) in ctors {
@@ -2101,7 +2125,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             .collect();
         let sized_late = |i: &llvm::Inst| matches!(&i.kind, InstKind::Alloca { count: Some(c), .. } if !matches!(c.value, Operand::Const(_)));
         if !repeated.is_empty() || lf.blocks.iter().flat_map(|b| &b.insts).any(sized_late) {
-            self.dynamic = Some(if self.cx.target.os == Os::Windows {
+            self.dynamic = Some(if self.cx.target.os == Os::Windows || self.cx.arch == Arch::Wasm32 {
                 Late::Stack
             } else {
                 let list = self.slot(8, 8)?;
@@ -2418,6 +2442,11 @@ impl<'a, 'm> Fx<'a, 'm> {
         };
         let gp_used = used(&placed.int_regs, closed[0]);
         let fp_used = used(&placed.float_regs, closed[1]);
+        if self.cx.abi == Abi::Wasm {
+            let regs = params[placed.va_words[0]];
+            self.va = Some(VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None });
+            return Ok(());
+        }
         if self.cx.abi.va_list_is_pointer() {
             // The words of the registers left to the variable arguments,
             // saved right below those on the stack, at the address each
@@ -3132,6 +3161,8 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::AtomicRmw { op, ptr, value, align } => self.atomic_update(op, ptr, value, *align)?,
             InstKind::CmpXchg { ptr, cmp, new, align } => self.atomic_exchange(ptr, cmp, new, *align)?,
+            // Nothing for the one thread of WebAssembly.
+            InstKind::Fence if self.cx.arch == Arch::Wasm32 => vec![],
             InstKind::Fence => {
                 self.atomic_fence()?;
                 vec![]
@@ -3897,6 +3928,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             known = self.cx.funcs.get(n.as_str()).copied();
         }
+        if self.cx.abi == Abi::Wasm
+            && let Some(f) = known
+            && let Some(r) = self.call_of_another_type(f, ret, ret_attrs, sig, callee, args)?
+        {
+            return Ok(r);
+        }
         let mut conv = Conv::C;
         if let Some(a) = ret_attrs.unsupported.as_ref().filter(|a| !keeps_more(a)) {
             match other_convention(self.lay(), a, ret, args.iter().map(|a| (&a.ty, &a.attrs))) {
@@ -3926,7 +3963,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         // The callee, then the arguments.
         let target = match (direct, callee) {
             // By the name the call has, which may be another one of `f`.
-            (Some(f), Operand::Const(Const::Global(n))) if !f.varargs || f.is_declaration() => Err(symbol(n)),
+            (Some(f), Operand::Const(Const::Global(n))) if !f.varargs || f.is_declaration() || abi == Abi::Wasm => {
+                Err(symbol(n))
+            }
             _ => Ok(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
         };
         // Apple Silicon: the backend puts the variable arguments of a call
@@ -4015,6 +4054,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         let mut named = 0;
         // The first half of the doubleword of a pair, until the second.
         let mut half: Option<(Type, Value)> = None;
+        // WebAssembly: the variable arguments, in a buffer (the alignment of
+        // each and its pieces, then the values of all the pieces).
+        let (mut variable, mut in_buffer) = (vec![], vec![]);
         // The values of the arguments, one list for each of `types`.
         let mut given = vec![];
         let result = match demoted {
@@ -4035,6 +4077,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
         }
         for (i, ((ty, vs), pass)) in types.iter().zip(given).zip(&passes).enumerate() {
+            if abi == Abi::Wasm && i >= fixed {
+                let align = if matches!(pass, Pass::Copy { .. }) { 4 } else { self.lay().align(ty)? };
+                variable.push((align, pass.pieces().iter().map(|p| p.ty).collect()));
+                in_buffer.extend(self.lower_arg(pass, ty, vs)?);
+                continue;
+            }
             match pass {
                 Pass::Pair { image, second: Some(_), .. } => half = Some((*image, vs[0])),
                 Pass::Pair { image, second: None, .. } => values.push(self.doubleword(*image, vs[0], None)),
@@ -4048,6 +4096,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             if i < fixed {
                 named = pieces.len();
             }
+        }
+        if abi == Abi::Wasm && variadic {
+            let (offsets, size) = abi::buffer(&variable);
+            let buffer = if size == 0 { self.zero(Type::Ptr) } else { self.slot(size, 16)? };
+            for (v, offset) in in_buffer.into_iter().zip(offsets) {
+                let v = if matches!(self.ty(v), Type::I8 | Type::I16) { self.resize(v, Type::I32) } else { v };
+                self.store(v, buffer, offset as i64);
+            }
+            values.push(buffer);
+            pieces.extend(Pass::Leaves(self.leaves(&Ty::Ptr)?).pieces());
         }
         let sret = match abi {
             Abi::I386 => sret_arg,

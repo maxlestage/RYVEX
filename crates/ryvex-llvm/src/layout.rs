@@ -108,7 +108,9 @@ impl<'m> Layout<'m> {
         let order = arch.byte_order();
         let mut i128_align = 16;
         let mut vector_align = 16;
-        let ptr_bytes = arch.pointer_bits() as u64 / 8;
+        // A `ptr` of the IR keeps 8 bytes in the memory of WebAssembly, that
+        // of LLVM has 4 (see `crate::wasm`).
+        let ptr_bytes = if arch == Arch::Wasm32 { 4 } else { arch.pointer_bits() as u64 / 8 };
         // What LLVM takes without a specification: `i64:32:64` on the
         // targets of 32 bits, whose data layouts but i686's say `i64:64`.
         let narrow = arch == Arch::I686;
@@ -334,7 +336,7 @@ impl<'m> Layout<'m> {
     /// more than one, which LLVM cuts in its own way for each target.
     pub fn crossing(&self, ty: &Ty) -> Result<Vec<Leaf>, Error> {
         use crate::abi::Abi;
-        if matches!(self.abi, Abi::Elfv2 | Abi::N64 | Abi::V9 | Abi::S390x) && self.floated(ty)?.is_some() {
+        if matches!(self.abi, Abi::Elfv2 | Abi::N64 | Abi::V9 | Abi::S390x | Abi::Wasm) && self.floated(ty)?.is_some() {
             return Err(Error::new(
                 0,
                 format!("a value of type {} in a call is not supported on this target", show(ty)),

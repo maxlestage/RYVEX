@@ -445,9 +445,9 @@ pub struct Function {
     /// Empty for a declaration.
     pub blocks: Vec<BasicBlock>,
     pub line: u32,
-    /// The groups of attributes of a definition (`#0`), by their number.
+    /// The groups of attributes of the function (`#0`), by their number.
     pub attr_groups: Vec<String>,
-    /// The attributes of a definition of the form `"key"="value"` written
+    /// The attributes of the function of the form `"key"="value"` written
     /// after its parameters (`"key"` alone: an empty value).
     pub string_attrs: Vec<(String, String)>,
     /// `section "name"`, of a definition.
@@ -562,6 +562,9 @@ pub struct Module {
     /// The comdats, with how the linker chooses one of each: `any`,
     /// `largest`, `exactmatch`, `samesize` or `nodeduplicate`.
     pub comdats: std::collections::HashMap<String, String>,
+    /// An address space other than 0 that the module names (`ptr
+    /// addrspace(10)`, a reference to an object of the host on WebAssembly).
+    pub address_space: Option<String>,
     /// The debugging information, where it was asked for
     /// ([`crate::parse_debug`]) and the module has some.
     pub debug: Option<std::sync::Arc<crate::metadata::Metadata>>,

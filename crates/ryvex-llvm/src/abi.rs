@@ -132,6 +132,12 @@ pub enum Abi {
     /// clang's `-mfloat-abi=softfp`), whose IR keeps `float` and `double`
     /// arguments for the backend to place so.
     AapcsSoftfp,
+    /// The C convention of WebAssembly: every scalar is a parameter of its
+    /// own type, whatever its place; `byval` is the address of a copy, a
+    /// result of several scalars goes through memory, and the variable
+    /// arguments are in a buffer of the caller, whose address is the last
+    /// parameter ([`buffer`]).
+    Wasm,
 }
 
 impl Abi {
@@ -159,6 +165,7 @@ impl Abi {
             (Arch::Riscv32, Os::Linux) => Abi::Ilp32d,
             (Arch::Armv7, Os::Linux) if target.softfp() => Abi::AapcsSoftfp,
             (Arch::Armv7, Os::Linux) => Abi::AapcsVfp,
+            (Arch::Wasm32, Os::Linux) => Abi::Wasm,
             _ => return None,
         })
     }
@@ -769,7 +776,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
                 Pass::ByVal { size, stack: true, align }
             }
             Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false, align },
-            Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
+            Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 | Abi::Wasm => Pass::Copy { size, align: lay.align(t)? },
             Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp | Abi::AapcsSoftfp => unreachable!("see abi32"),
         });
     }
@@ -1106,6 +1113,11 @@ fn padding(pass: &Pass) -> u64 {
 /// as a result, s390x and LoongArch have registers of vectors, RISC-V and
 /// SPARC64 pass some by their address.
 pub fn split_vectors(lay: &Layout, ty: &Ty, result: bool) -> Result<bool, Error> {
+    // WebAssembly without `simd128`: each element is a parameter (a function
+    // with it is refused before).
+    if lay.abi == Abi::Wasm {
+        return Ok(false);
+    }
     if whole(lay, ty).is_some() || neon(lay, ty).is_some() || result && vector32(lay, ty).is_some() {
         return Ok(false);
     }
@@ -1200,6 +1212,9 @@ fn add_scalars(lay: &Layout, ty: &Ty, out: &mut Vec<Scalar>) -> Result<(), Error
 /// aggregate.
 pub fn through_memory(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> {
     // Those with a vector are for `split_vectors` to say.
+    if *ty != Ty::Void && lay.abi == Abi::Wasm {
+        return Ok(lay.crossing(ty)?.len() > 1);
+    }
     if *ty == Ty::Void || has_vector(lay, ty, false)? {
         return Ok(false);
     }
@@ -1215,6 +1230,7 @@ pub fn through_memory(lay: &Layout, ty: &Ty, base: bool) -> Result<bool, Error> 
         return Ok(false);
     }
     Ok(match lay.abi {
+        Abi::Wasm => unreachable!("said above"),
         Abi::SysV | Abi::Win64 => words > 3 || floats > 4,
         Abi::I386 => words > 3 || floats > 2,
         Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 => words > 8 || floats > 8,
@@ -1289,6 +1305,10 @@ pub fn unlike_llvm(lay: &Layout, ty: &Ty, result: bool, base: bool) -> Result<bo
     let cut = |s: &Scalar| !s.float && s.bits > 64 && !s.bits.is_multiple_of(64);
     if matches!(abi, Abi::N64 | Abi::V9) && lay.order == ByteOrder::Big && all.iter().any(cut) {
         return Ok(true);
+    }
+    // Every word of an integer is an `i64` there, its last bits too.
+    if abi == Abi::Wasm {
+        return Ok(all.iter().any(cut));
     }
     let floats = all.iter().filter(|s| s.float).count();
     if result {
@@ -1861,6 +1881,25 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     let mut types = lay.wire(&leaves).into_iter().map(|i| ty_of(&leaves[i]));
     let first = types.next();
     Ok((first, types.collect()))
+}
+
+/// WebAssembly: where the variable arguments of a call are in the buffer its
+/// caller makes, and the size of that buffer. Each is at the next multiple
+/// of its alignment, as the `va_arg` of clang looks for it: `values` are the
+/// alignment of the type of each argument and the pieces it is divided
+/// into, of which a narrow integer takes 4 bytes. The offsets are those of
+/// the pieces, in order.
+pub fn buffer(values: &[(u64, Vec<Type>)]) -> (Vec<u64>, u64) {
+    let (mut offsets, mut at) = (vec![], 0u64);
+    for (align, pieces) in values {
+        for (k, t) in pieces.iter().enumerate() {
+            let size = if matches!(t, Type::I64 | Type::F64) { 8 } else { 4 };
+            at = at.next_multiple_of(if k == 0 { size.max(*align) } else { size });
+            offsets.push(at);
+            at += size;
+        }
+    }
+    (offsets, at)
 }
 
 /// The doublewords of a result of SPARC64 whose halves are packed

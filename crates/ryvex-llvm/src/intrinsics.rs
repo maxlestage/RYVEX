@@ -117,7 +117,9 @@ impl Fx<'_, '_> {
             Abi::Elfv2 => (-80, -96),
             // `%r14` in the save area the caller gives.
             Abi::S390x => (-48, -160),
-            Abi::V9 | Abi::WinA64 => return err(format!("the intrinsic @{name} is not supported on this target")),
+            Abi::V9 | Abi::WinA64 | Abi::Wasm => {
+                return err(format!("the intrinsic @{name} is not supported on this target"));
+            }
         };
         let args = self.push(Inst::StackArgs(0), Some(Type::Ptr));
         Ok(vec![match base {
@@ -278,6 +280,7 @@ impl Fx<'_, '_> {
             }
             "x86" => return self.x86_intrinsic(name, ret, args),
             "loongarch" => return self.loongarch(name, ret, args),
+            "wasm" if self.cx.arch == Arch::Wasm32 => return self.wasm_intrinsic(name, args),
             // The barriers of `<arm_acle.h>`, by the instruction itself.
             "aarch64" if self.cx.target.arch == Arch::Aarch64 && matches!(parts[1..], ["isb" | "dmb" | "dsb"]) => {
                 return self.barrier(name, parts[1], a(0)?, 16);
@@ -899,6 +902,7 @@ impl Fx<'_, '_> {
                 let rel = self.load(Type::I32, q, 0);
                 Ok(vec![self.ptr_add(p, rel)])
             }
+            "threadlocal" if self.cx.arch == ryvex_codegen::Arch::Wasm32 => Ok(vec![self.arg1(&args[0])?]),
             "threadlocal" => {
                 let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value else {
                     return err("thread-local variables are not supported");
@@ -1390,9 +1394,10 @@ impl Fx<'_, '_> {
     /// Whether the divisions of `i128` and its conversions from and to floats
     /// are functions the module adds ([`Helper`]), not those of the library
     /// of a compiler: on Windows, where a program is linked with `msvcrt.dll`
-    /// alone, and on the targets of 32 bits, whose library in C has none.
+    /// alone, on the targets of 32 bits, whose library in C has none, and
+    /// in a module of WebAssembly, which may be one without any library.
     fn wide_helpers(&self) -> bool {
-        self.cx.abi.windows() || self.cx.abi.words32()
+        self.cx.abi.windows() || self.cx.abi.words32() || self.cx.abi == Abi::Wasm
     }
 
     /// Calls such a function, whose first result has the type `ret`.

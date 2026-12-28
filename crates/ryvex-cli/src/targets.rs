@@ -34,6 +34,8 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
         (Arch::Riscv32, true) => ryvex_codegen::elf::write_object(&ryvex_rv32::Rv32.compile(m)?),
         (Arch::Armv7, false) => ryvex_armv7::compile_executable(m),
         (Arch::Armv7, true) => ryvex_codegen::elf::write_object(&ryvex_armv7::Armv7.compile(m)?),
+        // A module of LLVM IR has objects; one of the IR of RYVEX is whole.
+        (Arch::Wasm32, true) if ryvex_codegen::wasm::current().c => ryvex_wasm::compile_object(m),
         (Arch::Wasm32, _) => ryvex_wasm::compile_module(m),
     }
 }

@@ -13,7 +13,17 @@
 //! both byte orders), s390x and SPARC64 (V9), and the three of 32-bit
 //! pointers: i686 (System V i386), RISC-V 32 (ILP32D) and ARMv7 (the
 //! hard-float EABI, AAPCS-VFP); Windows on x86-64 and on ARM64 (the triples
-//! of MSVC and of MinGW); macOS on Apple Silicon and on x86-64.
+//! of MSVC and of MinGW); macOS on Apple Silicon and on x86-64; and
+//! WebAssembly (`wasm32`), alone or for a WASI system.
+//!
+//! On WebAssembly (see the module `wasm`), pointers have 4 bytes in memory,
+//! the convention is that of the C ABI of the tools of WebAssembly (a
+//! structure of several values goes through memory, the variable arguments
+//! are in a buffer of the caller), and [`Imported::wasm`] tells the backend
+//! the names the module has for its host. Atomic operations and thread-local
+//! variables are plain ones, as the module has one thread; an `invoke` is a
+//! call, as nothing unwinds. Modules made for threads, for the exceptions of
+//! WebAssembly or with references to objects of the host are refused.
 //!
 //! On the targets of 32 bits a `ptr` of the RYVEX IR keeps its 8 bytes and
 //! the backend takes its low half: a `ptrtoint` to `i64` has nothing in its
@@ -118,8 +128,9 @@
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
 //! function returns or resumes an exception; a function an exception leaves
-//! without a landing pad does not give it back. On Windows it takes it from
-//! the stack: whatever leaves the function gives it back.
+//! without a landing pad does not give it back. On Windows and on
+//! WebAssembly it takes it from the stack: whatever leaves the function gives
+//! it back.
 //!
 //! ```no_run
 //! let text = std::fs::read_to_string("prog.ll").unwrap();
@@ -203,6 +214,7 @@ mod processor;
 mod shuffles;
 mod ssp;
 mod vectors;
+mod wasm;
 mod wide;
 mod x87;
 
@@ -295,6 +307,9 @@ pub struct Imported {
     /// What the marks for a debugger in the functions of the module mean,
     /// for a module read with its debugging information ([`parse_debug`]).
     pub debug: Option<debug::DebugInfo>,
+    /// For WebAssembly: the names of the module for its host and the types
+    /// of the functions of others, for [`ryvex_codegen::wasm::scoped`].
+    pub wasm: ryvex_codegen::wasm::Interface,
 }
 
 impl Imported {
@@ -361,6 +376,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         stack_probes: stack_probes(module),
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
         debug: t.debug,
+        wasm: t.wasm,
     })
 }
 
