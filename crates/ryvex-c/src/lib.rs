@@ -453,7 +453,7 @@ pub use ryvex_codegen::quad;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
 pub use pp::{builtin_headers, libc_headers};
-pub use ryvex_codegen::stack_protector::{Holds, Level as StackProtector};
+pub use ryvex_codegen::stack_protector::{Guard as StackGuard, Holds, Level as StackProtector};
 pub use ryvex_codegen::{Abi, Arch, Os, Target};
 pub use ryvex_opt::Level;
 
@@ -503,6 +503,9 @@ pub struct Options {
     /// (`-fstack-protector-strong` and the others): none unless said, as
     /// with clang, for Android too ([`ryvex_codegen::stack_protector`]).
     pub stack_protector: StackProtector,
+    /// Where the canary is, if the options say it
+    /// ([`ryvex_codegen::stack_protector::Options`]).
+    pub stack_guard: Option<StackGuard>,
     /// Whether the functions of mathematics of the C library set `errno`
     /// (`-fmath-errno`, `-fno-math-errno`, `-ffast-math`): `None` for the
     /// default of the target, as clang has it (see [`Options::math_errno`]).
@@ -524,11 +527,18 @@ pub struct Options {
     /// out of the module before the optimizer, which then decides nothing
     /// from an overflow that cannot happen (`x + 1 > x`).
     pub wrapv: bool,
+    /// `-fno-inline`: no function is inlined, but those of the attribute
+    /// `always_inline`.
+    pub no_inline: bool,
     /// Whether the optimizer computes several turns of a loop at once on
     /// the vectors of the target, at `-O2` ([`ryvex_opt::vectorize`]):
     /// not with `-fno-vectorize`, nor at `-Os` and `-Oz`, since the loop as
     /// it was stays beside the new one.
     pub vectorize: bool,
+    /// Whether the code is to be small rather than fast at `-O2` (`-Os` and
+    /// `-Oz`): no loop is unrolled, no jump threaded, and a function called
+    /// from several places stays one.
+    pub small: bool,
     /// Which products of `float` and `double` are computed with the sum or
     /// the difference they are an operand of as one multiplication-addition
     /// of the IR (`fmuladd`), rounded once where the target has the fused
@@ -590,6 +600,15 @@ pub struct Options {
     /// Whether `wchar_t` is an `unsigned short` whatever the system
     /// (`-fshort-wchar`), as in the programs of EFI.
     pub short_wchar: bool,
+    /// How many registers, 0 to 3, hold the first arguments of the
+    /// functions on i686 (`-mregparm=`).
+    pub regparm: u8,
+    /// Whether plain `char` is signed (`-fsigned-char`, `-funsigned-char`),
+    /// where it is not as the target has it ([`parse::char_is_signed`]).
+    pub char_signed: Option<bool>,
+    /// Whether a structure with a tag, or a name of one, is an anonymous
+    /// member where no name follows (`-fms-extensions`).
+    pub ms_extensions: bool,
     /// The position of the code (`-fPIC`, `-fPIE`), which the unit is told of
     /// by `__PIC__` and `__PIE__`: the code itself is made for that of the
     /// thread ([`ryvex_codegen::pic::current`]).
@@ -616,6 +635,10 @@ pub struct Options {
     /// comment, and `##` may join what is no token of C
     /// ([`Preprocessed::assembly`]).
     pub assembler: bool,
+    /// The comments stay in the text of [`Preprocessed::text`] (`-C`), but
+    /// for those of a directive or among the arguments of a macro. Such a
+    /// unit is not for the parser.
+    pub comments: bool,
 }
 
 /// The bytes of the variables that `-ftrivial-auto-var-init=pattern` fills:
@@ -655,6 +678,12 @@ pub struct Dialect {
     pub instrument: bool,
     /// [`Options::short_wchar`].
     pub short_wchar: bool,
+    /// [`Options::regparm`].
+    pub regparm: u8,
+    /// [`Options::char_signed`].
+    pub char_signed: Option<bool>,
+    /// [`Options::ms_extensions`].
+    pub ms_extensions: bool,
     /// [`Options::exceptions`].
     pub exceptions: bool,
     /// [`Options::file_assembly`].
@@ -696,6 +725,9 @@ impl Options {
             fill_locals: self.fill_locals,
             instrument: self.instrument,
             short_wchar: self.short_wchar,
+            regparm: self.regparm,
+            char_signed: self.char_signed,
+            ms_extensions: self.ms_extensions,
             exceptions: self.exceptions,
             file_assembly: self.file_assembly,
         }
@@ -708,6 +740,7 @@ impl Options {
             digraphs: (!self.iso || self.standard != Standard::C89) && !self.assembler,
             line_comments: !self.iso || self.standard >= Standard::C99 || self.assembler,
             assembler: self.assembler,
+            comments: self.comments,
         }
     }
 }
@@ -807,11 +840,14 @@ impl Default for Options {
             abi: Abi::Standard,
             opt: Level::O0,
             stack_protector: StackProtector::Off,
+            stack_guard: None,
             math_errno: None,
             builtins: true,
             strict_aliasing: true,
             wrapv: false,
+            no_inline: false,
             vectorize: true,
+            small: false,
             fp_contract: FpContract::On,
             rounding_math: false,
             standard: Standard::C17,
@@ -824,6 +860,9 @@ impl Default for Options {
             fill_locals: None,
             instrument: false,
             short_wchar: false,
+            regparm: 0,
+            char_signed: None,
+            ms_extensions: false,
             position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
             implicit_int: false,
@@ -831,6 +870,7 @@ impl Default for Options {
             iso: false,
             trigraphs: None,
             assembler: false,
+            comments: false,
         }
     }
 }
@@ -848,7 +888,7 @@ impl Options {
 
     /// What the optimizer is told of the target.
     pub fn data_layout(&self) -> ryvex_ir::DataLayout {
-        let layout = self.arch.data_layout();
+        let layout = self.arch.data_layout().with_small(self.small);
         if self.vectorize { layout } else { layout.with_vectors(ryvex_ir::Vectors::None) }
     }
 
@@ -1021,7 +1061,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 43\0");
+        out.extend_from_slice(b"ryvex-c front-end 45\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -1055,6 +1095,12 @@ impl Preprocessed {
             (d.fill_locals == Some(PATTERN), b"-ftrivial-auto-var-init=pattern\0"),
             (d.instrument, b"-finstrument-functions\0"),
             (d.short_wchar, b"-fshort-wchar\0"),
+            (d.regparm == 1, b"-mregparm=1\0"),
+            (d.regparm == 2, b"-mregparm=2\0"),
+            (d.regparm == 3, b"-mregparm=3\0"),
+            (d.ms_extensions, b"-fms-extensions\0"),
+            (d.char_signed == Some(true), b"-fsigned-char\0"),
+            (d.char_signed == Some(false), b"-funsigned-char\0"),
             (d.exceptions, b"-fexceptions\0"),
             (d.file_assembly, b"asm of the file\0"),
         ] {
@@ -1070,7 +1116,7 @@ impl Preprocessed {
                 lex::Kind::Char => b'c',
                 lex::Kind::Str => b's',
                 lex::Kind::Punct => b'p',
-                lex::Kind::Other => b'o',
+                lex::Kind::Other | lex::Kind::Comment => b'o',
                 lex::Kind::Eof => b'e',
             };
             out.push(kind);
@@ -1081,6 +1127,10 @@ impl Preprocessed {
         for (at, pack) in &self.pragmas.packs {
             out.extend_from_slice(&(*at as u64).to_le_bytes());
             out.extend_from_slice(&pack.to_le_bytes());
+        }
+        for (at, hidden, _) in &self.pragmas.visibilities {
+            let hidden = hidden.map_or("none", |h| if h { "hidden" } else { "default" });
+            out.extend_from_slice(format!("visibility {at} {hidden}\0").as_bytes());
         }
         // The pragmas of contraction (a misplaced one is an error, never
         // kept).
@@ -1112,7 +1162,7 @@ impl Preprocessed {
     /// The files the preprocessor read, in the order it read them: the name
     /// shown in diagnostics, and the text.
     pub fn sources(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.map.files.iter().map(|f| (f.name.as_str(), &*f.text))
+        self.map.files.iter().filter(|f| !f.said).map(|f| (f.name.as_str(), &*f.text))
     }
 
     /// The files on disk the unit was made of, in the order they were
@@ -1121,7 +1171,7 @@ impl Preprocessed {
     /// was read; the headers of RYVEX, which are no files, are left out, and
     /// so is the standard input.
     pub fn files(&self) -> impl Iterator<Item = (&str, &Path)> {
-        let files = self.map.files.iter().filter(|f| !f.name.starts_with('<'));
+        let files = self.map.files.iter().filter(|f| !f.name.starts_with('<') && !f.said);
         files.filter_map(|f| Some((f.name.as_str(), f.path.as_deref()?)))
     }
 
@@ -1162,6 +1212,9 @@ impl Preprocessed {
             let n = if pack == 0 { String::new() } else { pack.to_string() };
             pragmas.push((at, format!("pack({n})")));
         }
+        for (at, _, text) in &self.pragmas.visibilities {
+            pragmas.push((*at, format!("GCC visibility {text}")));
+        }
         for (at, mode, _) in &self.pragmas.contracts {
             pragmas.push(match mode {
                 Some(mode) => (*at, format!("clang fp contract({})", mode.name())),
@@ -1186,7 +1239,8 @@ impl Preprocessed {
                 }
                 out.push_str(&format!("#pragma {pragma}\n"));
             }
-            let (file, line) = (t.loc.file, t.loc.line);
+            let place = self.map.lines.place(t.loc);
+            let (file, line) = (place.file, place.line);
             match at {
                 Some((f, l)) if f == file && l == line => {
                     if t.space || glued(last, &t.text) {
@@ -1203,15 +1257,13 @@ impl Preprocessed {
                         out.push('\n');
                     }
                     if markers {
-                        let name = &self.map.files[file as usize].name;
-                        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
-                        out.push_str(&format!("# {line} \"{name}\"\n"));
+                        out.push_str(&marker(&self.map, t.loc));
                     }
                 }
             }
             out.push_str(&t.text);
             last = &t.text;
-            at = Some((file, line));
+            at = Some((file, line + t.last_line() - t.loc.line));
         }
         out.push('\n');
         out
@@ -1231,16 +1283,18 @@ impl Preprocessed {
         };
         let mut out = String::new();
         let mut last: Option<&lex::Token> = None;
+        let place = |t: &lex::Token| self.map.lines.place(t.loc);
+        let end = |t: &lex::Token| place(t).line + t.last_line() - t.loc.line;
         for t in &self.tokens {
-            let (file, line) = (t.loc.file, t.loc.line);
+            let (file, line) = (place(t).file, place(t).line);
             match last {
-                Some(l) if l.loc.file == file && l.loc.line == line => {
+                Some(l) if place(l).file == file && end(l) == line => {
                     if t.space || glued(l, t) {
                         out.push(' ');
                     }
                 }
-                Some(l) if l.loc.file == file && line > l.loc.line && line - l.loc.line <= 8 => {
-                    out.extend((l.loc.line..line).map(|_| '\n'));
+                Some(l) if place(l).file == file && line > end(l) && line - end(l) <= 8 => {
+                    out.extend((end(l)..line).map(|_| '\n'));
                 }
                 _ => {
                     if last.is_some() {
@@ -1261,8 +1315,8 @@ impl Preprocessed {
 
 /// The line that says in assembly which line of a source the next one is.
 fn marker(map: &diag::SourceMap, loc: diag::Loc) -> String {
-    let name = map.files[loc.file as usize].name.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("# {} \"{name}\"\n", loc.line)
+    let (name, line) = map.place(loc);
+    format!("# {line} \"{}\"\n", name.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Preprocesses a C file: the first half of [`compile_unit`].
@@ -1346,6 +1400,7 @@ fn preprocess_source(
     };
     let pragmas = parse::Pragmas {
         packs: std::mem::take(&mut pp.packs),
+        visibilities: std::mem::take(&mut pp.visibilities),
         contracts: std::mem::take(&mut pp.contracts),
         fenvs: std::mem::take(&mut pp.fenv),
         fenv: options.rounding_math,
@@ -1353,6 +1408,7 @@ fn preprocess_source(
         targets: std::mem::take(&mut pp.targets),
         diagnostics: std::mem::take(&mut pp.diagnostics.said),
         system_files: pp.map.files.iter().map(|f| f.system).collect(),
+        lines: pp.map.lines.clone(),
     };
     Ok(Preprocessed {
         tokens,
@@ -1411,13 +1467,16 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 }
 
 fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
+    let regparm = p.dialect.regparm;
     let (mut unit, conv, map) = parse_preprocessed(p)?;
     let (mut module, variadic, lines, copies) =
         match codegen::generate_with_marks(&unit, conv, codegen::DebugMarks(marks)) {
             Ok(m) => m,
             Err(e) => return Err(Diagnostics::single(e.render(&map))),
         };
+    let copied = copies.iter().map(|c| c.origin().clone()).collect::<Vec<_>>().into_iter();
     unit.functions.extend(copies.into_iter().map(Rc::unwrap_or_clone));
+    memory_calls(&mut module, regparm);
     if let Err(e) = ryvex_ir::verify::module(&module) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -1427,7 +1486,13 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     // At every level: the `static` functions and variables nothing uses,
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
-    ryvex_opt::globaldce::run(&mut module);
+    //
+    // So are the variables of their blocks, `used` or not: a function that
+    // is not compiled has none (GCC, clang).
+    let copied: std::collections::HashSet<Rc<str>> = copied.collect();
+    let inner = unit.used_in.iter().filter(|(_, f)| !copied.contains(*f));
+    let inner = inner.map(|(s, f)| (s.to_string(), f.to_string())).collect();
+    ryvex_opt::globaldce::run_with(&mut module, &inner);
     let mut naked = String::new();
     for f in unit.functions.iter().filter(|f| f.naked) {
         if module.function(&f.name).is_none() {
@@ -1499,6 +1564,11 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) -> Result<(), Diagnost
             d.tag = ryvex_ir::TypeTag::NONE;
         }
     }
+    if options.no_inline {
+        for f in c.module.functions.iter_mut().filter(|f| f.inline == ryvex_ir::Inline::Auto) {
+            f.inline = ryvex_ir::Inline::Never;
+        }
+    }
     if options.wrapv {
         for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
             if let ryvex_ir::Inst::Bin(_, _, _, wrap) = &mut d.inst {
@@ -1549,13 +1619,32 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) -> Result<(), Diagnost
         let level = options.opt;
         sqrt::expand(&mut c.module, options.math_errno(), |f| ryvex_opt::optimize_function_for(f, level, layout));
     }
-    ryvex_codegen::stack_protector::protect_module(&mut c.module, target);
+    ryvex_codegen::stack_protector::protect_module_with(&mut c.module, target, options.stack_guard.as_ref());
+    memory_calls(&mut c.module, options.regparm);
     if c.refused.is_empty() {
         return Ok(());
     }
     let left: Vec<Diagnostic> =
         fortify::left(&mut c.module, options.opt).into_iter().filter_map(|n| c.refused.get(n).cloned()).collect();
     if left.is_empty() { Ok(()) } else { Err(Diagnostics(left)) }
+}
+
+/// With `-mregparm=`, the calls of the memory functions that no source
+/// writes (the copy of a structure, a loop made one) are of that convention
+/// as those of the program are, which defines them: as GCC.
+fn memory_calls(module: &mut ryvex_ir::Module, regparm: u8) {
+    use ryvex_ir::{Callee, Conv, Inst};
+    if regparm == 0 {
+        return;
+    }
+    for d in module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
+        if let Inst::Call(name, args, sret) = &mut d.inst
+            && matches!(&name[..], "memcpy" | "memmove" | "memset" | "memcmp")
+        {
+            let (name, args) = (std::mem::take(name), std::mem::take(args));
+            d.inst = Inst::CallAs(Conv::Regparm(regparm), Callee::Symbol(name), args, *sret);
+        }
+    }
 }
 
 fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {

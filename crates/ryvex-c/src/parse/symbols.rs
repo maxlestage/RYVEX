@@ -42,6 +42,8 @@ pub(super) struct SymbolAttrs {
     pub naked: bool,
     /// `no_instrument_function`.
     pub uninstrumented: bool,
+    /// `noreturn`, and `_Noreturn`.
+    pub noreturn: bool,
     /// `interrupt`, and the mode of its argument.
     pub interrupt: Option<Interrupt>,
 }
@@ -66,6 +68,7 @@ impl SymbolAttrs {
             retain: self.retain || more.retain,
             naked: self.naked || more.naked,
             uninstrumented: self.uninstrumented || more.uninstrumented,
+            noreturn: self.noreturn || more.noreturn,
             interrupt: more.interrupt.or(self.interrupt),
         }
     }
@@ -297,6 +300,20 @@ impl Parser {
             *self.unit.used.entry(sym.clone()).or_default() |= attrs.retain;
         }
         Ok(())
+    }
+
+    /// The visibility a declaration gives a symbol: that of its attribute,
+    /// or that of the `#pragma GCC visibility` around it where no
+    /// declaration before said one. The linker sees none of a `static`.
+    pub(super) fn say_visibility(&mut self, sym: &Rc<str>, said: Option<bool>) {
+        if let Some(hidden) = said {
+            self.unit.visibility.insert(sym.clone(), hidden);
+            return;
+        }
+        let after = self.visibilities.partition_point(|v| v.0 <= self.pos);
+        if let Some((_, Some(hidden), _)) = self.visibilities[..after].last() {
+            self.unit.visibility.entry(sym.clone()).or_insert(*hidden);
+        }
     }
 
     /// A declaration of `name` at file scope with `alias` or `weakref`: the

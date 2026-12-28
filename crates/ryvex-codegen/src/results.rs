@@ -47,6 +47,10 @@ pub fn refuse_convs(f: &Function, target: &str, has: &[Conv]) -> Result<()> {
     let (what, system) = match conv {
         Conv::Swift => ("the Swift convention", if system { " Linux" } else { "" }),
         Conv::Win64 => ("the convention of Windows (win64)", if system { " Linux, FreeBSD and Windows" } else { "" }),
+        Conv::Regparm(_) => {
+            let f = &f.name;
+            return Err(Error(format!("@{f}: arguments in registers (regparm) are compiled for i686 only")));
+        }
         _ => ("the System V convention (sysv)", ""),
     };
     Err(Error(format!("@{}: {what} is compiled for x86-64{system} only, not for {target}", f.name)))

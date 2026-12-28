@@ -91,6 +91,7 @@ fn register(machine: Machine, name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {
         return Some(n);
     }
+    const SEGMENTS: [&str; 6] = ["es", "cs", "ss", "ds", "fs", "gs"];
     let of = |list: &[&str]| list.iter().position(|r| *r == name).map(|n| n as u32);
     let numbered =
         |prefix: &str, count: u32| name.strip_prefix(prefix).and_then(|n| n.parse::<u32>().ok()).filter(|n| *n < count);
@@ -99,9 +100,13 @@ fn register(machine: Machine, name: &str) -> Option<u32> {
             .or_else(|| numbered("r", 16).filter(|n| *n >= 8))
             .or_else(|| numbered("xmm", 16).map(|n| n + 17))
             .or_else(|| numbered("xmm", 32).map(|n| n + 51))
-            .or((name == "rip").then_some(16)),
-        Machine::I686 => of(&["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eip"])
-            .or_else(|| numbered("xmm", 8).map(|n| n + 21)),
+            .or((name == "rip").then_some(16))
+            .or(matches!(&*name, "rflags" | "eflags").then_some(49))
+            .or_else(|| of(&SEGMENTS).map(|n| n + 50))
+            .or_else(|| of(&["fs.base", "gs.base"]).map(|n| n + 58)),
+        Machine::I686 => of(&["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eip", "eflags"])
+            .or_else(|| numbered("xmm", 8).map(|n| n + 21))
+            .or_else(|| of(&SEGMENTS).map(|n| n + 40)),
         Machine::Aarch64 => match name.as_str() {
             "sp" | "wsp" => Some(31),
             "lr" => Some(30),

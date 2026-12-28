@@ -80,7 +80,7 @@ use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
-use crate::types::{FuncType, IntKind, Type, Types, promote};
+use crate::types::{BitUnit, FuncType, IntKind, Type, Types, promote};
 use ryvex_codegen::cpu;
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
@@ -195,6 +195,8 @@ pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
 /// of scope. They make no code: without them the module is the same, but
 /// for the numbers of the values.
 pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result<Generated> {
+    let no_sse = |cpu: cpu::Features| cpu.has(cpu::Features::NO_SSE);
+    let _registers = abi::no_sse(no_sse(cpu::current()) && unit.targets.values().all(|&own| no_sse(own)));
     let mut module = Module::default();
     let mut lines = vec![];
     let mut variadic = BTreeMap::new();
@@ -559,14 +561,14 @@ fn int_bytes(v: u128, n: usize, big: bool) -> Vec<u8> {
 }
 
 /// The integer that bytes of the memory of the target make.
-fn int_of_bytes(bytes: &[u8], big: bool) -> u64 {
-    let mut word = [0u8; 8];
+fn int_of_bytes(bytes: &[u8], big: bool) -> u128 {
+    let mut word = [0u8; 16];
     if big {
-        word[8 - bytes.len()..].copy_from_slice(bytes);
-        u64::from_be_bytes(word)
+        word[16 - bytes.len()..].copy_from_slice(bytes);
+        u128::from_be_bytes(word)
     } else {
         word[..bytes.len()].copy_from_slice(bytes);
-        u64::from_le_bytes(word)
+        u128::from_le_bytes(word)
     }
 }
 
@@ -643,19 +645,15 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                     let Some(c) = consteval::eval(e, types) else {
                         return err(e.loc, "the initializer of an object with static storage is not constant");
                     };
-                    let n = types.size(&e.ty) as usize;
+                    let n = bits.map_or(types.size(&e.ty), |unit| unit.bytes.into()) as usize;
                     relocs.retain(|r| (r.offset as usize) < off || r.offset as usize >= off + n);
                     match c {
                         Const::Int(v) => match bits {
-                            Some((b, w)) => {
-                                // The unit of a packed structure may go past
-                                // its end, where the bit-field is not.
-                                let have = n.min(size - off);
-                                let mut held = bytes[off..off + have].to_vec();
-                                held.resize(n, 0);
-                                let mask = if *w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-                                let unit = (int_of_bytes(&held, big) & !(mask << b)) | ((v as u64 & mask) << b);
-                                bytes[off..off + have].copy_from_slice(&int_bytes(unit as u128, n, big)[..have]);
+                            Some(BitUnit { low: b, width: w, .. }) => {
+                                let mask = (1u128 << w) - 1;
+                                let held = int_of_bytes(&bytes[off..off + n], big);
+                                let unit = (held & !(mask << b)) | ((v & mask) << b);
+                                bytes[off..off + n].copy_from_slice(&int_bytes(unit, n, big));
                             }
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
@@ -729,13 +727,17 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     // `__DATA_CONST` (macOS) and `.rdata` (Windows). But for one that an
     // atomic operation that reads would write.
     let written = unit.atomic_pair && types.holds_atomic_pair(&g.ty);
+    let writable = !g.readonly || written;
+    // One of zeros takes no room in the file.
+    let clear = writable && relocs.is_empty() && bytes.iter().all(|&b| b == 0);
+    let (bytes, zeros) = if clear { (vec![], size as u64) } else { (bytes, 0) };
     Ok(Data {
         name: g.name.to_string(),
         linkage: if weak { Linkage::Weak } else { g.linkage },
-        writable: !g.readonly || written,
+        writable,
         align: align as u32,
         bytes,
-        zeros: 0,
+        zeros,
         section: unit.sections.get(&g.name).map(|s| s.to_string()),
         relocs,
     })
@@ -778,8 +780,8 @@ enum RV {
     None,
 }
 
-/// A place in memory: an address, a constant offset, the place of a
-/// bit-field in its unit, whether the object is volatile, the type tag of
+/// A place in memory: an address, a constant offset (of the unit of a
+/// bit-field, whose place in it is `bits`), whether the object is volatile, the type tag of
 /// its loads and stores ([`FnGen::type_tag`]), and the alignment of `base +
 /// off` when it is below that of the type of the object (a member of a
 /// packed structure, [`FnGen::lv_align`]; 0 otherwise).
@@ -787,7 +789,7 @@ enum RV {
 struct LV {
     base: Value,
     off: i64,
-    bits: Option<(u32, u32)>,
+    bits: Option<BitUnit>,
     volatile: bool,
     tag: TypeTag,
     align: u64,
@@ -1572,7 +1574,7 @@ impl<'a> FnGen<'a> {
     /// bit-field truncates. A volatile place is not read again.
     fn assigned(&mut self, lv: LV, v: Value, ty: &Type) -> Value {
         match lv.bits {
-            Some((_, w)) if lv.volatile => self.bit_field_value(v, w, ty),
+            Some(unit) if lv.volatile => self.bit_field_value(v, unit.width, ty),
             Some(_) => self.load_lv(lv, ty),
             None => v,
         }
@@ -1580,23 +1582,123 @@ impl<'a> FnGen<'a> {
 
     fn load_lv(&mut self, lv: LV, ty: &Type) -> Value {
         let t = vt(ty);
-        let Some((b, w)) = lv.bits else {
+        let Some(BitUnit { low: b, width: w, bytes, .. }) = lv.bits else {
             let v = self.load_at(t, lv);
             return self.bitint(v, ty);
         };
-        let unit = self.load_at(t, lv);
+        if bytes == 9 {
+            let v = self.load_nine(lv);
+            return self.bit_field_value(v, w, ty);
+        }
+        let unit = self.load_unit(lv, t);
+        let narrow = t;
+        let t = self.ty(unit);
         let bits = t.bits();
         let up = self.iconst(t, (bits - b - w) as i64);
         let shifted = self.bin(IrBin::Shl, unit, up);
         let down = self.iconst(t, (bits - w) as i64);
         let op = if ty.is_signed() { IrBin::AShr } else { IrBin::LShr };
-        self.bin(op, shifted, down)
+        let v = self.bin(op, shifted, down);
+        self.resize(v, narrow, ty.is_signed())
+    }
+
+    /// The pieces that the unit of a bit-field is read and written in: where
+    /// they are in it, their type, and how far their bits are shifted in the
+    /// integer they make.
+    fn pieces(&self, bytes: u32, align: u64) -> Vec<(u32, T, u32)> {
+        let mut out = vec![];
+        let mut at = 0;
+        while at < bytes {
+            let most = if self.conv.takes_misaligned() { 8 } else { align.min(1 << at.min(8).trailing_zeros().min(3)) };
+            let (n, t) = [(8, T::I64), (4, T::I32), (2, T::I16), (1, T::I8)]
+                .into_iter()
+                .find(|&(n, _)| n <= bytes - at && (u64::from(n) <= most || n == 1))
+                .expect("a byte");
+            let shift = if self.types.big_endian { bytes - at - n } else { at };
+            out.push((at, t, 8 * shift));
+            at += n;
+        }
+        out
+    }
+
+    /// The unit of a bit-field whose type is of the type `t`: an integer of
+    /// this type, or of one where the unit is not one object of it.
+    fn load_unit(&mut self, lv: LV, t: T) -> Value {
+        let unit = lv.bits.expect("a bit-field");
+        if unit.bytes == t.bytes() {
+            return self.load_at(t, lv);
+        }
+        let to = if unit.bytes > 4 { T::I64 } else { T::I32 };
+        let mut whole = None;
+        for (at, piece, shift) in self.pieces(unit.bytes, self.unit_align(lv)) {
+            let v = self.load_at(piece, self.piece(lv, at));
+            let v = self.resize(v, to, false);
+            let by = self.iconst(to, shift.into());
+            let v = if shift == 0 { v } else { self.bin(IrBin::Shl, v, by) };
+            whole = Some(match whole {
+                Some(before) => self.bin(IrBin::Or, before, v),
+                None => v,
+            });
+        }
+        whole.expect("a piece")
+    }
+
+    /// The alignment known of the unit of a bit-field.
+    fn unit_align(&self, lv: LV) -> u64 {
+        if lv.align == 0 { 8 } else { lv.align }
+    }
+
+    /// The bits of a bit-field in 9 bytes, those above it not cleared: of
+    /// the first eight and of the last one.
+    fn load_nine(&mut self, lv: LV) -> Value {
+        let low = lv.bits.expect("a bit-field").low;
+        let first = self.load_at(T::I64, self.piece(lv, 0));
+        let last = self.load_at(T::I8, self.piece(lv, 8));
+        let last = self.resize(last, T::I64, false);
+        let (down, up) = if self.types.big_endian { (last, first) } else { (first, last) };
+        let (by, back) = if self.types.big_endian { (low, 8 - low) } else { (low, 64 - low) };
+        let (by, back) = (self.iconst(T::I64, by.into()), self.iconst(T::I64, back.into()));
+        let down = self.bin(IrBin::LShr, down, by);
+        let up = self.bin(IrBin::Shl, up, back);
+        self.bin(IrBin::Or, down, up)
+    }
+
+    fn store_nine(&mut self, lv: LV, v: Value) {
+        let BitUnit { low, width, .. } = lv.bits.expect("a bit-field");
+        let mask = u64::MAX >> (64 - width);
+        let keep = self.iconst(T::I64, mask as i64);
+        let v = self.bin(IrBin::And, v, keep);
+        let (first, last) = (self.piece(lv, 0), self.piece(lv, 8));
+        // The part of the value that is shifted down, and the other.
+        let (down, up) = if self.types.big_endian { (first, last) } else { (last, first) };
+        let back = if self.types.big_endian { 8 - low } else { 64 - low };
+        for (place, by, op, mask) in [(down, back, IrBin::LShr, mask >> back), (up, low, IrBin::Shl, mask << low)] {
+            let t = if place.off == lv.off { T::I64 } else { T::I8 };
+            let held = self.load_at(t, place);
+            let others = self.iconst(t, !mask as i64);
+            let held = self.bin(IrBin::And, held, others);
+            let by = self.iconst(T::I64, by.into());
+            let part = self.bin(op, v, by);
+            let part = self.resize(part, t, false);
+            let new = self.bin(IrBin::Or, held, part);
+            self.store_at(new, place);
+        }
+    }
+
+    fn piece(&self, lv: LV, at: u32) -> LV {
+        let align = self.unit_align(lv);
+        let align = if at == 0 { align } else { align.min(1 << at.trailing_zeros()) };
+        LV { off: lv.off + i64::from(at), align, ..lv }
     }
 
     fn store_lv(&mut self, lv: LV, v: Value, ty: &Type) {
-        let Some((b, w)) = lv.bits else { return self.store_at(v, lv) };
-        let t = vt(ty);
-        let unit = self.load_at(t, lv);
+        let Some(BitUnit { low: b, width: w, bytes, .. }) = lv.bits else { return self.store_at(v, lv) };
+        if bytes == 9 {
+            return self.store_nine(lv, v);
+        }
+        let unit = self.load_unit(lv, vt(ty));
+        let t = self.ty(unit);
+        let v = self.resize(v, t, false);
         let mask: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
         let keep = self.iconst(t, !(mask << b) as i64);
         let cleared = self.bin(IrBin::And, unit, keep);
@@ -1605,7 +1707,15 @@ impl<'a> FnGen<'a> {
         let sh = self.iconst(t, b as i64);
         let placed = self.bin(IrBin::Shl, vm, sh);
         let new = self.bin(IrBin::Or, cleared, placed);
-        self.store_at(new, lv);
+        if bytes == vt(ty).bytes() {
+            return self.store_at(new, lv);
+        }
+        for (at, piece, shift) in self.pieces(bytes, self.unit_align(lv)) {
+            let by = self.iconst(t, shift.into());
+            let part = if shift == 0 { new } else { self.bin(IrBin::LShr, new, by) };
+            let part = self.resize(part, piece, false);
+            self.store_at(part, self.piece(lv, at));
+        }
     }
 
     /// Copies `size` bytes, `dst + doff` and `src + soff` aligned to
@@ -1731,7 +1841,10 @@ impl<'a> FnGen<'a> {
         while o < size {
             // The alignment of the address there.
             let at = if o == 0 { align } else { align.min(1 << o.trailing_zeros()) };
-            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= at).unwrap_or(1);
+            // Whatever it is where the processor takes any, as in
+            // [`FnGen::copy`].
+            let widest = if self.conv.takes_misaligned() { self.types.pointer_size() } else { at };
+            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= widest).unwrap_or(1);
             let t = match chunk {
                 8 => T::I64,
                 4 => T::I32,
@@ -1739,7 +1852,8 @@ impl<'a> FnGen<'a> {
                 _ => T::I8,
             };
             let z = self.iconst(t, 0);
-            self.store(z, dst, off + o as i64);
+            let s = self.store(z, dst, off + o as i64);
+            self.misaligned(s, t, at);
             o += chunk;
         }
     }
@@ -2759,7 +2873,10 @@ impl<'a> FnGen<'a> {
             abi::whole_vectors(&mut sig, &types, &fty.ret, self.own, self.types);
         }
         self.ret_class = sig.ret.clone();
-        self.func.conv = fty.conv;
+        self.func.conv = match fty.conv {
+            ryvex_ir::Conv::Regparm(n) => abi::regparm(n, &types, &sig, self.types).or_else(|why| err(def.loc, why))?,
+            conv => conv,
+        };
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
@@ -3466,8 +3583,16 @@ impl<'a> FnGen<'a> {
                     } else {
                         (hi as u64).wrapping_sub(lo as u64)
                     };
-                    if count > 4096 {
-                        return err(e.loc, "a case range of more than 4096 values");
+                    // Too many values to list: two comparisons in one.
+                    if count > 256 {
+                        let first = self.iconst(t, (lo as u64 & t.mask()) as i64);
+                        let from = self.bin(IrBin::Sub, v, first);
+                        let last = self.iconst(t, (count & t.mask()) as i64);
+                        let inside = self.icmp(ICond::Ule, from, last);
+                        let next = self.new_block();
+                        self.term(Term::Br(inside, blocks[n], next));
+                        self.switch_to(next);
+                        continue;
                     }
                     for k in 0..=count {
                         list.push(((lo as u64).wrapping_add(k) & t.mask(), blocks[n]));
@@ -4072,7 +4197,7 @@ impl<'a> FnGen<'a> {
         let lv = self.place(e)?;
         let tag = if e.volatile || lv.bits.is_some() { TypeTag::NONE } else { self.type_tag(e) };
         let align = self.lv_align(e);
-        let align = if align < self.types.align(&e.ty) { align } else { 0 };
+        let align = if align < self.types.align(&e.ty) || lv.bits.is_some() { align } else { 0 };
         Ok(LV { volatile: e.volatile, tag, align, ..lv })
     }
 
@@ -4093,7 +4218,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Global(sym) => {
                 self.types.named_align(&e.ty, self.unit.named_aligns.get(sym).copied().unwrap_or_default())
             }
-            ExprKind::Member(b, f) => match f.offset {
+            ExprKind::Member(b, f) => match f.place() {
                 0 => self.lv_align(b),
                 off => self.lv_align(b).min(1 << off.trailing_zeros()),
             },
@@ -4232,8 +4357,8 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Member(b, f) => {
                 let mut lv = self.lvalue(b)?;
-                lv.off += f.offset as i64;
-                lv.bits = f.bits;
+                lv.off += f.place() as i64;
+                lv.bits = f.unit;
                 Ok(lv)
             }
             ExprKind::CompoundLocal(id, init) => {
@@ -5883,10 +6008,14 @@ impl<'a> FnGen<'a> {
             let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
             return Ok(self.ptr_add_const(args, frame));
         }
-        // RYVEX calls these through a function of its own, which places the
-        // arguments: the address would be in that function.
+        // RYVEX calls those that receive whole registers of vectors through
+        // a function of its own, which places the arguments: the address
+        // would be in that function. (On x86-64 but for Android, a function
+        // with variable arguments is called by itself.)
         let f = &self.func;
-        if self.def.ty.variadic && self.va_words.is_none() || !f.quads.is_empty() || f.quad_ret {
+        let variadic = self.def.ty.variadic && self.va_words.is_none();
+        let itself = variadic && self.own == Conv::SysV && !abi::sysv_quad(self.own, self.types);
+        if !itself && (!f.quads.is_empty() || f.quad_ret) {
             return err(
                 loc,
                 "the return address of a function with variable arguments, or with a `long double` or a vector \
@@ -6426,12 +6555,17 @@ impl<'a> FnGen<'a> {
         let (conv, callee) = (self.conv, self.callee);
         self.callee = fty.conv;
         self.conv = conv.of_function(fty.conv);
+        let last = target.as_ref().is_ok_and(|s| self.unit.noreturns.contains(s));
         let out = if (self.conv, conv) == (Conv::SysV, Conv::Win64) && fty.variadic {
             err(loc, "a call of a function 'sysv_abi' with variable arguments is not supported on Windows")
         } else {
             self.call_values_of(target, fty, vals, ret_ty, args, loc)
         };
         (self.conv, self.callee) = (conv, callee);
+        // Nothing is after a function that does not return.
+        if last && out.is_ok() {
+            self.term(Term::Trap);
+        }
         out
     }
 
@@ -6491,6 +6625,9 @@ impl<'a> FnGen<'a> {
         let mut sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
         if !fty.variadic {
             abi::whole_vectors(&mut sig, &types, &fty.ret, self.conv, self.types);
+        }
+        if let ryvex_ir::Conv::Regparm(n) = fty.conv {
+            self.callee = abi::regparm(n, &types, &sig, self.types).or_else(|why| err(loc, why))?;
         }
         // A function with variable arguments of another module, and a
         // structure that goes whole to the stack (it does not find all the
@@ -7362,7 +7499,7 @@ impl<'a> FnGen<'a> {
         let (_, quad_ret) = abi::quads(&fty.params, &fty.ret, sig, self.conv, self.types);
         let own = matches!(&target, Ok(s) if self.is_defined(s));
         let x87 = sig.ret == Class::X87;
-        if !own && (high || quad_ret || target.is_err() && !x87) {
+        if !own && (high || quad_ret || target.is_err() && !x87 && nf > 0) {
             if x87 {
                 return err(
                     loc,

@@ -25,7 +25,7 @@ const WIN64: Pool<'static> = Pool {
 /// registers a statement may not change.
 fn target(conv: Conv, reserved: &'static [u8], symbols: bool) -> Target<'static> {
     let pool = if conv == Conv::Win64 { WIN64 } else { SYSV };
-    Target { machine: Machine::X86_64, pool, reserved, frame: true, symbols }
+    Target { machine: Machine::X86_64, pool, reserved, frame: true, symbols, by_name: symbols }
 }
 
 /// Refuses the inline assembly of `f` that cannot be encoded: `pointer`,
@@ -65,14 +65,18 @@ fn writes_whole(template: &str) -> bool {
 }
 
 impl Lower<'_> {
+    fn asm_target(&self) -> Target<'static> {
+        let by_name = self.by_name;
+        Target { by_name, ..target(scratch_convention(&self.p.func, self.system), &[], true) }
+    }
+
     pub(super) fn asm(&mut self, v: Value, asm: &ryvex_ir::Asm) {
         // What is left of an empty statement: the order of the instructions
         // is already given.
         if ryvex_codegen::asm::is_barrier(asm) {
             return;
         }
-        let statement = prepare(&target(scratch_convention(&self.p.func, self.system), &[], true), &self.p.func, asm)
-            .expect("a statement checked before lowering");
+        let statement = prepare(&self.asm_target(), &self.p.func, asm).expect("a statement checked before lowering");
         if is_free(Machine::X86_64, asm) {
             return self.free_asm(v, asm, statement);
         }

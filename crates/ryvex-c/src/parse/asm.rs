@@ -68,7 +68,10 @@ impl Parser {
                 {
                     value = (**x).clone();
                 }
-                if !Self::is_lvalue(&value) || value.ty.is_func() {
+                // The stack pointer, which a statement that calls says it
+                // needs so, and does not write.
+                let stack = matches!(value.kind, ExprKind::Register(_)) && constraint.contains('+');
+                if !stack && (!Self::is_lvalue(&value) || value.ty.is_func()) {
                     return err(value.loc, "an output of inline assembly is not an lvalue");
                 }
                 if value.constant {

@@ -12,6 +12,9 @@
 //! GCC. Neither says anything of what their own headers and those of the
 //! system do. Pointers to integers that differ by their sign alone are of
 //! `-Wpointer-sign`, which says nothing here.
+//!
+//! What is said of a declaration in a structure that declares no member
+//! (`int;`, `struct S;`) is chosen in the same way.
 
 use crate::types::{PLAIN_CHAR, Type, Types};
 
@@ -34,6 +37,8 @@ pub enum Kind {
     Integers,
     /// To a pointer that lacks a qualifier of what it points to.
     Qualifiers,
+    /// No conversion: a declaration that declares nothing.
+    Nameless,
 }
 
 impl Kind {
@@ -43,13 +48,14 @@ impl Kind {
             Kind::Pointers | Kind::Functions => "-Wincompatible-pointer-types",
             Kind::Integers => "-Wint-conversion",
             Kind::Qualifiers => "-Wdiscarded-qualifiers",
+            Kind::Nameless => "-Wmissing-declarations",
         }
     }
 }
 
 /// What is said of each [`Kind`], in their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Conversions([Say; 4]);
+pub struct Conversions([Say; 5]);
 
 impl Default for Conversions {
     fn default() -> Conversions {
@@ -63,7 +69,7 @@ impl Conversions {
     }
 
     /// A letter for each kind, for the key of the unit.
-    pub fn key(self) -> [u8; 4] {
+    pub fn key(self) -> [u8; 5] {
         self.0.map(|s| match s {
             Say::Nothing => b'n',
             Say::Warning => b'w',
@@ -76,9 +82,9 @@ impl Conversions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     /// What is asked of each kind by its name.
-    each: [Option<Say>; 4],
+    each: [Option<Say>; 5],
     /// The kinds that `-Werror` leaves warnings (`-Wno-error=NAME`).
-    never_errors: [bool; 4],
+    never_errors: [bool; 5],
     /// `-Werror`.
     errors: bool,
     /// `-w`.
@@ -100,7 +106,7 @@ impl Asked {
             "-fpermissive" => self.permissive = true,
             "-fno-permissive" => self.permissive = false,
             "-pedantic-errors" | "-Werror=pedantic" => self.pedantic_errors = true,
-            "-Wno-everything" => self.each = [Some(Say::Nothing); 4],
+            "-Wno-everything" => self.each = [Some(Say::Nothing); 5],
             _ => {}
         }
         // The kinds of a name; clang has the qualifiers in the pointers for
@@ -112,6 +118,7 @@ impl Asked {
                 "incompatible-function-pointer-types" => &[Functions],
                 "int-conversion" => &[Integers],
                 "discarded-qualifiers" | "incompatible-pointer-types-discards-qualifiers" => &[Qualifiers],
+                "missing-declarations" => &[Nameless],
                 _ => &[],
             }
         };
@@ -157,7 +164,8 @@ impl Asked {
                 say => say,
             }
         };
-        Conversions([say(Kind::Pointers), say(Kind::Functions), say(Kind::Integers), say(Kind::Qualifiers)])
+        use Kind::*;
+        Conversions([say(Pointers), say(Functions), say(Integers), say(Qualifiers), say(Nameless)])
     }
 }
 

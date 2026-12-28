@@ -300,6 +300,8 @@ struct SwitchCtx {
 /// The function being parsed.
 struct FnCtx {
     name: Rc<str>,
+    /// Its symbol.
+    sym: Rc<str>,
     ret: Type,
     locals: Vec<Local>,
     variadic: bool,
@@ -438,10 +440,14 @@ impl Attrs {
     }
 }
 
-/// `ms_abi` or `sysv_abi` where the type it is written after is neither a
+/// `ms_abi`, `sysv_abi` or `regparm` where the type it is written after is neither a
 /// function nor a pointer to one, nor made one next.
 fn misplaced_convention<T>((conv, loc): Convention) -> Result<T> {
-    let name = if conv == ryvex_ir::Conv::Win64 { "ms_abi" } else { "sysv_abi" };
+    let name = match conv {
+        ryvex_ir::Conv::Win64 => "ms_abi",
+        ryvex_ir::Conv::SysV => "sysv_abi",
+        _ => "regparm",
+    };
     err(loc, format!("the attribute '{name}' only applies to a function or a pointer to one, which this is not"))
 }
 
@@ -502,16 +508,22 @@ pub struct Parser {
     addressed: u32,
     /// How many enumerations have been numbered ([`Type::Int`]).
     enums: u32,
+    /// Those declared before their definition.
+    early_enums: HashSet<u32>,
     /// The parameters of the last function declarator parsed.
     last_params: Vec<Param>,
     /// The scope of these parameters, with the tags and the enumerators
     /// they declare: that of the function when this is its definition.
     last_scope: Scope,
+    /// The last structure or union defined without a tag.
+    untagged: Option<u32>,
     char_signed: bool,
     /// [`Pragmas::diagnostics`], and those of the options before them.
     diagnostics: Vec<(usize, Conversions, String)>,
     /// [`Pragmas::system_files`].
     system_files: Vec<bool>,
+    /// [`Pragmas::lines`].
+    said_lines: crate::diag::Lines,
     /// [`Unit::warnings`]: a piece of the program read twice says a thing
     /// once.
     warnings: RefCell<Vec<(Loc, String)>>,
@@ -532,6 +544,8 @@ pub struct Parser {
     /// Where `#pragma pack` changes the packing: the index of the first
     /// token it applies to, and the new value (0 for none), in order.
     packs: Vec<(usize, u64)>,
+    /// [`Pragmas::visibilities`].
+    visibilities: Vec<(usize, Option<bool>, String)>,
     /// Where `#pragma STDC FP_CONTRACT` is: the index of the first token
     /// after it, what it says (`None` for `DEFAULT`) and its place, in
     /// order; and the first not yet met.
@@ -569,6 +583,9 @@ pub struct Parser {
     /// The depth of the lists of parameters being parsed: an array of
     /// variable length there is a pointer, its length not evaluated.
     in_params: u32,
+    /// What is read is to be a constant: `__builtin_constant_p` says what
+    /// is known here, without waiting for the optimizer.
+    wants_constant: bool,
     /// An array of variable length was read among parameters
     /// ([`Param::sized`]).
     sized: bool,
@@ -729,6 +746,9 @@ pub struct TargetPragma {
 pub struct Pragmas {
     /// `#pragma pack`: the packing it sets (0 for none).
     pub packs: Vec<(usize, u64)>,
+    /// `#pragma GCC visibility`: whether the symbols are hidden from a
+    /// token on (`None`: what the command line says), and its text.
+    pub visibilities: Vec<(usize, Option<bool>, String)>,
     /// The contraction of products.
     pub contracts: Vec<(usize, Option<FpContract>, Loc)>,
     /// The access to the environment of floats.
@@ -746,6 +766,29 @@ pub struct Pragmas {
     /// The files that are headers of the system, by index
     /// ([`crate::diag::SourceFile::system`]).
     pub system_files: Vec<bool>,
+    /// What `#line` says of the lines.
+    pub lines: crate::diag::Lines,
+}
+
+impl Pragmas {
+    /// Takes `__extension__`, which says nothing here, out of the tokens
+    /// whose places these are.
+    fn without_extension(&mut self, tokens: &mut Vec<Token>) {
+        let says_nothing = |t: &Token| t.kind == Kind::Ident && &*t.text == "__extension__";
+        let gone: Vec<usize> = (0..tokens.len()).filter(|&i| says_nothing(&tokens[i])).collect();
+        if gone.is_empty() {
+            return;
+        }
+        tokens.retain(|t| !says_nothing(t));
+        let places = self.packs.iter_mut().map(|p| &mut p.0);
+        let places = places.chain(self.visibilities.iter_mut().map(|p| &mut p.0));
+        let places = places.chain(self.contracts.iter_mut().map(|p| &mut p.0));
+        let places = places.chain(self.fenvs.iter_mut().map(|p| &mut p.0));
+        let places = places.chain(self.targets.iter_mut().map(|p| &mut p.at));
+        for at in places.chain(self.diagnostics.iter_mut().map(|p| &mut p.0)) {
+            *at -= gone.partition_point(|g| g < at);
+        }
+    }
 }
 
 /// Parses as [`parse_for`] does, with what the pragmas said, and in the
@@ -753,9 +796,10 @@ pub struct Pragmas {
 pub fn parse_packed(
     mut tokens: Vec<Token>,
     target: Target,
-    pragmas: Pragmas,
+    mut pragmas: Pragmas,
     dialect: Dialect,
 ) -> std::result::Result<Unit, Vec<Error>> {
+    pragmas.without_extension(&mut tokens);
     let plain: Vec<&str> = dialect.plain_words().collect();
     if !plain.is_empty() {
         for t in tokens.iter_mut().filter(|t| t.kind == Kind::Ident && plain.contains(&&*t.text)) {
@@ -764,6 +808,7 @@ pub fn parse_packed(
     }
     let mut p = Parser::new(tokens, target);
     p.packs = pragmas.packs;
+    p.visibilities = pragmas.visibilities;
     p.contracts = pragmas.contracts;
     p.fenvs = pragmas.fenvs;
     p.fenv = pragmas.fenv;
@@ -771,7 +816,9 @@ pub fn parse_packed(
     p.target_pragmas = pragmas.targets.into();
     p.diagnostics = pragmas.diagnostics;
     p.system_files = pragmas.system_files;
+    p.said_lines = pragmas.lines;
     p.dialect = dialect;
+    p.char_signed = dialect.char_signed.unwrap_or(p.char_signed);
     if dialect.c23 {
         p.c23_words();
     }
@@ -790,13 +837,14 @@ pub fn parse_packed(
     }
 }
 
-/// The word that a GNU spelling of one stands for. The preprocessor has them
-/// as macros; one reaches the parser when a program defines the word as its
-/// spelling, as `configure` does with `#define restrict __restrict`: each
-/// macro then gives the other, once.
+/// The word that a GNU spelling of one stands for: a keyword too, which the
+/// preprocessor leaves as it is, as those of GCC and clang do. A program may
+/// define either as the other (`#define restrict __restrict`, that
+/// `configure` writes), or `inline` as more, as Linux does.
 fn gnu_word(text: &str) -> Option<&'static str> {
     let word = text.strip_prefix("__")?;
     Some(match word.strip_suffix("__").unwrap_or(word) {
+        "alignof" => "_Alignof",
         "complex" => "_Complex",
         "const" => "const",
         "imag" => "__imag__",
@@ -805,6 +853,7 @@ fn gnu_word(text: &str) -> Option<&'static str> {
         "restrict" => "restrict",
         "signed" => "signed",
         "typeof" => "typeof",
+        "typeof_unqual" => "__typeof_unqual__",
         "volatile" => "volatile",
         _ => return None,
     })
@@ -848,6 +897,7 @@ impl Parser {
                 quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 mmx_integer: arch == Arch::X86_64 && matches!(os, Os::Macos | Os::Freebsd(_)),
+                unnamed_bits_align: matches!(arch, Arch::Aarch64 | Arch::Armv7) && !matches!(target.os, Os::Macos),
                 unnamed_bits_pad: arch == Arch::X86_64
                     && (matches!(os, Os::Macos | Os::Freebsd(_)) || target.is_android()),
                 long_double_refused: crate::abi::long_double_refused(target),
@@ -873,14 +923,17 @@ impl Parser {
             counter: 0,
             addressed: 0,
             enums: 0,
+            early_enums: HashSet::new(),
             last_params: vec![],
             last_scope: Scope::default(),
+            untagged: None,
             char_signed: char_is_signed(target),
             static_funcs: HashSet::new(),
             external_decls: HashSet::new(),
             hints: HashMap::new(),
             type_aligns: HashMap::new(),
             packs: vec![],
+            visibilities: vec![],
             contracts: vec![],
             fenvs: vec![],
             next_fenv: 0,
@@ -895,6 +948,7 @@ impl Parser {
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
+            wants_constant: false,
             sized: false,
             type_may_miss: false,
             bracket_quals: Quals::default(),
@@ -916,6 +970,7 @@ impl Parser {
             dialect: Dialect::default(),
             diagnostics: vec![],
             system_files: vec![],
+            said_lines: crate::diag::Lines::default(),
             warnings: RefCell::default(),
             unsaid: Cell::default(),
             inferred: None,
@@ -1398,7 +1453,7 @@ impl Parser {
     fn static_assert(&mut self) -> Result<()> {
         let loc = self.expect("_Static_assert")?;
         self.expect("(")?;
-        let e = self.cond_expr()?;
+        let e = self.constant_expr()?;
         let msg = if self.eat(",") {
             let (bytes, _) = self.string_literal()?;
             String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned()
@@ -1504,6 +1559,9 @@ impl Parser {
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                if symbol_attrs.noreturn {
+                    self.unit.noreturns.insert(sym.clone());
+                }
                 // `inline` as GNU C89 has it: every such function of the
                 // unit with `-fgnu89-inline`, or one that a declaration
                 // gave the attribute.
@@ -1511,9 +1569,7 @@ impl Parser {
                 if attrs.gnu_inline && attrs.inline {
                     self.gnu_inline.insert(sym.clone());
                 }
-                if let Some(hidden) = attrs.hidden {
-                    self.unit.visibility.insert(sym.clone(), hidden);
-                }
+                self.say_visibility(&sym, attrs.hidden);
                 self.align_code(&sym, attrs.align, loc)?;
                 if let Some(cpu) = attrs.target {
                     self.unit.targets.insert(sym.clone(), cpu);
@@ -1598,9 +1654,7 @@ impl Parser {
                 }
             } else {
                 let sym = self.symbol_of(&name, asm_name);
-                if let Some(hidden) = attrs.hidden {
-                    self.unit.visibility.insert(sym.clone(), hidden);
-                }
+                self.say_visibility(&sym, attrs.hidden);
                 self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
             }
             first = false;
@@ -1943,7 +1997,7 @@ impl Parser {
             // `__declspec(align(n))` is read as an attribute.
             if name == "aligned" || name == "align" {
                 self.pos += 1;
-                let e = self.cond_expr()?;
+                let e = self.constant_expr()?;
                 match consteval::int(&e, &self.types) {
                     Some(a) if a > 0 && (a as u64).is_power_of_two() => attrs.align = attrs.align.max(a as u64),
                     _ => return err(e.loc, "the alignment must be a power of two"),
@@ -1952,7 +2006,7 @@ impl Parser {
             } else if name == "vector_size" || name == "ext_vector_type" {
                 let loc = t.loc;
                 self.pos += 1;
-                let e = self.cond_expr()?;
+                let e = self.constant_expr()?;
                 match consteval::int(&e, &self.types) {
                     Some(n) if n > 0 => {
                         let kind = if name == "ext_vector_type" { VectorAttr::Ext } else { VectorAttr::Size };
@@ -2040,7 +2094,7 @@ impl Parser {
                 self.expect(")")?;
             } else if name == "constructor" || name == "destructor" {
                 self.pos += 1;
-                let e = self.cond_expr()?;
+                let e = self.constant_expr()?;
                 match consteval::int(&e, &self.types).and_then(|p| u16::try_from(p).ok()) {
                     Some(priority) => attrs.init = Some((name == "destructor", priority)),
                     None => return err(e.loc, format!("the priority of {name} is an integer from 0 to 65535")),
@@ -2078,12 +2132,34 @@ impl Parser {
         Ok(())
     }
 
+    /// The convention of a function whose type says none: that of the
+    /// platform, but for `-mregparm=` on i686, which does not change the
+    /// functions with variable arguments.
+    fn own_convention(&self, variadic: bool) -> ryvex_ir::Conv {
+        match self.dialect.regparm {
+            n @ 1..=3 if self.arch == Arch::I686 && !variadic => ryvex_ir::Conv::Regparm(n),
+            _ => ryvex_ir::Conv::C,
+        }
+    }
+
     /// Reads `ms_abi` and `sysv_abi` where a function may have either
-    /// convention: on x86-64, but macOS.
+    /// convention: on x86-64, but macOS; and `regparm(n)`, on i686.
     fn convention_attribute(&mut self, name: &str, attrs: &mut Attrs, loc: Loc) -> Result<bool> {
         let conv = match name {
             "ms_abi" => ryvex_ir::Conv::Win64,
             "sysv_abi" => ryvex_ir::Conv::SysV,
+            "regparm" if self.arch == Arch::I686 => {
+                self.expect("(")?;
+                let n = self.constant_expr()?;
+                let conv = match consteval::int(&n, &self.types) {
+                    Some(0) => ryvex_ir::Conv::C,
+                    Some(n @ 1..=3) => ryvex_ir::Conv::Regparm(n as u8),
+                    _ => return err(n.loc, "the attribute 'regparm' takes a number of registers, 0 to 3"),
+                };
+                self.expect(")")?;
+                attrs.convention = Some((conv, loc));
+                return Ok(true);
+            }
             _ => return Ok(false),
         };
         if self.arch != Arch::X86_64 || self.os == Os::Macos {
@@ -2100,6 +2176,12 @@ impl Parser {
     /// attribute says; none for another type.
     fn convention(&self, ty: &Type, (conv, loc): Convention) -> Result<Option<Type>> {
         let of = |f: &Rc<FuncType>| -> Result<Type> {
+            if self.arch == Arch::I686 {
+                // Those of a function with variable arguments are on the
+                // stack all the same.
+                let conv = if f.variadic { ryvex_ir::Conv::C } else { conv };
+                return Ok(Type::Func(Rc::new(FuncType { conv, ..(**f).clone() })));
+            }
             let native = if self.os == Os::Windows { ryvex_ir::Conv::Win64 } else { ryvex_ir::Conv::SysV };
             let conv = if conv == native { ryvex_ir::Conv::C } else { conv };
             if conv == ryvex_ir::Conv::C && f.conv != conv {
@@ -2168,7 +2250,8 @@ impl Parser {
             "naked" => !self.dialect.file_assembly,
             // (Elsewhere on x86-64: [`Parser::convention_attribute`].)
             "ms_abi" => self.arch == Arch::X86_64 && self.os == Os::Macos,
-            "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
+            // (`regparm`: [`Parser::convention_attribute`].)
+            "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
             "pcs" => self.arch == Arch::Armv7,
             // The compilers have it for these architectures.
@@ -2196,6 +2279,7 @@ impl Parser {
         }
         self.symbol_attrs.naked |= name == "naked" && !missing;
         self.symbol_attrs.uninstrumented |= name == "no_instrument_function";
+        self.symbol_attrs.noreturn |= matches!(name, "noreturn" | "Noreturn");
         if matches!(name, "interrupt" | "interrupt_handler") && !missing && self.arch != Arch::Aarch64 {
             self.symbol_attrs.interrupt = Some(symbols::Interrupt { supervisor: false });
         }
@@ -2328,7 +2412,7 @@ impl Parser {
                     attrs.quals.restrict = true;
                     spelled |= 4;
                 }
-                "_Noreturn" => {}
+                "_Noreturn" => self.symbol_attrs.noreturn = true,
                 "_Atomic" => {
                     self.unit.atomics = true;
                     if self.is_at(1, "(") {
@@ -2356,7 +2440,7 @@ impl Parser {
                         let (ty, quals) = self.qualified_type_name()?;
                         self.types.named_align(&ty, quals.align)
                     } else {
-                        let e = self.cond_expr()?;
+                        let e = self.constant_expr()?;
                         match consteval::int(&e, &self.types) {
                             Some(a) if a >= 0 => a as u64,
                             _ => return err(e.loc, "_Alignas needs a constant"),
@@ -2397,7 +2481,7 @@ impl Parser {
                 "_BitInt" => {
                     self.pos += 1;
                     self.expect("(")?;
-                    let e = self.cond_expr()?;
+                    let e = self.constant_expr()?;
                     self.expect(")")?;
                     let Some(n) = consteval::int(&e, &self.types).filter(|n| *n > 0) else {
                         return err(e.loc, "the width of a _BitInt is a positive integer constant");
@@ -2857,10 +2941,24 @@ impl Parser {
             if self.eat(";") {
                 continue;
             }
+            let start = self.loc();
+            self.untagged = None;
             let (base, _, mattrs) = self.declspec()?;
-            // An anonymous structure or union.
-            if self.is(";") && matches!(base, Type::Record(_)) {
+            if self.is(";") {
+                // An anonymous structure or union: without a tag, defined
+                // here, but in the dialect of Microsoft.
+                let anonymous = match base.unqualified() {
+                    Type::Record(id) => self.dialect.ms_extensions || self.untagged == Some(*id),
+                    _ => false,
+                };
                 self.pos += 1;
+                if !anonymous {
+                    self.say(crate::conversions::Kind::Nameless, start, || "the declaration declares nothing".into())?;
+                    continue;
+                }
+                if !self.types.is_complete(&base) {
+                    return err(start, format!("member of incomplete type '{}'", self.types.name(&base)));
+                }
                 members.push(Member { align: mattrs.align.max(1), packed: mattrs.packed, ..Member::new(None, base) });
                 continue;
             }
@@ -2873,7 +2971,7 @@ impl Parser {
                     (d.name.map(|n| n.0), d.ty, d.quals)
                 };
                 let width = if self.eat(":") {
-                    let e = self.cond_expr()?;
+                    let e = self.constant_expr()?;
                     let Some(w) = consteval::int(&e, &self.types) else {
                         return err(e.loc, "the width of a bit-field must be an integer constant");
                     };
@@ -2938,15 +3036,12 @@ impl Parser {
             let kind = if union { "union" } else { "structure" };
             return err(open, format!("the {kind} is too large: it reaches {limit} bytes"));
         }
-        if !self.types.layout(id, members, packing) {
-            return err(
-                open,
-                "a bit-field the front-end cannot read in one unit of its type is not supported \
-                 (packed, taking more bytes than its type has, or a `long long` one at the end of a structure on i686)",
-            );
-        }
+        self.types.layout(id, members, packing);
         if let Some(loc) = attrs.transparent {
             self.transparent_union(&Type::Record(id), loc)?;
+        }
+        if tag.is_none() {
+            self.untagged = Some(id);
         }
         Ok(Type::Record(id))
     }
@@ -3021,36 +3116,66 @@ impl Parser {
             return match self.lookup_tag(&name) {
                 Some(Tag::Enum(t)) => Ok(t.clone()),
                 Some(_) => err(loc, format!("'{name}' is not an enum")),
-                // An enum declared before its definition: an int.
-                None => Ok(INT),
+                // An enum declared before its definition: an int, until that
+                // gives the type its values and its sign.
+                None if self.in_params > 0 => Ok(INT),
+                None => {
+                    let ty = self.enum_type(INT, Some(name));
+                    if let Type::Int(_, _, number) = ty {
+                        self.early_enums.insert(number);
+                    }
+                    Ok(ty)
+                }
             };
         }
         let tag = tag.map(|(name, _)| name);
         // Known by its tag to its own enumerators already.
         let fixed = fixed.map(|ty| self.enum_type(ty, tag.clone()));
         let open = self.expect("{")?;
-        let mut values: Vec<(Rc<str>, i64, Loc)> = vec![];
-        let mut next: i64 = 0;
+        let wide = if self.long32() { IntKind::LongLong } else { IntKind::Long };
+        let fits = |v: i128, bits: u32, signed: bool| match signed {
+            true => (-1 << (bits - 1)..1 << (bits - 1)).contains(&v),
+            false => (0..1 << bits).contains(&v),
+        };
+        let mut values: Vec<(Rc<str>, i128, Loc)> = vec![];
+        // The next value, and the type of the one before.
+        let (mut next, mut of) = (0i128, INT);
         while !self.eat("}") {
             let (name, loc) = self.ident()?;
             let (_, _) = self.decl_suffix()?;
             if self.eat("=") {
-                let e = self.cond_expr()?;
-                let Some(v) = consteval::int(&e, &self.types) else {
+                let e = self.constant_expr()?;
+                let Some(v) = consteval::int128(&e, &self.types) else {
                     return err(e.loc, "the value of an enumerator must be an integer constant");
                 };
-                next = v;
+                (next, of) = (v, e.ty.unqualified().clone());
             }
-            if let Some(ty) = &fixed
-                && consteval::normalize(next as u128, ty, &self.types) as i64 != next
-                && !(!ty.is_signed() && self.size_of(ty) == 8)
-            {
-                return err(loc, format!("the value of '{name}' does not fit in '{}'", self.types.name(ty)));
+            // Visible to the next enumerators already: an int where the
+            // value is one, else of the type of the constant, or of a wider
+            // one that a value after another needs.
+            let own = if let Some(ty) = &fixed {
+                if !fits(next, 8 * self.size_of(ty) as u32, ty.is_signed()) {
+                    return err(loc, format!("the value of '{name}' does not fit in '{}'", self.types.name(ty)));
+                }
+                ty.clone()
+            } else if fits(next, 32, true) || self.os == Os::Windows {
+                INT
+            } else if of.is_integer() && fits(next, 8 * self.size_of(&of) as u32, of.is_signed()) {
+                match of {
+                    Type::Int(kind, signed, _) => Type::int(kind, signed),
+                    of => of,
+                }
+            } else if of.is_signed() && fits(next, 64, true) {
+                Type::int(wide, true)
+            } else {
+                Type::int(wide, false)
+            };
+            if !fits(next, 64, true) && !fits(next, 64, false) {
+                return err(loc, format!("the value of '{name}' does not fit in 64 bits"));
             }
             values.push((name.clone(), next, loc));
-            // Visible to the next enumerators already.
-            self.declare(name, Sym::Enum(next, fixed.clone().unwrap_or(INT)));
-            next = next.wrapping_add(1);
+            self.declare(name, Sym::Enum(next as i64, own.clone()));
+            (next, of) = (next + 1, own);
             if !self.eat(",") {
                 self.expect("}")?;
                 break;
@@ -3059,16 +3184,15 @@ impl Parser {
         while self.is_attr_start() {
             self.any_attribute(&mut attrs)?;
         }
-        // The underlying type: unsigned int without negative values (as
+        // The type of the values: unsigned int without negative values (as
         // GCC does), else int; long (long long where long has 32 bits) when
         // int is too small.
         let min = values.iter().map(|v| v.1).min().unwrap_or(0);
         let max = values.iter().map(|v| v.1).max().unwrap_or(0);
-        let wide = if self.long32() { IntKind::LongLong } else { IntKind::Long };
         let ty = if let Some(ty) = fixed {
             // The values have the type of the enumeration.
             for (name, v, _) in values {
-                self.declare(name, Sym::Enum(v, ty.clone()));
+                self.declare(name, Sym::Enum(v as i64, ty.clone()));
             }
             return Ok(ty);
         } else if attrs.packed {
@@ -3077,26 +3201,32 @@ impl Parser {
             if self.os == Os::Windows {
                 return err(open, "the attribute 'packed' of an enumeration is not supported on this target");
             }
-            let holds = |bits: u32| {
-                if min < 0 { min >= -1 << (bits - 1) && max < 1 << (bits - 1) } else { max < 1 << bits }
-            };
+            let holds = |bits: u32| fits(min, bits, min < 0) && fits(max, bits, min < 0);
             let narrow = [(8, IntKind::Char), (16, IntKind::Short), (32, IntKind::Int)];
             Type::int(narrow.iter().find(|n| holds(n.0)).map_or(wide, |n| n.1), min < 0)
         } else if self.os == Os::Windows {
             // Always int, as the Microsoft compiler has it.
             INT
         } else if min >= 0 {
-            if max <= u32::MAX as i64 { UINT } else { Type::int(wide, false) }
-        } else if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+            if fits(max, 32, false) { UINT } else { Type::int(wide, false) }
+        } else if fits(min, 32, true) && fits(max, 32, true) {
             INT
-        } else {
+        } else if fits(max, 64, true) {
             Type::int(wide, true)
+        } else {
+            return err(open, "no integer type holds the values of the enumeration");
         };
         let ty = self.enum_type(ty, tag);
+        if self.size_of(&ty) != 4 && matches!(ty, Type::Int(_, _, number) if self.early_enums.contains(&number)) {
+            return err(open, "an enumeration used before its definition, whose values are not of the size of int");
+        }
+        // The constants are all ints where every one fits, else of the type of
+        // the enumeration (C23, and GCC and clang in what comes before).
+        let ints = fits(min, 32, true) && fits(max, 32, true) || self.os == Os::Windows;
+        let cty = if ints { INT } else { ty.clone() };
         for (name, v, _) in values {
-            // The constants themselves are ints when they fit.
-            let cty = if v >= i32::MIN as i64 && v <= i32::MAX as i64 { INT } else { ty.clone() };
-            self.declare(name, Sym::Enum(v, cty));
+            let v = if self.os == Os::Windows { i64::from(v as i32) } else { v as i64 };
+            self.declare(name, Sym::Enum(v, cty.clone()));
         }
         Ok(ty)
     }
@@ -3113,10 +3243,18 @@ impl Parser {
         {
             return t.clone();
         }
+        // The number it was declared by.
+        let early = match tag.as_ref().and_then(|name| tags.get(name)) {
+            Some(Tag::Enum(Type::Int(_, _, number))) if self.early_enums.contains(number) => Some(*number),
+            _ => None,
+        };
         let ty = match ty {
             Type::Int(kind, signed, _) => {
-                self.enums += 1;
-                Type::Int(kind, signed, self.enums)
+                let number = early.unwrap_or_else(|| {
+                    self.enums += 1;
+                    self.enums
+                });
+                Type::Int(kind, signed, number)
             }
             ty => ty,
         };
@@ -3295,7 +3433,10 @@ impl Parser {
         if self.is("(") {
             let loc = self.loc();
             self.pos += 1;
+            // `noreturn` of a parameter is not that of the function.
+            let noreturn = self.symbol_attrs.noreturn;
             let f = self.params(ty, loc)?;
+            self.symbol_attrs.noreturn = noreturn;
             return Ok(f);
         }
         if self.eat("[") {
@@ -3325,7 +3466,7 @@ impl Parser {
                 variable = Some(None);
                 None
             } else {
-                let e = self.assign_expr()?;
+                let e = self.as_constant(Self::assign_expr)?;
                 self.expect("]")?;
                 match consteval::length(&e, &self.types) {
                     Some(Ok(n)) => Some(n),
@@ -3474,7 +3615,7 @@ impl Parser {
                 params: vec![],
                 variadic: false,
                 prototyped: false,
-                conv: ryvex_ir::Conv::C,
+                conv: self.own_convention(false),
             })));
         } else {
             prototyped = true;
@@ -3488,7 +3629,8 @@ impl Parser {
         }
         let params: Vec<Type> = list.iter().map(|p| p.ty.value().clone()).collect();
         self.last_params = list;
-        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped, conv: ryvex_ir::Conv::C })))
+        let conv = self.own_convention(variadic);
+        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped, conv })))
     }
 
     /// The declaration of a parameter in a list.
@@ -3621,7 +3763,9 @@ impl Parser {
         attrs: Attrs,
         loc: Loc,
     ) -> Result<()> {
-        if ty.is_void() {
+        // One of another module may be, whose address alone is wanted: a
+        // symbol that a linker script makes.
+        if ty.is_void() && (storage != Storage::Extern || self.has_initializer()) {
             return err(loc, format!("variable '{name}' declared void"));
         }
         let linkage = if storage == Storage::Static { Linkage::Local } else { Linkage::Export };
@@ -3634,6 +3778,11 @@ impl Parser {
                     return err(loc, format!("conflicting types for '{name}'"));
                 }
                 if let (Type::Array(_, None), Type::Array(_, Some(_))) = (&old.ty, &ty) {
+                    self.unit.globals[g.index].ty = ty.clone();
+                }
+                // An enumeration that is defined now.
+                let old = &self.unit.globals[g.index].ty;
+                if matches!((old, &ty), (Type::Int(_, a, e), Type::Int(_, b, f)) if e == f && a != b) {
                     self.unit.globals[g.index].ty = ty.clone();
                 }
                 if storage == Storage::Static {
@@ -3689,7 +3838,7 @@ impl Parser {
                 return err(loc, format!("redefinition of '{name}'"));
             }
             let (init, ty) = self.read_initializer(gty)?;
-            self.check_constant(&init)?;
+            let init = self.constant_initializer(init)?;
             let g = &mut self.unit.globals[index];
             g.ty = ty.clone();
             g.init = Some(init);
@@ -3701,6 +3850,66 @@ impl Parser {
             return err(loc, format!("'{name}' has an incomplete type"));
         }
         Ok(())
+    }
+
+    /// The initializer of an object with static storage, whose parts must be
+    /// constants. A compound literal among them is one with its own
+    /// initializer, as GCC and clang have it (`(spinlock_t){ 0 }`): its
+    /// parts go in its place, and no object is made of it.
+    fn constant_initializer(&mut self, init: Init) -> Result<Init> {
+        let mut items = vec![];
+        let mut literals = vec![];
+        for item in init.items {
+            let own = match &item.kind {
+                InitKind::Copy(e) => self.literal_parts(e, &mut literals),
+                _ => None,
+            };
+            match own {
+                Some(own) => {
+                    let placed = own.items.into_iter().map(|x| InitItem { offset: item.offset + x.offset, ..x });
+                    items.extend(placed);
+                }
+                None => items.push(item),
+            }
+        }
+        let init = Init { items };
+        self.check_constant(&init)?;
+        while let Some(last) = self.unit.globals.last().filter(|g| literals.contains(&g.name)) {
+            self.globals.remove(&last.name);
+            self.unit.named_aligns.remove(&last.name);
+            self.type_aligns.remove(&last.name);
+            self.unit.globals.pop();
+        }
+        Ok(init)
+    }
+
+    /// The initializer of the value `e`, an aggregate, where it is a
+    /// compound literal: that of an object of the unit, whose name goes to
+    /// `literals`, or of a function.
+    fn literal_parts(&self, e: &Expr, literals: &mut Vec<Rc<str>>) -> Option<Init> {
+        match &e.kind {
+            ExprKind::Global(name) if name.starts_with(".L.compound") => {
+                literals.push(name.clone());
+                self.unit.globals[self.globals.get(name)?.index].init.clone()
+            }
+            ExprKind::CompoundLocal(_, init) => {
+                let mut items = vec![];
+                for item in &init.items {
+                    match &item.kind {
+                        InitKind::Copy(e) => {
+                            let own = self.literal_parts(e, literals)?;
+                            let placed =
+                                own.items.into_iter().map(|x| InitItem { offset: item.offset + x.offset, ..x });
+                            items.extend(placed);
+                        }
+                        _ => items.push(item.clone()),
+                    }
+                }
+                Some(Init { items })
+            }
+            ExprKind::Cast(x) if x.ty.unqualified() == e.ty.unqualified() => self.literal_parts(x, literals),
+            _ => None,
+        }
     }
 
     /// Checks that an initializer of static storage is constant.
@@ -3832,6 +4041,7 @@ impl Parser {
         }
         self.fctx = Some(FnCtx {
             name: name.clone(),
+            sym: sym.clone(),
             ret: f.ret.clone(),
             locals: vec![],
             variadic: f.variadic,
@@ -3957,7 +4167,7 @@ impl Parser {
             params: vec![void_ptr.clone(), void_ptr.clone()],
             variadic: false,
             prototyped: true,
-            conv: ryvex_ir::Conv::C,
+            conv: self.own_convention(false),
         });
         let function = |name: Rc<str>, ty: &Rc<FuncType>| {
             let f = Expr::new(ExprKind::Global(name), Type::Func(ty.clone()), loc);
@@ -4233,10 +4443,14 @@ impl Parser {
                 let sym = self.symbol_of(&name, asm_name);
                 self.block_symbol(&name, &sym, Storage::Extern, &symbol_attrs)?;
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                if symbol_attrs.noreturn {
+                    self.unit.noreturns.insert(sym.clone());
+                }
                 self.align_code(&sym, align, loc)?;
             } else if storage == Storage::Extern {
                 let sym = self.symbol_of(&name, asm_name);
                 self.block_symbol(&name, &sym, storage, &symbol_attrs)?;
+                self.say_visibility(&sym, None);
                 let dllimport = attrs.dllimport || more.dllimport;
                 let attrs = Attrs { align, dllimport, thread_local: attrs.thread_local, ..Attrs::default() };
                 self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
@@ -4248,6 +4462,10 @@ impl Parser {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
                 self.block_symbol(&name, &sym, storage, &symbol_attrs)?;
+                if self.unit.used.contains_key(&sym) && !attrs.thread_local {
+                    let of = self.fctx().sym.clone();
+                    self.unit.used_in.insert(sym.clone(), of);
+                }
                 self.unit.globals.push(GlobalVar {
                     name: sym.clone(),
                     ty: d.ty.clone(),
@@ -4274,9 +4492,9 @@ impl Parser {
                 }
                 self.declare(name.clone(), Sym::Global(sym.clone(), d.ty.clone()));
                 if self.has_initializer() {
-                    let (init, ty) = self.read_initializer(d.ty)?;
+                    let (init, ty) = self.as_constant(|p| p.read_initializer(d.ty))?;
                     let value = if attrs.constexpr { self.constexpr_value(Some(&init), &ty, loc)? } else { None };
-                    self.check_constant(&init)?;
+                    let init = self.constant_initializer(init)?;
                     self.unit.globals[index].ty = ty.clone();
                     self.unit.globals[index].init = Some(init);
                     let entry = Sym::Global(sym, ty);
@@ -4419,7 +4637,7 @@ impl Parser {
             params: vec![void_ptr.clone(), INT, self.size_type()],
             variadic: false,
             prototyped: true,
-            conv: ryvex_ir::Conv::C,
+            conv: self.own_convention(false),
         });
         let function = Expr::new(ExprKind::Global("memset".into()), Type::Func(fty.clone()), loc);
         let callee = Expr::new(ExprKind::Decay(Box::new(function)), Type::ptr(Type::Func(fty.clone())), loc);
@@ -4744,8 +4962,21 @@ impl Parser {
         }
     }
 
+    /// Reads what is to be a constant ([`Parser::wants_constant`]).
+    fn as_constant<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let around = std::mem::replace(&mut self.wants_constant, true);
+        let e = read(self);
+        self.wants_constant = around;
+        e
+    }
+
+    /// A constant expression, that of an enumeration, of a `case`...
+    fn constant_expr(&mut self) -> Result<Expr> {
+        self.as_constant(Self::cond_expr)
+    }
+
     fn case_value(&mut self) -> Result<i128> {
-        let e = self.cond_expr()?;
+        let e = self.constant_expr()?;
         match consteval::int128(&e, &self.types) {
             Some(v) => Ok(v),
             None => err(e.loc, "a case label must be an integer constant"),
@@ -5105,11 +5336,11 @@ impl Parser {
                 o += f.offset;
             }
             let f = path.last().expect("found");
-            if let Some(bits) = f.bits {
+            if let Some(unit) = f.unit {
                 self.eat("=");
                 let e = self.assign_expr()?;
                 let e = self.assign_conv(e, &f.ty, "initialization")?;
-                self.init_put(out, o + f.offset, InitKind::Scalar(e, Some(bits)));
+                self.init_put(out, o + unit.offset, InitKind::Scalar(e, Some(unit)));
                 return Ok(());
             }
             return self.designated(&f.ty.clone(), o + f.offset, out);
@@ -5174,8 +5405,8 @@ impl Parser {
                 break;
             }
             let f = fields[i];
-            match f.bits {
-                Some(bits) => {
+            match f.unit {
+                Some(unit) => {
                     let e = if self.is("{") {
                         self.pos += 1;
                         let e = self.assign_expr()?;
@@ -5186,7 +5417,7 @@ impl Parser {
                         self.assign_expr()?
                     };
                     let e = self.assign_conv(e, &f.ty, "initialization")?;
-                    self.init_put(out, off + f.offset, InitKind::Scalar(e, Some(bits)));
+                    self.init_put(out, off + unit.offset, InitKind::Scalar(e, Some(unit)));
                 }
                 None => self.init_elem(&f.ty, off + f.offset, out, false)?,
             }

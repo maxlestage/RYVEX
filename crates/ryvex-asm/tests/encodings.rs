@@ -667,6 +667,105 @@ fn i686() {
     compare("x86-vectors", Machine::I686, false, &vectors(false), &X32, 5000);
 }
 
+/// The same comparison for the lines of a file in another mode, that a
+/// directive gives.
+fn compare_mode(name: &str, machine: Machine, mode: &str, lines: &[String], tools: &[Tool], floor: usize) {
+    // Each alone first: a file with many mistakes says only the first ones.
+    let options = file::Options::default();
+    let alone = |line: &String| file::assemble(machine, &format!("{mode}\n{line}\n"), name, &options).is_err();
+    let mut refused: Vec<bool> = lines.iter().map(alone).collect();
+    let object = loop {
+        let mut text = format!("{mode}\n");
+        for (line, refused) in lines.iter().zip(&refused) {
+            text += if *refused { ".long 0" } else { line };
+            text += "; .balign 16, 0xcc\n";
+        }
+        match file::assemble(machine, &text, name, &options) {
+            Ok(object) => break object,
+            Err(faults) => faults.iter().for_each(|f| refused[f.line as usize - 2] = true),
+        }
+    };
+    let ours: Vec<&[u8]> = object.sections[0].bytes.chunks(SLOT).collect();
+    let taken: Vec<usize> = (0..lines.len()).filter(|&i| !refused[i]).collect();
+    eprintln!("{name}: {} forms taken, {} refused", taken.len(), lines.len() - taken.len());
+    let texts: Vec<&str> = taken.iter().map(|&i| lines[i].as_str()).collect();
+    let head = format!("{mode}\n");
+    let theirs: Vec<_> = tools.iter().filter_map(|t| slots(t, name, &head, &texts, true)).collect();
+    let mut bad = vec![];
+    for (n, &i) in taken.iter().enumerate() {
+        if !theirs.is_empty() && !theirs.iter().any(|t| t[n].as_deref() == Some(ours[i])) {
+            bad.push(format!(
+                "{}: {:02x?}, not {:02x?}",
+                lines[i],
+                ours[i],
+                theirs.iter().map(|t| &t[n]).collect::<Vec<_>>()
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{name}: {} differ\n{}", bad.len(), bad[..bad.len().min(60)].join("\n"));
+    assert!(taken.len() >= floor, "{name}: only {} forms", taken.len());
+}
+
+/// The modes of 16 bits, where the prefixes of sizes say 32, and that of 32
+/// in a file of 64.
+#[test]
+fn other_modes() {
+    let mut lines = general(false);
+    for m in ["(%bx)", "(%bx,%si)", "(%bp,%di)", "(%bp)", "4(%si)", "300(%bp,%si)", "%fs:(%di)"] {
+        for (s, r) in [("b", "%cl"), ("w", "%cx"), ("l", "%ecx")] {
+            lines.extend([format!("mov{s} {m}, {r}"), format!("add{s} {r}, {m}"), format!("cmp{s} $5, {m}")]);
+        }
+        lines.push(format!("lea {m}, %ax").replace("%fs:", ""));
+    }
+    let returns = ["ret", "retw", "retl", "lret", "lretw", "lretl"];
+    lines.extend(returns.iter().flat_map(|r| [r.to_string(), format!("{r} $8"), format!("{r} $0x1234")]));
+    lines
+        .extend(["crc32b %cl, %edx", "crc32w %cx, %edx", "crc32l %ecx, %edx", "crc32b (%eax), %edx"].map(String::from));
+    lines.extend(["rdpid %ecx", "nop", "pause", "xchg %eax, %ecx", "xchg %ax, %cx"].map(String::from));
+    compare_mode("x86-code16", Machine::I686, ".code16", &lines, &X32, 5000);
+    compare_mode("x86-code16gcc", Machine::I686, ".code16gcc", &lines, &X32, 5000);
+    compare_mode("x64-code16", Machine::X86_64, ".code16", &lines, &X64, 5000);
+    compare_mode("x64-code32", Machine::X86_64, ".code32", &lines, &X64, 5000);
+}
+
+/// The instructions of a system: descriptors, segments, virtual machines,
+/// states of the processor, stacks of return addresses.
+#[test]
+fn x86_64_system() {
+    let mut lines: Vec<String> = vec![];
+    let alone = "vmlaunch vmresume vmxoff vmcall vmmcall serialize wbnoinvd clzero saveprevssp setssbsy encls enclu \
+                 pconfig monitorx mwaitx lretq lret iret iretl iretq swapgs hlt cli sti clts rdmsr wrmsr rdtscp clac \
+                 stac invd wbinvd sysretq sysexitq xgetbv xsetbv rdpmc";
+    lines.extend(alone.split_whitespace().map(String::from));
+    for m in ["(%rax)", "4096(%rsp)", "8(%r9,%rcx,4)", "foo(%rip)"] {
+        let of_memory = "lgdt lidt sgdt sidt lgdtq sidtq verr verw sldt str smsw lmsw ltr lldt invlpg vmptrld vmclear \
+                         vmxon vmptrst rstorssp clrssbsy cldemote xsaves64 xrstors64 xsave64 xrstor xsaveopt \
+                         xsavec64 fxsave64 fxrstor64 ldmxcsr clwb clflushopt";
+        lines.extend(of_memory.split_whitespace().map(|i| format!("{i} {m}")));
+        for i in ["invpcid", "invept", "invvpid", "movdir64b", "enqcmd", "enqcmds", "lar", "lsl", "vmwrite"] {
+            lines.extend(["%rax", "%r9"].map(|r| format!("{i} {m}, {r}")));
+        }
+        for i in ["vmread", "wrssq", "wrussq", "movdiri"] {
+            lines.extend(["%rax", "%r9"].map(|r| format!("{i} {r}, {m}")));
+        }
+        lines.extend(["ljmpq", "ljmpl", "ljmpw", "lcallq", "lcalll", "lcallw"].map(|i| format!("{i} *{m}")));
+        lines.push(format!("ud1 {m}, %rdi"));
+    }
+    for r in ["%ax", "%r9w", "%eax", "%r9d", "%rax", "%r9"] {
+        lines.extend(["verr", "verw", "sldt", "str", "smsw", "lmsw", "ltr", "lldt"].map(|i| format!("{i} {r}")));
+        lines.extend(
+            ["rdpid", "rdsspd", "rdsspq", "incsspd", "incsspq", "umwait", "tpause"].map(|i| format!("{i} {r}")),
+        );
+        lines.extend(["umonitor", "rdfsbase", "wrgsbase"].map(|i| format!("{i} {r}")));
+        lines.extend(["lar", "lsl", "vmread", "vmwrite", "ud1"].map(|i| format!("{i} {r}, {r}")));
+        for c in ["%cr0", "%cr3", "%cr4", "%cr8", "%dr0", "%dr7"] {
+            lines.extend([format!("mov {c}, {r}"), format!("mov {r}, {c}")]);
+        }
+        lines.extend(["%ds", "%es", "%fs", "%gs", "%ss"].map(|s| format!("mov {r}, {s}")));
+    }
+    compare("x64-system", Machine::X86_64, false, &lines, &X64, 200);
+}
+
 fn arm() -> Vec<String> {
     let mut out = vec![];
     let w = ["w0", "w9", "w30", "wzr", "wsp"];
@@ -1278,7 +1377,6 @@ fn refused() {
         "movl %rax, %ebx",
         "mov 4(%rax), (%rbx)",
         "movl $sym, %eax",
-        ".section .text",
         ".pushsection .x",
         "jmp 7f",
         "7: 8: 7b",

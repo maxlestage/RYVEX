@@ -43,9 +43,6 @@ use ryvex_ir::{BinOp, Function, ICond, Inline, Inst, Linkage, Term, Type, UnOp, 
 pub enum Access {
     Load(Type, u32),
     Store(Type, u32),
-    /// No access, but the optimizer must think that all the memory changes:
-    /// an empty inline assembly.
-    Barrier,
 }
 
 impl Access {
@@ -55,16 +52,14 @@ impl Access {
         match self {
             Access::Load(t, a) => format!("volatile.load.{t}{}", align(a)),
             Access::Store(t, a) => format!("volatile.store.{t}{}", align(a)),
-            Access::Barrier => "memory.barrier".into(),
         }
     }
 
-    /// `load(address)`, `store(value, address)` or `barrier()`.
+    /// `load(address)` or `store(value, address)`.
     pub fn function(self) -> Function {
         let (params, ret, align) = match self {
             Access::Load(t, a) => (vec![Type::Ptr], Some(t), a),
             Access::Store(t, a) => (vec![t, Type::Ptr], None, a),
-            Access::Barrier => (vec![], None, 0),
         };
         let mut f = Function::new(self.symbol(), params, ret);
         f.linkage = Linkage::Local;
@@ -77,7 +72,6 @@ impl Access {
                 b.store_aligned(args[0], args[1], 0, align);
                 None
             }
-            Access::Barrier => None,
         };
         b.ret(result);
         f

@@ -40,7 +40,10 @@ fn target(AsmRegisters { pic, pointer, base }: AsmRegisters) -> Target<'static> 
         _ => &[],
     };
     let pool = Pool { ints, vectors: &[0, 1, 2, 3, 4, 5, 6, 7] };
-    Target { machine: Machine::I686, pool, reserved, frame: true, symbols: true }
+    // An address of 16 bits is no relocation of a function: in the mode of
+    // 16 bits, those of symbols are in registers.
+    let by_name = !pic && !cpu::current().has(cpu::Features::HALF);
+    Target { machine: Machine::I686, pool, reserved, frame: true, symbols: true, by_name }
 }
 
 /// Refuses the inline assembly of `f` that cannot be encoded.

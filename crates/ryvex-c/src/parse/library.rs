@@ -139,7 +139,7 @@ impl Parser {
         let variadic = list.ends_with('.');
         let ret = self.letter_type(ret.chars().next()?, &x);
         let params = list.trim_end_matches('.').chars().map(|c| self.letter_type(c, &x)).collect();
-        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: ryvex_ir::Conv::C }))
+        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: self.own_convention(variadic) }))
     }
 
     /// The type a letter of [`PLAIN`] or [`MATH`] stands for.
@@ -211,7 +211,13 @@ impl Parser {
         let stream = prototype(PLAIN, name).is_some_and(|s| s.contains('F'));
         let known = self.library_type(name).filter(|_| !stream);
         let f = known.unwrap_or_else(|| {
-            Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false, conv: ryvex_ir::Conv::C })
+            Rc::new(FuncType {
+                ret: INT,
+                params: vec![],
+                variadic: false,
+                prototyped: false,
+                conv: self.own_convention(false),
+            })
         });
         let name: Rc<str> = name.into();
         self.declare_function(&name, &name, f.clone(), loc)?;
@@ -298,6 +304,26 @@ impl Parser {
         Ok(Some(self.cast(r, &HALF)))
     }
 
+    /// What `strcmp`, `strncmp` or `memcmp` gives of literals: -1, 0 or 1.
+    fn compared(&self, base: &str, args: &[Expr]) -> Option<i64> {
+        let (a, b) = (self.literal_bytes(args.first()?)?, self.literal_bytes(args.get(1)?)?);
+        let most = match (base, args) {
+            ("strcmp", [_, _]) => usize::MAX,
+            ("strncmp" | "memcmp", [_, _, n]) => usize::try_from(consteval::int(n, &self.types)?).ok()?,
+            _ => return None,
+        };
+        for i in 0..most {
+            let (x, y) = (a.get(i)?, b.get(i)?);
+            if x != y {
+                return Some(if x < y { -1 } else { 1 });
+            }
+            if *x == 0 && base != "memcmp" {
+                break;
+            }
+        }
+        Some(0)
+    }
+
     /// The other builtins of this module; `None` for other names.
     pub(super) fn other_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
         let Some(base) = name.strip_prefix("__builtin_") else { return Ok(None) };
@@ -322,12 +348,35 @@ impl Parser {
                 let call = self.finish_call(self.rvalue(callee), f, args, loc)?;
                 mk(ExprKind::Comma(bx(call), bx(mk(ExprKind::Trap, Type::Void, loc))), Type::Void, loc)
             }
+            // Of two literals, a constant (the Linux kernel chooses code by
+            // the text of an operator).
+            "strcmp" | "strncmp" | "memcmp" if self.is("(") => {
+                let args = self.arguments()?;
+                if let Some(n) = self.compared(base, &args) {
+                    return Ok(Some(Expr::int(n as u128, INT, loc)));
+                }
+                let callee = self.library_function(base, loc).expect("a function of the library");
+                let f = callee.ty.func().cloned().expect("a function");
+                self.finish_call(self.rvalue(callee), f, args, loc)?
+            }
+            // Never a call, as with GCC and clang.
+            "isdigit" | "isascii" | "toascii" if self.is("(") => {
+                let mut args = self.some_arguments(name, 1, 1, loc)?;
+                let c = self.assign_conv(args.remove(0), &INT, "argument passing")?;
+                let int = |n: u128, ty: Type| Expr::int(n, ty, loc);
+                if base == "toascii" {
+                    return self.binary_expr("&", c, int(0x7f, INT), loc).map(Some);
+                }
+                let (first, count) = if base == "isdigit" { (48, 10) } else { (0, 128) };
+                let from = self.binary_expr("-", self.cast(c, &UINT), int(first, UINT), loc)?;
+                self.binary_expr("<", from, int(count, UINT), loc)?
+            }
             "cpu_init" | "cpu_supports" | "cpu_is" if self.is("(") => return self.cpu_builtin(base, loc).map(Some),
             // The operand chosen by a constant, as it is written: its type
             // and what it refers to are those of the whole.
             "choose_expr" => {
                 self.expect("(")?;
-                let c = self.assign_expr()?;
+                let c = self.as_constant(Self::assign_expr)?;
                 self.expect(",")?;
                 let a = self.assign_expr()?;
                 self.expect(",")?;
@@ -429,7 +478,7 @@ impl Parser {
                     params: vec![pointer],
                     variadic: false,
                     prototyped: true,
-                    conv: ryvex_ir::Conv::C,
+                    conv: self.own_convention(false),
                 });
                 self.unit.func_types.entry(sym.into()).or_insert_with(|| f.clone());
                 let callee = mk(ExprKind::Global(sym.into()), Type::Func(f.clone()), loc);
@@ -456,7 +505,7 @@ impl Parser {
                     params: vec![t, INT],
                     variadic: false,
                     prototyped: true,
-                    conv: ryvex_ir::Conv::C,
+                    conv: self.own_convention(false),
                 });
                 self.unit.func_types.entry(sym.into()).or_insert_with(|| f.clone());
                 mk(ExprKind::Global(sym.into()), Type::Func(f), loc)

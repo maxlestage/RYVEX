@@ -124,9 +124,18 @@ pub(crate) fn object_with(
         })
         .collect();
     let mut obj = obj.map_err(|e| e.0)?;
+    let left_out = ryvex_codegen::unwind::left_out();
     let mut sections = write(&obj, &maps);
     if matches!(target.arch, Arch::Riscv32 | Arch::Armv7) {
-        sections.extend(frames(&obj, &maps, format(target))?);
+        let rules = |f: &ryvex_codegen::CompiledFunction| {
+            let size = f.code.len() as u64;
+            let found = maps.iter().rev().find(|m| m.name == f.name && m.size as u64 == size);
+            Some(&*found?.frame.as_ref()?.rules)
+        };
+        sections.extend(frames(&obj, &rules, format(target))?);
+    } else if !left_out.is_empty() {
+        let left_out: HashMap<&str, &[_]> = left_out.iter().map(|(name, rules)| (&**name, &**rules)).collect();
+        sections.extend(frames(&obj, &|f| left_out.get(&*f.name).copied(), format(target))?);
     }
     obj.data.extend(dw::data(&sections));
     ryvex_codegen::write_object(&obj).map_err(|e| e.0)
@@ -174,11 +183,11 @@ pub(crate) fn in_slot(slot: &srcmap::Slot) -> Vec<u8> {
     ryvex_debug::dwarf::in_memory_rounded(slot.reg, slot.offset, slot.round)
 }
 
-/// `.debug_frame` of an object: an entry for each function whose backend
-/// told how it makes its frame, in a map of its size.
-fn frames(
-    obj: &ryvex_codegen::Object,
-    maps: &[FunctionMap],
+/// `.debug_frame` of an object: an entry for each function whose rules are
+/// known, where the tables of the unwinder have none.
+fn frames<'a>(
+    obj: &'a ryvex_codegen::Object,
+    known: &dyn Fn(&'a ryvex_codegen::CompiledFunction) -> Option<&'a [(u32, ryvex_codegen::unwind::Cfi)]>,
     format: ryvex_debug::dwarf::Format,
 ) -> Result<Option<dw::Section>, String> {
     use ryvex_codegen::unwind::{self, Cfi};
@@ -190,9 +199,8 @@ fn frames(
     let mut out = vec![];
     for f in &obj.functions {
         let size = f.code.len() as u64;
-        let found = maps.iter().rev().find(|m| m.name == f.name && m.size as u64 == size);
-        let Some(frame) = found.and_then(|m| m.frame.as_ref()) else { continue };
-        let instructions = unwind::instructions(order, &frame.rules, e.factor, &f.name).map_err(|e| e.0)?;
+        let Some(rules) = known(f) else { continue };
+        let instructions = unwind::instructions(order, rules, e.factor, &f.name).map_err(|e| e.0)?;
         out.push(dw::Frame { symbol: f.name.clone(), size, instructions });
     }
     Ok(dw::debug_frame(format, &common, &out))
@@ -323,7 +331,7 @@ fn unit(
             origin: None,
         })
         .collect();
-    dw::Unit {
+    let mut out = dw::Unit {
         files: info.files.iter().map(|(name, _)| name.clone()).collect(),
         dir,
         producer: format!("RYVEX ryvex cc {}", env!("CARGO_PKG_VERSION")),
@@ -332,6 +340,62 @@ fn unit(
         globals,
         code: pieces(obj),
         abstracts: abstracts.list,
+    };
+    if !info.lines.is_empty() {
+        said_places(&mut out, &info.lines);
+    }
+    out
+}
+
+/// Puts what a unit tells a debugger at the files and the lines that the
+/// `#line` of its sources say.
+fn said_places(unit: &mut dw::Unit, lines: &ryvex_c::diag::Lines) {
+    let place = |file: &mut u32, line: &mut u32| {
+        let at = lines.place(ryvex_c::diag::Loc { file: *file, line: *line, col: 0 });
+        (*file, *line) = (at.file, at.line);
+    };
+    let variables = |list: &mut [dw::Variable]| list.iter_mut().for_each(|v| place(&mut v.file, &mut v.line));
+    fn inside(
+        scopes: &mut [dw::Scope],
+        inlined: &mut [dw::Inlined],
+        place: &dyn Fn(&mut u32, &mut u32),
+        variables: &dyn Fn(&mut [dw::Variable]),
+    ) {
+        for s in scopes {
+            variables(&mut s.locals);
+            inside(&mut s.scopes, &mut s.inlined, place, variables);
+        }
+        for c in inlined {
+            place(&mut c.call_file, &mut c.call_line);
+            variables(&mut c.params);
+            variables(&mut c.locals);
+            inside(&mut c.scopes, &mut c.inlined, place, variables);
+        }
+    }
+    for f in &mut unit.functions {
+        let file = f.file;
+        let mut files = vec![];
+        for (at, line) in &mut f.rows {
+            let mut of = f.files.iter().rev().find(|r| r.0 <= *at).map_or(file, |r| r.1);
+            place(&mut of, line);
+            files.push((*at, of));
+        }
+        place(&mut f.file, &mut f.line);
+        f.files = if files.iter().all(|r| r.1 == f.file) { vec![] } else { files };
+        variables(&mut f.params);
+        variables(&mut f.locals);
+        inside(&mut f.scopes, &mut f.inlined, &place, &variables);
+    }
+    for a in &mut unit.abstracts {
+        place(&mut a.file, &mut a.line);
+        variables(&mut a.params);
+        a.locals.iter_mut().for_each(|(_, v)| place(&mut v.file, &mut v.line));
+    }
+    variables(&mut unit.globals);
+    for t in &mut unit.types {
+        if let dw::Type::Typedef { file, line, .. } = t {
+            place(file, line);
+        }
     }
 }
 
@@ -1635,6 +1699,22 @@ mod tests {
         assert!(supported(Target::new(Arch::X86_64, Os::Linux)) && supported(Target::new(Arch::Aarch64, Os::Linux)));
         assert!(!supported(Target::new(Arch::X86_64, Os::Windows)) && !supported(Target::PPC64_ELFV1));
         assert_eq!(lines(SRC, ryvex_c::Level::O0), [2, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// `#line` moves the rows, the functions, and the names of the files.
+    #[test]
+    fn lines_of_another_file() {
+        let src = "#line 3 \"calc.y\"\nstatic int twice(int x) { return x * 2; }\n#line 60 \"t.c\"\nint g(int);\n\
+                   int f(int n)\n{\n#line 30 \"calc.y\"\n    n = twice(g(n));\n    n = g(n + 1);\n\
+                   #line 65 \"t.c\"\n    return n;\n}\n";
+        assert_eq!(lines(src, ryvex_c::Level::O0), [3, 30, 31, 61, 65]);
+        for opt in [ryvex_c::Level::O0, ryvex_c::Level::O2] {
+            let object = compiled(src, Arch::X86_64, opt);
+            let names = ryvex_codegen::elf::section(&object, ".debug_line_str").unwrap().unwrap();
+            assert_eq!(names.windows(7).filter(|w| w == b"calc.y\0").count(), 1);
+            let of = lines_of(&object);
+            assert!(of.iter().all(|l| [3, 30, 31, 61, 65].contains(l)), "{of:?}");
+        }
     }
 
     /// An instruction whose code comes far after its place (`v2`, the next

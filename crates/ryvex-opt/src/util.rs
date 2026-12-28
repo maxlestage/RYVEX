@@ -18,6 +18,11 @@ pub(crate) fn mask(ty: Type) -> u64 {
     if ty == Type::Ptr { POINTER_MASK.get() } else { ty.mask() }
 }
 
+/// The bits of an address of the target.
+pub(crate) fn pointer_bits() -> u32 {
+    POINTER_MASK.get().count_ones()
+}
+
 /// Runs `f` for a target whose pointers have `bits` bits.
 pub(crate) fn with_pointer_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
     with_pointer_mask(if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }, f)

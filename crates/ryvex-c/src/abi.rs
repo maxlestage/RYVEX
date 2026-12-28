@@ -423,6 +423,7 @@
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use ryvex_ir::Type as T;
+use std::cell::Cell;
 
 /// The C calling convention of a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -499,7 +500,7 @@ impl Conv {
         match conv {
             ryvex_ir::Conv::Win64 => Conv::Win64,
             ryvex_ir::Conv::SysV => Conv::SysV,
-            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift => self,
+            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift | ryvex_ir::Conv::Regparm(_) => self,
         }
     }
 
@@ -850,10 +851,29 @@ fn scalars(t: &Type, off: u64, types: &Types, aligned: bool, out: &mut Vec<(Type
     }
 }
 
+thread_local! {
+    static NO_SSE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the convention of x86-64 has no register of SSE for the
+/// arguments: no function of the unit may use one (`-mno-sse`).
+pub struct NoSse(bool);
+
+pub fn no_sse(on: bool) -> NoSse {
+    NoSse(NO_SSE.replace(on))
+}
+
+impl Drop for NoSse {
+    fn drop(&mut self) {
+        NO_SSE.set(self.0);
+    }
+}
+
 /// Registers of each kind an argument list has, for each target. The four
 /// of Windows are positions, each an integer or a float register.
 fn arg_regs(conv: Conv) -> (usize, usize) {
     match conv {
+        Conv::SysV if NO_SSE.get() => (6, 0),
         Conv::SysV => (6, 8),
         Conv::Win64 => (4, 4),
         Conv::Elfv2 | Conv::Elfv1 => (8, 13),
@@ -3172,6 +3192,54 @@ fn signature_i386(params: &[Type], ret: &Type, types: &Types) -> Sig {
         doublewords: vec![],
         stack_bytes,
     }
+}
+
+/// The convention of a function of i686 with the attribute `regparm(n)`,
+/// for the backend, which sees the words of the arguments alone: a structure
+/// that finds not enough registers goes whole to the stack, and what
+/// follows it too, so that the registers given are those before it. An error
+/// where GCC would give those after an argument that takes none of its words
+/// there (a `long double`, a structure with floats).
+pub fn regparm(n: u8, params: &[Type], sig: &Sig, types: &Types) -> Result<ryvex_ir::Conv, String> {
+    let (n, mut used) = (usize::from(n), usize::from(sig.sret));
+    let mut apart = None;
+    let mut full = false;
+    for (t, class) in params.iter().zip(&sig.params) {
+        let words = match class {
+            Class::Scalar(T::F32 | T::F64) => 0,
+            Class::Scalar(T::I64) => 2,
+            Class::Scalar(_) => 1,
+            Class::Pieces(pieces) => {
+                let mut members = vec![];
+                let known = leaves(t, 0, types, &mut members).is_some();
+                let floats = !known || members.iter().any(|m| m.0.is_float());
+                if !matches!(t.value(), Type::Record(_)) || floats && pieces.len() <= n {
+                    apart = apart.or(Some(t));
+                    continue;
+                }
+                pieces.len()
+            }
+            _ => 0,
+        };
+        if words == 0 || full {
+            continue;
+        }
+        if used + words > n {
+            full = true;
+        } else if let Some(t) = apart {
+            return Err(format!(
+                "an argument of the type '{}' before one in a register (regparm) is not supported",
+                types.name(t)
+            ));
+        } else {
+            used += words;
+        }
+    }
+    Ok(match (used, full || apart.is_some()) {
+        (0, true) => ryvex_ir::Conv::C,
+        (_, true) => ryvex_ir::Conv::Regparm(used as u8),
+        _ => ryvex_ir::Conv::Regparm(n as u8),
+    })
 }
 
 /// Where the RISC-V 32 backend puts the values of an argument list, as the

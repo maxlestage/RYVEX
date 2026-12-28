@@ -301,6 +301,29 @@ pub struct Typedef {
     pub line: u32,
 }
 
+/// A bit-field while its structure is laid out, see [`Types::layout`].
+struct Run {
+    field: usize,
+    first: u64,
+    from: u64,
+    to: u64,
+}
+
+/// What an access of a bit-field takes: its storage unit, or fewer bytes
+/// where that has some of another member, which another thread may write
+/// (C11 3.14), or runs past the end of the structure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BitUnit {
+    /// Where it is, from the start of what the field is a member of.
+    pub offset: u64,
+    /// Its bytes, 1 to 9.
+    pub bytes: u32,
+    /// The lowest bit of the bit-field in it, read as an integer of the
+    /// target, and its width.
+    pub low: u32,
+    pub width: u32,
+}
+
 /// A member of a structure or a union.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
@@ -313,6 +336,8 @@ pub struct Field {
     /// For a bit-field: the offset of its lowest bit in the unit read as an
     /// integer of the target, and its width.
     pub bits: Option<(u32, u32)>,
+    /// For a bit-field: the bytes that its accesses take.
+    pub unit: Option<BitUnit>,
     /// Declared `volatile`: every access of the member is performed.
     pub volatile: bool,
     /// Its qualifiers, for a debugger.
@@ -322,12 +347,23 @@ pub struct Field {
 }
 
 impl Field {
+    /// Where its accesses start.
+    pub fn place(&self) -> u64 {
+        self.unit.map_or(self.offset, |u| u.offset)
+    }
+
+    /// The unit of a bit-field alone in it.
+    fn whole_unit(&mut self, bytes: u64) {
+        self.unit = self.bits.map(|(low, width)| BitUnit { offset: self.offset, bytes: bytes as u32, low, width });
+    }
+
     /// The real or the imaginary part of a `_Complex` object.
     fn of_part(ty: Type, offset: u64) -> Field {
         Field {
             name: None,
             ty,
             offset,
+            unit: None,
             bits: None,
             volatile: false,
             quals: Qualifiers::default(),
@@ -878,6 +914,9 @@ pub struct Types {
     /// class, as other padding. GCC, whose convention Linux has, makes it
     /// an INTEGER.
     pub unnamed_bits_pad: bool,
+    /// A bit-field without a name, even of width 0, aligns the structure as
+    /// its type, as one with a name does (the convention of Arm).
+    pub unnamed_bits_align: bool,
     /// Why a `long double` does not cross a call to another module as the
     /// C convention has it, on the targets where RYVEX has the 64-bit
     /// `double` for it and C another type: see
@@ -1208,30 +1247,27 @@ impl Types {
     }
 
     /// Lays out a structure or a union and completes the record `id`.
-    /// False when a bit-field has no place the front-end can read: packed,
-    /// it takes more bytes than its type has.
     ///
     /// Bit-fields share a storage unit of their declared type. The System V
     /// layout packs them bit after bit, whatever their types, and starts a
     /// new unit only when a bit-field would cross a boundary of its type;
     /// the first bit-field of a unit has its lowest bits, or its highest on
-    /// a big-endian target ([`Types::big_endian`]). Under `#pragma pack`
-    /// the boundaries are those of the packing when they are closer. In a
-    /// packed structure a bit-field crosses any boundary: it starts at the
-    /// bit after the member before it. Where a type is aligned to less than
+    /// a big-endian target ([`Types::big_endian`]). In a packed structure,
+    /// and under any `#pragma pack`, a bit-field crosses any boundary: it
+    /// starts at the bit after the member before it. Where a type is aligned to less than
     /// its size (`long long` on i686), a bit-field that does not fit what
     /// is left of its type from the last boundary of its alignment starts
     /// at the next one, as GCC and clang have it, and its unit is the
-    /// lowest one so aligned that holds it: a unit that would run past the
-    /// end of the structure makes it unreadable.
+    /// lowest one so aligned that holds it. The accesses take fewer bytes
+    /// than a unit that has some of another member, or that runs past the
+    /// end of the structure ([`Field::unit`]).
     /// The Microsoft layout ([`Types::ms_layout`]) gives each run of
     /// bit-fields whose declared types have one size a unit of that size:
     /// a bit-field of a type of another size, or one that does not fit what
     /// is left of the unit, starts a new unit, aligned as its type.
-    pub fn layout(&mut self, id: u32, members: Vec<Member>, packing: Packing) -> bool {
+    pub fn layout(&mut self, id: u32, members: Vec<Member>, packing: Packing) {
         if self.ms_layout {
-            self.layout_ms(id, members, packing);
-            return true;
+            return self.layout_ms(id, members, packing);
         }
         let union = self.record(id).union;
         let mut fields = vec![];
@@ -1239,15 +1275,16 @@ impl Types {
         let mut size: u64 = 0;
         let mut align: u64 = packing.align.max(1);
         let mut natural: u64 = 1;
-        let mut readable = true;
-        // The bit-fields whose unit is aligned to less than its size: where
-        // each unit ends.
-        let mut unit_ends = vec![];
+        // The bit-fields: their field, their first bit in the structure and
+        // the bytes `from..to` that no other member has. Those of the run
+        // that is not over start at `open`, and nothing is before `floor`.
+        let mut runs: Vec<Run> = vec![];
+        let (mut open, mut floor) = (0, 0);
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
             let type_align = self.member_type_align(&m);
-            let capped = type_align < tsize && packing.pack == 0;
+            let capped = type_align < tsize;
             let Member { name, ty, width, volatile, quals, named_align, .. } = m;
             if union {
                 bit = 0;
@@ -1255,37 +1292,45 @@ impl Types {
             match width {
                 Some(w) => {
                     let unit = tsize * 8;
-                    let tight = packing.packed || m.packed;
+                    // `#pragma pack` lets them cross any boundary, whatever
+                    // it says.
+                    let tight = packing.packed || m.packed || packing.pack != 0;
                     // What a bit-field does not cross: a boundary of its
-                    // type, or of `#pragma pack` when that is closer.
-                    let step = match packing.pack {
-                        _ if tight => 8,
-                        0 if capped => type_align * 8,
-                        0 => unit,
-                        pack => unit.min(pack * 8),
-                    };
+                    // type.
+                    let step = if capped { type_align * 8 } else { unit };
+                    if self.unnamed_bits_align {
+                        // One of width 0 as its type, packed or not.
+                        let own = if w == 0 { type_align } else { talign };
+                        align = align.max(own);
+                        natural = natural.max(own);
+                    }
                     if w == 0 {
-                        bit = bit.next_multiple_of(if tight { unit } else { step });
+                        bit = bit.next_multiple_of(step);
+                        size = size.max(bit / 8);
+                        // What follows is another place in memory.
+                        floor = if union { 0 } else { bit / 8 };
+                        runs[open..].iter_mut().for_each(|r| r.to = floor);
+                        open = runs.len();
                         continue;
                     }
                     if !tight && bit % step + w as u64 > unit {
                         bit = bit.next_multiple_of(step);
                     }
-                    let mut offset = bit / step * (step / 8);
+                    let mut offset = if tight { bit / 8 } else { bit / step * (step / 8) };
                     if capped && !tight {
                         offset = (bit + w as u64).saturating_sub(unit).div_ceil(step) * (step / 8);
-                        unit_ends.push(offset + tsize);
                     }
                     // The bits in the order of memory; a big-endian unit
                     // has its first bit at the top.
                     let first = (bit - offset * 8) as u32;
-                    readable &= (first + w) as u64 <= unit;
+                    runs.push(Run { field: fields.len(), first: bit, from: floor, to: 0 });
                     let low = if self.big_endian { (unit as u32).saturating_sub(first + w) } else { first };
                     fields.push(Field {
                         name: name.clone(),
                         ty,
                         offset,
                         bits: Some((low, w)),
+                        unit: None,
                         volatile,
                         quals,
                         named_align,
@@ -1298,7 +1343,21 @@ impl Types {
                 }
                 None => {
                     bit = bit.next_multiple_of(talign * 8);
-                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile, quals, named_align });
+                    if !union {
+                        runs[open..].iter_mut().for_each(|r| r.to = bit / 8);
+                        open = runs.len();
+                        floor = bit / 8 + tsize;
+                    }
+                    fields.push(Field {
+                        name,
+                        ty,
+                        offset: bit / 8,
+                        bits: None,
+                        unit: None,
+                        volatile,
+                        quals,
+                        named_align,
+                    });
                     bit += tsize * 8;
                     align = align.max(talign);
                     natural = natural.max(talign);
@@ -1307,14 +1366,39 @@ impl Types {
             size = size.max(bit.div_ceil(8));
         }
         let size = size.next_multiple_of(align);
-        readable &= unit_ends.iter().all(|&end| end <= size);
+        runs[open..].iter_mut().for_each(|r| r.to = size);
+        for run in runs {
+            let field: &mut Field = &mut fields[run.field];
+            let bytes = self.size(&field.ty);
+            let Some((low, width)) = field.bits else { continue };
+            let last = run.first + u64::from(width);
+            let whole = field.offset >= run.from
+                && field.offset + bytes <= run.to
+                && field.offset * 8 <= run.first
+                && last <= (field.offset + bytes) * 8;
+            if whole {
+                field.unit = Some(BitUnit { offset: field.offset, bytes: bytes as u32, low, width });
+                continue;
+            }
+            // Fewer bytes: an aligned integer that has the bit-field and
+            // no other member, or the bytes that have it.
+            let (at, end) = (run.first / 8, last.div_ceil(8));
+            let aligned = [1, 2, 4, 8].into_iter().map(|n| (at / n * n, n));
+            let (offset, bytes) = aligned
+                .filter(|&(at, n)| at >= run.from && at + n >= end && at + n <= run.to)
+                .chain([(at, end - at)])
+                .next()
+                .expect("the last one");
+            let first = (run.first - offset * 8) as u32;
+            let low = if self.big_endian { (bytes as u32 * 8).saturating_sub(first + width) } else { first };
+            field.unit = Some(BitUnit { offset, bytes: bytes as u32, low, width });
+        }
         let r = &mut self.records[id as usize];
         r.fields = fields;
         r.align = align;
         r.natural_align = natural;
         r.size = size;
         r.complete = true;
-        readable
     }
 
     /// The layout of the Microsoft compiler, see [`Types::layout`]. A
@@ -1359,7 +1443,16 @@ impl Types {
                     {
                         let bit = (tsize * 8 - left) as u32;
                         let bits = Some((bit, w as u32));
-                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile, quals, named_align });
+                        fields.push(Field {
+                            name,
+                            ty,
+                            offset: size - tsize,
+                            bits,
+                            unit: None,
+                            volatile,
+                            quals,
+                            named_align,
+                        });
                         unit = Some((usize, left - w));
                         continue;
                     }
@@ -1370,6 +1463,7 @@ impl Types {
                             ty,
                             offset: 0,
                             bits: Some((0, w as u32)),
+                            unit: None,
                             volatile,
                             quals,
                             named_align,
@@ -1382,6 +1476,7 @@ impl Types {
                             ty,
                             offset,
                             bits: Some((0, w as u32)),
+                            unit: None,
                             volatile,
                             quals,
                             named_align,
@@ -1393,7 +1488,7 @@ impl Types {
                 None => {
                     unit = None;
                     let offset = if union { 0 } else { size.next_multiple_of(talign) };
-                    fields.push(Field { name, ty, offset, bits: None, volatile, quals, named_align });
+                    fields.push(Field { name, ty, offset, bits: None, unit: None, volatile, quals, named_align });
                     size = size.max(offset + tsize);
                     align = align.max(talign);
                 }
@@ -1406,6 +1501,10 @@ impl Types {
             self.required_aligns.insert(id, required);
         } else {
             self.required_aligns.remove(&id);
+        }
+        // No other member is in a unit.
+        for f in &mut fields {
+            f.whole_unit(self.size(&f.ty));
         }
         let r = &mut self.records[id as usize];
         r.fields = fields;
@@ -1462,6 +1561,9 @@ impl Types {
                 let conv = match f.conv {
                     ryvex_ir::Conv::Win64 => " __attribute__((ms_abi))",
                     ryvex_ir::Conv::SysV => " __attribute__((sysv_abi))",
+                    ryvex_ir::Conv::Regparm(1) => " __attribute__((regparm(1)))",
+                    ryvex_ir::Conv::Regparm(2) => " __attribute__((regparm(2)))",
+                    ryvex_ir::Conv::Regparm(_) => " __attribute__((regparm(3)))",
                     _ => "",
                 };
                 format!("{} ({}){conv}", self.name(&f.ret), self.params(f))
@@ -1568,6 +1670,8 @@ impl Types {
                                     || self.through_member(y, x, strict)
                             })))
             }
+            // An enumeration, before its definition and after.
+            (Type::Int(_, _, e), Type::Int(_, _, f)) if e == f && *e != 0 && *e != PLAIN_CHAR => true,
             // `char` is no other type, an enumeration no other enumeration.
             (Type::Int(_, _, e), Type::Int(_, _, f))
                 if strict && e != f && ((*e != 0 && *f != 0) || *e == PLAIN_CHAR || *f == PLAIN_CHAR) =>
@@ -1741,9 +1845,13 @@ mod tests {
                 complete: false,
             });
             let members = members.into_iter().map(|(n, ty, width)| Member { width, ..Member::new(Some(n.into()), ty) });
-            let readable = t.layout(id, members.collect(), Packing::default());
+            t.layout(id, members.collect(), Packing::default());
             let r = t.record(id);
-            (r.size, r.align, r.fields.iter().map(|f| (f.offset, f.bits)).collect::<Vec<_>>(), readable)
+            (
+                r.size,
+                r.align,
+                r.fields.iter().map(|f| (f.place(), f.unit.map(|u| (u.bytes, u.low)))).collect::<Vec<_>>(),
+            )
         };
         // `long long`, `double` and pointers: aligned to 4 bytes.
         let s = layout(&mut t, vec![("c", Type::char_type(true), None), ("l", ll.clone(), None), ("d", DOUBLE, None)]);
@@ -1753,14 +1861,15 @@ mod tests {
         // when it does not fit the 8 bytes from the last one: as clang,
         // `int a : 30; long long b : 40;` takes 12 bytes, `b` from bit 32.
         let s = layout(&mut t, vec![("a", INT, Some(30)), ("b", ll.clone(), Some(40))]);
-        assert_eq!((s.0, s.1, s.2[1], s.3), (12, 4, (4, Some((0, 40))), true));
+        assert_eq!((s.0, s.1, s.2[1]), (12, 4, (4, Some((8, 0)))));
         let s = layout(
             &mut t,
             vec![("c", Type::char_type(true), None), ("x", ll.clone(), Some(3)), ("y", ll.clone(), Some(40))],
         );
-        assert_eq!((s.0, s.2[1], s.2[2], s.3), (8, (0, Some((8, 3))), (0, Some((11, 40))), true));
-        // Its unit of 8 bytes past the end of a structure of 4: refused.
-        assert!(!layout(&mut t, vec![("b", ll, Some(3))]).3);
+        // Not in one unit with `c`: the bytes that have them alone.
+        assert_eq!((s.0, s.2[1], s.2[2]), (8, (1, Some((1, 0))), (1, Some((6, 3)))));
+        // Its unit of 8 bytes would run past the end of a structure of 4.
+        assert_eq!(layout(&mut t, vec![("b", ll, Some(3))]).2[0], (0, Some((1, 0))));
     }
 
     #[test]

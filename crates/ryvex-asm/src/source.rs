@@ -55,6 +55,8 @@ pub enum FixKind {
     Rel32 { after: u8, call: bool },
     /// x86: 1 byte, the same, at the end of the instruction.
     Rel8,
+    /// x86: 2 bytes, the same: code of 16 bits.
+    Rel16,
     /// AArch64: the distance in words, in 26 bits at bit 0 (`b`, `bl`).
     Branch26 { call: bool },
     /// In 19 bits at bit 5 (`b.eq`, `cbz`, `ldr` of a literal).
@@ -117,6 +119,8 @@ pub enum Item {
     Jump {
         short: Vec<u8>,
         long: Vec<u8>,
+        /// The long distance is of two bytes: code of 16 bits.
+        half: bool,
         to: Expr,
     },
     /// A branch of RISC-V: the first of its forms that reaches, the last one
@@ -150,6 +154,11 @@ pub enum Item {
     Leb {
         value: Tree,
         signed: bool,
+    },
+    /// A number of `size` bytes, computed from distances: `(1f - .) / 8`.
+    Number {
+        value: Tree,
+        size: u8,
     },
 }
 
@@ -216,6 +225,10 @@ pub trait Syntax {
     /// The same for a statement in a function.
     fn directive_inside(&mut self, _word: &str, _args: &str, _src: &mut Source) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether a name may stand for this register (`state = %rdi`).
+    fn is_register(&self, _text: &str) -> bool {
+        false
     }
     /// Whether `.inst` gives the bits of an instruction.
     fn has_inst(&self) -> bool {
@@ -557,8 +570,11 @@ fn number(w: &str) -> Option<i64> {
     u64::from_str_radix(digits, radix).ok().map(|n| n as i64)
 }
 
+/// What is said of an expression that no relocation gives.
+const SEVERAL: &str = "an expression of several symbols";
+
 fn combine(op: &str, a: Expr, b: Expr) -> Result<Expr> {
-    let several = || Err("an expression of several symbols".to_string());
+    let several = || Err(SEVERAL.to_string());
     match op {
         "+" | "-" => {
             let (plus, minus) = if op == "+" { (b.plus, b.minus) } else { (b.minus, b.plus) };
@@ -881,6 +897,7 @@ fn directive(text: &str, syntax: &mut dyn Syntax, src: &mut Source) -> Result<()
                 if word != ".ascii" {
                     bytes.push(0);
                 }
+                ryvex_codegen::listing::string(&bytes);
                 src.bytes(bytes, vec![]);
             }
             Ok(())
@@ -912,12 +929,20 @@ pub fn data(operands: &[&str], size: u8, src: &mut Source) -> Result<()> {
         return Err("a value is missing".into());
     }
     for o in operands {
-        let value = src.expr(o)?;
+        let value = match src.expr(o) {
+            // More than a relocation says: a number once the file is read.
+            Err(e) if e == SEVERAL && src.names.is_some() => {
+                let value = src.tree(o)?;
+                src.items.push(Item::Number { value, size });
+                continue;
+            }
+            value => value?,
+        };
         let mut bytes = vec![0; size as usize];
         let mut fixes = vec![];
         match value.constant() {
             Some(n) => {
-                if size < 8 && (n >> (8 * size) != 0 && n >> (8 * size - 1) != -1) {
+                if !fits(n, size) {
                     return Err(format!("{o} does not fit {size} bytes"));
                 }
                 bytes.copy_from_slice(&n.to_le_bytes()[..size as usize]);
@@ -927,6 +952,11 @@ pub fn data(operands: &[&str], size: u8, src: &mut Source) -> Result<()> {
         src.bytes(bytes, fixes);
     }
     Ok(())
+}
+
+/// Whether a number is one of `size` bytes, with a sign or not.
+pub fn fits(n: i64, size: u8) -> bool {
+    size >= 8 || n >> (8 * size) == 0 || n >> (8 * size - 1) == -1
 }
 
 /// The bytes of a string of a directive.
@@ -984,8 +1014,8 @@ pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
             places.push(at);
             match item {
                 Item::Bytes(b, _) => at += b.len() as u32,
-                Item::Jump { short, long, .. } => {
-                    at += if chosen[j] > 0 { long.len() + 4 } else { short.len() + 1 } as u32;
+                Item::Jump { short, long, half, .. } => {
+                    at += if chosen[j] > 0 { long.len() + if *half { 2 } else { 4 } } else { short.len() + 1 } as u32;
                     j += 1;
                 }
                 Item::Branch { forms, .. } => {
@@ -999,7 +1029,9 @@ pub fn layout(src: &Source, base: u32, syntax: &dyn Syntax) -> Result<Code> {
                     let pad = at.next_multiple_of(*to) - at;
                     at += if pad > *max { 0 } else { pad };
                 }
-                Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } => unreachable!("of a file alone"),
+                Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } | Item::Number { .. } => {
+                    unreachable!("of a file alone")
+                }
             }
         }
         // A jump that does not reach is made long, and all is laid out
@@ -1067,8 +1099,10 @@ fn finish(
                     }
                 }
             }
-            Item::Jump { short, long, to } => {
-                let (bytes, kind, size) = if chosen[j] > 0 {
+            Item::Jump { short, long, half, to } => {
+                let (bytes, kind, size) = if chosen[j] > 0 && *half {
+                    (long, FixKind::Rel16, 2)
+                } else if chosen[j] > 0 {
                     (long, FixKind::Rel32 { after: 0, call: true }, 4)
                 } else {
                     (short, FixKind::Rel8, 1)
@@ -1100,7 +1134,9 @@ fn finish(
                     }
                 }
             }
-            Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } => unreachable!("of a file alone"),
+            Item::Space { .. } | Item::Org { .. } | Item::Leb { .. } | Item::Number { .. } => {
+                unreachable!("of a file alone")
+            }
         }
     }
     Ok(code)
@@ -1246,6 +1282,11 @@ pub fn write_known(bytes: &mut [u8], at: usize, kind: FixKind, value: i64, here:
         FixKind::Rel32 { after, .. } => {
             let d = i32::try_from(value - (here + 4 + i64::from(after))).map_err(|_| FAR)?;
             bytes[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            return Ok(());
+        }
+        FixKind::Rel16 => {
+            let d = i16::try_from(value - (here + 2)).map_err(|_| FAR)?;
+            bytes[at..at + 2].copy_from_slice(&d.to_le_bytes());
             return Ok(());
         }
         FixKind::Rel8 => {

@@ -128,6 +128,9 @@ pub struct Position {
     /// (`-ftls-model=`): each has that one, or the better one that
     /// [`crate::tls::model`] would choose for it.
     pub tls: Option<crate::tls::Model>,
+    /// Whether the program of a fixed address is linked with no shared
+    /// library (`-mcmodel=kernel`): every symbol is where the linker puts it.
+    pub whole: bool,
 }
 
 impl Position {
@@ -144,6 +147,13 @@ impl Position {
             Model::Pie => !defined && !self.hidden.contains(symbol),
             Model::Pic => !local && !self.hidden.contains(symbol),
         }
+    }
+
+    /// Whether the code reaches what is at `symbol` by its name, defined by
+    /// the module or not, as the loads and the stores of a program of a
+    /// fixed address do.
+    pub fn by_name(&self, symbol: &str) -> bool {
+        self.model == Model::Static || self.hidden.contains(symbol)
     }
 
     /// Bytes for the keys of the code kept: none for the code of a fixed
@@ -166,6 +176,9 @@ impl Position {
         }
         if let Some(tls) = self.tls {
             out.extend([3, tls as u8]);
+        }
+        if self.whole {
+            out.push(4);
         }
         out
     }

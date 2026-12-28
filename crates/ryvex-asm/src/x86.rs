@@ -7,6 +7,7 @@
 //! the same length is as good.
 
 mod evex;
+pub(crate) mod half;
 mod sse;
 mod x87;
 
@@ -57,6 +58,8 @@ struct Mem {
     size: Option<u8>,
     /// The registers of the address are of 32 bits in code of 64.
     addr32: bool,
+    /// They are of 16 bits.
+    addr16: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +143,7 @@ pub fn condition(name: &str) -> Option<u8> {
 
 /// Instructions without operands, and their bytes. A `q` or an `l` at the
 /// end of a name is part of it.
-const PLAIN: [(&str, &[u8]); 89] = [
+const PLAIN: [(&str, &[u8]); 124] = [
     ("fcompp", &[0xde, 0xd9]),
     ("fucompp", &[0xda, 0xe9]),
     ("fxtract", &[0xd9, 0xf4]),
@@ -182,6 +185,8 @@ const PLAIN: [(&str, &[u8]); 89] = [
     ("cwtd", &[0x66, 0x99]),
     ("cwd", &[0x66, 0x99]),
     ("leave", &[0xc9]),
+    ("leavew", &[0x66, 0xc9]),
+    ("lretw", &[0x66, 0xcb]),
     ("xgetbv", &[0x0f, 0x01, 0xd0]),
     ("xsetbv", &[0x0f, 0x01, 0xd1]),
     ("xend", &[0x0f, 0x01, 0xd5]),
@@ -192,7 +197,40 @@ const PLAIN: [(&str, &[u8]); 89] = [
     ("stac", &[0x0f, 0x01, 0xcb]),
     ("monitor", &[0x0f, 0x01, 0xc8]),
     ("mwait", &[0x0f, 0x01, 0xc9]),
+    ("monitorx", &[0x0f, 0x01, 0xfa]),
+    ("mwaitx", &[0x0f, 0x01, 0xfb]),
+    ("clzero", &[0x0f, 0x01, 0xfc]),
+    ("rdpru", &[0x0f, 0x01, 0xfd]),
+    ("invlpgb", &[0x0f, 0x01, 0xfe]),
+    ("tlbsync", &[0x0f, 0x01, 0xff]),
+    ("vmcall", &[0x0f, 0x01, 0xc1]),
+    ("vmlaunch", &[0x0f, 0x01, 0xc2]),
+    ("vmresume", &[0x0f, 0x01, 0xc3]),
+    ("vmxoff", &[0x0f, 0x01, 0xc4]),
+    ("vmfunc", &[0x0f, 0x01, 0xd4]),
+    ("vmrun", &[0x0f, 0x01, 0xd8]),
+    ("vmmcall", &[0x0f, 0x01, 0xd9]),
+    ("vmload", &[0x0f, 0x01, 0xda]),
+    ("vmsave", &[0x0f, 0x01, 0xdb]),
+    ("stgi", &[0x0f, 0x01, 0xdc]),
+    ("clgi", &[0x0f, 0x01, 0xdd]),
+    ("encls", &[0x0f, 0x01, 0xcf]),
+    ("enclu", &[0x0f, 0x01, 0xd7]),
+    ("enclv", &[0x0f, 0x01, 0xc0]),
+    ("pconfig", &[0x0f, 0x01, 0xc5]),
+    ("wrmsrns", &[0x0f, 0x01, 0xc6]),
+    ("serialize", &[0x0f, 0x01, 0xe8]),
+    ("saveprevssp", &[0xf3, 0x0f, 0x01, 0xea]),
+    ("setssbsy", &[0xf3, 0x0f, 0x01, 0xe8]),
+    ("wbnoinvd", &[0xf3, 0x0f, 0x09]),
+    ("iret", &[0xcf]),
+    ("iretl", &[0xcf]),
+    ("lret", &[0xcb]),
+    ("lretl", &[0xcb]),
     ("clts", &[0x0f, 0x06]),
+    ("sysretl", &[0x0f, 0x07]),
+    ("sysexit", &[0x0f, 0x35]),
+    ("sysexitl", &[0x0f, 0x35]),
     ("invd", &[0x0f, 0x08]),
     ("wbinvd", &[0x0f, 0x09]),
     ("emms", &[0x0f, 0x77]),
@@ -233,7 +271,30 @@ const PLAIN: [(&str, &[u8]); 89] = [
 ];
 
 /// Those of code of 64 bits alone.
-const PLAIN64: [(&str, &[u8]); 9] = [
+/// Those of code of 32 bits, and of 16.
+const PLAIN32: [(&str, &[u8]); 19] = [
+    ("pushal", &[0x60]),
+    ("popal", &[0x61]),
+    ("pushaw", &[0x66, 0x60]),
+    ("popaw", &[0x66, 0x61]),
+    ("pusha", &[0x60]),
+    ("popa", &[0x61]),
+    ("pushad", &[0x60]),
+    ("popad", &[0x61]),
+    ("leavel", &[0xc9]),
+    ("daa", &[0x27]),
+    ("das", &[0x2f]),
+    ("aaa", &[0x37]),
+    ("aas", &[0x3f]),
+    ("into", &[0xce]),
+    ("salc", &[0xd6]),
+    ("aam", &[0xd4, 0x0a]),
+    ("aad", &[0xd5, 0x0a]),
+    ("iretw", &[0x66, 0xcf]),
+    ("icebp", &[0xf1]),
+];
+
+const PLAIN64: [(&str, &[u8]); 14] = [
     ("cqto", &[0x48, 0x99]),
     ("cqo", &[0x48, 0x99]),
     ("cltq", &[0x48, 0x98]),
@@ -242,12 +303,17 @@ const PLAIN64: [(&str, &[u8]); 9] = [
     ("swapgs", &[0x0f, 0x01, 0xf8]),
     ("iretq", &[0x48, 0xcf]),
     ("sysretq", &[0x48, 0x0f, 0x07]),
+    ("lretq", &[0x48, 0xcb]),
+    ("tdcall", &[0x66, 0x0f, 0x01, 0xcc]),
+    ("seamcall", &[0x66, 0x0f, 0x01, 0xcf]),
+    ("eretu", &[0xf3, 0x0f, 0x01, 0xca]),
+    ("erets", &[0xf2, 0x0f, 0x01, 0xca]),
     ("pushfq", &[0x9c]),
 ];
 
 /// Instructions of one operand in memory: the mandatory prefix, the opcode
 /// after `0F` or alone, the digit of ModRM, REX.W.
-const MEMORY: [(&str, u8, bool, u8, u8, bool); 61] = [
+const MEMORY: [(&str, u8, bool, u8, u8, bool); 83] = [
     ("fisttps", 0, false, 0xdf, 1, false),
     ("fisttpl", 0, false, 0xdb, 1, false),
     ("fisttpll", 0, false, 0xdd, 1, false),
@@ -278,13 +344,35 @@ const MEMORY: [(&str, u8, bool, u8, u8, bool); 61] = [
     ("xrstor64", 0, true, 0xae, 5, true),
     ("xsaveopt64", 0, true, 0xae, 6, true),
     ("xsavec64", 0, true, 0xc7, 4, true),
+    ("xsaves64", 0, true, 0xc7, 5, true),
+    ("xrstors", 0, true, 0xc7, 3, false),
+    ("xrstors64", 0, true, 0xc7, 3, true),
+    ("cldemote", 0, true, 0x1c, 0, false),
+    ("clrssbsy", 0xf3, true, 0xae, 6, false),
+    ("rstorssp", 0xf3, true, 0x01, 5, false),
+    ("vmptrld", 0, true, 0xc7, 6, false),
+    ("vmptrst", 0, true, 0xc7, 7, false),
+    ("vmclear", 0x66, true, 0xc7, 6, false),
+    ("vmxon", 0xf3, true, 0xc7, 6, false),
     ("cmpxchg8b", 0, true, 0xc7, 1, false),
     ("cmpxchg16b", 0, true, 0xc7, 1, true),
     ("invlpg", 0, true, 0x01, 7, false),
     ("sgdt", 0, true, 0x01, 0, false),
+    ("sgdtw", 0x66, true, 0x01, 0, false),
+    ("sgdtl", 0, true, 0x01, 0, false),
+    ("sgdtq", 0, true, 0x01, 0, false),
     ("sidt", 0, true, 0x01, 1, false),
+    ("sidtw", 0x66, true, 0x01, 1, false),
+    ("sidtl", 0, true, 0x01, 1, false),
+    ("sidtq", 0, true, 0x01, 1, false),
     ("lgdt", 0, true, 0x01, 2, false),
+    ("lgdtw", 0x66, true, 0x01, 2, false),
+    ("lgdtl", 0, true, 0x01, 2, false),
+    ("lgdtq", 0, true, 0x01, 2, false),
     ("lidt", 0, true, 0x01, 3, false),
+    ("lidtw", 0x66, true, 0x01, 3, false),
+    ("lidtl", 0, true, 0x01, 3, false),
+    ("lidtq", 0, true, 0x01, 3, false),
     ("fldcw", 0, false, 0xd9, 5, false),
     ("fnstcw", 0, false, 0xd9, 7, false),
     ("fldenv", 0, false, 0xd9, 4, false),
@@ -335,6 +423,13 @@ const STACK: [(&str, u8, u8); 16] = [
 pub struct X86 {
     /// Code of 64 bits, or of 32.
     pub long: bool,
+    /// There may be code of 64 bits: the module is one of x86-64, or a file.
+    has64: bool,
+    /// Code of 16 bits (`.code16`), written as that of 32 is and then
+    /// changed by [`to16`].
+    half: bool,
+    /// `.code16gcc`: what the stack holds is of 4 bytes all the same.
+    words: bool,
     pub intel: bool,
     /// The text is a file: its symbols may be anywhere, and the bytes are
     /// those of GNU as.
@@ -345,7 +440,22 @@ pub struct X86 {
 
 impl X86 {
     pub fn new(long: bool, intel: bool, file: bool) -> X86 {
-        X86 { long, intel, file, pending: vec![] }
+        X86 { long, has64: long || file, half: false, words: false, intel, file, pending: vec![] }
+    }
+
+    /// For the assembly of a unit of C compiled for 16 bits (`-m16`), which
+    /// starts as after `.code16gcc`.
+    pub fn half(self) -> X86 {
+        X86 { half: true, words: true, ..self }
+    }
+
+    /// The bytes the stack holds an address in.
+    fn word(&self) -> u8 {
+        match (self.long, self.half && !self.words) {
+            (true, _) => 8,
+            (_, true) => 2,
+            _ => 4,
+        }
     }
 
     /// The register of a name.
@@ -424,7 +534,8 @@ impl X86 {
             None => (rest, None),
         };
         let disp = if disp.trim().is_empty() { Expr::default() } else { src.expr(disp)? };
-        let mut mem = Mem { seg, base: Base::None, index: None, lanes: None, disp, size: None, addr32: false };
+        let mut mem =
+            Mem { seg, base: Base::None, index: None, lanes: None, disp, size: None, addr32: false, addr16: false };
         if let Some(inner) = inner {
             let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
             if parts.len() > 3 {
@@ -450,9 +561,14 @@ impl X86 {
     /// Puts the registers of an address in it.
     fn address(&self, mem: &mut Mem, base: Option<&str>, index: Option<&str>, scale: i64) -> Result<()> {
         let mut classes = vec![];
+        let (base, index) = (base.map(str::trim), index.map(str::trim));
         if let Some(b) = base {
             mem.base = match self.register(b) {
                 Some(Reg { class: class @ (Class::Q | Class::D), n }) => {
+                    classes.push(class);
+                    Base::Reg(n)
+                }
+                Some(Reg { class: class @ Class::W, n }) if !self.long => {
                     classes.push(class);
                     Base::Reg(n)
                 }
@@ -469,6 +585,7 @@ impl X86 {
                     return Ok(());
                 }
                 Some(Reg { class: class @ (Class::Q | Class::D), n }) => (class, n),
+                Some(Reg { class: class @ Class::W, n }) if !self.long => (class, n),
                 _ => return Err(format!("an address indexed by {i}")),
             };
             if n == 4 || ![1, 2, 4, 8].contains(&scale) {
@@ -479,6 +596,10 @@ impl X86 {
         }
         if classes.len() == 2 && classes[0] != classes[1] {
             return Err("an address of registers of two sizes".into());
+        }
+        mem.addr16 = classes.first() == Some(&Class::W);
+        if mem.addr16 && half_address(mem).is_none() {
+            return Err("an address of registers of 16 bits that no instruction has".into());
         }
         mem.addr32 = self.long && classes.first() == Some(&Class::D);
         Ok(())
@@ -524,7 +645,16 @@ impl X86 {
         let Some(open) = rest.find('[') else {
             if size.is_some() || seg.is_some() {
                 let disp = src.expr(rest)?;
-                return Ok(Op::Mem(Mem { seg, base: Base::None, index: None, lanes: None, disp, size, addr32: false }));
+                return Ok(Op::Mem(Mem {
+                    seg,
+                    base: Base::None,
+                    index: None,
+                    lanes: None,
+                    disp,
+                    size,
+                    addr32: false,
+                    addr16: false,
+                }));
             }
             if let Some(sym) = lower.strip_prefix("offset ") {
                 return Ok(Op::Imm(src.expr(&text[text.len() - sym.len()..])?));
@@ -590,7 +720,7 @@ impl X86 {
             std::mem::swap(&mut base, &mut index);
         }
         let disp = if disp.is_empty() { Expr::default() } else { src.expr(&disp)? };
-        let mut mem = Mem { seg, base: Base::None, index: None, lanes: None, disp, size, addr32: false };
+        let mut mem = Mem { seg, base: Base::None, index: None, lanes: None, disp, size, addr32: false, addr16: false };
         self.address(&mut mem, base.as_deref(), index.as_deref(), scale)?;
         Ok(Op::Mem(mem))
     }
@@ -599,6 +729,8 @@ impl X86 {
 /// An instruction being written.
 struct Writer {
     long: bool,
+    /// The code is of 16 bits.
+    half: bool,
     file: bool,
     bytes: Vec<u8>,
     fixes: Vec<Fix>,
@@ -621,9 +753,86 @@ fn segment_prefix(n: u8) -> u8 {
     [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65][n as usize]
 }
 
+/// The field of ModRM of an address of registers of 16 bits, or of none.
+fn half_address(m: &Mem) -> Option<u8> {
+    let base = match m.base {
+        Base::Reg(n) => Some(n),
+        Base::None => None,
+        Base::Rip => return None,
+    };
+    let index = match m.index {
+        Some((n, 1)) => Some(n),
+        Some(_) => return None,
+        None => None,
+    };
+    const PAIRS: [(Option<u8>, Option<u8>); 9] = [
+        (Some(3), Some(6)),
+        (Some(3), Some(7)),
+        (Some(5), Some(6)),
+        (Some(5), Some(7)),
+        (Some(6), None),
+        (Some(7), None),
+        (Some(5), None),
+        (Some(3), None),
+        (None, None),
+    ];
+    // An address alone is the form that %bp has no place in.
+    PAIRS.iter().position(|p| *p == (base, index)).map(|n| if n == 8 { 6 } else { n as u8 })
+}
+
+/// Makes an instruction written for code of 32 bits one of code of 16: the
+/// prefix of the size of the operands is there where it was not, if the
+/// instruction has a size. (That of addresses is right already.) Returns the
+/// number of bytes added before the opcode, -1 if one is taken.
+fn to16(bytes: &mut Vec<u8>) -> i32 {
+    let prefixes =
+        bytes.iter().take_while(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3)).count();
+    let modrm = |at: usize| bytes.get(prefixes + at).map_or((3, 0), |b| (b >> 6, b >> 3 & 7));
+    // Of one byte.
+    let of_crc = bytes[..prefixes].contains(&0xf2);
+    let sized = match bytes[prefixes..] {
+        [0x0f, op, ..] => match op {
+            0x00 => modrm(2).0 == 3 && modrm(2).1 < 2,
+            0x01 => {
+                let (mode, digit) = modrm(2);
+                if mode == 3 { digit == 4 } else { digit < 4 }
+            }
+            0x02 | 0x03 | 0x1f | 0x40..=0x4f | 0x80..=0x8f | 0xa0 | 0xa1 | 0xa3..=0xa5 | 0xa8 | 0xa9 => true,
+            // `movbe` and `crc32`, `rdrand` and `rdseed`, but not `rdpid`.
+            0x38 => {
+                matches!(bytes.get(prefixes + 2), Some(0xf1))
+                    || matches!(bytes.get(prefixes + 2), Some(0xf0)) && !of_crc
+            }
+            0xc7 => modrm(2).0 == 3 && modrm(2).1 >= 6 && !bytes[..prefixes].contains(&0xf3),
+            0xab..=0xad | 0xaf | 0xb1..=0xb7 | 0xb8 | 0xba..=0xbf | 0xc1 | 0xc8..=0xcf => true,
+            _ => false,
+        },
+        [op, ..] => match op {
+            0x00..=0x3f => matches!(op & 7, 1 | 3 | 5) || op < 0x20 && matches!(op & 7, 6 | 7),
+            0x40..=0x61 | 0x68..=0x6b | 0x6d | 0x6f | 0x81 | 0x83 | 0x85 | 0x87 | 0x89 | 0x8b..=0x8d | 0x8f => true,
+            0x91..=0x9a | 0x9c | 0x9d | 0xa1 | 0xa3 | 0xa5 | 0xa7 | 0xa9 | 0xab | 0xad | 0xaf => true,
+            0xb8..=0xbf | 0xc1..=0xc3 | 0xc7..=0xcb | 0xcf | 0xd1 | 0xd3 => true,
+            0xe5 | 0xe7..=0xea | 0xed | 0xef | 0xf7 | 0xff => true,
+            _ => false,
+        },
+        [] => false,
+    };
+    if !sized {
+        return 0;
+    }
+    if let Some(at) = bytes[..prefixes].iter().position(|b| *b == 0x66) {
+        bytes.remove(at);
+        return -1;
+    }
+    // After those of the segment and of addresses.
+    let at = bytes[..prefixes].iter().take_while(|b| !matches!(b, 0xf0 | 0xf2 | 0xf3)).count();
+    bytes.insert(at, 0x66);
+    1
+}
+
 impl Writer {
-    fn new(long: bool, file: bool, prefixes: Vec<u8>) -> Writer {
-        Writer { long, file, bytes: vec![], fixes: vec![], prefixes, gathers: false, unit: 1 }
+    fn new(long: bool, half: bool, file: bool, prefixes: Vec<u8>) -> Writer {
+        Writer { long, half, file, bytes: vec![], fixes: vec![], prefixes, gathers: false, unit: 1 }
     }
 
     /// Writes a number or an address in `size` bytes; an immediate of an
@@ -701,7 +910,7 @@ impl Writer {
         if let Some(s) = m.seg {
             self.bytes.push(segment_prefix(s));
         }
-        if m.addr32 {
+        if m.addr32 || m.addr16 != self.half && !(m.base == Base::None && m.index.is_none()) {
             self.bytes.push(0x67);
         }
         Ok(())
@@ -725,6 +934,17 @@ impl Writer {
             Op::Mem(m) => m,
             _ => unreachable!("checked by write"),
         };
+        if m.addr16 || self.half && m.base == Base::None && m.index.is_none() {
+            let rm = half_address(m).ok_or("an address of 16 bits that no instruction has")?;
+            let (mode, size) = match m.disp.constant() {
+                _ if m.base == Base::None => (0, 2),
+                Some(0) if rm != 6 => (0, 0),
+                Some(n) if i8::try_from(n).is_ok() => (0x40, 1),
+                _ => (0x80, 2),
+            };
+            self.bytes.push(mode | reg | rm);
+            return if size == 0 { Ok(()) } else { self.value(&m.disp, size, FixKind::Abs(size)) };
+        }
         let sib = |scale: u8, index: u8, base: u8| (scale.trailing_zeros() as u8 * 64) | ((index & 7) << 3) | base & 7;
         let base = match m.base {
             Base::Rip => {
@@ -882,11 +1102,17 @@ impl X86 {
     fn encode(&self, name: &str, suffix: Option<Size>, ops: &[Op], w: &mut Writer) -> Result<Option<Item>> {
         if self.long
             && let Some(p) = PLAIN64.iter().find(|p| p.0 == name)
+            && !(name == "lretq" && !ops.is_empty())
+        {
+            return self.plain(p.1, ops, w);
+        }
+        if !self.long
+            && let Some(p) = PLAIN32.iter().find(|p| p.0 == name)
         {
             return self.plain(p.1, ops, w);
         }
         if let Some(p) = PLAIN.iter().find(|p| p.0 == name) {
-            if !(name == "nop" && !ops.is_empty()) {
+            if !(matches!(name, "nop" | "lret" | "lretw" | "lretl") && !ops.is_empty()) {
                 return self.plain(p.1, ops, w);
             }
             let [op] = ops else { return wrong() };
@@ -992,12 +1218,21 @@ impl X86 {
         }
         if let Some(cc) = name.strip_prefix('j').and_then(condition) {
             let [Op::Label(to)] = ops else { return wrong() };
-            return Ok(Some(Item::Jump { short: vec![0x70 + cc], long: vec![0x0f, 0x80 + cc], to: to.clone() }));
+            return Ok(Some(Item::Jump {
+                short: vec![0x70 + cc],
+                long: vec![0x0f, 0x80 + cc],
+                half: self.half,
+                to: to.clone(),
+            }));
         }
-        let word = if self.long { 8 } else { 4 };
+        let word = self.word();
         match (name, ops) {
             ("jmp", [Op::Label(to)]) => {
-                return Ok(Some(Item::Jump { short: vec![0xeb], long: vec![0xe9], to: to.clone() }));
+                return Ok(Some(Item::Jump { short: vec![0xeb], long: vec![0xe9], half: self.half, to: to.clone() }));
+            }
+            ("call", [Op::Label(to)]) if self.half && suffix.unwrap_or(word) == 2 => {
+                w.bytes.extend([0x66, 0xe8, 0, 0]);
+                w.fixes.push(Fix { at: 2, kind: FixKind::Rel16, value: to.clone() });
             }
             ("call", [Op::Label(to)]) => {
                 w.bytes.push(0xe8);
@@ -1023,10 +1258,44 @@ impl X86 {
                 w.bytes.push(0);
             }
             ("jmp" | "call", [to @ (Op::Reg(_) | Op::Mem(_))]) => {
-                if size_of(suffix.or(Some(word)), &[to])? != word {
+                let s = size_of(suffix.or(Some(word)), &[to])?;
+                if s != word && !(self.half && s > 1) {
                     return wrong();
                 }
-                w.write(code(MAP0, 0xff), if name == "jmp" { 4 } else { 2 }, to, None, &[])?;
+                w.write(Code { w: false, ..wide(MAP0, 0xff, s) }, if name == "jmp" { 4 } else { 2 }, to, None, &[])?;
+            }
+            ("ret" | "retn" | "pushf" | "popf" | "lret", _)
+                if self.half && (ops.is_empty() || name.contains("ret") && matches!(ops, [Op::Imm(_)])) =>
+            {
+                let s = suffix.unwrap_or(word);
+                if s != 2 && s != 4 {
+                    return wrong();
+                }
+                if s == 2 {
+                    w.bytes.push(0x66);
+                }
+                w.bytes.push(match name {
+                    "pushf" => 0x9c,
+                    "popf" => 0x9d,
+                    "lret" => 0xcb,
+                    _ => 0xc3,
+                });
+                if let [Op::Imm(e)] = ops {
+                    *w.bytes.last_mut().expect("one") -= 1;
+                    self.check_immediate(e, 2)?;
+                    w.value(e, 2, FixKind::Abs(2))?;
+                }
+            }
+            ("lret", [Op::Imm(e)]) => {
+                match suffix {
+                    Some(2) => w.bytes.push(0x66),
+                    Some(8) if self.long => w.bytes.push(0x48),
+                    None | Some(4) => {}
+                    _ => return wrong(),
+                }
+                w.bytes.push(0xca);
+                self.check_immediate(e, 2)?;
+                w.value(e, 2, FixKind::Abs(2))?;
             }
             ("ret" | "retn", []) if suffix.is_none_or(|s| s == word) => w.bytes.push(0xc3),
             ("ret" | "retn", [Op::Imm(e)]) if suffix.is_none_or(|s| s == word) => {
@@ -1038,6 +1307,9 @@ impl X86 {
             ("popf", []) if suffix.is_none_or(|s| s == word) => w.bytes.push(0x9d),
             ("push" | "pop", [Op::Reg(Reg { class: Class::Seg, n })]) => {
                 let pop = (name == "pop") as u8;
+                if suffix.unwrap_or(word) == 2 {
+                    w.bytes.push(0x66);
+                }
                 match n {
                     4 | 5 => w.bytes.extend([0x0f, 0xa0 + (n - 4) * 8 + pop]),
                     _ if !self.long && !(*n == 1 && pop == 1) => w.bytes.push(6 + n * 8 + pop),
@@ -1046,21 +1318,24 @@ impl X86 {
             }
             ("push", [Op::Imm(e)]) => {
                 let s = suffix.unwrap_or(word);
-                if s != word {
+                if s != word && s != 2 && !(self.half && s == 4) {
                     return wrong();
                 }
                 self.check_immediate(e, s)?;
+                if s == 2 {
+                    w.bytes.push(0x66);
+                }
                 if self.short_immediate(e, s) {
                     w.bytes.push(0x6a);
                     w.value(e, 1, FixKind::Abs(1))?;
                 } else {
                     w.bytes.push(0x68);
-                    w.value(e, 4, immediate(self.long, 4))?;
+                    w.value(e, s.min(4), immediate(self.long, s.min(4)))?;
                 }
             }
             ("push" | "pop", [op]) => {
                 let s = size_of(suffix.or(if is_mem(op) { Some(word) } else { None }), &[op])?;
-                if s != word && s != 2 {
+                if s != word && s != 2 && !(self.half && s == 4) {
                     return wrong();
                 }
                 let push = name == "push";
@@ -1072,6 +1347,18 @@ impl X86 {
                         w.write(Code { op: op_, ..c }, digit, op, None, &[])?
                     }
                 }
+            }
+            ("enter", [Op::Imm(a), Op::Imm(b)]) if suffix.is_none_or(|s| s == word || s == 2) => {
+                // The same order in both syntaxes, and that of AT&T is
+                // turned round.
+                let (size, depth) = if self.intel { (a, b) } else { (b, a) };
+                if suffix.unwrap_or(word) == 2 {
+                    w.bytes.push(0x66);
+                }
+                w.bytes.push(0xc8);
+                self.check_immediate(size, 2)?;
+                w.value(size, 2, FixKind::Abs(2))?;
+                w.value(byte(depth)?, 1, FixKind::Abs(1))?;
             }
             ("mov", _) => self.mov(suffix, ops, &regs, w)?,
             ("movabs", [Op::Reg(r), Op::Imm(e)]) if r.class == Class::Q && suffix.is_none_or(|s| s == 8) => {
@@ -1105,6 +1392,9 @@ impl X86 {
                         // `90` alone does not clear the high half of rax.
                         if self.long && s == 4 && other == 0 {
                             w.write(sized(MAP0, 0x86, s), 0, a, None, &[])?;
+                        } else if self.half && other == 0 {
+                            // `90` is `nop` there too, that no prefix follows.
+                            w.bytes.extend_from_slice(if s == 4 { &[0x66, 0x90] } else { &[0x90] });
                         } else if s == 8 && other == 0 {
                             w.bytes.push(0x90);
                         } else {
@@ -1245,6 +1535,105 @@ impl X86 {
                 let c = Code { prefix: 0xf3, map: MAP1, op: 0xae, w: s == 8 };
                 w.write(c, digit.expect("one") as u8, &ops[0], None, &[])?;
             }
+            // The registers of the system, and what their selectors name.
+            ("sldt" | "str" | "lldt" | "ltr" | "verr" | "verw" | "smsw" | "lmsw", [op]) => {
+                let (at, digit) = match name {
+                    "smsw" => (0x01, 4),
+                    "lmsw" => (0x01, 6),
+                    _ => {
+                        let digit = ["sldt", "str", "lldt", "ltr", "verr", "verw"].iter().position(|x| *x == name);
+                        (0x00, digit.expect("one") as u8)
+                    }
+                };
+                // Memory is always of 16 bits; the others read as many of a
+                // register, and say it so.
+                let stores = matches!(name, "sldt" | "str" | "smsw");
+                let s = if is_mem(op) { 4 } else { no_bytes(size_of(suffix, &[op])?)? };
+                if is_mem(op) && suffix.is_some_and(|s| s != 2)
+                    || (!stores && s == 8)
+                    || name == "lmsw" && !is_mem(op) && s != 2
+                {
+                    return wrong();
+                }
+                w.write(wide(MAP1, at, if stores { s } else { 4 }), digit, op, None, &[])?;
+            }
+            ("lar" | "lsl", [Op::Reg(r), src]) => {
+                let s = no_bytes(size_of(suffix, &[&ops[0]])?)?;
+                if general(src).is_some_and(|g| g.1 == 1) {
+                    return wrong();
+                }
+                w.write(wide(MAP1, if name == "lar" { 2 } else { 3 }, s), r.n, src, None, &[])?;
+            }
+            ("rdpid", [Op::Reg(r)]) if r.class == if self.long { Class::Q } else { Class::D } => {
+                w.write(Code { prefix: 0xf3, ..code(MAP1, 0xc7) }, 7, &ops[0], None, &[])?;
+            }
+            ("invept" | "invvpid" | "invpcid", [Op::Reg(r), m @ Op::Mem(_)])
+                if r.class == if self.long { Class::Q } else { Class::D } =>
+            {
+                let op = ["invept", "invvpid", "invpcid"].iter().position(|x| *x == name).expect("one") as u8;
+                w.write(Code { prefix: 0x66, ..code(MAP2, 0x80 + op) }, r.n, m, None, &[])?;
+            }
+            ("vmread", [to, Op::Reg(r)]) | ("vmwrite", [Op::Reg(r), to]) => {
+                size_of(Some(word), &[to, &Op::Reg(*r)])?;
+                w.write(code(MAP1, if name == "vmread" { 0x78 } else { 0x79 }), r.n, to, None, &[])?;
+            }
+            ("ud0" | "ud1", [Op::Reg(r), src]) => {
+                let s = no_bytes(size_of(suffix, &[&ops[0], src])?)?;
+                w.write(wide(MAP1, if name == "ud0" { 0xff } else { 0xb9 }, s), r.n, src, None, &[])?;
+            }
+            ("ljmp" | "lcall", [m @ Op::Mem(_)]) => {
+                let c = wide(MAP0, 0xff, no_bytes(suffix.unwrap_or(if self.half { 2 } else { 4 }))?);
+                w.write(c, if name == "ljmp" { 5 } else { 3 }, m, None, &[])?;
+            }
+            // `ljmp $selector, $offset`.
+            ("ljmp" | "lcall", [Op::Imm(to), Op::Imm(selector)]) if !self.long && suffix != Some(1) => {
+                let s = suffix.unwrap_or(if self.half { 2 } else { 4 });
+                if s == 2 {
+                    w.bytes.push(0x66);
+                }
+                w.bytes.push(if name == "ljmp" { 0xea } else { 0x9a });
+                w.value(to, s, FixKind::Abs(s))?;
+                w.value(selector, 2, FixKind::Abs(2))?;
+            }
+            ("rdssp" | "incssp", [Op::Reg(_)]) => {
+                let s = size_of(suffix, &[&ops[0]])?;
+                let (op, digit) = if name == "rdssp" { (0x1e, 1) } else { (0xae, 5) };
+                if s < 4 {
+                    return wrong();
+                }
+                w.write(Code { prefix: 0xf3, ..wide(MAP1, op, s) }, digit, &ops[0], None, &[])?;
+            }
+            ("wrss" | "wruss", [m @ Op::Mem(_), Op::Reg(r)]) => {
+                let s = size_of(suffix, &[&ops[1]])?;
+                if s < 4 {
+                    return wrong();
+                }
+                let (prefix, op) = if name == "wrss" { (0, 0xf6) } else { (0x66, 0xf5) };
+                w.write(Code { prefix, ..wide(MAP2, op, s) }, r.n, m, None, &[])?;
+            }
+            ("movdiri", [m @ Op::Mem(_), Op::Reg(r)]) => {
+                let s = size_of(suffix, &[&ops[1]])?;
+                if s < 4 {
+                    return wrong();
+                }
+                w.write(wide(MAP2, 0xf9, s), r.n, m, None, &[])?;
+            }
+            ("movdir64b" | "enqcmd" | "enqcmds", [Op::Reg(r), m @ Op::Mem(_)]) if gp_size(*r) == Some(word) => {
+                let prefix = [0x66, 0xf2, 0xf3]
+                    [["movdir64b", "enqcmd", "enqcmds"].iter().position(|x| *x == name).expect("one")];
+                w.write(Code { prefix, ..code(MAP2, 0xf8) }, r.n, m, None, &[])?;
+            }
+            ("umwait" | "tpause" | "umonitor", [Op::Reg(r)]) => {
+                let (prefix, want) = match name {
+                    "umwait" => (0xf2, 4),
+                    "tpause" => (0x66, 4),
+                    _ => (0xf3, word),
+                };
+                if gp_size(*r) != Some(want) {
+                    return wrong();
+                }
+                w.write(Code { prefix, ..code(MAP1, 0xae) }, 6, &ops[0], None, &[])?;
+            }
             ("fnstsw" | "fstsw", [] | [Op::Reg(Reg { class: Class::W, n: 0 })]) => {
                 if name == "fstsw" {
                     w.bytes.push(0x9b);
@@ -1375,6 +1764,9 @@ impl X86 {
     /// sign-extended for one of 8.
     fn check_immediate(&self, e: &Expr, s: Size) -> Result<()> {
         match e.constant() {
+            // `$~0x80000000`: the bits of the size are what counts, as with
+            // GNU as.
+            Some(n) if s < 8 && n < 0 && n > -1 << (8 * s) => Ok(()),
             Some(n) if s == 8 && i32::try_from(n).is_err() || !fits(n, s) => {
                 Err(format!("the immediate {n} does not fit the operation"))
             }
@@ -1483,7 +1875,8 @@ impl X86 {
             {
                 w.memory_prefixes(m)?;
                 let store = is_mem(dst) as u8 * 2;
-                self.no_modrm(sized(MAP0, 0xa0 + store, s), 0, Some((&m.disp, 4)), w)
+                let size = if self.half { 2 } else { 4 };
+                self.no_modrm(sized(MAP0, 0xa0 + store, s), 0, Some((&m.disp, size)), w)
             }
             (_, Op::Reg(r)) => w.write(sized(MAP0, 0x88, s), r.n, dst, None, regs),
             (Op::Reg(r), Op::Mem(_)) => w.write(sized(MAP0, 0x8a, s), r.n, src, None, regs),
@@ -1507,18 +1900,129 @@ fn byte(e: &Expr) -> Result<&Expr> {
 /// Whether [`X86::encode`] knows a name as it is, so that its last letter is
 /// no suffix.
 fn known(name: &str, long: bool) -> bool {
-    const NAMES: [&str; 85] = [
-        "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar",
-        "jmp", "call", "ret", "retn", "pushf", "popf", "push", "pop", "mov", "movabs", "lea", "test", "xchg", "xadd",
-        "cmpxchg", "not", "neg", "mul", "div", "idiv", "imul", "inc", "dec", "shld", "shrd", "bt", "bts", "btr", "btc",
-        "bsf", "bsr", "tzcnt", "lzcnt", "popcnt", "adcx", "adox", "bswap", "movbe", "movnti", "crc32", "rdrand",
-        "rdseed", "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", "fnstsw", "fstsw", "fstcw", "fstenv", "fsave", "int",
-        "in", "out", "movzx", "movsx", "movsxd", "xbegin", "xabort", "andn", "bextr", "bzhi", "shlx", "sarx", "shrx",
-        "pdep", "pext", "mulx", "rorx",
+    const NAMES: [&str; 117] = [
+        "add",
+        "or",
+        "adc",
+        "sbb",
+        "and",
+        "sub",
+        "xor",
+        "cmp",
+        "rol",
+        "ror",
+        "rcl",
+        "rcr",
+        "shl",
+        "shr",
+        "sal",
+        "sar",
+        "jmp",
+        "call",
+        "ret",
+        "retn",
+        "pushf",
+        "popf",
+        "push",
+        "pop",
+        "mov",
+        "movabs",
+        "lea",
+        "test",
+        "xchg",
+        "xadd",
+        "cmpxchg",
+        "not",
+        "neg",
+        "mul",
+        "div",
+        "idiv",
+        "imul",
+        "inc",
+        "dec",
+        "shld",
+        "shrd",
+        "bt",
+        "bts",
+        "btr",
+        "btc",
+        "bsf",
+        "bsr",
+        "tzcnt",
+        "lzcnt",
+        "popcnt",
+        "adcx",
+        "adox",
+        "bswap",
+        "movbe",
+        "movnti",
+        "crc32",
+        "rdrand",
+        "rdseed",
+        "rdfsbase",
+        "rdgsbase",
+        "wrfsbase",
+        "wrgsbase",
+        "fnstsw",
+        "fstsw",
+        "fstcw",
+        "fstenv",
+        "fsave",
+        "int",
+        "in",
+        "out",
+        "movzx",
+        "movsx",
+        "movsxd",
+        "xbegin",
+        "xabort",
+        "andn",
+        "bextr",
+        "bzhi",
+        "shlx",
+        "sarx",
+        "shrx",
+        "pdep",
+        "pext",
+        "mulx",
+        "rorx",
+        "sldt",
+        "str",
+        "lldt",
+        "ltr",
+        "verr",
+        "verw",
+        "smsw",
+        "lmsw",
+        "lar",
+        "lsl",
+        "rdpid",
+        "invept",
+        "invvpid",
+        "invpcid",
+        "vmread",
+        "vmwrite",
+        "ud0",
+        "ud1",
+        "ljmp",
+        "lcall",
+        "rdssp",
+        "incssp",
+        "enter",
+        "wrss",
+        "wruss",
+        "movdiri",
+        "movdir64b",
+        "enqcmd",
+        "enqcmds",
+        "umwait",
+        "tpause",
+        "umonitor",
     ];
     NAMES.contains(&name)
         || ["jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz", "blsr", "blsmsk", "blsi"].contains(&name)
         || PLAIN.iter().any(|p| p.0 == name)
+        || !long && PLAIN32.iter().any(|p| p.0 == name)
         || long && PLAIN64.iter().any(|p| p.0 == name)
         || MEMORY.iter().any(|p| p.0 == name)
         || STACK.iter().any(|p| p.0 == name)
@@ -1544,7 +2048,11 @@ impl X86 {
         let Some((base, size)) = word.split_at_checked(4).filter(|w| w.1.len() == 1 && operands.len() == 2) else {
             return false;
         };
-        let (from, to) = if self.long { ("(%rsi)", "(%rdi)") } else { ("(%esi)", "(%edi)") };
+        let (from, to) = match (self.long, self.half) {
+            (true, _) => ("(%rsi)", "(%rdi)"),
+            (_, true) => ("(%si)", "(%di)"),
+            _ => ("(%esi)", "(%edi)"),
+        };
         let value = match size {
             "b" => "%al",
             "w" => "%ax",
@@ -1601,6 +2109,10 @@ impl X86 {
                 return Ok(("mov".into(), Some(8)));
             }
         }
+        // The shadow stack: the size is part of the name, one with its `d`.
+        if let Some(base @ ("rdssp" | "incssp" | "wrss" | "wruss")) = word.strip_suffix(['d', 'q']) {
+            return Ok((base.into(), cut(1).1));
+        }
         if known(word, self.long) {
             return Ok((word.into(), None));
         }
@@ -1650,7 +2162,7 @@ impl Syntax for X86 {
                 "lock" => 0xf0,
                 "rep" | "repe" | "repz" => 0xf3,
                 "repne" | "repnz" => 0xf2,
-                "data16" => 0x66,
+                "data16" if !self.half => 0x66,
                 "xacquire" => 0xf2,
                 "xrelease" => 0xf3,
                 "notrack" => 0x3e,
@@ -1676,14 +2188,21 @@ impl Syntax for X86 {
         }
     }
 
+    fn is_register(&self, text: &str) -> bool {
+        text.strip_prefix('%').is_some_and(|name| self.register(name).is_some() || evex::is_register(name))
+    }
+
     fn comment(&self, rest: &str, _start: bool) -> bool {
         rest.starts_with('#') || rest.starts_with("//")
     }
 
     fn directive(&mut self, word: &str, args: &str, src: &mut Source) -> Result<bool> {
         match word {
-            ".code64" if self.long && args.is_empty() => {}
-            ".code32" if !self.long && args.is_empty() => {}
+            ".code64" if self.has64 && args.is_empty() => (self.long, self.half) = (true, false),
+            ".code32" if args.is_empty() => (self.long, self.half) = (false, false),
+            ".code16" | ".code16gcc" if args.is_empty() => {
+                (self.long, self.half, self.words) = (false, true, word == ".code16gcc");
+            }
             // Which processors have the instructions: all are read.
             ".arch" => {}
             ".att_syntax" if matches!(args, "" | "prefix") => self.intel = false,
@@ -1809,6 +2328,8 @@ impl X86 {
             texts.clear();
         }
         let (name, suffix) = self.name(word, texts.len())?;
+        // `*` before the place that holds a far address.
+        let far = matches!(name.as_str(), "ljmp" | "lcall");
         let jumps = name == "jmp"
             || name == "call"
             || name == "xbegin"
@@ -1827,11 +2348,24 @@ impl X86 {
                 });
                 continue;
             }
+            // The port, as an address: `inl (%dx), %eax`.
+            let port = !self.intel && matches!(name.as_str(), "in" | "out") && *t == "(%dx)";
+            let t = if port { &"%dx" } else { t };
+            let t = if far { t.strip_prefix('*').unwrap_or(t).trim_start() } else { t };
             ops.push(match self.operand(t, src)? {
                 // Intel: a symbol alone is where a jump goes, or memory.
                 Op::Label(e) if !jumps => {
                     let base = if self.long { Base::Rip } else { Base::None };
-                    Op::Mem(Mem { seg: None, base, index: None, lanes: None, disp: e, size: None, addr32: false })
+                    Op::Mem(Mem {
+                        seg: None,
+                        base,
+                        index: None,
+                        lanes: None,
+                        disp: e,
+                        size: None,
+                        addr32: false,
+                        addr16: false,
+                    })
                 }
                 Op::Imm(e) if jumps => Op::Label(e),
                 op => op,
@@ -1877,17 +2411,27 @@ impl X86 {
         if (first.contains(&0xf0) || prefixes.contains(&0xf0)) && !locks {
             return Err("lock before an instruction that writes no memory".into());
         }
-        let mut w = Writer::new(self.long, self.file, prefixes);
+        let mut w = Writer::new(self.long, self.half, self.file, prefixes);
         let item = self.encode(&name, suffix, &ops, &mut w)?;
+        if self.half
+            && word == name
+            && (matches!(&name[..], "sgdt" | "sidt" | "lgdt" | "lidt")
+                || !self.words && matches!(&name[..], "lret" | "leave" | "pusha" | "popa")
+                || name == "iret")
+        {
+            // The size of the code itself.
+            w.bytes.insert(0, 0x66);
+            w.fixes.iter_mut().for_each(|f| f.at += 1);
+        }
         // An instruction whose bytes are written one by one: its prefixes
         // before them.
         let mut all = first;
         all.append(&mut w.prefixes);
         match item {
-            Some(Item::Jump { mut short, mut long, to }) => {
+            Some(Item::Jump { mut short, mut long, half, to }) => {
                 short.splice(0..0, all.iter().copied());
                 long.splice(0..0, all);
-                src.items.push(Item::Jump { short, long, to });
+                src.items.push(Item::Jump { short, long, half, to });
             }
             Some(item) => src.items.push(item),
             None => {
@@ -1896,6 +2440,10 @@ impl X86 {
                 }
                 all.append(&mut w.bytes);
                 self.relaxed(&name, &all, &mut w.fixes);
+                if self.half {
+                    let moved = to16(&mut all);
+                    w.fixes.iter_mut().for_each(|f| f.at = f.at.wrapping_add_signed(moved as isize));
+                }
                 src.bytes(all, w.fixes)
             }
         }

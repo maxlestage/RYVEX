@@ -351,7 +351,6 @@ fn queries_and_refusals() {
         (&["-std=c2y", "a.c"], "-std=c2y"),
         (&["-S", "a.c", "a.c", "-o", "both.s"], "-S"),
         (&["-frobnicate", "a.c"], "-frobnicate"),
-        (&["--target=x86_64", "-funsigned-char", "a.c"], "-funsigned-char"),
         (&["--target=x86_64-pc-cygwin", "a.c"], "Cygwin"),
         (&["--mingw", "/nowhere", "a.c"], "--mingw: the root of MinGW-w64 is for the targets of Windows"),
         (&["-x", "c++", "a.c"], "-x c++"),

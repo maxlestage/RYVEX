@@ -447,11 +447,18 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let _zeros = ryvex_codegen::zero_regs::scoped(line.zero_regs);
     let _protection = ryvex_codegen::branch_protection::scoped(line.protection);
     let _tables = ryvex_codegen::switches::scoped(line.jump_tables);
+    let _unwinding = ryvex_codegen::unwind::scoped(line.unwinds());
+    let _barriers = ryvex_codegen::speculation::scoped(line.speculation);
+    // The stack of x86-64 aligned to 8 only (-mpreferred-stack-boundary=3).
+    let _stack = ryvex_codegen::overalign::scoped(line.stack_align);
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
     // What the build optimizes for, in the build attributes of ARMv7: on
     // Linux, as clang writes it, not for Android.
     let _goal = ryvex_codegen::opt_goal::scoped((!target.is_android()).then_some(line.opt_goal));
+    if line.stage == Stage::Assembly {
+        ryvex_codegen::listing::keep_strings();
+    }
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];
@@ -535,6 +542,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                 hide_by_assembly(&mut compiled, target);
                 let position = ryvex_codegen::pic::Position {
                     tls: line.tls,
+                    whole: line.kernel,
                     ..ryvex_codegen::pic::Position::new(
                         unit_model(model, target, &line, with_libc),
                         compiled.hidden(line.hidden_by_default),
@@ -558,6 +566,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
             let with_libc = system_link || part.is_some() || !ryvex_c::is_freestanding(&compiled.module);
             let position = ryvex_codegen::pic::Position {
                 tls: line.tls,
+                whole: line.kernel,
                 ..ryvex_codegen::pic::Position::new(
                     unit_model(model, target, &line, with_libc),
                     compiled.hidden(line.hidden_by_default),
@@ -1216,8 +1225,12 @@ fn optimize(
             | (opts.builtins as u8) << 1
             | (opts.strict_aliasing as u8) << 2
             | (opts.wrapv as u8) << 3
-            | (opts.vectorize as u8) << 4,
+            | (opts.no_inline as u8) << 5
+            | (opts.vectorize as u8) << 4
+            | (opts.small as u8) << 6,
     ];
+    let guard = format!("{:?}", opts.stack_guard);
+    let level = [&level[..], guard.as_bytes()].concat();
     if let Some(key) = key
         && let Some(bytes) = incremental.kept(OPTIMIZED, &[key, &level])
         && let Some(optimized) = decode_unit(&bytes)

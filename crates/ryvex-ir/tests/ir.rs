@@ -142,6 +142,22 @@ fn swift_convention_and_sections() {
     }
 }
 
+/// The convention of i686 whose first words are in registers, of 1 to 3.
+#[test]
+fn conventions_of_i686() {
+    for n in 1..=3 {
+        let text = format!(
+            "regparm{n} fn @f(i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  ret v0\n}}\n\nexport fn @main() -> i32 \
+             {{\nb0:\n  v0:i32 = iconst 4\n  v1:i32 = regparm{n}call @f(v0)\n  v2:ptr = addr @f\n  \
+             v3:i32 = regparm{n}call_ind v2(v1)\n  ret v3\n}}\n"
+        );
+        let m = parse::module(&text).unwrap();
+        verify::module(&m).unwrap();
+        assert_eq!((m.functions[0].conv, m.to_string().trim_end()), (Conv::Regparm(n), text.trim_end()));
+        assert_eq!(interp::run(&m, "main", &[], 100).unwrap().code, 4);
+    }
+}
+
 /// The two C conventions of x86-64: the text keeps the one of each function
 /// and of each call, the interpreter gives the same answer whatever they
 /// are, and the verifier wants a call to say that of the function.

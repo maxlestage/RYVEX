@@ -24,7 +24,7 @@ const POOL: Pool<'static> = Pool {
 fn target(symbols: bool) -> Target<'static> {
     // The place of a slot of the frame may be too far for the instruction:
     // its address goes to a register.
-    Target { machine: Machine::Aarch64, pool: POOL, reserved: &[FP], frame: false, symbols }
+    Target { machine: Machine::Aarch64, pool: POOL, reserved: &[FP], frame: false, symbols, by_name: false }
 }
 
 /// Refuses the inline assembly of `f` that cannot be encoded; `symbols`: its

@@ -22,7 +22,6 @@
 use crate::Error;
 use crate::abi::{self, Abi};
 use crate::llvm::{Arg, Const, InlineAsm, Operand, Ty, Typed};
-use crate::memory::Access;
 use crate::translate::{Fx, err};
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{self, Clobber};
@@ -264,7 +263,7 @@ impl Fx<'_, '_> {
             && asm.labels == 0
             && (machine.is_none() || !(0..operands.outputs_in_memory.len()).any(reads))
         {
-            return self.asm_barrier(ret, &operands, args);
+            return self.asm_barrier(ret, asm, &operands, args);
         }
         if self.cx.abi == Abi::WinA64
             && *ret == Ty::Void
@@ -730,8 +729,10 @@ impl Fx<'_, '_> {
         Ok((self.load(half, slot, 0), self.load(half, slot, half.bytes().into())))
     }
 
-    /// A statement that does nothing: its outputs.
-    fn asm_barrier(&mut self, ret: &Ty, o: &Operands, args: &[Arg]) -> Result<Vec<Value>, Error> {
+    /// A statement that does nothing: its outputs, and an empty one of the IR
+    /// that has its effects and reads the addresses it is given, so that the
+    /// optimizer knows no more of what is there.
+    fn asm_barrier(&mut self, ret: &Ty, asm: &InlineAsm, o: &Operands, args: &[Arg]) -> Result<Vec<Value>, Error> {
         let parts = self.asm_results(ret, o)?;
         // The values of the inputs, before any output is written.
         let mut given = vec![];
@@ -774,8 +775,24 @@ impl Fx<'_, '_> {
                 None => out.extend(self.constant(ty, &Const::Undef)?),
             }
         }
-        if o.memory {
-            self.access(Access::Barrier, vec![], None);
+        if o.memory || asm.volatile {
+            let mut operands = vec![];
+            for a in args.iter().filter(|_| o.memory) {
+                if *self.lay().resolve(&a.ty)? == Ty::Ptr {
+                    let value = self.arg1(a)?;
+                    operands.push(AsmOperand::In { value, place: AsmPlace::Class(AsmClass::Int) });
+                }
+            }
+            let empty = Asm {
+                template: String::new(),
+                intel: false,
+                volatile: true,
+                memory: o.memory,
+                anywhere: false,
+                operands,
+                clobbers: vec![],
+            };
+            self.push(Inst::Asm(Box::new(empty)), None);
         }
         Ok(out)
     }

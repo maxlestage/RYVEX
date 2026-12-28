@@ -372,9 +372,7 @@ fn object(arch: Arch, module: &Module) -> Result<Object> {
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
     let pic = ryvex_codegen::pic::current().model.is_relocatable();
     let got = ryvex_codegen::pic::through_got_of(module);
-    let (functions, unwind): (Vec<_>, Vec<_>) = module
-        .functions
-        .iter()
+    let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, arch)
         .map(|f| reuse.unwinding(f, || compile(f, &known, 0, arch.byte_order(), pic, &got)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()

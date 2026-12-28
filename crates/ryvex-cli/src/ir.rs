@@ -1027,6 +1027,8 @@ fn build_by_ryvex(
     let mut frame_pointer = frame_option.unwrap_or(false);
     // The bytes below rsp, unless LLVM IR says a function leaves them.
     let mut red_zone = true;
+    // The stack of x86-64 aligned to 16 at a call, or to 8, as LLVM IR says.
+    let mut stack_align = 16;
     // Each page of the large frames touched, as LLVM IR says.
     let mut stack_probes = false;
     // The registers made 0 before a return, as LLVM IR says.
@@ -1076,6 +1078,7 @@ fn build_by_ryvex(
             frame_pointer = imported.frame_pointer;
         }
         red_zone = imported.red_zone;
+        stack_align = imported.stack_align;
         stack_probes = imported.stack_probes;
         zero_regs = imported.zero_regs;
         (protection, jump_tables) = (imported.protection, imported.jump_tables);
@@ -1118,6 +1121,7 @@ fn build_by_ryvex(
     };
     let _position = crate::cc::Positioned::new(crate::cc::for_the_system(position, target));
     let _zone = ryvex_codegen::red_zone::scoped(red_zone);
+    let _stack = ryvex_codegen::overalign::scoped(stack_align);
     let _probes = ryvex_codegen::stack_probes::scoped(stack_probes);
     let _zeros = ryvex_codegen::zero_regs::scoped(zero_regs);
     let _protection = crate::cc::protected(protection, &m);

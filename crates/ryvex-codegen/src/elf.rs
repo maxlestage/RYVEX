@@ -270,7 +270,7 @@ fn toc_base(arch: Arch, d: &Data, r: &ryvex_ir::Reloc) -> bool {
 
 /// The index of `.tdata` in an object that has thread-local variables: after
 /// the sections every object has.
-const TDATA: u16 = 10;
+const TDATA: u16 = 7;
 
 fn machine(arch: Arch) -> Result<(u16, u32)> {
     match arch {
@@ -819,9 +819,9 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
 }
 
 /// The sections every object has, the null one included: what comes after
-/// (`.tdata` and its relocations, `.bss`, the sections objects name) is
+/// (`.tdata`, `.bss`, the sections objects name, the relocations) is
 /// there only when the object needs it.
-const FIXED_SECTIONS: u16 = 10;
+const FIXED_SECTIONS: u16 = 7;
 
 /// The most bytes a section of an object file holds.
 const MAX_OBJECT: usize = 1 << 31;
@@ -1023,6 +1023,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// the code of such a function by a local symbol: it is about the code of
 /// this object, whichever the linker chooses.
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
+    if crate::apart::is_in(obj) {
+        let (rest, parts) = crate::apart::taken(obj);
+        return crate::apart::join(&write_object_with(&rest, thread_locals)?, &parts);
+    }
     // What the code protects itself from, said once for the object.
     if let Some(note) = crate::branch_protection::note(obj.arch).filter(|n| obj.data.iter().all(|d| d.name != n.name)) {
         let mut noted = obj.clone();
@@ -1133,7 +1137,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let has_bss = obj.data.iter().any(|d| in_bss(d) && !keeps(d));
     let has_tbss = obj.data.iter().any(in_tbss);
     debug_assert_eq!(TDATA, FIXED_SECTIONS);
-    let bss_shndx = FIXED_SECTIONS + if has_tls { 2 } else { 0 };
+    let bss_shndx = FIXED_SECTIONS + has_tls as u16;
     let tbss_shndx = bss_shndx + has_bss as u16;
     let first_group = tbss_shndx + has_tbss as u16;
     let first_named = first_group + groups.len() as u16;
@@ -1623,9 +1627,6 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     symtab.entsize = sym_size(w);
     sections.push(symtab);
     sections.push(Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes.clone(), 1));
-    for (name, target, bytes) in [(".text", 1, rela_text), (".rodata", 2, rela_ro), (".data", 3, rela_data)] {
-        sections.push(reloc_section(arch, name, target, bytes));
-    }
     // No executable stack.
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
     debug_assert_eq!(sections.len() + 1, FIXED_SECTIONS as usize);
@@ -1634,7 +1635,6 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             obj.data.iter().filter(|d| is_tls(&d.name) && !in_tbss(d)).map(|d| d.align).max().unwrap_or(1).max(1)
                 as u64;
         sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
-        sections.push(reloc_section(arch, ".tdata", TDATA as u32, rela_tdata));
     }
     if has_bss {
         let align = obj.data.iter().filter(|d| in_bss(d)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
@@ -1648,14 +1648,17 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         tbss.nobits = tbss_len;
         sections.push(tbss);
     }
-    // The named sections, then the relocations of those that have some,
-    // their groups before them.
-    let relas: Vec<(String, u32, Vec<u8>, Option<usize>)> = named
+    // The named sections, then the relocations of the sections that have
+    // some, their groups before them. (A section of relocations without any
+    // is not what the tools of the Linux kernel expect.)
+    let own = named
         .iter_mut()
         .enumerate()
-        .filter(|(_, s)| !s.rela.is_empty())
-        .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela), s.group))
-        .collect();
+        .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela), s.group));
+    let fixed =
+        [(".text", 1, rela_text), (".rodata", 2, rela_ro), (".data", 3, rela_data), (".tdata", TDATA, rela_tdata)];
+    let fixed = fixed.into_iter().map(|(name, at, rela)| (name.to_string(), at as u32, rela, None));
+    let relas: Vec<(String, u32, Vec<u8>, Option<usize>)> = fixed.chain(own).filter(|r| !r.2.is_empty()).collect();
     let mut members: Vec<Vec<u32>> = vec![vec![GRP_COMDAT]; groups.len()];
     let first_rela = first_named as u32 + named.len() as u32;
     let own = named.iter().enumerate().map(|(k, s)| (s.group, first_named as u32 + k as u32));
@@ -2056,6 +2059,7 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::WasmResultGlobal => {
             return Err(Error(format!("relocation {kind:?} is written by the WebAssembly backend only")));
         }
+        RelocKind::Apart => return Err(Error("inline assembly that writes in other sections".into())),
         // Relative to the start of an image: the linker of Windows
         // executables places it itself.
         RelocKind::ImageRel32 => {

@@ -5,7 +5,7 @@ use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
 use crate::constraints;
 use crate::riscv::names;
 use crate::template::{Operand, expand};
-use crate::{Code, Machine, assemble_with};
+use crate::{Code, Machine, apart, assemble_with};
 use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
 
 /// What a backend says of itself.
@@ -20,6 +20,9 @@ pub struct Target<'a> {
     pub frame: bool,
     /// The text may name symbols (an object of ELF).
     pub symbols: bool,
+    /// Memory at a symbol is written with its name, where the code reaches
+    /// it so ([`ryvex_codegen::pic::Position::by_name`]), without a register.
+    pub by_name: bool,
 }
 
 /// An operand as the text will have it.
@@ -128,11 +131,6 @@ pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, St
     if !target.symbols && !code.relocs.is_empty() {
         return Err("a symbol named in inline assembly is not supported there".into());
     }
-    if let Some((label, _)) = code.labels.first() {
-        return Err(format!(
-            "the label {label} in inline assembly inside a function is not supported (`.L{label}` or `1:` are)"
-        ));
-    }
     Ok(out)
 }
 
@@ -146,10 +144,22 @@ pub(crate) fn read(target: &Target, f: &Function, asm: &Asm) -> Result<Statement
         }
         _ => None,
     };
+    let position = ryvex_codegen::pic::current();
+    let at_symbol = |i: usize| match &asm.operands[i] {
+        AsmOperand::Mem { addr, offset } if target.by_name => match constant(f, *addr)? {
+            (n, Some(name)) if position.by_name(&name) => {
+                let offset = n + i64::from(*offset);
+                i32::try_from(offset).is_ok().then_some(Operand::Symbol { name, offset })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let needs = |i: usize| in_frame(i).is_none() && at_symbol(i).is_none();
     // A stack pointer that is read and written says only that the statement
     // calls something: it is not one of the operands to move.
     let sp = stack(machine);
-    let Assigned { regs, clobbers } = assign(machine, asm, &ty, &|i| in_frame(i).is_none(), &target.pool)?;
+    let Assigned { regs, clobbers } = assign(machine, asm, &ty, &needs, &target.pool)?;
     let empty = asm.is_empty();
     let mut out = Statement {
         machine,
@@ -251,9 +261,10 @@ pub(crate) fn read(target: &Target, f: &Function, asm: &Asm) -> Result<Statement
                     Place::Known(operand(r, ty(*value)))
                 }
             }
-            AsmOperand::Mem { addr, offset } => match in_frame(i) {
-                Some((slot, offset)) => Place::Slot(slot, offset),
-                None => {
+            AsmOperand::Mem { addr, offset } => match (in_frame(i), at_symbol(i)) {
+                (Some((slot, offset)), _) => Place::Slot(slot, offset),
+                (None, Some(symbol)) => Place::Known(symbol),
+                (None, None) => {
                     let Reg::Int(base) = reg()? else { return Err("an address in a vector register".into()) };
                     out.inputs.push((*addr, Reg::Int(base)));
                     Place::Known(Operand::Mem { base, offset: i64::from(*offset) })
@@ -319,9 +330,17 @@ impl Statement {
     pub fn encode(&self, base: u32, slot: &dyn Fn(Value) -> (u8, i64)) -> Result<Code, String> {
         let operands = self.operands(slot);
         let text = expand(self.machine, self.intel, &self.template, &operands)?;
-        let known =
-            |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
+        let named = |o: &Operand| match o {
+            Operand::Const { symbol, .. } => symbol.clone(),
+            Operand::Symbol { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let known = operands.iter().filter_map(named).collect();
         let mut code = assemble_with(self.machine, self.intel, &text, base, &known)?;
+        // A symbol of the object, where the statement has it.
+        if !code.labels.is_empty() {
+            code = apart::inside(self.machine, self.intel, &text, base, &known)?;
+        }
         // Where what follows is written with instructions of 32 bits, at
         // their places: a short one that does nothing after those of 16.
         if self.machine.is_riscv() && code.bytes.len() % 4 == 2 && !ryvex_codegen::cpu::compressed() {

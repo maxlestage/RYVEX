@@ -563,16 +563,41 @@ impl Object {
     /// other one uses. A section that both have goes on with the bytes of
     /// the other.
     pub fn join(&mut self, other: Object) -> Result<(), String> {
+        let mut known = self.names();
+        self.join_with(other, &mut known, None)
+    }
+
+    /// The symbols by their names.
+    pub(crate) fn names(&self) -> HashMap<String, usize> {
+        let named = self.symbols.iter().enumerate().filter(|(_, s)| !s.name.is_empty() && s.kind != KIND_FILE);
+        named.map(|(i, s)| (s.name.clone(), i)).collect()
+    }
+
+    /// [`Object::join`], `known` the names of the symbols so far. The bytes
+    /// of the first section of the other may be in a section of this one
+    /// already: `inside` says which one, where that section would start
+    /// there, and how many of its first bytes are others.
+    pub(crate) fn join_with(
+        &mut self,
+        other: Object,
+        known: &mut HashMap<String, usize>,
+        inside: Option<(usize, u64, u32)>,
+    ) -> Result<(), String> {
         let groups = self.groups.len();
         // Where each section of the other goes: its number, and from where.
         let mut homes: Vec<(usize, u64)> = vec![];
         let mut next = self.sections.len();
-        for s in &other.sections {
+        for (i, s) in other.sections.iter().enumerate() {
+            if let Some((home, from, _)) = inside.filter(|_| i == 0) {
+                homes.push((home, from));
+                continue;
+            }
             let alone = |o: &Section| o.group.is_none() && o.follows.is_none();
             let same = |o: &Section| {
                 (&o.name, o.kind, o.flags, o.entry) == (&s.name, s.kind, s.flags, s.entry) && alone(o) && alone(s)
             };
-            let place = self.sections.iter().position(same).filter(|i| !homes.iter().any(|h| h.0 == *i));
+            let own = &homes[usize::from(inside.is_some())..];
+            let place = self.sections.iter().position(same).filter(|i| !own.iter().any(|h| h.0 == *i));
             homes.push(match place {
                 // Zeros between two entries of `.eh_frame` would end it: they
                 // follow each other, on 4 bytes.
@@ -581,12 +606,6 @@ impl Object {
                 None => (next, 0),
             });
             next += usize::from(place.is_none());
-        }
-        let mut known: HashMap<String, usize> = HashMap::new();
-        for (i, s) in self.symbols.iter().enumerate() {
-            if !s.name.is_empty() && s.kind != KIND_FILE {
-                known.insert(s.name.clone(), i);
-            }
         }
         let mut place = vec![];
         // The symbols of sections, and how far theirs is now from its start.
@@ -604,7 +623,10 @@ impl Object {
                     s.value += from;
                 }
             }
+            // The labels of a statement are for it alone.
+            let own = inside.is_some() && s.name.starts_with(".L") && matches!(s.place, Place::Section(_));
             let special = s.name.is_empty() || s.kind == KIND_FILE || s.name.starts_with('$') || s.name == PLACE;
+            let special = special || own;
             let same = known.get(&s.name).copied().filter(|_| !special);
             if s.kind == KIND_SECTION
                 && let Some(i) = self.symbols.iter().position(|o| o.kind == KIND_SECTION && o.place == s.place)
@@ -614,6 +636,9 @@ impl Object {
             }
             let Some(i) = same else {
                 place.push(self.symbols.len());
+                if !special {
+                    known.insert(s.name.clone(), self.symbols.len());
+                }
                 self.symbols.push(s);
                 continue;
             };
@@ -644,7 +669,7 @@ impl Object {
                 _ => return Err(format!("the symbol {} is defined twice", s.name)),
             }
         }
-        for (mut s, (home, from)) in other.sections.into_iter().zip(homes.iter().copied()) {
+        for (n, (mut s, (home, from))) in other.sections.into_iter().zip(homes.iter().copied()).enumerate() {
             for r in &mut s.relocs {
                 let Some(i) = r.symbol else { continue };
                 r.symbol = Some(place[i]);
@@ -669,6 +694,14 @@ impl Object {
                 continue;
             }
             let own = &mut self.sections[home];
+            if let Some((_, from, before)) = inside.filter(|_| n == 0) {
+                let (at, before) = (from as usize, before as usize);
+                let len = s.bytes.len();
+                let there = own.bytes.get_mut(at + before..at + len).ok_or("code out of its function")?;
+                there.copy_from_slice(&s.bytes[before..]);
+                own.relocs.extend(s.relocs.into_iter().map(|r| Reloc { offset: r.offset + from, ..r }));
+                continue;
+            }
             if own.kind != NOBITS {
                 let pad = (from - own.size) as usize;
                 let code = own.flags & EXEC != 0;

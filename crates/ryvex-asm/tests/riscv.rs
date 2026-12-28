@@ -731,7 +731,7 @@ fn mistakes() {
         (".insn 2, 0x13", "0x13"),
         (".insn r 0x33, 8, 0, a0, a1, a2", "8"),
         (".dtprelword t", ".dtprelword"),
-        (".word x - y - z", "x - y - z"),
+        (".word x - y - z", "addresses that are not in one section"),
         (".skip 1f - 0f\n0: call x\n1:", "may change"),
         (".half x", "x"),
     ] {

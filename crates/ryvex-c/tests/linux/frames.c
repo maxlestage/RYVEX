@@ -25,7 +25,7 @@ N void *calls(int n) {
     sink = room[n];
     return __builtin_return_address(0);
 }
-#if defined __x86_64__ || defined __aarch64__ || defined __s390x__
+#if defined __aarch64__
 /* Refused there by RYVEX in a function with variable arguments. */
 N void *variadic(int n, int a, double b, int c) {
 #else
@@ -78,13 +78,13 @@ int main(void) {
     printf(" %d\n", d[0] != many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
     /* It is in the function that calls. */
     char *here = (char *)one_place;
-    char *from = a[0];
+    char *from = a[0], *varied = c[0];
     printf("frames %d %d", nested(__builtin_frame_address(0)), frame() == frame());
 #if defined __powerpc64__ && _CALL_ELF != 2
     /* The name of a function is its descriptor. */
     here = *(char **)here;
 #endif
-    printf(" %d\n", from > here && from < here + 4096);
+    printf(" %d\n", from > here && from < here + 4096 && varied > here && varied < here + 4096);
     return 0;
 }
 #endif

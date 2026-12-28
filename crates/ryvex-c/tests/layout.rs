@@ -852,13 +852,6 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
         (linux && !ilp32, &FAST32[..], "the same, for the 32-bit ones of glibc"),
         (linux, &["defined(unix)", "defined(linux)"][..], "macros of clang, not of GCC's C17"),
         (linux && little, &["defined(__LITTLE_ENDIAN__)"][..], "a macro of clang, not of GCC"),
-        // Not meant: what the Linux targets answered before the other
-        // systems came, kept as it was.
-        (
-            linux && target.arch == Arch::Aarch64,
-            &["sizeof(struct r33)", "_Alignof(struct r33)", "sizeof(struct r34)", "_Alignof(struct r34)"][..],
-            "known fault: on AArch64 a bit-field without a name aligns its structure",
-        ),
     ];
     lists.iter().find(|(applies, probes, _)| *applies && probes.contains(&probe)).map(|l| l.2)
 }

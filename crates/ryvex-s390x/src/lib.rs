@@ -284,9 +284,7 @@ impl Backend for S390x {
         let signatures = signatures(module);
         let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "s390x-linux");
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
+        let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::S390x)
             .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()

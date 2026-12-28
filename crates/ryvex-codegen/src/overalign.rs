@@ -19,6 +19,47 @@
 //! register but the scratch register of the assembler (where the target
 //! keeps one): the instruction stays one a register allocator can compute
 //! again in place of a spill.
+//!
+//! The kernels keep the stack of x86-64 aligned to 8 bytes only
+//! (`-mpreferred-stack-boundary=3` of GCC, `-mstack-alignment=8` of clang),
+//! in code without the registers of SSE: a slot aligned to 16 has its
+//! address rounded there too ([`stack`]). It is per thread, as the red zone
+//! ([`crate::red_zone`]) is; [`key`] is part of the key of the code kept by
+//! an incremental build ([`crate::reuse`]): nothing for 16.
+
+use std::cell::Cell;
+
+thread_local! {
+    static STACK: Cell<u32> = const { Cell::new(16) };
+}
+
+/// The alignment of the stack of x86-64 at a call: 16, or 8 within
+/// [`scoped`].
+pub fn stack() -> u32 {
+    STACK.with(Cell::get)
+}
+
+/// The stack aligned to `bytes`, 8 or 16, for the code compiled on this
+/// thread until the value returned is dropped.
+#[must_use]
+pub fn scoped(bytes: u32) -> Scope {
+    debug_assert!(matches!(bytes, 8 | 16));
+    Scope(STACK.with(|c| c.replace(bytes)))
+}
+
+/// What [`scoped`] gives: the setting to restore.
+pub struct Scope(u32);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        STACK.with(|c| c.set(self.0));
+    }
+}
+
+/// Bytes for the keys of the code kept: none for a stack aligned to 16.
+pub fn key() -> Vec<u8> {
+    if stack() == 16 { vec![] } else { vec![stack() as u8] }
+}
 
 /// Where a slot of `size` bytes aligned to `align` goes, in a frame whose
 /// base is aligned to `guaranteed` bytes (a power of two).

@@ -66,7 +66,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    and build read it)
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
   -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -imacros FILE, -nostdinc,
-  -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS, -dM (with -E: the macros defined)
+  -D NAME[=VALUE], -U NAME, -P, -C, -Wp,OPTIONS, -dM (with -E: the macros defined)
   -M, -MM, -MD, -MMD, -MF FILE, -MT TARGET, -MQ TARGET, -MP
                    the rules of make (-MG is refused)
   -std=c89|c90|c99|c11|c17|c18|c23|c2x|gnu89...gnu23, -ansi
@@ -76,7 +76,10 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    fixed type, int f() a prototype, no definitions of the old style
   -trigraphs, -fno-trigraphs   ??= for # and the like; else the editions of ISO
                    before C23 have them (-std=c17), as with clang
-  -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Os, -Oz, -Ofast   its -O2
+  -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Ofast   its -O2;   -Os, -Oz   its -O2 for
+                   code that is small: a function called from several places is inlined
+                   only where that takes no more, no loop is unrolled nor its test copied,
+                   no space is left before a function or a loop on i686
                    (-Ofast without fast math: the results are those of -O2)
   -g, -g1...-g3, -ggdb, -gdwarf-N...
                    DWARF in the objects on x86-64 Linux: the lines of the statements,
@@ -124,6 +127,14 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -mbranch-protection=standard|none, or bti, pac-ret[+leaf] and gcs joined by +   AArch64, on
                    Linux and FreeBSD: these places start with bti (bti), and the address a
                    function returns to is signed in memory, with the key A (pac-ret)
+  -mindirect-branch=thunk|thunk-inline|thunk-extern|keep, -mfunction-return=...   x86-64 and
+                   i686: a call by a register, a return, by a small function that the
+                   processor does not guess the end of (Spectre), of each object, in place,
+                   or of the program (__x86_indirect_thunk_rax..., __x86_return_thunk);
+                   -mindirect-branch-cs-prefix, -mindirect-branch-register
+  -mharden-sls=all|return|indirect-jmp|none   x86-64 and i686: int3 after them
+  -mstack-protector-guard=, -mstack-protector-guard-reg=, -offset=, -symbol=   x86, AArch64
+                   and RISC-V: where the value of the stack protector is, for a kernel
   -fno-jump-tables   no table of jumps for a switch: comparisons only
   -fschedule-insns2, -fno-gcse, -ftree-..., -fipa-..., -falign-loops=N...
                    the passes of the optimizer of GCC: accepted with no effect, RYVEX
@@ -147,7 +158,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fstack-clash-protection   x86-64: a frame of a page or more, and alloca, touch each
                    page of the stack in turn, so that none goes past the guard page
                    (Windows: always so; no effect on the other architectures)
-  -mno-sse, -mgeneral-regs-only, -msoft-float   x86-64: the registers of SSE and of
+  -mno-sse, -mgeneral-regs-only, -msoft-float   x86-64 and i686: the registers of SSE and of
                    the x87 are left alone, as a kernel needs: a function that computes a
                    float is an error
   -mcmodel=small, -mcmodel=kernel   x86-64: programs in the first or the last 2 GiB of
@@ -208,6 +219,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    default): those of Annex G of C, by the functions of libgcc or
                    compiler-rt where the plain product gives two NaNs and for the
                    quotients (on Windows, functions RYVEX adds to the object)
+  -fno-inline      no function is inlined, but those of the attribute always_inline
+  -fno-asynchronous-unwind-tables   no .eh_frame in a unit that throws nothing (the
+                   debuggers have .debug_frame with -g)
   -fwrapv, -fno-strict-overflow   signed arithmetic wraps: the optimizer decides
                    nothing from an overflow that C leaves undefined (the default,
                    as with GCC and clang: it does not happen, x + 1 > x holds)
@@ -236,7 +250,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    no effect elsewhere); -fno-stack-protector (the default, for
                    Android too), -fstack-protector-explicit: none
   -ffreestanding   __STDC_HOSTED__ is 0
-  -fsigned-char, -funsigned-char   accepted where the target's char is so
+  -fsigned-char, -funsigned-char   whether plain char is signed
+  -fms-extensions  a structure with a tag, or a name of one, without a name after it is
+                   an anonymous member of the structure it is in
   -march=CPU, -msse3, -mssse3, -msse4.1, -msse4.2, -msse4, -mpopcnt, -mavx, -mavx2, -mno-...
                    x86-64: the extensions the vectors of 16 bytes may use, and the macros
                    of clang for them (__SSE4_1__, __AVX__...): SSSE3, SSE4.1 and SSE4.2
@@ -271,6 +287,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    arguments are read from ebp, esi is the base of a frame that a
                    variable length array moves. -mno-stackrealign (the default): none.
                    Accepted with no effect on the other targets
+  -mpreferred-stack-boundary=3, -mstack-alignment=8
+                   x86-64, with -mno-sse: the stack is aligned to 8 bytes only at a call,
+                   as in Linux
   -mthumb, -marm   armv7: the code in Thumb-2 (instructions of 2 and 4 bytes, IT blocks;
                    __thumb__, __thumb2__ and __THUMBEL__ defined, as with clang) or in A32
                    (the default, as clang's driver has it, Android included); the last one
@@ -311,6 +330,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    hard (gnueabihf). Thumb is Thumb-2: -mthumb is refused before ARMv7
   -mtune=          accepted: no effect; -mcpu= too for the other architectures
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
+  -m16             as -m32, with code that runs in the 16-bit modes of the processor (the
+                   start of a system): instructions of 32 bits with their prefixes;
+                   addresses are below 64 KiB
+  -mregparm=1, 2, 3   i686: the first integers and pointers of a call are in eax, edx
+                   and ecx, as with __attribute__((regparm(3))), as 32-bit Linux is built;
+                   what has a variable number of arguments has them on the stack
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
                    x86_64-linux-gnu, aarch64-linux-gnu, aarch64-linux-android21,
                    x86_64-pc-windows-msvc, x86_64-w64-mingw32, aarch64-apple-darwin...
@@ -478,6 +503,10 @@ pub struct Line {
     /// Whether the code of x86-64 may use the bytes below rsp
     /// ([`ryvex_codegen::red_zone`]): not with `-mno-red-zone`.
     pub red_zone: bool,
+    /// The alignment of the stack of x86-64
+    /// ([`ryvex_codegen::overalign::stack`]): 8 with
+    /// `-mpreferred-stack-boundary=3`.
+    pub stack_align: u32,
     /// Whether each page of a large frame is touched
     /// ([`ryvex_codegen::stack_probes`]): `-fstack-clash-protection`.
     pub stack_probes: bool,
@@ -487,8 +516,19 @@ pub struct Line {
     /// What the processor checks of the jumps by a register and of the
     /// returns: `-fcf-protection=` of x86, `-mbranch-protection=` of AArch64.
     pub protection: ryvex_codegen::branch_protection::Protection,
+    /// The calls by a register and the returns that a processor of x86 does
+    /// not guess: `-mindirect-branch=`, `-mfunction-return=`,
+    /// `-mharden-sls=`.
+    pub speculation: ryvex_codegen::speculation::Barriers,
+    /// Not with `-fno-asynchronous-unwind-tables`: what the unwinder finds
+    /// each function with (`.eh_frame`).
+    pub no_async_tables: bool,
+    /// `-funwind-tables`: the same tables, asked by another name.
+    pub unwind_tables: bool,
     /// Tables of jumps for the switches: not with `-fno-jump-tables`.
     pub jump_tables: bool,
+    /// `-mcmodel=kernel`: a program that no shared library is linked with.
+    pub kernel: bool,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -558,6 +598,12 @@ impl Line {
         }
         let android = target.is_android() && target.arch == Arch::Riscv64;
         self.frame_pointer.unwrap_or(self.opts.opt == ryvex_opt::Level::O0 && target.os != Os::Windows || android)
+    }
+
+    /// Whether every function has its entry in the tables of the unwinder,
+    /// as GCC and clang have it by default.
+    pub fn unwinds(&self) -> bool {
+        !self.no_async_tables || self.unwind_tables || self.opts.exceptions
     }
 
     pub fn sources(&self) -> impl Iterator<Item = &Source> {
@@ -876,10 +922,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-function-sections",
     "data-sections",
     "no-data-sections",
-    "asynchronous-unwind-tables",
-    "no-asynchronous-unwind-tables",
-    "unwind-tables",
-    "no-unwind-tables",
     "hosted",
     "trapping-math",
     "no-trapping-math",
@@ -897,8 +939,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-lto",
     "fat-lto-objects",
     "no-fat-lto-objects",
-    "inline",
-    "no-inline",
     "inline-functions",
     "no-inline-functions",
     "inline-small-functions",
@@ -1120,13 +1160,18 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
         sysroot: None,
         cpu: Features::BASELINE,
         stack_realign: false,
+        no_async_tables: false,
+        unwind_tables: false,
         frame_pointer: None,
         leaf_frame_pointer: false,
         red_zone: true,
+        stack_align: 16,
         stack_probes: false,
         zero_regs: None,
         protection: Default::default(),
+        speculation: Default::default(),
         jump_tables: true,
+        kernel: false,
         thumb: false,
         arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
@@ -1170,6 +1215,10 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     // --sysroot: where the headers of the C library are, once the target
     // is known (Android has some for each architecture); -nostdinc wins.
     let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
+    let mut half = false;
+    let mut stack_boundary: Option<String> = None;
+    let (mut kernel, mut jump_tables) = (false, None);
+    let mut guard = ryvex_codegen::stack_protector::Options::default();
     let mut deps = Deps::default();
     let mut wants_deps = false;
     // `-march=` and the extensions of x86-64 (`-msse4.1`...), read in their
@@ -1213,6 +1262,10 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             "-fno-trigraphs" => line.opts.trigraphs = Some(false),
             "-P" => line.markers = false,
             "-dM" => line.dump_macros = true,
+            "-C" => line.opts.comments = true,
+            "-mregparm=0" | "-mregparm=1" | "-mregparm=2" | "-mregparm=3" => {
+                o.regparm = a.as_bytes()[a.len() - 1] - b'0';
+            }
             "-nostdinc" => nostdinc = true,
             "-pthread" => {
                 o.define("_REENTRANT");
@@ -1257,10 +1310,14 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
                     return Err(format!("-m64: {} is a target of 32 bits", o.arch.name()));
                 }
             }
-            "-m32" => match o.arch {
+            "-m32" | "-m16" => match o.arch {
+                Arch::X86_64 | Arch::I686 if a == "-m16" => {
+                    o.arch = Arch::I686;
+                    half = true;
+                }
                 Arch::X86_64 => o.arch = Arch::I686,
                 a if a.data_layout().pointer_bits() == 32 => {}
-                a => return Err(format!("-m32: no target of 32 bits for {}", a.name())),
+                arch => return Err(format!("{a}: no such code for {}", arch.name())),
             },
             "-target" | "--target" => {
                 let name = value(&mut args, &a, "")?;
@@ -1409,7 +1466,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             "-fno-cf-protection" => protection = None,
             _ if a.starts_with("-fcf-protection=") => protection = Some(a),
             _ if a.starts_with("-mbranch-protection=") && o.arch == Arch::Aarch64 => protection = Some(a),
-            "-fjump-tables" | "-fno-jump-tables" => line.jump_tables = a == "-fjump-tables",
+            "-fjump-tables" | "-fno-jump-tables" => jump_tables = Some(a == "-fjump-tables"),
             _ if a.starts_with("-mprefer-vector-width=") && matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             // The precision of x87, which the start-up code of the program
             // sets: that of `long double` is the default.
@@ -1418,6 +1475,16 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             // said all the same.
             "-mskip-rax-setup" | "-mno-fp-ret-in-387" if o.arch == Arch::X86_64 => {}
             "-mpc32" | "-mpc64" if matches!(o.arch, Arch::X86_64 | Arch::I686) => line.inputs.push(Input::Link(a)),
+            // (Read once the architecture is known: `-m32` may be after it.)
+            _ if (a.starts_with("-mpreferred-stack-boundary=") || a.starts_with("-mstack-alignment="))
+                && matches!(o.arch, Arch::X86_64 | Arch::I686) =>
+            {
+                stack_boundary = Some(a);
+            }
+            // The instructions of AMD, which no code of RYVEX uses, and the
+            // test of Windows, of older versions of GCC.
+            "-mno-3dnow" | "-mno-3dnowa" | "-mno-sse4a" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
+            "-fno-stack-check" => {}
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
             "-mthumb" => thumb = true,
@@ -1430,7 +1497,9 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             }
             // The code reaches every symbol from rip, in the last 2 GiB of
             // the addresses as in the first.
-            "-mcmodel=kernel" if o.arch == Arch::X86_64 => {}
+            // The tools of the kernel know no tables of jumps among the
+            // code.
+            "-mcmodel=kernel" if o.arch == Arch::X86_64 => kernel = true,
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => {
                 freestanding = true;
@@ -1445,6 +1514,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
                 return Err(format!("{a}: the contraction is on, off, fast or fast-honor-pragmas"));
             }
             "-fwrapv" | "-fno-strict-overflow" => o.wrapv = true,
+            "-finline" | "-fno-inline" => o.no_inline = a == "-fno-inline",
             "-fgnu89-inline" => o.gnu89_inline = true,
             "-fno-gnu89-inline" => o.gnu89_inline = false,
             // The option of clang, whose own version is 4.2.1; 0 is none.
@@ -1459,6 +1529,10 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
                 gnuc = Some((version[0] != 0).then_some(version));
             }
             // Nothing but the refusal of the attribute `cleanup`.
+            "-fasynchronous-unwind-tables" => line.no_async_tables = false,
+            "-fno-asynchronous-unwind-tables" => line.no_async_tables = true,
+            "-funwind-tables" => line.unwind_tables = true,
+            "-fno-unwind-tables" => line.unwind_tables = false,
             "-fexceptions" => o.exceptions = true,
             "-fno-exceptions" => o.exceptions = false,
             "-fcommon" => o.common = true,
@@ -1484,6 +1558,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             "-frounding-math" => o.rounding_math = true,
             "-fno-rounding-math" => o.rounding_math = false,
             "-fshort-wchar" => o.short_wchar = true,
+            "-fms-extensions" | "-fms-anonymous-structs" => o.ms_extensions = true,
+            "-fno-ms-extensions" | "-fno-ms-anonymous-structs" => o.ms_extensions = false,
             "-fno-short-wchar" => o.short_wchar = o.os == Os::Windows,
             "-ftrivial-auto-var-init=zero" => o.fill_locals = Some(0),
             "-ftrivial-auto-var-init=pattern" => o.fill_locals = Some(ryvex_c::PATTERN),
@@ -1499,6 +1575,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             }
             // Those that Fedora and its kin build their packages with, which
             // say the options by default of GCC there; no other is read.
+            // The assembler of RYVEX, which it always uses.
+            "-fintegrated-as" | "-integrated-as" => {}
             "-specs" | "--specs" => {
                 let file = value(&mut args, "-specs", "")?;
                 args.push_front(format!("-specs={file}"));
@@ -1562,12 +1640,26 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             }
             "-fsigned-char" | "-funsigned-char" | "-fno-signed-char" | "-fno-unsigned-char" => {
                 let signed = matches!(a.as_str(), "-fsigned-char" | "-fno-unsigned-char");
-                if signed != ryvex_c::parse::char_is_signed(o.target()) {
-                    return Err(format!(
-                        "{a}: char is {} on {}, and RYVEX keeps the target's",
-                        if signed { "unsigned" } else { "signed" },
-                        o.target().name()
-                    ));
+                o.char_signed = Some(signed);
+            }
+            _ if matches!(o.arch, Arch::X86_64 | Arch::I686)
+                && ["-mindirect-branch", "-mno-indirect-branch", "-mfunction-return", "-mharden-sls"]
+                    .iter()
+                    .any(|p| a.starts_with(p)) =>
+            {
+                line.speculation.read(&a).ok_or_else(|| format!("unknown option {a}"))??
+            }
+            _ if a.starts_with("-mstack-protector-guard") => {
+                let (what, value) = a["-mstack-protector-guard".len()..].split_once('=').unwrap_or(("?", ""));
+                let value = value.to_string();
+                match what {
+                    "" => guard.kind = Some(value),
+                    "-reg" => guard.reg = Some(value),
+                    "-symbol" => guard.symbol = Some(value),
+                    "-offset" => {
+                        guard.offset = Some(value.parse().map_err(|_| format!("{a}: the offset is a number"))?)
+                    }
+                    _ => return Err(format!("unknown option {a}")),
                 }
             }
             "-fstack-protector" => o.stack_protector = ryvex_c::StackProtector::Basic,
@@ -1626,18 +1718,41 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             target.name()
         ));
     }
+    if line.opts.char_signed == Some(ryvex_c::parse::char_is_signed(target)) {
+        line.opts.char_signed = None;
+    }
     line.assembler = assembler_options(assembler_words, line.opts.arch)?;
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
     use ryvex_codegen::opt_goal::Goal;
-    line.opts.vectorize = vectorize.unwrap_or(!matches!(line.opt_goal, Goal::Size | Goal::AggressiveSize));
+    line.opts.small = matches!(line.opt_goal, Goal::Size | Goal::AggressiveSize);
+    line.opts.vectorize = vectorize.unwrap_or(!line.opts.small);
+    let of_c = line.inputs.iter().any(|i| matches!(i, Input::C(Source::File(_) | Source::Stdin(_))));
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     let target = line.opts.target();
     if let Some(name) = mabi {
         check_abi(target, &name)?;
     }
     line.opts.file_assembly = crate::cc::machine(target).is_some();
+    if let Some(a) = stack_boundary {
+        let (name, n) = a.split_once('=').unwrap_or_default();
+        let n: Option<u32> = n.parse().ok();
+        let bytes = if name == "-mstack-alignment" { n } else { n.and_then(|n| 1u32.checked_shl(n)) };
+        match (bytes, target.arch) {
+            (Some(n @ (8 | 16)), Arch::X86_64) => line.stack_align = n,
+            // Each function then aligns it for itself.
+            (Some(4 | 8), Arch::I686) => line.stack_realign = true,
+            (Some(16), Arch::I686) => {}
+            _ => {
+                return Err(format!("{a}: the stack is aligned to 16 bytes, or to 8 on x86-64 (4 or 8 on i686)"));
+            }
+        }
+    }
+    if line.stack_align < 16 && !line.cpu.has(ryvex_codegen::cpu::Features::NO_SSE) {
+        // As GCC: a register of SSE is kept on the stack aligned to 16.
+        return Err("a stack aligned to 8 bytes is for code without the registers of SSE (-mno-sse)".into());
+    }
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
     if target.arch == Arch::Armv7 {
@@ -1681,6 +1796,10 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     }
     // Where RYVEX knows of no canary, the stack protector is accepted with
     // no effect, as before it had one.
+    let by_thunks = line.speculation.calls != ryvex_codegen::speculation::Thunk::Keep;
+    line.jump_tables = jump_tables.unwrap_or(!kernel) && !by_thunks;
+    line.kernel = kernel;
+    line.opts.stack_guard = guard.guard(target)?;
     if ryvex_codegen::stack_protector::guard(target).is_none() {
         line.opts.stack_protector = ryvex_c::StackProtector::Off;
     }
@@ -1697,6 +1816,22 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     }
     if freestanding {
         line.opts.define("__STDC_HOSTED__=0");
+    }
+    if half && line.stage > Stage::Syntax && of_c {
+        let thunks = line.speculation != Default::default();
+        if line.model != Model::Static || thunks || line.stage == Stage::Link {
+            return Err("-m16: the code of 16 bits is that of an object of fixed address (-c, -fno-pic), without the \
+                        thunks of the jumps by registers"
+                .into());
+        }
+        line.cpu = line.cpu.without_sse().with_half();
+        line.jump_tables = false;
+    }
+    if line.opts.regparm > 0 && line.opts.arch != Arch::I686 {
+        return Err(format!("-mregparm: a convention of i686, not of {}", target.name()));
+    }
+    if line.opts.comments && line.stage != Stage::Preprocess {
+        return Err("-C keeps the comments in the output of -E".into());
     }
     if line.emit_ir && line.stage != Stage::Assembly {
         return Err("-emit-ir writes the module of the IR with -S".into());
@@ -1730,11 +1865,11 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> R
             _ => Features::aarch64(o.os),
         };
     }
-    for a in options {
+    // The processor first, whose extensions the other options add to or take
+    // from wherever they are, as with GCC and clang.
+    let (of_processor, rest): (Vec<&String>, Vec<&String>) = options.iter().partition(|a| a.starts_with("-march="));
+    for a in of_processor.into_iter().chain(rest) {
         match o.arch {
-            Arch::I686 if cpu.option(a).is_some_and(|c| c.is_ok_and(|c| c.has(Features::NO_SSE))) => {
-                return Err(format!("{a}: RYVEX computes the floats of i686 in SSE2"));
-            }
             Arch::X86_64 | Arch::I686 => cpu = cpu.option(a).expect("an option about the processor")?,
             Arch::Riscv64 | Arch::Riscv32 if a.starts_with("-march=") => {
                 cpu = Features::march_riscv(&a["-march=".len()..], o.arch == Arch::Riscv64)
@@ -2388,7 +2523,8 @@ mod tests {
         assert!(predefined(&i686).contains("#define __FMA__ 1"));
         let i686 = parse(args(&["--target=i686-linux-gnu", "-march=pentium4", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
-        assert!(parse(args(&["--target=i686-linux-gnu", "-mno-sse", "-c", "a.c"])).is_err());
+        let i686 = parse(args(&["--target=i686-linux-gnu", "-mno-sse", "-c", "a.c"])).unwrap();
+        assert_eq!(i686.cpu, Features::NO_SSE);
         // Linux, for its own code.
         let kernel =
             ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-avx", "-mno-80387", "-mskip-rax-setup", "-mcmodel=kernel"];
@@ -2629,6 +2765,53 @@ mod tests {
         assert!(m32.stack_realign);
         let x64 = parse(args(&["--target=x86_64-linux-gnu", "-mstackrealign", "-c", "a.c"])).unwrap();
         assert!(!x64.stack_realign);
+    }
+
+    /// What Linux is built with, on x86-64 and i686, and what is refused of
+    /// it.
+    #[test]
+    fn options_of_kernels() {
+        use ryvex_codegen::cpu::Features;
+        let of = |more: &[&str]| {
+            let target = if more.contains(&"-m16") { "--target=x86_64-linux-gnu" } else { more[0] };
+            parse(args(&[&[target, "-c", "a.c"][..], more].concat()))
+        };
+        let (x64, i686, arm) = ("--target=x86_64-linux-gnu", "--target=i686-linux-gnu", "--target=aarch64-linux-gnu");
+        // The sign of char, where it is not that of the target.
+        let sign = |target, a| of(&[target, a]).unwrap().opts.char_signed;
+        assert_eq!((sign(x64, "-fsigned-char"), sign(x64, "-funsigned-char")), (None, Some(false)));
+        assert_eq!((sign(arm, "-fsigned-char"), sign(arm, "-funsigned-char")), (Some(true), None));
+        // The stack: 8 bytes only without SSE, wherever the options are.
+        assert_eq!(of(&[x64, "-mpreferred-stack-boundary=3", "-mno-sse"]).unwrap().stack_align, 8);
+        assert_eq!(of(&[x64, "-mno-sse", "-mstack-alignment=8"]).unwrap().stack_align, 8);
+        assert_eq!(of(&[x64, "-mpreferred-stack-boundary=4"]).unwrap().stack_align, 16);
+        assert!(of(&[x64, "-mpreferred-stack-boundary=3"]).is_err());
+        assert!(of(&[x64, "-mno-sse", "-mpreferred-stack-boundary=5"]).is_err());
+        assert!(of(&[i686, "-mpreferred-stack-boundary=2"]).unwrap().stack_realign);
+        assert!(of(&[arm, "-mpreferred-stack-boundary=3"]).is_err());
+        // No tables of jumps with the code of a kernel, nor with thunks.
+        assert!(of(&[x64]).unwrap().jump_tables);
+        let kernel = of(&[x64, "-mcmodel=kernel"]).unwrap();
+        assert!(kernel.kernel && !kernel.jump_tables);
+        assert!(of(&[x64, "-mcmodel=kernel", "-fjump-tables"]).unwrap().jump_tables);
+        assert!(!of(&[x64, "-mindirect-branch=thunk-extern"]).unwrap().jump_tables);
+        // The tables of the unwinder.
+        assert!(of(&[x64]).unwrap().unwinds());
+        assert!(!of(&[x64, "-fno-asynchronous-unwind-tables"]).unwrap().unwinds());
+        assert!(of(&[x64, "-fno-asynchronous-unwind-tables", "-funwind-tables"]).unwrap().unwinds());
+        assert!(of(&[x64, "-fno-asynchronous-unwind-tables", "-fexceptions"]).unwrap().unwinds());
+        // The conventions of i686, and the code of the 16-bit modes.
+        assert_eq!(of(&[i686, "-mregparm=3"]).unwrap().opts.regparm, 3);
+        assert!(of(&[x64, "-mregparm=3"]).is_err() && of(&[i686, "-mregparm=4"]).is_err());
+        let half = of(&["-m16", "-mregparm=3", "-Os"]).unwrap();
+        assert!(half.opts.arch == Arch::I686 && half.cpu.has(Features::HALF) && half.cpu.has(Features::NO_SSE));
+        assert!(half.opts.small && !half.opts.vectorize && !of(&[x64, "-O2"]).unwrap().opts.small);
+        assert!(of(&["-m16", "-fPIC"]).is_err() && of(&[arm, "-m16"]).is_err());
+        assert!(parse(args(&[x64, "-m16", "a.c"])).is_err());
+        // The comments, in the output of the preprocessor alone.
+        assert!(of(&[x64, "-C"]).is_err() && parse(args(&[x64, "-E", "-C", "a.c"])).unwrap().opts.comments);
+        assert!(of(&[x64, "-fno-inline"]).unwrap().opts.no_inline);
+        assert!(of(&[x64, "-fms-extensions"]).unwrap().opts.ms_extensions);
     }
 
     #[test]

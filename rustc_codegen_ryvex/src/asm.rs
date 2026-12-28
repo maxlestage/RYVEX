@@ -345,7 +345,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             operands: list,
             clobbers,
         };
-        let target = statement::Target { machine, pool: pool(machine), reserved: &[], frame: true, symbols: true };
+        let (pool, by_name) = (pool(machine), machine == Machine::X86_64);
+        let target = statement::Target { machine, pool, reserved: &[], frame: true, symbols: true, by_name };
         statement::prepare(&target, &self.func, &asm)?;
 
         let types: Vec<Type> = asm.outputs().collect();

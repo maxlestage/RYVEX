@@ -193,8 +193,8 @@ fn no_tdata_without_thread_locals() {
 }
 
 /// Thread-locals with what else comes after the sections every object has:
-/// `.tdata` and its relocations keep their numbers, `.bss` and the sections
-/// objects name follow. A thread-local with zeros after its bytes has them
+/// `.tdata`, `.bss` and the sections objects name, those of relocations where
+/// there are some. A thread-local with zeros after its bytes has them
 /// in `.tdata`, relative addresses are written there as elsewhere, and one
 /// that names a section is refused.
 #[test]
@@ -222,8 +222,8 @@ fn thread_locals_with_reserved_zeros_and_named_sections() {
     let bytes = write_object_with(&obj, &thread_locals).unwrap();
     let elf = Elf::new(&bytes);
     let index = |name: &str| elf.section(name).unwrap_or_else(|| panic!("no {name}")).0;
-    assert_eq!((index(".tdata"), index(".rela.tdata")), (10, 11));
-    assert_eq!((index(".bss"), index("relative_pointers"), index(".relarelative_pointers")), (12, 13, 14));
+    let (tls, zeros, named) = (index(".tdata"), index(".bss"), index("relative_pointers"));
+    assert!(tls < zeros && zeros < named, "{tls} {zeros} {named}");
     // `counter` (16 bytes), then `local_tail` with its zeros written out.
     let tdata = elf.section(".tdata").unwrap().1;
     assert_eq!(tdata.size, 16 + 8 + 24);
@@ -232,9 +232,9 @@ fn thread_locals_with_reserved_zeros_and_named_sections() {
     assert_eq!((bss.size, bss.flags), (4096, SHF_WRITE | SHF_ALLOC));
     let symbols = elf.symbols();
     let symbol = |name: &str| symbols.iter().find(|s| s.0 == name).map(|s| (s.1, s.2 as usize)).unwrap();
-    assert_eq!(symbol("local_tail"), (STT_TLS, 10));
-    assert_eq!(symbol("zeros"), (STT_OBJECT, 12));
-    assert_eq!(symbol("named"), (STT_OBJECT, 13));
+    assert_eq!(symbol("local_tail"), (STT_TLS, tls));
+    assert_eq!(symbol("zeros"), (STT_OBJECT, zeros));
+    assert_eq!(symbol("named"), (STT_OBJECT, named));
     // R_AARCH64_PREL32 in `.rela.tdata` and in the relocations of the section.
     for (name, offset, addend) in [(".rela.tdata", 16, 0), (".relarelative_pointers", 4, 2)] {
         let rela = elf.section(name).unwrap().1;
@@ -244,10 +244,9 @@ fn thread_locals_with_reserved_zeros_and_named_sections() {
         assert_eq!(symbols[(info >> 32) as usize].0, "plain", "{name}");
         assert_eq!(elf.u64_at(rela.offset + 16), addend, "{name}");
     }
-    // Without the thread-locals, `.bss` takes the first number after the
-    // sections every object has.
+    // Without the thread-locals, `.bss` takes the number of `.tdata`.
     let plain = Elf::new(&write_object(&obj).unwrap()).section(".bss").unwrap().0;
-    assert_eq!(plain, 10);
+    assert_eq!(plain, tls);
 
     obj.data.push(extra("placed", true, vec![1; 8], 0, Some("somewhere")));
     let thread_locals: HashSet<String> = ["placed".to_string()].into();
@@ -256,9 +255,9 @@ fn thread_locals_with_reserved_zeros_and_named_sections() {
 }
 
 /// Thread-local variables named by their sections, as the frontends define
-/// them ([`ryvex_codegen::tls::define`]), with no set given: `.tdata` and
-/// its relocations keep their numbers, `.tbss` (of no bytes in the file)
-/// follows `.bss`, the symbols are `STT_TLS`, those the object only reaches
+/// them ([`ryvex_codegen::tls::define`]), with no set given: `.tdata`
+/// has no section of relocations without one, `.tbss` has no bytes in the
+/// file, the symbols are `STT_TLS`, those the object only reaches
 /// through relocations of thread-local variables too.
 #[test]
 fn thread_locals_by_their_sections() {
@@ -298,7 +297,8 @@ fn thread_locals_by_their_sections() {
     let bytes = write_object(&obj).unwrap();
     let elf = Elf::new(&bytes);
     let index = |name: &str| elf.section(name).unwrap_or_else(|| panic!("no {name}")).0;
-    assert_eq!((index(".tdata"), index(".rela.tdata"), index(".tbss")), (10, 11, 12));
+    let (with_bytes, of_zeros) = (index(".tdata"), index(".tbss"));
+    assert!(elf.section(".rela.tdata").is_none());
     let tdata = elf.section(".tdata").unwrap().1;
     assert_eq!(
         (tdata.flags, &bytes[tdata.offset..tdata.offset + tdata.size]),
@@ -308,8 +308,8 @@ fn thread_locals_by_their_sections() {
     assert_eq!((tbss.kind, tbss.flags, tbss.size), (SHT_NOBITS, SHF_WRITE | SHF_ALLOC | SHF_TLS, 4096));
     let symbols = elf.symbols();
     let symbol = |name: &str| symbols.iter().find(|s| s.0 == name).map(|s| (s.1, s.2 as usize)).unwrap();
-    assert_eq!(symbol("seven"), (STT_TLS, 10));
-    assert_eq!(symbol("zero"), (STT_TLS, 12));
+    assert_eq!(symbol("seven"), (STT_TLS, with_bytes));
+    assert_eq!(symbol("zero"), (STT_TLS, of_zeros));
     assert_eq!(symbol("elsewhere"), (STT_TLS, 0));
     assert_eq!(symbol("plain_function").0, 0);
     assert_eq!(symbol("plain").0, STT_OBJECT);

@@ -207,6 +207,11 @@ fn compile_function_unwind(
     // The choices of floats of branches without a jump.
     let converted = lower::if_convert(f);
     let f = converted.as_ref().unwrap_or(f);
+    ryvex_codegen::results::refuse_convs(
+        f,
+        "x86-64",
+        &[ryvex_ir::Conv::Swift, ryvex_ir::Conv::Win64, ryvex_ir::Conv::SysV],
+    )?;
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;
@@ -222,7 +227,7 @@ fn compile_function_unwind(
     let pointer = os == Os::Macos || kept || f.uses_dynamic_stack();
     let prepared = Prepared::for_arch(f, Arch::X86_64);
     lower::check_asm(&prepared.func, lower::Conv::SysV, pointer, os != Os::Macos)?;
-    let mut lowered = lower::lower_in(&prepared, defined, callees);
+    let mut lowered = lower::lower_in(&prepared, defined, callees, os != Os::Macos);
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     frame_operands(&mut lowered.code.blocks);
@@ -274,7 +279,8 @@ fn compile_function_unwind(
     )?;
     let mut off = -(Frame::saved_size_of(pointer, &saved) as i32);
     let top = off;
-    let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
+    let slot_places: Vec<_> =
+        lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, overalign::stack())).collect();
     let mut slot_offsets = vec![0; slot_places.len()];
     for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &lowered.slot_values, false) {
         let place = &slot_places[i];
@@ -597,10 +603,20 @@ pub fn defined_symbols(module: &Module) -> HashSet<&str> {
 /// where GNU ld and gold put a stub of the executable in its place without
 /// telling the library. Where the symbol is of the executable, the linker
 /// makes a `lea` of the load again.
+///
+/// One that is hidden is in the same program or library as the code, which
+/// may run before anything is where it was linked to be (the start of a
+/// kernel): it is reached from the code itself. So is any in a program that
+/// no shared library is linked with ([`ryvex_codegen::pic::Position::whole`]).
 fn addresses_by_got(blocks: &mut [regalloc::VBlock<Inst>], defined: &dyn Fn(&str) -> bool) {
+    let position = ryvex_codegen::pic::current();
+    if position.whole {
+        return;
+    }
     for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
             && !defined(sym)
+            && !position.hidden.contains(sym)
         {
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
@@ -636,9 +652,7 @@ impl Backend for X64 {
         };
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "x86_64-linux");
         let callees = lower::Callees::of(module);
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
+        let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::X86_64)
             .map(|f| {
                 reuse.unwinding(f, || {
                     compile_function_unwind(f, &|name| defined.contains(name), &callees, &through_got, Os::Linux)
@@ -661,6 +675,7 @@ impl Backend for X64 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(helpers::stack_guard());
         }
+        functions.extend(ryvex_codegen::speculation::thunks(&functions, true));
         Ok(Object::of(module, Arch::X86_64, ryvex_codegen::Os::Linux, functions, data))
     }
 

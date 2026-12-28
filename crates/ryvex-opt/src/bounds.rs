@@ -6,7 +6,8 @@
 //! `icmp`, the comparison that held (`and` and `or` of conditions, and `xor`
 //! by 1 of a comparison, are taken apart). Everything such a block knows
 //! holds in the blocks it dominates. An `icmp` that these facts decide
-//! becomes a constant, and a `br` they decide a `jump`.
+//! becomes a constant, and a `br` they decide a `jump`; a `switch` loses the
+//! cases they exclude.
 //!
 //! When an operand of an `icmp` is a phi of a block that dominates it, the
 //! `icmp` is also looked at along each edge into that block, with the
@@ -20,7 +21,8 @@
 //! `b < a`, `a != b`, and so on, a chain of two included), and through
 //! ranges of values: the values a value is compared with, and what an
 //! instruction can give (`zext`, `sext`, `trunc`, `and`, `urem`, `udiv` and
-//! `lshr` by a constant, `add`, `sub` and `mul` of ranges, `select`).
+//! `lshr` by a constant, `or`, `xor`, `add`, `sub` and `mul` of ranges,
+//! `select`, a phi of few values).
 //! Integers of the IR wrap: a range of an addition or a subtraction is
 //! only kept when no sum of the operands' ranges wraps, or all of them wrap
 //! once the same way, one of a product when none wraps, unless the
@@ -56,6 +58,8 @@ const OFFSET_DEPTH: u32 = 4;
 const RANGE_DEPTH: u32 = 3;
 /// The ranges one question may work out, at most.
 const RANGE_BUDGET: u32 = 256;
+/// The ways into a phi whose values give it a range, at most.
+const MAX_PHI: usize = 4;
 /// The cases of a `switch` whose default edge tells that the value is none
 /// of them, at most.
 const MAX_SWITCH_CASES: usize = 16;
@@ -501,6 +505,20 @@ impl<'f> Pass<'f> {
                 let (rx, ry) = (self.range(x, facts, depth), self.range(y, facts, depth));
                 r.unsigned(0, rx.uhi.min(ry.uhi));
             }
+            // No bit above the highest that a side may have.
+            Inst::Bin(op @ (BinOp::Or | BinOp::Xor), x, y, _) => {
+                let (rx, ry) = (self.range(x, facts, depth), self.range(y, facts, depth));
+                let high = rx.uhi | ry.uhi;
+                let least = if op == BinOp::Or { rx.ulo.max(ry.ulo) } else { 0 };
+                r.unsigned(least, u64::MAX.checked_shr(high.leading_zeros()).unwrap_or(0));
+            }
+            // What is known here may not be of the values on the ways in.
+            Inst::Phi(ref entries) if entries.len() <= MAX_PHI => {
+                let mut of = entries.iter().map(|e| self.range(e.1, &[], depth));
+                if let Some(first) = of.next() {
+                    r = of.fold(first, |r, o| r.join(&o));
+                }
+            }
             Inst::Bin(BinOp::URem, x, y, _) if konst(y).is_some_and(|k| k != 0) => {
                 let rx = self.range(x, facts, depth);
                 r.unsigned(0, rx.uhi.min(konst(y).unwrap_or(1) - 1));
@@ -805,6 +823,50 @@ impl<'f> Pass<'f> {
         None
     }
 
+    /// Whether `x` is the constant `k` where `facts` hold.
+    fn is_case(&self, facts: &[Fact], x: Value, k: u64) -> Option<bool> {
+        let ty = self.f.value_type(x);
+        if let Side::Const(x) = self.side(x) {
+            return Some(x == k);
+        }
+        if let Some(known) = self.written(facts, ty, Rel::Eq, self.side(x), Side::Const(k)) {
+            return Some(known);
+        }
+        self.budget.set(RANGE_BUDGET);
+        let r = self.range(x, facts, RANGE_DEPTH);
+        if r.is_empty() { None } else { compare_ranges(Rel::Eq, &r, &Range::exact(ty, k)) }
+    }
+
+    /// The cases of a `switch` on `x` in block `b` that it cannot take, or
+    /// the one it takes: what is known in the block says it, or, of a phi,
+    /// what is known along every edge into the block of the phi.
+    fn cases(&self, b: Block, x: Value, cases: &[(u64, Block)]) -> Vec<Option<bool>> {
+        let mask = mask(self.f.value_type(x));
+        let facts = self.facts_at(b);
+        let mut known: Vec<Option<bool>> = cases.iter().map(|c| self.is_case(&facts, x, c.0 & mask)).collect();
+        let (Inst::Phi(entries), Some(h)) = (self.f.inst(x), self.block_of[x.index()]) else { return known };
+        if known.iter().all(|k| k.is_some()) || !self.dom.dominates(h, b) {
+            return known;
+        }
+        let mut preds = self.cfg.live_preds(h);
+        preds.dedup();
+        let mut along: Vec<Vec<Option<bool>>> = vec![];
+        for p in preds {
+            let Some(&(_, x)) = entries.iter().find(|e| e.0 == p) else { return known };
+            let mut facts = vec![];
+            if self.cfg.preds[h.index()].iter().filter(|&&q| q == p).count() == 1 {
+                self.edge_facts(p, h, &mut facts);
+            }
+            facts.extend(self.facts_at(p));
+            along.push(cases.iter().map(|c| self.is_case(&facts, x, c.0 & mask)).collect());
+        }
+        for (i, known) in known.iter_mut().enumerate().filter(|(_, k)| k.is_none()) {
+            let first = along.first().and_then(|a| a[i]);
+            *known = first.filter(|_| along.iter().all(|a| a[i] == first));
+        }
+        known
+    }
+
     /// Whether the `icmp` `v` of block `b` is decided along every edge into
     /// the block of a phi it reads, which dominates `b`.
     fn decide_by_edges(&self, b: Block, cond: ICond, x: Value, y: Value) -> Option<bool> {
@@ -853,10 +915,11 @@ pub fn run(f: &mut Function) -> bool {
     if f.blocks.is_empty() {
         return false;
     }
-    let (decided, branches) = {
+    let (decided, branches, switches) = {
         let p = Pass::new(f);
         let mut decided: Vec<(Value, bool)> = vec![];
         let mut branches: Vec<(Block, bool)> = vec![];
+        let mut switches: Vec<(Block, Vec<Option<bool>>)> = vec![];
         let uses = f.use_counts();
         for &b in &p.cfg.rpo {
             let data = f.block(b);
@@ -865,6 +928,14 @@ pub fn run(f: &mut Function) -> bool {
                 Term::Br(c, t, e) if t != e => Some(c),
                 _ => None,
             };
+            if let Term::Switch(x, cases, _) = &data.term
+                && cases.len() <= MAX_SWITCH_CASES
+            {
+                let known = p.cases(b, *x, cases);
+                if known.iter().any(|k| k.is_some()) {
+                    switches.push((b, known));
+                }
+            }
             if !has_icmp && br.is_none() {
                 continue;
             }
@@ -905,9 +976,9 @@ pub fn run(f: &mut Function) -> bool {
                 }
             }
         }
-        (decided, branches)
+        (decided, branches, switches)
     };
-    if decided.is_empty() && branches.is_empty() {
+    if decided.is_empty() && branches.is_empty() && switches.is_empty() {
         return false;
     }
     let mut pool = ConstPool::default();
@@ -924,6 +995,21 @@ pub fn run(f: &mut Function) -> bool {
         let (to, gone) = if k { (t, e) } else { (e, t) };
         f.block_mut(b).term = Term::Jump(to);
         drop_phi_entries_if_no_edge(f, gone, b);
+    }
+    for (b, known) in switches {
+        let Term::Switch(x, mut cases, default) = f.block(b).term.clone() else { continue };
+        let gone: Vec<Block> = f.block(b).term.successors();
+        let taken = known.iter().position(|k| *k == Some(true)).map(|i| cases[i].1);
+        let mut kept = known.iter().map(|k| k.is_none());
+        cases.retain(|_| kept.next() == Some(true));
+        f.block_mut(b).term = match taken {
+            Some(to) => Term::Jump(to),
+            None if cases.is_empty() => Term::Jump(default),
+            None => Term::Switch(x, cases, default),
+        };
+        for s in gone {
+            drop_phi_entries_if_no_edge(f, s, b);
+        }
     }
     true
 }
@@ -978,6 +1064,49 @@ mod tests {
             .step_by(7)
             .chain(near)
             .flat_map(move |a| near.into_iter().flat_map(move |b| [vec![a, b], vec![b, a]]))
+    }
+
+    /// A `switch` loses the cases that what is known excludes, by a branch
+    /// before it, by the ways into the block of a phi, by the highest bit of
+    /// an `or` and of an `xor`: what is left does the same.
+    #[test]
+    fn cases_that_are_excluded() {
+        let cases = |f: &Function| -> usize {
+            let of = |b: &ryvex_ir::BlockData| if let Term::Switch(_, cases, _) = &b.term { cases.len() } else { 0 };
+            f.blocks.iter().map(of).sum()
+        };
+        let last = "b4: v20:i8 = iconst 20 ret v20 b5: v21:i8 = iconst 21 ret v21 b6: v22:i8 = iconst 22 ret v22 \
+                    b7: v23:i8 = iconst 23 ret v23";
+        let texts = [
+            // Below 10: neither 10 nor 200.
+            (
+                "b0: v0:i8 = param 0 v1:i8 = param 1 v2:i8 = iconst 10 v3:i8 = icmp ult v0, v2 br v3, b1, b4 \
+              b1: switch v0, [1: b6, 10: b7, 200: b4], b5 b2: jump b3 b3: ret v0",
+                1,
+            ),
+            // 1 or 2, on the two ways in.
+            (
+                "b0: v0:i8 = param 0 v1:i8 = param 1 v2:i8 = iconst 1 v3:i8 = iconst 2 br v0, b1, b2 b1: jump b3 \
+              b2: jump b3 b3: v4:i8 = phi [b1: v2], [b2: v3] switch v4, [1: b6, 2: b7, 3: b4], b5",
+                2,
+            ),
+            // Two bits of `or` and of `xor`.
+            (
+                "b0: v0:i8 = param 0 v1:i8 = param 1 v2:i8 = iconst 1 v3:i8 = iconst 2 v4:i8 = and v0, v2 \
+              v5:i8 = and v1, v3 v6:i8 = or v4, v5 switch v6, [1: b6, 3: b7, 4: b4], b5 b1: jump b2 b2: jump b3 b3: ret v0",
+                2,
+            ),
+            (
+                "b0: v0:i8 = param 0 v1:i8 = param 1 v2:i8 = iconst 3 v3:i8 = iconst 2 v4:i8 = and v0, v2 \
+              v5:i8 = and v1, v3 v6:i8 = xor v4, v5 switch v6, [0: b6, 3: b7, 9: b4], b5 b1: jump b2 b2: jump b3 b3: ret v0",
+                2,
+            ),
+        ];
+        for (text, left) in texts {
+            let (before, after) = pass(&format!("fn @f(i8, i8) -> i8 {{ {text} {last} }}"));
+            assert_eq!((cases(&before), cases(&after)), (3, left), "{after}");
+            same(&before, &after, pairs());
+        }
     }
 
     /// The sieve's inner loop once rotated, on bytes: the guard and the

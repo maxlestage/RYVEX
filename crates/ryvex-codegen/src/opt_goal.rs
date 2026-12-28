@@ -4,7 +4,8 @@
 //! `.ARM.attributes`), with the value clang writes for the same option,
 //! for the linkers and the tools that read them.
 //!
-//! RYVEX's own levels are fewer (`-O3`, `-Os` and `-Oz` are its `-O2`):
+//! RYVEX's own levels are fewer (`-O3` is its `-O2`, `-Os` and `-Oz` its
+//! `-O2` for code that is small, [`ryvex_ir::DataLayout::small`]):
 //! the goal is that of the option, not of the level, so that an object
 //! says what clang's would. clang writes it on Linux (`arm-linux-gnueabihf`)
 //! and not for Android (`armv7a-linux-androideabi`, no EABI of GNU), and
@@ -14,7 +15,8 @@
 //! instruction set of ARMv7 ([`crate::thumb`]) is: none by default, when
 //! no attribute is written. It is not part of the keys of the code kept
 //! between builds ([`crate::reuse`]): the code does not depend on it, only
-//! the attributes of the object, which are written with each object.
+//! the attributes of the object, and the space between the functions of
+//! i686, which are written with each object.
 
 use std::cell::Cell;
 

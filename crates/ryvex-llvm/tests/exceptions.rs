@@ -347,7 +347,7 @@ fn check_program(src: &Path, level: &str, dir: &TempDir) -> Result<(), String> {
     for (what, m) in [("", &plain), ("-opt", &opt)] {
         let o = dir.path(&format!("{name}{level}{what}.o"));
         object(m, &o)?;
-        check_tables(&o, m.functions.len())?;
+        check_tables(&o, ryvex_codegen::prepare::compiled(m, Arch::X86_64).count())?;
         let exe = dir.path(&format!("{name}{level}{what}"));
         link(&[&o], &exe)?;
         let got = run_exe(&exe)?;
@@ -806,7 +806,7 @@ fn cpp_exception_tables_of_other_targets() {
                 let obj = backend.compile(m).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let o = dir.path(&format!("{name}{what}.o"));
                 std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
-                check_tables(&o, m.functions.len()).unwrap();
+                check_tables(&o, ryvex_codegen::prepare::compiled(m, arch).count()).unwrap();
                 let ours = summary(arch, &o);
                 assert_eq!(ours.0, initial, "{name}{what}: the rules at the entry of a function");
                 let landing =

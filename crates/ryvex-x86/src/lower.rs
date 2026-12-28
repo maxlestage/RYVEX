@@ -35,13 +35,13 @@ mod asm;
 pub use asm::{AsmRegisters, check as check_asm};
 
 use crate::inst::*;
-use ryvex_codegen::cpu::Features;
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_codegen::switches::Table;
-use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, Callee, CastOp, Conv, FCond, Function, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -252,18 +252,33 @@ fn word_bytes(t: Type) -> u32 {
     if matches!(t, Type::I64 | Type::F64) { 8 } else { 4 }
 }
 
-/// The offsets of the parameters in the words of the arguments.
-pub fn arg_offsets(types: &[Type]) -> (Vec<u32>, u32) {
-    let mut off = 0;
-    let offsets = types
-        .iter()
-        .map(|t| {
-            let at = off;
-            off += word_bytes(*t);
-            at
-        })
-        .collect();
-    (offsets, off)
+/// The registers of the first words of the arguments with
+/// [`Conv::Regparm`].
+const ARG_REGS: [u8; 3] = [EAX, EDX, ECX];
+
+/// The registers that a convention has for the arguments.
+fn arg_regs(conv: Conv) -> &'static [u8] {
+    if let Conv::Regparm(n) = conv { &ARG_REGS[..usize::from(n).min(3)] } else { &[] }
+}
+
+/// The registers of an argument, taken from those `left`: none when it goes
+/// to the stack.
+fn in_registers(t: Type, left: &mut &'static [u8]) -> &'static [u8] {
+    let words = match t {
+        Type::F32 | Type::F64 => 0,
+        Type::I64 => 2,
+        _ => 1,
+    };
+    if words > left.len() {
+        // The ones after it go to the stack too.
+        *left = &[];
+    }
+    if left.is_empty() {
+        return &[];
+    }
+    let (its, others) = left.split_at(words);
+    *left = others;
+    its
 }
 
 /// What [`Lower::reads_again`] knows of the function: the block of each
@@ -1131,7 +1146,18 @@ impl Lower<'_> {
 
     fn params(&mut self) {
         let f = &self.p.func;
-        let (offsets, _) = arg_offsets(&f.params);
+        // Where each parameter is: its registers, or its offset.
+        let (mut left, mut off) = (arg_regs(f.conv), 0);
+        let places: Vec<(&[u8], u32)> = f
+            .params
+            .iter()
+            .map(|&t| {
+                let its = in_registers(t, &mut left);
+                let at = off;
+                off += if its.is_empty() { word_bytes(t) } else { 0 };
+                (its, at)
+            })
+            .collect();
         let params: Vec<(Value, u32)> = f
             .block(f.entry())
             .insts
@@ -1141,10 +1167,30 @@ impl Lower<'_> {
                 _ => None,
             })
             .collect();
+        // Those of the registers first, which nothing changes before.
+        for &(v, i) in &params {
+            match *places[i as usize].0 {
+                [] => {}
+                [lo, hi] => {
+                    let (dl, dh) = self.pair(v);
+                    self.mov(dl, Reg::phys(lo));
+                    self.mov(dh, Reg::phys(hi));
+                }
+                [r, ..] => {
+                    let d = self.reg(v);
+                    self.mov(d, Reg::phys(r));
+                }
+            }
+        }
         for (v, i) in params {
             let t = self.ty(v);
-            let at = offsets[i as usize];
-            if t == Type::I64 {
+            let (registers, at) = places[i as usize];
+            if !registers.is_empty() {
+                if t != Type::I64 {
+                    let d = self.reg(v);
+                    self.narrow(d, t);
+                }
+            } else if t == Type::I64 {
                 let (lo, hi) = self.pair(v);
                 self.e(Inst::LoadFrame { kind: Kind::Int, dst: lo, at: FrameRef::InArg(at) });
                 self.e(Inst::LoadFrame { kind: Kind::Int, dst: hi, at: FrameRef::InArg(at + 4) });
@@ -1156,10 +1202,51 @@ impl Lower<'_> {
         }
     }
 
+    /// A call of the convention of C ([`Lower::call_as`]).
+    fn call(&mut self, words: Vec<Word>, sret: bool, target: Result<String, Reg>, results: &[(Value, Type)]) {
+        self.call_as(&[], words, if sret { 4 } else { 0 }, target, results);
+    }
+
+    /// A call whose arguments are the values `args`, by its convention.
+    fn call_values(
+        &mut self,
+        conv: Conv,
+        args: &[Value],
+        sret: bool,
+        target: Result<String, Reg>,
+        results: &[(Value, Type)],
+    ) {
+        let (mut left, mut in_regs, mut words) = (arg_regs(conv), vec![], vec![]);
+        for &a in args {
+            let registers = in_registers(self.ty(a), &mut left);
+            let its = self.words(a);
+            if registers.is_empty() {
+                words.extend(its);
+            } else {
+                in_regs.extend(registers.iter().zip(its).map(|(&r, w)| match w {
+                    Word::Int(from) | Word::F32(from) | Word::F64(from) => (r, from),
+                }));
+            }
+        }
+        // The callee takes the address of the result off the stack, where
+        // it is there.
+        let pop = if sret && in_regs.is_empty() { 4 } else { 0 };
+        self.call_as(&in_regs, words, pop, target, results);
+    }
+
     /// A call: the arguments stored at the bottom of the frame, then the
     /// results taken from their registers. `results`: the values of the
     /// results, in order, with their types.
-    fn call(&mut self, words: Vec<Word>, sret: bool, target: Result<String, Reg>, results: &[(Value, Type)]) {
+    /// `in_regs`: the arguments in registers, and those; `pop`: the bytes
+    /// that the callee takes off the stack.
+    fn call_as(
+        &mut self,
+        in_regs: &[(u8, Reg)],
+        words: Vec<Word>,
+        pop: u32,
+        target: Result<String, Reg>,
+        results: &[(Value, Type)],
+    ) {
         let mut off = 0;
         for w in words {
             let (kind, src) = match w {
@@ -1183,10 +1270,13 @@ impl Lower<'_> {
                 }
             }
         }
-        let pop = if sret { 4 } else { 0 };
+        for &(r, from) in in_regs {
+            self.mov(Reg::phys(r), from);
+        }
+        let args = in_regs.iter().map(|&(r, _)| Reg::phys(r)).collect();
         match target {
-            Ok(sym) => self.e(Inst::CallSym { sym, args: vec![], rets, pop, x87 }),
-            Err(target) => self.e(Inst::CallReg { target, args: vec![], rets, pop, x87 }),
+            Ok(sym) => self.e(Inst::CallSym { sym, args, rets, pop, x87 }),
+            Err(target) => self.e(Inst::CallReg { target, args, rets, pop, x87 }),
         }
         for (&(v, t), loc) in results.iter().zip(&locs) {
             match (t, &loc[..]) {
@@ -1263,7 +1353,6 @@ impl Lower<'_> {
             }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            I::CallAs(..) => unreachable!("refused before lowering"),
             // The exception leaves eax, and the selector edx when it is read.
             // The size is copied: the instruction rounds it in place.
             I::Alloca(size, align) => {
@@ -1478,16 +1567,22 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::LeaSym { dst: d, sym })
             }
-            I::Call(callee, args, sret) => {
-                let words = args.iter().flat_map(|&a| self.words(a)).collect();
+            I::Call(callee, args, sret) | I::CallAs(Conv::C, Callee::Symbol(callee), args, sret) => {
                 let results = self.call_results(v, t);
-                self.call(words, sret, Ok(callee), &results)
+                self.call_values(Conv::C, &args, sret, Ok(callee), &results)
             }
             I::CallInd(p, args, sret) => {
                 let target = self.reg(p);
-                let words = args.iter().flat_map(|&a| self.words(a)).collect();
                 let results = self.call_results(v, t);
-                self.call(words, sret, Err(target), &results)
+                self.call_values(Conv::C, &args, sret, Err(target), &results)
+            }
+            I::CallAs(conv, callee, args, sret) => {
+                let target = match callee {
+                    Callee::Symbol(s) => Ok(s),
+                    Callee::Value(p) => Err(self.reg(p)),
+                };
+                let results = self.call_results(v, t);
+                self.call_values(conv, &args, sret, target, &results)
             }
             I::Asm(asm) => self.asm(v, &asm),
             I::Sys(op, args) => self.sys(v, op, &args),
@@ -2336,7 +2431,7 @@ impl Lower<'_> {
                         _ => unreachable!("the locations of a result"),
                     }
                 }
-                let pop = if f.sret { 4 } else { 0 };
+                let pop = if f.sret && f.conv == Conv::C { 4 } else { 0 };
                 self.e(Inst::Ret { rets, x87, pop })
             }
             Term::Jump(to) => {

@@ -31,6 +31,7 @@
 
 pub mod aapcs64;
 pub mod android;
+pub mod apart;
 pub mod archive;
 pub mod arm;
 pub mod asm;
@@ -73,6 +74,7 @@ pub mod reuse;
 pub mod rounding;
 pub mod runtime;
 pub mod s390x_quad;
+pub mod speculation;
 pub mod srcmap;
 pub mod stack_probes;
 pub mod stack_protector;
@@ -264,6 +266,7 @@ impl Arch {
             .with_addressing(self.addressing())
             .with_selects(self.selects())
             .with_vectors(self.vectors())
+            .with_typed_calls(self == Arch::Wasm32)
     }
 }
 
@@ -917,6 +920,9 @@ pub enum RelocKind {
     RvLo12S,
     /// RISC-V, a store after `auipc`: as [`RelocKind::RvPcrelLo12I`].
     RvPcrelLo12S,
+    /// No relocation: what a statement of inline assembly writes in other
+    /// sections, which `symbol` holds ([`apart`]).
+    Apart,
     /// One of the relocations of thread-local variables of LoongArch64,
     /// PowerPC64, s390x, MIPS64 and SPARC64. Only written to ELF objects.
     Tls(tls::Reloc),
@@ -925,7 +931,7 @@ pub enum RelocKind {
 impl RelocKind {
     /// Every kind but those of [`RelocKind::Tls`], in the order of
     /// [`RelocKind::index`].
-    pub const ALL: [RelocKind; 110] = [
+    pub const ALL: [RelocKind; 111] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -1036,6 +1042,7 @@ impl RelocKind {
         RelocKind::RvLo12I,
         RelocKind::RvLo12S,
         RelocKind::RvPcrelLo12S,
+        RelocKind::Apart,
     ];
 
     /// The kind of the number [`RelocKind::index`] gives.
@@ -1160,6 +1167,7 @@ impl RelocKind {
             RelocKind::RvLo12I => 107,
             RelocKind::RvLo12S => 108,
             RelocKind::RvPcrelLo12S => 109,
+            RelocKind::Apart => 110,
         }
     }
 
@@ -1323,6 +1331,12 @@ impl Object {
         mut functions: Vec<CompiledFunction>,
         data: Vec<Data>,
     ) -> Object {
+        // Small code: no space between the functions. (The constants of
+        // x86-64 are aligned in theirs.)
+        let small = matches!(opt_goal::current(), Some(opt_goal::Goal::Size | opt_goal::Goal::AggressiveSize));
+        if small && arch == Arch::I686 {
+            functions.iter_mut().for_each(|f| f.align = 1);
+        }
         let asking = module.functions.iter().filter(|f| f.code_align != 0).map(|f| (f.name.as_str(), f));
         let asking: std::collections::HashMap<&str, &ryvex_ir::Function> = asking.collect();
         if !asking.is_empty() {
@@ -1343,12 +1357,16 @@ impl Object {
             || self.symbols.ifuncs.iter().any(|i| i.name == name)
     }
 
-    /// Refuses the functions the loader chooses ([`Ifunc`]), for what writes
-    /// or links something else than the ELF objects of a system linker.
+    /// Refuses the functions the loader chooses ([`Ifunc`]) and what inline
+    /// assembly writes in other sections ([`apart`]), for what writes or
+    /// links something else than the ELF objects of a system linker.
     pub fn no_ifuncs(&self, by: &str) -> Result<()> {
         match self.symbols.ifuncs.first() {
             Some(i) => {
                 Err(Error(format!("@{}: a function the loader chooses (`ifunc`) is not supported by {by}", i.name)))
+            }
+            None if apart::is_in(self) => {
+                Err(Error(format!("inline assembly that writes in other sections is not supported by {by}")))
             }
             None => Ok(()),
         }

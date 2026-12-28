@@ -176,6 +176,7 @@ fn text(machine: Machine, f: &Function, asm: &Asm, count: usize) -> Result<Strin
         reserved: &[],
         frame: false,
         symbols: true,
+        by_name: false,
     };
     let constants = |o: &AsmOperand| matches!(o, AsmOperand::In { place: AsmPlace::Constant(_), .. });
     if !asm.operands.iter().all(constants) {

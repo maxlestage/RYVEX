@@ -177,6 +177,8 @@ struct Regs {
     frame_pointer: bool,
     got: bool,
     base: bool,
+    /// The function calls `setjmp`.
+    twice: bool,
 }
 
 const INT_REGS: [u8; 5] = [EAX, ECX, EDX, EBX, EBP];
@@ -201,6 +203,49 @@ impl RegInfo for Regs {
             Class::Int if self.base => [EDI, EDI],
             Class::Int => [ESI, EDI],
             Class::Float | Class::Vector | Class::Wide => [XMM0 + 6, XMM0 + 7],
+        }
+    }
+
+    fn lends(&self) -> bool {
+        !self.base
+    }
+
+    fn kept(&self) -> u128 {
+        1 << EBX | 1 << EBP | 1 << ESI | 1 << EDI
+    }
+
+    fn share_web_slots(&self) -> bool {
+        !self.twice
+    }
+
+    fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
+        let (spill, reg, at, kind) = match *inst {
+            Inst::StoreFrame { kind, src, at } => (true, src, at, kind),
+            Inst::LoadFrame { kind, dst, at } => (false, dst, at, kind),
+            _ => return None,
+        };
+        let (FrameRef::Spill(slot), Kind::Int | Kind::F64) = (at, kind) else { return None };
+        let class = if kind == Kind::Int { Class::Int } else { Class::Float };
+        Some(regalloc::SlotMove { spill, reg: reg.num(), class, slot })
+    }
+
+    fn slot_named(&self, inst: &Inst) -> bool {
+        self.slot_move(inst).is_some() || matches!(inst, Inst::At { at: Known::Frame(FrameRef::Spill(_)), .. })
+    }
+
+    fn slot_changed(&self, inst: &Inst) -> Option<u32> {
+        match inst {
+            Inst::At { at: Known::Frame(FrameRef::Spill(slot)), inst } if matches!(**inst, Inst::StoreImm { .. }) => {
+                Some(*slot)
+            }
+            _ => None,
+        }
+    }
+
+    fn own_slot(&self, inst: &Inst) -> Option<u32> {
+        match *inst {
+            Inst::LoadFrame { kind: Kind::Int | Kind::F64, at: FrameRef::InArg(at), .. } => Some(OF_CALLER + at),
+            _ => None,
         }
     }
 
@@ -247,6 +292,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
+    let f = &*ryvex_codegen::cpu::refuse_floats(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "i686", true)?;
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for: all
@@ -257,7 +303,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The fused multiplication-additions: `vfmadd231sd` with FMA, else a
     // call to `fma`.
     let f = &*ryvex_codegen::fma::expand(f, &lower::native_fma);
-    ryvex_codegen::results::refuse_convs(f, "i686", &[])?;
+    ryvex_codegen::results::refuse_convs(f, "i686", &[1, 2, 3].map(ryvex_ir::Conv::Regparm))?;
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
     let prepared = Prepared::for_arch(f, Arch::I686);
@@ -267,13 +313,23 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // A function that reaches the arguments of its caller
     // (`Inst::StackArgs`) may read the address of its own frame, where the
     // frame pointer of the caller is expected: it is made so too.
-    let realign = ryvex_codegen::realign::current() || f.stack_args().is_some();
+    // Code without the registers of SSE for a stack aligned to 4 bytes
+    // alone (-mpreferred-stack-boundary=2 of the kernels) needs no more
+    // where none of its variables does.
+    let aligned = |v: &ryvex_ir::InstData| matches!(v.inst, ryvex_ir::Inst::Slot { align, .. } if align > 4);
+    let no_sse = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::NO_SSE);
+    let of_words = ryvex_codegen::realign::current()
+        && no_sse
+        && f.stack_args().is_none()
+        && !dynamic
+        && !prepared.func.insts.iter().any(aligned);
+    let realign = !of_words && (ryvex_codegen::realign::current() || f.stack_args().is_some());
     // The registers of integers the allocator has, at the fewest: ebx
     // holds the address of the global offset table in position-independent
     // code that reaches a symbol.
     let assembly = lower::AsmRegisters { pic, pointer: dynamic || realign, base: dynamic && realign };
     lower::check_asm(&prepared.func, assembly)?;
-    let fewest = Regs { frame_pointer: dynamic || realign, got: pic, base: false };
+    let fewest = Regs { frame_pointer: dynamic || realign, got: pic, base: false, twice: false };
     let registers = (fewest.allocatable(Class::Int).len(), fewest.allocatable(Class::Float).len());
     // Of a function another module may give, the code that runs may not be
     // where the symbol is.
@@ -296,7 +352,12 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // addresses of symbols in the immediates of the instructions.
     known_operands(&mut lowered.code.blocks);
     immediates(&mut lowered.code.blocks, pic);
-    let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
+    let regs = Regs {
+        frame_pointer: dynamic || realign,
+        got: reads_got,
+        base: dynamic && realign,
+        twice: f.calls_returns_twice(),
+    };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     memory_immediates(&mut lowered.code.blocks, &regs.scratch(Class::Int));
     let returns = |i: &Inst| matches!(i, Inst::Ret { .. });
@@ -314,9 +375,13 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
                 || (reads_got && r == EBX)
         })
         .collect();
-    // From esp up: outgoing arguments, the temporary area, spills, slots.
-    let tmp = lowered.outgoing.next_multiple_of(16);
-    let spill_base = tmp + 16;
+    // From esp up: outgoing arguments, the temporary area where it is used,
+    // spills, slots. (No float: no temporary area.)
+    let insts = || lowered.code.blocks.iter().flat_map(|b| &b.insts);
+    let temporary = if !of_words && insts().any(Inst::needs_temporary) { 16 } else { 0 };
+    let calls = lowered.outgoing > 0 || insts().any(Inst::needs_aligned_stack);
+    let tmp = lowered.outgoing.next_multiple_of(if of_words { 4 } else { 16 });
+    let (spill_base, spill_bytes) = (tmp + temporary, if of_words { 4 } else { 8 });
     // esp is aligned to 16 (and ebp, esp at the end of the prologue): a slot
     // aligned beyond has its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the last slot,
@@ -329,7 +394,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         lowered.outgoing,
         overalign::FRAME_LIMIT,
     )?;
-    let mut off = spill_base + 8 * alloc.spill_slots;
+    let mut off = spill_base + spill_bytes * alloc.spill_slots;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];
     let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
@@ -343,31 +408,59 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // registers are above the frame (or, with the stack realigned, the
     // frame starts from esp aligned by the prologue).
     let above = 4 + 4 * saved.len() as u32;
-    let size = if realign { off.next_multiple_of(16) } else { (off + above).next_multiple_of(16) - above };
-    let frame =
-        Frame { slot_offsets, slot_places, tmp, spill_base, size, saved, dynamic, realign, pic, got: reads_got };
+    let size = match (of_words, realign) {
+        (true, _) => off.next_multiple_of(4),
+        (_, true) => off.next_multiple_of(16),
+        // Nothing in memory, and nothing called.
+        _ if off == 0 && !calls && !dynamic => 0,
+        _ => (off + above).next_multiple_of(16) - above,
+    };
+    let frame = Frame {
+        slot_offsets,
+        slot_places,
+        tmp,
+        spill_base,
+        spill_bytes,
+        size,
+        saved,
+        dynamic,
+        realign,
+        pic,
+        got: reads_got,
+    };
 
-    let mut asm = Asm::new(lowered.code.blocks.len());
-    asm.prologue(&frame);
-    let mut map = Recorder::new();
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
-        if skipped[bi] {
-            continue;
+    // Written again, with longer jumps, while some short one does not reach.
+    let mut long = vec![];
+    let (mut asm, mut map) = loop {
+        let mut asm = Asm::new(lowered.code.blocks.len());
+        asm.long = long;
+        asm.prologue(&frame);
+        let mut map = Recorder::new();
+        for (bi, block) in lowered.code.blocks.iter().enumerate() {
+            asm.block_at[bi] = asm.code.len();
+            if skipped[bi] {
+                continue;
+            }
+            let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
+            for (i, inst) in block.insts.iter().enumerate() {
+                map.at(block, i, asm.code.len());
+                asm.emit(inst, &frame, next);
+            }
+            map.at(block, block.insts.len(), asm.code.len());
         }
-        let next = (bi + 1..skipped.len()).find(|&b| !skipped[b]);
-        for (i, inst) in block.insts.iter().enumerate() {
-            map.at(block, i, asm.code.len());
-            asm.emit(inst, &frame, next);
+        match asm.finish() {
+            Ok(()) => break (asm, map),
+            Err(longer) => long = longer,
         }
-        map.at(block, block.insts.len(), asm.code.len());
-    }
-    asm.finish();
+    };
     // The values are in their registers, or in their spill slots above esp;
     // an `i64` in two of them.
     map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
-        regalloc::Location::Slot(k) => Some(Loc::Mem(asm.base as u16, frame.offset(FrameRef::Spill(k)))),
+        regalloc::Location::Slot(k) => {
+            let (base, offset) = asm.place(&frame, FrameRef::Spill(k));
+            Some(Loc::Mem(base as u16, offset))
+        }
     });
     // The slots of the IR, at their place above esp (or ebp), rounded for
     // those aligned beyond the frame.
@@ -419,9 +512,7 @@ impl Backend for I686 {
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "i686-linux");
         let pic = ryvex_codegen::pic::current().model.is_relocatable();
         let got = ryvex_codegen::pic::through_got_of(module);
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
+        let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::I686)
             .map(|f| reuse.unwinding(f, || compile(f, pic, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
@@ -440,6 +531,7 @@ impl Backend for I686 {
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(stack_guard());
         }
+        functions.extend(ryvex_codegen::speculation::thunks(&functions, false));
         Ok(Object::of(module, Arch::I686, ryvex_codegen::Os::Linux, functions, data))
     }
 }
@@ -853,7 +945,9 @@ b4:
                 (RelocKind::I386GotPc, GOT_SYMBOL, 3),
                 (RelocKind::I386Got32X, "counter", 0),
                 (RelocKind::I386GotOff, "mine", 0),
-                (RelocKind::I386Plt32, "ext", -4)
+                (RelocKind::I386Plt32, "ext", -4),
+                // Read again after the call, not kept in a register.
+                (RelocKind::I386Got32X, "counter", 0)
             ]
         );
         // Code of fixed address: absolute addresses, relative calls.
@@ -906,8 +1000,8 @@ b4:
             // No `lea r, [ebx + disp32]` of the address (nor `mov r, imm32`:
             // three relocations alone).
             assert!(!code.windows(2).any(|w| w[0] == 0x8d && w[1] & 0xc7 == 0x83), "{code:02x?}");
-            // The store to the slot plus a register: [esp + index + disp].
-            assert!(code.windows(3).any(|w| w[0] == 0x89 && w[1] & 0xc7 == 0x44 && w[2] & 0xc7 == 0x04), "{code:02x?}");
+            // The store to the slot plus a register: [esp + index].
+            assert!(code.windows(3).any(|w| w[0] == 0x89 && w[1] & 0xc7 == 0x04 && w[2] & 0xc7 == 0x04), "{code:02x?}");
         }
     }
 
@@ -1017,7 +1111,7 @@ b4:
         let (compiled, _) = compile(&g, false, &|_| false).unwrap();
         let code = &compiled.code;
         // add dword [esp + disp], k; no `mov esi, [esp + disp]; add esi, k`.
-        assert!(code.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xc7 == 0x84 && w[2] == 0x24), "{code:02x?}");
+        assert!(code.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xc7 == 0x44 && w[2] == 0x24), "{code:02x?}");
         let reloaded = |w: &[u8]| {
             w[..3] == [0x8b, 0x74, 0x24] && w[4..6] == [0x83, 0xc6]
                 || w[..3] == [0x8b, 0xb4, 0x24] && w[7..9] == [0x83, 0xc6]

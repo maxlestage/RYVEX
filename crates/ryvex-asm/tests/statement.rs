@@ -17,7 +17,14 @@ fn target(machine: Machine) -> Target<'static> {
         Aarch64 => (&[8, 9, 10, 11], &[29]),
         Riscv64 | Riscv32 => (&[5, 6, 10, 11], &[0, 3, 4, 8]),
     };
-    Target { machine, pool: Pool { ints, vectors: &[0, 1, 2, 3] }, reserved, frame: !machine.is_riscv(), symbols: true }
+    Target {
+        machine,
+        pool: Pool { ints, vectors: &[0, 1, 2, 3] },
+        reserved,
+        frame: !machine.is_riscv(),
+        symbols: true,
+        by_name: false,
+    }
 }
 
 /// Reads the statement of a function of three integers, whose slot is `v4`.
@@ -131,7 +138,6 @@ fn operands_of_risc_v() {
         refused(m, "asm volatile \"nop\" [] clobber [\"tp\"]", "tp");
         refused(m, "asm volatile \"mv t0, %b0\" [in r v1]", "%b0");
         refused(m, "asm volatile \"mv t0, %1\" [in r v1]", "operand 1");
-        refused(m, "asm volatile \"here: nop\" []", "label here");
     }
     let bytes = |text: &str| {
         let s = read(Riscv64, &format!("asm volatile \"{text}\" []"))?;
@@ -160,7 +166,6 @@ fn what_cannot_be_done_is_refused() {
     refused(X86_64, "asm volatile \"incl %1\" [in r v1]", "operand 1");
     refused(X86_64, "asm volatile \"incl %Z0\" [in r v1]", "%Z0");
     refused(X86_64, "asm volatile \"frob %0\" [in r v1]", "frob");
-    refused(X86_64, "asm volatile \"here: nop\" []", "label here");
     refused(I686, "asm volatile \"incb %b0\" [in \"esi\" v1]", "sil");
     let mut windows = target(X86_64);
     windows.symbols = false;

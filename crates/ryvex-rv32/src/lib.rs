@@ -254,8 +254,9 @@ impl Backend for Rv32 {
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv32-linux");
         let got = ryvex_codegen::pic::through_got_of(module);
-        let mut functions =
-            module.functions.iter().map(|f| reuse.plain(f, || compile(f, &got))).collect::<Result<Vec<_>>>()?;
+        let mut functions = ryvex_codegen::prepare::compiled(module, Arch::Riscv32)
+            .map(|f| reuse.plain(f, || compile(f, &got)))
+            .collect::<Result<Vec<_>>>()?;
         // The addresses of the thread-local variables it reaches.
         functions.extend(ryvex_rv64::helpers::tls_functions_of(module, 4));
         // The atomic operations it calls.

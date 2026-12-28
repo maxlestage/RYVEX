@@ -24,8 +24,10 @@ enum At {
     Tied(usize),
     /// A condition of the flags after the statement.
     Flag(String),
-    /// In two registers of x86, eax and edx.
-    Pair,
+    /// In two registers, the lower half in the first: eax and edx for the
+    /// `A` of x86, any two for a value of two registers where one is asked
+    /// (GCC takes two that follow each other; the text names the first).
+    Pair(AsmPlace, AsmPlace),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,29 @@ pub(crate) fn machine(conv: Conv) -> Option<Machine> {
         Conv::Ilp32d => Some(Machine::Riscv32),
         _ => None,
     }
+}
+
+/// The text with `to` where it names the operand `number`, with a letter
+/// before the number or none.
+fn named(text: &str, number: usize, to: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('%') {
+        let after = &rest[at + 1..];
+        let letter = after.starts_with(|c: char| c.is_ascii_alphabetic()) as usize;
+        let digits = after[letter..].bytes().take_while(u8::is_ascii_digit).count();
+        let end = at + 1 + letter + digits;
+        if after[letter..letter + digits].parse() == Ok(number) {
+            out.push_str(&rest[..at]);
+            out.push_str(to);
+            rest = &rest[end..];
+        } else {
+            // A percent sign written twice is one that names nothing.
+            let end = if after.starts_with('%') { at + 2 } else { end };
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out + rest
 }
 
 impl FnGen<'_> {
@@ -208,7 +233,7 @@ impl FnGen<'_> {
             return Some(At::Constant(c.constants.clone()));
         }
         if c.pair && self.size(ty) == 2 * self.word() && ty.is_integer() {
-            return Some(At::Pair);
+            return Some(At::Pair(AsmPlace::Fixed("eax".into()), AsmPlace::Fixed("edx".into())));
         }
         let place = if c.pair { Some(AsmPlace::Fixed("eax".into())) } else { c.register.clone() };
         if let Some(mut place) = place {
@@ -224,6 +249,11 @@ impl FnGen<'_> {
             }
             if self.in_bank(ty, bank).is_some() {
                 return Some(At::Register(place, bank));
+            }
+            let two = place == AsmPlace::Class(AsmClass::Int) && bank == Bank::Int;
+            let machine = self.machine().is_some_and(|m| m.is_x86() || m == Machine::Riscv32);
+            if two && machine && ty.is_integer() && self.size(ty) == 2 * self.word() {
+                return Some(At::Pair(place.clone(), place));
             }
         }
         if c.memory && !matches!(arg.value.kind, ExprKind::Member(_, ref f) if f.bits.is_some()) {
@@ -541,9 +571,29 @@ impl FnGen<'_> {
         // The place of the second register of each pair among the hidden
         // operands.
         let mut seconds: HashMap<usize, usize> = HashMap::new();
+        // The variables that name a register, once read.
+        let mut held: HashMap<(u32, T), Value> = HashMap::new();
+        let in_register = |e: &Expr| match Self::uncast(e).kind {
+            ExprKind::Local(id) => self.def.locals[id as usize].register.is_some().then_some(id),
+            _ => None,
+        };
+        let registers: Vec<Option<u32>> = args.iter().map(|a| in_register(&a.value)).collect();
         for (i, (arg, at)) in a.outputs.iter().zip(&places).enumerate() {
             let ty = &arg.value.ty;
             let c = &constraints[i];
+            // A variable of file scope that is a register: named in the
+            // text by its name, and no register of the statement.
+            if let ExprKind::Register(name) = &arg.value.kind {
+                if !matches!(at, At::Register(..)) || !c.read {
+                    return err(arg.value.loc, format!("the register '{name}' is an output of inline assembly"));
+                }
+                let sign = if machine.is_some_and(Machine::is_x86) { "%%" } else { "" };
+                text = named(&text, i, &format!("{sign}{name}"));
+                let nothing = self.iconst(T::I32, 0);
+                operands.push(AsmOperand::In { value: nothing, place: AsmPlace::Constant(AsmConstant::ANY.into()) });
+                objects.push(None);
+                continue;
+            }
             // The stack pointer is not written: a statement that names it
             // only says that it needs it.
             let stack = match arg.value.kind {
@@ -562,18 +612,18 @@ impl FnGen<'_> {
                             Some(v) => self.in_register(v, t),
                             None => self.asm_load(lv, ty, t),
                         };
+                        held.extend(registers[i].map(|id| ((id, t), value)));
                         hidden.push(AsmOperand::Tied { value, to: i as u32 });
                     }
                     if stack.is_none() {
                         results.push((i, lv, ty, Written::Scalar));
                     }
                 }
-                At::Pair => {
-                    let place = |n: &str| AsmPlace::Fixed(n.into());
-                    operands.push(AsmOperand::Out { ty: half, place: place("eax"), early: c.early });
+                At::Pair(low, high) => {
+                    operands.push(AsmOperand::Out { ty: half, place: low.clone(), early: c.early });
                     seconds.insert(i, hidden.len());
                     let second = (count + hidden.len()) as u32;
-                    hidden.push(AsmOperand::Out { ty: half, place: place("edx"), early: c.early });
+                    hidden.push(AsmOperand::Out { ty: half, place: high.clone(), early: c.early });
                     if c.read {
                         let (lo, hi) = self.asm_halves(lv);
                         hidden.push(AsmOperand::Tied { value: lo, to: i as u32 });
@@ -619,14 +669,17 @@ impl FnGen<'_> {
                 }
                 At::Register(place, bank) => {
                     let t = self.in_bank(ty, *bank).expect("checked");
-                    let value = self.asm_value(e, t)?;
+                    let value = match registers[i].and_then(|id| held.get(&(id, t))) {
+                        Some(&value) => value,
+                        None => self.asm_value(e, t)?,
+                    };
+                    held.extend(registers[i].map(|id| ((id, t), value)));
                     operands.push(AsmOperand::In { value, place: place.clone() });
                 }
-                At::Pair => {
+                At::Pair(low, high) => {
                     let (lo, hi) = self.asm_input_halves(e)?;
-                    let place = |n: &str| AsmPlace::Fixed(n.into());
-                    operands.push(AsmOperand::In { value: lo, place: place("eax") });
-                    hidden.push(AsmOperand::In { value: hi, place: place("edx") });
+                    operands.push(AsmOperand::In { value: lo, place: low.clone() });
+                    hidden.push(AsmOperand::In { value: hi, place: high.clone() });
                 }
                 At::Tied(n) => match &places[*n] {
                     // The object of the output starts with the value.
@@ -639,7 +692,7 @@ impl FnGen<'_> {
                         starts.push((lv, from, self.size(ty), self.types.align(ty).min(self.types.align(to))));
                         operands.push(self.asm_place(lv, &constraints[*n], e.loc)?);
                     }
-                    At::Pair => {
+                    At::Pair(..) => {
                         let (lo, hi) = self.asm_input_halves(e)?;
                         operands.push(AsmOperand::Tied { value: lo, to: *n as u32 });
                         let second = (count + seconds[n]) as u32;

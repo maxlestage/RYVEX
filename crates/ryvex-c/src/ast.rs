@@ -3,7 +3,7 @@
 
 use crate::FpContract;
 use crate::diag::Loc;
-use crate::types::{Cv, Field, FuncType, NamedAlign, Qualifiers, Type, Types};
+use crate::types::{BitUnit, Cv, Field, FuncType, NamedAlign, Qualifiers, Type, Types};
 use ryvex_codegen::Os;
 pub use ryvex_codegen::quad::FloatClass;
 use ryvex_ir::{Inline, Linkage};
@@ -366,13 +366,12 @@ pub struct InitItem {
 
 impl InitItem {
     /// The number of its bytes; of a bit-field, those of its unit up to the
-    /// last one that holds it (the unit of one in a packed structure may go
-    /// past the end of the structure).
+    /// last one that holds it.
     pub fn bytes(&self, types: &Types) -> u64 {
         match &self.kind {
             InitKind::Bytes(b) => b.len() as u64,
-            InitKind::Scalar(e, Some((low, _))) if types.big_endian => types.size(&e.ty) - u64::from(low / 8),
-            InitKind::Scalar(_, Some((low, width))) => u64::from((low + width).div_ceil(8)),
+            InitKind::Scalar(_, Some(unit)) if types.big_endian => u64::from(unit.bytes - unit.low / 8),
+            InitKind::Scalar(_, Some(unit)) => u64::from((unit.low + unit.width).div_ceil(8)),
             InitKind::Scalar(e, _) | InitKind::Copy(e) => types.size(&e.ty),
         }
     }
@@ -380,9 +379,9 @@ impl InitItem {
 
 #[derive(Clone, Debug)]
 pub enum InitKind {
-    /// A scalar, converted to its type; for a bit-field, its place (offset
-    /// of the low bit in the unit at `offset`, width).
-    Scalar(Expr, Option<(u32, u32)>),
+    /// A scalar, converted to its type; for a bit-field, its place in the
+    /// unit at `offset`.
+    Scalar(Expr, Option<BitUnit>),
     /// Bytes (a string in a character array), of elements of the size given.
     Bytes(Vec<u8>),
     /// A whole structure, copied from an expression of its type.
@@ -716,6 +715,9 @@ pub struct Unit {
     /// nothing of the unit names them: `true` for those the linker keeps too
     /// (`retain`).
     pub used: HashMap<Rc<str>, bool>,
+    /// Those of them that are variables of a block, with the function they
+    /// are in: they go with it.
+    pub used_in: HashMap<Rc<str>, Rc<str>>,
     /// The other names of its definitions (`__attribute__((alias(...)))`,
     /// `#pragma weak name = target`), in the order of their declarations.
     /// Those that are weak are in [`Types::weak`], as the other symbols.
@@ -756,6 +758,9 @@ pub struct Unit {
     /// `target` may use, by symbol, in place of those of the command line
     /// ([`ryvex_ir::Function::cpu`]).
     pub targets: HashMap<Rc<str>, ryvex_codegen::cpu::Features>,
+    /// The functions that a declaration says not to return (`noreturn`), by
+    /// symbol: nothing is after a call of one.
+    pub noreturns: HashSet<Rc<str>>,
     /// The target emulates thread-local variables (Android below API level
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable

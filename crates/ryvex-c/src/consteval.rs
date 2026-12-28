@@ -190,8 +190,17 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                 (Const::Addr(s, o), Const::Addr(t, p)) if s == t => match op {
                     BinOp::Eq => int((o == p) as u128),
                     BinOp::Ne => int((o != p) as u128),
+                    BinOp::Sub => int((o - p) as i128 as u128),
                     _ => None,
                 },
+                // Of an address converted to an integer that holds it.
+                (Const::Addr(s, o), Const::Int(n)) if matches!(op, BinOp::Add | BinOp::Sub) => {
+                    let n = if *op == BinOp::Sub { (n as i64).wrapping_neg() } else { n as i64 };
+                    Some(Const::Addr(s, o.wrapping_add(n)))
+                }
+                (Const::Int(n), Const::Addr(s, o)) if *op == BinOp::Add => {
+                    Some(Const::Addr(s, o.wrapping_add(n as i64)))
+                }
                 _ => None,
             }
         }

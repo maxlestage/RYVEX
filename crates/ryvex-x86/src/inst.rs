@@ -17,7 +17,7 @@ use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi};
-use ryvex_codegen::{CodeReloc, RelocKind};
+use ryvex_codegen::{CodeReloc, RelocKind, cpu, speculation};
 use ryvex_ir::ByteOrder;
 use std::collections::BTreeMap;
 
@@ -1453,8 +1453,13 @@ pub struct Frame {
     /// The place of each slot (see [`ryvex_codegen::overalign`]): one
     /// aligned beyond the 16 bytes of esp has its address rounded.
     pub slot_places: Vec<Place>,
+    /// The temporary area; the outgoing arguments end there. Its 16 bytes
+    /// are the first of the others where no instruction needs it
+    /// ([`Inst::needs_temporary`]).
     pub tmp: u32,
     pub spill_base: u32,
+    /// Those of a spill slot: 8, or 4 in code that has integers alone.
+    pub spill_bytes: u32,
     /// The bytes `sub esp` takes.
     pub size: u32,
     /// The registers pushed by the prologue, in order.
@@ -1481,6 +1486,24 @@ pub struct Frame {
     pub got: bool,
 }
 
+impl Inst {
+    /// Whether the instruction passes a value by the temporary area.
+    pub fn needs_temporary(&self) -> bool {
+        match self {
+            Inst::Ret { x87, .. } => x87.is_some(),
+            Inst::CallSym { x87, .. } | Inst::CallReg { x87, .. } => x87.is_some(),
+            Inst::FromCall { .. } | Inst::I64ToF { .. } | Inst::FToInt { .. } => true,
+            Inst::At { at, inst } => matches!(at, Known::Frame(FrameRef::Tmp(_))) || inst.needs_temporary(),
+            _ => false,
+        }
+    }
+
+    /// Whether the instruction calls, or may.
+    pub fn needs_aligned_stack(&self) -> bool {
+        matches!(self, Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Asm(_) | Inst::UnwindTo { .. })
+    }
+}
+
 impl Frame {
     /// The frame address (CFA, the stack pointer before the call) is esp
     /// plus this in the body: the frame, the registers pushed, the return
@@ -1501,13 +1524,19 @@ impl Frame {
     pub fn offset(&self, at: FrameRef) -> i32 {
         (match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
-            FrameRef::Spill(i) => self.spill_base + 8 * i,
+            FrameRef::Spill(i) if i >= OF_CALLER => return self.offset(FrameRef::InArg(i - OF_CALLER)),
+            FrameRef::Spill(i) => self.spill_base + self.spill_bytes * i,
             FrameRef::Tmp(k) => self.tmp + k,
             FrameRef::InArg(k) if self.realign => 8 + k,
             FrameRef::InArg(k) => self.size + 4 * self.saved.len() as u32 + 4 + k,
         }) as i32
     }
 }
+
+/// The number, among the spill slots, of the first byte of the arguments
+/// the caller gave on the stack: one of them that nothing writes stays
+/// there ([`ryvex_codegen::regalloc::RegInfo::own_slot`]).
+pub const OF_CALLER: u32 = 1 << 30;
 
 /// What the entries of a table of jumps are counted from.
 #[derive(Clone, Debug, PartialEq)]
@@ -1554,8 +1583,15 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
-    /// (position of the rel32, block)
-    pub fixups: Vec<(usize, usize)>,
+    /// The jumps to blocks, to patch once the blocks are placed.
+    pub fixups: Vec<Fixup>,
+    /// The jumps to blocks that need a distance of 4 bytes, by their number
+    /// in the order of the code; the others have one of 1 byte. The
+    /// function is written with short ones everywhere, then again, until
+    /// each reaches ([`Asm::finish`]).
+    pub long: Vec<bool>,
+    /// How many jumps to blocks are written.
+    jumps: usize,
     /// The tables of jumps, written after the code; and where each of their
     /// jumps has the place of its table (disp32), the number of the table,
     /// and the relocation there if any.
@@ -1580,6 +1616,17 @@ pub struct Asm {
     /// The jumps by a register are checked
     /// ([`ryvex_codegen::branch_protection::Protection::branch`]).
     branches: bool,
+    /// The code is for the mode of 16 bits ([`Asm::halve`]).
+    half: bool,
+}
+
+/// A jump to a block: where its distance is written, on 1 byte or on 4
+/// (`long`), and its number in the order of the code.
+pub struct Fixup {
+    pub at: usize,
+    pub block: usize,
+    pub long: bool,
+    pub jump: usize,
 }
 
 /// A memory operand: `[base + index + disp]`, the displacement an offset,
@@ -1635,6 +1682,8 @@ impl Asm {
             relocs: vec![],
             block_at: vec![0; blocks],
             fixups: vec![],
+            long: vec![],
+            jumps: 0,
             tables: Tables::default(),
             table_fixups: vec![],
             bases: BTreeMap::new(),
@@ -1643,7 +1692,15 @@ impl Asm {
             base: ESP,
             at: None,
             branches: ryvex_codegen::branch_protection::current().branch,
+            half: cpu::current().has(cpu::Features::HALF),
         }
+    }
+
+    /// Instructions of [`speculation`].
+    fn with_relocs(&mut self, (code, relocs): speculation::Code) {
+        let at = self.code.len() as u32;
+        self.code.extend(code);
+        self.relocs.extend(relocs.into_iter().map(|r| CodeReloc { offset: at + r.offset, ..r }));
     }
 
     /// `endbr32`, where a jump or a call by a register may come, when the
@@ -1666,6 +1723,7 @@ impl Asm {
     pub fn place(&self, frame: &Frame, at: FrameRef) -> (u8, i32) {
         match at {
             FrameRef::InArg(_) if frame.realign => (EBP, frame.offset(at)),
+            FrameRef::Spill(i) if frame.realign && i >= OF_CALLER => (EBP, frame.offset(at)),
             _ => (self.base, frame.offset(at)),
         }
     }
@@ -1793,10 +1851,19 @@ impl Asm {
         }
     }
 
+    /// A jump to block `target`, `op` its opcode of a distance of 4 bytes:
+    /// written with one of 1 byte unless [`Asm::long`] says that it does
+    /// not reach.
     fn jump_to(&mut self, op: &[u8], target: usize) {
-        self.code.extend_from_slice(op);
-        self.fixups.push((self.code.len(), target));
-        self.d(0);
+        let (jump, long) = (self.jumps, self.long.get(self.jumps).copied().unwrap_or(false));
+        self.jumps += 1;
+        if long {
+            self.code.extend_from_slice(op);
+        } else {
+            self.b(if let [0x0f, cc] = op { cc - 0x10 } else { 0xeb });
+        }
+        self.fixups.push(Fixup { at: self.code.len(), block: target, long, jump });
+        if long { self.d(0) } else { self.b(0) }
     }
 
     /// A forward jump inside a pseudo-instruction: gives where to patch it.
@@ -1876,7 +1943,50 @@ impl Asm {
         self.rr(&[0x87], src, t);
     }
 
+    /// Makes the code from the offset `start` that of the mode of 16 bits
+    /// ([`ryvex_asm::half`]), if the function is for it, and moves what was
+    /// noted of it.
+    fn halve(&mut self, start: usize) {
+        if !self.half {
+            return;
+        }
+        let (code, moves) = ryvex_asm::half(&self.code[start..]).expect("instructions of the backend");
+        let end = self.code.len();
+        // Where something after the start of an instruction is, or its start.
+        let place = |at: usize| {
+            if at < start || at == end {
+                return if at < start { at } else { start + code.len() };
+            }
+            let m = moves[moves.partition_point(|m| m.from <= at - start) - 1];
+            let inside = at - start - m.from;
+            start + m.to + if inside == 0 { 0 } else { inside.wrapping_add_signed(m.by) }
+        };
+        for r in self.relocs.iter_mut().rev().take_while(|r| r.offset as usize >= start) {
+            r.offset = place(r.offset as usize) as u32;
+        }
+        for f in self.fixups.iter_mut().rev().take_while(|f| f.at >= start) {
+            f.at = place(f.at);
+        }
+        for r in self.cfi.iter_mut().rev().take_while(|r| r.0 as usize >= start) {
+            r.0 = place(r.0 as usize) as u32;
+        }
+        for c in self.calls.iter_mut().rev().take_while(|c| c.end as usize > start) {
+            (c.start, c.end) = (place(c.start as usize) as u32, place(c.end as usize) as u32);
+        }
+        self.code.splice(start.., code);
+    }
+
+    /// The code of an instruction.
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
+        let start = self.code.len();
+        self.emit_whole(inst, frame, next_block);
+        // Inline assembly is written for that mode.
+        if !matches!(inst, Inst::Asm(_)) {
+            self.halve(start);
+        }
+    }
+
+    fn emit_whole(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         if let Inst::At { at, inst } = inst {
             // The register added to the address, if any.
             let index = inst.clone().base().map(|r| r.num()).filter(|&r| r != KNOWN);
@@ -1892,7 +2002,7 @@ impl Asm {
                     Mem { base: Some(base), index, off, reloc: None }
                 }
             });
-            self.emit(inst, frame, next_block);
+            self.emit_whole(inst, frame, next_block);
             debug_assert!(self.at.is_none(), "{inst:?} has no memory operand of one register");
             return;
         }
@@ -2132,7 +2242,10 @@ impl Asm {
             }
             Inst::CallReg { target, pop, x87, .. } => {
                 let at = self.code.len() as u32;
-                self.rr(&[0xff], 2, n(*target));
+                match speculation::by_register(n(*target), true, false) {
+                    Some(code) => self.with_relocs(code),
+                    None => self.rr(&[0xff], 2, n(*target)),
+                }
                 self.calls.push(CallSite { start: at, end: self.code.len() as u32, pad: None });
                 self.after_call(*pop, *x87, frame);
             }
@@ -2205,7 +2318,8 @@ impl Asm {
                 if self.branches {
                     self.b(0x3e);
                 }
-                self.rr(&[0xff], 4, n(*to))
+                self.rr(&[0xff], 4, n(*to));
+                self.code.extend(speculation::after_jump());
             }
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
@@ -2227,12 +2341,7 @@ impl Asm {
                 } else {
                     self.epilogue(frame);
                 }
-                if *pop > 0 {
-                    self.b(0xc2);
-                    self.code.extend_from_slice(&pop.to_le_bytes());
-                } else {
-                    self.b(0xc3);
-                }
+                self.with_relocs(speculation::ret(*pop, false));
                 self.rule(Cfi::Restore);
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
@@ -2503,6 +2612,12 @@ impl Asm {
 
     /// The prologue: the registers to keep pushed, then the frame taken.
     pub fn prologue(&mut self, frame: &Frame) {
+        let start = self.code.len();
+        self.prologue_whole(frame);
+        self.halve(start);
+    }
+
+    fn prologue_whole(&mut self, frame: &Frame) {
         self.landing();
         if frame.realign {
             return self.realigned_prologue(frame);
@@ -2593,11 +2708,22 @@ impl Asm {
         self.d(0);
     }
 
-    /// Patches the jumps once every block has its place.
-    pub fn finish(&mut self) {
-        for &(at, b) in &self.fixups {
-            let rel = self.block_at[b] as i64 - (at as i64 + 4);
-            self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+    /// Patches the jumps once every block has its place, and writes the
+    /// tables; if a short jump does not reach, gives [`Asm::long`] for the
+    /// function to be written again, with that jump long.
+    pub fn finish(&mut self) -> Result<(), Vec<bool>> {
+        let rel = |f: &Fixup| self.block_at[f.block] as i64 - (f.at as i64 + if f.long { 4 } else { 1 });
+        let far = self.fixups.iter().filter(|f| !f.long && i8::try_from(rel(f)).is_err());
+        let far: Vec<usize> = far.map(|f| f.jump).collect();
+        if !far.is_empty() {
+            let mut long = std::mem::take(&mut self.long);
+            long.resize(self.jumps.max(long.len()), false);
+            far.into_iter().for_each(|j| long[j] = true);
+            return Err(long);
+        }
+        for f in &self.fixups {
+            let (rel, bytes) = (rel(f), if f.long { 4 } else { 1 });
+            self.code[f.at..f.at + bytes].copy_from_slice(&rel.to_le_bytes()[..bytes]);
         }
         let places = self.tables.places(self.code.len());
         for &(at, table, reloc) in &self.table_fixups {
@@ -2608,6 +2734,7 @@ impl Asm {
             }
         }
         self.tables.write(&mut self.code, &self.block_at, ByteOrder::Little);
+        Ok(())
     }
 }
 
@@ -2628,6 +2755,7 @@ mod tests {
             slot_places: vec![],
             tmp: 16,
             spill_base: 32,
+            spill_bytes: 8,
             size: 32,
             saved: vec![],
             dynamic: false,

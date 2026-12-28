@@ -23,6 +23,10 @@
 //!   the global offset table in code of position, as any variable of
 //!   another module.
 //!
+//! or where the options of a kernel say it is ([`Guard::At`],
+//! `-mstack-protector-guard-reg=` and the like), which a statement of
+//! assembly in the function reads.
+//!
 //! [`protect`] adds the check to a function of the IR, after the optimizer
 //! (which would keep the copy in a register): a slot for the copy, the
 //! canary stored in it at the entry, and before each `ret` the canary read
@@ -48,7 +52,7 @@
 //! protected, but with `-all` ([`protect_module`]).
 
 use crate::{Arch, Os, Target};
-use ryvex_ir::{Block, Function, ICond, Inst, Module, Term, Type, Value};
+use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Block, Function, ICond, Inst, Module, Term, Type, Value};
 
 /// The function of the C library a check that fails calls: it does not
 /// return.
@@ -75,12 +79,86 @@ pub use ryvex_ir::StackProtector as Level;
 pub use ryvex_ir::{Holds, StackProtect};
 
 /// Where a target keeps the canary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Guard {
     /// In the block of the running thread: read by [`GUARD_FUNCTION`].
     Thread,
     /// In the variable [`GUARD_SYMBOL`].
     Global,
+    /// Where the instructions of this text read it, into `%0` ([`Options`]).
+    At(String),
+}
+
+/// `-mstack-protector-guard=` and the options that go with it, as GCC and
+/// clang have them for kernels: `-reg=`, `-offset=` and `-symbol=`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub kind: Option<String>,
+    pub reg: Option<String>,
+    pub offset: Option<i32>,
+    pub symbol: Option<String>,
+}
+
+impl Options {
+    /// Where they say the canary is; `None` when they say nothing.
+    pub fn guard(&self, target: Target) -> std::result::Result<Option<Guard>, String> {
+        if *self == Options::default() {
+            return Ok(None);
+        }
+        let wrong = |what: &str| Err(format!("-mstack-protector-guard{what}: not for {}", target.arch.name()));
+        let reg = self.reg.as_deref();
+        let kind = self.kind.as_deref();
+        if kind == Some("global") {
+            return Ok(Some(Guard::Global));
+        }
+        let at = self.offset;
+        Ok(Some(Guard::At(match target.arch {
+            Arch::X86_64 | Arch::I686 => {
+                let long = target.arch == Arch::X86_64;
+                let reg = match reg.unwrap_or(if long { "fs" } else { "gs" }) {
+                    reg @ ("fs" | "gs") => reg,
+                    reg => return wrong(&format!("-reg={reg}")),
+                };
+                if kind.is_some_and(|k| k != "tls") {
+                    return wrong(&format!("={}", kind.unwrap_or_default()));
+                }
+                let place = match (&self.symbol, at) {
+                    (Some(s), at) => format!("{s}{:+}{}", at.unwrap_or(0), if long { "(%%rip)" } else { "" }),
+                    (None, at) => at.unwrap_or(if long { 0x28 } else { 0x14 }).to_string(),
+                };
+                format!("mov{} %%{reg}:{place}, %0", if long { "q" } else { "l" })
+            }
+            Arch::Aarch64 if kind == Some("sysreg") && self.symbol.is_none() => {
+                let reg = reg.unwrap_or("sp_el0");
+                if !reg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    return wrong(&format!("-reg={reg}"));
+                }
+                format!("mrs %0, {reg}\n\tldr %0, [%0, #{}]", at.unwrap_or(0))
+            }
+            Arch::Riscv64 | Arch::Riscv32 if kind.is_none_or(|k| k == "tls") && self.symbol.is_none() => {
+                let reg = match reg.unwrap_or("tp") {
+                    reg @ ("tp" | "gp") => reg,
+                    reg => return wrong(&format!("-reg={reg}")),
+                };
+                let load = if target.arch == Arch::Riscv64 { "ld" } else { "lw" };
+                format!("{load} %0, {}({reg})", at.unwrap_or(0))
+            }
+            _ => return wrong(&kind.map_or_else(|| "-reg".into(), |k| format!("={k}"))),
+        })))
+    }
+}
+
+/// The statement that reads the canary by the text of [`Guard::At`].
+fn read_at(template: &str, t: Type) -> Asm {
+    Asm {
+        template: template.into(),
+        intel: false,
+        volatile: true,
+        memory: false,
+        anywhere: false,
+        operands: vec![AsmOperand::Out { ty: t, place: AsmPlace::Class(AsmClass::Int), early: false }],
+        clobbers: vec![],
+    }
 }
 
 /// Where the canary of a target is, as clang reads it; `None` where RYVEX
@@ -105,13 +183,14 @@ fn word(target: Target) -> Type {
 }
 
 /// Reads the canary into the function (the instruction, in no block yet).
-fn read_canary(f: &mut Function, guard: Guard, t: Type) -> Vec<Value> {
+fn read_canary(f: &mut Function, guard: &Guard, t: Type) -> Vec<Value> {
     match guard {
         Guard::Thread => vec![f.add_inst(Inst::Call(GUARD_FUNCTION.into(), vec![], false), Some(t))],
         Guard::Global => {
             let addr = f.add_inst(Inst::Addr(GUARD_SYMBOL.into()), Some(Type::Ptr));
             vec![addr, f.add_inst(Inst::Load(addr, 0), Some(t))]
         }
+        Guard::At(text) => vec![f.add_inst(Inst::Asm(Box::new(read_at(text, t))), Some(t))],
     }
 }
 
@@ -120,8 +199,15 @@ fn read_canary(f: &mut Function, guard: Guard, t: Type) -> Vec<Value> {
 /// canary read again; [`FAIL`] is called when they differ. Nothing for a
 /// target without [`guard`].
 pub fn protect(f: &mut Function, target: Target) {
-    let Some(guard) = guard(target) else { return };
-    if f.blocks.is_empty() || guard_slot(f).is_some() {
+    if let Some(guard) = guard(target) {
+        protect_with(f, target, &guard);
+    }
+}
+
+/// [`protect`], the canary being where `guard` says.
+fn protect_with(f: &mut Function, target: Target, guard: &Guard) {
+    let fails = |v: &Value| matches!(f.inst(*v), Inst::Call(name, ..) if name == FAIL);
+    if f.blocks.is_empty() || f.blocks.iter().flat_map(|b| &b.insts).any(fails) {
         return;
     }
     let t = word(target);
@@ -180,6 +266,9 @@ pub fn guard_slot(f: &Function) -> Option<Value> {
         let canary = match f.inst(value) {
             Inst::Call(name, args, _) => name == GUARD_FUNCTION && args.is_empty(),
             Inst::Load(addr, 0) => matches!(f.inst(*addr), Inst::Addr(s) if s == GUARD_SYMBOL),
+            // The statement of [`read_at`], or one that a program writes as
+            // it is: its slot is then the first one, no more.
+            Inst::Asm(asm) => **asm == read_at(&asm.template, f.value_type(value)),
             _ => false,
         };
         canary.then_some(slot)
@@ -262,9 +351,12 @@ pub fn request(module: &mut Module, level: Level, holds: impl Fn(&str) -> Holds)
 /// every one. Nothing for a target without [`guard`], where the attributes
 /// of LLVM IR (that clang writes for Windows, for one) have no effect.
 pub fn protect_module(module: &mut Module, target: Target) {
-    if guard(target).is_none() {
-        return;
-    }
+    protect_module_with(module, target, None);
+}
+
+/// [`protect_module`], the canary being where `at` says, if it does.
+pub fn protect_module_with(module: &mut Module, target: Target, at: Option<&Guard>) {
+    let Some(guard) = at.cloned().or_else(|| guard(target)) else { return };
     for f in &mut module.functions {
         if f.blocks.is_empty() || !f.protect.wanted() {
             continue;
@@ -272,7 +364,7 @@ pub fn protect_module(module: &mut Module, target: Target) {
         let frame =
             f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. } | Inst::Alloca(..)));
         if frame || f.protect.level == Level::All {
-            protect(f, target);
+            protect_with(f, target, &guard);
         }
     }
 }

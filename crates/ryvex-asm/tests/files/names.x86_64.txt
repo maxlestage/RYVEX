@@ -1,0 +1,19 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 74 group None
+     0 89c389d801d8c5e5d4dbc5e5d41e62f1d548d4ed62f1d548d46e0190488d05f8
+    20 ffffff488d48084883e8016800000000488d88000000008b4808b80c00000048
+    40 81f90c00000000000000
+    2c reloc 11 .data#1 +0
+    33 reloc 2 .q#3 +35
+    46 reloc 2 .q#3 +54
+.data#1: kind 1 flags 0x3 entry 0 align 1 size 16 group None
+     0 00000000000000000000000000000000
+.q#3: kind 1 flags 0x3 entry 0 align 1 size 28 group None
+     0 0100000002000000000000000300000000000000dcffffff0605ffff
+aa: .data#1 0x0 size 0 binding 0 kind 0 other 0
+bb: .data#1 0x8 size 0 binding 0 kind 0 other 0
+ff: .text#0 0x1b size 0 binding 0 kind 0 other 0
+cc: .text#0 0x1c size 0 binding 0 kind 0 other 0
+yy: .q#3 0x4 size 0 binding 0 kind 0 other 0
+xx: .q#3 0xc size 0 binding 0 kind 0 other 0
+zz: .q#3 0x10 size 0 binding 0 kind 0 other 0
+ww: .q#3 0x1c size 0 binding 0 kind 0 other 0

@@ -5,7 +5,7 @@ use ryvex_codegen::layout;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
-use ryvex_codegen::{CodeReloc, RelocKind};
+use ryvex_codegen::{CodeReloc, RelocKind, speculation};
 use std::collections::BTreeMap;
 
 // General registers 0 to 15 in the order of the encoding, XMM registers 16 to 31.
@@ -2646,6 +2646,13 @@ impl Asm {
         }
     }
 
+    /// Instructions of [`speculation`].
+    fn with_relocs(&mut self, (code, relocs): speculation::Code) {
+        let at = self.code.len() as u32;
+        self.code.extend(code);
+        self.relocs.extend(relocs.into_iter().map(|r| CodeReloc { offset: at + r.offset, ..r }));
+    }
+
     /// `endbr64`, where a jump or a call by a register may come, when the
     /// processor is to check them ([`ryvex_codegen::branch_protection`]).
     pub fn landing(&mut self) {
@@ -2755,7 +2762,11 @@ impl Asm {
         if let Some(p) = prefix {
             self.b(p);
         }
-        self.rex(w, reg, base, byte_regs);
+        // The base is no register of one byte.
+        self.rex(w, reg, base, false);
+        if byte_regs && !w && !hi(reg) && !hi(base) && (4..8).contains(&reg.num()) {
+            self.b(0x40);
+        }
         self.code.extend_from_slice(op);
         self.modrm_mem(reg.num(), base, off);
     }
@@ -3613,7 +3624,10 @@ impl Asm {
             Inst::CallReg { target, ymm, .. } => {
                 self.vzeroupper(*ymm);
                 let start = self.code.len() as u32;
-                self.rr(None, false, &[0xff], Reg::phys(2), *target, false);
+                match speculation::by_register(target.num(), true, true) {
+                    Some(code) => self.with_relocs(code),
+                    None => self.rr(None, false, &[0xff], Reg::phys(2), *target, false),
+                }
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
             Inst::Landing => self.landing(),
@@ -3644,8 +3658,12 @@ impl Asm {
                     0x48, 0x8b, 0x29, // mov rbp, [rcx]
                     0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx + 8]
                     0x48, 0x8b, 0x61, 0x10, // mov rsp, [rcx + 16]
-                    0xff, 0xe0, // jmp rax
                 ]);
+                match speculation::by_register(RAX, false, true) {
+                    Some(code) => self.with_relocs(code),
+                    None => self.code.extend_from_slice(&[0xff, 0xe0]), // jmp rax
+                }
+                self.code.extend(speculation::after_jump());
             }
             Inst::Site { slot, site } => {
                 let (base, off) = frame.at(frame.offset(FrameRef::Slot(*slot)));
@@ -3708,6 +3726,7 @@ impl Asm {
             Inst::TableJmp { to, table, targets } => {
                 // `notrack`: the blocks of a table start with no `endbr64`.
                 self.rr(self.branches.then_some(0x3e), false, &[0xff], Reg::phys(4), *to, false);
+                self.code.extend(speculation::after_jump());
                 self.tables.entry(*table).or_insert_with(|| targets.clone());
             }
             Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),
@@ -3763,7 +3782,7 @@ impl Asm {
                         cfa -= 8;
                         rule(self, cfa, Some(r));
                     }
-                    self.b(0xc3); // ret
+                    self.with_relocs(speculation::ret(0, true));
                     if remembered {
                         self.unwind.cfi.push((self.code.len() as u32, Cfi::Restore));
                     }
@@ -3771,7 +3790,8 @@ impl Asm {
                     if frame.size > 0 {
                         self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.size as i32);
                     }
-                    self.code.extend_from_slice(&[0x5d, 0xc3]); // pop rbp; ret
+                    self.b(0x5d); // pop rbp
+                    self.with_relocs(speculation::ret(0, true));
                 } else {
                     // After `leave`, the frame address is rsp + 8 again and
                     // every register is back; the code after `ret` has the
@@ -3782,14 +3802,15 @@ impl Asm {
                     let general = frame.saved.iter().filter(|&&r| r < XMM0);
                     let back = general.map(|&r| dwarf(r)).chain([dwarf(RBP)]);
                     self.unwind.cfi.extend(back.map(|r| (at, Cfi::Restored(r))));
-                    self.b(0xc3); // ret
-                    self.unwind.cfi.push((at + 1, Cfi::Restore));
+                    self.with_relocs(speculation::ret(0, true));
+                    self.unwind.cfi.push((self.code.len() as u32, Cfi::Restore));
                 }
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
             Inst::StackAlloc { size, align, dst } => {
-                // The size rounded to 16, with room to align above 16.
-                let extra = (*align).max(16) as i32 - 16;
+                // The size rounded to 16, with room to align above the stack.
+                let stack = ryvex_codegen::overalign::stack();
+                let extra = (*align).max(stack) as i32 - stack as i32;
                 self.alu_imm(Alu::Add as u8, Size::Q, *size, 15 + extra);
                 self.alu_imm(Alu::And as u8, Size::Q, *size, -16);
                 if self.windows || self.probes {
@@ -3798,7 +3819,7 @@ impl Asm {
                 // sub rsp, size
                 self.rr(None, true, &[0x29], *size, Reg::phys(RSP), false);
                 self.lea(Size::Q, *dst, Reg::phys(RSP), None, frame.outgoing as i32);
-                if *align > 16 {
+                if *align > stack {
                     self.alu_imm(Alu::Add as u8, Size::Q, *dst, *align as i32 - 1);
                     self.alu_imm(Alu::And as u8, Size::Q, *dst, -(*align as i32));
                 }

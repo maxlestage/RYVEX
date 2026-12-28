@@ -21,6 +21,11 @@
 //! - each relocation by `.reloc` at its place, of its type, to its symbol
 //!   and addend.
 //!
+//! The strings that the inline assembly of a function writes in its code are
+//! kept apart ([`keep_strings`]), each by its `.ascii`: programs as Linux
+//! read the sizes and the offsets of their structures there, for their
+//! files of assembly.
+//!
 //! What an assembler adds of its own is the same in substance: the symbols
 //! of the sections the relocations name, the mapping symbols of ARM,
 //! AArch64 and RISC-V, the sections of the relocations. The temporary
@@ -49,8 +54,9 @@
 //! the listing.
 
 use crate::{Arch, Error, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::sync::Mutex;
 
 pub const EM_386: u16 = 3;
 pub const EM_MIPS: u16 = 8;
@@ -709,6 +715,7 @@ pub fn assembly(object: &[u8], title: &str) -> Result<String> {
         }
         _ => {}
     }
+    let strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     // The bytes of each section, those of i686 and ARMv7 with the places
     // of the local symbols that their relocations name by the section.
     let mut data: Vec<Vec<u8>> = elf.sections.iter().map(|s| s.data.clone()).collect();
@@ -815,7 +822,11 @@ pub fn assembly(object: &[u8], title: &str) -> Result<String> {
                     let _ = writeln!(out, "\t.zero\t{}", place - pos);
                 } else {
                     let bytes = &data[i][pos as usize..place as usize];
-                    write_bytes(&mut out, bytes, pos, if code { mode } else { Mode::Bytes }, code, elf.big);
+                    if code {
+                        write_code(&mut out, bytes, pos, mode, elf.big, &strings);
+                    } else {
+                        write_bytes(&mut out, bytes, pos, Mode::Bytes, false, elf.big);
+                    }
                 }
                 pos = place;
             }
@@ -1092,6 +1103,49 @@ fn string_literal(bytes: &[u8]) -> String {
     }
     s.push('"');
     s
+}
+
+/// The strings that inline assembly wrote since [`keep_strings`].
+static STRINGS: Mutex<Option<BTreeSet<Vec<u8>>>> = Mutex::new(None);
+
+/// Has the strings of inline assembly kept from now on, for the listing to
+/// write them as they are.
+pub fn keep_strings() {
+    STRINGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default();
+}
+
+/// Tells of a string that inline assembly writes. The listing writes the
+/// same bytes with it or without.
+pub fn string(bytes: &[u8]) {
+    if bytes.len() < 2 {
+        return;
+    }
+    if let Some(kept) = STRINGS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.insert(bytes.to_vec());
+    }
+}
+
+/// The bytes of a section of code: the strings of inline assembly
+/// ([`string`]) by `.ascii`, the longest that is at each place, and what is
+/// between them by [`write_bytes`].
+fn write_code(out: &mut String, bytes: &[u8], offset: u64, mode: Mode, big: bool, strings: &BTreeSet<Vec<u8>>) {
+    let (mut start, mut at) = (0, 0);
+    while at < bytes.len() && !strings.is_empty() {
+        // In their order, those that begin the bytes here come one after
+        // the other among those that share their first two.
+        let rest = &bytes[at..];
+        let Some(first) = rest.get(..2) else { break };
+        let same = strings.range(first.to_vec()..).take_while(|s| s.starts_with(first));
+        let Some(n) = same.filter(|s| rest.starts_with(s)).map(Vec::len).max() else {
+            at += 1;
+            continue;
+        };
+        write_bytes(out, &bytes[start..at], offset + start as u64, mode, true, big);
+        let _ = writeln!(out, "\t.ascii\t{}", string_literal(&bytes[at..at + n]));
+        at += n;
+        start = at;
+    }
+    write_bytes(out, &bytes[start..], offset + start as u64, mode, true, big);
 }
 
 /// Bytes between two events of a section, from `offset` in it:

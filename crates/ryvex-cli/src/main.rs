@@ -126,6 +126,7 @@ Environment:
 
 fn main() -> ExitCode {
     ryvex_cache::interrupt::install();
+    ryvex_asm::apart::allow();
     let mut args: Vec<String> = std::env::args().collect();
     let argv0 = if args.is_empty() { String::new() } else { args.remove(0) };
     // Named cc, gcc, clang or ryvex-cc (a link to this executable), or a

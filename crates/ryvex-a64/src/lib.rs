@@ -520,9 +520,7 @@ impl Backend for A64 {
         let (defined, local) = (ryvex_codegen::weak::defined(module), ryvex_codegen::weak::local(module));
         let got = |sym: &str| position.through_got(sym, defined.contains(sym), local.contains(sym));
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "aarch64-linux");
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
+        let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::Aarch64)
             .map(|f| reuse.unwinding(f, || compile_function_unwind(f, lower::Conv::Aapcs64, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()

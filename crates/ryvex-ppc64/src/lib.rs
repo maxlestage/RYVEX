@@ -355,9 +355,7 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
         through(s) || abi == Abi::Elfv1 && !defined.contains(s) && !added
     };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
-    let (mut functions, unwind): (Vec<_>, Vec<_>) = module
-        .functions
-        .iter()
+    let (mut functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, arch)
         .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order(), abi, &got)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()

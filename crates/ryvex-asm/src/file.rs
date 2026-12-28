@@ -22,6 +22,7 @@ use crate::source::{
     quoted_name, statements,
 };
 use crate::{Machine, syntax_of};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -89,6 +90,31 @@ pub fn assemble(
         object.finish().map_err(|e| vec![Fault { file: name.into(), line: 0, text: e }])?;
     }
     Ok(object)
+}
+
+/// The object of a statement in a function, whose code is what its first
+/// section, `.text`, has. `outside` are the names its operands give it.
+pub(crate) fn assemble_inside(
+    machine: Machine,
+    text: &str,
+    options: &Options,
+    outside: HashSet<String>,
+) -> std::result::Result<Object, Vec<Fault>> {
+    let mut a = Assembler::new(machine, options);
+    a.outside = outside;
+    a.sections[0].align = 1;
+    if let Err(e) = a.enter_text(text, "") {
+        return Err(vec![a.fault(e)]);
+    }
+    a.read();
+    if a.faults.is_empty() && a.now != (0, 0) {
+        let e = format!("the assembly ends in the section {}", a.sections[a.now.0].name);
+        a.faults.push(a.fault(e));
+    }
+    if !a.faults.is_empty() {
+        return Err(a.faults);
+    }
+    a.finish()
 }
 
 /// Where a piece was written: its file among those read, its line.
@@ -174,6 +200,8 @@ struct Assembler<'a> {
     labels: HashSet<String>,
     /// Names that stand for an address.
     equal: HashMap<String, Expr>,
+    /// Names that stand for a register: `state = %rdi`.
+    registers: HashMap<String, String>,
     /// Names given two values: what named them before the first one could
     /// mean either.
     changed: HashSet<String>,
@@ -183,6 +211,9 @@ struct Assembler<'a> {
     faults: Vec<Fault>,
     spot: Spot,
     source_names: Vec<String>,
+    /// Labels as those of a file alone (`.L.str.0`) that are of the rest of
+    /// the unit.
+    outside: HashSet<String>,
 }
 
 impl<'a> Assembler<'a> {
@@ -201,6 +232,7 @@ impl<'a> Assembler<'a> {
             traits: HashMap::new(),
             labels: HashSet::new(),
             equal: HashMap::new(),
+            registers: HashMap::new(),
             changed: HashSet::new(),
             input: input::Input::default(),
             files: vec![],
@@ -208,6 +240,7 @@ impl<'a> Assembler<'a> {
             faults: vec![],
             spot: Spot::default(),
             source_names: vec![],
+            outside: HashSet::new(),
         };
         for name in [".text", ".data", ".bss"] {
             a.section(directives::by_name(machine, name));
@@ -416,6 +449,14 @@ impl<'a> Assembler<'a> {
         if self.labels.contains(name) || self.traits.get(name).is_some_and(|t| t.common.is_some()) {
             return Err(format!("the symbol {name} is defined twice"));
         }
+        if self.machine.is_x86() {
+            let value = self.with_registers(value);
+            if value.starts_with('%') && self.syntax.is_register(&value) {
+                self.registers.insert(name.to_string(), value.into_owned());
+                return Ok(());
+            }
+            self.registers.remove(name);
+        }
         let value = self.src.expr(value)?;
         let old = match self.names().numbers.remove(name) {
             Some(n) => Some(Expr::number(n)),
@@ -438,6 +479,33 @@ impl<'a> Assembler<'a> {
         Ok(())
     }
 
+    /// A text with the registers in the place of the names that stand for
+    /// them, but its first word.
+    fn with_registers<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.registers.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '@');
+        let (mut out, mut rest, mut before) = (String::new(), text, ' ');
+        while let Some(c) = rest.chars().next() {
+            let end = if c == '"' {
+                end_of_string(rest).unwrap_or(rest.len())
+            } else if part(c) {
+                rest.find(|c| !part(c)).unwrap_or(rest.len())
+            } else {
+                c.len_utf8()
+            };
+            let word = &rest[..end];
+            match self.registers.get(word) {
+                Some(register) if before != '%' => out.push_str(register),
+                _ => out.push_str(word),
+            }
+            before = c;
+            rest = &rest[end..];
+        }
+        Cow::Owned(out)
+    }
+
     fn statement(&mut self, text: &str) -> Result<()> {
         let mut rest = text;
         while let Some((name, after)) = label_of(rest)? {
@@ -455,9 +523,20 @@ impl<'a> Assembler<'a> {
         if self.input.macros.contains_key(&word) {
             return self.call(&word, args);
         }
+        // `NAME(argument)`: the name ends there.
+        if !self.input.macros.is_empty()
+            && let Some(end) = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')))
+            && self.input.macros.contains_key(&rest[..end].to_ascii_lowercase())
+        {
+            return self.call(&rest[..end].to_ascii_lowercase(), rest[end..].trim());
+        }
         if word.starts_with('.') {
             return self.directive(&word, args);
         }
+        // The arguments of a macro are texts: it may give another register
+        // to a name.
+        let named = self.with_registers(rest);
+        let rest = &*named;
         self.piece(true, |a| {
             if a.sections[a.now.0].kind == object::NOBITS {
                 return Err("an instruction in a section without bytes".into());

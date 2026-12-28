@@ -10,7 +10,8 @@
 //! each call of it stays a call, and one marked `alwaysinline` is inlined
 //! whatever its size. A function that another module may replace
 //! ([`Linkage::Weak`]) is never inlined: another one may run in its place.
-//! Functions that can reach themselves through direct
+//! Nor is one that never returns ([`crate::never`]), unless it is as short
+//! as the call. Functions that can reach themselves through direct
 //! calls are inlined only when they are tiny and no cycle of calls has
 //! none but such ones ([`opens`]: the release of a reference, whose last
 //! one frees an object, whose members are released), or when they are marked
@@ -55,8 +56,8 @@ use crate::fold::eval;
 use crate::util::{const_bits, insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
 use ryvex_ir::{
-    Block, CastOp, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline, InlinedCall, Inst,
-    Linkage, Module, Term, Type, Value, debug_var, debug_var_parts,
+    Block, Callee, CastOp, Conv, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline,
+    InlinedCall, Inst, Linkage, Module, Term, Type, Value, debug_var, debug_var_parts,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -81,6 +82,9 @@ const LEFT: usize = 15;
 const DECIDED: usize = 400;
 /// A caller is not made bigger than this by inlining, but for [`TINY`].
 const CALLER_LIMIT: usize = 5_000;
+/// Where the code is to be small, a callee is inlined everywhere when it
+/// takes at most this much and its parameters: no more than its call.
+const LEAST: usize = 4;
 /// The slots of a callee inlined in a loop take at most this many bytes.
 const LOOP_SLOT_BYTES: u32 = 64;
 /// Inlined calls per caller, at most, in one run.
@@ -96,7 +100,14 @@ const ALWAYS_PER_CALLER: usize = 5_000;
 
 /// Runs the pass on a module. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
-    run_with(m, false)
+    run_with(m, false, false)
+}
+
+/// [`run`], for code that is to be `small` rather than fast: a function
+/// called from several places is inlined only where its code takes no more
+/// than the call.
+pub fn run_for(m: &mut Module, small: bool) -> bool {
+    run_with(m, false, small)
 }
 
 /// Inlines only the calls of the functions marked `alwaysinline`, as
@@ -106,10 +117,20 @@ pub fn run_always(m: &mut Module) -> bool {
     if !m.functions.iter().any(|f| f.inline == Inline::Always && !f.blocks.is_empty()) {
         return false;
     }
-    run_with(m, true)
+    run_with(m, true, false)
 }
 
-fn run_with(m: &mut Module, always_only: bool) -> bool {
+/// The function a call names, its arguments, and its convention where the
+/// call says it: the code of a function reads its parameters alike in all.
+fn called(inst: &Inst) -> Option<(&String, &[Value], Option<Conv>)> {
+    match inst {
+        Inst::Call(name, args, _) => Some((name, args, None)),
+        Inst::CallAs(conv, Callee::Symbol(name), args, _) => Some((name, args, Some(*conv))),
+        _ => None,
+    }
+}
+
+fn run_with(m: &mut Module, always_only: bool, small: bool) -> bool {
     let index: HashMap<String, usize> = m.functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
     let n = m.functions.len();
     let mut callees: Vec<Vec<usize>> = vec![vec![]; n];
@@ -118,7 +139,7 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
     for (i, f) in m.functions.iter().enumerate() {
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
             match f.inst(v) {
-                Inst::Call(name, ..) => {
+                call if let Some((name, ..)) = called(call) => {
                     if let Some(&j) = index.get(name) {
                         calls[j] += 1;
                         if !callees[i].contains(&j) {
@@ -184,6 +205,7 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
                 calls: &calls,
                 address_taken: &address_taken,
                 always_only,
+                small,
                 left: &left,
             };
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
@@ -191,7 +213,7 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
             };
             let callee = m.functions[j].clone();
             for &v in callee.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(name, ..) = callee.inst(v)
+                if let Some((name, ..)) = called(callee.inst(v))
                     && let Some(&k) = index.get(name)
                 {
                     calls[k] += 1;
@@ -499,6 +521,8 @@ struct Graph<'a> {
     calls: &'a [usize],
     address_taken: &'a [bool],
     always_only: bool,
+    /// The code is to be small ([`LEAST`]).
+    small: bool,
     left: &'a RefCell<HashMap<Given, bool>>,
 }
 
@@ -529,7 +553,7 @@ fn find_site(
     graph: &Graph,
     facts: &[Facts],
 ) -> Option<(Block, usize, usize, bool)> {
-    let Graph { recursive, closed, calls, address_taken, always_only, left } = *graph;
+    let Graph { recursive, closed, calls, address_taken, always_only, small, left } = *graph;
     let f = &m.functions[i];
     let size = facts[i].size;
     if size >= ALWAYS_CALLER_LIMIT {
@@ -538,10 +562,11 @@ fn find_site(
     // The callee of the call `v` of block `b`, if it is to be inlined
     // there, wherever the block is.
     let wanted = |b: Block, v: Value| -> Option<usize> {
-        let Inst::Call(name, args, _) = f.inst(v) else { return None };
+        let (name, args, conv) = called(f.inst(v))?;
         let &j = index.get(name)?;
         let g = &m.functions[j];
         if j == i
+            || conv.is_some_and(|c| c != g.conv)
             || closed[j]
             || g.blocks.is_empty()
             || !g.linkage.is_final()
@@ -580,8 +605,15 @@ fn find_site(
             given.iter().any(|x| x.is_some())
                 && *left.borrow_mut().entry((j, given)).or_insert_with_key(|(_, given)| small_with(g, given))
         };
+        // A call that never returns is made once at most: the code of its
+        // callee stays apart, unless it is no more than the call.
+        let ends = f.block(b).term == Term::Trap && f.block(b).insts.last() == Some(&v);
         let wanted = !always_only
-            && if whole <= CALLER_LIMIT {
+            && if ends {
+                facts[j].cost <= LEAST + g.params.len()
+            } else if small {
+                whole <= CALLER_LIMIT && (once || facts[j].cost <= LEAST + g.params.len())
+            } else if whole <= CALLER_LIMIT {
                 facts[j].size <= SMALL || facts[j].cost <= CHEAP || once || decided()
             } else {
                 whole <= GROWN && facts[j].cost <= TINY
@@ -707,7 +739,7 @@ fn debug_scope(caller: &mut Function, b: Block, at: usize, callee: &Function) ->
 /// Inlines the call at `caller.block(b).insts[at]`.
 fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool) {
     let call = caller.block(b).insts[at];
-    let Inst::Call(_, args, _) = caller.inst(call).clone() else { panic!("not a call") };
+    let args = called(caller.inst(call)).expect("a call").1.to_vec();
     if callee.uses_unwind() && callee.personality.is_some() {
         caller.personality = callee.personality.clone();
     }

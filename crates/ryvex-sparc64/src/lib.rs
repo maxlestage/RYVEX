@@ -335,9 +335,7 @@ impl Backend for Sparc64 {
         let known = known(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "sparc64-linux");
         let pic = ryvex_codegen::pic::current().model.is_relocatable();
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
+        let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::Sparc64)
             .map(|f| reuse.unwinding(f, || compile(f, &known, 0, pic)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()

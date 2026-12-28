@@ -69,7 +69,7 @@ impl Conv {
     /// V, the only one it has here.
     pub fn of(self, ir: ryvex_ir::Conv) -> Conv {
         match ir {
-            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift => self,
+            ryvex_ir::Conv::C | ryvex_ir::Conv::Swift | ryvex_ir::Conv::Regparm(_) => self,
             ryvex_ir::Conv::Win64 => Conv::Win64,
             ryvex_ir::Conv::SysV => Conv::SysV,
         }
@@ -280,6 +280,8 @@ struct Lower<'a> {
     /// function.
     system: Conv,
     conv: Conv,
+    /// Whether inline assembly names the symbols of its operands in memory.
+    by_name: bool,
     /// Whether the call being lowered may come back to a landing block of
     /// the unwinder of the Unix systems.
     lands: bool,
@@ -685,13 +687,14 @@ pub fn refuse_wide_on_stack(f: &ryvex_ir::Function) -> ryvex_codegen::Result<()>
 /// receives the number of vector registers holding arguments, as the System V
 /// convention wants for functions with variable arguments (the others ignore it).
 pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
-    lower_in(p, defined, &Callees::default())
+    lower_in(p, defined, &Callees::default(), false)
 }
 
 /// As [`lower`], the calls to the functions of `callees` placing the
-/// vectors of 16 bytes they take and return as they do.
-pub fn lower_in(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees) -> Lowered {
-    lower_with(p, defined, callees, Conv::SysV)
+/// vectors of 16 bytes they take and return as they do; `by_name`: inline
+/// assembly may name the symbols of its operands in memory.
+pub fn lower_in(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, by_name: bool) -> Lowered {
+    lower_with(p, defined, callees, Conv::SysV, by_name)
 }
 
 /// What [`Lower::reads_again`] knows of the function: the block of each
@@ -708,15 +711,16 @@ struct Seen {
 /// `al` copy each float argument held in a register to the integer register
 /// of the same position, as functions with variable arguments want there.
 pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lowered {
-    lower_with(p, defined, &Callees::default(), conv)
+    lower_with(p, defined, &Callees::default(), conv, false)
 }
 
-fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, system: Conv) -> Lowered {
+fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, system: Conv, by_name: bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
         system,
         conv: system.of(f.conv),
+        by_name,
         lands: false,
         ymm: f.insts.iter().any(|i| i.ty.is_some_and(Type::is_wide)),
         defined,
@@ -2269,7 +2273,7 @@ impl Lower<'_> {
                 self.slots.push((size, align));
                 self.slot_values.push(v);
                 let (d, slot) = (self.reg(v), self.slots.len() as u32 - 1);
-                if ryvex_codegen::overalign::place(size, align, 16).round != 0 {
+                if ryvex_codegen::overalign::place(size, align, ryvex_codegen::overalign::stack()).round != 0 {
                     self.e(Inst::LeaRounded { dst: d, slot })
                 } else {
                     self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(slot) })

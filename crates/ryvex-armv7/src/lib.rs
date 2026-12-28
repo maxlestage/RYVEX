@@ -767,9 +767,7 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
     let reuse = ryvex_codegen::reuse::Reuse::new(module, if soft { "armv7-linux-softfp" } else { "armv7-linux" });
     let pic = ryvex_codegen::pic::current().model.is_relocatable();
     let got = ryvex_codegen::pic::through_got_of(module);
-    let (functions, unwind): (Vec<_>, Vec<_>) = module
-        .functions
-        .iter()
+    let (functions, unwind): (Vec<_>, Vec<_>) = ryvex_codegen::prepare::compiled(module, Arch::Armv7)
         .map(|f| reuse.unwinding(f, || compile(f, pic, &got, soft)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()

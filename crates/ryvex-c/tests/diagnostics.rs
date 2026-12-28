@@ -978,7 +978,8 @@ fn errors_of_builtins() {
         "'__builtin_choose_expr' requires a constant expression",
     );
     let message = "the return address of a function with variable arguments";
-    check("void *f(int n, ...) { return __builtin_return_address(0); }\n", 1, 30, message);
+    let arm = || Options::new(Arch::Aarch64, Level::O0);
+    check_as(arm(), "void *f(int n, ...) { return __builtin_return_address(0); }\n", 1, 30, message);
     let sparc = || Options::new(Arch::Sparc64, Level::O0);
     let message = "the address of the frame or of the caller is not supported on this target";
     check_as(sparc(), &in_function("__builtin_frame_address(0)"), 1, 34, message);

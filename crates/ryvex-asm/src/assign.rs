@@ -5,9 +5,10 @@
 use crate::Machine;
 use crate::riscv::names;
 use ryvex_ir::{Asm, AsmClass, AsmOperand, AsmPlace, Type, Value};
+use std::collections::HashMap;
 
 /// A register by its number in the encodings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reg {
     Int(u8),
     Vector(u8),
@@ -92,7 +93,15 @@ pub fn clobber(machine: Machine, name: &str) -> Option<Clobber> {
     if name == "memory" {
         return Some(Clobber::Memory);
     }
-    if let Some(r) = register(machine, &name) {
+    // On i686 the names of the whole registers of x86-64 (`rax`) are those
+    // of their lower halves, as GCC reads them there.
+    let own = match machine {
+        Machine::I686 => {
+            register(Machine::X86_64, &name).filter(|r| matches!(r, Reg::Int(n) | Reg::Vector(n) if *n < 8))
+        }
+        _ => register(machine, &name),
+    };
+    if let Some(r) = own {
         return Some(Clobber::Reg(r));
     }
     let numbered = |prefix: &str, count: u8| {
@@ -193,6 +202,8 @@ fn assign_with(
     let mut regs: Vec<Option<Reg>> = vec![None; asm.operands.len()];
     let tied = |n: usize| asm.operands.iter().any(|o| matches!(o, AsmOperand::Tied { to, .. } if *to as usize == n));
     let word = machine.word();
+    // What the named registers start with.
+    let mut held: HashMap<Reg, Value> = HashMap::new();
     // The named registers first, then the narrow classes, then the others.
     for pass in 0..3 {
         for (i, op) in asm.operands.iter().enumerate() {
@@ -219,12 +230,19 @@ fn assign_with(
             let reg = match place {
                 AsmPlace::Fixed(name) => {
                     let r = register(machine, name).ok_or_else(|| format!("the register {name:?} is not known"))?;
-                    if !free(r) {
+                    // The same value for two operands: once in its register.
+                    let same = matches!(op, AsmOperand::In { value, .. } if held.get(&r) == Some(value));
+                    if !free(r) && !same {
                         return Err(format!("two operands of the assembly in the register {name}"));
                     }
                     if output && gone & r.bit() != 0 {
                         return Err(format!("the assembly clobbers the register {name} of an output"));
                     }
+                    let value = match op {
+                        AsmOperand::In { value, .. } => Some(*value),
+                        _ => asm.tied_to(i as u32),
+                    };
+                    held.extend(value.map(|v| (r, v)));
                     r
                 }
                 AsmPlace::Class(class) => {

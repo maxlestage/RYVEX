@@ -8,6 +8,7 @@
 //! - [`statement`] does it for a statement of the IR, for the backends.
 //! - [`assemble`] encodes the text: bytes, and relocations to the symbols it
 //!   names.
+//! - [`apart`] does it for a statement that writes in other sections.
 //! - [`mod@file`] assembles a whole file, or the `asm("...")` that a C unit
 //!   has out of its functions, into an [`object`] of ELF.
 //!
@@ -16,6 +17,7 @@
 //! an operand an instruction does not take. The tests compare the bytes of
 //! thousands of forms with those of the assemblers of the system.
 
+pub mod apart;
 pub mod assign;
 pub mod constraints;
 pub mod interrupt;
@@ -31,8 +33,10 @@ mod source;
 mod x86;
 
 pub use riscv::Field as RiscvField;
+use ryvex_codegen::cpu::{Features, current};
 use ryvex_codegen::{Arch, CodeReloc};
 use source::{Source, Syntax};
+use std::collections::HashSet;
 
 /// The machines whose assembly is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +74,8 @@ impl Machine {
     }
 }
 
+pub use x86::half::{Moved, half};
+
 /// The form of 16 bits of an instruction of RISC-V, if it has one, on a
 /// processor of Linux.
 pub fn riscv_short(word: u32, rv32: bool) -> Option<u16> {
@@ -102,7 +108,12 @@ fn syntax_of(machine: Machine, intel: bool, file: bool, part: bool) -> Box<dyn S
             let place = if file && !part { riscv::Use::File } else { riscv::Use::Inside };
             Box::new(riscv::Riscv::new(machine == Machine::Riscv32, place))
         }
-        _ => Box::new(x86::X86::new(machine == Machine::X86_64, intel, file)),
+        _ => {
+            let x86 = x86::X86::new(machine == Machine::X86_64, intel, file);
+            let of_c = !file || part;
+            let half = machine == Machine::I686 && of_c && current().has(Features::HALF);
+            Box::new(if half { x86.half() } else { x86 })
+        }
     }
 }
 
@@ -122,7 +133,7 @@ pub struct Code {
 /// Encodes a text without operands left in it, that will be at the offset
 /// `base` of its function (which the alignments of the text count from).
 pub fn assemble(machine: Machine, intel: bool, text: &str, base: u32) -> Result<Code, String> {
-    assemble_with(machine, intel, text, base, &|_| false)
+    assemble_with(machine, intel, text, base, &HashSet::new())
 }
 
 /// As [`assemble`], for a text whose operands name symbols: `known` tells
@@ -133,12 +144,15 @@ pub(crate) fn assemble_with(
     intel: bool,
     text: &str,
     base: u32,
-    known: &dyn Fn(&str) -> bool,
+    known: &HashSet<String>,
 ) -> Result<Code, String> {
     let mut syntax = syntax_of(machine, intel, false, false);
-    let src = source::read(text, &mut *syntax)?;
-    let code = source::layout(&src, base, &*syntax)?;
-    match code.relocs.iter().find(|r| Source::is_local(&r.symbol) && !known(&r.symbol)) {
+    let code = source::read(text, &mut *syntax).and_then(|src| source::layout(&src, base, &*syntax));
+    let code = match code {
+        Err(_) if apart::is_for_file(text) => return apart::inside(machine, intel, text, base, known),
+        code => code?,
+    };
+    match code.relocs.iter().find(|r| Source::is_local(&r.symbol) && !known.contains(&r.symbol)) {
         Some(r) => {
             let name = r.symbol.split('#').next().unwrap_or(&r.symbol);
             Err(format!("the label {name} is not defined in this assembly"))

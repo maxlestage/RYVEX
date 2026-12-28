@@ -352,7 +352,7 @@ impl Parser {
             };
             if self.eat_word("fn") {
                 m.functions.push(self.function(linkage)?);
-            } else if let Some(conv) = ["swift", "win64", "sysv"].into_iter().find(|w| self.eat_word(w)) {
+            } else if let Some(conv) = CONVENTIONS.into_iter().find(|w| self.eat_word(w)) {
                 if !self.eat_word("fn") {
                     return self.err(format!("expected `fn` after `{conv}`, found {:?}", self.peek()));
                 }
@@ -910,15 +910,13 @@ impl Parser {
                 let sret = self.eat_word("sret");
                 Inst::CallInd(p, self.values(')')?, sret)
             }
-            "swiftcall" | "win64call" | "sysvcall" => {
-                let conv = Conv::from_word(op.trim_end_matches("call")).expect("a word of a convention");
+            _ if let Some(conv) = op.strip_suffix("call").and_then(Conv::from_word) => {
                 let callee = self.symbol()?;
                 self.expect('(')?;
                 let sret = self.eat_word("sret");
                 Inst::CallAs(conv, Callee::Symbol(callee), self.values(')')?, sret)
             }
-            "swiftcall_ind" | "win64call_ind" | "sysvcall_ind" => {
-                let conv = Conv::from_word(op.trim_end_matches("call_ind")).expect("a word of a convention");
+            _ if let Some(conv) = op.strip_suffix("call_ind").and_then(Conv::from_word) => {
                 let p = self.value()?;
                 self.expect('(')?;
                 let sret = self.eat_word("sret");
@@ -1143,6 +1141,10 @@ pub fn module(text: &str) -> Result<Module> {
     Parser { toks, pos: 0 }.module()
 }
 
+/// The words before `fn` of the functions of other conventions than that of C
+/// ([`Conv::word`]).
+const CONVENTIONS: [&str; 6] = ["swift", "win64", "sysv", "regparm1", "regparm2", "regparm3"];
+
 /// The bytes, at least, of a text for [`module_jobs`] to read it in threads.
 const MIN_PARALLEL: usize = 1 << 20;
 
@@ -1165,7 +1167,8 @@ pub fn module_jobs(text: &str, jobs: usize) -> Result<Module> {
     }
     let bytes = text.as_bytes();
     let starts_item = |at: usize| {
-        ["fn ", "export ", "swift ", "win64 ", "sysv ", "data "].iter().any(|w| bytes[at..].starts_with(w.as_bytes()))
+        let word = |w: &str| bytes[at..].starts_with(w.as_bytes()) && bytes.get(at + w.len()) == Some(&b' ');
+        ["fn", "export", "data"].into_iter().chain(CONVENTIONS).any(word)
     };
     let pieces = (jobs * 4).min(text.len() / (MIN_PARALLEL / 4)).max(1);
     let mut cuts = vec![0];

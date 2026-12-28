@@ -198,6 +198,12 @@ pub struct DataLayout {
     pub selects: Selects,
     /// The registers of vectors the optimizer may write loops for.
     pub vectors: Vectors,
+    /// The code is to be small rather than fast (`-Os`, `-Oz`): nothing is
+    /// written twice to save a jump or a call.
+    pub small: bool,
+    /// All the calls of a function of another module have one type
+    /// (WebAssembly): none is made from one through a pointer.
+    pub typed_calls: bool,
 }
 
 /// The vectors of 16 bytes a target computes in registers, for the
@@ -271,6 +277,8 @@ impl DataLayout {
             addressing: Addressing::Indexed,
             selects: Selects::Branches,
             vectors: Vectors::None,
+            small: false,
+            typed_calls: false,
         }
     }
 
@@ -289,6 +297,17 @@ impl DataLayout {
     /// `vectors`.
     pub const fn with_vectors(self, vectors: Vectors) -> DataLayout {
         DataLayout { vectors, ..self }
+    }
+
+    /// The same layout, for code that is to be `small` or not.
+    pub const fn with_small(self, small: bool) -> DataLayout {
+        DataLayout { small, ..self }
+    }
+
+    /// The same layout, for a target whose calls say the type of what they
+    /// call, or not.
+    pub const fn with_typed_calls(self, typed_calls: bool) -> DataLayout {
+        DataLayout { typed_calls, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.
@@ -1089,6 +1108,12 @@ pub enum Conv {
     /// (`sysv_abi` of C, `x86_64_sysvcc` of LLVM). On the Unix systems it
     /// is [`Conv::C`] under another name.
     SysV,
+    /// The C convention of i686, but that the first words of the arguments
+    /// that are no floats, as many as said (1 to 3), are in eax, edx and
+    /// ecx (`regparm` of GCC). An `i64` is two words, both in registers or
+    /// both on the stack. The address of the result (`sret`) is the first
+    /// word, which the caller takes back.
+    Regparm(u8),
 }
 
 impl Conv {
@@ -1100,12 +1125,16 @@ impl Conv {
             Conv::Swift => Some("swift"),
             Conv::Win64 => Some("win64"),
             Conv::SysV => Some("sysv"),
+            Conv::Regparm(1) => Some("regparm1"),
+            Conv::Regparm(2) => Some("regparm2"),
+            Conv::Regparm(_) => Some("regparm3"),
         }
     }
 
     /// The convention of a word of the text format.
     pub fn from_word(word: &str) -> Option<Conv> {
-        [Conv::Swift, Conv::Win64, Conv::SysV].into_iter().find(|c| c.word() == Some(word))
+        let registers = (1..=3).map(Conv::Regparm);
+        [Conv::Swift, Conv::Win64, Conv::SysV].into_iter().chain(registers).find(|c| c.word() == Some(word))
     }
 }
 

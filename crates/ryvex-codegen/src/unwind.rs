@@ -72,6 +72,7 @@
 
 use crate::{Arch, CompiledFunction, Error, Result};
 use ryvex_ir::{ByteOrder, Clause, Data, Function, Linkage, Reloc, RelocForm};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// The section of the call frame information.
@@ -594,12 +595,49 @@ pub fn windows_handler(personality: &str) -> bool {
     personality.ends_with("_seh0") || personality == "rust_eh_personality"
 }
 
+thread_local! {
+    static ALL: Cell<bool> = const { Cell::new(true) };
+    static LEFT_OUT: RefCell<Vec<Rules>> = const { RefCell::new(vec![]) };
+}
+
+/// A function, and the rules that find the frame of its caller, each from
+/// an offset in its code.
+pub type Rules = (String, Vec<(u32, Cfi)>);
+
+/// Whether every function compiled on this thread has its entry in
+/// [`tables`], until the value returned is dropped, when the setting of
+/// before comes back: not with `-fno-asynchronous-unwind-tables` of C.
+#[must_use]
+pub fn scoped(all: bool) -> Scope {
+    Scope(ALL.with(|c| c.replace(all)))
+}
+
+/// What [`scoped`] gives: the setting to restore.
+pub struct Scope(bool);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ALL.with(|c| c.set(self.0));
+    }
+}
+
+/// The functions the last [`tables`] of this thread has no entry for: a
+/// debugger is told of them apart (`.debug_frame`).
+pub fn left_out() -> Vec<Rules> {
+    LEFT_OUT.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
 /// The data objects that hold the unwinding tables of the functions of an
 /// object: `u[i]` describes `functions[i]`.
+///
+/// Within [`scoped`]`(false)`, only the functions that catch or clean up
+/// have an entry; the rules of the others are for [`left_out`].
 pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Result<Vec<Data>> {
     if arch == Arch::Armv7 {
         return arm_tables(functions, u);
     }
+    let all = ALL.with(Cell::get);
+    LEFT_OUT.with(|l| l.borrow_mut().clear());
     let (factor, return_register, initial) = common(arch)?;
     let order = arch.byte_order();
     let mut frames: Vec<u8> = vec![];
@@ -610,6 +648,10 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
     // The common entries written: the personality of each and its offset.
     let mut cies: Vec<(Option<&str>, usize)> = vec![];
     for (i, (f, u)) in functions.iter().zip(u).enumerate() {
+        if !all && u.pads.is_empty() {
+            LEFT_OUT.with(|l| l.borrow_mut().push((f.name.clone(), u.cfi.clone())));
+            continue;
+        }
         // A function without landing pads needs no personality: the
         // unwinder goes through its frames with the rules alone.
         let personality = u.personality.as_deref().filter(|_| !u.pads.is_empty());

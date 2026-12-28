@@ -360,6 +360,11 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
         _ => None,
     };
     let p = |x: Value| possible_bits(f, x, depth - 1);
+    // Every bit up to the highest of a number that is not above `max`.
+    let up_to = |max: Option<u64>| match max {
+        Some(max) if max <= all => u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0),
+        _ => all,
+    };
     let r = match *f.inst(v) {
         Inst::Iconst(c) => c,
         Inst::Icmp(..) | Inst::Fcmp(..) => 1,
@@ -375,7 +380,21 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
             Some(k) if k < ty.bits() as u64 => p(a) << k,
             _ => all,
         },
+        // (The bits a number may have make the largest it may be.)
+        Inst::Bin(BinOp::Add, a, b, _) => up_to(p(a).checked_add(p(b))),
+        Inst::Bin(BinOp::Mul, a, b, _) => up_to(p(a).checked_mul(p(b))),
         Inst::Select(_, a, b) => p(a) | p(b),
+        // The values that meet, a few of them looked at from nearby.
+        Inst::Phi(ref incoming) if incoming.len() <= 8 => {
+            let mut bits = 0;
+            for &(_, x) in incoming.iter().filter(|e| e.1 != v) {
+                bits |= possible_bits(f, x, (depth - 1).min(2));
+                if bits & all == all {
+                    break;
+                }
+            }
+            bits
+        }
         // At most the number of bits.
         Inst::Unary(UnOp::Ctz | UnOp::Clz, _) => 2 * u64::from(ty.bits()) - 1,
         _ => all,

@@ -250,8 +250,13 @@ impl Features {
     /// `+soft-float` among the `"target-features"` of LLVM IR). The loops are
     /// not vectorized, a function with variable arguments keeps those of the
     /// integer registers alone, and one that computes a float or a vector is
-    /// an error ([`refuse_floats`]). x86-64 alone.
+    /// an error ([`refuse_floats`]).
     pub const NO_SSE: Features = Features(1 << 61);
+
+    /// Not an extension either: code of i686 for a processor in its mode of
+    /// 16 bits (`-m16`), which starts the machine. Without the registers of
+    /// SSE.
+    pub const HALF: Features = Features(1 << 60);
 
     /// The extensions of the registers of SSE: one of them named after
     /// [`Features::NO_SSE`] gives these back.
@@ -270,6 +275,11 @@ impl Features {
     /// Without the registers of SSE, nor the extensions that use them.
     pub fn without_sse(self) -> Features {
         Features(self.0 & !Features::OF_SSE | Features::NO_SSE.0)
+    }
+
+    /// For the mode of 16 bits ([`Features::HALF`]).
+    pub fn with_half(self) -> Features {
+        Features(self.0 | Features::HALF.0)
     }
 
     /// With the registers of SSE.
@@ -319,7 +329,7 @@ impl Features {
     /// Both: the extensions every one of two processors has, without the
     /// registers of SSE where one is without.
     pub fn common(self, other: Features) -> Features {
-        Features(self.0 & other.0 | (self.0 | other.0) & Features::NO_SSE.0)
+        Features(self.0 & other.0 | (self.0 | other.0) & (Features::NO_SSE.0 | Features::HALF.0))
     }
 
     /// An extension by its name in LLVM and clang (`sse4.1`, `avx2`).
@@ -411,6 +421,9 @@ impl Features {
         let mut f = self;
         if let Some(name) = parts.iter().rev().find_map(|p| p.strip_prefix("arch=")) {
             f = Features::of_cpu(name).ok_or_else(|| format!("the processor {name:?} is not known"))?;
+            if self.has(Features::HALF) {
+                f = Features(f.0 | Features::HALF.0).without_sse();
+            }
         }
         for part in parts {
             if part.starts_with("arch=") || part.starts_with("tune=") {
@@ -466,7 +479,8 @@ impl Features {
         let x86 = KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
         let riscv = Features::RISCV.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
         let without = self.has(Features::NO_SSE).then(|| NO_SSE.to_string());
-        x86.chain(self.names_aarch64()).chain(riscv).chain(without).collect::<Vec<_>>().join(",")
+        let half = self.has(Features::HALF).then(|| HALF.to_string());
+        x86.chain(self.names_aarch64()).chain(riscv).chain(without).chain(half).collect::<Vec<_>>().join(",")
     }
 
     /// The extensions a list of [`Features::names`] gives (`baseline`, or
@@ -478,6 +492,9 @@ impl Features {
         s.split(',').try_fold(Features::BASELINE, |f, name| {
             if name == NO_SSE {
                 return Some(f.without_sse());
+            }
+            if name == HALF {
+                return Some(Features(f.0 | Features::HALF.0));
             }
             Some(f.and(match name.strip_prefix('+') {
                 Some(name) => Features::named_aarch64(name)?,
@@ -547,6 +564,9 @@ impl Features {
 /// The name of [`Features::NO_SSE`] in [`Features::names`], those of a
 /// function of the IR ([`ryvex_ir::Function::cpu`]) among others.
 const NO_SSE: &str = "no-sse";
+
+/// That of [`Features::HALF`], as LLVM names it.
+const HALF: &str = "16bit-mode";
 
 /// Whether a function computes a float or a vector, or passes one to another:
 /// more than to receive one it does not read.

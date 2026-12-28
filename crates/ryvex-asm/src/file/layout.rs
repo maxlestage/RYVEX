@@ -6,7 +6,7 @@ mod riscv_relocs;
 
 use super::{Assembler, Fault, Options, Origin, Spot, Traits};
 use crate::object::*;
-use crate::source::{Expr, Fix, FixKind, Item, Result, Source, Tree, compute, write_known};
+use crate::source::{Expr, Fix, FixKind, Item, Result, Source, Tree, compute, fits, write_known};
 use crate::x86::TABLE_OF_OFFSETS;
 use crate::{Machine, a64, riscv};
 use std::collections::{HashMap, HashSet};
@@ -204,7 +204,7 @@ impl<'a> Layout<'a> {
                         }
                         new.bytes = forms[new.form].bytes.len() as u64;
                     }
-                    Item::Jump { to, short, long } => {
+                    Item::Jump { to, short, long, half } => {
                         if !old.long && !first {
                             let to = self.near(to, section).map_err(fail)?;
                             // A label not reached in this turn is taken to
@@ -219,7 +219,8 @@ impl<'a> Layout<'a> {
                             });
                             new.long = !reaches;
                         }
-                        new.bytes = if new.long { long.len() + 4 } else { short.len() + 1 } as u64;
+                        new.bytes =
+                            if new.long { long.len() + if *half { 2 } else { 4 } } else { short.len() + 1 } as u64;
                     }
                     _ if first => {}
                     Item::Space { count, fill } => {
@@ -234,6 +235,7 @@ impl<'a> Layout<'a> {
                         // It never gets shorter, so that this ends.
                         new.bytes = old.bytes.max(leb(n, *signed, 0).len() as u64);
                     }
+                    Item::Number { size, .. } => new.bytes = u64::from(*size),
                     Item::Org { to, .. } => {
                         let to = match self.value(to).map_err(fail)? {
                             (Some(Base::Section(s)), n) if s == section => n,
@@ -322,7 +324,10 @@ impl<'a> Layout<'a> {
             }
             let Some(e) = self.asm.equal.get(name) else {
                 // A common symbol gets its place at the end.
-                if Source::is_local(name) && self.asm.traits.get(name).is_none_or(|t| t.common.is_none()) {
+                if Source::is_local(name)
+                    && !self.asm.outside.contains(name)
+                    && self.asm.traits.get(name).is_none_or(|t| t.common.is_none())
+                {
                     let name = name.split('#').next().unwrap_or(name);
                     return Err(format!("the label {name} is not defined"));
                 }
@@ -465,8 +470,10 @@ impl<'a> Layout<'a> {
                     let kind = FixKind::Riscv(form.field, false);
                     self.fix_riscv(section, &mut out, from + form.at, kind, to, loose)
                 }
-                Item::Jump { short, long, to } => {
-                    let (bytes, kind, n) = if size.long {
+                Item::Jump { short, long, half, to } => {
+                    let (bytes, kind, n) = if size.long && *half {
+                        (long, FixKind::Rel16, 2)
+                    } else if size.long {
                         (long, FixKind::Rel32 { after: 0, call: true }, 4)
                     } else {
                         (short, FixKind::Rel8, 1)
@@ -511,6 +518,10 @@ impl<'a> Layout<'a> {
                 Item::Leb { value, signed } => {
                     self.number(value).map(|n| out.bytes.extend(leb(n, *signed, size.bytes as usize)))
                 }
+                Item::Number { value, size } => self.settled(value).and_then(|n| {
+                    out.bytes.extend(&n.to_le_bytes()[..usize::from(*size)]);
+                    if fits(n, *size) { Ok(()) } else { Err(format!("{n} does not fit {size} bytes")) }
+                }),
             };
             if marked && out.bytes.len() > from {
                 // The zeros before the first `nop` are data.
@@ -631,6 +642,8 @@ impl<'a> Layout<'a> {
                 n.into()
             } else if kind == FixKind::Rel8 {
                 1
+            } else if kind == FixKind::Rel16 {
+                2
             } else {
                 4
             };
@@ -1000,6 +1013,7 @@ fn x86_64(kind: FixKind, how: Option<&str>, here: bool, named: bool, symbol: Opt
     let table = symbol == TABLE_OF_OFFSETS && how.is_none();
     Some(match (kind, how) {
         (FixKind::Rel8, None) => (15, -1),
+        (FixKind::Rel16, None) => (13, -2),
         (FixKind::Rel32 { after, .. }, None) if table => (26, rel32(after)),
         (FixKind::Rel32 { after, call }, None | Some("PLT")) => {
             (if named && (call || how.is_some()) { 4 } else { 2 }, rel32(after))
@@ -1023,6 +1037,7 @@ fn x86_64(kind: FixKind, how: Option<&str>, here: bool, named: bool, symbol: Opt
             4 => (if table { 26 } else { 2 }, 0),
             _ => (if table { 29 } else { 24 }, 0),
         },
+        (FixKind::Signed32, None) if here => (2, 0),
         (_, _) if here => return None,
         (FixKind::Abs(4) | FixKind::Signed32, None) if table => (26, 0),
         (FixKind::Abs(8), None) if table => (29, 0),
@@ -1072,6 +1087,7 @@ fn i686(kind: FixKind, how: Option<&str>, here: bool, named: bool, symbol: Optio
     let table = symbol == TABLE_OF_OFFSETS && how.is_none();
     Some(match (kind, how) {
         (FixKind::Rel8, None) => (23, -1),
+        (FixKind::Rel16, None) => (21, -2),
         (FixKind::Rel32 { after, .. }, None | Some("PLT")) => {
             (if named && how.is_some() { 4 } else { 2 }, -4 - i64::from(after))
         }

@@ -1,0 +1,52 @@
+.text#0: kind 1 flags 0x6 entry 0 align 1 size 469 group None
+     0 fa8cc88ed88ed066bc0000000066f00fba2e0000007302ebe7e8e4ff66e8deff
+    20 ffffe800000f8500006685c0660f011e0000660f011600000f011e00000f0116
+    40 0000670f0103ba18000f22c066ea000000001000ead2041000ead2041000ff2e
+    60 000066ff2e0000ff1f80e21021c0cd15506650516a05666a056668f401000068
+    80 f401669c9c9d669d6661616066601e1e661e0fa907f366a5f3a5f3a466f3ab66
+    a0 0fb7e4660fb6c80fb6c8678b7c244466a30000a10000a200008a1e00008b0e00
+    c0 00c366c3c3cb66cbcbcf66cfc966c98b078b00668b4304668b4e00668b8c2c01
+    e0 64668b0d648a8f000067668d5448048d57046640ff060000fe0e00006681c345
+   100 23010081c33412668306000001813e00003412e68066eded669166c1e004d1e8
+   120 666bd1640f20e00f320f300fa2f40f01e00f01f0660fbcc80f94c0660f44c8ff
+   140 e066ffe0ffd366ff160000c804000090dbe3d93e0000660fbf060000f6060000
+   160 0166f70600000001000066f7e1669866999899660fc1060000e2fe660fc8660f
+   180 bae005660f7f07660ffcd166e86ffeffff66e80000000066c3665051666a0566
+   1a0 9c666066cb66c90f8455fe668b0e0000678b08661f66ffe066ea00000800ea00
+   1c0 00000008008ed267668b0fa100000000e82bfeffff
+     9 reloc 10 .bss#2 +0
+    12 reloc 12 .bss#2 +0
+    23 reloc 13 ext -2
+    27 reloc 13 ext -2
+    30 reloc 12 .bss#2 +0
+    36 reloc 12 .bss#2 +0
+    3b reloc 12 .bss#2 +0
+    40 reloc 12 .bss#2 +0
+    4e reloc 10 .bss#2 +0
+    60 reloc 12 .bss#2 +0
+    65 reloc 12 .bss#2 +0
+    b1 reloc 12 .bss#2 +0
+    b4 reloc 12 .bss#2 +0
+    b7 reloc 12 .bss#2 +0
+    bb reloc 12 .bss#2 +0
+    bf reloc 12 .bss#2 +2
+    e7 reloc 12 .bss#2 +0
+    f6 reloc 12 .bss#2 +0
+    fa reloc 12 .bss#2 +0
+   10a reloc 12 .bss#2 +0
+   10f reloc 12 .bss#2 +0
+   149 reloc 12 .bss#2 +0
+   154 reloc 12 .bss#2 +0
+   15a reloc 12 .bss#2 +0
+   15e reloc 12 .bss#2 +0
+   164 reloc 12 .bss#2 +0
+   177 reloc 12 .bss#2 +0
+   193 reloc 4 ext -4
+   1ae reloc 12 .bss#2 +0
+   1ba reloc 12 .bss#2 +0
+   1bf reloc 10 .bss#2 +0
+   1cc reloc 10 .bss#2 +0
+.bss#2: kind 8 flags 0x3 entry 0 align 1 size 16 group None
+start: .text#0 0x0 size 0 binding 0 kind 0 other 0
+foo: .bss#2 0x0 size 0 binding 0 kind 0 other 0
+ext: undefined 0x0 size 0 binding 1 kind 0 other 0

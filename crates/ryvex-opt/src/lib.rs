@@ -9,7 +9,8 @@
 //! - `O0` changes nothing;
 //! - `O1` inlines the calls of the functions marked `alwaysinline`, as clang
 //!   does ([`inline::run_always`], then [`globaldce`] when it did), reads
-//!   loads from read-only data as constants ([`constload`]), then
+//!   loads from read-only data as constants ([`constload`]) and calls by
+//!   name what is called by a known address ([`direct`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`narrow`] (the `i64` arithmetic of which only 32 bits are
 //!   read, in 32 bits), [`dce`];
@@ -93,11 +94,14 @@
 pub mod addresses;
 pub mod alias;
 pub mod aliases;
+pub mod arguments;
 pub mod bounds;
 pub mod compact;
 pub mod constload;
 pub mod copies;
 pub mod dce;
+pub mod direct;
+mod effects;
 pub mod fold;
 pub mod globaldce;
 pub mod gvn;
@@ -108,6 +112,7 @@ pub mod lsr;
 pub mod mem2reg;
 pub mod memops;
 pub mod narrow;
+mod never;
 pub mod parallel;
 pub mod pipeline;
 pub mod promote;
@@ -251,6 +256,10 @@ fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
             Vectors::Neon => vectorize::run_neon,
         };
         return (name, run);
+    }
+    if layout.small && matches!(name, "unroll" | "thread_jumps" | "rotate") {
+        // They write blocks again.
+        return (name, |_| false);
     }
     if !layout.wide_pointers() {
         return narrow(name, layout).map_or((name, pass), |run| (name, run));
@@ -477,6 +486,9 @@ fn kept_key(f: &Function, what: &str, layout: DataLayout) -> String {
         Vectors::Sse2 => parts.push(b"sse2"),
         Vectors::Neon => parts.push(b"neon"),
     }
+    if layout.small {
+        parts.push(b"small");
+    }
     parts.extend([context.as_bytes(), &function[..]]);
     reuse::key(&parts)
 }
@@ -632,6 +644,13 @@ fn run_module_pass(m: &mut Module, name: &'static str, pass: impl Fn(&mut Module
     changed
 }
 
+/// What the module says of its constants: [`constload`], the arguments that
+/// are some ([`arguments`]), the calls of the addresses that are known
+/// ([`direct`]), then the functions that never return ([`never`]).
+fn known(m: &mut Module, layout: DataLayout) -> bool {
+    constload::run_for(m, layout.order) | arguments::run(m) | direct::run(m, layout) | never::run(m)
+}
+
 /// The context of the alias analysis for the function passes on a module
 /// ([`alias::Context`]), timed as a pass of its own.
 fn module_context(m: &Module) -> Option<std::sync::Arc<alias::Context>> {
@@ -675,7 +694,7 @@ pub fn optimize_for_jobs(m: &mut Module, level: Level, layout: impl Into<DataLay
 }
 
 fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize) {
-    let constload = |m: &mut Module| constload::run_for(m, layout.order);
+    let constload = |m: &mut Module| known(m, layout);
     if level != Level::O0 {
         aliases::run(m);
     }
@@ -716,7 +735,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                         jobs,
                     )
                 });
-                changed |= run_module_pass(m, "inline", inline::run, check);
+                changed |= run_module_pass(m, "inline", |m| inline::run_for(m, layout.small), check);
                 changed |= run_module_pass(m, "globaldce", globaldce::run, check);
                 if !changed {
                     break;
@@ -846,8 +865,8 @@ fn run_plan(
             match step {
                 Step::Module(name) => {
                     let pass = |m: &mut Module| match *name {
-                        "constload" => constload::run_for(m, layout.order),
-                        "inline" => inline::run(m),
+                        "constload" => known(m, layout),
+                        "inline" => inline::run_for(m, layout.small),
                         "inline-always" => {
                             inline::run_always(m) && {
                                 globaldce::run(m);

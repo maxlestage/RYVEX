@@ -173,6 +173,15 @@ impl Assembler<'_> {
 
     /// What a condition says.
     fn asks(&mut self, word: &str, args: &str) -> Result<bool> {
+        // Whether two registers are the same one.
+        let named = self.with_registers(args);
+        if matches!(word, ".if" | ".ifeq" | ".ifne")
+            && let Some((a, b, same)) = (named.split_once("==").map(|(a, b)| (a, b, true)))
+                .or_else(|| named.split_once("!=").map(|(a, b)| (a, b, false)))
+            && a.trim_start().starts_with('%')
+        {
+            return Ok(((a.trim() == b.trim()) == same) == (word != ".ifeq"));
+        }
         let number = |a: &mut Self| {
             let mut n = 0;
             a.piece(false, |a| {
@@ -421,8 +430,14 @@ fn word(text: &str) -> Result<(String, &str)> {
                 }
             }
             '\'' => {
+                // A character, which another quote may follow.
                 out.push(c);
-                out.extend(chars.next().map(|e| e.1));
+                let one = chars.next().map(|e| e.1);
+                out.extend(one);
+                if one == Some('\\') {
+                    out.extend(chars.next().map(|e| e.1));
+                }
+                out.extend(chars.next_if(|e| e.1 == '\'').map(|e| e.1));
             }
             c if c.is_whitespace() => {
                 let rest = text[at..].trim_start();

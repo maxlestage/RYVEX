@@ -16,6 +16,8 @@ pub struct UnitDebug {
     /// variables give: the name diagnostics show, and the path it was read
     /// from (none for the standard input and the headers of RYVEX).
     pub files: Vec<(String, Option<PathBuf>)>,
+    /// What `#line` says of the lines the rest gives.
+    pub lines: crate::diag::Lines,
     /// The structures and unions the types name.
     pub types: Types,
     /// The functions defined, in the order of the unit.
@@ -198,7 +200,7 @@ pub(crate) fn of_unit(
             external: g.linkage == Linkage::Export,
         })
         .collect();
-    UnitDebug { files, types: unit.types.clone(), functions, globals }
+    UnitDebug { files, lines: map.lines.clone(), types: unit.types.clone(), functions, globals }
 }
 
 /// The parameter of `f` whose value the variable in `slot`, of `size`

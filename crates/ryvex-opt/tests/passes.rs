@@ -488,6 +488,132 @@ b0:
     assert!(t.contains("fcmp olt") && t.contains("fcmp une") && t.matches("xor").count() == 1, "{t}");
 }
 
+/// A function of another convention is inlined where it is called in its
+/// own (another is refused by the verifier).
+#[test]
+fn inline_calls_of_other_conventions() {
+    let text = "
+        regparm3 fn @f(i32, i32) -> i32 { b0: v0:i32 = param 0 v1:i32 = param 1 v2:i32 = sub v0, v1 ret v2 }
+        fn @g(i32) -> i32 { b0: v0:i32 = param 0 v1:i32 = regparm3call @f(v0, v0) v2:i32 = add v1, v0 ret v2 }
+        export fn @main() -> i32 { b0: v0:i32 = iconst 9 v1:i32 = call @g(v0) ret v1 }";
+    let m = apply_module(text, inline::run);
+    let calls = |i: &Inst| matches!(i, Inst::Call(..) | Inst::CallAs(..));
+    assert_eq!(count(m.function("main").unwrap(), calls), 0, "{m}");
+}
+
+/// A call that never returns stays one, though small, unless what it calls
+/// is as short as the call; the constant address of a volatile access does
+/// not become that of its function.
+#[test]
+fn inline_leaves_what_never_returns() {
+    let text = "
+        data @k align 4 = \"\\x05\\x00\\x00\\x00\"
+        fn @volatile.load.i32(ptr) -> i32 noinline { b0: v0:ptr = param 0 v1:i32 = load v0 ret v1 }
+        fn @stop(i32) {
+        b0:
+          v0:i32 = param 0 v1:i32 = mul v0, v0 v2:i32 = add v1, v0 v3:i32 = xor v2, v1 v4:i32 = mul v3, v0
+          v5:i32 = sub v4, v1 v6:i32 = mul v5, v5 call @exit(v6) trap
+        }
+        fn @short(i32) { b0: v0:i32 = param 0 call @exit(v0) trap }
+        export fn @main(i32) -> i32 {
+        b0:
+          v0:i32 = param 0
+          v1:ptr = addr @k
+          v2:i32 = call @volatile.load.i32(v1)
+          br v0, b1, b2
+        b1:
+          call @stop(v2)
+          trap
+        b2:
+          br v2, b3, b4
+        b3:
+          call @short(v2)
+          trap
+        b4:
+          ret v2
+        }";
+    let mut m = parse::module(text).unwrap();
+    ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+    let of = |name: &str| m.function(name).unwrap().to_string();
+    assert!(of("main").contains("call @stop") && of("main").contains("call @exit"), "{m}");
+    assert!(!of("main").contains("@short") && of("volatile.load.i32").contains("load"), "{m}");
+}
+
+/// The bits that values which meet may have, those of a sum and of a
+/// product: a mask that keeps them all goes.
+#[test]
+fn fold_masks_that_keep_all_the_bits() {
+    let masks = |ty: &str, body: &str| {
+        let text = format!(
+            "fn @f(i8, i8) -> {ty} {{\nb0:\n  v0:i8 = param 0\n  v1:i8 = param 1\n  v2:i32 = zext v0\n  \
+             v3:i32 = zext v1\n{body}\n}}\n"
+        );
+        count(apply(&text, fold::run).function("f").unwrap(), |i| matches!(i, Inst::Bin(BinOp::And, ..)))
+    };
+    let of = |op: &str, mask: u32| {
+        masks("i32", &format!("  v4:i32 = {op} v2, v3\n  v5:i32 = iconst {mask}\n  v6:i32 = and v4, v5\n  ret v6"))
+    };
+    assert_eq!([of("add", 511), of("add", 255), of("mul", 65535), of("mul", 32767)], [0, 1, 0, 1]);
+    let meets = |other: u32, mask: u32| {
+        masks(
+            "i32",
+            &format!(
+                "  v4:i32 = iconst 1\n  v5:i32 = iconst {other}\n  v6:i32 = iconst {mask}\n  br v2, b1, b2\nb1:\n  \
+                 jump b2\nb2:\n  v7:i32 = phi [b0: v4], [b1: v5]\n  v8:i32 = and v7, v6\n  ret v8"
+            ),
+        )
+    };
+    assert_eq!([meets(256, 0xffff_0000), meets(256, 0x1ff), meets(0x10000, 0xffff_0000)], [0, 0, 1]);
+}
+
+/// `(x > y) - (x < y)` and its like, compared with a constant: one
+/// comparison of `x` and `y`, or a constant, with and without signs.
+#[test]
+fn fold_compares_the_results_of_three_ways() {
+    let (mut text, mut calls, mut n) = (String::new(), String::new(), 0);
+    for (below, above) in [("icmp slt v0, v1", "icmp sgt v0, v1"), ("icmp ugt v1, v0", "icmp uge v0, v1")] {
+        for way in [
+            "v4:i32 = zext v2\n  v5:i32 = zext v3\n  v6:i32 = sub v5, v4",
+            "v4:i32 = iconst -1\n  v5:i32 = zext v3\n  v6:i32 = select v2, v4, v5",
+            "v4:i8 = sub v3, v2\n  v5:i32 = sext v4\n  v6:i32 = add v5, v5",
+        ] {
+            for (c, k) in ["eq", "ne", "slt", "sle", "sgt", "sge"].iter().flat_map(|c| (-2..=2).map(move |k| (c, k))) {
+                text += &format!(
+                    "fn @f{n}(i32, i32) -> i8 {{\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  v2:i8 = {below}\n  \
+                     v3:i8 = {above}\n  {way}\n  v7:i32 = iconst {k}\n  v8:i8 = icmp {c} v6, v7\n  ret v8\n}}\n"
+                );
+                for (x, y) in [("v1", "v2"), ("v2", "v1"), ("v1", "v1")] {
+                    let v = 10 + 3 * calls.lines().count();
+                    calls += &format!("  v{v}:i8 = call @f{n}({x}, {y}) v{}:i32 = zext v{v}", v + 1);
+                    let before = if v == 10 { 3 } else { v - 1 };
+                    calls += &format!(" v{}:i32 = add v{}, v{}\n", v + 2, v + 1, before);
+                }
+                // Another sum for each function, that none hides another.
+                let last = 10 + 3 * calls.lines().count();
+                calls += &format!("  v{last}:i32 = iconst 5 v{}:i32 = mul v{}, v{last}", last + 1, last - 1);
+                calls += &format!(" v{}:i32 = xor v{}, v{last}\n", last + 2, last + 1);
+                n += 1;
+            }
+        }
+    }
+    let end = 9 + 3 * calls.lines().count();
+    text += &format!(
+        "export fn @main() -> i32 {{\nb0:\n  v1:i32 = iconst -3\n  v2:i32 = iconst 7\n  v3:i32 = iconst 0\n{calls}  \
+         v5:i32 = iconst 251\n  v6:i32 = urem v{end}, v5\n  ret v6\n}}\n"
+    );
+    let m = apply(&text, fold::run);
+    for f in m.functions.iter().filter(|f| f.name != "main") {
+        let Term::Ret(Some(v)) = f.blocks[0].term else { panic!("{f}") };
+        let of = |v: Value| matches!(f.inst(v), Inst::Param(_));
+        let alone = match *f.inst(v) {
+            Inst::Icmp(_, a, b) => of(a) && of(b),
+            Inst::Iconst(_) => true,
+            _ => false,
+        };
+        assert!(alone, "{f}");
+    }
+}
+
 #[test]
 fn fold_compares_what_is_extended() {
     let args = [0u64, 1, 2, 69, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff];

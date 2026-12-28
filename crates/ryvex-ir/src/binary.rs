@@ -253,6 +253,7 @@ fn write_conv(w: &mut Writer, conv: Conv) {
         Conv::Swift => 1,
         Conv::Win64 => 2,
         Conv::SysV => 3,
+        Conv::Regparm(n) => 3 + n.clamp(1, 3),
     });
 }
 
@@ -262,6 +263,7 @@ fn read_conv(r: &mut Reader) -> Result<Conv> {
         1 => Conv::Swift,
         2 => Conv::Win64,
         3 => Conv::SysV,
+        n @ 4..=6 => Conv::Regparm(n - 3),
         _ => return Err(bad()),
     })
 }

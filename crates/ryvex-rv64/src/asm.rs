@@ -34,6 +34,7 @@ fn target(rv32: bool, pointer: bool) -> Target<'static> {
         // instruction: its address goes to a register.
         frame: false,
         symbols: true,
+        by_name: false,
     }
 }
 

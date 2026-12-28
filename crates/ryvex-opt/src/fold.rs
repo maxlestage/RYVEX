@@ -36,6 +36,7 @@ use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remo
 use ryvex_ir::analysis::{Cfg, possible_bits};
 use ryvex_ir::interp::cast;
 use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
+use std::cmp::Ordering;
 
 /// Computes an instruction whose operands are known, giving the canonical bits
 /// of its result. `get` gives the bits of an operand, if known. `None`: an
@@ -821,6 +822,76 @@ fn inverse(f: &Function, v: Value) -> Option<Inst> {
     }
 }
 
+/// What the comparisons that `v` is computed from compare, always the same
+/// two values, and whether as signed numbers, in `pair`. Gives false where
+/// `v` is computed from something else.
+fn ordered_pair(f: &Function, v: Value, depth: u32, pair: &mut Option<(Value, Value, Option<bool>)>) -> bool {
+    match f.inst(v) {
+        Inst::Iconst(_) => true,
+        &Inst::Icmp(c, x, y) => {
+            let own = match c {
+                ICond::Eq | ICond::Ne => None,
+                ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge => Some(true),
+                _ => Some(false),
+            };
+            let (a, b, signed) = *pair.get_or_insert((x, y, own));
+            *pair = Some((a, b, signed.or(own)));
+            ((x, y) == (a, b) || (y, x) == (a, b)) && (own.is_none() || own == signed.or(own))
+        }
+        i @ (Inst::Bin(..) | Inst::Cast(..) | Inst::Select(..)) if depth > 0 => {
+            let mut all = true;
+            i.for_each_arg(|x| all = all && ordered_pair(f, x, depth - 1, pair));
+            all
+        }
+        _ => false,
+    }
+}
+
+/// `v`, computed from comparisons of the two values of a pair, where `holds`
+/// says which of them hold.
+fn where_ordered(f: &Function, v: Value, x: Value, holds: &dyn Fn(ICond) -> bool) -> Option<u64> {
+    match f.inst(v) {
+        &Inst::Icmp(c, a, _) => Some(holds(if a == x { c } else { c.swap() }) as u64),
+        i => eval(f, i, f.ty(v), |a| where_ordered(f, a, x, holds)),
+    }
+}
+
+/// The result of a comparison such as `(x > y) - (x < y)`, or `x < y ? -1 :
+/// x > y`, itself compared with a constant, as after the call of a sort to
+/// what orders its elements: a comparison of `x` and `y`.
+fn icmp_ordered(f: &Function, c: ICond, a: Value, k: u64) -> Option<Simple> {
+    let ty = f.ty(a)?;
+    let mut pair = None;
+    if !matches!(f.inst(a), Inst::Bin(..) | Inst::Cast(..) | Inst::Select(..)) || !ordered_pair(f, a, 4, &mut pair) {
+        return None;
+    }
+    let (x, y, signed) = pair?;
+    // Where x is below y, where it is y, and where it is above.
+    let at = |order: Ordering| {
+        let holds = |c: ICond| match c {
+            ICond::Eq => order.is_eq(),
+            ICond::Ne => order.is_ne(),
+            ICond::Slt | ICond::Ult => order.is_lt(),
+            ICond::Sle | ICond::Ule => order.is_le(),
+            ICond::Sgt | ICond::Ugt => order.is_gt(),
+            ICond::Sge | ICond::Uge => order.is_ge(),
+        };
+        Some(c.eval(ty, where_ordered(f, a, x, &holds)?, k))
+    };
+    let of = |s, u| Some(if signed == Some(false) { u } else { s });
+    let c = match (at(Ordering::Less)?, at(Ordering::Equal)?, at(Ordering::Greater)?) {
+        (false, false, false) => return Some(Simple::Const(0)),
+        (true, true, true) => return Some(Simple::Const(1)),
+        (false, true, false) => Some(ICond::Eq),
+        (true, false, true) => Some(ICond::Ne),
+        (true, false, false) => of(ICond::Slt, ICond::Ult),
+        (true, true, false) => of(ICond::Sle, ICond::Ule),
+        (false, false, true) => of(ICond::Sgt, ICond::Ugt),
+        (false, true, true) => of(ICond::Sge, ICond::Uge),
+    };
+    Some(Simple::Inst(Inst::Icmp(c?, x, y)))
+}
+
 /// A comparison of an extension with one of the same kind and type, or with
 /// a constant: that of what is extended. Zeros above make both operands
 /// positive, so that a comparison of signed numbers is one without signs;
@@ -1189,6 +1260,11 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
             (true, false) => Simple::Inst(Inst::Icmp(ICond::Ne, d, zero(f)?)),
             (false, true) => Simple::Inst(Inst::Icmp(ICond::Eq, d, zero(f)?)),
         });
+    }
+    if let Some(k) = cb
+        && let Some(s) = icmp_ordered(f, c, a, k)
+    {
+        return Some(s);
     }
     // `x + c == k` is `x == k - c`, and `x - y == 0` is `x == y`: of sums
     // that nothing else reads, as in [`icmp_offsets`].

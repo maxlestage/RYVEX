@@ -322,6 +322,23 @@ pub fn made(f: &Function, v: Value) -> Inst {
     }
 }
 
+/// The functions of a module that a backend compiles: all of them, but
+/// those of the accesses of volatile objects whose calls [`made`] makes
+/// the access itself, which nothing calls then. (An integer wider than the
+/// registers, a float or a vector may be made of several accesses: their
+/// functions stay.)
+pub fn compiled(module: &ryvex_ir::Module, arch: crate::Arch) -> impl Iterator<Item = &Function> {
+    let made = move |f: &Function| {
+        let name = f.name.strip_prefix("volatile.").and_then(|n| n.split_once('.'));
+        let wide = arch.pointer_bits() == 64;
+        f.linkage.is_local()
+            && name.is_some_and(|(what, t)| {
+                matches!(what, "load" | "store") && (matches!(t, "i8" | "i16" | "i32" | "ptr") || (wide && t == "i64"))
+            })
+    };
+    module.functions.iter().filter(move |f| !made(f))
+}
+
 /// The function without vectors, for a backend that has no vector
 /// registers: each vector value becomes its lanes and each operation on
 /// vectors one operation per lane ([`ryvex_ir::vector::scalarize`]). A
@@ -1726,6 +1743,18 @@ b2:
         ryvex_ir::verify::function(&p.func).unwrap();
         assert_eq!(p.latch[1], None);
         assert!(matches!(p.func.block(Block(1)).term, Term::Br(Value(6), ..)), "{}", p.func);
+    }
+
+    /// The functions of the accesses that are made in place have no code.
+    #[test]
+    fn the_functions_that_are_compiled() {
+        let names = ["load.i32", "store.i64", "load.f64", "load.i32.align1", "copy"];
+        let of = |n: &str| format!("fn @volatile.{n}(ptr) {{ b0: v0:ptr = param 0 ret }}\n");
+        let text: String = names.map(of).concat() + "export fn @volatile.load.i16(ptr) { b0: v0:ptr = param 0 ret }";
+        let m = parse::module(&text).unwrap();
+        let left = |arch| compiled(&m, arch).map(|f| f.name.trim_start_matches("volatile.")).collect::<Vec<_>>();
+        assert_eq!(left(crate::Arch::X86_64), ["load.f64", "load.i32.align1", "copy", "load.i16"]);
+        assert_eq!(left(crate::Arch::I686), ["store.i64", "load.f64", "load.i32.align1", "copy", "load.i16"]);
     }
 
     #[test]

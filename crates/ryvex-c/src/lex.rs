@@ -28,6 +28,8 @@ pub enum Kind {
     Punct,
     /// Anything else: a stray character, an unclosed quote.
     Other,
+    /// A comment, where the lexer keeps them ([`Syntax::comments`]).
+    Comment,
     /// The end of a file, as a marker in the stream of the preprocessor.
     Eof,
 }
@@ -51,6 +53,12 @@ pub struct Token {
 impl Token {
     pub fn is(&self, s: &str) -> bool {
         &*self.text == s && matches!(self.kind, Kind::Punct | Kind::Ident)
+    }
+
+    /// The line it ends on: a comment may have several.
+    pub fn last_line(&self) -> u32 {
+        let more = if self.kind == Kind::Comment { self.text.matches('\n').count() } else { 0 };
+        self.loc.line + more as u32
     }
 
     /// The `#` of a directive or of a macro, or its digraph `%:`.
@@ -92,11 +100,13 @@ pub struct Syntax {
     /// The text is assembly (`FILE.S`): `$` is a character apart, not one of
     /// a name, and there is no separator of digits.
     pub assembler: bool,
+    /// The comments are tokens (`cc -E -C`).
+    pub comments: bool,
 }
 
 impl Default for Syntax {
     fn default() -> Syntax {
-        Syntax { trigraphs: false, digraphs: true, line_comments: true, assembler: false }
+        Syntax { trigraphs: false, digraphs: true, line_comments: true, assembler: false, comments: false }
     }
 }
 
@@ -189,9 +199,19 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
     let in_name = |c: u8| starts_name(c) || c.is_ascii_digit();
     let mut out = vec![];
     let mut bol = true;
+    // The line that the tokens are on: that of the first of those joined, in
+    // assembly, where a line is a statement.
+    let mut first = 0;
     let mut space = false;
     let mut i = 0;
     let n = src.len();
+    let comment = |out: &mut Vec<Token>, from: usize, to: usize, bol, space| {
+        if syntax.comments {
+            let text: Rc<str> = String::from_utf8_lossy(&src[from..to]).into();
+            let loc = Loc { file, line: lines[from], col: cols[from] };
+            out.push(Token { kind: Kind::Comment, text, loc, bol, space, hide: None });
+        }
+    };
     while i < n {
         let c = src[i];
         if c == b'\n' {
@@ -206,18 +226,22 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
             continue;
         }
         if c == b'/' && i + 1 < n && src[i + 1] == b'/' && (syntax.line_comments || src.get(i + 2) != Some(&b'*')) {
+            let from = i;
             while i < n && src[i] != b'\n' {
                 i += 1;
             }
+            comment(&mut out, from, i, bol, space);
             space = true;
             continue;
         }
         if c == b'/' && i + 1 < n && src[i + 1] == b'*' {
+            let from = i;
             i += 2;
             while i < n && !(src[i] == b'*' && i + 1 < n && src[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(n);
+            comment(&mut out, from, i, bol, space);
             space = true;
             continue;
         }
@@ -296,7 +320,10 @@ pub fn tokenize(text: &str, file: u32, syntax: Syntax) -> Vec<Token> {
             kind = Kind::Other;
         }
         let text: Rc<str> = String::from_utf8_lossy(&src[start..i]).into();
-        out.push(Token { kind, text, loc: Loc { file, line: lines[start], col: cols[start] }, bol, space, hide: None });
+        if bol || !syntax.assembler {
+            first = lines[start];
+        }
+        out.push(Token { kind, text, loc: Loc { file, line: first, col: cols[start] }, bol, space, hide: None });
         bol = false;
         space = false;
     }

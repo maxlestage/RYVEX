@@ -181,6 +181,10 @@ enum Macro {
     Line,
     Counter,
     IncludeLevel,
+    /// The last part of the name of the file.
+    FileName,
+    /// The name of the main file.
+    BaseFile,
     /// `__has_include` and `__has_include_next`.
     HasInclude(bool),
     /// `__has_attribute` ([`has::attribute`]).
@@ -265,6 +269,8 @@ pub struct Preprocessor {
     nesting: u32,
     conds: Vec<Cond>,
     files: Vec<OpenFile>,
+    /// The main file of the unit.
+    main: u32,
     once: HashSet<PathBuf>,
     cache: HashMap<PathBuf, Cached>,
     search: Vec<SearchDir>,
@@ -291,6 +297,13 @@ pub struct Preprocessor {
     pack: u64,
     /// With the name a `push` gave it.
     pack_stack: Vec<(Option<Rc<str>>, u64)>,
+    /// What `#pragma GCC visibility push` says, those inside others after
+    /// them: whether the symbols are hidden.
+    visibility_stack: Vec<bool>,
+    /// Where that changes: the index of the first token given to the parser
+    /// after the pragma, what is in force from there (`None` outside of
+    /// all), and the text of the pragma.
+    pub visibilities: Vec<(usize, Option<bool>, String)>,
     /// The definitions `#pragma push_macro` keeps, the last one at the end.
     pushed_macros: HashMap<Rc<str>, Vec<Option<Macro>>>,
     /// The number of tokens given to the parser so far.
@@ -612,27 +625,12 @@ pub fn predefined(target: Target) -> String {
 #define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__
 #define __FLT_EVAL_METHOD__ 0
 #define __REGISTER_PREFIX__
-#define __alignof__ _Alignof
-#define __alignof _Alignof
-#define __const__ const
-#define __const const
-#define __inline__ inline
-#define __inline inline
-#define __restrict__ restrict
-#define __restrict restrict
-#define __signed__ signed
-#define __signed signed
-#define __typeof__ typeof
-#define __typeof typeof
-#define __typeof_unqual __typeof_unqual__
 #define __STDC_EMBED_NOT_FOUND__ 0
 #define __STDC_EMBED_FOUND__ 1
 #define __STDC_EMBED_EMPTY__ 2
-#define __volatile__ volatile
-#define __volatile volatile
-#define __extension__
 #define __DATE__ \"Jan  1 2000\"
 #define __TIME__ \"00:00:00\"
+#define __TIMESTAMP__ \"Sat Jan  1 00:00:00 2000\"
 ",
     );
     // The atomic operations: the orders of the builtins, and up to which
@@ -1570,6 +1568,26 @@ fn string_token(s: &str, loc: Loc) -> Token {
     Token { kind: Kind::Str, text: text.into(), loc, bol: false, space: true, hide: None }
 }
 
+/// The string that `#` makes of an argument: only what is in the literals
+/// of it has its quotes and its backslashes escaped.
+fn stringized(tokens: &[Token]) -> String {
+    let mut s = String::from("\"");
+    for (i, t) in tokens.iter().enumerate() {
+        if i > 0 && (t.space || t.bol) {
+            s.push(' ');
+        }
+        let literal = matches!(t.kind, Kind::Str | Kind::Char);
+        for c in t.text.chars() {
+            if c == '"' || c == '\\' && literal {
+                s.push('\\');
+            }
+            s.push(c);
+        }
+    }
+    s.push('"');
+    s
+}
+
 /// The text of tokens, with a space where there was white space.
 fn spell(tokens: &[Token]) -> String {
     let mut s = String::new();
@@ -1651,6 +1669,7 @@ impl Preprocessor {
             nesting: 0,
             conds: vec![],
             files: vec![],
+            main: 0,
             once: HashSet::new(),
             cache: HashMap::new(),
             search,
@@ -1659,9 +1678,11 @@ impl Preprocessor {
             libc: libc_headers(opts.os),
             missing_system,
             counter: 0,
-            chars_unsigned: !crate::parse::char_is_signed(opts.target()),
+            chars_unsigned: !opts.char_signed.unwrap_or(crate::parse::char_is_signed(opts.target())),
             pack: 0,
             pack_stack: vec![],
+            visibility_stack: vec![],
+            visibilities: vec![],
             pushed_macros: HashMap::new(),
             emitted: 0,
             packs: vec![],
@@ -1680,6 +1701,8 @@ impl Preprocessor {
         };
         for (name, m) in [
             ("__FILE__", Macro::File),
+            ("__FILE_NAME__", Macro::FileName),
+            ("__BASE_FILE__", Macro::BaseFile),
             ("__LINE__", Macro::Line),
             ("__COUNTER__", Macro::Counter),
             ("__INCLUDE_LEVEL__", Macro::IncludeLevel),
@@ -1746,13 +1769,9 @@ impl Preprocessor {
 
     fn run_here(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
+        self.main = main;
         let mut builtin = predefined(opts.target());
         builtin.push_str(position_macros(opts.target(), opts.position));
-        // The GNU spelling of a word that is an identifier in the dialect
-        // is not another name of it: the parser reads it as the keyword.
-        for word in opts.dialect().plain_words() {
-            builtin = builtin.replace(&format!("#define __{word}__ {word}\n#define __{word} {word}\n"), "");
-        }
         if opts.assembler {
             builtin.push_str("#define __ASSEMBLER__ 1\n#undef __STDC_UTF_16__\n#undef __STDC_UTF_32__\n");
         } else if let Some(version) = opts.standard.version() {
@@ -1798,6 +1817,11 @@ impl Preprocessor {
         // `_FORTIFY_SOURCE` only then, those of RYVEX for macOS turn it on.
         if opts.opt != ryvex_opt::Level::O0 {
             builtin.push_str("#define __OPTIMIZE__ 1\n");
+        }
+        match opts.char_signed {
+            Some(true) => builtin.push_str("#undef __CHAR_UNSIGNED__\n"),
+            Some(false) => builtin.push_str("#undef __CHAR_UNSIGNED__\n#define __CHAR_UNSIGNED__ 1\n"),
+            None => {}
         }
         if opts.short_wchar {
             for (k, v) in SHORT_WCHAR {
@@ -1868,8 +1892,14 @@ impl Preprocessor {
         *self.names.entry(name.clone()).or_insert(n)
     }
 
-    fn peek_is(&self, s: &str) -> bool {
-        self.input.last().is_some_and(|t| t.is(s))
+    /// Whether the next token is `s`, past the comments before it.
+    fn peek_is(&mut self, s: &str) -> bool {
+        let kept = self.input.iter().rposition(|t| t.kind != Kind::Comment).map_or(0, |at| at + 1);
+        let is = kept > 0 && self.input[kept - 1].is(s);
+        if is {
+            self.input.truncate(kept);
+        }
+        is
     }
 
     /// The next token after macro expansion and directives.
@@ -1903,10 +1933,12 @@ impl Preprocessor {
                 let alone = self.input.first().is_some_and(|t| t.kind == Kind::Eof && t.loc.file == SENTINEL);
                 if &*tok.text == "_Pragma" && self.peek_is("(") && !alone {
                     self.input.pop();
-                    let Some(text) = self.input.pop().filter(|t| t.kind == Kind::Str && self.peek_is(")")) else {
+                    // The macros between the parentheses are expanded, as
+                    // GCC and clang do.
+                    let text = self.next()?;
+                    if text.kind != Kind::Str || !self.next()?.is(")") {
                         return err(tok.loc, "_Pragma takes a string literal");
-                    };
-                    self.input.pop();
+                    }
                     let inner = text.text.trim_start_matches('L').trim_matches('"');
                     let inner = String::from_utf8_lossy(&unescape(inner.as_bytes())).into_owned();
                     self.pragma(&tokenize(&inner, tok.loc.file, self.joined()), tok.loc)?;
@@ -1929,6 +1961,7 @@ impl Preprocessor {
             }
             line.push(self.input.pop().expect("checked"));
         }
+        line.retain(|t| t.kind != Kind::Comment);
         line
     }
 
@@ -1941,8 +1974,8 @@ impl Preprocessor {
         let Some(name) = line.first() else { return Ok(()) };
         let loc = name.loc;
         if name.kind == Kind::Number {
-            // A line marker, `# 12 "file"`.
-            return Ok(());
+            // A line marker, `# 12 "file"`: anything else is left.
+            return self.line_directive(line.clone(), loc, true);
         }
         match &*name.text {
             "include" | "include_next" => self.include(&line, name.text.as_ref() == "include_next"),
@@ -2024,7 +2057,8 @@ impl Preprocessor {
             }
             "error" => err(loc, format!("#error {}", spell(&line[1..]))),
             "embed" => self.embed(&line, loc),
-            "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
+            "line" => self.line_directive(line[1..].to_vec(), loc, false),
+            "warning" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
             "pragma" => self.pragma(&line[1..], loc),
             // A comment of the assembler.
             _ if self.syntax.assembler => Ok(()),
@@ -2032,9 +2066,48 @@ impl Preprocessor {
         }
     }
 
+    /// `#line 12 "file"`, or the marker `# 12 "file" 1 3` that a
+    /// preprocessor writes (3: a header of the system): the lines after it
+    /// are those of the file it names, from 12 on.
+    fn line_directive(&mut self, args: Vec<Token>, loc: Loc, marker: bool) -> Result<()> {
+        // The line after the directive, which may be on several.
+        let next = Loc { line: args.last().map_or(loc.line, |t| t.loc.line) + 1, ..loc };
+        let args = if marker { args } else { self.expand_alone(args, false)? };
+        let digits = |t: &&Token| t.kind == Kind::Number && t.text.bytes().all(|c| c.is_ascii_digit());
+        let line =
+            args.first().filter(digits).and_then(|t| t.text.parse::<u32>().ok()).filter(|n| *n <= i32::MAX as u32);
+        let name = args.get(1).map(|t| t.kind == Kind::Str && t.text.starts_with('"'));
+        let (Some(line), true) = (line, name != Some(false)) else {
+            return match (marker, line) {
+                (true, _) => Ok(()),
+                (false, None) => err(loc, "#line directive requires a positive integer argument"),
+                (false, _) => err(args[1].loc, "invalid filename for #line directive"),
+            };
+        };
+        let before = self.map.lines.place(loc).file;
+        let file = match args.get(1) {
+            Some(name) => {
+                let system = match marker {
+                    true => args[2..].iter().any(|flag| flag.is("3")),
+                    false => self.map.files[before as usize].system,
+                };
+                let name = unescape(&name.text.as_bytes()[1..name.text.len() - 1]);
+                self.map.said(String::from_utf8_lossy(&name).into_owned(), system, loc.file)
+            }
+            None => before,
+        };
+        self.map.lines.say(next, file, line);
+        Ok(())
+    }
+
+    /// The name of the file read, or that `#line` gives, where `tok` is.
+    fn file_name(&self, tok: &Token) -> String {
+        self.map.place(Loc { file: self.current_file(), ..tok.loc }).0.to_string()
+    }
+
     /// A pragma, by its tokens, at `loc`: `once`, `pack`, `push_macro`,
     /// `pop_macro`, `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `clang fp
-    /// contract`, `weak`, and those of the extensions of the processor
+    /// contract`, `weak`, `GCC visibility`, and those of the extensions of the processor
     /// ([`Preprocessor::target_pragma`]) are followed, the others left.
     fn pragma(&mut self, line: &[Token], loc: Loc) -> Result<()> {
         let Some(name) = line.first() else { return Ok(()) };
@@ -2065,6 +2138,9 @@ impl Preprocessor {
                         self.map.files[file as usize].system = true;
                     }
                     return Ok(());
+                }
+                [_, visibility, args @ ..] if visibility.is("visibility") => {
+                    return self.visibility_pragma(args, loc);
                 }
                 [_, diagnostic, what] if diagnostic.is("diagnostic") => {
                     self.diagnostics.pragma(self.emitted, &what.text, None);
@@ -2216,6 +2292,32 @@ impl Preprocessor {
                 None => self.macros.remove(&name),
             };
         }
+    }
+
+    /// `#pragma GCC visibility push(hidden)`: the visibility of the symbols
+    /// declared from there to the `pop` that ends it, unless their own
+    /// attribute says another.
+    fn visibility_pragma(&mut self, args: &[Token], loc: Loc) -> Result<()> {
+        let text = match args {
+            [pop] if pop.is("pop") => {
+                if self.visibility_stack.pop().is_none() {
+                    return err(loc, "#pragma GCC visibility pop, with no push before it");
+                }
+                "pop".to_string()
+            }
+            [push, open, what, close] if push.is("push") && open.is("(") && close.is(")") => {
+                let hidden = match &*what.text {
+                    "hidden" | "internal" => true,
+                    "default" | "protected" => false,
+                    _ => return err(loc, "the visibility is default, hidden, internal or protected"),
+                };
+                self.visibility_stack.push(hidden);
+                format!("push({})", what.text)
+            }
+            _ => return err(loc, "#pragma GCC visibility is followed by push(hidden), push(default) or pop"),
+        };
+        self.visibilities.push((self.emitted, self.visibility_stack.last().copied(), text));
+        Ok(())
     }
 
     /// `#pragma pack`, whose macros are expanded, as clang reads it: `(n)`
@@ -2394,15 +2496,28 @@ impl Preprocessor {
                 body.into_iter().map(|b| Token { hide: union(&b.hide, &hs), ..b }).collect()
             }
             Macro::File => {
-                let name = self.map.files[self.current_file() as usize].name.clone();
+                let name = self.file_name(tok);
                 vec![string_token(&name, tok.loc)]
             }
-            Macro::Line => vec![number(tok.loc.line.to_string(), tok.loc)],
+            Macro::FileName => {
+                let name = self.file_name(tok);
+                vec![string_token(name.rsplit('/').next().unwrap_or(&name), tok.loc)]
+            }
+            Macro::BaseFile => vec![string_token(&self.map.files[self.main as usize].name, tok.loc)],
+            Macro::Line => {
+                let line = self.map.place(Loc { file: self.current_file(), ..tok.loc }).1;
+                vec![number(line.to_string(), tok.loc)]
+            }
             Macro::Counter => {
                 self.counter += 1;
                 vec![number((self.counter - 1).to_string(), tok.loc)]
             }
-            Macro::IncludeLevel => vec![number((self.files.len().saturating_sub(2)).to_string(), tok.loc)],
+            Macro::IncludeLevel => {
+                // The main file waits under that of the options.
+                let options = self.files.iter().any(|f| self.map.files[f.file as usize].name == "<built-in>");
+                let level = self.files.len().saturating_sub(1 + usize::from(options));
+                vec![number(level.to_string(), tok.loc)]
+            }
             Macro::HasInclude(next) => {
                 let args = self.raw_parens(tok)?;
                 let (name, quoted) = self.header_name(&args, tok.loc)?;
@@ -2466,6 +2581,9 @@ impl Preprocessor {
             let Some(t) = self.input.pop().filter(|t| t.kind != Kind::Eof) else {
                 return err(tok.loc, format!("unterminated {}", tok.text));
             };
+            if t.kind == Kind::Comment {
+                continue;
+            }
             if t.is(")") {
                 if depth == 0 {
                     return Ok(out);
@@ -2488,6 +2606,9 @@ impl Preprocessor {
             let Some(mut t) = self.input.pop() else { return err(tok.loc, "unterminated call of a macro") };
             if t.kind == Kind::Eof {
                 return err(tok.loc, format!("unterminated call of the macro {}", tok.text));
+            }
+            if t.kind == Kind::Comment {
+                continue;
             }
             if t.bol && t.is_hash() {
                 // These act on the tokens after them, which the macro places.
@@ -2618,7 +2739,8 @@ impl Preprocessor {
             if t.is_hash()
                 && let Some(p) = body.get(i + 1).and_then(param)
             {
-                let mut s = string_token(&spell(&args[p]), t.loc);
+                let mut s = string_token("", t.loc);
+                s.text = stringized(&args[p]).into();
                 s.space = t.space;
                 out.push(s);
                 i += 2;
@@ -3488,6 +3610,29 @@ mod tests {
         assert_eq!(pp("#include <stdbool.h>\nbool b = true;").unwrap(), "_Bool b = 1;");
         assert_eq!(pp("#if __has_include(<stddef.h>) && !__has_include(\"nope.h\")\nok\n#endif").unwrap(), "ok");
         assert_eq!(pp("__STDC_VERSION__ __x86_64__ __LP64__").unwrap(), "201710L 1 1");
+    }
+
+    /// `#line` and the markers that a preprocessor writes: the lines, the
+    /// names, those of the messages and of `-E`, as GCC and Clang have them.
+    #[test]
+    fn lines_that_the_source_says() {
+        let src = "#define HERE __LINE__ __FILE__\n#define N 30\nHERE\n#line 7 \"dir/a.y\"\nHERE __FILE_NAME__\n\
+                   HERE\n#line N\nHERE __BASE_FILE__\n#if 0\n#line 1 \"no\"\n#endif\n#line 5 \\\n \"q\\\"\"\n\
+                   HERE\n# 9 \"m\" 3\nHERE\n# 0 \"t.c\"\n__INCLUDE_LEVEL__\n#ident \"x\"\n__LINE__";
+        let want = "3 \"t.c\" 7 \"dir/a.y\" \"a.y\" 8 \"dir/a.y\" 30 \"dir/a.y\" \"t.c\" 5 \"q\\\"\" 9 \"m\" 0 2";
+        assert_eq!(pp(src).unwrap(), want);
+        for wrong in ["", " x", " -1", " 0x10", " 2147483648", " 1 x", " 1 L\"a\""] {
+            assert!(pp(&format!("#line{wrong}\n")).unwrap_err().contains("#line directive"), "{wrong}");
+        }
+        let error = crate::preprocess_unit_str("t.c", "#line 12 \"a.y\"\nx\n#error here\n", &Options::default());
+        assert!(error.err().unwrap().to_string().starts_with("a.y:13:"));
+        let unit = |src: &str| crate::preprocess_unit_str("t.c", src, &Options::default()).unwrap();
+        let p = unit("int a;\n#line 40 \"b.y\"\nint b;\nint c;\n#line 3 \"t.c\"\nint d;\n");
+        let text = p.text(true);
+        assert_eq!(text, "# 1 \"t.c\"\nint a;\n# 40 \"b.y\"\nint b;\nint c;\n# 3 \"t.c\"\nint d;\n");
+        assert_eq!(unit(&text).text(true), text);
+        // The names it gives are no files that were read.
+        assert_eq!(p.sources().filter(|(name, _)| !name.starts_with('<')).count(), 1);
     }
 
     /// A `defined` that a macro gives asks for the name it has, not for what

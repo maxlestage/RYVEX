@@ -2987,6 +2987,23 @@ fn values_through_memory_have_their_address_in_the_signature() {
     }
 }
 
+/// An empty statement does nothing, but the optimizer may not know what is in
+/// the memory after it, nor drop the calls of a function that has it.
+#[test]
+fn an_empty_statement_keeps_its_effects() {
+    let text = "define i32 @f(i32 %x) {\n  %s = alloca i32\n  store i32 %x, ptr %s\n  \
+        call void asm sideeffect \"\", \"r,~{memory},~{dirflag}\"(ptr %s)\n  call void @probe(i32 1)\n  \
+        %v = load i32, ptr %s\n  ret i32 %v\n}\n\
+        define void @probe(i32 %id) noinline {\n  call void asm sideeffect \"\", \"r\"(i32 %id)\n  ret void\n}\n";
+    for arch in [Arch::X86_64, Arch::Riscv64, Arch::Loongarch64] {
+        let mut m = ryvex_llvm::import(text, arch).unwrap();
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+        let ir = m.to_string();
+        assert!(ir.contains("asm volatile memory \"\" [in r v") && ir.contains("asm volatile \"\" []"), "{ir}");
+        assert!(ir.contains("call @probe(") && ir.contains(" = load v"), "{ir}");
+    }
+}
+
 /// The functions that are assembly alone are not in the module, but in the
 /// text joined to it.
 #[test]

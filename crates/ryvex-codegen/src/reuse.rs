@@ -235,8 +235,14 @@ impl<'m> Reuse<'m> {
         let protection: &[&[u8]] = if protection.is_empty() { &[] } else { &[b"protection", &protection] };
         // No tables of jumps: nothing when they are allowed.
         let tables: &[&[u8]] = if crate::switches::allowed() { &[] } else { &[b"no-jump-tables"] };
-        let parts =
-            [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros, protection, tables].concat();
+        // The stack aligned to less than 16 bytes: nothing for 16.
+        let stack = crate::overalign::key();
+        let stack: &[&[u8]] = if stack.is_empty() { &[] } else { &[b"stack-alignment", &stack] };
+        // The calls and the returns by thunks: nothing without them.
+        let barriers = crate::speculation::key();
+        let barriers: &[&[u8]] = if barriers.is_empty() { &[] } else { &[b"speculation", &barriers] };
+        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros].concat();
+        let parts = [&parts[..], protection, tables, stack, barriers].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

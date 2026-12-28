@@ -294,6 +294,8 @@ pub struct Imported {
     pub frame_pointer: bool,
     /// Whether the code may use the bytes below rsp ([`red_zone`]).
     pub red_zone: bool,
+    /// The alignment of the stack of x86-64 ([`stack_align`]).
+    pub stack_align: u32,
     /// Whether each page of a large frame is touched ([`stack_probes`]).
     pub stack_probes: bool,
     /// The registers made 0 before a function returns ([`zero_regs`]).
@@ -380,6 +382,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         model: model(module),
         frame_pointer: frame_pointer(module),
         red_zone: red_zone(module),
+        stack_align: stack_align(module, target)?,
         stack_probes: stack_probes(module),
         zero_regs: zero_regs(module)?,
         protection: branch_protection(module, target)?,
@@ -486,6 +489,25 @@ pub fn frame_pointer(module: &llvm::Module) -> bool {
 /// takes it from all ([`ryvex_codegen::red_zone`]).
 pub fn red_zone(module: &llvm::Module) -> bool {
     !module.functions.iter().any(|f| !f.is_declaration() && f.has_attr(module, "noredzone"))
+}
+
+/// The alignment of the stack of the module on x86-64: 16, or the 8 of the
+/// flag `override-stack-alignment`, that clang writes with
+/// `-mstack-alignment=8` and rustc for the kernels
+/// ([`ryvex_codegen::overalign::stack`]).
+pub fn stack_align(module: &llvm::Module, target: Target) -> Result<u32, Error> {
+    match module.flag("override-stack-alignment") {
+        Some("8") if target.arch == Arch::X86_64 => {
+            if cpu_features(module).has(ryvex_codegen::cpu::Features::NO_SSE) {
+                return Ok(8);
+            }
+            Err(Error::new(0, "a stack aligned to 8 bytes is for code without the registers of SSE (-mno-sse)"))
+        }
+        Some(n) if n != "16" && matches!(target.arch, Arch::X86_64 | Arch::I686) => {
+            Err(Error::new(0, format!("a stack aligned to {n} bytes (override-stack-alignment) is not supported")))
+        }
+        _ => Ok(16),
+    }
 }
 
 /// The registers that the functions of the module make 0 before they

@@ -286,17 +286,6 @@ impl Parser {
             _ => None,
         };
         let Some(kind) = kind else { return Ok(()) };
-        // What the pragmas before the last token read say, or the options.
-        let before = self.diagnostics.partition_point(|(at, ..)| *at < self.pos);
-        let said = before.checked_sub(1).map_or(self.dialect.conversions, |i| self.diagnostics[i].1);
-        let say = said.of(kind);
-        if say == Say::Nothing {
-            return Ok(());
-        }
-        if self.system_files.get(e.loc.file as usize).copied().unwrap_or(false) {
-            self.unsaid.set(true);
-            return Ok(());
-        }
         let problem = match kind {
             conversions::Kind::Pointers | conversions::Kind::Functions => {
                 format!("incompatible pointer types in {what}")
@@ -304,13 +293,30 @@ impl Parser {
             conversions::Kind::Integers if to.is_pointer() => format!("integer to pointer without a cast in {what}"),
             conversions::Kind::Integers => format!("pointer to integer without a cast in {what}"),
             conversions::Kind::Qualifiers => format!("qualifiers discarded in {what}"),
+            conversions::Kind::Nameless => unreachable!("no conversion"),
         };
-        let (from, to) = (self.types.name(&e.ty), self.types.name(to));
-        let text = format!("{problem}: '{from}' to '{to}' [{}]", kind.option());
-        if say == Say::Error {
-            return err(e.loc, text);
+        self.say(kind, e.loc, || format!("{problem}: '{}' to '{}'", self.types.name(&e.ty), self.types.name(to)))
+    }
+
+    /// Says `text` of the place `loc`, where there is to be something said of
+    /// its kind: an error or a warning.
+    pub(super) fn say(&self, kind: conversions::Kind, loc: Loc, text: impl Fn() -> String) -> Result<()> {
+        // What the pragmas before the last token read say, or the options.
+        let before = self.diagnostics.partition_point(|(at, ..)| *at < self.pos);
+        let said = before.checked_sub(1).map_or(self.dialect.conversions, |i| self.diagnostics[i].1);
+        let say = said.of(kind);
+        if say == Say::Nothing {
+            return Ok(());
         }
-        let said = (e.loc, text);
+        if self.system_files.get(self.said_lines.place(loc).file as usize).copied().unwrap_or(false) {
+            self.unsaid.set(true);
+            return Ok(());
+        }
+        let text = format!("{} [{}]", text(), kind.option());
+        if say == Say::Error {
+            return err(loc, text);
+        }
+        let said = (loc, text);
         let mut warnings = self.warnings.borrow_mut();
         if !warnings.contains(&said) {
             warnings.push(said);
@@ -997,7 +1003,7 @@ impl Parser {
         if self.fctx.is_none() {
             let sym = self.fresh(".L.compound");
             let (init, ty) = self.initializer(ty)?;
-            self.check_constant(&init)?;
+            let init = self.constant_initializer(init)?;
             self.unit.globals.push(GlobalVar {
                 name: sym.clone(),
                 ty: ty.clone(),
@@ -2043,6 +2049,11 @@ impl Parser {
                 let ty = self.type_name()?;
                 self.expect(",")?;
                 let mut off = 0u64;
+                // What the indices the program computes add, as GCC and
+                // clang have them.
+                let mut more: Option<Expr> = None;
+                let size = self.size_type();
+                let sum = |a: Expr, b: Expr| mk(ExprKind::Binary(BinOp::Add, bx(a), bx(b)), size.clone(), loc);
                 let mut cur = ty;
                 let mut first = true;
                 loop {
@@ -2060,18 +2071,32 @@ impl Parser {
                     } else if self.eat("[") {
                         let e = self.expr()?;
                         self.expect("]")?;
-                        let Some(i) = consteval::int(&e, &self.types) else {
-                            return err(e.loc, "offsetof needs a constant index");
-                        };
                         let Some(elem) = cur.pointee().cloned() else { return err(e.loc, "subscript of a non-array") };
-                        off = off.wrapping_add((i as u64).wrapping_mul(self.types.size(&elem)));
+                        let bytes = self.types.size(&elem);
+                        match consteval::int(&e, &self.types) {
+                            Some(i) => off = off.wrapping_add((i as u64).wrapping_mul(bytes)),
+                            None if e.ty.is_integer() => {
+                                let index = self.cast(self.rvalue(e), &size);
+                                let bytes = Expr::int(bytes as u128, size.clone(), loc);
+                                let by = mk(ExprKind::Binary(BinOp::Mul, bx(index), bx(bytes)), size.clone(), loc);
+                                more = Some(match more {
+                                    Some(m) => sum(m, by),
+                                    None => by,
+                                });
+                            }
+                            None => return err(e.loc, "the index of offsetof is not an integer"),
+                        }
                         cur = elem;
                     } else {
                         break;
                     }
                 }
                 self.expect(")")?;
-                return Ok(Expr::int(off as u128, self.size_type(), loc));
+                let known = Expr::int(off as u128, size.clone(), loc);
+                return Ok(match more {
+                    Some(m) => sum(m, known),
+                    None => known,
+                });
             }
             "__builtin_expect" | "__builtin_expect_with_probability" => {
                 self.expect("(")?;
@@ -2085,6 +2110,14 @@ impl Parser {
                         e = mk(ExprKind::Comma(bx(self.rvalue(expected)), bx(e)), long.clone(), loc);
                     }
                 }
+                self.expect(")")?;
+                return Ok(e);
+            }
+            // An address is what the processor returns to, on every target.
+            "__builtin_extract_return_addr" | "__builtin_frob_return_addr" => {
+                self.expect("(")?;
+                let e = self.assign_expr()?;
+                let e = self.assign_conv(e, &Type::Ptr(Rc::new(Type::Void)), "argument passing")?;
                 self.expect(")")?;
                 return Ok(e);
             }

@@ -2,6 +2,7 @@
 //! column it comes from, and an error shows the line of source with a caret
 //! under the column.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,18 +27,78 @@ pub struct SourceFile {
     /// A header of the system or of RYVEX, whose conversions nothing is said
     /// of ([`crate::conversions`]).
     pub system: bool,
+    /// Not a file that was read: a name that `#line` gives.
+    pub said: bool,
+}
+
+/// What `#line` and the line markers of a preprocessor say of the lines
+/// that follow them, in the files that have some.
+#[derive(Clone, Debug, Default)]
+pub struct Lines(HashMap<u32, Vec<Said>>);
+
+/// From a line of a file on, the file and the line it is said to be.
+#[derive(Clone, Copy, Debug)]
+struct Said {
+    from: u32,
+    file: u32,
+    line: u32,
+}
+
+impl Lines {
+    /// Says that the line `from.line` of `from.file` is the line `line` of
+    /// `file`, and what follows the next ones.
+    pub fn say(&mut self, from: Loc, file: u32, line: u32) {
+        let of_file = self.0.entry(from.file).or_default();
+        let said = Said { from: from.line, file, line };
+        match of_file.binary_search_by_key(&from.line, |s| s.from) {
+            Ok(i) => of_file[i] = said,
+            Err(i) => of_file.insert(i, said),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The place `loc` is said to be.
+    pub fn place(&self, loc: Loc) -> Loc {
+        let Some(of_file) = self.0.get(&loc.file) else { return loc };
+        match of_file.partition_point(|s| s.from <= loc.line).checked_sub(1).map(|i| of_file[i]) {
+            Some(s) => Loc { file: s.file, line: s.line.saturating_add(loc.line - s.from), col: loc.col },
+            None => loc,
+        }
+    }
 }
 
 /// The files of one compilation, by index.
 #[derive(Debug, Default)]
 pub struct SourceMap {
     pub files: Vec<SourceFile>,
+    pub lines: Lines,
 }
 
 impl SourceMap {
     pub fn add(&mut self, name: String, path: Option<PathBuf>, text: Rc<str>) -> u32 {
-        self.files.push(SourceFile { name, path, text, system: false });
+        self.files.push(SourceFile { name, path, text, system: false, said: false });
         self.files.len() as u32 - 1
+    }
+
+    /// The file of a name that `#line` gives, one of the system or not.
+    /// (`within` is the one it gives it in, which has it often.)
+    pub fn said(&mut self, name: String, system: bool, within: u32) -> u32 {
+        let known =
+            |(i, f): (usize, &SourceFile)| (f.said || i == within as usize) && f.name == name && f.system == system;
+        self.files.iter().enumerate().position(known).map(|i| i as u32).unwrap_or_else(|| {
+            let path = (!name.starts_with('<')).then(|| PathBuf::from(&name));
+            self.files.push(SourceFile { name, path, text: Rc::from(""), system, said: true });
+            self.files.len() as u32 - 1
+        })
+    }
+
+    /// The name of the file `loc` is said to be in, and the line there.
+    pub fn place(&self, loc: Loc) -> (&str, u32) {
+        let loc = self.lines.place(loc);
+        (self.files.get(loc.file as usize).map_or("", |f| f.name.as_str()), loc.line)
     }
 
     /// The text of a line, without its end.
@@ -74,9 +135,9 @@ impl Diagnostic {
     }
 
     pub fn at(severity: Severity, message: impl Into<String>, loc: Loc, map: &SourceMap) -> Diagnostic {
-        let file = map.files.get(loc.file as usize).map_or_else(String::new, |f| f.name.clone());
+        let (file, line) = map.place(loc);
         let source = map.line(loc).map(|s| s.to_string());
-        Diagnostic { severity, message: message.into(), file, line: loc.line, col: loc.col, source }
+        Diagnostic { severity, message: message.into(), file: file.to_string(), line, col: loc.col, source }
     }
 }
 

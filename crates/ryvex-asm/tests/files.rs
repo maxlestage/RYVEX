@@ -76,7 +76,10 @@ fn check(machine: Machine, names: &[&str]) {
 
 #[test]
 fn files_of_x86_64() {
-    check(Machine::X86_64, &["avx512", "relocs", "code", "data", "macros", "frames", "nops", "quoted"]);
+    check(
+        Machine::X86_64,
+        &["avx512", "relocs", "code", "data", "macros", "frames", "nops", "quoted", "half", "system", "names"],
+    );
 }
 
 #[test]
@@ -114,7 +117,7 @@ fn mistakes() {
         ("a:\n.set a, 1", "the symbol a is defined twice"),
         (".long i\n.set i, 1\n.set i, 2", "the symbol i is given several values after it is used"),
         (".long a - b", "the symbol b is taken away and is not defined"),
-        (".text\na:\n.data\nb:\n.quad 1\n.long a * 2", "an expression of several symbols"),
+        (".text\na:\n.data\nb:\n.quad 1\n.long a * 2", "addresses that are not in one section"),
         (".text\na: nop\n.data\n.byte a@GOTPCREL", "GOTPCREL of a cannot be written there"),
         (".data\n.byte 256", "does not fit 1 byte"),
         (".data\n.balign 3", "an alignment that is not a power of two"),
@@ -139,7 +142,7 @@ fn mistakes() {
         (".error \"stop here\"", "stop here"),
         (".include \"not-there.inc\"", "not-there.inc"),
         (".incbin \"not-there.bin\"", "not-there.bin"),
-        (".code16", "the directive .code16 is not known"),
+        (".code8", "the directive .code8 is not known"),
         (".altmacro", "the directive .altmacro is not known"),
         (".local a\n.long a", "the symbol a is local and is not defined"),
         ("/* no end", "comment"),

@@ -381,7 +381,7 @@ fn what_is_out_of_reach_is_refused() {
         (r#"asm("frobnicate %0" : "+r"(x))"#, "frobnicate"),
         (r#"asm("addl %0" : "+r"(x))"#, "addl"),
         (r#"asm("movl %0, %%rax" : : "r"(x) : "rax")"#, "movl"),
-        (r#"asm(".macro m\n.endm")"#, ".macro"),
+        (r#"asm(".frobnicate 1")"#, ".frobnicate"),
         (r#"asm("jmp 1f")"#, "the label 1 is not defined"),
         (r#"asm("addl %2, %0" : "+r"(x))"#, "operand 2"),
         (r#"asm("addl %[no], %0" : "+r"(x))"#, "no"),
@@ -419,7 +419,7 @@ fn what_is_out_of_reach_is_refused() {
         (r#"asm("j 1f")"#, "the label 1 is not defined"),
         (r#"asm("nop" : : : "t9")"#, "t9"),
         (r#"asm("nop" : "=@cceq"(x))"#, "eq"),
-        (r#"asm(".macro m\n.endm")"#, ".macro"),
+        (r#"asm(".frobnicate 1")"#, ".frobnicate"),
         (r#"register int r asm("zero"); asm("li %0, 1" : "=r"(r)); x = r"#, "zero"),
     ] {
         for target in ["riscv64", "riscv32"] {
@@ -427,7 +427,7 @@ fn what_is_out_of_reach_is_refused() {
             assert!(said.contains(why), "{target}: {body}: {said}");
         }
     }
-    let said = refusal(&dir, "riscv32", r#"long long y; asm("li %0, 1" : "=r"(y))"#);
+    let said = refusal(&dir, "riscv32", r#"struct { int a[5]; } y; asm("li %0, 1" : "=r"(y))"#);
     assert!(said.contains("constraint"), "{said}");
     for target in ["loongarch64", "ppc64le", "mips64", "s390x", "sparc64", "armv7"] {
         let said = refusal(&dir, target, r#"asm("nop" : "+r"(x))"#);

@@ -77,9 +77,9 @@ b0:
   ret v1
 }
 
-export fn @main() -> i64 {
+export fn @main(i64) -> i64 {
 b0:
-  v0:i64 = iconst 7
+  v0:i64 = param 0
   v1:i64 = call @twice(v0)
   v2:i64 = call @square(v1)
   ret v2

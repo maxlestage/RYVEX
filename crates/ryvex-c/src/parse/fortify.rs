@@ -294,9 +294,7 @@ impl Parser {
         if attrs.hint != Inline::Auto {
             self.hints.insert(sym.clone(), attrs.hint);
         }
-        if let Some(hidden) = attrs.hidden {
-            self.unit.visibility.insert(sym.clone(), hidden);
-        }
+        self.say_visibility(&sym, attrs.hidden);
         self.align_code(&sym, attrs.align, loc)?;
         if !define {
             return Ok(false);
@@ -663,6 +661,12 @@ impl Parser {
     /// The length of a string literal a pointer points to, without the
     /// terminator: `None` if not one, or with a null character inside.
     fn literal_length(&self, e: &Expr) -> Option<u64> {
+        Some(self.literal_bytes(e)?.iter().position(|&b| b == 0)? as u64)
+    }
+
+    /// The bytes of a string literal from where a pointer points to in it,
+    /// the terminator included.
+    pub(super) fn literal_bytes(&self, e: &Expr) -> Option<&[u8]> {
         let mut e = e;
         let mut offset = 0u64;
         loop {
@@ -677,8 +681,7 @@ impl Parser {
                     if s.elem != 1 {
                         return None;
                     }
-                    let bytes = s.bytes.get(offset as usize..)?;
-                    return Some(bytes.iter().position(|&b| b == 0)? as u64);
+                    return s.bytes.get(offset as usize..);
                 }
                 _ => return None,
             }
@@ -712,13 +715,14 @@ impl Parser {
             "vfprintf" => (INT, vec![p, INT, s, va], false),
             _ => return None,
         };
-        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: ryvex_ir::Conv::C }))
+        Some(Rc::new(FuncType { ret, params, variadic, prototyped: true, conv: self.own_convention(variadic) }))
     }
 
     /// `__builtin_constant_p(e)`: 1 for a constant of the front-end (of the
     /// addresses, only that of a string literal), 0 for
     /// an expression with side effects or of a type other than an integer
-    /// or a pointer; else whether it is a constant once the module is
+    /// or a pointer, and where C wants a constant (`case`, the condition of
+    /// `__builtin_choose_expr`...); else whether it is one once the module is
     /// optimized ([`crate::fortify`]), as clang has it from `-O1` on.
     pub(super) fn constant_p(&mut self, e: Expr, loc: Loc) -> Expr {
         let e = self.rvalue(e);
@@ -734,7 +738,7 @@ impl Parser {
             None => {}
         }
         let scalar = (e.ty.is_integer() && !e.ty.is_wide_int()) || e.ty.is_pointer();
-        if has_side_effects(&e) || !scalar || self.fctx.is_none() {
+        if has_side_effects(&e) || !scalar || self.fctx.is_none() || self.wants_constant {
             return Expr::int(0, INT, loc);
         }
         let f = Rc::new(FuncType {
@@ -742,7 +746,7 @@ impl Parser {
             params: vec![e.ty.clone()],
             variadic: false,
             prototyped: true,
-            conv: ryvex_ir::Conv::C,
+            conv: self.own_convention(false),
         });
         let callee = self.rvalue(Expr::new(ExprKind::Global(CONSTANT_P.into()), Type::Func(f.clone()), loc));
         Expr::new(ExprKind::Call(Box::new(callee), f, vec![e]), INT, loc)
@@ -781,7 +785,7 @@ impl Parser {
             params: vec![Type::ptr(Type::Void), INT],
             variadic: false,
             prototyped: true,
-            conv: ryvex_ir::Conv::C,
+            conv: self.own_convention(false),
         });
         self.unit.func_types.entry(OBJECT_SIZE.into()).or_insert_with(|| f.clone());
         let callee = self.rvalue(Expr::new(ExprKind::Global(OBJECT_SIZE.into()), Type::Func(f.clone()), loc));

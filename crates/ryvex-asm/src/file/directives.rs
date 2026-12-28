@@ -38,7 +38,10 @@ pub fn by_name(machine: Machine, name: &str) -> Draft {
         (".lbss", NOBITS, ALLOC | WRITE | LARGE),
         (".lrodata", PROGBITS, ALLOC | LARGE),
     ];
-    let of_name = |known: &str| name == known || name.strip_prefix(known).is_some_and(|r| r.starts_with('.'));
+    // Those whose name is theirs alone: `.init.data` is another section.
+    let alone = |known: &str| [".init", ".fini", ".plt", ".got", ".data1", ".rodata1", ".eh_frame"].contains(&known);
+    let of_name =
+        |known: &str| name == known || !alone(known) && name.strip_prefix(known).is_some_and(|r| r.starts_with('.'));
     let known = NAMES
         .iter()
         .find(|n| of_name(n.0) && name != ".note.GNU-stack" && (n.2 & LARGE == 0 || machine == Machine::X86_64));
@@ -341,6 +344,7 @@ impl Assembler<'_> {
                         if word != ".ascii" {
                             bytes.push(0);
                         }
+                        ryvex_codegen::listing::string(&bytes);
                         a.src.bytes(bytes, vec![]);
                     }
                     Ok(())

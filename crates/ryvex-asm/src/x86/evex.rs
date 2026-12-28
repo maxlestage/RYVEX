@@ -284,6 +284,10 @@ fn is_mem(a: &Arg) -> bool {
     matches!(a.what, What::Other(Op::Mem(_)))
 }
 
+pub fn is_register(name: &str) -> bool {
+    register(&name.to_ascii_lowercase()).is_some()
+}
+
 fn register(name: &str) -> Option<What> {
     let digits = name.find(|c: char| c.is_ascii_digit())?;
     let (kind, n) = name.split_at(digits);
@@ -336,7 +340,7 @@ pub fn read(x: &X86, text: &str, src: &mut Source) -> Result<bool> {
     }
     let (word, operands) = text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()));
     let name = word.to_ascii_lowercase();
-    let mut w = Writer::new(x.long, true, vec![]);
+    let mut w = Writer::new(x.long, false, true, vec![]);
     if name.starts_with('k') {
         let args: Vec<Arg> = split_operands(operands).iter().map(|t| arg(x, t, src)).collect::<Result<_>>()?;
         if !of_masks(&name, &args, &mut w)? {
