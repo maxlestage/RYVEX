@@ -382,6 +382,21 @@ int main(void) {
 }
 "#,
     );
+    // Where the kernels are, at the end of the addresses.
+    dir.write(
+        "high.c",
+        "extern int e[], f(int); static int s[9]; int (*p(void))(int) { return f; }\n\
+         int g(int i) { return e[i] + s[i]; } void _start(void) { s[2] = f(1); }\n",
+    );
+    dir.write("other.c", "int e[9]; int f(int x) { return e[x]; }\n");
+    #[cfg(target_arch = "x86_64")]
+    {
+        for file in ["high.c", "other.c"] {
+            build(&dir, "ryvex", &["-O2", "-mcmodel=kernel", "-mno-red-zone", "-mno-sse", "-c", file]);
+        }
+        let place = ["-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0xffffffff81000000"];
+        build(&dir, "gcc", &[&place[..], &["high.o", "other.o", "-o", "high"]].concat());
+    }
     dir.write("f.c", "double half(double x) { return x / 2; }\n");
     dir.write("t.c", "__attribute__((target(\"general-regs-only\"))) void f(double *p) { *p += 1; }\n");
     for level in ["-O0", "-O1", "-O2"] {

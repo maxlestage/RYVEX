@@ -140,6 +140,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -mno-sse, -mgeneral-regs-only, -msoft-float   x86-64: the registers of SSE and of
                    the x87 are left alone, as a kernel needs: a function that computes a
                    float is an error
+  -mcmodel=small, -mcmodel=kernel   x86-64: programs in the first or the last 2 GiB of
+                   the addresses, the same code (no other model)
   -mno-red-zone    x86-64: the code never writes below rsp, as a kernel needs, whose
                    interruptions use the same stack
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
@@ -1340,6 +1342,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 }
                 cpu_options.push(a)
             }
+            // The code reaches every symbol from rip, in the last 2 GiB of
+            // the addresses as in the first.
+            "-mcmodel=kernel" if o.arch == Arch::X86_64 => {}
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => {
                 freestanding = true;
@@ -2200,7 +2205,8 @@ mod tests {
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&["--target=i686-linux-gnu", "-mno-sse", "-c", "a.c"])).is_err());
         // Linux, for its own code.
-        let kernel = ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-avx", "-mno-80387", "-mskip-rax-setup"];
+        let kernel =
+            ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-avx", "-mno-80387", "-mskip-rax-setup", "-mcmodel=kernel"];
         for options in [&kernel[..], &["-mgeneral-regs-only"], &["-msoft-float"]] {
             let l = parse(args(&target(options))).unwrap();
             assert_eq!(l.cpu, Features::NO_SSE);

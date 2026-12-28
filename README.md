@@ -72,8 +72,8 @@ a Rust program with its standard library print the same in Node.js as with the c
 exceptions, `long double` and debug information are not supported there yet, nor is `ryvex cc`.
 
 For kernels and other programs without a system, on x86-64: `-mno-red-zone`, and `-mno-sse` or `-mgeneral-regs-only`
-(a function that computes a float is then an error), as LLVM IR and the Rust target `x86_64-unknown-none` ask for them;
-`-mcmodel=kernel` is refused. `-fstack-clash-protection`, always there in Rust, touches each page of a large frame, so
+(a function that computes a float is then an error), as LLVM IR and the Rust target `x86_64-unknown-none` ask for them,
+and `-mcmodel=kernel`. `-fstack-clash-protection`, always there in Rust, touches each page of a large frame, so
 that a stack that overflows meets its guard page. `-ftrivial-auto-var-init=zero` makes the variables of C zero.
 
 ```sh

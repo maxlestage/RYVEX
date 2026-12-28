@@ -74,7 +74,7 @@ excepciones, `long double` y la información de depuración aún no se admiten a
 
 Para los núcleos y los demás programas sin sistema, en x86-64: `-mno-red-zone`, y `-mno-sse` o `-mgeneral-regs-only`
 (una función que calcula un flotante es entonces un error), como los piden la IR de LLVM y el destino de Rust
-`x86_64-unknown-none`; `-mcmodel=kernel` se rechaza. `-fstack-clash-protection`, siempre presente en Rust, toca cada
+`x86_64-unknown-none`, y `-mcmodel=kernel`. `-fstack-clash-protection`, siempre presente en Rust, toca cada
 página de un marco grande, para que una pila que se desborda encuentre su página de guarda.
 `-ftrivial-auto-var-init=zero` pone a cero las variables de C.
 

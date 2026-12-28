@@ -48,7 +48,7 @@ With ryvex:
           a variable whose value is not known for sure is shown as optimized out
   -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections, -fcf-protection: without effect,
   and a line says so
-  -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small, -mllvm, -Xclang,
+  -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small and kernel, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
   --cache POLICY, --explain: as for ryvex cc; refused with llvm
 ";
@@ -337,7 +337,7 @@ fn refusal(a: &str) -> Option<&'static str> {
         _ if starts(&["-save-temps", "--save-temps", "-ftime-trace", "-fstack-usage", "-MJ", "-fcrash-diag"]) => {
             "ryvex c++ does not write these files"
         }
-        _ if starts(&["-mcmodel="]) => "the code of RYVEX is that of the small model",
+        _ if starts(&["-mcmodel="]) => "the code of RYVEX is that of the small model and of the kernel",
         _ if starts(&["-Wa,", "-Xassembler", "-fno-integrated-as", "-no-integrated-as"]) => {
             "RYVEX writes the objects without an assembler"
         }
@@ -355,7 +355,9 @@ fn refusal(a: &str) -> Option<&'static str> {
 /// The options of the processor that the LLVM IR of the functions says.
 fn processor(a: &str) -> bool {
     let Some(name) = a.strip_prefix("-m") else { return false };
-    if ["arch=", "cpu=", "tune="].iter().any(|p| name.starts_with(p)) || ["32", "64", "cmodel=small"].contains(&name) {
+    if ["arch=", "cpu=", "tune="].iter().any(|p| name.starts_with(p))
+        || ["32", "64", "cmodel=small", "cmodel=kernel"].contains(&name)
+    {
         return true;
     }
     let name = name.strip_prefix("no-").unwrap_or(name);
@@ -568,7 +570,7 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
             language = (l != "none").then(|| l.to_string());
         } else if let Some(out) = a.strip_prefix("-o") {
             line.out = Some(out.into());
-        } else if let Some(why) = refusal(&a).filter(|_| a != "-mcmodel=small") {
+        } else if let Some(why) = refusal(&a).filter(|_| !["-mcmodel=small", "-mcmodel=kernel"].contains(&&*a)) {
             return Err(CXX.option(&a, why));
         } else if ["-gz", "-gsplit-dwarf", "-gcodeview"].iter().any(|p| a.starts_with(p)) {
             line.debug |= !a.starts_with("-gz");
