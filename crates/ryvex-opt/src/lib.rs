@@ -19,12 +19,13 @@
 //!   branches that only choose values made `select`s, on the targets that choose without a
 //!   jump: [`ryvex_ir::Selects`] of the [`DataLayout`]), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
-//!   changes (or a bound on the rounds is reached); then two passes run once on each
+//!   changes (or a bound on the rounds is reached); then three passes run once on each
 //!   function, the loops settled: [`vectorize`] (the loops over consecutive elements of
 //!   arrays computed on vectors of 16 bytes, on the targets that have them:
-//!   [`ryvex_ir::Vectors`] of the [`DataLayout`]), and [`lsr`] (the addresses of a loop computed from its counter
+//!   [`ryvex_ir::Vectors`] of the [`DataLayout`]), [`lsr`] (the addresses of a loop computed from its counter
 //!   become pointers that advance, weighed by what the accesses of the target
-//!   compute: [`ryvex_ir::Addressing`] of its [`DataLayout`]).
+//!   compute: [`ryvex_ir::Addressing`] of its [`DataLayout`]), and [`sink`]
+//!   (what one way after a branch alone reads is computed on that way).
 //!
 //! Two passes read bytes inside wider values, which depends on the byte order
 //! of the target: [`constload`] (the bytes of a constant) and [`gvn`] (a
@@ -62,7 +63,7 @@
 //! [`optimize_plan`] runs: the module passes stay those of the module, and
 //! a function's pipeline runs where the module's runs its function passes.
 //!
-//! Both end with the passes of the end of the pipeline ([`vectorize`] and [`lsr`] at `O2`), then
+//! Both end with the passes of the end of the pipeline ([`vectorize`], [`lsr`] and [`sink`] at `O2`), then
 //! [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
@@ -108,6 +109,7 @@ pub mod pipeline;
 pub mod rotate;
 pub mod sccp;
 pub mod simplify_cfg;
+pub mod sink;
 pub mod speculate;
 pub mod sroa;
 mod ssa;
@@ -157,6 +159,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("lsr", lsr::run),
     ("speculate", speculate::run),
     ("thread_jumps", thread_jumps::run),
+    ("sink", sink::run),
     ("compact", compact::run),
 ];
 
@@ -195,7 +198,7 @@ const O2_PASSES: &[Pass] = &[
 /// What `O2` runs once on each function at the end, after the rounds:
 /// [`vectorize`] and [`lsr`], which other passes would read the loops less
 /// well after.
-const O2_FINALLY: &[Pass] = &[("vectorize", vectorize::run), ("lsr", lsr::run)];
+const O2_FINALLY: &[Pass] = &[("vectorize", vectorize::run), ("lsr", lsr::run), ("sink", sink::run)];
 
 /// Rounds of the function pipeline, at most, for one function.
 const FUNCTION_ROUNDS: usize = 4;
@@ -278,6 +281,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "thread_jumps" => narrow!(thread_jumps::run),
         "lsr" if layout.addressing == Addressing::Offset => narrow!(lsr::run_offset),
         "lsr" => narrow!(lsr::run),
+        "sink" => narrow!(sink::run),
         "compact" => narrow!(compact::run),
         _ => return None,
     })

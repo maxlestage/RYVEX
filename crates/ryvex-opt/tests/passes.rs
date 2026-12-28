@@ -4825,3 +4825,107 @@ b0:
     assert_eq!(calls(m.function("odd").unwrap(), "even"), 1, "{m}");
     assert_eq!(calls(main_of(&m), "even"), 1, "{m}");
 }
+
+// --- sink ---
+
+/// The block that computes what `pred` takes, in `f`; none, or more than
+/// one, as many.
+fn blocks_of(f: &Function, pred: impl Fn(&Inst) -> bool) -> Vec<u32> {
+    let has = |b: &Block| f.block(*b).insts.iter().filter(|&&v| pred(f.inst(v))).count();
+    f.block_ids().flat_map(|b| vec![b.0; has(&b)]).collect()
+}
+
+/// What one side of a branch alone reads is computed there, with what it is
+/// made of; a load, a division and what the branch reads stay.
+#[test]
+fn sink_computes_on_the_way_that_reads() {
+    let text = |marks: &str| {
+        format!(
+            "export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 8, 8
+  store v0, v1
+  v2:i64 = iconst 5
+  v3:i64 = mul v0, v2
+  v4:i64 = xor v3, v0
+  v5:i64 = load v1
+  v6:i64 = udiv v0, v2
+  v7:i64 = sub v0, v2
+{marks}  br v7, b1, b2
+b1:
+  store v2, v1
+  ret v0
+b2:
+  v8:i64 = add v4, v5
+  v9:i64 = add v8, v6
+  ret v9
+}}
+"
+        )
+    };
+    let (m, ..) = ran_as_before(&text(""), &[sink::run], &[0, 4, 5, 6, !0]);
+    let f = &m.functions[0];
+    for (op, block) in [(BinOp::Mul, 2), (BinOp::Xor, 2), (BinOp::UDiv, 0), (BinOp::Sub, 0)] {
+        assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(o, ..) if *o == op)), [block], "{op:?}\n{m}");
+    }
+    assert_eq!(blocks_of(f, |i| matches!(i, Inst::Load(..))), [0], "{m}");
+    assert!(!sink::run(&mut m.functions[0].clone()), "{m}");
+    // The marks for a debugger change nothing of it: the variable is not
+    // known where its value is not computed.
+    let (marked, ..) = ran_as_before(&text("  debug 0, v4\n"), &[sink::run], &[0, 5]);
+    let f = &marked.functions[0];
+    assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(BinOp::Xor, ..))), [2], "{marked}");
+    assert_eq!(blocks_of(f, |i| matches!(i, Inst::Debug(_, DebugValue::Unknown))), [0], "{marked}");
+}
+
+/// What a loop reads for one case of a `switch` out of many is computed in
+/// that case; what each turn reads stays before the loop.
+#[test]
+fn sink_leaves_what_a_loop_reads_at_each_turn() {
+    let mut cases = String::new();
+    let mut blocks = String::new();
+    let mut ways = String::from("[b0: v0], [b2: v20], [b3: v21]");
+    let mut turns = String::from("[b0: v5], [b2: v10], [b3: v10]");
+    for k in 4..64 {
+        cases += &format!(", {k}: b{k}");
+        blocks += &format!("b{k}:\n  v{}:i64 = add v6, v1\n  jump b1\n", 100 + k);
+        ways += &format!(", [b{k}: v{}]", 100 + k);
+        turns += &format!(", [b{k}: v10]");
+    }
+    let text = format!(
+        "export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 6
+  v2:i64 = mul v0, v1
+  v3:i64 = xor v0, v1
+  v4:i64 = iconst 63
+  v5:i64 = iconst 1
+  jump b1
+b1:
+  v6:i64 = phi {ways}
+  v9:i64 = phi {turns}
+  v10:i64 = add v9, v5
+  v7:i64 = or v6, v3
+  v11:i64 = and v7, v4
+  v12:i8 = icmp ult v9, v4
+  v13:i64 = iconst 0
+  v8:i64 = select v12, v11, v13
+  switch v8, [2: b2, 3: b3{cases}], b64
+b2:
+  v20:i64 = add v6, v2
+  jump b1
+b3:
+  v21:i64 = sub v6, v2
+  jump b1
+{blocks}b64:
+  ret v7
+}}
+"
+    );
+    let (m, ..) = ran_as_before(&text, &[sink::run], &[0, 25, 63, 0x159]);
+    let f = &m.functions[0];
+    assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(BinOp::Mul, ..))), [2, 3], "{m}");
+    assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(BinOp::Xor, ..))), [0], "{m}");
+}

@@ -12,7 +12,8 @@
 //! sequence runs again until nothing changes, at most `module-rounds` times;
 //! then the passes of the end (`finally`) run once each on every function,
 //! and every function is compacted. `-O1` is one module round, `-O2` six of
-//! them, and [`crate::lsr`] at the end, once the loops have settled:
+//! them, and [`crate::lsr`] at the end, once the loops have settled, then
+//! [`crate::sink`]:
 //!
 //! ```text
 //! rounds 4
@@ -20,7 +21,7 @@
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
 //! passes rotate inline globaldce
-//! finally vectorize lsr
+//! finally vectorize lsr sink
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
@@ -372,8 +373,8 @@ mod tests {
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
         assert_eq!(o2.passes.first(), Some(&"constload"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
-        assert_eq!(o2.finally, ["vectorize", "lsr"]);
-        assert!(o2.to_string().ends_with("\nfinally vectorize lsr\n"), "{o2}");
+        assert_eq!(o2.finally, ["vectorize", "lsr", "sink"]);
+        assert!(o2.to_string().ends_with("\nfinally vectorize lsr sink\n"), "{o2}");
         assert_eq!(Pipeline::level(Level::O1).module_rounds, 1);
         assert!(Pipeline::level(Level::O1).finally.is_empty());
     }
