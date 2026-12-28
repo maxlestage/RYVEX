@@ -1791,6 +1791,62 @@ b0:
     assert_eq!((movzx("both"), movzx("kept")), (0, 1));
 }
 
+/// Low bits made by a `movzx`, which leaves the flags, are tested before a
+/// jump: those of the instruction before are not theirs.
+#[test]
+fn low_bits_by_movzx_are_tested_before_a_jump() {
+    let function = |ty: &str, mask: u32| {
+        format!(
+            r#"
+fn @f_{ty}_{mask}({ty}, {ty}) -> {ty} {{
+b0:
+  v0:{ty} = param 0
+  v1:{ty} = param 1
+  v2:{ty} = add v0, v1
+  v3:{ty} = iconst {mask}
+  v4:{ty} = and v2, v3
+  br v4, b1, b2
+b1:
+  v5:{ty} = udiv v2, v4
+  ret v5
+b2:
+  v6:{ty} = xor v2, v3
+  v7:{ty} = or v6, v4
+  ret v7
+}}
+"#
+        )
+    };
+    let kinds = [("i32", 255), ("i64", 255), ("i32", 65535), ("i64", 65535)];
+    let mut text: String = kinds.iter().map(|&(ty, mask)| function(ty, mask)).collect();
+    text += "export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 1\n";
+    let mut next = 1;
+    for (ty, mask) in kinds {
+        for a in [0u64, 1, 0x100, 0x1_0000, 0x1_0007, 0xffff_ff00] {
+            let v = next;
+            let (r, more) = match ty {
+                "i32" => (v + 3, format!("  v{}:i64 = zext v{}\n", v + 3, v + 2)),
+                _ => (v + 2, String::new()),
+            };
+            text += &format!(
+                "  v{v}:{ty} = iconst {a}\n  v{}:{ty} = iconst 0\n  v{}:{ty} = call @f_{ty}_{mask}(v{v}, v{})\n{more}",
+                v + 1,
+                v + 2,
+                v + 1
+            );
+            let sum = if v == 1 { 0 } else { v - 1 };
+            text += &format!("  v{}:i64 = iconst 31\n  v{}:i64 = mul v{sum}, v{}\n", r + 1, r + 2, r + 1);
+            text += &format!("  v{}:i64 = add v{}, v{r}\n", r + 3, r + 2);
+            next = r + 4;
+        }
+    }
+    let (sum, shift, high) = (next - 1, next, next + 1);
+    text += &format!("  v{shift}:i64 = iconst 32\n  v{high}:i64 = lshr v{sum}, v{shift}\n");
+    text += &format!("  v{0}:i64 = xor v{high}, v{sum}\n  v{1}:i64 = iconst 251\n", high + 1, high + 2);
+    text += &format!("  v{0}:i64 = urem v{1}, v{2}\n  ret v{0}\n}}\n", high + 3, high + 1, high + 2);
+    check("low_bits_tested", &text);
+}
+
 /// A shift takes its count from the integer a conversion made it of, and the
 /// low bits of a value read again after are one `movzx`.
 #[test]

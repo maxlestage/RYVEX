@@ -1703,6 +1703,17 @@ impl Lower<'_> {
         (self.reg(a), None)
     }
 
+    /// For the low 8 or 16 bits of a value read again after, `and a, b`:
+    /// `movzx d, a` rather than the `and` of a copy. It leaves the flags.
+    fn extended_from(&self, a: Value, b: Value) -> Option<Size> {
+        let from = match self.imm(b, Size::Q)? {
+            0xff => Size::B,
+            0xffff => Size::W,
+            _ => return None,
+        };
+        (self.p.uses[a.index()] > 1).then_some(from)
+    }
+
     /// Whether the code of `x` leaves the flags: a copy, an extension or a
     /// truncation of an integer (`mov`, `movzx`, `movsx`), or no code.
     fn keeps_flags(&self, x: Value) -> bool {
@@ -2801,15 +2812,8 @@ impl Lower<'_> {
                 None => self.e(Inst::ImulMem { s, dst: d, base, index, off }),
             };
         }
-        // The low bits of a value read again after: `movzx d, a` rather than
-        // the `and` of a copy.
-        let low = match self.imm(b, Size::Q) {
-            Some(0xff) => Some(Size::B),
-            Some(0xffff) => Some(Size::W),
-            _ => None,
-        };
-        if let (BinOp::And, Some(from)) = (op, low)
-            && self.p.uses[a.index()] > 1
+        if op == BinOp::And
+            && let Some(from) = self.extended_from(a, b)
         {
             return self.e(Inst::Ext { signed: false, from, dst: d, src: ra });
         }
@@ -3302,8 +3306,9 @@ impl Lower<'_> {
                         }
                         I::Fcmp(FCond::Eq | FCond::Ne, ..) => Some(Cc::Ne),
                         // The bits of a value, made for what else reads
-                        // them: the `and` is the last of its code.
-                        I::Bin(BinOp::And, ..) => Some(Cc::Ne),
+                        // them: the `and` is the last of its code, if it is
+                        // one.
+                        I::Bin(BinOp::And, x, y, _) if self.extended_from(x, y).is_none() => Some(Cc::Ne),
                         _ => None,
                     }
                 {
