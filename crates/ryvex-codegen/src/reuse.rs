@@ -224,7 +224,10 @@ impl<'m> Reuse<'m> {
         // The bytes below rsp left alone: nothing when they are used.
         let zone = crate::red_zone::key();
         let zone: &[&[u8]] = if zone.is_empty() { &[] } else { &[b"red-zone", &zone] };
-        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone].concat();
+        // The pages of the large frames touched: nothing when they are not.
+        let probes = crate::stack_probes::key();
+        let probes: &[&[u8]] = if probes.is_empty() { &[] } else { &[b"stack-probes", &probes] };
+        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

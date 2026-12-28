@@ -2248,6 +2248,9 @@ pub struct Asm {
     /// `ret`, the instructions Windows knows as the end of a function when
     /// it walks the stack, and not with `leave`.
     pub windows: bool,
+    /// Each page of the stack is touched before the next
+    /// ([`ryvex_codegen::stack_probes`]).
+    pub probes: bool,
     /// The function has a handler of exceptions on Windows: no call is
     /// right before an epilogue (see [`Inst::Ret`]).
     pub handler: bool,
@@ -2348,6 +2351,7 @@ impl Asm {
             long: vec![],
             jumps: 0,
             windows: false,
+            probes: false,
             handler: false,
             vex: false,
             pool: vec![],
@@ -2907,6 +2911,51 @@ impl Asm {
         self.alu_imm(Alu::Sub as u8, Size::Q, Reg::phys(RSP), size as i32);
     }
 
+    /// Takes `size` bytes of stack, a page or more, each page touched before
+    /// rsp goes below it ([`ryvex_codegen::stack_probes`]). `cfa`: how far
+    /// rsp is from the CFA, for who walks the stack, `None` where rbp says
+    /// it. Uses r11 beyond a few pages, which no convention gives a meaning
+    /// at the entry of a function.
+    ///
+    /// What is left of a page is not touched: less than a page with the
+    /// return address of the call that follows, which touches it.
+    pub fn take_probed(&mut self, size: u32, cfa: Option<u32>) {
+        const PAGE: u32 = ryvex_codegen::stack_probes::PAGE;
+        const TEST: [u8; 3] = [0x85, 0x04, 0x24]; // test [rsp], eax
+        let (rsp, r11) = (Reg::phys(RSP), Reg::phys(R11));
+        let (pages, rest) = (size / PAGE, size % PAGE);
+        let mut taken = 0;
+        if pages <= 4 {
+            for _ in 0..pages {
+                self.alu_imm(Alu::Sub as u8, Size::Q, rsp, PAGE as i32);
+                taken += PAGE;
+                self.cfa(cfa.map(|c| Cfi::DefCfaOffset(c + taken)));
+                self.code.extend_from_slice(&TEST);
+            }
+        } else {
+            taken = pages * PAGE;
+            self.lea(Size::Q, r11, rsp, None, -(taken as i32));
+            self.cfa(cfa.map(|c| Cfi::DefCfa(dwarf(R11), c + taken)));
+            let top = self.code.len();
+            self.alu_imm(Alu::Sub as u8, Size::Q, rsp, PAGE as i32);
+            self.code.extend_from_slice(&TEST);
+            self.code.extend_from_slice(&[0x4c, 0x39, 0xdc]); // cmp rsp, r11
+            let back = top as i32 - (self.code.len() as i32 + 2);
+            self.code.extend_from_slice(&[0x75, back as i8 as u8]); // jne top
+            self.cfa(cfa.map(|c| Cfi::DefCfa(dwarf(RSP), c + taken)));
+        }
+        if rest > 0 {
+            self.alu_imm(Alu::Sub as u8, Size::Q, rsp, rest as i32);
+            self.cfa(cfa.map(|c| Cfi::DefCfaOffset(c + size)));
+        }
+    }
+
+    /// A rule for the CFA from here on, if any.
+    fn cfa(&mut self, rule: Option<Cfi>) {
+        let at = self.code.len() as u32;
+        self.unwind.cfi.extend(rule.map(|rule| (at, rule)));
+    }
+
     /// Takes the whole pages of `size` bytes of stack, a size known when the
     /// program runs, and leaves in `size` what is left to take, less than a
     /// page. The page below the last one read is read before rsp goes down
@@ -3398,7 +3447,7 @@ impl Asm {
                 let extra = (*align).max(16) as i32 - 16;
                 self.alu_imm(Alu::Add as u8, Size::Q, *size, 15 + extra);
                 self.alu_imm(Alu::And as u8, Size::Q, *size, -16);
-                if self.windows {
+                if self.windows || self.probes {
                     self.probe_down(*size);
                 }
                 // sub rsp, size

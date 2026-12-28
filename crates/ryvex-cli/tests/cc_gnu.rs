@@ -258,6 +258,89 @@ int main(void) {
     assert_ne!(String::from_utf8_lossy(&run(&dir, "a", &[]).stdout), "0 0 1\n", "without the option");
 }
 
+/// `-fstack-clash-protection`: functions with large frames, near the end of
+/// a stack, stop at the guard page of 4096 bytes instead of writing in the
+/// memory below it.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn the_guard_page_is_never_passed() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("guard");
+    dir.write(
+        "a.c",
+        r#"
+#define _GNU_SOURCE
+#include <alloca.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#define BELOW (1 << 20)
+#define STACK (1 << 18)
+static char *low;
+static sigjmp_buf back;
+static volatile int stopped;
+#define HIDE(p) __asm__ volatile("" : : "r"(p) : "memory")
+/* Each writes at the bottom of its frame alone. */
+#define FRAME(n) __attribute__((noinline)) int f##n(int k) { char t[n]; HIDE(t); t[k] = 1; HIDE(t); return t[k]; }
+FRAME(4096) FRAME(5000) FRAME(16384) FRAME(20480) FRAME(65536) FRAME(300000)
+__attribute__((noinline)) int fa(int k) { char *t = alloca(300000 + k); HIDE(t); t[k] = 1; HIDE(t); return t[k]; }
+static int (*const all[])(int) = {f4096, f5000, f16384, f20480, f65536, f300000, fa};
+static void fault(int s, siginfo_t *i, void *c) {
+  char *at = i->si_addr;
+  stopped = at >= low + BELOW && at < low + BELOW + 4096 ? 1 : 2;
+  siglongjmp(back, s);
+}
+/* Goes down to the end of the stack in small steps, then calls f. */
+__attribute__((noinline)) int down(int (*f)(int), int n) {
+  volatile char t[200]; t[0] = n;
+  if (f(0) != 1) return 9;
+  return down(f, n + 1) + t[0];
+}
+static void *run(void *p) {
+  static char alt[65536];
+  stack_t s = {.ss_sp = alt, .ss_size = sizeof alt};
+  sigaltstack(&s, 0);
+  for (int i = 0; i < 7; i++) {
+    stopped = 0;
+    if (!sigsetjmp(back, 1)) down(all[i], 0);
+    int written = 0;
+    for (int k = 0; k < BELOW; k++) written += low[k];
+    memset(low, 0, BELOW);
+    printf("%d%s ", stopped, written ? "!" : "");
+  }
+  puts("");
+  return 0;
+}
+int main(void) {
+  struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+  sigaction(SIGSEGV, &a, 0);
+  low = mmap(0, BELOW + 4096 + STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mprotect(low + BELOW, 4096, PROT_NONE);
+  pthread_attr_t at; pthread_t t;
+  pthread_attr_init(&at);
+  pthread_attr_setstack(&at, low + BELOW + 4096, STACK);
+  pthread_create(&t, &at, run, 0);
+  pthread_join(t, 0);
+}
+"#,
+    );
+    for level in ["-O0", "-O2", "-O2 -fno-omit-frame-pointer"] {
+        let mut options: Vec<&str> = level.split(' ').collect();
+        options.extend(["-fstack-clash-protection", "a.c", "-o", "a", "-pthread"]);
+        build(&dir, "ryvex", &options);
+        let ran = run(&dir, "a", &[]);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 1 1 1 1 1 1 \n", "{level}");
+    }
+    build(&dir, "ryvex", &["-O2", "a.c", "-o", "a", "-pthread"]);
+    let without = String::from_utf8_lossy(&run(&dir, "a", &[]).stdout).into_owned();
+    assert!(without.contains('!'), "the guard page is passed without the option: {without}");
+}
+
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.

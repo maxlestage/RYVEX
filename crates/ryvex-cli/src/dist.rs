@@ -221,6 +221,9 @@ pub struct Request {
     /// Whether the code of x86-64 may use the bytes below rsp
     /// ([`ryvex_codegen::red_zone`], not with `-mno-red-zone`).
     pub red_zone: bool,
+    /// Whether each page of a large frame is touched
+    /// ([`ryvex_codegen::stack_probes`], `-fstack-clash-protection`).
+    pub stack_probes: bool,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -241,6 +244,7 @@ impl Request {
         w.str(&self.arm);
         w.bool(self.frame_pointer);
         w.bool(self.red_zone);
+        w.bool(self.stack_probes);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -262,6 +266,7 @@ impl Request {
         let arm = r.str().map_err(bad)?;
         let frame_pointer = r.bool().map_err(bad)?;
         let red_zone = r.bool().map_err(bad)?;
+        let stack_probes = r.bool().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -279,6 +284,7 @@ impl Request {
             arm,
             frame_pointer,
             red_zone,
+            stack_probes,
             backend,
             module,
             names,
@@ -527,6 +533,7 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     // And the frame pointer of x86-64 (the keys have it too).
     let _frame = ryvex_codegen::frame_pointer::scoped(req.frame_pointer);
     let _zone = ryvex_codegen::red_zone::scoped(req.red_zone);
+    let _probes = ryvex_codegen::stack_probes::scoped(req.stack_probes);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -966,6 +973,7 @@ impl Client {
         let arm = &arm;
         let frame_pointer = ryvex_codegen::frame_pointer::current();
         let red_zone = ryvex_codegen::red_zone::allowed();
+        let stack_probes = ryvex_codegen::stack_probes::current();
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -985,6 +993,7 @@ impl Client {
                             arm: arm.clone(),
                             frame_pointer,
                             red_zone,
+                            stack_probes,
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1145,6 +1154,7 @@ b0:
             arm: ryvex_codegen::arm::Profile::DEFAULT.name(),
             frame_pointer: false,
             red_zone: true,
+            stack_probes: false,
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),

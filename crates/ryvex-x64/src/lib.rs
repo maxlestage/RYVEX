@@ -287,6 +287,9 @@ fn compile_function_unwind(
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
         asm.unwind = Unwind::of(&prepared.func);
+        asm.probes = ryvex_codegen::stack_probes::current();
+        let probes = asm.probes;
+        let probed = |size: u32| probes && size >= ryvex_codegen::stack_probes::PAGE;
         if !frame.pointer {
             // Prologue: push the registers to save; sub rsp, adjust.
             for (i, r) in frame.pushed().enumerate() {
@@ -295,7 +298,9 @@ fn compile_function_unwind(
                 let cfa = 16 + 8 * i as u32;
                 asm.unwind.cfi.extend([(at, Cfi::DefCfaOffset(cfa)), (at, Cfi::Saved(dwarf(r), cfa))]);
             }
-            if frame.adjust > 0 {
+            if probed(frame.adjust) {
+                asm.take_probed(frame.adjust, Some(8 + 8 * frame.pushed().count() as u32));
+            } else if frame.adjust > 0 {
                 let rsp = regalloc::Reg::phys(RSP);
                 asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.adjust as i32 }, &frame, None);
                 let cfa = 8 + 8 * frame.pushed().count() as u32 + frame.adjust;
@@ -310,7 +315,9 @@ fn compile_function_unwind(
         asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
         let rbp = dwarf(RBP);
         asm.unwind.cfi.extend([(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(rbp, 16)), (4, Cfi::DefCfaRegister(rbp))]);
-        if frame.size > 0 {
+        if probed(frame.size) {
+            asm.take_probed(frame.size, None);
+        } else if frame.size > 0 {
             asm.emit(
                 &Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: regalloc::Reg::phys(RSP), imm: frame.size as i32 },
                 &frame,

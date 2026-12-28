@@ -282,6 +282,8 @@ pub struct Imported {
     pub frame_pointer: bool,
     /// Whether the code may use the bytes below rsp ([`red_zone`]).
     pub red_zone: bool,
+    /// Whether each page of a large frame is touched ([`stack_probes`]).
+    pub stack_probes: bool,
     /// The assembly of the module (`module asm`: `global_asm!` and the naked
     /// functions of Rust, the `asm("...")` that C has out of its functions)
     /// and the functions `naked`, whose body is assembly alone,
@@ -356,6 +358,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         model: model(module),
         frame_pointer: frame_pointer(module),
         red_zone: red_zone(module),
+        stack_probes: stack_probes(module),
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
         debug: t.debug,
     })
@@ -450,6 +453,13 @@ pub fn frame_pointer(module: &llvm::Module) -> bool {
 /// takes it from all ([`ryvex_codegen::red_zone`]).
 pub fn red_zone(module: &llvm::Module) -> bool {
     !module.functions.iter().any(|f| !f.is_declaration() && f.has_attr(module, "noredzone"))
+}
+
+/// Whether a function the module defines has the attribute `"probe-stack"`,
+/// which rustc writes on all and clang with `-fstack-clash-protection`: each
+/// page of the large frames is touched ([`ryvex_codegen::stack_probes`]).
+pub fn stack_probes(module: &llvm::Module) -> bool {
+    module.functions.iter().any(|f| !f.is_declaration() && f.string_attr(module, "probe-stack").is_some())
 }
 
 /// The extensions of x86-64 that the code of every function the module

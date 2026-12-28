@@ -39,13 +39,13 @@ clang++ is that of the path which is not a link to ryvex, or the one RYVEX_CLANG
 With ryvex:
   several files, -c, -o, -x, -O..., -std=, -I, -D, -U, -include, -W..., -MD, -MMD, -MF, -MT,
   -MQ, -MP, -f... of the language, of the numbers, of the position of the code and of the stack
-  protector, -march=, -mavx2..., --target=, --sysroot=, -stdlib=, -pthread, -l, -L, -Wl,...,
+  (-fstack-protector..., -fstack-clash-protection for x86-64), -march=, -mavx2..., --target=, --sysroot=, -stdlib=, -pthread, -l, -L, -Wl,...,
   -shared, -static, -pie, objects, archives, @FILE: honoured
   -g, -g1 to -g3, -ggdb, -gdwarf-N, -gline-tables-only: the debug information of clang++ (DWARF 5),
           on the ELF targets: lines, functions, types, variables, inlined calls; with the optimizer,
           a variable whose value is not known for sure is shown as optimized out
-  -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections, -fcf-protection,
-  -fstack-clash-protection: without effect, and a line says so
+  -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections, -fcf-protection: without effect,
+  and a line says so
   -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
   --cache POLICY, --explain: as for ryvex cc; refused with llvm
@@ -186,6 +186,7 @@ const F_FRONT: &[&str] = &[
     "stack-protector",
     "stack-protector-strong",
     "stack-protector-all",
+    "stack-clash-protection",
     // What the messages say, and names.
     "color-diagnostics",
     "ansi-escape-codes",
@@ -262,8 +263,6 @@ const F_NOTHING: &[&str] = &[
     "fno-data-sections",
     "fcf-protection",
     "fno-cf-protection",
-    "fstack-clash-protection",
-    "fno-stack-clash-protection",
     "fplt",
     "fno-plt",
     "fjump-tables",

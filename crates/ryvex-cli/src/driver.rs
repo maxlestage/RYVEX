@@ -116,7 +116,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    default: each is a definition of its own
   -ffunction-sections, -fdata-sections,
   -fcf-protection...,
-  -fstack-clash-protection, -fno-plt, -flto, -funwind-tables,
+  -fno-plt, -flto, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=..., -mbranch-protection=
                    accepted with no effect (no CET, no BTI, no LTO)
   -fschedule-insns2, -fno-gcse, -ftree-..., -fipa-..., -falign-loops=N...
@@ -134,6 +134,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (alloca, arrays of variable length); no effect on the other targets;
                    -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer: accepted, it
                    is kept or not in the functions that call nothing as in the others
+  -fstack-clash-protection   x86-64: a frame of a page or more, and alloca, touch each
+                   page of the stack in turn, so that none goes past the guard page
+                   (Windows: always so; no effect on the other architectures)
   -mno-red-zone    x86-64: the code never writes below rsp, as a kernel needs, whose
                    interruptions use the same stack
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
@@ -440,6 +443,9 @@ pub struct Line {
     /// Whether the code of x86-64 may use the bytes below rsp
     /// ([`ryvex_codegen::red_zone`]): not with `-mno-red-zone`.
     pub red_zone: bool,
+    /// Whether each page of a large frame is touched
+    /// ([`ryvex_codegen::stack_probes`]): `-fstack-clash-protection`.
+    pub stack_probes: bool,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -839,8 +845,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-semantic-interposition",
     "ident",
     "no-ident",
-    "stack-clash-protection",
-    "no-stack-clash-protection",
     "cf-protection",
     "lto",
     "no-lto",
@@ -1045,6 +1049,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         stack_realign: false,
         frame_pointer: None,
         red_zone: true,
+        stack_probes: false,
         thumb: false,
         arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
@@ -1302,6 +1307,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-mfpu=") => mfpu = Some(a["-mfpu=".len()..].to_string()),
             _ if a.starts_with("-mfloat-abi=") => float_abi = Some(a["-mfloat-abi=".len()..].to_string()),
             "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
+            "-fstack-clash-protection" => line.stack_probes = true,
+            "-fno-stack-clash-protection" => line.stack_probes = false,
             "-mno-red-zone" | "-mred-zone" if o.arch == Arch::X86_64 => line.red_zone = a == "-mred-zone",
             "-fomit-frame-pointer" => line.frame_pointer = Some(false),
             // The frame pointer kept is that of every function, those that

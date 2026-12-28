@@ -72,6 +72,7 @@ pub mod rounding;
 pub mod runtime;
 pub mod s390x_quad;
 pub mod srcmap;
+pub mod stack_probes;
 pub mod stack_protector;
 pub mod switches;
 pub mod sysv;

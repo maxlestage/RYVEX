@@ -3017,6 +3017,14 @@ fn naked_functions_are_text() {
     assert!(said.contains("not assembly alone"), "{said}");
 }
 
+/// `"probe-stack"`, which rustc writes on every function.
+#[test]
+fn a_function_that_touches_its_pages() {
+    let probes = |text: &str| ryvex_llvm::stack_probes(&ryvex_llvm::parse(text).unwrap());
+    assert!(!probes("define void @f() {\n  ret void\n}\n"));
+    assert!(probes("define void @f() \"probe-stack\"=\"inline-asm\" {\n  ret void\n}\n"));
+}
+
 /// `noredzone` of one function, as the kernels in Rust have it, is for the
 /// module.
 #[test]

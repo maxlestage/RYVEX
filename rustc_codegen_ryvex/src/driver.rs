@@ -32,6 +32,9 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let _cpu = ryvex_codegen::cpu::scoped(crate::x86_features(tcx.sess));
     // `-C no-redzone`, and the targets without a system.
     let options = &tcx.sess.opts.cg;
+    // The guard page of a thread is met by the largest frame.
+    let probes = !matches!(tcx.sess.target.stack_probes, rustc_target::spec::StackProbeType::None);
+    let _probes = ryvex_codegen::stack_probes::scoped(probes);
     let _zone = ryvex_codegen::red_zone::scoped(!options.no_redzone.unwrap_or(tcx.sess.target.disable_redzone));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
