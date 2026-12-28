@@ -63,6 +63,8 @@ Les compilateurs qui écrivent du C prennent `ryvex cc` pour compilateur C, par 
 Scheme (`-cc ryvex-cc`), Gambit Scheme (qui appelle le `gcc` du `PATH` : un lien de ce nom vers `ryvex-cc`), GnuCOBOL (`COB_CC=ryvex-cc`), MLton (`-cc ryvex-cc -codegen c`), Embeddable Common
 Lisp. Crystal écrit du LLVM IR (`--emit llvm-ir --cross-compile`), que `ryvex ir build -fPIE --object` compile. Un programme
 d'essai de chacun, sur Linux x86-64, affiche ce qu'il doit (`crates/ryvex-cli/tests/languages.rs`).
+OCaml, Free Pascal et GHC font eux-mêmes leur code machine, en assembleur : `ryvex cc` l'assemble (GHC : `-pgmc
+ryvex-cc -pgma ryvex-cc -pgml ryvex-cc`), et le même test exécute un programme de chacun.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur

@@ -1,7 +1,9 @@
 //! Languages whose compilers write C and call the C compiler they are told
 //! (Nim, Vala, Cython, Chicken, Gambit, COBOL, Standard ML, Common Lisp), and
 //! one that writes LLVM IR (Crystal): each builds its sample with `ryvex cc`
-//! or `ryvex ir build`, and the program prints what it must.
+//! or `ryvex ir build`, and the program prints what it must. Three others
+//! (OCaml, Free Pascal, GHC) make the machine code themselves, in assembly
+//! that `ryvex cc` assembles.
 //!
 //! The compilers are the packages of Debian; the ones that are missing are
 //! said and skipped.
@@ -171,6 +173,47 @@ fn common_lisp() {
     }
     b.build("ecl", &args);
     b.runs("lisp");
+}
+
+#[test]
+fn ocaml() {
+    let Some(b) = Bench::new("ocaml", "ocamlopt", &["-version"]) else { return };
+    b.tool("ocamlopt", &["-S", "-c", "sample.ml"]);
+    std::fs::remove_file(b.dir.0.join("sample.o")).unwrap();
+    b.build(b.cc(), &["-c", "sample.s", "-o", "sample.o"]);
+    b.tool("ocamlopt", &["sample.cmx", "-o", "made"]);
+    b.runs("ocaml");
+}
+
+/// Free Pascal calls `as` and `ld` of a directory it is told.
+#[test]
+fn pascal() {
+    let Some(b) = Bench::new("pascal", "fpc", &["-iV"]) else { return };
+    let bin = b.dir.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // `as --64 -o sample.o sample.s`.
+    let script = format!("#!/bin/sh\nshift\nexec '{}' -c \"$@\"\n", b.cc());
+    std::fs::write(bin.join("as"), script).unwrap();
+    std::fs::set_permissions(bin.join("as"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ld = ["/usr/bin/ld.bfd", "/usr/bin/ld"].into_iter().find(|l| Path::new(l).exists()).unwrap();
+    for name in ["ld", "ld.bfd"] {
+        std::os::unix::fs::symlink(ld, bin.join(name)).unwrap();
+    }
+    let bin = format!("-FD{}", bin.display());
+    for level in ["-O-", "-O3"] {
+        b.build("fpc", &["-v0", "-Aas", &bin, level, "sample.pas", "-omade"]);
+        b.runs("pascal");
+    }
+}
+
+#[test]
+fn haskell() {
+    let Some(b) = Bench::new("haskell", "ghc", &["--version"]) else { return };
+    for level in ["-O0", "-O2"] {
+        let own = ["-pgmc", b.cc(), "-pgma", b.cc(), "-pgml", b.cc()];
+        b.build("ghc", &[&["-v0", "-fforce-recomp", level], &own[..], &["haskell.hs", "-o", "made"]].concat());
+        b.runs("haskell");
+    }
 }
 
 /// Its compiler writes LLVM IR: numbers of 65 and of 129 bits for the sums

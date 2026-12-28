@@ -89,8 +89,9 @@ jobs:
           done
           command -v wine64 || command -v wine || ls /usr/lib/wine/wine64 ||
             echo "no wine: the Windows programs are not run"
-          # Compilers that write C or LLVM IR (crates/ryvex-cli/tests/languages.rs).
-          for package in nim valac libglib2.0-dev chicken-bin gambc gnucobol4 cython3 python3-dev ecl mlton crystal; do
+          # Compilers that write C, LLVM IR or assembly (crates/ryvex-cli/tests/languages.rs).
+          for package in nim valac libglib2.0-dev chicken-bin gambc gnucobol4 cython3 python3-dev ecl mlton crystal \
+              ocaml-nox fp-compiler; do
             sudo apt-get install -y -q --no-install-recommends "$package" > /dev/null ||
               echo "no $package: its test is skipped"
           done

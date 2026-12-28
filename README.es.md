@@ -63,6 +63,8 @@ Nim (`--cc:gcc --gcc.exe:ryvex-cc --gcc.linkerexe:ryvex-cc`), Vala (`--cc=ryvex-
 (`-cc ryvex-cc`), Gambit Scheme (que llama al `gcc` del `PATH`: un enlace con ese nombre a `ryvex-cc`), GnuCOBOL (`COB_CC=ryvex-cc`), MLton (`-cc ryvex-cc -codegen c`), Embeddable Common Lisp.
 Crystal escribe LLVM IR (`--emit llvm-ir --cross-compile`), que `ryvex ir build -fPIE --object` compila. Un programa de
 prueba de cada uno, en Linux x86-64, imprime lo que debe (`crates/ryvex-cli/tests/languages.rs`).
+OCaml, Free Pascal y GHC hacen ellos mismos su código máquina, en ensamblador: `ryvex cc` lo ensambla (GHC: `-pgmc
+ryvex-cc -pgma ryvex-cc -pgml ryvex-cc`), y la misma prueba ejecuta un programa de cada uno.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # el intérprete
