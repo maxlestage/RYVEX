@@ -1085,6 +1085,65 @@ fn fused_multiplication_additions_of_vectors() {
     }
 }
 
+/// Loads out of a loop that are operands of its multiplication-additions: the
+/// second factor and the addend are read again from memory, the first factor
+/// never is (of two factors that are NaN, the instruction would give the
+/// other): it is in a register.
+#[test]
+fn factors_and_addends_read_again() {
+    let text = r#"
+data mut @s align 8 = zeroes 40
+export fn @main() -> i32 {
+b0:
+  v1:ptr = addr @s
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 9
+  v5:f64 = fconst 0
+  v6:f64 = fconst 2
+  v7:f64 = fconst 3
+  v8:f64 = fconst 5
+  store v6, v1 typed f64 in 1 at 0 to 8
+  store v7, v1+8 typed f64 in 1 at 8 to 16
+  store v8, v1+16 typed f64 in 1 at 16 to 24
+  jump b1
+b1:
+  v9:f64 = load v1 typed f64 in 1 at 0 to 8
+  v10:f64 = load v1+8 typed f64 in 1 at 8 to 16
+  v11:f64 = load v1+16 typed f64 in 1 at 16 to 24
+  jump b2
+b2:
+  v12:i64 = phi [b1: v2], [b2: v20]
+  v13:f64 = phi [b1: v5], [b2: v17]
+  v14:f64 = phi [b1: v5], [b2: v18]
+  v15:f64 = phi [b1: v5], [b2: v19]
+  v16:f64 = sitofp v12
+  v17:f64 = fmuladd v9, v16, v13
+  v18:f64 = fmuladd v16, v10, v14
+  v19:f64 = fmuladd v16, v16, v11
+  store v16, v1+24 typed f64 in 1 at 24 to 32
+  v20:i64 = add v12, v3
+  v21:i8 = icmp ult v20, v4
+  br v21, b2, b3
+b3:
+  v22:f64 = fadd v17, v18
+  v23:f64 = fadd v22, v19
+  v24:i64 = fptosi v23
+  v25:i32 = trunc v24
+  ret v25
+}
+"#;
+    use ryvex_codegen::cpu::{self, Features};
+    check_for("reread-fma", text, Features::BASELINE);
+    let m = parse::module(text).unwrap();
+    for features in [Features::BASELINE.with(Features::FMA), Features::X86_64_V3] {
+        cpu::with(features, || ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m)).unwrap();
+        if Features::native().is_some_and(|f| f.has(features)) {
+            check_for("reread-fma-native", text, features);
+        }
+    }
+}
+
 /// Loads out of a loop that the operations of the loop read again from
 /// memory (`ryvex_codegen::reread`): `s->x`, which the inner loop
 /// subtracts from, and `s->a + s->b`, the stores of that loop being to

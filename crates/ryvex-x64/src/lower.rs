@@ -1243,9 +1243,10 @@ impl Lower<'_> {
     ///
     /// A multiplication-addition reads one operand from memory (`vfmadd231sd
     /// d, a, [mem]` after the copy of the addend, `vfmadd213sd d, b, [mem]`
-    /// after that of a factor): `x` read once there, and no other operand a
-    /// load it could read from memory instead, one of another block or one
-    /// of its block read there alone. A comparison (`ucomisd a, [mem]`)
+    /// after that of a factor): `x` read once there, not as the first factor
+    /// (see [`Lower::fma`]), and no other operand a load it could read from
+    /// memory instead, one of another block or one of its block read there
+    /// alone. A comparison (`ucomisd a, [mem]`)
     /// reads its second operand from memory: `b` of `gt` and `ge`, `a` of
     /// `lt` and `le`, which compare the other way, either of `eq` and `ne`;
     /// the other one no load of another block, and the comparison read by
@@ -1270,7 +1271,8 @@ impl Lower<'_> {
             I::Fma(_, a, b, c) if f.ty(u) == t => {
                 let operands = [a, b, c];
                 let alone = |y: Value| self.p.uses[y.index()] == 1;
-                operands.iter().filter(|&&y| y == x).count() == 1
+                x != a
+                    && operands.iter().filter(|&&y| y == x).count() == 1
                     && operands.iter().all(|&y| y == x || !(elsewhere(y) || load(y) && alone(y)))
             }
             I::Fcmp(cond, a, b) if a != b && !seen.chosen[u.index()] => {
