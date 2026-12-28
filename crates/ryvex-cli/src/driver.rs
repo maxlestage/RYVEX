@@ -65,7 +65,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    -emit-ir, the module of RYVEX's IR, optimized (ryvex ir check, run
                    and build read it)
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
-  -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -nostdinc,
+  -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -imacros FILE, -nostdinc,
   -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS, -dM (with -E: the macros defined)
   -M, -MM, -MD, -MMD, -MF FILE, -MT TARGET, -MQ TARGET, -MP
                    the rules of make (-MG is refused)
@@ -173,6 +173,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    static objects, until a pragma says otherwise, as with clang;
                    -fno-rounding-math (the default), -ffast-math: it folds them,
                    rounded to nearest
+  -fshort-wchar    wchar_t of 16 bits, as in the programs of EFI
   -ftrivial-auto-var-init=zero   the variables of the functions declared without an
                    initializer, and the memory of alloca, are made zero, but those with the
                    attribute uninitialized; =uninitialized (the default): left as they are
@@ -1273,10 +1274,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     _ => return Err(format!("-x {lang}: ryvex cc compiles C only")),
                 };
             }
-            "-include" | "-isystem" | "-iquote" | "-idirafter" => {
+            "-include" | "-imacros" | "-isystem" | "-iquote" | "-idirafter" => {
                 let v = PathBuf::from(value(&mut args, &a, "")?);
                 match a.as_str() {
                     "-include" => o.includes.push(v),
+                    "-imacros" => o.macros.push(v),
                     "-isystem" => o.isystem_dirs.push(v),
                     "-iquote" => o.quote_dirs.push(v),
                     _ => o.after_dirs.push(v),
@@ -1397,6 +1399,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             }
             "-frounding-math" => o.rounding_math = true,
             "-fno-rounding-math" => o.rounding_math = false,
+            "-fshort-wchar" => o.short_wchar = true,
+            "-fno-short-wchar" => o.short_wchar = o.os == Os::Windows,
             "-ftrivial-auto-var-init=zero" => o.zero_locals = true,
             "-ftrivial-auto-var-init=uninitialized" => o.zero_locals = false,
             _ if a.starts_with("-ftrivial-auto-var-init=") => {

@@ -457,6 +457,16 @@ fn compressed_macros(s: &mut String, rv32: bool) {
     }
 }
 
+/// What `-fshort-wchar` says otherwise of `wchar_t`.
+const SHORT_WCHAR: [(&str, &str); 6] = [
+    ("__SIZEOF_WCHAR_T__", "2"),
+    ("__WCHAR_TYPE__", "unsigned short"),
+    ("__WCHAR_MAX__", "65535"),
+    ("__WCHAR_MIN__", "0"),
+    ("__WCHAR_WIDTH__", "16"),
+    ("__WCHAR_UNSIGNED__", "1"),
+];
+
 /// The macros defined before any file, for a target, and on x86-64 and
 /// i686 for the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
@@ -1789,6 +1799,13 @@ impl Preprocessor {
         if opts.opt != ryvex_opt::Level::O0 {
             builtin.push_str("#define __OPTIMIZE__ 1\n");
         }
+        if opts.short_wchar {
+            for (k, v) in SHORT_WCHAR {
+                builtin.push_str(&format!("#undef {k}\n#define {k} {v}\n"));
+            }
+            builtin.push_str("#ifdef __ARM_SIZEOF_WCHAR_T\n#undef __ARM_SIZEOF_WCHAR_T\n");
+            builtin.push_str("#define __ARM_SIZEOF_WCHAR_T 2\n#endif\n");
+        }
         for (k, v) in &opts.defines {
             builtin.push_str(&format!("#define {k} {}\n", v.as_deref().unwrap_or("1")));
         }
@@ -1797,12 +1814,25 @@ impl Preprocessor {
         }
         // `-include FILE`: as `#include "FILE"` in a file of the current
         // directory finds it.
-        for file in &opts.includes {
+        let include = |file: &PathBuf, option: &str| {
             let name = file.display().to_string();
             if name.contains(['"', '\n']) {
-                return err(Loc { file: main, line: 1, col: 1 }, format!("-include {name}: not a name of a file"));
+                return err(Loc { file: main, line: 1, col: 1 }, format!("{option} {name}: not a name of a file"));
             }
-            builtin.push_str(&format!("#include \"{name}\"\n"));
+            Ok(format!("#include \"{name}\"\n"))
+        };
+        if !opts.macros.is_empty() {
+            for file in &opts.macros {
+                builtin.push_str(&include(file, "-imacros")?);
+            }
+            // Only what they define stays.
+            let text = std::mem::take(&mut builtin);
+            let first = self.map.add("<macros>".into(), Some(PathBuf::from("<macros>")), text.clone().into());
+            self.push_file(first, Rc::new(tokenize(&text, first, Syntax::default())), None);
+            while self.next()?.kind != Kind::Eof {}
+        }
+        for file in &opts.includes {
+            builtin.push_str(&include(file, "-include")?);
         }
         // In the current directory, for the `#include "..."` of `-include`.
         let pre = self.map.add("<built-in>".into(), Some(PathBuf::from("<built-in>")), builtin.clone().into());

@@ -478,6 +478,8 @@ pub struct Options {
     /// "FILE"` of each (`-include FILE`): a file of that name in the current
     /// directory first, else the directories of `#include`.
     pub includes: Vec<PathBuf>,
+    /// The files read before those for their macros alone (`-imacros`).
+    pub macros: Vec<PathBuf>,
     /// Macros defined before the source (`-D name[=value]`; no value is 1).
     pub defines: Vec<(String, Option<String>)>,
     /// Macros undefined before the source (`-U name`).
@@ -580,6 +582,9 @@ pub struct Options {
     /// `uninitialized` and that of `__builtin_alloca_uninitialized`. As with
     /// clang and GCC, one that a jump goes past the declaration of is not.
     pub zero_locals: bool,
+    /// Whether `wchar_t` is an `unsigned short` whatever the system
+    /// (`-fshort-wchar`), as in the programs of EFI.
+    pub short_wchar: bool,
     /// The position of the code (`-fPIC`, `-fPIE`), which the unit is told of
     /// by `__PIC__` and `__PIE__`: the code itself is made for that of the
     /// thread ([`ryvex_codegen::pic::current`]).
@@ -637,6 +642,8 @@ pub struct Dialect {
     pub limited_range: bool,
     /// [`Options::zero_locals`].
     pub zero_locals: bool,
+    /// [`Options::short_wchar`].
+    pub short_wchar: bool,
     /// [`Options::exceptions`].
     pub exceptions: bool,
     /// [`Options::file_assembly`].
@@ -676,6 +683,7 @@ impl Options {
             common: self.common,
             limited_range: self.limited_range,
             zero_locals: self.zero_locals,
+            short_wchar: self.short_wchar,
             exceptions: self.exceptions,
             file_assembly: self.file_assembly,
         }
@@ -778,6 +786,7 @@ impl Default for Options {
             isystem_dirs: vec![],
             after_dirs: vec![],
             includes: vec![],
+            macros: vec![],
             defines: vec![],
             undefines: vec![],
             system_include_dirs: None,
@@ -801,6 +810,7 @@ impl Default for Options {
             common: false,
             limited_range: false,
             zero_locals: false,
+            short_wchar: false,
             position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
             implicit_int: false,
@@ -1029,6 +1039,7 @@ impl Preprocessed {
             (d.common, b"-fcommon\0"),
             (d.limited_range, b"-fcx-limited-range\0"),
             (d.zero_locals, b"-ftrivial-auto-var-init=zero\0"),
+            (d.short_wchar, b"-fshort-wchar\0"),
             (d.exceptions, b"-fexceptions\0"),
             (d.file_assembly, b"asm of the file\0"),
         ] {

@@ -420,6 +420,42 @@ int main(void) {
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.
+/// `wchar_t` of 16 bits (`-fshort-wchar`), whose strings a program of EFI
+/// gives to its firmware, and the macros alone of a file (`-imacros`).
+#[test]
+fn short_wchar_and_the_macros_of_a_file() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("wchar");
+    dir.write("m.h", "#pragma once\n#define TWICE(x) ((x) * 2)\nint not_here(void) { return syntax error; }\n");
+    dir.write("i.h", "enum { SEEN = TWICE(4) };\n");
+    dir.write(
+        "w.c",
+        r#"#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+static const wchar_t text[] = L"a\u00e9\u20ac\U0001f600";
+static const wchar_t *const both = L"x" L"yz";
+int main(void) {
+    printf("%zu %zu %d %d %lld %d\n", sizeof(wchar_t), sizeof L"abc", (wchar_t)-1 > 0, L'\xffff' > 0,
+           (long long)__WCHAR_MAX__, SEEN);
+    for (size_t i = 0; i < sizeof text / sizeof *text; i++) printf("%x ", text[i]);
+    printf("%d %d\n", both[2], _Generic(L'a', unsigned short: 1, int: 2, default: 3));
+}
+"#,
+    );
+    for wide in ["-fno-short-wchar", "-fshort-wchar"] {
+        let options = [wide, "-w", "-include", "i.h", "-imacros", "m.h", "w.c", "-o"];
+        build(&dir, "gcc", &[&options[..], &["wanted"]].concat());
+        let wanted = run(&dir, "wanted", &[]);
+        for level in ["-O0", "-O2"] {
+            build(&dir, "ryvex", &[&options[..], &["w", level]].concat());
+            assert_eq!(run(&dir, "w", &[]), wanted, "{wide} {level}");
+        }
+    }
+}
+
 #[test]
 fn functions_the_loader_chooses() {
     if !have_gcc() {

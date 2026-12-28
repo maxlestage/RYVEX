@@ -1601,10 +1601,11 @@ impl Parser {
         }
     }
 
-    /// `wchar_t`: 16 bits on Windows, a signed int on macOS; on Linux and
+    /// `wchar_t`: 16 bits on Windows or by `-fshort-wchar`, a signed int on macOS; on Linux and
     /// FreeBSD, an int that AArch64 and ARMv7 make unsigned.
     pub(super) fn wchar_type(&self) -> Type {
         match (self.os, self.arch) {
+            _ if self.dialect.short_wchar => Type::int(IntKind::Short, false),
             (Os::Windows, _) => Type::int(IntKind::Short, false),
             (Os::Linux | Os::Freebsd(_), Arch::Aarch64 | Arch::Armv7) => UINT,
             _ => INT,
