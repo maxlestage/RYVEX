@@ -301,6 +301,8 @@ fn merge_blocks(f: &mut Function, cfg: &Cfg) -> bool {
 fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
     // One pass, the predecessors kept up to date as blocks are skipped.
     let mut live_preds: Vec<Option<Vec<Block>>> = vec![None; f.blocks.len()];
+    // Made for the marks of a debugger only.
+    let mut dom: Option<DomTree> = None;
     let mut changed = false;
     for &b in &cfg.rpo {
         let Term::Jump(t) = f.block(b).term else { continue };
@@ -332,9 +334,19 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
         }
         // The marks for a debugger of b go to t: as they are when b was the
         // only way to t, else as what is known on every way.
-        let alone = live_preds[t.index()].as_deref().map_or_else(|| cfg.live_preds(t) == [b], |p| p == [b]);
         let marks = std::mem::take(&mut f.block_mut(b).insts);
-        carry_marks(f, t, marks, alone);
+        if !marks.is_empty() {
+            let of_t = live_preds[t.index()].clone().unwrap_or_else(|| cfg.live_preds(t));
+            let ways = if of_t == [b] {
+                Ways::This
+            } else {
+                // Skipping a block leaves the others dominated as they were.
+                let dom = dom.get_or_insert_with(|| DomTree::new(cfg));
+                let back = of_t.iter().all(|&p| p == b || dom.dominates(t, p));
+                if back { Ways::Loop } else { Ways::Others }
+            };
+            carry_marks(f, t, marks, ways);
+        }
         let already: Vec<bool> = preds.iter().map(|&p| f.block(p).term.successors().contains(&t)).collect();
         for &p in &preds {
             f.block_mut(p).term.map_successors(|s| {
@@ -366,14 +378,26 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
     changed
 }
 
+/// The ways to a block, of which one comes from a block that is skipped.
+#[derive(Clone, Copy, PartialEq)]
+enum Ways {
+    /// No other.
+    This,
+    /// The others come back from the loop the block is the start of.
+    Loop,
+    /// There are others.
+    Others,
+}
+
 /// Puts the marks for a debugger of a block skipped on its way to `t` at
 /// the start of `t` (after its phis): as they are when every way to `t`
-/// went through them (`alone`); else each variable they name is out of
-/// scope there if they left it so, and of a value not known otherwise
-/// (its value on the other ways may not be the one they gave; its scope is
-/// what the ways that meet there say). The marks of the place of a call
-/// are left: the block holds no call.
-fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, alone: bool) {
+/// went through them; else each variable they name is out of scope there if
+/// they left it so, and of a value not known otherwise (its value on the
+/// other ways may not be the one they gave; its scope is what the ways that
+/// meet there say). A variable, or an inlined call, whose scope they start
+/// before a loop is in scope in it: nothing else would say so. The marks of
+/// the place of a call are left: the block holds no call.
+fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, ways: Ways) {
     marks.retain(|&m| {
         let call = matches!(f.inst(m), Inst::Debug(_, DebugValue::Line(..)));
         if call {
@@ -384,9 +408,15 @@ fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, alone: bool) {
     if marks.is_empty() {
         return;
     }
-    let kept = if alone {
+    let kept = if ways == Ways::This {
         marks
     } else {
+        // Those whose scope starts here.
+        let start = |&m: &Value| match *f.inst(m) {
+            Inst::Debug(var, DebugValue::Declared | DebugValue::Addr(_)) => Some(var),
+            _ => None,
+        };
+        let starts: Vec<u32> = marks.iter().filter_map(start).collect();
         // The last mark of each variable, in their order.
         let mut last: Vec<(u32, Value)> = vec![];
         for &m in &marks {
@@ -403,7 +433,12 @@ fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, alone: bool) {
         }
         for &(var, m) in &last {
             let out = matches!(f.inst(m), Inst::Debug(_, DebugValue::Out));
-            *f.inst_mut(m) = Inst::Debug(var, if out { DebugValue::Out } else { DebugValue::Unknown });
+            let what = match out {
+                true => DebugValue::Out,
+                false if ways == Ways::Loop && starts.contains(&var) => DebugValue::Declared,
+                false => DebugValue::Unknown,
+            };
+            *f.inst_mut(m) = Inst::Debug(var, what);
         }
         last.into_iter().map(|l| l.1).collect()
     };

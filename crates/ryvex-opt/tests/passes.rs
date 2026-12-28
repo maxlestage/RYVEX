@@ -4322,3 +4322,52 @@ b0:
         assert_eq!(ryvex_ir::binary::read(&ryvex_ir::binary::function(&f)).unwrap(), f);
     }
 }
+
+/// A block that only declares variables before a loop is skipped: their scope
+/// is still open in the loop, whose way back is in it. Where the other way
+/// comes from elsewhere, nothing says that it is in the scope.
+#[test]
+fn a_scope_opened_before_a_loop_is_open_in_it() {
+    let text = |back: &str, other: &str, end: &str| {
+        format!(
+            "export fn @f(i32) -> i32 {{
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 0
+  br v0, b1, {other}
+b1:
+  debug 3, declared
+  debug 3, v1
+  jump b2
+b2:
+  v5:i32 = phi [b1: v1]{back}
+  v6:i32 = call @g(v5)
+  br v6, b2, b3
+b3:
+  ret v0
+{end}}}
+fn @g(i32) -> i32 noinline {{
+b0:
+  v0:i32 = param 0
+  ret v0
+}}
+"
+        )
+    };
+    let marks = |text: &str| -> Vec<DebugValue> {
+        let m = apply_module(text, |m| {
+            m.functions.iter_mut().filter(|f| !f.blocks.is_empty()).fold(false, |c, f| simplify_cfg::run(f) | c)
+        });
+        let f = m.function("f").unwrap();
+        let marks = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match f.inst(v) {
+            Inst::Debug(_, what) => Some(*what),
+            _ => None,
+        });
+        marks.collect()
+    };
+    assert_eq!(marks(&text(", [b2: v6]", "b3", "")), [DebugValue::Declared]);
+    assert_eq!(
+        marks(&text(", [b2: v6], [b4: v0]", "b4", "b4:\n  v10:i32 = call @g(v0)\n  jump b2\n")),
+        [DebugValue::Unknown]
+    );
+}
