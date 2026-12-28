@@ -56,6 +56,39 @@ enum Label {
     Other,
 }
 
+/// What a body is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// A module of the IR of RYVEX, whole.
+    Ir,
+    /// A module of the C convention ([`ryvex_codegen::wasm::Interface`]),
+    /// whole.
+    C,
+    /// A module of the C convention, for a linker ([`crate::object`]).
+    Object,
+}
+
+impl Form {
+    /// The name of the backend in the keys of the code it keeps.
+    pub fn backend(self) -> &'static str {
+        match self {
+            Form::Ir => "wasm32",
+            Form::C => "wasm32-c",
+            Form::Object => "wasm32-object",
+        }
+    }
+}
+
+/// The symbol of the stack pointer, which the linker gives.
+pub(crate) const STACK_POINTER: &str = "__stack_pointer";
+
+/// The largest offset an access adds itself to an address nothing is known
+/// of. The sum of the instruction has 33 bits: an address that wraps (`p +
+/// i` of a negative `i`, computed first) would be out of the memory, but an
+/// offset of this size to the end of the addresses reaches only the first
+/// ones, where a C program has nothing.
+const FREE_OFFSET: i32 = 1024;
+
 /// The frame of the function in linear memory, for its slots.
 struct Frame {
     /// The value of the stack pointer at entry, put back at every return.
@@ -69,6 +102,7 @@ struct Frame {
 struct Emitter<'a, 'm> {
     /// The functions of the module, by name: the signatures of the callees.
     defined: &'a HashMap<&'m str, &'m Function>,
+    form: Form,
     f: &'m Function,
     cfg: Cfg,
     dom: DomTree,
@@ -198,6 +232,16 @@ fn hint(f: &Function, v: Value, natural: u32) -> u32 {
     f.align(v).or(f.hint(v)).map_or(natural, |a| natural.min(a.trailing_zeros()))
 }
 
+/// The instruction a call of one of the functions of the memory is
+/// ([`ryvex_codegen::wasm`]).
+pub(crate) fn memory_operation(callee: &str) -> Option<u8> {
+    match callee {
+        ryvex_codegen::wasm::MEMORY_SIZE => Some(op::MEMORY_SIZE),
+        ryvex_codegen::wasm::MEMORY_GROW => Some(op::MEMORY_GROW),
+        _ => None,
+    }
+}
+
 fn narrow(t: Type) -> bool {
     matches!(t, Type::I8 | Type::I16)
 }
@@ -206,10 +250,15 @@ fn narrow(t: Type) -> bool {
 /// code section, without the size before it, and the references to the
 /// module it holds (written by [`crate::resolve`]). `defined` holds the
 /// functions of the module, by name.
-pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Function) -> Result<CompiledFunction> {
-    let exported = !f.linkage.is_local() || f.name == "main";
+pub(crate) fn compile<'m>(
+    defined: &HashMap<&'m str, &'m Function>,
+    f: &'m Function,
+    form: Form,
+) -> Result<CompiledFunction> {
+    // The C convention says nothing of the bits above a narrow parameter,
+    // and a function of the module may be called by its address.
+    let exported = !f.linkage.is_local() || f.name == "main" || form != Form::Ir;
     ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "WebAssembly")?;
     if f.stack_args().is_some() {
         return Err(Error(format!("@{}: stackargs: a function of WebAssembly receives no argument in memory", f.name)));
     }
@@ -237,6 +286,7 @@ pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Funct
     }
     let mut e = Emitter {
         defined,
+        form,
         f,
         cfg,
         dom,
@@ -368,7 +418,7 @@ impl Emitter<'_, '_> {
             }
         }
         self.extra_ret_locals = f.extra_rets.iter().map(|&t| self.new_local(valtype(t))).collect();
-        if !self.slot_offset.is_empty() {
+        if !self.slot_offset.is_empty() || f.uses_dynamic_stack() {
             let saved = self.new_local(ValType::I32);
             let fp = self.new_local(ValType::I32);
             self.frame = Some(Frame { saved, fp, size: frame_size.next_multiple_of(16), align: frame_align });
@@ -389,25 +439,44 @@ impl Emitter<'_, '_> {
         }
         let Some(frame) = &self.frame else { return };
         let (saved, fp, size, align) = (frame.saved, frame.fp, frame.size, frame.align);
-        let sp = SP_GLOBAL;
-        self.op(op::GLOBAL_GET);
-        self.u(sp);
+        self.stack_pointer(op::GLOBAL_GET);
         self.op(op::LOCAL_TEE);
         self.u(saved);
         self.i32c(size as i32);
         self.op(op::I32_SUB);
-        self.i32c(-(align as i32));
-        self.op(op::I32_AND);
+        // The stack pointer of the C convention is a multiple of 16.
+        if self.form == Form::Ir || align > 16 {
+            self.i32c(-(align as i32));
+            self.op(op::I32_AND);
+        }
         self.op(op::LOCAL_TEE);
         self.u(fp);
-        // Below the stack: the stack overflowed.
-        self.op(op::I32_CONST);
-        self.reloc(RelocKind::WasmStackBottom, "", 0);
-        self.op(op::I32_LT_U);
-        self.trap_if();
-        self.local_get(fp);
-        self.op(op::GLOBAL_SET);
-        self.u(sp);
+        self.lower_stack(fp);
+    }
+
+    /// Makes the address on the stack, which the local `at` holds too, the
+    /// stack pointer. Below the stack, it overflowed: the program stops (in
+    /// an object, what the linker puts below decides, as for the code of
+    /// clang).
+    fn lower_stack(&mut self, at: u32) {
+        if self.form != Form::Object {
+            self.op(op::I32_CONST);
+            self.reloc(RelocKind::WasmStackBottom, "", 0);
+            self.op(op::I32_LT_U);
+            self.trap_if();
+            self.local_get(at);
+        }
+        self.stack_pointer(op::GLOBAL_SET);
+    }
+
+    /// `global.get` or `global.set` of the stack pointer.
+    fn stack_pointer(&mut self, opcode: u8) {
+        self.op(opcode);
+        if self.form == Form::Object {
+            self.reloc(RelocKind::WasmStackBottom, STACK_POINTER, 0);
+        } else {
+            self.u(SP_GLOBAL);
+        }
     }
 
     // ---- Encoding helpers ----
@@ -495,7 +564,8 @@ impl Emitter<'_, '_> {
     /// for the memory instruction (which cannot be negative).
     fn address(&mut self, addr: Value, off: i32) -> u32 {
         self.get(addr);
-        if off < 0 {
+        let known = || matches!(self.f.inst(addr), Inst::Slot { .. } | Inst::Addr(_));
+        if off < 0 || self.form != Form::Ir && off > FREE_OFFSET && !known() {
             self.i32c(off);
             self.op(op::I32_ADD);
             0
@@ -632,8 +702,7 @@ impl Emitter<'_, '_> {
                 if let Some(frame) = &self.frame {
                     let saved = frame.saved;
                     self.local_get(saved);
-                    self.op(op::GLOBAL_SET);
-                    self.u(SP_GLOBAL);
+                    self.stack_pointer(op::GLOBAL_SET);
                 }
                 if let Some(v) = v {
                     self.get(*v);
@@ -777,7 +846,35 @@ impl Emitter<'_, '_> {
             // Only what is left of an empty statement: the others are refused.
             Inst::Asm(_) => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
-            Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) | Inst::StackArgs(_) => unreachable!("refused"),
+            Inst::StackArgs(_) => unreachable!("refused"),
+            Inst::StackSave => self.stack_pointer(op::GLOBAL_GET),
+            Inst::StackRestore(p) => {
+                self.get(*p);
+                self.stack_pointer(op::GLOBAL_SET);
+            }
+            Inst::Alloca(size, align) => {
+                // What the stack has left, in 64 bits: a size that is larger
+                // wraps nothing.
+                let bottom = self.new_local(ValType::I64);
+                self.stack_pointer(op::GLOBAL_GET);
+                self.op(op::I64_EXTEND_I32_U);
+                self.get(*size);
+                self.op(op::I64_SUB);
+                self.op(op::LOCAL_TEE);
+                self.u(bottom);
+                self.i64c(0);
+                self.op(op::I64_LT_S);
+                self.trap_if();
+                self.local_get(bottom);
+                self.op(op::I32_WRAP_I64);
+                self.i32c(-((*align).max(16) as i32));
+                self.op(op::I32_AND);
+                self.op(op::LOCAL_TEE);
+                let l = self.local(v);
+                self.u(l);
+                self.lower_stack(l);
+                return;
+            }
             Inst::Iconst(x) => match valtype(t) {
                 ValType::I64 => self.i64c(*x as i64),
                 _ => self.i32c(*x as u32 as i32),
@@ -957,6 +1054,10 @@ impl Emitter<'_, '_> {
                     self.i32c(at as i32);
                     self.op(op::I32_ADD);
                 }
+                if self.form != Form::Ir {
+                    self.set(v);
+                    return;
+                }
                 self.op(op::LOCAL_TEE);
                 self.u(self.local(v));
                 // A slot starts with zeros, as in the interpreter.
@@ -970,6 +1071,13 @@ impl Emitter<'_, '_> {
                 self.op(op::I32_CONST);
                 self.reloc(RelocKind::WasmAddress, s, 0);
             }
+            Inst::Call(callee, args, _) if self.form != Form::Ir && memory_operation(callee).is_some() => {
+                for &a in args {
+                    self.get(a);
+                }
+                self.op(memory_operation(callee).expect("one of them"));
+                self.op(0);
+            }
             Inst::Call(callee, args, _) => {
                 for &a in args {
                     self.get(a);
@@ -978,7 +1086,9 @@ impl Emitter<'_, '_> {
                 self.reloc(RelocKind::WasmFunction, callee, 0);
                 if let Some(g) = self.defined.get(callee.as_str()) {
                     let (ret, extras) = (g.ret.is_some(), g.extra_rets.len() as u32);
-                    self.take_results(v, ret, extras, false);
+                    // The linker may take the definition of another object.
+                    let host = self.form == Form::Object && !g.linkage.is_local();
+                    self.take_results(v, ret, extras, host);
                 } else {
                     // An import, whose signature is the one this call implies
                     // (every call of it implies the same: see `crate::scan`).
@@ -1006,8 +1116,8 @@ impl Emitter<'_, '_> {
                 self.get(*p);
                 self.op(op::CALL_INDIRECT);
                 self.reloc(RelocKind::WasmType, &type_name(&sig), 0);
-                self.op(if ty.is_some() { 0 } else { VOID_TABLE as u8 });
-                self.take_results(v, ty.is_some(), 0, false);
+                self.op(if ty.is_some() || self.form != Form::Ir { 0 } else { VOID_TABLE as u8 });
+                self.take_results(v, ty.is_some(), 0, self.form != Form::Ir);
                 for (n, r) in self.results_of.get(&v).cloned().unwrap_or_default() {
                     // A `global.get` of the global of the result, or zero if
                     // no function gives such a result.

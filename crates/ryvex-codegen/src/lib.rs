@@ -81,6 +81,7 @@ pub mod thumb;
 pub mod tls;
 pub mod unaligned;
 pub mod unwind;
+pub mod wasm;
 pub mod weak;
 pub mod windows;
 pub mod x86_insts;
@@ -680,7 +681,8 @@ pub enum RelocKind {
     /// slot of a function in the table.
     WasmAddress,
     /// The lowest address of the stack, as the signed LEB128 of an
-    /// `i32.const`; no symbol.
+    /// `i32.const`; no symbol. In an object of WebAssembly, the index of the
+    /// global that is the stack pointer, `__stack_pointer`.
     WasmStackBottom,
     /// The instruction that reads result `addend` (from 1), of the wasm
     /// type `symbol` (`i32`, `f64`), of a function called through the

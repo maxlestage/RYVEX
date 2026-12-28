@@ -82,6 +82,17 @@ pub fn sleb(out: &mut Vec<u8>, mut x: i64) {
     }
 }
 
+/// Appends an unsigned LEB128 integer of 32 bits in 5 bytes, which a linker
+/// writes again in place.
+pub fn uleb_padded(out: &mut Vec<u8>, x: u32) {
+    out.extend((0..5).map(|i| (x >> (7 * i)) as u8 & 0x7f | if i < 4 { 0x80 } else { 0 }));
+}
+
+/// Appends a signed LEB128 integer of 32 bits in 5 bytes.
+pub fn sleb_padded(out: &mut Vec<u8>, x: i32) {
+    out.extend((0..5).map(|i| ((x as i64) >> (7 * i)) as u8 & 0x7f | if i < 4 { 0x80 } else { 0 }));
+}
+
 /// Appends a name: its length in bytes, then its UTF-8 bytes.
 pub fn name(out: &mut Vec<u8>, s: &str) {
     uleb(out, s.len() as u64);
@@ -120,6 +131,9 @@ pub mod op {
     pub const GLOBAL_GET: u8 = 0x23;
     pub const GLOBAL_SET: u8 = 0x24;
 
+    /// Followed by the memory index, as the next.
+    pub const MEMORY_SIZE: u8 = 0x3f;
+    pub const MEMORY_GROW: u8 = 0x40;
     pub const I32_LOAD: u8 = 0x28;
     pub const I64_LOAD: u8 = 0x29;
     pub const F32_LOAD: u8 = 0x2a;
@@ -150,6 +164,7 @@ pub mod op {
     /// `i64.eq`, followed by the same comparisons as for i32.
     pub const I64_EQ: u8 = 0x51;
     pub const I64_NE: u8 = 0x52;
+    pub const I64_LT_S: u8 = 0x53;
     pub const I64_GE_U: u8 = 0x5a;
     /// `f32.eq`; then ne, lt, gt, le, ge.
     pub const F32_EQ: u8 = 0x5b;
