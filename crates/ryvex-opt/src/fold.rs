@@ -636,6 +636,17 @@ fn icmp_bits(f: &Function, c: ICond, a: Value, k: u64) -> Option<bool> {
     }
 }
 
+/// [`icmp_bits`], and the comparisons that hold of every number, or of none:
+/// for a constant that is not in the code yet.
+pub(crate) fn known_compare(f: &Function, c: ICond, a: Value, k: u64) -> Option<bool> {
+    let ty = f.ty(a).filter(|t| t.is_int())?;
+    match c {
+        ICond::Ult | ICond::Uge if k == 0 => Some(c == ICond::Uge),
+        ICond::Ugt | ICond::Ule if k == ty.mask() => Some(c == ICond::Ule),
+        _ => icmp_bits(f, c, a, k),
+    }
+}
+
 /// Whether `v` is a comparison or another value that is 0 or 1.
 fn is_bool(f: &Function, v: Value) -> bool {
     possible_bits(f, v, 6) & !1 == 0

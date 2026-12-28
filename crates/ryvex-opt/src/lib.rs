@@ -14,7 +14,8 @@
 //!   [`fold`], [`narrow`] (the `i64` arithmetic of which only 32 bits are
 //!   read, in 32 bits), [`dce`];
 //! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
-//!   checks among them, that the way into a block already decides), [`speculate`] (the small
+//!   checks among them, that the way into a block already decides), [`thread_jumps`] (the
+//!   branches that one of the ways into a block decides, gone through on that way), [`speculate`] (the small
 //!   branches that only choose values made `select`s, on the targets that choose without a
 //!   jump: [`ryvex_ir::Selects`] of the [`DataLayout`]), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
@@ -108,6 +109,8 @@ pub mod sccp;
 pub mod simplify_cfg;
 pub mod speculate;
 pub mod sroa;
+mod ssa;
+pub mod thread_jumps;
 mod timing;
 pub mod unroll;
 mod util;
@@ -152,6 +155,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("vectorize", vectorize::run),
     ("lsr", lsr::run),
     ("speculate", speculate::run),
+    ("thread_jumps", thread_jumps::run),
     ("compact", compact::run),
 ];
 
@@ -181,6 +185,7 @@ const O2_PASSES: &[Pass] = &[
     ("fold", fold::run),
     ("narrow", narrow::run),
     ("dce", dce::run),
+    ("thread_jumps", thread_jumps::run),
     ("speculate", speculate::run),
     ("simplify_cfg", simplify_cfg::run),
     ("rotate", rotate::run),
@@ -269,6 +274,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),
+        "thread_jumps" => narrow!(thread_jumps::run),
         "lsr" if layout.addressing == Addressing::Offset => narrow!(lsr::run_offset),
         "lsr" => narrow!(lsr::run),
         "compact" => narrow!(compact::run),

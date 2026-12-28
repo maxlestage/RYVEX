@@ -30,9 +30,10 @@
 //! the header went to inside the loop (for the loop, which the header no
 //! longer dominates), and in the block it went to outside (for what follows
 //! the loop); an edge from the header to a block that has other
-//! predecessors gets a block of its own for these phis. A loop whose header
-//! values are read elsewhere (after a join of the exit and a `break`) is
-//! left as it is. The marks for a debugger follow the phis where there are
+//! predecessors gets a block of its own for these phis. Where they are read
+//! elsewhere too (after a join of the exit and a `break`: `while (n > 0 &&
+//! m > 0)`), the phis are at the joins that need them ([`crate::ssa`]). The
+//! marks for a debugger follow the phis where there are
 //! some (those of the header said again at the start of the blocks it goes
 //! to, where the guard and the header meet), and say the variable was
 //! optimized out where there are none: the code does not depend on them.
@@ -67,7 +68,7 @@ pub fn run(f: &mut Function) -> bool {
 }
 
 /// Whether an instruction of a header may run in the guard instead.
-fn copyable(inst: &Inst) -> bool {
+pub(crate) fn copyable(inst: &Inst) -> bool {
     !inst.is_call()
         && !matches!(
             inst,
@@ -143,6 +144,7 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         }
     };
     let blocks = f.blocks.len();
+    let mut sided = true;
     for b in f.block_ids() {
         if b == h || !cfg.reachable(b) {
             continue;
@@ -156,13 +158,9 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
                     ok
                 }
             };
-            if !ok {
-                return false;
-            }
+            sided &= ok;
         }
-        if f.block(b).term.arg().is_some_and(defined) && side(b).is_none() {
-            return false;
-        }
+        sided &= !f.block(b).term.arg().is_some_and(defined) || side(b).is_some();
     }
 
     // The guard: the preheader, made if needed, which takes the copy of the
@@ -186,6 +184,29 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         copies.push(c);
     }
     f.block_mut(guard).insts.extend(copies);
+    if !sided {
+        let c = copy.get(&cond).copied().unwrap_or(cond);
+        f.block_mut(guard).term = Term::Br(c, t, e);
+        for i in 0..nphis {
+            let v = f.block(h).insts[i];
+            if let Inst::Phi(incoming) = f.inst_mut(v) {
+                incoming.retain(|e| e.0 != guard);
+            }
+        }
+        for to in [t, e] {
+            for i in 0..phi_count(f, to) {
+                let v = f.block(to).insts[i];
+                if let Inst::Phi(incoming) = f.inst_mut(v) {
+                    let x = incoming.iter().find(|e| e.0 == h).expect("the header goes there").1;
+                    incoming.push((guard, copy.get(&x).copied().unwrap_or(x)));
+                }
+            }
+        }
+        let defs = copy.into_iter().map(|(v, c)| (v, vec![(h, v), (guard, c)])).collect();
+        let cfg = Cfg::new(f);
+        crate::ssa::repair(f, &cfg, h, defs, &[]);
+        return true;
+    }
     // The blocks the header goes to, each with no other predecessor.
     let own = |f: &mut Function, to: Block, alone: bool| {
         if alone {

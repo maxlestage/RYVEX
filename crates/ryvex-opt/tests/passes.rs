@@ -4426,3 +4426,188 @@ b0:
         [DebugValue::Unknown]
     );
 }
+
+// --- thread_jumps ---
+
+/// Runs `passes` on `@f`, checks that it gives the same for `args`, and gives
+/// it with the steps both took.
+fn ran_as_before(text: &str, passes: &[fn(&mut Function) -> bool], args: &[u64]) -> (Module, u64, u64) {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let mut after = before.clone();
+    for pass in passes {
+        pass(&mut after.functions[0]);
+        verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    }
+    let (mut was, mut is) = (0, 0);
+    for &x in args {
+        let [a, b] = [&before, &after].map(|m| interp::run(m, "f", &[x], FUEL).unwrap());
+        assert_eq!(a.code, b.code, "of {x:#x}:\n{before}\n{after}");
+        (was, is) = (was + a.steps, is + b.steps);
+    }
+    (after, was, is)
+}
+
+/// The number of blocks that end by a branch on a condition.
+fn branches(f: &Function) -> usize {
+    f.blocks.iter().filter(|b| matches!(b.term, Term::Br(..))).count()
+}
+
+/// `n = c ? long(x) : 0; if (n > best) best = n + 1; return best + n;`: the
+/// way of the 0 goes past the test, and the values read after it are those
+/// of each way.
+#[test]
+fn a_jump_goes_through_a_test_its_way_decides() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = and v0, v1
+  v3:i64 = iconst 0
+  v4:i64 = iconst 40
+  br v2, b1, b2
+b1:
+  v5:i64 = mul v0, v0
+  jump b3
+b2:
+  jump b3
+b3:
+  v6:i64 = phi [b1: v5], [b2: v3]
+  v7:i64 = add v6, v0
+  v8:i8 = icmp ugt v6, v4
+  br v8, b4, b5
+b4:
+  v9:i64 = add v6, v1
+  jump b5
+b5:
+  v10:i64 = phi [b3: v4], [b4: v9]
+  v11:i64 = add v10, v7
+  ret v11
+}
+";
+    let (m, was, is) = ran_as_before(
+        text,
+        &[ryvex_opt::thread_jumps::run, ryvex_opt::fold::run, ryvex_opt::dce::run, simplify_cfg::run],
+        &[0, 1, 2, 3, 7, 8, 9, 1 << 40],
+    );
+    // The four even numbers run neither the comparison nor its branch, nor
+    // the jump to them.
+    assert!(is + 3 * 4 <= was, "{is} steps, {was} before\n{m}");
+    // Nothing decides the way of the product: one comparison is left.
+    assert_eq!(count(&m.functions[0], |i| matches!(i, Inst::Icmp(..))), 1, "{m}");
+    assert!(!ryvex_opt::thread_jumps::run(&mut m.functions[0].clone()), "{m}");
+}
+
+/// `if (c) x += 3; y = x * 5; if (c) y ^= x;`: the second test goes as the
+/// first one did, on both ways.
+#[test]
+fn a_jump_goes_through_the_test_it_went_through_before() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 6
+  v2:i8 = icmp slt v0, v1
+  br v2, b1, b2
+b1:
+  v3:i64 = iconst 3
+  v4:i64 = add v0, v3
+  jump b2
+b2:
+  v5:i64 = phi [b0: v0], [b1: v4]
+  v6:i64 = iconst 5
+  v7:i64 = mul v5, v6
+  br v2, b3, b4
+b3:
+  v8:i64 = xor v7, v5
+  jump b4
+b4:
+  v9:i64 = phi [b2: v7], [b3: v8]
+  v10:i64 = add v9, v5
+  ret v10
+}
+";
+    let (m, ..) = ran_as_before(text, &[ryvex_opt::thread_jumps::run, simplify_cfg::run], &[0, 5, 6, 7, !0]);
+    assert_eq!(branches(&m.functions[0]), 1, "{m}");
+}
+
+/// The test at the head of a loop is not gone through: the loop keeps one
+/// head. A block that calls is not written twice.
+#[test]
+fn heads_of_loops_and_calls_are_not_gone_through() {
+    let head = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 5
+  jump b1
+b1:
+  v3:i64 = phi [b0: v1], [b2: v5]
+  v4:i8 = icmp ult v3, v2
+  br v4, b2, b3
+b2:
+  v6:i64 = iconst 1
+  v5:i64 = add v3, v6
+  jump b1
+b3:
+  ret v3
+}
+";
+    let call = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  br v0, b1, b2
+b1:
+  jump b2
+b2:
+  v2:i64 = phi [b0: v1], [b1: v0]
+  v3:i64 = call @f(v1)
+  br v2, b3, b4
+b3:
+  ret v3
+b4:
+  ret v1
+}
+";
+    for text in [head, call] {
+        let mut m = parse::module(text).unwrap();
+        assert!(!ryvex_opt::thread_jumps::run(&mut m.functions[0]), "{m}");
+    }
+}
+
+/// `while (n != 0 && m != 0) {...}; return n + m`: the counters are read
+/// where the two ways out meet, and the loop is rotated all the same: a turn
+/// ends with a test, not with a jump to the first one.
+#[test]
+fn a_loop_of_two_tests_whose_counters_are_read_after_it_is_rotated() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 20
+  v3:i64 = iconst 1
+  jump b1
+b1:
+  v4:i64 = phi [b0: v0], [b3: v8]
+  v5:i64 = phi [b0: v2], [b3: v9]
+  v6:i64 = phi [b0: v1], [b3: v10]
+  br v4, b2, b4
+b2:
+  br v5, b3, b4
+b3:
+  v7:i64 = sub v4, v3
+  v8:i64 = and v4, v7
+  v9:i64 = sub v5, v3
+  v10:i64 = add v6, v4
+  jump b1
+b4:
+  v11:i64 = phi [b1: v6], [b2: v4]
+  v12:i64 = mul v11, v4
+  v13:i64 = add v12, v5
+  v14:i64 = xor v13, v6
+  ret v14
+}
+";
+    let (m, ..) = ran_as_before(text, &[rotate::run, simplify_cfg::run], &[0, 1, 0xff, 0xffff_ffff, !0]);
+    // The guard, the test in the loop and the one at its end.
+    assert_eq!(branches(&m.functions[0]), 3, "{m}");
+}
