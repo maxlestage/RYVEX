@@ -108,6 +108,15 @@ pub fn in_memory_rounded(reg: u16, offset: i32, round: u32) -> Vec<u8> {
     e
 }
 
+/// The expression of a value that is in no place, by its bytes in the order
+/// of the memory of the target.
+pub fn constant(bytes: &[u8]) -> Vec<u8> {
+    let mut e = vec![DW_OP_IMPLICIT_VALUE];
+    uleb(&mut e, bytes.len() as u64);
+    e.extend_from_slice(bytes);
+    e
+}
+
 /// The expression of a value in pieces: each the expression of its place
 /// and its size in bytes, the first piece the lowest bytes of the value in
 /// memory.
@@ -199,6 +208,7 @@ const DW_OP_BREG0: u8 = 0x70;
 const DW_OP_REGX: u8 = 0x90;
 const DW_OP_BREGX: u8 = 0x92;
 const DW_OP_PIECE: u8 = 0x93;
+const DW_OP_IMPLICIT_VALUE: u8 = 0x9e;
 const DW_OP_CONSTU: u8 = 0x10;
 const DW_OP_AND: u8 = 0x1a;
 const DW_OP_NOT: u8 = 0x20;

@@ -29,7 +29,7 @@ use ryvex_codegen::Arch;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin, Word};
 use ryvex_codegen::unwind::{self, Cfi};
-use ryvex_ir::{Block, ByteOrder, Function, Inst as I, Module, Term, Type};
+use ryvex_ir::{Block, ByteOrder, Function, Inst as I, Module, Term, Type, Value};
 
 /// What turns the origins of the code of a function into places of its text.
 struct Places<'f> {
@@ -171,11 +171,46 @@ fn base_type(ty: Type, address_size: u8) -> BaseType {
     BaseType { name: ty.to_string(), size, encoding }
 }
 
+/// The bytes of a constant, in the order of the memory of the target.
+fn constant(f: &Function, v: Value, format: dwarf::Format) -> Option<Vec<u8>> {
+    let ty = f.ty(v)?;
+    let (bits, size) = match *f.inst(v) {
+        I::Iconst(k) if ty.is_int() => (k, ty.bytes() as usize),
+        I::Fconst(k) if ty == Type::F32 => ((k as f32).to_bits() as u64, 4),
+        I::Fconst(k) if ty == Type::F64 => (k.to_bits(), 8),
+        _ => return None,
+    };
+    Some(match format.big_endian {
+        true => bits.to_be_bytes()[8 - size..].to_vec(),
+        false => bits.to_le_bytes()[..size].to_vec(),
+    })
+}
+
 /// The variables of a function at `base`: its values the backend told the
-/// places of, named as in the text (`v5`), in the order of their numbers.
-pub fn variables(f: &Function, fl: &FunctionLines, map: &FunctionMap, base: u64, address_size: u8) -> Vec<Variable> {
-    let mut out: Vec<Variable> = vec![];
+/// places of, named as in the text (`v5`), in the order of their numbers;
+/// and its constants by their value, whatever place they have for a while:
+/// one may be part of the instructions that read it, or read from memory by
+/// these, and be nowhere else.
+pub fn variables(
+    f: &Function,
+    fl: &FunctionLines,
+    map: &FunctionMap,
+    base: u64,
+    format: dwarf::Format,
+) -> Vec<Variable> {
+    let address_size = format.address_size;
+    let mut out: Vec<(Value, Variable)> = vec![];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(line) = fl.value_line(v)
+            && let Some(bytes) = constant(f, v, format)
+        {
+            let ty = base_type(f.value_type(v), address_size);
+            let locations = vec![(base, base + map.size as u64, dwarf::constant(&bytes))];
+            out.push((v, Variable { name: v.to_string(), line, ty, locations }));
+        }
+    }
     let mut ranges = map.values.clone();
+    ranges.retain(|r| constant(f, r.value, format).is_none());
     ranges.sort_by_key(|r| (r.value, r.from));
     for r in ranges {
         let Some(line) = fl.value_line(r.value) else { continue };
@@ -194,13 +229,13 @@ pub fn variables(f: &Function, fl: &FunctionLines, map: &FunctionMap, base: u64,
                 dwarf::in_pieces(&[(word(first), half), (word(second), half)])
             }
         };
-        let name = r.value.to_string();
-        if out.last().is_none_or(|v| v.name != name) {
-            out.push(Variable { name, line, ty, locations: vec![] });
+        if out.last().is_none_or(|v| v.0 != r.value) {
+            out.push((r.value, Variable { name: r.value.to_string(), line, ty, locations: vec![] }));
         }
-        out.last_mut().expect("pushed").locations.push((base + r.from as u64, base + r.to as u64, expr));
+        out.last_mut().expect("pushed").1.locations.push((base + r.from as u64, base + r.to as u64, expr));
     }
-    out
+    out.sort_by_key(|v| v.0);
+    out.into_iter().map(|v| v.1).collect()
 }
 
 /// The debugging information of an executable built from `module`: the
@@ -216,7 +251,7 @@ pub fn unit(
     dir: &str,
 ) -> Result<Unit, String> {
     let symbols = elf::symbols(exe)?;
-    let address_size = elf::ident(exe)?.format().address_size;
+    let format = elf::ident(exe)?.format();
     let lines = LineMap::scan(source)?;
     // The module as written, for the functions the optimizer changed.
     let text = ryvex_ir::parse::module(source).ok();
@@ -246,7 +281,7 @@ pub fn unit(
                 .into_iter()
                 .filter_map(|(at, p)| place_line(fl, p).map(|line| Row { address: sym.value + at as u64, line }))
                 .collect();
-            vars = variables(f, fl, map, sym.value, address_size);
+            vars = variables(f, fl, map, sym.value, format);
         }
         functions.push(Subprogram {
             name: f.name.clone(),

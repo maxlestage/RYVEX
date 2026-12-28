@@ -309,6 +309,8 @@ fn values_program() -> (String, u32, Vec<(String, Type, String)>) {
     text += "export fn @main() -> i32 {\nb0:\n  v0:f64 = fconst 2.5\n  v1:f32 = fconst 1.25\n";
     text += "  v2:i64 = iconst 1000000000000\n  v3:i64 = iconst 3\n  v4:i32 = iconst 5\n  v5:i8 = iconst 2\n";
     let mut want = vec![("v0".to_string(), Type::F64, "2.5".to_string()), ("v1".into(), Type::F32, "1.25".into())];
+    // The constants of the instructions that read them, in no register.
+    want.extend([("v3", Type::I64, "3"), ("v4", Type::I32, "5")].map(|(v, t, k)| (v.to_string(), t, k.to_string())));
     // Three chains: v6 = 3 + 3, v7 = 5 + 5, v8 = 2 + 2, v9 = v6 + 3...
     let types = [(Type::I64, 3), (Type::I32, 5), (Type::I8, 2)];
     let mut n = 6;
