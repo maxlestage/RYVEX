@@ -2550,6 +2550,11 @@ impl Lower<'_> {
         if folded {
             let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
             let (base, index) = self.address(at);
+            if op == BinOp::Mul
+                && let Some(imm) = self.imm(a, s)
+            {
+                return self.e(Inst::ImulImmMem { s, dst: d, base, index, off, imm });
+            }
             self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
             return match alu {
                 Some(op) => self.e(Inst::AluMem { op, s, dst: d, base, index, off }),

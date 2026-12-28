@@ -504,6 +504,16 @@ pub enum Inst {
         src: Reg,
         imm: i32,
     },
+    /// `imul dst, [base + index * scale + off], imm`: the product of memory
+    /// and of a constant.
+    ImulImmMem {
+        s: Size,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+        imm: i32,
+    },
     /// `mul` / `imul` of one operand: rdx:rax = rax * src, the high half of
     /// the product in rdx.
     MulWide {
@@ -1402,7 +1412,9 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), UseDef);
                 f(&mut Reg::phys(RDX), UseDef)
             }
-            Inst::Load { dst, base, index, .. } | Inst::LoadF { dst, base, index, .. } => {
+            Inst::Load { dst, base, index, .. }
+            | Inst::LoadF { dst, base, index, .. }
+            | Inst::ImulImmMem { dst, base, index, .. } => {
                 f(base, Use);
                 if let Some((i, _)) = index {
                     f(i, Use);
@@ -1712,6 +1724,7 @@ impl Inst {
             | Inst::StoreY { base, index: None, .. }
             | Inst::Lea { base, index: None, .. } => Some(base),
             Inst::StoreImm { base, index: None, .. }
+            | Inst::ImulImmMem { base, index: None, .. }
             | Inst::AluImmToMem { base, index: None, .. }
             | Inst::TestImmMem { base, index: None, .. }
                 if immediates =>
@@ -1740,6 +1753,7 @@ impl Inst {
             | Inst::UcomiMem { base, off, .. }
             | Inst::AluMem { base, off, .. }
             | Inst::ImulMem { base, off, .. }
+            | Inst::ImulImmMem { base, off, .. }
             | Inst::AluToMem { base, off, .. }
             | Inst::AluImmToMem { base, off, .. }
             | Inst::TestImmMem { base, off, .. }
@@ -1824,6 +1838,9 @@ pub fn in_slot(inst: &Inst, r: Reg, slot: u32) -> Option<Inst> {
         }
         Inst::TestImm { s, a, imm } if a == r && s != Size::W => Inst::TestImmMem { s, imm, base, index, off },
         Inst::Imul { s, dst, src } if src == r && dst != r && wide(s) => Inst::ImulMem { s, dst, base, index, off },
+        Inst::ImulImm { s, dst, src, imm } if src == r && dst != r && wide(s) => {
+            Inst::ImulImmMem { s, dst, base, index, off, imm }
+        }
         Inst::FAlu { op, double, dst, src } if src == r && dst != r => {
             Inst::FAluMem { op, double, dst, base, index, off }
         }
@@ -2052,6 +2069,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::Imul { .. }
             | Inst::ImulImm { .. }
             | Inst::ImulMem { .. }
+            | Inst::ImulImmMem { .. }
             | Inst::Neg { .. }
             | Inst::MulWide { .. }
             | Inst::Div { .. }
@@ -3030,6 +3048,13 @@ impl Asm {
             Inst::ImulMem { s, dst, base, index, off } => {
                 debug_assert!(matches!(s, Size::D | Size::Q));
                 self.rmx(None, *s == Size::Q, &[0x0f, 0xaf], *dst, *base, *index, *off, false)
+            }
+            Inst::ImulImmMem { s, dst, base, index, off, imm } => {
+                debug_assert!(matches!(s, Size::D | Size::Q));
+                let short = (-128..128).contains(imm);
+                let op = if short { 0x6b } else { 0x69 };
+                self.rmx(None, *s == Size::Q, &[op], *dst, *base, *index, *off, false);
+                if short { self.b(*imm as i8 as u8) } else { self.d(*imm) }
             }
             Inst::AluToMem { op, s, src, base, index, off } => {
                 let (p, w) = Asm::size_prefix(*s);
@@ -4042,6 +4067,10 @@ mod tests {
         assert_eq!(there(Inst::Test { s: d, a: v, b: a }), None);
         // imul eax, [rbp - 16]
         assert_eq!(there(Inst::Imul { s: d, dst: a, src: v }), Some((vec![0x0f, 0xaf, 0x45, 0xf0], None)));
+        // imul eax, [rbp - 16], 7
+        let by = Inst::ImulImm { s: d, dst: a, src: v, imm: 7 };
+        assert_eq!(there(by), Some((vec![0x6b, 0x45, 0xf0, 7], None)));
+        assert_eq!(there(Inst::ImulImm { s: d, dst: v, src: v, imm: 7 }), None);
         // addsd xmm0, [rbp - 16]
         let x = Reg::phys(XMM0);
         let add = Inst::FAlu { op: FOp::Add, double: true, dst: x, src: v };
@@ -4375,6 +4404,13 @@ mod tests {
         assert_eq!(one(inst), [0x4c, 0x0f, 0xaf, 0x57, 0x20]);
         let (base, index) = at(RAX, None);
         assert_eq!(one(Inst::ImulMem { s: Size::D, dst: r(RCX), base, index, off: 0 }), [0x0f, 0xaf, 0x08]);
+        // imul ecx, [r12 + rdx * 4 + 8], 1000 / imul r10, [rdi], -3
+        let (base, index) = at(R12, Some((RDX, 4)));
+        let inst = Inst::ImulImmMem { s: Size::D, dst: r(RCX), base, index, off: 8, imm: 1000 };
+        assert_eq!(one(inst), [0x41, 0x69, 0x4c, 0x94, 0x08, 0xe8, 0x03, 0x00, 0x00]);
+        let (base, index) = at(RDI, None);
+        let inst = Inst::ImulImmMem { s: Size::Q, dst: r(R10), base, index, off: 0, imm: -3 };
+        assert_eq!(one(inst), [0x4c, 0x6b, 0x17, 0xfd]);
         let to_mem = |op, s, src, (base, index), off| one(Inst::AluToMem { op, s, src: r(src), base, index, off });
         // add [r13 + rdx * 8], rsi / or [rbp - 8], r11d / xor [rax + 2], cx
         // / sub [rdi + rsi], dl / add [rsi], sil / cmp [rax], rdi
