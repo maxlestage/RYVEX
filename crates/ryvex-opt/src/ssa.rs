@@ -72,6 +72,44 @@ impl Reaching {
     }
 }
 
+/// Whether [`repair`] may give the values of the block `home` other
+/// definitions, wherever they are: not when one of them is read in or after a
+/// landing block that several calls unwind to, where the phi it could need
+/// has no place (an unwinding edge copies nothing).
+pub(crate) fn repairable(f: &Function, cfg: &Cfg, home: Block) -> bool {
+    let shared = |b: Block| f.is_landing(b) && cfg.live_preds(b).len() > 1;
+    if !f.block_ids().any(shared) {
+        return true;
+    }
+    let own = |x: Value| f.block(home).insts.contains(&x);
+    // The blocks a value of `home` is live at the start of.
+    let mut todo = vec![];
+    for b in f.block_ids().filter(|&b| cfg.reachable(b)) {
+        let mut reads = b != home && f.block(b).term.arg().is_some_and(own);
+        for &v in &f.block(b).insts {
+            match f.inst(v) {
+                Inst::Phi(incoming) => todo.extend(incoming.iter().filter(|e| e.0 != home && own(e.1)).map(|e| e.0)),
+                inst if inst.is_debug() || b == home => {}
+                inst => inst.for_each_arg(|x| reads |= own(x)),
+            }
+        }
+        if reads {
+            todo.push(b);
+        }
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    while let Some(b) = todo.pop() {
+        if b == home || !cfg.reachable(b) || std::mem::replace(&mut seen[b.index()], true) {
+            continue;
+        }
+        if shared(b) {
+            return false;
+        }
+        todo.extend(cfg.live_preds(b));
+    }
+    true
+}
+
 /// Gives the uses of the values of the block `home` what reaches them, now
 /// that the ends of other blocks define them too. `defs`: for each value of
 /// `home` that has another definition, all of them, by the block at whose
@@ -79,7 +117,8 @@ impl Reaching {
 /// these blocks. `skip`: the blocks whose instructions read their own
 /// definitions already; in `home`, only the phis are looked at. Every use
 /// must be where no path from the entry comes without a definition, as when
-/// `home` dominated them all before it was copied. The marks for a debugger
+/// `home` dominated them all before it was copied, and [`repairable`] must
+/// have said yes. The marks for a debugger
 /// make no phi of their own: the variable is then not known.
 pub(crate) fn repair(
     f: &mut Function,

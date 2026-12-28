@@ -128,7 +128,7 @@ fn check_guarded(m: &Module) {
 
 #[test]
 fn every_pass_keeps_the_landing_blocks() {
-    let passes: [ryvex_opt::Pass; 14] = [
+    let passes: [ryvex_opt::Pass; 16] = [
         ("simplify_cfg", simplify_cfg::run),
         ("fold", fold::run),
         ("sccp", sccp::run),
@@ -141,6 +141,8 @@ fn every_pass_keeps_the_landing_blocks() {
         ("unroll", unroll::run),
         ("rotate", rotate::run),
         ("lsr", lsr::run),
+        ("thread_jumps", thread_jumps::run),
+        ("sink", sink::run),
         ("memops", memops::run),
         ("compact", compact::run),
     ];
@@ -220,6 +222,103 @@ b0:
         f.blocks.iter().position(|b| b.insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::LandingPad { .. })));
     assert!(matches!(f.inst(f.blocks[landing.unwrap()].insts[0]), Inst::LandingPad { .. }));
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
+}
+
+/// A block two ways go to, one of which decides its branch, and a loop with a
+/// second way out: with the copy of the block, or of the head of the loop, a
+/// value read in a landing block that two calls unwind to would need a phi
+/// there. Both stay as they are; where one call alone unwinds, the block is
+/// gone through.
+#[test]
+fn no_copy_of_a_block_needs_a_phi_in_a_landing_block() {
+    let through = |second: &str| {
+        format!(
+            "export fn @f(i64) -> i64 personality @p {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = and v0, v1
+  v3:i64 = iconst 0
+  br v2, b1, b2
+b1:
+  v4:i64 = mul v0, v0
+  jump b3
+b2:
+  jump b3
+b3:
+  v5:i64 = phi [b1: v4], [b2: v3]
+  v6:i64 = add v5, v0
+  br v5, b4, b5
+b4:
+  call @g(v5)
+  invoke b5, b6
+b5:
+  call @g(v0)
+  {second}
+b6:
+  v9:ptr = landingpad catch null
+  ret v6
+b7:
+  ret v1
+b8:
+  v11:ptr = landingpad catch null
+  ret v3
+}}
+fn @g(i64) {{
+b0:
+  v0:i64 = param 0
+  ret
+}}"
+        )
+    };
+    let run = |text: &str, pass: fn(&mut Function) -> bool| {
+        let mut m = parsed(text);
+        let changed = pass(&mut m.functions[0]);
+        verify::module(&m).unwrap_or_else(|e| panic!("broken: {e}\n{m}"));
+        changed
+    };
+    assert!(!run(&through("invoke b7, b6"), thread_jumps::run));
+    assert!(run(&through("invoke b7, b8"), thread_jumps::run));
+    let turned = |landing: &str| {
+        format!(
+            "export fn @f(i64) -> i64 personality @p {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  jump b1
+b1:
+  v2:i64 = phi [b0: v0], [b8: v4]
+  v3:i64 = and v2, v0
+  br v3, b2, b4
+b2:
+  v4:i64 = sub v2, v1
+  br v4, b3, b4
+b3:
+  call @g(v4)
+  invoke b8, b5
+b4:
+  call @g(v3)
+  invoke b7, {landing}
+b5:
+  v7:ptr = landingpad catch null
+  ret v2
+b6:
+  v8:ptr = landingpad catch null
+  ret v0
+b7:
+  ret v2
+b8:
+  jump b1
+}}
+fn @g(i64) {{
+b0:
+  v0:i64 = param 0
+  ret
+}}"
+        )
+    };
+    assert!(!run(&turned("b5"), rotate::run));
+    assert!(run(&turned("b6"), rotate::run));
 }
 
 const CALLEES: &str = "fn @small(i64) -> i64 {

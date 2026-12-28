@@ -16,7 +16,7 @@
 //! loop is left alone, as block and as side: a way in through its test is
 //! what [`crate::rotate`] is for, and a loop with two heads or one more latch
 //! is read less well by the other passes. The values of the block that others
-//! read are repaired by [`crate::ssa`].
+//! read are repaired by [`crate::ssa`], where it can.
 
 use crate::fold::known_compare;
 use crate::rotate::copyable;
@@ -53,7 +53,7 @@ pub fn run(f: &mut Function) -> bool {
             continue;
         }
         let groups = known_ways(f, cfg, dom, b, &heads);
-        if groups.is_empty() {
+        if groups.is_empty() || !crate::ssa::repairable(f, cfg, b) {
             continue;
         }
         for (to, ways) in groups {

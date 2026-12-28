@@ -162,6 +162,9 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         }
         sided &= !f.block(b).term.arg().is_some_and(defined) || side(b).is_some();
     }
+    if !sided && !crate::ssa::repairable(f, cfg, h) {
+        return false;
+    }
 
     // The guard: the preheader, made if needed, which takes the copy of the
     // header.
