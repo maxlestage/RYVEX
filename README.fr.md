@@ -66,6 +66,19 @@ d'essai de chacun, sur Linux x86-64, affiche ce qu'il doit (`crates/ryvex-cli/te
 OCaml, Free Pascal et GHC font eux-mêmes leur code machine, en assembleur : `ryvex cc` l'assemble (GHC : `-pgmc
 ryvex-cc -pgma ryvex-cc -pgml ryvex-cc`), et le même test exécute un programme de chacun.
 
+RYVEX compile lui-même l'IR LLVM de wasm32 : `ryvex ir build FICHIER.ll` écrit un module WebAssembly complet, et
+`--object` un objet que wasm-ld lie avec ceux de clang, de wasi-libc, de libc++ et de Rust. `ryvex c++
+--target=wasm32-wasi --sysroot=DOSSIER` construit des programmes C++ pour WASI, par RYVEX ou par LLVM. zlib, bzip2, lz4,
+Lua, SQLite et un programme Rust avec sa bibliothèque standard affichent dans Node.js la même chose qu'avec le code de
+clang ou de rustc. Les fils d'exécution, les exceptions, `long double` et les informations de débogage n'y sont pas
+encore pris en charge, ni `ryvex cc`.
+
+Pour les noyaux et les autres programmes sans système, sur x86-64 : `-mno-red-zone`, et `-mno-sse` ou
+`-mgeneral-regs-only` (une fonction qui calcule un flottant est alors une erreur), comme l'IR LLVM et la cible Rust
+`x86_64-unknown-none` les demandent ; `-mcmodel=kernel` est refusé. `-fstack-clash-protection`, toujours là en Rust,
+touche chaque page d'un grand cadre, pour qu'une pile qui déborde rencontre sa page de garde.
+`-ftrivial-auto-var-init=zero` met à zéro les variables du C.
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # le module en -O2

@@ -65,6 +65,17 @@ on x86-64 Linux, prints what it must (`crates/ryvex-cli/tests/languages.rs`).
 OCaml, Free Pascal and GHC make their machine code themselves, in assembly: `ryvex cc` assembles it (GHC: `-pgmc
 ryvex-cc -pgma ryvex-cc -pgml ryvex-cc`), and the same test runs a program of each.
 
+RYVEX compiles the LLVM IR of wasm32 itself: `ryvex ir build FILE.ll` writes a complete WebAssembly module, and
+`--object` an object that wasm-ld links with those of clang, wasi-libc, libc++ and Rust. `ryvex c++
+--target=wasm32-wasi --sysroot=DIR` builds C++ programs for WASI, by RYVEX or by LLVM. zlib, bzip2, lz4, Lua, SQLite and
+a Rust program with its standard library print the same in Node.js as with the code of clang or rustc. Threads,
+exceptions, `long double` and debug information are not supported there yet, nor is `ryvex cc`.
+
+For kernels and other programs without a system, on x86-64: `-mno-red-zone`, and `-mno-sse` or `-mgeneral-regs-only`
+(a function that computes a float is then an error), as LLVM IR and the Rust target `x86_64-unknown-none` ask for them;
+`-mcmodel=kernel` is refused. `-fstack-clash-protection`, always there in Rust, touches each page of a large frame, so
+that a stack that overflows meets its guard page. `-ftrivial-auto-var-init=zero` makes the variables of C zero.
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # the module at -O2
