@@ -323,7 +323,7 @@ the four other targets under QEMU.
 `tests/abi.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks the
 calling conventions across crates: it builds a library and a program that
 calls it, each with LLVM and with RYVEX, and the four combinations must print
-the same 1,580 lines, so that RYVEX calls LLVM and LLVM calls RYVEX (directly
+the same 1,580 lines (1,930 on x86-64, with `extern "win64"` for 25 types), so that RYVEX calls LLVM and LLVM calls RYVEX (directly
 and through function pointers the other crate passes). Beyond a few
 functions written by hand, a matrix gives 55 types (structures of 1 to 48
 bytes of integers, of `f32`, of `f64` and of both, aligned to 16 bytes or
@@ -332,6 +332,14 @@ the Rust conventions: the value after 0 to 8 integers, after 7 floats, after
 every argument register is taken, among scalars of both classes, as a
 result, and a function that calls back the same ones compiled by the other
 backend. The four combinations pass at O0 and O2 on the five targets.
+
+`tests/kernel.sh` checks the code for `x86_64-unknown-none`: no register of
+SSE, nothing below `rsp`, and the functions `extern "x86-interrupt"`, which it
+calls as the processor does, in a program of the host, every register looked
+at when it goes on. `ryvex-asm` writes their entries, as those of
+`extern "riscv-interrupt-m"` and `extern "riscv-interrupt-s"`; one that would
+use SSE is an error. `extern "win64"` and `extern "efiapi"` are those of
+Windows, but for the `i128` results and the variable arguments, refused.
 
 ## Benchmarks
 
@@ -363,9 +371,11 @@ and its code at -O2 runs 1.4 to 3.5 times slower than LLVM's (2 to 6 times
 before scalar replacement of aggregates, the inlining of small `memcpy`, of
 functions with several results, the folding of read-only constants and
 spill costs weighted by loop depth in the register allocator). The
-gap comes from what the optimizer does not do yet: no alias analysis (loads
-stay in memory across blocks), no vectorization (`core::arch` SIMD runs lane
-by lane), no inlining across crates.
+gap comes from what the backend does not do yet: `core::arch` SIMD runs lane
+by lane, the references of Rust do not tell the optimizer that they do not
+overlap, and nothing is inlined across crates that rustc does not inline
+itself. The loops over integers and floats become vectors at -O2, unless
+`-C no-vectorize-loops` says no.
 
 Measured again on a shared machine of 4 cores, before and after division by
 a constant through a multiplication, `lea`, immediates stored straight into
