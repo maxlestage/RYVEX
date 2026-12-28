@@ -4718,3 +4718,110 @@ fn a_switch_on_what_a_table_holds_reads_the_index() {
         assert!(after.to_string().contains("switch v14"), "{after}");
     }
 }
+
+// --- inline, the functions of cycles of calls ---
+
+/// The release of a reference is inlined where it is called, even if the
+/// function that frees the object releases others: that one is large, and
+/// stays. Two small functions that call each other stay too.
+#[test]
+fn inline_takes_the_small_functions_of_a_cycle_that_has_a_large_one() {
+    let mut text = String::from(
+        "data mut @freed align 8 = zeroes 8
+fn @release(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = load v0
+  v2:i64 = iconst 1
+  v3:i64 = sub v1, v2
+  store v3, v0
+  br v3, b2, b1
+b1:
+  call @free(v0)
+  jump b2
+b2:
+  ret
+}
+fn @free(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:ptr = addr @freed
+  v2:i64 = load v1
+",
+    );
+    for k in 0..40 {
+        let last = if k == 0 { 2 } else { 99 + k };
+        text += &format!("  v{}:i64 = mul v{last}, v{last}\n", 100 + k);
+    }
+    text += "  v3:i64 = iconst 3
+  v4:i64 = mul v2, v3
+  v5:i64 = iconst 1
+  v6:i64 = xor v139, v5
+  v7:i64 = or v6, v4
+  store v7, v1
+  v8:ptr = load v0+8
+  br v8, b1, b2
+b1:
+  call @release(v8)
+  jump b2
+b2:
+  ret
+}
+fn @even(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  br v0, b1, b2
+b1:
+  v2:i64 = sub v0, v1
+  v3:i64 = call @odd(v2)
+  ret v3
+b2:
+  ret v1
+}
+fn @odd(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  br v0, b1, b2
+b1:
+  v2:i64 = sub v0, v1
+  v3:i64 = call @even(v2)
+  ret v3
+b2:
+  ret v0
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:ptr = slot 16, 8
+  v2:ptr = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 2
+  store v4, v0
+  store v2, v0+8
+  store v3, v1
+  store v0, v1+8
+  call @release(v0)
+  call @release(v1)
+  v5:ptr = addr @freed
+  v6:i64 = load v5
+  v7:i64 = iconst 7
+  v8:i64 = call @even(v7)
+  v9:i64 = add v6, v8
+  ret v9
+}
+";
+    let before = parse::module(&text).unwrap();
+    let mut m = before.clone();
+    assert!(inline::run(&mut m));
+    check_same(&before, &m);
+    let calls = |f: &Function, name: &str| count(f, |i| matches!(i, Inst::Call(n, ..) if n == name));
+    for f in &m.functions {
+        assert_eq!(calls(f, "release"), 0, "{f}");
+    }
+    assert_eq!(calls(main_of(&m), "free"), 2, "{m}");
+    assert_eq!(calls(m.function("even").unwrap(), "odd"), 1, "{m}");
+    assert_eq!(calls(m.function("odd").unwrap(), "even"), 1, "{m}");
+    assert_eq!(calls(main_of(&m), "even"), 1, "{m}");
+}

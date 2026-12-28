@@ -11,8 +11,10 @@
 //! whatever its size. A function that another module may replace
 //! ([`Linkage::Weak`]) is never inlined: another one may run in its place.
 //! Functions that can reach themselves through direct
-//! calls are never inlined, so the process ends; nor are those that call
-//! `setjmp` or compute their floats as written, in which nothing is inlined
+//! calls are inlined only when they are tiny and no cycle of calls has
+//! none but such ones ([`opens`]: the release of a reference, whose last
+//! one frees an object, whose members are released), so the process ends;
+//! nor are those that call `setjmp` or compute their floats as written, in which nothing is inlined
 //! either (see [`crate::left_alone`]). Callers are visited callees
 //! first, so that small functions are already inlined into the functions that
 //! are inlined in turn.
@@ -155,6 +157,8 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
     // as functions grow (reading it again at each call site of each search
     // would be quadratic in a caller of many calls).
     let mut facts: Vec<Facts> = m.functions.iter().map(Facts::of).collect();
+    let opens = opens(&callees, &cyclic, &facts);
+    let closed: Vec<bool> = (0..n).map(|j| recursive[j] && (alone[j] || !opens[j])).collect();
 
     // What [`small_with`] said of a callee and constants: a callee does not
     // change any more once its callers are looked at.
@@ -170,8 +174,14 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
         let (mut always, mut others) = (0, 0);
         while always < ALWAYS_PER_CALLER {
             let always_only = always_only || others >= MAX_PER_CALLER;
-            let graph =
-                Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only, left: &left };
+            let graph = Graph {
+                recursive: &recursive,
+                closed: &closed,
+                calls: &calls,
+                address_taken: &address_taken,
+                always_only,
+                left: &left,
+            };
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
                 break;
             };
@@ -273,6 +283,19 @@ fn cost(f: &Function) -> usize {
     };
     let cost = f.blocks.iter().map(block).sum();
     if cost <= CHEAP && loops_back(f) { usize::MAX } else { cost }
+}
+
+/// The functions of the cycles of calls that may be inlined all the same:
+/// those that take about what their call does ([`TINY`]), when they make no
+/// cycle by themselves. Each cycle then has a function that stays one.
+fn opens(callees: &[Vec<usize>], cyclic: &[bool], facts: &[Facts]) -> Vec<bool> {
+    let small: Vec<bool> = cyclic.iter().zip(facts).map(|(&c, f)| c && f.cost <= TINY).collect();
+    let among: Vec<Vec<usize>> = callees
+        .iter()
+        .zip(&small)
+        .map(|(to, &s)| if s { to.iter().copied().filter(|&j| small[j]).collect() } else { vec![] })
+        .collect();
+    small.iter().zip(on_cycles(&among)).map(|(&s, c)| s && !c).collect()
 }
 
 /// The functions that can reach themselves by one call or more: those of a
@@ -456,10 +479,11 @@ fn slot_bytes(f: &Function) -> u32 {
 /// block is in a loop, told only when the callee has slots: it is `false`
 /// otherwise, which [`inline_call`] does not read then).
 /// What the search for call sites reads of the calls of the module: the
-/// functions that are recursive, how often each is called, whose address
+/// functions that are recursive, those of them never inlined ([`opens`]), how often each is called, whose address
 /// is taken, and whether only those marked `alwaysinline` are inlined.
 struct Graph<'a> {
     recursive: &'a [bool],
+    closed: &'a [bool],
     calls: &'a [usize],
     address_taken: &'a [bool],
     always_only: bool,
@@ -493,7 +517,7 @@ fn find_site(
     graph: &Graph,
     facts: &[Facts],
 ) -> Option<(Block, usize, usize, bool)> {
-    let Graph { recursive, calls, address_taken, always_only, left } = *graph;
+    let Graph { recursive, closed, calls, address_taken, always_only, left } = *graph;
     let f = &m.functions[i];
     let size = facts[i].size;
     if size >= ALWAYS_CALLER_LIMIT {
@@ -506,7 +530,7 @@ fn find_site(
         let &j = index.get(name)?;
         let g = &m.functions[j];
         if j == i
-            || recursive[j]
+            || closed[j]
             || g.blocks.is_empty()
             || !g.linkage.is_final()
             || g.inline == Inline::Never
