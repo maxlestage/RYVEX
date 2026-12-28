@@ -5,7 +5,8 @@
 #[path = "../../ryvex-opt/tests/common/mod.rs"]
 mod common;
 
-use ryvex_ir::{Module, interp};
+use ryvex_codegen::wasm::{Interface, scoped};
+use ryvex_ir::{Inst, Module, Type, interp};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -52,8 +53,41 @@ impl Drop for TempDir {
     }
 }
 
-/// Runs a module in Node.js: its stdout, and what `main` returned.
+/// Runs a module in Node.js: its stdout, and what `main` returned, which are
+/// the same when it is compiled for the C convention, whose bodies are
+/// written again with few locals.
 fn run_wasm(node: &PathBuf, dir: &TempDir, m: &Module) -> Result<(Vec<u8>, i64), String> {
+    let own = run_as(node, dir, m, false)?;
+    let of_c = run_as(node, dir, &with_zeros(m), true)?;
+    if own != of_c {
+        return Err(format!("for the C convention: {of_c:?}, and {own:?}"));
+    }
+    Ok(own)
+}
+
+/// The module with zeros written in each slot it makes, which those of the C
+/// convention do not start with.
+fn with_zeros(m: &Module) -> Module {
+    let mut m = m.clone();
+    for f in &mut m.functions {
+        for b in 0..f.blocks.len() {
+            let mut insts = vec![];
+            for v in std::mem::take(&mut f.blocks[b].insts) {
+                insts.push(v);
+                if let Inst::Slot { size, .. } = *f.inst(v) {
+                    let zero = f.add_inst(Inst::Iconst(0), Some(Type::I8));
+                    insts.push(zero);
+                    insts.extend((0..size as i32).map(|at| f.add_inst(Inst::Store(zero, v, at), None)));
+                }
+            }
+            f.blocks[b].insts = insts;
+        }
+    }
+    m
+}
+
+fn run_as(node: &PathBuf, dir: &TempDir, m: &Module, c: bool) -> Result<(Vec<u8>, i64), String> {
+    let _c = scoped(Interface { c, ..Interface::default() });
     let wasm = ryvex_wasm::compile_module(m).map_err(|e| e.to_string())?;
     let file = dir.0.join("program.wasm");
     std::fs::write(&file, wasm).unwrap();

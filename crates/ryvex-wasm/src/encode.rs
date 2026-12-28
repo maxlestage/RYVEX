@@ -152,6 +152,7 @@ pub mod op {
     pub const F32_CONST: u8 = 0x43;
     pub const F64_CONST: u8 = 0x44;
 
+    pub const I32_EQZ: u8 = 0x45;
     /// `i32.eq`; the other comparisons follow it: ne, lt_s, lt_u, gt_s,
     /// gt_u, le_s, le_u, ge_s, ge_u.
     pub const I32_EQ: u8 = 0x46;
@@ -176,12 +177,14 @@ pub mod op {
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_SUB: u8 = 0x6b;
     pub const I32_AND: u8 = 0x71;
+    pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
     /// `i64.add`, in the same order as for i32.
     pub const I64_ADD: u8 = 0x7c;
     pub const I64_SUB: u8 = 0x7d;
     pub const I64_XOR: u8 = 0x85;
     pub const I32_SHR_S: u8 = 0x75;
+    pub const I32_SHR_U: u8 = 0x76;
 
     pub const I32_CLZ: u8 = 0x67;
     pub const I32_CTZ: u8 = 0x68;

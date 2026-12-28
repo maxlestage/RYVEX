@@ -4,7 +4,8 @@
 //! Every value of the IR lives in a local of its own (parameters in the
 //! parameter locals); each instruction reads its operands with `local.get` and
 //! writes its result with `local.set`. Phis are written on the edges that reach
-//! their block, as parallel copies through the operand stack.
+//! their block, as parallel copies through the operand stack. A body of the C
+//! convention is then written again with few locals ([`crate::tidy`]).
 //!
 //! The control flow of the IR is an arbitrary graph, which WebAssembly cannot
 //! express: it only has nested `block`, `loop` and `if` constructs, and
@@ -26,7 +27,8 @@
 //! `block` of its target. An irreducible graph (a cycle with several entries)
 //! has no such nesting: it is run by a dispatch loop instead, a `loop` around
 //! one `block` per basic block and a `br_table` on a local that holds the
-//! number of the next block to run.
+//! number of the next block to run. In a body of the C convention, such a
+//! cycle gets a single entry first ([`crate::entries`]).
 //!
 //! The body does not depend on the rest of the module but through the
 //! signatures of the functions it calls: what it reads of the module (the
@@ -37,6 +39,7 @@
 //! to the next ([`ryvex_codegen::reuse`]) whatever else changed.
 
 use crate::encode::{FuncType, ValType, op, sleb, uleb};
+use crate::tidy::{Body, tidy};
 use crate::{Ctx, SP_GLOBAL, VOID_TABLE, valtype};
 use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::analysis::{Cfg, DomTree};
@@ -97,6 +100,9 @@ struct Frame {
     fp: u32,
     size: u32,
     align: u32,
+    /// The function calls nothing: nobody looks at the stack pointer, which
+    /// stays what it is.
+    leaf: bool,
 }
 
 struct Emitter<'a, 'm> {
@@ -130,6 +136,9 @@ struct Emitter<'a, 'm> {
     scratch: HashMap<ValType, u32>,
     /// The references to the module, at their offsets in `code`.
     relocs: Vec<CodeReloc>,
+    /// The operands and the results of each call, by the offset of its
+    /// opcode.
+    calls: HashMap<u32, (u32, u32)>,
 }
 
 /// The wasm results of a function of the IR: its result, then the others.
@@ -250,15 +259,18 @@ fn narrow(t: Type) -> bool {
 /// code section, without the size before it, and the references to the
 /// module it holds (written by [`crate::resolve`]). `defined` holds the
 /// functions of the module, by name.
-pub(crate) fn compile<'m>(
-    defined: &HashMap<&'m str, &'m Function>,
-    f: &'m Function,
-    form: Form,
-) -> Result<CompiledFunction> {
+pub(crate) fn compile(defined: &HashMap<&str, &Function>, f: &Function, form: Form) -> Result<CompiledFunction> {
+    ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
+    match form {
+        Form::Ir => body(defined, f, form),
+        _ => body(defined, &crate::entries::single(f), form),
+    }
+}
+
+fn body<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Function, form: Form) -> Result<CompiledFunction> {
     // The C convention says nothing of the bits above a narrow parameter,
     // and a function of the module may be called by its address.
     let exported = !f.linkage.is_local() || f.name == "main" || form != Form::Ir;
-    ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
     if f.stack_args().is_some() {
         return Err(Error(format!("@{}: stackargs: a function of WebAssembly receives no argument in memory", f.name)));
     }
@@ -304,6 +316,7 @@ pub(crate) fn compile<'m>(
         results_of: call_results(f),
         scratch: HashMap::new(),
         relocs: vec![],
+        calls: HashMap::new(),
     };
     e.assign_locals();
     e.prologue(exported);
@@ -315,6 +328,21 @@ pub(crate) fn compile<'m>(
     // The constructs never end by falling through; this tells the validator.
     e.op(op::UNREACHABLE);
     e.op(op::END);
+    if form != Form::Ir {
+        let types = f.params.iter().map(|&t| valtype(t)).chain(e.locals.iter().copied()).collect();
+        let body = Body {
+            types,
+            params: f.params.len(),
+            results: results(f).len(),
+            code: &e.code,
+            relocs: &e.relocs,
+            calls: &e.calls,
+            frame: e.frame.as_ref().map(|f| f.fp),
+        };
+        if let Some(tidied) = tidy(&body) {
+            (e.locals, e.code, e.relocs) = tidied;
+        }
+    }
 
     let mut out = vec![];
     let mut groups: Vec<(u32, ValType)> = vec![];
@@ -421,7 +449,11 @@ impl Emitter<'_, '_> {
         if !self.slot_offset.is_empty() || f.uses_dynamic_stack() {
             let saved = self.new_local(ValType::I32);
             let fp = self.new_local(ValType::I32);
-            self.frame = Some(Frame { saved, fp, size: frame_size.next_multiple_of(16), align: frame_align });
+            let calls = |v: &Value| matches!(f.inst(*v), Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..));
+            let leaf =
+                self.form != Form::Ir && !f.uses_dynamic_stack() && !f.blocks.iter().flat_map(|b| &b.insts).any(calls);
+            let size = frame_size.next_multiple_of(16);
+            self.frame = Some(Frame { saved, fp, size, align: frame_align, leaf });
         }
     }
 
@@ -438,7 +470,7 @@ impl Emitter<'_, '_> {
             }
         }
         let Some(frame) = &self.frame else { return };
-        let (saved, fp, size, align) = (frame.saved, frame.fp, frame.size, frame.align);
+        let (saved, fp, size, align, leaf) = (frame.saved, frame.fp, frame.size, frame.align, frame.leaf);
         self.stack_pointer(op::GLOBAL_GET);
         self.op(op::LOCAL_TEE);
         self.u(saved);
@@ -451,14 +483,14 @@ impl Emitter<'_, '_> {
         }
         self.op(op::LOCAL_TEE);
         self.u(fp);
-        self.lower_stack(fp);
+        self.lower_stack(fp, leaf);
     }
 
     /// Makes the address on the stack, which the local `at` holds too, the
     /// stack pointer. Below the stack, it overflowed: the program stops (in
     /// an object, what the linker puts below decides, as for the code of
-    /// clang).
-    fn lower_stack(&mut self, at: u32) {
+    /// clang). That of a `leaf` is only checked.
+    fn lower_stack(&mut self, at: u32, leaf: bool) {
         if self.form != Form::Object {
             self.op(op::I32_CONST);
             self.reloc(RelocKind::WasmStackBottom, "", 0);
@@ -466,7 +498,11 @@ impl Emitter<'_, '_> {
             self.trap_if();
             self.local_get(at);
         }
-        self.stack_pointer(op::GLOBAL_SET);
+        if leaf {
+            self.op(op::DROP);
+        } else {
+            self.stack_pointer(op::GLOBAL_SET);
+        }
     }
 
     /// `global.get` or `global.set` of the stack pointer.
@@ -660,11 +696,55 @@ impl Emitter<'_, '_> {
             })
             .filter_map(|(v, x)| x.filter(|&x| x != v).map(|x| (v, x)))
             .collect();
+        if self.form != Form::Ir {
+            return self.copies_in_turn(moves.iter().map(|&(d, s)| (self.local(d), self.local(s))).collect());
+        }
         for &(_, src) in &moves {
             self.get(src);
         }
         for &(dst, _) in moves.iter().rev() {
             self.set(dst);
+        }
+    }
+
+    /// The same copies, each a statement of its own: one whose target is read
+    /// by none of those left goes first, and a cycle goes through a new local.
+    fn copies_in_turn(&mut self, mut left: Vec<(u32, u32)>) {
+        left.retain(|(to, from)| to != from);
+        let mut reads: HashMap<u32, u32> = HashMap::new();
+        left.iter().for_each(|m| *reads.entry(m.1).or_default() += 1);
+        while !left.is_empty() {
+            let before = left.len();
+            let mut later = vec![];
+            for (to, from) in left {
+                if reads.get(&to).is_some_and(|&n| n > 0) {
+                    later.push((to, from));
+                    continue;
+                }
+                self.local_get(from);
+                self.local_set(to);
+                *reads.get_mut(&from).expect("a local that is read") -= 1;
+            }
+            left = later;
+            if left.len() == before {
+                // Only cycles are left: what the first target holds goes
+                // elsewhere.
+                let to = left[0].0;
+                let t = self.local_type(to);
+                let kept = self.new_local(t);
+                self.local_get(to);
+                self.local_set(kept);
+                left.iter_mut().filter(|m| m.1 == to).for_each(|m| m.1 = kept);
+                let n = reads.insert(to, 0).unwrap_or(0);
+                reads.insert(kept, n);
+            }
+        }
+    }
+
+    fn local_type(&self, l: u32) -> ValType {
+        match l.checked_sub(self.nparams) {
+            Some(i) => self.locals[i as usize],
+            None => valtype(self.f.params[l as usize]),
         }
     }
 
@@ -699,7 +779,7 @@ impl Emitter<'_, '_> {
         let f = self.f;
         match &f.block(b).term {
             Term::Ret(v) => {
-                if let Some(frame) = &self.frame {
+                if let Some(frame) = self.frame.as_ref().filter(|f| !f.leaf) {
                     let saved = frame.saved;
                     self.local_get(saved);
                     self.stack_pointer(op::GLOBAL_SET);
@@ -872,7 +952,7 @@ impl Emitter<'_, '_> {
                 self.op(op::LOCAL_TEE);
                 let l = self.local(v);
                 self.u(l);
-                self.lower_stack(l);
+                self.lower_stack(l, false);
                 return;
             }
             Inst::Iconst(x) => match valtype(t) {
@@ -1082,10 +1162,12 @@ impl Emitter<'_, '_> {
                 for &a in args {
                     self.get(a);
                 }
+                let at = self.code.len() as u32;
                 self.op(op::CALL);
                 self.reloc(RelocKind::WasmFunction, callee, 0);
                 if let Some(g) = self.defined.get(callee.as_str()) {
                     let (ret, extras) = (g.ret.is_some(), g.extra_rets.len() as u32);
+                    self.calls.insert(at, (args.len() as u32, u32::from(ret) + extras));
                     // The linker may take the definition of another object.
                     let host = self.form == Form::Object && !g.linkage.is_local();
                     self.take_results(v, ret, extras, host);
@@ -1093,6 +1175,7 @@ impl Emitter<'_, '_> {
                     // An import, whose signature is the one this call implies
                     // (every call of it implies the same: see `crate::scan`).
                     let extras = self.results_of.get(&v).and_then(|r| r.iter().map(|x| x.0).max()).unwrap_or(0);
+                    self.calls.insert(at, (args.len() as u32, u32::from(ty.is_some()) + extras));
                     self.take_results(v, ty.is_some(), extras, true);
                 }
                 return;
@@ -1114,6 +1197,7 @@ impl Emitter<'_, '_> {
                     self.get(a);
                 }
                 self.get(*p);
+                self.calls.insert(self.code.len() as u32, (args.len() as u32 + 1, u32::from(ty.is_some())));
                 self.op(op::CALL_INDIRECT);
                 self.reloc(RelocKind::WasmType, &type_name(&sig), 0);
                 self.op(if ty.is_some() || self.form != Form::Ir { 0 } else { VOID_TABLE as u8 });
@@ -1131,11 +1215,13 @@ impl Emitter<'_, '_> {
                 for &a in args {
                     self.get(a);
                 }
+                self.calls.insert(self.code.len() as u32, (args.len() as u32, 1));
                 self.op(op::CALL);
                 self.reloc(RelocKind::WasmImport, "write", 0);
             }
             Inst::Sys(SysOp::Exit, args) => {
                 self.get(args[0]);
+                self.calls.insert(self.code.len() as u32, (1, 0));
                 self.op(op::CALL);
                 self.reloc(RelocKind::WasmImport, "exit", 0);
                 self.op(op::UNREACHABLE);
@@ -1219,9 +1305,10 @@ impl Emitter<'_, '_> {
             _ => unreachable!("float operation"),
         };
         let signed = matches!(o, BinOp::SDiv | BinOp::SRem | BinOp::AShr);
-        if matches!(o, BinOp::SDiv | BinOp::SRem) && (o == BinOp::SRem || narrow(t)) {
+        if matches!(o, BinOp::SDiv | BinOp::SRem) && (o == BinOp::SRem || narrow(t)) && self.form == Form::Ir {
             // MIN / -1 overflows: wasm traps on it only for a full-width
-            // division, and the remainder gives 0. The IR traps in every case.
+            // division, and the remainder gives 0. The IR traps in every case
+            // (LLVM IR does not say what it does).
             self.overflow_check(t, a, b);
         }
         self.get(a);

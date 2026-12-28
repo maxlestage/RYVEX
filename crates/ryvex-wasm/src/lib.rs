@@ -66,8 +66,10 @@
 //! a module as an object file, for a linker.
 
 pub mod encode;
+mod entries;
 mod func;
 mod object;
+mod tidy;
 
 pub use object::compile_object;
 
