@@ -436,7 +436,12 @@ fn rust() {
     run(dir, "rustc -g --emit=llvm-ir weigh.rs -o weigh.ll");
     ryvex(dir, "ir build weigh.ll -g -O0 --object -o weigh.o");
     verify(&dir.join("weigh.o"));
-    run(dir, &format!("cc -pie weigh.o -o weigh {lib}/{std} -Wl,-rpath,{lib}"));
+    // `main` reads a section named `.debug_gdb_scripts`: it is loaded,
+    // wherever the program is.
+    for pie in ["-no-pie", "-pie"] {
+        run(dir, &format!("cc {pie} weigh.o -o weigh {lib}/{std} -Wl,-rpath,{lib}"));
+        run(dir, "./weigh");
+    }
     let commands = "break weigh.rs:6\nrun\nbt\ninfo locals\np *p\np n\nptype p\n";
     let Some(out) = gdb(&dir.join("weigh"), commands) else { return };
     for part in [

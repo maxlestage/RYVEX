@@ -70,6 +70,21 @@ fn is_debug_strings(d: &ryvex_ir::Data) -> bool {
         }
 }
 
+/// The sections of the debugging information RYVEX writes, which are not
+/// loaded with the program. Another whose name starts as theirs is one of
+/// the program, and is loaded: rustc puts the names of the scripts of gdb
+/// in `.debug_gdb_scripts`, and has `main` read them, so that they are kept.
+const DEBUG_SECTIONS: [&str; 8] = [
+    ".debug_abbrev",
+    ".debug_frame",
+    ".debug_info",
+    ".debug_line",
+    ".debug_line_str",
+    ".debug_loclists",
+    ".debug_rnglists",
+    ".debug_str",
+];
+
 const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const STT_SECTION: u8 = 3;
@@ -1655,8 +1670,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let strings: Vec<&str> =
         obj.data.iter().filter(|d| is_debug_strings(d)).filter_map(|d| d.section.as_deref()).collect();
     for s in named {
-        // The debugging information is not loaded with the program.
-        let flags = if s.name.starts_with(".debug_") { 0 } else { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } };
+        let loaded = !DEBUG_SECTIONS.contains(&s.name.as_str());
+        let flags = if loaded { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } } else { 0 };
         let flags = flags | if s.code { SHF_EXECINSTR } else { 0 } | if s.group.is_some() { SHF_GROUP } else { 0 };
         let flags = flags | if s.retain { SHF_GNU_RETAIN } else { 0 };
         if s.zeros > 0 {
@@ -2806,8 +2821,8 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// A section of an object: (type, size, offset in the file).
-    fn section(obj: &[u8], wanted: &str) -> (u32, u64, u64) {
+    /// The place of the header of a section in an object.
+    fn section_header(obj: &[u8], wanted: &str) -> usize {
         let u16_at = |o: usize| u16::from_le_bytes(obj[o..o + 2].try_into().unwrap()) as usize;
         let u32_at = |o: usize| u32::from_le_bytes(obj[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(obj[o..o + 8].try_into().unwrap());
@@ -2817,7 +2832,19 @@ mod tests {
         let i = (0..shnum)
             .find(|&i| obj[names + u32_at(header(i)) as usize..].starts_with(format!("{wanted}\0").as_bytes()))
             .unwrap();
-        (u32_at(header(i) + 4), u64_at(header(i) + 32), u64_at(header(i) + 24))
+        header(i)
+    }
+
+    /// A section of an object: (type, size, offset in the file).
+    fn section(obj: &[u8], wanted: &str) -> (u32, u64, u64) {
+        let h = section_header(obj, wanted);
+        let u64_at = |o: usize| u64::from_le_bytes(obj[o..o + 8].try_into().unwrap());
+        (u32::from_le_bytes(obj[h + 4..h + 8].try_into().unwrap()), u64_at(h + 32), u64_at(h + 24))
+    }
+
+    fn section_flags(obj: &[u8], wanted: &str) -> u64 {
+        let h = section_header(obj, wanted);
+        u64::from_le_bytes(obj[h + 8..h + 16].try_into().unwrap())
     }
 
     fn data(name: &str, writable: bool, bytes: &[u8], zeros: u64, relocs: Vec<ryvex_ir::Reloc>) -> Data {
@@ -2971,6 +2998,24 @@ mod tests {
         let got = relocs_of(&bytes, ".relaswift5_types");
         let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
         assert_eq!(got, [(0, 2, "plain"), (4, 2, "first")]);
+    }
+
+    /// The debugging information is not loaded; a section of the program
+    /// named as if it were some is.
+    #[test]
+    fn the_debugging_information_is_not_loaded() {
+        let named = |section: &str| Data { section: Some(section.into()), ..data(section, false, b"abcd", 0, vec![]) };
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: vec![],
+            data: [".debug_info", ".debug_frame", ".debug_gdb_scripts", ".debugger"].map(named).to_vec(),
+            symbols: Default::default(),
+        };
+        let bytes = write_object(&obj).unwrap();
+        let loaded = |name: &str| section_flags(&bytes, name) & SHF_ALLOC != 0;
+        assert!(!loaded(".debug_info") && !loaded(".debug_frame"));
+        assert!(loaded(".debug_gdb_scripts") && loaded(".debugger"));
     }
 
     /// The sections of constructors and destructors, named as clang names

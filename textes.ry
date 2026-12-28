@@ -377,6 +377,7 @@ en = {
       "ryvex ir build -g: lines, values and call frames for the Linux executables of the 13 ELF targets."
       "ryvex cc -g: the variables of C in their blocks, their types and the inlined calls; with the optimizer, location lists."
       "gdb shows what it shows for the same program built by clang -g."
+      "ryvex c++ -g and ryvex swiftc -g: the lines, the variables, the classes and the inlined calls of C++ and Swift, and those of any LLVM IR."
     ] x: [
       "Steps and backtraces on LoongArch64, MIPS64 and SPARC64."
       "The values of optimized code the backend does not keep, and those at the entry of a call."
@@ -853,6 +854,7 @@ fr = {
       "ryvex ir build -g : lignes, valeurs et cadres d'appel pour les exécutables Linux des 13 cibles ELF."
       "ryvex cc -g : les variables du C dans leurs blocs, leurs types et les appels inlinés ; avec l'optimiseur, des listes de localisations."
       "gdb montre ce qu'il montre pour le même programme compilé par clang -g."
+      "ryvex c++ -g et ryvex swiftc -g : les lignes, les variables, les classes et les appels inlinés du C++ et de Swift, et ceux de tout IR LLVM."
     ] x: [
       "Les pas et les backtraces sur LoongArch64, MIPS64 et SPARC64."
       "Les valeurs du code optimisé que le backend ne garde pas, et celles à l'entrée d'un appel."
@@ -1329,6 +1331,7 @@ es = {
       "ryvex ir build -g: líneas, valores y marcos de llamada para los ejecutables Linux de los 13 destinos ELF."
       "ryvex cc -g: las variables de C en sus bloques, sus tipos y las llamadas integradas; con el optimizador, listas de ubicaciones."
       "gdb muestra lo que muestra para el mismo programa compilado por clang -g."
+      "ryvex c++ -g y ryvex swiftc -g: las líneas, las variables, las clases y las llamadas integradas de C++ y Swift, y las de cualquier IR de LLVM."
     ] x: [
       "Los pasos y los backtraces en LoongArch64, MIPS64 y SPARC64."
       "Los valores del código optimizado que el backend no conserva, y los de la entrada de una llamada."
