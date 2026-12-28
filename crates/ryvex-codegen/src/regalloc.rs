@@ -3692,10 +3692,9 @@ mod tests {
         let mut c = code(insts, 7);
         let want = run(&c, &[0], true);
         let mut weighed = c.clone();
-        eprintln!("{:?}\n{weighed:?}", one_way(&OneScratch, &mut weighed, Way::Weight).1);
+        one_way(&OneScratch, &mut weighed, Way::Weight);
         assert_eq!(run(&weighed, &[0], false), want, "{weighed:?}");
-        let (_, cost) = one_way(&OneScratch, &mut c, Way::Scan);
-        eprintln!("{cost:?}\n{c:?}");
+        one_way(&OneScratch, &mut c, Way::Scan);
         assert_eq!(run(&c, &[0], false), want, "{c:?}");
         let at = c.blocks[0].insts.iter().position(|i| matches!(i, T::Op(..))).expect("kept");
         let T::Op(_, x, y) = c.blocks[0].insts[at] else { unreachable!() };
