@@ -245,7 +245,10 @@ Options of build:
                    with no effect for the other targets
   -g               DWARF lines, values and call frames on every Linux ELF target
                    (implies -O0; with -O1/-O2, approximate lines where the optimizer
-                   changed a function)
+                   changed a function). For LLVM IR, what its front-end wrote with -g:
+                   the lines and functions of the sources, the types, the variables
+                   and the inlined calls, in objects, executables and shared
+                   libraries
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE:
                    ephemeral (the default: nothing outlives the command), off, a
                    lifetime of 7d at most (ttl=2h, 30m) after the last use, or session
@@ -448,9 +451,15 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 
 /// Imports and verifies a module of LLVM IR for `target`: its layout and
 /// its calling conventions are those of the architecture and of the system.
-fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String> {
+/// `debug`: with its debugging information, for a build at the level given.
+fn read_llvm(path: &str, target: Target, debug: Option<ryvex_opt::Level>) -> Result<ryvex_llvm::Imported, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let imported = ryvex_llvm::import_for(&text, target).map_err(|e| format!("{path}: {e}"))?;
+    let imported = match debug {
+        Some(level) => ryvex_llvm::parse_debug(&text, level == ryvex_opt::Level::O0)
+            .and_then(|m| ryvex_llvm::translate_for(&m, target)),
+        None => ryvex_llvm::import_for(&text, target),
+    };
+    let imported = imported.map_err(|e| format!("{path}: {e}"))?;
     ryvex_ir::verify::module_jobs(&imported.module, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
     Ok(imported)
 }
@@ -473,7 +482,7 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
         return read_java(path, arch.byte_order());
     }
     if is_llvm(path) {
-        let mut m = read_llvm(path, target)?.without_assembly().map_err(|e| format!("{path}: {e}"))?;
+        let mut m = read_llvm(path, target, None)?.without_assembly().map_err(|e| format!("{path}: {e}"))?;
         ryvex_llvm::translate::structors_in_main(&mut m).map_err(|e| format!("{path}: {e}"))?;
         return Ok(m);
     }
@@ -835,7 +844,7 @@ fn build_by_ryvex(
 ) -> Result<ExitCode, String> {
     let level_given = args.iter().any(|a| matches!(a.as_str(), "-O0" | "-O1" | "-O2"));
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
-    let debug = args.iter().any(|a| a == "-g");
+    let mut debug = args.iter().any(|a| a == "-g");
     args.retain(|a| a != "-g");
     let explain = crate::incremental::take_explain(&mut args);
     let mut policy = crate::incremental::take_policy(&mut args)?;
@@ -847,7 +856,7 @@ fn build_by_ryvex(
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
     }
-    if debug && level != ryvex_opt::Level::O0 {
+    if debug && level != ryvex_opt::Level::O0 && !is_llvm(file) {
         eprintln!(
             "     ryvex: -g with -O1/-O2: the functions the optimizer changes get approximate lines (their calls) and \
              no values"
@@ -950,7 +959,7 @@ fn build_by_ryvex(
         if !is_llvm(file) && !file.ends_with(".ry-ir") {
             return Err(format!("{}: for files of the RYVEX IR and of LLVM IR, not for {file}", output.flag()));
         }
-        if debug {
+        if debug && !is_llvm(file) {
             return Err(format!("{}: -g is for executables of fixed address", output.flag()));
         }
         crate::linkopt::refuse(&link, &format!("{} is linked by the linker of the system", output.flag()))?;
@@ -999,10 +1008,20 @@ fn build_by_ryvex(
     // The assembly LLVM IR has out of its functions, as an object: its
     // mistakes are told before anything is compiled.
     let mut part = None;
+    // What the marks for a debugger in a module of LLVM IR mean.
+    let mut debug_info = None;
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
-        let mut imported = read_llvm(file, target)?;
+        let wanted = debug && crate::cdebug::supported(target);
+        let mut imported = read_llvm(file, target, wanted.then_some(level))?;
+        debug_info = imported.debug;
+        if debug && !wanted {
+            eprintln!("     ryvex: {}: -g writes no debugging information there: built without", target.name());
+        } else if debug && debug_info.is_none() {
+            eprintln!("     ryvex: {file} has no debugging information (its front-end writes it with -g)");
+        }
+        debug = false;
         variadic = imported.variadic;
         (hidden, protected) = (imported.hidden, imported.protected);
         part = crate::cc::assemble_module(&imported.assembly, target, file)?;
@@ -1059,7 +1078,7 @@ fn build_by_ryvex(
         explain,
     );
     if let Some(options) = distributed {
-        if debug {
+        if debug || debug_info.is_some() {
             eprintln!(
                 "     ryvex distributed: {}: compiled here with -g (the map of the code is made as it is compiled)",
                 target.name()
@@ -1137,7 +1156,10 @@ fn build_by_ryvex(
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }.to_string()
         } else {
             let compile = || {
-                let bytes = crate::targets::compile_for(&m, target, true).map_err(|e| e.0)?;
+                let bytes = match &debug_info {
+                    Some(info) => crate::irdebug::object(&m, info, target, level != ryvex_opt::Level::O0)?,
+                    None => crate::targets::compile_for(&m, target, true).map_err(|e| e.0)?,
+                };
                 crate::cc::joined(part.take(), bytes, file)
             };
             incremental.run(|| link_object(&Runtime::of(&m), target, output, &out, "--object", &[], compile))?;
@@ -1196,6 +1218,9 @@ fn build_by_ryvex(
             }
             None => with_lines()?,
         }
+    } else if let Some(info) = &debug_info {
+        let bytes = incremental.run(|| crate::irdebug::object(&m, info, target, level != ryvex_opt::Level::O0))?;
+        crate::cc::joined(part.take(), bytes, file)?
     } else if is_llvm(file) && !linux {
         // What the module calls with variable arguments is in the keys of
         // the code of its functions.
@@ -1231,7 +1256,7 @@ fn predict(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         read_wasm(file, &wasm_program_options(false, target.arch, target.os))?
     } else if is_llvm(file) {
         // As `ryvex ir build` reads it.
-        read_llvm(file, target)?.module
+        read_llvm(file, target, None)?.module
     } else {
         read_for(file, target)?
     };

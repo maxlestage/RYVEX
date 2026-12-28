@@ -172,8 +172,10 @@
 //! elements (leaves), which `extractvalue`, `insertvalue`, `extractelement`...
 //! pick and replace; in memory they have the layout of the target.
 
+pub mod debug;
 pub mod layout;
 pub mod llvm;
+pub mod metadata;
 pub mod translate;
 
 mod abi;
@@ -237,6 +239,15 @@ pub fn parse(text: &str) -> Result<llvm::Module, Error> {
     Ok(m)
 }
 
+/// Parses the text of a module of LLVM IR with its debugging information,
+/// for the marks of [`debug`]. `exact`: the optimizer of RYVEX does not
+/// change the module after, and every instruction has a mark of its place.
+pub fn parse_debug(text: &str, exact: bool) -> Result<llvm::Module, Error> {
+    let mut m = parser::parse_debug(text, exact)?;
+    module_asm::apply(&mut m);
+    Ok(m)
+}
+
 /// A module imported for a target, and what its code generation must be
 /// told that the IR does not say.
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +288,9 @@ pub struct Imported {
     /// when there is none, or when it only says something of symbols, which
     /// `module` then says.
     pub assembly: String,
+    /// What the marks for a debugger in the functions of the module mean,
+    /// for a module read with its debugging information ([`parse_debug`]).
+    pub debug: Option<debug::DebugInfo>,
 }
 
 impl Imported {
@@ -340,6 +354,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         model: model(module),
         frame_pointer: frame_pointer(module),
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
+        debug: t.debug,
     })
 }
 

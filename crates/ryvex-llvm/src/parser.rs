@@ -7,18 +7,40 @@
 //! Instructions are one per line (except `switch`), so what follows the
 //! operands on the line (`, align 4`, `, !dbg !12`, `#3`) is skipped as
 //! well.
+//!
+//! Where the debugging information is asked for ([`parse_debug`]), the
+//! tokens are kept with the places of what it needs ([`crate::metadata`]),
+//! and a debug record is a call of the intrinsic it replaced
+//! (`llvm.dbg.value`), which older versions of LLVM write: the rest of the
+//! importer has one form to pass over.
 
 use crate::Error;
 use crate::lexer::{Tok, Token, lex};
 use crate::llvm::*;
+use crate::metadata::{Metadata, Record};
 use std::collections::HashMap;
 
 pub fn parse(text: &str) -> Result<Module, Error> {
+    parse_with(text, None)
+}
+
+/// As [`parse`], with the debugging information of the module
+/// ([`Module::debug`]) when it has some ([`Metadata::exact`]).
+pub fn parse_debug(text: &str, exact: bool) -> Result<Module, Error> {
+    parse_with(text, Some(Metadata::new(exact)))
+}
+
+fn parse_with(text: &str, debug: Option<Metadata>) -> Result<Module, Error> {
     let toks = lex(text)?;
-    let mut p = Parser { toks, pos: 0, module: Module::default(), pairs: HashMap::new(), flags: vec![], nesting: 0 };
+    let (pairs, flags) = (HashMap::new(), vec![]);
+    let mut p = Parser { toks, pos: 0, module: Module::default(), pairs, flags, nesting: 0, debug };
     p.module()?;
     let flags = p.flags.iter().filter_map(|n| p.pairs.get(n).cloned()).collect();
     p.module.flags = flags;
+    if let Some(mut debug) = p.debug.filter(|d| !d.units.is_empty()) {
+        debug.toks = p.toks;
+        p.module.debug = Some(std::sync::Arc::new(debug));
+    }
     Ok(p.module)
 }
 
@@ -34,6 +56,8 @@ struct Parser {
     flags: Vec<String>,
     /// How many types and constants it is in ([`MAX_NESTING`]).
     nesting: u32,
+    /// The places of the debugging information, where it is asked for.
+    debug: Option<Metadata>,
 }
 
 /// The words that start a constant (and so end a list of attributes).
@@ -819,6 +843,7 @@ impl Parser {
                 self.module.aliases.push(Alias { name, linkage, ty, aliasee, hidden, protected, dso_local, line });
             }
             _ => {
+                self.attachments(line, &name);
                 let ty = self.ty()?;
                 let init = if explicit_external { None } else { Some(self.constant(&ty)?) };
                 let mut align = None;
@@ -862,6 +887,17 @@ impl Parser {
         Ok(())
     }
 
+    /// Keeps the places of the `!dbg !N` of a variable, on what is left of
+    /// its line.
+    fn attachments(&mut self, line: u32, name: &str) {
+        let Some(debug) = &mut self.debug else { return };
+        for (i, w) in self.toks[self.pos..].windows(2).enumerate().take_while(|(_, w)| w[1].line == line) {
+            if matches!((&w[0].tok, &w[1].tok), (Tok::Meta(k), Tok::Meta(_)) if k == "dbg") {
+                debug.globals.entry(name.to_string()).or_default().push((self.pos + i + 1) as u32);
+            }
+        }
+    }
+
     /// `attributes #N = { ... }`: the attributes `"key"="value"` of the
     /// group, and its words.
     fn attribute_group(&mut self) -> Result<(), Error> {
@@ -898,6 +934,9 @@ impl Parser {
         let line = self.line();
         // Only a tuple, `!{...}`, can be: the others are passed over.
         let at = if matches!(self.peek_at(2), Some(Tok::Ident(d)) if d == "distinct") { 3 } else { 2 };
+        if let Some(debug) = &mut self.debug {
+            debug.define(&name, &self.toks, self.pos + at);
+        }
         let tuple = matches!(self.peek_at(1), Some(Tok::Punct('=')))
             && matches!(self.peek_at(at), Some(Tok::Meta(m)) if m.is_empty())
             && matches!(self.peek_at(at + 1), Some(Tok::Punct('{')));
@@ -1025,6 +1064,11 @@ impl Parser {
                 match self.peek() {
                     None => return self.err(format!("@{name}: no body")),
                     Some(Tok::Hash(n)) => attr_groups.push(n.clone()),
+                    Some(Tok::Meta(k)) if k == "dbg" && matches!(self.peek_at(1), Some(Tok::Meta(_))) => {
+                        if let Some(debug) = &mut self.debug {
+                            debug.functions.insert(name.clone(), self.pos as u32 + 1);
+                        }
+                    }
                     Some(Tok::Ident(w)) => {
                         if let ("section", Some(Tok::Str(s))) = (w.as_str(), self.peek_at(1)) {
                             section = Some(String::from_utf8_lossy(s).into_owned());
@@ -1090,6 +1134,9 @@ impl Parser {
         let mut blocks = vec![];
         let mut name = Some(entry);
         let mut insts = vec![];
+        // The debug records before an instruction that starts its block (a
+        // phi, a landing pad): they go after it.
+        let mut records: Vec<Inst> = vec![];
         loop {
             match self.peek().cloned() {
                 None => return self.err("unexpected end of file in a function"),
@@ -1105,9 +1152,13 @@ impl Parser {
                     if name.is_some() && !insts.is_empty() {
                         return self.err(format!("the block before %{l} has no terminator"));
                     }
+                    records.clear();
                     name = Some(l);
                 }
-                Some(Tok::Hash(_)) => self.skip_line(),
+                Some(Tok::Hash(kind)) => match self.debug_record(&kind) {
+                    Some(record) => records.push(record),
+                    None => self.skip_line(),
+                },
                 Some(_) => {
                     let line = self.line();
                     let Some(block) = name.clone() else {
@@ -1124,6 +1175,10 @@ impl Parser {
                         Tok::Ident(w) => w,
                         t => return self.err(format!("expected an instruction, found {}", show(&t))),
                     };
+                    let first = matches!(op.as_str(), "phi" | "landingpad" | "cleanuppad" | "catchpad" | "catchswitch");
+                    if !first {
+                        insts.append(&mut records);
+                    }
                     if op == "callbr" {
                         let mut kind = self.call()?;
                         self.skip_to_label(&op)?;
@@ -1165,10 +1220,94 @@ impl Parser {
                     }
                     // Trailing metadata follows the last token, which for `switch` is on a later line.
                     let last = self.toks[self.pos - 1].line;
+                    self.location(line, last);
                     self.finish_line(last.max(line));
                 }
             }
         }
+    }
+
+    /// Keeps the place of the location (`!dbg !N`) of the instruction of
+    /// `line`, on what is left of its last line.
+    fn location(&mut self, line: u32, last: u32) {
+        let Some(debug) = &mut self.debug else { return };
+        for (i, w) in self.toks[self.pos..].windows(2).enumerate().take_while(|(_, w)| w[1].line == last) {
+            let at = (self.pos + i + 1) as u32;
+            match (&w[0].tok, &w[1].tok) {
+                (Tok::Meta(k), Tok::Meta(_)) if k == "dbg" => debug.locations.insert(line, at),
+                (Tok::Meta(k), Tok::Meta(_)) if k == "DIAssignID" => debug.assign_ids.insert(line, at),
+                _ => None,
+            };
+        }
+    }
+
+    /// A debug record (`#dbg_value(ptr %x, !12, !DIExpression(), !13)`), as
+    /// the call of the intrinsic it stands for; none where the debugging
+    /// information is not asked for, or for one that is not known.
+    fn debug_record(&mut self, kind: &str) -> Option<Inst> {
+        self.debug.as_ref()?;
+        let intrinsic = match kind {
+            "dbg_declare" => "llvm.dbg.declare",
+            "dbg_value" => "llvm.dbg.value",
+            "dbg_assign" => "llvm.dbg.assign",
+            _ => return None,
+        };
+        let line = self.line();
+        self.pos += 1;
+        self.record(intrinsic, line);
+        self.finish_line(line);
+        let callee = Operand::Const(Const::Global(intrinsic.to_string()));
+        let kind = InstKind::Call { ret: Ty::Void, ret_attrs: ParamAttrs::default(), sig: None, callee, args: vec![] };
+        Some(Inst { name: None, kind, line })
+    }
+
+    /// Keeps what the record of `line` says, its arguments from the `(` at
+    /// the current token on: a value, a variable, an expression. One that is
+    /// not understood is left out. The parser may be anywhere on the line
+    /// after it.
+    fn record(&mut self, kind: &str, line: u32) {
+        let end = self.toks[self.pos..].iter().take_while(|t| t.line == line).count() + self.pos;
+        // The start of each argument.
+        let mut starts = vec![self.pos + 1];
+        let mut depth = 0;
+        for (at, t) in self.toks.iter().enumerate().take(end).skip(self.pos) {
+            match t.tok {
+                Tok::Punct('(' | '[' | '{' | '<') => depth += 1,
+                Tok::Punct(')' | ']' | '}' | '>') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Punct(',') if depth == 1 => starts.push(at + 1),
+                _ => {}
+            }
+        }
+        let intrinsic = matches!(self.toks.get(starts[0]).map(|t| &t.tok), Some(Tok::Ident(w)) if w == "metadata");
+        if intrinsic {
+            starts.iter_mut().for_each(|at| *at += 1);
+        }
+        let value = |p: &mut Self, at: Option<&usize>| {
+            p.pos = *at?;
+            if matches!(p.peek(), Some(Tok::Meta(_)) | None) {
+                return None;
+            }
+            p.typed().ok().filter(|_| p.pos <= end)
+        };
+        let assign = kind == "llvm.dbg.assign";
+        let first = value(self, starts.first());
+        let address = if assign { value(self, starts.get(4)) } else { None };
+        let place = |k: usize| starts.get(k).filter(|&&at| at < end).map(|&at| at as u32);
+        if let (Some(variable), Some(expression), Some(debug)) = (place(1), place(2), &mut self.debug) {
+            let location = if intrinsic { None } else { place(if assign { 6 } else { 3 }) };
+            if let Some(at) = location {
+                debug.locations.insert(line, at);
+            }
+            let assigned = assign.then(|| (place(3), address, place(5)));
+            let record = Record { declare: kind == "llvm.dbg.declare", value: first, variable, expression, assigned };
+            debug.records.insert(line, record);
+        }
+        self.pos = end;
     }
 
     /// Skips the attributes of the callee of `invoke` or `callbr`, up to the
@@ -1584,6 +1723,14 @@ impl Parser {
         } else {
             self.operand(&Ty::Ptr)?
         };
+        if self.debug.is_some()
+            && let Operand::Const(Const::Global(name)) = &callee
+            && matches!(name.as_str(), "llvm.dbg.declare" | "llvm.dbg.value" | "llvm.dbg.assign")
+        {
+            let (at, line, name) = (self.pos, self.line(), name.clone());
+            self.record(&name, line);
+            self.pos = at;
+        }
         self.expect_punct('(')?;
         let mut args = vec![];
         while !self.eat_punct(')') {

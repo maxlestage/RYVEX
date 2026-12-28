@@ -562,6 +562,9 @@ pub struct Module {
     /// The comdats, with how the linker chooses one of each: `any`,
     /// `largest`, `exactmatch`, `samesize` or `nodeduplicate`.
     pub comdats: std::collections::HashMap<String, String>,
+    /// The debugging information, where it was asked for
+    /// ([`crate::parse_debug`]) and the module has some.
+    pub debug: Option<std::sync::Arc<crate::metadata::Metadata>>,
 }
 
 impl Module {

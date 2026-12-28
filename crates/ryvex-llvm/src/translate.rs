@@ -224,6 +224,9 @@ pub struct ModCx<'m> {
     /// Whether the backend has [`ryvex_codegen::x86_insts`]: x86-64 and
     /// i686 with ELF objects.
     pub x86_insts: bool,
+    /// What the marks for a debugger mean ([`crate::debug`]), for a module
+    /// read with its debugging information.
+    pub debug: Option<std::cell::RefCell<crate::debug::DebugInfo>>,
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
@@ -590,6 +593,7 @@ pub struct Translated {
     /// The text of the functions that are assembly alone, which `module`
     /// only calls.
     pub naked: String,
+    pub debug: Option<crate::debug::DebugInfo>,
 }
 
 /// The system of a target, whatever version of FreeBSD it names: IR for
@@ -737,6 +741,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         native_tls: target.native_tls(),
         thread_locals,
         x86_insts: matches!(target.arch, Arch::X86_64 | Arch::I686) && target.os.elf(),
+        debug: m.debug.clone().map(|d| crate::debug::DebugInfo::new(d).into()),
     };
     let mut out = Module { aliases: names, ..Default::default() };
     // The symbols of `llvm.used`, which the linker keeps too, and of
@@ -960,7 +965,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         Os::Macos => macho_structors(&mut out, structors),
     }
     let naked = take_naked(m, &mut out, target)?;
-    Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect(), naked })
+    let variadic = cx.variadic.take().into_iter().collect();
+    Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()) })
 }
 
 /// Whether a part in assembly may be joined to the objects of a target.
@@ -1359,6 +1365,8 @@ pub(crate) struct Fx<'a, 'm> {
     mphis: Vec<PendingVectorPhi<'m>>,
     /// The vectors held in several of the IR, or in a part of one.
     pub pieces: crate::pieces::Pieces<'m>,
+    /// The marks for a debugger, for a function with debugging information.
+    pub debug: Option<crate::debug::Marks>,
 }
 
 /// The translation of a function, and the operands of its `freeze`s, for
@@ -1396,7 +1404,11 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         masks: Default::default(),
         mphis: vec![],
         pieces: Default::default(),
+        debug: None,
     };
+    if let Some(info) = &cx.debug {
+        fx.debug = crate::debug::Marks::new(&mut info.borrow_mut(), lf, &symbol(&lf.name));
+    }
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
     // same), `alwaysinline`.
@@ -1420,7 +1432,31 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         marked.retain(|v| !frozen.contains(v));
     }
     crate::contract::contract(&mut fx.f, &marked);
+    if let Some(marks) = fx.debug {
+        fx.f.inlined = marks.inlined;
+        crate::debug::settle(&mut fx.f);
+    }
     Ok((fx.f, fx.frozen))
+}
+
+/// The blocks one may go to.
+pub(crate) fn successors(b: &llvm::BasicBlock) -> Vec<&str> {
+    match &b.term {
+        llvm::Term::Br(t) => vec![t.as_str()],
+        llvm::Term::CondBr(_, t, e) => vec![t.as_str(), e.as_str()],
+        llvm::Term::Switch { default, cases, .. } => {
+            let mut v = vec![default.as_str()];
+            v.extend(cases.iter().map(|c| c.1.as_str()));
+            v
+        }
+        llvm::Term::Invoke(next, landing) => vec![next.as_str(), landing.as_str()],
+        llvm::Term::CallBr(next, labels) => {
+            let mut v = vec![next.as_str()];
+            v.extend(labels.iter().map(|l| l.as_str()));
+            v
+        }
+        _ => vec![],
+    }
 }
 
 pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
@@ -2034,28 +2070,10 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.swift_error = Some(Err(params[params.len() - 1]));
         }
         let index: HashMap<&str, usize> = lf.blocks.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        fn succs(b: &llvm::BasicBlock) -> Vec<&str> {
-            match &b.term {
-                llvm::Term::Br(t) => vec![t.as_str()],
-                llvm::Term::CondBr(_, t, e) => vec![t.as_str(), e.as_str()],
-                llvm::Term::Switch { default, cases, .. } => {
-                    let mut v = vec![default.as_str()];
-                    v.extend(cases.iter().map(|c| c.1.as_str()));
-                    v
-                }
-                llvm::Term::Invoke(next, landing) => vec![next.as_str(), landing.as_str()],
-                llvm::Term::CallBr(next, labels) => {
-                    let mut v = vec![next.as_str()];
-                    v.extend(labels.iter().map(|l| l.as_str()));
-                    v
-                }
-                _ => vec![],
-            }
-        }
         // Whether a block may run again: each of its `alloca`s is then a new
         // object at each turn.
         let repeats = |b: &llvm::BasicBlock| {
-            let (mut seen, mut stack) = (vec![false; lf.blocks.len()], succs(b));
+            let (mut seen, mut stack) = (vec![false; lf.blocks.len()], successors(b));
             while let Some(name) = stack.pop() {
                 if name == b.name {
                     return true;
@@ -2063,7 +2081,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if let Some(&j) = index.get(name)
                     && !std::mem::replace(&mut seen[j], true)
                 {
-                    stack.extend(succs(&lf.blocks[j]));
+                    stack.extend(successors(&lf.blocks[j]));
                 }
             }
             false
@@ -2095,7 +2113,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         let mut stack = vec![(0usize, 0usize)];
         seen[0] = true;
         while let Some((b, i)) = stack.pop() {
-            let s = succs(&lf.blocks[b]);
+            let s = successors(&lf.blocks[b]);
             if let Some(name) = s.get(i) {
                 stack.push((b, i + 1));
                 let Some(&j) = index.get(name) else {
@@ -2148,6 +2166,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             let block = &lf.blocks[b];
             self.cur = self.blocks[&block.name];
             self.repeated = repeated.contains(block.name.as_str());
+            if let Some(marks) = &mut self.debug {
+                marks.start(&block.name);
+            }
             let phis = landing_phis.get(block.name.as_str());
             let mut insts: Vec<&'m llvm::Inst> = block.insts.iter().collect();
             if let Some(phis) = phis {
@@ -2157,6 +2178,22 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             for (i, inst) in insts.iter().enumerate() {
                 *line = inst.line;
+                let made = self.f.blocks.len();
+                if self.debug.is_some() {
+                    if !crate::debug::starts_block(&inst.kind) {
+                        self.mark_ends();
+                    }
+                    if crate::debug::is_record(&inst.kind) {
+                        self.mark_record(inst.line);
+                        continue;
+                    }
+                    if matches!(inst.kind, InstKind::Store { .. }) {
+                        self.mark_early(inst.line);
+                    }
+                    if !matches!(inst.kind, InstKind::Phi { .. } | InstKind::LandingPad { .. }) {
+                        self.mark_place(inst.line, matches!(inst.kind, InstKind::Call { .. }));
+                    }
+                }
                 if let (llvm::Term::Invoke(_, landing), true) = (&block.term, i + 1 == insts.len()) {
                     for (phi, slots) in landing_phis.get(landing.as_str()).into_iter().flatten() {
                         let InstKind::Phi { ty, incoming } = &phi.kind else { unreachable!() };
@@ -2184,9 +2221,14 @@ impl<'a, 'm> Fx<'a, 'm> {
                         }
                     }
                 }
+                self.mark_blocks(made);
             }
             *line = block.line;
+            let made = self.f.blocks.len();
+            self.mark_ends();
+            self.mark_place(block.line, false);
             self.term(&block.term)?;
+            self.mark_blocks(made);
             self.ends.insert(block.name.clone(), self.cur);
         }
         // The phis, now that every value is known.
