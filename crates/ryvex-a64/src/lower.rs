@@ -34,6 +34,29 @@ struct Indexed {
     made: Vec<Value>,
 }
 
+/// A run of the low bits of a value shifted right by a constant (see
+/// [`Lower::field`]): `width` bits from the bit `lsb` of `value`, the
+/// others 0 (`ubfx`).
+#[derive(Clone)]
+struct Field {
+    value: Value,
+    lsb: u8,
+    width: u8,
+    made: Vec<Value>,
+}
+
+/// The second operand of an addition or of a subtraction that the
+/// instruction extends and shifts itself (see [`Lower::extended`]).
+#[derive(Clone)]
+struct Extended {
+    other: Value,
+    value: Value,
+    signed: bool,
+    from: u8,
+    shift: u8,
+    made: Vec<Value>,
+}
+
 pub struct Lowered {
     pub code: VCode<Inst>,
     /// (size, alignment) of the slots of the IR.
@@ -110,6 +133,13 @@ struct Lower<'a> {
     /// bits of their register: the register of the `i64` (see
     /// [`ryvex_codegen::bits::low_halves`]).
     low_halves: Vec<bool>,
+    /// The `i8` and the `i16` that may have anything in the bits above (see
+    /// [`ryvex_codegen::bits::low_parts`]).
+    low_parts: Vec<bool>,
+    /// The values computed as a run of bits of another one.
+    fields: std::collections::HashMap<Value, Field>,
+    /// The additions and subtractions whose second operand is extended.
+    extended: std::collections::HashMap<Value, Extended>,
     /// The condition whose flags the last comparison set, and what to test,
     /// while nothing emitted since changed them.
     flags_now: Option<(Value, Cond)>,
@@ -370,6 +400,9 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         addresses: std::collections::HashMap::new(),
         rotations: std::collections::HashMap::new(),
         low_halves: ryvex_codegen::bits::low_halves(f, true),
+        low_parts: ryvex_codegen::bits::low_parts(f),
+        fields: std::collections::HashMap::new(),
+        extended: std::collections::HashMap::new(),
         flags_now: None,
     };
     // The 8 bytes of a vector loaded and splat into both halves of a
@@ -567,14 +600,39 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 l.rotations.insert(v, (r.value, r.left));
             }
         }
-        // A shift that only an addition or a subtraction of the block reads
-        // is the shifted operand of that instruction.
+        // An extension that only an addition or a subtraction of the block
+        // reads, shifted or not, is made by that instruction.
         for &v in &data.insts {
             if !l.fused[v.index()]
-                && let Some((_, shl)) = l.shifted_operand(v)
-                && data.insts.contains(&shl)
+                && let Some(x) = l.extended(v)
+                && x.made.iter().all(|m| once_here(*m) && !l.fused[m.index()])
             {
-                l.fused[shl.index()] = true;
+                x.made.iter().for_each(|m| l.fused[m.index()] = true);
+                l.extended.insert(v, x);
+            }
+        }
+        // A run of bits of a value: `ubfx` for the shift and the mask.
+        for &v in &data.insts {
+            if !l.fused[v.index()]
+                && let Some(x) = l.field(v)
+                && x.made.iter().all(|m| once_here(*m) && !l.fused[m.index()])
+            {
+                x.made.iter().for_each(|m| l.fused[m.index()] = true);
+                l.fields.insert(v, x);
+            }
+        }
+        // A shift that only an operation of the block reads is the shifted
+        // operand of that instruction.
+        for &v in &data.insts {
+            if !l.fused[v.index()]
+                && !l.extended.contains_key(&v)
+                && !l.rotations.contains_key(&v)
+                && let Some((_, shift)) = l.shifted_operand(v)
+                && here.contains(&shift)
+                && !l.fused[shift.index()]
+                && !l.fields.contains_key(&shift)
+            {
+                l.fused[shift.index()] = true;
             }
         }
         // A negation of a float read once, by a multiplication-addition of
@@ -610,6 +668,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         // the block reads: `madd`, `msub`.
         for &v in &data.insts {
             if !l.fused[v.index()]
+                && !l.extended.contains_key(&v)
                 && let Some((_, mul, _)) = l.product_operand(v)
                 && here.contains(&mul)
                 && !l.fused[mul.index()]
@@ -671,6 +730,7 @@ impl Lower<'_> {
                 | Inst::AddImm { .. }
                 | Inst::Alu { .. }
                 | Inst::AluShift { .. }
+                | Inst::AluExt { .. }
                 | Inst::MAdd { .. }
                 | Inst::LogicImm { .. }
                 | Inst::Bfm { .. }
@@ -705,28 +765,140 @@ impl Lower<'_> {
         }
     }
 
-    /// For `v = add a, (shl x, k)` (or of the other order) or `v = sub a,
-    /// (shl x, k)` of 32 or 64 bits, with a constant `k` below the width and
-    /// the shift read only there: the other operand and the shift.
+    /// For an operation of 32 or 64 bits (`add`, `sub`, `and`, `or`, `xor`)
+    /// of a value and of one shifted by a constant `k` below the width, the
+    /// shift read only there (the second operand of `sub`): the other
+    /// operand and the shift. None when the other operand is an immediate
+    /// of the instruction without a shift.
     fn shifted_operand(&self, v: Value) -> Option<(Value, Value)> {
         let f = &self.p.func;
-        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) = *f.inst(v) else { return None };
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), a, b, _) = *f.inst(v) else {
+            return None;
+        };
         let t = f.ty(v)?;
         if !matches!(t, Type::I32 | Type::I64 | Type::Ptr) {
             return None;
         }
-        let is_shl = |x: Value| {
+        let shifted = |x: Value| {
             self.p.uses[x.index()] == 1
-                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k, _)
+                && matches!(f.inst(x), I::Bin(BinOp::Shl | BinOp::LShr | BinOp::AShr, _, k, _)
                     if matches!(f.inst(*k), I::Iconst(k) if (1..t.bits() as u64).contains(k)))
         };
-        if is_shl(b) {
-            Some((a, b))
-        } else if op == BinOp::Add && is_shl(a) {
-            Some((b, a))
+        let (other, shift) = if shifted(b) {
+            (a, b)
+        } else if op != BinOp::Sub && shifted(a) {
+            (b, a)
         } else {
-            None
+            return None;
+        };
+        let immediate = |k: u64| match op {
+            BinOp::Add => arith_imm(k) || neg_imm(k, t).is_some(),
+            BinOp::Sub => false,
+            _ => bitmask(k, wide(t)).is_some(),
+        };
+        (!self.constant(other).is_some_and(immediate)).then_some((other, shift))
+    }
+
+    /// For `v = add a, x` (or of the other order) or `v = sub a, x` of 32 or
+    /// 64 bits, `x` an extension of an integer of 8, 16 or 32 bits, or the
+    /// low bits of one kept by a mask, shifted left by 4 at most or not:
+    /// the operands of the instruction that extends it itself, and what it
+    /// makes. None for zeros above a register that has them.
+    fn extended(&self, v: Value) -> Option<Extended> {
+        let f = &self.p.func;
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b, _) = *f.inst(v) else { return None };
+        if !matches!(f.ty(v)?, Type::I32 | Type::I64) {
+            return None;
         }
+        let split = |x: Value| {
+            let (mut x, mut shift, mut made) = (x, 0, vec![]);
+            if let I::Bin(BinOp::Shl, y, k, _) = *f.inst(x)
+                && let Some(k @ 1..=4) = self.constant(k)
+            {
+                made.push(x);
+                (x, shift) = (y, k as u8);
+            }
+            made.push(x);
+            let (value, signed, from) = match *f.inst(x) {
+                I::Cast(CastOp::Sext, y) if self.loose(y) || !ryvex_codegen::bits::not_negative(f, y) => {
+                    (y, true, f.ty(y)?.bits())
+                }
+                I::Cast(CastOp::Zext, y)
+                    if let I::Cast(CastOp::Trunc, z) = *f.inst(y)
+                        && matches!(f.ty(y), Some(Type::I8 | Type::I16)) =>
+                {
+                    made.push(y);
+                    (z, false, f.ty(y)?.bits())
+                }
+                I::Bin(BinOp::And, y, k, _) => match self.constant(k) {
+                    Some(0xff) => (y, false, 8),
+                    Some(0xffff) => (y, false, 16),
+                    Some(0xffff_ffff) => (y, false, 32),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            // The bits of a shift are a field ([`Lower::field`]), as short.
+            let field = !signed && matches!(f.inst(value), I::Bin(BinOp::LShr, _, k, _) if self.constant(*k).is_some());
+            (!field).then_some((value, signed, from as u8, shift, made))
+        };
+        let once = |m: &Vec<Value>| m.iter().all(|x| self.p.uses[x.index()] == 1);
+        let (other, (value, signed, from, shift, made)) = match split(b).filter(|x| once(&x.4)) {
+            Some(x) => (a, x),
+            None if op == BinOp::Add => (b, split(a).filter(|x| once(&x.4))?),
+            None => return None,
+        };
+        let imm = self.constant(other).is_some();
+        (!imm).then_some(Extended { other, value, signed, from, shift, made })
+    }
+
+    /// For the low bits of a value shifted right by a constant (`and` with
+    /// a mask of ones from bit 0, a truncation), or of a truncation: the
+    /// bits of the value they are, and the instructions that make them in
+    /// more than one step, each read there alone.
+    fn field(&self, v: Value) -> Option<Field> {
+        let f = &self.p.func;
+        let t = f.ty(v).filter(|t| t.is_int())?;
+        let once = |x: Value| self.p.uses[x.index()] == 1;
+        let (mut x, width) = match *f.inst(v) {
+            I::Bin(BinOp::And, x, k, _) => {
+                let k = self.constant(k)? & t.mask();
+                if k & k.wrapping_add(1) != 0 || k == 0 {
+                    return None;
+                }
+                (x, k.count_ones())
+            }
+            I::Cast(CastOp::Trunc, x) => (x, t.bits()),
+            _ => return None,
+        };
+        let mut made = vec![];
+        if let I::Cast(CastOp::Trunc, y) = *f.inst(x)
+            && once(x)
+            && width <= f.ty(x)?.bits()
+        {
+            made.push(x);
+            x = y;
+        }
+        let mut lsb = 0;
+        if let I::Bin(op @ (BinOp::LShr | BinOp::AShr), y, k, _) = *f.inst(x)
+            && once(x)
+            && let Some(k) = self.constant(k)
+            && let Some(bits) = f.ty(x).map(|t| t.bits())
+            && k < bits as u64
+            && k as u32 + width <= bits
+            && (op == BinOp::LShr || !self.loose(y))
+        {
+            made.push(x);
+            x = y;
+            lsb = k as u8;
+        }
+        (!made.is_empty()).then_some(Field { value: x, lsb, width: width as u8, made })
+    }
+
+    /// Whether the register of a value may have anything above the bits of
+    /// its type.
+    fn loose(&self, v: Value) -> bool {
+        self.low_halves[v.index()] || self.low_parts[v.index()]
     }
 
     /// For an address `a = add base, x` of a `ptr` (or the `ptr` an `i64`
@@ -969,6 +1141,21 @@ impl Lower<'_> {
         }
     }
 
+    /// The same for the result `v`, unless its readers take only its bits
+    /// ([`Lower::loose`]).
+    fn clear(&mut self, v: Value, d: Reg, t: Type) {
+        if !self.loose(v) {
+            self.narrow(d, t)
+        }
+    }
+
+    /// `dst` = the bits `x` of a value.
+    fn bits_of(&mut self, dst: Reg, x: &Field) {
+        let wide = wide(self.ty(x.value));
+        let src = self.reg(x.value);
+        self.e(Inst::Bfm { signed: false, wide, dst, src, immr: x.lsb, imms: x.lsb + x.width - 1 })
+    }
+
     /// `dst` = `src` sign-extended from the width of `t`, in 32 bits.
     fn sext32(&mut self, dst: Reg, src: Reg, t: Type) {
         self.e(Inst::Bfm { signed: true, wide: false, dst, src, immr: 0, imms: t.bits() as u8 - 1 })
@@ -1025,7 +1212,7 @@ impl Lower<'_> {
                 ArgLoc::Stack { off, m } => self.e(Inst::LoadArg { m, dst: d, off }),
                 ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
-            if !self.low_halves[v.index()] {
+            if !self.loose(v) {
                 self.canonical(d, t);
             }
         }
@@ -1090,7 +1277,7 @@ impl Lower<'_> {
         for ((v, t), r) in results.into_iter().zip(rets) {
             let d = self.reg(v);
             self.mov(t, d, r);
-            if !self.low_halves[v.index()] {
+            if !self.loose(v) {
                 self.canonical(d, t);
             }
         }
@@ -1198,7 +1385,7 @@ impl Lower<'_> {
                     }
                 }
                 if t.is_int() {
-                    self.narrow(d, t)
+                    self.clear(v, d, t)
                 }
             }
             I::Icmp(..) | I::Fcmp(..) => {
@@ -1590,6 +1777,14 @@ impl Lower<'_> {
             let src = self.reg(x);
             return self.e(Inst::Ror { wide: w, dst: d, src, imm: t.bits() as u8 - left });
         }
+        if let Some(x) = self.extended.get(&v).cloned() {
+            let (a, b) = (self.reg(x.other), self.reg(x.value));
+            let (sub, signed, from, shift) = (op == BinOp::Sub, x.signed, x.from, x.shift);
+            return self.e(Inst::AluExt { sub, wide: w, dst: d, a, b, signed, from, shift });
+        }
+        if let Some(x) = self.fields.get(&v).cloned() {
+            return self.bits_of(d, &x);
+        }
         let ra = self.reg(a);
         if t.is_float() {
             let rb = self.reg(b);
@@ -1603,14 +1798,26 @@ impl Lower<'_> {
             return;
         }
         match op {
-            BinOp::Add | BinOp::Sub
-                if let Some((other, shl)) = self.shifted_operand(v)
-                    && self.fused[shl.index()] =>
+            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor
+                if let Some((other, shift)) = self.shifted_operand(v)
+                    && self.fused[shift.index()] =>
             {
-                let I::Bin(_, x, k, _) = *self.p.func.inst(shl) else { unreachable!() };
+                let I::Bin(way, x, k, _) = *self.p.func.inst(shift) else { unreachable!() };
                 let Some(k) = self.constant(k) else { unreachable!() };
+                let kind = match way {
+                    BinOp::Shl => Shift::Lsl,
+                    BinOp::LShr => Shift::Lsr,
+                    _ => Shift::Asr,
+                };
+                let op = match op {
+                    BinOp::Add => AluOp::Add,
+                    BinOp::Sub => AluOp::Sub,
+                    BinOp::And => AluOp::And,
+                    BinOp::Or => AluOp::Orr,
+                    _ => AluOp::Eor,
+                };
                 let (a, b) = (self.reg(other), self.reg(x));
-                self.e(Inst::AluShift { sub: op == BinOp::Sub, wide: w, dst: d, a, b, shift: k as u8 });
+                self.e(Inst::AluShift { op, wide: w, dst: d, a, b, kind, shift: k as u8 });
             }
             BinOp::Add | BinOp::Sub
                 if let Some((c, mul, sub)) = self.product_operand(v)
@@ -1619,7 +1826,7 @@ impl Lower<'_> {
                 let I::Bin(_, x, y, _) = *self.p.func.inst(mul) else { unreachable!() };
                 let (rc, rx, ry) = (self.reg(c), self.reg(x), self.reg(y));
                 self.e(Inst::MAdd { sub, wide: w, dst: d, a: rx, b: ry, c: rc });
-                self.narrow(d, t)
+                self.clear(v, d, t)
             }
             BinOp::Add | BinOp::Sub => {
                 let sub = op == BinOp::Sub;
@@ -1638,7 +1845,7 @@ impl Lower<'_> {
                         self.e(Inst::Alu { op, wide: w, dst: d, a: ra, b: rb })
                     }
                 }
-                self.narrow(d, t)
+                self.clear(v, d, t)
             }
             BinOp::And | BinOp::Or | BinOp::Xor if let Some((x, imm)) = self.logic_imm(op, t, a, b) => {
                 let alu = match op {
@@ -1659,7 +1866,7 @@ impl Lower<'_> {
                 };
                 self.e(Inst::Alu { op: alu, wide: w, dst: d, a: ra, b: rb });
                 if op == BinOp::Mul {
-                    self.narrow(d, t)
+                    self.clear(v, d, t)
                 }
             }
             BinOp::Shl | BinOp::LShr | BinOp::AShr => {
@@ -1667,7 +1874,7 @@ impl Lower<'_> {
                     Some((x, made)) if made.iter().all(|m| self.fused[m.index()]) => x,
                     _ => b,
                 };
-                self.shift(op, t, d, ra, b)
+                self.shift(op, t, d, ra, b, !self.loose(v))
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
                 if let Some(c) = self.constant(b)
@@ -1697,7 +1904,7 @@ impl Lower<'_> {
                     self.e(Inst::Alu { op: AluOp::Sub, wide: w, dst: d, a: xa, b: q });
                 }
                 if signed {
-                    self.narrow(d, t)
+                    self.clear(v, d, t)
                 }
             }
             _ => unreachable!("float operations are handled above"),
@@ -1832,8 +2039,9 @@ impl Lower<'_> {
         true
     }
 
-    /// Shifts, the count taken modulo the width of `t`.
-    fn shift(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, b: Value) {
+    /// Shifts, the count taken modulo the width of `t`. `clear`: whether the
+    /// bits above a narrow result must be 0.
+    fn shift(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, b: Value, clear: bool) {
         let bits = t.bits();
         let w = wide(t);
         // The width the instruction works on.
@@ -1869,12 +2077,16 @@ impl Lower<'_> {
             };
             self.e(Inst::Alu { op: alu, wide: w, dst: d, a: src, b: count });
         }
-        if op != BinOp::LShr {
+        if op != BinOp::LShr && clear {
             self.narrow(d, t)
         }
     }
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
+        if let Some(x) = self.fields.get(&v).cloned() {
+            let d = self.reg(v);
+            return self.bits_of(d, &x);
+        }
         // The register of the `i64`, whose high half nothing reads.
         if op == CastOp::Trunc && self.low_halves[v.index()] && self.vregs[v.index()].is_none() {
             self.vregs[v.index()] = Some(self.reg(a));
@@ -1886,13 +2098,20 @@ impl Lower<'_> {
         match op {
             CastOp::Zext => self.e(Inst::Mov { wide: true, dst: d, src: ra }),
             // Not negative: the same with zeros above, as registers have it.
-            CastOp::Sext if !self.low_halves[a.index()] && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
+            CastOp::Sext if !self.loose(a) && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
                 self.e(Inst::Mov { wide: true, dst: d, src: ra })
             }
             CastOp::Sext => {
                 let imms = from.bits() as u8 - 1;
                 self.e(Inst::Bfm { signed: true, wide: wide(to), dst: d, src: ra, immr: 0, imms });
-                self.narrow(d, to)
+                self.clear(v, d, to)
+            }
+            // The bits left out are 0 already, or nothing reads them.
+            CastOp::Trunc
+                if self.loose(v)
+                    || !self.loose(a) && ryvex_ir::analysis::possible_bits(&self.p.func, a, 6) & !to.mask() == 0 =>
+            {
+                self.e(Inst::Mov { wide: true, dst: d, src: ra })
             }
             CastOp::Trunc => {
                 self.e(Inst::Bfm { signed: false, wide: false, dst: d, src: ra, immr: 0, imms: to.bits() as u8 - 1 })

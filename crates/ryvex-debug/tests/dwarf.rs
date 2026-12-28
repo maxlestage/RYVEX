@@ -421,7 +421,10 @@ fn address_only(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
 /// them, which have no mark of their own: an address read only by loads
 /// and stores, or made a `ptr` for them (`[x1, x2, lsl #3]`, `[x1, w2,
 /// sxtw #2]`), a product read once by an addition or a subtraction
-/// (`madd`, `msub`), the `and` of a bit that a branch tests (`tbnz`), what
+/// (`madd`, `msub`), a shift read once by an operation that shifts its
+/// operand (`eor w0, w1, w2, lsr #8`) or keeps some of its bits (`ubfx`), an
+/// extension or a mask read once by an addition or a subtraction (`add x0,
+/// x1, w2, sxtw`), the `and` of a bit that a branch tests (`tbnz`), what
 /// only the count of a shift reads (an `and` of the bits it takes, an
 /// extension, a truncation), a comparison read by a branch or by
 /// selections (`fcmp` and `b.cond`, `csel`), the `and` and the `or` of
@@ -448,8 +451,14 @@ fn aarch64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
         Inst::Bin(BinOp::And | BinOp::Or, ..) if branched || conditions => true,
         Inst::Bin(BinOp::Mul, ..) => once(&|u| matches!(u, Inst::Bin(BinOp::Add | BinOp::Sub, ..))),
         Inst::Bin(BinOp::And, ..) if branched && users.is_empty() => true,
+        // Shifted, extended or masked by what reads it.
+        Inst::Bin(BinOp::Shl | BinOp::LShr | BinOp::AShr, ..) => once(&|u| {
+            matches!(u, Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..))
+                || matches!(u, Inst::Cast(CastOp::Trunc, _))
+        }),
         Inst::Bin(BinOp::And, ..) | Inst::Cast(CastOp::Trunc | CastOp::Zext | CastOp::Sext, _) => once(&|u| {
             matches!(u, Inst::Icmp(..) | Inst::Bin(BinOp::And | BinOp::Shl | BinOp::LShr | BinOp::AShr, ..))
+                || matches!(u, Inst::Bin(BinOp::Add | BinOp::Sub, ..))
                 || matches!(u, Inst::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, _))
         }),
         Inst::Icmp(..) | Inst::Fcmp(..) => branched || conditions,

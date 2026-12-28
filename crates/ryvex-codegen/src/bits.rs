@@ -162,6 +162,80 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
     }
 }
 
+/// The `i8` and the `i16` whose every reader takes only the bits of their
+/// type from their register (stores, truncations, extensions of the sign,
+/// comparisons of signed numbers, sums, products and shifts to the left,
+/// whose results are cleared when they must be), for a backend whose
+/// registers have the bits above clear: what makes one need not clear them.
+/// A phi, a choice or an operation bit by bit whose readers are such may
+/// take one. Every other value is false.
+pub fn low_parts(f: &Function) -> Vec<bool> {
+    let narrow = |v: Value| matches!(f.ty(v), Some(Type::I8 | Type::I16));
+    let mut ok: Vec<bool> = f.insts.iter().map(|d| matches!(d.ty, Some(Type::I8 | Type::I16))).collect();
+    if !ok.contains(&true) {
+        return ok;
+    }
+    // Those that pass on the bits above of what they read, and the values
+    // that must have them clear.
+    let mut through: Vec<Value> = vec![];
+    let mut clear: Vec<Value> = vec![];
+    let constant = |v: Value| matches!(f.inst(v), Inst::Iconst(_));
+    for b in &f.blocks {
+        for &u in &b.insts {
+            let inst = f.inst(u);
+            let all = match *inst {
+                Inst::Phi(_) if narrow(u) => {
+                    through.push(u);
+                    true
+                }
+                Inst::Bin(BinOp::And, x, y, _) if narrow(u) && (constant(x) || constant(y)) => true,
+                Inst::Bin(BinOp::And | BinOp::Or | BinOp::Xor, ..) if narrow(u) => {
+                    through.push(u);
+                    true
+                }
+                Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::AShr, ..) => narrow(u),
+                Inst::Unary(UnOp::Neg | UnOp::Not, _) => narrow(u),
+                Inst::Icmp(ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge, ..) => true,
+                Inst::Cast(CastOp::Sext | CastOp::Trunc | CastOp::SIToF, _) | Inst::Debug(..) => true,
+                _ => false,
+            };
+            // What is stored, and what a choice takes, not its condition.
+            let one = match *inst {
+                Inst::Store(x, a, _) if x != a => vec![x],
+                Inst::Select(c, x, y) if narrow(u) && c != x && c != y => {
+                    through.push(u);
+                    vec![x, y]
+                }
+                _ => vec![],
+            };
+            inst.for_each_arg(|a| {
+                if ok[a.index()] && !all && !one.contains(&a) {
+                    ok[a.index()] = false;
+                    clear.push(a);
+                }
+            });
+        }
+        if let Some(v) = b.term.arg()
+            && std::mem::replace(&mut ok[v.index()], false)
+        {
+            clear.push(v);
+        }
+    }
+    // What passes on the bits above and must have them clear takes values
+    // that have them clear.
+    let passes: std::collections::HashSet<Value> = through.into_iter().collect();
+    while let Some(p) = clear.pop() {
+        if passes.contains(&p) {
+            f.inst(p).for_each_arg(|x| {
+                if std::mem::replace(&mut ok[x.index()], false) {
+                    clear.push(x);
+                }
+            });
+        }
+    }
+    ok
+}
+
 /// The rotations of integers of 32 and 64 bits by a constant: `x << k | x >>
 /// (bits - k)` of one value, whose two shifts are read there alone.
 pub struct Rotation {

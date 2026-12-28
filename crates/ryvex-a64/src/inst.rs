@@ -151,6 +151,15 @@ impl AluOp {
     }
 }
 
+/// The shift of the second operand of [`Inst::AluShift`], numbered as in
+/// the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Lsl = 0,
+    Lsr = 1,
+    Asr = 2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FOp {
     Add,
@@ -244,7 +253,7 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
-    /// `movz` / `movn` then `movk`.
+    /// `movz` / `movn` then `movk`, or `orr` of a bitmask immediate.
     MovImm {
         dst: Reg,
         imm: u64,
@@ -256,13 +265,28 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
-    /// `add` / `sub` of a register shifted left: `dst = a ± (b << shift)`.
+    /// `add`, `sub`, `and`, `orr` or `eor` of a register shifted by a
+    /// constant: `dst = a op (b << shift)`, or `>>`.
     AluShift {
+        op: AluOp,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        kind: Shift,
+        shift: u8,
+    },
+    /// `add` / `sub` of the low `from` bits of a register (8, 16 or 32),
+    /// extended with zeros or with their sign, then shifted left by 0 to 4:
+    /// `add x0, x1, w2, sxtw #3`.
+    AluExt {
         sub: bool,
         wide: bool,
         dst: Reg,
         a: Reg,
         b: Reg,
+        signed: bool,
+        from: u8,
         shift: u8,
     },
     /// `add` / `sub` of a 12-bit immediate, shifted left by 12 or not
@@ -868,6 +892,7 @@ impl MachInst for Inst {
             }
             Inst::Alu { dst, a, b, .. }
             | Inst::AluShift { dst, a, b, .. }
+            | Inst::AluExt { dst, a, b, .. }
             | Inst::Csel { dst, a, b, .. }
             | Inst::Csx { dst, a, b, .. }
             | Inst::FAlu { dst, a, b, .. }
@@ -977,7 +1002,7 @@ impl MachInst for Inst {
         }
     }
 
-    /// `movz` or `movn` alone (see [`Asm::mov_imm`]), and `movi`. Not an
+    /// `movz`, `movn` or `orr` alone (see [`Asm::mov_imm`]), and `movi`. Not an
     /// address: that of the frame may take more than one `add`, and that of
     /// a symbol is `adrp` and `add`.
     fn remat_single(&self) -> bool {
@@ -988,7 +1013,7 @@ impl MachInst for Inst {
                 let zeros = chunks.clone().filter(|&c| c == 0).count();
                 let ones = chunks.clone().filter(|&c| c == 0xffff).count();
                 let fill = if ones > zeros { 0xffff } else { 0 };
-                chunks.filter(|&c| c != fill).count() <= 1
+                chunks.filter(|&c| c != fill).count() <= 1 || bitmask(imm, n == 4).is_some()
             }
             Inst::VSplatBit { .. } => true,
             _ => false,
@@ -1403,6 +1428,12 @@ impl Asm {
         // Starting from all ones (movn) or from zero (movz), whichever leaves
         // fewer chunks to set.
         let (fill, first_op) = if ones > zeros { (0xffff, MOVN) } else { (0, MOVZ) };
+        // `orr rd, zr, #imm`, where one instruction of these is not enough.
+        if chunks.iter().filter(|&&c| c != fill).count() > 1
+            && let Some(fields) = bitmask(imm, wide)
+        {
+            return self.w(sf(wide) | 0x3200_03e0 | fields << 10 | rd);
+        }
         let first = chunks.iter().position(|&c| c != fill).unwrap_or(0);
         let c0 = if first_op == MOVN { !chunks[first] & 0xffff } else { chunks[first] };
         self.w(mov_wide(first_op, wide, rd, c0, first as u32));
@@ -1532,9 +1563,15 @@ impl Asm {
             Inst::Alu { op, wide, dst, a, b } => {
                 self.w(sf(*wide) | op.base() | gpr(*b) << 16 | gpr(*a) << 5 | gpr(*dst))
             }
-            Inst::AluShift { sub, wide, dst, a, b, shift } => {
+            Inst::AluShift { op, wide, dst, a, b, kind, shift } => {
+                let by = (*kind as u32) << 22 | (*shift as u32) << 10;
+                self.w(sf(*wide) | op.base() | by | gpr(*b) << 16 | gpr(*a) << 5 | gpr(*dst))
+            }
+            Inst::AluExt { sub, wide, dst, a, b, signed, from, shift } => {
                 let op = if *sub { AluOp::Sub } else { AluOp::Add };
-                self.w(sf(*wide) | op.base() | gpr(*b) << 16 | (*shift as u32) << 10 | gpr(*a) << 5 | gpr(*dst))
+                let option = (*signed as u32) << 2 | from.trailing_zeros() - 3;
+                let ext = 1 << 21 | option << 13 | (*shift as u32) << 10;
+                self.w(sf(*wide) | op.base() | ext | gpr(*b) << 16 | gpr(*a) << 5 | gpr(*dst))
             }
             Inst::AddImm { sub, wide, dst, a, imm } => {
                 let (imm, shift) = shifted_imm(*imm);
@@ -2023,8 +2060,27 @@ mod tests {
         assert_eq!(one(Inst::Alu { op: AluOp::UMull, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9ba27c20]);
         assert_eq!(one(Inst::Alu { op: AluOp::SMull, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9b227c20]);
         // add x0, x1, x2, lsl #3 / sub w3, w4, w5, lsl #2
-        assert_eq!(one(Inst::AluShift { sub: false, wide: true, dst: x(0), a: x(1), b: x(2), shift: 3 }), [0x8b020c20]);
-        assert_eq!(one(Inst::AluShift { sub: true, wide: false, dst: x(3), a: x(4), b: x(5), shift: 2 }), [0x4b050883]);
+        let shifted = |op, wide, [d, a, b]: [u8; 3], kind, shift| {
+            one(Inst::AluShift { op, wide, dst: x(d), a: x(a), b: x(b), kind, shift })
+        };
+        assert_eq!(shifted(AluOp::Add, true, [0, 1, 2], Shift::Lsl, 3), [0x8b020c20]);
+        assert_eq!(shifted(AluOp::Sub, false, [3, 4, 5], Shift::Lsl, 2), [0x4b050883]);
+        // eor w0, w1, w2, lsr #24 / orr x3, x4, x5, lsl #8 / and w6, w7, w8,
+        // asr #3 / add x9, x10, x11, lsr #32, as clang encodes them
+        assert_eq!(shifted(AluOp::Eor, false, [0, 1, 2], Shift::Lsr, 24), [0x4a426020]);
+        assert_eq!(shifted(AluOp::Orr, true, [3, 4, 5], Shift::Lsl, 8), [0xaa052083]);
+        assert_eq!(shifted(AluOp::And, false, [6, 7, 8], Shift::Asr, 3), [0x0a880ce6]);
+        assert_eq!(shifted(AluOp::Add, true, [9, 10, 11], Shift::Lsr, 32), [0x8b4b8149]);
+        // add x0, x1, w2, sxtw #2 / sub x3, x4, w5, uxtb / add w6, w7, w8,
+        // uxth #4 / sub x9, x10, w11, sxth #1 / add x0, x1, w2, uxtw
+        let ext = |sub, wide, [d, a, b]: [u8; 3], signed, from, shift| {
+            one(Inst::AluExt { sub, wide, dst: x(d), a: x(a), b: x(b), signed, from, shift })
+        };
+        assert_eq!(ext(false, true, [0, 1, 2], true, 32, 2), [0x8b22c820]);
+        assert_eq!(ext(true, true, [3, 4, 5], false, 8, 0), [0xcb250083]);
+        assert_eq!(ext(false, false, [6, 7, 8], false, 16, 4), [0x0b2830e6]);
+        assert_eq!(ext(true, true, [9, 10, 11], true, 16, 1), [0xcb2ba549]);
+        assert_eq!(ext(false, true, [0, 1, 2], false, 32, 0), [0x8b224020]);
         // str xzr, [x1, #8] / strh wzr, [x2]
         assert_eq!(one(Inst::Store { m: Mem::X, src: x(ZR), base: x(1), index: None, off: 8 }), [0xf900043f]);
         assert_eq!(one(Inst::Store { m: Mem::H, src: x(ZR), base: x(2), index: None, off: 0 }), [0x7900005f]);

@@ -1201,3 +1201,117 @@ fn bits_are_tested_without_an_and() {
     // clears and a comparison with 0 sets: `and`, then `cmp`.
     assert!(!words("i32", "param 1", "ugt").contains(&0x6a01_001f));
 }
+
+/// Bits taken, extended or shifted by the instruction that reads them, and
+/// narrow values whose bits above nothing reads: the results are those of
+/// the interpreter, in the instructions counted here (but the prologue, the
+/// epilogue and the moves of the results).
+#[test]
+fn bits_extensions_and_shifts_in_one_instruction() {
+    // (name, body of a function of v0:i64 and v1:i64 whose last value is
+    // given back as an i64, instructions).
+    let cases: &[(&str, &str, usize)] = &[
+        // ubfx x9, x0, #16, #8; add x0, x1, x9
+        (
+            "field",
+            "v2:i64 = iconst 16\nv3:i64 = lshr v0, v2\nv4:i64 = iconst 255\nv5:i64 = and v3, v4\nv6:i64 = add v1, v5",
+            2,
+        ),
+        // ubfx x9, x0, #24, #8; eor x0, x1, x9
+        (
+            "field8",
+            "v2:i64 = iconst 24\nv3:i64 = lshr v0, v2\nv4:i8 = trunc v3\nv5:i64 = zext v4\nv6:i64 = xor v1, v5",
+            2,
+        ),
+        // lsr x9, x0, #52; eor x0, x1, x9: the truncation is nothing.
+        (
+            "small",
+            "v2:i64 = iconst 52\nv3:i64 = lshr v0, v2\nv4:i32 = trunc v3\nv5:i64 = zext v4\nv6:i64 = xor v1, v5",
+            2,
+        ),
+        // and w9, w0, #0x7f; eor x0, x1, x9
+        (
+            "low7",
+            "v2:i32 = trunc v0\nv3:i32 = iconst 127\nv4:i32 = and v2, v3\nv5:i64 = zext v4\nv6:i64 = xor v1, v5",
+            2,
+        ),
+        // add x0, x1, w0, sxtw / sxtw #3 / uxtb #4 / sxth; sub x0, x1, w0, uxth
+        ("sxtw", "v2:i32 = trunc v0\nv3:i64 = sext v2\nv4:i64 = add v1, v3", 1),
+        (
+            "sxtw3",
+            "v2:i32 = trunc v0\nv3:i64 = sext v2\nv4:i64 = iconst 3\nv5:i64 = shl v3, v4\nv6:i64 = add v5, v1",
+            1,
+        ),
+        (
+            "uxtb4",
+            "v2:i64 = iconst 255\nv3:i64 = and v0, v2\nv4:i64 = iconst 4\nv5:i64 = shl v3, v4\nv6:i64 = add v1, v5",
+            1,
+        ),
+        ("uxth", "v2:i16 = trunc v0\nv3:i64 = zext v2\nv4:i64 = sub v1, v3", 1),
+        ("uxtw", "v2:i64 = iconst 4294967295\nv3:i64 = and v0, v2\nv4:i64 = sub v1, v3", 1),
+        // The extension is the first operand of a subtraction: two.
+        ("first", "v2:i32 = trunc v0\nv3:i64 = sext v2\nv4:i64 = sub v3, v1", 2),
+        // eor x0, x1, x0, lsr #7 / orr lsl #9 / and asr #3 / sub asr #63
+        ("lsr", "v2:i64 = iconst 7\nv3:i64 = lshr v0, v2\nv4:i64 = xor v3, v1", 1),
+        ("lsl", "v2:i64 = iconst 9\nv3:i64 = shl v0, v2\nv4:i64 = or v1, v3", 1),
+        ("asr", "v2:i64 = iconst 3\nv3:i64 = ashr v0, v2\nv4:i64 = and v3, v1", 1),
+        ("asr63", "v2:i64 = iconst 63\nv3:i64 = ashr v0, v2\nv4:i64 = sub v1, v3", 1),
+        // Of 32 bits: add w9, w1, w0, asr #5; sxtw x0, w9
+        (
+            "asr32",
+            "v2:i32 = trunc v0\nv3:i32 = trunc v1\nv4:i32 = iconst 5\nv5:i32 = ashr v2, v4\nv6:i32 = add v3, v5\nv7:i64 = sext v6",
+            2,
+        ),
+        // The product and the extension, one of the two: 2 and not 3.
+        ("both", "v2:i32 = trunc v0\nv3:i64 = sext v2\nv4:i64 = mul v0, v1\nv5:i64 = add v4, v3", 2),
+        // mov x9, #0xff00ff00ff00ff00; eor x0, x0, x9 are one `eor`; a sum:
+        // orr x9, xzr, #0xff00ff00ff00ff; add x0, x0, x9
+        ("mask", "v2:i64 = iconst 71777214294589695\nv3:i64 = add v0, v2", 2),
+        // Sums of bytes, sign-extended once at the end.
+        (
+            "bytes",
+            "v2:i8 = trunc v0\nv3:i8 = trunc v1\nv4:i8 = add v2, v3\nv5:i8 = iconst 3\nv6:i8 = mul v4, v5\nv7:i8 = xor v6, v3\nv8:i64 = sext v7",
+            5,
+        ),
+        // An order without signs reads all the register: both cleared.
+        (
+            "order",
+            "v2:i8 = trunc v0\nv3:i8 = trunc v1\nv4:i8 = add v2, v3\nv5:i8 = icmp ult v4, v3\nv6:i64 = zext v5",
+            5,
+        ),
+    ];
+    let values: [i64; 9] = [0, 1, -1, 0x7f, 0x80, 0xffff_8000, i64::MIN, 0x1234_5678_9abc_def0, -0x1234_5678_9abc_def0];
+    let mut functions = String::new();
+    let mut main = String::from("export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 0\n");
+    let mut n = 1;
+    for (name, body, _) in cases {
+        let last = body.rsplit('\n').next().unwrap().split(':').next().unwrap();
+        functions += &format!(
+            "fn @{name}(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  {}\n  ret {last}\n}}\n",
+            body.replace('\n', "\n  ")
+        );
+        for a in values {
+            for b in values {
+                main += &format!(
+                    "  v{n}:i64 = iconst {a}\n  v{}:i64 = iconst {b}\n  v{}:i64 = call @{name}(v{n}, v{})\n  call @print(v{})\n",
+                    n + 1,
+                    n + 2,
+                    n + 1,
+                    n + 2
+                );
+                n += 3;
+            }
+        }
+    }
+    let text = with_print(&format!("{functions}\n{main}  ret v0\n}}\n"));
+    let m = parse::module(&text).unwrap();
+    for (name, _, want) in cases {
+        let code = ryvex_a64::compile_function(m.function(name).unwrap()).unwrap().code;
+        let words: Vec<u32> = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // Not `mov x, x`, nor what makes and leaves the frame.
+        let frame = [0xa9bf_7bfd, 0x9100_03fd, 0x9100_03bf, 0xa8c1_7bfd, 0xd65f_03c0];
+        let count = words.iter().filter(|&&w| w & 0xffe0_ffe0 != 0xaa00_03e0 && !frame.contains(&w)).count();
+        assert_eq!(count, *want, "@{name}: {words:08x?}");
+    }
+    check("fields", &text);
+}
