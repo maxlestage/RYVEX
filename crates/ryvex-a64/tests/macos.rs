@@ -562,10 +562,11 @@ fn results_in_memory_through_x8() {
     let make = words(&function(&obj, "make").code);
     assert!(make.iter().any(|w| w & 0xffff_ffe0 == 0xaa08_03e0 || w & 0xffc0_03e0 == 0xf900_0100), "{make:08x?}");
     assert!(make.iter().any(|w| w & 0xffff_ffe0 == 0x8b01_0000), "{make:08x?}");
-    // The caller sets x8 before each call (`mov x8, xN`), and x0, x1.
+    // The caller sets x8 before each call (`mov x8, xN`), and x0, x1: its
+    // own argument is in x0 still at the first.
     let caller = words(&function(&obj, "caller").code);
     let sets = |r: u32| caller.iter().filter(|&&w| w & 0xffe0_ffff == 0xaa00_03e0 | r).count();
-    assert!(sets(8) == 2 && sets(0) >= 2 && sets(1) >= 2, "{caller:08x?}");
+    assert!(sets(8) == 2 && sets(0) >= 1 && sets(1) >= 2, "{caller:08x?}");
 }
 
 /// The address of a symbol the module defines is computed; the address of

@@ -315,6 +315,9 @@ struct Lower<'a> {
     /// The `i32` of which nothing reads the high half of their register,
     /// which may be anything ([`ryvex_codegen::bits::low_halves`]).
     low_halves: Vec<bool>,
+    /// The comparisons of which only the low byte of their register is
+    /// read: the others may be anything ([`Lower::low_byte`]).
+    low_bytes: Vec<bool>,
     /// The loads read once, by an extension with their sign: that one, whose
     /// register the load writes (`movsx rax, dword [mem]`).
     signed_loads: HashMap<Value, Value>,
@@ -731,6 +734,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
         low_halves: ryvex_codegen::bits::low_halves(f, false),
+        low_bytes: vec![false; f.insts.len()],
         signed_loads: HashMap::new(),
         tested_at: only_tested(p),
         at: Block(0),
@@ -819,6 +823,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         made.iter().for_each(|m| l.fused[m.index()] = true);
     }
+    l.comparisons_of_a_byte();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -2083,17 +2088,17 @@ impl Lower<'_> {
             I::Icmp(c, a, b) => {
                 let cc = self.condition(c, a, b);
                 self.compare(c, a, b);
-                let d = self.reg(v);
-                self.e(Inst::Setcc { cc, dst: d })
+                let (d, clear) = (self.reg(v), !self.low_bytes[v.index()]);
+                self.e(Inst::Setcc { cc, dst: d, clear })
             }
             I::Fcmp(c, a, b) => {
                 let double = self.ty(a) == Type::F64;
                 let [ra, rb] = self.fcmp_regs(a, b);
-                let d = self.reg(v);
+                let (d, clear) = (self.reg(v), !self.low_bytes[v.index()]);
                 match c {
                     FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le => {
                         let cc = self.fcompare(c, a, b);
-                        self.e(Inst::Setcc { cc, dst: d })
+                        self.e(Inst::Setcc { cc, dst: d, clear })
                     }
                     FCond::Eq | FCond::Ne => {
                         let t2 = self.tmp(Class::Int);
@@ -2103,8 +2108,8 @@ impl Lower<'_> {
                         self.ucomi(double, ra, b, rb);
                         let (c1, c2, op) =
                             if c == FCond::Eq { (Cc::E, Cc::Np, Alu::And) } else { (Cc::Ne, Cc::P, Alu::Or) };
-                        self.e(Inst::Setcc { cc: c1, dst: d });
-                        self.e(Inst::Setcc { cc: c2, dst: t2 });
+                        self.e(Inst::Setcc { cc: c1, dst: d, clear });
+                        self.e(Inst::Setcc { cc: c2, dst: t2, clear });
                         self.e(Inst::Alu { op, s: Size::D, dst: d, src: t2 })
                     }
                 }
@@ -2444,6 +2449,53 @@ impl Lower<'_> {
         }
     }
 
+    /// The comparison whose 0 or 1 is the integer `v`, itself or extended,
+    /// if there is one.
+    fn compared(&self, v: Value) -> Option<Value> {
+        let f = &self.p.func;
+        let c = match *f.inst(v) {
+            I::Cast(CastOp::Zext, c) => c,
+            _ => v,
+        };
+        (f.ty(c) == Some(Type::I8) && matches!(f.inst(c), I::Icmp(..) | I::Fcmp(..))).then_some(c)
+    }
+
+    /// Finds the comparisons whose low byte alone is read, by stores of it
+    /// and by tests of its bits with others, `a > 0 & b == c`, which are of
+    /// a byte: `setcc` without the `movzx` ([`Lower::low_bytes`]).
+    fn comparisons_of_a_byte(&mut self) {
+        let f = &self.p.func;
+        let mut reads = vec![0u32; f.insts.len()];
+        let mut extended = vec![];
+        for &b in &self.p.order {
+            for &v in &f.block(b).insts {
+                match *f.inst(v) {
+                    I::Store(x, a, _) if x != a && self.compared(x) == Some(x) => reads[x.index()] += 1,
+                    I::Bin(BinOp::And, x, y, _) if self.fused[v.index()] && x != y => {
+                        let Some(Tested::Regs { x, y, .. }) = self.tested(ICond::Ne, v) else { continue };
+                        for z in [x, y] {
+                            match self.compared(z) {
+                                Some(c) if c == z => reads[c.index()] += 1,
+                                Some(c) if self.p.uses[z.index()] == 1 => {
+                                    reads[c.index()] += 1;
+                                    extended.push((z, c));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (v, n) in reads.into_iter().enumerate() {
+            self.low_bytes[v] = n > 0 && n == self.p.uses[v] && !self.fused[v];
+        }
+        for (z, c) in extended {
+            self.fused[z.index()] |= self.low_bytes[c.index()];
+        }
+    }
+
     /// What tests the bits `a` compared with `b`, if the comparison does it.
     fn tested_by(&self, cond: ICond, a: Value, b: Value) -> Option<Tested> {
         let zero = matches!(self.p.func.inst(b), I::Iconst(0));
@@ -2452,8 +2504,14 @@ impl Lower<'_> {
 
     fn test(&mut self, t: Tested) {
         match t {
-            Tested::Regs { s, x, y } => {
-                let (a, b) = (self.reg(x), self.reg(y));
+            Tested::Regs { mut s, x, y } => {
+                let [a, b] = [x, y].map(|v| match self.compared(v).filter(|c| self.low_bytes[c.index()]) {
+                    Some(c) => {
+                        s = Size::B;
+                        self.reg(c)
+                    }
+                    None => self.reg(v),
+                });
                 self.e(Inst::Test { s, a, b })
             }
             Tested::Imm { s, x, imm } => {
@@ -3082,9 +3140,10 @@ impl Lower<'_> {
     /// A jump by a table ([`ryvex_codegen::switches`]) to the block of the
     /// value `r`, or to `default`: the distance of the value from the start
     /// of the table, as an integer without a sign, is below the length of
-    /// the table for the values in it only.
-    fn jump_table(&mut self, s: Size, r: Reg, table: &switches::Table, default: Option<Block>) {
-        let index = if table.low == 0 && s == Size::Q { r } else { self.tmp(Class::Int) };
+    /// the table for the values in it only. `clear`: whether the register
+    /// holds the value alone, its high half zero for one of 32 bits.
+    fn jump_table(&mut self, s: Size, r: Reg, clear: bool, table: &switches::Table, default: Option<Block>) {
+        let index = if table.low == 0 && clear { r } else { self.tmp(Class::Int) };
         if index != r {
             // Of 32 bits, the copy clears the high half.
             self.e(Inst::Mov { s, dst: index, src: r });
@@ -3219,7 +3278,8 @@ impl Lower<'_> {
                 let r = self.reg(x);
                 if let Some(mut table) = self.p.table(&cases, default) {
                     let whole = self.p.whole_table(x, &mut table, default);
-                    return self.jump_table(s, r, &table, (!whole).then_some(default));
+                    let clear = !self.low_halves[x.index()];
+                    return self.jump_table(s, r, clear, &table, (!whole).then_some(default));
                 }
                 for (k, to) in cases {
                     match i32::try_from(k as i64)

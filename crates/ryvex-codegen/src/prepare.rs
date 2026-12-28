@@ -557,7 +557,8 @@ fn latches(f: &mut Function, address: u64) -> Vec<Option<Block>> {
 /// phi in its block, goes just after that read when the phi is dead there:
 /// both may then have one register (`a[n++] = x` where only some turns of
 /// the loop do it, whose next value goes to another phi), where [`latches`]
-/// only looks at the phis of the loop itself.
+/// only looks at the phis of the loop itself. An access whose address is
+/// computed from the phi reads it ([`last_read`]).
 /// Not after a call, whose other results are read right after it.
 fn late_steps(f: &mut Function) {
     let mut found: Vec<(Block, Value, Value)> = vec![];
@@ -565,14 +566,9 @@ fn late_steps(f: &mut Function) {
         let insts = &f.block(b).insts;
         for (i, &v) in insts.iter().enumerate() {
             let Inst::Bin(BinOp::Add | BinOp::Sub, p, k, _) = *f.inst(v) else { continue };
-            let reads = |u: Value| {
-                let mut found = false;
-                f.inst(u).for_each_arg(|a| found |= a == p);
-                found
-            };
             if matches!(f.inst(p), Inst::Phi(_))
                 && matches!(f.inst(k), Inst::Iconst(_))
-                && insts[i + 1..].iter().any(|&u| reads(u))
+                && last_read(f, insts, p, v).is_some_and(|last| last > i)
             {
                 found.push((b, p, v));
             }
@@ -590,7 +586,7 @@ fn late_steps(f: &mut Function) {
             f.inst(u).for_each_arg(|a| found |= a == x);
             found
         };
-        let Some(last) = insts.iter().rposition(|&u| reads(u, p)) else { continue };
+        let Some(last) = last_read(f, insts, p, v) else { continue };
         if last <= from
             || last >= room_at_end(f, b)
             || insts[from + 1..=last].iter().any(|&u| reads(u, v) || f.inst(u).is_call())
@@ -602,6 +598,31 @@ fn late_steps(f: &mut Function) {
         }
         f.block_mut(b).insts[from..=last].rotate_left(1);
     }
+}
+
+/// Where the instructions of a block read `p` last, `but` one: itself, or in
+/// the address of an access that is made of it there (`p` times the size of
+/// an element, plus a base), which the access may compute.
+fn last_read(f: &Function, insts: &[Value], p: Value, but: Value) -> Option<usize> {
+    let mut of = vec![p];
+    let mut last = None;
+    for (i, &u) in insts.iter().enumerate().filter(|x| *x.1 != but) {
+        let made = match *f.inst(u) {
+            Inst::Bin(BinOp::Shl, x, k, _) => of.contains(&x) && matches!(f.inst(k), Inst::Iconst(1..=3)),
+            Inst::Bin(BinOp::Add, x, y, _) => of.contains(&x) || of.contains(&y),
+            Inst::Cast(CastOp::Bitcast, x) => of.contains(&x),
+            _ => false,
+        };
+        let mut read = matches!(*f.inst(u), Inst::Load(a, _) | Inst::Store(_, a, _) if of.contains(&a));
+        f.inst(u).for_each_arg(|a| read |= a == p);
+        if read {
+            last = Some(i);
+        }
+        if made {
+            of.push(u);
+        }
+    }
+    last
 }
 
 /// Whether the phi `p` is read after the block `b`, or by its end, before it
@@ -1513,8 +1534,10 @@ b1:
   br v5, b2, b3
 b2:
   v6:i64 = add v4, v3
-  v7:ptr = add v0, v4
-  store v5, v7
+  v7:i64 = shl v4, v3
+  v8:ptr = bitcast v7
+  v11:ptr = add v0, v8
+  store v5, v11
   jump b3
 b3:
   v9:i64 = phi [b1: v4], [b2: v6]
@@ -1528,7 +1551,9 @@ b4:
             let f = Prepared::for_arch(&f.unwrap(), crate::Arch::X86_64).func;
             let insts = &f.blocks[2].insts;
             let at = |v: u32| insts.iter().position(|&x| x == Value(v)).unwrap();
-            at(6) > at(7)
+            let store = insts.iter().position(|&x| matches!(f.inst(x), Inst::Store(..))).unwrap();
+            assert_eq!(at(6) > at(7), at(6) > store);
+            at(6) > store
         };
         assert!(of("v9") && !of("v4"));
     }

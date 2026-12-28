@@ -74,6 +74,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
+use std::mem::{Discriminant, discriminant};
 
 /// A register: physical below [`VIRT`], virtual from it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1416,7 +1417,7 @@ fn allocate_by<R: RegInfo>(
         written |= 1u128 << o.reg;
     }
     // What the slots and the registers hold where a part goes on.
-    let mut same: Vec<(u8, Class, u32)> = vec![];
+    let mut same = Held::nothing();
     for (bi, b) in code.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut b.insts);
         let mut out = Vec::with_capacity(old.len());
@@ -1755,7 +1756,7 @@ fn allocate_by<R: RegInfo>(
         starts.push(out.len() as u32);
         if of_webs {
             if bi == 0 || parts[bi] != parts[bi - 1] {
-                same.clear();
+                same = Held::nothing();
             }
             drop_repeated(info, &mut out, &mut starts, &mut same);
         }
@@ -1921,38 +1922,82 @@ fn by_weight<R: RegInfo>(
     left
 }
 
+/// What the registers hold at a point of a block.
+struct Held<I> {
+    /// The registers that hold what a spill slot does.
+    slots: Vec<(u8, Class, u32)>,
+    /// The pairs of registers that hold the same value, by a copy of this
+    /// kind: a copy from one to the other changes nothing.
+    pairs: Vec<(u8, u8, Discriminant<I>)>,
+}
+
+impl<I> Held<I> {
+    fn nothing() -> Held<I> {
+        Held { slots: vec![], pairs: vec![] }
+    }
+
+    /// The registers of `lost` hold something else.
+    fn lose(&mut self, lost: u128) {
+        self.slots.retain(|s| lost >> s.0 & 1 == 0);
+        self.pairs.retain(|p| (lost >> p.0 | lost >> p.1) & 1 == 0);
+    }
+
+    /// `d` becomes a copy of `s`; whether it was one already.
+    fn copied(&mut self, d: u8, s: u8, kind: Discriminant<I>) -> bool {
+        if self.pairs.iter().any(|p| p.2 == kind && ((p.0, p.1) == (d, s) || (p.1, p.0) == (d, s))) {
+            return true;
+        }
+        self.lose(1 << d);
+        // Those `s` is a copy of, or that are copies of it.
+        let of = |p: &(u8, u8, Discriminant<I>)| (p.2 == kind && (p.0 == s || p.1 == s)).then_some(p.0 ^ p.1 ^ s);
+        let others: Vec<u8> = self.pairs.iter().filter_map(of).collect();
+        self.pairs.extend(others.into_iter().chain([s]).map(|x| (d, x, kind)));
+        false
+    }
+}
+
 /// Leaves out of a part of a block the spills of what the slot already holds,
-/// those of a slot written again before it is read, and the
+/// those of a slot written again before it is read, the
 /// reloads of what the register already holds: a value read from memory at
 /// the start of the block and copied to the next of its web, which has the
-/// same slot. `starts` are positions in `out`, in order; `same`, the
-/// registers that hold what a slot does, before it then after it.
-fn drop_repeated<R: RegInfo>(info: &R, out: &mut Vec<R::Inst>, starts: &mut [u32], same: &mut Vec<(u8, Class, u32)>) {
+/// same slot; and the copies to a register that already holds the value (a
+/// parameter kept for later, then given to a call where it came). `starts`
+/// are positions in `out`, in order; `same`, what the registers hold before
+/// it then after it.
+fn drop_repeated<R: RegInfo>(info: &R, out: &mut Vec<R::Inst>, starts: &mut [u32], same: &mut Held<R::Inst>) {
     let mut kept = vec![true; out.len()];
     for (i, inst) in out.iter_mut().enumerate() {
         let Some(m) = info.slot_move(inst) else {
-            if let Some(slot) = info.slot_changed(inst) {
-                same.retain(|s| slot < s.2 || s.2 + s.1.slots() <= slot);
+            if let Some((d, s)) = inst.as_move() {
+                kept[i] = d == s || !same.copied(d.num(), s.num(), discriminant(inst));
+                continue;
             }
-            if !same.is_empty() {
+            if let Some(slot) = info.slot_changed(inst) {
+                same.slots.retain(|s| slot < s.2 || s.2 + s.1.slots() <= slot);
+            }
+            if !(same.slots.is_empty() && same.pairs.is_empty()) {
                 let mut lost = inst.clobbers() | inst.lost();
                 inst.regs(&mut |r, a| {
                     if a != Access::Use {
                         lost |= 1u128 << r.num();
                     }
                 });
-                same.retain(|s| lost & (1u128 << s.0) == 0);
+                same.lose(lost);
             }
             continue;
         };
         let this = (m.reg, m.class, m.slot);
-        if same.contains(&this) {
+        if same.slots.contains(&this) {
             kept[i] = false;
             continue;
         }
         let end = m.slot + m.class.slots();
-        same.retain(|s| if m.spill { s.2 + s.1.slots() <= m.slot || end <= s.2 } else { s.0 != m.reg });
-        same.push(this);
+        if m.spill {
+            same.slots.retain(|s| s.2 + s.1.slots() <= m.slot || end <= s.2);
+        } else {
+            same.lose(1 << m.reg);
+        }
+        same.slots.push(this);
     }
     // The spills whose slot is written again before anything reads it.
     let mut again: Vec<(u32, u32)> = vec![];
@@ -4199,7 +4244,7 @@ mod tests {
             T::Reload(0, 5),
         ];
         let mut starts: Vec<u32> = (0..=11).collect();
-        drop_repeated(&Shared, &mut out, &mut starts, &mut vec![]);
+        drop_repeated(&Shared, &mut out, &mut starts, &mut Held::nothing());
         let left = [
             T::Reload(0, 5),
             T::Use(r(0)),
@@ -4235,9 +4280,40 @@ mod tests {
         ];
         let mut starts: Vec<u32> = (0..=10).collect();
         let left: Vec<T> = out[1..].to_vec();
-        drop_repeated(&InSlots, &mut out, &mut starts, &mut vec![]);
+        drop_repeated(&InSlots, &mut out, &mut starts, &mut Held::nothing());
         assert_eq!(out, left);
         assert_eq!(starts, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// A copy to a register that already holds the value, by any chain of
+    /// copies, is left out; not after a write of one of the two.
+    #[test]
+    fn copies_of_what_is_there_are_left_out() {
+        let r = |n: u8| Reg::phys(n);
+        let mut out = vec![
+            T::Mov(r(3), r(0)),
+            T::Mov(r(0), r(3)),
+            T::Mov(r(2), r(3)),
+            T::Mov(r(0), r(2)),
+            T::Def(r(3)),
+            T::Mov(r(2), r(0)),
+            T::Mov(r(0), r(3)),
+            T::Reload(3, 5),
+            T::Mov(r(0), r(3)),
+            T::Mov(r(3), r(0)),
+        ];
+        let mut starts: Vec<u32> = (0..=10).collect();
+        drop_repeated(&Shared, &mut out, &mut starts, &mut Held::nothing());
+        let left = [
+            T::Mov(r(3), r(0)),
+            T::Mov(r(2), r(3)),
+            T::Def(r(3)),
+            T::Mov(r(0), r(3)),
+            T::Reload(3, 5),
+            T::Mov(r(0), r(3)),
+        ];
+        assert_eq!(out, left);
+        assert_eq!(starts, [0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6]);
     }
 
     #[test]

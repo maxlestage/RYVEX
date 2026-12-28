@@ -1700,3 +1700,93 @@ b7:
     assert!(!code.windows(3).any(|w| w[0] == 0x83 && w[1] >= 0xf8 && w[2] == 7), "{code:02x?}");
     check("all_in_a_table", &text);
 }
+
+/// Comparisons whose 0 or 1 is stored, or tested with other bits: `setcc`
+/// alone writes the byte read, no `movzx` after it. The one also read as a
+/// whole integer keeps its own.
+#[test]
+fn comparisons_read_as_a_byte() {
+    let text = r#"
+data mut @flags align 1 = zeroes 8
+fn @both(i32, i32, i32, f64) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:f64 = param 3
+  v4:ptr = addr @flags
+  v5:i8 = icmp eq v0, v1
+  v6:i32 = zext v5
+  v7:i32 = and v6, v2
+  br v7, b1, b2
+b1:
+  v8:i8 = fcmp oeq v3, v3
+  store v8, v4+1
+  v9:i8 = icmp slt v0, v2
+  store v9, v4+2
+  v10:i32 = iconst 40
+  ret v10
+b2:
+  v11:i8 = icmp ugt v0, v1
+  v12:i8 = icmp slt v1, v2
+  v13:i8 = and v11, v12
+  br v13, b3, b4
+b3:
+  v14:i32 = iconst 30
+  ret v14
+b4:
+  v15:i32 = iconst 0
+  ret v15
+}
+fn @kept(i32, i32, i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = param 2
+  v3:i8 = icmp eq v0, v1
+  v4:i32 = zext v3
+  v5:i32 = and v4, v2
+  br v5, b1, b2
+b1:
+  v6:i32 = add v4, v1
+  ret v6
+b2:
+  ret v4
+}
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 513
+  v1:i32 = iconst 256
+  v2:i32 = iconst 515
+  v3:f64 = fconst 1.5
+  v4:i32 = call @both(v0, v0, v2, v3)
+  v5:i32 = call @both(v0, v0, v1, v3)
+  v6:i32 = call @both(v0, v1, v2, v3)
+  v7:i32 = call @kept(v1, v1, v0)
+  v8:i32 = call @kept(v1, v1, v1)
+  v9:i32 = call @kept(v0, v1, v0)
+  v10:ptr = addr @flags
+  v11:i32 = load v10
+  v12:i32 = iconst 8
+  v13:i32 = lshr v11, v12
+  v14:i32 = add v4, v5
+  v15:i32 = add v14, v6
+  v16:i32 = add v15, v7
+  v17:i32 = add v16, v8
+  v18:i32 = add v17, v9
+  v19:i32 = add v18, v13
+  v20:i32 = lshr v19, v12
+  v21:i32 = xor v19, v20
+  v22:i32 = iconst 255
+  v23:i32 = and v21, v22
+  ret v23
+}
+"#;
+    check("bytes", text);
+    let m = parse::module(text).unwrap();
+    let movzx = |name: &str| {
+        let code = ryvex_x64::compile_function(m.function(name).unwrap()).unwrap().code;
+        code.windows(2).filter(|w| w == &[0x0f, 0xb6]).count()
+    };
+    assert_eq!((movzx("both"), movzx("kept")), (0, 1));
+}

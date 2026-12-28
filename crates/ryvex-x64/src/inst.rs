@@ -532,10 +532,12 @@ pub enum Inst {
         index: Option<(Reg, u8)>,
         disp: i32,
     },
-    /// `setcc` then `movzx`: 0 or 1 in the whole register.
+    /// `setcc` then, `clear`, `movzx`: 0 or 1 in the whole register, or
+    /// else in its low byte, the others being as before.
     Setcc {
         cc: Cc,
         dst: Reg,
+        clear: bool,
     },
     Cmov {
         cc: Cc,
@@ -3410,10 +3412,12 @@ impl Asm {
                 self.rr(p, w, &[0xf7], Reg::phys(if *signed { 5 } else { 4 }), *src, false)
             }
             Inst::Lea { s, dst, base, index, disp } => self.lea(*s, *dst, *base, *index, *disp),
-            Inst::Setcc { cc, dst } => {
+            Inst::Setcc { cc, dst, clear } => {
                 self.rr(None, false, &[0x0f, 0x90 + *cc as u8], Reg::phys(0), *dst, true);
                 // movzx r32, r8
-                self.rr(None, false, &[0x0f, 0xb6], *dst, *dst, true);
+                if *clear {
+                    self.rr(None, false, &[0x0f, 0xb6], *dst, *dst, true);
+                }
             }
             Inst::Cmov { cc, s, dst, src } => {
                 let (p, w) = Asm::size_prefix(*s);
