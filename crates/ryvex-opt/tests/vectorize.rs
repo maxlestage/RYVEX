@@ -592,6 +592,28 @@ fn reductions() {
     refused(&sum("i32", "v28:i32 = add v20, v25\n  v29:i8 = icmp sgt v28, v20\n  v30:i32 = select v29, v28, v20"), why);
 }
 
+/// Several reductions of one loop are written in the same order each time:
+/// the same program gives the same object.
+#[test]
+fn the_same_code_each_time() {
+    let of = |f: &dyn Fn(u32) -> String| (0..6).map(f).collect::<Vec<_>>().join("\n");
+    let phis = of(&|k| format!("  v{}:i32 = phi [b0: v19], [b1: v{}]", 20 + k, 40 + k));
+    let ops = of(&|k| format!("  v{}:i32 = {} v{}, v33", 40 + k, ["add", "xor", "or"][k as usize % 3], 20 + k));
+    let body =
+        format!("  v30:i64 = add v7, v10\n  v31:ptr = bitcast v30\n  v32:i8 = load v31\n  v33:i32 = zext v32\n{ops}");
+    let ends = of(&|k| format!("  v{}:i32 = phi [b0: v19], [b1: v{}]", 50 + k, 40 + k));
+    let sums = of(&|k| format!("  v{}:i32 = add v{}, v{}", 61 + k, if k == 0 { 50 } else { 60 + k }, 50 + k));
+    let after = format!("{ends}\n{sums}\n  v70:i64 = zext v66\n  ret v70");
+    let text = a_loop("  v19:i32 = iconst 7", &phis, &body, &after);
+    check(&text, 16);
+    for vectors in EACH {
+        let first = vectorized(&text, vectors).1.to_string();
+        for _ in 0..20 {
+            assert!(vectorized(&text, vectors).1.to_string() == first, "{vectors:?}");
+        }
+    }
+}
+
 /// Numbers computed in lanes narrower than their type: the counts of
 /// shifts, the signs and the comparisons are those of the type.
 #[test]

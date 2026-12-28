@@ -110,7 +110,7 @@ use crate::util::{const_bits, int_const, mask, phi_count, pointer_mask};
 use reduce::Reduction;
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
 use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Lane, Term, Type, Value, Vectors};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The instructions of a loop taken, at most.
 const MAX_BODY: usize = 96;
@@ -610,7 +610,9 @@ struct Plan {
     /// much ([`Steps::step`]).
     steps: HashMap<Value, u64>,
     trip: trip::Trip,
-    reductions: HashMap<Value, Reduction>,
+    /// In the order of the values: the code made of them is the same each
+    /// time.
+    reductions: BTreeMap<Value, Reduction>,
     widths: widths::Widths,
     deps: deps::Deps,
     /// The extensions of counters that must not wrap.
@@ -642,7 +644,7 @@ impl Plan {
             }
         };
         let users = reduce::Users::new(f, &s);
-        let mut reductions = HashMap::new();
+        let mut reductions = BTreeMap::new();
         for &p in &s.phis {
             if !steps.counters.contains_key(&p) {
                 if s.exits.len() > 1 {

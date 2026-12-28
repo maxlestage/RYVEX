@@ -27,7 +27,7 @@ use super::{Choice, Steps, lane_type};
 use crate::util::{int_const, mask};
 use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value, Vectors};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The smallest and the largest value of an integer, read as signed.
 type Range = (i128, i128);
@@ -113,7 +113,7 @@ pub(super) struct Widths {
     pub short: Vec<Value>,
     /// The sums made by pairs of lanes. Their lanes in `of` are those of the
     /// sum.
-    pub pairs: HashMap<Value, Pairs>,
+    pub pairs: BTreeMap<Value, Pairs>,
     /// The counters read as numbers by the vectors.
     pub counters: Vec<Value>,
     /// The instructions of a turn of the vector loop, and those of a turn
@@ -123,7 +123,7 @@ pub(super) struct Widths {
 
 struct Widen<'a, 'b> {
     st: &'b Steps<'a>,
-    reductions: &'b HashMap<Value, Reduction>,
+    reductions: &'b BTreeMap<Value, Reduction>,
     deps: &'b Deps,
     search: Option<&'b Search>,
     vectors: Vectors,
@@ -185,7 +185,7 @@ fn fit(r: Range) -> u32 {
 impl Widths {
     pub(super) fn of(
         st: &Steps,
-        reductions: &HashMap<Value, Reduction>,
+        reductions: &BTreeMap<Value, Reduction>,
         deps: &Deps,
         search: Option<&Search>,
         vectors: Vectors,
@@ -200,7 +200,7 @@ impl Widths {
             logical: vec![],
             whole: HashMap::new(),
             short: vec![],
-            pairs: HashMap::new(),
+            pairs: BTreeMap::new(),
             counters: vec![],
             costs: (0, 0),
         };
