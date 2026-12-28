@@ -137,6 +137,8 @@ use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 pub(crate) struct Regs {
     pub(crate) rbp: bool,
     pub(crate) last: bool,
+    /// The virtual registers whose high halves are zeros ([`low_only`]).
+    pub(crate) low: Vec<bool>,
 }
 
 const INT_REGS: [u8; 13] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15, RBP];
@@ -193,11 +195,15 @@ impl RegInfo for Regs {
     }
 
     fn in_slot(&self, inst: &Inst, reg: regalloc::Reg, slot: u32) -> Option<Inst> {
-        in_slot(inst, reg, slot)
+        in_slot(inst, reg, slot, self.low[reg.vindex()])
     }
 
     fn slot_named(&self, inst: &Inst) -> bool {
         names_slot(inst)
+    }
+
+    fn own_slot(&self, inst: &Inst) -> Option<u32> {
+        own_slot(inst)
     }
 
     fn slot_changed(&self, inst: &Inst) -> Option<u32> {
@@ -455,7 +461,9 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     rip_operands(&mut lowered.code.blocks, true);
     frame_operands(&mut lowered.code.blocks);
     let going_on = if unit { Some(GoingOn::of(f, &prepared, &mut lowered)?) } else { None };
-    let alloc = regalloc::allocate(&Regs { rbp: !pointer && !dynamic, last: scratch == Conv::SysV }, &mut lowered.code);
+    let low = low_only(&lowered.code.blocks, lowered.code.classes.len());
+    let regs = Regs { rbp: !pointer && !dynamic, last: scratch == Conv::SysV, low };
+    let alloc = regalloc::allocate(&regs, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     // The frame, below rbp (or where it would be): saved registers, slots,

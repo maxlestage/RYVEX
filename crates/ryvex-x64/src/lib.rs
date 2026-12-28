@@ -29,6 +29,9 @@ struct Regs {
     /// Whether the function calls `setjmp`, whose second return finds the
     /// values in memory as they are then.
     twice: bool,
+    /// The virtual registers whose high halves are zeros
+    /// ([`inst::low_only`]).
+    low: Vec<bool>,
 }
 
 const INT_REGS: [u8; 13] = [RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15, RBP];
@@ -85,11 +88,15 @@ impl RegInfo for Regs {
     }
 
     fn in_slot(&self, inst: &Inst, reg: regalloc::Reg, slot: u32) -> Option<Inst> {
-        in_slot(inst, reg, slot)
+        in_slot(inst, reg, slot, self.low[reg.vindex()])
     }
 
     fn slot_named(&self, inst: &Inst) -> bool {
         names_slot(inst)
+    }
+
+    fn own_slot(&self, inst: &Inst) -> Option<u32> {
+        own_slot(inst)
     }
 
     fn slot_changed(&self, inst: &Inst) -> Option<u32> {
@@ -219,10 +226,11 @@ fn compile_function_unwind(
     rewrite(&mut lowered);
     rip_operands(&mut lowered.code.blocks, os != Os::Macos);
     frame_operands(&mut lowered.code.blocks);
+    let low = inst::low_only(&lowered.code.blocks, lowered.code.classes.len());
     let alloc = if windows {
-        regalloc::allocate(&win64::Regs { rbp: !pointer, last: true }, &mut lowered.code)
+        regalloc::allocate(&win64::Regs { rbp: !pointer, last: true, low }, &mut lowered.code)
     } else {
-        regalloc::allocate(&Regs { rbp: !pointer, twice: f.calls_returns_twice() }, &mut lowered.code)
+        regalloc::allocate(&Regs { rbp: !pointer, twice: f.calls_returns_twice(), low }, &mut lowered.code)
     };
     three_operand_adds(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);

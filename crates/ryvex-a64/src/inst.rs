@@ -991,6 +991,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn lands(&self) -> bool {
+        matches!(self, Inst::Landing)
+    }
+
     fn as_move(&self) -> Option<(Reg, Reg)> {
         match self {
             Inst::Mov { wide: true, dst, src } | Inst::MovF { dst, src } | Inst::MovV { dst, src } => {

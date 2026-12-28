@@ -1658,6 +1658,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn lands(&self) -> bool {
+        matches!(self, Inst::Landing)
+    }
+
     fn as_move(&self) -> Option<(Reg, Reg)> {
         match self {
             Inst::Mov { s: Size::Q, dst, src } | Inst::MovF { dst, src } | Inst::MovY { dst, src } => {
@@ -1841,21 +1845,22 @@ pub fn frame_operands(blocks: &mut [VBlock<Inst>]) {
 /// The instruction that reads, or changes, the value of the register `r` in
 /// the spill slot that holds it, where `inst` names it, if there is one
 /// ([`regalloc::RegInfo::in_slot`]). The slot has the 8 bytes of a register:
-/// an operation of 32 bits, which clears the high ones, changes it in a
-/// register only.
-pub fn in_slot(inst: &Inst, r: Reg, slot: u32) -> Option<Inst> {
+/// an operation of 32 bits, which clears the high ones, changes it there
+/// only when they are zeros already (`low`, see [`low_only`]).
+pub fn in_slot(inst: &Inst, r: Reg, slot: u32, low: bool) -> Option<Inst> {
     let (base, index, off) = (Reg::phys(RIP), None, 0);
     let wide = |s: Size| matches!(s, Size::D | Size::Q);
+    let whole = |s: Size| s == Size::Q || s == Size::D && low;
     let new = match *inst {
         Inst::Alu { op, s, dst, src } if src == r && dst != r && (wide(s) || op == Alu::Cmp) => {
             Inst::AluMem { op, s, dst, base, index, off }
         }
-        Inst::Alu { op, s, dst, src } if dst == r && src != r && (s == Size::Q || op == Alu::Cmp) => {
+        Inst::Alu { op, s, dst, src } if dst == r && src != r && (whole(s) || op == Alu::Cmp) => {
             Inst::AluToMem { op, s, src, base, index, off }
         }
         Inst::Cmp { s, a, b } if b == r && a != r => Inst::AluMem { op: Alu::Cmp, s, dst: a, base, index, off },
         Inst::Cmp { s, a, b } if a == r && b != r => Inst::AluToMem { op: Alu::Cmp, s, src: b, base, index, off },
-        Inst::AluImm { op, s, dst, imm } if dst == r && (s == Size::Q || op == Alu::Cmp && s != Size::W) => {
+        Inst::AluImm { op, s, dst, imm } if dst == r && (whole(s) || op == Alu::Cmp && s != Size::W) => {
             Inst::AluImmToMem { op, s, imm, base, index, off }
         }
         Inst::CmpImm { s, a, imm } if a == r && s != Size::W => {
@@ -1885,6 +1890,68 @@ pub fn in_slot(inst: &Inst, r: Reg, slot: u32) -> Option<Inst> {
         _ => return None,
     };
     Some(Inst::AtFrame { at: FrameRef::Spill(slot), inst: Box::new(new) })
+}
+
+/// The virtual registers whose high 32 bits are zeros wherever they are
+/// written, and stay so when an operation of 32 bits that changes them does
+/// it in their spill slot, where it leaves these bits as they are
+/// ([`in_slot`]). All are taken to be such, then those written by something
+/// else are not, nor those copied from them.
+pub fn low_only(blocks: &[VBlock<Inst>], n: usize) -> Vec<bool> {
+    let mut low = vec![true; n];
+    let mut copies: Vec<(usize, usize)> = vec![];
+    for whole in blocks.iter().flat_map(|b| &b.insts) {
+        // The instruction itself, where its operand is in the frame or
+        // reached from rip.
+        let inst = match whole {
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => &**inst,
+            _ => whole,
+        };
+        let clears = match *inst {
+            Inst::Mov { s: Size::Q, dst, src } if dst.is_virt() && src.is_virt() => {
+                copies.push((dst.vindex(), src.vindex()));
+                true
+            }
+            Inst::MovImm { imm, .. } | Inst::MovImmKeepFlags { imm, .. } => imm >> 32 == 0,
+            Inst::Mov { s, .. }
+            | Inst::Alu { s, .. }
+            | Inst::AluImm { s, .. }
+            | Inst::AluMem { s, .. }
+            | Inst::Imul { s, .. }
+            | Inst::ImulImm { s, .. }
+            | Inst::ImulMem { s, .. }
+            | Inst::ImulImmMem { s, .. }
+            | Inst::Lea { s, .. }
+            | Inst::Cmov { s, .. }
+            | Inst::Shift { s, .. }
+            | Inst::ShiftImm { s, imm: 1.., .. }
+            | Inst::Neg { s, .. }
+            | Inst::Not { s, .. }
+            | Inst::LoadS { to: s, .. } => s == Size::D,
+            Inst::Load { s, .. } => s != Size::Q,
+            Inst::Ext { signed: false, .. } | Inst::ExtD { .. } => true,
+            _ => false,
+        };
+        if !clears {
+            let mut inst = inst.clone();
+            inst.regs(&mut |r, a| {
+                if r.is_virt() && a != Access::Use {
+                    low[r.vindex()] = false;
+                }
+            });
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(dst, src) in &copies {
+            if low[dst] && !low[src] {
+                low[dst] = false;
+                changed = true;
+            }
+        }
+    }
+    low
 }
 
 /// Whether an instruction reads or writes a spill slot.
@@ -2272,9 +2339,23 @@ impl Frame {
     pub fn offset(&self, at: FrameRef) -> i32 {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
+            FrameRef::Spill(i) if i >= OF_CALLER => self.offset(FrameRef::InArg(i - OF_CALLER)),
             FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
             FrameRef::InArg(i) => 16 + 8 * i as i32,
         }
+    }
+}
+
+/// The number, among the spill slots, of the first argument the caller gave
+/// on the stack ([`own_slot`]).
+const OF_CALLER: u32 = 1 << 30;
+
+/// The slot of an argument given on the stack, where it may stay
+/// ([`regalloc::RegInfo::own_slot`]).
+pub fn own_slot(inst: &Inst) -> Option<u32> {
+    match *inst {
+        Inst::LoadFrame { at: FrameRef::InArg(k), .. } => Some(OF_CALLER + k),
+        _ => None,
     }
 }
 
@@ -4134,7 +4215,7 @@ mod tests {
             asm.emit(inst, &frame, None);
             asm.code
         };
-        let there = |inst: Inst| in_slot(&inst, v, 1).map(|i| (code(&i), slot_changed(&i)));
+        let there = |inst: Inst| in_slot(&inst, v, 1, false).map(|i| (code(&i), slot_changed(&i)));
         let (d, q) = (Size::D, Size::Q);
         // add eax, [rbp - 16]; add [rbp - 16], rax
         assert_eq!(there(Inst::Alu { op: Alu::Add, s: d, dst: a, src: v }), Some((vec![0x03, 0x45, 0xf0], None)));
@@ -4143,6 +4224,14 @@ mod tests {
         // One of 32 bits clears the high half of a register, not of a slot.
         assert_eq!(there(Inst::Alu { op: Alu::Add, s: d, dst: v, src: a }), None);
         assert_eq!(there(Inst::AluImm { op: Alu::Add, s: d, dst: v, imm: 1 }), None);
+        // But where the high half of the slot is zeros: add dword [rbp - 16],
+        // eax / 1.
+        let there_low = |inst: Inst| in_slot(&inst, v, 1, true).map(|i| (code(&i), slot_changed(&i)));
+        let add = Inst::Alu { op: Alu::Add, s: d, dst: v, src: a };
+        assert_eq!(there_low(add), Some((vec![0x01, 0x45, 0xf0], Some(1))));
+        let add = Inst::AluImm { op: Alu::Add, s: d, dst: v, imm: 1 };
+        assert_eq!(there_low(add), Some((vec![0x83, 0x45, 0xf0, 1], Some(1))));
+        assert_eq!(there_low(Inst::AluImm { op: Alu::Add, s: Size::W, dst: v, imm: 1 }), None);
         assert_eq!(there(Inst::Alu { op: Alu::Add, s: q, dst: v, src: v }), None);
         // add qword [rbp - 16], 1
         let add = Inst::AluImm { op: Alu::Add, s: q, dst: v, imm: 1 };
@@ -4173,6 +4262,33 @@ mod tests {
         let add = Inst::FAlu { op: FOp::Add, double: true, dst: x, src: v };
         assert_eq!(there(add), Some((vec![0xf2, 0x0f, 0x58, 0x45, 0xf0], None)));
         assert_eq!(there(Inst::Mov { s: q, dst: a, src: v }), None);
+    }
+
+    /// The registers whose high halves are zeros: written by operations of
+    /// 32 bits, unsigned loads and copies of such registers, whichever comes
+    /// first.
+    #[test]
+    fn registers_of_low_halves() {
+        let r = |n| Reg::virt(n);
+        let (d, q) = (Size::D, Size::Q);
+        let insts = vec![
+            // 0 and 1 copy each other; 2 copies 3, an argument.
+            Inst::Mov { s: q, dst: r(0), src: r(1) },
+            Inst::Mov { s: q, dst: r(2), src: r(3) },
+            Inst::Mov { s: q, dst: r(3), src: Reg::phys(RDI) },
+            Inst::Load { s: d, dst: r(1), base: r(3), index: None, off: 0 },
+            Inst::AluImm { op: Alu::Add, s: d, dst: r(1), imm: -1 },
+            Inst::Mov { s: q, dst: r(1), src: r(0) },
+            // The operation clears the high half of a register, not of a slot.
+            Inst::AluImm { op: Alu::Add, s: d, dst: r(2), imm: 1 },
+            Inst::MovImm { dst: r(4), imm: 0xffff_ffff },
+            Inst::MovImm { dst: r(5), imm: 1 << 32 },
+            Inst::Ext { signed: true, from: d, dst: r(6), src: r(0) },
+            Inst::Load { s: d, dst: r(7), base: r(3), index: None, off: 0 },
+            Inst::AluImm { op: Alu::Add, s: q, dst: r(7), imm: 1 },
+        ];
+        let blocks = [VBlock { insts, succs: vec![], marks: vec![] }];
+        assert_eq!(low_only(&blocks, 8), [true, true, false, false, true, false, false, false]);
     }
 
     /// What reads and writes a variable reaches it from the frame, with an

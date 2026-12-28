@@ -290,33 +290,43 @@ impl Recorder {
         loc: &dyn Fn(Value, Location) -> Option<Loc>,
     ) -> Vec<ValueRange> {
         let Some(homes) = alloc.homes.as_ref().filter(|_| self.on) else { return vec![] };
-        // The first position of each block, before allocation.
+        // The first position of each part of a block, before allocation.
         let mut block_start = vec![];
         let mut n = 0u32;
         for s in &homes.starts {
             block_start.push(n);
             n += s.len() as u32 - 1;
         }
-        // The block of instruction `g` of before, and its index there.
+        // The part of instruction `g` of before, and its index there.
         let place = |g: u32| -> Option<(usize, usize)> {
             let b = block_start.partition_point(|&s| s <= g).checked_sub(1)?;
             Some((b, (g - block_start[b]) as usize))
         };
-        // The place of block `b` in the order the blocks were assembled.
-        let assembled = |b: usize| match &self.placed {
-            Some(placed) => placed.get(b).copied(),
-            None => Some(b),
+        // The place of the block of part `b` in the order the blocks were
+        // assembled.
+        let assembled = |b: usize| {
+            let block = homes.parts.get(b)?.0;
+            match &self.placed {
+                Some(placed) => placed.get(block).copied(),
+                None => Some(block),
+            }
         };
-        // The offsets where instruction `i` of block `b` of before starts
+        // The offsets where instruction `i` of part `b` of before starts
         // and ends: its code, with its reloads and spills.
         let bounds = |b: usize, i: usize| -> Option<(u32, u32)> {
             let (starts, offsets) = (homes.starts.get(b)?, self.offsets.get(assembled(b)?)?);
-            Some((*offsets.get(*starts.get(i)? as usize)?, *offsets.get(*starts.get(i + 1)? as usize)?))
+            let at = |i: usize| offsets.get((homes.parts[b].1 + starts.get(i)?) as usize).copied();
+            Some((at(i)?, at(i + 1)?))
         };
-        // The code of a whole block: from its first instruction to its end.
+        // The code of a whole part: from its first instruction to its end,
+        // which is that of its block for the last one.
         let whole = |b: usize| -> Option<(u32, u32)> {
             let offsets = self.offsets.get(assembled(b)?)?;
-            Some((*offsets.first()?, *offsets.last()?))
+            let end = match homes.parts.get(b + 1) {
+                Some(&(block, at)) if block == homes.parts[b].0 => *offsets.get(at as usize)?,
+                _ => *offsets.last()?,
+            };
+            Some((*offsets.get(homes.parts[b].1 as usize)?, end))
         };
         // The code of each instruction of the IR: its value is not there
         // before its end, even when its register already is (the copy of an
@@ -385,7 +395,7 @@ impl Recorder {
                 // the other in the code too: each run is a range.
                 let mut run = sb;
                 for b in sb..=eb {
-                    let next = |(x, y)| x + 1 == y && there(b) == there(b + 1);
+                    let next = |(x, y)| (x == y || x + 1 == y) && there(b) == there(b + 1);
                     if b < eb && assembled(b).zip(assembled(b + 1)).is_some_and(next) {
                         continue;
                     }

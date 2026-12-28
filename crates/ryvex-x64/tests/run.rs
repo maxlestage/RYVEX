@@ -766,6 +766,42 @@ b0:
     assert_eq!(e.to_string(), "@eighth: stackargs 48: x86-64 Windows has 32 bytes below the arguments on the stack");
 }
 
+/// Fourteen arguments read after a call: those of the stack stay where the
+/// caller put them, the function writes none of them again; an `i32` among
+/// them is cleared of what is above it.
+#[test]
+fn arguments_stay_on_the_stack() {
+    let types = |n: usize| if n == 9 { "i32" } else { "i64" };
+    let of = |f: &dyn Fn(usize) -> String| (0..14).map(f).collect::<Vec<_>>().join(", ");
+    let mut text =
+        String::from("fn @twice(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = add v0, v0\n  ret v1\n}\n\n");
+    text += &format!("fn @many({}) -> i64 {{\nb0:\n", of(&|n| types(n).into()));
+    (0..14).for_each(|n| text += &format!("  v{n}:{} = param {n}\n", types(n)));
+    text += "  v14:i64 = iconst 3\n  v15:i64 = zext v9\n  v16:i64 = call @twice(v0)\n";
+    let mut last = 16;
+    for n in 0..14 {
+        let arg = if n == 9 { 15 } else { n };
+        text += &format!("  v{}:i64 = mul v{last}, v14\n  v{}:i64 = add v{}, v{arg}\n", last + 1, last + 2, last + 1);
+        last += 2;
+    }
+    text += &format!("  ret v{last}\n}}\n\nexport fn @main() -> i32 {{\nb0:\n");
+    (0..14).for_each(|n| text += &format!("  v{n}:{} = iconst {}\n", types(n), 7 * n + 1));
+    text += &format!("  v14:i64 = call @many({})\n", of(&|n| format!("v{n}")));
+    let want = (0..14).fold(2u64, |x, n| 3 * x + 7 * n + 1);
+    text += &format!("  v15:i64 = iconst {want}\n  v16:i64 = sub v14, v15\n  v17:i8 = icmp ne v16, v18\n");
+    let text = text.replace("  v16:i64 = sub", "  v18:i64 = iconst 0\n  v16:i64 = sub")
+        + "  v19:i32 = zext v17\n  ret v19\n}\n";
+    let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify::module(&m).unwrap();
+    check("args", &text);
+    // mov [rsp + n], r10 (or r11): what a value copied from the stack to
+    // the stack takes.
+    let code = ryvex_x64::compile_function(m.function("many").unwrap()).unwrap().code;
+    let stored =
+        code.windows(4).filter(|w| w[0] == 0x4c && w[1] == 0x89 && matches!(w[2], 0x54 | 0x5c) && w[3] == 0x24);
+    assert_eq!(stored.count(), 0);
+}
+
 /// `ctz`, `clz` and `bswap` on edge values and in a loop.
 #[test]
 fn operations_on_bits() {
