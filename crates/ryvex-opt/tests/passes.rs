@@ -5447,3 +5447,64 @@ b0:
         assert!(calls("ping") > 0 && calls("pong") > 0, "{m}");
     }
 }
+
+/// `if (p[1] == p[1 - d]) return p + 1;`: the loads have the 1 as their
+/// offset, and the sum is made where it is returned. Where the block reads
+/// the sum otherwise (it stores it), or where the offset would be too far,
+/// nothing changes.
+#[test]
+fn sink_leaves_the_offset_of_an_address_to_its_accesses() {
+    let text = |by: u64, more: &str| {
+        format!(
+            "export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 8192, 8
+  v2:ptr = slot 8, 8
+  v3:i64 = iconst 77
+  store v3, v1+40
+  store v3, v1+24
+  v4:i64 = bitcast v1
+  v5:i64 = iconst 3
+  v6:i64 = shl v0, v5
+  v7:i64 = add v4, v6
+  v8:i64 = iconst {by}
+  v9:i64 = add v7, v8
+  v10:ptr = bitcast v9
+  v11:i64 = load v10
+  v12:i64 = iconst -16
+  v13:i64 = mul v12, v0
+  v14:i64 = add v9, v13
+  v15:ptr = bitcast v14
+  v16:i64 = load v15
+  store v11, v15+8
+{more}  v17:i64 = xor v11, v16
+  v18:i64 = load v2
+  v19:i64 = add v17, v18
+  br v19, b1, b2
+b1:
+  ret v19
+b2:
+  v20:i64 = sub v9, v4
+  ret v20
+}}
+"
+        )
+    };
+    let of = |by: u64, more: &str| {
+        let (m, ..) = ran_as_before(&text(by, more), &[sink::run], &[1, 2, 3]);
+        let mut offsets = vec![];
+        for &v in &m.functions[0].blocks[0].insts {
+            if let Inst::Load(_, off) = *m.functions[0].inst(v) {
+                offsets.push(off);
+            }
+        }
+        let adds = blocks_of(&m.functions[0], |i| matches!(i, Inst::Bin(BinOp::Add, ..)));
+        (offsets, adds.iter().filter(|&&b| b == 2).count())
+    };
+    assert_eq!(of(32, ""), (vec![32, 32, 0], 1));
+    assert_eq!(of(4096, ""), (vec![0, 0, 0], 0));
+    assert_eq!(of(32, "  store v9, v2\n"), (vec![0, 0, 0], 0));
+    // The marks for a debugger change nothing of it.
+    assert_eq!(of(32, "  debug 0, v14\n"), (vec![32, 32, 0], 1));
+}

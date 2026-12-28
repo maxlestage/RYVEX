@@ -13,6 +13,11 @@
 //! are read). The last instructions go first, so that what they read may
 //! follow them.
 //!
+//! A sum of 64 bits that the loads and the stores of its block have as their
+//! address, and that only other blocks read otherwise, goes too: `p + 1` in
+//! `if (p[1] == p[1 - d]) f(p + 1);` is the offset of both loads (see
+//! [`offsets`]).
+//!
 //! It runs once the rest is done: [`crate::licm`] would take back from the
 //! loops what goes in them. The marks for a debugger do not count as readers:
 //! the variable has its value from where the value is computed on, and none
@@ -20,7 +25,7 @@
 
 use crate::util::{forget_removed, phis};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
-use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
+use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Term, Type, Value, Wrap};
 
 /// The most copies of an instruction: past the first, each makes the code
 /// longer.
@@ -37,6 +42,7 @@ pub fn run(f: &mut Function) -> bool {
         return false;
     }
     let often = frequencies(f, &cfg);
+    let folded = offsets(f, &cfg, &often);
     // The blocks that read each value, each once: where a phi takes one, the
     // block it comes from.
     let mut readers: Vec<Vec<Block>> = vec![vec![]; f.insts.len()];
@@ -61,7 +67,7 @@ pub fn run(f: &mut Function) -> bool {
         }
     }
     let mut gone = vec![false; f.insts.len()];
-    let mut changed = false;
+    let mut changed = folded;
     for &b in cfg.rpo.iter().rev() {
         for i in (0..f.block(b).insts.len()).rev() {
             let v = f.block(b).insts[i];
@@ -104,6 +110,149 @@ pub fn run(f: &mut Function) -> bool {
         forget_removed(f, |x| gone.get(x.index()).is_some_and(|&g| g));
     }
     changed
+}
+
+/// The offsets that the loads and the stores of every target have room for.
+const NEAR: std::ops::RangeInclusive<i64> = -256..=2047;
+
+/// What reads a value: an instruction, or something else (a phi, on the way
+/// from the block; what ends the block).
+type Reader = (Block, Option<Value>);
+
+/// For each sum `y = x + k` of an `i64` and a constant that nothing in its
+/// block reads but as the address of loads and stores, or in the sum with
+/// another value that is only such an address, and that the others blocks
+/// read less often: `k` goes to the offsets of these accesses, whose
+/// addresses are made of `x`. Returns whether the function changed; `y` is
+/// then read nowhere in its block.
+fn offsets(f: &mut Function, cfg: &Cfg, often: &[f64]) -> bool {
+    let mut readers: Vec<Vec<Reader>> = vec![vec![]; f.insts.len()];
+    for &b in &cfg.rpo {
+        for &v in &f.block(b).insts {
+            match f.inst(v) {
+                Inst::Phi(incoming) => incoming.iter().for_each(|&(p, x)| readers[x.index()].push((p, None))),
+                inst if inst.is_debug() => {}
+                inst => inst.for_each_arg(|x| readers[x.index()].push((b, Some(v)))),
+            }
+        }
+        if let Some(x) = f.block(b).term.arg() {
+            readers[x.index()].push((b, None));
+        }
+    }
+    let mut changed = false;
+    for &b in &cfg.rpo {
+        let mut i = 0;
+        while i < f.block(b).insts.len() {
+            let y = f.block(b).insts[i];
+            i += 1;
+            let Some(plan) = plan(f, &readers, often, b, y) else { continue };
+            changed = true;
+            // The address made of `x` alone: the pointer whose bits it is,
+            // if there is one.
+            if !plan.alone.is_empty() {
+                let base = match *f.inst(plan.x) {
+                    Inst::Cast(CastOp::Bitcast, p) if f.ty(p) == Some(Type::Ptr) => p,
+                    _ => {
+                        let p = f.add_inst(Inst::Cast(CastOp::Bitcast, plan.x), Some(Type::Ptr));
+                        f.block_mut(b).insts.insert(i, p);
+                        p
+                    }
+                };
+                plan.alone.iter().for_each(|&v| move_access(f, v, base, plan.k));
+            }
+            for (sum, z, accesses) in plan.sums {
+                let s = f.add_inst(Inst::Bin(BinOp::Add, plan.x, z, Wrap::default()), Some(Type::I64));
+                let p = f.add_inst(Inst::Cast(CastOp::Bitcast, s), Some(Type::Ptr));
+                let at = f.block(b).insts.iter().position(|&v| v == sum).expect("the sum is in the block");
+                f.block_mut(b).insts.splice(at..at, [s, p]);
+                accesses.iter().for_each(|&v| move_access(f, v, p, plan.k));
+            }
+        }
+    }
+    if changed {
+        crate::dce::run(f);
+    }
+    changed
+}
+
+/// The load or the store `v` reaches its bytes from `base`, `k` further.
+fn move_access(f: &mut Function, v: Value, base: Value, k: i32) {
+    if let Inst::Load(a, off) | Inst::Store(_, a, off) = f.inst_mut(v) {
+        *a = base;
+        *off += k;
+    }
+}
+
+/// How the readers of a sum `y = x + k` in its block do without it.
+struct Plan {
+    x: Value,
+    k: i32,
+    /// The accesses at `y`.
+    alone: Vec<Value>,
+    /// The sums of `y` and another value: the sum, that value, and the
+    /// accesses there.
+    sums: Vec<(Value, Value, Vec<Value>)>,
+}
+
+/// See [`offsets`].
+fn plan(f: &Function, readers: &[Vec<Reader>], often: &[f64], b: Block, y: Value) -> Option<Plan> {
+    // (Those made here are not looked at again.)
+    let Inst::Bin(BinOp::Add, x, k, _) = *f.inst(y) else { return None };
+    let of = readers.get(y.index())?;
+    let Inst::Iconst(k) = *f.inst(k) else { return None };
+    let k = k as i64;
+    if f.ty(y) != Some(Type::I64) || !NEAR.contains(&k) || of.is_empty() || matches!(f.inst(x), Inst::Iconst(_)) {
+        return None;
+    }
+    // An access at `p`, near enough once moved.
+    let access = |v: Value, p: Value| match *f.inst(v) {
+        Inst::Load(a, off) => a == p && NEAR.contains(&(i64::from(off) + k)),
+        Inst::Store(what, a, off) => a == p && what != p && NEAR.contains(&(i64::from(off) + k)),
+        _ => false,
+    };
+    let to_ptr = |v: Value| matches!(f.inst(v), Inst::Cast(CastOp::Bitcast, _)) && f.ty(v) == Some(Type::Ptr);
+    let mut plan = Plan { x, k: k as i32, alone: vec![], sums: vec![] };
+    let mut others: Vec<Block> = vec![];
+    for &(at, v) in of {
+        if at != b {
+            others.push(at);
+            continue;
+        }
+        let v = v?;
+        if to_ptr(v) {
+            for &(at, u) in &readers[v.index()] {
+                match u {
+                    _ if at != b => others.push(at),
+                    Some(u) if access(u, v) => plan.alone.push(u),
+                    _ => return None,
+                }
+            }
+            continue;
+        }
+        let Inst::Bin(BinOp::Add, p, q, _) = *f.inst(v) else { return None };
+        let z = if p == y { q } else { p };
+        if z == y || matches!(f.inst(z), Inst::Iconst(_)) {
+            return None;
+        }
+        let mut accesses = vec![];
+        for &(_, c) in &readers[v.index()] {
+            let c = c.filter(|&c| to_ptr(c))?;
+            for &(_, u) in &readers[c.index()] {
+                accesses.push(u.filter(|&u| access(u, c))?);
+            }
+        }
+        plan.sums.push((v, z, accesses));
+    }
+    others.sort_unstable();
+    others.dedup();
+    let all: f64 = others.iter().map(|u| often[u.index()]).sum();
+    let most = if others.len() > 1 { LESS_FOR_COPIES } else { LESS };
+    // The backends find by themselves the sum that is an address alone.
+    let gains = !others.is_empty() && !plan.alone.is_empty() || !plan.sums.is_empty();
+    let sinks = others.len() <= COPIES
+        && all <= most * often[b.index()]
+        && !others.iter().any(|&u| matches!(f.block(u).term, Term::Invoke(..)));
+    (gains && sinks).then_some(plan)
 }
 
 /// Whether an instruction may go: pure, and about one instruction of the
