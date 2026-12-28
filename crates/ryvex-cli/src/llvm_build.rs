@@ -263,6 +263,12 @@ fn compile(
     ))
 }
 
+/// Whether a triple of WebAssembly names a system (`wasm32-wasip1`), as
+/// `wasm32` and `wasm32-unknown-unknown` do not.
+pub fn has_system(triple: &str) -> bool {
+    triple.split('-').skip(1).any(|part| !matches!(part, "unknown" | "none"))
+}
+
 /// Refuses, before the work of LLVM, the links RYVEX does not make for its
 /// objects.
 fn linkable(module: &Module, target: Target, o: &Options) -> Result<(), String> {
@@ -278,7 +284,7 @@ fn linkable(module: &Module, target: Target, o: &Options) -> Result<(), String> 
         // A module alone, whose host gives what it does not define; one for
         // a system is linked with the C library of that system.
         return match module.triple.as_deref() {
-            Some(t) if !t.contains("-unknown-unknown") => {
+            Some(t) if has_system(t) => {
                 Err(format!("{t}: RYVEX does not link with the C library of that system: {object}"))
             }
             _ => Ok(()),

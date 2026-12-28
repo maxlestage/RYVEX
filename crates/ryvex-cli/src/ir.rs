@@ -1080,7 +1080,7 @@ fn build_by_ryvex(
     if c && !object {
         // The host of a module alone gives what it does not define: that of
         // a system is linked with the C library of the system.
-        if let Some(t) = triple_of(file).filter(|t| !t.contains("-unknown-unknown")) {
+        if let Some(t) = triple_of(file).filter(|t| crate::llvm_build::has_system(t)) {
             return Err(format!(
                 "{t}: a program for that system is linked with its C library: --object, then the linker of its \
                  compiler, or ryvex c++ --target={t}, which does both"

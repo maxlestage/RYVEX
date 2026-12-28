@@ -667,11 +667,11 @@ fn llvm_ir_by_llvm_for_other_systems() {
     }
 }
 
-/// A module of WebAssembly, which only LLVM makes from its IR, is linked by
-/// wasm-ld as RYVEX writes its own: `main` and what is not hidden exported,
-/// the rest imported from `env`; one for a system is not linked alone.
+/// A module of WebAssembly by LLVM is linked by wasm-ld as RYVEX writes its
+/// own: `main` and what is not hidden exported, the rest imported from `env`;
+/// one for a system is not linked alone, by neither.
 #[test]
-fn webassembly_by_llvm() {
+fn webassembly_by_both() {
     let dir = TempDir::new("choice-wasm");
     let body = "@t = internal constant [2 x i32] [i32 40, i32 2]\ndeclare i32 @twice(i32)\n\
                 define hidden i32 @main() {\n  %a = load volatile i32, ptr @t\n  %q = getelementptr i32, ptr @t, i32 1\n  \
@@ -683,11 +683,10 @@ fn webassembly_by_llvm() {
         eprintln!("skipped: no clang, or no wasm-ld");
         return;
     }
-    let said = refused(&mut ryvex(&dir, &["ir", "build", "m.ll"]));
-    assert!(said.contains("ryvex ir build m.ll --compiler llvm"), "{said}");
     let build = |args: &[&str]| ryvex(&dir, &[&["ir", "build", "--compiler", "llvm"], args].concat());
-    let said = refused(&mut build(&["s.ll"]));
-    assert!(said.contains("wasip1") && said.contains("--object"), "{said}");
+    for said in [refused(&mut build(&["s.ll"])), refused(&mut ryvex(&dir, &["ir", "build", "s.ll"]))] {
+        assert!(said.contains("wasip1") && said.contains("--object"), "{said}");
+    }
     let said = refused(build(&["m.ll"]).env("RYVEX_WASM_LD", "no-such-linker"));
     assert!(said.contains("no-such-linker") && !dir.0.join("m.wasm").exists(), "{said}");
     let said = done(&mut build(&["m.ll"])).err;
@@ -704,6 +703,8 @@ fn webassembly_by_llvm() {
         eprintln!("skipped: no node");
         return;
     }
+    assert_eq!(done(at(&dir, "node").arg("run.js")).out, "84 7 undefined true\n");
+    done(&mut ryvex(&dir, &["ir", "build", "m.ll"]));
     assert_eq!(done(at(&dir, "node").arg("run.js")).out, "84 7 undefined true\n");
 }
 
