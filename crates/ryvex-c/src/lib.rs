@@ -1398,7 +1398,7 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
         }
         let machine = codegen::asm::machine(conv).expect("the attribute is refused without an assembler");
         let hidden = unit.visibility.get(&f.name).is_some_and(|hidden| *hidden).then_some("hidden");
-        let text = ryvex_asm::naked::take(machine, &mut module, &f.name, hidden, false)
+        let text = ryvex_asm::naked::take(machine, &mut module, &f.name, hidden, ryvex_asm::naked::End::Nothing)
             .map_err(|e| Diagnostics::single(Diagnostic::at(Severity::Error, &e, f.loc, &map)))?;
         naked += &marker(&map, f.loc);
         naked += &text;

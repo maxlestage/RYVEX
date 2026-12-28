@@ -750,6 +750,9 @@ impl Fx<'_, '_> {
                 if self.is_i128(ty) {
                     return self.i128_overflow(base, &x, &y);
                 }
+                if self.is_wide(ty) {
+                    return self.wide_overflow(base, ty, x, y);
+                }
                 let bits = self.word_bits(ty)?;
                 // Of vectors: every result, then every flag.
                 let (mut out, mut flags) = (vec![], vec![]);
@@ -1554,7 +1557,7 @@ impl Fx<'_, '_> {
         self.i128_bin("sub", &[z, z], x)
     }
 
-    fn i128_overflow(&mut self, base: &str, x: &[Value], y: &[Value]) -> Result<Vec<Value>, Error> {
+    pub(crate) fn i128_overflow(&mut self, base: &str, x: &[Value], y: &[Value]) -> Result<Vec<Value>, Error> {
         if base == "umul" {
             let (r, o) = self.u128_mulo(x, y)?;
             return Ok(vec![r[0], r[1], o]);

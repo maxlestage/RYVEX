@@ -10,29 +10,42 @@ use ryvex_ir::{Asm, AsmConstant, AsmOperand, AsmPlace, Function, Inst, Linkage, 
 use std::collections::HashSet;
 use std::fmt::Write;
 
+/// What a function that is assembly alone does after its last statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The statements return, or jump.
+    Nothing,
+    /// The end is not to be reached.
+    Trap,
+    /// Its return instruction.
+    Return,
+}
+
 /// Takes the function `name` out of `module`, with its other names, and
 /// gives its text. `visibility` is what an object says of the symbol
 /// (`hidden`, `protected`). What the text names in the module is kept there.
 /// Only the statements count: the front end has checked that there is
-/// nothing else, but for the trap of a function whose end is reached
-/// (`trap`).
+/// nothing else, but for what comes after them (`end`).
+///
+/// [`End::Return`] is the `ret void` of Crystal, whose compiler gives one to
+/// the function that switches from a fiber to another.
 pub fn take(
     machine: Machine,
     module: &mut Module,
     name: &str,
     visibility: Option<&str>,
-    trap: bool,
+    end: End,
 ) -> Result<String, String> {
     let at = module.functions.iter().position(|f| f.name == name).expect("a function of the module");
     let f = module.functions.remove(at);
     let mut code = statements(machine, &f)?;
-    if trap {
-        code += match machine {
-            Machine::X86_64 | Machine::I686 => "\tud2\n",
-            Machine::Aarch64 => "\tbrk #1\n",
-            Machine::Riscv64 | Machine::Riscv32 => "\tunimp\n",
-        };
-    }
+    code += match (end, machine) {
+        (End::Nothing, _) => "",
+        (End::Trap, Machine::X86_64 | Machine::I686) => "\tud2\n",
+        (End::Trap, Machine::Aarch64) => "\tbrk #1\n",
+        (End::Trap, Machine::Riscv64 | Machine::Riscv32) => "\tunimp\n",
+        (End::Return, _) => "\tret\n",
+    };
     let words: HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))).collect();
     let kept: Vec<String> =
         module.definitions().map(|d| d.0).filter(|d| words.contains(d) && *d != name).map(String::from).collect();
@@ -43,15 +56,17 @@ pub fn take(
     }
     let once = f.linkage == Linkage::Once;
     let section = match &f.section {
-        Some(s) => s.clone(),
-        None if once => format!(".text.{name}"),
+        Some(s) => quoted(s),
+        None if once => quoted(&format!(".text.{name}")),
         None => ".text".into(),
     };
+    let written = quoted(name);
     let align = f.code_align.max(if machine.is_x86() { 16 } else { 4 });
     let mut out = format!("\t.pushsection {section},");
-    out += &if once { format!("\"axG\",@progbits,{name},comdat\n") } else { "\"ax\",@progbits\n".into() };
+    out += &if once { format!("\"axG\",@progbits,{written},comdat\n") } else { "\"ax\",@progbits\n".into() };
     _ = writeln!(out, "\t.balign {align}");
     let said = |out: &mut String, name: &str, linkage: Linkage| {
+        let name = quoted(name);
         match linkage {
             Linkage::Local => {}
             Linkage::Export => _ = writeln!(out, "\t.globl {name}"),
@@ -61,7 +76,7 @@ pub fn take(
     };
     said(&mut out, name, f.linkage);
     if let Some(v) = visibility.filter(|_| f.linkage != Linkage::Local) {
-        _ = writeln!(out, "\t.{v} {name}");
+        _ = writeln!(out, "\t.{v} {written}");
     }
     let (others, rest) = std::mem::take(&mut module.aliases).into_iter().partition(|a| a.target == name);
     module.aliases = rest;
@@ -69,13 +84,23 @@ pub fn take(
     for a in &others {
         said(&mut out, &a.name, a.linkage);
     }
-    _ = write!(out, "{name}:\n\t.cfi_startproc\n{code}\t.cfi_endproc\n\t.size {name}, .-{name}\n");
+    _ = write!(out, "{written}:\n\t.cfi_startproc\n{code}\t.cfi_endproc\n\t.size {written}, .-{written}\n");
     for a in &others {
-        _ = writeln!(out, "\t.set {}, {name}", a.name);
+        _ = writeln!(out, "\t.set {}, {written}", quoted(&a.name));
     }
     module.used.retain(|u| u.symbol != name && !others.iter().any(|a| a.name == u.symbol));
     out += "\t.popsection\n";
     Ok(out)
+}
+
+/// A name as the assembly has it: between quotes where it is not a word, as
+/// the names Crystal gives.
+fn quoted(name: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '@') || !c.is_ascii();
+    if name.starts_with(|c: char| !c.is_ascii_digit()) && name.chars().all(word) {
+        return name.to_string();
+    }
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The text of the statements of a function, one after the other.

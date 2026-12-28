@@ -3006,6 +3006,15 @@ fn naked_functions_are_text() {
         \t.cfi_endproc\n\t.size f, .-f\n\t.set other, f\n\t.popsection\n";
     assert_eq!(got.assembly, wanted);
     assert!(ryvex_llvm::import(text, Arch::X86_64).is_err());
+    // The one of Crystal that goes from a fiber to another returns by itself.
+    let text = "define void @\"*Fiber::swap<A(B), C>:Nil\"(ptr %a, ptr %b) naked {\n  \
+        call void asm \"movq %rsp, (%rdi) // kept\\0A movq (%rsi), %rsp\", \"\"()\n  ret void\n}\n";
+    let got = ryvex_llvm::translate_for(&ryvex_llvm::parse(text).unwrap(), target).unwrap();
+    assert!(got.assembly.contains("movq (%rsi), %rsp\n\tret\n\t.cfi_endproc"), "{}", got.assembly);
+    assert!(got.assembly.contains("\t.globl \"*Fiber::swap<A(B), C>:Nil\"\n"), "{}", got.assembly);
+    let text = "define i32 @f() naked {\n  call void asm \"nop\", \"\"()\n  ret i32 1\n}\n";
+    let said = ryvex_llvm::translate_for(&ryvex_llvm::parse(text).unwrap(), target).err().unwrap().to_string();
+    assert!(said.contains("not assembly alone"), "{said}");
 }
 
 /// What the code of a function would need and RYVEX does not do is an error,
@@ -3014,7 +3023,7 @@ fn naked_functions_are_text() {
 #[test]
 fn what_would_be_left_out_is_refused() {
     let refused = |text: &str| error(text).to_string();
-    let body = "{\n  ret void\n}\n";
+    let body = "{\n  store i32 1, ptr null\n  ret void\n}\n";
     for (attributes, what) in [("naked", "naked"), ("\"no_caller_saved_registers\"", "saves every register")] {
         let direct = refused(&format!("define void @f() {attributes} {body}"));
         let group = refused(&format!("define void @f() #0 {body}attributes #0 = {{ noinline {attributes} }}\n"));

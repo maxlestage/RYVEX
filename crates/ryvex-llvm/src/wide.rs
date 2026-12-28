@@ -227,6 +227,46 @@ impl Fx<'_, '_> {
         Ok(out)
     }
 
+    /// `llvm.sadd.with.overflow` and the others on an integer of more than 64
+    /// bits other than `i128`: the operation on numbers wide enough to hold
+    /// its result, whether that is one of the type, and its bits. Those of 65
+    /// bits are what `__builtin_add_overflow` asks of a `long` and an
+    /// `unsigned long`.
+    pub(crate) fn wide_overflow(
+        &mut self,
+        base: &str,
+        ty: &Ty,
+        x: Vec<Value>,
+        y: Vec<Value>,
+    ) -> Result<Vec<Value>, Error> {
+        let Ty::Int(bits) = *self.lay().resolve(ty)? else { return err(format!("{base} of {}", show(ty))) };
+        let extend = if base.starts_with('s') { "sext" } else { "zext" };
+        let op = &base[1..];
+        let wide = Ty::Int(match op {
+            _ if bits < 128 => 128,
+            "mul" => 2 * bits,
+            _ => bits + 1,
+        });
+        let x = self.wide_convert(extend, ty, x, &wide)?;
+        let y = self.wide_convert(extend, ty, y, &wide)?;
+        // The product of two numbers of 127 bits is wider than an `i128`.
+        let (r, past) = if op == "mul" && wide == Ty::Int(128) {
+            let mut r = self.i128_overflow(base, &x, &y)?;
+            let past = r.pop();
+            (r, past)
+        } else {
+            (self.binop(op, &wide, x, y)?, None)
+        };
+        let mut out = self.wide_convert("trunc", &wide, r.clone(), ty)?;
+        let back = self.wide_convert(extend, ty, out.clone(), &wide)?;
+        let other = self.icmp_op("ne", &wide, back, r)?[0];
+        out.push(match past {
+            Some(past) => self.bin(BinOp::Or, past, other),
+            None => other,
+        });
+        Ok(out)
+    }
+
     pub(crate) fn many_words_cmp(&mut self, cond: &str, bits: u32, a: &[Value], b: &[Value]) -> Result<Value, Error> {
         let signed = cond.starts_with('s');
         let mut x = self.whole_words(a, bits, signed);

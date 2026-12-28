@@ -977,6 +977,7 @@ fn assembles(target: Target) -> bool {
 /// Takes the functions that are assembly alone out of the module, and gives
 /// their text.
 fn take_naked(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> Result<String, Error> {
+    use ryvex_asm::naked::End;
     let mut text = String::new();
     for f in m.functions.iter().filter(|f| !f.is_declaration() && f.has_attr(m, "naked")) {
         let assembly = |i: &llvm::Inst| match &i.kind {
@@ -1004,9 +1005,15 @@ fn take_naked(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> R
         };
         let trap = block.insts.last().is_some_and(is_trap);
         let body = &block.insts[..block.insts.len() - usize::from(trap)];
-        if !body.iter().all(assembly) || block.term != llvm::Term::Unreachable || !all {
+        let end = match block.term {
+            llvm::Term::Ret(None) if !trap => Some(End::Return),
+            llvm::Term::Unreachable if trap => Some(End::Trap),
+            llvm::Term::Unreachable => Some(End::Nothing),
+            _ => None,
+        };
+        let Some(end) = end.filter(|_| body.iter().all(assembly) && all) else {
             return Err(Error::new(f.line, format!("@{}: a naked function that is not assembly alone", f.name)));
-        }
+        };
         // One that a shared library may replace is global all the same.
         if f.linkage == llvm::Linkage::External {
             g.linkage = Linkage::Export;
@@ -1017,7 +1024,7 @@ fn take_naked(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> R
             _ => None,
         };
         let machine = ryvex_asm::Machine::of(target.arch).expect("checked");
-        text += &ryvex_asm::naked::take(machine, out, &name, visibility, trap)
+        text += &ryvex_asm::naked::take(machine, out, &name, visibility, end)
             .map_err(|e| Error::new(f.line, format!("@{}: {e}", f.name)))?;
     }
     Ok(text)
@@ -3651,17 +3658,16 @@ impl<'a, 'm> Fx<'a, 'm> {
         })
     }
 
-    /// A conversion (`trunc`, `zext`, `bitcast`...) of a value of type `from`.
     /// Whether a type is an integer wider than 64 bits other than `i128`:
     /// see [`Layout::leaves`].
-    fn is_wide(&self, ty: &Ty) -> bool {
+    pub(crate) fn is_wide(&self, ty: &Ty) -> bool {
         matches!(self.lay().resolve(ty), Ok(Ty::Int(b)) if *b > 64 && *b != 128)
     }
 
     /// `zext`, `sext` and `trunc` to or from an integer wider than 64 bits:
     /// the words kept, the last one cut to its width, and zeros or the sign
     /// above.
-    fn wide_convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
+    pub(crate) fn wide_convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
         let ints = |t: &Ty| matches!(self.lay().resolve(t), Ok(Ty::Int(_)));
         if !matches!(op, "zext" | "sext" | "trunc") || !ints(from) || !ints(to) {
             return err(format!("`{op}` from {} to {} is not supported", show(from), show(to)));
@@ -3723,6 +3729,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok(Some(leaves.iter().zip(words).map(|(l, w)| self.resize(w, l.ty)).collect()))
     }
 
+    /// A conversion (`trunc`, `zext`, `bitcast`...) of a value of type `from`.
     pub fn convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
         if op != "bitcast" && (self.is_half(from)? || self.is_half(to)?) {
             return self.half_convert(op, from, v, to);
