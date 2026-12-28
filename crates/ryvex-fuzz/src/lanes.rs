@@ -14,9 +14,10 @@
 //! shifts by one count, the conversions between all the types, `bitcast`s,
 //! shuffles, among them those that widen a vector and take it back,
 //! reductions, elements, calls that pass them, branches on one lane after
-//! the other, and atomic operations that cut a block in several. Nothing it
-//! gives is undefined or poison; the inputs have equal lanes, the ends of
-//! each type, NaNs, infinities and zeros of both signs.
+//! the other, atomic operations that cut a block in several, and more
+//! vectors at once than there are registers. Nothing it gives is undefined
+//! or poison; the inputs have equal lanes, the ends of each type, NaNs,
+//! infinities and zeros of both signs.
 //!
 //! The module calls each function on every set of inputs and writes a hash
 //! of what it gives. The references are the objects clang makes of it at
@@ -601,6 +602,53 @@ impl Writer {
         self.words.push(r);
     }
 
+    /// More vectors at once than there are registers, and numbers computed
+    /// one by one from their elements, the first ones more often: those of
+    /// a vector in memory are read there, each at its address.
+    fn crowd(&mut self) {
+        let t = self.type_of_lanes();
+        let (ty, one, bits) = (self.ty(t), TYPES[t].0, 8 * TYPES[t].1);
+        let float = is_float(t);
+        let some = 17 + self.rng.below(8);
+        let vectors: Vec<String> = (0..some)
+            .map(|_| {
+                let (a, k) = (self.vector(t), self.constant(t));
+                let op = if float { "fadd" } else { "add" };
+                self.def(&format!("{op} {ty} {a}, {k}"))
+            })
+            .collect();
+        for _ in 0..1 + self.rng.below(2) {
+            let mut sum = String::new();
+            for v in &vectors {
+                let lane = if self.rng.chance(60) { 0 } else { self.rng.below(self.n as u64) };
+                let x = self.def(&format!("extractelement {ty} {v}, i64 {lane}"));
+                sum = match float {
+                    _ if sum.is_empty() => x,
+                    true => {
+                        let op = self.rng.pick(&["fadd", "fsub", "fmul", "fdiv"]);
+                        self.def(&format!("{op} {one} {sum}, {x}"))
+                    }
+                    false => {
+                        let op = self.rng.pick(&["add", "sub", "mul", "and", "or", "xor"]);
+                        self.def(&format!("{op} {one} {sum}, {x}"))
+                    }
+                };
+            }
+            if float {
+                let nan = self.def(&format!("fcmp uno {one} {sum}, {sum}"));
+                let x = self.def(&format!("select i1 {nan}, {one} 1.0, {one} {sum}"));
+                sum = self.def(&format!("bitcast {one} {x} to i{bits}"));
+            }
+            let word = if bits < 64 { self.def(&format!("zext i{bits} {sum} to i64")) } else { sum };
+            self.words.push(word);
+        }
+        // All of them are read again after that.
+        let op = if float { "fsub" } else { "xor" };
+        let all = vectors.into_iter().reduce(|a, b| self.def(&format!("{op} {ty} {a}, {b}"))).unwrap_or_default();
+        let all = if float { self.numbers(t, &all) } else { all };
+        self.vectors[t].push(all);
+    }
+
     /// Some lanes tested one by one, each with a block of its own that reads
     /// the same lane of a vector, as LLVM does for a loop that stores some
     /// of them.
@@ -689,7 +737,8 @@ impl Writer {
     }
 
     fn step(&mut self) {
-        match self.rng.below(19) {
+        match self.rng.below(20) {
+            19 => self.crowd(),
             16 | 17 => self.tested(),
             18 => self.atomic(),
             0..=3 => self.more_masks(),
