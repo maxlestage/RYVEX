@@ -1752,7 +1752,7 @@ impl Asm {
             }
             Inst::AluExt { sub, wide, dst, a, b, signed, from, shift } => {
                 let op = if *sub { AluOp::Sub } else { AluOp::Add };
-                let option = (*signed as u32) << 2 | from.trailing_zeros() - 3;
+                let option = ((*signed as u32) << 2) | (from.trailing_zeros() - 3);
                 let ext = 1 << 21 | option << 13 | (*shift as u32) << 10;
                 self.w(sf(*wide) | op.base() | ext | gpr(*b) << 16 | gpr(*a) << 5 | gpr(*dst))
             }

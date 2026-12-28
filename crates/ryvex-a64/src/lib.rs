@@ -761,9 +761,9 @@ b4:
             };
             let start = (at..ret).rev().take_while(|&k| of_epilogue(code[k])).last().unwrap_or(ret);
             let mut e = m.clone();
-            for k in start..ret {
+            for (k, &w) in code.iter().enumerate().take(ret).skip(start) {
                 e.check(u, 4 * k as u32);
-                assert!(e.step(code[k]), "{:08x}", code[k]);
+                assert!(e.step(w), "{w:08x}");
             }
             e.check(u, 4 * ret as u32);
             assert_eq!(e.sp, 0);
