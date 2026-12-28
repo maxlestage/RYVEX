@@ -2172,6 +2172,14 @@ impl Parser {
                 known && !(has && self.dialect.file_assembly)
             }
             "no_caller_saved_registers" => matches!(self.arch, Arch::X86_64 | Arch::I686),
+            // But where they ask for nothing, as the kernel of Linux has them.
+            "patchable_function_entry" => {
+                let zero = |k| self.peek_at(k).is_some_and(|t| &*t.text == "0");
+                !(self.is("(") && zero(1) && (self.is_at(2, ")") || zero(3) && self.is_at(4, ")")))
+            }
+            "zero_call_used_regs" => {
+                !(self.is("(") && self.peek_at(1).is_some_and(|t| &*t.text == "\"skip\"") && self.is_at(2, ")"))
+            }
             _ => false,
         };
         if missing && self.fctx.is_some() {
@@ -5388,6 +5396,25 @@ mod tests {
         assert!(parse23("int f(a) int a; { return a; }").unwrap_err().contains("old style"));
         assert!(parse23("int g(void) { return h(); }").unwrap_err().contains("undeclared"));
         assert!(parse23("int f(int, int b) { return b; }").is_ok());
+    }
+
+    /// The attributes of the code of a function that RYVEX does not write
+    /// are errors, but where they ask for nothing or on what is defined
+    /// elsewhere.
+    #[test]
+    fn attributes_of_the_code_that_are_missing() {
+        for (attribute, nothing) in [
+            ("patchable_function_entry(2)", "patchable_function_entry(0)"),
+            ("patchable_function_entry(5, 1)", "__patchable_function_entry__(0, 0)"),
+            ("zero_call_used_regs(\"used-gpr\")", "zero_call_used_regs(\"skip\")"),
+        ] {
+            let of =
+                |attribute: &str, rest: &str| parse_src(&format!("__attribute__(({attribute})) void f(void){rest}"));
+            assert!(of(attribute, " {}").unwrap_err().contains("is not supported"), "{attribute}");
+            assert!(of(attribute, "; void f(void) {}").unwrap_err().contains("is not supported"), "{attribute}");
+            assert!(of(attribute, ";").is_ok(), "{attribute}");
+            assert!(of(nothing, " {}").is_ok(), "{nothing}");
+        }
     }
 
     /// `auto`, `constexpr`, enumerations of a fixed type, labels before
