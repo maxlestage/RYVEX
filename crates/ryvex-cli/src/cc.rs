@@ -270,7 +270,13 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let sources: Vec<&Source> = line.sources().collect();
     let link_args: Vec<&str> = line.link_args().collect();
     if sources.is_empty() {
-        if line.stage == Stage::Link && link_args.iter().any(|a| !a.starts_with('-')) {
+        // `-Wl,--version` alone: which linker, asks a build (that of GHC).
+        let asks = |a: &&str| {
+            let words = a.strip_prefix("-Wl,").unwrap_or_default().split(',');
+            words.into_iter().any(|w| matches!(w, "--version" | "-v" | "-V" | "--help"))
+        };
+        let files = link_args.iter().any(|a| !a.starts_with('-'));
+        if line.stage == Stage::Link && (files || link_args.iter().any(asks)) {
             // Objects and archives only: the system C compiler links them.
             return link_system(&line, &[], &link).map(|()| ExitCode::SUCCESS);
         }

@@ -336,6 +336,11 @@ fn queries_and_refusals() {
     assert_eq!(done(&dir, &["-target", "x86_64-apple-darwin", "-dumpmachine"]), "x86_64-apple-darwin\n");
     assert_eq!(done(&dir, &["-dumpversion"]).trim(), env!("CARGO_PKG_VERSION"));
     assert!(cc(&dir, &["-v"]).status.success());
+    // The linker says which one it is, as GHC asks, and nothing is built.
+    if cfg!(target_os = "linux") && can_build() {
+        assert!(done(&dir, &["-Wl,--version"]).contains("ld"));
+        assert!(!dir.path("a.out").exists());
+    }
     dir.write("a.c", "int main(void) { return 0; }\n");
     for (args, named) in [
         (&["-static-pie", "a.c"][..], "-static-pie"),
