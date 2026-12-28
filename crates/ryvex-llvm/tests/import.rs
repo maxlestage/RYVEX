@@ -2984,6 +2984,30 @@ fn values_through_memory_have_their_address_in_the_signature() {
     }
 }
 
+/// The functions that are assembly alone are not in the module, but in the
+/// text joined to it.
+#[test]
+fn naked_functions_are_text() {
+    let text = "@g = internal global i32 3\n\
+        @other = alias i32 (i32), ptr @f\n\
+        define linkonce_odr hidden i32 @f(i32 %0) naked section \".text.a\" align 32 {\n  \
+        call void asm sideeffect \"movl $0, %eax; addl ${1}, %eax\", \"*m,i\"(ptr elementtype(i32) @g, i32 4)\n  \
+        call void asm sideeffect inteldialect \"ret\", \"\"()\n  unreachable\n}\n\
+        define i32 @h() {\n  %r = call i32 @f(i32 1)\n  ret i32 %r\n}\n";
+    let module = ryvex_llvm::parse(text).unwrap();
+    let target = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    let got = ryvex_llvm::translate_for(&module, target).unwrap();
+    let names: Vec<&str> = got.module.functions.iter().map(|f| &*f.name).collect();
+    assert_eq!((names, got.module.aliases.len()), (vec!["h"], 0));
+    assert!(got.module.used.iter().any(|u| u.symbol == "g"));
+    let wanted = "\t.pushsection .text.a,\"axG\",@progbits,f,comdat\n\t.balign 32\n\t.weak f\n\t.type f, @function\n\
+        \t.hidden f\n\t.globl other\n\t.type other, @function\nf:\n\t.cfi_startproc\n\
+        \tmovl g(%rip), %eax; addl $4, %eax\n\t.intel_syntax noprefix\n\tret\n\t.att_syntax prefix\n\
+        \t.cfi_endproc\n\t.size f, .-f\n\t.set other, f\n\t.popsection\n";
+    assert_eq!(got.assembly, wanted);
+    assert!(ryvex_llvm::import(text, Arch::X86_64).is_err());
+}
+
 /// What the code of a function would need and RYVEX does not do is an error,
 /// not code without it; so is an architecture that is none of its targets,
 /// whatever the target asked.

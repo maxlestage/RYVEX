@@ -283,7 +283,7 @@ en = {
       "You choose who compiles Rust, C++, Swift, LLVM IR and C, RYVEX or LLVM: for one command, a shell, one language or all. If the compiler you chose refuses the code or is missing, the build fails and says what to do: the other never takes its place in silence. ryvex c++ and ryvex swiftc take the command lines of clang++ and swiftc, which read the source and link."
       "RISC-V, of 64 and 32 bits, has its assembler: inline assembly in C and in asm! of Rust, and the files .s and .S. musl, the C library, builds whole with ryvex cc for RISC-V 64 and passes the same tests as with clang, but nine of floats, under QEMU."
       "The machine code for RISC-V is 39 % smaller: RYVEX writes the instructions of 16 bits, gives a frame only to the functions that need one, and rounds as the program asks. On zlib, bzip2, zstd, Lua, QuickJS and SQLite at -O2, it is 7 % larger than that of clang, against 74 % before. ryvex cc takes -frounding-math too."
-      "The assembly in Rust is all taken: asm! in functions, global_asm! and naked functions, by the RYVEX backend of rustc as by the import of LLVM IR, on x86-64, AArch64 and RISC-V. The test programs give the same results as with LLVM, under QEMU for the last two."
+      "The assembly in Rust is all taken: asm! in functions, global_asm! and naked functions, by the RYVEX backend of rustc as by the import of LLVM IR, on x86-64, AArch64 and RISC-V. The test programs give the same results as with LLVM, under QEMU for the last two. ryvex cc takes the naked functions of C too, and the import of LLVM IR those of C++."
       "Runs on real Windows and macOS machines."
     ]}
   ]
@@ -759,7 +759,7 @@ fr = {
       "Vous choisissez qui compile Rust, C++, Swift, l'IR LLVM et C, RYVEX ou LLVM : pour une commande, un terminal, un langage ou tous. Si le compilateur choisi refuse le code ou manque, la compilation échoue et dit quoi faire : l'autre ne prend jamais sa place en silence. ryvex c++ et ryvex swiftc prennent les lignes de commande de clang++ et de swiftc, qui lisent le code source et font l'édition de liens."
       "RISC-V, 64 et 32 bits, a son assembleur : l'assembleur en ligne en C et dans asm! de Rust, et les fichiers .s et .S. musl, la bibliothèque C, se construit en entier avec ryvex cc pour RISC-V 64 et réussit les mêmes tests qu'avec clang, sauf neuf sur les flottants, sous QEMU."
       "Le code machine pour RISC-V est plus petit de 39 % : RYVEX écrit les instructions de 16 bits, ne donne un cadre de pile qu'aux fonctions qui en ont besoin, et arrondit comme le programme le demande. Sur zlib, bzip2, zstd, Lua, QuickJS et SQLite à -O2, il dépasse celui de clang de 7 %, contre 74 % avant. ryvex cc accepte aussi -frounding-math."
-      "L'assembleur dans Rust est pris partout : asm! dans les fonctions, global_asm! et les fonctions naked, par le backend rustc de RYVEX comme par l'import de l'IR LLVM, sur x86-64, AArch64 et RISC-V. Les programmes de test donnent les mêmes résultats qu'avec LLVM, sous QEMU pour les deux derniers."
+      "L'assembleur dans Rust est pris partout : asm! dans les fonctions, global_asm! et les fonctions naked, par le backend rustc de RYVEX comme par l'import de l'IR LLVM, sur x86-64, AArch64 et RISC-V. Les programmes de test donnent les mêmes résultats qu'avec LLVM, sous QEMU pour les deux derniers. ryvex cc accepte aussi les fonctions naked du C, et l'import de l'IR LLVM celles du C++."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
   ]
@@ -1235,7 +1235,7 @@ es = {
       "Tú eliges quién compila Rust, C++, Swift, el IR de LLVM y C, RYVEX o LLVM: para un comando, una terminal, un lenguaje o todos. Si el compilador elegido rechaza el código o falta, la compilación falla y dice qué hacer: el otro nunca ocupa su lugar en silencio. ryvex c++ y ryvex swiftc aceptan las líneas de comandos de clang++ y swiftc, que leen el código fuente y enlazan."
       "RISC-V, de 64 y 32 bits, tiene su ensamblador: el ensamblador en línea en C y en asm! de Rust, y los archivos .s y .S. musl, la biblioteca de C, se construye entera con ryvex cc para RISC-V 64 y pasa las mismas pruebas que con clang, salvo nueve de los flotantes, en QEMU."
       "El código máquina para RISC-V es un 39 % menor: RYVEX escribe las instrucciones de 16 bits, solo da un marco de pila a las funciones que lo necesitan y redondea como pide el programa. En zlib, bzip2, zstd, Lua, QuickJS y SQLite con -O2, supera al de clang en un 7 %, frente al 74 % de antes. ryvex cc acepta también -frounding-math."
-      "El ensamblador en Rust se acepta en todas partes: asm! en las funciones, global_asm! y las funciones naked, por el backend de rustc de RYVEX como por la importación del IR de LLVM, en x86-64, AArch64 y RISC-V. Los programas de prueba dan los mismos resultados que con LLVM, con QEMU para los dos últimos."
+      "El ensamblador en Rust se acepta en todas partes: asm! en las funciones, global_asm! y las funciones naked, por el backend de rustc de RYVEX como por la importación del IR de LLVM, en x86-64, AArch64 y RISC-V. Los programas de prueba dan los mismos resultados que con LLVM, con QEMU para los dos últimos. ryvex cc acepta también las funciones naked de C, y la importación del IR de LLVM las de C++."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
   ]

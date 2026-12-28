@@ -574,6 +574,9 @@ impl Object {
             };
             let place = self.sections.iter().position(same).filter(|i| !homes.iter().any(|h| h.0 == *i));
             homes.push(match place {
+                // Zeros between two entries of `.eh_frame` would end it: they
+                // follow each other, on 4 bytes.
+                Some(i) if s.name == ".eh_frame" => (i, self.sections[i].size.next_multiple_of(4)),
                 Some(i) => (i, self.sections[i].size.next_multiple_of(s.align.max(1))),
                 None => (next, 0),
             });

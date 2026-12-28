@@ -270,7 +270,8 @@ pub struct Imported {
     /// ([`frame_pointer`]).
     pub frame_pointer: bool,
     /// The assembly of the module (`module asm`: `global_asm!` and the naked
-    /// functions of Rust, the `asm("...")` that C has out of its functions),
+    /// functions of Rust, the `asm("...")` that C has out of its functions)
+    /// and the functions `naked`, whose body is assembly alone,
     /// for `ryvex_asm::file::assemble` with its `part`: its object is to be
     /// joined to that of [`Imported::module`], which does not hold it. Empty
     /// when there is none, or when it only says something of symbols, which
@@ -297,7 +298,7 @@ fn in_assembly(line: &str) -> Error {
 pub fn translate(module: &llvm::Module, target: Arch) -> Result<ryvex_ir::Module, Error> {
     let target = Target::new(target, Os::Linux);
     let t = translate::module(module, target)?;
-    match module.module_asm.first() {
+    match module.module_asm.iter().map(|a| &**a).chain(t.naked.lines()).next() {
         Some(a) => Err(in_assembly(a)),
         None => Ok(t.module),
     }
@@ -338,7 +339,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         protected: protected(module),
         model: model(module),
         frame_pointer: frame_pointer(module),
-        assembly: module.module_asm.iter().map(|line| format!("{line}\n")).collect(),
+        assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
     })
 }
 

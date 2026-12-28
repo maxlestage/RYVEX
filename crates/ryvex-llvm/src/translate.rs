@@ -587,6 +587,9 @@ fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
 pub struct Translated {
     pub module: Module,
     pub variadic: Vec<(String, usize)>,
+    /// The text of the functions that are assembly alone, which `module`
+    /// only calls.
+    pub naked: String,
 }
 
 /// The system of a target, whatever version of FreeBSD it names: IR for
@@ -629,7 +632,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         return Err(Error::new(0, format!("the module is for {t}, an architecture RYVEX does not compile for")));
     }
     if let Some((f, what)) = m.functions.iter().filter(|f| !f.is_declaration()).find_map(|f| {
-        let naked = f.has_attr(m, "naked").then_some("a naked function (its body is assembly alone)");
+        let naked =
+            (f.has_attr(m, "naked") && !assembles(target)).then_some("a naked function (its body is assembly alone)");
         let saves = f.string_attr(m, "no_caller_saved_registers").map(|_| "a function that saves every register");
         Some((f, naked.or(saves)?))
     }) {
@@ -645,7 +649,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         return Err(Error::new(0, format!("the module is for {t}: its calling conventions are not those of {what}")));
     }
     if let Some(a) = m.module_asm.first()
-        && (!target.os.elf() || ryvex_asm::Machine::of(target.arch).is_none())
+        && !assembles(target)
     {
         let why = format!("module-level inline assembly is not supported for {}: {a:?}", target.name());
         return Err(Error::new(0, why));
@@ -955,7 +959,62 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         Os::Macos => macho_structors(&mut out, structors),
     }
-    Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect() })
+    let naked = take_naked(m, &mut out, target)?;
+    Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect(), naked })
+}
+
+/// Whether a part in assembly may be joined to the objects of a target.
+fn assembles(target: Target) -> bool {
+    target.os.elf() && ryvex_asm::Machine::of(target.arch).is_some()
+}
+
+/// Takes the functions that are assembly alone out of the module, and gives
+/// their text.
+fn take_naked(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> Result<String, Error> {
+    let mut text = String::new();
+    for f in m.functions.iter().filter(|f| !f.is_declaration() && f.has_attr(m, "naked")) {
+        let assembly = |i: &llvm::Inst| match &i.kind {
+            InstKind::Call { callee: Operand::Asm(_), .. } => true,
+            InstKind::Call { callee: Operand::Const(Const::Global(name)), .. } => name.starts_with("llvm.dbg."),
+            _ => false,
+        };
+        let [block] = &f.blocks[..] else {
+            return Err(Error::new(
+                f.line,
+                format!("@{}: a naked function of several blocks is not supported", f.name),
+            ));
+        };
+        let name = symbol(&f.name);
+        let g = out.functions.iter_mut().find(|g| g.name == name).expect("translated");
+        // A hint that the importer leaves out would be missing in the text.
+        let written = |i: &&llvm::Inst| matches!(&i.kind, InstKind::Call { callee: Operand::Asm(a), .. } if !a.text.trim().is_empty());
+        let kept = |v: &&Value| matches!(g.inst(**v), Inst::Asm(a) if !a.template.trim().is_empty());
+        let all =
+            block.insts.iter().filter(written).count() == g.blocks.iter().flat_map(|b| &b.insts).filter(kept).count();
+        // What clang puts at the end of one of C++, at -O0.
+        let is_trap = |i: &llvm::Inst| {
+            let InstKind::Call { callee: Operand::Const(Const::Global(name)), .. } = &i.kind else { return false };
+            name == "llvm.trap"
+        };
+        let trap = block.insts.last().is_some_and(is_trap);
+        let body = &block.insts[..block.insts.len() - usize::from(trap)];
+        if !body.iter().all(assembly) || block.term != llvm::Term::Unreachable || !all {
+            return Err(Error::new(f.line, format!("@{}: a naked function that is not assembly alone", f.name)));
+        }
+        // One that a shared library may replace is global all the same.
+        if f.linkage == llvm::Linkage::External {
+            g.linkage = Linkage::Export;
+        }
+        let visibility = match (f.hidden, f.protected) {
+            (true, _) => Some("hidden"),
+            (_, true) => Some("protected"),
+            _ => None,
+        };
+        let machine = ryvex_asm::Machine::of(target.arch).expect("checked");
+        text += &ryvex_asm::naked::take(machine, out, &name, visibility, trap)
+            .map_err(|e| Error::new(f.line, format!("@{}: {e}", f.name)))?;
+    }
+    Ok(text)
 }
 
 /// The definitions `weak_odr` (an explicit instantiation of a template, a

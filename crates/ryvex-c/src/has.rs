@@ -25,6 +25,7 @@ pub fn attribute(name: &str, target: Target) -> bool {
     match name {
         "alias" => target.os != Os::Macos,
         "ifunc" => has_ifuncs(target),
+        "naked" => target.os.elf() && ryvex_asm::Machine::of(target.arch).is_some(),
         "target" => matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64),
         "ms_abi" | "sysv_abi" => target.arch == Arch::X86_64 && target.os != Os::Macos,
         _ => ATTRIBUTES.split_ascii_whitespace().any(|a| a == name),
@@ -181,7 +182,7 @@ mod tests {
              #error builtins\n#endif\n\
              #if !__has_attribute(always_inline) || !__has_attribute(__noinline__) || !__has_attribute(cleanup)\n\
              #error attributes\n#endif\n\
-             #if !__has_attribute(transparent_union) || __has_attribute(naked)\n\
+             #if !__has_attribute(transparent_union) || !__has_attribute(naked) || __has_attribute(regparm)\n\
              #error attributes that are not followed\n#endif\n\
              #if __has_feature(modules) || __has_extension(blocks) || !defined __has_builtin\n\
              #error features\n#endif\n\

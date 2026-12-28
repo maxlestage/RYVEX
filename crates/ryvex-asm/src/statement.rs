@@ -49,7 +49,7 @@ pub struct Statement {
 
 /// The constant a value is, if it is one: a number, plus the address of a
 /// symbol.
-fn constant(f: &Function, v: Value) -> Option<(i64, Option<String>)> {
+pub(crate) fn constant(f: &Function, v: Value) -> Option<(i64, Option<String>)> {
     match f.inst(v) {
         Inst::Iconst(x) => {
             // As a signed number of its type.
@@ -118,6 +118,26 @@ fn is_stack_pointer(machine: Machine, f: &Function, v: Value) -> bool {
 /// Reads a statement of `f` for a backend, and checks that its text can be
 /// encoded.
 pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, String> {
+    let machine = target.machine;
+    let out = read(target, f, asm)?;
+    // The text, with the longest displacements the frame may give.
+    let code = out.encode(0, &|_| (if machine.is_x86() { 4 } else { 31 }, 0x1000))?;
+    if machine.is_riscv() && !code.bytes.len().is_multiple_of(2) {
+        return Err("the bytes of the assembly are no whole number of instructions".into());
+    }
+    if !target.symbols && !code.relocs.is_empty() {
+        return Err("a symbol named in inline assembly is not supported there".into());
+    }
+    if let Some((label, _)) = code.labels.first() {
+        return Err(format!(
+            "the label {label} in inline assembly inside a function is not supported (`.L{label}` or `1:` are)"
+        ));
+    }
+    Ok(out)
+}
+
+/// [`prepare`], without a look at what the text says.
+pub(crate) fn read(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, String> {
     let machine = target.machine;
     let ty = |v: Value| f.value_type(v);
     let in_frame = |i: usize| match &asm.operands[i] {
@@ -241,19 +261,6 @@ pub fn prepare(target: &Target, f: &Function, asm: &Asm) -> Result<Statement, St
             },
         });
     }
-    // The text, with the longest displacements the frame may give.
-    let code = out.encode(0, &|_| (if machine.is_x86() { 4 } else { 31 }, 0x1000))?;
-    if machine.is_riscv() && !code.bytes.len().is_multiple_of(2) {
-        return Err("the bytes of the assembly are no whole number of instructions".into());
-    }
-    if !target.symbols && !code.relocs.is_empty() {
-        return Err("a symbol named in inline assembly is not supported there".into());
-    }
-    if let Some((label, _)) = code.labels.first() {
-        return Err(format!(
-            "the label {label} in inline assembly inside a function is not supported (`.L{label}` or `1:` are)"
-        ));
-    }
     Ok(out)
 }
 
@@ -310,6 +317,29 @@ impl Statement {
     /// The bytes, at the offset `base` of the function; `slot` gives the
     /// base register of a slot of the frame and its offset from it.
     pub fn encode(&self, base: u32, slot: &dyn Fn(Value) -> (u8, i64)) -> Result<Code, String> {
+        let operands = self.operands(slot);
+        let text = expand(self.machine, self.intel, &self.template, &operands)?;
+        let known =
+            |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
+        let mut code = assemble_with(self.machine, self.intel, &text, base, &known)?;
+        // Where what follows is written with instructions of 32 bits, at
+        // their places: a short one that does nothing after those of 16.
+        if self.machine.is_riscv() && code.bytes.len() % 4 == 2 && !ryvex_codegen::cpu::compressed() {
+            code.bytes.extend([1, 0]);
+        }
+        Ok(code)
+    }
+
+    /// The text with its operands in it.
+    pub(crate) fn text(&self, slot: &dyn Fn(Value) -> (u8, i64)) -> Result<String, String> {
+        expand(self.machine, self.intel, &self.template, &self.operands(slot))
+    }
+
+    pub(crate) fn set_operand(&mut self, n: usize, operand: Operand) {
+        self.places[n] = Place::Known(operand);
+    }
+
+    fn operands(&self, slot: &dyn Fn(Value) -> (u8, i64)) -> Vec<Operand> {
         let mut operands: Vec<Operand> = Vec::with_capacity(self.places.len());
         for p in &self.places {
             operands.push(match p {
@@ -321,16 +351,7 @@ impl Statement {
                 Place::Same(n) => operands[*n].clone(),
             });
         }
-        let text = expand(self.machine, self.intel, &self.template, &operands)?;
-        let known =
-            |name: &str| operands.iter().any(|o| matches!(o, Operand::Const { symbol: Some(s), .. } if s == name));
-        let mut code = assemble_with(self.machine, self.intel, &text, base, &known)?;
-        // Where what follows is written with instructions of 32 bits, at
-        // their places: a short one that does nothing after those of 16.
-        if self.machine.is_riscv() && code.bytes.len() % 4 == 2 && !ryvex_codegen::cpu::compressed() {
-            code.bytes.extend([1, 0]);
-        }
-        Ok(code)
+        operands
     }
 }
 

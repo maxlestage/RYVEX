@@ -39,6 +39,7 @@ pub(super) struct SymbolAttrs {
     section: Option<(Rc<str>, Loc)>,
     used: bool,
     retain: bool,
+    pub naked: bool,
 }
 
 impl SymbolAttrs {
@@ -52,6 +53,7 @@ impl SymbolAttrs {
             section: more.section.or_else(|| self.section.clone()),
             used: self.used || more.used,
             retain: self.retain || more.retain,
+            naked: self.naked || more.naked,
         }
     }
 
@@ -99,6 +101,8 @@ pub(super) struct Symbols {
     /// assembler can read them, and whether it has to.
     pub assembly: Vec<(Rc<str>, Loc)>,
     pub assembled: bool,
+    /// The functions declared `naked`.
+    pub naked: HashSet<Rc<str>>,
     /// The aliases, in the order of their declarations: the place of the
     /// attribute, whether the declaration is `static`.
     aliases: Vec<(Rc<str>, Rc<str>, Loc, bool)>,
@@ -263,6 +267,9 @@ impl Parser {
                 return err(*loc, format!("'{name}' was declared in the section \"{old}\""));
             }
         }
+        if attrs.naked {
+            self.symbols.naked.insert(sym.clone());
+        }
         if attrs.used || attrs.retain {
             *self.unit.used.entry(sym.clone()).or_default() |= attrs.retain;
         }
@@ -360,18 +367,27 @@ impl Parser {
     /// it all as soon as one says something else, or what is refused here.
     pub(super) fn finish_versions(&mut self) -> Result<()> {
         match self.read_versions() {
-            Ok(()) if !self.symbols.assembled => return Ok(()),
+            Ok(()) if !self.symbols.assembled => {}
             Err(e) if !self.dialect.file_assembly => return Err(e),
-            _ => {}
+            _ => {
+                self.unit.versions.clear();
+                self.unit.assembly = std::mem::take(&mut self.symbols.assembly);
+            }
         }
-        self.unit.versions.clear();
-        self.unit.assembly = std::mem::take(&mut self.symbols.assembly);
         // What the text names is kept as it is: the compiler does not see
         // who uses it, nor how.
-        let texts = &self.unit.assembly;
-        let words: HashSet<&str> = texts
+        fn texts<'a>(s: &'a Stmt, out: &mut Vec<&'a str>) {
+            match s {
+                Stmt::Asm(a) => out.push(&a.template),
+                Stmt::Block(list) | Stmt::Seq(list) => list.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut all: Vec<&str> = self.unit.assembly.iter().map(|(t, _)| &**t).collect();
+        self.unit.functions.iter().filter(|f| f.naked).for_each(|f| texts(&f.body, &mut all));
+        let words: HashSet<&str> = all
             .iter()
-            .flat_map(|(t, _)| t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))))
+            .flat_map(|t| t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))))
             .collect();
         let functions = self.unit.functions.iter().map(|f| &f.name);
         for name in functions.chain(self.unit.globals.iter().map(|g| &g.name)) {

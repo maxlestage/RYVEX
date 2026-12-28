@@ -1537,6 +1537,9 @@ impl Parser {
                     // Called by its name, the local copy, which is only
                     // there to be inlined; elsewhere the external one.
                     let copy: Rc<str> = format!("{sym}.inline").into();
+                    if self.symbols.naked.contains(&sym) {
+                        self.symbols.naked.insert(copy.clone());
+                    }
                     self.hints.insert(copy.clone(), attrs.hint);
                     if let Some(&cpu) = self.unit.targets.get(&sym) {
                         self.unit.targets.insert(copy.clone(), cpu);
@@ -1565,6 +1568,9 @@ impl Parser {
                     // address is that of the copy.
                     if own && self.os != Os::Windows && !self.is_static_function(&sym) {
                         let copy: Rc<str> = format!("{sym}.inline").into();
+                        if self.symbols.naked.contains(&sym) {
+                            self.symbols.naked.insert(copy.clone());
+                        }
                         self.hints.insert(copy.clone(), self.hints.get(&sym).copied().unwrap_or_default());
                         self.gnu_copies.insert(name.clone(), copy.clone());
                         self.inline_copies.push((sym, copy.clone()));
@@ -2129,7 +2135,7 @@ impl Parser {
     fn missing_attribute(&mut self, name: &str, loc: Loc) -> Result<bool> {
         let missing = match name {
             // Its body is all of its code.
-            "naked" => true,
+            "naked" => !self.dialect.file_assembly,
             // (Elsewhere on x86-64: [`Parser::convention_attribute`].)
             "ms_abi" => self.arch == Arch::X86_64 && self.os == Os::Macos,
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
@@ -2143,6 +2149,7 @@ impl Parser {
         if missing {
             self.missing.get_or_insert((name.into(), loc));
         }
+        self.symbol_attrs.naked |= name == "naked" && !missing;
         Ok(missing)
     }
 
@@ -3835,6 +3842,10 @@ impl Parser {
         let labels = Self::check_labels(&ctx)?;
         let linkage = if static_ { Linkage::Local } else { Linkage::Export };
         let inline = self.hints.get(&sym).copied().unwrap_or_default();
+        let naked = self.symbols.naked.contains(&sym);
+        if naked && !body.is_assembly() {
+            return err(loc, format!("'{name}' is 'naked', and has something else than assembly in it"));
+        }
         self.unit.functions.push(FuncDef {
             name: sym,
             ty,
@@ -3850,6 +3861,7 @@ impl Parser {
             strict_float: self.strict,
             packs: ctx.packs,
             pack: None,
+            naked,
         });
         Ok(())
     }

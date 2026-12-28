@@ -36,7 +36,7 @@ fn checks(c: &Cross, dir: &TempDir, exe: &str, what: &str) {
 /// The program `file` for a target, by the front-end of RYVEX, then from
 /// the IR of clang.
 fn program(m: &'static Machine, target: &str, file: &str) {
-    let dir = TempDir::new(&format!("asm-{target}"));
+    let dir = TempDir::new(&format!("asm-{target}-{file}"));
     let Some(c) = Cross::find(m, &dir) else { return };
     let file = source(file);
     for level in ["-O0", "-O1", "-O2"] {
@@ -82,6 +82,13 @@ fn c_on_i686() {
 #[test]
 fn c_on_riscv64() {
     program(&RISCV64, "riscv64", "riscv.c");
+}
+
+#[test]
+fn naked_functions() {
+    for (m, target) in [(&HOST, "x86_64"), (&I686, "i686"), (&AARCH64, "aarch64"), (&RISCV64, "riscv64")] {
+        program(m, target, "naked.c");
+    }
 }
 
 /// Without a C library nor a linker of the system: the program is linked by
@@ -430,11 +437,14 @@ fn what_is_out_of_reach_is_refused() {
         ("register int r asm(\"rsp\"); int main(void) { return 0; }", "the size of one"),
         ("register long r asm(\"rsp\"); int main(void) { r = 1; }", "lvalue"),
         ("register long r asm(\"rsp\"); long *f(void) { return &r; }", "rvalue"),
-        ("__attribute__((naked)) void f(void) { asm(\"ret\"); }", "naked"),
+        ("__attribute__((naked)) int f(void) { asm(\"nop\"); return 1; }", "'f' is 'naked', and has something else"),
+        ("__attribute__((naked)) int f(int a) { asm(\"mov %0, %%eax\" :: \"r\"(a)); }", "is not a constant"),
+        ("__attribute__((naked)) void f(void) { asm(\"nop\"); }", "the attribute 'naked' is not supported"),
     ] {
         std::fs::write(dir.0.join("top.c"), text).unwrap();
         // Where there is no assembler that reads the text.
-        let target = if text.contains("asm(\".") { "loongarch64" } else { "x86_64" };
+        let without = text.contains("asm(\".") || text.contains("void) { asm(\"nop\"); }");
+        let target = if without { "loongarch64" } else { "x86_64" };
         let (done, said) = ryvex(&dir, &["cc", "--target", target, "-c", "top.c", "-o", "top.o"]);
         assert!(!done && said.contains(why), "{text}: {said}");
     }

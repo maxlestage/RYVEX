@@ -373,8 +373,9 @@
 //! Not supported, with an error: the conventions of i686, and `ms_abi` on
 //! macOS, where they change a call (a function that is only declared with
 //! one may stay unused);
-//! `_Imaginary`; `asm` outside of the functions, the functions of assembly
-//! alone (`naked`) and the global variables in a register; `va_arg` of
+//! `_Imaginary`; without [`Options::file_assembly`], `asm` outside of the
+//! functions and the functions of assembly alone (`naked`); the global
+//! variables in a register; `va_arg` of
 //! a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is not a
 //! pointer; calls to functions of other modules whose structure arguments
 //! or result the IR cannot pass as C does (see [`abi`]).
@@ -1390,6 +1391,18 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
+    let mut naked = String::new();
+    for f in unit.functions.iter().filter(|f| f.naked) {
+        if module.function(&f.name).is_none() {
+            continue;
+        }
+        let machine = codegen::asm::machine(conv).expect("the attribute is refused without an assembler");
+        let hidden = unit.visibility.get(&f.name).is_some_and(|hidden| *hidden).then_some("hidden");
+        let text = ryvex_asm::naked::take(machine, &mut module, &f.name, hidden, false)
+            .map_err(|e| Diagnostics::single(Diagnostic::at(Severity::Error, &e, f.loc, &map)))?;
+        naked += &marker(&map, f.loc);
+        naked += &text;
+    }
     let mut frames: Vec<(String, Holds)> = (unit.functions.iter().zip(&lines))
         .filter(|(_, l)| l.holds != Holds::Nothing)
         .map(|(f, l)| (f.name.to_string(), l.holds))
@@ -1401,7 +1414,7 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     let info = debug::of_unit(&unit, &map, &module, lines);
     let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
     visibility.sort();
-    let assembly = unit.assembly.iter().map(|(text, loc)| marker(&map, *loc) + text + "\n").collect();
+    let assembly = unit.assembly.iter().map(|(text, loc)| marker(&map, *loc) + text + "\n").chain([naked]).collect();
     let refused = unit.refused.iter().map(|(loc, m)| Diagnostic::at(Severity::Error, m, *loc, &map)).collect();
     let warnings = unit.warnings.iter().map(|(loc, m)| Diagnostic::at(Severity::Warning, m, *loc, &map)).collect();
     let compiled = Compiled {

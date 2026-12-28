@@ -255,8 +255,8 @@ fn what_ryvex_refuses_is_not_given_to_llvm() {
         return;
     }
     let dir = TempDir::new("choice-refused");
-    write(&dir, "n.cpp", "__attribute__((naked)) int f(int) { asm(\"ret\"); }\nint main() { return f(0) ? 0 : 0; }\n");
-    write(&dir, "n.c", "__attribute__((naked)) int f(void) { asm(\"ret\"); }\nint main(void) { return 0; }\n");
+    write(&dir, "n.cpp", "int main() { long double x = 1; asm(\"fchs\" : \"+t\"(x)); return x > 0; }\n");
+    write(&dir, "n.c", "int main(void) { long double x = 1; asm(\"fchs\" : \"+t\"(x)); return x > 0; }\n");
     done(at(&dir, "clang++").args(["-S", "-emit-llvm", "n.cpp", "-o", "n.ll"]));
     for (args, language) in [
         (&["c++", "n.cpp", "-o", "out"][..], "c++"),
@@ -266,7 +266,7 @@ fn what_ryvex_refuses_is_not_given_to_llvm() {
         for choice in [&[][..], &["--compiler", "ryvex"]] {
             let said = refused(ryvex(&dir, args).args(choice));
             let hint = said.lines().last().unwrap_or("");
-            assert!(said.contains("naked"), "{args:?}: {said}");
+            assert!(said.contains("assembly"), "{args:?}: {said}");
             assert!(hint.contains("--compiler llvm") && hint.contains(&format!("--for {language})")), "{said}");
             assert!(!dir.0.join("out").exists(), "{args:?} built it");
         }

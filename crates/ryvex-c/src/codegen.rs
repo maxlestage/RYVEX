@@ -68,7 +68,7 @@
 //! ([`FnGen::pin`]), so that a backend does it there, once, whether the
 //! program reads the result or not.
 
-mod asm;
+pub(crate) mod asm;
 mod atomic;
 mod complex;
 mod half;
@@ -202,7 +202,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     // weak one, which is called as any function of another module.
     let weak = &unit.types.weak;
     let defined: HashSet<Rc<str>> =
-        unit.functions.iter().map(|f| f.name.clone()).filter(|f| !weak.contains(f)).collect();
+        unit.functions.iter().filter(|f| !f.naked).map(|f| f.name.clone()).filter(|f| !weak.contains(f)).collect();
     let by_address = called_by_address(unit);
     for (i, s) in unit.strings.iter().enumerate() {
         module.data.push(Data {

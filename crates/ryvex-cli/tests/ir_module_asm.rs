@@ -108,6 +108,75 @@ fn global_assembly_and_a_naked_function_of_rust() {
     }
 }
 
+/// Functions of C++ that are assembly alone: one of a class that both files
+/// define, one of a template, and one an exception goes through, whose
+/// frame its text describes.
+const NAKED: &str = r#"
+extern "C" int printf(const char *, ...);
+struct Box {
+  int n;
+  __attribute__((naked, noinline)) static int inline_one(int x) { asm(INLINE_ONE); }
+};
+template <int N> __attribute__((naked, noinline)) int number() { asm(NUMBER : : "i"(N)); }
+int hop(int x);
+#ifdef OTHER
+// (In the file of its calls, clang takes it for one that throws nothing.)
+__attribute__((naked)) int hop(int x) { asm(HOP); }
+int (*from_other())(int) { return Box::inline_one; }
+int other() { return Box::inline_one(4) + number<30>(); }
+#else
+int (*from_other())(int);
+int other();
+extern "C" __attribute__((used)) int thrower(int x) {
+  if (x > 2) throw x;
+  return x;
+}
+int main() {
+  printf("%d %d %d\n", other(), number<5>(), from_other() == Box::inline_one);
+  int got = hop(2);
+  try {
+    got += hop(40);
+  } catch (int x) {
+    got += x + 100;
+  }
+  printf("%d\n", got);
+}
+#endif
+"#;
+
+#[test]
+fn naked_functions_of_cxx() {
+    let x86 = [
+        r#"-DINLINE_ONE="leal 1(%rdi,%rdi), %eax\n\tret""#,
+        r#"-DNUMBER="movl %0, %%eax\n\tret""#,
+        r#"-DHOP="pushq %rbx\n\t.cfi_adjust_cfa_offset 8\n\tcall thrower\n\tpopq %rbx\n\t.cfi_adjust_cfa_offset -8\n\tret""#,
+    ];
+    let arm = [
+        r#"-DINLINE_ONE="add w0, w0, w0\n\tadd w0, w0, #1\n\tret""#,
+        r#"-DNUMBER="mov w0, %0\n\tret""#,
+        r#"-DHOP="stp x29, x30, [sp, #-16]!\n\t.cfi_def_cfa_offset 16\n\t.cfi_offset 29, -16\n\t.cfi_offset 30, -8\n\tbl thrower\n\tldp x29, x30, [sp], #16\n\tret""#,
+    ];
+    for (m, texts) in [(&HOST, x86), (&AARCH64, arm)] {
+        let dir = TempDir::new(&format!("ir-naked-{}", m.triple));
+        let Some(cross) = Cross::find(m, &dir) else { continue };
+        std::fs::write(dir.0.join("p.cpp"), NAKED).unwrap();
+        for level in ["-O0", "-O2"] {
+            for (name, define) in [("a", "-DMAIN"), ("b", "-DOTHER")] {
+                let c = [&texts[..], &[level, "-fPIC", define, "p.cpp"]].concat();
+                cross.clang(&dir, &[&c[..], &["-S", "-emit-llvm", "-o", &format!("{name}.ll")]].concat());
+                cross.clang(&dir, &[&c[..], &["-c", "-o", &format!("{name}.clang.o")]].concat());
+                build(&dir, &[&format!("{name}.ll"), level, "--object", "-o", &format!("{name}.o")]);
+            }
+            // The copy of either file may stay.
+            for objects in [["a.o", "b.o"], ["a.clang.o", "b.o"], ["a.o", "b.clang.o"]] {
+                cross.clang(&dir, &[&objects[..], &["-pie", "-o", "p"]].concat());
+                let wanted = (Some(0), "39 5 1\n142\n".to_string());
+                assert_eq!(cross.run(&dir, "./p"), wanted, "{} {level} {objects:?}", m.triple);
+            }
+        }
+    }
+}
+
 /// A mistake is told with its line; the module that has code in assembly is
 /// not run by the interpreter, which would not have it, nor written as RYVEX
 /// IR; the targets without an assembler, and the objects that are not of

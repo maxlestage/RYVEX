@@ -550,6 +550,19 @@ pub struct FuncDef {
     /// Of such a copy: the function it is of, and how many of its last
     /// parameters are those arguments.
     pub pack: Option<(Rc<str>, usize)>,
+    /// `naked`: its statements are assembly alone, and all of its code.
+    pub naked: bool,
+}
+
+impl Stmt {
+    /// Whether there is nothing but assembly in it.
+    pub fn is_assembly(&self) -> bool {
+        match self {
+            Stmt::Empty | Stmt::Asm(_) => true,
+            Stmt::Block(list) | Stmt::Seq(list) => list.iter().all(Stmt::is_assembly),
+            _ => false,
+        }
+    }
 }
 
 impl FuncDef {

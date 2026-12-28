@@ -41,16 +41,21 @@ enum Written {
     Pair,
 }
 
+/// The machine of a convention, where RYVEX has an assembler for it.
+pub(crate) fn machine(conv: Conv) -> Option<Machine> {
+    match conv {
+        Conv::SysV | Conv::Win64 => Some(Machine::X86_64),
+        Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64 => Some(Machine::Aarch64),
+        Conv::I386 => Some(Machine::I686),
+        Conv::Lp64d => Some(Machine::Riscv64),
+        Conv::Ilp32d => Some(Machine::Riscv32),
+        _ => None,
+    }
+}
+
 impl FnGen<'_> {
     fn machine(&self) -> Option<Machine> {
-        match self.conv {
-            Conv::SysV | Conv::Win64 => Some(Machine::X86_64),
-            Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64 => Some(Machine::Aarch64),
-            Conv::I386 => Some(Machine::I686),
-            Conv::Lp64d => Some(Machine::Riscv64),
-            Conv::Ilp32d => Some(Machine::Riscv32),
-            _ => None,
-        }
+        machine(self.conv)
     }
 
     /// The bytes of a general register.
