@@ -481,7 +481,9 @@ fn may_take(caller: &Function, callee: &Function, asm: bool) -> bool {
     let (Some(to), Some(from)) = (&caller.cpu, &callee.cpu) else { return false };
     let has = |list: &str, name: &str| list.split(',').any(|x| x == name);
     let all = from == "baseline" || from.split(',').all(|x| has(to, x));
-    all && (!asm || callee.inline == Inline::Always || has(to, "avx") == has(from, "avx"))
+    // Nor what takes the registers of SSE where the caller leaves them.
+    all && has(to, "no-sse") == has(from, "no-sse")
+        && (!asm || callee.inline == Inline::Always || has(to, "avx") == has(from, "avx"))
 }
 
 fn find_site(

@@ -3126,12 +3126,14 @@ impl<'a> FnGen<'a> {
         let save = match self.conv {
             Conv::SysV => {
                 // The registers of SSE whole, as `va_arg` of a vector of 16
-                // bytes reads them.
+                // bytes reads them, unless the code leaves them alone.
+                let own = self.func.cpu.as_deref().and_then(cpu::Features::parse_names);
+                let sse = !own.unwrap_or_else(cpu::current).has(cpu::Features::NO_SSE);
                 let area = self.slot(48 + 16 * 8, 16);
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, area, 8 * i as i64);
                 }
-                for j in 0..2 * nf {
+                for j in 0..if sse { 2 * nf } else { 0 } {
                     self.store(incoming[ng + j], area, 48 + 8 * j as i64);
                 }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }

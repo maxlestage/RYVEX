@@ -170,6 +170,7 @@ fn compile_function_unwind(
     os: Os,
 ) -> Result<(CompiledFunction, Unwind)> {
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
+    let f = &*ryvex_codegen::cpu::refuse_floats(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64", true)?;
     // The convention of the function, and what the one of Windows passes by
     // reference: once the vectors of 32 bytes are halves, or before one is

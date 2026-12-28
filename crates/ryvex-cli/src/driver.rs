@@ -137,6 +137,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fstack-clash-protection   x86-64: a frame of a page or more, and alloca, touch each
                    page of the stack in turn, so that none goes past the guard page
                    (Windows: always so; no effect on the other architectures)
+  -mno-sse, -mgeneral-regs-only, -msoft-float   x86-64: the registers of SSE and of
+                   the x87 are left alone, as a kernel needs: a function that computes a
+                   float is an error
   -mno-red-zone    x86-64: the code never writes below rsp, as a kernel needs, whose
                    interruptions use the same stack
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
@@ -1323,6 +1326,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             // The precision of x87, which the start-up code of the program
             // sets: that of `long double` is the default.
             "-mpc80" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
+            // What a call with variable arguments says of its floats in al is
+            // said all the same.
+            "-mskip-rax-setup" | "-mno-fp-ret-in-387" if o.arch == Arch::X86_64 => {}
             "-mpc32" | "-mpc64" if matches!(o.arch, Arch::X86_64 | Arch::I686) => line.inputs.push(Input::Link(a)),
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
@@ -1568,6 +1574,9 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> R
     }
     for a in options {
         match o.arch {
+            Arch::I686 if cpu.option(a).is_some_and(|c| c.is_ok_and(|c| c.has(Features::NO_SSE))) => {
+                return Err(format!("{a}: RYVEX computes the floats of i686 in SSE2"));
+            }
             Arch::X86_64 | Arch::I686 => cpu = cpu.option(a).expect("an option about the processor")?,
             Arch::Riscv64 | Arch::Riscv32 if a.starts_with("-march=") => {
                 cpu = Features::march_riscv(&a["-march=".len()..], o.arch == Arch::Riscv64)
@@ -2189,7 +2198,14 @@ mod tests {
         assert!(predefined(&i686).contains("#define __FMA__ 1"));
         let i686 = parse(args(&["--target=i686-linux-gnu", "-march=pentium4", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
-        assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
+        assert!(parse(args(&["--target=i686-linux-gnu", "-mno-sse", "-c", "a.c"])).is_err());
+        // Linux, for its own code.
+        let kernel = ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-avx", "-mno-80387", "-mskip-rax-setup"];
+        for options in [&kernel[..], &["-mgeneral-regs-only"], &["-msoft-float"]] {
+            let l = parse(args(&target(options))).unwrap();
+            assert_eq!(l.cpu, Features::NO_SSE);
+            assert!(!predefined(&l).contains("__SSE"));
+        }
     }
 
     /// The instructions of 16 bits of RISC-V, there unless `-march=` names an

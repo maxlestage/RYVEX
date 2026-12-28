@@ -150,7 +150,9 @@ pub fn run_for(f: &mut Function, vectors: Vectors) -> bool {
 /// [`run_for`], which tells `why` each loop it looked at was refused, by
 /// its header, or `Ok` with the lanes of the vector loop (for the tests).
 pub fn run_why(f: &mut Function, vectors: Vectors, why: &mut dyn FnMut(Block, Result<u32, &'static str>)) -> bool {
-    if vectors == Vectors::None || f.blocks.len() < 2 || pointer_mask() != u64::MAX || crate::left_alone(f) {
+    // A function that leaves the registers of the vectors alone.
+    let without = f.cpu.as_deref().is_some_and(|names| names.split(',').any(|n| n == "no-sse"));
+    if vectors == Vectors::None || without || f.blocks.len() < 2 || pointer_mask() != u64::MAX || crate::left_alone(f) {
         return false;
     }
     let mut headers = {

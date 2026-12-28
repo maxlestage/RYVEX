@@ -38,6 +38,7 @@ mod aarch64;
 mod riscv;
 
 pub use riscv::{compressed, extended_words};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 /// Extensions of x86-64 beyond SSE2; those of AArch64 beyond ARMv8.0 are
@@ -243,6 +244,39 @@ impl Features {
     pub const X86_64_V3: Features =
         Features(Features::X86_64_V2.0 | 32 | 64 | 128 | 1 << 8 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 21);
 
+    /// Not an extension: the registers of SSE are left alone, as a kernel
+    /// needs, which does not save those of the programs it interrupts
+    /// (`-mno-sse`, `-mgeneral-regs-only`, `-msoft-float`; `-sse` or
+    /// `+soft-float` among the `"target-features"` of LLVM IR). The loops are
+    /// not vectorized, a function with variable arguments keeps those of the
+    /// integer registers alone, and one that computes a float or a vector is
+    /// an error ([`refuse_floats`]). x86-64 alone.
+    pub const NO_SSE: Features = Features(1 << 61);
+
+    /// The extensions of the registers of SSE: one of them named after
+    /// [`Features::NO_SSE`] gives these back.
+    const OF_SSE: u64 = Features::X86_64_V3.0
+        & !(Features::POPCNT.0
+            | Features::CRC32.0
+            | Features::BMI.0
+            | Features::BMI2.0
+            | Features::LZCNT.0
+            | Features::MOVBE.0
+            | Features::XSAVE.0)
+        | Features::AES.0
+        | Features::PCLMUL.0
+        | Features::SHA.0;
+
+    /// Without the registers of SSE, nor the extensions that use them.
+    pub fn without_sse(self) -> Features {
+        Features(self.0 & !Features::OF_SSE | Features::NO_SSE.0)
+    }
+
+    /// With the registers of SSE.
+    fn with_sse(self) -> Features {
+        Features(self.0 & !Features::NO_SSE.0)
+    }
+
     /// Whether every extension of `f` is there.
     pub fn has(self, f: Features) -> bool {
         self.0 & f.0 == f.0
@@ -258,7 +292,8 @@ impl Features {
 
     /// With `f` and what it needs alone.
     fn and(self, f: Features) -> Features {
-        let mut out = Features(self.0 | f.0);
+        let base = if f.0 & Features::OF_SSE != 0 { self.with_sse() } else { self };
+        let mut out = Features(base.0 | f.0);
         loop {
             let more = KNOWN.iter().filter(|k| out.has(k.1)).fold(out.0, |m, k| m | k.3.0);
             let more = more | out.implied_aarch64();
@@ -281,9 +316,10 @@ impl Features {
         }
     }
 
-    /// Both: the extensions every one of two processors has.
+    /// Both: the extensions every one of two processors has, without the
+    /// registers of SSE where one is without.
     pub fn common(self, other: Features) -> Features {
-        Features(self.0 & other.0)
+        Features(self.0 & other.0 | (self.0 | other.0) & Features::NO_SSE.0)
     }
 
     /// An extension by its name in LLVM and clang (`sse4.1`, `avx2`).
@@ -308,6 +344,8 @@ impl Features {
                 _ => return f,
             };
             match Features::named(name) {
+                None if matches!((plus, name), (false, "sse" | "sse2") | (true, "soft-float")) => f.without_sse(),
+                None if matches!(name, "sse" | "sse2") => f.with_sse(),
                 Some(x) if plus => f.and(x),
                 Some(x) => f.without(x),
                 None => f,
@@ -398,8 +436,8 @@ impl Features {
             };
             if let Some(x) = named {
                 f = if on { f.with(x) } else { f.without(x) };
-            } else if !on && matches!(name, "sse" | "sse2") {
-                return Err(format!("{part}: RYVEX computes the floats of x86 in SSE2"));
+            } else if !on && matches!(name, "sse" | "sse2") || on && name == "general-regs-only" {
+                f = f.without_sse();
             } else if name.starts_with("avx512") {
                 // It implies these, whose vectors of 32 bytes change what
                 // calls pass.
@@ -427,7 +465,8 @@ impl Features {
         }
         let x86 = KNOWN.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
         let riscv = Features::RISCV.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
-        x86.chain(self.names_aarch64()).chain(riscv).collect::<Vec<_>>().join(",")
+        let without = self.has(Features::NO_SSE).then(|| NO_SSE.to_string());
+        x86.chain(self.names_aarch64()).chain(riscv).chain(without).collect::<Vec<_>>().join(",")
     }
 
     /// The extensions a list of [`Features::names`] gives (`baseline`, or
@@ -437,6 +476,9 @@ impl Features {
             return Some(Features::BASELINE);
         }
         s.split(',').try_fold(Features::BASELINE, |f, name| {
+            if name == NO_SSE {
+                return Some(f.without_sse());
+            }
             Some(f.and(match name.strip_prefix('+') {
                 Some(name) => Features::named_aarch64(name)?,
                 None => match Features::RISCV.iter().find(|k| k.0 == name) {
@@ -480,8 +522,12 @@ impl Features {
             None => (true, name),
         };
         Some(match name {
-            "sse" | "sse2" | "mmx" | "fxsr" | "cx8" | "cmov" if on => Ok(self),
-            "sse" | "sse2" => Err(format!("{arg}: RYVEX computes the floats of x86-64 in SSE2")),
+            "sse" | "sse2" if on => Ok(self.with_sse()),
+            "mmx" | "fxsr" | "cx8" | "cmov" if on => Ok(self),
+            // Those of the x87 are left alone too: what would need them is
+            // an error.
+            "sse" | "sse2" | "80387" if !on => Ok(self.without_sse()),
+            "general-regs-only" | "soft-float" if on => Ok(self.without_sse()),
             "sse4" => Ok(if on { self.with(Features::SSE4_2) } else { self.without(Features::SSE4_1) }),
             // No code of RYVEX uses the registers of MMX.
             "mmx" => Ok(self),
@@ -496,6 +542,43 @@ impl Features {
             }
         })
     }
+}
+
+/// The name of [`Features::NO_SSE`] in [`Features::names`], those of a
+/// function of the IR ([`ryvex_ir::Function::cpu`]) among others.
+const NO_SSE: &str = "no-sse";
+
+/// With [`Features::NO_SSE`], an error for a function that computes a float
+/// or a vector, or passes one to another: its code would be in the registers
+/// it may not use. The function without the parameters in them that it does
+/// not read: those of any call, where its arguments are variable.
+pub fn refuse_floats(f: &ryvex_ir::Function) -> crate::Result<Cow<'_, ryvex_ir::Function>> {
+    if !current().has(Features::NO_SSE) {
+        return Ok(Cow::Borrowed(f));
+    }
+    let float = |v: ryvex_ir::Value| f.ty(v).is_some_and(|t| t.is_float() || t.is_vector());
+    let mut found = f.ret.iter().chain(&f.extra_rets).any(|t| t.is_float() || t.is_vector());
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let inst = f.inst(v);
+        found |= float(v) && !matches!(inst, ryvex_ir::Inst::Param(_))
+            || matches!(inst, ryvex_ir::Inst::Call(name, ..) if name.starts_with("__ryvex_x87"));
+        inst.for_each_arg(|a| found |= float(a));
+    }
+    if found {
+        return Err(crate::Error(format!(
+            "@{} computes a float or a vector, in the registers of SSE that its options exclude (-mno-sse, \
+             -mgeneral-regs-only)",
+            f.name
+        )));
+    }
+    if !f.params.iter().any(|t| t.is_float() || t.is_vector()) {
+        return Ok(Cow::Borrowed(f));
+    }
+    let mut without = f.clone();
+    for b in &mut without.blocks {
+        b.insts.retain(|&v| !float(v));
+    }
+    Ok(Cow::Owned(without))
 }
 
 thread_local! {
@@ -611,7 +694,14 @@ mod tests {
         assert_eq!(b.option("-msse2"), Some(Ok(b)));
         assert_eq!(b.option("-mno-mmx"), Some(Ok(b)));
         assert_eq!(b.option("-mabm"), Some(Ok(b.with(Features::LZCNT).with(Features::POPCNT))));
-        assert!(b.option("-mno-sse2").unwrap().is_err());
+        let without = b.option("-mno-sse2").unwrap().unwrap();
+        assert_eq!(without, Features::NO_SSE);
+        assert_eq!(b.with(Features::AVX2).with(Features::POPCNT).without_sse().names(), "popcnt,crc32,xsave,no-sse");
+        assert_eq!(Features::parse_names("popcnt,no-sse"), Some(Features(Features::POPCNT.0 | Features::NO_SSE.0)));
+        assert_eq!(without.with(Features::AVX), b.with(Features::AVX));
+        assert_eq!(without.option("-mpopcnt").unwrap().unwrap().names(), "popcnt,no-sse");
+        assert_eq!(b.apply_llvm("+popcnt,-sse,-sse2,+soft-float").names(), "popcnt,no-sse");
+        assert_eq!(b.common(without), without);
         assert_eq!(b.option("-mavx512f"), None);
         assert_eq!(b.option("-m64"), None);
         assert_eq!(
@@ -630,8 +720,13 @@ mod tests {
             Ok(Features::X86_64_V2.without(Features::POPCNT))
         );
         assert_eq!(b.attribute("tune=haswell,sse2"), Ok(b));
+        assert_eq!(
+            b.attribute("avx,no-sse2"),
+            Ok(Features(Features::NO_SSE.0 | b.with(Features::AVX).0 & !Features::OF_SSE))
+        );
+        assert_eq!(b.attribute("general-regs-only"), Ok(Features::NO_SSE));
         assert!(b.attribute("avx512f").unwrap().has(Features::AVX2));
-        for refused in ["default", "no-sse2", "general-regs-only", "arch=pentium9", ""] {
+        for refused in ["default", "arch=pentium9", ""] {
             assert!(b.attribute(refused).is_err(), "{refused}");
         }
     }

@@ -1089,12 +1089,17 @@ pub fn predefined(target: Target) -> String {
 #define __x86_64 1
 #define __amd64__ 1
 #define __amd64 1
-#define __SSE__ 1
+",
+            );
+            if !cpu::current().has(cpu::Features::NO_SSE) {
+                s.push_str(
+                    "#define __SSE__ 1
 #define __SSE2__ 1
 #define __SSE_MATH__ 1
 #define __SSE2_MATH__ 1
 ",
-            );
+                );
+            }
             // Those of the extensions the code is for (`-msse4.1`, `-mavx`,
             // `-march=`: [`ryvex_codegen::cpu::current`]), as clang has them:
             // `__SSE3__`, `__SSE4_1__`, `__AVX__`, `__AVX2__`...

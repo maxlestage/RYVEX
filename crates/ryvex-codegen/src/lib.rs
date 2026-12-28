@@ -240,9 +240,11 @@ impl Arch {
     /// The vectors the optimizer may compute the loops with: those every
     /// processor of the architecture has, when the backend writes their
     /// operations as instructions (the others compute them lane by lane, or
-    /// have vectors that only some processors do).
+    /// have vectors that only some processors do); none where the code may
+    /// not use their registers ([`cpu::Features::NO_SSE`]).
     pub fn vectors(self) -> Vectors {
         match self {
+            Arch::X86_64 if cpu::current().has(cpu::Features::NO_SSE) => Vectors::None,
             Arch::X86_64 => Vectors::Sse2,
             Arch::Aarch64 => Vectors::Neon,
             _ => Vectors::None,

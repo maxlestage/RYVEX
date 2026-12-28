@@ -341,6 +341,67 @@ int main(void) {
     assert!(without.contains('!'), "the guard page is passed without the option: {without}");
 }
 
+/// The code of a kernel: no register of SSE in it, whose values are those
+/// of the program interrupted, and an error where a float is computed.
+#[test]
+fn code_without_sse() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("no-sse");
+    dir.write(
+        "a.c",
+        r#"
+#include <stdarg.h>
+struct s { long a[9]; };
+void copy(struct s *a, const struct s *b) { *a = *b; }
+void clear(struct s *a) { *a = (struct s){0}; }
+void ones(unsigned *a) { for (int i = 0; i < 64; i++) a[i]++; }
+long sum(const int *a, int n) { long s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
+long all(int n, ...) {
+  va_list l; long s = 0; va_start(l, n);
+  while (n--) s = s * 10 + va_arg(l, int);
+  va_end(l); return s;
+}
+#ifdef __SSE2__
+#error SSE2
+#endif
+"#,
+    );
+    dir.write(
+        "main.c",
+        r#"
+#include <stdio.h>
+struct s { long a[9]; };
+void copy(struct s *, const struct s *); void clear(struct s *); void ones(unsigned *);
+long sum(const int *, int); long all(int, ...);
+int main(void) {
+  struct s x = {{1, 2, 3, 4, 5, 6, 7, 8, 9}}, y; unsigned u[64] = {41}; int v[50];
+  copy(&y, &x); clear(&x); ones(u); for (int i = 0; i < 50; i++) v[i] = i - 9;
+  printf("%ld %ld %u %u %ld %ld\n", y.a[8], x.a[8], u[0], u[63], sum(v, 50), all(8, 1, 2, 3, 4, 5, 6, 7, 8));
+}
+"#,
+    );
+    dir.write("f.c", "double half(double x) { return x / 2; }\n");
+    dir.write("t.c", "__attribute__((target(\"general-regs-only\"))) void f(double *p) { *p += 1; }\n");
+    for level in ["-O0", "-O1", "-O2"] {
+        build(&dir, "ryvex", &[level, "--target=x86_64-linux-gnu", "-mno-sse", "-c", "a.c", "-o", "a.o"]);
+        let code = Command::new("objdump").args(["-d", "a.o"]).current_dir(&dir.0).output().unwrap();
+        let code = String::from_utf8_lossy(&code.stdout).into_owned();
+        assert!(code.contains("<sum>") && !code.contains("%xmm") && !code.contains("%st"), "{level}: {code}");
+        #[cfg(target_arch = "x86_64")]
+        {
+            build(&dir, "gcc", &["main.c", "a.o", "-o", "a"]);
+            let ran = run(&dir, "a", &[]);
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), "9 0 42 1 775 12345678\n", "{level}");
+        }
+        for (file, option) in [("f.c", "-mgeneral-regs-only"), ("t.c", "-Wall")] {
+            let (fine, e) = ryvex(&dir, &[level, "--target=x86_64-linux-gnu", option, "-c", file, "-o", "f.o"]);
+            assert!(!fine && e.contains("the registers of SSE that its options exclude"), "{e}");
+        }
+    }
+}
+
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.

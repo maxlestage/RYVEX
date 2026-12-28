@@ -2444,7 +2444,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 for (k, &i) in placed.int_regs.iter().enumerate() {
                     self.store(params[i], regs, 8 * k as i64);
                 }
-                for (k, &i) in placed.float_regs.iter().enumerate() {
+                // Those of SSE, unless the code leaves them alone.
+                let own = crate::features_of(self.cx.m, self.lf);
+                let sse = !own.has(ryvex_codegen::cpu::Features::NO_SSE);
+                for (k, &i) in placed.float_regs.iter().enumerate().filter(|_| sse) {
                     self.store(params[i], regs, 48 + 16 * k as i64);
                 }
                 VaArea { gp_used, fp_used, regs, vregs: None, stack }

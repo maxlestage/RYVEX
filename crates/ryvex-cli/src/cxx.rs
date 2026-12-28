@@ -383,7 +383,11 @@ fn processor(a: &str) -> bool {
         "xsave",
         "crc32",
     ];
-    SETS.iter().any(|s| name.starts_with(s)) || matches!(name, "stackrealign" | "omit-leaf-frame-pointer" | "red-zone")
+    SETS.iter().any(|s| name.starts_with(s))
+        || matches!(
+            name,
+            "general-regs-only" | "soft-float" | "80387" | "stackrealign" | "omit-leaf-frame-pointer" | "red-zone"
+        )
 }
 
 /// The kinds of input by their extension, as clang++ reads them.
