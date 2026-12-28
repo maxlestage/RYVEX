@@ -90,13 +90,11 @@ const NOT_FOR_WINDOWS: [(&str, &str); 8] = [
 ];
 
 /// What the importer refuses of these programs: the file, the level, and
-/// what it says. Without optimization clang multiplies two `long long`
-/// with a check of overflow in 65 bits. Labels are stored through a
-/// parameter and given to a function. The IR of clang without optimization
-/// for one conditional expression of `vla_sizeof.c` reads in both cases the
-/// length computed in one of them.
-const REFUSED: [(&str, &str, &str); 4] = [
-    ("builtins.c", "-O0", "i65"),
+/// what it says. Labels are stored through a parameter and given to a
+/// function. The IR of clang without optimization for one conditional
+/// expression of `vla_sizeof.c` reads in both cases the length computed in
+/// one of them.
+const REFUSED: [(&str, &str, &str); 3] = [
     ("label_values.c", "-O0", "of a label"),
     ("label_values.c", "-O2", "of a label"),
     ("vla_sizeof.c", "-O0", "where it is not defined on every path"),
