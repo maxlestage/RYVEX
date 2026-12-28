@@ -1145,6 +1145,45 @@ fn scopes(t: &Target, dir: &Path, start: &Path) {
     }
 }
 
+/// The strings of two objects, after those of the objects of the C library,
+/// whatever the linker does with them: GNU gold puts some at wrong places
+/// where a section of strings does not say that it is one.
+#[test]
+fn strings_of_several_objects() {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || !installed("llvm-dwarfdump", "--version") {
+        eprintln!("not x86-64 Linux, or no llvm-dwarfdump: skipped");
+        return;
+    }
+    let dir = TempDir::new("strings");
+    let dir = &dir.0;
+    std::fs::write(
+        dir.join("one.c"),
+        "int second(int);\nint first(int a) { return a; }\nint main(void) { return second(first(0)); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("two.c"), "int second(int argument) { return argument; }\n").unwrap();
+    for source in ["one", "two"] {
+        let out =
+            Command::new(RYVEX).args(["cc", "-g", "-c", &format!("{source}.c")]).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    for linker in ["gold", "bfd", "lld"] {
+        if !installed(&format!("ld.{linker}"), "--version") {
+            eprintln!("no ld.{linker}: skipped");
+            continue;
+        }
+        let mut link = Command::new("cc");
+        link.args(["one.o", "two.o", "-no-pie", &format!("-fuse-ld={linker}"), "-o", "both"]).current_dir(dir);
+        let out = link.output().unwrap();
+        assert!(out.status.success(), "{linker}: {}", text(&out));
+        verify(&dir.join("both"), linker);
+        let out = Command::new("llvm-dwarfdump").arg(dir.join("both")).output().unwrap();
+        for name in ["one.c", "two.c", "first", "a", "main", "second", "argument"] {
+            assert!(text(&out).contains(&format!("DW_AT_name\t(\"{name}\")")), "{linker}: {name}: {}", text(&out));
+        }
+    }
+}
+
 macro_rules! targets {
     ($($test:ident: $i:expr;)*) => {
         $(

@@ -54,6 +54,25 @@ pub const ARM_ATTRIBUTES: &str = ".ARM.attributes";
 pub fn is_attributes(d: &ryvex_ir::Data) -> bool {
     d.section.as_deref() == Some(ARM_ATTRIBUTES)
 }
+
+/// Whether an object of data is all the strings of the debugging information
+/// of an object. GNU gold puts the strings of the objects of the C library
+/// in a section of its own making, and those of a section without the flags
+/// of strings at wrong places after them: it has these flags, as those of
+/// other compilers. Its symbol is then that of the section, for a linker
+/// that moves each string to find the one an offset names.
+fn is_debug_strings(d: &ryvex_ir::Data) -> bool {
+    d.linkage == Linkage::Local
+        && match d.section.as_deref() {
+            Some(".debug_str") => d.name == ".Ldebug_str",
+            Some(".debug_line_str") => d.name == ".Ldebug_line_str",
+            _ => false,
+        }
+}
+
+const SHF_MERGE: u64 = 0x10;
+const SHF_STRINGS: u64 = 0x20;
+const STT_SECTION: u8 = 3;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
@@ -1267,6 +1286,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             STT_TLS
         } else if descriptor(arch, d) {
             2
+        } else if is_debug_strings(d) {
+            add(&d.name, d.linkage, data_shndx[i], data_at[i], 0, STT_SECTION);
+            continue;
         } else {
             1
         };
@@ -1630,6 +1652,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         sections.push(s);
     }
     debug_assert_eq!(sections.len() + 1, first_named as usize);
+    let strings: Vec<&str> =
+        obj.data.iter().filter(|d| is_debug_strings(d)).filter_map(|d| d.section.as_deref()).collect();
     for s in named {
         // The debugging information is not loaded with the program.
         let flags = if s.name.starts_with(".debug_") { 0 } else { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } };
@@ -1671,7 +1695,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             None if s.name.starts_with(".note") => SHT_NOTE,
             None => SHT_PROGBITS,
         };
-        sections.push(Section::new(&s.name, kind, flags, s.bytes, s.align));
+        let mut section = Section::new(&s.name, kind, flags, s.bytes, s.align);
+        if strings.contains(&s.name.as_str()) {
+            section.flags |= SHF_MERGE | SHF_STRINGS;
+            section.entsize = 1;
+        }
+        sections.push(section);
     }
     for (name, target, bytes, group) in relas {
         let mut s = reloc_section(arch, &name, target, bytes);
