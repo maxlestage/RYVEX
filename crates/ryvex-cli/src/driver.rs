@@ -131,11 +131,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    as the frame pointer of every function, or not, as clang: kept at
                    -O0 on Linux and FreeBSD, left out otherwise (one more register), always
                    kept on macOS and in a function that moves its stack pointer
-                   (alloca, arrays of variable length). AArch64: x29 kept in the
-                   functions that call nothing too, or not; the others always keep
-                   it. No effect on the other targets
+                   (alloca, arrays of variable length). AArch64: x29 always kept, but
+                   in the functions that call nothing (next option). No effect on the
+                   other targets
   -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer   AArch64: x29 kept in the
-                   functions that call nothing, or not; accepted on the other targets,
+                   functions that call nothing too (unless -fomit-frame-pointer), or
+                   not, the default as with clang; accepted on the other targets,
                    where these functions are as the others
   -fstack-clash-protection   x86-64: a frame of a page or more, and alloca, touch each
                    page of the stack in turn, so that none goes past the guard page
@@ -449,6 +450,9 @@ pub struct Line {
     /// x86-64, s0 on RISC-V ([`ryvex_codegen::frame_pointer`]), or not; as
     /// clang without either (see [`Line::keeps_frame_pointer`]).
     pub frame_pointer: Option<bool>,
+    /// `-mno-omit-leaf-frame-pointer`: x29 kept by the functions of AArch64
+    /// that call nothing too.
+    pub leaf_frame_pointer: bool,
     /// Whether the code of x86-64 may use the bytes below rsp
     /// ([`ryvex_codegen::red_zone`]): not with `-mno-red-zone`.
     pub red_zone: bool,
@@ -514,9 +518,14 @@ impl Line {
     /// `-fomit-frame-pointer` say, the last one counting; without them as
     /// clang, at `-O0` on Linux and FreeBSD (`"frame-pointer"="all"` in its
     /// IR), not on Windows nor from `-O1` on, but for Android on RISC-V
-    /// (`"non-leaf"` at every level).
+    /// (`"non-leaf"` at every level). On AArch64, where the others have it
+    /// always, whether x29 is kept in the functions that call nothing: as
+    /// `-mno-omit-leaf-frame-pointer` asks.
     pub fn keeps_frame_pointer(&self) -> bool {
         let target = self.opts.target();
+        if target.arch == Arch::Aarch64 {
+            return self.leaf_frame_pointer && self.frame_pointer != Some(false);
+        }
         let android = target.is_android() && target.arch == Arch::Riscv64;
         self.frame_pointer.unwrap_or(self.opts.opt == ryvex_opt::Level::O0 && target.os != Os::Windows || android)
     }
@@ -1057,6 +1066,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         cpu: Features::BASELINE,
         stack_realign: false,
         frame_pointer: None,
+        leaf_frame_pointer: false,
         red_zone: true,
         stack_probes: false,
         thumb: false,
@@ -1321,9 +1331,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fno-stack-clash-protection" => line.stack_probes = false,
             "-mno-red-zone" | "-mred-zone" if o.arch == Arch::X86_64 => line.red_zone = a == "-mred-zone",
             "-fomit-frame-pointer" => line.frame_pointer = Some(false),
-            // The frame pointer kept is that of every function, those that
-            // call nothing too.
-            "-mno-omit-leaf-frame-pointer" | "-momit-leaf-frame-pointer" => {}
+            "-mno-omit-leaf-frame-pointer" | "-momit-leaf-frame-pointer" => {
+                line.leaf_frame_pointer = a == "-mno-omit-leaf-frame-pointer"
+            }
             // How the code reaches the thread-local variables is chosen by
             // `-ftls-model=`; BTI and the signature of return addresses are
             // protections the code does without, as -fcf-protection.
@@ -2094,6 +2104,11 @@ mod tests {
         assert!(pointer(&["--target=riscv64-linux-gnu", "-O2", "-fno-omit-frame-pointer", "a.c"]));
         assert!(pointer(&["--target=riscv64-linux-android", "-O2", "a.c"]));
         assert!(!pointer(&["--target=aarch64-linux-android", "-O2", "a.c"]));
+        let leaf = |a: &[&str]| pointer(&[&["--target=aarch64-linux-gnu", "a.c"], a].concat());
+        assert!(!leaf(&["-O0"]) && !leaf(&["-fno-omit-frame-pointer"]));
+        assert!(leaf(&["-O2", "-mno-omit-leaf-frame-pointer"]));
+        assert!(!leaf(&["-mno-omit-leaf-frame-pointer", "-momit-leaf-frame-pointer"]));
+        assert!(!leaf(&["-mno-omit-leaf-frame-pointer", "-fomit-frame-pointer"]));
         let rounding = |a: &[&str]| parse(args(a)).unwrap().opts.rounding_math;
         assert!(!rounding(&["a.c"]));
         assert!(rounding(&["-frounding-math", "a.c"]));
