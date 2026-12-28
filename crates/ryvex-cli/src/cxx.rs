@@ -623,6 +623,10 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
             option(For::Front, vec![a]);
         } else if a.strip_prefix('-').is_some_and(|name| F_FRONT_PREFIX.iter().any(|p| name.starts_with(p))) {
             option(For::Front, vec![a]);
+        } else if a.strip_prefix("-f").is_some_and(driver::is_pass_of_gcc) {
+            // Clang does not know most of them either, and says so.
+            line.without_effect.push(a.clone());
+            option(For::Nothing, vec![a]);
         } else {
             return Err(CXX.option(&a, "ryvex c++ does not know this option, nor whether RYVEX would honour it"));
         }
@@ -897,6 +901,8 @@ mod tests {
             read("-c -g -ffunction-sections -fno-data-sections -fno-plt -fplt a.cpp").unwrap().without_effect,
             ["-ffunction-sections", "-fno-plt"]
         );
+        let of_gcc = "-c -fschedule-insns2 -fno-ipa-cp -mno-omit-leaf-frame-pointer a.cpp";
+        assert_eq!(read(of_gcc).unwrap().without_effect, ["-fschedule-insns2", "-fno-ipa-cp"]);
         let debug = |line: &str| read(line).unwrap().debug;
         for on in ["-g", "-g1", "-g3", "-ggdb", "-gdwarf-4", "-gline-tables-only", "-g0 -g", "-g -gno-column-info"] {
             assert!(debug(&format!("-c {on} a.cpp")), "{on}");

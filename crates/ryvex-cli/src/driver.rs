@@ -117,8 +117,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -ffunction-sections, -fdata-sections,
   -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -funwind-tables,
-  -fdiagnostics-..., -f...-prefix-map=...
-                   accepted with no effect (no CET, no LTO)
+  -fdiagnostics-..., -f...-prefix-map=..., -mbranch-protection=
+                   accepted with no effect (no CET, no BTI, no LTO)
+  -fschedule-insns2, -fno-gcse, -ftree-..., -fipa-..., -falign-loops=N...
+                   the passes of the optimizer of GCC: accepted with no effect, RYVEX
+                   has its own (-O0 to -O3, -Os, -Oz)
+  -mpc64, -mpc32   x86: the precision of long double, given to the linking, whose
+                   start-up code sets it
   -fexceptions     the functions of the attribute cleanup are called when an
                    exception of C++ or the end of a thread passes too (refused
                    on macOS); nothing else
@@ -126,7 +131,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    as the frame pointer of every function, or not, as clang: kept at
                    -O0 on Linux and FreeBSD, left out otherwise (one more register), always
                    kept on macOS and in a function that moves its stack pointer
-                   (alloca, arrays of variable length); no effect on the other targets
+                   (alloca, arrays of variable length); no effect on the other targets;
+                   -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer: accepted, it
+                   is kept or not in the functions that call nothing as in the others
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
                    default for Android, macOS and FreeBSD, as with clang): on x86-64
                    from -O1 on, sqrt and sqrtf are the instruction (sqrtsd, vsqrtsd)
@@ -848,12 +855,128 @@ const NO_EFFECT_F: &[&str] = &[
     "keep-inline-functions",
     "merge-constants",
     "no-merge-constants",
+    "optimize-sibling-calls",
+    "no-optimize-sibling-calls",
     "strict-volatile-bitfields",
     "no-strict-volatile-bitfields",
     "visibility-inlines-hidden",
     "no-sanitize-recover",
     "no-sanitize",
 ];
+
+/// The passes of GCC an option `-f...`, `-fno-...` or `-f...=N` turns on or
+/// off, and what its optimizer is allowed: the program means the same with
+/// and without. The builds of distributions and the compilers that write C
+/// name some.
+const PASSES_OF_GCC: &[&str] = &[
+    "aggressive-loop-optimizations",
+    "align-functions",
+    "align-jumps",
+    "align-labels",
+    "align-loops",
+    "allow-store-data-races",
+    "associative-math",
+    "auto-inc-dec",
+    "branch-count-reg",
+    "caller-saves",
+    "code-hoisting",
+    "combine-stack-adjustments",
+    "compare-elim",
+    "conserve-stack",
+    "cprop-registers",
+    "crossjumping",
+    "cse-follow-jumps",
+    "cse-skip-blocks",
+    "defer-pop",
+    "delete-dead-exceptions",
+    "devirtualize",
+    "devirtualize-speculatively",
+    "early-inlining",
+    "expensive-optimizations",
+    "forward-propagate",
+    "function-cse",
+    "gcse",
+    "gcse-after-reload",
+    "gcse-las",
+    "gcse-lm",
+    "gcse-sm",
+    "graphite-identity",
+    "hoist-adjacent-loads",
+    "if-conversion",
+    "if-conversion2",
+    "indirect-inlining",
+    "inline-functions-called-once",
+    "inline-small-functions",
+    "ivopts",
+    "live-range-shrinkage",
+    "loop-block",
+    "loop-interchange",
+    "loop-nest-optimize",
+    "loop-strip-mine",
+    "loop-unroll-and-jam",
+    "lra-remat",
+    "merge-all-constants",
+    "modulo-sched",
+    "modulo-sched-allow-regmoves",
+    "move-loop-invariants",
+    "move-loop-stores",
+    "partial-inlining",
+    "peel-loops",
+    "peephole",
+    "peephole2",
+    "predictive-commoning",
+    "prefetch-loop-arrays",
+    "reciprocal-math",
+    "ree",
+    "rename-registers",
+    "reorder-blocks",
+    "reorder-blocks-and-partition",
+    "reorder-functions",
+    "rerun-cse-after-loop",
+    "schedule-fusion",
+    "schedule-insns",
+    "schedule-insns2",
+    "section-anchors",
+    "shrink-wrap",
+    "shrink-wrap-separate",
+    "split-ivs-in-unroller",
+    "split-loops",
+    "split-paths",
+    "split-wide-types",
+    "ssa-backprop",
+    "ssa-phiopt",
+    "stdarg-opt",
+    "store-merging",
+    "strict-flex-arrays",
+    "thread-jumps",
+    "tracer",
+    "unroll-all-loops",
+    "unsafe-math-optimizations",
+    "unswitch-loops",
+    "variable-expansion-in-unroller",
+    "version-loops-for-strides",
+    "vpt",
+    "web",
+];
+
+/// Those of which there are many, by the start of their names.
+const PASSES_OF_GCC_PREFIX: &[&str] = &[
+    "ipa-",
+    "ira-",
+    "isolate-erroneous-paths-",
+    "reorder-blocks-algorithm",
+    "sched-",
+    "simd-cost-model",
+    "tree-",
+    "vect-cost-model",
+];
+
+/// Whether `-fNAME` is an option of an optimizer that says how and not what.
+pub fn is_pass_of_gcc(name: &str) -> bool {
+    let name = name.strip_prefix("no-").unwrap_or(name);
+    let word = name.split('=').next().unwrap_or(name);
+    PASSES_OF_GCC.binary_search(&word).is_ok() || PASSES_OF_GCC_PREFIX.iter().any(|p| name.starts_with(p))
+}
 
 /// The options `-f...=VALUE` (or `-f...` with a prefix) accepted with no
 /// effect.
@@ -1155,6 +1278,19 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-mfloat-abi=") => float_abi = Some(a["-mfloat-abi=".len()..].to_string()),
             "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
             "-fomit-frame-pointer" => line.frame_pointer = Some(false),
+            // The frame pointer kept is that of every function, those that
+            // call nothing too.
+            "-mno-omit-leaf-frame-pointer" | "-momit-leaf-frame-pointer" => {}
+            // How the code reaches the thread-local variables is chosen by
+            // `-ftls-model=`; BTI and the signature of return addresses are
+            // protections the code does without, as -fcf-protection.
+            _ if a.starts_with("-mtls-dialect=") => {}
+            _ if a.starts_with("-mbranch-protection=") && o.arch == Arch::Aarch64 => {}
+            _ if a.starts_with("-mprefer-vector-width=") && matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
+            // The precision of x87, which the start-up code of the program
+            // sets: that of `long double` is the default.
+            "-mpc80" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
+            "-mpc32" | "-mpc64" if matches!(o.arch, Arch::X86_64 | Arch::I686) => line.inputs.push(Input::Link(a)),
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
             "-mthumb" => thumb = true,
@@ -1277,7 +1413,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fno-stack-protector" | "-fstack-protector-explicit" => o.stack_protector = ryvex_c::StackProtector::Off,
             _ if a.starts_with("-f") => {
                 let f = &a[2..];
-                if !NO_EFFECT_F.contains(&f) && !NO_EFFECT_F_PREFIX.iter().any(|p| f.starts_with(p)) {
+                let known = NO_EFFECT_F.contains(&f) || NO_EFFECT_F_PREFIX.iter().any(|p| f.starts_with(p));
+                if !known && !is_pass_of_gcc(f) {
                     return Err(format!("unknown option {a} (ryvex cc --help lists the options it reads)"));
                 }
             }
@@ -1861,6 +1998,24 @@ mod tests {
         assert_eq!(l.sources().count(), 3);
         assert!(parse(args(&["-c", "-Wa,--frobnicate", "x.s"])).unwrap_err().contains("-Wa,--frobnicate"));
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+        // What the packages of Ubuntu are built with, then what the C of
+        // Gambit is.
+        let build = "-c -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/a=. -flto=auto \
+                     -ffat-lto-objects -fstack-protector-strong -fstack-clash-protection -Wformat \
+                     -Werror=format-security -fcf-protection -fdebug-prefix-map=/a=/b -Wdate-time a.c";
+        assert!(parse(args(&build.split_whitespace().collect::<Vec<_>>())).unwrap().keeps_frame_pointer());
+        let l = parse(args(&["-fschedule-insns2", "-fno-trapping-math", "-Wdisabled-optimization", "-mpc64", "a.o"]));
+        assert_eq!(l.unwrap().link_args().collect::<Vec<_>>(), ["-mpc64", "a.o"]);
+        for pass in ["-fno-gcse", "-fno-tree-pre", "-fipa-pta", "-falign-loops=32", "-fsched-pressure", "-fweb"] {
+            assert!(parse(args(&["-c", pass, "a.c"])).is_ok(), "{pass}");
+        }
+        // Those that change what the program does, or what is written.
+        for not in ["-fzero-call-used-regs=all", "-ftrivial-auto-var-init=zero", "-mno-red-zone", "-fstack-usage"] {
+            assert!(parse(args(&["-c", not, "a.c"])).unwrap_err().contains(not), "{not}");
+        }
+        assert!(parse(args(&["-c", "--target=aarch64", "-mbranch-protection=standard", "a.c"])).is_ok());
+        assert!(parse(args(&["-c", "--target=x86_64-linux", "-mbranch-protection=standard", "a.c"])).is_err());
+        assert!(PASSES_OF_GCC.is_sorted());
         // The contraction of products: on by default, as with clang.
         let contract = |a: &[&str]| parse(args(a)).unwrap().opts.fp_contract;
         assert_eq!(contract(&["a.c"]), FpContract::On);
