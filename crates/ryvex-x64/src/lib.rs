@@ -22,7 +22,8 @@ pub struct X64;
 
 /// What the allocator may use: values that live across calls go to rbx and
 /// r12 to r15, and to rbp last in a function without a frame pointer
-/// (`rbp`); r10 and r11, xmm14 and xmm15 are kept for values in memory.
+/// (`rbp`); r10 and r11, xmm14 and xmm15 are kept for values in memory,
+/// where there are any.
 struct Regs {
     rbp: bool,
     /// Whether the function calls `setjmp`, whose second return finds the
@@ -49,6 +50,10 @@ impl RegInfo for Regs {
             Class::Int => [R10, R11],
             Class::Float | Class::Vector | Class::Wide => [30, 31],
         }
+    }
+
+    fn lends(&self) -> bool {
+        true
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {

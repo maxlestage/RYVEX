@@ -131,8 +131,8 @@ use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 /// What the allocator may use: the registers a call overwrites first, then
 /// those it keeps, which the function saves when it writes them, rbp last
 /// in a function without a frame pointer (`rbp`). r10 and r11, xmm4 and
-/// xmm5, which a call overwrites, are kept for values in memory; or xmm14
-/// and xmm15 (`last`), where a function of System V is called or compiled,
+/// xmm5, which a call overwrites, are kept for values in memory, where there
+/// are any; or xmm14 and xmm15 (`last`), where a function of System V is called or compiled,
 /// whose arguments go to xmm4 and xmm5 ([`lower::scratch_convention`]).
 pub(crate) struct Regs {
     pub(crate) rbp: bool,
@@ -161,6 +161,10 @@ impl RegInfo for Regs {
             Class::Float | Class::Vector | Class::Wide if self.last => [30, 31],
             Class::Float | Class::Vector | Class::Wide => [20, 21],
         }
+    }
+
+    fn lends(&self) -> bool {
+        true
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {

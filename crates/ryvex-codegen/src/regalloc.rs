@@ -57,7 +57,9 @@
 //! instructions, by how many times each block runs, is the one given.
 //!
 //! A backend keeps two scratch registers per class out of allocation (an
-//! instruction reads all of its operands before it writes its results). An
+//! instruction reads all of its operands before it writes its results); a
+//! function that has no value in memory has no use for them, and may have
+//! them as the others ([`RegInfo::lends`]). An
 //! instruction with more values of a class in memory than that, such as a
 //! store of x86-64 or AArch64 whose value, base and index all went there,
 //! borrows for the others registers it does not name: each is written to a
@@ -240,6 +242,13 @@ pub trait RegInfo {
     /// one, and a second value in memory borrows a register as a third
     /// does.
     fn scratch(&self, class: Class) -> [u8; 2];
+    /// Whether the scratch registers may be given in a function where no
+    /// value goes to memory: nothing but the allocator writes them there,
+    /// but for what the instructions name or say they overwrite (not by
+    /// default).
+    fn lends(&self) -> bool {
+        false
+    }
     /// Writes a register to a spill slot.
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Self::Inst;
     /// Reads a register from a spill slot.
@@ -954,8 +963,14 @@ fn allocate_by<R: RegInfo>(
         // A function without loops may run for a few of its instructions:
         // the registers it saves then cost as much as anything.
         let once = loops.iter().all(|l| l.is_empty());
-        for v in by_weight(info, &code.classes, &intervals, &webs, &weight, remat, &fixed, near, once, &mut home) {
-            to_memory(v, &ranges, &mut home);
+        // With the scratch registers first, if every value then has one.
+        let give = |lent: bool, home: &mut [Home]| {
+            by_weight(info, &code.classes, &intervals, &webs, &weight, remat, &fixed, near, once, lent, home)
+        };
+        if !info.lends() || !give(true, &mut home).is_empty() {
+            for v in give(false, &mut home) {
+                to_memory(v, &ranges, &mut home);
+            }
         }
         intervals.clear();
     }
@@ -1590,7 +1605,9 @@ struct Near<'a> {
 /// between the blocks of a function with too many of them shuffle those of
 /// a web between registers and slots; here a web is in one place. `once`: a
 /// web read and written less than what saving a register costs does not
-/// take a new one.
+/// take a new one. `lent`: the scratch registers too, after those a call
+/// overwrites and before those the function would save; the first web that
+/// finds none ends it then.
 #[allow(clippy::too_many_arguments)]
 fn by_weight<R: RegInfo>(
     info: &R,
@@ -1602,6 +1619,7 @@ fn by_weight<R: RegInfo>(
     fixed: &[Ranges],
     near: Near,
     once: bool,
+    lent: bool,
     home: &mut [Home],
 ) -> Vec<usize> {
     let nv = classes.len();
@@ -1653,7 +1671,8 @@ fn by_weight<R: RegInfo>(
             }
         }
         let mut best: Option<(f64, u8)> = None;
-        for &p in info.allocatable(classes[w]) {
+        let scratch = info.scratch(classes[w].bank());
+        for &p in info.allocatable(classes[w]).iter().chain(if lent { &scratch[..] } else { &[] }) {
             let new = (info.kept() & !used) >> p & 1 == 1;
             let saved = score[p as usize] - if new { SAVE } else { 0.0 };
             if best.is_some_and(|b| b.0 >= saved)
@@ -1666,6 +1685,9 @@ fn by_weight<R: RegInfo>(
         }
         let Some((_, p)) = best else {
             left.extend(&values[w]);
+            if lent {
+                return left;
+            }
             continue;
         };
         used |= 1 << p;
