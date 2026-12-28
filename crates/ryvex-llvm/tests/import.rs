@@ -535,6 +535,8 @@ define i64 @main() {
         verify::module(&m).unwrap();
         let out = interp::run(&m, "main", &[], 1_000_000).unwrap();
         assert_eq!(out.code, 42, "{}", arch.name());
+        assert_eq!(m.function("fill").unwrap().noalias, [0], "{}", arch.name());
+        assert!(m.function("main").unwrap().noalias.is_empty());
     }
     // The big-endian targets of the positional conventions: PowerPC64
     // (ELFv2) and SPARC64.

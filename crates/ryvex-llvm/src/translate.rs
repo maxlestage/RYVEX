@@ -2175,7 +2175,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             let mut vals = vec![];
             for (ty, pass) in of.iter().zip(passes.by_ref()) {
                 let n = pass.pieces().len();
-                let mine: Vec<Value> = sig.placed.order[k..k + n].iter().map(|&i| params[i]).collect();
+                let places = &sig.placed.order[k..k + n];
+                if let [i] = places[..]
+                    && p.attrs.noalias
+                    && p.attrs.byval.is_none()
+                    && !p.attrs.swifterror
+                    && sig.placed.types[i] == Type::Ptr
+                {
+                    self.f.noalias.push(i as u32);
+                }
+                let mine: Vec<Value> = places.iter().map(|&i| params[i]).collect();
                 k += n;
                 vals.extend(self.received(pass, ty, mine, &mut joined)?);
             }
@@ -2195,6 +2204,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 self.vals.insert(name.clone(), vals);
             }
         }
+        self.f.noalias.sort_unstable();
         if sig.swift == Some(false) {
             self.swift_error = Some(Err(params[params.len() - 1]));
         }
@@ -4099,6 +4109,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         swiftself: d.swiftself || a.attrs.swiftself,
                         swifterror: d.swifterror || a.attrs.swifterror,
                         swiftcc: false,
+                        noalias: false,
                         align: a.attrs.align.max(d.align),
                         unsupported: d.unsupported.clone().or(a.attrs.unsupported.clone()),
                     }

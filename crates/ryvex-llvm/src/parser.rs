@@ -782,6 +782,7 @@ impl Parser {
                         }
                         "swiftself" => a.swiftself = true,
                         "swifterror" => a.swifterror = true,
+                        "noalias" => a.noalias = true,
                         "swiftcc" => a.swiftcc = true,
                         "swiftasync" | "swifttailcc" | "nest" => a.unsupported = Some(w.clone()),
                         // Conventions of 32-bit x86 and ARM other than the

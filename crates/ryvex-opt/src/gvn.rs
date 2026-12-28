@@ -31,9 +31,7 @@
 //! what it stored on the turn before) read it through phis, from a
 //! dataflow over the whole graph with the same alias analysis; a load
 //! known on every way in but one forward edge moves to that edge (the
-//! module `joins`). Only the memory of objects that did not escape goes around
-//! a loop: the rest is read again at each turn, as [`crate::licm`] leaves
-//! it.
+//! module `joins`).
 
 mod joins;
 

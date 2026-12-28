@@ -385,15 +385,39 @@ fn loads_in_loops(m: &Module, name: &str) -> usize {
     blocks.iter().flat_map(|&b| &f.block(b).insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..))).count()
 }
 
+/// `T *restrict p`: a parameter `noalias` of the IR, whose reads leave the
+/// loops that write elsewhere, whatever the types.
+#[test]
+fn restrict_moves_reads_out_of_loops() {
+    const SRC: &str = "struct s { long a, b, c; };
+        void scale(int n, int *v, const int *restrict by) { for (int i = 0; i < n; i++) *v += *by; }
+        void plain(int n, int *v, const int *by) { for (int i = 0; i < n; i++) *v += *by; }
+        int written(int n, int *restrict v) { int s = 0; for (int i = 0; i < n; i++) { v[i & 1] = i; s += v[0]; } return s; }
+        struct s after_the_result(struct s x, const long *__restrict p, char *__restrict__ q) { x.a = *p; *q = 1; return x; }
+        long old(n, p) int n; long *restrict p; { return p[n]; }
+        void pointed(int *restrict *p) { **p = 1; }";
+    for arch in ARCHS {
+        let m = compile(SRC, arch, Level::O2);
+        let loads = (loads_in_loops(&m, "scale"), loads_in_loops(&m, "plain"));
+        assert_eq!(loads, (0, 2), "{}:\n{m}", arch.name());
+        assert!(loads_in_loops(&m, "written") > 0, "{}:\n{m}", arch.name());
+        let m = compile(SRC, arch, Level::O0);
+        let names = |name: &str| function(&m, name).noalias.len();
+        let all = ["scale", "plain", "written", "after_the_result", "old", "pointed"].map(names);
+        assert_eq!(all, [1, 0, 1, 2, 1, 0], "{}:\n{m}", arch.name());
+    }
+}
+
 #[test]
 fn type_based_aliasing_moves_reads_out_of_loops() {
     for arch in ARCHS {
         let m = compile(ALIASING, arch, Level::O2);
         let left = |name| loads_in_loops(&m, name);
         let what = format!("{}:\n{m}", arch.name());
-        // b->vx is read and written at each turn, c->x and c->mass once.
-        assert_eq!(left("step"), 1, "{what}");
-        assert_eq!(left("count"), 1, "{what}");
+        // c->x and c->mass are read once, and so is b->vx: from then on it is
+        // what the turn before wrote.
+        assert_eq!(left("step"), 0, "{what}");
+        assert_eq!(left("count"), 0, "{what}");
         assert_eq!(left("same"), 2, "{what}");
         assert_eq!(left("chars"), 2, "{what}");
         assert_eq!(left("through"), 2, "{what}");

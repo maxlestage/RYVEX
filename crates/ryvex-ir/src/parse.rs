@@ -492,10 +492,15 @@ impl Parser {
         // `quad` before the low half of a 128-bit float: see
         // `Function::quads`.
         let mut quads = vec![];
+        // `noalias` before a `ptr`: see `Function::noalias`.
+        let mut noalias = vec![];
         if sret || !self.eat_punct(')') {
             loop {
                 if self.eat_word("quad") {
                     quads.push(params.len() as u32);
+                }
+                if self.eat_word("noalias") {
+                    noalias.push(params.len() as u32);
                 }
                 params.push(self.ty()?);
                 if self.eat_punct(')') {
@@ -571,6 +576,7 @@ impl Parser {
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.quads = quads;
+        f.noalias = noalias;
         f.quad_ret = quad_ret;
         f.linkage = linkage;
         self.expect('{')?;

@@ -463,6 +463,23 @@ b0:
     assert!(verify::module(&bad).unwrap_err().message.contains("sret"));
 }
 
+/// `noalias`: a `ptr` whose memory the function reaches by no other way.
+#[test]
+fn noalias_parameters() {
+    let text = "export fn @f(sret noalias ptr, i64, ptr, noalias ptr) {
+b0:
+  ret
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.functions[0].noalias, [0, 3]);
+    assert_eq!(m.to_string(), text);
+    assert_eq!(&binary::read(&binary::function(&m.functions[0])).unwrap(), &m.functions[0]);
+    let bad = parse::module(&text.replace("i64", "noalias i64")).unwrap();
+    assert!(verify::module(&bad).unwrap_err().message.contains("noalias on parameter 1"));
+}
+
 /// `quad`: the two `f64` that follow are the halves of one value of 128 bits
 /// (a `long double` of AArch64 Linux), which the backend receives and
 /// returns whole in a vector register.

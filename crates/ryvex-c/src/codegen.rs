@@ -2875,6 +2875,11 @@ impl<'a> FnGen<'a> {
                         } else {
                             self.resize_param(incoming[k], &lty)
                         };
+                        // `T *restrict p`.
+                        let index = if order.is_empty() { k } else { order[k] };
+                        if def.locals[local].quals.restrict & 1 != 0 && self.func.params[index] == T::Ptr {
+                            self.func.noalias.push(index as u32);
+                        }
                         self.store(v, slot, at);
                         k += 1;
                     }
@@ -2907,6 +2912,7 @@ impl<'a> FnGen<'a> {
                     }
                 }
             }
+            self.func.noalias.sort_unstable();
             if let Some(w) = words {
                 // The words of the registers right below the arguments on
                 // the stack, as the convention keeps them.

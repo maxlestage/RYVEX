@@ -270,9 +270,9 @@ b2:
 }
 
 #[test]
-fn licm_keeps_the_reads_of_memory_that_escaped() {
-    // Nothing in the loop writes @flag, but another thread or a device may:
-    // an atomic or a volatile load is a plain load in the IR.
+fn licm_moves_the_reads_of_memory_that_escaped() {
+    // Nothing in the loop writes @flag. A loop that waits for another
+    // thread or a device reads it by a call, an atomic or a volatile load.
     let m = apply(
         "data mut @flag align 8 = \"\" zeroes 8
 export fn @main() -> i64 {
@@ -295,7 +295,7 @@ b2:
 }",
         licm::run,
     );
-    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    assert_eq!(loads_in_loops(&m), 0, "{m}");
 }
 
 /// A loop that reads a slot at an offset known only when the program runs
@@ -570,9 +570,8 @@ b0:
 }
 
 #[test]
-fn licm_keeps_the_reads_of_a_slot_that_escaped_even_when_the_loop_writes_nothing() {
-    // The address of the slot is in @p: another thread may write it while
-    // the loop runs.
+fn licm_moves_the_reads_of_a_slot_that_escaped_when_the_loop_writes_nothing() {
+    // The address of the slot is in @p, but nothing in the loop reads it.
     let m = apply(
         "data mut @p align 8 = \"\" zeroes 8
 export fn @main() -> i64 {
@@ -598,7 +597,77 @@ b2:
 }",
         licm::run,
     );
-    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    assert_eq!(loads_in_loops(&m), 0, "{m}");
+}
+
+/// A parameter whose memory nothing else reaches (`noalias`): what is read
+/// there stays known past the writes by other ways.
+#[test]
+fn what_a_noalias_parameter_points_to_is_an_object_of_its_own() {
+    // The loads left in @work, which reads its first parameter, does
+    // `between`, and reads it again.
+    let left = |params: &str, between: &str, back: &str| {
+        let m = apply(
+            &format!(
+                "data mut @p align 8 = \"\" zeroes 8
+data mut @a align 8 = \"\" zeroes 8
+data mut @b align 8 = \"\" zeroes 8
+export fn @other() {{
+b0:
+  ret
+}}
+export fn @given(ptr) {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = iconst 5
+  store v1, v0
+  ret
+}}
+export fn @work({params}) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:ptr = addr @p
+  v3:i64 = iconst 9
+  v4:i64 = load v0
+{between}
+  v6:i64 = load v0
+  v7:i64 = add v4, v6
+  ret {back}
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @a
+  v1:ptr = addr @b
+  v2:i64 = iconst 3
+  store v2, v0
+  v3:i64 = call @work(v0, v1)
+  v4:i64 = iconst 100
+  v5:i64 = urem v3, v4
+  ret v5
+}}"
+            ),
+            gvn::run,
+        );
+        loads_of(&m, "work").1
+    };
+    let alone = "noalias ptr, ptr";
+    // By another parameter, by a symbol, by a call that is not given it.
+    for between in ["  store v3, v1", "  store v3, v2", "  call @other()"] {
+        assert_eq!(left(alone, between, "v7"), 1, "{between}");
+        assert_eq!(left("ptr, noalias ptr", between, "v7"), if between.ends_with("v1") { 1 } else { 2 }, "{between}");
+        assert_eq!(left("ptr, ptr", between, "v7"), 2, "{between}");
+    }
+    // Given away, or kept where the call finds it.
+    assert_eq!(left(alone, "  call @given(v0)", "v7"), 2);
+    assert_eq!(left(alone, "  store v0, v2\n  call @other()", "v7"), 2);
+    // By an address made from it.
+    assert_eq!(left(alone, "  v11:ptr = iconst 8\n  v5:ptr = add v0, v11\n  v9:ptr = sub v5, v11\n  store v3, v9", "v7"), 1, "one root");
+    assert_eq!(
+        left(alone, "  v10:i8 = icmp eq v0, v1\n  v5:ptr = select v10, v1, v0\n  store v3, v5", "v7"),
+        2,
+        "one of the two"
+    );
 }
 
 #[test]

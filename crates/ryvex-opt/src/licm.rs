@@ -14,17 +14,14 @@
 //! inside a slot, at an offset aligned for its type, or the load runs on the
 //! first turn of every entry into the loop (its block dominates every way
 //! back and every way out, and no call, system call or division that may
-//! stop the program, nor an inner loop, comes before it on that turn). Only
-//! loads from objects that did not escape move, or loads with a
-//! [`ryvex_ir::TypeTag`]: the IR does not tell an atomic or a volatile load
-//! from a plain one where a front-end gives a load for it rather than a
-//! call, and another thread or a
-//! device may change memory that escaped while the loop waits for it; the
-//! C front-end tags only the plain accesses of C, which another thread may
-//! not change while they run (that would be a data race), and the stores
-//! of the loop that may reach the bytes are told apart by their tags (`b->x`
-//! leaves the loop that writes `b->vx` and `c->vx`). A loop that moves the
-//! stack (`alloca`, `stacksave`, `stackrestore`) keeps its loads.
+//! stop the program, nor an inner loop, comes before it on that turn). The
+//! stores of the loop that may reach the bytes are told apart by what they
+//! point into, and by their [`ryvex_ir::TypeTag`]s (`b->x` leaves the loop
+//! that writes `b->vx` and `c->vx`). A load of the IR is a plain one, of
+//! memory that nothing else changes while the function reads it: an atomic
+//! or a volatile access, of memory that another thread or a device changes,
+//! is a call ([`ryvex_ir::Inst::Load`]). A loop that moves the stack
+//! (`alloca`, `stacksave`, `stackrestore`) keeps its loads.
 //!
 //! A statement of inline assembly that only computes
 //! ([`ryvex_ir::Asm::is_computation`]) moves as a pure instruction when it
@@ -156,8 +153,7 @@ fn movable_load(
 ) -> bool {
     let Inst::Load(a, o) = *f.inst(v) else { return false };
     let Some(access) = Access::of(f, v) else { return false };
-    (an.private(&an.address(a)) || !access.tag.is_none())
-        && !writers.iter().any(|&w| an.may_write(f, w, access))
+    !writers.iter().any(|&w| an.may_write(f, w, access))
         && (in_slot(f, a, o, access.bytes) || runs_first(f, cfg, dom, l, inner, b, at))
 }
 

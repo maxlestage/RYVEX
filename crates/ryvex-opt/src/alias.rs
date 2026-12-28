@@ -37,9 +37,18 @@
 //! access: two accesses that both carry one and that it keeps apart (scalars
 //! of two types, or two members of one structure at other bytes) touch no
 //! byte in common, wherever their addresses point, unless both are of one
-//! root at known offsets, which then decide. Nor do parameters carry
-//! `noalias` or `readonly` (rustc's backend gives none to the IR): two
-//! parameters may point to the same bytes.
+//! root at known offsets, which then decide.
+//!
+//! Two parameters may point to the same bytes, but where the function says
+//! that nothing else reaches those of one of them
+//! ([`Function::noalias`]: `restrict` in C, `&mut T` in Rust): such a
+//! parameter is an object of its own while the function runs, which escapes
+//! as a slot does, but by being returned (what the caller does with it
+//! comes after). It says nothing of the memory once the function has ended,
+//! nor whether there is any at the address, nor that the address is not that
+//! of another object: only that no byte is written by one way and accessed by another. A
+//! value made from the parameter is not to be replaced by another that is
+//! only known to be equal to it.
 //!
 //! A [`Context`] is what the module tells about the symbols a function
 //! names: which are objects of their own, and, for the local functions of
@@ -132,7 +141,8 @@ pub enum Object {
     Local(Value),
     /// A symbol of the module.
     Symbol(String),
-    /// A parameter, for the facts of a [`Context`] only.
+    /// A parameter: one that is `noalias`, or each of them for the facts of
+    /// a [`Context`].
     Param(u32),
 }
 
@@ -149,6 +159,8 @@ pub enum Root {
 const KEPT: u8 = 1;
 /// A parameter is returned as the result of its function.
 const RETURNED: u8 = 2;
+/// An object is returned, outside the facts of a [`Context`].
+const LEFT: u8 = 4;
 
 /// What a module tells the passes about the symbols a function names (see
 /// the module's documentation).
@@ -389,6 +401,10 @@ impl Analysis {
                     });
                     Pts::object(o)
                 }
+                Inst::Param(k) if !params && f.noalias.contains(k) => {
+                    objects.push(Object::Param(*k));
+                    Pts::object(objects.len() as u32 - 1)
+                }
                 Inst::Param(k) if params => {
                     objects.push(Object::Param(*k));
                     let mut p = Pts::object(objects.len() as u32 - 1);
@@ -495,7 +511,7 @@ impl Analysis {
                 escaped.iter_mut().for_each(|e| *e = true);
             }
             for &o in &p.objs {
-                escaped[o as usize] |= how == KEPT;
+                escaped[o as usize] |= how == KEPT || how == LEFT && matches!(objects[o as usize], Object::Local(_));
                 if let Object::Param(k) = objects[o as usize]
                     && let Some(fact) = param_facts.get_mut(k as usize)
                 {
@@ -531,7 +547,7 @@ impl Analysis {
                 }
             }
             match b.term {
-                Term::Ret(Some(x)) => keep(&pts[x.index()], &mut escaped, if params { RETURNED } else { KEPT }),
+                Term::Ret(Some(x)) => keep(&pts[x.index()], &mut escaped, if params { RETURNED } else { LEFT }),
                 Term::Resume(x) => keep(&pts[x.index()], &mut escaped, KEPT),
                 _ => {}
             }
@@ -602,11 +618,11 @@ impl Analysis {
     }
 
     /// Whether memory at `p` is only in objects that did not escape: no
-    /// other thread, no device, and no call it is not given to can read or
-    /// write it.
+    /// call it is not given to can write what the function reads there, nor
+    /// read what it writes.
     pub fn private(&self, p: &Pts) -> bool {
         let p = p.as_address();
-        !p.any && !p.unknown && p.objs.iter().all(|&o| matches!(self.object(o), Object::Local(_)) && !self.escaped(o))
+        !p.any && !p.unknown && p.objs.iter().all(|&o| !self.escaped(o))
     }
 
     /// The root of an address and the constant offset from it.

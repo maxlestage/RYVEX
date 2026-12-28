@@ -150,11 +150,10 @@ b2:
 }
 
 #[test]
-fn escaped_memory_does_not_go_around_a_loop() {
+fn escaped_memory_goes_around_a_loop() {
     // A global read at each turn, written at each turn too, and another
-    // written before the loop and only read in it: another thread may
-    // change them while the loop runs (the IR does not tell an atomic load
-    // from a plain one). Both loads stay in the loop.
+    // written before the loop and only read in it: what each turn reads is
+    // what the turn before wrote, and what was written before the loop.
     let m = apply(
         "data mut @g align 8 = \"\" zeroes 8
 data mut @h align 8 = \"\" zeroes 8
@@ -182,8 +181,8 @@ b2:
   ret v12
 }",
     );
-    assert_eq!(loads_in_loops(&m), 2, "{m}");
-    assert_eq!(loads(&m), 2, "the load after the loop reads the last store:\n{m}");
+    assert_eq!(loads_in_loops(&m), 0, "{m}");
+    assert_eq!(loads(&m), 1, "the first turn reads @g, before the loop:\n{m}");
     assert_eq!(code(&m), 55);
 }
 

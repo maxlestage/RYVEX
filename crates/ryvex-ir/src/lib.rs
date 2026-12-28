@@ -1340,7 +1340,11 @@ pub enum Inst {
     VConcat(Value, Value),
     /// Reads a value of the instruction's type at `addr + offset`. A load
     /// may carry a [`TypeTag`], and say the alignment of its address
-    /// ([`Function::align`]).
+    /// ([`Function::align`]). It is a plain access, as a store is: the
+    /// optimizer may read once what a loop reads at each turn, for no other
+    /// thread nor device writes the bytes meanwhile. The accesses that are
+    /// atomic or volatile are calls (`volatile.load.i32`, those of
+    /// `ryvex_codegen::threads`).
     Load(Value, i32),
     /// Writes `value` at `addr + offset`: (value, addr, offset). A store
     /// may carry a [`TypeTag`] and an alignment, as a load.
@@ -2093,6 +2097,12 @@ pub struct Function {
     /// functions; the other backends give these parameters no other place
     /// than that of two `f64`.
     pub quads: Vec<u32>,
+    /// The parameters, of type `ptr` and in order, whose memory the function
+    /// reaches by no other way while it runs (`noalias` in the text format;
+    /// `restrict` in C, `&mut T` in Rust): what is written there or read
+    /// there is, if any of it is written, only accessed by addresses made
+    /// from the parameter. Two of them may still be the same address.
+    pub noalias: Vec<u32>,
     /// The results are such pairs, low half first: the AArch64 backend
     /// returns pair `k` whole in v`k`, the x86-64 backend the first in
     /// xmm0.
@@ -2216,6 +2226,7 @@ impl Function {
             extra_rets: vec![],
             sret: false,
             quads: vec![],
+            noalias: vec![],
             quad_ret: false,
             conv: Conv::C,
             personality: None,

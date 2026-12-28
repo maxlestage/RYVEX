@@ -15,7 +15,7 @@ use rustc_abi::{
 };
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{Ty, TyCtxt};
-use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
+use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, CastTarget, FnAbi, IndirectMode, PassMode};
 use ryvex_codegen::Arch;
 use ryvex_ir::{Type, Value};
 
@@ -250,6 +250,11 @@ fn scalar_parts(s: Scalar, off: u32) -> Option<Vec<(Type, u32)>> {
 
 fn is_i128(s: Scalar) -> bool {
     matches!(s.primitive(), Primitive::Int(Integer::I128, _))
+}
+
+/// Whether rustc says that nothing else reaches the memory of a pointer.
+fn only_way(attrs: &ArgAttributes) -> bool {
+    attrs.regular.contains(ArgAttribute::NoAlias)
 }
 
 /// How an argument or result described by rustc crosses a call.
@@ -725,6 +730,10 @@ pub struct Signature {
     pub ret: ArgPass,
     pub args: Vec<ArgPass>,
     pub params: Vec<Type>,
+    /// Those whose memory the function reaches by no other way, as rustc
+    /// says of `&mut T`, of `&T` without interior mutability, of `Box<T>`
+    /// and of the copies made for it ([`ryvex_ir::Function::noalias`]).
+    pub noalias: Vec<u32>,
     pub ret_type: Option<Type>,
     pub extra_rets: Vec<Type>,
     /// The result is written through a pointer, the first parameter, which
@@ -816,15 +825,32 @@ impl Signature {
             }
         }
         let mut params = vec![];
+        let mut alone = vec![];
         if indirect {
             params.push(Type::Ptr);
+            alone.push(matches!(&fn_abi.ret.mode, PassMode::Indirect { attrs, .. } if only_way(attrs)));
         }
-        for a in &args {
-            params.extend(a.types());
+        for (a, abi) in args.iter().zip(&fn_abi.args) {
+            let types = a.types();
+            match (&abi.mode, a) {
+                (PassMode::Direct(attrs) | PassMode::Indirect { attrs, .. }, _) if types == [Type::Ptr] => {
+                    alone.push(only_way(attrs));
+                }
+                (PassMode::Pair(first, second), ArgPass::Parts { parts, pad, .. })
+                    if parts.len() == 2 && pad.is_empty() =>
+                {
+                    alone.extend([only_way(first), only_way(second)]);
+                }
+                _ => alone.extend(types.iter().map(|_| false)),
+            }
+            params.extend(types);
         }
         if !order.is_empty() {
             params = order.iter().map(|&i| params[i]).collect();
+            alone = order.iter().map(|&i| alone[i]).collect();
         }
+        let is_one = |&k: &u32| alone[k as usize] && params[k as usize] == Type::Ptr;
+        let noalias = (0..params.len() as u32).filter(is_one).collect();
         let returns_pointer = indirect && arch == Arch::X86_64;
         let (ret_type, extra_rets) = match &ret {
             ArgPass::Parts { .. } => {
@@ -838,6 +864,7 @@ impl Signature {
             ret,
             args,
             params,
+            noalias,
             ret_type,
             extra_rets,
             sret: indirect && arch != Arch::X86_64,

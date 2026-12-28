@@ -16,14 +16,10 @@
 //! type of the same width serves through a `bitcast`: an integer and a
 //! float, or a `ptr` and an integer where pointers take 8 bytes.
 //!
-//! What goes around a loop, along an edge back to a block earlier in the
-//! reverse postorder, is only what is known of objects that did not escape:
-//! the IR does not tell an atomic or a volatile load from a plain one (see
-//! [`crate::licm`]), and another thread or a device may change escaped
-//! memory while a loop waits for it; such a load stays in the loop, read at
-//! each turn. Forward edges carry everything, as the walk down the
-//! dominator tree does. (The C front-end makes each access of a `volatile`
-//! object a call, which writes and reads what it is given.)
+//! The edges back to a block earlier in the reverse postorder carry what is
+//! known as the others do: a loop that waits for memory another thread or a
+//! device changes reads it by a call (see [`crate::licm`]), after which
+//! nothing it may write is known.
 //!
 //! A load known on every way into its block but one is made fully
 //! redundant too, when that is clearly worth it and safe (partial
@@ -99,12 +95,10 @@ struct Locations {
     /// The locations whose roots may point into each object.
     by_object: HashMap<u32, Bits>,
     /// Those whose roots may point anywhere, into memory the function does
-    /// not know, into an object that escaped, or only into objects that did
-    /// not.
+    /// not know, or into an object that escaped.
     any: Bits,
     unknown: Bits,
     escaped: Bits,
-    private: Bits,
     all: Bits,
 }
 
@@ -149,7 +143,6 @@ impl Locations {
             any: vec![0; words],
             unknown: vec![0; words],
             escaped: vec![0; words],
-            private: vec![0; words],
             all,
         };
         let mut roots: Vec<(&Root, &usize)> = locs.roots.iter().collect();
@@ -169,9 +162,6 @@ impl Locations {
             }
             if an.has_escaped(&p) {
                 or(&mut locs.escaped, &bits);
-            }
-            if an.private(&p) {
-                or(&mut locs.private, &bits);
             }
             locs.root_bits.push(bits);
         }
@@ -321,12 +311,6 @@ struct Flow {
     live_out: Vec<Bits>,
 }
 
-/// Whether a location known at the end of `p` comes into `b` along their
-/// edge: an edge back carries the memory of private objects only.
-fn carried(locs: &Locations, cfg: &Cfg, flow: &Flow, p: Block, b: Block, l: usize) -> bool {
-    get(&flow.live_out[p.index()], l) && (cfg.order[p.index()] < cfg.order[b.index()] || get(&locs.private, l))
-}
-
 fn solve(f: &Function, cfg: &Cfg, an: &Analysis, locs: &Locations, layout: DataLayout) -> Flow {
     let words = locs.words();
     let mut kill = vec![0; words];
@@ -367,10 +351,7 @@ fn solve(f: &Function, cfg: &Cfg, an: &Analysis, locs: &Locations, layout: DataL
             }
             let mut now = locs.all.clone();
             for &p in cfg.preds[b.index()].iter().filter(|&&p| cfg.reachable(p)) {
-                let back = cfg.order[p.index()] >= cfg.order[b.index()];
-                for ((x, o), m) in now.iter_mut().zip(&live_out[p.index()]).zip(&locs.private) {
-                    *x &= if back { o & m } else { *o };
-                }
+                now.iter_mut().zip(&live_out[p.index()]).for_each(|(x, o)| *x &= o);
             }
             if now != live_in[b.index()] {
                 live_out[b.index()] = out(&transfer[b.index()], &now);
@@ -408,7 +389,7 @@ fn partial(f: &mut Function, cfg: &Cfg, an: &Analysis, locs: &Locations, flow: &
                 && let Inst::Load(a, o) = *f.inst(v)
             {
                 let ty = f.value_type(v);
-                let mut missing = preds.iter().filter(|&&p| !carried(locs, cfg, flow, p, b, l));
+                let mut missing = preds.iter().filter(|&&p| !get(&flow.live_out[p.index()], l));
                 if let (Some(&u), None) = (missing.next(), missing.next())
                     && cfg.order[u.index()] < cfg.order[b.index()]
                     && unique_succs(f, u) == [b]

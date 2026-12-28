@@ -158,6 +158,11 @@ impl fmt::Display for Function {
                 *p = format!("quad {p}");
             }
         }
+        for &k in &self.noalias {
+            if let Some(p) = params.get_mut(k as usize) {
+                *p = format!("noalias {p}");
+            }
+        }
         if self.sret
             && let Some(p) = params.first_mut()
         {
