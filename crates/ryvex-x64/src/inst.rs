@@ -713,6 +713,13 @@ pub enum Inst {
         at: FrameRef,
         inst: Box<Inst>,
     },
+    /// The same whose address is that of a constant, a float of 8 or 4
+    /// bytes, written after the code of the function: `movsd xmm0, [rip +
+    /// c]`, `mulsd xmm0, [rip + c]` (see [`Asm::floats`]).
+    AtConst {
+        bits: u64,
+        inst: Box<Inst>,
+    },
     /// `clobbers`: the registers the calling convention lets the callee
     /// overwrite.
     /// `ymm`: what the call does with the high halves of the ymm registers.
@@ -1030,7 +1037,6 @@ pub enum Inst {
         bits: u32,
         dst: Reg,
         src: Reg,
-        t1: Reg,
         t2: Reg,
     },
     /// `op dst, src` of SSE2 on whole registers ([`Sse::defines`] says
@@ -1224,7 +1230,7 @@ impl Inst {
     /// Whether the instruction writes a ymm register whole, which may leave
     /// its high half not zero.
     pub fn writes_ymm(&self) -> bool {
-        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } = self {
+        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } = self {
             return inst.writes_ymm();
         }
         if let Inst::Asm(a) = self {
@@ -1248,7 +1254,7 @@ impl Inst {
     /// Whether the code of the instruction uses ymm registers: the function
     /// is written in the encoding of VEX alone (see [`Asm::vex`]).
     pub fn uses_ymm(&self) -> bool {
-        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } = self {
+        if let Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } = self {
             return inst.uses_ymm();
         }
         self.writes_ymm()
@@ -1361,11 +1367,13 @@ impl MachInst for Inst {
             }
             Inst::TableJmp { to, .. } => f(to, Use),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
-            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } => inst.regs(&mut |r, a| {
-                if *r != Reg::phys(RIP) {
-                    f(r, a)
-                }
-            }),
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => {
+                inst.regs(&mut |r, a| {
+                    if *r != Reg::phys(RIP) {
+                        f(r, a)
+                    }
+                })
+            }
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::Alu { op: Alu::Cmp, dst, src, .. } => {
                 f(dst, Use);
@@ -1542,10 +1550,9 @@ impl MachInst for Inst {
                 f(dst, Def);
                 f(tmp, Def)
             }
-            Inst::FToISat { dst, src, t1, t2, .. } => {
+            Inst::FToISat { dst, src, t2, .. } => {
                 f(src, UseDef);
                 f(dst, Def);
-                f(t1, Def);
                 f(t2, Def)
             }
             Inst::RoundSse2 { dst, src, t1, t2, t3, .. } => {
@@ -1669,11 +1676,12 @@ impl MachInst for Inst {
             }
             Inst::LeaFrame { .. } | Inst::LeaSym { .. } => Some(self.clone()),
             Inst::VZero { .. } | Inst::VOnes { .. } => Some(self.clone()),
+            Inst::AtConst { inst, .. } if matches!(**inst, Inst::LoadF { .. }) => Some(self.clone()),
             _ => None,
         }
     }
 
-    /// Each of them: `mov`, `lea`, `xorps` or `pcmpeqd`.
+    /// Each of them: `mov`, `lea`, `xorps`, `pcmpeqd` or `movsd`.
     fn remat_single(&self) -> bool {
         self.remat().is_some()
     }
@@ -2081,7 +2089,7 @@ pub fn zeros_by_xor(blocks: &mut [VBlock<Inst>]) {
 fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> bool {
     for inst in &blocks[b].insts[from.min(blocks[b].insts.len())..] {
         let inst = match inst {
-            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } => &**inst,
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => &**inst,
             inst => inst,
         };
         match inst {
@@ -2318,6 +2326,13 @@ pub struct Asm {
     pub pool: Vec<[u8; 16]>,
     /// The displacements to patch: where each is, and the constant it reads.
     pool_refs: Vec<(usize, usize)>,
+    /// The floats the code reads ([`Inst::AtConst`]), each once, 8 bytes
+    /// each, written after those, and the displacements to patch.
+    pub floats: Vec<u64>,
+    float_refs: Vec<(usize, usize)>,
+    /// The float of the memory operand of the instruction being written,
+    /// from [`Inst::AtConst`].
+    float: Option<u64>,
     /// The tables of jumps, by number, written after the constants: the
     /// blocks of each, and the displacements to patch with its place.
     tables: BTreeMap<usize, std::sync::Arc<[usize]>>,
@@ -2405,6 +2420,9 @@ impl Asm {
             vex: false,
             pool: vec![],
             pool_refs: vec![],
+            floats: vec![],
+            float_refs: vec![],
+            float: None,
             tables: BTreeMap::new(),
             table_refs: vec![],
             rip: None,
@@ -2469,6 +2487,16 @@ impl Asm {
             self.b(((reg & 7) << 3) | 5);
             let offset = self.code.len() as u32;
             self.relocs.push(CodeReloc { offset, kind: RelocKind::PcRel32, symbol, addend: off as i64 });
+            return self.d(0);
+        }
+        if let Some(bits) = self.float.take() {
+            debug_assert_eq!((base, off), (Reg::phys(RIP), 0));
+            let k = self.floats.iter().position(|&c| c == bits).unwrap_or_else(|| {
+                self.floats.push(bits);
+                self.floats.len() - 1
+            });
+            self.b(((reg & 7) << 3) | 5);
+            self.float_refs.push((self.code.len(), k));
             return self.d(0);
         }
         let rm = low(base);
@@ -3038,6 +3066,13 @@ impl Asm {
             r.addend -= (self.code.len() - r.offset as usize) as i64;
             return;
         }
+        if let Inst::AtConst { bits, inst } = inst {
+            // (No immediate follows the displacement of these.)
+            self.float = Some(*bits);
+            self.emit(inst, frame, next_block);
+            debug_assert!(self.float.is_none(), "{inst:?} has no memory operand of one register");
+            return;
+        }
         if let Inst::AtFrame { at, inst } = inst {
             let mut inst = (**inst).clone();
             let (from, start) = frame.at(frame.offset(*at));
@@ -3297,7 +3332,7 @@ impl Asm {
                     self.rm(None, true, &[0x89], *src, Reg::phys(RSP), *off, false)
                 }
             }
-            Inst::Rip { .. } | Inst::AtFrame { .. } => unreachable!("written by its own"),
+            Inst::Rip { .. } | Inst::AtFrame { .. } | Inst::AtConst { .. } => unreachable!("written by its own"),
             Inst::LeaSym { dst, sym } => {
                 self.rex(true, *dst, Reg::phys(0), false);
                 self.b(0x8d);
@@ -3766,8 +3801,8 @@ impl Asm {
                 self.emit(&Inst::FAlu { op: FOp::Add, double: *double, dst: *dst, src: *dst }, frame, None);
                 self.here8(done);
             }
-            Inst::FToISat { double, signed, bits, dst, src, t1, t2 } => {
-                self.f_to_i_sat(*double, *signed, *bits, *dst, *src, *t1, *t2, frame)
+            Inst::FToISat { double, signed, bits, dst, src, t2 } => {
+                self.f_to_i_sat(*double, *signed, *bits, *dst, *src, *t2, frame)
             }
             Inst::RoundSse2 { op, double, dst, src, t1, t2, t3 } => {
                 self.round_sse2(*op, *double, *dst, *src, *t1, *t2, *t3, frame)
@@ -3851,9 +3886,9 @@ impl Asm {
         self.here8(large);
     }
 
-    /// `dst = src as iN/uN`, as Rust defines it. t1: general, t2: XMM.
+    /// `dst = src as iN/uN`, as Rust defines it. t2: XMM.
     #[allow(clippy::too_many_arguments)]
-    fn f_to_i_sat(&mut self, double: bool, signed: bool, bits: u32, dst: Reg, src: Reg, t1: Reg, t2: Reg, fr: &Frame) {
+    fn f_to_i_sat(&mut self, double: bool, signed: bool, bits: u32, dst: Reg, src: Reg, t2: Reg, fr: &Frame) {
         let (min, max): (i64, u64) = if signed {
             (i64::MIN >> (64 - bits), (1u64 << (bits - 1)) - 1)
         } else {
@@ -3863,33 +3898,34 @@ impl Asm {
         let lo = min as f64;
         let hi = if bits == 64 && !signed { 18446744073709551616.0 } else { max as f64 + 1.0 };
         let float_bits = |x: f64| if double { x.to_bits() } else { (x as f32).to_bits() as u64 };
-        let fs = if double { Size::Q } else { Size::D };
+        // `ucomisd a, x`, x after the code.
+        let compare = |asm: &mut Asm, a: Reg, x: f64| {
+            let inst = Inst::UcomiMem { double, a, base: Reg::phys(RIP), index: None, off: 0 };
+            asm.emit(&Inst::AtConst { bits: float_bits(x), inst: Box::new(inst) }, fr, None)
+        };
         let mut ends = vec![];
         // NaN: 0.
         self.emit(&Inst::MovImm { dst, imm: 0 }, fr, None);
         self.emit(&Inst::Ucomi { double, a: src, b: src }, fr, None);
         ends.push(self.jcc8(Cc::P));
         // src < lo: min.
-        self.emit(&Inst::MovImm { dst: t1, imm: float_bits(lo) }, fr, None);
-        self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
         self.emit(
             &Inst::MovImm { dst, imm: min as u64 & if bits == 64 { u64::MAX } else { (1 << bits) - 1 } },
             fr,
             None,
         );
-        self.emit(&Inst::Ucomi { double, a: t2, b: src }, fr, None);
-        ends.push(self.jcc8(Cc::A));
+        compare(self, src, lo);
+        ends.push(self.jcc8(Cc::B));
         // src >= hi: max.
-        self.emit(&Inst::MovImm { dst: t1, imm: float_bits(hi) }, fr, None);
-        self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
         self.emit(&Inst::MovImm { dst, imm: max }, fr, None);
-        self.emit(&Inst::Ucomi { double, a: src, b: t2 }, fr, None);
+        compare(self, src, hi);
         ends.push(self.jcc8(Cc::Ae));
         // In range: truncate.
         if !signed && bits == 64 {
             // Above 2^63: subtract 2^63 first, set the top bit after.
-            self.emit(&Inst::MovImm { dst: t1, imm: float_bits(9223372036854775808.0) }, fr, None);
-            self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
+            const HALF: f64 = 9223372036854775808.0;
+            let load = Inst::LoadF { double, dst: t2, base: Reg::phys(RIP), index: None, off: 0 };
+            self.emit(&Inst::AtConst { bits: float_bits(HALF), inst: Box::new(load) }, fr, None);
             self.emit(&Inst::Ucomi { double, a: src, b: t2 }, fr, None);
             let small = self.jcc8(Cc::B);
             self.emit(&Inst::FAlu { op: FOp::Sub, double, dst: t2, src }, fr, None); // t2 = 2^63 - src
@@ -4021,6 +4057,17 @@ impl Asm {
             }
             for &(at, k) in &self.pool_refs {
                 let rel = (start + 16 * k) as i64 - (at as i64 + 4);
+                self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+        }
+        if !self.floats.is_empty() {
+            let start = self.code.len().next_multiple_of(8);
+            self.code.resize(start, 0xcc);
+            for c in &self.floats {
+                self.code.extend_from_slice(&c.to_le_bytes());
+            }
+            for &(at, k) in &self.float_refs {
+                let rel = (start + 8 * k) as i64 - (at as i64 + 4);
                 self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
             }
         }
@@ -4183,6 +4230,50 @@ mod tests {
             zeros_by_xor(&mut blocks);
             assert_eq!(matches!(blocks[0].insts[1], Inst::MovImm { imm: 0, .. }), dies, "{op:?}");
         }
+    }
+
+    /// The floats a function reads are after its code, at a multiple of 8,
+    /// each once: `movsd xmm1, [rip + 28]` / `mulsd xmm9, [rip + 19]` /
+    /// `ucomiss xmm1, [rip + 20]`, and `vaddsd xmm1, xmm2, [rip + c]`.
+    #[test]
+    fn floats_after_the_code() {
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+            fixed: None,
+        };
+        let (base, index, off) = (Reg::phys(RIP), None, 0);
+        let x = |n: u8| Reg::phys(XMM0 + n);
+        let at = |bits: u64, inst: Inst| Inst::AtConst { bits, inst: Box::new(inst) };
+        let (half, one) = (0.5f64.to_bits(), u64::from(1f32.to_bits()));
+        let load = at(half, Inst::LoadF { double: true, dst: x(1), base, index, off });
+        assert!(load.remat().is_some() && load.remat_single());
+        let mul = at(half, Inst::FAluMem { op: FOp::Mul, double: true, dst: x(9), base, index, off });
+        assert!(mul.remat().is_none());
+        let mut a = Asm::new(1);
+        a.emit(&load, &frame, None);
+        a.emit(&mul, &frame, None);
+        a.emit(&at(one, Inst::UcomiMem { double: false, a: x(1), base, index, off }), &frame, None);
+        a.finish().unwrap();
+        let mut code = vec![0xf2, 0x0f, 0x10, 0x0d, 16, 0, 0, 0];
+        code.extend([0xf2, 0x44, 0x0f, 0x59, 0x0d, 7, 0, 0, 0]);
+        code.extend([0x0f, 0x2e, 0x0d, 8, 0, 0, 0]);
+        assert_eq!(a.code[..24], code);
+        assert_eq!(a.code[24..], [half.to_le_bytes(), one.to_le_bytes()].concat());
+        let mut a = Asm::new(1);
+        a.vex = true;
+        let add = Inst::VFAluMem { op: FOp::Add, double: true, dst: x(1), a: x(2), base, index, off };
+        a.emit(&at(half, add), &frame, None);
+        a.finish().unwrap();
+        assert_eq!(a.code[..8], [0xc5, 0xeb, 0x58, 0x0d, 0, 0, 0, 0]);
+        assert_eq!(a.code[8..], half.to_le_bytes());
     }
 
     /// A table of jumps is after the code, at a multiple of 4, each entry
@@ -4358,15 +4449,8 @@ mod tests {
         for double in [false, true] {
             for signed in [false, true] {
                 for bits in [8, 16, 32, 64] {
-                    let code = one(Inst::FToISat {
-                        double,
-                        signed,
-                        bits,
-                        dst: r(R15),
-                        src: r(XMM0 + 13),
-                        t1: r(R11),
-                        t2: r(XMM0 + 15),
-                    });
+                    let code =
+                        one(Inst::FToISat { double, signed, bits, dst: r(R15), src: r(XMM0 + 13), t2: r(XMM0 + 15) });
                     assert!(code.len() < 140, "{double} {signed} {bits}: {}", code.len());
                 }
             }

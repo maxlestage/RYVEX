@@ -800,6 +800,14 @@ fn c_and_ryvex_call_each_other_in_a_windows_program() {
     }
 }
 
+/// Whether the instructions of a function end with `last`: the floats it
+/// reads are after them, at a multiple of 8.
+fn ends_with(code: &[u8], last: [u8; 2]) -> bool {
+    let Some(at) = code.windows(2).rposition(|w| w == last) else { return false };
+    let floats = (at + 2).next_multiple_of(8);
+    code[at + 2..].iter().take(floats - at - 2).all(|&b| b == 0xcc) && code.len().saturating_sub(floats) % 8 == 0
+}
+
 /// The registers a call keeps are used, and saved: the test above would
 /// prove nothing of a function that never wrote them.
 #[test]
@@ -848,8 +856,7 @@ fn registers_kept_by_calls_are_used_and_saved() {
     assert_eq!(info.len(), 4 + 2 * (info[2] as usize).next_multiple_of(2));
     let codes = &info[4..4 + 2 * info[2] as usize];
     assert_eq!(codes[codes.len() - 2..], [0x01, 0x50], "the first code: at 1, push (0) of rbp (5)");
-    let end = &keep[keep.len() - 2..];
-    assert_eq!(end, [0x5d, 0xc3], "pop rbp; ret: an end Windows recognizes");
+    assert!(ends_with(keep, [0x5d, 0xc3]), "pop rbp; ret: an end Windows recognizes");
 
     // The big frame is read page by page before it is taken, rsp still:
     // sub r11, 4096; test [r11], eax.
@@ -903,7 +910,7 @@ fn registers_kept_by_calls_are_used_and_saved() {
     assert_eq!(info[2] as usize, general.len() + frame_codes + 2 * 10);
     let codes = &info[4..4 + 2 * info[2] as usize];
     assert_eq!(codes[codes.len() - 2..], [0x01, 0x30], "the first code: at 1, push (0) of rbx (3)");
-    assert_eq!(keep[keep.len() - 2..], [0x5b, 0xc3], "pop rbx; ret: an end Windows recognizes");
+    assert!(ends_with(keep, [0x5b, 0xc3]), "pop rbx; ret: an end Windows recognizes");
 }
 
 // ---------------------------------------------------------------------------

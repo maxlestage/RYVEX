@@ -2013,13 +2013,12 @@ impl Lower<'_> {
                 self.e(Inst::VZero { dst: d, wide: false })
             }
             I::Fconst(x) => {
-                let t = t.expect("typed");
-                let (bits, s) =
-                    if t == Type::F32 { ((x as f32).to_bits() as u64, Size::D) } else { (x.to_bits(), Size::Q) };
-                let tmp = self.tmp(Class::Int);
-                let d = self.reg(v);
-                self.e(Inst::MovImm { dst: tmp, imm: bits });
-                self.e(Inst::MovIF { s, dst: d, src: tmp })
+                // From memory, as clang does: emitted again where it is read
+                // too.
+                let double = t.expect("typed") == Type::F64;
+                let bits = if double { x.to_bits() } else { u64::from((x as f32).to_bits()) };
+                let dst = self.reg(v);
+                self.at_const(bits, Inst::LoadF { double, dst, base: Reg::phys(RIP), index: None, off: 0 })
             }
             I::Copy(a) => {
                 let (d, a) = (self.reg(v), self.reg(a));
@@ -2362,6 +2361,22 @@ impl Lower<'_> {
         if matches!(c, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae }
     }
 
+    /// `inst`, whose memory operand is the constant `bits`.
+    fn at_const(&mut self, bits: u64, inst: Inst) {
+        self.e(Inst::AtConst { bits, inst: Box::new(inst) })
+    }
+
+    /// The bits of a constant float that is read once (not 0, whose register
+    /// is made without memory).
+    fn lone_float(&self, x: Value) -> Option<u64> {
+        match *self.p.func.inst(x) {
+            I::Fconst(c) if self.p.uses[x.index()] == 1 && c.to_bits() != 0 => {
+                Some(if self.ty(x) == Type::F64 { c.to_bits() } else { u64::from((c as f32).to_bits()) })
+            }
+            _ => None,
+        }
+    }
+
     /// The registers of the operands of a comparison of floats, in their
     /// order, but for a load of another block read again from memory
     /// ([`Lower::reads_again`]).
@@ -2373,6 +2388,10 @@ impl Lower<'_> {
     /// `rb`, or else read again from memory: `ucomisd a, [mem]`.
     fn ucomi(&mut self, double: bool, a: Option<Reg>, b: Value, rb: Option<Reg>) {
         let a = a.expect("the first operand in a register");
+        if let Some(bits) = self.lone_float(b) {
+            let (base, index, off) = (Reg::phys(RIP), None, 0);
+            return self.at_const(bits, Inst::UcomiMem { double, a, base, index, off });
+        }
         if let Some(b) = rb {
             return self.e(Inst::Ucomi { double, a, b });
         }
@@ -2604,6 +2623,17 @@ impl Lower<'_> {
                 self.first_operand(d, a, ra, double);
                 return self.e(Inst::FAluMem { op: fop, double, dst: d, base, index, off });
             }
+            // A constant read there alone: from memory, its load left out by
+            // the allocator, as nothing reads it.
+            if let Some(bits) = self.lone_float(b) {
+                let (base, index, off) = (Reg::phys(RIP), None, 0);
+                if self.has(Features::AVX) {
+                    let ra = ra.expect("the first operand in a register");
+                    return self.at_const(bits, Inst::VFAluMem { op: fop, double, dst: d, a: ra, base, index, off });
+                }
+                self.first_operand(d, a, ra, double);
+                return self.at_const(bits, Inst::FAluMem { op: fop, double, dst: d, base, index, off });
+            }
             let rb = self.reg(self.low_lane(b));
             if self.has(Features::AVX) {
                 // vaddsd d, a, b: three operands, no copy.
@@ -2759,8 +2789,11 @@ impl Lower<'_> {
     /// put in its destination `d`: copied from its register `ra`, or
     /// loaded when the operation reads it from memory (a load of another
     /// block read again, or one of its block when the second operand is
-    /// such a load).
+    /// such a load), or a constant read there alone.
     fn first_operand(&mut self, d: Reg, a: Value, ra: Option<Reg>, double: bool) {
+        if let Some(bits) = self.lone_float(a) {
+            return self.at_const(bits, Inst::LoadF { double, dst: d, base: Reg::phys(RIP), index: None, off: 0 });
+        }
         if let Some(ra) = ra {
             return self.e(Inst::MovF { dst: d, src: ra });
         }
@@ -2990,14 +3023,13 @@ impl Lower<'_> {
                 }
             }
             CastOp::FToSI | CastOp::FToUI => {
-                let (t1, t2) = (self.tmp(Class::Int), self.tmp(Class::Float));
+                let t2 = self.tmp(Class::Float);
                 self.e(Inst::FToISat {
                     double: from == Type::F64,
                     signed: op == CastOp::FToSI,
                     bits: to.bits(),
                     dst: d,
                     src: ra,
-                    t1,
                     t2,
                 })
             }

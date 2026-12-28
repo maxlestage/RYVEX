@@ -1324,14 +1324,15 @@ b4:
         let obj = cpu::with(features, || ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m)).unwrap();
         obj.functions.iter().find(|f| f.name == "main").expect("main").code.clone()
     };
-    // ucomisd xmm, [mem]: 66, a REX prefix or none, 0F 2E, a memory operand.
+    // ucomisd xmm, [mem]: 66, a REX prefix or none, 0F 2E, a memory operand;
+    // two more are of the bounds of `i64` where the sum becomes one.
     let sse = code(Features::BASELINE);
     let ucomisd = |w: &[u8]| w[0] == 0x66 && (w[1] == 0x0f || w[1] >> 4 == 4 && w[2] == 0x0f);
     let memory = |w: &[u8]| {
         let (op, modrm) = if w[1] == 0x0f { (w[2], w[3]) } else { (w[3], w[4]) };
         op == 0x2e && modrm >> 6 != 3
     };
-    assert_eq!(sse.windows(5).filter(|w| ucomisd(w) && memory(w)).count(), 3, "{sse:02x?}");
+    assert_eq!(sse.windows(5).filter(|w| ucomisd(w) && memory(w)).count(), 3 + 2, "{sse:02x?}");
     // vfmadd231sd xmm, xmm, [mem] (C4, map 0F38, B9, a memory operand) and
     // vucomisd xmm, [mem] (C5 with pp 01, 2E, a memory operand) of `hi`
     // alone: with AVX, the choice by `lo < x` is a blend (`vcmpsd`,
@@ -1340,7 +1341,7 @@ b4:
     let fma = avx.windows(5).filter(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0xb9 && w[4] >> 6 != 3).count();
     assert_eq!(fma, 1, "{avx:02x?}");
     let vucomisd = avx.windows(4).filter(|w| w[0] == 0xc5 && w[1] & 3 == 1 && w[2] == 0x2e && w[3] >> 6 != 3).count();
-    assert_eq!(vucomisd, 1, "{avx:02x?}");
+    assert_eq!(vucomisd, 1 + 2, "{avx:02x?}");
 }
 
 /// The bits of a value compared with 0 ([`ryvex_codegen::bits`]), as the
