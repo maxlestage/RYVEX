@@ -17,6 +17,9 @@
 //! - the code (`.text`) is the same with `-g` and without, but for the
 //!   values that `narrow` keeps for a debugger, as in C.
 //!
+//! `weigh.rs` and `scaled.swift` are read by rustc and swiftc: the frames,
+//! the parameters and the variables.
+//!
 //! Modules written by hand need no clang: damaged information, none, a kept
 //! object without information, functions inlined.
 //!
@@ -36,7 +39,7 @@ impl TempDir {
         let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ir-debug-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
-        for file in ["shapes.h", "shapes.cpp", "probes.cpp"] {
+        for file in ["shapes.h", "shapes.cpp", "probes.cpp", "scaled.swift", "weigh.rs"] {
             std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ir_debug").join(file), p.join(file))
                 .unwrap();
         }
@@ -414,6 +417,66 @@ attributes #0 = { noinline }
 !42 = !DILocation(line: 22, column: 3, scope: !40)
 !43 = !DISubroutineType(types: !{!6})
 "#;
+
+/// Rust: a reference to a structure, an enumeration with values.
+#[test]
+fn rust() {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || !installed("rustc") || !installed("cc") {
+        return;
+    }
+    let dir = &TempDir::new("rust").0;
+    let lib = run(dir, "rustc --print sysroot").trim().to_string() + "/lib/rustlib/x86_64-unknown-linux-gnu/lib";
+    let Some(std) = std::fs::read_dir(&lib).ok().and_then(|files| {
+        let names = files.filter_map(|f| f.ok()?.file_name().into_string().ok());
+        names.filter(|n| n.starts_with("libstd-") && n.ends_with(".so")).max()
+    }) else {
+        eprintln!("the library of rustc is missing: skipped");
+        return;
+    };
+    run(dir, "rustc -g --emit=llvm-ir weigh.rs -o weigh.ll");
+    ryvex(dir, "ir build weigh.ll -g -O0 --object -o weigh.o");
+    verify(&dir.join("weigh.o"));
+    run(dir, &format!("cc -pie weigh.o -o weigh {lib}/{std} -Wl,-rpath,{lib}"));
+    let commands = "break weigh.rs:6\nrun\nbt\ninfo locals\np *p\np n\nptype p\n";
+    let Some(out) = gdb(&dir.join("weigh"), commands) else { return };
+    for part in [
+        "#0  weigh::weigh (p=0x",
+        ", n=5) at ",
+        "in weigh::main () at ",
+        "weigh.rs:10\n",
+        "shape = core::option::Option<i32>::Some(7)\n",
+        "twice = 10\n",
+        "weigh::Pair {low: 7, high: 200}\n",
+        " = 5\n",
+        "type = *mut weigh::Pair\n",
+    ] {
+        assert!(out.contains(part), "{part}\n{out}");
+    }
+}
+
+/// Swift, by `ryvex swiftc -g`: the values of its numbers.
+#[test]
+fn swift() {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || !installed("swiftc") {
+        return;
+    }
+    let dir = &TempDir::new("swift").0;
+    ryvex(dir, "swiftc -g -Onone scaled.swift -o scaled");
+    verify(&dir.join("scaled"));
+    let commands = "break scaled.swift:7\nrun\nbt\ninfo locals\n";
+    let Some(out) = gdb(&dir.join("scaled"), commands) else { return };
+    for part in [
+        "(n=9, k=2.5) at scaled.swift:7\n",
+        "in main () at scaled.swift:10\n",
+        "total = 11\n",
+        "ok = true\n",
+        "half = 4\n",
+    ] {
+        assert!(out.contains(part), "{part}\n{out}");
+    }
+    ryvex(dir, "swiftc -Onone scaled.swift -o plain");
+    assert_eq!(section(&dir.join("plain"), ".debug_info"), None);
+}
 
 #[test]
 fn a_call_inlined_is_a_frame() {
