@@ -181,6 +181,36 @@ fn fortified_calls() {
     assert!(stopped[1] > stopped[0], "{stopped:?}");
 }
 
+/// The options the packages of Ubuntu are built with: with them glibc has
+/// inline definitions of `pread` and of `pread64`, one symbol of the object
+/// (`pread64`), and of others.
+#[test]
+fn two_names_of_one_function() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("two-names");
+    dir.write(
+        "a.c",
+        "#include <fcntl.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n\
+         int main(void) {\n  char a[4] = {0}, b[4] = {0};\n  int f = open(\"a.c\", O_RDONLY);\n  \
+         if (pread(f, a, 3, 1) != 3 || pread64(f, b, 3, 10) != 3) return 1;\n  \
+         printf(\"%s %s\\n\", a, b);\n  volatile size_t n = 9;\n  fflush(stdout);\n  \
+         return pread(f, a, n, 0) == 0;\n}\n",
+    );
+    let options = ["-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64", "-D_FORTIFY_SOURCE=2", "-g", "-O2", "a.c", "-o", "a"];
+    for compiler in ["ryvex", "gcc"] {
+        build(&dir, compiler, &options);
+        let ran = run(&dir, "a", &[]);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "inc fcn\n", "{compiler}");
+        // The buffer has 4 bytes, not 9: the program is stopped.
+        assert_eq!(ran.status.code(), None, "{compiler}");
+    }
+    // The same name twice is still refused.
+    let twice = "extern inline __attribute__((gnu_inline)) int f(void) { return 1; }\n";
+    refused(&dir, &twice.repeat(2), &["-c"], "redefinition of 'f'");
+}
+
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.

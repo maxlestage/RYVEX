@@ -1536,7 +1536,7 @@ impl Parser {
                 if first && gnu_copy && self.is("{") {
                     // Called by its name, the local copy, which is only
                     // there to be inlined; elsewhere the external one.
-                    let copy: Rc<str> = format!("{sym}.inline").into();
+                    let copy = self.inline_copy(&name, &sym);
                     if self.symbols.naked.contains(&sym) {
                         self.symbols.naked.insert(copy.clone());
                     }
@@ -1567,7 +1567,7 @@ impl Parser {
                     // clang there, no other module need define it, and its
                     // address is that of the copy.
                     if own && self.os != Os::Windows && !self.is_static_function(&sym) {
-                        let copy: Rc<str> = format!("{sym}.inline").into();
+                        let copy = self.inline_copy(&name, &sym);
                         if self.symbols.naked.contains(&sym) {
                             self.symbols.naked.insert(copy.clone());
                         }
@@ -3740,6 +3740,16 @@ impl Parser {
             self.expect(";")?;
         }
         Ok(())
+    }
+
+    /// The symbol of the local copy of the inline definition of `name`.
+    /// Two names may stand for one symbol: with `_FILE_OFFSET_BITS=64` and
+    /// `_FORTIFY_SOURCE`, glibc defines `pread` and `pread64`, both
+    /// `pread64` in the object.
+    fn inline_copy(&self, name: &Rc<str>, sym: &str) -> Rc<str> {
+        let copy = format!("{sym}.inline");
+        let taken = !self.gnu_copies.contains_key(name) && self.unit.functions.iter().any(|f| *f.name == *copy);
+        if taken { format!("{sym}.{name}.inline").into() } else { copy.into() }
     }
 
     fn function_def(
