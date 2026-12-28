@@ -1023,6 +1023,12 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// the code of such a function by a local symbol: it is about the code of
 /// this object, whichever the linker chooses.
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
+    // What the code protects itself from, said once for the object.
+    if let Some(note) = crate::branch_protection::note(obj.arch).filter(|n| obj.data.iter().all(|d| d.name != n.name)) {
+        let mut noted = obj.clone();
+        noted.data.push(note);
+        return write_object_with(&noted, thread_locals);
+    }
     let arch = obj.arch;
     // The groups, and the section each function goes to besides `.text`.
     let tls_names: HashSet<String> = thread_locals

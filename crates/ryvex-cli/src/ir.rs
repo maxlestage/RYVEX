@@ -1031,6 +1031,9 @@ fn build_by_ryvex(
     let mut stack_probes = false;
     // The registers made 0 before a return, as LLVM IR says.
     let mut zero_regs = None;
+    // What the processor checks of the jumps and the returns, and whether
+    // there may be tables of jumps, as LLVM IR says.
+    let (mut protection, mut jump_tables) = (ryvex_codegen::branch_protection::Protection::default(), true);
     // The assembly LLVM IR has out of its functions, as an object: its
     // mistakes are told before anything is compiled.
     let mut part = None;
@@ -1075,6 +1078,7 @@ fn build_by_ryvex(
         red_zone = imported.red_zone;
         stack_probes = imported.stack_probes;
         zero_regs = imported.zero_regs;
+        (protection, jump_tables) = (imported.protection, imported.jump_tables);
         imported.module
     } else {
         read_for(file, target)?
@@ -1116,6 +1120,8 @@ fn build_by_ryvex(
     let _zone = ryvex_codegen::red_zone::scoped(red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(stack_probes);
     let _zeros = ryvex_codegen::zero_regs::scoped(zero_regs);
+    let _protection = crate::cc::protected(protection, &m);
+    let _tables = ryvex_codegen::switches::scoped(jump_tables);
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && crate::driver::frame_pointer_kept(arch));
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).

@@ -5894,7 +5894,12 @@ impl<'a> FnGen<'a> {
             );
         }
         let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
-        Ok(self.load(T::Ptr, args, ret))
+        let address = self.load(T::Ptr, args, ret);
+        if self.own == Conv::Aapcs64 {
+            let plain = ryvex_codegen::asm::return_address(address);
+            return Ok(self.push(Inst::Asm(Box::new(plain)), Some(T::Ptr)));
+        }
+        Ok(address)
     }
 
     /// The absolute value of a float, its sign bit cleared.

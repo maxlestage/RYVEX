@@ -2520,6 +2520,9 @@ pub struct Asm {
     /// Each page of the stack is touched before the next
     /// ([`ryvex_codegen::stack_probes`]).
     pub probes: bool,
+    /// The jumps by a register are checked
+    /// ([`ryvex_codegen::branch_protection::Protection::branch`]).
+    pub branches: bool,
     /// The function has a handler of exceptions on Windows: no call is
     /// right before an epilogue (see [`Inst::Ret`]).
     pub handler: bool,
@@ -2628,6 +2631,7 @@ impl Asm {
             jumps: 0,
             windows: false,
             probes: false,
+            branches: ryvex_codegen::branch_protection::current().branch,
             handler: false,
             vex: false,
             pool: vec![],
@@ -2639,6 +2643,14 @@ impl Asm {
             table_refs: vec![],
             rip: None,
             unwind: Unwind::default(),
+        }
+    }
+
+    /// `endbr64`, where a jump or a call by a register may come, when the
+    /// processor is to check them ([`ryvex_codegen::branch_protection`]).
+    pub fn landing(&mut self) {
+        if self.branches {
+            self.code.extend_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa]);
         }
     }
 
@@ -3594,6 +3606,9 @@ impl Asm {
                 });
                 self.d(0);
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
+                if ryvex_ir::RETURNS_TWICE.contains(&sym.as_str()) {
+                    self.landing();
+                }
             }
             Inst::CallReg { target, ymm, .. } => {
                 self.vzeroupper(*ymm);
@@ -3601,7 +3616,7 @@ impl Asm {
                 self.rr(None, false, &[0xff], Reg::phys(2), *target, false);
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
-            Inst::Landing => {}
+            Inst::Landing => self.landing(),
             // rsp is that of the end of the prologue: rbp comes from it. In
             // a function that moves rsp, rbp is what says where the frame
             // is, for the system too, which gives it back.
@@ -3618,9 +3633,10 @@ impl Asm {
                     0x48, 0x89, 0x41, 0x08, // mov [rcx + 8], rax
                     0x48, 0x89, 0x61, 0x10, // mov [rcx + 16], rsp
                     0xb8, 0, 0, 0, 0, // mov eax, 0
-                    0xeb, 5, // jmp, after the next
-                    0xb8, 1, 0, 0, 0, // mov eax, 1
+                    0xeb, if self.branches { 9 } else { 5 }, // jmp, after the next
                 ]);
+                self.landing();
+                self.code.extend_from_slice(&[0xb8, 1, 0, 0, 0]); // mov eax, 1
             }
             Inst::LongJmp => {
                 #[rustfmt::skip]
@@ -3690,7 +3706,8 @@ impl Asm {
                 self.rmx(None, true, &[0x63], *dst, *base, Some((*index, 4)), 0, false)
             }
             Inst::TableJmp { to, table, targets } => {
-                self.rr(None, false, &[0xff], Reg::phys(4), *to, false);
+                // `notrack`: the blocks of a table start with no `endbr64`.
+                self.rr(self.branches.then_some(0x3e), false, &[0xff], Reg::phys(4), *to, false);
                 self.tables.entry(*table).or_insert_with(|| targets.clone());
             }
             Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),

@@ -123,6 +123,11 @@ impl Fx<'_, '_> {
         };
         let args = self.push(Inst::StackArgs(0), Some(Type::Ptr));
         Ok(vec![match base {
+            "returnaddress" if self.cx.abi == Abi::Aapcs64 => {
+                let address = self.load(Type::Ptr, args, ret);
+                let plain = ryvex_codegen::asm::return_address(address);
+                self.push(Inst::Asm(Box::new(plain)), Some(Type::Ptr))
+            }
             "returnaddress" => self.load(Type::Ptr, args, ret),
             "frameaddress" => self.ptr_add_k(args, frame),
             _ if matches!(self.cx.abi, Abi::SysV | Abi::Win64 | Abi::I386 | Abi::Aapcs64 | Abi::Apple64) => {

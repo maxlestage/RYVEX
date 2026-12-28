@@ -109,7 +109,9 @@ pub enum Cfi {
     /// Takes back the rules kept: after the `ret` of an epilogue.
     Restore,
     /// The registers of the caller are those of the window before: after
-    /// the `save` of SPARC (`DW_CFA_GNU_window_save`).
+    /// the `save` of SPARC (`DW_CFA_GNU_window_save`). On AArch64, the
+    /// same number says that the address the function returns to is signed
+    /// from here, or no longer (`DW_CFA_AARCH64_negate_ra_state`).
     WindowSave,
     /// The value the first register had in the caller is in the second.
     InRegister(u8, u8),

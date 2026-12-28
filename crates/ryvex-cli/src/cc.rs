@@ -229,6 +229,22 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     by_ryvex(args).map_err(|e| if e.starts_with("no input files") { e } else { format!("{e}\n{}", llvm_instead()) })
 }
 
+/// The protection of the code of a module ([`ryvex_codegen::branch_protection`])
+/// until the value is dropped: that of the command, but for the second stack
+/// of the addresses to return to, which `__builtin_longjmp` does not go back
+/// in.
+pub fn protected(
+    protection: ryvex_codegen::branch_protection::Protection,
+    m: &ryvex_ir::Module,
+) -> ryvex_codegen::branch_protection::Scope {
+    let jumps = |f: &ryvex_ir::Function| {
+        let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+        insts.any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if name == ryvex_ir::LONGJMP))
+    };
+    let stack = protection.stack && !m.functions.iter().any(jumps);
+    ryvex_codegen::branch_protection::scoped(ryvex_codegen::branch_protection::Protection { stack, ..protection })
+}
+
 /// `-save-temps` (or `=cwd`), `-save-temps=obj`: takes the option from the
 /// command, and writes first, for each C file, what the compilation goes
 /// through, as clang names it: `FILE.i`, the text after the preprocessor,
@@ -429,6 +445,8 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let _zone = ryvex_codegen::red_zone::scoped(line.red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(line.stack_probes);
     let _zeros = ryvex_codegen::zero_regs::scoped(line.zero_regs);
+    let _protection = ryvex_codegen::branch_protection::scoped(line.protection);
+    let _tables = ryvex_codegen::switches::scoped(line.jump_tables);
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
     // What the build optimizes for, in the build attributes of ARMv7: on
@@ -1372,6 +1390,7 @@ fn object_of(
     incremental: &Incremental,
     debug: Debug,
 ) -> Result<Vec<u8>, String> {
+    let _protection = protected(ryvex_codegen::branch_protection::current(), &c.module);
     if let Some((info, optimized)) = debug {
         return crate::cdebug::object(c, info, target, optimized);
     }
@@ -1408,6 +1427,7 @@ impl Unit<'_> {
                 let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
             }
         };
+        let _protection = protected(ryvex_codegen::branch_protection::current(), &compiled.module);
         if !target.os.elf() {
             crate::linkopt::refuse(link, &format!("{} executables are not linked that way", target.name()))?;
             // The backends of macOS and Windows keep the code of each

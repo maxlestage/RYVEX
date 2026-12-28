@@ -3048,6 +3048,39 @@ fn the_registers_to_make_zero() {
     assert!(which(&["all"]).unwrap_err().contains("general registers"));
 }
 
+/// The flags that clang writes for `-fcf-protection` and
+/// `-mbranch-protection=`, on the systems of ELF, and the attribute of
+/// `-fno-jump-tables`.
+#[test]
+fn what_the_processor_checks() {
+    use ryvex_codegen::{Target, branch_protection::Protection};
+    let made = |target: &str, flags: &[(&str, u32)]| {
+        let mut text = String::from("define void @f() {\n  ret void\n}\n");
+        let list: Vec<String> = (0..flags.len()).map(|i| format!("!{i}")).collect();
+        text += &format!("!llvm.module.flags = !{{{}}}\n", list.join(", "));
+        for (i, (name, value)) in flags.iter().enumerate() {
+            text += &format!("!{i} = !{{i32 8, !\"{name}\", i32 {value}}}\n");
+        }
+        let module = ryvex_llvm::parse(&text).unwrap();
+        ryvex_llvm::branch_protection(&module, Target::parse(target).unwrap()).map_err(|e| e.message)
+    };
+    let x86 = [("cf-protection-return", 1), ("cf-protection-branch", 1)];
+    assert_eq!(made("x86_64-linux", &x86), Ok(Protection::of_x86("full").unwrap()));
+    assert_eq!(made("i686-linux", &x86[1..]), Ok(Protection::of_x86("branch").unwrap()));
+    assert_eq!(made("x86_64-windows", &x86), Ok(Protection::default()));
+    assert_eq!(made("aarch64-linux", &x86), Ok(Protection::default()));
+    let arm = [("branch-target-enforcement", 1), ("sign-return-address", 1), ("guarded-control-stack", 1)];
+    assert_eq!(made("aarch64-linux", &arm), Protection::of_aarch64("standard"));
+    assert_eq!(made("aarch64-linux", &[("branch-target-enforcement", 0)]), Ok(Protection::default()));
+    let all = [("sign-return-address", 1), ("sign-return-address-all", 1)];
+    assert_eq!(made("aarch64-linux", &all), Protection::of_aarch64("pac-ret+leaf"));
+    let other = [("sign-return-address", 1), ("sign-return-address-with-bkey", 1)];
+    assert!(made("aarch64-linux", &other).unwrap_err().contains("key B"));
+    let tables = |text: &str| ryvex_llvm::jump_tables(&ryvex_llvm::parse(text).unwrap());
+    assert!(tables("define void @f() {\n  ret void\n}\n"));
+    assert!(!tables("define void @f() \"no-jump-tables\"=\"true\" {\n  ret void\n}\n"));
+}
+
 /// `noredzone` of one function, as the kernels in Rust have it, is for the
 /// module.
 #[test]
@@ -3101,7 +3134,7 @@ fn what_would_be_left_out_is_refused() {
         ("\"no_caller_saved_registers\"", "saves every register"),
         ("shadowcallstack", "second stack"),
         ("speculative_load_hardening", "loads are hardened"),
-        ("\"zero-call-used-regs\"=\"used-gpr\"", "clears the registers"),
+        ("\"zero-call-used-regs\"=\"all\"", "clears the registers"),
         ("\"patchable-function-entry\"=\"2\"", "room at its entry"),
         ("\"fentry-call\"=\"true\"", "__fentry__"),
         ("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"", "when it starts"),

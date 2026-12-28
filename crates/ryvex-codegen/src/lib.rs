@@ -36,6 +36,7 @@ pub mod arm;
 pub mod asm;
 pub mod bits;
 pub mod blend;
+pub mod branch_protection;
 pub mod coff;
 pub mod cpu;
 pub mod darwin;

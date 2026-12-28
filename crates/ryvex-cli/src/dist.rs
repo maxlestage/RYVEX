@@ -228,6 +228,12 @@ pub struct Request {
     /// ([`ryvex_codegen::zero_regs::Which::name`], `-fzero-call-used-regs=`),
     /// `skip` for none.
     pub zero_regs: String,
+    /// The jumps and the returns that the processor checks
+    /// ([`ryvex_codegen::branch_protection::Protection::byte`]).
+    pub protection: u8,
+    /// Tables of jumps ([`ryvex_codegen::switches::allowed`], not with
+    /// `-fno-jump-tables`).
+    pub jump_tables: bool,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -250,6 +256,8 @@ impl Request {
         w.bool(self.red_zone);
         w.bool(self.stack_probes);
         w.str(&self.zero_regs);
+        w.u8(self.protection);
+        w.bool(self.jump_tables);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -273,6 +281,8 @@ impl Request {
         let red_zone = r.bool().map_err(bad)?;
         let stack_probes = r.bool().map_err(bad)?;
         let zero_regs = r.str().map_err(bad)?;
+        let protection = r.u8().map_err(bad)?;
+        let jump_tables = r.bool().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -292,6 +302,8 @@ impl Request {
             red_zone,
             stack_probes,
             zero_regs,
+            protection,
+            jump_tables,
             backend,
             module,
             names,
@@ -542,6 +554,9 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     let _zone = ryvex_codegen::red_zone::scoped(req.red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(req.stack_probes);
     let _zeros = ryvex_codegen::zero_regs::scoped(ryvex_codegen::zero_regs::Which::named(&req.zero_regs)?);
+    let protection = ryvex_codegen::branch_protection::Protection::from_byte(req.protection);
+    let _protection = ryvex_codegen::branch_protection::scoped(protection.ok_or("a protection of no name")?);
+    let _tables = ryvex_codegen::switches::scoped(req.jump_tables);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -983,6 +998,8 @@ impl Client {
         let red_zone = ryvex_codegen::red_zone::allowed();
         let stack_probes = ryvex_codegen::stack_probes::current();
         let zero_regs = ryvex_codegen::zero_regs::current().map_or("skip", |w| w.name());
+        let protection = ryvex_codegen::branch_protection::current().byte();
+        let jump_tables = ryvex_codegen::switches::allowed();
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -1004,6 +1021,8 @@ impl Client {
                             red_zone,
                             stack_probes,
                             zero_regs: zero_regs.into(),
+                            protection,
+                            jump_tables,
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1166,6 +1185,8 @@ b0:
             red_zone: true,
             stack_probes: false,
             zero_regs: "skip".into(),
+            protection: 0,
+            jump_tables: true,
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),

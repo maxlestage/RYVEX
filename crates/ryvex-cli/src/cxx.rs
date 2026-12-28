@@ -46,7 +46,7 @@ With ryvex:
   -g, -g1 to -g3, -ggdb, -gdwarf-N, -gline-tables-only: the debug information of clang++ (DWARF 5),
           on the ELF targets: lines, functions, types, variables, inlined calls; with the optimizer,
           a variable whose value is not known for sure is shown as optimized out
-  -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections, -fcf-protection: without effect,
+  -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections: without effect,
   and a line says so
   -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small and kernel, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
@@ -109,6 +109,9 @@ struct Line {
 /// The options `-fNAME` and `-fno-NAME` that the front-end follows and says
 /// in the LLVM IR, or that change nothing in the code.
 const F_FRONT: &[&str] = &[
+    // What the code says of its jumps, which the importer reads.
+    "cf-protection",
+    "jump-tables",
     // The language.
     "exceptions",
     "cxx-exceptions",
@@ -206,6 +209,10 @@ const F_FRONT: &[&str] = &[
 /// The options `-fNAME=VALUE` of the same kinds, and `-f...` with these
 /// beginnings.
 const F_FRONT_PREFIX: &[&str] = &[
+    "fcf-protection=",
+    "fzero-call-used-regs=used-gpr",
+    "fzero-call-used-regs=all-gpr",
+    "fzero-call-used-regs=skip",
     "ffp-contract=",
     "ffp-model=",
     "ffp-eval-method=",
@@ -263,12 +270,8 @@ const F_NOTHING: &[&str] = &[
     "fno-function-sections",
     "fdata-sections",
     "fno-data-sections",
-    "fcf-protection",
-    "fno-cf-protection",
     "fplt",
     "fno-plt",
-    "fjump-tables",
-    "fno-jump-tables",
     "foptimize-sibling-calls",
     "fno-optimize-sibling-calls",
     "fdebug-types-section",
@@ -590,7 +593,12 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         } else if let Some((flag, step)) = VALUED.iter().find(|(flag, _)| a.starts_with(flag)) {
             let words = if a == *flag { vec![a, next(flag)?] } else { vec![a] };
             option(*step, words);
-        } else if a.starts_with("-Wp,") || a.starts_with("-W") || a.starts_with("-std=") || a.starts_with("--std=") {
+        } else if a.starts_with("-mbranch-protection=")
+            || a.starts_with("-Wp,")
+            || a.starts_with("-W")
+            || a.starts_with("-std=")
+            || a.starts_with("--std=")
+        {
             option(For::Front, vec![a]);
         } else if [
             "--sysroot=",
@@ -610,11 +618,11 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         {
             option(For::Both, vec![a]);
         } else if let Some(name) = a.strip_prefix('-')
-            && (F_NOTHING.contains(&name) || name.starts_with("fcf-protection=") || name.starts_with("fdebug-"))
+            && (F_NOTHING.contains(&name) || name.starts_with("fdebug-"))
         {
             // What takes away a thing RYVEX has not, or gives what it has,
             // asks nothing.
-            const HAS: &[&str] = &["plt", "jump-tables", "optimize-sibling-calls"];
+            const HAS: &[&str] = &["plt", "optimize-sibling-calls"];
             let (taken, thing) = match name.strip_prefix("fno-") {
                 Some(thing) => (true, thing),
                 None => (false, &name[1..]),

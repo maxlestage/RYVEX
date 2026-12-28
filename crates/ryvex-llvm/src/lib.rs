@@ -298,6 +298,11 @@ pub struct Imported {
     pub stack_probes: bool,
     /// The registers made 0 before a function returns ([`zero_regs`]).
     pub zero_regs: Option<ryvex_codegen::zero_regs::Which>,
+    /// What the processor checks of the jumps and the returns
+    /// ([`branch_protection`]).
+    pub protection: ryvex_codegen::branch_protection::Protection,
+    /// Whether the code may have tables of jumps ([`jump_tables`]).
+    pub jump_tables: bool,
     /// The assembly of the module (`module asm`: `global_asm!` and the naked
     /// functions of Rust, the `asm("...")` that C has out of its functions)
     /// and the functions `naked`, whose body is assembly alone,
@@ -377,6 +382,8 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         red_zone: red_zone(module),
         stack_probes: stack_probes(module),
         zero_regs: zero_regs(module)?,
+        protection: branch_protection(module, target)?,
+        jump_tables: jump_tables(module),
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
         debug: t.debug,
         wasm: t.wasm,
@@ -499,6 +506,46 @@ pub fn zero_regs(module: &llvm::Module) -> Result<Option<ryvex_codegen::zero_reg
         };
     }
     Ok(all)
+}
+
+/// What the processor is to check of the jumps by a register and of the
+/// returns of the module, by its flags ([`ryvex_codegen::branch_protection`]):
+/// `cf-protection-branch` and `cf-protection-return`, that clang writes with
+/// `-fcf-protection`, and `branch-target-enforcement`, `sign-return-address`,
+/// `sign-return-address-all` and `guarded-control-stack`, with
+/// `-mbranch-protection=`. Only the objects of ELF have it.
+pub fn branch_protection(
+    module: &llvm::Module,
+    target: Target,
+) -> Result<ryvex_codegen::branch_protection::Protection, Error> {
+    use ryvex_codegen::branch_protection::{Protection, Returns};
+    let set = |flag: &str| module.flag(flag).is_some_and(|v| v != "0");
+    Ok(match target.arch {
+        _ if !target.os.elf() => Protection::default(),
+        Arch::X86_64 | Arch::I686 => Protection {
+            branch: set("cf-protection-branch"),
+            stack: set("cf-protection-return"),
+            returns: Returns::Plain,
+        },
+        Arch::Aarch64 => {
+            if set("sign-return-address") && set("sign-return-address-with-bkey") {
+                return Err(Error::new(0, "return addresses signed with the key B: RYVEX signs with the key A only"));
+            }
+            let returns = match (set("sign-return-address"), set("sign-return-address-all")) {
+                (false, _) => Returns::Plain,
+                (true, false) => Returns::Signed,
+                (true, true) => Returns::SignedInLeaves,
+            };
+            Protection { branch: set("branch-target-enforcement"), stack: set("guarded-control-stack"), returns }
+        }
+        _ => Protection::default(),
+    })
+}
+
+/// Whether the code of the module may have tables of jumps: not where a
+/// function it defines has `"no-jump-tables"="true"` (`-fno-jump-tables`).
+pub fn jump_tables(module: &llvm::Module) -> bool {
+    !module.functions.iter().any(|f| !f.is_declaration() && f.string_attr(module, "no-jump-tables") == Some("true"))
 }
 
 /// Whether a function the module defines has the attribute `"probe-stack"`,

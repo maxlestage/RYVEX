@@ -310,6 +310,7 @@ fn compile_function_unwind(
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
         asm.unwind = Unwind::of(&prepared.func);
         asm.probes = ryvex_codegen::stack_probes::current();
+        asm.landing();
         let probes = asm.probes;
         let probed = |size: u32| probes && size >= ryvex_codegen::stack_probes::PAGE;
         if !frame.pointer {
@@ -334,9 +335,11 @@ fn compile_function_unwind(
             return;
         }
         // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
+        let at = asm.code.len() as u32;
         asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
         let rbp = dwarf(RBP);
-        asm.unwind.cfi.extend([(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(rbp, 16)), (4, Cfi::DefCfaRegister(rbp))]);
+        asm.unwind.cfi.extend([(at + 1, Cfi::DefCfaOffset(16)), (at + 1, Cfi::Saved(rbp, 16))]);
+        asm.unwind.cfi.push((at + 4, Cfi::DefCfaRegister(rbp)));
         if probed(frame.size) {
             asm.take_probed(frame.size, None);
         } else if frame.size > 0 {

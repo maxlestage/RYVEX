@@ -115,10 +115,16 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (ELF only; refused for Windows and macOS); -fno-common, the
                    default: each is a definition of its own
   -ffunction-sections, -fdata-sections,
-  -fcf-protection...,
   -fno-plt, -flto, -funwind-tables,
-  -fdiagnostics-..., -f...-prefix-map=..., -mbranch-protection=
-                   accepted with no effect (no CET, no BTI, no LTO)
+  -fdiagnostics-..., -f...-prefix-map=...
+                   accepted with no effect (no LTO)
+  -fcf-protection=full|branch|return|none   x86-64 and i686, on Linux and FreeBSD (CET): the
+                   places a jump or a call by a register may go to start with endbr64 (branch),
+                   and the object says that its returns go by pairs with its calls (return)
+  -mbranch-protection=standard|none, or bti, pac-ret[+leaf] and gcs joined by +   AArch64, on
+                   Linux and FreeBSD: these places start with bti (bti), and the address a
+                   function returns to is signed in memory, with the key A (pac-ret)
+  -fno-jump-tables   no table of jumps for a switch: comparisons only
   -fschedule-insns2, -fno-gcse, -ftree-..., -fipa-..., -falign-loops=N...
                    the passes of the optimizer of GCC: accepted with no effect, RYVEX
                    has its own (-O0 to -O3, -Os, -Oz)
@@ -478,6 +484,11 @@ pub struct Line {
     /// The registers made 0 before a return
     /// ([`ryvex_codegen::zero_regs`]): `-fzero-call-used-regs=`.
     pub zero_regs: Option<ryvex_codegen::zero_regs::Which>,
+    /// What the processor checks of the jumps by a register and of the
+    /// returns: `-fcf-protection=` of x86, `-mbranch-protection=` of AArch64.
+    pub protection: ryvex_codegen::branch_protection::Protection,
+    /// Tables of jumps for the switches: not with `-fno-jump-tables`.
+    pub jump_tables: bool,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -882,7 +893,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-semantic-interposition",
     "ident",
     "no-ident",
-    "cf-protection",
     "lto",
     "no-lto",
     "fat-lto-objects",
@@ -1043,7 +1053,6 @@ pub fn is_pass_of_gcc(name: &str) -> bool {
 /// effect.
 const NO_EFFECT_F_PREFIX: &[&str] = &[
     "lto=",
-    "cf-protection=",
     "diagnostics-",
     "no-diagnostics-",
     "message-length=",
@@ -1116,6 +1125,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
         red_zone: true,
         stack_probes: false,
         zero_regs: None,
+        protection: Default::default(),
+        jump_tables: true,
         thumb: false,
         arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
@@ -1130,6 +1141,9 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     // Whether an option says the position of the code, and which files of
     // `-specs=` ask for one: those of Fedora.
     let (mut position_said, mut specs_cc1, mut specs_ld) = (false, false, false);
+    // `-fcf-protection=`, `-mbranch-protection=`: what they ask for depends
+    // on the target.
+    let mut protection: Option<String> = None;
     // `-Wa,...`, read at the end: they depend on the target.
     let mut assembler_words: Vec<String> = vec![];
     // The standard of `-std=`, applied at the end (the last one counts).
@@ -1389,10 +1403,13 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
                 line.leaf_frame_pointer = a == "-mno-omit-leaf-frame-pointer"
             }
             // How the code reaches the thread-local variables is chosen by
-            // `-ftls-model=`; BTI and the signature of return addresses are
-            // protections the code does without, as -fcf-protection.
+            // `-ftls-model=`.
             _ if a.starts_with("-mtls-dialect=") => {}
-            _ if a.starts_with("-mbranch-protection=") && o.arch == Arch::Aarch64 => {}
+            "-fcf-protection" => protection = Some("-fcf-protection=full".into()),
+            "-fno-cf-protection" => protection = None,
+            _ if a.starts_with("-fcf-protection=") => protection = Some(a),
+            _ if a.starts_with("-mbranch-protection=") && o.arch == Arch::Aarch64 => protection = Some(a),
+            "-fjump-tables" | "-fno-jump-tables" => line.jump_tables = a == "-fjump-tables",
             _ if a.starts_with("-mprefer-vector-width=") && matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             // The precision of x87, which the start-up code of the program
             // sets: that of `long double` is the default.
@@ -1580,6 +1597,27 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
         line.inputs.push(Input::Link("-Wl,-z,now".into()));
     }
     let target = line.opts.target();
+    if let Some(option) = protection {
+        use ryvex_codegen::branch_protection::Protection;
+        let (name, value) = option.split_once('=').unwrap_or_default();
+        let asked = match (name, target.arch) {
+            ("-mbranch-protection", _) => Protection::of_aarch64(value).map_err(|e| format!("{option}: {e}"))?,
+            _ => Protection::of_x86(value)
+                .ok_or_else(|| format!("{option}: the choices are full, branch, return and none"))?,
+        };
+        let there = match name {
+            "-mbranch-protection" => target.arch == Arch::Aarch64,
+            _ => matches!(target.arch, Arch::X86_64 | Arch::I686),
+        };
+        // The objects of ELF say it to the system; on the others it has no
+        // effect.
+        if there && target.os.elf() {
+            line.protection = asked;
+            for (name, value) in asked.macros(target.arch) {
+                line.opts.define(&format!("{name}={value}"));
+            }
+        }
+    }
     let zeroes = matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) && target.os.elf();
     if let Some(which) = line.zero_regs.filter(|_| !zeroes) {
         return Err(format!(

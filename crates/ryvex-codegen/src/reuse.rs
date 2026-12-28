@@ -230,7 +230,13 @@ impl<'m> Reuse<'m> {
         // The registers made 0 before a return: nothing without the option.
         let zeros = crate::zero_regs::key();
         let zeros: &[&[u8]] = if zeros.is_empty() { &[] } else { &[b"zero-regs", &zeros] };
-        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros].concat();
+        // The jumps and the returns protected: nothing when they are not.
+        let protection = crate::branch_protection::key();
+        let protection: &[&[u8]] = if protection.is_empty() { &[] } else { &[b"protection", &protection] };
+        // No tables of jumps: nothing when they are allowed.
+        let tables: &[&[u8]] = if crate::switches::allowed() { &[] } else { &[b"no-jump-tables"] };
+        let parts =
+            [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros, protection, tables].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

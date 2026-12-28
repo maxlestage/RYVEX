@@ -458,6 +458,14 @@ pub(crate) fn assemble(
     end: Option<usize>,
     mut prologue: impl FnMut(&mut Asm),
 ) -> std::result::Result<(Asm, Recorder), Far> {
+    // The blocks of the tables of branches, which a jump by a register
+    // goes to.
+    let mut tabled = vec![false; blocks.len()];
+    for inst in blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::TableBr { targets, .. } = inst {
+            targets.iter().for_each(|&t| tabled[t] = true);
+        }
+    }
     let mut long = vec![];
     loop {
         let mut asm = Asm::new(blocks.len() + end.is_some() as usize);
@@ -471,6 +479,9 @@ pub(crate) fn assemble(
                 asm.align(16);
             }
             asm.block_at[bi] = asm.code.len();
+            if tabled[bi] {
+                asm.landing();
+            }
             let next = placement.order.get(k + 1).copied().or(end);
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());

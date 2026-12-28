@@ -222,6 +222,7 @@ en = {
       "Android with its NDK: linked against bionic, run against the objects of the NDK's clang."
       "32-bit ARM before ARMv7 (ARMv4T, ARMv5TE, ARMv6) on Linux and Android, run under QEMU."
       "A stack protector and _FORTIFY_SOURCE as clang has them."
+      "The options that Debian, Fedora and Arch build with: jumps marked for the processor (CET, BTI), return addresses signed on AArch64."
       "FreeBSD 15 and macOS: compared with clang's output, not run here."
     ]}
     {t: "Ecosystem" d: "JIT, linker, language server, SDK, plugins and debugger." p: [
@@ -703,6 +704,7 @@ fr = {
       "Android avec son NDK : lié à bionic, exécuté avec les objets du clang du NDK."
       "L'ARM 32 bits d'avant ARMv7 (ARMv4T, ARMv5TE, ARMv6) sur Linux et Android, exécuté sous QEMU."
       "Un protecteur de pile et _FORTIFY_SOURCE comme clang les a."
+      "Les options avec lesquelles Debian, Fedora et Arch construisent : sauts marqués pour le processeur (CET, BTI), adresses de retour signées sur AArch64."
       "FreeBSD 15 et macOS : comparés à ce que produit clang, pas exécutés ici."
     ]}
     {t: "Écosystème" d: "JIT, linker, serveur de langage, SDK, plugins et débogueur." p: [
@@ -1184,6 +1186,7 @@ es = {
       "Android con su NDK: enlazado con bionic, ejecutado con los objetos del clang del NDK."
       "El ARM de 32 bits anterior a ARMv7 (ARMv4T, ARMv5TE, ARMv6) en Linux y Android, ejecutado bajo QEMU."
       "Un protector de pila y _FORTIFY_SOURCE como los tiene clang."
+      "Las opciones con las que construyen Debian, Fedora y Arch: saltos marcados para el procesador (CET, BTI), direcciones de retorno firmadas en AArch64."
       "FreeBSD 15 y macOS: comparados con lo que produce clang, no ejecutados aquí."
     ]}
     {t: "Ecosistema" d: "JIT, enlazador, servidor de lenguaje, SDK, plugins y depurador." p: [

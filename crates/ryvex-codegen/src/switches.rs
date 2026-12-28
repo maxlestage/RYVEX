@@ -31,8 +31,36 @@ use crate::Arch;
 use crate::regalloc::VBlock;
 use ryvex_ir::analysis::Cfg;
 use ryvex_ir::{Block, ByteOrder, Function, ICond, Inst, Term, Type, Value};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+thread_local! {
+    static FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the code compiled on this thread may have tables: true unless
+/// [`scoped`] says otherwise (`-fno-jump-tables`, for a kernel whose
+/// processor checks every jump by a register).
+pub fn allowed() -> bool {
+    !FORBIDDEN.with(Cell::get)
+}
+
+/// Tables or not (`on`) for the code compiled on this thread until the value
+/// returned is dropped, when the setting of before comes back.
+#[must_use]
+pub fn scoped(on: bool) -> Scope {
+    Scope(FORBIDDEN.with(|c| c.replace(!on)))
+}
+
+/// What [`scoped`] gives: the setting to restore.
+pub struct Scope(bool);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        FORBIDDEN.with(|c| c.set(self.0));
+    }
+}
 
 /// The most cases compared one after the other.
 const LINEAR: usize = 4;
@@ -61,6 +89,7 @@ const LINEAR: usize = 4;
 /// 8.0 for 7.3 in the loop), for 8 faster (12.0 for 18.7, 10.5 for 15.7).
 pub fn fewest(arch: Arch) -> Option<usize> {
     match arch {
+        _ if !allowed() => None,
         Arch::Wasm32 => None,
         Arch::Riscv64 | Arch::Riscv32 | Arch::Ppc64 | Arch::Ppc64le | Arch::S390x | Arch::I686 => Some(8),
         _ => Some(5),

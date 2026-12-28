@@ -74,6 +74,23 @@ pub fn prefetch(arm: bool, addr: Value, write: bool, level: u8) -> Asm {
     }
 }
 
+/// The address `signed` that a function returns to, read from its frame on
+/// AArch64, without the signature that `paciasp` put in its high bits
+/// ([`crate::branch_protection`]): the address itself where it is not
+/// signed, and on the processors that do not sign.
+pub fn return_address(signed: Value) -> Asm {
+    let out = AsmOperand::Out { ty: ryvex_ir::Type::Ptr, place: AsmPlace::Fixed("x30".into()), early: false };
+    Asm {
+        template: "xpaclri".into(),
+        intel: false,
+        volatile: false,
+        memory: false,
+        anywhere: true,
+        operands: vec![out, AsmOperand::Tied { value: signed, to: 0 }],
+        clobbers: vec![],
+    }
+}
+
 /// The hint of a [`prefetch`] of x86, its address and its offset: a
 /// statement that a backend has an instruction for, whose address is then
 /// made in its operand.

@@ -1381,6 +1381,12 @@ pub fn pair_reaches(m: Mem, off: i32) -> bool {
 }
 
 pub const RET: u32 = 0xd65f_03c0;
+/// `bti c`, `bti j`, `paciasp`, `autiasp`: hints, that do nothing on the
+/// processors before those that have them.
+const BTI_C: u32 = 0xd503_245f;
+const BTI_J: u32 = 0xd503_249f;
+const PACIASP: u32 = 0xd503_233f;
+const AUTIASP: u32 = 0xd503_23bf;
 pub const NOP: u32 = 0xd503_201f;
 pub const BRK: u32 = 0xd420_0000;
 pub const SVC0: u32 = 0xd400_0001;
@@ -1429,6 +1435,8 @@ pub struct Asm {
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
     pub unwind: Unwind,
+    /// What the processor is to check of the jumps and of the returns.
+    pub protection: ryvex_codegen::branch_protection::Protection,
 }
 
 /// The DWARF number of a register: x0 to x30, sp, then v0 to v31 from 64.
@@ -1448,7 +1456,21 @@ impl Asm {
             tables: BTreeMap::new(),
             table_refs: vec![],
             unwind: Unwind::default(),
+            protection: ryvex_codegen::branch_protection::current(),
         }
+    }
+
+    /// `bti j`, where a jump by a register may come, when the processor is
+    /// to check them ([`ryvex_codegen::branch_protection`]).
+    pub fn landing(&mut self) {
+        if self.protection.branch {
+            self.w(BTI_J);
+        }
+    }
+
+    /// Whether the function signs the address it returns to.
+    fn signs(&self, frame: &Frame) -> bool {
+        self.protection.signs(frame.layout != Layout::Leaf)
     }
 
     /// NOPs up to a multiple of `align` bytes (a power of two, at least 4).
@@ -1617,6 +1639,13 @@ impl Asm {
     /// may move sp; a register is saved from the instruction after the one
     /// that writes it.
     pub fn prologue(&mut self, frame: &Frame) {
+        // The signature is one of the places a call by a register may go to.
+        if self.signs(frame) {
+            self.w(PACIASP);
+            self.unwind.cfi.push((self.code.len() as u32, Cfi::WindowSave));
+        } else if self.protection.branch {
+            self.w(BTI_C);
+        }
         let total = frame.total();
         let at_once = frame.at_once();
         let mut pairs = frame.saved_pairs();
@@ -1676,6 +1705,10 @@ impl Asm {
     pub fn epilogue(&mut self, frame: &Frame) {
         let (total, at_once) = (frame.total(), frame.at_once());
         if total == 0 {
+            if self.signs(frame) {
+                self.unwind.cfi.push((self.code.len() as u32, Cfi::Remember));
+                self.check_signature();
+            }
             return;
         }
         let mut pairs = frame.saved_pairs();
@@ -1735,7 +1768,20 @@ impl Asm {
         if frame.layout != Layout::Leaf && !matches!(frame.layout, Layout::Bottom(_) if !at_once) {
             self.unwind.cfi.extend([Cfi::Restored(FP), Cfi::Restored(LR)].map(|c| (at, c)));
         }
-        self.unwind.cfi.push((at + 4, Cfi::Restore));
+        if self.signs(frame) {
+            self.check_signature();
+        } else {
+            self.unwind.cfi.push((at + 4, Cfi::Restore));
+        }
+    }
+
+    /// Checks the address the function returns to and takes its signature
+    /// away, right before the `ret`, after which the rules of before are
+    /// back.
+    fn check_signature(&mut self) {
+        self.w(AUTIASP);
+        let at = self.code.len() as u32;
+        self.unwind.cfi.extend([(at, Cfi::WindowSave), (at + 4, Cfi::Restore)]);
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -1975,12 +2021,15 @@ impl Asm {
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::A64Call26, symbol: sym.clone(), addend: 0 });
                 self.w(0x9400_0000); // bl
                 self.call_site();
+                if ryvex_ir::RETURNS_TWICE.contains(&sym.as_str()) {
+                    self.landing();
+                }
             }
             Inst::CallReg { target, .. } => {
                 self.w(0xd63f_0000 | gpr(*target) << 5); // blr
                 self.call_site();
             }
-            Inst::Landing => {}
+            Inst::Landing => self.landing(),
             Inst::UnwindTo { block } => {
                 self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }
@@ -2054,7 +2103,8 @@ impl Asm {
                 self.w(0x9100_03e0); // mov x0, sp
                 self.w(0xf900_0820); // str x0, [x1, #16]
                 self.w(0x5280_0000); // mov w0, #0
-                self.w(0x1400_0002); // b, after the next
+                self.w(0x1400_0002 + u32::from(self.protection.branch)); // b, after the next
+                self.landing();
                 self.w(0x5280_0020); // mov w0, #1
             }
             Inst::LongJmp => {

@@ -1577,6 +1577,9 @@ pub struct Asm {
     /// [`Inst::At`], less the offset of the instruction: [`Asm::rm`] writes
     /// it in place of `[base + off]`.
     at: Option<Mem>,
+    /// The jumps by a register are checked
+    /// ([`ryvex_codegen::branch_protection::Protection::branch`]).
+    branches: bool,
 }
 
 /// A memory operand: `[base + index + disp]`, the displacement an offset,
@@ -1639,6 +1642,15 @@ impl Asm {
             calls: vec![],
             base: ESP,
             at: None,
+            branches: ryvex_codegen::branch_protection::current().branch,
+        }
+    }
+
+    /// `endbr32`, where a jump or a call by a register may come, when the
+    /// processor is to check them ([`ryvex_codegen::branch_protection`]).
+    fn landing(&mut self) {
+        if self.branches {
+            self.code.extend_from_slice(&[0xf3, 0x0f, 0x1e, 0xfb]);
         }
     }
 
@@ -2113,6 +2125,9 @@ impl Asm {
                 });
                 self.d(0);
                 self.calls.push(CallSite { start: at, end: at + 5, pad: None });
+                if ryvex_ir::RETURNS_TWICE.contains(&sym.as_str()) {
+                    self.landing();
+                }
                 self.after_call(*pop, *x87, frame);
             }
             Inst::CallReg { target, pop, x87, .. } => {
@@ -2122,7 +2137,8 @@ impl Asm {
                 self.after_call(*pop, *x87, frame);
             }
             Inst::GotAgain if frame.got => self.got_pointer(frame),
-            Inst::Landing | Inst::GotAgain => {}
+            Inst::Landing => self.landing(),
+            Inst::GotAgain => {}
             Inst::UnwindTo { block } => {
                 self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
@@ -2184,7 +2200,13 @@ impl Asm {
                     }
                 }
             }
-            Inst::TableJump { to } => self.rr(&[0xff], 4, n(*to)),
+            Inst::TableJump { to } => {
+                // `notrack`: the blocks of a table start with no `endbr32`.
+                if self.branches {
+                    self.b(0x3e);
+                }
+                self.rr(&[0xff], 4, n(*to))
+            }
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
                     self.jump_to(&[0xe9], *target)
@@ -2481,6 +2503,7 @@ impl Asm {
 
     /// The prologue: the registers to keep pushed, then the frame taken.
     pub fn prologue(&mut self, frame: &Frame) {
+        self.landing();
         if frame.realign {
             return self.realigned_prologue(frame);
         }
