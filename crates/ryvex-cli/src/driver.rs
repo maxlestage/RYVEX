@@ -246,6 +246,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    the program has __attribute__((target(\"+crc\"))) or follows
                    #pragma GCC target(\"+crc\"). Not there: the functions of BF16, FP16FML,
                    SM3, SM4 and SVE
+  -mabi=lp64d, ilp32d, aapcs, n64, elfv2...
+                   the convention of the target, which is the one RYVEX has: another
+                   is refused
   -march=, -mcpu=, -mfpu=, -mfloat-abi=
                    32-bit ARM: the version and the floats, as clang reads them after the
                    triple. clang reads arm-linux-gnueabi and arm-linux-androideabi as
@@ -924,6 +927,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     // -mfloat-abi= (the last of each), read for 32-bit ARM once the target
     // is known.
     let mut triple_name: Option<String> = None;
+    // -mabi=: checked once the target is known, whatever their order.
+    let mut mabi: Option<String> = None;
     let (mut mcpu, mut march, mut mfpu, mut float_abi): (
         Option<String>,
         Option<String>,
@@ -1145,6 +1150,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             }
             _ if a.starts_with("-mtune=") => {}
             _ if a.starts_with("-mcpu=") => mcpu = Some(a["-mcpu=".len()..].to_string()),
+            _ if a.starts_with("-mabi=") => mabi = Some(a["-mabi=".len()..].to_string()),
             _ if a.starts_with("-mfpu=") => mfpu = Some(a["-mfpu=".len()..].to_string()),
             _ if a.starts_with("-mfloat-abi=") => float_abi = Some(a["-mfloat-abi=".len()..].to_string()),
             "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
@@ -1289,6 +1295,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     line.opts.vectorize = vectorize.unwrap_or(!matches!(line.opt_goal, Goal::Size | Goal::AggressiveSize));
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     let target = line.opts.target();
+    if let Some(name) = mabi {
+        check_abi(target, &name)?;
+    }
     line.opts.file_assembly = crate::cc::machine(target).is_some();
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
@@ -1394,6 +1403,28 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> R
         }
     }
     Ok(cpu)
+}
+
+/// `-mabi=`, by the names of clang and of GCC: the convention RYVEX has for
+/// the target and no other, whose calls would not agree with its own.
+fn check_abi(target: Target, name: &str) -> Result<(), String> {
+    use ryvex_codegen::Abi;
+    let has: &[&str] = match target.arch {
+        Arch::Riscv64 | Arch::Loongarch64 => &["lp64d"],
+        Arch::Riscv32 => &["ilp32d"],
+        Arch::Aarch64 if target.os == Os::Macos => &["darwinpcs"],
+        Arch::Aarch64 => &["aapcs", "lp64"],
+        Arch::Armv7 => &["aapcs-linux"],
+        Arch::Mips64 | Arch::Mips64el => &["n64", "64"],
+        Arch::Ppc64 if target.abi == Abi::Elfv1 => &["elfv1"],
+        Arch::Ppc64 | Arch::Ppc64le => &["elfv2"],
+        _ => &[],
+    };
+    match has {
+        [] => Err(format!("-mabi={name}: {} has no other convention than its own", target.name())),
+        _ if has.contains(&name) => Ok(()),
+        _ => Err(format!("-mabi={name}: the convention of {} is {}", target.name(), has[0])),
+    }
 }
 
 /// `-mcpu=`, `-march=` and `-mfpu=` as given (the last of each).
@@ -1699,6 +1730,38 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `-mabi=` names the convention the target has, before `--target=` or
+    /// after it; another is refused, whose calls would not agree.
+    #[test]
+    fn the_convention_is_that_of_the_target() {
+        let of = |target: &str, abi: &str| {
+            let (target, abi) = (format!("--target={target}"), format!("-mabi={abi}"));
+            let one = parse(args(&["-c", "a.c", &target, &abi])).map(|_| ());
+            assert_eq!(parse(args(&["-c", "a.c", &abi, &target])).map(|_| ()), one);
+            one
+        };
+        for (target, abi) in [
+            ("riscv64-linux-gnu", "lp64d"),
+            ("riscv32-linux-gnu", "ilp32d"),
+            ("loongarch64-linux-gnu", "lp64d"),
+            ("aarch64-linux-gnu", "lp64"),
+            ("aarch64-linux-gnu", "aapcs"),
+            ("powerpc64le-linux-gnu", "elfv2"),
+            ("powerpc64-linux-gnu", "elfv1"),
+            ("mips64el-linux-gnuabi64", "64"),
+        ] {
+            assert_eq!(of(target, abi), Ok(()), "{target} {abi}");
+        }
+        for (target, abi, why) in [
+            ("riscv64-linux-gnu", "lp64", "-mabi=lp64: the convention of riscv64-linux is lp64d"),
+            ("riscv64-linux-gnu", "ilp32d", "-mabi=ilp32d: the convention of riscv64-linux is lp64d"),
+            ("aarch64-linux-gnu", "ilp32", "-mabi=ilp32: the convention of aarch64-linux is aapcs"),
+            ("x86_64-linux-gnu", "ms", "-mabi=ms: x86_64-linux has no other convention than its own"),
+        ] {
+            assert_eq!(of(target, abi), Err(why.to_string()), "{target} {abi}");
+        }
     }
 
     #[test]
