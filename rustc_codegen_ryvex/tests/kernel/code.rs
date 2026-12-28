@@ -1,5 +1,9 @@
 #![no_std]
-//! What tests/kernel.sh compiles for a target without a system.
+#![cfg_attr(not(host), feature(abi_x86_interrupt))]
+#![allow(unexpected_cfgs, non_upper_case_globals, static_mut_refs)]
+//! What tests/kernel.sh compiles for a target without a system, and the
+//! functions that crates/ryvex-cli/tests/asm/interrupt.c calls as the
+//! processor does.
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -32,4 +36,60 @@ pub extern "C" fn leaf(n: i64) -> i64 {
 pub extern "C" fn large(f: extern "C" fn(*mut u8)) {
     let mut t = [0u8; 20000];
     f(t.as_mut_ptr());
+}
+
+#[cfg(not(host))]
+mod interruptions {
+    use super::*;
+
+    /// What the processor pushes.
+    #[repr(C)]
+    pub struct Frame {
+        ip: u64,
+        cs: u64,
+        flags: u64,
+        sp: u64,
+        ss: u64,
+    }
+
+    #[unsafe(no_mangle)]
+    pub static mut seen: [u64; 4] = [0; 4];
+
+    static mut CALLS: u64 = 0;
+
+    unsafe extern "C" {
+        /// Changes the registers a function may change.
+        fn work(code: u64) -> i32;
+    }
+
+    extern "x86-interrupt" fn plain(mut frame: Frame) {
+        unsafe {
+            CALLS += 1;
+            seen[0] = frame.ip;
+            CALLS += work(0) as u64;
+            write_volatile(&mut frame.flags, frame.flags | 1);
+        }
+    }
+
+    extern "x86-interrupt" fn coded(frame: Frame, code: u64) {
+        unsafe {
+            seen[1] = frame.ip;
+            seen[2] = code;
+            CALLS += work(code) as u64;
+            seen[3] = CALLS + 1;
+        }
+    }
+
+    extern "x86-interrupt" fn nothing(_: Frame) {}
+
+    /// The functions as a table of the interruptions has them.
+    #[repr(C)]
+    pub struct Table(
+        extern "x86-interrupt" fn(Frame),
+        extern "x86-interrupt" fn(Frame, u64),
+        extern "x86-interrupt" fn(Frame),
+    );
+
+    #[unsafe(no_mangle)]
+    pub static table: Table = Table(plain, coded, nothing);
 }

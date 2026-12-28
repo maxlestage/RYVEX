@@ -1,8 +1,10 @@
 #!/bin/sh
 # The code for x86_64-unknown-none, whose programs run without a system: no
 # register of SSE, whose values are those of the program interrupted, and
-# nothing written below rsp, where an interruption writes. Then, for the
-# host, each page of a large frame touched before the next.
+# nothing written below rsp, where an interruption writes. The functions
+# `extern "x86-interrupt"` are called as the processor calls them, in a
+# program of the host. Then, for the host, each page of a large frame
+# touched before the next.
 #
 # Usage: tests/kernel.sh
 # As tests/run.sh, it takes the backend at RYVEX_BACKEND. Without the
@@ -40,8 +42,13 @@ for level in 0 1 2 3; do
     done
     grep -q '%[xyz]mm' "$work/none.s" && fail "-O$level: a register of SSE"
     grep -q -- '-0x[0-9a-f]*(%rsp)' "$work/none.s" && fail "-O$level: below rsp"
+    # (What it names of the library `core` is for the panics.)
+    cc -O1 -fno-pie -no-pie -Wl,--unresolved-symbols=ignore-all -DOUTSIDE "$root/../crates/ryvex-cli/tests/asm/interrupt.c" "$work/none.o" \
+        -o "$work/interrupt" && "$work/interrupt" >"$work/said" || fail "-O$level: an interruption: $(cat "$work/said")"
 done
-build 2 "$work/host.o" --target x86_64-unknown-linux-gnu || fail "the host"
+build 2 "$work/host.o" --target x86_64-unknown-linux-gnu 2>"$work/err" && fail "an interruption with SSE"
+grep -q "would change the registers of SSE" "$work/err" || fail "with SSE: $(cat "$work/err")"
+build 2 "$work/host.o" --target x86_64-unknown-linux-gnu --cfg host || fail "the host"
 objdump -d "$work/host.o" >"$work/host.s"
 [ "$(grep -A30 '<large>:' "$work/host.s" | grep -c 'test *%eax,(%rsp)')" = 4 ] || fail "the pages of a large frame"
 grep -A20 '<leaf>:' "$work/host.s" | grep -q -- '-0x[0-9a-f]*(%rsp)' || fail "the host leaves the red zone"

@@ -3034,6 +3034,38 @@ fn a_function_without_the_red_zone() {
     assert!(!zone("define void @f() #0 {\n  ret void\n}\nattributes #0 = { noredzone nounwind }\n"));
 }
 
+/// The functions that the processor calls: an entry that saves the registers
+/// and goes back, on the architectures that have one.
+#[test]
+fn functions_the_processor_calls() {
+    let frame = "ptr noundef byval([5 x i64]) align 8 %f";
+    let x86 = |params: &str, attributes: &str| {
+        format!("define hidden x86_intrcc void @f({params}) {attributes} {{\n  store i32 1, ptr %f\n  ret void\n}}\n")
+    };
+    let bare = "\"target-features\"=\"+x87,-sse,-sse2,+soft-float\"";
+    let made = |text: &str, arch| {
+        let target = ryvex_codegen::Target::new(arch, ryvex_codegen::Os::Linux);
+        ryvex_llvm::translate_for(&ryvex_llvm::parse(text).unwrap(), target)
+    };
+    let assembly = |text: &str, arch| made(text, arch).unwrap().assembly;
+    let plain = assembly(&x86(frame, bare), Arch::X86_64);
+    assert!(plain.contains(".hidden f\n") && plain.contains("call f.handler\n"), "{plain}");
+    assert!(plain.ends_with("\tiretq\n\t.cfi_endproc\n\t.size f, .-f\n\t.popsection\n"), "{plain}");
+    let coded = assembly(&x86(&format!("{frame}, i64 %code"), bare), Arch::X86_64);
+    assert!(coded.contains("movq 80(%rsp), %rsi\n\tleaq 88(%rsp), %rdi\n") && !plain.contains("%rsi\n\tleaq"));
+    assert!(error(&x86(frame, "")).to_string().contains("would change the registers of SSE"));
+    let said = error(&x86(&format!("{frame}, i32 %code"), bare)).to_string();
+    assert!(said.contains("other parameters"), "{said}");
+
+    let riscv = |mode: &str| format!("define void @f() \"interrupt\"=\"{mode}\" {{\n  ret void\n}}\n");
+    assert!(assembly(&riscv("machine"), Arch::Riscv64).contains("\tmret\n"));
+    assert!(assembly(&riscv("supervisor"), Arch::Riscv64).contains("\tsret\n"));
+    for (mode, arch) in [("user", Arch::Riscv64), ("machine", Arch::Loongarch64)] {
+        let said = made(&riscv(mode), arch).err().unwrap().to_string();
+        assert!(said.contains("not supported"), "{said}");
+    }
+}
+
 /// What the code of a function would need and RYVEX does not do is an error,
 /// not code without it; so is an architecture that is none of its targets,
 /// whatever the target asked.

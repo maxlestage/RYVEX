@@ -552,6 +552,8 @@ pub struct FuncDef {
     pub pack: Option<(Rc<str>, usize)>,
     /// `naked`: its statements are assembly alone, and all of its code.
     pub naked: bool,
+    /// `interrupt`: the processor calls it, and it goes back as `Kind` says.
+    pub interrupt: Option<ryvex_asm::interrupt::Kind>,
 }
 
 impl Stmt {

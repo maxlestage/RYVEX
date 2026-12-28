@@ -47,9 +47,11 @@ pub struct FunctionDebug {
 
 impl FunctionDebug {
     /// The name the source gives it: that of its symbol, but for the local
-    /// copy of an inline definition.
+    /// copy of an inline definition, and the function that the entry of one
+    /// that the processor calls calls.
     pub fn source_name(&self) -> &str {
-        self.name.strip_suffix(".inline").unwrap_or(&self.name)
+        let name = self.name.strip_suffix(ryvex_asm::interrupt::SUFFIX).unwrap_or(&self.name);
+        name.strip_suffix(".inline").unwrap_or(name)
     }
 }
 
@@ -155,7 +157,8 @@ pub(crate) fn of_unit(
             });
         }
         for g in &unit.globals {
-            if let Some(name) = static_local(g, &def.name) {
+            let symbol = def.name.strip_suffix(ryvex_asm::interrupt::SUFFIX).unwrap_or(&def.name);
+            if let Some(name) = static_local(g, symbol) {
                 let line = g.loc.line;
                 vars.push(VarDebug {
                     name,

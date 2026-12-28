@@ -75,7 +75,9 @@ encore pris en charge, ni `ryvex cc`.
 
 Pour les noyaux et les autres programmes sans système, sur x86-64 : `-mno-red-zone`, et `-mno-sse` ou
 `-mgeneral-regs-only` (une fonction qui calcule un flottant est alors une erreur), comme l'IR LLVM et la cible Rust
-`x86_64-unknown-none` les demandent, et `-mcmodel=kernel`. `-fstack-clash-protection`, toujours là en Rust,
+`x86_64-unknown-none` les demandent, et `-mcmodel=kernel`. Les fonctions que le processeur appelle (`__attribute__((interrupt))`, `extern
+"x86-interrupt"`, et celles de RISC-V) sauvent les registres et reviennent par `iretq`, `mret` ou `sret`.
+`-fstack-clash-protection`, toujours là en Rust,
 touche chaque page d'un grand cadre, pour qu'une pile qui déborde rencontre sa page de garde.
 `-ftrivial-auto-var-init=zero` met à zéro les variables du C.
 

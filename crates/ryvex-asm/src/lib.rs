@@ -18,6 +18,7 @@
 
 pub mod assign;
 pub mod constraints;
+pub mod interrupt;
 pub mod naked;
 pub mod statement;
 pub mod template;

@@ -10,7 +10,9 @@
 //! [`SysV`] (x86-64) and [`Registers`] (the others) cover what the
 //! conventions want beyond that.
 
-use rustc_abi::{BackendRepr, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, Scalar, Size};
+use rustc_abi::{
+    BackendRepr, CanonAbi, Float, HasDataLayout, Integer, InterruptKind, Primitive, Reg, RegKind, Scalar, Size, X86Call,
+};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
@@ -736,6 +738,21 @@ pub struct Signature {
     /// structure of several `f32` (see `Registers`); on x86-64, for values
     /// on the stack before the registers are all taken (see `SysV`).
     pub order: Vec<usize>,
+    /// x86-64: that of Windows, for `extern "win64"` and `extern "efiapi"`.
+    pub conv: ryvex_ir::Conv,
+}
+
+/// The convention of the IR for one of rustc, or why there is none. Both
+/// sides of the calls in the conventions of Rust are of this backend.
+fn convention(conv: CanonAbi) -> Result<ryvex_ir::Conv, String> {
+    match conv {
+        CanonAbi::X86(X86Call::Win64) => Ok(ryvex_ir::Conv::Win64),
+        CanonAbi::C | CanonAbi::Custom | CanonAbi::X86(X86Call::SysV64) | CanonAbi::Interrupt(_) => {
+            Ok(ryvex_ir::Conv::C)
+        }
+        _ if conv.is_rustic_abi() => Ok(ryvex_ir::Conv::C),
+        _ => Err(format!("the convention {conv}")),
+    }
 }
 
 impl Signature {
@@ -743,6 +760,18 @@ impl Signature {
         let arch = target_arch(tcx);
         let mut ret = arg_pass(&fn_abi.ret, arch, &tcx);
         let mut args: Vec<ArgPass> = fn_abi.args.iter().map(|a| arg_pass(a, arch, &tcx)).collect();
+        if fn_abi.conv == CanonAbi::Interrupt(InterruptKind::X86) {
+            // The address of what the processor pushed (see `driver`).
+            args[0] = ArgPass::Indirect;
+        }
+        let conv = convention(fn_abi.conv).unwrap_or_else(|what| {
+            ret = ArgPass::Unsupported(what);
+            ryvex_ir::Conv::C
+        });
+        let windows = conv == ryvex_ir::Conv::Win64;
+        if windows && fn_abi.c_variadic {
+            ret = ArgPass::Unsupported("variable arguments in the convention of Windows".into());
+        }
         let indirect = matches!(ret, ArgPass::Indirect);
         let mut order = vec![];
         // x86-64 asks nothing of the results.
@@ -759,7 +788,9 @@ impl Signature {
             }
         }
         let pieces: Vec<Vec<Piece>> = args.iter().zip(&fn_abi.args).map(|(p, a)| pieces(a, p)).collect();
-        if arch == Arch::X86_64 {
+        if windows {
+            // Each argument is one value, which its rank gives a register.
+        } else if arch == Arch::X86_64 {
             let mut regs = SysV { ints: indirect as u32, floats: 0, stack: 0, locs: vec![], early: None };
             for (pass, pieces) in args.iter_mut().zip(&pieces) {
                 regs.place(pass, pieces);
@@ -812,6 +843,7 @@ impl Signature {
             sret: indirect && arch != Arch::X86_64,
             returns_pointer,
             order,
+            conv,
         }
     }
 

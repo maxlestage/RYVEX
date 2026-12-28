@@ -1433,6 +1433,12 @@ impl Parser {
             return err(loc, "the function returns an incomplete type");
         }
         let ty = f.ret.clone();
+        if let Some(name) = symbol_of(&callee).filter(|s| self.symbols.interrupts.contains_key(*s)) {
+            return err(
+                loc,
+                format!("'{name}' is 'interrupt': the processor calls it, and it goes back to what it stopped"),
+            );
+        }
         Ok(mk(ExprKind::Call(bx(callee), f, conv), ty, loc))
     }
 
@@ -2436,5 +2442,14 @@ fn same(a: &Const, b: &Const) -> bool {
     match (a, b) {
         (Const::Float(x), Const::Float(y)) => x == y || x.is_nan() && y.is_nan(),
         _ => a == b,
+    }
+}
+
+/// The function that a call names, if it names one.
+fn symbol_of(callee: &Expr) -> Option<&Rc<str>> {
+    match &callee.kind {
+        ExprKind::Global(name) if callee.ty.is_func() => Some(name),
+        ExprKind::Decay(e) | ExprKind::Addr(e) => symbol_of(e),
+        _ => None,
     }
 }

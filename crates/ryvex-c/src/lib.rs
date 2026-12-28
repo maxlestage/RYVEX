@@ -1414,6 +1414,17 @@ fn lower_here(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
         naked += &marker(&map, f.loc);
         naked += &text;
     }
+    for f in &mut unit.functions {
+        let Some(kind) = f.interrupt.filter(|_| module.function(&f.name).is_some()) else { continue };
+        let machine = codegen::asm::machine(conv).expect("the attribute is refused without an assembler");
+        let hidden = unit.visibility.get(&f.name).is_some_and(|hidden| *hidden).then_some("hidden");
+        let text = ryvex_asm::interrupt::enter(machine, &mut module, &f.name, hidden, kind).map_err(|e| {
+            Diagnostics::single(Diagnostic::at(Severity::Error, format!("'{}': {e}", f.name), f.loc, &map))
+        })?;
+        naked += &marker(&map, f.loc);
+        naked += &text;
+        f.name = format!("{}{}", f.name, ryvex_asm::interrupt::SUFFIX).into();
+    }
     let mut frames: Vec<(String, Holds)> = (unit.functions.iter().zip(&lines))
         .filter(|(_, l)| l.holds != Holds::Nothing)
         .map(|(f, l)| (f.name.to_string(), l.holds))

@@ -446,6 +446,12 @@ fn result_address(ty: &Ty) -> llvm::Param {
     llvm::Param { name: None, ty: Ty::Ptr, attrs }
 }
 
+/// Whether the processor calls a function, with what it pushed: that of
+/// x86-64.
+fn interrupted(f: &llvm::Function) -> bool {
+    f.ret_attrs.unsupported.as_deref() == Some("x86_intrcc")
+}
+
 fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
     if let Some(a) = &f.ret_attrs.unsupported
@@ -457,6 +463,22 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
         let mut plain = f.clone();
         plain.ret_attrs.unsupported = None;
         return Ok(Sig { conv, ..signature(lay, &plain)? });
+    }
+    if interrupted(f) {
+        // The address of what the processor pushed, which the function reads
+        // and changes there, and the error code.
+        let mut plain = f.clone();
+        plain.ret_attrs.unsupported = None;
+        let known = f.ret == Ty::Void
+            && match &mut plain.params[..] {
+                [frame] => std::mem::take(&mut frame.attrs.byval).is_some(),
+                [frame, code] => std::mem::take(&mut frame.attrs.byval).is_some() && code.ty == Ty::Int(64),
+                _ => false,
+            };
+        if !known {
+            return err("functions `x86_intrcc` with other parameters than those of LLVM are not supported");
+        }
+        return signature(lay, &plain);
     }
     if let Some(a) = &f.ret_attrs.unsupported
         && !(keeps_more(a) && (f.is_declaration() || is_ours(f) || f.linkage == llvm::Linkage::AvailableExternally))
@@ -976,7 +998,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         Os::Macos => macho_structors(&mut out, structors),
     }
-    let naked = take_naked(m, &mut out, target)?;
+    let naked = take_naked(m, &mut out, target)? + &enter_interrupts(m, &mut out, target)?;
     let mut interface = Default::default();
     if wasm {
         crate::wasm::narrow_pointers(&mut out);
@@ -1038,16 +1060,51 @@ fn take_naked(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> R
         if f.linkage == llvm::Linkage::External {
             g.linkage = Linkage::Export;
         }
-        let visibility = match (f.hidden, f.protected) {
-            (true, _) => Some("hidden"),
-            (_, true) => Some("protected"),
-            _ => None,
-        };
+        let visibility = visibility_of(f);
         let machine = ryvex_asm::Machine::of(target.arch).expect("checked");
         text += &ryvex_asm::naked::take(machine, out, &name, visibility, end)
             .map_err(|e| Error::new(f.line, format!("@{}: {e}", f.name)))?;
     }
     Ok(text)
+}
+
+/// Makes the functions that the processor calls: gives the text of their
+/// entries.
+fn enter_interrupts(m: &llvm::Module, out: &mut ryvex_ir::Module, target: Target) -> Result<String, Error> {
+    use ryvex_asm::interrupt::Kind;
+    let mut text = String::new();
+    for f in m.functions.iter().filter(|f| !f.is_declaration()) {
+        let fault = |what: &str| Error::new(f.line, format!("@{}: {what}", f.name));
+        let kind = match f.string_attr(m, "interrupt") {
+            _ if interrupted(f) => Kind::X86 { code: f.params.len() == 2 },
+            None => continue,
+            Some("machine") => Kind::Machine,
+            Some("supervisor") => Kind::Supervisor,
+            Some(other) => return Err(fault(&format!("a function `\"interrupt\"=\"{other}\"` is not supported"))),
+        };
+        if !assembles(target) {
+            return Err(fault("a function that the processor calls is not supported on this target"));
+        }
+        let name = symbol(&f.name);
+        // One that nothing names, removed since.
+        let Some(g) = out.functions.iter_mut().find(|g| g.name == name) else { continue };
+        if f.linkage == llvm::Linkage::External {
+            g.linkage = Linkage::Export;
+        }
+        let machine = ryvex_asm::Machine::of(target.arch).expect("checked");
+        let visibility = visibility_of(f);
+        text += &ryvex_asm::interrupt::enter(machine, out, &name, visibility, kind).map_err(|e| fault(&e))?;
+    }
+    Ok(text)
+}
+
+/// What an object says of the symbol of a function.
+fn visibility_of(f: &llvm::Function) -> Option<&'static str> {
+    match (f.hidden, f.protected) {
+        (true, _) => Some("hidden"),
+        (_, true) => Some("protected"),
+        _ => None,
+    }
 }
 
 /// The definitions `weak_odr` (an explicit instantiation of a template, a

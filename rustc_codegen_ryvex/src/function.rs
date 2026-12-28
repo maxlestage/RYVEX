@@ -68,6 +68,7 @@ pub fn lower_instance<'tcx>(
     let mut func = Function::new(name.clone(), sig.params.clone(), sig.ret_type);
     func.extra_rets = sig.extra_rets.clone();
     func.sret = sig.sret;
+    func.conv = sig.conv;
     func.linkage = linkage;
     let cx_unwinds = cx.unwinds;
     let mut fx = FnCx {

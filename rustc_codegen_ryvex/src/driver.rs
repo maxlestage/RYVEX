@@ -9,13 +9,14 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use rustc_abi::{CanonAbi, InterruptKind};
 use rustc_attr_ir::Linkage as RustLinkage;
 use rustc_codegen_ssa::base::{allocator_kind_for_codegen, codegen_global_asm};
 use rustc_codegen_ssa::mir::naked_asm::codegen_naked_asm;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mono::{MonoItem, MonoItemData, MonoItemPartitions};
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::mono::{MonoItem, MonoItemData, MonoItemPartitions, Visibility};
+use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_session::output::OutputType;
 use ryvex_cache::incremental::Incremental;
 use ryvex_codegen::{Arch, Backend, Object};
@@ -81,9 +82,10 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
                     codegen_naked_asm(&mut cx, instance, data);
                     continue;
                 }
-                let f = lower_instance(&mut cx, instance, name, linkage);
+                let f = lower_instance(&mut cx, instance, name.clone(), linkage);
                 let f = check(&cx, f);
                 cx.module.functions.push(f);
+                enter_interrupt(&mut cx, instance, &name, data.visibility);
             }
             MonoItem::Static(def_id) => cx.define_static(def_id, linkage),
             MonoItem::GlobalAsm(item) if cx.machine().is_some() => codegen_global_asm(&mut cx, item),
@@ -139,6 +141,34 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     // `--emit=obj`: the object under the name asked for.
     rustc_codegen_ssa::back::write::produce_final_output_artifacts(tcx.sess, &modules, tcx.output_filenames(()));
     modules
+}
+
+/// A function that the processor calls (`extern "x86-interrupt"`, `extern
+/// "riscv-interrupt-m"`, `extern "riscv-interrupt-s"`): its entry.
+fn enter_interrupt<'tcx>(cx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, name: &str, visibility: Visibility) {
+    use ryvex_asm::interrupt::Kind;
+    let abi = cx.fn_abi_of_instance(instance, ty::List::empty());
+    let kind = match abi.conv {
+        CanonAbi::Interrupt(InterruptKind::X86) => Kind::X86 { code: abi.args.len() == 2 },
+        CanonAbi::Interrupt(InterruptKind::RiscvMachine) => Kind::Machine,
+        CanonAbi::Interrupt(InterruptKind::RiscvSupervisor) => Kind::Supervisor,
+        _ => return,
+    };
+    let visibility = match visibility {
+        Visibility::Default => None,
+        Visibility::Hidden => Some("hidden"),
+        Visibility::Protected => Some("protected"),
+    };
+    let entry = match cx.machine() {
+        Some(machine) => ryvex_asm::interrupt::enter(machine, &mut cx.module, name, visibility, kind),
+        None => Err("a function that the processor calls is not supported on this target".into()),
+    };
+    match entry {
+        Ok(text) => cx.assembly.push_str(&text),
+        Err(why) => {
+            cx.tcx.dcx().span_err(cx.tcx.def_span(instance.def_id()), format!("RYVEX: {why}"));
+        }
+    }
 }
 
 /// The linkage of an item (`#[linkage = "weak"]`, or the one the compiler

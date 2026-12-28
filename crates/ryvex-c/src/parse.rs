@@ -1991,6 +1991,24 @@ impl Parser {
                 self.expect(")")?;
             } else if self.missing_attribute(&name, t.loc)? {
                 self.skip_parens()?;
+            } else if name == "interrupt" && self.symbol_attrs.interrupt.is_some() {
+                self.pos += 1;
+                let loc = self.loc();
+                if !self.is(")") {
+                    let (mode, _) = self.string_literal()?;
+                    let supervisor = match &mode[..mode.len() - 1] {
+                        b"machine" if self.arch != Arch::X86_64 => false,
+                        b"supervisor" if self.arch != Arch::X86_64 => true,
+                        _ => {
+                            return err(
+                                loc,
+                                "the attribute 'interrupt' has another argument than \"machine\" and \"supervisor\", those of RISC-V",
+                            );
+                        }
+                    };
+                    self.symbol_attrs.interrupt = Some(symbols::Interrupt { supervisor });
+                }
+                self.expect(")")?;
             } else if name == "scalar_storage_order" {
                 self.pos += 1;
                 let loc = self.loc();
@@ -2147,6 +2165,13 @@ impl Parser {
             "regparm" | "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
             "pcs" => self.arch == Arch::Armv7,
+            // The compilers have it for these architectures.
+            "interrupt" | "interrupt_handler" => {
+                let has = matches!(self.arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32);
+                let known = has || matches!(self.arch, Arch::I686 | Arch::Armv7 | Arch::Mips64 | Arch::Mips64el);
+                known && !(has && self.dialect.file_assembly)
+            }
+            "no_caller_saved_registers" => matches!(self.arch, Arch::X86_64 | Arch::I686),
             _ => false,
         };
         if missing && self.fctx.is_some() {
@@ -2156,6 +2181,9 @@ impl Parser {
             self.missing.get_or_insert((name.into(), loc));
         }
         self.symbol_attrs.naked |= name == "naked" && !missing;
+        if matches!(name, "interrupt" | "interrupt_handler") && !missing && self.arch != Arch::Aarch64 {
+            self.symbol_attrs.interrupt = Some(symbols::Interrupt { supervisor: false });
+        }
         Ok(missing)
     }
 
@@ -3862,6 +3890,13 @@ impl Parser {
         if naked && !body.is_assembly() {
             return err(loc, format!("'{name}' is 'naked', and has something else than assembly in it"));
         }
+        let interrupt = match self.symbols.interrupts.get(&sym) {
+            Some(said) => Some(self.interrupt_kind(*said, &ty, &name, loc)?),
+            None => None,
+        };
+        if interrupt.is_some() && naked {
+            return err(loc, format!("'{name}' is 'naked' and 'interrupt'"));
+        }
         self.unit.functions.push(FuncDef {
             name: sym,
             ty,
@@ -3878,8 +3913,38 @@ impl Parser {
             packs: ctx.packs,
             pack: None,
             naked,
+            interrupt,
         });
         Ok(())
+    }
+
+    /// How the processor calls a function `interrupt` of type `ty`, which has
+    /// the parameters that the processor gives, and no result.
+    fn interrupt_kind(
+        &self,
+        said: symbols::Interrupt,
+        ty: &FuncType,
+        name: &str,
+        loc: Loc,
+    ) -> Result<ryvex_asm::interrupt::Kind> {
+        use ryvex_asm::interrupt::Kind;
+        let fault = |what: &str| err(loc, format!("'{name}' is 'interrupt': {what}"));
+        if !ty.ret.is_void() || ty.variadic {
+            return fault("it gives no result, and has no variable arguments");
+        }
+        if self.arch != Arch::X86_64 {
+            return match ty.params[..] {
+                [] if said.supervisor => Ok(Kind::Supervisor),
+                [] => Ok(Kind::Machine),
+                _ => fault("it has no parameter"),
+            };
+        }
+        let word = |t: &Type| t.is_integer() && self.types.size(t) == 8;
+        match &ty.params[..] {
+            [frame] if frame.is_pointer() => Ok(Kind::X86 { code: false }),
+            [frame, code] if frame.is_pointer() && word(code) => Ok(Kind::X86 { code: true }),
+            _ => fault("its parameters are a pointer, then an unsigned long for the exceptions with an error code"),
+        }
     }
 
     /// The labels of a function whose body is parsed, with the numbers of

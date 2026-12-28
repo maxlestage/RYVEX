@@ -91,6 +91,13 @@ fn naked_functions() {
     }
 }
 
+#[test]
+fn functions_the_processor_calls() {
+    for (m, target) in [(&HOST, "x86_64"), (&RISCV64, "riscv64")] {
+        program(m, target, "interrupt.c");
+    }
+}
+
 /// Without a C library nor a linker of the system: the program is linked by
 /// RYVEX, as the same one for 64 bits is here.
 #[test]
@@ -440,6 +447,14 @@ fn what_is_out_of_reach_is_refused() {
         ("__attribute__((naked)) int f(void) { asm(\"nop\"); return 1; }", "'f' is 'naked', and has something else"),
         ("__attribute__((naked)) int f(int a) { asm(\"mov %0, %%eax\" :: \"r\"(a)); }", "is not a constant"),
         ("__attribute__((naked)) void f(void) { asm(\"nop\"); }", "the attribute 'naked' is not supported"),
+        ("__attribute__((interrupt)) void f(void *p) {}", "'f': a function that the processor calls would change"),
+        ("__attribute__((interrupt)) int f(void *p) { return 0; }", "'f' is 'interrupt': it gives no result"),
+        ("__attribute__((interrupt)) void f(int x) {}", "its parameters are a pointer, then"),
+        (
+            "__attribute__((interrupt)) void f(void *p); void g(void) { f(0); }",
+            "'f' is 'interrupt': the processor calls",
+        ),
+        ("__attribute__((no_caller_saved_registers)) void f(void) {}", "'no_caller_saved_registers' is not supported"),
     ] {
         std::fs::write(dir.0.join("top.c"), text).unwrap();
         // Where there is no assembler that reads the text.

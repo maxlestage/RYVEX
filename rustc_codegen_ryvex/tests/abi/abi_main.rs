@@ -126,6 +126,8 @@ fn main() {
     );
     println!("c_halves_call {}", c_halves_call(halves, s));
     matrix();
+    #[cfg(target_arch = "x86_64")]
+    windows();
 }
 
 /// The functions of the matrix again, compiled with the program, for the
@@ -161,7 +163,14 @@ macro_rules! run_abi {
         use abi_lib::$md::$abi as m;
         use cb::$md::$abi as cb;
         type T = abi_lib::$md::T;
-        let n = concat!(stringify!($md), " ", stringify!($abi));
+        run_fns!(concat!(stringify!($md), " ", stringify!($abi)));
+    }};
+}
+
+/// Calls the functions of the modules `m` and `cb` of the scope.
+macro_rules! run_fns {
+    ($n:expr) => {
+        let n = $n;
         let s = fold(&n.bytes().map(u64::from).collect::<Vec<_>>());
         let (x, y) = (<T as Val>::mk(s), <T as Val>::mk(next(s)));
         println!("{n} one {:?}", m::one(x));
@@ -181,7 +190,31 @@ macro_rules! run_abi {
         );
         println!("{n} mixed {:?}", m::mixed(1, x, 2.5, y, 3, x, -4.5, y, -5));
         println!("{n} call {:?}", m::call(cb::at5, cb::spill, cb::mixed, s));
-    }};
+    };
 }
 
 abi_lib::for_each_type!(matrix_main);
+
+macro_rules! windows_main {
+    ($($md:ident: $t:ty),* $(,)?) => {
+        #[cfg(target_arch = "x86_64")]
+        pub mod windows {
+            $(
+                pub mod $md {
+                    pub type T = $t;
+                    abi_lib::matrix_fns!("win64");
+                }
+            )*
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        fn windows() {$({
+            use abi_lib::w::$md as m;
+            use windows::$md as cb;
+            type T = abi_lib::w::$md::T;
+            run_fns!(concat!(stringify!($md), " win64"));
+        })*}
+    };
+}
+
+abi_lib::for_each_windows_type!(windows_main);

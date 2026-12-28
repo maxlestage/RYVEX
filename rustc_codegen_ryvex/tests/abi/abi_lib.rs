@@ -671,6 +671,21 @@ macro_rules! for_each_type {
     };
 }
 
+/// Those whose convention on Windows is another one, or finds another place
+/// (`i128` comes back in xmm0 there: refused by RYVEX).
+#[macro_export]
+macro_rules! for_each_windows_type {
+    ($m:ident) => {
+        $m! {
+            b1: $crate::B1, b2: $crate::B2, h1: $crate::H1, b3: $crate::B3, b5: $crate::B5,
+            b7: $crate::B7, i2: $crate::I2, l1: $crate::L1, b9: $crate::B9, i3: $crate::I3,
+            l2: $crate::L2, l3: $crate::L3, q1: $crate::Q1, a16: $crate::A16, a32: $crate::A32,
+            f1: $crate::F1, f2: $crate::F2, f3: $crate::F3, d1: $crate::D1, d2: $crate::D2,
+            fi: $crate::Fi, dl: $crate::Dl, nest: $crate::Nest, fb: $crate::Fb, t_lq: (u64, u128),
+        }
+    };
+}
+
 /// The functions of the matrix for the type `T` in scope, with the calling
 /// convention `$abi`.
 #[macro_export]
@@ -827,3 +842,18 @@ macro_rules! matrix_lib {
 }
 
 for_each_type!(matrix_lib);
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! windows_lib {
+    ($($md:ident: $t:ty),* $(,)?) => {
+        pub mod w {$(
+            pub mod $md {
+                pub type T = $t;
+                crate::matrix_fns!("win64");
+            }
+        )*}
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+for_each_windows_type!(windows_lib);

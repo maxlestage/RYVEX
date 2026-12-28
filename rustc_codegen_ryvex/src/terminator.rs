@@ -327,6 +327,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let ret = csig.ret_type;
         let args = csig.ordered(args);
         let call = match callee {
+            callee if csig.conv != ryvex_ir::Conv::C => {
+                let callee = match callee {
+                    Callee::Symbol(s) => ryvex_ir::Callee::Symbol(s),
+                    Callee::Pointer(p) => ryvex_ir::Callee::Value(p),
+                };
+                self.push(Inst::CallAs(csig.conv, callee, args, csig.sret), ret)
+            }
             Callee::Symbol(s) => self.push(Inst::Call(s, args, csig.sret), ret),
             Callee::Pointer(p) => self.push(Inst::CallInd(p, args, csig.sret), ret),
         };

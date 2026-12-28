@@ -26,6 +26,10 @@ pub fn attribute(name: &str, target: Target) -> bool {
         "alias" => target.os != Os::Macos,
         "ifunc" => has_ifuncs(target),
         "naked" => target.os.elf() && ryvex_asm::Machine::of(target.arch).is_some(),
+        "interrupt" => {
+            let has = matches!(target.arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32);
+            has && target.os.elf()
+        }
         "target" => matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64),
         "ms_abi" | "sysv_abi" => target.arch == Arch::X86_64 && target.os != Os::Macos,
         _ => ATTRIBUTES.split_ascii_whitespace().any(|a| a == name),

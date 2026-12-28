@@ -40,6 +40,15 @@ pub(super) struct SymbolAttrs {
     used: bool,
     retain: bool,
     pub naked: bool,
+    /// `interrupt`, and the mode of its argument.
+    pub interrupt: Option<Interrupt>,
+}
+
+/// The processor calls the function: in the mode the argument of
+/// `interrupt` says, on RISC-V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Interrupt {
+    pub supervisor: bool,
 }
 
 impl SymbolAttrs {
@@ -54,6 +63,7 @@ impl SymbolAttrs {
             used: self.used || more.used,
             retain: self.retain || more.retain,
             naked: self.naked || more.naked,
+            interrupt: more.interrupt.or(self.interrupt),
         }
     }
 
@@ -103,6 +113,8 @@ pub(super) struct Symbols {
     pub assembled: bool,
     /// The functions declared `naked`.
     pub naked: HashSet<Rc<str>>,
+    /// Those declared `interrupt`.
+    pub interrupts: HashMap<Rc<str>, Interrupt>,
     /// The aliases, in the order of their declarations: the place of the
     /// attribute, whether the declaration is `static`.
     aliases: Vec<(Rc<str>, Rc<str>, Loc, bool)>,
@@ -269,6 +281,9 @@ impl Parser {
         }
         if attrs.naked {
             self.symbols.naked.insert(sym.clone());
+        }
+        if let Some(said) = attrs.interrupt {
+            self.symbols.interrupts.insert(sym.clone(), said);
         }
         if attrs.used || attrs.retain {
             *self.unit.used.entry(sym.clone()).or_default() |= attrs.retain;

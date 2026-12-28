@@ -54,14 +54,36 @@ pub fn take(
             module.used.push(Used { symbol, retain: false });
         }
     }
-    let once = f.linkage == Linkage::Once;
-    let section = match &f.section {
+    let entry = Entry { name, linkage: f.linkage, section: f.section, align: f.code_align };
+    Ok(define(machine, module, &entry, visibility, &code))
+}
+
+/// What a function written in assembly keeps of the one of the module.
+pub(crate) struct Entry<'a> {
+    pub name: &'a str,
+    pub linkage: Linkage,
+    pub section: Option<String>,
+    pub align: u32,
+}
+
+/// The text of a function whose instructions are `code`, with its other
+/// names, which are no longer those of a function of `module`.
+pub(crate) fn define(
+    machine: Machine,
+    module: &mut Module,
+    entry: &Entry,
+    visibility: Option<&str>,
+    code: &str,
+) -> String {
+    let &Entry { name, linkage, ref section, align } = entry;
+    let once = linkage == Linkage::Once;
+    let section = match section {
         Some(s) => quoted(s),
         None if once => quoted(&format!(".text.{name}")),
         None => ".text".into(),
     };
     let written = quoted(name);
-    let align = f.code_align.max(if machine.is_x86() { 16 } else { 4 });
+    let align = align.max(if machine.is_x86() { 16 } else { 4 });
     let mut out = format!("\t.pushsection {section},");
     out += &if once { format!("\"axG\",@progbits,{written},comdat\n") } else { "\"ax\",@progbits\n".into() };
     _ = writeln!(out, "\t.balign {align}");
@@ -74,8 +96,8 @@ pub fn take(
         }
         _ = writeln!(out, "\t.type {name}, @function");
     };
-    said(&mut out, name, f.linkage);
-    if let Some(v) = visibility.filter(|_| f.linkage != Linkage::Local) {
+    said(&mut out, name, linkage);
+    if let Some(v) = visibility.filter(|_| linkage != Linkage::Local) {
         _ = writeln!(out, "\t.{v} {written}");
     }
     let (others, rest) = std::mem::take(&mut module.aliases).into_iter().partition(|a| a.target == name);
@@ -90,12 +112,12 @@ pub fn take(
     }
     module.used.retain(|u| u.symbol != name && !others.iter().any(|a| a.name == u.symbol));
     out += "\t.popsection\n";
-    Ok(out)
+    out
 }
 
 /// A name as the assembly has it: between quotes where it is not a word, as
 /// the names Crystal gives.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '@') || !c.is_ascii();
     if name.starts_with(|c: char| !c.is_ascii_digit()) && name.chars().all(word) {
         return name.to_string();
