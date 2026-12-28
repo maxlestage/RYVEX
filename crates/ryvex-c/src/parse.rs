@@ -366,6 +366,9 @@ struct Attrs {
     /// `gnu_inline`: an `extern inline` definition is only there to be
     /// inlined, never an external definition.
     gnu_inline: bool,
+    /// `uninitialized`: a local left as it is by
+    /// `-ftrivial-auto-var-init=zero`.
+    uninitialized: bool,
     /// `visibility("hidden")` (or `"internal"`): `Some(true)`;
     /// `visibility("default")` (or `"protected"`): `Some(false)`.
     hidden: Option<bool>,
@@ -422,6 +425,7 @@ impl Attrs {
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
             atomic: None,
             gnu_inline: self.gnu_inline || more.gnu_inline,
+            uninitialized: self.uninitialized || more.uninitialized,
             hidden: more.hidden.or(self.hidden),
             init: more.init.or(self.init),
             quals: self.quals,
@@ -2040,6 +2044,8 @@ impl Parser {
             attrs.hint = Inline::Always;
         } else if name == "gnu_inline" {
             attrs.gnu_inline = true;
+        } else if name == "uninitialized" {
+            attrs.uninitialized = true;
         } else if name == "transparent_union" {
             attrs.transparent = Some(t.loc);
         } else if name == "unavailable" {
@@ -4185,6 +4191,11 @@ impl Parser {
                 } else if d.ty.is_vla() && self.has_initializer() {
                     return err(self.loc(), "an array of variable length can only be initialized with {}");
                 }
+                let made_zero = self.dialect.zero_locals
+                    && !attrs.uninitialized
+                    && !more.uninitialized
+                    && self.fctx().locals[id as usize].register.is_none();
+                let zero_vla = zero_vla || made_zero && d.ty.is_vla();
                 let init = if self.has_initializer() {
                     let (init, ty) = self.read_initializer(d.ty.clone())?;
                     self.check_extent(&init, &ty, loc)?;
@@ -4192,7 +4203,7 @@ impl Parser {
                     self.declare(name, Sym::Local(id, ty));
                     Some(init)
                 } else {
-                    None
+                    (made_zero && !d.ty.is_vla()).then_some(Init { items: vec![] })
                 };
                 let ty = &self.fctx().locals[id as usize].ty.clone();
                 if !self.types.is_complete(ty) {

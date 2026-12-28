@@ -16,7 +16,7 @@ const ATTRIBUTES: &str = "access aligned alloc_align alloc_size always_inline ar
      constructor deprecated destructor enable_if ext_vector_type fallthrough flatten format format_arg gnu_inline hot \
      leaf malloc may_alias mode no_instrument_function no_sanitize no_sanitize_address no_sanitize_thread \
      no_sanitize_undefined noinline nonnull nonstring noreturn nothrow overloadable packed pass_dynamic_object_size \
-     pass_object_size pure retain returns_nonnull section sentinel transparent_union unavailable unused used vector_size visibility \
+     pass_object_size pure retain returns_nonnull section sentinel transparent_union unavailable uninitialized unused used vector_size visibility \
      warn_unused_result weak weakref";
 
 /// Whether `__attribute__((name))` does on `target` what it asks for.

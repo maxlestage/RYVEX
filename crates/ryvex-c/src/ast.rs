@@ -149,8 +149,8 @@ pub enum ExprKind {
     /// `alloca(size)`, `__builtin_alloca` and
     /// `__builtin_alloca_with_align`: memory of the stack, of the size given
     /// (an `unsigned long`), aligned to the bytes given (16 at least), until
-    /// the function returns.
-    Alloca(Box<Expr>, u64),
+    /// the function returns. Made zero, or left as it is.
+    Alloca(Box<Expr>, u64, bool),
     /// A builtin function computed in place, its operands converted to the
     /// types it wants.
     Builtin(Builtin, Vec<Expr>),
@@ -298,7 +298,7 @@ impl ExprKind {
             Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Register(_) | Trap => 0,
             VaArgPack | VaArgPackLen => 0,
             Unary(_, a) | IncDec(_, _, a, _) | Member(a, _) | Deref(a) | Addr(a) | Cast(a) | Decay(a) => a.height,
-            VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, _) | Splat(a) | ConvertVector(a) => a.height,
+            VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, ..) | Splat(a) | ConvertVector(a) => a.height,
             Complex(a, b) | Binary(_, a, b) | PtrAdd(a, b, _) | PtrDiff(a, b, _) => of(&[a, b]),
             LogAnd(a, b) | LogOr(a, b) | Assign(a, b) | CompoundAssign(_, a, b, ..) => of(&[a, b]),
             Comma(a, b) | VaCopy(a, b) | Shuffle(a, b, _) => of(&[a, b]),

@@ -1381,7 +1381,7 @@ impl Parser {
     fn call(&mut self, callee: Expr, loc: Loc) -> Result<Expr> {
         // `alloca`, which the C library declares and does not define.
         if matches!(&callee.kind, ExprKind::Global(s) if &**s == "alloca") && callee.ty.is_func() {
-            return self.alloca(false, loc);
+            return self.alloca(false, true, loc);
         }
         let callee = self.rvalue(callee);
         let Some(f) = callee.ty.func().cloned() else {
@@ -2190,11 +2190,11 @@ impl Parser {
             | "__builtin_alloca_with_align"
             | "__builtin_alloca_with_align_uninitialized" => {
                 self.expect("(")?;
-                return self.alloca(name.contains("with_align"), loc);
+                return self.alloca(name.contains("with_align"), !name.ends_with("uninitialized"), loc);
             }
             "alloca" if self.is("(") => {
                 self.pos += 1;
-                return self.alloca(false, loc);
+                return self.alloca(false, true, loc);
             }
             "__ryvex_exit" => {
                 self.expect("(")?;
@@ -2238,8 +2238,9 @@ impl Parser {
 
 impl Parser {
     /// The arguments of `alloca` (after its `(`): the size, and with
-    /// `align`, the alignment in bits, a constant.
-    fn alloca(&mut self, align: bool, loc: Loc) -> Result<Expr> {
+    /// `align`, the alignment in bits, a constant. Its memory may be `made`
+    /// zero ([`crate::Options::zero_locals`]).
+    fn alloca(&mut self, align: bool, made: bool, loc: Loc) -> Result<Expr> {
         if self.fctx.is_none() {
             return err(loc, "alloca outside a function");
         }
@@ -2262,7 +2263,8 @@ impl Parser {
             }
         }
         self.expect(")")?;
-        Ok(mk(ExprKind::Alloca(bx(size), bytes), Type::ptr(Type::Void), loc))
+        let zeroed = made && self.dialect.zero_locals;
+        Ok(mk(ExprKind::Alloca(bx(size), bytes, zeroed), Type::ptr(Type::Void), loc))
     }
 
     /// The builtins computed in place, see [`Builtin`]; `None` for other

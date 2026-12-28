@@ -574,6 +574,12 @@ pub struct Options {
     /// Annex G of C asks for infinities and NaNs, nor care for the parts
     /// whose squares overflow.
     pub limited_range: bool,
+    /// Whether the automatic objects declared without an initializer, and
+    /// the memory of `alloca`, are made zero
+    /// (`-ftrivial-auto-var-init=zero`), but those with the attribute
+    /// `uninitialized` and that of `__builtin_alloca_uninitialized`. As with
+    /// clang and GCC, one that a jump goes past the declaration of is not.
+    pub zero_locals: bool,
     /// The position of the code (`-fPIC`, `-fPIE`), which the unit is told of
     /// by `__PIC__` and `__PIE__`: the code itself is made for that of the
     /// thread ([`ryvex_codegen::pic::current`]).
@@ -629,6 +635,8 @@ pub struct Dialect {
     pub common: bool,
     /// [`Options::limited_range`].
     pub limited_range: bool,
+    /// [`Options::zero_locals`].
+    pub zero_locals: bool,
     /// [`Options::exceptions`].
     pub exceptions: bool,
     /// [`Options::file_assembly`].
@@ -667,6 +675,7 @@ impl Options {
             no_restrict: c89,
             common: self.common,
             limited_range: self.limited_range,
+            zero_locals: self.zero_locals,
             exceptions: self.exceptions,
             file_assembly: self.file_assembly,
         }
@@ -791,6 +800,7 @@ impl Default for Options {
             gnuc_version: None,
             common: false,
             limited_range: false,
+            zero_locals: false,
             position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
             implicit_int: false,
@@ -1018,6 +1028,7 @@ impl Preprocessed {
             (d.no_restrict, b"no restrict\0"),
             (d.common, b"-fcommon\0"),
             (d.limited_range, b"-fcx-limited-range\0"),
+            (d.zero_locals, b"-ftrivial-auto-var-init=zero\0"),
             (d.exceptions, b"-fexceptions\0"),
             (d.file_assembly, b"asm of the file\0"),
         ] {
