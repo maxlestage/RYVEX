@@ -5255,3 +5255,42 @@ b9:
     let joined = f.block_ids().filter(|&b| matches!(f.block(b).term, Term::Switch(..))).nth(1).unwrap();
     assert_eq!(analysis::Cfg::new(f).live_preds(joined).len(), 1, "{m}");
 }
+
+/// The mask of the bytes below 0 of a vector copied through a slot: the copy
+/// is one access and the slot goes, and the mask reads the vector itself. The
+/// signs of the bytes of lanes of 16 bits are not those of the vector.
+#[test]
+fn the_mask_of_a_vector_reads_the_vector() {
+    let text = |lanes: &str| {
+        format!(
+            "export fn @f(i64) -> i32 {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 16, 16
+  v2:ptr = slot 16, 16
+  v3:i64 = iconst -8268899246231552238
+  v4:i64 = mul v0, v3
+  store v3, v1
+  store v4, v1+8
+  v5:i64 = iconst 16
+  v6:ptr = call @memcpy(v2, v1, v5)
+  v7:{lanes} = load v2
+  v8:{lanes} = vconst [{}]
+  v9:{lanes} = vicmp slt v7, v8
+  v10:{lanes} = vicmp slt v9, v8
+  v11:i32 = asm \"pmovmskb %1, %k0\" [out i32 r, in x v10]
+  ret v11
+}}
+",
+            vec!["0"; if lanes == "i8x16" { 16 } else { 8 }].join(", ")
+        )
+    };
+    let passes: [fn(&mut Function) -> bool; 5] = [memops::run, sroa::run, mem2reg::run, fold::run, dce::run];
+    for (lanes, compared) in [("i8x16", 0), ("i16x8", 1)] {
+        let (m, ..) = ran_as_before(&text(lanes), &passes, &[0, 1, 3, 0x1234_5678_9abc_def1, !0]);
+        let f = &m.functions[0];
+        assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 0, "{m}");
+        assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. })), 1, "{m}");
+        assert_eq!(count(f, |i| matches!(i, Inst::VIcmp(..))), compared, "{m}");
+    }
+}

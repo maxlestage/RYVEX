@@ -153,7 +153,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
             },
             OpVal::Mem(src, src_align) => {
-                if src != dest {
+                if src != dest && !self.copy_vector(op, dest, align) {
                     self.memcpy_aligned(dest, align, src, src_align, op.layout.size.bytes());
                 }
             }

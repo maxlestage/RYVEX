@@ -1,19 +1,276 @@
-//! SIMD intrinsics. RYVEX has no vector types: vectors live in memory and
-//! the `simd_*` intrinsics work one lane at a time, through the scalar
-//! operations. This is slow but exact, and enough for the SSE2, Advanced
-//! SIMD and LSX code the standard library's hash tables use.
+//! SIMD intrinsics. Vectors live in memory, as the other values that are not
+//! scalars, and are read and written whole where the processor has registers
+//! for them (x86-64 with SSE2, AArch64): the slots they are in then become
+//! values of the IR. The `simd_*` intrinsics it has instructions for work on
+//! these ([`FnCx::whole_simd`]): the comparisons and the masks that the
+//! standard library's hash tables are made of, additions, products, bits. The
+//! others work one lane at a time, through the scalar operations, as all do
+//! on the other targets: slow but exact.
 
-use rustc_abi::Align;
+use rustc_abi::{Align, BackendRepr};
 use rustc_middle::mir::{BinOp as MirBin, UnOp as MirUn};
 use rustc_middle::ty::layout::TyAndLayout;
-use ryvex_ir::{BinOp, ICond, Type, Value};
+use ryvex_codegen::Arch;
+use ryvex_codegen::cpu::{self, Features};
+use ryvex_ir::{Asm, BinOp, CastOp, FCond, ICond, Inst, Lane, Type, Value, vector};
 
 use crate::abi::{Repr, repr};
 use crate::function::FnCx;
 use crate::operand::{OpRef, OpVal};
 use crate::place::PlaceRef;
 
+/// The bytes of a vector register.
+const WHOLE: u64 = 16;
+
 impl<'a, 'tcx> FnCx<'a, 'tcx> {
+    /// The type of the IR of a vector of 8, 16 or 32 bytes, where the target
+    /// has registers for vectors: one of 8 bytes is the low half of one of 16.
+    pub fn vector_type(&mut self, layout: TyAndLayout<'tcx>) -> Option<Type> {
+        let registers = match self.cx.arch {
+            Arch::X86_64 => !cpu::current().has(Features::NO_SSE),
+            Arch::Aarch64 => true,
+            _ => false,
+        };
+        if !registers || !matches!(layout.backend_repr, BackendRepr::SimdVector { .. }) {
+            return None;
+        }
+        let BackendRepr::SimdVector { element, .. } = layout.backend_repr else { return None };
+        let lane = match crate::abi::scalar_type(element)? {
+            Type::I8 => Lane::I8,
+            Type::I16 => Lane::I16,
+            Type::I32 => Lane::I32,
+            Type::I64 | Type::Ptr => Lane::I64,
+            Type::F32 => Lane::F32,
+            Type::F64 => Lane::F64,
+            _ => return None,
+        };
+        match layout.size.bytes() {
+            8 | WHOLE => Some(Type::Vector(lane)),
+            32 => Some(Type::Wide(lane)),
+            _ => None,
+        }
+    }
+
+    /// The vector `op`, zeros above the 8 bytes of a short one.
+    fn whole(&mut self, op: OpRef<'tcx>, t: Type) -> Value {
+        let OpVal::Mem(p, align) = op.val else {
+            let p = self.spill(op);
+            return self.whole(OpRef::mem(p, op.layout), t);
+        };
+        if op.layout.size.bytes() >= WHOLE {
+            return self.load_aligned(t, p, 0, align);
+        }
+        let x = self.load_aligned(Type::I64, p, 0, align);
+        let pair = Type::Vector(Lane::I64);
+        let zeros = self.push(Inst::VConst([0; 32]), Some(pair));
+        let x = self.push(Inst::VInsert(zeros, x, 0), Some(pair));
+        self.recast(x, t)
+    }
+
+    fn set_whole(&mut self, x: Value, dest: PlaceRef<'tcx>) {
+        if dest.layout.size.bytes() >= WHOLE {
+            return self.store_aligned(x, dest.ptr, 0, dest.align);
+        }
+        let x = self.recast(x, Type::Vector(Lane::I64));
+        let x = self.push(Inst::VExtract(x, 0), Some(Type::I64));
+        self.store_aligned(x, dest.ptr, 0, dest.align);
+    }
+
+    /// The bytes of a vector as lanes of another type.
+    fn recast(&mut self, x: Value, t: Type) -> Value {
+        if self.ty(x) == t { x } else { self.cast(CastOp::Bitcast, x, t) }
+    }
+
+    /// Copies a value that is a vector whole, if it is one; false otherwise.
+    pub fn copy_vector(&mut self, op: OpRef<'tcx>, dest: Value, align: Align) -> bool {
+        let Some(t) = self.vector_type(op.layout).filter(|_| op.layout.size.bytes() >= WHOLE) else { return false };
+        let x = self.whole(op, t);
+        self.store_aligned(x, dest, 0, align);
+        true
+    }
+
+    /// Lowers a `simd_*` intrinsic to the instructions of vectors of the IR;
+    /// false if it is not one of those, or the target has no registers for
+    /// its vectors.
+    fn whole_simd(&mut self, name: &str, ops: &[OpRef<'tcx>], dest: PlaceRef<'tcx>) -> bool {
+        let first = ops[0].layout;
+        match name {
+            "simd_splat" => {
+                let Some(t) = self.vector_type(dest.layout) else { return false };
+                let lane = t.lane().expect("a vector").ty();
+                let x = self.imm(ops[0]);
+                let x = self.convert_scalar(x, lane);
+                let x = self.push(Inst::VSplat(x), Some(t));
+                self.set_whole(x, dest);
+                return true;
+            }
+            "simd_select" => {
+                let (Some(m), Some(t)) = (self.vector_type(first), self.vector_type(dest.layout)) else { return false };
+                let ints = |t: Type| t.with_lane(t.lane().expect("a vector").int());
+                if ints(m) != ints(t) {
+                    return false;
+                }
+                // Each lane of the mask is zeros or ones.
+                let [m, x, y] = [(0, m), (1, t), (2, t)].map(|(i, t)| {
+                    let x = self.whole(ops[i], t);
+                    self.recast(x, ints(t))
+                });
+                let vt = Some(ints(t));
+                let ones = std::array::from_fn(|i| if i < t.bytes() as usize { !0 } else { 0 });
+                let ones = self.push(Inst::VConst(ones), vt);
+                let not = self.push(Inst::VBin(BinOp::Xor, m, ones), vt);
+                let x = self.push(Inst::VBin(BinOp::And, m, x), vt);
+                let y = self.push(Inst::VBin(BinOp::And, not, y), vt);
+                let r = self.push(Inst::VBin(BinOp::Or, x, y), vt);
+                let r = self.recast(r, t);
+                self.set_whole(r, dest);
+                return true;
+            }
+            _ => {}
+        }
+        let Some(t) = self.vector_type(first) else { return false };
+        let lane = t.lane().expect("a vector");
+        let (n, elem) = self.lanes(first);
+        let float = lane.is_float();
+        let conditions = match name {
+            "simd_eq" => Some((ICond::Eq, ICond::Eq, FCond::Eq)),
+            "simd_ne" => Some((ICond::Ne, ICond::Ne, FCond::Ne)),
+            "simd_lt" => Some((ICond::Slt, ICond::Ult, FCond::Lt)),
+            "simd_le" => Some((ICond::Sle, ICond::Ule, FCond::Le)),
+            "simd_gt" => Some((ICond::Sgt, ICond::Ugt, FCond::Gt)),
+            "simd_ge" => Some((ICond::Sge, ICond::Uge, FCond::Ge)),
+            _ => None,
+        };
+        if let Some((signed, unsigned, of_floats)) = conditions {
+            // The lanes of the mask may have another width.
+            let to = Some(t.with_lane(lane.int()));
+            if self.vector_type(dest.layout) != to {
+                return false;
+            }
+            let (x, y) = (self.whole(ops[0], t), self.whole(ops[1], t));
+            let r = match (float, elem.ty.is_signed()) {
+                (true, _) => self.push(Inst::VFcmp(of_floats, x, y), to),
+                (_, true) => self.push(Inst::VIcmp(signed, x, y), to),
+                _ => self.push(Inst::VIcmp(unsigned, x, y), to),
+            };
+            self.set_whole(r, dest);
+            return true;
+        }
+        let op = match (name, float) {
+            ("simd_add", false) => Some(BinOp::Add),
+            ("simd_sub", false) => Some(BinOp::Sub),
+            // SSE2 has no product of bytes nor of 64 bits.
+            ("simd_mul", false) if matches!(lane, Lane::I16 | Lane::I32) => Some(BinOp::Mul),
+            ("simd_and", false) => Some(BinOp::And),
+            ("simd_or", false) => Some(BinOp::Or),
+            ("simd_xor", false) => Some(BinOp::Xor),
+            ("simd_add", true) => Some(BinOp::FAdd),
+            ("simd_sub", true) => Some(BinOp::FSub),
+            ("simd_mul", true) => Some(BinOp::FMul),
+            // No 0 by 0 above a short vector: nothing sees it.
+            ("simd_div", true) => Some(BinOp::FDiv),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let (x, y) = (self.whole(ops[0], t), self.whole(ops[1], t));
+            let r = self.push(Inst::VBin(op, x, y), Some(t));
+            self.set_whole(r, dest);
+            return true;
+        }
+        let constant = |fx: &mut Self, op: OpRef<'tcx>| {
+            let i = fx.imm(op);
+            match *fx.func.inst(i) {
+                Inst::Iconst(k) if k < n => Some(k as u8),
+                _ => None,
+            }
+        };
+        match name {
+            "simd_extract" | "simd_extract_dyn" => {
+                let Some(k) = constant(self, ops[1]) else { return false };
+                let x = self.whole(ops[0], t);
+                let r = self.push(Inst::VExtract(x, k), Some(lane.ty()));
+                self.store_to(OpRef { val: OpVal::Imm(r), layout: elem }, dest);
+            }
+            "simd_insert" | "simd_insert_dyn" => {
+                let Some(k) = constant(self, ops[1]) else { return false };
+                let x = self.whole(ops[0], t);
+                let e = self.imm(ops[2]);
+                let e = self.convert_scalar(e, lane.ty());
+                let r = self.push(Inst::VInsert(x, e, k), Some(t));
+                self.set_whole(r, dest);
+            }
+            "simd_bitmask" => {
+                let Repr::Scalar(to) = repr(dest.layout) else { return false };
+                let x = self.whole(ops[0], t);
+                let Some(mut r) = self.signs(x) else { return false };
+                // What is above the lanes is no part of them.
+                if n < u64::from(t.bytes() / lane.bytes()) {
+                    let kept = self.iconst(Type::I32, (1 << n) - 1);
+                    r = self.bin(BinOp::And, r, kept);
+                }
+                let r = self.int_resize(r, to, false);
+                self.store_aligned(r, dest.ptr, 0, dest.align);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The signs of the lanes of a vector as the bits of an
+    /// integer, the first lane in the lowest, zeros above.
+    fn signs(&mut self, x: Value) -> Option<Value> {
+        let t = self.ty(x);
+        let lane = t.lane()?.int();
+        let x = self.recast(x, t.with_lane(lane));
+        if t.is_wide() {
+            let half = Some(t.with_lane(lane).half());
+            let [lo, hi] = [0, 1].map(|k| self.push(Inst::VHalf(x, k), half));
+            let all = lane.count() as u64;
+            let lo = self.signs(lo)?;
+            let hi = self.signs(hi)?;
+            let by = self.iconst(Type::I32, all as i64);
+            let hi = self.bin(BinOp::Shl, hi, by);
+            return Some(self.bin(BinOp::Or, lo, hi));
+        }
+        if self.cx.arch == Arch::X86_64 {
+            let vex = cpu::current().has(Features::AVX);
+            let bytes = Type::Vector(Lane::I8);
+            let x = match lane {
+                Lane::I16 => self.push(Inst::Asm(Box::new(Asm::packed(self.ty(x), x, x, false, vex))), Some(bytes)),
+                _ => x,
+            };
+            let signs = Asm::signs(self.ty(x), x, vex);
+            let r = self.push(Inst::Asm(Box::new(signs)), Some(Type::I32));
+            if lane != Lane::I16 {
+                return Some(r);
+            }
+            // The lanes were packed twice.
+            let kept = self.iconst(Type::I32, 0xff);
+            return Some(self.bin(BinOp::And, r, kept));
+        }
+        // The bit of each lane at its place in its half, then those of a half
+        // put together by a product.
+        if lane != Lane::I8 {
+            return None;
+        }
+        let zeros = self.push(Inst::VConst([0; 32]), Some(t));
+        let negative = self.push(Inst::VIcmp(ICond::Slt, x, zeros), Some(t));
+        let bits = self.push(vector::constant(lane, (0..16).map(|i| 1 << (i % 8))), Some(t));
+        let kept = self.push(Inst::VBin(BinOp::And, negative, bits), Some(t));
+        let kept = self.recast(kept, Type::Vector(Lane::I64));
+        let [lo, hi] = [0, 1].map(|k| {
+            let half = self.push(Inst::VExtract(kept, k), Some(Type::I64));
+            let ones = self.iconst(Type::I64, 0x0101_0101_0101_0101);
+            let sum = self.bin(BinOp::Mul, half, ones);
+            let by = self.iconst(Type::I64, 56);
+            self.bin(BinOp::LShr, sum, by)
+        });
+        let by = self.iconst(Type::I64, 8);
+        let hi = self.bin(BinOp::Shl, hi, by);
+        let r = self.bin(BinOp::Or, lo, hi);
+        Some(self.int_resize(r, Type::I32, false))
+    }
+
     /// The number of lanes and the lane layout of a vector.
     fn lanes(&mut self, v: TyAndLayout<'tcx>) -> (u64, TyAndLayout<'tcx>) {
         let (n, elem) = v.ty.simd_size_and_type(self.tcx);
@@ -89,6 +346,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
 
     /// Lowers a `simd_*` intrinsic; false if it is not one RYVEX knows.
     pub fn codegen_simd(&mut self, name: &str, ops: &[OpRef<'tcx>], dest: PlaceRef<'tcx>) -> bool {
+        if self.whole_simd(name, ops, dest) {
+            return true;
+        }
         let binary = match name {
             "simd_add" => Some(MirBin::Add),
             "simd_sub" => Some(MirBin::Sub),

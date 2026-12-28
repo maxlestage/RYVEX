@@ -271,6 +271,10 @@ fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
     true
 }
 
+fn is_zeros(f: &Function, v: Value) -> bool {
+    matches!(f.inst(v), Inst::VConst(bytes) if bytes.iter().all(|&b| b == 0))
+}
+
 fn is_pow2(x: u64) -> Option<u64> {
     x.is_power_of_two().then(|| x.trailing_zeros() as u64)
 }
@@ -307,6 +311,22 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             _ => None,
         },
         Inst::Fma(op, a, b, c) if ty.is_vector() => simplify_vector_fma(f, op, [a, b, c], ty),
+        // The lanes below 0 of what is already zeros or ones.
+        Inst::VIcmp(ICond::Slt, a, zeros)
+            if is_zeros(f, zeros) && matches!(f.inst(a), Inst::VIcmp(..) | Inst::VFcmp(..)) && f.ty(a) == Some(ty) =>
+        {
+            Some(Simple::Value(a))
+        }
+        // The signs of `x < 0` are those of `x`.
+        Inst::Asm(mut asm) => {
+            let (lane, v) = asm.signs_of()?;
+            let Inst::VIcmp(ICond::Slt, x, zeros) = *f.inst(v) else { return None };
+            if !is_zeros(f, zeros) || f.ty(v)?.lane() != Some(lane) {
+                return None;
+            }
+            asm.args_mut().for_each(|a| *a = x);
+            Some(Simple::Inst(Inst::Asm(asm)))
+        }
         Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b, pool, uses),
         Inst::Select(c, a, b) if let Some(x) = negated(f, c) => Some(Simple::Inst(Inst::Select(x, b, a))),
         Inst::Select(c, a, b) => {

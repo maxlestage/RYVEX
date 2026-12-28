@@ -222,6 +222,23 @@ impl Asm {
         Asm::computation(format!("{}{word} %1, %k0", if vex { "v" } else { "" }), vec![out, from])
     }
 
+    /// The width of the lanes whose signs a statement of [`Asm::signs`]
+    /// gives, and the vector; `None` for another statement.
+    pub fn signs_of(&self) -> Option<(Lane, Value)> {
+        let lane = match self.template.strip_prefix('v').unwrap_or(&self.template) {
+            "pmovmskb %1, %k0" => Lane::I8,
+            "movmskps %1, %k0" => Lane::I32,
+            "movmskpd %1, %k0" => Lane::I64,
+            _ => return None,
+        };
+        match self.operands[..] {
+            [AsmOperand::Out { .. }, AsmOperand::In { value, .. }] if !self.intel && !self.has_effects() => {
+                Some((lane, value))
+            }
+            _ => None,
+        }
+    }
+
     /// The lanes of two vectors of 16 bytes of type `ty` in lanes of half
     /// the width, those of `a` first, each brought to the nearest number the
     /// width has: `packssdw` or `packsswb` of x86-64, or for lanes of 2

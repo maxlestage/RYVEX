@@ -4,7 +4,8 @@
 //! the loads and stores they do: a copy of one `u64` is one load and one store,
 //! not a call into the C library. The loads of a copy all come before its
 //! stores, so overlapping regions (`memmove`) are copied right. The pieces are
-//! the widest that fit (8, 4, 2, then 1 byte); the result of the call (its
+//! the widest that fit (8, 4, 2, then 1 byte), or the whole vector that one of
+//! the two is a slot of; the result of the call (its
 //! first argument) replaces the call. The loads and stores then go through
 //! [`crate::sroa`] and [`crate::mem2reg`] like any other. The addresses of
 //! the C library's functions may have any alignment: a piece whose address
@@ -17,6 +18,23 @@ use ryvex_ir::{Function, Inst, Type, Value};
 
 /// The largest copy or fill inlined, in bytes.
 pub const MAX_INLINE: u64 = 32;
+
+/// The type of the vector that a slot of `n` bytes at `a` is read or written
+/// as, if it is one of 16 or 32 bytes: a copy of it is one access, and the
+/// slot a value.
+fn whole_vector(f: &Function, a: Value, n: u64) -> Option<Type> {
+    if !matches!(n, 16 | 32) || !matches!(*f.inst(a), Inst::Slot { size, .. } if u64::from(size) == n) {
+        return None;
+    }
+    f.blocks.iter().flat_map(|b| &b.insts).find_map(|&v| {
+        let t = match *f.inst(v) {
+            Inst::Load(p, 0) if p == a => f.ty(v)?,
+            Inst::Store(x, p, 0) if p == a => f.ty(x)?,
+            _ => return None,
+        };
+        (t.is_vector() && u64::from(t.bytes()) == n).then_some(t)
+    })
+}
 
 /// The pieces of `n` bytes: (offset, type), widest first.
 fn pieces(n: u64) -> Vec<(i32, Type)> {
@@ -103,7 +121,9 @@ pub fn run(f: &mut Function) -> bool {
         let dst = match op {
             Op::Copy(dst, src, n) => {
                 let (from, to) = (known_align(f, src).max(said), known_align(f, dst).max(said));
-                let loaded: Vec<(i32, Value)> = pieces(n)
+                let whole = [src, dst].into_iter().find_map(|a| whole_vector(f, a, n));
+                let loaded: Vec<(i32, Value)> = whole
+                    .map_or_else(|| pieces(n), |t| vec![(0, t)])
                     .into_iter()
                     .map(|(off, t)| {
                         let x = f.add_inst(Inst::Load(src, off), Some(t));
