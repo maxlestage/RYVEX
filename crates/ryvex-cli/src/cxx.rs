@@ -337,7 +337,6 @@ fn refusal(a: &str) -> Option<&'static str> {
             "ryvex c++ does not write these files"
         }
         _ if starts(&["-mcmodel="]) => "the code of RYVEX is that of the small model",
-        "-mno-red-zone" => "RYVEX does not follow it",
         _ if starts(&["-Wa,", "-Xassembler", "-fno-integrated-as", "-no-integrated-as"]) => {
             "RYVEX writes the objects without an assembler"
         }
@@ -385,7 +384,7 @@ fn processor(a: &str) -> bool {
         "xsave",
         "crc32",
     ];
-    SETS.iter().any(|s| name.starts_with(s)) || matches!(name, "stackrealign" | "omit-leaf-frame-pointer")
+    SETS.iter().any(|s| name.starts_with(s)) || matches!(name, "stackrealign" | "omit-leaf-frame-pointer" | "red-zone")
 }
 
 /// The kinds of input by their extension, as clang++ reads them.
@@ -886,7 +885,6 @@ mod tests {
             "-mcmodel=large",
             "-Xclang x",
             "-funheard-of",
-            "-mno-red-zone",
             "-pg",
             "--coverage",
             "-Wa,-a",

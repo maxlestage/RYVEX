@@ -211,6 +211,53 @@ fn two_names_of_one_function() {
     refused(&dir, &twice.repeat(2), &["-c"], "redefinition of 'f'");
 }
 
+/// `-ftrivial-auto-var-init=zero`: what the functions before left on the
+/// stack is seen in no variable, but in those that say `uninitialized`.
+#[test]
+fn variables_made_zero() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("made-zero");
+    dir.write(
+        "a.c",
+        r#"
+#include <alloca.h>
+#include <stdio.h>
+#include <string.h>
+#define HIDE(p) __asm__ volatile("" : : "r"(p) : "memory")
+struct s { char c; long l[5]; double d; };
+__attribute__((noinline)) void dirty(void) { char t[4096]; memset(t, 0x5a, sizeof t); HIDE(t); }
+__attribute__((noinline)) int not_zero(const void *p, size_t n) {
+  int k = 0; for (size_t i = 0; i < n; i++) k += ((const char *)p)[i] != 0; return k;
+}
+__attribute__((noinline)) int fixed(void) {
+  int i; long double x; struct s s; char a[300]; volatile short v; void *p; _Complex float z;
+  HIDE(&i); HIDE(&s); HIDE(a); HIDE(&p); HIDE(&z);
+  for (int turn = 0; turn < 2; turn++) { long in; HIDE(&in); if (in) return 9; in = 7; HIDE(&in); }
+  return i + (x != 0) + not_zero(&s, sizeof s) + not_zero(a, sizeof a) + v + (p != 0) + not_zero(&z, sizeof z);
+}
+__attribute__((noinline)) int sized(int n) {
+  int a[n]; char *m = alloca(n * 3), *b = __builtin_alloca(n);
+  HIDE(a); HIDE(m); HIDE(b);
+  return not_zero(a, sizeof a) + not_zero(m, n * 3) + not_zero(b, n);
+}
+__attribute__((noinline)) int left(void) { __attribute__((uninitialized)) char a[300]; HIDE(a); return not_zero(a, 300); }
+int main(void) {
+  dirty(); int x = fixed(); dirty(); int y = sized(40); dirty(); int z = left();
+  printf("%d %d %d\n", x, y, z > 200);
+}
+"#,
+    );
+    for level in ["-O0", "-O1", "-O2"] {
+        build(&dir, "ryvex", &[level, "-ftrivial-auto-var-init=zero", "a.c", "-o", "a"]);
+        let ran = run(&dir, "a", &[]);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "0 0 1\n", "{level}");
+    }
+    build(&dir, "ryvex", &["-O0", "a.c", "-o", "a"]);
+    assert_ne!(String::from_utf8_lossy(&run(&dir, "a", &[]).stdout), "0 0 1\n", "without the option");
+}
+
 /// `ifunc`: objects of RYVEX and of GCC, each calling the other's, in
 /// executables of fixed address and of position, static ones, and through a
 /// shared library.

@@ -30,6 +30,9 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     // for the code of the crate, as `ryvex cc -march= -mfma` has them: the
     // backend reads them, and so do the keys of the code kept.
     let _cpu = ryvex_codegen::cpu::scoped(crate::x86_features(tcx.sess));
+    // `-C no-redzone`, and the targets without a system.
+    let options = &tcx.sess.opts.cg;
+    let _zone = ryvex_codegen::red_zone::scoped(!options.no_redzone.unwrap_or(tcx.sess.target.disable_redzone));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
 

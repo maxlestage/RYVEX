@@ -1007,6 +1007,8 @@ fn build_by_ryvex(
     // The frame pointer of x86-64 and RISC-V: as the options say, else as LLVM IR
     // asks ("frame-pointer"="all").
     let mut frame_pointer = frame_option.unwrap_or(false);
+    // The bytes below rsp, unless LLVM IR says a function leaves them.
+    let mut red_zone = true;
     // The assembly LLVM IR has out of its functions, as an object: its
     // mistakes are told before anything is compiled.
     let mut part = None;
@@ -1045,6 +1047,7 @@ fn build_by_ryvex(
         if frame_option.is_none() {
             frame_pointer = imported.frame_pointer;
         }
+        red_zone = imported.red_zone;
         imported.module
     } else {
         read_for(file, target)?
@@ -1070,6 +1073,7 @@ fn build_by_ryvex(
         ..ryvex_codegen::pic::Position::new(model, hidden)
     };
     let _position = crate::cc::Positioned::new(crate::cc::for_the_system(position, target));
+    let _zone = ryvex_codegen::red_zone::scoped(red_zone);
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && crate::driver::frame_pointer_kept(arch));
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).

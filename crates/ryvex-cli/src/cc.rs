@@ -368,6 +368,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let _realign = ryvex_codegen::realign::scoped(line.stack_realign);
     // rbp as the frame pointer of x86-64 (-fno-omit-frame-pointer, -O0).
     let _frame = ryvex_codegen::frame_pointer::scoped(line.keeps_frame_pointer());
+    let _zone = ryvex_codegen::red_zone::scoped(line.red_zone);
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
     // What the build optimizes for, in the build attributes of ARMv7: on

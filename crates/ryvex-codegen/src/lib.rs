@@ -63,6 +63,7 @@ pub mod pic;
 pub mod prepare;
 pub mod quad;
 pub mod realign;
+pub mod red_zone;
 pub mod regalloc;
 pub mod reread;
 pub mod results;

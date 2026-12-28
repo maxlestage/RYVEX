@@ -134,6 +134,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (alloca, arrays of variable length); no effect on the other targets;
                    -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer: accepted, it
                    is kept or not in the functions that call nothing as in the others
+  -mno-red-zone    x86-64: the code never writes below rsp, as a kernel needs, whose
+                   interruptions use the same stack
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
                    default for Android, macOS and FreeBSD, as with clang): on x86-64
                    from -O1 on, sqrt and sqrtf are the instruction (sqrtsd, vsqrtsd)
@@ -163,6 +165,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    static objects, until a pragma says otherwise, as with clang;
                    -fno-rounding-math (the default), -ffast-math: it folds them,
                    rounded to nearest
+  -ftrivial-auto-var-init=zero   the variables of the functions declared without an
+                   initializer, and the memory of alloca, are made zero, but those with the
+                   attribute uninitialized; =uninitialized (the default): left as they are
   -fcx-limited-range, -ffast-math   the products and the quotients of _Complex
                    numbers are the plain formulas; -fno-cx-limited-range (the
                    default): those of Annex G of C, by the functions of libgcc or
@@ -432,6 +437,9 @@ pub struct Line {
     /// x86-64, s0 on RISC-V ([`ryvex_codegen::frame_pointer`]), or not; as
     /// clang without either (see [`Line::keeps_frame_pointer`]).
     pub frame_pointer: Option<bool>,
+    /// Whether the code of x86-64 may use the bytes below rsp
+    /// ([`ryvex_codegen::red_zone`]): not with `-mno-red-zone`.
+    pub red_zone: bool,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -861,6 +869,16 @@ const NO_EFFECT_F: &[&str] = &[
     "no-strict-volatile-bitfields",
     "visibility-inlines-hidden",
     "no-sanitize-recover",
+    "no-signaling-nans",
+    "canon-prefix-map",
+    "eliminate-unused-debug-types",
+    "no-eliminate-unused-debug-types",
+    "use-linker-plugin",
+    "no-use-linker-plugin",
+    "var-tracking",
+    "no-var-tracking",
+    "var-tracking-assignments",
+    "no-var-tracking-assignments",
     "no-sanitize",
 ];
 
@@ -890,6 +908,7 @@ const PASSES_OF_GCC: &[&str] = &[
     "defer-pop",
     "delete-dead-exceptions",
     "devirtualize",
+    "devirtualize-at-ltrans",
     "devirtualize-speculatively",
     "early-inlining",
     "expensive-optimizations",
@@ -906,6 +925,7 @@ const PASSES_OF_GCC: &[&str] = &[
     "if-conversion2",
     "indirect-inlining",
     "inline-functions-called-once",
+    "inline-limit",
     "inline-small-functions",
     "ivopts",
     "live-range-shrinkage",
@@ -1024,6 +1044,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         cpu: Features::BASELINE,
         stack_realign: false,
         frame_pointer: None,
+        red_zone: true,
         thumb: false,
         arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
@@ -1118,7 +1139,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fPIC" | "-fpic" => line.model = Model::Pic,
             "-fPIE" | "-fpie" => line.model = Model::Pie,
             "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" => line.model = Model::Static,
-            "-Xlinker" | "-u" | "-T" | "-e" => {
+            // How much the optimizer of GCC does: `--param max-unroll=4`.
+            "--param" => _ = value(&mut args, "--param", "")?,
+            _ if a.starts_with("--param=") => {}
+            _ if a.starts_with("-fuse-ld=") => line.inputs.push(Input::Link(a)),
+            "-Xlinker" | "-u" | "-T" | "-e" | "-z" => {
                 let v = value(&mut args, &a, "")?;
                 line.inputs.push(Input::Link(a));
                 line.inputs.push(Input::Link(v));
@@ -1277,6 +1302,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-mfpu=") => mfpu = Some(a["-mfpu=".len()..].to_string()),
             _ if a.starts_with("-mfloat-abi=") => float_abi = Some(a["-mfloat-abi=".len()..].to_string()),
             "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
+            "-mno-red-zone" | "-mred-zone" if o.arch == Arch::X86_64 => line.red_zone = a == "-mred-zone",
             "-fomit-frame-pointer" => line.frame_pointer = Some(false),
             // The frame pointer kept is that of every function, those that
             // call nothing too.
@@ -1353,6 +1379,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             }
             "-frounding-math" => o.rounding_math = true,
             "-fno-rounding-math" => o.rounding_math = false,
+            "-ftrivial-auto-var-init=zero" => o.zero_locals = true,
+            "-ftrivial-auto-var-init=uninitialized" => o.zero_locals = false,
+            _ if a.starts_with("-ftrivial-auto-var-init=") => {
+                return Err(format!("{a}: RYVEX makes the variables zero, or leaves them uninitialized"));
+            }
             "-fcx-limited-range" => o.limited_range = true,
             "-fno-cx-limited-range" => o.limited_range = false,
             "-fbuiltin" => o.builtins = true,
@@ -2006,11 +2037,14 @@ mod tests {
         assert!(parse(args(&build.split_whitespace().collect::<Vec<_>>())).unwrap().keeps_frame_pointer());
         let l = parse(args(&["-fschedule-insns2", "-fno-trapping-math", "-Wdisabled-optimization", "-mpc64", "a.o"]));
         assert_eq!(l.unwrap().link_args().collect::<Vec<_>>(), ["-mpc64", "a.o"]);
+        let line = "-z now -c --param ssp-buffer-size=4 --param=max-unroll-times=2 -fdevirtualize-at-ltrans a.c";
+        let l = parse(args(&line.split(' ').collect::<Vec<_>>())).unwrap();
+        assert_eq!(l.link_args().collect::<Vec<_>>(), ["-z", "now"]);
         for pass in ["-fno-gcse", "-fno-tree-pre", "-fipa-pta", "-falign-loops=32", "-fsched-pressure", "-fweb"] {
             assert!(parse(args(&["-c", pass, "a.c"])).is_ok(), "{pass}");
         }
         // Those that change what the program does, or what is written.
-        for not in ["-fzero-call-used-regs=all", "-ftrivial-auto-var-init=zero", "-mno-red-zone", "-fstack-usage"] {
+        for not in ["-fzero-call-used-regs=all", "-ftrivial-auto-var-init=pattern", "-fstack-usage"] {
             assert!(parse(args(&["-c", not, "a.c"])).unwrap_err().contains(not), "{not}");
         }
         assert!(parse(args(&["-c", "--target=aarch64", "-mbranch-protection=standard", "a.c"])).is_ok());

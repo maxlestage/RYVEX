@@ -278,7 +278,8 @@ fn compile_function_unwind(
     // The convention of Windows keeps nothing below rsp, where the XMM
     // registers saved would be too.
     let leaf = leaf && !saved.iter().any(|&r| r >= XMM0);
-    let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, !windows);
+    let adjust =
+        without_pointer(size, pushed, (off < top).then_some(off), leaf, !windows && ryvex_codegen::red_zone::allowed());
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
     let frame =
         Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust, fixed: None };
@@ -370,7 +371,7 @@ fn compile_function_unwind(
 /// down to `lowest` (from where rbp would be: the lowest of its slots and
 /// spills, `None` without any), not a multiple of 16; on Linux
 /// (`red_zone`), none for 128 bytes or less, which System V keeps for it
-/// below rsp, as clang leaves them there.
+/// below rsp, as clang leaves them there ([`ryvex_codegen::red_zone`]).
 fn without_pointer(size: u32, pushed: u32, lowest: Option<i32>, leaf: bool, red_zone: bool) -> u32 {
     if !leaf {
         return size + 8 - 8 * pushed;
@@ -885,6 +886,12 @@ b0:
         assert!((code[store + 4] as i8) < 0, "{code:x?}");
         assert!(!code.contains(&0x8d), "{code:x?}");
         assert_eq!(code.last(), Some(&0xc3));
+        // Without the red zone, `sub rsp, 72` first.
+        let (compiled, u) = ryvex_codegen::red_zone::with(false, || {
+            compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap()
+        });
+        assert_eq!(compiled.code[..4], [0x48, 0x83, 0xec, 0x48], "{:x?}", compiled.code);
+        assert!(!u.cfi.is_empty());
     }
 
     /// The head of a loop, which its last block jumps back to, starts at a

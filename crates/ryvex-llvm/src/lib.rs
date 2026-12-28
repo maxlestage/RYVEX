@@ -280,6 +280,8 @@ pub struct Imported {
     /// Whether a function the module defines asks for a frame pointer
     /// ([`frame_pointer`]).
     pub frame_pointer: bool,
+    /// Whether the code may use the bytes below rsp ([`red_zone`]).
+    pub red_zone: bool,
     /// The assembly of the module (`module asm`: `global_asm!` and the naked
     /// functions of Rust, the `asm("...")` that C has out of its functions)
     /// and the functions `naked`, whose body is assembly alone,
@@ -353,6 +355,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         protected: protected(module),
         model: model(module),
         frame_pointer: frame_pointer(module),
+        red_zone: red_zone(module),
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
         debug: t.debug,
     })
@@ -440,6 +443,13 @@ pub fn frame_pointer(module: &llvm::Module) -> bool {
         .functions
         .iter()
         .any(|f| !f.is_declaration() && matches!(f.string_attr(module, "frame-pointer"), Some("all" | "non-leaf")))
+}
+
+/// Whether the functions the module defines may use the red zone of x86-64:
+/// one with the attribute `noredzone` (`-mno-red-zone`, the kernels in Rust)
+/// takes it from all ([`ryvex_codegen::red_zone`]).
+pub fn red_zone(module: &llvm::Module) -> bool {
+    !module.functions.iter().any(|f| !f.is_declaration() && f.has_attr(module, "noredzone"))
 }
 
 /// The extensions of x86-64 that the code of every function the module

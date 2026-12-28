@@ -3017,6 +3017,15 @@ fn naked_functions_are_text() {
     assert!(said.contains("not assembly alone"), "{said}");
 }
 
+/// `noredzone` of one function, as the kernels in Rust have it, is for the
+/// module.
+#[test]
+fn a_function_without_the_red_zone() {
+    let zone = |text: &str| ryvex_llvm::red_zone(&ryvex_llvm::parse(text).unwrap());
+    assert!(zone("define void @f() {\n  ret void\n}\ndeclare void @g() noredzone\n"));
+    assert!(!zone("define void @f() #0 {\n  ret void\n}\nattributes #0 = { noredzone nounwind }\n"));
+}
+
 /// What the code of a function would need and RYVEX does not do is an error,
 /// not code without it; so is an architecture that is none of its targets,
 /// whatever the target asked.

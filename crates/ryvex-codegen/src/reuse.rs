@@ -221,7 +221,10 @@ impl<'m> Reuse<'m> {
         // left out.
         let frame = crate::frame_pointer::key();
         let frame: &[&[u8]] = if frame.is_empty() { &[] } else { &[b"frame-pointer", &frame] };
-        let parts = [parts, position, cpu, realign, thumb, arm, frame].concat();
+        // The bytes below rsp left alone: nothing when they are used.
+        let zone = crate::red_zone::key();
+        let zone: &[&[u8]] = if zone.is_empty() { &[] } else { &[b"red-zone", &zone] };
+        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {
