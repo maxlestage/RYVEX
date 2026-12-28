@@ -78,7 +78,7 @@ pub fn supported(target: Target) -> bool {
 }
 
 /// The shape of the numbers of the debugging information of a target.
-fn format(target: Target) -> ryvex_debug::dwarf::Format {
+pub(crate) fn format(target: Target) -> ryvex_debug::dwarf::Format {
     ryvex_debug::dwarf::Format {
         address_size: (target.arch.pointer_bits() / 8) as u8,
         big_endian: target.arch.byte_order() == ryvex_ir::ByteOrder::Big,
@@ -88,7 +88,19 @@ fn format(target: Target) -> ryvex_debug::dwarf::Format {
 /// The object of a unit compiled for `target`, with its debugging
 /// information. `optimized`: the module went through the optimizer.
 pub fn object(c: &ryvex_c::Compiled, info: &UnitDebug, target: Target, optimized: bool) -> Result<Vec<u8>, String> {
-    let module = &c.module;
+    object_with(&c.module, target, |obj, maps| {
+        unit(info, &c.module, obj, maps, target, optimized).write(format(target))
+    })
+}
+
+/// The object of a module compiled for `target`, with the sections `write`
+/// makes from its code and the map of each of its functions, in the numbers
+/// of the values of the module.
+pub(crate) fn object_with(
+    module: &ryvex_ir::Module,
+    target: Target,
+    write: impl FnOnce(&ryvex_codegen::Object, &[FunctionMap]) -> Vec<dw::Section>,
+) -> Result<Vec<u8>, String> {
     // The backend compiles the module without the marks for the debugger:
     // the code is that of the module without `-g`. The values of its map
     // are given back their numbers in the module.
@@ -112,14 +124,30 @@ pub fn object(c: &ryvex_c::Compiled, info: &UnitDebug, target: Target, optimized
         })
         .collect();
     let mut obj = obj.map_err(|e| e.0)?;
-    let unit = unit(info, module, &obj, &maps, target, optimized);
-    let format = format(target);
-    let mut sections = unit.write(format);
+    let mut sections = write(&obj, &maps);
     if matches!(target.arch, Arch::Riscv32 | Arch::Armv7) {
-        sections.extend(frames(&obj, &maps, format)?);
+        sections.extend(frames(&obj, &maps, format(target))?);
     }
     obj.data.extend(dw::data(&sections));
     ryvex_codegen::write_object(&obj).map_err(|e| e.0)
+}
+
+/// The code of a unit: the functions of its one section, one after the
+/// other, each aligned; or each function, when one is in another section
+/// (its own, or that of what the linker keeps).
+pub(crate) fn pieces(obj: &ryvex_codegen::Object) -> Vec<(String, u64)> {
+    let apart = |f: &CompiledFunction| {
+        f.linkage == ryvex_ir::Linkage::Once || obj.section_of(&f.name).is_some() || obj.retains(&f.name)
+    };
+    if obj.functions.iter().any(apart) {
+        obj.functions.iter().map(|f| (f.name.clone(), f.code.len() as u64)).collect()
+    } else {
+        let mut end = 0u64;
+        for f in &obj.functions {
+            end = end.next_multiple_of(f.align.max(1) as u64) + f.code.len() as u64;
+        }
+        obj.functions.first().map(|f| (f.name.clone(), end)).into_iter().collect()
+    }
 }
 
 /// The map of a function compiled without its marks for the debugger, in
@@ -142,7 +170,7 @@ fn renumbered(mut m: FunctionMap, old: Option<&Vec<ryvex_ir::Value>>) -> Functio
 /// The expression of the place of a slot of the frame: its register plus
 /// its offset, rounded down to its alignment for a slot aligned beyond what
 /// the frame guarantees, as the code computes its address.
-fn in_slot(slot: &srcmap::Slot) -> Vec<u8> {
+pub(crate) fn in_slot(slot: &srcmap::Slot) -> Vec<u8> {
     ryvex_debug::dwarf::in_memory_rounded(slot.reg, slot.offset, slot.round)
 }
 
@@ -295,19 +323,6 @@ fn unit(
             origin: None,
         })
         .collect();
-    // The code of the unit: the functions of its one section, one after the
-    // other, each aligned; or each function, when one is in another section
-    // (its own, or that of what the linker keeps).
-    let apart = |f: &CompiledFunction| obj.section_of(&f.name).is_some() || obj.retains(&f.name);
-    let code = if obj.functions.iter().any(apart) {
-        obj.functions.iter().map(|f| (f.name.clone(), f.code.len() as u64)).collect()
-    } else {
-        let mut end = 0u64;
-        for f in &obj.functions {
-            end = end.next_multiple_of(f.align.max(1) as u64) + f.code.len() as u64;
-        }
-        obj.functions.first().map(|f| (f.name.clone(), end)).into_iter().collect()
-    };
     dw::Unit {
         files: info.files.iter().map(|(name, _)| name.clone()).collect(),
         dir,
@@ -315,7 +330,7 @@ fn unit(
         types: types.out,
         functions,
         globals,
-        code,
+        code: pieces(obj),
         abstracts: abstracts.list,
     }
 }
@@ -323,18 +338,18 @@ fn unit(
 /// A row of the lines of a function: from an offset of its code on, the
 /// code is that of a line of a file; of several rows at one offset, that
 /// of the highest priority counts (the last given of the same).
-type Row = (u64, i32, u32, u32);
+pub(crate) type Row = (u64, i32, u32, u32);
 
 /// The priorities of the rows: the end of an inlined call (the deepest
 /// first), its start (the deepest last), a call.
-const ROW_END: i32 = 0;
-const ROW_START: i32 = 1 << 12;
-const ROW_CALL: i32 = 1 << 24;
+pub(crate) const ROW_END: i32 = 0;
+pub(crate) const ROW_START: i32 = 1 << 12;
+pub(crate) const ROW_CALL: i32 = 1 << 24;
 
 /// The rows of a function for its entry: (offset, line) in order, one at
 /// an offset, and the offsets where the file of the rows changes, if any
 /// is not `file`.
-fn settled_rows(mut rows: Vec<Row>, file: u32) -> (Vec<Settled>, Vec<Settled>) {
+pub(crate) fn settled_rows(mut rows: Vec<Row>, file: u32) -> (Vec<Settled>, Vec<Settled>) {
     rows.sort_by_key(|r| (r.0, r.1));
     let mut out: Vec<(u64, u32, u32)> = vec![];
     for (at, _, f, line) in rows {
@@ -348,7 +363,7 @@ fn settled_rows(mut rows: Vec<Row>, file: u32) -> (Vec<Settled>, Vec<Settled>) {
 }
 
 /// An offset of the code and a line, or the index of a file.
-type Settled = (u64, u32);
+pub(crate) type Settled = (u64, u32);
 
 /// The functions inlined in the unit, each written once.
 #[derive(Default)]
@@ -519,7 +534,7 @@ impl Inlining<'_> {
 /// it, the deepest, that has the most of its code, cut to the code of that
 /// scope, and cut not to overlap those before it there: the entries of the
 /// code of a function make a tree, as debuggers read them.
-fn nested(scopes: &mut [dw::Scope], calls: Vec<dw::Inlined>) -> Vec<dw::Inlined> {
+pub(crate) fn nested(scopes: &mut [dw::Scope], calls: Vec<dw::Inlined>) -> Vec<dw::Inlined> {
     let mut out = vec![];
     for call in calls {
         if let Some(call) = placed(scopes, call) {
@@ -573,7 +588,7 @@ fn cut_call(call: &mut dw::Inlined, within: &[(u64, u64)]) {
 }
 
 /// A scope, the scopes and the calls inside it, cut to ranges.
-fn cut_scope(scope: &mut dw::Scope, within: &[(u64, u64)]) {
+pub(crate) fn cut_scope(scope: &mut dw::Scope, within: &[(u64, u64)]) {
     scope.ranges = merged(intersect(&scope.ranges, within));
     for s in &mut scope.scopes {
         cut_scope(s, within);
@@ -587,9 +602,9 @@ fn cut_scope(scope: &mut dw::Scope, within: &[(u64, u64)]) {
 fn without_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = vec![];
     for &(mut x, y) in a {
-        for &(u, v) in b {
-            if v <= x || u >= y {
-                continue;
+        for &(u, v) in &b[b.partition_point(|r| r.1 <= x)..] {
+            if u >= y {
+                break;
             }
             if u > x {
                 out.push((x, u));
@@ -607,21 +622,18 @@ fn without_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 /// The parts of ranges inside others (both in order).
-fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(crate) fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = vec![];
     for &(x, y) in a {
-        for &(u, v) in b {
-            let (from, to) = (x.max(u), y.min(v));
-            if from < to {
-                out.push((from, to));
-            }
+        for &(u, v) in b[b.partition_point(|r| r.1 <= x)..].iter().take_while(|r| r.0 < y) {
+            out.push((x.max(u), y.min(v)));
         }
     }
     out
 }
 
 /// Ranges in order, those that touch or overlap made one.
-fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(crate) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort();
     let mut out: Vec<(u64, u64)> = vec![];
     for (a, z) in ranges {
@@ -710,7 +722,11 @@ fn received(f: &Function, k: u32, size: u64, map: &FunctionMap, big_endian: bool
 
 /// What a variable is, from one offset of the code to another, while it
 /// is in scope: a value not known (`None`), or what a mark says.
-type Track = Vec<(u64, u64, Option<DebugValue>)>;
+pub(crate) type Track = Vec<(u64, u64, Option<DebugValue>)>;
+
+/// The most states of variables at the start of blocks that are computed
+/// for a function: the variables of one that has more are not known.
+const MOST_STATES: usize = 1 << 28;
 
 /// What the marks for the debugger say of a variable at a point of the
 /// code: whether it is in scope, and what it holds (`None`: not known);
@@ -761,57 +777,61 @@ impl State {
 /// from the code of the instruction after it. The code of the blocks of
 /// copies the backend adds on edges, and that before `body` (the prologue
 /// and the code that receives the parameters), is in none.
-fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Track> {
+pub(crate) fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Track> {
     use ryvex_ir::analysis::Cfg;
-    let mut vars: Vec<u32> = vec![];
-    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Inst::Debug(var, what) = f.inst(v)
-            && !matches!(what, DebugValue::Line(..))
-            && !vars.contains(var)
-        {
-            vars.push(*var);
-        }
-    }
-    if vars.is_empty() {
-        return HashMap::new();
-    }
-    vars.sort();
-    let index = |var: u32| vars.binary_search(&var).expect("a variable of the marks");
-    // What holds at the start of each block, to a fixed point.
-    let cfg = Cfg::new(f);
-    let n = vars.len();
-    let mut start: Vec<Vec<State>> = vec![vec![State::TOP; n]; f.blocks.len()];
-    let entry = f.entry();
-    start[entry.index()] = vec![State::OUT; n];
-    let at_end = |b: ryvex_ir::Block, start: &[State]| {
-        let mut s = start.to_vec();
+    // The marks of each variable, by block, in order.
+    let mut marked: std::collections::BTreeMap<u32, HashMap<ryvex_ir::Block, Vec<DebugValue>>> = Default::default();
+    for b in f.block_ids() {
         for &v in &f.block(b).insts {
             if let Inst::Debug(var, what) = *f.inst(v)
                 && !matches!(what, DebugValue::Line(..))
             {
-                let k = index(var);
-                s[k] = s[k].after(what);
+                marked.entry(var).or_default().entry(b).or_default().push(what);
             }
         }
-        s
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &cfg.rpo {
-            if b == entry {
-                continue;
-            }
-            let mut s = vec![State::TOP; n];
-            for p in cfg.live_preds(b) {
-                let end = at_end(p, &start[p.index()]);
-                for (x, y) in s.iter_mut().zip(end) {
-                    *x = x.meet(y);
+    }
+    let n = marked.len();
+    if n == 0 || n.saturating_mul(f.blocks.len()) > MOST_STATES {
+        return HashMap::new();
+    }
+    let vars: Vec<u32> = marked.keys().copied().collect();
+    let index = |var: u32| vars.binary_search(&var).expect("a variable of the marks");
+    // What holds at the start of each block, to a fixed point: of each
+    // variable alone, but where it is what holds at the start of the
+    // function.
+    let cfg = Cfg::new(f);
+    let entry = f.entry();
+    let preds: Vec<Vec<ryvex_ir::Block>> =
+        f.block_ids().map(|b| if cfg.reachable(b) { cfg.live_preds(b) } else { vec![] }).collect();
+    let mut start: Vec<Vec<(usize, State)>> = vec![vec![]; f.blocks.len()];
+    for (k, blocks) in marked.values().enumerate() {
+        let mut at_start = vec![State::TOP; f.blocks.len()];
+        at_start[entry.index()] = State::OUT;
+        let mut at_end = vec![State::TOP; f.blocks.len()];
+        let end = |b: ryvex_ir::Block, start: State| match blocks.get(&b) {
+            Some(marks) => marks.iter().fold(start, |s, &what| s.after(what)),
+            None => start,
+        };
+        at_end[entry.index()] = end(entry, State::OUT);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &cfg.rpo {
+                if b == entry {
+                    continue;
+                }
+                let s = preds[b.index()].iter().fold(State::TOP, |s, p| s.meet(at_end[p.index()]));
+                let e = end(b, s);
+                if s != at_start[b.index()] || e != at_end[b.index()] {
+                    (at_start[b.index()], at_end[b.index()]) = (s, e);
+                    changed = true;
                 }
             }
-            if s != start[b.index()] {
-                start[b.index()] = s;
-                changed = true;
+        }
+        for &b in &cfg.rpo {
+            let s = at_start[b.index()];
+            if s != State::OUT || blocks.contains_key(&b) {
+                start[b.index()].push((k, s));
             }
         }
     }
@@ -847,8 +867,9 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
     for &b in &cfg.rpo {
         let Some(&(from, to)) = code.get(&b) else { continue };
         let insts = &f.block(b).insts;
+        let in_order = in_order(f, insts, &inst_at, (from, to));
         // Where each mark holds from: the code of the next instruction
-        // that has some, or of the terminator.
+        // that has some, at its place, or of the terminator.
         let mut marks: Vec<(u64, usize, DebugValue)> = vec![];
         let mut last = from;
         for (i, &v) in insts.iter().enumerate() {
@@ -856,13 +877,12 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
             if matches!(what, DebugValue::Line(..)) {
                 continue;
             }
-            let next = insts[i + 1..].iter().filter(|&&w| !f.inst(w).is_debug()).find_map(|w| inst_at.get(w));
-            let at = next.or_else(|| term_at.get(&b)).copied().unwrap_or(to).clamp(last, to);
+            let next = in_order.get(in_order.partition_point(|o| o.0 <= i)).map(|o| o.1);
+            let at = next.or_else(|| term_at.get(&b).copied()).unwrap_or(to).clamp(last, to);
             last = at;
             marks.push((at, index(var), what));
         }
-        let mut state = start[b.index()].clone();
-        let mut pos = vec![from; n];
+        let mut state: HashMap<usize, (State, u64)> = start[b.index()].iter().map(|&(k, s)| (k, (s, from))).collect();
         let mut add = |k: usize, a: u64, z: u64, s: State| {
             let a = a.max(body);
             if s.scope == Some(true) && a < z {
@@ -870,12 +890,12 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
             }
         };
         for (at, k, what) in marks {
-            add(k, pos[k], at, state[k]);
-            state[k] = state[k].after(what);
-            pos[k] = at;
+            let (s, since) = state[&k];
+            add(k, since, at, s);
+            state.insert(k, (s.after(what), at));
         }
-        for k in 0..n {
-            add(k, pos[k], to, state[k]);
+        for (k, (s, since)) in state {
+            add(k, since, to, s);
         }
     }
     for track in out.values_mut() {
@@ -892,18 +912,84 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
     out
 }
 
+/// The instructions of a block whose code is in the order of the block,
+/// each with its index and its offset. The backend may write the code of an
+/// instruction far after its place (the next value of the counter of a loop,
+/// at the end of it) or before: it says nothing of where the marks around it
+/// are, and one that is late would delay all the marks after it, which would
+/// show a value or an inlined call that is over. What has an effect, a call
+/// first of all, stays in order; of the others between two of them, the most
+/// that are in order count.
+fn in_order(
+    f: &Function,
+    insts: &[ryvex_ir::Value],
+    inst_at: &HashMap<ryvex_ir::Value, u64>,
+    (from, to): (u64, u64),
+) -> Vec<(usize, u64)> {
+    let all: Vec<(usize, u64, bool)> = insts
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| !f.inst(**v).is_debug())
+        .filter_map(|(i, v)| {
+            let at = *inst_at.get(v).filter(|&&at| from <= at && at <= to)?;
+            Some((i, at, f.inst(*v).has_side_effects()))
+        })
+        .collect();
+    let mut out: Vec<(usize, u64)> = vec![];
+    let mut k = 0;
+    while k < all.len() {
+        let fixed = all[k..].iter().position(|a| a.2).map_or(all.len(), |n| k + n);
+        let low = out.last().map_or(from, |o| o.1);
+        let high = all.get(fixed).map_or(to, |a| a.1);
+        let between = all[k..fixed].iter().map(|a| (a.0, a.1)).filter(|a| low <= a.1 && a.1 <= high);
+        out.extend(longest_in_order(&between.collect::<Vec<_>>()));
+        if let Some(&(i, at, _)) = all.get(fixed)
+            && at >= low
+        {
+            out.push((i, at));
+        }
+        k = fixed + 1;
+    }
+    out
+}
+
+/// The longest part of a list whose offsets never go down.
+fn longest_in_order(list: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    // For each length, the last of the part of that length that ends the
+    // lowest; and the one before each in its part.
+    let mut ends: Vec<usize> = vec![];
+    let mut before: Vec<Option<usize>> = vec![];
+    for (i, x) in list.iter().enumerate() {
+        let n = ends.partition_point(|&e| list[e].1 <= x.1);
+        before.push(n.checked_sub(1).map(|n| ends[n]));
+        if n == ends.len() {
+            ends.push(i);
+        } else {
+            ends[n] = i;
+        }
+    }
+    let mut out = vec![];
+    let mut next = ends.last().copied();
+    while let Some(i) = next {
+        out.push(list[i]);
+        next = before[i];
+    }
+    out.reverse();
+    out
+}
+
 /// What gives the places of the values of a compiled function.
-struct Places<'a> {
-    f: &'a Function,
-    map: &'a FunctionMap,
-    format: ryvex_debug::dwarf::Format,
+pub(crate) struct Places<'a> {
+    pub f: &'a Function,
+    pub map: &'a FunctionMap,
+    pub format: ryvex_debug::dwarf::Format,
     /// The bytes of a pointer of the target.
-    pointer: u64,
+    pub pointer: u64,
 }
 
 impl Places<'_> {
     /// The bytes of a value of type `t`.
-    fn bytes(&self, t: ryvex_ir::Type) -> u64 {
+    pub(crate) fn bytes(&self, t: ryvex_ir::Type) -> u64 {
         if t == ryvex_ir::Type::Ptr { self.pointer } else { t.bytes() as u64 }
     }
 
@@ -911,7 +997,7 @@ impl Places<'_> {
     /// where the backend put the value the marks name, while it is there;
     /// its constant; the slot of the frame it is in. Only a value of the
     /// size of the variable is shown (a part of a structure is not).
-    fn list(&self, track: &Track, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
+    pub(crate) fn list(&self, track: &Track, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
         use ryvex_debug::dwarf::{in_memory, in_pieces, in_register};
         let mut out = vec![];
         for &(from, to, what) in track {
@@ -929,17 +1015,13 @@ impl Places<'_> {
                         Word::Reg(n) => in_register(n),
                         Word::Mem(n, offset) => in_memory(n, offset),
                     };
-                    let tails = self.phi_tails(v);
-                    for r in self.map.values.iter().filter(|r| r.value == v) {
-                        let (a, z) = ((r.from as u64).max(from), (r.to as u64).min(to));
-                        let expr = match r.loc {
+                    for (a, z, loc) in self.of_value(v, from, to) {
+                        let expr = match loc {
                             Loc::Reg(n) => in_register(n),
                             Loc::Mem(n, offset) => in_memory(n, offset),
                             Loc::Pair(low, high) => in_pieces(&[(word(low), size / 2), (word(high), size / 2)]),
                         };
-                        for (a, z) in without(a, z, &tails) {
-                            out.push((a, z, expr.clone()));
-                        }
+                        out.push((a, z, expr));
                     }
                 }
                 Some(DebugValue::Const(t, bits)) if self.bytes(t) == size => {
@@ -956,6 +1038,18 @@ impl Places<'_> {
             }
         }
         out.sort_by_key(|r| r.0);
+        out
+    }
+
+    /// Where the backend put a value, over the parts of a range of code
+    /// where it is there.
+    pub(crate) fn of_value(&self, v: ryvex_ir::Value, from: u64, to: u64) -> Vec<(u64, u64, Loc)> {
+        let mut out = vec![];
+        let tails = self.phi_tails(v);
+        for r in self.map.values.iter().filter(|r| r.value == v) {
+            let (a, z) = ((r.from as u64).max(from), (r.to as u64).min(to));
+            out.extend(without(a, z, &tails).into_iter().map(|(a, z)| (a, z, r.loc)));
+        }
         out
     }
 
@@ -985,7 +1079,7 @@ impl Places<'_> {
 
     /// The expression of a constant: on the stack of the expression an
     /// integer no wider than an address, else its bytes in memory.
-    fn constant(&self, t: ryvex_ir::Type, bits: u64) -> Option<Vec<u8>> {
+    pub(crate) fn constant(&self, t: ryvex_ir::Type, bits: u64) -> Option<Vec<u8>> {
         const DW_OP_CONSTU: u8 = 0x10;
         const DW_OP_STACK_VALUE: u8 = 0x9f;
         const DW_OP_IMPLICIT_VALUE: u8 = 0x9e;
@@ -1211,6 +1305,16 @@ fn prologue_end(
         let f = dw::Function { rows, size: map.size as u64, ..Default::default() };
         return dw::rows(&f).iter().map(|r| r.0).find(|&at| at > 0);
     }
+    let body = body_start(f, map)?;
+    if !rows.iter().any(|r| r.0 == body) {
+        rows.push((body, i32::MIN, fd.file, fd.line));
+    }
+    Some(body)
+}
+
+/// Where the body of a function the optimizer changed starts, after its
+/// prologue and the code that receives its parameters.
+pub(crate) fn body_start(f: &Function, map: &FunctionMap) -> Option<u64> {
     let received = |o: Origin| match o {
         Origin::Block(_) => true,
         Origin::Inst(v) => {
@@ -1220,11 +1324,7 @@ fn prologue_end(
         Origin::Term(_) => false,
     };
     let body = map.places.iter().find(|p| !received(p.1)).or(map.places.first()).map(|p| p.0 as u64);
-    let body = body.filter(|&at| at < map.size as u64)?;
-    if !rows.iter().any(|r| r.0 == body) {
-        rows.push((body, i32::MIN, fd.file, fd.line));
-    }
-    Some(body)
+    body.filter(|&at| at < map.size as u64)
 }
 
 /// The rows of a function the optimizer changed: its line from its start,
@@ -1535,6 +1635,40 @@ mod tests {
         assert!(supported(Target::new(Arch::X86_64, Os::Linux)) && supported(Target::new(Arch::Aarch64, Os::Linux)));
         assert!(!supported(Target::new(Arch::X86_64, Os::Windows)) && !supported(Target::PPC64_ELFV1));
         assert_eq!(lines(SRC, ryvex_c::Level::O0), [2, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// An instruction whose code comes far after its place (`v2`, the next
+    /// value of a counter, after the call) does not delay the marks after
+    /// it: the call is not in the block that ends before it, and the
+    /// variable has its new value there.
+    #[test]
+    fn an_instruction_moved_does_not_delay_the_marks() {
+        let text = "export fn @f(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  debug 0, declared\n  debug 1, declared\n  \
+                    debug 1, v0\n  v4:i32 = add v0, v0\n  debug 0, out\n  v6:i32 = mul v0, v0\n  debug 1, v6\n  \
+                    call @g(v6)\n  v9:i32 = xor v4, v6\n  ret v9\n}\n";
+        let module = ryvex_ir::parse::module(text).unwrap();
+        let f = module.function("f").unwrap();
+        let value = |test: &dyn Fn(&Inst) -> bool| *f.blocks[0].insts.iter().find(|&&v| test(f.inst(v))).unwrap();
+        let bin = |f: &Function, at: usize| {
+            *f.blocks[0].insts.iter().filter(|&&v| matches!(f.inst(v), Inst::Bin(..))).nth(at).unwrap()
+        };
+        let (add, mul, xor) = (bin(f, 0), bin(f, 1), bin(f, 2));
+        let call = value(&|i| matches!(i, Inst::Call(..)));
+        let b = f.entry();
+        let places = vec![
+            (0, Origin::Block(b)),
+            (4, Origin::Inst(mul)),
+            (8, Origin::Inst(call)),
+            (16, Origin::Inst(add)),
+            (20, Origin::Inst(xor)),
+            (24, Origin::Term(b)),
+        ];
+        let map = FunctionMap { name: "f".into(), size: 25, places, values: vec![], frame: None, slots: vec![] };
+        let tracks = tracks(f, &map, None);
+        assert!(tracks.get(&0).is_none_or(|t| t.iter().all(|t| t.1 <= 4)), "{tracks:?}");
+        let at_call = tracks[&1].iter().find(|t| t.0 <= 8 && 8 < t.1).unwrap();
+        assert_eq!(at_call.2, Some(DebugValue::Value(mul)), "{tracks:?}");
+        assert_eq!(longest_in_order(&[(0, 9), (1, 2), (2, 3), (3, 1), (4, 3)]), [(1, 2), (2, 3), (4, 3)]);
     }
 
     /// The other ELF targets: the same lines, the sections in the class and

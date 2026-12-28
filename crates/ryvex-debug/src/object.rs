@@ -306,27 +306,27 @@ const DW_AT_CALL_COLUMN: u64 = 0x57;
 const DW_AT_CALL_FILE: u64 = 0x58;
 const DW_AT_CALL_LINE: u64 = 0x59;
 // Forms.
-const DW_FORM_ADDR: u64 = 0x01;
+pub(crate) const DW_FORM_ADDR: u64 = 0x01;
 const DW_FORM_DATA2: u64 = 0x05;
-const DW_FORM_DATA8: u64 = 0x07;
+pub(crate) const DW_FORM_DATA8: u64 = 0x07;
 const DW_FORM_DATA1: u64 = 0x0b;
 const DW_FORM_FLAG: u64 = 0x0c;
-const DW_FORM_STRP: u64 = 0x0e;
-const DW_FORM_UDATA: u64 = 0x0f;
-const DW_FORM_REF4: u64 = 0x13;
-const DW_FORM_SEC_OFFSET: u64 = 0x17;
-const DW_FORM_EXPRLOC: u64 = 0x18;
-const DW_FORM_FLAG_PRESENT: u64 = 0x19;
+pub(crate) const DW_FORM_STRP: u64 = 0x0e;
+pub(crate) const DW_FORM_UDATA: u64 = 0x0f;
+pub(crate) const DW_FORM_REF4: u64 = 0x13;
+pub(crate) const DW_FORM_SEC_OFFSET: u64 = 0x17;
+pub(crate) const DW_FORM_EXPRLOC: u64 = 0x18;
+pub(crate) const DW_FORM_FLAG_PRESENT: u64 = 0x19;
 const DW_FORM_LINE_STRP: u64 = 0x1f;
 const DW_UT_COMPILE: u8 = 0x01;
 const DW_INL_INLINED: u8 = 0x01;
 const DW_LANG_C11: u16 = 0x001d;
-const DW_OP_ADDR: u8 = 0x03;
+pub(crate) const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_CALL_FRAME_CFA: u8 = 0x9c;
-const DW_LLE_END_OF_LIST: u8 = 0x00;
-const DW_LLE_START_LENGTH: u8 = 0x08;
-const DW_RLE_END_OF_LIST: u8 = 0x00;
-const DW_RLE_START_LENGTH: u8 = 0x07;
+pub(crate) const DW_LLE_END_OF_LIST: u8 = 0x00;
+pub(crate) const DW_LLE_START_LENGTH: u8 = 0x08;
+pub(crate) const DW_RLE_END_OF_LIST: u8 = 0x00;
+pub(crate) const DW_RLE_START_LENGTH: u8 = 0x07;
 // The line program.
 const DW_LNCT_PATH: u64 = 0x1;
 const DW_LNCT_DIRECTORY_INDEX: u64 = 0x2;
@@ -343,7 +343,7 @@ const OPCODE_BASE: u8 = 13;
 const STANDARD_LENGTHS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
 
 // The abbreviations.
-const AB_UNIT: u64 = 1;
+pub(crate) const AB_UNIT: u64 = 1;
 const AB_FUNCTION: u64 = 2;
 const AB_FUNCTION_VOID: u64 = 3;
 const AB_PARAM: u64 = 4;
@@ -396,14 +396,14 @@ const AB_MORE_PARAMS: u64 = 50;
 const AB_ABSTRACT_BLOCK: u64 = 51;
 const AB_BLOCK_ORIGIN: u64 = 52;
 const AB_BLOCK_RANGES_ORIGIN: u64 = 53;
-const AB_UNIT_RANGES: u64 = 54;
+pub(crate) const AB_UNIT_RANGES: u64 = 54;
 
 /// An abbreviation: its code, its tag, whether it has children, and its
 /// attributes with their forms.
-type Abbreviation = (u64, u64, bool, Vec<(u64, u64)>);
+pub(crate) type Abbreviation = (u64, u64, bool, Vec<(u64, u64)>);
 
 /// The abbreviations of the unit.
-fn abbreviations() -> Vec<Abbreviation> {
+pub(crate) fn abbreviations() -> Vec<Abbreviation> {
     let var = |tag, location: Option<u64>, external: bool| {
         let mut a = vec![
             (DW_AT_NAME, DW_FORM_STRP),
@@ -645,18 +645,18 @@ fn abbreviations() -> Vec<Abbreviation> {
 
 /// Bytes being written, with their relocations, in the byte order and the
 /// size of addresses of the target.
-struct Out {
-    format: Format,
-    bytes: Vec<u8>,
-    relocs: Vec<Reloc>,
+pub(crate) struct Out {
+    pub format: Format,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
 }
 
 impl Out {
-    fn new(format: Format) -> Out {
+    pub fn new(format: Format) -> Out {
         Out { format, bytes: vec![], relocs: vec![] }
     }
 
-    fn n(&mut self, x: u64, size: usize) {
+    pub fn n(&mut self, x: u64, size: usize) {
         let b = x.to_le_bytes();
         if self.format.big_endian {
             self.bytes.extend(b[..size].iter().rev());
@@ -665,54 +665,54 @@ impl Out {
         }
     }
 
-    fn u8(&mut self, x: u8) {
+    pub fn u8(&mut self, x: u8) {
         self.bytes.push(x);
     }
 
-    fn u16(&mut self, x: u16) {
+    pub fn u16(&mut self, x: u16) {
         self.n(x as u64, 2);
     }
 
-    fn u32(&mut self, x: u32) {
+    pub fn u32(&mut self, x: u32) {
         self.n(x as u64, 4);
     }
 
-    fn u64(&mut self, x: u64) {
+    pub fn u64(&mut self, x: u64) {
         self.n(x, 8);
     }
 
-    fn uleb(&mut self, x: u64) {
+    pub fn uleb(&mut self, x: u64) {
         uleb(&mut self.bytes, x);
     }
 
-    fn sleb(&mut self, x: i64) {
+    pub fn sleb(&mut self, x: i64) {
         sleb(&mut self.bytes, x);
     }
 
     /// A field of `size` bytes the linker fills (zeros until then: the
     /// relocation holds the addend).
-    fn reloc(&mut self, size: u8, target: Target, addend: i64) {
+    pub fn reloc(&mut self, size: u8, target: Target, addend: i64) {
         self.relocs.push(Reloc { offset: self.bytes.len() as u64, size, target, addend });
         self.bytes.extend(std::iter::repeat_n(0, size as usize));
     }
 
     /// The address of a symbol plus an addend.
-    fn addr(&mut self, symbol: &str, addend: i64) {
+    pub fn addr(&mut self, symbol: &str, addend: i64) {
         self.reloc(self.format.address_size, Target::Symbol(symbol.into()), addend);
     }
 
     /// An offset in a section of the debugging information (32 bits).
-    fn offset_in(&mut self, section: &'static str, offset: u32) {
+    pub fn offset_in(&mut self, section: &'static str, offset: u32) {
         self.reloc(4, Target::Section(section), offset as i64);
     }
 
     /// Puts at `at` the 32-bit length of what follows the field.
-    fn patch_length(&mut self, at: usize) {
+    pub fn patch_length(&mut self, at: usize) {
         let len = (self.bytes.len() - at - 4) as u64;
         self.patch(at, len, 4);
     }
 
-    fn patch(&mut self, at: usize, x: u64, size: usize) {
+    pub fn patch(&mut self, at: usize, x: u64, size: usize) {
         let b = x.to_le_bytes();
         let field = &mut self.bytes[at..at + size];
         if self.format.big_endian {
@@ -724,20 +724,20 @@ impl Out {
         }
     }
 
-    fn section(self, name: &'static str) -> Section {
+    pub fn section(self, name: &'static str) -> Section {
         Section { name, bytes: self.bytes, relocs: self.relocs }
     }
 }
 
 /// A section of strings: each once, ended by 0.
 #[derive(Default)]
-struct Strings {
-    bytes: Vec<u8>,
+pub(crate) struct Strings {
+    pub bytes: Vec<u8>,
     at: std::collections::HashMap<String, u32>,
 }
 
 impl Strings {
-    fn add(&mut self, s: &str) -> u32 {
+    pub fn add(&mut self, s: &str) -> u32 {
         if let Some(&i) = self.at.get(s) {
             return i;
         }
@@ -924,70 +924,35 @@ impl Entries {
     }
 }
 
+/// The sections of a unit whose entry is written, but its children.
+pub(crate) struct Start {
+    pub abbrev: Vec<u8>,
+    pub line: Section,
+    pub info: Out,
+    pub strs: Strings,
+    pub line_strs: Strings,
+    pub rnglists: Out,
+}
+
+/// The start of a section of lists (`.debug_loclists`, `.debug_rnglists`):
+/// its header, whose length is to be patched.
+pub(crate) fn lists(format: Format) -> Out {
+    let mut out = Out::new(format);
+    out.u32(0);
+    out.u16(5);
+    out.u8(format.address_size);
+    out.u8(0); // segment selector size
+    out.u32(0); // no table of offsets
+    out
+}
+
 impl Unit {
     /// The sections: `.debug_abbrev`, `.debug_info`, `.debug_line`,
     /// `.debug_str` and `.debug_line_str`, and `.debug_loclists` when a
     /// variable has a list of places, for a target of `format`.
     pub fn write(&self, format: Format) -> Vec<Section> {
-        let mut strs = Strings::default();
-        let mut line_strs = Strings::default();
-        let line = self.line_program(format, &mut line_strs);
-
-        let mut abbrev = vec![];
-        for (code, tag, children, attrs) in abbreviations() {
-            uleb(&mut abbrev, code);
-            uleb(&mut abbrev, tag);
-            abbrev.push(children as u8);
-            for (a, f) in attrs {
-                uleb(&mut abbrev, a);
-                uleb(&mut abbrev, f);
-            }
-            abbrev.extend_from_slice(&[0, 0]);
-        }
-        abbrev.push(0);
-
-        // The lists of ranges: of the unit whose code is in several pieces,
-        // of the scopes and the inlined calls split in several.
-        let mut rnglists = Out::new(format);
-        rnglists.u32(0);
-        rnglists.u16(5);
-        rnglists.u8(format.address_size);
-        rnglists.u8(0); // segment selector size
-        rnglists.u32(0); // no table of offsets
-        let mut info = Out::new(format);
-        info.u32(0);
-        info.u16(5);
-        info.u8(DW_UT_COMPILE);
-        info.u8(format.address_size);
-        info.offset_in(".debug_abbrev", 0);
-        info.uleb(if self.code.len() > 1 { AB_UNIT_RANGES } else { AB_UNIT });
-        info.offset_in(".debug_str", strs.add(&self.producer));
-        info.u16(DW_LANG_C11);
-        let name = self.files.first().map(String::as_str).unwrap_or("");
-        info.offset_in(".debug_line_str", line_strs.add(name));
-        info.offset_in(".debug_line_str", line_strs.add(&self.dir));
-        match self.code.as_slice() {
-            [(symbol, size)] => {
-                info.addr(symbol, 0);
-                info.u64(*size);
-            }
-            [] => {
-                info.n(0, format.address_size as usize);
-                info.u64(0);
-            }
-            pieces => {
-                // Each range says its own address: 0 is that of the unit.
-                info.n(0, format.address_size as usize);
-                info.offset_in(".debug_rnglists", rnglists.bytes.len() as u32);
-                for (symbol, size) in pieces {
-                    rnglists.u8(DW_RLE_START_LENGTH);
-                    rnglists.addr(symbol, 0);
-                    rnglists.uleb(*size);
-                }
-                rnglists.u8(DW_RLE_END_OF_LIST);
-            }
-        }
-        info.offset_in(".debug_line", 0);
+        let start = self.start(format, DW_LANG_C11, abbreviations());
+        let Start { abbrev, line, mut info, mut strs, line_strs, rnglists } = start;
 
         // The types, each at its offset in the unit; the references to
         // those written after are patched at the end.
@@ -1117,12 +1082,7 @@ impl Unit {
         }
         // The lists of places: a header, then each list, its ranges from
         // the address of its function.
-        let mut loclists = Out::new(format);
-        loclists.u32(0);
-        loclists.u16(5);
-        loclists.u8(format.address_size);
-        loclists.u8(0); // segment selector size
-        loclists.u32(0); // no table of offsets
+        let loclists = lists(format);
         let ranges_lists = usize::from(self.code.len() > 1);
         let mut w = Entries { info, refs, strs, loclists, rnglists, lists: 0, ranges_lists, abstracts: vec![] };
         for g in &self.globals {
@@ -1213,6 +1173,66 @@ impl Unit {
             sections.push(rnglists.section(".debug_rnglists"));
         }
         sections
+    }
+
+    /// The start of the sections of the unit: the abbreviations given, the
+    /// lines, the entry of the unit, whose children are to follow.
+    pub(crate) fn start(&self, format: Format, language: u16, abbreviations: Vec<Abbreviation>) -> Start {
+        let mut strs = Strings::default();
+        let mut line_strs = Strings::default();
+        let line = self.line_program(format, &mut line_strs);
+
+        let mut abbrev = vec![];
+        for (code, tag, children, attrs) in abbreviations {
+            uleb(&mut abbrev, code);
+            uleb(&mut abbrev, tag);
+            abbrev.push(children as u8);
+            for (a, f) in attrs {
+                uleb(&mut abbrev, a);
+                uleb(&mut abbrev, f);
+            }
+            abbrev.extend_from_slice(&[0, 0]);
+        }
+        abbrev.push(0);
+
+        // The lists of ranges: of the unit whose code is in several pieces,
+        // of the scopes and the inlined calls split in several.
+        let mut rnglists = lists(format);
+        let mut info = Out::new(format);
+        info.u32(0);
+        info.u16(5);
+        info.u8(DW_UT_COMPILE);
+        info.u8(format.address_size);
+        info.offset_in(".debug_abbrev", 0);
+        info.uleb(if self.code.len() > 1 { AB_UNIT_RANGES } else { AB_UNIT });
+        info.offset_in(".debug_str", strs.add(&self.producer));
+        info.u16(language);
+        let name = self.files.first().map(String::as_str).unwrap_or("");
+        info.offset_in(".debug_line_str", line_strs.add(name));
+        info.offset_in(".debug_line_str", line_strs.add(&self.dir));
+        match self.code.as_slice() {
+            [(symbol, size)] => {
+                info.addr(symbol, 0);
+                info.u64(*size);
+            }
+            [] => {
+                info.n(0, format.address_size as usize);
+                info.u64(0);
+            }
+            pieces => {
+                // Each range says its own address: 0 is that of the unit.
+                info.n(0, format.address_size as usize);
+                info.offset_in(".debug_rnglists", rnglists.bytes.len() as u32);
+                for (symbol, size) in pieces {
+                    rnglists.u8(DW_RLE_START_LENGTH);
+                    rnglists.addr(symbol, 0);
+                    rnglists.uleb(*size);
+                }
+                rnglists.u8(DW_RLE_END_OF_LIST);
+            }
+        }
+        info.offset_in(".debug_line", 0);
+        Start { abbrev, line, info, strs, line_strs, rnglists }
     }
 
     fn line_program(&self, format: Format, line_strs: &mut Strings) -> Section {
@@ -1313,7 +1333,8 @@ pub fn rows(f: &Function) -> Vec<(u64, u32)> {
 /// The file of the row of a function at an offset of its code
 /// ([`Function::files`]).
 fn file_at(f: &Function, at: u64) -> u32 {
-    f.files.iter().rev().find(|x| x.0 <= at).map_or(f.file, |x| x.1)
+    // In the order of the code.
+    f.files[..f.files.partition_point(|x| x.0 <= at)].last().map_or(f.file, |x| x.1)
 }
 
 /// The call frame information of a function of the object: the rules of

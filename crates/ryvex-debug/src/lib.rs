@@ -34,6 +34,7 @@ pub mod lines;
 pub mod native;
 pub mod object;
 pub mod session;
+pub mod tree;
 
 pub use lines::LineMap;
 pub use session::Debugger;
