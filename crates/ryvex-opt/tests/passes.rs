@@ -4826,6 +4826,119 @@ b0:
     assert_eq!(calls(main_of(&m), "even"), 1, "{m}");
 }
 
+// --- addresses ---
+
+/// `t[i + 1] = 77; t[i - 1] = i; return t[i + 1] ^ t[(i + 1) - 2] ...`: the
+/// constants go to the offsets, and one address serves them all; not that of
+/// a sum that is read elsewhere too, whose address is made of it, nor that of
+/// an `int` that may wrap before it is extended.
+#[test]
+fn addresses_leave_their_constants_to_the_offsets() {
+    let text = |wrap: &str, last: &str| {
+        format!(
+            "export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 256, 8
+  v2:i64 = bitcast v1
+  v3:i32 = trunc v0
+  v4:i32 = iconst 1
+  v5:i32 = add{wrap} v3, v4
+  v6:i64 = sext v5
+  v7:i64 = iconst 3
+  v8:i64 = shl v6, v7
+  v9:i64 = add v2, v8
+  v10:ptr = bitcast v9
+  store v0, v10+16
+  v12:i32 = sub{wrap} v3, v4
+  v13:i64 = sext v12
+  v14:i64 = iconst 8
+  v15:i64 = mul v13, v14
+  v16:i64 = add v2, v15
+  v17:ptr = bitcast v16
+  store v7, v17+16
+  v19:i64 = shl v0, v7
+  v20:i64 = add v2, v19
+  v21:ptr = bitcast v20
+  v22:i64 = load v21+24
+  v23:i64 = load v21+8
+  v24:i64 = sub v22, v23
+  v25:i64 = {last}
+  v26:i64 = add v24, v25
+  ret v26
+}}
+"
+        )
+    };
+    let of = |wrap: &str, last: &str| {
+        let (m, ..) = ran_as_before(&text(wrap, last), &[addresses::run], &[1, 2, 7, 28]);
+        let f = &m.functions[0];
+        let mut stored = vec![];
+        for &v in &f.blocks[0].insts {
+            if let Inst::Store(_, _, off) = *f.inst(v) {
+                stored.push(off);
+            }
+        }
+        (stored, count(f, |_| true))
+    };
+    // Two sums of `int` less, one extension, and the constant 1.
+    let whole = parse::module(&text(" nsw", "copy v0")).unwrap();
+    let all = count(&whole.functions[0], |_| true);
+    assert_eq!(of(" nsw", "copy v0"), (vec![24, 8], all - 4));
+    assert_eq!(of("", "copy v0"), (vec![16, 16], all));
+    // `i + 1` is read by the program too: only `i - 1` moves.
+    assert_eq!(of(" nsw", "zext v5"), (vec![16, 8], all - 1));
+    // What the address makes of `i` is there for the other: both move.
+    assert_eq!(of(" nsw", "zext v12").0, [24, 16]);
+    // Pointers of 32 bits are left alone.
+    let mut narrow = whole.clone();
+    let passes = function_passes_for(DataLayout::ILP32);
+    let (_, run) = passes.into_iter().find(|p| p.0 == "addresses").unwrap();
+    assert!(!run(&mut narrow.functions[0]));
+}
+
+/// Of accesses in several blocks, each keeps its own sum, which it computes
+/// itself where nothing else reads it; an extension serves them all.
+#[test]
+fn addresses_share_what_no_access_computes_itself() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 256, 8
+  v2:i64 = bitcast v1
+  v3:i32 = trunc v0
+  v4:i32 = iconst 1
+  v5:i64 = iconst 3
+  v6:i32 = add nsw v3, v4
+  v7:i64 = sext v6
+  v8:i64 = shl v7, v5
+  v9:i64 = add v2, v8
+  v10:ptr = bitcast v9
+  store v0, v10
+  br v0, b1, b2
+b1:
+  v11:i32 = iconst 2
+  v12:i32 = add nsw v3, v11
+  v13:i64 = sext v12
+  v14:i64 = shl v13, v5
+  v15:i64 = add v2, v14
+  v16:ptr = bitcast v15
+  store v5, v16
+  v17:i64 = load v16-8
+  ret v17
+b2:
+  ret v5
+}
+";
+    let (m, ..) = ran_as_before(text, &[addresses::run], &[0, 1, 5, 28]);
+    let f = &m.functions[0];
+    let count = |b: usize, pick: fn(&Inst) -> bool| f.blocks[b].insts.iter().filter(|&&v| pick(f.inst(v))).count();
+    let sext = |i: &Inst| matches!(i, Inst::Cast(CastOp::Sext, _));
+    let sums = |i: &Inst| matches!(i, Inst::Bin(BinOp::Add, ..));
+    assert_eq!((count(0, sext), count(1, sext)), (1, 0), "{m}");
+    assert_eq!((count(0, sums), count(1, sums)), (1, 1), "{m}");
+}
+
 // --- sink ---
 
 /// The block that computes what `pred` takes, in `f`; none, or more than

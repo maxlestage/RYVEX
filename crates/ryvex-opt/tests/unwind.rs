@@ -128,7 +128,7 @@ fn check_guarded(m: &Module) {
 
 #[test]
 fn every_pass_keeps_the_landing_blocks() {
-    let passes: [ryvex_opt::Pass; 16] = [
+    let passes: [ryvex_opt::Pass; 17] = [
         ("simplify_cfg", simplify_cfg::run),
         ("fold", fold::run),
         ("sccp", sccp::run),
@@ -142,6 +142,7 @@ fn every_pass_keeps_the_landing_blocks() {
         ("rotate", rotate::run),
         ("lsr", lsr::run),
         ("thread_jumps", thread_jumps::run),
+        ("addresses", addresses::run),
         ("sink", sink::run),
         ("memops", memops::run),
         ("compact", compact::run),
