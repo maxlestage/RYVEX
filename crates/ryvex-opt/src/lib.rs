@@ -93,6 +93,7 @@ pub mod aliases;
 pub mod bounds;
 pub mod compact;
 pub mod constload;
+pub mod copies;
 pub mod dce;
 pub mod fold;
 pub mod globaldce;
@@ -150,6 +151,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("dce", dce::run),
     ("mem2reg", mem2reg::run),
     ("sroa", sroa::run),
+    ("copies", copies::run),
     ("memops", memops::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
@@ -178,6 +180,7 @@ const O1_PASSES: &[Pass] = &[
 
 const O2_PASSES: &[Pass] = &[
     ("simplify_cfg", simplify_cfg::run),
+    ("copies", copies::run),
     ("memops", memops::run),
     ("sroa", sroa::run),
     ("mem2reg", mem2reg::run),
@@ -274,6 +277,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "dce" => narrow!(dce::run),
         "mem2reg" => narrow!(mem2reg::run),
         "sroa" => narrow!(sroa::run),
+        "copies" => narrow!(copies::run),
         "memops" => narrow!(memops::run),
         "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
         "gvn" => narrow!(gvn::run_ilp32),

@@ -135,8 +135,12 @@ What differs from x86-64:
 - thread-locals live in `.tdata` and are reached with the local-exec model
   (`R_AARCH64_TLSLE_ADD_TPREL_*`, `R_RISCV_TPREL_*`, `R_LARCH_TLS_LE_*`,
   `R_PPC64_TPREL16_*`), which is right for executables;
-- on LoongArch the hash tables of the standard library use LSX, which runs
-  lane by lane like SSE2 and Advanced SIMD.
+- the vectors of 8, 16 and 32 bytes of the `simd_*` intrinsics are computed
+  whole on x86-64 with SSE2 and on AArch64: comparisons, masks, choices,
+  sums, products, bits, a lane read or written (`tests/programs/simd.rs`):
+  a hash table of the standard library looks at the 16 bytes of a group at
+  once. The other intrinsics on vectors run lane by lane, as they all do on
+  the other architectures (LSX in the hash tables of LoongArch).
 
 ## Alignment
 
@@ -277,7 +281,7 @@ x86_64:` of each).
 
 ## Tests
 
-`tests/run.sh` builds the 23 programs of `tests/programs` with RYVEX and with
+`tests/run.sh` builds the 31 programs of `tests/programs` with RYVEX and with
 LLVM, runs both and compares their output and exit status
 (`RYVEX_OPT_LEVEL=0|1|2`). They cover `no_std` code, formatting, `Vec`,
 `String`, `HashMap` (its SSE2 code), `BTreeMap`, `Rc`/`RefCell`, trait objects,
@@ -287,7 +291,7 @@ thread-locals, async/await, FFI with libc (callbacks, variadic `printf`),
 name is linked with it, compiled by clang (the first of `clang`, `clang-21`
 to `clang-17` that knows the target) and skipped without one:
 `variadic_structs` passes structures of floats, of doubles and of integers to
-a variadic C function that reads them with `va_arg`. All 23 give the same
+a variadic C function that reads them with `va_arg`. All 31 give the same
 results as LLVM at each level, and the CI checks them at each push.
 
 The programs are built with `-C panic=abort` unless `RYVEX_PANIC=unwind`,
@@ -305,7 +309,7 @@ both.
 `RYVEX_TARGET` builds for another target and runs both builds under the
 emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, `loongarch64-unknown-linux-musl` or
-`powerpc64le-unknown-linux-musl`. The 23 programs give the same results as
+`powerpc64le-unknown-linux-musl`. The 31 programs give the same results as
 LLVM at O0 and O2 on the four.
 
 `tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks

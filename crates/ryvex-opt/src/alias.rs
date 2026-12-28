@@ -56,7 +56,8 @@
 //! parameters the function never keeps: a parameter neither stored in
 //! memory, nor passed to a call that may keep it, nor returned in a second
 //! result; one returned as the result of the call makes the result point
-//! where the argument did. This is computed from the bodies, starting from
+//! where the argument did. `memcpy`, `memmove` and `memset` keep nothing
+//! either, and return the first. This is computed from the bodies, starting from
 //! all parameters kept and repeated while it changes, so that it holds at
 //! every step. A function that reads its arguments from the stack
 //! (`stackargs`), or of the Swift convention, keeps them all. The
@@ -357,6 +358,8 @@ fn arg_fact(ctx: Option<&Context>, call: &Inst, k: usize) -> (bool, bool) {
     let Inst::Call(name, args, _) = call else { return (true, false) };
     match ctx.and_then(|c| c.params.get(name)) {
         Some(facts) if facts.len() == args.len() => (facts[k] & KEPT != 0, facts[k] & RETURNED != 0),
+        // Those of the C library keep nothing, and give back what they wrote.
+        None if args.len() == 3 && matches!(name.as_str(), "memcpy" | "memmove" | "memset") => (false, k == 0),
         _ => (true, false),
     }
 }

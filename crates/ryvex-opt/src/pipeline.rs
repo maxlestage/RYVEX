@@ -18,7 +18,7 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
+//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
 //! passes rotate inline globaldce
 //! finally vectorize lsr sink
@@ -39,7 +39,7 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
+//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
 //! passes rotate inline globaldce
 //!
