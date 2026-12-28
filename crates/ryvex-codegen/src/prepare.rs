@@ -93,6 +93,13 @@ impl Prepared {
         crate::switches::table(cases, default, self.tables?)
     }
 
+    /// Whether the table of a switch on `x` has all the values `x` may have,
+    /// which need then not be compared with its length: those `x` may have
+    /// after the last one are added when they are few.
+    pub fn whole_table(&self, x: Value, table: &mut Table, default: Block) -> bool {
+        crate::switches::whole(&self.func, x, table, default)
+    }
+
     /// Whether a table of jumps is read in the block `b`, which a loop comes
     /// back to: what does not change from one turn to the next (an address)
     /// is better computed before.

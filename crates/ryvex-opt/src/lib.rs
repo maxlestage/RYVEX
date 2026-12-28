@@ -97,6 +97,7 @@ pub mod fold;
 pub mod globaldce;
 pub mod gvn;
 pub mod inline;
+mod labels;
 pub mod licm;
 pub mod lsr;
 pub mod mem2reg;

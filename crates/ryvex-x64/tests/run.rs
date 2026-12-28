@@ -1461,3 +1461,57 @@ fn comparisons_in_memory_as_the_interpreter() {
     );
     check("compared-in-memory", &text);
 }
+
+/// A `switch` whose table has an entry for all that three bits may be is
+/// not compared with the length of the table.
+#[test]
+fn a_table_of_all_the_values_needs_no_comparison() {
+    let f = "fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 7
+  v2:i64 = iconst 3
+  v3:i64 = iconst 0
+  jump b1
+b1:
+  v4:i64 = phi [b0: v0], [b2: v7], [b3: v7], [b4: v7], [b5: v7]
+  v5:i64 = phi [b0: v3], [b2: v8], [b3: v9], [b4: v10], [b5: v11]
+  v6:i64 = and v4, v1
+  v7:i64 = lshr v4, v2
+  switch v6, [0: b7, 1: b2, 2: b3, 3: b4, 4: b5, 5: b2], b6
+b2:
+  v8:i64 = add v5, v4
+  jump b1
+b3:
+  v9:i64 = xor v5, v7
+  jump b1
+b4:
+  v10:i64 = mul v5, v4
+  jump b1
+b5:
+  v11:i64 = sub v4, v5
+  jump b1
+b6:
+  v12:i64 = neg v5
+  ret v12
+b7:
+  ret v5
+}
+";
+    let mut main = String::from("export fn @main() -> i64 {\nb0:\n");
+    let programs = [0u64, 1, 0o1234, 0o4321, 0o54321, 0o6_1234, 0o7_4321, 0o1234_5123_4512, !0];
+    for (k, x) in programs.iter().enumerate() {
+        main += &format!("  v{}:i64 = iconst {}\n  v{}:i64 = call @f(v{0})\n", 2 * k, *x as i64, 2 * k + 1);
+        main += &format!("  call @print(v{})\n", 2 * k + 1);
+    }
+    main += "  v99:i64 = iconst 0\n  ret v99\n}\n";
+    // With the function that prints a number, of arith.
+    let arith = include_str!("arith.ry-ir");
+    let print = &arith[arith.find("data @nl").unwrap()..arith.find("fn @many").unwrap()];
+    let text = format!("{print}\n{f}{main}");
+    let m = parse::module(&text).unwrap();
+    let code = ryvex_x64::compile_function(m.function("f").unwrap()).unwrap().code;
+    // cmp r, 7
+    assert!(!code.windows(3).any(|w| w[0] == 0x83 && w[1] >= 0xf8 && w[2] == 7), "{code:02x?}");
+    check("all_in_a_table", &text);
+}

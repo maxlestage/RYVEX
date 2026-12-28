@@ -2930,10 +2930,12 @@ impl Lower<'_> {
     /// value `r`, or to `default`: the distance of the value from the start
     /// of the table, as an integer without a sign, is below the length of
     /// the table for the values in it only.
-    fn jump_table(&mut self, s: Size, r: Reg, table: &switches::Table, default: Block) {
-        let index = self.tmp(Class::Int);
-        // Of 32 bits, the copy clears the high half.
-        self.e(Inst::Mov { s, dst: index, src: r });
+    fn jump_table(&mut self, s: Size, r: Reg, table: &switches::Table, default: Option<Block>) {
+        let index = if table.low == 0 && s == Size::Q { r } else { self.tmp(Class::Int) };
+        if index != r {
+            // Of 32 bits, the copy clears the high half.
+            self.e(Inst::Mov { s, dst: index, src: r });
+        }
         let low = if s == Size::D { table.low as u32 as i32 as i64 } else { table.low as i64 };
         if let Ok(imm) = i32::try_from(low) {
             if imm != 0 {
@@ -2944,9 +2946,11 @@ impl Lower<'_> {
             self.e(Inst::MovImm { dst: tmp, imm: table.low });
             self.e(Inst::Alu { op: Alu::Sub, s, dst: index, src: tmp });
         }
-        self.e(Inst::CmpImm { s, a: index, imm: table.blocks.len() as i32 - 1 });
-        let target = self.block_index(default);
-        self.e(Inst::Jcc { cc: Cc::A, target });
+        if let Some(default) = default {
+            self.e(Inst::CmpImm { s, a: index, imm: table.blocks.len() as i32 - 1 });
+            let target = self.block_index(default);
+            self.e(Inst::Jcc { cc: Cc::A, target });
+        }
         let (base, to) = (self.tmp(Class::Int), self.tmp(Class::Int));
         let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
         let number = self.tables;
@@ -3060,8 +3064,9 @@ impl Lower<'_> {
                 let t = self.ty(x);
                 let s = op_size(t);
                 let r = self.reg(x);
-                if let Some(table) = self.p.table(&cases, default) {
-                    return self.jump_table(s, r, &table, default);
+                if let Some(mut table) = self.p.table(&cases, default) {
+                    let whole = self.p.whole_table(x, &mut table, default);
+                    return self.jump_table(s, r, &table, (!whole).then_some(default));
                 }
                 for (k, to) in cases {
                     match i32::try_from(k as i64)

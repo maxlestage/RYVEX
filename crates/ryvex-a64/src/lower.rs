@@ -2181,12 +2181,14 @@ impl Lower<'_> {
     /// A branch by a table ([`ryvex_codegen::switches`]) to the block of the
     /// value `r`, or to `default`: the distance of the value from the start
     /// of the table, as an integer without a sign, is below the length of
-    /// the table for the values in it only.
-    fn jump_table(&mut self, wide: bool, r: Reg, table: &switches::Table, default: Block) {
-        let index = self.tmp(Class::Int);
+    /// the table for the values in it only. No `default`: it has no other.
+    fn jump_table(&mut self, wide: bool, r: Reg, table: &switches::Table, default: Option<Block>) {
+        let index = if table.low == 0 && wide { r } else { self.tmp(Class::Int) };
         if table.low == 0 {
             // Of 32 bits, the copy clears the high half.
-            self.e(Inst::Mov { wide, dst: index, src: r });
+            if !wide {
+                self.e(Inst::Mov { wide, dst: index, src: r });
+            }
         } else if arith_imm(table.low) {
             self.e(Inst::AddImm { sub: true, wide, dst: index, a: r, imm: table.low as u32 });
         } else {
@@ -2194,16 +2196,18 @@ impl Lower<'_> {
             self.e(Inst::MovImm { dst: tmp, imm: table.low });
             self.e(Inst::Alu { op: AluOp::Sub, wide, dst: index, a: r, b: tmp });
         }
-        let last = table.blocks.len() as u64 - 1;
-        if arith_imm(last) {
-            self.e(Inst::CmpImm { wide, a: index, imm: last as u32 });
-        } else {
-            let tmp = self.tmp(Class::Int);
-            self.e(Inst::MovImm { dst: tmp, imm: last });
-            self.e(Inst::Cmp { wide, a: index, b: tmp });
+        if let Some(default) = default {
+            let last = table.blocks.len() as u64 - 1;
+            if arith_imm(last) {
+                self.e(Inst::CmpImm { wide, a: index, imm: last as u32 });
+            } else {
+                let tmp = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: tmp, imm: last });
+                self.e(Inst::Cmp { wide, a: index, b: tmp });
+            }
+            let target = self.block_index(default);
+            self.e(Inst::BCond { cond: Cond::Hi, target });
         }
-        let target = self.block_index(default);
-        self.e(Inst::BCond { cond: Cond::Hi, target });
         let (base, to) = (self.tmp(Class::Int), self.tmp(Class::Int));
         let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
         let number = self.tables;
@@ -2303,8 +2307,9 @@ impl Lower<'_> {
             Term::Switch(x, cases, default) => {
                 let t = self.ty(x);
                 let r = self.reg(x);
-                if let Some(table) = self.p.table(&cases, default) {
-                    return self.jump_table(wide(t), r, &table, default);
+                if let Some(mut table) = self.p.table(&cases, default) {
+                    let whole = self.p.whole_table(x, &mut table, default);
+                    return self.jump_table(wide(t), r, &table, (!whole).then_some(default));
                 }
                 for (k, to) in cases {
                     if arith_imm(k) {

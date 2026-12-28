@@ -9,6 +9,9 @@
 //! link time), lie outside the object, or are a NaN. Tables of constants made
 //! by front-ends (masks, lookup tables, the lanes of vector constants) are
 //! read this way, and what follows them can be folded in turn.
+//!
+//! A `switch` on a value read in such a table, at an index known only when
+//! the program runs, is made a `switch` on the index (`labels.rs`).
 
 use crate::util::{const_inst, float_of};
 use ryvex_ir::{ByteOrder, Data, Inst, Module, Type};
@@ -30,6 +33,7 @@ pub fn run_for(m: &mut Module, order: ByteOrder) -> bool {
     let mut changed = false;
     for f in &mut m.functions {
         let loads: Vec<_> = f.blocks.iter().flat_map(|b| b.insts.iter().copied()).collect();
+        changed |= crate::labels::run(f, &data, order);
         for v in loads {
             let Inst::Load(a, off) = *f.inst(v) else { continue };
             let Inst::Addr(name) = f.inst(a) else { continue };
@@ -62,7 +66,7 @@ pub fn run_for(m: &mut Module, order: ByteOrder) -> bool {
 }
 
 /// The bits of a `ty` at `off` in `d`, if they are known bytes.
-fn read(d: &Data, off: i32, ty: Type, order: ByteOrder) -> Option<u64> {
+pub(crate) fn read(d: &Data, off: i32, ty: Type, order: ByteOrder) -> Option<u64> {
     if ty == Type::Ptr {
         return None;
     }

@@ -4611,3 +4611,110 @@ b4:
     // The guard, the test in the loop and the one at its end.
     assert_eq!(branches(&m.functions[0]), 3, "{m}");
 }
+
+// --- constload, the tables of labels ---
+
+/// An interpreter with labels as values: each of its instructions reads the
+/// number of the next label in a table of 8 entries, by three bits of the
+/// program, and goes to the `switch`.
+fn interpreter(table: &str, index: &str) -> String {
+    format!(
+        "{table}
+export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 7
+  v2:i64 = iconst 3
+  v3:ptr = addr @next
+  v4:i64 = bitcast v3
+  v5:i64 = iconst 0
+  v6:i64 = {index} v0, v1
+  v7:i64 = shl v6, v2
+  v8:i64 = add v4, v7
+  v9:ptr = bitcast v8
+  v10:ptr = load v9
+  jump b1
+b1:
+  v11:i64 = phi [b0: v0], [b2: v20], [b3: v20], [b4: v20], [b5: v20]
+  v12:i64 = phi [b0: v5], [b2: v30], [b3: v31], [b4: v32], [b5: v33]
+  v13:ptr = phi [b0: v10], [b2: v25], [b3: v25], [b4: v25], [b5: v25]
+  v14:i64 = bitcast v13
+  v20:i64 = lshr v11, v2
+  v21:i64 = {index} v20, v1
+  v22:i64 = shl v21, v2
+  v23:i64 = add v22, v4
+  v24:ptr = bitcast v23
+  v25:ptr = load v24
+  switch v14, [1: b2, 2: b3, 3: b4, 4: b5, 0: b6], b7
+b2:
+  v30:i64 = add v12, v11
+  jump b1
+b3:
+  v31:i64 = xor v12, v20
+  jump b1
+b4:
+  v32:i64 = mul v12, v11
+  jump b1
+b5:
+  v33:i64 = sub v11, v12
+  jump b1
+b6:
+  ret v12
+b7:
+  v34:i64 = phi [b1: v12]
+  v35:i64 = add v34, v1
+  ret v35
+}}
+"
+    )
+}
+
+#[test]
+fn a_switch_on_what_a_table_holds_reads_the_index() {
+    let entries = |n: &[u8]| -> String { n.iter().map(|k| format!("\\x0{k}{}", "\\x00".repeat(7))).collect() };
+    let table = |kind: &str, n: &[u8]| format!("{kind} @next align 8 = \"{}\"\n", entries(n));
+    let full = table("data", &[0, 1, 2, 3, 4, 7, 1, 2]);
+    let switched = |m: &Module| {
+        let f = &m.functions[0];
+        let (x, cases) = f.blocks.iter().find_map(|b| match &b.term {
+            Term::Switch(x, cases, _) => Some((*x, cases.iter().map(|c| (c.0, c.1.0)).collect::<Vec<_>>())),
+            _ => None,
+        })?;
+        let Inst::Phi(incoming) = f.inst(x) else { return None };
+        incoming.iter().all(|e| matches!(f.inst(e.1), Inst::Bin(BinOp::And, ..))).then_some(cases)
+    };
+    let run_on = |text: &str| {
+        let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let mut after = before.clone();
+        constload::run(&mut after);
+        verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+        (before, after)
+    };
+    let (before, after) = run_on(&interpreter(&full, "and"));
+    assert_eq!(switched(&after), Some(vec![(0, 6), (1, 2), (2, 3), (3, 4), (4, 5), (6, 2), (7, 3)]), "{after}");
+    // The programs end by a 0, or by the number of no label.
+    for x in [0, 1, 0o1234, 0o4321, 0o6712, 0o54321, 0o1_2346_7123, 5, 0o51] {
+        let [a, b] = [&before, &after].map(|m| interp::run(m, "f", &[x], FUEL).unwrap().code);
+        assert_eq!(a, b, "of {x:#o}:\n{after}");
+    }
+    // A table that ends before the last index: what no program reads goes to
+    // the block of no label.
+    let (_, after) = run_on(&interpreter(&table("data", &[0, 1, 2, 3, 4]), "and"));
+    assert_eq!(switched(&after), Some(vec![(0, 6), (1, 2), (2, 3), (3, 4), (4, 5)]), "{after}");
+    // Zeros after the bytes are entries as well.
+    let zeros = format!("{} zeroes 24\n", table("data", &[0, 1, 2, 3, 4]).trim_end());
+    let (_, after) = run_on(&interpreter(&zeros, "and"));
+    let ends = vec![(0, 6), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 6), (7, 6)];
+    assert_eq!(switched(&after), Some(ends), "{after}");
+    // Not when the program may write the table, when another module may give
+    // it, when the index may be anything (`i << 3` is then the place of more
+    // than one `i`), nor when an entry is an address.
+    let address = format!("{} {{8: @f}}\n", full.trim_end());
+    for (table, index) in
+        [(table("data mut", &[0, 1, 2, 3, 4, 7, 1, 2]), "and"), (full.clone(), "or"), (address, "and")]
+    {
+        let (_, after) = run_on(&interpreter(&table, index));
+        assert_eq!(switched(&after), None, "{after}");
+        assert!(after.to_string().contains("switch v14"), "{after}");
+    }
+}

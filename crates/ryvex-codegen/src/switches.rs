@@ -100,6 +100,33 @@ pub fn table(cases: &[(u64, Block)], default: Block, least: usize) -> Option<Tab
     Some(Table { low, blocks })
 }
 
+/// Whether the table has an entry for each value `x`, that of the switch, may
+/// have, by the bits of the values it comes from. Entries for the default
+/// block are added after the last one, at most twice as many as there are.
+pub fn whole(f: &Function, x: Value, table: &mut Table, default: Block) -> bool {
+    if table.low != 0 {
+        return false;
+    }
+    let most = 3 * table.blocks.len() as u64;
+    let (mut last, mut seen, mut todo) = (0, std::collections::HashSet::new(), vec![x]);
+    while let Some(v) = todo.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        match f.inst(v) {
+            Inst::Phi(incoming) => todo.extend(incoming.iter().map(|e| e.1)),
+            _ => last |= ryvex_ir::analysis::possible_bits(f, v, 6),
+        }
+        if last >= most {
+            return false;
+        }
+    }
+    if last >= table.blocks.len() as u64 {
+        table.blocks.resize(last as usize + 1, default);
+    }
+    true
+}
+
 fn dense(cases: &[(u64, Block)], least: usize) -> bool {
     cases.len() >= least && cases[cases.len() - 1].0 - cases[0].0 < SPARSE * cases.len() as u64
 }
@@ -503,6 +530,46 @@ mod tests {
         assert!(table(&cases, b(7), 6).is_none(), "too few");
         assert!(table(&[(0, b(1)), (1, b(1)), (2, b(1)), (3, b(1)), (100, b(1))], b(7), 5).is_none(), "too far");
         assert!(table(&[(1, b(1)), (0, b(1)), (2, b(1)), (3, b(1)), (4, b(1))], b(7), 5).is_none(), "out of order");
+    }
+
+    /// Three bits have an entry each: nothing is to be compared. Entries for
+    /// the default block are added while they are few.
+    #[test]
+    fn a_table_of_all_the_values_there_may_be() {
+        let text = |mask: u64| {
+            format!(
+                "fn @f(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst {mask}
+  v2:i64 = and v0, v1
+  v3:i64 = param 1
+  jump b1
+b1:
+  v4:i64 = phi [b0: v2], [b2: v5]
+  switch v4, [0: b2, 1: b3, 2: b2, 3: b3, 4: b2], b3
+b2:
+  v6:i64 = and v3, v1
+  v5:i64 = xor v6, v2
+  jump b1
+b3:
+  ret v3
+}}
+"
+            )
+        };
+        for (mask, entries) in [(7, Some(8)), (4, Some(5)), (15, None), (!0, None)] {
+            let f = ryvex_ir::parse::module(&text(mask)).unwrap().functions.remove(0);
+            let Term::Switch(x, cases, default) = f.block(Block(1)).term.clone() else { panic!("a switch") };
+            let mut t = table(&cases, default, 5).unwrap();
+            let all = whole(&f, x, &mut t, default);
+            assert_eq!(all.then_some(t.blocks.len()), entries, "{mask}");
+            assert_eq!(t.blocks.len(), entries.unwrap_or(5), "{mask}");
+            assert!(t.blocks[5..].iter().all(|&b| b == default), "{mask}");
+            // Not where the table does not start at 0.
+            t.low = 1;
+            assert!(!whole(&f, x, &mut t, default));
+        }
     }
 
     #[test]
