@@ -14,6 +14,8 @@
 //! - `probes.cpp`, which says what its variables hold at each of its calls
 //!   of `probe`: whoever optimizes it, clang++, RYVEX or both, GDB prints
 //!   that or `<optimized out>`, never another value;
+//! - `names.cpp`: the names that `using namespace`, `using` and the other
+//!   names of namespaces bring in the unit and in a function;
 //! - the code (`.text`) is the same with `-g` and without, but for the
 //!   values that `narrow` keeps for a debugger, as in C.
 //!
@@ -39,7 +41,7 @@ impl TempDir {
         let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ir-debug-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
-        for file in ["shapes.h", "shapes.cpp", "probes.cpp", "scaled.swift", "weigh.rs"] {
+        for file in ["shapes.h", "shapes.cpp", "probes.cpp", "names.cpp", "scaled.swift", "weigh.rs"] {
             std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ir_debug").join(file), p.join(file))
                 .unwrap();
         }
@@ -224,6 +226,50 @@ fn a_debugger_shows_the_same_as_for_clang() {
         for part in ["add", "up", "block", "square", "area", "box", "main"] {
             let lines = |out: &str| -> Vec<String> { after(out, part).into_iter().map(|l| plain(l, dir)).collect() };
             assert_eq!(lines(&ours), lines(&theirs), "{clang}: {part}\n{ours}\n{theirs}");
+        }
+    }
+}
+
+const NAMES: &str = "\
+break names.cpp:21
+run
+echo [inner]\\n
+print far
+print close
+print twice(4)
+print other::far
+print sizeof(Box)
+ptype Box
+whatis b
+echo [end]\\n
+up
+echo [main]\\n
+print far
+print close
+print other::twice(3)
+print Box
+echo [end]\\n
+continue
+";
+
+/// The names of namespaces, as with clang; not those of a function in
+/// another.
+#[test]
+fn the_names_of_namespaces() {
+    let dir = &TempDir::new("names").0;
+    for clang in clangs() {
+        for level in ["-O0", "-O2"] {
+            run(dir, &format!("{clang} -g -O0 -fno-pie -S -emit-llvm names.cpp -o names.ll"));
+            ryvex(dir, &format!("ir build names.ll -g {level} -o ours"));
+            verify(&dir.join("ours"));
+        }
+        ryvex(dir, "ir build names.ll -g -O0 -o ours");
+        let Some(ours) = gdb(&dir.join("ours"), NAMES) else { return };
+        run(dir, &format!("{clang} -g -O0 -fno-pie -no-pie names.cpp -o theirs"));
+        let theirs = gdb(&dir.join("theirs"), NAMES).unwrap();
+        assert_eq!(after(&ours, "inner")[..4], ["$1 = 11", "$2 = 5", "$3 = 8", "$4 = 11"], "{clang}: {ours}");
+        for part in ["inner", "main"] {
+            assert_eq!(after(&ours, part), after(&theirs, part), "{clang}: {part}\n{ours}\n{theirs}");
         }
     }
 }

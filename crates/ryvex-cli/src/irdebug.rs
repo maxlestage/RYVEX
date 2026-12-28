@@ -14,13 +14,14 @@
 //! The entries are those the metadata describes, as LLVM writes them:
 //! namespaces, classes with their bases, their members and the declarations
 //! of their functions, enumerations, the variants of Rust, types with their
-//! qualifiers, variables, functions. Only what a function, a variable of the
-//! module or one of their types names is written. Not written: what is
-//! imported (`using namespace`), the types of Swift beyond their names and
-//! their sizes (their members are not in the metadata: the numbers and
-//! `Bool` are known by their names), thread-local places, a location made
-//! with operations that are not known here. The metadata is read as it
-//! comes, cycles, missing nodes and all: what cannot be read is left out.
+//! qualifiers, variables, functions, names brought from another namespace
+//! (`using namespace`). Only what a function, a variable of the module, one
+//! of these names or one of their types names is written. Not written: the
+//! types of Swift beyond their names and their sizes (their members are not
+//! in the metadata: the numbers and `Bool` are known by their names),
+//! thread-local places, a location made with operations that are not known
+//! here. The metadata is read as it comes, cycles, missing nodes and all:
+//! what cannot be read is left out.
 
 use crate::cdebug::{self, Places, ROW_CALL, ROW_END, ROW_START, Row, Track};
 use ryvex_codegen::Target;
@@ -37,6 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod tag {
     pub const ENUMERATION_TYPE: u64 = 0x04;
     pub const FORMAL_PARAMETER: u64 = 0x05;
+    pub const IMPORTED_DECLARATION: u64 = 0x08;
     pub const LEXICAL_BLOCK: u64 = 0x0b;
     pub const MEMBER: u64 = 0x0d;
     pub const STRUCTURE_TYPE: u64 = 0x13;
@@ -54,6 +56,7 @@ mod tag {
     pub const VARIANT_PART: u64 = 0x33;
     pub const VARIABLE: u64 = 0x34;
     pub const NAMESPACE: u64 = 0x39;
+    pub const IMPORTED_MODULE: u64 = 0x3a;
 }
 
 mod at {
@@ -65,6 +68,7 @@ mod at {
     pub const HIGH_PC: u64 = 0x12;
     pub const DISCR: u64 = 0x15;
     pub const DISCR_VALUE: u64 = 0x16;
+    pub const IMPORT: u64 = 0x18;
     pub const CONTAINING_TYPE: u64 = 0x1d;
     pub const CONST_VALUE: u64 = 0x1c;
     pub const INLINE: u64 = 0x20;
@@ -123,6 +127,7 @@ pub fn object(module: &ryvex_ir::Module, info: &DebugInfo, target: Target, optim
             }
         }
         w.globals();
+        w.imports();
         w.fill();
         let unit = dw::Unit {
             files: w.files.names,
@@ -832,7 +837,7 @@ impl<'a> Writer<'a> {
 
     fn global(&mut self, symbol: Option<&str>, expression: NodeId) {
         let Some(pair) = self.meta.node(expression) else { return };
-        let Some((_, var)) = pair.node("var").and_then(|v| Some((v, self.meta.node(v)?))) else { return };
+        let Some((id, var)) = pair.node("var").and_then(|v| Some((v, self.meta.node(v)?))) else { return };
         if var.kind != "DIGlobalVariable" {
             return;
         }
@@ -888,6 +893,69 @@ impl<'a> Writer<'a> {
         if let Some(location) = location {
             self.set(e, at::LOCATION, location);
         }
+        self.of_node.insert(id, Some(e));
+    }
+
+    // --- Names of another scope --------------------------------------------------------
+
+    /// What `using namespace`, `using` and the other names of namespaces
+    /// bring in a scope: in the unit or a namespace, or in the functions.
+    fn imports(&mut self) {
+        let items = |id: NodeId, field: &str| self.meta.node(id).map(|n| n.items(field)).unwrap_or_default();
+        let units = self.meta.units().into_iter().flat_map(|u| items(u, "imports"));
+        let functions = self.info.bodies.iter().flat_map(|b| items(b.subprogram, "retainedNodes"));
+        let all: Vec<NodeId> = units.chain(functions).flatten().collect();
+        let mut made: HashMap<NodeId, EntryId> = HashMap::new();
+        for id in all {
+            if made.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.meta.node(id).filter(|n| n.kind == "DIImportedEntity") else { continue };
+            let tag = match node.word("tag") {
+                Some("DW_TAG_imported_module") => tag::IMPORTED_MODULE,
+                Some("DW_TAG_imported_declaration") => tag::IMPORTED_DECLARATION,
+                _ => continue,
+            };
+            let Some(entity) = node.node("entity") else { continue };
+            let what = match self.meta.node(entity).map(|n| n.kind) {
+                Some("DIImportedEntity") => made.get(&entity).copied(),
+                Some("DIGlobalVariable") => self.of_node.get(&entity).copied().flatten(),
+                Some("DISubprogram") => self.of_scope.get(&entity).copied().or_else(|| self.declared(entity)),
+                Some(_) => self.type_of(entity),
+                None => None,
+            };
+            let Some(what) = what else { continue };
+            for around in self.importing(node.node("scope")) {
+                let e = self.add(tag, around);
+                self.set_text(e, at::NAME, node.text("name"));
+                self.set(e, at::IMPORT, Attr::Entry(what));
+                self.set_place(e, &node);
+                made.insert(id, e);
+            }
+        }
+    }
+
+    /// The entries of the scope of an imported name: none for the unit; for
+    /// a block without an entry, that of the nearest around it. A function
+    /// has one where it is compiled and one where it is inlined.
+    fn importing(&mut self, scope: Option<NodeId>) -> Vec<Option<EntryId>> {
+        let mut next = scope;
+        for _ in 0..DEPTH {
+            let Some((id, node)) = next.and_then(|id| Some((id, self.meta.node(id)?))) else { break };
+            match node.kind {
+                "DISubprogram" | "DILexicalBlock" | "DILexicalBlockFile" => {
+                    let found = [self.of_scope.get(&id), self.abstracts.get(&id)];
+                    let found: Vec<_> = found.into_iter().flatten().map(|&e| Some(e)).collect();
+                    if !found.is_empty() || node.kind == "DISubprogram" {
+                        return found;
+                    }
+                    next = node.node("scope");
+                }
+                "DINamespace" => return vec![self.type_of(id)],
+                _ => break,
+            }
+        }
+        vec![None]
     }
 
     // --- Functions -------------------------------------------------------------------
