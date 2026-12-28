@@ -456,12 +456,19 @@ pub fn stack_realign(module: &llvm::Module) -> bool {
 /// `"frame-pointer"="all"` (or `"non-leaf"`), which clang writes at `-O0` on
 /// Linux and with `-fno-omit-frame-pointer`: the code of the module is then
 /// made with a frame pointer in every function
-/// ([`ryvex_codegen::frame_pointer`], which those of x86-64 and RISC-V read).
+/// ([`ryvex_codegen::frame_pointer`], which those of x86-64, AArch64 and
+/// RISC-V read). On AArch64, `"non-leaf"`, which clang writes at every
+/// level, is what the backend does without being asked.
 pub fn frame_pointer(module: &llvm::Module) -> bool {
-    module
-        .functions
-        .iter()
-        .any(|f| !f.is_declaration() && matches!(f.string_attr(module, "frame-pointer"), Some("all" | "non-leaf")))
+    let aarch64 = module.triple.as_deref().and_then(triple_arch) == Some(Arch::Aarch64);
+    module.functions.iter().any(|f| {
+        !f.is_declaration()
+            && match f.string_attr(module, "frame-pointer") {
+                Some("all") => true,
+                Some("non-leaf") => !aarch64,
+                _ => false,
+            }
+    })
 }
 
 /// Whether the functions the module defines may use the red zone of x86-64:

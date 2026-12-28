@@ -1055,6 +1055,25 @@ pub struct Frame {
     /// prologue, and its outgoing arguments take `outgoing` bytes at sp.
     pub fp_based: bool,
     pub outgoing: u32,
+    pub layout: Layout,
+}
+
+/// Where a function keeps x29 and x30 (but on Windows, whose prologue is in
+/// [`crate::windows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// At the top of the frame, pushed first: `stp x29, x30, [sp, #-16]!;
+    /// mov x29, sp; sub sp, sp, #size`.
+    Top,
+    /// Right above the outgoing arguments, in a frame of this many bytes:
+    /// `stp x29, x30, [sp, #-total]!; mov x29, sp`, or with outgoing
+    /// arguments `sub sp, sp, #total; stp x29, x30, [sp, #outgoing]; add
+    /// x29, sp, #outgoing`. What a function that moves sp keeps is above
+    /// x29, where the offsets of loads and stores reach far.
+    Bottom(u32),
+    /// Where they are: a function that calls nothing takes `size` bytes of
+    /// the stack, if it needs any.
+    Leaf,
 }
 
 impl Frame {
@@ -1071,6 +1090,7 @@ impl Frame {
             epilogue: None,
             fp_based: false,
             outgoing: 0,
+            layout: Layout::Top,
         }
     }
 }
@@ -1109,7 +1129,40 @@ impl Frame {
     /// The base register and offset of what is `off` bytes above sp after
     /// the prologue: sp, or x29 in a function that moves sp.
     pub fn from_base(&self, off: i64) -> (u8, i64) {
-        if self.fp_based { (FP, off - self.size as i64) } else { (SP, off) }
+        match self.layout {
+            _ if !self.fp_based => (SP, off),
+            Layout::Bottom(_) => (FP, off - self.outgoing as i64),
+            _ => (FP, off - self.size as i64),
+        }
+    }
+
+    /// The bytes from sp after the prologue to sp on entry.
+    fn total(&self) -> u32 {
+        match self.layout {
+            Layout::Top => self.size + 16,
+            Layout::Bottom(total) => total,
+            Layout::Leaf => self.size,
+        }
+    }
+
+    /// Whether one instruction moves sp by the whole frame and accesses the
+    /// first pair at its bottom: x29 and x30, or in a leaf the first two
+    /// registers saved.
+    fn at_once(&self) -> bool {
+        // The reach of `ldp`: 504 bytes.
+        match self.layout {
+            Layout::Top => false,
+            Layout::Bottom(total) => self.outgoing == 0 && total <= 504,
+            Layout::Leaf => self.size <= 504 && self.save_base == 0 && self.saved_pairs().first() == Some(&(0, true)),
+        }
+    }
+
+    /// The base register and offset of the first argument on the stack.
+    fn arguments(&self) -> (u32, i64) {
+        match self.layout {
+            Layout::Leaf => (SP as u32, self.size as i64),
+            _ => (FP as u32, self.args_at as i64),
+        }
     }
 }
 
@@ -1531,23 +1584,140 @@ impl Asm {
         }
     }
 
+    /// `stp` that takes `by` bytes of the stack first, or `ldp` that gives
+    /// them back after.
+    fn pair_moving_sp(&mut self, regs: [u8; 2], load: bool, by: u32) {
+        let m = if regs[0] >= V0 { Mem::D } else { Mem::X };
+        let [a, b] = regs.map(|r| Asm::reg_num(Reg::phys(r)));
+        // The offset form, its bits 23 and 24 (01: after; 11: before; 10:
+        // sp left as it is).
+        let word = mem_pair(m, load, a, b, SP as u32, if load { by as i32 } else { -(by as i32) });
+        self.w((word & !(3 << 23)) | if load { 1 << 23 } else { 3 << 23 });
+    }
+
+    /// The prologue, and its rules for the unwinder: the frame address is
+    /// sp and the bytes taken, then x29 and what is above it, as the body
+    /// may move sp; a register is saved from the instruction after the one
+    /// that writes it.
+    pub fn prologue(&mut self, frame: &Frame) {
+        let total = frame.total();
+        let at_once = frame.at_once();
+        let mut pairs = frame.saved_pairs();
+        let rules = |asm: &mut Asm, rules: &[Cfi]| {
+            let at = asm.code.len() as u32;
+            asm.unwind.cfi.extend(rules.iter().map(|&c| (at, c)));
+        };
+        let saved = |k: usize| Cfi::Saved(dwarf(frame.saved[k]), total - frame.save_base - 8 * k as u32);
+        match frame.layout {
+            Layout::Top => {
+                self.w(PUSH_FP_LR);
+                rules(self, &[Cfi::DefCfaOffset(16), Cfi::Saved(FP, 16), Cfi::Saved(LR, 8)]);
+                self.w(add_imm(true, false, FP as u32, SP as u32, 0, false));
+                rules(self, &[Cfi::DefCfaRegister(FP)]);
+                if frame.size > 0 {
+                    self.add_any(true, SP as u32, SP as u32, frame.size as u64);
+                }
+            }
+            Layout::Bottom(_) => {
+                let record = frame.outgoing;
+                let there = [Cfi::Saved(FP, total - record), Cfi::Saved(LR, total - record - 8)];
+                if at_once {
+                    self.pair_moving_sp([FP, LR], false, total);
+                    rules(self, &[Cfi::DefCfaOffset(total)]);
+                } else {
+                    self.add_any(true, SP as u32, SP as u32, total as u64);
+                    rules(self, &[Cfi::DefCfaOffset(total)]);
+                    self.save(&[FP, LR], false, SP as u32, record as i64);
+                }
+                rules(self, &there);
+                self.w(add_imm(true, false, FP as u32, SP as u32, record, false));
+                rules(self, &[Cfi::DefCfa(FP, total - record)]);
+            }
+            Layout::Leaf if at_once => {
+                pairs.remove(0);
+                self.pair_moving_sp([frame.saved[0], frame.saved[1]], false, total);
+                rules(self, &[Cfi::DefCfaOffset(total), saved(0), saved(1)]);
+            }
+            Layout::Leaf if total > 0 => {
+                self.add_any(true, SP as u32, SP as u32, total as u64);
+                rules(self, &[Cfi::DefCfaOffset(total)]);
+            }
+            Layout::Leaf => {}
+        }
+        for (i, two) in pairs {
+            let regs = &frame.saved[i..i + 1 + two as usize];
+            self.save(regs, false, SP as u32, frame.save_base as i64 + 8 * i as i64);
+            rules(self, &(i..i + regs.len()).map(saved).collect::<Vec<_>>());
+        }
+    }
+
     /// The epilogue: saved registers back, sp and x29, x30 restored. The
     /// rules of the unwinder follow: the registers are back before sp
     /// leaves their copies below it, the frame address is sp once x29 and
     /// x30 are back; the code after the `ret` that follows has the rules of
     /// before.
     pub fn epilogue(&mut self, frame: &Frame) {
-        for (i, two) in frame.saved_pairs() {
+        let (total, at_once) = (frame.total(), frame.at_once());
+        if total == 0 {
+            return;
+        }
+        let mut pairs = frame.saved_pairs();
+        if at_once && frame.layout == Layout::Leaf {
+            pairs.remove(0);
+        }
+        for (i, two) in pairs {
             let (base, off) = frame.from_base(frame.save_base as i64 + 8 * i as i64);
             self.save(&frame.saved[i..i + 1 + two as usize], true, base as u32, off);
         }
         let at = self.code.len() as u32;
         self.unwind.cfi.push((at, Cfi::Remember));
-        self.unwind.cfi.extend(frame.saved.iter().map(|&r| (at, Cfi::Restored(dwarf(r)))));
-        self.w(add_imm(true, false, SP as u32, FP as u32, 0, false)); // mov sp, x29
-        self.w(POP_FP_LR);
+        let back = |asm: &mut Asm, first: usize| {
+            let at = asm.code.len() as u32;
+            asm.unwind.cfi.extend(frame.saved.iter().skip(first).map(|&r| (at, Cfi::Restored(dwarf(r)))));
+        };
+        match frame.layout {
+            Layout::Top => {
+                back(self, 0);
+                // sp is there already where nothing moved it.
+                if frame.size > 0 || frame.fp_based {
+                    self.w(add_imm(true, false, SP as u32, FP as u32, 0, false)); // mov sp, x29
+                }
+                self.w(POP_FP_LR);
+            }
+            Layout::Bottom(_) => {
+                back(self, 0);
+                let record = frame.outgoing;
+                if frame.fp_based {
+                    self.add_any(record > 0, SP as u32, FP as u32, record as u64);
+                }
+                if at_once {
+                    self.pair_moving_sp([FP, LR], true, total);
+                } else {
+                    // The frame address is that of sp while x29 comes back.
+                    let at = self.code.len() as u32;
+                    self.unwind.cfi.push((at, Cfi::DefCfa(SP, total)));
+                    self.save(&[FP, LR], true, SP as u32, record as i64);
+                    let at = self.code.len() as u32;
+                    self.unwind.cfi.extend([Cfi::Restored(FP), Cfi::Restored(LR)].map(|c| (at, c)));
+                    self.add_any(false, SP as u32, SP as u32, total as u64);
+                }
+            }
+            Layout::Leaf if at_once => {
+                back(self, 2);
+                self.pair_moving_sp([frame.saved[0], frame.saved[1]], true, total);
+                let at = self.code.len() as u32;
+                self.unwind.cfi.extend(frame.saved[..2].iter().map(|&r| (at, Cfi::Restored(dwarf(r)))));
+            }
+            Layout::Leaf => {
+                back(self, 0);
+                self.add_any(false, SP as u32, SP as u32, total as u64);
+            }
+        }
         let at = self.code.len() as u32;
-        self.unwind.cfi.extend([Cfi::DefCfa(SP, 0), Cfi::Restored(FP), Cfi::Restored(LR)].map(|c| (at, c)));
+        self.unwind.cfi.push((at, Cfi::DefCfa(SP, 0)));
+        if frame.layout != Layout::Leaf && !matches!(frame.layout, Layout::Bottom(_) if !at_once) {
+            self.unwind.cfi.extend([Cfi::Restored(FP), Cfi::Restored(LR)].map(|c| (at, c)));
+        }
         self.unwind.cfi.push((at + 4, Cfi::Restore));
     }
 
@@ -1689,7 +1859,10 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.add_any(off < 0, gpr(*dst), base as u32, off.unsigned_abs())
             }
-            Inst::AddrArgs { dst } => self.add_any(false, gpr(*dst), FP as u32, frame.args_at as u64),
+            Inst::AddrArgs { dst } => {
+                let (base, off) = frame.arguments();
+                self.add_any(false, gpr(*dst), base, off as u64)
+            }
             Inst::StackAlloc { size, align, dst } => {
                 let (n, d) = (gpr(*size), gpr(*dst));
                 // The size rounded to 16, with room to align above 16.
@@ -1749,7 +1922,8 @@ impl Asm {
             }
             Inst::VSplatBit { ones, dst } => self.w(if *ones { 0x6f07_e7e0 } else { 0x6f00_e400 } | fpr(*dst)),
             Inst::LoadArg { m, dst, off } => {
-                self.mem(*m, true, Asm::reg_num(*dst), FP as u32, frame.args_at as i64 + *off as i64)
+                let (base, at) = frame.arguments();
+                self.mem(*m, true, Asm::reg_num(*dst), base, at + *off as i64)
             }
             Inst::StoreArg { m, src, off } => self.mem(*m, false, Asm::reg_num(*src), SP as u32, *off as i64),
             Inst::AddrSym { dst, sym } => {

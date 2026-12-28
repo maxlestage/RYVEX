@@ -131,9 +131,12 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    as the frame pointer of every function, or not, as clang: kept at
                    -O0 on Linux and FreeBSD, left out otherwise (one more register), always
                    kept on macOS and in a function that moves its stack pointer
-                   (alloca, arrays of variable length); no effect on the other targets;
-                   -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer: accepted, it
-                   is kept or not in the functions that call nothing as in the others
+                   (alloca, arrays of variable length). AArch64: x29 kept in the
+                   functions that call nothing too, or not; the others always keep
+                   it. No effect on the other targets
+  -mno-omit-leaf-frame-pointer, -momit-leaf-frame-pointer   AArch64: x29 kept in the
+                   functions that call nothing, or not; accepted on the other targets,
+                   where these functions are as the others
   -fstack-clash-protection   x86-64: a frame of a page or more, and alloca, touch each
                    page of the stack in turn, so that none goes past the guard page
                    (Windows: always so; no effect on the other architectures)
@@ -502,7 +505,7 @@ impl Output {
 /// Whether the backend of `arch` keeps a frame pointer where it is asked
 /// ([`ryvex_codegen::frame_pointer`]).
 pub fn frame_pointer_kept(arch: Arch) -> bool {
-    matches!(arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32)
+    matches!(arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Riscv32)
 }
 
 impl Line {

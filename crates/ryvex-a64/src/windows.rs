@@ -504,6 +504,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         epilogue: Some(blocks),
         fp_based: dynamic,
         outgoing,
+        layout: crate::inst::Layout::Top,
     };
     let (prologue, epilogue) = shape.steps().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
     // The blocks laid out as on Linux (see [`crate::Placement`]), the

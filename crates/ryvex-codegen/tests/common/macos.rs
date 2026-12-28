@@ -1081,7 +1081,9 @@ pub fn check_unwinding(arch: Arch, name: &str, code: &[u8], encoding: u32) -> Ve
     let entry = at_entry(arch);
     let mut m = entry.clone();
     let (stored, len) = run_prologue(arch, code, &mut m);
-    assert!(len >= if arch == Arch::X86_64 { 4 } else { 8 }, "{name}: no prologue");
+    // A leaf of arm64 without a frame: FRAMELESS, of no byte.
+    let frameless = arch == Arch::Aarch64 && encoding == 0x0200_0000;
+    assert!(frameless || len >= if arch == Arch::X86_64 { 4 } else { 8 }, "{name}: no prologue");
     for &r in &stored {
         m.regs.insert(r, 0xdead_0000 + r as u64);
     }

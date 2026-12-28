@@ -5,7 +5,9 @@
 //! debugger can walk without the tables of unwinding.
 //!
 //! The backends of x86-64 and of RISC-V read it (there, s0 is the address of
-//! the top of the frame, below which ra and the s0 of the caller are). Off by default: a function that does
+//! the top of the frame, below which ra and the s0 of the caller are); that of
+//! AArch64, where x29 points to a frame in every function that calls, gives
+//! one to those that call nothing too. Off by default: a function that does
 //! not move its stack pointer reaches its frame from rsp, as clang does at
 //! `-O2` on Linux, FreeBSD and Windows, and rbp (s0) is one more register to
 //! keep values in. macOS keeps the frame pointer in every function

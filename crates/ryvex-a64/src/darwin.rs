@@ -5,15 +5,16 @@
 //! - The arguments a function takes after its named parameters (`printf`)
 //!   all go on the stack, 8 bytes each, even when registers are left.
 //! - x18 belongs to the system: the backend never uses it, on any system.
-//! - x29 always points to the saved x29 and x30 of the frame, which every
-//!   function of the backend keeps.
+//! - x29 always points to the saved x29 and x30 of the innermost frame: every
+//!   function of the backend has one, but those that call nothing and need no
+//!   memory of the stack, which leave x29, x30 and sp as they are.
 //! - The address of a symbol the module does not define is read from the
 //!   global offset table: the symbol may be in another image (libSystem).
 //! - `sys` operations call libSystem, and the program starts at `main` (see
 //!   [`ryvex_codegen::darwin`]).
 //! - The unwinding tables are those of Mach-O ([`ryvex_codegen::macho_unwind`]):
-//!   an entry of compact unwinding information per function. Its frame is
-//!   one the `FRAME` mode describes: the registers it saves are right below
+//!   an entry of compact unwinding information per function: `FRAMELESS`
+//!   without a frame, otherwise its frame is one the `FRAME` mode describes: the registers it saves are right below
 //!   the x29 and x30 of the frame, by pairs, in the order of the encoding
 //!   ([`saved_registers`]).
 //!

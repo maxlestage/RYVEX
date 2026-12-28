@@ -249,7 +249,8 @@ Options of build:
                    x86-64 and RISC-V: rbp (s0) kept as the frame pointer of every
                    function, or not (as ryvex cc --help says); without them, as LLVM IR
                    asks (the attribute \"frame-pointer\"=\"all\" of one of its functions,
-                   as clang writes it at -O0 on Linux), else not. Accepted with no effect
+                   as clang writes it at -O0 on Linux), else not. AArch64: x29 kept in
+                   the functions that call nothing too, or not. Accepted with no effect
                    for the other targets
   -mthumb, -marm   armv7: the code in Thumb-2 or in A32; without them, as LLVM IR
                    says (\"+thumb-mode\" in the \"target-features\" of its functions, or

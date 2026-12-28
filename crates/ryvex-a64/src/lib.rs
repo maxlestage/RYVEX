@@ -17,7 +17,7 @@ use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
-use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
+use ryvex_codegen::unwind::{Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -112,12 +112,13 @@ pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledF
 /// instruction of the prologue and of the epilogues, its calls and its
 /// landing blocks.
 ///
-/// The frame address (CFA) is sp on entry, sp + 16 after `stp x29, x30`,
-/// then x29 + 16 until the epilogue: the body may move sp as it likes. x29
-/// and x30 are saved at CFA - 16 and CFA - 8, the other registers below,
-/// from the instruction after the one that writes each. On macOS they are
-/// right below x29, as a compact encoding of the `FRAME` mode describes
-/// them (see [`darwin::saved_registers`]).
+/// The frame address (CFA) is sp on entry, then sp and the bytes the
+/// prologue takes, then a constant above x29 until the epilogue: the body
+/// may move sp as it likes. A function that calls nothing leaves x29 and
+/// x30 as they are, but where a frame pointer is asked
+/// ([`ryvex_codegen::frame_pointer`]). On macOS x29 and x30 are at CFA - 16
+/// and CFA - 8 and the registers saved right below, as a compact encoding
+/// of the `FRAME` mode describes them (see [`darwin::saved_registers`]).
 ///
 /// The address of a symbol for which `got` is true is read from the global
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
@@ -144,8 +145,9 @@ fn compile_function_unwind(
     }
     let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice() }, &mut lowered.code);
     pairs::merge(&mut lowered.code.blocks);
-    // The frame, from sp up: outgoing arguments, spills, slots, saved
-    // registers; then x29 and x30.
+    // The frame, from sp up: outgoing arguments, x29 and x30, saved
+    // registers, spills, slots; or outgoing arguments, spills, slots, saved
+    // registers, x29 and x30 (see [`Layout`]).
     let mut saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
     let darwin = matches!(conv, lower::Conv::Darwin { .. });
     if darwin {
@@ -154,27 +156,76 @@ fn compile_function_unwind(
     // A function that moves sp keeps its outgoing arguments at sp, the
     // memory of its `alloca`s above them, and its frame from x29.
     let fp_based = f.uses_dynamic_stack();
-    let outgoing = if fp_based { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
-    let spill_base = outgoing;
+    let has = |p: fn(&Inst) -> bool| lowered.code.blocks.iter().flat_map(|b| &b.insts).any(p);
+    // What makes x30 other than the return address, needs x29, or may.
+    let leaf = !fp_based
+        && !ryvex_codegen::frame_pointer::current()
+        && !has(|i| {
+            matches!(
+                i,
+                Inst::CallSym { .. }
+                    | Inst::CallReg { .. }
+                    | Inst::Asm(_)
+                    | Inst::AddrArgs { .. }
+                    | Inst::SetJmp
+                    | Inst::LongJmp
+                    | Inst::Landing
+                    | Inst::UnwindTo { .. }
+                    | Inst::StackAlloc { .. }
+                    | Inst::ReadSp { .. }
+                    | Inst::WriteSp { .. }
+            )
+        });
+    // x29 and x30 right above the outgoing arguments: not where the address
+    // of the arguments is read, from which the front-ends find the two
+    // (`__builtin_return_address`) at the top of the frame, nor in a
+    // function with a canary that takes memory from the stack: that memory
+    // is below them, and the canary is above.
+    let guarded = ryvex_codegen::stack_protector::guard_slot(&prepared.func).is_some();
+    let bottom = !darwin && !(fp_based && guarded) && !has(|i| matches!(i, Inst::AddrArgs { .. }));
+    let outgoing = if fp_based || bottom { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     // sp is aligned to 16 (and x29, `size` bytes above it): a slot aligned
     // beyond has its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the last, nearest
     // to them.
     overalign::check_frame("AArch64", &f.name, &lowered.slots, alloc.spill_slots, lowered.outgoing, u32::MAX.into())?;
-    let mut off = spill_base + 8 * alloc.spill_slots;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
-    let mut slot_offsets = vec![0; slot_places.len()];
     let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
-    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, true) {
-        let place = &slot_places[i];
-        off = off.next_multiple_of(place.align);
-        slot_offsets[i] = off;
-        off += place.bytes;
-    }
-    let save_base = off.next_multiple_of(8);
-    let size = (save_base + 8 * saved.len() as u32).next_multiple_of(16);
-    // On macOS the saved registers end at x29, whatever the padding.
-    let save_base = if darwin { size - 8 * saved.len() as u32 } else { save_base };
+    let slot_order = ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, true);
+    let above = |spill_base: u32| {
+        let mut off = spill_base + 8 * alloc.spill_slots;
+        let mut slot_offsets = vec![0; slot_places.len()];
+        for &i in &slot_order {
+            let place = &slot_places[i];
+            off = off.next_multiple_of(place.align);
+            slot_offsets[i] = off;
+            off += place.bytes;
+        }
+        (slot_offsets, off)
+    };
+    // The registers saved are at the bottom, where `stp` and `ldp` reach
+    // them, when one instruction moves sp by the whole frame and one more
+    // reaches x29 and x30: otherwise these are pushed first, and the
+    // registers saved are at the top.
+    let saved_bytes = 8 * saved.len() as u32;
+    let low = [(leaf, Layout::Leaf, 0), (bottom, Layout::Bottom(0), 16)].into_iter().find(|l| l.0).and_then(|l| {
+        let save_base = outgoing + l.2;
+        let (slot_offsets, end) = above(save_base + saved_bytes);
+        let total = end.next_multiple_of(16);
+        // A leaf of macOS that has a frame has the one of every function.
+        let fits = total < 4096 && outgoing <= 504 && !(darwin && total > 0);
+        let layout = if l.1 == Layout::Leaf { l.1 } else { Layout::Bottom(total) };
+        fits.then_some((layout, save_base, save_base + saved_bytes, slot_offsets, total))
+    });
+    let (layout, save_base, spill_base, slot_offsets, size) = low.unwrap_or_else(|| {
+        let (slot_offsets, end) = above(outgoing);
+        let save_base = end.next_multiple_of(8);
+        let size = (save_base + saved_bytes).next_multiple_of(16);
+        // On macOS the saved registers end at x29, whatever the padding.
+        let save_base = if darwin { size - saved_bytes } else { save_base };
+        (Layout::Top, save_base, outgoing, slot_offsets, size)
+    });
+    let args_at = if let Layout::Bottom(total) = layout { total - outgoing } else { 16 };
     let frame = Frame {
         slot_offsets,
         slot_places,
@@ -182,32 +233,17 @@ fn compile_function_unwind(
         saved,
         save_base,
         size,
-        args_at: 16,
+        args_at,
         epilogue: None,
         fp_based,
         outgoing,
+        layout,
     };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map) = assemble(&lowered.code.blocks, &placement, &frame, None, |asm| {
         asm.unwind = Unwind::of(&prepared.func);
-        // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp,
-        // size; save registers.
-        asm.w(PUSH_FP_LR);
-        asm.unwind.cfi.extend([Cfi::DefCfaOffset(16), Cfi::Saved(FP, 16), Cfi::Saved(LR, 8)].map(|c| (4, c)));
-        asm.w(add_imm(true, false, FP as u32, SP as u32, 0, false));
-        asm.unwind.cfi.push((8, Cfi::DefCfaRegister(FP)));
-        if frame.size > 0 {
-            asm.add_any(true, SP as u32, SP as u32, frame.size as u64);
-        }
-        for (i, two) in frame.saved_pairs() {
-            let regs = &frame.saved[i..i + 1 + two as usize];
-            asm.save(regs, false, SP as u32, frame.save_base as i64 + 8 * i as i64);
-            for (k, &r) in regs.iter().enumerate() {
-                let below = 16 + frame.size - frame.save_base - 8 * (i + k) as u32;
-                asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), below)));
-            }
-        }
+        asm.prologue(&frame);
     })
     .map_err(|far| far.error(&f.name))?;
     // The values are in their registers, or in their spill slots above sp.
@@ -529,6 +565,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::unwind::Cfi;
 
     /// x18 is the platform's register (macOS forbids its use, Linux may give
     /// it a meaning): nothing is ever put in it. The frame pointer, the link
@@ -569,72 +606,262 @@ b4:
   resume v6
 }";
 
-    /// What the unwinder is told of a function, checked against its code:
-    /// each rule holds from the instruction after the one it describes, each
-    /// call has its word, the call that may unwind has its landing block.
+    /// The registers of a function and its stack while its prologue and its
+    /// epilogues run: a value is the register (31: sp, a number) that held
+    /// it on entry.
+    #[derive(Clone)]
+    struct Machine {
+        sp: i64,
+        /// x29, where it is not that of the caller.
+        fp: Option<i64>,
+        regs: std::collections::HashMap<u8, u8>,
+        memory: std::collections::HashMap<i64, u8>,
+    }
+
+    impl Machine {
+        /// Runs an instruction of a prologue or of an epilogue; false for
+        /// any other. sp is 0 on entry.
+        fn step(&mut self, w: u32) -> bool {
+            let (rd, rn, rt2) = (w as u8 & 31, (w >> 5) as u8 & 31, (w >> 10) as u8 & 31);
+            let base = if rn == 29 { self.fp } else { Some(self.sp) };
+            let load = w >> 22 & 1 == 1;
+            // The registers of the caller, with the numbers of DWARF.
+            let float = w >> 26 & 1 == 1;
+            let caller = |r: u8| if float { (8..16).contains(&r) } else { (19..31).contains(&r) };
+            let names = |r: u8| if float { 64 + r } else { r };
+            let (at, regs, writeback) = if w & 0xfb80_0000 == 0xa980_0000
+                || w & 0xfb80_0000 == 0xa880_0000
+                || w & 0xfb80_0000 == 0xa900_0000
+                || (w & 0xfb80_0000) | 0x8000_0000 == 0xe900_0000
+            {
+                // stp / ldp of x, or of d (0x6d...), by the way sp moves.
+                let by = (((w >> 15 & 0x7f) as i64) << 57 >> 57) * 8;
+                let (before, moves) = (w >> 24 & 1 == 1, w >> 23 & 1 == 1);
+                (if before { by } else { 0 }, vec![rd, rt2], moves.then_some(by))
+            } else if w & 0xfb80_0000 == 0xf900_0000 {
+                (8 * (w >> 10 & 0xfff) as i64, vec![rd], None)
+            } else if w & 0xff00_0000 == 0x9100_0000 || w & 0xff00_0000 == 0xd100_0000 {
+                // add / sub of an immediate, `mov` from and to sp.
+                let imm = ((w >> 10 & 0xfff) << if w >> 22 & 1 == 1 { 12 } else { 0 }) as i64;
+                let Some(v) = base.filter(|_| rn >= 29).map(|b| if w >> 30 & 1 == 1 { b - imm } else { b + imm })
+                else {
+                    return false;
+                };
+                match rd {
+                    31 => self.sp = v,
+                    29 => self.fp = Some(v),
+                    _ => return false,
+                }
+                return true;
+            } else {
+                return false;
+            };
+            if rn < 29 || !regs.iter().all(|&r| caller(r)) {
+                return false;
+            }
+            let Some(base) = base else { return false };
+            for (k, &r) in regs.iter().enumerate() {
+                let at = base + at + 8 * k as i64;
+                let r = names(r);
+                if load {
+                    self.regs.insert(r, self.memory[&at]);
+                    if r == 29 {
+                        self.fp = None;
+                    }
+                } else {
+                    assert_eq!(self.regs[&r], r, "x{r} saved after it changed");
+                    assert!(at >= self.sp || writeback.is_some(), "x{r} saved below sp");
+                    self.memory.insert(at, r);
+                }
+            }
+            if let Some(by) = writeback {
+                self.sp += by;
+            }
+            true
+        }
+
+        /// The rules find the frame of the caller: sp on entry, and each of
+        /// its registers.
+        fn check(&self, u: &Unwind, at: u32) {
+            let (mut cfa, mut saved) = ((31, 0), std::collections::BTreeMap::new());
+            let mut kept = vec![];
+            for &(from, rule) in &u.cfi {
+                if from > at {
+                    break;
+                }
+                match rule {
+                    Cfi::DefCfa(r, off) => cfa = (r, off as i64),
+                    Cfi::DefCfaOffset(off) => cfa.1 = off as i64,
+                    Cfi::DefCfaRegister(r) => cfa.0 = r,
+                    Cfi::Saved(r, below) => {
+                        saved.insert(r, below as i64);
+                    }
+                    Cfi::Restored(r) => {
+                        saved.remove(&r);
+                    }
+                    Cfi::Remember => kept.push((cfa, saved.clone())),
+                    Cfi::Restore => (cfa, saved) = kept.pop().unwrap(),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let base = if cfa.0 == 29 { self.fp.expect("x29 is that of the caller") } else { self.sp };
+            assert_eq!(base + cfa.1, 0, "the frame address at {at:#x}: {:?}", u.cfi);
+            for (&r, &below) in &saved {
+                assert_eq!(self.memory.get(&-below), Some(&r), "x{r} at {at:#x}: {:?}", u.cfi);
+                assert!(-below >= self.sp, "x{r} is below sp at {at:#x}");
+            }
+            for (&r, &holds) in &self.regs {
+                assert!(saved.contains_key(&r) || holds == r && (r != 29 || self.fp.is_none()), "x{r} at {at:#x}");
+            }
+        }
+    }
+
+    /// Runs the prologue of a function, then each of its epilogues, and
+    /// checks the rules at each instruction ([`Machine::check`]), and that
+    /// the caller has all its registers back at each `ret`. Gives the words
+    /// of the prologue and of the last epilogue.
+    fn check_rules(code: &[u8], u: &Unwind) -> (Vec<u32>, Vec<u32>) {
+        let code = words(code);
+        let regs = (19..=30).chain(72..80).map(|r| (r, r)).collect();
+        let mut m = Machine { sp: 0, fp: None, regs, memory: Default::default() };
+        m.check(u, 0);
+        let mut at = 0;
+        while m.clone().step(code[at]) {
+            m.step(code[at]);
+            at += 1;
+            m.check(u, 4 * at as u32);
+        }
+        let prologue = code[..at].to_vec();
+        // The body writes the registers the function saved.
+        let written: Vec<u8> = m.memory.values().copied().collect();
+        m.regs.extend(written.iter().filter(|&&r| r != 29).map(|&r| (r, 0)));
+        let mut epilogue = vec![];
+        for ret in (at..code.len()).filter(|&k| code[k] == RET) {
+            // Back to the first instruction that reads from the frame what
+            // the prologue saved, or that moves sp.
+            let of_epilogue = |w: u32| {
+                let restores = w >> 22 & 1 == 1 && w >> 27 & 7 == 5 || w & 0xffc0_0000 == 0xf940_0000;
+                let sp = w & 0x1f == 31 && w >> 24 & 0xbf == 0x91;
+                let reg = w as u8 & 31;
+                let caller = if w >> 26 & 1 == 1 { (8..16).contains(&reg) } else { (19..31).contains(&reg) };
+                sp || restores && caller && w >> 5 & 31 >= 29
+            };
+            let start = (at..ret).rev().take_while(|&k| of_epilogue(code[k])).last().unwrap_or(ret);
+            let mut e = m.clone();
+            for k in start..ret {
+                e.check(u, 4 * k as u32);
+                assert!(e.step(code[k]), "{:08x}", code[k]);
+            }
+            e.check(u, 4 * ret as u32);
+            assert_eq!(e.sp, 0);
+            assert!(e.fp.is_none() && e.regs.iter().all(|(r, held)| r == held), "{:?}", e.regs);
+            epilogue = code[start..ret].to_vec();
+        }
+        (prologue, epilogue)
+    }
+
+    /// What the unwinder is told of the frames, checked against the code of
+    /// functions of each kind: those that call nothing, with and without a
+    /// frame, those that call, with small and with large frames, with
+    /// arguments on the stack, and those that move sp.
+    #[test]
+    fn frames_and_their_rules() {
+        let compile = |text: &str, conv: lower::Conv| {
+            let f = ryvex_ir::parse::function(text).unwrap();
+            ryvex_ir::verify::function(&f).unwrap();
+            let (c, u) = compile_function_unwind(&f, conv, &|_| false).unwrap();
+            let (prologue, epilogue) = check_rules(&c.code, &u);
+            (prologue, epilogue, words(&c.code))
+        };
+        let linux = |text: &str| compile(text, lower::Conv::Aapcs64);
+        // `n` values made of two arguments, all alive at once: `between`
+        // two uses of them.
+        let many = |n: usize, before: &str, between: &str| {
+            let mut t = format!("fn @f(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n{before}");
+            for k in 0..n {
+                t += &format!("  v{}:i64 = {} v{}, v{}\n", k + 2, ["add", "mul"][k % 2], k + 1, k);
+            }
+            t += between;
+            for k in 0..n {
+                let sum = if k == 0 { 2 } else { 99 + k };
+                t += &format!("  v{}:i64 = xor v{sum}, v{}\n", 100 + k, k + 2);
+            }
+            t + &format!("  ret v{}\n}}", 99 + n)
+        };
+        let call = "  v90:i64 = call @g(v0)\n";
+        // A leaf, its values in registers of its own: no frame, on macOS
+        // too.
+        let darwin = lower::Conv::Darwin { defined: &|_| true, variadic: &|_| None };
+        for conv in [lower::Conv::Aapcs64, darwin] {
+            let (prologue, epilogue, code) = compile(&many(4, "", ""), conv);
+            assert!(prologue.is_empty() && epilogue.is_empty() && *code.last().unwrap() == RET, "{code:08x?}");
+        }
+        // One that saves registers: `stp x19, x20, [sp, #-N]!` and `ldp x19,
+        // x20, [sp], #N`, x29 and x30 left alone.
+        let leaf = many(24, "", "");
+        let (prologue, epilogue, _) = linux(&leaf);
+        assert_eq!(prologue[0] & 0xffc0_7fff, 0xa980_53f3, "{prologue:08x?}");
+        assert_eq!(epilogue.last().unwrap() & 0xffc0_7fff, 0xa8c0_53f3, "{epilogue:08x?}");
+        assert!(!prologue.contains(&0x9100_03fd), "{prologue:08x?}");
+        // On macOS, and where a frame pointer is asked, the frame of every
+        // function.
+        let (mac, _, _) = compile(&leaf, darwin);
+        assert_eq!(mac[..2], [PUSH_FP_LR, 0x9100_03fd]);
+        let kept = ryvex_codegen::frame_pointer::with(true, || linux(&leaf));
+        assert_eq!((kept.0[0] & 0xffc0_7fff, kept.0[1]), (0xa980_7bfd, 0x9100_03fd), "{:08x?}", kept.0);
+        // One with a slot: `sub sp` and `add sp` alone.
+        let slot = "  v80:ptr = slot 64, 16\n  store v0, v80\n  v81:i64 = load volatile v80\n";
+        let (prologue, epilogue, _) = linux(&many(2, "", &slot.replace("volatile ", "")));
+        assert_eq!((prologue, epilogue), (vec![0xd101_03ff], vec![0x9101_03ff]));
+        // A function that calls: `stp x29, x30, [sp, #-N]!; mov x29, sp`,
+        // one `ldp` at the end.
+        let (prologue, epilogue, _) = linux(&many(6, "", call));
+        assert_eq!((prologue[0] & 0xffc0_7fff, prologue[1]), (0xa980_7bfd, 0x9100_03fd), "{prologue:08x?}");
+        assert_eq!(epilogue.last().unwrap() & 0xffc0_7fff, 0xa8c0_7bfd, "{epilogue:08x?}");
+        assert!(!epilogue.contains(&0x9100_03bf), "{epilogue:08x?}");
+        // With more than 504 bytes: `sub sp`, the registers by pairs at its
+        // bottom. With more than a page: x29 and x30 pushed first.
+        let big = |bytes: u32| many(16, "", &format!("  v80:ptr = slot {bytes}, 16\n  v90:i64 = call @h(v80)\n"));
+        let (prologue, _, _) = linux(&big(2048));
+        assert_eq!((prologue[0] & 0xffc0_03ff, prologue[1], prologue[2]), (0xd100_03ff, 0xa900_7bfd, 0x9100_03fd));
+        assert!(prologue[3..].iter().filter(|w| *w >> 22 == 0xa900_0000 >> 22).count() >= 5, "{prologue:08x?}");
+        let (prologue, _, _) = linux(&big(5000));
+        assert_eq!(prologue[..2], [PUSH_FP_LR, 0x9100_03fd]);
+        // Arguments on the stack are below x29 and x30.
+        let args = ", v0".repeat(12);
+        let (prologue, _, _) = linux(&many(6, "", &format!("  v90:i64 = call @g(v1{args})\n")));
+        // sub sp, sp, #N; stp x29, x30, [sp, #48]; add x29, sp, #48
+        assert_eq!((prologue[1], prologue[2]), (0xa903_7bfd, 0x9100_c3fd), "{prologue:08x?}");
+        // A function that moves sp, and spills values: they are above x29.
+        let taken = "  v80:ptr = alloca v0, 16\n  v90:i64 = call @h(v80)\n";
+        let (prologue, epilogue, code) = linux(&many(60, "", taken));
+        assert_eq!((prologue[0] & 0xffc0_7fff, prologue[1]), (0xa980_7bfd, 0x9100_03fd), "{prologue:08x?}");
+        assert!(epilogue.contains(&0x9100_03bf), "mov sp, x29: {epilogue:08x?}");
+        // ldr x, [x29, x15]: none.
+        assert!(!code.iter().any(|w| w & 0xffff_ffe0 == 0xf86f_6ba0), "{code:08x?}");
+        // The address of the arguments leads to x29 and x30, right below.
+        let (prologue, _, _) = linux(&many(6, "  v80:ptr = stackargs 0\n", "  v90:i64 = call @h(v80)\n"));
+        assert_eq!(prologue[..2], [PUSH_FP_LR, 0x9100_03fd]);
+        // On macOS, all of them.
+        for text in [many(6, "", call), big(2048), big(5000), many(60, "", taken)] {
+            assert_eq!(compile(&text, darwin).0[..2], [PUSH_FP_LR, 0x9100_03fd]);
+        }
+    }
+
+    /// The calls of a function that may unwind, each with its word, and the
+    /// landing block of the one that has one; its rules, at its two
+    /// epilogues.
     #[test]
     fn the_rules_follow_the_code() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
         let (compiled, u) = compile_function_unwind(&f, lower::Conv::Aapcs64, &|_| false).unwrap();
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
-        // stp x29, x30, [sp, #-16]!; mov x29, sp.
-        assert_eq!((word(0), word(4)), (PUSH_FP_LR, 0x9100_03fd));
-        let prologue =
-            [(4, Cfi::DefCfaOffset(16)), (4, Cfi::Saved(29, 16)), (4, Cfi::Saved(30, 8)), (8, Cfi::DefCfaRegister(29))];
-        assert_eq!(u.cfi[..4], prologue);
-        // v1 and v2 live across the calls, in x19 to x28: saved by `stp
-        // xA, xB, [sp, #offset]` (or `str xN` for one) just before their
-        // rules, at an address that is this many bytes below the frame
-        // address.
-        let saved: Vec<(u32, u8, u32)> = u.cfi[4..]
-            .iter()
-            .map_while(|&(at, c)| match c {
-                Cfi::Saved(r, below) => Some((at, r, below)),
-                _ => None,
-            })
-            .collect();
-        assert!(saved.len() >= 2, "{:?}", u.cfi);
-        let size = (word(8) >> 10) & 0xfff;
-        assert_eq!(word(8) & 0xffc0_03ff, 0xd100_03ff, "sub sp, sp, #size");
-        let mut pairs = 0;
-        for &(at, r, below) in &saved {
-            let store = word(at - 4);
-            assert!((19..=28).contains(&r));
-            let off = if store & 0xffc0_03e0 == 0xa900_03e0 {
-                let (a, b, k) = (store & 31, (store >> 10) & 31, (store >> 15) & 0x7f);
-                assert!(r as u32 == a || r as u32 == b, "stp x{a}, x{b}, [sp, #offset] saves x{r}");
-                pairs += 1;
-                8 * k + if r as u32 == b { 8 } else { 0 }
-            } else {
-                assert_eq!(store & 0xffc0_03ff, 0xf900_03e0 | r as u32, "str x{r}, [sp, #offset]");
-                8 * ((store >> 10) & 0xfff)
-            };
-            assert_eq!(below, 16 + size - off);
-        }
-        assert!(pairs >= 2, "{:?}", u.cfi);
-        // The two epilogues: the registers are back before `mov sp, x29`,
-        // the frame address is sp after `ldp x29, x30, [sp], #16`; the
-        // rules of before come back after `ret`, unless the function ends
-        // there.
-        let mut rest = &u.cfi[4 + saved.len()..];
-        let mut epilogues = 0;
-        while !rest.is_empty() {
-            let last = rest[0].1 != Cfi::Remember;
-            let at = rest[0].0;
-            assert_eq!((word(at), word(at + 4), word(at + 8)), (0x9100_03bf, POP_FP_LR, RET));
-            assert_eq!(last, at as usize + 12 == compiled.code.len());
-            let mut want = if last { vec![] } else { vec![(at, Cfi::Remember)] };
-            want.extend(saved.iter().map(|s| (at, Cfi::Restored(s.1))));
-            want.extend([Cfi::DefCfa(31, 0), Cfi::Restored(29), Cfi::Restored(30)].map(|c| (at + 8, c)));
-            if !last {
-                want.push((at + 12, Cfi::Restore));
-            }
-            assert_eq!(rest[..want.len()], want);
-            rest = &rest[want.len()..];
-            epilogues += 1;
-        }
-        assert_eq!(epilogues, 2);
+        check_rules(&compiled.code, &u);
+        assert_eq!(words(&compiled.code).iter().filter(|&&w| w == RET).count(), 2);
+        // The rules of before come back after a `ret`: the block that
+        // resumes is the last.
+        assert_eq!(u.cfi.iter().filter(|c| c.1 == Cfi::Restore).count(), 2);
         // The calls, in the order of the code.
         assert_eq!(u.calls.len(), 3);
         for c in &u.calls {
@@ -878,9 +1105,8 @@ b2:
         let targets: Vec<(u32, &str)> = entries.relocs.iter().map(|r| (r.offset, r.symbol.as_str())).collect();
         assert_eq!(targets, [(0, "plain"), (32, "guarded"), (48, "__gxx_personality_v0"), (56, "GCC_except_table1")]);
         let word = |at: usize| u32::from_le_bytes(entries.bytes[at..at + 4].try_into().unwrap());
-        // A frame (x29 and x30) without registers saved; the second with
-        // its data.
-        assert_eq!((word(8), word(12)), (obj.functions[0].code.len() as u32, 0x0400_0000));
+        // No frame, the return address in x30; the second with its data.
+        assert_eq!((word(8), word(12)), (obj.functions[0].code.len() as u32, 0x0200_0000));
         assert_eq!(word(44) & 0xff00_0000, 0x4400_0000);
         m.functions.pop();
         let obj = A64.compile_for(&m, Os::Macos).unwrap();

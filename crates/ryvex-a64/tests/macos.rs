@@ -213,10 +213,21 @@ fn check(name: &str, text: &str) {
     verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let obj = A64.compile_for(&m, Os::Macos).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(obj.os, Os::Macos);
+    let mut frames = 0;
     for f in &obj.functions {
         let code = words(&f.code);
-        // stp x29, x30, [sp, #-16]!; mov x29, sp: x29 points to the frame.
-        assert_eq!(code[..2], [0xa9bf_7bfd, 0x9100_03fd], "{name}: @{}", f.name);
+        // stp x29, x30, [sp, #-16]!; mov x29, sp: x29 points to the frame,
+        // but in a function that calls nothing and keeps all in registers,
+        // which leaves sp, x29 and x30 as they are.
+        if code.starts_with(&[0xa9bf_7bfd, 0x9100_03fd]) {
+            frames += 1;
+        } else {
+            let calls = |w: u32| w >> 26 == 0b100101 || w & 0xffff_fc1f == 0xd63f_0000;
+            // A store there, or a move of sp.
+            let of_sp =
+                |w: u32| w >> 25 & 5 == 4 && w >> 22 & 1 == 0 && w >> 5 & 31 == 31 || w & 0x3f80_001f == 0x1100_001f;
+            assert!(!code.iter().any(|&w| calls(w) || of_sp(w)), "{name}: @{}: {code:08x?}", f.name);
+        }
         // No system call: macOS has no stable ones.
         assert!(!code.contains(&0xd400_0001), "{name}: @{} has an svc", f.name);
     }
@@ -230,7 +241,7 @@ fn check(name: &str, text: &str) {
             let uses = |r: &str| operands.split(|c: char| !c.is_alphanumeric()).any(|t| t == r);
             assert!(!uses("x18") && !uses("w18"), "{name}: {line}");
         }
-        assert!(listing.lines().filter(|l| l.ends_with("stp\tx29, x30, [sp, #-0x10]!")).count() == obj.functions.len());
+        assert!(listing.lines().filter(|l| l.ends_with("stp\tx29, x30, [sp, #-0x10]!")).count() == frames);
     }
     // Each function unwinds by the entry of `__compact_unwind` the object
     // gives it, and by `__unwind_info` once linked.
@@ -375,7 +386,8 @@ fn stack_arguments_take_their_own_size() {
     assert!(macos.contains(&0xd100_83ff), "{macos:08x?}");
     let linux = give(Os::Linux);
     assert_eq!(outgoing(&linux, 48), (0..6).map(|k| (8, 8 * k)).collect());
-    assert!(linux.contains(&0xd100_c3ff), "{linux:08x?}");
+    // sub sp, sp, #64: x29 and x30 are above them.
+    assert!(linux.contains(&0xd101_03ff), "{linux:08x?}");
     // The exact stores: strb, strh, str w, str x, str s, str d at [sp, #off].
     let stores: Vec<u32> = macos.iter().map(|w| w & 0xffff_ffe0).filter(|w| w & 0x3bc0_03e0 == 0x3900_03e0).collect();
     let mut sorted = stores.clone();
@@ -386,8 +398,8 @@ fn stack_arguments_take_their_own_size() {
     }
 }
 
-/// The callee reads its stack arguments where the caller put them: above
-/// the saved x29 and x30, each with its size.
+/// The callee reads its stack arguments where the caller put them: from sp
+/// in a function that has no frame, each with its size.
 #[test]
 fn stack_parameters_are_read_with_their_size() {
     let taken = build("taken", &take_params(), Some(LONG), |b, p| {
@@ -408,16 +420,16 @@ fn stack_parameters_are_read_with_their_size() {
         accesses(code, base).into_iter().filter(|a| a.0).map(|a| (a.1, a.2 - above)).collect()
     };
     let macos = code(Os::Macos);
-    assert_eq!(loads(&macos, 29, 16), BTreeSet::from(TAKE_STACK));
-    // ldrb, ldrh, ldr w, ldr x, ldr s, ldr d at [x29, #16 + off].
+    assert_eq!(loads(&macos, 31, 0), BTreeSet::from(TAKE_STACK));
+    // ldrb, ldrh, ldr w, ldr x, ldr s, ldr d at [sp, #off].
     let mut words: Vec<u32> =
-        macos.iter().map(|w| w & 0xffff_ffe0).filter(|w| w & 0x3b00_03e0 == 0x3900_03a0).collect();
+        macos.iter().map(|w| w & 0xffff_ffe0).filter(|w| w & 0x3b00_03e0 == 0x3900_03e0).collect();
     words.sort();
-    assert_eq!(words, [0x3940_43a0, 0x7940_27a0, 0xb940_17a0, 0xbd40_23a0, 0xf940_0fa0, 0xfd40_17a0]);
-    assert_eq!(loads(&code(Os::Linux), 29, 16), (0..6).map(|k| (8, 8 * k)).collect());
-    // clang's function has no frame: its arguments are at sp.
+    assert_eq!(words, [0x3940_03e0, 0x7940_07e0, 0xb940_07e0, 0xbd40_13e0, 0xf940_07e0, 0xfd40_0fe0]);
+    assert_eq!(loads(&code(Os::Linux), 31, 0), (0..6).map(|k| (8, 8 * k)).collect());
+    // As clang's function.
     if let Some(reference) = clang_stack() {
-        assert_eq!(loads(&clang_words(&reference, "taken"), 31, 0), loads(&macos, 29, 16));
+        assert_eq!(loads(&clang_words(&reference, "taken"), 31, 0), loads(&macos, 31, 0));
     }
 }
 
