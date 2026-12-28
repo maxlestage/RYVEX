@@ -41,6 +41,8 @@ With ryvex:
   -MQ, -MP, -f... of the language, of the numbers, of the position of the code and of the stack
   (-fstack-protector..., -fstack-clash-protection for x86-64), -march=, -mavx2..., --target=, --sysroot=, -stdlib=, -pthread, -l, -L, -Wl,...,
   -shared, -static, -pie, objects, archives, @FILE: honoured
+  --target=wasm32-wasi (wasip1), with the --sysroot= of wasi-libc and libc++: objects of
+          WebAssembly, which clang++ links with wasm-ld; no exceptions, no threads
   -g, -g1 to -g3, -ggdb, -gdwarf-N, -gline-tables-only: the debug information of clang++ (DWARF 5),
           on the ELF targets: lines, functions, types, variables, inlined calls; with the optimizer,
           a variable whose value is not known for sure is shown as optimized out
