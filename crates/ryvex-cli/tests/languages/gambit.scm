@@ -1,0 +1,6 @@
+(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
+(display (list (fib 24) (fact 40) (/ 22 7) (sqrt -4))) (newline)
+(display (with-exception-catcher (lambda (e) "caught") (lambda () (vector-ref (vector 1 2) 9)))) (newline)
+(define t (make-table)) (for-each (lambda (k) (table-set! t k (+ 1 (table-ref t k 0)))) '(a b a c a)) (display (table-ref t 'a)) (newline)
+(let loop ((i 0) (s 0.0)) (if (= i 100000) (begin (display s) (newline)) (loop (+ i 1) (+ s (/ 1.0 (+ i 1))))))

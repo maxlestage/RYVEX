@@ -58,6 +58,12 @@ ligne le dit. L'un ne remplace jamais l'autre en silence : si le compilateur cho
 (`make CXX="ryvex c++"`, `CMAKE_CXX_COMPILER`), qui doivent être installés : ils lisent le code source et font
 l'édition de liens.
 
+Les compilateurs qui écrivent du C prennent `ryvex cc` pour compilateur C, par un lien nommé `ryvex-cc` vers
+`ryvex` : Nim (`--cc:gcc --gcc.exe:ryvex-cc --gcc.linkerexe:ryvex-cc`), Vala (`--cc=ryvex-cc`), Cython, Chicken
+Scheme (`-cc ryvex-cc`), Gambit Scheme (qui appelle le `gcc` du `PATH` : un lien de ce nom vers `ryvex-cc`), GnuCOBOL (`COB_CC=ryvex-cc`), MLton (`-cc ryvex-cc -codegen c`), Embeddable Common
+Lisp. Crystal écrit du LLVM IR (`--emit llvm-ir --cross-compile`), que `ryvex ir build -fPIE --object` compile. Un programme
+d'essai de chacun, sur Linux x86-64, affiche ce qu'il doit (`crates/ryvex-cli/tests/languages.rs`).
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # le module en -O2

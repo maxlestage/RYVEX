@@ -57,6 +57,12 @@ replaces the other in silence: if the compiler you chose refuses or is missing, 
 `ryvex c++` and `ryvex swiftc` take the command lines of clang++ and swiftc (`make CXX="ryvex c++"`,
 `CMAKE_CXX_COMPILER`), which must be installed: they read the source and link.
 
+Compilers that write C take `ryvex cc` as their C compiler, with a link named `ryvex-cc` to `ryvex`: Nim
+(`--cc:gcc --gcc.exe:ryvex-cc --gcc.linkerexe:ryvex-cc`), Vala (`--cc=ryvex-cc`), Cython, Chicken Scheme
+(`-cc ryvex-cc`), Gambit Scheme (which calls the `gcc` of the `PATH`: a link of that name to `ryvex-cc`), GnuCOBOL (`COB_CC=ryvex-cc`), MLton (`-cc ryvex-cc -codegen c`), Embeddable Common Lisp. Crystal
+writes LLVM IR (`--emit llvm-ir --cross-compile`), which `ryvex ir build -fPIE --object` compiles. A sample program of each,
+on x86-64 Linux, prints what it must (`crates/ryvex-cli/tests/languages.rs`).
+
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # the module at -O2
