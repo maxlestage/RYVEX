@@ -2732,6 +2732,12 @@ pub struct Module {
     /// with `__attribute__((weak))`): the address of such a symbol is then
     /// 0, which the program compares before it uses it.
     pub weak_refs: Vec<String>,
+    /// The functions of other modules that every call of the source calls
+    /// with the parameters of their declaration, none of which are variable
+    /// (`printf` is not one): on x86-64, a call then says no number of
+    /// vector registers. Nothing is known of the others, and a symbol that
+    /// the module defines may be here too, where it says nothing.
+    pub fixed: Vec<String>,
     pub aliases: Vec<Alias>,
     pub ifuncs: Vec<Ifunc>,
     /// The symbols that are kept, or asked of the linker, though nothing

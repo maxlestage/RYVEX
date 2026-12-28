@@ -10,6 +10,10 @@ impl fmt::Display for Module {
             writeln!(f, "extern weak {}", sym(w))?;
             first = false;
         }
+        for w in &self.fixed {
+            writeln!(f, "extern fixed {}", sym(w))?;
+            first = false;
+        }
         for u in &self.used {
             writeln!(f, "{} {}", if u.retain { "retain" } else { "used" }, sym(&u.symbol))?;
             first = false;

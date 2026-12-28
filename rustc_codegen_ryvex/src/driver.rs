@@ -93,6 +93,9 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         }
     }
     shims::add_entry_wrapper(&mut cx);
+    let called = std::mem::take(&mut cx.fixed).into_iter().filter(|(_, fixed)| *fixed).map(|(s, _)| s);
+    let defined = ryvex_codegen::weak::defined(&cx.module);
+    cx.module.fixed = called.filter(|s| !defined.contains(s.as_str())).collect();
     let level = opt_level(tcx);
     // A thread-local in `.tdata` is only reached from the helper that gives
     // its address, which the optimizer does not see: it is kept as an

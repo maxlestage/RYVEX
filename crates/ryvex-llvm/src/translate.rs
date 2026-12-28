@@ -211,6 +211,9 @@ pub struct ModCx<'m> {
     /// modules that are called by name, with the number of values of their
     /// named parameters (see [`crate::Imported::variadic`]).
     pub variadic: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
+    /// The functions called by name, and whether no call has variable
+    /// arguments ([`ryvex_ir::Module::fixed`]).
+    pub fixed: std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
     /// Android below API level 29: the thread-local variables are emulated
     /// as clang compiles them there, each reached through the library of
     /// the compiler (`llvm.threadlocal.address`).
@@ -770,6 +773,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         wide_helpers: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
+        fixed: Default::default(),
         emulated_tls: target.emulated_tls() && !wasm,
         native_tls: target.native_tls() && !wasm,
         thread_locals: if wasm { HashSet::new() } else { thread_locals },
@@ -1007,6 +1011,9 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         });
     }
     let variadic = cx.variadic.take().into_iter().collect();
+    let fixed = cx.fixed.take().into_iter().filter(|(_, fixed)| *fixed).map(|(s, _)| s);
+    let defined = ryvex_codegen::weak::defined(&out);
+    out.fixed = fixed.filter(|s| !defined.contains(s.as_str())).collect();
     Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()), wasm: interface })
 }
 
@@ -4073,6 +4080,10 @@ impl<'a, 'm> Fx<'a, 'm> {
             Some((ps, va)) => (ps.len(), *va),
             None => (args.len(), false),
         };
+        // Of another type than its declaration, it is called by its address.
+        if let (true, Some(f)) = (variadic, known) {
+            self.cx.fixed.borrow_mut().insert(symbol(&f.name), false);
+        }
         let abi = self.cx.abi;
         // ARMv7: a call of a function with variable arguments follows the
         // base standard, its named arguments too.
@@ -4297,7 +4308,10 @@ impl<'a, 'm> Fx<'a, 'm> {
             t => t,
         };
         let call = match (conv, target) {
-            (Conv::C, Err(name)) => self.push(Inst::Call(name, call_args, sret), rt),
+            (Conv::C, Err(name)) => {
+                *self.cx.fixed.borrow_mut().entry(name.clone()).or_insert(true) &= !variadic;
+                self.push(Inst::Call(name, call_args, sret), rt)
+            }
             (Conv::C, Ok(p)) => self.push(Inst::CallInd(p, call_args, sret), rt),
             (conv, Err(name)) => self.push(Inst::CallAs(conv, Callee::Symbol(name), call_args, sret), rt),
             (conv, Ok(p)) => self.push(Inst::CallAs(conv, Callee::Value(p), call_args, sret), rt),

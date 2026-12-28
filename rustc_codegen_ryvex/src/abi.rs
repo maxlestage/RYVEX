@@ -761,6 +761,8 @@ pub struct Signature {
     pub order: Vec<usize>,
     /// x86-64: that of Windows, for `extern "win64"` and `extern "efiapi"`.
     pub conv: ryvex_ir::Conv,
+    /// Whether the function has variable arguments.
+    pub variadic: bool,
 }
 
 /// The convention of the IR for one of rustc, or why there is none. Both
@@ -890,6 +892,7 @@ impl Signature {
             returns_pointer,
             order,
             conv,
+            variadic: fn_abi.c_variadic,
         }
     }
 

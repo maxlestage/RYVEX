@@ -3173,3 +3173,26 @@ fn what_would_be_left_out_is_refused() {
         assert!(ryvex_llvm::import(&triple(t), Arch::X86_64).is_ok(), "{t}");
     }
 }
+
+/// The functions of other modules that no call gives variable arguments.
+#[test]
+fn functions_without_variable_arguments() {
+    let m = imported(
+        "declare i32 @printf(ptr, ...)
+declare i32 @puts(ptr)
+declare i32 @both(i32)
+define internal i32 @in(i32 %x) {
+  ret i32 %x
+}
+define i32 @f(ptr %p) {
+  %a = call i32 (ptr, ...) @printf(ptr %p, i32 1)
+  %b = call i32 @puts(ptr %p)
+  %c = call i32 @both(i32 %b)
+  %d = call i32 (i32, ...) @both(i32 %c, i32 %a)
+  %e = call i32 @in(i32 %d)
+  ret i32 %e
+}
+",
+    );
+    assert_eq!(m.fixed, ["puts"]);
+}

@@ -36,6 +36,9 @@ pub struct ModuleCx<'tcx> {
     /// The architecture code is generated for.
     pub arch: Arch,
     pub module: Module,
+    /// The functions called by name, and whether no call has variable
+    /// arguments ([`Module::fixed`]).
+    pub fixed: std::collections::BTreeMap<String, bool>,
     /// Machine-code helpers written directly (see `atomics`), added to the
     /// object after compilation.
     pub raw_functions: Vec<CompiledFunction>,
@@ -72,6 +75,7 @@ impl<'tcx> ModuleCx<'tcx> {
             tcx,
             arch: target_arch(tcx),
             module: Module::default(),
+            fixed: Default::default(),
             raw_functions: vec![],
             alloc_symbols: HashMap::new(),
             defined: HashSet::new(),

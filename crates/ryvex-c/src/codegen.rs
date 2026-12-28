@@ -200,6 +200,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
     let mut module = Module::default();
     let mut lines = vec![];
     let mut variadic = BTreeMap::new();
+    let mut named = BTreeMap::new();
     // Those whose code is the one that runs: another module may replace a
     // weak one, which is called as any function of another module.
     let weak = &unit.types.weak;
@@ -282,6 +283,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         fg.run()?;
         extra.append(&mut fg.extra_data);
         variadic.append(&mut fg.variadic);
+        for (callee, fixed) in std::mem::take(&mut fg.fixed) {
+            *named.entry(callee).or_insert(true) &= fixed;
+        }
         for a in fg.accesses {
             if !accesses.contains(&a) {
                 accesses.push(a);
@@ -331,6 +335,8 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
+    module.fixed =
+        named.into_iter().filter(|(s, fixed)| *fixed && !defined.contains(s)).map(|(s, _)| s.to_string()).collect();
     symbols(unit, &mut module);
     structors(unit, &mut module);
     let packs = packs.copies.into_inner();
@@ -478,7 +484,7 @@ fn versions(unit: &Unit, module: &mut Module) {
     for d in &mut module.data {
         d.relocs.iter_mut().for_each(|r| version(&mut r.symbol));
     }
-    module.weak_refs.iter_mut().for_each(version);
+    module.weak_refs.iter_mut().chain(&mut module.fixed).for_each(version);
 }
 
 /// The constructors and destructors of a unit: their addresses, in the
@@ -965,6 +971,10 @@ struct FnGen<'a> {
     /// The functions with variable arguments of other modules called by
     /// name, with their number of named values.
     variadic: BTreeMap<String, usize>,
+    /// The functions called by their names, and whether every call gives
+    /// the parameters of a prototype without variable ones
+    /// ([`Module::fixed`]).
+    fixed: BTreeMap<Rc<str>, bool>,
     /// The functions for volatile objects the function calls.
     accesses: Vec<Access>,
     /// The addresses of objects aligned below their types ([`FnGen::mem`]),
@@ -1132,6 +1142,7 @@ impl<'a> FnGen<'a> {
             in_stack: None,
             extra_data: vec![],
             variadic: BTreeMap::new(),
+            fixed: BTreeMap::new(),
             accesses: vec![],
             misaligned_bases: HashMap::new(),
             helpers: vec![],
@@ -6465,6 +6476,16 @@ impl<'a> FnGen<'a> {
             Some(s) => Ok(s.clone()),
             None => Err(self.rval(callee)?),
         };
+        // A function that a cast calls with variable arguments.
+        if direct.is_none() && (fty.variadic || !fty.prototyped) {
+            let mut called = callee;
+            while let ExprKind::Cast(x) = &called.kind {
+                called = x;
+            }
+            if let Some(s) = Self::direct_callee(called) {
+                self.fixed.insert(s.clone(), false);
+            }
+        }
         // Where the call is, for a debugger: at its callee, as other
         // compilers give it.
         self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
@@ -6591,6 +6612,9 @@ impl<'a> FnGen<'a> {
     ) -> Result<RV> {
         let direct = target.as_ref().ok().cloned();
         let external = direct.as_ref().is_none_or(|s| !self.is_defined(s));
+        if let Some(callee) = &direct {
+            *self.fixed.entry(callee.clone()).or_insert(true) &= fty.prototyped && !fty.variadic;
+        }
         let (fty, vals) = self.with_apart(fty, vals, external, loc)?;
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
         if let Some(callee) = &direct {

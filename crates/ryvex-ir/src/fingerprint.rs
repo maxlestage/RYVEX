@@ -30,7 +30,8 @@
 //!   may replace ([`crate::Linkage::Weak`]) are neither inlined nor read;
 //! - for a name that is an alias, its linkage and its target, which counts
 //!   as named itself; for a symbol that no module may define
-//!   ([`Module::weak_refs`]), that it is one.
+//!   ([`Module::weak_refs`]) and for a function of another module without
+//!   variable arguments ([`Module::fixed`]), that it is one.
 //!
 //! A change of a function changes its fingerprint and those of the
 //! functions it can be inlined into, and nothing else.
@@ -51,7 +52,7 @@ use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 21";
+const FORMAT: &str = "ryvex-fingerprint 22";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -307,6 +308,7 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
     let n = m.functions.len();
     let aliases: HashMap<&str, &Alias> = m.aliases.iter().map(|a| (a.name.as_str(), a)).collect();
     let weak_refs: HashSet<&str> = m.weak_refs.iter().map(String::as_str).collect();
+    let fixed: HashSet<&str> = m.fixed.iter().map(String::as_str).collect();
     // What an alias names is named too.
     let refs: Vec<(Vec<&str>, Vec<&str>)> = m
         .functions
@@ -419,6 +421,9 @@ pub fn module(m: &Module, settings: &Settings) -> Prints {
                 }
                 (None, None) => {
                     let mut w = Writer::new();
+                    if fixed.contains(s) {
+                        w.str("fixed");
+                    }
                     match aliases.get(s) {
                         Some(a) => {
                             w.str("alias");

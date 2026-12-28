@@ -322,6 +322,16 @@ pub fn made(f: &Function, v: Value) -> Inst {
     }
 }
 
+/// Whether `name` is a function of the C library or of that of the compiler
+/// that RYVEX itself makes calls of, none of which has variable arguments
+/// ([`ryvex_ir::Module::fixed`]).
+pub fn is_of_runtime(name: &str) -> bool {
+    matches!(
+        name,
+        "memcpy" | "memmove" | "memset" | "memcmp" | "bcmp" | "strlen" | "_Unwind_Resume" | "__stack_chk_fail"
+    ) || name.starts_with("__ryvex_")
+}
+
 /// The functions of a module that a backend compiles: all of them, but
 /// those of the accesses of volatile objects whose calls [`made`] makes
 /// the access itself, which nothing calls then. (An integer wider than the

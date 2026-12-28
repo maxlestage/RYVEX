@@ -5,6 +5,7 @@ use ryvex_ir::*;
 
 const MODULE: &str = "extern weak @absent
 extern weak @given
+extern fixed @fputs
 used @spare
 retain @w
 once alias @half = @table+4
@@ -59,7 +60,10 @@ fn module() -> Module {
 #[test]
 fn the_text_and_the_binary_formats_keep_them() {
     let m = module();
-    assert_eq!(m.weak_refs, ["absent", "given"]);
+    assert_eq!(
+        (m.weak_refs.as_slice(), m.fixed.as_slice()),
+        (&["absent", "given"].map(String::from)[..], &["fputs".into()][..])
+    );
     let alias =
         |name: &str, linkage, target: &str, offset| Alias { name: name.into(), linkage, target: target.into(), offset };
     assert_eq!(m.aliases, [alias("half", Linkage::Once, "table", 4), alias("other", Linkage::Weak, "f", 0)]);

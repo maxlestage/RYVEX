@@ -1047,7 +1047,10 @@ pub fn compile(module: &Module) -> Result<Object> {
     let mut module = module.clone();
     windows::lower_sys(&mut module);
     let module = ryvex_codegen::weak::addresses_in_memory(&module);
-    let defined = crate::defined_symbols(&module);
+    // Those of other modules without variable arguments are called as the
+    // functions of this one.
+    let mut defined = crate::defined_symbols(&module);
+    defined.extend(module.fixed.iter().map(String::as_str));
     let mut functions = vec![];
     let mut data = module.data.clone();
     // The code of each function and its unwinding information are kept

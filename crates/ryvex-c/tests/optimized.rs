@@ -1256,3 +1256,20 @@ fn bit_fields_keep_the_type_of_their_member() {
         }";
     compile(src, Arch::X86_64, Level::O0);
 }
+
+/// The functions of other modules whose calls say no number of vector
+/// registers on x86-64: those called with a prototype, never otherwise.
+#[test]
+fn functions_without_variable_arguments() {
+    let src = "
+        int printf(const char *, ...); int old(); int both(int); int f(int); double pow(double, double); static int in(int);
+        int named(int) __asm__(\"other_name\"); __attribute__((weak)) int w(int x) { return x; }
+        static int in(int x) { return x; }
+        int g(int x) {
+            printf(\"%d\", x);
+            return old(x) + both(x) + ((int (*)(int, ...))both)(x, 1) + f(x) + (int)pow(x, x) + in(x) + named(x) + w(x);
+        }";
+    for level in [Level::O0, Level::O2] {
+        assert_eq!(compile(src, Arch::X86_64, level).fixed, ["f", "other_name", "pow", "w"]);
+    }
+}

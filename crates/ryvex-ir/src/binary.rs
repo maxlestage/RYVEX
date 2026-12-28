@@ -1161,7 +1161,8 @@ pub fn read(bytes: &[u8]) -> Result<Function> {
 }
 
 /// The bytes of a whole module: its data objects, its functions, the
-/// symbols that may be absent, its aliases, the functions the loader
+/// symbols that may be absent, the functions of other modules without
+/// variable arguments, its aliases, the functions the loader
 /// chooses, then the symbols kept though nothing names them.
 pub fn module(m: &Module) -> Vec<u8> {
     let mut w = Writer::new();
@@ -1171,6 +1172,8 @@ pub fn module(m: &Module) -> Vec<u8> {
     m.functions.iter().for_each(|f| write_function(&mut w, f));
     w.uint(m.weak_refs.len() as u64);
     m.weak_refs.iter().for_each(|s| w.str(s));
+    w.uint(m.fixed.len() as u64);
+    m.fixed.iter().for_each(|s| w.str(s));
     w.uint(m.aliases.len() as u64);
     m.aliases.iter().for_each(|a| write_alias(&mut w, a));
     w.uint(m.ifuncs.len() as u64);
@@ -1199,6 +1202,10 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.weak_refs.push(r.str()?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.fixed.push(r.str()?);
     }
     let n = r.count()?;
     for _ in 0..n {

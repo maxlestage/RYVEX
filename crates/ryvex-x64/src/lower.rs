@@ -21,7 +21,7 @@ use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches;
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, Lane, SysOp, Term, Type, UnOp, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use simd::native;
 
@@ -101,25 +101,27 @@ impl Conv {
 /// call of another signature, such as one compiled before the function
 /// joined the module, places its values as any call does.)
 #[derive(Default)]
-pub struct Callees<'a>(HashMap<&'a str, &'a ryvex_ir::Function>);
+pub struct Callees<'a> {
+    quads: HashMap<&'a str, &'a ryvex_ir::Function>,
+    /// The functions of other modules without variable arguments
+    /// ([`ryvex_ir::Module::fixed`]).
+    fixed: HashSet<&'a str>,
+}
 
 impl<'a> Callees<'a> {
     /// Those of a module.
     pub fn of(module: &'a ryvex_ir::Module) -> Callees<'a> {
-        Callees(
-            module
-                .functions
-                .iter()
-                .filter(|f| (!f.quads.is_empty() || f.quad_ret) && f.conv != ryvex_ir::Conv::Swift)
-                .map(|f| (f.name.as_str(), f))
-                .collect(),
-        )
+        let quads = |f: &&ryvex_ir::Function| (!f.quads.is_empty() || f.quad_ret) && f.conv != ryvex_ir::Conv::Swift;
+        Callees {
+            quads: module.functions.iter().filter(quads).map(|f| (f.name.as_str(), f)).collect(),
+            fixed: module.fixed.iter().map(String::as_str).collect(),
+        }
     }
 
     /// The function a call by name with arguments of these types gives its
     /// parameters to, if it is one of them.
     fn of_call(&self, name: &str, types: &[Type]) -> Option<&'a ryvex_ir::Function> {
-        let f = *self.0.get(name)?;
+        let f = *self.quads.get(name)?;
         (types.len() >= f.params.len() && types[..f.params.len()] == f.params[..]).then_some(f)
     }
 }
@@ -685,7 +687,8 @@ pub fn refuse_wide_on_stack(f: &ryvex_ir::Function) -> ryvex_codegen::Result<()>
 /// Lowers a function. `defined` tells which symbols its module defines:
 /// before a call to any other symbol, and before every indirect call, `al`
 /// receives the number of vector registers holding arguments, as the System V
-/// convention wants for functions with variable arguments (the others ignore it).
+/// convention wants for functions with variable arguments (the others ignore
+/// it, and [`ryvex_ir::Module::fixed`] says of some that they are others).
 pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
     lower_in(p, defined, &Callees::default(), false)
 }
@@ -1924,7 +1927,10 @@ impl Lower<'_> {
         // No function of the Swift convention takes variable arguments.
         let external = conv != ryvex_ir::Conv::Swift
             && match &target {
-                Ok(sym) => !(self.defined)(sym),
+                Ok(sym) => {
+                    let fixed = self.callees.fixed.contains(sym.as_str());
+                    !fixed && !ryvex_codegen::prepare::is_of_runtime(sym) && !(self.defined)(sym)
+                }
                 Err(_) => true,
             };
         if external && its == Conv::SysV {

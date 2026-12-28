@@ -334,7 +334,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 };
                 self.push(Inst::CallAs(csig.conv, callee, args, csig.sret), ret)
             }
-            Callee::Symbol(s) => self.push(Inst::Call(s, args, csig.sret), ret),
+            Callee::Symbol(s) => {
+                *self.cx.fixed.entry(s.clone()).or_insert(true) &= !csig.variadic;
+                self.push(Inst::Call(s, args, csig.sret), ret)
+            }
             Callee::Pointer(p) => self.push(Inst::CallInd(p, args, csig.sret), ret),
         };
         let mut results = vec![call];

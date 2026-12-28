@@ -327,12 +327,16 @@ impl Parser {
     fn module(&mut self) -> Result<Module> {
         let mut m = Module::default();
         while self.peek().is_some() {
-            // A symbol that may be absent: `extern weak @f`.
+            // A symbol that may be absent: `extern weak @f`; a function
+            // without variable arguments: `extern fixed @f`.
             if self.eat_word("extern") {
-                if !self.eat_word("weak") {
-                    return self.err(format!("expected `weak` after `extern`, found {:?}", self.peek()));
+                if self.eat_word("fixed") {
+                    m.fixed.push(self.symbol()?);
+                } else if self.eat_word("weak") {
+                    m.weak_refs.push(self.symbol()?);
+                } else {
+                    return self.err(format!("expected `weak` or `fixed` after `extern`, found {:?}", self.peek()));
                 }
-                m.weak_refs.push(self.symbol()?);
                 continue;
             }
             // A symbol kept when nothing names it: `used @f`, `retain @f`.

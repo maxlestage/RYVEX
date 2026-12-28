@@ -9,7 +9,8 @@
 //! gets it (after the optimizer), the backend, and what the backend reads
 //! of the module for it: for each symbol the function names, whether the
 //! module defines it, as a function (its signature and attributes) or as
-//! data (its size, alignment, section, whether it is writable), and the
+//! data (its size, alignment, section, whether it is writable), or knows
+//! it for a function without variable arguments, and the
 //! layout of the code the build asks for ([`crate::layout`]) and, for
 //! position-independent code, its model and the symbols hidden
 //! ([`crate::pic`]), the extensions of the processor beyond the
@@ -54,7 +55,7 @@ use crate::{CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::binary::{self, Reader, Writer};
 use ryvex_ir::reuse::{self, Cache, Stage};
 use ryvex_ir::{Alias, Callee, Clause, Data, Function, Inst, Module};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The code of a function, and what the unwinder needs of it when its
@@ -79,6 +80,8 @@ pub struct Reuse<'m> {
     functions: HashMap<&'m str, &'m Function>,
     data: HashMap<&'m str, &'m Data>,
     aliases: HashMap<&'m str, &'m Alias>,
+    /// Those of [`Module::fixed`].
+    fixed: HashSet<&'m str>,
     /// What else than the module the code of every function reads
     /// ([`Reuse::with_context`]).
     context: Vec<u8>,
@@ -139,7 +142,8 @@ impl<'m> Reuse<'m> {
                 aliases.entry(a.name.as_str()).or_insert(a);
             }
         }
-        let mut reuse = Reuse { cache, backend, functions, data, aliases, context, keys: HashMap::new() };
+        let fixed = if cache.is_some() { module.fixed.iter().map(String::as_str).collect() } else { HashSet::new() };
+        let mut reuse = Reuse { cache, backend, functions, data, aliases, fixed, context, keys: HashMap::new() };
         if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
             // A function and its funclets are compiled together, here.
             let wanted = module.functions.iter().enumerate();
@@ -169,6 +173,9 @@ impl<'m> Reuse<'m> {
         names.dedup();
         for name in names {
             w.str(name);
+            if self.fixed.contains(name) {
+                w.u8(b'V');
+            }
             match (self.functions.get(name), self.data.get(name)) {
                 (Some(g), _) => {
                     w.u8(b'F');

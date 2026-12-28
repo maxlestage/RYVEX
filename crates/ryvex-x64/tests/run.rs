@@ -562,6 +562,7 @@ fn calls_with_variable_arguments_and_variables_of_the_c_library() {
     use ryvex_codegen::{Backend, RelocKind};
     let m = parse::module(
         r#"
+extern fixed @fflush
 data @fmt align 1 = "%.2f + %.3f = %.1f (%d)\n\x00"
 data @line align 1 = "through stdout\n\x00"
 
@@ -609,6 +610,8 @@ b0:
     };
     assert!(before_call("printf").ends_with(&[0xb8, 3, 0, 0, 0]), "al = 3 before printf");
     assert!(before_call("fputs").ends_with(&[0x31, 0xc0]), "al = 0 before fputs");
+    // Nor for one that the module says without variable arguments.
+    assert!(!before_call("fflush").ends_with(&[0x31, 0xc0]), "no al before fflush");
     assert!(!before_call("add").ends_with(&[0x31, 0xc0]), "no al before a function of the module");
     assert!(!before_call("add").ends_with(&[0xb8, 2, 0, 0, 0]), "no al before a function of the module");
     let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();

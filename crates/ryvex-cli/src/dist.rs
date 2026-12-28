@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 17;
+pub const PROTOCOL: u16 = 18;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -422,6 +422,7 @@ pub fn prune(module: &Module, chosen: &[usize]) -> Module {
     let mut out = Module {
         aliases: module.aliases.iter().filter(|a| named.contains(a.name.as_str())).cloned().collect(),
         weak_refs: module.weak_refs.iter().filter(|w| named.contains(w.as_str())).cloned().collect(),
+        fixed: module.fixed.iter().filter(|w| named.contains(w.as_str())).cloned().collect(),
         ..Default::default()
     };
     named.extend(
