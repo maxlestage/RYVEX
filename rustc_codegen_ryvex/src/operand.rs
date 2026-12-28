@@ -72,6 +72,53 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         OpRef { val, layout }
     }
 
+    /// Reads a value from a place by a volatile access: a scalar aligned as
+    /// its type wants by one of the IR (`volatile.load.i32`,
+    /// [`ryvex_codegen::prepare::made`]), which every pass leaves as it is;
+    /// another value by plain ones between two fences of the compiler.
+    pub fn load_volatile(&mut self, place: PlaceRef<'tcx>) -> OpRef<'tcx> {
+        if let Repr::Scalar(t) = repr(place.layout)
+            && place.align.bytes() >= u64::from(t.bytes())
+        {
+            let v = self.call(&format!("volatile.load.{t}"), vec![place.ptr], Some(t));
+            return OpRef { val: OpVal::Imm(v), layout: place.layout };
+        }
+        self.compiler_fence();
+        let op = self.load_operand(place);
+        self.compiler_fence();
+        op
+    }
+
+    /// Writes a value into memory by a volatile access, as
+    /// [`FnCx::load_volatile`] reads it.
+    pub fn store_volatile(&mut self, op: OpRef<'tcx>, dest: Value, align: Align) {
+        if let (Repr::Scalar(t), OpVal::Imm(v)) = (repr(op.layout), op.val)
+            && align.bytes() >= u64::from(t.bytes())
+        {
+            let v = self.convert_scalar(v, t);
+            self.call(&format!("volatile.store.{t}"), vec![v, dest], None);
+            return;
+        }
+        self.compiler_fence();
+        self.store_operand_aligned(op, dest, align);
+        self.compiler_fence();
+    }
+
+    /// No pass moves an access of memory across: an empty statement of
+    /// inline assembly, which no code is written for.
+    pub fn compiler_fence(&mut self) {
+        let empty = ryvex_ir::Asm {
+            template: String::new(),
+            intel: false,
+            volatile: true,
+            memory: true,
+            anywhere: false,
+            operands: vec![],
+            clobbers: vec![],
+        };
+        self.push(ryvex_ir::Inst::Asm(Box::new(empty)), None);
+    }
+
     /// Writes a value into memory, with the layout of the value, at an
     /// address aligned as the layout wants.
     pub fn store_operand(&mut self, op: OpRef<'tcx>, dest: Value) {

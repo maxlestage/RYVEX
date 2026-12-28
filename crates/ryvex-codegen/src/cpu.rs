@@ -548,14 +548,9 @@ impl Features {
 /// function of the IR ([`ryvex_ir::Function::cpu`]) among others.
 const NO_SSE: &str = "no-sse";
 
-/// With [`Features::NO_SSE`], an error for a function that computes a float
-/// or a vector, or passes one to another: its code would be in the registers
-/// it may not use. The function without the parameters in them that it does
-/// not read: those of any call, where its arguments are variable.
-pub fn refuse_floats(f: &ryvex_ir::Function) -> crate::Result<Cow<'_, ryvex_ir::Function>> {
-    if !current().has(Features::NO_SSE) {
-        return Ok(Cow::Borrowed(f));
-    }
+/// Whether a function computes a float or a vector, or passes one to another:
+/// more than to receive one it does not read.
+fn computes_floats(f: &ryvex_ir::Function) -> bool {
     let float = |v: ryvex_ir::Value| f.ty(v).is_some_and(|t| t.is_float() || t.is_vector());
     let mut found = f.ret.iter().chain(&f.extra_rets).any(|t| t.is_float() || t.is_vector());
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -564,13 +559,38 @@ pub fn refuse_floats(f: &ryvex_ir::Function) -> crate::Result<Cow<'_, ryvex_ir::
             || matches!(inst, ryvex_ir::Inst::Call(name, ..) if name.starts_with("__ryvex_x87"));
         inst.for_each_arg(|a| found |= float(a));
     }
-    if found {
+    found
+}
+
+/// With [`Features::NO_SSE`], gives the registers of SSE back to the
+/// functions of a module that compute floats ([`ryvex_ir::Function::cpu`]),
+/// for a front-end whose libraries have some among the others: those of
+/// `core`, which a kernel in Rust never calls.
+pub fn floats_with_sse(m: &mut ryvex_ir::Module) {
+    let now = current();
+    if now.has(Features::NO_SSE) {
+        for f in m.functions.iter_mut().filter(|f| computes_floats(f)) {
+            f.cpu = Some(now.with_sse().names());
+        }
+    }
+}
+
+/// With [`Features::NO_SSE`], an error for a function that computes a float
+/// or a vector, or passes one to another: its code would be in the registers
+/// it may not use. The function without the parameters in them that it does
+/// not read: those of any call, where its arguments are variable.
+pub fn refuse_floats(f: &ryvex_ir::Function) -> crate::Result<Cow<'_, ryvex_ir::Function>> {
+    if !current().has(Features::NO_SSE) {
+        return Ok(Cow::Borrowed(f));
+    }
+    if computes_floats(f) {
         return Err(crate::Error(format!(
             "@{} computes a float or a vector, in the registers of SSE that its options exclude (-mno-sse, \
              -mgeneral-regs-only)",
             f.name
         )));
     }
+    let float = |v: ryvex_ir::Value| f.ty(v).is_some_and(|t| t.is_float() || t.is_vector());
     if !f.params.iter().any(|t| t.is_float() || t.is_vector()) {
         return Ok(Cow::Borrowed(f));
     }

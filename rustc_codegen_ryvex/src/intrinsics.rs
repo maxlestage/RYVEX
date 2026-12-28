@@ -100,13 +100,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "volatile_load" | "unaligned_volatile_load" => {
                 let p = self.imm(ops[0]);
                 let align = if name == "volatile_load" { dest.layout.align } else { Align::ONE };
-                let op = self.load_operand(PlaceRef::aligned(p, dest.layout, align));
+                let op = self.load_volatile(PlaceRef::aligned(p, dest.layout, align));
                 self.store_to(op, dest);
             }
             "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
                 let p = self.imm(ops[0]);
                 let align = if name == "unaligned_volatile_store" { Align::ONE } else { ops[1].layout.align };
-                self.store_operand_aligned(ops[1], p, align);
+                self.store_volatile(ops[1], p, align);
             }
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse" => {
                 if repr(ops[0].layout) == Repr::Mem {

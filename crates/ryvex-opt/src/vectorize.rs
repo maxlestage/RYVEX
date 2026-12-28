@@ -91,8 +91,7 @@
 //! An extension of a counter that may wrap is checked not to.
 //!
 //! A volatile or atomic access is a call for the front-ends of C and of
-//! LLVM IR, which no loop taken has; the backend of rustc, which gives
-//! plain loads and stores for them, asks for no vectors. A debugger is told
+//! LLVM IR and for the backend of rustc, which no loop taken has. A debugger is told
 //! that the variables the loop changes are not known in the vector loop.
 //!
 //! A function that already has vectors is left alone: it was written

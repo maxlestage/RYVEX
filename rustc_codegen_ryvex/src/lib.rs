@@ -121,10 +121,11 @@ impl CodegenBackend for RyvexBackend {
                 Arch::PowerPC64 => matches!(f, "hard-float" | "altivec"),
                 // On x86-64, with what the processor of `-C target-cpu`
                 // adds (rustc then applies `-C target-feature`).
-                _ => {
-                    matches!(f, "x87" | "fxsr" | "sse" | "sse2")
-                        || Features::named(f).is_some_and(|x| x86_cpu(sess).has(x))
-                }
+                // The targets of the kernels, `x86_64-unknown-none`, have no
+                // register of SSE.
+                _ if matches!(f, "x87" | "sse" | "sse2") => !x86_cpu(sess).has(Features::NO_SSE),
+                _ if f == "soft-float" => x86_cpu(sess).has(Features::NO_SSE),
+                _ => f == "fxsr" || Features::named(f).is_some_and(|x| x86_cpu(sess).has(x)),
             },
         );
         // A backend that would write no unwinding tables.

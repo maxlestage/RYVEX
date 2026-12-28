@@ -17,8 +17,8 @@
 //! stop the program, nor an inner loop, comes before it on that turn). Only
 //! loads from objects that did not escape move, or loads with a
 //! [`ryvex_ir::TypeTag`]: the IR does not tell an atomic or a volatile load
-//! from a plain one (rustc's backend gives plain loads for both on x86-64,
-//! and the LLVM IR front-end drops these words), and another thread or a
+//! from a plain one where a front-end gives a load for it rather than a
+//! call, and another thread or a
 //! device may change memory that escaped while the loop waits for it; the
 //! C front-end tags only the plain accesses of C, which another thread may
 //! not change while they run (that would be a data race), and the stores

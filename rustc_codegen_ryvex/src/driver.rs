@@ -26,15 +26,24 @@ use crate::function::lower_instance;
 use crate::shims;
 
 pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
+    for output in tcx.output_filenames(()).outputs.keys() {
+        if let OutputType::Assembly | OutputType::LlvmAssembly | OutputType::Bitcode = output {
+            tcx.dcx().fatal(format!(
+                "RYVEX writes objects, not what --emit={} asks for: `--emit=obj` and a disassembler, or the backend \
+                 of LLVM",
+                output.shorthand()
+            ));
+        }
+    }
     // The extensions of x86-64 of `-C target-cpu` and `-C target-feature`
     // for the code of the crate, as `ryvex cc -march= -mfma` has them: the
     // backend reads them, and so do the keys of the code kept.
     let _cpu = ryvex_codegen::cpu::scoped(crate::x86_features(tcx.sess));
-    // `-C no-redzone`, and the targets without a system.
-    let options = &tcx.sess.opts.cg;
     // The guard page of a thread is met by the largest frame.
     let probes = !matches!(tcx.sess.target.stack_probes, rustc_target::spec::StackProbeType::None);
     let _probes = ryvex_codegen::stack_probes::scoped(probes);
+    // `-C no-redzone`, and the targets without a system.
+    let options = &tcx.sess.opts.cg;
     let _zone = ryvex_codegen::red_zone::scoped(!options.no_redzone.unwrap_or(tcx.sess.target.disable_redzone));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
@@ -96,7 +105,15 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let label = crate::cache::crate_label(tcx);
     let names = cx.names.take().map(RefCell::into_inner).unwrap_or_default();
     let incremental = crate::cache::open(tcx, &label, &cx.module, level, names);
-    incremental.run(|| ryvex_opt::optimize(&mut cx.module, level));
+    // What the optimizer is told of the target: its addresses, its way of
+    // choosing between values, its vectors where rustc wants loops of them.
+    let mut layout = cx.arch.data_layout();
+    let wanted = level == ryvex_opt::Level::O2;
+    if options.no_vectorize_loops || !wanted {
+        layout = layout.with_vectors(ryvex_ir::Vectors::None);
+    }
+    ryvex_codegen::cpu::floats_with_sse(&mut cx.module);
+    incremental.run(|| ryvex_opt::optimize_for(&mut cx.module, level, layout));
     for d in cx.module.data.iter_mut().filter(|d| kept.contains(&d.name)) {
         d.linkage = Linkage::Local;
     }
@@ -118,7 +135,10 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         let object = write_module(tcx, &module, vec![], &Default::default(), "", &name, None);
         compiled(name, ModuleKind::Allocator, object)
     });
-    CompiledModules { modules, allocator_module }
+    let modules = CompiledModules { modules, allocator_module };
+    // `--emit=obj`: the object under the name asked for.
+    rustc_codegen_ssa::back::write::produce_final_output_artifacts(tcx.sess, &modules, tcx.output_filenames(()));
+    modules
 }
 
 /// The linkage of an item (`#[linkage = "weak"]`, or the one the compiler

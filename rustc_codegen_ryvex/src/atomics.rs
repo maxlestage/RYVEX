@@ -1,5 +1,7 @@
-//! Atomic operations. The RYVEX IR has no atomic instructions; plain loads
-//! and stores are atomic on x86-64 when aligned, and the read-modify-write
+//! Atomic operations. The RYVEX IR has no atomic instructions; the loads
+//! and stores of x86-64 are atomic when aligned (the volatile ones of the IR,
+//! which no pass merges, moves or drops, nor moves another access across),
+//! and the read-modify-write
 //! operations go through three small functions written here in machine code
 //! (`lock xadd`, `xchg`, `lock cmpxchg`); the others are loops of
 //! compare-and-exchange.
@@ -139,20 +141,23 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         match name {
             "atomic_load" if plain => {
                 let p = self.imm(ops[0]);
-                let op = self.load_operand(PlaceRef::new(p, dest.layout));
+                let op = self.load_volatile(PlaceRef::new(p, dest.layout));
                 self.store_to(op, dest);
                 return;
             }
             "atomic_store" if plain => {
                 let p = self.imm(ops[0]);
-                self.store_operand(ops[1], p);
+                self.store_volatile(ops[1], p, ops[1].layout.align);
                 return;
             }
             "atomic_fence" => {
                 self.atomic_fence();
                 return;
             }
-            "atomic_singlethreadfence" => return,
+            "atomic_singlethreadfence" => {
+                self.compiler_fence();
+                return;
+            }
             _ => {}
         }
         let layout = self.layout(gargs.type_at(0));
