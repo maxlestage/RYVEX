@@ -1275,7 +1275,7 @@ fn inline_counts_what_makes_code() {
     assert_eq!(calls(1, 20, turn), 2);
     // A large caller.
     assert_eq!(calls(6_000, 8, ret), 0);
-    assert_eq!(calls(6_000, 20, ret), 2);
+    assert_eq!(calls(6_000, 24, ret), 2);
     assert_eq!(calls(41_000, 8, ret), 2);
 }
 

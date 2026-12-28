@@ -66,10 +66,11 @@ use std::collections::HashMap;
 const SMALL: usize = 40;
 /// So is one whose code takes at most this much ([`cost`]).
 const CHEAP: usize = 30;
-/// One that takes at most this much, about what its call does, is inlined
+/// One that takes at most this much, little more than what its call does (the
+/// registers it may overwrite, written to memory and read back), is inlined
 /// in a caller bigger than [`CALLER_LIMIT`] too, up to [`GROWN`]: the loop
 /// of an interpreter calls such functions at each turn.
-const TINY: usize = 12;
+const TINY: usize = 24;
 const GROWN: usize = 40_000;
 /// A callee of which the constants of a call leave at most this much is
 /// inlined there: about what the call takes itself, so that the caller does
