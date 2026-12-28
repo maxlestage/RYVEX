@@ -1544,6 +1544,9 @@ impl Parser {
                     if self.symbols.naked.contains(&sym) {
                         self.symbols.naked.insert(copy.clone());
                     }
+                    if self.symbols.uninstrumented.contains(&sym) {
+                        self.symbols.uninstrumented.insert(copy.clone());
+                    }
                     self.hints.insert(copy.clone(), attrs.hint);
                     if let Some(&cpu) = self.unit.targets.get(&sym) {
                         self.unit.targets.insert(copy.clone(), cpu);
@@ -1574,6 +1577,9 @@ impl Parser {
                         let copy = self.inline_copy(&name, &sym);
                         if self.symbols.naked.contains(&sym) {
                             self.symbols.naked.insert(copy.clone());
+                        }
+                        if self.symbols.uninstrumented.contains(&sym) {
+                            self.symbols.uninstrumented.insert(copy.clone());
                         }
                         self.hints.insert(copy.clone(), self.hints.get(&sym).copied().unwrap_or_default());
                         self.gnu_copies.insert(name.clone(), copy.clone());
@@ -2189,6 +2195,7 @@ impl Parser {
             self.missing.get_or_insert((name.into(), loc));
         }
         self.symbol_attrs.naked |= name == "naked" && !missing;
+        self.symbol_attrs.uninstrumented |= name == "no_instrument_function";
         if matches!(name, "interrupt" | "interrupt_handler") && !missing && self.arch != Arch::Aarch64 {
             self.symbol_attrs.interrupt = Some(symbols::Interrupt { supervisor: false });
         }
@@ -3883,7 +3890,15 @@ impl Parser {
         let mut stmts: Vec<Stmt> = self.pending_sizes.drain(..).map(Stmt::Expr).collect();
         self.strict = self.fenv;
         self.cpu = self.unit.targets.get(&sym).copied().unwrap_or_else(cpu::current);
+        let hook = self.dialect.instrument
+            && !self.symbols.uninstrumented.contains(&sym)
+            && !self.symbols.naked.contains(&sym)
+            && !self.symbols.interrupts.contains_key(&sym);
+        let hooks = if hook { Some(self.hooks(&sym, &ty, loc)?) } else { None };
         let mut body = self.compound_stmt()?;
+        if let Some([enter, exit]) = hooks {
+            body = Stmt::Block(vec![Stmt::Expr(enter), Stmt::Cleanup(Rc::new(exit)), body]);
+        }
         self.cpu = cpu::current();
         if !stmts.is_empty() {
             stmts.push(body);
@@ -3924,6 +3939,37 @@ impl Parser {
             interrupt,
         });
         Ok(())
+    }
+
+    /// The calls of `-finstrument-functions` for the function `sym`, whose
+    /// body is about to be read: `__cyg_profile_func_enter`, then
+    /// `__cyg_profile_func_exit`, which every way out makes as those of
+    /// `cleanup`, with its address and the one it returns to.
+    fn hooks(&mut self, sym: &Rc<str>, ty: &Rc<FuncType>, loc: Loc) -> Result<[Expr; 2]> {
+        if self.dialect.exceptions && (self.os == Os::Macos || self.arch == Arch::Wasm32) {
+            return err(loc, "-finstrument-functions is not supported with -fexceptions on this target");
+        }
+        let id = self.add_local(".instrumented".into(), INT, 1, false, loc);
+        self.fctx().within.push(Within::Cleanup(id));
+        let void_ptr = Type::ptr(Type::Void);
+        let hook = Rc::new(FuncType {
+            ret: Type::Void,
+            params: vec![void_ptr.clone(), void_ptr.clone()],
+            variadic: false,
+            prototyped: true,
+            conv: ryvex_ir::Conv::C,
+        });
+        let function = |name: Rc<str>, ty: &Rc<FuncType>| {
+            let f = Expr::new(ExprKind::Global(name), Type::Func(ty.clone()), loc);
+            Expr::new(ExprKind::Decay(Box::new(f)), Type::ptr(Type::Func(ty.clone())), loc)
+        };
+        Ok(["__cyg_profile_func_enter", "__cyg_profile_func_exit"].map(|name| {
+            let this = self.cast(function(sym.clone(), ty), &void_ptr);
+            let caller =
+                Expr::new(ExprKind::Builtin(crate::ast::Builtin::ReturnAddress, vec![]), void_ptr.clone(), loc);
+            let callee = Box::new(function(name.into(), &hook));
+            Expr::new(ExprKind::Call(callee, hook.clone(), vec![this, caller]), Type::Void, loc)
+        }))
     }
 
     /// How the processor calls a function `interrupt` of type `ty`, which has
@@ -4264,11 +4310,13 @@ impl Parser {
                 } else if d.ty.is_vla() && self.has_initializer() {
                     return err(self.loc(), "an array of variable length can only be initialized with {}");
                 }
-                let made_zero = self.dialect.zero_locals
-                    && !attrs.uninitialized
-                    && !more.uninitialized
-                    && self.fctx().locals[id as usize].register.is_none();
-                let zero_vla = zero_vla || made_zero && d.ty.is_vla();
+                let filled =
+                    !attrs.uninitialized && !more.uninitialized && self.fctx().locals[id as usize].register.is_none();
+                // A `_Bool` is 0 or 1, whatever the pattern.
+                let fill = self.dialect.fill_locals.filter(|_| filled);
+                let fill = if d.ty.is_bool() { fill.and(Some(0)) } else { fill };
+                let vla = d.ty.is_vla();
+                let mut fill_after = if zero_vla { Some(0) } else { fill.filter(|&byte| vla || byte != 0) };
                 let init = if self.has_initializer() {
                     let (init, ty) = self.read_initializer(d.ty.clone())?;
                     self.check_extent(&init, &ty, loc)?;
@@ -4276,8 +4324,11 @@ impl Parser {
                     self.declare(name, Sym::Local(id, ty));
                     Some(init)
                 } else {
-                    (made_zero && !d.ty.is_vla()).then_some(Init { items: vec![] })
+                    (fill == Some(0) && !vla).then_some(Init { items: vec![] })
                 };
+                if init.is_some() {
+                    fill_after = None;
+                }
                 let ty = &self.fctx().locals[id as usize].ty.clone();
                 if !self.types.is_complete(ty) {
                     return err(loc, format!("variable has incomplete type '{}'", self.types.name(ty)));
@@ -4286,10 +4337,9 @@ impl Parser {
                 if d.ty.is_vla() {
                     self.fctx().within.push(Within::Array(id));
                 }
-                if zero_vla {
+                if let Some(byte) = fill_after {
                     stmts.push(Stmt::Decl(std::mem::take(&mut items)));
-                    let array = Expr::new(ExprKind::Local(id), d.ty.clone(), loc);
-                    stmts.push(Stmt::Expr(self.memset_zero(array, loc)));
+                    stmts.push(Stmt::Expr(self.memset_local(id, byte, loc)?));
                 }
                 if let Some(function) = attrs.with(more).cleanup {
                     let call = self.cleanup(function, id, loc)?;
@@ -4357,10 +4407,11 @@ impl Parser {
         Stmt::Seq(vec![Stmt::Decl(vec![(id, Some(init))]), Stmt::Leave, Stmt::Return(Some(value), loc)])
     }
 
-    /// `memset(&object, 0, sizeof object)`, for an array of variable
-    /// length: a call of the function of the C library (or of RYVEX's
-    /// runtime).
-    fn memset_zero(&self, object: Expr, loc: Loc) -> Expr {
+    /// `memset(&object, byte, sizeof object)`, for a local: a call of the
+    /// function of the C library (or of RYVEX's runtime).
+    fn memset_local(&mut self, id: u32, byte: u8, loc: Loc) -> Result<Expr> {
+        let ty = self.fctx().locals[id as usize].ty.clone();
+        let object = Expr::new(ExprKind::Local(id), ty, loc);
         let size = self.size_expr(&object.ty, loc);
         let void_ptr = Type::ptr(Type::Void);
         let fty = Rc::new(FuncType {
@@ -4372,9 +4423,10 @@ impl Parser {
         });
         let function = Expr::new(ExprKind::Global("memset".into()), Type::Func(fty.clone()), loc);
         let callee = Expr::new(ExprKind::Decay(Box::new(function)), Type::ptr(Type::Func(fty.clone())), loc);
-        let address = self.cast(self.rvalue(object), &void_ptr);
-        let args = vec![address, Expr::int(0, INT, loc), size];
-        Expr::new(ExprKind::Call(Box::new(callee), fty, args), void_ptr, loc)
+        let address = if object.ty.is_vla() { self.rvalue(object) } else { self.address_of(object, loc)? };
+        let address = self.cast(address, &void_ptr);
+        let args = vec![address, Expr::int(byte.into(), INT, loc), size];
+        Ok(Expr::new(ExprKind::Call(Box::new(callee), fty, args), void_ptr, loc))
     }
 
     fn stmt(&mut self) -> Result<Stmt> {

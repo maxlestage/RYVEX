@@ -3028,6 +3028,26 @@ fn a_function_that_touches_its_pages() {
     assert!(probes("define void @f() \"probe-stack\"=\"inline-asm\" {\n  ret void\n}\n"));
 }
 
+/// `"zero-call-used-regs"`: all those that a function of the module asks
+/// for, none where none does; the floats, which RYVEX does not make 0, are
+/// an error and not left as they are in silence.
+#[test]
+fn the_registers_to_make_zero() {
+    let which = |names: &[&str]| {
+        let one = |(i, name): (usize, &&str)| {
+            format!("define void @f{i}() \"zero-call-used-regs\"=\"{name}\" {{\n  ret void\n}}\n")
+        };
+        let text: String = names.iter().enumerate().map(one).collect();
+        let module = ryvex_llvm::parse(&(text + "define void @g() {\n  ret void\n}\n")).unwrap();
+        ryvex_llvm::zero_regs(&module).map(|w| w.map(|w| w.name())).map_err(|e| e.message)
+    };
+    assert_eq!(which(&[]), Ok(None));
+    assert_eq!(which(&["used-gpr"]), Ok(Some("used-gpr")));
+    assert_eq!(which(&["skip", "used-gpr-arg"]), Ok(Some("used-gpr-arg")));
+    assert_eq!(which(&["used-gpr", "all-gpr-arg"]), Ok(Some("all-gpr")));
+    assert!(which(&["all"]).unwrap_err().contains("general registers"));
+}
+
 /// `noredzone` of one function, as the kernels in Rust have it, is for the
 /// module.
 #[test]

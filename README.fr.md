@@ -79,7 +79,9 @@ Pour les noyaux et les autres programmes sans système, sur x86-64 : `-mno-red-z
 "x86-interrupt"`, et celles de RISC-V) sauvent les registres et reviennent par `iretq`, `mret` ou `sret`.
 `-fstack-clash-protection`, toujours là en Rust,
 touche chaque page d'un grand cadre, pour qu'une pile qui déborde rencontre sa page de garde.
-`-ftrivial-auto-var-init=zero` met à zéro les variables du C.
+`-ftrivial-auto-var-init=zero` met à zéro les variables du C, `=pattern` les remplit de `0xfe`.
+`-fzero-call-used-regs=used-gpr` (x86-64, i686, AArch64) efface avant le retour les registres dont une fonction s'est
+servie ; `-fhardened` et les fichiers `-specs=` de Fedora sont compris.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur

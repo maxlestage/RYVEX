@@ -1029,6 +1029,8 @@ fn build_by_ryvex(
     let mut red_zone = true;
     // Each page of the large frames touched, as LLVM IR says.
     let mut stack_probes = false;
+    // The registers made 0 before a return, as LLVM IR says.
+    let mut zero_regs = None;
     // The assembly LLVM IR has out of its functions, as an object: its
     // mistakes are told before anything is compiled.
     let mut part = None;
@@ -1072,6 +1074,7 @@ fn build_by_ryvex(
         }
         red_zone = imported.red_zone;
         stack_probes = imported.stack_probes;
+        zero_regs = imported.zero_regs;
         imported.module
     } else {
         read_for(file, target)?
@@ -1112,6 +1115,7 @@ fn build_by_ryvex(
     let _position = crate::cc::Positioned::new(crate::cc::for_the_system(position, target));
     let _zone = ryvex_codegen::red_zone::scoped(red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(stack_probes);
+    let _zeros = ryvex_codegen::zero_regs::scoped(zero_regs);
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && crate::driver::frame_pointer_kept(arch));
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).

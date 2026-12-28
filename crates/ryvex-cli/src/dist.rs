@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 16;
+pub const PROTOCOL: u16 = 17;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -224,6 +224,10 @@ pub struct Request {
     /// Whether each page of a large frame is touched
     /// ([`ryvex_codegen::stack_probes`], `-fstack-clash-protection`).
     pub stack_probes: bool,
+    /// The registers made 0 before a return
+    /// ([`ryvex_codegen::zero_regs::Which::name`], `-fzero-call-used-regs=`),
+    /// `skip` for none.
+    pub zero_regs: String,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -245,6 +249,7 @@ impl Request {
         w.bool(self.frame_pointer);
         w.bool(self.red_zone);
         w.bool(self.stack_probes);
+        w.str(&self.zero_regs);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -267,6 +272,7 @@ impl Request {
         let frame_pointer = r.bool().map_err(bad)?;
         let red_zone = r.bool().map_err(bad)?;
         let stack_probes = r.bool().map_err(bad)?;
+        let zero_regs = r.str().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -285,6 +291,7 @@ impl Request {
             frame_pointer,
             red_zone,
             stack_probes,
+            zero_regs,
             backend,
             module,
             names,
@@ -534,6 +541,7 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     let _frame = ryvex_codegen::frame_pointer::scoped(req.frame_pointer);
     let _zone = ryvex_codegen::red_zone::scoped(req.red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(req.stack_probes);
+    let _zeros = ryvex_codegen::zero_regs::scoped(ryvex_codegen::zero_regs::Which::named(&req.zero_regs)?);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -974,6 +982,7 @@ impl Client {
         let frame_pointer = ryvex_codegen::frame_pointer::current();
         let red_zone = ryvex_codegen::red_zone::allowed();
         let stack_probes = ryvex_codegen::stack_probes::current();
+        let zero_regs = ryvex_codegen::zero_regs::current().map_or("skip", |w| w.name());
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -994,6 +1003,7 @@ impl Client {
                             frame_pointer,
                             red_zone,
                             stack_probes,
+                            zero_regs: zero_regs.into(),
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1155,6 +1165,7 @@ b0:
             frame_pointer: false,
             red_zone: true,
             stack_probes: false,
+            zero_regs: "skip".into(),
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),
@@ -1245,6 +1256,42 @@ b0:
         assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
         req.cpu = "avx512f".into();
         assert!(compile_request(&req).unwrap_err().contains("avx512f"));
+    }
+
+    /// The registers made 0 before a return go with a request: the worker
+    /// gives the code of a build with `-fzero-call-used-regs=`, whose keys
+    /// are not those of a build without.
+    #[test]
+    fn the_registers_made_zero_go_with_a_request() {
+        use ryvex_codegen::zero_regs::{Which, scoped};
+        let m = ryvex_ir::parse::module(
+            "fn @product(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = mul v0, v1
+  ret v2
+}
+",
+        )
+        .unwrap();
+        let target = Target::parse("x86_64-linux").unwrap();
+        let plain = local(&m, target);
+        let here = {
+            let _zeros = scoped(Which::named("used-gpr").unwrap());
+            local(&m, target)
+        };
+        assert!(here.keys().all(|k| !plain.contains_key(k)));
+        let mut req = request(&m, target, &[0], "x86_64-linux");
+        for (name, wanted, other) in [("used-gpr", &here, &plain), ("skip", &plain, &here)] {
+            req.zero_regs = name.into();
+            assert_eq!(Request::from_bytes(&req.to_bytes()).unwrap(), req);
+            let compiled = compile_request(&req).unwrap();
+            assert_eq!(wanted.get(&compiled[0].key), Some(&compiled[0].code));
+            assert!(!other.contains_key(&compiled[0].key));
+        }
+        req.zero_regs = "some".into();
+        assert!(compile_request(&req).is_err());
     }
 
     /// The realignment of the stack goes with a request: the worker makes

@@ -87,6 +87,7 @@ pub mod weak;
 pub mod windows;
 pub mod x86_insts;
 pub mod x87;
+pub mod zero_regs;
 
 use ryvex_ir::{Addressing, Alias, ByteOrder, Data, DataLayout, Ifunc, Linkage, Selects, Used, Vectors};
 

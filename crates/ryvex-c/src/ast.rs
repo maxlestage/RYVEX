@@ -150,7 +150,7 @@ pub enum ExprKind {
     /// `__builtin_alloca_with_align`: memory of the stack, of the size given
     /// (an `unsigned long`), aligned to the bytes given (16 at least), until
     /// the function returns. Made zero, or left as it is.
-    Alloca(Box<Expr>, u64, bool),
+    Alloca(Box<Expr>, u64, Option<u8>),
     /// A builtin function computed in place, its operands converted to the
     /// types it wants.
     Builtin(Builtin, Vec<Expr>),

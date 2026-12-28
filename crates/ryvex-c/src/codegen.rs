@@ -5368,13 +5368,13 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Intrinsic(row, args) => self.intrinsic(row, args, e.loc)?,
             ExprKind::Neon(row, args) => self.neon(row, args)?,
-            ExprKind::Alloca(size, align, zeroed) => {
+            ExprKind::Alloca(size, align, fill) => {
                 self.holds = Holds::Buffers;
                 let n = self.rval(size)?;
                 let n = if self.ty(n) == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
                 let p = self.push(Inst::Alloca(n, *align as u32), Some(T::Ptr));
-                if *zeroed {
-                    let z = self.iconst(T::I32, 0);
+                if let Some(byte) = *fill {
+                    let z = self.iconst(T::I32, i64::from(byte));
                     let n = if self.size_t() == T::I64 { n } else { self.cast_ir(CastOp::Trunc, n, T::I32) };
                     self.push(Inst::Call("memset".into(), vec![p, z, n], false), Some(T::Ptr));
                 }

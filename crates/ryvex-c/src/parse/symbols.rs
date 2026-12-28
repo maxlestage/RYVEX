@@ -40,6 +40,8 @@ pub(super) struct SymbolAttrs {
     used: bool,
     retain: bool,
     pub naked: bool,
+    /// `no_instrument_function`.
+    pub uninstrumented: bool,
     /// `interrupt`, and the mode of its argument.
     pub interrupt: Option<Interrupt>,
 }
@@ -63,6 +65,7 @@ impl SymbolAttrs {
             used: self.used || more.used,
             retain: self.retain || more.retain,
             naked: self.naked || more.naked,
+            uninstrumented: self.uninstrumented || more.uninstrumented,
             interrupt: more.interrupt.or(self.interrupt),
         }
     }
@@ -113,6 +116,8 @@ pub(super) struct Symbols {
     pub assembled: bool,
     /// The functions declared `naked`.
     pub naked: HashSet<Rc<str>>,
+    /// Those declared `no_instrument_function`.
+    pub uninstrumented: HashSet<Rc<str>>,
     /// Those declared `interrupt`.
     pub interrupts: HashMap<Rc<str>, Interrupt>,
     /// The aliases, in the order of their declarations: the place of the
@@ -281,6 +286,9 @@ impl Parser {
         }
         if attrs.naked {
             self.symbols.naked.insert(sym.clone());
+        }
+        if attrs.uninstrumented {
+            self.symbols.uninstrumented.insert(sym.clone());
         }
         if let Some(said) = attrs.interrupt {
             self.symbols.interrupts.insert(sym.clone(), said);

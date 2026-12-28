@@ -576,12 +576,17 @@ pub struct Options {
     /// Annex G of C asks for infinities and NaNs, nor care for the parts
     /// whose squares overflow.
     pub limited_range: bool,
-    /// Whether the automatic objects declared without an initializer, and
-    /// the memory of `alloca`, are made zero
-    /// (`-ftrivial-auto-var-init=zero`), but those with the attribute
+    /// What the bytes of the automatic objects declared without an
+    /// initializer, and those of the memory of `alloca`, are made: 0
+    /// (`-ftrivial-auto-var-init=zero`), or [`PATTERN`]
+    /// (`-ftrivial-auto-var-init=pattern`); but for those with the attribute
     /// `uninitialized` and that of `__builtin_alloca_uninitialized`. As with
     /// clang and GCC, one that a jump goes past the declaration of is not.
-    pub zero_locals: bool,
+    pub fill_locals: Option<u8>,
+    /// Whether each function calls `__cyg_profile_func_enter` first and
+    /// `__cyg_profile_func_exit` last (`-finstrument-functions`), but for
+    /// those with the attribute `no_instrument_function`.
+    pub instrument: bool,
     /// Whether `wchar_t` is an `unsigned short` whatever the system
     /// (`-fshort-wchar`), as in the programs of EFI.
     pub short_wchar: bool,
@@ -613,6 +618,10 @@ pub struct Options {
     pub assembler: bool,
 }
 
+/// The bytes of the variables that `-ftrivial-auto-var-init=pattern` fills:
+/// those of GCC, an address of no program and a large number.
+pub const PATTERN: u8 = 0xfe;
+
 /// What the parser has to know of the edition of C and of the options on
 /// what a unit may leave out ([`Options::dialect`]). The default is C17.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -640,8 +649,10 @@ pub struct Dialect {
     pub common: bool,
     /// [`Options::limited_range`].
     pub limited_range: bool,
-    /// [`Options::zero_locals`].
-    pub zero_locals: bool,
+    /// [`Options::fill_locals`].
+    pub fill_locals: Option<u8>,
+    /// [`Options::instrument`].
+    pub instrument: bool,
     /// [`Options::short_wchar`].
     pub short_wchar: bool,
     /// [`Options::exceptions`].
@@ -682,7 +693,8 @@ impl Options {
             no_restrict: c89,
             common: self.common,
             limited_range: self.limited_range,
-            zero_locals: self.zero_locals,
+            fill_locals: self.fill_locals,
+            instrument: self.instrument,
             short_wchar: self.short_wchar,
             exceptions: self.exceptions,
             file_assembly: self.file_assembly,
@@ -809,7 +821,8 @@ impl Default for Options {
             gnuc_version: None,
             common: false,
             limited_range: false,
-            zero_locals: false,
+            fill_locals: None,
+            instrument: false,
             short_wchar: false,
             position: ryvex_codegen::pic::Model::Static,
             implicit_functions: false,
@@ -1038,7 +1051,9 @@ impl Preprocessed {
             (d.no_restrict, b"no restrict\0"),
             (d.common, b"-fcommon\0"),
             (d.limited_range, b"-fcx-limited-range\0"),
-            (d.zero_locals, b"-ftrivial-auto-var-init=zero\0"),
+            (d.fill_locals == Some(0), b"-ftrivial-auto-var-init=zero\0"),
+            (d.fill_locals == Some(PATTERN), b"-ftrivial-auto-var-init=pattern\0"),
+            (d.instrument, b"-finstrument-functions\0"),
             (d.short_wchar, b"-fshort-wchar\0"),
             (d.exceptions, b"-fexceptions\0"),
             (d.file_assembly, b"asm of the file\0"),

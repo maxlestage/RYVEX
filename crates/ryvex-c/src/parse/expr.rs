@@ -2246,7 +2246,7 @@ impl Parser {
 impl Parser {
     /// The arguments of `alloca` (after its `(`): the size, and with
     /// `align`, the alignment in bits, a constant. Its memory may be `made`
-    /// zero ([`crate::Options::zero_locals`]).
+    /// zero, or a pattern ([`crate::Options::fill_locals`]).
     fn alloca(&mut self, align: bool, made: bool, loc: Loc) -> Result<Expr> {
         if self.fctx.is_none() {
             return err(loc, "alloca outside a function");
@@ -2270,8 +2270,8 @@ impl Parser {
             }
         }
         self.expect(")")?;
-        let zeroed = made && self.dialect.zero_locals;
-        Ok(mk(ExprKind::Alloca(bx(size), bytes, zeroed), Type::ptr(Type::Void), loc))
+        let fill = self.dialect.fill_locals.filter(|_| made);
+        Ok(mk(ExprKind::Alloca(bx(size), bytes, fill), Type::ptr(Type::Void), loc))
     }
 
     /// The builtins computed in place, see [`Builtin`]; `None` for other

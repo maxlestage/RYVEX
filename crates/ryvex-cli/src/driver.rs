@@ -180,7 +180,23 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -fshort-wchar    wchar_t of 16 bits, as in the programs of EFI
   -ftrivial-auto-var-init=zero   the variables of the functions declared without an
                    initializer, and the memory of alloca, are made zero, but those with the
-                   attribute uninitialized; =uninitialized (the default): left as they are
+                   attribute uninitialized; =pattern: their bytes are 0xfe, as with GCC;
+                   =uninitialized (the default): left as they are
+  -fzero-call-used-regs=used-gpr|used-gpr-arg|all-gpr|all-gpr-arg|skip   x86-64, i686 and
+                   AArch64: the general registers a function used (or all), or those of the
+                   arguments among them, and that its caller does not expect back, are made
+                   0 before it returns
+  -finstrument-functions   each function calls __cyg_profile_func_enter first and
+                   __cyg_profile_func_exit last, with its address and the one it returns
+                   to, but for those with the attribute no_instrument_function
+  -fhardened       what GCC means by it: _FORTIFY_SOURCE=3 (from -O1 on),
+                   _GLIBCXX_ASSERTIONS, -ftrivial-auto-var-init=zero, -fPIE -pie,
+                   -fstack-protector-strong, -fstack-clash-protection, -z relro -z now
+  -specs=redhat-hardened-cc1, -specs=redhat-hardened-ld, -specs=redhat-annobin-cc1
+                   as the packages of Fedora are built: -fPIE and -pie -z now unless
+                   the command says otherwise, and nothing; no other file of options
+  -save-temps, -save-temps=obj   FILE.i, FILE.s and FILE.o are kept in the directory of the
+                   command, or in that of its output
   -fcx-limited-range, -ffast-math   the products and the quotients of _Complex
                    numbers are the plain formulas; -fno-cx-limited-range (the
                    default): those of Annex G of C, by the functions of libgcc or
@@ -459,6 +475,9 @@ pub struct Line {
     /// Whether each page of a large frame is touched
     /// ([`ryvex_codegen::stack_probes`]): `-fstack-clash-protection`.
     pub stack_probes: bool,
+    /// The registers made 0 before a return
+    /// ([`ryvex_codegen::zero_regs`]): `-fzero-call-used-regs=`.
+    pub zero_regs: Option<ryvex_codegen::zero_regs::Which>,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -1040,9 +1059,36 @@ const NO_EFFECT_F_PREFIX: &[&str] = &[
     "tabstop=",
 ];
 
+/// The command line with what `-fhardened` of GCC stands for in its place:
+/// first, so that an option of the command that says otherwise wins. The
+/// checks of `_FORTIFY_SOURCE` need the optimizer; an executable of
+/// position is not made where the command says how it is linked.
+fn hardened(args: Vec<String>) -> Vec<String> {
+    let mut all = vec!["-D_GLIBCXX_ASSERTIONS", "-ftrivial-auto-var-init=zero"];
+    all.extend(["-fstack-protector-strong", "-fstack-clash-protection", "-fcf-protection=full"]);
+    let level = args.iter().rfind(|a| a.starts_with("-O"));
+    if level.is_some_and(|a| a != "-O0") {
+        all.push("-D_FORTIFY_SOURCE=3");
+    }
+    let says = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
+    let position = ["-fPIC", "-fpic", "-fPIE", "-fpie", "-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie"];
+    if !says(&position) && !says(&["-static", "-no-pie", "-nopie", "-r", "-shared"]) {
+        all.extend(["-fPIE", "-pie"]);
+    }
+    let mut out: Vec<String> = all.into_iter().map(str::to_string).collect();
+    out.extend(args.into_iter().filter(|a| a != "-fhardened"));
+    if !out.iter().any(|a| a == "-r") {
+        out.push("-Wl,-z,relro,-z,now".into());
+    }
+    out
+}
+
 /// Reads the command line of `ryvex cc` (what `linkopt::take` and the
 /// options of the incremental builds left of it).
-pub fn parse(args: Vec<String>) -> Result<Line, String> {
+pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
+    if args.iter().any(|a| a == "-fhardened") {
+        args = hardened(args);
+    }
     let mut line = Line {
         opts: ryvex_c::Options::default(),
         inputs: vec![],
@@ -1069,6 +1115,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         leaf_frame_pointer: false,
         red_zone: true,
         stack_probes: false,
+        zero_regs: None,
         thumb: false,
         arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
@@ -1080,6 +1127,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     // `-x c` until `-x none`.
     let mut language: Option<String> = None;
     let mut stdin_read = false;
+    // Whether an option says the position of the code, and which files of
+    // `-specs=` ask for one: those of Fedora.
+    let (mut position_said, mut specs_cc1, mut specs_ld) = (false, false, false);
     // `-Wa,...`, read at the end: they depend on the target.
     let mut assembler_words: Vec<String> = vec![];
     // The standard of `-std=`, applied at the end (the last one counts).
@@ -1118,6 +1168,10 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             d.system = system;
         };
         o.conversions.flag(&a);
+        position_said |= matches!(
+            a.as_str(),
+            "-fPIC" | "-fpic" | "-fPIE" | "-fpie" | "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" | "-r"
+        );
         match a.as_str() {
             "-c" => line.stage = line.stage.min(Stage::Object),
             "-E" => line.stage = Stage::Preprocess,
@@ -1414,10 +1468,37 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fno-rounding-math" => o.rounding_math = false,
             "-fshort-wchar" => o.short_wchar = true,
             "-fno-short-wchar" => o.short_wchar = o.os == Os::Windows,
-            "-ftrivial-auto-var-init=zero" => o.zero_locals = true,
-            "-ftrivial-auto-var-init=uninitialized" => o.zero_locals = false,
+            "-ftrivial-auto-var-init=zero" => o.fill_locals = Some(0),
+            "-ftrivial-auto-var-init=pattern" => o.fill_locals = Some(ryvex_c::PATTERN),
+            "-ftrivial-auto-var-init=uninitialized" => o.fill_locals = None,
             _ if a.starts_with("-ftrivial-auto-var-init=") => {
-                return Err(format!("{a}: RYVEX makes the variables zero, or leaves them uninitialized"));
+                return Err(format!("{a}: the variables are made zero, pattern, or left uninitialized"));
+            }
+            "-finstrument-functions" => o.instrument = true,
+            "-fno-instrument-functions" => o.instrument = false,
+            _ if a.starts_with("-fzero-call-used-regs=") => {
+                let name = &a["-fzero-call-used-regs=".len()..];
+                line.zero_regs = ryvex_codegen::zero_regs::Which::named(name).map_err(|e| format!("{a}: {e}"))?;
+            }
+            // Those that Fedora and its kin build their packages with, which
+            // say the options by default of GCC there; no other is read.
+            "-specs" | "--specs" => {
+                let file = value(&mut args, "-specs", "")?;
+                args.push_front(format!("-specs={file}"));
+            }
+            _ if a.starts_with("-specs=") || a.starts_with("--specs=") => {
+                match a.rsplit(['/', '=']).next().unwrap_or_default() {
+                    "redhat-hardened-cc1" => specs_cc1 = true,
+                    "redhat-hardened-ld" => specs_ld = true,
+                    // A plugin of GCC that notes how a file was built.
+                    "redhat-annobin-cc1" | "redhat-annobin-select-gcc-built-plugin" | "redhat-hardened-ld-errors" => {}
+                    _ => {
+                        return Err(format!(
+                            "{a}: RYVEX reads no file of options of GCC (it knows what those of Fedora say, \
+                             redhat-hardened-cc1, redhat-hardened-ld and redhat-annobin-cc1)"
+                        ));
+                    }
+                }
             }
             "-fcx-limited-range" => o.limited_range = true,
             "-fno-cx-limited-range" => o.limited_range = false,
@@ -1489,6 +1570,23 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             }
             _ => line.inputs.push(input(a, language.as_deref())?),
         }
+    }
+    if specs_cc1 && !position_said {
+        line.model = Model::Pie;
+    }
+    let has = |name: &str| line.inputs.iter().any(|i| matches!(i, Input::Link(a) if a == name));
+    if specs_ld && line.output == Output::Executable && !has("-static") && !has("-r") {
+        line.output = Output::Pie;
+        line.inputs.push(Input::Link("-Wl,-z,now".into()));
+    }
+    let target = line.opts.target();
+    let zeroes = matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) && target.os.elf();
+    if let Some(which) = line.zero_regs.filter(|_| !zeroes) {
+        return Err(format!(
+            "-fzero-call-used-regs={}: x86-64, i686 and AArch64 have it, on Linux and FreeBSD, not {}",
+            which.name(),
+            target.name()
+        ));
     }
     line.assembler = assembler_options(assembler_words, line.opts.arch)?;
     if let Some(std) = standard {
@@ -1970,6 +2068,33 @@ mod tests {
         }
     }
 
+    /// `-fhardened`, and the files of options of Fedora: what the command
+    /// says otherwise wins, wherever it is.
+    #[test]
+    fn the_options_of_distributions_that_stand_for_others() {
+        let of = |line: &str| parse(args(&line.split(' ').collect::<Vec<_>>())).unwrap();
+        let hard = of("-O2 -fhardened a.c");
+        assert_eq!((hard.model, hard.output), (Model::Pie, Output::Pie));
+        assert!(hard.stack_probes && hard.opts.fill_locals == Some(0));
+        assert_eq!(hard.link_args().collect::<Vec<_>>(), ["-Wl,-z,relro,-z,now"]);
+        let hard = of("-fno-pie -no-pie -ftrivial-auto-var-init=uninitialized -fhardened a.c");
+        assert_eq!((hard.model, hard.output, hard.opts.fill_locals), (Model::Static, Output::Executable, None));
+        assert_eq!(of("-shared -fPIC -fhardened a.c").output, Output::Shared);
+        let (cc1, ld) = ("-specs=/usr/lib/rpm/redhat/redhat-hardened-cc1", "-specs=/x/redhat-hardened-ld");
+        assert_eq!(of(&format!("{cc1} -c a.c")).model, Model::Pie);
+        assert_eq!(of(&format!("-fPIC {cc1} -c a.c")).model, Model::Pic);
+        assert_eq!(of(&format!("{cc1} -fno-pie -c a.c")).model, Model::Static);
+        assert_eq!(of(&format!("{ld} a.o")).output, Output::Pie);
+        assert_eq!(of(&format!("{ld} -shared a.o")).output, Output::Shared);
+        assert_eq!(of(&format!("{ld} -static a.o")).output, Output::Executable);
+        assert!(parse(args(&["-specs=mine", "a.c"])).unwrap_err().contains("-specs=mine"));
+        let zeros = |line: &str| of(line).zero_regs.map(|w| w.name());
+        assert_eq!(zeros("-fzero-call-used-regs=used-gpr -c a.c"), Some("used-gpr"));
+        assert_eq!(zeros("-fzero-call-used-regs=used-gpr -fzero-call-used-regs=skip -c a.c"), None);
+        let other = ["-c", "--target=s390x-linux-gnu", "-fzero-call-used-regs=used-gpr", "a.c"];
+        assert!(parse(args(&other)).unwrap_err().contains("s390x"));
+    }
+
     #[test]
     fn response_files_are_split_as_gcc_does() {
         assert_eq!(
@@ -2082,7 +2207,7 @@ mod tests {
             assert!(parse(args(&["-c", pass, "a.c"])).is_ok(), "{pass}");
         }
         // Those that change what the program does, or what is written.
-        for not in ["-fzero-call-used-regs=all", "-ftrivial-auto-var-init=pattern", "-fstack-usage"] {
+        for not in ["-fzero-call-used-regs=all", "-ftrivial-auto-var-init=some", "-fstack-usage"] {
             assert!(parse(args(&["-c", not, "a.c"])).unwrap_err().contains(not), "{not}");
         }
         assert!(parse(args(&["-c", "--target=aarch64", "-mbranch-protection=standard", "a.c"])).is_ok());

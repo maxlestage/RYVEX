@@ -176,6 +176,12 @@ fn compile_function_unwind(
         });
     let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice(), leaf }, &mut lowered.code);
     pairs::merge(&mut lowered.code.blocks);
+    // x0 to x17: x18 is the register of the platform on some systems, x30
+    // what `ret` reads.
+    let call_used: Vec<u8> = (0..18).collect();
+    let returns = |i: &Inst| matches!(i, Inst::Ret { .. });
+    let zero = |dst| Inst::MovImm { dst, imm: 0 };
+    ryvex_codegen::zero_regs::before_returns(&mut lowered.code.blocks, &call_used, &INT_ARGS, returns, zero);
     // The frame, from sp up: outgoing arguments, x29 and x30, saved
     // registers, spills, slots; or outgoing arguments, spills, slots, saved
     // registers, x29 and x30 (see [`Layout`]).

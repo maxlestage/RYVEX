@@ -235,6 +235,13 @@ fn compile_function_unwind(
     three_operand_adds(&mut lowered.code.blocks);
     tests_of_results(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
+    if !windows {
+        // Those of the convention but rsp and what a function gives back.
+        let call_used = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11];
+        let returns = |i: &Inst| matches!(i, Inst::Ret { .. });
+        let zero = |dst| Inst::MovImm { dst, imm: 0 };
+        ryvex_codegen::zero_regs::before_returns(&mut lowered.code.blocks, &call_used, &INT_ARGS, returns, zero);
+    }
     if os == Os::Linux {
         addresses_by_got(&mut lowered.code.blocks, defined);
     }

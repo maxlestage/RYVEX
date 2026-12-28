@@ -296,6 +296,8 @@ pub struct Imported {
     pub red_zone: bool,
     /// Whether each page of a large frame is touched ([`stack_probes`]).
     pub stack_probes: bool,
+    /// The registers made 0 before a function returns ([`zero_regs`]).
+    pub zero_regs: Option<ryvex_codegen::zero_regs::Which>,
     /// The assembly of the module (`module asm`: `global_asm!` and the naked
     /// functions of Rust, the `asm("...")` that C has out of its functions)
     /// and the functions `naked`, whose body is assembly alone,
@@ -374,6 +376,7 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
         frame_pointer: frame_pointer(module),
         red_zone: red_zone(module),
         stack_probes: stack_probes(module),
+        zero_regs: zero_regs(module)?,
         assembly: module.module_asm.iter().map(|line| format!("{line}\n")).chain([t.naked]).collect(),
         debug: t.debug,
         wasm: t.wasm,
@@ -476,6 +479,26 @@ pub fn frame_pointer(module: &llvm::Module) -> bool {
 /// takes it from all ([`ryvex_codegen::red_zone`]).
 pub fn red_zone(module: &llvm::Module) -> bool {
     !module.functions.iter().any(|f| !f.is_declaration() && f.has_attr(module, "noredzone"))
+}
+
+/// The registers that the functions of the module make 0 before they
+/// return, by the attribute `"zero-call-used-regs"` that clang gives them
+/// with `-fzero-call-used-regs=` ([`ryvex_codegen::zero_regs`]). Where they
+/// differ, all those that one asks for: a register made 0 that a function
+/// does not ask for changes nothing of what it does.
+pub fn zero_regs(module: &llvm::Module) -> Result<Option<ryvex_codegen::zero_regs::Which>, Error> {
+    use ryvex_codegen::zero_regs::Which;
+    let mut all: Option<Which> = None;
+    for f in module.functions.iter().filter(|f| !f.is_declaration()) {
+        let Some(name) = f.string_attr(module, "zero-call-used-regs") else { continue };
+        let which =
+            Which::named(name).map_err(|e| Error::new(0, format!("\"zero-call-used-regs\"=\"{name}\": {e}")))?;
+        all = match (all, which) {
+            (Some(a), Some(b)) => Some(Which { used: a.used && b.used, args: a.args && b.args }),
+            (a, b) => a.or(b),
+        };
+    }
+    Ok(all)
 }
 
 /// Whether a function the module defines has the attribute `"probe-stack"`,

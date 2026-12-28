@@ -229,6 +229,63 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     by_ryvex(args).map_err(|e| if e.starts_with("no input files") { e } else { format!("{e}\n{}", llvm_instead()) })
 }
 
+/// `-save-temps` (or `=cwd`), `-save-temps=obj`: takes the option from the
+/// command, and writes first, for each C file, what the compilation goes
+/// through, as clang names it: `FILE.i`, the text after the preprocessor,
+/// `FILE.s`, the assembly, and where a program is linked `FILE.o`; in the
+/// directory of the command, or in that of its output.
+fn save_temps(args: &mut Vec<String>) -> Result<(), String> {
+    let mut place = None;
+    args.retain(|a| {
+        match a.as_str() {
+            "-save-temps" | "--save-temps" | "-save-temps=cwd" | "--save-temps=cwd" => place = Some(false),
+            "-save-temps=obj" | "--save-temps=obj" => place = Some(true),
+            _ => return true,
+        }
+        false
+    });
+    let Some(by_object) = place else { return Ok(()) };
+    let line = driver::parse(args.clone())?;
+    if line.query.is_some() || line.help || line.stage < Stage::Object || line.deps.as_ref().is_some_and(|d| d.only) {
+        return Ok(());
+    }
+    let place = if by_object { line.out.as_deref().and_then(Path::parent) } else { None };
+    let files: Vec<&Path> = line
+        .sources()
+        .filter_map(|s| match s {
+            Source::File(path) => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
+    // The command without its files, its output and its rules of make.
+    let mut common = vec![];
+    let mut words = args.iter();
+    while let Some(a) = words.next() {
+        match a.as_str() {
+            "-o" | "-MF" | "-MT" | "-MQ" => _ = words.next(),
+            "-MD" | "-MMD" | "-MP" | "-c" => {}
+            _ if ["-o", "-MF", "-MT", "-MQ", "-Wp,-M"].iter().any(|p| a.starts_with(p)) => {}
+            _ if files.iter().any(|f| f.as_os_str() == a.as_str()) => {}
+            _ => common.push(a.clone()),
+        }
+    }
+    let stages = [("-E", "i"), ("-S", "s"), ("-c", "o")];
+    let stages = &stages[..if line.stage == Stage::Link { 3 } else { 2 }];
+    for file in files {
+        let name = file.file_stem().unwrap_or(file.as_os_str());
+        for (stage, extension) in stages {
+            let out = place.unwrap_or(Path::new("")).join(name).with_extension(extension);
+            let mut step = common.clone();
+            step.extend([stage.to_string(), file.display().to_string(), "-o".into(), out.display().to_string()]);
+            // Its errors are told by the compilation itself.
+            if by_ryvex(step)? != ExitCode::SUCCESS {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prints the errors of a file. Where RYVEX lacks what the file uses, rather
 /// than the file being wrong, a line says how clang compiles it.
 fn failed(errors: &dyn std::fmt::Display) -> Result<ExitCode, String> {
@@ -246,6 +303,7 @@ fn llvm_instead() -> String {
 
 fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let mut args = driver::expand_response_files(args)?;
+    save_temps(&mut args)?;
     let link = crate::linkopt::take(&mut args)?;
     let explain = crate::incremental::take_explain(&mut args);
     let policy = crate::incremental::take_policy(&mut args)?;
@@ -370,6 +428,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let _frame = ryvex_codegen::frame_pointer::scoped(line.keeps_frame_pointer());
     let _zone = ryvex_codegen::red_zone::scoped(line.red_zone);
     let _probes = ryvex_codegen::stack_probes::scoped(line.stack_probes);
+    let _zeros = ryvex_codegen::zero_regs::scoped(line.zero_regs);
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
     // What the build optimizes for, in the build attributes of ARMv7: on

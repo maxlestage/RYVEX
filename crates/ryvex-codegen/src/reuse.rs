@@ -227,7 +227,10 @@ impl<'m> Reuse<'m> {
         // The pages of the large frames touched: nothing when they are not.
         let probes = crate::stack_probes::key();
         let probes: &[&[u8]] = if probes.is_empty() { &[] } else { &[b"stack-probes", &probes] };
-        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes].concat();
+        // The registers made 0 before a return: nothing without the option.
+        let zeros = crate::zero_regs::key();
+        let zeros: &[&[u8]] = if zeros.is_empty() { &[] } else { &[b"zero-regs", &zeros] };
+        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

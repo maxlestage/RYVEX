@@ -75,7 +75,9 @@ For kernels and other programs without a system, on x86-64: `-mno-red-zone`, and
 (a function that computes a float is then an error), as LLVM IR and the Rust target `x86_64-unknown-none` ask for them,
 and `-mcmodel=kernel`. The functions that the processor calls (`__attribute__((interrupt))`, `extern
 "x86-interrupt"`, and those of RISC-V) save the registers and go back by `iretq`, `mret` or `sret`. `-fstack-clash-protection`, always there in Rust, touches each page of a large frame, so
-that a stack that overflows meets its guard page. `-ftrivial-auto-var-init=zero` makes the variables of C zero.
+that a stack that overflows meets its guard page. `-ftrivial-auto-var-init=zero` makes the variables of C zero, `=pattern` fills them
+with `0xfe`. `-fzero-call-used-regs=used-gpr` (x86-64, i686, AArch64) clears the registers a function used before it
+returns, and `-fhardened` and the `-specs=` files of Fedora are understood.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter
