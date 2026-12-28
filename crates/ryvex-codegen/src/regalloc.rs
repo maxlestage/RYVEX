@@ -195,6 +195,13 @@ pub trait MachInst: Clone + Debug {
     fn remat_single(&self) -> bool {
         false
     }
+    /// How many machine instructions the one [`MachInst::remat`] gives is,
+    /// for a backend whose constants take several: a value read often
+    /// enough where it has no register is then kept in memory, as any other
+    /// ([`kept_in_memory`]). 1 by default: always computed again.
+    fn remat_steps(&self) -> u32 {
+        1
+    }
     /// Whether the instruction is an operation of two addresses whose
     /// operands may be swapped: it reads and writes one register
     /// ([`Access::UseDef`]), reads one other ([`Access::Use`]), and
@@ -510,6 +517,34 @@ fn constants<I: MachInst>(code: &mut VCode<I>) -> Vec<Option<I>> {
     remat
 }
 
+/// Leaves out of the constants those of several instructions
+/// ([`MachInst::remat_steps`]) that a spill slot serves better where they
+/// find no register: written once, then one instruction for each read,
+/// instead of all of theirs. They are values as the others from then on.
+fn kept_in_memory<I: MachInst>(code: &mut VCode<I>, runs: &[f64], remat: &mut [Option<I>]) {
+    let steps: Vec<u32> = remat.iter().map(|k| k.as_ref().map_or(1, |k| k.remat_steps())).collect();
+    if steps.iter().all(|&n| n < 2) {
+        return;
+    }
+    let (mut written, mut read) = (vec![0f64; steps.len()], vec![0f64; steps.len()]);
+    for (b, block) in code.blocks.iter_mut().enumerate() {
+        for inst in &mut block.insts {
+            inst.regs(&mut |r, a| {
+                if r.is_virt() && steps[r.vindex()] > 1 {
+                    let all = if a == Access::Def { &mut written } else { &mut read };
+                    all[r.vindex()] += runs[b];
+                }
+            });
+        }
+    }
+    for (v, k) in remat.iter_mut().enumerate() {
+        let n = f64::from(steps[v]);
+        if n > 1.0 && (n + MEMORY) * written[v] + MEMORY * read[v] < n * read[v] {
+            *k = None;
+        }
+    }
+}
+
 /// The functions of so many instructions at most are allocated both ways:
 /// the scan of a long one costs more time than it saves instructions.
 const BOTH: usize = 200;
@@ -519,8 +554,9 @@ const BOTH: usize = 200;
 /// the scan of the intervals too; what runs the fewest instructions, about,
 /// is kept, the first when they are equal. The choice hangs on the code alone.
 pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
-    let remat = constants(code);
+    let mut remat = constants(code);
     let flow = Flow::of(code);
+    kept_in_memory(code, &flow.runs, &mut remat);
     let short = code.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= BOTH;
     let mut other = short.then(|| code.clone());
     let (weighed, cost) = allocate_by(info, code, &remat, &flow, Way::Weight);

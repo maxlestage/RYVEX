@@ -31,9 +31,18 @@ pub struct A64;
 /// calls `setjmp`, whose second return finds them as they are then).
 pub(crate) struct Regs {
     pub own_slots: bool,
+    /// The function calls nothing: it saves x30 only if a value takes it.
+    pub leaf: bool,
 }
 
-const INT_REGS: [u8; 25] = [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+/// x30 before the registers to save: the frame of a function that calls has
+/// it already.
+const INT_REGS: [u8; 26] =
+    [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 30, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+/// Those of a function that calls nothing: x30, which costs it a frame,
+/// comes last.
+const LEAF_REGS: [u8; 26] =
+    [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30];
 /// Vectors: not v8 to v15, of which a call keeps only the low 64 bits.
 const VECTOR_REGS: [u8; 22] = [32, 33, 34, 35, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61];
 const FLOAT_REGS: [u8; 30] = [
@@ -46,6 +55,7 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
+            Class::Int if self.leaf => &LEAF_REGS,
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
             Class::Vector | Class::Wide => &VECTOR_REGS,
@@ -77,9 +87,10 @@ impl RegInfo for Regs {
         !self.own_slots
     }
 
-    /// x19 to x28 and v8 to v15.
+    /// x19 to x28 and v8 to v15, and x30 in a leaf; the others that have a
+    /// frame saved it already.
     fn kept(&self) -> u128 {
-        0x3ff << 19 | 0xff << (V0 + 8)
+        0x3ff << 19 | 0xff << (V0 + 8) | (self.leaf as u128) << LR
     }
 
     fn slot_move(&self, inst: &Inst) -> Option<regalloc::SlotMove> {
@@ -143,24 +154,11 @@ fn compile_function_unwind(
             *inst = Inst::AddrGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice() }, &mut lowered.code);
-    pairs::merge(&mut lowered.code.blocks);
-    // The frame, from sp up: outgoing arguments, x29 and x30, saved
-    // registers, spills, slots; or outgoing arguments, spills, slots, saved
-    // registers, x29 and x30 (see [`Layout`]).
-    let mut saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let darwin = matches!(conv, lower::Conv::Darwin { .. });
-    if darwin {
-        saved = darwin::saved_registers(&saved);
-    }
-    // A function that moves sp keeps its outgoing arguments at sp, the
-    // memory of its `alloca`s above them, and its frame from x29.
-    let fp_based = f.uses_dynamic_stack();
-    let has = |p: fn(&Inst) -> bool| lowered.code.blocks.iter().flat_map(|b| &b.insts).any(p);
+    let has = |blocks: &[regalloc::VBlock<Inst>], p: fn(&Inst) -> bool| blocks.iter().flat_map(|b| &b.insts).any(p);
     // What makes x30 other than the return address, needs x29, or may.
-    let leaf = !fp_based
+    let leaf = !f.uses_dynamic_stack()
         && !ryvex_codegen::frame_pointer::current()
-        && !has(|i| {
+        && !has(&lowered.code.blocks, |i| {
             matches!(
                 i,
                 Inst::CallSym { .. }
@@ -176,13 +174,28 @@ fn compile_function_unwind(
                     | Inst::WriteSp { .. }
             )
         });
+    let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice(), leaf }, &mut lowered.code);
+    pairs::merge(&mut lowered.code.blocks);
+    // The frame, from sp up: outgoing arguments, x29 and x30, saved
+    // registers, spills, slots; or outgoing arguments, spills, slots, saved
+    // registers, x29 and x30 (see [`Layout`]).
+    let mut saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let darwin = matches!(conv, lower::Conv::Darwin { .. });
+    if darwin {
+        saved = darwin::saved_registers(&saved);
+    }
+    // A function that moves sp keeps its outgoing arguments at sp, the
+    // memory of its `alloca`s above them, and its frame from x29.
+    let fp_based = f.uses_dynamic_stack();
+    let leaf = leaf && alloc.written & 1 << LR == 0;
     // x29 and x30 right above the outgoing arguments: not where the address
     // of the arguments is read, from which the front-ends find the two
     // (`__builtin_return_address`) at the top of the frame, nor in a
     // function with a canary that takes memory from the stack: that memory
     // is below them, and the canary is above.
     let guarded = ryvex_codegen::stack_protector::guard_slot(&prepared.func).is_some();
-    let bottom = !darwin && !(fp_based && guarded) && !has(|i| matches!(i, Inst::AddrArgs { .. }));
+    let bottom =
+        !darwin && !(fp_based && guarded) && !has(&lowered.code.blocks, |i| matches!(i, Inst::AddrArgs { .. }));
     let outgoing = if fp_based || bottom { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     // sp is aligned to 16 (and x29, `size` bytes above it): a slot aligned
     // beyond has its address rounded in the bytes it keeps.
@@ -568,14 +581,14 @@ mod tests {
     use ryvex_codegen::unwind::Cfi;
 
     /// x18 is the platform's register (macOS forbids its use, Linux may give
-    /// it a meaning): nothing is ever put in it. The frame pointer, the link
-    /// register and the registers kept for memory operands and the assembler
-    /// are not given to values either.
+    /// it a meaning): nothing is ever put in it. The frame pointer and the
+    /// registers kept for memory operands and the assembler are not given to
+    /// values either; the link register is, which the frame saves.
     #[test]
     fn the_register_of_the_platform_is_never_used() {
-        let regs = Regs { own_slots: true };
+        let regs = Regs { own_slots: true, leaf: false };
         let scratch = regs.scratch(Class::Int);
-        for reserved in [18, AT, IP0, IP1, FP, LR, SP] {
+        for reserved in [18, AT, IP0, IP1, FP, SP] {
             assert!(!regs.allocatable(Class::Int).contains(&reserved), "x{reserved}");
         }
         assert!(!scratch.contains(&18) && AT != 18);
@@ -803,6 +816,10 @@ b4:
         assert_eq!(prologue[0] & 0xffc0_7fff, 0xa980_53f3, "{prologue:08x?}");
         assert_eq!(epilogue.last().unwrap() & 0xffc0_7fff, 0xa8c0_53f3, "{epilogue:08x?}");
         assert!(!prologue.contains(&0x9100_03fd), "{prologue:08x?}");
+        // One that takes x30 too has a frame.
+        let (prologue, _, code) = linux(&many(40, "", ""));
+        assert_eq!((prologue[0] & 0xffc0_7fff, prologue[1]), (0xa980_7bfd, 0x9100_03fd), "{prologue:08x?}");
+        assert!(code.iter().any(|w| w & 0xffe0_001f == 0x8b00_001e || w & 0xffe0_7c1f == 0x9b00_7c1e), "{code:08x?}");
         // On macOS, and where a frame pointer is asked, the frame of every
         // function.
         let (mac, _, _) = compile(&leaf, darwin);

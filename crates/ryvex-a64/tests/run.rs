@@ -1315,3 +1315,40 @@ fn bits_extensions_and_shifts_in_one_instruction() {
     }
     check("fields", &text);
 }
+
+/// A constant of four instructions that finds no register in a loop is made
+/// once and read from the frame at each turn.
+#[test]
+fn long_constants_are_kept_in_memory() {
+    // 32 sums that each turn changes, and the product of each with the
+    // constant.
+    let n = 32;
+    let mut t =
+        String::from("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 0\n  v2:i64 = iconst 1\n");
+    t += "  v3:i64 = iconst -7046029254386353131\n  jump b1\nb1:\n";
+    t += "  v4:i64 = phi [b0: v1], [b1: v5]\n";
+    for k in 0..n {
+        t += &format!("  v{}:i64 = phi [b0: v0], [b1: v{}]\n", 100 + k, 200 + k);
+    }
+    t += "  v5:i64 = add v4, v2\n";
+    for k in 0..n {
+        t += &format!("  v{}:i64 = xor v{}, v{}\n", 200 + k, 100 + k, 100 + (k + 1) % n);
+    }
+    t += &format!("  v6:i64 = mul v{}, v3\n  v7:i64 = icmp ult v5, v6\n", 200).replace("v7:i64", "v7:i8");
+    t += "  br v7, b1, b2\nb2:\n";
+    for k in 0..n {
+        let sum = if k == 0 { 5 } else { 299 + k };
+        t += &format!("  v{}:i64 = mul v{sum}, v{}\n", 300 + k, 200 + k);
+    }
+    t += &format!("  ret v{}\n}}\n", 299 + n);
+    let main = "export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 77\n  v1:i64 = call @f(v0)\n  call @print(v1)\n  \
+                v2:i64 = iconst 0\n  ret v2\n}\n";
+    let text = with_print(&format!("{t}{main}"));
+    let m = parse::module(&text).unwrap();
+    let code = ryvex_a64::compile_function(m.function("f").unwrap()).unwrap().code;
+    let words: Vec<u32> = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    // movk x, #0x9e37, lsl #48
+    let made = words.iter().filter(|&&w| w & 0xffff_ffe0 == 0xf2e0_0000 | 0x9e37 << 5).count();
+    assert_eq!(made, 1, "{words:08x?}");
+    check("constants", &text);
+}

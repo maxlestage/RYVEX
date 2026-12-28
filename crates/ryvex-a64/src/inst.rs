@@ -796,6 +796,16 @@ pub enum Inst {
     },
 }
 
+/// How many instructions [`Asm::mov_imm`] writes.
+fn mov_imm_steps(imm: u64) -> u32 {
+    let n = if imm >> 32 != 0 { 4 } else { 2 };
+    let chunks = (0..n).map(|i| (imm >> (16 * i)) & 0xffff);
+    let zeros = chunks.clone().filter(|&c| c == 0).count();
+    let ones = chunks.clone().filter(|&c| c == 0xffff).count();
+    let steps = (n - zeros.max(ones)).max(1) as u32;
+    if bitmask(imm, n == 4).is_some() { 1 } else { steps }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(
@@ -1007,16 +1017,19 @@ impl MachInst for Inst {
     /// a symbol is `adrp` and `add`.
     fn remat_single(&self) -> bool {
         match *self {
-            Inst::MovImm { imm, .. } => {
-                let n = if imm >> 32 != 0 { 4 } else { 2 };
-                let chunks = (0..n).map(|i| (imm >> (16 * i)) & 0xffff);
-                let zeros = chunks.clone().filter(|&c| c == 0).count();
-                let ones = chunks.clone().filter(|&c| c == 0xffff).count();
-                let fill = if ones > zeros { 0xffff } else { 0 };
-                chunks.filter(|&c| c != fill).count() <= 1 || bitmask(imm, n == 4).is_some()
-            }
+            Inst::MovImm { imm, .. } => mov_imm_steps(imm) == 1,
             Inst::VSplatBit { .. } => true,
             _ => false,
+        }
+    }
+
+    /// An address of the frame may take two, that of a symbol takes two.
+    fn remat_steps(&self) -> u32 {
+        match *self {
+            _ if self.remat_single() => 1,
+            Inst::MovImm { imm, .. } => mov_imm_steps(imm),
+            Inst::AddrSym { .. } => 2,
+            _ => 1,
         }
     }
 
