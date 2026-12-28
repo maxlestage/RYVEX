@@ -532,8 +532,7 @@ fn rust_panics(target: Target) {
 /// `tests/rust/threads.rs`: threads, `thread_local!`, channels, locks,
 /// atomics, `HashMap` with its random keys, a panic in a thread, from the
 /// standard library of the target. With "z" the search in a `HashMap` is a
-/// function of its own. Not on RISC-V 64, where the wait of a channel is
-/// inline assembly.
+/// function of its own.
 fn rust_threads(target: Target) {
     rust_library(target, "threads", &["0", "2", "z"], "joined: Some(\"index out of bounds", 0);
 }
@@ -647,6 +646,12 @@ fn rust_panics_that_unwind_on_aarch64() {
 #[test]
 fn rust_panics_that_unwind_on_riscv64() {
     rust_panics((Some("riscv64gc-unknown-linux-musl"), Arch::Riscv64, &ryvex_rv64::Rv64, Some("qemu-riscv64")));
+}
+
+/// The wait of a channel is inline assembly there.
+#[test]
+fn rust_threads_on_riscv64() {
+    rust_threads((Some("riscv64gc-unknown-linux-musl"), Arch::Riscv64, &ryvex_rv64::Rv64, Some("qemu-riscv64")));
 }
 
 #[test]
