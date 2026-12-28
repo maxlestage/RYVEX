@@ -315,6 +315,13 @@ struct Lower<'a> {
     /// The `i32` of which nothing reads the high half of their register,
     /// which may be anything ([`ryvex_codegen::bits::low_halves`]).
     low_halves: Vec<bool>,
+    /// The loads read once, by an extension with their sign: that one, whose
+    /// register the load writes (`movsx rax, dword [mem]`).
+    signed_loads: HashMap<Value, Value>,
+    /// The values read only to know whether they are 0, a conversion or
+    /// what a caller or a callee gave, whose bits above are unknown: what to
+    /// test instead, and at which size (see [`only_tested`]).
+    tested_at: Vec<Option<(Value, Size)>>,
     /// The rotations: the value turned, and by how many bits to the left
     /// ([`ryvex_codegen::bits::rotation`]).
     rotations: HashMap<Value, (Value, u8)>,
@@ -328,6 +335,71 @@ struct Lower<'a> {
     /// The operation lowered is on vectors of 32 bytes: the instructions of
     /// VEX are those of ymm registers (see [`simd`]).
     wide: bool,
+}
+
+/// The values that nothing reads but to know whether they are 0 (a branch, a
+/// comparison with 0, an extension or a truncation read by such ones only):
+/// a conversion, for which what it converts is tested, at the size of the
+/// bits it keeps; a parameter or the result of a call, whose bits above
+/// need not be cleared then.
+fn only_tested(p: &Prepared) -> Vec<Option<(Value, Size)>> {
+    let f = &p.func;
+    let int = |x: Value| f.ty(x).is_some_and(Type::is_int);
+    let mut tests = vec![0u32; f.insts.len()];
+    let mut out = vec![None; f.insts.len()];
+    for b in f.block_ids() {
+        if let Term::Br(c, ..) = f.block(b).term {
+            tests[c.index()] += 1;
+        }
+        for &v in &f.block(b).insts {
+            if let I::Icmp(ICond::Eq | ICond::Ne, a, z) = *f.inst(v)
+                && matches!(f.inst(z), I::Iconst(0))
+            {
+                tests[a.index()] += 1;
+            }
+        }
+    }
+    let alone = |tests: &[u32], v: Value| tests[v.index()] > 0 && tests[v.index()] == p.uses[v.index()];
+    // A conversion comes after what it reads, in the blocks as in one.
+    for &b in p.cfg.rpo.iter().rev() {
+        for &v in f.block(b).insts.iter().rev() {
+            if let I::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, x) = *f.inst(v)
+                && int(v)
+                && int(x)
+                && alone(&tests, v)
+            {
+                tests[x.index()] += 1;
+            }
+        }
+    }
+    for &v in p.cfg.rpo.iter().flat_map(|&b| &f.block(b).insts) {
+        if !int(v) || !alone(&tests, v) {
+            continue;
+        }
+        let own = Some((v, mem_size(f.value_type(v))));
+        out[v.index()] = match *f.inst(v) {
+            I::Param(_) => own,
+            _ if f.inst(v).is_call() => own,
+            I::Cast(op @ (CastOp::Zext | CastOp::Sext | CastOp::Trunc), x) if int(x) => {
+                let own = mem_size(f.value_type(v));
+                // Not what the instructions of a block may leave out, nor a
+                // phi, which the copies of a loop may write before its
+                // branch.
+                let there = match *f.inst(x) {
+                    I::Param(_) => true,
+                    I::Bin(op, ..) => op != BinOp::And,
+                    _ => f.inst(x).is_call(),
+                };
+                match out[x.index()] {
+                    Some((x, s)) if op == CastOp::Trunc => Some((x, own.min(s))),
+                    None if op == CastOp::Trunc && there => Some((x, own)),
+                    given => given,
+                }
+            }
+            _ => None,
+        };
+    }
+    out
 }
 
 pub fn op_size(t: Type) -> Size {
@@ -657,6 +729,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
         low_halves: ryvex_codegen::bits::low_halves(f, false),
+        signed_loads: HashMap::new(),
+        tested_at: only_tested(p),
         rotations: HashMap::new(),
         reread: vec![],
         sret: None,
@@ -691,6 +765,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
     l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x, &seen), &|_| false);
     for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
         *fused |= again;
+    }
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let I::Cast(CastOp::Sext, x) = *f.inst(v)
+            && matches!(f.inst(x), I::Load(..))
+            && p.uses[x.index()] == 1
+            && !l.reread[x.index()]
+            && matches!(f.ty(v), Some(Type::I32 | Type::I64))
+        {
+            l.signed_loads.insert(x, v);
+        }
     }
     // A comparison of integers that only branches read is made again by
     // each, in whatever block: `cmp` and `jcc`, which the processor fuses,
@@ -1724,11 +1808,18 @@ impl Lower<'_> {
                 ArgLoc::Stack(k) => self.e(Inst::LoadFrame { float: t.is_float(), dst: d, at: FrameRef::InArg(k) }),
                 ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
-            match t {
-                Type::I32 if self.low_halves[v.index()] => {}
-                Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-                _ => self.narrow(d, t),
-            }
+            self.given(v, d);
+        }
+    }
+
+    /// Clears the bits above a value that a caller or a callee gave, which
+    /// may be anything, if something reads them.
+    fn given(&mut self, v: Value, d: Reg) {
+        match self.ty(v) {
+            _ if self.tested_at[v.index()].is_some() => {}
+            Type::I32 if self.low_halves[v.index()] => {}
+            Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
+            t => self.narrow(d, t),
         }
     }
 
@@ -1866,11 +1957,7 @@ impl Lower<'_> {
                 continue;
             }
             self.mov(t, d, r);
-            match t {
-                Type::I32 if self.low_halves[v.index()] => {}
-                Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-                _ => self.narrow(d, t),
-            }
+            self.given(v, d);
         }
     }
 
@@ -2099,6 +2186,11 @@ impl Lower<'_> {
             }
             I::Load(a, off) => {
                 let t = t.expect("typed");
+                if let Some(&x) = self.signed_loads.get(&v) {
+                    let (from, to) = (mem_size(t), op_size(self.ty(x)));
+                    let ((base, index), dst) = (self.address(a), self.reg(x));
+                    return self.e(Inst::LoadS { from, to, dst, base, index, off });
+                }
                 let ((base, index), d) = (self.address(a), self.reg(v));
                 if t.is_float() {
                     self.e(Inst::LoadF { double: t == Type::F64, dst: d, base, index, off })
@@ -2364,8 +2456,9 @@ impl Lower<'_> {
             self.e(Inst::AluImmToMem { op: Alu::Cmp, s, imm: 0, base, index, off });
             return Cc::Ne;
         }
-        let r = self.reg(c);
-        self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });
+        let (x, s) = self.tested_at[c.index()].unwrap_or((c, op_size(self.ty(c))));
+        let r = self.reg(x);
+        self.e(Inst::Test { s, a: r, b: r });
         Cc::Ne
     }
 
@@ -2383,6 +2476,10 @@ impl Lower<'_> {
     fn compare(&mut self, cond: ICond, a: Value, b: Value) {
         if let Some(t) = self.tested_by(cond, a, b) {
             return self.test(t);
+        }
+        if let Some((x, s)) = self.tested_at[a.index()] {
+            let r = self.reg(x);
+            return self.e(Inst::Test { s, a: r, b: r });
         }
         let t = self.ty(a);
         let s = mem_size(t);
@@ -2838,6 +2935,10 @@ impl Lower<'_> {
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
         let (from, to) = (self.ty(a), self.ty(v));
+        // Made by the load, or by what tests it.
+        if self.signed_loads.get(&a) == Some(&v) && !self.fused[a.index()] || self.tested_at[v.index()].is_some() {
+            return;
+        }
         let ra = self.reg(a);
         let d = self.reg(v);
         let narrow_size = |t: Type| if t == Type::I8 { Size::B } else { Size::W };
@@ -2847,18 +2948,10 @@ impl Lower<'_> {
             CastOp::Sext if !self.low_halves[a.index()] && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
                 self.e(Inst::Mov { s: Size::Q, dst: d, src: ra })
             }
+            CastOp::Sext if to == Type::I32 => self.e(Inst::ExtD { from: mem_size(from), dst: d, src: ra }),
             CastOp::Sext => {
-                let from_size = mem_size(from);
-                if from_size == Size::D {
-                    self.e(Inst::Ext { signed: true, from: Size::D, dst: d, src: ra })
-                } else {
-                    self.e(Inst::Ext { signed: true, from: from_size, dst: d, src: ra })
-                }
-                match to {
-                    Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-                    Type::I16 => self.narrow(d, to),
-                    _ => {}
-                }
+                self.e(Inst::Ext { signed: true, from: mem_size(from), dst: d, src: ra });
+                self.narrow(d, to)
             }
             CastOp::Trunc
                 if to == Type::I32 && self.low_halves[v.index()]

@@ -57,7 +57,7 @@ pub const WIN64_CALLER_SAVED: u128 =
     (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11) | (0x3f << XMM0);
 
 /// Operand size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Size {
     B,
     W,
@@ -590,6 +590,12 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `movsx` from `from`, 8 or 16 bits, to 32 bits, with zeros above.
+    ExtD {
+        from: Size,
+        dst: Reg,
+        src: Reg,
+    },
     /// `cdq` / `cqo`: rdx from the sign of rax.
     SignRax {
         s: Size,
@@ -604,6 +610,16 @@ pub enum Inst {
     /// index optional (`scale` a power of two up to 8).
     Load {
         s: Size,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// `movsx` from memory: `from` bytes, less than those of `to`, 32 or 64
+    /// bits.
+    LoadS {
+        from: Size,
+        to: Size,
         dst: Reg,
         base: Reg,
         index: Option<(Reg, u8)>,
@@ -1314,6 +1330,7 @@ impl MachInst for Inst {
         match self {
             Inst::Mov { dst, src, .. }
             | Inst::Ext { dst, src, .. }
+            | Inst::ExtD { dst, src, .. }
             | Inst::CountZeros { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::CvtIF { dst, src, .. }
@@ -1413,6 +1430,7 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RDX), UseDef)
             }
             Inst::Load { dst, base, index, .. }
+            | Inst::LoadS { dst, base, index, .. }
             | Inst::LoadF { dst, base, index, .. }
             | Inst::ImulImmMem { dst, base, index, .. } => {
                 f(base, Use);
@@ -1707,6 +1725,7 @@ impl Inst {
     fn lone_base(&mut self, immediates: bool) -> Option<&mut Reg> {
         match self {
             Inst::Load { base, index: None, .. }
+            | Inst::LoadS { base, index: None, .. }
             | Inst::Store { base, index: None, .. }
             | Inst::LoadF { base, index: None, .. }
             | Inst::StoreF { base, index: None, .. }
@@ -1742,6 +1761,7 @@ impl Inst {
     fn memory(&mut self) -> Option<(&mut Reg, &mut i32)> {
         match self {
             Inst::Load { base, off, .. }
+            | Inst::LoadS { base, off, .. }
             | Inst::Store { base, off, .. }
             | Inst::StoreImm { base, off, .. }
             | Inst::LoadF { base, off, .. }
@@ -1840,6 +1860,15 @@ pub fn in_slot(inst: &Inst, r: Reg, slot: u32) -> Option<Inst> {
         Inst::Imul { s, dst, src } if src == r && dst != r && wide(s) => Inst::ImulMem { s, dst, base, index, off },
         Inst::ImulImm { s, dst, src, imm } if src == r && dst != r && wide(s) => {
             Inst::ImulImmMem { s, dst, base, index, off, imm }
+        }
+        Inst::Ext { signed: true, from, dst, src } if src == r && dst != r => {
+            Inst::LoadS { from, to: Size::Q, dst, base, index, off }
+        }
+        Inst::Ext { signed: false, from, dst, src } if src == r && dst != r => {
+            Inst::Load { s: from, dst, base, index, off }
+        }
+        Inst::ExtD { from, dst, src } if src == r && dst != r => {
+            Inst::LoadS { from, to: Size::D, dst, base, index, off }
         }
         Inst::FAlu { op, double, dst, src } if src == r && dst != r => {
             Inst::FAluMem { op, double, dst, base, index, off }
@@ -2091,6 +2120,8 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::MovImmKeepFlags { .. }
             | Inst::Lea { .. }
             | Inst::Ext { .. }
+            | Inst::ExtD { .. }
+            | Inst::LoadS { .. }
             | Inst::Load { .. }
             | Inst::Store { .. }
             | Inst::StoreImm { .. }
@@ -3178,6 +3209,18 @@ impl Asm {
                 (true, Size::W) => self.rr(None, true, &[0x0f, 0xbf], *dst, *src, false),
                 (true, _) => self.rr(None, true, &[0x63], *dst, *src, false),
             },
+            Inst::ExtD { from, dst, src } => {
+                let byte = *from == Size::B;
+                self.rr(None, false, &[0x0f, if byte { 0xbe } else { 0xbf }], *dst, *src, byte)
+            }
+            Inst::LoadS { from, to, dst, base, index, off } => {
+                let op: &[u8] = match from {
+                    Size::B => &[0x0f, 0xbe],
+                    Size::W => &[0x0f, 0xbf],
+                    _ => &[0x63],
+                };
+                self.rmx(None, *to == Size::Q, op, *dst, *base, *index, *off, false)
+            }
             Inst::SignRax { s } => {
                 if *s == Size::Q {
                     self.b(0x48);
@@ -4067,6 +4110,13 @@ mod tests {
         assert_eq!(there(Inst::Test { s: d, a: v, b: a }), None);
         // imul eax, [rbp - 16]
         assert_eq!(there(Inst::Imul { s: d, dst: a, src: v }), Some((vec![0x0f, 0xaf, 0x45, 0xf0], None)));
+        // movslq rax, [rbp - 16] / movsx eax, byte [rbp - 16] / movzx eax,
+        // word [rbp - 16]
+        let ext = Inst::Ext { signed: true, from: d, dst: a, src: v };
+        assert_eq!(there(ext), Some((vec![0x48, 0x63, 0x45, 0xf0], None)));
+        assert_eq!(there(Inst::ExtD { from: Size::B, dst: a, src: v }), Some((vec![0x0f, 0xbe, 0x45, 0xf0], None)));
+        let ext = Inst::Ext { signed: false, from: Size::W, dst: a, src: v };
+        assert_eq!(there(ext), Some((vec![0x0f, 0xb7, 0x45, 0xf0], None)));
         // imul eax, [rbp - 16], 7
         let by = Inst::ImulImm { s: d, dst: a, src: v, imm: 7 };
         assert_eq!(there(by), Some((vec![0x6b, 0x45, 0xf0, 7], None)));
@@ -4462,6 +4512,15 @@ mod tests {
         // movzx esi, byte [rcx + r15]
         let inst = Inst::Load { s: Size::B, dst: r(RSI), base: r(RCX), index: Some((r(R15), 1)), off: 0 };
         assert_eq!(one(inst), [0x42, 0x0f, 0xb6, 0x34, 0x39]);
+        // movsx r9, word [rcx + rdx * 2] / movsx ecx, byte [rbp + 1]
+        let (from, to, index) = (Size::W, Size::Q, Some((r(RDX), 2)));
+        let inst = Inst::LoadS { from, to, dst: r(R9), base: r(RCX), index, off: 0 };
+        assert_eq!(one(inst), [0x4c, 0x0f, 0xbf, 0x0c, 0x51]);
+        let inst = Inst::LoadS { from: Size::B, to: Size::D, dst: r(RCX), base: r(RBP), index: None, off: 1 };
+        assert_eq!(one(inst), [0x0f, 0xbe, 0x4d, 0x01]);
+        // movsx ecx, sil / movsx r8d, ax
+        assert_eq!(one(Inst::ExtD { from: Size::B, dst: r(RCX), src: r(RSI) }), [0x40, 0x0f, 0xbe, 0xce]);
+        assert_eq!(one(Inst::ExtD { from: Size::W, dst: r(R8), src: r(RAX) }), [0x44, 0x0f, 0xbf, 0xc0]);
         // mov [r13 + rax * 8 + 0], rdx
         let inst = Inst::Store { s: Size::Q, src: r(RDX), base: r(R13), index: Some((r(RAX), 8)), off: 0 };
         assert_eq!(one(inst), [0x49, 0x89, 0x54, 0xc5, 0x00]);

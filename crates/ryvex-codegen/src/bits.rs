@@ -79,7 +79,8 @@ pub fn fits(f: &Function, v: Value, bits: u32) -> bool {
 
 /// The `i32` whose every reader reads only the low 32 bits of its register
 /// (operations of 32 bits, comparisons, stores of 4 bytes, extensions of
-/// the sign, conversions to floats, branches), for a backend whose other
+/// the sign, conversions to floats, branches, functions called and the
+/// caller, for which it may be anything too), for a backend whose other
 /// registers have the high half of an `i32` clear: one that is a truncation
 /// of an `i64`, or that comes from a caller or a callee, need not clear it.
 /// A phi whose readers are such may take one. Every other `i32` is false.
@@ -112,6 +113,9 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
                 Inst::Cast(CastOp::UIToF, _) => Some((unsigned_floats, None)),
                 Inst::Cast(CastOp::Bitcast, _) => Some((f.ty(u).is_some_and(Type::is_float), None)),
                 Inst::Cast(CastOp::Sext | CastOp::Trunc | CastOp::SIToF, _) | Inst::Debug(..) => Some((true, None)),
+                // Not of what a backend may make itself: an operation
+                // (`volatile.store.i32`), the bytes of `memset`.
+                Inst::Call(ref name, ..) if !name.contains('.') && !name.starts_with("mem") => Some((true, None)),
                 _ => None,
             };
             let stored = match *inst {
@@ -129,7 +133,7 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
             });
         }
         match b.term {
-            Term::Br(..) | Term::Switch(..) => {}
+            Term::Br(..) | Term::Switch(..) | Term::Ret(_) => {}
             _ => {
                 if let Some(v) = b.term.arg() {
                     ok[v.index()] = false;
