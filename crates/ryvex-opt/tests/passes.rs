@@ -5294,3 +5294,79 @@ b0:
         assert_eq!(count(f, |i| matches!(i, Inst::VIcmp(..))), compared, "{m}");
     }
 }
+
+/// Differences that share a term, equalities of sums, choices between
+/// constants, at each width: what stays, and that the numbers are the same.
+#[test]
+fn fold_differences_and_choices() {
+    // The lines after `v0`, the parameter, `v1`, another number, and the
+    // constants v2 = 1, v3 = 0, v4 = 5; the instructions left, all made of
+    // them, at most.
+    let cases = [
+        ("v9:T = add v0, v1\n  v10:T = sub v9, v0", 0),
+        ("v9:T = add v1, v0\n  v10:T = sub v9, v0", 0),
+        ("v9:T = sub v0, v1\n  v10:T = sub v9, v0", 1),
+        ("v9:T = add v0, v1\n  v10:T = sub v0, v9", 1),
+        ("v9:T = add v1, v0\n  v10:T = sub v0, v9", 1),
+        ("v9:T = sub v0, v1\n  v10:T = sub v0, v9", 0),
+        ("v9:T = sub v0, v1\n  v10:T = add v9, v1", 0),
+        ("v9:T = sub v0, v1\n  v10:T = add v1, v9", 0),
+        ("v9:T = add v0, v4\n  v10:T = sub v9, v0", 0),
+        ("v8:T = add v0, v4\n  v9:T = sub v0, v2\n  v10:T = sub v9, v8", 0),
+        ("v7:T = mul v0, v1\n  v8:T = sub v1, v7\n  v9:T = sub v1, v0\n  v10:T = sub v8, v9", 2),
+        ("v7:T = mul v0, v1\n  v8:T = sub v7, v1\n  v9:T = sub v0, v1\n  v10:T = sub v8, v9", 2),
+        ("v7:T = mul v0, v1\n  v8:T = add v7, v1\n  v9:T = add v0, v1\n  v10:T = sub v8, v9", 2),
+        ("v7:T = mul v0, v1\n  v8:T = add v7, v1\n  v9:T = add v1, v0\n  v10:T = sub v8, v9", 2),
+        ("v7:T = mul v0, v1\n  v8:T = add v1, v7\n  v9:T = add v1, v0\n  v10:T = sub v8, v9", 2),
+        ("v7:T = mul v0, v1\n  v8:T = add v1, v7\n  v9:T = add v0, v1\n  v10:T = sub v8, v9", 2),
+        ("v8:T = add v0, v4\n  v9:i8 = icmp eq v8, v3\n  v10:T = zext v9", 2),
+        ("v8:T = sub v0, v4\n  v9:i8 = icmp ne v8, v2\n  v10:T = zext v9", 2),
+        ("v8:T = sub v0, v1\n  v9:i8 = icmp eq v8, v3\n  v10:T = zext v9", 2),
+        // The variant of an `Option` of Rust: whether it is 1.
+        (
+            "v5:T = add v0, v2\n  v6:i8 = icmp eq v5, v3\n  v7:T = select v6, v5, v2\n  v8:i8 = icmp eq v7, v2
+  v10:T = zext v8",
+            2,
+        ),
+        ("v5:i8 = icmp ult v0, v1\n  v7:T = select v5, v4, v2\n  v8:i8 = icmp ult v7, v4\n  v10:T = zext v8", 2),
+        ("v5:i8 = icmp ult v0, v1\n  v7:T = select v5, v4, v2\n  v8:i8 = icmp ne v7, v3\n  v10:T = zext v8", 0),
+        ("v5:i8 = icmp ult v0, v1\n  v7:T = select v5, v4, v2\n  v8:i8 = icmp ugt v7, v4\n  v10:T = zext v8", 0),
+    ];
+    let folds: Vec<fn(&mut Function) -> bool> = vec![fold::run, dce::run, fold::run, dce::run, fold::run, dce::run];
+    for t in ["i16", "i32", "i64"] {
+        for y in ["0", "1", "5", "-1", "-7", "123"] {
+            for (body, left) in &cases {
+                let text = format!(
+                    "export fn @f({t}) -> {t} {{\nb0:\n  v0:{t} = param 0\n  v1:{t} = iconst {y}\n  v2:{t} = iconst 1
+  v3:{t} = iconst 0\n  v4:{t} = iconst 5\n  {}\n  ret v10\n}}\n",
+                    body.replace(":T", &format!(":{t}"))
+                );
+                let mask = parse::module(&text).unwrap().functions[0].ty(Value(0)).unwrap().mask();
+                let numbers = [0, 1, 2, 4, 5, 6, 7, 122, 123, 124, !0, !1, !4, !5, !6, 1 << 15, 1 << 31, 1 << 63];
+                let (m, ..) = ran_as_before(&text, &folds, &numbers.map(|x: u64| x & mask));
+                let n = count(&m.functions[0], |i| !matches!(i, Inst::Iconst(_) | Inst::Param(_)));
+                assert!(n <= *left, "{n} instructions, not {left}:\n{text}\n{m}");
+            }
+        }
+    }
+}
+
+/// The distance of two addresses of one object.
+#[test]
+fn fold_a_distance_of_addresses() {
+    let m = folded(
+        "  v0:ptr = slot 16, 8
+  v1:ptr = iconst 3
+  v2:ptr = iconst 9
+  v3:ptr = add v0, v1
+  v4:ptr = add v3, v2
+  v5:i64 = bitcast v4
+  v6:i64 = bitcast v3
+  v7:i64 = sub v5, v6
+  ret v7",
+        "i64",
+    );
+    let f = main_of(&m);
+    let Term::Ret(Some(r)) = f.block(Block(0)).term else { panic!() };
+    assert_eq!(f.inst(r), &Inst::Iconst(9), "{f}");
+}

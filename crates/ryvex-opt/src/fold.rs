@@ -342,12 +342,14 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             if let Some(n) = zeros_or_width(f, c, a, b) {
                 return Some(Simple::Value(n));
             }
-            // `x == K ? x : y`: K is known, x is not.
+            // `x == K ? x : y`: K is known, x is not. The same of what
+            // extends x or cuts it.
             if let Inst::Icmp(e @ (ICond::Eq | ICond::Ne), x, k) = *f.inst(c)
-                && int_const(f, k).is_some()
+                && let Some(k) = int_const(f, k)
                 && int_const(f, x).is_none()
-                && x == if e == ICond::Eq { a } else { b }
+                && let Some(k) = known_of(f, if e == ICond::Eq { a } else { b }, x, k)
             {
+                let k = pool.int(f, ty, k);
                 return Some(Simple::Inst(if e == ICond::Eq { Inst::Select(c, k, b) } else { Inst::Select(c, a, k) }));
             }
             // A choice by an extension is one by what it extends.
@@ -471,6 +473,92 @@ fn simplify_vector_fma(f: &Function, op: FmaOp, operands: [Value; 3], ty: Type) 
         return None;
     }
     Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(r))))
+}
+
+/// The number `v` is where `x` is `k`: `x`, or an integer of another width
+/// made of it.
+fn known_of(f: &Function, v: Value, x: Value, k: u64) -> Option<u64> {
+    let (from, to) = (f.ty(x)?, f.ty(v)?);
+    if v == x {
+        return Some(k);
+    }
+    if !from.is_int() || !to.is_int() || from == Type::Ptr || to == Type::Ptr {
+        return None;
+    }
+    match *f.inst(v) {
+        Inst::Cast(CastOp::Zext | CastOp::Trunc, y) if y == x => Some(k & from.mask() & to.mask()),
+        Inst::Cast(CastOp::Sext, y) if y == x => Some(from.sext(k) as u64 & to.mask()),
+        _ => None,
+    }
+}
+
+/// `v` as another value plus a constant, through the numbers of addresses
+/// where they are as wide as `i64`.
+fn based(f: &Function, mut v: Value) -> (Value, u64) {
+    let mut sum = 0u64;
+    let wide = crate::util::mask(Type::Ptr) == !0;
+    for _ in 0..6 {
+        v = match *f.inst(v) {
+            Inst::Bin(BinOp::Add, x, k, _) if let Some(k) = int_const(f, k) => {
+                sum = sum.wrapping_add(k);
+                x
+            }
+            Inst::Bin(BinOp::Sub, x, k, _) if let Some(k) = int_const(f, k) => {
+                sum = sum.wrapping_sub(k);
+                x
+            }
+            Inst::Cast(CastOp::Bitcast, x)
+                if wide && [f.ty(x), f.ty(v)].iter().all(|t| matches!(t, Some(Type::Ptr | Type::I64))) =>
+            {
+                x
+            }
+            _ => break,
+        };
+    }
+    (v, sum)
+}
+
+/// `a - b` where the two share a term: `(x + y) - x`, `x - (x - y)`, `(e -
+/// x) - (e - y)`. What is left of the sums promises nothing.
+fn difference(f: &Function, a: Value, b: Value, ty: Type) -> Option<Simple> {
+    let ((x, j), (y, k)) = (based(f, a), based(f, b));
+    if x == y {
+        return Some(Simple::Const(j.wrapping_sub(k) & ty.mask()));
+    }
+    let sub = |x, y| Some(Simple::Inst(Inst::Bin(BinOp::Sub, x, y, Wrap::NONE)));
+    let neg = |x| Some(Simple::Inst(Inst::Unary(UnOp::Neg, x)));
+    // Each as `x + y`, or `x - y`.
+    let of = |v: Value| match *f.inst(v) {
+        Inst::Bin(op @ (BinOp::Add | BinOp::Sub), x, y, _) => Some((op, x, y)),
+        _ => None,
+    };
+    match of(a) {
+        Some((BinOp::Add, x, y)) if x == b => return Some(Simple::Value(y)),
+        Some((BinOp::Add, x, y)) if y == b => return Some(Simple::Value(x)),
+        Some((BinOp::Sub, x, y)) if x == b => return neg(y),
+        _ => {}
+    }
+    // `~x` is `-1 - x`, and `-x` is `0 - x`.
+    if let (&Inst::Unary(p @ (UnOp::Not | UnOp::Neg), x), &Inst::Unary(q, y)) = (f.inst(a), f.inst(b))
+        && p == q
+    {
+        return sub(y, x);
+    }
+    match (of(a), of(b)) {
+        (_, Some((BinOp::Add, x, y))) if x == a => neg(y),
+        (_, Some((BinOp::Add, x, y))) if y == a => neg(x),
+        (_, Some((BinOp::Sub, x, y))) if x == a => Some(Simple::Value(y)),
+        (Some((BinOp::Sub, e, x)), Some((BinOp::Sub, g, y))) if e == g => sub(y, x),
+        (Some((BinOp::Sub, x, e)), Some((BinOp::Sub, y, g))) if e == g => sub(x, y),
+        (Some((BinOp::Add, x, y)), Some((BinOp::Add, z, w))) => match () {
+            _ if x == z => sub(y, w),
+            _ if x == w => sub(y, z),
+            _ if y == z => sub(x, w),
+            _ if y == w => sub(x, z),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `x == 0 ? bits : ctz x`, in either order, and the same of `clz`: the
@@ -908,6 +996,21 @@ fn simplify_int_bin(
     if op == Sub && ca == Some(0) {
         return Some(Simple::Inst(Inst::Unary(UnOp::Neg, b)));
     }
+    if op == Sub
+        && ty != Type::Ptr
+        && let Some(s) = difference(f, a, b, ty)
+    {
+        return Some(s);
+    }
+    // `(x - y) + y`.
+    if op == Add
+        && let Some(x) = [(a, b), (b, a)].into_iter().find_map(|(d, y)| match *f.inst(d) {
+            Inst::Bin(Sub, x, z, _) if z == y => Some(x),
+            _ => None,
+        })
+    {
+        return Some(Simple::Value(x));
+    }
     // `-1 - x` is `~x`.
     if op == Sub && ty != Type::Ptr && ca == Some(mask) {
         return Some(Simple::Inst(Inst::Unary(UnOp::Not, b)));
@@ -1072,6 +1175,35 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
         if k == 1 {
             let zero = pool.int(f, ty, 0);
             return Some(Simple::Inst(Inst::Icmp(if set { ICond::Ne } else { ICond::Eq }, a, zero)));
+        }
+    }
+    // A choice between two constants, compared with a third.
+    if let Some(k) = cb
+        && let Inst::Select(d, x, y) = *f.inst(a)
+        && let (Some(x), Some(y)) = (int_const(f, x), int_const(f, y))
+    {
+        let mut zero = |f: &mut Function| f.ty(d).map(|t| pool.int(f, t, 0));
+        return Some(match (c.eval(ty, x, k), c.eval(ty, y, k)) {
+            (true, true) => Simple::Const(1),
+            (false, false) => Simple::Const(0),
+            (true, false) => Simple::Inst(Inst::Icmp(ICond::Ne, d, zero(f)?)),
+            (false, true) => Simple::Inst(Inst::Icmp(ICond::Eq, d, zero(f)?)),
+        });
+    }
+    // `x + c == k` is `x == k - c`, and `x - y == 0` is `x == y`: of sums
+    // that nothing else reads, as in [`icmp_offsets`].
+    if let (ICond::Eq | ICond::Ne, Some(k)) = (c, cb)
+        && ty != Type::Ptr
+        && uses.get(a.index()) == Some(&1)
+        && let Inst::Bin(op @ (BinOp::Add | BinOp::Sub), x, y, _) = *f.inst(a)
+    {
+        if let Some(j) = int_const(f, y) {
+            let k = if op == BinOp::Add { k.wrapping_sub(j) } else { k.wrapping_add(j) };
+            let k = pool.int(f, ty, k & ty.mask());
+            return Some(Simple::Inst(Inst::Icmp(c, x, k)));
+        }
+        if op == BinOp::Sub && k == 0 {
+            return Some(Simple::Inst(Inst::Icmp(c, x, y)));
         }
     }
     if let Some(s) = icmp_extended(f, c, a, b, pool) {
