@@ -1235,6 +1235,18 @@ fn bits_extensions_and_shifts_in_one_instruction() {
             "v2:i32 = trunc v0\nv3:i32 = iconst 127\nv4:i32 = and v2, v3\nv5:i64 = zext v4\nv6:i64 = xor v1, v5",
             2,
         ),
+        // The same through two truncations, each of which could be made with
+        // the one before it: what a part of an instruction reads is made.
+        (
+            "low5",
+            "v2:i32 = trunc v0\nv3:i8 = trunc v2\nv4:i8 = iconst 31\nv5:i8 = and v3, v4\nv6:i64 = zext v5\nv7:i64 = xor v1, v6",
+            2,
+        ),
+        (
+            "low5_of_a_sum",
+            "v2:i64 = add v0, v1\nv3:i32 = trunc v2\nv4:i8 = trunc v3\nv5:i8 = iconst 31\nv6:i8 = and v4, v5\nv7:i64 = zext v6\nv8:i64 = xor v1, v7",
+            3,
+        ),
         // add x0, x1, w0, sxtw / sxtw #3 / uxtb #4 / sxth; sub x0, x1, w0, uxth
         ("sxtw", "v2:i32 = trunc v0\nv3:i64 = sext v2\nv4:i64 = add v1, v3", 1),
         (

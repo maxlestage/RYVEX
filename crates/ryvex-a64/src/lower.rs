@@ -601,21 +601,26 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
             }
         }
         // An extension that only an addition or a subtraction of the block
-        // reads, shifted or not, is made by that instruction.
+        // reads, shifted or not, is made by that instruction. Here and
+        // below, what makes a part of an instruction is not taken from it
+        // by another when it takes a part of others itself: what it reads
+        // would then be made nowhere.
         for &v in &data.insts {
             if !l.fused[v.index()]
                 && let Some(x) = l.extended(v)
                 && x.made.iter().all(|m| once_here(*m) && !l.fused[m.index()])
+                && !l.fused[x.value.index()]
             {
                 x.made.iter().for_each(|m| l.fused[m.index()] = true);
                 l.extended.insert(v, x);
             }
         }
         // A run of bits of a value: `ubfx` for the shift and the mask.
-        for &v in &data.insts {
+        for &v in data.insts.iter().rev() {
             if !l.fused[v.index()]
                 && let Some(x) = l.field(v)
                 && x.made.iter().all(|m| once_here(*m) && !l.fused[m.index()])
+                && !l.fused[x.value.index()]
             {
                 x.made.iter().for_each(|m| l.fused[m.index()] = true);
                 l.fields.insert(v, x);
@@ -631,6 +636,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 && here.contains(&shift)
                 && !l.fused[shift.index()]
                 && !l.fields.contains_key(&shift)
+                && !f.inst(shift).args().iter().any(|x| l.fused[x.index()])
             {
                 l.fused[shift.index()] = true;
             }
@@ -673,6 +679,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 && here.contains(&mul)
                 && !l.fused[mul.index()]
                 && l.shifted_operand(v).is_none_or(|(_, shl)| !l.fused[shl.index()])
+                && !f.inst(mul).args().iter().any(|x| l.fused[x.index()])
             {
                 l.fused[mul.index()] = true;
             }
