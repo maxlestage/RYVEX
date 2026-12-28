@@ -36,7 +36,10 @@ With ryvex:
   several files, -c, -o, -Onone, -O, -Osize, -Ounchecked, -wmo, -module-name, -swift-version,
   -parse-as-library, -enable-testing, -D, -I, -F, -Xcc, -L, -l, -Xlinker, -Xclang-linker,
   -framework, -sdk, -target, -static-stdlib, objects and archives: honoured
-  -g...   without effect, and a line says so (no debug information of Swift yet)
+  -g, -gline-tables-only: the lines, the functions and the variables for gdb (DWARF 5); the numbers
+          and Bool have their values, the other types their names, without their members, as with
+          swiftc; with the optimizer, a value not known for sure is shown as optimized out
+  -gdwarf-types, -debug-info-format=...: without effect, and a line says so
   -emit-library, -emit-module, -emit-assembly, -emit-dependencies, -output-file-map,
   -incremental, -sanitize=, -profile-..., -Xllvm, -Xfrontend, -save-temps and every option that
   is not known: refused, by name
@@ -186,6 +189,9 @@ struct Line {
     whole: bool,
     threads: bool,
     level: &'static str,
+    /// The debug information: the last of the options that ask for it, or
+    /// for none.
+    debug: bool,
     verbose: bool,
     dry: bool,
     without_effect: Vec<String>,
@@ -202,6 +208,7 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         whole: false,
         threads: false,
         level: "-O0",
+        debug: false,
         verbose: false,
         dry: false,
         without_effect: vec![],
@@ -240,7 +247,14 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
             "-j" => drop(next()?),
             "-v" => line.verbose = true,
             "-###" | "-driver-print-jobs" => line.dry = true,
-            "-gnone" => {}
+            "-gnone" => {
+                line.debug = false;
+                line.front.push(a.clone());
+            }
+            "-g" | "-gline-tables-only" => {
+                line.debug = true;
+                line.front.push(a.clone());
+            }
             _ if a.starts_with("-g") || a.starts_with("-debug-info-format") => line.without_effect.push(a.clone()),
             _ if a.starts_with("-j") && a[2..].parse::<u32>().is_ok() => {}
             _ => {
@@ -374,6 +388,7 @@ fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
     front.extend(line.sources.iter().cloned());
     steps.run(&swiftc, &front)?;
     let mut options = vec![line.level.to_string()];
+    options.extend(line.debug.then(|| "-g".to_string()));
     options.extend(cache);
     for (ll, name, object) in &units {
         steps.ryvex(&SWIFT, ll, name, &options, object)?;
@@ -469,6 +484,9 @@ mod tests {
             let why = read(&format!("a.swift {option} x")).unwrap_err();
             assert!(why.contains(&format!("{option}: ")) && why.contains("--compiler llvm"), "{option}: {why}");
         }
-        assert_eq!(read("a.swift -g").unwrap().without_effect, ["-g"]);
+        assert_eq!(read("a.swift -g -gdwarf-types").unwrap().without_effect, ["-gdwarf-types"]);
+        let debug = |line: &str| read(line).unwrap().debug;
+        assert!(debug("a.swift -g") && debug("a.swift -gnone -gline-tables-only"));
+        assert!(!debug("a.swift") && !debug("a.swift -g -gnone"));
     }
 }

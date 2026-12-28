@@ -41,8 +41,11 @@ With ryvex:
   -MQ, -MP, -f... of the language, of the numbers, of the position of the code and of the stack
   protector, -march=, -mavx2..., --target=, --sysroot=, -stdlib=, -pthread, -l, -L, -Wl,...,
   -shared, -static, -pie, objects, archives, @FILE: honoured
-  -g..., -ffunction-sections, -fdata-sections, -fcf-protection, -fstack-clash-protection:
-          without effect, and a line says so (no debug information of C++ yet)
+  -g, -g1 to -g3, -ggdb, -gdwarf-N, -gline-tables-only: the debug information of clang++ (DWARF 5),
+          on the ELF targets: lines, functions, types, variables, inlined calls; with the optimizer,
+          a variable whose value is not known for sure is shown as optimized out
+  -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections, -fcf-protection,
+  -fstack-clash-protection: without effect, and a line says so
   -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
   --cache POLICY, --explain: as for ryvex cc; refused with llvm
@@ -93,6 +96,9 @@ struct Line {
     deps_named: bool,
     /// The level of RYVEX.
     level: &'static str,
+    /// The debug information: the last of the options that ask for it, or
+    /// for none.
+    debug: bool,
     verbose: bool,
     dry: bool,
     without_effect: Vec<String>,
@@ -421,6 +427,7 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         deps_file: None,
         deps_named: false,
         level: "-O0",
+        debug: false,
         verbose: false,
         dry: false,
         without_effect: vec![],
@@ -559,11 +566,19 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
             line.out = Some(out.into());
         } else if let Some(why) = refusal(&a).filter(|_| a != "-mcmodel=small") {
             return Err(CXX.option(&a, why));
-        } else if a.starts_with("-g") {
-            if !matches!(a.as_str(), "-g0" | "-ggdb0") {
-                line.without_effect.push(a.clone());
-            }
+        } else if ["-gz", "-gsplit-dwarf", "-gcodeview"].iter().any(|p| a.starts_with(p)) {
+            line.debug |= !a.starts_with("-gz");
+            line.without_effect.push(a.clone());
             option(For::Nothing, vec![a]);
+        } else if a.starts_with("-g") {
+            match a.as_str() {
+                "-g0" | "-ggdb0" => line.debug = false,
+                "-gcolumn-info" | "-gstrict-dwarf" | "-grecord-command-line" | "-grecord-gcc-switches" => {}
+                _ => line.debug |= !a.starts_with("-gno-"),
+            }
+            option(For::Front, vec![a]);
+        } else if a.starts_with("-fdebug-prefix-map=") || a.starts_with("-fdebug-compilation-dir=") {
+            option(For::Front, vec![a]);
         } else if LINK.contains(&a.as_str()) || LINK_PREFIX.iter().any(|p| a.starts_with(p)) {
             option(For::Link, vec![a]);
         } else if let Some((flag, step)) = VALUED.iter().find(|(flag, _)| a.starts_with(flag)) {
@@ -822,6 +837,7 @@ fn compile(
         steps.run(clang, &front)?;
         if !assembly {
             let mut options = vec![line.level.to_string()];
+            options.extend(line.debug.then(|| "-g".to_string()));
             options.extend(cache.iter().cloned());
             steps.ryvex(&CXX, &ll, path, &options, &object)?;
         }
@@ -879,8 +895,16 @@ mod tests {
         assert!(read("-c a.mm").unwrap_err().contains("a.mm"));
         assert_eq!(
             read("-c -g -ffunction-sections -fno-data-sections -fno-plt -fplt a.cpp").unwrap().without_effect,
-            ["-g", "-ffunction-sections", "-fno-plt"]
+            ["-ffunction-sections", "-fno-plt"]
         );
+        let debug = |line: &str| read(line).unwrap().debug;
+        for on in ["-g", "-g1", "-g3", "-ggdb", "-gdwarf-4", "-gline-tables-only", "-g0 -g", "-g -gno-column-info"] {
+            assert!(debug(&format!("-c {on} a.cpp")), "{on}");
+        }
+        for off in ["", "-g0", "-g -g0", "-ggdb -ggdb0", "-gcolumn-info", "-gz"] {
+            assert!(!debug(&format!("-c {off} a.cpp")), "{off}");
+        }
+        assert_eq!(read("-c -g -gz a.cpp").unwrap().without_effect, ["-gz"]);
         assert!(front_alone(&["-S", "-emit-llvm", "a.cpp"].map(String::from)));
         assert!(!front_alone(&["-c", "a.cpp"].map(String::from)));
     }
