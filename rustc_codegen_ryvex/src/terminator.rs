@@ -516,6 +516,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         source_info: SourceInfo,
     ) {
         let ok = self.block(target);
+        // The functions of the standard library that check an overflow only
+        // when the crate they are compiled in asks for it (`Sum` for the
+        // integers): the check is in their MIR whatever the crate asks.
+        if msg.is_optional_overflow_check() && !self.tcx.sess.overflow_checks() {
+            self.jump(ok);
+            return;
+        }
         let c = self.codegen_operand(cond);
         let c = self.imm(c);
         let fail = self.new_block();

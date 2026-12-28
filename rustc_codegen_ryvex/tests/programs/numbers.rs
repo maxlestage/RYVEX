@@ -39,4 +39,11 @@ fn main() {
     let w: i128 = -12345678901234567890123;
     println!("{} {} {}", w as f64, big as f32, (-1e30f64) as i128);
     println!("{} {} {}", 3.9e20f64 as u128, f64::NAN as u128, f32::INFINITY as u128);
+    // The standard library checks the overflow of a sum when the program
+    // asks for it, and only then.
+    if !cfg!(debug_assertions) {
+        let v = std::hint::black_box([200u8, 100, 7]);
+        println!("{} {}", v.iter().sum::<u8>(), v.iter().product::<u8>());
+        println!("{}", std::hint::black_box([i64::MAX, 3]).iter().sum::<i64>());
+    }
 }
