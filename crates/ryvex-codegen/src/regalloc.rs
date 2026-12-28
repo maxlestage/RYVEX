@@ -2743,10 +2743,12 @@ fn webs<I>(
 
 /// Where a copy holds the same value as its source, or as what its source
 /// was copied from (the copies of a phi go through temporaries, `t = x;
-/// phi = t`), and they all live: the positions, and the values. Each pair
-/// is written once (the copy, and its source before it, which every path to
-/// the copy goes through); or the positions are after the copy, in its
-/// block, where none of them is written again.
+/// phi = t`), and they all live: the positions, and the values. The copy is
+/// written once, and its source is not written where the copy lives (all
+/// that reads a value comes after what writes it, so that each time the
+/// source changes, the copy is made again before it is read: a phi and the
+/// address made of it); or the positions are after the copy, in its block,
+/// where none of them is written again.
 fn same_value(
     c: &VCopy,
     ranges: &[Ranges],
@@ -2756,7 +2758,7 @@ fn same_value(
     let (d, s) = (c.d, c.s);
     let (mut same, mut with) = (vec![], vec![]);
     let direct = common(&ranges[d], &ranges[s]);
-    if !direct.is_empty() && written_at[d].len() == 1 && written_at[s].len() == 1 {
+    if !direct.is_empty() && written_at[d].len() == 1 && !written_at[s].iter().any(|&w| holds(&ranges[d], w)) {
         return (direct, vec![s]);
     }
     // The values the copy reads, back through the copies of its block: each
@@ -4304,6 +4306,34 @@ mod tests {
         let want = run(&c, &[0], true);
         allocate(&Toy, &mut c);
         assert_eq!(run(&c, &[0], false), want, "{c:?}");
+    }
+
+    /// A variable of a loop and its copy (the address made of an integer,
+    /// read on a side way too) share a register, though the variable is
+    /// written twice: at neither place does the copy live. Where it does,
+    /// they hold two values.
+    #[test]
+    fn a_copy_of_a_loop_variable_shares_its_register() {
+        let v = Reg::virt;
+        // 0: v0 = ..   1: v1 = v0; use v0; -> 2 or 3
+        // 2: use v1; v2 = v0 op v0; v0 = v2 -> 1   3: use v1; use v0.
+        for late in [false, true] {
+            let mut b = blocks(&[&[1], &[2, 3], &[1], &[]]);
+            b[0].insts = vec![T::Def(v(0))];
+            b[1].insts = vec![T::Mov(v(1), v(0)), T::Use(v(0))];
+            b[2].insts = vec![T::Use(v(1)), T::Op(v(2), v(0), v(0)), T::Mov(v(0), v(2))];
+            if late {
+                b[2].insts.push(T::Use(v(1)));
+            }
+            b[3].insts = vec![T::Use(v(1)), T::Use(v(0))];
+            let mut c = VCode { blocks: b, classes: vec![Class::Int; 3], early: vec![] };
+            let path = [0, 1, 2, 1, 2, 1, 3];
+            let want = run(&c, &path, true);
+            allocate(&Toy, &mut c);
+            assert_eq!(run(&c, &path, false), want, "{c:?}");
+            let copies = c.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, T::Mov(..))).count();
+            assert_eq!(copies != 0, late, "{c:?}");
+        }
     }
 
     /// A constant of several instructions read in a loop costs as much as a
