@@ -17,13 +17,18 @@ use crate::fold::eval;
 use crate::simplify_cfg::remove_unreachable;
 use crate::util::{Replacements, const_bits, phi_count, rename_phi_pred};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
-use ryvex_ir::{Block, Function, Inst, Term, Value};
-use std::collections::HashMap;
+use ryvex_ir::{BinOp, Block, CastOp, Function, Inst, Term, Value};
+use std::collections::{HashMap, HashSet};
 
 /// Iterations, at most, of a loop to unroll.
 pub const MAX_TRIPS: usize = 8;
 /// Instructions, at most, of the unrolled block.
 const MAX_SIZE: usize = 128;
+/// Or else those that are work ([`Trips::work`]), at most, of as many as
+/// [`MOST`]: once the counter is known, a loop that reads a table at each
+/// turn (`crc ^= table[k][x >> k * 8 & 0xff]`) is much less than its copies.
+const MAX_WORK: usize = 150;
+const MOST: usize = 512;
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
@@ -36,9 +41,10 @@ pub fn run(f: &mut Function) -> bool {
         for l in loops(&cfg, &dom) {
             if let Some(shape) = shape(f, &cfg, &l)
                 && let Some(trips) = trip_count(f, &shape)
-                && (size(f, shape.header) + shape.body.map_or(0, |b| size(f, b))) * shape.runs(trips) <= MAX_SIZE
+                && let size = (size(f, shape.header) + shape.body.map_or(0, |b| size(f, b))) * shape.runs(trips.count)
+                && (size <= MAX_SIZE || trips.work <= MAX_WORK && size <= MOST)
             {
-                unroll(f, &shape, trips);
+                unroll(f, &shape, trips.count);
                 done = true;
                 break;
             }
@@ -128,14 +134,59 @@ fn incoming(f: &Function, phi: Value, pred: Block) -> Value {
     entries.iter().find(|e| e.0 == pred).expect("checked by shape").1
 }
 
-/// Runs the loop on constants: the number of times the body runs (the block
-/// of a loop of one block), if the test is known each time and the loop ends
-/// soon enough.
-fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
+/// What a loop does.
+struct Trips {
+    /// The number of times the body runs (the block of a loop of one block).
+    count: usize,
+    /// The instructions of all its turns whose result is not known, but for
+    /// those that are no code of their own, or part of another one: a
+    /// conversion that keeps the low bits, the address of an access.
+    work: usize,
+}
+
+/// The instructions of a loop that are no work by themselves.
+fn free(f: &Function, s: &Shape) -> HashSet<Value> {
+    let insts = || [Some(s.header), s.body].into_iter().flatten().flat_map(|b| &f.block(b).insts).copied();
+    let mut free: HashSet<Value> = insts()
+        .filter(|&v| {
+            matches!(f.inst(v), Inst::Cast(CastOp::Bitcast | CastOp::Trunc | CastOp::Zext, _) | Inst::Debug(..))
+        })
+        .collect();
+    // The sums and the scaled indices that only addresses read.
+    let part = |v: Value| match *f.inst(v) {
+        Inst::Cast(CastOp::Bitcast, _) | Inst::Bin(BinOp::Add, ..) => true,
+        Inst::Bin(BinOp::Shl, _, k, _) => const_bits(f, k).is_some_and(|k| k <= 3),
+        _ => false,
+    };
+    let mut parts: HashSet<Value> = insts().filter(|&v| part(v)).collect();
+    let mut order: Vec<Value> = insts().collect();
+    order.reverse();
+    for u in order {
+        let of_address = parts.contains(&u);
+        let address = match *f.inst(u) {
+            Inst::Load(a, _) => Some(a),
+            Inst::Store(x, a, _) if x != a => Some(a),
+            _ => None,
+        };
+        f.inst(u).for_each_arg(|a| {
+            if !of_address && address != Some(a) {
+                parts.remove(&a);
+            }
+        });
+    }
+    free.extend(parts);
+    free
+}
+
+/// Runs the loop on constants: what it does, if the test is known each time
+/// and the loop ends soon enough.
+fn trip_count(f: &Function, s: &Shape) -> Option<Trips> {
     let h = f.block(s.header);
     let nphis = phi_count(f, s.header);
     let mut known: HashMap<Value, u64> = HashMap::new();
     let mut phis: Vec<Option<u64>> = h.insts[..nphis].iter().map(|&p| const_bits(f, incoming(f, p, s.pre))).collect();
+    let free = free(f, s);
+    let mut work = 0;
     for trips in 0..=MAX_TRIPS {
         known.clear();
         for (&p, x) in h.insts[..nphis].iter().zip(&phis) {
@@ -143,10 +194,12 @@ fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
                 known.insert(p, *x);
             }
         }
-        let step = |v: Value, known: &mut HashMap<Value, u64>| {
+        let mut step = |v: Value, known: &mut HashMap<Value, u64>| {
             let get = |a: Value| known.get(&a).copied().or_else(|| const_bits(f, a));
             if let Some(x) = eval(f, f.inst(v), f.ty(v), get) {
                 known.insert(v, x);
+            } else if !free.contains(&v) {
+                work += 1;
             }
         };
         for &v in &h.insts[nphis..] {
@@ -154,7 +207,7 @@ fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
         }
         let c = known.get(&s.cond).copied().or_else(|| const_bits(f, s.cond))?;
         if (c != 0) != s.true_stays {
-            return Some(trips + s.body.is_none() as usize);
+            return Some(Trips { count: trips + s.body.is_none() as usize, work });
         }
         for &v in s.body.map_or(&[][..], |b| &f.block(b).insts) {
             step(v, &mut known);

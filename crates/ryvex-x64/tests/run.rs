@@ -1790,3 +1790,95 @@ b0:
     };
     assert_eq!((movzx("both"), movzx("kept")), (0, 1));
 }
+
+/// A shift takes its count from the integer a conversion made it of, and the
+/// low bits of a value read again after are one `movzx`.
+#[test]
+fn counts_without_conversions_and_masks_by_movzx() {
+    let text = r#"
+fn @shifts(i64, i32, i8, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = param 1
+  v2:i8 = param 2
+  v3:i64 = param 3
+  v4:i64 = sext v1
+  v5:i64 = lshr v0, v4
+  v6:i64 = shl v0, v4
+  v7:i64 = sext v2
+  v8:i64 = ashr v0, v7
+  v9:i32 = trunc v0
+  v10:i32 = trunc v3
+  v11:i32 = shl v9, v10
+  v12:i64 = zext v11
+  v13:i64 = add v5, v6
+  v14:i64 = xor v13, v8
+  v15:i64 = add v14, v12
+  ret v15
+}
+fn @kept(i64, i32) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = param 1
+  v2:i64 = sext v1
+  v3:i64 = lshr v0, v2
+  v4:i64 = add v3, v2
+  ret v4
+}
+fn @masks(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 255
+  v2:i64 = and v0, v1
+  v3:i64 = iconst 65535
+  v4:i64 = and v0, v3
+  v5:i64 = mul v2, v4
+  v6:i64 = iconst 4096
+  v7:i64 = and v0, v6
+  v8:i64 = add v5, v7
+  v9:i64 = xor v8, v0
+  ret v9
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 11400714819323198485
+  v1:i32 = iconst 7
+  v2:i32 = iconst 4294967293
+  v3:i8 = iconst 250
+  v4:i8 = iconst 9
+  v5:i64 = iconst 4294967333
+  v6:i64 = iconst 30064771040
+  v7:i64 = call @shifts(v0, v1, v3, v5)
+  v8:i64 = call @shifts(v7, v2, v4, v6)
+  v9:i64 = call @kept(v8, v1)
+  v10:i64 = call @kept(v9, v2)
+  v11:i64 = call @masks(v10)
+  v12:i64 = add v11, v8
+  v13:i64 = iconst 32
+  v14:i64 = lshr v12, v13
+  v15:i64 = xor v12, v14
+  v16:i64 = iconst 16
+  v17:i64 = lshr v15, v16
+  v18:i64 = xor v15, v17
+  v19:i64 = iconst 8
+  v20:i64 = lshr v18, v19
+  v21:i64 = xor v18, v20
+  v22:i64 = iconst 255
+  v23:i64 = and v21, v22
+  ret v23
+}
+"#;
+    check("counts", text);
+    let m = parse::module(text).unwrap();
+    let code = |name: &str| ryvex_x64::compile_function(m.function(name).unwrap()).unwrap().code;
+    // `movslq` (REX.W 63), `movsbq` (REX.W 0f be).
+    let signed = |name: &str| {
+        let code = code(name);
+        code.windows(2).filter(|w| w[0] & 0xf8 == 0x48 && w[1] == 0x63).count()
+            + code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xbe]).count()
+    };
+    assert_eq!((signed("shifts"), signed("kept")), (0, 1));
+    let masks = code("masks");
+    let has = |b: [u8; 2]| masks.windows(2).any(|w| w == b);
+    assert!(has([0x0f, 0xb6]) && has([0x0f, 0xb7]), "{masks:02x?}");
+}

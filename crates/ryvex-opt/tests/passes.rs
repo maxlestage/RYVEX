@@ -973,6 +973,73 @@ b3:
     assert_eq!(count(f, |i| matches!(i, Inst::Sys(..))), 5);
 }
 
+/// `s ^= table[k][x >> 8 * k & 0xff]` for each byte of some numbers: the
+/// counter known, most of a turn is addresses. As many instructions that
+/// all work are too many.
+#[test]
+fn unroll_counts_what_is_left_to_do() {
+    let turn = |address: bool| {
+        let mut text = String::new();
+        let mut sum = "v9".to_string();
+        for (k, x) in ["v2", "v3", "v4", "v2"].into_iter().enumerate() {
+            let v = 20 + 10 * k;
+            let at = |i: usize| format!("v{}", v + i);
+            let op = if address { "shl" } else { "xor" };
+            text += &format!(
+                "  {}:i64 = lshr {x}, v10\n  {}:i64 = and {}, v5\n  {}:i64 = {op} {}, v6\n  {}:ptr = bitcast {}\n  \
+                 {}:ptr = add v11, {}\n  {}:i64 = {}\n  {}:i64 = xor {sum}, {}\n",
+                at(0),
+                at(1),
+                at(0),
+                at(2),
+                at(1),
+                at(3),
+                at(2),
+                at(4),
+                at(3),
+                at(5),
+                if address { format!("load {}", at(4)) } else { format!("bitcast {}", at(4)) },
+                at(6),
+                at(5)
+            );
+            sum = at(6);
+        }
+        format!(
+            "data mut @table align 8 = zeroes 16384
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 0
+  v1:ptr = addr @table
+  v2:i64 = load v1
+  v3:i64 = load v1+8
+  v4:i64 = load v1+16
+  v5:i64 = iconst 255
+  v6:i64 = iconst 3
+  v7:i64 = iconst 8
+  v8:i64 = iconst 64
+  v12:ptr = iconst 2048
+  jump b1
+b1:
+  v9:i64 = phi [b0: v0], [b1: {sum}]
+  v10:i64 = phi [b0: v0], [b1: v13]
+  v11:ptr = phi [b0: v1], [b1: v14]
+{text}  v13:i64 = add v10, v7
+  v14:ptr = add v11, v12
+  v15:i8 = icmp ult v13, v8
+  br v15, b1, b2
+b2:
+  ret {sum}
+}}"
+        )
+    };
+    for (address, loops) in [(true, 0), (false, 1)] {
+        let m = apply(&turn(address), unroll::run);
+        let f = main_of(&m);
+        let cfg = analysis::Cfg::new(f);
+        assert_eq!(analysis::loops(&cfg, &analysis::DomTree::new(&cfg)).len(), loops, "{f}");
+    }
+}
+
 #[test]
 fn unroll_leaves_unknown_and_long_loops() {
     for n in ["v20:i64 = load v3", "v20:i64 = iconst 100"] {

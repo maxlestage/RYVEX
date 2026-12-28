@@ -824,6 +824,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         made.iter().for_each(|m| l.fused[m.index()] = true);
     }
     l.comparisons_of_a_byte();
+    l.conversions_of_counts();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -2449,6 +2450,39 @@ impl Lower<'_> {
         }
     }
 
+    /// What a shift reads its count from: the integer `b` is made of, by a
+    /// conversion that shifts alone read ([`Lower::conversions_of_counts`]),
+    /// for its low bits are the same.
+    fn counted(&self, b: Value) -> Value {
+        match *self.p.func.inst(b) {
+            I::Cast(CastOp::Sext | CastOp::Zext | CastOp::Trunc, x) if self.fused[b.index()] => x,
+            _ => b,
+        }
+    }
+
+    /// Leaves out the conversions of integers that only shifts of 32 or 64
+    /// bits read, as their counts, which they take modulo their width.
+    fn conversions_of_counts(&mut self) {
+        let f = &self.p.func;
+        let mut reads = vec![0u32; f.insts.len()];
+        for &v in self.p.order.iter().flat_map(|&b| &f.block(b).insts) {
+            if let I::Bin(BinOp::Shl | BinOp::LShr | BinOp::AShr, x, n, _) = *f.inst(v)
+                && x != n
+                && matches!(f.ty(v), Some(Type::I32 | Type::I64))
+                && let I::Cast(CastOp::Sext | CastOp::Zext | CastOp::Trunc, from) = *f.inst(n)
+                && !self.fused[v.index()]
+                && !self.fused[from.index()]
+                && !self.signed_loads.contains_key(&from)
+                && !self.rotations.contains_key(&v)
+            {
+                reads[n.index()] += 1;
+            }
+        }
+        for (v, n) in reads.into_iter().enumerate() {
+            self.fused[v] |= n > 0 && n == self.p.uses[v];
+        }
+    }
+
     /// The comparison whose 0 or 1 is the integer `v`, itself or extended,
     /// if there is one.
     fn compared(&self, v: Value) -> Option<Value> {
@@ -2767,8 +2801,22 @@ impl Lower<'_> {
                 None => self.e(Inst::ImulMem { s, dst: d, base, index, off }),
             };
         }
+        // The low bits of a value read again after: `movzx d, a` rather than
+        // the `and` of a copy.
+        let low = match self.imm(b, Size::Q) {
+            Some(0xff) => Some(Size::B),
+            Some(0xffff) => Some(Size::W),
+            _ => None,
+        };
+        if let (BinOp::And, Some(from)) = (op, low)
+            && self.p.uses[a.index()] > 1
+        {
+            return self.e(Inst::Ext { signed: false, from, dst: d, src: ra });
+        }
         if let Some(alu) = alu {
             self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+            // A mask without high bits clears them in 32 bits too.
+            let s = if op == BinOp::And && self.imm(b, s).is_some_and(|k| k >= 0) { Size::D } else { s };
             match self.imm(b, s) {
                 Some(imm) => self.e(Inst::AluImm { op: alu, s, dst: d, imm }),
                 None => {
@@ -2806,7 +2854,7 @@ impl Lower<'_> {
                     _ => None,
                 };
                 if count.is_none() {
-                    let rb = self.reg(b);
+                    let rb = self.reg(self.counted(b));
                     self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: rb });
                     if bits < 32 {
                         self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: Reg::phys(RCX), imm: bits as i32 - 1 });
