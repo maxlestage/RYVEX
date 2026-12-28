@@ -5370,3 +5370,80 @@ fn fold_a_distance_of_addresses() {
     let Term::Ret(Some(r)) = f.block(Block(0)).term else { panic!() };
     assert_eq!(f.inst(r), &Inst::Iconst(9), "{f}");
 }
+
+/// A function marked `alwaysinline` that calls one of its callers is inlined
+/// in all of them: the cycle keeps the caller, which then calls itself. Two
+/// so marked that call each other stay.
+#[test]
+fn inline_takes_the_marked_functions_of_a_cycle_that_has_others() {
+    let text = "fn @work(i64, i64) -> i64 alwaysinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 1
+  v3:i64 = mul v0, v0
+  v4:i64 = add v3, v1
+  br v1, b1, b2
+b1:
+  v5:i64 = lshr v0, v2
+  br v5, b3, b2
+b2:
+  ret v4
+b3:
+  v6:i64 = call @other(v5)
+  v7:i64 = add v6, v4
+  ret v7
+}
+fn @other(i64) -> i64 noinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 7
+  v2:i64 = call @work(v0, v1)
+  ret v2
+}
+fn @ping(i64) -> i64 alwaysinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  br v0, b1, b2
+b1:
+  v2:i64 = sub v0, v1
+  v3:i64 = call @pong(v2)
+  ret v3
+b2:
+  ret v1
+}
+fn @pong(i64) -> i64 alwaysinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  br v0, b1, b2
+b1:
+  v2:i64 = sub v0, v1
+  v3:i64 = call @ping(v2)
+  ret v3
+b2:
+  ret v0
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 100
+  v1:i64 = iconst 0
+  v2:i64 = call @work(v0, v1)
+  v3:i64 = call @other(v0)
+  v4:i64 = call @ping(v0)
+  v5:i64 = add v2, v3
+  v6:i64 = add v5, v4
+  ret v6
+}
+";
+    for pass in [inline::run as fn(&mut Module) -> bool, inline::run_always] {
+        let m = apply_module(text, pass);
+        let calls = |name: &str| {
+            let of = |f: &Function| count(f, |i| matches!(i, Inst::Call(n, ..) if n == name));
+            m.functions.iter().map(of).sum::<usize>()
+        };
+        assert_eq!(calls("work"), 0, "{m}");
+        assert!(calls("ping") > 0 && calls("pong") > 0, "{m}");
+    }
+}

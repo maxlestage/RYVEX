@@ -13,7 +13,9 @@
 //! Functions that can reach themselves through direct
 //! calls are inlined only when they are tiny and no cycle of calls has
 //! none but such ones ([`opens`]: the release of a reference, whose last
-//! one frees an object, whose members are released), so the process ends;
+//! one frees an object, whose members are released), or when they are marked
+//! `alwaysinline` and no cycle has none but these (a decoder made for each
+//! of its callers, one of which it calls), so the process ends;
 //! nor are those that call `setjmp` or compute their floats as written, in which nothing is inlined
 //! either (see [`crate::left_alone`]). Callers are visited callees
 //! first, so that small functions are already inlined into the functions that
@@ -157,7 +159,8 @@ fn run_with(m: &mut Module, always_only: bool) -> bool {
     // as functions grow (reading it again at each call site of each search
     // would be quadratic in a caller of many calls).
     let mut facts: Vec<Facts> = m.functions.iter().map(Facts::of).collect();
-    let opens = opens(&callees, &cyclic, &facts);
+    let always: Vec<bool> = m.functions.iter().map(|f| f.inline == Inline::Always).collect();
+    let opens = opens(&callees, &cyclic, &always, &facts);
     let closed: Vec<bool> = (0..n).map(|j| recursive[j] && (alone[j] || !opens[j])).collect();
 
     // What [`small_with`] said of a callee and constants: a callee does not
@@ -286,16 +289,24 @@ fn cost(f: &Function) -> usize {
 }
 
 /// The functions of the cycles of calls that may be inlined all the same:
-/// those that take about what their call does ([`TINY`]), when they make no
-/// cycle by themselves. Each cycle then has a function that stays one.
-fn opens(callees: &[Vec<usize>], cyclic: &[bool], facts: &[Facts]) -> Vec<bool> {
-    let small: Vec<bool> = cyclic.iter().zip(facts).map(|(&c, f)| c && f.cost <= TINY).collect();
-    let among: Vec<Vec<usize>> = callees
-        .iter()
-        .zip(&small)
-        .map(|(to, &s)| if s { to.iter().copied().filter(|&j| small[j]).collect() } else { vec![] })
-        .collect();
-    small.iter().zip(on_cycles(&among)).map(|(&s, c)| s && !c).collect()
+/// those marked `alwaysinline` (`always`) that make no cycle by themselves,
+/// and those that take about what their call does ([`TINY`]), when they make
+/// none with these nor by themselves. Each cycle then has a function that
+/// stays one.
+fn opens(callees: &[Vec<usize>], cyclic: &[bool], always: &[bool], facts: &[Facts]) -> Vec<bool> {
+    // Those of `of` on no cycle that has only functions of `of`.
+    let outside = |of: &[bool]| -> Vec<bool> {
+        let among: Vec<Vec<usize>> = callees
+            .iter()
+            .zip(of)
+            .map(|(to, &s)| if s { to.iter().copied().filter(|&j| of[j]).collect() } else { vec![] })
+            .collect();
+        of.iter().zip(on_cycles(&among)).map(|(&s, c)| s && !c).collect()
+    };
+    let n = callees.len();
+    let always = outside(&(0..n).map(|j| cyclic[j] && always[j]).collect::<Vec<_>>());
+    let open = outside(&(0..n).map(|j| always[j] || cyclic[j] && facts[j].cost <= TINY).collect::<Vec<_>>());
+    (0..n).map(|j| always[j] || open[j]).collect()
 }
 
 /// The functions that can reach themselves by one call or more: those of a
