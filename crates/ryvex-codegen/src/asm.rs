@@ -74,6 +74,33 @@ pub fn prefetch(arm: bool, addr: Value, write: bool, level: u8) -> Asm {
     }
 }
 
+/// The hint of a [`prefetch`] of x86, its address and its offset: a
+/// statement that a backend has an instruction for, whose address is then
+/// made in its operand.
+pub fn prefetched(asm: &Asm) -> Option<(Hint, Value, i32)> {
+    let [AsmOperand::Mem { addr, offset }] = asm.operands[..] else { return None };
+    let hint = match asm.template.strip_suffix(" %0").or(asm.template.strip_suffix(" %a0"))?.trim() {
+        "prefetchnta" => Hint::Nta,
+        "prefetcht0" => Hint::T0,
+        "prefetcht1" => Hint::T1,
+        "prefetcht2" => Hint::T2,
+        "prefetchw" => Hint::W,
+        _ => return None,
+    };
+    (!asm.memory && asm.clobbers.is_empty()).then_some((hint, addr, offset))
+}
+
+/// The hints of [`prefetched`]: how near the processor to keep the memory,
+/// or that it is to be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    Nta,
+    T0,
+    T1,
+    T2,
+    W,
+}
+
 /// The function with its empty statements replaced by their values. What is
 /// left of one that has effects is an [`Inst::Asm`] without operands
 /// ([`is_barrier`]), which a backend writes nothing for, but does not

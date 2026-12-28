@@ -233,6 +233,7 @@ fn compile_function_unwind(
         regalloc::allocate(&Regs { rbp: !pointer, twice: f.calls_returns_twice(), low }, &mut lowered.code)
     };
     three_operand_adds(&mut lowered.code.blocks);
+    tests_of_results(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     if os == Os::Linux {
         addresses_by_got(&mut lowered.code.blocks, defined);

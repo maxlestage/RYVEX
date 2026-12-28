@@ -55,6 +55,7 @@ pub mod macho;
 pub mod macho_unwind;
 pub mod mingw;
 pub mod msvcrt;
+pub mod nonzero;
 pub mod opt_goal;
 pub mod overalign;
 pub mod pairs;

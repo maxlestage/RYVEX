@@ -332,6 +332,8 @@ struct Lower<'a> {
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
+    /// The block being lowered.
+    at: Block,
     /// The operation lowered is on vectors of 32 bytes: the instructions of
     /// VEX are those of ymm registers (see [`simd`]).
     wide: bool,
@@ -731,6 +733,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         low_halves: ryvex_codegen::bits::low_halves(f, false),
         signed_loads: HashMap::new(),
         tested_at: only_tested(p),
+        at: Block(0),
         rotations: HashMap::new(),
         reread: vec![],
         sret: None,
@@ -871,6 +874,10 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             let a = match *f.inst(v) {
                 I::Load(a, _) => a,
                 I::Store(x, a, _) if x != a => a,
+                I::Asm(ref asm) => match ryvex_codegen::asm::prefetched(asm) {
+                    Some((_, a, _)) => a,
+                    None => continue,
+                },
                 _ => continue,
             };
             match reads.iter_mut().find(|(x, _)| *x == a) {
@@ -1080,6 +1087,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
                 }
             }
         }
+        l.at = b;
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -2313,7 +2321,13 @@ impl Lower<'_> {
                 let target = self.reg(p);
                 self.call((conv, sret), &args, t, Err(target), t.map(|_| v))
             }
-            I::Asm(asm) => self.asm(v, &asm),
+            I::Asm(asm) => match ryvex_codegen::asm::prefetched(&asm) {
+                Some((hint, at, off)) => {
+                    let (base, index) = self.address(at);
+                    self.e(Inst::Prefetch { hint, base, index, off })
+                }
+                None => self.asm(v, &asm),
+            },
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
                 // Linux: the number in rax; `zeroed` are arguments of the
@@ -2543,11 +2557,13 @@ impl Lower<'_> {
     /// before (for `clz`, before the `xor` that counts from the top). `bsf`
     /// is written `tzcnt`, which the processors with BMI run faster. A
     /// build for them, or for those with LZCNT, has the number of bits for 0
-    /// by `tzcnt` and `lzcnt` alone.
+    /// by `tzcnt` and `lzcnt` alone. Neither is needed where the value is
+    /// known not to be 0 ([`ryvex_codegen::nonzero`]).
     fn bits(&mut self, v: Value, op: UnOp, a: Value) {
         let t = self.p.func.value_type(v);
         let (d, ra) = (self.reg(v), self.reg(a));
         let (s, bits) = (op_size(t), t.bits() as i32);
+        let known = |l: &Self| ryvex_codegen::nonzero::nonzero(&l.p.func, &l.p.cfg, a, l.at);
         match op {
             UnOp::Bswap => {
                 self.mov(t, d, ra);
@@ -2555,6 +2571,11 @@ impl Lower<'_> {
             }
             UnOp::Ctz if self.has(Features::BMI) => self.e(Inst::CountZeros { high: false, s, dst: d, src: ra }),
             UnOp::Clz if self.has(Features::LZCNT) => self.e(Inst::CountZeros { high: true, s, dst: d, src: ra }),
+            UnOp::Ctz if known(self) => self.e(Inst::CountZeros { high: false, s, dst: d, src: ra }),
+            UnOp::Clz if known(self) => {
+                self.e(Inst::HighBit { s, dst: d, src: ra });
+                self.e(Inst::AluImm { op: Alu::Xor, s, dst: d, imm: bits - 1 })
+            }
             UnOp::Ctz => {
                 self.e(Inst::MovImm { dst: d, imm: bits as u64 });
                 self.e(Inst::BitScan { high: false, s, dst: d, src: ra })

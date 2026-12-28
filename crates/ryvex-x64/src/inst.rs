@@ -1,5 +1,6 @@
 //! x86-64 machine instructions, and their encoding.
 
+use ryvex_codegen::asm::Hint;
 use ryvex_codegen::layout;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
@@ -570,6 +571,19 @@ pub enum Inst {
         s: Size,
         dst: Reg,
         src: Reg,
+    },
+    /// `bsr` of a value that is not 0: `dst` is written whatever it was.
+    HighBit {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `prefetcht0 [base + index * scale + off]` and the like.
+    Prefetch {
+        hint: Hint,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
     },
     /// `tzcnt` (`lzcnt` when `high`) of the processors that have BMI
     /// (LZCNT): the number of bits for 0.
@@ -1338,6 +1352,7 @@ impl MachInst for Inst {
             | Inst::Ext { dst, src, .. }
             | Inst::ExtD { dst, src, .. }
             | Inst::CountZeros { dst, src, .. }
+            | Inst::HighBit { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFI { dst, src, .. }
@@ -1410,7 +1425,9 @@ impl MachInst for Inst {
                     f(i, Use);
                 }
             }
-            Inst::AluImmToMem { base, index, .. } | Inst::TestImmMem { base, index, .. } => {
+            Inst::AluImmToMem { base, index, .. }
+            | Inst::TestImmMem { base, index, .. }
+            | Inst::Prefetch { base, index, .. } => {
                 f(base, Use);
                 if let Some((i, _)) = index {
                     f(i, Use);
@@ -1750,6 +1767,7 @@ impl Inst {
             | Inst::ImulMem { base, index: None, .. }
             | Inst::AluToMem { base, index: None, .. }
             | Inst::LoadV { base, index: None, .. }
+            | Inst::Prefetch { base, index: None, .. }
             | Inst::StoreV { base, index: None, .. }
             | Inst::LoadY { base, index: None, .. }
             | Inst::StoreY { base, index: None, .. }
@@ -1790,6 +1808,7 @@ impl Inst {
             | Inst::AluImmToMem { base, off, .. }
             | Inst::TestImmMem { base, off, .. }
             | Inst::LoadV { base, off, .. }
+            | Inst::Prefetch { base, off, .. }
             | Inst::StoreV { base, off, .. }
             | Inst::LoadY { base, off, .. }
             | Inst::StoreY { base, off, .. }
@@ -2124,6 +2143,115 @@ pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
     }
 }
 
+/// After allocation: `test r, r` after the operation that computed `r` is
+/// left out, when only copies, loads and stores are between them: the flags
+/// are there already. All of them after an `and`, an `or` or an `xor`; after
+/// an addition, a subtraction or a shift, whether the result is 0, so only
+/// where nothing else is read of them.
+pub fn tests_of_results(blocks: &mut [VBlock<Inst>]) {
+    for b in blocks {
+        // The register computed last, the size of the operation and whether
+        // its flags are all those of `test`.
+        let mut last: Option<(Reg, Size, bool)> = None;
+        for i in 0..b.insts.len() {
+            let inst = match &b.insts[i] {
+                Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => &**inst,
+                inst => inst,
+            };
+            let logic = |op: Alu| matches!(op, Alu::And | Alu::Or | Alu::Xor);
+            last = match *inst {
+                Inst::Test { s: s @ (Size::D | Size::Q), a, b: same }
+                    if a == same
+                        && let Some((r, of, whole)) = last
+                        && r == a
+                        && (of == s || of == Size::D)
+                        && (whole && of == s || equality_read(&b.insts[i + 1..])) =>
+                {
+                    b.insts[i] = Inst::Mov { s: Size::Q, dst: a, src: a };
+                    last
+                }
+                Inst::Alu { op, s: s @ (Size::D | Size::Q), dst, .. }
+                | Inst::AluImm { op, s: s @ (Size::D | Size::Q), dst, .. }
+                | Inst::AluMem { op, s: s @ (Size::D | Size::Q), dst, .. }
+                    if logic(op) || matches!(op, Alu::Add | Alu::Sub) =>
+                {
+                    Some((dst, s, logic(op)))
+                }
+                Inst::ShiftImm {
+                    op: Shift::Shl | Shift::Shr | Shift::Sar,
+                    s: s @ (Size::D | Size::Q),
+                    dst,
+                    imm: 1..,
+                }
+                | Inst::Neg { s: s @ (Size::D | Size::Q), dst } => Some((dst, s, false)),
+                Inst::Mov { s: Size::Q, dst, src } if dst == src => last,
+                _ if keeps_flags(inst) => {
+                    let mut written = false;
+                    inst.clone()
+                        .regs(&mut |r, access| written |= access != Access::Use && last.is_some_and(|l| l.0 == *r));
+                    if written { None } else { last }
+                }
+                _ => None,
+            };
+        }
+    }
+}
+
+/// Whether an instruction leaves the flags as they were: copies, loads and
+/// stores, addresses.
+fn keeps_flags(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Mov { .. }
+            | Inst::MovImm { imm: 1.., .. }
+            | Inst::MovImmKeepFlags { .. }
+            | Inst::Lea { .. }
+            | Inst::Ext { .. }
+            | Inst::ExtD { .. }
+            | Inst::Load { .. }
+            | Inst::LoadS { .. }
+            | Inst::Store { .. }
+            | Inst::StoreImm { .. }
+            | Inst::LoadF { .. }
+            | Inst::StoreF { .. }
+            | Inst::LoadV { .. }
+            | Inst::StoreV { .. }
+            | Inst::LeaFrame { .. }
+            | Inst::LoadFrame { .. }
+            | Inst::StoreFrame { .. }
+            | Inst::LoadFrameV { .. }
+            | Inst::StoreFrameV { .. }
+            | Inst::MovF { .. }
+            | Inst::Prefetch { .. }
+            | Inst::Not { .. }
+    )
+}
+
+/// Whether the instructions `after` one that writes the flags, to the end of
+/// the block, read them for an equality at most before they are written
+/// again. (No block reads those of another.)
+fn equality_read(after: &[Inst]) -> bool {
+    for inst in after {
+        let inst = match inst {
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => &**inst,
+            inst => inst,
+        };
+        match inst {
+            Inst::Jcc { cc: Cc::E | Cc::Ne, .. }
+            | Inst::Setcc { cc: Cc::E | Cc::Ne, .. }
+            | Inst::Cmov { cc: Cc::E | Cc::Ne, .. }
+            | Inst::CmovF { cc: Cc::E | Cc::Ne, .. }
+            | Inst::Jmp { .. } => {}
+            Inst::Cmp { .. } | Inst::CmpImm { .. } | Inst::Test { .. } | Inst::TestImm { .. } | Inst::Alu { .. } => {
+                return true;
+            }
+            _ if keeps_flags(inst) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// After allocation: a zero the allocator computes where it is read, or
 /// writes in place of a copy ([`MachInst::remat`]), is `xor r32, r32`
 /// rather than `mov r32, 0` where the flags are read by nothing after it:
@@ -2212,6 +2340,7 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::MovIF { .. }
             | Inst::MovFI { .. }
             | Inst::LoadV { .. }
+            | Inst::Prefetch { .. }
             | Inst::StoreV { .. }
             | Inst::LoadFrameV { .. }
             | Inst::StoreFrameV { .. }
@@ -3309,6 +3438,17 @@ impl Asm {
             Inst::BitScan { high, s, dst, src } => {
                 let (prefix, code) = if *high { (None, 0xbd) } else { (Some(0xf3), 0xbc) };
                 self.rr(prefix, *s == Size::Q, &[0x0f, code], *dst, *src, false)
+            }
+            Inst::HighBit { s, dst, src } => self.rr(None, *s == Size::Q, &[0x0f, 0xbd], *dst, *src, false),
+            Inst::Prefetch { hint, base, index, off } => {
+                let (code, ext) = match hint {
+                    Hint::Nta => (0x18, 0),
+                    Hint::T0 => (0x18, 1),
+                    Hint::T1 => (0x18, 2),
+                    Hint::T2 => (0x18, 3),
+                    Hint::W => (0x0d, 1),
+                };
+                self.rmx(None, false, &[0x0f, code], Reg::phys(ext), *base, *index, *off, false)
             }
             Inst::CountZeros { high, s, dst, src } => {
                 self.rr(Some(0xf3), *s == Size::Q, &[0x0f, 0xbc + *high as u8], *dst, *src, false)
@@ -4694,6 +4834,14 @@ mod tests {
         assert_eq!(cmp(Size::W, RCX, at(R8, Some((RAX, 2))), 0), [0x66, 0x41, 0x3b, 0x0c, 0x40]);
         // test byte [rsi + 3], 128 / test dword [r9 + rcx * 4], 1000
         // / test qword [rax], -4096
+        let ahead = |hint, (base, index), off| one(Inst::Prefetch { hint, base, index, off });
+        assert_eq!(ahead(Hint::T0, at(RAX, None), 0), [0x0f, 0x18, 0x08]);
+        assert_eq!(ahead(Hint::Nta, at(R9, Some((RCX, 4))), 64), [0x41, 0x0f, 0x18, 0x44, 0x89, 0x40]);
+        assert_eq!(ahead(Hint::T1, at(RSI, None), 1), [0x0f, 0x18, 0x56, 0x01]);
+        assert_eq!(ahead(Hint::T2, at(RSI, None), 1), [0x0f, 0x18, 0x5e, 0x01]);
+        assert_eq!(ahead(Hint::W, at(RSI, None), 1), [0x0f, 0x0d, 0x4e, 0x01]);
+        let high = Inst::HighBit { s: Size::Q, dst: Reg::phys(RAX), src: Reg::phys(R9) };
+        assert_eq!(one(high), [0x49, 0x0f, 0xbd, 0xc1]);
         let test = |s, imm, (base, index), off| one(Inst::TestImmMem { s, imm, base, index, off });
         assert_eq!(test(Size::B, 128, at(RSI, None), 3), [0xf6, 0x46, 0x03, 0x80]);
         assert_eq!(test(Size::D, 1000, at(R9, Some((RCX, 4))), 0), [0x41, 0xf7, 0x04, 0x89, 0xe8, 0x03, 0x00, 0x00]);
@@ -5262,6 +5410,32 @@ mod tests {
             ]
         );
         assert!(matches!(blocks[0].insts[5], Inst::Alu { op: Alu::Add, .. }));
+    }
+
+    #[test]
+    fn a_test_of_what_was_just_computed_is_left_out() {
+        let r = Reg::phys;
+        let (d, q) = (Size::D, Size::Q);
+        let test = |s, a| Inst::Test { s, a: r(a), b: r(a) };
+        let gone = |insts: &[Inst]| {
+            let at = insts.iter().position(|i| matches!(i, Inst::Test { .. })).unwrap();
+            let mut blocks = [VBlock { insts: insts.to_vec(), succs: vec![], marks: vec![] }];
+            tests_of_results(&mut blocks);
+            !matches!(blocks[0].insts[at], Inst::Test { .. })
+        };
+        let and = |s| Inst::AluImm { op: Alu::And, s, dst: r(RAX), imm: 63 };
+        let sub = Inst::AluImm { op: Alu::Sub, s: d, dst: r(RAX), imm: 1 };
+        let load = |dst| Inst::Load { s: d, dst: r(dst), base: r(RDX), index: Some((r(RAX), 4)), off: 0 };
+        let jump = |cc| Inst::Jcc { cc, target: 0 };
+        assert!(gone(&[and(d), load(RCX), test(d, RAX), jump(Cc::S)]));
+        assert!(gone(&[and(d), test(q, RAX), jump(Cc::Ne)]) && !gone(&[and(d), test(q, RAX), jump(Cc::S)]));
+        assert!(gone(&[sub.clone(), load(RCX), test(d, RAX), jump(Cc::E)]));
+        assert!(!gone(&[sub.clone(), test(d, RAX), jump(Cc::L)]));
+        assert!(!gone(&[and(d), load(RAX), test(d, RAX), jump(Cc::E)]));
+        assert!(!gone(&[and(q), test(d, RAX), jump(Cc::E)]) && !gone(&[and(d), test(d, RCX), jump(Cc::E)]));
+        assert!(!gone(&[and(d), sub, test(d, RCX)]) && !gone(&[test(d, RAX), jump(Cc::E)]));
+        let shift = Inst::Shift { op: Shift::Shl, s: d, dst: r(RCX) };
+        assert!(!gone(&[and(d), shift, test(d, RAX), jump(Cc::E)]));
     }
 
     /// A symbol reached from rip: `mov eax, [rip + counter]` / `mov qword

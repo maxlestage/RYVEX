@@ -811,6 +811,95 @@ fn operations_on_bits() {
     check_for("bits-bmi", text, Features::X86_64_V3);
 }
 
+/// The bits of a mask, the lowest first and the highest first, each added
+/// to the offset of a round table: `tzcnt` and `bsr` of a value known not to
+/// be 0, the addresses of prefetches, and the flags of an `and` that a load
+/// follows.
+#[test]
+fn bits_of_a_mask_that_is_not_zero() {
+    use ryvex_codegen::cpu::Features;
+    let text = r#"
+data mut @t align 4 = zeroes 256
+fn @bits(i64, i32) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i32 = iconst 63
+  v5:i64 = iconst 2
+  v6:ptr = addr @t
+  v7:i32 = iconst 0
+  v8:i64 = iconst 31
+  br v0, b1, b4
+b1:
+  v10:i64 = phi [b0: v0], [b3: v32]
+  v11:i64 = phi [b0: v2], [b3: v30]
+  v12:i64 = ctz v10
+  v13:i64 = clz v10
+  v14:i32 = trunc v12
+  v15:i32 = add v14, v1
+  v16:i32 = and v15, v4
+  v17:i64 = zext v16
+  v18:i64 = shl v17, v5
+  v9:ptr = bitcast v18
+  v19:ptr = add v6, v9
+  v20:i32 = load v19
+  v21:i8 = icmp eq v16, v7
+  v22:i64 = zext v20
+  v23:i64 = mul v11, v8
+  v24:i64 = add v23, v13
+  v25:i64 = add v24, v22
+  br v21, b3, b2
+b2:
+  asm volatile anywhere "prefetcht0 %0" [mem v19]
+  asm volatile anywhere "prefetchw %0" [mem v19+64]
+  store v14, v19
+  v26:i64 = add v25, v17
+  jump b3
+b3:
+  v30:i64 = phi [b1: v25], [b2: v26]
+  v31:i64 = sub v10, v3
+  v32:i64 = and v10, v31
+  br v32, b1, b4
+b4:
+  v40:i64 = phi [b0: v2], [b3: v30]
+  ret v40
+}
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst -8070450532247928831
+  v1:i32 = iconst 1
+  v2:i64 = call @bits(v0, v1)
+  v3:i64 = iconst 6148914691236517205
+  v4:i32 = iconst 60
+  v5:i64 = call @bits(v3, v4)
+  v6:i64 = iconst 0
+  v7:i64 = call @bits(v6, v1)
+  v8:i64 = add v2, v5
+  v9:i64 = add v8, v7
+  v10:i64 = iconst 32
+  v11:i64 = lshr v9, v10
+  v12:i64 = xor v9, v11
+  v13:i32 = trunc v12
+  v14:i32 = iconst 255
+  v15:i32 = and v13, v14
+  ret v15
+}
+"#;
+    check_for("mask", text, Features::BASELINE);
+    check_for("mask-bmi", text, Features::X86_64_V3);
+    let m = parse::module(text).unwrap();
+    let code =
+        ryvex_codegen::cpu::with(Features::BASELINE, || ryvex_x64::compile_function(m.function("bits").unwrap()));
+    let code = code.unwrap().code;
+    let has = |bytes: &[u8]| code.windows(bytes.len()).any(|w| w == bytes);
+    // No `mov r32, 64` nor `mov r32, 127` before them, and the two
+    // prefetches where the address is.
+    let imm = |k: u8| code.windows(5).any(|w| w[0] & 0xf8 == 0xb8 && w[1..] == [k, 0, 0, 0]);
+    assert!(!imm(64) && !imm(127) && has(&[0x0f, 0xbd]) && has(&[0x0f, 0x18]) && has(&[0x0f, 0x0d]), "{code:02x?}");
+}
+
 /// The roundings of floats to integers on edge values, of `f64` and `f32`,
 /// scalar and in vectors, and the bits of floats put together as
 /// `copysign` and `fabs` are written: without SSE4.1 (computed by

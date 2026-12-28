@@ -465,6 +465,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     let regs = Regs { rbp: !pointer && !dynamic, last: scratch == Conv::SysV, low };
     let alloc = regalloc::allocate(&regs, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
+    tests_of_results(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     // The frame, below rbp (or where it would be): saved registers, slots,
     // spills; at the bottom, the arguments of the calls, and the 32 bytes

@@ -56,21 +56,23 @@ impl Prepared {
         // The targets the vectorizer writes loops for, which start by a few
         // tests that all lead to the loop as it was.
         let share = arch.vectors() != ryvex_ir::Vectors::None;
-        Prepared::of(f, crate::switches::fewest(arch), address, share)
+        Prepared::of(f, crate::switches::fewest(arch), address, share, arch == crate::Arch::X86_64)
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, None, u64::MAX, false)
+        Prepared::of(f, None, u64::MAX, false, false)
     }
 
     /// `address`: the greatest value of a `ptr`; `share`: see
-    /// [`share_phi_edges`].
-    fn of(f: &Function, tables: Option<usize>, address: u64, share: bool) -> Prepared {
+    /// [`share_phi_edges`]; `prefetch`: whether the backend has an
+    /// instruction for [`crate::asm::prefetched`].
+    fn of(f: &Function, tables: Option<usize>, address: u64, share: bool, prefetch: bool) -> Prepared {
         let mut func = f.clone();
-        fold_offsets(&mut func);
+        fold_offsets(&mut func, prefetch);
         let cut = crate::switches::split(&mut func, tables, address);
+        late_steps(&mut func);
         let latch = if LATCH_COPIES { latches(&mut func, address) } else { vec![None; func.blocks.len()] };
         if share {
             share_phi_edges(&mut func, &latch);
@@ -187,12 +189,13 @@ const NEAR: std::ops::RangeInclusive<i64> = -256..=2047;
 /// [`NEAR`]: the instructions have room for it, and the constant and the
 /// sum take no register. One that something else reads too (the next value
 /// of a pointer that a loop carries) is computed anyway and stays the
-/// address.
-fn fold_offsets(f: &mut Function) {
+/// address. With `prefetch`, those of the [`crate::asm::prefetched`] too.
+fn fold_offsets(f: &mut Function, prefetch: bool) {
     // The address read by an access, but not one that stores itself.
     let access = |f: &Function, v: Value| match *f.inst(v) {
         Inst::Load(a, off) => Some((a, off)),
         Inst::Store(x, a, off) if x != a => Some((a, off)),
+        Inst::Asm(ref asm) if prefetch => crate::asm::prefetched(asm).map(|(_, a, off)| (a, off)),
         _ => None,
     };
     let constant = |f: &Function, v: Value| match *f.inst(v) {
@@ -261,6 +264,13 @@ fn fold_offsets(f: &mut Function) {
                     *a = base;
                 }
                 *off += k as i32;
+            } else if let Inst::Asm(asm) = f.inst_mut(v)
+                && let [ryvex_ir::AsmOperand::Mem { addr, offset }] = &mut asm.operands[..]
+            {
+                if address {
+                    *addr = base;
+                }
+                *offset += k as i32;
             }
         }
     }
@@ -541,6 +551,89 @@ fn latches(f: &mut Function, address: u64) -> Vec<Option<Block>> {
     }
     // What a block reads at its end counts for the others.
     if back { latch_copies(f) } else { latch }
+}
+
+/// The sum of a phi and a constant, computed before the last read of the
+/// phi in its block, goes just after that read when the phi is dead there:
+/// both may then have one register (`a[n++] = x` where only some turns of
+/// the loop do it, whose next value goes to another phi), where [`latches`]
+/// only looks at the phis of the loop itself.
+/// Not after a call, whose other results are read right after it.
+fn late_steps(f: &mut Function) {
+    let mut found: Vec<(Block, Value, Value)> = vec![];
+    for b in f.block_ids() {
+        let insts = &f.block(b).insts;
+        for (i, &v) in insts.iter().enumerate() {
+            let Inst::Bin(BinOp::Add | BinOp::Sub, p, k, _) = *f.inst(v) else { continue };
+            let reads = |u: Value| {
+                let mut found = false;
+                f.inst(u).for_each_arg(|a| found |= a == p);
+                found
+            };
+            if matches!(f.inst(p), Inst::Phi(_))
+                && matches!(f.inst(k), Inst::Iconst(_))
+                && insts[i + 1..].iter().any(|&u| reads(u))
+            {
+                found.push((b, p, v));
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let cfg = Cfg::new(f);
+    for (b, p, v) in found {
+        let insts = &f.block(b).insts;
+        let Some(from) = insts.iter().position(|&u| u == v) else { continue };
+        let reads = |u: Value, x: Value| {
+            let mut found = false;
+            f.inst(u).for_each_arg(|a| found |= a == x);
+            found
+        };
+        let Some(last) = insts.iter().rposition(|&u| reads(u, p)) else { continue };
+        if last <= from
+            || last >= room_at_end(f, b)
+            || insts[from + 1..=last].iter().any(|&u| reads(u, v) || f.inst(u).is_call())
+        {
+            continue;
+        }
+        if live_after(f, &cfg, p, b) {
+            continue;
+        }
+        f.block_mut(b).insts[from..=last].rotate_left(1);
+    }
+}
+
+/// Whether the phi `p` is read after the block `b`, or by its end, before it
+/// is written again; `true` too when it takes long to know.
+fn live_after(f: &Function, cfg: &Cfg, p: Value, b: Block) -> bool {
+    const MOST: usize = 64;
+    let mut read = f.block(b).term.arg() == Some(p);
+    let mut seen = vec![b];
+    let mut todo: Vec<(Block, Block)> = cfg.succs[b.index()].iter().map(|&s| (b, s)).collect();
+    while let Some((from, to)) = todo.pop() {
+        if read || seen.len() > MOST {
+            return true;
+        }
+        let mut writes = false;
+        for &v in &f.block(to).insts {
+            match f.inst(v) {
+                Inst::Phi(incoming) => {
+                    read |= incoming.iter().any(|&(q, x)| q == from && x == p);
+                    writes |= v == p;
+                }
+                inst if !writes => inst.for_each_arg(|a| read |= a == p),
+                _ => break,
+            }
+        }
+        if writes || seen.contains(&to) {
+            continue;
+        }
+        read |= f.block(to).term.arg() == Some(p);
+        seen.push(to);
+        todo.extend(cfg.succs[to.index()].iter().map(|&s| (to, s)));
+    }
+    read
 }
 
 /// For a phi `p` whose next value is `x`, itself plus a constant: what
@@ -1053,14 +1146,14 @@ b4:
 ",
         )
         .expect("the function parses");
-        let shared = Prepared::of(&f, None, u64::MAX, true);
+        let shared = Prepared::of(&f, None, u64::MAX, true, false);
         let Term::Br(_, out, _) = shared.func.block(Block(1)).term else { panic!("a branch") };
         assert_ne!(out, Block(3));
         assert_eq!(shared.func.block(out).term.successors(), [Block(3)]);
         // One that the loop alone goes to is its own.
         let Term::Br(_, _, end) = shared.func.block(Block(2)).term else { panic!("a branch") };
         assert_eq!(end, Block(4));
-        let plain = Prepared::of(&f, None, u64::MAX, false);
+        let plain = Prepared::of(&f, None, u64::MAX, false, false);
         assert_eq!(plain.func.block(Block(1)).term.successors(), [Block(3), Block(2)]);
     }
 
@@ -1089,7 +1182,7 @@ b4:
 ",
         )
         .expect("the function parses");
-        let p = Prepared::of(&f, None, u64::MAX, true);
+        let p = Prepared::of(&f, None, u64::MAX, true, false);
         for b in [0, 1] {
             let Term::Invoke(_, to) = p.func.block(Block(b)).term else { panic!("a call that may unwind") };
             assert_eq!(to, Block(3));
@@ -1378,6 +1471,92 @@ b3:
             let f = prepared(&format!("{head}  v2:ptr = iconst {k}\n  v3:ptr = add v0, v2\n{end}"));
             assert!(f.contains("v3:ptr = add v0, v2"), "{f}");
         }
+    }
+
+    /// The constant of a prefetched address goes to its offset for x86-64
+    /// alone, which has an instruction for it.
+    #[test]
+    fn the_offset_of_a_prefetched_address() {
+        let f = parse::function(
+            "fn @f(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:ptr = iconst 64
+  v2:ptr = add v0, v1
+  asm volatile anywhere \"prefetcht0 %0\" [mem v2]
+  ret
+}
+",
+        )
+        .unwrap();
+        let of = |arch| Prepared::for_arch(&f, arch).func.to_string();
+        assert!(of(crate::Arch::X86_64).contains("[mem v0+64]"), "{}", of(crate::Arch::X86_64));
+        assert!(of(crate::Arch::I686).contains("[mem v2]"));
+    }
+
+    /// `if (c) a[n++] = x`: the next value of `n` is computed after `n` is
+    /// read, unless `n` is read later (`exit`).
+    #[test]
+    fn the_next_value_of_a_phi_goes_after_its_last_read() {
+        let of = |exit: &str| {
+            let f = parse::function(&format!(
+                "fn @f(ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  jump b1
+b1:
+  v4:i64 = phi [b0: v2], [b3: v9]
+  v5:i64 = phi [b0: v1], [b3: v10]
+  br v5, b2, b3
+b2:
+  v6:i64 = add v4, v3
+  v7:ptr = add v0, v4
+  store v5, v7
+  jump b3
+b3:
+  v9:i64 = phi [b1: v4], [b2: v6]
+  v10:i64 = load v0
+  br v10, b1, b4
+b4:
+  ret {exit}
+}}
+"
+            ));
+            let f = Prepared::for_arch(&f.unwrap(), crate::Arch::X86_64).func;
+            let insts = &f.blocks[2].insts;
+            let at = |v: u32| insts.iter().position(|&x| x == Value(v)).unwrap();
+            at(6) > at(7)
+        };
+        assert!(of("v9") && !of("v4"));
+    }
+
+    /// The results of a call stay next to it.
+    #[test]
+    fn no_step_goes_after_a_call() {
+        let f = parse::function(
+            "fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 1
+  br v0, b1, b2
+b1:
+  jump b2
+b2:
+  v3:i64 = phi [b0: v0], [b1: v1]
+  v4:i64 = add v3, v2
+  v5:i64 = call @two(v3)
+  v6:i64 = result v5, 1
+  v7:i64 = add v4, v6
+  ret v7
+}
+",
+        );
+        let f = Prepared::for_arch(&f.unwrap(), crate::Arch::X86_64).func;
+        assert_eq!(f.blocks[2].insts[1..4], [Value(4), Value(5), Value(6)], "{f}");
     }
 
     /// `while (n--) sum += *p++`, whose exit reads `exit`.
