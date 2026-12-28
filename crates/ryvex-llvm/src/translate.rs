@@ -669,8 +669,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if let Some((f, what)) = m.functions.iter().filter(|f| !f.is_declaration()).find_map(|f| {
         let naked =
             (f.has_attr(m, "naked") && !assembles(target)).then_some("a naked function (its body is assembly alone)");
-        let saves = f.string_attr(m, "no_caller_saved_registers").map(|_| "a function that saves every register");
-        Some((f, naked.or(saves)?))
+        Some((f, naked.or_else(|| left_out(m, f))?))
     }) {
         return Err(Error::new(f.line, format!("@{}: {what} is not supported", f.name)));
     }
@@ -1009,6 +1008,48 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     let variadic = cx.variadic.take().into_iter().collect();
     Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()), wasm: interface })
+}
+
+/// What an attribute of a function asks of its code that RYVEX does not
+/// write: a program that counts on it is not compiled without it.
+fn left_out(m: &llvm::Module, f: &llvm::Function) -> Option<&'static str> {
+    const WORDS: [(&str, &str); 3] = [
+        ("shadowcallstack", "a function that keeps its return address in a second stack (shadowcallstack)"),
+        ("safestack", "a function with a second stack for its arrays (safestack)"),
+        ("speculative_load_hardening", "a function whose loads are hardened (speculative_load_hardening)"),
+    ];
+    // With the values that ask for nothing.
+    const NAMES: [(&str, &[&str], &str); 11] = [
+        ("no_caller_saved_registers", &[], "a function that saves every register"),
+        ("zero-call-used-regs", &["skip"], "a function that clears the registers (zero-call-used-regs)"),
+        ("patchable-function-entry", &["0"], "a function with room at its entry (patchable-function-entry)"),
+        ("patchable-function-prefix", &["0"], "a function with room before it (patchable-function-prefix)"),
+        ("fentry-call", &["false"], "a function that calls __fentry__ (fentry-call)"),
+        ("split-stack", &[], "a function whose stack grows by pieces (split-stack)"),
+        ("instrument-function-entry", &[], "a function that says when it starts (instrument-function-entry)"),
+        ("instrument-function-exit", &[], "a function that says when it ends (instrument-function-exit)"),
+        (
+            "instrument-function-entry-inlined",
+            &[],
+            "a function that says when it starts (instrument-function-entry-inlined)",
+        ),
+        (
+            "instrument-function-exit-inlined",
+            &[],
+            "a function that says when it ends (instrument-function-exit-inlined)",
+        ),
+        ("function-instrument", &["xray-never"], "a function with the entries of XRay (function-instrument)"),
+    ];
+    const FEATURES: [&str; 4] = ["+retpoline", "+lvi-", "+harden-sls-", "+seses"];
+    let word = WORDS.iter().find(|(word, _)| f.has_attr(m, word)).map(|w| w.1);
+    let name =
+        || NAMES.iter().find(|(name, none, _)| f.string_attr(m, name).is_some_and(|v| !none.contains(&v))).map(|n| n.2);
+    let feature = || {
+        let features = f.string_attr(m, "target-features")?;
+        let asked = features.split(',').any(|x| FEATURES.iter().any(|start| x.starts_with(start)));
+        asked.then_some("a function hardened against the speculation of the processor (its target-features)")
+    };
+    word.or_else(name).or_else(feature)
 }
 
 /// Whether a part in assembly may be joined to the objects of a target.

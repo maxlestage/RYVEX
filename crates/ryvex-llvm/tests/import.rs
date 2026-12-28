@@ -3073,12 +3073,24 @@ fn functions_the_processor_calls() {
 fn what_would_be_left_out_is_refused() {
     let refused = |text: &str| error(text).to_string();
     let body = "{\n  store i32 1, ptr null\n  ret void\n}\n";
-    for (attributes, what) in [("naked", "naked"), ("\"no_caller_saved_registers\"", "saves every register")] {
+    for (attributes, what) in [
+        ("naked", "naked"),
+        ("\"no_caller_saved_registers\"", "saves every register"),
+        ("shadowcallstack", "second stack"),
+        ("speculative_load_hardening", "loads are hardened"),
+        ("\"zero-call-used-regs\"=\"used-gpr\"", "clears the registers"),
+        ("\"patchable-function-entry\"=\"2\"", "room at its entry"),
+        ("\"fentry-call\"=\"true\"", "__fentry__"),
+        ("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"", "when it starts"),
+        ("\"target-features\"=\"+sse2,+retpoline-indirect-calls\"", "speculation"),
+    ] {
         let direct = refused(&format!("define void @f() {attributes} {body}"));
         let group = refused(&format!("define void @f() #0 {body}attributes #0 = {{ noinline {attributes} }}\n"));
         assert!(direct.contains("@f") && direct.contains(what), "{direct}");
         assert_eq!(direct, group);
     }
+    let nothing = "\"zero-call-used-regs\"=\"skip\" \"patchable-function-entry\"=\"0\" \"fentry-call\"=\"false\"";
+    assert!(ryvex_llvm::import(&format!("define void @f() {nothing} {body}"), Arch::X86_64).is_ok());
     let triple = |t: &str| format!("target triple = \"{t}\"\ndefine void @f() {body}");
     for t in ["hexagon-unknown-linux-musl", "aarch64_be-linux-gnu", "nvptx64-nvidia-cuda"] {
         let said = refused(&triple(t));
