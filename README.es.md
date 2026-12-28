@@ -83,7 +83,13 @@ página de un marco grande, para que una pila que se desborda encuentre su pági
 `-fhardened` y los ficheros `-specs=` de Fedora se entienden. `-fcf-protection` (x86-64, i686) y
 `-mbranch-protection=` (AArch64) marcan los lugares a los que puede ir un salto por registro, y firman las direcciones
 de retorno en AArch64: siete programas (bzip2, zlib, lz4, zstd, Lua, SQLite, QuickJS) funcionan así en un procesador de
-QEMU que las comprueba.
+QEMU que las comprueba. El núcleo Linux 7.4 se construye con `make CC="ryvex cc -fgnuc-version=14.2.0 -fintegrated-as"`
+en x86-64, con sus fuentes intactas y su configuración por defecto (`x86_64_defconfig`: 2 977 ficheros de C y 72 de
+ensamblador, incluido el código de 16 bits de su arranque; GNU ld lo enlaza, gcc hace las herramientas de su
+construcción). Arranca en QEMU con cuatro procesadores y direcciones al azar, y un programa que usa allí ficheros en
+ext4, hilos, señales, TCP, `epoll` y los relojes no encuentra nada incorrecto; no se ha probado en una máquina real.
+Para él, `ryvex cc` acepta `-m16`, `-mregparm=`, `-Os`, las retpolines y las demás opciones de su Makefile, y el
+ensamblador en línea con el que escribe sus secciones.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # el intérprete

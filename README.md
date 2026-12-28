@@ -80,6 +80,12 @@ with `0xfe`. `-fzero-call-used-regs=used-gpr` (x86-64, i686, AArch64) clears the
 returns, and `-fhardened` and the `-specs=` files of Fedora are understood. `-fcf-protection` (x86-64, i686) and
 `-mbranch-protection=` (AArch64) mark the places that a jump by a register may go to, and sign the return addresses on
 AArch64: seven programs (bzip2, zlib, lz4, zstd, Lua, SQLite, QuickJS) run so on a processor of QEMU that checks them.
+The kernel of Linux 7.4 builds with `make CC="ryvex cc -fgnuc-version=14.2.0 -fintegrated-as"` on x86-64, its sources
+untouched and in its default configuration (`x86_64_defconfig`: 2,977 files of C and 72 of assembly, the 16-bit code of
+its start included; GNU ld links it, gcc makes the tools of its build). It starts in QEMU with four processors and
+random addresses, and a program that uses files on ext4, threads, signals, TCP, `epoll` and the clocks finds nothing
+wrong there; it was not tried on a real machine. For it `ryvex cc` takes `-m16`, `-mregparm=`, `-Os`, the retpolines and
+the other options of its Makefile, and the statements of assembly it writes sections with.
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter
