@@ -165,6 +165,7 @@ pub fn build(file: &str, args: Vec<String>, origin: Origin) -> Result<ExitCode, 
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = target.os == Os::Windows;
     let ext = match (o.object, windows) {
+        (false, _) if target.arch == Arch::Wasm32 => ".wasm",
         (true, true) => ".obj",
         (true, false) => ".o",
         (false, true) => ".exe",
@@ -178,7 +179,8 @@ pub fn build(file: &str, args: Vec<String>, origin: Origin) -> Result<ExitCode, 
         eprintln!("     ryvex: -g: {file} has no debug information: the front-end writes it, with -g");
     }
     // What the linker is told is what the code is made for.
-    let position = target.os.elf().then(|| match (o.model.unwrap_or(module.model), o.output) {
+    let elf = target.os.elf() && target.arch != Arch::Wasm32;
+    let position = elf.then(|| match (o.model.unwrap_or(module.model), o.output) {
         (Model::Pic, _) | (_, Output::Shared) => Model::Pic,
         (Model::Pie, _) | (_, Output::Pie) => Model::Pie,
         _ if target.is_android() => Model::Pie,
@@ -265,14 +267,22 @@ fn compile(
 /// objects.
 fn linkable(module: &Module, target: Target, o: &Options) -> Result<(), String> {
     let object = "--object, then the linker of its compiler";
-    if target.arch == Arch::Wasm32 {
-        return Err(format!("RYVEX does not link the objects of LLVM for wasm32: {object}"));
-    }
-    if o.output != Output::Executable && !target.os.elf() {
+    let wasm = target.arch == Arch::Wasm32;
+    if o.output != Output::Executable && (wasm || !target.os.elf()) {
         return Err(format!("{}: for Linux, FreeBSD and Android, not for {}", o.output.flag(), target.name()));
     }
     if o.mingw.is_some() && target.os != Os::Windows {
         return Err(format!("--mingw is for the executables of Windows, not for {}", target.name()));
+    }
+    if wasm {
+        // A module alone, whose host gives what it does not define; one for
+        // a system is linked with the C library of that system.
+        return match module.triple.as_deref() {
+            Some(t) if !t.contains("-unknown-unknown") => {
+                Err(format!("{t}: RYVEX does not link with the C library of that system: {object}"))
+            }
+            _ => Ok(()),
+        };
     }
     let microsoft = module.triple.as_deref().is_some_and(|t| t.contains("msvc"));
     if target.os == Os::Windows && microsoft {
@@ -303,6 +313,7 @@ fn link(
     out: &Path,
 ) -> Result<String, String> {
     match target.os {
+        _ if target.arch == Arch::Wasm32 => link_wasm(&bytes, out),
         Os::Windows => {
             let request = crate::mingw::Request {
                 arch: target.arch,
@@ -326,6 +337,37 @@ fn link(
             Ok(module.runtime.linker(target).into())
         }
     }
+}
+
+/// The variable that names the linker of WebAssembly.
+const WASM_LD: &str = "RYVEX_WASM_LD";
+
+/// Links an object of WebAssembly alone into a module as the backend of
+/// RYVEX writes them: its memory, `main` and the symbols that are not hidden
+/// exported, what it does not define imported from `env`, a stack of 1 MiB,
+/// which traps rather than write over the data where it overflows.
+fn link_wasm(bytes: &[u8], out: &Path) -> Result<String, String> {
+    let versions = (18..=23).rev().map(|v| format!("wasm-ld-{v}"));
+    let linker = match std::env::var_os(WASM_LD).filter(|v| !v.is_empty()) {
+        Some(named) => tools::find_program(&named)
+            .ok_or_else(|| format!("{WASM_LD}={}: no such program", named.to_string_lossy()))?,
+        None => {
+            ["wasm-ld".to_string()].into_iter().chain(versions).find_map(|n| tools::find_program(n.as_ref())).ok_or(
+                format!(
+                    "no wasm-ld in the path, the linker of LLVM for WebAssembly ({WASM_LD} names one), or --object"
+                ),
+            )?
+        }
+    };
+    let scratch = crate::steps::Scratch::new("wasm-ld")?;
+    let object = scratch.file("module.o");
+    std::fs::write(&object, bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+    let mut cmd = tools::command(&linker);
+    cmd.args(["--no-entry", "--export-dynamic", "--allow-undefined", "--stack-first", "-z", "stack-size=1048576"]);
+    cmd.args(["main", "__main_argc_argv"].map(|name| format!("--export-if-defined={name}")));
+    cmd.arg(&object).arg("-o").arg(out).stdin(std::process::Stdio::null());
+    let status = cmd.status().map_err(|e| format!("cannot run {}: {e}", linker.display()))?;
+    if status.success() { Ok("wasm-ld".into()) } else { Err(format!("{} failed", linker.display())) }
 }
 
 #[cfg(test)]

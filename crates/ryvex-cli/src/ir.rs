@@ -176,7 +176,9 @@ Options of build:
                    who compiles FILE.ll; without it, RYVEX_COMPILER, then what ryvex
                    compiler use keeps for llvm-ir or for all, then ryvex. llvm is the
                    clang of this machine (else its llc; RYVEX_CLANG and RYVEX_LLC name
-                   others), linked as RYVEX links the same module; it takes -O0 to -O2,
+                   others), linked as RYVEX links the same module (that of
+                   wasm32, which RYVEX does not import, by wasm-ld, or by the one
+                   RYVEX_WASM_LD names); it takes -O0 to -O2,
                    -o, --object, --target, -g (the debug information FILE.ll has),
                    --mingw, -shared, -pie, -fPIC..., and the other options, which only
                    RYVEX has, are refused. One is never replaced by the other: what

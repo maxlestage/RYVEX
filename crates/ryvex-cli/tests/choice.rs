@@ -667,6 +667,46 @@ fn llvm_ir_by_llvm_for_other_systems() {
     }
 }
 
+/// A module of WebAssembly, which only LLVM makes from its IR, is linked by
+/// wasm-ld as RYVEX writes its own: `main` and what is not hidden exported,
+/// the rest imported from `env`; one for a system is not linked alone.
+#[test]
+fn webassembly_by_llvm() {
+    let dir = TempDir::new("choice-wasm");
+    let body = "@t = internal constant [2 x i32] [i32 40, i32 2]\ndeclare i32 @twice(i32)\n\
+                define hidden i32 @main() {\n  %a = load volatile i32, ptr @t\n  %q = getelementptr i32, ptr @t, i32 1\n  \
+                %b = load volatile i32, ptr %q\n  %s = add i32 %a, %b\n  %r = call i32 @twice(i32 %s)\n  ret i32 %r\n}\n\
+                define i32 @seen() {\n  ret i32 7\n}\ndefine hidden i32 @kept() {\n  ret i32 8\n}\n";
+    write(&dir, "m.ll", &format!("target triple = \"wasm32-unknown-unknown\"\n{body}"));
+    write(&dir, "s.ll", &format!("target triple = \"wasm32-unknown-wasip1\"\n{body}"));
+    if !works("clang", &["--version"]) || !works("wasm-ld", &["--version"]) {
+        eprintln!("skipped: no clang, or no wasm-ld");
+        return;
+    }
+    let said = refused(&mut ryvex(&dir, &["ir", "build", "m.ll"]));
+    assert!(said.contains("ryvex ir build m.ll --compiler llvm"), "{said}");
+    let build = |args: &[&str]| ryvex(&dir, &[&["ir", "build", "--compiler", "llvm"], args].concat());
+    let said = refused(&mut build(&["s.ll"]));
+    assert!(said.contains("wasip1") && said.contains("--object"), "{said}");
+    let said = refused(build(&["m.ll"]).env("RYVEX_WASM_LD", "no-such-linker"));
+    assert!(said.contains("no-such-linker") && !dir.0.join("m.wasm").exists(), "{said}");
+    let said = done(&mut build(&["m.ll"])).err;
+    assert!(said.contains("linked by wasm-ld") && said.contains("by LLVM"), "{said}");
+    assert!(std::fs::read(dir.0.join("m.wasm")).unwrap().starts_with(b"\0asm\x01\0\0\0"));
+    write(
+        &dir,
+        "run.js",
+        "const m = new WebAssembly.Module(require('fs').readFileSync('m.wasm'));\n\
+         const { exports: e } = new WebAssembly.Instance(m, { env: { twice: x => 2 * x } });\n\
+         console.log(e.main(), e.seen(), typeof e.kept, e.memory instanceof WebAssembly.Memory);\n",
+    );
+    if !works("node", &["--version"]) {
+        eprintln!("skipped: no node");
+        return;
+    }
+    assert_eq!(done(at(&dir, "node").arg("run.js")).out, "84 7 undefined true\n");
+}
+
 /// The message of a clang too old for the file is shown, with its version.
 #[test]
 fn an_older_llvm_says_what_it_does_not_read() {
