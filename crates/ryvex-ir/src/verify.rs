@@ -228,6 +228,12 @@ impl Checker<'_> {
         if f.noalias.windows(2).any(|w| w[1] <= w[0]) {
             return self.err("noalias parameters that are not in order");
         }
+        if let Some(k) = f.nonnull.iter().find(|&&k| f.params.get(k as usize) != Some(&Type::Ptr)) {
+            return self.err(format!("nonnull on parameter {k}, which is not a ptr"));
+        }
+        if f.nonnull.windows(2).any(|w| w[1] <= w[0]) {
+            return self.err("nonnull parameters that are not in order");
+        }
         if f.code_align != 0 && !f.code_align.is_power_of_two() {
             return self.err(format!("the alignment of a function is a power of two, not {}", f.code_align));
         }
@@ -487,8 +493,10 @@ impl Checker<'_> {
                 want(!t.is_vector(), "an operation of scalars on vectors")?;
                 want(op.is_float() == t.is_float(), "integer operation on floats, or the reverse")?;
                 want(
-                    wrap.is_none() || (Wrap::allowed(*op) && t.is_int() && t != Type::Ptr),
-                    &format!("{op}{wrap}: nuw and nsw are of add, sub, mul and shl of integers, not pointers"),
+                    wrap.is_none()
+                        || (Wrap::allowed(*op) && t.is_int() && t != Type::Ptr)
+                        || (*op == BinOp::Add && t == Type::Ptr && !wrap.nsw()),
+                    &format!("{op}{wrap}: nuw and nsw are of add, sub, mul and shl of integers, add nuw of pointers"),
                 )
             }
             Inst::Unary(op, a) => {

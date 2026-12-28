@@ -60,7 +60,7 @@ impl<'tcx> PlaceRef<'tcx> {
                 let sum = fx.bin(BinOp::Add, unaligned, mask);
                 let inv = fx.bx().unary(ryvex_ir::UnOp::Not, mask);
                 let aligned = fx.bin(BinOp::And, sum, inv);
-                fx.ptr_add(self.ptr, aligned)
+                fx.ptr_further(self.ptr, aligned)
             }
             _ => fx.ptr_off(self.ptr, offset as i64),
         };
@@ -161,7 +161,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         } else {
             let s = self.iconst(Type::I64, size as i64);
             let off = self.bin(BinOp::Mul, idx, s);
-            self.ptr_add(cur.ptr, off)
+            self.ptr_further(cur.ptr, off)
         };
         PlaceRef { ptr, meta: None, layout, align }
     }

@@ -1782,18 +1782,26 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     /// `p + k`, remembering it as such.
     pub fn ptr_add_k(&mut self, p: Value, k: i64) -> Value {
+        self.ptr_add_k_wrap(p, k, Wrap::NONE)
+    }
+
+    fn ptr_add_k_wrap(&mut self, p: Value, k: i64, wrap: Wrap) -> Value {
         if k == 0 {
             return p;
         }
         let (base, off) = self.ptr_parts(p);
         let kv = self.iconst(Type::Ptr, k as u64);
-        let r = self.bin(BinOp::Add, p, kv);
+        let r = self.push(Inst::Bin(BinOp::Add, p, kv, wrap), Some(Type::Ptr));
         self.offs.insert(r, (base, off.wrapping_add(k)));
         r
     }
 
     /// `p + x` for an integer `x` of any type (sign-extended).
     pub fn ptr_add(&mut self, p: Value, x: Value) -> Value {
+        self.ptr_add_wrap(p, x, Wrap::NONE)
+    }
+
+    fn ptr_add_wrap(&mut self, p: Value, x: Value, wrap: Wrap) -> Value {
         let x = self.sresize(x, Type::I64);
         let x = self.cast(CastOp::Bitcast, x, Type::Ptr);
         // `(q + k) + x` as `(q + x) + k`: `k` goes into the address of a load
@@ -1804,7 +1812,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             let q = self.bin(BinOp::Add, base, x);
             return self.ptr_add_k(q, off);
         }
-        self.bin(BinOp::Add, p, x)
+        self.push(Inst::Bin(BinOp::Add, p, x, wrap), Some(Type::Ptr))
     }
 
     /// A pointer as a base and a constant offset.
@@ -2177,12 +2185,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let n = pass.pieces().len();
                 let places = &sig.placed.order[k..k + n];
                 if let [i] = places[..]
-                    && p.attrs.noalias
                     && p.attrs.byval.is_none()
                     && !p.attrs.swifterror
                     && sig.placed.types[i] == Type::Ptr
                 {
-                    self.f.noalias.push(i as u32);
+                    self.f.noalias.extend(p.attrs.noalias.then_some(i as u32));
+                    self.f.nonnull.extend(p.attrs.nonnull.then_some(i as u32));
                 }
                 let mine: Vec<Value> = places.iter().map(|&i| params[i]).collect();
                 k += n;
@@ -2205,6 +2213,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
         }
         self.f.noalias.sort_unstable();
+        self.f.nonnull.sort_unstable();
         if sig.swift == Some(false) {
             self.swift_error = Some(Err(params[params.len() - 1]));
         }
@@ -3606,11 +3615,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
             }
         }
+        // `nuw`: each address on the way is further in the same object.
+        let wrap = if wrap.nuw() && off >= 0 { Wrap::NUW } else { Wrap::NONE };
         let q = match dynamic {
-            Some(d) => self.ptr_add(p, d),
+            Some(d) => self.ptr_add_wrap(p, d, if narrow { wrap } else { Wrap::NONE }),
             None => p,
         };
-        Ok(self.ptr_add_k(q, off))
+        Ok(self.ptr_add_k_wrap(q, off, wrap))
     }
 
     // --- Arithmetic --------------------------------------------------------------------
@@ -4110,6 +4121,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         swifterror: d.swifterror || a.attrs.swifterror,
                         swiftcc: false,
                         noalias: false,
+                        nonnull: false,
                         align: a.attrs.align.max(d.align),
                         unsupported: d.unsupported.clone().or(a.attrs.unsupported.clone()),
                     }

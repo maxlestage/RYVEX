@@ -87,7 +87,7 @@ fn where_it_runs(inst: &Inst) -> bool {
 }
 
 /// The blocks of the loops inside `l`, by index.
-fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
+pub(crate) fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
     let mut inner = vec![false; f.blocks.len()];
     for m in all.iter().filter(|m| m.header != l.header && l.contains(m.header)) {
         for &b in &m.blocks {
@@ -112,7 +112,15 @@ pub(crate) fn may_stop(f: &Function, inst: &Inst) -> bool {
 /// program: its block dominates every block that goes back to the header or
 /// out of the loop, and the blocks that may run before it on that turn hold
 /// no inner loop and nothing that may stop the program.
-fn runs_first(f: &Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], b: Block, at: usize) -> bool {
+pub(crate) fn runs_first(
+    f: &Function,
+    cfg: &Cfg,
+    dom: &DomTree,
+    l: &Loop,
+    inner: &[bool],
+    b: Block,
+    at: usize,
+) -> bool {
     for &x in &l.blocks {
         let leaves = cfg.succs[x.index()].iter().any(|&s| s == l.header || !l.contains(s));
         if leaves && !dom.dominates(b, x) {
@@ -230,9 +238,15 @@ pub(crate) fn preheader(f: &mut Function, cfg: &Cfg, l: &Loop) -> Block {
     {
         return p;
     }
+    split(f, h, &outside)
+}
+
+/// A new block that only jumps to `h`, by which the blocks `outside` go to
+/// it, with the phis that join what they bring.
+pub(crate) fn split(f: &mut Function, h: Block, outside: &[Block]) -> Block {
     let pre = f.add_block();
     f.block_mut(pre).term = Term::Jump(h);
-    for &p in &outside {
+    for &p in outside {
         f.block_mut(p).term.map_successors(|s| {
             if *s == h {
                 *s = pre
@@ -244,7 +258,7 @@ pub(crate) fn preheader(f: &mut Function, cfg: &Cfg, l: &Loop) -> Block {
         let (from_outside, inside): (Vec<_>, Vec<_>) = incoming.into_iter().partition(|(p, _)| outside.contains(p));
         let first = from_outside.first().map(|e| e.1);
         let value = if from_outside.iter().all(|e| Some(e.1) == first) {
-            first.expect("a header has a predecessor outside its loop")
+            first.expect("a block that goes there")
         } else {
             let ty = f.value_type(phi);
             let v = f.add_inst(Inst::Phi(from_outside), Some(ty));

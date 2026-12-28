@@ -2,7 +2,8 @@
 //!
 //! Repeated until nothing changes:
 //! - branches on constants, `br c, X, X`, and switches on constants or whose
-//!   cases all go to the default become jumps;
+//!   cases all go to the default become jumps, and a switch on one of two
+//!   constants a branch;
 //! - unreachable blocks are removed and the others renumbered (the entry stays
 //!   `b0`), and phi entries for edges that no longer exist are dropped;
 //! - phis with a single incoming value, or the same value from everywhere, are
@@ -12,6 +13,7 @@
 //! - an empty block that only jumps elsewhere is skipped, when the phis of its
 //!   target allow it.
 
+use crate::fold::not_null;
 use crate::util::{
     Replacements, drop_phi_entries_if_no_edge, int_const, only_debug, phi_count, phis, remove_marked, rename_phi_pred,
     unique_succs,
@@ -69,10 +71,21 @@ fn fold_terminators(f: &mut Function) -> bool {
     for b in f.block_ids() {
         let new = match &f.block(b).term {
             Term::Br(_, t, e) if t == e => Some(Term::Jump(*t)),
-            Term::Br(c, t, e) => int_const(f, *c).map(|x| Term::Jump(if x != 0 { *t } else { *e })),
+            Term::Br(c, t, e) => match int_const(f, *c) {
+                Some(x) => Some(Term::Jump(if x != 0 { *t } else { *e })),
+                None => not_null(f, *c, 8).then_some(Term::Jump(*t)),
+            },
             Term::Switch(x, cases, default) => match int_const(f, *x) {
                 Some(k) => Some(Term::Jump(cases.iter().find(|c| c.0 == k).map_or(*default, |c| c.1))),
                 None if cases.iter().all(|c| c.1 == *default) => Some(Term::Jump(*default)),
+                // One of two numbers: the discriminant of an `Option` that
+                // Rust makes of whether a pointer is null.
+                None if let Inst::Select(c, a, b) = *f.inst(*x)
+                    && let (Some(j), Some(k)) = (int_const(f, a), int_const(f, b)) =>
+                {
+                    let to = |k: u64| cases.iter().find(|c| c.0 == k).map_or(*default, |c| c.1);
+                    Some(Term::Br(c, to(j), to(k)))
+                }
                 None => None,
             },
             _ => None,

@@ -19,7 +19,7 @@
 //! - on the others, no turn left in the lanes of the vectors before: the
 //!   loop would run the turn of the first lane, and read its element. This
 //!   asks that a turn makes all its loads before the first of its tests that
-//!   may leave it, that of the number of turns aside: this one passes for
+//!   may leave it, those of the number of turns aside: these pass for
 //!   all the turns of the vectors.
 //!
 //! Two arrays are read so when the two addresses are as far from a multiple
@@ -47,11 +47,11 @@ pub(super) struct Search {
 }
 
 impl Search {
-    /// The search a loop makes, whose way out number `counts` counts the
-    /// turns.
-    pub(super) fn of(s: &Shape, deps: &Deps, counts: usize) -> Result<Search, &'static str> {
+    /// The search a loop makes, of whose ways out `counts` says which count
+    /// the turns.
+    pub(super) fn of(s: &Shape, deps: &Deps, counts: &[bool]) -> Result<Search, &'static str> {
         // Whether a turn may leave before it makes a load.
-        let late = |v: Value| s.late.get(&v).is_some_and(|&n| (0..n).any(|i| i != counts));
+        let late = |v: Value| s.late.get(&v).is_some_and(|&n| counts[..n].contains(&false));
         // An element that the turn has read already may be read again.
         let again = |a: &Access| {
             let same = |b: &Access| b.bytes == a.bytes && a.first.minus(&b.first) == Some(0);
@@ -66,8 +66,11 @@ impl Search {
             return Err("a search in elements of 8 bytes");
         }
         let mut arrays = vec![first];
+        if deps.accesses.iter().any(|a| a.store) {
+            return Err("a search that writes");
+        }
         for a in &deps.accesses {
-            if a.store || a.bytes != bytes || a.grows() != bytes as i64 {
+            if a.bytes != bytes || a.grows() != bytes as i64 {
                 return Err("a search that does not go from an element to the next");
             }
             let mut known = false;
@@ -87,7 +90,7 @@ impl Search {
             return Err("a search in too many arrays");
         }
         let arrays = arrays.iter().map(|a| a.inst).collect();
-        let leaves = s.exits.iter().enumerate().filter(|e| e.0 != counts).map(|(_, e)| (e.cond, !e.stay_true));
+        let leaves = s.exits.iter().enumerate().filter(|e| !counts[e.0]).map(|(_, e)| (e.cond, !e.stay_true));
         let leaves = leaves.collect();
         Ok(Search { leaves, arrays, bytes })
     }

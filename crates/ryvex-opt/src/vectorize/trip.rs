@@ -131,7 +131,18 @@ impl Trip {
                 read.push(bare(x));
             }
         }
+        // A bound that is the number of elements between two addresses: the
+        // test is of these (`start == end`, for the slices of Rust).
+        let ends = |b: Value| match *f.inst(bare(b)) {
+            Inst::Bin(BinOp::LShr | BinOp::AShr | BinOp::SDiv | BinOp::UDiv, d, _, _) => match *f.inst(bare(d)) {
+                Inst::Bin(BinOp::Sub, e, s, _) => Some((bare(e), bare(s))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ends = self.bound.filter(|&b| !s.has(b)).and_then(ends);
         let reads = |c: Value| match *f.inst(c) {
+            Inst::Icmp(_, a, b) if ends.is_some_and(|(e, s)| [(e, s), (s, e)].contains(&(bare(a), bare(b)))) => true,
             Inst::Icmp(_, a, b) => {
                 let (x, y) = (read.contains(&bare(a)), read.contains(&bare(b)));
                 x && (y || const_bits(f, b).is_some()) || y && const_bits(f, a).is_some()
@@ -171,6 +182,12 @@ impl Trip {
         let ordered = self.pred != ICond::Ne && !self.guarded;
         let steps = self.step.unsigned_abs() > 1;
         3 + 2 * ordered as u64 + 4 * (self.ty.bits() == 64 || self.ty == Type::Ptr) as u64 + 3 * steps as u64
+    }
+
+    /// The same for a way out that is not the first tested
+    /// ([`super::emit`]).
+    pub(super) fn cost_too(&self) -> u64 {
+        5 + 2 * (self.pred != ICond::Ne) as u64
     }
 
     /// The number of turns, when it is a constant.

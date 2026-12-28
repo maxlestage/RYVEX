@@ -1046,6 +1046,8 @@ impl Widen<'_, '_> {
             vector += each * n + more;
             scalar += one;
         }
+        // Those that count the turns are tested before the vector loop only.
+        scalar += self.st.s.exits.len() as u32 - 1 - self.search.map_or(0, |s| s.leaves.len()) as u32;
         for (s, &(c, _)) in self.search.iter().flat_map(|s| s.leaves.iter().map(move |l| (s, l))) {
             vector += 1 + read(c, 8 * s.bytes, true);
             scalar += 1;

@@ -51,9 +51,9 @@ pub(super) struct Users {
     /// In the loop, an instruction that reads it twice twice; the phis of
     /// the header for what comes from the latch.
     inside: HashMap<Value, Vec<Value>>,
-    /// The condition of the way out. (Those of the branches inside are read
-    /// by the choices they make.)
-    latch: Value,
+    /// The conditions of the ways out. (Those of the branches inside are
+    /// read by the choices they make.)
+    exits: Vec<Value>,
 }
 
 impl Users {
@@ -73,7 +73,7 @@ impl Users {
         for &p in &s.phis {
             inside.entry(s.incoming(f, p).1).or_default().push(p);
         }
-        Users { inside, latch: s.exits[0].cond }
+        Users { inside, exits: s.exits.iter().map(|e| e.cond).collect() }
     }
 
     fn of(&self, v: Value) -> &[Value] {
@@ -81,15 +81,16 @@ impl Users {
     }
 
     /// The values of the loop read outside it, the marks for a debugger
-    /// left out.
-    pub(super) fn outside(&self, f: &Function, s: &Shape) -> Vec<Value> {
+    /// left out, but in the blocks `aside`.
+    pub(super) fn outside(&self, f: &Function, s: &Shape, aside: &[bool]) -> Vec<Value> {
         let mut out = vec![];
         let mut see = |x: Value| {
             if s.has(x) && !out.contains(&x) {
                 out.push(x);
             }
         };
-        for b in f.block_ids().filter(|&b| !s.blocks.contains(&b)) {
+        let read = |b: &ryvex_ir::Block| !s.blocks.contains(b) && !aside.get(b.index()).is_some_and(|&a| a);
+        for b in f.block_ids().filter(read) {
             for &v in &f.block(b).insts {
                 f.inst(v).for_each_arg(&mut see);
             }
@@ -125,7 +126,7 @@ impl Reduction {
         while at != next {
             let &[u] = users.of(at) else { return Err(ERR) };
             // A store has no value.
-            if users.latch == at || s.phis.contains(&u) || f.ty(u).is_none_or(|x| x.bits() < t.bits()) {
+            if users.exits.contains(&at) || s.phis.contains(&u) || f.ty(u).is_none_or(|x| x.bits() < t.bits()) {
                 return Err(ERR);
             }
             let k = match *f.inst(u) {
@@ -144,7 +145,7 @@ impl Reduction {
             kind = kind.or(k);
             at = u;
         }
-        if users.of(next) != [p] || users.latch == next {
+        if users.of(next) != [p] || users.exits.contains(&next) {
             return Err(ERR);
         }
         kind.map(|kind| Reduction { kind, given: None }).ok_or(ERR)
@@ -211,8 +212,8 @@ fn best(f: &Function, s: &Shape, users: &Users, p: Value, next: Value) -> Option
     made.extend(users.of(p).iter().copied().filter(|&v| v != next));
     if made.iter().any(|&v| v != next && !users.of(v).iter().all(|&u| own(u)))
         || users.of(next) != [p]
-        || made.contains(&users.latch)
-        || users.latch == next
+        || made.iter().any(|v| users.exits.contains(v))
+        || users.exits.contains(&next)
     {
         return None;
     }

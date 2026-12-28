@@ -847,6 +847,10 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     for &k in &f.noalias {
         w.uint(k as u64);
     }
+    w.uint(f.nonnull.len() as u64);
+    for &k in &f.nonnull {
+        w.uint(k as u64);
+    }
     w.bool(f.quad_ret);
     write_conv(w, f.conv);
     w.opt_str(f.personality.as_deref());
@@ -1005,6 +1009,10 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     let n = r.uint()?;
     for _ in 0..n {
         f.noalias.push(u32::try_from(r.uint()?).map_err(|_| bad())?);
+    }
+    let n = r.uint()?;
+    for _ in 0..n {
+        f.nonnull.push(u32::try_from(r.uint()?).map_err(|_| bad())?);
     }
     f.quad_ret = r.bool()?;
     f.conv = read_conv(r)?;

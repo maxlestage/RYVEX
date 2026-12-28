@@ -517,7 +517,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let idx = self.int_resize(y, Type::I64, b.layout.ty.is_signed());
                 let s = self.iconst(Type::I64, size as i64);
                 let off = self.bin(BinOp::Mul, idx, s);
-                self.ptr_add(x, off)
+                // `offset(isize)` may go back.
+                if b.layout.ty.is_signed() { self.ptr_add(x, off) } else { self.ptr_further(x, off) }
             }
             MirBin::AddWithOverflow | MirBin::SubWithOverflow | MirBin::MulWithOverflow => {
                 let (r, of) = self.overflowing(op, x, y, signed);

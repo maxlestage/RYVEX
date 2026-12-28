@@ -4929,3 +4929,282 @@ b3:
     assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(BinOp::Mul, ..))), [2, 3], "{m}");
     assert_eq!(blocks_of(f, |i| matches!(i, Inst::Bin(BinOp::Xor, ..))), [0], "{m}");
 }
+
+/// The discriminant of an `Option` that is made of whether a pointer is
+/// null: the switch on one of two numbers is a branch.
+#[test]
+fn a_switch_on_one_of_two_numbers_is_a_branch() {
+    let text = "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 3
+  v2:i8 = icmp ult v0, v1
+  v3:i64 = iconst 0
+  v4:i64 = iconst 1
+  v5:i64 = select v2, v3, v4
+  switch v5, [0: b1, 1: b2], b3
+b1:
+  v6:i64 = iconst 11
+  ret v6
+b2:
+  ret v0
+b3:
+  v7:i64 = iconst 13
+  ret v7
+}
+";
+    let (m, ..) = ran_as_before(text, &[simplify_cfg::run], &[0, 2, 3, 4, !0]);
+    let f = &m.functions[0];
+    assert_eq!((branches(f), f.blocks.len()), (1, 3), "{m}");
+    // One of the numbers goes to the others.
+    let other = text.replace("iconst 1\n", "iconst 7\n");
+    ran_as_before(&other, &[simplify_cfg::run], &[0, 2, 3, 4, !0]);
+}
+
+/// `x == 5 ? x : y` is `x == 5 ? 5 : y`, and `x != 5 ? y : x` too.
+#[test]
+fn what_is_equal_to_a_constant_is_the_constant() {
+    for (cond, select) in [("eq", "v0, v2"), ("ne", "v2, v0")] {
+        let text = format!(
+            "export fn @f(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 5
+  v2:i64 = iconst 9
+  v3:i8 = icmp {cond} v0, v1
+  v4:i64 = select v3, {select}
+  ret v4
+}}
+"
+        );
+        let (m, ..) = ran_as_before(&text, &[fold::run, dce::run], &[0, 5, 9]);
+        let read = |i: &Inst| matches!(i, Inst::Select(_, a, b) if *a == Value(0) || *b == Value(0));
+        assert_eq!(count(&m.functions[0], read), 0, "{m}");
+    }
+}
+
+/// The addresses that are not null: a parameter that says so, a slot, and
+/// what is further in the same object, at each turn of a loop.
+#[test]
+fn tests_of_null_that_cannot_be() {
+    let text = "export fn @f(nonnull ptr, i64, ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = param 2
+  v3:ptr = iconst 8
+  v4:ptr = iconst 0
+  v5:ptr = bitcast v1
+  v6:ptr = add nuw v0, v5
+  jump b1
+b1:
+  v7:ptr = phi [b0: v0], [b2: v8]
+  v9:i8 = icmp eq v7, v4
+  br v9, b3, b2
+b2:
+  v8:ptr = add nuw v7, v3
+  v10:i8 = icmp eq v8, v6
+  br v10, b3, b1
+b3:
+  v11:i64 = bitcast v7
+  ret v11
+}
+";
+    // The branches left, but that of the end of the loop.
+    let nulls = |text: &str| {
+        let m = apply(text, fold::run);
+        branches(&apply(&m.to_string(), simplify_cfg::run).functions[0]) - 1
+    };
+    assert_eq!(nulls(text), 0);
+    // Nothing says it.
+    assert_eq!(nulls(&text.replace("nonnull ", "")), 1);
+    assert_eq!(nulls(&text.replace("v8:ptr = add nuw", "v8:ptr = add")), 1);
+    assert_eq!(nulls(&text.replace("[b0: v0]", "[b0: v2]")), 1);
+    // A branch on the pointer itself.
+    let direct = text.replace("br v9, b3, b2", "br v7, b2, b3");
+    let m = apply(&direct, simplify_cfg::run);
+    assert_eq!(branches(&m.functions[0]), 1, "{m}");
+}
+
+// --- promote ---
+
+/// `*p += v[i]` for the numbers of `v`, with `extra` in the loop, and what
+/// the loop reads after.
+fn accumulate(params: &str, extra: &str) -> String {
+    format!(
+        "fn @g({params}) {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:ptr = param 2
+  v3:ptr = iconst 8
+  jump b1
+b1:
+  v4:ptr = phi [b0: v1], [b2: v5]
+  v6:i64 = load v4
+  v7:i64 = load v0
+  v8:i64 = add v7, v6
+{extra}
+  store v8, v0
+  jump b2
+b2:
+  v5:ptr = add v4, v3
+  v9:i8 = icmp ne v5, v2
+  br v9, b1, b3
+b3:
+  ret
+}}
+fn @h(ptr) {{
+b0:
+  ret
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 24, 8
+  v1:i64 = iconst 5
+  store v1, v0
+  store v1, v0+8
+  store v1, v0+16
+  v2:ptr = iconst 8
+  v3:ptr = add v0, v2
+  v4:ptr = add v3, v2
+  v5:ptr = add v4, v2
+  call @g(v0, v3, v5)
+  call @g(v0, v0, v5)
+  v6:i64 = load v0
+  ret v6
+}}
+"
+    )
+}
+
+/// The loads and the stores of the loop of `@g`.
+fn accesses_of_loop(m: &Module) -> (usize, usize) {
+    let f = m.function("g").unwrap();
+    let cfg = analysis::Cfg::new(f);
+    let dom = analysis::DomTree::new(&cfg);
+    let l = analysis::loops(&cfg, &dom);
+    let of = |pred: fn(&Inst) -> bool| {
+        l[0].blocks.iter().flat_map(|&b| &f.block(b).insts).filter(|&&v| pred(f.inst(v))).count()
+    };
+    (of(|i| matches!(i, Inst::Load(..))), of(|i| matches!(i, Inst::Store(..))))
+}
+
+#[test]
+fn what_a_loop_writes_at_each_turn_stays_in_a_register() {
+    let alone = "noalias ptr, ptr, ptr";
+    // The second call gives the same address twice: only without `noalias`.
+    let main = |text: String| text.replace("  call @g(v0, v0, v5)\n", "");
+    let m = apply(&main(accumulate(alone, "")), promote::run);
+    assert_eq!(accesses_of_loop(&m), (1, 0), "{m}");
+    // The way out writes it.
+    let stores = |f: &Function| count(f, |i| matches!(i, Inst::Store(..)));
+    assert_eq!(stores(m.function("g").unwrap()), 1, "{m}");
+    assert!(!promote::run(&mut m.function("g").unwrap().clone()), "{m}");
+    // The numbers read may be those written.
+    let m = apply(&accumulate("ptr, ptr, ptr", ""), promote::run);
+    assert_eq!(accesses_of_loop(&m), (2, 1), "{m}");
+    // Something reads the memory during the loop, or may stop the program
+    // there.
+    for extra in ["  call @h(v0)", "  call @h(v1)", "  v10:i64 = sdiv v8, v6"] {
+        let m = apply(&main(accumulate(alone, extra)), promote::run);
+        assert_eq!(accesses_of_loop(&m), (2, 1), "{extra}\n{m}");
+    }
+    // Two accesses that meet, of other bytes.
+    let m = apply(&main(accumulate(alone, "  v10:i32 = load v0+4")), promote::run);
+    assert_eq!(accesses_of_loop(&m), (3, 1), "{m}");
+}
+
+/// A loop that may leave without having written writes nothing after either,
+/// and one that may not read at first is not made to.
+#[test]
+fn a_loop_that_may_not_write_keeps_its_stores() {
+    let text = "fn @g(ptr, i64) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 1
+  v3:i64 = iconst 0
+  jump b1
+b1:
+  v4:i64 = phi [b0: v3], [b2: v5]
+  v5:i64 = add v4, v2
+  v6:i8 = icmp slt v4, v1
+  br v6, b2, b3
+b2:
+  store v4, v0
+  jump b1
+b3:
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 77
+  store v1, v0
+  v2:i64 = iconst 0
+  call @g(v0, v2)
+  v3:i64 = load v0
+  v4:ptr = iconst 0
+  call @g(v4, v2)
+  ret v3
+}
+";
+    let m = apply(text, promote::run);
+    assert_eq!(accesses_of_loop(&m), (0, 1), "{m}");
+    // Two ways out after the store: each has its own, and the block that the
+    // first shares with another way is given one before it.
+    let text = "fn @g(ptr, i64) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 1
+  v3:i64 = iconst 40
+  br v1, b1, b4
+b1:
+  v4:i64 = phi [b0: v1], [b2: v5]
+  store v4, v0
+  v5:i64 = add v4, v2
+  v6:i8 = icmp eq v5, v3
+  br v6, b4, b2
+b2:
+  v7:i64 = iconst 7
+  v8:i64 = urem v5, v7
+  br v8, b1, b3
+b3:
+  ret
+b4:
+  v9:i64 = phi [b0: v2], [b1: v5]
+  store v9, v0+8
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 77
+  store v1, v0
+  store v1, v0+8
+  call @g(v0, v1)
+  v2:i64 = load v0
+  v3:i64 = load v0+8
+  v4:i64 = shl v2, v5
+  v6:i64 = add v4, v3
+  v7:i64 = iconst 0
+  call @g(v0, v7)
+  v8:i64 = load v0
+  v9:i64 = load v0+8
+  v10:i64 = iconst 36
+  call @g(v0, v10)
+  v11:i64 = load v0
+  v12:i64 = load v0+8
+  v13:i64 = add v6, v8
+  v14:i64 = mul v13, v9
+  v15:i64 = add v14, v11
+  v16:i64 = add v15, v12
+  ret v16
+}
+";
+    let text = text.replace("  v4:i64 = shl v2, v5\n", "  v5:i64 = iconst 3\n  v4:i64 = shl v2, v5\n");
+    let m = apply(&text, promote::run);
+    assert_eq!(accesses_of_loop(&m), (0, 0), "{m}");
+}

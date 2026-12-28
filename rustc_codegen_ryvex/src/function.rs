@@ -13,7 +13,7 @@ use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt};
 use rustc_target::callconv::FnAbi;
 use ryvex_codegen::Arch;
-use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value, Wrap};
 
 use crate::abi::{ArgPass, Signature, Slot, scratch_size, slots};
 use crate::context::ModuleCx;
@@ -69,6 +69,7 @@ pub fn lower_instance<'tcx>(
     func.extra_rets = sig.extra_rets.clone();
     func.sret = sig.sret;
     func.noalias = sig.noalias.clone();
+    func.nonnull = sig.nonnull.clone();
     func.conv = sig.conv;
     func.linkage = linkage;
     let cx_unwinds = cx.unwinds;
@@ -228,7 +229,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
         let p = self.bitcast(p, Type::Ptr);
         let o = self.iconst(Type::Ptr, off);
-        self.bin(BinOp::Add, p, o)
+        self.bx().bin_wrap(BinOp::Add, p, o, if off > 0 { Wrap::NUW } else { Wrap::NONE })
     }
 
     /// `p + off` for an offset in an `i64` value.
@@ -236,6 +237,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let p = self.bitcast(p, Type::Ptr);
         let o = self.int_resize(off, Type::Ptr, false);
         self.bin(BinOp::Add, p, o)
+    }
+
+    /// The same, further in the object that `p` points in.
+    pub fn ptr_further(&mut self, p: Value, off: Value) -> Value {
+        let p = self.bitcast(p, Type::Ptr);
+        let o = self.int_resize(off, Type::Ptr, false);
+        self.bx().bin_wrap(BinOp::Add, p, o, Wrap::NUW)
     }
 
     /// Memory in the frame, for the whole run of the function.

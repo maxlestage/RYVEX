@@ -322,6 +322,14 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             if let Some(n) = zeros_or_width(f, c, a, b) {
                 return Some(Simple::Value(n));
             }
+            // `x == K ? x : y`: K is known, x is not.
+            if let Inst::Icmp(e @ (ICond::Eq | ICond::Ne), x, k) = *f.inst(c)
+                && int_const(f, k).is_some()
+                && int_const(f, x).is_none()
+                && x == if e == ICond::Eq { a } else { b }
+            {
+                return Some(Simple::Inst(if e == ICond::Eq { Inst::Select(c, k, b) } else { Inst::Select(c, a, k) }));
+            }
             // A choice by an extension is one by what it extends.
             match *f.inst(c) {
                 Inst::Cast(CastOp::Zext | CastOp::Sext, x) => Some(Simple::Inst(Inst::Select(x, a, b))),
@@ -606,10 +614,44 @@ fn never_zero(f: &Function, v: Value, depth: u32) -> Option<Value> {
     }
 }
 
+/// Whether an address is known not to be null: that of a slot, a parameter
+/// `nonnull`, and what is further than one in the same object (`add nuw`),
+/// at each turn of a loop too. `depth`: how many instructions to look
+/// through.
+pub(crate) fn not_null(f: &Function, v: Value, depth: u32) -> bool {
+    fn of(f: &Function, v: Value, depth: u32, phis: &mut Vec<Value>) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match *f.inst(v) {
+            Inst::Slot { .. } => true,
+            Inst::Param(k) => f.nonnull.contains(&k),
+            Inst::Copy(x) => of(f, x, depth - 1, phis),
+            Inst::Cast(CastOp::Bitcast, x) if f.ty(x).is_some_and(|t| t.is_int()) => of(f, x, depth - 1, phis),
+            Inst::Bin(BinOp::Add, a, b, w) if w.nuw() && f.ty(v) == Some(Type::Ptr) => {
+                of(f, a, depth - 1, phis) || of(f, b, depth - 1, phis)
+            }
+            Inst::Select(_, a, b) => of(f, a, depth - 1, phis) && of(f, b, depth - 1, phis),
+            // What it is on the way back is what it was, or further.
+            Inst::Phi(ref incoming) => {
+                phis.contains(&v) || {
+                    phis.push(v);
+                    incoming.iter().all(|&(_, x)| of(f, x, depth - 1, phis))
+                }
+            }
+            _ => false,
+        }
+    }
+    of(f, v, depth, &mut vec![])
+}
+
 /// A comparison of an integer with a constant that the bits the integer may
 /// have decide ([`possible_bits`]): it is at most the number they make all
 /// together, and no number that has another one.
 fn icmp_bits(f: &Function, c: ICond, a: Value, k: u64) -> Option<bool> {
+    if k == 0 && matches!(c, ICond::Eq | ICond::Ne) && not_null(f, a, 8) {
+        return Some(c == ICond::Ne);
+    }
     let ty = f.ty(a).filter(|&t| t.is_int() && t != Type::Ptr)?;
     if k == 0 && matches!(c, ICond::Eq | ICond::Ne) && never_zero(f, a, 4).is_some() {
         return Some(c == ICond::Ne);

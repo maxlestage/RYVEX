@@ -157,6 +157,7 @@ pub struct ParamAttrs {
     /// `noalias`: the callee reaches the memory at the address by no other
     /// one.
     pub noalias: bool,
+    pub nonnull: bool,
     /// `align N` of a pointer: what the callee is told of its address (0:
     /// nothing; `llvm.memcpy` reads that as 1).
     pub align: u64,

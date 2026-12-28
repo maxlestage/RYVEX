@@ -106,6 +106,7 @@ pub mod memops;
 pub mod narrow;
 pub mod parallel;
 pub mod pipeline;
+pub mod promote;
 pub mod rotate;
 pub mod sccp;
 pub mod simplify_cfg;
@@ -152,6 +153,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("memops", memops::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
+    ("promote", promote::run),
     ("bounds", bounds::run),
     ("unroll", unroll::run),
     ("rotate", rotate::run),
@@ -185,6 +187,7 @@ const O2_PASSES: &[Pass] = &[
     ("fold", fold::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
+    ("promote", promote::run),
     ("bounds", bounds::run),
     ("fold", fold::run),
     ("narrow", narrow::run),
@@ -275,6 +278,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
         "gvn" => narrow!(gvn::run_ilp32),
         "licm" => narrow!(licm::run),
+        "promote" => narrow!(promote::run),
         "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),

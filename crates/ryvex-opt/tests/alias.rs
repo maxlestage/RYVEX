@@ -662,7 +662,11 @@ b0:
     assert_eq!(left(alone, "  call @given(v0)", "v7"), 2);
     assert_eq!(left(alone, "  store v0, v2\n  call @other()", "v7"), 2);
     // By an address made from it.
-    assert_eq!(left(alone, "  v11:ptr = iconst 8\n  v5:ptr = add v0, v11\n  v9:ptr = sub v5, v11\n  store v3, v9", "v7"), 1, "one root");
+    assert_eq!(
+        left(alone, "  v11:ptr = iconst 8\n  v5:ptr = add v0, v11\n  v9:ptr = sub v5, v11\n  store v3, v9", "v7"),
+        1,
+        "one root"
+    );
     assert_eq!(
         left(alone, "  v10:i8 = icmp eq v0, v1\n  v5:ptr = select v10, v1, v0\n  store v3, v5", "v7"),
         2,

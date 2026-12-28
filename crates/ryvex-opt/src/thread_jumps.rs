@@ -193,6 +193,7 @@ impl Way<'_> {
             Inst::Bin(BinOp::Or, x, y, _) => bits(x)? | bits(y)?,
             Inst::Bin(BinOp::Xor, x, y, _) => bits(x)? ^ bits(y)?,
             Inst::Cast(CastOp::Zext | CastOp::Trunc, x) => bits(x)?,
+            Inst::Cast(CastOp::Bitcast, x) if f.ty(x).is_some_and(|t| t.is_int()) => bits(x)?,
             _ => return None,
         };
         Some(Known::Bits(known & ty.mask()))

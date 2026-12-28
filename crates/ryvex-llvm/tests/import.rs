@@ -1606,13 +1606,14 @@ entry:
     let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
     let f = m.function("at").unwrap().to_string();
     // @grid[i][j]: `mul nsw` by 12, `shl nsw` by 2 and their `add nsw`;
-    // @grid[i][k] (`nuw`): `mul nuw`, `shl nuw`, `add nuw`; @recs[i].f[j]:
+    // @grid[i][k] (`nuw`): `mul nuw`, `shl nuw`, `add nuw`, that of the
+    // address too; @recs[i].f[j]:
     // `mul nsw` by 16 and `shl nsw`, their sum after the offset of the
     // field without a flag; @grid[j][i]: nothing.
     assert_eq!(f.matches("= mul nsw ").count() + f.matches("= shl nsw ").count(), 4, "{f}");
     assert_eq!(f.matches("= add nsw ").count(), 1, "{f}");
-    assert_eq!(f.matches(" nuw ").count(), 3, "{f}");
-    assert_eq!(f.matches(" nsw ").count() + f.matches(" nuw ").count(), 8, "{f}");
+    assert_eq!(f.matches(" nuw ").count(), 4, "{f}");
+    assert_eq!(f.matches(" nsw ").count() + f.matches(" nuw ").count(), 9, "{f}");
     // grid[1][2] = 7, then grid[1][2] (7) into recs[1].f[2], read back
     // beside grid[2][1] (0).
     assert_eq!(run(text).1, 7);

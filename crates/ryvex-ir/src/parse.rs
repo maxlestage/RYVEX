@@ -494,6 +494,8 @@ impl Parser {
         let mut quads = vec![];
         // `noalias` before a `ptr`: see `Function::noalias`.
         let mut noalias = vec![];
+        // `nonnull` before a `ptr`: see `Function::nonnull`.
+        let mut nonnull = vec![];
         if sret || !self.eat_punct(')') {
             loop {
                 if self.eat_word("quad") {
@@ -501,6 +503,9 @@ impl Parser {
                 }
                 if self.eat_word("noalias") {
                     noalias.push(params.len() as u32);
+                }
+                if self.eat_word("nonnull") {
+                    nonnull.push(params.len() as u32);
                 }
                 params.push(self.ty()?);
                 if self.eat_punct(')') {
@@ -577,6 +582,7 @@ impl Parser {
         f.sret = sret;
         f.quads = quads;
         f.noalias = noalias;
+        f.nonnull = nonnull;
         f.quad_ret = quad_ret;
         f.linkage = linkage;
         self.expect('{')?;

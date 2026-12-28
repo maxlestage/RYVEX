@@ -480,6 +480,32 @@ b0:
     assert!(verify::module(&bad).unwrap_err().message.contains("noalias on parameter 1"));
 }
 
+/// `nonnull ptr`, and `add nuw` of addresses.
+#[test]
+fn nonnull_parameters() {
+    let text = "export fn @f(i64, noalias nonnull ptr, nonnull ptr) -> ptr {
+b0:
+  v0:i64 = param 0
+  v1:ptr = param 1
+  v2:ptr = bitcast v0
+  v3:ptr = add nuw v1, v2
+  ret v3
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!((&m.functions[0].noalias[..], &m.functions[0].nonnull[..]), (&[1][..], &[1, 2][..]));
+    assert_eq!(m.to_string(), text);
+    assert_eq!(&binary::read(&binary::function(&m.functions[0])).unwrap(), &m.functions[0]);
+    let refused = |a: &str, b: &str| {
+        let m = parse::module(&text.replace(a, b)).unwrap();
+        verify::module(&m).unwrap_err().message
+    };
+    assert!(refused("(i64", "(nonnull i64").contains("nonnull on parameter 0"));
+    assert!(refused("add nuw", "add nsw").contains("add nuw of pointers"));
+    assert!(refused("add nuw", "sub nuw").contains("add nuw of pointers"));
+}
+
 /// `quad`: the two `f64` that follow are the halves of one value of 128 bits
 /// (a `long double` of AArch64 Linux), which the backend receives and
 /// returns whole in a vector register.
@@ -1443,7 +1469,7 @@ b0:
     }
     for bad in [
         "fn @g(f64) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f64 = fadd nsw v0, v0\n  ret v1\n}",
-        "fn @g(ptr) -> ptr {\nb0:\n  v0:ptr = param 0\n  v1:ptr = add nuw v0, v0\n  ret v1\n}",
+        "fn @g(ptr) -> ptr {\nb0:\n  v0:ptr = param 0\n  v1:ptr = add nsw v0, v0\n  ret v1\n}",
     ] {
         let f = parse::function(bad).unwrap();
         assert!(verify::function(&f).is_err(), "{bad}");

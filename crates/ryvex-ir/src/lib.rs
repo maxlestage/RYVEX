@@ -896,8 +896,8 @@ impl Wrap {
     }
 
     /// Whether the operation may carry flags: `add`, `sub`, `mul` and `shl`
-    /// of integers (`i8` to `i64`; not of a `ptr`, whose width is the
-    /// target's).
+    /// of integers (`i8` to `i64`; of a `ptr`, whose width is the target's,
+    /// `add nuw` alone: an address further in the same object).
     pub fn allowed(op: BinOp) -> bool {
         matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl)
     }
@@ -2103,6 +2103,9 @@ pub struct Function {
     /// there is, if any of it is written, only accessed by addresses made
     /// from the parameter. Two of them may still be the same address.
     pub noalias: Vec<u32>,
+    /// The parameters, of type `ptr` and in order, that are never null
+    /// (`nonnull` in the text format; `&T` in Rust, a reference in C++).
+    pub nonnull: Vec<u32>,
     /// The results are such pairs, low half first: the AArch64 backend
     /// returns pair `k` whole in v`k`, the x86-64 backend the first in
     /// xmm0.
@@ -2227,6 +2230,7 @@ impl Function {
             sret: false,
             quads: vec![],
             noalias: vec![],
+            nonnull: vec![],
             quad_ret: false,
             conv: Conv::C,
             personality: None,

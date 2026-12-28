@@ -257,6 +257,16 @@ fn only_way(attrs: &ArgAttributes) -> bool {
     attrs.regular.contains(ArgAttribute::NoAlias)
 }
 
+/// Whether rustc says that a pointer is not null.
+fn not_null(attrs: &ArgAttributes) -> bool {
+    attrs.regular.contains(ArgAttribute::NonNull)
+}
+
+/// What rustc says of a parameter that is a pointer.
+fn said(attrs: &ArgAttributes) -> [bool; 2] {
+    [only_way(attrs), not_null(attrs)]
+}
+
 /// How an argument or result described by rustc crosses a call.
 pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, arch: Arch, dl: &impl HasDataLayout) -> ArgPass {
     match &arg.mode {
@@ -734,6 +744,8 @@ pub struct Signature {
     /// says of `&mut T`, of `&T` without interior mutability, of `Box<T>`
     /// and of the copies made for it ([`ryvex_ir::Function::noalias`]).
     pub noalias: Vec<u32>,
+    /// The pointers among them that are never null.
+    pub nonnull: Vec<u32>,
     pub ret_type: Option<Type>,
     pub extra_rets: Vec<Type>,
     /// The result is written through a pointer, the first parameter, which
@@ -825,32 +837,38 @@ impl Signature {
             }
         }
         let mut params = vec![];
-        let mut alone = vec![];
+        let mut facts = vec![];
         if indirect {
             params.push(Type::Ptr);
-            alone.push(matches!(&fn_abi.ret.mode, PassMode::Indirect { attrs, .. } if only_way(attrs)));
+            facts.push(match &fn_abi.ret.mode {
+                PassMode::Indirect { attrs, .. } => said(attrs),
+                _ => [false; 2],
+            });
         }
         for (a, abi) in args.iter().zip(&fn_abi.args) {
             let types = a.types();
             match (&abi.mode, a) {
                 (PassMode::Direct(attrs) | PassMode::Indirect { attrs, .. }, _) if types == [Type::Ptr] => {
-                    alone.push(only_way(attrs));
+                    facts.push(said(attrs));
                 }
                 (PassMode::Pair(first, second), ArgPass::Parts { parts, pad, .. })
                     if parts.len() == 2 && pad.is_empty() =>
                 {
-                    alone.extend([only_way(first), only_way(second)]);
+                    facts.extend([said(first), said(second)]);
                 }
-                _ => alone.extend(types.iter().map(|_| false)),
+                _ => facts.extend(types.iter().map(|_| [false; 2])),
             }
             params.extend(types);
         }
         if !order.is_empty() {
             params = order.iter().map(|&i| params[i]).collect();
-            alone = order.iter().map(|&i| alone[i]).collect();
+            facts = order.iter().map(|&i| facts[i]).collect();
         }
-        let is_one = |&k: &u32| alone[k as usize] && params[k as usize] == Type::Ptr;
-        let noalias = (0..params.len() as u32).filter(is_one).collect();
+        let of = |fact: usize| {
+            let is_one = |&k: &u32| facts[k as usize][fact] && params[k as usize] == Type::Ptr;
+            (0..params.len() as u32).filter(is_one).collect()
+        };
+        let (noalias, nonnull) = (of(0), of(1));
         let returns_pointer = indirect && arch == Arch::X86_64;
         let (ret_type, extra_rets) = match &ret {
             ArgPass::Parts { .. } => {
@@ -865,6 +883,7 @@ impl Signature {
             args,
             params,
             noalias,
+            nonnull,
             ret_type,
             extra_rets,
             sret: indirect && arch != Arch::X86_64,

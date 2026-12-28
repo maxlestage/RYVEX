@@ -115,8 +115,8 @@ use std::collections::{BTreeMap, HashMap};
 const MAX_BODY: usize = 96;
 /// The branches followed to say what a phi inside a loop holds, at most.
 const MAX_BRANCHES: u32 = 8;
-/// The ways out of a loop that searches, at most ([`search`]).
-const MAX_EXITS: usize = 4;
+/// The ways out of a loop, at most.
+const MAX_EXITS: usize = 6;
 /// The loops rewritten in one function, at most.
 const MAX_LOOPS: usize = 64;
 
@@ -180,7 +180,7 @@ pub fn run_why(f: &mut Function, vectors: Vectors, why: &mut dyn FnMut(Block, Re
         });
         let Some(l) = all.iter().find(|l| l.header == h) else { continue };
         let nested = all.iter().any(|m| m.header != h && m.contains(h));
-        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, cfg, s, vectors, nested));
+        let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, cfg, dom, s, vectors, nested));
         why(h, r.as_ref().map(|p| p.lanes).map_err(|e| *e));
         if let Ok(plan) = r {
             emit::rewrite(f, plan);
@@ -226,7 +226,6 @@ fn candidates(
 /// What can be refused at a glance.
 fn quick(f: &Function, cfg: &Cfg, l: &Loop) -> Result<(), &'static str> {
     let mut size = 0;
-    let mut stores = false;
     let mut exits = 0;
     for &b in &l.blocks {
         exits += cfg.succs[b.index()].iter().filter(|&&s| !l.contains(s)).count();
@@ -241,7 +240,6 @@ fn quick(f: &Function, cfg: &Cfg, l: &Loop) -> Result<(), &'static str> {
             if crate::util::division_may_trap(f, inst) {
                 return Err("a division that may stop the program");
             }
-            stores |= matches!(inst, Inst::Store(..));
             size += 1;
             if size > MAX_BODY {
                 return Err("too many instructions");
@@ -250,8 +248,8 @@ fn quick(f: &Function, cfg: &Cfg, l: &Loop) -> Result<(), &'static str> {
     }
     match exits {
         1 => Ok(()),
-        2..=MAX_EXITS if !stores => Ok(()),
-        _ => Err("not one way out"),
+        2..=MAX_EXITS => Ok(()),
+        _ => Err("too many ways out"),
     }
 }
 
@@ -268,6 +266,8 @@ struct Shape {
     always: Vec<Block>,
     /// The branches that leave the loop, in the order a turn runs them.
     exits: Vec<Exit>,
+    /// Whether the last of them is that of the latch.
+    ends: bool,
     /// The phis of the header.
     phis: Vec<Value>,
     /// The other instructions in the order they run, the marks for a
@@ -363,11 +363,12 @@ impl Shape {
                 exits.push(Exit { cond, stay_true, to: if stay_true { e } else { t } });
             }
         }
-        // One way out alone is that of the latch.
-        if exits.is_empty() || exits.len() == 1 && cfg.succs[latch.index()].iter().all(|&s| l.contains(s)) {
-            return Err("the latch does not leave the loop");
+        if exits.is_empty() {
+            return Err("no way out");
         }
-        Ok(Shape { header: h, latch, pre, blocks, always, exits, phis, body, choices, inside, late })
+        // The latch, that every turn comes to, is the last of the blocks.
+        let ends = cfg.succs[latch.index()].iter().any(|&s| !l.contains(s));
+        Ok(Shape { header: h, latch, pre, blocks, always, exits, ends, phis, body, choices, inside, late })
     }
 
     fn has(&self, v: Value) -> bool {
@@ -604,6 +605,44 @@ impl<'a> Steps<'a> {
     }
 }
 
+/// For a loop with several ways out, whether what is read after that of the
+/// latch is told from what is read after the others: the blocks that only the
+/// others lead to. `None` where a value of the loop is read after both, or by
+/// a phi that joins them.
+fn after_latch(f: &Function, cfg: &Cfg, dom: &DomTree, s: &Shape) -> Option<Vec<bool>> {
+    let exit = s.exits.last().expect("a way out").to;
+    let mut led = vec![false; f.blocks.len()];
+    let mut todo = vec![exit];
+    while let Some(b) = todo.pop() {
+        if !s.blocks.contains(&b) && !std::mem::replace(&mut led[b.index()], true) {
+            todo.extend(&cfg.succs[b.index()]);
+        }
+    }
+    let alone = cfg.preds[exit.index()].iter().all(|&p| p == s.latch);
+    let after = |b: Block| alone && dom.dominates(exit, b);
+    for b in f.block_ids().filter(|b| led[b.index()] && cfg.reachable(*b)) {
+        for &v in &f.block(b).insts {
+            match f.inst(v) {
+                Inst::Phi(incoming) => {
+                    if incoming.iter().any(|&(p, x)| s.has(x) && !(p == s.latch && b == exit) && !after(p)) {
+                        return None;
+                    }
+                }
+                inst if inst.is_debug() => {}
+                inst => {
+                    if !after(b) && inst.args().iter().any(|&x| s.has(x)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if !after(b) && f.block(b).term.arg().is_some_and(|x| s.has(x)) {
+            return None;
+        }
+    }
+    Some(led.into_iter().map(|l| !l).collect())
+}
+
 /// All that is needed to rewrite a loop.
 struct Plan {
     s: Shape,
@@ -611,6 +650,8 @@ struct Plan {
     /// much ([`Steps::step`]).
     steps: HashMap<Value, u64>,
     trip: trip::Trip,
+    /// The other ways out that count the turns.
+    others: Vec<trip::Trip>,
     /// In the order of the values: the code made of them is the same each
     /// time.
     reductions: BTreeMap<Value, Reduction>,
@@ -622,8 +663,11 @@ struct Plan {
     lanes: u32,
     /// The turns the loop must run for the vector loop to be entered.
     enough: u64,
-    /// The values of the loop read after it.
+    /// The values of the loop read after it, by the way out of the latch.
     outs: Vec<Value>,
+    /// The blocks that only another way out leads to, which read what the
+    /// loop as it was leaves.
+    aside: Vec<bool>,
     /// Whether the last turn is always left to the loop as it was: it
     /// leaves values that the vector loop does not.
     leave_one: bool,
@@ -634,45 +678,72 @@ struct Plan {
 
 impl Plan {
     /// `nested`: the loop is inside another one.
-    fn of(f: &Function, cfg: &Cfg, s: Shape, vectors: Vectors, nested: bool) -> Result<Plan, &'static str> {
+    fn of(
+        f: &Function,
+        cfg: &Cfg,
+        dom: &DomTree,
+        s: Shape,
+        vectors: Vectors,
+        nested: bool,
+    ) -> Result<Plan, &'static str> {
         let steps = Steps::new(f, &s);
-        // One of the ways out counts the turns; the others leave before.
-        let (trip, counts) = match s.exits[..] {
-            [e] => (trip::Trip::of(&steps, &e)?, 0),
-            ref all => {
-                let counted = |(i, e)| Some((trip::Trip::of(&steps, e).ok()?, i));
-                all.iter().enumerate().find_map(counted).ok_or(trip::ERR)?
-            }
-        };
+        // The ways out that count the turns, that of the latch first; what
+        // the others test is what the loop reads.
+        let mut counts: Vec<bool> = vec![];
+        let mut others = vec![];
+        for e in &s.exits {
+            let t = trip::Trip::of(&steps, e).ok();
+            counts.push(t.is_some());
+            others.extend(t);
+        }
+        if others.is_empty() {
+            return Err(trip::ERR);
+        }
+        let by_latch = s.ends && counts.last() == Some(&true);
+        let trip = if by_latch { others.pop().expect("one at least") } else { others.remove(0) };
+        let searches = counts.contains(&false);
         let users = reduce::Users::new(f, &s);
         let mut reductions = BTreeMap::new();
         for &p in &s.phis {
             if !steps.counters.contains_key(&p) {
-                if s.exits.len() > 1 {
+                if searches {
                     return Err("a search that computes too");
                 }
                 reductions.insert(p, Reduction::of(f, &s, &users, p)?);
             }
         }
         let mut deps = deps::Deps::of(&steps)?;
-        let search = match s.exits.len() {
-            1 => None,
-            _ => Some(search::Search::of(&s, &deps, counts)?),
+        let search = match searches {
+            false => None,
+            true => Some(search::Search::of(&s, &deps, &counts)?),
         };
         let widths = widths::Widths::of(&steps, &reductions, &deps, search.as_ref(), vectors)?;
         let lanes = widths.lanes;
         if deps.accesses.is_empty() && reductions.is_empty() {
             return Err("nothing to compute");
         }
-        let outs = users.outside(f, &s);
+        let (outs, aside) = match s.exits.len() {
+            1 if by_latch => (users.outside(f, &s, &[]), vec![]),
+            _ if by_latch && search.is_none() => match after_latch(f, cfg, dom, &s) {
+                Some(aside) => (users.outside(f, &s, &aside), aside),
+                None => (vec![], vec![]),
+            },
+            _ => (vec![], vec![]),
+        };
+        // The loop as it was makes one turn at least where it leaves what
+        // the vector loop does not know, or by a way that is not the latch.
         let leave_one = search.is_some()
+            || !by_latch
+            || s.exits.len() > 1 && aside.is_empty()
             || deps.past()
             || outs
                 .iter()
                 .any(|&v| steps.step(v).is_none() && !reductions.iter().any(|(&p, _)| s.incoming(f, p).1 == v));
         let enough = lanes as u64 + leave_one as u64;
         let most = trip.at_most(&steps, cfg);
-        if most.is_some_and(|t| t < enough) {
+        // Another way out ends the vector loop one turn before.
+        let few = |t: &trip::Trip| t.at_most(&steps, cfg).is_some_and(|t| t <= lanes as u64);
+        if most.is_some_and(|t| t < enough) || others.iter().any(few) {
             return Err("too few turns");
         }
         deps.solve(f, lanes)?;
@@ -680,7 +751,7 @@ impl Plan {
         for a in &deps.accesses {
             steps.extensions(a.addr, &mut extensions);
         }
-        for &v in widths.counters.iter().chain(&outs).chain([&trip.tested]) {
+        for &v in widths.counters.iter().chain(&outs).chain([&trip.tested]).chain(others.iter().map(|t| &t.tested)) {
             steps.extensions(v, &mut extensions);
         }
         if extensions.len() > MAX_EXTENSIONS {
@@ -702,6 +773,7 @@ impl Plan {
         let around = AROUND
             + search.as_ref().map_or(0, |s| s.cost())
             + tests
+            + others.iter().map(|t| t.cost_too()).sum::<u64>()
             + deps.checks.iter().map(deps::Check::cost).sum::<u64>()
             + 4 * (extensions.len() + reductions.len()) as u64;
         let (mut vector, scalar) = widths.costs;
@@ -725,6 +797,21 @@ impl Plan {
         }
         let all: HashMap<Value, u64> =
             s.phis.iter().chain(&s.body).filter_map(|&v| Some((v, steps.step(v)?))).collect();
-        Ok(Plan { s, steps: all, trip, reductions, widths, deps, extensions, lanes, enough, outs, leave_one, search })
+        Ok(Plan {
+            s,
+            steps: all,
+            trip,
+            others,
+            reductions,
+            widths,
+            deps,
+            extensions,
+            lanes,
+            enough,
+            outs,
+            aside,
+            leave_one,
+            search,
+        })
     }
 }

@@ -1085,7 +1085,7 @@ fn searches_left_as_they_are() {
     let endless = endless.replace("  v20:i64", "  v28:i8 = iconst 0\n  v20:i64");
     refused(&endless, "the number of turns is not known");
     let writes = search("i8", 0, &format!("store v24, v26\n  {eq}"), true);
-    refused(&writes, "not one way out");
+    refused(&writes, "a search that writes");
     let counts = search("i8", 0, eq, true)
         .replace(
             "  v10:i64 = phi [b0: v4], [b2: v11]\n",
@@ -1094,11 +1094,170 @@ fn searches_left_as_they_are() {
         .replace("  v11:i64 = add", "  v16:i64 = zext v24\n  v17:i64 = add v15, v16\n  v11:i64 = add")
         .replace("ret v10", "ret v15");
     refused(&counts, "a search that computes too");
-    // A way out by the number of the turn.
-    let turn = search("i8", 0, "v30:i8 = icmp eq v10, v7\n  v31:i8 = icmp eq v24, v27", true)
+    // A way out by the number of the turn counts them too.
+    let turn = search("i8", 0, "v30:i8 = icmp eq v10, v34\n  v31:i8 = icmp eq v24, v27", true)
         .replace("  br v30, b3, b2\nb2:\n", "  br v30, b3, b5\nb5:\n  br v31, b3, b2\nb2:\n");
+    for k in [0, 5, 16, 17, 33, 50] {
+        let turn = turn.replace("  v20:i64", &format!("  v34:i64 = iconst {k}\n  v20:i64"));
+        let whole = format!("{turn}{}", main_of_searches("i8", 0));
+        for vectors in EACH {
+            assert_eq!(vectorized(&turn, vectors).0, [if k < 16 { Err("too few turns") } else { Ok(16) }], "{turn}");
+        }
+        if k >= 16 {
+            check_at(&whole, [16; 2], &[5, 16, 20, 40].map(|hit| hit << 16 | 0x0303));
+        }
+    }
+}
+
+/// `d[i] = a[i] + b[i]; sum += a[i]` where `i` is compared with a length
+/// before each access, as Rust does: `first` and `second` go on or leave to
+/// `b3` and `b4`. The lengths `v31` and `v32` are made of the number of turns
+/// by `lengths`; `ends` is what follows the ways out.
+fn guarded(lengths: &str, first: &str, second: &str, ends: &str) -> String {
+    format!(
+        "export fn @f(ptr, ptr, ptr, i64) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:ptr = param 2
+  v3:i64 = param 3
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = bitcast v0
+  v7:i64 = bitcast v1
+  v8:i64 = bitcast v2
+  v20:i64 = iconst 2
+  v33:i64 = iconst 7
+  v34:i64 = mul v3, v33
+  v35:i64 = iconst 37
+{lengths}
+  v9:i8 = icmp sgt v3, v4
+  br v9, b1, b2
+b1:
+  v10:i64 = phi [b0: v4], [b6: v11]
+  v15:i32 = phi [b0: v36], [b6: v16]
+  {first}
+  br v40, b5, b3
+b5:
+  v21:i64 = shl v10, v20
+  v22:i64 = add v7, v21
+  v23:ptr = bitcast v22
+  v24:i32 = load v23
+  v16:i32 = add v15, v24
+  {second}
+  br v41, b6, b4
+b6:
+  v25:i64 = add v8, v21
+  v26:ptr = bitcast v25
+  v27:i32 = load v26
+  v28:i32 = add v24, v27
+  v29:i64 = add v6, v21
+  v30:ptr = bitcast v29
+  store v28, v30
+  v11:i64 = add v10, v5
+  v12:i8 = icmp slt v11, v3
+  br v12, b1, b2
+{ends}
+}}
+"
+    )
+}
+
+/// Loops with several ways out, all by the number of the turn: the vectors
+/// make the turns that pass them all, and the loop as it was the others, that
+/// leaves by the right one with the right values.
+#[test]
+fn ways_out_that_count_the_turns() {
+    let lengths = "  v36:i32 = iconst 5
+  v31:i64 = urem v34, v35
+  v37:i64 = iconst 11
+  v38:i64 = mul v3, v37
+  v32:i64 = urem v38, v35";
+    let below = "v40:i8 = icmp ult v10, v31";
+    let second = "v41:i8 = icmp ult v10, v32";
+    // What each way out reads is told apart.
+    let apart = "b2:
+  v50:i32 = phi [b0: v36], [b6: v16]
+  v51:i64 = zext v50
+  ret v51
+b3:
+  v52:i64 = shl v10, v5
+  v53:i64 = zext v15
+  v54:i64 = xor v52, v53
+  ret v54
+b4:
+  v55:i64 = zext v16
+  v56:i64 = add v10, v55
+  ret v56";
+    let joined = "b2:
+  v50:i32 = phi [b0: v36], [b6: v16], [b3: v15], [b4: v16]
+  v52:i64 = phi [b0: v4], [b6: v11], [b3: v10], [b4: v4]
+  v51:i64 = zext v50
+  v53:i64 = shl v52, v35
+  v54:i64 = or v51, v53
+  ret v54
+b3:
+  jump b2
+b4:
+  jump b2";
+    let nothing = "b2:
+  ret v4
+b3:
+  ret v5
+b4:
+  ret v10";
+    for ends in [apart, joined, nothing] {
+        check_guarded(&guarded(lengths, below, second, ends), true);
+        // The same length twice, and one that is that of the turns.
+        check_guarded(&guarded(&lengths.replace("urem v38, v35", "copy v3"), below, second, ends), true);
+    }
+    for (first, second) in [
+        ("v40:i8 = icmp ne v10, v31", "v41:i8 = icmp slt v10, v32"),
+        ("v40:i8 = icmp ule v10, v31", "v41:i8 = icmp sle v10, v32"),
+        ("v40:i8 = icmp ugt v31, v10", "v41:i8 = icmp ne v32, v10"),
+        // A counter that starts further, may go over the end or goes down.
+        (
+            "v44:i64 = add v10, v37\n  v40:i8 = icmp ult v44, v31",
+            "v45:i64 = add v10, v10\n  v41:i8 = icmp ult v45, v32",
+        ),
+        ("v44:i64 = sub v10, v37\n  v40:i8 = icmp slt v44, v31", "v44:i64 = sub v32, v10\n  v41:i8 = icmp sgt v44, v4"),
+    ] {
+        let second = second.replace("v44", "v46");
+        for ends in [apart, joined] {
+            check_guarded(&guarded(lengths, first, &second, ends), true);
+        }
+    }
+    // Lengths that are the greatest numbers, and none.
+    for (k, l) in [(-1, -1), (-1, 0), (0, -1), (i64::MAX, i64::MIN), (i64::MIN, 9), (9, i64::MAX)] {
+        let lengths = format!("  v36:i32 = iconst 5\n  v31:i64 = iconst {k}\n  v32:i64 = iconst {l}");
+        for (p, q) in [("ult", "ult"), ("ule", "ule"), ("slt", "sle"), ("ne", "slt")] {
+            let first = below.replace("ult", p);
+            check_guarded(&guarded(&lengths, &first, &second.replace("ult", q), apart), false);
+        }
+    }
+    // The test of the turns at the start of each, none at its end.
+    let whole = guarded(lengths, "v40:i8 = icmp slt v10, v3", second, apart)
+        .replace("  v12:i8 = icmp slt v11, v3\n  br v12, b1, b2\n", "  jump b1\n")
+        .replace("  br v9, b1, b2\n", "  jump b1\n")
+        .replace("  v9:i8 = icmp sgt v3, v4\n", "")
+        .replace("b2:\n  v50:i32 = phi [b0: v36], [b6: v16]\n  v51:i64 = zext v50\n  ret v51\n", "b2:\n  trap\n");
+    check_guarded(&whole, true);
+}
+
+/// Checks what such a loop computes, and that it is made of vectors, but
+/// where it may be of too few turns.
+fn check_guarded(text: &str, always: bool) {
+    let before = parsed(&format!("{text}{MAIN}"));
     for vectors in EACH {
-        assert!(matches!(vectorized(&turn, vectors).0[..], [Err(_)]), "{turn}");
+        let mut after = before.clone();
+        let mut said = vec![];
+        run_why(&mut after.functions[0], vectors, &mut |_, r| said.push(r));
+        assert!(!always || matches!(said[..], [Ok(_)]), "{vectors:?}, {said:?}\n{text}");
+        verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+        for (n, off) in (0..=40u64).flat_map(|n| [-160i64, -8, 0, 4, 12, 160].map(|off| (n, off))) {
+            let [a, b] = [&before, &after].map(|m| interp::run(m, "main", &[n, off as u64], FUEL).unwrap().code);
+            assert_eq!(a, b, "{n} turns, {off} bytes apart, {vectors:?}\n{after}");
+        }
     }
 }
 

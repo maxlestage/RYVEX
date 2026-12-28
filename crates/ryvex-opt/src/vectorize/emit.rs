@@ -4,7 +4,7 @@
 use super::deps::{Check, Span, Sum};
 use super::reduce::{Kind, unsigned};
 use super::search::{CHUNK, Search};
-use super::trip::strict;
+use super::trip::{Trip, strict};
 use super::widths::{Held, Pairs, Whole, shifts};
 use super::{Choice, Plan, Shape, int_lane, lane_type};
 use crate::fold::eval;
@@ -31,10 +31,9 @@ pub(super) fn rewrite(f: &mut Function, p: Plan) {
     let vec = f.add_block();
     let end = f.add_block();
     let rest = f.add_block();
-    let after = f.add_block();
     let mut e = Emit::new(f, &p, [test, start, vec, end, rest]);
-    let turns = e.checks();
-    let m = e.enter(turns);
+    let (turns, whole) = e.checks();
+    let m = e.enter(whole);
     let next = e.body(m);
     e.at = end;
     let mut outs: HashMap<Value, Value> = HashMap::new();
@@ -62,11 +61,17 @@ pub(super) fn rewrite(f: &mut Function, p: Plan) {
             outs.insert(v, last);
         }
         let c = e.icmp(ICond::Eq, turns, m);
+        let after = e.f.add_block();
         e.f.block_mut(end).term = Term::Br(c, after, rest);
     }
     let (s, enters, made) = (&p.s, e.enters, e.made);
+    if let Term::Br(_, after, _) = f.block(end).term {
+        resume(f, s, [test, rest], &enters, &[(end, resumed)]);
+        return leave(f, &p, [after, end, vec, rest], &made, &outs);
+    }
     resume(f, s, [test, rest], &enters, &[(end, resumed)]);
-    leave(f, &p, [after, end, vec, rest], &made, &outs);
+    let last = marks(f, s);
+    unknown(f, &last, [vec, rest]);
 }
 
 /// The way into the loop as it was: `rest`, from the blocks `enters` with
@@ -109,8 +114,8 @@ fn resume(f: &mut Function, s: &Shape, [test, rest]: [Block; 2], enters: &[Block
 fn rewrite_search(f: &mut Function, p: Plan) {
     let [test, start, vec, next, found, end, rest] = std::array::from_fn(|_| f.add_block());
     let mut e = Emit::new(f, &p, [test, start, vec, end, rest]);
-    let turns = e.checks();
-    let (at_end, at_found) = e.search(turns, next, found);
+    let (_, whole) = e.checks();
+    let (at_end, at_found) = e.search(whole, next, found);
     let enters = e.enters;
     resume(f, &p.s, [test, rest], &enters, &[(end, at_end), (found, at_found)]);
     for b in [found, end] {
@@ -151,8 +156,7 @@ fn unknown(f: &mut Function, last: &[(u32, DebugValue)], blocks: [Block; 2]) {
 fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &HashMap<Value, Value>) {
     let [after, end, vec, rest] = blocks;
     let s = &p.s;
-    let both = !p.leave_one;
-    let exit = s.exits[0].to;
+    let exit = s.exits.last().expect("a way out").to;
     f.block_mut(s.latch).term.map_successors(|b| {
         if *b == exit {
             *b = after
@@ -163,12 +167,8 @@ fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &
     let mut new = Replacements::new(f);
     let mut phis = vec![];
     for &v in &p.outs {
-        let mut incoming = vec![(s.latch, v)];
-        if both {
-            incoming.push((end, outs[&v]));
-        }
         let t = f.ty(v);
-        let q = f.add_inst(Inst::Phi(incoming), t);
+        let q = f.add_inst(Inst::Phi(vec![(s.latch, v), (end, outs[&v])]), t);
         phis.push(q);
         new.set(v, q);
     }
@@ -188,7 +188,9 @@ fn leave(f: &mut Function, p: &Plan, blocks: [Block; 4], made: &[Block], outs: &
         })
         .collect();
     for b in f.block_ids().collect::<Vec<_>>() {
-        if s.blocks.contains(&b) || b == after || made.contains(&b) {
+        // What only another way out leads to reads what the loop leaves.
+        let aside = p.aside.get(b.index()).is_some_and(|&a| a);
+        if s.blocks.contains(&b) || b == after || made.contains(&b) || aside {
             continue;
         }
         for i in 0..f.block(b).insts.len() {
@@ -425,7 +427,7 @@ impl<'f, 'p> Emit<'f, 'p> {
     }
 
     /// The tests before the vector loop. Returns the number of turns.
-    fn checks(&mut self) -> Value {
+    fn checks(&mut self) -> (Value, Value) {
         let p = self.p;
         let tested = self.first(p.trip.tested);
         let t = p.trip.ty;
@@ -509,14 +511,61 @@ impl<'f, 'p> Emit<'f, 'p> {
         for &(op, a) in &p.extensions {
             self.no_wrap(op, a, more, it);
         }
+        // The turns that the loop makes to their end, or all but the last.
+        let mut whole = if p.leave_one { more } else { turns };
+        for t in &p.others {
+            let n = self.passed(t);
+            let c = self.icmp(ICond::Ult, n, whole);
+            whole = self.fold(Inst::Select(c, n, whole), Type::I64);
+        }
+        let mut reached = turns;
+        if !p.others.is_empty() {
+            let least = self.int(Type::I64, p.lanes as u64);
+            let c = self.icmp(ICond::Uge, whole, least);
+            self.check(c);
+            reached = if p.leave_one { self.add_const(whole, 1) } else { whole };
+        }
         for &c in &p.deps.checks {
-            self.apart(c, turns);
+            self.apart(c, reached);
         }
         if let Some(s) = &p.search {
             self.aligned(s);
         }
         self.f.block_mut(self.at).term = Term::Jump(self.start);
-        turns
+        (turns, whole)
+    }
+
+    /// The turns that pass a way out before one leaves by it, or fewer. The
+    /// value tested does not wrap in these: it grows by less than what
+    /// separates it from the bound.
+    fn passed(&mut self, t: &Trip) -> Value {
+        let it = if t.ty == Type::Ptr { Type::I64 } else { t.ty };
+        let tested = self.first(t.tested);
+        let tested = self.cast(CastOp::Bitcast, tested, it);
+        let mut bound = match t.bound {
+            Some(b) => {
+                let b = self.first(b);
+                self.cast(CastOp::Bitcast, b, it)
+            }
+            None => self.int(it, 0),
+        };
+        // Past the end of the type, it is no bound: the comparison below
+        // fails, or no turn is counted.
+        match t.pred {
+            ICond::Sle | ICond::Ule => bound = self.add_const(bound, 1),
+            ICond::Sge | ICond::Uge => bound = self.add_const(bound, u64::MAX),
+            _ => {}
+        }
+        let up = t.step > 0;
+        let from_zero = up && strict(t.pred) == ICond::Ult && int_const(self.f, tested) == Some(0);
+        if t.pred != ICond::Ne && !from_zero {
+            let c = self.icmp(strict(t.pred), tested, bound);
+            self.check(c);
+        }
+        let d = if up { self.bin(BinOp::Sub, bound, tested) } else { self.bin(BinOp::Sub, tested, bound) };
+        let k = self.int(it, t.step.unsigned_abs().trailing_zeros() as u64);
+        let n = self.bin(BinOp::LShr, d, k);
+        self.resize(n, Type::I64)
     }
 
     /// Checks that the arrays of a search are as far from a multiple of 16
@@ -550,10 +599,11 @@ impl<'f, 'p> Emit<'f, 'p> {
         self.early = Some(self.bin(BinOp::And, first, low));
     }
 
-    /// The vector loop of a search. Returns the values of the phis of the
+    /// The vector loop of a search, of the `whole` turns that no count
+    /// ends. Returns the values of the phis of the
     /// loop where it ends without a turn that leaves, and where it finds
     /// one.
-    fn search(&mut self, turns: Value, next: Block, found: Block) -> (Vec<Value>, Vec<Value>) {
+    fn search(&mut self, whole: Value, next: Block, found: Block) -> (Vec<Value>, Vec<Value>) {
         let p = self.p;
         let s = p.search.as_ref().expect("a search");
         let bytes = s.bytes as u64;
@@ -567,8 +617,7 @@ impl<'f, 'p> Emit<'f, 'p> {
         // Counted in bytes, from the multiple of 16: the last turn is left.
         self.at = self.start;
         let early = self.early.expect("where the arrays start");
-        let last = self.add_const(turns, u64::MAX);
-        let last = self.times(last, bytes, Type::I64);
+        let last = self.times(whole, bytes, Type::I64);
         let last = self.bin(BinOp::Add, last, early);
         let whole = self.int(Type::I64, (CHUNK as u64).wrapping_neg());
         let limit = self.bin(BinOp::And, last, whole);
@@ -792,11 +841,10 @@ impl<'f, 'p> Emit<'f, 'p> {
 
     /// The block before the vector loop. Returns the turns the vector
     /// loop makes.
-    fn enter(&mut self, turns: Value) -> Value {
+    fn enter(&mut self, whole: Value) -> Value {
         self.at = self.start;
-        let n = if self.p.leave_one { self.add_const(turns, u64::MAX) } else { turns };
         let m = self.int(Type::I64, (self.p.lanes as u64).wrapping_neg());
-        self.bin(BinOp::And, n, m)
+        self.bin(BinOp::And, whole, m)
     }
 
     /// The vector loop. Returns the vectors each reduction takes from its
