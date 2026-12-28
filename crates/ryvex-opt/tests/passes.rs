@@ -1881,6 +1881,61 @@ b0:
     assert_eq!(count(main, |i| matches!(i, Inst::Bin(BinOp::And | BinOp::LShr, ..))), 0, "{main}");
 }
 
+/// `(a < b) | 1` is 1, and a test of a value with a bit set, or whose bits
+/// stay below a constant, is decided: a branch on it goes one way.
+#[test]
+fn fold_decides_what_the_bits_of_a_value_decide() {
+    let f = |body: &str| {
+        let text = format!("fn @f(i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n{body}\n}}");
+        folded_as_before(&text, &[0, 1, 7, 8, 60, 61, 255, 1 << 31, u32::MAX as u64])
+    };
+    let t = f("  v1:i32 = iconst 9
+  v2:i8 = icmp ult v0, v1
+  v3:i32 = zext v2
+  v4:i32 = iconst 1
+  v5:i32 = or v3, v4
+  ret v5");
+    assert!(!t.contains("or v3") && t.contains("v5:i32 = iconst 1"), "{t}");
+    let t = f("  v1:i32 = iconst 6
+  v2:i32 = or v0, v1
+  v3:i64 = zext v2
+  v4:i64 = iconst 0
+  v5:i8 = icmp eq v3, v4
+  v6:i32 = select v2, v1, v0
+  v7:i32 = zext v5
+  v8:i32 = add v6, v7
+  br v2, b1, b2
+b1:
+  ret v8
+b2:
+  ret v0");
+    assert!(!t.contains("icmp") && !t.contains("select") && t.contains("br v1, b1, b2"), "{t}");
+    // Of `x & 60`: at most 60, never 2, not negative; whether it is below
+    // 60 depends on `x`, as whether `x | y` is 0.
+    for (cond, k, known) in [
+        ("ult", 61, Some(1)),
+        ("ugt", 60, Some(0)),
+        ("ule", 60, Some(1)),
+        ("uge", 61, Some(0)),
+        ("eq", 2, Some(0)),
+        ("ne", 61, Some(1)),
+        ("sgt", -3, Some(1)),
+        ("slt", -3, Some(0)),
+        ("slt", 61, Some(1)),
+        ("sge", 61, Some(0)),
+        ("ult", 60, None),
+        ("eq", 4, None),
+        ("sgt", 59, None),
+    ] {
+        let t = f(&format!(
+            "  v1:i32 = iconst 60\n  v2:i32 = and v0, v1\n  v3:i32 = iconst {k}\n  v4:i8 = icmp {cond} v2, v3\n  \
+             v5:i32 = zext v4\n  ret v5"
+        ));
+        let want = known.map_or("v4:i8 = icmp".to_string(), |k| format!("v5:i32 = iconst {k}\n"));
+        assert!(t.contains(&want), "{cond} {k}: {t}");
+    }
+}
+
 // --- globaldce ---
 
 #[test]

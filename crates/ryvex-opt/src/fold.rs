@@ -258,6 +258,11 @@ fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
         f.block_mut(b).term = Term::Br(x, e, t);
         return true;
     }
+    // Always taken: `simplify_cfg` makes a jump of the branch on a constant.
+    if let Some(k) = never_zero(f, c, 4).filter(|&k| k != c) {
+        f.block_mut(b).term = Term::Br(k, t, e);
+        return true;
+    }
     let Inst::Icmp(cond @ (ICond::Ne | ICond::Eq), x, z) = *f.inst(c) else { return false };
     if int_const(f, z) != Some(0) {
         return false;
@@ -310,6 +315,9 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             }
             if let Some(x) = int_const(f, c) {
                 return Some(Simple::Value(if x != 0 { a } else { b }));
+            }
+            if never_zero(f, c, 4).is_some() {
+                return Some(Simple::Value(a));
             }
             if let Some(n) = zeros_or_width(f, c, a, b) {
                 return Some(Simple::Value(n));
@@ -583,6 +591,51 @@ fn rebuilt(f: &Function, v: Value) -> Option<Value> {
     }
 }
 
+/// For an integer known not to be 0, since one of its bits is set (`x | 1`,
+/// extended or not): the constant with that bit. `depth`: how many
+/// instructions to look through.
+fn never_zero(f: &Function, v: Value, depth: u32) -> Option<Value> {
+    if depth == 0 || !f.ty(v).is_some_and(|t| t.is_int() && t != Type::Ptr) {
+        return None;
+    }
+    match *f.inst(v) {
+        Inst::Iconst(_) => int_const(f, v).filter(|&k| k != 0).map(|_| v),
+        Inst::Bin(BinOp::Or, a, b, _) => never_zero(f, b, depth - 1).or_else(|| never_zero(f, a, depth - 1)),
+        Inst::Cast(CastOp::Zext | CastOp::Sext, x) => never_zero(f, x, depth - 1),
+        _ => None,
+    }
+}
+
+/// A comparison of an integer with a constant that the bits the integer may
+/// have decide ([`possible_bits`]): it is at most the number they make all
+/// together, and no number that has another one.
+fn icmp_bits(f: &Function, c: ICond, a: Value, k: u64) -> Option<bool> {
+    let ty = f.ty(a).filter(|&t| t.is_int() && t != Type::Ptr)?;
+    if k == 0 && matches!(c, ICond::Eq | ICond::Ne) && never_zero(f, a, 4).is_some() {
+        return Some(c == ICond::Ne);
+    }
+    let bits = possible_bits(f, a, 6);
+    if bits == ty.mask() {
+        return None;
+    }
+    let sign = 1u64 << (ty.bits() - 1);
+    let (positive, negative) = (bits & sign == 0, k & sign != 0);
+    match c {
+        ICond::Eq | ICond::Ne if k & !bits != 0 => Some(c == ICond::Ne),
+        ICond::Ult if bits < k => Some(true),
+        ICond::Uge if bits < k => Some(false),
+        ICond::Ule if bits <= k => Some(true),
+        ICond::Ugt if bits <= k => Some(false),
+        ICond::Slt | ICond::Sle if positive && negative => Some(false),
+        ICond::Sgt | ICond::Sge if positive && negative => Some(true),
+        ICond::Slt if positive && bits < k => Some(true),
+        ICond::Sge if positive && bits < k => Some(false),
+        ICond::Sle if positive && bits <= k => Some(true),
+        ICond::Sgt if positive && bits <= k => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether `v` is a comparison or another value that is 0 or 1.
 fn is_bool(f: &Function, v: Value) -> bool {
     possible_bits(f, v, 6) & !1 == 0
@@ -729,7 +782,8 @@ fn simplify_int_bin(
             (And, m) if m == mask => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & m == 0 => return Some(Simple::Const(0)),
-            (Or, m) if m == mask => return Some(Simple::Const(mask)),
+            // Every bit the value may have is set already (`(a < b) | 1`).
+            (Or, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Const(m)),
             // Only when it lets the constants meet: (x +- c1) - c2. `x - c`
             // is `x + -c` without wrapping when `-c` is a number (`c` not
             // the smallest); never so of the unsigned numbers.
@@ -905,6 +959,11 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
         (ICond::Ugt, Some(m)) if m == ty.mask() => return Some(Simple::Const(0)),
         (ICond::Ule, Some(m)) if m == ty.mask() => return Some(Simple::Const(1)),
         _ => {}
+    }
+    if let Some(k) = cb
+        && let Some(holds) = icmp_bits(f, c, a, k)
+    {
+        return Some(Simple::Const(holds as u64));
     }
     // An extension is zero when what it extends is.
     if cb == Some(0)
