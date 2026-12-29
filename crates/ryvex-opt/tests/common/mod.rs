@@ -327,11 +327,11 @@ impl Gen<'_, '_> {
         self.push(x);
     }
 
-    /// A slot made here (in a loop, made again at each iteration, full of
-    /// zeros each time): read before and after a store.
+    /// A slot made here (in a loop, made again at each iteration, zero
+    /// each time): read before and after a store.
     fn fresh_slot(&mut self) {
         let ty = self.int_type();
-        let s = self.b.slot(ty.bytes(), ty.bytes());
+        let s = zeroed(&mut self.b, ty, 1);
         let before = self.b.load(ty, s, 0);
         self.push(before);
         if self.rng.chance(70) {
@@ -526,6 +526,17 @@ impl Gen<'_, '_> {
     }
 }
 
+/// A slot of `n` values of a type, with zeros in it: what a slot holds
+/// before a store is not known.
+fn zeroed(b: &mut Builder, ty: Type, n: u32) -> Value {
+    let s = b.slot(n * ty.bytes(), ty.bytes());
+    let zero = b.iconst(ty, 0);
+    for i in 0..n {
+        b.store(zero, s, (i * ty.bytes()) as i32);
+    }
+    s
+}
+
 /// Generates one function.
 fn function(rng: &mut Rng, sig: &Callee, callees: Vec<Callee>, budget: u32) -> Function {
     let mut f = Function::new(sig.name.clone(), sig.params.clone(), Some(Type::I64));
@@ -533,11 +544,11 @@ fn function(rng: &mut Rng, sig: &Callee, callees: Vec<Callee>, budget: u32) -> F
     let mut b = Builder::new(&mut f);
     let params = b.params();
     let mut vals: Vec<(Value, Type)> = params.iter().map(|&p| (p, b.ty(p))).collect();
-    let buf = b.slot(16, 8);
+    let buf = zeroed(&mut b, Type::I64, 2);
     let mut slots = vec![];
     for _ in 0..rng.below(4) {
         let ty = rng.pick(&INT_TYPES);
-        let s = b.slot(ty.bytes(), ty.bytes());
+        let s = zeroed(&mut b, ty, 1);
         slots.push((s, ty));
     }
     for ty in INT_TYPES {

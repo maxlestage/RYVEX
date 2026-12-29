@@ -598,9 +598,7 @@ impl Lower<'_> {
                 self.slots.push((size, align));
                 self.slot_values.push((self.slots.len() as u32 - 1, v));
                 let d = self.reg(v);
-                let slot = self.slots.len() as u32 - 1;
-                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(slot) });
-                self.e(Inst::ZeroSlot { slot, size })
+                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
             }
             I::Addr(sym) => {
                 let d = self.reg(v);

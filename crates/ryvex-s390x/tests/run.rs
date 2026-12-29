@@ -810,112 +810,6 @@ fn stack_arguments_weighted(name: &str, weight: &str) {
     check(name, &text);
 }
 
-/// A slot starts filled with zeros each time its instruction runs, whatever
-/// an earlier call left on the stack: slots of every size, the small ones
-/// by a few stores, the others by a loop, with the bytes left over.
-#[test]
-fn slots_start_filled_with_zeros() {
-    let sizes = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 64, 65, 71, 72, 79, 200, 1001, 70003];
-    let mut text = String::from(PRINT);
-    text.push_str(
-        r#"
-fn @fill(ptr, i64, i8) {
-b0:
-  v0:ptr = param 0
-  v1:i64 = param 1
-  v2:i8 = param 2
-  v3:i64 = iconst 0
-  v4:i64 = iconst 1
-  v5:i64 = bitcast v0
-  jump b1
-b1:
-  v6:i64 = phi [b0: v3], [b2: v10]
-  v7:i8 = icmp ult v6, v1
-  br v7, b2, b3
-b2:
-  v8:i64 = add v5, v6
-  v9:ptr = bitcast v8
-  store v2, v9
-  v10:i64 = add v6, v4
-  jump b1
-b3:
-  ret
-}
-
-fn @sum(ptr, i64) -> i64 {
-b0:
-  v0:ptr = param 0
-  v1:i64 = param 1
-  v2:i64 = iconst 0
-  v3:i64 = iconst 1
-  v4:i64 = bitcast v0
-  jump b1
-b1:
-  v5:i64 = phi [b0: v2], [b2: v12]
-  v6:i64 = phi [b0: v2], [b2: v11]
-  v7:i8 = icmp ult v5, v1
-  br v7, b2, b3
-b2:
-  v8:i64 = add v4, v5
-  v9:ptr = bitcast v8
-  v10:i8 = load v9
-  v13:i64 = zext v10
-  v11:i64 = add v6, v13
-  v12:i64 = add v5, v3
-  jump b1
-b3:
-  ret v6
-}
-"#,
-    );
-    // Leaves bytes that are not zero where the frames of the next calls go.
-    let mut g = Gen::new();
-    let s = g.val("ptr", "slot 80000, 16");
-    let n = g.val("i64", "iconst 80000");
-    let x = g.val("i8", "iconst 165");
-    g.line(&format!("call @fill({s}, {n}, {x})"));
-    let r = g.val("i64", &format!("call @sum({s}, {n})"));
-    g.line(&format!("ret {r}"));
-    writeln!(text, "fn @dirty() -> i64 {{\nb0:\n{}}}\n", g.text).unwrap();
-    // Reads each slot before it writes it, twice: the second time, its own
-    // bytes of the first are there.
-    let mut g = Gen::new();
-    let turn = g.val("i64", "param 0");
-    let x = g.val("i8", "iconst 90");
-    let mut total = g.val("i64", "iconst 0");
-    for size in sizes {
-        let s = g.val("ptr", &format!("slot {size}, 1"));
-        let n = g.val("i64", &format!("iconst {size}"));
-        let r = g.val("i64", &format!("call @sum({s}, {n})"));
-        total = g.val("i64", &format!("add {total}, {r}"));
-        g.line(&format!("call @fill({s}, {n}, {x})"));
-        let r = g.val("i64", &format!("call @sum({s}, {n})"));
-        let r = g.val("i64", &format!("mul {r}, {turn}"));
-        total = g.val("i64", &format!("add {total}, {r}"));
-    }
-    g.line(&format!("ret {total}"));
-    writeln!(text, "fn @fresh(i64) -> i64 {{\nb0:\n{}}}\n", g.text).unwrap();
-    text.push_str(
-        r#"
-export fn @main() -> i32 {
-b0:
-  v0:i64 = call @dirty()
-  call @print(v0)
-  v1:i64 = iconst 1
-  v2:i64 = call @fresh(v1)
-  call @print(v2)
-  v3:i64 = call @dirty()
-  v4:i64 = iconst 2
-  v5:i64 = call @fresh(v4)
-  call @print(v5)
-  v6:i32 = iconst 0
-  ret v6
-}
-"#,
-    );
-    check("zeros", &text);
-}
-
 /// A system call the kernel refuses gives the number of its error, negative.
 #[test]
 fn a_refused_system_call_gives_its_error() {
@@ -2051,6 +1945,8 @@ b0:
   v7:i64 = iconst 16
   v8:i64 = lshr v0, v7
   v9:i32 = trunc v8
+  v32:i64 = iconst 0
+  store v32, v1
   store v3, v1
   store v6, v1+2
   store v9, v1+4

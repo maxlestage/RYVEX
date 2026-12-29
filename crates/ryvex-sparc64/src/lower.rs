@@ -604,7 +604,7 @@ impl Lower<'_> {
                 self.slot_values.push((self.slots.len() as u32 - 1, v));
                 let d = self.reg(v);
                 let slot = self.slots.len() as u32 - 1;
-                self.e(Inst::Slot { dst: d, slot, size })
+                self.e(Inst::Slot { dst: d, slot })
             }
             I::Addr(sym) => {
                 let d = self.reg(v);

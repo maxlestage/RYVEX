@@ -5,6 +5,7 @@
 use ryvex_codegen::overalign;
 use ryvex_codegen::regalloc::Reg;
 use ryvex_ir::ByteOrder;
+use ryvex_mips64::frame::Frame;
 use ryvex_mips64::inst::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -66,12 +67,13 @@ fn frame() -> Frame {
         slot_offsets: vec![-48, -128],
         slot_places: vec![overalign::place(12, 4, 16), overalign::place(20, 64, 16)],
         spill_base: -48,
-        saved: vec![S0],
+        saved: vec![(RA, -8), (FP, -16), (S0, -24)],
         size: 144,
         outgoing: 0,
         home: 0,
-        pic: false,
-        bare: false,
+        pointer: true,
+        dynamic: true,
+        reach: 32768,
     }
 }
 
@@ -252,18 +254,6 @@ fn instructions_in(order: ByteOrder) {
             Inst::LeaFrame { dst: v0, at: FrameRef::Slot(1) },
             "daddiu $2, $30, -80\ndaddiu $1, $zero, -64\nand $2, $2, $1",
         ),
-        (
-            Inst::ZeroSlot { slot: 1, size: 20 },
-            "sd $zero, -128($30)\nsd $zero, -120($30)\nsd $zero, -112($30)\nsd $zero, -104($30)\nsd $zero, -96($30)\nsd $zero, -88($30)\nsd $zero, -80($30)\nsd $zero, -72($30)\nsw $zero, -64($30)",
-        ),
-        (
-            Inst::ZeroSlot { slot: 0, size: 15 },
-            "sd $zero, -48($30)\nsw $zero, -40($30)\nsh $zero, -36($30)\nsb $zero, -34($30)",
-        ),
-        (
-            Inst::ZeroSlot { slot: 0, size: 72 },
-            "daddiu $24, $30, 24\ndaddiu $1, $30, -48\n1: sd $zero, 0($1)\ndaddiu $1, $1, 8\nbne $1, $24, 1b\nnop",
-        ),
         (Inst::LoadFrame { w: Width::X, dst: v0, at: FrameRef::Spill(1) }, "ld $2, -64($30)"),
         (Inst::LoadFrame { w: Width::D, dst: f0, at: FrameRef::InArg(2) }, "ldc1 $f0, 16($30)"),
         (Inst::StoreFrame { w: Width::S, src: f0, at: FrameRef::Spill(0) }, "swc1 $f0, -56($30)"),
@@ -288,7 +278,7 @@ fn instructions_in(order: ByteOrder) {
         (branch(Cond::Ge, zero, a1), "blez $5, start\nnop"),
         (
             Inst::Ret { rets: vec![] },
-            "ld $16, -24($30)\nld $31, -8($30)\nor $1, $30, $zero\nld $30, -16($1)\nor $29, $1, $zero\njr $31\nnop",
+            "daddiu $29, $30, -144\nld $31, 136($29)\nld $30, 128($29)\nld $16, 120($29)\njr $31\ndaddiu $29, $29, 144",
         ),
         (Inst::Trap, "break"),
         (div(DivOp::Div, false, None), "teq $5, $zero, 7\nddiv $zero, $4, $5\nmflo $2"),

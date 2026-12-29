@@ -42,7 +42,7 @@
 //! themselves.
 //!
 //! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
-//! is `$sp` at the entry, then `$fp`; a call covers its delay slot, and a
+//! is `$sp` at the entry; a call covers its delay slot, and a
 //! landing block finds the exception in a0 and the selector in a1.
 //!
 //! A `switch` of many cases close to each other jumps through a table of
@@ -51,17 +51,18 @@
 //! function when the `switch` is in a loop, for each `bal` takes a place of
 //! the processor that guesses where the functions return.
 
+pub mod frame;
 pub mod helpers;
 pub mod inst;
 pub mod lower;
 
+use frame::Moves;
 use inst::*;
 use lower::Known;
-use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
-use ryvex_codegen::unwind::{Cfi, Unwind};
+use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
 
@@ -75,16 +76,19 @@ pub struct Mips64;
 /// and f24 to f31; t2 and t3, f20 and f21 are kept for values in memory,
 /// at, t8, t9, f22 and f23 for pseudo-instructions, far addresses and calls
 /// through a register.
-struct Regs;
+struct Regs {
+    /// $fp is the frame pointer ([`frame::pointer`]).
+    pointer: bool,
+}
 
-const INT_REGS: [u8; 20] = {
-    let mut r = [0u8; 20];
+const INT_REGS: [u8; 21] = {
+    let mut r = [FP; 21];
     r[0] = T0;
     r[1] = T1;
     r[2] = V0;
     r[3] = V1;
     let mut i = 4;
-    // a0 to a7, then s0 to s7: the saved ones last.
+    // a0 to a7, then s0 to s7 and fp: the saved ones last.
     while i < 12 {
         r[i] = A0 + (i - 4) as u8;
         i += 1;
@@ -116,6 +120,7 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
+            Class::Int if self.pointer => &INT_REGS[..20],
             Class::Int => &INT_REGS,
             Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
@@ -236,76 +241,18 @@ fn compile(
         reads_got |= pic
             && matches!(inst, Inst::LeaSym { .. } | Inst::LoadGot { .. } | Inst::CallSym { .. } | Inst::CallGot { .. });
     }
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { pointer: frame::pointer(&prepared.func) }, &mut lowered.code);
     let skipped = inst::repeat_heads(&mut lowered.code.blocks);
-    // The frame, below fp (the stack pointer at the entry): ra, the caller's
-    // fp, saved registers ($gp first when the function sets it), slots,
-    // spills; the outgoing arguments at the bottom.
-    let saved: Vec<u8> = reads_got
-        .then_some(GP)
-        .into_iter()
-        .chain(CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0))
-        .collect();
-    // fp is aligned to 16 (the stack pointer of the entry, less the home of
-    // the variable arguments, a multiple of 16): a slot aligned beyond has
-    // its address rounded in the bytes it keeps.
-    overalign::check_frame(
-        "MIPS64",
-        &f.name,
-        &lowered.slots,
-        alloc.spill_slots,
-        lowered.outgoing,
-        overalign::FRAME_LIMIT,
-    )?;
-    let mut off = -16 - 8 * saved.len() as i32;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, slot_align(size, align), 16);
-        off -= place.bytes as i32;
-        off &= !(place.align as i32 - 1);
-        slot_offsets.push(off);
-        slot_places.push(place);
-    }
-    off &= !7;
-    let spill_base = off;
-    off -= 8 * alloc.spill_slots as i32;
-    // Memory taken from the stack is above the outgoing arguments, which
-    // keep $sp aligned to 16.
-    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
-    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let bare = regalloc::bare(&lowered.code, f, Inst::framed) && saved.is_empty() && lowered.slots.is_empty();
-    let mut frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home, pic, bare };
-
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         // The longest jumps write $ra.
-        frame.bare &= first_form == 0 && forms.iter().all(|&form| form == 0);
+        let links = first_form != 0 || forms.iter().any(|&form| form != 0);
+        let (slots, values) = (&lowered.slots, &lowered.slot_values);
+        let frame = frame::of(&prepared.func, slots, values, lowered.outgoing, &alloc, reads_got, links)?;
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(1));
-        if !frame.bare {
-            // Prologue. The frame address (CFA) is $sp at the entry, $sp + 16
-            // after the first instruction, then $fp: $ra and $fp are saved at
-            // CFA - 8 and CFA - 16, the other registers below. In a variadic
-            // function, the CFA is above the home of its register arguments,
-            // and each of these places as many bytes further below it.
-            let (home, top) = (frame.home, 16 + frame.home);
-            asm.addi(SP, SP, -(top as i32));
-            asm.rule(Cfi::DefCfaOffset(top));
-            asm.store_w(Width::X, RA, SP, 8);
-            asm.rule(Cfi::Saved(RA, 8 + home));
-            asm.store_w(Width::X, FP, SP, 0);
-            asm.rule(Cfi::Saved(FP, top));
-            asm.addi(FP, SP, 16);
-            asm.rule(Cfi::DefCfa(FP, home));
-            asm.sub_sp(frame.size as i64 - 16);
-            for (i, &r) in frame.saved.iter().enumerate() {
-                let w = if r >= F0 { Width::D } else { Width::X };
-                asm.store_w(w, r, FP, Frame::saved_offset(i));
-                asm.rule(Cfi::Saved(r, home + (-Frame::saved_offset(i)) as u32));
-            }
-        }
+        asm.pic = pic;
+        asm.enter(&frame);
         if reads_got {
             asm.gp_from_t9(&f.name);
         }
@@ -325,8 +272,8 @@ fn compile(
         match asm.finish() {
             Ok(()) => {
                 // The values are in their registers (the numbers of DWARF:
-                // $0 to $31, then $f0 to $f31), or in their spill slots
-                // below $fp, 8 bytes each: a smaller value is in the last
+                // $0 to $31, then $f0 to $f31), or in their spill slots,
+                // 8 bytes each: a smaller value is in the last
                 // bytes of its slot on big-endian. An `f32` is in the low
                 // half of its register (the FPU of n64 has registers of 64
                 // bits, FR=1), which a debugger reads for a value of 4 bytes
@@ -338,14 +285,19 @@ fn compile(
                         regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                         regalloc::Location::Slot(k) => {
                             let after = if order == ByteOrder::Big { 8 - ty.bytes() as i32 } else { 0 };
-                            Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)) + after))
+                            Some(Loc::Mem(frame.base(SP, FP) as u16, frame.offset(FrameRef::Spill(k)) + after))
                         }
                     }
                 });
-                // The slots of the IR, at their place below fp, rounded for
+                // The slots of the IR, at their place in the frame, rounded for
                 // those aligned beyond the frame.
                 map.slots(lowered.slot_values.iter().map(|&(k, v)| {
-                    Slot::new(v, FP as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                    Slot::new(
+                        v,
+                        frame.base(SP, FP) as u16,
+                        frame.offset(FrameRef::Slot(k)),
+                        &frame.slot_places[k as usize],
+                    )
                 }));
                 map.frame(if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el }, &asm.cfi);
                 map.report(&f.name, asm.code.len());
@@ -471,6 +423,7 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::unwind::Cfi;
 
     const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
 b0:
@@ -518,14 +471,15 @@ b0:
         ryvex_ir::verify::function(&f).unwrap();
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let (compiled, u) = compile(&f, &Known::default(), 0, order, false, &|_| false).unwrap();
-            assert_eq!(u.cfi[3], (16, Cfi::DefCfa(FP, 64)));
+            let (4, Cfi::DefCfaOffset(frame)) = u.cfi[0] else { panic!("{:?}", u.cfi) };
+            assert!(frame >= 64 + 8, "{frame}");
             let mut saved = 0;
-            for &(at, rule) in &u.cfi[4..] {
+            for &(at, rule) in &u.cfi[1..] {
                 let Cfi::Saved(r, below) = rule else { break };
-                // `sd r, offset($fp)`, just before the rule.
+                // `sd r, offset($sp)`, just before the rule.
                 let w = order.read(&compiled.code[at as usize - 4..at as usize]) as u32;
-                assert_eq!((w >> 26, (w >> 21) & 31, (w >> 16) & 31), (0x3f, FP as u32, r as u32));
-                assert_eq!(w as u16 as i16 as i32, 64 - below as i32, "register {r}");
+                assert_eq!((w >> 26, (w >> 21) & 31, (w >> 16) & 31), (0x3f, SP as u32, r as u32));
+                assert_eq!(w as u16 as i16 as i32, frame as i32 - below as i32, "register {r}");
                 saved += 1;
             }
             assert!(saved >= 2, "{:?}", u.cfi);
@@ -550,15 +504,7 @@ b0:
             assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
             assert_eq!(u.pads.len(), 1);
             assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
-            assert_eq!(
-                u.cfi[..4],
-                [
-                    (4, Cfi::DefCfaOffset(16)),
-                    (8, Cfi::Saved(RA, 8)),
-                    (12, Cfi::Saved(FP, 16)),
-                    (16, Cfi::DefCfa(FP, 0))
-                ]
-            );
+            assert_eq!(u.cfi[..2], [(4, Cfi::DefCfaOffset(32)), (8, Cfi::Saved(RA, 8))]);
         }
     }
 

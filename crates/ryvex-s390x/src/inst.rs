@@ -305,12 +305,6 @@ pub enum Inst {
         dst: Reg,
         at: FrameRef,
     },
-    /// Fills a slot of the IR with zeros: a slot starts so each time its
-    /// instruction runs, as in the interpreter.
-    ZeroSlot {
-        slot: u32,
-        size: u32,
-    },
     /// A value in the frame: spills, reloads, parameters on the stack.
     LoadFrame {
         w: Width,
@@ -568,7 +562,6 @@ impl Inst {
         matches!(
             self,
             Inst::LeaFrame { .. }
-                | Inst::ZeroSlot { .. }
                 | Inst::LoadFrame { .. }
                 | Inst::StoreFrame { .. }
                 | Inst::StoreArg { .. }
@@ -684,7 +677,7 @@ impl MachInst for Inst {
             Inst::BranchImm { a, .. } => f(a, Use),
             Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableJump { index, .. } => f(index, Use),
-            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(R6), Def);
                 f(&mut Reg::phys(7), Def)
@@ -885,7 +878,6 @@ const SVC: u8 = 0x0a;
 const LA: u8 = 0x41;
 // 0xa7: a register and 16 bits.
 const BRC: u8 = 0x4;
-const BRCTG: u8 = 0x7;
 const LGHI: u8 = 0x9;
 const AGHI: u8 = 0xb;
 const CGHI: u8 = 0xf;
@@ -932,8 +924,6 @@ const CGRJ: u8 = 0x64;
 const CLGRJ: u8 = 0x65;
 const CGIJ: u8 = 0x7c;
 const CLGIJ: u8 = 0x7d;
-/// `xc`: "exclusive or" of bytes of memory.
-const XC: u8 = 0xd7;
 
 /// Writes the heads of loops that end in a table of jumps again at the end
 /// of the blocks that jump to them ([`ryvex_codegen::switches`]). Gives the
@@ -1461,14 +1451,6 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.lea(r(dst), base, off)
             }
-            Inst::ZeroSlot { slot, size } if frame.slot_places[*slot as usize].round != 0 => {
-                self.slot_address(T1, frame, *slot);
-                self.zero(T1, 0, *size)
-            }
-            Inst::ZeroSlot { slot, size } => {
-                let (base, off) = frame.place(FrameRef::Slot(*slot));
-                self.zero(base, off, *size)
-            }
             Inst::LoadFrame { w, dst, at } => {
                 let (base, off) = frame.place(*at);
                 self.load_w(*w, r(dst), base, off)
@@ -1665,41 +1647,6 @@ impl Asm {
         } else {
             self.li(T1, off as i64);
             self.bytes(&[LA, rd << 4 | T1, base << 4, 0])
-        }
-    }
-
-    /// Zeros in the `size` bytes at `base + off`: `xc` of the bytes with
-    /// themselves, 256 at a time, in a loop beyond a few.
-    fn zero(&mut self, base: u8, off: i32, size: u32) {
-        let xc = |asm: &mut Asm, len: u32, base: u8, d: i32| {
-            let at = [base << 4 | (d >> 8) as u8, d as u8];
-            asm.bytes(&[XC, (len - 1) as u8, at[0], at[1], at[0], at[1]])
-        };
-        if size == 0 {
-            return;
-        }
-        if size <= 256 && (0..4096).contains(&off) {
-            return xc(self, size, base, off);
-        }
-        self.lea(T1, base, off);
-        let (blocks, rest) = (size / 256, size % 256);
-        let next = |asm: &mut Asm| asm.bytes(&[LA, T1 << 4, T1 << 4 | 1, 0]);
-        if blocks <= 4 {
-            for i in 0..blocks {
-                xc(self, 256, T1, 0);
-                if i + 1 < blocks || rest > 0 {
-                    next(self)
-                }
-            }
-        } else {
-            self.li(T0, blocks as i64);
-            xc(self, 256, T1, 0);
-            next(self);
-            // Back over the two instructions, while the count is not zero.
-            self.ri(0xa7, BRCTG, T0, -5)
-        }
-        if rest > 0 {
-            xc(self, rest, T1, 0)
         }
     }
 

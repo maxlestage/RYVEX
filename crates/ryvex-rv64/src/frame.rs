@@ -1,195 +1,69 @@
-//! The frame of a function of RISC-V, 64 and 32 bits.
-//!
-//! From the arguments on the stack down: the place where a function with
-//! variable arguments saves the argument registers ([`Frame::home`]), the
-//! registers saved, the slots, the spill slots, the outgoing arguments at
-//! the bottom.
-//!
-//! A function that needs none of it has no frame at all. The others move the
-//! stack pointer once, at the entry (twice for a frame of more than 2 KiB,
-//! whose registers a single instruction could not reach), and find their
-//! frame from it. s0, one more register for the allocator then, points to
-//! the top of the frame only in a function that needs it ([`pointer`]).
+//! The frame of a function of RISC-V, 64 and 32 bits
+//! ([`ryvex_codegen::frame`]): its entry and its returns. s0 is the frame
+//! pointer, in the functions that need one.
 
 use crate::inst::*;
-use ryvex_codegen::overalign::{self, Place};
+pub use ryvex_codegen::frame::{Frame, pointer};
+use ryvex_codegen::frame::{Moves, Wanted};
 use ryvex_codegen::regalloc::{Allocation, Sibling};
 use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{CodeReloc, RelocKind};
-use ryvex_ir::{Function, Inst as I, Value};
+use ryvex_ir::{Function, Value};
 
-/// Whether s0 is the frame pointer of the function, below which ra and the
-/// s0 of its caller are saved: one that takes memory from the stack when it
-/// runs, one that asks for the address of its frame or the one it returns
-/// to (both found from the first argument on the stack, as a function whose
-/// variable arguments start there also does), and each one where the code
-/// keeps the frame pointers ([`ryvex_codegen::frame_pointer`]).
-pub fn pointer(f: &Function) -> bool {
-    ryvex_codegen::frame_pointer::current()
-        || f.uses_dynamic_stack()
-        || f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), I::StackArgs(0)))
+/// The frame of `f`, whose slots have these sizes and alignments
+/// (`values`: the index and the value of those of the IR).
+pub fn of(
+    f: &Function,
+    target: &str,
+    slots: &[(u32, u32)],
+    values: &[(u32, Value)],
+    outgoing: u32,
+    alloc: &Allocation,
+    rv32: bool,
+) -> ryvex_codegen::Result<Frame> {
+    // A call writes ra.
+    let pointer = pointer(f);
+    let kept = |r: u8| alloc.written & (1 << r) != 0 || pointer && matches!(r, RA | S0);
+    let saved = [RA, S0].into_iter().chain(CALLEE_SAVED).filter(|&r| kept(r));
+    let saved = saved.map(|r| (r, if rv32 && r < F0 { 4 } else { 8 })).collect();
+    Frame::new(f, Wanted { target, slots, values, outgoing, saved, reach: 2048 }, alloc)
 }
 
-/// The frame, known once registers are allocated. Its places are counted
-/// from its top: the stack pointer at the entry, less `home`.
-pub struct Frame {
-    pub slot_offsets: Vec<i32>,
-    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
-    /// aligned beyond the 16 bytes of the stack has its address rounded.
-    pub slot_places: Vec<Place>,
-    pub spill_base: i32,
-    /// The registers saved, each with its place.
-    pub saved: Vec<(u8, i32)>,
-    /// The bytes from the stack pointer to the top.
-    pub size: u32,
-    /// The bytes of the outgoing arguments, at the bottom of the stack:
-    /// memory taken from the stack when the program runs is above them.
-    pub outgoing: u32,
-    /// The bytes above the top, right below the arguments on the stack,
-    /// where a function with variable arguments saves the argument
-    /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16.
-    pub home: u32,
-    /// s0 is the address of the top.
-    pub pointer: bool,
-    /// The stack pointer moves in the body: s0 reaches the frame.
-    pub dynamic: bool,
-}
+impl Moves for Asm {
+    const SP: u8 = SP;
+    const FP: u8 = S0;
 
-impl Frame {
-    /// The frame of `f`, whose slots have these sizes and alignments
-    /// (`values`: the index and the value of those of the IR).
-    pub fn new(
-        f: &Function,
-        target: &str,
-        slots: &[(u32, u32)],
-        values: &[(u32, Value)],
-        outgoing: u32,
-        alloc: &Allocation,
-        rv32: bool,
-    ) -> ryvex_codegen::Result<Frame> {
-        // Less than 2 GiB: the arguments on the stack are above.
-        let limit = overalign::FRAME_LIMIT - (1 << 20);
-        overalign::check_frame(target, &f.name, slots, alloc.spill_slots, outgoing, limit)?;
-        let (pointer, dynamic) = (pointer(f), f.uses_dynamic_stack());
-        // A call writes ra.
-        let kept = |r: u8| alloc.written & (1 << r) != 0 || pointer && matches!(r, RA | S0);
-        let mut off = 0;
-        let mut saved = vec![];
-        for r in [RA, S0].into_iter().chain(CALLEE_SAVED).filter(|&r| kept(r)) {
-            if rv32 && r < F0 {
-                off -= 4;
-            } else {
-                off = (off - 8) & !7;
-            }
-            saved.push((r, off));
-        }
-        // The top is aligned to 16, as the stack pointer: a slot aligned
-        // beyond has its address rounded in the bytes it keeps. The copy of
-        // the canary of the stack protector is the first below the
-        // registers, above the other slots.
-        let slot_places: Vec<_> = slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
-        let mut slot_offsets = vec![0; slot_places.len()];
-        let mut values = ryvex_codegen::stack_protector::slot_values(values);
-        values.resize(slots.len(), Value(u32::MAX));
-        for i in ryvex_codegen::stack_protector::slot_order(f, &values, false) {
-            let place = &slot_places[i];
-            off -= place.bytes as i32;
-            off &= !(place.align as i32 - 1);
-            slot_offsets[i] = off;
-        }
-        if alloc.spill_slots != 0 {
-            off &= !7;
-        }
-        let spill_base = off;
-        off -= 8 * alloc.spill_slots as i32;
-        // Memory taken from the stack is above the outgoing arguments, which
-        // keep sp aligned to 16.
-        let outgoing = if dynamic { outgoing.next_multiple_of(16) } else { outgoing };
-        let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-        let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-        Ok(Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home, pointer, dynamic })
+    fn add(&mut self, rd: u8, rs: u8, imm: i32) {
+        self.addi(rd, rs, imm)
     }
 
-    /// The register that reaches the frame in the body.
-    pub fn base(&self) -> u8 {
-        if self.dynamic { S0 } else { SP }
+    fn sub_sp(&mut self, bytes: i64) {
+        Asm::sub_sp(self, bytes)
     }
 
-    /// A place, from [`Frame::base`].
-    pub fn offset(&self, at: FrameRef) -> i32 {
-        let from_top = match at {
-            FrameRef::Slot(i) => self.slot_offsets[i as usize],
-            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArg(i) => self.home as i32 + 8 * i as i32,
-            FrameRef::InArgAt(b) => (self.home + b) as i32,
-        };
-        from_top + if self.dynamic { 0 } else { self.size as i32 }
+    fn save(&mut self, r: u8, off: i32) {
+        self.store_w(if r >= F0 { Width::D } else { Width::X }, r, SP, off)
     }
 
-    /// The bytes the stack pointer moves by first, then after the registers
-    /// are saved: these are at offsets of 12 bits.
-    fn steps(&self) -> (u32, u32) {
-        let whole = self.size + self.home;
-        if whole < 2048 { (whole, 0) } else { (2032, whole - 2032) }
+    fn restore(&mut self, r: u8, off: i32) {
+        self.load_w(if r >= F0 { Width::D } else { Width::X }, r, SP, off)
+    }
+
+    fn rule(&mut self, rule: Cfi) {
+        Asm::rule(self, rule)
     }
 }
 
 impl Asm {
-    /// The entry of a function, with the rules of call frame information of
-    /// each step: from the instruction after the one it describes.
-    pub fn prologue(&mut self, frame: &Frame) {
-        let (first, rest) = frame.steps();
-        if first == 0 {
-            return;
-        }
-        let home = frame.home as i32;
-        // The top, from the stack pointer of the first step.
-        let top = first as i32 - home;
-        self.addi(SP, SP, -(first as i32));
-        self.rule(Cfi::DefCfaOffset(first));
-        for &(r, off) in &frame.saved {
-            self.store_w(if r >= F0 { Width::D } else { Width::X }, r, SP, top + off);
-            self.rule(Cfi::Saved(r, (home - off) as u32));
-        }
-        if frame.pointer {
-            self.addi(S0, SP, top);
-            self.rule(Cfi::DefCfa(S0, frame.home));
-        }
-        if rest != 0 {
-            self.sub_sp(rest.into());
-            if !frame.pointer {
-                self.rule(Cfi::DefCfaOffset(first + rest));
-            }
-        }
-    }
-
-    /// The return: the steps of [`Asm::prologue`] undone. The rules of the
-    /// unwinder follow each one, and the code after has those of before.
+    /// The return: the steps of [`Moves::enter`] undone.
     pub fn epilogue(&mut self, frame: &Frame, to: Option<&Sibling>) {
-        let (first, rest) = frame.steps();
-        if first == 0 {
-            return self.leave(to);
-        }
-        let top = first as i32 - frame.home as i32;
-        self.rule(Cfi::Remember);
-        if frame.dynamic {
-            self.addi(SP, S0, -top);
-        } else {
-            self.sub_sp(-i64::from(rest));
-        }
-        if frame.pointer {
-            self.rule(Cfi::DefCfa(SP, first));
-        } else if rest != 0 {
-            self.rule(Cfi::DefCfaOffset(first));
-        }
-        for &(r, off) in &frame.saved {
-            self.load_w(if r >= F0 { Width::D } else { Width::X }, r, SP, top + off);
-            self.rule(Cfi::Restored(r));
-        }
-        self.addi(SP, SP, first as i32);
-        self.rule(Cfi::DefCfaOffset(0));
-        self.leave(to);
-        self.rule(Cfi::Restore);
+        self.exit(frame, |asm, bytes| {
+            if bytes != 0 {
+                asm.addi(SP, SP, bytes);
+                asm.rule(Cfi::DefCfaOffset(0));
+            }
+            asm.leave(to)
+        })
     }
 
     /// `ret`, or the jump that takes its place, `jr t1`: the address of a
@@ -290,11 +164,11 @@ mod tests {
     fn check(f: &str, slots: &[(u32, u32)], outgoing: u32, written: u128, rv32: bool) -> (Frame, Vec<u8>) {
         let f = ryvex_ir::parse::function(f).unwrap();
         let alloc = Allocation { written, spill_slots: 3 * (slots.len() as u32 / 2), spilled: 0, homes: None };
-        let frame = Frame::new(&f, "RISC-V", slots, &[], outgoing, &alloc, rv32).unwrap();
+        let frame = of(&f, "RISC-V", slots, &[], outgoing, &alloc, rv32).unwrap();
         let both = |cpu: Features| {
             ryvex_codegen::cpu::with(cpu, || {
                 let mut asm = if rv32 { Asm::rv32(0, vec![]) } else { Asm::new(0, vec![]) };
-                asm.prologue(&frame);
+                asm.enter(&frame);
                 let body = asm.code.len();
                 asm.epilogue(&frame, None);
                 (asm, body)

@@ -386,12 +386,10 @@ pub enum Inst {
         off: i32,
         aligned: bool,
     },
-    /// The address of a slot of the IR, filled with zeros first: a slot
-    /// starts so each time its instruction runs, as in the interpreter.
+    /// The address of a slot of the IR.
     Slot {
         dst: Reg,
         slot: u32,
-        size: u32,
     },
     /// The address of the doubleword `at` of the parameters the function
     /// received, in the frame of its caller.
@@ -844,18 +842,18 @@ fn in_doubleword(w: Width, off: i32) -> i32 {
     if w == Width::S { off + 4 } else { off }
 }
 
-/// The alignment of a slot of the IR: what the IR asks, and at least what
-/// the stores that fill it with zeros want (8 bytes at a time, then 4, 2
-/// and 1). Beyond 16 bytes, its address is rounded when the program runs
-/// (see [`ryvex_codegen::overalign`]).
+/// The alignment of a slot of the IR: what the IR asks, and at least that of
+/// the largest piece it holds, for the copies of what is in it. Beyond 16
+/// bytes, its address is rounded when the program runs (see
+/// [`ryvex_codegen::overalign`]).
 pub fn slot_align(size: u32, align: u32) -> u32 {
-    let stores = match size {
+    let piece = match size {
         8.. => 8,
         4.. => 4,
         2.. => 2,
         _ => 1,
     };
-    align.max(stores)
+    align.max(piece)
 }
 
 // Encodings of the formats.
@@ -969,7 +967,6 @@ const R_ZERO: u32 = 1;
 const R_NEGATIVE: u32 = 3;
 const R_NOT_ZERO: u32 = 5;
 /// The conditions of an integer comparison the pseudo-instructions use.
-const C_NE: u32 = 9;
 const C_LT: u32 = 3;
 const C_GT: u32 = 10;
 const C_GTU: u32 = 12;
@@ -1538,18 +1535,16 @@ impl Asm {
                     self.store_any(*op, r(src), r(base), *off)
                 }
             }
-            Inst::Slot { dst, slot, size } if frame.slot_places[*slot as usize].round != 0 => {
-                // Zeros in all the bytes the frame keeps for it, its address
-                // rounded in them.
+            Inst::Slot { dst, slot } if frame.slot_places[*slot as usize].round != 0 => {
+                // Rounded in the bytes the frame keeps for it.
                 let Place { round, bias, .. } = frame.slot_places[*slot as usize];
                 let d = r(dst);
-                self.slot(d, frame.offset(FrameRef::Slot(*slot)), *size + bias);
-                self.add_off(d, d, bias as i32);
+                self.add_off(d, FP, BIAS + frame.offset(FrameRef::Slot(*slot)) + bias as i32);
                 self.li(AT, -(round as i64));
                 self.alu(AluOp::And, d, d, AT);
             }
-            Inst::Slot { dst, slot, size } => self.slot(r(dst), frame.offset(FrameRef::Slot(*slot)), *size),
-            Inst::ArgAddr { dst, at } => self.slot(r(dst), frame.offset(FrameRef::InArg(*at)), 0),
+            Inst::Slot { dst, slot } => self.add_off(r(dst), FP, BIAS + frame.offset(FrameRef::Slot(*slot))),
+            Inst::ArgAddr { dst, at } => self.add_off(r(dst), FP, BIAS + frame.offset(FrameRef::InArg(*at))),
             Inst::LoadFrame { w, dst, at } => {
                 let off = match at {
                     FrameRef::InArg(_) => in_doubleword(*w, frame.offset(*at)),
@@ -1776,36 +1771,6 @@ impl Asm {
         }
     }
 
-    /// The address of a slot of `size` bytes at `off` from the address of
-    /// the frame into `rd`, after zeros in the slot, which [`slot_align`]
-    /// aligned for these stores: 8 bytes at a time, in a loop beyond a few,
-    /// then 4, 2 and 1.
-    fn slot(&mut self, rd: u8, off: i32, size: u32) {
-        self.add_off(rd, FP, BIAS + off);
-        let words = (size / 8) as i32;
-        if words > 8 {
-            // From the last doubleword down to the first.
-            self.li(AT, 8 * words as i64);
-            let head = self.code.len();
-            self.ri(SUBCC, AT, AT, 8);
-            self.word(0xc000_0000 | (STX.op3 << 19) | (n(rd) << 14) | n(AT));
-            let back = head as i32 - self.code.len() as i32;
-            self.word(with_offset(bp(C_NE), back));
-            self.word(NOP);
-        } else {
-            for i in 0..words {
-                self.mem(STX, G0, rd, 8 * i);
-            }
-        }
-        let mut at = 8 * words;
-        for (bytes, op) in [(4, STW), (2, STH), (1, STB)] {
-            if size & bytes != 0 {
-                self.mem(op, G0, rd, at);
-                at += bytes as i32;
-            }
-        }
-    }
-
     /// Float to integer. The conversion to 64 bits rounds towards zero and
     /// gives the nearest integer for what is beyond them; the smaller types
     /// are clamped from its result, and what is not a number gives 0. A
@@ -1930,9 +1895,9 @@ mod tests {
     #[test]
     fn jump_offsets_round_trip() {
         for off in [-(1 << 20), -4096, -4, 0, 4, 4096, (1 << 20) - 4] {
-            let w = with_offset(bp(C_NE), off);
+            let w = with_offset(bp(9), off);
             assert_eq!(((w & 0x7_ffff) << 13) as i32 >> 11, off);
-            assert_eq!(w & 0xfff8_0000, bp(C_NE));
+            assert_eq!(w & 0xfff8_0000, bp(9));
         }
         for off in [-(1 << 23), -(1 << 20) - 4, -4, 0, 4, 1 << 20, (1 << 23) - 4] {
             let w = with_offset(BA, off);

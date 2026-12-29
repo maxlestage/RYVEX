@@ -161,16 +161,6 @@ fn instructions_as_llvm_mc_assembles_them() {
         (Inst::FStore { double: true, src: f0, base: r3, off: 70000 }, "stdy %f0, 70000(%r3)".into()),
         (Inst::LeaFrame { dst: r2, at: FrameRef::Slot(0) }, "lay %r2, 176(%r15)".into()),
         (Inst::LeaFrame { dst: r2, at: FrameRef::Spill(2) }, "lay %r2, -32(%r11)".into()),
-        (Inst::ZeroSlot { slot: 0, size: 12 }, "xc 176(12,%r15), 176(%r15)".into()),
-        (Inst::ZeroSlot { slot: 0, size: 0 }, "".into()),
-        (
-            Inst::ZeroSlot { slot: 1, size: 600 },
-            "lay %r1, 192(%r15)\nxc 0(256,%r1), 0(%r1)\nla %r1, 256(%r1)\nxc 0(256,%r1), 0(%r1)\nla %r1, 256(%r1)\nxc 0(88,%r1), 0(%r1)".into(),
-        ),
-        (
-            Inst::ZeroSlot { slot: 1, size: 2000 },
-            "lay %r1, 192(%r15)\nlghi %r0, 7\n1: xc 0(256,%r1), 0(%r1)\nla %r1, 256(%r1)\nbrctg %r0, 1b\nxc 0(208,%r1), 0(%r1)".into(),
-        ),
         (Inst::LoadFrame { w: Width::X, dst: r2, at: FrameRef::Spill(1) }, "lg %r2, -24(%r11)".into()),
         (Inst::LoadFrame { w: Width::D, dst: f0, at: FrameRef::Spill(0) }, "ldy %f0, -16(%r11)".into()),
         (Inst::LoadFrame { w: Width::S, dst: f0, at: FrameRef::InArg(12) }, "ley %f0, 172(%r11)".into()),

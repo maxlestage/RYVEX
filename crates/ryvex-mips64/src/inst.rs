@@ -25,6 +25,8 @@
 //! changes here, with the order of the bytes of an instruction word
 //! ([`Asm::new`] takes the order).
 
+use crate::frame::Frame;
+pub use ryvex_codegen::frame::FrameRef;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::switches::{End, Tables};
@@ -84,7 +86,7 @@ pub const INT_RESULTS: [u8; 10] = [V0, V1, A0, A0 + 1, A0 + 2, A0 + 3, A0 + 4, A
 pub const FLOAT_RESULTS: [u8; 12] =
     [F0, F0 + 2, F0 + 1, F0 + 3, F0 + 4, F0 + 5, F0 + 6, F0 + 7, F0 + 8, F0 + 9, F0 + 10, F0 + 11];
 
-/// s0 to s7, f24 to f31 (fp is the frame pointer, saved apart; gp is only
+/// s0 to s7, f24 to f31 (fp and ra are saved apart; gp is only
 /// written by position-independent code, which saves it first).
 pub const CALLEE_SAVED: [u8; 16] = [
     S0,
@@ -261,15 +263,6 @@ pub enum Width {
     D,
 }
 
-/// Where a value of the frame is: a slot of the IR, or a spill slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameRef {
-    Slot(u32),
-    Spill(u32),
-    /// The n-th 8-byte argument passed on the stack to this function.
-    InArg(u32),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     Alu {
@@ -360,12 +353,6 @@ pub enum Inst {
         dst: Reg,
         at: FrameRef,
     },
-    /// Fills a slot of the IR with zeros: a slot starts so each time its
-    /// instruction runs, as in the interpreter.
-    ZeroSlot {
-        slot: u32,
-        size: u32,
-    },
     /// A value in the frame: spills, reloads, parameters on the stack.
     LoadFrame {
         w: Width,
@@ -385,7 +372,7 @@ pub enum Inst {
     },
     /// Memory from the stack: `size` bytes (rounded up to 16; the register
     /// is written), above the outgoing arguments, its address in `dst`
-    /// aligned to `align` (16 at least). The frame is addressed from $fp,
+    /// aligned to `align` (16 at least). The frame is reached from $fp,
     /// which the function keeps.
     StackAlloc {
         size: Reg,
@@ -584,30 +571,7 @@ pub enum Inst {
     },
 }
 
-impl Inst {
-    /// Whether it needs the frame of its function: a place there, the stack
-    /// pointer, or the return address kept while a call writes $ra.
-    pub fn framed(&self) -> bool {
-        matches!(
-            self,
-            Inst::LeaFrame { .. }
-                | Inst::ZeroSlot { .. }
-                | Inst::LoadFrame { .. }
-                | Inst::StoreFrame { .. }
-                | Inst::StoreArg { .. }
-                | Inst::StackAlloc { .. }
-                | Inst::ReadSp { .. }
-                | Inst::WriteSp { .. }
-                | Inst::CallGot { .. }
-                | Inst::TableBase { .. }
-                | Inst::CallSym { .. }
-                | Inst::CallReg { .. }
-                | Inst::Syscall { .. }
-                | Inst::Landing
-                | Inst::UnwindTo { .. }
-        )
-    }
-}
+impl Inst {}
 
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
@@ -687,7 +651,7 @@ impl MachInst for Inst {
                 f(index, Use);
                 f(base, Use)
             }
-            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(A0), Def);
                 f(&mut Reg::phys(A1), Def)
@@ -730,65 +694,25 @@ impl MachInst for Inst {
         match self {
             Inst::CallSym { .. } | Inst::CallGot { .. } | Inst::CallReg { .. } => CALLER_SAVED,
             Inst::Syscall { .. } => SYSCALL_CLOBBERED,
+            // `bal` writes $ra.
+            Inst::TableBase { .. } => span(RA, RA),
             _ => 0,
         }
     }
 }
 
-/// The frame, known once registers are allocated. Offsets are from fp, the
-/// address of the stack pointer at the entry, less `home`.
-pub struct Frame {
-    pub slot_offsets: Vec<i32>,
-    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
-    /// aligned beyond the 16 bytes of fp has its address rounded.
-    pub slot_places: Vec<Place>,
-    pub spill_base: i32,
-    /// Saved registers, at `fp - 24 - 8 * i` (ra and fp are above them).
-    pub saved: Vec<u8>,
-    pub size: u32,
-    /// The bytes of the outgoing arguments, at the bottom of the stack:
-    /// memory taken from the stack when the program runs is above them.
-    pub outgoing: u32,
-    /// The bytes at the top of the frame, right below the arguments on the
-    /// stack, where a function with variable arguments saves the argument
-    /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16: fp
-    /// is below them.
-    pub home: u32,
-    /// Position-independent code ([`ryvex_codegen::pic`]): addresses and
-    /// calls go through the global offset table, from `$gp`, which the
-    /// prologue computes (`$gp` is then among the registers saved).
-    pub pic: bool,
-    /// No frame at all: nothing to keep there, no register to save, no call
-    /// ([`Inst::framed`]).
-    pub bare: bool,
-}
-
-impl Frame {
-    pub fn offset(&self, at: FrameRef) -> i32 {
-        match at {
-            FrameRef::Slot(i) => self.slot_offsets[i as usize],
-            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArg(i) => self.home as i32 + 8 * i as i32,
-        }
-    }
-
-    pub fn saved_offset(i: usize) -> i32 {
-        -24 - 8 * i as i32
-    }
-}
-
-/// The alignment of a slot of the IR: what the IR asks, and at least what
-/// the stores that fill it with zeros want (8 bytes at a time, then 4, 2
-/// and 1). Beyond 16 bytes, its address is rounded when the program runs
-/// (see [`ryvex_codegen::overalign`]).
+/// The alignment of a slot of the IR: what the IR asks, and at least that of
+/// the largest piece it holds, for the copies of what is in it. Beyond 16
+/// bytes, its address is rounded when the program runs (see
+/// [`ryvex_codegen::overalign`]).
 pub fn slot_align(size: u32, align: u32) -> u32 {
-    let stores = match size {
+    let piece = match size {
         8.. => 8,
         4.. => 4,
         2.. => 2,
         _ => 1,
     };
-    align.max(stores)
+    align.max(piece)
 }
 
 // Encodings of the formats.
@@ -832,7 +756,7 @@ const SRA: u32 = 0x03;
 const SLLV: u32 = 0x04;
 const SRLV: u32 = 0x06;
 const SRAV: u32 = 0x07;
-const JR: u32 = 0x08;
+pub(crate) const JR: u32 = 0x08;
 const JALR: u32 = 0x09;
 const MOVZ: u32 = 0x0a;
 const MOVN: u32 = 0x0b;
@@ -1023,6 +947,10 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
+    /// Position-independent code ([`ryvex_codegen::pic`]): addresses and
+    /// calls go through the global offset table, from `$gp`, which the
+    /// entry computes (`$gp` is then among the registers saved).
+    pub pic: bool,
     order: ByteOrder,
     fixups: Vec<Fixup>,
     /// The form of each jump between blocks, in the order they are written.
@@ -1054,6 +982,7 @@ impl Asm {
             code: vec![],
             relocs: vec![],
             block_at: vec![0; blocks],
+            pic: false,
             order,
             fixups: vec![],
             forms,
@@ -1499,32 +1428,6 @@ impl Asm {
         self.word(enc_f(fmt_of(double), b, a, 0, cond))
     }
 
-    /// The registers and the stack pointer of the caller, and the return.
-    fn epilogue(&mut self, frame: &Frame) {
-        for (i, &s) in frame.saved.iter().enumerate() {
-            let w = if s >= F0 { Width::D } else { Width::X };
-            self.load_w(w, s, FP, Frame::saved_offset(i));
-        }
-        // The rules of call frame information follow each step;
-        // the code after `jr` and its delay slot has the rules of
-        // before.
-        self.rule(Cfi::Remember);
-        self.load_w(Width::X, RA, FP, -8);
-        self.rule(Cfi::Restored(RA));
-        self.mv(AT, FP);
-        self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
-        self.load_w(Width::X, FP, AT, -16);
-        self.rule(Cfi::Restored(FP));
-        if frame.home == 0 {
-            self.mv(SP, AT);
-        } else {
-            self.addi(SP, AT, frame.home as i32);
-        }
-        self.rule(Cfi::DefCfa(SP, 0));
-        self.ret();
-        self.rule(Cfi::Restore);
-    }
-
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         let r = |x: &Reg| x.num();
         match inst {
@@ -1571,18 +1474,13 @@ impl Asm {
                 // Rounded in what the frame keeps for it: `$at` only.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
                 let d = r(dst);
-                self.add_off(d, FP, frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.add_off(d, frame.base(SP, FP), frame.offset(FrameRef::Slot(*i)) + bias as i32);
                 self.li(AT, -(round as i64));
                 self.alu(AluOp::And, d, d, AT);
             }
-            Inst::LeaFrame { dst, at } => self.add_off(r(dst), FP, frame.offset(*at)),
-            // A rounded slot: all the bytes the frame keeps for it.
-            Inst::ZeroSlot { slot, size } => {
-                let bias = frame.slot_places[*slot as usize].bias;
-                self.zero(frame.offset(FrameRef::Slot(*slot)), *size + bias)
-            }
-            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), FP, frame.offset(*at)),
-            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
+            Inst::LeaFrame { dst, at } => self.add_off(r(dst), frame.base(SP, FP), frame.offset(*at)),
+            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), frame.base(SP, FP), frame.offset(*at)),
+            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), frame.base(SP, FP), frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),
             Inst::StackAlloc { size, align, dst } => {
                 let (n, d) = (r(size), r(dst));
@@ -1600,7 +1498,7 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mv(r(dst), SP),
             Inst::WriteSp { src } => self.mv(SP, r(src)),
-            Inst::LeaSym { dst, sym } if frame.pic => {
+            Inst::LeaSym { dst, sym } if self.pic => {
                 let d = r(dst);
                 self.got_reloc(RelocKind::MipsGotPage, sym);
                 self.load_w(Width::X, d, GP, 0);
@@ -1611,7 +1509,7 @@ impl Asm {
                 self.got_reloc(RelocKind::MipsGotDisp, sym);
                 self.load_w(Width::X, r(dst), GP, 0);
             }
-            Inst::CallSym { sym, .. } | Inst::CallGot { sym, .. } if frame.pic => {
+            Inst::CallSym { sym, .. } | Inst::CallGot { sym, .. } if self.pic => {
                 let kind =
                     if matches!(inst, Inst::CallGot { .. }) { RelocKind::MipsCall16 } else { RelocKind::MipsGotDisp };
                 self.got_reloc(kind, sym);
@@ -1676,7 +1574,6 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
-            Inst::Ret { .. } if frame.bare => self.ret(),
             Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(BREAK),
             Inst::Div { op, word, dst, a, b, min, check } => {
@@ -1745,32 +1642,6 @@ impl Asm {
                 self.fmov(*double, FAT, r(b));
                 self.word(enc_f(fmt_of(*double), r(cond), r(a), FAT, F_MOVN));
                 self.fmov(*double, r(dst), FAT);
-            }
-        }
-    }
-
-    /// Zeros in the `size` bytes at `fp + off`, which [`slot_align`] aligned
-    /// for these stores: 8 bytes at a time, in a loop beyond a few, then 4, 2
-    /// and 1.
-    fn zero(&mut self, off: i32, size: u32) {
-        let words = (size / 8) as i32;
-        if words <= 8 {
-            for i in 0..words {
-                self.mem(SD, ZERO, FP, off + 8 * i);
-            }
-        } else {
-            // The end first: a far address goes through `$at`.
-            self.add_off(AT2, FP, off + 8 * words);
-            self.add_off(AT, FP, off);
-            self.word(enc_i(SD, AT, ZERO, 0));
-            self.addi(AT, AT, 8);
-            self.branch(with_offset(enc_i(BNE, AT, AT2, 0), -8));
-        }
-        let mut at = off + 8 * words;
-        for (bytes, op) in [(4, SW), (2, SH), (1, SB)] {
-            if size & bytes != 0 {
-                self.mem(op, ZERO, FP, at);
-                at += bytes as i32;
             }
         }
     }
@@ -2035,8 +1906,9 @@ mod tests {
             size: 0,
             outgoing: 0,
             home: 0,
-            pic: false,
-            bare: false,
+            pointer: false,
+            dynamic: false,
+            reach: 32768,
         };
         let run = |forms: Vec<u8>, fill: usize| {
             let (index, base) = (Reg::phys(4), Reg::phys(5));

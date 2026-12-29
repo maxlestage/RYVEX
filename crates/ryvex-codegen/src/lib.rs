@@ -47,6 +47,7 @@ pub mod elf;
 pub mod fields;
 pub mod flags;
 pub mod fma;
+pub mod frame;
 pub mod frame_pointer;
 pub mod freebsd;
 pub mod half;

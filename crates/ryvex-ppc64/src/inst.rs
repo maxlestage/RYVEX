@@ -417,12 +417,10 @@ pub enum Inst {
         base: Reg,
         off: i32,
     },
-    /// The address of a slot of the IR, filled with zeros first: a slot
-    /// starts so each time its instruction runs, as in the interpreter.
+    /// The address of a slot of the IR.
     Slot {
         dst: Reg,
         slot: u32,
-        size: u32,
     },
     /// The address of the doubleword `at` of the parameters the function
     /// received, in the frame of its caller.
@@ -880,18 +878,18 @@ impl Frame {
 /// Where a function leaves its return address, from the stack pointer at its entry.
 const LR_SAVE: i32 = 16;
 
-/// The alignment of a slot of the IR: what the IR asks, and at least what
-/// the stores that fill it with zeros want (8 bytes at a time, then 4, 2
-/// and 1). Beyond 16 bytes, its address is rounded when the program runs
-/// (see [`ryvex_codegen::overalign`]).
+/// The alignment of a slot of the IR: what the IR asks, and at least that of
+/// the largest piece it holds, for the copies of what is in it. Beyond 16
+/// bytes, its address is rounded when the program runs (see
+/// [`ryvex_codegen::overalign`]).
 pub fn slot_align(size: u32, align: u32) -> u32 {
-    let stores = match size {
+    let piece = match size {
         8.. => 8,
         4.. => 4,
         2.. => 2,
         _ => 1,
     };
-    align.max(stores)
+    align.max(piece)
 }
 
 // Encodings of the formats.
@@ -1052,8 +1050,6 @@ const B: u32 = 0x4800_0000;
 const BL: u32 = 0x4800_0001;
 /// `ori r0, r0, 0`.
 const NOP: u32 = ORI;
-/// `bdnz`: one less in the count register, and a jump while it is not zero.
-const BDNZ: u32 = 0x4200_0000;
 /// `bcl 20, 31, $+4`: the address of the next instruction into the link
 /// register, in the form processors know not to be a call.
 const BCL_NEXT: u32 = 0x429f_0005;
@@ -1526,17 +1522,15 @@ impl Asm {
             Inst::LoadImm { dst, imm } => self.li(r(dst), *imm as i64),
             Inst::Load { op, dst, base, off } => self.mem(*op, r(dst), r(base), *off),
             Inst::Store { op, src, base, off } => self.mem(*op, r(src), r(base), *off),
-            Inst::Slot { dst, slot, size } if frame.slot_places[*slot as usize].round != 0 => {
-                // Zeros in all the bytes the frame keeps for it, its address
-                // rounded in them (`clrrdi`).
+            Inst::Slot { dst, slot } if frame.slot_places[*slot as usize].round != 0 => {
+                // Rounded in the bytes the frame keeps for it (`clrrdi`).
                 let Place { round, bias, .. } = frame.slot_places[*slot as usize];
                 let d = r(dst);
-                self.slot(d, frame.offset(FrameRef::Slot(*slot)), *size + bias);
-                self.add_off(d, d, bias as i32);
+                self.add_off(d, FP, frame.offset(FrameRef::Slot(*slot)) + bias as i32);
                 self.word(rldicr(d, d, 0, 63 - round.trailing_zeros()));
             }
-            Inst::Slot { dst, slot, size } => self.slot(r(dst), frame.offset(FrameRef::Slot(*slot)), *size),
-            Inst::ArgAddr { dst, at } => self.slot(r(dst), frame.offset(FrameRef::InArg(*at)), 0),
+            Inst::Slot { dst, slot } => self.add_off(r(dst), FP, frame.offset(FrameRef::Slot(*slot))),
+            Inst::ArgAddr { dst, at } => self.add_off(r(dst), FP, frame.offset(FrameRef::InArg(*at))),
             Inst::LoadFrame { w, dst, at } => {
                 let off = match at {
                     FrameRef::InArg(_) => self.in_doubleword(*w, frame.offset(*at)),
@@ -1816,42 +1810,6 @@ impl Asm {
         }
     }
 
-    /// The address `r31 + off` of a slot of `size` bytes into `rd`, after
-    /// zeros in the slot, which [`slot_align`] aligned for these stores: 8
-    /// bytes at a time, in a loop beyond a few, then 4, 2 and 1.
-    fn slot(&mut self, rd: u8, off: i32, size: u32) {
-        let words = (size / 8) as i32;
-        let looped = words > 8;
-        // In a loop, `rd` walks the slot, 8 bytes behind the store.
-        self.add_off(rd, FP, if looped { off - 8 } else { off });
-        if size == 0 {
-            return;
-        }
-        let mut at = 8 * words;
-        if looped {
-            self.li(R0, words as i64);
-            self.word(MTCTR | (n(R0) << 21));
-            self.li(R0, 0);
-            self.word(enc_d(STDU, R0, rd, 8));
-            self.word(with_offset(BDNZ, -4));
-            at = 8;
-        } else {
-            self.li(R0, 0);
-            for i in 0..words {
-                self.mem(STD, R0, rd, 8 * i);
-            }
-        }
-        for (bytes, op) in [(4, STW), (2, STH), (1, STB)] {
-            if size & bytes != 0 {
-                self.mem(op, R0, rd, at);
-                at += bytes as i32;
-            }
-        }
-        if looped {
-            self.add_off(rd, FP, off);
-        }
-    }
-
     /// Float to integer. The conversions round towards zero and saturate, to
     /// 32 or 64 bits; the signed ones give the lowest integer for NaN, which
     /// `cr1` remembers to give 0 instead. The smaller types are clamped from
@@ -2110,7 +2068,6 @@ mod tests {
         assert_eq!(with_offset(bc(0, EQ, true), -64), 0x4182_ffc0);
         assert_eq!(with_offset(bc(0, UN, false), 8), 0x4083_0008);
         assert_eq!(with_offset(bc(1, UN, true), 8), 0x4187_0008);
-        assert_eq!(with_offset(BDNZ, -4), 0x4200_fffc);
         assert_eq!(enc_d(TDEQI, 0, r5, 0), 0x0885_0000);
         assert_eq!(enc_x(TDEQ, 0, r5, R0), 0x7c85_0088);
         assert_eq!((BCTR, BCTRL, BLR, SC, TRAP), (0x4e80_0420, 0x4e80_0421, 0x4e80_0020, 0x4400_0002, 0x7fe0_0008));

@@ -13,6 +13,7 @@
 
 use crate::frame::Frame;
 use ryvex_asm::RiscvField as Field;
+pub use ryvex_codegen::frame::FrameRef;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg, Sibling};
 use ryvex_codegen::switches::{End, Tables};
@@ -322,18 +323,6 @@ pub enum Width {
     X,
     S,
     D,
-}
-
-/// Where a value of the frame is: a slot of the IR, or a spill slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameRef {
-    Slot(u32),
-    Spill(u32),
-    /// The n-th 8-byte argument passed on the stack to this function.
-    InArg(u32),
-    /// The bytes of the arguments passed on the stack to this function,
-    /// this many from the first (RISC-V 32, whose words are of 4 bytes).
-    InArgAt(u32),
 }
 
 /// What [`Inst::Asm`] holds.
@@ -1344,11 +1333,11 @@ impl Asm {
                 // Rounded in what the frame keeps for it: `t3` only.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
                 let d = r(dst);
-                self.add_off(d, frame.base(), frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.add_off(d, frame.base(SP, S0), frame.offset(FrameRef::Slot(*i)) + bias as i32);
                 self.li(AT, -(round as i64));
                 self.alu(AluOp::And, d, d, AT);
             }
-            Inst::LeaFrame { dst, at } => self.add_off(r(dst), frame.base(), frame.offset(*at)),
+            Inst::LeaFrame { dst, at } => self.add_off(r(dst), frame.base(SP, S0), frame.offset(*at)),
             Inst::StackAlloc { size, align, dst } => {
                 let (n, d) = (r(size), r(dst));
                 let extra = align.saturating_sub(16) as i32;
@@ -1364,8 +1353,8 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mv(r(dst), SP),
             Inst::WriteSp { src } => self.mv(SP, r(src)),
-            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), frame.base(), frame.offset(*at)),
-            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), frame.base(), frame.offset(*at)),
+            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), frame.base(SP, S0), frame.offset(*at)),
+            Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), frame.base(SP, S0), frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
@@ -1713,6 +1702,7 @@ mod tests {
             home: 0,
             pointer: false,
             dynamic: false,
+            reach: 2048,
         };
         let mode = |inst: Inst| {
             let mut asm = Asm::new(0, vec![]);
@@ -1833,6 +1823,7 @@ mod tests {
             home: 0,
             pointer: false,
             dynamic: false,
+            reach: 2048,
         };
         let run = |fill: usize| {
             let mut a = Asm::new(2, vec![]);
@@ -1872,6 +1863,7 @@ mod tests {
             home: 0,
             pointer: false,
             dynamic: false,
+            reach: 2048,
         };
         let mut a = Asm::new(2, vec![]);
         a.emit(&Inst::TableJump { index: Reg::phys(10), table: 0, targets: [0, 1, 0].into() }, &frame, None);

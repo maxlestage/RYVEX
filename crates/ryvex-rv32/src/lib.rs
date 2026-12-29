@@ -71,13 +71,14 @@
 pub mod atomics;
 pub mod lower;
 
+use ryvex_codegen::frame::Moves;
 use ryvex_codegen::int64::{Helper, Names};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc;
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
-use ryvex_rv64::frame::Frame;
+use ryvex_rv64::frame;
 use ryvex_rv64::inst::*;
 use ryvex_rv64::regs::Regs;
 
@@ -145,7 +146,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     let mut skipped = repeat_heads(&mut lowered.code.blocks);
     straighten(&mut lowered.code.blocks, &mut skipped);
     let frame =
-        Frame::new(&prepared.func, "RISC-V 32", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, true)?;
+        frame::of(&prepared.func, "RISC-V 32", &lowered.slots, &lowered.slot_values, lowered.outgoing, &alloc, true)?;
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -153,7 +154,7 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
         asm.gotos = gotos;
-        asm.prologue(&frame);
+        asm.enter(&frame);
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -178,13 +179,18 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                 map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => {
-                        Some(Loc::Mem(frame.base() as u16, frame.offset(FrameRef::Spill(k))))
+                        Some(Loc::Mem(frame.base(SP, S0) as u16, frame.offset(FrameRef::Spill(k))))
                     }
                 });
                 // The slots of the IR, at their place in the frame, rounded for
                 // those aligned beyond the frame.
                 map.slots(lowered.slot_values.iter().map(|&(k, v)| {
-                    Slot::new(v, frame.base() as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                    Slot::new(
+                        v,
+                        frame.base(SP, S0) as u16,
+                        frame.offset(FrameRef::Slot(k)),
+                        &frame.slot_places[k as usize],
+                    )
                 }));
                 map.frame(Arch::Riscv32, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());

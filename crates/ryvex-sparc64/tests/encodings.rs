@@ -296,29 +296,12 @@ fn instructions_as_llvm_mc_assembles_them() {
         ),
         (fstore(STF, 3), "st %f0, [%o1+3]".into()),
         (fstore(STDF, 70000), "sethi 68, %g1\nor %g1, 368, %g1\nstd %f0, [%o1+%g1]".into()),
-        (
-            Inst::Slot { dst: o0, slot: 0, size: 12 },
-            "add %fp, 2015, %o0\nstx %g0, [%o0+0]\nstw %g0, [%o0+8]".into(),
-        ),
-        (
-            Inst::Slot { dst: o0, slot: 1, size: 2000 },
-            "add %fp, 15, %o0\nmov 2000, %g1\n1: subcc %g1, 8, %g1\nstx %g0, [%o0+%g1]\nbne %xcc, 1b\nnop".into(),
-        ),
-        (
-            Inst::Slot { dst: o0, slot: 2, size: 7 },
-            "sethi 4, %g1\nxor %g1, -857, %g1\nadd %fp, %g1, %o0\nstw %g0, [%o0+0]\nsth %g0, [%o0+4]\nstb %g0, [%o0+6]".into(),
-        ),
-        (Inst::Slot { dst: o0, slot: 3, size: 0 }, "sethi 4, %g1\nxor %g1, -865, %g1\nadd %fp, %g1, %o0".into()),
+        (Inst::Slot { dst: o0, slot: 0 }, "add %fp, 2015, %o0".into()),
+        (Inst::Slot { dst: o0, slot: 1 }, "add %fp, 15, %o0".into()),
+        (Inst::Slot { dst: o0, slot: 2 }, "sethi 4, %g1\nxor %g1, -857, %g1\nadd %fp, %g1, %o0".into()),
+        (Inst::Slot { dst: o0, slot: 3 }, "sethi 4, %g1\nxor %g1, -865, %g1\nadd %fp, %g1, %o0".into()),
         // Aligned to 64 in the 68 bytes from the frame address - 96.
-        (
-            Inst::Slot { dst: o0, slot: 4, size: 20 },
-            (0..8).fold("add %fp, 1951, %o0".to_string(), |text, i| format!("{text}\nstx %g0, [%o0+{}]", 8 * i))
-                + "\nstw %g0, [%o0+64]\nadd %o0, 48, %o0\nmov -64, %g1\nand %o0, %g1, %o0",
-        ),
-        (
-            Inst::Slot { dst: o0, slot: 0, size: 64 },
-            (0..8).fold("add %fp, 2015, %o0".to_string(), |text, i| format!("{text}\nstx %g0, [%o0+{}]", 8 * i)),
-        ),
+        (Inst::Slot { dst: o0, slot: 4 }, "add %fp, 1999, %o0\nmov -64, %g1\nand %o0, %g1, %o0".into()),
         (Inst::LoadFrame { w: Width::X, dst: o0, at: FrameRef::Spill(1) }, "ldx [%fp+2023], %o0".into()),
         (Inst::LoadFrame { w: Width::D, dst: f0, at: FrameRef::Spill(0) }, "ldd [%fp+2031], %f0".into()),
         (Inst::LoadFrame { w: Width::D, dst: f0, at: FrameRef::Slot(2) }, "sethi 4, %g1\nxor %g1, -857, %g1\nldd [%fp+%g1], %f0".into()),

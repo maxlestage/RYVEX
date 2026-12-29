@@ -9,7 +9,7 @@
 
 use ryvex_codegen::Backend;
 use ryvex_ir::{Module, parse, verify};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,20 +91,6 @@ fn name(reg: u8) -> String {
     if reg < 32 { format!("R{reg}") } else { format!("F{}_64", reg - 32) }
 }
 
-/// A row of rules as `llvm-dwarfdump` prints it.
-fn row(cfa: (u8, i64), saved: &BTreeMap<u8, i64>) -> String {
-    let mut s = format!("CFA={}", name(cfa.0));
-    if cfa.1 != 0 {
-        s += &format!("{:+}", cfa.1);
-    }
-    let regs: Vec<String> = saved.iter().map(|(&r, &at)| format!("{}=[CFA{at:+}]", name(r))).collect();
-    if !regs.is_empty() {
-        s += ": ";
-        s += &regs.join(", ");
-    }
-    s
-}
-
 /// `op rd, rj, si12`, its fields.
 fn i12(w: u32) -> (u32, u8, u8, i64) {
     (w >> 22, (w & 31) as u8, ((w >> 5) & 31) as u8, (((w >> 10) & 0xfff) as i64) << 52 >> 52)
@@ -116,98 +102,106 @@ const ST_D: u32 = 0x0a7;
 const FLD_D: u32 = 0x0ae;
 const FST_D: u32 = 0x0af;
 
-fn enc(op: u32, rd: u8, rj: u8, imm: i64) -> u32 {
-    (op << 22) | (((imm as u32) & 0xfff) << 10) | ((rj as u32) << 5) | rd as u32
+/// What the code of a function did so far, as offsets from the address of
+/// its frame, the stack pointer at its entry: where sp, fp and t7 point (or
+/// what t7 is, a constant), what the stack holds of the registers of the
+/// caller, and which of these have the value they had.
+#[derive(Clone)]
+struct Machine {
+    at: BTreeMap<u8, i64>,
+    t7: i64,
+    memory: BTreeMap<i64, u8>,
+    kept: BTreeSet<u8>,
 }
 
-/// `or rd, rj, zero`.
-fn mv(rd: u8, rj: u8) -> u32 {
-    0x0015_0000 | ((rj as u32) << 5) | rd as u32
-}
-
-/// The end of every epilogue: `ld.d ra, fp, -8; or t7, fp, zero;
-/// ld.d fp, t7, -16; or sp, t7, zero; jirl zero, ra, 0`.
-fn tail() -> [u32; 5] {
-    [enc(LD_D, RA, FP, -8), mv(T7, FP), enc(LD_D, FP, T7, -16), mv(SP, T7), 0x4c00_0000 | ((RA as u32) << 5)]
-}
-
-/// The rules each instruction of a function must have, from what its code
-/// does: the prologue (`addi.d sp, sp, -16; st.d ra, sp, 8; st.d fp, sp, 0;
-/// addi.d fp, sp, 16`, the frame, then a store of each register the
-/// function saves), the body, and the epilogues (a load of each register
-/// saved, then [`tail`]). One that needs no frame has none, and no rule but
-/// those of its entry.
-fn expected(code: &[u8]) -> Vec<String> {
-    let words: Vec<u32> = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    if words.iter().all(|w| i12(*w) != (ADDI_D, SP, SP, -16)) {
-        let moved = |w: &u32| matches!(i12(*w), (ADDI_D, SP, ..) | (ST_D | FST_D | LD_D | FLD_D, _, SP | FP, _));
-        assert!(!words.iter().any(moved), "{words:x?}");
-        return vec![row((SP, 0), &BTreeMap::new()); words.len()];
+impl Machine {
+    fn at_entry() -> Machine {
+        let kept = [RA, FP].into_iter().chain(23..32).chain(32 + 24..64).collect();
+        Machine { at: BTreeMap::from([(SP, 0)]), t7: 0, memory: BTreeMap::new(), kept }
     }
-    assert_eq!(
-        words[..4],
-        [enc(ADDI_D, SP, SP, -16), enc(ST_D, RA, SP, 8), enc(ST_D, FP, SP, 0), enc(ADDI_D, FP, SP, 16)]
-    );
-    let mut out = vec![];
-    let mut cfa = (SP, 0);
-    let mut saved = BTreeMap::new();
-    out.push(row(cfa, &saved));
-    cfa.1 = 16;
-    out.push(row(cfa, &saved));
-    saved.insert(RA, -8);
-    out.push(row(cfa, &saved));
-    saved.insert(FP, -16);
-    out.push(row(cfa, &saved));
-    cfa = (FP, 0);
-    // The frame: sp moves (through t7 when the size takes more than 12
-    // bits), which changes nothing; then the registers saved below fp.
-    let sub_sp = 0x0011_8000 | ((T7 as u32) << 10) | ((SP as u32) << 5) | SP as u32;
-    let mut i = 4;
-    loop {
-        let (op, rd, rj, _) = i12(words[i]);
-        let moves = (op == ADDI_D && rd == SP && rj == SP) || words[i] == sub_sp;
-        if !moves && (rd != T7 || matches!(op, ST_D | FST_D)) {
-            break;
+
+    /// Checks a row of `llvm-dwarfdump`: it finds the frame, and each
+    /// register of the caller, in its place or where it is.
+    fn check(&self, row: &str, what: &str) {
+        let (cfa, saved) = row.split_once(": ").unwrap_or((row, ""));
+        let cfa = cfa.strip_prefix("CFA=").unwrap();
+        let (reg, off) = cfa.split_once('+').unwrap_or((cfa, "0"));
+        let found = self.at.iter().find(|r| name(*r.0) == reg).map(|r| r.1 + off.parse::<i64>().unwrap());
+        assert_eq!(found, Some(0), "{what}: {row}");
+        let mut listed = BTreeSet::new();
+        for rule in saved.split(", ").filter(|r| !r.is_empty()) {
+            let (reg, at) = rule.split_once("=[CFA").unwrap();
+            let r =
+                *self.memory.get(&at.trim_end_matches(']').parse().unwrap()).unwrap_or_else(|| panic!("{what}: {row}"));
+            assert_eq!(name(r), reg, "{what}: {row}");
+            listed.insert(r);
         }
-        out.push(row(cfa, &saved));
-        i += 1;
-    }
-    while let (op @ (ST_D | FST_D), r, FP, off) = i12(words[i]) {
-        out.push(row(cfa, &saved));
-        saved.insert(if op == FST_D { r + 32 } else { r }, off);
-        i += 1;
-    }
-    let body = saved.clone();
-    let mut regs: Vec<(u8, i64)> = body.iter().map(|(&r, &o)| (r, o)).filter(|r| r.0 != RA && r.0 != FP).collect();
-    regs.sort_by_key(|r| -r.1);
-    while i < words.len() {
-        if words[i..].starts_with(&tail()) {
-            // The registers saved come back just before.
-            let loads: Vec<(u8, i64)> = words[i - regs.len()..i]
-                .iter()
-                .map(|&w| match i12(w) {
-                    (LD_D, r, FP, off) => (r, off),
-                    (FLD_D, r, FP, off) => (r + 32, off),
-                    _ => panic!("{w:#010x} before an epilogue at {:#x}", 4 * i),
-                })
-                .collect();
-            assert_eq!(loads, regs);
-            let mut state = BTreeMap::from([(RA, -8), (FP, -16)]);
-            out.push(row((FP, 0), &state));
-            state.remove(&RA);
-            out.push(row((FP, 0), &state));
-            out.push(row((T7, 0), &state));
-            state.remove(&FP);
-            out.push(row((T7, 0), &state));
-            out.push(row((SP, 0), &state));
-            i += 5;
-        } else {
-            out.push(row(cfa, &body));
-            i += 1;
+        for r in Machine::at_entry().kept {
+            assert!(listed.contains(&r) || self.kept.contains(&r), "{what}: {} in {row}", name(r));
         }
     }
-    out
+
+    /// Runs an instruction, of those that touch the frame.
+    fn step(&mut self, w: u32, body: &mut Option<Machine>) {
+        let (op, rd, rj, imm) = i12(w);
+        let place = self.at.get(&SP).map(|sp| sp + imm).filter(|_| rj == SP);
+        match op {
+            _ if w == 0x4c00_0000 | u32::from(RA) << 5 || w >> 26 == 0x14 => {
+                // The return, and `b`, a jump: after a return, the state of
+                // the body again.
+                if let Some(b) = body.take() {
+                    *self = b;
+                }
+            }
+            _ if w >> 26 == 0x15 || w >> 26 == 0x13 && rd == RA => {
+                self.kept.remove(&RA);
+            }
+            ADDI_D if rd == SP || rd == FP && rj == SP && self.memory.values().any(|&r| r == FP) => {
+                let to = self.at.get(&rj).map(|a| a + imm);
+                if rd == SP && to > self.at.get(&SP).copied() {
+                    body.get_or_insert(self.clone());
+                }
+                self.kept.remove(&rd);
+                match to {
+                    Some(to) => self.at.insert(rd, to),
+                    None => self.at.remove(&rd),
+                };
+            }
+            // `lu12i.w` and `ori` of t7, then a sum or a difference with sp.
+            _ if w >> 25 == 0x0a && rd == T7 => self.t7 = i64::from(((w << 7) as i32 >> 12) << 12),
+            0x00e if rd == T7 => self.t7 = (if rj == T7 { self.t7 } else { 0 }) | imm & 0xfff,
+            _ if matches!(w, SUB_SP | ADD_SP) => {
+                if w == ADD_SP {
+                    body.get_or_insert(self.clone());
+                }
+                let by = if w == ADD_SP { self.t7 } else { -self.t7 };
+                *self.at.get_mut(&SP).unwrap() += by;
+            }
+            // `or sp, rj, zero`, a stack pointer that the program kept.
+            _ if w & !(31 << 5) == 0x0015_0000 | u32::from(SP) => {
+                self.at.remove(&SP);
+            }
+            ST_D | FST_D if let Some(at) = place => {
+                let r = if op == FST_D { rd + 32 } else { rd };
+                if self.kept.contains(&r) && body.is_none() && !self.memory.contains_key(&at) {
+                    self.memory.insert(at, r);
+                }
+            }
+            LD_D | FLD_D if let Some(at) = place => {
+                let r = if op == FLD_D { rd + 32 } else { rd };
+                if self.memory.get(&at) == Some(&r) {
+                    body.get_or_insert(self.clone());
+                    self.kept.insert(r);
+                }
+            }
+            _ => {}
+        }
+    }
 }
+
+/// `sub.d sp, sp, t7` and `add.d sp, sp, t7`.
+const SUB_SP: u32 = 0x0011_8000 | ADD_SP & 0x7fff;
+const ADD_SP: u32 = 0x0010_8000 | (T7 as u32) << 10 | (SP as u32) << 5 | SP as u32;
 
 /// Writes the object of a module, reads its tables back and checks the
 /// rules of every function against its code; the relocations of the tables
@@ -223,10 +217,12 @@ fn check_rules(m: &Module, dir: &TempDir, name: &str) {
         assert_eq!(e.end - e.start, f.code.len() as u64, "{name}: the range of @{}", f.name);
         let personality = m.function(&f.name).unwrap().uses_unwind();
         assert_eq!(e.lsda, personality, "{name}: the landing pads of @{}", f.name);
-        for (i, want) in expected(&f.code).iter().enumerate() {
+        let (mut machine, mut body) = (Machine::at_entry(), None);
+        for (i, w) in f.code.chunks(4).enumerate() {
             let at = e.start + 4 * i as u64;
-            let have = e.rows.iter().rev().find(|r| r.0 <= at).map(|r| r.1.as_str());
-            assert_eq!(have, Some(want.as_str()), "{name}: @{} at {:#x}", f.name, at - e.start);
+            let have = &e.rows.iter().rev().find(|r| r.0 <= at).expect("a rule from the entry").1;
+            machine.check(have, &format!("{name}: @{} at {:#x}", f.name, at - e.start));
+            machine.step(u32::from_le_bytes(w.try_into().unwrap()), &mut body);
             checked += 1;
         }
     }
