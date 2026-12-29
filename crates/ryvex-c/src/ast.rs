@@ -144,7 +144,10 @@ pub enum ExprKind {
     SysWrite(Vec<Expr>),
     /// `sys exit(status)` of the IR.
     SysExit(Box<Expr>),
-    /// Stops the program (`__builtin_trap`, `__builtin_unreachable`).
+    /// The program never comes there (`__builtin_unreachable`): it stops if
+    /// it does.
+    Unreachable,
+    /// Stops the program (`__builtin_trap`).
     Trap,
     /// `alloca(size)`, `__builtin_alloca` and
     /// `__builtin_alloca_with_align`: memory of the stack, of the size given
@@ -219,6 +222,9 @@ pub enum UpdateOp {
 /// The builtin functions computed without a call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Builtin {
+    /// The number of elements of an array of variable length, which is not
+    /// 0 nor below ([`crate::sanitize`]).
+    VlaLength,
     /// The memory at an address is wanted soon, to be written or only read,
     /// and kept close from 0 (not) to 3 (the most).
     Prefetch {
@@ -295,7 +301,7 @@ impl ExprKind {
         let of = |all: &[&Expr]| all.iter().map(|e| e.height).max().unwrap_or(0);
         let all = |list: &[Expr]| list.iter().map(|e| e.height).max().unwrap_or(0);
         match self {
-            Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Register(_) | Trap => 0,
+            Int(_) | Float(_) | Quad(_) | Str(_) | Local(_) | Global(_) | Register(_) | Unreachable | Trap => 0,
             VaArgPack | VaArgPackLen => 0,
             Unary(_, a) | IncDec(_, _, a, _) | Member(a, _) | Deref(a) | Addr(a) | Cast(a) | Decay(a) => a.height,
             VaStart(a) | VaArg(a) | SysExit(a) | Alloca(a, ..) | Splat(a) | ConvertVector(a) => a.height,
@@ -742,6 +748,12 @@ pub struct Unit {
     /// fused where the target has the instruction (`-ffp-contract=`; see
     /// [`crate::Options::fp_contract`]), where no pragma says otherwise.
     pub fp_contract: FpContract,
+    /// The tests its functions get ([`crate::Options::sanitize`]), but
+    /// those a function does without (`no_sanitize`), and the names of its
+    /// places.
+    pub sanitize: crate::sanitize::Sanitize,
+    pub unsanitized: HashMap<Rc<str>, crate::sanitize::Checks>,
+    pub places: crate::sanitize::Places,
     /// The variables declared `_Thread_local`, by symbol.
     pub thread_locals: HashSet<Rc<str>>,
     /// The variables declared with the name of a type that gives them an

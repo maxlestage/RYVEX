@@ -1552,11 +1552,28 @@ impl Types {
                 Type::Func(f) => format!("{} (*)({})", self.name(&f.ret), self.params(f)),
                 p => format!("{} *", self.name(p)),
             },
-            Type::Array(e, n) => match n {
-                Some(n) => format!("{}[{n}]", self.name(e)),
-                None => format!("{}[]", self.name(e)),
-            },
-            Type::Vla(e, _) => format!("{}[*]", self.name(e)),
+            // The lengths of an array of arrays, the outer one first.
+            Type::Array(..) | Type::Vla(..) => {
+                let (mut lengths, mut e) = (String::new(), t);
+                loop {
+                    e = match e {
+                        Type::Array(e, Some(n)) => {
+                            lengths.push_str(&format!("[{n}]"));
+                            e
+                        }
+                        Type::Array(e, None) => {
+                            lengths.push_str("[]");
+                            e
+                        }
+                        Type::Vla(e, _) => {
+                            lengths.push_str("[*]");
+                            e
+                        }
+                        _ => break,
+                    };
+                }
+                format!("{}{lengths}", self.name(e))
+            }
             Type::Func(f) => {
                 let conv = match f.conv {
                     ryvex_ir::Conv::Win64 => " __attribute__((ms_abi))",

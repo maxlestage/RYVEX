@@ -331,6 +331,15 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     if let Some(query) = &line.query {
         return driver::answer(query, &line);
     }
+    // What the tests of -fsanitize= call: an object of the program, or in its
+    // module, where RYVEX links it alone.
+    let with_tests = line.stage == Stage::Link && line.opts.sanitize.speaks();
+    let alone = matches!(line.opts.os, Os::Windows | Os::Macos) && !line.mingw;
+    let without = |a| matches!(a, "-nostdlib" | "-nodefaultlibs" | "-r");
+    let of_file = |i: &Input| matches!(i, Input::C(_)) || matches!(i, Input::Link(a) if !a.starts_with('-'));
+    if with_tests && !alone && line.inputs.iter().any(of_file) && !line.link_args().any(without) {
+        line.inputs.push(Input::C(Source::Tests));
+    }
     // What the units are told of it; where it is refused, below.
     line.opts.position = position_model(&line, line.opts.target()).unwrap_or_default();
     let opts = &line.opts;
@@ -462,7 +471,9 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];
+    let tests = tests_options(opts);
     for (i, source) in sources.iter().enumerate() {
+        let opts = if matches!(source, Source::Tests) { &tests } else { opts };
         if let Source::Assembly { text, preprocessed } = source {
             let mut files = vec![];
             let object = match assemble(&line, text, *preprocessed, &mut files) {
@@ -498,6 +509,15 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
         };
         for warning in &compiled.warnings {
             eprintln!("{warning}");
+        }
+        let mut key = key;
+        if with_tests && alone {
+            let runtime = ryvex_c::preprocess_unit_str("<tests>", ryvex_c::sanitize::RUNTIME, &tests);
+            match runtime.and_then(ryvex_c::lower) {
+                Ok(runtime) => ryvex_c::sanitize::join(&mut compiled.module, runtime.module),
+                Err(diags) => return failed(&diags),
+            }
+            key = None;
         }
         if let Some(key) = &key {
             incremental.unit(&[key]);
@@ -698,6 +718,26 @@ fn link_mingw(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Re
     crate::mingw::link(&request, pieces).map(|_| ())
 }
 
+/// The options the functions of the tests are compiled with
+/// ([`Source::Tests`]): those of the program for its target, without what it
+/// says of its own code.
+fn tests_options(o: &ryvex_c::Options) -> ryvex_c::Options {
+    ryvex_c::Options {
+        includes: vec![],
+        macros: vec![],
+        defines: vec![],
+        undefines: vec![],
+        sanitize: Default::default(),
+        instrument: false,
+        fill_locals: None,
+        standard: ryvex_c::Standard::C17,
+        iso: false,
+        regparm: 0,
+        opt: o.opt.max(ryvex_opt::Level::O1),
+        ..o.clone()
+    }
+}
+
 /// The files a rule of make names: those of the system too with `-M` and
 /// `-MD`, not with `-MM` and `-MMD`.
 fn dependencies(line: &Line, deps: &driver::Deps, files: &[(String, PathBuf)]) -> Vec<String> {
@@ -715,6 +755,9 @@ fn write_rule(
     alone: bool,
 ) -> Result<(), String> {
     let Some(deps) = &line.deps else { return Ok(()) };
+    if matches!(source, Source::Tests) {
+        return Ok(());
+    }
     let rule = driver::rule(deps, &target.display().to_string(), &dependencies(line, deps, files));
     let path = deps_file(deps, line.out.as_deref().filter(|_| alone), &source.stem());
     std::fs::write(&path, rule).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -761,6 +804,7 @@ fn assemble(
             ryvex_asm::file::text(&bytes)
         }
         Source::Stdin(t) => t.clone(),
+        Source::Tests => return Err("internal error: the tests are C".into()),
         Source::Assembly { .. } => unreachable!("not in each other"),
     };
     assembled(line, machine, &text, &name, false)?.write().map_err(|e| format!("{name}: {e}"))
@@ -835,6 +879,7 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
             let defined = match source {
                 Source::File(p) => ryvex_c::macro_definitions(&source.name(), Some(p), &opts),
                 Source::Stdin(t) => ryvex_c::macro_definitions_of("<stdin>", None, t, &opts),
+                Source::Tests => unreachable!("of a program linked alone"),
                 Source::Assembly { .. } => unreachable!("seen above"),
             };
             match defined {
@@ -849,6 +894,7 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
         let pre = match source {
             Source::File(p) => ryvex_c::preprocess_unit(p, &opts),
             Source::Stdin(t) => ryvex_c::preprocess_unit_str("<stdin>", t, &opts),
+            Source::Tests => unreachable!("of a program linked alone"),
             Source::Assembly { .. } => unreachable!("seen above"),
         };
         let pre = match pre {
@@ -1164,6 +1210,7 @@ fn front_end(
     let pre = match source {
         Source::File(file) => ryvex_c::preprocess_unit(file, opts)?,
         Source::Stdin(text) => ryvex_c::preprocess_unit_str("<stdin>", text, opts)?,
+        Source::Tests => ryvex_c::preprocess_unit_str("<tests>", ryvex_c::sanitize::RUNTIME, opts)?,
         Source::Assembly { .. } => unreachable!("assembled apart"),
     };
     *files = unit_files(&pre);

@@ -39,6 +39,7 @@
 //! default (see `ryvex_c::fortify`).
 
 use ryvex_c::FpContract;
+use ryvex_c::sanitize::Checks;
 use ryvex_codegen::arm::Profile;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::pic::Model;
@@ -209,6 +210,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    AArch64: the general registers a function used (or all), or those of the
                    arguments among them, and that its caller does not expect back, are made
                    0 before it returns
+  -fsanitize=undefined   the program looks for what C leaves undefined where it runs,
+                   says the place and the values, and goes on: overflows of signed
+                   integers, divisions by zero, shifts, indices out of an array, null
+                   and misaligned pointers, floats out of an integer, lengths of
+                   arrays... or some of them by name (-fsanitize=null,shift,
+                   -fno-sanitize=alignment); -fno-sanitize-recover=NAMES stops the
+                   program there, -fsanitize-trap=NAMES without a word nor a function
   -finstrument-functions   each function calls __cyg_profile_func_enter first and
                    __cyg_profile_func_exit last, with its address and the one it returns
                    to, but for those with the attribute no_instrument_function
@@ -388,6 +396,9 @@ pub enum Source {
         text: Box<Source>,
         preprocessed: bool,
     },
+    /// What the tests of `-fsanitize=` call ([`ryvex_c::sanitize::RUNTIME`]),
+    /// linked with the program.
+    Tests,
 }
 
 impl Source {
@@ -396,6 +407,7 @@ impl Source {
         match self {
             Source::File(p) => p.display().to_string(),
             Source::Stdin(_) => "<stdin>".into(),
+            Source::Tests => "<tests>".into(),
             Source::Assembly { text, .. } => text.name(),
         }
     }
@@ -406,6 +418,7 @@ impl Source {
         match self {
             Source::File(p) => p.file_stem().and_then(|s| s.to_str()).unwrap_or("a").to_string(),
             Source::Stdin(_) => "-".into(),
+            Source::Tests => "ubsan".into(),
             Source::Assembly { text, .. } => text.stem(),
         }
     }
@@ -1586,6 +1599,33 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             "-ftrivial-auto-var-init=uninitialized" => o.fill_locals = None,
             _ if a.starts_with("-ftrivial-auto-var-init=") => {
                 return Err(format!("{a}: the variables are made zero, pattern, or left uninitialized"));
+            }
+            // The tests of what C leaves undefined.
+            _ if a.starts_with("-fsanitize=") => {
+                let these = Checks::parse(&a["-fsanitize=".len()..], false).map_err(|e| format!("{a}: {e}"))?;
+                o.sanitize.checks = o.sanitize.checks.with(these);
+            }
+            _ if a.starts_with("-fno-sanitize=") => {
+                let these = Checks::parse(&a["-fno-sanitize=".len()..], true)?;
+                o.sanitize.checks = o.sanitize.checks.without(these);
+            }
+            "-fsanitize-trap" | "-fsanitize-undefined-trap-on-error" => o.sanitize.trap = Checks::ALL,
+            "-fno-sanitize-trap" => o.sanitize.trap = Checks::NONE,
+            _ if a.starts_with("-fsanitize-trap=") => {
+                o.sanitize.trap = o.sanitize.trap.with(Checks::parse(&a["-fsanitize-trap=".len()..], true)?);
+            }
+            _ if a.starts_with("-fno-sanitize-trap=") => {
+                o.sanitize.trap = o.sanitize.trap.without(Checks::parse(&a["-fno-sanitize-trap=".len()..], true)?);
+            }
+            "-fno-sanitize-recover" => o.sanitize.fatal = Checks::ALL,
+            "-fsanitize-recover" => o.sanitize.fatal = Checks::NONE,
+            _ if a.starts_with("-fno-sanitize-recover=") => {
+                let these = Checks::parse(&a["-fno-sanitize-recover=".len()..], true)?;
+                o.sanitize.fatal = o.sanitize.fatal.with(these);
+            }
+            _ if a.starts_with("-fsanitize-recover=") => {
+                let these = Checks::parse(&a["-fsanitize-recover=".len()..], true)?;
+                o.sanitize.fatal = o.sanitize.fatal.without(these);
             }
             "-finstrument-functions" => o.instrument = true,
             "-fno-instrument-functions" => o.instrument = false,

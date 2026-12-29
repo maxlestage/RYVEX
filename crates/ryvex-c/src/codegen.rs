@@ -73,6 +73,7 @@ mod atomic;
 mod complex;
 mod half;
 mod neon;
+mod sanitize;
 mod simd;
 
 use crate::FpContract;
@@ -80,6 +81,7 @@ use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
+use crate::sanitize::Checks;
 use crate::types::{BitUnit, FuncType, IntKind, Type, Types, promote};
 use ryvex_codegen::cpu;
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
@@ -334,6 +336,9 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         }
         module.functions.push(fg.func);
     }
+    // Those of the tests are the same in several functions.
+    let mut known = HashSet::new();
+    extra.retain(|d| known.insert(d.name.clone()));
     module.data.extend(extra);
     module.fixed =
         named.into_iter().filter(|(s, fixed)| *fixed && !defined.contains(s)).map(|(s, _)| s.to_string()).collect();
@@ -1020,6 +1025,10 @@ struct FnGen<'a> {
     /// [`FnGen::whole_fast`], and no pragma met that says otherwise
     /// ([`Lines::fast_contract`]).
     fast_kept: bool,
+    /// The tests the function gets ([`crate::sanitize`]).
+    sanitize: crate::sanitize::Sanitize,
+    /// What the place lowered next is reached for, where a test wants it.
+    reach: Option<sanitize::Reach>,
 }
 
 impl Emit for FnGen<'_> {
@@ -1166,6 +1175,11 @@ impl<'a> FnGen<'a> {
             contract: def.contract.unwrap_or(unit.fp_contract),
             whole_fast: whole_fast(unit, def),
             fast_kept: whole_fast(unit, def),
+            sanitize: {
+                let less = unit.unsanitized.get(def.origin()).copied().unwrap_or_default();
+                crate::sanitize::Sanitize { checks: unit.sanitize.checks.without(less), ..unit.sanitize }
+            },
+            reach: None,
             pins: HashMap::new(),
         }
     }
@@ -4360,6 +4374,7 @@ impl<'a> FnGen<'a> {
     }
 
     fn place(&mut self, e: &Expr) -> Result<LV> {
+        let reach = self.reach.take();
         let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
         match &e.kind {
             // An array of variable length is where its slot says.
@@ -4383,13 +4398,38 @@ impl<'a> FnGen<'a> {
                     let off = (k as i64).wrapping_mul(*scale as i64);
                     if off.unsigned_abs() < 1 << 20 {
                         let base = self.rval(q)?;
+                        if !self.sanitize.checks.is_none() {
+                            let at = self.iconst(self.index_type(), k as i64);
+                            self.sanitize_index(q, i, at, true, e.loc);
+                            if off != 0 {
+                                let by = self.iconst(self.index_type(), off);
+                                let sum = self.ptr_add_const(base, off);
+                                self.sanitize_offset(q, (base, by, sum), Some(i), e.loc);
+                            }
+                            self.sanitize_reach(reach, p, base, off, e);
+                        }
                         return Ok(LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
                     }
                 }
+                // The index of an element, not one past the last.
+                if self.looks_for(Checks::BOUNDS)
+                    && let ExprKind::PtrAdd(q, i, scale) = &p.kind
+                {
+                    let base = self.rval(q)?;
+                    let at = self.rval(i)?;
+                    self.sanitize_index(q, i, at, true, e.loc);
+                    let off = self.scale(at, *scale);
+                    let sum = self.ptr_add(base, off);
+                    self.sanitize_offset(q, (base, off, sum), Some(i), e.loc);
+                    self.sanitize_reach(reach, p, sum, 0, e);
+                    return plain(sum);
+                }
                 let base = self.rval(p)?;
+                self.sanitize_reach(reach, p, base, 0, e);
                 plain(base)
             }
             ExprKind::Member(b, f) => {
+                self.reach = Some(sanitize::Reach::Member);
                 let mut lv = self.lvalue(b)?;
                 lv.off += f.place() as i64;
                 lv.bits = f.unit;
@@ -5170,6 +5210,7 @@ impl<'a> FnGen<'a> {
                 {
                     return Ok(RV::Val(v));
                 }
+                self.reach = (!ty.is_array()).then_some(sanitize::Reach::Load);
                 let lv = self.lvalue(e)?;
                 if lv.volatile && ty.is_aggregate_value() {
                     // The value of a volatile structure: one read of it.
@@ -5187,7 +5228,9 @@ impl<'a> FnGen<'a> {
                 } else if ty.is_void() {
                     RV::None
                 } else {
-                    RV::Val(self.load_lv(lv, ty))
+                    let v = self.load_lv(lv, ty);
+                    self.sanitize_bool(v, ty, e.loc);
+                    RV::Val(v)
                 }
             }
             ExprKind::Decay(x) | ExprKind::Addr(x) => {
@@ -5208,6 +5251,7 @@ impl<'a> FnGen<'a> {
                 RV::Val(match op {
                     UnOp::Neg if t.is_float() => self.push(Inst::Unary(IrUn::FNeg, v), Some(t)),
                     UnOp::Neg => {
+                        self.sanitize_neg(v, ty, e.loc);
                         let n = self.push(Inst::Unary(IrUn::Neg, v), Some(t));
                         self.bitint(n, ty)
                     }
@@ -5233,13 +5277,17 @@ impl<'a> FnGen<'a> {
                 }
                 let x = self.rval(a)?;
                 let y = self.rval(b)?;
+                self.sanitize_arith(*op, x, y, &a.ty, b, e.loc);
                 RV::Val(self.arith_c(*op, x, y, &a.ty))
             }
             ExprKind::PtrAdd(p, i, scale) => {
                 let pv = self.rval(p)?;
                 let iv = self.rval(i)?;
+                self.sanitize_index(p, i, iv, false, e.loc);
                 let off = self.scale(iv, *scale);
-                RV::Val(self.ptr_add(pv, off))
+                let sum = self.ptr_add(pv, off);
+                self.sanitize_offset(p, (pv, off, sum), Some(i), e.loc);
+                RV::Val(sum)
             }
             ExprKind::PtrDiff(a, b, scale) => {
                 let x = self.rval(a)?;
@@ -5283,6 +5331,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Assign(l, r) => {
                 if ty.is_aggregate_value() {
                     let src = self.mem(r)?;
+                    self.reach = Some(sanitize::Reach::Store);
                     let lv = self.lvalue(l)?;
                     let n = self.size(ty);
                     let a = self.types.align(ty);
@@ -5300,6 +5349,7 @@ impl<'a> FnGen<'a> {
                     return Ok(RV::Mem(if lv.volatile { src } else { self.lv_addr(lv) }));
                 }
                 let v = self.rval(r)?;
+                self.reach = Some(sanitize::Reach::Store);
                 let lv = self.lvalue(l)?;
                 self.store_lv(lv, v, ty);
                 RV::Val(self.assigned(lv, v, ty))
@@ -5324,6 +5374,7 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::CompoundAssign(op, l, r, comp, scale) => {
                 let rv = self.rval(r)?;
+                self.reach = Some(sanitize::Reach::Store);
                 let lv = self.lvalue(l)?;
                 let old = self.load_lv(lv, ty);
                 let new = if ty.is_pointer() {
@@ -5332,9 +5383,13 @@ impl<'a> FnGen<'a> {
                         let t = self.ty(off);
                         off = self.push(Inst::Unary(IrUn::Neg, off), Some(t));
                     }
-                    self.ptr_add(old, off)
+                    let sum = self.ptr_add(old, off);
+                    let by = (*op == ast::BinOp::Add).then_some(&**r);
+                    self.sanitize_offset(l, (old, off, sum), by, e.loc);
+                    sum
                 } else {
                     let o = self.conv(old, ty, comp);
+                    self.sanitize_arith(*op, o, rv, comp, r, e.loc);
                     let res = self.arith_c(*op, o, rv, comp);
                     self.conv(res, comp, ty)
                 };
@@ -5342,10 +5397,17 @@ impl<'a> FnGen<'a> {
                 RV::Val(self.assigned(lv, new, ty))
             }
             ExprKind::IncDec(prefix, inc, x, step) => {
+                self.reach = Some(sanitize::Reach::Store);
                 let lv = self.lvalue(x)?;
                 let old = self.load_lv(lv, ty);
                 let new = if ty.is_pointer() {
-                    self.ptr_add_const(old, if *inc { *step as i64 } else { -(*step as i64) })
+                    let by = if *inc { *step as i64 } else { -(*step as i64) };
+                    let sum = self.ptr_add_const(old, by);
+                    if self.looks_for(Checks::POINTER_OVERFLOW) {
+                        let by = self.iconst(self.index_type(), by);
+                        self.sanitize_offset(x, (old, by, sum), None, e.loc);
+                    }
+                    sum
                 } else if ty.is_float() {
                     let f = if ty.is_half() { self.widened_half(old, T::F32) } else { old };
                     let t = self.ty(f);
@@ -5357,6 +5419,8 @@ impl<'a> FnGen<'a> {
                     let o = self.conv(old, ty, &p);
                     let one = self.iconst(vt(&p), 1);
                     let op = if *inc { ast::BinOp::Add } else { ast::BinOp::Sub };
+                    // (Those narrower than `int` wrap when converted back.)
+                    self.sanitize_arith(op, o, one, &p, x, e.loc);
                     let r = self.arith_c(op, o, one, &p);
                     self.conv(r, &p, ty)
                 };
@@ -5433,7 +5497,10 @@ impl<'a> FnGen<'a> {
                     return Ok(RV::None);
                 }
                 match v {
-                    RV::Val(v) => RV::Val(self.conv(v, &x.ty, ty)),
+                    RV::Val(v) => {
+                        self.sanitize_cast(v, &x.ty, ty, e.loc);
+                        RV::Val(self.conv(v, &x.ty, ty))
+                    }
                     other => other,
                 }
             }
@@ -5513,6 +5580,14 @@ impl<'a> FnGen<'a> {
             ExprKind::SysExit(a) => {
                 let v = self.rval(a)?;
                 self.push(Inst::Sys(SysOp::Exit, vec![v]), None);
+                RV::None
+            }
+            ExprKind::Unreachable => {
+                if self.looks_for(Checks::UNREACHABLE) {
+                    self.sanitize_unreachable(e.loc);
+                } else {
+                    self.term(Term::Trap);
+                }
                 RV::None
             }
             ExprKind::Trap => {
@@ -5857,6 +5932,7 @@ impl<'a> FnGen<'a> {
 
     fn builtin(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
         match op {
+            Builtin::VlaLength => return self.sanitize_length(&args[0], loc),
             Builtin::Overflow(op) => return self.overflow(op, args),
             Builtin::ReturnAddress | Builtin::FrameAddress => {
                 let level = args.first().and_then(|n| consteval::int(n, self.types)).unwrap_or(0);
@@ -5895,6 +5971,9 @@ impl<'a> FnGen<'a> {
                 self.bin(IrBin::And, n, one)
             }
             Builtin::Clz => {
+                if vals.len() == 1 {
+                    self.sanitize_zeros(x, 1, loc);
+                }
                 let n = self.zeros(IrUn::Clz, x);
                 self.unless_zero(x, n, vals.get(1).copied())
             }
@@ -5909,6 +5988,9 @@ impl<'a> FnGen<'a> {
                 self.bin(IrBin::Sub, n, one)
             }
             Builtin::Ctz => {
+                if vals.len() == 1 {
+                    self.sanitize_zeros(x, 0, loc);
+                }
                 let n = self.zeros(IrUn::Ctz, x);
                 self.unless_zero(x, n, vals.get(1).copied())
             }
@@ -5990,6 +6072,7 @@ impl<'a> FnGen<'a> {
             }
             Builtin::HalfIn
             | Builtin::HalfOf
+            | Builtin::VlaLength
             | Builtin::ReturnAddress
             | Builtin::FrameAddress
             | Builtin::Overflow(_)

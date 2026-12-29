@@ -446,6 +446,7 @@ pub mod lex;
 pub mod parse;
 pub mod pp;
 pub mod rounding;
+pub mod sanitize;
 pub mod simd;
 pub mod sqrt;
 mod stack;
@@ -553,6 +554,9 @@ pub struct Options {
     /// for the rest of the compound statement they begin, or of the unit at
     /// file scope, as with clang, but under [`FpContract::Fast`].
     pub fp_contract: FpContract,
+    /// The tests of what C leaves undefined that the program gets
+    /// (`-fsanitize=`, see [`sanitize`]): none unless said.
+    pub sanitize: sanitize::Sanitize,
     /// Whether the operations on floats are done in the rounding mode in
     /// force (`-frounding-math`): `#pragma STDC FENV_ACCESS` is `ON` from the
     /// start of the unit, until one says otherwise.
@@ -683,6 +687,8 @@ pub struct Dialect {
     pub fill_locals: Option<u8>,
     /// [`Options::instrument`].
     pub instrument: bool,
+    /// Whether the lengths of arrays are tested ([`Options::sanitize`]).
+    pub vla_bound: bool,
     /// [`Options::short_wchar`].
     pub short_wchar: bool,
     /// [`Options::regparm`].
@@ -732,6 +738,7 @@ impl Options {
             limited_range: self.limited_range,
             fill_locals: self.fill_locals,
             instrument: self.instrument,
+            vla_bound: self.sanitize.checks.has(sanitize::Checks::VLA_BOUND),
             short_wchar: self.short_wchar,
             regparm: self.regparm,
             char_signed: self.char_signed,
@@ -858,6 +865,7 @@ impl Default for Options {
             vectorize: true,
             small: false,
             fp_contract: FpContract::On,
+            sanitize: Default::default(),
             rounding_math: false,
             standard: Standard::C17,
             gnu89_inline: false,
@@ -1049,6 +1057,8 @@ pub struct Preprocessed {
     conv: abi::Conv,
     /// [`Options::fp_contract`].
     fp_contract: FpContract,
+    /// [`Options::sanitize`].
+    sanitize: sanitize::Sanitize,
     /// [`Options::dialect`].
     dialect: Dialect,
     /// The first header that depends on the architecture and is that of the
@@ -1081,6 +1091,19 @@ impl Preprocessed {
         }
         if self.fp_contract != FpContract::On {
             out.extend_from_slice(format!("-ffp-contract={}\0", self.fp_contract.name()).as_bytes());
+        }
+        if !self.sanitize.checks.is_none() {
+            out.extend_from_slice(self.sanitize.key().as_bytes());
+        }
+        // What the tests say names the places.
+        if self.sanitize.speaks() {
+            for t in &self.tokens {
+                let (file, line) = self.map.place(t.loc);
+                out.extend_from_slice(file.as_bytes());
+                out.push(0);
+                out.extend_from_slice(&line.to_le_bytes());
+                out.extend_from_slice(&t.loc.col.to_le_bytes());
+            }
         }
         if self.pragmas.fenv {
             out.extend_from_slice(b"-frounding-math\0");
@@ -1427,6 +1450,7 @@ fn preprocess_source(
         target,
         conv,
         fp_contract: options.fp_contract,
+        sanitize: options.sanitize,
         dialect: options.dialect(),
         foreign_header: pp.foreign_header,
     })
@@ -1446,7 +1470,15 @@ fn parse_source(
 fn parse_preprocessed(mut p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
     lex::undigraph(&mut p.tokens);
     match parse::parse_packed(p.tokens, p.target, p.pragmas, p.dialect) {
-        Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
+        Ok(mut unit) => {
+            unit.fp_contract = p.fp_contract;
+            unit.sanitize = p.sanitize;
+            if p.sanitize.speaks() {
+                unit.places.files = p.map.files.iter().map(|f| f.name.clone()).collect();
+                unit.places.lines = p.map.lines.clone();
+            }
+            Ok((unit, p.conv, p.map))
+        }
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }
 }

@@ -84,7 +84,7 @@ impl FnGen<'_> {
     }
 
     /// The bytes of a general register.
-    fn word(&self) -> u64 {
+    pub(super) fn word(&self) -> u64 {
         self.types.pointer_size()
     }
 

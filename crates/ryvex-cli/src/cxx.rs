@@ -48,7 +48,9 @@ With ryvex:
           a variable whose value is not known for sure is shown as optimized out
   -gz, -gsplit-dwarf, -ffunction-sections, -fdata-sections: without effect,
   and a line says so
-  -S, -flto, -fsanitize=, -fprofile-..., --coverage, -pg, -mcmodel= but small and kernel, -mllvm, -Xclang,
+  -fsanitize=undefined and its parts but vptr and function (left aside, or refused by their names),
+  -fsanitize-trap=, -fno-sanitize-recover=: the tests are those of clang++, what they call is of RYVEX
+  -S, -flto, the other sanitizers, -fprofile-..., --coverage, -pg, -mcmodel= but small and kernel, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
   --cache POLICY, --explain: as for ryvex cc; refused with llvm
 ";
@@ -104,6 +106,8 @@ struct Line {
     verbose: bool,
     dry: bool,
     without_effect: Vec<String>,
+    /// Whether the program may call what the tests of `-fsanitize=` call.
+    tests: bool,
 }
 
 /// The options `-fNAME` and `-fno-NAME` that the front-end follows and says
@@ -240,7 +244,6 @@ const F_FRONT_PREFIX: &[&str] = &[
     "fmacro-backtrace-limit=",
     "fmacro-prefix-map=",
     "ffile-prefix-map=",
-    "fno-sanitize",
     "fno-lto",
     "fno-modules",
     "fno-profile-",
@@ -329,7 +332,7 @@ fn refusal(a: &str) -> Option<&'static str> {
     let starts = |p: &[&str]| p.iter().any(|p| a.starts_with(p));
     Some(match a {
         _ if starts(&["-flto"]) => "RYVEX writes machine code in the objects, and has no link-time optimization",
-        _ if starts(&["-fsanitize"]) => "RYVEX has no sanitizers",
+        _ if starts(&["-fsanitize"]) => "RYVEX has no such sanitizer (it has 'undefined' and its parts)",
         _ if starts(&["-fprofile", "-fcoverage", "-ftest-coverage", "--coverage", "-coverage", "-fcs-profile"]) => {
             "RYVEX has no profiles nor coverage of C++"
         }
@@ -426,6 +429,37 @@ fn front_alone(args: &[String]) -> bool {
     args.iter().any(|a| ASKED.contains(&a.as_str()))
 }
 
+/// What clang tests of C++ beside what [`ryvex_c::sanitize`] tests of C.
+const TESTS_OF_CLANG: &[&str] = &["object-size", "nonnull-attribute", "returns-nonnull-attribute"];
+
+/// The words for clang++ of an option `-fsanitize...`, whose tests call the
+/// functions of RYVEX; `tests` is whether some do. `None`: the option asks
+/// for something else, which is refused.
+fn tests_of(a: &str, tests: &mut bool) -> Result<Option<Vec<String>>, String> {
+    let mut words = vec![a.to_string()];
+    if let Some(list) = a.strip_prefix("-fsanitize=") {
+        for name in list.split(',') {
+            if ["vptr", "function"].contains(&name) {
+                return Err(format!("RYVEX does not look for '{name}' ('undefined' leaves it aside)"));
+            }
+            if !TESTS_OF_CLANG.contains(&name) {
+                ryvex_c::sanitize::Checks::parse(name, false)?;
+            }
+        }
+        // What wants the names of the classes, or a mark before each function.
+        words.push("-fno-sanitize=vptr,function".into());
+        *tests = true;
+    } else if a == "-fno-sanitize=undefined" || a == "-fno-sanitize=all" {
+        *tests = false;
+    } else if !["-fno-sanitize", "-fsanitize-trap", "-fsanitize-undefined-trap", "-fsanitize-recover"]
+        .iter()
+        .any(|p| a.starts_with(p))
+    {
+        return Ok(None);
+    }
+    Ok(Some(words))
+}
+
 /// Reads a command line for RYVEX.
 fn parse(args: Vec<String>) -> Result<Line, Stop> {
     let mut line = Line {
@@ -440,6 +474,7 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         verbose: false,
         dry: false,
         without_effect: vec![],
+        tests: false,
     };
     let mut language: Option<String> = None;
     let mut args = std::collections::VecDeque::from(args);
@@ -573,6 +608,10 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
             language = (l != "none").then(|| l.to_string());
         } else if let Some(out) = a.strip_prefix("-o") {
             line.out = Some(out.into());
+        } else if (a.starts_with("-fsanitize") || a.starts_with("-fno-sanitize"))
+            && let Some(words) = tests_of(&a, &mut line.tests).map_err(|why| CXX.option(&a, &why))?
+        {
+            option(For::Front, words);
         } else if let Some(why) = refusal(&a).filter(|_| !["-mcmodel=small", "-mcmodel=kernel"].contains(&&*a)) {
             return Err(CXX.option(&a, why));
         } else if ["-gz", "-gsplit-dwarf", "-gcodeview"].iter().any(|p| a.starts_with(p)) {
@@ -803,8 +842,32 @@ fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
             Item::Option(..) => {}
         }
     }
+    let without = |i: &Item| matches!(i, Item::Option(_, w) if ["-nostdlib", "-nodefaultlibs", "-r"].contains(&&*w[0]));
+    if line.tests && !line.items.iter().any(without) {
+        link.push(functions_of_tests(&line, &clang, &steps, &scratch)?.to_string_lossy().into_owned());
+    }
     link.extend(["-o".to_string(), line.out.clone().unwrap_or_else(|| "a.out".into())]);
     steps.run(&clang, &link)
+}
+
+/// The object of the functions that the tests of `-fsanitize=` call: C, read
+/// by clang++ for the target of the command.
+fn functions_of_tests(line: &Line, clang: &Path, steps: &Steps, scratch: &Scratch) -> Result<PathBuf, Stop> {
+    let [source, ll, object] = ["tests.c", "tests.ll", "tests.o"].map(|name| scratch.file(name));
+    std::fs::write(&source, ryvex_c::sanitize::RUNTIME)
+        .map_err(|e| format!("cannot write {}: {e}", source.display()))?;
+    let mut front = vec!["-Qunused-arguments".to_string()];
+    for item in &line.items {
+        if let Item::Option(For::Both, words) = item {
+            front.extend(words.iter().cloned());
+        }
+    }
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    front.extend(["-O2", "-fPIC", "-w", "-x", "c", "-S", "-emit-llvm"].map(String::from));
+    front.extend([text(&source), "-o".into(), text(&ll)]);
+    steps.run(clang, &front)?;
+    steps.ryvex(&CXX, &ll, "<tests>", &["-O2".to_string()], &object)?;
+    Ok(object)
 }
 
 /// Compiles each file to an object: where the command says with `-c`, else

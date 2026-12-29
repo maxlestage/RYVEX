@@ -40,6 +40,7 @@ use crate::conversions::{self, Conversions, Say};
 use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
 use crate::quad;
+use crate::sanitize::Checks;
 use crate::types::*;
 use fortify::{FnExtra, Overload};
 pub(crate) use library::{HALF_NAMES, library_name};
@@ -2282,6 +2283,22 @@ impl Parser {
         }
         self.symbol_attrs.naked |= name == "naked" && !missing;
         self.symbol_attrs.uninstrumented |= name == "no_instrument_function";
+        if name == "no_sanitize_undefined" {
+            self.symbol_attrs.unsanitized = Checks::ALL;
+        }
+        if name == "no_sanitize" && self.is("(") {
+            // `"undefined"`, `"signed-integer-overflow", "null"`...
+            for k in 1.. {
+                match self.peek_at(k) {
+                    Some(t) if t.kind == crate::lex::Kind::Str => {
+                        let less = Checks::parse(t.text.trim_matches('"'), true).unwrap_or_default();
+                        self.symbol_attrs.unsanitized = self.symbol_attrs.unsanitized.with(less);
+                    }
+                    Some(t) if &*t.text == "," => {}
+                    _ => break,
+                }
+            }
+        }
         self.symbol_attrs.noreturn |= matches!(name, "noreturn" | "Noreturn");
         if matches!(name, "interrupt" | "interrupt_handler") && !missing && self.arch != Arch::Aarch64 {
             self.symbol_attrs.interrupt = Some(symbols::Interrupt { supervisor: false });
@@ -3542,6 +3559,12 @@ impl Parser {
             return err(len.loc, "the length of an array is not an integer");
         }
         let st = self.size_type();
+        let len = if self.dialect.vla_bound && consteval::int(&len, &self.types).is_none() {
+            let (ty, loc) = (len.ty.clone(), len.loc);
+            Expr::new(ExprKind::Builtin(crate::ast::Builtin::VlaLength, vec![len]), ty, loc)
+        } else {
+            len
+        };
         let mut len = self.cast(len, &st);
         if self.pending_sizes.len() > first && consteval::int(&len, &self.types).is_none() {
             let id = self.add_local(".vla.length".into(), st.clone(), 1, false, loc);

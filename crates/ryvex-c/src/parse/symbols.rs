@@ -42,6 +42,8 @@ pub(super) struct SymbolAttrs {
     pub naked: bool,
     /// `no_instrument_function`.
     pub uninstrumented: bool,
+    /// The tests it does without (`no_sanitize`).
+    pub unsanitized: crate::sanitize::Checks,
     /// `noreturn`, and `_Noreturn`.
     pub noreturn: bool,
     /// `interrupt`, and the mode of its argument.
@@ -68,6 +70,7 @@ impl SymbolAttrs {
             retain: self.retain || more.retain,
             naked: self.naked || more.naked,
             uninstrumented: self.uninstrumented || more.uninstrumented,
+            unsanitized: self.unsanitized.with(more.unsanitized),
             noreturn: self.noreturn || more.noreturn,
             interrupt: more.interrupt.or(self.interrupt),
         }
@@ -289,6 +292,10 @@ impl Parser {
         }
         if attrs.naked {
             self.symbols.naked.insert(sym.clone());
+        }
+        if !attrs.unsanitized.is_none() {
+            let less = self.unit.unsanitized.entry(sym.clone()).or_default();
+            *less = less.with(attrs.unsanitized);
         }
         if attrs.uninstrumented {
             self.symbols.uninstrumented.insert(sym.clone());

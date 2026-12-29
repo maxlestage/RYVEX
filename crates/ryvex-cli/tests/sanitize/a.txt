@@ -1,0 +1,24 @@
+a.c:6: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+a.c:7: runtime error: signed integer overflow: 9223372036854775807 * 3 cannot be represented in type 'long'
+a.c:8: runtime error: signed integer overflow: -2147483648 - 1 cannot be represented in type 'int'
+a.c:9: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned type to negate this value to itself
+a.c:10: runtime error: shift exponent 40 is too large for 32-bit type 'int'
+a.c:11: runtime error: shift exponent 33 is too large for 32-bit type 'unsigned int'
+a.c:12: runtime error: index 5 out of bounds for type 'int[5]'
+a.c:15: runtime error: 3e+09 is outside the range of representable values of type 'int'
+a.c:16: runtime error: 256.5 is outside the range of representable values of type 'unsigned char'
+a.c:17: runtime error: load of misaligned address ADDR for type 'int', which requires 4 byte alignment
+a.c:18: runtime error: store to misaligned address ADDR for type 'long', which requires 8 byte alignment
+a.c:19: runtime error: member access within misaligned address ADDR for type 'struct s', which requires 8 byte alignment
+a.c:20: runtime error: variable length array bound evaluates to non-positive value 0
+a.c:21: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+a.c:23: runtime error: passing zero to __builtin_ctz(), which is not a valid argument
+a.c:23: runtime error: passing zero to __builtin_clz(), which is not a valid argument
+a.c:24: runtime error: addition of unsigned offset to ADDR overflowed to ADDR
+a.c:25: runtime error: load of value 7, which is not a valid value for type '_Bool'
+a.c:27: runtime error: left shift of 1410065412 by 1 places cannot be represented in type 'int'
+a.c:27: runtime error: signed integer overflow: -1474836472 * 3 cannot be represented in type 'int'
+a.c:29: runtime error: index 4 out of bounds for type 'int[4]'
+a.c:29: runtime error: index 3 out of bounds for type 'int[3][4]'
+a.c:30: runtime error: index 5 out of bounds for type 'int[4]'
+a.c:26: runtime error: execution reached an unreachable program point

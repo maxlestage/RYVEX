@@ -1,0 +1,9 @@
+a.cpp:15: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+a.cpp:17: runtime error: shift exponent 32 is too large for 32-bit type 'int'
+a.cpp:18: runtime error: index 4 out of bounds for type 'int[4]'
+a.cpp:19: runtime error: load of value 77, which is not a valid value for type 'Small'
+a.cpp:20: runtime error: load of value 5, which is not a valid value for type 'bool'
+a.cpp:11: runtime error: null pointer returned from function declared to never return null
+a.cpp:21: runtime error: null pointer passed as argument 1, which is declared to never be null
+a.cpp:22: runtime error: load of misaligned address ADDR for type 'int', which requires 4 byte alignment
+a.cpp:23: runtime error: 1e+30 is outside the range of representable values of type 'int'

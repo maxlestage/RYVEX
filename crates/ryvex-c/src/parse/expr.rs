@@ -2147,7 +2147,8 @@ impl Parser {
             "__builtin_unreachable" | "__builtin_trap" => {
                 self.expect("(")?;
                 self.expect(")")?;
-                return Ok(mk(ExprKind::Trap, Type::Void, loc));
+                let kind = if name == "__builtin_trap" { ExprKind::Trap } else { ExprKind::Unreachable };
+                return Ok(mk(kind, Type::Void, loc));
             }
             "__builtin_huge_val"
             | "__builtin_inf"
