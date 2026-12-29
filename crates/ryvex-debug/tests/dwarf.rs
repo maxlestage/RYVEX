@@ -299,6 +299,7 @@ fn every_backend_maps_its_code() {
                         || name == "i686" && i686_fuses(f, v)
                         || name == "aarch64" && aarch64_fuses(f, v)
                         || truncation_stored(name, f, v)
+                        || shift_of_a_field(name, f, v)
                         // One that the branch of a choice makes.
                         || name.starts_with("riscv")
                             && ryvex_rv64::lower::chosen(f, &b.insts, &f.use_counts()).contains(&v);
@@ -342,6 +343,16 @@ fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
     };
     let uses = f.use_counts();
     ryvex_codegen::unaligned::stored_truncations(f, &uses, bits).contains(&v)
+}
+
+/// On the processors that read or clear bits in a row with an instruction
+/// or two, a shift of a value of which only such bits are read
+/// ([`ryvex_codegen::fields`]).
+fn shift_of_a_field(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
+    use ryvex_ir::{BinOp, Inst};
+    let has = ["riscv", "loongarch64", "ppc64", "mips64", "s390x", "sparc64"].iter().any(|n| name.starts_with(n));
+    has && matches!(f.inst(v), Inst::Bin(BinOp::Shl | BinOp::LShr | BinOp::AShr, ..))
+        && users(f, v).iter().all(|&u| matches!(f.inst(u), Inst::Bin(BinOp::And, ..)))
 }
 
 /// On x86-64, instructions whose code is in the instruction that reads

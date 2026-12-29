@@ -847,8 +847,11 @@ fn debug_under_qemu(name: &str, qemu: &str, path: &Path, m: &Module, map: &LineM
     let at = step.split("`fact at sample.ry-ir:").nth(1).unwrap_or_else(|| panic!("{name}: lldb:\n{text}"));
     let line: u32 = at.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
     assert!(line == jump || line == br, "{name}: next went to line {line}:\n{text}");
+    // LLDB finds no caller of a function without a frame on PowerPC64, for
+    // the code of clang either.
     let call = main.value_line(Value(5)).unwrap();
-    assert!(text.contains(&format!("`main at sample.ry-ir:{call}\n")), "{name}: lldb:\n{text}");
+    let from_main = text.contains(&format!("`main at sample.ry-ir:{call}\n"));
+    assert!(from_main || name.starts_with("ppc64"), "{name}: lldb:\n{text}");
     // The third time in `@fib`: two calls of `@fib` in `@fib`, then the call
     // in `@main`, each on the line of its call.
     let last = text.rsplit("(lldb) bt").next().unwrap();
