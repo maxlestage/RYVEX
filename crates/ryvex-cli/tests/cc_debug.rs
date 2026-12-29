@@ -1266,9 +1266,6 @@ fn parts(t: &Target, dir: &Path, start: &Path) {
     // 1 + 8 * 14 + 14.
     let programs = build(t, dir, start, "parts.c", 127);
     for (k, program) in programs.iter().enumerate() {
-        if k > 0 && !t.unwinds {
-            return;
-        }
         let commands = ["break note", "bt", "up", "info args", "info locals", "continue", "bt"];
         let Some(out) = debug(t, program, &commands) else { return };
         let what = format!("{name} -O{}", 2 * k);
