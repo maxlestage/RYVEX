@@ -193,6 +193,17 @@ impl Asm {
             }
     }
 
+    /// Whether its value is where it went (`asm goto`): the front ends end
+    /// the text of such a statement with this label, after what gives the
+    /// value, and the backends make a jump of it where a branch alone reads
+    /// that.
+    pub fn is_goto(&self) -> bool {
+        self.template.ends_with(Asm::GOTO_END)
+    }
+
+    /// The last line of the text of an `asm goto` ([`Asm::is_goto`]).
+    pub const GOTO_END: &'static str = "\n.Lryvex_end:";
+
     /// Whether it only asks the processor to bring memory closer (`prefetcht0`
     /// of x86, `prfm` of AArch64), written by a front end for a hint of the
     /// program: it stays where it is, as what has effects, but neither reads

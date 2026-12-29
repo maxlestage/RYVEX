@@ -4,6 +4,7 @@
 use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::Pool;
+use ryvex_asm::gotos::Goto;
 use ryvex_asm::statement::{Statement, Target, is_free, prepare};
 use ryvex_codegen::regalloc::Access;
 use ryvex_ir::AsmOperand;
@@ -64,6 +65,16 @@ fn writes_whole(template: &str) -> bool {
     !template.contains("%w0") && !template.contains("%b0") && NAMES.iter().any(|n| name.starts_with(n))
 }
 
+/// The scratch registers, in the order the allocator takes them; 0 for the
+/// others.
+fn scratch(r: Reg) -> u8 {
+    match r.num() {
+        R10 | 20 | 30 => 1,
+        R11 | 21 | 31 => 2,
+        _ => 0,
+    }
+}
+
 impl Lower<'_> {
     fn asm_target(&self) -> Target<'static> {
         let by_name = self.by_name;
@@ -80,29 +91,14 @@ impl Lower<'_> {
         if is_free(Machine::X86_64, asm) {
             return self.free_asm(v, asm, statement);
         }
-        // The scratch registers last: the copies before may use them.
-        let scratch = |r: Reg| match r.num() {
-            R10 | 20 | 30 => 1,
-            R11 | 21 | 31 => 2,
-            _ => 0,
-        };
-        let mut inputs: Vec<(Type, Reg, Reg)> = vec![];
-        for &(x, r) in &statement.inputs {
-            let src = self.reg(x);
-            inputs.push((self.ty(x), asm_reg(r), src));
-        }
-        inputs.sort_by_key(|i| scratch(i.1));
-        for &(t, dst, src) in &inputs {
-            self.mov(t, dst, src);
-        }
+        let uses = self.asm_inputs(&statement);
         let slots = self.asm_slots(&statement);
         let defs: Vec<Reg> = statement.outputs.iter().map(|&(_, r)| asm_reg(r)).collect();
         let wide = self.asm_wide(asm);
         let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << asm_reg(r).num());
         let outputs = statement.outputs.clone();
-        let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
-        uses.dedup();
-        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs, free: None, clobbers, wide })));
+        let labels = vec![];
+        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs, free: None, clobbers, wide, labels })));
         let mut values: Vec<(Value, Type, Reg)> = vec![];
         for (x, n) in self.asm_values(v, outputs.len()) {
             let (t, r) = outputs[n];
@@ -121,6 +117,50 @@ impl Lower<'_> {
             let d = self.reg(x);
             self.asm_narrow(d, t);
         }
+    }
+
+    /// Puts what a statement reads in the registers it wants, and gives them.
+    fn asm_inputs(&mut self, statement: &Statement) -> Vec<Reg> {
+        let mut inputs: Vec<(Type, Reg, Reg)> = vec![];
+        for &(x, r) in &statement.inputs {
+            let src = self.reg(x);
+            inputs.push((self.ty(x), asm_reg(r), src));
+        }
+        // The scratch registers last: the copies before may use them.
+        inputs.sort_by_key(|i| scratch(i.1));
+        for &(t, dst, src) in &inputs {
+            self.mov(t, dst, src);
+        }
+        let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
+        uses.dedup();
+        uses
+    }
+
+    /// The statement that ends a block, which jumps to others.
+    pub(super) fn goto(&mut self, g: &Goto) {
+        let asm = &g.asm;
+        let statement = g.prepare(&self.asm_target(), &self.p.func).expect("a statement checked before lowering");
+        let labels = g.labels.iter().map(|&b| self.block_index(b)).collect();
+        // The allocator has two registers for those that are in memory.
+        let free = is_free(Machine::X86_64, asm) && statement.inputs.len() <= 2;
+        let (mut uses, mut operands) = (vec![], vec![]);
+        if free {
+            for (i, o) in asm.operands.iter().enumerate() {
+                if let AsmOperand::In { value, .. } | AsmOperand::Mem { addr: value, .. } = o
+                    && statement.register(i).is_some()
+                {
+                    operands.push((i, self.reg(*value), Access::Use));
+                }
+            }
+        } else {
+            uses = self.asm_inputs(&statement);
+        }
+        let (slots, wide) = (self.asm_slots(&statement), self.asm_wide(asm));
+        let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << asm_reg(r).num());
+        let free = free.then_some(operands);
+        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs: vec![], free, clobbers, wide, labels })));
+        let target = self.block_index(g.next);
+        self.e(Inst::Jmp { target })
     }
 
     /// The numbers of the slots of the frame the text of a statement
@@ -214,7 +254,8 @@ impl Lower<'_> {
         let slots = self.asm_slots(&statement);
         let wide = self.asm_wide(asm);
         let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
-        let inline = Inline { statement, slots, uses: vec![], defs: vec![], free: Some(operands), clobbers: 0, wide };
+        let free = Some(operands);
+        let inline = Inline { statement, slots, uses: vec![], defs: vec![], free, clobbers: 0, wide, labels: vec![] };
         self.e(Inst::Asm(Box::new(inline)));
         for &(x, n) in &values {
             let (d, src) = (self.reg(x), results[n].expect("a register for each output"));

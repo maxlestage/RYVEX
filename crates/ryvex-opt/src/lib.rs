@@ -258,12 +258,15 @@ fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
         };
         return (name, run);
     }
-    if layout.small && matches!(name, "unroll" | "thread_jumps" | "rotate") {
+    if layout.small && matches!(name, "unroll" | "rotate") {
         // They write blocks again.
         return (name, |_| false);
     }
     if !layout.wide_pointers() {
         return narrow(name, layout).map_or((name, pass), |run| (name, run));
+    }
+    if layout.small && name == "thread_jumps" {
+        return (name, thread_jumps::run_small);
     }
     match (layout.order, layout.addressing, name) {
         (ByteOrder::Big, _, "gvn") => (name, gvn::run_big),
@@ -301,6 +304,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),
+        "thread_jumps" if layout.small => narrow!(thread_jumps::run_small),
         "thread_jumps" => narrow!(thread_jumps::run),
         "lsr" if layout.addressing == Addressing::Offset => narrow!(lsr::run_offset),
         "lsr" => narrow!(lsr::run),

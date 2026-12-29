@@ -36,11 +36,21 @@ const MAX_COPIES: usize = 200;
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    through(f, MAX_BLOCK)
+}
+
+/// As [`run`] where the code is to be small: through the blocks that hold
+/// their test alone, which is not made any more.
+pub fn run_small(f: &mut Function) -> bool {
+    through(f, 1)
+}
+
+fn through(f: &mut Function, most: usize) -> bool {
     let mut graph: Option<(Cfg, DomTree)> = None;
     let mut heads: Vec<bool> = vec![];
     let mut copies = 0;
     for b in f.block_ids().collect::<Vec<_>>() {
-        if !matches!(f.block(b).term, Term::Br(..) | Term::Switch(..)) || !small(f, b) {
+        if !matches!(f.block(b).term, Term::Br(..) | Term::Switch(..)) || !small(f, b, most) {
             continue;
         }
         let (cfg, dom) = graph.get_or_insert_with(|| {
@@ -83,8 +93,8 @@ fn loop_heads(cfg: &Cfg) -> Vec<bool> {
     (0..cfg.preds.len()).map(|i| at[i] != usize::MAX && back(Block(i as u32))).collect()
 }
 
-/// Whether the instructions of a block may be copied, and are few.
-fn small(f: &Function, b: Block) -> bool {
+/// Whether the instructions of a block may be copied, and are `most` at most.
+fn small(f: &Function, b: Block, most: usize) -> bool {
     let mut n = 0;
     for &v in &f.block(b).insts {
         let inst = f.inst(v);
@@ -92,7 +102,7 @@ fn small(f: &Function, b: Block) -> bool {
             continue;
         }
         n += 1;
-        if n > MAX_BLOCK || !copyable(inst) {
+        if n > most || !copyable(inst) {
             return false;
         }
     }

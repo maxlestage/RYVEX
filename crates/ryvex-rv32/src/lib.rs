@@ -149,8 +149,10 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
+    let mut gotos = Default::default();
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
+        asm.gotos = gotos;
         asm.prologue(&frame);
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
@@ -166,8 +168,10 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
             }
             map.at(block, block.insts.len(), asm.code.len());
         }
-        match asm.finish() {
-            Ok(()) => {
+        let finished = asm.finish();
+        let settled = asm.gotos.settled(&asm.block_at);
+        match finished {
+            Ok(()) if settled => {
                 // The values are in their registers (the numbers of DWARF:
                 // x0 to x31, then f0 to f31), or in their spill slots below
                 // s0; an `i64` in two of them.
@@ -193,8 +197,10 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                     thumb: false,
                 });
             }
+            Ok(()) => forms = asm.forms(),
             Err(longer) => forms = longer,
         }
+        gotos = asm.gotos;
     }
 }
 

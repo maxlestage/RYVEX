@@ -464,6 +464,7 @@ impl Placement {
                     match inst {
                         Inst::Jmp { target } | Inst::Jcc { target, .. } => *target = to[*target],
                         Inst::TableJmp { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                        Inst::Asm(a) => a.labels.iter_mut().for_each(|t| *t = to[*t]),
                         _ => {}
                     }
                 }
@@ -481,11 +482,18 @@ impl Placement {
             copy_heads(blocks, &heads, &mut skipped);
         }
         let mut cold = if current.cold {
+            let label = |b: usize| match &blocks[b].insts[..] {
+                [.., Inst::Asm(a), Inst::Jmp { target }] if a.labels.len() == 1 && a.labels[0] != *target => {
+                    Some(a.labels[0])
+                }
+                _ => None,
+            };
+            let seldom = layout::seldom(n, |b| blocks[b].succs.clone(), label);
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
                 |b| matches!(blocks[b].insts.last(), Some(Inst::Ud2)),
-                |b| blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
+                |b| seldom[b] || blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
             )
         } else {
             vec![false; n]
@@ -563,9 +571,11 @@ fn assemble<P>(
     mut prologue: impl FnMut(&mut Asm) -> P,
 ) -> (Asm, Recorder, P) {
     let mut long = vec![];
+    let mut gotos = ryvex_asm::gotos::Gotos::default();
     loop {
         let mut asm = Asm::new(blocks.len());
         asm.long = long;
+        asm.gotos = gotos;
         asm.vex = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX)
             || blocks.iter().flat_map(|b| &b.insts).any(Inst::uses_ymm);
         let p = prologue(&mut asm);
@@ -583,10 +593,14 @@ fn assemble<P>(
             }
             map.at(block, block.insts.len(), asm.code.len());
         }
-        match asm.finish() {
-            Ok(()) => return (asm, map, p),
+        let finished = asm.finish();
+        let settled = asm.gotos.settled(&asm.block_at);
+        match finished {
+            Ok(()) if settled => return (asm, map, p),
+            Ok(()) => long = asm.long,
             Err(longer) => long = longer,
         }
+        gotos = asm.gotos;
     }
 }
 

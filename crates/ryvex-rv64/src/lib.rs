@@ -84,8 +84,10 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
+    let mut gotos = Default::default();
     loop {
         let mut asm = Asm::new(lowered.code.blocks.len(), forms);
+        asm.gotos = gotos;
         asm.unwind = Unwind::of(&prepared.func);
         asm.prologue(&frame);
         let mut map = Recorder::new();
@@ -102,8 +104,10 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
             }
             map.at(block, block.insts.len(), asm.code.len());
         }
-        match asm.finish() {
-            Ok(()) => {
+        let finished = asm.finish();
+        let settled = asm.gotos.settled(&asm.block_at);
+        match finished {
+            Ok(()) if settled => {
                 // The values are in their registers (the numbers of DWARF:
                 // x0 to x31, then f0 to f31), or in their spill slots.
                 map.values(&lowered.values, &alloc, |_, at| match at {
@@ -143,8 +147,10 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
                 };
                 return Ok((compiled, unwind));
             }
+            Ok(()) => forms = asm.forms(),
             Err(longer) => forms = longer,
         }
+        gotos = asm.gotos;
     }
 }
 

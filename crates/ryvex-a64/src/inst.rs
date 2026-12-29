@@ -243,6 +243,9 @@ pub struct Inline {
     /// ([`ryvex_ir::Asm::is_computation`]).
     pub computation: bool,
     pub clobbers: u128,
+    /// The blocks its labels are, when it may leave its own
+    /// ([`ryvex_asm::gotos`]).
+    pub labels: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -827,7 +830,7 @@ impl MachInst for Inst {
                 | Inst::Ret { .. }
                 | Inst::Brk
                 | Inst::FastFail { .. }
-        )
+        ) || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
     }
 
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
@@ -1441,6 +1444,8 @@ pub struct Asm {
     /// of each, and the addresses to patch with its place.
     tables: BTreeMap<usize, std::sync::Arc<[usize]>>,
     table_refs: Vec<TableRef>,
+    /// The statements that jump to blocks.
+    pub gotos: ryvex_asm::gotos::Gotos,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -1465,6 +1470,7 @@ impl Asm {
             conds: 0,
             tables: BTreeMap::new(),
             table_refs: vec![],
+            gotos: Default::default(),
             unwind: Unwind::default(),
             protection: ryvex_codegen::branch_protection::current(),
         }
@@ -2053,7 +2059,12 @@ impl Asm {
                     for &(i, r, _) in &a.free {
                         statement.to_mut().set_register(i, r.num() - if r.num() < V0 { 0 } else { V0 });
                     }
-                    let code = statement.encode(start, &slot).expect("a statement that was checked");
+                    let code = if a.labels.is_empty() {
+                        statement.encode(start, &slot)
+                    } else {
+                        self.gotos.encode(&statement, &a.labels, start, &slot)
+                    };
+                    let code = code.expect("a statement that was checked");
                     self.code.extend_from_slice(&code.bytes);
                     self.relocs.extend(code.relocs.into_iter().map(|r| CodeReloc { offset: start + r.offset, ..r }));
                 }

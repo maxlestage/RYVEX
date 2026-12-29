@@ -891,6 +891,12 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         let last = if clears { None } else { ryvex_ir::siblings::jump(f, b) };
         l.left = false;
         l.chosen = None;
+        // A statement that jumps to blocks itself.
+        let goto = ryvex_asm::gotos::at_end(ryvex_asm::Machine::X86_64, f, b, &p.uses)
+            .filter(|_| p.latch[b.index()].is_none());
+        for v in goto.iter().flat_map(|g| [Some(g.statement), g.compared]).flatten() {
+            l.fused[v.index()] = true;
+        }
         // A comparison of floats too, but of equality: `ucomisd` and the
         // jump on one flag.
         if let Term::Br(c, ..) = data.term
@@ -1164,8 +1170,13 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         let mut succs = vec![];
         if !l.left {
-            marks.mark(&l.out, p.end(b));
-            l.term(b);
+            if let Some(g) = &goto {
+                marks.mark(&l.out, Origin::Inst(g.statement));
+                l.goto(g);
+            } else {
+                marks.mark(&l.out, p.end(b));
+                l.term(b);
+            }
             succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         }
         p.block_done();

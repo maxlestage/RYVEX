@@ -4,7 +4,7 @@
 use crate::assign::{Assigned, Pool, Reg, assign, register, stack};
 use crate::constraints;
 use crate::riscv::names;
-use crate::template::{Operand, expand};
+use crate::template::{Operand, expand, goto_label};
 use crate::{Code, Machine, apart, assemble_with};
 use ryvex_ir::{Asm, AsmClass, AsmConstant, AsmOperand, AsmPlace, BinOp, CastOp, Function, Inst, Type, Value};
 
@@ -328,8 +328,69 @@ impl Statement {
     /// The bytes, at the offset `base` of the function; `slot` gives the
     /// base register of a slot of the frame and its offset from it.
     pub fn encode(&self, base: u32, slot: &dyn Fn(Value) -> (u8, i64)) -> Result<Code, String> {
+        self.with_end(base, slot, "")
+    }
+
+    /// The same with another text and no result.
+    pub(crate) fn leaving(mut self, template: &str) -> Statement {
+        self.template = template.into();
+        self.outputs.clear();
+        self
+    }
+
+    /// The bytes of a statement that may jump ([`crate::gotos`]) to places at
+    /// these distances from its start; `far`: by jumps at its end.
+    pub(crate) fn encode_to(
+        &self,
+        base: u32,
+        slot: &dyn Fn(Value) -> (u8, i64),
+        labels: &[i64],
+        far: bool,
+    ) -> Result<Code, String> {
+        let jump = match self.machine {
+            Machine::X86_64 | Machine::I686 => "jmp",
+            Machine::Aarch64 => "b",
+            Machine::Riscv64 | Machine::Riscv32 => "j",
+        };
+        let mut end = String::new();
+        if far {
+            end += &format!("\n\t{jump} .Lryvex_end");
+        }
+        for (n, distance) in labels.iter().enumerate() {
+            let label = goto_label(n);
+            if far {
+                end += &format!("\n{label}:\n\t{jump} .Lryvex_to{n}\n\t.set .Lryvex_to{n}, .Lryvex_start + {distance}");
+            } else {
+                end += &format!("\n\t.set {label}, .Lryvex_start + {distance}");
+            }
+        }
+        if far {
+            end += "\n.Lryvex_end:";
+        }
+        self.with_end(base, slot, &end)
+    }
+
+    /// Makes the bytes of a statement at least `size` with instructions that
+    /// do nothing.
+    pub(crate) fn fill(&self, bytes: &mut Vec<u8>, size: usize) {
+        while bytes.len() < size {
+            match self.machine {
+                Machine::X86_64 | Machine::I686 => bytes.push(0x90),
+                Machine::Aarch64 => bytes.extend(0xd503_201f_u32.to_le_bytes()),
+                Machine::Riscv64 | Machine::Riscv32 if (size - bytes.len()) % 4 == 2 => bytes.extend([1, 0]),
+                Machine::Riscv64 | Machine::Riscv32 => bytes.extend(0x13_u32.to_le_bytes()),
+            }
+        }
+    }
+
+    /// The bytes of its text, with what `end` adds to it, where
+    /// `.Lryvex_start` is its start.
+    fn with_end(&self, base: u32, slot: &dyn Fn(Value) -> (u8, i64), end: &str) -> Result<Code, String> {
         let operands = self.operands(slot);
-        let text = expand(self.machine, self.intel, &self.template, &operands)?;
+        let mut text = expand(self.machine, self.intel, &self.template, &operands)?;
+        if !end.is_empty() {
+            text = format!(".Lryvex_start:\n{text}{end}");
+        }
         let named = |o: &Operand| match o {
             Operand::Const { symbol, .. } => symbol.clone(),
             Operand::Symbol { name, .. } => Some(name.clone()),

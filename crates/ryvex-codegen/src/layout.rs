@@ -177,8 +177,9 @@ pub fn loop_heads(blocks: usize, mut jumps: impl FnMut(usize) -> Vec<usize>) -> 
 /// The cold blocks of a function of `blocks` blocks: those that end it
 /// without returning (`stops(b)`: a trap, a call that does not return, the
 /// unwinding of an exception), those where an exception lands
-/// (`landing(b)`), and those whose every successor is cold (`jumps(b)`, the
-/// blocks `b` may go to). The first block is never cold: it is the entry.
+/// (`landing(b)`), those whose every successor is cold (`jumps(b)`, the
+/// blocks `b` may go to), and those that cold ones alone lead to. The first
+/// block is never cold: it is the entry.
 pub fn cold_blocks(
     blocks: usize,
     jumps: impl Fn(usize) -> Vec<usize>,
@@ -198,10 +199,34 @@ pub fn cold_blocks(
             }
         }
     }
-    if let Some(entry) = cold.first_mut() {
-        *entry = false;
+    let mut hot = vec![false; blocks];
+    let mut next = vec![0];
+    while let Some(b) = next.pop() {
+        if b < blocks && !std::mem::replace(&mut hot[b], true) {
+            next.extend(succs[b].iter().filter(|&&s| !cold[s]));
+        }
     }
-    cold
+    hot.iter().map(|h| !h).collect()
+}
+
+/// The blocks that nothing leads to but the label of a statement of assembly
+/// that has one ([`goto`](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html)):
+/// `jumps(b)` gives the blocks `b` may go to, and `label(b)` that label, if
+/// `b` ends so. They are what a program does seldom: what a kernel turns on
+/// by writing a jump there, or where it goes when an access failed.
+pub fn seldom(blocks: usize, jumps: impl Fn(usize) -> Vec<usize>, label: impl Fn(usize) -> Option<usize>) -> Vec<bool> {
+    let mut seldom = vec![false; blocks];
+    let labels: Vec<Option<usize>> = (0..blocks).map(label).collect();
+    labels.iter().flatten().for_each(|&l| seldom[l] = true);
+    if labels.iter().any(|l| l.is_some()) {
+        for (b, label) in labels.iter().enumerate() {
+            let to = jumps(b);
+            for s in to.iter().filter(|&s| Some(s) != label.as_ref()) {
+                seldom[*s] = false;
+            }
+        }
+    }
+    seldom
 }
 
 /// Where a branch to each block of a function of `blocks` blocks goes once

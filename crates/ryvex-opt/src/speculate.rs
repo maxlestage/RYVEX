@@ -201,10 +201,17 @@ fn hoist(f: &mut Function, from: Block, arms: &[Block]) {
     }
 }
 
+/// Whether `c` tells where a statement of assembly went (`asm goto`), which
+/// jumps there itself and gives no value to choose by.
+fn by_statement(f: &Function, c: Value) -> bool {
+    let read = if let Inst::Icmp(_, x, _) = *f.inst(c) { x } else { c };
+    matches!(f.inst(read), Inst::Asm(asm) if asm.is_goto())
+}
+
 /// A diamond or a triangle of `b` becomes `select`s. Whether it did.
 fn choice(f: &mut Function, cfg: &Cfg, b: Block) -> bool {
     let Term::Br(c, then, other) = f.block(b).term else { return false };
-    if then == other || f.ty(c).is_none_or(|t| t == Type::Ptr) {
+    if then == other || f.ty(c).is_none_or(|t| t == Type::Ptr) || by_statement(f, c) {
         return false;
     }
     // The join, the arms, and the block each value comes from: an arm, or
@@ -253,7 +260,7 @@ fn choice(f: &mut Function, cfg: &Cfg, b: Block) -> bool {
 /// did.
 fn condition(f: &mut Function, cfg: &Cfg, b: Block) -> bool {
     let Term::Br(c1, then, other) = f.block(b).term else { return false };
-    if then == other {
+    if then == other || by_statement(f, c1) {
         return false;
     }
     // `second` is the block of the second test; `shared` the block both

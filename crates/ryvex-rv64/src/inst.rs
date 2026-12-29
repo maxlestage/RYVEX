@@ -347,6 +347,9 @@ pub struct Inline {
     /// `defs` are empty then.
     pub free: Vec<(usize, Reg, Access)>,
     pub clobbers: u128,
+    /// The blocks its labels are, when it may leave its own
+    /// ([`ryvex_asm::gotos`]).
+    pub labels: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -608,6 +611,7 @@ pub enum Inst {
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
+            || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
     }
 
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
@@ -904,6 +908,7 @@ pub fn straighten(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>], skipped:
             match inst {
                 Inst::Jump { target } | Inst::Branch { target, .. } => *target = to[*target],
                 Inst::TableJump { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                Inst::Asm(a) => a.labels.iter_mut().for_each(|t| *t = to[*t]),
                 _ => {}
             }
         }
@@ -989,6 +994,8 @@ pub struct Asm {
     returns: bool,
     /// The tables of jumps, written after the code.
     tables: Tables,
+    /// The statements that jump to blocks.
+    pub gotos: ryvex_asm::gotos::Gotos,
     /// What the unwinder needs: the calls (those that may unwind with the
     /// index of their landing block in place of a landing pad) and the
     /// rules, in DWARF numbers (those of the registers here).
@@ -1017,6 +1024,7 @@ impl Asm {
             site: 0,
             returns: false,
             tables: Tables::default(),
+            gotos: Default::default(),
             unwind: Unwind::default(),
             align: if compressed { 2 } else { 4 },
             compressed,
@@ -1027,6 +1035,11 @@ impl Asm {
     /// An assembler for RISC-V 32 (RV32IMAFD).
     pub fn rv32(blocks: usize, forms: Vec<u8>) -> Asm {
         Asm { xlen32: true, ..Asm::new(blocks, forms) }
+    }
+
+    /// The forms of its jumps, for the function to be written again.
+    pub fn forms(&self) -> Vec<u8> {
+        self.forms.clone()
     }
 
     /// The bits of an integer register.
@@ -1408,7 +1421,12 @@ impl Asm {
                 for &(i, r, _) in &a.free {
                     statement.to_mut().set_register(i, r.num() - if r.num() < F0 { 0 } else { F0 });
                 }
-                let code = statement.encode(start, &slot).expect("a statement that was checked");
+                let code = if a.labels.is_empty() {
+                    statement.encode(start, &slot)
+                } else {
+                    self.gotos.encode(&statement, &a.labels, start, &slot)
+                };
+                let code = code.expect("a statement that was checked");
                 self.align = self.align.max(code.align);
                 self.code.extend_from_slice(&code.bytes);
                 self.relocs.extend(code.relocs.into_iter().map(|r| {

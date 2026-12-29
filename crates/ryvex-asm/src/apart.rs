@@ -77,7 +77,9 @@ pub(crate) fn inside(
     let mut code = Code { align: align.max(1), ..Code::default() };
     code.bytes = object.sections[0].bytes[before as usize..].to_vec();
     keep_used(&mut object);
-    if object.sections.len() > 1 || !object.sections[0].relocs.is_empty() || !object.symbols.is_empty() {
+    // The mark that instructions start there, which those around say too.
+    let mark = |s: &Symbol| s.name == "$x" && s.place == Place::Section(0) && s.value == u64::from(before);
+    if object.sections.len() > 1 || !object.sections[0].relocs.is_empty() || !object.symbols.iter().all(mark) {
         code.relocs.push(reloc(&object.write()?, before));
     }
     Ok(code)

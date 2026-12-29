@@ -2773,11 +2773,10 @@ impl Preprocessor {
                         i += 2;
                         continue;
                     }
-                    if expanded[p].is_none() {
-                        expanded[p] = Some(self.expand_all(args[p].clone())?);
-                    }
+                    // As beside any `##`, their macros are not expanded
+                    // yet: the macro they go to may paste them.
                     let start = out.len();
-                    out.extend(expanded[p].iter().flatten().cloned());
+                    out.extend(args[p].iter().cloned());
                     if let Some(first) = out.get_mut(start) {
                         first.space = false;
                     }
@@ -3619,6 +3618,10 @@ mod tests {
         assert_eq!(pp(&strict).unwrap(), "g(1,) g(1) h(f,) h(f,,)");
         assert_eq!(pp("#define F(a,b,c) f(a b c)\nF(1,,3) F(1,2,) F(,,3)").unwrap(), "f(1 3) f(1 2 ) f( 3)");
         assert_eq!(pp("#define P(f, args...) g(f, args)\nP(1, 2, 3)").unwrap(), "g(1, 2, 3)");
+        // What goes after the comma is not expanded there: another macro
+        // may paste it.
+        let paste = "#define T (1)\n#define P2(x, a) a##_##x\n#define P(a, r...) P2(a, ##r)\nP(f, T) P(f, g)";
+        assert_eq!(pp(paste).unwrap(), "T_f g_f");
     }
 
     #[test]

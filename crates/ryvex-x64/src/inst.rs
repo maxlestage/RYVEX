@@ -1202,6 +1202,9 @@ pub struct Inline {
     pub clobbers: u128,
     /// It has a vector of 32 bytes.
     pub wide: bool,
+    /// The blocks its labels are, when it may leave its own
+    /// ([`ryvex_asm::gotos`]).
+    pub labels: Vec<usize>,
 }
 
 /// The register of the allocator a register of inline assembly is.
@@ -1347,6 +1350,7 @@ pub fn vzeroupper(blocks: &mut [VBlock<Inst>], entry: bool) {
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::TableJmp { .. } | Inst::Ret { .. } | Inst::Ud2)
+            || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
     }
 
     fn fails(&self) -> bool {
@@ -2526,6 +2530,8 @@ pub struct Asm {
     pub long: Vec<bool>,
     /// How many jumps to blocks are written.
     jumps: usize,
+    /// The statements that jump to blocks.
+    pub gotos: ryvex_asm::gotos::Gotos,
     /// The code is for Windows: a function ends with `add rsp`, `pop rbp`,
     /// `ret`, the instructions Windows knows as the end of a function when
     /// it walks the stack, and not with `leave`.
@@ -2642,6 +2648,7 @@ impl Asm {
             fixups: vec![],
             long: vec![],
             jumps: 0,
+            gotos: Default::default(),
             windows: false,
             probes: false,
             branches: ryvex_codegen::branch_protection::current().branch,
@@ -3732,15 +3739,14 @@ impl Asm {
                     (base.num(), i64::from(off))
                 };
                 // Encoded once already, before the frame was known.
-                let code = match &a.free {
-                    None => a.statement.encode(start, &slot),
-                    Some(operands) => {
-                        let mut statement = a.statement.clone();
-                        for &(i, r, _) in operands {
-                            statement.set_register(i, if r.num() < XMM0 { r.num() } else { r.num() - XMM0 });
-                        }
-                        statement.encode(start, &slot)
-                    }
+                let mut statement = std::borrow::Cow::Borrowed(&a.statement);
+                for &(i, r, _) in a.free.iter().flatten() {
+                    statement.to_mut().set_register(i, if r.num() < XMM0 { r.num() } else { r.num() - XMM0 });
+                }
+                let code = if a.labels.is_empty() {
+                    statement.encode(start, &slot)
+                } else {
+                    self.gotos.encode(&statement, &a.labels, start, &slot)
                 };
                 let code = code.expect("a statement that was checked");
                 self.code.extend_from_slice(&code.bytes);

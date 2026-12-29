@@ -238,6 +238,11 @@ pub fn lower(p: &Prepared) -> Lowered {
         }
         let last = if clears { None } else { ryvex_ir::siblings::jump(f, b) };
         l.left = false;
+        // A statement that jumps to blocks itself.
+        let goto = ryvex_rv64::asm::at_end(p, b, true);
+        for v in goto.iter().flat_map(|g| [Some(g.statement), g.compared]).flatten() {
+            l.fused[v.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -247,8 +252,16 @@ pub fn lower(p: &Prepared) -> Lowered {
         }
         let mut succs = vec![];
         if !l.left {
-            marks.mark(&l.out, p.end(b));
-            l.term(b);
+            if let Some(g) = &goto {
+                marks.mark(&l.out, Origin::Inst(g.statement));
+                let labels = g.labels.iter().map(|&b| l.block_index(b)).collect();
+                ryvex_rv64::asm::goto(&mut l, g, labels, true);
+                let target = l.block_index(g.next);
+                l.e(Inst::Jump { target });
+            } else {
+                marks.mark(&l.out, p.end(b));
+                l.term(b);
+            }
             succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         }
         p.block_done();

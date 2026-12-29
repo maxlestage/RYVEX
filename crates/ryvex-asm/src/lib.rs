@@ -20,6 +20,7 @@
 pub mod apart;
 pub mod assign;
 pub mod constraints;
+pub mod gotos;
 pub mod interrupt;
 pub mod naked;
 pub mod statement;

@@ -6,9 +6,11 @@
 use crate::inst::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{Pool, Reg as Named};
+use ryvex_asm::gotos::Goto;
 use ryvex_asm::statement::{Statement, Target, is_free, prepare};
+use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Access, Class, Reg};
-use ryvex_ir::{Asm, AsmOperand, AsmPlace, Function, Inst as I, Type, Value};
+use ryvex_ir::{Asm, AsmOperand, AsmPlace, Block, Function, Inst as I, Type, Value};
 
 /// The registers a statement may be given: those a call overwrites first,
 /// from the last of its arguments. t3 to t6, ft10 and ft11, which hold for an
@@ -94,22 +96,11 @@ pub fn lower(l: &mut impl Selection, v: Value, asm: &Asm, rv32: bool) {
     if is_free(target.machine, asm) {
         return free(l, v, asm, statement);
     }
-    let mut inputs: Vec<(Type, Reg, Reg)> = vec![];
-    for &(x, r) in &statement.inputs {
-        let src = l.register(x);
-        inputs.push((l.function().value_type(x), physical(r), src));
-    }
-    // The scratch registers last: the copies before may use them.
-    inputs.sort_by_key(|i| scratch(i.1));
-    for &(t, dst, src) in &inputs {
-        l.emit(copy(t, dst, src));
-    }
+    let uses = inputs(l, &statement);
     let defs: Vec<Reg> = statement.outputs.iter().map(|&(_, r)| physical(r)).collect();
     let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << physical(r).num());
     let outputs = statement.outputs.clone();
-    let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
-    uses.dedup();
-    l.emit(Inst::Asm(Box::new(Inline { statement, uses, defs, free: vec![], clobbers })));
+    l.emit(Inst::Asm(Box::new(Inline { statement, uses, defs, free: vec![], clobbers, labels: vec![] })));
     let mut values: Vec<(Value, Type, Reg)> = values(l.function(), v, outputs.len())
         .into_iter()
         .map(|(x, n)| (x, outputs[n].0, physical(outputs[n].1)))
@@ -129,6 +120,51 @@ pub fn lower(l: &mut impl Selection, v: Value, asm: &Asm, rv32: bool) {
         let d = l.register(x);
         l.canonical(d, t);
     }
+}
+
+/// The end of the block `b` of `p`, if it is a statement that jumps to
+/// blocks itself.
+pub fn at_end(p: &Prepared, b: Block, rv32: bool) -> Option<Goto> {
+    let machine = if rv32 { Machine::Riscv32 } else { Machine::Riscv64 };
+    ryvex_asm::gotos::at_end(machine, &p.func, b, &p.uses).filter(|_| p.latch[b.index()].is_none())
+}
+
+/// The statement that ends a block, whose labels are the blocks `labels`.
+pub fn goto(l: &mut impl Selection, g: &Goto, labels: Vec<usize>, rv32: bool) {
+    let (target, asm) = (target(rv32, crate::frame::pointer(l.function())), &g.asm);
+    let statement = g.prepare(&target, l.function()).expect("a statement checked before lowering");
+    let (mut uses, mut free) = (vec![], vec![]);
+    // The allocator has two registers for those that are in memory.
+    if is_free(target.machine, asm) && statement.inputs.len() <= 2 {
+        for (i, o) in asm.operands.iter().enumerate() {
+            if let AsmOperand::In { value, .. } | AsmOperand::Mem { addr: value, .. } = o
+                && statement.register(i).is_some()
+            {
+                free.push((i, l.register(*value), Access::Use));
+            }
+        }
+    } else {
+        uses = inputs(l, &statement);
+    }
+    let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << physical(r).num());
+    l.emit(Inst::Asm(Box::new(Inline { statement, uses, defs: vec![], free, clobbers, labels })));
+}
+
+/// Puts what a statement reads in the registers it wants, and gives them.
+fn inputs(l: &mut impl Selection, statement: &Statement) -> Vec<Reg> {
+    let mut inputs: Vec<(Type, Reg, Reg)> = vec![];
+    for &(x, r) in &statement.inputs {
+        let src = l.register(x);
+        inputs.push((l.function().value_type(x), physical(r), src));
+    }
+    // The scratch registers last: the copies before may use them.
+    inputs.sort_by_key(|i| scratch(i.1));
+    for &(t, dst, src) in &inputs {
+        l.emit(copy(t, dst, src));
+    }
+    let mut uses: Vec<Reg> = inputs.iter().map(|i| i.1).collect();
+    uses.dedup();
+    uses
 }
 
 /// The values of a statement of `outputs` outputs that something may read,
@@ -187,7 +223,7 @@ fn free(l: &mut impl Selection, v: Value, asm: &Asm, statement: Statement) {
         }
     }
     let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
-    l.emit(Inst::Asm(Box::new(Inline { statement, uses: vec![], defs: vec![], free, clobbers: 0 })));
+    l.emit(Inst::Asm(Box::new(Inline { statement, uses: vec![], defs: vec![], free, clobbers: 0, labels: vec![] })));
     for &(x, n) in &values {
         let (d, src) = (l.register(x), results[n].expect("a register for each output"));
         if d != src {

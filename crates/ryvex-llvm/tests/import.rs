@@ -926,7 +926,8 @@ fn a_shuffle_of_a_value_of_another_type() {
 }
 
 /// The return address and the frame of a function that called this one, and
-/// both where the backend keeps them at no fixed place.
+/// both where the backend keeps them at no fixed place, or keeps no chain of
+/// frames.
 #[test]
 fn frames_that_are_refused() {
     let ir = |triple: &str, what: &str, level: u32| {
@@ -936,9 +937,11 @@ fn frames_that_are_refused() {
         )
     };
     for what in ["returnaddress", "frameaddress.p0"] {
-        assert!(ryvex_llvm::import(&ir("x86_64-unknown-linux-gnu", what, 0), Arch::X86_64).is_ok(), "{what}");
+        for level in [0, 1] {
+            assert!(ryvex_llvm::import(&ir("x86_64-unknown-linux-gnu", what, level), Arch::X86_64).is_ok(), "{what}");
+        }
         for (triple, arch, level) in
-            [("x86_64-unknown-linux-gnu", Arch::X86_64, 1), ("sparc64-unknown-linux-gnu", Arch::Sparc64, 0)]
+            [("riscv64-unknown-linux-gnu", Arch::Riscv64, 1), ("sparc64-unknown-linux-gnu", Arch::Sparc64, 0)]
         {
             let e = ryvex_llvm::import(&ir(triple, what, level), arch).unwrap_err();
             assert!(e.message.contains("address"), "{triple} {what}: {e}");

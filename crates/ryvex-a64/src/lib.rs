@@ -363,6 +363,7 @@ impl Placement {
                             *target = to[*target]
                         }
                         Inst::TableBr { targets, .. } => *targets = targets.iter().map(|&t| to[t]).collect(),
+                        Inst::Asm(a) => a.labels.iter_mut().for_each(|t| *t = to[*t]),
                         _ => {}
                     }
                 }
@@ -379,11 +380,18 @@ impl Placement {
             copy_heads(blocks, &mut skipped);
         }
         let mut cold = if current.cold {
+            let label = |b: usize| match &blocks[b].insts[..] {
+                [.., Inst::Asm(a), Inst::B { target }] if a.labels.len() == 1 && a.labels[0] != *target => {
+                    Some(a.labels[0])
+                }
+                _ => None,
+            };
+            let seldom = layout::seldom(n, |b| blocks[b].succs.clone(), label);
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
                 |b| matches!(blocks[b].insts.last(), Some(Inst::Brk | Inst::FastFail { .. })),
-                |b| blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
+                |b| seldom[b] || blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
             )
         } else {
             vec![false; n]
@@ -479,9 +487,11 @@ pub(crate) fn assemble(
         }
     }
     let mut long = vec![];
+    let mut gotos = ryvex_asm::gotos::Gotos::default();
     loop {
         let mut asm = Asm::new(blocks.len() + end.is_some() as usize);
         asm.long = long;
+        asm.gotos = gotos;
         prologue(&mut asm);
         let mut map = Recorder::new();
         map.order(&placement.order);
@@ -506,11 +516,15 @@ pub(crate) fn assemble(
         if let Some(end) = end {
             asm.block_at[end] = asm.code.len();
         }
-        match asm.finish() {
-            Ok(()) => return Ok((asm, map)),
+        let finished = asm.finish();
+        let settled = asm.gotos.settled(&asm.block_at);
+        match finished {
+            Ok(()) if settled => return Ok((asm, map)),
+            Ok(()) => long = asm.long,
             Err(Far::Branches(longer)) => long = longer,
             Err(far) => return Err(far),
         }
+        gotos = asm.gotos;
     }
 }
 
@@ -903,9 +917,9 @@ b4:
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
         check_rules(&compiled.code, &u);
         assert_eq!(words(&compiled.code).iter().filter(|&&w| w == RET).count(), 2);
-        // The rules of before come back after a `ret`: the block that
-        // resumes is the last.
-        assert_eq!(u.cfi.iter().filter(|c| c.1 == Cfi::Restore).count(), 2);
+        // The rules of before come back after the first `ret`: what the
+        // landing block leads to alone, the other one, is the last.
+        assert_eq!(u.cfi.iter().filter(|c| c.1 == Cfi::Restore).count(), 1);
         // The calls, in the order of the code.
         assert_eq!(u.calls.len(), 3);
         for c in &u.calls {

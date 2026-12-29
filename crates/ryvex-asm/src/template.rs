@@ -198,7 +198,7 @@ pub fn goto_end(machine: Machine, intel: bool, selector: usize, labels: usize) -
     for n in 0..labels {
         text += &format!("{end}\n{}:{}", goto_label(n), set(n + 1));
     }
-    text + "\n.Lryvex_end:"
+    text + ryvex_ir::Asm::GOTO_END
 }
 
 /// What follows the text of a statement whose output `n` is a condition of

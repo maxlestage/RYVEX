@@ -101,6 +101,9 @@
 //! - the divisions by 0 of AArch64 and RISC-V go on, as in clang's code,
 //!   where the options of the target say so: `linux/divisions.c`.
 //!
+//! - the statements of assembly that jump to labels of the function
+//!   ([`ryvex_asm::gotos`]), each a jump itself: `linux/asm_goto.c`.
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
@@ -2564,6 +2567,23 @@ fn divisions_by_zero_go_on() {
             let (out, status) = run("divisions-tested", &m.by_ryvex(&source, level, &[]));
             assert_eq!(out.lines().count(), 1, "{} {level:?}", m.name());
             assert_ne!(status, Some(0), "{} {level:?}", m.name());
+        }
+    }
+}
+
+/// The statements that jump (`linux/asm_goto.c`), as with clang: some with
+/// more values around than there are registers, one to a block too far for
+/// its instruction, and the places of the labels noted in a section.
+#[test]
+fn statements_that_jump() {
+    for m in [X86_64, I686, AARCH64, RISCV64, RISCV32] {
+        let Some(clang) = m.tools() else { continue };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/asm_goto.c");
+        let run = |name: &str, object: &[u8]| m.run(name, &[&m.system(), object]);
+        let want = run("goto-cc", &m.by_clang(clang, &source, &[]));
+        assert_eq!((want.0.lines().count(), want.1), (20, Some(0)), "{}: {}", m.name(), want.0);
+        for level in [Level::O0, Level::O1, Level::O2] {
+            assert_eq!(run("goto", &m.by_ryvex(&source, level, &[])), want, "{} {level:?}", m.name());
         }
     }
 }
