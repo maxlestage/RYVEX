@@ -1092,7 +1092,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 48\0");
+        out.extend_from_slice(b"ryvex-c front-end 49\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         let arm = ryvex_codegen::arm::current().key();
@@ -1623,8 +1623,10 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) -> Result<(), Diagnost
         }
     }
     if options.no_inline {
-        for f in c.module.functions.iter_mut().filter(|f| f.inline == ryvex_ir::Inline::Auto) {
-            f.inline = ryvex_ir::Inline::Never;
+        for f in c.module.functions.iter_mut() {
+            if matches!(f.inline, ryvex_ir::Inline::Auto | ryvex_ir::Inline::Hint) {
+                f.inline = ryvex_ir::Inline::Never;
+            }
         }
     }
     if options.no_sibling_calls {
