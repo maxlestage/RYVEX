@@ -123,6 +123,7 @@ impl Prepared {
             crate::halves::bytes(&mut func, words.order, words.odd);
         }
         if share {
+            crate::low32::narrow(&mut func);
             // x86-64, whose operands scale by 1 to 8, and AArch64.
             crate::scaled::apart(&mut func, !prefetch);
         }

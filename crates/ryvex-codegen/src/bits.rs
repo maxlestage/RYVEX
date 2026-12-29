@@ -798,6 +798,8 @@ b0:
   v5:i32 = and v0, v3
   v6:i64 = zext v5
   v7:i32 = shl v5, v2
+  v8:i32 = ashr v5, v2
+  v9:i32 = ashr v0, v2
   ret v7
 }
 ",
@@ -806,6 +808,8 @@ b0:
         let v = Value;
         assert!([v(4), v(5), v(6), v(7)].iter().all(|&x| not_negative(&f, x)));
         assert!(!not_negative(&f, v(0)) && !not_negative(&f, v(1)));
+        // The sign of a number that is not negative is no 1 to copy.
+        assert!(fits(&f, v(8), 1) && !fits(&f, v(9), 31));
         assert!(fits(&f, v(6), 8) && !fits(&f, v(6), 7) && fits(&f, v(4), 25) && !fits(&f, v(1), 32));
     }
 }

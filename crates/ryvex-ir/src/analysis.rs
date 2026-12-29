@@ -376,6 +376,11 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
             Some(k) if k < ty.bits() as u64 => p(a) >> k,
             _ => all,
         },
+        // Of a number that is not negative.
+        Inst::Bin(BinOp::AShr, a, k, _) => match (shift(k), p(a)) {
+            (Some(k), bits) if k < ty.bits() as u64 && bits >> (ty.bits() - 1) & 1 == 0 => bits >> k,
+            _ => all,
+        },
         Inst::Bin(BinOp::Shl, a, k, _) => match shift(k) {
             Some(k) if k < ty.bits() as u64 => p(a) << k,
             _ => all,

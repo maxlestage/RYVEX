@@ -3153,6 +3153,7 @@ fn webs<I>(
             copied[c.d] = Some((c.s, c.at));
         }
     }
+    let alike = Alike::of(&copied, written_at);
     copies.sort_by(|a, b| b.weight.total_cmp(&a.weight));
     for c in &copies {
         let (d, s) = (c.d, c.s);
@@ -3179,11 +3180,27 @@ fn webs<I>(
             // Where the two webs meet, the copy and what it reads alone, and
             // they hold the same value there: one register holds them.
             let (same, with) = same_value(c, ranges, written_at, &copied);
-            if !holds_all(&same, &both) {
-                continue;
-            }
-            for m in with {
-                equal.insert((d.min(m), d.max(m)));
+            if holds_all(&same, &both) {
+                for m in with {
+                    equal.insert((d.min(m), d.max(m)));
+                }
+            } else {
+                // Or copies of one value, in the two.
+                let (mut same, mut pairs) = (vec![], vec![]);
+                let all: Vec<(usize, usize)> = alike.those_of(d).iter().map(|&x| (find(&mut parent, x), x)).collect();
+                for &(_, x) in all.iter().filter(|x| x.0 == a) {
+                    for &(_, y) in all.iter().filter(|y| y.0 == b) {
+                        let meet = common(&ranges[x], &ranges[y]);
+                        if !meet.is_empty() {
+                            same = merged(&same, &meet);
+                            pairs.push((x.min(y), x.max(y)));
+                        }
+                    }
+                }
+                if !holds_all(&same, &both) {
+                    continue;
+                }
+                equal.extend(pairs);
             }
         }
         joined[a] = merged(ra, rb);
@@ -3199,6 +3216,49 @@ fn webs<I>(
     }
     let size = (0..nv).map(|v| size[root[v]]).collect();
     Webs { root, ranges: joined, size, equal }
+}
+
+/// The values that hold one value wherever two of them live: one written
+/// once, the copies of it written once, and theirs. (Each time the first
+/// is written again, in a loop, the copies are made again before they are
+/// read: none lives there.)
+struct Alike {
+    /// The first of those of each value.
+    first: Vec<usize>,
+    /// The values of each first, where there are others.
+    of: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl Alike {
+    /// At most this many values are compared two by two.
+    const MOST: usize = 16;
+
+    fn of(copied: &[Option<(usize, u32)>], written_at: &[Vec<u32>]) -> Alike {
+        let mut first: Vec<usize> = (0..copied.len()).collect();
+        let mut of = std::collections::HashMap::<usize, Vec<usize>>::new();
+        for (v, to) in first.iter_mut().enumerate() {
+            let mut from = v;
+            let mut steps = 0;
+            while let Some((s, _)) = copied[from]
+                && written_at[s].len() == 1
+                && steps < Alike::MOST
+            {
+                from = s;
+                steps += 1;
+            }
+            if from != v {
+                *to = from;
+                of.entry(from).or_insert_with(|| vec![from]).push(v);
+            }
+        }
+        Alike { first, of }
+    }
+
+    /// Those that hold what `v` does, itself among them; none when it is
+    /// alone, or when they are many.
+    fn those_of(&self, v: usize) -> &[usize] {
+        self.of.get(&self.first[v]).filter(|all| all.len() <= Alike::MOST).map_or(&[], |all| all)
+    }
 }
 
 /// Where a copy holds the same value as its source, or as what its source
@@ -5099,6 +5159,37 @@ mod tests {
         let want = run(&c, &[0], true);
         allocate(&Toy, &mut c);
         assert_eq!(run(&c, &[0], false), want, "{c:?}");
+    }
+
+    /// Copies of one value hold what it does: they all share its register,
+    /// though two of them live together where it is read no more. In a
+    /// loop, a copy lives until the value is written again, no longer.
+    #[test]
+    fn copies_of_one_value_share_its_register() {
+        let v = Reg::virt;
+        let moves = |c: &VCode<T>| c.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, T::Mov(..))).count();
+        let straight = vec![T::Def(v(0)), T::Mov(v(1), v(0)), T::Mov(v(2), v(0)), T::Use(v(1)), T::Use(v(2))];
+        let chain = vec![T::Def(v(0)), T::Mov(v(1), v(0)), T::Mov(v(2), v(1)), T::Use(v(0)), T::Op(v(3), v(1), v(2))];
+        for insts in [straight, chain] {
+            let mut c = code(insts, 4);
+            let want = run(&c, &[0], true);
+            allocate(&Toy, &mut c);
+            assert_eq!(run(&c, &[0], false), want, "{c:?}");
+            assert_eq!(moves(&c), 0, "{c:?}");
+        }
+        // 0: v3 = ..   1: v0 = v3 op v3; v1 = v0; v2 = v0; use v1; use v2;
+        // v3 = v2 -> 1 or 2   2: use v3.
+        let mut b = blocks(&[&[1], &[1, 2], &[]]);
+        b[0].insts = vec![T::Def(v(3))];
+        b[1].insts = vec![T::Op(v(0), v(3), v(3)), T::Mov(v(1), v(0)), T::Mov(v(2), v(0)), T::Use(v(1)), T::Use(v(2))];
+        b[1].insts.push(T::Mov(v(3), v(2)));
+        b[2].insts = vec![T::Use(v(3))];
+        let mut c = VCode { blocks: b, classes: vec![Class::Int; 4], early: vec![] };
+        let path = [0, 1, 1, 1, 2];
+        let want = run(&c, &path, true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &path, false), want, "{c:?}");
+        assert_eq!(moves(&c), 0, "{c:?}");
     }
 
     /// A variable of a loop and its copy (the address made of an integer,
