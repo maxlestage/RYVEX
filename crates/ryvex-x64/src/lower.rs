@@ -16,6 +16,7 @@ pub use asm::check as check_asm;
 use crate::inst::*;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Plan};
+use ryvex_codegen::overflow::{self, Checked, Operand};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
@@ -344,6 +345,9 @@ struct Lower<'a> {
     /// one `mul`: of the first of the two instructions the other one, which
     /// has none (that one is a key too).
     products: HashMap<Value, Option<Value>>,
+    /// The operation of the block whose overflow its branch asks for, made
+    /// there ([`ryvex_codegen::overflow`]).
+    checked: Option<Checked>,
     /// The loads of another block that the operations reading them read
     /// again from memory (see [`ryvex_codegen::reread`]): not made where
     /// they are.
@@ -762,6 +766,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         at: Block(0),
         rotations: HashMap::new(),
         products: HashMap::new(),
+        checked: None,
         reread: vec![],
         sret: None,
         wide: false,
@@ -1161,8 +1166,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             }
         }
         l.at = b;
+        if let Term::Br(c, ..) = data.term
+            && p.latch[b.index()].is_none()
+            && goto.is_none()
+        {
+            l.overflow_at_branch(c, &data.insts);
+        }
+        // Its result is made there, with the flags.
+        let late = l.checked.as_ref().and_then(|k| k.result);
         for &v in &data.insts {
-            if !l.fused[v.index()] {
+            if !l.fused[v.index()] && Some(v) != late {
                 marks.mark(&l.out, Origin::Inst(v));
                 l.last = last == Some(v);
                 l.inst(v);
@@ -2728,6 +2741,103 @@ impl Lower<'_> {
         }
     }
 
+    /// The operation whose overflow the comparison `c`, which ends the block
+    /// of `insts`, asks for is made at the branch, if nothing else took what
+    /// it is made of.
+    fn overflow_at_branch(&mut self, c: Value, insts: &[Value]) {
+        let takes = |op, _, signed| signed || op != BinOp::Mul;
+        let Some(k) = overflow::checked(&self.p.func, insts, &self.p.uses, c, &takes) else { return };
+        let f = &self.p.func;
+        // The bits compared with 0 are not made already.
+        let tested = |v: Value| matches!(f.inst(v), I::Bin(BinOp::And, ..));
+        let free = |v: Value| !self.fused[v.index()] && !self.rmw.contains_key(&v);
+        // A load that the operation alone reads, as its memory operand, is
+        // made where it was.
+        let load = |v: Value| self.p.uses[v.index()] == 1 && matches!(f.inst(v), I::Load(..));
+        // A product whose other half is made with it, for another reader.
+        let whole = |r: Value| match self.products.get(&r) {
+            Some(&Some(other)) => k.made.contains(&other),
+            Some(None) => k.made.iter().any(|m| self.products.get(m) == Some(&Some(r))),
+            None => true,
+        };
+        let operands: Vec<Value> =
+            [k.a, k.b].iter().filter_map(|&o| if let Operand::Value(v) = o { Some(v) } else { None }).collect();
+        if !k.made.iter().all(|&m| free(m) || tested(m))
+            || !k.result.is_none_or(|r| free(r) && whole(r))
+            || !operands
+                .iter()
+                .all(|&v| (free(v) || load(v)) && !self.reread[v.index()] && !self.signed_loads.contains_key(&v))
+        {
+            return;
+        }
+        operands.iter().for_each(|v| self.fused[v.index()] = false);
+        for v in k.made.iter().chain([&c]) {
+            self.fused[v.index()] = true;
+            self.products.remove(v);
+        }
+        if let Some(r) = k.result {
+            self.products.remove(&r);
+        }
+        self.checked = Some(k);
+    }
+
+    /// Makes such an operation. Gives the condition of the branch.
+    fn checked(&mut self, k: &Checked) -> Cc {
+        let s = op_size(k.ty);
+        let imm = |o: Operand| match o {
+            Operand::Const(k) if s == Size::Q => i32::try_from(k as i64).ok(),
+            Operand::Const(k) => Some(k as u32 as i32),
+            Operand::Value(_) => None,
+        };
+        let carried = |o: Operand| matches!((o, k.result), (Operand::Value(x), Some(r)) if self.carries(x, r));
+        // The constant second, or the variable of a loop first.
+        let turned = k.op != BinOp::Sub && imm(k.b).is_none() && (imm(k.a).is_some() || carried(k.b) && !carried(k.a));
+        let (a, b) = if turned { (k.b, k.a) } else { (k.a, k.b) };
+        let imm = imm(b);
+        let mut reg = |o: Operand| match o {
+            Operand::Value(v) => self.reg(v),
+            Operand::Const(k) => {
+                let r = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: r, imm: k });
+                r
+            }
+        };
+        let ra = reg(a);
+        let rb = if imm.is_none() { Some(reg(b)) } else { None };
+        let cc = if k.signed { Cc::O } else { Cc::B };
+        let cc = if k.overflows { cc } else { cc.invert() };
+        // No result: that of a comparison is dropped.
+        if k.result.is_none() && k.op == BinOp::Sub {
+            match (imm, rb) {
+                (Some(imm), _) => self.e(Inst::CmpImm { s, a: ra, imm }),
+                (None, Some(b)) => self.e(Inst::Cmp { s, a: ra, b }),
+                (None, None) => unreachable!("a register or a constant"),
+            }
+            return cc;
+        }
+        let dst = match k.result {
+            Some(r) => self.reg(r),
+            None => self.tmp(Class::Int),
+        };
+        let op = if k.op == BinOp::Sub { Alu::Sub } else { Alu::Add };
+        match (imm, rb) {
+            (Some(imm), _) if k.op == BinOp::Mul => self.e(Inst::ImulImm { s, dst, src: ra, imm }),
+            (Some(imm), _) => {
+                self.e(Inst::Mov { s: Size::Q, dst, src: ra });
+                self.e(Inst::AluImm { op, s, dst, imm })
+            }
+            (None, Some(src)) => {
+                self.e(Inst::Mov { s: Size::Q, dst, src: ra });
+                match k.op {
+                    BinOp::Mul => self.e(Inst::Imul { s, dst, src }),
+                    _ => self.e(Inst::Alu { op, s, dst, src }),
+                }
+            }
+            (None, None) => unreachable!("a register or a constant"),
+        }
+        cc
+    }
+
     /// `cmp a, b` at the size of their type; a load folded into the
     /// comparison ([`Lower::foldable_int_load`]) is its memory operand.
     fn compare(&mut self, cond: ICond, a: Value, b: Value) {
@@ -3422,7 +3532,9 @@ impl Lower<'_> {
                     self.phi_copies(b, to);
                     self.code.early.push(self.p.copied(b, to, &[&self.vregs]));
                 }
-                let cc = if self.fused[c.index()] {
+                let cc = if let Some(k) = self.checked.take() {
+                    self.checked(&k)
+                } else if self.fused[c.index()] {
                     match f.inst(c).clone() {
                         I::Fcmp(cond, x, y) => self.fcompare(cond, x, y),
                         I::Icmp(cond, x, y) => {

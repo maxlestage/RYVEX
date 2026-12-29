@@ -106,6 +106,9 @@ pub fn nzcv(cond: Cond, holds: bool) -> u8 {
 pub enum AluOp {
     Add,
     Sub,
+    /// `add` and `sub` that set the flags.
+    Adds,
+    Subs,
     And,
     Orr,
     Eor,
@@ -132,6 +135,8 @@ impl AluOp {
         match self {
             AluOp::Add => 0x0b00_0000,
             AluOp::Sub => 0x4b00_0000,
+            AluOp::Adds => 0x2b00_0000,
+            AluOp::Subs => 0x6b00_0000,
             AluOp::And => 0x0a00_0000,
             AluOp::Orr => 0x2a00_0000,
             AluOp::Eor => 0x4a00_0000,
@@ -295,6 +300,14 @@ pub enum Inst {
     /// `add` / `sub` of a 12-bit immediate, shifted left by 12 or not
     /// (`imm` a multiple of 4096 below 2^24).
     AddImm {
+        sub: bool,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        imm: u32,
+    },
+    /// The same, `adds` or `subs`: with the flags.
+    AddsImm {
         sub: bool,
         wide: bool,
         dst: Reg,
@@ -855,6 +868,7 @@ impl MachInst for Inst {
             | Inst::MovV { dst, src }
             | Inst::Neon2 { dst, src, .. }
             | Inst::AddImm { dst, a: src, .. }
+            | Inst::AddsImm { dst, a: src, .. }
             | Inst::LogicImm { dst, a: src, .. } => {
                 f(src, Use);
                 f(dst, Def)
@@ -1825,6 +1839,10 @@ impl Asm {
             Inst::AddImm { sub, wide, dst, a, imm } => {
                 let (imm, shift) = shifted_imm(*imm);
                 self.w(add_imm(*wide, *sub, gpr(*dst), gpr(*a), imm, shift))
+            }
+            Inst::AddsImm { sub, wide, dst, a, imm } => {
+                let (imm, shift) = shifted_imm(*imm);
+                self.w(1 << 29 | add_imm(*wide, *sub, gpr(*dst), gpr(*a), imm, shift))
             }
             Inst::Bfm { signed, wide, dst, src, immr, imms } => {
                 self.w(bfm(*signed, *wide, gpr(*dst), gpr(*src), *immr as u32, *imms as u32))

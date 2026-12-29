@@ -938,6 +938,44 @@ b4:
         code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
     }
 
+    /// A sum whose overflow a branch asks for: `adds` and a branch on the
+    /// flag, `subs` for a difference or a constant below zero.
+    #[test]
+    fn the_overflow_of_a_sum_is_a_flag() {
+        for (op, second, y, first) in [
+            ("add", "xor v1, v2", "param 1", 0xab01_0000),
+            ("sub", "xor v0, v1", "param 1", 0xeb01_0000),
+            ("add", "xor v1, v2", "iconst 5", 0xb100_1400),
+            ("add", "xor v1, v2", "iconst -5", 0xf100_1400),
+            ("sub", "xor v0, v1", "iconst 5", 0xf100_1400),
+        ] {
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @f(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = {y}
+  v2:i64 = {op} v0, v1
+  v3:i64 = xor v0, v2
+  v4:i64 = {second}
+  v5:i64 = and v3, v4
+  v6:i64 = iconst 0
+  v7:i8 = icmp slt v5, v6
+  br v7, b1, b2
+b1:
+  trap
+b2:
+  ret v2
+}}"
+            ))
+            .unwrap();
+            let (compiled, _) = compile_function_unwind(&f, lower::Conv::Aapcs64, &|_| false).unwrap();
+            let code = words(&compiled.code);
+            assert_eq!(code[0], first, "{op} {y}: {code:x?}");
+            // b.vs or b.vc.
+            assert_eq!(code[1] & 0xff00_001e, 0x5400_0006, "{op} {y}: {code:x?}");
+        }
+    }
+
     /// The head of a loop, which a block after it branches back to, starts
     /// at a multiple of 16 bytes after NOPs when the layout asks for it
     /// (`RYVEX_ALIGN=loops`), and not in the layout of the optimized code,

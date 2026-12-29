@@ -955,6 +955,42 @@ b0:
         assert!(!u.cfi.is_empty());
     }
 
+    /// A sum whose overflow a branch asks for: `add` and a jump on its flag,
+    /// not a `lea`, which has none.
+    #[test]
+    fn the_overflow_of_a_sum_is_a_flag() {
+        for (op, second, bytes) in
+            [("add", "xor v1, v2", [0x48, 0x01, 0xf0]), ("sub", "xor v0, v1", [0x48, 0x29, 0xf0])]
+        {
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @f(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = {op} v0, v1
+  v3:i64 = xor v0, v2
+  v4:i64 = {second}
+  v5:i64 = and v3, v4
+  v6:i64 = iconst 0
+  v7:i8 = icmp slt v5, v6
+  br v7, b1, b2
+b1:
+  trap
+b2:
+  ret v2
+}}"
+            ))
+            .unwrap();
+            let (compiled, _) =
+                compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
+            let code = &compiled.code;
+            // mov rax, rdi; add rax, rsi; jo or jno.
+            assert_eq!(code[..3], [0x48, 0x89, 0xf8], "{code:x?}");
+            assert_eq!(code[3..6], bytes, "{code:x?}");
+            assert!(matches!(code[6..], [0x70 | 0x71, ..] | [0x0f, 0x80 | 0x81, ..]), "{code:x?}");
+        }
+    }
+
     /// The head of a loop, which its last block jumps back to, starts at a
     /// multiple of 16 bytes after NOPs, unless the layout is plain (-O0).
     #[test]

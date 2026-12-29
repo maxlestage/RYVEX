@@ -56,20 +56,39 @@ impl Prepared {
         // The targets the vectorizer writes loops for, which start by a few
         // tests that all lead to the loop as it was.
         let share = arch.vectors() != ryvex_ir::Vectors::None;
-        Prepared::of(f, crate::switches::fewest(arch), address, share, arch == crate::Arch::X86_64)
+        // Whether the overflow of products is a flag too, where that of sums
+        // is one.
+        let flags = match arch {
+            crate::Arch::X86_64 => Some(true),
+            crate::Arch::Aarch64 => Some(false),
+            _ => None,
+        };
+        Prepared::of(f, crate::switches::fewest(arch), address, share, arch == crate::Arch::X86_64, flags)
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, None, u64::MAX, false, false)
+        Prepared::of(f, None, u64::MAX, false, false, None)
     }
 
     /// `address`: the greatest value of a `ptr`; `share`: see
     /// [`share_phi_edges`]; `prefetch`: whether the backend has an
-    /// instruction for [`crate::asm::prefetched`].
-    fn of(f: &Function, tables: Option<usize>, address: u64, share: bool, prefetch: bool) -> Prepared {
+    /// instruction for [`crate::asm::prefetched`]; `flags`: whether it reads
+    /// the overflow of sums, and of products, in flags
+    /// ([`crate::overflow::apart`]).
+    fn of(
+        f: &Function,
+        tables: Option<usize>,
+        address: u64,
+        share: bool,
+        prefetch: bool,
+        flags: Option<bool>,
+    ) -> Prepared {
         let mut func = f.clone();
+        if let Some(products) = flags {
+            crate::overflow::apart(&mut func, &|op, _, _| products || op != BinOp::Mul);
+        }
         fold_offsets(&mut func, prefetch);
         let cut = crate::switches::split(&mut func, tables, address);
         late_steps(&mut func);
@@ -1194,14 +1213,14 @@ b4:
 ",
         )
         .expect("the function parses");
-        let shared = Prepared::of(&f, None, u64::MAX, true, false);
+        let shared = Prepared::of(&f, None, u64::MAX, true, false, None);
         let Term::Br(_, out, _) = shared.func.block(Block(1)).term else { panic!("a branch") };
         assert_ne!(out, Block(3));
         assert_eq!(shared.func.block(out).term.successors(), [Block(3)]);
         // One that the loop alone goes to is its own.
         let Term::Br(_, _, end) = shared.func.block(Block(2)).term else { panic!("a branch") };
         assert_eq!(end, Block(4));
-        let plain = Prepared::of(&f, None, u64::MAX, false, false);
+        let plain = Prepared::of(&f, None, u64::MAX, false, false, None);
         assert_eq!(plain.func.block(Block(1)).term.successors(), [Block(3), Block(2)]);
     }
 
@@ -1230,7 +1249,7 @@ b4:
 ",
         )
         .expect("the function parses");
-        let p = Prepared::of(&f, None, u64::MAX, true, false);
+        let p = Prepared::of(&f, None, u64::MAX, true, false, None);
         for b in [0, 1] {
             let Term::Invoke(_, to) = p.func.block(Block(b)).term else { panic!("a call that may unwind") };
             assert_eq!(to, Block(3));

@@ -2127,12 +2127,13 @@ pub fn rip_operands(blocks: &mut [VBlock<Inst>], immediates: bool) {
 /// give `d` the register of `s`. The addition is left as a copy of `d` to
 /// itself, which is no code, so that the instructions keep their places. A
 /// copy whose high half is then cleared, `mov d, s; mov d32, d32`, is one.
-/// The flags differ, but the code never reads those of an addition.
+/// The flags differ: not where a jump reads those of the addition
+/// ([`ryvex_codegen::overflow`]).
 pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
     for b in blocks {
         for i in 1..b.insts.len() {
             let Inst::Mov { s: Size::Q, dst, src } = b.insts[i - 1] else { continue };
-            if dst == src {
+            if dst == src || jump_reads(&b.insts[i + 1..]) {
                 continue;
             }
             let lea = match b.insts[i] {
@@ -2160,6 +2161,12 @@ pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
             b.insts[i] = Inst::Mov { s: Size::Q, dst, src: dst };
         }
     }
+}
+
+/// Whether a jump on a condition reads the flags of the instruction before
+/// these.
+fn jump_reads(after: &[Inst]) -> bool {
+    after.iter().find(|i| !keeps_flags(i)).is_some_and(|i| matches!(i, Inst::Jcc { .. }))
 }
 
 /// After allocation: `test r, r` after the operation that computed `r` is

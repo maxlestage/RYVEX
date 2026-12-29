@@ -647,31 +647,18 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let of = self.bx().icmp(ICond::Ne, wide, back);
                     return (r, of);
                 }
-                // 64 bits: check by division, avoiding the traps of `0` and
-                // of `MIN / -1`.
-                let one = self.iconst(t, 1);
-                let x_zero = self.bx().icmp(ICond::Eq, x, zero);
-                if signed {
-                    let m1 = self.iconst(t, -1);
-                    let x_m1 = self.bx().icmp(ICond::Eq, x, m1);
-                    let special = self.bin(BinOp::Or, x_zero, x_m1);
-                    let safe = self.bx().select(special, one, x);
-                    let q = self.bin(BinOp::SDiv, r, safe);
-                    let general = self.bx().icmp(ICond::Ne, q, y);
-                    let min = self.iconst(t, i64::MIN);
-                    let y_min = self.bx().icmp(ICond::Eq, y, min);
-                    let f = self.iconst(Type::I8, 0);
-                    let a = self.bx().select(x_m1, y_min, general);
-                    let of = self.bx().select(x_zero, f, a);
-                    (r, of)
+                // 64 bits: the high half of the product is not 0, or not the
+                // sign of the low one.
+                let of = if signed {
+                    let high = self.bin(BinOp::SMulH, x, y);
+                    let top = self.iconst(Type::I64, 63);
+                    let sign = self.bin(BinOp::AShr, r, top);
+                    self.bx().icmp(ICond::Ne, sign, high)
                 } else {
-                    let safe = self.bx().select(x_zero, one, x);
-                    let q = self.bin(BinOp::UDiv, r, safe);
-                    let general = self.bx().icmp(ICond::Ne, q, y);
-                    let f = self.iconst(Type::I8, 0);
-                    let of = self.bx().select(x_zero, f, general);
-                    (r, of)
-                }
+                    let high = self.bin(BinOp::UMulH, x, y);
+                    self.bx().icmp(ICond::Ne, high, zero)
+                };
+                (r, of)
             }
         }
     }

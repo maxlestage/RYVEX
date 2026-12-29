@@ -16,6 +16,7 @@ pub use asm::check as check_asm;
 
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Plan};
+use ryvex_codegen::overflow::{self, Checked, Operand};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
@@ -148,6 +149,9 @@ struct Lower<'a> {
     /// The condition whose flags the last comparison set, and what to test,
     /// while nothing emitted since changed them.
     flags_now: Option<(Value, Cond)>,
+    /// The operation of the block whose overflow its branch asks for, made
+    /// there ([`ryvex_codegen::overflow`]).
+    checked: Option<Checked>,
 }
 
 fn class(t: Type) -> Class {
@@ -411,6 +415,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         fields: std::collections::HashMap::new(),
         extended: std::collections::HashMap::new(),
         flags_now: None,
+        checked: None,
     };
     // The 8 bytes of a vector loaded and splat into both halves of a
     // vector register (a vector of 8 bytes read from memory, see
@@ -702,8 +707,16 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
             l.fused[v.index()] = true;
         }
         l.left = false;
+        if let Term::Br(c, ..) = data.term
+            && p.latch[b.index()].is_none()
+            && goto.is_none()
+        {
+            l.overflow_at_branch(c, &data.insts);
+        }
+        // Its result is made there, with the flags.
+        let late = l.checked.as_ref().and_then(|k| k.result);
         for &v in &data.insts {
-            if !l.fused[v.index()] {
+            if !l.fused[v.index()] && Some(v) != late {
                 marks.mark(&l.out, Origin::Inst(v));
                 l.last = last == Some(v);
                 l.inst(v);
@@ -1685,6 +1698,75 @@ impl Lower<'_> {
         }
     }
 
+    /// The operation whose overflow the comparison `c`, which ends the block
+    /// of `insts`, asks for is made at the branch, if nothing else took what
+    /// it is made of.
+    fn overflow_at_branch(&mut self, c: Value, insts: &[Value]) {
+        let takes = |op, _, _| op != BinOp::Mul;
+        let Some(k) = overflow::checked(&self.p.func, insts, &self.p.uses, c, &takes) else { return };
+        let taken = |v: Value| {
+            self.fused[v.index()]
+                || self.extended.contains_key(&v)
+                || self.fields.contains_key(&v)
+                || self.rotations.contains_key(&v)
+        };
+        let tested = |v: Value| matches!(self.p.func.inst(v), I::Bin(BinOp::And, ..));
+        let operand = |o: Operand| matches!(o, Operand::Value(v) if self.fused[v.index()]);
+        if k.made.iter().any(|&m| taken(m) && !tested(m)) || k.result.is_some_and(taken) || operand(k.a) || operand(k.b)
+        {
+            return;
+        }
+        for v in k.made.iter().chain([&c]) {
+            self.fused[v.index()] = true;
+        }
+        self.checked = Some(k);
+    }
+
+    /// Makes such an operation: `adds` or `subs`. Gives the condition of the
+    /// branch.
+    fn checked(&mut self, k: &Checked) -> Cond {
+        let wide = wide(k.ty);
+        let sub = k.op == BinOp::Sub;
+        // The constant second; one below zero is taken away instead: only of
+        // a sum with a sign, whose overflow is then the same.
+        let turned = !sub && matches!(k.a, Operand::Const(_));
+        let (a, b) = if turned { (k.b, k.a) } else { (k.a, k.b) };
+        let imm = match b {
+            Operand::Const(n) if arith_imm(n) => Some((sub, n as u32)),
+            Operand::Const(n) if k.signed => neg_imm(n, k.ty).map(|n| (!sub, n)),
+            _ => None,
+        };
+        let mut reg = |o: Operand| match o {
+            Operand::Value(v) => self.reg(v),
+            Operand::Const(k) => {
+                let r = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: r, imm: k });
+                r
+            }
+        };
+        let ra = reg(a);
+        let rb = if imm.is_none() { Some(reg(b)) } else { None };
+        let dst = match k.result {
+            Some(r) => self.reg(r),
+            None => self.tmp(Class::Int),
+        };
+        match (imm, rb) {
+            (Some((sub, imm)), _) => self.e(Inst::AddsImm { sub, wide, dst, a: ra, imm }),
+            (None, Some(b)) => {
+                let op = if sub { AluOp::Subs } else { AluOp::Adds };
+                self.e(Inst::Alu { op, wide, dst, a: ra, b })
+            }
+            (None, None) => unreachable!("a register or a constant"),
+        }
+        // The carry of a subtraction is that it borrows nothing.
+        let cond = match (k.signed, sub) {
+            (true, _) => Cond::Vs,
+            (false, false) => Cond::Hs,
+            (false, true) => Cond::Lo,
+        };
+        if k.overflows { cond } else { cond.invert() }
+    }
+
     /// Sets the flags for a condition fused into its reader: a comparison,
     /// or the `and` or the `or` of comparisons ([`Lower::chain`]), with
     /// `cmp` then `ccmp`. Gives the condition to test.
@@ -2327,7 +2409,9 @@ impl Lower<'_> {
                 let (ti, ei) = (self.block_index(then), self.block_index(other));
                 // The branch to `then` when the test holds, as a `b.cond`,
                 // or as a `cbnz` (`tbnz`) of a register.
-                let test = if !self.fused[c.index()] {
+                let test = if let Some(k) = self.checked.take() {
+                    Ok(self.checked(&k))
+                } else if !self.fused[c.index()] {
                     Err((true, self.reg(c), wide(self.ty(c)), None))
                 } else {
                     match f.inst(c).clone() {
