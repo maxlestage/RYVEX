@@ -48,6 +48,22 @@ pub struct Prepared {
     written: std::cell::RefCell<Vec<Value>>,
 }
 
+/// What a target does with the integers it loads.
+#[derive(Clone, Copy)]
+struct Words {
+    /// The order of the bytes ([`crate::halves`]).
+    order: ryvex_ir::ByteOrder,
+    /// Whether its registers have 64 bits.
+    wide: bool,
+    /// Whether two words are copied through a register of vectors
+    /// ([`crate::whole`]).
+    whole: bool,
+    /// Whether it reads 16 bits at an odd address: MIPS and SPARC refuse
+    /// it, the system of a RISC-V may do it, slowly, and
+    /// [`crate::cpu::Features::ALIGNED`] says not to.
+    odd: bool,
+}
+
 impl Prepared {
     /// The preparation of the backend of an architecture: it is left the
     /// switches of [`Prepared::table`], when it has tables of jumps.
@@ -63,16 +79,21 @@ impl Prepared {
             crate::Arch::Aarch64 => Some(false),
             _ => None,
         };
-        Prepared::of(f, crate::switches::fewest(arch), address, share, arch == crate::Arch::X86_64, flags)
+        let whole = arch.vectors() == ryvex_ir::Vectors::Sse2;
+        let odd = matches!(arch, crate::Arch::X86_64 | crate::Arch::I686 | crate::Arch::Aarch64)
+            && !crate::cpu::current().has(crate::cpu::Features::ALIGNED);
+        let words = Some(Words { order: arch.byte_order(), wide: address == u64::MAX, whole, odd });
+        Prepared::of(f, crate::switches::fewest(arch), address, words, share, arch == crate::Arch::X86_64, flags)
     }
 
     /// For a backend that compares the cases of a switch one after the
     /// other.
     pub fn new(f: &Function) -> Prepared {
-        Prepared::of(f, None, u64::MAX, false, false, None)
+        Prepared::of(f, None, u64::MAX, None, false, false, None)
     }
 
-    /// `address`: the greatest value of a `ptr`; `share`: see
+    /// `address`: the greatest value of a `ptr`; `words`: for
+    /// a known architecture; `share`: see
     /// [`share_phi_edges`]; `prefetch`: whether the backend has an
     /// instruction for [`crate::asm::prefetched`]; `flags`: whether it reads
     /// the overflow of sums, and of products, in flags
@@ -81,6 +102,7 @@ impl Prepared {
         f: &Function,
         tables: Option<usize>,
         address: u64,
+        words: Option<Words>,
         share: bool,
         prefetch: bool,
         flags: Option<bool>,
@@ -90,6 +112,20 @@ impl Prepared {
             crate::overflow::apart(&mut func, &|op, _, _| products || op != BinOp::Mul);
         }
         fold_offsets(&mut func, prefetch);
+        if let Some(words) = words {
+            if words.whole {
+                crate::whole::copies(&mut func);
+            }
+            crate::halves::bytes(&mut func, words.order, words.odd);
+            if words.wide {
+                crate::halves::apart(&mut func, words.order);
+            }
+            crate::halves::bytes(&mut func, words.order, words.odd);
+        }
+        if share {
+            // x86-64, whose operands scale by 1 to 8, and AArch64.
+            crate::scaled::apart(&mut func, !prefetch);
+        }
         let cut = crate::switches::split(&mut func, tables, address);
         late_steps(&mut func);
         let latch = if LATCH_COPIES { latches(&mut func, address) } else { vec![None; func.blocks.len()] };
@@ -1213,14 +1249,14 @@ b4:
 ",
         )
         .expect("the function parses");
-        let shared = Prepared::of(&f, None, u64::MAX, true, false, None);
+        let shared = Prepared::of(&f, None, u64::MAX, None, true, false, None);
         let Term::Br(_, out, _) = shared.func.block(Block(1)).term else { panic!("a branch") };
         assert_ne!(out, Block(3));
         assert_eq!(shared.func.block(out).term.successors(), [Block(3)]);
         // One that the loop alone goes to is its own.
         let Term::Br(_, _, end) = shared.func.block(Block(2)).term else { panic!("a branch") };
         assert_eq!(end, Block(4));
-        let plain = Prepared::of(&f, None, u64::MAX, false, false, None);
+        let plain = Prepared::of(&f, None, u64::MAX, None, false, false, None);
         assert_eq!(plain.func.block(Block(1)).term.successors(), [Block(3), Block(2)]);
     }
 
@@ -1249,7 +1285,7 @@ b4:
 ",
         )
         .expect("the function parses");
-        let p = Prepared::of(&f, None, u64::MAX, true, false, None);
+        let p = Prepared::of(&f, None, u64::MAX, None, true, false, None);
         for b in [0, 1] {
             let Term::Invoke(_, to) = p.func.block(Block(b)).term else { panic!("a call that may unwind") };
             assert_eq!(to, Block(3));

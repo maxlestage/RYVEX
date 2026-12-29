@@ -206,7 +206,7 @@ impl Lower<'_> {
     fn asm_narrow(&mut self, d: Reg, t: Type) {
         match t {
             Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-            Type::I8 | Type::I16 => self.narrow(d, t),
+            Type::I8 | Type::I16 => self.clear_above(d, t),
             _ => {}
         }
     }

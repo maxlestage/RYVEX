@@ -1496,6 +1496,11 @@ impl MachInst for Inst {
                     f(i, Use);
                 }
             }
+            // One read of the value it tests, not two.
+            Inst::Test { a, b, .. } if a == b => {
+                f(a, Use);
+                *b = *a
+            }
             Inst::Cmp { a, b, .. } | Inst::Test { a, b, .. } | Inst::Ucomi { a, b, .. } => {
                 f(a, Use);
                 f(b, Use)
@@ -2231,7 +2236,11 @@ fn jump_reads(after: &[Inst]) -> bool {
 /// an addition, a subtraction or a shift, whether the result is 0, so only
 /// where nothing else is read of them.
 pub fn tests_of_results(blocks: &mut [VBlock<Inst>]) {
+    // The blocks that start with the flags of the one before, and read more
+    // of them than an equality ([`ryvex_codegen::flags::left_by_the_jump`]).
+    let more: Vec<bool> = blocks.iter().map(|b| more_than_equality(&b.insts)).collect();
     for b in blocks {
+        let after = b.succs.iter().any(|&s| more[s]);
         // The register computed last, the size of the operation and whether
         // its flags are all those of `test`.
         let mut last: Option<(Reg, Size, bool)> = None;
@@ -2247,7 +2256,7 @@ pub fn tests_of_results(blocks: &mut [VBlock<Inst>]) {
                         && let Some((r, of, whole)) = last
                         && r == a
                         && (of == s || of == Size::D)
-                        && (whole && of == s || equality_read(&b.insts[i + 1..])) =>
+                        && (whole && of == s || !after && equality_read(&b.insts[i + 1..])) =>
                 {
                     b.insts[i] = Inst::Mov { s: Size::Q, dst: a, src: a };
                     last
@@ -2311,7 +2320,7 @@ fn keeps_flags(inst: &Inst) -> bool {
 
 /// Whether the instructions `after` one that writes the flags, to the end of
 /// the block, read them for an equality at most before they are written
-/// again. (No block reads those of another.)
+/// again.
 fn equality_read(after: &[Inst]) -> bool {
     for inst in after {
         let inst = match inst {
@@ -2332,6 +2341,26 @@ fn equality_read(after: &[Inst]) -> bool {
         }
     }
     true
+}
+
+/// Whether the first instructions of a block read the flags of the block
+/// before, and more than an equality.
+fn more_than_equality(insts: &[Inst]) -> bool {
+    for inst in insts {
+        match inst {
+            Inst::Jcc { cc, .. } | Inst::Setcc { cc, .. } | Inst::Cmov { cc, .. } | Inst::CmovF { cc, .. } => {
+                if !matches!(cc, Cc::E | Cc::Ne) {
+                    return true;
+                }
+            }
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } if keeps_flags(inst) => {}
+            Inst::MovImm { .. } | Inst::Jmp { .. } => {}
+            _ if keeps_flags(inst) => {}
+            // It writes them, or the block has none that reads them first.
+            _ => return false,
+        }
+    }
+    false
 }
 
 impl Flagged for Inst {

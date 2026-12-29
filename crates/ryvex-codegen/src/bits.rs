@@ -109,7 +109,9 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
                     // Of 32 bits, or the count of a shift.
                     Some((t == Some(Type::I32) && !div, shift.then_some(y)))
                 }
-                Inst::Unary(UnOp::Neg | UnOp::Not, _) => Some((f.ty(u) == Some(Type::I32), None)),
+                Inst::Unary(UnOp::Neg | UnOp::Not | UnOp::Clz | UnOp::Ctz | UnOp::Bswap, _) => {
+                    Some((f.ty(u) == Some(Type::I32), None))
+                }
                 Inst::Icmp(_, x, _) => Some((f.ty(x) == Some(Type::I32), None)),
                 Inst::Cast(CastOp::UIToF, _) => Some((unsigned_floats, None)),
                 Inst::Cast(CastOp::Bitcast, _) => Some((f.ty(u).is_some_and(Type::is_float), None)),

@@ -332,6 +332,9 @@ struct Lower<'a> {
     /// The comparisons of which only the low byte of their register is
     /// read: the others may be anything ([`Lower::low_byte`]).
     low_bytes: Vec<bool>,
+    /// The `i8` and `i16` of which nothing reads the bits above in their
+    /// register, which may be anything ([`ryvex_codegen::bits::low_parts`]).
+    low_parts: Vec<bool>,
     /// The loads read once, by an extension with their sign: that one, whose
     /// register the load writes (`movsx rax, dword [mem]`).
     signed_loads: HashMap<Value, Value>,
@@ -353,6 +356,11 @@ struct Lower<'a> {
     /// again from memory (see [`ryvex_codegen::reread`]): not made where
     /// they are.
     reread: Vec<bool>,
+    /// The comparisons that read the flags of the one before the jump to their
+    /// block, each with that one ([`ryvex_codegen::flags::left_by_the_jump`]).
+    known: HashMap<Value, Value>,
+    /// How many of them read each value.
+    unread: HashMap<Value, u32>,
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
@@ -724,6 +732,10 @@ enum FewBits {
     Not { x: Value, y: Value, not: Value },
     /// An operation on the lowest bit of `x`, `from` its other operand.
     Lowest { op: LowestBit, x: Value, from: Value },
+    /// The number of the highest bit of `x`, `none` for no bit, and `add`
+    /// more; `zeros` is that of the zeros above it, and `from` this one or
+    /// its low half. (`bsr`, of every processor.)
+    Highest { x: Value, from: Value, zeros: Value, none: u64, add: i32 },
 }
 
 impl FewBits {
@@ -731,7 +743,7 @@ impl FewBits {
     fn made(&self) -> Value {
         match *self {
             FewBits::Not { not, .. } => not,
-            FewBits::Lowest { from, .. } => from,
+            FewBits::Lowest { from, .. } | FewBits::Highest { from, .. } => from,
         }
     }
 }
@@ -781,6 +793,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         fma_mem: HashMap::new(),
         low_halves: ryvex_codegen::bits::low_halves(f, false),
         low_bytes: vec![false; f.insts.len()],
+        low_parts: ryvex_codegen::bits::low_parts(f),
         signed_loads: HashMap::new(),
         tested_at: only_tested(p),
         at: Block(0),
@@ -788,6 +801,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         products: HashMap::new(),
         checked: None,
         reread: vec![],
+        known: HashMap::new(),
+        unread: HashMap::new(),
         sret: None,
         wide: false,
     };
@@ -902,6 +917,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         made.iter().for_each(|m| l.fused[m.index()] = true);
     }
+    let compares = |c: Value| match *f.inst(c) {
+        I::Icmp(_, a, _) => {
+            l.fused[c.index()] && !l.fused[a.index()] && l.tested_at[a.index()].is_none() && !l.reread[a.index()]
+        }
+        _ => false,
+    };
+    for (again, c) in ryvex_codegen::flags::left_by_the_jump(p, &compares) {
+        l.known.insert(again, c);
+        f.inst(again).for_each_arg(|x| *l.unread.entry(x).or_default() += 1);
+    }
     l.comparisons_of_a_byte();
     l.conversions_of_counts();
     // The registers cleared before a return would be those of the arguments.
@@ -964,11 +989,14 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         // read there alone.
         for (k, &v) in data.insts.iter().enumerate() {
             if !l.fused[v.index()]
-                && let Some(made) = l.few_bits(v).map(|x| x.made())
-                && data.insts[..k].contains(&made)
-                && ![v, made].iter().any(|&x| f.inst(x).args().iter().any(|x| l.fused[x.index()]))
+                && let Some(bits) = l.few_bits(v)
+                && let made = bits.made()
+                && let zeros = if let FewBits::Highest { zeros, .. } = bits { zeros } else { made }
+                && [made, zeros].iter().all(|x| data.insts[..k].contains(x))
+                && ![v, made, zeros].iter().any(|&x| f.inst(x).args().iter().any(|y| l.fused[y.index()]))
             {
                 l.fused[made.index()] = true;
+                l.fused[zeros.index()] = true;
             }
         }
         // An addition read only as the address of loads and stores of the
@@ -1552,7 +1580,7 @@ impl Lower<'_> {
     /// that instruction may read its memory instead.
     fn load_before(&self, x: Value, before: &[Value]) -> bool {
         matches!(self.p.func.inst(x), I::Load(..))
-            && self.p.uses[x.index()] == 1
+            && self.p.uses[x.index()] - self.unread.get(&x).unwrap_or(&0) == 1
             && before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(|&y| self.pure(y)))
     }
 
@@ -1890,8 +1918,22 @@ impl Lower<'_> {
         matches!(self.p.func.inst(x), I::Phi(incoming) if incoming.iter().any(|&(_, y)| y == v))
     }
 
+    /// Whether the register of a value may have anything above the bits of
+    /// its type.
+    fn loose(&self, v: Value) -> bool {
+        self.low_halves[v.index()] || self.low_parts[v.index()]
+    }
+
+    /// Clears the bits above an `i8` or `i16` `v` in `d`, if something reads
+    /// them.
+    fn narrow(&mut self, v: Value, d: Reg, t: Type) {
+        if !self.low_parts[v.index()] {
+            self.clear_above(d, t);
+        }
+    }
+
     /// Clears the bits above an `i8` or `i16`.
-    fn narrow(&mut self, d: Reg, t: Type) {
+    fn clear_above(&mut self, d: Reg, t: Type) {
         match t {
             Type::I8 => self.e(Inst::Ext { signed: false, from: Size::B, dst: d, src: d }),
             Type::I16 => self.e(Inst::Ext { signed: false, from: Size::W, dst: d, src: d }),
@@ -1979,7 +2021,7 @@ impl Lower<'_> {
             _ if self.tested_at[v.index()].is_some() => {}
             Type::I32 if self.low_halves[v.index()] => {}
             Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
-            t => self.narrow(d, t),
+            t => self.narrow(v, d, t),
         }
     }
 
@@ -2250,12 +2292,14 @@ impl Lower<'_> {
                     _ => unreachable!("the roundings are above"),
                 }
                 if t.is_int() {
-                    self.narrow(d, t)
+                    self.narrow(v, d, t)
                 }
             }
             I::Icmp(c, a, b) => {
                 let cc = self.condition(c, a, b);
-                self.compare(c, a, b);
+                if !self.known.contains_key(&v) {
+                    self.compare(c, a, b);
+                }
                 let (d, clear) = (self.reg(v), !self.low_bytes[v.index()]);
                 self.e(Inst::Setcc { cc, dst: d, clear })
             }
@@ -2623,11 +2667,37 @@ impl Lower<'_> {
         }
     }
 
-    /// For an operation bit by bit `v` of 32 or 64 bits, what one
-    /// instruction of the processors that have BMI makes of it with one of
-    /// its operands.
+    /// For an operation `v` of 32 or 64 bits, what one instruction makes of
+    /// it with one of its operands: of the processors that have BMI, but for
+    /// the highest bit.
     fn few_bits(&self, v: Value) -> Option<FewBits> {
         let f = &self.p.func;
+        // `31 - clz(x)`: the number of the highest bit, which `bsr` gives.
+        if let I::Bin(op @ (BinOp::Sub | BinOp::Xor), a, b, _) = *f.inst(v)
+            && !self.has(Features::LZCNT)
+        {
+            for (from, k) in [(b, a), (a, b)] {
+                // The number of zeros of an `i64`, taken as an `i32`.
+                let zeros = match *f.inst(from) {
+                    I::Cast(CastOp::Trunc, y) if self.p.uses[y.index()] == 1 => y,
+                    _ => from,
+                };
+                let (&I::Unary(UnOp::Clz, x), &I::Iconst(k)) = (f.inst(zeros), f.inst(k)) else { continue };
+                if self.p.uses[from.index()] != 1 || !matches!(self.ty(v), Type::I32 | Type::I64) {
+                    continue;
+                }
+                // Of 0, which has as many zeros as bits, `bsr` gives -1 or
+                // what the `xor` makes of them.
+                let last = u64::from(self.ty(x).bits()) - 1;
+                let (none, add) = match op {
+                    BinOp::Xor if k == last => (2 * last + 1, 0),
+                    BinOp::Sub if from == b => (self.ty(v).mask(), k.wrapping_sub(last) as i64),
+                    _ => continue,
+                };
+                let Ok(add) = i32::try_from(add) else { continue };
+                return Some(FewBits::Highest { x, from, zeros, none, add });
+            }
+        }
         if !self.has(Features::BMI) || self.rotations.contains_key(&v) {
             return None;
         }
@@ -2814,6 +2884,10 @@ impl Lower<'_> {
     /// of `insts`, asks for is made at the branch, if nothing else took what
     /// it is made of.
     fn overflow_at_branch(&mut self, c: Value, insts: &[Value]) {
+        // Another comparison reads the flags of this one.
+        if self.known.contains_key(&c) || self.known.values().any(|&k| k == c) {
+            return;
+        }
         let takes = |op, _, signed| signed || op != BinOp::Mul;
         let Some(k) = overflow::checked(&self.p.func, insts, &self.p.uses, c, &takes) else { return };
         let f = &self.p.func;
@@ -2945,6 +3019,9 @@ impl Lower<'_> {
         let s = if signed { s } else { op_size(t) };
         let ra = self.reg(a);
         match self.imm(b, op_size(t)) {
+            // The same flags, in fewer bytes, and there already after what
+            // computed the value ([`crate::inst::tests_of_results`]).
+            Some(0) => self.e(Inst::Test { s, a: ra, b: ra }),
             Some(imm) if s != Size::W => self.e(Inst::CmpImm { s, a: ra, imm }),
             _ => {
                 let rb = self.reg(b);
@@ -3040,6 +3117,20 @@ impl Lower<'_> {
                 FewBits::Lowest { op, x, .. } => {
                     let src = self.reg(x);
                     self.e(Inst::LowestBit { op, s, dst: d, src })
+                }
+                FewBits::Highest { x, none, add, .. } => {
+                    let src = self.reg(x);
+                    let of = op_size(self.ty(x));
+                    if ryvex_codegen::nonzero::nonzero(&self.p.func, &self.p.cfg, x, self.at) {
+                        self.e(Inst::HighBit { s: of, dst: d, src });
+                    } else {
+                        // `bsr` leaves it as it was for 0.
+                        self.e(Inst::MovImm { dst: d, imm: none });
+                        self.e(Inst::BitScan { high: true, s: of, dst: d, src });
+                    }
+                    if add != 0 {
+                        self.e(Inst::AluImm { op: Alu::Add, s, dst: d, imm: add });
+                    }
                 }
             };
         }
@@ -3158,7 +3249,7 @@ impl Lower<'_> {
                 }
             }
             if matches!(op, BinOp::Add | BinOp::Sub) {
-                self.narrow(d, t);
+                self.narrow(v, d, t);
             }
             return;
         }
@@ -3173,7 +3264,7 @@ impl Lower<'_> {
                         self.e(Inst::Imul { s, dst: d, src: rb });
                     }
                 }
-                self.narrow(d, t)
+                self.narrow(v, d, t)
             }
             BinOp::Shl | BinOp::LShr | BinOp::AShr => {
                 let sh = match op {
@@ -3210,7 +3301,7 @@ impl Lower<'_> {
                     None => self.e(Inst::Shift { op: sh, s, dst: d }),
                 }
                 if sh != Shift::Shr {
-                    self.narrow(d, t)
+                    self.narrow(v, d, t)
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
@@ -3240,7 +3331,7 @@ impl Lower<'_> {
                 if signed {
                     // A negative result of a 32-bit division fills 32 bits only.
                     match t {
-                        Type::I8 | Type::I16 => self.narrow(d, t),
+                        Type::I8 | Type::I16 => self.narrow(v, d, t),
                         _ => {}
                     }
                 }
@@ -3315,7 +3406,7 @@ impl Lower<'_> {
                     self.and_imm(s, q, (1u64 << k).wrapping_neg());
                     self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
                     self.e(Inst::Alu { op: Alu::Sub, s, dst: d, src: q });
-                    self.narrow(d, t);
+                    self.clear_above(d, t);
                     return true;
                 }
                 self.e(Inst::ShiftImm { op: Shift::Sar, s, dst: q, imm: k as u8 });
@@ -3399,7 +3490,7 @@ impl Lower<'_> {
             self.e(Inst::Mov { s: Size::Q, dst: d, src: q });
         }
         if signed {
-            self.narrow(d, t);
+            self.clear_above(d, t);
         }
         true
     }
@@ -3463,17 +3554,16 @@ impl Lower<'_> {
         match op {
             CastOp::Zext => self.e(Inst::Mov { s: Size::Q, dst: d, src: ra }),
             // Not negative: the same with zeros above, as registers have it.
-            CastOp::Sext if !self.low_halves[a.index()] && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
+            CastOp::Sext if !self.loose(a) && ryvex_codegen::bits::not_negative(&self.p.func, a) => {
                 self.e(Inst::Mov { s: Size::Q, dst: d, src: ra })
             }
             CastOp::Sext if to == Type::I32 => self.e(Inst::ExtD { from: mem_size(from), dst: d, src: ra }),
             CastOp::Sext => {
                 self.e(Inst::Ext { signed: true, from: mem_size(from), dst: d, src: ra });
-                self.narrow(d, to)
+                self.narrow(v, d, to)
             }
             CastOp::Trunc
-                if to == Type::I32 && self.low_halves[v.index()]
-                    || !self.low_halves[a.index()] && ryvex_codegen::bits::fits(&self.p.func, a, to.bits()) =>
+                if self.loose(v) || !self.loose(a) && ryvex_codegen::bits::fits(&self.p.func, a, to.bits()) =>
             {
                 self.e(Inst::Mov { s: Size::Q, dst: d, src: ra })
             }
@@ -3637,7 +3727,9 @@ impl Lower<'_> {
                     match f.inst(c).clone() {
                         I::Fcmp(cond, x, y) => self.fcompare(cond, x, y),
                         I::Icmp(cond, x, y) => {
-                            self.compare(cond, x, y);
+                            if !self.known.contains_key(&c) {
+                                self.compare(cond, x, y);
+                            }
                             self.condition(cond, x, y)
                         }
                         I::Bin(BinOp::And, ..) | I::Load(..) => self.truth(c),

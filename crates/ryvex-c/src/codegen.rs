@@ -1779,13 +1779,23 @@ impl<'a> FnGen<'a> {
                 2 => T::I16,
                 _ => T::I8,
             };
+            // Two words are read before they are written: a backend may then
+            // copy both at once, wherever the two addresses are.
+            let parts = if chunk == 8 && size - o >= 16 { 2 } else { 1 };
+            let places = (0..parts).map(|k| o + k * chunk);
             // The alignment of both addresses there.
-            let at = if o == 0 { align } else { align.min(1 << o.trailing_zeros()) };
-            let v = self.load(t, src, soff + o as i64);
-            self.misaligned(v, t, at);
-            let s = self.store(v, dst, doff + o as i64);
-            self.misaligned(s, t, at);
-            o += chunk;
+            let aligned = |o: u64| if o == 0 { align } else { align.min(1 << o.trailing_zeros()) };
+            let mut read = vec![];
+            for o in places.clone() {
+                let v = self.load(t, src, soff + o as i64);
+                self.misaligned(v, t, aligned(o));
+                read.push(v);
+            }
+            for (v, o) in read.into_iter().zip(places) {
+                let s = self.store(v, dst, doff + o as i64);
+                self.misaligned(s, t, aligned(o));
+            }
+            o += parts * chunk;
         }
     }
 
@@ -2543,11 +2553,9 @@ impl<'a> FnGen<'a> {
             Builtin::LessGreater => {
                 let (below, above) = match (&vals[0], &vals[1]) {
                     (&RV::Wide(x), &RV::Wide(y)) => {
-                        {
-                            let x87 = self.types.is_x87(&args[0].ty);
-                            let below = self.quad_compare(ast::BinOp::Lt, x, y, x87);
-                            (below, self.quad_compare(ast::BinOp::Gt, x, y, x87))
-                        }
+                        let x87 = self.types.is_x87(&args[0].ty);
+                        let below = self.quad_compare(ast::BinOp::Lt, x, y, x87);
+                        (below, self.quad_compare(ast::BinOp::Gt, x, y, x87))
                     }
                     (&RV::Val(x), &RV::Val(y)) if self.def.strict_float => {
                         // By `==`, which raises no exception anywhere.
@@ -2783,9 +2791,7 @@ impl<'a> FnGen<'a> {
                 let one = self.iconst(T::I8, 1);
                 self.bin(IrBin::Xor, any, one)
             }
-            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => {
-                self.exponent_is(p, e, m, class, true)
-            }
+            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => self.exponent_is(p, e, m, class, true),
         }
     }
 
@@ -6887,14 +6893,14 @@ impl<'a> FnGen<'a> {
         self.call_result(call, &sig, ret_ty, sret_slot)
     }
 
-    /// What a call of `memcpy`, `memmove` or `memset` says of the
+    /// What a call of `memcpy`, `memmove`, `memset` or `memcmp` says of the
     /// alignment of the addresses it gives ([`ryvex_ir::Function::call_align`]):
     /// that of the types its pointers had before they became `void *`, as
     /// clang gives them to `llvm.memcpy` (1 for a `char *`, a `void *`), or
     /// less where the address says less (`&p->x` of a packed structure).
     fn memory_call_align(&self, callee: Option<&str>, args: &[Expr]) -> Option<u32> {
         let pointers = match callee? {
-            "memcpy" | "memmove" => args.get(..2)?,
+            "memcpy" | "memmove" | "memcmp" | "bcmp" => args.get(..2)?,
             "memset" => args.get(..1)?,
             _ => return None,
         };
