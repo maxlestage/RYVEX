@@ -52,7 +52,7 @@ use crate::{Alias, Clause, Data, Function, Inline, Inst, Linkage, Module, Result
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 22";
+const FORMAT: &str = "ryvex-fingerprint 23";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.

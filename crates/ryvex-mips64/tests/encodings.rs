@@ -131,7 +131,7 @@ fn instructions_in(order: ByteOrder) {
     let load = |op, off, aligned| Inst::Load { op, dst: v0, base: a0, off, aligned };
     let store = |op, off, aligned| Inst::Store { op, src: v0, base: a0, off, aligned };
     let branch = |cond, a, b| Inst::Branch { cond, a, b, target: 0 };
-    let div = |op, word, min| Inst::Div { op, word, dst: v0, a: a0, b: a1, min };
+    let div = |op, word, min| Inst::Div { op, word, dst: v0, a: a0, b: a1, min, check: true };
     let falu = |op, double| Inst::FAlu { op, double, dst: f0, a: f12, b: f13 };
     let fcmp = |cond, double| Inst::FCmp { cond, double, dst: v0, a: f12, b: f13 };
     let ftoi = |double, signed, bits| Inst::FToI { double, signed, bits, dst: v0, src: f12 };

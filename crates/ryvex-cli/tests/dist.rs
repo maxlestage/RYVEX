@@ -380,15 +380,15 @@ fn failing_workers_leave_their_functions_to_the_build() {
     let hangs_up = fake_worker(|mut s| read_some(&mut s));
     let garbage = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x12\x00\x02\x00\x64\x00\x00\x00not what was asked");
+        let _ = s.write_all(b"RYVXDIST\x13\x00\x02\x00\x64\x00\x00\x00not what was asked");
     });
     let huge = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x12\x00\x02\x00\xff\xff\xff\xff");
+        let _ = s.write_all(b"RYVXDIST\x13\x00\x02\x00\xff\xff\xff\xff");
     });
     let other_version = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x13\x00\x02\x00\x00\x00\x00\x00");
+        let _ = s.write_all(b"RYVXDIST\x14\x00\x02\x00\x00\x00\x00\x00");
     });
     let dying = dying_worker(good.address.clone());
     for arch in ["x86_64", "aarch64"] {
@@ -429,7 +429,7 @@ fn failing_workers_leave_their_functions_to_the_build() {
                 (&hangs_up, "closed"),
                 (&garbage, "cut short"),
                 (&huge, "over the limit"),
-                (&other_version, "protocol version 19"),
+                (&other_version, "protocol version 20"),
                 (&dying, "cut short"),
             ] {
                 let line =
