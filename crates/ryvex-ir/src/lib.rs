@@ -1589,7 +1589,8 @@ pub enum DebugValue {
     Addr(Value),
     /// It comes into scope, its value not known.
     Declared,
-    /// It is this value.
+    /// It is this value; of an integer wider than the variable (a counter
+    /// that the optimizer made wide), its low bits.
     Value(Value),
     /// It is this constant: its type and its bits (those of an `f32` for
     /// an `f32`).

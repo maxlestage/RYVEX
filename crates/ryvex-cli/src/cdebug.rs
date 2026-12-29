@@ -362,7 +362,7 @@ fn unit(
                 }
                 // Another variable: where the marks put it.
                 Place::Slot(_) => match track {
-                    Some(track) => dw::Location::List(place.list(track, size)),
+                    Some(track) => dw::Location::List(place.list(track, size, v.ty.is_integer())),
                     None => dw::Location::None,
                 },
                 Place::Symbol(s) if module.data.iter().any(|d| d.name == *s) => dw::Location::Symbol(s.clone()),
@@ -661,7 +661,7 @@ impl Inlining<'_> {
                     .map(|t| clipped(t, &ranges));
                 let location = match &v.place {
                     Place::Slot(_) => match &track {
-                        Some(track) => dw::Location::List(self.place.list(track, size)),
+                        Some(track) => dw::Location::List(self.place.list(track, size, v.ty.is_integer())),
                         None => dw::Location::None,
                     },
                     Place::Symbol(s) if self.module.data.iter().any(|d| d.name == *s) => {
@@ -1173,8 +1173,9 @@ impl Places<'_> {
     /// The list of places of a variable of `size` bytes over its track:
     /// where the backend put the value the marks name, while it is there;
     /// its constant; the slot of the frame it is in. Only a value of the
-    /// size of the variable is shown (a part of a structure is not).
-    pub(crate) fn list(&self, track: &Track, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
+    /// size of the variable is shown (a part of a structure is not), and the
+    /// low bytes of a wider integer when the variable is one.
+    pub(crate) fn list(&self, track: &Track, size: u64, integer: bool) -> Vec<(u64, u64, Vec<u8>)> {
         use ryvex_debug::dwarf::{in_memory, in_pieces, in_register};
         let mut out = vec![];
         for &(from, to, what) in track {
@@ -1185,9 +1186,13 @@ impl Places<'_> {
             };
             match what {
                 Some(DebugValue::Value(v)) => {
-                    if self.f.ty(v).is_none_or(|t| self.bytes(t) != size) {
+                    let Some(ty) = self.f.ty(v) else { continue };
+                    let bytes = self.bytes(ty);
+                    if bytes != size && !(integer && ty.is_int() && bytes > size) {
                         continue;
                     }
+                    // Where the low bytes start in memory.
+                    let low = if self.format.big_endian { (bytes - size) as i32 } else { 0 };
                     let word = |w: Word| match w {
                         Word::Reg(n) => in_register(n),
                         Word::Mem(n, offset) => in_memory(n, offset),
@@ -1195,7 +1200,8 @@ impl Places<'_> {
                     for (a, z, loc) in self.of_value(v, from, to) {
                         let expr = match loc {
                             Loc::Reg(n) => in_register(n),
-                            Loc::Mem(n, offset) => in_memory(n, offset),
+                            Loc::Mem(n, offset) => in_memory(n, offset + low),
+                            Loc::Pair(..) if bytes != size => continue,
                             Loc::Pair(low, high) => in_pieces(&[(word(low), size / 2), (word(high), size / 2)]),
                         };
                         out.push((a, z, expr));

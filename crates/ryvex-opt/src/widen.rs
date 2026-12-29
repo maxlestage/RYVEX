@@ -48,7 +48,7 @@ pub const ENABLED: bool = true;
 
 use crate::util::{Replacements, insert_in_entry, int_const, phi_count, phis, pointer_mask, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
-use ryvex_ir::{BinOp, Block, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
+use ryvex_ir::{BinOp, Block, CastOp, DebugValue, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::collections::{HashMap, HashSet};
 
 /// Counters widened, at most, in one function.
@@ -357,6 +357,8 @@ struct Changed {
     around: HashSet<Value>,
     /// The two ends of the edges split.
     blocks: HashSet<Block>,
+    /// The wide value of each member.
+    wide: HashMap<Value, Value>,
 }
 
 impl Changed {
@@ -618,6 +620,7 @@ fn apply(f: &mut Function, g: &Graph, p: &Plan, made: &mut Made, changed: &mut C
         let (wa, wb) = (side(f, a), side(f, b));
         *f.inst_mut(u) = Inst::Icmp(c, wa, wb);
     }
+    changed.wide.extend(p.members.iter().map(|&x| (x, wide[&x])));
     made.wide.extend(p.members.iter().map(|x| (wide[x], (p.narrow, p.signed))));
     changed.values.extend(p.members.iter().chain(p.exts.iter().map(|(u, _)| u)).chain(&p.cmps));
 }
@@ -723,6 +726,19 @@ fn round(f: &mut Function, made: &mut Made, left: &mut usize) -> bool {
         dead[v.index()] = true;
     }
     repl.apply(f);
+    // A debugger finds a variable that was a member in the low bits of the
+    // wide value, which are the same.
+    if !changed.wide.is_empty() {
+        for b in 0..f.blocks.len() {
+            for i in 0..f.blocks[b].insts.len() {
+                if let Inst::Debug(_, DebugValue::Value(x)) = f.inst_mut(f.blocks[b].insts[i])
+                    && let Some(&w) = changed.wide.get(x)
+                {
+                    *x = w;
+                }
+            }
+        }
+    }
     remove_marked(f, &dead);
     waiting
 }

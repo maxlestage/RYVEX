@@ -4256,6 +4256,31 @@ fn widen_makes_a_counter_of_64_bits_of_an_increment_that_does_not_wrap() {
 }
 
 #[test]
+fn widen_keeps_the_variable_of_a_debugger_on_the_wide_counter() {
+    let text = records_nsw();
+    let widened = |text: &str| {
+        let mut f = parse::module(text).unwrap().function("sum").unwrap().clone();
+        assert!(widen::run(&mut f));
+        verify::function(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+        f
+    };
+    let with = widened(&text);
+    let marks: Vec<DebugValue> =
+        with.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| debug_mark(&with, v)).collect();
+    let [DebugValue::Value(counter), DebugValue::Value(_)] = marks[..] else { panic!("{marks:?}: {with}") };
+    assert!(matches!(with.inst(counter), Inst::Phi(_)) && with.ty(counter) == Some(Type::I64), "{with}");
+    // The code is the same without the marks.
+    let without = widened(&text.replace("  debug 0, v8\n", "").replace("  debug 1, v13\n", ""));
+    let code = |f: &ryvex_ir::Function| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+    assert_eq!(code(&with), code(&without) + 2, "{with}\n{without}");
+}
+
+/// What a mark for a debugger says; none for another instruction.
+fn debug_mark(f: &ryvex_ir::Function, v: ryvex_ir::Value) -> Option<DebugValue> {
+    if let Inst::Debug(_, what) = f.inst(v) { Some(*what) } else { None }
+}
+
+#[test]
 fn widen_leaves_a_counter_that_may_wrap() {
     let mut f = parse::module(RECORDS).unwrap().function("sum").unwrap().clone();
     assert!(!widen::run(&mut f), "{f}");

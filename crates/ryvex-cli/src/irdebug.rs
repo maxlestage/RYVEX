@@ -822,6 +822,30 @@ impl<'a> Writer<'a> {
         None
     }
 
+    /// Whether a type is an integer: only then are the low bytes of a wider
+    /// one its value.
+    fn is_integer(&self, ty: NodeId) -> bool {
+        let mut next = ty;
+        for _ in 0..DEPTH {
+            let Some(node) = self.meta.node(next) else { return false };
+            let named = matches!(
+                node.word("tag"),
+                Some("DW_TAG_typedef" | "DW_TAG_const_type" | "DW_TAG_volatile_type" | "DW_TAG_restrict_type")
+            );
+            match (node.kind, node.node("baseType")) {
+                ("DIBasicType", _) => {
+                    return matches!(
+                        node.word("encoding"),
+                        Some("DW_ATE_signed" | "DW_ATE_unsigned" | "DW_ATE_signed_char" | "DW_ATE_unsigned_char")
+                    );
+                }
+                ("DIDerivedType", Some(base)) if named => next = base,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     // --- Variables with static storage ---------------------------------------------
 
     fn globals(&mut self) {
@@ -1308,12 +1332,14 @@ impl<'a> Writer<'a> {
             };
         }
         let Some(size) = v.node("type").and_then(|t| self.size_of(t)) else { return dw::Location::None };
+        let is_integer = v.node("type").is_some_and(|t| self.is_integer(t));
         let mut whole: Vec<(u64, u64, Vec<u8>)> = vec![];
         let mut parts: Vec<Part> = vec![];
         for (form, var) in forms {
             let Some(track) = cx.tracks.get(var) else { continue };
             let bytes = form.part.map_or(size, |p| p.1 / 8);
-            let list = cx.places(form, track, bytes, self.format.address_size as u64);
+            let integer = is_integer && form.part.is_none();
+            let list = cx.places(form, track, bytes, integer, self.format.address_size as u64);
             match form.part {
                 None => whole.extend(list),
                 Some((from, _)) => parts.push((from / 8, bytes, list)),
@@ -1596,8 +1622,15 @@ impl Compiled<'_> {
     }
 
     /// Where the marks of a variable, read one way, put it (or its part) of
-    /// `size` bytes.
-    fn places(&self, form: &Variable, track: &Track, size: u64, pointer: u64) -> Vec<(u64, u64, Vec<u8>)> {
+    /// `size` bytes; whether it is an `integer`.
+    fn places(
+        &self,
+        form: &Variable,
+        track: &Track,
+        size: u64,
+        integer: bool,
+        pointer: u64,
+    ) -> Vec<(u64, u64, Vec<u8>)> {
         let mut out = vec![];
         for &(from, to, what) in track {
             match (form.holds, what) {
@@ -1609,7 +1642,7 @@ impl Compiled<'_> {
                 // The slot is in values: the variable is each, or is at the
                 // address each is.
                 (Holds::Slot | Holds::Value, Some(_)) if form.ops.is_empty() => {
-                    out.extend(self.place.list(&vec![(from, to, what)], size));
+                    out.extend(self.place.list(&vec![(from, to, what)], size, integer));
                 }
                 (Holds::Slot, Some(DebugValue::Value(v))) if form.ops[0].0 == "DW_OP_deref" => {
                     out.extend(self.computed(v, from, to, &form.ops[1..], pointer, None));
