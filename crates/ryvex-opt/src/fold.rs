@@ -234,6 +234,7 @@ fn vector_phis(f: &mut Function) -> bool {
             tag: ryvex_ir::TypeTag::NONE,
             align: 0,
             hint: 0,
+            site: f.insts[p.index()].site,
         };
         for &u in &users[p.index()] {
             repl.set(u, p);

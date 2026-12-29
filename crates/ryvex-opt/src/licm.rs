@@ -220,6 +220,8 @@ fn hoist(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], a
     let mut is_moved = vec![false; f.insts.len()];
     for &v in &moved {
         is_moved[v.index()] = true;
+        // Not a step into the loop before it.
+        f.insts[v.index()].site = ryvex_ir::Site::NONE;
     }
     for &b in &l.blocks {
         f.block_mut(b).insts.retain(|v| !is_moved[v.index()]);

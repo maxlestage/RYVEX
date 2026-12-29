@@ -315,6 +315,8 @@ struct FnCtx {
     /// Where it first has `__builtin_va_arg_pack` or `_len`
     /// ([`FuncDef::packs`]).
     packs: Option<Loc>,
+    /// The brace that ends the last compound statement read.
+    end: Loc,
     /// The convention its type says ([`FuncType::conv`]).
     conv: ryvex_ir::Conv,
     switches: Vec<SwitchCtx>,
@@ -4366,6 +4368,7 @@ impl Parser {
             locals: vec![],
             variadic: f.variadic,
             packs: None,
+            end: Loc::default(),
             conv: f.conv,
             switches: vec![],
             breakable: 0,
@@ -4469,6 +4472,7 @@ impl Parser {
             body,
             labels,
             loc,
+            end: ctx.end,
             ret_quals,
             contract: self.contract,
             strict_float: self.strict,
@@ -4630,13 +4634,16 @@ impl Parser {
         }
         let fenv = self.fenv;
         self.fenv_pragmas()?;
+        let mut end = self.loc();
         while !self.eat("}") {
             if self.at_end() {
                 self.scopes.pop();
                 return err(self.loc(), "expected '}' at the end of the file");
             }
             stmts.push(self.block_item()?);
+            end = self.loc();
         }
+        self.fctx().end = end;
         self.scopes.pop();
         self.fctx().within.truncate(within);
         self.fenv = fenv;

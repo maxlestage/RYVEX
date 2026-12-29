@@ -87,9 +87,9 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    no space is left before a function or a loop on i686
                    (-Ofast without fast math: the results are those of -O2)
   -g, -g1...-g3, -ggdb, -gdwarf-N...
-                   DWARF in the objects on x86-64 Linux: the lines of the statements,
-                   and without the optimizer the parameters and variables of each
-                   function in its frame (-O1 and above: the lines of the calls);
+                   DWARF in the objects for Linux: the lines of the statements, the
+                   parameters and variables of each function, in its frame without
+                   the optimizer, wherever they are with it, and the calls inlined;
                    -g0 none; accepted with no effect on the other targets
   -w, -W..., -pedantic...  accepted: RYVEX gives errors, and warns of the
                    conversions of pointers without a cast alone: to a pointer to a

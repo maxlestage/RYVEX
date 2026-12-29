@@ -386,8 +386,8 @@ en = {
       "ryvex cc -g: the variables of C in their blocks, their types and the inlined calls; with the optimizer, location lists."
       "gdb shows what it shows for the same program built by clang -g, steps and backtraces included, tried on each target."
       "ryvex c++ -g and ryvex swiftc -g: the lines, the variables, the classes and the inlined calls of C++ and Swift, and those of any LLVM IR."
+      "With the optimizer, each statement that still has code keeps its line, in the function that was inlined too."
     ] x: [
-      "In optimized C, every line: those of the calls are there today."
       "The values of optimized code the backend does not keep, and those at the entry of a call."
       "Windows, macOS and WebAssembly."
     ]}
@@ -423,7 +423,7 @@ en = {
     {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
     {t: "Compilation between machines" d: "Encrypted, with a shared cache, it was tried between separate network stacks of one computer: real machines are left, and workers for ryvex cc and Cargo."}
     {t: "ryvex cc" d: "Inline assembly beyond x86-64, i686, AArch64 and RISC-V, most warnings of GCC, macOS and Windows as hosts, and a simple installation."}
-    {t: "Debugging" d: "Every line of optimized C; Windows, macOS and WebAssembly."}
+    {t: "Debugging" d: "More values of optimized code; Windows, macOS and WebAssembly."}
     {t: "Incremental builds" d: "The shared cache for ryvex cc and the rustc backend, C files no longer preprocessed on every build, and no hashing when nothing changed."}
     {t: "Tests against LLVM" d: "The random programs of the IR through llc, more of C, and every 64-bit QEMU target in CI."}
   ]
@@ -871,8 +871,8 @@ fr = {
       "ryvex cc -g : les variables du C dans leurs blocs, leurs types et les appels inlinés ; avec l'optimiseur, des listes de localisations."
       "gdb montre ce qu'il montre pour le même programme compilé par clang -g, pas et backtraces compris, essayés sur chaque cible."
       "ryvex c++ -g et ryvex swiftc -g : les lignes, les variables, les classes et les appels inlinés du C++ et de Swift, et ceux de tout IR LLVM."
+      "Avec l'optimiseur, chaque instruction du source qui a encore du code garde sa ligne, dans une fonction inlinée aussi."
     ] x: [
-      "Dans le C optimisé, toutes les lignes : celles des appels y sont aujourd'hui."
       "Les valeurs du code optimisé que le backend ne garde pas, et celles à l'entrée d'un appel."
       "Windows, macOS et WebAssembly."
     ]}
@@ -908,7 +908,7 @@ fr = {
     {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
     {t: "La compilation entre machines" d: "Chiffrée, avec un cache partagé, elle a été essayée entre des piles réseau séparées d'un même ordinateur : il reste de vraies machines, et des workers pour ryvex cc et Cargo."}
     {t: "ryvex cc" d: "L'assembleur en ligne ailleurs que sur x86-64, i686, AArch64 et RISC-V, la plupart des avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
-    {t: "Le débogage" d: "Toutes les lignes du C optimisé ; Windows, macOS et WebAssembly."}
+    {t: "Le débogage" d: "Plus de valeurs du code optimisé ; Windows, macOS et WebAssembly."}
     {t: "Les compilations incrémentales" d: "Le cache partagé pour ryvex cc et le backend rustc, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
     {t: "Les tests face à LLVM" d: "Les programmes aléatoires de l'IR passés par llc, plus de C, et toutes les cibles QEMU 64 bits en CI."}
   ]
@@ -1356,8 +1356,8 @@ es = {
       "ryvex cc -g: las variables de C en sus bloques, sus tipos y las llamadas integradas; con el optimizador, listas de ubicaciones."
       "gdb muestra lo que muestra para el mismo programa compilado por clang -g, pasos y backtraces incluidos, probados en cada destino."
       "ryvex c++ -g y ryvex swiftc -g: las líneas, las variables, las clases y las llamadas integradas de C++ y Swift, y las de cualquier IR de LLVM."
+      "Con el optimizador, cada sentencia que aún tiene código conserva su línea, también en una función integrada."
     ] x: [
-      "En el C optimizado, todas las líneas: hoy están las de las llamadas."
       "Los valores del código optimizado que el backend no conserva, y los de la entrada de una llamada."
       "Windows, macOS y WebAssembly."
     ]}
@@ -1393,7 +1393,7 @@ es = {
     {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
     {t: "La compilación entre máquinas" d: "Cifrada, con una caché compartida, se ha probado entre pilas de red separadas de un mismo ordenador: quedan las máquinas reales, y workers para ryvex cc y Cargo."}
     {t: "ryvex cc" d: "El ensamblador en línea fuera de x86-64, i686, AArch64 y RISC-V, la mayoría de las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
-    {t: "La depuración" d: "Todas las líneas del C optimizado; Windows, macOS y WebAssembly."}
+    {t: "La depuración" d: "Más valores del código optimizado; Windows, macOS y WebAssembly."}
     {t: "Las compilaciones incrementales" d: "La caché compartida para ryvex cc y el backend de rustc, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}
     {t: "Las pruebas frente a LLVM" d: "Los programas aleatorios de la IR pasados por llc, más de C, y todos los destinos QEMU de 64 bits en CI."}
   ]

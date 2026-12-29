@@ -663,9 +663,9 @@ fn check(t: &Target) {
                 assert!(lines.contains(&line), "{name} {level}: line {line} in {lines:?}");
             }
         } else {
-            // The start of fact and its call of itself, in main the call of
-            // fact.
-            for line in [20, 24, 27, 38] {
+            // In fact, its start, its test, its two results; in main what is
+            // not computed at compile time.
+            for line in [20, 22, 23, 24, 27, 38, 39] {
                 assert!(lines.contains(&line), "{name} {level}: line {line} in {lines:?}");
             }
         }
@@ -750,11 +750,11 @@ fn check(t: &Target) {
     // frame. (The optimizer may cut the function in two parts, both of its
     // name: the breakpoint is in both, 1.1 and 1.2.)
     if let Some(out) = debug(t, &programs[1], &["break fact"]) {
-        assert!(out.contains(", fact (n=4) at prog.c:20"), "{name} -O2:\n{out}");
+        assert!(out.contains(", fact (n=4) at prog.c:22"), "{name} -O2:\n{out}");
     }
     let commands = ["break fact if n == 2", "bt", "up", "info args"];
     if let Some(out) = debug(t, &programs[1], &commands) {
-        assert!(out.contains(", fact (n=2) at prog.c:20"), "{name} -O2:\n{out}");
+        assert!(out.contains(", fact (n=2) at prog.c:22"), "{name} -O2:\n{out}");
         assert!(out.contains("in fact (n=3) at prog.c:24") && out.contains("in fact (n=4) at prog.c:24"), "{out}");
         assert!(out.contains("in main () at prog.c:38") && out.contains("\nn = 3\n"), "{name} -O2:\n{out}");
     }
@@ -859,6 +859,16 @@ fn steps(t: &Target, dir: &Path, start: &Path) {
         // which has variable arguments and saves registers of its own.
         let Some(out) = debug(t, program, &["break leaf", "continue", "up 3", "info locals"]) else { continue };
         let optimized = level == "-O2";
+        // Each statement has its code, but the start of the variable
+        // arguments and a copy of `k`, of which the optimizer leaves none.
+        let lines = [2, 7, 8, 9, 10, 11, 18, 19, 20, 21, 26, 27, 28, 29];
+        let kept = lines.iter().filter(|n| !optimized || !matches!(n, 7 | 8));
+        let lines: Vec<(&u32, String)> = kept.map(|n| (n, format!("break steps.c:{n}"))).collect();
+        let breaks: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
+        let at = debug(t, program, &breaks).expect("the debugger ran above");
+        for (n, _) in &lines {
+            assert!(at.contains(&format!("file steps.c, line {n}.")), "{what}: {n}:\n{at}");
+        }
         assert!(printed(&out, "a", "5", optimized) && printed(&out, "b", "15", optimized), "{what}:\n{out}");
     }
 }
@@ -1391,6 +1401,47 @@ fn scopes(t: &Target, dir: &Path, start: &Path) {
         for shown in ["i = 0\n", "k = 7\n", "vol = 3\n"] {
             assert!(out.contains(shown), "{what}: {shown}:\n{out}");
         }
+    }
+}
+
+/// A `break` and a `goto` leave the blocks they are in: with the optimizer,
+/// the code of their variables does not go on into the blocks after them.
+#[test]
+fn blocks_left_by_jumps() {
+    let dir = TempDir::new("jumps");
+    let dir = &dir.0;
+    let source = "\
+int g(int);
+int h(const char *s, int n)
+{
+    int t = 0;
+    for (;;) {
+        int c = s[t];
+        if (c == 0)
+            break;
+        if (c > 9)
+            goto bad;
+        t += g(c);
+    }
+    {
+        int left = n - t;
+        t = g(left) + left;
+    }
+    return t;
+bad:
+    {
+        int why = g(t + n);
+        t = why * 3 + g(why);
+    }
+    return -t;
+}
+";
+    std::fs::write(dir.join("jumps.c"), source).unwrap();
+    for level in ["-O0", "-O1", "-O2"] {
+        let args = ["cc", "-g", level, "--target=x86_64-linux-gnu", "-c", "jumps.c"];
+        let out = Command::new(RYVEX).args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{level}: {}", text(&out));
+        verify(&dir.join("jumps.o"), level);
     }
 }
 

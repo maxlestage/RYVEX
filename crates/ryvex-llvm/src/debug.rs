@@ -34,7 +34,7 @@ use crate::llvm::{self, Const, InstKind, Operand};
 use crate::metadata::{Metadata, NodeId, Record};
 use crate::translate::{Fx, successors};
 use ryvex_ir::{
-    Block, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DebugValue, Function, InlinedCall, Inst, Type, Value, debug_var,
+    Block, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DebugValue, Function, InlinedCall, Inst, Site, Type, Value, debug_var,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -211,6 +211,8 @@ pub(crate) struct Marks {
     /// The scope and the place of each location met.
     locations: HashMap<NodeId, Option<(usize, Place)>>,
     pub inlined: Vec<InlinedCall>,
+    /// With the optimizer: the line of the code being translated.
+    pub site: Site,
     /// The blocks that declare variables: the others are part of the scope
     /// around them.
     declaring: HashSet<NodeId>,
@@ -384,6 +386,7 @@ impl Marks {
             scopes: vec![Scope { parent: 0, depth: 0, call: 0, body, mark: None }],
             known: HashMap::new(),
             locations: HashMap::new(),
+            site: Site::NONE,
             inlined: vec![],
             declaring: info.of_statics.clone(),
             listed: HashSet::new(),
@@ -748,6 +751,7 @@ impl Fx<'_, '_> {
         let (Some(marks), Some(info)) = (&mut self.debug, &self.cx.debug) else { return };
         let mut info = info.borrow_mut();
         let exact = info.metadata.exact;
+        marks.site = Site::NONE;
         let Some((scope, place)) = marks.location(&mut info, line) else {
             // A call without a place has not that of the one before it.
             if call && !exact && marks.place.is_some() {
@@ -778,13 +782,16 @@ impl Fx<'_, '_> {
                 marks.place = Some(n);
                 out.push((DEBUG_CALL_MARK, DebugValue::Line(n, 0)));
             }
-        } else if call {
+        } else {
             // Of the file of its function only, which the mark means.
             let scope = marks.scopes[scope];
             let same = in_file(&info.metadata, place.scope, info.bodies[scope.body].subprogram);
             let (line, column) = if same { (place.line, place.column) } else { (0, 0) };
-            marks.place = Some(0);
-            out.extend(debug_var(scope.call, DEBUG_CALL_MARK).map(|m| (m, DebugValue::Line(line, column))));
+            marks.site = Site { line, scope: scope.call };
+            if call {
+                marks.place = Some(0);
+                out.extend(debug_var(scope.call, DEBUG_CALL_MARK).map(|m| (m, DebugValue::Line(line, column))));
+            }
         }
         drop(info);
         for (var, what) in out {

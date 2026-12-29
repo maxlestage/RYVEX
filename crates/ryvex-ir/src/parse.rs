@@ -695,12 +695,19 @@ impl Parser {
             let tag = if access { self.type_tag()? } else { TypeTag::NONE };
             if let Some(v) = v {
                 while f.insts.len() <= v.index() {
-                    f.insts.push(InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0 });
+                    f.insts.push(InstData {
+                        inst: Inst::Nop,
+                        ty: None,
+                        tag: TypeTag::NONE,
+                        align: 0,
+                        hint: 0,
+                        site: Site::NONE,
+                    });
                 }
                 if f.insts[v.index()].ty.is_some() {
                     return self.err(format!("{v} is defined twice"));
                 }
-                f.insts[v.index()] = InstData { inst: inst.clone(), ty, tag, align, hint };
+                f.insts[v.index()] = InstData { inst: inst.clone(), ty, tag, align, hint, site: Site::NONE };
             }
             body.push((b, v, inst, tag, align, hint));
         }

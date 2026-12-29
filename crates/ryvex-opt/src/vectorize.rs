@@ -183,7 +183,11 @@ pub fn run_why(f: &mut Function, vectors: Vectors, why: &mut dyn FnMut(Block, Re
         let r = Shape::of(f, cfg, dom, l).and_then(|s| Plan::of(f, cfg, dom, s, vectors, nested));
         why(h, r.as_ref().map(|p| p.lanes).map_err(|e| *e));
         if let Ok(plan) = r {
+            // What it makes is on the line of the test of the loop.
+            let (site, insts, blocks) = (f.block(h).site, f.insts.len(), f.blocks.len());
             emit::rewrite(f, plan);
+            f.insts[insts..].iter_mut().filter(|d| d.site.line == 0).for_each(|d| d.site = site);
+            f.blocks[blocks..].iter_mut().filter(|b| b.site.line == 0).for_each(|b| b.site = site);
             graph = None;
             done += 1;
             if done == MAX_LOOPS {

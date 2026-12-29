@@ -1019,6 +1019,12 @@ impl<'a> Writer<'a> {
             rows.push((at, i32::MIN, file, line));
         }
         let tracks = cdebug::tracks(f, map, prologue_end);
+        if self.optimized {
+            let files: Vec<Option<u32>> = (0..=f.inlined.len() as u32)
+                .map(|s| Some(self.place_of(self.info.bodies[self.body_of(f, s)?].subprogram).0))
+                .collect();
+            rows.extend(cdebug::kept_rows(f, map, prologue_end, &tracks, |s| files.get(s as usize).copied()?));
+        }
         let pointer = self.format.address_size as u64;
         let place = Places { f, map, format: self.format, pointer };
         let mut cx = Compiled::new(f, map, tracks, place);

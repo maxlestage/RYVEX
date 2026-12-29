@@ -95,7 +95,7 @@ use ryvex_ir::{
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 fn err<X>(loc: Loc, msg: impl Into<String>) -> Result<X> {
@@ -947,6 +947,10 @@ struct FnGen<'a> {
     begun: Vec<(Value, Block, Option<Value>)>,
     breaks: Vec<Block>,
     conts: Vec<Block>,
+    /// The scope of the locals around the statement of each of them.
+    scope_of: HashMap<Block, u32>,
+    /// The scopes a `goto` to each label is in.
+    gotos: HashMap<Rc<str>, BTreeSet<u32>>,
     /// The scopes the current statement is in that something is done for when
     /// they are left, by their end or by a jump, outermost first.
     scoped: Vec<Scoped>,
@@ -1144,6 +1148,8 @@ impl<'a> FnGen<'a> {
             locals: vec![],
             begun: vec![],
             breaks: vec![],
+            scope_of: HashMap::new(),
+            gotos: HashMap::new(),
             conts: vec![],
             scoped: vec![],
             unleft: None,
@@ -1196,15 +1202,40 @@ impl<'a> FnGen<'a> {
     /// Closes the current scope: its locals are out of scope from here on
     /// (when the code has marks), and `outer` is the scope again.
     fn close_scope(&mut self, outer: u32) {
-        if self.marks {
-            let inner = self.scope;
-            for (i, &s) in self.lines.local_scopes.clone().iter().enumerate() {
-                if s == inner && self.declared(i) && i < ryvex_ir::DEBUG_CALL_MARK as usize {
+        self.end_of_locals(self.scope, outer);
+        self.scope = outer;
+    }
+
+    /// The locals of scope `inner` and of those around it are out of scope
+    /// from here on, up to a scope that is `kept` or around it, when the code
+    /// has marks: at the end of a scope, or where a jump left it.
+    fn end_of_locals(&mut self, inner: u32, kept: u32) {
+        if !self.marks {
+            return;
+        }
+        let parent = |s: u32, lines: &Lines| lines.parents.get(s as usize).copied().unwrap_or(0);
+        let mut around = vec![kept];
+        while let Some(&s) = around.last().filter(|&&s| s != 0) {
+            around.push(parent(s, &self.lines));
+        }
+        let mut s = inner;
+        while !around.contains(&s) {
+            for (i, &of) in self.lines.local_scopes.clone().iter().enumerate() {
+                if of == s && self.declared(i) && i < ryvex_ir::DEBUG_CALL_MARK as usize {
                     self.push(Inst::Debug(i as u32, ryvex_ir::DebugValue::Out), None);
                 }
             }
+            s = parent(s, &self.lines);
         }
-        self.scope = outer;
+    }
+
+    /// The end of the locals of the scopes that a jump to `b`, the end or the
+    /// next turn of a loop or of a `switch`, leaves.
+    fn jump_out(&mut self, b: Block) {
+        if let Some(&kept) = self.scope_of.get(&b) {
+            self.end_of_locals(self.scope, kept);
+        }
+        self.jump(b);
     }
 
     /// Whether local `i` was declared by a statement already lowered (its
@@ -1272,6 +1303,9 @@ impl<'a> FnGen<'a> {
                 lines.resize(v.index() + 1, 0);
             }
             lines[v.index()] = self.line;
+            if self.marks {
+                self.func.insts[v.index()].site.line = self.line;
+            }
         }
         if self.def.strict_float {
             self.pin(v);
@@ -1433,6 +1467,9 @@ impl<'a> FnGen<'a> {
                 terms.resize(self.cur.index() + 1, 0);
             }
             terms[self.cur.index()] = self.line;
+            if self.marks {
+                self.func.blocks[self.cur.index()].site.line = self.line;
+            }
         }
         if self.scope > 0 {
             let scopes = &mut self.lines.term_scopes;
@@ -3115,6 +3152,7 @@ impl<'a> FnGen<'a> {
             s => self.stmt(s)?,
         }
         // Falling off the end: main gives 0, others an unspecified value.
+        self.at(def.end);
         self.default_return();
         self.begin_locals();
         Ok(())
@@ -3666,6 +3704,7 @@ impl<'a> FnGen<'a> {
                 self.term(Term::Switch(v, list, default.unwrap_or(end)));
                 self.switches.push((blocks, default));
                 self.breaks.push(end);
+                self.scope_of.insert(end, self.scope);
                 self.break_scoped.push(self.scoped.len());
                 let r = self.stmt(body);
                 self.breaks.pop();
@@ -3685,11 +3724,17 @@ impl<'a> FnGen<'a> {
             Stmt::Label(name, _) => {
                 let b = self.label_block(name);
                 self.enter(b);
+                for s in self.gotos.remove(name).unwrap_or_default() {
+                    self.end_of_locals(s, self.scope);
+                }
             }
             Stmt::Goto(name, _) => {
                 let b = self.label_block(name);
                 if let Some(label) = self.def.labels.get(name) {
                     self.leave(label.left())?;
+                }
+                if self.marks {
+                    self.gotos.entry(name.clone()).or_default().insert(self.scope);
                 }
                 self.jump(b);
             }
@@ -3700,12 +3745,12 @@ impl<'a> FnGen<'a> {
             Stmt::Break => {
                 let b = *self.breaks.last().expect("checked by the parser");
                 self.leave(*self.break_scoped.last().expect("as many"))?;
-                self.jump(b);
+                self.jump_out(b);
             }
             Stmt::Continue => {
                 let b = *self.conts.last().expect("checked by the parser");
                 self.leave(*self.cont_scoped.last().expect("as many"))?;
-                self.jump(b);
+                self.jump_out(b);
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
             Stmt::Asm(a) => self.asm(a)?,
@@ -3812,6 +3857,7 @@ impl<'a> FnGen<'a> {
     fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
         self.breaks.push(brk);
         self.conts.push(cont);
+        self.scope_of.extend([(brk, self.scope), (cont, self.scope)]);
         self.break_scoped.push(self.scoped.len());
         self.cont_scoped.push(self.scoped.len());
         let r = self.stmt(body);

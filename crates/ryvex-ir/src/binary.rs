@@ -1081,13 +1081,13 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         let tag = TypeTag::from_bits(r.uint()?).ok_or_else(bad)?;
         let align = read_u32(r)?;
         let hint = read_u32(r)?;
-        f.insts.push(InstData { inst, ty, tag, align, hint });
+        f.insts.push(InstData { inst, ty, tag, align, hint, site: Site::NONE });
     }
     let n = r.count()?;
     for _ in 0..n {
         let insts = r.values()?;
         let term = read_term(r)?;
-        f.blocks.push(BlockData { insts, term });
+        f.blocks.push(BlockData { insts, term, site: Site::NONE });
     }
     let n = r.count()?;
     for _ in 0..n {

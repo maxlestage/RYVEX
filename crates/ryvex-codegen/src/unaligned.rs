@@ -162,7 +162,7 @@ pub fn expand<'a>(f: &'a Function, target: Target) -> Cow<'a, Function> {
 }
 
 fn nop() -> InstData {
-    InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0 }
+    InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE, align: 0, hint: 0, site: ryvex_ir::Site::NONE }
 }
 
 /// The integer of `n` bytes.

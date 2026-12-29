@@ -50,7 +50,7 @@ use ryvex_c::types::{IntKind, Qualifiers, Type as CType, Types};
 use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin, Word};
 use ryvex_codegen::{Arch, CompiledFunction, Os, Target};
 use ryvex_debug::object::{self as dw, TypeId};
-use ryvex_ir::{DebugValue, Function, Inst};
+use ryvex_ir::{DebugValue, Function, Inst, Site};
 use std::collections::HashMap;
 
 /// Whether `ryvex cc -g` writes debugging information for a target: the
@@ -327,8 +327,9 @@ fn unit(
         let scope_fds: Vec<Option<&FunctionDebug>> = std::iter::once(Some(fd))
             .chain(f.inlined.iter().map(|c| info.functions.iter().find(|g| g.name == c.callee)))
             .collect();
+        let file_of = |s: u32| scope_fds.get(s as usize).copied().flatten().map(|g| g.file);
         let mut rows = if optimized {
-            approximate_rows(f, fd, map, |s| scope_fds.get(s as usize).copied().flatten().map(|g| g.file))
+            approximate_rows(f, fd, map, file_of)
         } else {
             rows(f, fd, map).into_iter().map(|(at, line)| (at, 0, fd.file, line)).collect()
         };
@@ -336,6 +337,9 @@ fn unit(
         // With the optimizer, where the marks for the debugger say each
         // variable is, over the code.
         let tracked = if optimized { tracks(f, map, prologue_end) } else { HashMap::new() };
+        if optimized {
+            rows.extend(kept_rows(f, map, prologue_end, &tracked, file_of));
+        }
         let place = Places { f, map, format: format(target), pointer: (target.arch.pointer_bits() / 8) as u64 };
         let mut params = vec![];
         // The variables of each scope, with their code in scope.
@@ -518,9 +522,10 @@ fn said_places(unit: &mut dw::Unit, lines: &ryvex_c::diag::Lines) {
 pub(crate) type Row = (u64, i32, u32, u32);
 
 /// The priorities of the rows: the end of an inlined call (the deepest
-/// first), its start (the deepest last), a call.
+/// first), its start (the deepest last), an instruction, a call.
 pub(crate) const ROW_END: i32 = 0;
 pub(crate) const ROW_START: i32 = 1 << 12;
+const ROW_LINE: i32 = 1 << 20;
 pub(crate) const ROW_CALL: i32 = 1 << 24;
 
 /// The rows of a function for its entry: (offset, line) in order, one at
@@ -1603,6 +1608,68 @@ fn approximate_rows(
     out
 }
 
+/// The rows of the instructions of a function the optimizer changed, from
+/// `body` on: each on the line it kept ([`ryvex_ir::Site`]). One that is no
+/// longer among the code of its inlined call is on the line of the call,
+/// and one among the code of a call that is not its own has no row, for the
+/// line and the function a debugger shows to go together. Constants and
+/// addresses, made anywhere, have none either. `file_of`: the file of the
+/// function of each scope of the marks.
+pub(crate) fn kept_rows(
+    f: &Function,
+    map: &FunctionMap,
+    body: Option<u64>,
+    tracked: &HashMap<u32, Track>,
+    mut file_of: impl FnMut(u32) -> Option<u32>,
+) -> Vec<Row> {
+    let none = Track::new();
+    let codes: Vec<&Track> = (0..=f.inlined.len() as u32)
+        .map(|s| ryvex_ir::debug_var(s, ryvex_ir::DEBUG_SCOPE_MARK).and_then(|v| tracked.get(&v)).unwrap_or(&none))
+        .collect();
+    let parent = |s: u32| f.inlined[s as usize - 1].parent;
+    let within = |s: u32, at: u64| codes[s as usize].iter().any(|&(from, to, _)| from <= at && at < to);
+    // In an inlined call when in all those it is in.
+    let inside = |mut s: u32, at: u64| {
+        while s != 0 && within(s, at) {
+            s = parent(s);
+        }
+        s == 0
+    };
+    let inst_site = |v: ryvex_ir::Value| match f.inst(v) {
+        Inst::Phi(_) | Inst::Param(_) | Inst::Iconst(_) | Inst::Fconst(_) | Inst::VConst(_) => Site::NONE,
+        Inst::Slot { .. } | Inst::Addr(..) | Inst::Debug(..) => Site::NONE,
+        _ => f.insts[v.index()].site,
+    };
+    let mut out = vec![];
+    for &(at, origin) in &map.places {
+        let at = at as u64;
+        if body.is_some_and(|b| at < b) {
+            continue;
+        }
+        let site = match origin {
+            Origin::Inst(v) if v.index() < f.insts.len() => inst_site(v),
+            Origin::Term(b) if b.index() < f.blocks.len() => f.block(b).site,
+            Origin::Block(b) if b.index() < f.blocks.len() => {
+                f.block(b).insts.iter().map(|&v| inst_site(v)).find(|s| s.line > 0).unwrap_or(f.block(b).site)
+            }
+            _ => Site::NONE,
+        };
+        let Site { mut line, mut scope } = site;
+        while scope != 0 && !inside(scope, at) {
+            line = f.inlined[scope as usize - 1].line;
+            scope = parent(scope);
+        }
+        let deeper = |s: u32| s != scope && f.inlined[s as usize - 1].parent == scope && inside(s, at);
+        if line == 0 || (1..=f.inlined.len() as u32).any(deeper) {
+            continue;
+        }
+        if let Some(file) = file_of(scope) {
+            out.push((at, ROW_LINE, file, line));
+        }
+    }
+    out
+}
+
 /// The DWARF types of the C types of a unit, each written once.
 struct TypeTable<'a> {
     c: &'a Types,
@@ -1986,10 +2053,19 @@ mod tests {
     }
 
     #[test]
-    fn the_calls_with_the_optimizer() {
-        // The start of the function and its calls, on the lines of the
-        // source that call the same function, in their order.
-        assert_eq!(lines(SRC, ryvex_c::Level::O2), [2, 6, 8]);
+    fn every_statement_with_the_optimizer() {
+        // Nothing is left of `int s = 0`, a constant.
+        for opt in [ryvex_c::Level::O1, ryvex_c::Level::O2] {
+            assert_eq!(lines(SRC, opt), [2, 5, 6, 7, 8, 9], "{opt:?}");
+        }
+        // A loop made of vectors is on its line, and what an inlined call
+        // does on that of the function called.
+        let src = "static int twice(int x)\n{\n    return x * 2;\n}\n\
+                   void f(int *p, int n)\n{\n    for (int i = 0; i < n; i++)\n        p[i] += 5;\n    \
+                   p[0] = twice(p[1]);\n}\n";
+        assert_eq!(lines(src, ryvex_c::Level::O1), [1, 3, 5, 7, 8, 9, 10]);
+        // Without a function left for the inlined call, nor a prologue.
+        assert_eq!(lines(src, ryvex_c::Level::O2), [3, 7, 8, 9, 10]);
     }
 
     /// The calls inlined make a tree with the blocks: each in the deepest

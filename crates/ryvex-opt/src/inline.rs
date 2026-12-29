@@ -912,6 +912,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     let term = std::mem::replace(&mut caller.block_mut(b).term, Term::Trap);
     caller.block_mut(cont).insts = tail;
     caller.block_mut(cont).term = term;
+    caller.block_mut(cont).site = std::mem::take(&mut caller.block_mut(b).site);
     for s in unique_succs(caller, cont) {
         rename_phi_pred(caller, s, b, cont);
     }
@@ -1032,6 +1033,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
             }
             *caller.inst_mut(nv) = inst;
             caller.copy_marks(nv, &callee.insts[v.index()]);
+            caller.insts[nv.index()].site = callee.insts[v.index()].site.inlined(scope);
         }
         if cb == callee.entry()
             && let Some(s) = scope
@@ -1065,6 +1067,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         }
         caller.block_mut(nb).insts = insts;
         caller.block_mut(nb).term = term;
+        caller.block_mut(nb).site = callee.block(cb).site.inlined(scope);
     }
     let body = bmap[callee.entry().index()].expect("the entry is reachable");
     caller.block_mut(b).term = Term::Jump(body);

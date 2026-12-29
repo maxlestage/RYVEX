@@ -195,6 +195,8 @@ fn hoist(f: &mut Function, from: Block, arms: &[Block]) {
             if let Inst::Bin(_, _, _, w) = f.inst_mut(v) {
                 *w = Wrap::NONE;
             }
+            // Its line may not be one that runs.
+            f.insts[v.index()].site = ryvex_ir::Site::NONE;
             f.block_mut(from).insts.push(v);
         }
         f.block_mut(x).term = Term::Trap;

@@ -22,8 +22,8 @@ use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty
 use crate::pieces::Shape;
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
-    BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Lane, Linkage, Module, Term, Type,
-    UnOp, Value, Wrap,
+    BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Lane, Linkage, Module, Site, Term,
+    Type, UnOp, Value, Wrap,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -2374,8 +2374,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             for (i, inst) in insts.iter().enumerate() {
                 *line = inst.line;
-                let made = self.f.blocks.len();
-                if self.debug.is_some() {
+                let (first, made) = (self.f.insts.len(), self.f.blocks.len());
+                if let Some(marks) = &mut self.debug {
+                    marks.site = Site::NONE;
                     if !crate::debug::starts_block(&inst.kind) {
                         self.mark_ends();
                     }
@@ -2407,6 +2408,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if let Some(name) = &inst.name {
                     self.vals.insert(name.clone(), r);
                 }
+                if let Some(marks) = self.debug.as_ref().filter(|m| m.site.line > 0) {
+                    self.f.insts[first..].iter_mut().for_each(|d| d.site = marks.site);
+                }
                 if let (Some(phis), 0) = (phis, i) {
                     for (phi, slots) in phis {
                         let InstKind::Phi { ty, .. } = &phi.kind else { unreachable!() };
@@ -2422,8 +2426,13 @@ impl<'a, 'm> Fx<'a, 'm> {
             *line = block.line;
             let made = self.f.blocks.len();
             self.mark_ends();
+            let first = self.f.insts.len();
             self.mark_place(block.line, false);
             self.term(&block.term)?;
+            if let Some(marks) = self.debug.as_ref().filter(|m| m.site.line > 0) {
+                self.f.insts[first..].iter_mut().for_each(|d| d.site = marks.site);
+                self.f.block_mut(self.cur).site = marks.site;
+            }
             self.mark_blocks(made);
             self.ends.insert(block.name.clone(), self.cur);
         }

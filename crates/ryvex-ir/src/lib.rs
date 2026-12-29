@@ -1998,6 +1998,38 @@ impl TypeTag {
 /// the addresses they are given ([`Function::call_align`]).
 pub const MEMORY_FUNCTIONS: [&str; 5] = ["memcpy", "memmove", "memset", "memcmp", "bcmp"];
 
+/// The line of the source some code is the code of, for a debugger: 0 for
+/// none; in the function of a scope of the marks ([`debug_var`]: 0 is the
+/// function itself, `k` its inlined call `k - 1`).
+///
+/// It says nothing of what the code does: any is equal to any other, and a
+/// pass that compares functions sees none. Neither the text nor the bytes of
+/// a module hold it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Site {
+    pub line: u32,
+    pub scope: u32,
+}
+
+impl PartialEq for Site {
+    fn eq(&self, _: &Site) -> bool {
+        true
+    }
+}
+
+impl Site {
+    pub const NONE: Site = Site { line: 0, scope: 0 };
+
+    /// That of the code of a callee once inlined, its scopes from `base` on;
+    /// none without a scope for it.
+    pub fn inlined(self, base: Option<u32>) -> Site {
+        match base {
+            Some(base) if self.line > 0 => Site { scope: base + self.scope, ..self },
+            _ => Site::NONE,
+        }
+    }
+}
+
 /// An instruction and the type of its result, with the [`TypeTag`] of a
 /// load or a store (`TypeTag::NONE` for the others) and the alignment of
 /// its address (0: none said; see [`Function::align`], and
@@ -2012,6 +2044,7 @@ pub struct InstData {
     pub tag: TypeTag,
     pub align: u32,
     pub hint: u32,
+    pub site: Site,
 }
 
 /// How a block ends.
@@ -2086,6 +2119,8 @@ pub struct BlockData {
     /// The instructions, in order: phis first.
     pub insts: Vec<Value>,
     pub term: Term,
+    /// The line of the terminator.
+    pub site: Site,
 }
 
 /// Whether a symbol is seen from other modules, and what the definitions of
@@ -2489,11 +2524,12 @@ impl Function {
     }
 
     /// Gives `v` the tag, the alignment and the hint of the instruction
-    /// `src` (of this function or another): a copy of a load or a store, as
-    /// the inliner, the unrolling of loops and their rotation make.
+    /// `src` (of this function or another), and its line: a copy of an
+    /// instruction, as the inliner, the unrolling of loops and their rotation
+    /// make.
     pub fn copy_marks(&mut self, v: Value, src: &InstData) {
         let data = &mut self.insts[v.index()];
-        (data.tag, data.align, data.hint) = (src.tag, src.align, src.hint);
+        (data.tag, data.align, data.hint, data.site) = (src.tag, src.align, src.hint, src.site);
     }
 
     /// The type of a value that has one.
@@ -2519,12 +2555,12 @@ impl Function {
 
     /// Adds an instruction to the arena, in no block.
     pub fn add_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE, align: 0, hint: 0 });
+        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE, align: 0, hint: 0, site: Site::NONE });
         Value(self.insts.len() as u32 - 1)
     }
 
     pub fn add_block(&mut self) -> Block {
-        self.blocks.push(BlockData { insts: vec![], term: Term::Trap });
+        self.blocks.push(BlockData { insts: vec![], term: Term::Trap, site: Site::NONE });
         Block(self.blocks.len() as u32 - 1)
     }
 

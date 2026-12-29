@@ -314,10 +314,14 @@ fn merge_blocks(f: &mut Function, cfg: &Cfg) -> bool {
                 repl.set(v, x);
                 *f.inst_mut(v) = Inst::Nop;
             }
-            let data = std::mem::replace(f.block_mut(b), ryvex_ir::BlockData { insts: vec![], term: Term::Trap });
+            let data = std::mem::replace(
+                f.block_mut(b),
+                ryvex_ir::BlockData { insts: vec![], term: Term::Trap, site: ryvex_ir::Site::NONE },
+            );
             let target = f.block_mut(p);
             target.insts.extend(data.insts.into_iter().skip(block_phis.len()));
             target.term = data.term;
+            target.site = data.site;
             for s in unique_succs(f, p) {
                 rename_phi_pred(f, s, b, p);
             }

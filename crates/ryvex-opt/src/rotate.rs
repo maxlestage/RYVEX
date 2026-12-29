@@ -201,6 +201,7 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         copies.push(c);
     }
     f.block_mut(guard).insts.extend(copies);
+    f.block_mut(guard).site = f.block(h).site;
     if !sided {
         let c = copy.get(&cond).copied().unwrap_or(cond);
         f.block_mut(guard).term = Term::Br(c, t, e);

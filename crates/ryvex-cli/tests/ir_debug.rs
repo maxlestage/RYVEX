@@ -371,7 +371,11 @@ fn objects_of_every_architecture() {
                     lines.sort_unstable();
                     // Of shapes.h, of shapes.cpp.
                     if source == "shapes" && front == "-O0" {
-                        for line in if level == "-O0" { &[9, 15, 28, 16, 61, 66][..] } else { &[39, 45, 65] } {
+                        for line in if level == "-O0" {
+                            &[9, 15, 28, 16, 61, 66][..]
+                        } else {
+                            &[28, 29, 30, 36, 37, 39, 40, 45, 55, 57, 60, 62, 65, 66]
+                        } {
                             assert!(lines.binary_search(line).is_ok(), "{what}: {line} in {lines:?}");
                         }
                     }

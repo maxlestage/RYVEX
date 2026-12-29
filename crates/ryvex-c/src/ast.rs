@@ -539,6 +539,8 @@ pub struct FuncDef {
     /// Its labels, by the name each has in the function.
     pub labels: HashMap<Rc<str>, Label>,
     pub loc: Loc,
+    /// The brace that ends it.
+    pub end: Loc,
     /// The qualifiers of what it returns, for a debugger.
     pub ret_quals: Qualifiers,
     /// The contraction of products a pragma at file scope set before it
