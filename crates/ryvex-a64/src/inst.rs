@@ -1679,13 +1679,23 @@ impl Asm {
     /// The prologue, and its rules for the unwinder: the frame address is
     /// sp and the bytes taken, then x29 and what is above it, as the body
     /// may move sp; a register is saved from the instruction after the one
-    /// that writes it.
-    pub fn prologue(&mut self, frame: &Frame) {
-        // The signature is one of the places a call by a register may go to.
+    /// that writes it. `left`: the instructions that do nothing it starts
+    /// with ([`ryvex_ir::Entry`]).
+    pub fn prologue(&mut self, frame: &Frame, left: u16) {
+        // The signature is one of the places a call by a register may go to:
+        // but where instructions are left before it, for a tracer that reads
+        // the address not signed yet.
+        let marked = left > 0 && self.protection.branch;
+        if marked {
+            self.w(BTI_C);
+        }
+        for _ in 0..left {
+            self.w(NOP);
+        }
         if self.signs(frame) {
             self.w(PACIASP);
             self.unwind.cfi.push((self.code.len() as u32, Cfi::WindowSave));
-        } else if self.protection.branch {
+        } else if self.protection.branch && !marked {
             self.w(BTI_C);
         }
         let total = frame.total();

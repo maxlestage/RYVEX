@@ -214,6 +214,7 @@ const F_FRONT: &[&str] = &[
 /// beginnings.
 const F_FRONT_PREFIX: &[&str] = &[
     "fcf-protection=",
+    "fpatchable-function-entry=",
     "fzero-call-used-regs=used-gpr",
     "fzero-call-used-regs=all-gpr",
     "fzero-call-used-regs=skip",
@@ -337,7 +338,7 @@ fn refusal(a: &str) -> Option<&'static str> {
             "RYVEX has no profiles nor coverage of C++"
         }
         "-pg" | "-p" => "RYVEX has no profiles of C++",
-        _ if starts(&["-finstrument", "-fxray", "-fpatchable-function-entry", "-mfentry", "-mrecord-mcount"]) => {
+        _ if starts(&["-finstrument", "-fxray", "-mfentry", "-mrecord-mcount"]) => {
             "RYVEX does not instrument the functions"
         }
         _ if starts(&["-save-temps", "--save-temps", "-ftime-trace", "-fstack-usage", "-MJ", "-fcrash-diag"]) => {

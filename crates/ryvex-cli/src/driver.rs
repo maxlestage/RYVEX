@@ -220,6 +220,11 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -finstrument-functions   each function calls __cyg_profile_func_enter first and
                    __cyg_profile_func_exit last, with its address and the one it returns
                    to, but for those with the attribute no_instrument_function
+  -fpatchable-function-entry=N[,M]   N instructions that do nothing at the start of each
+                   function, M of them before it, and the list of their addresses in the
+                   section __patchable_function_entries (x86-64 and AArch64, ELF)
+  -pg -mfentry     each function calls __fentry__ first (x86-64, with -c), but for those
+                   with the attribute no_instrument_function
   -fhardened       what GCC means by it: _FORTIFY_SOURCE=3 (from -O1 on),
                    _GLIBCXX_ASSERTIONS, -ftrivial-auto-var-init=zero, -fPIE -pie,
                    -fstack-protector-strong, -fstack-clash-protection, -z relro -z now
@@ -1233,6 +1238,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     // is known (Android has some for each architecture); -nostdinc wins.
     let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
     let mut half = false;
+    let (mut profile, mut fentry) = (false, false);
     let mut stack_boundary: Option<String> = None;
     let (mut kernel, mut jump_tables) = (false, None);
     let mut guard = ryvex_codegen::stack_protector::Options::default();
@@ -1629,6 +1635,21 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             }
             "-finstrument-functions" => o.instrument = true,
             "-fno-instrument-functions" => o.instrument = false,
+            _ if a.starts_with("-fpatchable-function-entry=") => {
+                let (all, before) = a["-fpatchable-function-entry=".len()..].split_once(',').unwrap_or_else(|| {
+                    // Alone, those after the first address.
+                    (&a["-fpatchable-function-entry=".len()..], "0")
+                });
+                let said =
+                    all.parse::<u16>().ok().zip(before.parse::<u16>().ok()).filter(|(all, before)| before <= all);
+                let Some((all, before)) = said else {
+                    return Err(format!("{a}: how many instructions (up to 65535), and how many of them are before"));
+                };
+                (o.entry.before, o.entry.after) = (before, all - before);
+            }
+            "-pg" => profile = true,
+            "-mfentry" => fentry = true,
+            "-mno-fentry" => fentry = false,
             _ if a.starts_with("-fzero-call-used-regs=") => {
                 let name = &a["-fzero-call-used-regs=".len()..];
                 line.zero_regs = ryvex_codegen::zero_regs::Which::named(name).map_err(|e| format!("{a}: {e}"))?;
@@ -1861,6 +1882,23 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     line.opts.gnuc_version = gnuc.unwrap_or_else(|| gnuc_of(&line, target));
     if line.opts.common && !target.os.elf() {
         return Err(format!("-fcommon: RYVEX writes the common symbols of ELF only, not for {}", target.name()));
+    }
+    if profile {
+        if !fentry || target.arch != Arch::X86_64 {
+            return Err("-pg: RYVEX calls __fentry__ at the start of the functions of x86-64 (-pg -mfentry), and has \
+                        no other call for a profile"
+                .into());
+        }
+        if line.stage == Stage::Link {
+            return Err("-pg: RYVEX compiles for it (-c), and links no program that writes its profile".into());
+        }
+        line.opts.entry.fentry = true;
+    }
+    if line.opts.entry != Default::default() && !ryvex_c::has::has_entries(target) {
+        return Err(format!(
+            "-fpatchable-function-entry, -mfentry: for x86-64 and AArch64, on Linux and FreeBSD, not for {}",
+            target.name()
+        ));
     }
     // Where RYVEX knows of no canary, the stack protector is accepted with
     // no effect, as before it had one.

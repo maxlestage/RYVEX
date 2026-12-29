@@ -1607,6 +1607,9 @@ impl Parser {
                     if self.symbols.uninstrumented.contains(&sym) {
                         self.symbols.uninstrumented.insert(copy.clone());
                     }
+                    if let Some(&said) = self.symbols.patchable.get(&sym) {
+                        self.symbols.patchable.insert(copy.clone(), said);
+                    }
                     self.hints.insert(copy.clone(), attrs.hint);
                     if let Some(&cpu) = self.unit.targets.get(&sym) {
                         self.unit.targets.insert(copy.clone(), cpu);
@@ -1640,6 +1643,9 @@ impl Parser {
                         }
                         if self.symbols.uninstrumented.contains(&sym) {
                             self.symbols.uninstrumented.insert(copy.clone());
+                        }
+                        if let Some(&said) = self.symbols.patchable.get(&sym) {
+                            self.symbols.patchable.insert(copy.clone(), said);
                         }
                         self.hints.insert(copy.clone(), self.hints.get(&sym).copied().unwrap_or_default());
                         self.gnu_copies.insert(name.clone(), copy.clone());
@@ -2243,6 +2249,25 @@ impl Parser {
         err(loc, "thread-local variables are not supported on this target")
     }
 
+    /// What `patchable_function_entry(n)`, or `(n, m)`, leaves before the
+    /// first instruction, `m`, and from it on: `n` with those before.
+    fn patchable_entry(&self, loc: Loc) -> Result<(u16, u16)> {
+        let number = |k| self.peek_at(k).and_then(|t| t.text.parse::<u16>().ok());
+        let said: Option<(u16, u16)> = match (self.is("("), number(1)) {
+            (true, Some(all)) if self.is_at(2, ")") => Some((all, 0)),
+            (true, Some(all)) if self.is_at(2, ",") && self.is_at(4, ")") => number(3).map(|before| (all, before)),
+            _ => None,
+        };
+        match said {
+            Some((all, before)) if before <= all => Ok((before, all - before)),
+            _ => err(
+                loc,
+                "'patchable_function_entry' has how many instructions, up to 65535, and how many of them \
+                 are before the function",
+            ),
+        }
+    }
+
     /// Whether a program would not do what it says without an attribute that
     /// RYVEX does not have: the convention of a call where it is not the one
     /// of the target (GCC and clang leave those of i686 on the others). An
@@ -2265,11 +2290,14 @@ impl Parser {
                 known && !(has && self.dialect.file_assembly)
             }
             "no_caller_saved_registers" => matches!(self.arch, Arch::X86_64 | Arch::I686),
-            // But where they ask for nothing, as the kernel of Linux has them.
+            // Where it asks for nothing, it says that the option leaves
+            // nothing there, as the kernel of Linux has it.
             "patchable_function_entry" => {
-                let zero = |k| self.peek_at(k).is_some_and(|t| &*t.text == "0");
-                !(self.is("(") && zero(1) && (self.is_at(2, ")") || zero(3) && self.is_at(4, ")")))
+                let said = self.patchable_entry(loc)?;
+                self.symbol_attrs.patchable = Some(said);
+                said != (0, 0) && !crate::has::has_entries(ryvex_codegen::Target::new(self.arch, self.os))
             }
+            // But where it asks for nothing.
             "zero_call_used_regs" => {
                 !(self.is("(") && self.peek_at(1).is_some_and(|t| &*t.text == "\"skip\"") && self.is_at(2, ")"))
             }
@@ -4259,6 +4287,14 @@ impl Parser {
             && !self.symbols.uninstrumented.contains(&sym)
             && !self.symbols.naked.contains(&sym)
             && !self.symbols.interrupts.contains_key(&sym);
+        // Neither has a start that is not of its own code.
+        let entry = if self.symbols.naked.contains(&sym) || self.symbols.interrupts.contains_key(&sym) {
+            ryvex_ir::Entry::default()
+        } else {
+            let all = self.dialect.entry;
+            let (before, after) = self.symbols.patchable.get(&sym).copied().unwrap_or((all.before, all.after));
+            ryvex_ir::Entry { before, after, fentry: all.fentry && !self.symbols.uninstrumented.contains(&sym) }
+        };
         let hooks = if hook { Some(self.hooks(&sym, &ty, loc)?) } else { None };
         let mut body = self.compound_stmt()?;
         if let Some([enter, exit]) = hooks {
@@ -4298,6 +4334,7 @@ impl Parser {
             ret_quals,
             contract: self.contract,
             strict_float: self.strict,
+            entry,
             packs: ctx.packs,
             pack: None,
             naked,
@@ -5899,17 +5936,28 @@ mod tests {
     /// elsewhere.
     #[test]
     fn attributes_of_the_code_that_are_missing() {
-        for (attribute, nothing) in [
-            ("patchable_function_entry(2)", "patchable_function_entry(0)"),
-            ("patchable_function_entry(5, 1)", "__patchable_function_entry__(0, 0)"),
-            ("zero_call_used_regs(\"used-gpr\")", "zero_call_used_regs(\"skip\")"),
-        ] {
-            let of =
-                |attribute: &str, rest: &str| parse_src(&format!("__attribute__(({attribute})) void f(void){rest}"));
-            assert!(of(attribute, " {}").unwrap_err().contains("is not supported"), "{attribute}");
-            assert!(of(attribute, "; void f(void) {}").unwrap_err().contains("is not supported"), "{attribute}");
-            assert!(of(attribute, ";").is_ok(), "{attribute}");
-            assert!(of(nothing, " {}").is_ok(), "{nothing}");
+        let of = |which: &str, rest: &str| {
+            parse_src(&format!("__attribute__((zero_call_used_regs(\"{which}\"))) void f(void){rest}"))
+        };
+        assert!(of("used-gpr", " {}").unwrap_err().contains("is not supported"));
+        assert!(of("used-gpr", "; void f(void) {}").unwrap_err().contains("is not supported"));
+        assert!(of("used-gpr", ";").is_ok());
+        assert!(of("skip", " {}").is_ok());
+    }
+
+    /// The instructions left at the start of a function: before it, and
+    /// after its first address.
+    #[test]
+    fn instructions_left_at_the_start() {
+        let of = |attribute: &str| {
+            let u = parse_src(&format!("__attribute__(({attribute})) int f(void); int f(void) {{ return 1; }}"))?;
+            Ok::<_, String>((u.functions[0].entry.before, u.functions[0].entry.after))
+        };
+        assert_eq!(of("patchable_function_entry(2)"), Ok((0, 2)));
+        assert_eq!(of("__patchable_function_entry__(5, 1)"), Ok((1, 4)));
+        assert_eq!(of("patchable_function_entry(0, 0)"), Ok((0, 0)));
+        for wrong in ["patchable_function_entry", "patchable_function_entry(1, 2)", "patchable_function_entry(65536)"] {
+            assert!(of(wrong).unwrap_err().contains("how many instructions"), "{wrong}");
         }
     }
 

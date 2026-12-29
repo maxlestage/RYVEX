@@ -907,6 +907,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         g.section = consts::section(&f.section, target.os);
         g.code_align = f.code_align;
+        // What the option leaves at its start, for a tracer.
+        let left = |key: &str| match f.string_attr(m, key) {
+            Some(n) => n.parse().map_err(|_| Error::new(f.line, format!("@{}: \"{key}\"=\"{n}\"", f.name))),
+            None => Ok(0u16),
+        };
+        g.entry = ryvex_ir::Entry {
+            before: left("patchable-function-prefix")?,
+            after: left("patchable-function-entry")?,
+            fentry: f.string_attr(m, "fentry-call") == Some("true"),
+        };
         // The extensions it is made for, where they are more than those of
         // the module: its vectors cross calls as those of the module.
         let own = crate::features_of(m, f);
@@ -1054,9 +1064,18 @@ fn left_out(m: &llvm::Module, f: &llvm::Function, target: Target) -> Option<&'st
         ("function-instrument", &["xray-never"], "a function with the entries of XRay (function-instrument)"),
     ];
     const FEATURES: [&str; 4] = ["+retpoline", "+lvi-", "+harden-sls-", "+seses"];
+    // What a function starts with for a tracer (see [`ryvex_ir::Entry`]), on
+    // the targets whose backends write it.
+    let written = |name: &str| match name {
+        "patchable-function-entry" | "patchable-function-prefix" => {
+            matches!(target.arch, Arch::X86_64 | Arch::Aarch64) && target.os.elf()
+        }
+        "fentry-call" => target.arch == Arch::X86_64 && target.os.elf(),
+        _ => false,
+    };
     let word = WORDS.iter().find(|(word, _)| f.has_attr(m, word)).map(|w| w.1);
-    let name =
-        || names.iter().find(|(name, none, _)| f.string_attr(m, name).is_some_and(|v| !none.contains(&v))).map(|n| n.2);
+    let asked = |name: &str, none: &[&str]| f.string_attr(m, name).is_some_and(|v| !none.contains(&v));
+    let name = || names.iter().find(|(name, none, _)| asked(name, none) && !written(name)).map(|n| n.2);
     let feature = || {
         let features = f.string_attr(m, "target-features")?;
         let asked = features.split(',').any(|x| FEATURES.iter().any(|start| x.starts_with(start)));

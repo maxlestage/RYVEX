@@ -148,6 +148,9 @@ fn compile_function_unwind(
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
     ryvex_codegen::results::refuse_convs(f, "AArch64", &[])?;
+    if f.entry.fentry || matches!(conv, lower::Conv::Darwin { .. }) {
+        ryvex_codegen::results::refuse_entry(f, "this target")?;
+    }
     let f = &*ryvex_codegen::cpu::refuse_floats(f)?;
     let aligned = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::ALIGNED);
     let f = &*if aligned { ryvex_codegen::unaligned::expand(f, UNALIGNED) } else { std::borrow::Cow::Borrowed(f) };
@@ -274,7 +277,7 @@ fn compile_function_unwind(
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map) = assemble(&lowered.code.blocks, &placement, &frame, None, |asm| {
         asm.unwind = Unwind::of(&prepared.func);
-        asm.prologue(&frame);
+        asm.prologue(&frame, prepared.func.entry.after);
     })
     .map_err(|far| far.error(&f.name))?;
     // The values are in their registers, or in their spill slots above sp.

@@ -217,6 +217,12 @@ impl fmt::Display for Function {
             Siblings::Never => write!(f, " nosiblings")?,
             Siblings::May => write!(f, " siblings")?,
         }
+        if self.entry.patchable() {
+            write!(f, " patchable {}, {}", self.entry.before, self.entry.after)?;
+        }
+        if self.entry.fentry {
+            write!(f, " fentry")?;
+        }
         if self.code_align != 0 {
             write!(f, " align {}", self.code_align)?;
         }

@@ -30,10 +30,17 @@ pub fn attribute(name: &str, target: Target) -> bool {
             let has = matches!(target.arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32);
             has && target.os.elf()
         }
+        "patchable_function_entry" => has_entries(target),
         "target" => matches!(target.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64),
         "ms_abi" | "sysv_abi" => target.arch == Arch::X86_64 && target.os != Os::Macos,
         _ => ATTRIBUTES.split_ascii_whitespace().any(|a| a == name),
     }
+}
+
+/// Whether instructions can be left at the start of the functions, for a
+/// tracer (`-fpatchable-function-entry=`, and the attribute).
+pub fn has_entries(target: Target) -> bool {
+    matches!(target.arch, Arch::X86_64 | Arch::Aarch64) && target.os.elf()
 }
 
 /// Whether `target` has the functions the loader chooses

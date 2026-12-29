@@ -42,6 +42,9 @@ pub fn refuse(f: &Function, target: &str, fits: impl Fn(&[Type], Conv) -> bool) 
 /// Refuses `f` when it has, or calls a function with, another convention
 /// than the C one that `target` does not have: `has`, those it has.
 pub fn refuse_convs(f: &Function, target: &str, has: &[Conv]) -> Result<()> {
+    if !matches!(target, "x86-64" | "AArch64") {
+        refuse_entry(f, target)?;
+    }
     let Some(conv) = f.other_convs().find(|c| !has.contains(c)) else { return Ok(()) };
     let system = matches!(target, "Windows" | "macOS");
     let (what, system) = match conv {
@@ -54,6 +57,18 @@ pub fn refuse_convs(f: &Function, target: &str, has: &[Conv]) -> Result<()> {
         _ => ("the System V convention (sysv)", ""),
     };
     Err(Error(format!("@{}: {what} is compiled for x86-64{system} only, not for {target}", f.name)))
+}
+
+/// Refuses `f` when it has something at its start ([`ryvex_ir::Entry`]).
+pub fn refuse_entry(f: &Function, target: &str) -> Result<()> {
+    if f.entry == ryvex_ir::Entry::default() {
+        return Ok(());
+    }
+    Err(Error(format!(
+        "@{}: the instructions left at the start of a function, and the call of `__fentry__`, are not compiled for \
+         {target}",
+        f.name
+    )))
 }
 
 #[cfg(test)]

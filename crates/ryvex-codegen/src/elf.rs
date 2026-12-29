@@ -39,6 +39,9 @@ const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_REL: u32 = 9;
 const SHT_NOBITS: u32 = 8;
+/// The section of the addresses of the instructions left at the start of the
+/// functions ([`ryvex_ir::Entry`]).
+const PATCHABLE: &str = "__patchable_function_entries";
 /// The index of the unwinding tables of ARM.
 const SHT_ARM_EXIDX: u32 = 0x7000_0001;
 /// The build attributes of ARM.
@@ -1090,6 +1093,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut text = vec![];
     let mut func_at = vec![];
     let mut func_named: Vec<Option<usize>> = vec![];
+    let patchable: HashMap<&str, u16> = obj.symbols.patchable.iter().map(|(f, n)| (f.as_str(), *n)).collect();
+    let nop: &[u8] = if arch == Arch::Aarch64 { &[0x1f, 0x20, 0x03, 0xd5] } else { &[0x90] };
     for f in &obj.functions {
         let align = f.align.max(1) as usize;
         let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
@@ -1105,6 +1110,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             None => &mut text,
         };
         code.resize(code.len().next_multiple_of(align), pad);
+        for _ in 0..patchable.get(f.name.as_str()).copied().unwrap_or(0) {
+            code.extend_from_slice(nop);
+        }
         func_at.push(code.len() as u64);
         code.extend_from_slice(&f.code);
         func_named.push(own);
@@ -1256,6 +1264,28 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             )));
         };
         sec.resize(sec.len() + zeros, 0);
+    }
+    // The addresses of the instructions left at the start of the functions,
+    // a section for each section of code, which it follows.
+    let mut entries = vec![];
+    for (i, f) in obj.functions.iter().enumerate() {
+        let Some(&before) = patchable.get(f.name.as_str()) else { continue };
+        let group = func_named[i].and_then(|k| named[k].group);
+        let same = |s: &NamedSection| s.follows == func_shndx[i] && s.name == PATCHABLE;
+        let k = named.iter().position(same).unwrap_or_else(|| {
+            let section = NamedSection {
+                name: PATCHABLE.into(),
+                writable: true,
+                group,
+                align: 8,
+                follows: func_shndx[i],
+                ..Default::default()
+            };
+            named.push(section);
+            named.len() - 1
+        });
+        entries.push((i, k, named[k].bytes.len() as u64, func_at[i] - u64::from(before) * nop.len() as u64));
+        named[k].bytes.extend_from_slice(&[0; 8]);
     }
     // Sections: 1 .text, 2 .rodata, 3 .data, 4 .symtab, 5 .strtab, then relocations.
     let mut strtab = Strtab::new();
@@ -1413,6 +1443,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             }
         }
     }
+    for &(i, _, _, at) in &entries {
+        add(&format!(".Lentry_{i}"), Linkage::Local, func_shndx[i], at, 0, 0);
+    }
     // Whether each symbol is a function: those of the object as they are
     // defined, the others when the object calls them. The address of a
     // variable of a shared library must not be that of a PLT entry: with
@@ -1566,6 +1599,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             }
         }
     }
+    for &(i, k, at, _) in &entries {
+        rela(&mut named[k].rela, at, data_reloc_kind(ryvex_ir::RelocForm::Abs64), &format!(".Lentry_{i}"), 0)?;
+    }
     let mut rela_ro = vec![];
     let mut rela_data = vec![];
     let mut rela_tdata = vec![];
@@ -1687,6 +1723,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             let mut bss = Section::new(&s.name, SHT_NOBITS, flags, vec![], s.align);
             bss.nobits = s.zeros;
             sections.push(bss);
+            continue;
+        }
+        if s.follows != 0 && s.name == PATCHABLE {
+            let mut entries = Section::new(&s.name, SHT_PROGBITS, flags | SHF_LINK_ORDER, s.bytes, s.align);
+            entries.link = s.follows as u32;
+            sections.push(entries);
             continue;
         }
         if s.follows != 0 {

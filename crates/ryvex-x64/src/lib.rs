@@ -317,6 +317,10 @@ fn compile_function_unwind(
         asm.unwind = Unwind::of(&prepared.func);
         asm.probes = ryvex_codegen::stack_probes::current();
         asm.landing();
+        asm.nops(prepared.func.entry.after.into());
+        if prepared.func.entry.fentry {
+            asm.fentry();
+        }
         let probes = asm.probes;
         let probed = |size: u32| probes && size >= ryvex_codegen::stack_probes::PAGE;
         if !frame.pointer {

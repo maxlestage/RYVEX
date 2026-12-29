@@ -3192,8 +3192,6 @@ fn what_would_be_left_out_is_refused() {
         ("shadowcallstack", "second stack"),
         ("speculative_load_hardening", "loads are hardened"),
         ("\"zero-call-used-regs\"=\"all\"", "clears the registers"),
-        ("\"patchable-function-entry\"=\"2\"", "room at its entry"),
-        ("\"fentry-call\"=\"true\"", "__fentry__"),
         ("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"", "when it starts"),
         ("\"target-features\"=\"+sse2,+retpoline-indirect-calls\"", "speculation"),
     ] {
@@ -3211,6 +3209,34 @@ fn what_would_be_left_out_is_refused() {
     }
     for t in ["", "unknown-unknown-unknown", "x86_64-pc-linux-gnu"] {
         assert!(ryvex_llvm::import(&triple(t), Arch::X86_64).is_ok(), "{t}");
+    }
+}
+
+/// What a function starts with for a tracer, where the backend writes it.
+#[test]
+fn what_a_function_starts_with() {
+    use ryvex_codegen::{Os, Target};
+    let entry = |words: &str, arch: Arch, os: Os| {
+        let text = format!("define void @f() {words} {{\n  ret void\n}}\n");
+        ryvex_llvm::import_for(&text, Target { arch, os }).map(|m| m.module.functions[0].entry).map_err(|e| e.to_string())
+    };
+    let room = "\"patchable-function-entry\"=\"3\" \"patchable-function-prefix\"=\"2\"";
+    let call = "\"fentry-call\"=\"true\"";
+    let made = |before, after, fentry| Ok(ryvex_ir::Entry { before, after, fentry });
+    assert_eq!(entry(room, Arch::X86_64, Os::Linux), made(2, 3, false));
+    assert_eq!(entry(room, Arch::Aarch64, Os::Linux), made(2, 3, false));
+    assert_eq!(entry(call, Arch::X86_64, Os::Linux), made(0, 0, true));
+    let no = "\"patchable-function-entry\"=\"0\" \"fentry-call\"=\"false\"";
+    assert_eq!(entry(no, Arch::Riscv64, Os::Linux), made(0, 0, false));
+    for (words, arch, os, what) in [
+        (room, Arch::Riscv64, Os::Linux, "room at its entry"),
+        (room, Arch::X86_64, Os::Windows, "room at its entry"),
+        (room, Arch::Aarch64, Os::Macos, "room at its entry"),
+        (call, Arch::Aarch64, Os::Linux, "__fentry__"),
+        ("\"patchable-function-entry\"=\"many\"", Arch::X86_64, Os::Linux, "many"),
+    ] {
+        let said = entry(words, arch, os).unwrap_err();
+        assert!(said.contains("@f") && said.contains(what), "{said}");
     }
 }
 

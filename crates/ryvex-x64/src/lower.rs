@@ -902,20 +902,6 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         made.iter().for_each(|m| l.fused[m.index()] = true);
     }
-    // What an instruction of BMI makes with the operand read there alone.
-    for &b in &p.order {
-        let insts = &f.block(b).insts;
-        for (i, &v) in insts.iter().enumerate() {
-            if !l.fused[v.index()]
-                && let Some(made) = l.few_bits(v).map(|x| x.made())
-                && insts[..i].contains(&made)
-                && !l.fused[made.index()]
-                && !f.inst(made).args().iter().any(|x| l.fused[x.index()])
-            {
-                l.fused[made.index()] = true;
-            }
-        }
-    }
     l.comparisons_of_a_byte();
     l.conversions_of_counts();
     // The registers cleared before a return would be those of the arguments.
@@ -972,6 +958,17 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             if let Some((op, y, made)) = l.read_modify_write(v, &data.insts[..k]) {
                 made.iter().for_each(|m| l.fused[m.index()] = true);
                 l.rmw.insert(v, (op, y));
+            }
+        }
+        // What an instruction of BMI makes of an operation with an operand
+        // read there alone.
+        for (k, &v) in data.insts.iter().enumerate() {
+            if !l.fused[v.index()]
+                && let Some(made) = l.few_bits(v).map(|x| x.made())
+                && data.insts[..k].contains(&made)
+                && ![v, made].iter().any(|&x| f.inst(x).args().iter().any(|x| l.fused[x.index()]))
+            {
+                l.fused[made.index()] = true;
             }
         }
         // An addition read only as the address of loads and stores of the

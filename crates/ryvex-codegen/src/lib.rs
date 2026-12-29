@@ -1307,6 +1307,9 @@ pub struct Symbols {
     /// The definitions something outside may use
     /// ([`ryvex_ir::Module::used`]).
     pub used: Vec<Used>,
+    /// The functions with instructions that do nothing at their start, and
+    /// how many are before it ([`ryvex_ir::Entry`]).
+    pub patchable: Vec<(String, u16)>,
 }
 
 impl Symbols {
@@ -1318,6 +1321,12 @@ impl Symbols {
             ifuncs: module.ifuncs.clone(),
             sections: module.functions.iter().filter_map(|f| Some((f.name.clone(), f.section.clone()?))).collect(),
             used: module.used.clone(),
+            patchable: module
+                .functions
+                .iter()
+                .filter(|f| f.entry.patchable())
+                .map(|f| (f.name.clone(), f.entry.before))
+                .collect(),
         }
     }
 }
@@ -1359,10 +1368,16 @@ impl Object {
             || self.symbols.ifuncs.iter().any(|i| i.name == name)
     }
 
-    /// Refuses the functions the loader chooses ([`Ifunc`]) and what inline
-    /// assembly writes in other sections ([`apart`]), for what writes or
+    /// Refuses the functions the loader chooses ([`Ifunc`]), those with room
+    /// at their start ([`Symbols::patchable`]) and what inline assembly
+    /// writes in other sections ([`apart`]), for what writes or
     /// links something else than the ELF objects of a system linker.
     pub fn no_ifuncs(&self, by: &str) -> Result<()> {
+        if let Some((name, _)) = self.symbols.patchable.first() {
+            return Err(Error(format!(
+                "@{name}: the list of the functions with instructions left at their start is not supported by {by}"
+            )));
+        }
         match self.symbols.ifuncs.first() {
             Some(i) => {
                 Err(Error(format!("@{}: a function the loader chooses (`ifunc`) is not supported by {by}", i.name)))

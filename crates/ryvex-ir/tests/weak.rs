@@ -82,6 +82,28 @@ fn the_text_and_the_binary_formats_keep_them() {
     assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
 }
 
+/// What the functions start with for a tracer is kept by the two formats.
+#[test]
+fn both_formats_keep_what_a_function_starts_with() {
+    let entry = |before, after, fentry| Entry { before, after, fentry };
+    let body = " {\nb0:\n  ret\n}\n";
+    for (words, says) in [
+        ("", entry(0, 0, false)),
+        (" patchable 2, 2", entry(2, 2, false)),
+        (" patchable 0, 65535", entry(0, 65535, false)),
+        (" patchable 3, 0 fentry", entry(3, 0, true)),
+        (" fentry", entry(0, 0, true)),
+    ] {
+        let text = format!("export fn @f(){words}{body}");
+        let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(m.functions[0].entry, says, "{text}");
+        assert_eq!(parse::module(&m.to_string()).unwrap(), m, "{text}");
+        assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m, "{text}");
+    }
+    let bad = parse::module(&format!("export fn @f() patchable 65536, 0{body}")).unwrap_err();
+    assert!(bad.message.contains("65536 and 0 instructions"), "{bad}");
+}
+
 /// The alignment of a function is a power of two, in the text and in the
 /// module.
 #[test]

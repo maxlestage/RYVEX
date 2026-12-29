@@ -33,6 +33,11 @@ __attribute__((noinline)) static int some_left64(const int16_t *p, uint64_t x) {
 __attribute__((noinline)) static int neither(uint32_t x, uint32_t y) { return (~y & ~x) ? 5 : 1; }
 __attribute__((noinline)) static int kept_not(uint32_t x, uint32_t y, uint32_t *z) { return *z = ~y, (~y & x) ? 5 : 1; }
 __attribute__((noinline)) static uint64_t from_memory(const uint64_t *p, uint64_t y) { return *p & ~y; }
+/* The operation is done in memory. */
+__attribute__((noinline)) static void in_memory(uint64_t *p, uint32_t *q, uint64_t y) {
+    *p &= ~y;
+    *q ^= ~(uint32_t)y;
+}
 /* The count is kept for something else. */
 __attribute__((noinline)) static uint64_t kept(uint64_t x, int n, int *left) {
     *left = 64 - n;
@@ -89,6 +94,11 @@ int main(void) {
         same("x ^ ~y", xor_not64(x, y), xor_not);
         same("x ^ ~y of 32 bits", xor_not32((uint32_t)x, (uint32_t)y), (uint32_t)xor_not);
         same("*p & ~y", from_memory(&x, y), and_not);
+        uint64_t place = x;
+        uint32_t small = (uint32_t)x;
+        in_memory(&place, &small, y);
+        same("*p &= ~y", place, and_not);
+        same("*p ^= ~y of 32 bits", small, (uint32_t)xor_not);
         same("no bit left", none_left((uint32_t)x, (uint32_t)y), (uint32_t)and_not == 0);
         same("a bit left", some_left((uint32_t)x, (uint32_t)y), (uint32_t)and_not ? 5 : 1);
         const int16_t halves[2] = {0, (int16_t)y};

@@ -2126,6 +2126,29 @@ pub enum Siblings {
     May,
 }
 
+/// What the start of the code of a function has for a tracer (`patchable 2,
+/// 2` and `fentry` after the signature in the text format).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Entry {
+    /// The instructions that do nothing before the first of the function,
+    /// where no call goes.
+    pub before: u16,
+    /// Those the function starts with, after the mark of a place that may be
+    /// called by a register. An object names the first of all these, of each
+    /// function that has some, in the section `__patchable_function_entries`.
+    pub after: u16,
+    /// The function calls `__fentry__` first, before it takes any stack
+    /// (`-pg -mfentry` of C on x86).
+    pub fentry: bool,
+}
+
+impl Entry {
+    /// Whether there are instructions that do nothing.
+    pub fn patchable(self) -> bool {
+        self.before != 0 || self.after != 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: String,
@@ -2201,6 +2224,10 @@ pub struct Function {
     /// functions: that of the backend. WebAssembly, whose code has no
     /// address, has no use for it.
     pub code_align: u32,
+    /// The room left at the start of the code, or the call made there, for
+    /// what watches or changes a program while it runs; nothing for most
+    /// functions.
+    pub entry: Entry,
     /// The extensions of the processor the code of the function may use,
     /// where they are not those of the build (the attribute `target` of C):
     /// the names that `Features::names` of `ryvex-codegen` gives, separated
@@ -2301,6 +2328,7 @@ impl Function {
             strict_float: false,
             siblings: Siblings::default(),
             code_align: 0,
+            entry: Entry::default(),
             cpu: None,
             section: None,
             insts: vec![],

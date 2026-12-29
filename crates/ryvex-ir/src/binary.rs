@@ -876,6 +876,13 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     if let Some(names) = &f.cpu {
         w.str(names);
     }
+    // One byte, 0, for the functions with nothing at their start.
+    let patchable = f.entry.patchable();
+    w.u8(u8::from(patchable) | u8::from(f.entry.fentry) << 1);
+    if patchable {
+        w.uint(f.entry.before as u64);
+        w.uint(f.entry.after as u64);
+    }
 }
 
 /// The bit of [`Function::strict_float`] in the byte of
@@ -1041,6 +1048,15 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.section = if inline & SECTION != 0 { Some(r.str()?) } else { None };
     f.code_align = if inline & CODE_ALIGN != 0 { read_u32(r)? } else { 0 };
     f.cpu = if inline & CPU != 0 { Some(r.str()?) } else { None };
+    let entry = r.u8()?;
+    if entry > 3 {
+        return Err(bad());
+    }
+    f.entry.fentry = entry & 2 != 0;
+    if entry & 1 != 0 {
+        let mut count = || u16::try_from(r.uint()?).map_err(|_| bad());
+        (f.entry.before, f.entry.after) = (count()?, count()?);
+    }
     read_funclets(r, &mut f)?;
     let n = r.count()?;
     f.insts.reserve(n);

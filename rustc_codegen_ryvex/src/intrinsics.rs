@@ -8,7 +8,8 @@ use rustc_middle::mir::{self, SourceInfo};
 use rustc_middle::ty::layout::{TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::{self, Instance};
 use rustc_span::Spanned;
-use ryvex_ir::{BinOp, CastOp, ICond, Type, Value};
+use ryvex_ir::asm::{Asm, AsmClass, AsmOperand, AsmPlace};
+use ryvex_ir::{BinOp, CastOp, ICond, Inst, Type, Value};
 
 use crate::abi::{Repr, repr};
 use crate::function::FnCx;
@@ -70,7 +71,23 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let v = self.caller_location_value(source_info);
                 result(self, v);
             }
-            "black_box" | "likely" | "unlikely" => self.store_to(ops[0], dest),
+            "likely" | "unlikely" => self.store_to(ops[0], dest),
+            // Nothing is known of what is read back: a statement of assembly
+            // that has the address may have changed it.
+            "black_box" => {
+                self.store_to(ops[0], dest);
+                let address = AsmOperand::In { value: dest.ptr, place: AsmPlace::Class(AsmClass::Int) };
+                let hidden = Asm {
+                    template: String::new(),
+                    intel: false,
+                    volatile: true,
+                    memory: true,
+                    anywhere: false,
+                    operands: vec![address],
+                    clobbers: vec![],
+                };
+                self.push(Inst::Asm(Box::new(hidden)), None);
+            }
             "cold_path" | "assume" | "forget" => {}
             "ub_checks" => {
                 let v = self.iconst(Type::I8, tcx.sess.ub_checks() as i64);

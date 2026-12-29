@@ -2747,6 +2747,15 @@ impl Asm {
         }
     }
 
+    /// The call of `__fentry__`, which keeps every register
+    /// ([`ryvex_ir::Entry::fentry`]).
+    pub fn fentry(&mut self) {
+        self.b(0xe8);
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind: RelocKind::Call32, symbol: "__fentry__".into(), addend: -4 });
+        self.d(0);
+    }
+
     /// The memory operand `[rip + c]` of an instruction whose field reg is
     /// `reg`, `c` a constant of the pool ([`Asm::pool`]); the displacement
     /// ends the instruction.

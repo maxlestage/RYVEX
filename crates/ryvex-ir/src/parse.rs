@@ -577,6 +577,16 @@ impl Parser {
         } else if self.eat_word("nosiblings") {
             f.siblings = Siblings::Never;
         }
+        if self.eat_word("patchable") {
+            let before = self.u32()?;
+            self.expect(',')?;
+            let after = self.u32()?;
+            let (Ok(before), Ok(after)) = (u16::try_from(before), u16::try_from(after)) else {
+                return self.err(format!("{before} and {after} instructions at the start of a function"));
+            };
+            (f.entry.before, f.entry.after) = (before, after);
+        }
+        f.entry.fentry = self.eat_word("fentry");
         if self.eat_word("align") {
             f.code_align = self.u32()?;
             if !f.code_align.is_power_of_two() {

@@ -547,6 +547,8 @@ pub struct FuncDef {
     /// `#pragma STDC FENV_ACCESS ON` is in force in some of its body: its
     /// floats are computed as written ([`ryvex_ir::Function::strict_float`]).
     pub strict_float: bool,
+    /// What its code starts with, for a tracer.
+    pub entry: ryvex_ir::Entry,
     /// Where it uses the variable arguments of its calls as a whole
     /// (`__builtin_va_arg_pack`, `__builtin_va_arg_pack_len`). It has no
     /// code of its own: each call of it is one of a copy for the types of

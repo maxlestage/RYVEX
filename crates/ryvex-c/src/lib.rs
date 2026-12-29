@@ -606,6 +606,11 @@ pub struct Options {
     /// `__cyg_profile_func_exit` last (`-finstrument-functions`), but for
     /// those with the attribute `no_instrument_function`.
     pub instrument: bool,
+    /// What the code of each function starts with, for a tracer
+    /// (`-fpatchable-function-entry=`, `-pg -mfentry`): where the attributes
+    /// `patchable_function_entry` and, for the call, `no_instrument_function`
+    /// do not say otherwise.
+    pub entry: ryvex_ir::Entry,
     /// Whether `wchar_t` is an `unsigned short` whatever the system
     /// (`-fshort-wchar`), as in the programs of EFI.
     pub short_wchar: bool,
@@ -687,6 +692,8 @@ pub struct Dialect {
     pub fill_locals: Option<u8>,
     /// [`Options::instrument`].
     pub instrument: bool,
+    /// [`Options::entry`].
+    pub entry: ryvex_ir::Entry,
     /// Whether the lengths of arrays are tested ([`Options::sanitize`]).
     pub vla_bound: bool,
     /// [`Options::short_wchar`].
@@ -738,6 +745,7 @@ impl Options {
             limited_range: self.limited_range,
             fill_locals: self.fill_locals,
             instrument: self.instrument,
+            entry: self.entry,
             vla_bound: self.sanitize.checks.has(sanitize::Checks::VLA_BOUND),
             short_wchar: self.short_wchar,
             regparm: self.regparm,
@@ -876,6 +884,7 @@ impl Default for Options {
             limited_range: false,
             fill_locals: None,
             instrument: false,
+            entry: ryvex_ir::Entry::default(),
             short_wchar: false,
             regparm: 0,
             char_signed: None,
@@ -1142,6 +1151,10 @@ impl Preprocessed {
             }
         }
         out.extend_from_slice(&d.conversions.key());
+        let ryvex_ir::Entry { before, after, fentry } = d.entry;
+        if d.entry != ryvex_ir::Entry::default() {
+            out.extend_from_slice(format!("entry {before} {after} {fentry}\0").as_bytes());
+        }
         for t in &self.tokens {
             let kind = match t.kind {
                 lex::Kind::Ident | lex::Kind::Name => b'i',

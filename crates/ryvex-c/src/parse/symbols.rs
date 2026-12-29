@@ -42,6 +42,9 @@ pub(super) struct SymbolAttrs {
     pub naked: bool,
     /// `no_instrument_function`.
     pub uninstrumented: bool,
+    /// `patchable_function_entry`: the instructions left before the first
+    /// and after it.
+    pub patchable: Option<(u16, u16)>,
     /// The tests it does without (`no_sanitize`).
     pub unsanitized: crate::sanitize::Checks,
     /// `noreturn`, and `_Noreturn`.
@@ -70,6 +73,7 @@ impl SymbolAttrs {
             retain: self.retain || more.retain,
             naked: self.naked || more.naked,
             uninstrumented: self.uninstrumented || more.uninstrumented,
+            patchable: more.patchable.or(self.patchable),
             unsanitized: self.unsanitized.with(more.unsanitized),
             noreturn: self.noreturn || more.noreturn,
             interrupt: more.interrupt.or(self.interrupt),
@@ -124,6 +128,8 @@ pub(super) struct Symbols {
     pub naked: HashSet<Rc<str>>,
     /// Those declared `no_instrument_function`.
     pub uninstrumented: HashSet<Rc<str>>,
+    /// Those declared `patchable_function_entry`.
+    pub patchable: HashMap<Rc<str>, (u16, u16)>,
     /// Those declared `interrupt`.
     pub interrupts: HashMap<Rc<str>, Interrupt>,
     /// The aliases, in the order of their declarations: the place of the
@@ -299,6 +305,9 @@ impl Parser {
         }
         if attrs.uninstrumented {
             self.symbols.uninstrumented.insert(sym.clone());
+        }
+        if let Some(said) = attrs.patchable {
+            self.symbols.patchable.insert(sym.clone(), said);
         }
         if let Some(said) = attrs.interrupt {
             self.symbols.interrupts.insert(sym.clone(), said);

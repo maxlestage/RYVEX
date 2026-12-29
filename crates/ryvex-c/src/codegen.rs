@@ -2915,6 +2915,7 @@ impl<'a> FnGen<'a> {
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
         self.func.strict_float = def.strict_float;
+        self.func.entry = def.entry;
         self.func.code_align = self.unit.code_aligns.get(def.origin()).copied().unwrap_or(0);
         self.apart |= sig.words_in_pieces() || fty.params.iter().any(bit_word);
         self.func.ret = sig.ir_ret;

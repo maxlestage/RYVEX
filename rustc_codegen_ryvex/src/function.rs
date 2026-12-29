@@ -7,6 +7,7 @@
 //! values ([`crate::operand::OpVal`]); the others stay in memory.
 
 use rustc_abi::{Align, Size};
+use rustc_attr_ir::InlineAttr;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{self, BasicBlock, Body, Local, StatementKind};
 use rustc_middle::ty::layout::TyAndLayout;
@@ -72,6 +73,12 @@ pub fn lower_instance<'tcx>(
     func.nonnull = sig.nonnull.clone();
     func.conv = sig.conv;
     func.linkage = linkage;
+    let attrs = tcx.codegen_instance_attrs(instance.def);
+    func.inline = match attrs.inline {
+        InlineAttr::Never => ryvex_ir::Inline::Never,
+        InlineAttr::Always | InlineAttr::Force { .. } => ryvex_ir::Inline::Always,
+        InlineAttr::None | InlineAttr::Hint => ryvex_ir::Inline::Auto,
+    };
     // The convention of C extends a small integer that a function returns,
     // and that of Rust does not: what a call of the latter gives is not what
     // the former returns.
