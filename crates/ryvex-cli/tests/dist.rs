@@ -11,7 +11,10 @@
 //! the cache is not sent. A worker keeps what it compiled, in memory and in
 //! a directory, and answers a second build from it; a damaged entry of the
 //! directory is compiled again; the directory keeps its budget and is
-//! destroyed with an ephemeral worker.
+//! destroyed with an ephemeral worker. Workers with a key serve the builds
+//! that have it, encrypted; a worker or a build without one stays on this
+//! machine. A build finds what another one gave to the workers.
+//! (`scripts/two_machines.py` builds between two network stacks.)
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -60,6 +63,7 @@ impl Worker {
             .env_remove("RYVEX_CACHE")
             .env_remove("RYVEX_CACHE_MAX")
             .env_remove("RYVEX_CACHE_USES")
+            .env_remove("RYVEX_WORKER_KEY")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -101,6 +105,18 @@ impl Worker {
         }
     }
 
+    /// Waits for the worker to say a line with `what`.
+    fn says(&self, what: &str) -> String {
+        let started = Instant::now();
+        loop {
+            if let Some(line) = self.said.lock().unwrap().iter().find(|l| l.contains(what)) {
+                return line.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{what}: {:?}", self.said.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Stops the worker as Ctrl-C does, and waits for it.
     fn stop(mut self) {
         let pid = self.child.id().to_string();
@@ -136,6 +152,7 @@ fn ryvex_jobs(dir: &Path, home: &Path, jobs: Option<usize>, args: &[&str]) -> St
         .env_remove("RYVEX_CACHE")
         .env_remove("RYVEX_CACHE_MAX")
         .env_remove("RYVEX_CACHE_USES")
+        .env_remove("RYVEX_WORKER_KEY")
         .env_remove("RYVEX_JOBS");
     if let Some(jobs) = jobs {
         command.env("RYVEX_JOBS", jobs.to_string());
@@ -178,6 +195,13 @@ fn execute(exe: &Path, arch: &str) -> Option<(Option<i32>, Vec<u8>)> {
     Some((out.status.code(), out.stdout))
 }
 
+/// Makes a key in `dir`: the name of its file.
+fn new_key(dir: &Path, name: &str) -> String {
+    let file = dir.join(name).to_str().unwrap().to_string();
+    ryvex(dir, dir, &["worker", "--new-key", &file]);
+    file
+}
+
 /// The number before `what` in the report of a distributed build.
 fn count(stderr: &str, what: &str) -> usize {
     let line = stderr.lines().find(|l| l.contains("ryvex distributed:")).unwrap_or_else(|| panic!("{stderr}"));
@@ -215,7 +239,9 @@ fn same_as_local(arch: &str) {
     let dir = TempDir::new(arch);
     let d = &dir.0;
     let home = d.join("home");
-    let workers = [Worker::start(), Worker::start()];
+    // With a key: encrypted (the other tests build in clear).
+    let key = new_key(d, "key");
+    let workers = [Worker::start_with(&["--key", &key]), Worker::start_with(&["--key", &key])];
     let list = format!("{},{}", workers[0].address, workers[1].address);
     for file in modules(d, arch) {
         for level in ["-O0", "-O1", "-O2"] {
@@ -237,11 +263,26 @@ fn same_as_local(arch: &str) {
             let err = ryvex(
                 d,
                 &home,
-                &["ir", "build", &file, level, "--target", arch, "-o", &remote, "--workers", &list, "--jobs", "2"],
+                &[
+                    "ir",
+                    "build",
+                    &file,
+                    level,
+                    "--target",
+                    arch,
+                    "-o",
+                    &remote,
+                    "--workers",
+                    &list,
+                    "--key",
+                    &key,
+                    "--jobs",
+                    "2",
+                ],
             );
             assert_eq!(count(&err, "compiled here"), 0, "{file} {level} {arch}: every function from a worker\n{err}");
             assert!(count(&err, "functions sent") > 0, "{err}");
-            assert_eq!(count(&err, "functions sent"), count(&err, "used"), "{err}");
+            assert_eq!(count(&err, "functions sent") + count(&err, "they held"), count(&err, "used"), "{err}");
             let (a, b) = (std::fs::read(d.join(&local)).unwrap(), std::fs::read(d.join(&remote)).unwrap());
             assert!(a == b, "{file} {level} {arch}: the distributed build differs from the local one");
             // The benchmark loops 50 million times: built, not run.
@@ -254,11 +295,8 @@ fn same_as_local(arch: &str) {
         }
     }
     // An object too.
-    let err = ryvex(
-        d,
-        &home,
-        &["ir", "build", "many.ry-ir", "--object", "--target", arch, "-o", "many-remote.o", "--workers", &list],
-    );
+    let object = ["ir", "build", "many.ry-ir", "--object", "--target", arch, "-o", "many-remote.o"];
+    let err = ryvex(d, &home, &[&object[..], &["--workers", &list, "--key", &key]].concat());
     assert_eq!(count(&err, "compiled here"), 0, "{err}");
     ryvex(d, &home, &["ir", "build", "many.ry-ir", "--object", "--target", arch, "-o", "many-local.o"]);
     assert!(std::fs::read(d.join("many-remote.o")).unwrap() == std::fs::read(d.join("many-local.o")).unwrap());
@@ -325,17 +363,38 @@ fn fake_worker(what: fn(TcpStream)) -> String {
     address
 }
 
-/// Reads the request, a whole frame.
-fn read_some(s: &mut TcpStream) {
+/// The kinds of the frames of a worker, as `crate::dist` numbers them.
+const REQUEST: u8 = 1;
+const ASK: u8 = 4;
+
+/// Reads a whole frame: its kind.
+fn read_some(s: &mut TcpStream) -> u8 {
     let mut header = [0u8; 16];
     if s.read_exact(&mut header).is_ok() {
         let len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         let _ = std::io::copy(&mut s.take(len as u64), &mut std::io::sink());
     }
+    header[10]
 }
 
-/// A real worker behind a door that closes halfway through its answer: a
-/// worker that dies in the middle of the build.
+/// Reads a frame. A question about what the worker holds is answered as a
+/// worker that holds nothing does (`false`: there is nothing more to do);
+/// `true` for a request, for the test to fail.
+fn read_request(s: &mut TcpStream) -> bool {
+    match read_some(s) {
+        ASK => {
+            let _ = s.write_all(b"RYVXDIST\x17\x00\x05\x00\x02\x00\x00\x00\x00\x00");
+            false
+        }
+        kind => {
+            assert_eq!(kind, REQUEST);
+            true
+        }
+    }
+}
+
+/// A real worker behind a door that closes halfway through the code of a
+/// request: a worker that dies in the middle of the build.
 fn dying_worker(real: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -352,7 +411,9 @@ fn dying_worker(real: String) -> String {
                 let mut answer = vec![];
                 let _ = upstream.read_to_end(&mut answer);
                 let mut client = client;
-                let _ = client.write_all(&answer[..answer.len() / 2]);
+                // Its answer to a question is whole.
+                let whole = answer.get(10) != Some(&2);
+                let _ = client.write_all(&answer[..if whole { answer.len() } else { answer.len() / 2 }]);
                 // Gone, without a word more.
                 let _ = client.shutdown(std::net::Shutdown::Both);
             });
@@ -373,22 +434,29 @@ fn failing_workers_leave_their_functions_to_the_build() {
         let w = Worker::start();
         w.address.clone()
     };
+    // These answer that they hold nothing, then fail on the request.
     let silent = fake_worker(|mut s| {
-        read_some(&mut s);
-        std::thread::sleep(Duration::from_secs(30));
+        if read_request(&mut s) {
+            std::thread::sleep(Duration::from_secs(30));
+        }
     });
-    let hangs_up = fake_worker(|mut s| read_some(&mut s));
+    let hangs_up = fake_worker(|mut s| {
+        read_request(&mut s);
+    });
     let garbage = fake_worker(|mut s| {
-        read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x15\x00\x02\x00\x64\x00\x00\x00not what was asked");
+        if read_request(&mut s) {
+            let _ = s.write_all(b"RYVXDIST\x17\x00\x02\x00\x64\x00\x00\x00not what was asked");
+        }
     });
     let huge = fake_worker(|mut s| {
-        read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x15\x00\x02\x00\xff\xff\xff\xff");
+        if read_request(&mut s) {
+            let _ = s.write_all(b"RYVXDIST\x17\x00\x02\x00\xff\xff\xff\xff");
+        }
     });
+    // This one fails at the question: it gets no function to compile.
     let other_version = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x16\x00\x02\x00\x00\x00\x00\x00");
+        let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\x00\x00\x00\x00");
     });
     let dying = dying_worker(good.address.clone());
     for arch in ["x86_64", "aarch64"] {
@@ -424,12 +492,13 @@ fn failing_workers_leave_their_functions_to_the_build() {
             assert_eq!(here + used, count(&err, "functions sent"), "{err}");
             assert!(used > 0 && here > 0, "{err}");
             for (who, why) in [
+                (&gone, "0 of 0 "),
                 (&gone, "cannot reach the worker"),
                 (&silent, "in time"),
                 (&hangs_up, "closed"),
                 (&garbage, "cut short"),
                 (&huge, "over the limit"),
-                (&other_version, "protocol version 22"),
+                (&other_version, "protocol version 24"),
                 (&dying, "cut short"),
             ] {
                 let line =
@@ -534,7 +603,8 @@ fn a_worker_keeps_what_it_compiled() {
     // The same functions again: answered from what the worker kept.
     let err = build("second", &first);
     assert_eq!(count(&err, "used"), sent, "{err}");
-    assert_eq!(first.answered(1), (sent, sent));
+    assert_eq!((count(&err, "functions sent"), count(&err, "they held")), (0, sent), "{err}");
+    first.says(&format!("held {sent} of the {sent} functions"));
     assert!(same("first") && same("second"));
     // Killed: what it kept in the directory outlives it (ttl=1h).
     drop(first);
@@ -557,7 +627,8 @@ fn a_worker_keeps_what_it_compiled() {
     let second = Worker::start_with(&options);
     let err = build("third", &second);
     assert_eq!(count(&err, "used"), sent, "{err}");
-    assert_eq!(second.answered(0), (sent, whole), "the damaged entries are compiled again");
+    assert_eq!(count(&err, "they held"), whole, "{err}");
+    assert_eq!(second.answered(0), (sent - whole, 0), "the damaged entries are compiled again");
     assert!(same("third"));
     wait_for_entries(&kept, sent);
     if let Some(ran) = execute(&d.join("third"), "x86_64") {
@@ -568,8 +639,8 @@ fn a_worker_keeps_what_it_compiled() {
     second.stop();
     assert_eq!(kept_files(&kept).len(), sent);
     let third = Worker::start_with(&options);
-    build("fourth", &third);
-    assert_eq!(third.answered(0), (sent, sent));
+    let err = build("fourth", &third);
+    assert_eq!((count(&err, "functions sent"), count(&err, "they held")), (0, sent), "{err}");
     assert!(same("fourth"));
     third.stop();
     // A smaller budget: the directory holds no more once swept. The sweep
@@ -623,10 +694,170 @@ fn an_ephemeral_worker_cache_goes_with_its_worker() {
     wait_for_entries(&kept, sent);
     drop(killed);
     let next = Worker::start_with(&["--cache", kept_arg]);
-    build("third", &next);
+    let err = build("third", &next);
+    assert_eq!(count(&err, "they held"), 0, "{err}");
     assert_eq!(next.answered(0), (sent, 0));
     next.stop();
     assert!(!kept.exists());
     let first = std::fs::read(d.join("first")).unwrap();
     assert!(first == std::fs::read(d.join("second")).unwrap() && first == std::fs::read(d.join("third")).unwrap());
+}
+
+/// `ryvex ARGS`, which must refuse: its stderr.
+fn refused(args: &[&str], key_variable: Option<&str>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+    command.args(args).env_remove("RYVEX_WORKER_KEY").stdin(Stdio::null()).stdout(Stdio::null());
+    if let Some(key) = key_variable {
+        command.env("RYVEX_WORKER_KEY", key);
+    }
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("ryvex {args:?} does not refuse");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "ryvex {args:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_worker_without_a_key_stays_on_this_machine() {
+    let dir = TempDir::new("no-key");
+    let d = &dir.0;
+    for address in ["0.0.0.0:0", "[::]:0"] {
+        let err = refused(&["worker", "--listen", address], None);
+        assert!(err.contains("there is no key") && err.contains("--new-key"), "{err}");
+    }
+    let key = new_key(d, "key");
+    // The key has no way around it: a file that is not there or that others
+    // read, a variable that names nothing, a key and --trusted-network.
+    let missing = d.join("missing").to_str().unwrap().to_string();
+    let listen = ["worker", "--listen", "127.0.0.1:0"];
+    assert!(refused(&[&listen[..], &["--key", &missing]].concat(), None).contains("missing"));
+    assert!(refused(&listen, Some(&missing)).contains("missing"));
+    assert!(refused(&listen, Some("")).contains("names no file"));
+    let err = refused(&[&listen[..], &["--key", &key, "--trusted-network"]].concat(), None);
+    assert!(err.contains("one or the other"), "{err}");
+    assert!(refused(&["worker", "--new-key", &key], None).contains("exists"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        let open = new_key(d, "open");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(refused(&[&listen[..], &["--key", &open]].concat(), None).contains("chmod 600"));
+    }
+    // A build with a key that cannot be read does not build in clear.
+    modules(d, "x86_64");
+    let module = d.join("one.ry-ir").to_str().unwrap().to_string();
+    let out = d.join("out").to_str().unwrap().to_string();
+    let build = ["ir", "build", &module, "-o", &out, "--workers", "127.0.0.1:1"];
+    assert!(refused(&build, Some(&missing)).contains("missing"));
+    assert!(refused(&[&build[..5], &["--key", &key]].concat(), None).contains("with --workers"));
+    assert!(!Path::new(&out).exists());
+    // On every address with a key, or when the network is said to be
+    // trusted.
+    let with_key = Worker::start_with(&["--listen", "0.0.0.0:0", "--key", &key]);
+    assert!(with_key.address.starts_with("0.0.0.0:"));
+    with_key.says("encrypted");
+    let trusted = Worker::start_with(&["--listen", "0.0.0.0:0", "--trusted-network"]);
+    trusted.says("in clear, for whoever reaches it");
+}
+
+/// A build and a worker of which one has no key, or another one: nothing
+/// goes in clear, and the build compiles everything itself.
+#[test]
+fn a_build_and_a_worker_without_the_same_key_refuse_each_other() {
+    let dir = TempDir::new("keys");
+    let d = &dir.0;
+    let home = d.join("home");
+    modules(d, "x86_64");
+    let (key, other) = (new_key(d, "key"), new_key(d, "other"));
+    ryvex(d, &home, &["ir", "build", "more.ry-ir", "-O2", "-o", "local"]);
+    let (secure, clear) = (Worker::start_with(&["--key", &key]), Worker::start());
+    let build = |worker: &Worker, keys: &[&str]| {
+        let args = ["ir", "build", "more.ry-ir", "-O2", "-o", "remote", "--workers", &worker.address];
+        let err = ryvex(d, &home, &[&args[..], keys].concat());
+        assert!(std::fs::read(d.join("remote")).unwrap() == std::fs::read(d.join("local")).unwrap(), "{err}");
+        err
+    };
+    let err = build(&secure, &["--key", &key]);
+    let sent = count(&err, "functions sent");
+    assert!(sent > 0 && count(&err, "used") == sent, "{err}");
+    for (worker, keys, why) in [
+        (&secure, &["--key", &other][..], "its key is not the one here"),
+        (&secure, &[], "this worker has a key"),
+        (&clear, &["--key", &key], "this worker has no key"),
+    ] {
+        let err = build(worker, keys);
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!((count(&err, "used"), count(&err, "compiled here")), (0, sent), "{err}");
+        worker.says(why);
+    }
+    assert!(!clear.said.lock().unwrap().iter().any(|l| l.contains(" functions for ")), "a request in clear");
+}
+
+/// What a build compiles itself is found by another one, which has nothing
+/// but the workers in common with it.
+#[test]
+fn a_second_machine_finds_what_the_first_compiled() {
+    let dir = TempDir::new("shared");
+    let d = &dir.0;
+    modules(d, "x86_64");
+    let key = new_key(d, "key");
+    ryvex(d, &d.join("home"), &["ir", "build", "many.ry-ir", "-O2", "-o", "local"]);
+    let build = |home: &str, worker: &Worker, extra: &[&str]| {
+        let args = ["ir", "build", "many.ry-ir", "-O2", "-o", home, "--workers", &worker.address, "--key", &key];
+        let err = ryvex(d, &d.join(format!("home-{home}")), &[&args[..], extra].concat());
+        assert!(std::fs::read(d.join(home)).unwrap() == std::fs::read(d.join("local")).unwrap(), "{err}");
+        err
+    };
+    let kept = d.join("kept");
+    let options = ["--key", &key, "--cache", kept.to_str().unwrap(), "--cache-life", "ttl=1h"];
+    let worker = Worker::start_with(&options);
+    // The first compiles half of it in its own threads.
+    let err = build("first", &worker, &["--jobs", "3"]);
+    let (sent, used) = (count(&err, "functions sent"), count(&err, "used"));
+    let (_, from_worker) = (count(&err, "they held"), worker.answered(0).0);
+    let given = sent - from_worker;
+    assert!(sent == used && from_worker > 0 && given > 0, "{err}");
+    assert!(err.contains(&format!(", {given} given to it")), "{err}");
+    worker.says(&format!("keeps {given} of the {given} functions"));
+    wait_for_entries(&kept, sent);
+    // The second finds all of it, also from another worker on the same
+    // directory.
+    let err = build("second", &worker, &[]);
+    assert_eq!((count(&err, "functions sent"), count(&err, "they held")), (0, sent), "{err}");
+    worker.stop();
+    let worker = Worker::start_with(&options);
+    let err = build("third", &worker, &["--jobs", "1"]);
+    assert_eq!((count(&err, "functions sent"), count(&err, "they held")), (0, sent), "{err}");
+    // A worker that keeps its own code only is given nothing.
+    let own = Worker::start_with(&["--key", &key, "--own-code-only"]);
+    let err = build("fourth", &own, &["--jobs", "3"]);
+    assert!(!err.contains("given to it"), "{err}");
+    let compiled = own.answered(0).0;
+    let err = build("fifth", &own, &[]);
+    assert_eq!((count(&err, "functions sent"), count(&err, "they held")), (sent - compiled, compiled), "{err}");
+}
+
+/// `scripts/two_machines.py`: a worker and two builds in network stacks of
+/// their own, joined by virtual cards, where Linux lets this test make them
+/// (as root).
+#[test]
+fn builds_between_separate_network_stacks() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/two_machines.py");
+    let out = match Command::new("python3").arg(script).arg(env!("CARGO_BIN_EXE_ryvex")).output() {
+        Ok(out) => out,
+        Err(e) => return eprintln!("no python3 ({e}): not tried"),
+    };
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(77) => eprintln!("{said}"),
+        code => assert_eq!(code, Some(0), "{said}"),
+    }
 }

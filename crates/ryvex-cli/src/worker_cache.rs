@@ -8,6 +8,13 @@
 //! fingerprint of the request (the version and the executable of RYVEX, the
 //! target, the level): a worker finds again only what it would compile.
 //!
+//! Builds on several machines share it: a build asks its workers which of
+//! its functions they hold before it sends any, and gives them what it
+//! compiled itself. What is given comes from someone who has the key of the
+//! worker, who is believed: the code is checked to be that of a function of
+//! the name it is under, not to be the right one (`--own-code-only` keeps
+//! nothing that is given). It never replaces what the worker holds.
+//!
 //! In memory, within a budget (`--cache-memory`, 256 MiB by default), the
 //! least recently used going first. In a directory with `--cache DIR`,
 //! under the rules of the caches of RYVEX: the content-addressed store of

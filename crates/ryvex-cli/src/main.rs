@@ -8,9 +8,11 @@
 mod abi;
 mod cc;
 mod cdebug;
+mod channel;
 mod compiler;
 mod counters;
 mod crosslink;
+mod crypto;
 mod cxx;
 mod dist;
 mod driver;
@@ -88,7 +90,8 @@ RYVEX's own toolchain:
   ir lsp              a language server for .ry-ir files
   worker --listen ADDR
                       compile functions for the distributed builds of other machines
-                      (ryvex ir build FILE --workers ADDR,...; ryvex worker --help)
+                      (ryvex ir build FILE --workers ADDR,...; ryvex worker --help); on
+                      another address than 127.0.0.1 with a key both have (--key FILE)
   link-opt IN -o OUT  optimize again an executable RYVEX linked with --emit-relocs: dead
                       functions and data out, identical functions folded, the order of the
                       call graph or of a profile (ryvex link-opt --help)

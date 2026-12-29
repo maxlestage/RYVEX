@@ -100,7 +100,7 @@ fn parse(file: &str, args: Vec<String>, origin: Origin) -> Result<Options, Strin
             "-pie" => o.output = Output::Pie,
             "-no-pie" => o.output = Output::Executable,
             "--link-opt" | "--gc-sections" | "--icf" | "--order" | "--order-file" | "--emit-relocs" | "--explain"
-            | "--workers" | "--worker-timeout" | "--jobs" | "--cache" | "--passes" => {
+            | "--workers" | "--worker-timeout" | "--key" | "--trusted-network" | "--jobs" | "--cache" | "--passes" => {
                 return Err(format!(
                     "{a} is an option of RYVEX, which LLVM does not have: llvm is chosen ({origin}); without {a}, or \
                      with --compiler ryvex"

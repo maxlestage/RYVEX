@@ -272,6 +272,10 @@ Options of build:
                    compile the machine code of the functions on workers (ryvex worker
                    --listen ADDR), the module optimized here; the output is the same,
                    byte for byte; what a worker does not return is compiled here
+  --key FILE       the key the workers on other machines have too (ryvex worker
+                   --new-key FILE makes one; else RYVEX_WORKER_KEY names its file): what
+                   is said is encrypted, and never in clear. Without a key, workers on
+                   this machine only, unless --trusted-network
   --jobs N         N threads read, verify and optimize the functions here (default:
                    RYVEX_JOBS, or the cores; the output is the same whatever N is);
                    and N workers in threads of this build compile them

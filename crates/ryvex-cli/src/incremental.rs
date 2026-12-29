@@ -43,6 +43,7 @@ impl Cache for DistCache {
     fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]) {
         if stage == Stage::Code {
             self.client.report.borrow_mut().here += 1;
+            self.client.compiled_here(name, key, value);
         }
         if let Some(store) = &self.store {
             store.put(stage, name, key, value);
@@ -122,7 +123,8 @@ pub fn per_function(target: ryvex_codegen::Target) -> bool {
 }
 
 /// Compiles the functions on workers ([`crate::dist`]): what the cache does
-/// not hold is sent to them before the backend compiles it.
+/// not hold is asked from them, or sent to them, before the backend compiles
+/// it, and what is compiled here is given to them at the end.
 pub fn distribute(
     incremental: &mut Incremental,
     options: crate::dist::Options,
@@ -133,5 +135,8 @@ pub fn distribute(
     let dist =
         Rc::new(DistCache { store: incremental.store_cache(), client, remote: RefCell::new(Default::default()) });
     let report = dist.clone();
-    incremental.layer(dist, move || report.client.print_report());
+    incremental.layer(dist, move || {
+        report.client.give_back();
+        report.client.print_report()
+    });
 }
