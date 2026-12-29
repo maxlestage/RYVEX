@@ -141,7 +141,10 @@ typedef enum ryvex_binop {
     RYVEX_BINOP_FADD = 13,
     RYVEX_BINOP_FSUB = 14,
     RYVEX_BINOP_FMUL = 15,
-    RYVEX_BINOP_FDIV = 16
+    RYVEX_BINOP_FDIV = 16,
+    /* The high half of the product of two i64, without or with a sign. */
+    RYVEX_BINOP_UMULH = 17,
+    RYVEX_BINOP_SMULH = 18
 } ryvex_binop_t;
 
 /* Operations on one value, giving its type. FSQRT is the square root of a

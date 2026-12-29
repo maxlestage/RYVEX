@@ -197,6 +197,8 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
             hints: false,
         },
     );
+    // The high half of a product of two `i64`, which has no instruction.
+    let f = &*ryvex_codegen::products::expand(f, &|_| false);
     // The operations on bits, which the processor has no instruction for.
     let f = &*ryvex_codegen::bits::expand(f, false, &|_, _| false);
     // The roundings of floats the processor has no instruction for (none).

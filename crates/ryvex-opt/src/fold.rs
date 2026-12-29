@@ -948,6 +948,43 @@ fn icmp_extended(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
     Some(Simple::Inst(Inst::Icmp(unsigned, x, k)))
 }
 
+/// The high half of the product of two numbers with a sign, as the product
+/// of two integers of 128 bits computes it from the unsigned one of their
+/// low halves: `umulh x, y + x * (y >> 63) + (x >> 63) * y`, whose terms
+/// are in any order. The two numbers.
+fn signed_high(f: &Function, a: Value, b: Value) -> Option<(Value, Value)> {
+    if f.ty(a) != Some(Type::I64) {
+        return None;
+    }
+    let bin = |v: Value| if let Inst::Bin(op, x, y, _) = *f.inst(v) { Some((op, x, y)) } else { None };
+    // `x * (y >> 63)`.
+    let term = |v: Value| {
+        let (BinOp::Mul, p, q) = bin(v)? else { return None };
+        let sign = |s: Value| match bin(s)? {
+            (BinOp::AShr, y, k) if int_const(f, k) == Some(63) => Some(y),
+            _ => None,
+        };
+        sign(q).map(|y| (p, y)).or_else(|| sign(p).map(|y| (q, y)))
+    };
+    let two = |t: Value, u: Value| {
+        let ((x, y), (z, w)) = (term(t)?, term(u)?);
+        ((x, y) == (w, z)).then_some((x, y))
+    };
+    let of = |h: Value, (x, y): (Value, Value)| {
+        matches!(bin(h), Some((BinOp::UMulH, p, q)) if (p, q) == (x, y) || (p, q) == (y, x)).then_some((x, y))
+    };
+    for (sum, last) in [(a, b), (b, a)] {
+        let Some((BinOp::Add, p, q)) = bin(sum) else { continue };
+        let found = [(p, q, last), (q, p, last), (last, p, q)]
+            .into_iter()
+            .find_map(|(h, t, u)| matches!(bin(h), Some((BinOp::UMulH, ..))).then(|| of(h, two(t, u)?)).flatten());
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 fn simplify_int_bin(
     f: &mut Function,
     op: BinOp,
@@ -1019,6 +1056,19 @@ fn simplify_int_bin(
             (Mul | And, 0) => return Some(Simple::Const(0)),
             (Mul | SDiv | UDiv, 1) => return Some(Simple::Value(a)),
             (SRem | URem, 1) => return Some(Simple::Const(0)),
+            (UMulH, 0 | 1) | (SMulH, 0) => return Some(Simple::Const(0)),
+            // The bits that `x * 2^k` moves above the 64, or their sign.
+            (UMulH, c) if let Some(k) = is_pow2(c) => {
+                let k = pool.int(f, ty, u64::from(ty.bits()) - k);
+                return Some(Simple::Inst(Inst::Bin(LShr, a, k, Wrap::NONE)));
+            }
+            (SMulH, c)
+                if c != smin
+                    && let Some(k) = is_pow2(c) =>
+            {
+                let k = pool.int(f, ty, (u64::from(ty.bits()) - k).min(u64::from(ty.bits()) - 1));
+                return Some(Simple::Inst(Inst::Bin(AShr, a, k, Wrap::NONE)));
+            }
             (And, m) if m == mask => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & m == 0 => return Some(Simple::Const(0)),
@@ -1101,6 +1151,11 @@ fn simplify_int_bin(
         })
     {
         return Some(Simple::Value(x));
+    }
+    if op == Add
+        && let Some((x, y)) = signed_high(f, a, b)
+    {
+        return Some(Simple::Inst(Inst::Bin(SMulH, x, y, Wrap::NONE)));
     }
     // `-1 - x` is `~x`.
     if op == Sub && ty != Type::Ptr && ca == Some(mask) {

@@ -207,6 +207,7 @@ impl Gen<'_, '_> {
         use BinOp::*;
         let ty = self.int_type();
         let op = self.rng.pick(&[Add, Sub, Mul, And, Or, Xor, Shl, LShr, AShr, SDiv, UDiv, SRem, URem, Add, Mul]);
+        let op = if ty == Type::I64 && self.rng.below(8) == 0 { self.rng.pick(&[UMulH, SMulH]) } else { op };
         let a = self.value(ty);
         let b = if matches!(op, SDiv | UDiv | SRem | URem) {
             if self.rng.chance(30) {

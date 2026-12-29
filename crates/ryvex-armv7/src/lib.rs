@@ -299,6 +299,8 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             unaligned::Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4, hints: true },
         )
     };
+    // The high half of a product of two `i64`, which has no instruction.
+    let f = &*ryvex_codegen::products::expand(f, &|_| false);
     // `clz` from ARMv5T on, `rev` from ARMv6, `rbit` (for `ctz`) from
     // ARMv7: elsewhere shifts and masks.
     let level = profile.level;

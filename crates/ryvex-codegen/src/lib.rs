@@ -64,6 +64,7 @@ pub mod pairs;
 pub mod pe;
 pub mod pic;
 pub mod prepare;
+pub mod products;
 pub mod quad;
 pub mod realign;
 pub mod red_zone;

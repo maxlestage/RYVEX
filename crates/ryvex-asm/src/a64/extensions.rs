@@ -300,7 +300,7 @@ fn vectors(name: &str, ops: &[Op]) -> Result<Option<u32>> {
                 return Err("an offset that does not fit the instruction".into());
             }
             let n = n as u32 & 0x1ff;
-            code | u32::from(name == "str") * 0x6000_0000 | (n >> 3) << 16 | (n & 7) << 10 | b.n << 5 | t
+            code | (u32::from(name == "str") * 0x6000_0000) | (n >> 3) << 16 | (n & 7) << 10 | b.n << 5 | t
         }
         // A row of the array of SME: `ldr za[w12, #0], [x0]`.
         ("ldr" | "str", [t, Op::Mem(b, index, Mode::Offset)]) if let Some((v, row)) = row_of_za(t)? => {

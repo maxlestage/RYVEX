@@ -492,6 +492,7 @@ impl Checker<'_> {
                 want(ta == tb && ta == t, "operands and result of different types")?;
                 want(!t.is_vector(), "an operation of scalars on vectors")?;
                 want(op.is_float() == t.is_float(), "integer operation on floats, or the reverse")?;
+                want(!op.is_high() || t == Type::I64, &format!("{op} is of two i64"))?;
                 want(
                     wrap.is_none()
                         || (Wrap::allowed(*op) && t.is_int() && t != Type::Ptr)
@@ -532,6 +533,7 @@ impl Checker<'_> {
                 let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
                 want(ta == t && (if shift { tb == Type::I32 } else { tb == t }), "bad operands of a vector operation")?;
                 let ok = match op {
+                    BinOp::UMulH | BinOp::SMulH => false,
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => !lane.is_float(),
                     BinOp::Shl | BinOp::LShr | BinOp::AShr => !lane.is_float(),
                     BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => lane.is_float(),

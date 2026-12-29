@@ -20,7 +20,7 @@ pub(crate) const TYPES: [Option<Type>; 8] = [
 ];
 
 /// `ryvex_binop_t`.
-pub(crate) const BINOPS: [BinOp; 17] = [
+pub(crate) const BINOPS: [BinOp; 19] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
@@ -38,6 +38,8 @@ pub(crate) const BINOPS: [BinOp; 17] = [
     BinOp::FSub,
     BinOp::FMul,
     BinOp::FDiv,
+    BinOp::UMulH,
+    BinOp::SMulH,
 ];
 
 /// `ryvex_unop_t`.

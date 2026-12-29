@@ -400,6 +400,11 @@ impl Gen<'_, '_> {
         use BinOp::*;
         let ty = self.int_ty();
         let op = self.rng.pick(&[Add, Sub, Mul, And, Or, Xor, Shl, LShr, AShr, SDiv, UDiv, SRem, URem, Add, Mul, Sub]);
+        // The high half of a product, of two `i64` only.
+        let op = match self.rng.below(8) {
+            0 if ty == Type::I64 => self.rng.pick(&[UMulH, SMulH]),
+            _ => op,
+        };
         let a = self.value(ty);
         let b = match op {
             Shl | LShr | AShr => self.shift_amount(ty),

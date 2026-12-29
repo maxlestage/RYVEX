@@ -737,6 +737,10 @@ impl Lower<'_> {
                     }
                 }
             }
+            BinOp::UMulH | BinOp::SMulH => {
+                let rb = self.reg(b);
+                self.alu(if op == BinOp::SMulH { AluOp::Dmulh } else { AluOp::Dmulhu }, d, ra, rb)
+            }
             BinOp::Mul => {
                 let rb = self.reg(b);
                 self.alu(if word { AluOp::Mul } else { AluOp::Dmul }, d, ra, rb);

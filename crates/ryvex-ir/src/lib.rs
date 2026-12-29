@@ -631,13 +631,16 @@ impl fmt::Display for Block {
 }
 
 named_enum! {
-    /// Operations on two values of the same type, giving that type.
+    /// Operations on two values of the same type, giving that type. `umulh`
+    /// and `smulh` are of two `i64`: the high half of their product of 128
+    /// bits, without or with a sign.
     BinOp {
         Add = "add", Sub = "sub", Mul = "mul",
         SDiv = "sdiv", UDiv = "udiv", SRem = "srem", URem = "urem",
         And = "and", Or = "or", Xor = "xor",
         Shl = "shl", LShr = "lshr", AShr = "ashr",
         FAdd = "fadd", FSub = "fsub", FMul = "fmul", FDiv = "fdiv",
+        UMulH = "umulh", SMulH = "smulh",
     }
 }
 
@@ -972,8 +975,14 @@ impl BinOp {
         matches!(self, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
     }
 
+    /// The high half of a product.
+    pub fn is_high(self) -> bool {
+        matches!(self, BinOp::UMulH | BinOp::SMulH)
+    }
+
     pub fn is_commutative(self) -> bool {
-        matches!(self, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::FAdd | BinOp::FMul)
+        use BinOp::*;
+        matches!(self, Add | Mul | And | Or | Xor | FAdd | FMul | UMulH | SMulH)
     }
 
     /// Computes an integer operation of type `ty` on two canonical values (the
@@ -985,6 +994,8 @@ impl BinOp {
             BinOp::Add => a.wrapping_add(b),
             BinOp::Sub => a.wrapping_sub(b),
             BinOp::Mul => a.wrapping_mul(b),
+            BinOp::UMulH => ((u128::from(a) * u128::from(b)) >> ty.bits()) as u64,
+            BinOp::SMulH => ((i128::from(sa) * i128::from(sb)) >> ty.bits()) as u64,
             BinOp::UDiv => a.checked_div(b)?,
             BinOp::URem => a.checked_rem(b)?,
             BinOp::SDiv | BinOp::SRem => {

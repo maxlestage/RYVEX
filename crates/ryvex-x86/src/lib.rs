@@ -298,6 +298,8 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The roundings of floats the processor has no instruction for: all
     // in SSE2, `fround` with SSE4.1 (`roundsd` has no mode for it).
     let f = &*ryvex_codegen::rounding::expand(f, &lower::native_rounding);
+    // The high half of a product of two `i64`, which has no instruction.
+    let f = &*ryvex_codegen::products::expand(f, &|_| false);
     // The operations on the bits of an `i64`, from those of its halves.
     let f = &*ryvex_codegen::bits::expand(f, true, &|_, t| t == ryvex_ir::Type::I32);
     // The fused multiplication-additions: `vfmadd231sd` with FMA, else a

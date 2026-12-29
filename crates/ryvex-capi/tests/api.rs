@@ -34,6 +34,8 @@ fn kitchen_expected(x: i64, y: f64) -> i64 {
         x << 3,
         (u >> 3) as i64,
         x >> 3,
+        ((u128::from(u) * u128::from(u)) >> 64) as i64,
+        ((i128::from(x) * i128::from(x)) >> 64) as i64,
         x.wrapping_neg(),
         !x,
         (-y < 0.0) as i64,
@@ -99,6 +101,8 @@ fn kitchen(m: &Module) {
     for op in RYVEX_BINOP_ADD..=RYVEX_BINOP_ASHR {
         acc(b.bin(op, l, three));
     }
+    acc(b.bin(RYVEX_BINOP_UMULH, l, l));
+    acc(b.bin(RYVEX_BINOP_SMULH, l, x));
     acc(b.unary(RYVEX_UNOP_NEG, x));
     acc(b.unary(RYVEX_UNOP_NOT, x));
     let ny = b.unary(RYVEX_UNOP_FNEG, y);

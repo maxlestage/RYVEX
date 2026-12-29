@@ -751,6 +751,35 @@ fn fold_compares_the_places_of_an_object() {
     }
 }
 
+/// The high half of a product by a power of two is a shift, and the one the
+/// product of two extended integers of 128 bits computes is `smulh`.
+#[test]
+fn fold_makes_the_high_halves_of_products() {
+    let args = [0u64, 1, 2, 3, 0xffff_ffff, 1 << 32, i64::MAX as u64, 1 << 63, u64::MAX, 0x9e37_79b9_7f4a_7c15];
+    for op in ["umulh", "smulh"] {
+        for k in [0u64, 1, 2, 3, 1 << 32, 1 << 62, 1 << 63, u64::MAX] {
+            let text = format!(
+                "export fn @f(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst {}\n  \
+                 v2:i64 = {op} v1, v0\n  ret v2\n}}",
+                k as i64
+            );
+            let t = folded_as_before(&text, &args);
+            let shifts = k.is_power_of_two() && !(op == "smulh" && k == 1 << 63) || k == 0;
+            assert_eq!(!t.contains(op), shifts, "{op} {k:#x}: {t}");
+        }
+    }
+    for (first, second, third) in [("v5", "v6", "v7"), ("v7", "v5", "v6"), ("v6", "v7", "v5")] {
+        let text = format!(
+            "export fn @f(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 1099511628211\n  \
+             v10:i64 = xor v0, v1\n  v2:i64 = iconst 63\n  v3:i64 = ashr v0, v2\n  v4:i64 = ashr v10, v2\n  \
+             v5:i64 = umulh v0, v10\n  v6:i64 = mul v3, v10\n  v7:i64 = mul v0, v4\n  \
+             v8:i64 = add {first}, {second}\n  v9:i64 = add {third}, v8\n  ret v9\n}}"
+        );
+        let t = folded_as_before(&text, &args);
+        assert!(t.contains("smulh"), "{t}");
+    }
+}
+
 #[test]
 fn fold_knows_a_choice_that_is_never_zero() {
     // Between two constants, by a selection and by a phi: compared with 0,

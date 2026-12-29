@@ -6226,7 +6226,7 @@ impl<'a> FnGen<'a> {
             return Ok(ovf);
         }
         let fits = |t: &Type| (t.is_signed() == rs || vt(t).bits() < rt.bits()) && vt(t).bits() <= rt.bits();
-        if rt != T::I64 || !fits(at) || !fits(bt) {
+        if op == ast::BinOp::Mul || rt != T::I64 || !fits(at) || !fits(bt) {
             let a = self.resize(a, T::I64, at.is_signed());
             let b = self.resize(b, T::I64, bt.is_signed());
             let (w, ovf) = self.overflow_mixed(op, (a, at.is_signed()), (b, bt.is_signed()), rt, rs);
@@ -6248,29 +6248,7 @@ impl<'a> FnGen<'a> {
                 let both = self.bin(IrBin::And, x, y);
                 self.icmp(ICond::Slt, both, zero)
             }
-            _ => {
-                // r / a != b, with a divisor that cannot trap.
-                let one = self.iconst(T::I64, 1);
-                let m1 = self.iconst(T::I64, -1);
-                let a0 = self.icmp(ICond::Eq, a, zero);
-                let am1 = self.icmp(ICond::Eq, a, m1);
-                let bad = self.bin(IrBin::Or, a0, if rs { am1 } else { a0 });
-                let d = self.select(bad, one, a);
-                let q = self.bin(if rs { IrBin::SDiv } else { IrBin::UDiv }, r, d);
-                let ne = self.icmp(ICond::Ne, q, b);
-                let zero8 = self.iconst(T::I8, 0);
-                let ok_div = self.icmp(ICond::Eq, bad, zero8);
-                let div_ovf = self.bin(IrBin::And, ne, ok_div);
-                if rs {
-                    // a == -1: overflows when b is the minimum.
-                    let min = self.iconst(T::I64, i64::MIN);
-                    let bmin = self.icmp(ICond::Eq, b, min);
-                    let m = self.bin(IrBin::And, am1, bmin);
-                    self.bin(IrBin::Or, div_ovf, m)
-                } else {
-                    div_ovf
-                }
-            }
+            _ => unreachable!("computed in two halves"),
         })
     }
 
@@ -6287,51 +6265,33 @@ impl<'a> FnGen<'a> {
     ) -> (Value, Value) {
         let zero = self.iconst(T::I64, 0);
         let top = self.iconst(T::I64, 63);
-        if op == ast::BinOp::Mul {
-            // The product of the magnitudes, and its sign.
-            let zero8 = self.iconst(T::I8, 0);
-            let mut magnitude = |x: Value, signed: bool| {
-                if !signed {
-                    return (x, zero8);
+        // The exact result in two halves.
+        let (low, high) = if op == ast::BinOp::Mul {
+            let low = self.bin(IrBin::Mul, a, b);
+            let high = self.bin(if a_signed && b_signed { IrBin::SMulH } else { IrBin::UMulH }, a, b);
+            // One signed: less the other where it is negative.
+            let high = match (a_signed, b_signed) {
+                (true, false) | (false, true) => {
+                    let (x, y) = if a_signed { (a, b) } else { (b, a) };
+                    let sign = self.bin(IrBin::AShr, x, top);
+                    let less = self.bin(IrBin::And, sign, y);
+                    self.bin(IrBin::Sub, high, less)
                 }
-                let below = self.icmp(ICond::Slt, x, zero);
-                let minus = self.bin(IrBin::Sub, zero, x);
-                (self.select(below, minus, x), below)
+                _ => high,
             };
-            let (ma, na) = magnitude(a, a_signed);
-            let (mb, nb) = magnitude(b, b_signed);
-            let m = self.bin(IrBin::Mul, ma, mb);
-            let r = self.bin(IrBin::Mul, a, b);
-            let w = self.resize(r, rt, false);
-            // It takes more than 64 bits: `m / ma != mb`.
-            let none = self.icmp(ICond::Eq, ma, zero);
-            let one = self.iconst(T::I64, 1);
-            let d = self.select(none, one, ma);
-            let q = self.bin(IrBin::UDiv, m, d);
-            let differs = self.icmp(ICond::Ne, q, mb);
-            let some = self.icmp(ICond::Ne, ma, zero);
-            let wide = self.bin(IrBin::And, differs, some);
-            // The largest magnitude the result holds, of each sign.
-            let bits = rt.bits() - u32::from(rs);
-            let most = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
-            let most_below = self.iconst(T::I64, if rs { (most as i64).wrapping_add(1) } else { 0 });
-            let most = self.iconst(T::I64, most as i64);
-            let minus = self.bin(IrBin::Xor, na, nb);
-            let limit = self.select(minus, most_below, most);
-            let beyond = self.icmp(ICond::Ugt, m, limit);
-            return (w, self.bin(IrBin::Or, wide, beyond));
-        }
-        // The exact sum or difference in two halves: the upper ones extend
-        // the operands.
-        let mut upper = |x: Value, signed: bool| if signed { self.bin(IrBin::AShr, x, top) } else { zero };
-        let (ha, hb) = (upper(a, a_signed), upper(b, b_signed));
-        let irop = if op == ast::BinOp::Add { IrBin::Add } else { IrBin::Sub };
-        let low = self.bin(irop, a, b);
-        let carry = if op == ast::BinOp::Add { (low, a) } else { (a, b) };
-        let carry = self.icmp(ICond::Ult, carry.0, carry.1);
-        let carry = self.resize(carry, T::I64, false);
-        let high = self.bin(irop, ha, hb);
-        let high = self.bin(irop, high, carry);
+            (low, high)
+        } else {
+            // The upper halves extend the operands.
+            let mut upper = |x: Value, signed: bool| if signed { self.bin(IrBin::AShr, x, top) } else { zero };
+            let (ha, hb) = (upper(a, a_signed), upper(b, b_signed));
+            let irop = if op == ast::BinOp::Add { IrBin::Add } else { IrBin::Sub };
+            let low = self.bin(irop, a, b);
+            let carry = if op == ast::BinOp::Add { (low, a) } else { (a, b) };
+            let carry = self.icmp(ICond::Ult, carry.0, carry.1);
+            let carry = self.resize(carry, T::I64, false);
+            let high = self.bin(irop, ha, hb);
+            (low, self.bin(irop, high, carry))
+        };
         // The result extended to two halves again.
         let w = self.resize(low, rt, false);
         let back = self.resize(w, T::I64, rs);

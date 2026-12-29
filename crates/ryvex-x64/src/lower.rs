@@ -340,6 +340,10 @@ struct Lower<'a> {
     /// The rotations: the value turned, and by how many bits to the left
     /// ([`ryvex_codegen::bits::rotation`]).
     rotations: HashMap<Value, (Value, u8)>,
+    /// The products of two `i64` of which both halves are wanted in a block,
+    /// one `mul`: of the first of the two instructions the other one, which
+    /// has none (that one is a key too).
+    products: HashMap<Value, Option<Value>>,
     /// The loads of another block that the operations reading them read
     /// again from memory (see [`ryvex_codegen::reread`]): not made where
     /// they are.
@@ -757,6 +761,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         tested_at: only_tested(p),
         at: Block(0),
         rotations: HashMap::new(),
+        products: HashMap::new(),
         reread: vec![],
         sret: None,
         wide: false,
@@ -774,6 +779,24 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
                 && l.float_select(v).is_some()
             {
                 seen.chosen[c.index()] = true;
+            }
+        }
+    }
+    // The low and the high half of one product.
+    for &b in &p.order {
+        let insts = &f.block(b).insts;
+        for (i, &v) in insts.iter().enumerate() {
+            let I::Bin(BinOp::UMulH | BinOp::SMulH, x, y, _) = *f.inst(v) else { continue };
+            let same = |&&w: &&Value| {
+                matches!(*f.inst(w), I::Bin(BinOp::Mul, p, q, _) if (p, q) == (x, y) || (p, q) == (y, x))
+                    && p.uses[w.index()] > 0
+                    && !l.products.contains_key(&w)
+            };
+            if let Some(&low) = insts.iter().find(same) {
+                let after = insts[i..].contains(&low);
+                let (first, second) = if after { (v, low) } else { (low, v) };
+                l.products.insert(first, Some(second));
+                l.products.insert(second, None);
             }
         }
     }
@@ -2796,6 +2819,9 @@ impl Lower<'_> {
             }
             _ => (a, b),
         };
+        if op.is_high() || self.products.contains_key(&v) {
+            return self.wide_product(v, a, b);
+        }
         if let Some(&(x, left)) = self.rotations.get(&v) {
             let (d, x) = (self.reg(v), self.reg(x));
             self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
@@ -3168,6 +3194,27 @@ impl Lower<'_> {
         let h = self.tmp(Class::Int);
         self.e(Inst::Mov { s: Size::Q, dst: h, src: Reg::phys(RDX) });
         h
+    }
+
+    /// The high half of the product of two `i64`, with the low one if that
+    /// is wanted too ([`Lower::products`]): `mul` or `imul` of rdx:rax.
+    fn wide_product(&mut self, v: Value, a: Value, b: Value) {
+        let other = match self.products.get(&v) {
+            Some(None) => return,
+            Some(&Some(other)) => Some(other),
+            None => None,
+        };
+        let op_of = |v: Value| if let I::Bin(op, ..) = *self.p.func.inst(v) { op } else { BinOp::Mul };
+        let (ra, rb) = (self.reg(a), self.reg(b));
+        let made = [Some(v), other].map(|v| v.map(|v| (op_of(v), v)));
+        let signed = made.iter().flatten().any(|m| m.0 == BinOp::SMulH);
+        self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: ra });
+        self.e(Inst::MulWide { signed, s: Size::Q, src: rb });
+        for (op, v) in made.into_iter().flatten() {
+            let src = Reg::phys(if op == BinOp::Mul { RAX } else { RDX });
+            let d = self.reg(v);
+            self.e(Inst::Mov { s: Size::Q, dst: d, src });
+        }
     }
 
     /// `and dst, mask`, through a register when the mask does not fit an

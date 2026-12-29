@@ -383,6 +383,10 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
         // (The bits a number may have make the largest it may be.)
         Inst::Bin(BinOp::Add, a, b, _) => up_to(p(a).checked_add(p(b))),
         Inst::Bin(BinOp::Mul, a, b, _) => up_to(p(a).checked_mul(p(b))),
+        Inst::Bin(BinOp::UMulH, a, b, _) => {
+            let most = ((u128::from(p(a)) * u128::from(p(b))) >> 64) as u64;
+            u64::MAX.checked_shr(most.leading_zeros()).unwrap_or(0)
+        }
         Inst::Select(_, a, b) => p(a) | p(b),
         // The values that meet, a few of them looked at from nearby.
         Inst::Phi(ref incoming) if incoming.len() <= 8 => {

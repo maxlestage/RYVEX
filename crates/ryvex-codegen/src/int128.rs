@@ -167,6 +167,12 @@ pub fn shift(e: &mut impl Emit, op: BinOp, a: Pair, n: Value) -> Pair {
 
 /// The high 64 bits of the product of two `i64`, unsigned.
 pub fn mulhu(e: &mut impl Emit, a: Value, b: Value) -> Value {
+    bin(e, BinOp::UMulH, a, b)
+}
+
+/// The same from the products of the halves of the two, for a processor
+/// without an instruction for it ([`crate::products`]).
+pub(crate) fn mulhu_of_halves(e: &mut impl Emit, a: Value, b: Value) -> Value {
     let m = 0xffff_ffffu64;
     let a0 = bin_k(e, BinOp::And, a, m);
     let a1 = bin_k(e, BinOp::LShr, a, 32);

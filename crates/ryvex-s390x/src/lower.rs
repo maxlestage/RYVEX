@@ -756,6 +756,10 @@ impl Lower<'_> {
                 let rb = self.reg(b);
                 self.alu(alu, d, ra, rb)
             }
+            BinOp::UMulH => {
+                let rb = self.reg(b);
+                self.e(Inst::MulHigh { dst: d, a: ra, b: rb })
+            }
             BinOp::Mul => {
                 let rb = self.reg(b);
                 self.alu(AluOp::Mul, d, ra, rb);

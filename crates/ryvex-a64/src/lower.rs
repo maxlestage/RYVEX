@@ -1901,12 +1901,14 @@ impl Lower<'_> {
                 let rx = self.reg(x);
                 self.e(Inst::LogicImm { op: alu, wide: w, dst: d, a: rx, imm });
             }
-            BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul => {
+            BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul | BinOp::UMulH | BinOp::SMulH => {
                 let rb = self.reg(b);
                 let alu = match op {
                     BinOp::And => AluOp::And,
                     BinOp::Or => AluOp::Orr,
                     BinOp::Xor => AluOp::Eor,
+                    BinOp::UMulH => AluOp::UMulH,
+                    BinOp::SMulH => AluOp::SMulH,
                     _ => AluOp::Mul,
                 };
                 self.e(Inst::Alu { op: alu, wide: w, dst: d, a: ra, b: rb });

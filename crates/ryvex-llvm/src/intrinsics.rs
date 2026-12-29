@@ -1310,14 +1310,13 @@ impl Fx<'_, '_> {
                     let z = self.iconst(Type::I64, 0);
                     self.icmp(ICond::Ne, hi, z)
                 } else {
-                    // y != 0 && r / y != x
+                    // The high half of the product is not 0, or what the low
+                    // one has above the width.
+                    let high = self.bin(BinOp::UMulH, x, y);
+                    let above = self.bin(BinOp::Xor, raw, r);
+                    let more = self.bin(BinOp::Or, high, above);
                     let z = self.zero(t);
-                    let ynz = self.icmp(ICond::Ne, y, z);
-                    let one = self.iconst(t, 1);
-                    let safe = self.select(ynz, y, one);
-                    let q = self.bin(BinOp::UDiv, r, safe);
-                    let ne = self.icmp(ICond::Ne, q, x);
-                    self.bin(BinOp::And, ynz, ne)
+                    self.icmp(ICond::Ne, more, z)
                 }
             }
             _ => {
@@ -1341,24 +1340,10 @@ impl Fx<'_, '_> {
                     let wide = self.icmp(ICond::Ne, kept, p);
                     self.bin(BinOp::Or, wraps, wide)
                 } else {
-                    // y == -1: overflow iff x == MIN; else y != 0 && r / y != x.
-                    let min = self.iconst(t, 1u64 << 63);
-                    let m1 = self.iconst(t, u64::MAX);
-                    let z = self.zero(t);
-                    let one = self.iconst(t, 1);
-                    let is_m1 = self.icmp(ICond::Eq, y, m1);
-                    let ynz = self.icmp(ICond::Ne, y, z);
-                    let usable = {
-                        let n = self.not1(is_m1);
-                        self.bin(BinOp::And, ynz, n)
-                    };
-                    let safe = self.select(usable, y, one);
-                    let q = self.bin(BinOp::SDiv, r, safe);
-                    let ne = self.icmp(ICond::Ne, q, x);
-                    let o1 = self.bin(BinOp::And, usable, ne);
-                    let xmin = self.icmp(ICond::Eq, x, min);
-                    let o2 = self.bin(BinOp::And, is_m1, xmin);
-                    self.bin(BinOp::Or, o1, o2)
+                    // The high half is not the sign of the low one.
+                    let high = self.bin(BinOp::SMulH, x, y);
+                    let sign = self.bin_k(BinOp::AShr, r, 63);
+                    self.icmp(ICond::Ne, high, sign)
                 }
             }
         };
