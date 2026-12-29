@@ -43,7 +43,7 @@ With ryvex:
   -emit-library, -emit-module, -emit-assembly, -emit-dependencies, -output-file-map,
   -incremental, -sanitize=, -profile-..., -Xllvm, -Xfrontend, -save-temps and every option that
   is not known: refused, by name
-  --cache POLICY, --explain: as for ryvex cc; refused with llvm
+  --cache POLICY, --explain, --workers ADDR,... (RYVEX_WORKERS): as for ryvex cc; refused with llvm
 ";
 
 const SWIFT: Driver = Driver { name: "ryvex swiftc", language: Language::Swift };
@@ -319,11 +319,12 @@ fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
     }
     let mut args = crate::driver::expand_response_files(args)?;
     let cache = cxx::take_cache_options(&mut args)?;
+    let workers = cxx::take_workers(&mut args, &cache)?;
     if args.iter().any(|a| FRONT_ALONE.contains(&a.as_str())) {
         return Steps::given(&swiftc()?, args);
     }
     let line = parse(args.clone())?;
-    let steps = Steps { shown: line.verbose, dry: line.dry };
+    let steps = Steps { shown: line.verbose, dry: line.dry, workers };
     if line.sources.is_empty() {
         if line.link.is_empty() {
             return Err("ryvex swiftc: no input files (ryvex swiftc --help)".to_string().into());

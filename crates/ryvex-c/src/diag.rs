@@ -60,6 +60,18 @@ impl Lines {
         self.0.is_empty()
     }
 
+    /// All that is said, in the order of the files and of their lines: from
+    /// where on, and the file and the line said.
+    pub fn all(&self) -> Vec<(Loc, u32, u32)> {
+        let mut files: Vec<_> = self.0.iter().collect();
+        files.sort_by_key(|f| f.0);
+        let of_file = |(&file, said): (&u32, &Vec<Said>)| {
+            let said = said.iter().map(move |s| (Loc { file, line: s.from, col: 0 }, s.file, s.line));
+            said.collect::<Vec<_>>()
+        };
+        files.into_iter().flat_map(of_file).collect()
+    }
+
     /// The place `loc` is said to be.
     pub fn place(&self, loc: Loc) -> Loc {
         let Some(of_file) = self.0.get(&loc.file) else { return loc };

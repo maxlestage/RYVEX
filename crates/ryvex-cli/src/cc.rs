@@ -14,6 +14,7 @@ use std::process::ExitCode;
 pub const USAGE: &str = "\
 usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-D NAME[=VALUE]] [-U NAME]
                           [--sysroot DIR] [--import NAME.dll:FUNCTION,...] [--cache POLICY] [--explain]
+                          [--workers ADDR,ADDR... [--key FILE]]
                           [the options of GCC and clang, below]
        ryvex cc --print-headers DIR [--target TARGET]
 
@@ -49,6 +50,9 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE: ephemeral (the
                    default: nothing outlives the command), off, a lifetime of 7d at most (ttl=2h),
                    or session (until this terminal session ends)
+  --workers ADDR,ADDR...
+                   have the objects made by workers on other machines (ryvex worker --help),
+                   as RYVEX_WORKERS does for the commands of a make
   --explain        say what changed since the last build of the file (sources, options of the
                    preprocessor), which functions are compiled again and why, then what was
                    reused (RYVEX_EXPLAIN=1 asks it of every command)
@@ -323,6 +327,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     let link = crate::linkopt::take(&mut args)?;
     let explain = crate::incremental::take_explain(&mut args);
     let policy = crate::incremental::take_policy(&mut args)?;
+    let workers = crate::dist::take_unit_options(&mut args, explain)?;
     let mut line = driver::parse(args)?;
     if line.help {
         println!("{USAGE}\n\n{}\n\n{}", driver::HELP, crate::linkopt::HELP);
@@ -498,12 +503,49 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
             continue;
         }
         let name = source.name();
+        let mut files = vec![];
+        let pre = match preprocessed(source, opts, &mut files) {
+            Ok(pre) => pre,
+            Err(diags) => {
+                return failed(&diags);
+            }
+        };
+        // An object is made by a worker, if one is free or holds it. What
+        // RYVEX links itself, without the C library, is made here.
+        let object_alone = line.stage == Stage::Object && !link.as_ref().is_some_and(|r| r.direct);
+        if let Some(workers) = workers.as_ref().filter(|_| object_alone || system_link) {
+            let model = unit_model(model, target, &line, true);
+            let position = ryvex_codegen::pic::Position {
+                tls: line.tls,
+                whole: line.kernel,
+                ..ryvex_codegen::pic::Position::new(model, [])
+            };
+            let _position = Positioned::new(for_the_system(position, target));
+            let asked = crate::unit::Asked {
+                debug: debug.then(crate::cdebug::directory),
+                linked: system_link,
+                hidden: line.hidden_by_default,
+            };
+            if let Some(made) = workers.make(&pre, opts, asked, &name) {
+                let object = joined(assemble_part(&line, &made.assembly, &name)?, made.object, &name)?;
+                let mut rule_target = PathBuf::from(object_name(source, target));
+                if system_link {
+                    objects.push(object);
+                } else {
+                    rule_target = line.out.clone().unwrap_or(rule_target);
+                    std::fs::write(&rule_target, object)
+                        .map_err(|e| format!("cannot write {}: {e}", rule_target.display()))?;
+                }
+                write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
+                continue;
+            }
+        }
         let build = crate::incremental::build("cc", &name, target, opts.opt);
         let opening = Opening { explain, summary: false, sweep: i == last, ..Opening::default() };
         let mut incremental = Incremental::open(build, policy, opening);
         let mut said = vec![];
-        let mut files = vec![];
-        let (mut compiled, key, info) = match front_end(source, opts, &mut incremental, &mut said, &mut files, debug) {
+        let front = front_end(pre, source, opts, &mut incremental, &mut said, debug);
+        let (mut compiled, key, info) = match front {
             Ok(c) => c,
             Err(diags) => {
                 return failed(&diags);
@@ -540,10 +582,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
             system_link = true;
         }
         let stem = source.stem();
-        let object_name = match target.os {
-            Os::Windows => format!("{stem}.obj"),
-            _ => format!("{stem}.o"),
-        };
+        let object_name = object_name(source, target);
         let mut rule_target = PathBuf::from(&object_name);
         if line.stage == Stage::Syntax {
             // Checked: nothing is written.
@@ -575,7 +614,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                     )
                 };
                 let _position = Positioned::new(for_the_system(position, target));
-                let object = joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?;
+                let object = joined(part, object_of(&compiled, target, Some(&incremental), debug)?, &name)?;
                 write_assembly(&out, &name, &object, target, opts.opt)?;
             } else {
                 write_listing(&out, &name, &compiled.module, target, opts.opt)?;
@@ -600,7 +639,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
             };
             let _position = Positioned::new(for_the_system(position, target));
             if system_link {
-                objects.push(joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?);
+                objects.push(joined(part, object_of(&compiled, target, Some(&incremental), debug)?, &name)?);
             } else {
                 let object = line.stage == Stage::Object;
                 let default = match (object, target.os) {
@@ -613,7 +652,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                     rule_target = out.clone();
                 }
                 if part.is_some() {
-                    let bytes = joined(part, object_of(&compiled, target, &incremental, debug)?, &name)?;
+                    let bytes = joined(part, object_of(&compiled, target, Some(&incremental), debug)?, &name)?;
                     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
                     write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
                     incremental.finish();
@@ -1200,20 +1239,12 @@ const SOURCES: &str = "c-sources";
 type FrontEnd = (ryvex_c::Compiled, Option<Vec<u8>>, Option<ryvex_c::debug::UnitDebug>);
 
 /// Preprocesses a C file (always: it reads the headers, whose edits change
-/// the unit) and parses and lowers it, unless an earlier build kept the
-/// module of the same preprocessed unit for the same target. With
-/// `--explain`, `said` gets what changed in the sources since the last
-/// build. With `debug` (`-g`), the debugging information of the unit too:
-/// the places of the tokens are part of it, and the key of the unit leaves
-/// them out, so nothing is kept or reused.
-fn front_end(
+/// the unit). `files` gets what it read.
+fn preprocessed(
     source: &Source,
     opts: &ryvex_c::Options,
-    incremental: &mut Incremental,
-    said: &mut Vec<String>,
     files: &mut Vec<(String, PathBuf)>,
-    debug: bool,
-) -> Result<FrontEnd, ryvex_c::Diagnostics> {
+) -> Result<ryvex_c::Preprocessed, ryvex_c::Diagnostics> {
     let pre = match source {
         Source::File(file) => ryvex_c::preprocess_unit(file, opts)?,
         Source::Stdin(text) => ryvex_c::preprocess_unit_str("<stdin>", text, opts)?,
@@ -1222,6 +1253,32 @@ fn front_end(
     };
     *files = unit_files(&pre);
     warn_of_foreign(&pre, opts);
+    Ok(pre)
+}
+
+/// The name of the object of a source, when none is given.
+fn object_name(source: &Source, target: Target) -> String {
+    let stem = source.stem();
+    match target.os {
+        Os::Windows => format!("{stem}.obj"),
+        _ => format!("{stem}.o"),
+    }
+}
+
+/// Parses and lowers a preprocessed unit, unless an earlier build kept the
+/// module of the same preprocessed unit for the same target. With
+/// `--explain`, `said` gets what changed in the sources since the last
+/// build. With `debug` (`-g`), the debugging information of the unit too:
+/// the places of the tokens are part of it, and the key of the unit leaves
+/// them out, so nothing is kept or reused.
+fn front_end(
+    pre: ryvex_c::Preprocessed,
+    source: &Source,
+    opts: &ryvex_c::Options,
+    incremental: &mut Incremental,
+    said: &mut Vec<String>,
+    debug: bool,
+) -> Result<FrontEnd, ryvex_c::Diagnostics> {
     if debug {
         let (compiled, info) = ryvex_c::lower_debug(pre)?;
         return Ok((compiled, None, Some(info)));
@@ -1448,14 +1505,34 @@ impl Sources {
 
 /// What `-g` writes in an object: the debugging information of the unit,
 /// and whether the optimizer changed its module.
-type Debug<'a> = Option<(&'a ryvex_c::debug::UnitDebug, bool)>;
+pub(crate) type Debug<'a> = Option<(&'a ryvex_c::debug::UnitDebug, bool)>;
+
+/// The object of a unit that is optimized, on a worker: that of `-c`, or for
+/// a program of several files. The position of this thread is that of the
+/// build, but for the symbols of the unit that are hidden.
+pub(crate) fn object_of_unit(
+    compiled: &mut ryvex_c::Compiled,
+    target: Target,
+    asked: &crate::unit::Asked,
+    debug: Debug,
+) -> Result<Vec<u8>, String> {
+    hide_by_assembly(compiled, target);
+    let position = (*ryvex_codegen::pic::current()).clone();
+    let hidden = compiled.hidden(asked.hidden).into_iter().collect();
+    let _position = Positioned::new(ryvex_codegen::pic::Position { hidden, ..position });
+    if target.os.elf() || asked.linked {
+        return object_of(compiled, target, None, debug);
+    }
+    let _protection = protected(ryvex_codegen::branch_protection::current(), &compiled.module);
+    compile_for(compiled, target, true, &[]).map_err(|e| e.0)
+}
 
 /// The object of one unit of a program of several files, for the system
 /// C compiler to link.
 fn object_of(
     c: &ryvex_c::Compiled,
     target: Target,
-    incremental: &Incremental,
+    incremental: Option<&Incremental>,
     debug: Debug,
 ) -> Result<Vec<u8>, String> {
     let _protection = protected(ryvex_codegen::branch_protection::current(), &c.module);
@@ -1463,7 +1540,8 @@ fn object_of(
         return crate::cdebug::object(c, info, target, optimized);
     }
     let m = &c.module;
-    incremental.run(|| crate::targets::compile_for(m, target, true)).map_err(|e| e.0)
+    let compile = || crate::targets::compile_for(m, target, true).map_err(|e| e.0);
+    incremental.map_or_else(compile, |i| i.run(compile))
 }
 
 /// One C file compiled, and what to make of it.
@@ -1513,13 +1591,13 @@ impl Unit<'_> {
             if link.as_ref().is_some_and(|r| r.direct) {
                 crate::linkopt::refuse(link, "-c writes an object for another linker")?;
             }
-            write(object_of(compiled, target, incremental, self.debug)?)?;
+            write(object_of(compiled, target, Some(incremental), self.debug)?)?;
         } else if self.debug.is_some() {
             // The system links the object and its debugging information.
             if link.as_ref().is_some_and(|r| r.direct) {
                 crate::linkopt::refuse(link, "with -g, the executable is linked by the system C compiler")?;
             }
-            let object = object_of(compiled, target, incremental, self.debug)?;
+            let object = object_of(compiled, target, Some(incremental), self.debug)?;
             let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
             if crate::crosslink::applies(target) {
                 let wl: Vec<String> = wl.iter().map(|s| s.to_string()).collect();
@@ -1558,7 +1636,7 @@ impl Unit<'_> {
             )?;
         } else if crate::crosslink::applies(target) && crate::crosslink::c_library(target, sysroot).is_ok() {
             // The linker of the target, with its C library.
-            let object = object_of(compiled, target, incremental, None)?;
+            let object = object_of(compiled, target, Some(incremental), None)?;
             let wl: Vec<String> = link.iter().flat_map(|r| r.wl.iter().cloned()).collect();
             crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out, sysroot)?;
         } else if Some(arch) != Arch::host() || target.is_freebsd() {

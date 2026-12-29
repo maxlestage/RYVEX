@@ -51,6 +51,7 @@ use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin, Word};
 use ryvex_codegen::{Arch, CompiledFunction, Os, Target};
 use ryvex_debug::object::{self as dw, TypeId};
 use ryvex_ir::{DebugValue, Function, Inst, Site};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Whether `ryvex cc -g` writes debugging information for a target: the
@@ -75,6 +76,31 @@ pub fn supported(target: Target) -> bool {
                 | Arch::Riscv32
                 | Arch::Armv7
         )
+}
+
+thread_local! {
+    static DIRECTORY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The directory where the names of the files of a unit start.
+pub fn directory() -> String {
+    std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()
+}
+
+/// On this thread, the debugging information names `dir`, that of a build on
+/// another machine, until the value returned is dropped.
+#[must_use]
+pub fn in_directory(dir: Option<String>) -> InDirectory {
+    InDirectory(DIRECTORY.replace(dir))
+}
+
+/// What [`in_directory`] gives: what to restore.
+pub struct InDirectory(Option<String>);
+
+impl Drop for InDirectory {
+    fn drop(&mut self) {
+        DIRECTORY.set(self.0.take());
+    }
 }
 
 /// The shape of the numbers of the debugging information of a target.
@@ -312,7 +338,7 @@ fn unit(
         typedefs: HashMap::new(),
     };
     let mut abstracts = Abstracts::default();
-    let dir = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    let dir = DIRECTORY.with_borrow(Clone::clone).unwrap_or_else(directory);
     let mut functions: Vec<dw::Function> = vec![];
     let parts = parts(module, obj);
     for compiled in &obj.functions {

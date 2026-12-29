@@ -857,6 +857,35 @@ pub(crate) fn object_of(file: &str, name: &str, args: Vec<String>) -> Result<(),
     build_by_ryvex(file, args, Some(name), &mut false).map(|_| ())
 }
 
+thread_local! {
+    /// Whether this thread makes the object of the build of another machine,
+    /// which says itself what there is to say.
+    static FOR_A_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The object of a module of LLVM IR for the build of another machine, laid
+/// out as this thread is told; an error for whatever that build is to do
+/// itself: what it has to say, and the assembly out of the functions, which
+/// can name files.
+pub(crate) fn object_of_a_build(text: &str, level: &str, debug: bool) -> Result<Vec<u8>, String> {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FOR_A_BUILD.set(false);
+        }
+    }
+    let scratch = crate::steps::Scratch::new("worker")?;
+    let [ll, object] = ["unit.ll", "unit.o"].map(|name| scratch.file(name));
+    std::fs::write(&ll, text).map_err(|e| format!("cannot write {}: {e}", ll.display()))?;
+    let mut args = vec!["--object", level, "--cache", "off", "-o"].into_iter().map(String::from).collect::<Vec<_>>();
+    args.push(object.to_string_lossy().into_owned());
+    args.extend(debug.then(|| "-g".to_string()));
+    FOR_A_BUILD.set(true);
+    let _back = Back;
+    object_of(&ll.to_string_lossy(), "the unit of a build", args)?;
+    std::fs::read(&object).map_err(|e| format!("cannot read {}: {e}", object.display()))
+}
+
 /// `read` is set once the command is read, when what follows is about the
 /// file. `source` names what the file comes from, and is given by the
 /// drivers that print what they do themselves.
@@ -870,7 +899,8 @@ fn build_by_ryvex(
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
     let mut debug = args.iter().any(|a| a == "-g");
     args.retain(|a| a != "-g");
-    let explain = crate::incremental::take_explain(&mut args);
+    let for_a_build = FOR_A_BUILD.get();
+    let explain = crate::incremental::take_explain(&mut args) && !for_a_build;
     let mut policy = crate::incremental::take_policy(&mut args)?;
     if debug {
         // The lines of the text are part of what -g makes: nothing is kept.
@@ -888,7 +918,11 @@ fn build_by_ryvex(
     }
     // The loops aligned and the cold blocks last unless at -O0 (RYVEX_ALIGN
     // chooses otherwise).
-    let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
+    let layout = match for_a_build {
+        true => ryvex_codegen::layout::current(),
+        false => ryvex_codegen::layout::for_build(level as u8)?,
+    };
+    let _layout = ryvex_codegen::layout::scoped(layout);
     // What the build optimizes for, in the build attributes of ARMv7: as
     // clang's -O0, -O1 and -O2 say.
     let _goal = ryvex_codegen::opt_goal::scoped(Some(ryvex_codegen::opt_goal::Goal::of_level(level as u8)));
@@ -1053,6 +1087,9 @@ fn build_by_ryvex(
         let wanted = debug && crate::cdebug::supported(target);
         let mut imported = read_llvm(file, target, wanted.then_some(level))?;
         debug_info = imported.debug;
+        if for_a_build && (!imported.assembly.is_empty() || debug && debug_info.is_none()) {
+            return Err("left to the build".into());
+        }
         if debug && !wanted {
             eprintln!("     ryvex: {}: -g writes no debugging information there: built without", target.name());
         } else if debug && debug_info.is_none() {

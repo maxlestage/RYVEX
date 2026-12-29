@@ -52,7 +52,7 @@ With ryvex:
   -fsanitize-trap=, -fno-sanitize-recover=: the tests are those of clang++, what they call is of RYVEX
   -S, -flto, the other sanitizers, -fprofile-..., --coverage, -pg, -mcmodel= but small and kernel, -mllvm, -Xclang,
   -save-temps and every option that is not known: refused, by name
-  --cache POLICY, --explain: as for ryvex cc; refused with llvm
+  --cache POLICY, --explain, --workers ADDR,... (RYVEX_WORKERS): as for ryvex cc; refused with llvm
 ";
 
 const CXX: Driver = Driver { name: "ryvex c++", language: Language::Cxx };
@@ -733,6 +733,10 @@ pub fn by_llvm(name: &str, tool: Tool, origin: Origin, args: Vec<String>) -> Res
         "--import",
         "--print-headers",
         "--mingw",
+        "--workers",
+        "--worker-timeout",
+        "--key",
+        "--trusted-network",
     ];
     let own = |a: &&String| {
         OWN.contains(&a.split('=').next().unwrap_or(a)) || tool == Tool::Clang && a.as_str() == "-emit-ir"
@@ -781,6 +785,13 @@ pub fn take_cache_options(args: &mut Vec<String>) -> Result<Vec<String>, String>
     Ok(own)
 }
 
+/// The workers of the command, with the options [`take_cache_options`]
+/// took.
+pub fn take_workers(args: &mut Vec<String>, own: &[String]) -> Result<Option<crate::unit::Workers>, String> {
+    let explain = own.iter().any(|a| a == "--explain") || ryvex_cache::incremental::explain_of_environment();
+    crate::dist::take_unit_options(args, explain)
+}
+
 fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
     let clang = || Tool::ClangXx.find().map_err(|why| format!("ryvex c++ reads C++ with clang++, and {why}"));
     let query = |a: &String| a.starts_with("-print-") || a.starts_with("--print-") || a.starts_with("-dump");
@@ -795,19 +806,20 @@ fn by_ryvex(args: Vec<String>) -> Result<(), Stop> {
         return Ok(());
     }
     if args.iter().any(query) {
-        let steps = Steps { shown: false, dry: false };
+        let steps = Steps { shown: false, dry: false, workers: None };
         let targets = for_clang(args.clone());
         let targets = targets.iter().filter(|a| a.starts_with("--target=") || a.starts_with("--sysroot=") || query(a));
         return steps.run(&clang()?, &targets.cloned().collect::<Vec<_>>());
     }
     let mut args = driver::expand_response_files(args)?;
     let cache = take_cache_options(&mut args)?;
+    let workers = take_workers(&mut args, &cache)?;
     if front_alone(&args) {
         return Steps::given(&clang()?, for_clang(args));
     }
     let whole = args.clone();
     let line = parse(args)?;
-    let steps = Steps { shown: line.verbose, dry: line.dry };
+    let steps = Steps { shown: line.verbose, dry: line.dry, workers };
     let has = |wanted: fn(&Item) -> bool| line.items.iter().any(wanted);
     let sources = line.items.iter().filter(|i| matches!(i, Item::Source { .. })).count();
     let link_inputs =

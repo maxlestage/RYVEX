@@ -604,6 +604,11 @@ thread_local! {
 /// an offset in its code.
 pub type Rules = (String, Vec<(u32, Cfi)>);
 
+/// What [`scoped`] says on this thread.
+pub fn all() -> bool {
+    ALL.with(Cell::get)
+}
+
 /// Whether every function compiled on this thread has its entry in
 /// [`tables`], until the value returned is dropped, when the setting of
 /// before comes back: not with `-fno-asynchronous-unwind-tables` of C.

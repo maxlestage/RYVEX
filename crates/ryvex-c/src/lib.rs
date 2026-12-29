@@ -451,6 +451,7 @@ pub mod simd;
 pub mod sqrt;
 mod stack;
 pub mod types;
+mod wire;
 
 pub use ryvex_codegen::quad;
 

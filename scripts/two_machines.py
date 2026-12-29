@@ -14,7 +14,13 @@ without the key sends nothing at all; with the key, the build is that of one
 machine, byte for byte, by IPv4 and by IPv6 (where the system has it), and no name of a function
 crosses the network; the second machine finds all that the first compiled;
 a cable pulled out leaves the work to the build, within its deadline; with
---trusted-network, the names do cross (so the recording sees them).
+--trusted-network, the names do cross (so the recording sees them). Each
+machine that builds has a key of its own.
+
+The same for a file of C (`ryvex cc --workers`), whose header is on the
+machine that builds and nowhere else: the worker makes the object of one
+machine, byte for byte, gives it to the second, and with the cable pulled out
+the file is compiled where it is.
 
 It needs Linux, the right to make namespaces (root) and nsenter; status 77
 when they are missing here. Nothing of the network of this machine changes:
@@ -188,6 +194,14 @@ def module():
     return text + f"  v{last + 1}:i64 = iconst 63\n  v{last + 2}:i64 = and v{last}, v{last + 1}\n  ret v{last + 2}\n}}\n"
 
 
+def unit():
+    """A file of C with functions of the same names, and its header."""
+    functions = "".join(
+        f"SAVED long secret_function_{k}(long x) {{ return x * {k + 3} + MORE; }}\n" for k in range(FUNCTIONS)
+    )
+    return '#include "more.h"\n' + functions, "#define MORE 11\n#define SAVED __attribute__((noinline))\n"
+
+
 def number(said, what):
     line = next(l for l in said.splitlines() if "ryvex distributed:" in l)
     return int(line[: line.index(" " + what)].split()[-1])
@@ -235,6 +249,9 @@ def trial(root, ryvex):
             net.up("eth0")
         with open(machine.path("many.ry-ir"), "w") as f:
             f.write(module())
+        for name, text in zip(("many.c", "more.h"), unit()):
+            with open(machine.path(name), "w") as f:
+                f.write(text)
     build = ["ir", "build", "many.ry-ir", "-O2", "-o"]
     status, said = one.run(*build, "local")
     check(status == 0, "a build of one machine", said)
@@ -248,12 +265,13 @@ def trial(root, ryvex):
     # Without a key.
     status, said = far.run("worker", "--listen", f"0.0.0.0:{PORT}")
     check(status != 0 and "there is no key" in said, "a worker for other machines does not start without a key", said)
-    status, said = far.run("worker", "--new-key", "key")
-    check(status == 0, "a key", said)
     for machine in (one, two):
-        shutil.copy2(far.path("key"), machine.path("key"))
+        status, said = machine.run("worker", "--new-key", "key")
+        check(status == 0, f"a key for {machine.name}", said)
+        shutil.copy2(machine.path("key"), far.path(f"key-{machine.name}"))
     recording = Recording(far)
-    worker = start_worker(far, "--key", "key", "--cache", "kept", "--cache-life", "ttl=1h")
+    keys = ["--key", "key-one", "--key", "key-two"]
+    worker = start_worker(far, *keys, "--cache", "kept", "--cache-life", "ttl=1h")
     try:
         # The loopback of one machine is not that of the other.
         with one:
@@ -286,9 +304,32 @@ def trial(root, ryvex):
         check(ok, f"the second machine, by {name}: the worker holds all that the first compiled", said)
         size = sum(len(p) for p in recording.to_worker())
         check(size > 5000 and recording.names() == 0, f"no name of a function in the {size} bytes that crossed")
+        # A file of C.
+        plain = ["cc", "-O2", "-c", "many.c", "--explain", "-o"]
+        status, said = one.run(*plain, "local.o")
+        check(status == 0, "a file of C compiled by one machine", said)
+        unit_here = open(one.path("local.o"), "rb").read()
+        with recording:
+            status, said = one.run(*plain, "far.o", "--workers", f"10.77.1.1:{PORT}", "--key", "key")
+            ok = status == 0 and "compiled by" in said and open(one.path("far.o"), "rb").read() == unit_here
+            check(ok, "a file of C compiled by the worker: the same object, byte for byte", said)
+            status, said = two.run(*plain, "far.o", "--workers", address, "--key", "key")
+            ok = status == 0 and "held its object" in said and open(two.path("far.o"), "rb").read() == unit_here
+            check(ok, "the second machine: the worker holds its object", said)
+        size = sum(len(p) for p in recording.to_worker())
+        check(size > 1000 and recording.names() == 0, f"no name of a function in the {size} bytes that crossed")
+        status, said = one.run(*plain, "local-g.o", "-g")
+        there, said = one.run(*plain, "far-g.o", "-g", "--workers", f"10.77.1.1:{PORT}", "--key", "key")
+        same_g = open(one.path("local-g.o"), "rb").read() == open(one.path("far-g.o"), "rb").read()
+        check(status == there == 0 and "compiled by" in said and same_g, "with -g too", said)
         # The cable of the first machine pulled out.
         with far:
             Netlink().up("to-one", False)
+        started = time.monotonic()
+        status, said = one.run(*plain, "alone.o", "--workers", f"10.77.1.1:{PORT}", "--key", "key")
+        seconds = time.monotonic() - started
+        ok = status == 0 and open(one.path("alone.o"), "rb").read() == unit_here and seconds < 15
+        check(ok, f"the cable pulled out: the file of C compiled alone, in {seconds:.1f} s", said)
         started = time.monotonic()
         options = ["--workers", f"10.77.1.1:{PORT}", "--key", "key", "--worker-timeout", "2"]
         status, said = one.run(*build, "unplugged", *options)

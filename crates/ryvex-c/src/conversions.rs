@@ -76,6 +76,20 @@ impl Conversions {
             Say::Error => b'e',
         })
     }
+
+    /// What has that key.
+    pub fn of_key(key: [u8; 5]) -> Option<Conversions> {
+        let mut out = [Say::Nothing; 5];
+        for (said, letter) in out.iter_mut().zip(key) {
+            *said = match letter {
+                b'n' => Say::Nothing,
+                b'w' => Say::Warning,
+                b'e' => Say::Error,
+                _ => return None,
+            };
+        }
+        Some(Conversions(out))
+    }
 }
 
 /// What the options of a command ask, in their order.

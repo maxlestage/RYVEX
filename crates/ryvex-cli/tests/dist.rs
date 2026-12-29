@@ -383,7 +383,7 @@ fn read_some(s: &mut TcpStream) -> u8 {
 fn read_request(s: &mut TcpStream) -> bool {
     match read_some(s) {
         ASK => {
-            let _ = s.write_all(b"RYVXDIST\x17\x00\x05\x00\x02\x00\x00\x00\x00\x00");
+            let _ = s.write_all(b"RYVXDIST\x18\x00\x05\x00\x02\x00\x00\x00\x00\x00");
             false
         }
         kind => {
@@ -445,18 +445,18 @@ fn failing_workers_leave_their_functions_to_the_build() {
     });
     let garbage = fake_worker(|mut s| {
         if read_request(&mut s) {
-            let _ = s.write_all(b"RYVXDIST\x17\x00\x02\x00\x64\x00\x00\x00not what was asked");
+            let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\x64\x00\x00\x00not what was asked");
         }
     });
     let huge = fake_worker(|mut s| {
         if read_request(&mut s) {
-            let _ = s.write_all(b"RYVXDIST\x17\x00\x02\x00\xff\xff\xff\xff");
+            let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\xff\xff\xff\xff");
         }
     });
     // This one fails at the question: it gets no function to compile.
     let other_version = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\x00\x00\x00\x00");
+        let _ = s.write_all(b"RYVXDIST\x19\x00\x02\x00\x00\x00\x00\x00");
     });
     let dying = dying_worker(good.address.clone());
     for arch in ["x86_64", "aarch64"] {
@@ -498,7 +498,7 @@ fn failing_workers_leave_their_functions_to_the_build() {
                 (&hangs_up, "closed"),
                 (&garbage, "cut short"),
                 (&huge, "over the limit"),
-                (&other_version, "protocol version 24"),
+                (&other_version, "protocol version 25"),
                 (&dying, "cut short"),
             ] {
                 let line =
@@ -801,6 +801,33 @@ fn a_build_and_a_worker_without_the_same_key_refuse_each_other() {
     assert!(!clear.said.lock().unwrap().iter().any(|l| l.contains(" functions for ")), "a request in clear");
 }
 
+/// A key for each machine: the worker serves the builds that have one of its
+/// keys, says which, and no longer serves those of a key it is not given.
+#[test]
+fn a_worker_has_a_key_for_each_machine() {
+    let dir = TempDir::new("each-key");
+    let d = &dir.0;
+    std::fs::write(d.join("f.c"), "int f(int x) { return x * 5; }\n").unwrap();
+    let keys = ["one", "two", "three"].map(|name| new_key(d, name));
+    let build = |worker: &Worker, key: &str| {
+        let options = ["-O2", "-c", "f.c", "-o", "f.o", "--workers", &worker.address, "--key", key];
+        let (ok, said) = cc(d, None, true, &options);
+        assert!(ok, "{said}");
+        said
+    };
+    let worker = Worker::start_with(&["--key", &keys[0], "--key", &keys[1]]);
+    worker.says("one of its 2 keys");
+    assert!(build(&worker, &keys[0]).contains("compiled by"));
+    assert!(worker.says("a unit for").contains(&format!("(the key {})", keys[0])));
+    // What it made for one is there for the other.
+    assert!(build(&worker, &keys[1]).contains("held its object"));
+    assert!(worker.says("held the unit").contains(&format!("(the key {})", keys[1])));
+    assert!(build(&worker, &keys[2]).contains("its key is not the one here"));
+    let worker = Worker::start_with(&["--key", &keys[1]]);
+    assert!(build(&worker, &keys[0]).contains("its key is not the one here"));
+    assert!(build(&worker, &keys[1]).contains("compiled by"));
+}
+
 /// What a build compiles itself is found by another one, which has nothing
 /// but the workers in common with it.
 #[test]
@@ -860,4 +887,260 @@ fn builds_between_separate_network_stacks() {
         Some(77) => eprintln!("{said}"),
         code => assert_eq!(code, Some(0), "{said}"),
     }
+}
+
+/// `ryvex cc ARGS` in `dir`, the workers and the explanations of the
+/// environment being those given: its status and its stderr.
+fn cc(dir: &Path, workers: Option<&str>, explain: bool, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+    command.arg("cc").args(args).current_dir(dir).env("RYVEX_HOME", dir.join("home"));
+    for name in ["RYVEX_CACHE", "RYVEX_WORKER_KEY", "RYVEX_WORKERS", "RYVEX_EXPLAIN"] {
+        command.env_remove(name);
+    }
+    if let Some(workers) = workers {
+        command.env("RYVEX_WORKERS", workers);
+    }
+    if explain {
+        command.env("RYVEX_EXPLAIN", "1");
+    }
+    let out = command.output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+const UNIT: &str = "#include \"unit.h\"\n\
+    struct point { int x; double y; };\n\
+    static const char *names[] = {\"zero\", \"one\", __FILE__};\n\
+    _Thread_local int seen;\n\
+    /* a comment */\n\
+    static double norm(struct point p) { return p.x * p.x + p.y * p.y; }\n\
+    int choose(int n) {\n\
+        switch (n) { case 0: return 7; case 1: return 9; case 2: return 1; case 3: return 4; case 4: return 8; }\n\
+        return TWICE(n);\n\
+    }\n\
+    double sum(struct point *p, int n) {\n\
+        double s = 0;\n\
+        for (int i = 0; i < n; i++) { seen++; s += norm(p[i]); }\n\
+        return s;\n\
+    }\n\
+    const char *name(int n) { return names[n % 3]; }\n";
+
+/// The units of `ryvex cc` that workers compile: the same objects as here,
+/// with every kind of option, for every system. The worker reads none of
+/// the files; the second time it holds them; an edit of a comment changes
+/// nothing for it, but the lines with `-g`.
+#[test]
+fn units_of_c_are_those_of_a_local_build() {
+    let dir = TempDir::new("units");
+    let d = &dir.0;
+    std::fs::write(d.join("unit.h"), "#define TWICE(x) ((x) + (x))\n").unwrap();
+    std::fs::write(d.join("unit.c"), UNIT).unwrap();
+    let key = new_key(d, "key");
+    let worker = Worker::start_with(&["--key", &key]);
+    let mut object = 0;
+    let mut same = |options: &[&str], edited: bool| {
+        object += 1;
+        let (here, there) = (format!("here-{object}.o"), format!("there-{object}.o"));
+        let args = |out| [options, &["-c", "unit.c", "-MD", "-MF", "deps", "-o", out]].concat();
+        let (ok, said) = cc(d, None, false, &args(&here));
+        assert!(ok && said.is_empty(), "{options:?}: {said}");
+        let rule = std::fs::read_to_string(d.join("deps")).unwrap();
+        let workers = [&args(&there)[..], &["--workers", &worker.address, "--key", &key]].concat();
+        for how in if edited { ["held its object"; 2] } else { ["compiled by", "held its object"] } {
+            let (ok, said) = cc(d, None, true, &workers);
+            assert!(ok && said.contains(how) && said.lines().count() == 1, "{options:?}: {how}: {said}");
+            let (a, b) = (std::fs::read(d.join(&here)).unwrap(), std::fs::read(d.join(&there)).unwrap());
+            assert!(a == b, "{options:?}: another object");
+            assert_eq!(std::fs::read_to_string(d.join("deps")).unwrap().replace("there", "here"), rule);
+        }
+    };
+    let mut all: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["-O1", "-g"],
+        vec!["-O2", "-fPIC", "-fvisibility=hidden"],
+        vec!["-O2", "-fPIC", "-ftls-model=initial-exec", "-g"],
+        vec!["-Os", "-fstack-protector-all", "-fcf-protection=full"],
+        vec!["-O2", "-mavx2", "-ffp-contract=fast", "-fno-strict-aliasing"],
+        vec!["-O2", "-fno-omit-frame-pointer", "-mno-red-zone", "-fno-jump-tables", "-fwrapv"],
+        vec!["-O2", "-fsanitize=undefined", "-ffunction-sections"],
+    ];
+    let targets = [
+        "aarch64-linux-gnu",
+        "i686-linux-gnu",
+        "riscv64-linux-gnu",
+        "s390x-linux-gnu",
+        "mips64-linux-gnuabi64",
+        "arm64-apple-macosx11.0.0",
+        "x86_64-pc-windows-msvc",
+    ];
+    let named: Vec<String> = targets.iter().map(|t| format!("--target={t}")).collect();
+    all.extend(named.iter().map(|t| vec!["-O2", t]));
+    for options in &all {
+        same(options, false);
+    }
+    std::fs::write(d.join("unit.c"), UNIT.replace("a comment", "another")).unwrap();
+    same(&["-O2", "-fPIC", "-fvisibility=hidden"], true);
+    std::fs::write(d.join("unit.c"), UNIT.replace("a comment", "two\nlines")).unwrap();
+    same(&["-O2", "-fPIC", "-fvisibility=hidden"], true);
+    same(&["-O1", "-g"], false);
+    // What it says is of this machine alone: no path of a file is read.
+    std::fs::remove_file(d.join("unit.h")).unwrap();
+    let (ok, said) = cc(d, Some(&worker.address), true, &["-c", "unit.c"]);
+    assert!(!ok && said.contains("unit.h"), "{said}");
+}
+
+/// What is wrong is said here, as without workers; so are the warnings.
+/// The assembly out of the functions and the programs of several files are
+/// put together here.
+#[test]
+fn units_of_c_keep_what_is_said_and_linked_here() {
+    let dir = TempDir::new("units-said");
+    let d = &dir.0;
+    let worker = Worker::start();
+    for (name, text, ok) in [
+        ("wrong.c", "int f(void) {\n  return missing;\n}\n", false),
+        ("warned.c", "int *f(long *p) {\n  return p;\n}\n", true),
+    ] {
+        std::fs::write(d.join(name), text).unwrap();
+        let (status, here) = cc(d, None, false, &["-O2", "-c", name, "-o", "here.o"]);
+        assert_eq!(status, ok, "{here}");
+        assert!(!here.is_empty(), "{name}: nothing said");
+        let (status, there) = cc(d, Some(&worker.address), false, &["-O2", "-c", name, "-o", "there.o"]);
+        assert_eq!((status, &there), (ok, &here));
+        if ok {
+            assert!(std::fs::read(d.join("here.o")).unwrap() == std::fs::read(d.join("there.o")).unwrap());
+        }
+        worker.says("left to the build");
+    }
+    std::fs::write(
+        d.join("one.c"),
+        "asm(\".globl two\\ntwo: .long 40\");\nextern int two; int g(void) { return two; }\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("main.c"), "int g(void); int main(void) { return g() + 2; }\n").unwrap();
+    for workers in [None, Some(&*worker.address)] {
+        let program = d.join(if workers.is_some() { "there" } else { "here" });
+        let (ok, said) = cc(d, workers, true, &["-O2", "one.c", "main.c", "-o", program.to_str().unwrap()]);
+        assert!(ok, "{said}");
+        assert_eq!(said.matches("compiled by").count(), if workers.is_some() { 2 } else { 0 }, "{said}");
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(Command::new(&program).status().unwrap().code(), Some(42));
+        }
+    }
+    assert!(std::fs::read(d.join("here")).unwrap() == std::fs::read(d.join("there")).unwrap());
+}
+
+/// Workers that are gone, that answer garbage or that die leave the unit to
+/// the build. Those of `RYVEX_WORKERS` do it without a word: a script that
+/// tries a compiler reads what it says.
+#[test]
+fn units_of_c_do_without_workers_that_fail() {
+    let dir = TempDir::new("units-fail");
+    let d = &dir.0;
+    std::fs::write(d.join("f.c"), "int f(int x) { return x * 3; }\n").unwrap();
+    cc(d, None, false, &["-O2", "-c", "f.c", "-o", "here.o"]);
+    let gone = "127.0.0.1:1".to_string();
+    let garbage = fake_worker(|mut s| {
+        read_some(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+    });
+    let closes = fake_worker(|mut s| {
+        read_some(&mut s);
+    });
+    // Free, and then nothing; an object that is not that of the unit.
+    let promises = fake_worker(|mut s| {
+        if read_some(&mut s) == 10 {
+            let _ = s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x01");
+        }
+    });
+    let lies = fake_worker(|mut s| {
+        let _ = if read_some(&mut s) == 10 {
+            s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x01")
+        } else {
+            let answer = [&[1u8][..], &[b'0'; 64], &[1, 7, 0]].concat();
+            s.write_all(&[&b"RYVXDIST\x18\x00\x0d\x00\x44\x00\x00\x00"[..], &answer].concat())
+        };
+    });
+    for (what, address) in
+        [("gone", gone), ("garbage", garbage), ("closes", closes), ("promises", promises), ("lies", lies)]
+    {
+        for named in [true, false] {
+            let args = ["-O2", "-c", "f.c", "-o", "there.o"];
+            let (ok, said) = if named {
+                cc(d, None, false, &[&args[..], &["--workers", &address]].concat())
+            } else {
+                cc(d, Some(&address), false, &args)
+            };
+            assert!(ok && said.contains(&address) == named && (named || said.is_empty()), "{what}: {said}");
+            assert!(std::fs::read(d.join("here.o")).unwrap() == std::fs::read(d.join("there.o")).unwrap(), "{what}");
+            std::fs::remove_file(d.join("there.o")).unwrap();
+        }
+    }
+    // One that compiles already as much as it can.
+    let busy = fake_worker(|mut s| {
+        assert_eq!(read_some(&mut s), 10, "a unit for a worker that is busy");
+        let _ = s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x00");
+    });
+    let (ok, said) = cc(d, Some(&busy), true, &["-O2", "-c", "f.c", "-o", "there.o"]);
+    assert!(ok && said.contains("no worker is free"), "{said}");
+    // Two workers, of which one is gone.
+    let worker = Worker::start();
+    let two = format!("127.0.0.1:1,{}", worker.address);
+    let (ok, said) = cc(d, Some(&two), true, &["-O2", "-c", "f.c", "-o", "there.o"]);
+    assert!(ok && said.contains("compiled by"), "{said}");
+    let (ok, said) = cc(d, None, false, &["-c", "f.c", "--jobs", "2"]);
+    assert!(!ok && said.contains("make -jN"), "{said}");
+}
+
+/// The C++ is read here, by clang++, and its LLVM IR compiled by a worker:
+/// the object is the one made here, with `-g` too. What has assembly out of
+/// its functions is made here: it may read files.
+#[test]
+fn units_of_cpp_are_those_of_a_local_build() {
+    let tool = |name: &str| Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !cfg!(target_os = "linux") || !tool("clang++") {
+        eprintln!("clang++ is missing, or the host is not Linux: skipped");
+        return;
+    }
+    let dir = TempDir::new("units-cpp");
+    let d = &dir.0;
+    let source = "struct Counter { int n; ~Counter() { ++left; } static int left; };\n\
+        int Counter::left = 0;\n\
+        template <class T> T twice(T x) { return x + x; }\n\
+        int guarded(int n) {\n\
+          Counter c{n};\n\
+          try { if (n > 2) throw n; } catch (int e) { return twice(e) + Counter::left; }\n\
+          return c.n;\n\
+        }\n";
+    std::fs::write(d.join("a.cpp"), source).unwrap();
+    std::fs::write(d.join("b.cpp"), "asm(\".globl b\\nb: .long 7\");\nextern \"C\" int b; int g() { return b; }\n")
+        .unwrap();
+    let worker = Worker::start();
+    let cxx = |workers: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+        command.args(["c++", "--compiler", "ryvex", "--explain"]).args(args);
+        command.current_dir(d).env("RYVEX_HOME", d.join("home"));
+        for name in ["RYVEX_CACHE", "RYVEX_WORKER_KEY", "RYVEX_WORKERS"] {
+            command.env_remove(name);
+        }
+        if let Some(workers) = workers {
+            command.env("RYVEX_WORKERS", workers);
+        }
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {said}");
+        said
+    };
+    for options in [&["-O0"][..], &["-O2"], &["-O2", "-fPIC", "-g"], &["-O1", "-fno-omit-frame-pointer"]] {
+        cxx(None, &[options, &["-c", "a.cpp", "-o", "here.o"]].concat());
+        for how in ["compiled by", "held its object"] {
+            let said = cxx(Some(&worker.address), &[options, &["-c", "a.cpp", "-o", "there.o"]].concat());
+            assert!(said.contains(how), "{options:?}: {how}: {said}");
+            let same = std::fs::read(d.join("here.o")).unwrap() == std::fs::read(d.join("there.o")).unwrap();
+            assert!(same, "{options:?}: another object");
+        }
+    }
+    cxx(None, &["-O2", "-c", "b.cpp", "-o", "here.o"]);
+    let said = cxx(Some(&worker.address), &["-O2", "-c", "b.cpp", "-o", "there.o"]);
+    assert!(said.contains("compiled here"), "{said}");
+    assert!(std::fs::read(d.join("here.o")).unwrap() == std::fs::read(d.join("there.o")).unwrap());
 }

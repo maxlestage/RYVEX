@@ -74,6 +74,8 @@
 //! several users, any of them can reach it.
 
 use crate::channel::{self, Handshake, Key};
+use crate::settings::Settings;
+use crate::unit;
 use crate::worker_cache::{self, WorkerCache};
 use ryvex_codegen::Target;
 use ryvex_ir::binary::{self, Reader, Writer};
@@ -82,7 +84,7 @@ use ryvex_ir::{Function, Module, Term};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -92,12 +94,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const HELP: &str = "\
-ryvex worker: compile functions for the distributed builds of other machines
+ryvex worker: compile functions, and whole files of C, for the builds of other
+machines
 
   ryvex worker --new-key FILE     make a key, in a new file only you can read
   ryvex worker --listen ADDR      wait for builds on ADDR (such as 0.0.0.0:7070, or
                                   127.0.0.1:0 for a free port, which it prints)
-               [--key FILE]       serve the builds that have this key, and them only
+               [--key FILE]...    serve the builds that have this key, or one of
+                                  these, and them only
                [--threads N]      compile N batches at once (default: the cores)
                [--cache DIR]      keep what it compiled in DIR too (below)
 
@@ -115,6 +119,16 @@ without workers. What no worker returns (refused, failed, too slow: 120 s by
 default) is compiled where the build runs. Functions an earlier build kept in
 the cache (RYVEX_CACHE) are not sent.
 
+  ryvex cc --workers HOST:PORT,HOST:PORT [--key FILE] [--worker-timeout S] ...
+  RYVEX_WORKERS=HOST:PORT,HOST:PORT make -j16 CC='ryvex cc'
+
+The preprocessor runs where the build does, and a worker that is free makes the
+object of each file, -g included: the same, byte for byte. When every worker
+compiles as much as it can, when one fails, and when there is an error or a
+warning to show, the file is compiled where the build runs. A file that a
+worker compiled already comes back at once, for any machine that builds it. The
+build links. RYVEX_EXPLAIN=1 says who compiled each file.
+
 On other machines: copy the file of the key to each (scp, say; mode 600) and
 give it to the workers and to the builds, by --key FILE or by RYVEX_WORKER_KEY,
 the name of the file. What they say to each other is then encrypted, and each
@@ -124,8 +138,10 @@ worker listens on this machine only, and a build sends to this machine only.
   --trusted-network               do without a key on other machines (worker and
                                   build): whoever is on the network can read the
                                   code, and put theirs in what you build
-Whoever has the key can do that too: give it to machines you trust, and make a
-new one when one of them no longer is.
+Whoever has the key can do that too: give it to machines you trust. With a key
+for each machine (--key several times, for the worker), the worker says whose
+build it serves, and a machine that is no longer trusted is left out by its key
+alone.
 
 A worker keeps the code it compiled, under the key the build computes for
 each function: a build asks the workers which of its functions they hold before
@@ -155,7 +171,7 @@ executable, and the target and the level of the request.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 23;
+pub const PROTOCOL: u16 = 24;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -203,6 +219,17 @@ pub enum Kind {
     Hello = 8,
     /// The second one.
     Welcome = 9,
+    /// Does the worker hold the object of a unit of C, and is it free
+    /// ([`crate::unit`])?
+    UnitAsk = 10,
+    /// The object, or whether it is free.
+    UnitState = 11,
+    /// A unit of C to compile.
+    Unit = 12,
+    /// Its object.
+    UnitMade = 13,
+    /// A unit of LLVM IR to compile whole; the answer is that of [`Kind::Unit`].
+    UnitIr = 14,
 }
 
 impl Kind {
@@ -217,6 +244,11 @@ impl Kind {
             7 => Some(Kind::Kept),
             8 => Some(Kind::Hello),
             9 => Some(Kind::Welcome),
+            10 => Some(Kind::UnitAsk),
+            11 => Some(Kind::UnitState),
+            12 => Some(Kind::Unit),
+            13 => Some(Kind::UnitMade),
+            14 => Some(Kind::UnitIr),
             _ => None,
         }
     }
@@ -310,42 +342,9 @@ pub struct Request {
     pub fingerprint: String,
     pub target: String,
     pub level: u8,
-    /// The extensions of the processor of x86-64 the code may use
-    /// ([`ryvex_codegen::cpu::Features::names`]): `baseline` by default.
-    pub cpu: String,
-    /// Whether the stack is realigned by every function
-    /// ([`ryvex_codegen::realign`], `-mstackrealign` for i686).
-    pub realign: bool,
-    /// Whether the code of ARMv7 is Thumb-2 ([`ryvex_codegen::thumb`],
-    /// `-mthumb`).
-    pub thumb: bool,
-    /// The version of 32-bit ARM and the convention of its floats
-    /// ([`ryvex_codegen::arm::Profile::name`]): `armv7-a+vfp-hf` by default.
-    pub arm: String,
-    /// Whether rbp is the frame pointer of every function of x86-64
-    /// ([`ryvex_codegen::frame_pointer`], `-fno-omit-frame-pointer`).
-    pub frame_pointer: bool,
-    /// Whether the code of x86-64 may use the bytes below rsp
-    /// ([`ryvex_codegen::red_zone`], not with `-mno-red-zone`).
-    pub red_zone: bool,
-    /// Whether each page of a large frame is touched
-    /// ([`ryvex_codegen::stack_probes`], `-fstack-clash-protection`).
-    pub stack_probes: bool,
-    /// The registers made 0 before a return
-    /// ([`ryvex_codegen::zero_regs::Which::name`], `-fzero-call-used-regs=`),
-    /// `skip` for none.
-    pub zero_regs: String,
-    /// The jumps and the returns that the processor checks
-    /// ([`ryvex_codegen::branch_protection::Protection::byte`]).
-    pub protection: u8,
-    /// Tables of jumps ([`ryvex_codegen::switches::allowed`], not with
-    /// `-fno-jump-tables`).
-    pub jump_tables: bool,
-    /// The alignment of the stack ([`ryvex_codegen::overalign::stack`]).
-    pub stack_align: u8,
-    /// The calls and the returns by thunks
-    /// ([`ryvex_codegen::speculation::Barriers::byte`]).
-    pub speculation: u8,
+    /// What the options of the build set for the backend: the keys have it
+    /// all.
+    pub settings: Settings,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -360,18 +359,7 @@ impl Request {
         w.str(&self.fingerprint);
         w.str(&self.target);
         w.u8(self.level);
-        w.str(&self.cpu);
-        w.bool(self.realign);
-        w.bool(self.thumb);
-        w.str(&self.arm);
-        w.bool(self.frame_pointer);
-        w.bool(self.red_zone);
-        w.bool(self.stack_probes);
-        w.str(&self.zero_regs);
-        w.u8(self.protection);
-        w.bool(self.jump_tables);
-        w.u8(self.stack_align);
-        w.u8(self.speculation);
+        w.raw(self.settings.bytes());
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -387,18 +375,7 @@ impl Request {
         let fingerprint = r.str().map_err(bad)?;
         let target = r.str().map_err(bad)?;
         let level = r.u8().map_err(bad)?;
-        let cpu = r.str().map_err(bad)?;
-        let realign = r.bool().map_err(bad)?;
-        let thumb = r.bool().map_err(bad)?;
-        let arm = r.str().map_err(bad)?;
-        let frame_pointer = r.bool().map_err(bad)?;
-        let red_zone = r.bool().map_err(bad)?;
-        let stack_probes = r.bool().map_err(bad)?;
-        let zero_regs = r.str().map_err(bad)?;
-        let protection = r.u8().map_err(bad)?;
-        let jump_tables = r.bool().map_err(bad)?;
-        let stack_align = r.u8().ok().filter(|n| matches!(n, 8 | 16)).ok_or("a damaged request")?;
-        let speculation = r.u8().map_err(bad)?;
+        let settings = Settings::of_bytes(r.raw().map_err(bad)?.to_vec());
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -406,26 +383,7 @@ impl Request {
         if !r.at_end() {
             return Err("a damaged request (bytes after its end)".into());
         }
-        Ok(Request {
-            fingerprint,
-            target,
-            level,
-            cpu,
-            realign,
-            thumb,
-            arm,
-            frame_pointer,
-            red_zone,
-            stack_probes,
-            zero_regs,
-            protection,
-            jump_tables,
-            stack_align,
-            speculation,
-            backend,
-            module,
-            names,
-        })
+        Ok(Request { fingerprint, target, level, settings, backend, module, names })
     }
 }
 
@@ -484,19 +442,19 @@ pub struct Origin {
 }
 
 impl Origin {
-    fn write(&self, w: &mut Writer) {
+    pub fn write(&self, w: &mut Writer) {
         w.str(&self.fingerprint);
         w.str(&self.target);
         w.u8(self.level);
     }
 
-    fn read(r: &mut Reader) -> Result<Origin, String> {
+    pub fn read(r: &mut Reader) -> Result<Origin, String> {
         let bad = |_| "a damaged request".to_string();
         Ok(Origin { fingerprint: r.str().map_err(bad)?, target: r.str().map_err(bad)?, level: r.u8().map_err(bad)? })
     }
 
     /// Whether this process is of the same build of RYVEX.
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         let expected = fingerprint(&self.target, self.level);
         if self.fingerprint == expected {
             return Ok(());
@@ -593,12 +551,19 @@ impl Give {
     }
 }
 
-/// The SHA-256 of the executable that runs, computed once.
+/// What tells the executable that runs from any other, computed once: the
+/// identifier that the linker made of its contents (the note
+/// `NT_GNU_BUILD_ID`) and its length, else its SHA-256, which takes longer
+/// than what a small file of C is compiled in.
 fn executable_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
         let digest = || -> io::Result<String> {
             let mut file = std::fs::File::open(std::env::current_exe()?)?;
+            if let Some(id) = build_id(&mut file)? {
+                return Ok(format!("{} of {} bytes", ryvex_ir::sha256::to_hex(&id), file.metadata()?.len()));
+            }
+            file.seek(io::SeekFrom::Start(0))?;
             let mut h = ryvex_ir::sha256::Sha256::new();
             let mut buf = vec![0u8; 1 << 20];
             loop {
@@ -613,6 +578,44 @@ fn executable_digest() -> &'static str {
         // An executable that cannot be read matches no other.
         digest().unwrap_or_else(|e| format!("unreadable executable ({e}) of process {}", std::process::id()))
     })
+}
+
+/// The identifier of an ELF executable of 64 bits, little-endian, of 16
+/// bytes at least; `None` for one that has none, and for the other files.
+fn build_id(file: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    const PT_NOTE: u32 = 4;
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let mut head = [0u8; 64];
+    file.read_exact(&mut head)?;
+    if head[..6] != [0x7f, b'E', b'L', b'F', 2, 1] {
+        return Ok(None);
+    }
+    let word = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let long = |b: &[u8], at: usize| u64::from(word(b, at)) | u64::from(word(b, at + 4)) << 32;
+    let count = u16::from_le_bytes([head[56], head[57]]);
+    if head[54..56] != [56, 0] {
+        return Ok(None);
+    }
+    file.seek(io::SeekFrom::Start(long(&head, 32)))?;
+    let mut segments = vec![0u8; 56 * usize::from(count)];
+    file.read_exact(&mut segments)?;
+    for s in segments.as_chunks::<56>().0.iter().filter(|s| word(*s, 0) == PT_NOTE) {
+        let size = long(s, 32).min(1 << 16) as usize;
+        file.seek(io::SeekFrom::Start(long(s, 8)))?;
+        let mut notes = vec![0u8; size];
+        file.read_exact(&mut notes)?;
+        let mut rest = &notes[..];
+        while rest.len() >= 12 {
+            let (name, value) = (word(rest, 0) as usize, word(rest, 4) as usize);
+            let (from, padded) = (12 + name.next_multiple_of(4), value.next_multiple_of(4));
+            let Some(note) = rest.get(from..from + value) else { break };
+            if word(rest, 8) == NT_GNU_BUILD_ID && rest[12..].starts_with(b"GNU\0") && value >= 16 {
+                return Ok(Some(note.to_vec()));
+            }
+            rest = rest.get(from + padded..).unwrap_or_default();
+        }
+    }
+    Ok(None)
 }
 
 /// The fingerprint of what a worker must be to compile for a build: the
@@ -773,34 +776,18 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     if !crate::incremental::per_function(target) {
         return Err(format!("{}: its backend does not compile function by function", target.name()));
     }
-    let level = level_of(req.level).ok_or(format!("unknown level {}", req.level))?;
+    level_of(req.level).ok_or(format!("unknown level {}", req.level))?;
     Origin { fingerprint: req.fingerprint.clone(), target: req.target.clone(), level: req.level }.check()?;
-    // The layout of the code of a build at that level (the keys have it).
-    let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
-    // And the extensions of the processor the build allows (the keys have
-    // them too).
-    let cpu = ryvex_codegen::cpu::Features::parse_names(&req.cpu)
-        .ok_or(format!("the extensions of the processor of the request ({}) are unknown here", req.cpu))?;
-    let _cpu = ryvex_codegen::cpu::scoped(cpu);
-    // And the realignment of the stack (the keys have it too).
-    let _realign = ryvex_codegen::realign::scoped(req.realign);
-    // And the instruction set of ARMv7 (the keys have it too).
-    let _thumb = ryvex_codegen::thumb::scoped(req.thumb);
-    // And the version of 32-bit ARM and its floats (the keys have them too).
-    let arm = ryvex_codegen::arm::Profile::parse_name(&req.arm)
-        .ok_or(format!("the version of ARM of the request ({}) is unknown here", req.arm))?;
-    let _arm = ryvex_codegen::arm::scoped(arm);
-    // And the frame pointer of x86-64 (the keys have it too).
-    let _frame = ryvex_codegen::frame_pointer::scoped(req.frame_pointer);
-    let _zone = ryvex_codegen::red_zone::scoped(req.red_zone);
-    let _probes = ryvex_codegen::stack_probes::scoped(req.stack_probes);
-    let _zeros = ryvex_codegen::zero_regs::scoped(ryvex_codegen::zero_regs::Which::named(&req.zero_regs)?);
-    let protection = ryvex_codegen::branch_protection::Protection::from_byte(req.protection);
-    let _protection = ryvex_codegen::branch_protection::scoped(protection.ok_or("a protection of no name")?);
-    let _tables = ryvex_codegen::switches::scoped(req.jump_tables);
-    let _stack = ryvex_codegen::overalign::scoped(req.stack_align.into());
-    let barriers = ryvex_codegen::speculation::Barriers::from_byte(req.speculation);
-    let _barriers = ryvex_codegen::speculation::scoped(barriers.ok_or("thunks of no name")?);
+    req.settings.with(|| compile_with_settings(req, target, kept))
+}
+
+/// [`compile_request_with`], once the settings of the request are those of
+/// this thread.
+fn compile_with_settings(
+    req: &Request,
+    target: Target,
+    kept: &Arc<WorkerCache>,
+) -> Result<(Vec<Compiled>, Vec<bool>), String> {
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -866,6 +853,17 @@ pub enum Done {
         kept: usize,
         given: usize,
     },
+    /// It said whether it holds a unit, and whether it is free.
+    UnitState {
+        held: bool,
+        free: bool,
+    },
+    /// It gave the object of a unit, or let the build compile it
+    /// (`made`).
+    Unit {
+        made: bool,
+        from_cache: bool,
+    },
     Refused,
 }
 
@@ -888,17 +886,21 @@ impl Answer {
 /// The answer of a worker that keeps nothing to a frame: never a panic.
 #[cfg(test)]
 pub fn answer(kind: Kind, payload: &[u8]) -> (Kind, Vec<u8>) {
-    let answer = answer_with(kind, payload, &Arc::new(WorkerCache::none()), false);
+    let answer = answer_with(kind, payload, &Arc::new(WorkerCache::none()), false, true);
     (answer.kind, answer.payload)
 }
 
-/// The answer of a worker to a frame, with what it keeps, and whether it
-/// `takes` what builds give: never a panic.
-pub fn answer_with(kind: Kind, payload: &[u8], kept: &Arc<WorkerCache>, takes: bool) -> Answer {
+/// The answer of a worker to a frame, with what it keeps, whether it
+/// `takes` what builds give, and whether it is `free` to compile more: never
+/// a panic.
+pub fn answer_with(kind: Kind, payload: &[u8], kept: &Arc<WorkerCache>, takes: bool, free: bool) -> Answer {
     let answer = match kind {
         Kind::Request => answer_request(payload, kept),
         Kind::Ask => answer_ask(payload, kept, takes),
         Kind::Give => answer_give(payload, kept, takes),
+        Kind::UnitAsk => unit::answer_question(payload, kept, free),
+        Kind::Unit => unit::answer_unit(payload, kept),
+        Kind::UnitIr => unit::answer_ir(payload, kept),
         _ => Err(format!("a worker answers requests, not frames of kind {kind:?}")),
     };
     answer.unwrap_or_else(|e| Answer::refused(&e))
@@ -989,6 +991,11 @@ impl Slots {
         *free -= 1;
     }
 
+    /// Whether one more would compile at once.
+    fn any(&self) -> bool {
+        *self.free.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
     fn give(&self) {
         *self.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.freed.notify_one();
@@ -1040,7 +1047,9 @@ fn prologue() -> Vec<u8> {
 pub struct Service {
     slots: Slots,
     kept: Arc<WorkerCache>,
-    key: Option<Key>,
+    /// The keys of its builds, each with the name of its file; none: it
+    /// speaks in clear.
+    keys: Vec<(String, Key)>,
     /// Whether it keeps what builds give.
     takes: bool,
     quiet: bool,
@@ -1048,11 +1057,17 @@ pub struct Service {
 
 impl Service {
     /// `threads` compile at once. What builds give is kept from those that
-    /// have the key only, and not with `own_code_only`.
-    pub fn new(threads: usize, kept: Arc<WorkerCache>, key: Option<Key>, own_code_only: bool, quiet: bool) -> Service {
-        let takes = key.is_some() && kept.keeps() && !own_code_only;
+    /// have a key only, and not with `own_code_only`.
+    pub fn new(
+        threads: usize,
+        kept: Arc<WorkerCache>,
+        keys: Vec<(String, Key)>,
+        own_code_only: bool,
+        quiet: bool,
+    ) -> Service {
+        let takes = !keys.is_empty() && kept.keeps() && !own_code_only;
         let slots = Slots { free: Mutex::new(threads.max(1)), freed: Condvar::new() };
-        Service { slots, kept, key, takes, quiet }
+        Service { slots, kept, keys, takes, quiet }
     }
 
     fn say(&self, line: String) {
@@ -1077,7 +1092,7 @@ impl Service {
     fn talk(&self, stream: &TcpStream, peer: &str) -> Result<(), String> {
         let deadline = Cell::new(Instant::now() + WORKER_TIMEOUT);
         let mut wire = Wire { stream, deadline: &deadline };
-        let Some(key) = &self.key else {
+        if self.keys.is_empty() {
             let (kind, len) = read_header(&mut wire)?;
             if kind == Kind::Hello {
                 return Err(
@@ -1087,7 +1102,7 @@ impl Service {
             let payload = read_payload(&mut wire, len, MAX_FRAME)?;
             self.answer(&mut wire, &deadline, peer, kind, &payload);
             return Ok(());
-        };
+        }
         // Until it has shown the key, a peer has little time and little room.
         deadline.set(Instant::now() + HANDSHAKE_TIMEOUT);
         let (kind, len) = read_header(&mut wire)?;
@@ -1097,8 +1112,17 @@ impl Service {
                 .into());
         }
         let hello = read_payload(&mut wire, len, channel::HANDSHAKE)?;
-        let mut handshake = Handshake::new(key, &prologue())?;
-        let (_, welcome) = handshake.answer_first(&hello, &[]).map_err(|e| format!("the build: {e}"))?;
+        // The key of the build is the one its message is right for.
+        let mut found = Err("no key".to_string());
+        for (name, key) in &self.keys {
+            let mut handshake = Handshake::new(key, &prologue())?;
+            found = handshake.answer_first(&hello, &[]).map(|(_, welcome)| (name, handshake, welcome));
+            if found.is_ok() {
+                break;
+            }
+        }
+        let (name, handshake, welcome) = found.map_err(|e| format!("the build: {e}"))?;
+        let peer = if self.keys.len() > 1 { &format!("{peer} (the key {name})") } else { peer };
         write_frame(&mut wire, Kind::Welcome, &welcome).map_err(|e| format!("the handshake: {e}"))?;
         deadline.set(Instant::now() + WORKER_TIMEOUT);
         let mut channel = handshake.of_worker(wire);
@@ -1116,11 +1140,11 @@ impl Service {
     fn answer(&self, to: &mut impl Write, deadline: &Cell<Instant>, peer: &str, kind: Kind, payload: &[u8]) {
         let started = Instant::now();
         // Looking up and keeping cost little: only what compiles waits.
-        let compiles = kind == Kind::Request;
+        let compiles = matches!(kind, Kind::Request | Kind::Unit | Kind::UnitIr);
         if compiles {
             self.slots.take();
         }
-        let answer = answer_with(kind, payload, &self.kept, self.takes);
+        let answer = answer_with(kind, payload, &self.kept, self.takes, self.slots.any());
         if compiles {
             self.slots.give();
         }
@@ -1132,6 +1156,17 @@ impl Service {
             }
             Done::Held { held, asked } => format!("held {held} of the {asked} functions {peer} asks for"),
             Done::Kept { kept, given } => format!("keeps {kept} of the {given} functions {peer} gives"),
+            Done::UnitState { held: true, .. } => format!("held the unit {peer} asks for"),
+            Done::UnitState { free, .. } => format!("is {} for {peer}", if free { "free" } else { "busy" }),
+            Done::Unit { made, from_cache } => {
+                let seconds = started.elapsed().as_secs_f64();
+                let what = match (made, from_cache) {
+                    (true, true) => "from its cache",
+                    (true, false) => "compiled",
+                    (false, _) => "left to the build, for what is to be said of it",
+                };
+                format!("a unit for {peer} in {seconds:.2}s, {what}")
+            }
         });
         // As long for the build to take the answer as it had to ask.
         deadline.set(Instant::now() + WORKER_TIMEOUT);
@@ -1207,7 +1242,7 @@ pub fn spawn_local(n: usize) -> Result<Vec<String>, String> {
         addresses.push(listener.local_addr().map_err(|e| e.to_string())?.to_string());
         std::thread::Builder::new()
             .name("ryvex-local-worker".into())
-            .spawn(move || serve(listener, Service::new(1, Arc::new(WorkerCache::none()), None, false, true)))
+            .spawn(move || serve(listener, Service::new(1, Arc::new(WorkerCache::none()), vec![], false, true)))
             .map_err(|e| format!("a local worker: {e}"))?;
     }
     Ok(addresses)
@@ -1271,7 +1306,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut listen = None;
-    let mut key = None;
+    let mut keys: Vec<PathBuf> = vec![];
     let (mut trusted_network, mut own_code_only) = (false, false);
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut cache = worker_cache::Options::default();
@@ -1279,7 +1314,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         let a = args.remove(0);
         match a.as_str() {
             "--listen" if !args.is_empty() => listen = Some(args.remove(0)),
-            "--key" if !args.is_empty() => key = Some(PathBuf::from(args.remove(0))),
+            "--key" if !args.is_empty() => keys.push(args.remove(0).into()),
             "--trusted-network" => trusted_network = true,
             "--own-code-only" => own_code_only = true,
             "--threads" if !args.is_empty() => {
@@ -1296,7 +1331,14 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         }
     }
     let listen = listen.ok_or("ryvex worker: --listen ADDR, such as 127.0.0.1:7070")?;
-    let trust = Trust::new(read_key(key)?, trusted_network)?;
+    let trust = Trust::new(read_key(keys.first().cloned())?, trusted_network)?;
+    let mut known: Vec<(String, Key)> = vec![];
+    for file in &keys {
+        known.push((file.display().to_string(), Key::read(file)?));
+    }
+    if let (Some(key), true) = (&trust.key, known.is_empty()) {
+        known.push((KEY_VARIABLE.to_string(), key.clone()));
+    }
     let cannot = |e: io::Error| format!("cannot listen on {listen}: {e}");
     // Checked before anything listens.
     let addresses: Vec<SocketAddr> = listen.to_socket_addrs().map_err(cannot)?.collect();
@@ -1315,14 +1357,15 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     // Computed now, so that the first request does not wait for it.
     let _ = executable_digest();
     eprintln!("     ryvex worker listening on {addr} ({threads} at once, ryvex {})", reuse::VERSION);
-    let who = match (&trust.key, trust.network) {
-        (Some(_), _) => "encrypted, for the builds that have its key",
-        (None, false) => "in clear, for this machine only (no key)",
-        (None, true) => "in clear, for whoever reaches it (--trusted-network)",
+    let who = match (known.len(), trust.network) {
+        (0, false) => "in clear, for this machine only (no key)",
+        (0, true) => "in clear, for whoever reaches it (--trusted-network)",
+        (1, _) => "encrypted, for the builds that have its key",
+        (n, _) => &format!("encrypted, for the builds that have one of its {n} keys"),
     };
     eprintln!("     ryvex worker: {who}");
     eprintln!("     ryvex worker: {}", kept.describe());
-    serve(listener, Service::new(threads, kept.clone(), trust.key, own_code_only, false));
+    serve(listener, Service::new(threads, kept.clone(), known, own_code_only, false));
     kept.close();
     eprintln!("     ryvex worker stopped");
     Ok(ExitCode::from(130))
@@ -1378,6 +1421,25 @@ pub fn take_options(args: &mut Vec<String>) -> Result<Option<Options>, String> {
     Ok(Some(Options { workers, jobs, timeout, trust }))
 }
 
+/// The variable that names the workers of `ryvex cc`, `ryvex c++` and
+/// `ryvex swiftc`, whose commands are those of a `make`.
+const WORKERS_VARIABLE: &str = "RYVEX_WORKERS";
+
+/// The workers of the units of `ryvex cc`, `ryvex c++` and `ryvex swiftc`:
+/// those of `--workers`, else of `RYVEX_WORKERS`, with the options of [`take_options`]. What goes wrong with
+/// those of the variable is said with `explain` only: a script that tries
+/// a compiler takes what it says for a warning.
+pub fn take_unit_options(args: &mut Vec<String>, explain: bool) -> Result<Option<unit::Workers>, String> {
+    let named = args.iter().any(|a| a == "--workers");
+    if args.iter().any(|a| a == "--jobs") {
+        return Err("--jobs is for ryvex ir build: make -jN compiles several files at once".into());
+    }
+    if !named && let Some(list) = std::env::var(WORKERS_VARIABLE).ok().filter(|l| !l.is_empty()) {
+        args.extend(["--workers".to_string(), list]);
+    }
+    Ok(take_options(args)?.map(|options| unit::Workers::new(options, explain, named)))
+}
+
 /// Connects to a worker, at the first of its addresses that answers.
 fn connect(addr: &str, trust: &Trust, deadline: Instant) -> Result<TcpStream, String> {
     let sockets: Vec<SocketAddr> = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?.collect();
@@ -1406,7 +1468,7 @@ fn connect(addr: &str, trust: &Trust, deadline: Instant) -> Result<TcpStream, St
 /// Sends a frame to a worker and reads its answer, in an encrypted channel
 /// when there is a key: in clear, nothing of the frame is sent then, and
 /// nothing that is read is believed. A refusal is an error.
-fn converse(
+pub fn converse(
     addr: &str,
     trust: &Trust,
     kind: Kind,
@@ -1722,20 +1784,7 @@ impl Client {
         let (target, level) = (&self.target, self.level);
         // The threads that send the requests do not compile: the
         // extensions of this one go with each.
-        let cpu = ryvex_codegen::cpu::current().names();
-        let cpu = &cpu;
-        let realign = ryvex_codegen::realign::current();
-        let thumb = ryvex_codegen::thumb::current();
-        let arm = ryvex_codegen::arm::current().name();
-        let arm = &arm;
-        let frame_pointer = ryvex_codegen::frame_pointer::current();
-        let red_zone = ryvex_codegen::red_zone::allowed();
-        let stack_probes = ryvex_codegen::stack_probes::current();
-        let zero_regs = ryvex_codegen::zero_regs::current().map_or("skip", |w| w.name());
-        let protection = ryvex_codegen::branch_protection::current().byte();
-        let jump_tables = ryvex_codegen::switches::allowed();
-        let stack_align = ryvex_codegen::overalign::stack() as u8;
-        let speculation = ryvex_codegen::speculation::current().byte();
+        let settings = &Settings::current();
         // The threads of this process are spoken to in clear.
         let clear = Trust::default();
         let results: Vec<(usize, Option<Exchanged>)> = std::thread::scope(|scope| {
@@ -1753,18 +1802,7 @@ impl Client {
                             fingerprint: fingerprint.clone(),
                             target: target.clone(),
                             level,
-                            cpu: cpu.clone(),
-                            realign,
-                            thumb,
-                            arm: arm.clone(),
-                            frame_pointer,
-                            red_zone,
-                            stack_probes,
-                            zero_regs: zero_regs.into(),
-                            protection,
-                            jump_tables,
-                            stack_align,
-                            speculation,
+                            settings: settings.clone(),
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1910,18 +1948,7 @@ b0:
             fingerprint: fingerprint(&target.name(), 2),
             target: target.name(),
             level: 2,
-            cpu: "baseline".into(),
-            realign: false,
-            thumb: false,
-            arm: ryvex_codegen::arm::Profile::DEFAULT.name(),
-            frame_pointer: false,
-            red_zone: true,
-            stack_probes: false,
-            zero_regs: "skip".into(),
-            protection: 0,
-            speculation: 0,
-            jump_tables: true,
-            stack_align: 16,
+            settings: Settings::current(),
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),
@@ -1982,136 +2009,91 @@ b0:
         }
     }
 
-    /// The extensions of the processor go with a request: the worker makes
-    /// the code of a build with `-msse4.1`, whose keys are not those of
-    /// the baseline.
+    /// Every setting goes with a request: the worker makes the code of a
+    /// build with it, whose keys are not those of a build without.
     #[test]
-    fn the_extensions_of_the_processor_go_with_a_request() {
-        use ryvex_codegen::cpu::{self, Features};
+    fn the_settings_go_with_a_request() {
+        use ryvex_codegen::*;
+        use std::any::Any;
         let m = ryvex_ir::parse::module(
-            "fn @mul(i32x4, i32x4) -> i32x4 {
+            r#"data mut @far align 8 = "\x05\x00\x00\x00"
+fn @f(i32, i32) -> i32 {
 b0:
-  v0:i32x4 = param 0
-  v1:i32x4 = param 1
-  v2:i32x4 = vmul v0, v1
-  ret v2
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = mul v0, v1
+  v3:i32 = call @other(v2)
+  v4:ptr = addr @far
+  v5:i32 = load v4
+  v6:i32 = add v3, v5
+  v7:i32 = add v6, v0
+  switch v7, [0: b1, 1: b2, 2: b3, 3: b1, 4: b2, 5: b3, 6: b1, 7: b2], b3
+b1:
+  v8:i32 = call @other(v0)
+  ret v8
+b2:
+  ret v1
+b3:
+  ret v7
 }
-",
+"#,
         )
         .unwrap();
-        let target = x64();
-        let sse41 = Features::BASELINE.with(Features::SSE4_1);
-        let baseline = local(&m, target);
-        let here = cpu::with(sse41, || local(&m, target));
-        assert!(here.keys().all(|k| !baseline.contains_key(k)));
-        let mut req = request(&m, target, &[0], "x86_64-linux");
-        req.cpu = sse41.names();
-        let back = Request::from_bytes(&req.to_bytes()).unwrap();
-        assert_eq!(back, req);
-        let compiled = compile_request(&back).unwrap();
-        assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
-        req.cpu = "avx512f".into();
-        assert!(compile_request(&req).unwrap_err().contains("avx512f"));
-    }
-
-    /// The registers made 0 before a return go with a request: the worker
-    /// gives the code of a build with `-fzero-call-used-regs=`, whose keys
-    /// are not those of a build without.
-    #[test]
-    fn the_registers_made_zero_go_with_a_request() {
-        use ryvex_codegen::zero_regs::{Which, scoped};
-        let m = ryvex_ir::parse::module(
-            "fn @product(i64, i64) -> i64 {
-b0:
-  v0:i64 = param 0
-  v1:i64 = param 1
-  v2:i64 = mul v0, v1
-  ret v2
-}
-",
-        )
-        .unwrap();
-        let target = Target::parse("x86_64-linux").unwrap();
-        let plain = local(&m, target);
-        let here = {
-            let _zeros = scoped(Which::named("used-gpr").unwrap());
-            local(&m, target)
-        };
-        assert!(here.keys().all(|k| !plain.contains_key(k)));
-        let mut req = request(&m, target, &[0], "x86_64-linux");
-        for (name, wanted, other) in [("used-gpr", &here, &plain), ("skip", &plain, &here)] {
-            req.zero_regs = name.into();
-            assert_eq!(Request::from_bytes(&req.to_bytes()).unwrap(), req);
-            let compiled = compile_request(&req).unwrap();
-            assert_eq!(wanted.get(&compiled[0].key), Some(&compiled[0].code));
-            assert!(!other.contains_key(&compiled[0].key));
+        type Setting = fn() -> Box<dyn Any>;
+        let settings: [(&str, &str, Setting); 14] = [
+            ("x86_64-linux", "extensions", || Box::new(cpu::scoped(cpu::Features::BASELINE.with(cpu::Features::AVX2)))),
+            ("x86_64-linux", "registers made 0", || {
+                Box::new(zero_regs::scoped(zero_regs::Which::named("used-gpr").unwrap()))
+            }),
+            ("x86_64-linux", "frame pointer", || Box::new(frame_pointer::scoped(true))),
+            ("x86_64-linux", "red zone", || Box::new(red_zone::scoped(false))),
+            ("x86_64-linux", "probes", || Box::new(stack_probes::scoped(true))),
+            ("x86_64-linux", "tables", || Box::new(switches::scoped(false))),
+            ("x86_64-linux", "stack", || Box::new(overalign::scoped(8))),
+            ("x86_64-linux", "protection", || {
+                Box::new(branch_protection::scoped(branch_protection::Protection::from_byte(1).unwrap()))
+            }),
+            ("x86_64-linux", "thunks", || Box::new(speculation::scoped(speculation::Barriers::from_byte(1).unwrap()))),
+            ("x86_64-linux", "layout", || Box::new(layout::scoped(layout::Layout::PLAIN))),
+            ("x86_64-linux", "position", || {
+                let hidden = ["other".to_string()];
+                Box::new(crate::cc::Positioned::new(pic::Position::new(pic::Model::Pic, hidden)))
+            }),
+            ("i686-linux", "realignment", || Box::new(realign::scoped(true))),
+            ("armv7-linux", "Thumb-2", || Box::new(thumb::scoped(true))),
+            ("armv7-linux", "version of ARM", || {
+                Box::new(arm::scoped(arm::Profile::parse_name("armv6+vfp-hf").unwrap()))
+            }),
+        ];
+        for (name, what, set) in settings {
+            let target = Target::parse(name).unwrap();
+            let at = m.functions.iter().position(|f| f.name == "f").unwrap();
+            let plain = (local(&m, target), request(&m, target, &[at], name));
+            let with = {
+                let _set = set();
+                (local(&m, target), request(&m, target, &[at], name))
+            };
+            assert!(with.0.keys().all(|k| !plain.0.contains_key(k)), "{what}: the same keys");
+            for (code, req) in [plain, with] {
+                let back = Request::from_bytes(&req.to_bytes()).unwrap();
+                assert_eq!(back, req, "{what}");
+                let compiled = compile_request(&back).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(code.get(&compiled[0].key), Some(&compiled[0].code), "{what}");
+                assert_eq!(Settings::current(), request(&m, target, &[at], name).settings, "{what}: left behind");
+            }
         }
-        req.zero_regs = "some".into();
-        assert!(compile_request(&req).is_err());
-    }
-
-    /// The realignment of the stack goes with a request: the worker makes
-    /// the code of a build of i686 with `-mstackrealign`, whose keys are
-    /// not those of a build without.
-    #[test]
-    fn the_realignment_of_the_stack_goes_with_a_request() {
-        use ryvex_codegen::realign;
-        let m = ryvex_ir::parse::module(
-            "fn @twice(i32) -> i32 {
-b0:
-  v0:i32 = param 0
-  v1:i32 = call @other(v0)
-  v2:i32 = add v1, v0
-  ret v2
-}
-",
-        )
-        .unwrap();
-        let target = Target::parse("i686-linux").unwrap();
-        let plain = local(&m, target);
-        let here = realign::with(true, || local(&m, target));
-        assert!(here.keys().all(|k| !plain.contains_key(k)));
-        let mut req = request(&m, target, &[0], "i686-linux");
-        req.realign = true;
-        let back = Request::from_bytes(&req.to_bytes()).unwrap();
-        assert_eq!(back, req);
-        let compiled = compile_request(&back).unwrap();
-        assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
-        req.realign = false;
-        let compiled = compile_request(&req).unwrap();
-        assert_eq!(plain.get(&compiled[0].key), Some(&compiled[0].code));
-    }
-
-    /// Thumb-2 goes with a request: the worker makes the code of a build of
-    /// ARMv7 with `-mthumb`, whose keys are not those of a build in A32.
-    #[test]
-    fn thumb_goes_with_a_request() {
-        use ryvex_codegen::thumb;
-        let m = ryvex_ir::parse::module(
-            "fn @twice(i32) -> i32 {
-b0:
-  v0:i32 = param 0
-  v1:i32 = call @other(v0)
-  v2:i32 = add v1, v0
-  ret v2
-}
-",
-        )
-        .unwrap();
-        let target = Target::parse("armv7-linux").unwrap();
-        let plain = local(&m, target);
-        let here = thumb::with(true, || local(&m, target));
-        assert!(here.keys().all(|k| !plain.contains_key(k)));
-        let mut req = request(&m, target, &[0], "armv7-linux");
-        req.thumb = true;
-        let back = Request::from_bytes(&req.to_bytes()).unwrap();
-        assert_eq!(back, req);
-        let compiled = compile_request(&back).unwrap();
-        assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
-        req.thumb = false;
-        let compiled = compile_request(&req).unwrap();
-        assert_eq!(plain.get(&compiled[0].key), Some(&compiled[0].code));
-        assert_ne!(here.values().next(), plain.values().next());
+        // A setting of another RYVEX, or none.
+        let mut req = request(&m, x64(), &[0], "x86_64-linux");
+        let bytes = req.settings.bytes().to_vec();
+        let unknown = String::from_utf8_lossy(&bytes).replacen("baseline", "avx512zz", 1);
+        if unknown.len() == bytes.len() {
+            req.settings = Settings::of_bytes(unknown.into_bytes());
+            assert!(compile_request(&req).unwrap_err().contains("avx512zz"));
+        }
+        for cut in 0..bytes.len() {
+            req.settings = Settings::of_bytes(bytes[..cut].to_vec());
+            assert!(compile_request(&req).is_err(), "{cut}");
+        }
     }
 
     #[test]
@@ -2229,7 +2211,8 @@ b0:
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let kept = Arc::new(WorkerCache::open(&Default::default(), Default::default()).unwrap());
-        let service = Service::new(2, kept.clone(), key.cloned(), own_code_only, true);
+        let keys = key.map(|k| ("key".to_string(), k.clone())).into_iter().collect();
+        let service = Service::new(2, kept.clone(), keys, own_code_only, true);
         std::thread::spawn(move || serve(listener, service));
         (address, kept)
     }
@@ -2477,7 +2460,11 @@ b0:
         let mut rng = ryvex_fuzz::Rng::new(23);
         for (kind, bytes) in [(Kind::Ask, asked.to_bytes()), (Kind::Give, given.to_bytes())] {
             for cut in 0..bytes.len() {
-                assert_eq!(answer_with(kind, &bytes[..cut], &kept, true).kind, Kind::Refused, "{kind:?} at {cut}");
+                assert_eq!(
+                    answer_with(kind, &bytes[..cut], &kept, true, true).kind,
+                    Kind::Refused,
+                    "{kind:?} at {cut}"
+                );
             }
             for _ in 0..500 {
                 let mut bad = bytes.clone();
@@ -2485,7 +2472,7 @@ b0:
                     let at = (rng.bits() as usize) % bad.len();
                     bad[at] = rng.bits() as u8;
                 }
-                let _ = answer_with(kind, &bad, &kept, true);
+                let _ = answer_with(kind, &bad, &kept, true, true);
                 let _ = Held::from_bytes(&bad);
             }
         }

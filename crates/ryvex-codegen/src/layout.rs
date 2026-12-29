@@ -116,6 +116,14 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// The layout of a byte that [`Layout::key`] gives.
+    pub fn of_key(key: u8) -> Option<Layout> {
+        let on = |bit: u8| key >> bit & 1 != 0;
+        (key < 16).then(|| Layout { loops: on(0), branches: on(1), cold: on(2), aarch64_loops: on(3) })
+    }
+}
+
 impl Default for Layout {
     fn default() -> Layout {
         Layout::OPTIMIZED

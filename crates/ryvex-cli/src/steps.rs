@@ -43,6 +43,8 @@ impl Driver {
 pub struct Steps {
     pub shown: bool,
     pub dry: bool,
+    /// The workers that make the objects of the LLVM IR.
+    pub workers: Option<crate::unit::Workers>,
 }
 
 /// A word of a command line, quoted where a shell needs it.
@@ -79,7 +81,7 @@ impl Steps {
     }
 
     /// The object of a file of LLVM IR, by RYVEX: `name` is the source it
-    /// comes from, `options` those of `ryvex ir build` (the level, the
+    /// comes from, `options` those of `ryvex ir build` (the level, `-g`, the
     /// cache).
     pub fn ryvex(&self, driver: &Driver, ll: &Path, name: &str, options: &[String], out: &Path) -> Result<(), Stop> {
         let ll = ll.to_string_lossy().into_owned();
@@ -89,6 +91,15 @@ impl Steps {
         self.show("ryvex", &args);
         if self.dry {
             return Ok(());
+        }
+        if let Some(workers) = &self.workers {
+            let level = options.iter().find_map(|o| Some(o.strip_prefix("-O")?.parse().unwrap_or(2)));
+            let text = std::fs::read_to_string(&ll).map_err(|e| format!("cannot read {ll}: {e}"))?;
+            let debug = options.iter().any(|o| o == "-g");
+            if let Some(object) = workers.make_ir(text, level.unwrap_or(2), debug, name) {
+                return std::fs::write(out, object)
+                    .map_err(|e| Stop::Message(format!("{}: cannot write {}: {e}", driver.name, out.display())));
+            }
         }
         crate::ir::object_of(&ll, name, args.split_off(3)).map_err(|e| {
             // The file of LLVM IR is gone when the message is read.
@@ -109,7 +120,7 @@ impl Scratch {
         let base = std::env::temp_dir();
         for i in 0..1000 {
             let dir = base.join(format!("ryvex-{driver}-{}-{i}", std::process::id()));
-            match std::fs::create_dir(&dir) {
+            match private_dir(&dir) {
                 Ok(()) => return Ok(Scratch(dir, ryvex_cache::interrupt::Careful::new())),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
@@ -127,6 +138,14 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A new directory only its owner can read, where that can be said.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// The name of a source without its directory and its extension.

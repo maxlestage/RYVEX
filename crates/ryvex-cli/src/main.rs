@@ -26,11 +26,13 @@ mod llvm_build;
 mod lsp;
 mod mingw;
 mod session;
+mod settings;
 mod steps;
 mod swiftc;
 mod targets;
 mod tools;
 mod tune;
+mod unit;
 mod watch;
 mod worker_cache;
 

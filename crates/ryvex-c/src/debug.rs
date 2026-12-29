@@ -295,9 +295,10 @@ mod tests {
             assert!(seen.contains(&line), "{line}: {seen:?}");
         }
         assert_eq!(f.lines.terms.len(), code.blocks.len());
-        // A macro: on the line of its use.
+        // A macro: on the line of its use. What is after the last statement is
+        // on the line of the brace.
         let helper = info.functions.iter().find(|f| f.name == "helper").unwrap();
-        assert!(!helper.external && helper.lines.insts.iter().all(|&l| l == 0 || l == 3 || l == 5));
+        assert!(!helper.external && helper.lines.insts.iter().all(|&l| matches!(l, 0 | 3 | 5 | 6)));
         // The variables of the unit.
         assert_eq!(info.globals.iter().map(|g| (g.name.as_str(), g.line)).collect::<Vec<_>>(), [("total", 2)]);
     }
