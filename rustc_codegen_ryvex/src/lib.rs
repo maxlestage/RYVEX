@@ -63,6 +63,7 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
@@ -87,12 +88,16 @@ mod wide;
 
 use std::any::Any;
 
+use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
+use rustc_codegen_ssa::back::link::link_binary;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::OutputFilenames;
+use rustc_session::config::{Lto, OutputFilenames};
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
+use rustc_structures::CrateType;
 use rustc_target::spec::Arch;
 use ryvex_codegen::cpu::Features;
 
@@ -188,6 +193,27 @@ impl CodegenBackend for RyvexBackend {
         _crate_info: &CrateInfo,
     ) -> CompiledModules {
         *pending_lto.downcast::<CompiledModules>().expect("RYVEX returns compiled modules")
+    }
+
+    /// Links the crate. With `-C lto`, rustc takes the objects of the other
+    /// crates for part of what the backend wrote; RYVEX optimizes each crate
+    /// alone, so theirs are linked as without it.
+    fn link(
+        &self,
+        sess: &Session,
+        compiled_modules: CompiledModules,
+        mut crate_info: CrateInfo,
+        metadata: EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        if matches!(sess.lto(), Lto::Fat | Lto::Thin) {
+            if !sess.target.requires_lto && !crate_info.crate_types.iter().all(|t| *t == CrateType::Rlib) {
+                sess.dcx().note("RYVEX optimizes each crate alone: `-C lto` is without effect");
+            }
+            // The crates that rustc knows to be out of LTO.
+            crate_info.is_no_builtins.extend(crate_info.used_crates.iter().copied());
+        }
+        link_binary(sess, &ArArchiveBuilderBuilder, compiled_modules, crate_info, metadata, outputs, self.name());
     }
 
     fn print_version(&self) {

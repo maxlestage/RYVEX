@@ -65,6 +65,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             let op = OpRef { val: OpVal::Imm(v), layout: dest.layout };
             fx.store_to(op, dest);
         };
+        if let Some(r) = self.on_scalars(name, &ops, dest.layout) {
+            self.store_to(r, dest);
+            return true;
+        }
         match name {
             "abort" | "abort_immediate" | "breakpoint" | "unreachable" => self.trap(),
             "caller_location" => {
@@ -125,72 +129,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let align = if name == "unaligned_volatile_store" { Align::ONE } else { ops[1].layout.align };
                 self.store_volatile(ops[1], p, align);
             }
-            "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse" => {
-                if repr(ops[0].layout) == Repr::Mem {
-                    let r = self.wide_bit_intrinsic(name, ops[0], dest.layout);
-                    self.store_to(r, dest);
-                    return true;
-                }
-                let x = self.imm(ops[0]);
-                let r = self.bit_intrinsic(name, x);
-                let r = match repr(dest.layout) {
-                    Repr::Scalar(t) => self.int_resize(r, t, false),
-                    _ => r,
-                };
-                result(self, r);
-            }
-            "rotate_left" | "rotate_right" => {
-                if repr(ops[0].layout) == Repr::Mem {
-                    let s = self.imm(ops[1]);
-                    let r = self.wide_rotate(name == "rotate_left", ops[0], s, dest.layout);
-                    self.store_to(r, dest);
-                    return true;
-                }
-                let x = self.imm(ops[0]);
-                let t = self.ty(x);
-                let s = self.imm(ops[1]);
-                let s = self.int_resize(s, t, false);
-                let mask = self.iconst(t, t.bits() as i64 - 1);
-                let s = self.bin(BinOp::And, s, mask);
-                let bits = self.iconst(t, t.bits() as i64);
-                let back = self.bin(BinOp::Sub, bits, s);
-                let back = self.bin(BinOp::And, back, mask);
-                let (first, second) =
-                    if name == "rotate_left" { (BinOp::Shl, BinOp::LShr) } else { (BinOp::LShr, BinOp::Shl) };
-                let a = self.bin(first, x, s);
-                let b = self.bin(second, x, back);
-                let r = self.bin(BinOp::Or, a, b);
-                result(self, r);
-            }
             "exact_div" | "unchecked_div" | "unchecked_rem" => {
                 let op = if name == "unchecked_rem" { mir::BinOp::Rem } else { mir::BinOp::Div };
                 let r = self.codegen_binop(op, ops[0], ops[1], dest.layout);
                 self.store_to(r, dest);
-            }
-            "saturating_add" | "saturating_sub" => {
-                if repr(ops[0].layout) == Repr::Mem {
-                    return false;
-                }
-                let signed = ops[0].layout.ty.is_signed();
-                let x = self.imm(ops[0]);
-                let y = self.imm(ops[1]);
-                let t = self.ty(x);
-                let op =
-                    if name == "saturating_add" { mir::BinOp::AddWithOverflow } else { mir::BinOp::SubWithOverflow };
-                let (r, of) = self.overflowing(op, x, y, signed);
-                let sat = if signed {
-                    let zero = self.iconst(t, 0);
-                    let neg = self.bx().icmp(ICond::Slt, x, zero);
-                    let min = self.iconst(t, 1i64 << (t.bits() - 1));
-                    let max = self.iconst(t, (1i64 << (t.bits() - 1)).wrapping_sub(1));
-                    self.bx().select(neg, min, max)
-                } else if name == "saturating_add" {
-                    self.iconst(t, -1)
-                } else {
-                    self.iconst(t, 0)
-                };
-                let r = self.bx().select(of, sat, r);
-                result(self, r);
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let size = self.layout(gargs.type_at(0)).size.bytes().max(1);
@@ -259,7 +201,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "float_to_int_unchecked" => {
                 let x = self.imm(ops[0]);
                 let Repr::Scalar(t) = repr(dest.layout) else {
-                    self.unsupported("float_to_int_unchecked to 128 bits");
+                    match self.wide_float_cast(mir::CastKind::FloatToInt, ops[0], dest.layout) {
+                        Some(r) => self.store_to(r, dest),
+                        None => self.unsupported("float_to_int_unchecked of these types"),
+                    }
                     return true;
                 };
                 let c = if dest.layout.ty.is_signed() { CastOp::FToSI } else { CastOp::FToUI };
@@ -278,48 +223,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let r = self.codegen_binop(op, ops[0], ops[1], dest.layout);
                 self.store_to(r, dest);
             }
-            // The square root of IEEE 754, correctly rounded: an instruction
-            // of every target (`fsqrt`), where a call of the C library would
-            // make the values of floats live across it go to memory.
-            "sqrt" if matches!(repr(dest.layout), Repr::Scalar(t) if t.is_float()) => {
-                let x = self.imm(ops[0]);
-                let r = self.bx().unary(ryvex_ir::UnOp::FSqrt, x);
-                result(self, r);
-            }
-            // `mul_add`, rounded once: the fused multiplication-addition of
-            // the IR (`vfmadd231sd` with FMA, `fmadd`..., a call of `fma`
-            // elsewhere); `mul_add_relaxed`, fused where the target has the
-            // instruction, as LLVM computes `llvm.fmuladd`.
-            "fma" | "fmuladd" if matches!(repr(dest.layout), Repr::Scalar(Type::F32 | Type::F64)) => {
-                let op = if name == "fma" { ryvex_ir::FmaOp::Fused } else { ryvex_ir::FmaOp::MulAdd };
-                let (a, b, c) = (self.imm(ops[0]), self.imm(ops[1]), self.imm(ops[2]));
-                let r = self.bx().fma(op, a, b, c);
-                result(self, r);
-            }
-            "sqrt" | "floor" | "ceil" | "trunc" | "round" | "round_ties_even" | "sin" | "cos" | "exp" | "exp2"
-            | "log" | "log10" | "log2" | "powf" | "fma" | "powi" => {
-                let f32_ = dest.layout.ty == tcx.types.f32;
-                let base = match name {
-                    "round_ties_even" => "rint",
-                    "powf" => "pow",
-                    "powi" => {
-                        if f32_ {
-                            "__powisf2"
-                        } else {
-                            "__powidf2"
-                        }
-                    }
-                    n => n,
-                };
-                let callee = if f32_ && name != "powi" { format!("{base}f") } else { base.to_string() };
-                let Repr::Scalar(t) = repr(dest.layout) else {
-                    self.unsupported(&format!("{name} on `{}`", dest.layout.ty));
-                    return true;
-                };
-                let vals: Vec<Value> = ops.iter().map(|&o| self.imm(o)).collect();
-                let r = self.call(&callee, vals, Some(t));
-                result(self, r);
-            }
             "catch_unwind" => self.codegen_catch_unwind(&ops, dest),
             n if n.starts_with("atomic_") => self.codegen_atomic(n, gargs, &ops, dest),
             n if n.starts_with("simd_") && self.codegen_simd(n, &ops, dest) => {}
@@ -332,6 +235,104 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
         }
         true
+    }
+
+    /// The intrinsics that compute an integer or a float from others: the
+    /// result, whose layout is `to`. `None` if `name` is no such one. Those
+    /// on vectors are made of them, lane by lane (see `simd`).
+    pub fn on_scalars(&mut self, name: &str, ops: &[OpRef<'tcx>], to: TyAndLayout<'tcx>) -> Option<OpRef<'tcx>> {
+        let imm = |v: Value| Some(OpRef { val: OpVal::Imm(v), layout: to });
+        match name {
+            "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse" => {
+                if repr(ops[0].layout) == Repr::Mem {
+                    return Some(self.wide_bit_intrinsic(name, ops[0], to));
+                }
+                let x = self.imm(ops[0]);
+                let r = self.bit_intrinsic(name, x);
+                imm(match repr(to) {
+                    Repr::Scalar(t) => self.int_resize(r, t, false),
+                    _ => r,
+                })
+            }
+            "rotate_left" | "rotate_right" => {
+                if repr(ops[0].layout) == Repr::Mem {
+                    let s = self.imm(ops[1]);
+                    return Some(self.wide_rotate(name == "rotate_left", ops[0], s, to));
+                }
+                let x = self.imm(ops[0]);
+                let t = self.ty(x);
+                let s = self.imm(ops[1]);
+                let s = self.int_resize(s, t, false);
+                let mask = self.iconst(t, t.bits() as i64 - 1);
+                let s = self.bin(BinOp::And, s, mask);
+                let bits = self.iconst(t, t.bits() as i64);
+                let back = self.bin(BinOp::Sub, bits, s);
+                let back = self.bin(BinOp::And, back, mask);
+                let (first, second) =
+                    if name == "rotate_left" { (BinOp::Shl, BinOp::LShr) } else { (BinOp::LShr, BinOp::Shl) };
+                let a = self.bin(first, x, s);
+                let b = self.bin(second, x, back);
+                imm(self.bin(BinOp::Or, a, b))
+            }
+            "saturating_add" | "saturating_sub" => {
+                let op =
+                    if name == "saturating_add" { mir::BinOp::AddWithOverflow } else { mir::BinOp::SubWithOverflow };
+                if repr(ops[0].layout) == Repr::Mem {
+                    return Some(self.wide_saturating(op, ops[0], ops[1], to));
+                }
+                let signed = ops[0].layout.ty.is_signed();
+                let x = self.imm(ops[0]);
+                let y = self.imm(ops[1]);
+                let t = self.ty(x);
+                let (r, of) = self.overflowing(op, x, y, signed);
+                let sat = if signed {
+                    let zero = self.iconst(t, 0);
+                    let neg = self.bx().icmp(ICond::Slt, x, zero);
+                    let min = self.iconst(t, 1i64 << (t.bits() - 1));
+                    let max = self.iconst(t, (1i64 << (t.bits() - 1)).wrapping_sub(1));
+                    self.bx().select(neg, min, max)
+                } else if name == "saturating_add" {
+                    self.iconst(t, -1)
+                } else {
+                    self.iconst(t, 0)
+                };
+                imm(self.bx().select(of, sat, r))
+            }
+            // The square root of IEEE 754, correctly rounded: an instruction
+            // of every target (`fsqrt`), where a call of the C library would
+            // make the values of floats live across it go to memory.
+            "sqrt" if matches!(repr(to), Repr::Scalar(t) if t.is_float()) => {
+                let x = self.imm(ops[0]);
+                imm(self.bx().unary(ryvex_ir::UnOp::FSqrt, x))
+            }
+            // `mul_add`, rounded once: the fused multiplication-addition of
+            // the IR (`vfmadd231sd` with FMA, `fmadd`..., a call of `fma`
+            // elsewhere); `mul_add_relaxed`, fused where the target has the
+            // instruction, as LLVM computes `llvm.fmuladd`.
+            "fma" | "fmuladd" if matches!(repr(to), Repr::Scalar(Type::F32 | Type::F64)) => {
+                let op = if name == "fma" { ryvex_ir::FmaOp::Fused } else { ryvex_ir::FmaOp::MulAdd };
+                let (a, b, c) = (self.imm(ops[0]), self.imm(ops[1]), self.imm(ops[2]));
+                imm(self.bx().fma(op, a, b, c))
+            }
+            "sqrt" | "floor" | "ceil" | "trunc" | "round" | "round_ties_even" | "sin" | "cos" | "exp" | "exp2"
+            | "log" | "log10" | "log2" | "powf" | "fma" | "powi" => {
+                let Repr::Scalar(t) = repr(to) else {
+                    self.unsupported(&format!("{name} on `{}`", to.ty));
+                    return Some(OpRef::zst(to));
+                };
+                let base = match name {
+                    "round_ties_even" => "rint",
+                    "powf" => "pow",
+                    "powi" if t == Type::F32 => "__powisf2",
+                    "powi" => "__powidf2",
+                    n => n,
+                };
+                let callee = if t == Type::F32 && name != "powi" { format!("{base}f") } else { base.to_string() };
+                let vals: Vec<Value> = ops.iter().map(|&o| self.imm(o)).collect();
+                imm(self.call(&callee, vals, Some(t)))
+            }
+            _ => None,
+        }
     }
 
     /// Calls of `extern "unadjusted"` LLVM intrinsics (from `core::arch`).
@@ -419,63 +420,52 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
-    /// ctpop, ctlz, cttz, bswap, bitreverse on an integer.
+    /// ctpop, ctlz, cttz, bswap, bitreverse on an integer, in the word of 32
+    /// or 64 bits that holds it, whose instructions the processors have.
     pub fn bit_intrinsic(&mut self, name: &str, x: Value) -> Value {
+        use ryvex_ir::UnOp;
         let t = self.ty(x);
         let bits = t.bits() as i64;
-        let w = self.int_resize(x, Type::I64, false);
+        let word = if bits > 32 { Type::I64 } else { Type::I32 };
+        let above = word.bits() as i64 - bits;
+        let w = self.int_resize(x, word, false);
         match name {
-            "ctpop" => self.popcount64(w),
+            "ctpop" => {
+                let w = self.int_resize(w, Type::I64, false);
+                self.popcount64(w)
+            }
             "cttz" | "cttz_nonzero" => {
-                // popcount((x & -x) - 1), and the width for zero.
-                let neg = self.bx().unary(ryvex_ir::UnOp::Neg, w);
-                let low = self.bin(BinOp::And, w, neg);
-                let one = self.iconst(Type::I64, 1);
-                let below = self.bin(BinOp::Sub, low, one);
-                let n = self.popcount64(below);
-                let zero = self.iconst(Type::I64, 0);
-                let is_zero = self.bx().icmp(ICond::Eq, w, zero);
-                let width = self.iconst(Type::I64, bits);
-                self.bx().select(is_zero, width, n)
+                // A bit above the integer stops the count.
+                let w = if above == 0 {
+                    w
+                } else {
+                    let end = self.iconst(word, 1 << bits);
+                    self.bin(BinOp::Or, w, end)
+                };
+                self.bx().unary(UnOp::Ctz, w)
             }
             "ctlz" | "ctlz_nonzero" => {
-                // Smear the highest bit down, then count.
-                let mut v = w;
-                for s in [1, 2, 4, 8, 16, 32] {
-                    let k = self.iconst(Type::I64, s);
-                    let sh = self.bin(BinOp::LShr, v, k);
-                    v = self.bin(BinOp::Or, v, sh);
-                }
-                let n = self.popcount64(v);
-                let width = self.iconst(Type::I64, bits);
-                self.bin(BinOp::Sub, width, n)
-            }
-            "bswap" => {
-                let bytes = bits / 8;
-                let mut r = self.iconst(Type::I64, 0);
-                for i in 0..bytes {
-                    let k = self.iconst(Type::I64, 8 * i);
-                    let b = self.bin(BinOp::LShr, w, k);
-                    let ff = self.iconst(Type::I64, 0xff);
-                    let b = self.bin(BinOp::And, b, ff);
-                    let k2 = self.iconst(Type::I64, 8 * (bytes - 1 - i));
-                    let b = self.bin(BinOp::Shl, b, k2);
-                    r = self.bin(BinOp::Or, r, b);
-                }
-                self.int_resize(r, t, false)
+                let n = self.bx().unary(UnOp::Clz, w);
+                let above = self.iconst(word, above);
+                self.bin(BinOp::Sub, n, above)
             }
             _ => {
-                // bitreverse: one bit at a time.
-                let mut r = self.iconst(Type::I64, 0);
-                for i in 0..bits {
-                    let k = self.iconst(Type::I64, i);
-                    let b = self.bin(BinOp::LShr, w, k);
-                    let one = self.iconst(Type::I64, 1);
-                    let b = self.bin(BinOp::And, b, one);
-                    let k2 = self.iconst(Type::I64, bits - 1 - i);
-                    let b = self.bin(BinOp::Shl, b, k2);
-                    r = self.bin(BinOp::Or, r, b);
+                let mut r = self.bx().unary(UnOp::Bswap, w);
+                if name == "bitreverse" {
+                    // In each byte: its halves, the pairs, the bits.
+                    for (by, low) in [(4, 0x0f), (2, 0x33), (1, 0x55)] {
+                        let low = self.iconst(word, 0x0101_0101_0101_0101 * low);
+                        let k = self.iconst(word, by);
+                        let down = self.bin(BinOp::LShr, r, k);
+                        let down = self.bin(BinOp::And, down, low);
+                        let up = self.bin(BinOp::And, r, low);
+                        let up = self.bin(BinOp::Shl, up, k);
+                        r = self.bin(BinOp::Or, down, up);
+                    }
                 }
+                // The word has them at its top.
+                let above = self.iconst(word, above);
+                let r = self.bin(BinOp::LShr, r, above);
                 self.int_resize(r, t, false)
             }
         }

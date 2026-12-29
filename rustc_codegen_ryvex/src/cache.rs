@@ -38,6 +38,11 @@
 //! reused or compiled, and why. Functions are named as rustc shows their
 //! instances (`<Vec<u8> as Drop>::drop`), not by their symbols.
 //!
+//! `RYVEX_WORKERS=HOST:PORT,...` has the module of each crate optimized and
+//! compiled by a worker that is free, on this machine or on another
+//! ([`by_a_worker`]): the object is the same. The store of `RYVEX_CACHE` is
+//! then that of the crates that no worker took, and the workers have theirs.
+//!
 //! The keys include the version of RYVEX and the file of this library (its
 //! path, size and time): a backend built again does not reuse the work of
 //! the one before.
@@ -103,6 +108,28 @@ pub fn open<'a>(
     let mut incremental = Incremental::open_as(build, policy, opening, program.as_deref());
     incremental.predict(module);
     incremental
+}
+
+/// The module optimized and its code, by one of the workers that
+/// `RYVEX_WORKERS` names (`ryvex worker`), as `ryvex cc` has its files
+/// compiled; `None`: there is none, none is free, or it failed, and the
+/// module is compiled here. The settings are those of this thread.
+/// `RYVEX_EXPLAIN` says which.
+pub fn by_a_worker(
+    tcx: TyCtxt<'_>,
+    module: &ryvex_ir::Module,
+    level: ryvex_opt::Level,
+    vectors: bool,
+) -> Option<(ryvex_ir::Module, ryvex_remote::module::Code)> {
+    let workers = ryvex_remote::units::Workers::of_environment(explains());
+    let workers = workers.unwrap_or_else(|e| tcx.dcx().fatal(format!("RYVEX: {e}")))?;
+    // There is nothing to gain for a crate without code.
+    if module.functions.is_empty() {
+        return None;
+    }
+    let target = Target::new(target_arch(tcx), Os::Linux);
+    let name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE);
+    ryvex_remote::module::compile(&workers, module, target, level as u8, vectors, name.as_str())
 }
 
 /// The file of this library, as the process mapped it (rustc loads it from

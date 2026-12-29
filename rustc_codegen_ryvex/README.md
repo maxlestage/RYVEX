@@ -132,15 +132,46 @@ What differs from x86-64:
   (`ldaxr`/`stlxr` loops; `amoswap`, `amoadd` and `lr`/`sc` loops; `ll`/`sc`
   loops; `lwarx`/`stwcx.` loops and their 1, 2 and 8 byte forms; on RISC-V
   and LoongArch, on the containing word for 1 and 2 bytes);
-- thread-locals live in `.tdata` and are reached with the local-exec model
-  (`R_AARCH64_TLSLE_ADD_TPREL_*`, `R_RISCV_TPREL_*`, `R_LARCH_TLS_LE_*`,
-  `R_PPC64_TPREL16_*`), which is right for executables;
 - the vectors of 8, 16 and 32 bytes of the `simd_*` intrinsics are computed
   whole on x86-64 with SSE2 and on AArch64: comparisons, masks, choices,
   sums, products, bits, a lane read or written (`tests/programs/simd.rs`):
   a hash table of the standard library looks at the 16 bytes of a group at
-  once. The other intrinsics on vectors run lane by lane, as they all do on
-  the other architectures (LSX in the hash tables of LoongArch).
+  once. The other intrinsics on vectors, all of them, run lane by lane, as
+  they all do on the other architectures (LSX in the hash tables of
+  LoongArch); `std::simd` has what it needs.
+
+## Libraries
+
+The code is of the kind that `-C relocation-model` asks for, as LLVM's: that
+of a program when the crate is one, else that of a shared library, where an
+`rlib` may end. The addresses of what another module may define are read from
+the global offset table, the symbols that rustc hides are hidden, and the
+data that hold addresses are read-only once loaded. So `dylib`, `cdylib` and
+`proc-macro` crates work, rustc itself loading the last.
+
+A thread-local static is a variable of ELF (`.tdata`, `.tbss`), reached as
+clang does from the crate that defines it or from another, whose generic
+functions name it: local-exec and initial-exec in a program, the dynamic
+models in a library, which the linker relaxes when it ends in a program.
+`-Z tls-model` asks for another.
+
+`-C lto` is without effect, and said so: RYVEX optimizes each crate alone, and
+the crates are linked as without it.
+
+## Workers
+
+`RYVEX_WORKERS=host:port,...` has `ryvex worker`, on other machines or on this
+one, optimize and compile the crates: Cargo builds as many at once as `-j`
+says, and each goes whole to the first worker that is free. rustc and the
+lowering of the MIR stay here. The worker must be built from the same sources
+as the backend; it holds what it compiled, for the next build that asks for
+it. The object is the one made here, byte for byte. A build whose workers
+fail, are busy or are others does the work itself; `RYVEX_EXPLAIN=1` says who
+compiled each crate, and `ryvex help worker` the keys and the rest.
+
+RYVEX itself, built by Cargo on a machine of 4 cores with a worker on the same
+one: 128 s of CPU time for the build instead of 318, and 99 s when the worker
+held the crates.
 
 ## Alignment
 
@@ -281,17 +312,17 @@ x86_64:` of each).
 
 ## Tests
 
-`tests/run.sh` builds the 31 programs of `tests/programs` with RYVEX and with
+`tests/run.sh` builds the 35 programs of `tests/programs` with RYVEX and with
 LLVM, runs both and compares their output and exit status
 (`RYVEX_OPT_LEVEL=0|1|2`). They cover `no_std` code, formatting, `Vec`,
 `String`, `HashMap` (its SSE2 code), `BTreeMap`, `Rc`/`RefCell`, trait objects,
-closures and iterators, 128-bit integers, threads, atomics, channels,
+closures and iterators, boxes of closures, 128-bit integers, `std::simd`, threads, atomics, channels,
 thread-locals, async/await, FFI with libc (callbacks, variadic `printf`),
 `std::fs`, `std::process`, panics and `#[repr(packed)]` structures. A program with a C file of the same
 name is linked with it, compiled by clang (the first of `clang`, `clang-21`
 to `clang-17` that knows the target) and skipped without one:
 `variadic_structs` passes structures of floats, of doubles and of integers to
-a variadic C function that reads them with `va_arg`. All 31 give the same
+a variadic C function that reads them with `va_arg`. All 35 give the same
 results as LLVM at each level, and the CI checks them at each push.
 
 The programs are built with `-C panic=abort` unless `RYVEX_PANIC=unwind`,
@@ -301,7 +332,7 @@ RYVEX and of the standard library (formatting, `sort_by`, `Once`, trait
 objects), `resume_unwind`, threads whose `join` gives the panic, a panic in a
 destructor during another and one out of an `extern "C"` function (both
 abort), an uncaught panic (exit status 101). Standard error is compared too.
-The 30 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
+The 42 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
 RISC-V, LoongArch and PowerPC. One run of the script takes about 12 s with
 `abort` and 20 s with `unwind` on the host (25 s under QEMU); the CI runs
 both.
@@ -309,8 +340,22 @@ both.
 `RYVEX_TARGET` builds for another target and runs both builds under the
 emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, `loongarch64-unknown-linux-musl` or
-`powerpc64le-unknown-linux-musl`. The 31 programs give the same results as
+`powerpc64le-unknown-linux-musl`. The 35 programs give the same results as
 LLVM at O0 and O2 on the four.
+
+`tests/libraries.sh` builds programs of several crates: thread-local statics
+reached across them, trait objects, panics caught in one that begin in
+another; on the host as shared libraries too, of Rust, of macros, and one
+that a program loads. `tests/lto.sh` builds with the profiles that ask for
+`lto`, and `tests/workers.sh` each program with a worker, whose object must be
+the one made without.
+
+`tests/itself.sh` builds the whole of RYVEX with this backend, more than 300,000
+lines, and has the result compile the C programs of `crates/ryvex-c/tests/c`:
+the objects must be those of the `ryvex` that LLVM compiled, byte for byte.
+SQLite, zstd, Lua, zlib, bzip2 and LZ4 gave the same objects too; the RYVEX
+compiled by RYVEX takes about 1.2 times as long as the one compiled by LLVM to
+compile SQLite at -O2.
 
 `tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks
 the store: it builds `tests/cache/edits.rs` with a `RYVEX_HOME` of its own
@@ -444,8 +489,7 @@ of 64 bytes or in `ah`, `bh`, `ch` and `dh`, unsized arguments, `f16`/`f128`, SI
 structure of several `f32` with floats in the float registers, an argument
 whose floats are partly in the last float registers and partly not.
 
-Without a warning: on the architectures other than x86-64, thread-locals use
-the local-exec model, so shared libraries with thread-locals are out, and the
-targets other than the four static musl ones are not tested.
+Without a warning: `-g` writes no debug information, and the targets other
+than the host's and the four static musl ones are not tested.
 A PowerPC program must be linked with `--no-power10-stubs` to run on
 processors before POWER10.

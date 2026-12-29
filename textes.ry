@@ -289,6 +289,7 @@ en = {
       "You choose who compiles Rust, C++, Swift, LLVM IR and C, RYVEX or LLVM: for one command, a shell, one language or all. If the compiler you chose refuses the code or is missing, the build fails and says what to do: the other never takes its place in silence. ryvex c++ and ryvex swiftc take the command lines of clang++ and swiftc, which read the source and link."
       "RISC-V, of 64 and 32 bits, has its assembler: inline assembly in C and in asm! of Rust, and the files .s and .S. musl, the C library, builds whole with ryvex cc for RISC-V 64 and passes the same tests as with clang, under QEMU."
       "The machine code for RISC-V is 39 % smaller: RYVEX writes the instructions of 16 bits, gives a frame only to the functions that need one, and rounds as the program asks. On zlib, bzip2, zstd, Lua, QuickJS and SQLite at -O2, it is 7 % larger than that of clang, against 74 % before. ryvex cc takes -frounding-math too."
+      "RYVEX compiles itself: Cargo builds the whole of it, over 300,000 lines of Rust, with its own backend, and what comes out writes the same objects, byte for byte, as the one LLVM compiled, for SQLite, zstd, Lua and 85 other C programs. It takes about 1.2 times as long."
       "The assembly in Rust is all taken: asm! in functions, global_asm! and naked functions, by the RYVEX backend of rustc as by the import of LLVM IR, on x86-64, AArch64 and RISC-V. The test programs give the same results as with LLVM, under QEMU for the last two. ryvex cc takes the naked functions of C too, and the import of LLVM IR those of C++."
       "Runs on real Windows and macOS machines."
     ]}
@@ -318,7 +319,7 @@ en = {
       "After cargo clean: 9.8 s of CPU instead of 12.9 s at -O2, and the same object, byte for byte."
     ] x: [
       "The rustc backend still lowers every item of a crate that changed."
-      "Sharing between machines, but for ryvex ir build and ryvex cc."
+      "Sharing between machines without a worker."
       "C files are still preprocessed on every build."
     ]}
     {t: "RYVEX ABI Inspector" r: "Where each argument goes, checked against clang." f: [
@@ -370,18 +371,18 @@ en = {
       "The data of the C library, the headers of a C file."
       "Programs of several threads, a frame changed while it runs."
     ]}
-    {t: "RYVEX Distributed Compilation" r: "Workers compile the functions and the C files; the output does not change." f: [
+    {t: "RYVEX Distributed Compilation" r: "Workers compile the functions, the C, C++ and Swift files and the crates of Rust; the output does not change." f: [
       "ryvex worker compiles the machine code of the functions for ryvex ir build --workers, on every target."
       "The output is the same, byte for byte, as a local build with one thread."
       "1 337 functions at -O0, on a loaded 4-core machine: 1.80 s, 1.65 s with 4 threads, 1.55 s with 2 workers more, 0.99 s from their cache."
       "ryvex cc --workers, or RYVEX_WORKERS for a whole make: a worker makes the object of each C file once it is preprocessed, -g included; what every worker is too busy for is compiled here."
+      "C++ and Swift too, and Rust: Cargo has each crate compiled by a worker. RYVEX itself then takes 128 s of processor to build instead of 318."
       "SQLite at -O2: 0.5 s of processor where the build runs instead of 13, and 0.7 s in all when a worker holds its object."
       "Between machines, a key both have, one for each machine if you wish: everything is encrypted (Noise, X25519, ChaCha20-Poly1305), and a worker without a key refuses to listen to the network."
       "The workers share their cache: a second machine finds what the first compiled."
     ] x: [
       "Real machines: it was tried between separate network stacks of one computer."
       "Inlining and the link in parallel."
-      "Workers for Cargo, and for the C++ and Swift that RYVEX compiles."
     ]}
     {t: "RYVEX Universal Debugger" r: "Lines, values and frames for gdb and LLDB, on 13 targets." f: [
       "ryvex ir build -g: lines, values and call frames for the Linux executables of the 13 ELF targets."
@@ -423,7 +424,7 @@ en = {
   etapes: [
     {t: "The speed of the generated code" d: "Over fifteen runs of C programs, x86-64 now executes 2% fewer instructions than clang 21; AArch64 still executes 3% more. What is left: zstd, lz4 and QuickJS on AArch64, i686, the size of the code, and the loops over floats."}
     {t: "Real Windows and macOS machines" d: "Their programs are compared with clang's and linked; they still have to run on real machines, ARM64 included."}
-    {t: "Compilation between machines" d: "Encrypted, with a shared cache, it was tried between separate network stacks of one computer: real machines are left, and workers for Cargo, C++ and Swift."}
+    {t: "Compilation between machines" d: "Encrypted, with a shared cache, it was tried between separate network stacks of one computer: real machines are left."}
     {t: "ryvex cc" d: "Inline assembly beyond x86-64, i686, AArch64 and RISC-V, most warnings of GCC, macOS and Windows as hosts, and a simple installation."}
     {t: "Debugging" d: "More values of optimized code; Windows, macOS and WebAssembly."}
     {t: "Incremental builds" d: "The shared cache for ryvex cc and the rustc backend, C files no longer preprocessed on every build, and no hashing when nothing changed."}
@@ -776,6 +777,7 @@ fr = {
       "Vous choisissez qui compile Rust, C++, Swift, l'IR LLVM et C, RYVEX ou LLVM : pour une commande, un terminal, un langage ou tous. Si le compilateur choisi refuse le code ou manque, la compilation échoue et dit quoi faire : l'autre ne prend jamais sa place en silence. ryvex c++ et ryvex swiftc prennent les lignes de commande de clang++ et de swiftc, qui lisent le code source et font l'édition de liens."
       "RISC-V, 64 et 32 bits, a son assembleur : l'assembleur en ligne en C et dans asm! de Rust, et les fichiers .s et .S. musl, la bibliothèque C, se construit en entier avec ryvex cc pour RISC-V 64 et réussit les mêmes tests qu'avec clang, sous QEMU."
       "Le code machine pour RISC-V est plus petit de 39 % : RYVEX écrit les instructions de 16 bits, ne donne un cadre de pile qu'aux fonctions qui en ont besoin, et arrondit comme le programme le demande. Sur zlib, bzip2, zstd, Lua, QuickJS et SQLite à -O2, il dépasse celui de clang de 7 %, contre 74 % avant. ryvex cc accepte aussi -frounding-math."
+      "RYVEX se compile lui-même : Cargo le construit en entier, plus de 300 000 lignes de Rust, avec son propre backend, et ce qui en sort écrit les mêmes objets, octet pour octet, que celui que LLVM a compilé, pour SQLite, zstd, Lua et 85 autres programmes C. Il met environ 1,2 fois plus de temps."
       "L'assembleur dans Rust est pris partout : asm! dans les fonctions, global_asm! et les fonctions naked, par le backend rustc de RYVEX comme par l'import de l'IR LLVM, sur x86-64, AArch64 et RISC-V. Les programmes de test donnent les mêmes résultats qu'avec LLVM, sous QEMU pour les deux derniers. ryvex cc accepte aussi les fonctions naked du C, et l'import de l'IR LLVM celles du C++."
       "L'exécution sur de vraies machines Windows et macOS."
     ]}
@@ -805,7 +807,7 @@ fr = {
       "Après cargo clean : 9,8 s de CPU au lieu de 12,9 s en -O2, et le même objet, octet pour octet."
     ] x: [
       "Le backend rustc abaisse encore chaque élément d'une crate qui a changé."
-      "Le partage entre machines, sauf pour ryvex ir build et ryvex cc."
+      "Le partage entre machines sans worker."
       "Les fichiers C sont encore prétraités à chaque compilation."
     ]}
     {t: "RYVEX ABI Inspector" r: "Où va chaque argument, vérifié face à clang." f: [
@@ -857,18 +859,18 @@ fr = {
       "Les données de la bibliothèque C, les en-têtes d'un fichier C."
       "Les programmes à plusieurs threads, un cadre modifié pendant qu'il s'exécute."
     ]}
-    {t: "RYVEX Distributed Compilation" r: "Des workers compilent les fonctions et les fichiers C ; le résultat ne change pas." f: [
+    {t: "RYVEX Distributed Compilation" r: "Des workers compilent les fonctions, les fichiers C, C++ et Swift et les crates Rust ; le résultat ne change pas." f: [
       "ryvex worker compile le code machine des fonctions pour ryvex ir build --workers, sur chaque cible."
       "Le résultat est identique, octet pour octet, à une compilation locale sur un seul thread."
       "1 337 fonctions en -O0, sur une machine chargée à 4 cœurs : 1,80 s, 1,65 s avec 4 threads, 1,55 s avec 2 workers de plus, 0,99 s depuis leur cache."
       "ryvex cc --workers, ou RYVEX_WORKERS pour tout un make : un worker fait l'objet de chaque fichier C dès qu'il est préprocessé, -g compris ; quand tous les workers sont occupés, le fichier est compilé ici."
+      "Le C++ et le Swift aussi, et Rust : Cargo fait compiler chaque crate par un worker. RYVEX lui-même se construit alors en 128 s de processeur au lieu de 318."
       "SQLite en -O2 : 0,5 s de processeur là où tourne le build au lieu de 13, et 0,7 s en tout quand un worker a déjà son objet."
       "Entre machines, une clé que les deux ont, une par machine si on le souhaite : tout est chiffré (Noise, X25519, ChaCha20-Poly1305), et un worker sans clé refuse d'écouter le réseau."
       "Les workers partagent leur cache : une deuxième machine trouve ce que la première a compilé."
     ] x: [
       "De vraies machines : l'essai a été fait entre des piles réseau séparées d'un même ordinateur."
       "L'inlining et l'édition de liens en parallèle."
-      "Des workers pour Cargo, et pour le C++ et le Swift que RYVEX compile."
     ]}
     {t: "RYVEX Universal Debugger" r: "Lignes, valeurs et cadres pour gdb et LLDB, sur 13 cibles." f: [
       "ryvex ir build -g : lignes, valeurs et cadres d'appel pour les exécutables Linux des 13 cibles ELF."
@@ -910,7 +912,7 @@ fr = {
   etapes: [
     {t: "La vitesse du code généré" d: "Sur quinze exécutions de programmes C, x86-64 exécute maintenant 2 % d'instructions de moins que clang 21 ; AArch64 encore 3 % de plus. Il reste zstd, lz4 et QuickJS sur AArch64, i686, la taille du code et les boucles sur les flottants."}
     {t: "De vraies machines Windows et macOS" d: "Leurs programmes sont comparés à ceux de clang et liés ; il reste à les exécuter sur de vraies machines, ARM64 compris."}
-    {t: "La compilation entre machines" d: "Chiffrée, avec un cache partagé, elle a été essayée entre des piles réseau séparées d'un même ordinateur : il reste de vraies machines, et des workers pour Cargo, le C++ et le Swift."}
+    {t: "La compilation entre machines" d: "Chiffrée, avec un cache partagé, elle a été essayée entre des piles réseau séparées d'un même ordinateur : il reste de vraies machines."}
     {t: "ryvex cc" d: "L'assembleur en ligne ailleurs que sur x86-64, i686, AArch64 et RISC-V, la plupart des avertissements de GCC, macOS et Windows comme hôtes, et une installation simple."}
     {t: "Le débogage" d: "Plus de valeurs du code optimisé ; Windows, macOS et WebAssembly."}
     {t: "Les compilations incrémentales" d: "Le cache partagé pour ryvex cc et le backend rustc, des fichiers C qui ne sont plus prétraités à chaque fois, et aucun hachage quand rien n'a changé."}
@@ -1263,6 +1265,7 @@ es = {
       "Tú eliges quién compila Rust, C++, Swift, el IR de LLVM y C, RYVEX o LLVM: para un comando, una terminal, un lenguaje o todos. Si el compilador elegido rechaza el código o falta, la compilación falla y dice qué hacer: el otro nunca ocupa su lugar en silencio. ryvex c++ y ryvex swiftc aceptan las líneas de comandos de clang++ y swiftc, que leen el código fuente y enlazan."
       "RISC-V, de 64 y 32 bits, tiene su ensamblador: el ensamblador en línea en C y en asm! de Rust, y los archivos .s y .S. musl, la biblioteca de C, se construye entera con ryvex cc para RISC-V 64 y pasa las mismas pruebas que con clang, en QEMU."
       "El código máquina para RISC-V es un 39 % menor: RYVEX escribe las instrucciones de 16 bits, solo da un marco de pila a las funciones que lo necesitan y redondea como pide el programa. En zlib, bzip2, zstd, Lua, QuickJS y SQLite con -O2, supera al de clang en un 7 %, frente al 74 % de antes. ryvex cc acepta también -frounding-math."
+      "RYVEX se compila a sí mismo: Cargo lo construye entero, más de 300 000 líneas de Rust, con su propio backend, y lo que sale escribe los mismos objetos, byte a byte, que el que compiló LLVM, para SQLite, zstd, Lua y otros 85 programas C. Tarda unas 1,2 veces más."
       "El ensamblador en Rust se acepta en todas partes: asm! en las funciones, global_asm! y las funciones naked, por el backend de rustc de RYVEX como por la importación del IR de LLVM, en x86-64, AArch64 y RISC-V. Los programas de prueba dan los mismos resultados que con LLVM, con QEMU para los dos últimos. ryvex cc acepta también las funciones naked de C, y la importación del IR de LLVM las de C++."
       "La ejecución en máquinas Windows y macOS reales."
     ]}
@@ -1292,7 +1295,7 @@ es = {
       "Tras cargo clean: 9,8 s de CPU en lugar de 12,9 s en -O2, y el mismo objeto, byte a byte."
     ] x: [
       "El backend de rustc sigue bajando cada elemento de una crate que cambió."
-      "El reparto entre máquinas, salvo para ryvex ir build y ryvex cc."
+      "El reparto entre máquinas sin worker."
       "Los archivos C se siguen preprocesando en cada compilación."
     ]}
     {t: "RYVEX ABI Inspector" r: "Dónde va cada argumento, comprobado frente a clang." f: [
@@ -1344,18 +1347,18 @@ es = {
       "Los datos de la biblioteca de C, las cabeceras de un archivo C."
       "Los programas de varios hilos, un marco cambiado mientras se ejecuta."
     ]}
-    {t: "RYVEX Distributed Compilation" r: "Unos workers compilan las funciones y los archivos C; el resultado no cambia." f: [
+    {t: "RYVEX Distributed Compilation" r: "Unos workers compilan las funciones, los archivos C, C++ y Swift y las crates de Rust; el resultado no cambia." f: [
       "ryvex worker compila el código máquina de las funciones para ryvex ir build --workers, en cada destino."
       "El resultado es idéntico, byte a byte, a una compilación local con un solo hilo."
       "1 337 funciones en -O0, en una máquina cargada de 4 núcleos: 1,80 s, 1,65 s con 4 hilos, 1,55 s con 2 workers más, 0,99 s desde su caché."
       "ryvex cc --workers, o RYVEX_WORKERS para todo un make: un worker hace el objeto de cada archivo C en cuanto está preprocesado, -g incluido; cuando todos los workers están ocupados, el archivo se compila aquí."
+      "C++ y Swift también, y Rust: Cargo hace compilar cada crate por un worker. El propio RYVEX se construye entonces en 128 s de procesador en vez de 318."
       "SQLite en -O2: 0,5 s de procesador donde corre el build en vez de 13, y 0,7 s en total cuando un worker ya tiene su objeto."
       "Entre máquinas, una clave que ambas tienen, una por máquina si se desea: todo va cifrado (Noise, X25519, ChaCha20-Poly1305), y un worker sin clave se niega a escuchar en la red."
       "Los workers comparten su caché: una segunda máquina encuentra lo que la primera compiló."
     ] x: [
       "Máquinas reales: se ha probado entre pilas de red separadas de un mismo ordenador."
       "El inlining y el enlace en paralelo."
-      "Workers para Cargo, y para el C++ y el Swift que RYVEX compila."
     ]}
     {t: "RYVEX Universal Debugger" r: "Líneas, valores y marcos para gdb y LLDB, en 13 destinos." f: [
       "ryvex ir build -g: líneas, valores y marcos de llamada para los ejecutables Linux de los 13 destinos ELF."
@@ -1397,7 +1400,7 @@ es = {
   etapes: [
     {t: "La velocidad del código generado" d: "En quince ejecuciones de programas C, x86-64 ejecuta ahora un 2 % de instrucciones menos que clang 21; AArch64, todavía un 3 % más. Quedan zstd, lz4 y QuickJS en AArch64, i686, el tamaño del código y los bucles sobre los flotantes."}
     {t: "Máquinas Windows y macOS reales" d: "Sus programas se comparan con los de clang y se enlazan; queda ejecutarlos en máquinas reales, ARM64 incluido."}
-    {t: "La compilación entre máquinas" d: "Cifrada, con una caché compartida, se ha probado entre pilas de red separadas de un mismo ordenador: quedan las máquinas reales, y workers para Cargo, C++ y Swift."}
+    {t: "La compilación entre máquinas" d: "Cifrada, con una caché compartida, se ha probado entre pilas de red separadas de un mismo ordenador: quedan las máquinas reales."}
     {t: "ryvex cc" d: "El ensamblador en línea fuera de x86-64, i686, AArch64 y RISC-V, la mayoría de las advertencias de GCC, macOS y Windows como anfitriones, y una instalación sencilla."}
     {t: "La depuración" d: "Más valores del código optimizado; Windows, macOS y WebAssembly."}
     {t: "Las compilaciones incrementales" d: "La caché compartida para ryvex cc y el backend de rustc, archivos C que ya no se preprocesan cada vez, y ningún hash cuando nada cambió."}

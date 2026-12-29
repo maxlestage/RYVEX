@@ -14,6 +14,7 @@ dependencies = [
  "ryvex-la64",
  "ryvex-opt",
  "ryvex-ppc64",
+ "ryvex-remote",
  "ryvex-rv64",
  "ryvex-x64",
 ]
@@ -70,6 +71,14 @@ dependencies = [
 
 [[package]]
 name = "ryvex-ppc64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-remote"
 version = "0.6.0"
 dependencies = [
  "ryvex-codegen",

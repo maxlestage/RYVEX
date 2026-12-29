@@ -59,6 +59,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     /// values stay in memory.
     pub fn load_operand(&mut self, place: PlaceRef<'tcx>) -> OpRef<'tcx> {
         let layout = place.layout;
+        // An unsized value, which only a call through its vtable takes (a
+        // `Box<dyn FnOnce()>` called): its address and its metadata.
+        if let Some(meta) = place.meta.filter(|_| layout.is_unsized()) {
+            return OpRef { val: OpVal::Pair(place.ptr, meta), layout };
+        }
         let val = match repr(layout) {
             Repr::Zst => OpVal::Zst,
             Repr::Scalar(t) => OpVal::Imm(self.load_aligned(t, place.ptr, 0, place.align)),

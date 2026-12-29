@@ -156,6 +156,18 @@ impl Position {
         self.model == Model::Static || self.hidden.contains(symbol)
     }
 
+    /// [`Position::key`] for code that names no other symbol than `names`,
+    /// sorted, or their thread-local variables: what the others are changes
+    /// nothing of it.
+    pub fn key_of(&self, names: &[&str]) -> Vec<u8> {
+        let named = |all: &BTreeSet<String>| {
+            let own = names.iter().map(|&n| crate::tls::variable_of(n).unwrap_or(n));
+            own.filter(|n| all.contains(*n)).map(|n| n.to_string()).collect()
+        };
+        let (hidden, protected) = (named(&self.hidden), named(&self.protected));
+        Position { hidden, protected, ..self.clone() }.key()
+    }
+
     /// Bytes for the keys of the code kept: none for the code of a fixed
     /// address, the code of every build before this one.
     pub fn key(&self) -> Vec<u8> {
@@ -305,6 +317,11 @@ mod tests {
         assert!(!e.through_got("f", true, false) && e.through_got("ext", false, false));
         assert!(!Position::default().through_got("ext", false, false));
         assert!(Position::default().key().is_empty() && !p.key().is_empty());
+        // The key of code that does not name what is hidden.
+        let bare = Position::new(Model::Pic, []);
+        assert_eq!(p.key_of(&["f"]), bare.key());
+        assert_eq!(p.key_of(&["f", "h"]), p.key());
+        assert_eq!(p.key_of(&["__ryvex_tls.h"]), p.key());
     }
 
     #[test]

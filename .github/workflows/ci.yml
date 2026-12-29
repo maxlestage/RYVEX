@@ -208,7 +208,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo build --release --locked
-      - name: 21 programs and the calling conventions, RYVEX against LLVM (-C opt-level=0 and 2)
+      - name: The programs, those of several crates and the calling conventions, RYVEX against LLVM (-C opt-level=0 and 2)
         run: |
           export RYVEX_BACKEND="$CARGO_TARGET_DIR/release/librustc_codegen_ryvex.so"
           # The host, then AArch64, RISC-V, LoongArch and PowerPC under QEMU.
@@ -218,6 +218,7 @@ jobs:
               echo "== ${target:-host}, -C opt-level=$level"
               RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/run.sh
               RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/abi.sh
+              RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/libraries.sh
             done
           done
       - name: The code of a kernel (x86_64-unknown-none)
@@ -231,6 +232,19 @@ jobs:
             for level in 0 2; do
               echo "== ${target:-host}, -C opt-level=$level"
               RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/cache.sh
+            done
+          done
+      - name: The profiles with lto, RYVEX compiled by RYVEX, the crates compiled by a worker
+        run: |
+          export RYVEX_BACKEND="$CARGO_TARGET_DIR/release/librustc_codegen_ryvex.so"
+          rustc_codegen_ryvex/tests/lto.sh
+          cargo build --locked -p ryvex-cli
+          rustc_codegen_ryvex/tests/itself.sh "$CARGO_TARGET_DIR/debug/ryvex"
+          for target in "" aarch64-unknown-linux-musl; do
+            for level in 0 2; do
+              echo "== ${target:-host}, -C opt-level=$level"
+              RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level \
+                rustc_codegen_ryvex/tests/workers.sh "$CARGO_TARGET_DIR/debug/ryvex"
             done
           done
       - name: The same programs and 7 that catch panics, with -C panic=unwind

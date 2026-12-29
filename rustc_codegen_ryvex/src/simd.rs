@@ -8,7 +8,7 @@
 //! on the other targets: slow but exact.
 
 use rustc_abi::{Align, BackendRepr};
-use rustc_middle::mir::{BinOp as MirBin, UnOp as MirUn};
+use rustc_middle::mir::{BinOp as MirBin, CastKind, UnOp as MirUn};
 use rustc_middle::ty::layout::TyAndLayout;
 use ryvex_codegen::Arch;
 use ryvex_codegen::cpu::{self, Features};
@@ -519,17 +519,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "simd_cast" | "simd_as" => {
                 let (n, from) = self.lanes(ops[0].layout);
                 let (_, to) = self.lanes(dest.layout);
-                let (Repr::Scalar(ft), Repr::Scalar(tt)) = (repr(from), repr(to)) else { return false };
-                if ft.is_float() || tt.is_float() {
-                    return false;
-                }
-                let signed = from.ty.is_signed();
+                // Out of the range of the integers, `simd_cast` says nothing
+                // of the result: it is that of `as`, like that of `simd_as`.
+                let kind = match (from.ty.is_floating_point(), to.ty.is_floating_point()) {
+                    (false, false) => CastKind::IntToInt,
+                    (false, true) => CastKind::IntToFloat,
+                    (true, false) => CastKind::FloatToInt,
+                    (true, true) => CastKind::FloatToFloat,
+                };
                 let a = self.spill(ops[0]);
                 for i in 0..n {
                     let x = self.lane_at(a, i, from);
-                    let x = self.imm(x);
-                    let r = self.int_resize(x, tt, signed);
-                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: to }, to);
+                    let r = self.codegen_cast(kind, x, to);
+                    self.set_lane(dest.ptr, i, r, to);
                 }
             }
             "simd_reduce_and"
@@ -537,6 +539,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             | "simd_reduce_xor"
             | "simd_reduce_add_unordered"
             | "simd_reduce_mul_unordered"
+            | "simd_reduce_add_ordered"
+            | "simd_reduce_mul_ordered"
+            | "simd_reduce_min"
+            | "simd_reduce_max"
             | "simd_reduce_all"
             | "simd_reduce_any" => {
                 let (n, elem) = self.lanes(ops[0].layout);
@@ -556,18 +562,214 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     "simd_reduce_and" => MirBin::BitAnd,
                     "simd_reduce_or" => MirBin::BitOr,
                     "simd_reduce_xor" => MirBin::BitXor,
-                    "simd_reduce_add_unordered" => MirBin::Add,
+                    "simd_reduce_min" => MirBin::Lt,
+                    "simd_reduce_max" => MirBin::Gt,
+                    "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => MirBin::Add,
                     _ => MirBin::Mul,
                 };
-                let mut acc = self.lane_at(a, 0, elem);
-                for i in 1..n {
+                // From the value given to the ordered ones.
+                let ordered = name.ends_with("_ordered");
+                let mut acc = if ordered { ops[1] } else { self.lane_at(a, 0, elem) };
+                for i in u64::from(!ordered)..n {
                     let x = self.lane_at(a, i, elem);
-                    acc = self.codegen_binop(op, acc, x, elem);
+                    acc = if matches!(op, MirBin::Lt | MirBin::Gt) {
+                        self.chosen(op, acc, x)
+                    } else {
+                        self.codegen_binop(op, acc, x, elem)
+                    };
                 }
                 self.store_to(acc, dest);
             }
-            _ => return false,
+            "simd_funnel_shl" | "simd_funnel_shr" => {
+                let left = name == "simd_funnel_shl";
+                let (n, elem) = self.lanes(dest.layout);
+                let [a, b, by] = [0, 1, 2].map(|i| self.spill(ops[i]));
+                for i in 0..n {
+                    let [a, b, by] = [a, b, by].map(|p| {
+                        let x = self.lane_at(p, i, elem);
+                        self.imm(x)
+                    });
+                    // What stays of one is shifted by less than its bits; the
+                    // bits of the other by one, then by the others.
+                    let t = self.ty(a);
+                    let (one, ones) = (self.iconst(t, 1), self.iconst(t, t.bits() as i64 - 1));
+                    let rest = self.bin(BinOp::Xor, by, ones);
+                    let (stays, to, enters, from) =
+                        if left { (a, BinOp::Shl, b, BinOp::LShr) } else { (b, BinOp::LShr, a, BinOp::Shl) };
+                    let x = self.bin(to, stays, by);
+                    let y = self.bin(from, enters, one);
+                    let y = self.bin(from, y, rest);
+                    let r = self.bin(BinOp::Or, x, y);
+                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: elem }, elem);
+                }
+            }
+            "simd_carryless_mul" => {
+                let (n, elem) = self.lanes(dest.layout);
+                let (a, b) = (self.spill(ops[0]), self.spill(ops[1]));
+                for i in 0..n {
+                    let (x, y) = (self.lane_at(a, i, elem), self.lane_at(b, i, elem));
+                    let (x, y) = (self.imm(x), self.imm(y));
+                    let t = self.ty(x);
+                    let top = self.iconst(t, t.bits() as i64 - 1);
+                    let mut r = self.iconst(t, 0);
+                    for k in 0..t.bits() as i64 {
+                        // `x` moved by each bit set of `y`.
+                        let up = self.iconst(t, t.bits() as i64 - 1 - k);
+                        let all = self.bin(BinOp::Shl, y, up);
+                        let all = self.bin(BinOp::AShr, all, top);
+                        let k = self.iconst(t, k);
+                        let moved = self.bin(BinOp::Shl, x, k);
+                        let moved = self.bin(BinOp::And, moved, all);
+                        r = self.bin(BinOp::Xor, r, moved);
+                    }
+                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: elem }, elem);
+                }
+            }
+            "simd_minimum_number_nsz" | "simd_maximum_number_nsz" => {
+                let op = if name == "simd_minimum_number_nsz" { MirBin::Lt } else { MirBin::Gt };
+                let (n, elem) = self.lanes(dest.layout);
+                let (a, b) = (self.spill(ops[0]), self.spill(ops[1]));
+                for i in 0..n {
+                    let (x, y) = (self.lane_at(a, i, elem), self.lane_at(b, i, elem));
+                    let r = self.chosen(op, x, y);
+                    // The other one of a NaN: `y` was chosen for one of `x`.
+                    let (x, y, r) = (self.imm(x), self.imm(y), self.imm(r));
+                    let nan = self.bx().fcmp(FCond::Ne, y, y);
+                    let r = self.bx().select(nan, x, r);
+                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: elem }, elem);
+                }
+            }
+            "simd_fabs" => {
+                let (n, elem) = self.lanes(dest.layout);
+                let a = self.spill(ops[0]);
+                for i in 0..n {
+                    let x = self.lane_at(a, i, elem);
+                    let x = self.imm(x);
+                    let t = self.ty(x);
+                    let x = self.bitcast_int(x);
+                    let it = self.ty(x);
+                    let kept = self.iconst(it, !(1i64 << (it.bits() - 1)));
+                    let x = self.bin(BinOp::And, x, kept);
+                    let r = self.bitcast(x, t);
+                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: elem }, elem);
+                }
+            }
+            // The lanes of a vector of pointers, or those from one pointer:
+            // what the mask leaves out is read from the other value, or
+            // written where nothing reads it.
+            "simd_gather" | "simd_masked_load" => {
+                let each = name == "simd_gather";
+                let (n, elem) = self.lanes(dest.layout);
+                let (value, mask) = if each { (ops[0], ops[2]) } else { (ops[2], ops[0]) };
+                let from = self.pointers(ops[1], each);
+                let (_, of_mask) = self.lanes(mask.layout);
+                let (value, mask) = (self.spill(value), self.spill(mask));
+                let read = self.alloca(n * elem.size.bytes(), 16);
+                for i in 0..n {
+                    let other = self.ptr_off(value, (i * elem.size.bytes()) as i64);
+                    let p = self.chosen_pointer(from, i, elem, (mask, of_mask), other);
+                    let x = self.load_operand(PlaceRef::aligned(p, elem, Align::ONE));
+                    self.set_lane(read, i, x, elem);
+                }
+                let size = n * elem.size.bytes();
+                self.memcpy_aligned(dest.ptr, dest.align, read, Align::from_bytes(16).unwrap(), size);
+            }
+            "simd_scatter" | "simd_masked_store" => {
+                let each = name == "simd_scatter";
+                let (value, mask) = if each { (ops[0], ops[2]) } else { (ops[2], ops[0]) };
+                let (n, elem) = self.lanes(value.layout);
+                let to = self.pointers(ops[1], each);
+                let (_, of_mask) = self.lanes(mask.layout);
+                let (value, mask) = (self.spill(value), self.spill(mask));
+                let nowhere = self.alloca(elem.size.bytes(), 16);
+                for i in 0..n {
+                    let x = self.lane_at(value, i, elem);
+                    let p = self.chosen_pointer(to, i, elem, (mask, of_mask), nowhere);
+                    self.store_to(x, PlaceRef::aligned(p, elem, Align::ONE));
+                }
+            }
+            "simd_arith_offset" => {
+                let (n, elem) = self.lanes(dest.layout);
+                let (_, by) = self.lanes(ops[1].layout);
+                let Some(to) = elem.ty.builtin_deref(true) else { return false };
+                let size = self.layout(to).size.bytes();
+                let size = self.iconst(Type::I64, size as i64);
+                let (a, b) = (self.spill(ops[0]), self.spill(ops[1]));
+                for i in 0..n {
+                    let (p, k) = (self.lane_at(a, i, elem), self.lane_at(b, i, by));
+                    let (p, k) = (self.imm(p), self.imm(k));
+                    let k = self.bin(BinOp::Mul, k, size);
+                    let r = self.ptr_add(p, k);
+                    self.set_lane(dest.ptr, i, OpRef { val: OpVal::Imm(r), layout: elem }, elem);
+                }
+            }
+            // The same bytes.
+            "simd_cast_ptr" | "simd_expose_provenance" | "simd_with_exposed_provenance" => {
+                let a = self.spill(ops[0]);
+                self.memcpy_aligned(dest.ptr, dest.align, a, ops[0].layout.align, dest.layout.size.bytes());
+            }
+            // What the scalars have.
+            _ => {
+                let scalar = match name.strip_prefix("simd_") {
+                    Some("relaxed_fma") => "fmuladd",
+                    Some(n @ ("fma" | "ceil" | "floor" | "round" | "round_ties_even" | "trunc")) => n,
+                    Some(
+                        n @ ("saturating_add" | "saturating_sub" | "bswap" | "bitreverse" | "ctlz" | "cttz" | "ctpop"),
+                    ) => n,
+                    Some("fsqrt") => "sqrt",
+                    Some("fsin") => "sin",
+                    Some("fcos") => "cos",
+                    Some("fexp") => "exp",
+                    Some("fexp2") => "exp2",
+                    Some("flog") => "log",
+                    Some("flog2") => "log2",
+                    Some("flog10") => "log10",
+                    _ => return false,
+                };
+                let (n, elem) = self.lanes(dest.layout);
+                let held: Vec<Value> = ops.iter().map(|&o| self.spill(o)).collect();
+                for i in 0..n {
+                    let lanes: Vec<OpRef<'tcx>> = held.iter().map(|&p| self.lane_at(p, i, elem)).collect();
+                    let Some(r) = self.on_scalars(scalar, &lanes, elem) else { return false };
+                    self.set_lane(dest.ptr, i, r, elem);
+                }
+            }
         }
         true
+    }
+
+    /// `x` if it is less than `y`, or greater, else `y`.
+    fn chosen(&mut self, op: MirBin, x: OpRef<'tcx>, y: OpRef<'tcx>) -> OpRef<'tcx> {
+        let bool_layout = self.layout(self.tcx.types.bool);
+        let c = self.codegen_binop(op, x, y, bool_layout);
+        let (c, a, b) = (self.imm(c), self.imm(x), self.imm(y));
+        let r = self.bx().select(c, a, b);
+        OpRef { val: OpVal::Imm(r), layout: x.layout }
+    }
+
+    /// Where the lanes are: the memory with the pointers of a vector, or one
+    /// pointer to the first.
+    fn pointers(&mut self, op: OpRef<'tcx>, each: bool) -> (Value, bool) {
+        (if each { self.spill(op) } else { self.imm(op) }, each)
+    }
+
+    /// Where lane `i` is, among those of [`FnCx::pointers`], or `other` when
+    /// the mask leaves it out.
+    fn chosen_pointer(
+        &mut self,
+        (from, each): (Value, bool),
+        i: u64,
+        elem: TyAndLayout<'tcx>,
+        (mask, of_mask): (Value, TyAndLayout<'tcx>),
+        other: Value,
+    ) -> Value {
+        let m = self.lane_at(mask, i, of_mask);
+        let c = self.lane_true(m);
+        let p = if each {
+            self.load(Type::Ptr, from, 8 * i as i64)
+        } else {
+            self.ptr_off(from, (i * elem.size.bytes()) as i64)
+        };
+        self.bx().select(c, p, other)
     }
 }

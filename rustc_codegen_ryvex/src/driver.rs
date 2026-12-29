@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rustc_abi::{CanonAbi, InterruptKind};
 use rustc_attr_ir::Linkage as RustLinkage;
@@ -18,9 +19,13 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, MonoItemData, MonoItemPartitions, Visibility};
 use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_session::output::OutputType;
+use rustc_structures::CrateType;
+use rustc_target::spec::{Env, RelocModel};
 use ryvex_cache::incremental::Incremental;
+use ryvex_codegen::pic::{Model, Position};
 use ryvex_codegen::{Arch, Backend, Object};
 use ryvex_ir::{Linkage, Module, Term};
+use ryvex_remote::settings::Positioned;
 
 use crate::context::{ModuleCx, target_arch};
 use crate::function::lower_instance;
@@ -46,6 +51,8 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     // `-C no-redzone`, and the targets without a system.
     let options = &tcx.sess.opts.cg;
     let _zone = ryvex_codegen::red_zone::scoped(!options.no_redzone.unwrap_or(tcx.sess.target.disable_redzone));
+    // Where the code may be loaded, and what other modules see of it.
+    let _position = Positioned::new(position(tcx));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
 
@@ -68,6 +75,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         }
     }
 
+    hide(tcx, &items);
     for (item, data) in items {
         let linkage = linkage_of(data.linkage);
         match item {
@@ -97,19 +105,10 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let defined = ryvex_codegen::weak::defined(&cx.module);
     cx.module.fixed = called.filter(|s| !defined.contains(s.as_str())).collect();
     let level = opt_level(tcx);
-    // A thread-local in `.tdata` is only reached from the helper that gives
-    // its address, which the optimizer does not see: it is kept as an
-    // exported object is, with what it points to.
-    let mut kept = vec![];
-    for d in cx.module.data.iter_mut().filter(|d| d.linkage == Linkage::Local && cx.tls_symbols.contains(&d.name)) {
-        d.linkage = Linkage::Export;
-        kept.push(d.name.clone());
-    }
     // The work of earlier builds on the same functions, when the policy of
     // `RYVEX_CACHE` keeps it (see `cache`).
     let label = crate::cache::crate_label(tcx);
     let names = cx.names.take().map(RefCell::into_inner).unwrap_or_default();
-    let incremental = crate::cache::open(tcx, &label, &cx.module, level, names);
     // What the optimizer is told of the target: its addresses, its way of
     // choosing between values, its vectors where rustc wants loops of them.
     let mut layout = cx.arch.data_layout();
@@ -118,10 +117,21 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         layout = layout.with_vectors(ryvex_ir::Vectors::None);
     }
     ryvex_codegen::cpu::floats_with_sse(&mut cx.module);
-    incremental.run(|| ryvex_opt::optimize_for(&mut cx.module, level, layout));
-    for d in cx.module.data.iter_mut().filter(|d| kept.contains(&d.name)) {
-        d.linkage = Linkage::Local;
-    }
+    // A worker optimizes and compiles the module, if one is free or holds
+    // it (see `cache`).
+    let _layout = ryvex_codegen::layout::scoped(code_layout(tcx));
+    let remote = crate::cache::by_a_worker(tcx, &cx.module, level, wanted && !options.no_vectorize_loops);
+    let earlier = match remote {
+        Some((module, code)) => {
+            cx.module = module;
+            Earlier::Worker(Rc::new(code))
+        }
+        None => {
+            let incremental = crate::cache::open(tcx, &label, &cx.module, level, names);
+            incremental.run(|| ryvex_opt::optimize_for(&mut cx.module, level, layout));
+            Earlier::Store(Box::new(incremental))
+        }
+    };
     dump(&cx.module);
 
     let name = codegen_units
@@ -129,21 +139,95 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{}.ryvex", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE)));
     let raw = std::mem::take(&mut cx.raw_functions);
-    let object = write_module(tcx, &cx.module, raw, &cx.tls_symbols, &cx.assembly, &name, Some(&incremental));
-    incremental.finish();
+    let object = write_module(tcx, &cx.module, raw, &cx.assembly, &name, &earlier);
+    earlier.finish(tcx);
     let modules = vec![compiled(name, ModuleKind::Regular, object)];
 
     let allocator_module = allocator_kind_for_codegen(tcx).map(|kind| {
         let module = shims::allocator_module(tcx, kind);
         dump(&module);
         let name = format!("{}.allocator", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE));
-        let object = write_module(tcx, &module, vec![], &Default::default(), "", &name, None);
+        let object = write_module(tcx, &module, vec![], "", &name, &Earlier::Nothing);
         compiled(name, ModuleKind::Allocator, object)
     });
     let modules = CompiledModules { modules, allocator_module };
     // `--emit=obj`: the object under the name asked for.
     rustc_codegen_ssa::back::write::produce_final_output_artifacts(tcx.sess, &modules, tcx.output_filenames(()));
     modules
+}
+
+/// Where the code of functions compiled before is.
+enum Earlier<'a> {
+    Nothing,
+    /// The store of RYVEX, when `RYVEX_CACHE` keeps anything.
+    Store(Box<Incremental<'a>>),
+    /// What a worker made of the module.
+    Worker(Rc<ryvex_remote::module::Code>),
+}
+
+impl Earlier<'_> {
+    fn run<T>(&self, body: impl FnOnce() -> T) -> T {
+        match self {
+            Earlier::Nothing => body(),
+            Earlier::Store(incremental) => incremental.run(body),
+            Earlier::Worker(code) => ryvex_ir::reuse::with(code.clone(), body),
+        }
+    }
+
+    fn finish(self, tcx: TyCtxt<'_>) {
+        match self {
+            Earlier::Nothing => {}
+            Earlier::Store(incremental) => incremental.finish(),
+            Earlier::Worker(code) if code.missed() > 0 && crate::cache::explains() => {
+                let name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE);
+                eprintln!("     ryvex distributed: {name}: {} functions compiled here", code.missed());
+            }
+            Earlier::Worker(_) => {}
+        }
+    }
+}
+
+/// The kind of the code of the crate, that of `-C relocation-model`: at any
+/// address (`pic`, the default of most targets), it is that of a program if
+/// the crate is only one, else that of a shared library, where it may end.
+fn position(tcx: TyCtxt<'_>) -> Position {
+    let program = tcx.crate_types().iter().all(|t| *t == CrateType::Executable);
+    let model = match tcx.sess.relocation_model() {
+        RelocModel::Pic if !program => Model::Pic,
+        RelocModel::Pic | RelocModel::Pie => Model::Pie,
+        _ => Model::Static,
+    };
+    let target = &tcx.sess.target;
+    Position {
+        tls: crate::tls::asked(tcx.sess.tls_model()),
+        // The dynamic linkers of Linux know no descriptors on RISC-V.
+        tls_get_addr: target.arch == rustc_target::spec::Arch::RiscV64 && target.env != Env::Unspecified,
+        ..Position::new(model, [])
+    }
+}
+
+/// Says which of the items that the crate defines no other module sees.
+fn hide<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)]) {
+    let mut position = (*ryvex_codegen::pic::current()).clone();
+    for (item, data) in items {
+        let set = match data.visibility {
+            Visibility::Default => continue,
+            Visibility::Hidden => &mut position.hidden,
+            Visibility::Protected => &mut position.protected,
+        };
+        if linkage_of(data.linkage) != Linkage::Local {
+            set.insert(item.symbol_name(tcx).name.to_string());
+        }
+    }
+    ryvex_codegen::pic::set(position);
+}
+
+/// How the code of the crate is laid out: the loops aligned and the cold
+/// blocks last unless at `-C opt-level=0`; `RYVEX_ALIGN` (`none`, or `loops`,
+/// `branches` and `cold` separated by commas, `branches` keeping the jumps
+/// off the boundaries of 32 bytes) chooses otherwise.
+fn code_layout(tcx: TyCtxt<'_>) -> ryvex_codegen::layout::Layout {
+    ryvex_codegen::layout::for_build(opt_level(tcx) as u8).unwrap_or_else(|e| tcx.dcx().fatal(format!("RYVEX: {e}")))
 }
 
 /// A function that the processor calls (`extern "x86-interrupt"`, `extern
@@ -263,17 +347,16 @@ fn dump(module: &Module) {
 }
 
 /// Compiles a module with the RYVEX backend of the target and writes its
-/// object file; with `incremental`, the backend takes the code of the
-/// functions the store holds, and keeps the code of the others. `assembly`
+/// object file; the backend takes the code of the functions that `earlier`
+/// holds. `assembly`
 /// is that of the crate out of its functions.
 fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
     raw: Vec<ryvex_codegen::CompiledFunction>,
-    tls_symbols: &std::collections::HashSet<String>,
     assembly: &str,
     name: &str,
-    incremental: Option<&Incremental<'_>>,
+    earlier: &Earlier<'_>,
 ) -> PathBuf {
     let arch = target_arch(tcx);
     let backend: &dyn Backend = match arch {
@@ -283,46 +366,17 @@ fn write_module(
         Arch::Loongarch64 => &ryvex_la64::La64,
         _ => &ryvex_ppc64::Ppc64,
     };
-    // The loops aligned and the cold blocks last unless at -C opt-level=0;
-    // `RYVEX_ALIGN` (`none`, or `loops`, `branches` and `cold` separated by
-    // commas, `branches` keeping the jumps off the boundaries of 32 bytes)
-    // chooses otherwise.
-    // The layout is part of the key of the store.
-    let level = match opt_level(tcx) {
-        ryvex_opt::Level::O0 => 0,
-        ryvex_opt::Level::O1 => 1,
-        ryvex_opt::Level::O2 => 2,
-    };
-    let layout = match ryvex_codegen::layout::for_build(level) {
-        Ok(l) => l,
-        Err(e) => tcx.dcx().fatal(format!("RYVEX: {e}")),
-    };
-    let compiled = ryvex_codegen::layout::with(layout, || match incremental {
-        Some(incremental) => incremental.run(|| backend.compile(module)),
-        None => backend.compile(module),
-    });
+    // The layout is part of the keys of the code.
+    let compiled = ryvex_codegen::layout::with(code_layout(tcx), || earlier.run(|| backend.compile(module)));
     let mut obj: Object = match compiled {
         Ok(o) => o,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),
     };
     obj.functions.extend(raw);
-    // x86-64 objects are written without thread-locals, then patched; the
-    // others have theirs in `.tdata` (see `tls`).
-    let written = if arch == Arch::X86_64 {
-        ryvex_codegen::elf::write_object(&obj)
-    } else {
-        ryvex_codegen::elf::write_object_with(&obj, tls_symbols)
-    };
-    let mut bytes = match written {
+    let bytes = match ryvex_codegen::elf::write_object(&obj) {
         Ok(b) => b,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: writing the object failed: {e}")),
     };
-    if arch == Arch::X86_64
-        && !tls_symbols.is_empty()
-        && let Err(e) = crate::tls::patch_object(&mut bytes, tls_symbols)
-    {
-        tcx.dcx().fatal(format!("RYVEX: patching thread-local relocations failed: {e}"));
-    }
     let bytes = match crate::asm::joined(ryvex_asm::Machine::of(arch), assembly, bytes) {
         Ok(b) => b,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: the assembly out of the functions: {e}")),

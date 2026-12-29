@@ -171,7 +171,7 @@ impl<'m> Reuse<'m> {
         }
         names.sort_unstable();
         names.dedup();
-        for name in names {
+        for &name in &names {
             w.str(name);
             if self.fixed.contains(name) {
                 w.u8(b'V');
@@ -203,9 +203,10 @@ impl<'m> Reuse<'m> {
         // last or not, as the level of the build says.
         let layout = [crate::layout::current().key()];
         let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &code, &w.bytes, &layout];
-        // Position-independent code, and the symbols hidden: nothing for
-        // the code of a fixed address, whose keys stay those of before.
-        let position = crate::pic::current().key();
+        // Position-independent code, and the symbols hidden among those it
+        // names: nothing for the code of a fixed address, whose keys stay
+        // those of before.
+        let position = crate::pic::current().key_of(&names);
         let position: &[&[u8]] = if position.is_empty() { &[] } else { &[b"position", &position] };
         // The extensions of the processor beyond the baseline: nothing for
         // the baseline, whose keys stay those of before.

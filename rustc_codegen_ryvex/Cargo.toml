@@ -17,6 +17,7 @@ crate-type = ["dylib"]
 ryvex-ir = { path = "../crates/ryvex-ir" }
 ryvex-asm = { path = "../crates/ryvex-asm" }
 ryvex-cache = { path = "../crates/ryvex-cache" }
+ryvex-remote = { path = "../crates/ryvex-remote" }
 ryvex-codegen = { path = "../crates/ryvex-codegen" }
 ryvex-opt = { path = "../crates/ryvex-opt" }
 ryvex-x64 = { path = "../crates/ryvex-x64" }

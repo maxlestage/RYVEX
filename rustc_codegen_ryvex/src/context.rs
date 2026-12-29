@@ -53,10 +53,6 @@ pub struct ModuleCx<'tcx> {
     /// How many writable objects of each content were made: each has its
     /// own name, and its own memory.
     writable_data: HashMap<String, u32>,
-    /// Thread-local symbols the object writer must know (see `tls`): on
-    /// x86-64 those of other crates the module uses, on the other targets
-    /// every one it defines or uses.
-    pub tls_symbols: HashSet<String>,
     /// Whether panics unwind in the crate being compiled (see
     /// [`crate::unwind`]).
     pub unwinds: bool,
@@ -81,7 +77,6 @@ impl<'tcx> ModuleCx<'tcx> {
             defined: HashSet::new(),
             content_data: HashSet::new(),
             writable_data: HashMap::new(),
-            tls_symbols: HashSet::new(),
             unwinds: tcx.sess.panic_strategy().unwinds() && crate::unwind::arch_unwinds(&tcx.sess.target.arch),
             assembly: String::new(),
             reported: BTreeSet::new(),
@@ -329,10 +324,11 @@ impl<'tcx> ModuleCx<'tcx> {
         Data {
             name,
             linkage,
-            // Addresses in data need the dynamic loader to write them in a
-            // position-independent executable: keep such objects writable
-            // rather than ask for text relocations.
-            writable: writable || !relocs.is_empty(),
+            // The dynamic loader writes the addresses of code that goes
+            // anywhere, in a section that is read-only after that. Code of
+            // a fixed address may be linked so all the same: its objects
+            // with addresses are writable, not to need relocations of text.
+            writable: writable || !relocs.is_empty() && !ryvex_codegen::pic::current().model.is_relocatable(),
             align: inner.align.bytes() as u32,
             bytes,
             zeros: 0,

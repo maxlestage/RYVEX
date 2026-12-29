@@ -1,12 +1,13 @@
 //! 128-bit integers. RYVEX has no 128-bit type: these values stay in memory
 //! (low half first) and their operations work on two 64-bit halves, with the
-//! harder ones (multiplication, division, shifts) done by the functions of
+//! harder ones (multiplication, division) done by the functions of
 //! `compiler_builtins`, which the standard library always links.
 
 use rustc_middle::mir::{BinOp as MirBin, UnOp as MirUn};
 use rustc_middle::ty::layout::TyAndLayout;
 use ryvex_ir::{BinOp, ICond, Inst, Type, UnOp, Value};
 
+use crate::abi::{Repr, repr};
 use crate::function::FnCx;
 use crate::operand::{OpRef, OpVal};
 use crate::rvalue::icond;
@@ -151,18 +152,46 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
+    /// `x` shifted by `s`, less than 128: each half by `s` modulo 64, with
+    /// the bits that leave the other one, then a half in the place of the
+    /// other for 64 and more.
+    fn wide_shift(&mut self, op: BinOp, x: (Value, Value), s: Value) -> (Value, Value) {
+        let k = |fx: &mut Self, v: i64| fx.iconst(Type::I64, v);
+        let left = op == BinOp::Shl;
+        let (near, far) = if left { x } else { (x.1, x.0) };
+        let back = if left { BinOp::LShr } else { BinOp::Shl };
+        // The bits of `near` that go to the other half, by 64 - s: by one,
+        // then by 63 - s, a shift of 64 bits being one of none.
+        let one = k(self, 1);
+        let ones = k(self, 63);
+        let rest = self.bin(BinOp::Xor, s, ones);
+        let gone = self.bin(back, near, one);
+        let gone = self.bin(back, gone, rest);
+        let of_near = self.bin(op, near, s);
+        let of_far = self.bin(if left { op } else { BinOp::LShr }, far, s);
+        let of_far = self.bin(BinOp::Or, of_far, gone);
+        let empty = if op == BinOp::AShr { self.bin(op, near, ones) } else { k(self, 0) };
+        let bit = k(self, 64);
+        let whole = self.bin(BinOp::And, s, bit);
+        let zero = k(self, 0);
+        let whole = self.bx().icmp(ICond::Ne, whole, zero);
+        let new_near = self.bx().select(whole, empty, of_near);
+        let new_far = self.bx().select(whole, of_near, of_far);
+        if left { (new_near, new_far) } else { (new_far, new_near) }
+    }
+
     /// Rotation of a 128-bit value.
     pub fn wide_rotate(&mut self, left: bool, a: OpRef<'tcx>, amount: Value, to: TyAndLayout<'tcx>) -> OpRef<'tcx> {
         let x = self.wide_halves(a);
-        let amount = self.int_resize(amount, Type::I32, false);
-        let mask = self.iconst(Type::I32, 127);
+        let amount = self.int_resize(amount, Type::I64, false);
+        let mask = self.iconst(Type::I64, 127);
         let s = self.bin(BinOp::And, amount, mask);
-        let bits = self.iconst(Type::I32, 128);
+        let bits = self.iconst(Type::I64, 128);
         let back = self.bin(BinOp::Sub, bits, s);
         let back = self.bin(BinOp::And, back, mask);
-        let (first, second) = if left { ("__ashlti3", "__lshrti3") } else { ("__lshrti3", "__ashlti3") };
-        let a = self.wide_call(first, vec![x.0, x.1, s]);
-        let b = self.wide_call(second, vec![x.0, x.1, back]);
+        let (first, second) = if left { (BinOp::Shl, BinOp::LShr) } else { (BinOp::LShr, BinOp::Shl) };
+        let a = self.wide_shift(first, x, s);
+        let b = self.wide_shift(second, x, back);
         let l = self.bin(BinOp::Or, a.0, b.0);
         let h = self.bin(BinOp::Or, a.1, b.1);
         self.wide_value(l, h, to)
@@ -176,7 +205,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         op: OpRef<'tcx>,
         to: TyAndLayout<'tcx>,
     ) -> Option<OpRef<'tcx>> {
-        use crate::abi::{Repr, repr};
         use rustc_middle::mir::CastKind;
         match (kind, repr(op.layout), repr(to)) {
             (CastKind::IntToFloat, Repr::Mem, Repr::Scalar(t)) if op.layout.size.bytes() == 16 && t.is_float() => {
@@ -205,6 +233,84 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             _ => None,
         }
+    }
+
+    /// A sum, a difference or a product of 128 bits (`AddWithOverflow`...),
+    /// and whether it overflows.
+    fn wide_overflowing(
+        &mut self,
+        op: MirBin,
+        x: (Value, Value),
+        y: (Value, Value),
+        signed: bool,
+    ) -> ((Value, Value), Value) {
+        match op {
+            MirBin::AddWithOverflow => {
+                let r = self.wide_add(x, y);
+                let of = if signed {
+                    let s1 = self.bin(BinOp::Xor, x.1, r.1);
+                    let s2 = self.bin(BinOp::Xor, y.1, r.1);
+                    let both = self.bin(BinOp::And, s1, s2);
+                    let zero = self.iconst(Type::I64, 0);
+                    self.bx().icmp(ICond::Slt, both, zero)
+                } else {
+                    self.wide_compare(ICond::Ult, r, x)
+                };
+                (r, of)
+            }
+            MirBin::SubWithOverflow => {
+                let r = self.wide_sub(x, y);
+                let of = if signed {
+                    let s1 = self.bin(BinOp::Xor, x.1, y.1);
+                    let s2 = self.bin(BinOp::Xor, x.1, r.1);
+                    let both = self.bin(BinOp::And, s1, s2);
+                    let zero = self.iconst(Type::I64, 0);
+                    self.bx().icmp(ICond::Slt, both, zero)
+                } else {
+                    self.wide_compare(ICond::Ult, x, y)
+                };
+                (r, of)
+            }
+            _ => {
+                let flag = self.alloca(4, 4);
+                let zero = self.iconst(Type::I32, 0);
+                self.store(zero, flag, 0);
+                let f = if signed { "__rust_i128_mulo" } else { "__rust_u128_mulo" };
+                let r = self.wide_call(f, vec![x.0, x.1, y.0, y.1, flag]);
+                let o = self.load(Type::I32, flag, 0);
+                let z = self.iconst(Type::I32, 0);
+                let of = self.bx().icmp(ICond::Ne, o, z);
+                (r, of)
+            }
+        }
+    }
+
+    /// `saturating_add` and `saturating_sub`: the bound that the exact result
+    /// is past, when it overflows.
+    pub fn wide_saturating(
+        &mut self,
+        op: MirBin,
+        a: OpRef<'tcx>,
+        b: OpRef<'tcx>,
+        to: TyAndLayout<'tcx>,
+    ) -> OpRef<'tcx> {
+        let signed = a.layout.ty.is_signed();
+        let (x, y) = (self.wide_halves(a), self.wide_halves(b));
+        let (r, of) = self.wide_overflowing(op, x, y, signed);
+        let (low, high) = if signed {
+            // The minimum for a negative `x`, the maximum for another.
+            let by = self.iconst(Type::I64, 63);
+            let sign = self.bin(BinOp::AShr, x.1, by);
+            let ones = self.iconst(Type::I64, -1);
+            let max = self.iconst(Type::I64, i64::MAX);
+            (self.bin(BinOp::Xor, sign, ones), self.bin(BinOp::Xor, sign, max))
+        } else {
+            let bound = self.iconst(Type::I64, if op == MirBin::AddWithOverflow { -1 } else { 0 });
+            (bound, bound)
+        };
+        let l = self.bx().select(of, low, r.0);
+        let h = self.bx().select(of, high, r.1);
+        self.wide_value(l, h, to)
     }
 
     pub fn wide_binop(&mut self, op: MirBin, a: OpRef<'tcx>, b: OpRef<'tcx>, to: TyAndLayout<'tcx>) -> OpRef<'tcx> {
@@ -239,56 +345,17 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 };
                 let mask = self.iconst(Type::I64, 127);
                 let amount = self.bin(BinOp::And, amount, mask);
-                let amount = self.int_resize(amount, Type::I32, false);
-                let f = match op {
-                    MirBin::Shl | MirBin::ShlUnchecked => "__ashlti3",
-                    _ if signed => "__ashrti3",
-                    _ => "__lshrti3",
+                let op = match op {
+                    MirBin::Shl | MirBin::ShlUnchecked => BinOp::Shl,
+                    _ if signed => BinOp::AShr,
+                    _ => BinOp::LShr,
                 };
-                let (l, h) = self.wide_call(f, vec![x.0, x.1, amount]);
+                let (l, h) = self.wide_shift(op, x, amount);
                 self.wide_value(l, h, to)
             }
             MirBin::AddWithOverflow | MirBin::SubWithOverflow | MirBin::MulWithOverflow => {
                 let y = self.wide_halves(b);
-                let (r, of) = match op {
-                    MirBin::AddWithOverflow => {
-                        let r = self.wide_add(x, y);
-                        let of = if signed {
-                            let s1 = self.bin(BinOp::Xor, x.1, r.1);
-                            let s2 = self.bin(BinOp::Xor, y.1, r.1);
-                            let both = self.bin(BinOp::And, s1, s2);
-                            let zero = self.iconst(Type::I64, 0);
-                            self.bx().icmp(ICond::Slt, both, zero)
-                        } else {
-                            self.wide_compare(ICond::Ult, r, x)
-                        };
-                        (r, of)
-                    }
-                    MirBin::SubWithOverflow => {
-                        let r = self.wide_sub(x, y);
-                        let of = if signed {
-                            let s1 = self.bin(BinOp::Xor, x.1, y.1);
-                            let s2 = self.bin(BinOp::Xor, x.1, r.1);
-                            let both = self.bin(BinOp::And, s1, s2);
-                            let zero = self.iconst(Type::I64, 0);
-                            self.bx().icmp(ICond::Slt, both, zero)
-                        } else {
-                            self.wide_compare(ICond::Ult, x, y)
-                        };
-                        (r, of)
-                    }
-                    _ => {
-                        let flag = self.alloca(4, 4);
-                        let zero = self.iconst(Type::I32, 0);
-                        self.store(zero, flag, 0);
-                        let f = if signed { "__rust_i128_mulo" } else { "__rust_u128_mulo" };
-                        let r = self.wide_call(f, vec![x.0, x.1, y.0, y.1, flag]);
-                        let o = self.load(Type::I32, flag, 0);
-                        let z = self.iconst(Type::I32, 0);
-                        let of = self.bx().icmp(ICond::Ne, o, z);
-                        (r, of)
-                    }
-                };
+                let (r, of) = self.wide_overflowing(op, x, y, signed);
                 // A `(u128, bool)` in memory.
                 let p = self.alloca(to.size.bytes(), 16);
                 self.store(r.0, p, 0);
