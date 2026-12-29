@@ -270,6 +270,9 @@ fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
         // They write blocks again.
         return (name, |_| false);
     }
+    if name == "memops" {
+        return (name, memops_for(layout));
+    }
     if !layout.wide_pointers() {
         return narrow(name, layout).map_or((name, pass), |run| (name, run));
     }
@@ -304,7 +307,6 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "mem2reg" => narrow!(mem2reg::run),
         "sroa" => narrow!(sroa::run),
         "copies" => narrow!(copies::run),
-        "memops" => narrow!(memops::run),
         "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
         "gvn" => narrow!(gvn::run_ilp32),
         "licm" => narrow!(licm::run),
@@ -322,6 +324,23 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "compact" => narrow!(compact::run),
         _ => return None,
     })
+}
+
+/// The entry of [`memops`] for a target.
+fn memops_for(layout: DataLayout) -> fn(&mut Function) -> bool {
+    fn narrow<const ANY: bool, const SMALL: bool>(f: &mut Function) -> bool {
+        util::with_pointer_bits(32, || memops::run_for::<ANY, SMALL>(f))
+    }
+    match (layout.wide_pointers(), layout.any_address, layout.small) {
+        (true, false, false) => memops::run_for::<false, false>,
+        (true, false, true) => memops::run_for::<false, true>,
+        (true, true, false) => memops::run_for::<true, false>,
+        (true, true, true) => memops::run_for::<true, true>,
+        (false, false, false) => narrow::<false, false>,
+        (false, false, true) => narrow::<false, true>,
+        (false, true, false) => narrow::<true, false>,
+        (false, true, true) => narrow::<true, true>,
+    }
 }
 
 /// Runs one function pass; in debug builds, checks the function after it

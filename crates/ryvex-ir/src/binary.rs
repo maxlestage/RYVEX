@@ -860,6 +860,7 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
         Inline::Auto => 0,
         Inline::Never => 1,
         Inline::Always => 2,
+        Inline::Hint => 3,
     };
     let section = if f.section.is_some() { SECTION } else { 0 };
     let align = if f.code_align != 0 { CODE_ALIGN } else { 0 };
@@ -1042,6 +1043,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         0 => Inline::Auto,
         1 => Inline::Never,
         2 => Inline::Always,
+        3 => Inline::Hint,
         _ => return Err(bad()),
     };
     f.protect = StackProtect::from_code(r.u8()?).ok_or_else(bad)?;

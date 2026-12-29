@@ -201,6 +201,28 @@ fn what_attributes_say_to_the_inliner() {
     }
 }
 
+/// `inline` inlines a function that is a little too big without it, also when
+/// a declaration alone says it; `-fno-inline` and `noinline` win.
+#[test]
+fn inline_is_a_hint() {
+    let body: String = (0..25).map(|i| format!("x = x * {} + {i};\n", i + 3)).collect();
+    let src = format!(
+        "static inline int asked(int x) {{ {body} return x; }}
+         static inline int before(int x);
+         static int before(int x) {{ {body} return x; }}
+         static int plain(int x) {{ {body} return x; }}
+         __attribute__((noinline)) static inline int never(int x) {{ {body} return x; }}
+         int f(int x) {{ return asked(x) + asked(x + 1) + before(x) + before(x + 1); }}
+         int g(int x) {{ return plain(x) + plain(x + 1) + never(x) + never(x + 1); }}"
+    );
+    for arch in ARCHS {
+        let m = compile(&src, arch, Level::O2);
+        let (f, g) = (function(&m, "f"), function(&m, "g"));
+        assert_eq!((calls(f, "asked"), calls(f, "before")), (0, 0), "{}:\n{m}", arch.name());
+        assert_eq!((calls(g, "plain"), calls(g, "never")), (2, 2), "{}:\n{m}", arch.name());
+    }
+}
+
 /// A function defined without a prototype, called with arguments it does not
 /// name, as GCC and clang let it be: the program compiles.
 #[test]

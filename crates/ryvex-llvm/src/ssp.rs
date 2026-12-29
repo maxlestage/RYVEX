@@ -406,7 +406,7 @@ attributes #0 = {{ nounwind {attrs} uwtable \"stack-protector-buffer-size\"=\"8\
         assert!(crate::import_for(&text.replace("sspstrong", ""), linux()).is_ok());
     }
 
-    /// `noinline` and `alwaysinline` tell the inliner; not `noinline`
+    /// `noinline`, `alwaysinline` and `inlinehint` tell the inliner; not `noinline`
     /// with `optnone` (-O0).
     #[test]
     fn what_the_inliner_is_told() {
@@ -416,7 +416,15 @@ attributes #0 = {{ nounwind {attrs} uwtable \"stack-protector-buffer-size\"=\"8\
         };
         assert_eq!(inline("noinline"), Inline::Never);
         assert_eq!(inline("alwaysinline"), Inline::Always);
+        assert_eq!(inline("inlinehint"), Inline::Hint);
+        assert_eq!(inline("noinline inlinehint"), Inline::Never);
         assert_eq!(inline("noinline optnone"), Inline::Auto);
         assert_eq!(inline(""), Inline::Auto);
+        // But one that asks for the address of its frame.
+        let frame =
+            module("noinline optnone", "").replacen("{\n", "{\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n", 1)
+                + "\ndeclare ptr @llvm.frameaddress.p0(i32)\n";
+        let m = crate::import_for(&frame, linux()).unwrap().module;
+        assert_eq!(m.function("f").unwrap().inline, Inline::Never);
     }
 }

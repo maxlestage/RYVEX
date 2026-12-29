@@ -270,6 +270,10 @@ impl Arch {
             .with_selects(self.selects())
             .with_vectors(self.vectors())
             .with_typed_calls(self == Arch::Wasm32)
+            .with_any_address(!matches!(
+                self,
+                Arch::Riscv64 | Arch::Riscv32 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64
+            ))
     }
 }
 

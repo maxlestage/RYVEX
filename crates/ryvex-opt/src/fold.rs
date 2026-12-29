@@ -1157,6 +1157,16 @@ fn simplify_int_bin(
     {
         return Some(Simple::Inst(Inst::Bin(SMulH, x, y, Wrap::NONE)));
     }
+    // `x + -y`, of integers.
+    if op == Add
+        && ty != Type::Ptr
+        && let Some((x, y)) = [(a, b), (b, a)].into_iter().find_map(|(x, n)| match *f.inst(n) {
+            Inst::Unary(UnOp::Neg, y) => Some((x, y)),
+            _ => None,
+        })
+    {
+        return Some(Simple::Inst(Inst::Bin(Sub, x, y, Wrap::NONE)));
+    }
     // `-1 - x` is `~x`.
     if op == Sub && ty != Type::Ptr && ca == Some(mask) {
         return Some(Simple::Inst(Inst::Unary(UnOp::Not, b)));

@@ -1,4 +1,4 @@
-//! Small copies and fills inlined.
+//! Small copies, fills and comparisons inlined.
 //!
 //! `memcpy`, `memmove` and `memset` with a small constant size are replaced by
 //! the loads and stores they do: a copy of one `u64` is one load and one store,
@@ -13,8 +13,16 @@
 //! a slot of the frame, or what the call says of its addresses,
 //! [`Function::call_align`], else 1), and the targets that refuse a
 //! misaligned access read and write it in pieces they take.
+//!
+//! `memcmp` and `bcmp` of a small constant size whose result is only compared
+//! with zero read both sides by words, the last two of which may overlap (7
+//! bytes are two words of 4): `(a0 ^ b0 | a1 ^ b1) != 0`. That of one byte is the
+//! difference of the two, whatever reads it. Where the target reads words at an
+//! aligned address alone, only what is known to be aligned is so; and code that
+//! is to be small makes one comparison at most.
 
-use ryvex_ir::{Function, Inst, Type, Value};
+use crate::util::pointer_mask;
+use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 
 /// The largest copy or fill inlined, in bytes.
 pub const MAX_INLINE: u64 = 32;
@@ -72,19 +80,73 @@ fn below(align: u32, t: Type) -> u32 {
     if align < t.bytes() { align } else { 0 }
 }
 
-/// What a call does, when it can be inlined: `Copy(dst, src, n)` or
-/// `Fill(dst, byte, n)`.
+/// What a call does, when it can be inlined: `Copy(dst, src, n)`,
+/// `Fill(dst, byte, n)`, or `Compare(a, b, n)`.
 enum Op {
     Copy(Value, Value, u64),
     Fill(Value, u8, u64),
+    Compare(Value, Value, u64),
 }
 
-fn op(f: &Function, v: Value) -> Option<Op> {
+/// Whether `v` is only read to know if it is zero.
+fn only_tested(f: &Function, v: Value) -> bool {
+    let zero = |x: Value| matches!(f.inst(x), Inst::Iconst(0));
+    f.blocks.iter().all(|b| {
+        b.insts.iter().all(|&u| match *f.inst(u) {
+            Inst::Icmp(ICond::Eq | ICond::Ne, x, y) if x == v || y == v => zero(x) || zero(y),
+            ref inst => {
+                let mut read = false;
+                inst.for_each_arg(|x| read |= x == v);
+                !read
+            }
+        }) && match &b.term {
+            Term::Br(..) => true,
+            term => term.arg() != Some(v),
+        }
+    })
+}
+
+/// The pieces of a comparison of `n` bytes: the offsets, and the type of
+/// all, the last overlapping the one before it where `n` is no multiple of it.
+fn compared(n: u64) -> (Vec<i32>, Type) {
+    let widest = if pointer_mask() == 0xffff_ffff { 4 } else { 8 };
+    let t = [Type::I64, Type::I32, Type::I16, Type::I8]
+        .into_iter()
+        .find(|t| u64::from(t.bytes()) <= n.min(widest))
+        .expect("a byte at least");
+    let size = u64::from(t.bytes());
+    let mut offsets: Vec<i32> = (0..n / size).map(|k| (k * size) as i32).collect();
+    if !n.is_multiple_of(size) {
+        offsets.push((n - size) as i32);
+    }
+    (offsets, t)
+}
+
+fn compare<const ANY: bool, const SMALL: bool>(f: &Function, v: Value, args: &[Value]) -> Option<Op> {
+    let Inst::Iconst(n) = *f.inst(args[2]) else { return None };
+    let op = Op::Compare(args[0], args[1], n);
+    if n <= 1 {
+        return Some(op);
+    }
+    // Four words of each side at most.
+    if n > if pointer_mask() == 0xffff_ffff { 16 } else { 32 } || !only_tested(f, v) {
+        return None;
+    }
+    let (offsets, t) = compared(n);
+    let said = f.call_align(v).unwrap_or(1);
+    let aligned = |p: Value| offsets.iter().all(|&off| at(known_align(f, p).max(said), off) >= t.bytes());
+    ((offsets.len() == 1 || !SMALL) && (ANY || aligned(args[0]) && aligned(args[1]))).then_some(op)
+}
+
+fn op<const ANY: bool, const SMALL: bool>(f: &Function, v: Value) -> Option<Op> {
     let Inst::Call(name, args, _) = f.inst(v) else { return None };
     let konst = |x: Value| match f.inst(x) {
         Inst::Iconst(k) if f.ty(x).is_some_and(Type::is_int) => Some(*k),
         _ => None,
     };
+    if matches!(name.as_str(), "memcmp" | "bcmp") && args.len() == 3 && f.ty(v) == Some(Type::I32) {
+        return compare::<ANY, SMALL>(f, v, args);
+    }
     // The call must return nothing or the pointer it was given.
     if args.len() != 3 || f.ty(v).is_some_and(|t| t != Type::Ptr) {
         return None;
@@ -100,8 +162,15 @@ fn op(f: &Function, v: Value) -> Option<Op> {
     }
 }
 
-/// Runs the pass. Returns whether the function changed.
+/// Runs the pass, for a target that reads words at an aligned address.
+/// Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    run_for::<false, false>(f)
+}
+
+/// Runs the pass, for a target that reads words at `ANY` address or not, and
+/// code that is to be `SMALL` or not. Returns whether the function changed.
+pub fn run_for<const ANY: bool, const SMALL: bool>(f: &mut Function) -> bool {
     let mut changed = false;
     // One call at a time, the blocks in place, so that replacing the result of
     // a call reaches every later use, in its own block too.
@@ -112,13 +181,61 @@ pub fn run(f: &mut Function) -> bool {
         .enumerate()
         .flat_map(|(b, data)| data.insts.iter().enumerate().map(move |(i, &v)| (b, i, v)))
         .filter(|&(b, _, v)| f.invoke_call(ryvex_ir::Block(b as u32)) != Some(v))
-        .find_map(|(b, i, v)| op(f, v).map(|op| (b, i, op)))
+        .find_map(|(b, i, v)| op::<ANY, SMALL>(f, v).map(|op| (b, i, op)))
     {
         let v = f.blocks[b].insts[i];
         // What the call says of its addresses (the types of C).
         let said = f.call_align(v).unwrap_or(1);
         let mut new = vec![];
-        let dst = match op {
+        let result = match op {
+            Op::Compare(_, _, 0) => {
+                new.push(f.add_inst(Inst::Iconst(0), Some(Type::I32)));
+                new[0]
+            }
+            Op::Compare(a, b, n) => {
+                let aligned = [known_align(f, a).max(said), known_align(f, b).max(said)];
+                let (offsets, t) = compared(n);
+                let mut push = |f: &mut Function, inst, ty| {
+                    let v = f.add_inst(inst, Some(ty));
+                    new.push(v);
+                    v
+                };
+                let several = offsets.len() > 1;
+                let mut differ = None;
+                let mut last = None;
+                for off in offsets {
+                    let [x, y] = [(a, aligned[0]), (b, aligned[1])].map(|(p, align)| {
+                        let x = push(f, Inst::Load(p, off), t);
+                        f.set_align(x, below(at(align, off), t));
+                        // Computed at the width of a register.
+                        let word = t.bytes() < 4 && (several || n == 1);
+                        if word { push(f, Inst::Cast(CastOp::Zext, x), Type::I32) } else { x }
+                    });
+                    if several {
+                        let ty = f.value_type(x);
+                        let d = push(f, Inst::Bin(BinOp::Xor, x, y, Wrap::default()), ty);
+                        differ = Some(match differ {
+                            Some(e) => push(f, Inst::Bin(BinOp::Or, e, d, Wrap::default()), ty),
+                            None => d,
+                        });
+                    }
+                    last = Some((x, y));
+                }
+                let (x, y) = last.expect("a piece at least");
+                if n == 1 {
+                    push(f, Inst::Bin(BinOp::Sub, x, y, Wrap::default()), Type::I32)
+                } else {
+                    let (x, y) = match differ {
+                        Some(d) => {
+                            let ty = f.value_type(d);
+                            (d, push(f, Inst::Iconst(0), ty))
+                        }
+                        None => (x, y),
+                    };
+                    let c = push(f, Inst::Icmp(ICond::Ne, x, y), Type::I8);
+                    push(f, Inst::Cast(CastOp::Zext, c), Type::I32)
+                }
+            }
             Op::Copy(dst, src, n) => {
                 let (from, to) = (known_align(f, src).max(said), known_align(f, dst).max(said));
                 let whole = [src, dst].into_iter().find_map(|a| whole_vector(f, a, n));
@@ -153,9 +270,9 @@ pub fn run(f: &mut Function) -> bool {
             }
         };
         f.blocks[b].insts.splice(i..=i, new);
-        // The call returned its first argument.
+        // A copy or a fill returned its first argument.
         if f.ty(v).is_some() {
-            f.replace_uses(v, dst);
+            f.replace_uses(v, result);
         }
         f.insts[v.index()].inst = Inst::Nop;
         changed = true;

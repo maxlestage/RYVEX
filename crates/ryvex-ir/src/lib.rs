@@ -205,6 +205,9 @@ pub struct DataLayout {
     /// All the calls of a function of another module have one type
     /// (WebAssembly): none is made from one through a pointer.
     pub typed_calls: bool,
+    /// An access of any alignment costs about what an aligned one does: what
+    /// is written for bytes at any address may read them by words.
+    pub any_address: bool,
 }
 
 /// The vectors of 16 bytes a target computes in registers, for the
@@ -280,6 +283,7 @@ impl DataLayout {
             vectors: Vectors::None,
             small: false,
             typed_calls: false,
+            any_address: false,
         }
     }
 
@@ -309,6 +313,12 @@ impl DataLayout {
     /// call, or not.
     pub const fn with_typed_calls(self, typed_calls: bool) -> DataLayout {
         DataLayout { typed_calls, ..self }
+    }
+
+    /// The same layout, for a target that reads words at any address, or
+    /// not.
+    pub const fn with_any_address(self, any_address: bool) -> DataLayout {
+        DataLayout { any_address, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.
@@ -1160,6 +1170,9 @@ pub enum Inline {
     Never,
     /// Inlined wherever a call of it can be, whatever its size.
     Always,
+    /// The program asks for it (`inline` of C and C++, `#[inline]` of Rust,
+    /// `inlinehint` of LLVM IR): the optimizer decides, for a bigger one too.
+    Hint,
 }
 
 /// The levels of the stack protector of GCC and clang, which a function
@@ -1436,7 +1449,7 @@ pub enum Inst {
     /// a `callind` gave past the parameters, each at the next multiple of
     /// its size (the words of the stack a caller of a function with
     /// variable arguments passes as such arguments). The inliner leaves a
-    /// function that has one a function of its own.
+    /// function that reads memory from one a function of its own.
     StackArgs(u32),
     /// The address of a function or a data object.
     Addr(String),
@@ -1970,7 +1983,7 @@ impl TypeTag {
 
 /// The functions of the C library whose calls may say the alignment of
 /// the addresses they are given ([`Function::call_align`]).
-pub const MEMORY_FUNCTIONS: [&str; 3] = ["memcpy", "memmove", "memset"];
+pub const MEMORY_FUNCTIONS: [&str; 5] = ["memcpy", "memmove", "memset", "memcmp", "bcmp"];
 
 /// An instruction and the type of its result, with the [`TypeTag`] of a
 /// load or a store (`TypeTag::NONE` for the others) and the alignment of
@@ -2201,7 +2214,7 @@ pub struct Function {
     pub funclets: Option<Box<Funclets>>,
     /// What the function is a funclet of.
     pub funclet: Option<Box<Funclet>>,
-    /// What the inliner is told: `noinline` or `alwaysinline` after the
+    /// What the inliner is told: `noinline`, `alwaysinline` or `inlinehint` after the
     /// signature in the text format, nothing for most functions.
     pub inline: Inline,
     /// What the stack protector is asked for the function: nothing for
@@ -2295,7 +2308,8 @@ impl Function {
     /// The bytes below its arguments on the stack the function writes: the
     /// largest `n` of its [`Inst::StackArgs`], `None` without one. Such a
     /// function reads the arguments of its own caller: the inliner leaves
-    /// it a function of its own.
+    /// it a function of its own, unless it computes numbers alone from the
+    /// address.
     pub fn stack_args(&self) -> Option<u32> {
         self.blocks
             .iter()

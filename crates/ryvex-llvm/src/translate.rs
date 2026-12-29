@@ -1579,13 +1579,15 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
     }
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
-    // same), `alwaysinline`.
+    // same), `alwaysinline`, `inlinehint`.
     if lf.funclet.is_some() {
         fx.f.inline = ryvex_ir::Inline::Never;
     } else if lf.has_attr(cx.m, "alwaysinline") {
         fx.f.inline = ryvex_ir::Inline::Always;
     } else if lf.has_attr(cx.m, "noinline") && !lf.has_attr(cx.m, "optnone") {
         fx.f.inline = ryvex_ir::Inline::Never;
+    } else if lf.has_attr(cx.m, "inlinehint") {
+        fx.f.inline = ryvex_ir::Inline::Hint;
     }
     if lf.string_attr(cx.m, "disable-tail-calls") == Some("true") {
         fx.f.siblings = ryvex_ir::Siblings::Never;
@@ -1595,6 +1597,10 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         let at = if e.line > 0 { e.line } else { line };
         Error::new(at, format!("in @{}: {}", lf.name, e.message))
     })?;
+    // Not even at -O0 one that asks for the address of its own frame.
+    if fx.f.inline == ryvex_ir::Inline::Auto && fx.f.stack_args().is_some() && lf.has_attr(cx.m, "noinline") {
+        fx.f.inline = ryvex_ir::Inline::Never;
+    }
     fx.settle_masks();
     let mut marked = std::mem::take(&mut fx.contract);
     // A product read through a `freeze` is not fused, as LLVM leaves it.

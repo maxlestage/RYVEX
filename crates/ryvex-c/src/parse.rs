@@ -1155,7 +1155,9 @@ impl Parser {
                 let named = [("f32", "f"), ("f64", ""), ("f32x", ""), ("f64x", "l")]
                     .iter()
                     .find_map(|(end, own)| Some((name.strip_suffix(end)?, own)))
-                    .filter(|(n, _)| library::is_quad_function(n) || matches!(*n, "fabs" | "huge_val" | "inf" | "nan" | "nans"));
+                    .filter(|(n, _)| {
+                        library::is_quad_function(n) || matches!(*n, "fabs" | "huge_val" | "inf" | "nan" | "nans")
+                    });
                 if let Some((name, own)) = named {
                     t.text = format!("__builtin_{name}{own}").into();
                 }
@@ -1681,6 +1683,8 @@ impl Parser {
                 }
                 if attrs.hint != Inline::Auto {
                     self.hints.insert(sym.clone(), attrs.hint);
+                } else if attrs.inline {
+                    self.hints.entry(sym.clone()).or_insert(Inline::Hint);
                 }
                 if let Some((fini, priority)) = attrs.init
                     && !self.unit.inits.iter().any(|i| i.symbol == sym && i.fini == fini)

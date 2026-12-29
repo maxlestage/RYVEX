@@ -1325,6 +1325,7 @@ fn function(
         f.inline = match rng.below(10) {
             0 => Inline::Never,
             1 if !sig.recursive => Inline::Always,
+            2 | 3 => Inline::Hint,
             _ => Inline::Auto,
         };
     }

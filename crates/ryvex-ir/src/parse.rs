@@ -558,6 +558,8 @@ impl Parser {
             f.inline = Inline::Never;
         } else if self.eat_word("alwaysinline") {
             f.inline = Inline::Always;
+        } else if self.eat_word("inlinehint") {
+            f.inline = Inline::Hint;
         }
         if self.eat_word("ssp") {
             let (level, holds) = (self.word()?, self.word()?);

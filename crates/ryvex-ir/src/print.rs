@@ -204,6 +204,7 @@ impl fmt::Display for Function {
             Inline::Auto => {}
             Inline::Never => write!(f, " noinline")?,
             Inline::Always => write!(f, " alwaysinline")?,
+            Inline::Hint => write!(f, " inlinehint")?,
         }
         if self.protect != crate::StackProtect::default() {
             let [level, holds] = self.protect.words();

@@ -1584,6 +1584,9 @@ b0:
     assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 0);
     assert_eq!(m.function("sum").unwrap().inline, Inline::Always);
     assert!(m.to_string().contains("export fn @sum(i64) -> i64 alwaysinline {"));
+    let m = parse::module(&large(" inlinehint")).unwrap();
+    assert_eq!(m.function("sum").unwrap().inline, Inline::Hint);
+    assert!(m.to_string().contains("export fn @sum(i64) -> i64 inlinehint {"));
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
 }
 
@@ -2820,7 +2823,91 @@ b6:
     assert!(!f.blocks.iter().any(|b| b.term == Term::Trap), "{f}");
 }
 
+/// The address of its frame, which a function gives as a number, is that of
+/// the caller it goes into; one that reads what its caller left there stays
+/// a function.
+#[test]
+fn inline_takes_the_address_of_a_frame() {
+    let text = |with: &str| {
+        format!(
+            "fn @sp() -> i64 {{
+b0:
+  v0:ptr = stackargs 0
+  v1:i64 = bitcast v0
+  v2:i64 = iconst -16
+  v3:i64 = add v1, v2
+{with}  ret v3
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = call @sp()
+  v1:i64 = iconst 1
+  v2:i64 = lshr v0, v1
+  v3:i64 = lshr v2, v2
+  v4:i64 = iconst 0
+  ret v4
+}}"
+        )
+    };
+    let calls = |with| {
+        let mut m = parse::module(&text(with)).unwrap();
+        verify::module(&m).unwrap();
+        inline::run(&mut m);
+        count(main_of(&m), |i| matches!(i, Inst::Call(..)))
+    };
+    assert_eq!(calls(""), 0);
+    assert_eq!(calls("  v4:i64 = load v0\n"), 1);
+    assert_eq!(calls("  store v3, v0\n"), 1);
+    assert_eq!(calls("  v5:ptr = bitcast v3\n  v4:i64 = load v5\n"), 1);
+}
+
 // --- memops ---
+
+/// `memcmp` of a small constant size is made in place where its result is
+/// only compared with zero, or for a byte; where the target reads words at an
+/// aligned address alone, only what is aligned is.
+#[test]
+fn memops_inlines_small_comparisons() {
+    let calls = |f: &Function| count(f, |i| matches!(i, Inst::Call(..)));
+    let text = |size: u64, end: &str| {
+        format!(
+            "fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 40, 8
+  v1:ptr = slot 40, 8
+  v2:i64 = iconst 72623859790382856
+  store v2, v0
+  store v2, v1
+  store v2, v0+8
+  store v2, v1+8
+  store v2, v0+16
+  store v2, v1+16
+  store v2, v0+24
+  store v2, v1+24
+  v3:i64 = iconst {size}
+  v4:i32 = call @memcmp(v0, v1, v3)
+  v5:i32 = iconst 0
+{end}}}"
+        )
+    };
+    let tested = "  v6:i8 = icmp eq v4, v5\n  v7:i64 = zext v6\n  ret v7\n";
+    let branch = "  br v4, b1, b2\nb1:\n  ret v2\nb2:\n  ret v3\n";
+    let whole = "  v6:i64 = sext v4\n  ret v6\n";
+    for size in 0..=33 {
+        for (end, inlined) in [(tested, size <= 32), (branch, size <= 32), (whole, size <= 1)] {
+            let m = apply(&text(size, end), memops::run_for::<true, false>);
+            assert_eq!(calls(main_of(&m)), usize::from(!inlined), "{size}{end}");
+        }
+        // In slots aligned to 8: the last word of a size that is no
+        // multiple of the words is not.
+        let m = apply(&text(size, tested), memops::run);
+        let aligned = matches!(size, 1 | 2 | 4) || size <= 32 && size % 8 == 0;
+        assert_eq!(calls(main_of(&m)), usize::from(!aligned), "{size}");
+        // One comparison at most where the code is to be small.
+        let m = apply(&text(size, tested), memops::run_for::<true, true>);
+        assert_eq!(calls(main_of(&m)), usize::from(![0, 1, 2, 4, 8].contains(&size)), "{size}");
+    }
+}
 
 #[test]
 fn memops_inlines_small_copies_and_fills() {

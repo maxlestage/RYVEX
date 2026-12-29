@@ -67,6 +67,9 @@ use std::collections::HashMap;
 const SMALL: usize = 40;
 /// So is one whose code takes at most this much ([`cost`]).
 const CHEAP: usize = 30;
+/// So is one that the program asks to inline and whose code takes at most
+/// this much (GCC and clang also inline more of those marked `inline`).
+const ASKED: usize = 60;
 /// One that takes at most this much, little more than what its call does (the
 /// registers it may overwrite, written to memory and read back), is inlined
 /// in a caller bigger than [`CALLER_LIMIT`] too, up to [`GROWN`]: the loop
@@ -252,8 +255,11 @@ struct Facts {
     /// memory it takes from the stack is given back only when it returns.
     dynamic_stack: bool,
     /// [`Function::stack_args`]: such a callee is not inlined, it reads the
-    /// arguments its caller gave it on the stack.
+    /// arguments its caller gave it on the stack; but for one that has
+    /// [`only_an_address`] of them.
     stack_args: bool,
+    /// What it takes ([`takes`]), when the program asks to inline it.
+    asked: usize,
     /// Whether it has inline assembly.
     asm: bool,
     /// [`decides`].
@@ -271,12 +277,43 @@ impl Facts {
             slot_bytes: slot_bytes(f),
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
-            stack_args: f.stack_args().is_some(),
+            asked: if f.inline == Inline::Hint { takes(f) } else { usize::MAX },
+            stack_args: f.stack_args().is_some_and(|n| n > 0 || !only_an_address(f)),
             asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(a) if !a.is_hint())),
             // The small ones are inlined without a look at it.
             decides: if (SMALL + 1..=DECIDED).contains(&size) && f.inline != Inline::Never { decides(f) } else { 0 },
         }
     }
+}
+
+/// Whether a function computes numbers alone from the address of its
+/// arguments on the stack, which it neither reads nor gives to another: that
+/// of its frame, `__builtin_frame_address(0)`, compared with the end of the
+/// stack. Inlined, it is that of the function it goes into, as GCC and clang
+/// have it.
+fn only_an_address(f: &Function) -> bool {
+    let mut of_it = vec![false; f.insts.len()];
+    // The values are made before they are read, but for the phis.
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let inst = f.inst(v);
+        let mut reads = false;
+        inst.for_each_arg(|a| reads |= of_it[a.index()]);
+        match inst {
+            Inst::StackArgs(_) | Inst::Bin(..) | Inst::Cast(..) => {
+                of_it[v.index()] = reads || matches!(inst, Inst::StackArgs(_));
+            }
+            Inst::Icmp(..) => {}
+            Inst::Debug(..) => {}
+            _ if reads => return false,
+            _ => {}
+        }
+    }
+    // Nor read before in the order of the blocks.
+    f.blocks.iter().flat_map(|b| &b.insts).all(|&v| {
+        let mut reads = false;
+        f.inst(v).for_each_arg(|a| reads |= of_it[a.index()]);
+        !reads || of_it[v.index()] || matches!(f.inst(v), Inst::Icmp(..) | Inst::Debug(..))
+    })
 }
 
 /// Whether a function has a loop.
@@ -293,6 +330,12 @@ fn loops_back(f: &Function) -> bool {
 /// loop is not known: next to its turns the call is nothing, and its values
 /// would take the registers of the caller.
 fn cost(f: &Function) -> usize {
+    let takes = takes(f);
+    if takes <= CHEAP && loops_back(f) { usize::MAX } else { takes }
+}
+
+/// [`cost`], loops or not.
+fn takes(f: &Function) -> usize {
     let free = |v: Value| {
         matches!(
             f.inst(v),
@@ -307,8 +350,7 @@ fn cost(f: &Function) -> usize {
     let block = |b: &ryvex_ir::BlockData| {
         b.insts.iter().filter(|&&v| !free(v)).count() + usize::from(!matches!(b.term, Term::Jump(_)))
     };
-    let cost = f.blocks.iter().map(block).sum();
-    if cost <= CHEAP && loops_back(f) { usize::MAX } else { cost }
+    f.blocks.iter().map(block).sum()
 }
 
 /// The functions of the cycles of calls that may be inlined all the same:
@@ -614,7 +656,10 @@ fn find_site(
             } else if small {
                 whole <= CALLER_LIMIT && (once || facts[j].cost <= LEAST + g.params.len())
             } else if whole <= CALLER_LIMIT {
-                facts[j].size <= SMALL || facts[j].cost <= CHEAP || once || decided()
+                {
+                    let asked = facts[j].asked <= ASKED;
+                    facts[j].size <= SMALL || facts[j].cost <= CHEAP || asked || once || decided()
+                }
             } else {
                 whole <= GROWN && facts[j].cost <= TINY
             };

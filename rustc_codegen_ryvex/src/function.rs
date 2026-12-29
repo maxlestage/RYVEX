@@ -77,7 +77,8 @@ pub fn lower_instance<'tcx>(
     func.inline = match attrs.inline {
         InlineAttr::Never => ryvex_ir::Inline::Never,
         InlineAttr::Always | InlineAttr::Force { .. } => ryvex_ir::Inline::Always,
-        InlineAttr::None | InlineAttr::Hint => ryvex_ir::Inline::Auto,
+        InlineAttr::Hint => ryvex_ir::Inline::Hint,
+        InlineAttr::None => ryvex_ir::Inline::Auto,
     };
     // The convention of C extends a small integer that a function returns,
     // and that of Rust does not: what a call of the latter gives is not what
