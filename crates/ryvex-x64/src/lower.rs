@@ -14,6 +14,7 @@ mod simd;
 pub use asm::check as check_asm;
 
 use crate::inst::*;
+use ryvex_codegen::bits::Turn;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::overflow::{self, Checked, Operand};
@@ -338,9 +339,9 @@ struct Lower<'a> {
     /// what a caller or a callee gave, whose bits above are unknown: what to
     /// test instead, and at which size (see [`only_tested`]).
     tested_at: Vec<Option<(Value, Size)>>,
-    /// The rotations: the value turned, and by how many bits to the left
+    /// The rotations: the value turned, and by how many bits
     /// ([`ryvex_codegen::bits::rotation`]).
-    rotations: HashMap<Value, (Value, u8)>,
+    rotations: HashMap<Value, (Value, Turn)>,
     /// The products of two `i64` of which both halves are wanted in a block,
     /// one `mul`: of the first of the two instructions the other one, which
     /// has none (that one is a key too).
@@ -716,6 +717,25 @@ pub fn lower_in(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees,
     lower_with(p, defined, callees, Conv::SysV, by_name)
 }
 
+/// What one instruction of BMI makes of an operation and one of its operands
+/// ([`Lower::few_bits`]).
+enum FewBits {
+    /// `x & !y`, `not` the inverted bits.
+    Not { x: Value, y: Value, not: Value },
+    /// An operation on the lowest bit of `x`, `from` its other operand.
+    Lowest { op: LowestBit, x: Value, from: Value },
+}
+
+impl FewBits {
+    /// The operand that is not made then.
+    fn made(&self) -> Value {
+        match *self {
+            FewBits::Not { not, .. } => not,
+            FewBits::Lowest { from, .. } => from,
+        }
+    }
+}
+
 /// What [`Lower::reads_again`] knows of the function: the block of each
 /// instruction, and the comparisons of floats that a choice computes in
 /// registers ([`Lower::float_select`]).
@@ -809,9 +829,9 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
     for &b in &p.order {
         let insts = &f.block(b).insts;
         for &v in insts {
-            if let Some(r) = ryvex_codegen::bits::rotation(f, v, insts, &p.uses) {
-                r.shifts.iter().for_each(|s| l.fused[s.index()] = true);
-                l.rotations.insert(v, (r.value, r.left));
+            if let Some(r) = ryvex_codegen::bits::rotation(f, v, insts, &p.uses, true) {
+                r.shifts.iter().chain(&r.idle).for_each(|s| l.fused[s.index()] = true);
+                l.rotations.insert(v, (r.value, r.by));
             }
         }
     }
@@ -881,6 +901,20 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             made.push(c);
         }
         made.iter().for_each(|m| l.fused[m.index()] = true);
+    }
+    // What an instruction of BMI makes with the operand read there alone.
+    for &b in &p.order {
+        let insts = &f.block(b).insts;
+        for (i, &v) in insts.iter().enumerate() {
+            if !l.fused[v.index()]
+                && let Some(made) = l.few_bits(v).map(|x| x.made())
+                && insts[..i].contains(&made)
+                && !l.fused[made.index()]
+                && !f.inst(made).args().iter().any(|x| l.fused[x.index()])
+            {
+                l.fused[made.index()] = true;
+            }
+        }
     }
     l.comparisons_of_a_byte();
     l.conversions_of_counts();
@@ -1541,7 +1575,10 @@ impl Lower<'_> {
         let int = |x: Value| matches!(f.ty(x), Some(Type::I32 | Type::I64 | Type::Ptr));
         match *f.inst(v) {
             I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul), a, b, _)
-                if int(v) && !self.fused[v.index()] && !self.lea_of_scaled_index(v) =>
+                if int(v)
+                    && !self.fused[v.index()]
+                    && !self.lea_of_scaled_index(v)
+                    && self.few_bits(v).is_none_or(|x| !self.fused[x.made().index()]) =>
             {
                 // The operands of the same width (a `ptr` and an `i64`).
                 let fits = |x: Value| op_size(self.ty(x)) == op_size(self.ty(v)) && self.load_before(x, before);
@@ -2589,6 +2626,41 @@ impl Lower<'_> {
         }
     }
 
+    /// For an operation bit by bit `v` of 32 or 64 bits, what one
+    /// instruction of the processors that have BMI makes of it with one of
+    /// its operands.
+    fn few_bits(&self, v: Value) -> Option<FewBits> {
+        let f = &self.p.func;
+        if !self.has(Features::BMI) || self.rotations.contains_key(&v) {
+            return None;
+        }
+        let I::Bin(op @ (BinOp::And | BinOp::Xor), a, b, _) = *f.inst(v) else { return None };
+        if !matches!(f.ty(v), Some(Type::I32 | Type::I64)) {
+            return None;
+        }
+        if op == BinOp::And
+            && let Some((x, not, y)) = ryvex_codegen::bits::inverted(f, v, &self.p.uses)
+        {
+            return Some(FewBits::Not { x, y, not });
+        }
+        let is = |v: Value, k: i32| self.imm(v, op_size(self.ty(v))) == Some(k);
+        [(a, b), (b, a)].into_iter().find_map(|(x, from)| {
+            if self.p.uses[from.index()] != 1 {
+                return None;
+            }
+            let op = match *f.inst(from) {
+                I::Bin(BinOp::Add, y, k, _) if y == x && is(k, -1) => LowestBit::Clear,
+                I::Bin(BinOp::Sub, y, k, _) if y == x && is(k, 1) => LowestBit::Clear,
+                I::Unary(UnOp::Neg, y) if y == x && op == BinOp::And => {
+                    return Some(FewBits::Lowest { op: LowestBit::Keep, x, from });
+                }
+                _ => return None,
+            };
+            let op = if matches!(f.inst(v), I::Bin(BinOp::Xor, ..)) { LowestBit::Mask } else { op };
+            Some(FewBits::Lowest { op, x, from })
+        })
+    }
+
     /// What a shift reads its count from: the integer `b` is made of, by a
     /// conversion that shifts alone read ([`Lower::conversions_of_counts`]),
     /// for its low bits are the same.
@@ -2943,10 +3015,36 @@ impl Lower<'_> {
         if op.is_high() || self.products.contains_key(&v) {
             return self.wide_product(v, a, b);
         }
-        if let Some(&(x, left)) = self.rotations.get(&v) {
+        if let Some(&(x, by)) = self.rotations.get(&v) {
             let (d, x) = (self.reg(v), self.reg(x));
+            if let Turn::Left(left) = by
+                && self.has(Features::BMI2)
+            {
+                return self.e(Inst::RorX { s, dst: d, src: x, imm: t.bits() as u8 - left });
+            }
+            if let Turn::By { count, .. } = by {
+                let count = self.reg(self.counted(count));
+                self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: count });
+            }
             self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
-            return self.e(Inst::ShiftImm { op: Shift::Rol, s, dst: d, imm: left });
+            return match by {
+                Turn::Left(left) => self.e(Inst::ShiftImm { op: Shift::Rol, s, dst: d, imm: left }),
+                Turn::By { right: false, .. } => self.e(Inst::Shift { op: Shift::Rol, s, dst: d }),
+                Turn::By { right: true, .. } => self.e(Inst::Shift { op: Shift::Ror, s, dst: d }),
+            };
+        }
+        if let Some(bits) = self.few_bits(v).filter(|x| self.fused[x.made().index()]) {
+            let d = self.reg(v);
+            return match bits {
+                FewBits::Not { x, y, .. } => {
+                    let (src, not) = (self.reg(x), self.reg(y));
+                    self.e(Inst::Andn { s, dst: d, not, src })
+                }
+                FewBits::Lowest { op, x, .. } => {
+                    let src = self.reg(x);
+                    self.e(Inst::LowestBit { op, s, dst: d, src })
+                }
+            };
         }
         // A load folded into the operation ([`Lower::foldable_load`]) is
         // its second operand; one of another block read again here
@@ -3091,6 +3189,10 @@ impl Lower<'_> {
                     I::Iconst(x) => Some((*x % bits as u64) as u8),
                     _ => None,
                 };
+                if count.is_none() && bits >= 32 && self.has(Features::BMI2) {
+                    let count = self.reg(self.counted(b));
+                    return self.e(Inst::ShiftX { op: sh, s, dst: d, src: ra, count });
+                }
                 if count.is_none() {
                     let rb = self.reg(self.counted(b));
                     self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: rb });

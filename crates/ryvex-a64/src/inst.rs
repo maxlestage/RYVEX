@@ -112,6 +112,10 @@ pub enum AluOp {
     And,
     Orr,
     Eor,
+    /// `and`, `orr` and `eor` of the bits of the second operand inverted.
+    Bic,
+    Orn,
+    Eon,
     Mul,
     UDiv,
     SDiv,
@@ -119,6 +123,8 @@ pub enum AluOp {
     Lsl,
     Lsr,
     Asr,
+    /// A rotation to the right by a register.
+    Ror,
     /// The high 64 bits of the product of two 64-bit registers, unsigned or
     /// signed (64 bits whatever `wide` says).
     UMulH,
@@ -140,6 +146,9 @@ impl AluOp {
             AluOp::And => 0x0a00_0000,
             AluOp::Orr => 0x2a00_0000,
             AluOp::Eor => 0x4a00_0000,
+            AluOp::Bic => 0x0a20_0000,
+            AluOp::Orn => 0x2a20_0000,
+            AluOp::Eon => 0x4a20_0000,
             // madd rd, rn, rm, zr
             AluOp::Mul => 0x1b00_7c00,
             AluOp::UDiv => 0x1ac0_0800,
@@ -147,6 +156,7 @@ impl AluOp {
             AluOp::Lsl => 0x1ac0_2000,
             AluOp::Lsr => 0x1ac0_2400,
             AluOp::Asr => 0x1ac0_2800,
+            AluOp::Ror => 0x1ac0_2c00,
             AluOp::UMulH => 0x9bc0_7c00,
             AluOp::SMulH => 0x9b40_7c00,
             // umaddl / smaddl xd, wn, wm, xzr
@@ -384,6 +394,8 @@ pub enum Inst {
         wide: bool,
         a: Reg,
         b: Reg,
+        /// Of the bits of `b` inverted: `bics` without a result.
+        not: bool,
     },
     /// `ccmp a, b, #nzcv, cond`: the flags of `cmp a, b` when `cond` holds
     /// on the flags before, else `nzcv`.
@@ -1874,7 +1886,9 @@ impl Asm {
                 let fields = bitmask(*imm, *wide).expect("a bitmask immediate");
                 self.w(sf(*wide) | 0x7200_001f | fields << 10 | gpr(*a) << 5)
             }
-            Inst::Tst { wide, a, b } => self.w(sf(*wide) | 0x6a00_001f | gpr(*b) << 16 | gpr(*a) << 5),
+            Inst::Tst { wide, a, b, not } => {
+                self.w(sf(*wide) | 0x6a00_001f | (*not as u32) << 21 | gpr(*b) << 16 | gpr(*a) << 5)
+            }
             Inst::Ccmp { cond, wide, a, b, nzcv } => {
                 self.w(sf(*wide) | 0x7a40_0000 | gpr(*b) << 16 | (*cond as u32) << 12 | gpr(*a) << 5 | *nzcv as u32)
             }
@@ -2415,8 +2429,10 @@ mod tests {
         assert_eq!(one(Inst::TstImm { wide: false, a: x(9), imm: 1 }), [0x7200013f]);
         assert_eq!(one(Inst::TstImm { wide: true, a: x(3), imm: 1 << 32 }), [0xf260007f]);
         assert_eq!(one(Inst::TstImm { wide: false, a: x(9), imm: 0xff0 }), [0x721c1d3f]);
-        assert_eq!(one(Inst::Tst { wide: false, a: x(9), b: x(10) }), [0x6a0a013f]);
-        assert_eq!(one(Inst::Tst { wide: true, a: x(3), b: x(28) }), [0xea1c007f]);
+        assert_eq!(one(Inst::Tst { wide: false, a: x(9), b: x(10), not: false }), [0x6a0a013f]);
+        // bics wzr, w0, w1
+        assert_eq!(one(Inst::Tst { wide: false, a: x(0), b: x(1), not: true }), [0x6a21001f]);
+        assert_eq!(one(Inst::Tst { wide: true, a: x(3), b: x(28), not: false }), [0xea1c007f]);
         // cmn w1, #5 / cmn x1, #5, lsl #12
         assert_eq!(one(Inst::CmnImm { wide: false, a: x(1), imm: 5 }), [0x3100143f]);
         assert_eq!(one(Inst::CmnImm { wide: true, a: x(1), imm: 5 << 12 }), [0xb140143f]);
@@ -2437,6 +2453,13 @@ mod tests {
         // ror w0, w1, #25; ror x0, x1, #51
         assert_eq!(one(Inst::Ror { wide: false, dst: x(0), src: x(1), imm: 25 }), [0x13816420]);
         assert_eq!(one(Inst::Ror { wide: true, dst: x(0), src: x(1), imm: 51 }), [0x93c1cc20]);
+        // ror w0, w1, w2; ror x9, x10, x11; bic w0, w1, w2; orn x3, x4, x5; eon x6, x7, x8
+        let alu = |op, wide, d, a, b| one(Inst::Alu { op, wide, dst: x(d), a: x(a), b: x(b) });
+        assert_eq!(alu(AluOp::Ror, false, 0, 1, 2), [0x1ac22c20]);
+        assert_eq!(alu(AluOp::Ror, true, 9, 10, 11), [0x9acb2d49]);
+        assert_eq!(alu(AluOp::Bic, false, 0, 1, 2), [0x0a220020]);
+        assert_eq!(alu(AluOp::Orn, true, 3, 4, 5), [0xaa250083]);
+        assert_eq!(alu(AluOp::Eon, true, 6, 7, 8), [0xca2800e6]);
         // fadd d0, d1, d2
         assert_eq!(one(Inst::FAlu { op: FOp::Add, double: true, dst: v(0), a: v(1), b: v(2) }), [0x1e622820]);
         // fmadd d0, d1, d2, d3 / fmsub s4, s5, s6, s7 / fnmsub d8, d9, d10, d11 / fnmadd s1, s2, s3, s4

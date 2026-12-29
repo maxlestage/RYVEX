@@ -4,6 +4,7 @@
 
 use crate::llvm::Machine;
 use crate::pages;
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::runtime;
 use ryvex_ir::{ByteOrder, DataLayout, Module, Selects};
 use std::io::Read;
@@ -46,8 +47,9 @@ const A64: DataLayout = DataLayout::LP64.with_selects(Selects::Compares);
 
 /// Every Linux target, x86-64 first, and WebAssembly. The 32-bit targets
 /// (RISC-V 32, ARMv7, i686) are checked against the interpreter of 32-bit
-/// pointers; an x86-64 Linux host runs the programs of i686 itself.
-pub static TARGETS: [Target; 14] = [
+/// pointers; an x86-64 Linux host runs the programs of i686 itself. The last
+/// one is x86-64 again, for the processors of `-march=x86-64-v3`.
+pub static TARGETS: [Target; 15] = [
     target("x86_64", "qemu-x86_64", LITTLE, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
     target("aarch64", "qemu-aarch64", A64, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
     target("riscv64", "qemu-riscv64", LITTLE, |m| ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())),
@@ -68,7 +70,13 @@ pub static TARGETS: [Target; 14] = [
     target("armv7", "qemu-arm", DataLayout::ILP32, |m| ryvex_armv7::compile_executable(m).map_err(|e| e.to_string())),
     target("i686", "qemu-i386", DataLayout::ILP32, |m| ryvex_x86::compile_executable(m).map_err(|e| e.to_string())),
     target("wasm32", "node", LITTLE, |m| ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())),
+    target(V3, "qemu-x86_64", LITTLE, |m| {
+        cpu::with(Features::X86_64_V3, || ryvex_x64::compile_executable(m)).map_err(|e| e.to_string())
+    }),
 ];
+
+/// The name of x86-64 with what `-march=x86-64-v3` has: AVX2, BMI and more.
+pub(crate) const V3: &str = "x86_64_v3";
 
 /// The name of the host function that reads the input in WebAssembly, which
 /// has no `sys read`.
@@ -173,7 +181,7 @@ impl Target {
     pub fn is_host(&self) -> bool {
         cfg!(target_os = "linux")
             && self.runner.starts_with("qemu-")
-            && self.name.trim_end_matches("le") == std::env::consts::ARCH
+            && self.name.trim_end_matches("le").trim_end_matches("_v3") == std::env::consts::ARCH
             && (self.layout.order == ByteOrder::Little) == cfg!(target_endian = "little")
             && self.layout.pointer_bytes as usize == std::mem::size_of::<usize>()
     }
@@ -181,13 +189,18 @@ impl Target {
     /// Whether the machine running this runs its executables itself: the
     /// target, or i686 on x86-64 Linux.
     pub fn native(&self) -> bool {
+        if self.name == V3 {
+            return self.is_host() && Features::native().is_some_and(|f| f.has(Features::X86_64_V3));
+        }
         self.is_host() || (self.name == "i686" && cfg!(all(target_os = "linux", target_arch = "x86_64")))
     }
 
-    /// Whether its executables can run here.
+    /// Whether its executables can run here: those of `x86_64_v3` on such a
+    /// processor alone.
     pub fn available(&self) -> bool {
         let flag = if self.runner == "node" { "--version" } else { "-version" };
-        self.native() || Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
+        self.native()
+            || self.name != V3 && Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
     }
 
     /// The executable (or the module of WebAssembly) of a program; one that

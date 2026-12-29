@@ -136,9 +136,22 @@ pub enum Alu {
 pub enum Shift {
     /// A rotation to the left.
     Rol = 0,
+    /// A rotation to the right.
+    Ror = 1,
     Shl = 4,
     Shr = 5,
     Sar = 7,
+}
+
+/// See [`Inst::LowestBit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowestBit {
+    /// `blsr`, `x & (x - 1)`.
+    Clear = 1,
+    /// `blsmsk`, `x ^ (x - 1)`.
+    Mask = 2,
+    /// `blsi`, `x & -x`.
+    Keep = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,6 +569,37 @@ pub enum Inst {
         s: Size,
         dst: Reg,
         imm: u8,
+    },
+    /// `andn` of the processors that have BMI, of 32 or 64 bits: `src & !not`.
+    Andn {
+        s: Size,
+        dst: Reg,
+        not: Reg,
+        src: Reg,
+    },
+    /// What BMI does to the lowest bit set of a value.
+    LowestBit {
+        op: LowestBit,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `rorx` of the processors that have BMI2, of 32 or 64 bits: a rotation
+    /// to the right to another register, and the flags stay.
+    RorX {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    /// `shlx`, `shrx` or `sarx` of the processors that have BMI2, of 32 or
+    /// 64 bits: the count is in any register, and the flags stay.
+    ShiftX {
+        op: Shift,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+        count: Reg,
     },
     Neg {
         s: Size,
@@ -1368,6 +1412,8 @@ impl MachInst for Inst {
             | Inst::Ext { dst, src, .. }
             | Inst::ExtD { dst, src, .. }
             | Inst::CountZeros { dst, src, .. }
+            | Inst::LowestBit { dst, src, .. }
+            | Inst::RorX { dst, src, .. }
             | Inst::HighBit { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::CvtIF { dst, src, .. }
@@ -1457,6 +1503,11 @@ impl MachInst for Inst {
             Inst::Shift { dst, .. } => {
                 f(&mut Reg::phys(RCX), Use);
                 f(dst, UseDef)
+            }
+            Inst::ShiftX { dst, src, count, .. } | Inst::Andn { dst, src, not: count, .. } => {
+                f(src, Use);
+                f(count, Use);
+                f(dst, Def)
             }
             Inst::ShiftImm { dst, .. } | Inst::Neg { dst, .. } | Inst::Not { dst, .. } | Inst::Bswap { dst, .. } => {
                 f(dst, UseDef)
@@ -1959,6 +2010,10 @@ pub fn low_only(blocks: &[VBlock<Inst>], n: usize) -> Vec<bool> {
             | Inst::Lea { s, .. }
             | Inst::Cmov { s, .. }
             | Inst::Shift { s, .. }
+            | Inst::ShiftX { s, .. }
+            | Inst::Andn { s, .. }
+            | Inst::LowestBit { s, .. }
+            | Inst::RorX { s, .. }
             | Inst::ShiftImm { s, imm: 1.., .. }
             | Inst::Neg { s, .. }
             | Inst::Not { s, .. }
@@ -2329,6 +2384,8 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::ImulMem { .. }
             | Inst::ImulImmMem { .. }
             | Inst::Neg { .. }
+            | Inst::Andn { .. }
+            | Inst::LowestBit { .. }
             | Inst::MulWide { .. }
             | Inst::Div { .. }
             // Not a rotation, which leaves all but two of them.
@@ -2395,6 +2452,8 @@ fn flags_dead(blocks: &[VBlock<Inst>], b: usize, from: usize, depth: u32) -> boo
             | Inst::VZero { .. }
             | Inst::VOnes { .. }
             | Inst::Shift { .. }
+            | Inst::ShiftX { .. }
+            | Inst::RorX { .. }
             | Inst::ShiftImm { .. }
             | Inst::Not { .. }
             | Inst::SignRax { .. }
@@ -3503,6 +3562,27 @@ impl Asm {
                 let opc = if *s == Size::B { 0xd2 } else { 0xd3 };
                 self.rr(p, w, &[opc], Reg::phys(*op as u8), *dst, *s == Size::B)
             }
+            Inst::Andn { s, dst, not, src } => {
+                self.vex_op(Sse { w: *s == Size::Q, map: 2, ..Sse::of(0, 0xf2) }, *dst, Some(*not), *src)
+            }
+            Inst::LowestBit { op, s, dst, src } => {
+                let code = Sse { w: *s == Size::Q, map: 2, ..Sse::of(0, 0xf3) };
+                self.vex_op(code, Reg::phys(*op as u8), Some(*dst), *src)
+            }
+            Inst::RorX { s, dst, src, imm } => {
+                self.vex_op(Sse { w: *s == Size::Q, map: 3, ..Sse::of(0xf2, 0xf0) }, *dst, None, *src);
+                self.b(*imm)
+            }
+            Inst::ShiftX { op, s, dst, src, count } => {
+                let prefix = match op {
+                    Shift::Shl => 0x66,
+                    Shift::Shr => 0xf2,
+                    Shift::Sar => 0xf3,
+                    Shift::Rol | Shift::Ror => unreachable!("no rotation by a register"),
+                };
+                let w = *s == Size::Q;
+                self.vex_op(Sse { w, map: 2, ..Sse::of(prefix, 0xf7) }, *dst, Some(*count), *src)
+            }
             Inst::ShiftImm { op, s, dst, imm } => {
                 let (p, w) = Asm::size_prefix(*s);
                 let opc = if *s == Size::B { 0xc0 } else { 0xc1 };
@@ -4562,6 +4642,34 @@ mod tests {
         assert_eq!(read, [p, x]);
         assert!(matches!(insts[5], Inst::Load { base, .. } if base == w));
         assert!(matches!(insts[8], Inst::Load { base, .. } if base == y));
+    }
+
+    /// The instructions of BMI and BMI2, as llvm-mc writes them, and the
+    /// rotations by `cl`.
+    #[test]
+    fn operations_on_bits_of_bmi() {
+        let r = Reg::phys;
+        let (d, q) = (Size::D, Size::Q);
+        // andnl %ecx, %r9d, %eax; andnq %r10, %rdi, %rbx
+        assert_eq!(one(Inst::Andn { s: d, dst: r(RAX), not: r(R9), src: r(RCX) }), [0xc4, 0xe2, 0x30, 0xf2, 0xc1]);
+        assert_eq!(one(Inst::Andn { s: q, dst: r(RBX), not: r(RDI), src: r(R10) }), [0xc4, 0xc2, 0xc0, 0xf2, 0xda]);
+        // blsrl %ecx, %eax; blsmskq %r9, %rdx; blsiq %rsi, %r12
+        let lowest = |op, s, dst, src| one(Inst::LowestBit { op, s, dst: r(dst), src: r(src) });
+        assert_eq!(lowest(LowestBit::Clear, d, RAX, RCX), [0xc4, 0xe2, 0x78, 0xf3, 0xc9]);
+        assert_eq!(lowest(LowestBit::Mask, q, RDX, R9), [0xc4, 0xc2, 0xe8, 0xf3, 0xd1]);
+        assert_eq!(lowest(LowestBit::Keep, q, R12, RSI), [0xc4, 0xe2, 0x98, 0xf3, 0xde]);
+        // rorxl $25, %edi, %eax; rorxq $3, %r11, %r8
+        let rorx = |s, dst, src, imm| one(Inst::RorX { s, dst: r(dst), src: r(src), imm });
+        assert_eq!(rorx(d, RAX, RDI, 25), [0xc4, 0xe3, 0x7b, 0xf0, 0xc7, 0x19]);
+        assert_eq!(rorx(q, R8, R11, 3), [0xc4, 0x43, 0xfb, 0xf0, 0xc3, 0x03]);
+        // shlxq %rsi, %rdi, %rax; shrxl %r9d, %r10d, %r11d; sarxq %rcx, %rdx, %rbx
+        let by = |op, s, dst, src, count| one(Inst::ShiftX { op, s, dst: r(dst), src: r(src), count: r(count) });
+        assert_eq!(by(Shift::Shl, q, RAX, RDI, RSI), [0xc4, 0xe2, 0xc9, 0xf7, 0xc7]);
+        assert_eq!(by(Shift::Shr, d, R11, R10, R9), [0xc4, 0x42, 0x33, 0xf7, 0xda]);
+        assert_eq!(by(Shift::Sar, q, RBX, RDX, RCX), [0xc4, 0xe2, 0xf2, 0xf7, 0xda]);
+        // rorl %cl, %edx; rolq %cl, %r9
+        assert_eq!(one(Inst::Shift { op: Shift::Ror, s: d, dst: r(RDX) }), [0xd3, 0xca]);
+        assert_eq!(one(Inst::Shift { op: Shift::Rol, s: q, dst: r(R9) }), [0x49, 0xd3, 0xc1]);
     }
 
     /// A zero before a rotation keeps the flags that a jump reads after it:

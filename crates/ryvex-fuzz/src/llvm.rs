@@ -30,8 +30,10 @@
 //! both are written as reproductions.
 
 use crate::cprog::{self, Program};
-use crate::run::Target;
+use crate::run::{Target, V3};
 use crate::{Behavior, FUEL, Stage, catching, par_map};
+
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Backend, Os};
 use ryvex_ir::{ByteOrder, Linkage, Module, parse};
 use ryvex_opt::Level;
@@ -71,8 +73,8 @@ const fn machine(
 /// the clang of recent distributions defaults to RVA23 and vectorizes with
 /// instructions of the V extension RYVEX does not import. RISC-V 32 has the ILP32D
 /// convention, ARMv7 the hard-float EABI (AAPCS-VFP) in the A32 instruction
-/// set.
-pub static MACHINES: [Machine; 13] = [
+/// set. The last one is x86-64 again, of `-march=x86-64-v3`.
+pub static MACHINES: [Machine; 14] = [
     machine("x86_64", Arch::X86_64, "x86_64-linux-gnu", &["-fno-pic"], &[]),
     machine("aarch64", Arch::Aarch64, "aarch64-linux-gnu", &["-fno-pic"], &[]),
     machine(
@@ -110,6 +112,7 @@ pub static MACHINES: [Machine; 13] = [
         &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
         &[],
     ),
+    machine(V3, Arch::X86_64, "x86_64-linux-gnu", &["-fno-pic", "-march=x86-64-v3"], &[]),
 ];
 
 impl Machine {
@@ -144,6 +147,7 @@ impl Machine {
     /// The backend of RYVEX for it.
     pub(crate) fn backend(&self, m: &Module) -> ryvex_codegen::Result<ryvex_codegen::Object> {
         match self.arch {
+            Arch::X86_64 if self.name == V3 => cpu::with(Features::X86_64_V3, || ryvex_x64::X64.compile(m)),
             Arch::X86_64 => ryvex_x64::X64.compile(m),
             Arch::Aarch64 => ryvex_a64::A64.compile(m),
             Arch::Riscv64 => ryvex_rv64::Rv64.compile(m),

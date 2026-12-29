@@ -26,7 +26,8 @@
 //!   [`ryvex_ir::Vectors`] of the [`DataLayout`]), [`lsr`] (the addresses of a loop computed from its counter
 //!   become pointers that advance, weighed by what the accesses of the target
 //!   compute: [`ryvex_ir::Addressing`] of its [`DataLayout`]), [`addresses`],
-//!   the constants of the addresses in the offsets of the accesses, and [`sink`]
+//!   the constants of the addresses in the offsets of the accesses, [`counts`],
+//!   what the shifts read of their counts, and [`sink`]
 //!   (what one way after a branch alone reads is computed on that way).
 //!
 //! Two passes read bytes inside wider values, which depends on the byte order
@@ -66,7 +67,7 @@
 //! a function's pipeline runs where the module's runs its function passes.
 //!
 //! Both end with the passes of the end of the pipeline ([`vectorize`],
-//! [`lsr`], [`addresses`] and [`sink`] at `O2`), then
+//! [`lsr`], [`addresses`], [`counts`] and [`sink`] at `O2`), then
 //! [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
@@ -99,6 +100,7 @@ pub mod bounds;
 pub mod compact;
 pub mod constload;
 pub mod copies;
+pub mod counts;
 pub mod dce;
 pub mod direct;
 mod effects;
@@ -173,6 +175,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("speculate", speculate::run),
     ("thread_jumps", thread_jumps::run),
     ("addresses", addresses::run),
+    ("counts", counts::run),
     ("sink", sink::run),
     ("compact", compact::run),
 ];
@@ -214,8 +217,13 @@ const O2_PASSES: &[Pass] = &[
 /// What `O2` runs once on each function at the end, after the rounds:
 /// [`vectorize`] and [`lsr`], which other passes would read the loops less
 /// well after.
-const O2_FINALLY: &[Pass] =
-    &[("vectorize", vectorize::run), ("lsr", lsr::run), ("addresses", addresses::run), ("sink", sink::run)];
+const O2_FINALLY: &[Pass] = &[
+    ("vectorize", vectorize::run),
+    ("lsr", lsr::run),
+    ("addresses", addresses::run),
+    ("counts", counts::run),
+    ("sink", sink::run),
+];
 
 /// Rounds of the function pipeline, at most, for one function.
 const FUNCTION_ROUNDS: usize = 4;
@@ -309,6 +317,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "lsr" if layout.addressing == Addressing::Offset => narrow!(lsr::run_offset),
         "lsr" => narrow!(lsr::run),
         "addresses" => |_| false,
+        "counts" => narrow!(counts::run),
         "sink" => narrow!(sink::run),
         "compact" => narrow!(compact::run),
         _ => return None,

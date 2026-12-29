@@ -109,6 +109,7 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
                     // Of 32 bits, or the count of a shift.
                     Some((t == Some(Type::I32) && !div, shift.then_some(y)))
                 }
+                Inst::Unary(UnOp::Neg | UnOp::Not, _) => Some((f.ty(u) == Some(Type::I32), None)),
                 Inst::Icmp(_, x, _) => Some((f.ty(x) == Some(Type::I32), None)),
                 Inst::Cast(CastOp::UIToF, _) => Some((unsigned_floats, None)),
                 Inst::Cast(CastOp::Bitcast, _) => Some((f.ty(u).is_some_and(Type::is_float), None)),
@@ -241,19 +242,33 @@ pub fn low_parts(f: &Function) -> Vec<bool> {
     ok
 }
 
-/// The rotations of integers of 32 and 64 bits by a constant: `x << k | x >>
-/// (bits - k)` of one value, whose two shifts are read there alone.
+/// The rotations of integers of 32 and 64 bits: `x << k | x >> (bits - k)`
+/// of one value, whose two shifts are read there alone.
 pub struct Rotation {
     pub value: Value,
-    /// To the left, from 1 to the width less 1.
-    pub left: u8,
+    pub by: Turn,
     pub shifts: [Value; 2],
+    /// What computes the count of the other shift for it alone, and the
+    /// conversions of this one: nothing reads them any more.
+    pub idle: Vec<Value>,
+}
+
+/// How far a [`Rotation`] turns, and which way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// To the left, from 1 to the width less 1.
+    Left(u8),
+    /// By the low bits of a value, as many as the width asks, to the left or
+    /// (`right`) to the right.
+    By { count: Value, right: bool },
 }
 
 /// What a backend with an instruction for it makes of `v`, one of the
 /// instructions `insts` of a block with the two shifts (`uses`: how many
-/// times each value is read).
-pub fn rotation(f: &Function, v: Value, insts: &[Value], uses: &[u32]) -> Option<Rotation> {
+/// times each value is read). By a value, the way whose count is the cheaper
+/// one, or to the right alone (`left` false) for a target that has no
+/// rotation to the left by a register.
+pub fn rotation(f: &Function, v: Value, insts: &[Value], uses: &[u32], left: bool) -> Option<Rotation> {
     let Inst::Bin(BinOp::Or | BinOp::Xor, p, q, _) = *f.inst(v) else { return None };
     let bits = match f.ty(v) {
         Some(Type::I32) => 32,
@@ -263,21 +278,90 @@ pub fn rotation(f: &Function, v: Value, insts: &[Value], uses: &[u32]) -> Option
     // Which way, of what, by how many bits.
     let shift = |s: Value| {
         let Inst::Bin(op @ (BinOp::Shl | BinOp::LShr), x, k, _) = *f.inst(s) else { return None };
-        let Inst::Iconst(k) = *f.inst(k) else { return None };
         (uses[s.index()] == 1).then_some((op, x, k))
     };
     let (p_shift, q_shift) = (shift(p)?, shift(q)?);
-    let (left, right) = if p_shift.0 == BinOp::Shl { (p_shift, q_shift) } else { (q_shift, p_shift) };
-    let turns = left.0 == BinOp::Shl
-        && right.0 == BinOp::LShr
-        && left.1 == right.1
-        && (1..bits).contains(&left.2)
-        && right.2 == bits - left.2;
-    (turns && insts.contains(&p) && insts.contains(&q)).then_some(Rotation {
-        value: left.1,
-        left: left.2 as u8,
-        shifts: [p, q],
+    let (l, r) = if p_shift.0 == BinOp::Shl { (p_shift, q_shift) } else { (q_shift, p_shift) };
+    if l.0 != BinOp::Shl || r.0 != BinOp::LShr || l.1 != r.1 || !insts.contains(&p) || !insts.contains(&q) {
+        return None;
+    }
+    let mut idle = vec![];
+    let by = match (f.inst(l.2), f.inst(r.2)) {
+        (&Inst::Iconst(a), &Inst::Iconst(b)) if (1..bits).contains(&a) && b == bits - a => Turn::Left(a as u8),
+        (Inst::Iconst(_), _) | (_, Inst::Iconst(_)) => return None,
+        _ => {
+            let right = if opposite(f, l.2, r.2, bits) {
+                true
+            } else if opposite(f, r.2, l.2, bits) {
+                !left
+            } else {
+                return None;
+            };
+            let (mut count, mut other) = if right { (r.2, l.2) } else { (l.2, r.2) };
+            // The conversions of the count, but of what a load may extend.
+            while uses[count.index()] == 1
+                && let Some(x) = converted(f, count)
+                && !matches!(f.inst(x), Inst::Load(..))
+            {
+                idle.push(count);
+                count = x;
+            }
+            while uses[other.index()] == 1 {
+                idle.push(other);
+                other = match *f.inst(other) {
+                    Inst::Unary(UnOp::Neg, x) | Inst::Bin(BinOp::Sub, _, x, _) => x,
+                    _ => match converted(f, other) {
+                        Some(x) => x,
+                        None => break,
+                    },
+                };
+            }
+            Turn::By { count, right }
+        }
+    };
+    Some(Rotation { value: l.1, by, shifts: [p, q], idle })
+}
+
+/// For an operation bit by bit `v` of 32 or 64 bits that reads the `not` of
+/// a value which nothing else reads, for a target with an instruction for
+/// both (`andn`, `bic`): the other operand, the `not` and what it is of.
+pub fn inverted(f: &Function, v: Value, uses: &[u32]) -> Option<(Value, Value, Value)> {
+    let Inst::Bin(BinOp::And | BinOp::Or | BinOp::Xor, a, b, _) = *f.inst(v) else { return None };
+    if !matches!(f.ty(v), Some(Type::I32 | Type::I64)) || a == b {
+        return None;
+    }
+    [(a, b), (b, a)].into_iter().find_map(|(x, not)| match *f.inst(not) {
+        Inst::Unary(UnOp::Not, y) if uses[not.index()] == 1 && !matches!(f.inst(x), Inst::Iconst(_)) => {
+            Some((x, not, y))
+        }
+        _ => None,
     })
+}
+
+/// Whether a shift of `bits` bits by `a` is one by `-b`: `a` is `-b`, or a
+/// multiple of the width less `b`, through the conversions of both.
+fn opposite(f: &Function, a: Value, b: Value, bits: u64) -> bool {
+    let whole = |mut x: Value| {
+        while let Some(y) = converted(f, x) {
+            x = y;
+        }
+        x
+    };
+    match *f.inst(whole(a)) {
+        Inst::Unary(UnOp::Neg, y) => whole(y) == whole(b),
+        Inst::Bin(BinOp::Sub, k, y, _) => {
+            matches!(*f.inst(k), Inst::Iconst(k) if k % bits == 0) && whole(y) == whole(b)
+        }
+        _ => false,
+    }
+}
+
+/// What a count is a conversion of, with the low bits that a shift reads.
+fn converted(f: &Function, x: Value) -> Option<Value> {
+    match *f.inst(x) {
+        Inst::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc, y) if f.ty(y).is_some_and(|t| t.is_int()) => Some(y),
+        _ => None,
+    }
 }
 
 struct Emit<'f> {
@@ -627,15 +711,42 @@ b3:
                  v6:{ty} = {both}\n  ret v6\n}}\n"
             ))
             .unwrap();
-            rotation(&f, Value(6), &f.blocks[0].insts, &f.use_counts()).map(|r| (r.value.0, r.left))
+            rotation(&f, Value(6), &f.blocks[0].insts, &f.use_counts(), true).map(|r| (r.value.0, r.by))
         };
-        assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v5"), Some((0, 7)));
-        assert_eq!(turns("i32", "lshr v1, v2", "shl v1, v3", "xor v4, v5"), Some((1, 25)));
+        assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v5"), Some((0, Turn::Left(7))));
+        assert_eq!(turns("i32", "lshr v1, v2", "shl v1, v3", "xor v4, v5"), Some((1, Turn::Left(25))));
         // Of another width, of two values, of the sign, one read twice.
         assert_eq!(turns("i64", "shl v0, v2", "lshr v0, v3", "or v4, v5"), None);
         assert_eq!(turns("i32", "shl v0, v2", "lshr v1, v3", "or v4, v5"), None);
         assert_eq!(turns("i32", "shl v0, v2", "ashr v0, v3", "or v4, v5"), None);
         assert_eq!(turns("i32", "shl v0, v2", "lshr v0, v3", "or v4, v4"), None);
+    }
+
+    #[test]
+    fn a_rotation_by_a_value() {
+        let turns = |left: bool, counts: &str, first: &str, second: &str| {
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @f(i64, i32) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i32 = param 1\n{counts}  \
+                 v5:i64 = {first}\n  v6:i64 = {second}\n  v7:i64 = or v5, v6\n  ret v7\n}}\n"
+            ))
+            .unwrap();
+            rotation(&f, Value(7), &f.blocks[0].insts, &f.use_counts(), left)
+                .map(|r| (r.by, r.idle.iter().map(|v| v.0).collect::<Vec<_>>()))
+        };
+        let by = |count: u32, right: bool| Turn::By { count: Value(count), right };
+        let opposite = "  v2:i32 = neg v1\n  v3:i64 = sext v2\n  v4:i64 = zext v1\n";
+        let to_left = ("shl v0, v4", "lshr v0, v3");
+        assert_eq!(turns(true, opposite, to_left.0, to_left.1), Some((by(1, false), vec![4, 3, 2])));
+        assert_eq!(turns(false, opposite, to_left.0, to_left.1), Some((by(2, true), vec![3, 4])));
+        assert_eq!(turns(true, opposite, "lshr v0, v4", "shl v0, v3"), Some((by(1, true), vec![4, 3, 2])));
+        assert_eq!(turns(false, opposite, "lshr v0, v4", "shl v0, v3"), Some((by(1, true), vec![4, 3, 2])));
+        let less =
+            |k: u32| format!("  v2:i32 = iconst {k}\n  v3:i32 = sub v2, v1\n  v4:i64 = zext v3\n  v8:i64 = zext v1\n");
+        let of = |k| turns(true, &less(k), "shl v0, v8", "lshr v0, v4");
+        assert_eq!(of(64), Some((by(1, false), vec![8, 4, 3])));
+        assert_eq!(of(32), None);
+        // Two counts that say nothing of each other.
+        assert_eq!(turns(true, opposite, "shl v0, v4", "lshr v0, v4"), None);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod simd;
 pub use asm::check as check_asm;
 
 use crate::inst::*;
+use ryvex_codegen::bits::Turn;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::overflow::{self, Checked, Operand};
 use ryvex_codegen::prepare::Prepared;
@@ -132,9 +133,9 @@ struct Lower<'a> {
     /// lowered read, at no offset: the log2 of the size of what they move,
     /// or `None` when it differs from one to the other.
     addresses: std::collections::HashMap<Value, Option<u32>>,
-    /// The rotations: the value turned, and by how many bits to the left
+    /// The rotations: the value turned, and by how many bits
     /// ([`ryvex_codegen::bits::rotation`]).
-    rotations: std::collections::HashMap<Value, (Value, u8)>,
+    rotations: std::collections::HashMap<Value, (Value, Turn)>,
     /// The truncations of an `i64` to an `i32` that only read the low 32
     /// bits of their register: the register of the `i64` (see
     /// [`ryvex_codegen::bits::low_halves`]).
@@ -610,9 +611,9 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         }
         // Two shifts of a value put together are a rotation of it.
         for &v in &data.insts {
-            if let Some(r) = ryvex_codegen::bits::rotation(f, v, &data.insts, &p.uses) {
-                r.shifts.iter().for_each(|s| l.fused[s.index()] = true);
-                l.rotations.insert(v, (r.value, r.left));
+            if let Some(r) = ryvex_codegen::bits::rotation(f, v, &data.insts, &p.uses, false) {
+                r.shifts.iter().chain(&r.idle).for_each(|s| l.fused[s.index()] = true);
+                l.rotations.insert(v, (r.value, r.by));
             }
         }
         // An extension that only an addition or a subtraction of the block
@@ -654,6 +655,19 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 && !f.inst(shift).args().iter().any(|x| l.fused[x.index()])
             {
                 l.fused[shift.index()] = true;
+            }
+        }
+        // The bits of an operand inverted for it alone: `bic`, `orn`, `eon`.
+        for &v in &data.insts {
+            if !l.extended.contains_key(&v)
+                && !l.rotations.contains_key(&v)
+                && !l.fields.contains_key(&v)
+                && l.shifted_operand(v).is_none_or(|(_, shift)| !l.fused[shift.index()])
+                && let Some((_, not, y)) = ryvex_codegen::bits::inverted(f, v, &p.uses)
+                && here.contains(&not)
+                && !l.fused[y.index()]
+            {
+                l.fused[not.index()] = true;
             }
         }
         // A negation of a float read once, by a multiplication-addition of
@@ -1103,12 +1117,24 @@ impl Lower<'_> {
     }
 
     fn tst(&mut self, t: Type, (x, y): (Value, Result<u64, Value>)) {
-        let a = self.reg(x);
+        // What a `not` left for this instruction is of, on either side.
+        let inverted = |v: Value| match *self.p.func.inst(v) {
+            I::Unary(UnOp::Not, z) if self.fused[v.index()] => Some(z),
+            _ => None,
+        };
         match y {
-            Ok(imm) => self.e(Inst::TstImm { wide: wide(t), a, imm }),
+            Ok(imm) => {
+                let a = self.reg(x);
+                self.e(Inst::TstImm { wide: wide(t), a, imm });
+            }
             Err(y) => {
-                let b = self.reg(y);
-                self.e(Inst::Tst { wide: wide(t), a, b })
+                let (x, y, not) = match (inverted(x), inverted(y)) {
+                    (_, Some(z)) => (x, z, true),
+                    (Some(z), None) => (y, z, true),
+                    (None, None) => (x, y, false),
+                };
+                let (a, b) = (self.reg(x), self.reg(y));
+                self.e(Inst::Tst { wide: wide(t), a, b, not })
             }
         }
     }
@@ -1911,9 +1937,26 @@ impl Lower<'_> {
         let t = self.ty(v);
         let w = wide(t);
         let d = self.reg(v);
-        if let Some(&(x, left)) = self.rotations.get(&v) {
+        if let Some(&(x, by)) = self.rotations.get(&v) {
             let src = self.reg(x);
-            return self.e(Inst::Ror { wide: w, dst: d, src, imm: t.bits() as u8 - left });
+            return match by {
+                Turn::Left(left) => self.e(Inst::Ror { wide: w, dst: d, src, imm: t.bits() as u8 - left }),
+                Turn::By { count, .. } => {
+                    let count = self.reg(count);
+                    self.e(Inst::Alu { op: AluOp::Ror, wide: w, dst: d, a: src, b: count })
+                }
+            };
+        }
+        if let Some((x, not, y)) = ryvex_codegen::bits::inverted(&self.p.func, v, &self.p.uses)
+            && self.fused[not.index()]
+        {
+            let (a, b) = (self.reg(x), self.reg(y));
+            let op = match op {
+                BinOp::And => AluOp::Bic,
+                BinOp::Or => AluOp::Orn,
+                _ => AluOp::Eon,
+            };
+            return self.e(Inst::Alu { op, wide: w, dst: d, a, b });
         }
         if let Some(x) = self.extended.get(&v).cloned() {
             let (a, b) = (self.reg(x.other), self.reg(x.value));

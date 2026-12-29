@@ -1236,6 +1236,35 @@ b0:
         assert!(v3.len() <= v2.len());
     }
 
+    /// The masks and the shifts of a processor with BMI are one instruction
+    /// each, with no copy: `andn`, `shrx`, `blsr`.
+    #[test]
+    fn bits_with_bmi() {
+        use ryvex_codegen::cpu::{self, Features};
+        let f = ryvex_ir::parse::function(
+            "fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = not v1
+  v3:i64 = and v0, v2
+  v4:i64 = lshr v3, v1
+  v5:i64 = iconst -1
+  v6:i64 = add v4, v5
+  v7:i64 = and v6, v4
+  ret v7
+}",
+        )
+        .unwrap();
+        let code = cpu::with(Features::X86_64_V3, || compile_function(&f).unwrap().code);
+        let vex: Vec<u8> = code.windows(4).filter(|w| w[0] == 0xc4 && w[1] & 0x1f == 2).map(|w| w[3]).collect();
+        assert_eq!(vex, [0xf2, 0xf7, 0xf3], "{code:02x?}");
+        assert!(!compile_function(&f).unwrap().code.contains(&0xc4));
+        // `andn` alone is of BMI, not of BMI2.
+        let bmi = cpu::with(Features::BASELINE.with(Features::BMI), || compile_function(&f).unwrap().code);
+        assert!(bmi.windows(2).any(|w| w == [0xd3, 0xe8]) || bmi.windows(2).any(|w| w[0] == 0xd3), "{bmi:02x?}");
+    }
+
     /// With AVX, the floats are computed in the encoding of VEX, of three
     /// operands: no copy before a subtraction, a square root or a
     /// conversion; without it, the code of SSE is as it was.
