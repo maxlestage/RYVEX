@@ -24,7 +24,11 @@
 //!   the text, and the backtrace shows the line of the call in the caller,
 //!   found with the call frame information, through two calls of a
 //!   recursive function.
-//!   (LLDB does not debug LoongArch, MIPS nor SPARC programs there.)
+//! - where LLDB does not, on LoongArch64, MIPS64 in both byte orders and
+//!   SPARC64, `gdb-multiarch` does the same under the stub of QEMU, and
+//!   more: at every instruction of `@fact` and of the first calls of
+//!   `@fib`, from their first to their last, the backtrace goes down to
+//!   `@main`, each caller on the line of its call.
 //! - on x86-64 and i686, where GDB runs the program natively: the
 //!   backtrace of a breakpoint in a recursive function shows each caller
 //!   on the line of its call, down to `main`.
@@ -35,6 +39,7 @@ use ryvex_codegen::{Arch, Backend, Object};
 use ryvex_debug::dwarf::decode_lines;
 use ryvex_debug::{LineMap, elf, native};
 use ryvex_ir::{Block, ByteOrder, Inst as I, Module, Type, Value, interp, parse};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -296,6 +301,9 @@ fn check(name: &str, t: &Target) {
     if matches!(t.arch, Arch::X86_64 | Arch::I686) {
         backtrace_with_gdb(name, &path, &m, &map);
     }
+    if let Some(qemu) = t.qemu.filter(|_| remote_gdb(t)) {
+        steps_with_gdb(name, t, qemu, &dir.0);
+    }
     values(name, t, &dir.0);
 }
 
@@ -466,6 +474,20 @@ fn gdb_values(
     line: u32,
     values: &[(&str, Type)],
 ) -> Option<Vec<(String, String)>> {
+    let mut commands = vec![format!("break {file}:{line}"), "continue".to_string()];
+    for (v, ty) in values {
+        let format = if ty.is_float() { "" } else { "/d" };
+        commands.extend([format!("printf \"%s = \", \"{v}\""), format!("output{format} {v}"), "echo \\n".to_string()]);
+    }
+    let text = gdb_session(name, qemu, path, &commands)?;
+    let printed = text.lines().filter_map(|l| l.split_once(" = ")).map(|(v, x)| (v.to_string(), x.to_string()));
+    Some(printed.collect())
+}
+
+/// What `gdb-multiarch` prints of a session on the program at `path`, run
+/// by `qemu` with its stub on a free port; it must stop at its first
+/// breakpoint. None (said) when it cannot be had here.
+fn gdb_session(name: &str, qemu: &str, path: &Path, commands: &[String]) -> Option<String> {
     for _ in 0..3 {
         let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
         let mut q = Command::new(qemu);
@@ -475,11 +497,8 @@ fn gdb_values(
         std::thread::sleep(Duration::from_millis(300));
         let mut cmd = Command::new("gdb-multiarch");
         cmd.args(["-batch", "-nx", "-ex", &format!("target remote 127.0.0.1:{port}")]);
-        cmd.args(["-ex", &format!("break {file}:{line}"), "-ex", "continue"]);
-        for (v, ty) in values {
-            let format = if ty.is_float() { "" } else { "/d" };
-            cmd.args(["-ex", &format!("printf \"%s = \", \"{v}\""), "-ex", &format!("output{format} {v}")]);
-            cmd.args(["-ex", "echo \\n"]);
+        for c in commands {
+            cmd.args(["-ex", c]);
         }
         cmd.args(["-ex", "kill"]).arg(path);
         let gdb = cmd.current_dir(path.parent()?).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -498,8 +517,7 @@ fn gdb_values(
             eprintln!("{name}: gdb-multiarch does not stop at the breakpoint here: skipped\n{text}");
             return None;
         }
-        let printed = text.lines().filter_map(|l| l.split_once(" = ")).map(|(v, x)| (v.to_string(), x.to_string()));
-        return Some(printed.collect());
+        return Some(text);
     }
     eprintln!("{name}: gdb-multiarch cannot reach the stub of {qemu}: skipped");
     None
@@ -567,6 +585,127 @@ b0:
     }
 }
 
+/// What the session of [`steps_with_gdb`] defines. On SPARC64, the stub of
+/// QEMU does not write the register windows of the callers to the stack,
+/// where a debugger reads them, as the kernel does: `ready` writes a
+/// `flushw`, which does, over the start of a function that is never
+/// called, and `windows` runs it, then goes back.
+const GDB_SCRIPT: &str = "define walk
+  set $steps = 0
+  while $steps < $arg0
+    windows
+    bt
+    stepi
+    set $steps = $steps + 1
+  end
+end
+";
+const GDB_WINDOWS: &str = "define ready
+  set *(unsigned int *)&spare = 0x81580000
+end
+define windows
+  set $at = (unsigned long)$pc
+  set $after = (unsigned long)$npc
+  set $pc = (unsigned long)&spare
+  select-frame 0
+  set $npc = (unsigned long)&spare + 4
+  stepi
+  set $pc = $at
+  select-frame 0
+  set $npc = $after
+end
+";
+const GDB_NO_WINDOWS: &str = "define ready
+end
+define windows
+end
+";
+
+/// The frames of each backtrace of a session of GDB, from the innermost:
+/// the function and its line.
+fn gdb_backtraces(text: &str) -> Vec<Vec<(String, u32)>> {
+    let mut all: Vec<Vec<(String, u32)>> = vec![];
+    for l in text.lines() {
+        // `#1  0x0000000000020900 in fib () at sample.ry-ir:40`.
+        let Some((number, frame)) = l.strip_prefix('#').and_then(|l| l.split_once(' ')) else { continue };
+        let frame = frame.trim_start();
+        let named = if frame.starts_with("0x") { frame.split_once(" in ").map_or("", |x| x.1) } else { frame };
+        let line = frame.rsplit_once("sample.ry-ir:").and_then(|x| x.1.trim().parse().ok()).unwrap_or(0);
+        if number == "0" {
+            all.push(vec![]);
+        }
+        if let Some(last) = all.last_mut() {
+            last.push((named.split(' ').next().unwrap_or("").to_string(), line));
+        }
+    }
+    all
+}
+
+/// Breakpoints, `next` and backtraces with `gdb-multiarch` on the sample
+/// under QEMU, then the backtrace at every instruction.
+fn steps_with_gdb(name: &str, t: &Target, qemu: &str, dir: &Path) {
+    // The sample, and a function that is not called ([`GDB_WINDOWS`]).
+    let text =
+        format!("{SAMPLE}\nfn @spare(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = mul v0, v0\n  ret v1\n}}\n");
+    let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    std::fs::write(dir.join("sample.ry-ir"), &text).unwrap();
+    let map = LineMap::scan(&text).unwrap();
+    let src = dir.to_str().unwrap();
+    let exe = native::executable_with(&m, &text, "sample.ry-ir", src, &mut |m| (t.exe)(m).map_err(|e| e.0))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let path = dir.join("steps");
+    write_exe(&path, &exe);
+    let windows = if matches!(t.arch, Arch::Sparc64) { GDB_WINDOWS } else { GDB_NO_WINDOWS };
+    std::fs::write(dir.join("steps.gdb"), windows.to_string() + GDB_SCRIPT).unwrap();
+
+    let fact = map.function("fact").unwrap();
+    let calls = |f: &str, callee: &str| lines_naming(m.function(f).unwrap(), map.function(f).unwrap(), callee);
+    let (in_fib, in_main, in_main_fact) = (calls("fib", "fib"), calls("main", "fib"), calls("main", "fact"));
+    // Whether the frames are those of a call of `@fact`, or of `@fib`
+    // through some calls of itself, from `@main`.
+    let whole = |frames: &[(String, u32)]| {
+        let depth = frames.iter().take_while(|f| f.0 == "fib").count();
+        let (callers, of_main) = match frames[0].0.as_str() {
+            "fact" => (&frames[1..], &in_main_fact),
+            "fib" => (&frames[depth..], &in_main),
+            _ => return false,
+        };
+        let recursive = frames[..depth].iter().skip(1).all(|f| in_fib.contains(&f.1));
+        recursive && callers.first().is_some_and(|f| f.0 == "main" && of_main.contains(&f.1))
+    };
+
+    let commands = |list: &str| -> Vec<String> { list.split(", ").map(str::to_string).collect() };
+    let list = "source steps.gdb, break fact, continue, delete, ready, windows, bt, next, windows, bt";
+    let Some(text) = gdb_session(name, qemu, &path, &commands(list)) else { return };
+    let stops = gdb_backtraces(&text);
+    assert_eq!(stops.len(), 2, "{name}: gdb:\n{text}");
+    assert!(stops.iter().all(|s| s[0].0 == "fact" && whole(s)), "{name}: gdb:\n{text}");
+    // The first line with code, then the one after, as LLDB's
+    // ([`debug_under_qemu`]).
+    let (jump, br) = (fact.term_line(Block(0)).unwrap(), fact.term_line(Block(1)).unwrap());
+    let constant = fact.value_line(Value(1)).unwrap();
+    assert!([constant, jump].contains(&stops[0][0].1), "{name}: gdb:\n{text}");
+    assert!([jump, br].contains(&stops[1][0].1) && stops[1][0].1 > stops[0][0].1, "{name}: gdb:\n{text}");
+
+    for (function, count, least) in [("fact", 90, 1), ("fib", 700, 5)] {
+        let list = format!("source steps.gdb, break *{function}, continue, delete, ready, walk {count}");
+        let Some(text) = gdb_session(name, qemu, &path, &commands(&list)) else { return };
+        let (mut steps, mut deepest, mut last) = (0, 0, 1);
+        for frames in gdb_backtraces(&text) {
+            // Back in `@main`, and what it calls after.
+            if frames[0].0 != function {
+                break;
+            }
+            assert!(whole(&frames), "{name}: {frames:?} after {steps} instructions:\n{text}");
+            // One call or one return at a time.
+            let depth = frames.iter().filter(|f| f.0 == function).count();
+            assert!(depth.abs_diff(last) <= 1, "{name}: {frames:?} after {steps} instructions:\n{text}");
+            (steps, deepest, last) = (steps + 1, deepest.max(depth), depth);
+        }
+        assert!(steps >= 20 && deepest >= least, "{name}: @{function}: {steps} instructions, {deepest} calls:\n{text}");
+    }
+}
+
 /// A breakpoint in `@fib` hit three times, under GDB on this host: the
 /// backtrace goes through the calls of `@fib` in `@fib`, then the call in
 /// `@main`, each on the line of its call.
@@ -599,12 +738,23 @@ fn backtrace_with_gdb(name: &str, path: &Path, m: &Module, map: &LineMap) {
     }
 }
 
-/// Waits for a child at most `limit`; kills it after.
+/// Waits for a child at most `limit`; kills it after. Its output is read
+/// while it runs: a pipe that nobody reads stops it once full.
 fn wait_for(mut child: std::process::Child, limit: Duration) -> Option<Output> {
+    fn read(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let _ = from.map(|mut f| f.read_to_end(&mut bytes));
+            bytes
+        })
+    }
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                return Some(Output { status, stdout: stdout.join().ok()?, stderr: stderr.join().ok()? });
+            }
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
