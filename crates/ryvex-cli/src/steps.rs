@@ -96,7 +96,7 @@ impl Steps {
             let level = options.iter().find_map(|o| Some(o.strip_prefix("-O")?.parse().unwrap_or(2)));
             let text = std::fs::read_to_string(&ll).map_err(|e| format!("cannot read {ll}: {e}"))?;
             let debug = options.iter().any(|o| o == "-g");
-            if let Some(object) = workers.make_ir(text, level.unwrap_or(2), debug, name) {
+            if let Some(object) = crate::unit::make_ir(workers, text, level.unwrap_or(2), debug, name) {
                 return std::fs::write(out, object)
                     .map_err(|e| Stop::Message(format!("{}: cannot write {}: {e}", driver.name, out.display())));
             }

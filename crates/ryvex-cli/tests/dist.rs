@@ -1144,3 +1144,144 @@ fn units_of_cpp_are_those_of_a_local_build() {
     assert!(said.contains("compiled here"), "{said}");
     assert!(std::fs::read(d.join("here.o")).unwrap() == std::fs::read(d.join("there.o")).unwrap());
 }
+
+/// A module that a worker optimizes and compiles for the backend of rustc
+/// ([`ryvex_remote::module`]), an executable of its own that has only the
+/// sources in common with the worker: the module and the code of each
+/// function are those made here. A worker that is another, or that is gone,
+/// leaves them to the build.
+#[test]
+fn modules_are_compiled_for_another_executable() {
+    use ryvex_codegen::{Backend, Target, layout, pic};
+    let text = r#"export data mut @kept align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
+
+fn @sq(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 8, 8
+  store v0, v1
+  jump b1
+b1:
+  v3:i64 = load v1 typed i64
+  v4:i64 = load v1 typed i64
+  v5:i64 = mul nsw v3, v4
+  ret v5
+b2:
+  v6:i64 = iconst 0
+  ret v6
+b3:
+  trap
+}
+
+export fn @sum(ptr, i64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = slot 8, 8
+  v3:ptr = slot 8, 8
+  v4:ptr = slot 8, 8
+  v5:ptr = slot 8, 8
+  store v0, v2
+  store v1, v3
+  jump b1
+b1:
+  v8:i64 = iconst 0
+  store v8, v4
+  v10:i64 = iconst 0
+  store v10, v5
+  jump b2
+b2:
+  v12:i64 = load v5 typed i64
+  v13:i64 = load v3 typed i64
+  v14:i8 = icmp slt v12, v13
+  br v14, b3, b5
+b3:
+  v15:ptr = load v2 typed ptr
+  v16:i64 = load v5 typed i64
+  v17:i64 = iconst 8
+  v18:i64 = mul v16, v17
+  v19:i64 = bitcast v15
+  v20:i64 = add v19, v18
+  v21:ptr = bitcast v20
+  v22:i64 = load v21 typed i64
+  v23:i64 = call @sq(v22)
+  v24:i64 = load v4 typed i64
+  v25:i64 = add nsw v24, v23
+  store v25, v4 typed i64
+  jump b4
+b4:
+  v27:i64 = load v5 typed i64
+  v28:i64 = iconst 1
+  v29:i64 = add nsw v27, v28
+  store v29, v5 typed i64
+  jump b2
+b5:
+  v31:i64 = load v4 typed i64
+  v32:ptr = addr @kept
+  v33:i64 = load v32 typed i64
+  v34:i64 = add nsw v31, v33
+  ret v34
+b6:
+  trap
+b7:
+  trap
+b8:
+  trap
+b9:
+  trap
+b10:
+  v35:i64 = iconst 0
+  ret v35
+b11:
+  trap
+}
+"#;
+    let module = ryvex_ir::parse::module(text).unwrap();
+    let worker = Worker::start();
+    let workers = |address: &str| {
+        let options = ryvex_remote::frame::take_options(&mut vec!["--workers".into(), address.into()]).unwrap();
+        ryvex_remote::units::Workers::new(options.unwrap(), false, false)
+    };
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    for (name, backend) in [("x86_64-linux", &ryvex_x64::X64 as &dyn Backend), ("aarch64-linux", &ryvex_a64::A64)] {
+        let target = Target::parse(name).unwrap();
+        for (level, of) in [(0, ryvex_opt::Level::O0), (2, ryvex_opt::Level::O2)] {
+            let _layout = layout::scoped(layout::for_build(level).unwrap());
+            for model in [pic::Model::Static, pic::Model::Pic] {
+                pic::with(pic::Position::new(model, ["kept".to_string()]), || {
+                    let compiled = |m: &ryvex_ir::Module| {
+                        let object = backend.compile(m).unwrap();
+                        ryvex_codegen::elf::write_object(&object).unwrap()
+                    };
+                    let mut here = module.clone();
+                    ryvex_opt::optimize_for(&mut here, of, target.arch.data_layout());
+                    let local = compiled(&here);
+                    let by = |address: &str| {
+                        ryvex_remote::module::compile(&workers(address), &module, target, level, true, "a crate")
+                    };
+                    // Made, then held.
+                    for _ in 0..2 {
+                        let (there, code) = by(&worker.address).expect("the worker compiles it");
+                        assert_eq!(there.to_string(), here.to_string(), "{name} -O{level}");
+                        let code = std::rc::Rc::new(code);
+                        let object = ryvex_ir::reuse::with(code.clone(), || compiled(&there));
+                        assert_eq!(code.missed(), 0, "{name} -O{level}");
+                        assert!(object == local, "{name} -O{level}: another object");
+                    }
+                    assert!(by(&gone).is_none());
+                });
+            }
+        }
+    }
+    // Another build of RYVEX, and a request that is not whole.
+    let target = Target::parse("x86_64-linux").unwrap();
+    let mut unit = ryvex_remote::module::ModuleUnit::new(&module, target, 2, true);
+    assert!(unit.origin.check().is_ok());
+    let bytes = unit.to_bytes();
+    assert_eq!(ryvex_remote::module::ModuleUnit::from_bytes(&bytes), Ok(unit.clone()));
+    for end in 0..bytes.len() {
+        assert!(ryvex_remote::module::ModuleUnit::from_bytes(&bytes[..end]).is_err(), "{end}");
+    }
+    unit.origin.fingerprint = unit.origin.fingerprint.chars().rev().collect();
+    assert!(unit.origin.check().unwrap_err().contains("another version or another build"));
+}

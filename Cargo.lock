@@ -83,6 +83,7 @@ dependencies = [
  "ryvex-mips64",
  "ryvex-opt",
  "ryvex-ppc64",
+ "ryvex-remote",
  "ryvex-rv32",
  "ryvex-rv64",
  "ryvex-s390x",
@@ -237,6 +238,14 @@ dependencies = [
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-opt",
+]
+
+[[package]]
+name = "ryvex-remote"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
 ]
 
 [[package]]

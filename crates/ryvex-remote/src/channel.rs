@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn the_file_of_a_key() {
         let dir = std::env::temp_dir().join(format!("ryvex-key-{}", std::process::id()));
-        let _ = ryvex_cache::remove_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("key");
         let key = Key::random().unwrap();
@@ -649,6 +649,6 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
         assert!(Key::read(&path).unwrap_err().contains("not a key"));
         assert!(Key::read(&dir.join("none")).is_err());
-        let _ = ryvex_cache::remove_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

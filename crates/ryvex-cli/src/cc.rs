@@ -7,6 +7,7 @@ use ryvex_asm::object::Object;
 use ryvex_codegen::{Arch, Backend, Os, Target, ld64, pe};
 use ryvex_ir::binary::{Reader, Writer};
 use ryvex_ir::reuse;
+pub(crate) use ryvex_remote::settings::Positioned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -526,7 +527,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                 linked: system_link,
                 hidden: line.hidden_by_default,
             };
-            if let Some(made) = workers.make(&pre, opts, asked, &name) {
+            if let Some(made) = crate::unit::make_c(workers, &pre, opts, asked, &name) {
                 let object = joined(assemble_part(&line, &made.assembly, &name)?, made.object, &name)?;
                 let mut rule_target = PathBuf::from(object_name(source, target));
                 if system_link {
@@ -1139,24 +1140,6 @@ pub(crate) fn for_the_system(position: ryvex_codegen::pic::Position, target: Tar
     let library = position.model == ryvex_codegen::pic::Model::Pic;
     let tls_get_addr = library && matches!(target.arch, Arch::Riscv64 | Arch::Riscv32) && !target.is_android();
     ryvex_codegen::pic::Position { tls_get_addr, ..position }
-}
-
-/// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
-/// the code compiled on this thread until it is dropped.
-pub(crate) struct Positioned(std::rc::Rc<ryvex_codegen::pic::Position>);
-
-impl Positioned {
-    pub(crate) fn new(position: ryvex_codegen::pic::Position) -> Positioned {
-        let before = ryvex_codegen::pic::current();
-        ryvex_codegen::pic::set(position);
-        Positioned(before)
-    }
-}
-
-impl Drop for Positioned {
-    fn drop(&mut self) {
-        ryvex_codegen::pic::set((*self.0).clone());
-    }
 }
 
 /// Links a program with the system C compiler: the objects of the C files

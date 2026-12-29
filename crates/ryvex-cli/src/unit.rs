@@ -1,5 +1,6 @@
 //! The units that workers compile whole: those of C for `ryvex cc
-//! --workers`, those of LLVM IR for `ryvex c++` and `ryvex swiftc`.
+//! --workers`, those of LLVM IR for `ryvex c++` and `ryvex swiftc`, the
+//! modules of the backend of rustc ([`ryvex_remote::module`]).
 //!
 //! `ryvex ir build` has its workers compile the machine code of each
 //! function ([`crate::dist`]), and optimizes the module itself. For a unit of
@@ -31,20 +32,20 @@
 //! information, and its key. What has assembly out of its functions stays
 //! here, since assembly may name files.
 
-use crate::dist::{self, Answer, Done, Kind, Options, Origin};
-use crate::settings::Settings;
+use crate::dist::{self, Answer, Compiled, Done, Kind, Origin};
 use crate::worker_cache::{self, WorkerCache};
 use ryvex_c::Preprocessed;
 use ryvex_codegen::Target;
-use ryvex_ir::binary::{Reader, Writer};
-use ryvex_ir::reuse;
+use ryvex_ir::binary::{self, Reader, Writer};
+use ryvex_ir::reuse::{self, Cache, Stage};
+use ryvex_remote::module::{self, ModuleUnit};
+use ryvex_remote::settings::Settings;
+pub use ryvex_remote::units::Workers;
+use ryvex_remote::units::{BUSY, FREE, HELD, MADE, Made, Question, SAYS};
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// How long a build waits for a worker to say whether it holds a unit and is
-/// free: less than what compiling the unit here would take, for most.
-const PATIENCE: Duration = Duration::from_secs(2);
 
 fn damaged() -> String {
     "a damaged request".into()
@@ -159,62 +160,6 @@ impl IrUnit {
     }
 }
 
-/// What a worker makes of a unit.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Made {
-    pub object: Vec<u8>,
-    /// The `asm("...")` out of the functions: the build assembles it and
-    /// joins it to the object.
-    pub assembly: String,
-}
-
-impl Made {
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.raw(&self.object);
-        w.str(&self.assembly);
-        w.bytes
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Option<Made> {
-        let r = &mut Reader::new(bytes);
-        let made = Made { object: r.raw().ok()?.to_vec(), assembly: r.str().ok()? };
-        (r.at_end() && !made.object.is_empty()).then_some(made)
-    }
-}
-
-/// Does the worker hold the object of this key, and is it free?
-struct Question {
-    origin: Origin,
-    key: String,
-}
-
-impl Question {
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        self.origin.write(&mut w);
-        w.str(&self.key);
-        w.bytes
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Result<Question, String> {
-        let r = &mut Reader::new(bytes);
-        let question = Question { origin: Origin::read(r)?, key: r.str().map_err(|_| damaged())? };
-        if r.at_end() { Ok(question) } else { Err(damaged()) }
-    }
-}
-
-/// The answers to a [`Question`], by the first byte; [`HELD`] comes before
-/// what the worker made.
-const BUSY: u8 = 0;
-const FREE: u8 = 1;
-const HELD: u8 = 2;
-
-/// The answers to a [`Unit`], by the first byte; [`MADE`] comes before the
-/// key and what the worker made.
-const SAYS: u8 = 0;
-const MADE: u8 = 1;
-
 /// Makes the object of a preprocessed unit, as `ryvex cc -c` does;
 /// `Ok(None)` when there is something to say of it. The settings are those
 /// of the thread. The second value: whether a unit of the same key could
@@ -297,6 +242,46 @@ pub fn answer_ir(payload: &[u8], kept: &Arc<WorkerCache>) -> Result<Answer, Stri
     })
 }
 
+/// The answer of a worker to a [`ModuleUnit`].
+pub fn answer_module(payload: &[u8], kept: &Arc<WorkerCache>) -> Result<Answer, String> {
+    let unit = ModuleUnit::from_bytes(payload)?;
+    unit.origin.check()?;
+    let target = Target::parse(&unit.origin.target).ok_or(format!("unknown target {}", unit.origin.target))?;
+    let level = dist::level_of(unit.origin.level).ok_or_else(damaged)?;
+    unit.settings.with(|| {
+        answer_made(&unit.origin, &unit.key(), kept, || {
+            let mut m = binary::read_module(&unit.module).map_err(|e| format!("the module of the request: {e}"))?;
+            ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
+            ryvex_opt::optimize_for(&mut m, level, unit.layout(target));
+            let code = Rc::new(Recorded::default());
+            reuse::with(code.clone(), || crate::targets::compile_functions(&m, target))
+                .map_err(|e| format!("the backend: {}", e.0))?;
+            let object = module::made(&m, &code.0.borrow());
+            Ok(Some((Made { object, assembly: String::new() }, false)))
+        })
+    })
+}
+
+/// The code of the functions of a module, as the backend makes it.
+#[derive(Default)]
+struct Recorded(RefCell<Vec<Compiled>>);
+
+impl Cache for Recorded {
+    fn get(&self, _: Stage, _: &str, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]) {
+        if stage == Stage::Code {
+            self.0.borrow_mut().push(Compiled { name: name.into(), key: key.into(), code: value.to_vec() });
+        }
+    }
+
+    fn keeps(&self, stage: Stage) -> bool {
+        stage == Stage::Code
+    }
+}
+
 /// The object of a unit, from what the worker keeps or by `make`.
 fn answer_made(
     origin: &Origin,
@@ -328,148 +313,32 @@ fn answer_made(
     Ok(Answer { kind: Kind::UnitMade, payload, entries, done })
 }
 
-/// The workers of a build, for its units.
-pub struct Workers {
-    options: Options,
-    /// Whether the build says what they do.
-    explain: bool,
-    /// Whether it says why one does not answer.
-    complain: bool,
+/// The object of a unit made by a worker; `None`: the build is to
+/// compile it. The settings are those of this thread.
+pub fn make_c(
+    workers: &Workers,
+    pre: &Preprocessed,
+    options: &ryvex_c::Options,
+    asked: Asked,
+    name: &str,
+) -> Option<Made> {
+    let target = options.target();
+    let level = options.opt as u8;
+    let origin = Origin { fingerprint: dist::fingerprint(&target.name(), level), target: target.name(), level };
+    let settings = Settings::current();
+    let unit = Unit { origin, settings, options: options.optimizer_to_bytes(), asked, unit: pre.to_bytes()? };
+    let key = unit.key(pre);
+    workers.through(&unit.origin, &key, Kind::Unit, || unit.to_bytes(), name)
 }
 
-/// How one of them answered a [`Question`].
-enum State {
-    Held(Made),
-    Free,
-    Busy,
-}
-
-impl Workers {
-    pub fn new(options: Options, explain: bool, complain: bool) -> Workers {
-        Workers { options, explain, complain: complain || explain }
-    }
-
-    fn say(&self, name: &str, what: &str) {
-        eprintln!("     ryvex distributed: {name}: {what}");
-    }
-
-    /// The workers, the first the one this key goes to when they are free:
-    /// always the same, whichever the others are.
-    fn order(&self, key: &str) -> Vec<&String> {
-        let mut all: Vec<(String, &String)> =
-            self.options.workers.iter().map(|w| (reuse::key(&[key.as_bytes(), w.as_bytes()]), w)).collect();
-        all.sort();
-        all.into_iter().map(|(_, w)| w).collect()
-    }
-
-    /// The object of a unit made by a worker; `None`: the build is to
-    /// compile it. The settings are those of this thread.
-    pub fn make(&self, pre: &Preprocessed, options: &ryvex_c::Options, asked: Asked, name: &str) -> Option<Made> {
-        let target = options.target();
-        let level = options.opt as u8;
-        let origin = Origin { fingerprint: dist::fingerprint(&target.name(), level), target: target.name(), level };
-        let settings = Settings::current();
-        let unit = Unit { origin, settings, options: options.optimizer_to_bytes(), asked, unit: pre.to_bytes()? };
-        let key = unit.key(pre);
-        self.through(&unit.origin, &key, Kind::Unit, || unit.to_bytes(), name)
-    }
-
-    /// The object of a file of LLVM IR, made by a worker as `ryvex ir build
-    /// --object` makes it.
-    pub fn make_ir(&self, text: String, level: u8, debug: bool, name: &str) -> Option<Vec<u8>> {
-        // The target is in the text.
-        let target = "LLVM IR".to_string();
-        let origin = Origin { fingerprint: dist::fingerprint(&target, level), target, level };
-        let layout = ryvex_codegen::layout::for_build(level).ok()?.key();
-        let unit = IrUnit { origin, layout, debug, text };
-        let made = self.through(&unit.origin, &unit.key(), Kind::UnitIr, || unit.to_bytes(), name)?;
-        made.assembly.is_empty().then_some(made.object)
-    }
-
-    /// The object of the unit of a key: from a worker that holds it, else
-    /// by one that is free, which is sent `unit` in a frame of `kind`.
-    fn through(
-        &self,
-        origin: &Origin,
-        key: &str,
-        kind: Kind,
-        unit: impl FnOnce() -> Vec<u8>,
-        name: &str,
-    ) -> Option<Made> {
-        let question = Question { origin: origin.clone(), key: key.to_string() }.to_bytes();
-        let workers = self.order(key);
-        let patience = self.options.timeout.min(PATIENCE);
-        let states: Vec<Result<State, String>> = std::thread::scope(|scope| {
-            let asked: Vec<_> =
-                workers.iter().map(|address| scope.spawn(|| self.ask(address, &question, patience))).collect();
-            asked.into_iter().map(|a| a.join().unwrap_or(Err("the thread of a worker failed".into()))).collect()
-        });
-        let mut free = None;
-        for (address, state) in workers.iter().zip(states) {
-            match state {
-                Ok(State::Held(made)) => {
-                    if self.explain {
-                        self.say(name, &format!("{address} held its object"));
-                    }
-                    return Some(made);
-                }
-                Ok(State::Free) => free = free.or(Some(address)),
-                Ok(State::Busy) => {}
-                Err(e) if self.complain => self.say(name, &format!("{address}: {e}")),
-                Err(_) => {}
-            }
-        }
-        let Some(address) = free else {
-            if self.explain {
-                self.say(name, "compiled here, no worker is free");
-            }
-            return None;
-        };
-        let started = Instant::now();
-        match self.send(address, kind, &unit(), key) {
-            Ok(Some(made)) => {
-                if self.explain {
-                    self.say(name, &format!("compiled by {address} in {:.2}s", started.elapsed().as_secs_f64()));
-                }
-                Some(made)
-            }
-            Ok(None) => {
-                if self.explain {
-                    self.say(name, "compiled here, for what is to be said of it");
-                }
-                None
-            }
-            Err(e) => {
-                if self.complain {
-                    self.say(name, &format!("compiled here, {address} did not: {e}"));
-                }
-                None
-            }
-        }
-    }
-
-    fn ask(&self, address: &str, question: &[u8], patience: Duration) -> Result<State, String> {
-        let (kind, answer) = dist::converse(address, &self.options.trust, Kind::UnitAsk, question, patience)?;
-        match (kind, answer.split_first()) {
-            (Kind::UnitState, Some((&HELD, made))) => {
-                Made::from_bytes(made).map(State::Held).ok_or("a damaged answer".into())
-            }
-            (Kind::UnitState, Some((&FREE, []))) => Ok(State::Free),
-            (Kind::UnitState, Some((&BUSY, []))) => Ok(State::Busy),
-            _ => Err(format!("an answer that is none (a frame of kind {kind:?})")),
-        }
-    }
-
-    fn send(&self, address: &str, kind: Kind, unit: &[u8], key: &str) -> Result<Option<Made>, String> {
-        let options = &self.options;
-        let (kind, answer) = dist::converse(address, &options.trust, kind, unit, options.timeout)?;
-        match (kind, answer.split_first()) {
-            (Kind::UnitMade, Some((&SAYS, []))) => Ok(None),
-            (Kind::UnitMade, Some((&MADE, made))) => {
-                let made = made.strip_prefix(key.as_bytes()).ok_or("an answer that is not of this unit")?;
-                Made::from_bytes(made).map(Some).ok_or("a damaged answer".into())
-            }
-            _ => Err(format!("an answer that is none (a frame of kind {kind:?})")),
-        }
-    }
+/// The object of a file of LLVM IR, made by a worker as `ryvex ir build
+/// --object` makes it.
+pub fn make_ir(workers: &Workers, text: String, level: u8, debug: bool, name: &str) -> Option<Vec<u8>> {
+    // The target is in the text.
+    let target = "LLVM IR".to_string();
+    let origin = Origin { fingerprint: dist::fingerprint(&target, level), target, level };
+    let layout = ryvex_codegen::layout::for_build(level).ok()?.key();
+    let unit = IrUnit { origin, layout, debug, text };
+    let made = workers.through(&unit.origin, &unit.key(), Kind::UnitIr, || unit.to_bytes(), name)?;
+    made.assembly.is_empty().then_some(made.object)
 }

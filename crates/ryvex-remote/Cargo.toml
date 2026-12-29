@@ -1,0 +1,17 @@
+[package]
+name = "ryvex-remote"
+description = "The workers of RYVEX as a build sees them: the protocol, the keys, the units compiled whole"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+
+[lints]
+workspace = true

@@ -34,6 +34,7 @@ ryvex-wasm = { path = "../ryvex-wasm" }
 ryvex-sdk = { path = "../ryvex-sdk" }
 ryvex-debug = { path = "../ryvex-debug" }
 ryvex-cache = { path = "../ryvex-cache" }
+ryvex-remote = { path = "../ryvex-remote" }
 ryvex-llvm = { path = "../ryvex-llvm" }
 ryvex-wasm-import = { path = "../ryvex-wasm-import" }
 ryvex-c = { path = "../ryvex-c" }

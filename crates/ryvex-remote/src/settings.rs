@@ -129,7 +129,25 @@ impl Settings {
             return Err(damaged());
         }
         let position = pic::Position { model, hidden, protected, tls_get_addr, tls, whole };
-        let _position = crate::cc::Positioned::new(position);
+        let _position = Positioned::new(position);
         body()
+    }
+}
+
+/// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
+/// the code compiled on this thread until it is dropped.
+pub struct Positioned(std::rc::Rc<ryvex_codegen::pic::Position>);
+
+impl Positioned {
+    pub fn new(position: ryvex_codegen::pic::Position) -> Positioned {
+        let before = ryvex_codegen::pic::current();
+        ryvex_codegen::pic::set(position);
+        Positioned(before)
+    }
+}
+
+impl Drop for Positioned {
+    fn drop(&mut self) {
+        ryvex_codegen::pic::set((*self.0).clone());
     }
 }
