@@ -208,7 +208,7 @@ fn compile(
             for (i, &r) in frame.saved.iter().enumerate() {
                 let w = if r >= F0 { Width::D } else { Width::X };
                 asm.store_w(w, r, FP, Frame::saved_offset(i));
-                asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+                asm.rule(Cfi::Saved(r, home + (-Frame::saved_offset(i)) as u32));
             }
         }
         let mut map = Recorder::new();
@@ -373,6 +373,43 @@ b3:
 b4:
   resume v6
 }";
+
+    /// A variadic function: the 64 bytes at the bottom of its frame hold
+    /// its register arguments, below those of the stack. Two of its values
+    /// live across a call, in saved registers.
+    const VARIADIC: &str = "fn @variadic(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = stackargs 64
+  store v1, v2
+  v3:i64 = call @first(v0)
+  v4:i64 = add v3, v0
+  v5:i64 = add v4, v1
+  ret v5
+}";
+
+    /// The rule of each register the prologue of a variadic function saves
+    /// is where its store puts it: the frame address (CFA) is 64 bytes above
+    /// fp there.
+    #[test]
+    fn the_saved_registers_of_a_variadic_function() {
+        let f = ryvex_ir::parse::function(VARIADIC).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f, &Signatures::new(), 0, &|_| false).unwrap();
+        assert_eq!(u.cfi[3], (16, Cfi::DefCfa(FP, 64)));
+        let mut saved = 0;
+        for &(at, rule) in &u.cfi[4..] {
+            let Cfi::Saved(r, below) = rule else { break };
+            // `st.d r, fp, si12`, just before the rule.
+            let w = u32::from_le_bytes(compiled.code[at as usize - 4..at as usize].try_into().unwrap());
+            assert_eq!((w >> 22, (w >> 5) & 31, w & 31), (0x0a7, FP as u32, r as u32));
+            let offset = ((w >> 10) & 0xfff) as i32;
+            assert_eq!((offset << 20) >> 20, 64 - below as i32, "register {r}");
+            saved += 1;
+        }
+        assert!(saved >= 2, "{:?}", u.cfi);
+    }
 
     /// What the unwinder is told of a function: the rules of the prologue
     /// after each of its instructions, every call (`bl`) in the order of the

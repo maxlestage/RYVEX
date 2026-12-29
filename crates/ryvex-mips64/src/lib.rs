@@ -287,7 +287,9 @@ fn compile(
         if !frame.bare {
             // Prologue. The frame address (CFA) is $sp at the entry, $sp + 16
             // after the first instruction, then $fp: $ra and $fp are saved at
-            // CFA - 8 and CFA - 16, the other registers below.
+            // CFA - 8 and CFA - 16, the other registers below. In a variadic
+            // function, the CFA is above the home of its register arguments,
+            // and each of these places as many bytes further below it.
             let (home, top) = (frame.home, 16 + frame.home);
             asm.addi(SP, SP, -(top as i32));
             asm.rule(Cfi::DefCfaOffset(top));
@@ -301,7 +303,7 @@ fn compile(
             for (i, &r) in frame.saved.iter().enumerate() {
                 let w = if r >= F0 { Width::D } else { Width::X };
                 asm.store_w(w, r, FP, Frame::saved_offset(i));
-                asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+                asm.rule(Cfi::Saved(r, home + (-Frame::saved_offset(i)) as u32));
             }
         }
         if reads_got {
@@ -491,6 +493,44 @@ b3:
 b4:
   resume v6
 }";
+
+    /// A variadic function: the 64 bytes at the bottom of its frame hold
+    /// its register arguments, below those of the stack. Two of its values
+    /// live across a call, in saved registers.
+    const VARIADIC: &str = "fn @variadic(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = stackargs 64
+  store v1, v2
+  v3:i64 = call @first(v0)
+  v4:i64 = add v3, v0
+  v5:i64 = add v4, v1
+  ret v5
+}";
+
+    /// The rule of each register the prologue of a variadic function saves
+    /// is where its store puts it: the frame address (CFA) is 64 bytes above
+    /// $fp there.
+    #[test]
+    fn the_saved_registers_of_a_variadic_function() {
+        let f = ryvex_ir::parse::function(VARIADIC).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let (compiled, u) = compile(&f, &Known::default(), 0, order, false, &|_| false).unwrap();
+            assert_eq!(u.cfi[3], (16, Cfi::DefCfa(FP, 64)));
+            let mut saved = 0;
+            for &(at, rule) in &u.cfi[4..] {
+                let Cfi::Saved(r, below) = rule else { break };
+                // `sd r, offset($fp)`, just before the rule.
+                let w = order.read(&compiled.code[at as usize - 4..at as usize]) as u32;
+                assert_eq!((w >> 26, (w >> 21) & 31, (w >> 16) & 31), (0x3f, FP as u32, r as u32));
+                assert_eq!(w as u16 as i16 as i32, 64 - below as i32, "register {r}");
+                saved += 1;
+            }
+            assert!(saved >= 2, "{:?}", u.cfi);
+        }
+    }
 
     /// What the unwinder is told of a function, checked against its code,
     /// in both byte orders: each call is a `jal` and the `nop` of its delay
