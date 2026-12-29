@@ -3267,17 +3267,17 @@ impl<'a> FnGen<'a> {
         }
         let (fixed_gpr, fixed_fpr, fixed_stack) = slots.taken();
         let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
+        let own = self.func.cpu.as_deref().and_then(cpu::Features::parse_names);
+        let vectors = !own.unwrap_or_else(cpu::current).has(cpu::Features::NO_SSE);
         let save = match self.conv {
             Conv::SysV => {
                 // The registers of SSE whole, as `va_arg` of a vector of 16
                 // bytes reads them, unless the code leaves them alone.
-                let own = self.func.cpu.as_deref().and_then(cpu::Features::parse_names);
-                let sse = !own.unwrap_or_else(cpu::current).has(cpu::Features::NO_SSE);
                 let area = self.slot(48 + 16 * 8, 16);
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, area, 8 * i as i64);
                 }
-                for j in 0..if sse { 2 * nf } else { 0 } {
+                for j in 0..if vectors { 2 * nf } else { 0 } {
                     self.store(incoming[ng + j], area, 48 + 8 * j as i64);
                 }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
@@ -3288,9 +3288,9 @@ impl<'a> FnGen<'a> {
                     self.store(v, gpr, 8 * i as i64);
                 }
                 // The vector registers whole, as `va_arg` of a `long
-                // double` reads them.
-                let fpr = self.slot(16 * nf as u64, 16);
-                for j in 0..2 * nf {
+                // double` reads them, unless the code leaves them alone.
+                let fpr = if vectors && nf > 0 { self.slot(16 * nf as u64, 16) } else { gpr };
+                for j in 0..if vectors { 2 * nf } else { 0 } {
                     self.store(incoming[ng + j], fpr, 8 * j as i64);
                 }
                 VaSave { gpr, fpr, stack, fixed_gpr, fixed_fpr, fixed_stack }
@@ -5858,7 +5858,10 @@ impl<'a> FnGen<'a> {
     fn builtin(&mut self, op: Builtin, args: &[Expr], loc: Loc) -> Result<Value> {
         match op {
             Builtin::Overflow(op) => return self.overflow(op, args),
-            Builtin::ReturnAddress | Builtin::FrameAddress => return self.frame(op, loc),
+            Builtin::ReturnAddress | Builtin::FrameAddress => {
+                let level = args.first().and_then(|n| consteval::int(n, self.types)).unwrap_or(0);
+                return self.frame(op, level, loc);
+            }
             Builtin::Unordered | Builtin::LessGreater | Builtin::Is(_) | Builtin::IsInfSign | Builtin::FpClassify => {
                 return self.classify(op, args, loc);
             }
@@ -6013,8 +6016,10 @@ impl<'a> FnGen<'a> {
     /// where it stays in a register window, and those of Windows on ARM64.
     /// The frame is what clang gives where a chain of frames starts there
     /// (the place of the saved frame pointer on x86, AArch64 and ARMv7, the
-    /// top of the frame on RISC-V and LoongArch64), else its top.
-    fn frame(&mut self, op: Builtin, loc: Loc) -> Result<Value> {
+    /// top of the frame on RISC-V and LoongArch64), else its top. With a
+    /// `level`, those of a caller, found through the chain of the frames:
+    /// what is there is right where every function keeps it, as GCC has it.
+    fn frame(&mut self, op: Builtin, level: i64, loc: Loc) -> Result<Value> {
         let below = i64::from(self.below);
         let (ret, frame) = match self.own {
             Conv::SysV | Conv::Aapcs64 | Conv::Apple64 => (-8, -16),
@@ -6038,9 +6043,22 @@ impl<'a> FnGen<'a> {
                 return err(loc, "the address of the frame or of the caller is not supported on this target");
             }
         };
-        if op == Builtin::FrameAddress {
+        if level > 0 && !matches!(self.own, Conv::SysV | Conv::Aapcs64 | Conv::Apple64 | Conv::I386) {
+            return err(loc, "the address of the frame or of the caller of a caller is not supported on this target");
+        }
+        if op == Builtin::FrameAddress || level > 0 {
             let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
-            return Ok(self.ptr_add_const(args, frame));
+            let mut at = self.ptr_add_const(args, frame);
+            // Each frame starts with the address of that of its caller, and
+            // the return address after it.
+            for _ in 0..level {
+                at = self.load(T::Ptr, at, 0);
+            }
+            if op == Builtin::FrameAddress {
+                return Ok(at);
+            }
+            let address = self.load(T::Ptr, at, ret - frame);
+            return Ok(self.plain_address(address));
         }
         // RYVEX calls those that receive whole registers of vectors through
         // a function of its own, which places the arguments: the address
@@ -6058,11 +6076,16 @@ impl<'a> FnGen<'a> {
         }
         let args = self.push(Inst::StackArgs(0), Some(T::Ptr));
         let address = self.load(T::Ptr, args, ret);
-        if self.own == Conv::Aapcs64 {
-            let plain = ryvex_codegen::asm::return_address(address);
-            return Ok(self.push(Inst::Asm(Box::new(plain)), Some(T::Ptr)));
+        Ok(self.plain_address(address))
+    }
+
+    /// A return address without the signature it may have on AArch64.
+    fn plain_address(&mut self, address: Value) -> Value {
+        if self.own != Conv::Aapcs64 {
+            return address;
         }
-        Ok(address)
+        let plain = ryvex_codegen::asm::return_address(address);
+        self.push(Inst::Asm(Box::new(plain)), Some(T::Ptr))
     }
 
     /// The absolute value of a float, its sign bit cleared.
@@ -6658,19 +6681,35 @@ impl<'a> FnGen<'a> {
         }
         // Variadic functions of the module take every register and stack
         // slot of variable arguments, see [`abi::variadic_params`]. So do
-        // calls through pointers: the arguments land where the C convention
-        // puts them, the other slots get zeros, and the function pointed to
-        // may be of the module or not (on x86-64, the backend sets %al before
-        // calls through pointers and calls to other modules).
+        // the calls through pointers with an argument that a call of the IR
+        // does not place as C does: the arguments land where the convention
+        // puts them, the other slots get zeros. The other ones are plain
+        // calls, as of a function of another module (on x86-64, the backend
+        // sets %al before calls through pointers and calls to other
+        // modules): the function pointed to may be of the module or not.
         let pointer_va = self.conv.va_list_is_pointer();
+        let plain = || {
+            let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
+            let sig = abi::signature(&types, &fty.ret, self.conv, self.types, Some(fty.params.len()), true);
+            sig.c_abi.is_none() && {
+                let (quads, quad_ret) = abi::quads(&types, &fty.ret, &sig, self.conv, self.types);
+                quads.is_empty() && !quad_ret
+            }
+        };
         let local_variadic = fty.variadic
             && match &direct {
                 Some(s) => self.is_defined(s),
                 // Where `va_list` is a pointer, the arguments of a call
                 // through a pointer are placed by the signature below.
-                None => !pointer_va,
+                None => !pointer_va && !plain(),
             };
         if local_variadic {
+            // AArch64: by the address of the function, for the registers
+            // that nothing is in are not arguments of the call.
+            if direct.is_some() && self.conv == Conv::Aapcs64 && plain() {
+                let address = self.push(Inst::Addr(name), Some(T::Ptr));
+                return self.call_values_of(Err(address), fty, vals, ret_ty, args, loc);
+            }
             return if pointer_va {
                 self.call_variadic_words(target, &fty, &vals, ret_ty, loc)
             } else {

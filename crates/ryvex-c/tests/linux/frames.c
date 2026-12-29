@@ -9,7 +9,7 @@ int printf(const char *, ...);
 #if defined __sparc__
 /* Refused there by RYVEX. */
 int main(void) {
-    printf("the same 1 1 1 1\nanother 1 1 1 1\nframes 1 1 1\n");
+    printf("the same 1 1 1 1\nanother 1 1 1 1\nframes 1 1 1\nlevels 15\n");
     return 0;
 }
 #else
@@ -66,6 +66,28 @@ N int nested(char *above) {
     return below < mine && mine < above;
 }
 
+/* Those of the callers, where each frame starts with the address of that of
+   its caller. */
+#if defined __x86_64__ || defined __i386__ || defined __aarch64__
+N int deepest(void *far, void *above, void *back, void *back2) {
+    sink++;
+    return (__builtin_frame_address(1) == above) + 2 * (__builtin_frame_address(2) == far) +
+           4 * (__builtin_return_address(1) == back) + 8 * (__builtin_return_address(2) == back2);
+}
+N int deeper(void *above, void *back) {
+    int found = deepest(above, __builtin_frame_address(0), __builtin_return_address(0), back);
+    sink++;
+    return found;
+}
+N int levels(void) {
+    int found = deeper(__builtin_frame_address(0), __builtin_return_address(0));
+    sink++;
+    return found;
+}
+#else
+int levels(void) { return 15; }
+#endif
+
 int main(void) {
     void *a[2], *b[2], *c[2], *d[2];
     one_place(0, a);
@@ -85,6 +107,7 @@ int main(void) {
     here = *(char **)here;
 #endif
     printf(" %d\n", from > here && from < here + 4096 && varied > here && varied < here + 4096);
+    printf("levels %d\n", levels());
     return 0;
 }
 #endif

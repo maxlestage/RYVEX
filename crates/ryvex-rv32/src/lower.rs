@@ -1242,8 +1242,9 @@ impl Lower<'_> {
                     self.sext(tb, xb, bits);
                     (xa, xb) = (ta, tb);
                 }
-                let min = signed.then(|| (i32::MIN >> (32 - bits)) as i64);
-                self.e(Inst::Div { op: div, word: false, dst: d, a: xa, b: xb, min });
+                let check = ryvex_codegen::cpu::checks_divisions();
+                let min = (signed && check).then(|| (i32::MIN >> (32 - bits)) as i64);
+                self.e(Inst::Div { op: div, word: false, dst: d, a: xa, b: xb, min, check });
                 if signed && narrow {
                     self.narrow(d, t);
                 }

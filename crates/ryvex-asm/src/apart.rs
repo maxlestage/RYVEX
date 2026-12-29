@@ -43,7 +43,12 @@ pub(crate) fn is_for_file(text: &str) -> bool {
             .and_then(|s| s.trim_start_matches('q').trim_start().strip_prefix('$'))
             .is_some()
     };
-    OF_FILES.iter().any(|d| text.contains(d)) || text.split(['\n', ';']).any(pushes)
+    // The place of the instruction itself: `cbnz x0, .`.
+    let here = |s: &str| {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '"' | '\\');
+        s.split(|c| !part(c)).any(|word| word == ".")
+    };
+    OF_FILES.iter().any(|d| text.contains(d)) || text.split(['\n', ';']).any(|s| pushes(s) || here(s))
 }
 
 /// The code of such a text, at the offset `base` of its function; `known`:

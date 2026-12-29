@@ -765,6 +765,13 @@ impl Parser {
         };
         let (a, b) =
             if ty.is_void() || ty.is_aggregate_value() { (a, b) } else { (self.cast(a, &ty), self.cast(b, &ty)) };
+        // Of integer constants: a constant itself, that may be the 0 of a
+        // null pointer.
+        if let (ExprKind::Int(c), ExprKind::Int(_), ExprKind::Int(_)) = (&c.kind, &a.kind, &b.kind)
+            && ty.is_integer()
+        {
+            return Ok(if *c != 0 { a } else { b });
+        }
         Ok(mk(ExprKind::Cond(bx(c), bx(a), bx(b)), ty, loc))
     }
 

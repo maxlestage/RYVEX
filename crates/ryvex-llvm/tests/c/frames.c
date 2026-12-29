@@ -89,8 +89,25 @@ N static int chain(int n) {
     sink++;
     return found;
 }
+/* Those of the callers, two calls away. */
+N static int deepest(void **far, void **above, void *back, void *back2) {
+    sink++;
+    return (__builtin_frame_address(1) == above) + 2 * (__builtin_frame_address(2) == far) +
+           4 * (__builtin_return_address(1) == back) + 8 * (__builtin_return_address(2) == back2);
+}
+N static int deeper(void **above, void *back) {
+    int found = deepest(above, __builtin_frame_address(0), __builtin_return_address(0), back);
+    sink++;
+    return found;
+}
+N static int levels(void) {
+    int found = deeper(__builtin_frame_address(0), __builtin_return_address(0));
+    sink++;
+    return found;
+}
 #else
 static int chain(int n) { return n > 0; }
+static int levels(void) { return 15; }
 #endif
 
 int main(void) {
@@ -115,6 +132,7 @@ int main(void) {
         printf(" %d", a[i] > code && a[i] < code + 4096);
     printf("\nframes %d %d\n", inside(__builtin_frame_address(0)), frame() == frame());
     printf("chain %d\n", chain(40));
+    printf("levels %d\n", levels());
     return 0;
 }
 #endif

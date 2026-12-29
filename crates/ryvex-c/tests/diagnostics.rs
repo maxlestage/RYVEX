@@ -687,15 +687,15 @@ fn int128_limits_are_refused() {
 }
 
 /// On x86-64, float variable arguments go to functions of other modules as
-/// to the others, the `printf` family included: the backend sets `%al`. A
-/// call through a pointer, which may reach a function of the module that
-/// receives every register of SSE whole, goes through the image of the
+/// to the others, the `printf` family included, and through pointers: the
+/// backend sets `%al`. A vector of 16 bytes goes through the image of the
 /// registers (`__ryvex_sysv_call`, which sets `%al` too).
 #[test]
 fn float_variable_arguments_to_other_modules() {
     let opts = Options::new(Arch::X86_64, Level::O0);
     let src = "int printf(const char *, ...);\nvoid take(int, ...);\n\
-               void f(void) { void (*p)(int, ...) = take; p(1, 2.0); take(1, 2.0); printf(\"%f\", 2.0); }\n";
+               typedef float four __attribute__((vector_size(16)));\n\
+               void f(four v) { void (*p)(int, ...) = take; p(1, 2.0); p(1, v); take(1, 2.0); printf(\"%f\", 2.0); }\n";
     let m = ryvex_c::compile_str("t.c", src, &opts).unwrap_or_else(|e| panic!("{e}"));
     let calls: Vec<&str> = m
         .functions
@@ -703,10 +703,11 @@ fn float_variable_arguments_to_other_modules() {
         .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts).map(move |&v| f.inst(v)))
         .filter_map(|i| match i {
             ryvex_ir::Inst::Call(name, ..) => Some(name.as_str()),
+            ryvex_ir::Inst::CallInd(..) => Some("through a pointer"),
             _ => None,
         })
         .collect();
-    assert_eq!(calls, ["__ryvex_sysv_call", "take", "printf"]);
+    assert_eq!(calls, ["through a pointer", "__ryvex_sysv_call", "take", "printf"]);
 }
 
 /// The names of the functions a module calls, in order.
@@ -957,18 +958,6 @@ fn errors_of_builtins() {
         57,
         "argument to '__builtin_prefetch' must be a constant integer",
     );
-    check(
-        &in_function("__builtin_return_address(1)"),
-        1,
-        59,
-        "'__builtin_return_address' of a caller (a level above 0) is not supported",
-    );
-    check(
-        &in_function("__builtin_frame_address(2)"),
-        1,
-        58,
-        "'__builtin_frame_address' of a caller (a level above 0) is not supported",
-    );
     check(&in_function("__builtin_malloc"), 1, 34, "builtin functions must be directly called");
     check(&in_function("__builtin_assume_aligned(p, 3)"), 1, 62, "requested alignment is not a power of 2");
     check(
@@ -983,6 +972,9 @@ fn errors_of_builtins() {
     let sparc = || Options::new(Arch::Sparc64, Level::O0);
     let message = "the address of the frame or of the caller is not supported on this target";
     check_as(sparc(), &in_function("__builtin_frame_address(0)"), 1, 34, message);
+    let riscv = || Options::new(Arch::Riscv64, Level::O0);
+    let message = "the address of the frame or of the caller of a caller is not supported on this target";
+    check_as(riscv(), &in_function("__builtin_frame_address(2)"), 1, 34, message);
 }
 
 /// `_BitInt` goes to 128 bits on the targets of 64 bits, to 64 on those of

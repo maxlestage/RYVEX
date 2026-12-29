@@ -18,7 +18,7 @@ use crate::util::{
     Replacements, drop_phi_entries_if_no_edge, int_const, only_debug, phi_count, phis, remove_marked, rename_phi_pred,
     unique_succs,
 };
-use ryvex_ir::analysis::{Cfg, DomTree};
+use ryvex_ir::analysis::{Cfg, DomTree, possible_bits};
 use ryvex_ir::{Block, DebugValue, Function, Inst, Term, Value};
 use std::collections::HashMap;
 
@@ -86,7 +86,7 @@ fn fold_terminators(f: &mut Function) -> bool {
                     let to = |k: u64| cases.iter().find(|c| c.0 == k).map_or(*default, |c| c.1);
                     Some(Term::Br(c, to(j), to(k)))
                 }
-                None => None,
+                None => all_cases(f, *x, cases, *default),
             },
             _ => None,
         };
@@ -100,6 +100,24 @@ fn fold_terminators(f: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// A `switch` without its default where the bits `x` may have give no value
+/// but those of the cases (`switch (x & 3)` with four of them): the last one
+/// takes its place.
+fn all_cases(f: &Function, x: Value, cases: &[(u64, Block)], default: Block) -> Option<Term> {
+    let bits = possible_bits(f, x, 4);
+    if bits.count_ones() > 8 || cases.last().is_none_or(|c| c.1 == default) {
+        return None;
+    }
+    let mut values: Vec<u64> = cases.iter().map(|c| c.0).filter(|k| k & !bits == 0).collect();
+    values.sort_unstable();
+    values.dedup();
+    if values.len() != 1 << bits.count_ones() {
+        return None;
+    }
+    let (&(_, last), rest) = cases.split_last()?;
+    Some(if rest.is_empty() { Term::Jump(last) } else { Term::Switch(x, rest.to_vec(), last) })
 }
 
 /// Folds the branches on a condition that a dominating branch already

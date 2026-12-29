@@ -35,7 +35,22 @@ fn hint(op: &Op) -> Result<u32> {
     Ok(of(&["pld", "pli", "pst"], kind)? << 3 | of(&["l1", "l2", "l3"], level)? << 1 | of(&["keep", "strm"], how)?)
 }
 
+/// The loads and stores with the rights of the programs (`ldtr`): the names
+/// of those whose offsets are not scaled, with these letters.
+fn as_programs(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("ldtr").or(name.strip_prefix("sttr"))?;
+    let known = matches!(rest, "" | "b" | "h") || name.starts_with('l') && matches!(rest, "sb" | "sh" | "sw");
+    known.then(|| format!("{}ur{rest}", &name[..2]))
+}
+
 pub fn encode(name: &str, ops: &[Op]) -> Result<Option<u32>> {
+    if let Some(name) = as_programs(name) {
+        return match encode(&name, ops)? {
+            // Of the general registers alone.
+            Some(w) if w >> 26 & 1 == 0 => Ok(Some(w | 2 << 10)),
+            _ => wrong(),
+        };
+    }
     // (size of memory, opc) of the names of one register.
     let single = match name {
         "ldr" | "str" | "ldur" | "stur" => None,

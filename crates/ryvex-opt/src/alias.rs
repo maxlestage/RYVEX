@@ -717,7 +717,7 @@ fn offset_const(f: &Function, v: Value) -> Option<i64> {
     };
     let shift = 64 - bits;
     let k = ((k << shift) as i64) >> shift;
-    (k.abs() <= max_offset()).then_some(k)
+    (k.unsigned_abs() <= max_offset() as u64).then_some(k)
 }
 
 /// Whether a call by name in `f` gives the callee an argument of the

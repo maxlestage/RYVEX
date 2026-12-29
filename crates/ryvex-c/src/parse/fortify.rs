@@ -660,7 +660,7 @@ impl Parser {
 
     /// The length of a string literal a pointer points to, without the
     /// terminator: `None` if not one, or with a null character inside.
-    fn literal_length(&self, e: &Expr) -> Option<u64> {
+    pub(super) fn literal_length(&self, e: &Expr) -> Option<u64> {
         Some(self.literal_bytes(e)?.iter().position(|&b| b == 0)? as u64)
     }
 

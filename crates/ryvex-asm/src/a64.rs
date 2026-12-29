@@ -2,6 +2,7 @@
 //! write in inline assembly. An instruction it does not know, an operand it
 //! is not sure of, are refused.
 
+mod extensions;
 mod half;
 mod memory;
 mod neon;
@@ -55,6 +56,8 @@ enum Index {
     Reg(Reg, u32, Option<u32>),
     /// `:lo12:symbol`.
     Low(Expr),
+    /// `#2, mul vl`: a number of vectors of SVE.
+    Vectors(i64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +288,9 @@ fn address(text: &str, src: &Source) -> Result<Op> {
             Op::Low(e) => Index::Low(e),
             _ => return Err(format!("no address {text}")),
         },
+        [n, scale] if mode == Mode::Offset && scale.to_ascii_lowercase().split_whitespace().eq(["mul", "vl"]) => {
+            Index::Vectors(src.number(n.strip_prefix('#').unwrap_or(n))?)
+        }
         [r, ..] if mode == Mode::Offset && parts.len() <= 3 => {
             let r = register(r).filter(|r| matches!(r.width, Width::W | Width::X) && !r.sp).ok_or("a bad index")?;
             let (option, by) = match parts.get(2) {
@@ -519,7 +525,7 @@ impl Syntax for A64 {
             }
             _ => {}
         }
-        let tries = [integer, memory::encode, system::encode, neon::float, neon::encode];
+        let tries = [extensions::encode, integer, memory::encode, system::encode, neon::float, neon::encode];
         for t in tries {
             if let Some(word) = t(&name, &ops)? {
                 src.bytes(word.to_le_bytes().to_vec(), vec![]);
@@ -527,6 +533,10 @@ impl Syntax for A64 {
             }
         }
         Err(format!("the instruction {word} is not known to the assembler of RYVEX"))
+    }
+
+    fn directive_inside(&mut self, word: &str, _: &str, _: &mut Source) -> Result<bool> {
+        Ok(matches!(word, ".arch" | ".cpu" | ".arch_extension"))
     }
 
     fn directive(&mut self, word: &str, args: &str, src: &mut Source) -> Result<bool> {

@@ -509,8 +509,8 @@ impl<'m> Interpreter<'m> {
                         let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {
-                                let n = self.module.functions[i].params.len().min(call_args.len());
-                                let more: Vec<Type> = call_args[n..].iter().map(|&x| f.value_type(x)).collect();
+                                let types: Vec<Type> = call_args.iter().map(|&x| f.value_type(x)).collect();
+                                let (a, more) = by_registers(&self.module.functions[i], &types, a);
                                 let (r, more) = self.call(i, &a, &more)?;
                                 results.insert(v, more);
                                 wide = r;
@@ -920,4 +920,37 @@ pub fn cast(op: CastOp, from: Type, to: Type, x: u64) -> u64 {
         CastOp::FTrunc => (f64::from_bits(x) as f32).to_bits() as u64,
     };
     r & to.mask()
+}
+
+/// The arguments of a call through an address as the function takes them,
+/// and the types of those past its parameters. One with variable arguments
+/// ([`Inst::StackArgs`]) has a parameter for each register an argument may
+/// come in, whole vector registers among them ([`Function::quads`]), where a
+/// call may give them all, or only what it has: then each value is in the next register of its
+/// class, the others on the stack, and what was not given is 0.
+fn by_registers(f: &Function, types: &[Type], args: Vec<Bits>) -> (Vec<Bits>, Vec<Type>) {
+    let n = f.params.len();
+    let variable = || f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::StackArgs(_)));
+    if types.get(..n).is_some_and(|t| t == f.params) || !variable() {
+        let more = types.get(n..).unwrap_or_default().to_vec();
+        return (args, more);
+    }
+    let mut own = vec![[0, 0]; n];
+    let (mut past, mut more) = (vec![], vec![]);
+    let (mut integer, mut float) = (0, 0);
+    for (&ty, x) in types.iter().zip(args) {
+        let next = if ty.is_float() { &mut float } else { &mut integer };
+        while f.params.get(*next).is_some_and(|p| p.is_float() != ty.is_float()) {
+            *next += 1;
+        }
+        if *next < n {
+            own[*next] = x;
+            *next += if f.quads.contains(&(*next as u32)) { 2 } else { 1 };
+        } else {
+            past.push(x);
+            more.push(ty);
+        }
+    }
+    own.extend(past);
+    (own, more)
 }

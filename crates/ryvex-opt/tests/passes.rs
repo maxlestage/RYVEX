@@ -95,6 +95,52 @@ b4:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 70);
 }
 
+/// A `switch` on two bits with their four values has no default; with three
+/// of them, or on three bits, it keeps it.
+#[test]
+fn simplify_cfg_leaves_out_a_default_no_value_reaches() {
+    let switch = |mask: u32, cases: &str| {
+        let text = format!(
+            "export fn @f(i32) -> i32 {{
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst {mask}
+  v2:i32 = and v0, v1
+  switch v2, [{cases}], b5
+b1:
+  v3:i32 = iconst 10
+  ret v3
+b2:
+  v4:i32 = iconst 20
+  ret v4
+b3:
+  v5:i32 = iconst 30
+  ret v5
+b4:
+  v6:i32 = iconst 40
+  ret v6
+b5:
+  v7:i32 = iconst 50
+  ret v7
+}}"
+        );
+        let m = apply(&text, simplify_cfg::run);
+        let before = parse::module(&text).unwrap();
+        for x in 0..16 {
+            let [a, b] = [&before, &m].map(|m| interp::run(m, "f", &[x], FUEL).unwrap().code);
+            assert_eq!(a, b, "of {x}:\n{m}");
+        }
+        // Whether no block gives 50 any more.
+        let f = &m.functions[0];
+        !f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Iconst(50)))
+    };
+    assert!(switch(3, "0: b1, 1: b2, 2: b3, 3: b4"));
+    // The bits need not follow each other, nor the cases be in order.
+    assert!(switch(5, "4: b1, 1: b2, 0: b3, 5: b4"));
+    assert!(!switch(3, "0: b1, 1: b2, 2: b3, 7: b4"));
+    assert!(!switch(7, "0: b1, 1: b2, 2: b3, 3: b4"));
+}
+
 #[test]
 fn simplify_cfg_skips_forwarding_blocks_and_keeps_phis_right() {
     let m = apply(
@@ -566,6 +612,31 @@ fn fold_masks_that_keep_all_the_bits() {
     assert_eq!([meets(256, 0xffff_0000), meets(256, 0x1ff), meets(0x10000, 0xffff_0000)], [0, 0, 1]);
 }
 
+/// A mask of a union whose bits are known in part: a constant, or the side
+/// that has some of the mask alone; as before for each value.
+#[test]
+fn fold_masks_of_a_union() {
+    let of = |set: u32, mask: u32| {
+        let text = format!(
+            "fn @f(i8, i8) -> i32 {{\nb0:\n  v0:i8 = param 0\n  v1:i8 = param 1\n  v2:i32 = zext v0\n  \
+             v3:i32 = zext v1\n  v4:i32 = iconst 8\n  v5:i32 = shl v3, v4\n  v6:i32 = iconst {set}\n  \
+             v7:i32 = select v1, v6, v2\n  v8:i32 = or v7, v6\n  v9:i32 = or v8, v5\n  v10:i32 = iconst {mask}\n  \
+             v11:i32 = and v9, v10\n  ret v11\n}}\n"
+        );
+        let before = parse::module(&text).unwrap();
+        let after = apply(&text, |f| fold::run(f) | dce::run(f));
+        for (x, y) in [(0, 0), (255, 0), (7, 129), (170, 255)] {
+            let code = |m: &Module| interp::run(m, "f", &[x, y], FUEL).unwrap().code;
+            assert_eq!(code(&after), code(&before), "{set} {mask}");
+        }
+        let f = after.function("f").unwrap();
+        (count(f, |i| matches!(i, Inst::Bin(BinOp::Or, ..))), count(f, |i| matches!(i, Inst::Bin(BinOp::And, ..))))
+    };
+    // Constants; the high byte alone; both.
+    assert_eq!([of(0x30, 0x30), of(0x7_0000, 0x7_0000)], [(0, 0), (0, 0)]);
+    assert_eq!([of(0x30, 0xff00), of(0x30, 0x0f0f)], [(0, 0), (2, 1)]);
+}
+
 /// `(x > y) - (x < y)` and its like, compared with a constant: one
 /// comparison of `x` and `y`, or a constant, with and without signs.
 #[test]
@@ -653,6 +724,65 @@ fn fold_compares_what_is_extended() {
             }
         }
     }
+}
+
+/// Two places of one object are in the order of their distances from its
+/// start; those of two objects, or too far for that, are not known.
+#[test]
+fn fold_compares_the_places_of_an_object() {
+    for (object, other) in [("addr @x", "addr @y"), ("slot 32, 8", "slot 16, 8")] {
+        for (cond, holds) in [("eq", 0), ("ne", 1), ("ult", 1), ("ule", 1), ("ugt", 0), ("uge", 0)] {
+            for (second, far) in [(object, 16), (other, 16), (object, 5000)] {
+                let m = apply(
+                    &format!(
+                        "data mut @x align 8 = zeroes 32\ndata mut @y align 8 = zeroes 32\nexport fn @f() -> i8 {{\nb0:\n  \
+                         v0:ptr = {object}\n  v1:ptr = {second}\n  v2:ptr = iconst 8\n  v3:ptr = iconst {far}\n  \
+                         v4:ptr = add v0, v2\n  v5:ptr = add v1, v3\n  v6:i8 = icmp {cond} v4, v5\n  ret v6\n}}"
+                    ),
+                    fold::run,
+                );
+                let t = m.to_string();
+                // A slot is an object of its own each time it is written.
+                let known = second == "addr @x" && far == 16;
+                assert_eq!(!t.contains("icmp"), known, "{t}");
+                assert!(!known || t.contains(&format!(":i8 = iconst {holds}\n")), "{t}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fold_knows_a_choice_that_is_never_zero() {
+    // Between two constants, by a selection and by a phi: compared with 0,
+    // and read by a branch.
+    let args = [0u64, 1, 5];
+    let head = "export fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 2048\n  v2:i64 = iconst 4096\n";
+    let choice = "  v3:i64 = select v0, v1, v2\n";
+    let phi = "  br v0, b4, b5\nb4:\n  jump b6\nb5:\n  jump b6\nb6:\n  v3:i64 = phi [b4: v1], [b5: v2]\n";
+    for value in [choice, phi] {
+        let end = "b1:\n  ret v3\nb2:\n  ret v0\n}";
+        for test in ["  br v3, b1, b2\n", "  v4:i64 = iconst 0\n  v5:i8 = icmp ugt v3, v4\n  br v5, b1, b2\n"] {
+            // The blocks numbered in their order.
+            let text = match value == choice {
+                true => format!("{head}{value}{test}{end}"),
+                false => format!(
+                    "{head}{}{}{}",
+                    phi.replace("b4", "b1").replace("b5", "b2").replace("b6", "b3"),
+                    test.replace("b1", "b4").replace("b2", "b5"),
+                    end.replace("b1", "b4").replace("b2", "b5")
+                ),
+            };
+            let t = folded_as_before(&text, &args);
+            assert!(!t.contains("br v3"), "{t}");
+            assert!(!t.contains("icmp"), "{t}");
+        }
+    }
+    // One of them zero: nothing is known.
+    let t = folded_as_before(
+        &format!("{}{choice}  br v3, b1, b2\nb1:\n  ret v3\nb2:\n  ret v0\n}}", head.replace("4096", "0")),
+        &args,
+    );
+    assert!(t.contains("br v"), "{t}");
 }
 
 #[test]
@@ -2102,7 +2232,7 @@ b1:
   ret v8
 b2:
   ret v0");
-    assert!(!t.contains("icmp") && !t.contains("select") && t.contains("br v1, b1, b2"), "{t}");
+    assert!(!t.contains("icmp") && !t.contains("select") && t.contains("v9:i8 = iconst 1\n  br v9, b1, b2"), "{t}");
     // Of `x & 60`: at most 60, never 2, not negative; whether it is below
     // 60 depends on `x`, as whether `x | y` is 0.
     for (cond, k, known) in [

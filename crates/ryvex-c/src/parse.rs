@@ -329,6 +329,9 @@ struct FnCtx {
     asm_gotos: Vec<(Rc<str>, Vec<Within>, Loc)>,
     /// The number of labels its blocks declared of their own.
     local_labels: u32,
+    /// The values of its `const` variables of integers that constants
+    /// initialize.
+    constants: HashMap<u32, Expr>,
     /// The parameters with `pass_object_size(N)`: the local of the
     /// parameter, that of the size its caller passes after it, and `N`.
     sizes: Vec<(u32, u32, u8)>,
@@ -3145,7 +3148,7 @@ impl Parser {
             let (_, _) = self.decl_suffix()?;
             if self.eat("=") {
                 let e = self.constant_expr()?;
-                let Some(v) = consteval::int128(&e, &self.types) else {
+                let Some(v) = self.known_int(&e) else {
                     return err(e.loc, "the value of an enumerator must be an integer constant");
                 };
                 (next, of) = (v, e.ty.unqualified().clone());
@@ -3859,9 +3862,13 @@ impl Parser {
     fn constant_initializer(&mut self, init: Init) -> Result<Init> {
         let mut items = vec![];
         let mut literals = vec![];
-        for item in init.items {
-            let own = match &item.kind {
+        for mut item in init.items {
+            let own = match &mut item.kind {
                 InitKind::Copy(e) => self.literal_parts(e, &mut literals),
+                InitKind::Scalar(e, _) if consteval::eval(e, &self.types).is_none() => {
+                    self.settle(e, &mut literals);
+                    None
+                }
                 _ => None,
             };
             match own {
@@ -3883,9 +3890,130 @@ impl Parser {
         Ok(init)
     }
 
+    /// Puts in an expression of an initializer the values that GCC and clang
+    /// know there though C does not call them constants: that of a `const`
+    /// variable defined above (of the function too), or of a member of one, that of a scalar
+    /// compound literal, whose name goes to `literals`, and the length of a
+    /// string by `strlen`.
+    fn settle(&self, e: &mut Expr, literals: &mut Vec<Rc<str>>) {
+        if let Some((name, offset)) = self.place_of_static(e) {
+            if let Some(v) = self.value_of_static(&name, offset, e) {
+                *e = self.cast(v, &e.ty.unqualified().clone());
+                if name.starts_with(".L.compound") {
+                    literals.push(name);
+                }
+            }
+            return;
+        }
+        if let ExprKind::Local(id) = &e.kind {
+            if let Some(v) = self.fctx.as_ref().and_then(|f| f.constants.get(id)) {
+                *e = v.clone();
+            }
+            return;
+        }
+        match &mut e.kind {
+            ExprKind::Call(f, _, args)
+                if !self.dialect.no_builtins
+                    && matches!(&f.kind, ExprKind::Decay(f) if matches!(&f.kind, ExprKind::Global(n) if **n == *"strlen")) =>
+            {
+                if let Some(n) = args.first().and_then(|s| self.literal_length(s)) {
+                    *e = Expr::int(n.into(), e.ty.clone(), e.loc);
+                }
+            }
+            ExprKind::Cast(x) | ExprKind::Unary(_, x) => self.settle(x, literals),
+            ExprKind::Binary(_, a, b) | ExprKind::PtrAdd(a, b, _) | ExprKind::PtrDiff(a, b, _) => {
+                self.settle(a, literals);
+                self.settle(b, literals);
+            }
+            ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) => {
+                self.settle(a, literals);
+                self.settle(b, literals);
+            }
+            ExprKind::Cond(c, a, b) => {
+                self.settle(c, literals);
+                self.settle(a, literals);
+                self.settle(b, literals);
+            }
+            _ => {}
+        }
+    }
+
+    /// The object of the unit that an expression names, whole or a part of
+    /// it, and where the part starts.
+    fn place_of_static(&self, e: &Expr) -> Option<(Rc<str>, u64)> {
+        match &e.kind {
+            ExprKind::Global(name) => Some((name.clone(), 0)),
+            ExprKind::Member(x, f) if f.bits.is_none() => {
+                let (name, offset) = self.place_of_static(x)?;
+                Some((name, offset + f.offset))
+            }
+            // An element: `t[2]`.
+            ExprKind::Deref(p) => {
+                let (array, by) = match &p.kind {
+                    ExprKind::PtrAdd(a, i, size) => {
+                        (a, u64::try_from(consteval::int(i, &self.types)?).ok()?.checked_mul(*size)?)
+                    }
+                    _ => (p, 0),
+                };
+                let ExprKind::Decay(x) = &array.kind else { return None };
+                let (name, offset) = self.place_of_static(x)?;
+                let end = by.checked_add(self.types.size(&e.ty))?;
+                (end <= self.types.size(&x.ty)).then_some((name, offset + by))
+            }
+            _ => None,
+        }
+    }
+
+    /// The initializer of the object `name`, where it always has the values
+    /// this gives: a `const` one defined here, or a compound literal.
+    fn values_of_static(&self, name: &Rc<str>) -> Option<&Init> {
+        let g = &self.unit.globals[self.globals.get(name)?.index];
+        let whole = g.readonly && g.linkage.is_final() || name.starts_with(".L.compound");
+        g.init.as_ref().filter(|_| whole && !g.volatile)
+    }
+
+    /// The value the scalar `of` at `offset` in the object `name`
+    /// always has: that of its initializer, where the object is `const` and
+    /// defined here, or a compound literal.
+    fn value_of_static(&self, name: &Rc<str>, offset: u64, of: &Expr) -> Option<Expr> {
+        let ty = &of.ty;
+        let init = self.values_of_static(name).filter(|_| ty.is_scalar())?;
+        let end = offset + self.types.size(ty);
+        let mut found = None;
+        for item in &init.items {
+            let size = item.bytes(&self.types);
+            if item.offset >= end || item.offset + size <= offset {
+                continue;
+            }
+            let InitKind::Scalar(e, None) = &item.kind else { return None };
+            if item.offset != offset || size != end - offset {
+                return None;
+            }
+            found = Some(e.clone());
+        }
+        Some(found.unwrap_or_else(|| Expr::int(0, ty.unqualified().clone(), of.loc)))
+    }
+
+    /// The initializer of the part of `size` bytes at `offset` in the object
+    /// `name`, where its values are known.
+    fn part_of_static(&self, name: &Rc<str>, offset: u64, size: u64) -> Option<Init> {
+        let mut items = vec![];
+        for item in &self.values_of_static(name)?.items {
+            let end = item.offset + item.bytes(&self.types);
+            if item.offset >= offset + size || end <= offset {
+                continue;
+            }
+            if item.offset < offset || end > offset + size {
+                return None;
+            }
+            items.push(InitItem { offset: item.offset - offset, ..item.clone() });
+        }
+        Some(Init { items })
+    }
+
     /// The initializer of the value `e`, an aggregate, where it is a
-    /// compound literal: that of an object of the unit, whose name goes to
-    /// `literals`, or of a function.
+    /// compound literal, that of an object of the unit, whose name goes to
+    /// `literals`, or of a function; or a `const` object, or a part of one.
     fn literal_parts(&self, e: &Expr, literals: &mut Vec<Rc<str>>) -> Option<Init> {
         match &e.kind {
             ExprKind::Global(name) if name.starts_with(".L.compound") => {
@@ -3908,7 +4036,10 @@ impl Parser {
                 Some(Init { items })
             }
             ExprKind::Cast(x) if x.ty.unqualified() == e.ty.unqualified() => self.literal_parts(x, literals),
-            _ => None,
+            _ => {
+                let (name, offset) = self.place_of_static(e)?;
+                self.part_of_static(&name, offset, self.types.size(&e.ty))
+            }
         }
     }
 
@@ -4058,6 +4189,7 @@ impl Parser {
             computed_gotos: vec![],
             asm_gotos: vec![],
             local_labels: 0,
+            constants: HashMap::new(),
             sizes: vec![],
             type_aligns: HashMap::new(),
         });
@@ -4538,6 +4670,16 @@ impl Parser {
                 let init = if self.has_initializer() {
                     let (init, ty) = self.read_initializer(d.ty.clone())?;
                     self.check_extent(&init, &ty, loc)?;
+                    if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
+                        && ty.is_integer()
+                        && d.quals.constant
+                        && !self.fctx().locals[id as usize].volatile
+                        && let Some(v) = self.known_int(e)
+                    {
+                        let v = consteval::normalize(v as u128, &ty, &self.types);
+                        let v = Expr::int(v, ty.unqualified().clone(), e.loc);
+                        self.fctx().constants.insert(id, v);
+                    }
                     self.fctx().locals[id as usize].ty = ty.clone();
                     self.declare(name, Sym::Local(id, ty));
                     Some(init)
@@ -4975,9 +5117,19 @@ impl Parser {
         self.as_constant(Self::cond_expr)
     }
 
+    /// The value of an integer constant, or of one that reads `const`
+    /// variables whose value is known ([`Parser::settle`]).
+    fn known_int(&self, e: &Expr) -> Option<i128> {
+        consteval::int128(e, &self.types).or_else(|| {
+            let mut e = e.clone();
+            self.settle(&mut e, &mut vec![]);
+            consteval::int128(&e, &self.types)
+        })
+    }
+
     fn case_value(&mut self) -> Result<i128> {
         let e = self.constant_expr()?;
-        match consteval::int128(&e, &self.types) {
+        match self.known_int(&e) {
             Some(v) => Ok(v),
             None => err(e.loc, "a case label must be an integer constant"),
         }
@@ -5023,7 +5175,7 @@ impl Parser {
                 } else if self.is("{") {
                     self.pos += 1;
                     self.init_array(elem, None, 0, &mut items, true)?
-                } else if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                } else if self.starts_string() && is_char_like(elem, &self.types) {
                     self.init_string(elem, None, 0, &mut items)?
                 } else {
                     return err(self.loc(), "an array needs a braced initializer");
@@ -5044,6 +5196,18 @@ impl Parser {
         let item = InitItem { offset, kind };
         out.end = out.end.max(offset + item.bytes(&self.types));
         out.list.push(item);
+    }
+
+    /// Whether a string literal is next as the whole of an initializer, in
+    /// parentheses too, as GCC and clang take it for an array.
+    fn starts_string(&self) -> bool {
+        let around = (0..).take_while(|&k| self.is_at(k, "(")).count();
+        let is_string = |k: usize| self.peek_at(k).is_some_and(|t| t.kind == Kind::Str);
+        let strings = (around..).take_while(|&k| is_string(k)).count();
+        let after = around + strings;
+        strings > 0
+            && (0..around).all(|k| self.is_at(after + k, ")"))
+            && (around == 0 || [",", ";", "}"].iter().any(|end| self.is_at(after + around, end)))
     }
 
     /// Starts the braces, or the string, of an object of type `ty` at `off`:
@@ -5084,7 +5248,7 @@ impl Parser {
         }
         match ty {
             Type::Array(elem, n) => {
-                if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                if self.starts_string() && is_char_like(elem, &self.types) {
                     self.init_again(ty, off, out);
                     self.init_string(elem, *n, off, out)?;
                     return Ok(());
@@ -5429,7 +5593,14 @@ impl Parser {
     /// A string literal into a character array; gives the length it needs.
     fn init_string(&mut self, elem: &Type, len: Option<u64>, off: u64, out: &mut InitItems) -> Result<u64> {
         let loc = self.loc();
+        let mut around = 0;
+        while self.eat("(") {
+            around += 1;
+        }
         let (mut bytes, esize) = self.string_literal()?;
+        for _ in 0..around {
+            self.expect(")")?;
+        }
         let want = self.size_of(elem) as u32;
         if esize != want {
             return err(loc, "the string literal does not match the type of the array");
@@ -5574,6 +5745,14 @@ mod tests {
         // A string in braces, as `luac.c` writes it.
         let braced = parse_src("char out[] = { \"luac\" \".out\" };").unwrap();
         assert_eq!(global(&braced, "out").ty, Type::Array(Rc::new(Type::char_type(true)), Some(9)));
+        // Or in parentheses, as the macros of Linux.
+        let around =
+            parse_src("typeof(\"abc\") out = ((\"ab\" \"c\")); struct { char s[4]; int n; } r = {(\"q\"), 3};")
+                .unwrap();
+        assert_eq!(global(&around, "out").ty, Type::Array(Rc::new(Type::char_type(true)), Some(4)));
+        assert_eq!(global(&around, "r").init.as_ref().unwrap().items.len(), 2);
+        parse_src("int f(void) { char c[] = {(\"abc\")[1], 0}; return c[0]; }").unwrap();
+        assert!(parse_src("char c[] = (\"abc\"[1]);").unwrap_err().contains("braced"));
         let ps = global(&u, "ps");
         assert_eq!(u.types.size(&ps.ty), 24);
         let offs: Vec<u64> = ps.init.as_ref().unwrap().items.iter().map(|i| i.offset).collect();
@@ -5593,6 +5772,17 @@ mod tests {
         };
         assert_eq!((v("x"), v("y")), (6, 20));
         assert!(parse_src("_Static_assert(1 == 2, \"no\");").unwrap_err().contains("static assertion failed: no"));
+        // The `const` variables whose value is known, as GCC and clang have
+        // them.
+        parse_src(
+            "static const int g = 7; int f(int x) { const unsigned k = 540000, l = k + g; static int s = k; \
+             enum { E = l - 1 }; switch (x) { case k: return 1; case l: return s; case g ... g + 2: return E; } return 0; }",
+        )
+        .unwrap();
+        for k in ["const int k = x;", "int k = 5;", "const volatile int k = 5;"] {
+            let text = format!("int f(int x) {{ {k} switch (x) {{ case k: return 3; }} return x; }}");
+            assert!(parse_src(&text).unwrap_err().contains("integer constant"), "{k}");
+        }
     }
 
     #[test]

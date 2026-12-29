@@ -84,7 +84,7 @@ fn files_of_x86_64() {
 
 #[test]
 fn files_of_aarch64() {
-    check(Machine::Aarch64, &["aarch64"]);
+    check(Machine::Aarch64, &["aarch64", "extensions"]);
 }
 
 #[test]

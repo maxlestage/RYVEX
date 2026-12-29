@@ -74,7 +74,9 @@ pub(super) fn operand(text: &str, src: &Source) -> Result<Op> {
     if src.names.is_none() {
         return if how == "lo12" { Ok(Op::Low(e)) } else { Err(unknown()) };
     }
-    if e.plus.is_none() || e.minus.is_some() || e.how.is_some() {
+    // The 16 bits of a number (`:abs_g1:0x12345678`) are written here.
+    let of_number = e.plus.is_none() && how.starts_with("abs_g");
+    if e.plus.is_none() && !of_number || e.minus.is_some() || e.how.is_some() {
         return Err(unknown());
     }
     e.how = Some(how);
@@ -129,6 +131,18 @@ pub(super) fn encode(name: &str, ops: &[Op], src: &mut Source) -> Result<bool> {
                 "movk" => 0x7280_0000,
                 _ => 0x1280_0000,
             };
+            if e.plus.is_none() {
+                // With a sign, the inverse of what is below zero.
+                let signed = how.ends_with("_s");
+                let below = signed && e.number < 0;
+                let (base, number) = if below { (0x1280_0000, !e.number) } else { (base, e.number) };
+                if !how.ends_with("_nc") && group < 3 && number as u64 >> (16 * group + 16) != 0 {
+                    return Err("a number that does not fit the instruction".into());
+                }
+                let bits = (number as u64 >> (16 * group)) as u32 & 0xffff;
+                src.bytes((base | sf << 31 | group << 21 | bits << 5 | d).to_le_bytes().to_vec(), vec![]);
+                return Ok(true);
+            }
             (base | sf << 31 | group << 21 | d, FixKind::Move16, e)
         }
         (_, [first, Op::Mem(base, Index::Low(e), Mode::Offset)]) if src.names.is_some() => {

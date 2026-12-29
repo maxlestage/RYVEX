@@ -1552,8 +1552,14 @@ impl Lower<'_> {
             }
             I::Call(callee, args, sret) => self.call(&args, sret, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, sret) => {
-                let target = self.reg(p);
-                self.call(&args, sret, t, Err(target), t.map(|_| v))
+                // By its name where it is known: a call that gives fewer
+                // arguments than the function has parameters, of one with
+                // variable arguments, is not a call by name of the IR.
+                let target = match f.inst(p) {
+                    I::Addr(name) if self.conv.os() == Os::Linux => Ok(name.clone()),
+                    _ => Err(self.reg(p)),
+                };
+                self.call(&args, sret, t, target, t.map(|_| v))
             }
             I::Asm(asm) => self.asm(v, &asm),
             // macOS: the function of libSystem; it never returns from `exit`.
@@ -1924,7 +1930,9 @@ impl Lower<'_> {
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let rb = self.reg(b);
                 // A64 gives 0 for a division by zero; the IR stops the program.
-                self.e(Inst::TrapIfZero { wide: w, src: rb });
+                if ryvex_codegen::cpu::checks_divisions() {
+                    self.e(Inst::TrapIfZero { wide: w, src: rb });
+                }
                 let (mut xa, mut xb) = (ra, rb);
                 if signed && t.bits() < 32 {
                     let (ta, tb) = (self.tmp(Class::Int), self.tmp(Class::Int));

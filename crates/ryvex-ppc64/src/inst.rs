@@ -538,6 +538,9 @@ pub enum Inst {
         a: Reg,
         b: Reg,
         min: Option<i64>,
+        /// Whether the code stops where the divisor is 0
+        /// ([`ryvex_codegen::cpu::checks_divisions`]).
+        check: bool,
     },
     /// 1 or 0: whether `a cond b`.
     SetCond {
@@ -1643,10 +1646,12 @@ impl Asm {
             }
             Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(TRAP),
-            Inst::Div { rem, signed, word, dst, a, b, min } => {
+            Inst::Div { rem, signed, word, dst, a, b, min, check } => {
                 let (d, a, b) = (r(dst), r(a), r(b));
                 // Division by zero.
-                self.word(enc_d(TDEQI, 0, b, 0));
+                if *check {
+                    self.word(enc_d(TDEQI, 0, b, 0));
+                }
                 // The overflow of `min / -1`.
                 if let Some(min) = min {
                     self.cmp(Cond::Eq, b, &Rhs::Imm(-1));

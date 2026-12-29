@@ -122,8 +122,9 @@
 //!
 //! `llvm.returnaddress` and `llvm.frameaddress` are read for the function
 //! itself (level 0), from the place where its backend keeps the address it
-//! returns to; those of its callers are refused, as is any on SPARC64 and on
-//! Windows ARM64, where that place is not fixed.
+//! returns to, and on x86 and AArch64 for its callers, through the chain of
+//! the frames; any is refused on SPARC64 and on Windows ARM64, where that
+//! place is not fixed.
 //!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its

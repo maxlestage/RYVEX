@@ -68,6 +68,11 @@ here:	b	near
 	movk	x0, #:abs_g1_nc:away
 	movk	x0, #:abs_g0_nc:away
 	movz	w0, #:abs_g1:datum
+	movz	x8, :abs_g3:0x3320646e61707865
+	movk	x8, :abs_g2_nc:0x3320646e61707865
+	movk	x8, #:abs_g1_nc:0x3320646e61707865
+	movk	x8, #:abs_g0_nc:0x3320646e61707865
+	movz	w8, #:abs_g1:0x20646e61
 	movn	x0, #:abs_g0_s:away
 	movz	x0, #:prel_g1:away
 	movz	x0, #:tprel_g1:slot
@@ -162,3 +167,67 @@ framed:	.cfi_startproc
 	.section .rodata.shared,"aMS",@progbits,1
 	.string	"ab"
 .Lshared:	.string	"cd"
+
+// The system: every register has its name, and the instructions of the
+// caches, of the translations and of the processor's guesses theirs.
+	.arch	armv8.9-a+memtag+sve
+	.text
+	mrs	x1, mdscr_el1
+	msr	vbar_el2, x2
+	mrs	x3, ID_AA64ISAR2_EL1
+	msr	hcr_el2, xzr
+	mrs	x4, s3_0_c15_c2_7
+	tlbi	vaae1, x5
+	tlbi	alle2
+	tlbi	rvae1is, x6
+	tlbi	vmalle1is
+	tlbi	vmalle1osnxs
+	at	s1e1r, x7
+	at	s12e0w, x8
+	dc	cvap, x9
+	dc	cgdvadp, x10
+	cfp	rctx, x11
+	cpp	rctx, x12
+	sys	#3, c7, c5, #1, x13
+	sys	#0, C8, C7, #0
+	sysl	x14, #3, c7, c7, #1
+	ldtr	w9, [x9]
+	ldtr	x9, [x10, #-256]
+	ldtrsw	x9, [x10, #255]
+	ldtrsb	w9, [x10]
+	sttr	x9, [x10, #8]
+	sttrh	w9, [sp, #2]
+	.inst(0xd503201f | 3 << 5)
+0:	.inst (0xd503201f)
+	movz	x0, :abs_g1_s:0xbadca11
+	movz	x0, :abs_g1_s:-5
+	movk	x0, :abs_g0_nc:-5
+	movz	x0, :abs_g0:0xffff
+// A distance over an alignment that the place before it settles.
+	.p2align 11
+vectors:
+	.rept 3
+	.p2align 7
+1:	nop
+	b	away + (1b - vectors + 2 * 4)
+	prfm	plil1strm, [x30, #(1b - vectors)]
+	.endr
+// A distance over the two ways of an alternative.
+	.p2align 7
+0:	nop
+661:	nop
+662:	.subsection 1
+663:	nop
+664:	.org	. - (664b-663b) + (662b-661b)
+	.org	. - (662b-661b) + (664b-663b)
+	.previous
+	.p2align 5
+1:	b	away + (1b - 0b + 8)
+	rdvl	x1, #-1
+// A label before a condition.
+2:	.if	1 == 0
+	udf	#1
+	.else
+	b	2b
+4:	.endif
+	b	4b

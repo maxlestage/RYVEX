@@ -244,7 +244,8 @@ impl Features {
     pub const X86_64_V3: Features =
         Features(Features::X86_64_V2.0 | 32 | 64 | 128 | 1 << 8 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 21);
 
-    /// Not an extension: the registers of SSE are left alone, as a kernel
+    /// Not an extension: the registers of SSE, and on AArch64 those of
+    /// floats and vectors (`-mgeneral-regs-only`), are left alone, as a kernel
     /// needs, which does not save those of the programs it interrupts
     /// (`-mno-sse`, `-mgeneral-regs-only`, `-msoft-float`; `-sse` or
     /// `+soft-float` among the `"target-features"` of LLVM IR). The loops are
@@ -257,6 +258,18 @@ impl Features {
     /// 16 bits (`-m16`), which starts the machine. Without the registers of
     /// SSE.
     pub const HALF: Features = Features(1 << 60);
+
+    /// Not an extension either: code for AArch64 whose accesses are each
+    /// aligned on their size (`-mstrict-align`), as the memory wants them
+    /// before a kernel has said what kind it is of.
+    pub const ALIGNED: Features = Features(1 << 59);
+
+    /// Not an extension either: a division whose divisor is 0, or that
+    /// overflows, gives what the instruction of the processor gives, where
+    /// this one does not stop the program. The IR stops it; C leaves both
+    /// undefined, and the compilers of C test nothing on AArch64, RISC-V and
+    /// POWER, whose kernels and libraries divide by 0 at times and go on.
+    pub const FREE_DIVISIONS: Features = Features(1 << 58);
 
     /// The extensions of the registers of SSE: one of them named after
     /// [`Features::NO_SSE`] gives these back.
@@ -280,6 +293,16 @@ impl Features {
     /// For the mode of 16 bits ([`Features::HALF`]).
     pub fn with_half(self) -> Features {
         Features(self.0 | Features::HALF.0)
+    }
+
+    /// With aligned accesses alone ([`Features::ALIGNED`]).
+    pub fn aligned(self) -> Features {
+        Features(self.0 | Features::ALIGNED.0)
+    }
+
+    /// Without tests of the divisors ([`Features::FREE_DIVISIONS`]).
+    pub fn with_free_divisions(self) -> Features {
+        Features(self.0 | Features::FREE_DIVISIONS.0)
     }
 
     /// With the registers of SSE.
@@ -329,7 +352,7 @@ impl Features {
     /// Both: the extensions every one of two processors has, without the
     /// registers of SSE where one is without.
     pub fn common(self, other: Features) -> Features {
-        Features(self.0 & other.0 | (self.0 | other.0) & (Features::NO_SSE.0 | Features::HALF.0))
+        Features(self.0 & other.0 | (self.0 | other.0) & (Features::NO_SSE.0 | Features::HALF.0 | Features::ALIGNED.0))
     }
 
     /// An extension by its name in LLVM and clang (`sse4.1`, `avx2`).
@@ -480,7 +503,16 @@ impl Features {
         let riscv = Features::RISCV.iter().filter(|k| self.has(k.1)).map(|k| k.0.to_string());
         let without = self.has(Features::NO_SSE).then(|| NO_SSE.to_string());
         let half = self.has(Features::HALF).then(|| HALF.to_string());
-        x86.chain(self.names_aarch64()).chain(riscv).chain(without).chain(half).collect::<Vec<_>>().join(",")
+        let aligned = self.has(Features::ALIGNED).then(|| ALIGNED.to_string());
+        let free = self.has(Features::FREE_DIVISIONS).then(|| FREE_DIVISIONS.to_string());
+        x86.chain(self.names_aarch64())
+            .chain(riscv)
+            .chain(without)
+            .chain(half)
+            .chain(aligned)
+            .chain(free)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// The extensions a list of [`Features::names`] gives (`baseline`, or
@@ -492,6 +524,12 @@ impl Features {
         s.split(',').try_fold(Features::BASELINE, |f, name| {
             if name == NO_SSE {
                 return Some(f.without_sse());
+            }
+            if name == ALIGNED {
+                return Some(f.aligned());
+            }
+            if name == FREE_DIVISIONS {
+                return Some(f.with_free_divisions());
             }
             if name == HALF {
                 return Some(Features(f.0 | Features::HALF.0));
@@ -565,6 +603,18 @@ impl Features {
 /// function of the IR ([`ryvex_ir::Function::cpu`]) among others.
 const NO_SSE: &str = "no-sse";
 
+/// The name of [`Features::ALIGNED`].
+const ALIGNED: &str = "strict-align";
+
+/// The name of [`Features::FREE_DIVISIONS`], that of the option of GCC.
+const FREE_DIVISIONS: &str = "no-check-zero-division";
+
+/// Whether the code tests the divisors that would not stop the program
+/// ([`Features::FREE_DIVISIONS`]).
+pub fn checks_divisions() -> bool {
+    !current().has(Features::FREE_DIVISIONS)
+}
+
 /// That of [`Features::HALF`], as LLVM names it.
 const HALF: &str = "16bit-mode";
 
@@ -572,11 +622,16 @@ const HALF: &str = "16bit-mode";
 /// more than to receive one it does not read.
 fn computes_floats(f: &ryvex_ir::Function) -> bool {
     let float = |v: ryvex_ir::Value| f.ty(v).is_some_and(|t| t.is_float() || t.is_vector());
+    // The functions of the compiler that load all of them.
+    let by_registers = |name: &str| {
+        name.starts_with("__ryvex_x87")
+            || [crate::sysv::CALL, crate::sysv::CALL_YMM, crate::aapcs64::CALL].contains(&name)
+    };
     let mut found = f.ret.iter().chain(&f.extra_rets).any(|t| t.is_float() || t.is_vector());
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
         let inst = f.inst(v);
         found |= float(v) && !matches!(inst, ryvex_ir::Inst::Param(_))
-            || matches!(inst, ryvex_ir::Inst::Call(name, ..) if name.starts_with("__ryvex_x87"));
+            || matches!(inst, ryvex_ir::Inst::Call(name, ..) if by_registers(name));
         inst.for_each_arg(|a| found |= float(a));
     }
     found
@@ -605,7 +660,7 @@ pub fn refuse_floats(f: &ryvex_ir::Function) -> crate::Result<Cow<'_, ryvex_ir::
     }
     if computes_floats(f) {
         return Err(crate::Error(format!(
-            "@{} computes a float or a vector, in the registers of SSE that its options exclude (-mno-sse, \
+            "@{} computes a float or a vector, in the vector registers that its options exclude (-mno-sse, \
              -mgeneral-regs-only)",
             f.name
         )));

@@ -102,6 +102,7 @@ pub(crate) fn assemble_inside(
 ) -> std::result::Result<Object, Vec<Fault>> {
     let mut a = Assembler::new(machine, options);
     a.outside = outside;
+    a.after = Some(None);
     a.sections[0].align = 1;
     if let Err(e) = a.enter_text(text, "") {
         return Err(vec![a.fault(e)]);
@@ -138,6 +139,8 @@ struct Part {
     items: Vec<Item>,
     origins: Vec<Origin>,
     place: Place,
+    /// What the place of the start of this run is a multiple of.
+    aligned: u32,
     /// What `ldr x0, =value` reads, not written yet.
     literals: Vec<Literal>,
 }
@@ -214,7 +217,15 @@ struct Assembler<'a> {
     /// Labels as those of a file alone (`.L.str.0`) that are of the rest of
     /// the unit.
     outside: HashSet<String>,
+    /// In a statement of a function: the section [`AFTER`], once there.
+    after: Option<Option<usize>>,
 }
+
+/// The section of what a statement of a function writes in the subsections
+/// of the code but the first (`.subsection 1`): the object of the statement
+/// has it until it is at the end of the section of the function
+/// ([`Object::join_with`]).
+pub(crate) const AFTER: &str = ".text, after the functions";
 
 impl<'a> Assembler<'a> {
     fn new(machine: Machine, options: &'a Options) -> Assembler<'a> {
@@ -241,6 +252,7 @@ impl<'a> Assembler<'a> {
             spot: Spot::default(),
             source_names: vec![],
             outside: HashSet::new(),
+            after: None,
         };
         for name in [".text", ".data", ".bss"] {
             a.section(directives::by_name(machine, name));
@@ -351,12 +363,27 @@ impl<'a> Assembler<'a> {
                 Item::Bytes(b, _) => Some(b.len() as i64),
                 Item::Space { count: Tree::Number(n), fill } => Some(n * fill.len() as i64),
                 Item::Label(_) => Some(0),
+                // From a place that is a multiple of as much, a known number
+                // of bytes.
+                Item::Align { to, max, .. } if *to <= part.aligned => {
+                    let n = (-part.place.offset).rem_euclid((*to).into());
+                    Some(if n > (*max).into() { 0 } else { n })
+                }
+                // `.org . - (664b - 663b) + (662b - 661b)`: from this run.
+                Item::Org { to, .. } => self.src.linear(to).ok().and_then(|e| self.src.place_of(&e)).and_then(|p| {
+                    let n = p.offset - part.place.offset;
+                    (p.run == part.place.run && n >= 0).then_some(n)
+                }),
                 _ => None,
             };
             match fixed {
                 Some(n) => part.place.offset += n,
                 None => {
                     self.runs += 1;
+                    part.aligned = match item {
+                        Item::Align { to, max, .. } if *max >= to - 1 => *to,
+                        _ => 1,
+                    };
                     part.place = Place { run: self.runs, offset: 0 };
                 }
             }
@@ -379,8 +406,23 @@ impl<'a> Assembler<'a> {
         self.names().literals = std::mem::take(&mut self.part().literals);
     }
 
-    /// The part `number` of a section, made if it is new.
+    /// The part `number` of a section, made if it is new. In a statement of
+    /// a function, what a subsection of the code has is not between the
+    /// instructions around the statement: it is in a section apart
+    /// ([`AFTER`]).
     fn subsection(&mut self, section: usize, number: i64) -> Cursor {
+        let section = match self.after {
+            Some(after) if section == 0 && number != 0 => after.unwrap_or_else(|| {
+                let mut draft = directives::by_name(self.machine, ".text");
+                draft.name = AFTER.into();
+                draft.align = 1;
+                self.sections.push(draft);
+                self.after = Some(Some(self.sections.len() - 1));
+                self.sections.len() - 1
+            }),
+            Some(after) if after == Some(section) && number == 0 => 0,
+            _ => section,
+        };
         let parts = &mut self.sections[section].parts;
         if let Some(i) = parts.iter().position(|p| p.number == number) {
             return (section, i);
@@ -518,7 +560,9 @@ impl<'a> Assembler<'a> {
         if let Some((name, value)) = assignment(rest)? {
             return self.piece(false, |a| a.equate(&name, value));
         }
-        let end = rest.find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len());
+        let directive = rest.starts_with('.');
+        let past = |c: char| c.is_whitespace() || c == ',' || c == '(' && directive;
+        let end = rest.find(past).unwrap_or(rest.len());
         let (word, args) = (rest[..end].to_ascii_lowercase(), rest[end..].trim());
         if self.input.macros.contains_key(&word) {
             return self.call(&word, args);

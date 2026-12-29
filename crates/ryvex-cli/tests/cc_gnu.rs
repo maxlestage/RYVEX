@@ -412,7 +412,7 @@ int main(void) {
         }
         for (file, option) in [("f.c", "-mgeneral-regs-only"), ("t.c", "-Wall")] {
             let (fine, e) = ryvex(&dir, &[level, "--target=x86_64-linux-gnu", option, "-c", file, "-o", "f.o"]);
-            assert!(!fine && e.contains("the registers of SSE that its options exclude"), "{e}");
+            assert!(!fine && e.contains("registers that its options exclude"), "{e}");
         }
     }
 }
@@ -621,7 +621,8 @@ fn variables_cleaned_by_exceptions() {
     // A call that gives its registers through memory, which no unwinder
     // walks.
     let pointer =
-        clean.replace("void h(void);", "extern int (*h)(const char *, ...);").replace("h();", "h(\"\", 1.5);");
+        clean.replace("void h(void);", "extern int (*h)(const char *, ...);").replace("h();", "h(\"\", (four){1});");
+    let pointer = format!("typedef int four __attribute__((vector_size(16)));\n{pointer}");
     let wanted = "passes or returns such a type in the scope of a variable with the attribute 'cleanup'";
     refused(&dir, &pointer, &["-fexceptions"], wanted);
     accepted(&dir, &pointer, &[]);

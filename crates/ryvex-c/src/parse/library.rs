@@ -450,14 +450,12 @@ impl Parser {
             "is_aligned" | "align_up" | "align_down" => return self.alignment(name, loc).map(Some),
             "return_address" | "frame_address" => {
                 let args = self.some_arguments(name, 1, 1, loc)?;
-                if self.level(name, &args[0], 0xffff)? != 0 {
-                    return err(args[0].loc, format!("'{name}' of a caller (a level above 0) is not supported"));
-                }
+                let callers = self.level(name, &args[0], 0xffff)? != 0;
                 if self.fctx.is_none() {
                     return err(loc, format!("'{name}' outside a function"));
                 }
                 let op = if base == "return_address" { Builtin::ReturnAddress } else { Builtin::FrameAddress };
-                mk(ExprKind::Builtin(op, vec![]), pointer, loc)
+                mk(ExprKind::Builtin(op, if callers { args } else { vec![] }), pointer, loc)
             }
             "setjmp" | "longjmp" => {
                 // The backends of these two write them in the place of the

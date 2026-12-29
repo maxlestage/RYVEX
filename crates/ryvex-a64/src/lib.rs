@@ -23,6 +23,15 @@ use ryvex_ir::{Function, Linkage, Module};
 
 pub struct A64;
 
+/// The accesses of a build that wants each aligned on its size.
+const UNALIGNED: ryvex_codegen::unaligned::Target = ryvex_codegen::unaligned::Target {
+    order: ryvex_ir::ByteOrder::Little,
+    ptr: 8,
+    int_most: 8,
+    float_most: 16,
+    hints: true,
+};
+
 /// What the allocator may use: values that live across calls go to x19 to
 /// x28 and d8 to d15. x16 and x17, v30 and v31 are kept for values in memory;
 /// x15 for the assembler; x18 is the platform's.
@@ -139,6 +148,9 @@ fn compile_function_unwind(
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
     ryvex_codegen::results::refuse_convs(f, "AArch64", &[])?;
+    let f = &*ryvex_codegen::cpu::refuse_floats(f)?;
+    let aligned = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::ALIGNED);
+    let f = &*if aligned { ryvex_codegen::unaligned::expand(f, UNALIGNED) } else { std::borrow::Cow::Borrowed(f) };
     let f = &*ryvex_codegen::asm::barriers(f, "AArch64", true)?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;

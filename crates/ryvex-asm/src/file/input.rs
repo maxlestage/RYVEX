@@ -3,7 +3,7 @@
 
 use super::directives::name_of;
 use super::{Assembler, Spot, is_name};
-use crate::source::{Result, Statement, split_operands, statements, string};
+use crate::source::{Result, Statement, label_of, split_operands, statements, string};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -85,6 +85,18 @@ fn first_word(text: &str) -> (String, &str) {
     (text[..end].to_ascii_lowercase(), text[end..].trim())
 }
 
+/// Where a directive of a condition starts after the labels of a statement.
+fn after_labels(text: &str) -> Option<usize> {
+    let mut rest = text;
+    while let Ok(Some((_, after))) = label_of(rest) {
+        rest = after.trim_start();
+    }
+    let word = first_word(rest).0;
+    let of_condition =
+        word.starts_with(".if") || matches!(&word[..], ".else" | ".elseif" | ".elsif" | ".endif" | ".endc");
+    (rest.len() < text.len() && of_condition).then_some(text.len() - rest.len())
+}
+
 impl Assembler<'_> {
     /// The next statement of the text, whatever the conditions say.
     fn raw(&mut self) -> Result<Option<String>> {
@@ -128,7 +140,15 @@ impl Assembler<'_> {
     /// The next statement to assemble: the conditions, the macros and the
     /// repetitions are dealt with here.
     pub fn next_statement(&mut self) -> Result<Option<String>> {
-        while let Some(text) = self.raw()? {
+        while let Some(mut text) = self.raw()? {
+            // `1: .if ...`: the label is outside the condition. (Where
+            // nothing is read, GNU as looks after no label.)
+            if let Some(at) = after_labels(&text).filter(|_| !self.input.skipping()) {
+                let level = self.input.levels.last_mut().expect("that of the statement");
+                level.next -= 1;
+                level.statements[level.next].text = text.split_off(at);
+                return Ok(Some(text));
+            }
             let (word, args) = first_word(&text);
             if self.condition(&word, args)? || self.input.skipping() {
                 continue;

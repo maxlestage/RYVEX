@@ -344,10 +344,21 @@ impl Source {
     /// The distance from `b` to `a`, when nothing whose size may change is
     /// between them.
     fn distance(&self, a: &str, b: &str) -> Option<i64> {
-        let names = self.names.as_ref()?;
-        let place = |n: &str| if n.starts_with(".#") { Some(names.here) } else { names.places.get(n).copied() };
-        let (a, b) = (place(a)?, place(b)?);
+        let (a, b) = (self.place(a)?, self.place(b)?);
         (a.run == b.run).then_some(a.offset - b.offset)
+    }
+
+    /// Where a label read before is.
+    fn place(&self, name: &str) -> Option<Place> {
+        let names = self.names.as_ref()?;
+        if name.starts_with(".#") { Some(names.here) } else { names.places.get(name).copied() }
+    }
+
+    /// The place an expression names: a label and a number.
+    pub fn place_of(&self, e: &Expr) -> Option<Place> {
+        let (Some(plus), None, None) = (&e.plus, &e.minus, e.how) else { return None };
+        let place = self.place(plus)?;
+        Some(Place { offset: place.offset + e.number, ..place })
     }
 
     /// The sum an expression comes to with what is known as it is read.
@@ -863,7 +874,8 @@ pub fn data_size(word: &str, syntax: &dyn Syntax) -> Option<u8> {
 }
 
 fn directive(text: &str, syntax: &mut dyn Syntax, src: &mut Source) -> Result<()> {
-    let (word, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let (word, args) = text.split_at(text.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(text.len()));
+    let args = args.trim_start();
     let operands = split_operands(args);
     if let Some(size) = data_size(word, syntax) {
         return data(&operands, size, src);

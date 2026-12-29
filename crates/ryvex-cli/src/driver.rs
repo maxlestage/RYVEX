@@ -160,7 +160,13 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    (Windows: always so; no effect on the other architectures)
   -mno-sse, -mgeneral-regs-only, -msoft-float   x86-64 and i686: the registers of SSE and of
                    the x87 are left alone, as a kernel needs: a function that computes a
-                   float is an error
+                   float is an error (AArch64: -mgeneral-regs-only, the vector registers)
+  -mstrict-align, -mno-strict-align   AArch64: each access aligned on its size, for a
+                   memory not yet set up
+  -mcheck-zero-division, -mno-check-zero-division   whether a division by 0, or that
+                   overflows, stops the program where the processor goes on (as GCC: yes on
+                   LoongArch and MIPS, no on AArch64, RISC-V and POWER; it always stops on
+                   the others)
   -mcmodel=small, -mcmodel=kernel   x86-64: programs in the first or the last 2 GiB of
                    the addresses, the same code (no other model)
   -mno-red-zone    x86-64: the code never writes below rsp, as a kernel needs, whose
@@ -1222,6 +1228,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     // `-march=` and the extensions of x86-64 (`-msse4.1`...), read in their
     // order once the target is known.
     let mut cpu_options: Vec<String> = vec![];
+    let mut aligned = false;
+    let mut check_divisions = None;
     while let Some(a) = args.pop_front() {
         let o = &mut line.opts;
         let deps_flag = |d: &mut Deps, only: bool, system: bool| {
@@ -1483,6 +1491,19 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             // test of Windows, of older versions of GCC.
             "-mno-3dnow" | "-mno-3dnowa" | "-mno-sse4a" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             "-fno-stack-check" => {}
+            // The register of the platform, which RYVEX never uses.
+            "-ffixed-x18" if o.arch == Arch::Aarch64 => {}
+            // The code of `small` goes wherever that of `tiny` does.
+            "-mcmodel=small" | "-mcmodel=tiny" if o.arch == Arch::Aarch64 => {}
+            "-mstrict-align" | "-mno-unaligned-access" | "-mno-strict-align" | "-munaligned-access"
+                if o.arch == Arch::Aarch64 =>
+            {
+                aligned = a.ends_with("strict-align") != a.starts_with("-mno");
+            }
+            "-mcheck-zero-division" | "-mno-check-zero-division" => {
+                check_divisions = Some(!a.starts_with("-mno"));
+            }
+            "-mlittle-endian" if o.arch == Arch::Aarch64 => {}
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
             "-mthumb" => thumb = true,
@@ -1729,6 +1750,14 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     line.opts.vectorize = vectorize.unwrap_or(!line.opts.small);
     let of_c = line.inputs.iter().any(|i| matches!(i, Input::C(Source::File(_) | Source::Stdin(_))));
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
+    if aligned {
+        line.cpu = line.cpu.aligned();
+    }
+    // As GCC and clang on each architecture.
+    let checks = matches!(line.opts.arch, Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el);
+    if !check_divisions.unwrap_or(checks) && divides_freely(line.opts.arch) {
+        line.cpu = line.cpu.with_free_divisions();
+    }
     let target = line.opts.target();
     if let Some(name) = mabi {
         check_abi(target, &name)?;
@@ -1842,6 +1871,22 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     Ok(line)
 }
 
+/// The architectures whose processor goes on after a division by 0
+/// ([`Features::FREE_DIVISIONS`]).
+fn divides_freely(arch: Arch) -> bool {
+    matches!(
+        arch,
+        Arch::Aarch64
+            | Arch::Riscv64
+            | Arch::Riscv32
+            | Arch::Loongarch64
+            | Arch::Mips64
+            | Arch::Mips64el
+            | Arch::Ppc64
+            | Arch::Ppc64le
+    )
+}
+
 /// The extensions of x86-64 and i686 that `-march=`, `-msse4.1`,
 /// `-mno-avx`... ask for, in their order; ryvex-c predefines the macros
 /// clang defines for them (`__SSE4_1__`, `__AVX__`...) for the processor of
@@ -1874,6 +1919,7 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String], mcpu: Option<&str>) -> R
                 cpu = Features::march_riscv(&a["-march=".len()..], o.arch == Arch::Riscv64)
                     .map_err(|e| format!("{a}: {e}"))?
             }
+            Arch::Aarch64 if a == "-mgeneral-regs-only" => cpu = cpu.without_sse(),
             _ if a.starts_with("-march=") => {}
             arch => return Err(format!("{a}: an extension of x86-64, which {} does not have", arch.name())),
         }
@@ -2500,8 +2546,8 @@ mod tests {
         }
         let arm = ["--target=aarch64-linux-gnu", "-c", "a.c"];
         let arm64 = |more: &[&'static str]| parse(args(&[&arm[..], more].concat())).map(|l| l.cpu);
-        assert_eq!(arm64(&[]), Ok(Features::BASELINE));
-        assert_eq!(arm64(&["-march=armv8-a+crc"]), Ok(Features::CRC));
+        assert_eq!(arm64(&[]), Ok(Features::BASELINE.with_free_divisions()));
+        assert_eq!(arm64(&["-march=armv8-a+crc"]), Ok(Features::CRC.with_free_divisions()));
         assert!(arm64(&["-march=armv8.2-a", "-mcpu=apple-m1"]).unwrap().has(Features::RDM));
         assert!(!arm64(&["-march=armv8.2-a", "-mcpu=apple-m1"]).unwrap().has(Features::SHA3));
         assert!(arm64(&["-mcpu=cortex-a72"]).unwrap().has(Features::A64_AES));
@@ -2532,6 +2578,31 @@ mod tests {
             assert_eq!(l.cpu, Features::NO_SSE);
             assert!(!predefined(&l).contains("__SSE"));
         }
+        let mut a64 = vec!["-mgeneral-regs-only", "-mstrict-align", "-mlittle-endian", "-ffixed-x18", "-mcmodel=tiny"];
+        let l = parse(args(&[&arm[..], &a64[..]].concat())).unwrap();
+        assert_eq!(l.cpu, Features::NO_SSE.aligned().with_free_divisions());
+        assert_eq!(Features::parse_names(&l.cpu.names()), Some(l.cpu));
+        a64.push("-mno-strict-align");
+        a64.push("-mcheck-zero-division");
+        assert_eq!(parse(args(&[&arm[..], &a64[..]].concat())).unwrap().cpu, Features::NO_SSE);
+    }
+
+    /// A division by 0 stops the program where the code of GCC does.
+    #[test]
+    fn the_divisions_by_zero() {
+        use ryvex_codegen::cpu::Features;
+        for (arch, by_default) in
+            [("aarch64", false), ("riscv64", false), ("powerpc64le", false), ("loongarch64", true)]
+        {
+            let checks = |options: &[&str]| {
+                let target = format!("--target={arch}-linux-gnu");
+                let l = parse(args(&[&[&target[..], "-c", "a.c"], options].concat())).unwrap();
+                !l.cpu.has(Features::FREE_DIVISIONS)
+            };
+            assert_eq!(checks(&[]), by_default, "{arch}");
+            assert!(checks(&["-mcheck-zero-division"]), "{arch}");
+            assert!(!checks(&["-mno-check-zero-division"]), "{arch}");
+        }
     }
 
     /// The instructions of 16 bits of RISC-V, there unless `-march=` names an
@@ -2552,10 +2623,14 @@ mod tests {
                 })
             };
             for march in [None, Some(format!("rv{bits}gc")), Some(format!("rv{bits}imafdc_zba"))] {
-                assert_eq!(read(march.as_deref()), Ok((Features::BASELINE, [true; 4])), "{march:?}");
+                assert_eq!(
+                    read(march.as_deref()),
+                    Ok((Features::BASELINE.with_free_divisions(), [true; 4])),
+                    "{march:?}"
+                );
             }
             for march in [format!("rv{bits}g"), format!("rv{bits}imafd_zicsr")] {
-                assert_eq!(read(Some(&march)), Ok((Features::NO_C, [false; 4])), "{march}");
+                assert_eq!(read(Some(&march)), Ok((Features::NO_C.with_free_divisions(), [false; 4])), "{march}");
             }
             for march in [format!("rv{bits}imac"), format!("rv{other}gc")] {
                 assert!(read(Some(&march)).unwrap_err().contains(&march), "{march}");

@@ -2596,7 +2596,8 @@ impl Preprocessor {
         }
     }
 
-    /// The arguments of a function-like macro; the input is at its `(`.
+    /// The arguments of a function-like macro, those of variable number
+    /// left out when nothing gives them; the input is at its `(`.
     fn collect_args(&mut self, fm: &FuncMacro, tok: &Token) -> Result<(Vec<Vec<Token>>, Token)> {
         self.input.pop();
         let mut args = vec![];
@@ -2645,10 +2646,12 @@ impl Preprocessor {
         if fm.params.is_empty() && args.len() == 1 && args[0].is_empty() {
             args.clear();
         }
-        if fm.variadic && args.len() + 1 == fm.params.len() {
-            args.push(vec![]);
+        // `f()` of a macro with no other parameter gives none, but for ISO C.
+        if fm.variadic && args.len() == 1 && args[0].is_empty() && fm.params.len() == 1 {
+            let strict = self.macros.contains_key("__STRICT_ANSI__");
+            args.truncate(strict as usize);
         }
-        if args.len() != fm.params.len() {
+        if args.len() != fm.params.len() && !(fm.variadic && args.len() + 1 == fm.params.len()) {
             return err(
                 tok.loc,
                 format!("the macro {} takes {} arguments, given {}", tok.text, fm.params.len(), args.len()),
@@ -2711,6 +2714,15 @@ impl Preprocessor {
 
     /// The body of a function-like macro with its arguments in place.
     fn subst(&mut self, fm: &FuncMacro, args: &[Vec<Token>]) -> Result<Vec<Token>> {
+        // The variable arguments that nothing gives, not even empty ones.
+        let absent = args.len() < fm.params.len();
+        let completed;
+        let args = if absent {
+            completed = [args, &[vec![]]].concat();
+            &completed
+        } else {
+            args
+        };
         let param = |t: &Token| -> Option<usize> {
             if t.kind != Kind::Ident {
                 return None;
@@ -2733,6 +2745,7 @@ impl Preprocessor {
             body = &with_opt;
         }
         let mut out: Vec<Token> = vec![];
+        let mut emptied = false;
         let mut i = 0;
         while i < body.len() {
             let t = &body[i];
@@ -2747,19 +2760,29 @@ impl Preprocessor {
                 continue;
             }
             // GNU: `, ## __VA_ARGS__` drops the comma when there are no
-            // variable arguments.
+            // variable arguments; an empty one keeps it.
             if t.is(",")
                 && body.get(i + 1).is_some_and(|n| n.is_paste())
                 && let Some(p) = body.get(i + 2).and_then(param)
                 && fm.variadic
                 && p + 1 == fm.params.len()
             {
-                if args[p].is_empty() {
-                    i += 3;
-                } else {
-                    out.push(t.clone());
-                    i += 2;
+                if !absent {
+                    out.push(Token { space: std::mem::take(&mut emptied) || t.space, ..t.clone() });
+                    if body.get(i + 3).is_some_and(|n| n.is_paste()) {
+                        i += 2;
+                        continue;
+                    }
+                    if expanded[p].is_none() {
+                        expanded[p] = Some(self.expand_all(args[p].clone())?);
+                    }
+                    let start = out.len();
+                    out.extend(expanded[p].iter().flatten().cloned());
+                    if let Some(first) = out.get_mut(start) {
+                        first.space = false;
+                    }
                 }
+                i += 3;
                 continue;
             }
             if t.is_paste() {
@@ -2770,7 +2793,7 @@ impl Preprocessor {
                 if let Some(p) = param(rhs) {
                     if let Some((first, rest)) = args[p].split_first() {
                         let last = out.pop().expect("checked");
-                        out.extend(self.paste(&last, first)?);
+                        out.extend(self.paste(&last, &Token { space: false, ..first.clone() })?);
                         out.extend(rest.iter().cloned());
                     }
                 } else {
@@ -2784,6 +2807,7 @@ impl Preprocessor {
                 if body.get(i + 1).is_some_and(|n| n.is_paste()) {
                     if args[p].is_empty() {
                         // An empty argument before `##`: the right side stays.
+                        let start = out.len();
                         match body.get(i + 2) {
                             Some(rhs) => match param(rhs) {
                                 Some(q) => out.extend(args[q].iter().cloned()),
@@ -2791,9 +2815,14 @@ impl Preprocessor {
                             },
                             None => return err(t.loc, "'##' cannot end a macro"),
                         }
+                        if let Some(first) = out.get_mut(start) {
+                            first.space = t.space;
+                        }
                         i += 3;
                     } else {
+                        let start = out.len();
                         out.extend(args[p].iter().cloned());
+                        out[start].space = t.space;
                         i += 1;
                     }
                     continue;
@@ -2804,13 +2833,15 @@ impl Preprocessor {
                 let e = expanded[p].as_ref().expect("set");
                 let start = out.len();
                 out.extend(e.iter().cloned());
-                if let Some(first) = out.get_mut(start) {
-                    first.space = t.space;
+                match out.get_mut(start) {
+                    Some(first) => first.space = std::mem::take(&mut emptied) || t.space,
+                    None => emptied |= t.space,
                 }
                 i += 1;
                 continue;
             }
-            out.push(t.clone());
+            // The space before an argument of no tokens is still there.
+            out.push(Token { space: std::mem::take(&mut emptied) || t.space, ..t.clone() });
             i += 1;
         }
         Ok(out)
@@ -3579,7 +3610,14 @@ mod tests {
     #[test]
     fn variadic_macros() {
         assert_eq!(pp("#define P(f, ...) g(f, __VA_ARGS__)\nP(1, 2, 3)").unwrap(), "g(1, 2, 3)");
-        assert_eq!(pp("#define P(f, ...) g(f , ## __VA_ARGS__)\nP(1) P(1, 2)").unwrap(), "g(1) g(1 , 2)");
+        assert_eq!(pp("#define P(f, ...) g(f , ## __VA_ARGS__)\nP(1) P(1, 2)").unwrap(), "g(1) g(1 ,2)");
+        // What GCC and clang give for one with nothing in it, which ISO C
+        // counts as an argument of a macro without another.
+        let src = "#define P(f, r...) g(f, ##r)\n#define Q(...) h(f, ##__VA_ARGS__)\nP(1,) P(1) Q() Q(,)";
+        assert_eq!(pp(src).unwrap(), "g(1,) g(1) h(f) h(f,,)");
+        let strict = format!("#define __STRICT_ANSI__ 1\n{src}");
+        assert_eq!(pp(&strict).unwrap(), "g(1,) g(1) h(f,) h(f,,)");
+        assert_eq!(pp("#define F(a,b,c) f(a b c)\nF(1,,3) F(1,2,) F(,,3)").unwrap(), "f(1 3) f(1 2 ) f( 3)");
         assert_eq!(pp("#define P(f, args...) g(f, args)\nP(1, 2, 3)").unwrap(), "g(1, 2, 3)");
     }
 
@@ -3725,7 +3763,7 @@ mod tests {
         assert_eq!(pp("__GCC_ATOMIC_CHAR8_T_LOCK_FREE").unwrap(), "__GCC_ATOMIC_CHAR8_T_LOCK_FREE");
         assert!(pp23("#elifdef A\n").unwrap_err().contains("without #if"));
         let opt = "#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)\n#define E\nF(1) F(1, 2, 3) F(1, E)";
-        assert_eq!(pp(opt).unwrap(), "f(1) f(1 , 2, 3) f(1)");
+        assert_eq!(pp(opt).unwrap(), "f(1 ) f(1 , 2, 3) f(1 )");
         assert_eq!(pp("#define G(x, ...) x ## __VA_OPT__(_more)\nG(a) G(a, b)").unwrap(), "a a_more");
     }
 

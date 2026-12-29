@@ -98,8 +98,9 @@ impl Fx<'_, '_> {
     /// Windows on ARM64. The frame is what clang gives where a chain of
     /// frames starts there (the place of the saved frame pointer on x86,
     /// AArch64 and ARMv7, the top of the frame on RISC-V and LoongArch64),
-    /// else its top.
-    fn frame(&mut self, name: &str, base: &str) -> Result<Vec<Value>, Error> {
+    /// else its top. With a `level`, those of a caller, through the chain of
+    /// the frames.
+    fn frame(&mut self, name: &str, base: &str, level: u64) -> Result<Vec<Value>, Error> {
         // On RISC-V, LoongArch64, MIPS64 and ARMv7, the words of the
         // registers of a function with variable arguments are above.
         let home16 = -i64::from(self.below.next_multiple_of(16));
@@ -121,14 +122,25 @@ impl Fx<'_, '_> {
                 return err(format!("the intrinsic @{name} is not supported on this target"));
             }
         };
+        if level > 0 && !matches!(self.cx.abi, Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::I386) {
+            return err(format!("@{name} of a caller (a level above 0) is not supported on this target"));
+        }
         let args = self.push(Inst::StackArgs(0), Some(Type::Ptr));
+        // Each frame starts with the address of that of its caller, and the
+        // return address after it.
+        let mut at = args;
+        for n in 0..level {
+            at = self.load(Type::Ptr, at, if n == 0 { frame } else { 0 });
+        }
+        let ret = if level > 0 { ret - frame } else { ret };
         Ok(vec![match base {
             "returnaddress" if self.cx.abi == Abi::Aapcs64 => {
-                let address = self.load(Type::Ptr, args, ret);
+                let address = self.load(Type::Ptr, at, ret);
                 let plain = ryvex_codegen::asm::return_address(address);
                 self.push(Inst::Asm(Box::new(plain)), Some(Type::Ptr))
             }
-            "returnaddress" => self.load(Type::Ptr, args, ret),
+            "returnaddress" => self.load(Type::Ptr, at, ret),
+            "frameaddress" if level > 0 => at,
             "frameaddress" => self.ptr_add_k(args, frame),
             _ if matches!(self.cx.abi, Abi::SysV | Abi::Win64 | Abi::I386 | Abi::Aapcs64 | Abi::Apple64) => {
                 self.ptr_add_k(args, ret)
@@ -292,11 +304,14 @@ impl Fx<'_, '_> {
             }
             "aarch64" if self.cx.target.arch == Arch::Aarch64 => return self.arm_intrinsic(name, ret, args),
             "returnaddress" | "frameaddress" | "addressofreturnaddress" => {
-                let level = args.first().map(|a| self.const_arg(a));
-                if !matches!(level, None | Some(Some(0))) {
-                    return err(format!("@{name} of a caller (a level above 0) is not supported"));
-                }
-                return self.frame(name, base);
+                let level = match args.first() {
+                    Some(a) => self.const_arg(a).filter(|n| *n <= 0xffff),
+                    None => Some(0),
+                };
+                let Some(level) = level else {
+                    return err(format!("the level of @{name} is a constant, 65535 at most"));
+                };
+                return self.frame(name, base, level as u64);
             }
             // The number a `landingpad` gives for a type it catches.
             "eh" if two == "eh.typeid" => {

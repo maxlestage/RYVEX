@@ -855,8 +855,9 @@ thread_local! {
     static NO_SSE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// While it lives, the convention of x86-64 has no register of SSE for the
-/// arguments: no function of the unit may use one (`-mno-sse`).
+/// While it lives, the conventions of x86-64 and AArch64 have no vector
+/// register for the arguments: no function of the unit may use one
+/// (`-mno-sse`, `-mgeneral-regs-only`).
 pub struct NoSse(bool);
 
 pub fn no_sse(on: bool) -> NoSse {
@@ -874,6 +875,7 @@ impl Drop for NoSse {
 fn arg_regs(conv: Conv) -> (usize, usize) {
     match conv {
         Conv::SysV if NO_SSE.get() => (6, 0),
+        Conv::Aapcs64 if NO_SSE.get() => (8, 0),
         Conv::SysV => (6, 8),
         Conv::Win64 => (4, 4),
         Conv::Elfv2 | Conv::Elfv1 => (8, 13),

@@ -54,6 +54,39 @@ static void show(const char *what, const struct named *p) {
     put_char('\n');
 }
 
+/* An object is not at the null pointer: these are constants too. */
+static int seven = 7;
+static int plus_seven(int n) { return n + seven; }
+static int *const chosen = &seven == (int *)0 ? (int *)0 : &seven;
+static const int there = (&seven != 0) + 2 * (plus_seven == (int (*)(int))0) + 4 * !(0 != &seven);
+
+/* What GCC and clang know there and C does not call constant: the value of a
+   const object, that of a compound literal, the length of a string. And a
+   choice of constants is one, whose 0 makes a null pointer. */
+static const unsigned three = 1 + 2;
+static const struct {
+    int a;
+    short b;
+} sizes = {4, 5};
+static int eleven = 11;
+static const struct {
+    int id, length;
+    int *of;
+} known[] = {{three, __builtin_strlen("four"), (int *){&eleven}}, {.id = sizes.b * 2, .length = !three, .of = (void *){&eleven}}};
+/* A const structure or an element of an array of them, whole. */
+static const struct box {
+    const char *name;
+    int size;
+} small = {"small", 3}, boxes[2] = {{"first", 1}, {"second", 2}};
+static const struct shelf {
+    int k;
+    struct box one, two[2], last;
+} shelf = {1, small, {small, {"third", 9}}, .last = boxes[1]};
+static struct box taken = shelf.two[1];
+#define IS_CONSTANT(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+#define LARGER(a, b) ((a) > (b) ? (a) : (b))
+static int length_of(const char *s) { return s[0] ? 1 + length_of(s + 1) : 0; }
+
 int main(void) {
     struct pair from = {6, {7, 8}};
     struct named here[] = {{{"abcde"}, 1}, [0] = {.name[0] = 'x'}};
@@ -79,6 +112,24 @@ int main(void) {
     put_char('\n');
     struct bits on_stack[2] = {{1, 7}, {-3, -7}};
     put_long(packed[0].a * 10000 + packed_last.b + packed[1].b * 1000 + packed[2].b * 100 + on_stack[0].b * 10 + on_stack[1].a);
+    put_char(' ');
+    put_long(plus_seven(*chosen) * 10 + there);
+    put_char('\n');
+    for (int i = 0; i < 2; i++) {
+        put_long(known[i].id * 1000 + known[i].length * 100 + *known[i].of);
+        put_char(' ');
+    }
+    union {
+        char bytes[__builtin_choose_expr(IS_CONSTANT(LARGER(sizeof(struct pair), 4)), 5, length_of("a"))];
+    } sized;
+    put_long(sizeof sized);
+    put_char('\n');
+    static const struct box *const all[] = {&shelf.one, shelf.two, shelf.two + 1, &shelf.last, &taken};
+    for (int i = 0; i < 5; i++) {
+        put_str(all[i]->name);
+        put_long(all[i]->size + shelf.k);
+        put_char(' ');
+    }
     put_char('\n');
     flush();
     return 0;

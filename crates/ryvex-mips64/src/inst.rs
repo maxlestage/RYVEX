@@ -479,6 +479,9 @@ pub enum Inst {
         a: Reg,
         b: Reg,
         min: Option<i64>,
+        /// Whether the code stops where the divisor is 0
+        /// ([`ryvex_codegen::cpu::checks_divisions`]).
+        check: bool,
     },
     FAlu {
         op: FOp,
@@ -1614,10 +1617,12 @@ impl Asm {
                 self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(BREAK),
-            Inst::Div { op, word, dst, a, b, min } => {
+            Inst::Div { op, word, dst, a, b, min, check } => {
                 let (a, b) = (r(a), r(b));
                 // Division by zero.
-                self.word(enc_r(TEQ, b, ZERO, 0, 0) | (TRAP_DIVZERO << 6));
+                if *check {
+                    self.word(enc_r(TEQ, b, ZERO, 0, 0) | (TRAP_DIVZERO << 6));
+                }
                 // The overflow of `min / -1`: `a ^ min` and `!b` both zero.
                 if let Some(min) = min {
                     self.li(AT, *min);

@@ -12,6 +12,7 @@
 //! The bits a value may have set are tracked through constants, comparisons,
 //! extensions and shifts, so that a mask that keeps them all (`and x, 1` of a
 //! value that is 0 or 1) goes away, and a mask that keeps none of them is 0.
+//! So are those it surely has set: a mask of `x | c` may be a constant.
 //! The sign bit of a negated comparison, `lshr (zext (neg c)), w - 1`, is the
 //! comparison itself: front-ends make that from vector masks.
 //!
@@ -32,8 +33,9 @@
 //! signed conditions with `nsw`, the unsigned ones with `nuw`; the last two
 //! of sums read by the comparison alone).
 
+use crate::alias::{Analysis, Root};
 use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remove_marked};
-use ryvex_ir::analysis::{Cfg, possible_bits};
+use ryvex_ir::analysis::{Cfg, certain_bits, possible_bits};
 use ryvex_ir::interp::cast;
 use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value, Wrap};
 use std::cmp::Ordering;
@@ -260,7 +262,9 @@ fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
         return true;
     }
     // Always taken: `simplify_cfg` makes a jump of the branch on a constant.
-    if let Some(k) = never_zero(f, c, 4).filter(|&k| k != c) {
+    if !matches!(f.inst(c), Inst::Iconst(_)) && never_zero(f, c, 4) {
+        let k = f.add_inst(Inst::Iconst(1), Some(Type::I8));
+        f.block_mut(b).insts.push(k);
         f.block_mut(b).term = Term::Br(k, t, e);
         return true;
     }
@@ -337,7 +341,7 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
             if let Some(x) = int_const(f, c) {
                 return Some(Simple::Value(if x != 0 { a } else { b }));
             }
-            if never_zero(f, c, 4).is_some() {
+            if never_zero(f, c, 4) {
                 return Some(Simple::Value(a));
             }
             if let Some(n) = zeros_or_width(f, c, a, b) {
@@ -708,18 +712,22 @@ fn rebuilt(f: &Function, v: Value) -> Option<Value> {
     }
 }
 
-/// For an integer known not to be 0, since one of its bits is set (`x | 1`,
-/// extended or not): the constant with that bit. `depth`: how many
-/// instructions to look through.
-fn never_zero(f: &Function, v: Value, depth: u32) -> Option<Value> {
+/// Whether an integer is known not to be 0: one of its bits is set (`x | 1`,
+/// extended or not), or it is one of several such integers. `depth`: how
+/// many instructions to look through.
+fn never_zero(f: &Function, v: Value, depth: u32) -> bool {
     if depth == 0 || !f.ty(v).is_some_and(|t| t.is_int() && t != Type::Ptr) {
-        return None;
+        return false;
     }
     match *f.inst(v) {
-        Inst::Iconst(_) => int_const(f, v).filter(|&k| k != 0).map(|_| v),
-        Inst::Bin(BinOp::Or, a, b, _) => never_zero(f, b, depth - 1).or_else(|| never_zero(f, a, depth - 1)),
+        Inst::Iconst(_) => int_const(f, v) != Some(0),
+        Inst::Bin(BinOp::Or, a, b, _) => never_zero(f, b, depth - 1) || never_zero(f, a, depth - 1),
         Inst::Cast(CastOp::Zext | CastOp::Sext, x) => never_zero(f, x, depth - 1),
-        _ => None,
+        Inst::Select(_, a, b) => never_zero(f, a, depth - 1) && never_zero(f, b, depth - 1),
+        Inst::Phi(ref incoming) => {
+            incoming.len() <= 8 && incoming.iter().all(|&(_, x)| int_const(f, x).is_some_and(|k| k != 0))
+        }
+        _ => false,
     }
 }
 
@@ -762,7 +770,7 @@ fn icmp_bits(f: &Function, c: ICond, a: Value, k: u64) -> Option<bool> {
         return Some(c == ICond::Ne);
     }
     let ty = f.ty(a).filter(|&t| t.is_int() && t != Type::Ptr)?;
-    if k == 0 && matches!(c, ICond::Eq | ICond::Ne) && never_zero(f, a, 4).is_some() {
+    if k == 0 && matches!(c, ICond::Eq | ICond::Ne) && never_zero(f, a, 4) {
         return Some(c == ICond::Ne);
     }
     let bits = possible_bits(f, a, 6);
@@ -1014,6 +1022,18 @@ fn simplify_int_bin(
             (And, m) if m == mask => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Value(a)),
             (And, m) if possible_bits(f, a, 6) & m == 0 => return Some(Simple::Const(0)),
+            // A mask of a union: those of its bits that are known, or one
+            // side alone where the other has none of the mask.
+            (And, m) if let Inst::Bin(Or, x, y, _) = *f.inst(a) => {
+                let (may, sure) = (possible_bits(f, a, 6), certain_bits(f, a, 6));
+                if may & m & !sure == 0 {
+                    return Some(Simple::Const(sure & m));
+                }
+                let without = |v: Value| possible_bits(f, v, 6) & m == 0;
+                if let Some(x) = [(x, y), (y, x)].into_iter().find_map(|(x, y)| without(y).then_some(x)) {
+                    return Some(Simple::Inst(Inst::Bin(And, x, b, Wrap::NONE)));
+                }
+            }
             // Every bit the value may have is set already (`(a < b) | 1`).
             (Or, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Const(m)),
             // Only when it lets the constants meet: (x +- c1) - c2. `x - c`
@@ -1178,6 +1198,27 @@ fn icmp_offsets(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Const
     None
 }
 
+/// A comparison of two places of one object, a symbol or a slot, known by
+/// their distances: `&x + 8 < &x + 16`. An object does not go past the end
+/// of the memory, and neither does what is this near its start.
+fn icmp_places(f: &Function, c: ICond, a: Value, b: Value) -> Option<bool> {
+    const NEAR: i64 = 4096;
+    let ((x, i), (y, j)) = (Analysis::root(f, a), Analysis::root(f, b));
+    let object = match &x {
+        Root::Symbol(_) => true,
+        Root::Value(v) => matches!(f.inst(*v), Inst::Slot { .. }),
+    };
+    if !object || x != y || !(0..NEAR).contains(&i) || !(0..NEAR).contains(&j) {
+        return None;
+    }
+    match c {
+        ICond::Eq | ICond::Ne | ICond::Ult | ICond::Ule | ICond::Ugt | ICond::Uge => {
+            Some(c.eval(Type::I64, i as u64, j as u64))
+        }
+        _ => None,
+    }
+}
+
 fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut ConstPool, uses: &[u32]) -> Option<Simple> {
     if a == b {
         let r = matches!(c, ICond::Eq | ICond::Sle | ICond::Sge | ICond::Ule | ICond::Uge);
@@ -1187,6 +1228,11 @@ fn simplify_icmp(f: &mut Function, c: ICond, a: Value, b: Value, pool: &mut Cons
     let cb = int_const(f, b);
     if ca.is_some() && cb.is_none() {
         return Some(Simple::Inst(Inst::Icmp(c.swap(), b, a)));
+    }
+    if cb.is_none()
+        && let Some(holds) = icmp_places(f, c, a, b)
+    {
+        return Some(Simple::Const(holds as u64));
     }
     let ty = f.ty(a)?;
     // Without a sign, more than 0 is not 0.

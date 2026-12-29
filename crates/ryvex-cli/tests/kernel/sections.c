@@ -57,6 +57,31 @@ __attribute__((noinline)) void names(void) {
                    ".pushsection texts,\"a\"\n.balign 4\n.long 7b - .\n.popsection");
 }
 
+/* A subsection: code that is not where the statement is, but after the
+   functions of the section, and that comes back. */
+#if defined(__x86_64__) || defined(__i386__)
+#define GO "jmp "
+#define ADD_TO(n) "addl $" #n ", %0\n"
+#elif defined(__aarch64__)
+#define GO "b "
+#define ADD_TO(n) "add %w0, %w0, #" #n "\n"
+#else
+#define GO "j "
+#define ADD_TO(n) "addi %0, %0, " #n "\n"
+#endif
+__attribute__((noinline)) int apart(int x) {
+  __asm__ volatile(GO "1f\n2:\n.subsection 2\n" ADD_TO(1000) GO "2b\n.subsection 1\n1: " ADD_TO(100) ".previous\n.subsection 0"
+                   : "+r"(x));
+  return x + 1;
+}
+__attribute__((noinline)) int apart_too(int x) {
+  __asm__ volatile goto("701:\n.pushsection words,\"aMS\",%%progbits,1\n.popsection\n.subsection 1\n702: " GO "%l[there]\n.previous\n"
+                        ".pushsection texts,\"a\"\n.popsection" : : : : there);
+  return x;
+there:
+  return -x;
+}
+
 /* A label that the rest of the program sees. */
 __attribute__((noinline)) int marked(int x) {
   __asm__ volatile("middle_of_marked:\n.globl end_of_marked\nend_of_marked:" : "+r"(x));
@@ -93,6 +118,8 @@ int main(void) {
   CHECK(place(&__start_faults->to) - place(&__start_faults->where) >= 2);
   CHECK(place(&__start_faults->where) >= (const char *)loads);
 
+  CHECK(apart(5) == 1106);
+  CHECK(apart_too(8) == 8);
   CHECK(warns(9) == 18);
   CHECK(__stop_bugs - __start_bugs >= 1);
   int lines = 0;

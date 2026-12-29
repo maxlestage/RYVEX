@@ -211,7 +211,9 @@
 //! (`__builtin_printf`, `__builtin_malloc`...), whatever the program
 //! declares; `__label__` declares the labels of a block.
 //! `__builtin_return_address` and `__builtin_frame_address` give those of
-//! the function itself (level 0), but on SPARC64 and Windows on ARM64.
+//! the function itself (level 0), but on SPARC64 and Windows on ARM64, and on
+//! x86 and AArch64 those of its callers, through the chain of the frames
+//! (`-fno-omit-frame-pointer`).
 //! `__builtin_setjmp` and `__builtin_longjmp` are compiled on x86-64 and
 //! AArch64, with the buffer of clang ([`ryvex_ir::SETJMP`]), and refused
 //! elsewhere.
@@ -663,6 +665,8 @@ pub struct Dialect {
     pub conversions: conversions::Conversions,
     /// [`Options::gnu89_inline`], or C89.
     pub gnu_inline: bool,
+    /// Not [`Options::builtins`]: `strlen` is a function as any other.
+    pub no_builtins: bool,
     /// Whether `asm` is an identifier as any other: in the editions of ISO.
     pub no_asm: bool,
     /// The same for `typeof`: in those before C23.
@@ -719,6 +723,7 @@ impl Options {
             implicit_int: c89 || self.implicit_int && !c23,
             conversions: self.conversions.conversions(c89),
             gnu_inline: c89 || self.gnu89_inline,
+            no_builtins: !self.builtins,
             no_asm: self.iso,
             no_typeof: self.iso && !c23,
             no_inline: self.iso && c89,
@@ -1089,6 +1094,7 @@ impl Preprocessed {
             (d.implicit_functions, b"implicit functions\0"),
             (d.implicit_int, b"implicit int\0"),
             (d.gnu_inline, b"-fgnu89-inline\0"),
+            (d.no_builtins, b"-fno-builtin\0"),
             (d.no_asm, b"no asm\0"),
             (d.no_typeof, b"no typeof\0"),
             (d.no_inline, b"no inline\0"),

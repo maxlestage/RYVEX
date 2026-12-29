@@ -250,7 +250,7 @@ impl Arch {
     /// not use their registers ([`cpu::Features::NO_SSE`]).
     pub fn vectors(self) -> Vectors {
         match self {
-            Arch::X86_64 if cpu::current().has(cpu::Features::NO_SSE) => Vectors::None,
+            Arch::X86_64 | Arch::Aarch64 if cpu::current().has(cpu::Features::NO_SSE) => Vectors::None,
             Arch::X86_64 => Vectors::Sse2,
             Arch::Aarch64 => Vectors::Neon,
             _ => Vectors::None,

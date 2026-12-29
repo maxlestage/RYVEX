@@ -507,6 +507,9 @@ pub enum Inst {
         a: Reg,
         b: Reg,
         min: Option<i64>,
+        /// Whether the code stops where the divisor is 0
+        /// ([`ryvex_codegen::cpu::checks_divisions`]).
+        check: bool,
     },
     FAlu {
         op: FOp,
@@ -1449,12 +1452,14 @@ impl Asm {
             }
             Inst::Ret { to, .. } => self.epilogue(frame, to.as_ref()),
             Inst::Trap => self.trap(),
-            Inst::Div { op, word, dst, a, b, min } => {
+            Inst::Div { op, word, dst, a, b, min, check } => {
                 let (a, b) = (r(a), r(b));
                 // Division by zero.
-                let not_zero = self.branch_fwd(Cond::Ne, b, ZERO);
-                self.trap();
-                self.here(not_zero);
+                if *check {
+                    let not_zero = self.branch_fwd(Cond::Ne, b, ZERO);
+                    self.trap();
+                    self.here(not_zero);
+                }
                 // The overflow of `min / -1`.
                 if let Some(min) = min {
                     self.addi(AT, b, 1);

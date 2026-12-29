@@ -361,6 +361,10 @@ impl Features {
                 f = Features::march_aarch64(name, os)?;
             } else if let Some(name) = part.strip_prefix("cpu=") {
                 f = Features::mcpu_aarch64(name, os)?;
+            } else if part == "general-regs-only" {
+                f = f.without_sse();
+            } else if part == "strict-align" {
+                f = f.aligned();
             } else if part.starts_with("tune=") || part.starts_with("branch-protection=") {
                 // RYVEX writes no landing pads and signs no address.
             } else {

@@ -402,6 +402,36 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
     r & all
 }
 
+/// The bits of `v` that are known to be 1, as [`possible_bits`] gives those
+/// that may be.
+pub fn certain_bits(f: &Function, v: Value, depth: u32) -> u64 {
+    let Some(ty) = f.ty(v).filter(|t| t.is_int()) else { return 0 };
+    if depth == 0 {
+        return 0;
+    }
+    let p = |x: Value| certain_bits(f, x, depth - 1);
+    let shift = |k: Value| match *f.inst(k) {
+        Inst::Iconst(k) if k < ty.bits() as u64 => Some(k),
+        _ => None,
+    };
+    let r = match *f.inst(v) {
+        Inst::Iconst(c) => c,
+        Inst::Cast(CastOp::Zext | CastOp::Trunc, x) => p(x),
+        Inst::Bin(BinOp::And, a, b, _) => p(a) & p(b),
+        Inst::Bin(BinOp::Or, a, b, _) => p(a) | p(b),
+        Inst::Bin(BinOp::LShr, a, k, _) => shift(k).map_or(0, |k| p(a) >> k),
+        Inst::Bin(BinOp::Shl, a, k, _) => shift(k).map_or(0, |k| p(a) << k),
+        Inst::Select(_, a, b) => p(a) & p(b),
+        Inst::Phi(ref incoming) if incoming.len() <= 8 => {
+            let near = (depth - 1).min(2);
+            let others = incoming.iter().filter(|e| e.1 != v);
+            others.map(|e| certain_bits(f, e.1, near)).reduce(|a, b| a & b).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    r & ty.mask()
+}
+
 /// Where each placed instruction is: its block and its index in it.
 pub fn positions(f: &Function) -> Vec<Option<(Block, usize)>> {
     let mut pos = vec![None; f.insts.len()];

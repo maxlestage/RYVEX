@@ -98,6 +98,9 @@
 //!   them ([`ryvex_ir::siblings`]): `linux/deep_calls.c` goes millions of
 //!   calls deep.
 //!
+//! - the divisions by 0 of AArch64 and RISC-V go on, as in clang's code,
+//!   where the options of the target say so: `linux/divisions.c`.
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
@@ -170,6 +173,9 @@ const AARCH64: Machine = Machine {
     cpu: None,
     arm: DEFAULT_ARM,
 };
+/// For the code of a system: the general registers alone, and accesses that
+/// are aligned.
+const AARCH64_SYSTEM: Machine = Machine { flags: &["-fno-pic", "-mgeneral-regs-only", "-mstrict-align"], ..AARCH64 };
 const X86_64: Machine = Machine {
     abi: Abi::Standard,
     arch: Arch::X86_64,
@@ -433,6 +439,8 @@ impl Machine {
             "ppc64-elfv1"
         } else if self.avx2() {
             "x86_64-avx2"
+        } else if self.system_code() {
+            "aarch64-system"
         } else {
             self.arch.name()
         }
@@ -441,6 +449,11 @@ impl Machine {
     /// Whether the programs are for a processor with AVX2 (x86-64-v3).
     fn avx2(self) -> bool {
         self.flags.contains(&"-mavx2")
+    }
+
+    /// Whether the programs are those of [`AARCH64_SYSTEM`].
+    fn system_code(self) -> bool {
+        self.flags.contains(&"-mstrict-align")
     }
 
     fn options(self, level: Level, defines: &[&str]) -> Options {
@@ -508,7 +521,11 @@ impl Machine {
         use ryvex_codegen::cpu::{self, Features};
         // The macros of the processor too (`__AVX__`, `__AVX2__`), as
         // clang predefines them with -mavx2.
-        let features = if self.avx2() { Features::X86_64_V3 } else { cpu::current() };
+        let features = match self {
+            _ if self.avx2() => Features::X86_64_V3,
+            _ if self.system_code() => Features::NO_SSE.aligned(),
+            _ => cpu::current(),
+        };
         cpu::with(features, || {
             ryvex_codegen::arm::with(self.profile(), || {
                 let c = ryvex_c::compile_unit(path, &self.options(level, defines))
@@ -1051,6 +1068,15 @@ fn many_variable_arguments(m: Machine) {
         "{}: {checks} checks of many variable arguments, each in both directions at -O0 and -O2, against {clang}",
         m.name()
     );
+}
+
+/// The two sides of `abi/general.c`, without the registers of floats and
+/// vectors, whose accesses are aligned.
+#[test]
+fn ryvex_c_and_clang_call_each_other_in_the_code_of_a_system_on_aarch64() {
+    let Some(clang) = AARCH64_SYSTEM.tools() else { return };
+    let checks = both_ways(AARCH64_SYSTEM, clang, "general.c", 36);
+    eprintln!("aarch64: {checks} checks of the code of a system, against {clang}");
 }
 
 /// `_Float16`, on the targets where clang and RYVEX have it, and `__fp16` on
@@ -2516,6 +2542,28 @@ fn last_calls_take_no_stack() {
         for model in [Model::Static, Model::Pie, Model::Pic] {
             let object = pic::with(Position::new(model, []), || m.by_ryvex(&source, Level::O2, &[]));
             assert_eq!(run(&format!("deep-{model:?}"), &object), want, "{} {model:?}", m.name());
+        }
+    }
+}
+
+/// The divisions by 0 of the processors that go on (`linux/divisions.c`),
+/// as clang leaves them; the code stops there where it tests them.
+#[test]
+fn divisions_by_zero_go_on() {
+    use ryvex_codegen::cpu::{self, Features};
+    for m in [AARCH64, RISCV64, RISCV32] {
+        let Some(clang) = m.tools() else { continue };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/divisions.c");
+        let run = |name: &str, object: &[u8]| m.run(name, &[&m.system(), object]);
+        let want = run("divisions-cc", &m.by_clang(clang, &source, &[]));
+        assert_eq!((want.0.lines().count(), want.1), (7, Some(0)), "{}", m.name());
+        for level in [Level::O0, Level::O2] {
+            let free = Features::BASELINE.with_free_divisions();
+            let object = cpu::with(free, || m.by_ryvex(&source, level, &[]));
+            assert_eq!(run("divisions", &object), want, "{} {level:?}", m.name());
+            let (out, status) = run("divisions-tested", &m.by_ryvex(&source, level, &[]));
+            assert_eq!(out.lines().count(), 1, "{} {level:?}", m.name());
+            assert_ne!(status, Some(0), "{} {level:?}", m.name());
         }
     }
 }

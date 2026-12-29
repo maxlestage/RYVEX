@@ -597,7 +597,11 @@ impl Object {
                 (&o.name, o.kind, o.flags, o.entry) == (&s.name, s.kind, s.flags, s.entry) && alone(o) && alone(s)
             };
             let own = &homes[usize::from(inside.is_some())..];
-            let place = self.sections.iter().position(same).filter(|i| !own.iter().any(|h| h.0 == *i));
+            let place = match inside {
+                // The subsections of the code: after all of the section.
+                Some((home, ..)) if s.name == crate::file::AFTER => Some(home),
+                _ => self.sections.iter().position(same).filter(|i| !own.iter().any(|h| h.0 == *i)),
+            };
             homes.push(match place {
                 // Zeros between two entries of `.eh_frame` would end it: they
                 // follow each other, on 4 bytes.
@@ -623,8 +627,10 @@ impl Object {
                     s.value += from;
                 }
             }
-            // The labels of a statement are for it alone.
-            let own = inside.is_some() && s.name.starts_with(".L") && matches!(s.place, Place::Section(_));
+            // The labels of a statement are for it alone, as is a label of
+            // each of two parts.
+            let placed = |s: &Symbol| s.name.starts_with(".L") && matches!(s.place, Place::Section(_));
+            let own = placed(&s) && (inside.is_some() || known.get(&s.name).is_some_and(|&i| placed(&self.symbols[i])));
             let special = s.name.is_empty() || s.kind == KIND_FILE || s.name.starts_with('$') || s.name == PLACE;
             let special = special || own;
             let same = known.get(&s.name).copied().filter(|_| !special);
