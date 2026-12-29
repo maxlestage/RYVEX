@@ -155,9 +155,20 @@ fn tail() -> [u32; 5] {
 /// mr r31, r1`, the frame by `stdu` or `stdux`, r2 below r31 when the
 /// function calls others, then a store of each register it saves below
 /// r31), the body, and the epilogues (a load of each register saved, of r2,
-/// then [`tail`]).
+/// then [`tail`]). One that needs no frame has none, and no rule but those
+/// of its entry.
 fn expected(order: ByteOrder, code: &[u8]) -> Vec<String> {
     let words: Vec<u32> = code.chunks(4).map(|c| order.read(c) as u32).collect();
+    if !words.contains(&MFLR_R0) {
+        // Neither the link register, the stack pointer nor r31 is written.
+        let moved = |w: &u32| {
+            *w == MTLR_R0 || *w == STDUX || w & 3 == 1 && w >> 26 == 18 || {
+                matches!(d_form(*w), (STDU | ADDI, SP, ..) | (STD | STFD | LD | LFD, _, SP | FP, _))
+            }
+        };
+        assert!(!words.iter().any(moved), "{words:x?}");
+        return vec![row(SP, &BTreeMap::new()); words.len()];
+    }
     assert_eq!(words[..4], [MFLR_R0, enc(STD, R0, SP, 16), enc(STD, FP, SP, -8), mr(FP, SP)]);
     let mut out = vec![];
     let mut saved = BTreeMap::new();

@@ -221,6 +221,12 @@ pub trait MachInst: Clone + Debug {
     fn remat(&self) -> Option<Self> {
         None
     }
+    /// Whether the instruction does nothing but write its register, and goes
+    /// when nothing reads it: what [`MachInst::remat`] makes again, and the
+    /// constants it may not, which change the flags.
+    fn only_writes(&self) -> bool {
+        self.remat().is_some()
+    }
     /// Whether the instruction [`MachInst::remat`] gives is one machine
     /// instruction, no more than a copy: a copy of its value is then that
     /// instruction itself, writing the destination of the copy (`mov ecx,
@@ -574,8 +580,7 @@ fn constants<I: MachInst>(code: &mut VCode<I>) -> Vec<Option<I>> {
         }
     }
     for b in code.blocks.iter_mut() {
-        let dead =
-            |inst: &I| inst.remat().is_some() && only_def(inst).is_some_and(|v| remat[v].is_some() && reads[v] == 0);
+        let dead = |inst: &I| inst.only_writes() && only_def(inst).is_some_and(|v| defs[v] == 1 && reads[v] == 0);
         if !b.insts.iter().any(dead) {
             continue;
         }

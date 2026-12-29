@@ -380,7 +380,9 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     // and the macros of clang for them.
     let _cpu = ryvex_codegen::cpu::scoped(match target.arch {
         // Every call of C gives its integers of 32 bits extended there.
-        Arch::Riscv64 => line.cpu.with(ryvex_codegen::cpu::Features::EXTENDED_WORDS),
+        Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el => {
+            line.cpu.with(ryvex_codegen::cpu::Features::EXTENDED_WORDS)
+        }
         _ => line.cpu,
     });
     // The version of 32-bit ARM, its unit of floats and their convention

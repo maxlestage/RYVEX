@@ -246,6 +246,19 @@ pub enum Inst {
         src: Reg,
         bits: u32,
     },
+    /// The `bits` of `src` from its bit `low` on, the others cleared.
+    Field {
+        dst: Reg,
+        src: Reg,
+        low: u32,
+        bits: u32,
+    },
+    /// `src` with its `bits` low bits cleared.
+    Clear {
+        dst: Reg,
+        src: Reg,
+        bits: u32,
+    },
     /// The low `bits` (8, 16 or 32) of `src`, sign-extended to 64 bits.
     Sext {
         dst: Reg,
@@ -610,6 +623,8 @@ impl MachInst for Inst {
             | Inst::Neg { dst, src }
             | Inst::Mov { dst, src }
             | Inst::Zext { dst, src, .. }
+            | Inst::Field { dst, src, .. }
+            | Inst::Clear { dst, src, .. }
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
@@ -705,6 +720,11 @@ impl MachInst for Inst {
             }
             _ => None,
         }
+    }
+
+    /// `oilf` sets the condition code.
+    fn only_writes(&self) -> bool {
+        matches!(self, Inst::LoadImm { .. })
     }
 
     /// `lghi`, `lgfi`, `llilf` or `llihf` alone.
@@ -1158,6 +1178,12 @@ impl Asm {
         }
     }
 
+    /// The bits `first` to `last` of `rs` turned left by `by`, the highest
+    /// being 0, the others cleared, into `rd`.
+    fn risbg(&mut self, rd: u8, rs: u8, first: u32, last: u32, by: u32) {
+        self.bytes(&[0xec, rd << 4 | rs, first as u8, last as u8 | 0x80, by as u8, 0x55])
+    }
+
     /// The low `bits` of `rs`, sign-extended, into `rd`.
     fn sext(&mut self, rd: u8, rs: u8, bits: u32) {
         match bits {
@@ -1394,6 +1420,9 @@ impl Asm {
             Inst::Neg { dst, src } => self.rre(LCGR, r(dst), r(src)),
             Inst::Mov { dst, src } => self.mv(r(dst), r(src)),
             Inst::Zext { dst, src, bits } => self.zext(r(dst), r(src), *bits),
+            // `risbg`: the bits counted from the highest, after a rotation.
+            Inst::Field { dst, src, low, bits } => self.risbg(r(dst), r(src), 64 - bits, 63, (64 - low) % 64),
+            Inst::Clear { dst, src, bits } => self.risbg(r(dst), r(src), 0, 63 - bits, 0),
             Inst::Sext { dst, src, bits } => self.sext(r(dst), r(src), *bits),
             Inst::ZeroIfZero { dst, cond } => {
                 self.compare_imm(false, r(cond), 0);

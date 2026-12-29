@@ -295,6 +295,19 @@ pub enum Inst {
         src: Reg,
         bits: u32,
     },
+    /// The `bits` of `src` from its bit `low` on, the others cleared.
+    Field {
+        dst: Reg,
+        src: Reg,
+        low: u32,
+        bits: u32,
+    },
+    /// `src` with its `bits` low bits cleared.
+    Clear {
+        dst: Reg,
+        src: Reg,
+        bits: u32,
+    },
     /// The low `bits` of `src`, sign-extended to 64 bits: 32 bits of any
     /// register, 8 or 16 of one whose bits above them are clear.
     Sext {
@@ -615,6 +628,8 @@ impl MachInst for Inst {
             Inst::AluImm { dst, src, .. }
             | Inst::Mov { dst, src }
             | Inst::Zext { dst, src, .. }
+            | Inst::Field { dst, src, .. }
+            | Inst::Clear { dst, src, .. }
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src, .. }
             | Inst::FNeg { dst, src, .. }
@@ -891,6 +906,7 @@ const SD: u32 = 0x3f;
 /// `mul rd, rs, rt`, of `SPECIAL2`.
 const MUL: u32 = 0x7000_0002;
 /// `dext rt, rs, 0, 32`, without its registers.
+const SPECIAL3: u32 = 0x7c00_0000;
 const DEXT_32: u32 = 0x7c00_f803;
 /// `seb rd, rt` and `seh rd, rt`, without their registers.
 const CLZ: u32 = 0x7000_0020;
@@ -1516,6 +1532,20 @@ impl Asm {
             Inst::AluImm { op, dst, src, imm } => self.alu_imm(*op, r(dst), r(src), *imm),
             Inst::Mov { dst, src } => self.mv(r(dst), r(src)),
             Inst::Zext { dst, src, bits } => self.zext(r(dst), r(src), *bits),
+            // `dext`, `dextm` or `dextu`; `dins` or `dinsm` of zeros.
+            Inst::Field { dst, src, low, bits } => {
+                let (op, size, low) = match (*low, *bits) {
+                    (low, bits) if low >= 32 => (2, bits, low - 32),
+                    (low, bits) if bits > 32 => (1, bits - 32, low),
+                    (low, bits) => (3, bits, low),
+                };
+                self.word(SPECIAL3 | (n(r(src)) << 21) | (n(r(dst)) << 16) | ((size - 1) << 11) | (low << 6) | op)
+            }
+            Inst::Clear { dst, src, bits } => {
+                self.mv(r(dst), r(src));
+                let (op, last) = if *bits > 32 { (5, bits - 33) } else { (7, bits - 1) };
+                self.word(SPECIAL3 | (n(r(dst)) << 16) | (last << 11) | op)
+            }
             Inst::Sext { dst, src, bits } => self.sext(r(dst), r(src), *bits),
             Inst::ZeroIfZero { dst, cond } => self.word(enc_r(MOVZ, ZERO, r(cond), r(dst), 0)),
             Inst::LoadImm { dst, imm } => self.li(r(dst), *imm as i64),

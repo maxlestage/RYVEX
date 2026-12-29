@@ -26,11 +26,13 @@
 
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
+use ryvex_codegen::fields::{self, Field};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use std::collections::HashMap;
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -72,6 +74,8 @@ struct Lower<'a> {
     refused: Option<String>,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The masks that make the shift before them too.
+    fields: HashMap<Value, Field>,
     /// The tables of jumps so far.
     tables: usize,
 }
@@ -172,6 +176,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         outgoing: 0,
         refused: None,
         fused: vec![false; f.insts.len()],
+        fields: HashMap::new(),
         tables: 0,
     };
     // The registers cleared before a return would be those of the arguments.
@@ -196,6 +201,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         }
         let last = if clears { None } else { ryvex_ir::siblings::jump(f, b) };
         l.left = false;
+        l.fields.extend(fields::shifted(f, &data.insts, &p.uses, &mut l.fused, |_| true));
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -717,7 +723,33 @@ impl Lower<'_> {
         }
     }
 
+    /// A mask of the bits in a row of a value, or of its low bits, in one
+    /// instruction and without its constant; whether `v` is one.
+    fn mask(&mut self, v: Value) -> bool {
+        let f = &self.p.func;
+        let (value, low, bits) = match self.fields.get(&v) {
+            Some(x) => (x.value, x.low, x.bits),
+            _ => match fields::kept(f, v) {
+                Some((a, bits)) => (a, 0, bits),
+                _ => match fields::cleared(f, v) {
+                    Some((a, bits)) => {
+                        let (dst, src) = (self.reg(v), self.reg(a));
+                        self.e(Inst::Clear { dst, src, bits });
+                        return true;
+                    }
+                    None => return false,
+                },
+            },
+        };
+        let (dst, src) = (self.reg(v), self.reg(value));
+        self.e(Inst::Field { dst, src, low, bits });
+        true
+    }
+
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        if self.mask(v) {
+            return;
+        }
         let t = self.ty(v);
         let bits = t.bits();
         let d = self.reg(v);
@@ -889,6 +921,8 @@ impl Lower<'_> {
                     self.mov_int(d, ra)
                 }
             }
+            // Its register is sign-extended.
+            CastOp::Sext if from == Type::I32 => self.mov_int(d, ra),
             CastOp::Sext => {
                 self.sext(d, ra, from.bits());
                 if to.bits() < 32 {

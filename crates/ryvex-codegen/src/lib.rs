@@ -44,6 +44,7 @@ pub mod cut;
 pub mod darwin;
 pub mod divconst;
 pub mod elf;
+pub mod fields;
 pub mod flags;
 pub mod fma;
 pub mod frame_pointer;

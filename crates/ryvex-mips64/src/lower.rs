@@ -18,11 +18,13 @@
 
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
+use ryvex_codegen::fields::{self, Field};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use std::collections::HashMap;
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -62,6 +64,11 @@ struct Lower<'a> {
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The masks that make the shift before them too.
+    fields: HashMap<Value, Field>,
+    /// The `i32` of a caller or of a callee are extended already
+    /// ([`ryvex_codegen::cpu::extended_words`]).
+    extended: bool,
     /// The tables of jumps so far.
     tables: usize,
     /// The address the entries of the tables of jumps are counted from
@@ -141,6 +148,8 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        fields: HashMap::new(),
+        extended: ryvex_codegen::cpu::extended_words(f),
         tables: 0,
         table_base: None,
     };
@@ -162,6 +171,7 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        l.fields.extend(fields::shifted(f, &data.insts, &p.uses, &mut l.fused, |_| true));
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -326,7 +336,9 @@ impl Lower<'_> {
                 ArgLoc::Reg(r) => self.mov_any(t, d, Reg::phys(r), t.is_float(), r >= F0),
                 ArgLoc::Stack(k) => self.e(Inst::LoadFrame { w: Lower::width(t), dst: d, at: FrameRef::InArg(k) }),
             }
-            self.normalize(d, t);
+            if t != Type::I32 || !self.extended {
+                self.normalize(d, t);
+            }
         }
     }
 
@@ -388,10 +400,15 @@ impl Lower<'_> {
             Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets }),
             Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets }),
         }
+        // The integer of a structure with a float is not extended: alone, a
+        // result is one of C.
+        let extended = self.extended && results.len() == 1;
         for (v, t, r) in results {
             let d = self.reg(v);
             self.mov(t, d, r);
-            self.normalize(d, t);
+            if t != Type::I32 || !extended {
+                self.normalize(d, t);
+            }
         }
     }
 
@@ -686,7 +703,33 @@ impl Lower<'_> {
         }
     }
 
+    /// A mask of the bits in a row of a value, or of its low bits, in one
+    /// instruction and without its constant; whether `v` is one.
+    fn mask(&mut self, v: Value) -> bool {
+        let f = &self.p.func;
+        let (value, low, bits) = match self.fields.get(&v) {
+            Some(x) => (x.value, x.low, x.bits),
+            _ => match fields::kept(f, v) {
+                Some((a, bits)) if bits > 16 => (a, 0, bits),
+                _ => match fields::cleared(f, v) {
+                    Some((a, bits)) => {
+                        let (dst, src) = (self.reg(v), self.reg(a));
+                        self.e(Inst::Clear { dst, src, bits });
+                        return true;
+                    }
+                    None => return false,
+                },
+            },
+        };
+        let (dst, src) = (self.reg(v), self.reg(value));
+        self.e(Inst::Field { dst, src, low, bits });
+        true
+    }
+
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        if self.mask(v) {
+            return;
+        }
         let t = self.ty(v);
         let bits = t.bits();
         let d = self.reg(v);
@@ -868,6 +911,8 @@ impl Lower<'_> {
                     self.mov_int(d, ra)
                 }
             }
+            // Its register is sign-extended.
+            CastOp::Sext if from == Type::I32 => self.mov_int(d, ra),
             CastOp::Sext => {
                 self.sext(d, ra, from.bits());
                 if to.bits() < 32 {

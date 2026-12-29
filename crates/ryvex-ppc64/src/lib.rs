@@ -260,8 +260,9 @@ fn compile(
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
-        // The longest jumps write the link register.
-        frame.bare &= first_form < 2 && forms.iter().all(|&form| form < 2);
+        // The longest jumps write the link register, as does the second form
+        // of one without a condition.
+        frame.bare &= first_form == 0 && forms.iter().all(|&form| form == 0);
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(2));
         asm.abi = abi;
         asm.unwind = Unwind::of(&prepared.func);

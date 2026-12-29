@@ -327,6 +327,19 @@ pub enum Inst {
         src: Reg,
         bits: u32,
     },
+    /// The `bits` of `src` from its bit `low` on, the others cleared.
+    Field {
+        dst: Reg,
+        src: Reg,
+        low: u32,
+        bits: u32,
+    },
+    /// `src` with its `bits` low bits cleared.
+    Clear {
+        dst: Reg,
+        src: Reg,
+        bits: u32,
+    },
     /// The low `bits` (8, 16 or 32) of `src`, sign-extended to 64 bits.
     Sext {
         dst: Reg,
@@ -629,6 +642,8 @@ impl MachInst for Inst {
             Inst::AluImm { dst, src, .. }
             | Inst::Mov { dst, src }
             | Inst::Zext { dst, src, .. }
+            | Inst::Field { dst, src, .. }
+            | Inst::Clear { dst, src, .. }
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
@@ -853,6 +868,7 @@ const LU52I_D: u32 = 0x0300_0000;
 const PCALAU12I: u32 = 0x1a00_0000;
 const PCADDU18I: u32 = 0x1e00_0000;
 const BSTRPICK_D: u32 = 0x00c0_0000;
+const BSTRINS_D: u32 = 0x0080_0000;
 const EXT_W_H: u32 = 0x0000_5800;
 pub const CLZ_W: u32 = 0x0000_1400;
 pub const CLZ_D: u32 = 0x0000_2400;
@@ -1223,6 +1239,14 @@ impl Asm {
             Inst::AluImm { op, dst, src, imm } => self.alu_imm(*op, r(dst), r(src), *imm),
             Inst::Mov { dst, src } => self.mv(r(dst), r(src)),
             Inst::Zext { dst, src, bits } => self.zext(r(dst), r(src), *bits),
+            // `bstrpick.d`; `bstrins.d` of zeros.
+            Inst::Field { dst, src, low, bits } => {
+                self.word(enc_2r(BSTRPICK_D | ((low + bits - 1) << 16) | (low << 10), r(dst), r(src)))
+            }
+            Inst::Clear { dst, src, bits } => {
+                self.mv(r(dst), r(src));
+                self.word(enc_2r(BSTRINS_D | ((bits - 1) << 16), r(dst), ZERO));
+            }
             Inst::Sext { dst, src, bits } => self.sext(r(dst), r(src), *bits),
             Inst::LoadImm { dst, imm } => self.li(r(dst), *imm as i64),
             Inst::Load { op, dst, base, off } => {
@@ -1716,6 +1740,9 @@ mod tests {
         assert_eq!(SYSCALL, 0x002b_0000);
         assert_eq!(BREAK_DIVZERO, 0x002a_0007);
         assert_eq!(enc_3r(AluOp::Or.code(), a0, a1, ZERO), 0x0015_00a4); // move a0, a1
+        // bstrpick.d a0, a1, 20, 12; bstrins.d a0, zero, 11, 0.
+        assert_eq!(enc_2r(BSTRPICK_D | (20 << 16) | (12 << 10), a0, a1), 0x00d4_30a4);
+        assert_eq!(enc_2r(BSTRINS_D | (11 << 16), a0, ZERO), 0x008b_0004);
     }
 
     fn offset_of(w: u32) -> i32 {

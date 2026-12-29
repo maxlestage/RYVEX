@@ -561,4 +561,21 @@ b0:
             );
         }
     }
+
+    /// The `i32` of C come extended, those of the others are extended here.
+    #[test]
+    fn words_of_c_are_extended_already() {
+        use ryvex_codegen::cpu::{Features, with};
+        let alone = "fn @f(i32) -> i64 {\nb0:\n  v0:i32 = param 0\n  v1:i64 = sext v0\n  ret v1\n}";
+        let result = "fn @f() -> i64 {\nb0:\n  v0:i32 = call @g()\n  v1:i64 = sext v0\n  ret v1\n}";
+        let apart = alone.replace("i64 {", "i64 cpu \"baseline\" {");
+        let extended = |text: &str| {
+            let code = compile_function(&ryvex_ir::parse::function(text).unwrap()).unwrap().code;
+            let words = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            // sll rd, rt, 0
+            words.filter(|&w| w != 0 && w & 0xffe0_07ff == 0).count()
+        };
+        assert_eq!([alone, result, &apart].map(extended), [1, 1, 1]);
+        with(Features::EXTENDED_WORDS, || assert_eq!([alone, result, &apart].map(extended), [0, 0, 1]));
+    }
 }

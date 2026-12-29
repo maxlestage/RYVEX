@@ -16,10 +16,10 @@ impl Features {
     /// baseline.
     pub const NO_C: Features = Features(1 << 63);
 
-    /// Not an extension: a caller and a callee on RISC-V 64 give their
-    /// integers of 32 bits sign-extended to 64, as the convention of C says
-    /// ([`extended_words`]). For the code of `ryvex cc`: a module of another
-    /// language says nothing of it.
+    /// Not an extension: a caller and a callee on RISC-V 64, LoongArch64 and
+    /// MIPS64 give their integers of 32 bits sign-extended to 64, as the
+    /// convention of C says ([`extended_words`]). For the code of `ryvex cc`:
+    /// a module of another language says nothing of it.
     pub const EXTENDED_WORDS: Features = Features(1 << 62);
 
     /// Without [`Features::EXTENDED_WORDS`].

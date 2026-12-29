@@ -379,6 +379,19 @@ pub enum Inst {
         src: Reg,
         bits: u32,
     },
+    /// The `bits` of `src` from its bit `low` on, the others cleared.
+    Field {
+        dst: Reg,
+        src: Reg,
+        low: u32,
+        bits: u32,
+    },
+    /// `src` with its `bits` low bits cleared.
+    Clear {
+        dst: Reg,
+        src: Reg,
+        bits: u32,
+    },
     /// The low `bits` (8, 16 or 32) of `src`, sign-extended to 64 bits.
     Sext {
         dst: Reg,
@@ -713,6 +726,8 @@ impl MachInst for Inst {
             | Inst::Cntlz { dst, src, .. }
             | Inst::Mov { dst, src }
             | Inst::Zext { dst, src, .. }
+            | Inst::Field { dst, src, .. }
+            | Inst::Clear { dst, src, .. }
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src }
@@ -1505,6 +1520,8 @@ impl Asm {
             Inst::Not { dst, src } => self.word(enc_x(NOR, r(src), r(dst), r(src))),
             Inst::Mov { dst, src } => self.mv(r(dst), r(src)),
             Inst::Zext { dst, src, bits } => self.zext(r(dst), r(src), *bits),
+            Inst::Field { dst, src, low, bits } => self.word(rldicl(r(dst), r(src), (64 - low) % 64, 64 - bits)),
+            Inst::Clear { dst, src, bits } => self.word(rldicr(r(dst), r(src), 0, 63 - bits)),
             Inst::Sext { dst, src, bits } => self.sext(r(dst), r(src), *bits),
             Inst::LoadImm { dst, imm } => self.li(r(dst), *imm as i64),
             Inst::Load { op, dst, base, off } => self.mem(*op, r(dst), r(base), *off),
@@ -2097,6 +2114,10 @@ mod tests {
         assert_eq!(enc_d(TDEQI, 0, r5, 0), 0x0885_0000);
         assert_eq!(enc_x(TDEQ, 0, r5, R0), 0x7c85_0088);
         assert_eq!((BCTR, BCTRL, BLR, SC, TRAP), (0x4e80_0420, 0x4e80_0421, 0x4e80_0020, 0x4400_0002, 0x7fe0_0008));
+        // rldicl 3, 4, 52, 55; clrldi 3, 4, 24; rldicr 3, 4, 0, 51.
+        assert_eq!(rldicl(3, 4, 52, 55), 0x7883_a5e2);
+        assert_eq!(rldicl(3, 4, 0, 24), 0x7883_0600);
+        assert_eq!(rldicr(3, 4, 0, 51), 0x7883_04e4);
     }
 
     #[test]

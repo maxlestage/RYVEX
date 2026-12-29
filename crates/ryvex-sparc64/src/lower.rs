@@ -22,11 +22,13 @@
 
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
+use ryvex_codegen::fields::{self, Field};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use std::collections::HashMap;
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -70,6 +72,8 @@ struct Lower<'a> {
     refused: Option<String>,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The masks that make the shift before them too.
+    fields: HashMap<Value, Field>,
     /// The tables of jumps so far.
     tables: usize,
     /// The address the entries of the tables of jumps are counted from
@@ -150,6 +154,7 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         outgoing: 0,
         refused: None,
         fused: vec![false; f.insts.len()],
+        fields: HashMap::new(),
         tables: 0,
         table_base: None,
     };
@@ -175,6 +180,7 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        l.fields.extend(fields::shifted(f, &data.insts, &p.uses, &mut l.fused, |x| x.bits > 12));
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -697,7 +703,29 @@ impl Lower<'_> {
         self.e(Inst::SetCond { cond, dst: d, a, b })
     }
 
+    /// A mask of bits in a row, too many for the constant of an instruction:
+    /// two shifts; whether `v` is one.
+    fn mask(&mut self, v: Value) -> bool {
+        let (value, low, bits) = match (self.fields.get(&v), fields::kept(&self.p.func, v)) {
+            (Some(x), _) => (x.value, x.low, x.bits),
+            (_, Some((a, bits))) if bits > 12 => (a, 0, bits),
+            _ => return false,
+        };
+        let (dst, src) = (self.reg(v), self.reg(value));
+        if low == 0 && bits == 32 {
+            self.zext(dst, src, bits);
+            return true;
+        }
+        let high = self.tmp(Class::Int);
+        self.alu_imm(AluOp::Sllx, high, src, (64 - low - bits) as i32);
+        self.alu_imm(AluOp::Srlx, dst, high, (64 - bits) as i32);
+        true
+    }
+
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        if self.mask(v) {
+            return;
+        }
         let t = self.ty(v);
         let bits = t.bits();
         let d = self.reg(v);
@@ -859,6 +887,8 @@ impl Lower<'_> {
                     self.mov_int(d, ra)
                 }
             }
+            // Its register is sign-extended.
+            CastOp::Sext if from == Type::I32 => self.mov_int(d, ra),
             CastOp::Sext => {
                 self.sext(d, ra, from.bits());
                 if to.bits() < 32 {
