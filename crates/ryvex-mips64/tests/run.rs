@@ -1247,7 +1247,7 @@ b0:
         let c = ryvex_mips64::compile_function_of_in(t.order(), &m, m.function("f").unwrap()).unwrap();
         let code = words(t, &c.code);
         let count = |op: u32| code.iter().filter(|&&w| w >> 26 == op).count();
-        assert_eq!((count(0x37), count(0x1b), count(0x1a)), (4, 2, 2), "ld (with those of the epilogue), ldr, ldl");
+        assert_eq!((count(0x37), count(0x1b), count(0x1a)), (2, 2, 2), "ld, ldr, ldl");
     }
 }
 

@@ -190,6 +190,10 @@ fn compile(
     let size = i32::try_from(off.next_multiple_of(8))
         .map_err(|_| Error(format!("s390x: @{}: a frame of more than 2 GiB", f.name)))?;
     let outgoing = lowered.outgoing;
+    let bare = regalloc::bare(&lowered.code, f, Inst::framed)
+        && saved_floats.is_empty()
+        && first_saved == FP
+        && lowered.slots.is_empty();
     let frame = Frame {
         slot_offsets,
         slot_places,
@@ -200,13 +204,16 @@ fn compile(
         first_saved,
         size: size as u32,
         realign,
+        bare,
     };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(1));
-        asm.prologue(&frame);
+        if !frame.bare {
+            asm.prologue(&frame);
+        }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -339,6 +346,7 @@ const NO_FRAME: Frame = Frame {
     first_saved: FP,
     size: 0,
     realign: false,
+    bare: false,
 };
 
 /// Compiles a module that defines `main` into a static Linux executable.

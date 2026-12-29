@@ -68,6 +68,7 @@ fn frame() -> Frame {
         first_saved: R6,
         size: 2208,
         realign: false,
+        bare: false,
     }
 }
 

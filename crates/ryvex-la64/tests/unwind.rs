@@ -135,9 +135,15 @@ fn tail() -> [u32; 5] {
 /// does: the prologue (`addi.d sp, sp, -16; st.d ra, sp, 8; st.d fp, sp, 0;
 /// addi.d fp, sp, 16`, the frame, then a store of each register the
 /// function saves), the body, and the epilogues (a load of each register
-/// saved, then [`tail`]).
+/// saved, then [`tail`]). One that needs no frame has none, and no rule but
+/// those of its entry.
 fn expected(code: &[u8]) -> Vec<String> {
     let words: Vec<u32> = code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    if words.iter().all(|w| i12(*w) != (ADDI_D, SP, SP, -16)) {
+        let moved = |w: &u32| matches!(i12(*w), (ADDI_D, SP, ..) | (ST_D | FST_D | LD_D | FLD_D, _, SP | FP, _));
+        assert!(!words.iter().any(moved), "{words:x?}");
+        return vec![row((SP, 0), &BTreeMap::new()); words.len()];
+    }
     assert_eq!(
         words[..4],
         [enc(ADDI_D, SP, SP, -16), enc(ST_D, RA, SP, 8), enc(ST_D, FP, SP, 0), enc(ADDI_D, FP, SP, 16)]

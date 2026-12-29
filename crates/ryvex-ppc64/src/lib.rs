@@ -254,15 +254,20 @@ fn compile(
     off -= 8 * alloc.spill_slots as i32;
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + abi.header() + outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, abi, toc_slot, outgoing };
+    let bare = regalloc::bare(&lowered.code, f, Inst::framed) && saved.is_empty() && lowered.slots.is_empty();
+    let mut frame = Frame { slot_offsets, slot_places, spill_base, saved, size, abi, toc_slot, outgoing, bare };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
+        // The longest jumps write the link register.
+        frame.bare &= first_form < 2 && forms.iter().all(|&form| form < 2);
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(2));
         asm.abi = abi;
         asm.unwind = Unwind::of(&prepared.func);
-        asm.prologue(&frame);
+        if !frame.bare {
+            asm.prologue(&frame);
+        }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();

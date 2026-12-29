@@ -622,6 +622,37 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    /// Whether it needs the frame of its function: a place there, the stack
+    /// pointer, or the return address kept while a call writes %o7.
+    pub fn framed(&self) -> bool {
+        matches!(
+            self,
+            Inst::Load { op, aligned: false, .. } | Inst::Store { op, aligned: false, .. } if op.kind != Kind::Int
+        ) || matches!(
+            self,
+            Inst::Slot { .. }
+                | Inst::ArgAddr { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::StoreArg { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::HomeArgs { .. }
+                | Inst::MovIF { .. }
+                | Inst::MovFI { .. }
+                | Inst::CvtIF { .. }
+                | Inst::FToI { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Syscall { .. }
+                | Inst::Landing
+                | Inst::UnwindTo { .. }
+        )
+    }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
@@ -782,6 +813,9 @@ pub struct Frame {
     /// Position-independent code ([`ryvex_codegen::pic`]): addresses are
     /// read from the global offset table, calls go through the PLT.
     pub pic: bool,
+    /// No frame at all: nothing to keep there, no register to save, no call
+    /// ([`Inst::framed`]).
+    pub bare: bool,
 }
 
 impl Frame {
@@ -973,6 +1007,8 @@ const BE_ANNUL: u32 = 0x2268_0000;
 const CALL: u32 = 0x4000_0000;
 /// `jmpl %i7 + 8, %g0`.
 const RET: u32 = 0x81c7_e008;
+/// `jmpl %o7 + 8, %g0`.
+const RETL: u32 = 0x81c3_e008;
 const RESTORE: u32 = 0x81e8_0000;
 /// `rd %pc, %g1`.
 const RD_PC: u32 = 0x8341_4000;
@@ -1623,6 +1659,10 @@ impl Asm {
                 self.cmp(*cond, r(a), b);
                 self.branch_to(*cond, *target)
             }
+            Inst::Ret { .. } if frame.bare => {
+                self.word(RETL);
+                self.word(NOP);
+            }
             Inst::Ret { .. } => {
                 self.word(RET);
                 self.word(RESTORE);
@@ -1963,6 +2003,7 @@ mod tests {
             size: MIN_FRAME,
             callees: MIN_FRAME,
             pic: false,
+            bare: false,
         };
         let far = 9 << 20;
         let branch = Inst::Branch { cond: Cond::Lt, a: Reg::phys(O0), b: Rhs::Imm(0), target: 1 };
@@ -2004,7 +2045,15 @@ mod tests {
     /// llvm-mc encodes its instructions; a table too far for the load.
     #[test]
     fn tables_of_jumps() {
-        let frame = Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, size: 0, callees: 0, pic: false };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            size: 0,
+            callees: 0,
+            pic: false,
+            bare: false,
+        };
         let run = |forms: Vec<u8>, fill: usize| {
             let (index, base) = (Reg::phys(8), Reg::phys(9));
             let mut a = Asm::new(2, forms);

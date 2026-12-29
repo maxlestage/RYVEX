@@ -611,7 +611,20 @@ impl Output {
 /// Whether the backend of `arch` keeps a frame pointer where it is asked
 /// ([`ryvex_codegen::frame_pointer`]).
 pub fn frame_pointer_kept(arch: Arch) -> bool {
-    matches!(arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Riscv32)
+    matches!(
+        arch,
+        Arch::X86_64
+            | Arch::Aarch64
+            | Arch::Riscv64
+            | Arch::Riscv32
+            | Arch::Loongarch64
+            | Arch::Mips64
+            | Arch::Mips64el
+            | Arch::Ppc64
+            | Arch::Ppc64le
+            | Arch::S390x
+            | Arch::Sparc64
+    )
 }
 
 impl Line {

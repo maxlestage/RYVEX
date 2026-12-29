@@ -2170,6 +2170,16 @@ fn fixed_in<I>(code: &VCode<I>, block_start: &[u32], fixed: &[Ranges]) -> Vec<u1
     taken
 }
 
+/// Whether the code of `f`, once registers are given, asks nothing of a
+/// frame: no instruction does (`framed`), no value is in memory, and the
+/// code keeps no frame pointer ([`crate::frame_pointer`]).
+pub fn bare<I>(code: &VCode<I>, f: &ryvex_ir::Function, framed: impl Fn(&I) -> bool) -> bool {
+    !crate::frame_pointer::current()
+        && !f.uses_dynamic_stack()
+        && f.stack_args().is_none()
+        && !code.blocks.iter().flat_map(|b| &b.insts).any(framed)
+}
+
 /// Once registers are given: a register whose value lives through a loop
 /// that does not name it, or less than what it is given for, is given there
 /// to a value in memory that the loop reads and writes: the first is written

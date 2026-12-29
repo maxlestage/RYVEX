@@ -71,6 +71,7 @@ fn frame() -> Frame {
         outgoing: 0,
         home: 0,
         pic: false,
+        bare: false,
     }
 }
 

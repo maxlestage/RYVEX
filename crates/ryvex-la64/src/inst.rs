@@ -581,6 +581,29 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    /// Whether it needs the frame of its function: a place there, the stack
+    /// pointer, or the return address kept while a call writes ra.
+    pub fn framed(&self) -> bool {
+        matches!(
+            self,
+            Inst::LeaFrame { .. }
+                | Inst::ZeroSlot { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::StoreArg { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Syscall { .. }
+                | Inst::Landing
+                | Inst::UnwindTo { .. }
+        )
+    }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
@@ -722,6 +745,9 @@ pub struct Frame {
     /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16: fp
     /// is below them.
     pub home: u32,
+    /// No frame at all: nothing to keep there, no register to save, no call
+    /// ([`Inst::framed`]).
+    pub bare: bool,
 }
 
 impl Frame {
@@ -1164,6 +1190,32 @@ impl Asm {
         }
     }
 
+    /// The registers and the stack pointer of the caller, before a return.
+    fn epilogue(&mut self, frame: &Frame) {
+        for (i, &s) in frame.saved.iter().enumerate() {
+            let w = if s >= F0 { Width::D } else { Width::X };
+            self.load_w(w, s, FP, Frame::saved_offset(i));
+        }
+        // The rules of the unwinder follow each step; the code
+        // after `ret` has the rules of before.
+        self.rule(Cfi::Remember);
+        for &s in &frame.saved {
+            self.rule(Cfi::Restored(s));
+        }
+        self.load_w(Width::X, RA, FP, -8);
+        self.rule(Cfi::Restored(RA));
+        self.mv(AT, FP);
+        self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
+        self.load_w(Width::X, FP, AT, -16);
+        self.rule(Cfi::Restored(FP));
+        if frame.home == 0 {
+            self.mv(SP, AT);
+        } else {
+            self.addi(SP, AT, frame.home as i32);
+        }
+        self.rule(Cfi::DefCfa(SP, 0));
+    }
+
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         let r = |x: &Reg| x.num();
         match inst {
@@ -1271,28 +1323,9 @@ impl Asm {
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
             Inst::Ret { to, .. } => {
-                for (i, &s) in frame.saved.iter().enumerate() {
-                    let w = if s >= F0 { Width::D } else { Width::X };
-                    self.load_w(w, s, FP, Frame::saved_offset(i));
+                if !frame.bare {
+                    self.epilogue(frame);
                 }
-                // The rules of the unwinder follow each step; the code
-                // after `ret` has the rules of before.
-                self.rule(Cfi::Remember);
-                for &s in &frame.saved {
-                    self.rule(Cfi::Restored(s));
-                }
-                self.load_w(Width::X, RA, FP, -8);
-                self.rule(Cfi::Restored(RA));
-                self.mv(AT, FP);
-                self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
-                self.load_w(Width::X, FP, AT, -16);
-                self.rule(Cfi::Restored(FP));
-                if frame.home == 0 {
-                    self.mv(SP, AT);
-                } else {
-                    self.addi(SP, AT, frame.home as i32);
-                }
-                self.rule(Cfi::DefCfa(SP, 0));
                 match to {
                     None => self.ret(),
                     Some(Sibling::Symbol(sym)) => {
@@ -1302,7 +1335,9 @@ impl Asm {
                     }
                     Some(Sibling::Register(r)) => self.word(enc_b16(JIRL, r.num(), ZERO, 0)),
                 }
-                self.rule(Cfi::Restore);
+                if !frame.bare {
+                    self.rule(Cfi::Restore);
+                }
             }
             Inst::Trap => self.word(BREAK),
             Inst::Div { op, word, dst, a, b, min, check } => {
@@ -1771,6 +1806,7 @@ mod tests {
             size: 0,
             outgoing: 0,
             home: 0,
+            bare: false,
         };
         let run = |fill: usize| {
             let mut a = Asm::new(2, vec![]);

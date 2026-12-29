@@ -275,29 +275,34 @@ fn compile(
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home, pic };
+    let bare = regalloc::bare(&lowered.code, f, Inst::framed) && saved.is_empty() && lowered.slots.is_empty();
+    let mut frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home, pic, bare };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
+        // The longest jumps write $ra.
+        frame.bare &= first_form == 0 && forms.iter().all(|&form| form == 0);
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(1));
-        // Prologue. The frame address (CFA) is $sp at the entry, $sp + 16
-        // after the first instruction, then $fp: $ra and $fp are saved at
-        // CFA - 8 and CFA - 16, the other registers below.
-        let (home, top) = (frame.home, 16 + frame.home);
-        asm.addi(SP, SP, -(top as i32));
-        asm.rule(Cfi::DefCfaOffset(top));
-        asm.store_w(Width::X, RA, SP, 8);
-        asm.rule(Cfi::Saved(RA, 8 + home));
-        asm.store_w(Width::X, FP, SP, 0);
-        asm.rule(Cfi::Saved(FP, top));
-        asm.addi(FP, SP, 16);
-        asm.rule(Cfi::DefCfa(FP, home));
-        asm.sub_sp(frame.size as i64 - 16);
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let w = if r >= F0 { Width::D } else { Width::X };
-            asm.store_w(w, r, FP, Frame::saved_offset(i));
-            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+        if !frame.bare {
+            // Prologue. The frame address (CFA) is $sp at the entry, $sp + 16
+            // after the first instruction, then $fp: $ra and $fp are saved at
+            // CFA - 8 and CFA - 16, the other registers below.
+            let (home, top) = (frame.home, 16 + frame.home);
+            asm.addi(SP, SP, -(top as i32));
+            asm.rule(Cfi::DefCfaOffset(top));
+            asm.store_w(Width::X, RA, SP, 8);
+            asm.rule(Cfi::Saved(RA, 8 + home));
+            asm.store_w(Width::X, FP, SP, 0);
+            asm.rule(Cfi::Saved(FP, top));
+            asm.addi(FP, SP, 16);
+            asm.rule(Cfi::DefCfa(FP, home));
+            asm.sub_sp(frame.size as i64 - 16);
+            for (i, &r) in frame.saved.iter().enumerate() {
+                let w = if r >= F0 { Width::D } else { Width::X };
+                asm.store_w(w, r, FP, Frame::saved_offset(i));
+                asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+            }
         }
         if reads_got {
             asm.gp_from_t9(&f.name);

@@ -548,6 +548,29 @@ pub enum Inst {
 /// scratch register of the allocator, which holds its index at most there.
 pub const TABLE_ENTRY: u8 = 13;
 
+impl Inst {
+    /// Whether it needs the frame of its function: a place there, the stack
+    /// pointer, or the return address kept while a call writes %r14.
+    pub fn framed(&self) -> bool {
+        matches!(
+            self,
+            Inst::LeaFrame { .. }
+                | Inst::ZeroSlot { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::StoreArg { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Syscall { .. }
+                | Inst::Landing
+                | Inst::UnwindTo { .. }
+        )
+    }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(
@@ -737,6 +760,9 @@ pub struct Frame {
     /// Whether the stack pointer is aligned on 16 bytes after the frame is
     /// made.
     pub realign: bool,
+    /// No frame at all: nothing to keep there, no register to save, no call
+    /// ([`Inst::framed`]).
+    pub bare: bool,
 }
 
 impl Frame {
@@ -1334,6 +1360,22 @@ impl Asm {
         self.rre(if double { CDBR } else { CEBR }, fr(a), fr(b))
     }
 
+    /// The registers of the caller, before a return.
+    fn epilogue(&mut self, frame: &Frame) {
+        for (i, &f) in frame.saved_floats.iter().enumerate() {
+            self.load_w(Width::D, f, FP, Frame::saved_float_offset(i));
+        }
+        // The frame pointer and the stack pointer are among them.
+        self.save_area(false, frame.first_saved, FP);
+        // Every register is back; the code after `br` has the
+        // rules of before.
+        self.rule(Cfi::Remember);
+        self.rule(Cfi::DefCfa(SP, SAVE_AREA as u32));
+        for r in (frame.first_saved..=SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
+            self.rule(Cfi::Restored(r));
+        }
+    }
+
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         let r = |x: &Reg| x.num();
         match inst {
@@ -1466,17 +1508,8 @@ impl Asm {
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
             Inst::BranchImm { cond, a, imm, target } => self.branch_imm_to(*cond, r(a), *imm, *target),
             Inst::Ret { to, .. } => {
-                for (i, &f) in frame.saved_floats.iter().enumerate() {
-                    self.load_w(Width::D, f, FP, Frame::saved_float_offset(i));
-                }
-                // The frame pointer and the stack pointer are among them.
-                self.save_area(false, frame.first_saved, FP);
-                // Every register is back; the code after `br` has the
-                // rules of before.
-                self.rule(Cfi::Remember);
-                self.rule(Cfi::DefCfa(SP, SAVE_AREA as u32));
-                for r in (frame.first_saved..=SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
-                    self.rule(Cfi::Restored(r));
+                if !frame.bare {
+                    self.epilogue(frame);
                 }
                 match to {
                     None => self.ret(),
@@ -1487,7 +1520,9 @@ impl Asm {
                     }
                     Some(Sibling::Register(r)) => self.rr(BCR, 15, r.num()),
                 }
-                self.rule(Cfi::Restore)
+                if !frame.bare {
+                    self.rule(Cfi::Restore)
+                }
             }
             Inst::Trap => self.trap(),
             Inst::Div { signed, rem, dst, a, b, limit } => {
@@ -1805,6 +1840,7 @@ mod tests {
             first_saved: 6,
             size: 0,
             realign: false,
+            bare: false,
         };
         let mut a = Asm::new(2, vec![]);
         a.emit(&Inst::TableJump { index: Reg::phys(3), table: 0, targets: [0, 1, 0].into() }, &frame, None);

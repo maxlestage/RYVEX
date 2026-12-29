@@ -571,6 +571,31 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    /// Whether it needs the frame of its function: a place there, the stack
+    /// pointer, or the return address kept while a call writes $ra.
+    pub fn framed(&self) -> bool {
+        matches!(
+            self,
+            Inst::LeaFrame { .. }
+                | Inst::ZeroSlot { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::StoreArg { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::CallGot { .. }
+                | Inst::TableBase { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Syscall { .. }
+                | Inst::Landing
+                | Inst::UnwindTo { .. }
+        )
+    }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
@@ -718,6 +743,9 @@ pub struct Frame {
     /// calls go through the global offset table, from `$gp`, which the
     /// prologue computes (`$gp` is then among the registers saved).
     pub pic: bool,
+    /// No frame at all: nothing to keep there, no register to save, no call
+    /// ([`Inst::framed`]).
+    pub bare: bool,
 }
 
 impl Frame {
@@ -1455,6 +1483,32 @@ impl Asm {
         self.word(enc_f(fmt_of(double), b, a, 0, cond))
     }
 
+    /// The registers and the stack pointer of the caller, and the return.
+    fn epilogue(&mut self, frame: &Frame) {
+        for (i, &s) in frame.saved.iter().enumerate() {
+            let w = if s >= F0 { Width::D } else { Width::X };
+            self.load_w(w, s, FP, Frame::saved_offset(i));
+        }
+        // The rules of call frame information follow each step;
+        // the code after `jr` and its delay slot has the rules of
+        // before.
+        self.rule(Cfi::Remember);
+        self.load_w(Width::X, RA, FP, -8);
+        self.rule(Cfi::Restored(RA));
+        self.mv(AT, FP);
+        self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
+        self.load_w(Width::X, FP, AT, -16);
+        self.rule(Cfi::Restored(FP));
+        if frame.home == 0 {
+            self.mv(SP, AT);
+        } else {
+            self.addi(SP, AT, frame.home as i32);
+        }
+        self.rule(Cfi::DefCfa(SP, 0));
+        self.ret();
+        self.rule(Cfi::Restore);
+    }
+
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
         let r = |x: &Reg| x.num();
         match inst {
@@ -1592,30 +1646,8 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
-            Inst::Ret { .. } => {
-                for (i, &s) in frame.saved.iter().enumerate() {
-                    let w = if s >= F0 { Width::D } else { Width::X };
-                    self.load_w(w, s, FP, Frame::saved_offset(i));
-                }
-                // The rules of call frame information follow each step;
-                // the code after `jr` and its delay slot has the rules of
-                // before.
-                self.rule(Cfi::Remember);
-                self.load_w(Width::X, RA, FP, -8);
-                self.rule(Cfi::Restored(RA));
-                self.mv(AT, FP);
-                self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
-                self.load_w(Width::X, FP, AT, -16);
-                self.rule(Cfi::Restored(FP));
-                if frame.home == 0 {
-                    self.mv(SP, AT);
-                } else {
-                    self.addi(SP, AT, frame.home as i32);
-                }
-                self.rule(Cfi::DefCfa(SP, 0));
-                self.ret();
-                self.rule(Cfi::Restore);
-            }
+            Inst::Ret { .. } if frame.bare => self.ret(),
+            Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(BREAK),
             Inst::Div { op, word, dst, a, b, min, check } => {
                 let (a, b) = (r(a), r(b));
@@ -1974,6 +2006,7 @@ mod tests {
             outgoing: 0,
             home: 0,
             pic: false,
+            bare: false,
         };
         let run = |forms: Vec<u8>, fill: usize| {
             let (index, base) = (Reg::phys(4), Reg::phys(5));

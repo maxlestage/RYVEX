@@ -185,28 +185,31 @@ fn compile(
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home };
+    let bare = regalloc::bare(&lowered.code, f, Inst::framed) && saved.is_empty() && lowered.slots.is_empty();
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home, bare };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
         asm.unwind = Unwind::of(&prepared.func);
-        // Prologue.
-        let (home, top) = (frame.home, 16 + frame.home);
-        asm.addi(SP, SP, -(top as i32));
-        asm.rule(Cfi::DefCfaOffset(top));
-        asm.store_w(Width::X, RA, SP, 8);
-        asm.rule(Cfi::Saved(RA, 8 + home));
-        asm.store_w(Width::X, FP, SP, 0);
-        asm.rule(Cfi::Saved(FP, top));
-        asm.addi(FP, SP, 16);
-        asm.rule(Cfi::DefCfa(FP, home));
-        asm.sub_sp(frame.size as i64 - 16);
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let w = if r >= F0 { Width::D } else { Width::X };
-            asm.store_w(w, r, FP, Frame::saved_offset(i));
-            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+        if !frame.bare {
+            // Prologue.
+            let (home, top) = (frame.home, 16 + frame.home);
+            asm.addi(SP, SP, -(top as i32));
+            asm.rule(Cfi::DefCfaOffset(top));
+            asm.store_w(Width::X, RA, SP, 8);
+            asm.rule(Cfi::Saved(RA, 8 + home));
+            asm.store_w(Width::X, FP, SP, 0);
+            asm.rule(Cfi::Saved(FP, top));
+            asm.addi(FP, SP, 16);
+            asm.rule(Cfi::DefCfa(FP, home));
+            asm.sub_sp(frame.size as i64 - 16);
+            for (i, &r) in frame.saved.iter().enumerate() {
+                let w = if r >= F0 { Width::D } else { Width::X };
+                asm.store_w(w, r, FP, Frame::saved_offset(i));
+                asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+            }
         }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {

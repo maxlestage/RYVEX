@@ -54,7 +54,7 @@ use inst::*;
 use lower::Known;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot, Word};
 use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
@@ -214,6 +214,10 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     }
     let reads_got = pic && lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::LeaSym { .. }));
     let alloc = regalloc::allocate(&Regs { got: reads_got }, &mut lowered.code);
+    let names = (!reads_got && lowered.slots.is_empty() && regalloc::bare(&lowered.code, f, Inst::framed))
+        .then(|| window_of_caller(&mut lowered.code))
+        .flatten();
+    let named = |r: u8| names.map_or(r, |names| names[r as usize]);
     let skipped = inst::repeat_heads(&mut lowered.code.blocks);
     // The frame (see [`Frame`]). From the address of the frame, down: the
     // doubleword of the transfers, the spills, the slots. From the stack
@@ -238,19 +242,32 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     let size = i32::try_from((callees + below).next_multiple_of(16))
         .map_err(|_| Error(format!("sparc64: @{}: a frame of more than 2 GiB", f.name)))?;
     let slot_offsets = slot_offsets.into_iter().map(|o| o as i32).collect();
-    let frame = Frame { slot_offsets, slot_places, spill_base, size: size as u32, callees: callees as u32, pic };
+    let frame = Frame {
+        slot_offsets,
+        slot_places,
+        spill_base,
+        size: size as u32,
+        callees: callees as u32,
+        pic,
+        bare: names.is_some(),
+    };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
-        asm.prologue(&frame);
+        if !frame.bare {
+            asm.prologue(&frame);
+        }
         // After the `save`, the frame address (CFA) is %fp plus the bias,
         // the registers of the caller are those of the window before, and
         // the return address of %o7 is in %i7. `ret` and the `restore` of
         // its delay slot leave together: no other rule.
         let after = asm.code.len() as u32;
-        let rules = [Cfi::DefCfaRegister(FP), Cfi::WindowSave, Cfi::InRegister(O7, I7)].map(|r| (after, r));
+        let rules = match frame.bare {
+            true => vec![],
+            false => [Cfi::DefCfaRegister(FP), Cfi::WindowSave, Cfi::InRegister(O7, I7)].map(|r| (after, r)).to_vec(),
+        };
         if reads_got {
             asm.got_pointer();
         }
@@ -288,7 +305,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
                                 _ => Loc::Pair(Word::Reg(single), Word::Reg(single + 1)),
                             })
                         }
-                        regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                        regalloc::Location::Reg(r) => Some(Loc::Reg(named(r) as u16)),
                         regalloc::Location::Slot(k) if ty.is_float() => {
                             Some(Loc::Mem(FP as u16, BIAS + frame.offset(FrameRef::Spill(k))))
                         }
@@ -305,7 +322,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
                 }));
                 map.frame(Arch::Sparc64, &rules);
                 map.report(&f.name, asm.code.len());
-                let mut unwind = Unwind { cfi: rules.to_vec(), ..Unwind::of(&prepared.func) };
+                let mut unwind = Unwind { cfi: rules, ..Unwind::of(&prepared.func) };
                 unwind.calls = std::mem::take(&mut asm.calls);
                 unwind.finish(asm.code.len());
                 unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
@@ -322,6 +339,38 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
             Err(longer) => forms = longer,
         }
     }
+}
+
+/// The registers of a function that opens no window, when those of its
+/// caller are enough: what it holds in `%i0` to `%i5`, its parameters and
+/// its results, is in `%o0` to `%o5` there, and the other values take those
+/// of them that are left, then `%g4` and `%g5`, which only a value in memory
+/// would need. Gives the new name of each register.
+fn window_of_caller(code: &mut regalloc::VCode<Inst>) -> Option<[u8; 128]> {
+    let mut used = 0u128;
+    for inst in code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        inst.regs(&mut |r, _| used |= 1 << r.num());
+    }
+    let outs = (O0..=O5).fold(0, |all, r| all | 1u128 << r);
+    let mut names = std::array::from_fn(|r| r as u8);
+    let mut taken = used & ((1 << G4) | (1 << G5));
+    for k in 0..6 {
+        if used & 1 << (I0 + k) != 0 {
+            names[(I0 + k) as usize] = O0 + k;
+            taken |= 1 << (O0 + k);
+        }
+    }
+    let locals = L0..L0 + 8;
+    for r in (O0..=O5).rev().chain(locals).filter(|r| used & 1 << r != 0) {
+        let own = Some(r).filter(|r| (O0..=O5).contains(r) && taken & 1 << r == 0);
+        let to = own.or_else(|| (O0..=O5).rev().chain([G4, G5]).find(|to| (taken | used & outs) & 1 << to == 0))?;
+        names[r as usize] = to;
+        taken |= 1 << to;
+    }
+    for inst in code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        inst.regs(&mut |r, _| *r = regalloc::Reg::phys(names[r.num() as usize]));
+    }
+    Some(names)
 }
 
 impl Backend for Sparc64 {

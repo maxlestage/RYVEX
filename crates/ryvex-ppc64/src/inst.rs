@@ -658,6 +658,32 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    /// Whether it needs the frame of its function: a place there, the stack
+    /// pointer, or the return address kept while a call writes the link register.
+    pub fn framed(&self) -> bool {
+        matches!(
+            self,
+            Inst::Slot { .. }
+                | Inst::ArgAddr { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::StoreArg { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::LeaSym { .. }
+                | Inst::LoadGot { .. }
+                | Inst::TableBase { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::Syscall { .. }
+                | Inst::Landing
+                | Inst::UnwindTo { .. }
+        )
+    }
+}
+
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
         matches!(self, Inst::Jump { .. } | Inst::TableJump { .. } | Inst::Branch { .. } | Inst::Ret { .. } | Inst::Trap)
@@ -817,6 +843,9 @@ pub struct Frame {
     /// the bytes of the outgoing parameters above the header, that memory
     /// above them.
     pub outgoing: u32,
+    /// No frame at all: nothing to keep there, no register to save, no call
+    /// ([`Inst::framed`]).
+    pub bare: bool,
 }
 
 impl Frame {
@@ -1644,6 +1673,7 @@ impl Asm {
                 let (bit, set) = cond.bit();
                 self.branch_to(bit, set, *target)
             }
+            Inst::Ret { .. } if frame.bare => self.word(BLR),
             Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(TRAP),
             Inst::Div { rem, signed, word, dst, a, b, min, check } => {
@@ -2147,6 +2177,7 @@ mod tests {
             abi: Abi::Elfv2,
             toc_slot: None,
             outgoing: 0,
+            bare: false,
         };
         let run = |forms: Vec<u8>, fill: usize| {
             let (index, base) = (Reg::phys(4), Reg::phys(5));

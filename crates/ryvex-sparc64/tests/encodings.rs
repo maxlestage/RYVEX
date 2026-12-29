@@ -71,6 +71,7 @@ fn frame() -> Frame {
         size: 7200,
         callees: 176,
         pic: false,
+        bare: false,
     }
 }
 
