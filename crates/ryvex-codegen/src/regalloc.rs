@@ -2374,9 +2374,11 @@ fn around_loops<R: RegInfo>(
     let mut given = vec![0u128; nb];
     let mut inside = vec![false; nb];
     // For each loop, if something may be moved on the ways into it: the
-    // blocks that go to it, and those it goes out to, each with whether the
-    // loop alone does, where the moves are at its start.
-    type Ways = Option<(Vec<usize>, Vec<(usize, bool)>)>;
+    // blocks that go to it alone, those of its blocks they go to (its start,
+    // and the middle of a loop that a `switch` jumps into), and those it goes
+    // out to, each with whether the loop alone does, where the moves are at
+    // its start.
+    type Ways = Option<(Vec<usize>, Vec<usize>, Vec<(usize, bool)>)>;
     let mut ways: HashMap<usize, Ways> = HashMap::new();
     // The registers that hold a value where each loop starts, and where it
     // goes out.
@@ -2386,11 +2388,24 @@ fn around_loops<R: RegInfo>(
         let ways = ways.entry(h).or_insert_with(|| {
             blocks.iter().for_each(|&b| inside[b] = true);
             let found = (|| {
-                if h == 0 || blocks.iter().any(|&b| b != h && preds[b].iter().any(|&u| !inside[u])) {
+                if h == 0 || inside[0] {
                     return None;
                 }
-                let into: Vec<usize> = preds[h].iter().copied().filter(|&u| !inside[u]).collect();
-                if into.is_empty() || into.iter().any(|&u| code.blocks[u].succs != [h]) {
+                let mut into: Vec<usize> = vec![];
+                let mut entries = vec![h];
+                for &b in blocks {
+                    let before = into.len();
+                    into.extend(preds[b].iter().copied().filter(|&u| !inside[u]));
+                    if b != h && into.len() > before {
+                        entries.push(b);
+                    }
+                }
+                if into.is_empty() || into.iter().any(|&u| code.blocks[u].succs.len() != 1) {
+                    return None;
+                }
+                // The jumps from each operation of an interpreter to the next
+                // make loops of no order, whose frequencies say little.
+                if entries.len() > 1 && blocks.iter().any(|&b| code.blocks[b].succs.len() > 4) {
                     return None;
                 }
                 let mut from: Vec<(usize, bool)> = vec![];
@@ -2399,12 +2414,12 @@ fn around_loops<R: RegInfo>(
                         from.push((s, preds[s].iter().all(|&u| inside[u])));
                     }
                 }
-                Some((into, from))
+                Some((into, entries, from))
             })();
             blocks.iter().for_each(|&b| inside[b] = false);
             found
         });
-        let Some((into, from)) = ways else { continue };
+        let Some((into, entries, from)) = ways else { continue };
         let values: Vec<usize> = match at {
             Place::Slot(k) => groups[&k].clone(),
             Place::Again(v) => vec![v],
@@ -2425,7 +2440,7 @@ fn around_loops<R: RegInfo>(
             for &b in blocks {
                 stay |= ends[b];
                 for &(v, p, cost) in &named[b] {
-                    all[p as usize] += if live(h, v) || !many { cost } else { GUESS * cost };
+                    all[p as usize] += if entries.iter().any(|&b| live(b, v)) || !many { cost } else { GUESS * cost };
                     if !scalar(v) || lent.contains(&code.classes[v].bank()) {
                         stay |= 1 << p;
                     }
@@ -2433,7 +2448,7 @@ fn around_loops<R: RegInfo>(
             }
             (all, stay)
         });
-        let enters = values.iter().any(|&v| live(h, v));
+        let enters = values.iter().any(|&v| entries.iter().any(|&b| live(b, v)));
         let leaves = |s: usize| matches!(at, Place::Slot(_)) && values.iter().any(|&v| live(s, v));
         if from.iter().any(|&(s, alone)| !alone && leaves(s)) {
             continue;
@@ -2451,7 +2466,7 @@ fn around_loops<R: RegInfo>(
                     _ => all,
                 })
             };
-            (of(h), from.iter().map(|w| of(w.0)).collect::<Vec<_>>())
+            (entries.iter().fold(0, |all, &b| all | of(b)), from.iter().map(|w| of(w.0)).collect::<Vec<_>>())
         });
         let mut best: Option<(f64, u8)> = None;
         for &p in info.allocatable(class) {
@@ -2480,7 +2495,7 @@ fn around_loops<R: RegInfo>(
         // What the register holds on the ways, and in the loop: the widest
         // of them is kept.
         let here = |v: usize| matches!(home[v], Home::Reg(q) if q == p);
-        let ways = std::iter::once(h).chain(from.iter().map(|w| w.0)).flat_map(|b| bits(&live_in[b]));
+        let ways = entries.iter().copied().chain(from.iter().map(|w| w.0)).flat_map(|b| bits(&live_in[b]));
         let all = ways.chain(blocks.iter().flat_map(|&b| named[b].iter().map(|n| n.0)));
         let widest = all.filter(|&v| here(v)).map(|v| code.classes[v]).max_by_key(|c| c.slots());
         let kept = widest.map(|class| {
@@ -4517,6 +4532,35 @@ mod tests {
     fn random_code_keeps_its_values_with_operations_on_slots() {
         random_code(&InSlots, 3000, 9, 6);
         random_code(&InSlots, 5000, 16, 16);
+    }
+
+    /// A loop that a `switch` jumps into the middle of: a value in memory
+    /// borrows a register there too, written on each way in.
+    #[test]
+    fn a_loop_of_two_ways_in_borrows_a_register() {
+        let v = Reg::virt;
+        let block = |insts: Vec<T>, succs: &[usize]| VBlock { insts, succs: succs.to_vec(), marks: vec![] };
+        // Four values that much reads after the loop, and one of the loop.
+        let after = || (0..400u32).map(|i| T::Use(v(i % 4)));
+        let mut c = VCode {
+            blocks: vec![
+                block((0..5).map(|i| T::Def(v(i))).collect(), &[1, 2]),
+                block(vec![T::Use(v(4))], &[3]),
+                block(vec![T::Use(v(0))], &[4]),
+                block(vec![T::Op(v(4), v(4), v(4))], &[4]),
+                block(vec![T::Op(v(4), v(4), v(4))], &[3, 5]),
+                block(after().chain([T::Use(v(4))]).collect(), &[]),
+            ],
+            classes: vec![Class::Int; 5],
+            early: vec![],
+        };
+        let paths: [&[usize]; 2] = [&[0, 1, 3, 4, 3, 4, 5], &[0, 2, 4, 3, 4, 5]];
+        let want = paths.map(|p| run(&c, p, true));
+        allocate(&Shared, &mut c);
+        assert_eq!(paths.map(|p| run(&c, p, false)), want, "{c:?}");
+        for b in [3, 4] {
+            assert!(c.blocks[b].insts.iter().all(|i| matches!(i, T::Op(..))), "{c:?}");
+        }
     }
 
     /// Five values carried around a loop with three registers, as phis
