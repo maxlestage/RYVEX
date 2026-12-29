@@ -116,6 +116,7 @@ pub fn low_halves(f: &Function, unsigned_floats: bool) -> Vec<bool> {
                 // Not of what a backend may make itself: an operation
                 // (`volatile.store.i32`), the bytes of `memset`.
                 Inst::Call(ref name, ..) if !name.contains('.') && !name.starts_with("mem") => Some((true, None)),
+                Inst::CallInd(..) => Some((true, None)),
                 _ => None,
             };
             let stored = match *inst {

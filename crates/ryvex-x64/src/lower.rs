@@ -287,6 +287,9 @@ struct Lower<'a> {
     /// Whether the call being lowered may come back to a landing block of
     /// the unwinder of the Unix systems.
     lands: bool,
+    /// The condition of the last choice, whose flags are there while so many
+    /// instructions are written.
+    chosen: Option<(Value, Cc, usize)>,
     /// Whether the function holds vectors of 32 bytes.
     ymm: bool,
     /// Whether the module defines a symbol: calls to the others set `al`.
@@ -725,6 +728,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         conv: system.of(f.conv),
         by_name,
         lands: false,
+        chosen: None,
         ymm: f.insts.iter().any(|i| i.ty.is_some_and(Type::is_wide)),
         defined,
         callees,
@@ -793,11 +797,24 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
     // A comparison of integers that only branches read is made again by
     // each, in whatever block: `cmp` and `jcc`, which the processor fuses,
     // rather than `setcc`, `movzx`, then `test` and `jcc` at each branch
-    // (the test of a loop rotated, read at its head and at its end).
+    // (the test of a loop rotated, read at its head and at its end). So is
+    // it by the choices of its block, `cmp` and `cmov`.
     let mut branches = vec![0u32; f.insts.len()];
     for &b in &p.order {
         if let Term::Br(c, ..) = f.block(b).term {
             branches[c.index()] += 1;
+        }
+    }
+    for &b in &p.order {
+        for &v in &f.block(b).insts {
+            if let I::Select(c, x, y) = *f.inst(v)
+                && c != x
+                && c != y
+                && f.ty(v).is_some_and(|t| !t.is_vector())
+                && seen.block[c.index()] == Some(b)
+            {
+                branches[c.index()] += 1;
+            }
         }
     }
     for &b in &p.order {
@@ -839,6 +856,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         let data = f.block(b);
         l.lands = system == Conv::SysV && matches!(data.term, Term::Invoke(..));
+        l.chosen = None;
         // A comparison of floats too, but of equality: `ucomisd` and the
         // jump on one flag.
         if let Term::Br(c, ..) = data.term
@@ -928,6 +946,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             // which may be that of another block.
             let end = if !l.fused[v.index()] {
                 k
+            } else if let Some(at) = l.choice_after(v, &data.insts[k + 1..]) {
+                k + 1 + at
             } else if matches!(data.term, Term::Br(c, ..) if c == v && p.uses[v.index()] == 1) {
                 data.insts.len()
             } else {
@@ -1426,6 +1446,13 @@ impl Lower<'_> {
         )
     }
 
+    /// Where the choice is, among the instructions `after` a comparison of
+    /// their block, that alone reads it, if one does.
+    fn choice_after(&self, c: Value, after: &[Value]) -> Option<usize> {
+        let reads = |&y: &Value| matches!(*self.p.func.inst(y), I::Select(d, ..) if d == c);
+        if self.p.uses[c.index()] == 1 { after.iter().position(reads) } else { None }
+    }
+
     /// Whether `x` is a load read once, among the instructions `before` an
     /// instruction of its block, with none after it that writes memory:
     /// that instruction may read its memory instead.
@@ -1444,7 +1471,8 @@ impl Lower<'_> {
     /// too. A comparison made at the
     /// branch of its block, `after` the instructions of the block, wants
     /// nothing that writes memory after the load to the end of the block;
-    /// one the branches of other blocks make again reads no memory.
+    /// one the branches of other blocks make again reads no memory. The
+    /// same to the choice that makes it.
     fn foldable_int_load(&self, v: Value, before: &[Value], after: &[Value], term: &Term) -> Option<Value> {
         let f = &self.p.func;
         let int = |x: Value| matches!(f.ty(x), Some(Type::I32 | Type::I64 | Type::Ptr));
@@ -1468,7 +1496,10 @@ impl Lower<'_> {
                 let word = f.ty(a) == Some(Type::I16);
                 let long = |x: Value| matches!(*f.inst(x), I::Iconst(k) if word && i8::try_from(k as i16).is_err());
                 let at_branch = self.fused[v.index()];
-                if at_branch && !(self.p.uses[v.index()] == 1 && matches!(*term, Term::Br(c, ..) if c == v)) {
+                let mut after = after;
+                if at_branch && let Some(at) = self.choice_after(v, after) {
+                    after = &after[..at];
+                } else if at_branch && !(self.p.uses[v.index()] == 1 && matches!(*term, Term::Br(c, ..) if c == v)) {
                     return None;
                 }
                 let fits = |x: Value| {
@@ -2210,13 +2241,19 @@ impl Lower<'_> {
                 let t = t.expect("typed");
                 let (ra, rb) = (self.reg(a), self.reg(b));
                 let d = self.reg(v);
+                // The flags of the choice before it, by the same comparison.
+                let cc = match self.chosen {
+                    Some((last, cc, at)) if last == c && at == self.out.len() => cc,
+                    _ => self.truth(c),
+                };
+                // The copy leaves the flags.
                 self.mov(t, d, rb);
-                let cc = self.truth(c);
                 if t.is_float() {
                     self.e(Inst::CmovF { cc, dst: d, src: ra })
                 } else {
                     self.e(Inst::Cmov { cc, s: op_size(t), dst: d, src: ra })
                 }
+                self.chosen = Some((c, cc, self.out.len()));
             }
             I::Load(a, off) => {
                 let t = t.expect("typed");
@@ -2587,6 +2624,12 @@ impl Lower<'_> {
     /// Sets the flags for whether the integer `c` is not 0, and gives the
     /// condition that says it.
     fn truth(&mut self, c: Value) -> Cc {
+        if self.fused[c.index()]
+            && let I::Icmp(cond, x, y) = *self.p.func.inst(c)
+        {
+            self.compare(cond, x, y);
+            return self.condition(cond, x, y);
+        }
         if self.fused[c.index()]
             && let Some(t) = self.tested(ICond::Ne, c)
         {

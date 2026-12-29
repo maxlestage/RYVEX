@@ -349,8 +349,9 @@ fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
 /// [mem]`, `addsd xmm0, [mem]`, `add [mem], rax` with the store of its
 /// operation), an operation of integers only stored where it read
 /// (`add [mem], rax`), an `and` read once, by a comparison, a selection or a
-/// branch (`test rax, 4`), and an address read only by loads and stores, or
-/// made a `ptr` for them (`[rbx + rcx * 8]`).
+/// branch (`test rax, 4`), a comparison read only by choices of its
+/// block, which make it (`cmp`, `cmovl`), and an address read only by loads
+/// and stores, or made a `ptr` for them (`[rbx + rcx * 8]`).
 fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     use ryvex_ir::{BinOp, CastOp, Inst};
     let users = users(f, v);
@@ -358,6 +359,11 @@ fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
         Inst::Load(..) => users.len() == 1,
         Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
         Inst::Bin(BinOp::And, ..) if bits_tested(f, v, &users) => true,
+        Inst::Icmp(..) => {
+            let home = f.blocks.iter().find(|b| b.insts.contains(&v));
+            let chooses = |u: &Value| matches!(*f.inst(*u), Inst::Select(c, a, b) if c == v && a != v && b != v);
+            !users.is_empty() && users.iter().all(|u| chooses(u) && home.is_some_and(|b| b.insts.contains(u)))
+        }
         Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
             matches!(users[..], [u] if matches!(*f.inst(u), Inst::Store(x, ..) if x == v))
         }

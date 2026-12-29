@@ -2111,7 +2111,8 @@ pub fn rip_operands(blocks: &mut [VBlock<Inst>], immediates: bool) {
 /// s; add d, x` (or of a constant, or a subtraction of one), becomes `lea
 /// d, [s + x]`, an addition of three operands, when the allocator could not
 /// give `d` the register of `s`. The addition is left as a copy of `d` to
-/// itself, which is no code, so that the instructions keep their places.
+/// itself, which is no code, so that the instructions keep their places. A
+/// copy whose high half is then cleared, `mov d, s; mov d32, d32`, is one.
 /// The flags differ, but the code never reads those of an addition.
 pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
     for b in blocks {
@@ -2130,6 +2131,8 @@ pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
                     let disp = if op == Alu::Add { imm } else { -imm };
                     Inst::Lea { s, dst, base: src, index: None, disp }
                 }
+                // The high half of the copy cleared.
+                Inst::Mov { s: Size::D, dst: d, src: x } if d == dst && x == dst => Inst::Mov { s: Size::D, dst, src },
                 _ => continue,
             };
             // rsp is never an index; as a base it is.

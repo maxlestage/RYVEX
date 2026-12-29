@@ -528,6 +528,65 @@ b5:
     assert!(rmw_add, "no add [base + index * 8], reg");
 }
 
+/// A comparison that choices of its block alone read is made by the first of
+/// them, once for two that follow each other, and reads its memory there when
+/// nothing writes it before.
+#[test]
+fn choices_make_their_comparison() {
+    let body = |between: &str, second: &str| {
+        format!(
+            r#"
+data mut @x align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
+fn @f(i64, i64, ptr) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = param 2
+  v3:i64 = load v2
+  v4:i8 = icmp slt v3, v0
+  v5:i64 = sub v1, v0
+{between}  v6:i64 = select v4, v0, v5
+  v7:i64 = {second}
+  v8:i64 = xor v6, v7
+  ret v8
+}}
+export fn @main() -> i32 {{
+b0:
+  v0:i64 = iconst 4
+  v1:i64 = iconst 9
+  v2:ptr = addr @x
+  v3:i64 = call @f(v0, v1, v2)
+  v4:i64 = iconst 6
+  v5:i64 = iconst 1
+  store v4, v2
+  v6:i64 = call @f(v1, v5, v2)
+  v7:i64 = xor v3, v6
+  v8:i32 = trunc v7
+  ret v8
+}}
+"#
+        )
+    };
+    for (between, second, in_memory) in
+        [("", "select v4, v5, v1", false), ("", "copy v1", true), ("  store v1, v2\n", "copy v1", false)]
+    {
+        let text = body(between, second);
+        check("choices", &text);
+        let m = parse::module(&text).unwrap();
+        let obj = ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m).unwrap();
+        let code = &obj.functions.iter().find(|f| f.name == "f").unwrap().code;
+        let count = |of: &dyn Fn(&[u8]) -> bool| code.windows(4).filter(|w| of(w)).count();
+        // `setl r8`, `cmovl r64, r64`, `cmp` of 64 bits with a register or
+        // with memory.
+        assert_eq!(count(&|w| w[0] == 0x0f && w[1] == 0x9c), 0, "{code:x?}");
+        let choices = 1 + second.starts_with("select") as usize;
+        assert_eq!(count(&|w| w[0] & 0xf0 == 0x40 && w[1] == 0x0f && w[2] & 0xf0 == 0x40), choices, "{code:x?}");
+        let compared =
+            |memory: bool| count(&|w| w[0] & 0xf8 == 0x48 && matches!(w[1], 0x39 | 0x3b) && (w[2] >> 6 != 3) == memory);
+        assert_eq!([compared(false), compared(true)], [!in_memory as usize, in_memory as usize], "{code:x?}");
+    }
+}
+
 /// The object file, linked by the system's C compiler with its C library.
 #[test]
 fn object_file_links_with_the_system_linker() {
