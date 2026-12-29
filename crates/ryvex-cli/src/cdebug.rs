@@ -1481,6 +1481,15 @@ fn prologue_end(
     optimized: bool,
 ) -> Option<u64> {
     if !optimized {
+        // The front-end receives the parameters in the entry block, and the
+        // body starts in another one: its first statement can be on the
+        // line of the name of the function (one written on one line), and
+        // its row stays then.
+        if let Some(at) = first_statement(f, map)
+            && let Some(row) = rows.iter().map(|r| r.0).filter(|&r| r >= at).min()
+        {
+            return Some(row);
+        }
         if map.places.first().is_some_and(|p| p.0 == 0) {
             return Some(0);
         }
@@ -1493,6 +1502,17 @@ fn prologue_end(
         rows.push((body, i32::MIN, fd.file, fd.line));
     }
     Some(body)
+}
+
+/// Where the code of the first block after the entry block starts, in a
+/// function as the front-end lowered it.
+fn first_statement(f: &Function, map: &FunctionMap) -> Option<u64> {
+    let entry = f.blocks.first()?;
+    let in_entry = |o: Origin| match o {
+        Origin::Block(b) | Origin::Term(b) => b.index() == 0 || b.index() >= f.blocks.len(),
+        Origin::Inst(v) => v.index() >= f.insts.len() || entry.insts.contains(&v),
+    };
+    map.places.iter().find(|p| !in_entry(p.1)).map(|p| p.0 as u64)
 }
 
 /// Where the body of a function the optimizer changed starts, after its

@@ -22,9 +22,9 @@
 //!   parameters and the variables of each frame, arrays, structures,
 //!   bit-fields, floats, and the type of a structure; with the optimizer,
 //!   it stops on a recursive function and prints its parameter, in that
-//!   frame and in those of its callers. GDB does not unwind the frames of
-//!   SPARC64 programs under QEMU (those of clang neither): there, the frame
-//!   of the breakpoint only.
+//!   frame and in those of its callers. The stub of QEMU does not write the
+//!   register windows of SPARC64 to the stack, where GDB reads those of the
+//!   callers: a command of GDB written here does it first.
 //!
 //! A second program has variables in nested blocks, one hiding another of
 //! the same name, and qualified types. A debugger lists the variables in
@@ -53,8 +53,16 @@
 //! the same as for the program compiled by clang, where a clang knows the
 //! target.
 //!
+//! Another is stepped through: `step`, `next`, `finish` and a breakpoint in
+//! functions written on one line, with several calls, with variable
+//! arguments, stop on the same lines and give the same backtraces as for
+//! the program compiled by clang; and at every instruction of its
+//! functions, those of the prologues and of the epilogues too, with the
+//! optimizer and without, the backtrace has every caller down to `main`.
+//!
 //! A tool that is not installed skips its part, with a message.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -265,6 +273,44 @@ int main(void)
 }
 ";
 
+/// The program of the steps: it returns 120. Each function has one caller, so
+/// that its name says what the backtrace must be ([`CALLERS`]).
+const STEPS: &str = "static volatile int seed = 5;
+__attribute__((noinline)) int leaf(int a, int b) { return a * b + 3; }
+
+__attribute__((noinline)) int gather(int n, int k, ...)
+{
+    __builtin_va_list ap;
+    __builtin_va_start(ap, k);
+    int s = k;
+    for (int i = 0; i < n; i++)
+        s += leaf(__builtin_va_arg(ap, int), s);
+    s += n;
+    __builtin_va_end(ap);
+    return s;
+}
+
+__attribute__((noinline)) int middle(int n)
+{
+    int x = n + 1, y = n * 2;
+    int r = gather(2, x, y, n);
+    r += x * y;
+    return r + n;
+}
+
+int main(void)
+{
+    int a = seed;
+    int b = a * 3;
+    int r = middle(a);
+    r += a;
+    return (r + b) & 0x7f;
+}
+";
+
+/// The functions of [`STEPS`], from the last called to the first.
+const CALLERS: [&str; 4] = ["leaf", "gather", "middle", "main"];
+
 /// The entry of the executables: calls `main`, then exits with what it
 /// returned; and the memory functions a compiler may call.
 const START: &str = r#"#if defined(__x86_64__)
@@ -284,7 +330,8 @@ __asm__(".globl _start\n_start:\n aghi %r15, -160\n brasl %r14, main\n svc 1\n")
 __asm__(".globl _start\n.set noreorder\n_start:\n daddiu $sp, $sp, -32\n dla $gp, _gp\n dla $t9, main\n"
         " jalr $t9\n nop\n move $a0, $v0\n li $v0, 5058\n syscall\n nop\n.set reorder\n");
 #elif defined(__sparc__)
-__asm__(".globl _start\n_start:\n save %sp, -192, %sp\n call main\n nop\n mov 1, %g1\n ta 0x6d\n");
+__asm__(".globl _start\n_start:\n save %sp, -192, %sp\n call main\n nop\n mov 1, %g1\n ta 0x6d\n"
+        "write_windows:\n flushw\n nop\n");
 #elif defined(__i386__)
 __asm__(".globl _start\n_start:\n call main\n mov %eax, %ebx\n mov $1, %eax\n int $0x80\n");
 #elif defined(__arm__)
@@ -294,6 +341,46 @@ typedef __SIZE_TYPE__ size_t;
 void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
 void *memset(void *d, int c, size_t n) { char *a = d; while (n--) *a++ = (char)c; return d; }
 "#;
+
+/// The commands of GDB that the tests add, on SPARC64.
+///
+/// The registers of the callers are in the register windows of the
+/// processor. The kernel writes them to the stack when a debugger stops
+/// a program; the stub of QEMU does not, and GDB would read there what
+/// was in memory before. `windows` runs the `flushw` of [`START`], which
+/// writes them, then goes back. GDB takes the program for one that has
+/// moved since: `away` runs an instruction before the next command, without
+/// which it would stop on the same breakpoint again.
+const WINDOWS: &str = "define windows
+  set $at = (unsigned long)$pc
+  set $after = (unsigned long)$npc
+  set $pc = (unsigned long)&write_windows
+  select-frame 0
+  set $npc = (unsigned long)&write_windows + 4
+  stepi
+  set $pc = $at
+  select-frame 0
+  set $npc = $after
+end
+define away
+  disable
+  stepi
+  enable
+end
+";
+
+/// The backtrace at each of the next instructions, as many as the argument
+/// says; with [`WINDOWS`] in the place of `WINDOWS`.
+const WALK: &str = "define walk
+  set $steps = 0
+  while $steps < $arg0
+    WINDOWS
+    bt
+    stepi
+    set $steps = $steps + 1
+  end
+end
+";
 
 struct Target {
     /// What `--target` names for RYVEX.
@@ -306,12 +393,13 @@ struct Target {
     big_endian: bool,
     /// Whether its objects get `.debug_frame` (no `.eh_frame`).
     debug_frame: bool,
-    /// Whether GDB unwinds its frames under QEMU.
-    unwinds: bool,
+    /// Whether QEMU keeps the registers of the callers in windows that GDB
+    /// does not see ([`WINDOWS`]).
+    windows: bool,
 }
 
 const fn target(triple: &'static str, clang: &'static [&'static str], qemu: &'static str) -> Target {
-    Target { triple, clang, qemu, class64: true, big_endian: false, debug_frame: false, unwinds: true }
+    Target { triple, clang, qemu, class64: true, big_endian: false, debug_frame: false, windows: false }
 }
 
 const TARGETS: [Target; 13] = [
@@ -343,7 +431,7 @@ const TARGETS: [Target; 13] = [
     },
     Target {
         big_endian: true,
-        unwinds: false,
+        windows: true,
         ..target("sparc64-linux-gnu", &["--target=sparc64-linux-gnu"], "qemu-sparc64")
     },
     Target { class64: false, ..target("i686-linux-gnu", &["--target=i686-linux-gnu"], "qemu-i386") },
@@ -400,12 +488,23 @@ fn output(cmd: &mut Command) -> std::io::Result<Output> {
     }
 }
 
-/// Waits for a child at most `limit`; kills it after.
+/// Waits for a child at most `limit`; kills it after. Its output is read
+/// while it runs: a pipe that nobody reads stops it once full.
 fn wait_for(mut child: std::process::Child, limit: Duration) -> Option<Output> {
+    fn read(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let _ = from.map(|mut f| f.read_to_end(&mut bytes));
+            bytes
+        })
+    }
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                return Some(Output { status, stdout: stdout.join().ok()?, stderr: stderr.join().ok()? });
+            }
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
@@ -468,6 +567,10 @@ fn debug(t: &Target, path: &Path, commands: &[&str]) -> Option<String> {
     }
     // The breakpoints, then the run, then the other commands.
     let (breaks, rest): (Vec<&str>, Vec<&str>) = commands.iter().partition(|c| c.starts_with("break "));
+    let script = path.with_extension("gdb");
+    let windows = if t.windows { WINDOWS } else { "" };
+    let walk = WALK.replace("WINDOWS", if t.windows { "windows" } else { "" });
+    std::fs::write(&script, windows.to_string() + &walk).ok()?;
     for _ in 0..3 {
         let mut cmd = Command::new(gdb);
         cmd.args(["-batch", "-nx"]);
@@ -487,9 +590,22 @@ fn debug(t: &Target, path: &Path, commands: &[&str]) -> Option<String> {
         for c in &breaks {
             cmd.args(["-ex", c]);
         }
+        cmd.arg("-x").arg(&script);
         cmd.args(["-ex", if native { "run" } else { "continue" }]);
+        if t.windows {
+            cmd.args(["-ex", "windows"]);
+        }
+        let mut breakpoints = true;
         for c in &rest {
+            breakpoints &= *c != "delete";
+            let resumes = matches!(*c, "continue" | "step" | "next" | "finish");
+            if t.windows && resumes && breakpoints {
+                cmd.args(["-ex", "away"]);
+            }
             cmd.args(["-ex", c]);
+            if t.windows && resumes {
+                cmd.args(["-ex", "windows"]);
+            }
         }
         cmd.args(["-ex", "kill"]).arg(path);
         let child = cmd.current_dir(path.parent()?).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -605,45 +721,42 @@ fn check(t: &Target) {
         "print total",
         "ptype nd",
     ];
-    let commands = if t.unwinds { &commands[..] } else { &commands[..5] };
-    if let Some(out) = debug(t, &programs[0], commands) {
+    if let Some(out) = debug(t, &programs[0], &commands) {
         assert!(out.contains("Breakpoint 1, square (v=1) at prog.c:7"), "{name}:\n{out}");
         assert!(out.contains("file prog.c, line 24."), "{name}:\n{out}");
         assert!(out.contains("v = 1\nr = "), "{name}:\n{out}");
-        if t.unwinds {
-            assert!(out.contains("in sum (a=0x") && out.contains("n=4) at prog.c:15"), "{name}:\n{out}");
-            assert!(out.contains("in main () at prog.c:37"), "{name}:\n{out}");
-            assert!(out.contains("s = 0\n") && out.contains("i = 0\n"), "{name}:\n{out}");
-            assert!(out.contains("$1 = 3\n"), "{name}: a[2]:\n{out}");
-            for printed in [
-                "nums = {1, 2, 3, 4}",
-                "p = {x = 3, y = 4}",
-                "value = 2.5, flags = 5, name = \"abc",
-                "d = 1.5",
-                "f = 0.25",
-                "sh = -7",
-                "uc = 200",
-                "big = 1234567890123",
-                "$3 = 5\n",
-                "unsigned int flags : 3;",
-                "char name[8];",
-            ] {
-                assert!(out.contains(printed), "{name}: {printed}:\n{out}");
-            }
+        assert!(out.contains("in sum (a=0x") && out.contains("n=4) at prog.c:15"), "{name}:\n{out}");
+        assert!(out.contains("in main () at prog.c:37"), "{name}:\n{out}");
+        assert!(out.contains("s = 0\n") && out.contains("i = 0\n"), "{name}:\n{out}");
+        assert!(out.contains("$1 = 3\n"), "{name}: a[2]:\n{out}");
+        for printed in [
+            "nums = {1, 2, 3, 4}",
+            "p = {x = 3, y = 4}",
+            "value = 2.5, flags = 5, name = \"abc",
+            "d = 1.5",
+            "f = 0.25",
+            "sh = -7",
+            "uc = 200",
+            "big = 1234567890123",
+            "$3 = 5\n",
+            "unsigned int flags : 3;",
+            "char name[8];",
+        ] {
+            assert!(out.contains(printed), "{name}: {printed}:\n{out}");
         }
     }
 
     // With the optimizer: the parameter of a recursive function, in each
-    // frame.
-    let commands = ["break fact", "continue", "continue", "bt", "up", "info args"];
-    let commands = if t.unwinds { &commands[..] } else { &commands[..1] };
-    if let Some(out) = debug(t, &programs[1], commands) {
-        assert!(out.contains("Breakpoint 1, fact (n=4) at prog.c:20"), "{name} -O2:\n{out}");
-        if t.unwinds {
-            assert!(out.contains("Breakpoint 1, fact (n=2) at prog.c:20"), "{name} -O2:\n{out}");
-            assert!(out.contains("in fact (n=3) at prog.c:24") && out.contains("in fact (n=4) at prog.c:24"), "{out}");
-            assert!(out.contains("in main () at prog.c:38") && out.contains("\nn = 3\n"), "{name} -O2:\n{out}");
-        }
+    // frame. (The optimizer may cut the function in two parts, both of its
+    // name: the breakpoint is in both, 1.1 and 1.2.)
+    if let Some(out) = debug(t, &programs[1], &["break fact"]) {
+        assert!(out.contains(", fact (n=4) at prog.c:20"), "{name} -O2:\n{out}");
+    }
+    let commands = ["break fact if n == 2", "bt", "up", "info args"];
+    if let Some(out) = debug(t, &programs[1], &commands) {
+        assert!(out.contains(", fact (n=2) at prog.c:20"), "{name} -O2:\n{out}");
+        assert!(out.contains("in fact (n=3) at prog.c:24") && out.contains("in fact (n=4) at prog.c:24"), "{out}");
+        assert!(out.contains("in main () at prog.c:38") && out.contains("\nn = 3\n"), "{name} -O2:\n{out}");
     }
     scopes(t, &dir.0, &start);
     parts(t, &dir.0, &start);
@@ -651,6 +764,103 @@ fn check(t: &Target) {
     typedefs(t, &dir.0, &start);
     aligned(t, &dir.0, &start);
     sections(t, &dir.0, &start);
+    steps(t, &dir.0, &start);
+}
+
+/// The backtraces a debugger printed, in order: the function of each frame,
+/// from the innermost, and its line.
+fn backtraces(out: &str) -> Vec<Vec<(String, u32)>> {
+    let mut all: Vec<Vec<(String, u32)>> = vec![];
+    for line in out.lines() {
+        // `#1  0x0000000000020900 in middle (n=5) at steps.c:21`.
+        let Some((number, frame)) = line.strip_prefix('#').and_then(|l| l.split_once(' ')) else { continue };
+        let frame = frame.trim_start();
+        let named = if frame.starts_with("0x") { frame.split_once(" in ").map_or("", |x| x.1) } else { frame };
+        let function = named.split(' ').next().unwrap_or("").to_string();
+        let at = line.rsplit_once(':').and_then(|x| x.1.parse().ok()).unwrap_or(0);
+        if number == "0" {
+            all.push(vec![]);
+        }
+        if let Some(last) = all.last_mut() {
+            last.push((function, at));
+        }
+    }
+    all
+}
+
+/// The program of the steps on a target: `step`, `next`, `finish` and
+/// breakpoints stop where they do in the program of clang, with the same
+/// callers; and at every instruction of its functions, the backtrace has
+/// all the callers, the prologues and the epilogues too (where clang's has
+/// not, on the targets whose epilogues it does not describe).
+fn steps(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("steps.c"), STEPS).unwrap();
+    let programs = build(t, dir, start, "steps.c", 120);
+
+    // Into `middle`, `gather` and `leaf`, which is on one line, then back
+    // by `finish`, over a call by `next`, and out of a function by it.
+    let stops: [(&str, &[(&str, u32)]); 16] = [
+        ("break main", &[("main", 26)]),
+        ("next", &[("main", 27)]),
+        ("next", &[("main", 28)]),
+        ("step", &[("middle", 18), ("main", 28)]),
+        ("next", &[("middle", 19), ("main", 28)]),
+        ("step", &[("gather", 7), ("middle", 19), ("main", 28)]),
+        ("next", &[("gather", 8), ("middle", 19), ("main", 28)]),
+        ("next", &[("gather", 9), ("middle", 19), ("main", 28)]),
+        ("next", &[("gather", 10), ("middle", 19), ("main", 28)]),
+        ("step", &[("leaf", 2), ("gather", 10), ("middle", 19), ("main", 28)]),
+        ("finish", &[("gather", 10), ("middle", 19), ("main", 28)]),
+        ("next", &[("gather", 9), ("middle", 19), ("main", 28)]),
+        ("finish", &[("middle", 19), ("main", 28)]),
+        ("next", &[("middle", 20), ("main", 28)]),
+        ("next", &[("middle", 21), ("main", 28)]),
+        ("next", &[("main", 29)]),
+    ];
+    let mut commands: Vec<&str> = stops.iter().flat_map(|s| [s.0, "bt"]).collect();
+    commands.insert(2, "delete");
+    // On i686 and ARMv7, `step` first stops on the line of the function, at
+    // its prologue, which GDB analyses itself there.
+    let steps_over_prologues = !t.triple.starts_with("i686") && !t.triple.starts_with("armv7");
+    if steps_over_prologues && let Some(out) = debug(t, &programs[0], &commands) {
+        let expected: Vec<Vec<(String, u32)>> =
+            stops.iter().map(|s| s.1.iter().map(|&(f, l)| (f.to_string(), l)).collect()).collect();
+        assert_eq!(backtraces(&out), expected, "{name}:\n{out}");
+        for returned in ["Value returned is $1 = 63\n", "Value returned is $2 = 419\n"] {
+            assert!(out.contains(returned), "{name}: {returned}:\n{out}");
+        }
+        // In a variadic function of clang on x86-64, `step` stops once more,
+        // on the brace.
+        if !t.triple.starts_with("x86_64")
+            && let Some(theirs) = clang_program(t, dir, start, "steps.c")
+            && let Some(clang) = debug(t, &theirs, &commands)
+        {
+            assert_eq!(backtraces(&clang), expected, "{name}: clang:\n{clang}");
+        }
+    }
+
+    for (program, level) in programs.iter().zip(["-O0", "-O2"]) {
+        let what = format!("{name} {level}");
+        // From the first instruction of `middle` to its return.
+        let Some(out) = debug(t, program, &["break *middle", "delete", "walk 420"]) else { continue };
+        let mut met = [0; CALLERS.len()];
+        for frames in backtraces(&out) {
+            // Until the end of the program, outside these functions.
+            let Some(at) = CALLERS.iter().position(|c| *c == frames[0].0) else { continue };
+            let names: Vec<&str> = frames.iter().map(|f| f.0.as_str()).collect();
+            let main = CALLERS.len() - at;
+            assert_eq!(names.get(..main), Some(&CALLERS[at..]), "{what}: {names:?} at line {}:\n{out}", frames[0].1);
+            met[at] += 1;
+        }
+        assert!(met.iter().all(|&n| n >= 3), "{what}: {met:?}:\n{out}");
+
+        // The variables of `main` kept across the calls, through `gather`,
+        // which has variable arguments and saves registers of its own.
+        let Some(out) = debug(t, program, &["break leaf", "continue", "up 3", "info locals"]) else { continue };
+        let optimized = level == "-O2";
+        assert!(printed(&out, "a", "5", optimized) && printed(&out, "b", "15", optimized), "{what}:\n{out}");
+    }
 }
 
 /// Functions in sections of their own, a weak one and one that is kept: the
@@ -689,10 +899,8 @@ fn sections(t: &Target, dir: &Path, start: &Path) {
         assert!(out.contains(&format!("Breakpoint {stop}\n")), "{name}: {stop}:\n{out}");
     }
     assert!(out.contains("\nx = 1\n") && out.contains("$1 = 40\n"), "{name}:\n{out}");
-    if t.unwinds {
-        for line in [14, 15, 16] {
-            assert!(out.contains(&format!("in main () at sections.c:{line}\n")), "{name}: line {line}:\n{out}");
-        }
+    for line in [14, 15, 16] {
+        assert!(out.contains(&format!("in main () at sections.c:{line}\n")), "{name}: line {line}:\n{out}");
     }
 }
 
@@ -757,9 +965,6 @@ fn inlined(t: &Target, dir: &Path, start: &Path) {
     }
 
     // With it: the frames of the inlined calls, as clang gives them.
-    if !t.unwinds {
-        return;
-    }
     let commands = [
         "break twice",
         "bt",
@@ -801,7 +1006,9 @@ fn inlined(t: &Target, dir: &Path, start: &Path) {
         // In the loop of `accumulate`, at each turn.
         let third = stops[2];
         assert!(third.starts_with("twice (v=2)"), "{what}:\n{out}");
-        assert!(third.contains(" in accumulate (n=2) at inl.c:21\n"), "{what}:\n{out}");
+        // `n` may be there extended to 64 bits only.
+        let n = ["n=2", "n=<optimized out>"].map(|n| format!(" in accumulate ({n}) at inl.c:21\n"));
+        assert!(n.iter().any(|n| third.contains(n)), "{what}:\n{out}");
         assert!(third.contains("#2  main () at inl.c:28\n"), "{what}:\n{out}");
         assert!(printed(third, "i", "0", true) && printed(third, "total", "0", true), "{what}:\n{out}");
         assert!(printed(stops[3], "i", "1", true) && printed(stops[3], "total", "4", true), "{what}:\n{out}");
@@ -1155,9 +1362,6 @@ fn scopes(t: &Target, dir: &Path, start: &Path) {
     }
 
     // With the optimizer: in the frame of `work`, at each call of `g`.
-    if !t.unwinds {
-        return;
-    }
     let commands = ["break g", "up", "info locals", "continue", "up", "info locals"];
     if let Some(out) = debug(t, &programs[1], &commands) {
         let what = format!("{name} -O2");
