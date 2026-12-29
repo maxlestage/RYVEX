@@ -809,6 +809,14 @@ fn mov_imm_steps(imm: u64) -> u32 {
 }
 
 impl MachInst for Inst {
+    fn fails(&self) -> bool {
+        match self {
+            Inst::Brk | Inst::FastFail { .. } => true,
+            Inst::CallSym { sym, .. } => ryvex_codegen::regalloc::says_a_failure(sym),
+            _ => false,
+        }
+    }
+
     fn leaves(&self) -> bool {
         matches!(
             self,

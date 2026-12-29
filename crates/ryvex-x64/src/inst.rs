@@ -1349,6 +1349,14 @@ impl MachInst for Inst {
         matches!(self, Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::TableJmp { .. } | Inst::Ret { .. } | Inst::Ud2)
     }
 
+    fn fails(&self) -> bool {
+        match self {
+            Inst::Ud2 => true,
+            Inst::CallSym { sym, .. } => ryvex_codegen::regalloc::says_a_failure(sym),
+            _ => false,
+        }
+    }
+
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
         use Access::*;
         match self {

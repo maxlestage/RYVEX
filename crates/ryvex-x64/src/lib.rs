@@ -485,7 +485,7 @@ impl Placement {
                 n,
                 |b| blocks[b].succs.clone(),
                 |b| matches!(blocks[b].insts.last(), Some(Inst::Ud2)),
-                |b| blocks[b].insts.iter().any(|i| matches!(i, Inst::Landing)),
+                |b| blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
             )
         } else {
             vec![false; n]

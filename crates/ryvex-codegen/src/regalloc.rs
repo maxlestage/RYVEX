@@ -164,6 +164,12 @@ pub enum Access {
 }
 
 /// A machine instruction, as the allocator sees it.
+/// Whether a function is one of those that a program built with
+/// `-fsanitize=undefined` calls where a test fails.
+pub fn says_a_failure(name: &str) -> bool {
+    name.starts_with("__ubsan_handle_")
+}
+
 pub trait MachInst: Clone + Debug {
     /// Calls `f` on every register operand, read or written.
     fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access));
@@ -186,6 +192,14 @@ pub trait MachInst: Clone + Debug {
     /// the last call of a block that has it among its successors. False by
     /// default.
     fn lands(&self) -> bool {
+        false
+    }
+
+    /// Whether the program comes here only once something went wrong: a
+    /// trap, or a call of a function that says what did
+    /// ([`says_a_failure`]). The blocks that lead only there count for
+    /// almost nothing in the choices of the allocator. False by default.
+    fn fails(&self) -> bool {
         false
     }
 
@@ -3395,9 +3409,10 @@ fn loop_depth<I>(blocks: &[VBlock<I>]) -> Vec<u32> {
 
 /// How many times each block runs, about, for each run of the function: a
 /// loop turns ten times for each way into it, the ways out of it share what
-/// goes in, and a branch goes as often one way as the other. A loop behind
-/// a test then counts less than the code of every turn around it.
-fn frequencies<I>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
+/// goes in, and a branch goes as often one way as the other, but once in a
+/// thousand to what only fails ([`MachInst::fails`]). A loop behind a test
+/// then counts less than the code of every turn around it.
+fn frequencies<I: MachInst>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
     let n = blocks.len();
     // The order in which every block comes after those that go to it, but
     // for the edges back to a header.
@@ -3420,11 +3435,25 @@ fn frequencies<I>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
         }
         order.reverse();
     }
+    let within = |b: usize, of: fn(&I) -> bool| blocks[b].insts.iter().any(of);
+    let failed = crate::layout::cold_blocks(
+        n,
+        |b| blocks[b].succs.clone(),
+        |_| false,
+        |b| within(b, |i| i.fails() || i.lands()),
+    );
+    let failed = &failed;
+    // The ways of a block the program takes when nothing fails, or all of
+    // them where there is no other.
+    let hot = |b: usize| {
+        let some = blocks[b].succs.iter().any(|&s| !failed[s]);
+        blocks[b].succs.iter().copied().filter(move |&s| !some || !failed[s])
+    };
     // The ways out of each loop, by its header.
     let mut ways = vec![0u32; n];
     let left = |b: usize, s: usize| loops[b].iter().copied().filter(move |h| !loops[s].contains(h));
     for &b in &order {
-        for &s in &blocks[b].succs {
+        for s in hot(b) {
             left(b, s).for_each(|h| ways[h] += 1);
         }
     }
@@ -3440,9 +3469,11 @@ fn frequencies<I>(blocks: &[VBlock<I>], loops: &[Vec<usize>]) -> Vec<f64> {
         let turns = if loops[b].contains(&b) { 10.0 } else { 1.0 };
         runs[b] = (into[b] * turns).clamp(1e-3, 1e6);
         let out = |s: usize| left(b, s).max_by(|&x, &y| loops[y].len().cmp(&loops[x].len()));
-        let stay = blocks[b].succs.iter().filter(|&&s| out(s).is_none()).count();
+        let stay = hot(b).filter(|&s| out(s).is_none()).count();
+        let some = hot(b).count() < blocks[b].succs.len();
         for &s in &blocks[b].succs {
             into[s] += match out(s) {
+                _ if some && failed[s] => runs[b] * 1e-3,
                 Some(h) => entered[h] / f64::from(ways[h]),
                 None => runs[b] / stay as f64,
             };
