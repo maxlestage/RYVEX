@@ -234,6 +234,11 @@ impl Checker<'_> {
         if f.nonnull.windows(2).any(|w| w[1] <= w[0]) {
             return self.err("nonnull parameters that are not in order");
         }
+        if let Some(part) = &f.part
+            && part.params.len() != f.params.len()
+        {
+            return self.err("a part of a function says what each of its parameters is");
+        }
         if f.code_align != 0 && !f.code_align.is_power_of_two() {
             return self.err(format!("the alignment of a function is a power of two, not {}", f.code_align));
         }

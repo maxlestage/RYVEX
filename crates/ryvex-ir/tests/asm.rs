@@ -182,3 +182,23 @@ fn known_instructions_are_interpreted() {
         assert_eq!(run(&format!("{}  v4:i32x4 = vor v3, v3\n{lane}", lanes(load))), Ok(read));
     }
 }
+
+/// What a function made of a part of another says of it, in both forms; a
+/// parameter of the other it does not have is not one.
+#[test]
+fn part_of_a_function() {
+    let text =
+        "fn @f.rest(i64, ptr) -> i64 section \".text.fast\" part of @f [1, _] {\nb0:\n  v0:i64 = param 0\n  ret v0\n}";
+    let f = parse::function(text).unwrap();
+    let part = f.part.as_deref().unwrap();
+    assert_eq!((part.whole.as_str(), part.params.as_slice()), ("f", &[Some(1), None][..]));
+    assert_eq!(parse::function(&f.to_string()).unwrap(), f, "{f}");
+    assert_eq!(binary::read(&binary::function(&f)).unwrap(), f);
+    verify::function(&f).unwrap();
+    let mut other = f.clone();
+    other.part.as_mut().unwrap().params.pop();
+    assert!(verify::function(&other).is_err());
+    other.part = None;
+    assert!(!other.to_string().contains("part"));
+    assert_eq!(binary::read(&binary::function(&other)).unwrap(), other);
+}

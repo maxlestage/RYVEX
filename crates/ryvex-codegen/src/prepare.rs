@@ -166,6 +166,13 @@ impl Prepared {
             && crate::switches::in_loop(&self.cfg, b)
     }
 
+    /// The same, where the end of the first block may compute it: not that
+    /// of one whose call may go on in a landing block, which would not have
+    /// it.
+    pub fn table_made_first(&self, b: Block) -> bool {
+        self.table_in_loop(b) && !matches!(self.func.block(self.func.entry()).term, Term::Invoke(..))
+    }
+
     /// Says that the copies of the phis of `to` on the edge from `b` are
     /// made, before the branch that ends `b`: that branch reads none of
     /// these phis ([`Prepared::read`]), nor does what follows the loop,

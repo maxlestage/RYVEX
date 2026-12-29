@@ -511,3 +511,33 @@ pub fn live_in(f: &Function, cfg: &Cfg) -> Vec<Vec<Value>> {
         })
         .collect()
 }
+
+/// Whether a function computes numbers alone from the address of its
+/// arguments on the stack, which it neither reads nor gives to another: that
+/// of its frame, `__builtin_frame_address(0)`, compared with the end of the
+/// stack. Inlined, it is that of the function it goes into, as GCC and clang
+/// have it.
+pub fn only_an_address(f: &Function) -> bool {
+    let mut of_it = vec![false; f.insts.len()];
+    // The values are made before they are read, but for the phis.
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let inst = f.inst(v);
+        let mut reads = false;
+        inst.for_each_arg(|a| reads |= of_it[a.index()]);
+        match inst {
+            Inst::StackArgs(_) | Inst::Bin(..) | Inst::Cast(..) => {
+                of_it[v.index()] = reads || matches!(inst, Inst::StackArgs(_));
+            }
+            Inst::Icmp(..) => {}
+            Inst::Debug(..) => {}
+            _ if reads => return false,
+            _ => {}
+        }
+    }
+    // Nor read before in the order of the blocks.
+    f.blocks.iter().flat_map(|b| &b.insts).all(|&v| {
+        let mut reads = false;
+        f.inst(v).for_each_arg(|a| reads |= of_it[a.index()]);
+        !reads || of_it[v.index()] || matches!(f.inst(v), Inst::Icmp(..) | Inst::Debug(..))
+    })
+}

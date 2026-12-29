@@ -208,6 +208,11 @@ pub struct DataLayout {
     /// An access of any alignment costs about what an aligned one does: what
     /// is written for bytes at any address may read them by words.
     pub any_address: bool,
+    /// The registers that hold the first integers a function is given,
+    /// where a call that ends a function may be a jump and a function that
+    /// calls nothing has no frame: the optimizer puts what a function does
+    /// after an early return in a function of its own. 0: it does not.
+    pub given: u8,
 }
 
 /// The vectors of 16 bytes a target computes in registers, for the
@@ -284,6 +289,7 @@ impl DataLayout {
             small: false,
             typed_calls: false,
             any_address: false,
+            given: 0,
         }
     }
 
@@ -319,6 +325,12 @@ impl DataLayout {
     /// not.
     pub const fn with_any_address(self, any_address: bool) -> DataLayout {
         DataLayout { any_address, ..self }
+    }
+
+    /// The same layout, for a target that gives a function `given` integers
+    /// in registers ([`DataLayout::given`]).
+    pub const fn with_given(self, given: u8) -> DataLayout {
+        DataLayout { given, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.
@@ -2162,6 +2174,17 @@ impl Entry {
     }
 }
 
+/// What a function is a part of, for a debugger: the optimizer made it of
+/// the end of another (`part of @f [0, _]` after the signature in the text
+/// format).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartOf {
+    /// The function of the source.
+    pub whole: String,
+    /// For each parameter, the one of `whole` it is, if it is one.
+    pub params: Vec<Option<u32>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: String,
@@ -2253,6 +2276,8 @@ pub struct Function {
     /// text format). `None` for most functions: `.text`. An executable
     /// linked by RYVEX places it as any other.
     pub section: Option<String>,
+    /// What the function is a part of; `None` for most functions.
+    pub part: Option<Box<PartOf>>,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -2345,6 +2370,7 @@ impl Function {
             entry: Entry::default(),
             cpu: None,
             section: None,
+            part: None,
             insts: vec![],
             blocks: vec![],
             inlined: vec![],

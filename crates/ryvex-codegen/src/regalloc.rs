@@ -72,6 +72,7 @@
 //! the instruction that ends a block, after which nothing runs: a backend
 //! whose jump could need it makes two instructions of it.
 
+use crate::cut::{Cut, NEVER};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
@@ -847,6 +848,12 @@ const SAVE: f64 = 2.0;
 /// What an instruction that reads or writes a spill slot costs, about,
 /// against one on registers.
 const MEMORY: f64 = 1.5;
+/// What reading a value from its slot to a register costs [`in_blocks`],
+/// against what a read of it from memory does.
+const LOAD: f64 = 1.25;
+/// The same of a read that is part of the instruction
+/// ([`RegInfo::in_slot`]).
+const PART: f64 = (MEMORY - 1.0) / MEMORY;
 
 /// The ranges a register is taken for, by their starts.
 #[derive(Default)]
@@ -1364,12 +1371,23 @@ fn allocate_by<R: RegInfo>(
     }
 
     let fixed_in = fixed_in(code, block_start, &fixed);
-    let around = if lost {
-        Around::none(code.blocks.len())
-    } else {
-        around_loops(info, code, &home, remat, flow, &fixed_in, &mut slots)
-    };
-    let held = in_blocks(info, code, &home, &ranges, &fixed_in, &webs, runs, live_in, &around);
+    // What a value in memory finds around a loop is decided one loop at a
+    // time, and what it finds in blocks, wherever a register is left: the
+    // first may leave too little to the second.
+    let none = Around::none(code.blocks.len());
+    let held = in_blocks(info, code, &home, &ranges, &fixed_in, &webs, runs, live_in, &none);
+    let (mut around, mut held) = (none, held);
+    if !lost {
+        let mut more = slots;
+        let loops = around_loops(info, code, &home, remat, flow, &fixed_in, &mut more);
+        if loops.over.iter().any(|o| !o.is_empty()) {
+            let with = in_blocks(info, code, &home, &ranges, &fixed_in, &webs, runs, live_in, &loops);
+            let without = in_memory(info, code, &home, &around, &held, runs);
+            if in_memory(info, code, &home, &loops, &with, runs) <= without {
+                (around, held, slots) = (loops, with, more);
+            }
+        }
+    }
     let folds = fold_constants(info, code, &home, &held.over, &around.away, loops);
     let mut homes = crate::srcmap::active().then(|| Homes {
         places: home
@@ -2613,6 +2631,7 @@ fn in_blocks<R: RegInfo>(
                 _ if inst.as_move().is_some() => 0.5,
                 _ => 1.0,
             };
+            let whole = inst.clone();
             inst.regs(&mut |r, a| {
                 let mask = if r.is_virt() { bit(r.vindex()) } else { 1u128 << r.num() };
                 busy[b] |= mask;
@@ -2621,6 +2640,11 @@ fn in_blocks<R: RegInfo>(
                 }
                 if r.is_virt() && in_memory[r.vindex()] {
                     let (v, read, write) = (r.vindex(), a != Access::Def, a != Access::Use);
+                    // Part of the instruction, it is no more of them.
+                    let one = match home[v] {
+                        Home::Slot(k) if one == 1.0 && info.in_slot(&whole, *r, k).is_some() => PART,
+                        _ => one,
+                    };
                     let worth = if read {
                         one * runs[b]
                     } else if shared {
@@ -2693,11 +2717,13 @@ fn in_blocks<R: RegInfo>(
     // much its reads there are worth.
     let mut inside = vec![false; nb];
     let mut worth = vec![0f64; nb];
-    // The part of the blocks that have it each of them is of.
-    let mut group = vec![usize::MAX; nb];
+    // The number of each block among those that may have it.
+    let mut place = vec![0; nb];
     // A long function has many values in memory that live long: the work is
-    // bounded by its size.
-    let mut work = 64 * position as usize + 100_000;
+    // bounded by its size, and for the longest ones by about a tenth of a
+    // second.
+    const MOST_WORK: usize = 100_000_000;
+    let mut work = (1_000 * position as usize).min(MOST_WORK) + 100_000;
     for (_, v) in order {
         let class = code.classes[v];
         let named = &blocks_of[v];
@@ -2748,56 +2774,43 @@ fn in_blocks<R: RegInfo>(
                     runs[b]
                 }
             };
-            // The blocks at the edges that read nothing: those that carry
-            // the value nowhere, and those that would only read it sooner.
-            let mut todo: Vec<usize> = blocks.iter().copied().filter(|&b| worth[b] <= 0.0).collect();
-            while let Some(b) = todo.pop() {
-                if !inside[b] || b != 0 && succs[b].iter().chain(&preds[b]).all(|&c| inside[c]) {
+            // The blocks that give the most, each load on a way into them
+            // taken for a little more than a read: those that carry the
+            // value to its readers, if that costs less than to read it there.
+            let units = |runs: f64| (runs * 1024.0).min(1e15) as u64;
+            let mut cut = Cut::new(blocks.len());
+            for (i, &b) in blocks.iter().enumerate() {
+                place[b] = i;
+            }
+            for (i, &b) in blocks.iter().enumerate() {
+                if worth[b] > 0.0 {
+                    cut.worth(i, units(worth[b]));
+                }
+                if !live(b, v) {
                     continue;
                 }
-                let to = |inside: &[bool]| -> f64 {
-                    succs[b].iter().filter(|&&s| s != b && inside[s]).map(|&s| entry(inside, s)).sum()
-                };
-                let carries = succs[b].iter().any(|&s| s != b && inside[s] && live(s, v));
-                let with = entry(&inside, b) + to(&inside) - worth[b];
-                inside[b] = false;
-                if carries && with <= to(&inside) {
-                    inside[b] = true;
-                } else {
-                    todo.extend(succs[b].iter().chain(&preds[b]).filter(|&&c| inside[c] && worth[c] <= 0.0));
+                cut.start(i, units(LOAD * runs[b]));
+                if b == 0 {
+                    cut.from(i, None, NEVER);
+                }
+                for &u in &preds[b] {
+                    let load = if alone(&out, u, b, p) { units(LOAD * runs[u]) } else { NEVER };
+                    cut.from(i, inside[u].then(|| place[u]), load);
                 }
             }
+            work = work.saturating_sub(4 * cut.size());
+            let chosen = cut.chosen();
+            blocks.iter().zip(&chosen).for_each(|(&b, &c)| inside[b] = c);
             blocks.retain(|&b| inside[b]);
-            // Each part of what is left on its own.
-            let mut gains = vec![];
-            for &b in &blocks {
-                if group[b] != usize::MAX {
-                    continue;
-                }
-                let mut gain = 0.0;
-                let mut todo = vec![b];
-                group[b] = gains.len();
-                while let Some(b) = todo.pop() {
-                    gain += worth[b] - 1.25 * entry(&inside, b);
-                    for &c in succs[b].iter().chain(&preds[b]) {
-                        if inside[c] && group[c] == usize::MAX {
-                            group[c] = gains.len();
-                            todo.push(c);
-                        }
-                    }
-                }
-                gains.push(gain);
-            }
+            let gain: f64 = blocks.iter().map(|&b| worth[b] - LOAD * entry(&inside, b)).sum();
             for &b in &blocks {
                 inside[b] = false;
             }
-            blocks.retain(|&b| gains[std::mem::replace(&mut group[b], usize::MAX)] > 0.0);
             // A register the function does not write yet may be one it has
             // to keep for its caller.
             let new = if anywhere & 1 << p == 0 { 2.0 } else { 0.0 };
-            let gain: f64 = gains.iter().filter(|&&g| g > 0.0).sum::<f64>() - new;
-            if gain > best.as_ref().map_or(0.0, |b| b.0) {
-                best = Some((gain, p, blocks));
+            if gain - new > best.as_ref().map_or(0.0, |b| b.0) {
+                best = Some((gain - new, p, blocks));
             }
         }
         if let Some((_, p, blocks)) = best {
@@ -2856,6 +2869,72 @@ fn in_blocks<R: RegInfo>(
         }
     }
     out
+}
+
+/// What the copies and the values in memory cost, about, with the registers
+/// those have in the blocks.
+fn in_memory<R: RegInfo>(
+    info: &R,
+    code: &mut VCode<R::Inst>,
+    home: &[Home],
+    around: &Around,
+    held: &InBlocks,
+    runs: &[f64],
+) -> f64 {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Place {
+        /// Whether what is written there goes to its slot too.
+        Reg(u8, bool),
+        Slot(u32),
+        Again,
+    }
+    // Where the values are in the block looked at, by its number, where that
+    // is not their home.
+    let mut there = vec![(usize::MAX, Place::Again); home.len()];
+    let mut all = 0.0;
+    for (b, block) in code.blocks.iter_mut().enumerate() {
+        around.away[b].iter().for_each(|&(v, k)| there[v] = (b, Place::Slot(k)));
+        held.over[b].iter().for_each(|o| there[o.vreg] = (b, Place::Reg(o.reg, o.through)));
+        let place = |r: Reg| match r.is_virt() {
+            false => Place::Reg(r.num(), false),
+            true if there[r.vindex()].0 == b => there[r.vindex()].1,
+            true => match home[r.vindex()] {
+                Home::Reg(p) => Place::Reg(p, false),
+                Home::Slot(k) => Place::Slot(k),
+                Home::Remat | Home::Unset => Place::Again,
+            },
+        };
+        let moved = held.before[b].len() + held.after[b].len() + around.first[b].len() + around.last[b].len();
+        let mut cost = MEMORY * moved as f64;
+        for inst in &mut block.insts {
+            if let Some((d, s)) = inst.as_move() {
+                cost += match (place(d), place(s)) {
+                    (Place::Reg(p, through), Place::Reg(q, _)) => {
+                        f64::from(p != q) + if through { MEMORY } else { 0.0 }
+                    }
+                    (Place::Slot(k), Place::Slot(j)) if k == j => 0.0,
+                    (Place::Slot(_), Place::Slot(_)) => 2.0 * MEMORY,
+                    (Place::Again, _) => 0.0,
+                    (_, Place::Again) => 1.0,
+                    _ => MEMORY,
+                };
+                continue;
+            }
+            let whole = inst.clone();
+            inst.regs(&mut |r, a| {
+                cost += match place(*r) {
+                    Place::Reg(_, true) if a != Access::Use => MEMORY,
+                    Place::Reg(..) => 0.0,
+                    Place::Slot(k) if info.in_slot(&whole, *r, k).is_some() => MEMORY - 1.0,
+                    Place::Slot(_) if a == Access::UseDef => 2.0 * MEMORY,
+                    Place::Slot(_) => MEMORY,
+                    Place::Again => 1.0,
+                };
+            });
+        }
+        all += cost * runs[b];
+    }
+    all
 }
 
 /// What becomes of an instruction once registers are given (see

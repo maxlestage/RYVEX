@@ -40,6 +40,7 @@ pub mod blend;
 pub mod branch_protection;
 pub mod coff;
 pub mod cpu;
+pub mod cut;
 pub mod darwin;
 pub mod divconst;
 pub mod elf;
@@ -274,6 +275,11 @@ impl Arch {
             .with_selects(self.selects())
             .with_vectors(self.vectors())
             .with_typed_calls(self == Arch::Wasm32)
+            .with_given(match self {
+                Arch::Aarch64 | Arch::Riscv64 | Arch::Riscv32 => 8,
+                Arch::X86_64 => 6,
+                _ => 0,
+            })
             .with_any_address(!matches!(
                 self,
                 Arch::Riscv64 | Arch::Riscv32 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64

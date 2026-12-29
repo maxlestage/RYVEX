@@ -233,6 +233,11 @@ impl fmt::Display for Function {
         if let Some(s) = &self.section {
             write!(f, " section {}", quote(s.as_bytes()))?;
         }
+        if let Some(part) = &self.part {
+            let number = |k: &Option<u32>| k.map_or("_".to_string(), |k| k.to_string());
+            let params: Vec<String> = part.params.iter().map(number).collect();
+            write!(f, " part of {} [{}]", sym(&part.whole), params.join(", "))?;
+        }
         writeln!(f, " {{")?;
         for c in &self.inlined {
             writeln!(f, "  inlined {} in {} at {}:{}", sym(&c.callee), c.parent, c.line, c.column)?;

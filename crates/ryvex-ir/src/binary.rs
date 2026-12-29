@@ -879,10 +879,15 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     }
     // One byte, 0, for the functions with nothing at their start.
     let patchable = f.entry.patchable();
-    w.u8(u8::from(patchable) | u8::from(f.entry.fentry) << 1);
+    w.u8(u8::from(patchable) | u8::from(f.entry.fentry) << 1 | u8::from(f.part.is_some()) << 2);
     if patchable {
         w.uint(f.entry.before as u64);
         w.uint(f.entry.after as u64);
+    }
+    if let Some(part) = &f.part {
+        w.str(&part.whole);
+        w.uint(part.params.len() as u64);
+        part.params.iter().for_each(|k| w.uint(k.map_or(0, |k| u64::from(k) + 1)));
     }
 }
 
@@ -1051,13 +1056,21 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.code_align = if inline & CODE_ALIGN != 0 { read_u32(r)? } else { 0 };
     f.cpu = if inline & CPU != 0 { Some(r.str()?) } else { None };
     let entry = r.u8()?;
-    if entry > 3 {
+    if entry > 7 {
         return Err(bad());
     }
     f.entry.fentry = entry & 2 != 0;
     if entry & 1 != 0 {
         let mut count = || u16::try_from(r.uint()?).map_err(|_| bad());
         (f.entry.before, f.entry.after) = (count()?, count()?);
+    }
+    if entry & 4 != 0 {
+        let whole = r.str()?;
+        let mut params = vec![];
+        for _ in 0..r.count()? {
+            params.push(read_u32(r)?.checked_sub(1));
+        }
+        f.part = Some(Box::new(PartOf { whole, params }));
     }
     read_funclets(r, &mut f)?;
     let n = r.count()?;

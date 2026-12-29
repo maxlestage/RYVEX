@@ -599,6 +599,19 @@ impl Parser {
             f.cpu = Some(self.text()?);
         }
         f.section = self.section(&f.name)?;
+        if self.eat_word("part") {
+            if !self.eat_word("of") {
+                return self.err("expected `of`, and what the function is a part of");
+            }
+            let whole = self.symbol()?;
+            self.expect('[')?;
+            let mut params = vec![];
+            while !self.eat_punct(']') {
+                params.push(if self.eat_word("_") { None } else { Some(self.u32()?) });
+                self.eat_punct(',');
+            }
+            f.part = Some(Box::new(crate::PartOf { whole, params }));
+        }
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.quads = quads;
