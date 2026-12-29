@@ -113,8 +113,35 @@ fn attributes_not_supported() {
         57,
         "a structure in the other byte order than the target's is not supported",
     );
-    check("typedef float c __attribute__((mode(SC)));\n", 1, 37, "the mode 'SC' is not supported");
+    // What is called keeps more registers: only the function itself has to.
+    let a64 = || Options::for_target(Target::new(Arch::Aarch64, Os::Linux), Level::O0);
+    let declared = "__attribute__((aarch64_vector_pcs)) __Float32x4_t f(__Float32x4_t);\n";
+    let called = "__Float32x4_t g(__Float32x4_t x) { return f(x) + x; }\n";
+    ryvex_c::compile_str("t.c", &format!("{declared}{called}"), &a64()).expect("a call");
+    let defined = "__attribute__((aarch64_vector_pcs)) __Float32x4_t f(__Float32x4_t x) { return x; }\n";
+    check_as(a64(), defined, 1, 16, "the attribute 'aarch64_vector_pcs' is not supported");
+    check("typedef float c __attribute__((mode(SC)));\n", 1, 37, "the mode is not one of the type 'float'");
     check("typedef float c __attribute__((mode(SI)));\n", 1, 37, "the mode is not one of the type 'float'");
+}
+
+/// The names GCC gives the vectors of AArch64, which `<math.h>` reads where
+/// it is told of GCC 9 and later: those of NEON are types, those of SVE only
+/// say what a function that is elsewhere takes.
+#[test]
+fn the_vectors_of_gcc_on_aarch64() {
+    let a64 = |src: &str| {
+        ryvex_c::compile_str("t.c", src, &Options::for_target(Target::new(Arch::Aarch64, Os::Linux), Level::O0))
+    };
+    let read = "typedef __Float32x4_t f32x4; typedef __SVFloat32_t sv; typedef __SVBool_t svb;
+sv expf_sve(sv, svb); __SVFloat64_t exp_sve(__SVFloat64_t, __SVBool_t);
+_Static_assert(sizeof(__Int8x8_t) == 8 && sizeof(__Poly16x8_t) == 16 && _Alignof(__Float64x2_t) == 16, \"\");
+_Static_assert(_Generic((__Uint32x2_t){1, 2}[0], unsigned: 1, default: 0), \"\");
+f32x4 twice(f32x4 x) { return x + x; }
+";
+    a64(read).expect("the types");
+    a64("typedef __SVFloat32_t sv; sv x;\n").expect_err("an object of SVE");
+    // Nowhere else.
+    check("__Float32x4_t x;\n", 1, 1, "unknown type name '__Float32x4_t'");
 }
 
 /// The writes of `const` objects, which GCC and clang both refuse, and the

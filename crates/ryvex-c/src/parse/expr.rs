@@ -1135,7 +1135,7 @@ impl Parser {
                                 Expr::int(consteval::normalize(v.wrapping_neg(), &ty, &self.types), ty, loc)
                             }
                             ExprKind::Float(f) => mk(ExprKind::Float(-f), ty, loc),
-                            ExprKind::Quad(q) => mk(ExprKind::Quad(quad::neg(q, self.types.ld_format())), ty, loc),
+                            ExprKind::Quad(q) => mk(ExprKind::Quad(quad::neg(q, self.types.quad_format(&ty))), ty, loc),
                             _ => mk(ExprKind::Unary(UnOp::Neg, bx(e)), ty, loc),
                         },
                         _ => match e.kind {
@@ -1570,7 +1570,10 @@ impl Parser {
                         if let Some(e) = self.declared_function(&name, &sym, loc)? {
                             return Ok(e);
                         }
-                        if let Some(attribute) = self.missing_of.get(&sym) {
+                        if let Some(attribute) = self.missing_of.get(&sym)
+                            // (What it calls keeps more registers than it asks.)
+                            && &**attribute != "aarch64_vector_pcs"
+                        {
                             return err(
                                 loc,
                                 format!("'{name}' has the attribute '{attribute}', which is not supported"),
@@ -1721,6 +1724,20 @@ impl Parser {
                 );
             }
             (b, HALF)
+        } else if let Some(b) = lower.strip_suffix("f128").or_else(|| lower.strip_suffix('q')) {
+            if !self.types.float128 {
+                return err(
+                    t.loc,
+                    format!("invalid suffix on floating constant '{text}': no _Float128 on this target"),
+                );
+            }
+            (b, Type::Float128)
+        } else if let Some(b) = lower.strip_suffix("f64x").or_else(|| lower.strip_suffix('w')) {
+            (b, Type::Double(true))
+        } else if let Some(b) = ["f64", "f32x"].iter().find_map(|s| lower.strip_suffix(s)) {
+            (b, DOUBLE)
+        } else if let Some(b) = lower.strip_suffix("f32") {
+            (b, Type::Float)
         } else if let Some(b) = lower.strip_suffix('f') {
             (b, Type::Float)
         } else if let Some(b) = lower.strip_suffix('l') {
@@ -1730,7 +1747,7 @@ impl Parser {
         };
         if self.types.is_quad(&ty) {
             // The value exactly, rounded once to the 113 bits (64 for x87).
-            let Some(q) = quad::parse(body, self.types.ld_format()) else {
+            let Some(q) = quad::parse(body, self.types.quad_format(&ty)) else {
                 return err(t.loc, format!("invalid floating constant '{text}'"));
             };
             return Ok(mk(ExprKind::Quad(q), ty, t.loc));
@@ -1841,7 +1858,7 @@ impl Parser {
         let c = self.unpromoted(c);
         let mut chosen = None;
         let mut default = None;
-        let mut before: Vec<(Type, Cv)> = vec![];
+        let mut before: Vec<(Type, Cv, bool)> = vec![];
         while self.eat(",") {
             if self.is("default") {
                 if default.is_some() {
@@ -1855,12 +1872,29 @@ impl Parser {
             // A value has no qualifiers of its own: a type that has some
             // is never that of one.
             let at = self.loc();
+            // `_Float32` is a type of its own for GCC, and `float` here: of
+            // the two, the association of `float` is the one.
+            let word = self.float_names.contains(&self.pos);
             let (ty, quals) = self.qualified_type_name()?;
-            if before.iter().any(|(t, cv)| *cv == quals.cv() && self.types.compatible(t, &ty)) {
+            let same = before.iter().position(|(t, cv, _)| *cv == quals.cv() && self.types.compatible(t, &ty));
+            if let Some(i) = same
+                && (word || before[i].2)
+            {
+                self.expect(":")?;
+                let e = self.assign_expr()?;
+                if !word {
+                    if quals.cv() == Cv::NONE && !quals.restrict && self.types.compatible(&ty, &c.ty) {
+                        chosen = Some(e);
+                    }
+                    before[i].2 = false;
+                }
+                continue;
+            }
+            if same.is_some() {
                 let name = self.types.name(&ty);
                 return err(at, format!("two associations of _Generic have compatible types, the second '{name}'"));
             }
-            before.push((ty.clone(), quals.cv()));
+            before.push((ty.clone(), quals.cv(), word));
             let of_value = quals.cv() == Cv::NONE && !quals.restrict;
             self.expect(":")?;
             let e = self.assign_expr()?;
@@ -1877,6 +1911,10 @@ impl Parser {
 
     /// Builtins, and the names that are not declared.
     fn builtin(&mut self, name: &str, loc: Loc) -> Result<Expr> {
+        let name = match name.strip_suffix('q') {
+            Some(n) if crate::has::is_quad_builtin(name, Target::new(self.arch, self.os)) => &format!("{n}f128"),
+            _ => name,
+        };
         match name {
             "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__" => {
                 // Out of the functions, what GCC gives.
@@ -2165,7 +2203,11 @@ impl Parser {
             | "__builtin_nanl"
             | "__builtin_nans"
             | "__builtin_nansf"
-            | "__builtin_nansl" => {
+            | "__builtin_nansl"
+            | "__builtin_huge_valf128"
+            | "__builtin_inff128"
+            | "__builtin_nanf128"
+            | "__builtin_nansf128" => {
                 self.expect("(")?;
                 // The payload of a NaN: the integer of its string, as
                 // strtoull reads it in base 0 (none where it reads none).
@@ -2185,6 +2227,8 @@ impl Parser {
                     "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" | "__builtin_nans" => DOUBLE,
                     _ if name.ends_with("f16") && self.types.half => HALF,
                     _ if name.ends_with("f16") => return err(loc, "no _Float16 on this target"),
+                    _ if name.ends_with("f128") && self.types.float128 => Type::Float128,
+                    _ if name.ends_with("f128") => return err(loc, "no _Float128 on this target"),
                     _ if name.ends_with('f') => Type::Float,
                     _ => Type::Double(true),
                 };
@@ -2203,7 +2247,7 @@ impl Parser {
                     return Ok(mk(ExprKind::Union(Box::new(Init { items })), ty, loc));
                 }
                 if self.types.is_quad(&ty) {
-                    let f = self.types.ld_format();
+                    let f = self.types.quad_format(&ty);
                     let v = if signaling { quad::signaling_nan(payload, f) } else { quad::nan(payload, f) };
                     return Ok(mk(ExprKind::Quad(v), ty, loc));
                 }
@@ -2355,6 +2399,9 @@ impl Parser {
             "fabs" => found = Some((Builtin::Fabs, vec![DOUBLE], DOUBLE)),
             "fabsl" => found = Some((Builtin::Fabs, vec![Type::Double(true)], Type::Double(true))),
             "fabsf" => found = Some((Builtin::Fabs, vec![Type::Float], Type::Float)),
+            "fabsf128" if self.types.float128 => {
+                found = Some((Builtin::Fabs, vec![Type::Float128], Type::Float128));
+            }
             "fabsf16" if self.types.half => found = Some((Builtin::Fabs, vec![HALF], HALF)),
             _ => {}
         }

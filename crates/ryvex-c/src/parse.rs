@@ -26,6 +26,7 @@ mod atomic;
 mod complex;
 mod expr;
 mod fortify;
+mod gnu;
 mod library;
 mod neon;
 mod simd;
@@ -43,7 +44,8 @@ use crate::quad;
 use crate::sanitize::Checks;
 use crate::types::*;
 use fortify::{FnExtra, Overload};
-pub(crate) use library::{HALF_NAMES, library_name};
+pub(crate) use gnu::is_gnu_builtin;
+pub(crate) use library::{HALF_NAMES, is_quad_function, library_name};
 use ryvex_codegen::cpu::{self, Features};
 use ryvex_codegen::{Arch, Os, Target, half};
 use ryvex_ir::{Inline, Linkage};
@@ -122,6 +124,8 @@ const KEYWORDS: &[&str] = &[
     "__auto_type",
     "_BitInt",
     "_Float16",
+    "__float128",
+    "__float80",
     "__fp16",
     "__real__",
     "__imag__",
@@ -175,6 +179,8 @@ const DECL_START: &[&str] = &[
     "__auto_type",
     "_BitInt",
     "_Float16",
+    "__float128",
+    "__float80",
     "__fp16",
 ];
 
@@ -412,6 +418,8 @@ enum VectorAttr {
     /// `mode(DI)`, `mode(SF)`... of a scalar: not a vector, but an integer or
     /// a float of that many bytes, in place of the type.
     Scalar(bool),
+    /// `mode(DC)`...: the `_Complex` type whose parts have that many bytes.
+    Complex,
 }
 
 impl Attrs {
@@ -643,6 +651,9 @@ pub struct Parser {
     gnu_inline: HashSet<Rc<str>>,
     /// The unit is read as C23 ([`crate::Standard::C23`]).
     c23: bool,
+    /// The places of the words `_Float32`, `_Float64`..., read as `float`,
+    /// `double`... ([`Parser::float_words`]).
+    float_names: HashSet<usize>,
     dialect: Dialect,
     /// The initializer of the object being declared, read already to give
     /// it its type (`auto x = 1.5;`): what its declaration initializes it
@@ -685,8 +696,13 @@ fn scalar_mode(name: &str, types: &Types) -> Option<(u64, bool)> {
         "HF" if types.half => (2, true),
         "SF" => (4, true),
         "DF" => (8, true),
-        "XF" if types.size(&Type::Double(true)) != 8 && !types.quad => (types.size(&Type::Double(true)), true),
-        "TF" if types.quad => (16, true),
+        "XF" if types.x87 => (10, true),
+        "TF" if types.float128 => (16, true),
+        // Those of a `_Complex` type, by the bytes of a part.
+        "SC" => (4, true),
+        "DC" => (8, true),
+        "XC" if types.x87 => (10, true),
+        "TC" if types.float128 => (16, true),
         _ => return None,
     })
 }
@@ -823,6 +839,9 @@ pub fn parse_packed(
     p.said_lines = pragmas.lines;
     p.dialect = dialect;
     p.char_signed = dialect.char_signed.unwrap_or(p.char_signed);
+    if dialect.float_words {
+        p.float_words();
+    }
     if dialect.c23 {
         p.c23_words();
     }
@@ -906,6 +925,7 @@ impl Parser {
                     && (matches!(os, Os::Macos | Os::Freebsd(_)) || target.is_android()),
                 long_double_refused: crate::abi::long_double_refused(target),
                 soft_float: target.softfp(),
+                float128: crate::abi::has_float128(target),
                 half: crate::types::has_half(arch),
                 fp16: matches!(arch, Arch::Aarch64 | Arch::Armv7),
                 half_excess: arch != Arch::Aarch64,
@@ -971,6 +991,7 @@ impl Parser {
             known_calls: HashSet::new(),
             gnu_inline: HashSet::new(),
             c23: false,
+            float_names: HashSet::new(),
             dialect: Dialect::default(),
             diagnostics: vec![],
             system_files: vec![],
@@ -987,7 +1008,55 @@ impl Parser {
                 p.declare(name.into(), Sym::Typedef(Type::int(IntKind::Int128, signed), Quals::default(), None));
             }
         }
+        if arch == Arch::Aarch64 && !matches!(os, Os::Windows | Os::Macos) {
+            p.declare_vectors();
+        }
         p
+    }
+
+    /// The names GCC gives the types of the vectors of AArch64, which
+    /// `<math.h>` of the GNU C library reads: those of NEON, and those of SVE,
+    /// whose size the processor alone knows, as the types of functions that
+    /// are elsewhere.
+    fn declare_vectors(&mut self) {
+        let int = Type::int;
+        let elements = [
+            ("Int8", int(IntKind::Char, true), 1),
+            ("Int16", int(IntKind::Short, true), 2),
+            ("Int32", int(IntKind::Int, true), 4),
+            ("Int64", int(IntKind::Long, true), 8),
+            ("Uint8", int(IntKind::Char, false), 1),
+            ("Uint16", int(IntKind::Short, false), 2),
+            ("Uint32", int(IntKind::Int, false), 4),
+            ("Uint64", int(IntKind::Long, false), 8),
+            ("Poly8", int(IntKind::Char, false), 1),
+            ("Poly16", int(IntKind::Short, false), 2),
+            ("Poly64", int(IntKind::Long, false), 8),
+            ("Float16", Type::Half(true), 2),
+            ("Float32", Type::Float, 4),
+            ("Float64", Type::Double(false), 8),
+        ];
+        for (name, of, size) in elements {
+            for bytes in [8, 16] {
+                let n = bytes / size;
+                let vector = Type::Vector(Rc::new(of.clone()), n, bytes);
+                // Of one element, the names GCC has.
+                if n > 1 || matches!(name, "Int64" | "Uint64" | "Float64" | "Poly64") {
+                    self.declare(format!("__{name}x{n}_t").into(), Sym::Typedef(vector, Quals::default(), None));
+                }
+            }
+            if !name.starts_with("Poly") {
+                self.declare_unsized(&format!("__SV{name}_t"));
+            }
+        }
+        self.declare_unsized("__SVBool_t");
+    }
+
+    /// The name of a type of the compiler that no object has.
+    fn declare_unsized(&mut self, name: &str) {
+        let name: Rc<str> = name.into();
+        let id = self.new_record(Some(name.clone()), false);
+        self.declare(name, Sym::Typedef(Type::Record(id), Quals::default(), None));
     }
 
     // --- Tokens ---
@@ -1070,6 +1139,38 @@ impl Parser {
 
     fn is_keyword(&self, word: &str) -> bool {
         KEYWORDS.contains(&word) || self.c23 && C23_KEYWORDS.contains(&word)
+    }
+
+    /// The names of floating types that GCC has as words since its version 7
+    /// (TS 18661-3), for a unit told of one ([`Options::gnuc_version`]):
+    /// those of the types they are the formats of. (glibc declares them
+    /// itself for an older one.)
+    fn float_words(&mut self) {
+        for (i, t) in self.toks.iter_mut().enumerate() {
+            if t.kind != Kind::Ident {
+                continue;
+            }
+            // `__builtin_sqrtf64` is `__builtin_sqrt`, and so on.
+            if let Some(name) = t.text.strip_prefix("__builtin_") {
+                let named = [("f32", "f"), ("f64", ""), ("f32x", ""), ("f64x", "l")]
+                    .iter()
+                    .find_map(|(end, own)| Some((name.strip_suffix(end)?, own)))
+                    .filter(|(n, _)| library::is_quad_function(n) || matches!(*n, "fabs" | "huge_val" | "inf" | "nan" | "nans"));
+                if let Some((name, own)) = named {
+                    t.text = format!("__builtin_{name}{own}").into();
+                }
+                continue;
+            }
+            let word = match &*t.text {
+                "_Float32" => "float",
+                "_Float64" | "_Float32x" => "double",
+                "_Float64x" if self.types.size(&Type::Double(true)) > 8 => "__float80",
+                "_Float128" if self.types.float128 => "__float128",
+                _ => continue,
+            };
+            self.float_names.insert(i);
+            t.text = word.into();
+        }
     }
 
     /// Reads the unit as C23: its new words, the type of `nullptr`.
@@ -1798,7 +1899,7 @@ impl Parser {
         Ok(match consteval::eval(e, &self.types) {
             Some(consteval::Const::Int(v)) => Some(Expr::int(v, ty.clone(), loc)),
             Some(consteval::Const::Float(f)) => Some(Expr::new(ExprKind::Float(f), ty.clone(), loc)),
-            Some(consteval::Const::Quad(q)) => Some(Expr::new(ExprKind::Quad(q), ty.clone(), loc)),
+            Some(consteval::Const::Quad(q, _)) => Some(Expr::new(ExprKind::Quad(q), ty.clone(), loc)),
             _ => None,
         })
     }
@@ -1900,10 +2001,7 @@ impl Parser {
         self.pos += 1;
         self.expect("(")?;
         self.expect("(")?;
-        loop {
-            if self.is(")") {
-                break;
-            }
+        while !self.at_end() && !self.is(")") {
             if self.eat(",") {
                 continue;
             }
@@ -1958,10 +2056,7 @@ impl Parser {
     fn std_attributes(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.expect("[")?;
         self.expect("[")?;
-        loop {
-            if self.is("]") {
-                break;
-            }
+        while !self.at_end() && !self.is("]") {
             if self.eat(",") {
                 continue;
             }
@@ -2040,7 +2135,9 @@ impl Parser {
                 let Some((bytes, float)) = scalar_mode(&mode.text, &self.types) else {
                     return err(mode.loc, format!("the mode '{}' is not supported", mode.text));
                 };
-                attrs.vector = Some((bytes, VectorAttr::Scalar(float), mode.loc));
+                let parts = mode.text.trim_matches('_').len() == 2 && mode.text.trim_matches('_').ends_with('C');
+                let kind = if parts { VectorAttr::Complex } else { VectorAttr::Scalar(float) };
+                attrs.vector = Some((bytes, kind, mode.loc));
                 self.expect(")")?;
             } else if name == "target" && matches!(self.arch, Arch::X86_64 | Arch::I686 | Arch::Aarch64) {
                 self.pos += 1;
@@ -2283,6 +2380,8 @@ impl Parser {
             "fastcall" | "stdcall" | "thiscall" => self.arch == Arch::I686,
             "vectorcall" => matches!(self.arch, Arch::I686 | Arch::X86_64),
             "pcs" => self.arch == Arch::Armv7,
+            // On a function that is elsewhere, nothing is to do.
+            "aarch64_vector_pcs" => self.arch == Arch::Aarch64,
             // The compilers have it for these architectures.
             "interrupt" | "interrupt_handler" => {
                 let has = matches!(self.arch, Arch::X86_64 | Arch::Riscv64 | Arch::Riscv32);
@@ -2412,6 +2511,8 @@ impl Parser {
         let mut bitint: Option<(u32, Loc)> = None;
         // A float of 16 bits, whether it is `__fp16`.
         let mut half: Option<bool> = None;
+        // `__float128`, or `__float80`.
+        let mut quad: Option<Type> = None;
         loop {
             if self.at_end() {
                 break;
@@ -2520,6 +2621,16 @@ impl Parser {
                         return err(t.loc, "invalid combination of type specifiers");
                     }
                 }
+                "__float128" | "__float80" => {
+                    let float128 = &*t.text == "__float128";
+                    let there = if float128 { self.types.float128 } else { self.types.size(&Type::Double(true)) > 8 };
+                    if !there {
+                        return err(t.loc, format!("{} is not supported on this target", t.text));
+                    }
+                    if quad.replace(if float128 { Type::Float128 } else { Type::Double(true) }).is_some() {
+                        return err(t.loc, "invalid combination of type specifiers");
+                    }
+                }
                 "signed" => signed += 1,
                 "unsigned" => unsigned += 1,
                 "_Complex" => complex += 1,
@@ -2610,6 +2721,9 @@ impl Parser {
             self.pos += 1;
         }
         let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
+        if quad.is_some() && (counted > 0 || other.is_some() || bitint.is_some() || half.is_some() || complex > 1) {
+            return err(loc, "invalid combination of type specifiers");
+        }
         if complex > 0 && (complex > 1 || other.is_some() || int128 > 0 || bitint.is_some()) {
             return err(loc, "invalid combination of type specifiers with _Complex");
         }
@@ -2625,6 +2739,10 @@ impl Parser {
         // `_Complex` alone, as GCC and clang have it.
         if complex > 0 && counted == 0 {
             double = 1;
+        }
+        let part = quad.clone().filter(|_| complex > 0);
+        if complex == 0 && quad.is_some() {
+            other = quad;
         }
         let counted = counted + complex;
         if let Some((n, nloc)) = bitint {
@@ -2727,10 +2845,11 @@ impl Parser {
             }
         };
         let ty = if complex > 0 {
+            let ty = part.unwrap_or(ty);
             let Some(ty) = Type::complex(&ty) else {
                 return err(loc, format!("'_Complex {}' is invalid", self.types.name(&ty)));
             };
-            if attrs.vector.is_some() {
+            if attrs.vector.is_some_and(|v| v.1 != VectorAttr::Complex) {
                 return err(loc, "a mode or a vector of _Complex numbers is not supported");
             }
             ty
@@ -2760,6 +2879,14 @@ impl Parser {
                 let ret = self.vector_type(f.ret.clone(), vector)?;
                 Type::Func(Rc::new(FuncType { ret, ..(*f).clone() }))
             }
+            old if kind == VectorAttr::Complex => {
+                let Some(part) = old.complex_part().filter(|p| p.is_float()) else {
+                    let name = self.types.name(&old);
+                    return err(loc, format!("the mode is not one of the type '{name}'"));
+                };
+                let part = self.vector_type(part.clone(), Some((n, VectorAttr::Scalar(true), loc)))?;
+                Type::complex(&part).expect("a floating type")
+            }
             old if matches!(kind, VectorAttr::Scalar(_)) => {
                 let float = kind == VectorAttr::Scalar(true);
                 match (&old, n) {
@@ -2778,7 +2905,14 @@ impl Parser {
                     (Type::Float | Type::Double(_), 2) if float => HALF,
                     (Type::Float | Type::Double(_), 4) if float => Type::Float,
                     (Type::Float | Type::Double(_), 8) if float => Type::Double(false),
-                    (Type::Float | Type::Double(_), _) if float => Type::Double(true),
+                    (Type::Float | Type::Double(_), 10) if float => Type::Double(true),
+                    (Type::Float | Type::Double(_), _) if float => {
+                        if self.types.x87 {
+                            Type::Float128
+                        } else {
+                            Type::Double(true)
+                        }
+                    }
                     _ => {
                         let name = self.types.name(&old);
                         return err(loc, format!("the mode is not one of the type '{name}'"));
@@ -2789,7 +2923,7 @@ impl Parser {
                 let what = match kind {
                     VectorAttr::Ext => "ext_vector_type",
                     VectorAttr::Size => "vector_size",
-                    VectorAttr::Mode(..) | VectorAttr::Scalar(_) => "mode",
+                    VectorAttr::Mode(..) | VectorAttr::Scalar(_) | VectorAttr::Complex => "mode",
                 };
                 let ok = match &elem {
                     Type::Int(k, _, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
@@ -5819,6 +5953,22 @@ mod tests {
         assert_eq!(offs, [0, 4, 8, 12, 20]);
         let m: Vec<u64> = global(&u, "m").init.as_ref().unwrap().items.iter().map(|i| i.offset).collect();
         assert_eq!(m, [0, 4, 8, 12]);
+    }
+
+    /// A file cut anywhere is an error, and ends.
+    #[test]
+    fn files_that_are_cut() {
+        let whole = "__attribute__((unused, aligned(8))) static int a[(2)] = {1, [1] = 2};\n\
+                     struct __attribute__((packed)) s { int x : 3; [[deprecated(\"d\")]] int y; };\n\
+                     [[gnu::const, nodiscard]] int f(int n, ...) __attribute__((format(printf, 1, 2)));\n\
+                     int g(void) { __asm__ volatile(\"\" : : \"r\"(1) : \"memory\"); return _Generic(1, int: ({ 2; })); }\n";
+        for n in 1..whole.len() {
+            let _ = parse_src(&whole[..n]);
+            let _ = parse23(&whole[..n]);
+        }
+        for cut in ["__attribute__((", "__attribute__((unused", "int f(void) __attribute__((aligned(8", "[[nodiscard"] {
+            assert!(parse23(cut).is_err(), "{cut}");
+        }
     }
 
     #[test]

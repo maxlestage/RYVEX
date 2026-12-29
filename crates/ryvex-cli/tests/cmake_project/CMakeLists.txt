@@ -1,13 +1,12 @@
 # A small CMake project. The tests of ryvex-cli configure it with
 # CC="ryvex cc" and with the system's compiler, build it and run its
 # tests with ctest: the same header, the same output. The sources are those
-# of tests/autoconf_project. CMake knows RYVEX as
-# a compiler it does not identify: the checks and the targets work, but
-# CMAKE_C_STANDARD is not passed and target_compile_features is refused.
+# of tests/autoconf_project. CMake takes RYVEX for GCC 14.2 (__GNUC__), and
+# passes it the options of GCC.
 cmake_minimum_required(VERSION 3.10)
 project(ryvex_probe VERSION 1.0 LANGUAGES C)
 
-# Refused to a compiler that is known not to have it, as GCC 4.2.1.
+# Refused to a compiler that is known not to have it.
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
@@ -39,6 +38,10 @@ configure_file(config.h.in config.h)
 add_library(probe STATIC ${SRC}/probe.c)
 target_include_directories(probe PUBLIC ${CMAKE_CURRENT_BINARY_DIR} ${SRC})
 target_compile_definitions(probe PUBLIC HAVE_CONFIG_H)
+target_compile_features(probe PUBLIC c_std_11)
+if(COMMAND target_precompile_headers)
+  target_precompile_headers(probe PRIVATE ${SRC}/probe.h <string.h>)
+endif()
 if(HAVE_LIBM)
   target_link_libraries(probe PUBLIC m)
 endif()

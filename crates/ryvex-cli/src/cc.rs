@@ -545,6 +545,10 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
         let mut rule_target = PathBuf::from(&object_name);
         if line.stage == Stage::Syntax {
             // Checked: nothing is written.
+        } else if line.precompiles {
+            let out = line.out.clone().unwrap_or_else(|| PathBuf::from(format!("{name}.gch")));
+            write_text(&out, "A mark of RYVEX: this header is read where it is included.\n")?;
+            rule_target = out;
         } else if line.stage == Stage::Assembly {
             if let Err(e) = optimize(&mut compiled, key.as_deref(), opts, &mut incremental) {
                 return failed(&e);

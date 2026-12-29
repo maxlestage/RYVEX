@@ -160,8 +160,8 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
 /// what they only give GCC and clang: the checks of `_FORTIFY_SOURCE`
 /// (see `include/glibc/cdefs.h`), the macros of `<math.h>` that tell the
 /// class of a float, `register_t`, `strdupa`. With `__GNUC__`
-/// ([`Options::gnuc_version`]) too: they know GCC 4.2.1 as too old for a
-/// part of these, and clang by its own name.
+/// ([`Options::gnuc_version`]) of an old GCC too, which they know as too old
+/// for a part of these, where they know clang by its own name.
 const GLIBC_HEADERS: &[(&str, &str)] = &[
     ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
     ("math.h", include_str!("../include/glibc/math.h")),
@@ -806,6 +806,10 @@ pub fn predefined(target: Target) -> String {
     // `__int128` is there on the 64-bit targets, and `_BitInt` as wide.
     if !ilp32 {
         s.push_str("#define __SIZEOF_INT128__ 16\n");
+    }
+    s.push_str("#define __builtin_FILE() __FILE__\n#define __builtin_LINE() __LINE__\n");
+    if crate::abi::has_float128_word(target) {
+        s.push_str("#define __FLOAT128__ 1\n#define __SIZEOF_FLOAT128__ 16\n");
     }
     if crate::types::has_half(arch) {
         for (name, value) in HALF_MACROS {
@@ -1742,6 +1746,8 @@ impl Preprocessor {
         let mut lines = vec![];
         for (name, m) in &self.macros {
             let line = match m {
+                // Builtins, for GCC.
+                _ if name.starts_with("__builtin_") => continue,
                 Macro::Object(body) if body.is_empty() => format!("#define {name}"),
                 Macro::Object(body) => format!("#define {name} {}", text(body)),
                 Macro::Function(f) => {

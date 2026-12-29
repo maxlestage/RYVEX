@@ -85,7 +85,7 @@ const PLAIN: &[(&str, &str)] = &[
 /// `<complex.h>` are here too.
 const MATH: &[(&str, &str)] = &[
     ("x:x", "acos acosh asin asinh atan atanh cbrt cos cosh erf erfc exp exp10 exp2 expm1 lgamma log log10"),
-    ("x:x", "log1p log2 logb sin sinh sqrt tan tanh tgamma"),
+    ("x:x", "log1p log2 logb significand sin sinh sqrt tan tanh tgamma"),
     ("x:x", "ceil floor nearbyint rint round roundeven trunc"),
     ("x:xx", "atan2 copysign fdim fmax fmaximum_num fmin fminimum_num fmod hypot nextafter pow remainder"),
     ("x:xxx", "fma"),
@@ -107,6 +107,19 @@ const MATH: &[(&str, &str)] = &[
 /// The prototype of `name` in a table.
 fn prototype(table: &[(&'static str, &str)], name: &str) -> Option<&'static str> {
     table.iter().find(|(_, names)| names.split(' ').any(|n| n == name)).map(|p| p.0)
+}
+
+/// The prototype of a function of `<math.h>` that there is on `_Float128`
+/// too, with `f128` at the end of its name, and on the other types of
+/// TS 18661-3.
+fn quad_prototype(name: &str) -> Option<&'static str> {
+    prototype(MATH, name).filter(|_| !matches!(name, "nexttoward" | "significand"))
+}
+
+/// Whether `name` is a function of `<math.h>` that there is on `_Float128`,
+/// `_Float64` and the like.
+pub(crate) fn is_quad_function(name: &str) -> bool {
+    quad_prototype(name).is_some()
 }
 
 /// The functions of `<math.h>` that have a builtin on `_Float16`, whose name
@@ -132,6 +145,8 @@ impl Parser {
             (s, DOUBLE)
         } else if let Some(s) = name.strip_suffix('f').and_then(|n| prototype(MATH, n)) {
             (s, Type::Float)
+        } else if let Some(s) = name.strip_suffix("f128").and_then(quad_prototype).filter(|_| self.types.float128) {
+            (s, Type::Float128)
         } else {
             (name.strip_suffix('l').and_then(|n| prototype(MATH, n))?, Type::Double(true))
         };
@@ -336,6 +351,9 @@ impl Parser {
         if let Some(e) = self.half_builtin(base, loc)? {
             return Ok(Some(e));
         }
+        if let Some(e) = self.gnu_builtin(base, loc)? {
+            return Ok(Some(e));
+        }
         let nothing = |p: &Parser| p.cast(Expr::int(0, INT, loc), &Type::Void);
         let pointer = Type::ptr(Type::Void);
         Ok(Some(match base {
@@ -492,7 +510,7 @@ impl Parser {
                 let (t, sym) = match base {
                     "powi" => (DOUBLE, "__powidf2"),
                     "powif" => (Type::Float, "__powisf2"),
-                    _ => match self.types.ld_format() {
+                    _ => match self.types.quad_format(&Type::Double(true)) {
                         _ if self.types.size(&Type::Double(true)) == 8 => (Type::Double(true), "__powidf2"),
                         f if f == crate::quad::X87 => (Type::Double(true), "__powixf2"),
                         _ => (Type::Double(true), "__powitf2"),

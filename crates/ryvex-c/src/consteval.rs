@@ -17,7 +17,7 @@ pub enum Const {
     Int(u128),
     Float(f64),
     /// A `long double` of 128 bits: its bits.
-    Quad(u128),
+    Quad(u128, quad::Format),
     /// The address of a symbol plus a byte offset.
     Addr(Rc<str>, i64),
 }
@@ -117,22 +117,22 @@ pub fn float_bits(f: f64, ty: &Type) -> (u128, quad::Format) {
 
 pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
-    let ld = types.ld_format();
     match &e.kind {
         ExprKind::Int(v) => int(*v),
         ExprKind::Float(f) if types.is_quad(&e.ty) => {
-            Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, types.ld_format())))
+            let to = types.quad_format(&e.ty);
+            Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, to), to))
         }
         ExprKind::Float(f) => Some(Const::Float(rounded(*f, &e.ty))),
-        ExprKind::Quad(q) => Some(Const::Quad(*q)),
+        ExprKind::Quad(q) => Some(Const::Quad(*q, types.quad_format(&e.ty))),
         ExprKind::Cast(x) => cast(eval(x, types)?, &x.ty, &e.ty, types),
         ExprKind::Unary(op, x) => {
             let c = eval(x, types)?;
             match (op, c) {
                 (UnOp::Neg, Const::Int(v)) => int(v.wrapping_neg()),
                 (UnOp::Neg, Const::Float(f)) => Some(Const::Float(-f)),
-                (UnOp::Neg, Const::Quad(q)) => Some(Const::Quad(quad::neg(q, ld))),
-                (UnOp::LogNot, Const::Quad(q)) => int(quad::is_zero(q, ld) as u128),
+                (UnOp::Neg, Const::Quad(q, f)) => Some(Const::Quad(quad::neg(q, f), f)),
+                (UnOp::LogNot, Const::Quad(q, f)) => int(quad::is_zero(q, f) as u128),
                 (UnOp::BitNot, Const::Int(v)) => int(!v),
                 (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u128),
                 (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u128),
@@ -165,14 +165,14 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                     }
                     Some(Const::Float(arith_float(*op, x, y, e.ty == Type::Float)?))
                 }
-                (Const::Quad(x), Const::Quad(y)) => {
+                (Const::Quad(x, f), Const::Quad(y, _)) => {
                     let op = match op {
                         BinOp::Add => quad::Op::Add,
                         BinOp::Sub => quad::Op::Sub,
                         BinOp::Mul => quad::Op::Mul,
                         BinOp::Div => quad::Op::Div,
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                            let ord = quad::compare(x, y, ld);
+                            let ord = quad::compare(x, y, f);
                             let truth = match op {
                                 BinOp::Eq => ord.is_some_and(|o| o.is_eq()),
                                 BinOp::Ne => ord.is_none_or(|o| o.is_ne()),
@@ -185,7 +185,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                         }
                         _ => return None,
                     };
-                    Some(Const::Quad(quad::arith(op, x, y, ld)))
+                    Some(Const::Quad(quad::arith(op, x, y, f), f))
                 }
                 (Const::Addr(s, o), Const::Addr(t, p)) if s == t => match op {
                     BinOp::Eq => int((o == p) as u128),
@@ -220,7 +220,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             match eval(p, types)? {
                 Const::Int(v) => int((v as u64).wrapping_add(delta as u64) as u128),
                 Const::Addr(s, o) => Some(Const::Addr(s, o.wrapping_add(delta))),
-                Const::Float(_) | Const::Quad(_) => None,
+                Const::Float(_) | Const::Quad(..) => None,
             }
         }
         ExprKind::PtrDiff(a, b, scale) => match (eval(a, types)?, eval(b, types)?) {
@@ -271,7 +271,7 @@ fn classify(op: Builtin, args: &[Expr], types: &Types) -> Option<i64> {
     // The bits of an operand, and their format.
     let bits = |e: &Expr| match eval(e, types)? {
         Const::Float(f) => Some(float_bits(f, &e.ty)),
-        Const::Quad(q) => Some((q, types.ld_format())),
+        Const::Quad(q, f) => Some((q, f)),
         _ => None,
     };
     let is = |(b, f): (u128, quad::Format), class| quad::is(b, class, f);
@@ -383,7 +383,7 @@ fn truth(c: &Const, types: &Types) -> Option<bool> {
     match c {
         Const::Int(v) => Some(*v != 0),
         Const::Float(f) => Some(*f != 0.0),
-        Const::Quad(q) => Some(!quad::is_zero(*q, types.ld_format())),
+        Const::Quad(q, f) => Some(!quad::is_zero(*q, *f)),
         // That of a weak symbol may be null.
         Const::Addr(s, _) => (!types.weak.contains(s)).then_some(true),
     }
@@ -397,7 +397,7 @@ fn address(e: &Expr, types: &Types) -> Option<Const> {
         ExprKind::Member(base, f) if f.bits.is_none() => match address(base, types)? {
             Const::Addr(s, o) => Some(Const::Addr(s, o + f.offset as i64)),
             Const::Int(v) => Some(Const::Int((v as u64).wrapping_add(f.offset) as u128)),
-            Const::Float(_) | Const::Quad(_) => None,
+            Const::Float(_) | Const::Quad(..) => None,
         },
         ExprKind::Deref(p) => eval(p, types),
         _ => None,
@@ -450,7 +450,6 @@ pub fn binary_int(op: BinOp, x: u128, y: u128, t: &Type, types: &Types) -> Optio
 
 /// Converts a constant from one type to another.
 pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
-    let ld = types.ld_format();
     if to.is_void() {
         return Some(Const::Int(0));
     }
@@ -458,15 +457,17 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
         return truth(&c, types).map(|b| Const::Int(b as u128));
     }
     if types.is_quad(to) {
-        return Some(Const::Quad(match c {
+        let ld = types.quad_format(to);
+        let q = match c {
             Const::Int(v) => quad::from_int(v, from.is_signed() || from.is_pointer(), ld),
             Const::Float(f) => quad::convert(f.to_bits() as u128, quad::DOUBLE, ld),
-            Const::Quad(q) => q,
+            Const::Quad(q, f) => quad::convert(q, f, ld),
             Const::Addr(..) => return None,
-        }));
+        };
+        return Some(Const::Quad(q, ld));
     }
     match c {
-        Const::Quad(q) => {
+        Const::Quad(q, ld) => {
             if to.is_float() {
                 let f = match to {
                     Type::Half(_) => half::to_f64(quad::convert(q, ld, quad::HALF) as u16),

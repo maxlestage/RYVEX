@@ -162,7 +162,7 @@ impl FnGen<'_> {
     /// Whether the type of the parts has bytes that say nothing of its
     /// value.
     fn padded(&self, part: &Type) -> bool {
-        self.types.x87 && self.types.is_quad(part)
+        self.types.is_x87(part)
     }
 
     /// `atomic_compare_exchange`: whether it wrote.

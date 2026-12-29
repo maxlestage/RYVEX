@@ -629,7 +629,7 @@ fn constant_parts<'i>(init: &'i Init, types: &Types) -> Cow<'i, Init> {
                 let kind = match c {
                     Const::Int(v) => ExprKind::Int(v),
                     Const::Float(f) => ExprKind::Float(f),
-                    Const::Quad(q) => ExprKind::Quad(q),
+                    Const::Quad(q, _) => ExprKind::Quad(q),
                     Const::Addr(..) => unreachable!("a number"),
                 };
                 let offset = item.offset + i as u64 * types.size(part);
@@ -675,8 +675,8 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
                         // Of x87: its 10 bytes, zeros after them.
-                        Const::Quad(q) => {
-                            let q = crate::quad::memory(q, types.ld_format());
+                        Const::Quad(q, f) => {
+                            let q = crate::quad::memory(q, f);
                             bytes[off..off + n].copy_from_slice(&int_bytes(q, n, big));
                         }
                         Const::Float(f) => {
@@ -2187,7 +2187,7 @@ impl<'a> FnGen<'a> {
     /// Whether the functions of libgcc have a `long double` in float
     /// registers (MIPS, SPARC64, AArch64, x86-64 Android).
     fn quad_in_floats(&self) -> bool {
-        matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) || abi::sysv_quad(self.conv, self.types)
+        matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) || self.conv == Conv::SysV
     }
 
     /// SPARC64 (the functions of the C library), RISC-V 32 (those of
@@ -2221,7 +2221,7 @@ impl<'a> FnGen<'a> {
             let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
             return self.call_image(function, &args, quads, false, rets, quad_ret);
         }
-        if abi::sysv_quad(self.conv, self.types) && (!quads.is_empty() || quad_ret) {
+        if self.conv == Conv::SysV && (!quads.is_empty() || quad_ret) {
             let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
             return self.call_image_sysv(function, &args, quads, rets, quad_ret).expect("no vector of 32 bytes");
         }
@@ -2285,7 +2285,7 @@ impl<'a> FnGen<'a> {
     }
 
     /// `x op y` on two `long double` of 128 bits.
-    fn quad_arith(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Pair {
+    fn quad_arith(&mut self, op: ast::BinOp, x: Pair, y: Pair, x87: bool) -> Pair {
         let (lib, qp) = match op {
             ast::BinOp::Add => ("__addtf3", "_Qp_add"),
             ast::BinOp::Sub => ("__subtf3", "_Qp_sub"),
@@ -2293,7 +2293,7 @@ impl<'a> FnGen<'a> {
             ast::BinOp::Div => ("__divtf3", "_Qp_div"),
             _ => unreachable!("the parser has no other operation on floats"),
         };
-        if self.types.x87 {
+        if x87 {
             let op = match op {
                 ast::BinOp::Add => X87::Add,
                 ast::BinOp::Sub => X87::Sub,
@@ -2314,11 +2314,11 @@ impl<'a> FnGen<'a> {
 
     /// A comparison of two `long double` of 128 bits, as an `i8`: false for
     /// a NaN but with `!=`.
-    fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Value {
-        if self.types.x87 || self.conv == Conv::S390x {
+    fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair, x87: bool) -> Value {
+        if x87 || self.conv == Conv::S390x {
             // 0 when equal, 1 below, 2 above, 3 unordered.
             let (a, b) = (self.spill(x), self.spill(y));
-            let r = if self.types.x87 {
+            let r = if x87 {
                 self.x87_call(X87::Cmp, vec![a, b], Some(T::I32))
             } else {
                 self.push(Inst::Call(S390xQuad::Cmp.name().into(), vec![a, b], false), Some(T::I32))
@@ -2379,8 +2379,8 @@ impl<'a> FnGen<'a> {
 
     /// Whether a `long double` of 128 bits is not zero (a NaN is not), as
     /// an `i8`: its bits but the sign.
-    fn quad_nonzero(&mut self, p: Pair) -> Value {
-        if self.types.x87 {
+    fn quad_nonzero(&mut self, p: Pair, x87: bool) -> Value {
+        if x87 {
             // The exponent, and the significand with its integer bit.
             let m = self.iconst(T::I64, 0x7fff);
             let e = self.bin(IrBin::And, p.hi, m);
@@ -2396,28 +2396,28 @@ impl<'a> FnGen<'a> {
     }
 
     /// The opposite of a `long double` of 128 bits: its sign bit flipped.
-    fn quad_neg(&mut self, p: Pair) -> Pair {
-        let sign = self.iconst(T::I64, if self.types.x87 { 0x8000 } else { i64::MIN });
+    fn quad_neg(&mut self, p: Pair, x87: bool) -> Pair {
+        let sign = self.iconst(T::I64, if x87 { 0x8000 } else { i64::MIN });
         Pair::new(p.lo, self.bin(IrBin::Xor, p.hi, sign))
     }
 
     /// A `long double` of 128 bits that is a constant (of x87: its bits
     /// as [`crate::quad`] gives them, which have the integer bit implicit).
-    fn quad_const(&mut self, bits: u128) -> Pair {
-        int128::constant(self, crate::quad::memory(bits, self.types.ld_format()))
+    fn quad_const(&mut self, bits: u128, ty: &Type) -> Pair {
+        int128::constant(self, crate::quad::memory(bits, self.types.quad_format(ty)))
     }
 
     /// The absolute value of a `long double` of 128 bits or of x87: its
     /// sign bit clear.
-    fn quad_abs(&mut self, p: Pair) -> Pair {
-        let m = self.iconst(T::I64, if self.types.x87 { 0x7fff } else { i64::MAX });
+    fn quad_abs(&mut self, p: Pair, x87: bool) -> Pair {
+        let m = self.iconst(T::I64, if x87 { 0x7fff } else { i64::MAX });
         Pair::new(p.lo, self.bin(IrBin::And, p.hi, m))
     }
 
     /// Whether a `long double` of 128 bits is of a class, read in its bits:
     /// an `i8`.
-    fn quad_is(&mut self, p: Pair, class: FloatClass) -> Value {
-        if self.types.x87 {
+    fn quad_is(&mut self, p: Pair, class: FloatClass, x87: bool) -> Value {
+        if x87 {
             return self.x87_is(p, class);
         }
         let inf = self.iconst(T::I64, 0x7fff_0000_0000_0000);
@@ -2447,18 +2447,18 @@ impl<'a> FnGen<'a> {
             }
             FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => {
                 let e = self.bin(IrBin::And, p.hi, inf);
-                self.exponent_is(p, e, inf, class)
+                self.exponent_is(p, e, inf, class, false)
             }
         }
     }
 
     /// Whether a `long double` whose exponent bits are `e`, `top` when all
     /// are set, is finite, normal or subnormal: an `i8`.
-    fn exponent_is(&mut self, p: Pair, e: Value, top: Value, class: FloatClass) -> Value {
+    fn exponent_is(&mut self, p: Pair, e: Value, top: Value, class: FloatClass, x87: bool) -> Value {
         let zero = self.iconst(T::I64, 0);
         if class == FloatClass::Subnormal {
             let least = self.icmp(ICond::Eq, e, zero);
-            let any = self.quad_nonzero(p);
+            let any = self.quad_nonzero(p, x87);
             return self.bin(IrBin::And, least, any);
         }
         let finite = self.icmp(ICond::Ne, e, top);
@@ -2470,17 +2470,17 @@ impl<'a> FnGen<'a> {
     }
 
     /// Whether a float is of a class: an `i8`.
-    fn float_is(&mut self, x: &RV, half: bool, class: FloatClass, loc: Loc) -> Result<Value> {
+    fn float_is(&mut self, x: &RV, ty: &Type, class: FloatClass, loc: Loc) -> Result<Value> {
         let x = match *x {
             RV::Val(x) => x,
-            RV::Wide(p) => return Ok(self.quad_is(p, class)),
+            RV::Wide(p) => return Ok(self.quad_is(p, class, self.types.is_x87(ty))),
             _ => return err(loc, "internal error: expected a scalar value"),
         };
         let t = self.ty(x);
         // The least normal number of the type; that of `_Float16`, whose value
         // is in a `float`, is 2^-14.
         let least = match t {
-            _ if half => 2f64.powi(-14),
+            _ if ty.is_half() => 2f64.powi(-14),
             T::F32 => f32::MIN_POSITIVE as f64,
             _ => f64::MIN_POSITIVE,
         };
@@ -2536,14 +2536,18 @@ impl<'a> FnGen<'a> {
         }
         let c = match op {
             Builtin::Unordered => {
-                let a = self.float_is(&vals[0], half, FloatClass::Nan, loc)?;
-                let b = self.float_is(&vals[1], half, FloatClass::Nan, loc)?;
+                let a = self.float_is(&vals[0], &args[0].ty, FloatClass::Nan, loc)?;
+                let b = self.float_is(&vals[1], &args[1].ty, FloatClass::Nan, loc)?;
                 self.bin(IrBin::Or, a, b)
             }
             Builtin::LessGreater => {
                 let (below, above) = match (&vals[0], &vals[1]) {
                     (&RV::Wide(x), &RV::Wide(y)) => {
-                        (self.quad_compare(ast::BinOp::Lt, x, y), self.quad_compare(ast::BinOp::Gt, x, y))
+                        {
+                            let x87 = self.types.is_x87(&args[0].ty);
+                            let below = self.quad_compare(ast::BinOp::Lt, x, y, x87);
+                            (below, self.quad_compare(ast::BinOp::Gt, x, y, x87))
+                        }
                     }
                     (&RV::Val(x), &RV::Val(y)) if self.def.strict_float => {
                         // By `==`, which raises no exception anywhere.
@@ -2557,10 +2561,10 @@ impl<'a> FnGen<'a> {
                 };
                 self.bin(IrBin::Or, below, above)
             }
-            Builtin::Is(class) => self.float_is(&vals[0], half, class, loc)?,
+            Builtin::Is(class) => self.float_is(&vals[0], &args[0].ty, class, loc)?,
             Builtin::IsInfSign => {
-                let inf = self.float_is(&vals[0], half, FloatClass::Infinite, loc)?;
-                let neg = self.float_is(&vals[0], half, FloatClass::Negative, loc)?;
+                let inf = self.float_is(&vals[0], &args[0].ty, FloatClass::Infinite, loc)?;
+                let neg = self.float_is(&vals[0], &args[0].ty, FloatClass::Negative, loc)?;
                 let (one, minus, zero) = (self.iconst(T::I32, 1), self.iconst(T::I32, -1), self.iconst(T::I32, 0));
                 let sign = self.select(neg, minus, one);
                 return Ok(self.select(inf, sign, zero));
@@ -2579,7 +2583,7 @@ impl<'a> FnGen<'a> {
                     (FloatClass::Infinite, inf),
                     (FloatClass::Nan, nan),
                 ] {
-                    let c = self.float_is(&vals[0], half, class, loc)?;
+                    let c = self.float_is(&vals[0], &args[0].ty, class, loc)?;
                     out = self.select(c, v, out);
                 }
                 return Ok(out);
@@ -2593,7 +2597,24 @@ impl<'a> FnGen<'a> {
     fn convert_quad(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
         let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
         if fq && tq {
-            return Ok(RV::Wide(self.as_wide(v, from, loc)?));
+            let p = self.as_wide(v, from, loc)?;
+            return match (self.types.is_x87(from), self.types.is_x87(to)) {
+                (a, b) if a == b => Ok(RV::Wide(p)),
+                // The value on the stack, after six values that fill the
+                // integer registers; the result in xmm0.
+                (true, _) => {
+                    let mut args: Vec<Value> = (0..6).map(|_| self.iconst(T::I64, 0)).collect();
+                    args.extend([p.lo, p.hi]);
+                    Ok(RV::Wide(self.call_quad("__extendxftf2", args, &[])))
+                }
+                // The value in xmm0, the result in st0.
+                _ => {
+                    let args = self.quad_args(p);
+                    self.call_library("__trunctfxf2", args, &[0], &[], false);
+                    let at = self.x87_result();
+                    Ok(RV::Wide(self.load_wide(complex::plain(at))))
+                }
+            };
         }
         // A float of 16 bits is a `double`; and one is made of a `double` that
         // keeps on which side of every middle the value is.
@@ -2604,10 +2625,10 @@ impl<'a> FnGen<'a> {
         }
         if to.is_half() {
             let p = self.as_wide(v, from, loc)?;
-            let x = self.quad_to_odd(p);
+            let x = self.quad_to_odd(p, self.types.is_x87(from));
             return Ok(RV::Val(self.rounded_half(x)));
         }
-        if self.types.x87 {
+        if self.types.is_x87(if fq { from } else { to }) {
             return self.convert_x87(v, from, to, loc);
         }
         if tq {
@@ -2658,7 +2679,7 @@ impl<'a> FnGen<'a> {
         }
         let p = self.as_wide(v, from, loc)?;
         if to.is_bool() {
-            return Ok(RV::Val(self.quad_nonzero(p)));
+            return Ok(RV::Val(self.quad_nonzero(p, false)));
         }
         if to.is_wide_int() {
             let name = if to.is_signed() { "__fixtfti" } else { "__fixunstfti" };
@@ -2758,11 +2779,13 @@ impl<'a> FnGen<'a> {
                 self.bin(IrBin::And, top, bare)
             }
             FloatClass::Zero => {
-                let any = self.quad_nonzero(p);
+                let any = self.quad_nonzero(p, true);
                 let one = self.iconst(T::I8, 1);
                 self.bin(IrBin::Xor, any, one)
             }
-            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => self.exponent_is(p, e, m, class),
+            FloatClass::Finite | FloatClass::Normal | FloatClass::Subnormal => {
+                self.exponent_is(p, e, m, class, true)
+            }
         }
     }
 
@@ -2795,7 +2818,7 @@ impl<'a> FnGen<'a> {
         }
         let p = self.as_wide(v, from, loc)?;
         if to.is_bool() {
-            return Ok(RV::Val(self.quad_nonzero(p)));
+            return Ok(RV::Val(self.quad_nonzero(p, true)));
         }
         if to.is_wide_int() {
             // The value on the stack, after six values that fill the
@@ -2854,7 +2877,7 @@ impl<'a> FnGen<'a> {
     fn arith_rv(&mut self, op: ast::BinOp, x: RV, y: RV, ty: &Type, loc: Loc) -> Result<RV> {
         if self.types.is_quad(ty) {
             let (a, b) = (self.as_wide(x, ty, loc)?, self.as_wide(y, ty, loc)?);
-            return Ok(RV::Wide(self.quad_arith(op, a, b)));
+            return Ok(RV::Wide(self.quad_arith(op, a, b, self.types.is_x87(ty))));
         }
         if ty.is_wide_int() {
             let (a, b) = (self.as_wide(x, ty, loc)?, self.as_wide(y, ty, loc)?);
@@ -4146,7 +4169,7 @@ impl<'a> FnGen<'a> {
             _ => {
                 let c = if self.types.is_quad(&e.ty) {
                     let p = self.wide(e)?;
-                    self.quad_nonzero(p)
+                    self.quad_nonzero(p, self.types.is_x87(&e.ty))
                 } else if e.ty.is_wide_int() {
                     let p = self.wide(e)?;
                     int128::nonzero(self, p)
@@ -4180,7 +4203,7 @@ impl<'a> FnGen<'a> {
         if self.types.is_quad(&a.ty) {
             let x = self.wide(a)?;
             let y = self.wide(b)?;
-            return Ok(self.quad_compare(op, x, y));
+            return Ok(self.quad_compare(op, x, y, self.types.is_x87(&a.ty)));
         }
         if a.ty.is_wide_int() {
             let x = self.wide(a)?;
@@ -4458,10 +4481,10 @@ impl<'a> FnGen<'a> {
         let wide = quad || ty.is_wide_int();
         Ok(Some(match &e.kind {
             ExprKind::Int(v) if wide => RV::Wide(int128::constant(self, *v)),
-            ExprKind::Quad(q) => RV::Wide(self.quad_const(*q)),
+            ExprKind::Quad(q) => RV::Wide(self.quad_const(*q, ty)),
             ExprKind::Float(f) if quad => {
-                let q = crate::quad::convert(f.to_bits() as u128, crate::quad::DOUBLE, self.types.ld_format());
-                RV::Wide(self.quad_const(q))
+                let q = crate::quad::convert(f.to_bits() as u128, crate::quad::DOUBLE, self.types.quad_format(ty));
+                RV::Wide(self.quad_const(q, ty))
             }
             ExprKind::Local(_)
             | ExprKind::Global(_)
@@ -4475,10 +4498,11 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Unary(op, x) if self.types.is_quad(&x.ty) => {
                 let p = self.wide(x)?;
+                let x87 = self.types.is_x87(&x.ty);
                 match op {
-                    UnOp::Neg => RV::Wide(self.quad_neg(p)),
+                    UnOp::Neg => RV::Wide(self.quad_neg(p, x87)),
                     UnOp::LogNot => {
-                        let c = self.quad_nonzero(p);
+                        let c = self.quad_nonzero(p, x87);
                         let one = self.iconst(T::I8, 1);
                         let n = self.bin(IrBin::Xor, c, one);
                         RV::Val(self.resize(n, T::I32, false))
@@ -4509,7 +4533,7 @@ impl<'a> FnGen<'a> {
                 let x = self.wide(a)?;
                 let y = self.wide(b)?;
                 if self.types.is_quad(&a.ty) {
-                    RV::Wide(self.quad_arith(*op, x, y))
+                    RV::Wide(self.quad_arith(*op, x, y, self.types.is_x87(&a.ty)))
                 } else {
                     RV::Wide(self.arith_wide(*op, x, y, &a.ty))
                 }
@@ -4542,9 +4566,10 @@ impl<'a> FnGen<'a> {
                 let lv = self.lvalue(x)?;
                 let old = self.load_wide_of(lv, ty);
                 let new = if quad {
-                    let one = crate::quad::parse("1", self.types.ld_format()).expect("a number");
-                    let one = self.quad_const(one);
-                    self.quad_arith(if *inc { ast::BinOp::Add } else { ast::BinOp::Sub }, old, one)
+                    let one = crate::quad::parse("1", self.types.quad_format(ty)).expect("a number");
+                    let one = self.quad_const(one, ty);
+                    let op = if *inc { ast::BinOp::Add } else { ast::BinOp::Sub };
+                    self.quad_arith(op, old, one, self.types.is_x87(ty))
                 } else {
                     let one = int128::constant(self, 1);
                     let new = if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) };
@@ -4582,7 +4607,7 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Builtin(Builtin::Fabs, args) if quad => {
                 let p = self.wide(&args[0])?;
-                RV::Wide(self.quad_abs(p))
+                RV::Wide(self.quad_abs(p, self.types.is_x87(ty)))
             }
             _ => return Ok(None),
         }))
@@ -6150,7 +6175,7 @@ impl<'a> FnGen<'a> {
         // with variable arguments is called by itself.)
         let f = &self.func;
         let variadic = self.def.ty.variadic && self.va_words.is_none();
-        let itself = variadic && self.own == Conv::SysV && !abi::sysv_quad(self.own, self.types);
+        let itself = variadic && self.own == Conv::SysV && (self.types.x87 || !self.types.quad);
         if !itself && (!f.quads.is_empty() || f.quad_ret) {
             return err(
                 loc,
@@ -6827,12 +6852,6 @@ impl<'a> FnGen<'a> {
         // vector of 16 bytes.
         let (quads, quad_ret) = abi::quads(&types, &fty.ret, &sig, self.conv, self.types);
         if !quads.is_empty() || quad_ret {
-            if sig.ret == Class::X87 {
-                return err(
-                    loc,
-                    "a call that passes a vector of 16 bytes and returns a `long double` is not supported",
-                );
-            }
             let function = match target {
                 Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
                 Err(p) => p,
@@ -7624,8 +7643,8 @@ impl<'a> FnGen<'a> {
     /// [`ryvex_codegen::sysv`] where a high half holds something (a vector
     /// of 16 bytes) or the function returns one in xmm0 whole; a call
     /// through a pointer always so, as the function may be one of the
-    /// module, which reads every parameter (but one that returns a `long
-    /// double`, which the image does not read in st0).
+    /// module, which reads every parameter. (A `long double` it returns stays in
+    /// st0.)
     #[allow(clippy::too_many_arguments)]
     fn call_variadic_sysv(
         &mut self,
@@ -7641,14 +7660,7 @@ impl<'a> FnGen<'a> {
         let mut params = abi::variadic_params(self.conv);
         let (_, quad_ret) = abi::quads(&fty.params, &fty.ret, sig, self.conv, self.types);
         let own = matches!(&target, Ok(s) if self.is_defined(s));
-        let x87 = sig.ret == Class::X87;
-        if !own && (high || quad_ret || target.is_err() && !x87 && nf > 0) {
-            if x87 {
-                return err(
-                    loc,
-                    "a call that passes a vector of 16 bytes and returns a `long double` is not supported",
-                );
-            }
+        if !own && (high || quad_ret || target.is_err() && nf > 0) {
             let function = match target {
                 Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
                 Err(p) => p,

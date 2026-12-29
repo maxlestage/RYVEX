@@ -142,7 +142,7 @@ impl FnGen<'_> {
 
     fn compare_parts(&mut self, op: ast::BinOp, x: RV, y: RV, part: &Type, loc: Loc) -> Result<Value> {
         Ok(match (x, y) {
-            (RV::Wide(x), RV::Wide(y)) => self.quad_compare(op, x, y),
+            (RV::Wide(x), RV::Wide(y)) => self.quad_compare(op, x, y, self.types.is_x87(part)),
             (RV::Val(x), RV::Val(y)) if part.is_float() => self.fcmp(fcond(op), x, y),
             (RV::Val(x), RV::Val(y)) => self.icmp(icond(op, part.is_signed()), x, y),
             _ => return err(loc, "internal error: expected a part of a _Complex number"),
@@ -219,7 +219,7 @@ impl FnGen<'_> {
 
     fn neg_part(&mut self, v: RV, part: &Type, loc: Loc) -> Result<RV> {
         match v {
-            RV::Wide(p) => Ok(RV::Wide(self.quad_neg(p))),
+            RV::Wide(p) => Ok(RV::Wide(self.quad_neg(p, self.types.is_x87(part)))),
             RV::Val(v) => {
                 let t = self.ty(v);
                 let op = if part.is_float() { IrUn::FNeg } else { IrUn::Neg };

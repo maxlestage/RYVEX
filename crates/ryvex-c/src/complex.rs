@@ -72,7 +72,7 @@ struct Maths<'a> {
 impl Maths<'_> {
     fn format(&self) -> quad::Format {
         match self.ty {
-            _ if self.types.is_quad(self.ty) => self.types.ld_format(),
+            _ if self.types.is_quad(self.ty) => self.types.quad_format(self.ty),
             Type::Float => quad::SINGLE,
             _ => quad::DOUBLE,
         }
@@ -83,7 +83,7 @@ impl Maths<'_> {
         match c {
             Const::Float(f) if *self.ty == Type::Float => u128::from((*f as f32).to_bits()),
             Const::Float(f) => u128::from(f.to_bits()),
-            Const::Quad(q) => *q,
+            Const::Quad(q, _) => *q,
             Const::Int(_) | Const::Addr(..) => unreachable!("a part that is a float"),
         }
     }
@@ -91,7 +91,7 @@ impl Maths<'_> {
     /// The float of these bits.
     fn of_bits(&self, bits: u128) -> Const {
         match self.ty {
-            _ if self.types.is_quad(self.ty) => Const::Quad(bits),
+            _ if self.types.is_quad(self.ty) => Const::Quad(bits, self.format()),
             Type::Float => Const::Float(f32::from_bits(bits as u32).into()),
             _ => Const::Float(f64::from_bits(bits as u64)),
         }
@@ -109,7 +109,7 @@ impl Maths<'_> {
         match c {
             Const::Int(v) => Const::Int(consteval::normalize(v.wrapping_neg(), self.ty, self.types)),
             Const::Float(f) => Const::Float(-f),
-            Const::Quad(q) => Const::Quad(quad::neg(q, self.format())),
+            Const::Quad(q, f) => Const::Quad(quad::neg(q, f), f),
             c => c,
         }
     }
@@ -131,7 +131,7 @@ impl Maths<'_> {
             (Const::Float(a), Const::Float(b)) => {
                 Const::Float(consteval::arith_float(op, *a, *b, *self.ty == Type::Float)?)
             }
-            (Const::Quad(a), Const::Quad(b)) => {
+            (Const::Quad(a, f), Const::Quad(b, _)) => {
                 let op = match op {
                     BinOp::Add => quad::Op::Add,
                     BinOp::Sub => quad::Op::Sub,
@@ -139,7 +139,7 @@ impl Maths<'_> {
                     BinOp::Div => quad::Op::Div,
                     _ => return None,
                 };
-                Const::Quad(quad::arith(op, *a, *b, self.format()))
+                Const::Quad(quad::arith(op, *a, *b, *f), *f)
             }
             _ => return None,
         })

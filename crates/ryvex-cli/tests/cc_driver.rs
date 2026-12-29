@@ -1348,13 +1348,13 @@ fn the_probes_of_autoconf() {
     };
     let size_of_long = if cfg!(target_pointer_width = "64") { 8 } else { 4 };
     assert!(fits(size_of_long) && !fits(size_of_long - 1));
-    // The macros: those of C17, and __GNUC__ as clang has it.
+    // The macros: those of C17, and __GNUC__ of a recent GCC.
     let macros = done(&dir, &["-dM", "-E", "conftest.c"]);
     assert!(
         macros.contains("#define __STDC_VERSION__ 201710L\n") && macros.contains("#define __STDC__ 1\n"),
         "{macros}"
     );
-    assert!(macros.contains("#define __GNUC__ 4\n") && !macros.contains("__clang__"), "{macros}");
+    assert!(macros.contains("#define __GNUC__ 14\n") && !macros.contains("__clang__"), "{macros}");
     // Those of GCC when they are asked for, the last version given.
     let macros = done(&dir, &["-dM", "-E", "-O1", "-fgnuc-version=9", "-fgnuc-version=4.2.1", "conftest.c"]);
     for (name, value) in
@@ -1470,10 +1470,9 @@ fn an_autoconf_project() {
 /// The project of `tests/cmake_project`, configured by CMake with
 /// CC="ryvex cc" and with the system's compiler, built and tested
 /// (`ctest`): the same `config.h`, the same output. CMake compiles its
-/// source of identification and finds no compiler it knows (RYVEX does not
-/// define `__GNUC__` there, where it would be taken for GCC 4.2.1, a
-/// compiler without C11): "unknown", whose checks and try-compile work.
-/// The project requires C11.
+/// source of identification and finds GCC 14.2, whose options it gives:
+/// those of the standard of C, of the features the project asks for, of its
+/// precompiled headers, of the visibility. The project requires C11.
 #[test]
 fn a_cmake_project() {
     if !can_build() || !installed("cmake") || !installed("ctest") {
@@ -1488,7 +1487,7 @@ fn a_cmake_project() {
         let (ok, log) = tool(&dir.0, "cmake", &["-S", src, "-B", name, "-G", "Unix Makefiles"], &[("CC", cc)]);
         assert!(ok, "{name}: {log}");
         if name == "ryvex" {
-            assert!(log.contains("The C compiler identification is unknown"), "{log}");
+            assert!(log.contains("The C compiler identification is GNU 14.2.0"), "{log}");
             assert!(log.contains("Detecting C compiler ABI info - done"), "{log}");
             assert!(log.contains("Looking for no_such_function - not found"), "{log}");
             assert!(log.contains("Performing Test INT_IS_32_BITS - Success"), "{log}");
@@ -1507,6 +1506,27 @@ fn a_cmake_project() {
     assert!(
         outputs[0].0.contains("#define HAVE_STRDUP 1") && outputs[0].0.contains("/* #undef HAVE_NO_SUCH_FUNCTION */")
     );
+}
+
+/// A header to precompile (`-x c-header`, `FILE.h`) is checked, the rule of
+/// make is that of its mark, and a file that includes it reads the header.
+#[test]
+fn headers_to_precompile() {
+    let dir = TempDir::new("precompiled");
+    dir.write("deep.h", "enum { DEEP = 3 };\n");
+    dir.write("all.h", "#include \"deep.h\"\nstatic inline int all(void) { return DEEP; }\n");
+    dir.write("wrong.h", "int f(;\n");
+    dir.write("use.c", "int main(void) { return all(); }\n");
+    let status = |a: &[&str]| cc(&dir, a).status.success();
+    assert!(status(&["-O2", "all.h"]) && dir.path("all.h.gch").exists());
+    done(&dir, &["-O2", "-x", "c-header", "all.h", "-MD", "-MT", "x.gch", "-MF", "x.d", "-o", "x.gch"]);
+    assert!(dir.path("x.gch").exists());
+    let rule = dir.read("x.d");
+    assert!(rule.starts_with("x.gch: all.h") && rule.contains("deep.h"), "{rule}");
+    assert!(status(&["-Winvalid-pch", "-include", "all.h", "-c", "use.c"]));
+    assert!(!status(&["-x", "c-header", "wrong.h"]) && !dir.path("wrong.h.gch").exists());
+    assert!(status(&["-fsyntax-only", "deep.h"]) && !dir.path("deep.h.gch").exists());
+    assert!(!status(&["deep.h", "use.c"]) && !status(&["-S", "deep.h"]));
 }
 
 /// A signal ends a compilation at once, whatever it is at: here it waits for

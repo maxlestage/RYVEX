@@ -79,21 +79,64 @@ fn accepted(dir: &TempDir, text: &str, args: &[&str]) {
     build(dir, "ryvex", &[&["-c", "accepted.c", "-o", "accepted.o"], args].concat());
 }
 
-#[test]
-fn variable_arguments_handed_whole() {
+/// The program `tests/gnu/NAME.c` prints what it prints built by GCC.
+fn as_with_gcc(name: &str, libraries: &[&str]) {
     if !have_gcc() {
         return;
     }
-    let dir = TempDir::new("pack");
-    build(&dir, "gcc", &["-O2", &source("pack.c"), "-o", "gcc"]);
+    let dir = TempDir::new(name);
+    let file = source(&format!("{name}.c"));
+    build(&dir, "gcc", &[&["-O2", &file, "-o", "gcc"], libraries].concat());
     let want = run(&dir, "gcc", &[]);
     assert!(want.status.success());
     for options in [&["-O0"][..], &["-O1"], &["-O2"], &["-O2", "-g"], &["-O0", "-g"]] {
-        build(&dir, "ryvex", &[options, &[&source("pack.c"), "-o", "ryvex"]].concat());
+        build(&dir, "ryvex", &[options, &[&file, "-o", "ryvex"], libraries].concat());
         let got = run(&dir, "ryvex", &[]);
         assert_eq!(String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&want.stdout), "{options:?}");
         assert!(got.status.success());
     }
+}
+
+#[test]
+fn variable_arguments_handed_whole() {
+    as_with_gcc("pack", &[]);
+}
+
+/// `__float128`, and the types of TS 18661-3 with the functions of glibc.
+#[test]
+fn floats_of_128_bits() {
+    as_with_gcc("float128", &[]);
+    as_with_gcc("float_types", &["-lm"]);
+}
+
+/// Functions of RYVEX on `__float128` called by GCC, and the other way.
+#[test]
+fn floats_of_128_bits_between_compilers() {
+    if !have_gcc() {
+        return;
+    }
+    let dir = TempDir::new("float128-sides");
+    let file = source("float128.c");
+    build(&dir, "gcc", &["-O2", &file, "-o", "gcc"]);
+    let want = run(&dir, "gcc", &[]);
+    for level in ["-O0", "-O2"] {
+        for (one, other) in [("ryvex", "gcc"), ("gcc", "ryvex")] {
+            build(&dir, one, &[level, "-DSIDE=1", "-c", &file, "-o", "functions.o"]);
+            build(&dir, other, &[level, "-DSIDE=2", "-c", &file, "-o", "main.o"]);
+            build(&dir, "gcc", &["functions.o", "main.o", "-o", "sides"]);
+            let got = run(&dir, "sides", &[]);
+            let what = format!("the functions by {one}, the program by {other}, {level}");
+            assert_eq!(String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&want.stdout), "{what}");
+        }
+    }
+}
+
+/// Where no type of 128 bits has its functions, it is refused by its name.
+#[test]
+fn floats_of_128_bits_where_they_are_not() {
+    let dir = TempDir::new("float128-refused");
+    refused(&dir, "__float128 x;\n", &["--target=i686-linux-gnu"], "__float128");
+    accepted(&dir, "__float128 x = 1.5Q; _Float32 y = 1; _Float64x z = 2.5f64x;\n", &[]);
 }
 
 #[test]

@@ -603,10 +603,16 @@ pub fn binary128_long_double(target: Target) -> bool {
     Conv::of(target).is_some_and(Conv::quad_long_double) || target.arch == Arch::X86_64 && target.is_android()
 }
 
-/// System V with a binary128 `long double` (x86-64 Android): one whole in
-/// a register of SSE, as a vector of 16 bytes ([`quad_members`]).
-pub fn sysv_quad(conv: Conv, types: &Types) -> bool {
-    conv == Conv::SysV && types.quad && !types.x87
+/// Whether a target has `_Float128`: where `long double` is that format,
+/// and on x86-64 Linux and FreeBSD, where it is `__float128` too
+/// ([`has_float128_word`]).
+pub fn has_float128(target: Target) -> bool {
+    binary128_long_double(target) || has_float128_word(target)
+}
+
+/// Whether a target has `__float128`, as clang has it.
+pub fn has_float128_word(target: Target) -> bool {
+    matches!((target.arch, target.os), (Arch::X86_64, Os::Linux | Os::Freebsd(_)))
 }
 
 /// Why a `long double` does not cross a call as the C convention of a
@@ -629,10 +635,10 @@ pub fn long_double_refused(target: Target) -> Option<&'static str> {
     None
 }
 
-/// Whether a type has a `long double` in it.
+/// Whether a type has a `long double` or a `_Float128` in it.
 pub fn has_long_double(t: &Type, types: &Types) -> bool {
     match t {
-        Type::Double(true) => true,
+        Type::Double(true) | Type::Float128 => true,
         Type::Array(e, _) => has_long_double(e, types),
         Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
         Type::Const(t) | Type::Volatile(t) | Type::Aligned(t, _) => has_long_double(t, types),
@@ -1222,7 +1228,7 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
                 Some(n)
             }
             Type::Array(e, len) => Some(count(e, types)? * (*len)?),
-            Type::Double(true) => Some(1),
+            t if types.is_quad(t) && !types.is_x87(t) => Some(1),
             _ => None,
         }
     }
@@ -1251,8 +1257,8 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
             },
         };
     }
-    let sysv = sysv_quad(conv, types);
-    if conv != Conv::Aapcs64 && !sysv || !types.quad {
+    let sysv = conv == Conv::SysV;
+    if conv != Conv::Aapcs64 && !sysv || types.is_x87(t) {
         return 0;
     }
     if types.is_quad(t) {
@@ -1323,6 +1329,25 @@ pub fn whole_on_the_stack(t: &Type, conv: Conv, types: &Types) -> bool {
         && matches!(classify(t, conv, types, Pass::Named).0, Class::Indirect)
 }
 
+/// Whether a type has a number of 128 bits in it, a `long double` or a
+/// `_Float128`.
+fn has_quad(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Array(e, _) => has_quad(e, types),
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_quad(&f.ty, types)),
+        t => types.is_quad(t) && !types.is_x87(t),
+    }
+}
+
+/// Whether a type has a `long double` of x87 in it.
+fn has_x87(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Array(e, _) => has_x87(e, types),
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_x87(&f.ty, types)),
+        t => types.is_x87(t),
+    }
+}
+
 /// x86-64: whether a structure of a `long double` of x87 is one as a
 /// result, in st0 ([`Class::X87`]): of 16 bytes, its scalars all `long
 /// double` (one member, an array of one, a union of them).
@@ -1360,13 +1385,14 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     // A `long double` of x87 in a structure: x86-64 has the class MEMORY
     // for it, but a result that is one (st0, as one alone); i686 passes and
     // returns it as any other.
-    if types.x87 && conv == Conv::SysV && has_long_double(t, types) {
+    let x87 = has_x87(t, types);
+    if x87 && conv == Conv::SysV {
         return match pass {
             Pass::Result if x87_alone(t, types) => (Class::X87, None),
             _ => (Class::Indirect, None),
         };
     }
-    if types.quad && !types.x87 && has_long_double(t, types) {
+    if !x87 && has_quad(t, types) {
         return match conv {
             Conv::Aapcs64 => match quad_members(t, conv, types) as u32 {
                 0 if size > 16 => (Class::Indirect, None),
@@ -1374,7 +1400,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 n => (Class::Pieces((0..2 * n).map(|i| (T::F64, i * 8)).collect()), None),
             },
             Conv::Ilp32d | Conv::S390x => (Class::Indirect, None),
-            // x86-64 Android: a structure of one in a register of SSE, a
+            // x86-64: a structure of one in a register of SSE, a
             // larger one of the class MEMORY (whole on the stack as an
             // argument, returned through the address the caller gives).
             Conv::SysV => match quad_members(t, conv, types) {
@@ -2381,7 +2407,8 @@ pub fn as_int128(t: &Type, conv: Conv) -> bool {
 /// MIPS64, or an aggregate with vectors aligned so.
 pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
     as_int128(t, conv) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
-        || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
+        || matches!(t, Type::Double(true) | Type::Float128)
+            && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
         || vector_pair(t, conv, types)
         || conv == Conv::N64 && vector_like(t, types) && types.align(t) >= 16
 }

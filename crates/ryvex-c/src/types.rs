@@ -141,6 +141,9 @@ pub enum Type {
     /// `double`, and `long double` (with `true`): the same representation,
     /// or binary128 where [`Types::quad`] says so.
     Double(bool),
+    /// `_Float128`, `__float128` on x86: the binary128 of IEEE 754, a type of
+    /// its own where `long double` is that format too.
+    Float128,
     Ptr(Rc<Type>),
     /// An array; no length for an array of unknown size.
     Array(Rc<Type>, Option<u64>),
@@ -488,6 +491,7 @@ const COMPLEX_PARTS: &[Type] = &[
     Type::Float,
     Type::Double(false),
     Type::Double(true),
+    Type::Float128,
     Type::Int(IntKind::Char, true, PLAIN_CHAR),
     Type::Int(IntKind::Char, false, PLAIN_CHAR),
     Type::int(IntKind::Char, true),
@@ -563,7 +567,7 @@ impl Type {
                     && f.conv == g.conv
                     && f.params.iter().zip(&g.params).all(|(a, b)| a.equal(b, exact))
             }
-            (Type::Void, Type::Void) | (Type::Float, Type::Float) => true,
+            (Type::Void, Type::Void) | (Type::Float, Type::Float) | (Type::Float128, Type::Float128) => true,
             _ => false,
         }
     }
@@ -668,7 +672,7 @@ impl Type {
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::Half(_) | Type::Float | Type::Double(_))
+        matches!(self, Type::Half(_) | Type::Float | Type::Double(_) | Type::Float128)
     }
 
     /// A float of 16 bits, `_Float16` or `__fp16`.
@@ -892,6 +896,8 @@ pub struct Types {
     /// the high one; the bits above are padding, which nothing reads. 16
     /// bytes aligned to 16, or 12 aligned to 4 on i686.
     pub x87: bool,
+    /// The target has `_Float128` ([`crate::abi::has_float128`]).
+    pub float128: bool,
     /// The target has `_Float16` ([`has_half`]).
     pub half: bool,
     /// The target has `__fp16`, a type of storage: ARM.
@@ -992,24 +998,29 @@ impl Types {
     }
 
     /// Whether a type is a `long double` of 128 bits, or of 80 with
-    /// [`Types::x87`]: two `i64` in the IR.
+    /// [`Types::x87`], or `_Float128`: two `i64` in the IR.
     pub fn is_quad(&self, t: &Type) -> bool {
-        self.quad && *t.unqualified() == Type::Double(true)
+        match t.unqualified() {
+            Type::Double(true) => self.quad,
+            Type::Float128 => true,
+            _ => false,
+        }
     }
 
     /// Whether a type is a `long double` of x87.
     pub fn is_x87(&self, t: &Type) -> bool {
-        self.x87 && self.is_quad(t)
+        self.x87 && *t.unqualified() == Type::Double(true)
     }
 
-    /// The format of the values of `long double` where it is not `double`:
-    /// binary128, or the extended format of x87.
-    pub fn ld_format(&self) -> crate::quad::Format {
-        if self.x87 { crate::quad::X87 } else { crate::quad::QUAD }
+    /// The format of the values of a type of [`Types::is_quad`]: binary128,
+    /// or the extended format of x87.
+    pub fn quad_format(&self, t: &Type) -> crate::quad::Format {
+        if self.is_x87(t) { crate::quad::X87 } else { crate::quad::QUAD }
     }
 
     /// Whether the values of a type are two `i64` in the IR: `__int128`, a
-    /// `_BitInt` of more than 64 bits, and a `long double` of 128 bits.
+    /// `_BitInt` of more than 64 bits, a `long double` of 128 bits and
+    /// `_Float128`.
     pub fn is_pair(&self, t: &Type) -> bool {
         t.is_wide_int() || self.is_quad(t)
     }
@@ -1041,6 +1052,7 @@ impl Types {
             Type::Float => 4,
             Type::Double(true) if self.x87 && self.ilp32 => 12,
             Type::Double(true) if self.quad => 16,
+            Type::Float128 => 16,
             Type::Double(_) => 8,
             Type::Ptr(_) => self.pointer_size(),
             Type::Array(e, n) => self.size(e).saturating_mul(n.unwrap_or(0)),
@@ -1548,6 +1560,7 @@ impl Types {
             Type::Float => "float".into(),
             Type::Double(false) => "double".into(),
             Type::Double(true) => "long double".into(),
+            Type::Float128 => "_Float128".into(),
             Type::Ptr(p) => match &**p {
                 Type::Func(f) => format!("{} (*)({})", self.name(&f.ret), self.params(f)),
                 p => format!("{} *", self.name(p)),
@@ -1784,6 +1797,7 @@ pub fn common_complex(a: &Type, b: &Type) -> Option<Type> {
 /// The common type of the usual arithmetic conversions.
 pub fn common(a: &Type, b: &Type) -> Type {
     match (a, b) {
+        (Type::Float128, _) | (_, Type::Float128) => Type::Float128,
         (Type::Double(x), Type::Double(y)) => Type::Double(*x || *y),
         (Type::Double(x), _) | (_, Type::Double(x)) => Type::Double(*x),
         (Type::Float, _) | (_, Type::Float) => Type::Float,

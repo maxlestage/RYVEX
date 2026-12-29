@@ -200,12 +200,12 @@ impl FnGen<'_> {
     /// after its 53 bits, the last one set when something is lost, so that
     /// rounding it again to 16 bits rounds the value itself. One too large or
     /// too small for a `double` is one as far beyond every float of 16 bits.
-    pub(super) fn quad_to_odd(&mut self, p: Pair) -> Value {
+    pub(super) fn quad_to_odd(&mut self, p: Pair, x87: bool) -> Value {
         let k = |g: &mut Self, v: u64| g.iconst(T::I64, v as i64);
         let exponent = k(self, 0x7fff);
         // The sign at the top, the exponent, and the 52 bits after the
         // leading one, the last one saying that there are more.
-        let (sign, e, fraction, rest) = if self.types.x87 {
+        let (sign, e, fraction, rest) = if x87 {
             let (bit, by) = (k(self, 0x8000), k(self, 48));
             let s = self.bin(IrBin::And, p.hi, bit);
             let sign = self.bin(IrBin::Shl, s, by);

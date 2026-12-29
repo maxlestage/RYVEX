@@ -11,20 +11,37 @@
 #include <complex.h>
 #include <math.h>
 
+/* The functions on _Float128, where glibc declares them. */
+#if defined __SIZEOF_FLOAT128__ && defined __HAVE_FLOAT128 && defined __GLIBC_USE
+#if __HAVE_FLOAT128 && __GLIBC_USE(IEC_60559_TYPES_EXT)
+#define __RYVEX_TG_QUAD 1
+#endif
+#endif
+#ifdef __RYVEX_TG_QUAD
+#define __ryvex_quad_zero _Float128: (_Float128)0, _Complex _Float128: (_Complex _Float128)0,
+#define __ryvex_quad_real(name) _Float128: name##f128,
+#define __ryvex_quad(name, cname) _Float128: name##f128, _Complex _Float128: cname##f128,
+#else
+#define __ryvex_quad_zero
+#define __ryvex_quad_real(name)
+#define __ryvex_quad(name, cname)
+#endif
+
 /* A zero of the type an argument selects: an integer selects double. */
 #define __ryvex_tg(x) \
-    _Generic((x), float: (float)0, long double: (long double)0, float _Complex: (float _Complex)0, \
+    _Generic((x), __ryvex_quad_zero float: (float)0, long double: (long double)0, float _Complex: (float _Complex)0, \
              double _Complex: (double _Complex)0, long double _Complex: (long double _Complex)0, default: (double)0)
 
 /* The functions on real numbers alone: a complex one selects none. */
-#define __ryvex_real(zero, name) _Generic(zero, float: name##f, long double: name##l, double: name)
+#define __ryvex_real(zero, name) \
+    _Generic(zero, __ryvex_quad_real(name) float: name##f, long double: name##l, double: name)
 #define __ryvex_tg1(x, name) __ryvex_real(__ryvex_tg(x), name)
 #define __ryvex_tg2(x, y, name) __ryvex_real(__ryvex_tg(x) + __ryvex_tg(y), name)
 #define __ryvex_tg3(x, y, z, name) __ryvex_real(__ryvex_tg(x) + __ryvex_tg(y) + __ryvex_tg(z), name)
 
 /* The function name, or that named cname for the type of a complex zero. */
 #define __ryvex_pick(zero, name, cname) \
-    _Generic(zero, float: name##f, long double: name##l, float _Complex: cname##f, \
+    _Generic(zero, __ryvex_quad(name, cname) float: name##f, long double: name##l, float _Complex: cname##f, \
              double _Complex: cname, long double _Complex: cname##l, double: name)
 /* The function on complex numbers, for real ones too. */
 #define __ryvex_complex(x, name) __ryvex_pick(__ryvex_tg(x), name, name)
@@ -135,7 +152,9 @@ long double _Complex cpowl(long double _Complex, long double _Complex);
 #define ldexp(x, n) __ryvex_tg1(x, ldexp)(x, n)
 #define scalbn(x, n) __ryvex_tg1(x, scalbn)(x, n)
 #define scalbln(x, n) __ryvex_tg1(x, scalbln)(x, n)
-#define nexttoward(x, y) __ryvex_tg1(x, nexttoward)(x, y)
+/* The second is a long double: there is none on _Float128. */
+#define nexttoward(x, y) \
+    _Generic(__ryvex_tg(x), float: nexttowardf, long double: nexttowardl, double: nexttoward)(x, y)
 #define remquo(x, y, q) __ryvex_tg2(x, y, remquo)(x, y, q)
 
 /* What the C library of Windows does not have (the headers of MinGW-w64

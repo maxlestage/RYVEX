@@ -121,13 +121,13 @@
 //! `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`): enough for the
 //! types and the macros of the standard headers, not for the structures of
 //! the system the host lays out in its own way. `__GNUC__` is only defined
-//! when it is asked for ([`Options::gnuc_version`], which `ryvex cc` sets
-//! where clang defines it); what the headers of glibc leave out without it,
+//! when it is asked for ([`Options::gnuc_version`], which `ryvex cc`
+//! sets); what the headers of glibc leave out without it,
 //! headers of RYVEX in front of a few of them put back: the macros of
 //! `<math.h>` that tell the class of a float are the builtins (`signbit` is
 //! 1 as with clang, and a constant of a constant), `register_t` is the
 //! integer of a register, `strdupa` is there. The signaling NaNs of
-//! `<math.h>` (`SNAN`) and `_Float128` are left out. `<tgmath.h>` is
+//! `<math.h>` (`SNAN`) and `_Float128` are left out then. `<tgmath.h>` is
 //! RYVEX's own over every C library, on complex numbers too. For Windows
 //! and macOS they are part of RYVEX ([`libc_headers`]): the headers of C17,
 //! written for `msvcrt.dll` and for libSystem, found after the directories
@@ -578,10 +578,9 @@ pub struct Options {
     /// Whether the caller assembles the text of `asm("...")` out of the
     /// functions ([`Compiled::assembly`]); it is refused otherwise.
     pub file_assembly: bool,
-    /// The version of GCC the unit is told of (`-fgnuc-version=4.2.1`, the
-    /// one clang claims): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
+    /// The version of GCC the unit is told of (`-fgnuc-version=14.2.0`): `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__`,
     /// the macro that names the rule of its `inline` functions, and
-    /// `__NO_INLINE__` at `-O0`. None here, where `ryvex cc` has 4.2.1 by
+    /// `__NO_INLINE__` at `-O0`. None here, where `ryvex cc` has one by
     /// default: the headers and the programs then take the paths of standard
     /// C they have, or ask `__has_builtin` and `__has_attribute` ([`has`]).
     pub gnuc_version: Option<[u32; 3]>,
@@ -684,6 +683,9 @@ pub struct Dialect {
     pub no_inline: bool,
     /// The same for `restrict`: in C89, that of GNU too.
     pub no_restrict: bool,
+    /// The names of floating types that GCC has as words since its version 7
+    /// (`_Float32`, `_Float128`).
+    pub float_words: bool,
     /// [`Options::common`].
     pub common: bool,
     /// [`Options::limited_range`].
@@ -741,6 +743,7 @@ impl Options {
             no_typeof: self.iso && !c23,
             no_inline: self.iso && c89,
             no_restrict: c89,
+            float_words: self.gnuc_version.is_some_and(|v| v[0] >= 7),
             common: self.common,
             limited_range: self.limited_range,
             fill_locals: self.fill_locals,

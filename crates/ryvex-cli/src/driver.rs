@@ -17,20 +17,22 @@
 //! `-shared` and `-pie` link into a shared library and an executable of
 //! position.
 //!
-//! RYVEX defines `__GNUC__` as clang does (GCC 4.2.1, `-fgnuc-version=`),
-//! and not `__clang__`: many programs only then ask for the hints and the
+//! RYVEX defines `__GNUC__`, as clang does (`-fgnuc-version=`), and not
+//! `__clang__`: GCC 14.2 on the Linux of the GNU C library, whose headers and
+//! programs ask for no less before they take the fast path, else the GCC 4.2.1
+//! that clang says ([`gnuc_of`]). Many programs only then ask for the hints and the
 //! builtins that make them fast (`__builtin_expect`, `__builtin_ctz`,
 //! `__builtin_prefetch`, computed `goto`), and some refuse a compiler
-//! without it. `-fgnuc-version=0` leaves it out: the headers of the C
+//! without it. CMake then takes RYVEX for GCC 14.2: `C_STANDARD`,
+//! `target_compile_features`, its checks and its precompiled headers work, the
+//! last without gain (each header is read where it is included).
+//! `-fgnuc-version=0` leaves it out: the headers of the C
 //! library and of projects then keep to the path of standard C they have
 //! for the other compilers. What GNU C has and RYVEX lacks (nested
 //! functions, `naked`...) is refused, by its name. For Windows it is only
 //! defined with MinGW-w64, with `__MINGW32__`, `__MINGW64__` and the names
 //! of Windows of GCC: the Microsoft compiler does not. The checks of an
-//! autoconf `configure` see a compiler of GNU C; CMake does not identify RYVEX
-//! ([`gnuc_of`]): its checks and try-compile work, but it has no compile
-//! features (`C_STANDARD` passes no option, `target_compile_features` is
-//! refused by CMake).
+//! autoconf `configure` see a compiler of GNU C.
 //!
 //! `__OPTIMIZE__` is defined from `-O1` on, as clang defines it: with
 //! `-D_FORTIFY_SOURCE=N` the headers of glibc then have their checks, as
@@ -65,6 +67,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    the same object (as too, on x86-64); for macOS, Windows and MIPS64, and with
                    -emit-ir, the module of RYVEX's IR, optimized (ryvex ir check, run
                    and build read it)
+  -x c-header, FILE.h   checks the header and writes FILE.h.gch, as builds with precompiled
+                   headers ask: a mark, the header itself being read where it is included
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
   -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -imacros FILE, -nostdinc,
   -D NAME[=VALUE], -U NAME, -P, -C, -Wp,OPTIONS, -dM (with -E: the macros defined)
@@ -373,9 +377,10 @@ ryvex cc --target=TRIPLE, as clang reads its name):
   -print-...       asked of the system C compiler (the files of the link are its own)
 
   -fgnuc-version=V defines __GNUC__ and the like as that version of GCC has them:
-                   4.2.1 by default, as clang, but for Windows without MinGW-w64,
-                   where it is 0, none of them. Many programs then use the
-                   builtins and the hints that make them faster
+                   14.2.0 by default on Linux with the GNU C library, 4.2.1
+                   elsewhere and on i686, as clang, but for Windows without
+                   MinGW-w64, where it is 0, none of them. Many programs then
+                   use the builtins and the hints that make them faster
 
 Any other option is refused with its name.
 
@@ -479,6 +484,9 @@ pub struct Line {
     pub opts: ryvex_c::Options,
     pub inputs: Vec<Input>,
     pub stage: Stage,
+    /// The C files are headers to precompile (`-x c-header`, `FILE.h`): they
+    /// are checked, and the output is a mark.
+    pub precompiles: bool,
     pub out: Option<PathBuf>,
     pub deps: Option<Deps>,
     pub imports: Vec<(String, Vec<String>)>,
@@ -809,14 +817,24 @@ pub fn triple(target: Target) -> String {
     }
 }
 
-/// The version of GCC the program sees without `-fgnuc-version`: that of
-/// clang, where clang has one, which is everywhere but for Windows without
-/// MinGW-w64. None for the source CMake compiles to know the compiler: it
-/// would take RYVEX for GCC 4.2.1, which has no C11, and refuse a project
-/// with `C_STANDARD 11` and `C_STANDARD_REQUIRED`; it goes on asking what an
-/// unknown compiler has.
+/// The version of GCC the program sees without `-fgnuc-version`. On Linux
+/// with the GNU C library, 14.2: clang says 4.2.1 there, but it is known by its
+/// own name, and zstd, the headers of glibc, the kernel of Linux... take RYVEX
+/// for a GCC of 2007 without the instructions and the builtins it has. Not on
+/// i686, where glibc then wants a `_Float128` that is not there, nor for the
+/// other systems, whose headers are written for clang: the version of clang,
+/// everywhere but for Windows without MinGW-w64.
+///
+/// CMake compiles a source to know the compiler, and finds GCC 14.2, whose
+/// options for the standards of C and for the features RYVEX has too. Where
+/// it would find GCC 4.2.1, which has no C11, and refuse a project with
+/// `C_STANDARD 11` and `C_STANDARD_REQUIRED`, that source has none: it goes
+/// on asking what an unknown compiler has.
 fn gnuc_of(line: &Line, target: Target) -> Option<[u32; 3]> {
     let cmake = |s: &Source| matches!(s, Source::File(p) if p.file_name().is_some_and(|n| n == "CMakeCCompilerId.c"));
+    if target.os == Os::Linux && !target.is_android() && target.arch != Arch::I686 {
+        return Some([14, 2, 0]);
+    }
     let none = target.os == Os::Windows && !line.mingw || line.sources().any(cmake);
     (!none).then_some([4, 2, 1])
 }
@@ -1164,6 +1182,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
         opts: ryvex_c::Options::default(),
         inputs: vec![],
         stage: Stage::Link,
+        precompiles: false,
         out: None,
         deps: None,
         imports: vec![],
@@ -1363,6 +1382,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
                 let mut text = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
                     .map_err(|e| format!("cannot read the standard input: {e}"))?;
+                line.precompiles |= language.as_deref() == Some("c-header");
                 line.inputs.push(Input::C(in_language(Source::Stdin(text), language.as_deref())));
             }
             _ if a.starts_with("--target=") => {
@@ -1431,9 +1451,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-x") => {
                 let lang = value(&mut args, "-x", &a[2..])?;
                 language = match lang.as_str() {
-                    "c" | "assembler" | "assembler-with-cpp" => Some(lang),
+                    "c" | "c-header" | "assembler" | "assembler-with-cpp" => Some(lang),
                     "none" => None,
-                    "c-header" => return Err("-x c-header: RYVEX makes no precompiled headers".into()),
                     _ => return Err(format!("-x {lang}: ryvex cc compiles C only")),
                 };
             }
@@ -1758,7 +1777,13 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with('-') && a.len() > 1 => {
                 return Err(format!("unknown option {a} (ryvex cc --help lists the options it reads)"));
             }
-            _ => line.inputs.push(input(a, language.as_deref())?),
+            _ => {
+                line.precompiles |= match &language {
+                    Some(l) => l == "c-header",
+                    None => a.ends_with(".h"),
+                };
+                line.inputs.push(input(a, language.as_deref())?);
+            }
         }
     }
     if specs_cc1 && !position_said {
@@ -1809,6 +1834,15 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
     use ryvex_codegen::opt_goal::Goal;
     line.opts.small = matches!(line.opt_goal, Goal::Size | Goal::AggressiveSize);
     line.opts.vectorize = vectorize.unwrap_or(!line.opts.small);
+    if line.precompiles && line.stage > Stage::Syntax {
+        if line.inputs.len() != 1 {
+            return Err("a header to precompile (-x c-header, FILE.h) is alone on the command line".into());
+        }
+        if line.stage == Stage::Assembly {
+            return Err("-S: a header to precompile has no code".into());
+        }
+        line.stage = Stage::Object;
+    }
     let of_c = line.inputs.iter().any(|i| matches!(i, Input::C(Source::File(_) | Source::Stdin(_))));
     line.cpu = cpu_of(&mut line.opts, &cpu_options, mcpu.as_deref())?;
     if aligned {
@@ -2146,14 +2180,13 @@ fn input(a: String, language: Option<&str>) -> Result<Input, String> {
     }
     let ext = Path::new(&a).extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
-        "c" | "i" => Ok(Input::C(Source::File(PathBuf::from(a)))),
+        "c" | "i" | "h" => Ok(Input::C(Source::File(PathBuf::from(a)))),
         "s" => Ok(Input::C(in_language(Source::File(PathBuf::from(a)), Some("assembler")))),
         "S" | "sx" => Ok(Input::C(in_language(Source::File(PathBuf::from(a)), Some("assembler-with-cpp")))),
         "asm" => Err(format!("{a}: RYVEX assembles the syntax of GNU as alone (FILE.s, FILE.S)")),
         "cc" | "cpp" | "cxx" | "c++" | "C" | "cp" | "ii" | "m" | "mm" | "M" => {
             Err(format!("{a}: ryvex cc compiles C only (C++ and Objective-C are not C)"))
         }
-        "h" => Err(format!("{a}: RYVEX makes no precompiled headers")),
         _ => Ok(Input::Link(a)),
     }
 }

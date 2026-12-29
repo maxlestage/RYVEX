@@ -25,8 +25,8 @@
 #define __errordecl(name, msg) \
   extern void name (void) __attribute__ ((__error__ (msg)))
 
-/* The header gives the level 3 to GCC 12 and clang 9 only: with __GNUC__,
-   that of GCC 4.2.1, it is the level 2. */
+/* The header gives the level 3 to GCC 12 and clang 9 only: with the
+   __GNUC__ of an older GCC, it is the level 2. */
 #if defined _FORTIFY_SOURCE && _FORTIFY_SOURCE > 2 && __USE_FORTIFY_LEVEL == 2
 # undef __USE_FORTIFY_LEVEL
 # define __USE_FORTIFY_LEVEL 3
