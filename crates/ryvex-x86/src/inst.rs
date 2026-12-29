@@ -13,6 +13,7 @@
 //! or come from the x87 unit (the results of the i386 convention, the
 //! conversions of `i64`) pass through a temporary area of the frame.
 
+use ryvex_codegen::flags::{Flagged, Flags};
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::switches::{End, Tables};
@@ -1122,6 +1123,55 @@ pub fn known_operands(blocks: &mut [VBlock<Inst>]) {
     }
     for b in blocks {
         remove(b, |_, i| copy(i).is_some_and(|d| unread.contains(&d)));
+    }
+}
+
+impl Flagged for Inst {
+    fn flags(&self) -> Flags {
+        match self {
+            Inst::At { inst, .. } => match inst.flags() {
+                // The memory may be another.
+                Flags::Compared => Flags::Lost,
+                does => does,
+            },
+            Inst::Alu { op: Alu::Cmp, .. }
+            | Inst::AluImm { op: Alu::Cmp, .. }
+            | Inst::Test { .. }
+            | Inst::TestImm { .. }
+            | Inst::Ucomi { .. } => Flags::Compared,
+            Inst::Jcc { .. }
+            | Inst::Jmp { .. }
+            | Inst::Setcc { .. }
+            | Inst::Cmov { .. }
+            | Inst::CmovF { .. }
+            | Inst::Mov { .. }
+            | Inst::MovImm { .. }
+            | Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::StoreImm { .. }
+            | Inst::LoadF { .. }
+            | Inst::StoreF { .. }
+            | Inst::LeaFrame { .. }
+            | Inst::LoadFrame { .. }
+            | Inst::StoreFrame { .. }
+            | Inst::StoreArg { .. }
+            | Inst::StoreArgImm { .. }
+            | Inst::Lea { .. }
+            | Inst::LeaSym { .. }
+            | Inst::MovF { .. } => Flags::Kept,
+            _ => Flags::Lost,
+        }
+    }
+
+    fn goes_to(&self) -> Option<usize> {
+        match *self {
+            Inst::Jcc { target, .. } | Inst::Jmp { target } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn nothing() -> Inst {
+        Inst::Mov { dst: Reg::phys(EAX), src: Reg::phys(EAX) }
     }
 }
 

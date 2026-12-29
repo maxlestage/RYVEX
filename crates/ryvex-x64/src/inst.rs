@@ -1,6 +1,7 @@
 //! x86-64 machine instructions, and their encoding.
 
 use ryvex_codegen::asm::Hint;
+use ryvex_codegen::flags::{Flagged, Flags};
 use ryvex_codegen::layout;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling, VBlock};
@@ -2331,6 +2332,45 @@ fn equality_read(after: &[Inst]) -> bool {
         }
     }
     true
+}
+
+impl Flagged for Inst {
+    fn flags(&self) -> Flags {
+        match self {
+            Inst::Rip { inst, .. } | Inst::AtFrame { inst, .. } | Inst::AtConst { inst, .. } => match inst.flags() {
+                // The memory may be another.
+                Flags::Compared => Flags::Lost,
+                does => does,
+            },
+            Inst::Cmp { .. } | Inst::CmpImm { .. } | Inst::Test { .. } | Inst::TestImm { .. } | Inst::Ucomi { .. } => {
+                Flags::Compared
+            }
+            Inst::MovImm { imm: 0, .. } => Flags::Avoidable,
+            Inst::Jcc { .. } | Inst::Jmp { .. } | Inst::Setcc { .. } | Inst::Cmov { .. } | Inst::CmovF { .. } => {
+                Flags::Kept
+            }
+            _ if keeps_flags(self) => Flags::Kept,
+            _ => Flags::Lost,
+        }
+    }
+
+    fn goes_to(&self) -> Option<usize> {
+        match *self {
+            Inst::Jcc { target, .. } | Inst::Jmp { target } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn nothing() -> Inst {
+        Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: Reg::phys(RAX) }
+    }
+
+    fn keeping(&self) -> Option<Inst> {
+        match *self {
+            Inst::MovImm { dst, imm } => Some(Inst::MovImmKeepFlags { dst, imm }),
+            _ => None,
+        }
+    }
 }
 
 /// After allocation: a zero the allocator computes where it is read, or
@@ -4696,6 +4736,50 @@ mod tests {
             zeros_by_xor(&mut blocks);
             assert_eq!(matches!(blocks[0].insts[1], Inst::MovImm { imm: 0, .. }), dies, "{op:?}");
         }
+    }
+
+    /// `cmp edi, esi; jl; cmp edi, esi; jg`: the second is left out where the
+    /// flags of the first are there, and a zero written between keeps them.
+    #[test]
+    fn a_comparison_is_made_once() {
+        let r = Reg::phys;
+        let cmp = |a, b| Inst::Cmp { s: Size::D, a: r(a), b: r(b) };
+        let jump = |cc, target| Inst::Jcc { cc, target };
+        let block = |insts, succs| VBlock { insts, succs, marks: vec![] };
+        let zero = Inst::MovImm { dst: r(RAX), imm: 0 };
+        let first = || block(vec![cmp(RDI, RSI), jump(Cc::L, 2), Inst::Jmp { target: 1 }], vec![2, 1]);
+        // Whether the comparison at the end of `insts`, in the block the
+        // jump goes on to, is left out.
+        let left_out = |insts: Vec<Inst>, from: VBlock<Inst>, more: &[usize]| {
+            let at = insts.len() - 1;
+            let then = block(insts, vec![2]);
+            let mut all = vec![from, then, block(vec![], more.to_vec())];
+            ryvex_codegen::flags::repeated_comparisons(&mut all);
+            zeros_by_xor(&mut all);
+            let gone = !matches!(all[1].insts[at], Inst::Cmp { .. });
+            let zeros = all[1].insts.iter().any(|i| matches!(i, Inst::MovImm { imm: 0, .. }));
+            (gone, zeros)
+        };
+        let copy = Inst::Mov { s: Size::Q, dst: r(RDX), src: r(RDI) };
+        assert_eq!(left_out(vec![cmp(RDI, RSI)], first(), &[]), (true, false));
+        assert_eq!(left_out(vec![copy.clone(), cmp(RDI, RSI)], first(), &[]), (true, false));
+        // One of others, or after what writes one of its registers or the
+        // flags, or where another block goes too.
+        let other = Inst::Mov { s: Size::Q, dst: r(RDI), src: r(RDX) };
+        let sum = Inst::Alu { op: Alu::Add, s: Size::D, dst: r(RDX), src: r(RDI) };
+        for insts in [vec![cmp(RSI, RDI)], vec![other, cmp(RDI, RSI)], vec![sum, cmp(RDI, RSI)]] {
+            assert_eq!(left_out(insts, first(), &[]), (false, false));
+        }
+        assert_eq!(left_out(vec![cmp(RDI, RSI)], first(), &[1]), (false, false));
+        let twice = vec![cmp(RDI, RSI), jump(Cc::L, 1), cmp(RDX, RSI), jump(Cc::E, 2), Inst::Jmp { target: 1 }];
+        assert_eq!(left_out(vec![cmp(RDX, RSI)], block(twice, vec![1, 2]), &[]), (false, false));
+        // The zero keeps the flags, which what follows reads.
+        let insts = vec![zero, cmp(RDI, RSI), Inst::Setcc { cc: Cc::G, dst: r(RAX), clear: false }];
+        let mut all = vec![first(), block(insts, vec![]), block(vec![], vec![])];
+        ryvex_codegen::flags::repeated_comparisons(&mut all);
+        zeros_by_xor(&mut all);
+        assert_eq!(all[1].insts[0], Inst::MovImmKeepFlags { dst: r(RAX), imm: 0 });
+        assert!(matches!(all[1].insts[1], Inst::Mov { .. }));
     }
 
     /// The floats a function reads are after its code, at a multiple of 8,

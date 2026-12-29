@@ -43,6 +43,7 @@ pub mod cpu;
 pub mod darwin;
 pub mod divconst;
 pub mod elf;
+pub mod flags;
 pub mod fma;
 pub mod frame_pointer;
 pub mod freebsd;

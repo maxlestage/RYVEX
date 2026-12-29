@@ -239,6 +239,7 @@ fn compile_function_unwind(
     };
     three_operand_adds(&mut lowered.code.blocks);
     tests_of_results(&mut lowered.code.blocks);
+    ryvex_codegen::flags::repeated_comparisons(&mut lowered.code.blocks);
     zeros_by_xor(&mut lowered.code.blocks);
     if !windows {
         // Those of the convention but rsp and what a function gives back.

@@ -364,6 +364,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     memory_immediates(&mut lowered.code.blocks, &regs.scratch(Class::Int));
     let returns = |i: &Inst| matches!(i, Inst::Ret { .. });
     let zero = |dst| Inst::MovImm { dst, imm: 0 };
+    ryvex_codegen::flags::repeated_comparisons(&mut lowered.code.blocks);
     ryvex_codegen::zero_regs::before_returns(&mut lowered.code.blocks, &[EAX, ECX, EDX], &[], returns, zero);
     zeros_by_xor(&mut lowered.code.blocks);
     let skipped = repeat_heads(&mut lowered.code.blocks);

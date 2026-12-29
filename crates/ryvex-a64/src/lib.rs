@@ -190,6 +190,7 @@ fn compile_function_unwind(
             )
         });
     let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice(), leaf }, &mut lowered.code);
+    ryvex_codegen::flags::repeated_comparisons(&mut lowered.code.blocks);
     pairs::merge(&mut lowered.code.blocks);
     // x0 to x17: x18 is the register of the platform on some systems, x30
     // what `ret` reads.

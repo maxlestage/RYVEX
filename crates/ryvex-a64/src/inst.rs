@@ -1,6 +1,7 @@
 //! AArch64 machine instructions, and their encoding: one little-endian 32-bit
 //! word each, a few pseudo-instructions expanding to several.
 
+use ryvex_codegen::flags::{Flagged, Flags};
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
@@ -834,6 +835,70 @@ fn mov_imm_steps(imm: u64) -> u32 {
     let ones = chunks.clone().filter(|&c| c == 0xffff).count();
     let steps = (n - zeros.max(ones)).max(1) as u32;
     if bitmask(imm, n == 4).is_some() { 1 } else { steps }
+}
+
+impl Flagged for Inst {
+    fn flags(&self) -> Flags {
+        match self {
+            Inst::Cmp { .. }
+            | Inst::CmpSext { .. }
+            | Inst::CmpImm { .. }
+            | Inst::CmnImm { .. }
+            | Inst::TstImm { .. }
+            | Inst::Tst { .. }
+            | Inst::FCmp { .. } => Flags::Compared,
+            Inst::Alu { op: AluOp::Adds | AluOp::Subs, .. } => Flags::Lost,
+            Inst::B { .. }
+            | Inst::BCond { .. }
+            | Inst::Cb { .. }
+            | Inst::Cset { .. }
+            | Inst::Csel { .. }
+            | Inst::Csx { .. }
+            | Inst::FCsel { .. }
+            | Inst::Mov { .. }
+            | Inst::MovImm { .. }
+            | Inst::Alu { .. }
+            | Inst::AluShift { .. }
+            | Inst::AluExt { .. }
+            | Inst::AddImm { .. }
+            | Inst::Bfm { .. }
+            | Inst::Neg { .. }
+            | Inst::Not { .. }
+            | Inst::LogicImm { .. }
+            | Inst::MAdd { .. }
+            | Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::LoadPair { .. }
+            | Inst::StorePair { .. }
+            | Inst::LoadFrame { .. }
+            | Inst::StoreFrame { .. }
+            | Inst::LoadArg { .. }
+            | Inst::StoreArg { .. }
+            | Inst::AddrFrame { .. }
+            | Inst::AddrSym { .. }
+            | Inst::Merged
+            | Inst::MovF { .. }
+            | Inst::FAlu { .. }
+            | Inst::FMadd { .. }
+            | Inst::FNeg { .. }
+            | Inst::FMovImm { .. }
+            | Inst::FMovFromInt { .. }
+            | Inst::FMovToInt { .. }
+            | Inst::IntToF { .. } => Flags::Kept,
+            _ => Flags::Lost,
+        }
+    }
+
+    fn goes_to(&self) -> Option<usize> {
+        match *self {
+            Inst::B { target } | Inst::BCond { target, .. } | Inst::Cb { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn nothing() -> Inst {
+        Inst::Merged
+    }
 }
 
 impl MachInst for Inst {
