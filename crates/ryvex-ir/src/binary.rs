@@ -864,7 +864,8 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     let section = if f.section.is_some() { SECTION } else { 0 };
     let align = if f.code_align != 0 { CODE_ALIGN } else { 0 };
     let cpu = if f.cpu.is_some() { CPU } else { 0 };
-    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 } | section | align | cpu);
+    let siblings = SIBLINGS * f.siblings as u8;
+    w.u8(inline | if f.strict_float { STRICT_FLOAT } else { 0 } | siblings | section | align | cpu);
     w.u8(f.protect.code());
     if let Some(s) = &f.section {
         w.str(s);
@@ -892,6 +893,9 @@ const CODE_ALIGN: u8 = 16;
 /// The bit of a function with extensions of its own ([`Function::cpu`]) in
 /// the same byte: their names follow the alignment.
 const CPU: u8 = 32;
+
+/// The first of the two bits of [`Function::siblings`] in the same byte.
+const SIBLINGS: u8 = 64;
 
 /// What a function says of funclets ([`crate::funclets`]).
 pub fn write_funclets(w: &mut Writer, f: &Function) {
@@ -1021,7 +1025,13 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.personality = r.opt_str()?;
     let inline = r.u8()?;
     f.strict_float = inline & STRICT_FLOAT != 0;
-    f.inline = match inline & !(STRICT_FLOAT | SECTION | CODE_ALIGN | CPU) {
+    f.siblings = match inline / SIBLINGS {
+        0 => Siblings::Unknown,
+        1 => Siblings::Never,
+        2 => Siblings::May,
+        _ => return Err(bad()),
+    };
+    f.inline = match (inline % SIBLINGS) & !(STRICT_FLOAT | SECTION | CODE_ALIGN | CPU) {
         0 => Inline::Auto,
         1 => Inline::Never,
         2 => Inline::Always,

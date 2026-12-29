@@ -530,6 +530,9 @@ pub struct Options {
     /// `-fno-inline`: no function is inlined, but those of the attribute
     /// `always_inline`.
     pub no_inline: bool,
+    /// `-fno-optimize-sibling-calls`: a call that ends a function is never a
+    /// jump ([`ryvex_ir::Siblings::Never`]).
+    pub no_sibling_calls: bool,
     /// Whether the optimizer computes several turns of a loop at once on
     /// the vectors of the target, at `-O2` ([`ryvex_opt::vectorize`]):
     /// not with `-fno-vectorize`, nor at `-Os` and `-Oz`, since the loop as
@@ -846,6 +849,7 @@ impl Default for Options {
             strict_aliasing: true,
             wrapv: false,
             no_inline: false,
+            no_sibling_calls: false,
             vectorize: true,
             small: false,
             fp_contract: FpContract::On,
@@ -1568,6 +1572,9 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) -> Result<(), Diagnost
         for f in c.module.functions.iter_mut().filter(|f| f.inline == ryvex_ir::Inline::Auto) {
             f.inline = ryvex_ir::Inline::Never;
         }
+    }
+    if options.no_sibling_calls {
+        c.module.functions.iter_mut().for_each(|f| f.siblings = ryvex_ir::Siblings::Never);
     }
     if options.wrapv {
         for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {

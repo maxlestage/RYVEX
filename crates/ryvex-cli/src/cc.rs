@@ -1227,7 +1227,8 @@ fn optimize(
             | (opts.wrapv as u8) << 3
             | (opts.no_inline as u8) << 5
             | (opts.vectorize as u8) << 4
-            | (opts.small as u8) << 6,
+            | (opts.small as u8) << 6
+            | (opts.no_sibling_calls as u8) << 7,
     ];
     let guard = format!("{:?}", opts.stack_guard);
     let level = [&level[..], guard.as_bytes()].concat();

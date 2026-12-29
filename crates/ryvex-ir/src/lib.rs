@@ -96,6 +96,7 @@ pub mod parse;
 pub mod print;
 pub mod reuse;
 pub mod sha256;
+pub mod siblings;
 pub mod vector;
 pub mod verify;
 
@@ -2099,6 +2100,21 @@ impl Linkage {
     }
 }
 
+/// Whether the calls that end a function may be jumps ([`siblings`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Siblings {
+    /// The optimizer has not looked, or found that they may not: they are
+    /// calls.
+    #[default]
+    Unknown,
+    /// They stay calls, as the program asks
+    /// (`-fno-optimize-sibling-calls`).
+    Never,
+    /// They may be jumps, said by the optimizer: no function that this one
+    /// calls reaches its frame once it is called last.
+    May,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: String,
@@ -2165,6 +2181,10 @@ pub struct Function {
     /// moves one of its operations. `strictfp` after the signature in the
     /// text format; false for most functions.
     pub strict_float: bool,
+    /// Whether the calls that end the function may be jumps. `siblings`
+    /// after the signature in the text format, or `nosiblings`; nothing for
+    /// most functions.
+    pub siblings: Siblings,
     /// The least alignment of the code in memory, in bytes, a power of two
     /// (`align 64` after the signature in the text format); 0 for most
     /// functions: that of the backend. WebAssembly, whose code has no
@@ -2268,6 +2288,7 @@ impl Function {
             inline: Inline::Auto,
             protect: StackProtect::default(),
             strict_float: false,
+            siblings: Siblings::default(),
             code_align: 0,
             cpu: None,
             section: None,

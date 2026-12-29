@@ -245,6 +245,8 @@ const F_FRONT_PREFIX: &[&str] = &[
     "fno-modules",
     "fno-profile-",
     "fno-coverage-mapping",
+    "foptimize-sibling-calls",
+    "fno-optimize-sibling-calls",
 ];
 
 /// The options `-f...` for both steps: the position of the code, and the
@@ -272,8 +274,6 @@ const F_NOTHING: &[&str] = &[
     "fno-data-sections",
     "fplt",
     "fno-plt",
-    "foptimize-sibling-calls",
-    "fno-optimize-sibling-calls",
     "fdebug-types-section",
     "flimit-debug-info",
     "fno-limit-debug-info",
@@ -622,7 +622,7 @@ fn parse(args: Vec<String>) -> Result<Line, Stop> {
         {
             // What takes away a thing RYVEX has not, or gives what it has,
             // asks nothing.
-            const HAS: &[&str] = &["plt", "optimize-sibling-calls"];
+            const HAS: &[&str] = &["plt"];
             let (taken, thing) = match name.strip_prefix("fno-") {
                 Some(thing) => (true, thing),
                 None => (false, &name[1..]),

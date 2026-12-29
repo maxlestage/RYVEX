@@ -746,6 +746,10 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     // The frame of the caller holds the slots of the callee: the stack
     // protector decides from both, as LLVM's inliner merges `ssp`.
     caller.protect = caller.protect.inlined(callee.protect);
+    // The calls of one that must not leave by them come with it.
+    if callee.siblings == ryvex_ir::Siblings::Never {
+        caller.siblings = callee.siblings;
+    }
     // The scope of the marks of the callee, when there are marks (the mark
     // of the call taken out of its block).
     let scope = debug_scope(caller, b, at, callee);

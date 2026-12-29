@@ -118,6 +118,7 @@ pub mod pipeline;
 pub mod promote;
 pub mod rotate;
 pub mod sccp;
+mod siblings;
 pub mod simplify_cfg;
 pub mod sink;
 pub mod speculate;
@@ -742,6 +743,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                 }
             }
             finish_all(&mut m.functions, O2_FINALLY, layout, jobs);
+            siblings::run(m);
         }
     }
 }

@@ -17,7 +17,7 @@ use crate::inst::*;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches;
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, Lane, SysOp, Term, Type, UnOp, Value};
@@ -290,6 +290,11 @@ struct Lower<'a> {
     /// The condition of the last choice, whose flags are there while so many
     /// instructions are written.
     chosen: Option<(Value, Cc, usize)>,
+    /// Whether the call being lowered ends the function, and may be a jump
+    /// ([`ryvex_ir::siblings`]).
+    last: bool,
+    /// The call was one: the block returns no more.
+    left: bool,
     /// Whether the function holds vectors of 32 bytes.
     ymm: bool,
     /// Whether the module defines a symbol: calls to the others set `al`.
@@ -728,6 +733,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         conv: system.of(f.conv),
         by_name,
         lands: false,
+        last: false,
+        left: false,
         chosen: None,
         ymm: f.insts.iter().any(|i| i.ty.is_some_and(Type::is_wide)),
         defined,
@@ -849,6 +856,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
     }
     l.comparisons_of_a_byte();
     l.conversions_of_counts();
+    // The registers cleared before a return would be those of the arguments.
+    let clears = ryvex_codegen::zero_regs::current().is_some();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -856,6 +865,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         }
         let data = f.block(b);
         l.lands = system == Conv::SysV && matches!(data.term, Term::Invoke(..));
+        let last = if clears { None } else { ryvex_ir::siblings::jump(f, b) };
+        l.left = false;
         l.chosen = None;
         // A comparison of floats too, but of equality: `ucomisd` and the
         // jump on one flag.
@@ -1124,16 +1135,21 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
+                l.last = last == Some(v);
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, p.end(b));
-        l.term(b);
+        let mut succs = vec![];
+        if !l.left {
+            marks.mark(&l.out, p.end(b));
+            l.term(b);
+            succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
+        }
         p.block_done();
-        let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
+    regalloc::drop_unreached(&mut l.code.blocks);
     Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.vregs }
 }
 
@@ -2012,6 +2028,24 @@ impl Lower<'_> {
         // A vector of 32 bytes in a ymm register: the callee uses AVX.
         let wide = args.iter().map(|&a| self.ty(a)).chain(types.iter().copied()).any(Type::is_wide);
         let ymm = if wide { Ymm::Passed } else { Ymm::Kept };
+        // The last thing the function does, for a caller that finds the
+        // results in the same registers: a jump, the arguments all in
+        // registers. The epilogue gives back those it saved and leaves r11.
+        let (f, swift) = (&self.p.func, ryvex_ir::Conv::Swift);
+        let alike = its == Conv::SysV && self.conv == its && conv != swift && f.conv != swift && quad == f.quad_ret;
+        if self.last && alike && stack == 0 && !wide {
+            let to = match target {
+                Ok(sym) => Sibling::Symbol(sym),
+                Err(target) => {
+                    let r11 = Reg::phys(R11);
+                    self.e(Inst::Mov { s: Size::Q, dst: r11, src: target });
+                    arg_regs.push(r11);
+                    Sibling::Register(r11)
+                }
+            };
+            self.left = true;
+            return self.e(Inst::Ret { rets: arg_regs, ymm, to: Some(Box::new(to)) });
+        }
         match target {
             Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: defined, clobbers, ymm }),
             Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: defined, clobbers, ymm }),
@@ -3316,7 +3350,7 @@ impl Lower<'_> {
                     rets.push(Reg::phys(RAX));
                 }
                 let ymm = if types.iter().any(|t| t.is_wide()) { Ymm::Passed } else { Ymm::Kept };
-                self.e(Inst::Ret { rets, ymm })
+                self.e(Inst::Ret { rets, ymm, to: None })
             }
             Term::Jump(to) => {
                 self.phi_copies(b, to);

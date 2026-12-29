@@ -14,7 +14,7 @@
 use crate::frame::Frame;
 use ryvex_asm::RiscvField as Field;
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg, Sibling};
 use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -482,9 +482,11 @@ pub enum Inst {
         b: Reg,
         target: usize,
     },
-    /// The epilogue, then `ret`.
+    /// The epilogue, then `ret`, or the jump to a function that returns to
+    /// the caller ([`ryvex_ir::siblings`]).
     Ret {
         rets: Vec<Reg>,
+        to: Option<Sibling>,
     },
     /// `unimp`: an illegal instruction.
     Trap,
@@ -671,7 +673,7 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use)
             }
-            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableJump { index, .. } => f(index, Use),
             Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
@@ -1436,16 +1438,16 @@ impl Asm {
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
             // The returns share the first one where it takes more than a
             // jump to it.
-            Inst::Ret { .. } if frame.saved.len() > SHARED_RETURN => {
+            Inst::Ret { to: None, .. } if frame.saved.len() > SHARED_RETURN => {
                 let shared = self.block_at.len() - 1;
                 if self.returns {
                     return self.jump_to(shared);
                 }
                 self.returns = true;
                 self.block_at[shared] = self.code.len();
-                self.epilogue(frame)
+                self.epilogue(frame, None)
             }
-            Inst::Ret { .. } => self.epilogue(frame),
+            Inst::Ret { to, .. } => self.epilogue(frame, to.as_ref()),
             Inst::Trap => self.trap(),
             Inst::Div { op, word, dst, a, b, min } => {
                 let (a, b) = (r(a), r(b));

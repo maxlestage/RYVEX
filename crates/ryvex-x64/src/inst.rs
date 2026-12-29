@@ -3,7 +3,7 @@
 use ryvex_codegen::asm::Hint;
 use ryvex_codegen::layout;
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling, VBlock};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind, speculation};
 use std::collections::BTreeMap;
@@ -783,11 +783,13 @@ pub enum Inst {
         table: usize,
         targets: std::sync::Arc<[usize]>,
     },
-    /// The epilogue, then `ret`. `ymm`: what it does with the high halves
-    /// of the ymm registers.
+    /// The epilogue, then `ret`, or a jump to a function that returns to
+    /// the caller. `ymm`: what it does with the high halves of the ymm
+    /// registers.
     Ret {
         rets: Vec<Reg>,
         ymm: Ymm,
+        to: Option<Box<Sibling>>,
     },
     Ud2,
     /// The start of a landing block: no code. The unwinder comes here with
@@ -3172,6 +3174,31 @@ impl Asm {
         true
     }
 
+    /// What follows the epilogue: `ret`, or the jump to a function that
+    /// returns to the caller.
+    fn leave(&mut self, to: Option<&Sibling>) {
+        match to {
+            None => self.with_relocs(speculation::ret(0, true)),
+            Some(Sibling::Symbol(sym)) => {
+                self.b(0xe9);
+                self.relocs.push(CodeReloc {
+                    offset: self.code.len() as u32,
+                    kind: RelocKind::Call32,
+                    symbol: sym.clone(),
+                    addend: -4,
+                });
+                self.d(0);
+            }
+            Some(Sibling::Register(r)) => {
+                match speculation::by_register(r.num(), false, true) {
+                    Some(code) => self.with_relocs(code),
+                    None => self.rr(None, false, &[0xff], Reg::phys(4), *r, false),
+                }
+                self.code.extend(speculation::after_jump());
+            }
+        }
+    }
+
     /// `vzeroupper` where it is wanted (see [`Ymm`]).
     fn vzeroupper(&mut self, ymm: Ymm) {
         if ymm == Ymm::Cleared {
@@ -3733,7 +3760,7 @@ impl Asm {
                 self.tables.entry(*table).or_insert_with(|| targets.clone());
             }
             Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),
-            Inst::Ret { ymm, .. } => {
+            Inst::Ret { ymm, to, .. } => {
                 self.vzeroupper(*ymm);
                 // Windows takes a return address on the first instruction of
                 // an epilogue for a frame being undone, whose handler it does
@@ -3785,7 +3812,7 @@ impl Asm {
                         cfa -= 8;
                         rule(self, cfa, Some(r));
                     }
-                    self.with_relocs(speculation::ret(0, true));
+                    self.leave(to.as_deref());
                     if remembered {
                         self.unwind.cfi.push((self.code.len() as u32, Cfi::Restore));
                     }
@@ -3794,7 +3821,7 @@ impl Asm {
                         self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.size as i32);
                     }
                     self.b(0x5d); // pop rbp
-                    self.with_relocs(speculation::ret(0, true));
+                    self.leave(to.as_deref());
                 } else {
                     // After `leave`, the frame address is rsp + 8 again and
                     // every register is back; the code after `ret` has the
@@ -3805,7 +3832,7 @@ impl Asm {
                     let general = frame.saved.iter().filter(|&&r| r < XMM0);
                     let back = general.map(|&r| dwarf(r)).chain([dwarf(RBP)]);
                     self.unwind.cfi.extend(back.map(|r| (at, Cfi::Restored(r))));
-                    self.with_relocs(speculation::ret(0, true));
+                    self.leave(to.as_deref());
                     self.unwind.cfi.push((self.code.len() as u32, Cfi::Restore));
                 }
             }

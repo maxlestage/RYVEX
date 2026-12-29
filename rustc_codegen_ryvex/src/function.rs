@@ -72,6 +72,12 @@ pub fn lower_instance<'tcx>(
     func.nonnull = sig.nonnull.clone();
     func.conv = sig.conv;
     func.linkage = linkage;
+    // The convention of C extends a small integer that a function returns,
+    // and that of Rust does not: what a call of the latter gives is not what
+    // the former returns.
+    if !fn_abi.conv.is_rustic_abi() && matches!(sig.ret_type, Some(t) if t.is_int() && t.bits() < 64) {
+        func.siblings = ryvex_ir::Siblings::Never;
+    }
     let cx_unwinds = cx.unwinds;
     let mut fx = FnCx {
         cx,

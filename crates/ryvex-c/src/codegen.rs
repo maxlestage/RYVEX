@@ -357,6 +357,12 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
             f.cpu = Some(unit.targets.get(copied).copied().unwrap_or_else(cpu::current).names());
         }
     }
+    if apart {
+        // Nor does a function that ends with a call extend what that gives.
+        for f in &mut module.functions {
+            f.siblings = ryvex_ir::Siblings::Never;
+        }
+    }
     if apart && cpu::current().has(cpu::Features::EXTENDED_WORDS) {
         // All of them, so that one may still be inlined in another.
         for f in &mut module.functions {
@@ -953,6 +959,9 @@ struct FnGen<'a> {
     /// its block, and the slot of the number it reads.
     dispatches: Vec<(Vec<Within>, Block, Value)>,
     sret: Option<Value>,
+    /// Where the call that a `return` is of writes its structure: where the
+    /// function returns its own, which no name of the program reaches.
+    result_to: Option<Value>,
     ret_class: Class,
     va: Option<VaSave>,
     /// Where `va_list` is a pointer: the variable arguments the function
@@ -1135,6 +1144,7 @@ impl<'a> FnGen<'a> {
             labels: HashMap::new(),
             dispatches: vec![],
             sret: None,
+            result_to: None,
             ret_class: Class::Ignore,
             va: None,
             va_words: None,
@@ -3820,10 +3830,23 @@ impl<'a> FnGen<'a> {
                 self.term(Term::Ret(Some(v)));
             }
             Class::Indirect | Class::Narrow(_) | Class::Stack(_) => {
-                let src = self.mem(e)?;
                 let dst = self.sret.expect("a hidden pointer");
-                self.copy_typed(dst, src, &e.ty);
-                self.term(Term::Ret(Some(dst)));
+                if class == Class::Indirect && matches!(e.kind, ExprKind::Call(..)) {
+                    self.result_to = Some(dst);
+                }
+                let src = self.mem(e)?;
+                self.result_to = None;
+                if src != dst {
+                    self.copy_typed(dst, src, &e.ty);
+                }
+                // The callee gives back the address it is given, where the
+                // convention wants it.
+                let given = self.func.block(self.cur).insts.last().copied().filter(|&v| {
+                    let called =
+                        matches!(self.func.inst(v), Inst::Call(_, a, true) | Inst::CallInd(_, a, true) if a[0] == dst);
+                    called && self.func.ty(v) == Some(T::Ptr)
+                });
+                self.term(Term::Ret(Some(given.unwrap_or(dst))));
             }
             // In st0, loaded last: nothing comes between that and the
             // return.
@@ -6396,6 +6419,8 @@ impl<'a> FnGen<'a> {
     }
 
     fn call(&mut self, callee: &Expr, fty: &Rc<FuncType>, args: &[Expr], ret_ty: &Type, loc: Loc) -> Result<RV> {
+        // Not for the calls of the arguments.
+        let result_to = self.result_to.take();
         // The variable arguments of the call this copy of the function is
         // for, in the place of `__builtin_va_arg_pack()`.
         let whole;
@@ -6434,6 +6459,7 @@ impl<'a> FnGen<'a> {
                 vals.push((v, p.clone(), false));
             }
             self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
+            self.result_to = result_to;
             return self.call_values(Ok(copy.name.clone()), copy.ty.clone(), vals, ret_ty, args, loc);
         }
         let direct = symbol.clone().filter(|s| {
@@ -6489,6 +6515,7 @@ impl<'a> FnGen<'a> {
         // Where the call is, for a debugger: at its callee, as other
         // compilers give it.
         self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
+        self.result_to = result_to;
         self.call_values(target, fty, vals, ret_ty, args, loc)
     }
 
@@ -6600,6 +6627,15 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Where a call writes the structure it returns: a slot of its own, but
+    /// for the one a `return` is of.
+    fn result_slot(&mut self, ty: &Type) -> Value {
+        match self.result_to.take() {
+            Some(place) => place,
+            None => self.slot(self.size(ty), self.types.align(ty)),
+        }
+    }
+
     /// [`Self::call_values`], once the convention is that of the callee.
     fn call_values_of(
         &mut self,
@@ -6680,7 +6716,7 @@ impl<'a> FnGen<'a> {
         let mut ir_args = vec![];
         let mut sret_slot = None;
         if sig.sret {
-            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            let s = self.result_slot(ret_ty);
             sret_slot = Some(s);
             ir_args.push(s);
         }
@@ -7083,7 +7119,7 @@ impl<'a> FnGen<'a> {
         let mut values = vec![];
         let mut sret_slot = None;
         if sig.sret {
-            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            let s = self.result_slot(ret_ty);
             sret_slot = Some(s);
             values.push(s);
         }
@@ -7321,7 +7357,7 @@ impl<'a> FnGen<'a> {
         // AArch64 has the hidden pointer in x8, before every register.
         let x8 = sig.sret && self.conv == Conv::Aapcs64;
         if sig.sret {
-            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            let s = self.result_slot(ret_ty);
             sret_slot = Some(s);
             if !x8 {
                 placed.push((s, slots.scalar(T::Ptr)));

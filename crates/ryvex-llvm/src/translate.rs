@@ -1453,6 +1453,11 @@ pub(crate) struct Fx<'a, 'm> {
     /// Pointers known as another pointer plus a constant.
     offs: HashMap<Value, (Value, i64)>,
     sret: Option<Value>,
+    /// The integer it returns is extended, says the module.
+    extends: bool,
+    /// The last call that was given that address for its result, which it
+    /// gives back.
+    given_back: Option<Value>,
     /// Where the function writes its result, when it goes through memory
     /// ([`Sig::demoted`]).
     demoted: Option<Value>,
@@ -1527,6 +1532,8 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         vphis: vec![],
         offs: HashMap::new(),
         sret: None,
+        extends: lf.ret_attrs.signext || lf.ret_attrs.zeroext,
+        given_back: None,
         demoted: None,
         ret_form: None,
         va: None,
@@ -1560,6 +1567,9 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<(Function, Vec<Value>
         fx.f.inline = ryvex_ir::Inline::Always;
     } else if lf.has_attr(cx.m, "noinline") && !lf.has_attr(cx.m, "optnone") {
         fx.f.inline = ryvex_ir::Inline::Never;
+    }
+    if lf.string_attr(cx.m, "disable-tail-calls") == Some("true") {
+        fx.f.siblings = ryvex_ir::Siblings::Never;
     }
     let mut line = lf.line;
     fx.body(&mut line).map_err(|e| {
@@ -2783,7 +2793,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 Term::Ret(Some(error))
             }
-            llvm::Term::Ret(None) => Term::Ret(self.sret),
+            // The call before it may give back that very address.
+            llvm::Term::Ret(None) => {
+                let last = self.f.block(self.cur).insts.last();
+                Term::Ret(self.given_back.filter(|v| last == Some(v)).or(self.sret))
+            }
             llvm::Term::Ret(Some(v)) => {
                 let vals = self.typed(v)?;
                 if let Some(address) = self.demoted {
@@ -4268,6 +4282,11 @@ impl<'a, 'm> Fx<'a, 'm> {
             call_args[i] = Some(self.zero(t));
         }
         let call_args: Vec<Value> = call_args.into_iter().map(|v| v.expect("every argument placed")).collect();
+        // Where it writes its result: where this function writes its own?
+        let ours = !demoted
+            && self.sret.is_some()
+            && args.first().is_some_and(|a| a.attrs.sret.is_some())
+            && call_args.get(placed.order.first().copied().unwrap_or(0)).copied() == self.sret;
         let sret_ret =
             abi.returns_sret() && (demoted || *ret == Ty::Void && args.iter().any(|a| a.attrs.sret.is_some()));
         let form = {
@@ -4278,6 +4297,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                 inreg: ret_attrs.inreg || d.is_some_and(|d| d.inreg),
                 ..ParamAttrs::default()
             };
+            // Nothing extends the integer it gives, and this function says
+            // that its own is: it has that left to do.
+            let extended = |a: &ParamAttrs| a.signext || a.zeroext;
+            if self.extends && matches!(ret, Ty::Int(_)) && !extended(&attrs) {
+                self.f.siblings = ryvex_ir::Siblings::Never;
+            }
             match abi.words32() {
                 _ if demoted => None,
                 true => abi32::ret_form(self.lay(), ret, &attrs, base)?,
@@ -4316,6 +4341,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             (conv, Err(name)) => self.push(Inst::CallAs(conv, Callee::Symbol(name), call_args, sret), rt),
             (conv, Ok(p)) => self.push(Inst::CallAs(conv, Callee::Value(p), call_args, sret), rt),
         };
+        if sret_ret && ours {
+            self.given_back = Some(call);
+        }
         // A call of memcpy, memmove or memset by name says what the `align`
         // of its pointers tells of their addresses, as the expansion of
         // `llvm.memcpy` reads it: the least, nothing when one says nothing.

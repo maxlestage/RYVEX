@@ -27,7 +27,7 @@
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::switches::Table;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
@@ -62,6 +62,11 @@ struct Lower<'a> {
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
     slot_values: Vec<(u32, Value)>,
+    /// Whether the call being lowered ends the function, and may be a jump
+    /// ([`ryvex_ir::siblings`]).
+    last: bool,
+    /// The call was one: the block returns no more.
+    left: bool,
     out: Vec<Inst>,
     outgoing: u32,
     refused: Option<String>,
@@ -161,12 +166,16 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         vregs: vec![None; f.insts.len()],
         slots: vec![],
         slot_values: vec![],
+        last: false,
+        left: false,
         out: vec![],
         outgoing: 0,
         refused: None,
         fused: vec![false; f.insts.len()],
         tables: 0,
     };
+    // The registers cleared before a return would be those of the arguments.
+    let clears = ryvex_codegen::zero_regs::current().is_some();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = p.marks(b);
         if bi == 0 {
@@ -185,19 +194,26 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, false) {
             l.fused[x.index()] = true;
         }
+        let last = if clears { None } else { ryvex_ir::siblings::jump(f, b) };
+        l.left = false;
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
+                l.last = last == Some(v);
                 l.inst(v);
             }
         }
-        marks.mark(&l.out, p.end(b));
-        l.term(b);
+        let mut succs = vec![];
+        if !l.left {
+            marks.mark(&l.out, p.end(b));
+            l.term(b);
+            succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
+        }
         p.block_done();
-        let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
+    regalloc::drop_unreached(&mut l.code.blocks);
     Lowered {
         code: l.code,
         slots: l.slots,
@@ -378,6 +394,24 @@ impl Lower<'_> {
             .map(|(i, (n, v, t))| (v, t, Reg::phys(regs[if known.is_some() { n as usize } else { i }])))
             .collect();
         let rets: Vec<Reg> = results.iter().map(|r| r.2).collect();
+        // The last thing the function does, for a caller that finds the
+        // results where this one would leave them. A function gives %r6
+        // back as it was, though an argument may be there.
+        let read: Vec<Type> = results.iter().map(|r| r.1).collect();
+        let own: Vec<Reg> = self.results(&read).into_iter().map(Reg::phys).collect();
+        if self.last && stack == 0 && own.eq(&rets) && !arg_regs.contains(&Reg::phys(R6)) {
+            let to = match target {
+                Ok(sym) => Sibling::Symbol(sym),
+                Err(target) => {
+                    let to = Reg::phys(T1);
+                    self.e(Inst::Mov { dst: to, src: target });
+                    arg_regs.push(to);
+                    Sibling::Register(to)
+                }
+            };
+            self.left = true;
+            return self.e(Inst::Ret { rets: arg_regs, to: Some(to) });
+        }
         match target {
             Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets }),
             Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets }),
@@ -977,7 +1011,7 @@ impl Lower<'_> {
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));
                 }
-                self.e(Inst::Ret { rets })
+                self.e(Inst::Ret { rets, to: None })
             }
             Term::Jump(to) => {
                 self.phi_copies(b, to);

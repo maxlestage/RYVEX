@@ -3004,6 +3004,43 @@ fn an_empty_statement_keeps_its_effects() {
     }
 }
 
+/// The address of a structure that x86-64 gives back in rax is the one of the
+/// call before the return, when both are the same: the call can be a jump.
+/// Not where the function asks for calls.
+#[test]
+fn a_structure_returned_by_the_last_call() {
+    let text = "define void @f(ptr sret([4 x i64]) %out, i64 %x) {\n  \
+        call void @g(ptr sret([4 x i64]) %out, i64 %x)\n  ret void\n}\n\
+        define void @other(ptr sret([4 x i64]) %out, ptr %x) \"disable-tail-calls\"=\"true\" {\n  \
+        call void @g(ptr sret([4 x i64]) %x, i64 1)\n  ret void\n}\n\
+        declare void @g(ptr sret([4 x i64]), i64)\n";
+    let mut m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+    let ir = m.to_string();
+    assert!(
+        ir.contains("fn @f(ptr, i64) -> ptr siblings {") && ir.contains("  v2:ptr = call @g(v0, v1)\n  ret v2\n"),
+        "{ir}"
+    );
+    assert!(ir.contains("fn @other(ptr, ptr) -> ptr nosiblings {") && ir.contains("\n  ret v0\n"), "{ir}");
+}
+
+/// A function whose small integer is extended cannot leave by a call of one
+/// that does not say so: it extends what that gives.
+#[test]
+fn an_integer_that_nothing_extended() {
+    let text = "define signext i32 @f() {\n  %1 = call i32 @g()\n  ret i32 %1\n}\n\
+        define signext i32 @same() {\n  %1 = call signext i32 @h()\n  ret i32 %1\n}\n\
+        define i32 @plain() {\n  %1 = call i32 @g()\n  ret i32 %1\n}\n\
+        declare i32 @g()\ndeclare signext i32 @h()\n";
+    for arch in [Arch::Loongarch64, Arch::Aarch64] {
+        let mut m = ryvex_llvm::import(text, arch).unwrap();
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
+        let leaves = |name| m.functions.iter().find(|f| f.name == name).unwrap().siblings;
+        use ryvex_ir::Siblings::{May, Never};
+        assert_eq!(["f", "same", "plain"].map(leaves), [Never, May, May], "{arch:?}");
+    }
+}
+
 /// The functions that are assembly alone are not in the module, but in the
 /// text joined to it.
 #[test]

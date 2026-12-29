@@ -528,6 +528,101 @@ b5:
     assert!(rmw_add, "no add [base + index * 8], reg");
 }
 
+/// The calls that end a function marked `siblings` are jumps after its
+/// epilogue: by name, by an address that was in a register the epilogue gives
+/// back, from a block that jumps to the one that returns. Not where the callee
+/// is given an address of the frame, nor without the mark.
+#[test]
+fn last_calls_are_jumps() {
+    let text = r#"
+fn @even(i32) -> i32 siblings {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 1
+  br v0, b1, b2
+b1:
+  v2:i32 = sub v0, v1
+  v3:i32 = call @odd(v2)
+  ret v3
+b2:
+  ret v1
+}
+fn @odd(i32) -> i32 siblings {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 0
+  v2:i32 = iconst 1
+  br v0, b1, b2
+b1:
+  v3:i32 = sub v0, v2
+  v4:i32 = call @even(v3)
+  jump b2
+b2:
+  v5:i32 = phi [b0: v1], [b1: v4]
+  ret v5
+}
+fn @pointed(ptr, i32) -> i32 siblings {
+b0:
+  v0:ptr = param 0
+  v1:i32 = param 1
+  v2:i32 = call @odd(v1)
+  v3:i32 = add v1, v2
+  v4:i32 = call_ind v0(v3)
+  ret v4
+}
+fn @framed(i32) -> i32 siblings {
+b0:
+  v0:i32 = param 0
+  v1:ptr = slot 4, 4
+  store v0, v1
+  v2:i32 = call @read(v1)
+  ret v2
+}
+fn @read(ptr) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:i32 = load v0
+  ret v1
+}
+fn @kept(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = call @odd(v0)
+  ret v1
+}
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 7
+  v1:ptr = addr @odd
+  v2:i32 = call @pointed(v1, v0)
+  v3:i32 = call @framed(v0)
+  v4:i32 = call @kept(v0)
+  v5:i32 = iconst 4
+  v6:i32 = shl v2, v5
+  v7:i32 = or v6, v3
+  v8:i32 = iconst 5
+  v9:i32 = shl v4, v8
+  v10:i32 = or v7, v9
+  ret v10
+}
+"#;
+    check("siblings", text);
+    let m = parse::module(text).unwrap();
+    let obj = ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m).unwrap();
+    // The byte before the address of a symbol: `call` or `jmp`.
+    let jumps = |name: &str| -> Vec<bool> {
+        let f = obj.functions.iter().find(|f| f.name == name).expect("compiled");
+        f.relocs.iter().map(|r| f.code[r.offset as usize - 1] == 0xe9).collect()
+    };
+    assert_eq!(
+        ["even", "odd", "pointed", "framed", "kept"].map(jumps),
+        [vec![true], vec![true], vec![false], vec![false], vec![false]]
+    );
+    // `jmp rN`, the address out of the register that a push saved.
+    let pointed = &obj.functions.iter().find(|f| f.name == "pointed").unwrap().code;
+    assert!(pointed.windows(2).any(|w| w[0] == 0xff && w[1] & 0xf8 == 0xe0), "{pointed:x?}");
+}
+
 /// A comparison that choices of its block alone read is made by the first of
 /// them, once for two that follow each other, and reads its memory there when
 /// nothing writes it before.

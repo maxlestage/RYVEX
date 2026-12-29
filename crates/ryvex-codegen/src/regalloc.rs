@@ -362,6 +362,33 @@ pub struct VCode<I> {
     pub early: Vec<EarlyCopies>,
 }
 
+/// The function that one jumps to when it has nothing left to do
+/// ([`ryvex_ir::siblings`]): by its name, or by its address in a register
+/// that the epilogue leaves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sibling {
+    Symbol(String),
+    Register(Reg),
+}
+
+/// Empties the blocks that nothing reaches any more, once a backend wrote
+/// the calls that end their predecessors as jumps to other functions
+/// ([`ryvex_ir::siblings`]). A block without code keeps its place.
+pub fn drop_unreached<I>(blocks: &mut [VBlock<I>]) {
+    let mut reached = vec![false; blocks.len()];
+    let mut next = vec![0];
+    while let Some(b) = next.pop() {
+        if !std::mem::replace(&mut reached[b], true) {
+            next.extend(&blocks[b].succs);
+        }
+    }
+    for (b, _) in blocks.iter_mut().zip(reached).filter(|(_, reached)| !reached) {
+        b.insts.clear();
+        b.succs.clear();
+        b.marks.clear();
+    }
+}
+
 /// The copies of the phis of the head of a loop made before the branch that
 /// goes back to it, on the way out of the loop too (see
 /// [`crate::prepare::latch_copies`]). After them, the registers of these

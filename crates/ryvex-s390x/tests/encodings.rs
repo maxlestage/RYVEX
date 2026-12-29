@@ -181,7 +181,7 @@ fn instructions_as_llvm_mc_assembles_them() {
         (Inst::Syscall { nr: 4, args: vec![], rets: vec![] }, "svc 4".into()),
         (Inst::Syscall { nr: 248, args: vec![], rets: vec![] }, "svc 248".into()),
         (Inst::Syscall { nr: 349, args: vec![], rets: vec![] }, "lghi %r1, 349\nsvc 0".into()),
-        (Inst::Ret { rets: vec![] }, "ldy %f8, -8(%r11)\nlmg %r6, %r15, 48(%r11)\nbr %r14".into()),
+        (Inst::Ret { rets: vec![], to: None }, "ldy %f8, -8(%r11)\nlmg %r6, %r15, 48(%r11)\nbr %r14".into()),
         (Inst::Trap, ".short 0".into()),
         (div(true, false, None), "lgr %r1, %r3\ndsgr %r0, %r4\nlgr %r2, %r1".into()),
         (Inst::MulHigh { dst: r2, a: r3, b: r4 }, "lgr %r1, %r3\nmlgr %r0, %r4\nlgr %r2, %r0".into()),

@@ -1080,7 +1080,7 @@ b2:
         let x = regalloc::Reg::phys;
         let block = |insts: Vec<Inst>, succs: Vec<usize>| regalloc::VBlock { insts, succs, marks: vec![] };
         let mut big = vec![Inst::Mov { wide: true, dst: x(1), src: x(2) }; 1 << 18];
-        big.push(Inst::Ret { rets: vec![] });
+        big.push(Inst::Ret { rets: vec![], to: None });
         let blocks = || {
             vec![
                 block(

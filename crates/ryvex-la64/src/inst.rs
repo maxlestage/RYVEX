@@ -8,7 +8,7 @@
 //! inside one instruction of this module.
 
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling};
 use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -454,9 +454,11 @@ pub enum Inst {
         b: Reg,
         target: usize,
     },
-    /// The epilogue, then `ret`.
+    /// The epilogue, then `ret`, or the jump to a function that returns to
+    /// the caller ([`ryvex_ir::siblings`]).
     Ret {
         rets: Vec<Reg>,
+        to: Option<Sibling>,
     },
     /// `break 0`.
     Trap,
@@ -648,7 +650,7 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use)
             }
-            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableJump { index, .. } => f(index, Use),
             Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
@@ -1265,7 +1267,7 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
-            Inst::Ret { .. } => {
+            Inst::Ret { to, .. } => {
                 for (i, &s) in frame.saved.iter().enumerate() {
                     let w = if s >= F0 { Width::D } else { Width::X };
                     self.load_w(w, s, FP, Frame::saved_offset(i));
@@ -1288,7 +1290,15 @@ impl Asm {
                     self.addi(SP, AT, frame.home as i32);
                 }
                 self.rule(Cfi::DefCfa(SP, 0));
-                self.ret();
+                match to {
+                    None => self.ret(),
+                    Some(Sibling::Symbol(sym)) => {
+                        let (offset, symbol) = (self.code.len() as u32, sym.clone());
+                        self.relocs.push(CodeReloc { offset, kind: RelocKind::LaB26, symbol, addend: 0 });
+                        self.word(B)
+                    }
+                    Some(Sibling::Register(r)) => self.word(enc_b16(JIRL, r.num(), ZERO, 0)),
+                }
                 self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(BREAK),

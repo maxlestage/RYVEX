@@ -954,8 +954,6 @@ const NO_EFFECT_F: &[&str] = &[
     "keep-inline-functions",
     "merge-constants",
     "no-merge-constants",
-    "optimize-sibling-calls",
-    "no-optimize-sibling-calls",
     "strict-volatile-bitfields",
     "no-strict-volatile-bitfields",
     "visibility-inlines-hidden",
@@ -1515,6 +1513,7 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             }
             "-fwrapv" | "-fno-strict-overflow" => o.wrapv = true,
             "-finline" | "-fno-inline" => o.no_inline = a == "-fno-inline",
+            "-foptimize-sibling-calls" | "-fno-optimize-sibling-calls" => o.no_sibling_calls = a.starts_with("-fno-"),
             "-fgnu89-inline" => o.gnu89_inline = true,
             "-fno-gnu89-inline" => o.gnu89_inline = false,
             // The option of clang, whose own version is 4.2.1; 0 is none.
@@ -2811,6 +2810,7 @@ mod tests {
         // The comments, in the output of the preprocessor alone.
         assert!(of(&[x64, "-C"]).is_err() && parse(args(&[x64, "-E", "-C", "a.c"])).unwrap().opts.comments);
         assert!(of(&[x64, "-fno-inline"]).unwrap().opts.no_inline);
+        assert!(of(&[x64, "-fno-optimize-sibling-calls"]).unwrap().opts.no_sibling_calls);
         assert!(of(&[x64, "-fms-extensions"]).unwrap().opts.ms_extensions);
     }
 

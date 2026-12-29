@@ -212,6 +212,11 @@ impl fmt::Display for Function {
         if self.strict_float {
             write!(f, " strictfp")?;
         }
+        match self.siblings {
+            Siblings::Unknown => {}
+            Siblings::Never => write!(f, " nosiblings")?,
+            Siblings::May => write!(f, " siblings")?,
+        }
         if self.code_align != 0 {
             write!(f, " align {}", self.code_align)?;
         }

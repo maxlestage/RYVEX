@@ -572,6 +572,11 @@ impl Parser {
             }
         }
         f.strict_float = self.eat_word("strictfp");
+        if self.eat_word("siblings") {
+            f.siblings = Siblings::May;
+        } else if self.eat_word("nosiblings") {
+            f.siblings = Siblings::Never;
+        }
         if self.eat_word("align") {
             f.code_align = self.u32()?;
             if !f.code_align.is_power_of_two() {

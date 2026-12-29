@@ -19,7 +19,7 @@
 //! for alignment, except that the address of a symbol is even.
 
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling};
 use ryvex_codegen::switches::{End, Tables};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -390,9 +390,11 @@ pub enum Inst {
         imm: i16,
         target: usize,
     },
-    /// The epilogue, then `br %r14`.
+    /// The epilogue, then `br %r14`, or the jump to a function that returns to
+    /// the caller ([`ryvex_ir::siblings`]).
     Ret {
         rets: Vec<Reg>,
+        to: Option<Sibling>,
     },
     /// Two bytes that are no instruction.
     Trap,
@@ -642,7 +644,7 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::BranchImm { a, .. } => f(a, Use),
-            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableJump { index, .. } => f(index, Use),
             Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
@@ -1463,7 +1465,7 @@ impl Asm {
             }
             Inst::Branch { cond, a, b, target } => self.branch_to(*cond, r(a), r(b), *target),
             Inst::BranchImm { cond, a, imm, target } => self.branch_imm_to(*cond, r(a), *imm, *target),
-            Inst::Ret { .. } => {
+            Inst::Ret { to, .. } => {
                 for (i, &f) in frame.saved_floats.iter().enumerate() {
                     self.load_w(Width::D, f, FP, Frame::saved_float_offset(i));
                 }
@@ -1476,7 +1478,15 @@ impl Asm {
                 for r in (frame.first_saved..=SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
                     self.rule(Cfi::Restored(r));
                 }
-                self.ret();
+                match to {
+                    None => self.ret(),
+                    Some(Sibling::Symbol(sym)) => {
+                        let (offset, symbol) = (self.code.len() as u32 + 2, sym.clone());
+                        self.relocs.push(CodeReloc { offset, kind: RelocKind::S390Plt32Dbl, symbol, addend: 2 });
+                        self.ril(0xc0, BRCL, 15, 0) // jg
+                    }
+                    Some(Sibling::Register(r)) => self.rr(BCR, 15, r.num()),
+                }
                 self.rule(Cfi::Restore)
             }
             Inst::Trap => self.trap(),

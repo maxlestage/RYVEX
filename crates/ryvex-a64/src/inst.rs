@@ -2,7 +2,7 @@
 //! word each, a few pseudo-instructions expanding to several.
 
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, Sibling};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, Error, RelocKind};
 use std::collections::BTreeMap;
@@ -601,9 +601,11 @@ pub enum Inst {
         bit: Option<u8>,
         target: usize,
     },
-    /// The epilogue, then `ret`.
+    /// The epilogue, then `ret`, or the jump to a function that returns to
+    /// the caller ([`ryvex_ir::siblings`]).
     Ret {
         rets: Vec<Reg>,
+        to: Option<Sibling>,
     },
     Brk,
     /// `brk #0xF003`: `__fastfail` of Windows, with its code in x0 (see
@@ -965,7 +967,7 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 f(&mut Reg::phys(X0), Def)
             }
-            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
             Inst::TableLoad { dst, base, index } => {
                 f(base, Use);
                 f(index, Use);
@@ -2083,7 +2085,7 @@ impl Asm {
                 let word = |nonzero| b5 << 31 | if nonzero { 0x3700_0000 } else { 0x3600_0000 } | b40 << 19 | gpr(*src);
                 self.cond_branch(word(*nonzero), word(!*nonzero), *target, true)
             }
-            Inst::Ret { .. } => match frame.epilogue {
+            Inst::Ret { to, .. } => match frame.epilogue {
                 Some(epilogue) => {
                     if next_block != Some(epilogue) {
                         self.branch(0x1400_0000, epilogue, None, false)
@@ -2091,7 +2093,15 @@ impl Asm {
                 }
                 None => {
                     self.epilogue(frame);
-                    self.w(RET);
+                    match to {
+                        None => self.w(RET),
+                        Some(Sibling::Symbol(sym)) => {
+                            let (offset, symbol) = (self.code.len() as u32, sym.clone());
+                            self.relocs.push(CodeReloc { offset, kind: RelocKind::A64Call26, symbol, addend: 0 });
+                            self.w(0x1400_0000); // b
+                        }
+                        Some(Sibling::Register(r)) => self.w(0xd61f_0000 | gpr(*r) << 5), // br
+                    }
                 }
             },
             Inst::Brk => self.w(BRK),

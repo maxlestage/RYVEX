@@ -13,8 +13,9 @@
 
 use crate::inst::*;
 use ryvex_codegen::overalign::{self, Place};
-use ryvex_codegen::regalloc::Allocation;
+use ryvex_codegen::regalloc::{Allocation, Sibling};
 use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::{CodeReloc, RelocKind};
 use ryvex_ir::{Function, Inst as I, Value};
 
 /// Whether s0 is the frame pointer of the function, below which ra and the
@@ -164,10 +165,10 @@ impl Asm {
 
     /// The return: the steps of [`Asm::prologue`] undone. The rules of the
     /// unwinder follow each one, and the code after has those of before.
-    pub fn epilogue(&mut self, frame: &Frame) {
+    pub fn epilogue(&mut self, frame: &Frame, to: Option<&Sibling>) {
         let (first, rest) = frame.steps();
         if first == 0 {
-            return self.jump_back();
+            return self.leave(to);
         }
         let top = first as i32 - frame.home as i32;
         self.rule(Cfi::Remember);
@@ -187,13 +188,22 @@ impl Asm {
         }
         self.addi(SP, SP, first as i32);
         self.rule(Cfi::DefCfaOffset(0));
-        self.jump_back();
+        self.leave(to);
         self.rule(Cfi::Restore);
     }
 
-    /// `ret`.
-    fn jump_back(&mut self) {
-        self.word(enc_i(0x67, ZERO, 0, RA, 0));
+    /// `ret`, or the jump that takes its place, `jr t1`: the address of a
+    /// function of a name put there first, as `tail` does.
+    fn leave(&mut self, to: Option<&Sibling>) {
+        match to {
+            None => self.word(enc_i(0x67, ZERO, 0, RA, 0)),
+            Some(Sibling::Symbol(sym)) => {
+                let (offset, symbol) = (self.code.len() as u32, sym.clone());
+                self.relocs.push(CodeReloc { offset, kind: RelocKind::RvCall, symbol, addend: 0 });
+                self.far(ZERO, T1);
+            }
+            Some(Sibling::Register(r)) => self.word(enc_i(0x67, ZERO, 0, r.num(), 0)),
+        }
     }
 }
 
@@ -286,7 +296,7 @@ mod tests {
                 let mut asm = if rv32 { Asm::rv32(0, vec![]) } else { Asm::new(0, vec![]) };
                 asm.prologue(&frame);
                 let body = asm.code.len();
-                asm.epilogue(&frame);
+                asm.epilogue(&frame, None);
                 (asm, body)
             })
         };

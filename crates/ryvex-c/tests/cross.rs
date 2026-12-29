@@ -94,6 +94,10 @@
 //!   code of a fixed address and in position-independent code, on every
 //!   target: `c/switches.c` at -O0, -O1 and -O2 prints what clang's prints.
 //!
+//! - the calls that end a function are jumps at -O2, where the backend writes
+//!   them ([`ryvex_ir::siblings`]): `linux/deep_calls.c` goes millions of
+//!   calls deep.
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
@@ -2497,6 +2501,23 @@ fn switches_through_tables_on_32_bits() {
 #[test]
 fn switches_through_tables_in_elfv1() {
     switches_through_tables(PPC64_ELFV1);
+}
+
+/// The calls that end a function, as jumps (`linux/deep_calls.c`, which has
+/// not the stack for calls).
+#[test]
+fn last_calls_take_no_stack() {
+    for m in [X86_64, AARCH64, RISCV64, RISCV32, LOONGARCH64, S390X] {
+        let Some(clang) = m.tools() else { continue };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/deep_calls.c");
+        let run = |name: &str, object: &[u8]| m.run(name, &[&m.system(), object]);
+        let want = run("deep-cc", &m.by_clang(clang, &source, &[]));
+        assert_eq!((want.0.lines().count(), want.1), (2, Some(0)), "{}", m.name());
+        for model in [Model::Static, Model::Pie, Model::Pic] {
+            let object = pic::with(Position::new(model, []), || m.by_ryvex(&source, Level::O2, &[]));
+            assert_eq!(run(&format!("deep-{model:?}"), &object), want, "{} {model:?}", m.name());
+        }
+    }
 }
 
 #[test]
