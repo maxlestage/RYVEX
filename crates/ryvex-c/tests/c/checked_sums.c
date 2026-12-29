@@ -164,5 +164,7 @@ int main(void) {
             if ((bad = check_u64_sub((u64)a, (u64)b))) return 100 + bad;
             if ((bad = check_u64_mul((u64)a, (u64)b))) return 110 + bad;
         }
+    put_str("every overflow is said\n");
+    flush();
     return 0;
 }

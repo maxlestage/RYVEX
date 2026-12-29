@@ -3218,7 +3218,9 @@ fn what_a_function_starts_with() {
     use ryvex_codegen::{Os, Target};
     let entry = |words: &str, arch: Arch, os: Os| {
         let text = format!("define void @f() {words} {{\n  ret void\n}}\n");
-        ryvex_llvm::import_for(&text, Target { arch, os }).map(|m| m.module.functions[0].entry).map_err(|e| e.to_string())
+        ryvex_llvm::import_for(&text, Target::new(arch, os))
+            .map(|m| m.module.functions[0].entry)
+            .map_err(|e| e.to_string())
     };
     let room = "\"patchable-function-entry\"=\"3\" \"patchable-function-prefix\"=\"2\"";
     let call = "\"fentry-call\"=\"true\"";
