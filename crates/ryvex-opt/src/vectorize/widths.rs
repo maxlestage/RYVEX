@@ -872,6 +872,9 @@ impl Widen<'_, '_> {
                 bits.push(f.value_type(x).bits());
             }
         }
+        // What is compared with 0 in lanes of its own: nothing else may be
+        // that narrow (the low byte of the number of the turn).
+        bits.extend(self.out.tested.values());
         let (Some(&least), Some(&most)) = (bits.iter().min(), bits.iter().max()) else {
             return Err("nothing to compute");
         };
