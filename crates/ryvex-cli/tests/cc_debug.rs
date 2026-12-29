@@ -646,6 +646,7 @@ fn check(t: &Target) {
         }
     }
     scopes(t, &dir.0, &start);
+    parts(t, &dir.0, &start);
     inlined(t, &dir.0, &start);
     typedefs(t, &dir.0, &start);
     aligned(t, &dir.0, &start);
@@ -1026,6 +1027,53 @@ fn expect_locals(got: &[(String, String)], expected: &[(&str, Option<&str>)], op
             let out = optimized && value == "<optimized out>";
             assert!(value == want || out, "{what}: {name} = {value}, not {want}");
         }
+    }
+}
+
+/// A function that returns early, whose rest is a function of its own at
+/// `-O2` where the convention leaves registers to its values.
+const PARTS: &str = "\
+__attribute__((noinline)) int note(int v) {
+  static volatile int seen;
+  seen = v;
+  return v + 1;
+}
+__attribute__((noinline)) int part(int kind, int n) {
+  int twice = n * 2;
+  if (kind > 50)
+    return n;
+  int first = note(n);
+  int second = note(first + kind);
+  return first * second + twice;
+}
+int main(void) {
+  return part(60, 1) + part(5, 7);
+}
+";
+
+/// A debugger shows such a function under its name, with its parameters
+/// and variables, not the part.
+fn parts(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("parts.c"), PARTS).unwrap();
+    // 1 + 8 * 14 + 14.
+    let programs = build(t, dir, start, "parts.c", 127);
+    for (k, program) in programs.iter().enumerate() {
+        if k > 0 && !t.unwinds {
+            return;
+        }
+        let commands = ["break note", "bt", "up", "info args", "info locals", "continue", "bt"];
+        let Some(out) = debug(t, program, &commands) else { return };
+        let what = format!("{name} -O{}", 2 * k);
+        assert!(!out.contains("part.rest"), "{what}:\n{out}");
+        for line in ["parts.c:10", "parts.c:11"] {
+            let frame = out.lines().find(|l| l.starts_with("#1") && l.contains(line));
+            assert!(frame.is_some_and(|l| l.contains(" in part (kind=")), "{what}: {line}:\n{out}");
+        }
+        assert!(out.lines().any(|l| l.starts_with("#2") && l.contains(" main () at parts.c:15")), "{what}:\n{out}");
+        assert!(printed(&out, "kind", "5", k > 0), "{what}:\n{out}");
+        assert!(printed(&out, "n", "7", k > 0), "{what}:\n{out}");
+        assert!(printed(&out, "twice", "14", k > 0), "{what}:\n{out}");
     }
 }
 

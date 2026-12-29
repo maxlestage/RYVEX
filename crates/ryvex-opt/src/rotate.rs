@@ -114,7 +114,11 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         return false;
     }
     let latches: Vec<Block> = cfg.live_preds(h).into_iter().filter(|&p| l.contains(p)).collect();
-    if latches.iter().any(|&p| f.block(p).term != Term::Jump(h)) {
+    // One that branches back (a `continue` in an `if`) gets a block of its
+    // own that jumps, below; a loop left by the branches of all of them is
+    // tested at its end already.
+    let branches: Vec<Block> = latches.iter().copied().filter(|&p| f.block(p).term != Term::Jump(h)).collect();
+    if branches.len() == latches.len() || branches.iter().any(|&p| !matches!(f.block(p).term, Term::Br(..))) {
         return false;
     }
     let nphis = phi_count(f, h);
@@ -164,6 +168,16 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
     }
     if !sided && !crate::ssa::repairable(f, cfg, h) {
         return false;
+    }
+
+    if !branches.is_empty() {
+        for p in branches {
+            crate::widen::split_edge(f, p, h);
+        }
+        let cfg = Cfg::new(f);
+        let dom = DomTree::new(&cfg);
+        let all = loops(&cfg, &dom);
+        return all.iter().find(|l| l.header == h).is_some_and(|l| rotate(f, &cfg, &dom, l));
     }
 
     // The guard: the preheader, made if needed, which takes the copy of the
@@ -439,6 +453,48 @@ b3:
         let selfloop =
             g.block_ids().filter(|&b| matches!(g.block(b).term, Term::Br(_, t, e) if t == b || e == b)).count();
         assert_eq!(selfloop, 1, "{g:?}");
+    }
+
+    /// A `continue` on a condition branches back to the header: it goes
+    /// through a block of its own, and the loop is rotated. One that all its
+    /// latches leave by a branch is tested at its end already.
+    #[test]
+    fn a_conditional_continue() {
+        let text = "fn @sum(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v5:i64 = iconst 1
+  jump b1
+b1:
+  v2:i64 = phi [b0: v1], [b2: v4], [b4: v4]
+  v6:i64 = phi [b0: v1], [b2: v6], [b4: v7]
+  v3:i8 = icmp slt v2, v0
+  br v3, b2, b3
+b2:
+  v4:i64 = add v2, v5
+  v8:i64 = and v2, v5
+  v9:i8 = icmp eq v8, v1
+  br v9, b1, b4
+b4:
+  v7:i64 = add v6, v2
+  jump b1
+b3:
+  ret v6
+}";
+        let before = parse::function(text).unwrap();
+        let f = rotated(text);
+        assert!(matches!(f.block(Block(0)).term, Term::Br(_, Block(2), _)), "{f:?}");
+        for n in [0u64, 1, 2, 9] {
+            let m = |f: &Function| {
+                let mut m = ryvex_ir::Module::default();
+                m.functions.push(f.clone());
+                interp::run(&m, "sum", &[n], 1 << 20).unwrap().code
+            };
+            assert_eq!(m(&before), m(&f), "n = {n}");
+        }
+        let mut f = parse::function(&text.replace("  jump b1\nb3", "  br v9, b3, b1\nb3")).unwrap();
+        assert!(!run(&mut f), "{f:?}");
     }
 
     /// The mark of the counter in the header is said again of its phi at

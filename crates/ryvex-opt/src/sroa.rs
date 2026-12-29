@@ -16,13 +16,26 @@
 //! written reads zero, as the bytes of the old slot did.
 
 use crate::util::remove_marked;
-use ryvex_ir::{BinOp, DebugValue, Function, Inst, Type, Value};
+use ryvex_ir::{BinOp, CastOp, DebugValue, Function, Inst, Type, Value};
 
 /// Folds `add p, k` (with `k` an integer constant) into the offsets of the
 /// loads and stores whose address it is. Returns whether something changed.
 fn fold_addresses(f: &mut Function) -> bool {
     let mut changed = false;
     let values: Vec<Value> = f.blocks.iter().flat_map(|b| b.insts.iter().copied()).collect();
+    // How many times each value is read otherwise than as the address of a
+    // load or a store.
+    let mut others = f.use_counts();
+    let uses = others.clone();
+    for &v in &values {
+        if let Inst::Load(a, _) | Inst::Store(_, a, _) = *f.inst(v) {
+            others[a.index()] -= 1;
+        }
+    }
+    // The number `v` is the address of, where it is one for accesses alone.
+    let gone = |f: &Function, v: Value| {
+        others[v.index()] == 0 && matches!(*f.inst(v), Inst::Cast(CastOp::Bitcast, x) if uses[x.index()] == 1)
+    };
     for v in values {
         loop {
             let (addr, off) = match f.inst(v) {
@@ -30,7 +43,9 @@ fn fold_addresses(f: &mut Function) -> bool {
                 Inst::Store(_, a, off) => (*a, *off),
                 _ => break,
             };
-            let Some((base, k)) = constant_add(f, addr) else { break };
+            let Some((base, k)) = constant_add(f, addr).or_else(|| through_casts(f, addr, gone(f, addr))) else {
+                break;
+            };
             let Some(off) = i32::try_from(k).ok().and_then(|k| off.checked_add(k)) else { break };
             match &mut f.insts[v.index()].inst {
                 Inst::Load(a, o) => (*a, *o) = (base, off),
@@ -47,24 +62,62 @@ fn fold_addresses(f: &mut Function) -> bool {
 }
 
 /// Removes the constant additions to an address that nothing uses any more,
-/// so that they do not count as uses of a slot.
+/// and the casts around them, so that they do not count as uses of a slot.
 fn remove_unused_additions(f: &mut Function) {
-    let mut used = vec![false; f.insts.len()];
-    for b in &f.blocks {
-        for &v in &b.insts {
-            f.inst(v).for_each_arg(|a| used[a.index()] = true);
-        }
-        if let Some(a) = b.term.arg() {
-            used[a.index()] = true;
-        }
-    }
+    let mut uses = f.use_counts();
     let mut dead = vec![false; f.insts.len()];
-    for b in &f.blocks {
-        for &v in &b.insts {
-            dead[v.index()] = !used[v.index()] && constant_add(f, v).is_some();
+    let moves = |f: &Function, v: Value| {
+        let constant = |x: Value| matches!(f.inst(x), Inst::Iconst(_));
+        match *f.inst(v) {
+            Inst::Bin(BinOp::Add, a, b, _) => constant(a) || constant(b),
+            Inst::Cast(CastOp::Bitcast, _) => true,
+            _ => false,
         }
+    };
+    let mut todo: Vec<Value> = f.blocks.iter().flat_map(|b| &b.insts).copied().filter(|&v| moves(f, v)).collect();
+    while let Some(v) = todo.pop() {
+        if uses[v.index()] > 0 || std::mem::replace(&mut dead[v.index()], true) {
+            continue;
+        }
+        f.inst(v).for_each_arg(|a| {
+            uses[a.index()] -= 1;
+            if moves(f, a) {
+                todo.push(a);
+            }
+        });
     }
     remove_marked(f, &dead);
+}
+
+/// `Some((p, k))` when `v` is the address `p` moved by a constant as a
+/// number: `bitcast (add (bitcast p), k)`, an element of an array whose index
+/// became known. Not when the sum stays there for others to read, unless
+/// `anyway` or `p` is in a slot: `p` may not be live any more.
+fn through_casts(f: &Function, v: Value, anyway: bool) -> Option<(Value, i64)> {
+    let cast = |v: Value| match *f.inst(v) {
+        Inst::Cast(CastOp::Bitcast, a) => Some(a),
+        _ => None,
+    };
+    if f.ty(v) != Some(Type::Ptr) {
+        return None;
+    }
+    let number = cast(v)?;
+    let Inst::Bin(BinOp::Add, a, b, _) = *f.inst(number) else { return None };
+    let konst = |x: Value| match f.inst(x) {
+        Inst::Iconst(k) => Some(f.value_type(x).sext(*k)),
+        _ => None,
+    };
+    let (p, k) = match (konst(a), konst(b)) {
+        (_, Some(k)) => (a, k),
+        (Some(k), None) => (b, k),
+        (None, None) => return None,
+    };
+    let p = cast(p).filter(|&p| f.ty(p) == Some(Type::Ptr))?;
+    let mut base = p;
+    while let Some((b, _)) = constant_add(f, base) {
+        base = b;
+    }
+    (anyway || matches!(f.inst(base), Inst::Slot { .. }) || through_casts(f, base, false).is_some()).then_some((p, k))
 }
 
 /// `Some((p, k))` when `v` is `add p, k` or `add k, p`, a pointer plus an
@@ -181,9 +234,94 @@ fn fields(f: &Function, slot: Value, size: u32, users: &[Value], in_term: bool) 
     Some(fields)
 }
 
+/// Replaces the fills of a slot by a `memset` too large to be written as
+/// words (those go first, [`crate::memops`]) with a store of each field it
+/// covers, where the slot is only read and written field by field otherwise:
+/// a structure cleared as a whole on a path, which then is its fields as if
+/// it had been cleared one by one. No other byte of it is ever read. Returns
+/// whether something changed.
+fn split_fills(f: &mut Function) -> bool {
+    let konst = |f: &Function, v: Value| match f.inst(v) {
+        Inst::Iconst(k) => Some(*k),
+        _ => None,
+    };
+    // The slot, the byte and the size of a fill whose result nothing reads.
+    let fill = |f: &Function, v: Value| {
+        let Inst::Call(name, args, _) = f.inst(v) else { return None };
+        let [a, byte, n] = args[..] else { return None };
+        let Inst::Slot { size, .. } = *f.inst(a) else { return None };
+        let n = konst(f, n)?;
+        (name == "memset" && n <= size.into()).then_some((a, konst(f, byte)? as u8, n as i64))
+    };
+    let mut fills: Vec<Value> = vec![];
+    for (b, data) in f.blocks.iter().enumerate() {
+        let ends = f.invoke_call(ryvex_ir::Block(b as u32));
+        fills.extend(data.insts.iter().copied().filter(|&v| Some(v) != ends && fill(f, v).is_some()));
+    }
+    if fills.is_empty() {
+        return false;
+    }
+    let counts = f.use_counts();
+    fills.retain(|v| counts[v.index()] == 0);
+    let mut slots: Vec<Value> = fills.iter().filter_map(|&v| fill(f, v)).map(|(a, ..)| a).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let uses = Uses::new(f, &slots);
+    let mut stores: std::collections::HashMap<Value, Vec<Value>> = std::collections::HashMap::new();
+    for slot in slots {
+        let Inst::Slot { size, .. } = *f.inst(slot) else { continue };
+        let (users, in_term) = uses.of(slot);
+        let (those, others): (Vec<Value>, Vec<Value>) = users.iter().partition(|v| fills.contains(v));
+        let Some(fields) = fields(f, slot, size, &others, in_term) else { continue };
+        // Each is wholly in a fill or out of it, and its type has a constant
+        // that is this byte everywhere.
+        let whole = |&v: &Value| {
+            let (_, byte, n) = fill(f, v).expect("a fill");
+            fields.iter().all(|&(o, t)| {
+                let (from, to) = (i64::from(o), i64::from(o) + i64::from(t.bytes()));
+                from >= n || to <= n && (t.is_int() || byte == 0 && matches!(t, Type::Ptr | Type::F32 | Type::F64))
+            })
+        };
+        if !those.iter().all(whole) {
+            continue;
+        }
+        for v in those {
+            let (_, byte, n) = fill(f, v).expect("a fill");
+            let mut new = vec![];
+            for &(o, t) in fields.iter().filter(|x| i64::from(x.0) < n) {
+                let zero = match t {
+                    Type::F32 | Type::F64 => Inst::Fconst(0.0),
+                    _ => Inst::Iconst(u64::from_ne_bytes([byte; 8]) & t.mask()),
+                };
+                let zero = f.add_inst(zero, Some(t));
+                new.extend([zero, f.add_inst(Inst::Store(zero, slot, o), None)]);
+            }
+            stores.insert(v, new);
+        }
+    }
+    if stores.is_empty() {
+        return false;
+    }
+    let mut dead = vec![false; f.insts.len()];
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].insts.iter().any(|v| stores.contains_key(v)) {
+            for v in std::mem::take(&mut f.blocks[b].insts) {
+                f.blocks[b].insts.push(v);
+                if let Some(new) = stores.remove(&v) {
+                    dead[v.index()] = true;
+                    f.blocks[b].insts.extend(new);
+                }
+            }
+        }
+    }
+    remove_marked(f, &dead);
+    true
+}
+
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     let mut changed = fold_addresses(f);
+    changed |= split_fills(f);
     let slots: Vec<(usize, usize, Value, u32, u32)> = f
         .blocks
         .iter()

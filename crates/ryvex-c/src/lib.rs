@@ -917,7 +917,10 @@ impl Options {
 
     /// What the optimizer is told of the target.
     pub fn data_layout(&self) -> ryvex_ir::DataLayout {
-        let layout = self.arch.data_layout().with_small(self.small);
+        let mut layout = self.arch.data_layout().with_small(self.small);
+        if self.os == Os::Windows {
+            layout = layout.with_given(layout.given.min(4));
+        }
         if self.vectorize { layout } else { layout.with_vectors(ryvex_ir::Vectors::None) }
     }
 

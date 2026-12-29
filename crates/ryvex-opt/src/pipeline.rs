@@ -21,7 +21,7 @@
 //! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll
 //! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
 //! passes rotate inline globaldce
-//! finally vectorize lsr addresses counts sink
+//! finally ranges vectorize lsr addresses counts sink
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
@@ -373,8 +373,8 @@ mod tests {
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
         assert_eq!(o2.passes.first(), Some(&"constload"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
-        assert_eq!(o2.finally, ["vectorize", "lsr", "addresses", "counts", "sink"]);
-        assert!(o2.to_string().ends_with("\nfinally vectorize lsr addresses counts sink\n"), "{o2}");
+        assert_eq!(o2.finally, ["ranges", "vectorize", "lsr", "addresses", "counts", "sink"]);
+        assert!(o2.to_string().ends_with("\nfinally ranges vectorize lsr addresses counts sink\n"), "{o2}");
         assert_eq!(Pipeline::level(Level::O1).module_rounds, 1);
         assert!(Pipeline::level(Level::O1).finally.is_empty());
     }

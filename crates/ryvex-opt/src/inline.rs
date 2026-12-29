@@ -56,10 +56,10 @@ use crate::fold::eval;
 use crate::util::{const_bits, insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
 use ryvex_ir::{
-    Block, Callee, CastOp, Conv, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline,
+    BinOp, Block, Callee, CastOp, Conv, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline,
     InlinedCall, Inst, Linkage, Module, Term, Type, Value, debug_var, debug_var_parts,
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 /// A callee at most this big (instructions and terminators) is inlined
@@ -81,6 +81,9 @@ const GROWN: usize = 40_000;
 /// not grow (with [`SMALL`], the loop of an interpreter took in five times
 /// its code of slow paths, and ran at half its speed).
 const LEFT: usize = 15;
+/// The most that one takes ([`takes`]) which only reads and writes at the
+/// address of a slot, for it to be inlined there.
+const LOCAL: usize = 90;
 /// A callee bigger than this is not looked at for that.
 const DECIDED: usize = 400;
 /// A caller is not made bigger than this by inlining, but for [`TINY`].
@@ -264,6 +267,8 @@ struct Facts {
     asm: bool,
     /// [`decides`].
     decides: u64,
+    /// [`accesses`], where it takes at most [`LOCAL`] and has no loop.
+    accesses: u64,
 }
 
 impl Facts {
@@ -278,42 +283,113 @@ impl Facts {
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
             asked: if f.inline == Inline::Hint { takes(f) } else { usize::MAX },
-            stack_args: f.stack_args().is_some_and(|n| n > 0 || !only_an_address(f)),
+            stack_args: f.stack_args().is_some_and(|n| n > 0 || !ryvex_ir::analysis::only_an_address(f)),
             asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(a) if !a.is_hint())),
             // The small ones are inlined without a look at it.
             decides: if (SMALL + 1..=DECIDED).contains(&size) && f.inline != Inline::Never { decides(f) } else { 0 },
+            accesses: if size <= DECIDED && f.inline != Inline::Never && takes(f) <= LOCAL && !loops_back(f) {
+                accesses(f)
+            } else {
+                0
+            },
         }
     }
 }
 
-/// Whether a function computes numbers alone from the address of its
-/// arguments on the stack, which it neither reads nor gives to another: that
-/// of its frame, `__builtin_frame_address(0)`, compared with the end of the
-/// stack. Inlined, it is that of the function it goes into, as GCC and clang
-/// have it.
-fn only_an_address(f: &Function) -> bool {
-    let mut of_it = vec![false; f.insts.len()];
-    // The values are made before they are read, but for the phis.
-    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-        let inst = f.inst(v);
-        let mut reads = false;
-        inst.for_each_arg(|a| reads |= of_it[a.index()]);
-        match inst {
-            Inst::StackArgs(_) | Inst::Bin(..) | Inst::Cast(..) => {
-                of_it[v.index()] = reads || matches!(inst, Inst::StackArgs(_));
-            }
-            Inst::Icmp(..) => {}
-            Inst::Debug(..) => {}
-            _ if reads => return false,
-            _ => {}
+/// The address an instruction gives another one of, a constant away.
+fn moved(f: &Function, inst: &Inst) -> Option<Value> {
+    match *inst {
+        Inst::Bin(BinOp::Add, a, k, _) if const_bits(f, k).is_some() => Some(a),
+        Inst::Cast(CastOp::Bitcast, a) => Some(a),
+        _ => None,
+    }
+}
+
+/// Whether it is a call that fills or copies a constant number of bytes.
+fn fills(f: &Function, inst: &Inst) -> bool {
+    matches!(inst, Inst::Call(name, args, _) if matches!(&name[..], "memcpy" | "memset" | "memmove")
+        && matches!(args[..], [_, _, n] if const_bits(f, n).is_some()))
+}
+
+/// The parameters (a bit each, of the first 64) that a function only reads
+/// and writes at, itself.
+fn accesses(f: &Function) -> u64 {
+    // The parameter each value is an address in.
+    let mut of: Vec<u64> = vec![0; f.insts.len()];
+    let mut all = 0;
+    for &v in &f.block(f.entry()).insts {
+        if let Inst::Param(n) = f.inst(v)
+            && f.ty(v) == Some(Type::Ptr)
+        {
+            of[v.index()] = param_bit(*n as usize);
+            all |= of[v.index()];
         }
     }
-    // Nor read before in the order of the blocks.
-    f.blocks.iter().flat_map(|b| &b.insts).all(|&v| {
-        let mut reads = false;
-        f.inst(v).for_each_arg(|a| reads |= of_it[a.index()]);
-        !reads || of_it[v.index()] || matches!(f.inst(v), Inst::Icmp(..) | Inst::Debug(..))
-    })
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        match *f.inst(v) {
+            ref inst if let Some(a) = moved(f, inst) => of[v.index()] = of[a.index()],
+            ref inst if fills(f, inst) => {}
+            Inst::Load(..) | Inst::Debug(..) => {}
+            Inst::Store(x, ..) => all &= !of[x.index()],
+            ref inst => inst.for_each_arg(|a| all &= !of[a.index()]),
+        }
+    }
+    // (An address read before the block that makes it, in the order they are
+    // in, is not seen: what is said is only a guess of what is gained.)
+    for b in &f.blocks {
+        if let Some(a) = b.term.arg() {
+            all &= !of[a.index()];
+        }
+    }
+    all
+}
+
+/// Whether nothing would have the address of a slot any more once the calls
+/// that only read and write there are inlined: its parts are then in
+/// registers. `fine`: whether a call that is given an address in it, as such
+/// an argument, is one of these.
+fn stays_local(f: &Function, users: &Users, slot: Value, fine: impl Fn(Value, usize) -> bool) -> bool {
+    let mut of = vec![slot];
+    let mut at = 0;
+    while let Some(&a) = of.get(at) {
+        at += 1;
+        if users.in_term[a.index()] {
+            return false;
+        }
+        for &v in &users.of[a.index()] {
+            match f.inst(v) {
+                inst if moved(f, inst) == Some(a) => of.push(v),
+                Inst::Bin(BinOp::Add, ..) => of.push(v),
+                inst if fills(f, inst) => {}
+                Inst::Load(..) | Inst::Debug(..) => {}
+                Inst::Store(x, ..) if *x != a => {}
+                Inst::Call(_, args, _) if args.iter().enumerate().all(|(n, &x)| x != a || fine(v, n)) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// What reads each value of a function, and whether the end of a block does.
+struct Users {
+    of: Vec<Vec<Value>>,
+    in_term: Vec<bool>,
+}
+
+impl Users {
+    fn new(f: &Function) -> Users {
+        let mut users = Users { of: vec![vec![]; f.insts.len()], in_term: vec![false; f.insts.len()] };
+        for b in &f.blocks {
+            for &v in &b.insts {
+                f.inst(v).for_each_arg(|a| users.of[a.index()].push(v));
+            }
+            if let Some(a) = b.term.arg() {
+                users.in_term[a.index()] = true;
+            }
+        }
+        users
+    }
 }
 
 /// Whether a function has a loop.
@@ -601,6 +677,9 @@ fn find_site(
     if size >= ALWAYS_CALLER_LIMIT {
         return None;
     }
+    // What [`stays_local`] says of the slots looked at.
+    let kept: RefCell<HashMap<Value, bool>> = RefCell::default();
+    let users: OnceCell<Users> = OnceCell::new();
     // The callee of the call `v` of block `b`, if it is to be inlined
     // there, wherever the block is.
     let wanted = |b: Block, v: Value| -> Option<usize> {
@@ -647,6 +726,32 @@ fn find_site(
             given.iter().any(|x| x.is_some())
                 && *left.borrow_mut().entry((j, given)).or_insert_with_key(|(_, given)| small_with(g, given))
         };
+        // One that only reads and writes at the address of a slot, which
+        // nothing else has: its parts are then in registers, here and there.
+        let local = || {
+            if facts[j].accesses == 0 {
+                return false;
+            }
+            let slot = |mut v: Value| loop {
+                match f.inst(v) {
+                    Inst::Slot { .. } => return Some(v),
+                    inst => v = moved(f, inst)?,
+                }
+            };
+            let fine = |v: Value, n: usize| {
+                called(f.inst(v))
+                    .and_then(|(name, ..)| index.get(name))
+                    .is_some_and(|&j| facts[j].accesses & param_bit(n) != 0 && !closed[j])
+            };
+            let given = |(n, &a): (usize, &Value)| (facts[j].accesses & param_bit(n) != 0).then(|| slot(a)).flatten();
+            let slots: Vec<Value> = args.iter().enumerate().filter_map(given).collect();
+            slots.into_iter().any(|s| {
+                *kept
+                    .borrow_mut()
+                    .entry(s)
+                    .or_insert_with(|| stays_local(f, users.get_or_init(|| Users::new(f)), s, fine))
+            })
+        };
         // A call that never returns is made once at most: the code of its
         // callee stays apart, unless it is no more than the call.
         let ends = f.block(b).term == Term::Trap && f.block(b).insts.last() == Some(&v);
@@ -658,7 +763,7 @@ fn find_site(
             } else if whole <= CALLER_LIMIT {
                 {
                     let asked = facts[j].asked <= ASKED;
-                    facts[j].size <= SMALL || facts[j].cost <= CHEAP || asked || once || decided()
+                    facts[j].size <= SMALL || facts[j].cost <= CHEAP || asked || once || decided() || local()
                 }
             } else {
                 whole <= GROWN && facts[j].cost <= TINY

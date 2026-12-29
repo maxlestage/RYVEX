@@ -15,9 +15,9 @@
 //! to `i32`), an operation narrowed in turn its narrowed value, a `ptr`
 //! taken as an `i64` its low word on a target of 32-bit pointers, anything
 //! else a `trunc`. An operation is narrowed when one operand at least needs
-//! no `trunc`, so that the code never grows; a value a debugger is told of
-//! ([`Inst::Debug`]), or that a phi, a terminator, or any other instruction
-//! reads whole, stays as it is. On a target of 32-bit pointers, a `sext` or
+//! no `trunc`, so that the code never grows; a value that a phi, a terminator,
+//! or any other instruction reads whole stays as it is, not one that only a
+//! debugger is told of ([`Inst::Debug`]). On a target of 32-bit pointers, a `sext` or
 //! a `zext` of an `i32` to `i64` taken as a `ptr` becomes a `sext` or a
 //! `zext` to `ptr`.
 
@@ -31,18 +31,15 @@ pub fn run(f: &mut Function) -> bool {
     let cfg = Cfg::new(f);
     let n = f.insts.len();
     // The instructions that read each value, and the values read otherwise
-    // (by a terminator, a debugger's mark, or from a block not reached).
+    // (by a terminator, or from a block not reached).
     let mut users: Vec<Vec<Value>> = vec![vec![]; n];
     let mut pinned = vec![false; n];
     for b in f.block_ids() {
         let reachable = cfg.reachable(b);
         for &v in &f.block(b).insts {
             match f.inst(v) {
-                Inst::Debug(_, what) => {
-                    if let Some(x) = what.operand() {
-                        pinned[x.index()] = true;
-                    }
-                }
+                // A debugger is told that the variable is not known.
+                Inst::Debug(..) => {}
                 inst if reachable => inst.for_each_arg(|a| users[a.index()].push(v)),
                 inst => inst.for_each_arg(|a| pinned[a.index()] = true),
             }

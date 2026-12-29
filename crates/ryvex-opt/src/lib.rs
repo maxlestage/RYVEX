@@ -104,6 +104,7 @@ pub mod counts;
 pub mod dce;
 pub mod direct;
 mod effects;
+mod extended;
 pub mod fold;
 pub mod globaldce;
 pub mod gvn;
@@ -118,12 +119,14 @@ mod never;
 pub mod parallel;
 pub mod pipeline;
 pub mod promote;
+pub mod ranges;
 pub mod rotate;
 pub mod sccp;
 mod siblings;
 pub mod simplify_cfg;
 pub mod sink;
 pub mod speculate;
+pub mod split;
 pub mod sroa;
 mod ssa;
 pub mod thread_jumps;
@@ -177,6 +180,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("addresses", addresses::run),
     ("counts", counts::run),
     ("sink", sink::run),
+    ("ranges", ranges::run),
     ("compact", compact::run),
 ];
 
@@ -218,6 +222,7 @@ const O2_PASSES: &[Pass] = &[
 /// [`vectorize`] and [`lsr`], which other passes would read the loops less
 /// well after.
 const O2_FINALLY: &[Pass] = &[
+    ("ranges", ranges::run),
     ("vectorize", vectorize::run),
     ("lsr", lsr::run),
     ("addresses", addresses::run),
@@ -776,6 +781,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             }
             finish_all(&mut m.functions, O2_FINALLY, layout, jobs);
             siblings::run(m);
+            util::with_pointer_bits(layout.pointer_bits(), || split::run(m, layout));
         }
     }
 }

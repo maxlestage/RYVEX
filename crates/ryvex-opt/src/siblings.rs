@@ -78,9 +78,14 @@ fn may_jump(f: &Function) -> bool {
 /// Says it of each function of a module.
 pub fn run(m: &mut Module) {
     for f in &mut m.functions {
-        if f.siblings != Siblings::Never {
-            f.siblings = if may_jump(f) { Siblings::May } else { Siblings::Unknown };
-        }
+        settle(f);
+    }
+}
+
+/// Says it of one.
+pub(crate) fn settle(f: &mut Function) {
+    if f.siblings != Siblings::Never {
+        f.siblings = if may_jump(f) { Siblings::May } else { Siblings::Unknown };
     }
 }
 

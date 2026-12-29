@@ -411,7 +411,7 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
 
 /// The ways to a block, of which one comes from a block that is skipped.
 #[derive(Clone, Copy, PartialEq)]
-enum Ways {
+pub(crate) enum Ways {
     /// No other.
     This,
     /// The others come back from the loop the block is the start of.
@@ -428,7 +428,7 @@ enum Ways {
 /// meet there say). A variable, or an inlined call, whose scope they start
 /// before a loop is in scope in it: nothing else would say so. The marks of
 /// the place of a call are left: the block holds no call.
-fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, ways: Ways) {
+pub(crate) fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, ways: Ways) {
     marks.retain(|&m| {
         let call = matches!(f.inst(m), Inst::Debug(_, DebugValue::Line(..)));
         if call {

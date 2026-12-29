@@ -140,6 +140,14 @@ impl ConstPool {
         self.get(f, ty, bits).expect("integer constants always exist")
     }
 
+    /// An instruction placed where the constants are, before the one of the
+    /// anchor, there being one.
+    pub(crate) fn before(&mut self, f: &mut Function, ty: Type, inst: Inst) -> Value {
+        let v = f.add_inst(inst, Some(ty));
+        self.order.push((v, Some(self.anchor.expect("a place").1)));
+        v
+    }
+
     /// Places the constants made. Their anchors must still be placed. Returns
     /// whether there was any constant.
     pub(crate) fn finish(self, f: &mut Function) -> bool {

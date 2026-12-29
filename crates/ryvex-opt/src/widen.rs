@@ -625,7 +625,7 @@ fn apply(f: &mut Function, g: &Graph, p: &Plan, made: &mut Made, changed: &mut C
 /// A block of its own on the edge from `from` to `to`, which is the only
 /// edge between them: `from` goes to it, it jumps to `to`, and the phis of
 /// `to` take from it what they took from `from`.
-fn split_edge(f: &mut Function, from: Block, to: Block) -> Block {
+pub(crate) fn split_edge(f: &mut Function, from: Block, to: Block) -> Block {
     let n = f.add_block();
     f.block_mut(n).term = Term::Jump(to);
     f.block_mut(from).term.map_successors(|s| {

@@ -117,15 +117,25 @@ pub fn object(module: &ryvex_ir::Module, info: &DebugInfo, target: Target, optim
         let of_name: HashMap<(&str, u64), &FunctionMap> =
             maps.iter().map(|m| ((m.name.as_str(), m.size as u64), m)).collect();
         let functions: HashMap<&str, &Function> = module.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+        let parts = cdebug::parts(module, obj);
+        let mut last: Option<Described> = None;
         for compiled in &obj.functions {
             let size = compiled.code.len() as u64;
             let map = of_name.get(&(compiled.name.as_str(), size));
-            if let (Some(map), Some(f), Some(&body)) =
-                (map, functions.get(compiled.name.as_str()), info.functions.get(&compiled.name))
-            {
-                w.function(f, map, body);
+            let (Some(map), Some(f)) = (map, functions.get(compiled.name.as_str())) else { continue };
+            let Some(body) = w.body_of(f, 0) else { continue };
+            let next = w.describe(f, map, body);
+            match (&mut last, parts.get(compiled.name.as_str())) {
+                (Some(d), Some(&(whole, by))) if d.code.symbol == whole => {
+                    d.join(next, by);
+                    let Described { code, variables, .. } = d;
+                    let number = |v: &dw::Variable| w.meta.node(variables[v.ty].node).map(|n| n.number("arg"));
+                    code.params.sort_by_key(number);
+                }
+                _ => last.replace(next).into_iter().for_each(|d| w.function(d)),
             }
         }
+        last.into_iter().for_each(|d| w.function(d));
         w.globals();
         w.imports();
         w.fill();
@@ -967,8 +977,8 @@ impl<'a> Writer<'a> {
         (file, node.map_or(0, |n| u32::try_from(n.number("line")).unwrap_or(0)))
     }
 
-    /// The entry of a compiled function, and its lines.
-    fn function(&mut self, f: &Function, map: &FunctionMap, body: usize) {
+    /// What a debugger is told of a compiled function.
+    fn describe(&mut self, f: &Function, map: &FunctionMap, body: usize) -> Described {
         let info = self.info;
         let subprogram = info.bodies[body].subprogram;
         let (file, line) = self.place_of(subprogram);
@@ -989,24 +999,36 @@ impl<'a> Writer<'a> {
         let place = Places { f, map, format: self.format, pointer };
         let mut cx = Compiled::new(f, map, tracks, place);
         let (params, locals, scopes, inlined) = self.contents(&mut cx, 0, body, None, 0, &mut rows);
-
-        let e = self.defined(subprogram);
-        self.set(e, at::LOW_PC, Attr::Address(f.name.clone(), 0));
-        self.set(e, at::HIGH_PC, Attr::Size(map.size as u64));
-        self.set(e, at::FRAME_BASE, Attr::Expr(FRAME_BASE.to_vec()));
-        self.of_scope.insert(subprogram, e);
-        self.inside(&cx, e, None, [params, locals].concat(), scopes, inlined);
-
         let (rows, files) = cdebug::settled_rows(rows, file);
-        self.lines.push(dw::Function {
+        let code = dw::Function {
             symbol: f.name.clone(),
             file,
             size: map.size as u64,
             rows,
             prologue_end,
+            params,
+            locals,
+            scopes,
+            inlined,
             files,
             ..Default::default()
-        });
+        };
+        Described { subprogram, code, variables: cx.variables }
+    }
+
+    /// The entry of a compiled function, and its lines.
+    fn function(&mut self, d: Described) {
+        let Described { subprogram, mut code, variables } = d;
+        let e = self.defined(subprogram);
+        self.set(e, at::LOW_PC, Attr::Address(code.symbol.clone(), 0));
+        self.set(e, at::HIGH_PC, Attr::Size(code.size));
+        self.set(e, at::FRAME_BASE, Attr::Expr(FRAME_BASE.to_vec()));
+        self.of_scope.insert(subprogram, e);
+        let mut own = std::mem::take(&mut code.params);
+        own.append(&mut code.locals);
+        let (scopes, inlined) = (std::mem::take(&mut code.scopes), std::mem::take(&mut code.inlined));
+        self.inside((&code.symbol, &variables), e, None, own, scopes, inlined);
+        self.lines.push(code);
     }
 
     /// The rows of a function the optimizer did not change: each instruction
@@ -1087,7 +1109,8 @@ impl<'a> Writer<'a> {
 
     /// The function of the source of a scope of the marks.
     fn body_of(&self, f: &Function, scope: u32) -> Option<usize> {
-        let name = if scope == 0 { &f.name } else { &f.inlined.get(scope as usize - 1)?.callee };
+        let own = || f.part.as_ref().map_or(&f.name, |p| &p.whole);
+        let name = if scope == 0 { own() } else { &f.inlined.get(scope as usize - 1)?.callee };
         self.info.functions.get(name).copied()
     }
 
@@ -1303,10 +1326,11 @@ impl<'a> Writer<'a> {
     }
 
     /// The entries inside that of a function, of a block or of an inlined
-    /// call. `of`: the entry of the function inlined.
+    /// call. `of_code`: the symbol of the function whose code it is, and the
+    /// variables. `of`: the entry of the function inlined.
     fn inside(
         &mut self,
-        cx: &Compiled,
+        of_code: (&str, &[Local]),
         e: EntryId,
         of: Option<EntryId>,
         variables: Vec<dw::Variable>,
@@ -1314,7 +1338,7 @@ impl<'a> Writer<'a> {
         inlined: Vec<dw::Inlined>,
     ) {
         for v in variables {
-            let local = &cx.variables[v.ty];
+            let local = &of_code.1[v.ty];
             let Some(node) = self.meta.node(local.node) else { continue };
             let tag = if node.number("arg") > 0 { tag::FORMAL_PARAMETER } else { tag::VARIABLE };
             let x = self.add(tag, Some(e));
@@ -1331,7 +1355,7 @@ impl<'a> Writer<'a> {
             match &local.location {
                 dw::Location::Expr(expr) => self.set(x, at::LOCATION, Attr::Expr(expr.clone())),
                 dw::Location::List(list) if !list.is_empty() => {
-                    self.set(x, at::LOCATION, Attr::Places(cx.f.name.clone(), list.clone()));
+                    self.set(x, at::LOCATION, Attr::Places(of_code.0.to_string(), list.clone()));
                 }
                 _ => {}
             }
@@ -1341,7 +1365,7 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let b = self.add(tag::LEXICAL_BLOCK, Some(e));
-            self.set_code(b, &cx.f.name, &s.ranges);
+            self.set_code(b, of_code.0, &s.ranges);
             match (of, s.origin) {
                 (None, Some((_, node))) => {
                     self.of_scope.insert(NodeId(node), b);
@@ -1354,7 +1378,7 @@ impl<'a> Writer<'a> {
                 }
                 _ => {}
             }
-            self.inside(cx, b, of, s.locals, s.scopes, s.inlined);
+            self.inside(of_code, b, of, s.locals, s.scopes, s.inlined);
         }
         for i in inlined {
             if i.ranges.is_empty() {
@@ -1363,13 +1387,13 @@ impl<'a> Writer<'a> {
             let c = self.add(tag::INLINED_SUBROUTINE, Some(e));
             let callee = self.abstract_function(self.info.bodies[i.origin].subprogram);
             self.set(c, at::ABSTRACT_ORIGIN, Attr::Entry(callee));
-            self.set_code(c, &cx.f.name, &i.ranges);
+            self.set_code(c, of_code.0, &i.ranges);
             if i.call_line > 0 {
                 self.set(c, at::CALL_FILE, Attr::Unsigned(i.call_file as u64 + 1));
                 self.set(c, at::CALL_LINE, Attr::Unsigned(i.call_line as u64));
                 self.set(c, at::CALL_COLUMN, Attr::Unsigned(i.call_column as u64));
             }
-            self.inside(cx, c, Some(callee), [i.params, i.locals].concat(), i.scopes, i.inlined);
+            self.inside(of_code, c, Some(callee), [i.params, i.locals].concat(), i.scopes, i.inlined);
         }
     }
 
@@ -1473,6 +1497,57 @@ fn placeholder(n: usize) -> dw::Variable {
         location: dw::Location::None,
         external: false,
         origin: None,
+    }
+}
+
+/// What a debugger is told of a compiled function: its variables, blocks and
+/// inlined calls name those of `variables` ([`placeholder`]).
+struct Described {
+    subprogram: NodeId,
+    code: dw::Function,
+    variables: Vec<Local>,
+}
+
+impl Described {
+    /// Adds a part of the function, whose code is `by` after the start of
+    /// its own.
+    fn join(&mut self, mut part: Described, by: u64) {
+        let (size, more) = (self.code.size, part.code.size);
+        let first = self.variables.len();
+        // A variable both have is one, in the places of each.
+        for (list, theirs) in [
+            (&mut self.code.params, std::mem::take(&mut part.code.params)),
+            (&mut self.code.locals, std::mem::take(&mut part.code.locals)),
+        ] {
+            for v in theirs {
+                let Local { node, location } = &mut part.variables[v.ty];
+                match list.iter().find(|x| self.variables[x.ty].node == *node) {
+                    Some(x) => {
+                        let location = std::mem::replace(location, dw::Location::None);
+                        cdebug::join_location(&mut self.variables[x.ty].location, size, location, by, more);
+                    }
+                    None => list.push(placeholder(first + v.ty)),
+                }
+            }
+        }
+        fn renumber(scopes: &mut [dw::Scope], inlined: &mut [dw::Inlined], first: usize) {
+            let own = |list: &mut [dw::Variable]| list.iter_mut().for_each(|v| v.ty += first);
+            for s in scopes {
+                own(&mut s.locals);
+                renumber(&mut s.scopes, &mut s.inlined, first);
+            }
+            for c in inlined {
+                own(&mut c.params);
+                own(&mut c.locals);
+                renumber(&mut c.scopes, &mut c.inlined, first);
+            }
+        }
+        renumber(&mut part.code.scopes, &mut part.code.inlined, first);
+        for local in &mut part.variables {
+            cdebug::move_location(&mut local.location, by);
+        }
+        self.variables.append(&mut part.variables);
+        cdebug::join(&mut self.code, part.code, by);
     }
 }
 

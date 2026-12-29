@@ -2724,6 +2724,91 @@ b0:
     assert!(text_of(&m, "main").contains("store v4, v1+24"), "{f}");
 }
 
+/// The address of an element of an array in a slot whose index is known,
+/// computed as a number, is that of the slot and a constant; one of memory
+/// is so where nothing else reads the sum.
+#[test]
+fn sroa_folds_additions_between_casts() {
+    let text = |slot: &str, more: &str| {
+        format!(
+            "export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 64
+  v1:ptr = {slot}
+  v2:i64 = bitcast v1
+  v3:i64 = iconst 16
+  v4:i64 = add v2, v3
+  v5:ptr = bitcast v4
+  v6:i64 = iconst 5
+  store v6, v5+8
+  v7:i64 = load v1+24
+{more}  ret v7
+}}"
+        )
+    };
+    let casts = |text: String| {
+        let m = apply(&text, sroa::run);
+        count(main_of(&m), |i| matches!(i, Inst::Cast(CastOp::Bitcast, _)))
+    };
+    assert_eq!(casts(text("slot 64, 8", "")), 0);
+    assert_eq!(casts(text("call @malloc(v0)", "")), 0);
+    assert_eq!(casts(text("call @malloc(v0)", "  call @free(v5)\n")), 2);
+}
+
+/// A structure of a slot that `memset` clears on a path is cleared field by
+/// field, those that are read or written, so that its fields are values; not
+/// where one is partly in what is cleared, or where the slot escapes.
+#[test]
+fn sroa_clears_the_fields_of_a_structure() {
+    let text = |n: u32, more: &str| {
+        format!(
+            "fn @use(ptr) noinline {{
+b0:
+  v0:ptr = param 0
+  ret
+}}
+
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 64, 8
+  v1:i64 = iconst 7
+  store v1, v0+8
+  store v1, v0+56
+  v2:i8 = icmp eq v1, v1
+  br v2, b1, b2
+b1:
+  v3:i32 = iconst 0
+  v4:i64 = iconst {n}
+  v5:ptr = call @memset(v0, v3, v4)
+  jump b2
+b2:
+{more}  v6:i64 = load v0+8
+  v7:f64 = load v0+16
+  v8:i64 = bitcast v7
+  v9:i64 = load v0+56
+  v10:i64 = add v6, v9
+  v11:i64 = add v10, v8
+  ret v11
+}}"
+        )
+    };
+    let memsets = |text: String| {
+        let m = apply(&text, |f| {
+            sroa::run(f);
+            mem2reg::run(f)
+        });
+        let f = main_of(&m);
+        (
+            count(f, |i| matches!(i, Inst::Call(name, ..) if name == "memset")),
+            count(f, |i| matches!(i, Inst::Slot { .. })),
+        )
+    };
+    assert_eq!(memsets(text(64, "")), (0, 0));
+    assert_eq!(memsets(text(56, "")), (0, 0));
+    assert_eq!(memsets(text(60, "")), (1, 1));
+    assert_eq!(memsets(text(64, "  call @use(v0)\n")), (1, 1));
+}
+
 /// A function of `n` pairs in 16-byte slots, each written and read field
 /// by field, and of `n` calls of two results: the sum of the second fields
 /// and of the second results.
@@ -2859,6 +2944,55 @@ b0:
     assert_eq!(calls("  v4:i64 = load v0\n"), 1);
     assert_eq!(calls("  store v3, v0\n"), 1);
     assert_eq!(calls("  v5:ptr = bitcast v3\n  v4:i64 = load v5\n"), 1);
+}
+
+/// A function of some size that only reads and writes at the address it is
+/// given goes into the callers whose slot nothing else has: its parts are
+/// then values. Not where the slot is given to another function, nor for
+/// one that keeps the address.
+#[test]
+fn inline_what_reads_and_writes_a_local_structure() {
+    let work = (0..32)
+        .map(|k| format!("  v{}:i64 = xor v{}, v1\n  v{}:i64 = mul v{0}, v0\n", 10 + 2 * k, 9 + 2 * k, 11 + 2 * k))
+        .collect::<String>();
+    let calls = |keep: &str, given: &str| {
+        let text = format!(
+            "fn @other(ptr) noinline {{
+b0:
+  v0:ptr = param 0
+  ret
+}}
+fn @step(i64, ptr) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v2:ptr = param 1
+  v1:i64 = load v2
+  v9:i64 = load v2+8
+{work}{keep}  store v73, v2
+  ret v73
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 11
+  store v1, v0
+  store v1, v0+8
+{given}  v2:i64 = call @step(v1, v0)
+  v3:i64 = call @step(v2, v0)
+  v4:i64 = call @step(v3, v0)
+  ret v4
+}}"
+        );
+        let before = parse::module(&text).unwrap();
+        verify::module(&before).unwrap();
+        let mut m = before.clone();
+        inline::run(&mut m);
+        check_same(&before, &m);
+        count(main_of(&m), |i| matches!(i, Inst::Call(name, ..) if name == "step"))
+    };
+    assert_eq!(calls("", ""), 0);
+    assert_eq!(calls("", "  call @other(v0)\n"), 3);
+    assert_eq!(calls("  call @other(v2)\n", ""), 3);
 }
 
 // --- memops ---
@@ -3016,21 +3150,15 @@ b0:
 }
 
 #[test]
-fn narrow_keeps_what_a_debugger_shows_and_adds_no_code() {
-    // v4 is a variable's value; v7 has no operand had without a `trunc`.
+fn narrow_adds_no_code() {
+    // v7 has no operand had without a `trunc`.
     let text = "export fn @main(i64, i64) -> i32 {
 b0:
   v0:i64 = param 0
   v1:i64 = param 1
-  v2:i32 = iconst 3
-  v3:i64 = sext v2
-  v4:i64 = add v0, v3
-  debug 0, v4
-  v5:i32 = trunc v4
   v7:i64 = mul v0, v1
   v8:i32 = trunc v7
-  v9:i32 = add v5, v8
-  ret v9
+  ret v8
 }";
     let before = parse::module(text).unwrap_or_else(|e| panic!("{e}"));
     let mut after = before.clone();
@@ -3238,6 +3366,164 @@ b0:
     // one masked by 31 keeps its `and`.
     assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl | BinOp::LShr, _, k, _) if param(k))), 2, "{f}");
     assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, _, k, _) if !param(k))), 1, "{f}");
+}
+
+/// The functions and a `main` that calls the first with each pair of these
+/// numbers, and mixes the results.
+fn with_pairs(f: &str, pairs: &[(i64, i64)]) -> String {
+    let mut main = String::from("\nexport fn @main() -> i32 {\nb0:\n  v0:i64 = iconst 0\n  v1:i64 = iconst 31\n");
+    let mut sum = 0;
+    for (k, (a, b)) in pairs.iter().enumerate() {
+        let v = 2 + 5 * k;
+        main += &format!(
+            "  v{v}:i64 = iconst {a}\n  v{}:i64 = iconst {b}\n  v{}:i64 = call @f(v{v}, v{})\n  \
+             v{}:i64 = mul v{sum}, v1\n  v{}:i64 = add v{}, v{}\n",
+            v + 1,
+            v + 2,
+            v + 1,
+            v + 3,
+            v + 4,
+            v + 3,
+            v + 2
+        );
+        sum = v + 4;
+    }
+    let end = 2 + 5 * pairs.len();
+    f.to_string()
+        + &main
+        + &format!(
+            "  v{end}:i64 = lshr v{sum}, v1\n  v{}:i64 = xor v{end}, v{sum}\n  v{}:i32 = trunc v{}\n  ret v{}\n}}\n",
+            end + 1,
+            end + 2,
+            end + 1,
+            end + 2
+        )
+}
+
+/// [`fold`] and the instructions it leaves without a reader removed.
+fn fold_and_clean(f: &mut Function) -> bool {
+    fold::run(f);
+    dce::run(f)
+}
+
+/// The amounts of shifts of 64 bits: `64 - a - b`, of 32 bits and extended,
+/// is `-(a + b)`, a sum that the reader of bits has already; a constant
+/// past the width is taken modulo it.
+#[test]
+fn fold_amounts_of_shifts() {
+    let text = with_pairs(
+        "fn @f(i64, i64) -> i64 noinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i32 = trunc v1
+  v3:i32 = iconst 5
+  v4:i32 = iconst 64
+  v5:i32 = sub v4, v2
+  v6:i32 = sub v5, v3
+  v7:i32 = iconst 63
+  v8:i32 = and v6, v7
+  v9:i64 = zext v8
+  v10:i64 = lshr v0, v9
+  v11:i32 = sub v4, v2
+  v12:i64 = zext v11
+  v13:i64 = shl v0, v12
+  v14:i64 = iconst 128
+  v15:i64 = sub v14, v1
+  v16:i64 = ashr v0, v15
+  v17:i64 = iconst -3
+  v18:i64 = lshr v0, v17
+  v19:i64 = add v10, v13
+  v20:i64 = add v16, v18
+  v21:i64 = xor v19, v20
+  ret v21
+}",
+        &[(-0x1234_5678_9abc_def0, 0), (0x7eed_c0de_1357_9bdf, 1), (-1, 33), (12345678901, 64), (-99, 59), (7, 200)],
+    );
+    let m = apply(&text, fold_and_clean);
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Sub, ..))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Unary(UnOp::Neg, _))), 3, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Iconst(61))), 1, "{f}");
+    // What something else reads stays, beside which `neg` would be one more.
+    let read = "fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 64
+  v3:i64 = sub v2, v1
+  v4:i64 = lshr v0, v3
+  v5:i64 = add v4, v3
+  ret v5
+}";
+    let m = apply(&with_pairs(read, &[(-5, 60), (-5, 0), (77, 64)]), fold_and_clean);
+    assert_eq!(count(m.function("f").unwrap(), |i| matches!(i, Inst::Unary(UnOp::Neg, _))), 0);
+}
+
+/// `(x << 24) * c` of a hash is one product by a constant, unless shifts and
+/// additions make that of `c`.
+#[test]
+fn fold_a_product_of_what_is_shifted() {
+    let muls = |c: u64| {
+        let f = format!(
+            "fn @f(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 24
+  v2:i64 = shl v0, v1
+  v3:i64 = iconst {c}
+  v4:i64 = mul v2, v3
+  ret v4
+}}"
+        );
+        let m = apply(&with_pairs(&f, &[(1, 0), (-7, 0), (0x1_0000_0001, 0), (i64::MAX, 0)]), fold_and_clean);
+        let f = m.function("f").unwrap();
+        assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Mul, ..))), 1, "{f}");
+        count(f, |i| matches!(i, Inst::Bin(BinOp::Shl, ..)))
+    };
+    assert_eq!((muls(889523592379), muls(10)), (0, 1));
+}
+
+/// `0 <= x && x < n` of an `n` without a sign is one comparison, also with
+/// `||` of the opposite; flags as the numbers they are in C are put
+/// together before they are extended.
+#[test]
+fn fold_ranges_and_flags() {
+    let pairs =
+        [(0, 0), (-1, 5), (5, 5), (4, 5), (6, 5), (i64::MIN, 127), (i64::MAX, 127), (0, 127), (1, -1), (127, -1)];
+    let compared = |sign: &str, end: &str, op: &str, mask: i64| {
+        let f = format!(
+            "fn @f(i64, i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst {mask}
+  v3:i64 = and v1, v2
+  v4:i64 = iconst 0
+  v5:i8 = icmp {sign} v0, v4
+  v6:i8 = icmp {end} v0, v3
+  v7:i64 = zext v5
+  v8:i64 = zext v6
+  v9:i64 = {op} v7, v8
+  ret v9
+}}"
+        );
+        let m = apply(&with_pairs(&f, &pairs), |f| {
+            fold::run(f);
+            fold_and_clean(f)
+        });
+        let f = m.function("f").unwrap();
+        assert_eq!(count(f, |i| matches!(i, Inst::Cast(CastOp::Zext, _))), 1, "{f}");
+        count(f, |i| matches!(i, Inst::Icmp(..)))
+    };
+    for (sign, end, op) in [("sge", "slt", "and"), ("sge", "sle", "and"), ("slt", "sge", "or"), ("slt", "sgt", "or")] {
+        assert_eq!(compared(sign, end, op, 127), 1, "{sign} {end}");
+        // `n` may be negative.
+        assert_eq!(compared(sign, end, op, -1), 2, "{sign} {end}");
+    }
+    for (sign, end, op) in [("sge", "slt", "or"), ("slt", "sge", "and"), ("sge", "slt", "xor"), ("sge", "sgt", "and")] {
+        assert_eq!(compared(sign, end, op, 127), 2, "{sign} {end}");
+    }
 }
 
 /// The roundings of constants are computed (but of a NaN), those of
@@ -6059,4 +6345,238 @@ b2:
     assert_eq!(of(32, "  store v9, v2\n"), (vec![0, 0, 0], 0));
     // The marks for a debugger change nothing of it.
     assert_eq!(of(32, "  debug 0, v14\n"), (vec![32, 32, 0], 1));
+}
+
+#[test]
+fn fold_shifts_of_fields_of_bits() {
+    let text = with_pairs(
+        "fn @f(i64, i64) -> i64 noinline {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i32 = trunc v0
+  v3:i32 = iconst 24
+  v4:i32 = lshr v2, v3
+  v5:i8 = trunc v4
+  v6:i8 = iconst 7
+  v7:i8 = lshr v5, v6
+  v8:i32 = iconst 1
+  v9:i32 = shl v2, v8
+  v10:i32 = lshr v9, v8
+  v11:i32 = iconst 0
+  v12:i8 = icmp eq v10, v11
+  v13:i64 = zext v12
+  v14:i64 = iconst 40
+  v15:i64 = ashr v1, v14
+  v16:i64 = iconst 30
+  v17:i64 = ashr v15, v16
+  v18:i64 = add v13, v17
+  br v7, b1, b2
+b1:
+  ret v18
+b2:
+  v19:i64 = xor v18, v0
+  ret v19
+}",
+        &[(0, 0), (0x8000_0000, 1), (0x7fff_ffff, -1), (0xff00_0000, i64::MIN), (1, 1 << 62), (-1, 77)],
+    );
+    let m = apply(&text, fold_and_clean);
+    let f = m.function("f").unwrap();
+    // The sign of the 32 bits, and one shift for what they hold else.
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::LShr, ..))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Icmp(ICond::Slt, ..))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, ..))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Iconst(63))), 1, "{f}");
+}
+
+#[test]
+fn fold_a_number_kept_in_two_widths() {
+    // `op = *pc++` and its extension, kept beside it, for a `switch`.
+    let text = "extern fixed @putchar
+fn @f(i64) -> i64 noinline {
+b0:
+  v0:i64 = param 0
+  v1:i32 = trunc v0
+  v2:i64 = zext v1
+  jump b1
+b1:
+  v3:i32 = phi [b0: v1], [b2: v10], [b3: v13]
+  v4:i64 = phi [b0: v2], [b2: v11], [b3: v14]
+  v5:i64 = phi [b0: v0], [b2: v9], [b3: v12]
+  switch v4, [0: b2, 1: b3, 2: b2, 3: b3], b4
+b2:
+  v6:i64 = iconst 3
+  v7:i64 = mul v5, v6
+  v8:i64 = iconst 1
+  v9:i64 = add v7, v8
+  v10:i32 = trunc v9
+  v11:i64 = zext v10
+  jump b1
+b3:
+  v12:i64 = shl v5, v8
+  v13:i32 = trunc v12
+  v14:i64 = zext v13
+  jump b1
+b4:
+  v15:i64 = zext v3
+  v16:i64 = sub v15, v4
+  v17:i64 = add v16, v5
+  ret v17
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = call @f(v0)
+  v2:i64 = iconst 4294967295
+  v3:i64 = call @f(v2)
+  v4:i64 = add v1, v3
+  ret v4
+}
+"
+    .replace("  v6:i64 = iconst 3\n", "")
+    .replace("  v8:i64 = iconst 1\n", "")
+    .replace("  v2:i64 = zext v1\n", "  v2:i64 = zext v1\n  v6:i64 = iconst 3\n  v8:i64 = iconst 1\n");
+    let m = apply(&text, |f| fold_and_clean(f) | fold_and_clean(f));
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Phi(_))), 2, "{f}");
+    // The switch reads the 32 bits themselves.
+    let read = f.blocks.iter().find_map(|b| match b.term {
+        Term::Switch(v, ..) => f.ty(v),
+        _ => None,
+    });
+    assert_eq!(read, Some(Type::I32), "{f}");
+}
+
+/// The 64 bits of the 32 of a byte: the widest is made from what the other
+/// is, after it.
+#[test]
+fn fold_a_number_kept_in_three_widths() {
+    let text = "export fn @main() -> i64 {
+b0:
+  v0:i8 = iconst 200
+  v1:i32 = zext v0
+  v2:i64 = zext v1
+  v20:i64 = iconst 0
+  v21:i64 = iconst 1
+  v22:i64 = iconst 5
+  v23:i8 = iconst 7
+  jump b1
+b1:
+  v3:i64 = phi [b0: v2], [b2: v12]
+  v4:i32 = phi [b0: v1], [b2: v11]
+  v5:i8 = phi [b0: v0], [b2: v10]
+  v6:i64 = phi [b0: v20], [b2: v9]
+  v7:i64 = phi [b0: v20], [b2: v15]
+  v8:i8 = icmp ult v6, v22
+  br v8, b2, b3
+b2:
+  v9:i64 = add v6, v21
+  v10:i8 = mul v5, v23
+  v11:i32 = zext v10
+  v12:i64 = zext v11
+  v13:i64 = zext v4
+  v14:i64 = add v3, v13
+  v15:i64 = add v7, v14
+  jump b1
+b3:
+  v16:i64 = urem v7, v2
+  ret v16
+}
+";
+    let m = apply(text, |f| fold::run(f) | dce::run(f));
+    let f = m.function("main").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Phi(_))), 3, "{f}");
+}
+
+#[test]
+fn ranges_of_two_tests() {
+    let both = |first: &str, second: &str| {
+        let text = with_pairs(
+            &format!(
+                "fn @f(i64, i64) -> i64 noinline {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 21
+  v3:i64 = iconst 32
+  v4:i8 = icmp {first}
+  br v4, b1, b3
+b1:
+  v5:i8 = icmp {second}
+  br v5, b2, b3
+b2:
+  ret v3
+b3:
+  v6:i64 = phi [b0: v1], [b1: v1]
+  v7:i64 = add v6, v2
+  ret v7
+}}"
+            ),
+            &[(20, 1), (21, 2), (32, 3), (33, 4), (-1, 5), (i64::MIN, 6), (25, 7)],
+        );
+        let m = apply(&text, ryvex_opt::ranges::run);
+        count(m.function("f").unwrap(), |i| matches!(i, Inst::Icmp(..)))
+    };
+    assert_eq!(both("sge v0, v2", "sle v0, v3"), 1);
+    assert_eq!(both("ugt v0, v2", "ne v0, v3"), 2);
+    assert_eq!(both("ne v0, v2", "slt v0, v3"), 2);
+    assert_eq!(both("uge v0, v2", "ult v0, v3"), 1);
+    // Of two numbers.
+    assert_eq!(both("sge v0, v2", "sle v1, v3"), 2);
+}
+
+/// What a debugger is told of a value keeps no pass from what it does.
+#[test]
+fn marks_for_a_debugger_change_nothing() {
+    let text = "fn @f(i32, i64) -> i32 noinline {
+b0:
+  v0:i32 = param 0
+  v1:i64 = param 1
+  v2:i64 = sext v0
+  v3:i64 = iconst 24
+  v4:i64 = mul v2, v3
+  debug 1, declared
+  debug 1, v4
+  v5:i32 = trunc v4
+  v6:i64 = iconst 2
+  v7:i8 = icmp eq v1, v6
+  br v7, b3, b1
+b1:
+  debug 2, declared
+  debug 2, v1
+  debug 1, out
+  v8:i64 = iconst 3
+  v9:i8 = icmp eq v1, v8
+  br v9, b3, b2
+b2:
+  ret v5
+b3:
+  ret v0
+}
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 7
+  v1:i64 = iconst 3
+  v2:i32 = call @f(v0, v1)
+  v3:i64 = iconst 4
+  v4:i32 = call @f(v0, v3)
+  v5:i32 = add v2, v4
+  ret v5
+}
+";
+    let plain: String = text.lines().filter(|l| !l.trim().starts_with("debug")).map(|l| format!("{l}\n")).collect();
+    let passes: fn(&mut Function) -> bool = |f| narrow::run(f) | ryvex_opt::ranges::run(f);
+    let numbered = |f: &Function| {
+        let mut f = f.clone();
+        ryvex_opt::compact::run(&mut f);
+        f.to_string()
+    };
+    let (marked, plain) = (apply(text, passes), apply(&plain, passes));
+    let f = marked.function("f").unwrap();
+    assert_eq!(numbered(&f.without_debug().0), numbered(plain.function("f").unwrap()));
+    assert_eq!(count(f, |i| matches!(i, Inst::Icmp(..))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Cast(..))), 0, "{f}");
+    // The product is gone; what the second test said is left where it goes.
+    let marks = |b: usize| f.blocks[b].insts.iter().map(|&v| f.inst(v)).filter(|i| i.is_debug()).count();
+    assert!(marks(0) == 2 && f.blocks.len() == 3 && marks(1) + marks(2) >= 3, "{f}");
 }

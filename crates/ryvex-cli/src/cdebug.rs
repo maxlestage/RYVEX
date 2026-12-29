@@ -145,10 +145,7 @@ pub(crate) fn object_with(
 /// other, each aligned; or each function, when one is in another section
 /// (its own, or that of what the linker keeps).
 pub(crate) fn pieces(obj: &ryvex_codegen::Object) -> Vec<(String, u64)> {
-    let apart = |f: &CompiledFunction| {
-        f.linkage == ryvex_ir::Linkage::Once || obj.section_of(&f.name).is_some() || obj.retains(&f.name)
-    };
-    if obj.functions.iter().any(apart) {
+    if obj.functions.iter().any(|f| in_its_section(obj, f)) {
         obj.functions.iter().map(|f| (f.name.clone(), f.code.len() as u64)).collect()
     } else {
         let mut end = 0u64;
@@ -157,6 +154,97 @@ pub(crate) fn pieces(obj: &ryvex_codegen::Object) -> Vec<(String, u64)> {
         }
         obj.functions.first().map(|f| (f.name.clone(), end)).into_iter().collect()
     }
+}
+
+/// Whether a function is not among the others of the object, one after the
+/// other in one section.
+fn in_its_section(obj: &ryvex_codegen::Object, f: &CompiledFunction) -> bool {
+    f.linkage == ryvex_ir::Linkage::Once || obj.section_of(&f.name).is_some() || obj.retains(&f.name)
+}
+
+/// The functions of an object that are parts of the one before them
+/// ([`ryvex_ir::PartOf`]): that one, and where the code of the part starts
+/// from the start of its code. A debugger is told of one function.
+pub(crate) fn parts<'a>(
+    module: &'a ryvex_ir::Module,
+    obj: &'a ryvex_codegen::Object,
+) -> HashMap<&'a str, (&'a str, u64)> {
+    let part_of: HashMap<&str, &str> =
+        module.functions.iter().filter_map(|f| Some((f.name.as_str(), f.part.as_ref()?.whole.as_str()))).collect();
+    let mut out = HashMap::new();
+    let mut end = 0u64;
+    // The last function that is no part, and where it starts.
+    let mut whole: Option<(&str, u64)> = None;
+    for f in &obj.functions {
+        if in_its_section(obj, f) {
+            // Of no part, and between none and its function.
+            whole = whole.filter(|w| !part_of.contains_key(f.name.as_str()) && w.0 != f.name);
+            continue;
+        }
+        let start = end.next_multiple_of(f.align.max(1) as u64);
+        end = start + f.code.len() as u64;
+        match (part_of.get(f.name.as_str()), whole) {
+            (Some(of), Some((name, from))) if *of == name => {
+                out.insert(f.name.as_str(), (name, start - from));
+            }
+            (Some(_), _) => whole = None,
+            (None, _) => whole = Some((&f.name, start)),
+        }
+    }
+    out
+}
+
+/// Makes the code of `part` that of `f`, `by` after its start: its rows,
+/// its blocks and the calls inlined in it with those of `f`. The variables
+/// are left to the caller.
+pub(crate) fn join(f: &mut dw::Function, mut part: dw::Function, by: u64) {
+    move_scopes(&mut part.scopes, &mut part.inlined, by);
+    f.scopes.append(&mut part.scopes);
+    f.inlined.append(&mut part.inlined);
+    if !f.files.is_empty() || !part.files.is_empty() || f.file != part.file {
+        f.files.push((by, part.file));
+        f.files.extend(part.files.iter().map(|r| (r.0 + by, r.1)));
+    }
+    f.rows.extend(part.rows.iter().map(|r| (r.0 + by, r.1)));
+    f.size = by + part.size;
+}
+
+fn move_scopes(scopes: &mut [dw::Scope], inlined: &mut [dw::Inlined], by: u64) {
+    let ranges = |list: &mut [(u64, u64)]| list.iter_mut().for_each(|r| *r = (r.0 + by, r.1 + by));
+    let variables = |list: &mut [dw::Variable]| list.iter_mut().for_each(|v| move_location(&mut v.location, by));
+    for s in scopes {
+        ranges(&mut s.ranges);
+        variables(&mut s.locals);
+        move_scopes(&mut s.scopes, &mut s.inlined, by);
+    }
+    for c in inlined {
+        ranges(&mut c.ranges);
+        variables(&mut c.params);
+        variables(&mut c.locals);
+        move_scopes(&mut c.scopes, &mut c.inlined, by);
+    }
+}
+
+pub(crate) fn move_location(location: &mut dw::Location, by: u64) {
+    if let dw::Location::List(list) = location {
+        list.iter_mut().for_each(|r| (r.0, r.1) = (r.0 + by, r.1 + by));
+    }
+}
+
+/// Where a variable of a function of `size` bytes is, with where it is in
+/// a part of it: `by` after its start, of `more` bytes.
+pub(crate) fn join_location(f: &mut dw::Location, size: u64, part: dw::Location, by: u64, more: u64) {
+    if *f == part && !matches!(part, dw::Location::List(_)) {
+        return;
+    }
+    let list = |l: dw::Location, size: u64| match l {
+        dw::Location::Expr(e) => vec![(0, size, e)],
+        dw::Location::List(l) => l,
+        dw::Location::Symbol(_) | dw::Location::None => vec![],
+    };
+    let mut all = list(std::mem::replace(f, dw::Location::None), size);
+    all.extend(list(part, more).into_iter().map(|(from, to, e)| (from + by, to + by, e)));
+    *f = dw::Location::List(all);
 }
 
 /// The map of a function compiled without its marks for the debugger, in
@@ -225,12 +313,15 @@ fn unit(
     };
     let mut abstracts = Abstracts::default();
     let dir = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-    let mut functions = vec![];
+    let mut functions: Vec<dw::Function> = vec![];
+    let parts = parts(module, obj);
     for compiled in &obj.functions {
-        let Some(fd) = info.functions.iter().find(|f| f.name == compiled.name) else { continue };
+        let Some(f) = module.function(&compiled.name) else { continue };
+        // A part of a function is described as it.
+        let source = f.part.as_ref().map_or(&f.name, |p| &p.whole);
+        let Some(fd) = info.functions.iter().find(|f| f.name == *source) else { continue };
         let size = compiled.code.len() as u64;
         let Some(map) = maps.iter().rev().find(|m| m.name == compiled.name && m.size as u64 == size) else { continue };
-        let Some(f) = module.function(&compiled.name) else { continue };
         // The function of each scope of the marks: the function itself,
         // then the callee of each inlined call.
         let scope_fds: Vec<Option<&FunctionDebug>> = std::iter::once(Some(fd))
@@ -263,7 +354,11 @@ fn unit(
                 // where the backend put that value, after the optimizer.
                 Place::Slot(_) if v.steady.is_some() => {
                     let k = v.steady.expect("checked");
-                    received(f, k, size, map, info.types.big_endian)
+                    let place = match &f.part {
+                        Some(part) => part.params.iter().position(|p| *p == Some(k)).map(|p| p as u32),
+                        None => Some(k),
+                    };
+                    place.map_or(dw::Location::None, |k| received(f, k, size, map, info.types.big_endian))
                 }
                 // Another variable: where the marks put it.
                 Place::Slot(_) => match track {
@@ -300,7 +395,7 @@ fn unit(
         };
         let (rows, files) = settled_rows(rows, fd.file);
         let ret = types.with(&fd.ret, fd.ret_quals);
-        functions.push(dw::Function {
+        let function = dw::Function {
             name: fd.source_name().to_string(),
             symbol: compiled.name.clone(),
             external: fd.external,
@@ -315,7 +410,25 @@ fn unit(
             scopes,
             inlined,
             files,
-        });
+        };
+        // Its variables are the same, in the same order.
+        if let Some(&(whole, by)) = parts.get(compiled.name.as_str())
+            && let Some(f) = functions.last_mut().filter(|f| f.symbol == whole)
+            && f.params.len() == function.params.len()
+            && f.locals.iter().map(|v| (&v.name, v.line)).eq(function.locals.iter().map(|v| (&v.name, v.line)))
+        {
+            let mut part = function;
+            let (from, more) = (f.size, part.size);
+            for (v, w) in f.params.iter_mut().zip(std::mem::take(&mut part.params)) {
+                join_location(&mut v.location, from, w.location, by, more);
+            }
+            for (v, w) in f.locals.iter_mut().zip(std::mem::take(&mut part.locals)) {
+                join_location(&mut v.location, from, w.location, by, more);
+            }
+            join(f, part, by);
+        } else {
+            functions.push(function);
+        }
     }
     let globals = info
         .globals
