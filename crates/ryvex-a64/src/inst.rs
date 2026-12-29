@@ -376,6 +376,12 @@ pub enum Inst {
         a: Reg,
         imm: u32,
     },
+    /// `cmp a, #0`, of the result of an addition or a subtraction that does
+    /// not overflow, as numbers with a sign ([`crate::results`]).
+    CmpZero {
+        wide: bool,
+        a: Reg,
+    },
     /// `cmn a, #imm` (`adds zr, a, #imm`): the flags of a comparison with
     /// `-imm`.
     CmnImm {
@@ -608,11 +614,13 @@ pub enum Inst {
         dst: Reg,
         table: usize,
     },
-    /// `ldrsw dst, [base, index, lsl #2]`: a distance of the table.
+    /// `ldrsw dst, [base, index, lsl #2]`: a distance of the table; not
+    /// `wide`, the index is of 32 bits: `uxtw #2`.
     TableLoad {
         dst: Reg,
         base: Reg,
         index: Reg,
+        wide: bool,
     },
     /// `br to`: to one of the blocks `targets` of the table, in the order of
     /// its values.
@@ -843,6 +851,7 @@ impl Flagged for Inst {
             Inst::Cmp { .. }
             | Inst::CmpSext { .. }
             | Inst::CmpImm { .. }
+            | Inst::CmpZero { .. }
             | Inst::CmnImm { .. }
             | Inst::TstImm { .. }
             | Inst::Tst { .. }
@@ -1042,6 +1051,7 @@ impl MachInst for Inst {
                 }
             }
             Inst::CmpImm { a: src, .. }
+            | Inst::CmpZero { a: src, .. }
             | Inst::CmnImm { a: src, .. }
             | Inst::TstImm { a: src, .. }
             | Inst::CcmpImm { a: src, .. }
@@ -1070,7 +1080,7 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def)
             }
             Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::TableLoad { dst, base, index } => {
+            Inst::TableLoad { dst, base, index, .. } => {
                 f(base, Use);
                 f(index, Use);
                 f(dst, Def)
@@ -1113,9 +1123,11 @@ impl MachInst for Inst {
     /// them touches the flags).
     fn remat(&self) -> Option<Inst> {
         match self {
-            Inst::MovImm { .. } | Inst::AddrFrame { .. } | Inst::AddrSym { .. } | Inst::VSplatBit { .. } => {
-                Some(self.clone())
-            }
+            Inst::MovImm { .. }
+            | Inst::AddrFrame { .. }
+            | Inst::AddrSym { .. }
+            | Inst::TableAddr { .. }
+            | Inst::VSplatBit { .. } => Some(self.clone()),
             _ => None,
         }
     }
@@ -1126,7 +1138,7 @@ impl MachInst for Inst {
     fn remat_single(&self) -> bool {
         match *self {
             Inst::MovImm { imm, .. } => mov_imm_steps(imm) == 1,
-            Inst::VSplatBit { .. } => true,
+            Inst::VSplatBit { .. } | Inst::TableAddr { .. } => true,
             _ => false,
         }
     }
@@ -1952,6 +1964,7 @@ impl Asm {
                 let (imm, shift) = shifted_imm(*imm);
                 self.w(sf(*wide) | 0x7100_001f | (shift as u32) << 22 | imm << 10 | gpr(*a) << 5)
             }
+            Inst::CmpZero { wide, a } => self.w(sf(*wide) | 0x7100_001f | gpr(*a) << 5),
             Inst::CmnImm { wide, a, imm } => {
                 // adds zr, a, #imm
                 let (imm, shift) = shifted_imm(*imm);
@@ -2192,8 +2205,8 @@ impl Asm {
                     self.w(add_imm(true, false, gpr(*dst), gpr(*dst), 0, false));
                 }
             }
-            Inst::TableLoad { dst, base, index } => {
-                self.w(0xb8a0_7800 | gpr(*index) << 16 | gpr(*base) << 5 | gpr(*dst))
+            Inst::TableLoad { dst, base, index, wide } => {
+                self.w(if *wide { 0xb8a0_7800 } else { 0xb8a0_5800 } | gpr(*index) << 16 | gpr(*base) << 5 | gpr(*dst))
             }
             Inst::TableBr { to, table, targets } => {
                 self.w(0xd61f_0000 | gpr(*to) << 5);
@@ -2607,7 +2620,7 @@ mod tests {
         let body = |a: &mut Asm, fill: usize| {
             let (x1, x2, x3) = (Reg::phys(1), Reg::phys(2), Reg::phys(3));
             a.emit(&Inst::TableAddr { dst: x2, table: 0 }, &frame, None);
-            a.emit(&Inst::TableLoad { dst: x3, base: x2, index: x1 }, &frame, None);
+            a.emit(&Inst::TableLoad { dst: x3, base: x2, index: x1, wide: fill == 1 }, &frame, None);
             a.emit(&Inst::TableBr { to: x3, table: 0, targets: [0, 1, 0].into() }, &frame, None);
             a.block_at[1] = a.code.len();
             for _ in 0..fill {

@@ -19,7 +19,7 @@ use ryvex_codegen::bits::Turn;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::overflow::{self, Checked, Operand};
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{self, Class, Reg, Sibling, VBlock, VCode};
+use ryvex_codegen::regalloc::{self, Class, MachInst, Reg, Sibling, VBlock, VCode};
 use ryvex_codegen::srcmap::Origin;
 use ryvex_codegen::{Os, darwin, switches, windows};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
@@ -124,6 +124,8 @@ struct Lower<'a> {
     left: bool,
     /// The number of tables of branches ([`Inst::TableBr`]).
     tables: usize,
+    /// What goes at the end of the first block.
+    before: Vec<Inst>,
     out: Vec<Inst>,
     outgoing: u32,
     /// Comparisons folded into the branch that reads them, and the
@@ -406,6 +408,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         last: false,
         left: false,
         tables: 0,
+        before: vec![],
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
@@ -599,21 +602,23 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 l.fused[a.index()] = true;
             }
         }
-        // The count of a shift taken modulo its width by the code (`and`
-        // with 31 or 63, an extension, a truncation): the instruction
-        // takes it so.
-        for &v in &data.insts {
-            if let Some((_, made)) = l.shift_count(v)
-                && made.iter().all(|m| once_here(*m))
-            {
-                made.iter().for_each(|m| l.fused[m.index()] = true);
-            }
-        }
-        // Two shifts of a value put together are a rotation of it.
+        // Two shifts of a value put together are a rotation of it, which
+        // reads its count whole.
         for &v in &data.insts {
             if let Some(r) = ryvex_codegen::bits::rotation(f, v, &data.insts, &p.uses, false) {
                 r.shifts.iter().chain(&r.idle).for_each(|s| l.fused[s.index()] = true);
                 l.rotations.insert(v, (r.value, r.by));
+            }
+        }
+        // The count of a shift taken modulo its width by the code (`and`
+        // with 31 or 63, an extension, a truncation): the instruction
+        // takes it so.
+        for &v in &data.insts {
+            if !l.fused[v.index()]
+                && let Some((_, made)) = l.shift_count(v)
+                && made.iter().all(|m| once_here(*m) && !l.fused[m.index()])
+            {
+                made.iter().for_each(|m| l.fused[m.index()] = true);
             }
         }
         // An extension that only an addition or a subtraction of the block
@@ -750,6 +755,10 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         p.block_done();
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
+    }
+    if let Some(first) = l.code.blocks.first_mut() {
+        let at = first.insts.iter().rposition(|i| !i.leaves()).map_or(0, |i| i + 1);
+        first.insts.splice(at..at, std::mem::take(&mut l.before));
     }
     regalloc::drop_unreached(&mut l.code.blocks);
     // The loads and stores that may become pairs brought together, in
@@ -1678,6 +1687,10 @@ impl Lower<'_> {
             self.sext32(ta, ra, t);
             let rb = self.reg(b);
             self.e(Inst::CmpSext { from: t.bits(), a: ta, b: rb });
+        } else if self.constant(b) == Some(0)
+            && matches!(self.p.func.inst(a), I::Bin(BinOp::Add | BinOp::Sub, _, _, w) if w.nsw())
+        {
+            self.e(Inst::CmpZero { wide: wide(t), a: ra });
         } else if let Some(imm) = self.imm12(b) {
             self.e(Inst::CmpImm { wide: wide(t), a: ra, imm });
         } else if let Some(imm) = self.constant(b).and_then(|k| neg_imm(k, t)) {
@@ -2367,20 +2380,20 @@ impl Lower<'_> {
     /// value `r`, or to `default`: the distance of the value from the start
     /// of the table, as an integer without a sign, is below the length of
     /// the table for the values in it only. No `default`: it has no other.
-    fn jump_table(&mut self, wide: bool, r: Reg, table: &switches::Table, default: Option<Block>) {
-        let index = if table.low == 0 && wide { r } else { self.tmp(Class::Int) };
-        if table.low == 0 {
-            // Of 32 bits, the copy clears the high half.
-            if !wide {
-                self.e(Inst::Mov { wide, dst: index, src: r });
-            }
-        } else if arith_imm(table.low) {
-            self.e(Inst::AddImm { sub: true, wide, dst: index, a: r, imm: table.low as u32 });
+    fn jump_table(&mut self, b: Block, wide: bool, r: Reg, table: &switches::Table, default: Option<Block>) {
+        let index = if table.low == 0 {
+            r
         } else {
-            let tmp = self.tmp(Class::Int);
-            self.e(Inst::MovImm { dst: tmp, imm: table.low });
-            self.e(Inst::Alu { op: AluOp::Sub, wide, dst: index, a: r, b: tmp });
-        }
+            let index = self.tmp(Class::Int);
+            if arith_imm(table.low) {
+                self.e(Inst::AddImm { sub: true, wide, dst: index, a: r, imm: table.low as u32 });
+            } else {
+                let tmp = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: tmp, imm: table.low });
+                self.e(Inst::Alu { op: AluOp::Sub, wide, dst: index, a: r, b: tmp });
+            }
+            index
+        };
         if let Some(default) = default {
             let last = table.blocks.len() as u64 - 1;
             if arith_imm(last) {
@@ -2397,8 +2410,14 @@ impl Lower<'_> {
         let targets: std::sync::Arc<[usize]> = table.blocks.iter().map(|&b| self.block_index(b)).collect();
         let number = self.tables;
         self.tables += 1;
-        self.e(Inst::TableAddr { dst: base, table: number });
-        self.e(Inst::TableLoad { dst: to, base, index });
+        // In a loop, the address is computed before, for each of its turns.
+        let address = Inst::TableAddr { dst: base, table: number };
+        if self.p.table_made_first(b) {
+            self.before.push(address);
+        } else {
+            self.e(address);
+        }
+        self.e(Inst::TableLoad { dst: to, base, index, wide });
         self.e(Inst::Alu { op: AluOp::Add, wide: true, dst: to, a: to, b: base });
         self.e(Inst::TableBr { to, table: number, targets });
     }
@@ -2496,7 +2515,7 @@ impl Lower<'_> {
                 let r = self.reg(x);
                 if let Some(mut table) = self.p.table(&cases, default) {
                     let whole = self.p.whole_table(x, &mut table, default);
-                    return self.jump_table(wide(t), r, &table, (!whole).then_some(default));
+                    return self.jump_table(b, wide(t), r, &table, (!whole).then_some(default));
                 }
                 for (k, to) in cases {
                     if arith_imm(k) {

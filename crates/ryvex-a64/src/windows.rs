@@ -76,7 +76,7 @@
 
 use crate::inst::*;
 use crate::lower::{self, Conv};
-use crate::{Regs, pairs};
+use crate::{Regs, pairs, results};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc;
 use ryvex_codegen::windows as system;
@@ -464,6 +464,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     lower::check_asm(&prepared.func, false)?;
     let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs { own_slots: true, leaf: false }, &mut lowered.code);
+    results::compared(&mut lowered.code.blocks);
     ryvex_codegen::flags::repeated_comparisons(&mut lowered.code.blocks);
     pairs::merge(&mut lowered.code.blocks);
     let written = |r: u8| alloc.written & (1 << r) != 0;

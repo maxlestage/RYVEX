@@ -1768,7 +1768,7 @@ impl MachInst for Inst {
             Inst::MovImm { dst, imm } | Inst::MovImmKeepFlags { dst, imm } => {
                 Some(Inst::MovImmKeepFlags { dst: *dst, imm: *imm })
             }
-            Inst::LeaFrame { .. } | Inst::LeaSym { .. } => Some(self.clone()),
+            Inst::LeaFrame { .. } | Inst::LeaSym { .. } | Inst::TableAddr { .. } => Some(self.clone()),
             Inst::VZero { .. } | Inst::VOnes { .. } => Some(self.clone()),
             Inst::AtConst { inst, .. } if matches!(**inst, Inst::LoadF { .. }) => Some(self.clone()),
             _ => None,

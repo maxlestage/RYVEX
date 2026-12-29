@@ -10,6 +10,7 @@ pub mod helpers;
 pub mod inst;
 pub mod lower;
 pub mod pairs;
+pub mod results;
 pub mod windows;
 
 use inst::*;
@@ -190,6 +191,7 @@ fn compile_function_unwind(
             )
         });
     let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice(), leaf }, &mut lowered.code);
+    results::compared(&mut lowered.code.blocks);
     ryvex_codegen::flags::repeated_comparisons(&mut lowered.code.blocks);
     pairs::merge(&mut lowered.code.blocks);
     // x0 to x17: x18 is the register of the platform on some systems, x30
@@ -212,12 +214,15 @@ fn compile_function_unwind(
     let leaf = leaf && alloc.written & 1 << LR == 0;
     // x29 and x30 right above the outgoing arguments: not where the address
     // of the arguments is read, from which the front-ends find the two
-    // (`__builtin_return_address`) at the top of the frame, nor in a
+    // (`__builtin_return_address`) at the top of the frame, unless it is
+    // only compared, with the end of the stack; nor in a
     // function with a canary that takes memory from the stack: that memory
     // is below them, and the canary is above.
     let guarded = ryvex_codegen::stack_protector::guard_slot(&prepared.func).is_some();
-    let bottom =
-        !darwin && !(fp_based && guarded) && !has(&lowered.code.blocks, |i| matches!(i, Inst::AddrArgs { .. }));
+    let bottom = !darwin
+        && !(fp_based && guarded)
+        && (!has(&lowered.code.blocks, |i| matches!(i, Inst::AddrArgs { .. }))
+            || ryvex_ir::analysis::only_an_address(&prepared.func));
     let outgoing = if fp_based || bottom { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     // sp is aligned to 16 (and x29, `size` bytes above it): a slot aligned
     // beyond has its address rounded in the bytes it keeps.
@@ -978,6 +983,95 @@ b2:
             // b.vs or b.vc.
             assert_eq!(code[1] & 0xff00_001e, 0x5400_0006, "{op} {y}: {code:x?}");
         }
+    }
+
+    /// A result compared with zero leaves its own flags: `subs` in place of
+    /// `sub` and `cmp`. One that may overflow keeps the comparison where
+    /// the choice reads more than its sign or that it is zero.
+    #[test]
+    fn a_result_compared_with_zero() {
+        let compile = |op: &str, cond: &str| {
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @f(i32, i32) -> i32 {{
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32 = {op} v0, v1
+  v3:i32 = iconst 0
+  v4:i8 = icmp {cond} v2, v3
+  v5:i32 = select v4, v0, v1
+  ret v5
+}}"
+            ))
+            .unwrap();
+            // From the operation on.
+            let code = words(&compile_function(&f).unwrap().code);
+            let at = code.iter().position(|w| w & 0x1f00_0000 == 0x0b00_0000).expect("the operation");
+            code[at..].to_vec()
+        };
+        // The condition of a `csel`, or that of its inverse.
+        let cond = |w: u32| (w & 0x7fe0_0c00 == 0x1a80_0000).then_some(w >> 12 & 0xe);
+        let (eq, mi, gt) = (0, 4, 12);
+        for (op, first, conds) in [
+            ("sub nsw", 0x6b01_0000, [("eq", eq), ("ne", eq), ("slt", mi), ("sge", mi), ("sgt", gt), ("sle", gt)]),
+            ("add nsw", 0x2b01_0000, [("eq", eq), ("ne", eq), ("slt", mi), ("sge", mi), ("sgt", gt), ("sle", gt)]),
+        ] {
+            for (c, of) in conds {
+                let code = compile(op, c);
+                assert_eq!((code[0] & !31, cond(code[1])), (first, Some(of)), "{op} {c}: {code:x?}");
+            }
+        }
+        for c in ["eq", "slt", "sge"] {
+            assert_eq!(compile("sub", c)[0] & !31, 0x6b01_0000, "{c}");
+        }
+        for c in ["sgt", "sle"] {
+            let code = compile("sub", c);
+            // `sub`, then `cmp`.
+            assert_eq!((code[0] & !31, code[1] & 0xffff_fc1f), (0x4b01_0000, 0x7100_001f), "{c}: {code:x?}");
+        }
+    }
+
+    /// The index of a table of 32 bits is extended by the load of the
+    /// distance, without an instruction for it.
+    #[test]
+    fn the_index_of_a_table() {
+        let load = |t: &str| {
+            let cases: String = (0..8).map(|k| format!("{k}: b{}, ", k + 2)).collect();
+            let blocks: String =
+                (0..8).map(|k| format!("b{}:\n  v{}:i32 = iconst {}\n  ret v{1}\n", k + 2, k + 3, k * k + 7)).collect();
+            let text = format!(
+                "fn @f({t}) -> i32 {{\nb0:\n  v0:{t} = param 0\n  switch v0, [{}], b1\nb1:\n  v2:i32 = iconst 0\n  ret v2\n{blocks}}}",
+                cases.trim_end_matches(", ")
+            );
+            let f = ryvex_ir::parse::function(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let code = words(&compile_function(&f).unwrap().code);
+            // ldrsw x?, [x?, x0, sxtx #2] or [x?, w0, uxtw #2].
+            let of = |w: &&u32| **w & 0xffff_0c00 == 0xb8a0_0800;
+            code.iter().find(of).map(|w| w >> 13 & 7)
+        };
+        assert_eq!((load("i64"), load("i32")), (Some(3), Some(2)));
+    }
+
+    /// The address of a table that a loop jumps through is computed once,
+    /// before the loop.
+    #[test]
+    fn a_table_of_a_loop_is_found_before_it() {
+        let cases: String = (0..8).map(|k| format!("{k}: b{}, ", k + 3)).collect();
+        let phis: String = (0..8).map(|k| format!(", [b{}: v{}]", k + 3, 10 + k)).collect();
+        let blocks: String =
+            (0..8).map(|k| format!("b{}:\n  v{}:i64 = mul v4, v{}\n  jump b1\n", k + 3, 10 + k, k % 4)).collect();
+        let text = format!(
+            "fn @f(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 7\n  v2:i64 = iconst 15\n  \
+             v3:i64 = iconst 3\n  jump b1\nb1:\n  v4:i64 = phi [b0: v0]{phis}\n  v5:i64 = and v4, v2\n  \
+             switch v5, [{}], b2\nb2:\n  ret v4\n{blocks}}}",
+            cases.trim_end_matches(", ")
+        );
+        let f = ryvex_ir::parse::function(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let code = words(&compile_function(&f).unwrap().code);
+        let adr: Vec<usize> = (0..code.len()).filter(|&k| code[k] & 0x1f00_0000 == 0x1000_0000).collect();
+        // The jumps through the table, one at the end of each case.
+        let jumps: Vec<usize> = (0..code.len()).filter(|&k| code[k] & 0xffff_fc1f == 0xd61f_0000).collect();
+        assert!(jumps.len() > 1 && adr.len() == 1 && adr[0] < jumps[0], "{adr:?} {jumps:?}: {code:08x?}");
     }
 
     /// The head of a loop, which a block after it branches back to, starts
