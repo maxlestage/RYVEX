@@ -1125,6 +1125,7 @@ fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::R
     if line.mingw {
         return link_mingw(line, objects, link);
     }
+    let _careful = ryvex_cache::interrupt::Careful::new();
     let dir = std::env::temp_dir().join(format!("ryvex-cc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let result = (|| {

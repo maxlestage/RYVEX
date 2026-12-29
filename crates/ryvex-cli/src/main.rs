@@ -138,10 +138,13 @@ fn main() -> ExitCode {
     }
     let result = jobs_of_environment().and_then(|()| {
         if driver::invoked_as_cc(&argv0) {
+            ryvex_cache::interrupt::end_at_once();
             cc::command(args)
         } else if driver::invoked_as_cxx(&argv0) {
+            ryvex_cache::interrupt::end_at_once();
             cxx::command(args)
         } else if driver::invoked_as_swiftc(&argv0) {
+            ryvex_cache::interrupt::end_at_once();
             swiftc::command(args)
         } else {
             dispatch(args)
@@ -205,11 +208,16 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "doctor" => doctor(&home),
         "abi" => abi::command(args),
         "fuzz" => fuzz::command(args),
-        "cc" => cc::command(args),
-        "c++" => cxx::command(args),
-        "swiftc" => swiftc::command(args),
-        "link-opt" => linkopt::command(args),
-        "ir" => ir::command(args),
+        "cc" | "c++" | "swiftc" | "ir" | "link-opt" => {
+            ryvex_cache::interrupt::end_at_once();
+            match command.as_str() {
+                "cc" => cc::command(args),
+                "c++" => cxx::command(args),
+                "swiftc" => swiftc::command(args),
+                "ir" => ir::command(args),
+                _ => linkopt::command(args),
+            }
+        }
         "worker" => dist::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),
     }

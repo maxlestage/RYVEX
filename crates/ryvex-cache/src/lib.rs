@@ -296,6 +296,7 @@ impl Lease {
 pub struct Ephemeral {
     path: PathBuf,
     armed: bool,
+    _careful: interrupt::Careful,
 }
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -311,7 +312,7 @@ impl Ephemeral {
         let created = now();
         let path = parent.join(format!("{kind}-{pid}-{created}-{n}"));
         fs::create_dir(&path)?;
-        let guard = Ephemeral { path, armed: true };
+        let guard = Ephemeral { path, armed: true, _careful: interrupt::Careful::new() };
         let lease = Lease {
             pid,
             pid_start: process_start_time(pid),

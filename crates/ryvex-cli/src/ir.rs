@@ -1606,6 +1606,7 @@ pub(crate) fn link_object(
 /// Links objects with a compiler of this system (`cc`, `c++`, `swiftc`):
 /// they are written in a directory destroyed at the end.
 pub(crate) fn link_objects(objects: &[Vec<u8>], cc: &str, flags: &[&str], out: &Path) -> Result<(), String> {
+    let _careful = ryvex_cache::interrupt::Careful::new();
     let dir = std::env::temp_dir().join(format!("ryvex-link-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut paths = vec![];

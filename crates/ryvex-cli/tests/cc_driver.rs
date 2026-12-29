@@ -1509,6 +1509,39 @@ fn a_cmake_project() {
     );
 }
 
+/// A signal ends a compilation at once, whatever it is at: here it waits for
+/// its source.
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_a_compilation() {
+    let dir = TempDir::new("signal");
+    for signal in ["-TERM", "-INT", "-HUP"] {
+        let mut child = Command::new(RYVEX)
+            .args(["cc", "-c", "-x", "c", "-", "-o", "a.o"])
+            .current_dir(&dir.0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Once it is reading, whose handlers are in place by then.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "{signal}: it did not wait");
+        assert!(Command::new("kill").args([signal, &child.id().to_string()]).status().unwrap().success());
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if start.elapsed().as_secs() > 20 {
+                let _ = child.kill();
+                panic!("{signal}: it goes on");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{signal}");
+    }
+    assert!(!dir.path("a.o").exists());
+}
+
 /// `-fcommon`: the definitions without a value of several objects are one
 /// variable, that with a value where there is one, as large and as aligned
 /// as the largest. Without it they are several definitions.

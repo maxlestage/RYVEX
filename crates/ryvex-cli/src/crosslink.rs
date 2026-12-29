@@ -470,6 +470,7 @@ pub fn link_objects(
     out: &Path,
     sysroot: Option<&Path>,
 ) -> Result<(), String> {
+    let _careful = ryvex_cache::interrupt::Careful::new();
     let dir = std::env::temp_dir().join(format!("ryvex-ld-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let result = (|| {

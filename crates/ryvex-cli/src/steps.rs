@@ -102,7 +102,7 @@ impl Steps {
 }
 
 /// A directory of the files between the steps, destroyed at the end.
-pub struct Scratch(PathBuf);
+pub struct Scratch(PathBuf, #[allow(dead_code)] ryvex_cache::interrupt::Careful);
 
 impl Scratch {
     pub fn new(driver: &str) -> Result<Scratch, String> {
@@ -110,7 +110,7 @@ impl Scratch {
         for i in 0..1000 {
             let dir = base.join(format!("ryvex-{driver}-{}-{i}", std::process::id()));
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Scratch(dir)),
+                Ok(()) => return Ok(Scratch(dir, ryvex_cache::interrupt::Careful::new())),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
             }
