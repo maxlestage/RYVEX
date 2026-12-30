@@ -2160,6 +2160,17 @@ impl Around {
     }
 }
 
+/// The blocks that leave from several places, for one other block as well (the
+/// cases of a `switch` compared one after the other): what is put before the
+/// last of them does not run for the others.
+fn several_exits<I: MachInst>(code: &VCode<I>) -> Vec<bool> {
+    let several = |b: &VBlock<I>| {
+        let first = b.insts.iter().position(MachInst::leaves);
+        first.is_some_and(|i| b.insts[i..].iter().any(|i| !i.leaves()))
+    };
+    code.blocks.iter().map(several).collect()
+}
+
 /// The registers the code itself takes somewhere in each block.
 fn fixed_in<I>(code: &VCode<I>, block_start: &[u32], fixed: &[Ranges]) -> Vec<u128> {
     let mut taken = vec![0u128; code.blocks.len()];
@@ -2378,6 +2389,7 @@ fn around_loops<R: RegInfo>(
         all
     };
     let live = |b: usize, v: usize| live_in[b][v / 64] >> (v % 64) & 1 == 1;
+    let several = several_exits(code);
     // The slot that stands for a register, by the class of what it keeps.
     let mut slot_of: HashMap<(u8, u32), u32> = HashMap::new();
     // What the values of each register cost in the memory of each loop, and
@@ -2415,7 +2427,7 @@ fn around_loops<R: RegInfo>(
                         entries.push(b);
                     }
                 }
-                if into.is_empty() || into.iter().any(|&u| code.blocks[u].succs.len() != 1) {
+                if into.is_empty() || into.iter().any(|&u| code.blocks[u].succs.len() != 1 || several[u]) {
                     return None;
                 }
                 // The jumps from each operation of an interpreter to the next
@@ -2627,6 +2639,7 @@ fn in_blocks<R: RegInfo>(
     // worth, whether it reads one, whether it writes it.
     let mut busy = fixed_in.to_vec();
     let mut at_end = vec![0u128; nb];
+    let several = several_exits(code);
     let mut used: Vec<Vec<(usize, f64, bool, bool)>> = vec![vec![]; nb];
     let mut position = 0u32;
     for b in 0..nb {
@@ -2774,10 +2787,11 @@ fn in_blocks<R: RegInfo>(
                             && (webs.equal(o.vreg, v) || !meets(&ranges[o.vreg], &ranges[v]))
                 })
         };
-        // Whether the end of `u` may read it to `p`: it goes to `b` alone,
+        // Whether the end of `u` may read it to `p`: it goes to `b` alone, from
+        // one place,
         // and its last instructions want nothing else there.
         let alone = |out: &InBlocks, u: usize, b: usize, p: u8| {
-            succs[u] == [b] && at_end[u] & 1 << p == 0 && out.over[u].iter().all(|o| o.reg != p)
+            succs[u] == [b] && !several[u] && at_end[u] & 1 << p == 0 && out.over[u].iter().all(|o| o.reg != p)
         };
         let mut best: Option<(f64, u8, Vec<usize>)> = None;
         // The registers by the reads they could save at most; the first few
@@ -4403,7 +4417,11 @@ mod tests {
         let key = |r: Reg| if r.is_virt() { (true, r.vindex() as u32) } else { (false, r.num() as u32) };
         let mut seen = vec![];
         let mut fresh = 1u64;
-        for &b in path {
+        for (at, &b) in path.iter().enumerate() {
+            // One that leaves from several places does from the first of them
+            // at times.
+            let places = c.blocks[b].insts.iter().filter(|i| matches!(i, T::Leave(..))).count();
+            let early = places > 1 && at % 2 == 1;
             if c.blocks[b].insts.contains(&T::Landing) {
                 regs.extend([((false, 2), 1002), ((false, 3), 1003)]);
             }
@@ -4458,6 +4476,9 @@ mod tests {
                         let x = slots.get(&k).unwrap_or(&0).wrapping_add(get(&regs, s));
                         slots.insert(k, x);
                     }
+                }
+                if early && matches!(inst, T::Leave(..)) {
+                    break;
                 }
             }
         }
@@ -4827,6 +4848,10 @@ mod tests {
                     1 if most > 6 => {
                         let p = Reg::phys(next(4) as u8);
                         insts.extend([T::Mov(p, v(next(nv))), T::Use(p)]);
+                    }
+                    2 | 3 if most > 6 && succs.len() == 1 => {
+                        let read = [(); 3].map(|()| v(next(nv)));
+                        insts.extend([T::Leave(read[0], false), T::Use(read[1]), T::Leave(read[2], false)]);
                     }
                     _ => {}
                 }
